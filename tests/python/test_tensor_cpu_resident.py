@@ -1,0 +1,825 @@
+"""Native C++17 execution tests for the TensorIR Resident CPU/WASM AOT emitter."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import typing
+from pathlib import Path
+
+import numpy as np
+import pytest
+from generativeqc_compiler.common.cuda_target import cuda_target_info
+from generativeqc_compiler.tensor import (
+    Index,
+    IndexSpace,
+    Program,
+    TensorSpec,
+    add,
+    atan2,
+    cast,
+    compare,
+    cos,
+    divide,
+    einsum,
+    execute,
+    gather,
+    input_tensor,
+    logical_and,
+    logical_not,
+    multiply,
+    optimize,
+    reduce_sum,
+    reshape,
+    runtime_indexed_max,
+    runtime_indexed_scatter_add,
+    runtime_indexed_select,
+    scaled_bilinear,
+    scatter_add,
+    sin,
+    slice_tensor,
+    sqrt,
+    stop_gradient,
+    tanh,
+    transpose_program,
+    where,
+)
+from generativeqc_compiler.tensor.cpu_resident_emit import (
+    emit_cpu_resident_source,
+    pack_cpu_resident_bundle,
+)
+from generativeqc_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generativeqc_compiler.tensor.ir import concat
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Mapping
+
+ROOT = Path(__file__).resolve().parents[2]
+TARGET = cuda_target_info("sm_80")
+SCHED = TensorSchedule(views=True, fuse=True, direct_gemm=True)
+
+
+def _idx(name: str, size: int) -> Index:
+    return Index(name, IndexSpace(f"_array_extent_{size}", "matrix", size))
+
+
+def _spec(
+    indices: tuple[Index, ...], dtype: str = "float32", **kwargs: object
+) -> TensorSpec:
+    return TensorSpec(indices, dtype=dtype, role="input", **kwargs)  # type: ignore[arg-type]
+
+
+def _compile_resident_so(
+    bundle: typing.Any, tmp_path: Path, native_cxx: typing.Any, *, prefix: str = "gqc_"
+) -> ctypes.CDLL:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    src = tmp_path / "model.cpp"
+    src.write_text(bundle.cpp_source, encoding="utf-8")
+    so = native_cxx.build_shared(
+        [src],
+        tmp_path / "model.so",
+        compile_args=["-std=c++17", "-O2", "-I", str(ROOT / "src" / "tensor")],
+    )
+    lib = ctypes.CDLL(str(so))
+    getattr(lib, f"{prefix}model_create").restype = ctypes.c_void_p
+    getattr(lib, f"{prefix}model_destroy").argtypes = [ctypes.c_void_p]
+    getattr(lib, f"{prefix}model_arena_bytes").restype = ctypes.c_size_t
+    getattr(lib, f"{prefix}model_weights_bytes").restype = ctypes.c_size_t
+    getattr(lib, f"{prefix}model_arena_ptr").argtypes = [ctypes.c_void_p]
+    getattr(lib, f"{prefix}model_arena_ptr").restype = ctypes.c_void_p
+    getattr(lib, f"{prefix}model_load_weights").argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    getattr(lib, f"{prefix}model_load_weights").restype = ctypes.c_int
+    getattr(lib, f"{prefix}model_run").argtypes = [ctypes.c_void_p]
+    getattr(lib, f"{prefix}model_run").restype = ctypes.c_int
+    return lib
+
+
+def _write_arena(
+    arena_addr: int, entry: Mapping[str, typing.Any], arr: np.ndarray
+) -> None:
+    raw = np.ascontiguousarray(arr, dtype=np.dtype(entry["dtype"])).tobytes()
+    assert len(raw) == entry["nbytes"]
+    ctypes.memmove(arena_addr + entry["arena_offset"], raw, len(raw))
+
+
+def _read_arena(arena_addr: int, entry: Mapping[str, typing.Any]) -> np.ndarray:
+    buf = (ctypes.c_ubyte * entry["nbytes"])()
+    ctypes.memmove(buf, arena_addr + entry["arena_offset"], entry["nbytes"])
+    return (
+        np.frombuffer(buf, dtype=np.dtype(entry["dtype"]))
+        .reshape(entry["shape"])
+        .copy()
+    )
+
+
+def test_cpu_resident_mixed_fp32_fp64_ops_and_external_weights(
+    tmp_path: Path, required_native_cxx: typing.Any
+) -> None:
+    """Verify trig, where, concat, gather, scatter_add, runtime scatter/max, and resident weights."""
+    n, e, c, d, c2 = (
+        _idx("n", 5),
+        _idx("e", 8),
+        _idx("c", 4),
+        _idx("d", 4),
+        _idx("c2", 8),
+    )
+    x = input_tensor("x", _spec((e, c), dtype="float32"))
+    w = input_tensor("w", _spec((c, d), dtype="float32"))
+    b = input_tensor("b", _spec((d,), dtype="float32"))
+    big = input_tensor("big", _spec((d,), dtype="float64"))
+    src = input_tensor("src", _spec((e,), dtype="int64"))
+    mask = input_tensor("mask", _spec((e, d), dtype="bool"))
+
+    # Mix direct GEMM, trig, atan2, where, cast, concat, gather, scatter_add, runtime scatter/max.
+    x_d = reshape(x, (e, d))
+    proj = einsum("ec,cd->ed", x, w)
+    trig = add(sin(proj), cos(x_d), tanh(proj))
+    ang = atan2(trig, add(x_d, proj))
+    cond = logical_and(compare("greater", x_d, proj), logical_not(mask))
+    sel = where(cond, ang, stop_gradient(trig))
+    # Contiguous scatter_add + non-contiguous gather + concat
+    g = gather(sel, 1, (3, 1, 0, 2))
+    joined = concat((sel, g), 1, c2)
+    sc = scatter_add(slice_tensor(joined, ((0, 8), (0, 4))), 1, (2, 3, 4, 5), c2)
+    # Runtime indexed select + scatter_add + max
+    node_sum = runtime_indexed_scatter_add(sel, ((0, src),), (n, d))
+    picked = runtime_indexed_select(node_sum, ((0, src),), e)
+    init_max = reduce_sum(multiply(picked, sel), (0,))
+    node_max = runtime_indexed_max(node_sum, multiply(sel, picked), ((0, src),))
+    # Cast FP32 -> FP64 energy + range-safe FP64 scaled_bilinear on 1e160-scale operands
+    energy = add(
+        reduce_sum(cast(add(node_sum, node_max), "float64"), (0, 1)),
+        reduce_sum(cast(multiply(b, init_max), "float64"), (0,)),
+    )
+    sb = scaled_bilinear(
+        big,
+        add(big, big),
+        big,
+        add(big, big),
+        big,
+        add(big, big),
+    )
+
+    prog = optimize(Program({"energy": energy, "sc": sc, "sb": sb}))
+    plan = plan_cuda(prog, TARGET, schedule=SCHED)
+
+    rng = np.random.default_rng(101)
+    weights = {
+        "w": (rng.standard_normal((4, 4)) * 0.4).astype(np.float32),
+        "b": (rng.uniform(0.5, 1.5, size=(4,))).astype(np.float32),
+    }
+    bundle = pack_cpu_resident_bundle(
+        plan, weight_feeds=weights, out_dir=tmp_path / "exported"
+    )
+    assert (tmp_path / "exported" / "weights.bin").read_bytes() == bundle.weights_blob
+    assert (
+        hashlib.sha256(bundle.weights_blob).hexdigest()
+        == bundle.manifest["weights_bin"]["sha256"]
+    )
+    assert (
+        json.loads((tmp_path / "exported" / "manifest.json").read_text())["format"]
+        == "gqc-cpu-resident-v1"
+    )
+    assert bundle.manifest["gemm_steps"] >= 1
+
+    lib = _compile_resident_so(bundle, tmp_path, required_native_cxx)
+    ctx = lib.gqc_model_create()
+    try:
+        # Must refuse run before weights.bin is loaded.
+        assert lib.gqc_model_run(ctx) == -2
+        # Must reject wrong blob length.
+        blob_buf = (ctypes.c_ubyte * len(bundle.weights_blob)).from_buffer_copy(
+            bundle.weights_blob
+        )
+        assert (
+            lib.gqc_model_load_weights(ctx, blob_buf, len(bundle.weights_blob) - 1)
+            == -1
+        )
+        # Load weights ONCE.
+        assert lib.gqc_model_load_weights(ctx, blob_buf, len(bundle.weights_blob)) == 0
+        arena_addr = lib.gqc_model_arena_ptr(ctx)
+
+        # Evaluate twice with different dynamic inputs while weights remain resident.
+        for trial in range(2):
+            dyn = {
+                "x": (rng.standard_normal((8, 4)) * 0.5).astype(np.float32),
+                "big": (rng.uniform(0.5, 2.0, size=(4,)) * 1e160).astype(np.float64),
+                "src": rng.integers(0, 5, size=(8,), dtype=np.int64),
+                "mask": (rng.random((8, 4)) > 0.5),
+            }
+            for name, arr in dyn.items():
+                _write_arena(arena_addr, bundle.manifest["dynamic_inputs"][name], arr)
+            assert lib.gqc_model_run(ctx) == 0, f"failed on trial {trial}"
+
+            ref = execute(prog, {**weights, **dyn}).outputs
+            for out_name, tol in (("energy", 1e-5), ("sc", 1e-5), ("sb", 1e-12)):
+                got = _read_arena(arena_addr, bundle.manifest["outputs"][out_name])
+                np.testing.assert_allclose(got, ref[out_name], rtol=tol, atol=tol)
+    finally:
+        lib.gqc_model_destroy(ctx)
+
+
+@pytest.mark.parametrize("dtype", ("float32", "float64"))
+def test_cpu_resident_direct_and_swapped_gemm_variants_and_ad(
+    tmp_path: Path, required_native_cxx: typing.Any, dtype: str
+) -> None:
+    """Verify batched direct/direct-swap GEMM variants and reverse-mode AD vs finite differences."""
+    b, m, k, n = _idx("b", 3), _idx("m", 5), _idx("k", 4), _idx("n", 6)
+    a = input_tensor("a", _spec((b, m, k), dtype=dtype, differentiable=True))
+    w = input_tensor("w", _spec((b, k, n), dtype=dtype, differentiable=False))
+    # Forward: batched NN GEMM followed by tanh and sum -> reverse AD exercises direct-swap GEMM.
+    y = tanh(einsum("bmk,bkn->bmn", a, w))
+    loss = reduce_sum(multiply(y, y), (0, 1, 2))
+    primal = Program({"loss": loss})
+    rev = transpose_program(primal, ("loss",), inputs=("a",)).program
+    rev_inputs = {node.attrs["name"]: node for node in rev.nodes if node.op == "input"}
+    from generativeqc_compiler.tensor import ad_program
+
+    rebuilt = ad_program._rebuild(
+        primal,
+        {
+            node: rev_inputs[node.attrs["name"]]
+            for node in primal.nodes
+            if node.op == "input"
+        },
+    )
+    combined = optimize(
+        Program(
+            {"loss": rebuilt.outputs["loss"], "grad_a": rev.outputs["bar_a"]},
+            tuple(dict.fromkeys([*rebuilt.nodes, *rev.nodes])),
+        )
+    )
+    plan = plan_cuda(combined, TARGET, schedule=SCHED)
+    rng = np.random.default_rng(202)
+    dt = np.dtype(dtype)
+    w_val = (rng.standard_normal((3, 4, 6)) * 0.3).astype(dt)
+    a_val = (rng.standard_normal((3, 5, 4)) * 0.3).astype(dt)
+
+    bundle = pack_cpu_resident_bundle(plan, weight_feeds={"w": w_val})
+    assert bundle.manifest["gemm_steps"] >= 2
+    lib = _compile_resident_so(bundle, tmp_path / dtype, required_native_cxx)
+    ctx = lib.gqc_model_create()
+    try:
+        blob_buf = (ctypes.c_ubyte * len(bundle.weights_blob)).from_buffer_copy(
+            bundle.weights_blob
+        )
+        assert lib.gqc_model_load_weights(ctx, blob_buf, len(bundle.weights_blob)) == 0
+        arena_addr = lib.gqc_model_arena_ptr(ctx)
+        _write_arena(arena_addr, bundle.manifest["dynamic_inputs"]["a"], a_val)
+        _write_arena(
+            arena_addr,
+            bundle.manifest["dynamic_inputs"]["bar_loss"],
+            np.array(1.0, dtype=dt),
+        )
+        assert lib.gqc_model_run(ctx) == 0
+
+        got_loss = _read_arena(arena_addr, bundle.manifest["outputs"]["loss"])
+        got_grad = _read_arena(arena_addr, bundle.manifest["outputs"]["grad_a"])
+        ref = execute(
+            combined, {"a": a_val, "w": w_val, "bar_loss": np.array(1.0, dtype=dt)}
+        ).outputs
+        tol = 1e-5 if dtype == "float32" else 1e-12
+        np.testing.assert_allclose(got_loss, ref["loss"], rtol=tol, atol=tol)
+        np.testing.assert_allclose(got_grad, ref["grad_a"], rtol=tol, atol=tol)
+
+        # Independent central finite difference check in FP64.
+        if dtype == "float64":
+            eps = 1e-6
+            fd = np.zeros_like(a_val)
+            for idx in np.ndindex(a_val.shape):
+                ap, am = a_val.copy(), a_val.copy()
+                ap[idx] += eps
+                am[idx] -= eps
+                lp = float(execute(primal, {"a": ap, "w": w_val}).outputs["loss"])
+                lm = float(execute(primal, {"a": am, "w": w_val}).outputs["loss"])
+                fd[idx] = (lp - lm) / (2.0 * eps)
+            np.testing.assert_allclose(got_grad, fd, rtol=1e-8, atol=1e-8)
+    finally:
+        lib.gqc_model_destroy(ctx)
+
+
+def test_cpu_resident_error_diagnostics_and_guards(
+    tmp_path: Path, required_native_cxx: typing.Any
+) -> None:
+    """Verify NaN/bool input validation, div-by-zero, domain, and OOB index diagnostics."""
+    n = _idx("n", 4)
+    x = input_tensor("x", _spec((n,), dtype="float32"))
+    y = input_tensor("y", _spec((n,), dtype="float32"))
+    idx = input_tensor("idx", _spec((n,), dtype="int64"))
+    flag = input_tensor("flag", _spec((n,), dtype="bool"))
+
+    q = divide(sqrt(x), y)
+    picked = runtime_indexed_select(q, ((0, idx),), n)
+    out = where(flag, picked, y)
+    plan = plan_cuda(Program({"out": out}), TARGET, schedule=SCHED)
+    bundle = pack_cpu_resident_bundle(plan, prefix="diag_")
+    lib = _compile_resident_so(bundle, tmp_path, required_native_cxx, prefix="diag_")
+    ctx = lib.diag_model_create()
+    try:
+        arena_addr = lib.diag_model_arena_ptr(ctx)
+
+        def set_inputs(
+            xv: list[float], yv: list[float], iv: list[int], fv: list[int]
+        ) -> int:
+            _write_arena(
+                arena_addr,
+                bundle.manifest["dynamic_inputs"]["x"],
+                np.array(xv, dtype=np.float32),
+            )
+            _write_arena(
+                arena_addr,
+                bundle.manifest["dynamic_inputs"]["y"],
+                np.array(yv, dtype=np.float32),
+            )
+            _write_arena(
+                arena_addr,
+                bundle.manifest["dynamic_inputs"]["idx"],
+                np.array(iv, dtype=np.int64),
+            )
+            # Write raw uint8 bytes so non-canonical bool values (e.g. 2) can be injected.
+            flag_entry = bundle.manifest["dynamic_inputs"]["flag"]
+            raw = bytes(fv)
+            ctypes.memmove(arena_addr + flag_entry["arena_offset"], raw, len(raw))
+            return int(lib.diag_model_run(ctx))
+
+        assert (
+            set_inputs(
+                [1.0, 4.0, 9.0, 16.0], [1.0, 2.0, 3.0, 4.0], [0, 1, 2, 3], [1, 0, 1, 0]
+            )
+            == 0
+        )
+        # Non-finite input -> positive step error code
+        assert (
+            set_inputs(
+                [np.nan, 4.0, 9.0, 16.0],
+                [1.0, 2.0, 3.0, 4.0],
+                [0, 1, 2, 3],
+                [1, 0, 1, 0],
+            )
+            > 0
+        )
+        # Non-canonical bool byte -> positive step error code
+        assert (
+            set_inputs(
+                [1.0, 4.0, 9.0, 16.0], [1.0, 2.0, 3.0, 4.0], [0, 1, 2, 3], [1, 2, 1, 0]
+            )
+            > 0
+        )
+        # Division by zero -> negative error code in [-n, -1]
+        div_err = set_inputs(
+            [1.0, 4.0, 9.0, 16.0], [1.0, 0.0, 3.0, 4.0], [0, 1, 2, 3], [1, 0, 1, 0]
+        )
+        assert -len(plan.steps) <= div_err < 0
+        # Transcendental domain error (sqrt(-1)) -> negative code below -n
+        dom_err = set_inputs(
+            [-1.0, 4.0, 9.0, 16.0], [1.0, 2.0, 3.0, 4.0], [0, 1, 2, 3], [1, 0, 1, 0]
+        )
+        assert -2 * len(plan.steps) <= dom_err < -len(plan.steps)
+        # Runtime index out of bounds -> negative code below -2n
+        oob_err = set_inputs(
+            [1.0, 4.0, 9.0, 16.0], [1.0, 2.0, 3.0, 4.0], [0, 9, 2, 3], [1, 0, 1, 0]
+        )
+        assert oob_err < -2 * len(plan.steps)
+    finally:
+        lib.diag_model_destroy(ctx)
+
+
+def test_cpu_resident_rejects_invalid_prefix_unknown_and_nonfinite_weights() -> None:
+    """Validate emitter input/prefix guards and pack-time finite weight checks."""
+    n = _idx("n", 3)
+    x = input_tensor("x", _spec((n,), dtype="float32"))
+    plan = plan_cuda(Program({"y": add(x, x)}), TARGET, schedule=SCHED)
+
+    with pytest.raises(ValueError, match="prefix"):
+        emit_cpu_resident_source(plan, prefix="bad-prefix!")
+    with pytest.raises(ValueError, match="prefix"):
+        emit_cpu_resident_source(plan, prefix="gqc_\n")
+    with pytest.raises(ValueError, match="unknown static input"):
+        emit_cpu_resident_source(plan, static_input_names=("missing",))
+    with pytest.raises(ValueError, match="non-finite"):
+        pack_cpu_resident_bundle(
+            plan, weight_feeds={"x": np.array([1.0, np.inf, 2.0], dtype=np.float32)}
+        )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        pack_cpu_resident_bundle(
+            plan, weight_feeds={"x": np.array([1.0, 2.0], dtype=np.float32)}
+        )
+    # Reject non-int64 feeds for int64 weights and accept rank-0 scalar weights.
+    idx_in = input_tensor("idx", _spec((n,), dtype="int64"))
+    scalar_in = input_tensor("scale", _spec((), dtype="float32"))
+    picked_p = plan_cuda(
+        Program(
+            {
+                "y": runtime_indexed_select(x, ((0, idx_in),), n),
+                "s": add(scalar_in, scalar_in),
+            }
+        ),
+        TARGET,
+        schedule=SCHED,
+    )
+    with pytest.raises(ValueError, match="int64"):
+        pack_cpu_resident_bundle(
+            picked_p, weight_feeds={"idx": np.array([0.9, 1.0, 2.0], dtype=np.float64)}
+        )
+    rank0_bundle = pack_cpu_resident_bundle(
+        picked_p, weight_feeds={"scale": np.array(2.5, dtype=np.float32)}
+    )
+    assert rank0_bundle.manifest["weights_bin"]["weights"][0]["shape"] == []
+
+    # Reject plans whose arena_bytes exceed 32-bit std::size_t on the default target.
+    from dataclasses import replace
+
+    oversized = replace(plan, arena_bytes=1 << 32)
+    with pytest.raises(ValueError, match="32-bit std::size_t"):
+        emit_cpu_resident_source(oversized)
+
+
+@pytest.mark.parametrize("dtype", ("float32", "float64"))
+def test_cpu_resident_multi_input_einsum_and_fp64_accumulation(
+    tmp_path: Path, required_native_cxx: typing.Any, dtype: str
+) -> None:
+    """Verify host-C++17 multi-input einsum and FP64 accumulation on FP32 storage."""
+    from generativeqc_compiler.common.precision import PrecisionDirective
+    from generativeqc_compiler.tensor.precision import lower_precision
+
+    m, k = _idx("m", 2), _idx("k", 3)
+    in_dtype = "float64" if dtype == "float32" else dtype
+    a = input_tensor("a", _spec((m, k), dtype=in_dtype))
+    b = input_tensor("b", _spec((m, k), dtype=in_dtype))
+    c = input_tensor("c", _spec((m, k), dtype=in_dtype))
+    # 3-input einsum bypasses direct GEMM and exercises host-C++17 multiplication.
+    tri = einsum("mk,mk,mk->m", a, b, c)
+    red = reduce_sum(a, (1,))
+    prog = Program({"tri": tri, "red": red})
+    if dtype == "float32":
+        directive = PrecisionDirective(
+            "float32", "float32", "float64", qualification="unit/cpu-res-fp64-accum"
+        )
+        prog = lower_precision(
+            prog,
+            {
+                prog.debug_names[tri]: directive,
+                prog.debug_names[red]: directive,
+            },
+        )
+    plan = plan_cuda(prog, TARGET, schedule=SCHED)
+    bundle = pack_cpu_resident_bundle(plan, prefix="acc_")
+    lib = _compile_resident_so(
+        bundle, tmp_path / dtype, required_native_cxx, prefix="acc_"
+    )
+    ctx = lib.acc_model_create()
+    try:
+        arena_addr = lib.acc_model_arena_ptr(ctx)
+        dt = np.dtype(in_dtype)
+        av = np.array([[16777216.0, 1.0, -16777216.0], [1.0, 2.0, 3.0]], dtype=dt)
+        bv = np.ones((2, 3), dtype=dt)
+        cv = np.ones((2, 3), dtype=dt)
+        for name, arr in (("a", av), ("b", bv), ("c", cv)):
+            _write_arena(arena_addr, bundle.manifest["dynamic_inputs"][name], arr)
+        assert lib.acc_model_run(ctx) == 0
+        got_red = _read_arena(arena_addr, bundle.manifest["outputs"]["red"])
+        got_tri = _read_arena(arena_addr, bundle.manifest["outputs"]["tri"])
+        # FP64 accumulation preserves 16777216 + 1 - 16777216 == 1.0 even with FP32 storage.
+        np.testing.assert_allclose(
+            got_red, np.array([1.0, 6.0], dtype=dt), rtol=0, atol=0
+        )
+        np.testing.assert_allclose(
+            got_tri, np.array([1.0, 6.0], dtype=dt), rtol=0, atol=0
+        )
+    finally:
+        lib.acc_model_destroy(ctx)
+
+
+def test_cpu_resident_int64_narrowing_and_empty_select_validation(
+    tmp_path: Path, required_native_cxx: typing.Any
+) -> None:
+    """Reject 2**32 wrapping on int32-indexed plans and validate maps on empty select outputs."""
+    n, zero, one = _idx("n", 4), _idx("zero", 0), _idx("one", 1)
+    x = input_tensor("x", _spec((n,), dtype="float32"))
+    empty_src = input_tensor("empty_src", _spec((n, zero), dtype="float32"))
+    idx_wrap = input_tensor("idx_wrap", _spec((one,), dtype="int64"))
+    idx_empty = input_tensor("idx_empty", _spec((one,), dtype="int64"))
+
+    out_wrap = runtime_indexed_select(x, ((0, idx_wrap),), one)
+    out_empty = runtime_indexed_select(empty_src, ((0, idx_empty),), one)
+    plan = plan_cuda(
+        Program({"out_wrap": out_wrap, "out_empty": out_empty}),
+        TARGET,
+        schedule=SCHED,
+    )
+    bundle = pack_cpu_resident_bundle(plan, prefix="idx_")
+    assert bundle.manifest["index_type"] == "int32"
+    lib = _compile_resident_so(bundle, tmp_path, required_native_cxx, prefix="idx_")
+    ctx = lib.idx_model_create()
+    try:
+        arena_addr = lib.idx_model_arena_ptr(ctx)
+        _write_arena(
+            arena_addr,
+            bundle.manifest["dynamic_inputs"]["x"],
+            np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32),
+        )
+        # Valid maps succeed (including empty output).
+        _write_arena(
+            arena_addr,
+            bundle.manifest["dynamic_inputs"]["idx_wrap"],
+            np.array([0], dtype=np.int64),
+        )
+        _write_arena(
+            arena_addr,
+            bundle.manifest["dynamic_inputs"]["idx_empty"],
+            np.array([0], dtype=np.int64),
+        )
+        assert lib.idx_model_run(ctx) == 0
+        # 2**32 must fail bounds validation rather than narrowing to 0.
+        _write_arena(
+            arena_addr,
+            bundle.manifest["dynamic_inputs"]["idx_wrap"],
+            np.array([1 << 32], dtype=np.int64),
+        )
+        assert lib.idx_model_run(ctx) < -2 * len(plan.steps)
+        # Out-of-bounds map on empty (1, 0) output must still fail bounds validation.
+        _write_arena(
+            arena_addr,
+            bundle.manifest["dynamic_inputs"]["idx_wrap"],
+            np.array([0], dtype=np.int64),
+        )
+        _write_arena(
+            arena_addr,
+            bundle.manifest["dynamic_inputs"]["idx_empty"],
+            np.array([9], dtype=np.int64),
+        )
+        assert lib.idx_model_run(ctx) < -2 * len(plan.steps)
+    finally:
+        lib.idx_model_destroy(ctx)
+
+
+def test_cpu_resident_rejects_non_c_contiguous_layout() -> None:
+    """Reject plans with non-C-contiguous materialized producer layouts before emission."""
+    b, m, k, n = _idx("b", 2), _idx("m", 3), _idx("k", 4), _idx("n", 5)
+    a = input_tensor("a", _spec((m, b, k), dtype="float64"))
+    w = input_tensor("w", _spec((b, k, n), dtype="float64"))
+    prod_t = multiply(a, a)
+    out = einsum("mbk,bkn->bmn", prod_t, w)
+    plan = plan_cuda(
+        Program({"out": out}),
+        TARGET,
+        schedule=TensorSchedule(views=True, fuse=False, direct_gemm=True, layouts=True),
+    )
+    assert any(
+        not s.virtual and s.layout is not None and not s.layout.is_c_contiguous
+        for s in plan.steps
+    ), "expected planner to materialize at least one non-C-contiguous layout"
+    with pytest.raises(ValueError, match="C-contiguous"):
+        emit_cpu_resident_source(plan)
+
+
+def test_cpu_resident_fp16_weights_roundtrip(
+    tmp_path: Path, required_native_cxx: typing.Any
+) -> None:
+    """Verify FP16 wire compression halves float32 weights.bin and unpacks bit-exact IEEE-754."""
+    m, k, n = _idx("m", 4), _idx("k", 8), _idx("n", 6)
+    x = input_tensor("x", _spec((m, k), dtype="float32"))
+    w = input_tensor("w", _spec((k, n), dtype="float32"))
+    out = einsum("mk,kn->mn", x, w)
+    prog = optimize(Program({"out": out}))
+    plan = plan_cuda(prog, TARGET, schedule=SCHED)
+
+    # Exercise normal, negative, zero, and subnormal binary16 weights.
+    rng = np.random.default_rng(77)
+    w_f32 = rng.standard_normal((8, 6)).astype(np.float32)
+    w_f32[0, 0] = 0.0
+    w_f32[0, 1] = -0.0
+    w_f32[0, 2] = np.float32(5.9604645e-8)  # binary16 smallest subnormal
+    w_f32[0, 3] = np.float32(-1.5e-5)  # negative binary16 subnormal
+    w_f16_ref = w_f32.astype(np.float16).astype(np.float32)
+
+    bundle_f32 = pack_cpu_resident_bundle(
+        plan, weight_feeds={"w": w_f32}, weight_storage_dtype="float32"
+    )
+    bundle_f16 = pack_cpu_resident_bundle(
+        plan, weight_feeds={"w": w_f32}, weight_storage_dtype="float16"
+    )
+    assert len(bundle_f16.weights_blob) * 2 == len(bundle_f32.weights_blob)
+    assert (
+        bundle_f16.manifest["weights_bin"]["weights"][0]["storage_dtype"] == "float16"
+    )
+
+    lib = _compile_resident_so(bundle_f16, tmp_path, required_native_cxx)
+    ctx = lib.gqc_model_create()
+    try:
+        blob_buf = (ctypes.c_ubyte * len(bundle_f16.weights_blob)).from_buffer_copy(
+            bundle_f16.weights_blob
+        )
+        assert (
+            lib.gqc_model_load_weights(ctx, blob_buf, len(bundle_f16.weights_blob)) == 0
+        )
+        arena_addr = lib.gqc_model_arena_ptr(ctx)
+        x_val = rng.standard_normal((4, 8)).astype(np.float32)
+        _write_arena(arena_addr, bundle_f16.manifest["dynamic_inputs"]["x"], x_val)
+        assert lib.gqc_model_run(ctx) == 0
+        got = _read_arena(arena_addr, bundle_f16.manifest["outputs"]["out"])
+        np.testing.assert_allclose(got, x_val @ w_f16_ref, rtol=1e-6, atol=1e-6)
+    finally:
+        lib.gqc_model_destroy(ctx)
+
+
+@pytest.mark.parametrize("weight_storage_dtype", ("float32", "float16"))
+def test_cpu_resident_dynamic_graph_energy_and_forces_ad(
+    tmp_path: Path, required_native_cxx: typing.Any, weight_storage_dtype: str
+) -> None:
+    """Compile one symbolic-(N, E) reverse-AD GNN and verify arbitrary sizes (including E=0)."""
+    from generativeqc_compiler.tensor import ad_program
+    from generativeqc_compiler.tensor.cpu_resident_dynamic_emit import (
+        pack_cpu_resident_dynamic_bundle,
+    )
+
+    def build_gnn_program(n_atoms: int, n_edges: int) -> Program:
+        n_idx = Index("n", IndexSpace("node_space", "matrix", n_atoms))
+        e_idx = Index("e", IndexSpace("edge_space", "matrix", n_edges))
+        d3 = _idx("d3", 3)
+        h_idx = _idx("h", 8)
+        k_idx = _idx("k", 8)
+        t_idx = _idx("t", 4)
+
+        coords = input_tensor(
+            "coords", _spec((n_idx, d3), dtype="float32", differentiable=True)
+        )
+        src = input_tensor("src", _spec((e_idx,), dtype="int64"))
+        dst = input_tensor("dst", _spec((e_idx,), dtype="int64"))
+        atype = input_tensor("atype", _spec((n_idx,), dtype="int64"))
+        emb_w = input_tensor("emb_w", _spec((t_idx, h_idx), dtype="float32"))
+        w1 = input_tensor("w1", _spec((d3, h_idx), dtype="float32"))
+        w2 = input_tensor("w2", _spec((h_idx, k_idx), dtype="float32"))
+        w_out = input_tensor("w_out", _spec((k_idx,), dtype="float32"))
+
+        c_src = runtime_indexed_select(coords, ((0, src),), e_idx)
+        c_dst = runtime_indexed_select(coords, ((0, dst),), e_idx)
+        edge_vec = add(c_src, c_dst, coefficients=(1, -1))
+        edge_feat = tanh(einsum("ed,dh->eh", edge_vec, w1))
+        node_emb = runtime_indexed_select(emb_w, ((0, atype),), n_idx)
+        # Exercise runtime_indexed_max (stopped gradient) + runtime_indexed_scatter_add
+        node_max = stop_gradient(runtime_indexed_max(node_emb, edge_feat, ((0, dst),)))
+        msg = runtime_indexed_scatter_add(edge_feat, ((0, dst),), (n_idx, h_idx))
+        h = sin(einsum("nh,hk->nk", add(node_emb, msg, node_max), w2))
+        atom_e = einsum("nh,h->n", h, w_out)
+        energy = reduce_sum(cast(atom_e, "float64"), (0,))
+        primal = Program({"energy": energy})
+        rev = transpose_program(primal, ("energy",), inputs=("coords",)).program
+        rev_inputs = {nd.attrs["name"]: nd for nd in rev.nodes if nd.op == "input"}
+        rebuilt = ad_program._rebuild(
+            primal,
+            {
+                nd: rev_inputs[nd.attrs["name"]]
+                for nd in primal.nodes
+                if nd.op == "input"
+            },
+        )
+        grad_node = rev.outputs[next(iter(rev.outputs))]
+        seed_name = next(
+            nd.attrs["name"]
+            for nd in rev.nodes
+            if nd.op == "input"
+            and nd.attrs["name"]
+            not in {n.attrs["name"] for n in primal.nodes if n.op == "input"}
+        )
+        return optimize(
+            Program(
+                {"energy": rebuilt.outputs["energy"], "grad_coords": grad_node},
+                tuple(dict.fromkeys((*rebuilt.nodes, *rev.nodes))),
+                provenance={"seed": seed_name},
+            )
+        )
+
+    # Trace ONCE at prime sentinel extents (N=7, E=13).
+    prog_trace = build_gnn_program(7, 13)
+    seed_name = prog_trace.provenance["seed"]
+    plan = plan_cuda(prog_trace, TARGET, schedule=SCHED)
+
+    rng = np.random.default_rng(2026)
+    weights = {
+        "emb_w": (rng.standard_normal((4, 8)) * 0.4).astype(np.float32),
+        "w1": (rng.standard_normal((3, 8)) * 0.4).astype(np.float32),
+        "w2": (rng.standard_normal((8, 8)) * 0.3).astype(np.float32),
+        "w_out": (rng.standard_normal((8,)) * 0.5).astype(np.float32),
+        seed_name: np.array(1.0, dtype=np.float64),
+    }
+
+    bundle = pack_cpu_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={
+            "coords": {0: "N"},
+            "atype": {0: "N"},
+            "src": {0: "E"},
+            "dst": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        weight_feeds=weights,
+        weight_storage_dtype=weight_storage_dtype,
+        prefix="dyn_",
+    )
+    assert bundle.manifest["format"] == "gqc-cpu-resident-v2-dynamic"
+    assert bundle.manifest["gemm_steps"] >= 2
+
+    src_path = tmp_path / f"dyn_{weight_storage_dtype}.cpp"
+    src_path.write_text(bundle.cpp_source, encoding="utf-8")
+    so = required_native_cxx.build_shared(
+        [src_path],
+        tmp_path / f"dyn_{weight_storage_dtype}.so",
+        compile_args=["-std=c++17", "-O2", "-I", str(ROOT / "src" / "tensor")],
+    )
+    lib = ctypes.CDLL(str(so))
+    lib.dyn_model_create.restype = ctypes.c_void_p
+    lib.dyn_model_destroy.argtypes = [ctypes.c_void_p]
+    lib.dyn_model_load_weights.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.dyn_model_load_weights.restype = ctypes.c_int
+    lib.dyn_model_prepare.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    lib.dyn_model_prepare.restype = ctypes.c_int
+    lib.dyn_model_slot_ptr.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.dyn_model_slot_ptr.restype = ctypes.c_void_p
+    lib.dyn_model_slot_bytes.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.dyn_model_slot_bytes.restype = ctypes.c_size_t
+    lib.dyn_model_run.argtypes = [ctypes.c_void_p]
+    lib.dyn_model_run.restype = ctypes.c_int
+
+    # Effective reference weights after FP16 quantization if enabled.
+    ref_weights = {
+        k: (
+            v.astype(np.float16).astype(np.float32)
+            if (weight_storage_dtype == "float16" and v.dtype == np.float32)
+            else v
+        )
+        for k, v in weights.items()
+    }
+
+    ctx = lib.dyn_model_create()
+    try:
+        blob_buf = (ctypes.c_ubyte * len(bundle.weights_blob)).from_buffer_copy(
+            bundle.weights_blob
+        )
+        assert lib.dyn_model_load_weights(ctx, blob_buf, len(bundle.weights_blob)) == 0
+        # Must fail before prepare().
+        assert lib.dyn_model_run(ctx) == -3
+
+        dyn_inputs = bundle.manifest["dynamic_inputs"]
+        out_meta = bundle.manifest["outputs"]
+
+        for n_atoms, n_edges in ((1, 0), (3, 6), (19, 76), (4, 10)):
+            syms = (ctypes.c_int32 * 2)(n_atoms, n_edges)
+            assert lib.dyn_model_prepare(ctx, syms, 2) == 0
+
+            coords_v = (rng.standard_normal((n_atoms, 3)) * 1.2).astype(np.float32)
+            atype_v = rng.integers(0, 4, size=(n_atoms,), dtype=np.int64)
+            src_v = rng.integers(0, n_atoms, size=(n_edges,), dtype=np.int64)
+            dst_v = rng.integers(0, n_atoms, size=(n_edges,), dtype=np.int64)
+
+            feeds = {"coords": coords_v, "atype": atype_v, "src": src_v, "dst": dst_v}
+            for name, arr in feeds.items():
+                slot = dyn_inputs[name]["slot"]
+                raw = np.ascontiguousarray(arr).tobytes()
+                assert lib.dyn_model_slot_bytes(ctx, slot) == len(raw)
+                if len(raw):
+                    ptr = lib.dyn_model_slot_ptr(ctx, slot)
+                    assert ptr
+                    ctypes.memmove(ptr, raw, len(raw))
+
+            assert lib.dyn_model_run(ctx) == 0
+
+            def read_slot(name: str, shape: tuple[int, ...]) -> np.ndarray:
+                slot = out_meta[name]["slot"]
+                nbytes = lib.dyn_model_slot_bytes(ctx, slot)
+                buf = (ctypes.c_ubyte * nbytes)()
+                if nbytes:
+                    ctypes.memmove(buf, lib.dyn_model_slot_ptr(ctx, slot), nbytes)
+                return (
+                    np.frombuffer(buf, dtype=np.dtype(out_meta[name]["dtype"]))
+                    .reshape(shape)
+                    .copy()
+                )
+
+            got_e = read_slot("energy", ())
+            got_g = read_slot("grad_coords", (n_atoms, 3))
+
+            if n_edges > 0:
+                ref_prog = build_gnn_program(n_atoms, n_edges)
+                ref = execute(ref_prog, {**ref_weights, **feeds}).outputs
+                np.testing.assert_allclose(got_e, ref["energy"], rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(
+                    got_g, ref["grad_coords"], rtol=1e-4, atol=1e-4
+                )
+            else:
+                # Zero edges: isolated atom energy must be finite and force identically zero.
+                assert np.isfinite(got_e)
+                np.testing.assert_array_equal(
+                    got_g, np.zeros((n_atoms, 3), dtype=np.float32)
+                )
+    finally:
+        lib.dyn_model_destroy(ctx)
