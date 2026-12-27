@@ -3,7 +3,7 @@
 Third-party pure Array API models (such as ``deepmd.dpmodel`` DPA4 and DPA4C)
 dispatch array operations through ``array_api_compat.array_namespace(...)``.
 Binding :class:`ArrayApiTracer` via
-:func:`generativeqc_compiler.array_api.array.array_namespace_context` routes
+:func:`generative_compiler.array_api.array.array_namespace_context` routes
 those operations straight into GenerativeQC's ``TensorIR`` graph, automatically
 externalizing large model parameter arrays as named static inputs for
 ``weights.bin`` and applying reverse-mode AD (``transpose_program``) to derive
@@ -21,9 +21,10 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 import numpy as np
-from generativeqc_compiler.array_api import namespace as ns
-from generativeqc_compiler.array_api.array import SymbolicArray
-from generativeqc_compiler.tensor import (
+
+from generative_compiler.array_api import namespace as ns
+from generative_compiler.array_api.array import SymbolicArray
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -33,7 +34,7 @@ from generativeqc_compiler.tensor import (
     optimize,
     transpose_program,
 )
-from generativeqc_compiler.tensor import ir as tensor_ir
+from generative_compiler.tensor import ir as tensor_ir
 
 # Finite sentinel replacing ``-inf`` masks inside softmax/log-sum-exp so
 # TensorIR's strict IEEE finite checks stay green while ``exp(-1e30) == 0``.
@@ -376,7 +377,7 @@ class ArrayApiTracer:
     """
 
     __array_api_version__ = "2025.12"
-    __name__ = "generativeqc.mlip.array_api_trace"
+    __name__ = "generative_compiler.mlip.array_api_trace"
 
     bool = "bool"
     int64 = "int64"
@@ -2748,9 +2749,11 @@ def fold_static_weight_subgraphs(
     used_names = set(feeds_out.keys())
     next_id = 0
     for i, nd in enumerate(boundaries):
-        arr = np.ascontiguousarray(
-            np.asarray(eval_res[f"_sf_{i}"], dtype=np.dtype(nd.spec.dtype))
-        )
+        arr = np.asarray(eval_res[f"_sf_{i}"], dtype=np.dtype(nd.spec.dtype))
+        if arr.ndim > 0:
+            arr = np.ascontiguousarray(arr)
+        else:
+            arr = arr.reshape(())
         while f"w_folded_{next_id}" in used_names:
             next_id += 1
         wname = f"w_folded_{next_id}"

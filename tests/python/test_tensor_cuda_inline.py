@@ -4,7 +4,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -18,7 +18,7 @@ from generativeqc_compiler.tensor import (
     reshape,
     slice_tensor,
 )
-from generativeqc_compiler.tensor.cuda_inline import (
+from generative_compiler.tensor.cuda_inline import (
     exact_cuda_literal,
     lower_inline_cuda_output,
 )
@@ -231,7 +231,7 @@ def test_inline_cuda_preserves_bound_expression_precedence(
     import shutil
     import subprocess
 
-    from generativeqc_compiler.tensor import einsum
+    from generative_compiler.tensor import einsum
 
     compiler = shutil.which("c++")
     if compiler is None:

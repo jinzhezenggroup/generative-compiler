@@ -1,6 +1,6 @@
 """Symbolic dynamic-extent CPU/WASM resident AOT emitter for planned TensorIR programs.
 
-Extends :mod:`generativeqc_compiler.tensor.cpu_resident_emit` so a single compiled
+Extends :mod:`generative_compiler.tensor.cpu_resident_emit` so a single compiled
 C++17 / WebAssembly module evaluates arbitrary runtime outer dimensions (for
 example, variable atom counts ``N`` and directed edge counts ``E`` in graph
 potentials) without padding waste or per-size recompilation.
@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from math import prod
 from pathlib import Path
 
-from generativeqc_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
+from generative_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
 
 from .cpu_resident_emit import (
     _PREFIX_RE,
@@ -746,7 +746,7 @@ def propagate_symbolic_shapes(
             # First unify any broadcast-created static axes on shared labels.
             label_sym: dict[str, SymDim] = {}
             for ch, labels in zip(args, a["labels"], strict=True):
-                for ax, (lbl, d) in enumerate(zip(labels, sym_shapes[ch], strict=True)):
+                for _ax, (lbl, d) in enumerate(zip(labels, sym_shapes[ch], strict=True)):
                     if not d.is_static:
                         if lbl in label_sym and label_sym[lbl] != d:
                             raise ValueError(

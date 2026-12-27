@@ -1,6 +1,6 @@
 """Deterministic, fail-closed persistent schedule cache for lowering bindings.
 
-This module stores verified :class:`~generativeqc_compiler.common.lowering_selection.LoweringBinding`
+This module stores verified :class:`~generative_compiler.common.lowering_selection.LoweringBinding`
 decisions on disk keyed by semantic IR identity, target capabilities, shape
 bucket, provider versions, and precision contract.  It performs **zero** GPU
 probing, compilation, or network I/O and obeys all compiler-layer ownership
@@ -13,7 +13,7 @@ boundaries:
   integrity hashes all return a clean miss rather than silently admitting a
   stale or unauthorized schedule.
 - Cache entries never override admission legality or strict-precision fallback
-  guarantees: :func:`~generativeqc_compiler.common.lowering_selection.select_lowering_binding`
+  guarantees: :func:`~generative_compiler.common.lowering_selection.select_lowering_binding`
   still verifies that the cached candidate is admitted among the current
   request's legal candidates before replaying it.
 """

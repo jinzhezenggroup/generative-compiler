@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
 
-from generativeqc_compiler.tensor.ir import Node
+from generative_compiler.tensor.ir import Node
 
 ExactScalar: typing.TypeAlias = int | str | Fraction
 

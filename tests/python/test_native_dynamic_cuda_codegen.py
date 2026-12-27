@@ -14,7 +14,7 @@ import subprocess
 from typing import TYPE_CHECKING
 
 import numpy as np
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -32,7 +32,7 @@ from generativeqc_compiler.tensor import (
     slice_tensor,
     transpose,
 )
-from generativeqc_compiler.tensor import native_dynamic as dynamic
+from generative_compiler.tensor import native_dynamic as dynamic
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -645,7 +645,7 @@ def test_emit_coord_decode_compound_flat_expr_precedence(
     tmp_path: Path, required_native_cxx: NativeCxx
 ) -> None:
     """Compound flat index expressions must parenthesize cleanly in single-axis decode."""
-    from generativeqc_compiler.tensor import native_dynamic_cuda
+    from generative_compiler.tensor import native_dynamic_cuda
 
     blocks: list[str] = []
     for axis in range(3):

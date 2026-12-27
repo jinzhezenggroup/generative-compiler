@@ -9,12 +9,12 @@ from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import pytest
-from generativeqc_compiler.common.cuda_target import cuda_target_info
-from generativeqc_compiler.common.specialization import (
+from generative_compiler.common.cuda_target import cuda_target_info
+from generative_compiler.common.specialization import (
     CompilationIdentity,
     TargetCapabilities,
 )
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -22,17 +22,17 @@ from generativeqc_compiler.tensor import (
     einsum,
     input_tensor,
 )
-from generativeqc_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
-from generativeqc_compiler.tensor.scf import density_program
-from generativeqc_compiler.tensor.structured_routes import (
+from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generative_compiler.tensor.scf import density_program
+from generative_compiler.tensor.structured_routes import (
     bind_structured_route,
     structured_cuda_routes,
 )
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.tensor.cuda_plan import TensorPlan
-    from generativeqc_compiler.tensor.ir import Node
-    from generativeqc_compiler.tensor.structured_routes import StructuredRoute
+    from generative_compiler.tensor.cuda_plan import TensorPlan
+    from generative_compiler.tensor.ir import Node
+    from generative_compiler.tensor.structured_routes import StructuredRoute
 
 SOURCE = sha256(b"test-candidate-only-source-identity").hexdigest()
 

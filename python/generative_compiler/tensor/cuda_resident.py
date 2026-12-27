@@ -1,7 +1,7 @@
 """Resident execution over the #146 owner with pinned planned spans.
 
 This module owns the host-side contract of the resident ABI emitted by
-:mod:`generativeqc_compiler.tensor.cuda_resident_emit`. Storage, compilation and
+:mod:`generative_compiler.tensor.cuda_resident_emit`. Storage, compilation and
 device lifetime remain #146's; this layer only pins named spans, uploads
 each input once, evaluates the *same* generated program repeatedly without
 per-call staging, and downloads a *named* output when the caller asks for it.
@@ -27,24 +27,24 @@ from pathlib import Path
 
 import numpy as np
 
-from generativeqc_compiler.common.capture import GRAPH_MODES, _GraphMetrics
-from generativeqc_compiler.common.cuda_runtime import _Metrics
-from generativeqc_compiler.common.native_call import checked_native_call
-from generativeqc_compiler.common.paths import asset_path
-from generativeqc_compiler.common.provenance import (
+from generative_compiler.common.capture import GRAPH_MODES, _GraphMetrics
+from generative_compiler.common.cuda_runtime import _Metrics
+from generative_compiler.common.native_call import checked_native_call
+from generative_compiler.common.paths import asset_path
+from generative_compiler.common.provenance import (
     atomic_json,
     canonical_hash,
     file_hash,
 )
-from generativeqc_compiler.tensor.cuda_dtype import compile_options
-from generativeqc_compiler.tensor.cuda_execute import (
+from generative_compiler.tensor.cuda_dtype import compile_options
+from generative_compiler.tensor.cuda_execute import (
     _PREPARATION_LOCK,
     CudaArtifact,
     CudaExecution,
     PreparedCuda,
     compile_cuda,
 )
-from generativeqc_compiler.tensor.cuda_resident_emit import resident_source
+from generative_compiler.tensor.cuda_resident_emit import resident_source
 
 if typing.TYPE_CHECKING:
     from typing_extensions import override as _override
@@ -70,7 +70,7 @@ def _resident_dependency_logical_name(
     be admitted as part of the compiler's reproducible source inventory.
     Optional roots make the checkout/wheel layouts executable CPU contracts.
     """
-    from generativeqc_compiler.common.paths import PACKAGE, source_root
+    from generative_compiler.common.paths import PACKAGE, source_root
 
     target = Path(path).resolve()
     package = (PACKAGE if package_root is None else Path(package_root)).resolve()
@@ -81,7 +81,7 @@ def _resident_dependency_logical_name(
     else:
         if relative.parts and relative.parts[0] == "assets":
             return Path(*relative.parts[1:]).as_posix()
-        return f"python/generativeqc_compiler/{relative.as_posix()}"
+        return f"python/generative_compiler/{relative.as_posix()}"
 
     if checkout_root is None:
         try:
@@ -125,7 +125,7 @@ def compile_resident(
         != base.metadata["identity"]["generated"]
     ):
         raise ValueError("ordinary generated source identity mismatch")
-    import generativeqc_compiler.tensor.cuda_resident_emit as emit_module
+    import generative_compiler.tensor.cuda_resident_emit as emit_module
 
     source = resident_source(plan, extension=extension, embed_static_data=False)
     base_static = base.library.parent / "static.bin"

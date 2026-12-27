@@ -68,7 +68,7 @@ def build_robust_df_pair_program(n_aux: int, n_rows: int, n_cols: int) -> Progra
                 fit_left, raw_left, fit_right, raw_right, metric
             )
         },
-        provenance={"owner": "generativeqc_compiler.tensor.robust_density_fit"},
+        provenance={"owner": "generative_compiler.tensor.robust_density_fit"},
     )
 
 

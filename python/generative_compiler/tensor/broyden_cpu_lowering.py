@@ -13,7 +13,7 @@ from .ordered_history_emit import CorrectionBindings, ReturnStatusFailure
 from .ordered_history_gram import GramBindings
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringCandidate
+    from generative_compiler.common.lowering_provider import LoweringCandidate
 
 
 def broyden_cpu_correction_bindings() -> CorrectionBindings:

@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringRequest
+    from generative_compiler.common.lowering_provider import LoweringRequest
 
     from .ir import Node
     from .lowering import TensorLoweringAdapter

@@ -12,11 +12,11 @@ import typing
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 
-from generativeqc_compiler.common import cpp_adapter as _cpp_adapter
-from generativeqc_compiler.common.cuda_adapter import CudaCompilerAdapter
-from generativeqc_compiler.common.cuda_resources import parse_resources
-from generativeqc_compiler.common.cuda_runtime import CudaArtifact
-from generativeqc_compiler.common.provenance import (
+from generative_compiler.common import cpp_adapter as _cpp_adapter
+from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
+from generative_compiler.common.cuda_resources import parse_resources
+from generative_compiler.common.cuda_runtime import CudaArtifact
+from generative_compiler.common.provenance import (
     atomic_json,
     canonical_hash,
     file_hash,

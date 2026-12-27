@@ -25,26 +25,26 @@ from pathlib import Path
 
 import numpy as np
 
-from generativeqc_compiler.common.capture import (
+from generative_compiler.common.capture import (
     GRAPH_MODES,
     MAX_CAPTURE_LAUNCHES,
     CaptureContract,
     _GraphMetrics,
 )
-from generativeqc_compiler.common.cuda_resources import parse_resources
-from generativeqc_compiler.common.cuda_runtime import (
+from generative_compiler.common.cuda_resources import parse_resources
+from generative_compiler.common.cuda_runtime import (
     _PREPARATION_LOCK,
     CudaArtifact,
     _Metrics,
 )
-from generativeqc_compiler.common.execution import CompiledExecutionIdentity
-from generativeqc_compiler.common.paths import LAYOUT_VERSION, asset_path, source_hashes
-from generativeqc_compiler.common.provenance import (
+from generative_compiler.common.execution import CompiledExecutionIdentity
+from generative_compiler.common.paths import LAYOUT_VERSION, asset_path, source_hashes
+from generative_compiler.common.provenance import (
     atomic_json,
     canonical_hash,
     file_hash,
 )
-from generativeqc_compiler.common.specialization import (
+from generative_compiler.common.specialization import (
     CompilationIdentity,
     GuardPredicate,
     SpecializationGuard,
@@ -66,8 +66,8 @@ from .cuda_plan import (
 if typing.TYPE_CHECKING:
     from typing_extensions import Self
 
-    from generativeqc_compiler.common.cuda_adapter import CudaCompilerAdapter
-    from generativeqc_compiler.common.resources import ResourcePlan
+    from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
+    from generative_compiler.common.resources import ResourcePlan
 
     from .ir import Node
 
@@ -438,7 +438,7 @@ class PreparedCuda:
             raise ValueError("resource owner requires a global plan")
         if file_hash(artifact.library) != artifact.metadata.get("binary_sha256"):
             raise ValueError("tensor artifact binary hash mismatch")
-        from generativeqc_compiler.common.resources import ResourceAllocationError
+        from generative_compiler.common.resources import ResourceAllocationError
 
         # Validate before retaining staging buffers or touching the native device.
         self._inputs, self._scratch, self._mask = [], [], None
@@ -544,7 +544,7 @@ class PreparedCuda:
             ctypes.c_size_t,
         ]
         lib.tensor_run_graph.restype = ctypes.c_int
-        from generativeqc_compiler.common.resources import ResourceAllocationError
+        from generative_compiler.common.resources import ResourceAllocationError
 
         try:
             self._inputs = [

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
 
-from generativeqc_compiler.common.liveness import (
+from generative_compiler.common.liveness import (
     EffectKind,
     LivenessNode,
     analyze_liveness,

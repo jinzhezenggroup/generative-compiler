@@ -14,7 +14,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from generativeqc_compiler.common.array_execution import current_execution
+from generative_compiler.common.array_execution import current_execution
 
 from .precision import describe_precision
 from .program import Program

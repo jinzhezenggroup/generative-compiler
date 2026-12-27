@@ -37,12 +37,12 @@ from fractions import Fraction
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from generativeqc_compiler.common.cuda_cost_model import static_cuda_cost
-from generativeqc_compiler.common.cuda_target import CudaTargetInfo, cuda_target_info
-from generativeqc_compiler.common.gpu_profitability import GpuProfitability
-from generativeqc_compiler.common.pass_manager import PassManager, PassRecord, PassStage
-from generativeqc_compiler.common.provenance import canonical_hash
-from generativeqc_compiler.common.storage import (
+from generative_compiler.common.cuda_cost_model import static_cuda_cost
+from generative_compiler.common.cuda_target import CudaTargetInfo, cuda_target_info
+from generative_compiler.common.gpu_profitability import GpuProfitability
+from generative_compiler.common.pass_manager import PassManager, PassRecord, PassStage
+from generative_compiler.common.provenance import canonical_hash
+from generative_compiler.common.storage import (
     BufferOp,
     BufferValue,
     MemoryEffect,

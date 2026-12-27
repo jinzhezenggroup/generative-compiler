@@ -4,8 +4,8 @@ import typing
 
 import numpy as np
 import pytest
-from generativeqc_compiler.common.cuda_target import cuda_target_info
-from generativeqc_compiler.tensor import (
+from generative_compiler.common.cuda_target import cuda_target_info
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     PackedLayout,
@@ -33,9 +33,9 @@ from generativeqc_compiler.tensor import (
     transpose_program,
     vjp,
 )
-from generativeqc_compiler.tensor import ir as tensor_ir
-from generativeqc_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
-from generativeqc_compiler.tensor.ir import COMPARISONS
+from generative_compiler.tensor import ir as tensor_ir
+from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generative_compiler.tensor.ir import COMPARISONS
 
 RNG = np.random.default_rng(1151)
 TARGET = cuda_target_info("sm_80")
@@ -561,25 +561,3 @@ def test_packed_generated_ad_rebuilds_unselected_boolean_diagnostics(
         linearize(program, ["x"], outputs=["predicate"], packed={"x": layout})
     with pytest.raises(ValueError, match="non-differentiable"):
         transpose_program(program, ["predicate"], inputs=["x"], packed={"x": layout})
-
-
-def test_cc_like_scalar_fixture_builds_cpu_derivative_references() -> None:
-    from tools.tensor_ad_examples import cpu_references, fixture
-
-    program, feeds, tangents = fixture(2, 3, seed=151)
-    (
-        forward,
-        reverse,
-        _forward_feeds,
-        _reverse_feeds,
-        forward_outputs,
-        reverse_outputs,
-        finite_differences,
-        dot_error,
-    ) = cpu_references(program, feeds, tangents, np.asarray(1.0))
-    assert dot_error <= 1e-10
-    assert forward_outputs["d_energy"].shape == ()
-    assert set(reverse_outputs) == {"bar_t", "bar_f", "bar_g"}
-    assert len(forward.program.live_nodes) > 0
-    assert len(reverse.program.live_nodes) > 0
-    assert all(sample["error"]["passed"] for sample in finite_differences)

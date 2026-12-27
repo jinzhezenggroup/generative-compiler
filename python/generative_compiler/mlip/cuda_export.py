@@ -1,8 +1,8 @@
 """Compile Array-API traced MLIPs to standalone zero-LibTorch CUDA shared libraries.
 
-Bridges :mod:`generativeqc.mlip.spec` (model-agnostic Array API -> TensorIR
+Bridges :mod:`generative_compiler.mlip.spec` (model-agnostic Array API -> TensorIR
 tracing and pluggable frontends) and
-:mod:`generativeqc_compiler.tensor.cuda_resident_dynamic_emit` (generic dynamic
+:mod:`generative_compiler.tensor.cuda_resident_dynamic_emit` (generic dynamic
 CUDA AOT emission) into a self-contained ``<model_id>.so`` +
 ``<model_id>.weights.bin`` exporting the public model-agnostic C ABI declared in
 ``include/generativeqc/c_api/mlip_cuda.h``.
@@ -19,17 +19,17 @@ import typing
 from dataclasses import dataclass
 from pathlib import Path
 
-from generativeqc_compiler.common.cuda_adapter import CudaCompilerAdapter
-from generativeqc_compiler.common.cuda_target import (
+from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
+from generative_compiler.common.cuda_target import (
     cuda_target_info,
     normalize_cuda_architecture,
     normalize_cuda_compile_architecture,
 )
-from generativeqc_compiler.common.provenance import atomic_json, file_hash
-from generativeqc_compiler.tensor.cuda_resident_dynamic_emit import (
+from generative_compiler.common.provenance import atomic_json, file_hash
+from generative_compiler.tensor.cuda_resident_dynamic_emit import (
     CudaResidentDynamicBundle,
 )
-from generativeqc_compiler.tensor.dynamic_compile import (
+from generative_compiler.tensor.dynamic_compile import (
     DEFAULT_DYNAMIC_SCHEDULE,
     compile_dynamic_program,
 )
@@ -45,14 +45,14 @@ _DEFAULT_CUDA_SCHEDULE = DEFAULT_DYNAMIC_SCHEDULE
 def _resolve_mlip_cuda_include_dir() -> Path:
     """Resolve the directory containing ``generativeqc/c_api/mlip_cuda.h``.
 
-    Checks installed wheel assets (``generativeqc_compiler/assets/include``) first,
+    Checks installed wheel assets (``generative_compiler/assets/include``) first,
     then falls back to the repository source checkout (``<repo>/include``).
     """
     candidates: list[Path] = []
     try:
         assets_inc = Path(
             str(
-                importlib.resources.files("generativeqc_compiler").joinpath(
+                importlib.resources.files("generative_compiler").joinpath(
                     "assets/include"
                 )
             )

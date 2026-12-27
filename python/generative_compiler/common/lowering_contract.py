@@ -116,14 +116,15 @@ class LayoutTransfer:
         if self.stage not in ("before", "after"):
             raise ValueError("layout transfer stage must be before or after")
         source, destination = self.source, self.destination
-        logical = lambda row: (
-            row.operand,
-            row.modes,
-            row.shape,
-            row.access,
-            row.triangle,
-            row.alias_group,
-        )
+        def logical(row):
+            return (
+                row.operand,
+                row.modes,
+                row.shape,
+                row.access,
+                row.triangle,
+                row.alias_group,
+            )
         if logical(source) != logical(destination):
             raise ValueError("layout transfer changes logical operand ownership")
         if source.strides is None or destination.strides is None:

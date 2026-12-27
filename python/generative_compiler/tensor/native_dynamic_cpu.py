@@ -5,7 +5,7 @@ compiler-planned symbolic arena without specializing concrete orbital extents.
 
 Performance architecture (backend-neutral, universal across all TensorIR
 programs):
-- Binary contractions with a valid :class:`~generativeqc_compiler.tensor.cuda_gemm.GemmContract`
+- Binary contractions with a valid :class:`~generative_compiler.tensor.cuda_gemm.GemmContract`
   lower to direct, direct-swap (``C^T = B^T A^T``), batched, or pack-on-the-fly
   DGEMM calls.  Inside ``libgenerativeqc`` (``GENERATIVEQC_BUILDING_LIBRARY``
   with ``tensor/cpu_linalg.hpp`` visible), DGEMM dispatches directly to

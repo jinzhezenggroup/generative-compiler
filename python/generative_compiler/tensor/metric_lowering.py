@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.lowering_contract import LoweringConstraints
-from generativeqc_compiler.common.native_lowering import native_lowering_portfolio
+from generative_compiler.common.lowering_contract import LoweringConstraints
+from generative_compiler.common.native_lowering import native_lowering_portfolio
 
 from .contraction_update import contraction_update_request
 from .df_coulomb_metric import metric_program
@@ -15,7 +15,7 @@ from .native_lowering import contraction_initializer
 from .vector_lowering import vector_portfolio
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringRequest
+    from generative_compiler.common.lowering_provider import LoweringRequest
 
     from .ir import Node
 

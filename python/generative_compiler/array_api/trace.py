@@ -6,9 +6,9 @@ import typing
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 
-from generativeqc_compiler.tensor.ir import input_tensor
-from generativeqc_compiler.tensor.program import Program
-from generativeqc_compiler.tensor.types import TensorSpec
+from generative_compiler.tensor.ir import input_tensor
+from generative_compiler.tensor.program import Program
+from generative_compiler.tensor.types import TensorSpec
 
 from .array import SymbolicArray
 from .capabilities import FRONTEND_VERSION

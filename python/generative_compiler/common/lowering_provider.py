@@ -363,17 +363,18 @@ class LoweringCandidate(_TypedRecord):
                 )
             original = self.request.operands
             layouts = self.execution.layouts
-            logical = lambda rows: [
-                (
-                    row.operand,
-                    row.modes,
-                    row.shape,
-                    row.access,
-                    row.triangle,
-                    row.alias_group,
-                )
-                for row in rows
-            ]
+            def logical(rows):
+                return [
+                    (
+                        row.operand,
+                        row.modes,
+                        row.shape,
+                        row.access,
+                        row.triangle,
+                        row.alias_group,
+                    )
+                    for row in rows
+                ]
             if logical(original) != logical(layouts):
                 raise ValueError(
                     "provider layout changes logical axes, effects or symmetry"

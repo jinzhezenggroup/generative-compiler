@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
 
-from generativeqc_compiler.common.materialization import MaterializationRuleRequest
-from generativeqc_compiler.common.storage import (
+from generative_compiler.common.materialization import MaterializationRuleRequest
+from generative_compiler.common.storage import (
     BufferOp,
     BufferValue,
     MemoryEffect,

@@ -4,8 +4,8 @@ import json
 import typing
 
 import pytest
-from generativeqc_compiler.common.cuda_target import cuda_target_info
-from generativeqc_compiler.common.resources import (
+from generative_compiler.common.cuda_target import cuda_target_info
+from generative_compiler.common.resources import (
     ResourceBudget,
     ResourceCandidate,
     ResourceEstimate,
@@ -13,7 +13,7 @@ from generativeqc_compiler.common.resources import (
     ResourceRequest,
     plan_resources,
 )
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -22,7 +22,7 @@ from generativeqc_compiler.tensor import (
     input_tensor,
     reduce_sum,
 )
-from generativeqc_compiler.tensor.resources import tensor_resource_choices
+from generative_compiler.tensor.resources import tensor_resource_choices
 
 
 def fragment() -> typing.Any:

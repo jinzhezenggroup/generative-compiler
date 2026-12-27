@@ -1,7 +1,7 @@
 """Model-agnostic dynamic C++17, WASM32 SIMD, WebGPU WGSL, and analytic HVP MLIP exporter.
 
-Compiles any Array-API traced :class:`~generativeqc.mlip.array_api_trace.TracedMlipProgram`
-and :class:`~generativeqc.mlip.spec.MlipModelSpec` into standalone dynamic C++17,
+Compiles any Array-API traced :class:`~generative_compiler.mlip.array_api_trace.TracedMlipProgram`
+and :class:`~generative_compiler.mlip.spec.MlipModelSpec` into standalone dynamic C++17,
 WASM (single- and multi-threaded), WebGPU WGSL, and shared external weight shards.
 """
 
@@ -16,13 +16,13 @@ import typing
 from dataclasses import dataclass
 from pathlib import Path
 
-from generativeqc_compiler.common.cuda_target import cuda_target_info
-from generativeqc_compiler.tensor.cpu_resident_dynamic_emit import (
+from generative_compiler.common.cuda_target import cuda_target_info
+from generative_compiler.tensor.cpu_resident_dynamic_emit import (
     emit_cpu_resident_dynamic_source,
     pack_cpu_resident_dynamic_bundle,
 )
-from generativeqc_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
-from generativeqc_compiler.tensor.webgpu_emit import pack_webgpu_dynamic_bundle
+from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generative_compiler.tensor.webgpu_emit import pack_webgpu_dynamic_bundle
 
 from .array_api_trace import TracedMlipProgram, build_hvp_program
 
@@ -1575,9 +1575,9 @@ def export_traced_mlip_bundle(
 ) -> MlipWasmArtifact:
     """Export a coordinate-traced Array-API MLIP (``coords``/``atype`` -> ``energy``/``forces``) to dynamic C++17, WASM (ST/MT), and WebGPU WGSL.
 
-    Edge-graph traces produced by :func:`generativeqc.mlip.spec.trace_edge_mlip`
+    Edge-graph traces produced by :func:`generative_compiler.mlip.spec.trace_edge_mlip`
     (``edge_vec`` -> ``energy``/``edge_grad``) target the CUDA bridge
-    (:func:`generativeqc.mlip.cuda_export.compile_mlip_cuda_bundle`) and are
+    (:func:`generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle`) and are
     explicitly rejected here.
     """
     input_names = {nd.attrs["name"] for nd in traced.program.nodes if nd.op == "input"}

@@ -8,7 +8,7 @@ F_public = hcore + C @ F_direct @ C.T without packing or a symmetry assumption.
 
 from __future__ import annotations
 
-from generativeqc_compiler.common.provenance import canonical_hash
+from generative_compiler.common.provenance import canonical_hash
 
 from .ir import add, einsum, input_tensor
 from .lowering import TensorLoweringAdapter

@@ -9,22 +9,22 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.lowering_contract import CandidateExecution, digest
-from generativeqc_compiler.common.lowering_provider import (
+from generative_compiler.common.lowering_contract import CandidateExecution, digest
+from generative_compiler.common.lowering_provider import (
     LoweringCandidate,
     LoweringRequest,
     ProviderDescriptor,
     collect_lowering_candidates,
 )
-from generativeqc_compiler.common.precision import STRICT_MATH_MODE
-from generativeqc_compiler.common.schedule import ScheduleTopology
-from generativeqc_compiler.common.specialization import TargetCapabilities
+from generative_compiler.common.precision import STRICT_MATH_MODE
+from generative_compiler.common.schedule import ScheduleTopology
+from generative_compiler.common.specialization import TargetCapabilities
 
 from .lowering import TensorLoweringAdapter, plan_lowering_request
 from .matrix_view import matrix_contraction
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_contract import LoweringPrecision
+    from generative_compiler.common.lowering_contract import LoweringPrecision
 
     from .cuda_plan import TensorPlan
 

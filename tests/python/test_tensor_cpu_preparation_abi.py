@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from generativeqc_compiler.common.cpp_adapter import CppCompilerAdapter
-from generativeqc_compiler.tensor import (
+from generative_compiler.common.cpp_adapter import CppCompilerAdapter
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -17,7 +17,7 @@ from generativeqc_compiler.tensor import (
     einsum,
     input_tensor,
 )
-from generativeqc_compiler.tensor.optimize import prepare_for_backend
+from generative_compiler.tensor.optimize import prepare_for_backend
 
 
 def _inputs() -> tuple:

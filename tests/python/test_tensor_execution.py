@@ -8,8 +8,8 @@ from itertools import pairwise
 
 import numpy as np
 import pytest
-from generativeqc_compiler.common.evidence import GATES, block_error
-from generativeqc_compiler.tensor import (
+from generative_compiler.common.evidence import GATES, block_error
+from generative_compiler.tensor import (
     AD_PRIMITIVES,
     PASSES,
     PRIMITIVES,
@@ -35,8 +35,8 @@ from generativeqc_compiler.tensor import (
     slice_tensor,
     transpose,
 )
-from generativeqc_compiler.tensor.examples import example_cases
-from generativeqc_compiler.tensor.ir import BOOLEAN_VIEWS, COMPARISONS
+from generative_compiler.tensor.examples import example_cases
+from generative_compiler.tensor.ir import BOOLEAN_VIEWS, COMPARISONS
 
 FP64 = GATES["integral_fp64"]
 
@@ -358,7 +358,7 @@ def test_cse_never_merges_different_spin_symmetry_or_parameter_roles() -> None:
 
 
 def test_primitive_contracts_separate_real_ad_from_boolean_data() -> None:
-    from generativeqc_compiler.tensor.ir import LOGICAL_OPS
+    from generative_compiler.tensor.ir import LOGICAL_OPS
 
     real_ad_contracts = set(AD_PRIMITIVES)
     assert set(PRIMITIVES) - real_ad_contracts == (

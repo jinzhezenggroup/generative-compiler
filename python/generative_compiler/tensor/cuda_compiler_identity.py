@@ -16,11 +16,11 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from generativeqc_compiler.common.compiler_process import run_compiler
-from generativeqc_compiler.common.paths import asset_path
+from generative_compiler.common.compiler_process import run_compiler
+from generative_compiler.common.paths import asset_path
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.cuda_adapter import CudaCompilerAdapter
+    from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
 
 _ENVIRONMENT = (
     "NVCC_PREPEND_FLAGS",

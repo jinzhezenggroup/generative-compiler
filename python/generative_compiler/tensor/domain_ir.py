@@ -20,8 +20,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from generativeqc_compiler.common.provenance import canonical_hash
-from generativeqc_compiler.common.resources import checked_bytes
+from generative_compiler.common.provenance import canonical_hash
+from generative_compiler.common.resources import checked_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

@@ -7,7 +7,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -17,7 +17,7 @@ from generativeqc_compiler.tensor import (
     input_tensor,
     multiply,
 )
-from generativeqc_compiler.tensor.cuda_affine import emit_affine_cuda
+from generative_compiler.tensor.cuda_affine import emit_affine_cuda
 
 
 @pytest.mark.parametrize(
@@ -290,7 +290,7 @@ def test_affine_cuda_multi_axis_epilogue_interleaving_and_hoisting(
         pytest.skip("C++ compiler and verified compiler cache are required")
     subprocess.run([launcher, "--version"], check=True, capture_output=True)
 
-    from generativeqc_compiler.tensor import (
+    from generative_compiler.tensor import (
         AFFINE_BASELINE_POLICY,
         AFFINE_STANDARD_CUDA_POLICY,
         plan_affine_schedule,
@@ -414,7 +414,7 @@ def test_affine_cuda_matrix_kernel_parity_and_division_free_lowering(
 
     from dataclasses import replace
 
-    from generativeqc_compiler.tensor import (
+    from generative_compiler.tensor import (
         AFFINE_BASELINE_POLICY,
         AFFINE_STANDARD_CUDA_POLICY,
         AffineTargetConfig,

@@ -2,7 +2,7 @@
 
 This module owns the backend-neutral parts of runtime-shaped TensorIR native
 code generation (previously embedded inside ``tools/generate_rccsd_native.py``).
-It stays strictly stdlib + ``generativeqc_compiler.tensor`` so build-time
+It stays strictly stdlib + ``generative_compiler.tensor`` so build-time
 generators can run under ``python -S`` without NumPy or runtime packages.
 """
 

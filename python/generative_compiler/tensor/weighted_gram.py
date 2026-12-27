@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from generativeqc_compiler.common.provenance import canonical_hash
+from generative_compiler.common.provenance import canonical_hash
 
 from .ir import Node, add, input_tensor, multiply
 from .lowering import TensorLoweringAdapter
@@ -22,7 +22,7 @@ from .scf import density_program, weighted_density_program
 from .types import TensorSpec
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringCandidate
+    from generative_compiler.common.lowering_provider import LoweringCandidate
 
 Schedule = Literal[
     "occupied-cpu",
@@ -85,7 +85,8 @@ def recognize_weighted_gram(program: Program, output: str) -> WeightedGram:
     if any(node.spec.dtype != "float64" for node in program.live_nodes):
         raise ValueError("weighted Gram retained schedules require float64 IR")
     root = program.outputs[output]
-    kinds = lambda node: tuple(i.space.kind for i in node.spec.indices)
+    def kinds(node):
+        return tuple(i.space.kind for i in node.spec.indices)
     if (
         root.op != "einsum"
         or root.attrs.get("coefficient") != (1, 1)

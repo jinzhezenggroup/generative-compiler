@@ -11,8 +11,8 @@ from math import prod as _shape_product
 from string import ascii_letters
 from struct import pack, unpack
 
-from generativeqc_compiler.tensor import ir as tensor_ir
-from generativeqc_compiler.tensor.types import (
+from generative_compiler.tensor import ir as tensor_ir
+from generative_compiler.tensor.types import (
     Index,
     IndexSpace,
     TensorSpec,

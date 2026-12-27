@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import typing
 
-from generativeqc_compiler.tensor.scf import (
+from generative_compiler.tensor.scf import (
     SCF_TENSOR_VERSION,
     density_expression,
     density_input_specs,
@@ -21,7 +21,7 @@ from . import namespace as xp
 from .trace import trace
 
 if typing.TYPE_CHECKING:
-    from generativeqc_compiler.tensor.program import Program
+    from generative_compiler.tensor.program import Program
 
 
 def density_program(

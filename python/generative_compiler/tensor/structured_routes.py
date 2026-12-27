@@ -17,16 +17,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.lowering_provider import (
+from generative_compiler.common.lowering_provider import (
     LoweringCandidate,
     LoweringRequest,
     collect_lowering_candidates,
 )
-from generativeqc_compiler.common.lowering_selection import (
+from generative_compiler.common.lowering_selection import (
     LoweringBinding,
     select_lowering_binding,
 )
-from generativeqc_compiler.common.specialization import (
+from generative_compiler.common.specialization import (
     CompilationIdentity,
     TargetCapabilities,
 )

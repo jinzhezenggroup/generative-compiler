@@ -63,7 +63,7 @@ inline void weighted_density_from_orbitals(double* output, const double* coeffic
   }
 }"""
 
-_OCCUPIED_CUDA = r"""// Generated from python/generativeqc_compiler/tensor/scf.py.
+_OCCUPIED_CUDA = r"""// Generated from python/generative_compiler/tensor/scf.py.
 #pragma once
 
 #include <cstddef>

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from generativeqc_compiler.common.resources import MAX_BYTES, checked_bytes
+from generative_compiler.common.resources import MAX_BYTES, checked_bytes
 
 
 def _add(a: int, b: int) -> int:
@@ -263,7 +263,7 @@ def ordered_prefix_reuse_plan(
 def native_header() -> str:
     """Emit the native runtime transcription of the generic schedule."""
 
-    return r"""// Generated from generativeqc_compiler.common.source_reuse; do not edit.
+    return r"""// Generated from generative_compiler.common.source_reuse; do not edit.
 #pragma once
 #include <algorithm>
 #include <array>

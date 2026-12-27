@@ -1,9 +1,9 @@
 """Unified JAX-like dynamic multi-backend compiler facade for TensorIR programs.
 
-Compiles *any* TensorIR :class:`~generativeqc_compiler.tensor.program.Program`
+Compiles *any* TensorIR :class:`~generative_compiler.tensor.program.Program`
 (whether traced from DFT SCF, a dynamic-grid XC functional, coupled-cluster
 equations, or an Array-API MLIP with reverse-mode AD) through the single shared
-:func:`~generativeqc_compiler.tensor.cuda_plan.plan_cuda` pipeline to:
+:func:`~generative_compiler.tensor.cuda_plan.plan_cuda` pipeline to:
 
 - ``backend="cuda"``: zero-LibTorch native CUDA C++ (NodeLocal SMEM/``float4``
   fusion, CSR edge fusion, small-M WMMA + large-M cuBLAS GEMMs) + external
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import typing
 
-from generativeqc_compiler.common.cuda_target import (
+from generative_compiler.common.cuda_target import (
     CudaTargetInfo,
     cuda_target_info,
     normalize_cuda_architecture,

@@ -12,7 +12,7 @@ import typing
 from dataclasses import dataclass, replace
 from math import prod
 
-from generativeqc_compiler.common import materialization
+from generative_compiler.common import materialization
 
 from .ir import Node, _infer
 from .precision import remap_precision_execution

@@ -1,8 +1,8 @@
 """Demand-driven TensorIR derivative programs for #151 slice B.
 
-The forward and reverse rules in :mod:`generativeqc_compiler.tensor.autodiff` are
+The forward and reverse rules in :mod:`generative_compiler.tensor.autodiff` are
 reference interpreters.  This module turns the same rules into immutable,
-backend-independent :class:`~generativeqc_compiler.tensor.program.Program` DAGs that
+backend-independent :class:`~generative_compiler.tensor.program.Program` DAGs that
 can be executed by the CPU interpreter or lowered by the existing
 ``cuda_plan``/``cuda_execute`` path.
 

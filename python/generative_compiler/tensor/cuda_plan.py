@@ -19,14 +19,14 @@ from functools import cached_property
 from math import prod
 from types import MappingProxyType
 
-from generativeqc_compiler.common.arena_pack import (
+from generative_compiler.common.arena_pack import (
     ArenaInterval,
     pack_arena_intervals,
 )
-from generativeqc_compiler.common.backend import TargetScheduleShape
-from generativeqc_compiler.common.cuda_target import CudaTargetInfo
-from generativeqc_compiler.common.layout import DenseLayout
-from generativeqc_compiler.common.storage import (
+from generative_compiler.common.backend import TargetScheduleShape
+from generative_compiler.common.cuda_target import CudaTargetInfo
+from generative_compiler.common.layout import DenseLayout
+from generative_compiler.common.storage import (
     AliasKind,
     BufferOp,
     BufferValue,
@@ -58,7 +58,7 @@ from .types import checked_size
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from generativeqc_compiler.common.lowering_selection import LoweringBinding
+    from generative_compiler.common.lowering_selection import LoweringBinding
 
 PLAN_SCHEMA = 6
 ALIGNMENT = 256

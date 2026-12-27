@@ -6,9 +6,9 @@ from itertools import permutations
 
 import numpy as np
 import pytest
-from generativeqc_compiler.common.cuda_target import cuda_target_info
-from generativeqc_compiler.common.layout import SymmetricPairLayout
-from generativeqc_compiler.tensor import (
+from generative_compiler.common.cuda_target import cuda_target_info
+from generative_compiler.common.layout import SymmetricPairLayout
+from generative_compiler.tensor import (
     DenseLayout,
     Index,
     IndexSpace,
@@ -26,10 +26,10 @@ from generativeqc_compiler.tensor import (
     slice_tensor,
     transpose,
 )
-from generativeqc_compiler.tensor.cuda_emit import emit_cuda
-from generativeqc_compiler.tensor.cuda_gemm import gemm_contract
-from generativeqc_compiler.tensor.cuda_layout import MAX_LAYOUT_TRIALS, conversion_bytes
-from generativeqc_compiler.tensor.cuda_plan import ALIGNMENT, TensorSchedule, plan_cuda
+from generative_compiler.tensor.cuda_emit import emit_cuda
+from generative_compiler.tensor.cuda_gemm import gemm_contract
+from generative_compiler.tensor.cuda_layout import MAX_LAYOUT_TRIALS, conversion_bytes
+from generative_compiler.tensor.cuda_plan import ALIGNMENT, TensorSchedule, plan_cuda
 
 TARGET = cuda_target_info("sm_80")
 
@@ -373,9 +373,24 @@ def test_views_outputs_and_explicit_fallback_keep_their_contracts() -> None:
         TensorSchedule(layouts=1)
 
 
-def test_panel_savings_enable_a_previously_infeasible_budget() -> None:
-    from test_tensor_cuda_plan import assert_disjoint_live_allocations
+def _assert_disjoint_live_allocations(plan) -> None:
+    """Independently intersect lifetimes and byte ranges for every buffer pair."""
+    for i, a in enumerate(plan.steps):
+        if a.virtual or not a.node.spec.size:
+            continue
+        assert a.offset % ALIGNMENT == 0
+        a_end = a.offset + ((a.node.spec.size * 8 + ALIGNMENT - 1) & ~(ALIGNMENT - 1))
+        assert a_end <= plan.arena_bytes
+        for j, b in enumerate(plan.steps[i + 1 :], i + 1):
+            if b.virtual or not b.node.spec.size or a.last_use < j:
+                continue
+            b_end = b.offset + (
+                (b.node.spec.size * 8 + ALIGNMENT - 1) & ~(ALIGNMENT - 1)
+            )
+            assert a_end <= b.offset or b_end <= a.offset, (i, j)
 
+
+def test_panel_savings_enable_a_previously_infeasible_budget() -> None:
     program, _, _ = producer_case()
     optimized = plan_cuda(program, TARGET, schedule=TensorSchedule(layouts=True))
     with pytest.raises(ValueError, match="infeasible"):
@@ -384,7 +399,7 @@ def test_panel_savings_enable_a_previously_infeasible_budget() -> None:
         program, TARGET, schedule=optimized.schedule, max_bytes=optimized.peak_bytes
     )
     assert plan.peak_bytes == optimized.peak_bytes
-    assert_disjoint_live_allocations(plan)
+    _assert_disjoint_live_allocations(plan)
     with pytest.raises(ValueError, match="infeasible"):
         plan_cuda(
             program,
@@ -494,7 +509,7 @@ def test_grouped_mnk_labels_preserve_physical_order() -> None:
 
 
 def test_layout_identity_can_fail_closed_in_shared_specialization_guards() -> None:
-    from generativeqc_compiler.common.specialization import GuardPredicate
+    from generative_compiler.common.specialization import GuardPredicate
 
     program, _, _ = producer_case()
     baseline = plan_cuda(program, TARGET)
@@ -536,7 +551,7 @@ def test_dense_layout_equivalence_rejects_foreign_types(
     other: typing.Any,
 ) -> None:
     """Type annotations must not remove the existing runtime comparison guard."""
-    from generativeqc_compiler.common.layout import DenseLayout
+    from generative_compiler.common.layout import DenseLayout
 
     assert DenseLayout((2, 3)).equivalent(other) is False
 
@@ -564,7 +579,7 @@ def test_permuted_k_group_layout_unlocks_direct_gemm_with_pinned_operand() -> No
 
 def test_permuted_batch_and_mn_group_orders_recognize_direct_gemm() -> None:
     """direct_gemm_kind accepts any matching intra-group permutation across (batch, m, n, k)."""
-    from generativeqc_compiler.tensor.cuda_gemm import direct_gemm_kind
+    from generative_compiler.tensor.cuda_gemm import direct_gemm_kind
     from test_tensor_cuda_gemm import node_for
 
     # Both A and B have batch=(b1, b0), k=(k1, k0), C has batch=(b1, b0), m=(m1, m0), n=(n1, n0).

@@ -2,11 +2,11 @@
 
 Provides a single backend-neutral interval strip packer shared across all
 compile-time interval allocators in the compiler:
-:mod:`generativeqc_compiler.common.program_arena` (cross-call ProgramIR arenas),
-:mod:`generativeqc_compiler.tensor.cuda_plan` (TensorIR GPU/CPU/WASM/WebGPU
-arenas), :mod:`generativeqc_compiler.tensor.cpu` (CPU JIT arenas),
-:mod:`generativeqc_compiler.tensor.cpu_resident_dynamic_emit` (static arenas),
-and :mod:`generativeqc_compiler.tensor.cuda_resident_dynamic_emit` (per-node
+:mod:`generative_compiler.common.program_arena` (cross-call ProgramIR arenas),
+:mod:`generative_compiler.tensor.cuda_plan` (TensorIR GPU/CPU/WASM/WebGPU
+arenas), :mod:`generative_compiler.tensor.cpu` (CPU JIT arenas),
+:mod:`generative_compiler.tensor.cpu_resident_dynamic_emit` (static arenas),
+and :mod:`generative_compiler.tensor.cuda_resident_dynamic_emit` (per-node
 shared-memory slot arenas).
 
 Given immutable buffer live intervals ``[first_phase, last_phase]`` and aligned

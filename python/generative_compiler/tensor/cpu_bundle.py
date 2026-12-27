@@ -17,12 +17,12 @@ from pathlib import Path
 
 import numpy as np
 
-from generativeqc_compiler.common.arrays import immutable
-from generativeqc_compiler.common.cpp_adapter import CppCompilerAdapter
-from generativeqc_compiler.common.native_runtime import compile_runtime_bundle
-from generativeqc_compiler.common.paths import asset_path
-from generativeqc_compiler.common.provenance import canonical_hash
-from generativeqc_compiler.common.source_cache import cache_source
+from generative_compiler.common.arrays import immutable
+from generative_compiler.common.cpp_adapter import CppCompilerAdapter
+from generative_compiler.common.native_runtime import compile_runtime_bundle
+from generative_compiler.common.paths import asset_path
+from generative_compiler.common.provenance import canonical_hash
+from generative_compiler.common.source_cache import cache_source
 
 from .cpu import emit_cpu
 from .program import Program

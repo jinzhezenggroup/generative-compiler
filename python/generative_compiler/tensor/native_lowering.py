@@ -16,7 +16,7 @@ from math import prod
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
-    from generativeqc_compiler.common.lowering_provider import (
+    from generative_compiler.common.lowering_provider import (
         LoweringCandidate,
         LoweringRequest,
     )
@@ -45,15 +45,15 @@ def emit_contraction_region_portfolio(
     Bounded dense domains admit varying extents without replay-time plan search;
     providers requiring exact-shape plans retain explicit negative candidates.
     """
-    from generativeqc_compiler.common.backend import TargetInfo
-    from generativeqc_compiler.common.lowering_contract import CandidateExecution
-    from generativeqc_compiler.common.lowering_provider import (
+    from generative_compiler.common.backend import TargetInfo
+    from generative_compiler.common.lowering_contract import CandidateExecution
+    from generative_compiler.common.lowering_provider import (
         LoweringCandidate,
         ProviderDescriptor,
     )
-    from generativeqc_compiler.common.native_lowering import native_lowering_portfolio
-    from generativeqc_compiler.common.schedule import ScheduleTopology
-    from generativeqc_compiler.common.specialization import (
+    from generative_compiler.common.native_lowering import native_lowering_portfolio
+    from generative_compiler.common.schedule import ScheduleTopology
+    from generative_compiler.common.specialization import (
         CompilationIdentity,
         TargetCapabilities,
     )
@@ -487,16 +487,16 @@ def weighted_gram_candidate(
     """
     from dataclasses import replace
 
-    from generativeqc_compiler.common.layout import DenseLayout
-    from generativeqc_compiler.common.lowering_contract import (
+    from generative_compiler.common.layout import DenseLayout
+    from generative_compiler.common.lowering_contract import (
         CandidateExecution,
         LoweringConstraints,
     )
-    from generativeqc_compiler.common.lowering_provider import (
+    from generative_compiler.common.lowering_provider import (
         LoweringCandidate,
         ProviderDescriptor,
     )
-    from generativeqc_compiler.common.schedule import ScheduleTopology
+    from generative_compiler.common.schedule import ScheduleTopology
 
     if schedule not in (
         "occupied-cpu",

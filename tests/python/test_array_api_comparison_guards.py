@@ -4,8 +4,8 @@ import operator
 import typing
 
 import pytest
-from generativeqc_compiler.array_api import SymbolicArray, input_array, trace
-from generativeqc_compiler.tensor import Index, IndexSpace, TensorSpec
+from generative_compiler.array_api import SymbolicArray, input_array, trace
+from generative_compiler.tensor import Index, IndexSpace, TensorSpec
 
 
 def _spec() -> TensorSpec:

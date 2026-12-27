@@ -13,7 +13,7 @@ import typing
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from generativeqc_compiler.common.precision import (
+from generative_compiler.common.precision import (
     DTYPES,
     STRICT_MATH_MODE,
     CastBoundary,

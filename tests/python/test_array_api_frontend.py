@@ -4,16 +4,16 @@ from fractions import Fraction
 
 import numpy as np
 import pytest
-from generativeqc_compiler.array_api import (
+from generative_compiler.array_api import (
     SymbolicArray,
     capabilities,
     input_array,
     trace,
 )
-from generativeqc_compiler.array_api import (
+from generative_compiler.array_api import (
     namespace as xp,
 )
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,

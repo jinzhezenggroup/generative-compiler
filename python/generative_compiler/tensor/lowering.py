@@ -12,18 +12,18 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from math import prod
 
-from generativeqc_compiler.common.layout import DenseLayout
-from generativeqc_compiler.common.lowering_contract import (
+from generative_compiler.common.layout import DenseLayout
+from generative_compiler.common.lowering_contract import (
     LoweringConstraints,
     LoweringPrecision,
     OperandLayout,
 )
-from generativeqc_compiler.common.lowering_provider import LoweringRequest
-from generativeqc_compiler.common.precision import (
+from generative_compiler.common.lowering_provider import LoweringRequest
+from generative_compiler.common.precision import (
     ExecutionPrecisionSchedule,
     PrecisionDirective,
 )
-from generativeqc_compiler.common.provenance import canonical_hash
+from generative_compiler.common.provenance import canonical_hash
 
 from .ir import Node
 from .precision import PrecisionSchedule, describe_precision

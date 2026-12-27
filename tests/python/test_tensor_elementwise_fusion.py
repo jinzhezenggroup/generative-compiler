@@ -10,11 +10,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from generativeqc_compiler.common.compiler_cache import (
+from generative_compiler.common.compiler_cache import (
     resolve_compiler_cache,
     run_cached_compiler,
 )
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     FUSIBLE_ELEMENTWISE_OPS,
     Index,
     IndexSpace,
@@ -37,8 +37,8 @@ from generativeqc_compiler.tensor import (
     stop_gradient,
     transpose_program,
 )
-from generativeqc_compiler.tensor.native_arena import plan_symbolic_arena
-from generativeqc_compiler.tensor.runtime_aot import (
+from generative_compiler.tensor.native_arena import plan_symbolic_arena
+from generative_compiler.tensor.runtime_aot import (
     RuntimeAotFunction,
     RuntimeShapeSpec,
     emit_runtime_aot_cpu,
@@ -942,7 +942,7 @@ def test_fusion_v2_and_multiblock_reduce_real_gpu_parity_and_fail_closed(
 
     from fractions import Fraction
 
-    from generativeqc_compiler.tensor import einsum
+    from generative_compiler.tensor import einsum
 
     br_prog = _build_broadcast_and_fused_reduce_program(4, 5)
     # Also test standalone multi-block scalar einsums (flat-matching + transposed) and standalone reduce.

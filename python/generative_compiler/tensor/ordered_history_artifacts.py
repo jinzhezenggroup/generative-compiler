@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.provenance import canonical_hash
+from generative_compiler.common.provenance import canonical_hash
 
 from .ordered_history import (
     ordered_history_candidate,
@@ -26,7 +26,7 @@ from .ordered_history_gram import (
 )
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringCandidate
+    from generative_compiler.common.lowering_provider import LoweringCandidate
 
 
 def emit_ordered_history_artifacts(

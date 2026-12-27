@@ -22,7 +22,7 @@ TensorIR, this module automatically synthesizes:
    - ``total_hvp``: ``L_qq dq + L_qx dx + L_q_lambda dlambda = (d^2 E / dq^2) dq``
 
 All synthesized stages are pure, immutable, backend-neutral TensorIR
-:class:`~generativeqc_compiler.tensor.program.Program` instances that can be
+:class:`~generative_compiler.tensor.program.Program` instances that can be
 lowered directly to CPU or CUDA AOT.  Reference evaluation accepts explicit
 linear-solver callbacks without importing any solver or native runtime.
 """
@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from generativeqc_compiler.common.provenance import canonical_hash
+from generative_compiler.common.provenance import canonical_hash
 
 from .ad_program import ALPHABET, _rebuild, linearize, transpose_program
 from .interpreter import execute

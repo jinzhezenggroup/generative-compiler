@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "generative-compiler"
+version = "0.1.0"
+description = "TensorIR, composable higher-order AD, Array API, PyTorch FX, and dynamic CUDA/CPU/WASM/WebGPU AOT compiler powering GenerativeQC, GenerativeMD, and DeePMD-kit"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0 WITH LLVM-exception"
+license-files = ["LICENSE"]
+authors = [{ name = "Jinzhe Zeng Group" }]
+keywords = [
+  "compiler",
+  "tensor",
+  "autodiff",
+  "higher-order-ad",
+  "hessian",
+  "cuda",
+  "array-api",
+  "pytorch",
+  "scientific-computing",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Chemistry",
+  "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+  "numpy>=1.26",
+  "array-api-compat>=1.11.0",
+  "typing-extensions>=4.0",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.4"]
+cuda = [
+  "nvidia-cublas-cu12>=12.9.1.4; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "nvidia-cusolver-cu12>=11.7.5.82; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "nvidia-cuda-runtime-cu12>=12.9.79; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+]
+dev = [
+  "pytest>=8",
+  "pytest-xdist>=3.8",
+  "ruff>=0.8",
+  "scipy>=1.10",
+]
+
+[project.urls]
+Homepage = "https://github.com/jinzhezenggroup/generative-compiler"
+Repository = "https://github.com/jinzhezenggroup/generative-compiler"
+Issues = "https://github.com/jinzhezenggroup/generative-compiler/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/generative_compiler"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"include" = "generative_compiler/assets/include"
+"src/tensor" = "generative_compiler/assets/src/tensor"
+"src/runtime" = "generative_compiler/assets/src/runtime"
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests/python"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "E741", "B023", "B905"]

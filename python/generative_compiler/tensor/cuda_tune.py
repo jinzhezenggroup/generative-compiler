@@ -16,18 +16,18 @@ from pathlib import Path
 
 import numpy as np
 
-from generativeqc_compiler.common.cuda_cost_model import (
+from generative_compiler.common.cuda_cost_model import (
     StaticCudaCost,
     static_cuda_cost,
 )
-from generativeqc_compiler.common.cuda_target import CudaTargetInfo
-from generativeqc_compiler.common.gpu_profitability import GpuProfitability
-from generativeqc_compiler.common.performance import (
+from generative_compiler.common.cuda_target import CudaTargetInfo
+from generative_compiler.common.gpu_profitability import GpuProfitability
+from generative_compiler.common.performance import (
     assess_comparison,
     measure_interleaved,
 )
-from generativeqc_compiler.common.provenance import atomic_json, canonical_hash
-from generativeqc_compiler.common.specialization import (
+from generative_compiler.common.provenance import atomic_json, canonical_hash
+from generative_compiler.common.specialization import (
     CompilationIdentity,
     GuardPredicate,
     ImplementationProfile,
@@ -51,7 +51,7 @@ from .interpreter import execute
 from .precision import describe_precision
 
 if typing.TYPE_CHECKING:
-    from generativeqc_compiler.common.cuda_adapter import CudaCompilerAdapter
+    from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
 
     from .cuda_plan import TensorPlan, TensorSchedule
 

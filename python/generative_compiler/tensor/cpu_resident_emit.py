@@ -1,7 +1,7 @@
 """Resident CPU and WebAssembly AOT emitter for planned TensorIR programs.
 
 Reuses the pure-Python SSA planning output of
-:func:`generativeqc_compiler.tensor.cuda_plan.plan_cuda` (lifetime-reused
+:func:`generative_compiler.tensor.cuda_plan.plan_cuda` (lifetime-reused
 aligned byte arena, view/elementwise fusion, direct and direct-swap GEMM
 classification) to emit a portable C++17 translation unit targeting both
 native CPUs and Emscripten WebAssembly (WASM32/WASM64 with optional Eigen
@@ -1063,8 +1063,8 @@ def emit_cpu_resident_source(
     Parameters
     ----------
     plan
-        A :class:`~generativeqc_compiler.tensor.cuda_plan.TensorPlan` produced
-        by :func:`~generativeqc_compiler.tensor.cuda_plan.plan_cuda`.
+        A :class:`~generative_compiler.tensor.cuda_plan.TensorPlan` produced
+        by :func:`~generative_compiler.tensor.cuda_plan.plan_cuda`.
     static_input_names
         Input tensor names that will be populated once via ``<prefix>model_load_weights``
         from an external binary blob rather than written on every run.

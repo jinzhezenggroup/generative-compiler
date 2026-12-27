@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Node,
@@ -16,7 +16,7 @@ from generativeqc_compiler.tensor import (
     optimize,
     reassociate_einsums,
 )
-from generativeqc_compiler.tensor.cuda_gemm import gemm_contract
+from generative_compiler.tensor.cuda_gemm import gemm_contract
 
 
 def _matrix(name: str, space: IndexSpace, left: str, right: str) -> Node:

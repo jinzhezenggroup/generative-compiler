@@ -11,21 +11,21 @@ from dataclasses import replace
 from math import isfinite
 from typing import Literal
 
-from generativeqc_compiler.common.backend import TargetInfo
-from generativeqc_compiler.common.lowering_contract import (
+from generative_compiler.common.backend import TargetInfo
+from generative_compiler.common.lowering_contract import (
     CandidateExecution,
     LoweringConstraints,
     OperandLayout,
 )
-from generativeqc_compiler.common.lowering_provider import (
+from generative_compiler.common.lowering_provider import (
     LoweringCandidate,
     LoweringRequest,
     ProviderDescriptor,
 )
-from generativeqc_compiler.common.native_lowering import native_lowering_portfolio
-from generativeqc_compiler.common.provenance import canonical_hash
-from generativeqc_compiler.common.schedule import ScheduleTopology
-from generativeqc_compiler.common.specialization import (
+from generative_compiler.common.native_lowering import native_lowering_portfolio
+from generative_compiler.common.provenance import canonical_hash
+from generative_compiler.common.schedule import ScheduleTopology
+from generative_compiler.common.specialization import (
     CompilationIdentity,
     TargetCapabilities,
 )

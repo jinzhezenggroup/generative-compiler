@@ -1,6 +1,19 @@
-"""Scientific compilers independent of the user-facing GenerativeQC runtime.
+"""Generative Compiler: domain-agnostic TensorIR, composable higher-order AD,
+Array API 2024.12, PyTorch FX (`torch.compile`), and dynamic CUDA/CPU/WASM/WebGPU
+AOT compiler powering GenerativeQC, GenerativeMD, and DeePMD-kit.
 
-IntegralIR, TensorIR, XC expressions, DFT grid execution and method composition
-own separate subpackages. Importing this package never loads a native library or
-probes a GPU.
+Importing this package never loads a native library or probes a GPU.
 """
+
+from __future__ import annotations
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    "array_api",
+    "common",
+    "mlip",
+    "tensor",
+    "torch_fx",
+]

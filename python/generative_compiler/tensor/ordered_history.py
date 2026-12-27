@@ -12,14 +12,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.provenance import canonical_hash
+from generative_compiler.common.provenance import canonical_hash
 
 from .ir import Node, add, divide, input_tensor, multiply, sqrt
 from .program import Program
 from .types import TensorSpec
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringCandidate
+    from generative_compiler.common.lowering_provider import LoweringCandidate
 
 
 @dataclass(frozen=True)
@@ -191,22 +191,22 @@ def ordered_history_candidate(
     specializes to the representative sizes. All buffers are borrowed, and
     this ownership cutover adds no workspace/provider storage or launches.
     """
-    from generativeqc_compiler.common.lowering_contract import (
+    from generative_compiler.common.lowering_contract import (
         CandidateExecution,
         LoweringConstraints,
         LoweringPrecision,
         OperandLayout,
     )
-    from generativeqc_compiler.common.lowering_provider import (
+    from generative_compiler.common.lowering_provider import (
         LoweringCandidate,
         LoweringRequest,
         ProviderDescriptor,
     )
-    from generativeqc_compiler.common.precision import (
+    from generative_compiler.common.precision import (
         ExecutionPrecisionSchedule,
         PrecisionDirective,
     )
-    from generativeqc_compiler.common.schedule import ScheduleTopology
+    from generative_compiler.common.schedule import ScheduleTopology
 
     schedule = retained_history_schedule(program, name)
     if (
@@ -322,7 +322,7 @@ def require_history_candidate(
     program: OrderedHistoryProgram, candidate: LoweringCandidate
 ) -> RetainedHistorySchedule:
     """Candidate selection controls emission, including the complete ABI/effects."""
-    from generativeqc_compiler.common.lowering_provider import LoweringCandidate
+    from generative_compiler.common.lowering_provider import LoweringCandidate
 
     if (
         not isinstance(candidate, LoweringCandidate)

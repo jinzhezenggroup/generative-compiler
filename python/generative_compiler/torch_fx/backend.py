@@ -1,0 +1,1207 @@
+"""Core ATen FX -> TensorIR lowering, composable higher-order AD, and torch.compile backend.
+
+This module bridges PyTorch's functional Core ATen FX IR directly into Generative
+Compiler's symbolic TensorIR without requiring any manual Array-API model rewrite.
+"""
+
+from __future__ import annotations
+
+import math
+import operator
+import typing
+from dataclasses import replace
+from fractions import Fraction
+
+import numpy as np
+
+from ..array_api.array import SymbolicArray
+from ..mlip.array_api_trace import ArrayApiTracer, _prune_ad_zero_branches
+from ..tensor import (
+    Program,
+    TensorSpec,
+    ad_program,
+    execute,
+    linearize,
+    optimize,
+    transpose_program,
+)
+from ..tensor import ir as tensor_ir
+
+
+def _require_torch() -> typing.Any:
+    try:
+        import torch as _torch
+    except ImportError as exc:
+        raise ImportError(
+            "generative_compiler.torch_fx requires PyTorch (`pip install 'generative-compiler[torch]'`)."
+        ) from exc
+    return _torch
+
+
+def _torch_dtype_to_str(dt: typing.Any, default: str = "float64") -> str:
+    torch = _require_torch()
+    if dt is None:
+        return default
+    if dt == torch.float64:
+        return "float64"
+    if dt in (torch.float32, torch.float16, torch.bfloat16):
+        return "float32"
+    if dt == torch.bool:
+        return "bool"
+    if dt in (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8):
+        return "int64"
+    raise ValueError(f"Unsupported torch dtype: {dt}")
+
+
+def _is_sym(x: typing.Any) -> bool:
+    return isinstance(x, SymbolicArray)
+
+
+def _ensure_sym(
+    tr: ArrayApiTracer, x: typing.Any, *, dtype: str | None = None
+) -> SymbolicArray:
+    torch = _require_torch()
+    if isinstance(x, SymbolicArray):
+        if dtype is not None and x.dtype != dtype:
+            return tr.astype(x, dtype)
+        return x
+    if isinstance(x, torch.Tensor):
+        arr = x.detach().cpu().numpy()
+        return tr.asarray(arr, dtype=dtype or _torch_dtype_to_str(x.dtype))
+    if isinstance(x, (bool, np.bool_)):
+        return tr.asarray(bool(x), dtype=dtype or "bool")
+    if isinstance(x, (int, np.integer)):
+        return tr.asarray(int(x), dtype=dtype or "int64")
+    if isinstance(x, (float, np.floating)):
+        return tr.asarray(float(x), dtype=dtype or "float64")
+    return tr.asarray(x, dtype=dtype)
+
+
+def _normalize_axis(ax: int, ndim: int) -> int:
+    return ax + ndim if ax < 0 else ax
+
+
+def _resolve_view_shape(
+    in_shape: tuple[int, ...], target: typing.Sequence[int]
+) -> tuple[int, ...]:
+    total = math.prod(in_shape) if in_shape else 1
+    out = [int(d) for d in target]
+    neg_idx = [i for i, d in enumerate(out) if d == -1]
+    if neg_idx:
+        if len(neg_idx) != 1:
+            raise ValueError(f"Only one -1 dimension allowed in view target {target}")
+        known = math.prod(d for d in out if d != -1) if len(out) > 1 else 1
+        out[neg_idx[0]] = total // known
+    return tuple(out)
+
+
+class CoreAtenFxLowerer:
+    """Lower a functional Core ATen FX ``GraphModule`` directly into TensorIR.
+
+    Supports dense neighbor-list MLIPs (e.g. DeePMD ``se_e2_a``) and sparse
+    edge-graph equivariant MLIPs (e.g. DeePMD ``DPA4`` / ``SeZMModel``), including
+    static-index constant folding, dynamic ``(N, E)`` shape anchoring, scatter-add,
+    and stop-gradient segmented-max softmax stabilization.
+    """
+
+    def __init__(
+        self,
+        gm: typing.Any,
+        tracer: ArrayApiTracer,
+        *,
+        default_float_dtype: str = "float32",
+        sym_zero_anchors: typing.Sequence[SymbolicArray] = (),
+        const_int_tensors: dict[int, np.ndarray] | None = None,
+    ) -> None:
+        torch = _require_torch()
+
+        class _Interpreter(torch.fx.Interpreter):
+            def __init__(self, owner: CoreAtenFxLowerer, module: typing.Any) -> None:
+                super().__init__(module)
+                self._owner = owner
+
+            def get_attr(self, target: str, args: tuple, kwargs: dict) -> typing.Any:
+                val = super().get_attr(target, args, kwargs)
+                return self._owner._handle_get_attr(val)
+
+            def call_function(
+                self, target: typing.Any, args: tuple, kwargs: dict
+            ) -> typing.Any:
+                return self._owner._handle_call_function(target, args, kwargs)
+
+        self.gm = gm
+        self.tr = tracer
+        self.default_float_dtype = default_float_dtype
+        # Ordered symbolic zero 1D tensors carrying dynamic axes (e.g. (E,), (N,)).
+        self.sym_zero_anchors: tuple[SymbolicArray, ...] = tuple(sym_zero_anchors)
+        self._const_int_vals: dict[int, np.ndarray] = dict(const_int_tensors or {})
+        self._interp = _Interpreter(self, gm)
+
+    def run(self, *args: typing.Any) -> typing.Any:
+        return self._interp.run(*args)
+
+    def _anchor_shape(
+        self, shape: tuple[int, ...], fill_val: typing.Any, dtype: str
+    ) -> SymbolicArray:
+        """Create a filled tensor anchoring any traced dynamic dimension to its SymDim."""
+        tr = self.tr
+        if dtype in ("float32", "float64"):
+            for sym_z in self.sym_zero_anchors:
+                dim_sz = sym_z.shape[0]
+                if dim_sz in shape:
+                    ax = shape.index(dim_sz)
+                    z = sym_z if sym_z.dtype == dtype else tr.astype(sym_z, dtype)
+                    view_shape = tuple(
+                        dim_sz if i == ax else 1 for i in range(len(shape))
+                    )
+                    base = tr.broadcast_to(tr.reshape(z, view_shape), shape)
+                    return base if float(fill_val) == 0.0 else (base + float(fill_val))
+        return tr.full(shape, fill_val, dtype=dtype)
+
+    def _promote_bin(
+        self, a: typing.Any, b: typing.Any
+    ) -> tuple[SymbolicArray, SymbolicArray]:
+        if _is_sym(a) and _is_sym(b):
+            if a.dtype == b.dtype:
+                return a, b
+            if "float64" in (a.dtype, b.dtype):
+                return self.tr.astype(a, "float64"), self.tr.astype(b, "float64")
+            if "float32" in (a.dtype, b.dtype):
+                return self.tr.astype(a, "float32"), self.tr.astype(b, "float32")
+            return a, b
+        if _is_sym(a):
+            return a, _ensure_sym(self.tr, b, dtype=a.dtype)
+        if _is_sym(b):
+            return _ensure_sym(self.tr, a, dtype=b.dtype), b
+        return _ensure_sym(self.tr, a), _ensure_sym(self.tr, b)
+
+    def _unwrap_1d_idx(self, idx_obj: typing.Any) -> typing.Any:
+        cur = idx_obj
+        if (
+            isinstance(cur, tuple)
+            and len(cur) == 3
+            and cur[0] == "_expanded_int_idx"
+        ):
+            cur = cur[1]
+        while hasattr(cur, "source"):
+            cur = cur.source
+        if _is_sym(cur):
+            return cur
+        if hasattr(cur, "shape"):
+            return self.tr.reshape(cur, (-1,))
+        return _ensure_sym(self.tr, cur, dtype="int64")
+
+    def _handle_get_attr(self, val: typing.Any) -> typing.Any:
+        torch = _require_torch()
+        if isinstance(val, torch.Tensor):
+            arr = val.detach().cpu().numpy()
+            if arr.ndim == 0:
+                if arr.dtype.kind == "b":
+                    return bool(arr.item())
+                if arr.dtype.kind in ("i", "u"):
+                    return int(arr.item())
+                return float(arr.item())
+            sym = _ensure_sym(self.tr, val)
+            if arr.dtype.kind in ("i", "u"):
+                self._const_int_vals[id(sym)] = arr.astype(np.int64)
+            return sym
+        return val
+
+    def _handle_call_function(
+        self, target: typing.Any, args: tuple, kwargs: dict
+    ) -> typing.Any:
+        tr = self.tr
+        name = str(target)
+
+        if target is operator.getitem:
+            return args[0][args[1]]
+
+        # --- Alias / clone / dtype cast ---
+        if name in (
+            "aten.alias.default",
+            "aten.clone.default",
+            "aten.detach.default",
+            "aten.lift_fresh_copy.default",
+        ):
+            if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
+                return args[0]
+            if id(args[0]) in self._const_int_vals:
+                arr = self._const_int_vals[id(args[0])]
+                sym = tr.asarray(arr, dtype="int64")
+                self._const_int_vals[id(sym)] = arr
+                return sym
+            return args[0]
+
+        if name == "aten._to_copy.default":
+            x = args[0]
+            dt = kwargs.get("dtype")
+            if dt is None:
+                return x
+            target_dt = _torch_dtype_to_str(dt, self.default_float_dtype)
+            if _is_sym(x):
+                return x if x.dtype == target_dt else tr.astype(x, target_dt)
+            return _ensure_sym(tr, x, dtype=target_dt)
+
+        if name in ("aten.copy.default", "aten.copy_.default"):
+            dst = _ensure_sym(tr, args[0])
+            src = _ensure_sym(tr, args[1], dtype=dst.dtype)
+            return src if src.shape == dst.shape else tr.broadcast_to(src, dst.shape)
+
+        # --- Constants / factory ops ---
+        if name == "aten.empty.memory_format":
+            shape = tuple(int(d) for d in args[0])
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), self.default_float_dtype)
+            return self._anchor_shape(shape, 0.0, dt)
+
+        if name == "aten.full.default":
+            shape = tuple(int(d) for d in args[0])
+            fill_val = args[1]
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), self.default_float_dtype)
+            if isinstance(fill_val, bool):
+                dt = (
+                    _torch_dtype_to_str(kwargs["dtype"])
+                    if kwargs.get("dtype")
+                    else "bool"
+                )
+            elif isinstance(fill_val, int) and kwargs.get("dtype") is None:
+                dt = "int64"
+            return self._anchor_shape(shape, fill_val, dt)
+
+        if name == "aten.full_like.default":
+            ref = _ensure_sym(tr, args[0]) if _is_sym(args[0]) else args[0]
+            fill_val = args[1]
+            ref_dt = (
+                str(ref.dtype) if hasattr(ref, "dtype") else self.default_float_dtype
+            )
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), ref_dt)
+            if dt == "int64":
+                dt = self.default_float_dtype
+            return self._anchor_shape(tuple(ref.shape), fill_val, dt)
+
+        if name == "aten.scalar_tensor.default":
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), self.default_float_dtype)
+            if dt == "int64":
+                return int(args[0])
+            if dt == "bool":
+                return bool(args[0])
+            return float(args[0])
+
+        if name == "aten.arange.start_step":
+            start, end = int(args[0]), int(args[1])
+            step = int(args[2]) if len(args) > 2 else 1
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), "int64")
+            arr = np.arange(start, end, step)
+            sym = tr.asarray(arr, dtype=dt)
+            if dt == "int64":
+                self._const_int_vals[id(sym)] = arr.astype(np.int64)
+            return sym
+
+        # --- Arithmetic & unary math ---
+        if name in ("aten.add.Tensor", "aten.add_.Tensor"):
+            if isinstance(args[0], tuple) and args[0][0] == "_dummy_tail":
+                return args[0]
+            alpha = kwargs.get("alpha", 1)
+            a, b = self._promote_bin(args[0], args[1])
+            if alpha != 1:
+                b = b * alpha
+            return a + b
+
+        if name in ("aten.sub.Tensor", "aten.sub_.Tensor"):
+            alpha = kwargs.get("alpha", 1)
+            a, b = self._promote_bin(args[0], args[1])
+            if alpha != 1:
+                b = b * alpha
+            return a - b
+
+        if name in ("aten.mul.Tensor", "aten.mul_.Tensor"):
+            a, b = self._promote_bin(args[0], args[1])
+            return a * b
+
+        if name in ("aten.div.Tensor", "aten.div_.Tensor"):
+            a, b = self._promote_bin(args[0], args[1])
+            return a / b
+
+        if name == "aten.neg.default":
+            return -_ensure_sym(tr, args[0])
+
+        if name == "aten.reciprocal.default":
+            return 1.0 / _ensure_sym(tr, args[0])
+
+        if name == "aten.pow.Tensor_Scalar":
+            x = _ensure_sym(tr, args[0])
+            exp = float(args[1])
+            if exp == 2.0:
+                return x * x
+            if exp == 3.0:
+                return x * x * x
+            if exp == 0.5:
+                return tr.sqrt(x)
+            if exp == -1.0:
+                return 1.0 / x
+            return x**exp
+
+        if name == "aten.sqrt.default":
+            return tr.sqrt(_ensure_sym(tr, args[0]))
+
+        if name == "aten.rsqrt.default":
+            return 1.0 / tr.sqrt(_ensure_sym(tr, args[0]))
+
+        if name == "aten.exp.default":
+            return tr.exp(_ensure_sym(tr, args[0]))
+
+        if name == "aten.log.default":
+            return tr.log(_ensure_sym(tr, args[0]))
+
+        if name == "aten.log1p.default":
+            return tr.log(1.0 + _ensure_sym(tr, args[0]))
+
+        if name == "aten.tanh.default":
+            return tr.tanh(_ensure_sym(tr, args[0]))
+
+        if name == "aten.sigmoid.default":
+            x = _ensure_sym(tr, args[0])
+            return 0.5 * (1.0 + tr.tanh(0.5 * x))
+
+        if name == "aten.sin.default":
+            return tr.sin(_ensure_sym(tr, args[0]))
+
+        if name == "aten.cos.default":
+            return tr.cos(_ensure_sym(tr, args[0]))
+
+        if name == "aten.abs.default":
+            return tr.abs(_ensure_sym(tr, args[0]))
+
+        if name == "aten.clamp.default":
+            x = _ensure_sym(tr, args[0])
+            lo = args[1] if len(args) > 1 else kwargs.get("min")
+            hi = args[2] if len(args) > 2 else kwargs.get("max")
+            if lo is not None:
+                x = tr.maximum(x, lo)
+            if hi is not None:
+                x = tr.minimum(x, hi)
+            return x
+
+        if name == "aten.linalg_vector_norm.default":
+            x = _ensure_sym(tr, args[0])
+            ord_val = args[1] if len(args) > 1 else 2
+            dims = args[2] if len(args) > 2 else None
+            keepdim = bool(args[3]) if len(args) > 3 else False
+            if ord_val not in (2, 2.0):
+                raise NotImplementedError(f"Only L2 norm is supported, got ord={ord_val}")
+            axis = tuple(_normalize_axis(d, x.ndim) for d in dims) if dims else None
+            # Branch-safe smooth L2 norm avoids 0/0 in 1st/2nd/3rd-order AD at zero edges.
+            sq = tr.sum(x * x, axis=axis, keepdims=keepdim)
+            pos = tr.greater(sq, 0.0)
+            safe_sq = tr.where(pos, sq, 1.0)
+            return tr.where(pos, tr.sqrt(safe_sq), 0.0)
+
+        # --- Comparisons & masks ---
+        if name in (
+            "aten.eq.Scalar",
+            "aten.ne.Scalar",
+            "aten.ge.Scalar",
+            "aten.gt.Scalar",
+            "aten.lt.Scalar",
+            "aten.le.Scalar",
+        ):
+            a0 = args[0]
+            if id(a0) in self._const_int_vals:
+                arr = self._const_int_vals[id(a0)]
+                sc = int(args[1])
+                op_map = {
+                    "aten.eq.Scalar": operator.eq,
+                    "aten.ne.Scalar": operator.ne,
+                    "aten.ge.Scalar": operator.ge,
+                    "aten.gt.Scalar": operator.gt,
+                    "aten.lt.Scalar": operator.lt,
+                    "aten.le.Scalar": operator.le,
+                }
+                return tr.asarray(op_map[name](arr, sc), dtype="bool")
+            fn_map = {
+                "aten.eq.Scalar": tr.equal,
+                "aten.ne.Scalar": tr.not_equal,
+                "aten.ge.Scalar": tr.greater_equal,
+                "aten.gt.Scalar": tr.greater,
+                "aten.lt.Scalar": tr.less,
+                "aten.le.Scalar": tr.less_equal,
+            }
+            if (
+                hasattr(a0, "dtype")
+                and str(a0.dtype) == "int64"
+                and hasattr(a0, "shape")
+                and len(a0.shape) > 1
+            ):
+                orig_shape = tuple(a0.shape)
+                flat = self._unwrap_1d_idx(a0)
+                return tr.reshape(fn_map[name](flat, args[1]), orig_shape)
+            return fn_map[name](a0, args[1])
+
+        if name == "aten.eq.Tensor":
+            return tr.equal(args[0], args[1])
+
+        if name == "aten.bitwise_not.default":
+            return tr.logical_not(_ensure_sym(tr, args[0]))
+
+        if name == "aten.where.self":
+            cond = _ensure_sym(tr, args[0], dtype="bool")
+            if hasattr(args[1], "dtype") and str(args[1].dtype) == "int64":
+                return args[1]
+            if hasattr(args[2], "dtype") and str(args[2].dtype) == "int64":
+                return args[2]
+            return tr.where(cond, args[1], args[2])
+
+        # --- Reductions ---
+        if name == "aten.sum.dim_IntList":
+            x = _ensure_sym(tr, args[0])
+            dims = args[1] if len(args) > 1 else None
+            keepdim = bool(args[2]) if len(args) > 2 else False
+            axis = tuple(_normalize_axis(d, x.ndim) for d in dims) if dims else None
+            return tr.sum(x, axis=axis, keepdims=keepdim)
+
+        if name == "aten.mean.dim":
+            x = _ensure_sym(tr, args[0])
+            dims = args[1] if len(args) > 1 else None
+            keepdim = bool(args[2]) if len(args) > 2 else False
+            axis = tuple(_normalize_axis(d, x.ndim) for d in dims) if dims else None
+            return tr.mean(x, axis=axis, keepdims=keepdim)
+
+        # --- Linear algebra ---
+        if name in ("aten.mm.default", "aten.bmm.default"):
+            a, b = self._promote_bin(args[0], args[1])
+            return tr.matmul(a, b)
+
+        if name == "aten.addmm.default":
+            bias, mat1, mat2 = args[0], args[1], args[2]
+            beta = kwargs.get("beta", 1)
+            alpha = kwargs.get("alpha", 1)
+            m1, m2 = self._promote_bin(mat1, mat2)
+            prod = tr.matmul(m1, m2)
+            if alpha != 1:
+                prod = prod * alpha
+            b_sym = _ensure_sym(tr, bias, dtype=prod.dtype)
+            if beta != 1:
+                b_sym = b_sym * beta
+            return prod + b_sym
+
+        # --- Shape / layout ops ---
+        if name == "aten.view.default":
+            if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
+                return args[0]
+            if id(args[0]) in self._const_int_vals:
+                arr = self._const_int_vals[id(args[0])]
+                arr = arr.reshape(_resolve_view_shape(arr.shape, args[1]))
+                sym = tr.asarray(arr, dtype="int64")
+                self._const_int_vals[id(sym)] = arr
+                return sym
+            if not _is_sym(args[0]) and hasattr(args[0], "shape"):
+                return tr.reshape(
+                    args[0], _resolve_view_shape(tuple(args[0].shape), args[1])
+                )
+            x = _ensure_sym(tr, args[0])
+            return tr.reshape(x, _resolve_view_shape(x.shape, args[1]))
+
+        if name == "aten.unsqueeze.default":
+            if id(args[0]) in self._const_int_vals:
+                arr = self._const_int_vals[id(args[0])]
+                ax = _normalize_axis(int(args[1]), arr.ndim + 1)
+                new_arr = np.expand_dims(arr, axis=ax)
+                sym = tr.asarray(new_arr, dtype="int64")
+                self._const_int_vals[id(sym)] = new_arr
+                return sym
+            if hasattr(args[0], "dtype") and str(args[0].dtype) == "int64":
+                if not hasattr(args[0], "node") and hasattr(args[0], "mask"):
+                    ax = _normalize_axis(int(args[1]), len(args[0].shape) + 1)
+                    return tr.expand_dims(args[0].mask, axis=ax)
+                sh = list(args[0].shape)
+                ax = _normalize_axis(int(args[1]), len(sh) + 1)
+                sh.insert(ax, 1)
+                return tr.reshape(args[0], tuple(sh))
+            x = _ensure_sym(tr, args[0])
+            ax = _normalize_axis(int(args[1]), x.ndim + 1)
+            return tr.expand_dims(x, axis=ax)
+
+        if name == "aten.squeeze.dims":
+            if hasattr(args[0], "dtype") and str(args[0].dtype) == "int64":
+                sh = list(args[0].shape)
+                dims = tuple(_normalize_axis(int(d), len(sh)) for d in args[1])
+                new_sh = tuple(
+                    s for i, s in enumerate(sh) if not (i in dims and s == 1)
+                )
+                if id(args[0]) in self._const_int_vals:
+                    new_arr = self._const_int_vals[id(args[0])].reshape(new_sh)
+                    sym = tr.asarray(new_arr, dtype="int64")
+                    self._const_int_vals[id(sym)] = new_arr
+                    return sym
+                return tr.reshape(args[0], new_sh)
+            x = _ensure_sym(tr, args[0])
+            dims = tuple(_normalize_axis(int(d), x.ndim) for d in args[1])
+            new_shape = tuple(
+                s for i, s in enumerate(x.shape) if not (i in dims and s == 1)
+            )
+            return tr.reshape(x, new_shape)
+
+        if name == "aten.permute.default":
+            x = _ensure_sym(tr, args[0])
+            axes = tuple(_normalize_axis(int(d), x.ndim) for d in args[1])
+            return tr.permute_dims(x, axes)
+
+        if name == "aten.expand.default":
+            if not _is_sym(args[0]) and hasattr(args[0], "shape"):
+                tgt = [int(d) for d in args[1]]
+                pad = len(tgt) - len(args[0].shape)
+                resolved = tuple(
+                    args[0].shape[i - pad] if d == -1 else d for i, d in enumerate(tgt)
+                )
+                return ("_expanded_int_idx", args[0], resolved)
+            x = _ensure_sym(tr, args[0])
+            if str(x.dtype) == "int64":
+                tgt = [int(d) for d in args[1]]
+                pad = len(tgt) - x.ndim
+                resolved = tuple(
+                    x.shape[i - pad] if d == -1 else d for i, d in enumerate(tgt)
+                )
+                return ("_expanded_int_idx", x, resolved)
+            tgt = [int(d) for d in args[1]]
+            pad = len(tgt) - x.ndim
+            resolved = tuple(
+                x.shape[i - pad] if d == -1 else d for i, d in enumerate(tgt)
+            )
+            return tr.broadcast_to(x, resolved)
+
+        if name == "aten.repeat.default":
+            x = _ensure_sym(tr, args[0])
+            reps = tuple(int(r) for r in args[1])
+            cur = x
+            if len(reps) > cur.ndim:
+                cur = tr.reshape(cur, (1,) * (len(reps) - cur.ndim) + cur.shape)
+            for ax, r in enumerate(reps):
+                if r > 1:
+                    cur = tr.concat([cur] * r, axis=ax)
+            return cur
+
+        if name == "aten.cat.default":
+            raw_list = list(args[0])
+            ax_raw = int(args[1]) if len(args) > 1 else 0
+            if (
+                all(hasattr(t, "dtype") and str(t.dtype) == "int64" for t in raw_list)
+                and ax_raw == 0
+            ):
+                return ("_int_stack", [tr.reshape(t, (-1,)) for t in raw_list])
+            if (
+                len(raw_list) == 2
+                and isinstance(raw_list[1], tuple)
+                and raw_list[1][0] == "_dummy_tail"
+            ):
+                return _ensure_sym(tr, raw_list[0])
+            tensors = [_ensure_sym(tr, t) for t in raw_list]
+            ax = _normalize_axis(ax_raw, tensors[0].ndim)
+            return tr.concat(tensors, axis=ax)
+
+        if name == "aten.select.int":
+            if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
+                if int(args[1]) == 0:
+                    return args[0][1][int(args[2])]
+            x = _ensure_sym(tr, args[0])
+            ax = _normalize_axis(int(args[1]), x.ndim)
+            idx = int(args[2])
+            if idx < 0:
+                idx += x.shape[ax]
+            sl: list[typing.Any] = [slice(None)] * x.ndim
+            sl[ax] = idx
+            return x[tuple(sl)]
+
+        if name == "aten.slice.Tensor":
+            x = _ensure_sym(tr, args[0])
+            ax = _normalize_axis(int(args[1]), x.ndim)
+            start = args[2] if len(args) > 2 else 0
+            end = args[3] if len(args) > 3 else x.shape[ax]
+            step = args[4] if len(args) > 4 else 1
+            if start is None:
+                start = 0
+            if end is None:
+                end = x.shape[ax]
+            if start < 0:
+                start = max(0, x.shape[ax] + start)
+            if end > x.shape[ax]:
+                end = x.shape[ax]
+            elif end < 0:
+                end = max(0, x.shape[ax] + end)
+            if start == 0 and end == x.shape[ax] and step == 1:
+                return x
+            raw_start = args[2] if len(args) > 2 else 0
+            if (
+                ax == 1
+                and x.ndim == 3
+                and x.shape[0] == 1
+                and raw_start == -1
+                and end == x.shape[ax]
+            ):
+                return ("_dummy_tail", x.shape)
+            sl = [slice(None)] * x.ndim
+            sl[ax] = slice(start, end, step)
+            return x[tuple(sl)]
+
+        if name == "aten.split_with_sizes.default":
+            x = _ensure_sym(tr, args[0])
+            sizes = [int(s) for s in args[1]]
+            ax = _normalize_axis(int(args[2]) if len(args) > 2 else 0, x.ndim)
+            parts = []
+            off = 0
+            for sz in sizes:
+                sl = [slice(None)] * x.ndim
+                sl[ax] = slice(off, off + sz)
+                parts.append(x[tuple(sl)])
+                off += sz
+            return tuple(parts)
+
+        if name == "aten.constant_pad_nd.default":
+            x = _ensure_sym(tr, args[0])
+            pad = [int(p) for p in args[1]]
+            val = float(args[2]) if len(args) > 2 else 0.0
+            cur = x
+            for k in range(0, len(pad), 2):
+                ax = cur.ndim - 1 - (k // 2)
+                pl, pr = pad[k], pad[k + 1]
+                parts = []
+                if pl > 0:
+                    s_l = list(cur.shape)
+                    s_l[ax] = pl
+                    parts.append(self._anchor_shape(tuple(s_l), val, cur.dtype))
+                parts.append(cur)
+                if pr > 0:
+                    s_r = list(cur.shape)
+                    s_r[ax] = pr
+                    parts.append(self._anchor_shape(tuple(s_r), val, cur.dtype))
+                if len(parts) > 1:
+                    cur = tr.concat(parts, axis=ax)
+            return cur
+
+        if name == "aten.slice_scatter.default":
+            dst = _ensure_sym(tr, args[0])
+            src = _ensure_sym(tr, args[1], dtype=dst.dtype)
+            dim = _normalize_axis(int(args[2]) if len(args) > 2 else 0, dst.ndim)
+            start = int(args[3]) if len(args) > 3 and args[3] is not None else 0
+            end = (
+                int(args[4])
+                if len(args) > 4 and args[4] is not None
+                else dst.shape[dim]
+            )
+            step = int(args[5]) if len(args) > 5 and args[5] is not None else 1
+            if step != 1:
+                raise NotImplementedError(f"slice_scatter step={step} unsupported")
+            if start < 0:
+                start = max(0, dst.shape[dim] + start)
+            if end > dst.shape[dim]:
+                end = dst.shape[dim]
+            elif end < 0:
+                end = max(0, dst.shape[dim] + end)
+            parts = []
+            if start > 0:
+                sl = [slice(None)] * dst.ndim
+                sl[dim] = slice(0, start)
+                parts.append(dst[tuple(sl)])
+            parts.append(src)
+            if end < dst.shape[dim]:
+                sl = [slice(None)] * dst.ndim
+                sl[dim] = slice(end, dst.shape[dim])
+                parts.append(dst[tuple(sl)])
+            return parts[0] if len(parts) == 1 else tr.concat(parts, axis=dim)
+
+        # --- Indexing, gather, scatter ---
+        if name == "aten.embedding.default":
+            weight = _ensure_sym(tr, args[0])
+            indices = _ensure_sym(tr, args[1], dtype="int64")
+            return tr.take(weight, indices, axis=0)
+
+        if name == "aten.index_select.default":
+            x = _ensure_sym(tr, args[0])
+            dim = _normalize_axis(int(args[1]), x.ndim)
+            idx = self._unwrap_1d_idx(args[2])
+            return tr.take(x, idx, axis=dim)
+
+        if name == "aten.index.Tensor":
+            x = _ensure_sym(tr, args[0])
+            idx_list = list(args[1])
+            non_none = [(ax, ind) for ax, ind in enumerate(idx_list) if ind is not None]
+            if len(non_none) == 1:
+                ax, ind = non_none[0]
+                return tr.take(x, _ensure_sym(tr, ind, dtype="int64"), axis=ax)
+            if len(non_none) >= 2 and all(
+                id(ind) in self._const_int_vals for _, ind in non_none
+            ):
+                axes = [ax for ax, _ in non_none]
+                arrs = [self._const_int_vals[id(ind)] for _, ind in non_none]
+                bcast_arrs = np.broadcast_arrays(*arrs)
+                out_idx_shape = bcast_arrs[0].shape
+                if axes == list(range(axes[0], axes[0] + len(axes))):
+                    a0 = axes[0]
+                    flat = np.zeros(out_idx_shape, dtype=np.int64)
+                    prod = 1
+                    for ax, arr in zip(reversed(axes), reversed(bcast_arrs), strict=True):
+                        flat = flat + (arr % x.shape[ax]) * prod
+                        prod *= x.shape[ax]
+                    new_sh = x.shape[:a0] + (prod,) + x.shape[axes[-1] + 1 :]
+                    taken = tr.take(
+                        tr.reshape(x, new_sh),
+                        tr.asarray(flat.reshape(-1), dtype="int64"),
+                        axis=a0,
+                    )
+                    final_sh = x.shape[:a0] + out_idx_shape + x.shape[axes[-1] + 1 :]
+                    return tr.reshape(taken, final_sh)
+            raise NotImplementedError(
+                f"Multi-tensor aten.index.Tensor not yet supported: {idx_list}"
+            )
+
+        if name == "aten.gather.default":
+            x = _ensure_sym(tr, args[0])
+            dim = _normalize_axis(int(args[1]), x.ndim)
+            raw_idx = args[2]
+            if (
+                isinstance(raw_idx, tuple)
+                and len(raw_idx) == 3
+                and raw_idx[0] == "_expanded_int_idx"
+            ):
+                base_idx, exp_shape = raw_idx[1], raw_idx[2]
+                idx_1d = tr.reshape(base_idx, (-1,))
+                if dim == 1 and x.ndim == 3 and x.shape[0] == 1 and exp_shape[0] == 1:
+                    gathered = tr.take(x[0], idx_1d, axis=0)
+                    return tr.reshape(gathered, (1, exp_shape[1], x.shape[2]))
+            idx = _ensure_sym(tr, raw_idx, dtype="int64")
+            if dim == 1 and x.ndim == 3 and x.shape[0] == 1 and idx.shape[0] == 1:
+                idx_1d = tr.reshape(idx[0, :, 0], (-1,))
+                gathered = tr.take(x[0], idx_1d, axis=0)
+                return tr.reshape(gathered, (1, idx.shape[1], x.shape[2]))
+            if dim == 1 and x.ndim == 2 and x.shape[0] == 1 and idx.shape[0] == 1:
+                idx_1d = tr.reshape(idx[0], (-1,))
+                gathered = tr.take(x[0], idx_1d, axis=0)
+                return tr.reshape(gathered, (1, idx.shape[1]))
+            raise NotImplementedError(
+                f"aten.gather shape={x.shape}, dim={dim}, idx={idx.shape}"
+            )
+
+        if name == "aten.scatter_add.default":
+            dst = _ensure_sym(tr, args[0])
+            dim = _normalize_axis(int(args[1]), dst.ndim)
+            idx_1d = self._unwrap_1d_idx(args[2])
+            src = _ensure_sym(tr, args[3], dtype=dst.dtype)
+            return tr.scatter_add(dst, idx_1d, src, axis=dim)
+
+        if name == "aten.scatter_reduce.two":
+            dst = _ensure_sym(tr, args[0])
+            dim = _normalize_axis(int(args[1]), dst.ndim)
+            idx_1d = self._unwrap_1d_idx(args[2])
+            src = _ensure_sym(tr, args[3], dtype=dst.dtype)
+            reduce = str(args[4])
+            if reduce == "amax" and dim == 0:
+                if hasattr(tr, "scatter_max"):
+                    res = tr.scatter_max(dst, idx_1d, src, axis=0)
+                    return SymbolicArray(tensor_ir.stop_gradient(res.node))
+                idx_node = idx_1d.node if hasattr(idx_1d, "node") else idx_1d.source.node
+                out_node = tensor_ir.stop_gradient(
+                    tensor_ir.runtime_indexed_max(
+                        src.node, idx_node, dst.node.spec.indices[0], axis=0
+                    )
+                )
+                return SymbolicArray(out_node)
+            raise NotImplementedError(f"scatter_reduce reduce={reduce}, dim={dim}")
+
+        if name == "aten.index_put.default":
+            dst = _ensure_sym(tr, args[0])
+            indices = list(args[1])
+            values = _ensure_sym(tr, args[2], dtype=dst.dtype)
+            accumulate = bool(args[3]) if len(args) > 3 else False
+            non_none = [(ax, ind) for ax, ind in enumerate(indices) if ind is not None]
+            if len(non_none) == 1:
+                ax, ind = non_none[0]
+                if accumulate:
+                    return tr.scatter_add(dst, self._unwrap_1d_idx(ind), values, axis=ax)
+                if id(ind) in self._const_int_vals:
+                    pos_arr = self._const_int_vals[id(ind)].reshape(-1)
+                    dim_len = dst.shape[ax]
+                    if np.array_equal(
+                        pos_arr, np.arange(pos_arr[0], pos_arr[0] + len(pos_arr))
+                    ):
+                        s0 = int(pos_arr[0])
+                        s1 = s0 + len(pos_arr)
+                        parts = []
+                        if s0 > 0:
+                            sl = [slice(None)] * dst.ndim
+                            sl[ax] = slice(0, s0)
+                            parts.append(dst[tuple(sl)])
+                        parts.append(values)
+                        if s1 < dim_len:
+                            sl = [slice(None)] * dst.ndim
+                            sl[ax] = slice(s1, dim_len)
+                            parts.append(dst[tuple(sl)])
+                        return parts[0] if len(parts) == 1 else tr.concat(parts, axis=ax)
+                    p_mat = np.zeros(
+                        (len(pos_arr), dim_len),
+                        dtype=np.float64 if dst.dtype == "float64" else np.float32,
+                    )
+                    for r_i, c_i in enumerate(pos_arr):
+                        p_mat[r_i, int(c_i)] = 1.0
+                    keep = np.ones((dim_len,), dtype=p_mat.dtype)
+                    keep[pos_arr] = 0.0
+                    keep_shape = tuple(dim_len if i == ax else 1 for i in range(dst.ndim))
+                    dst_masked = dst * tr.asarray(keep.reshape(keep_shape), dtype=dst.dtype)
+                    perm = [i for i in range(dst.ndim) if i != ax] + [ax]
+                    inv_perm = [0] * dst.ndim
+                    for i, p_ax in enumerate(perm):
+                        inv_perm[p_ax] = i
+                    v_last = tr.permute_dims(values, tuple(perm))
+                    scattered_last = tr.matmul(v_last, tr.asarray(p_mat, dtype=dst.dtype))
+                    return dst_masked + tr.permute_dims(scattered_last, tuple(inv_perm))
+            raise NotImplementedError(
+                f"index_put indices={indices}, accumulate={accumulate}, dst={dst.shape}"
+            )
+
+        raise NotImplementedError(
+            f"Unsupported Core ATen op in CoreAtenFxLowerer: {name} (args={len(args)})"
+        )
+
+
+def enable_differentiable_inputs(
+    prog: Program, diff_names: typing.AbstractSet[str]
+) -> Program:
+    """Rebuild a TensorIR ``Program`` with fresh provenance and ``differentiable=True`` on selected inputs."""
+    repl = {}
+    for nd in prog.nodes:
+        if nd.op == "input":
+            is_diff = nd.attrs["name"] in diff_names
+            if nd.spec.differentiable != is_diff:
+                repl[nd] = tensor_ir.input_tensor(
+                    nd.attrs["name"], replace(nd.spec, differentiable=is_diff)
+                )
+    rebuilt = ad_program._rebuild(prog, repl) if repl else prog
+    return Program(rebuilt.outputs, rebuilt.nodes)
+
+
+def lower_fx_to_tensor_ir(
+    fn: typing.Callable[..., typing.Any],
+    example_inputs: tuple[typing.Any, ...],
+    *,
+    input_names: typing.Sequence[str],
+    differentiable_inputs: typing.AbstractSet[str] = frozenset(),
+    default_float_dtype: str = "float32",
+    sym_zero_anchors_fn: typing.Callable[
+        [ArrayApiTracer, dict[str, SymbolicArray]], typing.Sequence[SymbolicArray]
+    ]
+    | None = None,
+) -> tuple[Program, ArrayApiTracer]:
+    """Capture a pure PyTorch function via ``make_fx(functionalize(fn))`` into TensorIR."""
+    _require_torch()
+    from torch._decomp import core_aten_decompositions
+    from torch.func import functionalize
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    gm = make_fx(
+        functionalize(fn),
+        decomposition_table=core_aten_decompositions(),
+    )(*example_inputs)
+    tr = ArrayApiTracer()
+    sym_inputs: list[SymbolicArray] = []
+    sym_by_name: dict[str, SymbolicArray] = {}
+    for name, ex in zip(input_names, example_inputs, strict=True):
+        dt = _torch_dtype_to_str(ex.dtype, default_float_dtype)
+        sym = tr.register_input(
+            name,
+            tuple(int(d) for d in ex.shape),
+            dtype=dt,
+            differentiable=(name in differentiable_inputs),
+        )
+        sym_inputs.append(sym)
+        sym_by_name[name] = sym
+    anchors = sym_zero_anchors_fn(tr, sym_by_name) if sym_zero_anchors_fn else ()
+    lowerer = CoreAtenFxLowerer(
+        gm,
+        tr,
+        default_float_dtype=default_float_dtype,
+        sym_zero_anchors=anchors,
+    )
+    with tr.activate():
+        out = lowerer.run(*sym_inputs)
+    if isinstance(out, SymbolicArray):
+        outputs = {"out": out.node}
+    elif isinstance(out, tuple):
+        outputs = {f"out_{i}": _ensure_sym(tr, x).node for i, x in enumerate(out)}
+    elif isinstance(out, dict):
+        outputs = {str(k): _ensure_sym(tr, v).node for k, v in out.items()}
+    else:
+        outputs = {"out": _ensure_sym(tr, out).node}
+    return optimize(Program(outputs)), tr
+
+
+def build_energy_force_program(
+    prog_energy: Program,
+    *,
+    energy_output: str = "energy",
+    coord_input: str = "coord",
+) -> Program:
+    """Derive a joint ``(energy, grad_coord)`` TensorIR program via reverse-mode VJP."""
+    vjp = transpose_program(
+        prog_energy,
+        (energy_output,),
+        inputs=(coord_input,),
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    rev = vjp.program
+    rev_ins = {nd.attrs["name"]: nd for nd in rev.nodes if nd.op == "input"}
+    rebuilt_e = ad_program._rebuild(
+        prog_energy,
+        {
+            nd: rev_ins[nd.attrs["name"]]
+            for nd in prog_energy.nodes
+            if nd.op == "input" and nd.attrs["name"] in rev_ins
+        },
+    )
+    return optimize(
+        _prune_ad_zero_branches(
+            Program(
+                {
+                    "energy": rebuilt_e.outputs[energy_output],
+                    "grad_coord": rev.outputs[f"bar_{coord_input}"],
+                },
+                tuple(dict.fromkeys((*rebuilt_e.nodes, *rev.nodes))),
+            )
+        )
+    )
+
+
+def build_hvp_program(
+    prog_ef: Program,
+    *,
+    coord_input: str = "coord",
+    theta_names: typing.Iterable[str] = (),
+) -> Program:
+    """Derive a joint ``(energy, grad_coord, d_grad_coord = H @ v)`` program via JVP-over-VJP."""
+    prog_diff = enable_differentiable_inputs(prog_ef, {coord_input, *theta_names})
+    jvp = linearize(
+        prog_diff,
+        (coord_input,),
+        outputs=("grad_coord",),
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    jvp_prog = jvp.program
+    jvp_ins = {nd.attrs["name"]: nd for nd in jvp_prog.nodes if nd.op == "input"}
+    rebuilt = ad_program._rebuild(
+        prog_diff,
+        {
+            nd: jvp_ins[nd.attrs["name"]]
+            for nd in prog_diff.nodes
+            if nd.op == "input" and nd.attrs["name"] in jvp_ins
+        },
+    )
+    return optimize(
+        _prune_ad_zero_branches(
+            Program(
+                {
+                    "energy": rebuilt.outputs["energy"],
+                    "grad_coord": rebuilt.outputs["grad_coord"],
+                    "d_grad_coord": jvp_prog.outputs["d_grad_coord"],
+                },
+                tuple(dict.fromkeys((*rebuilt.nodes, *jvp_prog.nodes))),
+            )
+        )
+    )
+
+
+def build_ef_training_program(
+    prog_ef: Program,
+    theta_names: typing.Sequence[str],
+    *,
+    dtype: str = "float32",
+) -> tuple[Program, tuple[str, ...]]:
+    """Build 2nd-order ``E + F`` training program ``(loss, bar_theta_*)``."""
+    prog_diff = enable_differentiable_inputs(prog_ef, set(theta_names))
+    e_raw = prog_diff.outputs["energy"]
+    e_nd = e_raw if e_raw.spec.dtype == dtype else tensor_ir.cast(e_raw, dtype)
+    g_nd = prog_diff.outputs["grad_coord"]
+    e_ref = tensor_ir.input_tensor(
+        "e_ref",
+        TensorSpec(indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+    )
+    f_ref = tensor_ir.input_tensor(
+        "f_ref",
+        TensorSpec(indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+    )
+    half_c = tensor_ir.constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant"))
+    de = tensor_ir.add(e_nd, e_ref, coefficients=(1, -1))
+    le = tensor_ir.multiply(de, de)
+    df = tensor_ir.add(g_nd, f_ref, coefficients=(1, 1))
+    lf = tensor_ir.reduce_sum(
+        tensor_ir.multiply(df, df), tuple(range(len(g_nd.spec.indices)))
+    )
+    loss_nd = tensor_ir.multiply(tensor_ir.add(le, lf), half_c)
+    prog_loss = Program(
+        {"loss": loss_nd},
+        tuple(
+            dict.fromkeys(
+                (*prog_diff.nodes, e_nd, e_ref, f_ref, half_c, de, le, df, lf, loss_nd)
+            )
+        ),
+    )
+    live_in = {nd.attrs["name"] for nd in prog_loss.nodes if nd.op == "input"}
+    active = tuple(t for t in theta_names if t in live_in)
+    vjp = transpose_program(
+        prog_loss,
+        ("loss",),
+        inputs=active,
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    rev = vjp.program
+    rev_ins = {nd.attrs["name"]: nd for nd in rev.nodes if nd.op == "input"}
+    rebuilt = ad_program._rebuild(
+        prog_loss,
+        {
+            nd: rev_ins[nd.attrs["name"]]
+            for nd in prog_loss.nodes
+            if nd.op == "input" and nd.attrs["name"] in rev_ins
+        },
+    )
+    prog_train = optimize(
+        _prune_ad_zero_branches(
+            Program(
+                {"loss": rebuilt.outputs["loss"], **rev.outputs},
+                tuple(dict.fromkeys((*rebuilt.nodes, *rev.nodes))),
+            )
+        )
+    )
+    return prog_train, active
+
+
+def build_efh_training_program(
+    prog_efh_fwd: Program,
+    theta_names: typing.Sequence[str],
+    *,
+    dtype: str = "float32",
+) -> tuple[Program, tuple[str, ...]]:
+    """Build 3rd-order joint ``E + F + H`` training program ``(loss, bar_theta_*)``."""
+    prog_diff = enable_differentiable_inputs(prog_efh_fwd, set(theta_names))
+    e_raw = prog_diff.outputs["energy"]
+    e_nd = e_raw if e_raw.spec.dtype == dtype else tensor_ir.cast(e_raw, dtype)
+    g_nd = prog_diff.outputs["grad_coord"]
+    h_nd = prog_diff.outputs["d_grad_coord"]
+    e_ref = tensor_ir.input_tensor(
+        "e_ref",
+        TensorSpec(indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+    )
+    f_ref = tensor_ir.input_tensor(
+        "f_ref",
+        TensorSpec(indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+    )
+    h_ref = tensor_ir.input_tensor(
+        "h_ref",
+        TensorSpec(indices=h_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+    )
+    w_ef = tensor_ir.input_tensor(
+        "w_ef",
+        TensorSpec(indices=(), dtype=dtype, role="input", differentiable=False),
+    )
+    half_c = tensor_ir.constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant"))
+    de = tensor_ir.add(e_nd, e_ref, coefficients=(1, -1))
+    le = tensor_ir.multiply(de, de)
+    df = tensor_ir.add(g_nd, f_ref, coefficients=(1, 1))
+    lf = tensor_ir.reduce_sum(
+        tensor_ir.multiply(df, df), tuple(range(len(g_nd.spec.indices)))
+    )
+    dh = tensor_ir.add(h_nd, h_ref, coefficients=(1, -1))
+    lh = tensor_ir.reduce_sum(
+        tensor_ir.multiply(dh, dh), tuple(range(len(h_nd.spec.indices)))
+    )
+    loss_nd = tensor_ir.multiply(
+        tensor_ir.add(tensor_ir.multiply(tensor_ir.add(le, lf), w_ef), lh),
+        half_c,
+    )
+    prog_loss = Program(
+        {"loss": loss_nd},
+        tuple(
+            dict.fromkeys(
+                (
+                    *prog_diff.nodes,
+                    e_nd,
+                    e_ref,
+                    f_ref,
+                    h_ref,
+                    w_ef,
+                    half_c,
+                    de,
+                    le,
+                    df,
+                    lf,
+                    dh,
+                    lh,
+                    loss_nd,
+                )
+            )
+        ),
+    )
+    live_in = {nd.attrs["name"] for nd in prog_loss.nodes if nd.op == "input"}
+    active = tuple(t for t in theta_names if t in live_in)
+    vjp = transpose_program(
+        prog_loss,
+        ("loss",),
+        inputs=active,
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    rev = vjp.program
+    rev_ins = {nd.attrs["name"]: nd for nd in rev.nodes if nd.op == "input"}
+    rebuilt = ad_program._rebuild(
+        prog_loss,
+        {
+            nd: rev_ins[nd.attrs["name"]]
+            for nd in prog_loss.nodes
+            if nd.op == "input" and nd.attrs["name"] in rev_ins
+        },
+    )
+    prog_train = optimize(
+        _prune_ad_zero_branches(
+            Program(
+                {"loss": rebuilt.outputs["loss"], **rev.outputs},
+                tuple(dict.fromkeys((*rebuilt.nodes, *rev.nodes))),
+            )
+        )
+    )
+    return prog_train, active
+
+
+def make_torch_compile_backend(
+    *, default_float_dtype: str = "float32"
+) -> typing.Callable[[typing.Any, list[typing.Any]], typing.Callable[..., typing.Any]]:
+    """Return a ``torch.compile(model, backend=...)`` callable backed by TensorIR."""
+    torch = _require_torch()
+
+    def _backend(
+        gm: typing.Any, example_inputs: list[typing.Any]
+    ) -> typing.Callable[..., typing.Any]:
+        input_names = [f"in_{i}" for i in range(len(example_inputs))]
+        prog, tr = lower_fx_to_tensor_ir(
+            gm,
+            tuple(example_inputs),
+            input_names=input_names,
+            default_float_dtype=default_float_dtype,
+        )
+        out_names = tuple(prog.outputs.keys())
+
+        def _compiled(*runtime_args: typing.Any) -> typing.Any:
+            feeds: dict[str, np.ndarray] = dict(tr.weights)
+            dev = None
+            for nm, arg in zip(input_names, runtime_args, strict=True):
+                if isinstance(arg, torch.Tensor):
+                    dev = arg.device
+                    feeds[nm] = arg.detach().cpu().numpy()
+                else:
+                    feeds[nm] = np.asarray(arg)
+            res = execute(prog, feeds)
+            outs = [
+                torch.as_tensor(np.asarray(res.outputs[k]), device=dev)
+                for k in out_names
+            ]
+            return outs[0] if len(outs) == 1 else tuple(outs)
+
+        return _compiled
+
+    return _backend

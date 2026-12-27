@@ -10,20 +10,20 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from generativeqc_compiler.common.lowering_contract import CandidateExecution
-from generativeqc_compiler.common.lowering_provider import (
+from generative_compiler.common.lowering_contract import CandidateExecution
+from generative_compiler.common.lowering_provider import (
     LoweringCandidate,
     LoweringRequest,
     ProviderDescriptor,
     collect_lowering_candidates,
     lowering_diagnostics,
 )
-from generativeqc_compiler.common.lowering_selection import (
+from generative_compiler.common.lowering_selection import (
     LoweringBinding,
     select_lowering_binding,
 )
-from generativeqc_compiler.common.schedule import ScheduleTopology
-from generativeqc_compiler.common.specialization import TargetCapabilities
+from generative_compiler.common.schedule import ScheduleTopology
+from generative_compiler.common.specialization import TargetCapabilities
 
 from .cuda_gemm import gemm_contract
 from .cuda_plan import TensorPlan

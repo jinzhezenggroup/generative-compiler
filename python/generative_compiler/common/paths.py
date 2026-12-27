@@ -16,7 +16,9 @@ PACKAGE = Path(__file__).resolve().parents[1]
 LAYOUT_VERSION = 3
 
 _ORIGINAL_FILE_HASH = file_hash
-_VALID_FAMILIES = frozenset({"common", "integral", "tensor", "xc", "dft", "method"})
+_VALID_FAMILIES = frozenset(
+    {"array_api", "common", "dft", "integral", "method", "mlip", "tensor", "torch_fx", "xc"}
+)
 _CACHE_LOCK = threading.RLock()
 # Process-local stat-validated caches avoid repeating directory walks and
 # SHA-256 reads for unchanged compiler files during multi-hundred-profile
@@ -79,7 +81,7 @@ def _family_entries(family: str) -> tuple[tuple[str, Path], ...]:
     root = PACKAGE / family
     dir_signatures_list: list[tuple[str, int, int, int, int]] = []
     entries_list: list[tuple[str, Path]] = []
-    stack: list[tuple[Path, str]] = [(root, f"python/generativeqc_compiler/{family}")]
+    stack: list[tuple[Path, str]] = [(root, f"python/generative_compiler/{family}")]
     while stack:
         current, logical_prefix = stack.pop()
         st = os.stat(current)
@@ -107,10 +109,10 @@ def source_root() -> Path:
     """Return this compiler's checkout, rejecting unrelated working directories."""
     root = PACKAGE.parents[1]
     if (
-        not (root / "CMakeLists.txt").is_file()
-        or (root / "python/generativeqc_compiler").resolve() != PACKAGE
+        not ((root / "pyproject.toml").is_file() or (root / "CMakeLists.txt").is_file())
+        or (root / "python/generative_compiler").resolve() != PACKAGE
     ):
-        raise ValueError("this operation needs a GenerativeQC source checkout")
+        raise ValueError("this operation needs a generative-compiler source checkout")
     return root
 
 
@@ -136,7 +138,7 @@ def source_hashes(*families: str, assets: tuple[str, ...] = ()) -> dict[str, str
     inventory. Source edits still invalidate it, including nested leaf modules.
     """
     entries: dict[str, Path] = {
-        "python/generativeqc_compiler/__init__.py": PACKAGE / "__init__.py"
+        "python/generative_compiler/__init__.py": PACKAGE / "__init__.py"
     }
     for family in families:
         if family not in _VALID_FAMILIES:

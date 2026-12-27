@@ -2682,7 +2682,7 @@ def emit_fused_fp16_mlp_kernels(
     w_f16_offsets: list[int] = []
     wt_f16_offsets: list[int] = []
     wt_cursor = 0
-    for l_idx, ly in enumerate(match.layers):
+    for l_idx, _ly in enumerate(match.layers):
         k_pad = D_IN_PAD if l_idx == 0 else H
         wt_cursor = (wt_cursor + 255) & ~255
         w_f16_offsets.append(wt_cursor)

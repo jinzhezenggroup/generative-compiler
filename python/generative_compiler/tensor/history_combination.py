@@ -9,15 +9,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.lowering_contract import (
+from generative_compiler.common.lowering_contract import (
     CandidateExecution,
     LoweringConstraints,
 )
-from generativeqc_compiler.common.lowering_provider import (
+from generative_compiler.common.lowering_provider import (
     LoweringCandidate,
     ProviderDescriptor,
 )
-from generativeqc_compiler.common.schedule import ScheduleTopology
+from generative_compiler.common.schedule import ScheduleTopology
 
 from .lowering import TensorLoweringAdapter
 from .optimize import prepare_for_backend

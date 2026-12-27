@@ -1,6 +1,6 @@
 """Development TensorIR: typed equations, CPU execution, replay, and AD.
 
-Integral operators remain in generativeqc_compiler.integral.  This package supplies primitive
+Integral operators remain in generative_compiler.integral.  This package supplies primitive
 JVP/VJP rules, demand-driven derivative programs, packed-layout adjoints, and
 plans for the existing CUDA lowering path; it supplies no CCSD method or
 complete solver.
@@ -9,8 +9,8 @@ complete solver.
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.layout import DenseLayout
-from generativeqc_compiler.common.materialization import MaterializationRuleRequest
+from generative_compiler.common.layout import DenseLayout
+from generative_compiler.common.materialization import MaterializationRuleRequest
 
 from .ad_program import (
     GENERATION_VERSION,

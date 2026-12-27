@@ -10,8 +10,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from generativeqc_compiler.common.cuda_target import cuda_target_info
-from generativeqc_compiler.tensor import (
+from generative_compiler.common.cuda_target import cuda_target_info
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -45,12 +45,12 @@ from generativeqc_compiler.tensor import (
     transpose_program,
     where,
 )
-from generativeqc_compiler.tensor.cpu_resident_emit import (
+from generative_compiler.tensor.cpu_resident_emit import (
     emit_cpu_resident_source,
     pack_cpu_resident_bundle,
 )
-from generativeqc_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
-from generativeqc_compiler.tensor.ir import concat
+from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generative_compiler.tensor.ir import concat
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
@@ -238,7 +238,7 @@ def test_cpu_resident_direct_and_swapped_gemm_variants_and_ad(
     primal = Program({"loss": loss})
     rev = transpose_program(primal, ("loss",), inputs=("a",)).program
     rev_inputs = {node.attrs["name"]: node for node in rev.nodes if node.op == "input"}
-    from generativeqc_compiler.tensor import ad_program
+    from generative_compiler.tensor import ad_program
 
     rebuilt = ad_program._rebuild(
         primal,
@@ -444,8 +444,8 @@ def test_cpu_resident_multi_input_einsum_and_fp64_accumulation(
     tmp_path: Path, required_native_cxx: typing.Any, dtype: str
 ) -> None:
     """Verify host-C++17 multi-input einsum and FP64 accumulation on FP32 storage."""
-    from generativeqc_compiler.common.precision import PrecisionDirective
-    from generativeqc_compiler.tensor.precision import lower_precision
+    from generative_compiler.common.precision import PrecisionDirective
+    from generative_compiler.tensor.precision import lower_precision
 
     m, k = _idx("m", 2), _idx("k", 3)
     in_dtype = "float64" if dtype == "float32" else dtype
@@ -633,8 +633,8 @@ def test_cpu_resident_dynamic_graph_energy_and_forces_ad(
     tmp_path: Path, required_native_cxx: typing.Any, weight_storage_dtype: str
 ) -> None:
     """Compile one symbolic-(N, E) reverse-AD GNN and verify arbitrary sizes (including E=0)."""
-    from generativeqc_compiler.tensor import ad_program
-    from generativeqc_compiler.tensor.cpu_resident_dynamic_emit import (
+    from generative_compiler.tensor import ad_program
+    from generative_compiler.tensor.cpu_resident_dynamic_emit import (
         pack_cpu_resident_dynamic_bundle,
     )
 
@@ -831,12 +831,12 @@ def test_dynamic_emit_fixed_axis_preservation_map_domain_validation_and_uniform_
     """Verify no extent-only axis guessing, symbolic map domain checks, and uniform-constant GEMMs."""
     from fractions import Fraction
 
-    from generativeqc_compiler.tensor import (
+    from generative_compiler.tensor import (
         broadcast,
         constant,
         runtime_cartesian_scatter_add,
     )
-    from generativeqc_compiler.tensor.cpu_resident_dynamic_emit import (
+    from generative_compiler.tensor.cpu_resident_dynamic_emit import (
         emit_cpu_resident_dynamic_source,
         pack_cpu_resident_dynamic_bundle,
     )
@@ -981,9 +981,9 @@ def test_cpu_resident_tiled_gemm_permuted_einsum_transpose_and_strict_warnings(
     """Verify >32 tiled GEMM (NN/NT/TN/TT/swap/batched/K=0), tiled permuted 4D,
     mixed-precision FP32->FP64 contraction, tiled 2D/3D transposes, overflow errors,
     and strict -Wall -Wextra -Werror -Wshadow compilation (serial and threaded)."""
-    from generativeqc_compiler.common.precision import PrecisionDirective
-    from generativeqc_compiler.tensor import transpose
-    from generativeqc_compiler.tensor.precision import lower_precision
+    from generative_compiler.common.precision import PrecisionDirective
+    from generative_compiler.tensor import transpose
+    from generative_compiler.tensor.precision import lower_precision
 
     m, k, n = _idx("m", 37), _idx("k", 41), _idx("n", 35)
     b2 = _idx("b2", 2)
@@ -1116,7 +1116,7 @@ def test_virtual_zero_sized_reductions_and_add_signed_zero_parity(
     tmp_path: Path, required_native_cxx: typing.Any
 ) -> None:
     """Cover virtual zero-sized einsum/reduce (-Werror=div-by-zero) and add signed-zero parity."""
-    from generativeqc_compiler.tensor.ir import atan2, constant
+    from generative_compiler.tensor.ir import atan2, constant
 
     i4, j0, k3, l5 = _idx("i", 4), _idx("j", 0), _idx("k", 3), _idx("l", 5)
     a = input_tensor("a", _spec((i4, j0, k3), dtype="float64"))

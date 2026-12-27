@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from .checked_contraction import _bind_scalar_checks
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringRequest
+    from generative_compiler.common.lowering_provider import LoweringRequest
 
     from .ir import Node
     from .lowering import TensorLoweringAdapter

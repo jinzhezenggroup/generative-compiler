@@ -17,7 +17,7 @@ import typing
 from dataclasses import asdict, dataclass
 from itertools import product
 
-from generativeqc_compiler.common.layout import DenseLayout
+from generative_compiler.common.layout import DenseLayout
 
 from .cuda_gemm import direct_gemm_kind, gemm_contract
 

@@ -11,19 +11,19 @@ from __future__ import annotations
 import typing
 from dataclasses import asdict, dataclass, replace
 
-from generativeqc_compiler.common.lowering_contract import (
+from generative_compiler.common.lowering_contract import (
     CandidateExecution,
     LoweringPrecision,
 )
-from generativeqc_compiler.common.lowering_provider import (
+from generative_compiler.common.lowering_provider import (
     LoweringCandidate,
     LoweringRequest,
     ProviderDescriptor,
     collect_lowering_candidates,
 )
-from generativeqc_compiler.common.precision import STRICT_MATH_MODE
-from generativeqc_compiler.common.provenance import canonical_hash
-from generativeqc_compiler.common.specialization import TargetCapabilities
+from generative_compiler.common.precision import STRICT_MATH_MODE
+from generative_compiler.common.provenance import canonical_hash
+from generative_compiler.common.specialization import TargetCapabilities
 
 from .cuda_gemm import gemm_contract
 from .cuda_layout import conversion_bytes

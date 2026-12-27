@@ -5,12 +5,12 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.lowering_contract import LoweringConstraints
+from generative_compiler.common.lowering_contract import LoweringConstraints
 
 from .program import Program, node_hashes
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_provider import LoweringRequest
+    from generative_compiler.common.lowering_provider import LoweringRequest
 
     from .ir import Node
     from .lowering import TensorLoweringAdapter

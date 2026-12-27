@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 
 import numpy as np
-from generativeqc_compiler.common.cuda_target import cuda_target_info
-from generativeqc_compiler.tensor import (
+from generative_compiler.common.cuda_target import cuda_target_info
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -19,8 +19,8 @@ from generativeqc_compiler.tensor import (
     scatter_add,
     segment_sum,
 )
-from generativeqc_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
-from generativeqc_compiler.tensor.webgpu_emit import emit_webgpu_dynamic_bundle
+from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generative_compiler.tensor.webgpu_emit import emit_webgpu_dynamic_bundle
 
 TARGET = cuda_target_info("sm_80")
 SCHED = TensorSchedule(views=True, fuse=True, direct_gemm=False)

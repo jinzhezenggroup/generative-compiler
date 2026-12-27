@@ -24,7 +24,7 @@ from .array_api_trace import (
 )
 
 if typing.TYPE_CHECKING:
-    from generativeqc_compiler.array_api.array import SymbolicArray
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ class MlipModelSpec:
 class EdgeGraphInputs:
     """Symbolic dynamic ``(N, E)`` edge-graph inputs passed to ``trace_edge_mlip`` callbacks.
 
-    All fields are standard :class:`~generativeqc_compiler.array_api.array.SymbolicArray`
+    All fields are standard :class:`~generative_compiler.array_api.array.SymbolicArray`
     objects compatible with Python Array API operations (``xp = graph.xp`` or
     ``array_api_compat.array_namespace(graph.edge_vec)``):
 
@@ -130,7 +130,7 @@ def trace_edge_mlip(
     -------
     tuple[TracedMlipProgram, MlipModelSpec]
         Traced energy + conservative ``edge_grad`` program and its model specification,
-        ready for :func:`generativeqc.mlip.cuda_export.compile_mlip_cuda_bundle`.
+        ready for :func:`generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle`.
     """
     species_tuple = tuple(species)
     if not species_tuple:
@@ -440,13 +440,17 @@ def _ensure_builtin_frontends() -> None:
         importlib.import_module(".frontends.deepmd", __package__)
     except ImportError:
         pass
-    for ep in importlib.metadata.entry_points(group="generativeqc.mlip.frontends"):
-        key = ep.name.strip().lower()
-        if key and key not in _MLIP_FRONTENDS:
-            try:
-                _MLIP_FRONTENDS[key] = ep.load()
-            except (ImportError, AttributeError):
-                continue
+    for group in (
+        "generative_compiler.mlip.frontends",
+        "generativeqc.mlip.frontends",
+    ):
+        for ep in importlib.metadata.entry_points(group=group):
+            key = ep.name.strip().lower()
+            if key and key not in _MLIP_FRONTENDS:
+                try:
+                    _MLIP_FRONTENDS[key] = ep.load()
+                except (ImportError, AttributeError):
+                    continue
 
 
 def list_mlip_frontends() -> tuple[str, ...]:

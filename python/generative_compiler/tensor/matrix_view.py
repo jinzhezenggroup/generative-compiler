@@ -11,11 +11,11 @@ from dataclasses import asdict, dataclass
 from math import prod
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.provenance import canonical_hash
+from generative_compiler.common.provenance import canonical_hash
 
 if TYPE_CHECKING:
-    from generativeqc_compiler.common.lowering_contract import OperandLayout
-    from generativeqc_compiler.common.lowering_provider import LoweringRequest
+    from generative_compiler.common.lowering_contract import OperandLayout
+    from generative_compiler.common.lowering_provider import LoweringRequest
 
 
 @dataclass(frozen=True)

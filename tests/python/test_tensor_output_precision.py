@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -13,7 +13,7 @@ from generativeqc_compiler.tensor import (
     reduce_sum,
     transpose,
 )
-from generativeqc_compiler.tensor.precision import (
+from generative_compiler.tensor.precision import (
     PrecisionDirective,
     describe_precision,
     lower_precision,

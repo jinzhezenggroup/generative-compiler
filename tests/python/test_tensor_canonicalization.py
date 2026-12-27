@@ -3,7 +3,7 @@
 from fractions import Fraction
 
 import numpy as np
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -22,7 +22,7 @@ from generativeqc_compiler.tensor import (
     slice_tensor,
     transpose,
 )
-from generativeqc_compiler.tensor.ir import Node
+from generative_compiler.tensor.ir import Node
 
 
 def _matrix_input() -> Node:

@@ -13,9 +13,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from generativeqc_compiler.common.liveness import EffectKind
-from generativeqc_compiler.common.provenance import canonical_hash
-from generativeqc_compiler.common.resources import checked_bytes
+from generative_compiler.common.liveness import EffectKind
+from generative_compiler.common.provenance import canonical_hash
+from generative_compiler.common.resources import checked_bytes
 
 from .optimize import _tensor_effect
 from .program import Program, node_hashes

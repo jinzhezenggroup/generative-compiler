@@ -2,7 +2,7 @@
 
 No generated-source replacement or second mathematical lowering: this module
 wraps the complete TU produced by
-:func:`generativeqc_compiler.tensor.cuda_emit.emit_cuda` and appends span-based
+:func:`generative_compiler.tensor.cuda_emit.emit_cuda` and appends span-based
 upload/run/download entry points around the same ``Context`` owner.
 
 The ordinary ``tensor_run`` performs explicit H2D/D2H staging copies at every
@@ -23,17 +23,17 @@ kernels; when it defines ``generativeqc_resident_post_run`` the action runs afte
 
 import typing
 
-from generativeqc_compiler.tensor.cuda_dag_schedule import (
+from generative_compiler.tensor.cuda_dag_schedule import (
     DagOp,
     schedule_cuda_dag_lanes,
 )
-from generativeqc_compiler.tensor.cuda_dtype import scalar_type, symmetry_tolerance
-from generativeqc_compiler.tensor.cuda_emit import (
+from generative_compiler.tensor.cuda_dtype import scalar_type, symmetry_tolerance
+from generative_compiler.tensor.cuda_emit import (
     _arithmetic_error_expression,
     emit_cuda,
 )
-from generativeqc_compiler.tensor.cuda_emit import _launch as _emit_launch
-from generativeqc_compiler.tensor.cuda_plan import aligned as _aligned_bytes
+from generative_compiler.tensor.cuda_emit import _launch as _emit_launch
+from generative_compiler.tensor.cuda_plan import aligned as _aligned_bytes
 
 
 def _emit_dag_launches(plan: typing.Any, prefix: str) -> tuple[str, bool]:

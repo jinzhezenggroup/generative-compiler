@@ -1,8 +1,8 @@
 """Subscript syntax must preserve static integer slice admission."""
 
 import pytest
-from generativeqc_compiler.array_api import trace
-from generativeqc_compiler.tensor import Index, IndexSpace, TensorSpec
+from generative_compiler.array_api import trace
+from generative_compiler.tensor import Index, IndexSpace, TensorSpec
 
 
 @pytest.mark.parametrize("step", [True, False, 1.0, 2.0])

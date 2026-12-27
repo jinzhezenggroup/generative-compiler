@@ -6,24 +6,24 @@ import shutil
 from typing import TYPE_CHECKING
 
 import pytest
-from generativeqc_compiler.common.compiler_cache import (
+from generative_compiler.common.compiler_cache import (
     resolve_compiler_cache,
     run_cached_compiler,
 )
-from generativeqc_compiler.common.program import PlanCall, ProgramBuffer, ProgramIR
-from generativeqc_compiler.common.program_arena import (
+from generative_compiler.common.program import PlanCall, ProgramBuffer, ProgramIR
+from generative_compiler.common.program_arena import (
     DEFAULT_SPACE_ALIGNMENTS,
     emit_program_arena_cpp,
     plan_program_arena,
     verify_program_arena,
 )
-from generativeqc_compiler.common.program_storage import (
+from generative_compiler.common.program_storage import (
     BufferAliasBinding,
     CallDonationBinding,
     CallEffectBinding,
     ProgramStoragePlan,
 )
-from generativeqc_compiler.common.storage import AliasKind, MemoryEffect
+from generative_compiler.common.storage import AliasKind, MemoryEffect
 
 if TYPE_CHECKING:
     from pathlib import Path

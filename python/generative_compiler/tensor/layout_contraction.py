@@ -10,17 +10,17 @@ import json
 import math
 import typing
 
-from generativeqc_compiler.common.lowering_provider import candidate_layout_rejection
-from generativeqc_compiler.common.native_lowering import native_lowering_portfolio
+from generative_compiler.common.lowering_provider import candidate_layout_rejection
+from generative_compiler.common.native_lowering import native_lowering_portfolio
 
 if typing.TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from generativeqc_compiler.common.lowering_provider import (
+    from generative_compiler.common.lowering_provider import (
         LoweringCandidate,
         LoweringRequest,
     )
-    from generativeqc_compiler.common.specialization import (
+    from generative_compiler.common.specialization import (
         CompilationIdentity,
         TargetCapabilities,
     )

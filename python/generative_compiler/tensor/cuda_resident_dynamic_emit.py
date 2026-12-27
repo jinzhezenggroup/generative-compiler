@@ -1,7 +1,7 @@
 """Symbolic dynamic-extent native CUDA resident AOT emitter for planned TensorIR programs.
 
-Sibling of :mod:`generativeqc_compiler.tensor.cpu_resident_dynamic_emit` and
-:mod:`generativeqc_compiler.tensor.webgpu_emit`: compiles ANY dynamic-extent
+Sibling of :mod:`generative_compiler.tensor.cpu_resident_dynamic_emit` and
+:mod:`generative_compiler.tensor.webgpu_emit`: compiles ANY dynamic-extent
 :class:`TensorPlan` (such as an Array-API traced MLIP energy + reverse-mode AD
 program with symbolic axes ``N`` and ``E``) into standalone zero-LibTorch CUDA
 C++ source plus an external ``weights.bin`` sharing the exact byte layout of
@@ -10,7 +10,7 @@ the CPU/WASM and WebGPU emitters.
 Key generic compiler passes
 ---------------------------
 1. **Factorized CSR EdgeMapReduce / EdgeAdjoint fusion**
-   (:mod:`generativeqc_compiler.tensor.cuda_dynamic_edge_fusion`): eliminates
+   (:mod:`generative_compiler.tensor.cuda_dynamic_edge_fusion`): eliminates
    multi-GB ``[E, C]`` HBM materialization and emits warp-cooperative
    ``EdgeWidth=8`` coalesced ``float4`` spline kernels with distributive-law
    per-source-type affine hoisting and deterministic 64-bit fixed-point atomic
@@ -42,7 +42,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from generativeqc_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
+from generative_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
 
 from .cpu_resident_dynamic_emit import (
     DynamicAxisSpec,
@@ -290,12 +290,19 @@ def _is_cublas_gemm_step(
     )
     if swapped:
         m_dim, n_dim = n_dim, m_dim
-    # Case 1: unbatched (B=1), dynamic M, static N & K -> cublasGemmEx.
-    # Edge-axis ("E") contractions routinely have 10^4-10^6 rows (~100x more than
-    # atom-axis "N"), and multi-row contractions (m_dim.factor > 1, e.g. (7*E, 32)
-    # x (32, 48)) carry GFLOPs of dense work that run 15-35x faster on cuBLAS
-    # Tensor Cores than in scalar per-row node_local loops.
+    # Case 1: unbatched (B=1) -> cublasGemmEx.
+    #   1a: dynamic M, static N & K (forward / activation-grad projections).
+    #   1b: static M & N, dynamic K (training weight-gradient contractions A^T @ B
+    #       over dynamic atom/edge axis N or E; avoids tiny-grid serial-K loops).
     if b_dim.is_static and b_dim.factor == 1:
+        if m_dim.is_static and n_dim.is_static and not k_dim.is_static:
+            if _sym_product(sym_shapes[a_step]) != SymDim(
+                k_dim.sym, m_dim.factor * k_dim.factor
+            ) or _sym_product(sym_shapes[b_step]) != SymDim(
+                k_dim.sym, k_dim.factor * n_dim.factor
+            ):
+                return False
+            return (m_dim.factor * n_dim.factor) >= 8
         if m_dim.is_static or not n_dim.is_static or not k_dim.is_static:
             return False
         if _sym_product(sym_shapes[a_step]) != SymDim(
@@ -313,8 +320,18 @@ def _is_cublas_gemm_step(
             min(n_dim.factor, k_dim.factor) >= 4
             and (m_dim.factor * n_dim.factor * k_dim.factor) >= 2048
         )
-    # Case 2: static batch B > 1, dynamic M, static N & K -> cublasGemmStridedBatchedEx.
+    # Case 2: static batch B > 1 -> cublasGemmStridedBatchedEx.
+    #   2a: dynamic M, static N & K.
+    #   2b: static M & N, dynamic K (batched training weight-gradient contractions).
     if b_dim.is_static and b_dim.factor > 1:
+        if m_dim.is_static and n_dim.is_static and not k_dim.is_static:
+            if _sym_product(sym_shapes[a_step]) != SymDim(
+                k_dim.sym, b_dim.factor * m_dim.factor * k_dim.factor
+            ) or _sym_product(sym_shapes[b_step]) != SymDim(
+                k_dim.sym, b_dim.factor * k_dim.factor * n_dim.factor
+            ):
+                return False
+            return (b_dim.factor * m_dim.factor * n_dim.factor) >= 8
         if m_dim.is_static or not n_dim.is_static or not k_dim.is_static:
             return False
         if _sym_product(sym_shapes[a_step]) != SymDim(
@@ -2505,13 +2522,14 @@ def emit_cuda_resident_dynamic_source(
             alpha_f = float(Fraction(*st.node.attrs["coefficient"]))
             row_dot_info[i] = (x_s, w_s, w_len, alpha_f)
 
-    # Separate unbatched (B=1) GEMMs for fused MLP / FP16-dyn / beta=1 passes.
+    # Separate unbatched dynamic-M (B=1, static K) GEMMs for fused MLP / FP16-dyn / beta=1 passes.
     unbatched_gemm_steps = frozenset(
         g_s
         for g_s in gemm_steps
         if (
-            (bd := _gemm_sym_dims(plan, g_s, sym_shapes)[0]).is_static
-            and bd.factor == 1
+            (dims_u := _gemm_sym_dims(plan, g_s, sym_shapes))[0].is_static
+            and dims_u[0].factor == 1
+            and dims_u[3].is_static
         )
     )
 
@@ -3036,6 +3054,38 @@ def emit_cuda_resident_dynamic_source(
                 for ch in ext_dyn_in:
                     all_consumers[ch].add(reg_c.steps[0])
             node_regions = [reg_by_id[reg.region_id] for reg in node_regions]
+
+        # Relocate any reusable mutable static-arena step whose read lifetime was
+        # extended past its original plan.steps[ch].last_use by cross-region
+        # rematerialization (Pass 3b-i or 3b-ii) to a dedicated tail slot in
+        # static_arena. This prevents later reusable static steps from clobbering
+        # it before the consumer region runs while preserving all pinned prefix
+        # weight/table offsets and full Pass 3b-ii HBM savings.
+        extended_mut_static: set[int] = set()
+        for reg in node_regions:
+            if not reg.remat_steps:
+                continue
+            r_end = reg.steps[-1]
+            for s_rm in reg.remat_steps:
+                for d_rm in (s_rm, *_collect_virtual_deps(plan, s_rm)):
+                    for ch_rm in plan.steps[d_rm].inputs:
+                        if (
+                            not plan.steps[ch_rm].virtual
+                            and ch_rm in mutable_static_steps
+                            and plan.steps[ch_rm].node.op not in ("input", "constant")
+                            and ch_rm not in node_invariant_widths
+                            and plan.steps[ch_rm].node.spec.size > 0
+                            and int(plan.steps[ch_rm].last_use) < r_end
+                        ):
+                            extended_mut_static.add(ch_rm)
+        for ch_ext in sorted(extended_mut_static):
+            static_arena_bytes = (static_arena_bytes + 15) & ~15
+            static_offsets[ch_ext] = static_arena_bytes
+            static_arena_bytes += int(
+                plan.steps[ch_ext].node.spec.size
+                * plan.steps[ch_ext].node.spec.itemsize
+            )
+        static_arena_bytes = (static_arena_bytes + 15) & ~15
 
         for reg in node_regions:
             for s in reg.steps:
@@ -3885,6 +3935,13 @@ def emit_cuda_resident_dynamic_source(
                 slot_first[mlp_match.atom_energy_step], mlp_match.first_step
             )
 
+    for g_step, res_s in gemm_beta1_alias.items():
+        if res_s in slot_last:
+            slot_last[res_s] = max(slot_last[res_s], int(plan.steps[g_step].last_use))
+    for z_step, x_src in zero_add_alias.items():
+        if x_src in slot_last:
+            slot_last[x_src] = max(slot_last[x_src], int(plan.steps[z_step].last_use))
+
     for i in sorted(slot_first, key=lambda idx: (slot_first[idx], idx)):
         step = plan.steps[i]
         total = _sym_product(sym_shapes[i])
@@ -4029,6 +4086,8 @@ def emit_cuda_resident_dynamic_source(
                 # M_g (cast into fp16_scratch) and the static weight is N_out.
                 m_dim, n_dim = n_dim, m_dim
             if b_dim.is_static:
+                if not k_dim.is_static:
+                    continue
                 elems_factor = int(b_dim.factor) * int(m_dim.factor) * int(k_dim.factor)
                 if m_dim.sym is not None:
                     m_sid = sym_ids[m_dim.sym]
@@ -4944,7 +5003,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
 
         dirty_writes: list[tuple[int, int]] = []
         dirty_reads: list[tuple[int, int]] = []
-        for s_idx, s in enumerate(active_eval_steps):
+        for _s_idx, s in enumerate(active_eval_steps):
             inner = int(_sym_product(sym_shapes[s]).factor)
             st_s = plan.steps[s]
             step_reads = _collect_smem_reads(s)
@@ -5911,11 +5970,16 @@ __global__ void __launch_bounds__(256) {kname}(
                 else f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
             )
             c_is_f16 = i in fp16_dyn_steps
-            c_ptr = (
-                f"reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
-                if c_is_f16
-                else f"reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
-            )
+            if i in dyn_slot_id:
+                c_ptr = (
+                    f"reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                    if c_is_f16
+                    else f"reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                )
+                gemm_w_sl: tuple[typing.Any, ...] = (dyn_slot_id[i],)
+            else:
+                c_ptr = f"reinterpret_cast<float*>(ctx->static_arena + {static_offsets[i]}ULL)"
+                gemm_w_sl = (("static", static_offsets[i]),)
             c_cuda_ty = "CUDA_R_16F" if c_is_f16 else "CUDA_R_32F"
             beta_val = "1.0f" if i in gemm_beta1_alias else "0.0f"
             compute_t = (
@@ -5923,7 +5987,6 @@ __global__ void __launch_bounds__(256) {kname}(
                 if gemm_precision == "tf32"
                 else "CUBLAS_COMPUTE_32F"
             )
-            gemm_w_sl = (dyn_slot_id[i],)
             gemm_r_sl = tuple(
                 {
                     *(dyn_slot_id[ch] for ch in step.inputs if ch in dyn_slot_id),
@@ -5931,7 +5994,58 @@ __global__ void __launch_bounds__(256) {kname}(
                     *([dyn_slot_id[i]] if i in gemm_beta1_alias else []),
                 }
             )
-            if b_dim.is_static and b_dim.factor == 1:
+            if b_dim.is_static and b_dim.factor == 1 and not k_dim.is_static:
+                # Case 1b: Unbatched dynamic-K GEMM (training weight gradients A^T @ B).
+                assert k_dim.sym is not None
+                m_g_val = int(m_dim.factor)
+                k_host_expr = (
+                    f"ctx->sym_extents[{sym_ids[k_dim.sym]}]"
+                    if k_dim.factor == 1
+                    else f"({k_dim.factor}LL * ctx->sym_extents[{sym_ids[k_dim.sym]}])"
+                )
+                lda_dynk = f"{m_g_val}" if trans_a else "K_g"
+                ldb_dynk = "K_g" if trans_b else f"{n_g_val}"
+                gemm_stmt = f"""  {{
+    const int K_g = static_cast<int>({k_host_expr});
+    if (K_g > 0) {{
+      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
+                   &alpha, {b_ptr}, CUDA_R_32F, {ldb_dynk}, {a_ptr}, CUDA_R_32F, {lda_dynk},
+                   &beta, {c_ptr}, CUDA_R_32F, {ldc_cm},
+                   {compute_t}, CUBLAS_GEMM_DEFAULT);
+    }} else {{
+      cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);
+    }}
+  }}"""
+            elif b_dim.is_static and b_dim.factor > 1 and not k_dim.is_static:
+                # Case 2b: Static batch B > 1, dynamic-K strided batched GEMM.
+                assert k_dim.sym is not None
+                b_cnt = int(b_dim.factor)
+                m_g_val = int(m_dim.factor)
+                k_host_expr = (
+                    f"ctx->sym_extents[{sym_ids[k_dim.sym]}]"
+                    if k_dim.factor == 1
+                    else f"({k_dim.factor}LL * ctx->sym_extents[{sym_ids[k_dim.sym]}])"
+                )
+                lda_dynk = f"{m_g_val}" if trans_a else "K_g"
+                ldb_dynk = "K_g" if trans_b else f"{n_g_val}"
+                gemm_stmt = f"""  {{
+    const int K_g = static_cast<int>({k_host_expr});
+    if (K_g > 0) {{
+      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      cublasGemmStridedBatchedEx(
+          ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
+          &alpha,
+          {b_ptr}, CUDA_R_32F, {ldb_dynk}, static_cast<long long>(K_g) * {n_g_val}LL,
+          {a_ptr}, CUDA_R_32F, {lda_dynk}, static_cast<long long>(K_g) * {m_g_val}LL,
+          &beta,
+          {c_ptr}, CUDA_R_32F, {ldc_cm}, {m_g_val * n_g_val}LL,
+          {b_cnt}, {compute_t}, CUBLAS_GEMM_DEFAULT);
+    }} else {{
+      cudaMemsetAsync({c_ptr}, 0, {b_cnt * m_g_val * n_g_val}ULL * sizeof(float), stream);
+    }}
+  }}"""
+            elif b_dim.is_static and b_dim.factor == 1:
                 assert m_dim.sym is not None
                 m_host_expr = (
                     f"ctx->sym_extents[{sym_ids[m_dim.sym]}]"
@@ -6679,7 +6793,10 @@ __global__ void __launch_bounds__(256) {csr_kname}(
             red_axes_r = tuple(node.attrs["axes"])
             red_shape_r = tuple(src_s_r[ax] for ax in red_axes_r)
             red_dim_r = _sym_product(red_shape_r)
-            if red_dim_r.is_static and int(red_dim_r.factor) >= 32:
+            if (
+                (red_dim_r.is_static and int(red_dim_r.factor) >= 32)
+                or (not red_dim_r.is_static and i not in fp16_dyn_steps)
+            ):
                 ext_slots_r: set[int] = set()
                 if i in dyn_slot_id:
                     ext_slots_r.add(dyn_slot_id[i])
@@ -6734,7 +6851,6 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                 )
                 acc_dt_r = _accumulation_dtype(plan, i)
                 acc_ty_r = _ctype(acc_dt_r)
-                red_end_val = int(red_dim_r.factor)
                 kname_r = f"{prefix}step_{i}_coop_red"
                 if i in dyn_slot_id and i in fp16_dyn_steps and dtype == "float32":
                     out_store_r = f"reinterpret_cast<__half*>(dyn_arena + dyn_off_{dyn_slot_id[i]})[idx] = __float2half_rn({_cuda_cast('acc', acc_dt_r, dtype)});"
@@ -6747,7 +6863,78 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                     if total_sym.sym is None
                     else f"({total_sym.factor}LL * ctx->sym_extents[{sym_ids[total_sym.sym]}])"
                 )
-                if red_end_val >= 512:
+                if not red_dim_r.is_static:
+                    # 2D block-cooperative parallel reduction over a dynamic axis (e.g.
+                    # bias/norm gradients dL/db = sum_{e=0}^{E-1} dY[e, c]): grid.x = output
+                    # element, grid.y = parallel K-tiles with atomicAdd across tiles.
+                    assert red_dim_r.sym is not None
+                    red_end_host = (
+                        f"ctx->sym_extents[{sym_ids[red_dim_r.sym]}]"
+                        if red_dim_r.factor == 1
+                        else f"({red_dim_r.factor}LL * ctx->sym_extents[{sym_ids[red_dim_r.sym]}])"
+                    )
+                    out_ptr_host_r = (
+                        f"reinterpret_cast<{ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                        if i in dyn_slot_id
+                        else f"reinterpret_cast<{ty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
+                    )
+                    out_ptr_dev_r = (
+                        f"reinterpret_cast<{ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]})"
+                        if i in dyn_slot_id
+                        else f"reinterpret_cast<{ty}*>(static_arena_mut + {static_offsets[i]}ULL)"
+                    )
+                    kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname_r}(
+    int64_t count,
+    int64_t red_end,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  const int64_t idx = static_cast<int64_t>(blockIdx.x);
+  if (idx >= count) return;
+  {acc_ty_r} acc = {_zero(acc_dt_r)};
+  const int64_t stride = static_cast<int64_t>(gridDim.y) * 256LL;
+  for (int64_t red_r = static_cast<int64_t>(blockIdx.y) * 256LL + threadIdx.x; red_r < red_end; red_r += stride) {{
+    {chr(10).join("    " + p for p in sub_pre_r)}
+    acc += {_cuda_cast(contrib_r, dtype, acc_dt_r)};
+  }}
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+  __shared__ {acc_ty_r} sm_w[8];
+  if ((threadIdx.x & 31) == 0) sm_w[threadIdx.x >> 5] = acc;
+  __syncthreads();
+  if (threadIdx.x < 8) {{
+    acc = sm_w[threadIdx.x];
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) acc += __shfl_down_sync(0xffu, acc, off);
+    if (threadIdx.x == 0) {{
+      const {ty} out_v = {_cuda_cast('acc', acc_dt_r, dtype)};
+      if (gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
+      else atomicAdd({out_ptr_dev_r} + idx, out_v);
+    }}
+  }}
+}}
+""")
+                    cr_stmt = f"""  {{
+    const int64_t cnt = {cnt_expr};
+    const int64_t red_end = {red_end_host};
+    if (cnt > 0) {{
+      if (red_end <= 0) {{
+        cudaMemsetAsync({out_ptr_host_r}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream);
+      }} else {{
+        int k_tiles = static_cast<int>((red_end + 1023LL) / 1024LL);
+        if (k_tiles < 1) k_tiles = 1;
+        if (k_tiles > 64) k_tiles = 64;
+        if (k_tiles > 1) {{
+          cudaMemsetAsync({out_ptr_host_r}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream);
+        }}
+        dim3 grid_r(static_cast<unsigned int>(cnt), static_cast<unsigned int>(k_tiles));
+        {kname_r}<<<grid_r, 256, 0, stream>>>(cnt, red_end, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+      }}
+    }}
+  }}"""
+                elif int(red_dim_r.factor) >= 512:
+                    red_end_val = int(red_dim_r.factor)
                     # 1 block (128 threads = 4 warps) per output element.
                     kernel_defs.append(f"""
 __global__ void __launch_bounds__(128) {kname_r}(
@@ -6784,6 +6971,7 @@ __global__ void __launch_bounds__(128) {kname_r}(
     }}
   }}"""
                 else:
+                    red_end_val = int(red_dim_r.factor)
                     # 1 warp (32 threads) per output element, 8 outputs per 256-thread block.
                     kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {kname_r}(

@@ -10,11 +10,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from generativeqc_compiler.common.compiler_cache import (
+from generative_compiler.common.compiler_cache import (
     resolve_compiler_cache,
     run_cached_compiler,
 )
-from generativeqc_compiler.tensor import (
+from generative_compiler.tensor import (
     Index,
     IndexSpace,
     Program,
@@ -33,7 +33,7 @@ from generativeqc_compiler.tensor import (
     slice_tensor,
     transpose_program,
 )
-from generativeqc_compiler.tensor.runtime_aot import (
+from generative_compiler.tensor.runtime_aot import (
     RuntimeAotFunction,
     RuntimeShapeSpec,
     SpacePartition,
@@ -365,7 +365,7 @@ def test_runtime_aot_1x1_identity_selection_and_transposed_slice(
     tmp_path: Path,
 ) -> None:
     """Verify 1x1 identity vs uniform classification, selected-axis rejection, compact slice offsets, and thread-local scaled_bilinear."""
-    from generativeqc_compiler.tensor.ir import constant, scaled_bilinear, transpose
+    from generative_compiler.tensor.ir import constant, scaled_bilinear, transpose
 
     # 1. Selected axes must be rejected by from_spaces dim_of.
     sp = IndexSpace("s", "orbital", 3)
@@ -437,7 +437,7 @@ def test_runtime_aot_1x1_identity_selection_and_transposed_slice(
     )
 
     # 3b. Verify bundle symbol collision and specialization shape mismatch rejection.
-    from generativeqc_compiler.tensor.runtime_aot import RuntimeAotSpecialization
+    from generative_compiler.tensor.runtime_aot import RuntimeAotSpecialization
 
     with pytest.raises(ValueError, match="duplicate|collides"):
         emit_runtime_aot_cpu(
@@ -553,7 +553,7 @@ def test_runtime_aot_gemv_blas_lowering_division_free_and_domain_guards(
     tmp_path: Path,
 ) -> None:
     """Verify GEMV (m=1/n=1) BLAS lowering, division-free nested CPU loops, and fail-closed guards."""
-    from generativeqc_compiler.tensor import exp, log, sqrt
+    from generative_compiler.tensor import exp, log, sqrt
 
     m_sp = IndexSpace("m_sp", "orbital", 3)
     k_sp = IndexSpace("k_sp", "auxiliary", 4)
@@ -795,8 +795,8 @@ def test_runtime_aot_direct_swap_post_pack_cse_cross_size_and_openmp(
     tmp_path: Path,
 ) -> None:
     """Verify direct-swap GEMM packing, post-pack transpose CSE, cross-size arena reuse, and OpenMP unfused CPU loops."""
-    from generativeqc_compiler.tensor import exp, log, sqrt, transpose
-    from generativeqc_compiler.tensor.runtime_aot import (
+    from generative_compiler.tensor import exp, log, sqrt, transpose
+    from generative_compiler.tensor.runtime_aot import (
         _plan_runtime_program,
         emit_runtime_aot_cuda_split,
         pack_gemm_contractions,
@@ -1018,10 +1018,10 @@ def test_runtime_aot_review_edge_cases_warnings_zero_extent_precision_and_fusion
     """Verify -Wall -Wextra -Wpedantic -Werror without OpenMP, zero-extent inner-stride safety,
     OpenMP fail-closed error paths at >=16384, peak-safe CSE guards (absorbed fusion + precision
     contracts), multi-axis k_labels direct-swap, and CUDA split stage0/stage1 scope."""
-    from generativeqc_compiler.common.precision import PrecisionDirective
-    from generativeqc_compiler.tensor import exp, log, sqrt, transpose
-    from generativeqc_compiler.tensor.precision import lower_precision
-    from generativeqc_compiler.tensor.runtime_aot import (
+    from generative_compiler.common.precision import PrecisionDirective
+    from generative_compiler.tensor import exp, log, sqrt, transpose
+    from generative_compiler.tensor.precision import lower_precision
+    from generative_compiler.tensor.runtime_aot import (
         _peak_safe_post_pack_cse,
         _plan_runtime_program,
         emit_runtime_aot_cuda_split,
@@ -1289,7 +1289,7 @@ def test_runtime_aot_coalesced_transpose_reduce_and_broadcast_parity(
     tmp_path: Path,
 ) -> None:
     """Verify CPU and CUDA emission parity across coalesced transposes, reductions, and broadcasts."""
-    from generativeqc_compiler.tensor import broadcast, reduce_sum, transpose
+    from generative_compiler.tensor import broadcast, reduce_sum, transpose
 
     sa = IndexSpace("sa", "orbital", 3)
     sb = IndexSpace("sb", "orbital", 4)
@@ -1654,7 +1654,7 @@ def test_runtime_aot_rational_power_standalone_and_fused_parity(
     """Verify runtime_aot rational-power lowering parity and domain guards on CPU and CUDA."""
     from fractions import Fraction
 
-    from generativeqc_compiler.tensor.ir import add, power
+    from generative_compiler.tensor.ir import add, power
 
     sp = IndexSpace("n", "orbital", 3)
     i = Index("i", sp)

@@ -13,12 +13,12 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from itertools import combinations, islice, product
 from math import prod
 
-from generativeqc_compiler.common.gpu_profitability import (
+from generative_compiler.common.gpu_profitability import (
     GpuProfitability,
     scalar_reduction_promotion_rejection,
 )
-from generativeqc_compiler.common.provenance import canonical_hash
-from generativeqc_compiler.common.schedule import (
+from generative_compiler.common.provenance import canonical_hash
+from generative_compiler.common.schedule import (
     ScheduleContract,
     ScheduleResources,
     ScheduleTopology,
