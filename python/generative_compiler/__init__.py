@@ -1,7 +1,7 @@
-"""Generative Compiler: domain-agnostic TensorIR, composable higher-order AD,
-Array API 2025.12, PyTorch FX (`torch.compile`), JAX Jaxpr, and dynamic
-CUDA/CPU/WASM/WebGPU AOT compiler powering GenerativeQC, GenerativeMD, and
-DeePMD-kit.
+"""Generative Compiler: domain-agnostic TensorIR, composable automatic
+differentiation, Array API 2025.12, PyTorch FX (`torch.compile`), JAX Jaxpr,
+and dynamic CUDA/CPU/WASM/WebGPU AOT compiler powering GenerativeQC and
+GenerativeMD.
 
 Importing this package never loads a native library or probes a GPU.
 """

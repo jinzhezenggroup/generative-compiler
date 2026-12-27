@@ -11,8 +11,8 @@ Requirements
 Installing from PyPI
 --------------------
 
-Install the lightweight core package (TensorIR, Array API frontend,
-higher-order AD, optimizer, and AOT code generators):
+Install the lightweight core package (TensorIR, Array API 2025.12 frontend,
+automatic differentiation, optimizer, and AOT code generators):
 
 .. code-block:: bash
 
@@ -27,6 +27,9 @@ Choose optional dependency groups depending on your workflow:
 
    # PyTorch Core ATen FX frontend and torch.compile backend
    pip install "generative-compiler[torch]"
+
+   # JAX ClosedJaxpr frontend
+   pip install "generative-compiler[jax]"
 
    # Linux CUDA 12 runtime / cuBLAS / cuSOLVER wheels (x86_64 and aarch64)
    pip install "generative-compiler[cuda]"

@@ -83,22 +83,18 @@ so you can invoke ``torch.compile`` directly by name without extra imports:
 You can also construct the backend callable explicitly with
 :func:`~generative_compiler.torch_fx.make_torch_compile_backend`.
 
-Direct Lowering to TensorIR for Higher-Order AD & AOT Export
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Direct Lowering to TensorIR for AD & AOT Export
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For standalone CUDA/CPU/WebGPU AOT compilation or 1st/2nd/3rd-order AD
-(forces, Hessian-vector products, and ``E+F`` / ``E+F+H`` training), lower a
-PyTorch callable explicitly with
+For standalone CUDA/CPU/WebGPU AOT compilation or reverse-mode AD
+(such as conservative forces), lower a PyTorch callable explicitly with
 :func:`~generative_compiler.torch_fx.lower_fx_to_tensor_ir`:
 
 .. code-block:: python
 
    import torch
    from generative_compiler.torch_fx import (
-       build_ef_training_program,
-       build_efh_training_program,
        build_energy_force_program,
-       build_hvp_program,
        lower_fx_to_tensor_ir,
    )
 
@@ -112,15 +108,8 @@ PyTorch callable explicitly with
        differentiable_inputs={"coord"},
    )
 
-   # Order 1: (energy, grad_coord) via reverse-mode VJP
+   # Reverse-mode VJP: (energy, grad_coord)
    prog_ef = build_energy_force_program(prog_e, energy_output="out", coord_input="coord")
-
-   # Order 2: (energy, grad_coord, d_grad_coord = H @ v) via JVP-over-VJP
-   prog_efh_fwd = build_hvp_program(prog_ef, coord_input="coord")
-
-   # Order 2/3 training programs for parameters theta_names:
-   # prog_ef_train, active = build_ef_training_program(prog_ef, theta_names)
-   # prog_efh_train, active = build_efh_training_program(prog_efh_fwd, theta_names)
 
 All static PyTorch parameters captured during tracing are externalized in
 ``tracer.weights`` so they serialize directly into ``weights.bin``.

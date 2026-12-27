@@ -50,7 +50,7 @@ autodoc_default_options = {
 }
 autodoc_typehints = "description"
 autodoc_typehints_description_target = "documented"
-autodoc_mock_imports = ["torch"]
+autodoc_mock_imports = ["torch", "jax"]
 
 napoleon_google_docstring = True
 napoleon_numpy_docstring = True

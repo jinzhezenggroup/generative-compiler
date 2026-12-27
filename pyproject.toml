@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "generative-compiler"
 version = "0.1.4"
-description = "TensorIR, composable higher-order AD, Array API, PyTorch FX, JAX Jaxpr, and dynamic CUDA/CPU/WASM/WebGPU AOT compiler powering GenerativeQC, GenerativeMD, and DeePMD-kit"
+description = "TensorIR, composable automatic differentiation, Array API 2025.12, PyTorch FX, JAX Jaxpr, and dynamic CUDA/CPU/WASM/WebGPU AOT compiler powering GenerativeQC and GenerativeMD"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0 WITH LLVM-exception"
@@ -15,8 +15,6 @@ keywords = [
   "compiler",
   "tensor",
   "autodiff",
-  "higher-order-ad",
-  "hessian",
   "cuda",
   "array-api",
   "pytorch",
@@ -63,7 +61,7 @@ docs = [
 
 [project.urls]
 Homepage = "https://github.com/jinzhezenggroup/generative-compiler"
-Documentation = "https://generative-compiler.readthedocs.io/"
+Documentation = "https://compiler.jinzhezeng.group/"
 Repository = "https://github.com/jinzhezenggroup/generative-compiler"
 Issues = "https://github.com/jinzhezenggroup/generative-compiler/issues"
 
