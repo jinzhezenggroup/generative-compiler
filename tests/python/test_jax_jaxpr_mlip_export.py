@@ -1,0 +1,256 @@
+"""Tests for direct JAX ClosedJaxpr -> dynamic (N, E) TensorIR MLIP AOT export."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jnp = pytest.importorskip("jax.numpy")
+
+from generative_compiler.jax_jaxpr import trace_jax_edge_mlip  # noqa: E402
+from generative_compiler.tensor import compile_dynamic_program, execute  # noqa: E402
+
+
+def _eval_traced_edge_program(
+    traced,
+    edge_vec: np.ndarray,
+    dst_idx: np.ndarray,
+    src_idx: np.ndarray,
+    dst_type: np.ndarray,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    feeds = dict(traced.weight_feeds)
+    feeds.update(
+        {
+            "edge_vec": edge_vec.astype(np.float32),
+            "dst_idx": dst_idx.astype(np.int64),
+            "src_idx": src_idx.astype(np.int64),
+            "dst_type": dst_type.astype(np.int64),
+            "dst_type_e": dst_type[dst_idx].astype(np.int64),
+            "src_type_e": dst_type[src_idx].astype(np.int64),
+        }
+    )
+    res = execute(traced.program, feeds)
+    return (
+        float(np.asarray(res.outputs["energy"])),
+        np.asarray(res.outputs["atom_energy"], dtype=np.float64),
+        np.asarray(res.outputs["edge_grad"], dtype=np.float64),
+    )
+
+
+def _assert_dynamic_cuda_codegen(traced) -> None:
+    """Verify the traced program promotes cleanly to dynamic (N, E) CUDA source."""
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+    )
+    assert bundle.manifest["symbol_order"] == ["N", "E"]
+    assert "edge_grad" in bundle.manifest["outputs"]
+    assert "energy" in bundle.manifest["outputs"]
+    assert len(bundle.cuda_source) > 200
+
+
+def test_trace_pure_jax_edge_gnn_dynamic_ne_parity() -> None:
+    """Pure JAX edge-graph MPNN compiles with dynamic (N, E) and matches jax.value_and_grad."""
+    rng = np.random.default_rng(123)
+    w_emb = jnp.asarray(rng.normal(scale=0.3, size=(2, 8)).astype(np.float32))
+    w_msg = jnp.asarray(rng.normal(scale=0.2, size=(20, 8)).astype(np.float32))
+    b_msg = jnp.asarray(rng.normal(scale=0.05, size=(8,)).astype(np.float32))
+    w_out = jnp.asarray(rng.normal(scale=0.2, size=(8, 1)).astype(np.float32))
+    rcut = 5.0
+
+    def jax_gnn(ev, di, si, dt):
+        r2 = jnp.sum(ev * ev, axis=-1)
+        r = jnp.sqrt(r2 + 1e-12)
+        u = jnp.clip(r / rcut, 0.0, 1.0)
+        fc = 0.5 * (jnp.cos(jnp.pi * u) + 1.0)
+        centers = jnp.linspace(0.5, rcut, 4)
+        rbf = jnp.exp(-1.5 * (r[:, None] - centers[None, :]) ** 2) * fc[:, None]
+        h0 = w_emb[dt]
+        msg_in = jnp.concatenate([h0[di], h0[si], rbf], axis=-1)
+        msg = jax.nn.silu(msg_in @ w_msg + b_msg) * fc[:, None]
+        agg = jnp.zeros((dt.shape[0], 8), dtype=ev.dtype).at[di].add(msg)
+        e_atom = jnp.squeeze((h0 + agg) @ w_out, axis=-1)
+        return jnp.sum(e_atom), e_atom
+
+    traced, spec = trace_jax_edge_mlip(
+        jax_gnn,
+        rcut=rcut,
+        species=("H", "O"),
+        architecture="jax-gnn-test",
+        trace_n_atoms=7,
+        trace_n_edges=17,
+    )
+    assert spec.architecture == "jax-gnn-test"
+    assert spec.type_map == ("H", "O")
+    assert spec.rcut == rcut
+    assert traced.symbol_order == ("N", "E")
+
+    ev_np = rng.uniform(-1.5, 1.5, size=(17, 3)).astype(np.float32)
+    di_np = rng.integers(0, 7, size=(17,), dtype=np.int64)
+    si_np = rng.integers(0, 7, size=(17,), dtype=np.int64)
+    dt_np = rng.integers(0, 2, size=(7,), dtype=np.int64)
+
+    ref_e, ref_eg = jax.value_and_grad(
+        lambda e_in: jax_gnn(
+            e_in,
+            jnp.asarray(di_np, dtype=jnp.int32),
+            jnp.asarray(si_np, dtype=jnp.int32),
+            jnp.asarray(dt_np, dtype=jnp.int32),
+        )[0]
+    )(jnp.asarray(ev_np))
+    _, ref_ea = jax_gnn(
+        jnp.asarray(ev_np),
+        jnp.asarray(di_np, dtype=jnp.int32),
+        jnp.asarray(si_np, dtype=jnp.int32),
+        jnp.asarray(dt_np, dtype=jnp.int32),
+    )
+    got_e, got_ea, got_eg = _eval_traced_edge_program(traced, ev_np, di_np, si_np, dt_np)
+
+    np.testing.assert_allclose(got_e, float(ref_e), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_ea, np.asarray(ref_ea), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_eg, np.asarray(ref_eg), rtol=1e-4, atol=1e-4)
+    _assert_dynamic_cuda_codegen(traced)
+
+
+def test_trace_flax_linen_mpnn_with_one_hot_layernorm_and_segment_sum() -> None:
+    """Real Flax Linen module (Dense, LayerNorm, one_hot, silu, segment_sum) compiles cleanly."""
+    nn = pytest.importorskip("flax.linen")
+
+    class FlaxEdgeMLIP(nn.Module):
+        n_species: int = 2
+        hidden: int = 12
+        rcut: float = 5.0
+
+        @nn.compact
+        def __call__(self, ev, di, si, dt):
+            r2 = jnp.sum(ev * ev, axis=-1)
+            r = jnp.sqrt(r2 + 1e-12)
+            u = jnp.clip(r / self.rcut, 0.0, 1.0)
+            fc = 0.5 * (jnp.cos(jnp.pi * u) + 1.0) * (r < self.rcut)
+            centers = jnp.linspace(0.5, self.rcut, 6)
+            rbf = jnp.exp(-2.0 * (r[:, None] - centers[None, :]) ** 2) * fc[:, None]
+            oh = jax.nn.one_hot(dt, self.n_species, dtype=ev.dtype)
+            h = nn.Dense(self.hidden)(oh)
+            msg_in = jnp.concatenate([h[di], h[si], rbf], axis=-1)
+            msg = nn.silu(nn.Dense(self.hidden)(msg_in)) * fc[:, None]
+            agg = jax.ops.segment_sum(msg, di, num_segments=dt.shape[0])
+            h2 = nn.LayerNorm()(h + agg)
+            q = nn.Dense(self.hidden)(h2)
+            k = nn.Dense(self.hidden)(h2)
+            gate = jax.nn.sigmoid(jnp.einsum("nc,nc->n", q, k))
+            e_atom = jnp.squeeze(nn.Dense(1)(nn.silu(h2)), axis=-1) * gate
+            return jnp.sum(e_atom), e_atom
+
+    mod = FlaxEdgeMLIP()
+    rng = np.random.default_rng(7)
+    init_ev = jnp.asarray(rng.uniform(-1.0, 1.0, size=(17, 3)).astype(np.float32))
+    init_di = jnp.asarray(np.arange(17, dtype=np.int32) % 7)
+    init_si = jnp.asarray((np.arange(17, dtype=np.int32) + 1) % 7)
+    init_dt = jnp.asarray(np.arange(7, dtype=np.int32) % 2)
+    variables = mod.init(jax.random.PRNGKey(0), init_ev, init_di, init_si, init_dt)
+
+    fn = lambda ev, di, si, dt: mod.apply(variables, ev, di, si, dt)  # noqa: E731
+    traced, spec = trace_jax_edge_mlip(
+        fn,
+        rcut=5.0,
+        species=("H", "O"),
+        architecture="flax-mpnn-test",
+        trace_n_atoms=7,
+        trace_n_edges=17,
+    )
+    assert spec.architecture == "flax-mpnn-test"
+
+    ev_np = rng.uniform(-1.5, 1.5, size=(17, 3)).astype(np.float32)
+    di_np = rng.integers(0, 7, size=(17,), dtype=np.int64)
+    si_np = rng.integers(0, 7, size=(17,), dtype=np.int64)
+    dt_np = rng.integers(0, 2, size=(7,), dtype=np.int64)
+
+    ref_e, ref_eg = jax.value_and_grad(
+        lambda e_in: fn(
+            e_in,
+            jnp.asarray(di_np, dtype=jnp.int32),
+            jnp.asarray(si_np, dtype=jnp.int32),
+            jnp.asarray(dt_np, dtype=jnp.int32),
+        )[0]
+    )(jnp.asarray(ev_np))
+    _, ref_ea = fn(
+        jnp.asarray(ev_np),
+        jnp.asarray(di_np, dtype=jnp.int32),
+        jnp.asarray(si_np, dtype=jnp.int32),
+        jnp.asarray(dt_np, dtype=jnp.int32),
+    )
+    got_e, got_ea, got_eg = _eval_traced_edge_program(traced, ev_np, di_np, si_np, dt_np)
+
+    np.testing.assert_allclose(got_e, float(ref_e), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_ea, np.asarray(ref_ea), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_eg, np.asarray(ref_eg), rtol=1e-4, atol=1e-4)
+    _assert_dynamic_cuda_codegen(traced)
+
+
+def test_trace_jax_scan_multilayer_and_six_arg_signature() -> None:
+    """jax.lax.scan unrolling and 6-argument (ev, di, si, dt, dte, ste) signatures lower cleanly."""
+    rng = np.random.default_rng(99)
+    w_pair = jnp.asarray(rng.normal(scale=0.25, size=(2, 2, 6)).astype(np.float32))
+    layer_ws = jnp.asarray(rng.normal(scale=0.2, size=(2, 6, 6)).astype(np.float32))
+    w_head = jnp.asarray(rng.normal(scale=0.3, size=(6,)).astype(np.float32))
+
+    def scanned_mlip(ev, di, si, dt, dte, ste):
+        r = jnp.sqrt(jnp.sum(ev * ev, axis=-1) + 1e-10)
+        fc = jnp.exp(-0.4 * r)
+        # Use 6-arg edge species directly (tests both static+dynamic and 2D pair gather).
+        pair_w = w_pair[dte, ste] + w_pair[dte, 0]
+        h0 = jax.ops.segment_sum(pair_w * fc[:, None], di, num_segments=dt.shape[0])
+
+        def step(h, w_layer):
+            msg = jnp.tanh(h[si] @ w_layer) * fc[:, None]
+            upd = jax.ops.segment_sum(msg, di, num_segments=dt.shape[0])
+            return h + 0.25 * upd, None
+
+        h_final, _ = jax.lax.scan(step, h0, layer_ws)
+        e_atom = jnp.sum(h_final * w_head[None, :], axis=-1)
+        return jnp.sum(e_atom), e_atom
+
+    traced, _ = trace_jax_edge_mlip(
+        scanned_mlip,
+        rcut=5.0,
+        species=("H", "O"),
+        architecture="jax-scan-test",
+        trace_n_atoms=7,
+        trace_n_edges=17,
+    )
+    ev_np = rng.uniform(-1.5, 1.5, size=(17, 3)).astype(np.float32)
+    di_np = rng.integers(0, 7, size=(17,), dtype=np.int64)
+    si_np = rng.integers(0, 7, size=(17,), dtype=np.int64)
+    dt_np = rng.integers(0, 2, size=(7,), dtype=np.int64)
+    dte_np = dt_np[di_np]
+    ste_np = dt_np[si_np]
+
+    ref_e, ref_eg = jax.value_and_grad(
+        lambda e_in: scanned_mlip(
+            e_in,
+            jnp.asarray(di_np, dtype=jnp.int32),
+            jnp.asarray(si_np, dtype=jnp.int32),
+            jnp.asarray(dt_np, dtype=jnp.int32),
+            jnp.asarray(dte_np, dtype=jnp.int32),
+            jnp.asarray(ste_np, dtype=jnp.int32),
+        )[0]
+    )(jnp.asarray(ev_np))
+    _, ref_ea = scanned_mlip(
+        jnp.asarray(ev_np),
+        jnp.asarray(di_np, dtype=jnp.int32),
+        jnp.asarray(si_np, dtype=jnp.int32),
+        jnp.asarray(dt_np, dtype=jnp.int32),
+        jnp.asarray(dte_np, dtype=jnp.int32),
+        jnp.asarray(ste_np, dtype=jnp.int32),
+    )
+    got_e, got_ea, got_eg = _eval_traced_edge_program(traced, ev_np, di_np, si_np, dt_np)
+
+    np.testing.assert_allclose(got_e, float(ref_e), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_ea, np.asarray(ref_ea), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_eg, np.asarray(ref_eg), rtol=1e-4, atol=1e-4)
+    _assert_dynamic_cuda_codegen(traced)
