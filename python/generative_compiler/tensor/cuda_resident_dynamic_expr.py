@@ -1,0 +1,1185 @@
+"""Device read-expression and per-step CUDA statement emitters for dynamic TensorIR.
+
+Consumes planning/index helpers from
+:mod:`generative_compiler.tensor.cuda_resident_dynamic_plan` and feeds
+:mod:`generative_compiler.tensor.cuda_resident_dynamic_emit`.
+"""
+
+
+from __future__ import annotations
+
+import typing
+
+from .cpu_resident_dynamic_emit import (
+    SymDim,
+    _sym_product,
+)
+from .cpu_resident_emit import (
+    _accumulation_dtype,
+    _ctype,
+    _zero,
+)
+from .cuda_resident_dynamic_plan import (
+    _cuda_cast,
+    _cuda_lit,
+    _cuda_sym_coord,
+    _cuda_sym_expr,
+    _cuda_sym_flat,
+    _emit_cuda_rational_power,
+    _local_eff_shape,
+)
+from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
+
+
+def _emit_device_read_expr(
+    step_idx: int,
+    flat_expr: str,
+    *,
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    sym_ids: typing.Mapping[str, int],
+    uniform_constants: typing.Mapping[int, typing.Any],
+    static_offsets: typing.Mapping[int, int],
+    table_offsets: typing.Mapping[int, int],
+    dyn_slot_id: typing.Mapping[int, int],
+    smem_offsets: typing.Mapping[int, int] | None,
+    node_var: str | None,
+    node_sym: str | None,
+    local_vars: typing.Mapping[int, str] | None = None,
+    node_invariant_widths: typing.Mapping[int, int] | None = None,
+    use_dyn_offs_ptr: bool = False,
+    smem_inlines: frozenset[int] = frozenset(),
+    fp16_dyn_steps: frozenset[int] = frozenset(),
+    mutable_static_steps: frozenset[int] = frozenset(),
+    tmp_counter: list[int],
+    preamble: list[str],
+) -> str:
+    """Recursively emit a CUDA expression reading element ``flat_expr`` of ``step_idx``."""
+    step = plan.steps[step_idx]
+    node = step.node
+    dtype = node.spec.dtype
+    ty = _ctype(dtype)
+
+    if local_vars is not None and step_idx in local_vars:
+        return local_vars[step_idx]
+
+    if step_idx in uniform_constants:
+        return _cuda_lit(dtype, uniform_constants[step_idx])
+
+    if not step.virtual and step_idx not in smem_inlines:
+        if smem_offsets is not None and step_idx in smem_offsets:
+            # In NodeLocal SMEM mode, flat_expr is local index inside node `node_var`.
+            return f"sm_node[{smem_offsets[step_idx]} + ({flat_expr})]"
+        if step_idx in dyn_slot_id:
+            slot = dyn_slot_id[step_idx]
+            off_e = (
+                f"__ldg(dyn_offs + {slot})" if use_dyn_offs_ptr else f"dyn_off_{slot}"
+            )
+            if (
+                node_var is not None
+                and node_sym is not None
+                and _sym_product(sym_shapes[step_idx]).sym == node_sym
+            ):
+                inner = int(_sym_product(sym_shapes[step_idx]).factor)
+                if step_idx in fp16_dyn_steps and dtype == "float32":
+                    return f"__half2float(__ldg(reinterpret_cast<const __half*>(dyn_arena + {off_e}) + static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})))"
+                if dtype in ("float32", "float64", "int64"):
+                    return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr}))"
+                return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})]"
+            if step_idx in fp16_dyn_steps and dtype == "float32":
+                return f"__half2float(__ldg(reinterpret_cast<const __half*>(dyn_arena + {off_e}) + ({flat_expr})))"
+            return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[{flat_expr}]"
+        off = static_offsets[step_idx]
+        idx_e = flat_expr
+        if (
+            node_invariant_widths is not None
+            and step_idx in node_invariant_widths
+            and node_var is None
+        ):
+            idx_e = f"(({flat_expr}) % {node_invariant_widths[step_idx]}LL)"
+        if dtype in ("float32", "float64", "int64") and (
+            step_idx not in mutable_static_steps
+        ):
+            return f"__ldg(reinterpret_cast<const {ty}*>(static_arena + {off}ULL) + ({idx_e}))"
+        return f"reinterpret_cast<const {ty}*>(static_arena + {off}ULL)[{idx_e}]"
+
+    # Virtual or SMEM-inlined step: inline evaluation by reconstructing coordinates from flat_expr.
+    args = step.inputs
+    a = node.attrs
+    if node.op in ("reshape", "stop_gradient"):
+        return _emit_device_read_expr(
+            args[0],
+            flat_expr,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            tmp_counter=tmp_counter,
+            preamble=preamble,
+        )
+    shape = sym_shapes[step_idx]
+    local_mode, eff_shape = _local_eff_shape(
+        shape, node_sym if node_var is not None else None
+    )
+    use_i32 = local_mode and all(d.is_static for d in eff_shape)
+    idx_ty = "unsigned int" if use_i32 else "int64_t"
+
+    def _coord(ax: int, lin_var: str) -> str:
+        return _cuda_sym_coord(lin_var, eff_shape, ax, sym_ids, use_i32=use_i32)
+
+    def _child_flat(coords: list[str], ch_idx: int) -> str:
+        _, eff_ch = _local_eff_shape(
+            sym_shapes[ch_idx], node_sym if node_var is not None else None
+        )
+        ch_i32 = use_i32 and all(d.is_static for d in eff_ch)
+        return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
+
+    # Pure elementwise virtual ops pass `flat_expr` straight through without creating dead temporaries!
+    if node.op in (
+        "cast",
+        "add",
+        "multiply",
+        "divide",
+        "scaled_bilinear",
+        "where",
+        "logical_and",
+        "logical_or",
+        "logical_not",
+        *TRANSCENDENTALS,
+        *BINARY_TRANSCENDENTALS,
+        *COMPARISONS,
+    ):
+        z_var = flat_expr
+    else:
+        tid = tmp_counter[0]
+        tmp_counter[0] += 1
+        z_var = f"z_{tid}"
+        preamble.append(f"const {idx_ty} {z_var} = static_cast<{idx_ty}>({flat_expr});")
+
+    def _rd(ch: int, f_expr: str) -> str:
+        return _emit_device_read_expr(
+            ch,
+            f_expr,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            tmp_counter=tmp_counter,
+            preamble=preamble,
+        )
+
+    if node.op in ("reshape", "stop_gradient"):
+        return _rd(args[0], z_var)
+    if node.op == "cast":
+        return _cuda_cast(
+            _rd(args[0], z_var), plan.steps[args[0]].node.spec.dtype, dtype
+        )
+    if node.op == "transpose":
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        inv = [0] * len(a["axes"])
+        for out_ax, in_ax in enumerate(a["axes"]):
+            inv[in_ax] = out_ax
+        return _rd(args[0], _child_flat([c[pos] for pos in inv], args[0]))
+    if node.op == "slice":
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        suf = "" if use_i32 else "LL"
+        src_c = [
+            (
+                f"{int(start)}{suf}"
+                if c[ax] in ("0", "0LL")
+                else f"(({c[ax]}) + {int(start)}{suf})"
+            )
+            for ax, (start, _) in enumerate(a["ranges"])
+        ]
+        return _rd(args[0], _child_flat(src_c, args[0]))
+    if node.op == "broadcast":
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        src_c = [c[ax] for ax in a["axes"]]
+        return _rd(args[0], _child_flat(src_c, args[0]))
+    if node.op in ("gather", "indexed_gather"):
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        ax_g = a["axis"]
+        positions = a.get("positions", ())
+        src_c = list(c)
+        if not positions:
+            src_c[ax_g] = "0" if use_i32 else "0LL"
+        elif all(p == positions[0] for p in positions):
+            src_c[ax_g] = f"{positions[0]}" if use_i32 else f"{positions[0]}LL"
+        else:
+            t_off = table_offsets[step_idx]
+            pos_v = f"gp_{tid}"
+            preamble.append(
+                f"const {idx_ty} {pos_v} = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const int64_t*>(static_arena + {t_off}ULL) + ({c[ax_g]})));"
+            )
+            src_c[ax_g] = pos_v
+        return _rd(args[0], _child_flat(src_c, args[0]))
+    if node.op == "concat":
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        ax_c = a["axis"]
+        out_v = f"cc_{tid}"
+        preamble.append(f"{ty} {out_v} = {_zero(dtype)};")
+        suf = "" if use_i32 else "LL"
+        if all(sym_shapes[ch][ax_c].is_static for ch in args):
+            cursor_c = 0
+            emitted_ch = 0
+            for ch in args:
+                ext = int(sym_shapes[ch][ax_c].factor)
+                if ext == 0 and sym_shapes[ch][ax_c].sym is None:
+                    continue
+                kw = "if" if emitted_ch == 0 else "else if"
+                emitted_ch += 1
+                sub_pre: list[str] = []
+                src_c = list(c)
+                src_c[ax_c] = (
+                    f"(({c[ax_c]}) - {cursor_c}{suf})" if cursor_c else c[ax_c]
+                )
+                val_e = _emit_device_read_expr(
+                    ch,
+                    _child_flat(src_c, ch),
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=smem_offsets,
+                    node_var=node_var,
+                    node_sym=node_sym,
+                    local_vars=local_vars,
+                    node_invariant_widths=node_invariant_widths,
+                    use_dyn_offs_ptr=use_dyn_offs_ptr,
+                    smem_inlines=smem_inlines,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    tmp_counter=tmp_counter,
+                    preamble=sub_pre,
+                )
+                body = "\n  ".join([*sub_pre, f"{out_v} = {val_e};"])
+                preamble.append(
+                    f"{kw} (({c[ax_c]}) < {cursor_c + ext}{suf}) {{\n  {body}\n}}"
+                )
+                cursor_c += ext
+        else:
+            # Symbolic concat axis: accumulate runtime extents rather than static factors.
+            cur_v = f"cc_cur_{tid}"
+            done_v = f"cc_done_{tid}"
+            preamble.append(f"{idx_ty} {cur_v} = 0{suf};")
+            preamble.append(f"bool {done_v} = false;")
+            for idx_ch, ch in enumerate(args):
+                ext_v = f"cc_ext_{tid}_{idx_ch}"
+                ext_e = _cuda_sym_expr(sym_shapes[ch][ax_c], sym_ids, use_i32=use_i32)
+                preamble.append(f"const {idx_ty} {ext_v} = ({ext_e});")
+                sub_pre = []
+                src_c = list(c)
+                src_c[ax_c] = f"(({c[ax_c]}) - {cur_v})"
+                val_e = _emit_device_read_expr(
+                    ch,
+                    _child_flat(src_c, ch),
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=smem_offsets,
+                    node_var=node_var,
+                    node_sym=node_sym,
+                    local_vars=local_vars,
+                    node_invariant_widths=node_invariant_widths,
+                    use_dyn_offs_ptr=use_dyn_offs_ptr,
+                    smem_inlines=smem_inlines,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    tmp_counter=tmp_counter,
+                    preamble=sub_pre,
+                )
+                body = "\n  ".join(
+                    [*sub_pre, f"{out_v} = {val_e};", f"{done_v} = true;"]
+                )
+                preamble.append(
+                    f"if (!{done_v} && ({c[ax_c]}) < ({cur_v} + {ext_v})) {{\n  {body}\n}}"
+                )
+                preamble.append(f"{cur_v} += {ext_v};")
+        return out_v
+    if node.op == "scatter_add":
+        ax_s = a["axis"]
+        positions = a["positions"]
+        if not positions:
+            return _zero(dtype)
+        start, stop = int(positions[0]), int(positions[0] + len(positions))
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        suf = "" if use_i32 else "LL"
+        sc_t_v = f"sct_{tid}"
+        sc_v = f"scv_{tid}"
+        src_c = list(c)
+        src_c[ax_s] = f"({sc_t_v} - {start}{suf})" if start else sc_t_v
+        sub_pre = []
+        val_e = _emit_device_read_expr(
+            args[0],
+            _child_flat(src_c, args[0]),
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            tmp_counter=tmp_counter,
+            preamble=sub_pre,
+        )
+        preamble.append(f"const {idx_ty} {sc_t_v} = {c[ax_s]};")
+        preamble.append(f"{ty} {sc_v} = {_zero(dtype)};")
+        body = "\n  ".join([*sub_pre, f"{sc_v} = {val_e};"])
+        preamble.append(
+            f"if ({sc_t_v} >= {start}{suf} && {sc_t_v} < {stop}{suf}) {{\n  {body}\n}}"
+        )
+        return sc_v
+    if node.op == "add":
+        terms = []
+        for ch, cf in zip(args, a["coefficients"], strict=True):
+            if cf == (0, 1):
+                continue
+            v = _rd(ch, z_var)
+            if cf == (1, 1):
+                terms.append(f"({v})")
+            elif cf == (-1, 1):
+                terms.append(f"(-({v}))")
+            else:
+                terms.append(f"({_cuda_lit(dtype, cf)} * ({v}))")
+        return "(" + " + ".join(terms) + ")" if terms else _zero(dtype)
+    if node.op == "multiply":
+        return f"(({_rd(args[0], z_var)}) * ({_rd(args[1], z_var)}))"
+    if node.op == "divide":
+        return f"gqc_safe_div({_rd(args[0], z_var)}, {_rd(args[1], z_var)})"
+    if node.op == "scaled_bilinear":
+
+        def _is_zero_sb(ch: int) -> bool:
+            uv = uniform_constants.get(ch)
+            return uv == (0, 1) or uv == 0 or uv == 0.0
+
+        # When either product in (a*b - c*d)/(e*f) is identically zero, there is
+        # zero cancellation; use overflow-guarded single-product helper.
+        z01 = _is_zero_sb(args[0]) or _is_zero_sb(args[1])
+        z23 = _is_zero_sb(args[2]) or _is_zero_sb(args[3])
+        if z01 and z23:
+            return _zero(dtype)
+        if z01:
+            return f"(-gqc_sb_half({_rd(args[2], z_var)}, {_rd(args[3], z_var)}, {_rd(args[4], z_var)}, {_rd(args[5], z_var)}))"
+        if z23:
+            return f"gqc_sb_half({_rd(args[0], z_var)}, {_rd(args[1], z_var)}, {_rd(args[4], z_var)}, {_rd(args[5], z_var)})"
+        ops = ", ".join(_rd(ch, z_var) for ch in args)
+        return f"gqc_scaled_bilinear({ops})"
+    if node.op in TRANSCENDENTALS:
+        v = _rd(args[0], z_var)
+        if node.op == "power":
+            return _emit_cuda_rational_power(
+                v,
+                a["exponent"],
+                dtype=dtype,
+                ty=ty,
+                preamble=preamble,
+                tmp_counter=tmp_counter,
+            )
+        fn = {
+            "exp": "__expf" if dtype == "float32" else "exp",
+            "log": "logf" if dtype == "float32" else "log",
+            "sqrt": "sqrtf" if dtype == "float32" else "sqrt",
+            "sin": "sinf" if dtype == "float32" else "sin",
+            "cos": "cosf" if dtype == "float32" else "cos",
+            "tanh": "tanhf" if dtype == "float32" else "tanh",
+        }[node.op]
+        return f"{fn}({v})"
+    if node.op in BINARY_TRANSCENDENTALS:
+        fn = "atan2f" if dtype == "float32" else "atan2"
+        return f"{fn}({_rd(args[0], z_var)}, {_rd(args[1], z_var)})"
+    if node.op in COMPARISONS:
+        op_sym = {
+            "equal": "==",
+            "not_equal": "!=",
+            "less": "<",
+            "less_equal": "<=",
+            "greater": ">",
+            "greater_equal": ">=",
+        }[node.op]
+        return f"(({_rd(args[0], z_var)}) {op_sym} ({_rd(args[1], z_var)}))"
+    if node.op == "logical_and":
+        return f"(({_rd(args[0], z_var)}) && ({_rd(args[1], z_var)}))"
+    if node.op == "logical_or":
+        return f"(({_rd(args[0], z_var)}) || ({_rd(args[1], z_var)}))"
+    if node.op == "logical_not":
+        return f"(!({_rd(args[0], z_var)}))"
+    if node.op == "where":
+        return f"(({_rd(args[0], z_var)}) ? ({_rd(args[1], z_var)}) : ({_rd(args[2], z_var)}))"
+    if node.op == "runtime_indexed_select":
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        child, maps = args[0], args[1:]
+        src_s = sym_shapes[child]
+        selected: dict[int, str] = {}
+        for ord_i, (ax_s, m_step) in enumerate(zip(a["axes"], maps, strict=True)):
+            mv = f"rm_{tid}_{ord_i}"
+            # In NodeLocal mode, map index is 1D (N,) -> local index is 0.
+            m_flat = "0LL" if local_mode else c[0]
+            preamble.append(f"const int64_t {mv} = {_rd(m_step, m_flat)};")
+            selected[ax_s] = mv
+        src_c: list[str] = []
+        # In local_mode, eff_shape retains the leading unit domain axis at c[0],
+        # so non-selected output coordinates always start at c[1].
+        out_ax = 1
+        for ax_s in range(len(src_s)):
+            if ax_s in selected:
+                src_c.append(selected[ax_s])
+            else:
+                src_c.append(c[out_ax] if out_ax < len(c) else "0LL")
+                out_ax += 1
+        return _rd(child, _child_flat(src_c, child))
+    raise ValueError(f"unsupported virtual CUDA expression op: {node.op}")
+
+
+
+def _emit_step_compute_stmt(
+    step_idx: int,
+    local_idx_var: str,
+    *,
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    sym_ids: typing.Mapping[str, int],
+    uniform_constants: typing.Mapping[int, typing.Any],
+    static_offsets: typing.Mapping[int, int],
+    table_offsets: typing.Mapping[int, int],
+    dyn_slot_id: typing.Mapping[int, int],
+    smem_offsets: typing.Mapping[int, int] | None,
+    node_var: str | None,
+    node_sym: str | None,
+    local_vars: typing.Mapping[int, str] | None = None,
+    node_invariant_widths: typing.Mapping[int, int] | None = None,
+    use_dyn_offs_ptr: bool = False,
+    smem_inlines: frozenset[int] = frozenset(),
+    fp16_dyn_steps: frozenset[int] = frozenset(),
+    mutable_static_steps: frozenset[int] = frozenset(),
+    tmp_counter: list[int] | None = None,
+) -> tuple[list[str], str]:
+    """Emit statements + value expression for a single materialized step at ``local_idx_var``."""
+    step = plan.steps[step_idx]
+    node = step.node
+    dtype = node.spec.dtype
+    ty = _ctype(dtype)
+    shape = sym_shapes[step_idx]
+    local_mode, eff_shape = _local_eff_shape(
+        shape, node_sym if node_var is not None else None
+    )
+    use_i32 = local_mode and all(d.is_static for d in eff_shape)
+    idx_ty = "unsigned int" if use_i32 else "int64_t"
+    suf = "" if use_i32 else "LL"
+    a = node.attrs
+    args = step.inputs
+    preamble: list[str] = []
+    if tmp_counter is None:
+        tmp_counter = [0]
+
+    def _rd(ch: int, f_expr: str) -> str:
+        return _emit_device_read_expr(
+            ch,
+            f_expr,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            tmp_counter=tmp_counter,
+            preamble=preamble,
+        )
+
+    def _child_flat(coords: list[str], ch_idx: int) -> str:
+        _, eff_ch = _local_eff_shape(
+            sym_shapes[ch_idx], node_sym if node_var is not None else None
+        )
+        ch_i32 = use_i32 and all(d.is_static for d in eff_ch)
+        return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
+
+    if node.op in (
+        "reshape",
+        "stop_gradient",
+        "cast",
+        "transpose",
+        "slice",
+        "broadcast",
+        "gather",
+        "indexed_gather",
+        "concat",
+        "add",
+        "multiply",
+        "divide",
+        "scaled_bilinear",
+        "where",
+        "logical_and",
+        "logical_or",
+        "logical_not",
+        "runtime_indexed_select",
+        *TRANSCENDENTALS,
+        *BINARY_TRANSCENDENTALS,
+        *COMPARISONS,
+    ):
+        # Reuse the exact expression emitter by temporarily treating this step as inline.
+        # Build expression directly for non-virtual root:
+        c = [
+            _cuda_sym_coord(local_idx_var, eff_shape, ax, sym_ids, use_i32=use_i32)
+            for ax in range(len(eff_shape))
+        ]
+        if node.op in ("reshape", "stop_gradient"):
+            val = _rd(args[0], local_idx_var)
+        elif node.op == "cast":
+            val = _cuda_cast(
+                _rd(args[0], local_idx_var), plan.steps[args[0]].node.spec.dtype, dtype
+            )
+        elif node.op == "transpose":
+            inv = [0] * len(a["axes"])
+            for out_ax, in_ax in enumerate(a["axes"]):
+                inv[in_ax] = out_ax
+            val = _rd(args[0], _child_flat([c[pos] for pos in inv], args[0]))
+        elif node.op == "slice":
+            src_c = [
+                (
+                    f"{int(start)}{suf}"
+                    if c[ax] in ("0", "0LL")
+                    else f"(({c[ax]}) + {int(start)}{suf})"
+                )
+                for ax, (start, _) in enumerate(a["ranges"])
+            ]
+            val = _rd(args[0], _child_flat(src_c, args[0]))
+        elif node.op == "broadcast":
+            val = _rd(args[0], _child_flat([c[ax] for ax in a["axes"]], args[0]))
+        elif node.op in ("gather", "indexed_gather"):
+            ax_g = a["axis"]
+            positions = a.get("positions", ())
+            src_c = list(c)
+            if not positions:
+                src_c[ax_g] = "0" if use_i32 else "0LL"
+            elif all(p == positions[0] for p in positions):
+                src_c[ax_g] = f"{positions[0]}" if use_i32 else f"{positions[0]}LL"
+            else:
+                t_off = table_offsets[step_idx]
+                preamble.append(
+                    f"const {idx_ty} gp_root = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const int64_t*>(static_arena + {t_off}ULL) + ({c[ax_g]})));"
+                )
+                src_c[ax_g] = "gp_root"
+            val = _rd(args[0], _child_flat(src_c, args[0]))
+        elif node.op == "concat":
+            ax_c = a["axis"]
+            preamble.append(f"{ty} cc_root = {_zero(dtype)};")
+            if all(sym_shapes[ch][ax_c].is_static for ch in args):
+                cursor_c = 0
+                emitted_ch = 0
+                for ch in args:
+                    ext = int(sym_shapes[ch][ax_c].factor)
+                    if ext == 0 and sym_shapes[ch][ax_c].sym is None:
+                        continue
+                    kw = "if" if emitted_ch == 0 else "else if"
+                    emitted_ch += 1
+                    sub_pre: list[str] = []
+                    src_c = list(c)
+                    src_c[ax_c] = (
+                        f"(({c[ax_c]}) - {cursor_c}{suf})" if cursor_c else c[ax_c]
+                    )
+                    ve = _emit_device_read_expr(
+                        ch,
+                        _child_flat(src_c, ch),
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=smem_offsets,
+                        node_var=node_var,
+                        node_sym=node_sym,
+                        local_vars=local_vars,
+                        node_invariant_widths=node_invariant_widths,
+                        use_dyn_offs_ptr=use_dyn_offs_ptr,
+                        smem_inlines=smem_inlines,
+                        fp16_dyn_steps=fp16_dyn_steps,
+                        tmp_counter=tmp_counter,
+                        preamble=sub_pre,
+                    )
+                    body = "\n  ".join([*sub_pre, f"cc_root = {ve};"])
+                    preamble.append(
+                        f"{kw} (({c[ax_c]}) < {cursor_c + ext}{suf}) {{\n  {body}\n}}"
+                    )
+                    cursor_c += ext
+            else:
+                preamble.append(f"{idx_ty} cc_root_cur = 0{suf};")
+                preamble.append("bool cc_root_done = false;")
+                for idx_ch, ch in enumerate(args):
+                    ext_v = f"cc_root_ext_{idx_ch}"
+                    ext_e = _cuda_sym_expr(
+                        sym_shapes[ch][ax_c], sym_ids, use_i32=use_i32
+                    )
+                    preamble.append(f"const {idx_ty} {ext_v} = ({ext_e});")
+                    sub_pre = []
+                    src_c = list(c)
+                    src_c[ax_c] = f"(({c[ax_c]}) - cc_root_cur)"
+                    ve = _emit_device_read_expr(
+                        ch,
+                        _child_flat(src_c, ch),
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=smem_offsets,
+                        node_var=node_var,
+                        node_sym=node_sym,
+                        local_vars=local_vars,
+                        node_invariant_widths=node_invariant_widths,
+                        use_dyn_offs_ptr=use_dyn_offs_ptr,
+                        smem_inlines=smem_inlines,
+                        fp16_dyn_steps=fp16_dyn_steps,
+                        tmp_counter=tmp_counter,
+                        preamble=sub_pre,
+                    )
+                    body = "\n  ".join(
+                        [*sub_pre, f"cc_root = {ve};", "cc_root_done = true;"]
+                    )
+                    preamble.append(
+                        f"if (!cc_root_done && ({c[ax_c]}) < (cc_root_cur + {ext_v})) {{\n  {body}\n}}"
+                    )
+                    preamble.append(f"cc_root_cur += {ext_v};")
+            val = "cc_root"
+        elif node.op == "add":
+            terms = []
+            for ch, cf in zip(args, a["coefficients"], strict=True):
+                if cf == (0, 1):
+                    continue
+                v = _rd(ch, local_idx_var)
+                if cf == (1, 1):
+                    terms.append(f"({v})")
+                elif cf == (-1, 1):
+                    terms.append(f"(-({v}))")
+                else:
+                    terms.append(f"({_cuda_lit(dtype, cf)} * ({v}))")
+            val = "(" + " + ".join(terms) + ")" if terms else _zero(dtype)
+        elif node.op == "multiply":
+            val = f"(({_rd(args[0], local_idx_var)}) * ({_rd(args[1], local_idx_var)}))"
+        elif node.op == "divide":
+            val = f"gqc_safe_div({_rd(args[0], local_idx_var)}, {_rd(args[1], local_idx_var)})"
+        elif node.op == "scaled_bilinear":
+
+            def _is_zero_sb_c(ch: int) -> bool:
+                uv = uniform_constants.get(ch)
+                return uv == (0, 1) or uv == 0 or uv == 0.0
+
+            z01 = _is_zero_sb_c(args[0]) or _is_zero_sb_c(args[1])
+            z23 = _is_zero_sb_c(args[2]) or _is_zero_sb_c(args[3])
+            if z01 and z23:
+                val = _zero(dtype)
+            elif z01:
+                val = f"(-gqc_sb_half({_rd(args[2], local_idx_var)}, {_rd(args[3], local_idx_var)}, {_rd(args[4], local_idx_var)}, {_rd(args[5], local_idx_var)}))"
+            elif z23:
+                val = f"gqc_sb_half({_rd(args[0], local_idx_var)}, {_rd(args[1], local_idx_var)}, {_rd(args[4], local_idx_var)}, {_rd(args[5], local_idx_var)})"
+            else:
+                ops = ", ".join(_rd(ch, local_idx_var) for ch in args)
+                val = f"gqc_scaled_bilinear({ops})"
+        elif node.op in TRANSCENDENTALS:
+            v = _rd(args[0], local_idx_var)
+            if node.op == "power":
+                val = _emit_cuda_rational_power(
+                    v,
+                    a["exponent"],
+                    dtype=dtype,
+                    ty=ty,
+                    preamble=preamble,
+                    tmp_counter=tmp_counter,
+                )
+            else:
+                fn = {
+                    "exp": "__expf" if dtype == "float32" else "exp",
+                    "log": "logf" if dtype == "float32" else "log",
+                    "sqrt": "sqrtf" if dtype == "float32" else "sqrt",
+                    "sin": "sinf" if dtype == "float32" else "sin",
+                    "cos": "cosf" if dtype == "float32" else "cos",
+                    "tanh": "tanhf" if dtype == "float32" else "tanh",
+                }[node.op]
+                val = f"{fn}({v})"
+        elif node.op in BINARY_TRANSCENDENTALS:
+            fn = "atan2f" if dtype == "float32" else "atan2"
+            val = f"{fn}({_rd(args[0], local_idx_var)}, {_rd(args[1], local_idx_var)})"
+        elif node.op in COMPARISONS:
+            op_sym = {
+                "equal": "==",
+                "not_equal": "!=",
+                "less": "<",
+                "less_equal": "<=",
+                "greater": ">",
+                "greater_equal": ">=",
+            }[node.op]
+            val = f"(({_rd(args[0], local_idx_var)}) {op_sym} ({_rd(args[1], local_idx_var)}))"
+        elif node.op == "logical_and":
+            val = (
+                f"(({_rd(args[0], local_idx_var)}) && ({_rd(args[1], local_idx_var)}))"
+            )
+        elif node.op == "logical_or":
+            val = (
+                f"(({_rd(args[0], local_idx_var)}) || ({_rd(args[1], local_idx_var)}))"
+            )
+        elif node.op == "logical_not":
+            val = f"(!({_rd(args[0], local_idx_var)}))"
+        elif node.op == "where":
+            val = f"(({_rd(args[0], local_idx_var)}) ? ({_rd(args[1], local_idx_var)}) : ({_rd(args[2], local_idx_var)}))"
+        else:  # runtime_indexed_select
+            child, maps = args[0], args[1:]
+            src_s = sym_shapes[child]
+            selected: dict[int, str] = {}
+            for ord_i, (ax_s, m_step) in enumerate(zip(a["axes"], maps, strict=True)):
+                mv = f"rm_r_{ord_i}"
+                m_flat = "0LL" if local_mode else c[0]
+                preamble.append(f"const int64_t {mv} = {_rd(m_step, m_flat)};")
+                selected[ax_s] = mv
+            src_c = []
+            # In local_mode, eff_shape retains the leading unit domain axis at c[0],
+            # so non-selected output coordinates always start at c[1].
+            out_ax = 1
+            for ax_s in range(len(src_s)):
+                if ax_s in selected:
+                    src_c.append(selected[ax_s])
+                else:
+                    src_c.append(c[out_ax] if out_ax < len(c) else "0LL")
+                    out_ax += 1
+            val = _rd(child, _child_flat(src_c, child))
+        return preamble, val
+
+    c = [
+        _cuda_sym_coord(local_idx_var, eff_shape, ax, sym_ids, use_i32=use_i32)
+        for ax in range(len(eff_shape))
+    ]
+
+    if node.op == "cubic_spline_1d":
+        x_step, c_step = args[0], args[1]
+        m_int = int(sym_shapes[c_step][0].factor)
+        width = int(sym_shapes[c_step][1].factor)
+        deriv = int(a["deriv"])
+        x_flat = _child_flat(c[:-1], x_step)
+        x_val = _rd(x_step, x_flat)
+        # Compute normalized spline coordinate in the spline's own precision:
+        # float32 splines avoid 1/64-rate FP64 floor/fmin/fmax stalls on consumer GPUs
+        # (RTX 3090/4090/5090), while float64 splines preserve bit-exact double math.
+        preamble.append(f"const {ty} sp_x = {x_val};")
+        if dtype == "float32":
+            lower_f = _cuda_lit("float32", a["lower"])
+            inv_h_f = _cuda_lit("float32", a["inv_step"])
+            m_int_f = f"{float(m_int):.1f}f"
+            preamble.append(f"const float sp_u = (sp_x - {lower_f}) * {inv_h_f};")
+            preamble.append(f"const float sp_uc = fminf(fmaxf(sp_u, 0.0f), {m_int_f});")
+            preamble.append(
+                f"int sp_i = static_cast<int>(floorf(sp_uc)); if (sp_i >= {m_int}) sp_i = {m_int - 1}; if (sp_i < 0) sp_i = 0;"
+            )
+            preamble.append("const float sp_dt = sp_uc - static_cast<float>(sp_i);")
+        else:
+            lower_d = _cuda_lit("float64", a["lower"])
+            inv_h_d = _cuda_lit("float64", a["inv_step"])
+            preamble.append(
+                f"const double sp_u = (static_cast<double>(sp_x) - {lower_d}) * {inv_h_d};"
+            )
+            preamble.append(
+                f"const double sp_uc = fmin(fmax(sp_u, 0.0), {float(m_int):.1f});"
+            )
+            preamble.append(
+                f"int64_t sp_i = static_cast<int64_t>(floor(sp_uc)); if (sp_i >= {m_int}LL) sp_i = {m_int - 1}LL; if (sp_i < 0LL) sp_i = 0LL;"
+            )
+            preamble.append(
+                f"const {ty} sp_dt = static_cast<{ty}>(sp_uc - static_cast<double>(sp_i));"
+            )
+        inv_h_l = _cuda_lit(dtype, a["inv_step"])
+        if c_step in uniform_constants:
+            u_lit = _cuda_lit(dtype, uniform_constants[c_step])
+            if dtype == "float32":
+                preamble.append(
+                    f"const float4 sp_c = make_float4({u_lit}, {u_lit}, {u_lit}, {u_lit});"
+                )
+            else:
+                preamble.append(
+                    f"const double sp_p[4] = {{{u_lit}, {u_lit}, {u_lit}, {u_lit}}};"
+                )
+        elif c_step in static_offsets:
+            c_off = static_offsets[c_step]
+            if dtype == "float32":
+                preamble.append(
+                    f"const float4 sp_c = __ldg(reinterpret_cast<const float4*>(static_arena + {c_off}ULL) + (sp_i * {width}LL + ({c[-1]})));"
+                )
+            else:
+                preamble.append(
+                    f"const double* sp_p = reinterpret_cast<const double*>(static_arena + {c_off}ULL) + ((sp_i * {width}LL + ({c[-1]})) * 4LL);"
+                )
+        else:
+            # Virtual (e.g. slice_tensor view) or dynamic coeffs table:
+            # read the four cubic coefficients via the general device reader.
+            c_vals = [
+                _rd(c_step, _child_flat(["sp_i", c[-1], f"{k}LL"], c_step))
+                for k in range(4)
+            ]
+            if dtype == "float32":
+                preamble.append(
+                    f"const float4 sp_c = make_float4({c_vals[0]}, {c_vals[1]}, {c_vals[2]}, {c_vals[3]});"
+                )
+            else:
+                preamble.append(
+                    f"const double sp_p[4] = {{{c_vals[0]}, {c_vals[1]}, {c_vals[2]}, {c_vals[3]}}};"
+                )
+        if dtype == "float32":
+            m_int_f = f"{float(m_int):.1f}f"
+            if deriv == 0:
+                val = "fmaf(sp_dt, fmaf(sp_dt, fmaf(sp_dt, sp_c.w, sp_c.z), sp_c.y), sp_c.x)"
+            elif deriv == 1:
+                val = f"((sp_u >= 0.0f && sp_u < {m_int_f}) ? fmaf(sp_dt, fmaf(3.0f * sp_c.w, sp_dt, 2.0f * sp_c.z), sp_c.y) * {inv_h_l} : 0.0f)"
+            elif deriv == 2:
+                val = f"((sp_u >= 0.0f && sp_u < {m_int_f}) ? fmaf(6.0f * sp_c.w, sp_dt, 2.0f * sp_c.z) * ({inv_h_l} * {inv_h_l}) : 0.0f)"
+            else:
+                val = f"((sp_u >= 0.0f && sp_u < {m_int_f}) ? (6.0f * sp_c.w) * ({inv_h_l} * {inv_h_l} * {inv_h_l}) : 0.0f)"
+        else:
+            if deriv == 0:
+                val = "(sp_p[0] + sp_dt * (sp_p[1] + sp_dt * (sp_p[2] + sp_dt * sp_p[3])))"
+            elif deriv == 1:
+                val = f"((sp_u >= 0.0 && sp_u < {float(m_int):.1f}) ? (sp_p[1] + sp_dt * (2.0 * sp_p[2] + 3.0 * sp_p[3] * sp_dt)) * {inv_h_l} : 0.0)"
+            elif deriv == 2:
+                val = f"((sp_u >= 0.0 && sp_u < {float(m_int):.1f}) ? (2.0 * sp_p[2] + 6.0 * sp_p[3] * sp_dt) * ({inv_h_l} * {inv_h_l}) : 0.0)"
+            else:
+                val = f"((sp_u >= 0.0 && sp_u < {float(m_int):.1f}) ? (6.0 * sp_p[3]) * ({inv_h_l} * {inv_h_l} * {inv_h_l}) : 0.0)"
+        return preamble, val
+
+    if node.op == "scatter_add":
+        child = args[0]
+        ax_s = a["axis"]
+        positions = a["positions"]
+        if not positions:
+            return preamble, _zero(dtype)
+        if positions == tuple(range(positions[0], positions[0] + len(positions))):
+            start, stop = int(positions[0]), int(positions[0] + len(positions))
+            src_c = list(c)
+            src_c[ax_s] = f"(sc_t - {start}{suf})" if start else "sc_t"
+            sub_pre: list[str] = []
+            contrib = _emit_device_read_expr(
+                child,
+                _child_flat(src_c, child),
+                plan=plan,
+                sym_shapes=sym_shapes,
+                sym_ids=sym_ids,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                table_offsets=table_offsets,
+                mutable_static_steps=mutable_static_steps,
+                dyn_slot_id=dyn_slot_id,
+                smem_offsets=smem_offsets,
+                node_var=node_var,
+                node_sym=node_sym,
+                local_vars=local_vars,
+                node_invariant_widths=node_invariant_widths,
+                use_dyn_offs_ptr=use_dyn_offs_ptr,
+                smem_inlines=smem_inlines,
+                fp16_dyn_steps=fp16_dyn_steps,
+                tmp_counter=tmp_counter,
+                preamble=sub_pre,
+            )
+            preamble.append(f"{ty} sc_acc = {_zero(dtype)};")
+            preamble.append(f"const {idx_ty} sc_t = {c[ax_s]};")
+            body = "\n  ".join([*sub_pre, f"sc_acc = {contrib};"])
+            preamble.append(
+                f"if (sc_t >= {start}{suf} && sc_t < {stop}{suf}) {{\n  {body}\n}}"
+            )
+            return preamble, "sc_acc"
+        target_ext = int(node.spec.shape[ax_s])
+        if (
+            target_ext <= 512
+            and len(positions) <= 512
+            and len(set(positions)) == len(positions)
+        ):
+            # Injective static scatter_add (at most 1 source per target index):
+            # emit a compact constant-memory int16 direct lookup with zero CSR loop.
+            inv_map = [-1] * target_ext
+            for src_pos, tgt_pos in enumerate(positions):
+                t_i = int(tgt_pos)
+                if 0 <= t_i < target_ext:
+                    inv_map[t_i] = src_pos
+            src_c = list(c)
+            src_c[ax_s] = "sc_r"
+            sub_pre: list[str] = []
+            contrib = _emit_device_read_expr(
+                child,
+                _child_flat(src_c, child),
+                plan=plan,
+                sym_shapes=sym_shapes,
+                sym_ids=sym_ids,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                table_offsets=table_offsets,
+                mutable_static_steps=mutable_static_steps,
+                dyn_slot_id=dyn_slot_id,
+                smem_offsets=smem_offsets,
+                node_var=node_var,
+                node_sym=node_sym,
+                local_vars=local_vars,
+                node_invariant_widths=node_invariant_widths,
+                use_dyn_offs_ptr=use_dyn_offs_ptr,
+                smem_inlines=smem_inlines,
+                fp16_dyn_steps=fp16_dyn_steps,
+                tmp_counter=tmp_counter,
+                preamble=sub_pre,
+            )
+            map_init = ", ".join(str(v) for v in inv_map)
+            preamble.append(f"{ty} sc_acc = {_zero(dtype)};")
+            preamble.append(f"const {idx_ty} sc_t = {c[ax_s]};")
+            preamble.append(
+                f"static constexpr int16_t sc_map[{target_ext}] = {{{map_init}}};"
+            )
+            preamble.append("const int sc_r_i = static_cast<int>(sc_map[sc_t]);")
+            body = "\n  ".join([*sub_pre, f"sc_acc = {contrib};"])
+            preamble.append(
+                f"if (sc_r_i >= 0) {{\n  const {idx_ty} sc_r = static_cast<{idx_ty}>(sc_r_i);\n  {body}\n}}"
+            )
+            return preamble, "sc_acc"
+        t_off = table_offsets[step_idx]
+        src_c = list(c)
+        src_c[ax_s] = "sc_r"
+        sub_pre: list[str] = []
+        contrib = _emit_device_read_expr(
+            child,
+            _child_flat(src_c, child),
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            tmp_counter=tmp_counter,
+            preamble=sub_pre,
+        )
+        preamble.append(f"{ty} sc_acc = {_zero(dtype)};")
+        preamble.append(f"const {idx_ty} sc_t = {c[ax_s]};")
+        preamble.append(
+            f"const int64_t* sc_tbl = reinterpret_cast<const int64_t*>(static_arena + {t_off}ULL);"
+        )
+        preamble.append(
+            f"const {idx_ty} sc_beg = static_cast<{idx_ty}>(__ldg(sc_tbl + sc_t));"
+        )
+        preamble.append(
+            f"const {idx_ty} sc_end = static_cast<{idx_ty}>(__ldg(sc_tbl + sc_t + 1));"
+        )
+        body = "\n  ".join([*sub_pre, f"sc_acc += {contrib};"])
+        preamble.append(
+            f"for ({idx_ty} sc_q = sc_beg; sc_q < sc_end; ++sc_q) {{\n"
+            f"  const {idx_ty} sc_r = static_cast<{idx_ty}>(__ldg(sc_tbl + {target_ext + 1} + sc_q));\n"
+            f"  {body}\n"
+            "}"
+        )
+        return preamble, "sc_acc"
+
+    if node.op == "reduce":
+        child = args[0]
+        src_s = sym_shapes[child]
+        _, eff_src = _local_eff_shape(src_s, node_sym if node_var is not None else None)
+        red_axes = tuple(a["axes"])
+        red_set = set(red_axes)
+        red_shape = tuple(eff_src[ax] for ax in red_axes)
+        red_dim = _sym_product(red_shape)
+        red_coords = [
+            _cuda_sym_coord("red_r", red_shape, ax, sym_ids, use_i32=use_i32)
+            for ax in range(len(red_shape))
+        ]
+        src_c = []
+        d_pos = r_pos = 0
+        for ax in range(len(eff_src)):
+            if ax in red_set:
+                src_c.append(red_coords[r_pos])
+                r_pos += 1
+            else:
+                src_c.append(c[d_pos])
+                d_pos += 1
+        sub_pre = []
+        contrib = _emit_device_read_expr(
+            child,
+            _child_flat(src_c, child),
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            tmp_counter=tmp_counter,
+            preamble=sub_pre,
+        )
+        acc_dt = _accumulation_dtype(plan, step_idx)
+        acc_ty = _ctype(acc_dt)
+        preamble.append(f"{acc_ty} red_acc = {_zero(acc_dt)};")
+        preamble.append(
+            f"const {idx_ty} red_end = {_cuda_sym_expr(red_dim, sym_ids, use_i32=use_i32)};"
+        )
+        body = "\n  ".join(
+            [*sub_pre, f"red_acc += {_cuda_cast(contrib, dtype, acc_dt)};"]
+        )
+        unroll = (
+            "#pragma unroll\n" if (red_dim.is_static and red_dim.factor <= 16) else ""
+        )
+        preamble.append(
+            f"{unroll}for ({idx_ty} red_r = 0; red_r < red_end; ++red_r) {{\n  {body}\n}}"
+        )
+        return preamble, _cuda_cast("red_acc", acc_dt, dtype)
+
+    if node.op == "einsum":
+        # Map every label to its domain SymDim (using local factor on leading node_sym in local_mode).
+        domains: dict[int, SymDim] = {}
+        for ch, lbls in zip(args, a["labels"], strict=True):
+            cs = sym_shapes[ch]
+            _, eff_c = _local_eff_shape(cs, node_sym if node_var is not None else None)
+            for lbl, dim in zip(lbls, eff_c, strict=True):
+                domains[lbl] = dim
+        out_lbls = tuple(a["output"])
+        # Hoist output coordinate expressions out of the inner contraction loop so
+        # non-power-of-2 integer divisions/modulos are evaluated once per output element!
+        out_map: dict[int, str] = {}
+        for ax, lbl in enumerate(out_lbls):
+            ce = c[ax]
+            if "/" in ce or "%" in ce:
+                oc_var = f"oc_{ax}"
+                preamble.append(
+                    f"const {idx_ty} {oc_var} = static_cast<{idx_ty}>({ce});"
+                )
+                out_map[lbl] = oc_var
+            else:
+                out_map[lbl] = ce
+        red_lbls = sorted(lbl for lbl in domains if lbl not in out_map)
+        red_shape = tuple(domains[lbl] for lbl in red_lbls)
+        red_dim = _sym_product(red_shape)
+        red_map = {
+            lbl: _cuda_sym_coord("ein_r", red_shape, ax, sym_ids, use_i32=use_i32)
+            for ax, lbl in enumerate(red_lbls)
+        }
+        all_map = {**out_map, **red_map}
+        sub_pre = []
+        factors: list[str] = []
+        for ch, lbls in zip(args, a["labels"], strict=True):
+            coords_ch = [all_map[lbl] for lbl in lbls]
+            factors.append(
+                _emit_device_read_expr(
+                    ch,
+                    _child_flat(coords_ch, ch),
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=smem_offsets,
+                    node_var=node_var,
+                    node_sym=node_sym,
+                    local_vars=local_vars,
+                    node_invariant_widths=node_invariant_widths,
+                    use_dyn_offs_ptr=use_dyn_offs_ptr,
+                    smem_inlines=smem_inlines,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    tmp_counter=tmp_counter,
+                    preamble=sub_pre,
+                )
+            )
+        prod_expr = " * ".join(f"({f})" for f in factors) or _cuda_lit(dtype, (1, 1))
+        acc_dt = _accumulation_dtype(plan, step_idx)
+        acc_ty = _ctype(acc_dt)
+        coeff = a["coefficient"]
+        if red_dim.is_static and red_dim.factor == 1:
+            preamble.append(f"const {idx_ty} ein_r = 0;")
+            preamble.extend(sub_pre)
+            preamble.append(
+                f"const {acc_ty} ein_acc = {_cuda_cast(prod_expr, dtype, acc_dt)};"
+            )
+        else:
+            preamble.append(f"{acc_ty} ein_acc = {_zero(acc_dt)};")
+            preamble.append(
+                f"const {idx_ty} ein_end = {_cuda_sym_expr(red_dim, sym_ids, use_i32=use_i32)};"
+            )
+            body = "\n  ".join(
+                [*sub_pre, f"ein_acc += {_cuda_cast(prod_expr, dtype, acc_dt)};"]
+            )
+            unroll = (
+                "#pragma unroll\n"
+                if (red_dim.is_static and red_dim.factor <= 16)
+                else ""
+            )
+            preamble.append(
+                f"{unroll}for ({idx_ty} ein_r = 0; ein_r < ein_end; ++ein_r) {{\n  {body}\n}}"
+            )
+        narrowed = _cuda_cast("ein_acc", acc_dt, dtype)
+        if coeff == (1, 1):
+            return preamble, narrowed
+        return preamble, f"({narrowed} * {_cuda_lit(dtype, coeff)})"
+
+    raise ValueError(f"unsupported dynamic CUDA primitive: {node.op}")
+
