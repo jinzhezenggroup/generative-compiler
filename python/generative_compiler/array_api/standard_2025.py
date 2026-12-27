@@ -949,15 +949,320 @@ def matrix_norm(
     raise ValueError(f"unsupported matrix_norm ord: {ord!r}")
 
 
+def _fft_impl(
+    x: object,
+    *,
+    axes: tuple[int, ...] | None,
+    norm: str,
+    inverse: bool,
+) -> SymbolicArray:
+    arr = _ns._array(x)
+    fn = tensor_ir.ifft if inverse else tensor_ir.fft
+    return SymbolicArray(fn(arr.node, axes=axes, norm=norm))
+
+
+def fft_1d(x: object, /, *, axis: int = -1, norm: str = "backward") -> SymbolicArray:
+    """1-D discrete Fourier transform along ``axis``."""
+    return _fft_impl(x, axes=(axis,), norm=norm, inverse=False)
+
+
+def ifft_1d(x: object, /, *, axis: int = -1, norm: str = "backward") -> SymbolicArray:
+    """1-D inverse discrete Fourier transform along ``axis``."""
+    return _fft_impl(x, axes=(axis,), norm=norm, inverse=True)
+
+
+def fftn(
+    x: object,
+    /,
+    *,
+    axes: typing.Sequence[int] | None = None,
+    norm: str = "backward",
+) -> SymbolicArray:
+    """N-D discrete Fourier transform along ``axes`` (default: all axes)."""
+    arr = _ns._array(x)
+    resolved = tuple(range(arr.ndim)) if axes is None else tuple(axes)
+    return _fft_impl(arr, axes=resolved, norm=norm, inverse=False)
+
+
+def ifftn(
+    x: object,
+    /,
+    *,
+    axes: typing.Sequence[int] | None = None,
+    norm: str = "backward",
+) -> SymbolicArray:
+    """N-D inverse discrete Fourier transform along ``axes`` (default: all axes)."""
+    arr = _ns._array(x)
+    resolved = tuple(range(arr.ndim)) if axes is None else tuple(axes)
+    return _fft_impl(arr, axes=resolved, norm=norm, inverse=True)
+
+
+def rfft_1d(x: object, /, *, axis: int = -1, norm: str = "backward") -> SymbolicArray:
+    """1-D real-input discrete Fourier transform returning the non-negative frequencies."""
+    arr = _ns._array(x)
+    ax = axis + arr.ndim if axis < 0 else axis
+    full = _fft_impl(arr, axes=(ax,), norm=norm, inverse=False)
+    half = arr.shape[ax] // 2 + 1
+    ranges = tuple(
+        (0, half) if d == ax else (0, arr.shape[d]) for d in range(arr.ndim)
+    )
+    return SymbolicArray(tensor_ir.slice_tensor(full.node, ranges))
+
+
+def irfft_1d(
+    x: object,
+    /,
+    *,
+    n: int | None = None,
+    axis: int = -1,
+    norm: str = "backward",
+) -> SymbolicArray:
+    """1-D inverse real discrete Fourier transform from Hermitian half-spectrum."""
+    arr = _ns._array(x)
+    ax = axis + arr.ndim if axis < 0 else axis
+    m = arr.shape[ax]
+    full_n = (2 * (m - 1)) if n is None else int(n)
+    if full_n < 1:
+        raise ValueError(f"irfft output length must be >= 1, got {full_n}")
+    if not arr.node.spec.is_complex:
+        c_dt = "complex64" if arr.dtype == "float32" else "complex128"
+        arr = SymbolicArray(tensor_ir.cast(arr.node, c_dt))
+    work = (
+        arr
+        if _ns._is_generic_array(arr)
+        else SymbolicArray(
+            tensor_ir.reshape(arr.node, _ns._generic_indices(arr.shape))
+        )
+    )
+    half = full_n // 2 + 1
+    if m > half:
+        ranges = tuple(
+            (0, half) if d == ax else (0, work.shape[d]) for d in range(work.ndim)
+        )
+        work = SymbolicArray(tensor_ir.slice_tensor(work.node, ranges))
+    elif m < half:
+        pad_len = half - m
+        pad_shape = tuple(
+            pad_len if d == ax else work.shape[d] for d in range(work.ndim)
+        )
+        z_real = tensor_ir.constant(
+            0, TensorSpec(dtype=work.node.spec.real_dtype, role="constant")
+        )
+        z_c = tensor_ir.cast(z_real, work.dtype)
+        z_pad = tensor_ir.broadcast(z_c, _ns._generic_indices(pad_shape), ())
+        half_idx = tensor_ir.Index(
+            f"irfft_half_{half}",
+            _ns._generic_space(half),
+        )
+        work = SymbolicArray(tensor_ir.concat((work.node, z_pad), ax, half_idx))
+
+    tail_len = full_n - half
+    if tail_len == 0:
+        spec = work
+    else:
+        # Hermitian mirror: X[full_n - k] = conj(X[k]) for k = 1 .. tail_len
+        pos = tuple(range(tail_len, 0, -1))
+        tail_idx = tensor_ir.Index(
+            f"irfft_tail_{tail_len}",
+            _ns._generic_space(tail_len),
+        )
+        mirrored = SymbolicArray(
+            tensor_ir.conjugate(tensor_ir.indexed_gather(work.node, ax, pos, tail_idx))
+        )
+        full_idx = tensor_ir.Index(
+            f"irfft_full_{full_n}",
+            _ns._generic_space(full_n),
+        )
+        spec = SymbolicArray(
+            tensor_ir.concat((work.node, mirrored.node), ax, full_idx)
+        )
+    inv = _fft_impl(spec, axes=(ax,), norm=norm, inverse=True)
+    return real(inv)
+
+
+def philox_uniform(
+    key: object,
+    shape: tuple[int, ...],
+    /,
+    *,
+    dtype: str = "float64",
+    counter: int = 0,
+) -> SymbolicArray:
+    """Stateless Philox-4x32-10 uniform ``(0, 1)`` draws from a 2-word int64 key."""
+    k = _ns._array(key)
+    return SymbolicArray(
+        tensor_ir.prng_uniform(
+            k.node, _ns._generic_indices(tuple(shape)), dtype=dtype, counter=counter
+        )
+    )
+
+
+def philox_normal(
+    key: object,
+    shape: tuple[int, ...],
+    /,
+    *,
+    dtype: str = "float64",
+    counter: int = 0,
+) -> SymbolicArray:
+    """Stateless Philox-4x32-10 standard normal ``N(0, 1)`` draws via Box-Muller."""
+    k = _ns._array(key)
+    return SymbolicArray(
+        tensor_ir.prng_normal(
+            k.node, _ns._generic_indices(tuple(shape)), dtype=dtype, counter=counter
+        )
+    )
+
+
+def nn_conv_nd(
+    x: object,
+    weight: object,
+    /,
+    *,
+    strides: int | typing.Sequence[int] = 1,
+    padding: int | typing.Sequence[int | tuple[int, int]] = 0,
+    dilations: int | typing.Sequence[int] = 1,
+) -> SymbolicArray:
+    """Batched 1D/2D/3D cross-correlation / stencil operator."""
+    xa = _ns._array(x)
+    wa = _ns._array(weight)
+    return SymbolicArray(
+        tensor_ir.conv_nd(
+            xa.node, wa.node, strides=strides, padding=padding, dilations=dilations
+        )
+    )
+
+
+def nn_conv_nd_transpose(
+    y: object,
+    weight: object,
+    /,
+    *,
+    output_spatial: typing.Sequence[int],
+    strides: int | typing.Sequence[int] = 1,
+    padding: int | typing.Sequence[int | tuple[int, int]] = 0,
+    dilations: int | typing.Sequence[int] = 1,
+) -> SymbolicArray:
+    """Batched 1D/2D/3D transposed convolution."""
+    ya = _ns._array(y)
+    wa = _ns._array(weight)
+    return SymbolicArray(
+        tensor_ir.conv_nd_transpose(
+            ya.node,
+            wa.node,
+            output_spatial=output_spatial,
+            strides=strides,
+            padding=padding,
+            dilations=dilations,
+        )
+    )
+
+
+nn = SimpleNamespace(
+    conv_nd=nn_conv_nd,
+    conv_nd_transpose=nn_conv_nd_transpose,
+)
+
+
+random = SimpleNamespace(
+    philox_uniform=philox_uniform,
+    philox_normal=philox_normal,
+)
+
+
+fft = SimpleNamespace(
+    fft=fft_1d,
+    ifft=ifft_1d,
+    fftn=fftn,
+    ifftn=ifftn,
+    rfft=rfft_1d,
+    irfft=irfft_1d,
+)
+
+
+def linalg_cholesky(x: object, /, *, upper: bool = False) -> SymbolicArray:
+    """Batched Cholesky decomposition of symmetrized SPD matrices."""
+    arr = _ns._array(x)
+    L = SymbolicArray(tensor_ir.cholesky(arr.node))
+    return _ns.matrix_transpose(L) if upper else L
+
+
+def linalg_triangular_solve(
+    a: object,
+    b: object,
+    /,
+    *,
+    lower: bool = True,
+    transpose_a: bool = False,
+    unit_diagonal: bool = False,
+) -> SymbolicArray:
+    """Batched triangular linear solve ``op(T) X = B``."""
+    aa = _ns._array(a)
+    bb = _ns._array(b)
+    return SymbolicArray(
+        tensor_ir.triangular_solve(
+            aa.node,
+            bb.node,
+            lower=lower,
+            transpose_a=transpose_a,
+            unit_diagonal=unit_diagonal,
+        )
+    )
+
+
+def linalg_solve(x1: object, x2: object, /) -> SymbolicArray:
+    """Batched dense linear solve ``x1 @ X = x2``."""
+    aa = _ns._array(x1)
+    bb = _ns._array(x2)
+    return SymbolicArray(tensor_ir.solve(aa.node, bb.node))
+
+
+def linalg_eigvalsh(x: object, /) -> SymbolicArray:
+    """Ascending eigenvalues of batched symmetrized real matrices."""
+    arr = _ns._array(x)
+    return SymbolicArray(tensor_ir.eigh_values(arr.node))
+
+
+def linalg_eigh(x: object, /) -> tuple[SymbolicArray, SymbolicArray]:
+    """Eigenvalues and canonical orthonormal eigenvectors of batched symmetric matrices."""
+    arr = _ns._array(x)
+    return (
+        SymbolicArray(tensor_ir.eigh_values(arr.node)),
+        SymbolicArray(tensor_ir.eigh_vectors(arr.node)),
+    )
+
+
+def linalg_inv(x: object, /) -> SymbolicArray:
+    """Batched matrix inverse via dense linear solve against the identity matrix."""
+    arr = _ns._array(x)
+    n = arr.shape[-1]
+    eye_vals = tuple(1 if r == c else 0 for r in range(n) for c in range(n))
+    base_spec = TensorSpec(arr.node.spec.indices[-2:], dtype=arr.dtype, role="constant")
+    eye_2d = tensor_ir.constant(eye_vals, base_spec)
+    rank = arr.ndim
+    eye = (
+        eye_2d
+        if rank == 2
+        else tensor_ir.broadcast(eye_2d, arr.node.spec.indices, (rank - 2, rank - 1))
+    )
+    return SymbolicArray(tensor_ir.solve(arr.node, eye))
+
+
 linalg = SimpleNamespace(
+    cholesky=linalg_cholesky,
     cross=cross,
     diagonal=_ns.diagonal,
+    eigh=linalg_eigh,
+    eigvalsh=linalg_eigvalsh,
+    inv=linalg_inv,
     matmul=_ns.matmul,
     matrix_norm=matrix_norm,
     matrix_transpose=_ns.matrix_transpose,
     outer=_ns.outer,
+    solve=linalg_solve,
     tensordot=_ns.tensordot,
     trace=_ns.matrix_trace,
+    triangular_solve=linalg_triangular_solve,
     vecdot=_ns.vecdot,
     vector_norm=vector_norm,
 )
@@ -1021,7 +1326,10 @@ EXTENSION_EXPORTS: dict[str, object] = {
     "triu": triu,
     "unstack": unstack,
     "meshgrid": meshgrid,
+    "fft": fft,
     "linalg": linalg,
+    "nn": nn,
+    "random": random,
 }
 
 BUILTIN_SHADOWED_EXPORTS: dict[str, object] = {

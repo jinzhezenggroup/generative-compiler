@@ -18,6 +18,7 @@ import numpy as np
 
 from ..array_api.array import SymbolicArray
 from ..mlip.array_api_trace import ArrayApiTracer
+from ..tensor import ir as tensor_ir
 
 
 def _require_jax() -> typing.Any:
@@ -37,6 +38,10 @@ def _jax_dtype_to_str(dt: typing.Any, default: str = "float32") -> str:
     np_dt = np.dtype(dt)
     if np_dt == np.float64:
         return "float64"
+    if np_dt == np.complex128:
+        return "complex128"
+    if np_dt == np.complex64:
+        return "complex64"
     if np_dt.kind == "f":
         return "float32"
     if np_dt.kind == "b":
@@ -81,7 +86,20 @@ def _ensure_sym(
         return tr.asarray(bool(x), dtype=dtype or "bool")
     if isinstance(x, (int, np.integer)):
         return tr.asarray(int(x), dtype=dtype or "int64")
+    if isinstance(x, (complex, np.complexfloating)):
+        c = complex(x)
+        real_dt = "float64" if dtype == "complex128" else "float32"
+        return tr.complex_compose(
+            tr.asarray(c.real, dtype=real_dt),
+            tr.asarray(c.imag, dtype=real_dt),
+        )
     if isinstance(x, (float, np.floating)):
+        if dtype in ("complex64", "complex128"):
+            real_dt = "float64" if dtype == "complex128" else "float32"
+            return tr.complex_compose(
+                tr.asarray(float(x), dtype=real_dt),
+                tr.asarray(0.0, dtype=real_dt),
+            )
         return tr.asarray(float(x), dtype=dtype or "float64")
     arr = _as_np_array(x)
     return tr.asarray(arr, dtype=dtype or _jax_dtype_to_str(arr.dtype))
@@ -181,10 +199,14 @@ class JaxprLowerer:
                     return bool(c.item())
                 if target_dt == "int64":
                     return int(c.item())
+                if target_dt in ("complex64", "complex128"):
+                    return complex(c.item())
                 return float(c.item())
             np_dt = {
                 "float64": np.float64,
                 "float32": np.float32,
+                "complex64": np.complex64,
+                "complex128": np.complex128,
                 "bool": np.bool_,
                 "int64": np.int64,
             }[target_dt]
@@ -216,6 +238,12 @@ class JaxprLowerer:
             a_dt, b_dt = str(a.dtype), str(b.dtype)
             if a_dt == b_dt:
                 return a, b
+            if "complex128" in (a_dt, b_dt) or (
+                "complex64" in (a_dt, b_dt) and "float64" in (a_dt, b_dt)
+            ):
+                return self._cast_sym(a, "complex128"), self._cast_sym(b, "complex128")
+            if "complex64" in (a_dt, b_dt):
+                return self._cast_sym(a, "complex64"), self._cast_sym(b, "complex64")
             if "float64" in (a_dt, b_dt):
                 return self._cast_sym(a, "float64"), self._cast_sym(b, "float64")
             if "float32" in (a_dt, b_dt):
@@ -245,6 +273,8 @@ class JaxprLowerer:
                 return bool(arr.item())
             if arr.dtype.kind in ("i", "u"):
                 return int(arr.item())
+            if arr.dtype.kind == "c":
+                return complex(arr.item())
             return float(arr.item())
         dt = _jax_dtype_to_str(arr.dtype, self.default_float_dtype)
         sym = self.tr.asarray(arr, dtype=dt)
@@ -625,6 +655,24 @@ class JaxprLowerer:
         # --- Sub-jaxprs (jit / pjit / custom_jvp / custom_vjp / remat / scan) ---
         if name in ("jit", "pjit"):
             sub = params["jaxpr"]
+            if params.get("name") == "solve" and len(invals) == 2:
+                # Only recognize JAX's own linalg.solve wrapper (which contains an LU
+                # or triangular_solve sub-equation), never arbitrary user functions named `solve`.
+                def _has_lu_or_trsm(jpr: typing.Any) -> bool:
+                    for eq in jpr.eqns:
+                        pn = eq.primitive.name
+                        if pn in ("lu", "triangular_solve", "getrf"):
+                            return True
+                        for sub_k in ("jaxpr", "call_jaxpr"):
+                            if sub_k in eq.params:
+                                nested = eq.params[sub_k]
+                                nested_j = nested.jaxpr if hasattr(nested, "jaxpr") else nested
+                                if _has_lu_or_trsm(nested_j):
+                                    return True
+                    return False
+
+                if _has_lu_or_trsm(sub.jaxpr):
+                    return [tr.solve(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))]
             return self._eval_jaxpr(sub.jaxpr, sub.consts, invals)
 
         if name in ("xla_call", "custom_jvp_call", "custom_vjp_call"):
@@ -1172,6 +1220,166 @@ class JaxprLowerer:
                 cur = tr.concat(pieces, axis=ax)
             return cur
 
+        # --- Complex & FFT ---
+        if name == "real":
+            return tr.real(_ensure_sym(tr, invals[0]))
+        if name == "imag":
+            return tr.imag(_ensure_sym(tr, invals[0]))
+        if name == "conj":
+            return tr.conj(_ensure_sym(tr, invals[0]))
+        if name == "complex":
+            return tr.complex_compose(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))
+        if name == "fft":
+            x = _ensure_sym(tr, invals[0])
+            fft_type = params["fft_type"]
+            fft_lengths = tuple(int(v) for v in params["fft_lengths"])
+            n_axes = len(fft_lengths)
+            axes = tuple(range(x.ndim - n_axes, x.ndim))
+            ft_str = str(fft_type).upper()
+            # JAX FftType enum: 0=FFT, 1=IFFT, 2=RFFT, 3=IRFFT
+            if fft_type == 0 or ft_str.endswith(".FFT") or ft_str == "FFT":
+                return tr.fft(x, axes=axes, norm="backward")
+            if fft_type == 1 or ft_str.endswith(".IFFT") or ft_str == "IFFT":
+                return tr.ifft(x, axes=axes, norm="backward")
+            if fft_type == 2 or ft_str.endswith(".RFFT") or ft_str == "RFFT":
+                full = tr.fft(x, axes=axes, norm="backward")
+                last_ax = axes[-1]
+                half = fft_lengths[-1] // 2 + 1
+                ranges = tuple(
+                    (0, half) if d == last_ax else (0, x.shape[d]) for d in range(x.ndim)
+                )
+                return SymbolicArray(tensor_ir.slice_tensor(full.node, ranges))
+            if fft_type == 3 or ft_str.endswith(".IRFFT") or ft_str == "IRFFT":
+                last_ax = axes[-1]
+                full_n = fft_lengths[-1]
+                m = x.shape[last_ax]
+                tail_len = full_n - m
+                spec = x
+                if tail_len > 0:
+                    from ..tensor.types import Index, IndexSpace
+
+                    pos = tuple(range(tail_len, 0, -1))
+                    tail_idx = Index(
+                        f"irfft_tail_{tail_len}",
+                        IndexSpace(
+                            f"_array_extent_{tail_len}", "matrix", tail_len
+                        ),
+                    )
+                    mirrored_node = tensor_ir.conjugate(
+                        tensor_ir.indexed_gather(x.node, last_ax, pos, tail_idx)
+                    )
+                    for other_ax in axes[:-1]:
+                        n_other = x.shape[other_ax]
+                        if n_other > 1:
+                            neg_pos = (0, *range(n_other - 1, 0, -1))
+                            other_idx = Index(
+                                f"irfft_neg_{other_ax}_{n_other}",
+                                IndexSpace(
+                                    f"_array_extent_{n_other}", "matrix", n_other
+                                ),
+                            )
+                            mirrored_node = tensor_ir.indexed_gather(
+                                mirrored_node, other_ax, neg_pos, other_idx
+                            )
+                    full_idx = Index(
+                        f"irfft_full_{full_n}",
+                        IndexSpace(
+                            f"_array_extent_{full_n}", "matrix", full_n
+                        ),
+                    )
+                    spec = SymbolicArray(
+                        tensor_ir.concat((x.node, mirrored_node), last_ax, full_idx)
+                    )
+                return tr.real(tr.ifft(spec, axes=axes, norm="backward"))
+
+        # --- Dense Linear Algebra ---
+        if name == "cholesky":
+            return tr.cholesky(_ensure_sym(tr, invals[0]))
+        if name == "triangular_solve":
+            a = _ensure_sym(tr, invals[0])
+            b = _ensure_sym(tr, invals[1])
+            left_side = bool(params.get("left_side", True))
+            lower = bool(params.get("lower", True))
+            transpose_a = bool(params.get("transpose_a", False))
+            unit_diagonal = bool(params.get("unit_diagonal", False))
+            if not left_side:
+                return tr.matrix_transpose(
+                    tr.triangular_solve(
+                        a,
+                        tr.matrix_transpose(b),
+                        lower=lower,
+                        transpose_a=not transpose_a,
+                        unit_diagonal=unit_diagonal,
+                    )
+                )
+            return tr.triangular_solve(
+                a,
+                b,
+                lower=lower,
+                transpose_a=transpose_a,
+                unit_diagonal=unit_diagonal,
+            )
+        if name == "eigh":
+            a = _ensure_sym(tr, invals[0])
+            lower = bool(params.get("lower", True))
+            n = a.shape[-1]
+            tri_vals = tuple(
+                (1 if r >= c else 0) if lower else (1 if r <= c else 0)
+                for r in range(n)
+                for c in range(n)
+            )
+            strict_vals = tuple(
+                (1 if r > c else 0) if lower else (1 if r < c else 0)
+                for r in range(n)
+                for c in range(n)
+            )
+            tri_spec = tensor_ir.TensorSpec(
+                a.node.spec.indices[-2:], dtype=a.dtype, role="constant"
+            )
+            tri_m = SymbolicArray(tensor_ir.constant(tri_vals, tri_spec))
+            strict_m = SymbolicArray(tensor_ir.constant(strict_vals, tri_spec))
+            a_sym = a * tri_m + tr.matrix_transpose(a * strict_m)
+            # JAX's eigh primitive returns (eigenvectors, eigenvalues).
+            return [tr.eigh_vectors(a_sym), tr.eigh_values(a_sym)]
+
+        # --- N-D Convolution / Stencil ---
+        if name == "conv_general_dilated":
+            x = _ensure_sym(tr, invals[0])
+            w = _ensure_sym(tr, invals[1])
+            window_strides = tuple(int(v) for v in params["window_strides"])
+            padding = tuple((int(lo), int(hi)) for lo, hi in params["padding"])
+            lhs_dil = params.get("lhs_dilation")
+            rhs_dil = params.get("rhs_dilation")
+            if lhs_dil is not None and any(int(v) != 1 for v in lhs_dil):
+                raise NotImplementedError(f"conv_general_dilated lhs_dilation={lhs_dil}")
+            if int(params.get("feature_group_count", 1)) != 1 or int(
+                params.get("batch_group_count", 1)
+            ) != 1:
+                raise NotImplementedError("Grouped conv_general_dilated is not supported")
+            dilations = (
+                tuple(int(v) for v in rhs_dil)
+                if rhs_dil is not None
+                else (1,) * len(window_strides)
+            )
+            dn = params["dimension_numbers"]
+            lhs_spec = tuple(int(v) for v in dn.lhs_spec)
+            rhs_spec = tuple(int(v) for v in dn.rhs_spec)
+            out_spec = tuple(int(v) for v in dn.out_spec)
+            # Permute inputs to canonical NCHW / OIHW layout, run conv_nd, permute back.
+            if lhs_spec != tuple(range(x.ndim)):
+                x = tr.permute_dims(x, lhs_spec)
+            if rhs_spec != tuple(range(w.ndim)):
+                w = tr.permute_dims(w, rhs_spec)
+            y = tr.conv_nd(
+                x, w, strides=window_strides, padding=padding, dilations=dilations
+            )
+            if out_spec != tuple(range(y.ndim)):
+                inv_out = [0] * y.ndim
+                for i_ax, dst_ax in enumerate(out_spec):
+                    inv_out[dst_ax] = i_ax
+                y = tr.permute_dims(y, tuple(inv_out))
+            return y
+
         # --- Gather & Scatter ---
         if name == "gather":
             return self._lower_gather(invals[0], invals[1], params, out_shape)
@@ -1218,3 +1426,82 @@ def lower_jaxpr_to_tensor_ir(
         )
         out = lowerer.run(*sym_inputs_t)
     return tr, out
+
+
+def compile_jax_function(
+    fn: typing.Callable[..., typing.Any],
+    example_inputs: typing.Sequence[typing.Any],
+    *,
+    backend: typing.Literal["cpu", "cuda"] = "cpu",
+    default_float_dtype: str = "float32",
+    target: str = "sm_80",
+    cache_dir: str | None = None,
+) -> typing.Callable[..., typing.Any]:
+    """Compile a pure JAX function into a standalone zero-XLA native CPU/CUDA callable.
+
+    Traces ``fn(*example_inputs)`` via ``jax.make_jaxpr``, lowers it into
+    optimized TensorIR, compiles a cached native shared library via
+    :func:`~generative_compiler.tensor.native_jit.compile_and_load`, and returns
+    a callable accepting NumPy / JAX arrays directly without invoking XLA at
+    runtime.
+    """
+    from ..tensor import (
+        Program,
+        combine_complex_outputs,
+        lower_complex_to_real,
+        optimize,
+        split_complex_feeds,
+    )
+    from ..tensor.native_jit import compile_and_load
+
+    tr, out = lower_jaxpr_to_tensor_ir(
+        fn,
+        example_inputs,
+        default_float_dtype=default_float_dtype,
+    )
+    is_tuple_out = isinstance(out, (tuple, list))
+    out_items = tuple(out) if is_tuple_out else (out,)
+    out_names = tuple(f"out_{i}" for i in range(len(out_items)))
+    outputs = {
+        nm: _ensure_sym(tr, item, dtype=default_float_dtype).node
+        for nm, item in zip(out_names, out_items, strict=True)
+    }
+    prog = optimize(Program(outputs))
+    has_complex = any(nd.spec.is_complex for nd in prog.live_nodes)
+    exec_prog = optimize(lower_complex_to_real(prog)) if has_complex else prog
+    runner = compile_and_load(
+        exec_prog,
+        backend=backend,
+        weight_feeds=dict(tr.weights),
+        target=target,
+        cache_dir=cache_dir,
+    )
+    in_names = tuple(f"arg_{i}" for i in range(len(example_inputs)))
+
+    def _call(*args: typing.Any) -> typing.Any:
+        if len(args) != len(in_names):
+            raise TypeError(f"Expected {len(in_names)} arguments, got {len(args)}")
+        raw_feeds = {
+            nm: _as_np_array(val) for nm, val in zip(in_names, args, strict=True)
+        }
+        if has_complex:
+            real_feeds = split_complex_feeds(prog, raw_feeds)
+            feeds = {
+                k: v
+                for k, v in real_feeds.items()
+                if k in runner.manifest["dynamic_inputs"]
+            }
+            res = combine_complex_outputs(prog, runner.run(feeds))
+        else:
+            feeds = {
+                nm: val
+                for nm, val in raw_feeds.items()
+                if nm in runner.manifest["dynamic_inputs"]
+            }
+            res = runner.run(feeds)
+        vals = tuple(res[nm] for nm in out_names)
+        return vals if is_tuple_out else vals[0]
+
+    _call._generative_compiler_runner = runner  # type: ignore[attr-defined]
+    _call._generative_compiler_program = prog  # type: ignore[attr-defined]
+    return _call

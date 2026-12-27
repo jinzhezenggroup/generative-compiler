@@ -620,6 +620,14 @@ class ArrayApiTracer:
             return SymbolicArray(
                 tensor_ir.constant(val, TensorSpec(dtype=target, role="constant"))
             )
+        if isinstance(obj, (complex, np.complexfloating)):
+            c = complex(obj)
+            target_c = _norm_dtype(dtype) if dtype is not None else "complex128"
+            real_dt = "float32" if target_c == "complex64" else "float64"
+            return self.complex_compose(
+                self.asarray(c.real, dtype=real_dt),
+                self.asarray(c.imag, dtype=real_dt),
+            )
         arr = np.asarray(obj)
         if dtype is not None:
             target = _norm_dtype(dtype)
@@ -628,10 +636,21 @@ class ArrayApiTracer:
                 target = "bool"
             elif np.issubdtype(arr.dtype, np.integer):
                 target = "int64"
+            elif arr.dtype == np.complex64:
+                target = "complex64"
+            elif np.issubdtype(arr.dtype, np.complexfloating):
+                target = "complex128"
             elif arr.dtype == np.float32:
                 target = "float32"
             else:
                 target = "float64"
+        if target in ("complex64", "complex128"):
+            real_dt = "float32" if target == "complex64" else "float64"
+            c_arr = np.asarray(arr, dtype=np.dtype(target))
+            return self.complex_compose(
+                self.asarray(np.ascontiguousarray(c_arr.real), dtype=real_dt),
+                self.asarray(np.ascontiguousarray(c_arr.imag), dtype=real_dt),
+            )
         concrete = (
             np.asarray(arr, dtype=np.dtype(target))
             if arr.ndim == 0
@@ -716,6 +735,16 @@ class ArrayApiTracer:
         val = self._as_vibe(x)
         if val.dtype == target:
             return val
+        if target in ("complex64", "complex128") and val.dtype in (
+            "float32",
+            "float64",
+            "complex64",
+            "complex128",
+        ):
+            return SymbolicArray(tensor_ir.cast(val.node, target))
+        if val.dtype in ("complex64", "complex128") and target in ("float32", "float64"):
+            re = tensor_ir.real_part(val.node)
+            return SymbolicArray(re if re.spec.dtype == target else tensor_ir.cast(re, target))
         if val.dtype == "bool" and target == "int64":
             return _DeferredBoolAsInt(val)
         if val.dtype == "bool" and target in ("float32", "float64"):
@@ -1229,6 +1258,123 @@ class ArrayApiTracer:
 
     def atan2(self, x1: object, x2: object, /) -> SymbolicArray:
         return ns.atan2(self._as_vibe(x1), self._as_vibe(x2))
+
+    def real(self, x: object, /) -> SymbolicArray:
+        arr = self._as_vibe(x)
+        return SymbolicArray(tensor_ir.real_part(arr.node)) if arr.node.spec.is_complex else arr
+
+    def imag(self, x: object, /) -> SymbolicArray:
+        arr = self._as_vibe(x)
+        if arr.node.spec.is_complex:
+            return SymbolicArray(tensor_ir.imag_part(arr.node))
+        return self.zeros(arr.shape, dtype=arr.dtype)
+
+    def conj(self, x: object, /) -> SymbolicArray:
+        arr = self._as_vibe(x)
+        return SymbolicArray(tensor_ir.conjugate(arr.node)) if arr.node.spec.is_complex else arr
+
+    def complex_compose(self, re: object, im: object, /) -> SymbolicArray:
+        return SymbolicArray(
+            tensor_ir.complex_compose(self._as_vibe(re).node, self._as_vibe(im).node)
+        )
+
+    def fft(
+        self,
+        x: object,
+        /,
+        *,
+        axes: typing.Sequence[int] | None = None,
+        norm: str = "backward",
+    ) -> SymbolicArray:
+        arr = self._as_vibe(x)
+        return SymbolicArray(tensor_ir.fft(arr.node, axes=axes, norm=norm))
+
+    def ifft(
+        self,
+        x: object,
+        /,
+        *,
+        axes: typing.Sequence[int] | None = None,
+        norm: str = "backward",
+    ) -> SymbolicArray:
+        arr = self._as_vibe(x)
+        return SymbolicArray(tensor_ir.ifft(arr.node, axes=axes, norm=norm))
+
+    def cholesky(self, a: object, /) -> SymbolicArray:
+        return SymbolicArray(tensor_ir.cholesky(self._as_vibe(a).node))
+
+    def triangular_solve(
+        self,
+        a: object,
+        b: object,
+        /,
+        *,
+        lower: bool = True,
+        transpose_a: bool = False,
+        unit_diagonal: bool = False,
+    ) -> SymbolicArray:
+        return SymbolicArray(
+            tensor_ir.triangular_solve(
+                self._as_vibe(a).node,
+                self._as_vibe(b).node,
+                lower=lower,
+                transpose_a=transpose_a,
+                unit_diagonal=unit_diagonal,
+            )
+        )
+
+    def solve(self, a: object, b: object, /) -> SymbolicArray:
+        return SymbolicArray(
+            tensor_ir.solve(self._as_vibe(a).node, self._as_vibe(b).node)
+        )
+
+    def eigh_values(self, a: object, /) -> SymbolicArray:
+        return SymbolicArray(tensor_ir.eigh_values(self._as_vibe(a).node))
+
+    def eigh_vectors(self, a: object, /) -> SymbolicArray:
+        return SymbolicArray(tensor_ir.eigh_vectors(self._as_vibe(a).node))
+
+    def conv_nd(
+        self,
+        x: object,
+        w: object,
+        /,
+        *,
+        strides: int | typing.Sequence[int] = 1,
+        padding: int | typing.Sequence[int | tuple[int, int]] = 0,
+        dilations: int | typing.Sequence[int] = 1,
+    ) -> SymbolicArray:
+        return SymbolicArray(
+            tensor_ir.conv_nd(
+                self._as_vibe(x).node,
+                self._as_vibe(w).node,
+                strides=strides,
+                padding=padding,
+                dilations=dilations,
+            )
+        )
+
+    def conv_nd_transpose(
+        self,
+        y: object,
+        w: object,
+        /,
+        *,
+        output_spatial: typing.Sequence[int],
+        strides: int | typing.Sequence[int] = 1,
+        padding: int | typing.Sequence[int | tuple[int, int]] = 0,
+        dilations: int | typing.Sequence[int] = 1,
+    ) -> SymbolicArray:
+        return SymbolicArray(
+            tensor_ir.conv_nd_transpose(
+                self._as_vibe(y).node,
+                self._as_vibe(w).node,
+                output_spatial=output_spatial,
+                strides=strides,
+                padding=padding,
+                dilations=dilations,
+            )
+        )
 
     def equal(self, x1: object, x2: object, /) -> SymbolicArray:
         if _is_int64_like(x1) or _is_int64_like(x2):

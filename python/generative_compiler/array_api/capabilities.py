@@ -142,16 +142,38 @@ _OPERATION_GROUPS: dict[str, tuple[str, ...]] = {
         "einsum_extension",
     ),
     "linalg-extension": (
+        "linalg.cholesky",
         "linalg.cross",
         "linalg.diagonal",
+        "linalg.eigh",
+        "linalg.eigvalsh",
+        "linalg.inv",
         "linalg.matmul",
         "linalg.matrix_norm",
         "linalg.matrix_transpose",
         "linalg.outer",
+        "linalg.solve",
         "linalg.tensordot",
         "linalg.trace",
+        "linalg.triangular_solve",
         "linalg.vecdot",
         "linalg.vector_norm",
+    ),
+    "fft-extension": (
+        "fft.fft",
+        "fft.ifft",
+        "fft.fftn",
+        "fft.ifftn",
+        "fft.rfft",
+        "fft.irfft",
+    ),
+    "random-extension": (
+        "random.philox_uniform",
+        "random.philox_normal",
+    ),
+    "nn-extension": (
+        "nn.conv_nd",
+        "nn.conv_nd_transpose",
     ),
 }
 
@@ -297,6 +319,9 @@ _OPERATION_DTYPES: dict[str, str] = {
     "static-indexing": "bool|float32|float64 (generic-array restrictions)",
     "tensor-algebra": "float32|float64",
     "linalg-extension": "float32|float64",
+    "fft-extension": "float32|float64|complex64|complex128",
+    "random-extension": "int64 key -> float32|float64",
+    "nn-extension": "float32|float64",
 }
 
 _AD_STATUS: dict[str, str] = {
@@ -312,6 +337,9 @@ _AD_STATUS: dict[str, str] = {
     "static-indexing": "operation-dependent-TensorIR-rule",
     "tensor-algebra": "TensorIR-rule-if-explicitly-differentiable",
     "linalg-extension": "TensorIR-rule-if-explicitly-differentiable",
+    "fft-extension": "TensorIR-rule-if-explicitly-differentiable",
+    "random-extension": "reparameterizable-zero-key-derivative",
+    "nn-extension": "TensorIR-rule-if-explicitly-differentiable",
 }
 
 # Only reviewed keyword constraints are enumerated; empty means not audited.

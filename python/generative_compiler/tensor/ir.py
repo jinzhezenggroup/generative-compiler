@@ -178,6 +178,50 @@ PRIMITIVES["grouped_einsum"] = PrimitiveContract(
     "all real operands (lhs and rhs only); int64 runtime CSR offsets are non-differentiable",
     "bilinear per-group contraction over variable-size ragged segments; VJP broadcasts cotangent then contracts",
 )
+PRIMITIVES["fft"] = PrimitiveContract(
+    "all real operands (real or complex64/complex128); axes and norm are static",
+    "complex-linear N-D DFT; exact VJP is ifft with dual normalization",
+)
+PRIMITIVES["ifft"] = PrimitiveContract(
+    "all real operands (real or complex64/complex128); axes and norm are static",
+    "complex-linear N-D inverse DFT; exact VJP is fft with dual normalization",
+)
+PRIMITIVES["cholesky"] = PrimitiveContract(
+    "all real operands (batched SPD matrices); symmetrizes input internally",
+    "lower-triangular Cholesky factor L with A_sym = L L^T; analytical triangular-solve VJP",
+)
+PRIMITIVES["triangular_solve"] = PrimitiveContract(
+    "all real operands (triangular matrix A and RHS B); lower, transpose_a, unit_diagonal are static",
+    "batched triangular linear solve op(T) X = B; analytical triangular-solve VJP",
+)
+PRIMITIVES["solve"] = PrimitiveContract(
+    "all real operands (square matrix A and RHS B)",
+    "batched dense linear solve A X = B; analytical transpose-solve VJP",
+)
+PRIMITIVES["eigh_values"] = PrimitiveContract(
+    "all real operands (batched symmetric matrices); symmetrizes input internally",
+    "ascending symmetric eigenvalues; exact Hellmann-Feynman eigenvector outer-product VJP",
+)
+PRIMITIVES["eigh_vectors"] = PrimitiveContract(
+    "all real operands (batched symmetric matrices); symmetrizes input internally",
+    "orthonormal symmetric eigenvectors (canonical column signs); exact reciprocal-gap VJP",
+)
+PRIMITIVES["prng_uniform"] = PrimitiveContract(
+    "all real operands (stateless Philox-4x32-10 output; int64 key is non-differentiable)",
+    "pure counter-based uniform (0, 1) draws; zero tangent and cotangent wrt key",
+)
+PRIMITIVES["prng_normal"] = PrimitiveContract(
+    "all real operands (stateless Philox-4x32-10 output; int64 key is non-differentiable)",
+    "pure counter-based Box-Muller N(0, 1) draws; zero tangent and cotangent wrt key",
+)
+PRIMITIVES["conv_nd"] = PrimitiveContract(
+    "all real operands (input X and kernel W); strides, padding, and dilations are static",
+    "bilinear 1D/2D/3D batched cross-correlation/stencil; exact VJP via conv_nd_transpose and conv_nd",
+)
+PRIMITIVES["conv_nd_transpose"] = PrimitiveContract(
+    "all real operands (input Y and kernel W); output_spatial, strides, padding, dilations are static",
+    "bilinear 1D/2D/3D transposed convolution; exact VJP via conv_nd",
+)
 PRIMITIVES["cubic_spline_1d"] = PrimitiveContract(
     "all real operands (query coordinates x only); static (M, W, 4) spline table is non-differentiable",
     "uniform piecewise-cubic polynomial evaluation with exact analytic derivatives up to order 3",
@@ -412,6 +456,270 @@ def _infer(
                 "stop_gradient requires float32, float64, complex64, or complex128 data"
             )
         return inputs[0].spec.result(differentiable=False)
+    if op in ("fft", "ifft"):
+        if len(inputs) != 1:
+            raise ValueError(f"{op} requires exactly one operand")
+        src = inputs[0].spec
+        if src.dtype not in ("float32", "float64", "complex64", "complex128"):
+            raise ValueError(
+                f"{op} requires float32, float64, complex64, or complex128 input"
+            )
+        if src.symmetries:
+            raise ValueError(f"{op} requires symmetry-free tensor inputs")
+        axes = a.get("axes")
+        norm = a.get("norm", "backward")
+        if (
+            not isinstance(axes, tuple)
+            or not axes
+            or any(type(ax) is not int for ax in axes)
+            or len(set(axes)) != len(axes)
+            or any(ax < 0 or ax >= len(src.indices) for ax in axes)
+        ):
+            raise ValueError(f"{op} axes must be unique valid axis indices")
+        if norm not in ("backward", "ortho", "forward"):
+            raise ValueError(
+                f"{op} norm must be 'backward', 'ortho', or 'forward', got {norm!r}"
+            )
+        out_dtype = "complex64" if src.real_dtype == "float32" else "complex128"
+        return TensorSpec(
+            src.indices,
+            dtype=out_dtype,
+            representation=src.representation,
+            role="intermediate",
+            differentiable=src.differentiable,
+        )
+    if op in ("cholesky", "eigh_values", "eigh_vectors"):
+        if len(inputs) != 1:
+            raise ValueError(f"{op} requires exactly one operand")
+        src = inputs[0].spec
+        if src.dtype not in ("float32", "float64"):
+            raise ValueError(f"{op} requires float32 or float64 matrices")
+        if src.symmetries:
+            raise ValueError(f"{op} requires symmetry-free tensor inputs")
+        if len(src.indices) < 2:
+            raise ValueError(f"{op} requires rank >= 2 matrices (..., n, n)")
+        if src.indices[-2].domain != src.indices[-1].domain:
+            raise ValueError(
+                f"{op} requires identical index domains on the last two square axes, "
+                f"got ({src.indices[-2].domain}, {src.indices[-1].domain})"
+            )
+        out_indices = src.indices[:-1] if op == "eigh_values" else src.indices
+        return TensorSpec(
+            out_indices,
+            dtype=src.dtype,
+            representation=src.representation,
+            role="intermediate",
+            differentiable=src.differentiable,
+        )
+    if op in ("triangular_solve", "solve"):
+        if len(inputs) != 2:
+            raise ValueError(f"{op} requires two operands (a, b)")
+        a_spec, b_spec = inputs[0].spec, inputs[1].spec
+        if a_spec.dtype not in ("float32", "float64") or a_spec.dtype != b_spec.dtype:
+            raise ValueError(f"{op} requires matching float32 or float64 operands")
+        if a_spec.symmetries or b_spec.symmetries:
+            raise ValueError(f"{op} requires symmetry-free tensor inputs")
+        if len(a_spec.indices) < 2:
+            raise ValueError(f"{op} matrix operand a requires rank >= 2")
+        if a_spec.indices[-2].extent != a_spec.indices[-1].extent:
+            raise ValueError(f"{op} matrix operand a must be square on its last two axes")
+        n = a_spec.indices[-1].extent
+        a_batch = a_spec.indices[:-2]
+        if len(b_spec.indices) == len(a_batch) + 1:
+            b_batch = b_spec.indices[:-1]
+            b_rows = b_spec.indices[-1].extent
+        elif len(b_spec.indices) == len(a_batch) + 2:
+            b_batch = b_spec.indices[:-2]
+            b_rows = b_spec.indices[-2].extent
+        else:
+            raise ValueError(
+                f"{op} RHS rank {len(b_spec.indices)} is incompatible with matrix rank {len(a_spec.indices)}"
+            )
+        if tuple(i.domain for i in a_batch) != tuple(i.domain for i in b_batch):
+            raise ValueError(f"{op} batch index domains must match between a and b")
+        if b_rows != n:
+            raise ValueError(f"{op} RHS row extent {b_rows} does not match matrix extent {n}")
+        if op == "triangular_solve":
+            for flag in ("lower", "transpose_a", "unit_diagonal"):
+                if type(a.get(flag)) is not bool:
+                    raise ValueError(f"triangular_solve requires boolean {flag!r} attribute")
+        return TensorSpec(
+            b_spec.indices,
+            dtype=a_spec.dtype,
+            representation=b_spec.representation,
+            role="intermediate",
+            differentiable=a_spec.differentiable or b_spec.differentiable,
+        )
+    if op in ("prng_uniform", "prng_normal"):
+        if len(inputs) != 1:
+            raise ValueError(f"{op} requires a single int64 key operand")
+        key_spec = inputs[0].spec
+        if key_spec.dtype != "int64" or key_spec.shape != (2,):
+            raise ValueError(f"{op} key must be an int64 tensor of shape (2,)")
+        ctr = a.get("counter")
+        if type(ctr) is not int or ctr < 0 or ctr >= (1 << 64):
+            raise ValueError(f"{op} counter must be an integer in [0, 2**64)")
+        if declared is None:
+            raise ValueError(f"{op} requires an explicit output TensorSpec")
+        if declared.dtype not in ("float32", "float64"):
+            raise ValueError(f"{op} output dtype must be float32 or float64")
+        if declared.symmetries:
+            raise ValueError(f"{op} output must be symmetry-free")
+        return TensorSpec(
+            declared.indices,
+            dtype=declared.dtype,
+            representation=declared.representation,
+            role="intermediate",
+            differentiable=False,
+        )
+    if op == "conv_nd":
+        if len(inputs) != 2:
+            raise ValueError("conv_nd requires two operands (x, w)")
+        x_spec, w_spec = inputs[0].spec, inputs[1].spec
+        if x_spec.dtype not in ("float32", "float64") or x_spec.dtype != w_spec.dtype:
+            raise ValueError("conv_nd requires matching float32 or float64 operands")
+        if x_spec.symmetries or w_spec.symmetries:
+            raise ValueError("conv_nd requires symmetry-free tensor inputs")
+        rank = len(x_spec.indices)
+        if rank not in (3, 4, 5) or len(w_spec.indices) != rank:
+            raise ValueError(
+                "conv_nd requires matching rank 3 (1D), 4 (2D), or 5 (3D) tensors"
+            )
+        if x_spec.indices[1].extent != w_spec.indices[1].extent:
+            raise ValueError("conv_nd input channels must match weight C_in")
+        spatial = rank - 2
+        strides = a.get("strides")
+        padding = a.get("padding")
+        dilations = a.get("dilations")
+        if (
+            not isinstance(strides, tuple)
+            or len(strides) != spatial
+            or any(type(s) is not int or s < 1 for s in strides)
+        ):
+            raise ValueError("conv_nd strides must be positive integers matching spatial rank")
+        if (
+            not isinstance(dilations, tuple)
+            or len(dilations) != spatial
+            or any(type(d) is not int or d < 1 for d in dilations)
+        ):
+            raise ValueError("conv_nd dilations must be positive integers matching spatial rank")
+        if (
+            not isinstance(padding, tuple)
+            or len(padding) != spatial
+            or any(
+                not isinstance(p, tuple)
+                or len(p) != 2
+                or any(type(v) is not int or v < 0 for v in p)
+                for p in padding
+            )
+        ):
+            raise ValueError("conv_nd padding must be pairs of non-negative integers")
+        from .conv_codegen import conv_nd_output_spatial
+        from .types import IndexSpace
+
+        in_sp = tuple(idx.extent for idx in x_spec.indices[2:])
+        k_sp = tuple(idx.extent for idx in w_spec.indices[2:])
+        out_sp = conv_nd_output_spatial(in_sp, k_sp, strides, padding, dilations)
+        if declared is not None and len(declared.indices) == rank:
+            out_indices = declared.indices
+            if (
+                out_indices[0].domain != x_spec.indices[0].domain
+                or out_indices[1].domain != w_spec.indices[0].domain
+                or tuple(i.extent for i in out_indices[2:]) != out_sp
+            ):
+                raise ValueError("conv_nd declared output indices do not match inferred shape")
+        else:
+            out_indices = (
+                replace(x_spec.indices[0], name="conv_n"),
+                replace(w_spec.indices[0], name="conv_c_out"),
+                *(
+                    Index(
+                        f"conv_o{d}",
+                        IndexSpace(f"_array_extent_{ext}", "matrix", ext),
+                    )
+                    for d, ext in enumerate(out_sp)
+                ),
+            )
+        return TensorSpec(
+            out_indices,
+            dtype=x_spec.dtype,
+            representation=x_spec.representation,
+            role="intermediate",
+            differentiable=x_spec.differentiable or w_spec.differentiable,
+        )
+    if op == "conv_nd_transpose":
+        if len(inputs) != 2:
+            raise ValueError("conv_nd_transpose requires two operands (y, w)")
+        y_spec, w_spec = inputs[0].spec, inputs[1].spec
+        if y_spec.dtype not in ("float32", "float64") or y_spec.dtype != w_spec.dtype:
+            raise ValueError(
+                "conv_nd_transpose requires matching float32 or float64 operands"
+            )
+        if y_spec.symmetries or w_spec.symmetries:
+            raise ValueError("conv_nd_transpose requires symmetry-free tensor inputs")
+        rank = len(y_spec.indices)
+        if rank not in (3, 4, 5) or len(w_spec.indices) != rank:
+            raise ValueError(
+                "conv_nd_transpose requires matching rank 3 (1D), 4 (2D), or 5 (3D) tensors"
+            )
+        if y_spec.indices[1].extent != w_spec.indices[0].extent:
+            raise ValueError("conv_nd_transpose input channels must match weight C_out")
+        spatial = rank - 2
+        strides = a.get("strides")
+        padding = a.get("padding")
+        dilations = a.get("dilations")
+        output_spatial = a.get("output_spatial")
+        if (
+            not isinstance(strides, tuple)
+            or len(strides) != spatial
+            or any(type(s) is not int or s < 1 for s in strides)
+            or not isinstance(dilations, tuple)
+            or len(dilations) != spatial
+            or any(type(d) is not int or d < 1 for d in dilations)
+            or not isinstance(padding, tuple)
+            or len(padding) != spatial
+            or any(
+                not isinstance(p, tuple)
+                or len(p) != 2
+                or any(type(v) is not int or v < 0 for v in p)
+                for p in padding
+            )
+            or not isinstance(output_spatial, tuple)
+            or len(output_spatial) != spatial
+            or any(type(o) is not int or o < 1 for o in output_spatial)
+        ):
+            raise ValueError("invalid conv_nd_transpose spatial attributes")
+        from .types import IndexSpace
+
+        if declared is not None and len(declared.indices) == rank:
+            out_indices = declared.indices
+            if (
+                out_indices[0].domain != y_spec.indices[0].domain
+                or out_indices[1].domain != w_spec.indices[1].domain
+                or tuple(i.extent for i in out_indices[2:]) != output_spatial
+            ):
+                raise ValueError(
+                    "conv_nd_transpose declared output indices do not match output_spatial"
+                )
+        else:
+            out_indices = (
+                replace(y_spec.indices[0], name="convt_n"),
+                replace(w_spec.indices[1], name="convt_c_in"),
+                *(
+                    Index(
+                        f"convt_o{d}",
+                        IndexSpace(f"_array_extent_{ext}", "matrix", ext),
+                    )
+                    for d, ext in enumerate(output_spatial)
+                ),
+            )
+        return TensorSpec(
+            out_indices,
+            dtype=y_spec.dtype,
+            representation=y_spec.representation,
+            role="intermediate",
+            differentiable=y_spec.differentiable or w_spec.differentiable,
+        )
     if op in COMPARISONS:
         if len(inputs) != 2:
             raise ValueError(f"{op} requires exactly two operands")
@@ -1033,6 +1341,17 @@ _ATTRS = {
     "real": set(),
     "imag": set(),
     "complex_compose": set(),
+    "fft": {"axes", "norm"},
+    "ifft": {"axes", "norm"},
+    "cholesky": set(),
+    "triangular_solve": {"lower", "transpose_a", "unit_diagonal"},
+    "solve": set(),
+    "eigh_values": set(),
+    "eigh_vectors": set(),
+    "prng_uniform": {"counter"},
+    "prng_normal": {"counter"},
+    "conv_nd": {"strides", "padding", "dilations"},
+    "conv_nd_transpose": {"output_spatial", "strides", "padding", "dilations"},
     "stop_gradient": set(),
     "where": set(),
     **{op: set() for op in COMPARISONS},
@@ -1294,6 +1613,201 @@ def tanh(value: Node) -> Node:
 def atan2(y: Node, x: Node) -> Node:
     """Elementwise two-argument arctangent atan2(y, x); derivative singular at (0, 0)."""
     return _make("atan2", (y, x))
+
+
+def fft(
+    value: Node,
+    axes: typing.Sequence[int] | None = None,
+    *,
+    norm: str = "backward",
+) -> Node:
+    """N-dimensional discrete Fourier transform along ``axes`` with ``norm`` scaling."""
+    ndim = len(value.spec.indices)
+    if axes is None:
+        if ndim == 0:
+            raise ValueError("fft requires at least a 1D tensor")
+        norm_axes = (ndim - 1,)
+    else:
+        norm_axes = tuple(
+            ax + ndim if (type(ax) is int and ax < 0) else ax for ax in axes
+        )
+    return _make("fft", (value,), {"axes": norm_axes, "norm": norm})
+
+
+def ifft(
+    value: Node,
+    axes: typing.Sequence[int] | None = None,
+    *,
+    norm: str = "backward",
+) -> Node:
+    """N-dimensional inverse discrete Fourier transform along ``axes`` with ``norm`` scaling."""
+    ndim = len(value.spec.indices)
+    if axes is None:
+        if ndim == 0:
+            raise ValueError("ifft requires at least a 1D tensor")
+        norm_axes = (ndim - 1,)
+    else:
+        norm_axes = tuple(
+            ax + ndim if (type(ax) is int and ax < 0) else ax for ax in axes
+        )
+    return _make("ifft", (value,), {"axes": norm_axes, "norm": norm})
+
+
+def cholesky(a: Node) -> Node:
+    """Batched lower-triangular Cholesky decomposition of symmetrized SPD matrices."""
+    return _make("cholesky", (a,))
+
+
+def triangular_solve(
+    a: Node,
+    b: Node,
+    *,
+    lower: bool = True,
+    transpose_a: bool = False,
+    unit_diagonal: bool = False,
+) -> Node:
+    """Batched triangular linear solve ``op(T) X = B`` for matrix or vector RHS ``b``."""
+    return _make(
+        "triangular_solve",
+        (a, b),
+        {
+            "lower": bool(lower),
+            "transpose_a": bool(transpose_a),
+            "unit_diagonal": bool(unit_diagonal),
+        },
+    )
+
+
+def solve(a: Node, b: Node) -> Node:
+    """Batched dense linear solve ``A X = B`` for matrix or vector RHS ``b``."""
+    return _make("solve", (a, b))
+
+
+def eigh_values(a: Node) -> Node:
+    """Ascending eigenvalues of batched symmetrized real matrices ``0.5 * (A + A^T)``."""
+    return _make("eigh_values", (a,))
+
+
+def eigh_vectors(a: Node) -> Node:
+    """Orthonormal eigenvectors (canonical column signs) of batched symmetrized real matrices."""
+    return _make("eigh_vectors", (a,))
+
+
+def eigh(a: Node) -> tuple[Node, Node]:
+    """Convenience helper returning ``(eigh_values(a), eigh_vectors(a))``."""
+    return eigh_values(a), eigh_vectors(a)
+
+
+def prng_uniform(
+    key: Node,
+    indices: typing.Sequence[Index],
+    *,
+    dtype: str = "float64",
+    counter: int = 0,
+) -> Node:
+    """Stateless Philox-4x32-10 uniform ``(0, 1)`` draws from a 2-word ``int64`` key."""
+    spec = TensorSpec(
+        tuple(indices), dtype=dtype, role="intermediate", differentiable=False
+    )
+    return Node("prng_uniform", (key,), spec, (("counter", int(counter)),))
+
+
+def prng_normal(
+    key: Node,
+    indices: typing.Sequence[Index],
+    *,
+    dtype: str = "float64",
+    counter: int = 0,
+) -> Node:
+    """Stateless Philox-4x32-10 standard normal ``N(0, 1)`` draws via Box-Muller."""
+    spec = TensorSpec(
+        tuple(indices), dtype=dtype, role="intermediate", differentiable=False
+    )
+    return Node("prng_normal", (key,), spec, (("counter", int(counter)),))
+
+
+def _norm_conv_padding(
+    padding: int | typing.Sequence[int | tuple[int, int]], spatial: int
+) -> tuple[tuple[int, int], ...]:
+    if type(padding) is int:
+        return ((padding, padding),) * spatial
+    seq = tuple(padding)
+    if len(seq) != spatial:
+        raise ValueError(f"padding length {len(seq)} does not match spatial rank {spatial}")
+    return tuple((p, p) if type(p) is int else (int(p[0]), int(p[1])) for p in seq)
+
+
+def _norm_conv_tuple(val: int | typing.Sequence[int], spatial: int) -> tuple[int, ...]:
+    if type(val) is int:
+        return (val,) * spatial
+    seq = tuple(int(v) for v in val)
+    if len(seq) != spatial:
+        raise ValueError(f"conv tuple length {len(seq)} does not match spatial rank {spatial}")
+    return seq
+
+
+def conv_nd(
+    x: Node,
+    w: Node,
+    *,
+    strides: int | typing.Sequence[int] = 1,
+    padding: int | typing.Sequence[int | tuple[int, int]] = 0,
+    dilations: int | typing.Sequence[int] = 1,
+    out_indices: typing.Sequence[Index] | None = None,
+) -> Node:
+    """Batched 1D/2D/3D cross-correlation / stencil ``(N, C_in, ...) * (C_out, C_in, ...)``."""
+    spatial = len(x.spec.indices) - 2
+    attrs = {
+        "strides": _norm_conv_tuple(strides, spatial),
+        "padding": _norm_conv_padding(padding, spatial),
+        "dilations": _norm_conv_tuple(dilations, spatial),
+    }
+    declared = (
+        TensorSpec(
+            tuple(out_indices),
+            dtype=x.spec.dtype,
+            representation=x.spec.representation,
+            role="intermediate",
+            differentiable=x.spec.differentiable or w.spec.differentiable,
+        )
+        if out_indices is not None
+        else None
+    )
+    spec = _infer("conv_nd", (x, w), attrs, declared)
+    return Node("conv_nd", (x, w), spec, tuple(attrs.items()))
+
+
+def conv_nd_transpose(
+    y: Node,
+    w: Node,
+    *,
+    output_spatial: typing.Sequence[int],
+    strides: int | typing.Sequence[int] = 1,
+    padding: int | typing.Sequence[int | tuple[int, int]] = 0,
+    dilations: int | typing.Sequence[int] = 1,
+    out_indices: typing.Sequence[Index] | None = None,
+) -> Node:
+    """Batched 1D/2D/3D transposed convolution (exact input adjoint of ``conv_nd``)."""
+    spatial = len(y.spec.indices) - 2
+    attrs = {
+        "output_spatial": tuple(int(v) for v in output_spatial),
+        "strides": _norm_conv_tuple(strides, spatial),
+        "padding": _norm_conv_padding(padding, spatial),
+        "dilations": _norm_conv_tuple(dilations, spatial),
+    }
+    declared = (
+        TensorSpec(
+            tuple(out_indices),
+            dtype=y.spec.dtype,
+            representation=y.spec.representation,
+            role="intermediate",
+            differentiable=y.spec.differentiable or w.spec.differentiable,
+        )
+        if out_indices is not None
+        else None
+    )
+    spec = _infer("conv_nd_transpose", (y, w), attrs, declared)
+    return Node("conv_nd_transpose", (y, w), spec, tuple(attrs.items()))
 
 
 def einsum(equation: str, *inputs: Node, coefficient: typing.Any = 1) -> Node:

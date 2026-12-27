@@ -803,6 +803,48 @@ def propagate_symbolic_shapes(
             s = (*x_s, c_s[1])
             for ax in broadcast_created[args[0]]:
                 broadcast_created[i].add(ax)
+        elif node.op in ("cholesky", "eigh_values", "eigh_vectors"):
+            a_s = sym_shapes[args[0]]
+            if not (a_s[-2].is_static and a_s[-1].is_static):
+                raise ValueError(
+                    f"step {i} ({node.op}) requires static matrix dimensions on the last two axes"
+                )
+            s = a_s[:-1] if node.op == "eigh_values" else a_s
+        elif node.op in ("triangular_solve", "solve"):
+            a_s = sym_shapes[args[0]]
+            b_s = sym_shapes[args[1]]
+            if not (a_s[-2].is_static and a_s[-1].is_static):
+                raise ValueError(
+                    f"step {i} ({node.op}) requires static matrix dimensions on the last two axes"
+                )
+            is_vec_rhs = len(b_s) == len(a_s) - 1
+            a_batch = a_s[:-2]
+            b_batch = b_s[:-1] if is_vec_rhs else b_s[:-2]
+            if a_batch != b_batch:
+                raise ValueError(
+                    f"step {i} ({node.op}) symbolic batch shape mismatch: "
+                    f"matrix batch {a_batch} vs RHS batch {b_batch}"
+                )
+            if not b_s[-1 if is_vec_rhs else -2].is_static:
+                raise ValueError(
+                    f"step {i} ({node.op}) requires static RHS row dimension"
+                )
+            if not is_vec_rhs and not b_s[-1].is_static:
+                raise ValueError(
+                    f"step {i} ({node.op}) requires static RHS column count"
+                )
+            s = b_s
+        elif node.op in ("prng_uniform", "prng_normal"):
+            s = tuple(SymDim(None, d) for d in shape)
+        elif node.op in ("conv_nd", "conv_nd_transpose"):
+            x_s = sym_shapes[args[0]]
+            w_s = sym_shapes[args[1]]
+            if not all(d.is_static for d in x_s[1:]) or not all(d.is_static for d in w_s):
+                raise ValueError(
+                    f"step {i} ({node.op}) requires static channel and spatial dimensions"
+                )
+            out_ch = w_s[0] if node.op == "conv_nd" else w_s[1]
+            s = (x_s[0], out_ch, *(SymDim(None, d) for d in shape[2:]))
         elif node.op == "runtime_indexed_select":
             src_step = args[0]
             maps_sel = args[1:]
@@ -2022,9 +2064,28 @@ def emit_cpu_resident_dynamic_source(
     # scalar literals instead of occupying arena/blob bytes or blocking dynamic shapes.
     # Exclude public outputs so constant outputs stay materialized in static_arena.
     output_step_set = {idx for _, idx in plan.outputs}
+    _PTR_OPERAND_OPS = frozenset(
+        (
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+            "prng_uniform",
+            "prng_normal",
+            "conv_nd",
+            "conv_nd_transpose",
+        )
+    )
+    ptr_materialized_inputs = {
+        ch
+        for st in plan.steps
+        if st.node.op in _PTR_OPERAND_OPS
+        for ch in st.inputs
+    }
     uniform_constants: dict[int, typing.Any] = {}
     for i, step in enumerate(plan.steps):
-        if i in output_step_set:
+        if i in output_step_set or i in ptr_materialized_inputs:
             continue
         if step.node.op == "constant":
             is_unif, val = _uniform_constant_value(step.node)
@@ -2263,6 +2324,29 @@ namespace {ns} {{
 using namespace generativeqc_tensor_cpu_resident;
 """
     ]
+    _LINALG_OPS = frozenset(
+        ("cholesky", "triangular_solve", "solve", "eigh_values", "eigh_vectors")
+    )
+    if any(
+        plan.steps[s].node.op in _LINALG_OPS for s in range(len(plan.steps))
+    ):
+        from .linalg_codegen import CPU_LINALG_HELPERS
+
+        parts.append(CPU_LINALG_HELPERS)
+    if any(
+        plan.steps[s].node.op in ("prng_uniform", "prng_normal")
+        for s in range(len(plan.steps))
+    ):
+        from .prng import CPU_PRNG_HELPERS
+
+        parts.append(CPU_PRNG_HELPERS)
+    if any(
+        plan.steps[s].node.op in ("conv_nd", "conv_nd_transpose")
+        for s in range(len(plan.steps))
+    ):
+        from .conv_codegen import CPU_CONV_HELPERS
+
+        parts.append(CPU_CONV_HELPERS)
     need_tiled_transpose = False
     tiled_transpose_insert_idx = len(parts)
 
@@ -2338,6 +2422,121 @@ using namespace generativeqc_tensor_cpu_resident;
             emitted_steps.append(i)
             emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
             gemm_steps += 1
+            continue
+
+        # 1b. Batched dense linear algebra ops (cholesky, triangular_solve, solve, eigh)
+        if node.op in ("cholesky", "triangular_solve", "solve", "eigh_values", "eigh_vectors"):
+            a_step = step.inputs[0]
+            a_sym = sym_shapes[a_step]
+            n_mat = a_sym[-1].factor
+            batch_dim = _sym_product(a_sym[:-2])
+            batch_expr = batch_dim.cpp_expr(sym_ids)
+            a_arena, a_off = step_arena_and_offset(a_step)
+            out_arena, out_off = step_arena_and_offset(i)
+            a_ptr = f"reinterpret_cast<const {ty}*>({a_arena} + ({a_off}))"
+            out_ptr = f"reinterpret_cast<{ty}*>({out_arena} + ({out_off}))"
+            if node.op == "cholesky":
+                call = (
+                    f"gc_dyn_batched_cholesky<{ty}>("
+                    f"{a_ptr}, {out_ptr}, {batch_expr}, {n_mat}LL, error, {i});"
+                )
+            elif node.op in ("eigh_values", "eigh_vectors"):
+                want_v = "true" if node.op == "eigh_vectors" else "false"
+                call = (
+                    f"gc_dyn_batched_eigh<{ty}>("
+                    f"{a_ptr}, {out_ptr}, {batch_expr}, {n_mat}LL, {want_v}, error, {i});"
+                )
+            else:
+                b_step = step.inputs[1]
+                b_sym = sym_shapes[b_step]
+                is_vec = len(b_sym) == len(a_sym) - 1
+                nrhs_expr = "1LL" if is_vec else b_sym[-1].cpp_expr(sym_ids)
+                b_arena, b_off = step_arena_and_offset(b_step)
+                b_ptr = f"reinterpret_cast<const {ty}*>({b_arena} + ({b_off}))"
+                if node.op == "triangular_solve":
+                    lo = "true" if bool(node.attrs["lower"]) else "false"
+                    tr_a = "true" if bool(node.attrs["transpose_a"]) else "false"
+                    ud = "true" if bool(node.attrs["unit_diagonal"]) else "false"
+                    call = (
+                        f"gc_dyn_batched_triangular_solve<{ty}>("
+                        f"{a_ptr}, {b_ptr}, {out_ptr}, {batch_expr}, {n_mat}LL, "
+                        f"{nrhs_expr}, {lo}, {tr_a}, {ud}, error, {i});"
+                    )
+                else:
+                    call = (
+                        f"gc_dyn_batched_lu_solve<{ty}>("
+                        f"{a_ptr}, {b_ptr}, {out_ptr}, {batch_expr}, {n_mat}LL, "
+                        f"{nrhs_expr}, error, {i});"
+                    )
+            parts.append(
+                f"static void step_{i}(DynamicResidentContext* ctx, int* error) noexcept {{\n"
+                f"    {call}\n"
+                "}\n"
+            )
+            emitted_steps.append(i)
+            emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
+            continue
+
+        # 1c. Stateless Philox-4x32-10 PRNG ops (prng_uniform, prng_normal)
+        if node.op in ("prng_uniform", "prng_normal"):
+            key_step = step.inputs[0]
+            key_arena, key_off = step_arena_and_offset(key_step)
+            out_arena, out_off = step_arena_and_offset(i)
+            key_ptr = f"reinterpret_cast<const std::int64_t*>({key_arena} + ({key_off}))"
+            out_ptr = f"reinterpret_cast<{ty}*>({out_arena} + ({out_off}))"
+            count_expr = _sym_product(sym_shapes[i]).cpp_expr(sym_ids)
+            ctr = int(node.attrs["counter"])
+            fn_name = (
+                "gc_dyn_prng_uniform" if node.op == "prng_uniform" else "gc_dyn_prng_normal"
+            )
+            parts.append(
+                f"static void step_{i}(DynamicResidentContext* ctx, int* /*error*/) noexcept {{\n"
+                f"    {fn_name}<{ty}>({key_ptr}, {out_ptr}, {count_expr}, {ctr}ULL);\n"
+                "}\n"
+            )
+            emitted_steps.append(i)
+            emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
+            continue
+
+        # 1d. Batched 1D/2D/3D convolution & transposed convolution (conv_nd, conv_nd_transpose)
+        if node.op in ("conv_nd", "conv_nd_transpose"):
+            x_step, w_step = step.inputs[0], step.inputs[1]
+            x_sym = sym_shapes[x_step]
+            w_sym = sym_shapes[w_step]
+            y_sym = sym_shapes[i]
+            n_expr = x_sym[0].cpp_expr(sym_ids)
+            co = w_sym[0].factor
+            ci = w_sym[1].factor
+            spatial = len(x_sym) - 2
+            pad_lead = 3 - spatial
+            if node.op == "conv_nd":
+                d_sp = (1,) * pad_lead + tuple(d.factor for d in x_sym[2:])
+                o_sp = (1,) * pad_lead + tuple(d.factor for d in y_sym[2:])
+            else:
+                o_sp = (1,) * pad_lead + tuple(d.factor for d in x_sym[2:])
+                d_sp = (1,) * pad_lead + tuple(d.factor for d in y_sym[2:])
+            k_sp = (1,) * pad_lead + tuple(d.factor for d in w_sym[2:])
+            s_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["strides"])
+            p_sp = (0,) * pad_lead + tuple(int(p[0]) for p in node.attrs["padding"])
+            l_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["dilations"])
+            x_arena, x_off = step_arena_and_offset(x_step)
+            w_arena, w_off = step_arena_and_offset(w_step)
+            out_arena, out_off = step_arena_and_offset(i)
+            x_ptr = f"reinterpret_cast<const {ty}*>({x_arena} + ({x_off}))"
+            w_ptr = f"reinterpret_cast<const {ty}*>({w_arena} + ({w_off}))"
+            out_ptr = f"reinterpret_cast<{ty}*>({out_arena} + ({out_off}))"
+            fn_name = "gc_dyn_conv_nd" if node.op == "conv_nd" else "gc_dyn_conv_nd_transpose"
+            parts.append(
+                f"static void step_{i}(DynamicResidentContext* ctx, int* error) noexcept {{\n"
+                f"    {fn_name}<{ty}>({x_ptr}, {w_ptr}, {out_ptr}, {n_expr}, {ci}LL, {co}LL,\n"
+                f"        {d_sp[0]}LL, {d_sp[1]}LL, {d_sp[2]}LL, {k_sp[0]}LL, {k_sp[1]}LL, {k_sp[2]}LL,\n"
+                f"        {o_sp[0]}LL, {o_sp[1]}LL, {o_sp[2]}LL, {s_sp[0]}LL, {s_sp[1]}LL, {s_sp[2]}LL,\n"
+                f"        {p_sp[0]}LL, {p_sp[1]}LL, {p_sp[2]}LL, {l_sp[0]}LL, {l_sp[1]}LL, {l_sp[2]}LL,\n"
+                f"        error, {i});\n"
+                "}\n"
+            )
+            emitted_steps.append(i)
+            emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
             continue
 
         # 2. Vectorized outer-domain runtime_indexed_scatter_add / runtime_indexed_max
@@ -2862,6 +3061,21 @@ int {prefix}model_run(void* ptr) {{
     return "".join(parts), manifest
 
 
+_PTR_OPERAND_OPS = frozenset(
+    (
+        "cholesky",
+        "triangular_solve",
+        "solve",
+        "eigh_values",
+        "eigh_vectors",
+        "prng_uniform",
+        "prng_normal",
+        "conv_nd",
+        "conv_nd_transpose",
+    )
+)
+
+
 def pack_dynamic_weights_blob(
     plan: typing.Any,
     manifest: dict[str, typing.Any],
@@ -2879,6 +3093,12 @@ def pack_dynamic_weights_blob(
 
     weights = dict(weight_feeds or {})
     output_step_set = {idx for _, idx in plan.outputs}
+    ptr_materialized_inputs = {
+        ch
+        for st in plan.steps
+        if st.node.op in _PTR_OPERAND_OPS
+        for ch in st.inputs
+    }
     blob_parts: list[bytes] = []
     for step_idx, step in enumerate(plan.steps):
         node = step.node
@@ -2886,7 +3106,11 @@ def pack_dynamic_weights_blob(
         if (
             node.op == "constant"
             and node.spec.size
-            and (not is_unif or step_idx in output_step_set)
+            and (
+                not is_unif
+                or step_idx in output_step_set
+                or step_idx in ptr_materialized_inputs
+            )
         ):
             dt = node.spec.dtype
             vals = node.attrs["values"]

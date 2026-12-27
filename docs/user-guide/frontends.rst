@@ -77,7 +77,11 @@ so you can invoke ``torch.compile`` directly by name without extra imports:
    compiled_f64 = torch.compile(
        model.double(),
        backend="generative_compiler",
-       options={"default_float_dtype": "float64"},
+       options={
+           "default_float_dtype": "float64",
+           "execution": "native_cpu",      # "auto" | "native_cpu" | "native_cuda" | "interpreter"
+           "enable_autograd": True,        # native reverse-mode TensorIR VJP backward()
+       },
    )
 
 You can also construct the backend callable explicitly with
@@ -119,8 +123,10 @@ All static PyTorch parameters captured during tracing are externalized in
 
 Install with ``pip install "generative-compiler[jax]"`` to lower pure JAX /
 Flax / Haiku / Equinox functions via ``jax.make_jaxpr`` into symbolic TensorIR
-using :func:`~generative_compiler.jax_jaxpr.lower_jaxpr_to_tensor_ir` or
-export dynamic ``(N, E)`` edge-graph MLIPs with
+using :func:`~generative_compiler.jax_jaxpr.lower_jaxpr_to_tensor_ir`, compile
+them directly into standalone native CPU/CUDA callables via
+:func:`~generative_compiler.jax_jaxpr.compile_jax_function`, or export dynamic
+``(N, E)`` edge-graph MLIPs with
 :func:`~generative_compiler.jax_jaxpr.trace_jax_edge_mlip`:
 
 .. code-block:: python

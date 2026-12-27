@@ -135,6 +135,30 @@ def _logical_node_flops(node: Node) -> int:
         for child, labels in zip(node.inputs, node.attrs["labels"], strict=True):
             domains.update(zip(labels, child.spec.shape, strict=True))
         return int(len(node.inputs) * prod(domains.values()))
+    if node.op in ("fft", "ifft"):
+        from math import log2
+
+        axes = tuple(node.attrs["axes"])
+        m = max(1, prod(node.spec.shape[ax] for ax in axes))
+        return int(5 * node.spec.size * max(1, int(round(log2(m)))))
+    if node.op in ("cholesky", "eigh_values", "eigh_vectors"):
+        n = node.inputs[0].spec.shape[-1]
+        batch = max(1, node.inputs[0].spec.size // max(1, n * n))
+        fac = 1 if node.op == "cholesky" else 10
+        return int(fac * batch * n * n * n)
+    if node.op in ("triangular_solve", "solve"):
+        n = node.inputs[0].spec.shape[-1]
+        b_size = node.inputs[1].spec.size
+        return int(2 * b_size * n)
+    if node.op == "conv_nd":
+        k_size = prod(node.inputs[1].spec.shape[1:])
+        return int(2 * node.spec.size * k_size)
+    if node.op == "conv_nd_transpose":
+        w_shape = node.inputs[1].spec.shape
+        k_size = w_shape[0] * prod(w_shape[2:])
+        return int(2 * node.spec.size * k_size)
+    if node.op in ("prng_uniform", "prng_normal"):
+        return int(40 * node.spec.size)
     if node.op in ("runtime_cartesian_scatter_add", "runtime_indexed_scatter_add"):
         return node.inputs[0].spec.size
     if node.op == "runtime_indexed_max":
@@ -776,6 +800,15 @@ def _streaming_reduction_virtuals(
                 "runtime_indexed_scatter_add",
                 "runtime_indexed_max",
                 "runtime_cartesian_scatter_add",
+                "cholesky",
+                "triangular_solve",
+                "solve",
+                "eigh_values",
+                "eigh_vectors",
+                "prng_uniform",
+                "prng_normal",
+                "conv_nd",
+                "conv_nd_transpose",
             ):
                 continue
             if not any(index.domain in reduced_domains for index in child.spec.indices):
@@ -925,9 +958,30 @@ def plan_cuda(
                 scalar.coefficient(node.attrs["coefficient"])
             if "exponent" in node.attrs:
                 scalar.coefficient(node.attrs["exponent"])
+    _MATERIALIZED_OPERAND_OPS = frozenset(
+        (
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+            "prng_uniform",
+            "prng_normal",
+            "conv_nd",
+            "conv_nd_transpose",
+        )
+    )
     pinned = {i for _, i in outputs} | {
         i for i, (n, _) in enumerate(nodes) if n.op in ("input", "constant")
     }
+    # Force pointer-taking ops' operands to be materialized without pinning
+    # them for the entire plan lifetime (so arena reuse & in-place donation still work).
+    force_materialized = frozenset(
+        child
+        for _, (n, operands) in enumerate(nodes)
+        if n.op in _MATERIALIZED_OPERAND_OPS
+        for child in operands
+    )
     users = [set() for _ in nodes]
     for i, (_, operands) in enumerate(nodes):
         for child in operands:
@@ -978,6 +1032,7 @@ def plan_cuda(
             if (
                 not schedule.views
                 or step_index in pinned
+                or step_index in force_materialized
                 or step_index in direct_gemm_view_operands
             ):
                 return False
@@ -1086,12 +1141,17 @@ def plan_cuda(
                 and _complete_consumer_step(i, 16)
             )
             fuse = fuse_single or fuse_cheap_multi
-            is_virtual = i not in pinned and (
-                i in streaming_virtuals
-                or (
-                    depth <= 16
-                    and expr_cost <= 16
-                    and (_can_virtualize_view(i) or fuse)
+            is_virtual = (
+                i not in pinned
+                and i not in force_materialized
+                and node.op not in _MATERIALIZED_OPERAND_OPS
+                and (
+                    i in streaming_virtuals
+                    or (
+                        depth <= 16
+                        and expr_cost <= 16
+                        and (_can_virtualize_view(i) or fuse)
+                    )
                 )
             )
             virtual.append(is_virtual)

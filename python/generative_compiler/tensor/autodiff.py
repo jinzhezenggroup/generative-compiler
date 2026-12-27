@@ -854,9 +854,204 @@ def _jvp_stop_gradient(
     return _zeros(node.spec)
 
 
+def _jvp_fft(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
+    axes = tuple(node.attrs["axes"])
+    norm = str(node.attrs["norm"])
+    fn = np.fft.fftn if node.op == "fft" else np.fft.ifftn
+    return np.asarray(fn(tangents[0], axes=axes, norm=norm), dtype=node.spec.dtype)
+
+
+def _solve_tri_batch(
+    a_arr: np.ndarray,
+    b_arr: np.ndarray,
+    *,
+    lower: bool,
+    transpose_a: bool,
+    unit_diagonal: bool,
+) -> np.ndarray:
+    from scipy.linalg import solve_triangular
+
+    a64 = a_arr.astype(np.float64, copy=False)
+    b64 = b_arr.astype(np.float64, copy=False)
+    n = a64.shape[-1]
+    is_vec = b64.ndim == a64.ndim - 1
+    b2 = b64[..., None] if is_vec else b64
+    a_flat = a64.reshape(-1, n, n)
+    b_flat = b2.reshape(-1, n, b2.shape[-1])
+    out = np.empty_like(b_flat)
+    trans = "T" if transpose_a else "N"
+    for idx in range(a_flat.shape[0]):
+        out[idx] = solve_triangular(
+            a_flat[idx],
+            b_flat[idx],
+            lower=lower,
+            trans=trans,
+            unit_diagonal=unit_diagonal,
+            check_finite=True,
+        )
+    return out.reshape((*a64.shape[:-2], n) if is_vec else b64.shape)
+
+
+def _phi_lower(mat: np.ndarray) -> np.ndarray:
+    lower = np.tril(mat, -1)
+    diag = np.diagonal(mat, axis1=-2, axis2=-1)
+    out = lower.copy()
+    idx = np.arange(mat.shape[-1])
+    out[..., idx, idx] = 0.5 * diag
+    return out
+
+
+def _jvp_cholesky(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
+    a_arr = values[0].astype(np.float64, copy=False)
+    l_mat = np.linalg.cholesky(0.5 * (a_arr + np.swapaxes(a_arr, -1, -2)))
+    da = tangents[0].astype(np.float64, copy=False)
+    da_sym = 0.5 * (da + np.swapaxes(da, -1, -2))
+    t1 = _solve_tri_batch(
+        l_mat, da_sym, lower=True, transpose_a=False, unit_diagonal=False
+    )
+    s_t = _solve_tri_batch(
+        l_mat,
+        np.swapaxes(t1, -1, -2),
+        lower=True,
+        transpose_a=False,
+        unit_diagonal=False,
+    )
+    s = np.swapaxes(s_t, -1, -2)
+    dl = l_mat @ _phi_lower(s)
+    return np.asarray(dl, dtype=node.spec.dtype)
+
+
+def _jvp_triangular_solve(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    a_arr = values[0].astype(np.float64, copy=False)
+    b_arr = values[1].astype(np.float64, copy=False)
+    da = tangents[0].astype(np.float64, copy=False)
+    db = tangents[1].astype(np.float64, copy=False)
+    lower = bool(node.attrs["lower"])
+    trans_a = bool(node.attrs["transpose_a"])
+    unit_diag = bool(node.attrs["unit_diagonal"])
+    x_arr = _solve_tri_batch(
+        a_arr, b_arr, lower=lower, transpose_a=trans_a, unit_diagonal=unit_diag
+    )
+    k_off = -1 if (lower and unit_diag) else (1 if ((not lower) and unit_diag) else 0)
+    dt = np.tril(da, k_off) if lower else np.triu(da, k_off)
+    dt_op = np.swapaxes(dt, -1, -2) if trans_a else dt
+    is_vec = x_arr.ndim == a_arr.ndim - 1
+    prod_term = (dt_op @ x_arr[..., None])[..., 0] if is_vec else (dt_op @ x_arr)
+    dx = _solve_tri_batch(
+        a_arr, db - prod_term, lower=lower, transpose_a=trans_a, unit_diagonal=unit_diag
+    )
+    return np.asarray(dx, dtype=node.spec.dtype)
+
+
+def _jvp_solve(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
+    a_arr = values[0].astype(np.float64, copy=False)
+    b_arr = values[1].astype(np.float64, copy=False)
+    da = tangents[0].astype(np.float64, copy=False)
+    db = tangents[1].astype(np.float64, copy=False)
+    is_vec = b_arr.ndim == a_arr.ndim - 1
+    x_arr = (
+        np.linalg.solve(a_arr, b_arr[..., None])[..., 0]
+        if is_vec
+        else np.linalg.solve(a_arr, b_arr)
+    )
+    rhs = db - ((da @ x_arr[..., None])[..., 0] if is_vec else (da @ x_arr))
+    dx = (
+        np.linalg.solve(a_arr, rhs[..., None])[..., 0]
+        if is_vec
+        else np.linalg.solve(a_arr, rhs)
+    )
+    return np.asarray(dx, dtype=node.spec.dtype)
+
+
+def _canonical_eigh(a_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    mat = a_arr.astype(np.float64, copy=False)
+    sym = 0.5 * (mat + np.swapaxes(mat, -1, -2))
+    w, v = np.linalg.eigh(sym)
+    n = v.shape[-1]
+    v_flat = v.reshape(-1, n, n).copy()
+    for idx in range(v_flat.shape[0]):
+        for col in range(n):
+            max_row = int(np.argmax(np.abs(v_flat[idx, :, col])))
+            if v_flat[idx, max_row, col] < 0.0:
+                v_flat[idx, :, col] *= -1.0
+    return w, v_flat.reshape(v.shape)
+
+
+def _jvp_eigh_values(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    _, v = _canonical_eigh(values[0])
+    da = tangents[0].astype(np.float64, copy=False)
+    da_sym = 0.5 * (da + np.swapaxes(da, -1, -2))
+    dw = np.einsum("...pi,...pq,...qi->...i", v, da_sym, v)
+    return np.asarray(dw, dtype=node.spec.dtype)
+
+
+def _jvp_eigh_vectors(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    w, v = _canonical_eigh(values[0])
+    da = tangents[0].astype(np.float64, copy=False)
+    da_sym = 0.5 * (da + np.swapaxes(da, -1, -2))
+    diff = w[..., None, :] - w[..., :, None]
+    n = w.shape[-1]
+    eye = np.eye(n, dtype=np.float64)
+    zero_mask = (eye != 0.0) | (diff == 0.0)
+    f_mat = np.where(zero_mask, 0.0, 1.0 / np.where(zero_mask, 1.0, diff))
+    vt_da_v = np.swapaxes(v, -1, -2) @ da_sym @ v
+    dv = v @ (f_mat * vt_da_v)
+    return np.asarray(dv, dtype=node.spec.dtype)
+
+
+def _jvp_prng(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
+    return _zeros(node.spec)
+
+
+def _jvp_conv_nd(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
+    from .conv_codegen import conv_nd_numpy
+
+    kw = {
+        "strides": tuple(node.attrs["strides"]),
+        "padding": tuple(node.attrs["padding"]),
+        "dilations": tuple(node.attrs["dilations"]),
+    }
+    t0 = conv_nd_numpy(tangents[0], values[1], **kw)
+    t1 = conv_nd_numpy(values[0], tangents[1], **kw)
+    return np.asarray(t0 + t1, dtype=node.spec.dtype)
+
+
+def _jvp_conv_nd_transpose(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    from .conv_codegen import conv_nd_transpose_numpy
+
+    kw = {
+        "output_spatial": tuple(node.attrs["output_spatial"]),
+        "strides": tuple(node.attrs["strides"]),
+        "padding": tuple(node.attrs["padding"]),
+        "dilations": tuple(node.attrs["dilations"]),
+    }
+    t0 = conv_nd_transpose_numpy(tangents[0], values[1], **kw)
+    t1 = conv_nd_transpose_numpy(values[0], tangents[1], **kw)
+    return np.asarray(t0 + t1, dtype=node.spec.dtype)
+
+
 _JVP_RULES = {
     "cast": _jvp_cast,
     "stop_gradient": _jvp_stop_gradient,
+    "fft": _jvp_fft,
+    "ifft": _jvp_fft,
+    "cholesky": _jvp_cholesky,
+    "triangular_solve": _jvp_triangular_solve,
+    "solve": _jvp_solve,
+    "eigh_values": _jvp_eigh_values,
+    "eigh_vectors": _jvp_eigh_vectors,
+    "prng_uniform": _jvp_prng,
+    "prng_normal": _jvp_prng,
+    "conv_nd": _jvp_conv_nd,
+    "conv_nd_transpose": _jvp_conv_nd_transpose,
     "add": _jvp_add,
     "multiply": _jvp_multiply,
     "divide": _jvp_divide,
@@ -1244,9 +1439,250 @@ def _vjp_stop_gradient(
     return [_zeros(node.inputs[0].spec)]
 
 
+_FFT_DUAL_NORM = {"backward": "forward", "ortho": "ortho", "forward": "backward"}
+
+
+def _vjp_fft(node: Node, values: typing.Any, bar: typing.Any) -> list[np.ndarray]:
+    axes = tuple(node.attrs["axes"])
+    dual_norm = _FFT_DUAL_NORM[str(node.attrs["norm"])]
+    adj_fn = np.fft.ifftn if node.op == "fft" else np.fft.fftn
+    grad = adj_fn(bar, axes=axes, norm=dual_norm)
+    src_spec = node.inputs[0].spec
+    if not src_spec.is_complex:
+        grad = np.real(grad)
+    return [np.asarray(grad, dtype=src_spec.dtype)]
+
+
+def _vjp_cholesky(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    a_arr = values[0].astype(np.float64, copy=False)
+    l_mat = np.linalg.cholesky(0.5 * (a_arr + np.swapaxes(a_arr, -1, -2)))
+    bar_l = bar.astype(np.float64, copy=False)
+    p = _phi_lower(np.swapaxes(l_mat, -1, -2) @ bar_l)
+    t1 = _solve_tri_batch(l_mat, p, lower=True, transpose_a=True, unit_diagonal=False)
+    g_t = _solve_tri_batch(
+        l_mat,
+        np.swapaxes(t1, -1, -2),
+        lower=True,
+        transpose_a=True,
+        unit_diagonal=False,
+    )
+    g = np.swapaxes(g_t, -1, -2)
+    bar_a = 0.5 * (g + np.swapaxes(g, -1, -2))
+    return [np.asarray(bar_a, dtype=node.inputs[0].spec.dtype)]
+
+
+def _vjp_triangular_solve(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    a_arr = values[0].astype(np.float64, copy=False)
+    b_arr = values[1].astype(np.float64, copy=False)
+    bar_x = bar.astype(np.float64, copy=False)
+    lower = bool(node.attrs["lower"])
+    trans_a = bool(node.attrs["transpose_a"])
+    unit_diag = bool(node.attrs["unit_diagonal"])
+    x_arr = _solve_tri_batch(
+        a_arr, b_arr, lower=lower, transpose_a=trans_a, unit_diagonal=unit_diag
+    )
+    bar_b = _solve_tri_batch(
+        a_arr, bar_x, lower=lower, transpose_a=(not trans_a), unit_diagonal=unit_diag
+    )
+    is_vec = x_arr.ndim == a_arr.ndim - 1
+    bb2 = bar_b[..., None] if is_vec else bar_b
+    xx2 = x_arr[..., None] if is_vec else x_arr
+    raw_a = (
+        -(xx2 @ np.swapaxes(bb2, -1, -2))
+        if trans_a
+        else -(bb2 @ np.swapaxes(xx2, -1, -2))
+    )
+    k_off = -1 if (lower and unit_diag) else (1 if ((not lower) and unit_diag) else 0)
+    bar_a = np.tril(raw_a, k_off) if lower else np.triu(raw_a, k_off)
+    return [
+        np.asarray(bar_a, dtype=node.inputs[0].spec.dtype),
+        np.asarray(bar_b, dtype=node.inputs[1].spec.dtype),
+    ]
+
+
+def _vjp_solve(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    a_arr = values[0].astype(np.float64, copy=False)
+    b_arr = values[1].astype(np.float64, copy=False)
+    bar_x = bar.astype(np.float64, copy=False)
+    at = np.swapaxes(a_arr, -1, -2)
+    is_vec = b_arr.ndim == a_arr.ndim - 1
+    x_arr = (
+        np.linalg.solve(a_arr, b_arr[..., None])[..., 0]
+        if is_vec
+        else np.linalg.solve(a_arr, b_arr)
+    )
+    bar_b = (
+        np.linalg.solve(at, bar_x[..., None])[..., 0]
+        if is_vec
+        else np.linalg.solve(at, bar_x)
+    )
+    bb2 = bar_b[..., None] if is_vec else bar_b
+    xx2 = x_arr[..., None] if is_vec else x_arr
+    bar_a = -(bb2 @ np.swapaxes(xx2, -1, -2))
+    return [
+        np.asarray(bar_a, dtype=node.inputs[0].spec.dtype),
+        np.asarray(bar_b, dtype=node.inputs[1].spec.dtype),
+    ]
+
+
+def _vjp_eigh_values(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    _, v = _canonical_eigh(values[0])
+    bar_w = bar.astype(np.float64, copy=False)
+    bar_a = np.einsum("...i,...pi,...qi->...pq", bar_w, v, v)
+    return [np.asarray(bar_a, dtype=node.inputs[0].spec.dtype)]
+
+
+def _vjp_eigh_vectors(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    w, v = _canonical_eigh(values[0])
+    bar_v = bar.astype(np.float64, copy=False)
+    diff = w[..., None, :] - w[..., :, None]
+    n = w.shape[-1]
+    eye = np.eye(n, dtype=np.float64)
+    zero_mask = (eye != 0.0) | (diff == 0.0)
+    f_mat = np.where(zero_mask, 0.0, 1.0 / np.where(zero_mask, 1.0, diff))
+    m_mat = f_mat * (np.swapaxes(v, -1, -2) @ bar_v)
+    g = v @ m_mat @ np.swapaxes(v, -1, -2)
+    bar_a = 0.5 * (g + np.swapaxes(g, -1, -2))
+    return [np.asarray(bar_a, dtype=node.inputs[0].spec.dtype)]
+
+
+def _vjp_prng(node: Node, values: typing.Any, bar: typing.Any) -> list[typing.Any]:
+    return [None]
+
+
+def _conv_nd_grad_weight_numpy(
+    x: np.ndarray,
+    bar_y: np.ndarray,
+    k_spatial: tuple[int, ...],
+    strides: tuple[int, ...],
+    padding: tuple[tuple[int, int], ...],
+    dilations: tuple[int, ...],
+) -> np.ndarray:
+    from .conv_codegen import conv_nd_numpy
+
+    rank = x.ndim
+    perm = (1, 0, *range(2, rank))
+    x_t = np.transpose(x, perm)
+    by_t = np.transpose(bar_y, perm)
+    sl_list: list[slice] = [slice(None), slice(None)]
+    adj_pad: list[tuple[int, int]] = []
+    for d_sz, k_sz, o_sz, s, (pl, _ph), dil in zip(
+        x.shape[2:], k_spatial, bar_y.shape[2:], strides, padding, dilations, strict=True
+    ):
+        i_max = (o_sz - 1) * s - pl + (k_sz - 1) * dil
+        if i_max < 0:
+            return np.zeros((bar_y.shape[1], x.shape[1], *k_spatial), dtype=x.dtype)
+        if i_max < d_sz - 1:
+            sl_list.append(slice(0, i_max + 1))
+            ph_eff = 0
+        else:
+            sl_list.append(slice(None))
+            ph_eff = i_max - (d_sz - 1)
+        adj_pad.append((pl, ph_eff))
+    x_eff = x_t[tuple(sl_list)]
+    gw_t = conv_nd_numpy(
+        x_eff,
+        by_t,
+        strides=dilations,
+        padding=tuple(adj_pad),
+        dilations=strides,
+    )
+    return np.transpose(gw_t, perm)
+
+
+def _vjp_conv_nd(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    from .conv_codegen import conv_nd_transpose_numpy
+
+    x, w = values[0], values[1]
+    strides = tuple(node.attrs["strides"])
+    padding = tuple(node.attrs["padding"])
+    dilations = tuple(node.attrs["dilations"])
+    bar_x = conv_nd_transpose_numpy(
+        bar,
+        w,
+        output_spatial=x.shape[2:],
+        strides=strides,
+        padding=padding,
+        dilations=dilations,
+    )
+    bar_w = _conv_nd_grad_weight_numpy(x, bar, w.shape[2:], strides, padding, dilations)
+    return [
+        np.asarray(bar_x, dtype=node.inputs[0].spec.dtype),
+        np.asarray(bar_w, dtype=node.inputs[1].spec.dtype),
+    ]
+
+
+def _vjp_conv_nd_transpose(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    from .conv_codegen import conv_nd_numpy
+
+    y, w = values[0], values[1]
+    strides = tuple(node.attrs["strides"])
+    padding = tuple(node.attrs["padding"])
+    dilations = tuple(node.attrs["dilations"])
+    # Align bar spatial extent / right padding so conv_nd produces exact y.shape[2:].
+    sl_list: list[slice] = [slice(None), slice(None)]
+    adj_pad: list[tuple[int, int]] = []
+    zero_y = False
+    for d_sz, k_sz, o_sz, s, (pl, _ph), dil in zip(
+        bar.shape[2:], w.shape[2:], y.shape[2:], strides, padding, dilations, strict=True
+    ):
+        eff_k = (k_sz - 1) * dil + 1
+        need_end = (o_sz - 1) * s - pl + eff_k
+        if need_end <= 0:
+            zero_y = True
+            break
+        if need_end < d_sz:
+            sl_list.append(slice(0, need_end))
+            adj_pad.append((pl, 0))
+        else:
+            sl_list.append(slice(None))
+            adj_pad.append((pl, need_end - d_sz))
+    bar_y = (
+        np.zeros_like(y)
+        if zero_y
+        else conv_nd_numpy(
+            bar[tuple(sl_list)],
+            w,
+            strides=strides,
+            padding=tuple(adj_pad),
+            dilations=dilations,
+        )
+    )
+    bar_w = _conv_nd_grad_weight_numpy(bar, y, w.shape[2:], strides, padding, dilations)
+    return [
+        np.asarray(bar_y, dtype=node.inputs[0].spec.dtype),
+        np.asarray(bar_w, dtype=node.inputs[1].spec.dtype),
+    ]
+
+
 _VJP_RULES = {
     "cast": _vjp_cast,
     "stop_gradient": _vjp_stop_gradient,
+    "fft": _vjp_fft,
+    "ifft": _vjp_fft,
+    "cholesky": _vjp_cholesky,
+    "triangular_solve": _vjp_triangular_solve,
+    "solve": _vjp_solve,
+    "eigh_values": _vjp_eigh_values,
+    "eigh_vectors": _vjp_eigh_vectors,
+    "prng_uniform": _vjp_prng,
+    "prng_normal": _vjp_prng,
+    "conv_nd": _vjp_conv_nd,
+    "conv_nd_transpose": _vjp_conv_nd_transpose,
     "add": _vjp_add,
     "multiply": _vjp_multiply,
     "divide": _vjp_divide,
