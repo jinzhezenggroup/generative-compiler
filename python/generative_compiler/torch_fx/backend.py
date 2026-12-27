@@ -158,21 +158,57 @@ class CoreAtenFxLowerer:
                     return base if float(fill_val) == 0.0 else (base + float(fill_val))
         return tr.full(shape, fill_val, dtype=dtype)
 
+    def _cast_sym(self, x: typing.Any, target_dt: str) -> SymbolicArray:
+        """Cast a SymbolicArray or constant integer tensor to ``target_dt``."""
+        tr = self.tr
+        if id(x) in self._const_int_vals:
+            arr = self._const_int_vals[id(x)]
+            if target_dt in ("float32", "float64"):
+                np_dt = np.float64 if target_dt == "float64" else np.float32
+                return tr.asarray(arr.astype(np_dt), dtype=target_dt)
+            if target_dt == "bool":
+                return tr.asarray(arr.astype(bool), dtype="bool")
+            return tr.asarray(arr.astype(np.int64), dtype="int64")
+        if _is_sym(x):
+            x_dt = str(x.dtype)
+            if x_dt == target_dt:
+                return x
+            if x_dt == "bool" and target_dt in ("float32", "float64"):
+                return tr.where(
+                    x,
+                    tr.asarray(1.0, dtype=target_dt),
+                    tr.asarray(0.0, dtype=target_dt),
+                )
+            return tr.astype(x, target_dt)
+        return _ensure_sym(tr, x, dtype=target_dt)
+
     def _promote_bin(
         self, a: typing.Any, b: typing.Any
     ) -> tuple[SymbolicArray, SymbolicArray]:
         if _is_sym(a) and _is_sym(b):
-            if a.dtype == b.dtype:
+            a_dt, b_dt = str(a.dtype), str(b.dtype)
+            if a_dt == b_dt:
                 return a, b
-            if "float64" in (a.dtype, b.dtype):
-                return self.tr.astype(a, "float64"), self.tr.astype(b, "float64")
-            if "float32" in (a.dtype, b.dtype):
-                return self.tr.astype(a, "float32"), self.tr.astype(b, "float32")
+            if "float64" in (a_dt, b_dt):
+                return self._cast_sym(a, "float64"), self._cast_sym(b, "float64")
+            if "float32" in (a_dt, b_dt):
+                return self._cast_sym(a, "float32"), self._cast_sym(b, "float32")
             return a, b
         if _is_sym(a):
-            return a, _ensure_sym(self.tr, b, dtype=a.dtype)
+            a_dt = str(a.dtype)
+            if a_dt in ("int64", "int32", "bool") and isinstance(b, (float, np.floating)):
+                dt = self.default_float_dtype
+                return self._cast_sym(a, dt), _ensure_sym(self.tr, b, dtype=dt)
+            return a, _ensure_sym(self.tr, b, dtype=a_dt)
         if _is_sym(b):
-            return _ensure_sym(self.tr, a, dtype=b.dtype), b
+            b_dt = str(b.dtype)
+            if b_dt in ("int64", "int32", "bool") and isinstance(a, (float, np.floating)):
+                dt = self.default_float_dtype
+                return _ensure_sym(self.tr, a, dtype=dt), self._cast_sym(b, dt)
+            return _ensure_sym(self.tr, a, dtype=b_dt), b
+        if isinstance(a, (float, np.floating)) or isinstance(b, (float, np.floating)):
+            dt = self.default_float_dtype
+            return _ensure_sym(self.tr, a, dtype=dt), _ensure_sym(self.tr, b, dtype=dt)
         return _ensure_sym(self.tr, a), _ensure_sym(self.tr, b)
 
     def _unwrap_1d_idx(self, idx_obj: typing.Any) -> typing.Any:
@@ -238,9 +274,7 @@ class CoreAtenFxLowerer:
             if dt is None:
                 return x
             target_dt = _torch_dtype_to_str(dt, self.default_float_dtype)
-            if _is_sym(x):
-                return x if x.dtype == target_dt else tr.astype(x, target_dt)
-            return _ensure_sym(tr, x, dtype=target_dt)
+            return self._cast_sym(x, target_dt)
 
         if name in ("aten.copy.default", "aten.copy_.default"):
             dst = _ensure_sym(tr, args[0])
@@ -286,9 +320,14 @@ class CoreAtenFxLowerer:
                 return bool(args[0])
             return float(args[0])
 
-        if name == "aten.arange.start_step":
-            start, end = int(args[0]), int(args[1])
-            step = int(args[2]) if len(args) > 2 else 1
+        if name in ("aten.arange.default", "aten.arange.start", "aten.arange.start_step"):
+            if name == "aten.arange.default":
+                start, end, step = 0, int(args[0]), 1
+            elif name == "aten.arange.start":
+                start, end, step = int(args[0]), int(args[1]), 1
+            else:
+                start, end = int(args[0]), int(args[1])
+                step = int(args[2]) if len(args) > 2 else 1
             dt = _torch_dtype_to_str(kwargs.get("dtype"), "int64")
             arr = np.arange(start, end, step)
             sym = tr.asarray(arr, dtype=dt)
@@ -297,27 +336,43 @@ class CoreAtenFxLowerer:
             return sym
 
         # --- Arithmetic & unary math ---
-        if name in ("aten.add.Tensor", "aten.add_.Tensor"):
+        if name in ("aten.add.Tensor", "aten.add_.Tensor", "aten.add.Scalar", "aten.add_.Scalar"):
             if isinstance(args[0], tuple) and args[0][0] == "_dummy_tail":
                 return args[0]
             alpha = kwargs.get("alpha", 1)
+            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
+                args[1], (int, float, np.integer, np.floating)
+            ):
+                return args[0] + args[1] * alpha
             a, b = self._promote_bin(args[0], args[1])
             if alpha != 1:
                 b = b * alpha
             return a + b
 
-        if name in ("aten.sub.Tensor", "aten.sub_.Tensor"):
+        if name in ("aten.sub.Tensor", "aten.sub_.Tensor", "aten.sub.Scalar", "aten.sub_.Scalar"):
             alpha = kwargs.get("alpha", 1)
+            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
+                args[1], (int, float, np.integer, np.floating)
+            ):
+                return args[0] - args[1] * alpha
             a, b = self._promote_bin(args[0], args[1])
             if alpha != 1:
                 b = b * alpha
             return a - b
 
-        if name in ("aten.mul.Tensor", "aten.mul_.Tensor"):
+        if name in ("aten.mul.Tensor", "aten.mul_.Tensor", "aten.mul.Scalar", "aten.mul_.Scalar"):
+            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
+                args[1], (int, float, np.integer, np.floating)
+            ):
+                return args[0] * args[1]
             a, b = self._promote_bin(args[0], args[1])
             return a * b
 
-        if name in ("aten.div.Tensor", "aten.div_.Tensor"):
+        if name in ("aten.div.Tensor", "aten.div_.Tensor", "aten.div.Scalar", "aten.div_.Scalar"):
+            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
+                args[1], (int, float, np.integer, np.floating)
+            ):
+                return args[0] / args[1]
             a, b = self._promote_bin(args[0], args[1])
             return a / b
 
@@ -339,6 +394,72 @@ class CoreAtenFxLowerer:
             if exp == -1.0:
                 return 1.0 / x
             return x**exp
+
+        if name == "aten.pow.Tensor_Tensor":
+            # Fast path when exponent is a Python scalar or 0-D constant.
+            if isinstance(args[1], (int, float, np.integer, np.floating)):
+                x = _ensure_sym(tr, args[0])
+                exp = float(args[1])
+                if exp == 2.0:
+                    return x * x
+                if exp == 3.0:
+                    return x * x * x
+                if exp == 0.5:
+                    return tr.sqrt(x)
+                if exp == -1.0:
+                    return 1.0 / x
+                return x**exp
+            a, b = self._promote_bin(args[0], args[1])
+            return a**b
+
+        if name == "aten.maximum.default":
+            a, b = self._promote_bin(args[0], args[1])
+            return tr.maximum(a, b)
+
+        if name == "aten.minimum.default":
+            a, b = self._promote_bin(args[0], args[1])
+            return tr.minimum(a, b)
+
+        if name == "aten.relu.default":
+            x = _ensure_sym(tr, args[0])
+            return tr.maximum(x, 0.0)
+
+        if name == "aten.silu.default":
+            x = _ensure_sym(tr, args[0])
+            return x * (0.5 * (1.0 + tr.tanh(0.5 * x)))
+
+        if name == "aten.softplus.default":
+            x = _ensure_sym(tr, args[0])
+            beta = float(args[1]) if len(args) > 1 else 1.0
+            bx = x * beta if beta != 1.0 else x
+            # Numerically stable softplus: max(bx, 0) + log1p(exp(-|bx|))
+            sp = tr.maximum(bx, 0.0) + tr.log(1.0 + tr.exp(-tr.abs(bx)))
+            return sp / beta if beta != 1.0 else sp
+
+        if name == "aten.expm1.default":
+            return tr.exp(_ensure_sym(tr, args[0])) - 1.0
+
+        if name == "aten.erf.default":
+            return tr.erf(_ensure_sym(tr, args[0]))
+
+        if name == "aten.erfc.default":
+            return 1.0 - tr.erf(_ensure_sym(tr, args[0]))
+
+        if name == "aten.sinh.default":
+            x = _ensure_sym(tr, args[0])
+            return 0.5 * (tr.exp(x) - tr.exp(-x))
+
+        if name == "aten.cosh.default":
+            x = _ensure_sym(tr, args[0])
+            return 0.5 * (tr.exp(x) + tr.exp(-x))
+
+        if name == "aten.tan.default":
+            x = _ensure_sym(tr, args[0])
+            return tr.sin(x) / tr.cos(x)
+
+        if name == "aten.atan2.default":
+            a, b = self._promote_bin(args[0], args[1])
+            return tr.atan2(a, b)
 
         if name == "aten.sqrt.default":
             return tr.sqrt(_ensure_sym(tr, args[0]))
@@ -436,11 +557,39 @@ class CoreAtenFxLowerer:
                 return tr.reshape(fn_map[name](flat, args[1]), orig_shape)
             return fn_map[name](a0, args[1])
 
-        if name == "aten.eq.Tensor":
-            return tr.equal(args[0], args[1])
+        if name in (
+            "aten.eq.Tensor",
+            "aten.ne.Tensor",
+            "aten.lt.Tensor",
+            "aten.le.Tensor",
+            "aten.gt.Tensor",
+            "aten.ge.Tensor",
+        ):
+            cmp_map = {
+                "aten.eq.Tensor": tr.equal,
+                "aten.ne.Tensor": tr.not_equal,
+                "aten.lt.Tensor": tr.less,
+                "aten.le.Tensor": tr.less_equal,
+                "aten.gt.Tensor": tr.greater,
+                "aten.ge.Tensor": tr.greater_equal,
+            }
+            a, b = self._promote_bin(args[0], args[1])
+            return cmp_map[name](a, b)
 
-        if name == "aten.bitwise_not.default":
+        if name in ("aten.bitwise_not.default", "aten.logical_not.default"):
             return tr.logical_not(_ensure_sym(tr, args[0]))
+
+        if name in ("aten.bitwise_and.Tensor", "aten.logical_and.default"):
+            return tr.logical_and(
+                _ensure_sym(tr, args[0], dtype="bool"),
+                _ensure_sym(tr, args[1], dtype="bool"),
+            )
+
+        if name in ("aten.bitwise_or.Tensor", "aten.logical_or.default"):
+            return tr.logical_or(
+                _ensure_sym(tr, args[0], dtype="bool"),
+                _ensure_sym(tr, args[1], dtype="bool"),
+            )
 
         if name == "aten.where.self":
             cond = _ensure_sym(tr, args[0], dtype="bool")
@@ -484,7 +633,7 @@ class CoreAtenFxLowerer:
             return prod + b_sym
 
         # --- Shape / layout ops ---
-        if name == "aten.view.default":
+        if name in ("aten.view.default", "aten.reshape.default"):
             if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
                 return args[0]
             if id(args[0]) in self._const_int_vals:
@@ -520,10 +669,17 @@ class CoreAtenFxLowerer:
             ax = _normalize_axis(int(args[1]), x.ndim + 1)
             return tr.expand_dims(x, axis=ax)
 
-        if name == "aten.squeeze.dims":
+        if name in ("aten.squeeze.dims", "aten.squeeze.dim", "aten.squeeze.default"):
+            if name == "aten.squeeze.dim":
+                raw_dims = (int(args[1]),)
+            elif name == "aten.squeeze.default":
+                sh0 = tuple(args[0].shape)
+                raw_dims = tuple(i for i, s in enumerate(sh0) if s == 1)
+            else:
+                raw_dims = tuple(int(d) for d in args[1])
             if hasattr(args[0], "dtype") and str(args[0].dtype) == "int64":
                 sh = list(args[0].shape)
-                dims = tuple(_normalize_axis(int(d), len(sh)) for d in args[1])
+                dims = tuple(_normalize_axis(d, len(sh)) for d in raw_dims)
                 new_sh = tuple(
                     s for i, s in enumerate(sh) if not (i in dims and s == 1)
                 )
@@ -534,18 +690,30 @@ class CoreAtenFxLowerer:
                     return sym
                 return tr.reshape(args[0], new_sh)
             x = _ensure_sym(tr, args[0])
-            dims = tuple(_normalize_axis(int(d), x.ndim) for d in args[1])
+            dims = tuple(_normalize_axis(d, x.ndim) for d in raw_dims)
             new_shape = tuple(
                 s for i, s in enumerate(x.shape) if not (i in dims and s == 1)
             )
             return tr.reshape(x, new_shape)
+
+        if name == "aten.t.default":
+            x = _ensure_sym(tr, args[0])
+            return x if x.ndim < 2 else tr.permute_dims(x, (1, 0))
+
+        if name == "aten.transpose.int":
+            x = _ensure_sym(tr, args[0])
+            d0 = _normalize_axis(int(args[1]), x.ndim)
+            d1 = _normalize_axis(int(args[2]), x.ndim)
+            axes = list(range(x.ndim))
+            axes[d0], axes[d1] = axes[d1], axes[d0]
+            return tr.permute_dims(x, tuple(axes))
 
         if name == "aten.permute.default":
             x = _ensure_sym(tr, args[0])
             axes = tuple(_normalize_axis(int(d), x.ndim) for d in args[1])
             return tr.permute_dims(x, axes)
 
-        if name == "aten.expand.default":
+        if name in ("aten.expand.default", "aten.expand_copy.default"):
             if not _is_sym(args[0]) and hasattr(args[0], "shape"):
                 tgt = [int(d) for d in args[1]]
                 pad = len(tgt) - len(args[0].shape)
@@ -578,6 +746,18 @@ class CoreAtenFxLowerer:
                 if r > 1:
                     cur = tr.concat([cur] * r, axis=ax)
             return cur
+
+        if name == "aten.stack.default":
+            raw_list = list(args[0])
+            ax_raw = int(args[1]) if len(args) > 1 else 0
+            if (
+                all(hasattr(t, "dtype") and str(t.dtype) == "int64" for t in raw_list)
+                and ax_raw == 0
+            ):
+                return ("_int_stack", [tr.reshape(t, (-1,)) for t in raw_list])
+            tensors = [_ensure_sym(tr, t) for t in raw_list]
+            ax = _normalize_axis(ax_raw, tensors[0].ndim + 1)
+            return tr.concat([tr.expand_dims(t, axis=ax) for t in tensors], axis=ax)
 
         if name == "aten.cat.default":
             raw_list = list(args[0])
@@ -640,6 +820,18 @@ class CoreAtenFxLowerer:
             sl = [slice(None)] * x.ndim
             sl[ax] = slice(start, end, step)
             return x[tuple(sl)]
+
+        if name == "aten.split.Tensor":
+            x = _ensure_sym(tr, args[0])
+            sz = int(args[1])
+            ax = _normalize_axis(int(args[2]) if len(args) > 2 else 0, x.ndim)
+            total = x.shape[ax]
+            parts = []
+            for off in range(0, total, sz):
+                sl = [slice(None)] * x.ndim
+                sl[ax] = slice(off, min(off + sz, total))
+                parts.append(x[tuple(sl)])
+            return tuple(parts)
 
         if name == "aten.split_with_sizes.default":
             x = _ensure_sym(tr, args[0])
@@ -725,7 +917,7 @@ class CoreAtenFxLowerer:
             non_none = [(ax, ind) for ax, ind in enumerate(idx_list) if ind is not None]
             if len(non_none) == 1:
                 ax, ind = non_none[0]
-                return tr.take(x, _ensure_sym(tr, ind, dtype="int64"), axis=ax)
+                return tr.take(x, self._unwrap_1d_idx(ind), axis=ax)
             if len(non_none) >= 2 and all(
                 id(ind) in self._const_int_vals for _, ind in non_none
             ):
@@ -778,6 +970,16 @@ class CoreAtenFxLowerer:
             raise NotImplementedError(
                 f"aten.gather shape={x.shape}, dim={dim}, idx={idx.shape}"
             )
+
+        if name in ("aten.index_add.default", "aten.index_add_.default"):
+            dst = _ensure_sym(tr, args[0])
+            dim = _normalize_axis(int(args[1]), dst.ndim)
+            idx_1d = self._unwrap_1d_idx(args[2])
+            src = _ensure_sym(tr, args[3], dtype=dst.dtype)
+            alpha = kwargs.get("alpha", 1)
+            if alpha != 1:
+                src = src * alpha
+            return tr.scatter_add(dst, idx_1d, src, axis=dim)
 
         if name == "aten.scatter_add.default":
             dst = _ensure_sym(tr, args[0])
@@ -889,14 +1091,16 @@ def lower_fx_to_tensor_ir(
     | None = None,
 ) -> tuple[Program, ArrayApiTracer]:
     """Capture a pure PyTorch function via ``make_fx(functionalize(fn))`` into TensorIR."""
-    _require_torch()
+    torch = _require_torch()
     from torch._decomp import core_aten_decompositions
     from torch.func import functionalize
     from torch.fx.experimental.proxy_tensor import make_fx
 
+    decomps = dict(core_aten_decompositions())
+    decomps.pop(torch.ops.aten.stack.default, None)
     gm = make_fx(
         functionalize(fn),
-        decomposition_table=core_aten_decompositions(),
+        decomposition_table=decomps,
     )(*example_inputs)
     tr = ArrayApiTracer()
     sym_inputs: list[SymbolicArray] = []
