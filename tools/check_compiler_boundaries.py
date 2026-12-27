@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Verify compiler package dependency directions and repository invariants.
+
+Enforces three structural contracts adapted from GenerativeQC's compiler
+boundary audits:
+
+1. ``generative_compiler.common`` must stay strictly layer-0 (no imports from
+   ``tensor``, ``array_api``, ``torch_fx``, ``mlip``, ``torch``, ``pyscf``, or
+   ``cupy``).
+2. Importing ``generative_compiler`` and ``generative_compiler.rules`` must
+   remain lightweight (no eager imports of ``torch``, ``pyscf``, or ``cupy``).
+3. No extra tracked Markdown documentation exists outside ``README.md`` (Sphinx
+   documentation uses pure reStructuredText ``.rst``).
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON_ROOT = ROOT / "python"
+COMMON_DIR = PYTHON_ROOT / "generative_compiler" / "common"
+FORBIDDEN_COMMON_IMPORTS = frozenset(
+    {
+        "generative_compiler.tensor",
+        "generative_compiler.array_api",
+        "generative_compiler.torch_fx",
+        "generative_compiler.mlip",
+        "torch",
+        "pyscf",
+        "cupy",
+    }
+)
+
+
+def _resolve_import_from_targets(
+    module_pkg_parts: tuple[str, ...],
+    node: ast.ImportFrom,
+) -> list[str]:
+    """Resolve absolute and relative ``from ... import ...`` targets.
+
+    Handles both ``from ..tensor import x`` (``node.module`` set) and
+    ``from .. import tensor`` / ``from generative_compiler import tensor``
+    (where the forbidden package appears in ``node.names``).
+    """
+    if node.level == 0:
+        base = node.module or ""
+    else:
+        up = node.level - 1
+        if up > len(module_pkg_parts):
+            return []
+        prefix_parts = module_pkg_parts[: len(module_pkg_parts) - up]
+        if node.module:
+            base = ".".join((*prefix_parts, node.module))
+        else:
+            base = ".".join(prefix_parts)
+    targets: list[str] = []
+    if base:
+        targets.append(base)
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        targets.append(f"{base}.{alias.name}" if base else alias.name)
+    return targets
+
+
+def _check_common_imports() -> list[str]:
+    errors: list[str] = []
+    for path in sorted(COMMON_DIR.rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        rel_py = path.relative_to(PYTHON_ROOT)
+        pkg_parts = rel_py.parent.parts
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            targets: list[str] = []
+            if isinstance(node, ast.Import):
+                targets = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                targets = _resolve_import_from_targets(pkg_parts, node)
+            for target in targets:
+                for forbidden in FORBIDDEN_COMMON_IMPORTS:
+                    if target == forbidden or target.startswith(f"{forbidden}."):
+                        errors.append(
+                            f"{rel}:{node.lineno}: common must not import {target!r}"
+                        )
+    return errors
+
+
+def _check_lightweight_import() -> list[str]:
+    code = (
+        "import sys\n"
+        "import generative_compiler\n"
+        "import generative_compiler.rules\n"
+        "bad = [m for m in ('torch', 'pyscf', 'cupy') if m in sys.modules]\n"
+        "assert not bad, f'unexpected heavy imports on package import: {bad}'\n"
+    )
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{PYTHON_ROOT}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(PYTHON_ROOT)
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return [f"lightweight import check failed: {proc.stderr.strip()}"]
+    return []
+
+
+def _check_markdown_policy() -> list[str]:
+    out = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
+    tracked = [entry.decode("utf-8") for entry in out.split(b"\x00") if entry]
+    extra_md = [p for p in tracked if p.lower().endswith(".md") and p != "README.md"]
+    if extra_md:
+        return [
+            f"unexpected Markdown file outside README.md: {p}" for p in sorted(extra_md)
+        ]
+    return []
+
+
+def main() -> int:
+    errors = [
+        *_check_common_imports(),
+        *_check_lightweight_import(),
+        *_check_markdown_policy(),
+    ]
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

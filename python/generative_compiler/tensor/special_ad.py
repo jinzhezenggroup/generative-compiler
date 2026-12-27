@@ -58,7 +58,7 @@ class SpecialDerivativeMatch:
 
     Attributes:
         rule_code: Rule identifier matching :mod:`generative_compiler.rules`
-            (``"SAD001"`` .. ``"SAD010"``).
+            (``"SAD001"`` .. ``"SAD010"`` and ``"SAD013"``).
         kind: Canonical pattern kind (for example ``"logsumexp"``, ``"sigmoid"``).
         root: Output :class:`Node` of the recognized composite pattern.
         inputs: Ordered logical input nodes of the composite pattern.
@@ -503,6 +503,70 @@ def _match_node(
                     absorbed=frozenset((node, num, exp_node)),
                     requires_where=True,
                 )
+        # SAD013: Partition-of-unity / normalized weights p / broadcast(sum(p, axes))
+        cur_den = den
+        den_chain: set[Node] = {node}
+        bcast_node: Node | None = None
+        if cur_den.op == "broadcast" and len(cur_den.inputs) == 1:
+            bcast_node = cur_den
+            den_chain.add(cur_den)
+            cur_den = cur_den.inputs[0]
+        bcast_input = cur_den
+        # Unwrap any chain of singleton-only reshapes (for example Array API
+        # keepdims=True followed by broadcast singleton-stripping) while
+        # guaranteeing non-unit axes are never split, merged, or reordered.
+        valid_reshapes = True
+        while cur_den.op == "reshape" and len(cur_den.inputs) == 1:
+            prev_den = cur_den.inputs[0]
+            if tuple(d for d in cur_den.spec.shape if d > 1) != tuple(
+                d for d in prev_den.spec.shape if d > 1
+            ):
+                valid_reshapes = False
+                break
+            den_chain.add(cur_den)
+            cur_den = prev_den
+        if valid_reshapes and cur_den.op == "reduce" and len(cur_den.inputs) == 1:
+            red_axes = tuple(cur_den.attrs["axes"])
+            red_arg = cur_den.inputs[0]
+            same_num = red_arg is num or (
+                hashes is not None and hashes.get(red_arg) == hashes.get(num)
+            )
+            if red_axes and same_num:
+                num_shape = num.spec.shape
+                non_unit_kept = tuple(
+                    pos
+                    for pos, ext in enumerate(num_shape)
+                    if pos not in red_axes and ext > 1
+                )
+                if bcast_node is not None:
+                    # Verify that the broadcast maps each kept non-unit axis
+                    # back to its exact original axis position in ``num``.
+                    bcast_axes = tuple(bcast_node.attrs["axes"])
+                    mapped_non_unit = tuple(
+                        bcast_axes[pos]
+                        for pos, ext in enumerate(bcast_input.spec.shape)
+                        if ext > 1
+                    )
+                    aligned = mapped_non_unit == non_unit_kept
+                else:
+                    # Without a broadcast, den already shares num's indices,
+                    # which is only a valid normalization when every reduced
+                    # axis has extent 1.
+                    aligned = all(num_shape[pos] == 1 for pos in red_axes)
+                if aligned:
+                    den_chain.add(cur_den)
+                    return SpecialDerivativeMatch(
+                        rule_code="SAD013",
+                        kind="normalized_weights",
+                        root=node,
+                        inputs=(num,),
+                        absorbed=frozenset(den_chain),
+                        requires_where=False,
+                        aux=(
+                            ("axes", red_axes),
+                            ("sum_bcast", den),
+                        ),
+                    )
 
     if node.op == "multiply":
         left, right = node.inputs
@@ -848,6 +912,19 @@ def emit_special_jvp(
             terms.append(einsum("i,ij,j->", x, dA, x, coefficient=coeff))
         return terms[0] if len(terms) == 1 else add(*terms)
 
+    if kind == "normalized_weights":
+        dx = input_tangents[0]
+        if dx is None:
+            return None
+        axes = aux["axes"]
+        sum_bcast = aux["sum_bcast"]
+        sum_dx = reduce_sum(dx, axes)
+        sum_dx_bcast = _broadcast_reduced(sum_dx, root, axes, False)
+        return divide(
+            add(dx, multiply(root, sum_dx_bcast), coefficients=(1, -1)),
+            sum_bcast,
+        )
+
     # Unary elementwise special patterns: softplus, sigmoid, silu, entropy_xlogx, sinc, expm1_over_x
     dx = input_tangents[0]
     if dx is None:
@@ -925,6 +1002,15 @@ def emit_special_vjp(
             bar_bcast_a = broadcast(bar, A.spec.indices, ())
             out_q[1] = multiply(bar_bcast_a, outer_xx)
         return out_q
+
+    if kind == "normalized_weights":
+        if not active[0]:
+            return [None]
+        axes = aux["axes"]
+        sum_bcast = aux["sum_bcast"]
+        dot_wb = reduce_sum(multiply(root, bar), axes)
+        dot_bcast = _broadcast_reduced(dot_wb, root, axes, False)
+        return [divide(add(bar, dot_bcast, coefficients=(1, -1)), sum_bcast)]
 
     # Unary elementwise special patterns
     if not active[0]:

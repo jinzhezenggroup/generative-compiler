@@ -2490,6 +2490,41 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         ),
         related=("SAD010", "SAD011"),
     ),
+    OptimizationRule(
+        code="SAD013",
+        name="normalized-weights-adjoint",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize normalized weights ``p / sum(p)`` and emit ``(bar - sum(w * bar)) / sum(p)``.",
+        what_it_does=(
+            "Detects partition-of-unity / normalization ratios "
+            "``w = divide(p, broadcast(reduce_sum(p, axes)))`` (including "
+            "Becke quadrature weights, probability normalizations, and softmax "
+            "outputs) and replaces the naive quotient rule (which squares the "
+            "denominator ``S^2``) with the primal-reusing forms "
+            "``dw = (dp - w * sum(dp)) / S`` and ``bar_p = (bar_w - sum(w * bar_w)) / S``."
+        ),
+        why_it_helps=(
+            "Avoids ``S^2`` overflow/underflow for extreme unnormalized sums "
+            "(for example ``S = 1e200`` or ``S = 1e-200``), eliminates redundant "
+            "divisions, and recovers the canonical softmax Jacobian when ``p = exp(x)``."
+        ),
+        safety_and_invariants=(
+            "100% branchless, exact under the Euclidean inner product, and "
+            "infinitely differentiable."
+        ),
+        example_before="w = p / sum(p)   # naive AD divides by sum(p)^2 (overflows for large S)",
+        example_after="bar_p = (bar_w - sum(w * bar_w)) / sum(p)   # single divide by S, zero S^2",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("SAD001", "SAD006"),
+    ),
 )
 
 
