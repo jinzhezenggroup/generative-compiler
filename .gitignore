@@ -9,3 +9,6 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+docs/_build/
+docs/rules/
+docs/reference/primitives.rst

@@ -1,0 +1,120 @@
+API Reference
+=============
+
+This section documents the public Python API of ``generative-compiler``,
+extracted directly from source docstrings via ``sphinx.ext.autodoc``.
+
+Optimization Rules Registry (``generative_compiler.rules``)
+-----------------------------------------------------------
+
+.. automodule:: generative_compiler.rules
+   :members:
+
+Core TensorIR & Compilation (``generative_compiler.tensor``)
+------------------------------------------------------------
+
+Program, Types & IR Factories
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: generative_compiler.tensor.types.IndexSpace
+   :members:
+
+.. autoclass:: generative_compiler.tensor.types.Index
+   :members:
+
+.. autoclass:: generative_compiler.tensor.types.Symmetry
+   :members:
+
+.. autoclass:: generative_compiler.tensor.types.TensorSpec
+   :members:
+
+.. autoclass:: generative_compiler.tensor.ir.Node
+   :members:
+
+.. autoclass:: generative_compiler.tensor.program.Program
+   :members:
+
+Optimization & Complexity Planning
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: generative_compiler.tensor.optimize.optimize
+.. autofunction:: generative_compiler.tensor.optimize.rewrite
+.. autofunction:: generative_compiler.tensor.optimize.prepare_for_backend
+.. autofunction:: generative_compiler.tensor.complexity.analyze_complexity
+.. autofunction:: generative_compiler.tensor.complexity.reassociate_einsums
+.. autofunction:: generative_compiler.tensor.materialization.plan_materializations
+.. autofunction:: generative_compiler.tensor.fusion.plan_elementwise_fusion
+.. autofunction:: generative_compiler.tensor.iteration_reuse.analyze_iteration_reuse
+.. autofunction:: generative_compiler.tensor.iteration_reuse.invariant_frontier
+
+Higher-Order Automatic Differentiation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: generative_compiler.tensor.ad_program.linearize
+.. autofunction:: generative_compiler.tensor.ad_program.transpose_program
+.. autoclass:: generative_compiler.tensor.ad_program.JVPProgram
+   :members:
+.. autoclass:: generative_compiler.tensor.ad_program.VJPProgram
+   :members:
+.. autofunction:: generative_compiler.tensor.autodiff.jvp
+.. autofunction:: generative_compiler.tensor.autodiff.vjp
+.. autofunction:: generative_compiler.tensor.autodiff.dot_test
+
+Reference Execution & Dynamic AOT Backends
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: generative_compiler.tensor.interpreter.execute
+.. autofunction:: generative_compiler.tensor.dynamic_compile.compile_dynamic_program
+.. autoclass:: generative_compiler.tensor.cuda_plan.TensorSchedule
+   :members:
+.. autofunction:: generative_compiler.tensor.cuda_plan.plan_cuda
+.. autoclass:: generative_compiler.tensor.affine_passes.AffineTargetConfig
+   :members:
+.. autoclass:: generative_compiler.tensor.affine_passes.AffineSchedulePolicy
+   :members:
+.. autofunction:: generative_compiler.tensor.affine_passes.plan_affine_schedule
+.. autofunction:: generative_compiler.tensor.complex_lowering.lower_complex_to_real
+.. autofunction:: generative_compiler.tensor.precision.describe_precision
+.. autofunction:: generative_compiler.tensor.precision.lower_precision
+
+Array API Frontend (``generative_compiler.array_api``)
+------------------------------------------------------
+
+.. autofunction:: generative_compiler.array_api.trace.trace
+.. autofunction:: generative_compiler.array_api.trace.input_array
+.. autofunction:: generative_compiler.array_api.capabilities.capabilities
+.. autofunction:: generative_compiler.array_api.interop.import_dlpack
+.. autofunction:: generative_compiler.array_api.interop.dlpack_device
+
+PyTorch Core ATen FX Frontend (``generative_compiler.torch_fx``)
+----------------------------------------------------------------
+
+.. autofunction:: generative_compiler.torch_fx.backend.lower_fx_to_tensor_ir
+.. autofunction:: generative_compiler.torch_fx.backend.make_torch_compile_backend
+.. autofunction:: generative_compiler.torch_fx.backend.enable_differentiable_inputs
+.. autofunction:: generative_compiler.torch_fx.backend.build_energy_force_program
+.. autofunction:: generative_compiler.torch_fx.backend.build_hvp_program
+.. autofunction:: generative_compiler.torch_fx.backend.build_ef_training_program
+.. autofunction:: generative_compiler.torch_fx.backend.build_efh_training_program
+
+MLIP Graph Tracing (``generative_compiler.mlip``)
+-------------------------------------------------
+
+.. autofunction:: generative_compiler.mlip.array_api_trace.fold_static_weight_subgraphs
+.. autoclass:: generative_compiler.mlip.spec.MlipModelSpec
+   :members:
+
+Shared Compiler Infrastructure (``generative_compiler.common``)
+---------------------------------------------------------------
+
+.. autoclass:: generative_compiler.common.pass_manager.PassStage
+   :members:
+.. autoclass:: generative_compiler.common.pass_manager.PassManager
+   :members:
+.. autoclass:: generative_compiler.common.pass_manager.PassRecord
+   :members:
+.. autoclass:: generative_compiler.common.pass_manager.PassRun
+   :members:
+.. autofunction:: generative_compiler.common.program_optimize.cleanup_program_ir
+.. autofunction:: generative_compiler.common.arena_pack.pack_arena_intervals
+.. autofunction:: generative_compiler.common.arena_pack.verify_arena_pack

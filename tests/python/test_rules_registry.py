@@ -1,0 +1,138 @@
+"""Contract tests keeping the optimization rules registry in sync with code."""
+
+from __future__ import annotations
+
+import importlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from generative_compiler import rules
+from generative_compiler.tensor.affine_passes import AFFINE_SCHEDULE_PASSES
+from generative_compiler.tensor.materialization import RULES as MATERIALIZATION_RULES
+from generative_compiler.tensor.optimize import PASSES as TENSOR_PASSES
+
+_CODE_RE = re.compile(r"^[A-Z]{3}\d{3}$")
+_KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def test_rule_codes_names_and_categories_are_valid_and_unique() -> None:
+    category_prefixes = {cat.prefix for cat in rules.RULE_CATEGORIES}
+    assert len(category_prefixes) == len(rules.RULE_CATEGORIES)
+
+    codes: set[str] = set()
+    names: set[str] = set()
+    for rule in rules.OPTIMIZATION_RULES:
+        assert _CODE_RE.match(rule.code), f"invalid rule code: {rule.code}"
+        assert rule.code[:3] == rule.category
+        assert rule.category in category_prefixes
+        assert _KEBAB_RE.match(rule.name), f"invalid rule name: {rule.name}"
+        assert rule.code not in codes, f"duplicate rule code: {rule.code}"
+        assert rule.name not in names, f"duplicate rule name: {rule.name}"
+        codes.add(rule.code)
+        names.add(rule.name)
+
+        # Every documentation field must be populated for Sphinx generation.
+        for field_name in (
+            "pass_name",
+            "source",
+            "summary",
+            "what_it_does",
+            "why_it_helps",
+            "safety_and_invariants",
+            "example_before",
+            "example_after",
+            "controls",
+        ):
+            value = getattr(rule, field_name)
+            assert isinstance(value, str) and value.strip(), (
+                f"{rule.code}.{field_name} must be a non-empty string"
+            )
+        assert rule.backends, f"{rule.code}.backends must be non-empty"
+
+    # Related rule codes must resolve to real rules.
+    for rule in rules.OPTIMIZATION_RULES:
+        for rel in rule.related:
+            assert rel in codes, f"{rule.code} references unknown related rule {rel}"
+
+
+def test_every_rule_source_resolves_to_live_symbol() -> None:
+    """Prevent documentation drift by importing every declared source symbol."""
+    for rule in rules.OPTIMIZATION_RULES:
+        assert ":" in rule.source, f"{rule.code} source must use 'module:symbol'"
+        module = importlib.import_module(rule.module_path)
+        assert hasattr(module, rule.symbol_name), (
+            f"{rule.code} references missing symbol {rule.source}"
+        )
+
+
+def test_core_and_affine_passes_have_documented_rules() -> None:
+    """Every declared optimizer and affine schedule pass must be documented."""
+    for pass_name in TENSOR_PASSES:
+        assert rules.rules_for_pass(pass_name), (
+            f"TensorIR pass {pass_name!r} is missing from generative_compiler.rules"
+        )
+    for stage_name in AFFINE_SCHEDULE_PASSES:
+        assert rules.rules_for_pass(stage_name), (
+            f"Affine pass {stage_name!r} is missing from generative_compiler.rules"
+        )
+    for mat_rule in MATERIALIZATION_RULES:
+        assert rules.rules_for_pass(mat_rule), (
+            f"Materialization rule {mat_rule!r} is missing from generative_compiler.rules"
+        )
+    for prog_stage in ("effect_aware_gvn", "effect_aware_dce"):
+        assert rules.rules_for_pass(prog_stage), (
+            f"ProgramIR stage {prog_stage!r} is missing from generative_compiler.rules"
+        )
+
+
+def test_lookup_and_filter_helpers() -> None:
+    r = rules.get_rule("OPT005")
+    assert r.name == "exact-pow2-reciprocal"
+    assert rules.get_rule("opt005") is r
+    assert rules.get_rule("exact-pow2-reciprocal") is r
+
+    with pytest.raises(KeyError):
+        rules.get_rule("NOPE999")
+
+    assert rules.get_category("opt").prefix == "OPT"
+    with pytest.raises(KeyError):
+        rules.get_category("ZZZ")
+
+    exact_opt = rules.list_rules(category="OPT", semantics="bit-exact")
+    assert exact_opt
+    assert all(item.category == "OPT" and item.semantics == "bit-exact" for item in exact_opt)
+
+    cuda_rules = rules.list_rules(backend="cuda")
+    assert all("all" in item.backends or "cuda" in item.backends for item in cuda_rules)
+
+
+def test_rules_module_import_is_dependency_light() -> None:
+    """Importing generative_compiler.rules must not pull in NumPy or Torch."""
+    root = Path(__file__).resolve().parents[2]
+    code = (
+        "import sys\n"
+        "import generative_compiler.rules as r\n"
+        "assert 'numpy' not in sys.modules\n"
+        "assert 'torch' not in sys.modules\n"
+        "assert len(r.OPTIMIZATION_RULES) > 0\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=root,
+        env={"PYTHONPATH": str(root / "python")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_no_extra_markdown_docs_outside_readme() -> None:
+    """Ensure Sphinx documentation stays pure reStructuredText (only README.md)."""
+    root = Path(__file__).resolve().parents[2]
+    docs_md = list((root / "docs").rglob("*.md"))
+    assert docs_md == [], f"Unexpected Markdown files in docs/: {docs_md}"

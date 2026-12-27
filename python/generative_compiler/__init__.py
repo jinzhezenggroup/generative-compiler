@@ -14,6 +14,7 @@ __all__ = [
     "array_api",
     "common",
     "mlip",
+    "rules",
     "tensor",
     "torch_fx",
 ]

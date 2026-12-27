@@ -1,5 +1,7 @@
 # Generative Compiler (`generative-compiler`)
 
+[![Documentation Status](https://readthedocs.org/projects/generative-compiler/badge/?version=latest)](https://generative-compiler.readthedocs.io/en/latest/?badge=latest)
+
 **Domain-agnostic TensorIR, composable higher-order automatic differentiation, Array API 2024.12, PyTorch FX (`torch.compile`), and dynamic AOT CUDA / CPU / WASM / WebGPU compiler** powering:
 
 - **[GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)** — GPU-native batched quantum chemistry (HF, DFT, DF, MP2, CCSD(T), DLPNO)
@@ -23,6 +25,19 @@
 pip install generative-compiler
 # With PyTorch FX frontend support:
 pip install "generative-compiler[torch]"
+```
+
+## Documentation
+
+Full user guides, API reference, and the auto-generated optimization rules catalog are published on Read the Docs:
+
+- **[generative-compiler.readthedocs.io](https://generative-compiler.readthedocs.io/)**
+
+To build the Sphinx documentation locally:
+
+```bash
+pip install -e ".[docs]"
+sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
 ## License

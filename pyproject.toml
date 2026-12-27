@@ -54,9 +54,14 @@ dev = [
   "sccache>=0.16.0",
   "scipy>=1.10",
 ]
+docs = [
+  "sphinx>=7.0",
+  "pydata-sphinx-theme>=0.15",
+]
 
 [project.urls]
 Homepage = "https://github.com/jinzhezenggroup/generative-compiler"
+Documentation = "https://generative-compiler.readthedocs.io/"
 Repository = "https://github.com/jinzhezenggroup/generative-compiler"
 Issues = "https://github.com/jinzhezenggroup/generative-compiler/issues"
 

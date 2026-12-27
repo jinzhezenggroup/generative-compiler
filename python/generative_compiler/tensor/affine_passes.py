@@ -246,6 +246,7 @@ class AffineSchedulePolicy:
     """Declarative, composable middle-end optimization policy for affine lowering.
 
     Every optimization pass composes cleanly with every other pass:
+
     - CSE runs before ordering/fusion/tiling/arena planning while preserving
       AD primal ``program.definitions``.
     - Shared-memory matrix tiling and cooperative reductions partition disjoint

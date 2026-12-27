@@ -170,6 +170,7 @@ def plan_elementwise_fusion(
     """Plan conservative single-consumer elementwise fusion for a TensorIR Program.
 
     Fusion invariants (fail-closed):
+
     - Only single-use (``uses[src] == 1``), non-output, non-input producers
       with matching ``spec.dtype == storage_dtype`` and matching
       ``spec.indices`` (or uniform/scalar ``constant``) are absorbed into a
