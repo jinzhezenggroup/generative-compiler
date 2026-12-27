@@ -1,14 +1,9 @@
 """PyTorch Core ATen FX frontend & ``torch.compile`` backend for Generative Compiler.
 
-Lowers unmodified PyTorch ``nn.Module`` / functional models (including DeePMD-kit
-``se_e2_a`` and ``DPA4`` / ``SeZMModel``) via ``make_fx(functionalize(...),
-core_aten_decompositions())`` directly into symbolic dynamic-shape TensorIR, and
-provides composable higher-order AD helpers for:
-
-- Order 1: Conservative forces ``F = -dE/dR`` via ``transpose_program``
-- Order 2: Exact Hessian-Vector Product ``H @ v`` via ``linearize(transpose_program)``
-- Order 3: Joint ``E + F`` and ``E + F + H`` training parameter gradients
-  ``dL(E, F, H @ v)/d(theta)`` with ``O(1)`` arena VRAM across Hessian columns.
+Lowers unmodified PyTorch ``nn.Module`` / functional models via
+``make_fx(functionalize(...), core_aten_decompositions())`` directly into
+symbolic dynamic-shape TensorIR, and provides AD helpers for conservative
+forces ``F = -dE/dR`` and derivative program construction.
 """
 
 from __future__ import annotations

@@ -47,8 +47,8 @@ Optimization & Complexity Planning
 .. autofunction:: generative_compiler.tensor.iteration_reuse.analyze_iteration_reuse
 .. autofunction:: generative_compiler.tensor.iteration_reuse.invariant_frontier
 
-Higher-Order Automatic Differentiation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Automatic Differentiation
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. autofunction:: generative_compiler.tensor.ad_program.linearize
 .. autofunction:: generative_compiler.tensor.ad_program.transpose_program

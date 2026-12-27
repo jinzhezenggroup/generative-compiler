@@ -98,10 +98,10 @@ def _resolve_view_shape(
 class CoreAtenFxLowerer:
     """Lower a functional Core ATen FX ``GraphModule`` directly into TensorIR.
 
-    Supports dense neighbor-list MLIPs (e.g. DeePMD ``se_e2_a``) and sparse
-    edge-graph equivariant MLIPs (e.g. DeePMD ``DPA4`` / ``SeZMModel``), including
-    static-index constant folding, dynamic ``(N, E)`` shape anchoring, scatter-add,
-    and stop-gradient segmented-max softmax stabilization.
+    Supports dense neighbor-list MLIPs and sparse edge-graph equivariant MLIPs,
+    including static-index constant folding, dynamic ``(N, E)`` shape
+    anchoring, scatter-add, and stop-gradient segmented-max softmax
+    stabilization.
     """
 
     def __init__(

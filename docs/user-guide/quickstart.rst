@@ -86,14 +86,13 @@ full pass-by-pass diagnostics in ``opt.provenance``:
    # Verify numerical agreement against the unoptimized reference program
    assert np.allclose(execute(opt, feeds).outputs["energy"], res.outputs["energy"])
 
-Step 4: Differentiate to Arbitrary Order
-----------------------------------------
+Step 4: Differentiate with JVP & VJP
+------------------------------------
 
 Use :func:`~generative_compiler.tensor.transpose_program` for reverse-mode
 gradients (VJP) and :func:`~generative_compiler.tensor.linearize` for
 forward-mode tangents (JVP). Both return ordinary TensorIR ``Program`` objects
-that can be optimized, composed again for 2nd/3rd-order derivatives, or
-compiled to native code:
+that can be optimized, composed, or compiled to native code:
 
 .. code-block:: python
 
@@ -125,7 +124,7 @@ compiled to native code:
 Step 5: Compile to Standalone CUDA, CPU/WASM, or WebGPU
 -------------------------------------------------------
 
-Once you have a TensorIR ``Program`` (primal, gradient, or higher-order AD),
+Once you have a TensorIR ``Program`` (primal or differentiated),
 :func:`~generative_compiler.tensor.compile_dynamic_program` plans and emits a
 self-contained AOT bundle for CUDA, CPU/WASM, or WebGPU:
 
@@ -146,7 +145,8 @@ self-contained AOT bundle for CUDA, CPU/WASM, or WebGPU:
 Next Steps
 ----------
 
-- Explore all three frontends (Array API, PyTorch FX / ``torch.compile``, and
-  direct TensorIR) in :doc:`frontends`.
-- Learn how to compose 1st-, 2nd-, and 3rd-order AD in :doc:`autodiff`.
+- Explore all four frontends (Array API 2025.12, PyTorch FX / ``torch.compile``,
+  JAX Jaxpr, and direct TensorIR) in :doc:`frontends`.
+- Learn more about JVP/VJP, complex AD, and special-derivative recognition in
+  :doc:`autodiff`.
 - Browse every compiler optimization rule in :doc:`/rules/index`.
