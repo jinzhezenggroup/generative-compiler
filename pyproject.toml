@@ -51,6 +51,7 @@ dev = [
   "pytest>=8",
   "pytest-xdist>=3.8",
   "ruff>=0.8",
+  "sccache>=0.16.0",
   "scipy>=1.10",
 ]
 

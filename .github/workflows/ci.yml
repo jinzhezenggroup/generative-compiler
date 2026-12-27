@@ -26,17 +26,7 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Ruff lint check
-        run: ruff check python/generative_compiler/torch_fx tests/python/test_torch_fx_backend.py tests/python/conftest.py
+        run: ruff check python tests
 
-      - name: Run core TensorIR, AD, Array API, dynamic CPU/CUDA codegen, and Torch FX tests
-        run: |
-          pytest -q \
-            tests/python/test_array_api_frontend.py \
-            tests/python/test_program_arena.py \
-            tests/python/test_tensor_ir.py \
-            tests/python/test_tensor_ad_program.py -k "not cc_like_scalar_fixture" \
-            tests/python/test_tensor_autodiff.py \
-            tests/python/test_tensor_canonicalization.py \
-            tests/python/test_tensor_cpu_resident_dynamic.py \
-            tests/python/test_native_dynamic_cuda_codegen.py \
-            tests/python/test_torch_fx_backend.py
+      - name: Run full standalone test suite
+        run: pytest -n auto -q
