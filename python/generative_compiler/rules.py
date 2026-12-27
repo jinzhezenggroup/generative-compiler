@@ -170,6 +170,17 @@ RULE_CATEGORIES: tuple[RuleCategory, ...] = (
             "mixed precision, and WebGPU double-single arithmetic."
         ),
     ),
+    RuleCategory(
+        prefix="SAD",
+        slug="special-derivatives",
+        title="Special Derivative Auto-Recognition",
+        description=(
+            "Automatic graph-level recognition of numerically stable composite "
+            "derivatives, removable singularities, symmetric quadratic forms, "
+            "affine zero-Hessian subgraphs, and variational Hellmann--Feynman "
+            "stationarity inside ``linearize`` and ``transpose_program``."
+        ),
+    ),
 )
 
 
@@ -2075,6 +2086,409 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "``compile_dynamic_program(..., backend='webgpu')``."
         ),
         related=("LOW006", "LOW001"),
+    ),
+    # ------------------------------------------------------------------
+    # SAD: Special Derivative Auto-Recognition
+    # ------------------------------------------------------------------
+    OptimizationRule(
+        code="SAD001",
+        name="logsumexp-softmax-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize LogSumExp and emit overflow-free ``exp(x - lse)`` softmax derivatives.",
+        what_it_does=(
+            "Detects unshifted ``log(reduce_sum(exp(x), axes))`` and max-shifted "
+            "``m + log(reduce_sum(exp(x - m), axes))`` subgraphs and replaces "
+            "naive chain-rule differentiation with the exact primal-reusing "
+            "softmax factor ``exp(x - broadcast(lse))``."
+        ),
+        why_it_helps=(
+            "Eliminates overflow in ``exp(x) / sum(exp(x))``, removes redundant "
+            "divisions, avoids differentiating through the cancelled ``max`` "
+            "shift ``m``, and composes smoothly to 2nd/3rd-order Hessians."
+        ),
+        safety_and_invariants=(
+            "100% branchless (zero ``where`` nodes) and exact across all finite "
+            "inputs; preserves keepdims reshapes."
+        ),
+        example_before="y = log(reduce_sum(exp(x), (0,)))   # naive AD computes exp(x) / sum(exp(x))",
+        example_after="dy = reduce_sum(exp(x - y) * dx, (0,))   # overflow-free, division-free",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("SAD002", "SAD006"),
+    ),
+    OptimizationRule(
+        code="SAD002",
+        name="softplus-sigmoid-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize Softplus ``log(1 + exp(x))`` and emit overflow-free ``1 - exp(-y)`` sigmoid derivative.",
+        what_it_does=(
+            "Detects ``log(1 + exp(x))`` (either operand order) and replaces "
+            "naive ``exp(x) / (1 + exp(x))`` differentiation with the "
+            "primal-reusing, overflow-free formula ``1 - exp(-y)``."
+        ),
+        why_it_helps=(
+            "Prevents ``inf / inf = NaN`` overflow for large positive ``x`` "
+            "while remaining branchless and infinitely differentiable."
+        ),
+        safety_and_invariants=(
+            "Because ``y = log(1 + exp(x)) >= 0``, ``-y <= 0`` so ``exp(-y)`` "
+            "always lies in ``(0, 1]`` with zero overflow."
+        ),
+        example_before="y = log(1 + exp(x))   # naive AD overflows for large x",
+        example_after="dy = (1 - exp(-y)) * dx   # exact sigmoid without overflow or divide",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("SAD001", "SAD003"),
+    ),
+    OptimizationRule(
+        code="SAD003",
+        name="sigmoid-primal-reuse-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize Sigmoid ``1 / (1 + exp(-x))`` and reuse primal ``y * (1 - y)``.",
+        what_it_does=(
+            "Detects ``1 / (1 + exp(-x))`` and emits the closed-form derivative "
+            "``y * (1 - y)`` directly from the primal output ``y``."
+        ),
+        why_it_helps=(
+            "Eliminates redundant ``exp(-x)`` and squared division in backward "
+            "and prevents overflow for large negative ``x``."
+        ),
+        safety_and_invariants=(
+            "Branchless, exact, and directly composable to arbitrary higher order."
+        ),
+        example_before="y = 1 / (1 + exp(-x))   # naive AD re-evaluates exp(-x) / (1 + exp(-x))^2",
+        example_after="dy = y * (1 - y) * dx",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("SAD002", "SAD004"),
+    ),
+    OptimizationRule(
+        code="SAD004",
+        name="silu-primal-reuse-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize SiLU / Swish ``x * sigmoid(x)`` and emit ``s * (1 + x * (1 - s))``.",
+        what_it_does=(
+            "Detects both ``x / (1 + exp(-x))`` and ``x * sigmoid(x)`` and "
+            "emits the simplified derivative ``s * (1 + x * (1 - s))`` reusing "
+            "``s = sigmoid(x)``."
+        ),
+        why_it_helps=(
+            "Avoids duplicate exponentials and squared divisions in neural "
+            "network activations (such as MLIP SiLU MLPs) while staying smooth "
+            "for 2nd/3rd-order force and Hessian training."
+        ),
+        safety_and_invariants=(
+            "Branchless and exact across all finite inputs; respects external "
+            "consumers of intermediate ``sigmoid(x)`` nodes without double counting."
+        ),
+        example_before="y = x / (1 + exp(-x))",
+        example_after="dy = s * (1 + x * (1 - s)) * dx   # where s = sigmoid(x)",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("SAD003", "FUS008"),
+    ),
+    OptimizationRule(
+        code="SAD005",
+        name="safe-euclidean-norm-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="opt-in",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Guard ``sqrt(sum(x^2))`` and ``sqrt(x^2)`` derivatives against ``0 / 0`` at zero.",
+        what_it_does=(
+            "Detects Euclidean norm subgraphs ``sqrt(reduce_sum(x * x, axes))`` "
+            "and ``sqrt(x * x)`` and emits a zero-safe guarded derivative "
+            "``where(norm > 0, x / safe_norm, 0)`` with a guaranteed nonzero "
+            "denominator inside the division branch."
+        ),
+        why_it_helps=(
+            "Prevents ``ZeroDivisionError`` / ``0 / 0 = NaN`` when differentiating "
+            "norms or distances at zero vectors while remaining exact for all "
+            "nonzero vectors."
+        ),
+        safety_and_invariants=(
+            "Opt-in via ``guard_singularities=True`` because it introduces "
+            "``where`` / comparison guards."
+        ),
+        example_before="r = sqrt(reduce_sum(x * x, (0,)))   # naive AD divides by 0 at x == 0",
+        example_after=(
+            "linearize(prog, ('x',), guard_singularities=True)\n"
+            "# Emits where(r > 0, x / where(r > 0, r, 1), 0)"
+        ),
+        controls=(
+            "Enable with ``guard_singularities=True`` in ``linearize`` or "
+            "``transpose_program``."
+        ),
+        related=("SAD007", "SAD008"),
+    ),
+    OptimizationRule(
+        code="SAD006",
+        name="logaddexp-softmax-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize ``logaddexp(x, y)`` and emit overflow-free ``exp(x - z)`` / ``exp(y - z)``.",
+        what_it_does=(
+            "Detects both unshifted ``log(exp(x) + exp(y))`` and max-shifted "
+            "``m + log(exp(x - m) + exp(y - m))`` (as emitted by Array API "
+            "``logaddexp``) and emits exact derivatives ``exp(x - z)`` and "
+            "``exp(y - z)`` reusing primal ``z``."
+        ),
+        why_it_helps=(
+            "Avoids differentiating through the cancelled ``maximum`` shift ``m``, "
+            "eliminates overflow and division, and enables smooth higher-order "
+            "AD on ``xp.logaddexp`` without requiring comparison-where opt-in."
+        ),
+        safety_and_invariants=(
+            "100% branchless and exact for all finite inputs."
+        ),
+        example_before="z = xp.logaddexp(x, y)",
+        example_after="dz = exp(x - z) * dx + exp(y - z) * dy",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("SAD001", "SAD002"),
+    ),
+    OptimizationRule(
+        code="SAD007",
+        name="sinc-removable-singularity-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="opt-in",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize ``sin(x) / x`` and emit a smooth Taylor-guarded derivative through ``x = 0``.",
+        what_it_does=(
+            "Detects ``divide(sin(x), x)`` and replaces the singular ``0 / 0`` "
+            "quotient derivative near ``x = 0`` with the smooth Taylor expansion "
+            "``-x / 3 + x^3 / 30`` inside ``|x| < eps`` and "
+            "``(x * cos(x) - sin(x)) / x^2`` elsewhere."
+        ),
+        why_it_helps=(
+            "Yields finite, machine-accurate 1st- and 2nd-order derivatives "
+            "through ``x = 0`` (``f'(0) = 0``, ``f''(0) = -1/3``) instead of NaN."
+        ),
+        safety_and_invariants=(
+            "Opt-in via ``guard_singularities=True``; uses a safe nonzero "
+            "denominator in the outer branch so eager evaluation never divides by zero."
+        ),
+        example_before="y = divide(sin(x), x)   # naive AD fails with 0 / 0 at x == 0",
+        example_after=(
+            "linearize(prog, ('x',), guard_singularities=True)\n"
+            "# Smooth Taylor branch near 0 -> f'(0) = 0, f''(0) = -1/3"
+        ),
+        controls=(
+            "Enable with ``guard_singularities=True`` in ``linearize`` or "
+            "``transpose_program``."
+        ),
+        related=("SAD005", "SAD008"),
+    ),
+    OptimizationRule(
+        code="SAD008",
+        name="expm1-over-x-removable-singularity-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="opt-in",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize ``(exp(x) - 1) / x`` and emit a smooth Taylor-guarded derivative through ``x = 0``.",
+        what_it_does=(
+            "Detects ``divide(exp(x) - 1, x)`` and replaces the singular quotient "
+            "derivative near ``x = 0`` with ``1/2 + x/3 + x^2/8 + x^3/30`` inside "
+            "``|x| < eps`` and ``((x - 1) * exp(x) + 1) / x^2`` elsewhere."
+        ),
+        why_it_helps=(
+            "Produces finite, machine-accurate 1st- and 2nd-order derivatives "
+            "through ``x = 0`` (``f'(0) = 1/2``, ``f''(0) = 1/3``) without cancellation."
+        ),
+        safety_and_invariants=(
+            "Opt-in via ``guard_singularities=True``; safe nonzero denominator "
+            "prevents eager division-by-zero traps."
+        ),
+        example_before="y = divide(add(exp(x), -1), x)   # naive AD fails at x == 0",
+        example_after=(
+            "linearize(prog, ('x',), guard_singularities=True)\n"
+            "# Smooth Taylor branch near 0 -> f'(0) = 1/2, f''(0) = 1/3"
+        ),
+        controls=(
+            "Enable with ``guard_singularities=True`` in ``linearize`` or "
+            "``transpose_program``."
+        ),
+        related=("SAD005", "SAD007"),
+    ),
+    OptimizationRule(
+        code="SAD009",
+        name="entropy-xlogx-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize ``x * log(x)`` and emit division-free ``log(x) + 1``.",
+        what_it_does=(
+            "Detects ``multiply(x, log(x))`` (either operand order) and reuses "
+            "the primal ``log(x)`` node to emit ``log(x) + 1`` directly."
+        ),
+        why_it_helps=(
+            "Eliminates the redundant ``x * (1 / x)`` division and extra "
+            "multiply in entropy and free-energy gradients."
+        ),
+        safety_and_invariants=(
+            "Branchless and algebraically exact on the positive domain of ``log``."
+        ),
+        example_before="y = multiply(x, log(x))   # naive AD computes log(x) + x / x",
+        example_after="dy = (log(x) + 1) * dx",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("SAD001", "SAD002"),
+    ),
+    OptimizationRule(
+        code="SAD010",
+        name="symmetric-quadratic-form-derivative",
+        category="SAD",
+        pass_name="recognize_special_derivatives",
+        semantics="algebraic",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
+        summary="Recognize symmetric quadratic forms ``c * x^T A x`` and emit ``2 * c * (A @ x)``.",
+        what_it_does=(
+            "Detects 3-operand ``einsum('i,ij,j->', x, A, x)`` and 2-step "
+            "``einsum('i,i->', x, einsum('ij,j->i', A, x))`` whenever ``A`` "
+            "carries declared transpose symmetry ``Symmetry((1, 0), +1)``, "
+            "emitting one ``2 * c * (A @ x)`` contraction (or reusing ``A @ x``) "
+            "instead of ``A @ x + A^T @ x``."
+        ),
+        why_it_helps=(
+            "Cuts matrix-vector contractions in half for Rayleigh quotients, "
+            "harmonic potentials, and quadratic energy functionals, while still "
+            "handling joint differentiation with respect to ``A``."
+        ),
+        safety_and_invariants=(
+            "Uses only explicitly declared ``TensorSpec.symmetries``—never "
+            "guesses matrix symmetry from shape."
+        ),
+        example_before="E = einsum('i,ij,j->', x, A_sym, x)   # naive AD emits A@x + A^T@x",
+        example_after="bar_x = 2 * (A_sym @ x) * bar_E",
+        controls=(
+            "Enabled by default in ``linearize`` and ``transpose_program`` "
+            "(``recognize_special_derivatives=True``)."
+        ),
+        related=("ALG001", "OPT006"),
+    ),
+    OptimizationRule(
+        code="SAD011",
+        name="affine-zero-hessian-short-circuit",
+        category="SAD",
+        pass_name="analyze_polynomial_degrees",
+        semantics="bit-exact",
+        default_policy="default",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:analyze_polynomial_degrees",
+        summary="Track exact polynomial degrees to short-circuit zero derivatives and affine zero Hessians.",
+        what_it_does=(
+            "Computes an exact upper bound on every node's polynomial degree "
+            "with respect to the differentiated inputs (0 = constant, 1 = affine/"
+            "linear, k = polynomial of degree <= k). Outputs of degree 0 "
+            "short-circuit immediately to zero; differentiating an affine "
+            "program's derivative yields degree 0 and short-circuits the entire "
+            "2nd-order Hessian graph immediately."
+        ),
+        why_it_helps=(
+            "Eliminates unnecessary zero-tangent DAG construction on constant "
+            "branches and linear operators during higher-order AD."
+        ),
+        safety_and_invariants=(
+            "Fail-closed: any non-polynomial primitive returns ``None`` and "
+            "falls back to standard differentiation."
+        ),
+        example_before="deg = analyze_polynomial_degrees(linear_prog, {'x'})  # deg[y] == 1",
+        example_after="# 2nd derivative of y w.r.t. x has degree 0 -> immediate zero node",
+        controls=(
+            "Active automatically in ``linearize`` when "
+            "``recognize_special_derivatives=True``; directly callable via "
+            "``analyze_polynomial_degrees``."
+        ),
+        related=("OPT001", "ALG009"),
+    ),
+    OptimizationRule(
+        code="SAD012",
+        name="variational-hellmann-feynman-derivative",
+        category="SAD",
+        pass_name="hellmann_feynman_derivative",
+        semantics="algebraic",
+        default_policy="opt-in",
+        backends=("all",),
+        source="generative_compiler.tensor.special_ad:hellmann_feynman_derivative",
+        summary="Apply the Hellmann--Feynman / envelope theorem for variationally stationary states.",
+        what_it_does=(
+            "When an energy functional ``E(theta, c)`` is variationally "
+            "stationary in state parameters ``c`` (``dE/dc == 0``, optionally "
+            "verified fail-closed via ``detect_variational_stationarity``), "
+            "freezes ``c`` and emits the direct partial derivative "
+            "``dE/dtheta = partial E / partial theta`` without solving linear "
+            "response equations for ``dc*/dtheta``."
+        ),
+        why_it_helps=(
+            "Eliminates expensive coupled-perturbed / implicit response solves "
+            "for variational first-order forces and gradients (HF/DFT forces, "
+            "variational optimization envelopes)."
+        ),
+        safety_and_invariants=(
+            "Opt-in via ``hellmann_feynman_derivative``; passing ``verify_feeds`` "
+            "enforces ``max |dE/dc| <= atol`` fail-closed before emitting."
+        ),
+        example_before="# Full implicit AD solves (dR/dc) dc/dtheta = -dR/dtheta",
+        example_after=(
+            "grad_prog = hellmann_feynman_derivative(\n"
+            "    prog, energy_output='E', parameter_inputs=('R',),\n"
+            "    variational_inputs=('C',), verify_feeds=feeds,\n"
+            ")"
+        ),
+        controls=(
+            "Invoked via ``hellmann_feynman_derivative`` and "
+            "``detect_variational_stationarity``."
+        ),
+        related=("SAD010", "SAD011"),
     ),
 )
 

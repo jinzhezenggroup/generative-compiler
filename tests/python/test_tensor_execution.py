@@ -366,7 +366,6 @@ def test_primitive_contracts_separate_real_ad_from_boolean_data() -> None:
         | LOGICAL_OPS
         | {
             "where",
-            "runtime_indexed_max",
             "conjugate",
             "real",
             "imag",

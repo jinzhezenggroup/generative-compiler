@@ -6,7 +6,9 @@ import builtins
 import typing
 from dataclasses import replace
 from fractions import Fraction
-from math import ceil, copysign, isfinite
+from math import ceil as _math_ceil
+from math import copysign as _math_copysign
+from math import isfinite as _math_isfinite
 from math import prod as _shape_product
 from string import ascii_letters
 from struct import pack, unpack
@@ -178,7 +180,7 @@ def arange(
     if f_step == 0:
         raise ValueError("arange step must be nonzero")
     diff = (f_stop - f_start) / f_step
-    count = builtins.max(0, ceil(diff)) if diff > 0 else 0
+    count = builtins.max(0, _math_ceil(diff)) if diff > 0 else 0
     if count > _MAX_STATIC_GATHER_POSITIONS:
         raise ValueError("symbolic arange exceeds the static element budget")
     values = tuple(f_start + index * f_step for index in range(count))
@@ -428,7 +430,7 @@ def _extremum(x1: object, x2: object, *, name: str) -> SymbolicArray:
                     rounded = unpack("f", pack("f", rounded))[0]
             except (ValueError, OverflowError) as error:
                 raise ValueError(f"{name} scalar must be finite in {dtype}") from error
-            if not isfinite(rounded):
+            if not _math_isfinite(rounded):
                 raise ValueError(f"{name} scalar must be finite in {dtype}")
             operands.append(
                 _generic_exact_scalar(value, dtype=dtype, name=f"{name} scalar")
@@ -484,7 +486,7 @@ def clip(x: object, /, min: object = None, max: object = None) -> SymbolicArray:
                 raise ValueError(
                     f"clip {name} must be finite in {value.dtype}"
                 ) from error
-            if not isfinite(rounded):
+            if not _math_isfinite(rounded):
                 raise ValueError(f"clip {name} must be finite in {value.dtype}")
             bounds.append(
                 SymbolicArray(
@@ -579,9 +581,9 @@ def logical_not(x: object) -> SymbolicArray:
 
 def _generic_scalar(value: object, name: str) -> Fraction:
     if type(value) is float:
-        if not isfinite(value):
+        if not _math_isfinite(value):
             raise ValueError(f"{name} must be finite")
-        if value == 0 and copysign(1.0, value) < 0:
+        if value == 0 and _math_copysign(1.0, value) < 0:
             raise ValueError(f"{name} cannot represent a negative-zero literal")
         return Fraction.from_float(value)
     return _exact(value, name)
@@ -1574,7 +1576,7 @@ def var(
     axes = _reduction_axes(axis, value.ndim, "var")
     if type(correction) not in (int, float):
         raise TypeError("var correction must be a static int or float")
-    if type(correction) is float and not isfinite(correction):
+    if type(correction) is float and not _math_isfinite(correction):
         raise ValueError("var correction must be finite")
     count = _shape_product(value.shape[i] for i in axes)
     divisor = count - Fraction(correction)
@@ -1589,7 +1591,7 @@ def var(
         raise ValueError(
             "var coefficient must be finite and nonzero in input dtype"
         ) from error
-    if not isfinite(rounded) or rounded == 0:
+    if not _math_isfinite(rounded) or rounded == 0:
         raise ValueError("var coefficient must be finite and nonzero in input dtype")
     _var_plan(value.shape, axes, 4 if value.dtype == "float32" else 8)
     center = subtract(value, mean(value, axis=axes, keepdims=True))
@@ -1974,3 +1976,17 @@ def _getitem(x: object, key: object) -> SymbolicArray:
             raise ValueError("scientific symbolic slice bounds must be nonnegative")
         ranges.append((start, stop))
     return SymbolicArray(tensor_ir.slice_tensor(value.node, tuple(ranges)))
+
+
+# Expose Array API 2025.12 extensions on this namespace without shadowing
+# Python builtins (abs, all, any, bool) inside module globals.
+from . import standard_2025 as _standard_2025  # noqa: E402
+
+globals().update(_standard_2025.EXTENSION_EXPORTS)
+
+
+def __getattr__(name: str) -> object:
+    """Resolve builtin-shadowing Array API 2025.12 names (abs, all, any, bool)."""
+    if name in _standard_2025.BUILTIN_SHADOWED_EXPORTS:
+        return _standard_2025.BUILTIN_SHADOWED_EXPORTS[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

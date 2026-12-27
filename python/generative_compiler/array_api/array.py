@@ -59,6 +59,39 @@ class SymbolicArray:
 
         return namespace.matrix_transpose(self)
 
+    @property
+    def device(self) -> str:
+        """Return the logical Array API 2025.12 device identifier."""
+        return "cpu"
+
+    def to_device(self, device: str, /, *, stream: object = None) -> SymbolicArray:
+        """Validate target device under the Array API 2025.12 device contract."""
+        if device != "cpu":
+            raise ValueError(f"unsupported symbolic device: {device!r}")
+        if stream is not None:
+            raise ValueError("symbolic to_device does not accept an explicit stream")
+        return self
+
+    def __array_namespace__(self, *, api_version: str | None = None) -> object:
+        """Return the Array API 2025.12 namespace module for this symbolic array."""
+        from . import namespace, standard_2025
+
+        if (
+            api_version is not None
+            and api_version not in standard_2025._SUPPORTED_API_VERSIONS
+        ):
+            raise ValueError(
+                f"unsupported Array API version {api_version!r}; "
+                f"supported: {sorted(standard_2025._SUPPORTED_API_VERSIONS)}"
+            )
+        return namespace
+
+    def __abs__(self) -> SymbolicArray:
+        """Build symbolic elementwise absolute value."""
+        from . import standard_2025
+
+        return standard_2025.abs(self)
+
     def __bool__(self) -> bool:
         """Reject use of symbolic array values in Python control flow."""
         raise TypeError(

@@ -105,11 +105,16 @@ def test_float_scalar_and_python_control_flow_are_rejected() -> None:
         bool(value)
 
 
-def test_preview_does_not_advertise_array_namespace_conformance() -> None:
+def test_array_namespace_protocol_2025_12() -> None:
     ao = IndexSpace("ao", "ao", 1)
     value = input_array("x", TensorSpec((Index("p", ao),), role="input"))
     assert isinstance(value, SymbolicArray)
-    assert not hasattr(value, "__array_namespace__")
+    ns = value.__array_namespace__()
+    assert ns is xp
+    assert ns.__array_api_version__ == "2025.12"
+    assert value.__array_namespace__(api_version="2025.12") is xp
+    with pytest.raises(ValueError, match="unsupported Array API version"):
+        value.__array_namespace__(api_version="1999.01")
 
 
 def test_declared_preview_surfaces_execute_through_tensorir() -> None:
@@ -340,11 +345,11 @@ def test_captured_take_reuses_existing_jvp_and_vjp_rules() -> None:
     )
 
 
-def test_capability_report_does_not_claim_full_conformance() -> None:
+def test_capability_report_describes_array_api_2025_12_surface() -> None:
     report = capabilities()
-    assert report["surface"] == "array-api-shaped-internal-preview"
-    assert report["array_api_version"] is None
-    assert report["array_namespace_protocol"] is False
+    assert report["surface"] == "array-api-2025.12-symbolic-frontend"
+    assert report["array_api_version"] == "2025.12"
+    assert report["array_namespace_protocol"] is True
     assert report["implicit_broadcast"] == "generic-arrays"
     assert report["dtype_promotion"] == "generic-float32-float64-explicit-cast"
     assert report["scientific_dtype_promotion"] is False

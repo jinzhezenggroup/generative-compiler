@@ -59,6 +59,10 @@ Higher-Order Automatic Differentiation
 .. autofunction:: generative_compiler.tensor.autodiff.jvp
 .. autofunction:: generative_compiler.tensor.autodiff.vjp
 .. autofunction:: generative_compiler.tensor.autodiff.dot_test
+.. autofunction:: generative_compiler.tensor.special_ad.recognize_special_derivatives
+.. autofunction:: generative_compiler.tensor.special_ad.analyze_polynomial_degrees
+.. autofunction:: generative_compiler.tensor.special_ad.detect_variational_stationarity
+.. autofunction:: generative_compiler.tensor.special_ad.hellmann_feynman_derivative
 
 Reference Execution & Dynamic AOT Backends
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

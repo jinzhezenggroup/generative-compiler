@@ -5,12 +5,18 @@ Generative Compiler accepts computations through three frontends—all lowering
 into the exact same immutable :class:`~generative_compiler.tensor.Program` IR
 so optimization, AD, and multi-backend codegen are 100% shared.
 
-1. Array API Frontend (``generative_compiler.array_api``)
----------------------------------------------------------
+1. Array API 2025.12 Frontend (``generative_compiler.array_api``)
+-----------------------------------------------------------------
 
-The bounded symbolic Array API frontend traces pure Python functions written
-against :mod:`generative_compiler.array_api.namespace` (or any third-party
-Array API library routed through ``array_api_compat.array_namespace``).
+The symbolic Array API 2025.12 frontend implements ``__array_namespace__``,
+``__array_api_version__ = "2025.12"``, ``__array_namespace_info__()``, and
+over 110 standard operations (real & complex elementwise math including
+``cbrt``, ``asinh``/``acosh``/``atanh``, ``logaddexp``, ``hypot``, ``real``/
+``imag``/``conj``/``angle``; reductions & cumulative scans ``std``, ``all``,
+``any``, ``cumulative_sum``, ``cumulative_prod``, ``diff``, ``count_nonzero``;
+creation & shapes ``linspace``, ``tril``, ``triu``, ``unstack``, ``meshgrid``;
+and ``linalg`` helpers ``cross``, ``vector_norm``, ``matrix_norm``, ``outer``,
+``diagonal``, ``trace``, ``matmul``, ``tensordot``, ``vecdot``).
 
 .. code-block:: python
 

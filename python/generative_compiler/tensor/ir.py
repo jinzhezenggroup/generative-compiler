@@ -157,8 +157,8 @@ PRIMITIVES["runtime_indexed_scatter_add"] = PrimitiveContract(
     "runtime indexed accumulation; VJP gathers the selected target coordinates",
 )
 PRIMITIVES["runtime_indexed_max"] = PrimitiveContract(
-    "non-differentiable runtime indexed maximum reduction over real values",
-    "no derivative through runtime indexed maximum",
+    "all real operands (init and source); int64 runtime index maps are non-differentiable",
+    "tie-averaged argmax subgradient routing across winning init and source entries",
 )
 PRIMITIVES["stop_gradient"] = PrimitiveContract(
     "all real operands (blocked at boundary; zero JVP/VJP)",
@@ -553,7 +553,9 @@ def _infer(
             index.domain for index in remaining
         ):
             raise ValueError("runtime_indexed_max must preserve unselected target axes")
-        return init.spec.result(differentiable=False)
+        return init.spec.result(
+            differentiable=(init.spec.differentiable or source.spec.differentiable)
+        )
     if op == "runtime_indexed_scatter_add":
         if len(inputs) < 2:
             raise ValueError(
@@ -1643,7 +1645,9 @@ def runtime_indexed_max(
         "runtime_indexed_max",
         (init, value, *maps),
         {"axes": axes},
-        init.spec.result(differentiable=False),
+        init.spec.result(
+            differentiable=(init.spec.differentiable or value.spec.differentiable)
+        ),
     )
     return Node(
         "runtime_indexed_max",

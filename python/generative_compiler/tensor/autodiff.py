@@ -193,7 +193,6 @@ def capabilities() -> dict:
             | LOGICAL_OPS
             | {
                 "where",
-                "runtime_indexed_max",
                 "conjugate",
                 "real",
                 "imag",
@@ -770,6 +769,33 @@ def _jvp_runtime_indexed_scatter_add(
     return result
 
 
+def _jvp_runtime_indexed_max(
+    node: Node,
+    values: typing.Sequence[np.ndarray],
+    tangents: typing.Sequence[np.ndarray],
+) -> np.ndarray:
+    """Tie-averaged forward Clarke subgradient for runtime_indexed_max."""
+    init, source, maps = values[0], values[1], values[2:]
+    d_init, d_source = tangents[0], tangents[1]
+    axes = tuple(node.attrs["axes"])
+    selected = dict(zip(axes, maps, strict=True))
+    primal = _evaluate(node, list(values), {})
+    win_init = init == primal
+    counts = win_init.astype(node.spec.dtype)
+    acc = np.where(win_init, d_init, np.dtype(node.spec.dtype).type(0))
+    for domain_coordinate in range(source.shape[0]):
+        target = tuple(
+            int(selected[axis][domain_coordinate]) if axis in selected else slice(None)
+            for axis in range(primal.ndim)
+        )
+        win_src = source[domain_coordinate] == primal[target]
+        counts[target] += win_src.astype(node.spec.dtype)
+        acc[target] += np.where(
+            win_src, d_source[domain_coordinate], np.dtype(node.spec.dtype).type(0)
+        )
+    return (acc / counts).astype(node.spec.dtype, copy=False)
+
+
 def _jvp_runtime_cartesian(
     node: Node, values: typing.Any, tangents: typing.Any
 ) -> np.ndarray:
@@ -854,6 +880,7 @@ _JVP_RULES = {
     "grouped_einsum": _jvp_grouped_einsum,
     "runtime_indexed_select": _jvp_runtime_indexed_select,
     "runtime_indexed_scatter_add": _jvp_runtime_indexed_scatter_add,
+    "runtime_indexed_max": _jvp_runtime_indexed_max,
     "runtime_cartesian_select": _jvp_runtime_cartesian,
     "runtime_cartesian_scatter_add": _jvp_runtime_cartesian,
     "reduce": _jvp_reduce,
@@ -1179,6 +1206,38 @@ def _vjp_broadcast(node: Node, values: typing.Any, bar: typing.Any) -> list[np.n
     return [summed.transpose(tuple(np.argsort(order)))]
 
 
+def _vjp_runtime_indexed_max(
+    node: Node, values: typing.Sequence[np.ndarray], bar: np.ndarray
+) -> list[typing.Any]:
+    """Tie-averaged reverse Clarke subgradient for runtime_indexed_max."""
+    init, source, maps = values[0], values[1], values[2:]
+    axes = tuple(node.attrs["axes"])
+    selected = dict(zip(axes, maps, strict=True))
+    primal = _evaluate(node, list(values), {})
+    win_init = init == primal
+    counts = win_init.astype(node.spec.dtype)
+    for domain_coordinate in range(source.shape[0]):
+        target = tuple(
+            int(selected[axis][domain_coordinate]) if axis in selected else slice(None)
+            for axis in range(primal.ndim)
+        )
+        counts[target] += (source[domain_coordinate] == primal[target]).astype(
+            node.spec.dtype
+        )
+    scaled_bar = (bar / counts).astype(node.spec.dtype, copy=False)
+    zero = np.dtype(node.spec.dtype).type(0)
+    bar_init = np.where(win_init, scaled_bar, zero)
+    bar_source = _zeros(node.inputs[1].spec)
+    for domain_coordinate in range(source.shape[0]):
+        target = tuple(
+            int(selected[axis][domain_coordinate]) if axis in selected else slice(None)
+            for axis in range(primal.ndim)
+        )
+        win_src = source[domain_coordinate] == primal[target]
+        bar_source[domain_coordinate] = np.where(win_src, scaled_bar[target], zero)
+    return [bar_init, bar_source, *([None] * len(maps))]
+
+
 def _vjp_stop_gradient(
     node: Node, values: typing.Any, bar: typing.Any
 ) -> list[np.ndarray]:
@@ -1211,6 +1270,7 @@ _VJP_RULES = {
     "grouped_einsum": _vjp_grouped_einsum,
     "runtime_indexed_select": _vjp_runtime_indexed_select,
     "runtime_indexed_scatter_add": _vjp_runtime_indexed_scatter_add,
+    "runtime_indexed_max": _vjp_runtime_indexed_max,
     "runtime_cartesian_select": _vjp_runtime_cartesian,
     "runtime_cartesian_scatter_add": _vjp_runtime_cartesian,
     "reduce": _vjp_reduce,
@@ -1352,6 +1412,33 @@ def _vjp_arrays(
     return bars
 
 
+def _has_complex_nodes(program: Program) -> bool:
+    return any(node.spec.is_complex for node in program.live_nodes)
+
+
+def _split_complex_mapping(
+    program_nodes: Mapping[str, Node],
+    mapping: Mapping[str, typing.Any],
+) -> dict[str, np.ndarray]:
+    split: dict[str, np.ndarray] = {}
+    for name, value in mapping.items():
+        if name not in program_nodes:
+            raise ValueError(f"unknown complex AD entry: {name}")
+        spec = program_nodes[name].spec
+        arr = np.asarray(value)
+        if arr.shape != spec.shape or arr.dtype != np.dtype(spec.dtype):
+            raise ValueError(
+                f"complex AD entry {name!r} expects shape {spec.shape} and dtype {spec.dtype}"
+            )
+        if spec.is_complex:
+            real_dt = np.dtype(spec.real_dtype)
+            split[f"{name}__re"] = np.ascontiguousarray(arr.real, dtype=real_dt)
+            split[f"{name}__im"] = np.ascontiguousarray(arr.imag, dtype=real_dt)
+        else:
+            split[name] = arr
+    return split
+
+
 def jvp(
     program: Program,
     feeds: Mapping,
@@ -1363,13 +1450,45 @@ def jvp(
 ) -> JVPResult:
     """Evaluate one forward tangent direction through a TensorIR program.
 
-    Unspecified differentiable inputs receive zero tangents, so a caller can
-    request a partial direction.  The result carries the primal logical hash
-    and a derivative identity hash derived from it.  ``outputs`` selects which
-    output tangents are returned; computing only that subset is slice B.
+    Supports real (``float32``/``float64``) and complex
+    (``complex64``/``complex128``, via exact R-linear / Wirtinger splitting)
+    programs.  Unspecified differentiable inputs receive zero tangents.
     """
     if not isinstance(program, Program):
         raise TypeError("jvp requires a Program")
+    if _has_complex_nodes(program):
+        from .complex_lowering import (
+            combine_complex_outputs,
+            lower_complex_to_real,
+            split_complex_feeds,
+        )
+
+        selected = _select_names(program.outputs, outputs, "output")
+        real_program = lower_complex_to_real(program)
+        real_feeds = split_complex_feeds(program, feeds)
+        real_tangents = _split_complex_mapping(_input_nodes(program), tangents)
+        real_outputs: list[str] = []
+        for name, node in selected.items():
+            if node.spec.is_complex:
+                real_outputs.extend((f"{name}__re", f"{name}__im"))
+            else:
+                real_outputs.append(name)
+        real_res = jvp(
+            real_program,
+            real_feeds,
+            real_tangents,
+            outputs=tuple(real_outputs),
+            max_bytes=max_bytes,
+            allow_comparison_where=allow_comparison_where,
+        )
+        sub_prog = Program({k: program.outputs[k] for k in selected})
+        combined = combine_complex_outputs(sub_prog, real_res.output_tangents)
+        return JVPResult(
+            combined,
+            program.logical_hash,
+            tuple(sorted(tangents)),
+            tuple(sorted(selected)),
+        )
     _validate_reference_context(program, allow_comparison_where=allow_comparison_where)
     checked_size(max_bytes, "autodiff byte budget")
     tangents = _validate_tangents(program, tangents)
@@ -1408,6 +1527,48 @@ def vjp(
     """
     if not isinstance(program, Program):
         raise TypeError("vjp requires a Program")
+    if _has_complex_nodes(program):
+        from .complex_lowering import lower_complex_to_real, split_complex_feeds
+
+        differentiable = {
+            name: node
+            for name, node in _input_nodes(program).items()
+            if node.spec.differentiable
+        }
+        selected = _select_names(differentiable, inputs, "input")
+        real_program = lower_complex_to_real(program)
+        real_feeds = split_complex_feeds(program, feeds)
+        real_cotangents = _split_complex_mapping(program.outputs, cotangents)
+        real_inputs: list[str] = []
+        for name, node in selected.items():
+            if node.spec.is_complex:
+                real_inputs.extend((f"{name}__re", f"{name}__im"))
+            else:
+                real_inputs.append(name)
+        real_res = vjp(
+            real_program,
+            real_feeds,
+            real_cotangents,
+            inputs=tuple(real_inputs),
+            max_bytes=max_bytes,
+            allow_comparison_where=allow_comparison_where,
+        )
+        combined_inputs: dict[str, np.ndarray] = {}
+        for name, node in selected.items():
+            if node.spec.is_complex:
+                re_val = real_res.input_cotangents[f"{name}__re"]
+                im_val = real_res.input_cotangents[f"{name}__im"]
+                combined_inputs[name] = (re_val + 1j * im_val).astype(
+                    np.dtype(node.spec.dtype), copy=False
+                )
+            else:
+                combined_inputs[name] = real_res.input_cotangents[name]
+        return VJPResult(
+            combined_inputs,
+            program.logical_hash,
+            tuple(sorted(cotangents)),
+            tuple(sorted(selected)),
+        )
     _validate_reference_context(program, allow_comparison_where=allow_comparison_where)
     checked_size(max_bytes, "autodiff byte budget")
     cotangents = _validate_cotangents(program, cotangents)
@@ -1466,6 +1627,20 @@ def dot_test(
     """Check ``<w, Jv> == <J^T w, v>`` on one fixed primal evaluation."""
     if not isinstance(program, Program):
         raise TypeError("dot_test requires a Program")
+    if _has_complex_nodes(program):
+        from .complex_lowering import lower_complex_to_real, split_complex_feeds
+
+        real_program = lower_complex_to_real(program)
+        return dot_test(
+            real_program,
+            split_complex_feeds(program, feeds),
+            _split_complex_mapping(_input_nodes(program), tangents),
+            _split_complex_mapping(program.outputs, cotangents),
+            rtol=rtol,
+            atol=atol,
+            max_bytes=max_bytes,
+            allow_comparison_where=allow_comparison_where,
+        )
     _validate_reference_context(program, allow_comparison_where=allow_comparison_where)
     if not math.isfinite(rtol) or rtol < 0:
         raise ValueError("rtol must be finite and nonnegative")

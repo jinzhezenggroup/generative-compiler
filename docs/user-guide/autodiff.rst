@@ -132,4 +132,41 @@ Symmetries, Packed Parameters & ``stop_gradient``
 - **Conditional branches (``where``)**: By default, ``where`` conditions
   derived from external masks or comparisons require opting in with
   ``allow_external_mask_where=True`` / ``allow_comparison_where=True`` so
-  piecewise non-differentiable boundaries are always explicit.
+  piecewise non-differentiable boundaries are always explicit. Pass
+  ``allow_higher_order_where=True`` when composing 2nd- or 3rd-order AD
+  through ``where`` selectors.
+- **Complex AD (Wirtinger / :math:`\mathbb{R}`-linear)**: ``jvp``, ``vjp``,
+  ``dot_test``, ``linearize``, and ``transpose_program`` natively support
+  ``complex64`` and ``complex128`` programs via exact :math:`\mathbb{R}`-linear
+  splitting and recombination, composable to arbitrary higher order.
+- **Indexed maximum AD**: ``runtime_indexed_max`` is differentiated via exact
+  tie-averaged Clarke subgradient routing across winning ``init`` and source
+  entries.
+
+Automatic Special Derivative Recognition
+----------------------------------------
+
+By default (``recognize_special_derivatives=True``), ``linearize`` and
+``transpose_program`` automatically detect composite patterns on the TensorIR
+graph and emit numerically stable, simplified closed-form derivatives
+(:ref:`SAD001 <rule-SAD001>`--:ref:`SAD012 <rule-SAD012>`):
+
+- **Overflow-free & primal-reusing derivatives** (branchless, infinite-order
+  smooth, enabled by default):
+  - ``log(sum(exp(x)))`` (LogSumExp) :math:`\to` ``exp(x - lse)`` (:ref:`SAD001 <rule-SAD001>`)
+  - ``log(1 + exp(x))`` (Softplus) :math:`\to` ``1 - exp(-y)`` (:ref:`SAD002 <rule-SAD002>`)
+  - ``1 / (1 + exp(-x))`` (Sigmoid) :math:`\to` ``y * (1 - y)`` (:ref:`SAD003 <rule-SAD003>`)
+  - ``x * sigmoid(x)`` (SiLU/Swish) :math:`\to` ``s * (1 + x * (1 - s))`` (:ref:`SAD004 <rule-SAD004>`)
+  - ``logaddexp(x, y)`` :math:`\to` ``exp(x - z)``, ``exp(y - z)`` (:ref:`SAD006 <rule-SAD006>`)
+  - ``x * log(x)`` (Entropy) :math:`\to` ``log(x) + 1`` (:ref:`SAD009 <rule-SAD009>`)
+  - Symmetric quadratic form :math:`c\, x^T A x` :math:`\to` :math:`2c\, A x` (:ref:`SAD010 <rule-SAD010>`)
+  - Polynomial degree / affine zero-Hessian short-circuit (:ref:`SAD011 <rule-SAD011>`)
+- **Removable-singularity guards** (opt in via ``guard_singularities=True``):
+  - Euclidean norm ``sqrt(sum(x^2))`` at ``x = 0`` (:ref:`SAD005 <rule-SAD005>`)
+  - ``sin(x) / x`` (sinc) through ``x = 0`` (:ref:`SAD007 <rule-SAD007>`)
+  - ``(exp(x) - 1) / x`` through ``x = 0`` (:ref:`SAD008 <rule-SAD008>`)
+- **Variational stationarity (Hellmann--Feynman theorem)**:
+  Use :func:`~generative_compiler.tensor.detect_variational_stationarity` and
+  :func:`~generative_compiler.tensor.hellmann_feynman_derivative`
+  (:ref:`SAD012 <rule-SAD012>`) to bypass response solves when
+  :math:`\partial E / \partial c = 0`.

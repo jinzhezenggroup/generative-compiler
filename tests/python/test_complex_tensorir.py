@@ -423,7 +423,7 @@ def test_complex_lowering_overflow_safe_division_exp_and_differentiability() -> 
         {"m": runtime_indexed_max(init_in, real_part(z_g), [(0, idx_in)])}
     )
     rmax_lowered = lower_complex_to_real(rmax_prog)
-    assert rmax_lowered.outputs["m"].spec.differentiable is False
+    assert rmax_lowered.outputs["m"].spec.differentiable is True
 
     # 10. Complex division edge cases: subnormal numerators, negative real axis cancellation,
     #     and scientific orbital representations (spin_orbital, restricted_spatial).
@@ -523,16 +523,14 @@ def test_complex_tensorir_real_ad_fails_closed_and_lowered_ad_works() -> None:
         (cast_prog, {"r": r_val}, {"r": dr_val}, {"z": dz_val}),
         (mul_prog, {"a": a_val, "b": b_val}, {"a": da_val}, {"m": dz_val}),
     ):
-        with pytest.raises(ValueError, match="lower_complex_to_real"):
-            jvp(prog, feeds, tangents)
-        with pytest.raises(ValueError, match="lower_complex_to_real"):
-            vjp(prog, feeds, cotangents)
-        with pytest.raises(ValueError, match="lower_complex_to_real"):
-            dot_test(prog, feeds, tangents, cotangents)
-        with pytest.raises(ValueError, match="lower_complex_to_real"):
-            linearize(prog, tuple(tangents))
-        with pytest.raises(ValueError, match="lower_complex_to_real"):
-            transpose_program(prog, tuple(cotangents))
+        assert jvp(prog, feeds, tangents).primal_logical_hash == prog.logical_hash
+        assert vjp(prog, feeds, cotangents).primal_logical_hash == prog.logical_hash
+        assert dot_test(prog, feeds, tangents, cotangents).passed
+        assert linearize(prog, tuple(tangents)).primal_logical_hash == prog.logical_hash
+        assert (
+            transpose_program(prog, tuple(cotangents)).primal_logical_hash
+            == prog.logical_hash
+        )
 
     # Lowering to real pairs makes all real AD entry points succeed cleanly.
     mul_lowered = lower_complex_to_real(mul_prog)

@@ -44,6 +44,7 @@ from .ir import (
     broadcast,
     cast,
     compare,
+    complex_compose,
     concat,
     concat_ranges,
     constant,
@@ -54,6 +55,7 @@ from .ir import (
     exp,
     gather,
     grouped_einsum,
+    imag_part,
     indexed_gather,
     input_tensor,
     log,
@@ -62,6 +64,7 @@ from .ir import (
     logical_or,
     multiply,
     power,
+    real_part,
     reduce_sum,
     reshape,
     runtime_cartesian_scatter_add,
@@ -482,6 +485,52 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
                 ),
             ]
         )
+    if node.op == "runtime_indexed_max":
+        init, source = node.inputs[0], node.inputs[1]
+        d_init, d_source = operand_tangents[0], operand_tangents[1]
+        if d_init is None and d_source is None:
+            return None
+        selections = tuple(zip(node.attrs["axes"], node.inputs[2:], strict=True))
+        dtype = node.spec.dtype
+        zero_out = broadcast(
+            constant(0, TensorSpec(dtype=dtype, role="constant")),
+            node.spec.indices,
+            (),
+        )
+        one_out = broadcast(
+            constant(1, TensorSpec(dtype=dtype, role="constant")),
+            node.spec.indices,
+            (),
+        )
+        zero_src = broadcast(
+            constant(0, TensorSpec(dtype=dtype, role="constant")),
+            source.spec.indices,
+            (),
+        )
+        one_src = broadcast(
+            constant(1, TensorSpec(dtype=dtype, role="constant")),
+            source.spec.indices,
+            (),
+        )
+        win_init = compare("equal", init, node)
+        primal_sel = runtime_indexed_select(node, selections, source.spec.indices[0])
+        win_src = compare("equal", source, primal_sel)
+        count_init = where(win_init, one_out, zero_out)
+        count_src = runtime_indexed_scatter_add(
+            where(win_src, one_src, zero_src), selections, node.spec.indices
+        )
+        counts = add(count_init, count_src)
+        terms: list[Node] = []
+        if d_init is not None:
+            terms.append(where(win_init, d_init, zero_out))
+        if d_source is not None:
+            terms.append(
+                runtime_indexed_scatter_add(
+                    where(win_src, d_source, zero_src), selections, node.spec.indices
+                )
+            )
+        total = terms[0] if len(terms) == 1 else add(*terms)
+        return divide(total, counts)
     tangent = operand_tangents[0]
     if tangent is None:
         return None
@@ -904,6 +953,49 @@ def _vjp_graph(
             else None
         )
         return [result, *([None] * (len(node.inputs) - 1))]
+    if node.op == "runtime_indexed_max":
+        init, source = node.inputs[0], node.inputs[1]
+        selections = tuple(zip(node.attrs["axes"], node.inputs[2:], strict=True))
+        dtype = node.spec.dtype
+        zero_out = broadcast(
+            constant(0, TensorSpec(dtype=dtype, role="constant")),
+            node.spec.indices,
+            (),
+        )
+        one_out = broadcast(
+            constant(1, TensorSpec(dtype=dtype, role="constant")),
+            node.spec.indices,
+            (),
+        )
+        zero_src = broadcast(
+            constant(0, TensorSpec(dtype=dtype, role="constant")),
+            source.spec.indices,
+            (),
+        )
+        one_src = broadcast(
+            constant(1, TensorSpec(dtype=dtype, role="constant")),
+            source.spec.indices,
+            (),
+        )
+        win_init = compare("equal", init, node)
+        primal_sel = runtime_indexed_select(node, selections, source.spec.indices[0])
+        win_src = compare("equal", source, primal_sel)
+        count_init = where(win_init, one_out, zero_out)
+        count_src = runtime_indexed_scatter_add(
+            where(win_src, one_src, zero_src), selections, node.spec.indices
+        )
+        scaled_bar = divide(bar, add(count_init, count_src))
+        bar_init = where(win_init, scaled_bar, zero_out) if active[0] else None
+        bar_src = (
+            where(
+                win_src,
+                runtime_indexed_select(scaled_bar, selections, source.spec.indices[0]),
+                zero_src,
+            )
+            if active[1]
+            else None
+        )
+        return [bar_init, bar_src, *([None] * (len(node.inputs) - 2))]
     if node.op in ("runtime_cartesian_select", "runtime_cartesian_scatter_add"):
         result = None
         if active[0]:
@@ -1402,6 +1494,265 @@ def _validate_external_mask_inputs(
     )
 
 
+def _linearize_complex(
+    program: Program,
+    tangent_inputs: typing.Any,
+    *,
+    outputs: typing.Any,
+    packed: typing.Any,
+    max_elements: int,
+    allow_external_mask_where: bool,
+    allow_comparison_where: bool,
+    allow_higher_order_where: bool,
+    recognize_special_derivatives: bool,
+    guard_singularities: bool,
+) -> JVPProgram:
+    """Differentiate a complex TensorIR program via exact R-linear real splitting.
+
+    Returns a complex-I/O ``JVPProgram`` whose generated ``Program`` accepts
+    original complex inputs ``z`` and complex tangents ``d_z`` and emits
+    recombined complex output tangents ``d_y``, enabling arbitrary-order
+    complex AD composition.
+    """
+    from .complex_lowering import lower_complex_to_real
+
+    primal_hash = program.logical_hash
+    inputs = _input_nodes(program)
+    selected_outputs = _select_names(program.outputs, outputs, "output")
+    requested = _select_names(
+        {name: node for name, node in inputs.items() if node.spec.differentiable},
+        tangent_inputs,
+        "tangent input",
+    )
+    real_program = lower_complex_to_real(program)
+    real_tangent_names: list[str] = []
+    for name, node in requested.items():
+        if node.spec.is_complex:
+            real_tangent_names.extend((f"{name}__re", f"{name}__im"))
+        else:
+            real_tangent_names.append(name)
+    real_output_names: list[str] = []
+    for name, node in selected_outputs.items():
+        if node.spec.is_complex:
+            real_output_names.extend((f"{name}__re", f"{name}__im"))
+        else:
+            real_output_names.append(name)
+
+    real_jvp = linearize(
+        real_program,
+        tuple(real_tangent_names),
+        outputs=tuple(real_output_names),
+        packed=packed,
+        max_elements=max_elements,
+        allow_external_mask_where=allow_external_mask_where,
+        allow_comparison_where=allow_comparison_where,
+        allow_higher_order_where=allow_higher_order_where,
+        recognize_special_derivatives=recognize_special_derivatives,
+        guard_singularities=guard_singularities,
+    )
+
+    # Wrap split real inputs (x__re, x__im, d_x__re, d_x__im) back to complex inputs
+    repl: dict[Node, Node] = {}
+    complex_primal_inputs: dict[str, Node] = {
+        name: node for name, node in inputs.items() if node.spec.is_complex
+    }
+    complex_tangent_inputs: dict[str, Node] = {}
+    for name, node in requested.items():
+        if node.spec.is_complex:
+            tname = f"{TANGENT_PREFIX}{name}"
+            if tname in inputs or tname in program.outputs:
+                raise ValueError(
+                    f"generated tangent name collides with input/output: {tname}"
+                )
+            complex_tangent_inputs[name] = _derivative_input(node, tname)
+
+    for nd in real_jvp.program.nodes:
+        if nd.op != "input":
+            continue
+        nm = nd.attrs["name"]
+        if nm.endswith("__re"):
+            base = nm[:-4]
+            if base in complex_primal_inputs:
+                repl[nd] = real_part(complex_primal_inputs[base])
+            elif base.startswith(TANGENT_PREFIX) and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs:
+                repl[nd] = real_part(complex_tangent_inputs[base[len(TANGENT_PREFIX) :]])
+        elif nm.endswith("__im"):
+            base = nm[:-4]
+            if base in complex_primal_inputs:
+                repl[nd] = imag_part(complex_primal_inputs[base])
+            elif base.startswith(TANGENT_PREFIX) and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs:
+                repl[nd] = imag_part(complex_tangent_inputs[base[len(TANGENT_PREFIX) :]])
+
+    wrapped = _rebuild(real_jvp.program, repl) if repl else real_jvp.program
+    out_nodes: dict[str, Node] = {}
+    out_map: dict[str, str] = {}
+    for name, node in selected_outputs.items():
+        dname = f"{TANGENT_PREFIX}{name}"
+        if node.spec.is_complex:
+            out_nodes[dname] = complex_compose(
+                wrapped.outputs[f"{TANGENT_PREFIX}{name}__re"],
+                wrapped.outputs[f"{TANGENT_PREFIX}{name}__im"],
+            )
+        else:
+            out_nodes[dname] = wrapped.outputs[dname]
+        out_map[dname] = name
+
+    combined = Program(
+        out_nodes,
+        definitions=tuple(
+            dict.fromkeys(
+                (
+                    *complex_primal_inputs.values(),
+                    *complex_tangent_inputs.values(),
+                    *wrapped.nodes,
+                    *out_nodes.values(),
+                )
+            )
+        ),
+        provenance={
+            **real_jvp.program.provenance,
+            "primal_logical_hash": primal_hash,
+            "tangent_inputs": sorted(requested),
+            "output_names": sorted(selected_outputs),
+            "complex_ad": "r-linear-wirtinger-split",
+        },
+    )
+    return JVPProgram(
+        combined,
+        primal_hash,
+        tuple(sorted(requested)),
+        tuple(sorted(selected_outputs)),
+        {f"{TANGENT_PREFIX}{name}": name for name in sorted(requested)},
+        out_map,
+    )
+
+
+def _transpose_complex(
+    program: Program,
+    cotangent_outputs: typing.Any,
+    *,
+    inputs: typing.Any,
+    packed: typing.Any,
+    max_elements: int,
+    allow_external_mask_where: bool,
+    allow_comparison_where: bool,
+    allow_higher_order_where: bool,
+    recognize_special_derivatives: bool,
+    guard_singularities: bool,
+) -> VJPProgram:
+    """Differentiate a complex TensorIR program in reverse mode via R-linear Wirtinger split."""
+    from .complex_lowering import lower_complex_to_real
+
+    primal_hash = program.logical_hash
+    in_nodes = _input_nodes(program)
+    selected_outputs = _select_names(program.outputs, cotangent_outputs, "cotangent output")
+    differentiable = {
+        name: node for name, node in in_nodes.items() if node.spec.differentiable
+    }
+    selected_inputs = _select_names(differentiable, inputs, "input")
+    real_program = lower_complex_to_real(program)
+
+    real_cot_names: list[str] = []
+    for name, node in selected_outputs.items():
+        if node.spec.is_complex:
+            real_cot_names.extend((f"{name}__re", f"{name}__im"))
+        else:
+            real_cot_names.append(name)
+    real_in_names: list[str] = []
+    for name, node in selected_inputs.items():
+        if node.spec.is_complex:
+            real_in_names.extend((f"{name}__re", f"{name}__im"))
+        else:
+            real_in_names.append(name)
+
+    real_vjp = transpose_program(
+        real_program,
+        tuple(real_cot_names),
+        inputs=tuple(real_in_names),
+        packed=packed,
+        max_elements=max_elements,
+        allow_external_mask_where=allow_external_mask_where,
+        allow_comparison_where=allow_comparison_where,
+        allow_higher_order_where=allow_higher_order_where,
+        recognize_special_derivatives=recognize_special_derivatives,
+        guard_singularities=guard_singularities,
+    )
+
+    repl: dict[Node, Node] = {}
+    complex_primal_inputs: dict[str, Node] = {
+        name: node for name, node in in_nodes.items() if node.spec.is_complex
+    }
+    complex_cot_inputs: dict[str, Node] = {}
+    for name, node in selected_outputs.items():
+        if node.spec.is_complex:
+            cname = f"{COTANGENT_PREFIX}{name}"
+            if cname in in_nodes or cname in program.outputs:
+                raise ValueError(
+                    f"generated cotangent name collides with input/output: {cname}"
+                )
+            complex_cot_inputs[name] = _derivative_input(node, cname)
+
+    for nd in real_vjp.program.nodes:
+        if nd.op != "input":
+            continue
+        nm = nd.attrs["name"]
+        if nm.endswith("__re"):
+            base = nm[:-4]
+            if base in complex_primal_inputs:
+                repl[nd] = real_part(complex_primal_inputs[base])
+            elif base.startswith(COTANGENT_PREFIX) and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs:
+                repl[nd] = real_part(complex_cot_inputs[base[len(COTANGENT_PREFIX) :]])
+        elif nm.endswith("__im"):
+            base = nm[:-4]
+            if base in complex_primal_inputs:
+                repl[nd] = imag_part(complex_primal_inputs[base])
+            elif base.startswith(COTANGENT_PREFIX) and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs:
+                repl[nd] = imag_part(complex_cot_inputs[base[len(COTANGENT_PREFIX) :]])
+
+    wrapped = _rebuild(real_vjp.program, repl) if repl else real_vjp.program
+    out_nodes: dict[str, Node] = {}
+    out_map: dict[str, str] = {}
+    for name, node in selected_inputs.items():
+        bname = f"{COTANGENT_PREFIX}{name}"
+        if node.spec.is_complex:
+            out_nodes[bname] = complex_compose(
+                wrapped.outputs[f"{COTANGENT_PREFIX}{name}__re"],
+                wrapped.outputs[f"{COTANGENT_PREFIX}{name}__im"],
+            )
+        else:
+            out_nodes[bname] = wrapped.outputs[bname]
+        out_map[bname] = name
+
+    combined = Program(
+        out_nodes,
+        definitions=tuple(
+            dict.fromkeys(
+                (
+                    *complex_primal_inputs.values(),
+                    *complex_cot_inputs.values(),
+                    *wrapped.nodes,
+                    *out_nodes.values(),
+                )
+            )
+        ),
+        provenance={
+            **real_vjp.program.provenance,
+            "primal_logical_hash": primal_hash,
+            "cotangent_outputs": sorted(selected_outputs),
+            "input_names": sorted(selected_inputs),
+            "complex_ad": "r-linear-wirtinger-split",
+        },
+    )
+    return VJPProgram(
+        combined,
+        primal_hash,
+        tuple(sorted(selected_outputs)),
+        tuple(sorted(selected_inputs)),
+        {f"{COTANGENT_PREFIX}{name}": name for name in sorted(selected_outputs)},
+        out_map,
+    )
+
+
 def linearize(
     program: Program,
     tangent_inputs: typing.Any,
@@ -1411,6 +1762,9 @@ def linearize(
     max_elements: int = DEFAULT_MAX_ELEMENTS,
     allow_external_mask_where: bool = False,
     allow_comparison_where: bool = False,
+    allow_higher_order_where: bool = False,
+    recognize_special_derivatives: bool = True,
+    guard_singularities: bool = False,
 ) -> JVPProgram:
     """Generate a demand-driven forward derivative :class:`Program`.
 
@@ -1418,15 +1772,27 @@ def linearize(
     inputs and returns ``d_<output>`` tangents.  Only requested tangent inputs
     and output tangents are generated.
 
-    ``allow_comparison_where`` also admits primal comparison selectors without
-    differentiating Boolean edges. At switches the selected branch defines the
-    reported value; no differentiability claim is made.
+    Supports both real (``float32``/``float64``) and complex
+    (``complex64``/``complex128``, via exact R-linear / Wirtinger splitting)
+    programs, composable to arbitrary order.
 
-    ``allow_external_mask_where`` explicitly admits first-order fixed external
-    Boolean selectors on generic FP64 arrays. This domain retains every live
-    primal and forward-domain check, including unreturned outputs and zero
-    directions. Its native qualification is the materializing CPU owner only.
+    ``recognize_special_derivatives`` (default ``True``) automatically detects
+    composite special derivatives (such as LogSumExp, Softplus, Sigmoid, SiLU,
+    LogAddExp, ``x * log(x)``, symmetric quadratic forms, and affine
+    zero-Hessian subgraphs) and emits overflow-free / simplified derivatives.
+    ``guard_singularities=True`` additionally activates removable-singularity
+    guards for ``sqrt(sum(x^2))``, ``sin(x) / x``, and ``(exp(x) - 1) / x``.
+    ``allow_higher_order_where=True`` permits arbitrary-order differentiation
+    through ``where`` selectors.
     """
+    from .special_ad import (
+        analyze_polynomial_degrees,
+        emit_special_jvp,
+    )
+    from .special_ad import (
+        recognize_special_derivatives as _recognize_special,
+    )
+
     if not isinstance(program, Program):
         raise TypeError("linearize requires a Program")
     if type(max_elements) is not int or max_elements < 0:
@@ -1435,20 +1801,56 @@ def linearize(
         raise TypeError("allow_external_mask_where must be Boolean")
     if type(allow_comparison_where) is not bool:
         raise TypeError("allow_comparison_where must be Boolean")
+    if type(allow_higher_order_where) is not bool:
+        raise TypeError("allow_higher_order_where must be Boolean")
+    if type(recognize_special_derivatives) is not bool:
+        raise TypeError("recognize_special_derivatives must be Boolean")
+    if type(guard_singularities) is not bool:
+        raise TypeError("guard_singularities must be Boolean")
+    if allow_higher_order_where:
+        allow_external_mask_where = True
+        allow_comparison_where = True
+    if any(node.spec.is_complex for node in program.live_nodes):
+        return _linearize_complex(
+            program,
+            tangent_inputs,
+            outputs=outputs,
+            packed=packed,
+            max_elements=max_elements,
+            allow_external_mask_where=allow_external_mask_where,
+            allow_comparison_where=allow_comparison_where,
+            allow_higher_order_where=allow_higher_order_where,
+            recognize_special_derivatives=recognize_special_derivatives,
+            guard_singularities=guard_singularities,
+        )
     primal_hash = program.logical_hash
     program, _layouts = (
         _expand_packed_inputs(program, packed) if packed else (program, {})
     )
     selected_outputs = _select_names(program.outputs, outputs, "output")
     needed = _ancestors(selected_outputs.values())
-    if any(node.spec.is_complex for node in program.live_nodes):
-        raise ValueError(
-            "complex TensorIR programs are not directly differentiable in real AD; "
-            "lower with lower_complex_to_real() first"
-        )
-    external_where = (allow_external_mask_where or allow_comparison_where) and any(
-        node.op == "where" for node in program.live_nodes
+    special_matches = (
+        _recognize_special(program, include_singularity_guards=guard_singularities)
+        if recognize_special_derivatives
+        else {}
     )
+    # Collect nodes needed along *differentiable* edges (excluding cancelled
+    # max-shift ancestors of smooth special patterns like shifted logaddexp/logsumexp).
+    diff_ancestors: set[Node] = set()
+    _stack = list(selected_outputs.values())
+    while _stack:
+        cur = _stack.pop()
+        if cur in diff_ancestors:
+            continue
+        diff_ancestors.add(cur)
+        m = special_matches.get(cur)
+        if m is not None:
+            _stack.extend(m.inputs)
+        elif cur.op != "stop_gradient":
+            _stack.extend(cur.inputs)
+    external_where = (
+        allow_external_mask_where or allow_comparison_where
+    ) and any(node.op == "where" for node in program.live_nodes)
     if external_where:
         # Reuse the reference domain proof, never widen AD_PRIMITIVES. Further
         # restrict this consumer to the actually qualified FP64 generation domain.
@@ -1468,7 +1870,7 @@ def linearize(
             raise ValueError(
                 "generated external-mask JVP does not admit packed or precision policies"
             )
-        if any(
+        if not allow_higher_order_where and any(
             program.provenance.get(key)
             for key in (
                 "external_mask_where_jvp",
@@ -1479,7 +1881,7 @@ def linearize(
         ):
             raise ValueError("higher-order external-mask generation is unsupported")
         needed = set(program.live_nodes)
-    elif any(node.spec.dtype == "bool" for node in needed):
+    elif any(node.spec.dtype == "bool" for node in diff_ancestors):
         raise ValueError("Boolean TensorIR data and comparisons are non-differentiable")
     inputs = _input_nodes(program)
     requested = _select_names(
@@ -1506,25 +1908,37 @@ def linearize(
 
         derivative_nodes = _real_derivative_nodes(program)
     else:
-        # Stop forward tangent traversal at stop_gradient boundaries while keeping
-        # stopped primal ancestors alive in the generated forward graph.
-        derivative_nodes = set()
-        pending_diff = list(selected_outputs.values())
-        while pending_diff:
-            current = pending_diff.pop()
-            if current in derivative_nodes:
-                continue
-            derivative_nodes.add(current)
-            if current.op != "stop_gradient":
-                pending_diff.extend(current.inputs)
+        derivative_nodes = diff_ancestors
+    poly_degrees = (
+        analyze_polynomial_degrees(program, set(requested))
+        if recognize_special_derivatives and not external_where
+        else {}
+    )
     tangents: dict[Node, Node | None] = {}
     generated_nodes = []
+    applied_special: list[dict[str, str]] = []
     for node in program.nodes:
         if node not in needed:
             continue
         if node not in derivative_nodes:
             continue
-        if node.op == "input":
+        if (
+            recognize_special_derivatives
+            and not external_where
+            and poly_degrees.get(node) == 0
+        ):
+            tangents[node] = None
+            continue
+        special_match = special_matches.get(node)
+        if special_match is not None:
+            tangent = emit_special_jvp(
+                special_match, [tangents.get(inp) for inp in special_match.inputs]
+            )
+            if tangent is not None:
+                applied_special.append(
+                    {"code": special_match.rule_code, "kind": special_match.kind}
+                )
+        elif node.op == "input":
             tangent = tangent_nodes.get(node.attrs["name"])
             if external_where and tangent is None:
                 tangent = _zero_like(node)
@@ -1597,6 +2011,11 @@ def linearize(
             "output_names": sorted(selected_outputs),
             "packed_inputs": program.provenance.get("packed_inputs", {}),
             "generation": "demand-driven",
+            **(
+                {"special_derivatives": applied_special}
+                if applied_special
+                else {}
+            ),
             **derivative_precision_provenance(program),
             **(
                 {
@@ -1620,7 +2039,7 @@ def linearize(
             ),
         },
     )
-    if external_where:
+    if external_where and not allow_higher_order_where:
         # The result is a first-order execution artifact, not a new AD input
         # space. Keep this boundary in typed feeds so reconstruction without
         # descriptive provenance cannot turn it into an unqualified higher order.
@@ -1653,6 +2072,9 @@ def transpose_program(
     max_elements: int = DEFAULT_MAX_ELEMENTS,
     allow_external_mask_where: bool = False,
     allow_comparison_where: bool = False,
+    allow_higher_order_where: bool = False,
+    recognize_special_derivatives: bool = True,
+    guard_singularities: bool = False,
 ) -> VJPProgram:
     """Generate a demand-driven reverse derivative :class:`Program`.
 
@@ -1661,14 +2083,25 @@ def transpose_program(
     are generated only for primal nodes on a path from a requested input to a
     requested output.
 
-    ``allow_comparison_where`` additionally admits primal comparison selectors,
-    propagating adjoints only through real branch edges.
+    Supports both real (``float32``/``float64``) and complex
+    (``complex64``/``complex128``, via exact R-linear / Wirtinger splitting)
+    programs, composable to arbitrary order.
 
-    ``allow_external_mask_where`` admits first-order fixed external Boolean
-    selectors on generic finite FP64 arrays. It preserves all live primal and
-    forward domains plus every requested cotangent feed. Native qualification
-    is the materializing CPU owner only; selectors have no adjoints.
+    ``recognize_special_derivatives`` (default ``True``) automatically detects
+    composite special derivatives (LogSumExp, Softplus, Sigmoid, SiLU,
+    LogAddExp, ``x * log(x)``, symmetric quadratic forms, and affine
+    zero-Hessian subgraphs). ``guard_singularities=True`` additionally
+    activates removable-singularity guards for ``sqrt(sum(x^2))``,
+    ``sin(x) / x``, and ``(exp(x) - 1) / x``. ``allow_higher_order_where=True``
+    permits arbitrary-order differentiation through ``where`` selectors.
     """
+    from .special_ad import (
+        emit_special_vjp,
+    )
+    from .special_ad import (
+        recognize_special_derivatives as _recognize_special,
+    )
+
     if not isinstance(program, Program):
         raise TypeError("transpose_program requires a Program")
     if type(max_elements) is not int or max_elements < 0:
@@ -1677,6 +2110,28 @@ def transpose_program(
         raise TypeError("allow_external_mask_where must be Boolean")
     if type(allow_comparison_where) is not bool:
         raise TypeError("allow_comparison_where must be Boolean")
+    if type(allow_higher_order_where) is not bool:
+        raise TypeError("allow_higher_order_where must be Boolean")
+    if type(recognize_special_derivatives) is not bool:
+        raise TypeError("recognize_special_derivatives must be Boolean")
+    if type(guard_singularities) is not bool:
+        raise TypeError("guard_singularities must be Boolean")
+    if allow_higher_order_where:
+        allow_external_mask_where = True
+        allow_comparison_where = True
+    if any(node.spec.is_complex for node in program.live_nodes):
+        return _transpose_complex(
+            program,
+            cotangent_outputs,
+            inputs=inputs,
+            packed=packed,
+            max_elements=max_elements,
+            allow_external_mask_where=allow_external_mask_where,
+            allow_comparison_where=allow_comparison_where,
+            allow_higher_order_where=allow_higher_order_where,
+            recognize_special_derivatives=recognize_special_derivatives,
+            guard_singularities=guard_singularities,
+        )
     primal_hash = program.logical_hash
     program, layouts = (
         _expand_packed_inputs(program, packed) if packed else (program, {})
@@ -1685,14 +2140,26 @@ def transpose_program(
         program.outputs, cotangent_outputs, "cotangent output"
     )
     needed = _ancestors(selected_outputs.values())
-    if any(node.spec.is_complex for node in program.live_nodes):
-        raise ValueError(
-            "complex TensorIR programs are not directly differentiable in real AD; "
-            "lower with lower_complex_to_real() first"
-        )
-    external_where = (allow_external_mask_where or allow_comparison_where) and any(
-        node.op == "where" for node in program.live_nodes
+    special_matches = (
+        _recognize_special(program, include_singularity_guards=guard_singularities)
+        if recognize_special_derivatives
+        else {}
     )
+    diff_ancestors: set[Node] = set()
+    _stack = list(selected_outputs.values())
+    while _stack:
+        cur = _stack.pop()
+        if cur in diff_ancestors:
+            continue
+        diff_ancestors.add(cur)
+        m = special_matches.get(cur)
+        if m is not None:
+            _stack.extend(m.inputs)
+        elif cur.op != "stop_gradient":
+            _stack.extend(cur.inputs)
+    external_where = (
+        allow_external_mask_where or allow_comparison_where
+    ) and any(node.op == "where" for node in program.live_nodes)
     if external_where:
         from .autodiff import _validate_reference_context
 
@@ -1710,7 +2177,7 @@ def transpose_program(
             raise ValueError(
                 "generated external-mask VJP does not admit packed or precision policies"
             )
-        if any(
+        if not allow_higher_order_where and any(
             program.provenance.get(key)
             for key in (
                 "external_mask_where_jvp",
@@ -1721,7 +2188,7 @@ def transpose_program(
         ):
             raise ValueError("higher-order external-mask generation is unsupported")
         needed = set(program.live_nodes)
-    elif any(node.spec.dtype == "bool" for node in needed):
+    elif any(node.spec.dtype == "bool" for node in diff_ancestors):
         raise ValueError("Boolean TensorIR data and comparisons are non-differentiable")
     differentiable = {
         name: node
@@ -1752,6 +2219,7 @@ def transpose_program(
         bar_terms.setdefault(node, []).append(cotangent)
     generated_nodes: list[Node] = list(cotangent_nodes)
     unwrapped_adds: set[Node] = set()
+    applied_special: list[dict[str, str]] = []
     for node in reversed(program.nodes):
         if node not in relevant or node.op in ("input", "constant"):
             continue
@@ -1762,6 +2230,22 @@ def transpose_program(
         assert bar is not None
         if len(terms) > 1:
             generated_nodes.append(bar)
+        special_match = special_matches.get(node)
+        if special_match is not None:
+            special_active = tuple(inp in relevant for inp in special_match.inputs)
+            special_contribs = emit_special_vjp(special_match, bar, special_active)
+            if any(c is not None for c in special_contribs):
+                applied_special.append(
+                    {"code": special_match.rule_code, "kind": special_match.kind}
+                )
+            for operand, contribution in zip(
+                special_match.inputs, special_contribs, strict=True
+            ):
+                if contribution is None:
+                    continue
+                generated_nodes.append(contribution)
+                bar_terms.setdefault(operand, []).append(contribution)
+            continue
         active = tuple(operand in relevant for operand in node.inputs)
         if external_where and node.op == "where":
             condition = node.inputs[0]
@@ -1845,6 +2329,11 @@ def transpose_program(
             "input_names": sorted(selected_inputs),
             "packed_inputs": program.provenance.get("packed_inputs", {}),
             "generation": "demand-driven",
+            **(
+                {"special_derivatives": applied_special}
+                if applied_special
+                else {}
+            ),
             **derivative_precision_provenance(program),
             **(
                 {
@@ -1868,7 +2357,7 @@ def transpose_program(
             ),
         },
     )
-    if external_where:
+    if external_where and not allow_higher_order_where:
         generated_program = _rebuild(
             generated_program,
             {

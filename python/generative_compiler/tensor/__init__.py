@@ -148,6 +148,14 @@ from .scf import (
     hf_force_program,
     weighted_density_program,
 )
+from .special_ad import (
+    SpecialDerivativeMatch,
+    StationarityReport,
+    analyze_polynomial_degrees,
+    detect_variational_stationarity,
+    hellmann_feynman_derivative,
+    recognize_special_derivatives,
+)
 from .types import Index, IndexSpace, Symmetry, TensorSpec
 
 if TYPE_CHECKING:
@@ -250,6 +258,8 @@ __all__ = [
     "Program",
     "RaggedAxisSpec",
     "RaggedStepSchedule",
+    "SpecialDerivativeMatch",
+    "StationarityReport",
     "Symmetry",
     "TensorSpec",
     "VJPProgram",
@@ -258,6 +268,7 @@ __all__ = [
     "add",
     "analyze_batch_schedule",
     "analyze_complexity",
+    "analyze_polynomial_degrees",
     "atan2",
     "block_sparse_from_ao_grid_layout",
     "block_sparse_from_screened_pairs",
@@ -276,6 +287,7 @@ __all__ = [
     "cubic_spline_1d",
     "density_program",
     "describe_precision",
+    "detect_variational_stationarity",
     "diis_extrapolation_program",
     "diis_gram_program",
     "diis_new_row_program",
@@ -288,6 +300,7 @@ __all__ = [
     "fock_composition_program",
     "gather",
     "grouped_einsum",
+    "hellmann_feynman_derivative",
     "hf_force_program",
     "imag_part",
     "indexed_gather",
@@ -312,6 +325,7 @@ __all__ = [
     "ragged_axis_from_segment_sizes",
     "real_part",
     "reassociate_einsums",
+    "recognize_special_derivatives",
     "reduce_sum",
     "reshape",
     "rewrite",

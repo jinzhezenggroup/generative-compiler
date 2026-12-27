@@ -259,6 +259,71 @@ def _match_silu_backward(
     """Verify ``dz_step`` is the exact Reverse-AD ``dh * dsilu(z)`` and return ``(dh_step, steps_set)``."""
     cur = _unwrap_identity_add(plan, dz_step)
     st = plan.steps[cur]
+    steps_set = {dz_step, cur}
+    walk = dz_step
+    while walk != cur:
+        steps_set.add(walk)
+        walk = plan.steps[walk].inputs[0]
+
+    # Form A (SAD004 primal-reusing SiLU derivative):
+    #   dz = dh * (sig * (1 + z * (1 - sig)))
+    if st.node.op == "multiply" and len(st.inputs) == 2:
+        for cand_dh, cand_dsilu in (
+            (st.inputs[0], st.inputs[1]),
+            (st.inputs[1], st.inputs[0]),
+        ):
+            ds_step = _unwrap_identity_add(plan, cand_dsilu)
+            st_ds = plan.steps[ds_step]
+            if st_ds.node.op != "multiply" or sig_step not in st_ds.inputs:
+                continue
+            inner_sum = (
+                st_ds.inputs[1] if st_ds.inputs[0] == sig_step else st_ds.inputs[0]
+            )
+            st_is = plan.steps[inner_sum]
+            if (
+                st_is.node.op != "add"
+                or len(st_is.inputs) != 2
+                or tuple(st_is.node.attrs["coefficients"]) != ((1, 1), (1, 1))
+            ):
+                continue
+            for one_cand, z_mul_cand in (
+                (st_is.inputs[0], st_is.inputs[1]),
+                (st_is.inputs[1], st_is.inputs[0]),
+            ):
+                if not _is_uniform_value(plan, uniform_constants, one_cand, 1.0):
+                    continue
+                st_zm = plan.steps[z_mul_cand]
+                if st_zm.node.op != "multiply" or z_step not in st_zm.inputs:
+                    continue
+                one_minus_s = (
+                    st_zm.inputs[1]
+                    if st_zm.inputs[0] == z_step
+                    else st_zm.inputs[0]
+                )
+                st_oms = plan.steps[one_minus_s]
+                if (
+                    st_oms.node.op == "add"
+                    and len(st_oms.inputs) == 2
+                    and tuple(st_oms.node.attrs["coefficients"]) == ((1, 1), (-1, 1))
+                    and _is_uniform_value(plan, uniform_constants, st_oms.inputs[0], 1.0)
+                    and st_oms.inputs[1] == sig_step
+                ):
+                    steps_set.update(
+                        {
+                            cand_dsilu,
+                            ds_step,
+                            inner_sum,
+                            one_cand,
+                            z_mul_cand,
+                            one_minus_s,
+                            st_oms.inputs[0],
+                        }
+                    )
+                    return cand_dh, steps_set
+        return None
+
+    # Form B (chain-rule SiLU backward):
+    #   dz = dh * sig + (-exp(-z) * scaled_bilinear(0, 0, dh * z, 1, den, den))
     if (
         st.node.op != "add"
         or len(st.inputs) != 2
@@ -267,11 +332,6 @@ def _match_silu_backward(
         return None
 
     t0, t1 = st.inputs
-    steps_set = {dz_step, cur}
-    walk = dz_step
-    while walk != cur:
-        steps_set.add(walk)
-        walk = plan.steps[walk].inputs[0]
 
     for cand_a, cand_b in ((t0, t1), (t1, t0)):
         st_a = plan.steps[cand_a]
