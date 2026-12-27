@@ -243,3 +243,76 @@ def test_remat_3bii_protects_mutable_static_arena_lifetime() -> None:
                 last_writer[w] = kn
 
     assert not clobbers, f"Rematerialized kernel read clobbered static_arena slot: {clobbers}"
+
+
+def test_torch_compile_backend_entry_point_and_options() -> None:
+    """Verify the ``torch_dynamo_backends`` entry point and ``torch.compile`` integration."""
+    import importlib.metadata
+    from pathlib import Path
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+        import tomli as tomllib  # type: ignore[no-redef]
+
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    cfg = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    ep_table = cfg["project"]["entry-points"]["torch_dynamo_backends"]
+    assert (
+        ep_table["generative_compiler"]
+        == "generative_compiler.torch_fx:torch_compile_backend"
+    )
+
+    torch = pytest.importorskip("torch")
+    from generative_compiler.torch_fx import torch_compile_backend
+
+    def fn(x, y):
+        return torch.sin(x) + x * y
+
+    x = torch.randn(4, 3, dtype=torch.float64)
+    y = torch.randn(4, 3, dtype=torch.float64)
+    expected = fn(x, y)
+
+    # Direct callable with options
+    compiled_fn = torch.compile(
+        fn,
+        backend=torch_compile_backend,
+        options={"default_float_dtype": "float64"},
+    )
+    torch.testing.assert_close(compiled_fn(x, y), expected, rtol=1e-12, atol=1e-12)
+
+    # Invalid options fail closed
+    with pytest.raises(ValueError, match="Unsupported generative_compiler torch.compile option"):
+        torch_compile_backend(None, [], options={"unknown_flag": True})
+    with pytest.raises(ValueError, match="default_float_dtype"):
+        torch_compile_backend(None, [], options={"default_float_dtype": "bfloat16"})
+    with pytest.raises(ValueError, match="Unsupported torch.compile mode"):
+        torch_compile_backend(None, [], mode="max-autotune")
+
+    # If the package metadata is installed in the active environment, verify
+    # PyTorch discovers ``backend="generative_compiler"`` automatically on both
+    # functional callables and nn.Module models.
+    eps = importlib.metadata.entry_points(group="torch_dynamo_backends")
+    if any(ep.name == "generative_compiler" for ep in eps):
+        assert "generative_compiler" in torch._dynamo.list_backends()
+        compiled_by_name = torch.compile(
+            fn,
+            backend="generative_compiler",
+            options={"default_float_dtype": "float64"},
+        )
+        torch.testing.assert_close(
+            compiled_by_name(x, y), expected, rtol=1e-12, atol=1e-12
+        )
+
+        torch.manual_seed(0)
+        mlp = torch.nn.Sequential(
+            torch.nn.Linear(8, 16),
+            torch.nn.SiLU(),
+            torch.nn.Linear(16, 1),
+        ).eval()
+        inp = torch.randn(5, 8)
+        compiled_mlp = torch.compile(mlp, backend="generative_compiler")
+        with torch.no_grad():
+            torch.testing.assert_close(
+                compiled_mlp(inp), mlp(inp), rtol=1e-5, atol=1e-5
+            )

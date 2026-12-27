@@ -1,7 +1,7 @@
-Frontends: Array API, PyTorch FX & TensorIR
-===========================================
+Frontends: Array API, PyTorch FX, JAX Jaxpr & TensorIR
+======================================================
 
-Generative Compiler accepts computations through three frontends—all lowering
+Generative Compiler accepts computations through four frontends—all lowering
 into the exact same immutable :class:`~generative_compiler.tensor.Program` IR
 so optimization, AD, and multi-backend codegen are 100% shared.
 
@@ -57,21 +57,31 @@ PyTorch ``nn.Module`` or functional models via
 Using ``torch.compile``
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-:func:`~generative_compiler.torch_fx.make_torch_compile_backend` plugs
-Generative Compiler directly into PyTorch's ``torch.compile``:
+Generative Compiler registers a ``torch_dynamo_backends`` entry point named
+``"generative_compiler"`` (:func:`~generative_compiler.torch_fx.torch_compile_backend`),
+so you can invoke ``torch.compile`` directly by name without extra imports:
 
 .. code-block:: python
 
    import torch
-   from generative_compiler.torch_fx import make_torch_compile_backend
 
    model = torch.nn.Sequential(
        torch.nn.Linear(8, 16),
        torch.nn.SiLU(),
        torch.nn.Linear(16, 1),
    )
-   compiled = torch.compile(model, backend=make_torch_compile_backend())
+   compiled = torch.compile(model, backend="generative_compiler")
    out = compiled(torch.randn(10, 8))
+
+   # Optional configuration via options=
+   compiled_f64 = torch.compile(
+       model.double(),
+       backend="generative_compiler",
+       options={"default_float_dtype": "float64"},
+   )
+
+You can also construct the backend callable explicitly with
+:func:`~generative_compiler.torch_fx.make_torch_compile_backend`.
 
 Direct Lowering to TensorIR for Higher-Order AD & AOT Export
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -115,7 +125,27 @@ PyTorch callable explicitly with
 All static PyTorch parameters captured during tracing are externalized in
 ``tracer.weights`` so they serialize directly into ``weights.bin``.
 
-3. Direct TensorIR Construction (``generative_compiler.tensor``)
+3. JAX ``ClosedJaxpr`` Frontend (``generative_compiler.jax_jaxpr``)
+-------------------------------------------------------------------
+
+Install with ``pip install "generative-compiler[jax]"`` to lower pure JAX /
+Flax / Haiku / Equinox functions via ``jax.make_jaxpr`` into symbolic TensorIR
+using :func:`~generative_compiler.jax_jaxpr.lower_jaxpr_to_tensor_ir` or
+export dynamic ``(N, E)`` edge-graph MLIPs with
+:func:`~generative_compiler.jax_jaxpr.trace_jax_edge_mlip`:
+
+.. code-block:: python
+
+   import jax.numpy as jnp
+   from generative_compiler.jax_jaxpr import trace_jax_edge_mlip
+
+   def pair_energy(edge_vec, dst_idx, src_idx, dst_type):
+       r2 = jnp.sum(edge_vec * edge_vec, axis=-1)
+       return jnp.sum(jnp.exp(-r2))
+
+   traced, spec = trace_jax_edge_mlip(pair_energy, rcut=5.0, species=["H", "O"])
+
+4. Direct TensorIR Construction (``generative_compiler.tensor``)
 ----------------------------------------------------------------
 
 When you need explicit index-space kinds (for example ``occupied``,
