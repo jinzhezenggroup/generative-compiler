@@ -18,6 +18,7 @@ import numpy as np
 
 from ..array_api.array import SymbolicArray
 from ..mlip.array_api_trace import ArrayApiTracer
+from ..tensor import ir as tensor_ir
 
 
 def _require_jax() -> typing.Any:
@@ -198,10 +199,14 @@ class JaxprLowerer:
                     return bool(c.item())
                 if target_dt == "int64":
                     return int(c.item())
+                if target_dt in ("complex64", "complex128"):
+                    return complex(c.item())
                 return float(c.item())
             np_dt = {
                 "float64": np.float64,
                 "float32": np.float32,
+                "complex64": np.complex64,
+                "complex128": np.complex128,
                 "bool": np.bool_,
                 "int64": np.int64,
             }[target_dt]
@@ -233,6 +238,12 @@ class JaxprLowerer:
             a_dt, b_dt = str(a.dtype), str(b.dtype)
             if a_dt == b_dt:
                 return a, b
+            if "complex128" in (a_dt, b_dt) or (
+                "complex64" in (a_dt, b_dt) and "float64" in (a_dt, b_dt)
+            ):
+                return self._cast_sym(a, "complex128"), self._cast_sym(b, "complex128")
+            if "complex64" in (a_dt, b_dt):
+                return self._cast_sym(a, "complex64"), self._cast_sym(b, "complex64")
             if "float64" in (a_dt, b_dt):
                 return self._cast_sym(a, "float64"), self._cast_sym(b, "float64")
             if "float32" in (a_dt, b_dt):
@@ -643,9 +654,25 @@ class JaxprLowerer:
 
         # --- Sub-jaxprs (jit / pjit / custom_jvp / custom_vjp / remat / scan) ---
         if name in ("jit", "pjit"):
-            if params.get("name") == "solve" and len(invals) == 2:
-                return [tr.solve(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))]
             sub = params["jaxpr"]
+            if params.get("name") == "solve" and len(invals) == 2:
+                # Only recognize JAX's own linalg.solve wrapper (which contains an LU
+                # or triangular_solve sub-equation), never arbitrary user functions named `solve`.
+                def _has_lu_or_trsm(jpr: typing.Any) -> bool:
+                    for eq in jpr.eqns:
+                        pn = eq.primitive.name
+                        if pn in ("lu", "triangular_solve", "getrf"):
+                            return True
+                        for sub_k in ("jaxpr", "call_jaxpr"):
+                            if sub_k in eq.params:
+                                nested = eq.params[sub_k]
+                                nested_j = nested.jaxpr if hasattr(nested, "jaxpr") else nested
+                                if _has_lu_or_trsm(nested_j):
+                                    return True
+                    return False
+
+                if _has_lu_or_trsm(sub.jaxpr):
+                    return [tr.solve(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))]
             return self._eval_jaxpr(sub.jaxpr, sub.consts, invals)
 
         if name in ("xla_call", "custom_jvp_call", "custom_vjp_call"):
@@ -1203,8 +1230,6 @@ class JaxprLowerer:
         if name == "complex":
             return tr.complex_compose(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))
         if name == "fft":
-            from ..tensor import ir as tensor_ir
-
             x = _ensure_sym(tr, invals[0])
             fft_type = params["fft_type"]
             fft_lengths = tuple(int(v) for v in params["fft_lengths"])
@@ -1240,11 +1265,22 @@ class JaxprLowerer:
                             f"_array_extent_{tail_len}", "matrix", tail_len
                         ),
                     )
-                    mirrored = SymbolicArray(
-                        tensor_ir.conjugate(
-                            tensor_ir.indexed_gather(x.node, last_ax, pos, tail_idx)
-                        )
+                    mirrored_node = tensor_ir.conjugate(
+                        tensor_ir.indexed_gather(x.node, last_ax, pos, tail_idx)
                     )
+                    for other_ax in axes[:-1]:
+                        n_other = x.shape[other_ax]
+                        if n_other > 1:
+                            neg_pos = (0, *range(n_other - 1, 0, -1))
+                            other_idx = Index(
+                                f"irfft_neg_{other_ax}_{n_other}",
+                                IndexSpace(
+                                    f"_array_extent_{n_other}", "matrix", n_other
+                                ),
+                            )
+                            mirrored_node = tensor_ir.indexed_gather(
+                                mirrored_node, other_ax, neg_pos, other_idx
+                            )
                     full_idx = Index(
                         f"irfft_full_{full_n}",
                         IndexSpace(
@@ -1252,7 +1288,7 @@ class JaxprLowerer:
                         ),
                     )
                     spec = SymbolicArray(
-                        tensor_ir.concat((x.node, mirrored.node), last_ax, full_idx)
+                        tensor_ir.concat((x.node, mirrored_node), last_ax, full_idx)
                     )
                 return tr.real(tr.ifft(spec, axes=axes, norm="backward"))
 
@@ -1285,8 +1321,26 @@ class JaxprLowerer:
             )
         if name == "eigh":
             a = _ensure_sym(tr, invals[0])
+            lower = bool(params.get("lower", True))
+            n = a.shape[-1]
+            tri_vals = tuple(
+                (1 if r >= c else 0) if lower else (1 if r <= c else 0)
+                for r in range(n)
+                for c in range(n)
+            )
+            strict_vals = tuple(
+                (1 if r > c else 0) if lower else (1 if r < c else 0)
+                for r in range(n)
+                for c in range(n)
+            )
+            tri_spec = tensor_ir.TensorSpec(
+                a.node.spec.indices[-2:], dtype=a.dtype, role="constant"
+            )
+            tri_m = SymbolicArray(tensor_ir.constant(tri_vals, tri_spec))
+            strict_m = SymbolicArray(tensor_ir.constant(strict_vals, tri_spec))
+            a_sym = a * tri_m + tr.matrix_transpose(a * strict_m)
             # JAX's eigh primitive returns (eigenvectors, eigenvalues).
-            return [tr.eigh_vectors(a), tr.eigh_values(a)]
+            return [tr.eigh_vectors(a_sym), tr.eigh_values(a_sym)]
 
         # --- N-D Convolution / Stencil ---
         if name == "conv_general_dilated":
@@ -1391,7 +1445,13 @@ def compile_jax_function(
     a callable accepting NumPy / JAX arrays directly without invoking XLA at
     runtime.
     """
-    from ..tensor import Program, optimize
+    from ..tensor import (
+        Program,
+        combine_complex_outputs,
+        lower_complex_to_real,
+        optimize,
+        split_complex_feeds,
+    )
     from ..tensor.native_jit import compile_and_load
 
     tr, out = lower_jaxpr_to_tensor_ir(
@@ -1402,10 +1462,15 @@ def compile_jax_function(
     is_tuple_out = isinstance(out, (tuple, list))
     out_items = tuple(out) if is_tuple_out else (out,)
     out_names = tuple(f"out_{i}" for i in range(len(out_items)))
-    outputs = {nm: item.node for nm, item in zip(out_names, out_items, strict=True)}
+    outputs = {
+        nm: _ensure_sym(tr, item, dtype=default_float_dtype).node
+        for nm, item in zip(out_names, out_items, strict=True)
+    }
     prog = optimize(Program(outputs))
+    has_complex = any(nd.spec.is_complex for nd in prog.live_nodes)
+    exec_prog = optimize(lower_complex_to_real(prog)) if has_complex else prog
     runner = compile_and_load(
-        prog,
+        exec_prog,
         backend=backend,
         weight_feeds=dict(tr.weights),
         target=target,
@@ -1416,12 +1481,24 @@ def compile_jax_function(
     def _call(*args: typing.Any) -> typing.Any:
         if len(args) != len(in_names):
             raise TypeError(f"Expected {len(in_names)} arguments, got {len(args)}")
-        feeds = {
-            nm: _as_np_array(val)
-            for nm, val in zip(in_names, args, strict=True)
-            if nm in runner.manifest["dynamic_inputs"]
+        raw_feeds = {
+            nm: _as_np_array(val) for nm, val in zip(in_names, args, strict=True)
         }
-        res = runner.run(feeds)
+        if has_complex:
+            real_feeds = split_complex_feeds(prog, raw_feeds)
+            feeds = {
+                k: v
+                for k, v in real_feeds.items()
+                if k in runner.manifest["dynamic_inputs"]
+            }
+            res = combine_complex_outputs(prog, runner.run(feeds))
+        else:
+            feeds = {
+                nm: val
+                for nm, val in raw_feeds.items()
+                if nm in runner.manifest["dynamic_inputs"]
+            }
+            res = runner.run(feeds)
         vals = tuple(res[nm] for nm in out_names)
         return vals if is_tuple_out else vals[0]
 

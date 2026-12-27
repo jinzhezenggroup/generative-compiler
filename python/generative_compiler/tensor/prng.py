@@ -66,9 +66,14 @@ def philox_uniform(
     """Open-interval ``(0, 1)`` uniform draws from Philox-4x32-10."""
     count = int(np.prod(shape)) if shape else 1
     u32 = philox4x32_10_u32(key, count, counter_offset=counter_offset)
-    # Map uint32 -> (0, 1) strictly inside (0, 1) so log(u) is always finite.
+    # Map uint32 -> strictly inside (0, 1); clamp float32 below 1.0f (0x1.fffffep-1f)
+    # so large u32 >= 0xFFFFFF80 never round up to 1.0f.
     u = (u32.astype(np.float64) + 0.5) * (1.0 / 4294967296.0)
-    return u.astype(np.dtype(dtype), copy=False).reshape(shape)
+    out = u.astype(np.dtype(dtype), copy=False)
+    if dtype == "float32":
+        max_f32 = np.float32(np.nextafter(np.float32(1.0), np.float32(0.0)))
+        out = np.minimum(out, max_f32)
+    return out.reshape(shape)
 
 
 def philox_normal(
@@ -129,7 +134,11 @@ inline void gc_dyn_prng_uniform(const std::int64_t* key, T* dst,
             const std::int64_t idx = b * 4LL + j;
             if (idx < count) {
                 const double u = (static_cast<double>(w[j]) + 0.5) * (1.0 / 4294967296.0);
-                dst[idx] = static_cast<T>(u);
+                T val = static_cast<T>(u);
+                if constexpr (sizeof(T) == 4) {
+                    if (val >= static_cast<T>(1.0f)) val = static_cast<T>(0x1.fffffep-1f);
+                }
+                dst[idx] = val;
             }
         }
     }
@@ -205,7 +214,11 @@ __global__ void gc_cuda_prng_uniform_kernel(const int64_t* __restrict__ key,
     const int64_t idx = b * 4LL + j;
     if (idx < count) {
       const double u = (static_cast<double>(w[j]) + 0.5) * (1.0 / 4294967296.0);
-      dst[idx] = static_cast<T>(u);
+      T val = static_cast<T>(u);
+      if constexpr (sizeof(T) == 4) {
+        if (val >= static_cast<T>(1.0f)) val = static_cast<T>(0x1.fffffep-1f);
+      }
+      dst[idx] = val;
     }
   }
 }

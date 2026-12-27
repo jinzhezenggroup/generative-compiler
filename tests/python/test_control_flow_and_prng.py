@@ -275,3 +275,54 @@ def test_while_loop_program_newton_sqrt_and_vjp(tmp_path: Path) -> None:
     )
     # Initial guess sensitivity vanishes at the converged fixed point!
     assert abs(float(vjp_res.grad_init_carry["x"])) < 1e-10
+
+
+def test_scan_shared_output_non_diff_output_and_prng_bounds() -> None:
+    """Verify shared carry/ys cotangent accumulation, non-diff scan outputs, and PRNG bounds."""
+    import pytest
+    from generative_compiler.tensor.prng import philox_uniform
+
+    # 1. ScanProgram where carry_outputs and ys_outputs share an output name + bool output
+    c_in = input_tensor("c", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
+    x_in = input_tensor("x", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
+    c_next = add(c_in, x_in)
+    flag = compare("greater", c_next, constant(0, TensorSpec((), dtype="float64", role="constant")))
+    scan = ScanProgram(
+        body=Program({"s": c_next, "pos": flag}),
+        carry_inputs=("c",),
+        carry_outputs=("s",),
+        xs_inputs=("x",),
+        ys_outputs=("s", "pos"),
+    )
+    xs_val = np.array([1.0, 2.0, -0.5], dtype=np.float64)
+    c0 = np.array(0.5, dtype=np.float64)
+    # Loss = final_carry("s") + sum(ys["s"]); dLoss/dc0 = 1 (final) + 3 (all 3 steps) = 4
+    vjp_res = vjp_scan(
+        scan,
+        {"c": c0},
+        {"c": np.array(1.0, dtype=np.float64)},
+        xs={"x": xs_val},
+        cotangents_ys={"s": np.ones(3, dtype=np.float64)},
+    )
+    np.testing.assert_allclose(vjp_res.grad_init_carry["c"], 4.0, atol=1e-12)
+    np.testing.assert_allclose(vjp_res.grad_xs["x"], [4.0, 3.0, 2.0], atol=1e-12)
+
+    fwd_jvp, d_final, d_ys = jvp_scan(
+        scan,
+        {"c": c0},
+        {"c": np.array(1.0, dtype=np.float64)},
+        xs={"x": xs_val},
+        tangents_xs={"x": np.zeros(3, dtype=np.float64)},
+    )
+    assert fwd_jvp.ys["pos"].dtype == np.bool_
+    np.testing.assert_allclose(d_final["c"], 1.0, atol=1e-12)
+    np.testing.assert_allclose(d_ys["s"], [1.0, 1.0, 1.0], atol=1e-12)
+
+    # 2. float32 philox_uniform strictly < 1.0f & counter >= 2**64 rejected
+    u32 = philox_uniform(np.array([0, 0], dtype=np.int64), (1024,), dtype="float32", counter_offset=0)
+    assert u32.dtype == np.float32
+    assert np.all((u32 >= 0.0) & (u32 < 1.0))
+    k_ax = Index("k", IndexSpace("key", "matrix", 2))
+    k_in = input_tensor("k", TensorSpec((k_ax,), dtype="int64", role="input"))
+    with pytest.raises(ValueError, match="counter"):
+        prng_uniform(k_in, (k_ax,), counter=1 << 64)

@@ -39,6 +39,7 @@ from .ir import (
     TRANSCENDENTALS,
     Node,
     _execution_power_exponent,
+    _generic_spec,
     add,
     atan2,
     broadcast,
@@ -48,6 +49,7 @@ from .ir import (
     complex_compose,
     concat,
     concat_ranges,
+    conjugate,
     constant,
     conv_nd,
     conv_nd_transpose,
@@ -392,21 +394,42 @@ def _tri_mask_node(
 
 
 def _eigh_reciprocal_gap(w: Node, mat_spec: TensorSpec) -> Node:
-    """Build smooth F[..., k, j] = 1 / (w[..., j] - w[..., k]) for k != j, 0 on diag."""
+    """Build F[..., k, j] = 1 / (w[..., j] - w[..., k]) when k != j and w_j != w_k, else 0."""
     rank = len(mat_spec.indices)
     n = mat_spec.indices[-1].extent
     batch_axes = tuple(range(rank - 2))
     w_j = broadcast(w, mat_spec.indices, (*batch_axes, rank - 1))
     w_k = broadcast(w, mat_spec.indices, (*batch_axes, rank - 2))
     diff = add(w_j, w_k, coefficients=(1, -1))
-    eye_vals = tuple(1 if r == c else 0 for r in range(n) for c in range(n))
+    # `compare`/`where` require generic index domains; temporarily re-index
+    # scientific domains to positional generic axes if needed.
+    is_generic = _generic_spec(mat_spec)
+    work_indices = (
+        mat_spec.indices
+        if is_generic
+        else tuple(
+            Index(
+                f"_eigh_g{i}",
+                IndexSpace(f"_array_extent_{idx.extent}", "matrix", idx.extent),
+            )
+            for i, idx in enumerate(mat_spec.indices)
+        )
+    )
+    work_diff = diff if is_generic else reshape(diff, work_indices)
+    zero_s = constant(0, TensorSpec(dtype=mat_spec.dtype, role="constant"))
+    one_s = constant(1, TensorSpec(dtype=mat_spec.dtype, role="constant"))
+    zero_m = broadcast(zero_s, work_indices, ())
+    one_m = broadcast(one_s, work_indices, ())
     off_vals = tuple(0 if r == c else 1 for r in range(n) for c in range(n))
-    base_spec = TensorSpec(mat_spec.indices[-2:], dtype=mat_spec.dtype, role="constant")
-    eye_2d = constant(eye_vals, base_spec)
+    base_spec = TensorSpec(work_indices[-2:], dtype=mat_spec.dtype, role="constant")
     off_2d = constant(off_vals, base_spec)
-    eye = eye_2d if rank == 2 else broadcast(eye_2d, mat_spec.indices, (rank - 2, rank - 1))
-    off = off_2d if rank == 2 else broadcast(off_2d, mat_spec.indices, (rank - 2, rank - 1))
-    return divide(off, add(diff, eye, coefficients=(1, 1)))
+    off = off_2d if rank == 2 else broadcast(off_2d, work_indices, (rank - 2, rank - 1))
+    # Guard both diagonal and degenerate off-diagonal pairs (diff == 0) from 0/0 or 1/0.
+    zero_mask = compare("equal", work_diff, zero_m)
+    safe_diff = where(zero_mask, one_m, work_diff)
+    safe_num = where(zero_mask, zero_m, off)
+    f_work = divide(safe_num, safe_diff)
+    return f_work if is_generic else reshape(f_work, mat_spec.indices)
 
 
 def _conv_nd_grad_weight_graph(
@@ -437,11 +460,14 @@ def _conv_nd_grad_weight_graph(
         strict=True,
     ):
         i_max = (o_sz - 1) * s - pl + (k_sz - 1) * dil
+        if i_max < 0:
+            zero_s = constant(0, TensorSpec(dtype=w_spec.dtype, role="constant"))
+            return broadcast(zero_s, w_spec.indices, ())
         if i_max < d_sz - 1:
-            end = max(1, i_max + 1)
+            end = i_max + 1
             ranges.append((0, end))
             need_slice = True
-            adj_pad.append((pl, max(0, i_max + 1 - end)))
+            adj_pad.append((pl, 0))
         else:
             ranges.append((0, d_sz))
             adj_pad.append((pl, i_max - (d_sz - 1)))
@@ -1162,18 +1188,49 @@ def _vjp_graph(
         strides = node.attrs["strides"]
         padding = node.attrs["padding"]
         dilations = node.attrs["dilations"]
-        bar_y = (
-            conv_nd(
-                bar,
-                w_nd,
-                strides=strides,
-                padding=padding,
-                dilations=dilations,
-                out_indices=y_nd.spec.indices,
-            )
-            if active[0]
-            else None
-        )
+        bar_y: Node | None = None
+        if active[0]:
+            ranges_b: list[tuple[int, int]] = [
+                (0, bar.spec.indices[0].extent),
+                (0, bar.spec.indices[1].extent),
+            ]
+            need_slice_b = False
+            adj_pad_b: list[tuple[int, int]] = []
+            zero_y_g = False
+            for d_sz, k_sz, o_sz, s, (pl, _ph), dil in zip(
+                bar.spec.shape[2:],
+                w_nd.spec.shape[2:],
+                y_nd.spec.shape[2:],
+                strides,
+                padding,
+                dilations,
+                strict=True,
+            ):
+                eff_k = (k_sz - 1) * dil + 1
+                need_end = (o_sz - 1) * s - pl + eff_k
+                if need_end <= 0:
+                    zero_y_g = True
+                    break
+                if need_end < d_sz:
+                    ranges_b.append((0, need_end))
+                    need_slice_b = True
+                    adj_pad_b.append((pl, 0))
+                else:
+                    ranges_b.append((0, d_sz))
+                    adj_pad_b.append((pl, need_end - d_sz))
+            if zero_y_g:
+                zero_s = constant(0, TensorSpec(dtype=y_nd.spec.dtype, role="constant"))
+                bar_y = broadcast(zero_s, y_nd.spec.indices, ())
+            else:
+                bar_eff = slice_tensor(bar, tuple(ranges_b)) if need_slice_b else bar
+                bar_y = conv_nd(
+                    bar_eff,
+                    w_nd,
+                    strides=strides,
+                    padding=tuple(adj_pad_b),
+                    dilations=dilations,
+                    out_indices=y_nd.spec.indices,
+                )
         bar_w = (
             _conv_nd_grad_weight_graph(bar, y_nd, w_nd.spec, strides, padding, dilations)
             if active[1]
@@ -1571,6 +1628,14 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
     if node.op in ("fft", "ifft"):
         fn = fft if node.op == "fft" else ifft
         return fn(inputs[0], axes=node.attrs["axes"], norm=str(node.attrs["norm"]))
+    if node.op == "real":
+        return real_part(inputs[0])
+    if node.op == "imag":
+        return imag_part(inputs[0])
+    if node.op == "conjugate":
+        return conjugate(inputs[0])
+    if node.op == "complex_compose":
+        return complex_compose(inputs[0], inputs[1])
     if node.op == "cholesky":
         return cholesky(inputs[0])
     if node.op == "triangular_solve":

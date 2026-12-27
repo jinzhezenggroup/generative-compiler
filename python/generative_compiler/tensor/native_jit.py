@@ -23,8 +23,10 @@ from pathlib import Path
 
 import numpy as np
 
+from generative_compiler.common.cuda_target import normalize_cuda_architecture
 from generative_compiler.common.paths import asset_path
 
+from .cpu_resident_dynamic_emit import _parse_dynamic_axis_spec
 from .dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE, compile_dynamic_program
 
 if typing.TYPE_CHECKING:
@@ -89,12 +91,17 @@ int {prefix}jit_load_weights(void* ptr, const void* blob, std::size_t nbytes) {{
 
 int {prefix}jit_prepare(void* ptr, const std::int64_t* sym_extents, int n_syms) {{
   std::int64_t dummy = 0;
-  const std::int64_t* syms = (sym_extents != nullptr) ? sym_extents : &dummy;
+  const std::int64_t* syms =
+      (sym_extents != nullptr) ? sym_extents : ((n_syms == 0) ? &dummy : nullptr);
   return {prefix}cuda_prepare(static_cast<{prefix}CudaContext*>(ptr), syms, n_syms);
 }}
 
 void* {prefix}jit_slot_ptr(void* ptr, int slot_id) {{
   return {prefix}cuda_slot_ptr(static_cast<{prefix}CudaContext*>(ptr), slot_id);
+}}
+
+std::size_t {prefix}jit_slot_bytes(void* ptr, int slot_id) {{
+  return {prefix}cuda_slot_bytes(static_cast<{prefix}CudaContext*>(ptr), slot_id);
 }}
 
 int {prefix}jit_copy_in(void* ptr, int slot_id, const void* src, std::size_t nbytes,
@@ -118,18 +125,25 @@ int {prefix}jit_copy_out(void* ptr, int slot_id, void* dst, std::size_t nbytes,
 }}
 
 int {prefix}jit_run(void* ptr, void* stream_ptr, int sync) {{
+  auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  int rc = {prefix}cuda_eval(static_cast<{prefix}CudaContext*>(ptr), stream, true);
+  int rc = {prefix}cuda_eval(ctx, stream, true);
   if (rc != 0) return rc;
+  if (cudaGetLastError() != cudaSuccess) return -97;
   if (sync) {{
     if (cudaStreamSynchronize(stream) != cudaSuccess) return -99;
+    int lerr = {prefix}cuda_last_error(ctx);
+    if (lerr != 0) return lerr;
   }}
   return 0;
 }}
 
-int {prefix}jit_sync(void* stream_ptr) {{
+int {prefix}jit_sync(void* ptr, void* stream_ptr) {{
+  auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  return (cudaStreamSynchronize(stream) == cudaSuccess) ? 0 : -1;
+  if (cudaStreamSynchronize(stream) != cudaSuccess) return -1;
+  int lerr = {prefix}cuda_last_error(ctx);
+  return lerr;
 }}
 
 }}  // extern "C"
@@ -220,7 +234,7 @@ class CompiledDynamicProgram:
         program_hash: str,
         input_specs: dict[str, tuple[tuple[int, ...], str]],
         output_specs: dict[str, tuple[tuple[int, ...], str]],
-        dynamic_axes: Mapping[str, Mapping[int, str]],
+        dynamic_axes: Mapping[str, Mapping[int, tuple[str, int]]],
         symbol_order: tuple[str, ...],
     ) -> None:
         self.backend = backend
@@ -242,83 +256,91 @@ class CompiledDynamicProgram:
     def _bind_symbols(self) -> None:
         p = self.prefix
         lib = self._lib
-        if self.backend == "cpu":
-            self._fn_create = getattr(lib, f"{p}model_create")
-            self._fn_create.restype = ctypes.c_void_p
-            self._fn_destroy = getattr(lib, f"{p}model_destroy")
-            self._fn_destroy.argtypes = [ctypes.c_void_p]
-            self._fn_load_weights = getattr(lib, f"{p}model_load_weights")
-            self._fn_load_weights.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-            ]
-            self._fn_load_weights.restype = ctypes.c_int
-            self._fn_prepare = getattr(lib, f"{p}model_prepare")
-            self._fn_prepare.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-            ]
-            self._fn_prepare.restype = ctypes.c_int
-            self._fn_slot_ptr = getattr(lib, f"{p}model_slot_ptr")
-            self._fn_slot_ptr.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-            self._fn_slot_ptr.restype = ctypes.c_void_p
-            self._fn_slot_bytes = getattr(lib, f"{p}model_slot_bytes")
-            self._fn_slot_bytes.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-            self._fn_slot_bytes.restype = ctypes.c_size_t
-            self._fn_run = getattr(lib, f"{p}model_run")
-            self._fn_run.argtypes = [ctypes.c_void_p]
-            self._fn_run.restype = ctypes.c_int
-        else:
-            self._fn_create = getattr(lib, f"{p}jit_create")
-            self._fn_create.restype = ctypes.c_void_p
-            self._fn_destroy = getattr(lib, f"{p}jit_destroy")
-            self._fn_destroy.argtypes = [ctypes.c_void_p]
-            self._fn_load_weights = getattr(lib, f"{p}jit_load_weights")
-            self._fn_load_weights.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-            ]
-            self._fn_load_weights.restype = ctypes.c_int
-            self._fn_prepare = getattr(lib, f"{p}jit_prepare")
-            self._fn_prepare.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int,
-            ]
-            self._fn_prepare.restype = ctypes.c_int
-            self._fn_copy_in = getattr(lib, f"{p}jit_copy_in")
-            self._fn_copy_in.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_int,
-                ctypes.c_void_p,
-            ]
-            self._fn_copy_in.restype = ctypes.c_int
-            self._fn_copy_out = getattr(lib, f"{p}jit_copy_out")
-            self._fn_copy_out.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_int,
-                ctypes.c_void_p,
-            ]
-            self._fn_copy_out.restype = ctypes.c_int
-            self._fn_run = getattr(lib, f"{p}jit_run")
-            self._fn_run.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int,
-            ]
-            self._fn_run.restype = ctypes.c_int
-            self._fn_sync = getattr(lib, f"{p}jit_sync")
-            self._fn_sync.argtypes = [ctypes.c_void_p]
-            self._fn_sync.restype = ctypes.c_int
+        with _MEM_CACHE_LOCK:
+            if self.backend == "cpu":
+                self._fn_create = getattr(lib, f"{p}model_create")
+                self._fn_create.argtypes = []
+                self._fn_create.restype = ctypes.c_void_p
+                self._fn_destroy = getattr(lib, f"{p}model_destroy")
+                self._fn_destroy.argtypes = [ctypes.c_void_p]
+                self._fn_destroy.restype = None
+                self._fn_load_weights = getattr(lib, f"{p}model_load_weights")
+                self._fn_load_weights.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                self._fn_load_weights.restype = ctypes.c_int
+                self._fn_prepare = getattr(lib, f"{p}model_prepare")
+                self._fn_prepare.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                self._fn_prepare.restype = ctypes.c_int
+                self._fn_slot_ptr = getattr(lib, f"{p}model_slot_ptr")
+                self._fn_slot_ptr.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                self._fn_slot_ptr.restype = ctypes.c_void_p
+                self._fn_slot_bytes = getattr(lib, f"{p}model_slot_bytes")
+                self._fn_slot_bytes.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                self._fn_slot_bytes.restype = ctypes.c_size_t
+                self._fn_run = getattr(lib, f"{p}model_run")
+                self._fn_run.argtypes = [ctypes.c_void_p]
+                self._fn_run.restype = ctypes.c_int
+            else:
+                self._fn_create = getattr(lib, f"{p}jit_create")
+                self._fn_create.argtypes = []
+                self._fn_create.restype = ctypes.c_void_p
+                self._fn_destroy = getattr(lib, f"{p}jit_destroy")
+                self._fn_destroy.argtypes = [ctypes.c_void_p]
+                self._fn_destroy.restype = None
+                self._fn_load_weights = getattr(lib, f"{p}jit_load_weights")
+                self._fn_load_weights.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                self._fn_load_weights.restype = ctypes.c_int
+                self._fn_prepare = getattr(lib, f"{p}jit_prepare")
+                self._fn_prepare.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                ]
+                self._fn_prepare.restype = ctypes.c_int
+                self._fn_slot_bytes = getattr(lib, f"{p}jit_slot_bytes")
+                self._fn_slot_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                self._fn_slot_bytes.restype = ctypes.c_size_t
+                self._fn_copy_in = getattr(lib, f"{p}jit_copy_in")
+                self._fn_copy_in.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                ]
+                self._fn_copy_in.restype = ctypes.c_int
+                self._fn_copy_out = getattr(lib, f"{p}jit_copy_out")
+                self._fn_copy_out.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                ]
+                self._fn_copy_out.restype = ctypes.c_int
+                self._fn_run = getattr(lib, f"{p}jit_run")
+                self._fn_run.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                ]
+                self._fn_run.restype = ctypes.c_int
+                self._fn_sync = getattr(lib, f"{p}jit_sync")
+                self._fn_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                self._fn_sync.restype = ctypes.c_int
 
     def _init_context(self, weights_blob: bytes) -> None:
         ctx = self._fn_create()
@@ -352,6 +374,9 @@ class CompiledDynamicProgram:
                 f"Expected {len(self.symbol_order)} symbol extents {self.symbol_order}, "
                 f"got {sym_values}"
             )
+        # Invalidate cached symbols before calling prepare so an OOM failure
+        # cannot leave stale _last_syms after native arena deallocation.
+        self._last_syms = None
         if self.backend == "cpu":
             if sym_values:
                 arr = (ctypes.c_int32 * len(sym_values))(*sym_values)
@@ -385,8 +410,14 @@ class CompiledDynamicProgram:
             if name not in shapes:
                 continue
             shp = shapes[name]
-            for ax, sym in axis_map.items():
-                val = int(shp[ax])
+            for ax, (sym, factor) in axis_map.items():
+                raw_dim = int(shp[ax])
+                if raw_dim % factor != 0:
+                    raise ValueError(
+                        f"Runtime extent {raw_dim} on input {name!r} axis {ax} is not "
+                        f"divisible by symbolic factor {factor} for {sym!r}"
+                    )
+                val = raw_dim // factor
                 if sym in resolved and resolved[sym] != val:
                     raise ValueError(
                         f"Inconsistent runtime extent for symbol {sym!r}: "
@@ -462,6 +493,10 @@ class CompiledDynamicProgram:
                         )
                     if nbytes > 0:
                         dst = self._fn_slot_ptr(self._ctx, slot)
+                        if not dst or not ptr:
+                            raise RuntimeError(
+                                f"Null buffer pointer copying input {name!r}"
+                            )
                         ctypes.memmove(dst, ptr, nbytes)
                 rc = self._fn_run(self._ctx)
                 if rc != 0:
@@ -479,6 +514,10 @@ class CompiledDynamicProgram:
                         )
                     if nbytes > 0:
                         src = self._fn_slot_ptr(self._ctx, slot)
+                        if not src or not ptr:
+                            raise RuntimeError(
+                                f"Null buffer pointer copying output {name!r}"
+                            )
                         ctypes.memmove(ptr, src, nbytes)
             else:
                 stream_arg = ctypes.c_void_p(stream)
@@ -486,6 +525,11 @@ class CompiledDynamicProgram:
                     if name not in dyn_in:
                         continue
                     slot = int(dyn_in[name]["slot"])
+                    expected = int(self._fn_slot_bytes(self._ctx, slot))
+                    if nbytes != expected:
+                        raise ValueError(
+                            f"CUDA input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                        )
                     rc = self._fn_copy_in(
                         self._ctx,
                         slot,
@@ -498,11 +542,16 @@ class CompiledDynamicProgram:
                         raise RuntimeError(
                             f"CUDA copy-in failed for input {name!r} (rc={rc})"
                         )
-                rc = self._fn_run(self._ctx, stream_arg, 1 if sync else 0)
+                rc = self._fn_run(self._ctx, stream_arg, 0)
                 if rc != 0:
                     raise RuntimeError(f"Native CUDA execution failed (rc={rc})")
                 for name, (ptr, nbytes, is_dev) in outputs.items():
                     slot = int(out_meta[name]["slot"])
+                    expected = int(self._fn_slot_bytes(self._ctx, slot))
+                    if nbytes != expected:
+                        raise ValueError(
+                            f"CUDA output {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                        )
                     rc = self._fn_copy_out(
                         self._ctx,
                         slot,
@@ -515,11 +564,11 @@ class CompiledDynamicProgram:
                         raise RuntimeError(
                             f"CUDA copy-out failed for output {name!r} (rc={rc})"
                         )
-                if sync and any(not is_dev for _, _, is_dev in outputs.values()):
-                    rc = self._fn_sync(stream_arg)
+                if sync:
+                    rc = self._fn_sync(self._ctx, stream_arg)
                     if rc != 0:
                         raise RuntimeError(
-                            f"CUDA stream synchronize failed after copy-out (rc={rc})"
+                            f"CUDA synchronize / device execution check failed (rc={rc})"
                         )
 
     def run(
@@ -535,10 +584,22 @@ class CompiledDynamicProgram:
         for name in dyn_in:
             if name not in feeds:
                 raise KeyError(f"Missing required runtime input {name!r}")
-            _, expected_dtype = self.input_specs[name]
-            arr = np.ascontiguousarray(feeds[name], dtype=_dtype_to_numpy(expected_dtype))
+            expected_shape, expected_dtype = self.input_specs[name]
+            raw = np.asarray(feeds[name], dtype=_dtype_to_numpy(expected_dtype))
+            if raw.ndim != len(expected_shape):
+                raise ValueError(
+                    f"Input {name!r} rank mismatch: got {raw.ndim} ({raw.shape}), "
+                    f"expected rank {len(expected_shape)}"
+                )
+            dyn_ax_map = self.dynamic_axes.get(name, {})
+            for ax, (got_d, exp_d) in enumerate(zip(raw.shape, expected_shape, strict=True)):
+                if ax not in dyn_ax_map and got_d != exp_d:
+                    raise ValueError(
+                        f"Input {name!r} static axis {ax} mismatch: got {got_d}, expected {exp_d}"
+                    )
+            arr = raw if raw.flags.c_contiguous else np.ascontiguousarray(raw)
             arrays[name] = arr
-            shapes[name] = arr.shape
+            shapes[name] = raw.shape
         syms = self.infer_sym_extents(shapes, sym_extents)
 
         in_ptrs = {
@@ -567,26 +628,6 @@ class CompiledDynamicProgram:
             self.close()
         except Exception:
             pass
-
-
-_CUDART_LIB: ctypes.CDLL | None = None
-
-
-def _cuda_stream_synchronize(stream: int) -> None:
-    global _CUDART_LIB
-    if _CUDART_LIB is None:
-        for name in ("libcudart.so", "libcudart.so.12", "libcudart.so.11"):
-            try:
-                _CUDART_LIB = ctypes.CDLL(name)
-                _CUDART_LIB.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
-                _CUDART_LIB.cudaStreamSynchronize.restype = ctypes.c_int
-                break
-            except OSError:
-                continue
-    if _CUDART_LIB is not None:
-        rc = _CUDART_LIB.cudaStreamSynchronize(ctypes.c_void_p(stream))
-        if rc != 0:
-            raise RuntimeError(f"cudaStreamSynchronize failed (rc={rc})")
 
 
 def compile_and_load(
@@ -646,9 +687,12 @@ def compile_and_load(
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
         h = hashlib.sha256()
-        h.update(b"cpu_v1\0")
+        h.update(b"cpu_v2\0")
         h.update(cxx.encode("utf-8"))
         h.update(b"mt" if threaded_cpu else b"st")
+        runtime_hdr = Path(tensor_inc) / "cpu_resident_runtime.hpp"
+        if runtime_hdr.is_file():
+            h.update(runtime_hdr.read_bytes())
         h.update(source_text.encode("utf-8"))
         build_key = h.hexdigest()[:24]
 
@@ -687,11 +731,11 @@ def compile_and_load(
         source_text = bundle.cuda_source  # type: ignore[union-attr]
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
-        arch = target.replace("sm_", "")
+        norm_arch = normalize_cuda_architecture(target)
         h = hashlib.sha256()
-        h.update(b"cuda_v1\0")
+        h.update(b"cuda_v2\0")
         h.update(nvcc.encode("utf-8"))
-        h.update(arch.encode("utf-8"))
+        h.update(norm_arch.encode("utf-8"))
         h.update(source_text.encode("utf-8"))
         build_key = h.hexdigest()[:24]
 
@@ -703,7 +747,7 @@ def compile_and_load(
                 "--shared",
                 "-Xcompiler",
                 "-fPIC",
-                f"-arch=sm_{arch}",
+                f"-arch={norm_arch}",
                 "-I",
                 tensor_inc,
                 str(src),
@@ -732,10 +776,10 @@ def compile_and_load(
         name: (tuple(nd.spec.shape), nd.spec.dtype)
         for name, nd in program.outputs.items()
     }
-    norm_dyn_axes: dict[str, dict[int, str]] = {}
+    norm_dyn_axes: dict[str, dict[int, tuple[str, int]]] = {}
     for inp_name, ax_map in (dynamic_axes or {}).items():
         norm_dyn_axes[inp_name] = {
-            int(ax): (spec if isinstance(spec, str) else spec[0])
+            int(ax): _parse_dynamic_axis_spec(spec)
             for ax, spec in ax_map.items()
         }
     return CompiledDynamicProgram(

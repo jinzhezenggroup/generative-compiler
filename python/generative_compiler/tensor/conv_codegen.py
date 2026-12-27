@@ -104,7 +104,10 @@ def conv_nd_transpose_numpy(
     ndim = len(output_spatial)
 
     pad_shapes = tuple(
-        d + pl + ph for d, (pl, ph) in zip(output_spatial, padding, strict=True)
+        max(d + pl + ph, (o - 1) * s + (k - 1) * dil + 1)
+        for d, o, k, s, (pl, ph), dil in zip(
+            output_spatial, y_sp, k_sp, strides, padding, dilations, strict=True
+        )
     )
     x_pad = np.zeros((n_batch, c_in, *pad_shapes), dtype=np.float64)
 
@@ -163,7 +166,8 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
                            std::int64_t O0, std::int64_t O1, std::int64_t O2,
                            std::int64_t S0, std::int64_t S1, std::int64_t S2,
                            std::int64_t P0, std::int64_t P1, std::int64_t P2,
-                           std::int64_t L0, std::int64_t L1, std::int64_t L2) noexcept {
+                           std::int64_t L0, std::int64_t L1, std::int64_t L2,
+                           int* err, int step_id) noexcept {
     const std::int64_t x_d12 = D1 * D2;
     const std::int64_t x_cd = Ci * D0 * x_d12;
     const std::int64_t w_k12 = K1 * K2;
@@ -199,7 +203,12 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
                                 }
                             }
                         }
-                        yco[o0 * y_o12 + o1 * O2 + o2] = static_cast<T>(acc);
+                        const T out_v = static_cast<T>(acc);
+                        if (!std::isfinite(out_v)) {
+                            if (err && *err == 0) *err = step_id + 1;
+                            return;
+                        }
+                        yco[o0 * y_o12 + o1 * O2 + o2] = out_v;
                     }
                 }
             }
@@ -215,7 +224,8 @@ inline void gc_dyn_conv_nd_transpose(const T* y, const T* w, T* x,
                                      std::int64_t O0, std::int64_t O1, std::int64_t O2,
                                      std::int64_t S0, std::int64_t S1, std::int64_t S2,
                                      std::int64_t P0, std::int64_t P1, std::int64_t P2,
-                                     std::int64_t L0, std::int64_t L1, std::int64_t L2) noexcept {
+                                     std::int64_t L0, std::int64_t L1, std::int64_t L2,
+                                     int* err, int step_id) noexcept {
     const std::int64_t x_d12 = D1 * D2;
     const std::int64_t x_cd = Ci * D0 * x_d12;
     const std::int64_t w_k12 = K1 * K2;
@@ -256,7 +266,12 @@ inline void gc_dyn_conv_nd_transpose(const T* y, const T* w, T* x,
                                 }
                             }
                         }
-                        xci[i0 * x_d12 + i1 * D2 + i2] = static_cast<T>(acc);
+                        const T out_v = static_cast<T>(acc);
+                        if (!std::isfinite(out_v)) {
+                            if (err && *err == 0) *err = step_id + 1;
+                            return;
+                        }
+                        xci[i0 * x_d12 + i1 * D2 + i2] = out_v;
                     }
                 }
             }

@@ -998,7 +998,8 @@ def _jvp_eigh_vectors(
     diff = w[..., None, :] - w[..., :, None]
     n = w.shape[-1]
     eye = np.eye(n, dtype=np.float64)
-    f_mat = np.where(eye != 0.0, 0.0, 1.0 / np.where(eye != 0.0, 1.0, diff))
+    zero_mask = (eye != 0.0) | (diff == 0.0)
+    f_mat = np.where(zero_mask, 0.0, 1.0 / np.where(zero_mask, 1.0, diff))
     vt_da_v = np.swapaxes(v, -1, -2) @ da_sym @ v
     dv = v @ (f_mat * vt_da_v)
     return np.asarray(dv, dtype=node.spec.dtype)
@@ -1547,7 +1548,8 @@ def _vjp_eigh_vectors(
     diff = w[..., None, :] - w[..., :, None]
     n = w.shape[-1]
     eye = np.eye(n, dtype=np.float64)
-    f_mat = np.where(eye != 0.0, 0.0, 1.0 / np.where(eye != 0.0, 1.0, diff))
+    zero_mask = (eye != 0.0) | (diff == 0.0)
+    f_mat = np.where(zero_mask, 0.0, 1.0 / np.where(zero_mask, 1.0, diff))
     m_mat = f_mat * (np.swapaxes(v, -1, -2) @ bar_v)
     g = v @ m_mat @ np.swapaxes(v, -1, -2)
     bar_a = 0.5 * (g + np.swapaxes(g, -1, -2))
@@ -1578,9 +1580,11 @@ def _conv_nd_grad_weight_numpy(
         x.shape[2:], k_spatial, bar_y.shape[2:], strides, padding, dilations, strict=True
     ):
         i_max = (o_sz - 1) * s - pl + (k_sz - 1) * dil
+        if i_max < 0:
+            return np.zeros((bar_y.shape[1], x.shape[1], *k_spatial), dtype=x.dtype)
         if i_max < d_sz - 1:
-            sl_list.append(slice(0, max(1, i_max + 1)))
-            ph_eff = max(0, i_max + 1 - max(1, i_max + 1))
+            sl_list.append(slice(0, i_max + 1))
+            ph_eff = 0
         else:
             sl_list.append(slice(None))
             ph_eff = i_max - (d_sz - 1)
@@ -1629,12 +1633,34 @@ def _vjp_conv_nd_transpose(
     strides = tuple(node.attrs["strides"])
     padding = tuple(node.attrs["padding"])
     dilations = tuple(node.attrs["dilations"])
-    bar_y = conv_nd_numpy(
-        bar,
-        w,
-        strides=strides,
-        padding=padding,
-        dilations=dilations,
+    # Align bar spatial extent / right padding so conv_nd produces exact y.shape[2:].
+    sl_list: list[slice] = [slice(None), slice(None)]
+    adj_pad: list[tuple[int, int]] = []
+    zero_y = False
+    for d_sz, k_sz, o_sz, s, (pl, _ph), dil in zip(
+        bar.shape[2:], w.shape[2:], y.shape[2:], strides, padding, dilations, strict=True
+    ):
+        eff_k = (k_sz - 1) * dil + 1
+        need_end = (o_sz - 1) * s - pl + eff_k
+        if need_end <= 0:
+            zero_y = True
+            break
+        if need_end < d_sz:
+            sl_list.append(slice(0, need_end))
+            adj_pad.append((pl, 0))
+        else:
+            sl_list.append(slice(None))
+            adj_pad.append((pl, need_end - d_sz))
+    bar_y = (
+        np.zeros_like(y)
+        if zero_y
+        else conv_nd_numpy(
+            bar[tuple(sl_list)],
+            w,
+            strides=strides,
+            padding=tuple(adj_pad),
+            dilations=dilations,
+        )
     )
     bar_w = _conv_nd_grad_weight_numpy(bar, y, w.shape[2:], strides, padding, dilations)
     return [

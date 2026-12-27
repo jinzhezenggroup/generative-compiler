@@ -295,3 +295,77 @@ def test_linalg_frontends_array_api_torch_and_jax(tmp_path: Path) -> None:
     np.testing.assert_allclose(w_j, np.asarray(w_r), atol=1e-4, rtol=1e-4)
     comp_jax._generative_compiler_runner.close()
     assert jax is not None and einsum is not None
+
+
+def test_linalg_review_regressions(tmp_path: Path) -> None:
+    """Verify degenerate eigh AD, scale-invariant Jacobi, UPLO/lower, uniform const, and JAX solve name."""
+    from fractions import Fraction
+
+    from generative_compiler.tensor import constant
+    from generative_compiler.tensor import solve as ir_solve
+    from generative_compiler.tensor.native_jit import compile_and_load
+
+    # 1. Degenerate eigenvalues in eigh_vectors JVP/VJP must remain finite (no 1/0 NaN)
+    r_idx = Index("r", IndexSpace("n", "matrix", 3))
+    c_idx = Index("c", IndexSpace("n", "matrix", 3))
+    a_nd = input_tensor("a", TensorSpec((r_idx, c_idx), dtype="float64", role="parameter", differentiable=True))
+    v_nd = eigh_vectors(a_nd)
+    loss_v = reduce_sum(multiply(v_nd, v_nd), (0, 1))
+    prog_deg = Program({"loss": loss_v})
+    a_deg = np.diag([1.0, 1.0, 5.0])
+    vjp_deg = transpose_program(prog_deg, ("loss",), inputs=("a",))
+    s_name = next(iter(vjp_deg.input_map))
+    g_name = next(iter(vjp_deg.output_map))
+    grad_a = execute(vjp_deg.program, {"a": a_deg, s_name: np.array(1.0)}).outputs[g_name]
+    assert np.all(np.isfinite(grad_a))
+
+    # 2. Scale-invariant Jacobi on tiny 1e-16 SPD matrix + uniform constant operand to solve
+    a_tiny = 1e-16 * np.array([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.0]], dtype=np.float64)
+    rhs_c = constant((Fraction(1, 2),) * 3, TensorSpec((r_idx,), dtype="float64", role="constant"))
+    a_in = input_tensor("a", TensorSpec((r_idx, c_idx), dtype="float64", role="input"))
+    prog_nat = Program({"w": eigh_values(a_in), "v": eigh_vectors(a_in), "x": ir_solve(a_in, rhs_c)})
+    exe = compile_and_load(prog_nat, backend="cpu", cache_dir=str(tmp_path))
+    try:
+        out = exe.run({"a": a_tiny})
+        np.testing.assert_allclose(out["w"], np.linalg.eigvalsh(a_tiny), rtol=1e-10, atol=1e-26)
+        V = out["v"]
+        np.testing.assert_allclose(V @ np.diag(out["w"]) @ V.T, a_tiny, rtol=1e-10, atol=1e-26)
+        np.testing.assert_allclose(out["x"], np.linalg.solve(a_tiny, np.full(3, 0.5)), rtol=1e-10)
+    finally:
+        exe.close()
+
+    # 3. UPLO="U" in PyTorch eigh & lower=False in JAX eigh on non-symmetric input
+    asym = np.array([[4.0, 2.0, -1.0], [99.0, 5.0, 0.5], [-50.0, 30.0, 6.0]], dtype=np.float64)
+    torch = pytest.importorskip("torch")
+    from generative_compiler.torch_fx import lower_fx_to_tensor_ir
+
+    prog_u, _ = lower_fx_to_tensor_ir(
+        lambda m: torch.linalg.eigh(m, UPLO="U")[0],
+        (torch.tensor(asym),),
+        input_names=("m",),
+        default_float_dtype="float64",
+    )
+    w_u = execute(prog_u, {"m": asym}).outputs["out"]
+    np.testing.assert_allclose(w_u, torch.linalg.eigh(torch.tensor(asym), UPLO="U")[0].numpy(), atol=1e-12)
+
+    # 4. User @jax.jit function named `solve` must NOT be hijacked + JAX eigh(UPLO="U")
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from generative_compiler.jax_jaxpr import lower_jaxpr_to_tensor_ir
+
+    asym32 = asym.astype(np.float32)
+    _, sym_eigh_u = lower_jaxpr_to_tensor_ir(lambda m: jnp.linalg.eigh(m, UPLO="U")[0], (asym32,))
+    w_ju = execute(Program({"out": sym_eigh_u.node}), {"arg_0": asym32}).outputs["out"]
+    np.testing.assert_allclose(
+        w_ju, np.asarray(jnp.linalg.eigh(jnp.asarray(asym32), UPLO="U")[0]), atol=1e-4, rtol=1e-4
+    )
+
+    @jax.jit
+    def solve(a, b):
+        return a + b
+
+    a32 = np.eye(3, dtype=np.float32)
+    b32 = np.ones((3, 3), dtype=np.float32) * 2.0
+    _, sym_add = lower_jaxpr_to_tensor_ir(lambda x, y: solve(x, y), (a32, b32))
+    out_add = execute(Program({"out": sym_add.node}), {"arg_0": a32, "arg_1": b32}).outputs["out"]
+    np.testing.assert_allclose(out_add, a32 + b32, atol=1e-6)

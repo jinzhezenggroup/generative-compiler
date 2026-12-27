@@ -180,3 +180,94 @@ def test_execute_parity_smoke() -> None:
     x = input_tensor("x", TensorSpec((i,), dtype="float64", role="input"))
     res = execute(Program({"y": add(x, x)}), {"x": np.array([1.0, 2.0, 3.0])})
     np.testing.assert_allclose(res.outputs["y"], [2.0, 4.0, 6.0])
+
+
+def test_native_jit_dynamic_factor_and_static_shape_validation(tmp_path: Path) -> None:
+    """Verify (symbol, factor) dynamic axes and static shape/rank validation in native_jit."""
+    from generative_compiler.tensor.native_jit import compile_and_load
+
+    ax_2n = Index("n2", IndexSpace("two_n", "batch", 6))
+    ax_k = Index("k", IndexSpace("feat", "matrix", 3))
+    x = input_tensor("x", TensorSpec((ax_2n, ax_k), dtype="float64", role="input"))
+    prog = Program({"y": add(x, x)})
+
+    exe = compile_and_load(
+        prog,
+        backend="cpu",
+        symbol_order=("N",),
+        dynamic_axes={"x": {0: ("N", 2)}},
+        cache_dir=str(tmp_path),
+    )
+    try:
+        arr = np.arange(30, dtype=np.float64).reshape(10, 3)  # N=5 -> 2*N=10
+        out = exe.run({"x": arr})["y"]
+        np.testing.assert_allclose(out, 2.0 * arr)
+        with pytest.raises(ValueError, match="static axis"):
+            exe.run({"x": np.zeros((10, 4), dtype=np.float64)})
+        with pytest.raises(ValueError, match="rank mismatch"):
+            exe.run({"x": np.zeros((10,), dtype=np.float64)})
+    finally:
+        exe.close()
+
+
+def test_torch_compile_pruned_grad_fft_backward_and_fp16_fallback(tmp_path: Path) -> None:
+    """Verify pruned requires_grad inputs, complex/FFT backward, and fp16 interpreter fallback."""
+    torch = pytest.importorskip("torch")
+
+    # 1. Unused requires_grad input must receive None gradient (not crash)
+    def fn_pruned(x: torch.Tensor, unused: torch.Tensor) -> torch.Tensor:
+        return (x * x).sum()
+
+    compiled_pruned = torch.compile(
+        fn_pruned,
+        backend="generative_compiler",
+        options={
+            "default_float_dtype": "float64",
+            "execution": "native_cpu",
+            "enable_autograd": True,
+            "cache_dir": str(tmp_path),
+        },
+    )
+    x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, requires_grad=True)
+    unused = torch.tensor([4.0, 5.0], dtype=torch.float64, requires_grad=True)
+    compiled_pruned(x, unused).backward()
+    torch.testing.assert_close(x.grad, 2.0 * x.detach())
+    assert unused.grad is None
+
+    # 2. Backward through torch.fft.rfft / complex arithmetic (exercises _rebuild_node)
+    def fn_fft(a: torch.Tensor, wr: torch.Tensor, wi: torch.Tensor) -> torch.Tensor:
+        af = torch.fft.rfft(a, dim=-1)
+        wf = torch.complex(wr, wi)
+        y = torch.fft.irfft(af * wf, n=8, dim=-1)
+        return (y * y).sum()
+
+    compiled_fft = torch.compile(
+        fn_fft,
+        backend="generative_compiler",
+        options={
+            "default_float_dtype": "float64",
+            "execution": "interpreter",
+            "enable_autograd": True,
+        },
+    )
+    a1 = torch.randn(2, 8, dtype=torch.float64, requires_grad=True)
+    wr1 = torch.randn(5, dtype=torch.float64, requires_grad=True)
+    wi1 = torch.randn(5, dtype=torch.float64, requires_grad=True)
+    a2 = a1.detach().clone().requires_grad_(True)
+    wr2 = wr1.detach().clone().requires_grad_(True)
+    wi2 = wi1.detach().clone().requires_grad_(True)
+    compiled_fft(a1, wr1, wi1).backward()
+    fn_fft(a2, wr2, wi2).backward()
+    torch.testing.assert_close(a1.grad, a2.grad, atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(wr1.grad, wr2.grad, atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(wi1.grad, wi2.grad, atol=1e-10, rtol=1e-10)
+
+    # 3. float16 input in interpreter fallback must cast cleanly instead of failing dtype check
+    compiled_fp16 = torch.compile(
+        lambda t: t * 2.0 + 1.0,
+        backend="generative_compiler",
+        options={"default_float_dtype": "float32", "execution": "interpreter"},
+    )
+    t16 = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
+    y16 = compiled_fp16(t16)
+    torch.testing.assert_close(y16.float(), t16.float() * 2.0 + 1.0, atol=1e-3, rtol=1e-3)

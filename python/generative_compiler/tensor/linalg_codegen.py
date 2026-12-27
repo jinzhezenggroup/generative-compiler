@@ -36,10 +36,20 @@ inline void gc_dyn_batched_cholesky(const T* a_in, T* l_out, std::int64_t batch,
                         if (err && *err == 0) *err = step_id + 1;
                         return;
                     }
-                    l[i * n + j] = static_cast<T>(std::sqrt(sum));
+                    const T diag_t = static_cast<T>(std::sqrt(sum));
+                    if (!(diag_t > static_cast<T>(0)) || !std::isfinite(diag_t)) {
+                        if (err && *err == 0) *err = step_id + 1;
+                        return;
+                    }
+                    l[i * n + j] = diag_t;
                 } else {
                     const double diag = static_cast<double>(l[j * n + j]);
-                    l[i * n + j] = static_cast<T>(sum / diag);
+                    const T off_t = static_cast<T>(sum / diag);
+                    if (!std::isfinite(off_t)) {
+                        if (err && *err == 0) *err = step_id + 1;
+                        return;
+                    }
+                    l[i * n + j] = off_t;
                 }
             }
         }
@@ -77,11 +87,12 @@ inline void gc_dyn_batched_triangular_solve(const T* a_in, const T* b_in, T* x_o
                         }
                         acc /= diag;
                     }
-                    if (!std::isfinite(acc)) {
+                    const T out_v = static_cast<T>(acc);
+                    if (!std::isfinite(acc) || !std::isfinite(out_v)) {
                         if (err && *err == 0) *err = step_id + 1;
                         return;
                     }
-                    x[i * nrhs + c] = static_cast<T>(acc);
+                    x[i * nrhs + c] = out_v;
                 }
             } else {
                 for (std::int64_t i = n - 1; i >= 0; --i) {
@@ -100,11 +111,12 @@ inline void gc_dyn_batched_triangular_solve(const T* a_in, const T* b_in, T* x_o
                         }
                         acc /= diag;
                     }
-                    if (!std::isfinite(acc)) {
+                    const T out_v = static_cast<T>(acc);
+                    if (!std::isfinite(acc) || !std::isfinite(out_v)) {
                         if (err && *err == 0) *err = step_id + 1;
                         return;
                     }
-                    x[i * nrhs + c] = static_cast<T>(acc);
+                    x[i * nrhs + c] = out_v;
                 }
             }
         }
@@ -117,8 +129,20 @@ inline void gc_dyn_batched_lu_solve(const T* a_in, const T* b_in, T* x_out,
                                     std::int64_t nrhs, int* err, int step_id) {
     const std::int64_t nn = n * n;
     const std::int64_t nk = n * nrhs;
-    std::vector<double> lu(static_cast<std::size_t>(nn));
-    std::vector<double> rhs_buf(static_cast<std::size_t>(nk));
+    std::vector<double> lu;
+    std::vector<double> rhs_buf;
+#if defined(__cpp_exceptions)
+    try {
+        lu.resize(static_cast<std::size_t>(nn));
+        rhs_buf.resize(static_cast<std::size_t>(nk));
+    } catch (const std::bad_alloc&) {
+        if (err && *err == 0) *err = -4;
+        return;
+    }
+#else
+    lu.resize(static_cast<std::size_t>(nn));
+    rhs_buf.resize(static_cast<std::size_t>(nk));
+#endif
     for (std::int64_t b = 0; b < batch; ++b) {
         const T* a = a_in + b * nn;
         const T* rhs = b_in + b * nk;
@@ -166,12 +190,13 @@ inline void gc_dyn_batched_lu_solve(const T* a_in, const T* b_in, T* x_out,
                            rhs_buf[static_cast<std::size_t>(j * nrhs + c)];
                 }
                 acc /= lu[static_cast<std::size_t>(i * n + i)];
-                if (!std::isfinite(acc)) {
+                const T out_v = static_cast<T>(acc);
+                if (!std::isfinite(acc) || !std::isfinite(out_v)) {
                     if (err && *err == 0) *err = step_id + 1;
                     return;
                 }
                 rhs_buf[static_cast<std::size_t>(i * nrhs + c)] = acc;
-                x[i * nrhs + c] = static_cast<T>(acc);
+                x[i * nrhs + c] = out_v;
             }
         }
     }
@@ -182,9 +207,23 @@ inline void gc_dyn_batched_eigh(const T* a_in, T* out, std::int64_t batch,
                                 std::int64_t n, bool want_vectors,
                                 int* err, int step_id) {
     const std::int64_t nn = n * n;
-    std::vector<double> d_mat(static_cast<std::size_t>(nn));
-    std::vector<double> v_mat(static_cast<std::size_t>(nn));
-    std::vector<std::int64_t> order(static_cast<std::size_t>(n));
+    std::vector<double> d_mat;
+    std::vector<double> v_mat;
+    std::vector<std::int64_t> order;
+#if defined(__cpp_exceptions)
+    try {
+        d_mat.resize(static_cast<std::size_t>(nn));
+        v_mat.resize(static_cast<std::size_t>(nn));
+        order.resize(static_cast<std::size_t>(n));
+    } catch (const std::bad_alloc&) {
+        if (err && *err == 0) *err = -4;
+        return;
+    }
+#else
+    d_mat.resize(static_cast<std::size_t>(nn));
+    v_mat.resize(static_cast<std::size_t>(nn));
+    order.resize(static_cast<std::size_t>(n));
+#endif
     for (std::int64_t b = 0; b < batch; ++b) {
         const T* a = a_in + b * nn;
         for (std::int64_t i = 0; i < n; ++i) {
@@ -199,18 +238,18 @@ inline void gc_dyn_batched_eigh(const T* a_in, T* out, std::int64_t batch,
                 v_mat[static_cast<std::size_t>(i * n + j)] = (i == j) ? 1.0 : 0.0;
             }
         }
-        // Cyclic Jacobi sweeps until off-diagonal norm reaches machine precision.
+        // Cyclic Jacobi sweeps until no off-diagonal pair requires rotation (scale-invariant).
         for (int sweep = 0; sweep < 100; ++sweep) {
-            double max_off = 0.0;
+            bool rotated = false;
             for (std::int64_t p = 0; p < n; ++p) {
                 for (std::int64_t q = p + 1; q < n; ++q) {
                     const double apq = d_mat[static_cast<std::size_t>(p * n + q)];
                     const double abs_apq = std::fabs(apq);
-                    if (abs_apq > max_off) max_off = abs_apq;
                     if (abs_apq <= 1e-15 * (std::fabs(d_mat[static_cast<std::size_t>(p * n + p)]) +
                                             std::fabs(d_mat[static_cast<std::size_t>(q * n + q)]) + 1e-300)) {
                         continue;
                     }
+                    rotated = true;
                     const double app = d_mat[static_cast<std::size_t>(p * n + p)];
                     const double aqq = d_mat[static_cast<std::size_t>(q * n + q)];
                     const double tau = (aqq - app) / (2.0 * apq);
@@ -244,7 +283,7 @@ inline void gc_dyn_batched_eigh(const T* a_in, T* out, std::int64_t batch,
                     }
                 }
             }
-            if (max_off <= 1e-15) break;
+            if (!rotated) break;
         }
         for (std::int64_t i = 0; i < n; ++i) order[static_cast<std::size_t>(i)] = i;
         std::sort(order.begin(), order.end(), [&](std::int64_t lhs, std::int64_t rhs) {
@@ -283,7 +322,8 @@ CUDA_LINALG_HELPERS = r"""
 template <typename T>
 __global__ void gc_cuda_batched_cholesky_kernel(const T* __restrict__ a_in,
                                                 T* __restrict__ l_out,
-                                                int64_t batch, int n) {
+                                                int64_t batch, int n,
+                                                int* __restrict__ d_err) {
   const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= batch) return;
   const int64_t nn = static_cast<int64_t>(n) * n;
@@ -297,9 +337,23 @@ __global__ void gc_cuda_batched_cholesky_kernel(const T* __restrict__ a_in,
         sum -= static_cast<double>(l[i * n + k]) * static_cast<double>(l[j * n + k]);
       }
       if (i == j) {
-        l[i * n + j] = static_cast<T>(sqrt(sum > 0.0 ? sum : 0.0));
+        if (!(sum > 0.0) || !isfinite(sum)) {
+          if (d_err) atomicCAS(d_err, 0, 1);
+          return;
+        }
+        const T diag_t = static_cast<T>(sqrt(sum));
+        if (!(diag_t > static_cast<T>(0)) || !isfinite(static_cast<double>(diag_t))) {
+          if (d_err) atomicCAS(d_err, 0, 1);
+          return;
+        }
+        l[i * n + j] = diag_t;
       } else {
-        l[i * n + j] = static_cast<T>(sum / static_cast<double>(l[j * n + j]));
+        const T off_t = static_cast<T>(sum / static_cast<double>(l[j * n + j]));
+        if (!isfinite(static_cast<double>(off_t))) {
+          if (d_err) atomicCAS(d_err, 0, 1);
+          return;
+        }
+        l[i * n + j] = off_t;
       }
     }
   }
@@ -310,7 +364,8 @@ __global__ void gc_cuda_batched_trsm_kernel(const T* __restrict__ a_in,
                                             const T* __restrict__ b_in,
                                             T* __restrict__ x_out,
                                             int64_t batch, int n, int nrhs,
-                                            int lower, int transpose_a, int unit_diag) {
+                                            int lower, int transpose_a, int unit_diag,
+                                            int* __restrict__ d_err) {
   const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= batch) return;
   const int64_t nn = static_cast<int64_t>(n) * n;
@@ -328,8 +383,20 @@ __global__ void gc_cuda_batched_trsm_kernel(const T* __restrict__ a_in,
                                           : static_cast<double>(a[i * n + k]);
           acc -= a_ik * static_cast<double>(x[k * nrhs + c]);
         }
-        if (!unit_diag) acc /= static_cast<double>(a[i * n + i]);
-        x[i * nrhs + c] = static_cast<T>(acc);
+        if (!unit_diag) {
+          const double diag = static_cast<double>(a[i * n + i]);
+          if (diag == 0.0 || !isfinite(diag)) {
+            if (d_err) atomicCAS(d_err, 0, 2);
+            return;
+          }
+          acc /= diag;
+        }
+        const T out_v = static_cast<T>(acc);
+        if (!isfinite(acc) || !isfinite(static_cast<double>(out_v))) {
+          if (d_err) atomicCAS(d_err, 0, 2);
+          return;
+        }
+        x[i * nrhs + c] = out_v;
       }
     } else {
       for (int i = n - 1; i >= 0; --i) {
@@ -339,8 +406,20 @@ __global__ void gc_cuda_batched_trsm_kernel(const T* __restrict__ a_in,
                                           : static_cast<double>(a[i * n + k]);
           acc -= a_ik * static_cast<double>(x[k * nrhs + c]);
         }
-        if (!unit_diag) acc /= static_cast<double>(a[i * n + i]);
-        x[i * nrhs + c] = static_cast<T>(acc);
+        if (!unit_diag) {
+          const double diag = static_cast<double>(a[i * n + i]);
+          if (diag == 0.0 || !isfinite(diag)) {
+            if (d_err) atomicCAS(d_err, 0, 2);
+            return;
+          }
+          acc /= diag;
+        }
+        const T out_v = static_cast<T>(acc);
+        if (!isfinite(acc) || !isfinite(static_cast<double>(out_v))) {
+          if (d_err) atomicCAS(d_err, 0, 2);
+          return;
+        }
+        x[i * nrhs + c] = out_v;
       }
     }
   }
@@ -350,14 +429,17 @@ template <typename T, int N, int NRHS>
 __global__ void gc_cuda_batched_lu_solve_kernel(const T* __restrict__ a_in,
                                                 const T* __restrict__ b_in,
                                                 T* __restrict__ x_out,
-                                                int64_t batch) {
+                                                int64_t batch,
+                                                int* __restrict__ d_err) {
   const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= batch) return;
   double lu[N * N];
   double rb[N * NRHS];
-  const T* a = a_in + b * (N * N);
-  const T* rhs = b_in + b * (N * NRHS);
-  T* x = x_out + b * (N * NRHS);
+  const int64_t nn = static_cast<int64_t>(N) * N;
+  const int64_t nk = static_cast<int64_t>(N) * NRHS;
+  const T* a = a_in + b * nn;
+  const T* rhs = b_in + b * nk;
+  T* x = x_out + b * nk;
   for (int idx = 0; idx < N * N; ++idx) lu[idx] = static_cast<double>(a[idx]);
   for (int idx = 0; idx < N * NRHS; ++idx) rb[idx] = static_cast<double>(rhs[idx]);
   for (int k = 0; k < N; ++k) {
@@ -366,6 +448,10 @@ __global__ void gc_cuda_batched_lu_solve_kernel(const T* __restrict__ a_in,
     for (int i = k + 1; i < N; ++i) {
       double v = fabs(lu[i * N + k]);
       if (v > max_v) { max_v = v; piv = i; }
+    }
+    if (max_v == 0.0 || !isfinite(max_v)) {
+      if (d_err) atomicCAS(d_err, 0, 3);
+      return;
     }
     if (piv != k) {
       for (int j = k; j < N; ++j) {
@@ -388,8 +474,13 @@ __global__ void gc_cuda_batched_lu_solve_kernel(const T* __restrict__ a_in,
       double acc = rb[i * NRHS + c];
       for (int j = i + 1; j < N; ++j) acc -= lu[i * N + j] * rb[j * NRHS + c];
       acc /= lu[i * N + i];
+      const T out_v = static_cast<T>(acc);
+      if (!isfinite(acc) || !isfinite(static_cast<double>(out_v))) {
+        if (d_err) atomicCAS(d_err, 0, 3);
+        return;
+      }
       rb[i * NRHS + c] = acc;
-      x[i * NRHS + c] = static_cast<T>(acc);
+      x[i * NRHS + c] = out_v;
     }
   }
 }
@@ -397,26 +488,33 @@ __global__ void gc_cuda_batched_lu_solve_kernel(const T* __restrict__ a_in,
 template <typename T, int N, bool WANT_VECS>
 __global__ void gc_cuda_batched_eigh_kernel(const T* __restrict__ a_in,
                                             T* __restrict__ out,
-                                            int64_t batch) {
+                                            int64_t batch,
+                                            int* __restrict__ d_err) {
   const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= batch) return;
   double dm[N * N];
-  double vm[WANT_VECS ? (N * N) : 1];
-  const T* a = a_in + b * (N * N);
+  [[maybe_unused]] double vm[WANT_VECS ? (N * N) : 1];
+  const int64_t nn = static_cast<int64_t>(N) * N;
+  const T* a = a_in + b * nn;
   for (int i = 0; i < N; ++i) {
     for (int j = 0; j < N; ++j) {
-      dm[i * N + j] = 0.5 * (static_cast<double>(a[i * N + j]) + static_cast<double>(a[j * N + i]));
+      const double sym = 0.5 * (static_cast<double>(a[i * N + j]) + static_cast<double>(a[j * N + i]));
+      if (!isfinite(sym)) {
+        if (d_err) atomicCAS(d_err, 0, 4);
+        return;
+      }
+      dm[i * N + j] = sym;
       if constexpr (WANT_VECS) vm[i * N + j] = (i == j) ? 1.0 : 0.0;
     }
   }
   for (int sweep = 0; sweep < 100; ++sweep) {
-    double max_off = 0.0;
+    bool rotated = false;
     for (int p = 0; p < N; ++p) {
       for (int q = p + 1; q < N; ++q) {
         const double apq = dm[p * N + q];
         const double abs_apq = fabs(apq);
-        if (abs_apq > max_off) max_off = abs_apq;
         if (abs_apq <= 1e-15 * (fabs(dm[p * N + p]) + fabs(dm[q * N + q]) + 1e-300)) continue;
+        rotated = true;
         const double app = dm[p * N + p];
         const double aqq = dm[q * N + q];
         const double tau = (aqq - app) / (2.0 * apq);
@@ -447,7 +545,7 @@ __global__ void gc_cuda_batched_eigh_kernel(const T* __restrict__ a_in,
         }
       }
     }
-    if (max_off <= 1e-15) break;
+    if (!rotated) break;
   }
   int order[N];
   for (int i = 0; i < N; ++i) order[i] = i;
@@ -459,10 +557,10 @@ __global__ void gc_cuda_batched_eigh_kernel(const T* __restrict__ a_in,
     }
   }
   if constexpr (!WANT_VECS) {
-    T* w = out + b * N;
+    T* w = out + b * static_cast<int64_t>(N);
     for (int j = 0; j < N; ++j) w[j] = static_cast<T>(dm[order[j] * N + order[j]]);
   } else {
-    T* vo = out + b * (N * N);
+    T* vo = out + b * nn;
     for (int j = 0; j < N; ++j) {
       const int sj = order[j];
       int max_r = 0;

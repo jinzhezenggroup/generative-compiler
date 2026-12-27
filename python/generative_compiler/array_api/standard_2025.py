@@ -1022,19 +1022,44 @@ def irfft_1d(
     ax = axis + arr.ndim if axis < 0 else axis
     m = arr.shape[ax]
     full_n = (2 * (m - 1)) if n is None else int(n)
-    tail_len = full_n - m
-    if tail_len < 0:
-        raise ValueError(f"irfft output length {full_n} is smaller than input length {m}")
-    if tail_len == 0:
-        spec = arr
-    else:
-        work = (
-            arr
-            if _ns._is_generic_array(arr)
-            else SymbolicArray(
-                tensor_ir.reshape(arr.node, _ns._generic_indices(arr.shape))
-            )
+    if full_n < 1:
+        raise ValueError(f"irfft output length must be >= 1, got {full_n}")
+    if not arr.node.spec.is_complex:
+        c_dt = "complex64" if arr.dtype == "float32" else "complex128"
+        arr = SymbolicArray(tensor_ir.cast(arr.node, c_dt))
+    work = (
+        arr
+        if _ns._is_generic_array(arr)
+        else SymbolicArray(
+            tensor_ir.reshape(arr.node, _ns._generic_indices(arr.shape))
         )
+    )
+    half = full_n // 2 + 1
+    if m > half:
+        ranges = tuple(
+            (0, half) if d == ax else (0, work.shape[d]) for d in range(work.ndim)
+        )
+        work = SymbolicArray(tensor_ir.slice_tensor(work.node, ranges))
+    elif m < half:
+        pad_len = half - m
+        pad_shape = tuple(
+            pad_len if d == ax else work.shape[d] for d in range(work.ndim)
+        )
+        z_real = tensor_ir.constant(
+            0, TensorSpec(dtype=work.node.spec.real_dtype, role="constant")
+        )
+        z_c = tensor_ir.cast(z_real, work.dtype)
+        z_pad = tensor_ir.broadcast(z_c, _ns._generic_indices(pad_shape), ())
+        half_idx = tensor_ir.Index(
+            f"irfft_half_{half}",
+            _ns._generic_space(half),
+        )
+        work = SymbolicArray(tensor_ir.concat((work.node, z_pad), ax, half_idx))
+
+    tail_len = full_n - half
+    if tail_len == 0:
+        spec = work
+    else:
         # Hermitian mirror: X[full_n - k] = conj(X[k]) for k = 1 .. tail_len
         pos = tuple(range(tail_len, 0, -1))
         tail_idx = tensor_ir.Index(

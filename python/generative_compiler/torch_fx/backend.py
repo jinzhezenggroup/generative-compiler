@@ -193,6 +193,12 @@ class CoreAtenFxLowerer:
             a_dt, b_dt = str(a.dtype), str(b.dtype)
             if a_dt == b_dt:
                 return a, b
+            if "complex128" in (a_dt, b_dt) or (
+                "complex64" in (a_dt, b_dt) and "float64" in (a_dt, b_dt)
+            ):
+                return self._cast_sym(a, "complex128"), self._cast_sym(b, "complex128")
+            if "complex64" in (a_dt, b_dt):
+                return self._cast_sym(a, "complex64"), self._cast_sym(b, "complex64")
             if "float64" in (a_dt, b_dt):
                 return self._cast_sym(a, "float64"), self._cast_sym(b, "float64")
             if "float32" in (a_dt, b_dt):
@@ -240,6 +246,8 @@ class CoreAtenFxLowerer:
                     return bool(arr.item())
                 if arr.dtype.kind in ("i", "u"):
                     return int(arr.item())
+                if arr.dtype.kind == "c":
+                    return complex(arr.item())
                 return float(arr.item())
             sym = _ensure_sym(self.tr, val)
             if arr.dtype.kind in ("i", "u"):
@@ -1074,12 +1082,18 @@ class CoreAtenFxLowerer:
             return tr.stack((tr.real(z), tr.imag(z)), axis=-1)
         if name == "aten.view_as_complex.default":
             ri = _ensure_sym(tr, args[0])
+            re_ranges = tuple(
+                (0, 1) if d == ri.ndim - 1 else (0, ri.shape[d]) for d in range(ri.ndim)
+            )
+            im_ranges = tuple(
+                (1, 2) if d == ri.ndim - 1 else (0, ri.shape[d]) for d in range(ri.ndim)
+            )
             re_s = tr.reshape(
-                tr.slice(ri, tuple((0, 1) if d == ri.ndim - 1 else (0, ri.shape[d]) for d in range(ri.ndim))),
+                SymbolicArray(tensor_ir.slice_tensor(ri.node, re_ranges)),
                 ri.shape[:-1],
             )
             im_s = tr.reshape(
-                tr.slice(ri, tuple((1, 2) if d == ri.ndim - 1 else (0, ri.shape[d]) for d in range(ri.ndim))),
+                SymbolicArray(tensor_ir.slice_tensor(ri.node, im_ranges)),
                 ri.shape[:-1],
             )
             return tr.complex_compose(re_s, im_s)
@@ -1127,9 +1141,22 @@ class CoreAtenFxLowerer:
                     f"irfft_tail_{tail_len}",
                     IndexSpace(f"_array_extent_{tail_len}", "matrix", tail_len),
                 )
-                mirrored = SymbolicArray(
-                    tensor_ir.conjugate(tensor_ir.indexed_gather(x.node, last_ax, pos, tail_idx))
+                mirrored_node = tensor_ir.conjugate(
+                    tensor_ir.indexed_gather(x.node, last_ax, pos, tail_idx)
                 )
+                # For N-D irfft, Hermitian symmetry negates indices modulo length
+                # on all other transformed axes: F[(-k_0)%N_0, ..., N_d - k_d] = conj(F[k_0, ..., k_d]).
+                for other_ax in dims[:-1]:
+                    n_other = x.shape[other_ax]
+                    if n_other > 1:
+                        neg_pos = (0, *range(n_other - 1, 0, -1))
+                        other_idx = Index(
+                            f"irfft_neg_{other_ax}_{n_other}",
+                            IndexSpace(f"_array_extent_{n_other}", "matrix", n_other),
+                        )
+                        mirrored_node = tensor_ir.indexed_gather(
+                            mirrored_node, other_ax, neg_pos, other_idx
+                        )
                 full_idx = Index(
                     f"irfft_full_{last_dim_size}",
                     IndexSpace(
@@ -1137,7 +1164,7 @@ class CoreAtenFxLowerer:
                     ),
                 )
                 spec = SymbolicArray(
-                    tensor_ir.concat((x.node, mirrored.node), last_ax, full_idx)
+                    tensor_ir.concat((x.node, mirrored_node), last_ax, full_idx)
                 )
             return tr.real(tr.ifft(spec, axes=dims, norm=norm))
 
@@ -1181,7 +1208,26 @@ class CoreAtenFxLowerer:
             )
         if name == "aten._linalg_eigh.default":
             a = _ensure_sym(tr, args[0])
-            return (tr.eigh_values(a), tr.eigh_vectors(a))
+            uplo = str(kwargs.get("UPLO", args[1] if len(args) > 1 else "L")).upper()
+            n = a.shape[-1]
+            # Mirror the selected triangle via pure IR constants to match PyTorch's UPLO semantics.
+            tri_vals = tuple(
+                (1 if r <= c else 0) if uplo == "U" else (1 if r >= c else 0)
+                for r in range(n)
+                for c in range(n)
+            )
+            strict_vals = tuple(
+                (1 if r < c else 0) if uplo == "U" else (1 if r > c else 0)
+                for r in range(n)
+                for c in range(n)
+            )
+            tri_spec = tensor_ir.TensorSpec(
+                a.node.spec.indices[-2:], dtype=a.dtype, role="constant"
+            )
+            tri_m = SymbolicArray(tensor_ir.constant(tri_vals, tri_spec))
+            strict_m = SymbolicArray(tensor_ir.constant(strict_vals, tri_spec))
+            a_sym = a * tri_m + tr.matrix_transpose(a * strict_m)
+            return (tr.eigh_values(a_sym), tr.eigh_vectors(a_sym))
         if name == "aten.linalg_inv_ex.default":
             a = _ensure_sym(tr, args[0])
             n = a.shape[-1]
@@ -1602,12 +1648,23 @@ def _build_native_torch_callable(
         dev: typing.Any,
     ) -> list[typing.Any]:
         if runner is None:
+            in_dtypes = {
+                nd.attrs["name"]: nd.spec.dtype
+                for nd in program_ref.live_nodes
+                if nd.op == "input"
+            }
             feeds: dict[str, np.ndarray] = dict(weights)
             for nm, arg in zip(feed_names, feed_tensors, strict=True):
+                if nm not in in_dtypes:
+                    continue
+                exp_dt = in_dtypes[nm]
                 if isinstance(arg, torch.Tensor):
-                    feeds[nm] = arg.detach().cpu().numpy()
+                    t_cpu = arg.detach().cpu()
+                    if t_cpu.dtype == torch.bfloat16:
+                        t_cpu = t_cpu.to(torch.float32)
+                    feeds[nm] = np.asarray(t_cpu.numpy(), dtype=np.dtype(exp_dt))
                 else:
-                    feeds[nm] = np.asarray(arg)
+                    feeds[nm] = np.asarray(arg, dtype=np.dtype(exp_dt))
             res = execute(program_ref, feeds)
             return [
                 torch.as_tensor(np.asarray(res.outputs[k]), device=dev)
@@ -1733,10 +1790,15 @@ def _build_native_torch_callable(
             )
             ctx.dev = dev
             ctx.dev_kind = dev_kind
+            live_opt_ins = {
+                nd.attrs["name"] for nd in opt_prog.nodes if nd.op == "input"
+            }
             ctx.diff_indices = tuple(
                 i
                 for i, a in enumerate(runtime_args)
-                if isinstance(a, torch.Tensor) and a.requires_grad
+                if isinstance(a, torch.Tensor)
+                and a.requires_grad
+                and input_names[i] in live_opt_ins
             )
             ctx.n_args = len(runtime_args)
             ctx.save_for_backward(

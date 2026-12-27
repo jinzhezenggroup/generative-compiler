@@ -498,10 +498,10 @@ def _infer(
             raise ValueError(f"{op} requires symmetry-free tensor inputs")
         if len(src.indices) < 2:
             raise ValueError(f"{op} requires rank >= 2 matrices (..., n, n)")
-        if src.indices[-2].extent != src.indices[-1].extent:
+        if src.indices[-2].domain != src.indices[-1].domain:
             raise ValueError(
-                f"{op} requires square matrices on the last two axes, "
-                f"got ({src.indices[-2].extent}, {src.indices[-1].extent})"
+                f"{op} requires identical index domains on the last two square axes, "
+                f"got ({src.indices[-2].domain}, {src.indices[-1].domain})"
             )
         out_indices = src.indices[:-1] if op == "eigh_values" else src.indices
         return TensorSpec(
@@ -557,8 +557,8 @@ def _infer(
         if key_spec.dtype != "int64" or key_spec.shape != (2,):
             raise ValueError(f"{op} key must be an int64 tensor of shape (2,)")
         ctr = a.get("counter")
-        if type(ctr) is not int or ctr < 0:
-            raise ValueError(f"{op} counter must be a non-negative integer")
+        if type(ctr) is not int or ctr < 0 or ctr >= (1 << 64):
+            raise ValueError(f"{op} counter must be an integer in [0, 2**64)")
         if declared is None:
             raise ValueError(f"{op} requires an explicit output TensorSpec")
         if declared.dtype not in ("float32", "float64"):

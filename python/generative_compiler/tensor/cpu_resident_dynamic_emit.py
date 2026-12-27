@@ -817,6 +817,22 @@ def propagate_symbolic_shapes(
                 raise ValueError(
                     f"step {i} ({node.op}) requires static matrix dimensions on the last two axes"
                 )
+            is_vec_rhs = len(b_s) == len(a_s) - 1
+            a_batch = a_s[:-2]
+            b_batch = b_s[:-1] if is_vec_rhs else b_s[:-2]
+            if a_batch != b_batch:
+                raise ValueError(
+                    f"step {i} ({node.op}) symbolic batch shape mismatch: "
+                    f"matrix batch {a_batch} vs RHS batch {b_batch}"
+                )
+            if not b_s[-1 if is_vec_rhs else -2].is_static:
+                raise ValueError(
+                    f"step {i} ({node.op}) requires static RHS row dimension"
+                )
+            if not is_vec_rhs and not b_s[-1].is_static:
+                raise ValueError(
+                    f"step {i} ({node.op}) requires static RHS column count"
+                )
             s = b_s
         elif node.op in ("prng_uniform", "prng_normal"):
             s = tuple(SymDim(None, d) for d in shape)
@@ -2048,9 +2064,28 @@ def emit_cpu_resident_dynamic_source(
     # scalar literals instead of occupying arena/blob bytes or blocking dynamic shapes.
     # Exclude public outputs so constant outputs stay materialized in static_arena.
     output_step_set = {idx for _, idx in plan.outputs}
+    _PTR_OPERAND_OPS = frozenset(
+        (
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+            "prng_uniform",
+            "prng_normal",
+            "conv_nd",
+            "conv_nd_transpose",
+        )
+    )
+    ptr_materialized_inputs = {
+        ch
+        for st in plan.steps
+        if st.node.op in _PTR_OPERAND_OPS
+        for ch in st.inputs
+    }
     uniform_constants: dict[int, typing.Any] = {}
     for i, step in enumerate(plan.steps):
-        if i in output_step_set:
+        if i in output_step_set or i in ptr_materialized_inputs:
             continue
         if step.node.op == "constant":
             is_unif, val = _uniform_constant_value(step.node)
@@ -2492,11 +2527,12 @@ using namespace generativeqc_tensor_cpu_resident;
             out_ptr = f"reinterpret_cast<{ty}*>({out_arena} + ({out_off}))"
             fn_name = "gc_dyn_conv_nd" if node.op == "conv_nd" else "gc_dyn_conv_nd_transpose"
             parts.append(
-                f"static void step_{i}(DynamicResidentContext* ctx, int* /*error*/) noexcept {{\n"
+                f"static void step_{i}(DynamicResidentContext* ctx, int* error) noexcept {{\n"
                 f"    {fn_name}<{ty}>({x_ptr}, {w_ptr}, {out_ptr}, {n_expr}, {ci}LL, {co}LL,\n"
                 f"        {d_sp[0]}LL, {d_sp[1]}LL, {d_sp[2]}LL, {k_sp[0]}LL, {k_sp[1]}LL, {k_sp[2]}LL,\n"
                 f"        {o_sp[0]}LL, {o_sp[1]}LL, {o_sp[2]}LL, {s_sp[0]}LL, {s_sp[1]}LL, {s_sp[2]}LL,\n"
-                f"        {p_sp[0]}LL, {p_sp[1]}LL, {p_sp[2]}LL, {l_sp[0]}LL, {l_sp[1]}LL, {l_sp[2]}LL);\n"
+                f"        {p_sp[0]}LL, {p_sp[1]}LL, {p_sp[2]}LL, {l_sp[0]}LL, {l_sp[1]}LL, {l_sp[2]}LL,\n"
+                f"        error, {i});\n"
                 "}\n"
             )
             emitted_steps.append(i)
@@ -3025,6 +3061,21 @@ int {prefix}model_run(void* ptr) {{
     return "".join(parts), manifest
 
 
+_PTR_OPERAND_OPS = frozenset(
+    (
+        "cholesky",
+        "triangular_solve",
+        "solve",
+        "eigh_values",
+        "eigh_vectors",
+        "prng_uniform",
+        "prng_normal",
+        "conv_nd",
+        "conv_nd_transpose",
+    )
+)
+
+
 def pack_dynamic_weights_blob(
     plan: typing.Any,
     manifest: dict[str, typing.Any],
@@ -3042,6 +3093,12 @@ def pack_dynamic_weights_blob(
 
     weights = dict(weight_feeds or {})
     output_step_set = {idx for _, idx in plan.outputs}
+    ptr_materialized_inputs = {
+        ch
+        for st in plan.steps
+        if st.node.op in _PTR_OPERAND_OPS
+        for ch in st.inputs
+    }
     blob_parts: list[bytes] = []
     for step_idx, step in enumerate(plan.steps):
         node = step.node
@@ -3049,7 +3106,11 @@ def pack_dynamic_weights_blob(
         if (
             node.op == "constant"
             and node.spec.size
-            and (not is_unif or step_idx in output_step_set)
+            and (
+                not is_unif
+                or step_idx in output_step_set
+                or step_idx in ptr_materialized_inputs
+            )
         ):
             dt = node.spec.dtype
             vals = node.attrs["values"]

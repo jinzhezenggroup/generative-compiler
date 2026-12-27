@@ -263,11 +263,16 @@ def jvp_scan(
         if nm in live_in and live_in[nm].dtype in ("float32", "float64", "complex64", "complex128")
     )
     diff_body = _enable_diff(scan.body, set(diff_names))
-    all_outs = tuple(dict.fromkeys((*scan.carry_outputs, *scan.ys_outputs)))
+    diff_outs = tuple(
+        o
+        for o in dict.fromkeys((*scan.carry_outputs, *scan.ys_outputs))
+        if scan.body.outputs[o].spec.dtype
+        in ("float32", "float64", "complex64", "complex128")
+    )
     lin = linearize(
         diff_body,
         diff_names,
-        outputs=all_outs,
+        outputs=diff_outs,
         allow_external_mask_where=True,
         allow_comparison_where=True,
     )
@@ -337,12 +342,20 @@ def jvp_scan(
             for ci, co in zip(scan.carry_inputs, scan.carry_outputs, strict=True)
         }
         d_carry = {
-            ci: np.asarray(tang[f"{TANGENT_PREFIX}{co}"])
+            ci: (
+                np.asarray(tang[f"{TANGENT_PREFIX}{co}"])
+                if f"{TANGENT_PREFIX}{co}" in tang
+                else np.zeros_like(carry[ci])
+            )
             for ci, co in zip(scan.carry_inputs, scan.carry_outputs, strict=True)
         }
         for yo in scan.ys_outputs:
             ys_list[yo].append(np.asarray(primal[yo]))
-            dys_list[yo].append(np.asarray(tang[f"{TANGENT_PREFIX}{yo}"]))
+            dys_list[yo].append(
+                np.asarray(tang[f"{TANGENT_PREFIX}{yo}"])
+                if f"{TANGENT_PREFIX}{yo}" in tang
+                else np.zeros_like(primal[yo])
+            )
 
     ys_out = {
         yo: (
@@ -399,10 +412,15 @@ def vjp_scan(
         if nm in live_in and live_in[nm].dtype in ("float32", "float64", "complex64", "complex128")
     )
     diff_body = _enable_diff(scan.body, set(diff_names))
-    all_outs = tuple(dict.fromkeys((*scan.carry_outputs, *scan.ys_outputs)))
+    diff_outs = tuple(
+        o
+        for o in dict.fromkeys((*scan.carry_outputs, *scan.ys_outputs))
+        if scan.body.outputs[o].spec.dtype
+        in ("float32", "float64", "complex64", "complex128")
+    )
     vjp_res = transpose_program(
         diff_body,
-        all_outs,
+        diff_outs,
         inputs=diff_names,
         allow_external_mask_where=True,
         allow_comparison_where=True,
@@ -525,13 +543,15 @@ def vjp_scan(
                     if nm in bwd_live_in:
                         bwd_feeds[nm] = val
                 for ci, co in zip(scan.carry_inputs, scan.carry_outputs, strict=True):
-                    sn = seed_for_out[co]
-                    if sn in bwd_live_in:
-                        bwd_feeds[sn] = bar_carry[ci]
+                    sn = seed_for_out.get(co)
+                    if sn is not None and sn in bwd_live_in:
+                        val = bar_carry[ci]
+                        bwd_feeds[sn] = bwd_feeds[sn] + val if sn in bwd_feeds else val
                 for yo in scan.ys_outputs:
-                    sn = seed_for_out[yo]
-                    if sn in bwd_live_in:
-                        bwd_feeds[sn] = bar_ys[yo][t]
+                    sn = seed_for_out.get(yo)
+                    if sn is not None and sn in bwd_live_in:
+                        val = bar_ys[yo][t]
+                        bwd_feeds[sn] = bwd_feeds[sn] + val if sn in bwd_feeds else val
                 grads = _eval_bwd(bwd_feeds)
 
                 next_bar_carry: dict[str, np.ndarray] = {}

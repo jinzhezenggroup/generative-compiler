@@ -620,6 +620,14 @@ class ArrayApiTracer:
             return SymbolicArray(
                 tensor_ir.constant(val, TensorSpec(dtype=target, role="constant"))
             )
+        if isinstance(obj, (complex, np.complexfloating)):
+            c = complex(obj)
+            target_c = _norm_dtype(dtype) if dtype is not None else "complex128"
+            real_dt = "float32" if target_c == "complex64" else "float64"
+            return self.complex_compose(
+                self.asarray(c.real, dtype=real_dt),
+                self.asarray(c.imag, dtype=real_dt),
+            )
         arr = np.asarray(obj)
         if dtype is not None:
             target = _norm_dtype(dtype)
@@ -628,10 +636,21 @@ class ArrayApiTracer:
                 target = "bool"
             elif np.issubdtype(arr.dtype, np.integer):
                 target = "int64"
+            elif arr.dtype == np.complex64:
+                target = "complex64"
+            elif np.issubdtype(arr.dtype, np.complexfloating):
+                target = "complex128"
             elif arr.dtype == np.float32:
                 target = "float32"
             else:
                 target = "float64"
+        if target in ("complex64", "complex128"):
+            real_dt = "float32" if target == "complex64" else "float64"
+            c_arr = np.asarray(arr, dtype=np.dtype(target))
+            return self.complex_compose(
+                self.asarray(np.ascontiguousarray(c_arr.real), dtype=real_dt),
+                self.asarray(np.ascontiguousarray(c_arr.imag), dtype=real_dt),
+            )
         concrete = (
             np.asarray(arr, dtype=np.dtype(target))
             if arr.ndim == 0

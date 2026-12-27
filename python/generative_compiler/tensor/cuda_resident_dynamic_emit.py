@@ -198,8 +198,28 @@ def emit_cuda_resident_dynamic_source(
         uv = uniform_constants[ch]
         return uv == (0, 1) or uv == 0 or uv == 0.0
 
+    _STANDALONE_EXTRA_OPS = frozenset(
+        (
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+            "prng_uniform",
+            "prng_normal",
+            "conv_nd",
+            "conv_nd_transpose",
+        )
+    )
+    extra_ptr_inputs = {
+        ch
+        for st in plan.steps
+        if st.node.op in _STANDALONE_EXTRA_OPS
+        for ch in st.inputs
+    }
+
     for i, step in enumerate(plan.steps):
-        if i in output_step_set:
+        if i in output_step_set or i in extra_ptr_inputs:
             continue
         op_i = step.node.op
         if op_i == "constant":
@@ -317,8 +337,10 @@ def emit_cuda_resident_dynamic_source(
                 indexed_select_tables.add(v_dep)
     if indexed_select_tables:
         for i, step in enumerate(plan.steps):
-            if i in indexed_select_tables or any(
-                depends_on_dyn_input[ch] for ch in step.inputs
+            if (
+                i in indexed_select_tables
+                or step.node.op in _STANDALONE_EXTRA_OPS
+                or any(depends_on_dyn_input[ch] for ch in step.inputs)
             ):
                 depends_on_dyn_input[i] = True
 
@@ -1769,6 +1791,9 @@ def emit_cuda_resident_dynamic_source(
                     raw_f32_required.add(ms)
             if mlp_match.e_bias_step is not None:
                 raw_f32_required.add(mlp_match.e_bias_step)
+        for st_ex in plan.steps:
+            if st_ex.node.op in _STANDALONE_EXTRA_OPS:
+                raw_f32_required.update(st_ex.inputs)
         fp16_gemm_outputs_elig: set[int] = set()
         fp16_gemm_inputs_elig: dict[int, set[int]] = {}
         for g_step in sorted(gemm_steps):
@@ -4495,6 +4520,20 @@ __global__ void __launch_bounds__(256) {kname}(
             a_step = step.inputs[0]
             a_sym = sym_shapes[a_step]
             n_mat = int(a_sym[-1].factor)
+            nrhs_check = 1
+            if node.op in ("triangular_solve", "solve"):
+                b_sym_c = sym_shapes[step.inputs[1]]
+                is_vec_c = len(b_sym_c) == len(a_sym) - 1
+                nrhs_check = 1 if is_vec_c else int(b_sym_c[-1].factor)
+            if n_mat == 0 or nrhs_check == 0:
+                continue
+            if node.op in ("solve", "eigh_values", "eigh_vectors") and (
+                n_mat > 32 or n_mat * (n_mat + nrhs_check) > 1024
+            ):
+                raise ValueError(
+                    f"CUDA standalone {node.op} requires n <= 32 and n*(n+nrhs) <= 1024 "
+                    f"(got n={n_mat}, nrhs={nrhs_check}) to prevent per-thread stack overflow"
+                )
             batch_dim = _sym_product(a_sym[:-2])
             batch_expr = (
                 f"{batch_dim.factor}LL"
@@ -4525,13 +4564,13 @@ __global__ void __launch_bounds__(256) {kname}(
             if node.op == "cholesky":
                 launch = (
                     f"gc_cuda_batched_cholesky_kernel<{ty}><<<blks, 64, 0, stream>>>("
-                    f"{a_ptr}, {out_ptr}, batch_n, {n_mat});"
+                    f"{a_ptr}, {out_ptr}, batch_n, {n_mat}, ctx->d_linalg_err);"
                 )
             elif node.op in ("eigh_values", "eigh_vectors"):
                 want_v = "true" if node.op == "eigh_vectors" else "false"
                 launch = (
                     f"gc_cuda_batched_eigh_kernel<{ty}, {n_mat}, {want_v}><<<blks, 64, 0, stream>>>("
-                    f"{a_ptr}, {out_ptr}, batch_n);"
+                    f"{a_ptr}, {out_ptr}, batch_n, ctx->d_linalg_err);"
                 )
             else:
                 b_step = step.inputs[1]
@@ -4549,12 +4588,12 @@ __global__ void __launch_bounds__(256) {kname}(
                     ud = 1 if bool(node.attrs["unit_diagonal"]) else 0
                     launch = (
                         f"gc_cuda_batched_trsm_kernel<{ty}><<<blks, 64, 0, stream>>>("
-                        f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, {lo}, {tr_a}, {ud});"
+                        f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, {lo}, {tr_a}, {ud}, ctx->d_linalg_err);"
                     )
                 else:
                     launch = (
                         f"gc_cuda_batched_lu_solve_kernel<{ty}, {n_mat}, {nrhs}><<<blks, 64, 0, stream>>>("
-                        f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n);"
+                        f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n, ctx->d_linalg_err);"
                     )
             _add_eval(
                 f"""  {{
@@ -5624,6 +5663,7 @@ __global__ void __launch_bounds__(256) {kname}(
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#include <limits>
 
 namespace {{
 
@@ -5824,7 +5864,10 @@ struct {prefix}CudaContext {{
   size_t dynamic_capacity = 0;
   int64_t sym_extents[{max(1, len(sym_order))}] = {{}};
   size_t dyn_offsets[{max(1, len(dyn_slot_specs))}] = {{}};
+  size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t* d_dyn_offsets = nullptr;
+  int* d_linalg_err = nullptr;
+  bool prepared = false;
   bool dyn_offsets_synced = false;
   uint64_t dyn_offsets_ver = 0;
   size_t fp16_scratch_offset = 0;
@@ -5882,12 +5925,18 @@ static {prefix}CudaContext* {prefix}cuda_create() {{
     {prefix}cuda_destroy(ctx);
     return nullptr;
   }}
+  if (cudaMalloc(&ctx->d_linalg_err, sizeof(int)) != cudaSuccess ||
+      cudaMemset(ctx->d_linalg_err, 0, sizeof(int)) != cudaSuccess) {{
+    {prefix}cuda_destroy(ctx);
+    return nullptr;
+  }}
 {dag_create_code}  return ctx;
 }}
 
 static void {prefix}cuda_destroy({prefix}CudaContext* ctx) {{
   if (!ctx) return;
-{dag_destroy_code}  if (ctx->d_dyn_offsets) cudaFree(ctx->d_dyn_offsets);
+{dag_destroy_code}  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
+  if (ctx->d_dyn_offsets) cudaFree(ctx->d_dyn_offsets);
   if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
   if (ctx->csr_spline_arena) cudaFree(ctx->csr_spline_arena);
   if (ctx->mlp_wt_arena) cudaFree(ctx->mlp_wt_arena);
@@ -5907,6 +5956,7 @@ static int {prefix}cuda_load_weights({prefix}CudaContext* ctx, const void* blob,
   const uint8_t* src = reinterpret_cast<const uint8_t*>(blob);
   for (int i = 0; i < {prefix}kNumCopyEntries; ++i) {{
     const auto& c = {prefix}kCopySpecs[i];
+    if (c.blob_nbytes == 0ULL) continue;
     if (!c.is_fp16_src) {{
       std::memcpy(host_static.data() + c.arena_off, src + c.blob_off, c.blob_nbytes);
     }} else {{
@@ -5930,18 +5980,19 @@ static int {prefix}cuda_load_weights({prefix}CudaContext* ctx, const void* blob,
 
 static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_extents, int n_syms) {{
   if (!ctx || !sym_extents || n_syms != {prefix}kNumSyms) return -1;
+  int64_t next_extents[{max(1, len(sym_order))}] = {{}};
   for (int k = 0; k < {prefix}kNumSyms; ++k) {{
     if (sym_extents[k] < 0) return -2;
-    ctx->sym_extents[k] = sym_extents[k];
+    next_extents[k] = sym_extents[k];
   }}
-  // Deterministic 256-byte aligned first-fit lifetime packing.
+  // Deterministic 256-byte aligned first-fit lifetime packing with overflow checks.
   struct Interval {{ int last; size_t off; size_t sz; }};
   struct Block {{ size_t off; size_t sz; }};
   std::vector<Interval> live;
   std::vector<Block> free_b;
   size_t peak = 0;
-  size_t prev_offs[{max(1, len(dyn_slot_specs))}];
-  std::memcpy(prev_offs, ctx->dyn_offsets, sizeof(prev_offs));
+  size_t next_offs[{max(1, len(dyn_slot_specs))}] = {{}};
+  size_t next_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
   for (int i = 0; i < {prefix}kNumDynSlots; ++i) {{
     const auto& sp = {prefix}kDynSpecs[i];
     const int cur_step = sp.first_step;
@@ -5963,7 +6014,11 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
       }}
       free_b.resize(m + 1);
     }}
-    const size_t raw_sz = static_cast<size_t>(ctx->sym_extents[sp.sym_id]) * sp.bytes_per_unit;
+    const size_t sym_n = static_cast<size_t>(next_extents[sp.sym_id]);
+    if (sp.bytes_per_unit > 0 && sym_n > (std::numeric_limits<size_t>::max() - 255ULL) / sp.bytes_per_unit) {{
+      return -5;
+    }}
+    const size_t raw_sz = sym_n * sp.bytes_per_unit;
     const size_t aligned = (raw_sz + 255ULL) & ~255ULL;
     size_t chosen = 0;
     bool found = false;
@@ -5977,35 +6032,68 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
       }}
     }}
     if (!found) {{
+      if (aligned > std::numeric_limits<size_t>::max() - peak) return -5;
       chosen = peak;
       peak += aligned;
     }}
-    ctx->dyn_offsets[i] = chosen;
+    next_offs[i] = chosen;
+    next_nbytes[i] = raw_sz;
     live.push_back({{sp.last_step, chosen, aligned}});
   }}
+  size_t prev_offs[{max(1, len(dyn_slot_specs))}];
+  std::memcpy(prev_offs, ctx->dyn_offsets, sizeof(prev_offs));
+  std::memcpy(ctx->sym_extents, next_extents, sizeof(next_extents));
+  std::memcpy(ctx->dyn_offsets, next_offs, sizeof(next_offs));
+  std::memcpy(ctx->dyn_nbytes, next_nbytes, sizeof(next_nbytes));
 {fp16_scratch_code}
 {mlp_scratch_code}
   if (peak > ctx->dynamic_capacity) {{
     if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
     ctx->dynamic_arena = nullptr;
     ctx->dynamic_capacity = 0;
-    const size_t alloc_bytes = peak + (peak >> 3) + 4096ULL;
+    ctx->prepared = false;
+    ctx->dyn_offsets_synced = false;
+    const size_t extra = (peak >> 3) + 4096ULL;
+    if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
+    const size_t alloc_bytes = peak + extra;
     if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) return -3;
     ctx->dynamic_capacity = alloc_bytes;
   }}
   if (!ctx->dyn_offsets_synced || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0) {{
-    if (cudaMemcpy(ctx->d_dyn_offsets, ctx->dyn_offsets, sizeof(prev_offs), cudaMemcpyHostToDevice) != cudaSuccess) return -4;
+    if (cudaMemcpy(ctx->d_dyn_offsets, ctx->dyn_offsets, sizeof(prev_offs), cudaMemcpyHostToDevice) != cudaSuccess) {{
+      ctx->prepared = false;
+      ctx->dyn_offsets_synced = false;
+      return -4;
+    }}
     ctx->dyn_offsets_synced = true;
     ctx->dyn_offsets_ver++;
   }}
+  ctx->prepared = true;
   return 0;
 }}
 
 static void* {prefix}cuda_slot_ptr({prefix}CudaContext* ctx, int slot_id) {{
   if (!ctx || slot_id < 0 || slot_id >= {prefix}kNumPubSlots) return nullptr;
   const auto& ps = {prefix}kPubSlots[slot_id];
-  if (ps.is_dyn) return ctx->dynamic_arena + ctx->dyn_offsets[ps.off_or_id];
+  if (ps.is_dyn) {{
+    if (!ctx->prepared || ctx->dyn_nbytes[ps.off_or_id] == 0) return nullptr;
+    return ctx->dynamic_arena + ctx->dyn_offsets[ps.off_or_id];
+  }}
   return ctx->static_arena + ps.off_or_id;
+}}
+
+static size_t {prefix}cuda_slot_bytes({prefix}CudaContext* ctx, int slot_id) {{
+  if (!ctx || slot_id < 0 || slot_id >= {prefix}kNumPubSlots) return 0;
+  const auto& ps = {prefix}kPubSlots[slot_id];
+  if (ps.is_dyn) return ctx->prepared ? ctx->dyn_nbytes[ps.off_or_id] : 0;
+  return ps.static_nbytes;
+}}
+
+static int {prefix}cuda_last_error({prefix}CudaContext* ctx) {{
+  if (!ctx || !ctx->d_linalg_err) return 0;
+  int h_err = 0;
+  if (cudaMemcpy(&h_err, ctx->d_linalg_err, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return -98;
+  return h_err;
 }}
 
 static void {prefix}cuda_set_csr_binding({prefix}CudaContext* ctx, const {prefix}CsrBinding& binding) {{
@@ -6047,6 +6135,8 @@ static void {prefix}cuda_pin_l2_cache({prefix}CudaContext* ctx, cudaStream_t str
 
 static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool run_topo = true) {{
   if (!ctx || !ctx->weights_loaded) return -1;
+  if ({prefix}kNumDynSlots > 0 && !ctx->prepared) return -2;
+  if (ctx->d_linalg_err) cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream);
   if (run_topo) {{
     {prefix}cuda_topo_eval(ctx, stream);
   }}

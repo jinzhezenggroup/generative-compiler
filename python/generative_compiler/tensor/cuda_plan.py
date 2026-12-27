@@ -150,8 +150,12 @@ def _logical_node_flops(node: Node) -> int:
         n = node.inputs[0].spec.shape[-1]
         b_size = node.inputs[1].spec.size
         return int(2 * b_size * n)
-    if node.op in ("conv_nd", "conv_nd_transpose"):
+    if node.op == "conv_nd":
         k_size = prod(node.inputs[1].spec.shape[1:])
+        return int(2 * node.spec.size * k_size)
+    if node.op == "conv_nd_transpose":
+        w_shape = node.inputs[1].spec.shape
+        k_size = w_shape[0] * prod(w_shape[2:])
         return int(2 * node.spec.size * k_size)
     if node.op in ("prng_uniform", "prng_normal"):
         return int(40 * node.spec.size)
@@ -796,6 +800,15 @@ def _streaming_reduction_virtuals(
                 "runtime_indexed_scatter_add",
                 "runtime_indexed_max",
                 "runtime_cartesian_scatter_add",
+                "cholesky",
+                "triangular_solve",
+                "solve",
+                "eigh_values",
+                "eigh_vectors",
+                "prng_uniform",
+                "prng_normal",
+                "conv_nd",
+                "conv_nd_transpose",
             ):
                 continue
             if not any(index.domain in reduced_domains for index in child.spec.indices):
@@ -958,15 +971,16 @@ def plan_cuda(
             "conv_nd_transpose",
         )
     )
-    pinned = (
-        {i for _, i in outputs}
-        | {i for i, (n, _) in enumerate(nodes) if n.op in ("input", "constant")}
-        | {
-            child
-            for _, (n, operands) in enumerate(nodes)
-            if n.op in _MATERIALIZED_OPERAND_OPS
-            for child in operands
-        }
+    pinned = {i for _, i in outputs} | {
+        i for i, (n, _) in enumerate(nodes) if n.op in ("input", "constant")
+    }
+    # Force pointer-taking ops' operands to be materialized without pinning
+    # them for the entire plan lifetime (so arena reuse & in-place donation still work).
+    force_materialized = frozenset(
+        child
+        for _, (n, operands) in enumerate(nodes)
+        if n.op in _MATERIALIZED_OPERAND_OPS
+        for child in operands
     )
     users = [set() for _ in nodes]
     for i, (_, operands) in enumerate(nodes):
@@ -1018,6 +1032,7 @@ def plan_cuda(
             if (
                 not schedule.views
                 or step_index in pinned
+                or step_index in force_materialized
                 or step_index in direct_gemm_view_operands
             ):
                 return False
@@ -1126,12 +1141,17 @@ def plan_cuda(
                 and _complete_consumer_step(i, 16)
             )
             fuse = fuse_single or fuse_cheap_multi
-            is_virtual = i not in pinned and (
-                i in streaming_virtuals
-                or (
-                    depth <= 16
-                    and expr_cost <= 16
-                    and (_can_virtualize_view(i) or fuse)
+            is_virtual = (
+                i not in pinned
+                and i not in force_materialized
+                and node.op not in _MATERIALIZED_OPERAND_OPS
+                and (
+                    i in streaming_virtuals
+                    or (
+                        depth <= 16
+                        and expr_cost <= 16
+                        and (_can_virtualize_view(i) or fuse)
+                    )
                 )
             )
             virtual.append(is_virtual)

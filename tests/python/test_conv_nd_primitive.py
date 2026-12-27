@@ -192,3 +192,81 @@ def test_conv_frontends_torch_compile_jax_and_array_api(tmp_path: Path) -> None:
     out_xp = execute(prog_xp, {"a": a_np, "b": b_np}).outputs["y"]
     ref_pt = torch.nn.functional.conv2d(torch.tensor(a_np), torch.tensor(b_np), padding=1).numpy()
     np.testing.assert_allclose(out_xp, ref_pt, atol=1e-12)
+
+
+def test_conv_review_regressions(tmp_path: Path) -> None:
+    """Verify conv_nd i_max<0 weight grad, asymmetric conv_nd_transpose VJP, and uniform const weight."""
+    from fractions import Fraction
+
+    from generative_compiler.tensor import (
+        constant,
+        dot_test,
+        multiply,
+        reduce_sum,
+        transpose_program,
+    )
+    from generative_compiler.tensor.native_jit import compile_and_load
+
+    rng = np.random.default_rng(31)
+
+    # 1. conv_nd_transpose VJP with asymmetric padding and non-default output_spatial
+    x_t = input_tensor(
+        "x",
+        TensorSpec((_idx("n", 2), _idx("ci", 2), _idx("h", 4)), dtype="float64", role="parameter", differentiable=True),
+    )
+    w_t = input_tensor(
+        "w",
+        TensorSpec((_idx("ci2", 2), _idx("co", 3), _idx("kh", 3)), dtype="float64", role="parameter", differentiable=True),
+    )
+    y_t = conv_nd_transpose(x_t, w_t, strides=(2,), padding=((1, 2),), dilations=(1,), output_spatial=(7,))
+    loss_t = reduce_sum(multiply(y_t, y_t), (0, 1, 2))
+    prog_t = Program({"loss": loss_t})
+    feeds_t = {"x": rng.normal(size=(2, 2, 4)), "w": rng.normal(size=(2, 3, 3))}
+    tans_t = {"x": rng.normal(size=(2, 2, 4)), "w": rng.normal(size=(2, 3, 3))}
+    dt_t = dot_test(prog_t, feeds_t, tangents=tans_t, cotangents={"loss": np.array(1.0)}, atol=1e-9, rtol=1e-9)
+    assert dt_t.passed, f"asymmetric conv_nd_transpose dot_test failed: {dt_t}"
+    vjp_t = transpose_program(prog_t, ("loss",), inputs=("x", "w"))
+    s_name = next(iter(vjp_t.input_map))
+    vjp_outs = execute(vjp_t.program, {**feeds_t, s_name: np.array(1.0)}).outputs
+    inner = sum(float(np.sum(vjp_outs[g] * tans_t[orig])) for g, orig in vjp_t.output_map.items())
+    eps = 1e-6
+    fd = (
+        float(execute(prog_t, {k: feeds_t[k] + eps * tans_t[k] for k in feeds_t}).outputs["loss"])
+        - float(execute(prog_t, {k: feeds_t[k] - eps * tans_t[k] for k in feeds_t}).outputs["loss"])
+    ) / (2.0 * eps)
+    np.testing.assert_allclose(inner, fd, atol=1e-6, rtol=1e-6)
+
+    # 2. conv_nd weight gradient when padding exceeds spatial extent (i_max < 0 edge case)
+    x_e = input_tensor(
+        "x",
+        TensorSpec((_idx("n", 1), _idx("ci", 1), _idx("h", 1)), dtype="float64", role="parameter", differentiable=True),
+    )
+    w_e = input_tensor(
+        "w",
+        TensorSpec((_idx("co", 1), _idx("ci2", 1), _idx("kh", 3)), dtype="float64", role="parameter", differentiable=True),
+    )
+    y_e = conv_nd(x_e, w_e, strides=(1,), padding=((2, 0),), dilations=(1,))
+    prog_e = Program({"loss": reduce_sum(multiply(y_e, y_e), (0, 1, 2))})
+    feeds_e = {"x": rng.normal(size=(1, 1, 1)), "w": rng.normal(size=(1, 1, 3))}
+    tans_e = {"x": rng.normal(size=(1, 1, 1)), "w": rng.normal(size=(1, 1, 3))}
+    dt_e = dot_test(prog_e, feeds_e, tangents=tans_e, cotangents={"loss": np.array(1.0)}, atol=1e-9, rtol=1e-9)
+    assert dt_e.passed, f"conv_nd i_max<0 dot_test failed: {dt_e}"
+
+    # 3. Uniform constant weight passed to conv_nd on CPU native JIT
+    x_c = input_tensor(
+        "x",
+        TensorSpec((_idx("n", 2), _idx("ci", 2), _idx("h", 4)), dtype="float64", role="input"),
+    )
+    w_c = constant(
+        (Fraction(1, 4),) * (3 * 2 * 3),
+        TensorSpec((_idx("co", 3), _idx("ci", 2), _idx("kh", 3)), dtype="float64", role="constant"),
+    )
+    prog_c = Program({"y": conv_nd(x_c, w_c, strides=(1,), padding=((1, 1),))})
+    exe = compile_and_load(prog_c, backend="cpu", cache_dir=str(tmp_path))
+    try:
+        xv = rng.normal(size=(2, 2, 4))
+        out_nat = exe.run({"x": xv})["y"]
+        out_ref = execute(prog_c, {"x": xv}).outputs["y"]
+        np.testing.assert_allclose(out_nat, out_ref, atol=1e-12)
+    finally:
+        exe.close()

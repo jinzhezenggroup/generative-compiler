@@ -353,6 +353,15 @@ def _is_node_local_step(
         "runtime_segment_sum",
         "runtime_segment_broadcast",
         "grouped_einsum",
+        "cholesky",
+        "triangular_solve",
+        "solve",
+        "eigh_values",
+        "eigh_vectors",
+        "prng_uniform",
+        "prng_normal",
+        "conv_nd",
+        "conv_nd_transpose",
     ):
         return False
     if node.spec.dtype != "float32":
@@ -373,6 +382,15 @@ def _is_node_local_step(
             "runtime_segment_sum",
             "runtime_segment_broadcast",
             "grouped_einsum",
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+            "prng_uniform",
+            "prng_normal",
+            "conv_nd",
+            "conv_nd_transpose",
         ):
             return False
         if nd.op == "runtime_indexed_select":
