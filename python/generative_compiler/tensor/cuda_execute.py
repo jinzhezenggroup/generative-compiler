@@ -95,7 +95,6 @@ def tensor_source_identity() -> str:
             "layout_version": LAYOUT_VERSION,
             "sources": source_hashes(
                 "tensor",
-                "integral",
                 "common",
                 assets=(
                     "src/tensor/cuda_runtime.cuh",
