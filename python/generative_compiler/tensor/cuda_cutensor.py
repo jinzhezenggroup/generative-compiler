@@ -21,7 +21,6 @@ from generative_compiler.common.lowering_provider import (
     ProviderDescriptor,
     collect_lowering_candidates,
 )
-from generative_compiler.common.precision import STRICT_MATH_MODE
 from generative_compiler.common.provenance import canonical_hash
 from generative_compiler.common.specialization import TargetCapabilities
 
@@ -29,6 +28,7 @@ from .cuda_gemm import gemm_contract
 from .cuda_layout import conversion_bytes
 from .cuda_plan import TensorPlan
 from .lowering import TensorLoweringAdapter, plan_lowering_request
+from .precision import check_homogeneous_strict_precision
 
 CUTENSOR_PROVIDER = ProviderDescriptor(
     name="nvidia.cutensor",
@@ -191,20 +191,14 @@ def _layout_rejection(request: LoweringRequest) -> str | None:
 
 def _precision_rejection(precision: LoweringPrecision) -> str | None:
     """Keep every admitted variant visible, including unsupported obligations."""
-    directive = precision.directive
-    if precision.casts or precision.refinement or precision.audit:
-        return "standalone cuTENSOR adapter does not implement cast/refinement/audit obligations"
-    if directive.math_mode != STRICT_MATH_MODE:
-        return "cuTENSOR adapter requires strict arithmetic"
-    if (
-        directive.storage_dtype not in ("float32", "float64")
-        or directive.compute_dtype != directive.storage_dtype
-        or directive.accumulation_dtype != directive.compute_dtype
-        or precision.publication_dtype != directive.storage_dtype
-        or any(dtype != directive.storage_dtype for dtype in precision.input_dtypes)
-    ):
-        return "cuTENSOR adapter supports homogeneous FP32 or FP64; mixed arithmetic needs a qualified composite"
-    return None
+    return check_homogeneous_strict_precision(
+        precision,
+        allowed_dtypes=("float32", "float64"),
+        obligations_message="standalone cuTENSOR adapter does not implement cast/refinement/audit obligations",
+        math_mode_message="cuTENSOR adapter requires strict arithmetic",
+        dtype_message="cuTENSOR adapter supports homogeneous FP32 or FP64; mixed arithmetic needs a qualified composite",
+        require_binary_inputs=False,
+    )
 
 
 class CutensorContractionProvider:

@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .backend import TargetInfo
-from .provenance import canonical_hash
+from .provenance import canonical_hash, validate_sha256_digest
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -29,12 +29,7 @@ def _name(value: str, label: str) -> None:
 
 
 def _digest(value: str, label: str) -> None:
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(c not in "0123456789abcdef" for c in value)
-    ):
-        raise ValueError(f"{label} must be a SHA-256 digest")
+    validate_sha256_digest(value, label)
 
 
 def _scalar(value: FeatureValue) -> None:

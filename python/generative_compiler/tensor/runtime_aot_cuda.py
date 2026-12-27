@@ -31,11 +31,13 @@ from .runtime_aot_plan import (
     _common_preamble,
     _contiguous_scatter_start,
     _emit_arena_query,
+    _emit_fused_group_body,
     _emit_work_query,
     _execution_nodes,
     _flat_coords_expr,
     _flat_dims_coords_expr,
     _fraction_hex,
+    _FusedGroupDialect,
     _GemmAccumOverride,
     _grouped_gemm_recipe,
     _grouped_label_dims,
@@ -126,122 +128,33 @@ def _emit_cuda_fused_group(
     kbody += _broadcast_coord_decode_lines(
         iter_spec, needed_axes, shape_spec, flat_var="aot_flat", indent=indent
     )
-    local_var: dict[Node, str] = {}
-
-    def _ref(src: Node) -> str:
-        if src in local_var:
-            return local_var[src]
-        return f"a{ext_index[src]}[aot_flat]"
-
-    for k, member in enumerate(elem_members):
-        v = f"aot_v{k}"
-        local_var[member] = v
-        mop = member.op
-        if mop == "constant":
-            _, val = _classify_constant(member)
-            kbody.append(f"{indent}const double {v} = {float(val).hex()};")
-        elif mop == "broadcast":
-            b_src = member.inputs[0]
-            axes = tuple(member.attrs["axes"])
-            if b_src in local_var:
-                kbody.append(f"{indent}const double {v} = {local_var[b_src]};")
-            elif not axes:
-                kbody.append(f"{indent}const double {v} = a{ext_index[b_src]}[0];")
-            else:
-                src_idx = _flat_coords_expr(
-                    [f"aot_c{a}" for a in axes], b_src.spec, shape_spec
-                )
-                kbody.append(
-                    f"{indent}const double {v} = a{ext_index[b_src]}[{src_idx}];"
-                )
-        elif mop == "transpose":
-            t_src = member.inputs[0]
-            axes = tuple(member.attrs["axes"])
-            src_coords = [""] * len(axes)
-            for out_ax, src_ax in enumerate(axes):
-                src_coords[src_ax] = f"aot_c{out_ax}"
-            src_idx = _flat_coords_expr(src_coords, t_src.spec, shape_spec)
-            kbody.append(f"{indent}const double {v} = a{ext_index[t_src]}[{src_idx}];")
-        elif mop == "stop_gradient":
-            kbody.append(f"{indent}const double {v} = {_ref(member.inputs[0])};")
-        elif mop == "add":
-            if member is group.root and residual_add is not None:
-                terms = [
-                    "out[aot_flat]",
-                    *(
-                        f"{_fraction_hex(coeff)} * {_ref(src)}"
-                        for src, coeff in residual_add.terms
-                    ),
-                ]
-            else:
-                terms = [
-                    f"{_fraction_hex(coeff)} * {_ref(src)}"
-                    for src, coeff in zip(
-                        member.inputs, member.attrs["coefficients"], strict=True
-                    )
-                ]
-            kbody.append(f"{indent}const double {v} = {' + '.join(terms)};")
-        elif mop == "multiply":
-            kbody.append(
-                f"{indent}const double {v} = {_ref(member.inputs[0])} * {_ref(member.inputs[1])};"
-            )
-        elif mop == "divide":
-            a, b = _ref(member.inputs[0]), _ref(member.inputs[1])
-            kbody.append(f"{indent}const double aot_d{k} = {b};")
-            kbody.append(f"{indent}if (aot_d{k} == 0.0) aot_valid = false;")
-            kbody.append(
-                f"{indent}const double {v} = (aot_d{k} == 0.0) ? NAN : ({a} / aot_d{k});"
-            )
-        elif mop == "power":
-            a = _ref(member.inputs[0])
-            setup, expr = _lower_aot_power(
-                f"aot_b{k}", member.attrs["exponent"], cuda=True, prefix=f"aot_pw{k}"
-            )
-            kbody.append(f"{indent}const double aot_b{k} = {a};")
-            kbody.append(
-                f"{indent}const bool aot_ok_p{k} = (aot_b{k} > 0.0 && isfinite(aot_b{k}));"
-            )
-            kbody.append(f"{indent}if (!aot_ok_p{k}) aot_valid = false;")
-            kbody.append(f"{indent}double {v} = NAN;")
-            kbody.append(f"{indent}if (aot_ok_p{k}) {{")
-            for stmt in setup:
-                kbody.append(f"{indent}  {stmt}")
-            kbody.append(f"{indent}  {v} = {expr};")
-            kbody.append(f"{indent}}}")
-        elif mop == "sqrt":
-            a = _ref(member.inputs[0])
-            kbody.append(f"{indent}const double aot_x{k} = {a};")
-            kbody.append(f"{indent}const bool aot_ok_s{k} = (aot_x{k} >= 0.0);")
-            kbody.append(f"{indent}if (!aot_ok_s{k}) aot_valid = false;")
-            kbody.append(
-                f"{indent}const double {v} = aot_ok_s{k} ? sqrt(aot_x{k}) : NAN;"
-            )
-        elif mop == "log":
-            a = _ref(member.inputs[0])
-            kbody.append(f"{indent}const double aot_x{k} = {a};")
-            kbody.append(f"{indent}const bool aot_ok_l{k} = (aot_x{k} > 0.0);")
-            kbody.append(f"{indent}if (!aot_ok_l{k}) aot_valid = false;")
-            kbody.append(
-                f"{indent}const double {v} = aot_ok_l{k} ? log(aot_x{k}) : NAN;"
-            )
-        elif mop == "exp":
-            a = _ref(member.inputs[0])
-            kbody.append(f"{indent}const double aot_x{k} = {a};")
-            kbody.append(f"{indent}const bool aot_ok_e{k} = isfinite(aot_x{k});")
-            kbody.append(f"{indent}if (!aot_ok_e{k}) aot_valid = false;")
-            kbody.append(
-                f"{indent}const double {v} = aot_ok_e{k} ? exp(aot_x{k}) : NAN;"
-            )
-        elif mop == "scaled_bilinear":
-            args = ", ".join(_ref(src) for src in member.inputs)
-            kbody.append(f"{indent}double {v} = 0.0;")
-            kbody.append(
-                f"{indent}if (!generated_scaled_bilinear_device({args}, {v})) {{ aot_valid = false; {v} = NAN; }}"
-            )
-        else:
-            raise ValueError(f"unsupported fused CUDA elementwise op: {mop!r}")
-        if mop not in ("constant", "broadcast"):
-            kbody.append(f"{indent}if (!isfinite({v})) aot_valid = false;")
+    body_lines, local_var = _emit_fused_group_body(
+        group,
+        elem_members,
+        shape_spec,
+        dialect=_FusedGroupDialect(
+            cuda=True,
+            op_label="CUDA",
+            flat_var="aot_flat",
+            indent=indent,
+            nan_expr="NAN",
+            math_prefix="",
+            scaled_bilinear_fn="generated_scaled_bilinear_device",
+            check_exp_finite=True,
+            err_divide="aot_valid = false;",
+            err_power="aot_valid = false;",
+            err_sqrt="aot_valid = false;",
+            err_log="aot_valid = false;",
+            err_exp="aot_valid = false;",
+            err_scaled_bilinear="aot_valid = false;",
+            err_nonfinite="aot_valid = false;",
+        ),
+        indexed_ref=lambda src, idx: f"a{ext_index[src]}[{idx}]",
+        scalar_broadcast_ref=lambda _member, b_src: f"a{ext_index[b_src]}[0]",
+        residual_add=residual_add,
+        residual_out_ref="out[aot_flat]",
+    )
+    kbody += body_lines
 
     if is_reduce:
         src_var = local_var[group.root.inputs[0]]

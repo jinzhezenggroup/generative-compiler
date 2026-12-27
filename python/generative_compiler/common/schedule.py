@@ -13,7 +13,7 @@ import typing
 from dataclasses import asdict, dataclass
 
 from .gpu_profitability import ENDPOINT_NOISE_FRACTION, GpuProfitability
-from .provenance import canonical_hash
+from .provenance import canonical_hash, validate_sha256_digest
 
 SCHEDULE_CONTRACT_SCHEMA = "generativeqc.compiler.schedule-contract.v1"
 SCHEDULE_DIAGNOSTICS_SCHEMA = "generativeqc.compiler.schedule-diagnostics.v1"
@@ -26,15 +26,7 @@ def _text(value: typing.Any, label: str) -> str:
 
 
 def _digest(value: typing.Any, label: str) -> str | None:
-    if value is None:
-        return None
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(character not in "0123456789abcdef" for character in value)
-    ):
-        raise ValueError(f"{label} must be a SHA-256 digest or None")
-    return value
+    return validate_sha256_digest(value, label, optional=True, suffix=" or None")
 
 
 def _optional_count(value: typing.Any, label: str, *, positive: bool = False) -> None:

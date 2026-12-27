@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from generative_compiler.common.provenance import canonical_hash
 
+from .ir import is_uniform_constant as _is_uniform_constant
 from .program import Program
 
 if TYPE_CHECKING:
@@ -48,17 +49,6 @@ FUSIBLE_ELEMENTWISE_OPS: frozenset[str] = frozenset(
         "stop_gradient",
     )
 )
-
-
-def _is_uniform_constant(node: Node) -> bool:
-    """Return True when ``node`` is a scalar or uniform floating constant."""
-    if node.op != "constant":
-        return False
-    values = node.attrs.get("values", ())
-    if not values:
-        return False
-    first = values[0]
-    return all(item == first for item in values)
 
 
 @dataclass(frozen=True)

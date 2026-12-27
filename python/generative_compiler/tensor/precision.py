@@ -737,3 +737,40 @@ def derivative_precision_provenance(program: Program) -> dict[str, str]:
             "precision_parent_schedule_identity": describe_precision(program).identity
         }
     return {}
+
+
+def check_homogeneous_strict_precision(
+    precision: typing.Any,
+    *,
+    allowed_dtypes: tuple[str, ...],
+    obligations_message: str,
+    dtype_message: str,
+    math_mode_message: str | None = None,
+    require_binary_inputs: bool = True,
+) -> str | None:
+    """Validate strict homogeneous lowering precision for native dense providers.
+
+    Shared across CPU dense, cuBLASLt, cuTENSOR, and CUTLASS adapters so none of
+    them silently drop cast/refinement/audit obligations or enable reduced
+    accumulation.
+    """
+    directive = precision.directive
+    if precision.casts or precision.refinement or precision.audit:
+        return obligations_message
+    if directive.math_mode != STRICT_MATH_MODE:
+        return math_mode_message or dtype_message
+    storage = directive.storage_dtype
+    inputs_ok = (
+        precision.input_dtypes == (storage, storage)
+        if require_binary_inputs
+        else all(dtype == storage for dtype in precision.input_dtypes)
+    )
+    if (
+        storage not in allowed_dtypes
+        or directive.compute_dtype != storage
+        or directive.accumulation_dtype != storage
+        or precision.publication_dtype != storage
+        or not inputs_ok
+    ):
+        return dtype_message
+    return None

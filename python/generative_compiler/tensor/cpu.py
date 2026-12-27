@@ -59,6 +59,7 @@ from .ir import (
     LOGICAL_OPS,
     TRANSCENDENTALS,
 )
+from .ir import is_uniform_constant as _is_uniform_constant
 from .optimize import prepare_for_backend
 from .program import Program
 from .rational_power import emit_rational_power_statements
@@ -91,16 +92,6 @@ def _lower_cpu_power(
     if lowered is not None:
         return lowered
     return [], f"std::pow({arg}, {_literal(exponent)})"
-
-
-def _is_uniform_constant(node: typing.Any) -> bool:
-    if node.op != "constant":
-        return False
-    values = node.attrs.get("values", ())
-    if not values:
-        return False
-    first = values[0]
-    return all(item == first for item in values)
 
 
 def _shape_strides(shape: Sequence[int]) -> tuple[int, ...]:

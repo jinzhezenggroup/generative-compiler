@@ -33,6 +33,7 @@ from generative_compiler.common.arena_pack import (
     pack_arena_intervals,
 )
 
+from .ir import is_uniform_constant as _is_uniform_constant
 from .optimize import prepare_for_backend
 
 if typing.TYPE_CHECKING:
@@ -53,16 +54,6 @@ def _literal(pair: typing.Any) -> str:
     if not isfinite(value):
         raise ValueError("native CPU coefficient is not finite FP64")
     return value.hex()
-
-
-def _is_uniform_constant(node: typing.Any) -> bool:
-    if node.op != "constant":
-        return False
-    values = node.attrs.get("values", ())
-    if not values:
-        return False
-    first = values[0]
-    return all(item == first for item in values)
 
 
 def _shape_strides(shape: Sequence[int]) -> tuple[int, ...]:

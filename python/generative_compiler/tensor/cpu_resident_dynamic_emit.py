@@ -40,7 +40,14 @@ from .cpu_resident_emit import (
 )
 from .cuda_gemm import gemm_contract
 from .cuda_plan import _index_table_values
-from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
+from .ir import (
+    BINARY_TRANSCENDENTALS,
+    COMPARISONS,
+    TRANSCENDENTALS,
+)
+from .ir import (
+    uniform_constant_raw as _uniform_constant_value,
+)
 from .rational_power import emit_rational_power_statements
 from .transpose_lowering import coalesce_symbolic_transpose
 
@@ -1030,19 +1037,6 @@ def propagate_symbolic_shapes(
         raise ValueError(f"unused symbols in symbol_order: {missing_syms}")
 
     return sym_shapes, trace_extents
-
-
-def _uniform_constant_value(node: typing.Any) -> tuple[bool, typing.Any]:
-    """Return ``(True, scalar_val)`` when a constant node has all identical entries."""
-    if node.op != "constant":
-        return False, None
-    vals = node.attrs["values"]
-    if not vals:
-        return False, None
-    first = vals[0]
-    if all(v == first for v in vals):
-        return True, first
-    return False, None
 
 
 def _constant_scalar_literal(dtype: str, raw_val: typing.Any) -> str:

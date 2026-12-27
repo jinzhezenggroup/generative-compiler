@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from .gpu_profitability import ENDPOINT_NOISE_FRACTION
 from .liveness import EffectKind
 from .program import PlanCall, ProgramIR
-from .provenance import canonical_hash
+from .provenance import canonical_hash, validate_sha256_digest
 from .schedule import ScheduleContract, select_measured_schedule_contract
 
 PROGRAM_REGION_SCHEMA = "generativeqc.compiler.program-region.v1"
@@ -34,13 +34,9 @@ def _text(value: typing.Any, label: str) -> str:
 
 
 def _digest(value: typing.Any, label: str) -> str:
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(character not in "0123456789abcdef" for character in value)
-    ):
-        raise ValueError(f"{label} must be a SHA-256 digest")
-    return value
+    result = validate_sha256_digest(value, label)
+    assert result is not None
+    return result
 
 
 def _unique_names(values: typing.Iterable[str], label: str) -> tuple[str, ...]:

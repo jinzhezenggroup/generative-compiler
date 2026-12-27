@@ -30,11 +30,13 @@ from .runtime_aot_plan import (
     _common_preamble,
     _contiguous_scatter_start,
     _emit_arena_query,
+    _emit_fused_group_body,
     _emit_work_query,
     _execution_nodes,
     _flat_coords_expr,
     _flat_dims_coords_expr,
     _fraction_hex,
+    _FusedGroupDialect,
     _GemmAccumOverride,
     _grouped_gemm_recipe,
     _grouped_label_dims,
@@ -124,116 +126,33 @@ def _emit_cpu_fused_group(
         iter_spec, needed_axes, shape_spec, flat_var="aot_i", indent="      "
     )
 
-    def _ref(src: Node) -> str:
-        if src in local_var:
-            return local_var[src]
-        return f"{names[src]}[aot_i]"
-
-    for k, member in enumerate(elem_members):
-        v = f"aot_v{k}"
-        local_var[member] = v
-        mop = member.op
-        if mop == "constant":
-            _, val = _classify_constant(member)
-            lines.append(f"      const double {v} = {float(val).hex()};")
-        elif mop == "broadcast":
-            b_src = member.inputs[0]
-            axes = tuple(member.attrs["axes"])
-            if b_src in local_var:
-                lines.append(f"      const double {v} = {local_var[b_src]};")
-            elif not axes:
-                lines.append(f"      const double {v} = {hoisted_scalar[member]};")
-            else:
-                src_idx = _flat_coords_expr(
-                    [f"aot_c{a}" for a in axes], b_src.spec, shape_spec
-                )
-                lines.append(f"      const double {v} = {names[b_src]}[{src_idx}];")
-        elif mop == "transpose":
-            t_src = member.inputs[0]
-            axes = tuple(member.attrs["axes"])
-            src_coords = [""] * len(axes)
-            for out_ax, src_ax in enumerate(axes):
-                src_coords[src_ax] = f"aot_c{out_ax}"
-            src_idx = _flat_coords_expr(src_coords, t_src.spec, shape_spec)
-            lines.append(f"      const double {v} = {names[t_src]}[{src_idx}];")
-        elif mop == "stop_gradient":
-            lines.append(f"      const double {v} = {_ref(member.inputs[0])};")
-        elif mop == "add":
-            if member is group.root and residual_add is not None:
-                terms = [
-                    f"{out_ptr}[aot_i]",
-                    *(
-                        f"{_fraction_hex(coeff)} * {_ref(src)}"
-                        for src, coeff in residual_add.terms
-                    ),
-                ]
-            else:
-                terms = [
-                    f"{_fraction_hex(coeff)} * {_ref(src)}"
-                    for src, coeff in zip(
-                        member.inputs, member.attrs["coefficients"], strict=True
-                    )
-                ]
-            lines.append(f"      const double {v} = {' + '.join(terms)};")
-        elif mop == "multiply":
-            lines.append(
-                f"      const double {v} = {_ref(member.inputs[0])} * {_ref(member.inputs[1])};"
-            )
-        elif mop == "divide":
-            a, b = _ref(member.inputs[0]), _ref(member.inputs[1])
-            lines.append(f"      const double aot_d{k} = {b};")
-            lines.append(f"      if (aot_d{k} == 0.0) aot_err_zero_div = 1;")
-            lines.append(
-                f"      const double {v} = (aot_d{k} == 0.0) ? std::numeric_limits<double>::quiet_NaN() : ({a} / aot_d{k});"
-            )
-        elif mop == "power":
-            a = _ref(member.inputs[0])
-            setup, expr = _lower_aot_power(
-                f"aot_b{k}", member.attrs["exponent"], cuda=False, prefix=f"aot_pw{k}"
-            )
-            lines.append(f"      const double aot_b{k} = {a};")
-            lines.append(
-                f"      const bool aot_ok_p{k} = (aot_b{k} > 0.0) && std::isfinite(aot_b{k});"
-            )
-            lines.append(f"      if (!aot_ok_p{k}) aot_err_nonpos_pow = 1;")
-            lines.append(
-                f"      double {v} = std::numeric_limits<double>::quiet_NaN();"
-            )
-            lines.append(f"      if (aot_ok_p{k}) {{")
-            for stmt in setup:
-                lines.append(f"        {stmt}")
-            lines.append(f"        {v} = {expr};")
-            lines.append("      }")
-        elif mop == "sqrt":
-            a = _ref(member.inputs[0])
-            lines.append(f"      const double aot_x{k} = {a};")
-            lines.append(f"      const bool aot_ok_s{k} = (aot_x{k} >= 0.0);")
-            lines.append(f"      if (!aot_ok_s{k}) aot_err_neg_sqrt = 1;")
-            lines.append(
-                f"      const double {v} = aot_ok_s{k} ? std::sqrt(aot_x{k}) : std::numeric_limits<double>::quiet_NaN();"
-            )
-        elif mop == "log":
-            a = _ref(member.inputs[0])
-            lines.append(f"      const double aot_x{k} = {a};")
-            lines.append(f"      const bool aot_ok_l{k} = (aot_x{k} > 0.0);")
-            lines.append(f"      if (!aot_ok_l{k}) aot_err_nonpos_log = 1;")
-            lines.append(
-                f"      const double {v} = aot_ok_l{k} ? std::log(aot_x{k}) : std::numeric_limits<double>::quiet_NaN();"
-            )
-        elif mop == "exp":
-            lines.append(
-                f"      const double {v} = std::exp({_ref(member.inputs[0])});"
-            )
-        elif mop == "scaled_bilinear":
-            args = ", ".join(_ref(src) for src in member.inputs)
-            lines.append(f"      double {v} = 0.0;")
-            lines.append(
-                f"      if (!generated_scaled_bilinear({args}, {v})) {{ aot_err_scaled_bilinear = 1; {v} = std::numeric_limits<double>::quiet_NaN(); }}"
-            )
-        else:
-            raise ValueError(f"unsupported fused CPU elementwise op: {mop!r}")
-        if mop not in ("constant", "broadcast"):
-            lines.append(f"      if (!std::isfinite({v})) aot_err_nonfinite = 1;")
+    body_lines, local_var = _emit_fused_group_body(
+        group,
+        elem_members,
+        shape_spec,
+        dialect=_FusedGroupDialect(
+            cuda=False,
+            op_label="CPU",
+            flat_var="aot_i",
+            indent="      ",
+            nan_expr="std::numeric_limits<double>::quiet_NaN()",
+            math_prefix="std::",
+            scaled_bilinear_fn="generated_scaled_bilinear",
+            check_exp_finite=False,
+            err_divide="aot_err_zero_div = 1;",
+            err_power="aot_err_nonpos_pow = 1;",
+            err_sqrt="aot_err_neg_sqrt = 1;",
+            err_log="aot_err_nonpos_log = 1;",
+            err_exp="aot_err_nonfinite = 1;",
+            err_scaled_bilinear="aot_err_scaled_bilinear = 1;",
+            err_nonfinite="aot_err_nonfinite = 1;",
+        ),
+        indexed_ref=lambda src, idx: f"{names[src]}[{idx}]",
+        scalar_broadcast_ref=lambda member, _b_src: hoisted_scalar[member],
+        residual_add=residual_add,
+        residual_out_ref=f"{out_ptr}[aot_i]",
+    )
+    lines += body_lines
 
     if is_reduce:
         src_var = local_var[group.root.inputs[0]]
