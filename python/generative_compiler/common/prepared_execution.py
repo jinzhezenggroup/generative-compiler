@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
 from .provenance import canonical_hash
+from .provenance import validate_sha256_digest as _digest
 
 PREPARED_EXECUTION_SCHEMA = "generativeqc.prepared-execution.v1"
 
@@ -19,18 +20,6 @@ PREPARED_EXECUTION_SCHEMA = "generativeqc.prepared-execution.v1"
 def _name(value: str, label: str) -> str:
     if type(value) is not str or not value.strip():
         raise ValueError(f"{label} must be a nonempty string")
-    return value
-
-
-def _digest(value: str | None, label: str, *, optional: bool = False) -> str | None:
-    if value is None and optional:
-        return None
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(char not in "0123456789abcdef" for char in value)
-    ):
-        raise ValueError(f"{label} must be a SHA-256 digest")
     return value
 
 

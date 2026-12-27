@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import typing
 from pathlib import Path
 
@@ -23,10 +24,39 @@ def canonical_hash(value: typing.Any) -> str:
     ).hexdigest()
 
 
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def is_sha256_digest(value: typing.Any) -> bool:
+    """Return True when ``value`` is a lowercase 64-hex-character SHA-256 digest."""
+    return type(value) is str and len(value) == 64 and all(c in _HEX_LOWER for c in value)
+
+
+def validate_sha256_digest(
+    value: typing.Any,
+    label: str,
+    *,
+    optional: bool = False,
+    suffix: str = "",
+) -> str | None:
+    """Validate that ``value`` is a lowercase SHA-256 hex digest (or None when optional)."""
+    if value is None and optional:
+        return None
+    if not is_sha256_digest(value):
+        raise ValueError(f"{label} must be a SHA-256 digest{suffix}")
+    return value
+
+
 # Process-local stat-validated SHA-256 cache avoids re-hashing unchanged files
 # across multi-hundred-profile code generation while immediately invalidating
 # on any write, truncation, or atomic replacement.
 _FILE_HASH_CACHE: dict[Path, tuple[tuple[int, int, int, int, int], str]] = {}
+
+
+# Files modified within this window may share a coarse kernel filesystem
+# timestamp tick (e.g. 4 ms on Linux ext4/tmpfs) with a subsequent same-size
+# overwrite; never serve a cached digest for racily recent files.
+_RACY_STAT_WINDOW_NS = 100_000_000  # 100 ms
 
 
 def file_hash(path: Path) -> str:
@@ -34,15 +64,21 @@ def file_hash(path: Path) -> str:
     resolved = path if isinstance(path, Path) else Path(path)
     st = os.stat(resolved)
     signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-    cached = _FILE_HASH_CACHE.get(resolved)
-    if cached is not None and cached[0] == signature:
-        return cached[1]
+    latest_ns = max(st.st_mtime_ns, st.st_ctime_ns)
+    racy = abs(time.time_ns() - latest_ns) < _RACY_STAT_WINDOW_NS
+    if not racy:
+        cached = _FILE_HASH_CACHE.get(resolved)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
     digest = hashlib.sha256()
     with resolved.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     result = digest.hexdigest()
-    _FILE_HASH_CACHE[resolved] = (signature, result)
+    if not racy:
+        _FILE_HASH_CACHE[resolved] = (signature, result)
+    else:
+        _FILE_HASH_CACHE.pop(resolved, None)
     return result
 
 

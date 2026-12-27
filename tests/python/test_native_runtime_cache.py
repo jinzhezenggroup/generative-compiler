@@ -391,3 +391,16 @@ def test_replay_cuda_object_and_link_verifies_without_nvcc_probes(
         replay_linked_cuda_runtime(
             cache, (replayed_obj,), target=target, libraries=("cublas",)
         )
+
+
+def test_file_hash_rejects_racy_same_size_overwrite(tmp_path: Path) -> None:
+    """Rapid same-size overwrites within one kernel mtime tick must never serve stale hashes."""
+    from generative_compiler.common.provenance import file_hash
+
+    header = tmp_path / "coeff.hpp"
+    for _ in range(25):
+        header.write_text("constexpr int coeff = 9;\n")
+        h9 = file_hash(header)
+        header.write_text("constexpr int coeff = 6;\n")
+        h6 = file_hash(header)
+        assert h9 != h6

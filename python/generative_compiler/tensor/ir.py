@@ -1713,3 +1713,21 @@ def broadcast(value: Node, indices: tuple[Index, ...], axes: typing.Any) -> Node
     equal numerical extents cannot authorize an orbital relabeling.
     """
     return _make("broadcast", (value,), {"axes": tuple(axes)}, indices=indices)
+
+
+def uniform_constant_raw(node: Node) -> tuple[bool, typing.Any]:
+    """Return ``(True, first_raw_value)`` when ``node`` is a uniform constant."""
+    if node.op != "constant":
+        return False, None
+    values = node.attrs.get("values", ())
+    if not values:
+        return False, None
+    first = values[0]
+    if all(item == first for item in values):
+        return True, first
+    return False, None
+
+
+def is_uniform_constant(node: Node) -> bool:
+    """Return True when ``node`` is a scalar or uniform constant tensor."""
+    return uniform_constant_raw(node)[0]

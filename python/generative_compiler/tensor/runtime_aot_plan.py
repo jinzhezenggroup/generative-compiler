@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from .cuda_gemm import GemmContract, gemm_contract
 from .fusion import (
     ElementwiseFusionPlan,
+    FusedElementwiseGroup,
     plan_elementwise_fusion,
 )
 from .gemm_lowering import match_direct_gemm
@@ -1376,4 +1377,175 @@ def _partition_functions(
         buckets[target].append(idx)
         loads[target] += weights[idx]
     return tuple(tuple(fn_list[i] for i in sorted(bucket)) for bucket in buckets)
+
+
+@dataclass(frozen=True)
+class _FusedGroupDialect:
+    """Backend-specific syntax hooks for shared fused elementwise body emission."""
+
+    cuda: bool
+    op_label: str
+    flat_var: str
+    indent: str
+    nan_expr: str
+    math_prefix: str
+    scaled_bilinear_fn: str
+    check_exp_finite: bool
+    err_divide: str
+    err_power: str
+    err_sqrt: str
+    err_log: str
+    err_exp: str
+    err_scaled_bilinear: str
+    err_nonfinite: str
+
+
+def _emit_fused_group_body(
+    group: FusedElementwiseGroup,
+    elem_members: Sequence[Node],
+    shape_spec: RuntimeShapeSpec,
+    *,
+    dialect: _FusedGroupDialect,
+    indexed_ref: Callable[[Node, str], str],
+    scalar_broadcast_ref: Callable[[Node, Node], str],
+    residual_add: _ResidualAddPlan | None,
+    residual_out_ref: str,
+) -> tuple[list[str], dict[Node, str]]:
+    """Emit the per-element register body shared by CPU and CUDA fused groups."""
+    indent = dialect.indent
+    flat_var = dialect.flat_var
+    mp = dialect.math_prefix
+    nan = dialect.nan_expr
+    local_var: dict[Node, str] = {}
+    lines: list[str] = []
+
+    def _ref(src: Node) -> str:
+        if src in local_var:
+            return local_var[src]
+        return indexed_ref(src, flat_var)
+
+    for k, member in enumerate(elem_members):
+        v = f"aot_v{k}"
+        local_var[member] = v
+        mop = member.op
+        if mop == "constant":
+            _, val = _classify_constant(member)
+            lines.append(f"{indent}const double {v} = {float(val).hex()};")
+        elif mop == "broadcast":
+            b_src = member.inputs[0]
+            axes = tuple(member.attrs["axes"])
+            if b_src in local_var:
+                lines.append(f"{indent}const double {v} = {local_var[b_src]};")
+            elif not axes:
+                lines.append(
+                    f"{indent}const double {v} = {scalar_broadcast_ref(member, b_src)};"
+                )
+            else:
+                src_idx = _flat_coords_expr(
+                    [f"aot_c{a}" for a in axes], b_src.spec, shape_spec
+                )
+                lines.append(
+                    f"{indent}const double {v} = {indexed_ref(b_src, src_idx)};"
+                )
+        elif mop == "transpose":
+            t_src = member.inputs[0]
+            axes = tuple(member.attrs["axes"])
+            src_coords = [""] * len(axes)
+            for out_ax, src_ax in enumerate(axes):
+                src_coords[src_ax] = f"aot_c{out_ax}"
+            src_idx = _flat_coords_expr(src_coords, t_src.spec, shape_spec)
+            lines.append(f"{indent}const double {v} = {indexed_ref(t_src, src_idx)};")
+        elif mop == "stop_gradient":
+            lines.append(f"{indent}const double {v} = {_ref(member.inputs[0])};")
+        elif mop == "add":
+            if member is group.root and residual_add is not None:
+                terms = [
+                    residual_out_ref,
+                    *(
+                        f"{_fraction_hex(coeff)} * {_ref(src)}"
+                        for src, coeff in residual_add.terms
+                    ),
+                ]
+            else:
+                terms = [
+                    f"{_fraction_hex(coeff)} * {_ref(src)}"
+                    for src, coeff in zip(
+                        member.inputs, member.attrs["coefficients"], strict=True
+                    )
+                ]
+            lines.append(f"{indent}const double {v} = {' + '.join(terms)};")
+        elif mop == "multiply":
+            lines.append(
+                f"{indent}const double {v} = {_ref(member.inputs[0])} * {_ref(member.inputs[1])};"
+            )
+        elif mop == "divide":
+            a, b = _ref(member.inputs[0]), _ref(member.inputs[1])
+            lines.append(f"{indent}const double aot_d{k} = {b};")
+            lines.append(f"{indent}if (aot_d{k} == 0.0) {dialect.err_divide}")
+            lines.append(
+                f"{indent}const double {v} = (aot_d{k} == 0.0) ? {nan} : ({a} / aot_d{k});"
+            )
+        elif mop == "power":
+            a = _ref(member.inputs[0])
+            setup, expr = _lower_aot_power(
+                f"aot_b{k}",
+                member.attrs["exponent"],
+                cuda=dialect.cuda,
+                prefix=f"aot_pw{k}",
+            )
+            lines.append(f"{indent}const double aot_b{k} = {a};")
+            lines.append(
+                f"{indent}const bool aot_ok_p{k} = (aot_b{k} > 0.0) && {mp}isfinite(aot_b{k});"
+            )
+            lines.append(f"{indent}if (!aot_ok_p{k}) {dialect.err_power}")
+            lines.append(f"{indent}double {v} = {nan};")
+            lines.append(f"{indent}if (aot_ok_p{k}) {{")
+            for stmt in setup:
+                lines.append(f"{indent}  {stmt}")
+            lines.append(f"{indent}  {v} = {expr};")
+            lines.append(f"{indent}}}")
+        elif mop == "sqrt":
+            a = _ref(member.inputs[0])
+            lines.append(f"{indent}const double aot_x{k} = {a};")
+            lines.append(f"{indent}const bool aot_ok_s{k} = (aot_x{k} >= 0.0);")
+            lines.append(f"{indent}if (!aot_ok_s{k}) {dialect.err_sqrt}")
+            lines.append(
+                f"{indent}const double {v} = aot_ok_s{k} ? {mp}sqrt(aot_x{k}) : {nan};"
+            )
+        elif mop == "log":
+            a = _ref(member.inputs[0])
+            lines.append(f"{indent}const double aot_x{k} = {a};")
+            lines.append(f"{indent}const bool aot_ok_l{k} = (aot_x{k} > 0.0);")
+            lines.append(f"{indent}if (!aot_ok_l{k}) {dialect.err_log}")
+            lines.append(
+                f"{indent}const double {v} = aot_ok_l{k} ? {mp}log(aot_x{k}) : {nan};"
+            )
+        elif mop == "exp":
+            a = _ref(member.inputs[0])
+            if dialect.check_exp_finite:
+                lines.append(f"{indent}const double aot_x{k} = {a};")
+                lines.append(
+                    f"{indent}const bool aot_ok_e{k} = {mp}isfinite(aot_x{k});"
+                )
+                lines.append(f"{indent}if (!aot_ok_e{k}) {dialect.err_exp}")
+                lines.append(
+                    f"{indent}const double {v} = aot_ok_e{k} ? {mp}exp(aot_x{k}) : {nan};"
+                )
+            else:
+                lines.append(f"{indent}const double {v} = {mp}exp({a});")
+        elif mop == "scaled_bilinear":
+            args = ", ".join(_ref(src) for src in member.inputs)
+            lines.append(f"{indent}double {v} = 0.0;")
+            lines.append(
+                f"{indent}if (!{dialect.scaled_bilinear_fn}({args}, {v})) "
+                f"{{ {dialect.err_scaled_bilinear} {v} = {nan}; }}"
+            )
+        else:
+            raise ValueError(
+                f"unsupported fused {dialect.op_label} elementwise op: {mop!r}"
+            )
+        if mop not in ("constant", "broadcast"):
+            lines.append(f"{indent}if (!{mp}isfinite({v})) {dialect.err_nonfinite}")
+
+    return lines, local_var
 

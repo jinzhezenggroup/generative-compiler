@@ -16,12 +16,12 @@ from generative_compiler.common.lowering_provider import (
     ProviderDescriptor,
     collect_lowering_candidates,
 )
-from generative_compiler.common.precision import STRICT_MATH_MODE
 from generative_compiler.common.schedule import ScheduleTopology
 from generative_compiler.common.specialization import TargetCapabilities
 
 from .lowering import TensorLoweringAdapter, plan_lowering_request
 from .matrix_view import matrix_contraction
+from .precision import check_homogeneous_strict_precision
 
 if TYPE_CHECKING:
     from generative_compiler.common.lowering_contract import LoweringPrecision
@@ -40,19 +40,12 @@ CUTLASS_PROVIDER = ProviderDescriptor(
 
 def _precision_rejection(precision: LoweringPrecision) -> str | None:
     """The initial native family executes only admitted homogeneous arithmetic."""
-    d = precision.directive
-    if precision.casts or precision.audit or precision.refinement:
-        return "CUTLASS AOT family does not implement cast/audit/refinement obligations"
-    if (
-        d.math_mode != STRICT_MATH_MODE
-        or d.storage_dtype not in ("float32", "float64")
-        or d.compute_dtype != d.storage_dtype
-        or d.accumulation_dtype != d.storage_dtype
-        or precision.publication_dtype != d.storage_dtype
-        or precision.input_dtypes != (d.storage_dtype, d.storage_dtype)
-    ):
-        return "CUTLASS AOT family requires homogeneous strict FP32 or FP64"
-    return None
+    return check_homogeneous_strict_precision(
+        precision,
+        allowed_dtypes=("float32", "float64"),
+        obligations_message="CUTLASS AOT family does not implement cast/audit/refinement obligations",
+        dtype_message="CUTLASS AOT family requires homogeneous strict FP32 or FP64",
+    )
 
 
 class CutlassAotProvider:

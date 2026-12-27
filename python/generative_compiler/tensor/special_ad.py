@@ -41,6 +41,7 @@ from .ir import (
     reduce_sum,
     reshape,
     sin,
+    uniform_constant_raw,
     where,
 )
 from .program import Program, node_hashes
@@ -104,13 +105,8 @@ def _uniform_constant_value(node: Node) -> Fraction | None:
         cur = cur.inputs[0]
     if cur.op != "constant" or cur.attrs.get("structure") is not None:
         return None
-    raw = cur.attrs["values"]
-    if not raw:
-        return None
-    first = raw[0]
-    if all(item == first for item in raw):
-        return Fraction(*first)
-    return None
+    ok, first = uniform_constant_raw(cur)
+    return Fraction(*first) if ok else None
 
 
 def _scalar_const(dtype: str, value: int | Fraction) -> Node:

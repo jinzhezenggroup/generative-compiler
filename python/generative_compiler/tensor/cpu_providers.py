@@ -22,9 +22,9 @@ from generative_compiler.common.lowering_provider import (
     ProviderDescriptor,
     collect_lowering_candidates,
 )
-from generative_compiler.common.precision import STRICT_MATH_MODE
 
 from .matrix_view import matrix_contraction
+from .precision import check_homogeneous_strict_precision
 
 if TYPE_CHECKING:
     from generative_compiler.common.specialization import TargetCapabilities
@@ -75,19 +75,12 @@ def cpu_matrix_contraction(request: LoweringRequest) -> MatrixContraction:
 
 def _precision_rejection(precision: LoweringPrecision) -> str | None:
     """Match the currently executable native `cpu_gemm(double)` contract."""
-    directive = precision.directive
-    if precision.casts or precision.refinement or precision.audit:
-        return "CPU dense adapter does not implement cast/refinement/audit obligations"
-    if (
-        directive.math_mode != STRICT_MATH_MODE
-        or directive.storage_dtype != "float64"
-        or directive.compute_dtype != "float64"
-        or directive.accumulation_dtype != "float64"
-        or precision.publication_dtype != "float64"
-        or precision.input_dtypes != ("float64", "float64")
-    ):
-        return "current CPU dense runtime requires homogeneous strict FP64 arithmetic"
-    return None
+    return check_homogeneous_strict_precision(
+        precision,
+        allowed_dtypes=("float64",),
+        obligations_message="CPU dense adapter does not implement cast/refinement/audit obligations",
+        dtype_message="current CPU dense runtime requires homogeneous strict FP64 arithmetic",
+    )
 
 
 def _target_rejection(

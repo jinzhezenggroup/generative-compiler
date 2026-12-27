@@ -21,11 +21,11 @@ from generative_compiler.common.lowering_provider import (
     ProviderDescriptor,
     collect_lowering_candidates,
 )
-from generative_compiler.common.precision import STRICT_MATH_MODE
 from generative_compiler.common.specialization import TargetCapabilities
 
 from .lowering import TensorLoweringAdapter, plan_lowering_request
 from .matrix_view import MatrixContraction, matrix_contraction
+from .precision import check_homogeneous_strict_precision
 
 if TYPE_CHECKING:
     from .cuda_plan import TensorPlan
@@ -51,19 +51,12 @@ def cublaslt_matmul(request: LoweringRequest) -> MatrixContraction:
 
 def _precision_rejection(precision: LoweringPrecision) -> str | None:
     """Do not invent conversions or silently enable TF32/reduced accumulation."""
-    d = precision.directive
-    if precision.casts or precision.refinement or precision.audit:
-        return "cuBLASLt adapter does not implement cast/refinement/audit obligations"
-    if (
-        d.math_mode != STRICT_MATH_MODE
-        or d.storage_dtype not in ("float32", "float64")
-        or d.compute_dtype != d.storage_dtype
-        or d.accumulation_dtype != d.compute_dtype
-        or precision.publication_dtype != d.storage_dtype
-        or precision.input_dtypes != (d.storage_dtype, d.storage_dtype)
-    ):
-        return "cuBLASLt adapter requires homogeneous pedantic FP32 or FP64 arithmetic"
-    return None
+    return check_homogeneous_strict_precision(
+        precision,
+        allowed_dtypes=("float32", "float64"),
+        obligations_message="cuBLASLt adapter does not implement cast/refinement/audit obligations",
+        dtype_message="cuBLASLt adapter requires homogeneous pedantic FP32 or FP64 arithmetic",
+    )
 
 
 class CublasLtMatmulProvider:
