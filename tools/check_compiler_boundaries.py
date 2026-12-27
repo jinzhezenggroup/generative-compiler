@@ -16,12 +16,14 @@ boundary audits:
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMON_DIR = ROOT / "python" / "generative_compiler" / "common"
+PYTHON_ROOT = ROOT / "python"
+COMMON_DIR = PYTHON_ROOT / "generative_compiler" / "common"
 FORBIDDEN_COMMON_IMPORTS = frozenset(
     {
         "generative_compiler.tensor",
@@ -35,21 +37,50 @@ FORBIDDEN_COMMON_IMPORTS = frozenset(
 )
 
 
+def _resolve_import_from_targets(
+    module_pkg_parts: tuple[str, ...],
+    node: ast.ImportFrom,
+) -> list[str]:
+    """Resolve absolute and relative ``from ... import ...`` targets.
+
+    Handles both ``from ..tensor import x`` (``node.module`` set) and
+    ``from .. import tensor`` / ``from generative_compiler import tensor``
+    (where the forbidden package appears in ``node.names``).
+    """
+    if node.level == 0:
+        base = node.module or ""
+    else:
+        up = node.level - 1
+        if up > len(module_pkg_parts):
+            return []
+        prefix_parts = module_pkg_parts[: len(module_pkg_parts) - up]
+        if node.module:
+            base = ".".join((*prefix_parts, node.module))
+        else:
+            base = ".".join(prefix_parts)
+    targets: list[str] = []
+    if base:
+        targets.append(base)
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        targets.append(f"{base}.{alias.name}" if base else alias.name)
+    return targets
+
+
 def _check_common_imports() -> list[str]:
     errors: list[str] = []
     for path in sorted(COMMON_DIR.rglob("*.py")):
         rel = path.relative_to(ROOT).as_posix()
+        rel_py = path.relative_to(PYTHON_ROOT)
+        pkg_parts = rel_py.parent.parts
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
         for node in ast.walk(tree):
             targets: list[str] = []
             if isinstance(node, ast.Import):
                 targets = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.level == 0:
-                    targets = [node.module]
-                elif node.level == 2:
-                    # Relative import reaching sibling subpackage of generative_compiler
-                    targets = [f"generative_compiler.{node.module}"]
+            elif isinstance(node, ast.ImportFrom):
+                targets = _resolve_import_from_targets(pkg_parts, node)
             for target in targets:
                 for forbidden in FORBIDDEN_COMMON_IMPORTS:
                     if target == forbidden or target.startswith(f"{forbidden}."):
@@ -67,10 +98,17 @@ def _check_lightweight_import() -> list[str]:
         "bad = [m for m in ('torch', 'pyscf', 'cupy') if m in sys.modules]\n"
         "assert not bad, f'unexpected heavy imports on package import: {bad}'\n"
     )
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{PYTHON_ROOT}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(PYTHON_ROOT)
+    )
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=ROOT,
-        env={"PYTHONPATH": str(ROOT / "python")},
+        env=env,
         capture_output=True,
         text=True,
         check=False,

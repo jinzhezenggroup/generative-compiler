@@ -1,5 +1,5 @@
 """Tests for full AD (complex, runtime_indexed_max, higher-order where) and
-automatic special derivative recognition (SAD001--SAD012).
+automatic special derivative recognition (SAD001--SAD013).
 """
 
 from __future__ import annotations
@@ -519,3 +519,109 @@ def test_sad013_normalized_weights_overflow_safe_and_second_order() -> None:
         vjp_prog, {"p": pv2 - eps * dp, "bar_w": bar_w}
     ).outputs["bar_p"]
     np.testing.assert_allclose(h_out, (g_plus - g_minus) / (2.0 * eps), rtol=1e-7)
+
+
+def test_sad013_array_api_keepdims_2d_and_1d() -> None:
+    """Idiomatic Array API p / xp.sum(p, ..., keepdims=True) triggers SAD013."""
+    p2_spec = TensorSpec(
+        xp._generic_indices((2, 3)),
+        dtype="float64",
+        role="input",
+        differentiable=True,
+    )
+    prog_2d = trace(
+        lambda p: {"w": p / xp.sum(p, axis=1, keepdims=True)},
+        {"p": p2_spec},
+    )
+    matches_2d = recognize_special_derivatives(prog_2d)
+    assert any(m.rule_code == "SAD013" for m in matches_2d.values())
+
+    pv = np.array([[1.0e200, 2.0e200, 3.0e200], [4.0e200, 1.0e200, 5.0e200]])
+    dp = np.array([[0.3, -0.5, 0.2], [-0.4, 0.8, -0.1]])
+    bar_w = np.array([[1.0, -2.0, 0.5], [0.25, 0.75, -1.5]])
+    s = np.sum(pv, axis=1, keepdims=True)
+    w = pv / s
+
+    jvp_2d = linearize(prog_2d, ("p",), outputs=("w",)).program
+    vjp_2d = transpose_program(prog_2d, ("w",), inputs=("p",)).program
+    dw = execute(jvp_2d, {"p": pv, "d_p": dp}).outputs["d_w"]
+    bp = execute(vjp_2d, {"p": pv, "bar_w": bar_w}).outputs["bar_p"]
+
+    np.testing.assert_allclose(
+        dw, (dp - w * np.sum(dp, axis=1, keepdims=True)) / s, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        bp, (bar_w - np.sum(w * bar_w, axis=1, keepdims=True)) / s, rtol=1e-12
+    )
+
+    p1_spec = TensorSpec(
+        xp._generic_indices((3,)),
+        dtype="float64",
+        role="input",
+        differentiable=True,
+    )
+    prog_1d = trace(lambda p: {"w": p / xp.sum(p, keepdims=True)}, {"p": p1_spec})
+    assert any(
+        m.rule_code == "SAD013"
+        for m in recognize_special_derivatives(prog_1d).values()
+    )
+
+
+def test_sad013_rejects_misaligned_or_transposed_broadcast_and_empty_axes() -> None:
+    """SAD013 must never match denominators whose broadcast axes disagree with reduce."""
+    n = IndexSpace("N", "matrix", 3)
+    i, j, k = Index("i", n), Index("j", n), Index("k", n)
+    p2 = input_tensor(
+        "p", TensorSpec((i, j), dtype="float64", role="input", differentiable=True)
+    )
+    # Row sum broadcasted along COLUMNS: w[i, j] = p[i, j] / sum_k p[j, k]
+    s_row = reduce_sum(p2, (1,))
+    w_misaligned = divide(p2, broadcast(s_row, (i, j), (1,)))
+    prog_misaligned = Program({"w": w_misaligned})
+    assert not any(
+        m.rule_code == "SAD013"
+        for m in recognize_special_derivatives(prog_misaligned).values()
+    )
+
+    pv = np.array([[1.0, 2.0, 3.0], [4.0, 1.0, 2.0], [2.0, 5.0, 1.0]])
+    dp = np.array([[0.3, -0.2, 0.5], [-0.4, 0.7, 0.1], [0.2, -0.5, 0.8]])
+    bar_w = np.array([[1.0, -0.5, 0.25], [0.5, 1.5, -0.75], [-0.2, 0.4, 0.9]])
+    jvp_sp = linearize(
+        prog_misaligned, ("p",), outputs=("w",), recognize_special_derivatives=True
+    ).program
+    jvp_na = linearize(
+        prog_misaligned, ("p",), outputs=("w",), recognize_special_derivatives=False
+    ).program
+    vjp_sp = transpose_program(
+        prog_misaligned, ("w",), inputs=("p",), recognize_special_derivatives=True
+    ).program
+    vjp_na = transpose_program(
+        prog_misaligned, ("w",), inputs=("p",), recognize_special_derivatives=False
+    ).program
+    np.testing.assert_allclose(
+        execute(jvp_sp, {"p": pv, "d_p": dp}).outputs["d_w"],
+        execute(jvp_na, {"p": pv, "d_p": dp}).outputs["d_w"],
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        execute(vjp_sp, {"p": pv, "bar_w": bar_w}).outputs["bar_p"],
+        execute(vjp_na, {"p": pv, "bar_w": bar_w}).outputs["bar_p"],
+        rtol=1e-12,
+    )
+
+    # Transposed broadcast: reduce(p3, (2,)) mapped to axes (1, 0) instead of (0, 1)
+    p3 = input_tensor(
+        "p3", TensorSpec((i, j, k), dtype="float64", role="input", differentiable=True)
+    )
+    w_transposed = divide(p3, broadcast(reduce_sum(p3, (2,)), (i, j, k), (1, 0)))
+    assert not any(
+        m.rule_code == "SAD013"
+        for m in recognize_special_derivatives(Program({"w": w_transposed})).values()
+    )
+
+    # Empty reduction axes=() is not a partition-of-unity sum
+    w_empty = divide(p2, reduce_sum(p2, ()))
+    assert not any(
+        m.rule_code == "SAD013"
+        for m in recognize_special_derivatives(Program({"w": w_empty})).values()
+    )
