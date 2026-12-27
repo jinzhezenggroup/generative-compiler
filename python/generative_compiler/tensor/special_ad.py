@@ -503,6 +503,41 @@ def _match_node(
                     absorbed=frozenset((node, num, exp_node)),
                     requires_where=True,
                 )
+        # SAD013: Partition-of-unity / normalized weights p / broadcast(sum(p, axes))
+        cur_den = den
+        den_chain: set[Node] = {node}
+        keepdims_norm = False
+        if cur_den.op == "broadcast" and len(cur_den.inputs) == 1:
+            den_chain.add(cur_den)
+            cur_den = cur_den.inputs[0]
+        if (
+            cur_den.op == "reshape"
+            and len(cur_den.inputs) == 1
+            and cur_den.inputs[0].op == "reduce"
+        ):
+            den_chain.add(cur_den)
+            cur_den = cur_den.inputs[0]
+            keepdims_norm = True
+        if cur_den.op == "reduce" and len(cur_den.inputs) == 1:
+            red_arg = cur_den.inputs[0]
+            same_num = red_arg is num or (
+                hashes is not None and hashes.get(red_arg) == hashes.get(num)
+            )
+            if same_num:
+                den_chain.add(cur_den)
+                return SpecialDerivativeMatch(
+                    rule_code="SAD013",
+                    kind="normalized_weights",
+                    root=node,
+                    inputs=(num,),
+                    absorbed=frozenset(den_chain),
+                    requires_where=False,
+                    aux=(
+                        ("axes", tuple(cur_den.attrs["axes"])),
+                        ("sum_bcast", den),
+                        ("keepdims_reshaped", keepdims_norm),
+                    ),
+                )
 
     if node.op == "multiply":
         left, right = node.inputs
@@ -848,6 +883,19 @@ def emit_special_jvp(
             terms.append(einsum("i,ij,j->", x, dA, x, coefficient=coeff))
         return terms[0] if len(terms) == 1 else add(*terms)
 
+    if kind == "normalized_weights":
+        dx = input_tangents[0]
+        if dx is None:
+            return None
+        axes = aux["axes"]
+        sum_bcast = aux["sum_bcast"]
+        sum_dx = reduce_sum(dx, axes)
+        sum_dx_bcast = _broadcast_reduced(sum_dx, root, axes, False)
+        return divide(
+            add(dx, multiply(root, sum_dx_bcast), coefficients=(1, -1)),
+            sum_bcast,
+        )
+
     # Unary elementwise special patterns: softplus, sigmoid, silu, entropy_xlogx, sinc, expm1_over_x
     dx = input_tangents[0]
     if dx is None:
@@ -925,6 +973,15 @@ def emit_special_vjp(
             bar_bcast_a = broadcast(bar, A.spec.indices, ())
             out_q[1] = multiply(bar_bcast_a, outer_xx)
         return out_q
+
+    if kind == "normalized_weights":
+        if not active[0]:
+            return [None]
+        axes = aux["axes"]
+        sum_bcast = aux["sum_bcast"]
+        dot_wb = reduce_sum(multiply(root, bar), axes)
+        dot_bcast = _broadcast_reduced(dot_wb, root, axes, False)
+        return [divide(add(bar, dot_bcast, coefficients=(1, -1)), sum_bcast)]
 
     # Unary elementwise special patterns
     if not active[0]:

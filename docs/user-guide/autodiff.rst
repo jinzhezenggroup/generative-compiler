@@ -159,6 +159,7 @@ graph and emit numerically stable, simplified closed-form derivatives
   - ``x * sigmoid(x)`` (SiLU/Swish) :math:`\to` ``s * (1 + x * (1 - s))`` (:ref:`SAD004 <rule-SAD004>`)
   - ``logaddexp(x, y)`` :math:`\to` ``exp(x - z)``, ``exp(y - z)`` (:ref:`SAD006 <rule-SAD006>`)
   - ``x * log(x)`` (Entropy) :math:`\to` ``log(x) + 1`` (:ref:`SAD009 <rule-SAD009>`)
+  - Normalized weights / partition-of-unity ``p / sum(p)`` :math:`\to` ``(bar - sum(w * bar)) / sum(p)`` (:ref:`SAD013 <rule-SAD013>`)
   - Symmetric quadratic form :math:`c\, x^T A x` :math:`\to` :math:`2c\, A x` (:ref:`SAD010 <rule-SAD010>`)
   - Polynomial degree / affine zero-Hessian short-circuit (:ref:`SAD011 <rule-SAD011>`)
 - **Removable-singularity guards** (opt in via ``guard_singularities=True``):

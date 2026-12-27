@@ -472,3 +472,50 @@ def test_sad011_polynomial_degrees_and_sad012_hellmann_feynman() -> None:
             variational_inputs=("c",),
             verify_feeds={"theta": th_val, "c": th_val + 1.0},
         )
+
+
+def test_sad013_normalized_weights_overflow_safe_and_second_order() -> None:
+    p = _vec("p", 3)
+    s = reduce_sum(p, (0,))
+    w = divide(p, broadcast(s, p.spec.indices, ()))
+    prog = Program({"w": w})
+
+    matches = recognize_special_derivatives(prog)
+    assert any(m.rule_code == "SAD013" for m in matches.values())
+
+    jvp_prog = linearize(prog, ("p",), outputs=("w",)).program
+    vjp_prog = transpose_program(prog, ("w",), inputs=("p",)).program
+    assert any(d["code"] == "SAD013" for d in vjp_prog.provenance["special_derivatives"])
+
+    # Huge unnormalized weights p ~ 1e200 where naive S^2 = 1e400 overflows to inf!
+    pv = np.array([1.0e200, 2.0e200, 3.0e200])
+    dp = np.array([0.5, -1.0, 2.0])
+    bar_w = np.array([1.0, -2.0, 0.5])
+    wv = pv / np.sum(pv)
+    S = np.sum(pv)
+
+    dw = execute(jvp_prog, {"p": pv, "d_p": dp}).outputs["d_w"]
+    expected_dw = (dp - wv * np.sum(dp)) / S
+    np.testing.assert_allclose(dw, expected_dw, rtol=1e-12)
+
+    bp = execute(vjp_prog, {"p": pv, "bar_w": bar_w}).outputs["bar_p"]
+    expected_bp = (bar_w - np.dot(wv, bar_w)) / S
+    np.testing.assert_allclose(bp, expected_bp, rtol=1e-12)
+
+    # Exact adjoint identity <bar_w, dw> == <bar_p, dp>
+    assert float(np.dot(bar_w, dw)) == pytest.approx(float(np.dot(bp, dp)), rel=1e-12)
+
+    # 2nd-order HVP through SAD013 composes cleanly!
+    hvp_prog = linearize(vjp_prog, ("p",), outputs=("bar_p",)).program
+    pv2 = np.array([1.0, 2.0, 3.0])
+    h_out = execute(
+        hvp_prog, {"p": pv2, "bar_w": bar_w, "d_p": dp}
+    ).outputs["d_bar_p"]
+    eps = 1e-6
+    g_plus = execute(
+        vjp_prog, {"p": pv2 + eps * dp, "bar_w": bar_w}
+    ).outputs["bar_p"]
+    g_minus = execute(
+        vjp_prog, {"p": pv2 - eps * dp, "bar_w": bar_w}
+    ).outputs["bar_p"]
+    np.testing.assert_allclose(h_out, (g_plus - g_minus) / (2.0 * eps), rtol=1e-7)
