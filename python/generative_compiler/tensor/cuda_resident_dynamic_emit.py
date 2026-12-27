@@ -896,6 +896,30 @@ def _plan_node_local_regions(
         if st.node.op in ("input", "constant"):
             continue
         if eligible[i]:
+            # Causal invariant: a fused NodeLocal kernel launches at cur_chain[0].
+            # Never fuse step `i` into cur_chain if `i` depends on any non-virtual
+            # step produced at or after cur_chain[0] that is NOT already in cur_chain
+            # (e.g. an interleaved row_dot, GEMM, or absorbed kernel launch).
+            if cur_chain:
+                chain_start = cur_chain[0]
+                chain_set = set(cur_chain)
+                breaks_causal = False
+                for d in (i, *_collect_virtual_deps(plan, i)):
+                    for ch in plan.steps[d].inputs:
+                        if (
+                            not plan.steps[ch].virtual
+                            and ch not in uniform_constants
+                            and plan.steps[ch].node.op not in ("input", "constant")
+                            and ch >= chain_start
+                            and ch not in chain_set
+                        ):
+                            breaks_causal = True
+                            break
+                    if breaks_causal:
+                        break
+                if breaks_causal:
+                    _finalize(cur_chain)
+                    cur_chain = []
             cur_chain.append(i)
         else:
             _finalize(cur_chain)
@@ -2618,6 +2642,9 @@ def emit_cuda_resident_dynamic_source(
                 for ch in plan.steps[d].inputs:
                     if not plan.steps[ch].virtual and ch not in region_absorbed:
                         absorbed_boundary_ins.add(ch)
+        region_barriers = set(csr_barriers) | set(row_dot_info)
+        if mlp_match is not None:
+            region_barriers.add(mlp_match.anchor_step)
         for axis_sym in sym_order:
             raw_regions.extend(
                 _plan_node_local_regions(
@@ -2627,7 +2654,7 @@ def emit_cuda_resident_dynamic_source(
                     region_absorbed,
                     gemm_steps,
                     axis_sym,
-                    barriers=csr_barriers,
+                    barriers=frozenset(region_barriers),
                     force_materialize=frozenset(csr_hbm_keep),
                     absorbed_boundary_inputs=frozenset(absorbed_boundary_ins),
                 )

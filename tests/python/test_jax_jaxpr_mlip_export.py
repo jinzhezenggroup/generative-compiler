@@ -52,6 +52,31 @@ def _assert_dynamic_cuda_codegen(traced) -> None:
     assert "edge_grad" in bundle.manifest["outputs"]
     assert "energy" in bundle.manifest["outputs"]
     assert len(bundle.cuda_source) > 200
+    # Regression guard: any NodeLocal kernel must launch strictly AFTER any rowdot
+    # step whose output slot it consumes (never before).
+    src = bundle.cuda_source
+    eval_start = src.find("static int gqc_cuda_eval(")
+    if eval_start != -1:
+        eval_body = src[eval_start:]
+        rowdot_pos = eval_body.find("_rowdot<<<")
+        if rowdot_pos != -1:
+            # Verify the scalar reduction reads a slot written after rowdot.
+            sreduce_pos = eval_body.find("_sreduce<<<")
+            assert sreduce_pos > rowdot_pos
+            # Extract dyn_offsets[out] written by rowdot and verify no earlier nodelocal reads it.
+            import re
+
+            m_rd = re.search(r"_rowdot<<<[^;]+ctx->dyn_offsets\[(\d+)\]\)", eval_body)
+            if m_rd is not None:
+                rd_slot = int(m_rd.group(1))
+                for m_nl in re.finditer(r"gqc_nodelocal_r(\d+)[^;]*;", eval_body[:rowdot_pos]):
+                    rid = m_nl.group(1)
+                    k_start = src.find(f"gqc_nodelocal_r{rid}(")
+                    k_end = src.find("\n__global__", k_start + 1)
+                    k_body = src[k_start:k_end]
+                    assert f"dyn_off_{rd_slot}" not in k_body, (
+                        f"NodeLocal kernel r{rid} launched before rowdot but read rowdot slot {rd_slot}"
+                    )
 
 
 def test_trace_pure_jax_edge_gnn_dynamic_ne_parity() -> None:

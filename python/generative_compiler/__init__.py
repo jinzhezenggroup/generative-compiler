@@ -8,7 +8,7 @@ Importing this package never loads a native library or probes a GPU.
 
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 __all__ = [
     "__version__",
