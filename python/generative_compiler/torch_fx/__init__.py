@@ -23,6 +23,10 @@ from .backend import (
     lower_fx_to_tensor_ir,
     make_torch_compile_backend,
 )
+from .mlip_export import (
+    trace_torch_edge_mlip,
+    unscript_e3nn_module,
+)
 
 __all__ = [
     "CoreAtenFxLowerer",
@@ -33,4 +37,6 @@ __all__ = [
     "enable_differentiable_inputs",
     "lower_fx_to_tensor_ir",
     "make_torch_compile_backend",
+    "trace_torch_edge_mlip",
+    "unscript_e3nn_module",
 ]

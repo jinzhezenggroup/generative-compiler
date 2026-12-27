@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "generative-compiler"
-version = "0.1.1"
+version = "0.1.2"
 description = "TensorIR, composable higher-order AD, Array API, PyTorch FX, and dynamic CUDA/CPU/WASM/WebGPU AOT compiler powering GenerativeQC, GenerativeMD, and DeePMD-kit"
 readme = "README.md"
 requires-python = ">=3.10"
