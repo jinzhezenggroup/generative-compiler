@@ -43,18 +43,25 @@ from .ir import (
     atan2,
     broadcast,
     cast,
+    cholesky,
     compare,
     complex_compose,
     concat,
     concat_ranges,
     constant,
+    conv_nd,
+    conv_nd_transpose,
     cos,
     cubic_spline_1d,
     divide,
+    eigh_values,
+    eigh_vectors,
     einsum,
     exp,
+    fft,
     gather,
     grouped_einsum,
+    ifft,
     imag_part,
     indexed_gather,
     input_tensor,
@@ -64,6 +71,8 @@ from .ir import (
     logical_or,
     multiply,
     power,
+    prng_normal,
+    prng_uniform,
     real_part,
     reduce_sum,
     reshape,
@@ -79,10 +88,12 @@ from .ir import (
     segment_sum,
     sin,
     slice_tensor,
+    solve,
     sqrt,
     stop_gradient,
     tanh,
     transpose,
+    triangular_solve,
     where,
 )
 from .precision import derivative_precision_provenance
@@ -327,6 +338,126 @@ def _grouped_einsum_equation(
     return f"{lhs_str},{rhs_str}->{out_str}"
 
 
+def _swap_last2(node: Node) -> Node:
+    rank = len(node.spec.indices)
+    perm = (*range(rank - 2), rank - 1, rank - 2)
+    return transpose(node, perm)
+
+
+def _sym_last2(node: Node) -> Node:
+    return add(node, _swap_last2(node), coefficients=(Fraction(1, 2), Fraction(1, 2)))
+
+
+def _batched_matmul(a: Node, b: Node) -> Node:
+    """Emit batched matrix product (..., m, k) @ (..., k, n) or (..., m, k) @ (..., k)."""
+    rank_a = len(a.spec.indices)
+    rank_b = len(b.spec.indices)
+    n_batch = rank_a - 2
+    batch = ALPHABET[:n_batch]
+    m, k, n = ALPHABET[n_batch], ALPHABET[n_batch + 1], ALPHABET[n_batch + 2]
+    if rank_b == n_batch + 1:
+        return einsum(f"{batch}{m}{k},{batch}{k}->{batch}{m}", a, b)
+    return einsum(f"{batch}{m}{k},{batch}{k}{n}->{batch}{m}{n}", a, b)
+
+
+def _tri_mask_node(
+    spec: TensorSpec,
+    *,
+    lower: bool = True,
+    half_diag: bool = False,
+    strict: bool = False,
+) -> Node:
+    """Create a constant triangular mask matching ``spec``'s last two square axes."""
+    n = spec.indices[-1].extent
+    vals: list[int | Fraction] = []
+    for r in range(n):
+        for c in range(n):
+            if r == c:
+                if strict:
+                    vals.append(0)
+                elif half_diag:
+                    vals.append(Fraction(1, 2))
+                else:
+                    vals.append(1)
+            elif (r > c) if lower else (r < c):
+                vals.append(1)
+            else:
+                vals.append(0)
+    base_spec = TensorSpec(spec.indices[-2:], dtype=spec.dtype, role="constant")
+    base = constant(tuple(vals), base_spec)
+    rank = len(spec.indices)
+    if rank == 2:
+        return base
+    return broadcast(base, spec.indices, (rank - 2, rank - 1))
+
+
+def _eigh_reciprocal_gap(w: Node, mat_spec: TensorSpec) -> Node:
+    """Build smooth F[..., k, j] = 1 / (w[..., j] - w[..., k]) for k != j, 0 on diag."""
+    rank = len(mat_spec.indices)
+    n = mat_spec.indices[-1].extent
+    batch_axes = tuple(range(rank - 2))
+    w_j = broadcast(w, mat_spec.indices, (*batch_axes, rank - 1))
+    w_k = broadcast(w, mat_spec.indices, (*batch_axes, rank - 2))
+    diff = add(w_j, w_k, coefficients=(1, -1))
+    eye_vals = tuple(1 if r == c else 0 for r in range(n) for c in range(n))
+    off_vals = tuple(0 if r == c else 1 for r in range(n) for c in range(n))
+    base_spec = TensorSpec(mat_spec.indices[-2:], dtype=mat_spec.dtype, role="constant")
+    eye_2d = constant(eye_vals, base_spec)
+    off_2d = constant(off_vals, base_spec)
+    eye = eye_2d if rank == 2 else broadcast(eye_2d, mat_spec.indices, (rank - 2, rank - 1))
+    off = off_2d if rank == 2 else broadcast(off_2d, mat_spec.indices, (rank - 2, rank - 1))
+    return divide(off, add(diff, eye, coefficients=(1, 1)))
+
+
+def _conv_nd_grad_weight_graph(
+    x: Node,
+    bar_y: Node,
+    w_spec: TensorSpec,
+    strides: tuple[int, ...],
+    padding: tuple[tuple[int, int], ...],
+    dilations: tuple[int, ...],
+) -> Node:
+    rank = len(x.spec.indices)
+    perm = (1, 0, *range(2, rank))
+    x_t = transpose(x, perm)
+    by_t = transpose(bar_y, perm)
+    ranges: list[tuple[int, int]] = [
+        (0, x_t.spec.indices[0].extent),
+        (0, x_t.spec.indices[1].extent),
+    ]
+    need_slice = False
+    adj_pad: list[tuple[int, int]] = []
+    for d_sz, k_sz, o_sz, s, (pl, _ph), dil in zip(
+        x.spec.shape[2:],
+        w_spec.shape[2:],
+        bar_y.spec.shape[2:],
+        strides,
+        padding,
+        dilations,
+        strict=True,
+    ):
+        i_max = (o_sz - 1) * s - pl + (k_sz - 1) * dil
+        if i_max < d_sz - 1:
+            end = max(1, i_max + 1)
+            ranges.append((0, end))
+            need_slice = True
+            adj_pad.append((pl, max(0, i_max + 1 - end)))
+        else:
+            ranges.append((0, d_sz))
+            adj_pad.append((pl, i_max - (d_sz - 1)))
+    x_eff = slice_tensor(x_t, tuple(ranges)) if need_slice else x_t
+    out_t_indices = (w_spec.indices[1], w_spec.indices[0], *w_spec.indices[2:])
+    gw_t = conv_nd(
+        x_eff,
+        by_t,
+        strides=dilations,
+        padding=tuple(adj_pad),
+        dilations=strides,
+        out_indices=out_t_indices,
+    )
+    return transpose(gw_t, perm)
+
+
 def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
     """Generate one forward tangent expression, or None for exact zero."""
     if node.op == "add":
@@ -394,6 +525,119 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
             tuple(range(len(node.inputs[0].spec.indices))),
         )
         return multiply(tx_bcast, slope)
+    if node.op in ("fft", "ifft"):
+        tx = operand_tangents[0]
+        if tx is None:
+            return None
+        fn = fft if node.op == "fft" else ifft
+        return fn(tx, axes=node.attrs["axes"], norm=str(node.attrs["norm"]))
+    if node.op == "cholesky":
+        da = operand_tangents[0]
+        if da is None:
+            return None
+        da_sym = _sym_last2(da)
+        t1 = triangular_solve(node, da_sym, lower=True, transpose_a=False, unit_diagonal=False)
+        s = _swap_last2(
+            triangular_solve(
+                node, _swap_last2(t1), lower=True, transpose_a=False, unit_diagonal=False
+            )
+        )
+        phi = _tri_mask_node(node.spec, lower=True, half_diag=True)
+        return _batched_matmul(node, multiply(phi, s))
+    if node.op == "triangular_solve":
+        da, db = operand_tangents
+        if da is None and db is None:
+            return None
+        lower = bool(node.attrs["lower"])
+        trans_a = bool(node.attrs["transpose_a"])
+        unit_diag = bool(node.attrs["unit_diagonal"])
+        rhs: Node | None = db
+        if da is not None:
+            mask = _tri_mask_node(node.inputs[0].spec, lower=lower, strict=unit_diag)
+            dt = multiply(mask, da)
+            dt_op = _swap_last2(dt) if trans_a else dt
+            prod_term = _batched_matmul(dt_op, node)
+            rhs = (
+                add(prod_term, coefficients=(-1,))
+                if rhs is None
+                else add(rhs, prod_term, coefficients=(1, -1))
+            )
+        assert rhs is not None
+        return triangular_solve(
+            node.inputs[0],
+            rhs,
+            lower=lower,
+            transpose_a=trans_a,
+            unit_diagonal=unit_diag,
+        )
+    if node.op == "solve":
+        da, db = operand_tangents
+        if da is None and db is None:
+            return None
+        rhs = db
+        if da is not None:
+            prod_term = _batched_matmul(da, node)
+            rhs = (
+                add(prod_term, coefficients=(-1,))
+                if rhs is None
+                else add(rhs, prod_term, coefficients=(1, -1))
+            )
+        assert rhs is not None
+        return solve(node.inputs[0], rhs)
+    if node.op == "eigh_values":
+        da = operand_tangents[0]
+        if da is None:
+            return None
+        v = eigh_vectors(node.inputs[0])
+        da_sym = _sym_last2(da)
+        n_batch = len(da.spec.indices) - 2
+        b_lbl = ALPHABET[:n_batch]
+        p, q, i_l = ALPHABET[n_batch], ALPHABET[n_batch + 1], ALPHABET[n_batch + 2]
+        return einsum(f"{b_lbl}{p}{i_l},{b_lbl}{p}{q},{b_lbl}{q}{i_l}->{b_lbl}{i_l}", v, da_sym, v)
+    if node.op == "eigh_vectors":
+        da = operand_tangents[0]
+        if da is None:
+            return None
+        w = eigh_values(node.inputs[0])
+        da_sym = _sym_last2(da)
+        f_mat = _eigh_reciprocal_gap(w, node.spec)
+        vt_da_v = _batched_matmul(_batched_matmul(_swap_last2(node), da_sym), node)
+        return _batched_matmul(node, multiply(f_mat, vt_da_v))
+    if node.op in ("prng_uniform", "prng_normal"):
+        return None
+    if node.op == "conv_nd":
+        dx, dw = operand_tangents
+        if dx is None and dw is None:
+            return None
+        kw = {
+            "strides": node.attrs["strides"],
+            "padding": node.attrs["padding"],
+            "dilations": node.attrs["dilations"],
+            "out_indices": node.spec.indices,
+        }
+        terms = []
+        if dx is not None:
+            terms.append(conv_nd(dx, node.inputs[1], **kw))
+        if dw is not None:
+            terms.append(conv_nd(node.inputs[0], dw, **kw))
+        return terms[0] if len(terms) == 1 else add(*terms)
+    if node.op == "conv_nd_transpose":
+        dy, dw = operand_tangents
+        if dy is None and dw is None:
+            return None
+        kw = {
+            "output_spatial": node.attrs["output_spatial"],
+            "strides": node.attrs["strides"],
+            "padding": node.attrs["padding"],
+            "dilations": node.attrs["dilations"],
+            "out_indices": node.spec.indices,
+        }
+        terms = []
+        if dy is not None:
+            terms.append(conv_nd_transpose(dy, node.inputs[1], **kw))
+        if dw is not None:
+            terms.append(conv_nd_transpose(node.inputs[0], dw, **kw))
+        return terms[0] if len(terms) == 1 else add(*terms)
     if node.op == "atan2":
         y, x = node.inputs
         dy, dx = operand_tangents
@@ -770,6 +1014,172 @@ def _vjp_graph(
         prod_node = multiply(bar, slope)
         bar_x = reduce_sum(prod_node, (len(node.inputs[0].spec.indices),))
         return [bar_x, None]
+    if node.op in ("fft", "ifft"):
+        if not active[0]:
+            return [None]
+        dual_norm = {
+            "backward": "forward",
+            "ortho": "ortho",
+            "forward": "backward",
+        }[str(node.attrs["norm"])]
+        adj_fn = ifft if node.op == "fft" else fft
+        grad = adj_fn(bar, axes=node.attrs["axes"], norm=dual_norm)
+        if not node.inputs[0].spec.is_complex:
+            from .ir import real_part
+
+            grad = real_part(grad)
+        return [grad]
+    if node.op == "cholesky":
+        if not active[0]:
+            return [None]
+        phi = _tri_mask_node(node.spec, lower=True, half_diag=True)
+        p = multiply(phi, _batched_matmul(_swap_last2(node), bar))
+        t1 = triangular_solve(node, p, lower=True, transpose_a=True, unit_diagonal=False)
+        g = _swap_last2(
+            triangular_solve(
+                node, _swap_last2(t1), lower=True, transpose_a=True, unit_diagonal=False
+            )
+        )
+        return [_sym_last2(g)]
+    if node.op == "triangular_solve":
+        if not (active[0] or active[1]):
+            return [None, None]
+        lower = bool(node.attrs["lower"])
+        trans_a = bool(node.attrs["transpose_a"])
+        unit_diag = bool(node.attrs["unit_diagonal"])
+        bar_b = triangular_solve(
+            node.inputs[0],
+            bar,
+            lower=lower,
+            transpose_a=(not trans_a),
+            unit_diagonal=unit_diag,
+        )
+        bar_a: Node | None = None
+        if active[0]:
+            n_batch = len(node.inputs[0].spec.indices) - 2
+            b_lbl = ALPHABET[:n_batch]
+            i_l, j_l, k_l = (
+                ALPHABET[n_batch],
+                ALPHABET[n_batch + 1],
+                ALPHABET[n_batch + 2],
+            )
+            is_vec = len(node.spec.indices) == n_batch + 1
+            if is_vec:
+                raw_a = (
+                    einsum(f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}", node, bar_b, coefficient=-1)
+                    if trans_a
+                    else einsum(f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}", bar_b, node, coefficient=-1)
+                )
+            else:
+                raw_a = (
+                    einsum(f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}", node, bar_b, coefficient=-1)
+                    if trans_a
+                    else einsum(f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}", bar_b, node, coefficient=-1)
+                )
+            mask = _tri_mask_node(node.inputs[0].spec, lower=lower, strict=unit_diag)
+            bar_a = multiply(mask, raw_a)
+        return [bar_a, bar_b if active[1] else None]
+    if node.op == "solve":
+        if not (active[0] or active[1]):
+            return [None, None]
+        bar_b = solve(_swap_last2(node.inputs[0]), bar)
+        bar_a = None
+        if active[0]:
+            n_batch = len(node.inputs[0].spec.indices) - 2
+            b_lbl = ALPHABET[:n_batch]
+            i_l, j_l, k_l = (
+                ALPHABET[n_batch],
+                ALPHABET[n_batch + 1],
+                ALPHABET[n_batch + 2],
+            )
+            is_vec = len(node.spec.indices) == n_batch + 1
+            if is_vec:
+                bar_a = einsum(
+                    f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}",
+                    bar_b,
+                    node,
+                    coefficient=-1,
+                )
+            else:
+                bar_a = einsum(
+                    f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}",
+                    bar_b,
+                    node,
+                    coefficient=-1,
+                )
+        return [bar_a, bar_b if active[1] else None]
+    if node.op == "eigh_values":
+        if not active[0]:
+            return [None]
+        v = eigh_vectors(node.inputs[0])
+        n_batch = len(node.inputs[0].spec.indices) - 2
+        b_lbl = ALPHABET[:n_batch]
+        p, q, i_l = ALPHABET[n_batch], ALPHABET[n_batch + 1], ALPHABET[n_batch + 2]
+        return [
+            einsum(
+                f"{b_lbl}{i_l},{b_lbl}{p}{i_l},{b_lbl}{q}{i_l}->{b_lbl}{p}{q}",
+                bar,
+                v,
+                v,
+            )
+        ]
+    if node.op == "eigh_vectors":
+        if not active[0]:
+            return [None]
+        w = eigh_values(node.inputs[0])
+        f_mat = _eigh_reciprocal_gap(w, node.spec)
+        m_mat = multiply(f_mat, _batched_matmul(_swap_last2(node), bar))
+        g = _batched_matmul(_batched_matmul(node, m_mat), _swap_last2(node))
+        return [_sym_last2(g)]
+    if node.op in ("prng_uniform", "prng_normal"):
+        return [None]
+    if node.op == "conv_nd":
+        x_nd, w_nd = node.inputs
+        strides = node.attrs["strides"]
+        padding = node.attrs["padding"]
+        dilations = node.attrs["dilations"]
+        bar_x = (
+            conv_nd_transpose(
+                bar,
+                w_nd,
+                output_spatial=x_nd.spec.shape[2:],
+                strides=strides,
+                padding=padding,
+                dilations=dilations,
+                out_indices=x_nd.spec.indices,
+            )
+            if active[0]
+            else None
+        )
+        bar_w = (
+            _conv_nd_grad_weight_graph(x_nd, bar, w_nd.spec, strides, padding, dilations)
+            if active[1]
+            else None
+        )
+        return [bar_x, bar_w]
+    if node.op == "conv_nd_transpose":
+        y_nd, w_nd = node.inputs
+        strides = node.attrs["strides"]
+        padding = node.attrs["padding"]
+        dilations = node.attrs["dilations"]
+        bar_y = (
+            conv_nd(
+                bar,
+                w_nd,
+                strides=strides,
+                padding=padding,
+                dilations=dilations,
+                out_indices=y_nd.spec.indices,
+            )
+            if active[0]
+            else None
+        )
+        bar_w = (
+            _conv_nd_grad_weight_graph(bar, y_nd, w_nd.spec, strides, padding, dilations)
+            if active[1]
+            else None
+        )
+        return [bar_y, bar_w]
     if node.op == "atan2":
         y, x = node.inputs
         cos_t, sin_t = cos(node), sin(node)
@@ -1158,6 +1568,58 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
         }[node.op](*inputs)
     if node.op == "atan2":
         return atan2(*inputs)
+    if node.op in ("fft", "ifft"):
+        fn = fft if node.op == "fft" else ifft
+        return fn(inputs[0], axes=node.attrs["axes"], norm=str(node.attrs["norm"]))
+    if node.op == "cholesky":
+        return cholesky(inputs[0])
+    if node.op == "triangular_solve":
+        return triangular_solve(
+            inputs[0],
+            inputs[1],
+            lower=bool(node.attrs["lower"]),
+            transpose_a=bool(node.attrs["transpose_a"]),
+            unit_diagonal=bool(node.attrs["unit_diagonal"]),
+        )
+    if node.op == "solve":
+        return solve(inputs[0], inputs[1])
+    if node.op == "eigh_values":
+        return eigh_values(inputs[0])
+    if node.op == "eigh_vectors":
+        return eigh_vectors(inputs[0])
+    if node.op == "prng_uniform":
+        return prng_uniform(
+            inputs[0],
+            node.spec.indices,
+            dtype=node.spec.dtype,
+            counter=int(node.attrs["counter"]),
+        )
+    if node.op == "prng_normal":
+        return prng_normal(
+            inputs[0],
+            node.spec.indices,
+            dtype=node.spec.dtype,
+            counter=int(node.attrs["counter"]),
+        )
+    if node.op == "conv_nd":
+        return conv_nd(
+            inputs[0],
+            inputs[1],
+            strides=node.attrs["strides"],
+            padding=node.attrs["padding"],
+            dilations=node.attrs["dilations"],
+            out_indices=node.spec.indices,
+        )
+    if node.op == "conv_nd_transpose":
+        return conv_nd_transpose(
+            inputs[0],
+            inputs[1],
+            output_spatial=node.attrs["output_spatial"],
+            strides=node.attrs["strides"],
+            padding=node.attrs["padding"],
+            dilations=node.attrs["dilations"],
+            out_indices=node.spec.indices,
+        )
     if node.op == "cubic_spline_1d":
         return cubic_spline_1d(
             inputs[0],

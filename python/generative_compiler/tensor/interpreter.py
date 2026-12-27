@@ -203,6 +203,128 @@ def _evaluate(
                     raw_d = (dtype.type(6.0) * a3) * (inv_s * inv_s * inv_s)
                 out[ib] = raw_d
         return np.asarray(out, dtype=dtype)
+    if op == "fft":
+        if operands[0].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        axes = tuple(a["axes"])
+        norm = str(a["norm"])
+        out = np.fft.fftn(operands[0], axes=axes, norm=norm)
+        return np.asarray(out, dtype=node.spec.dtype)
+    if op == "ifft":
+        if operands[0].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        axes = tuple(a["axes"])
+        norm = str(a["norm"])
+        out = np.fft.ifftn(operands[0], axes=axes, norm=norm)
+        return np.asarray(out, dtype=node.spec.dtype)
+    if op == "cholesky":
+        if operands[0].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        mat = operands[0].astype(np.float64, copy=False)
+        sym = 0.5 * (mat + np.swapaxes(mat, -1, -2))
+        try:
+            out = np.linalg.cholesky(sym)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"cholesky failed on non-SPD matrix: {exc}") from exc
+        return np.asarray(out, dtype=node.spec.dtype)
+    if op == "triangular_solve":
+        if operands[1].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        from scipy.linalg import solve_triangular
+
+        a_arr = operands[0].astype(np.float64, copy=False)
+        b_arr = operands[1].astype(np.float64, copy=False)
+        lower = bool(a["lower"])
+        trans = "T" if bool(a["transpose_a"]) else "N"
+        unit_diag = bool(a["unit_diagonal"])
+        n = a_arr.shape[-1]
+        is_vec = b_arr.ndim == a_arr.ndim - 1
+        b_2d = b_arr[..., None] if is_vec else b_arr
+        batch_shape = a_arr.shape[:-2]
+        a_flat = a_arr.reshape(-1, n, n)
+        b_flat = b_2d.reshape(-1, n, b_2d.shape[-1])
+        out_flat = np.empty_like(b_flat)
+        try:
+            for idx in range(a_flat.shape[0]):
+                out_flat[idx] = solve_triangular(
+                    a_flat[idx],
+                    b_flat[idx],
+                    lower=lower,
+                    trans=trans,
+                    unit_diagonal=unit_diag,
+                    check_finite=True,
+                )
+        except Exception as exc:
+            raise ValueError(f"triangular_solve failed: {exc}") from exc
+        out = out_flat.reshape((*batch_shape, n) if is_vec else b_arr.shape)
+        return np.asarray(out, dtype=node.spec.dtype)
+    if op == "solve":
+        if operands[1].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        a_arr = operands[0].astype(np.float64, copy=False)
+        b_arr = operands[1].astype(np.float64, copy=False)
+        is_vec = b_arr.ndim == a_arr.ndim - 1
+        try:
+            if is_vec:
+                out = np.linalg.solve(a_arr, b_arr[..., None])[..., 0]
+            else:
+                out = np.linalg.solve(a_arr, b_arr)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"solve failed on singular matrix: {exc}") from exc
+        return np.asarray(out, dtype=node.spec.dtype)
+    if op in ("eigh_values", "eigh_vectors"):
+        if operands[0].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        mat = operands[0].astype(np.float64, copy=False)
+        sym = 0.5 * (mat + np.swapaxes(mat, -1, -2))
+        w, v = np.linalg.eigh(sym)
+        if op == "eigh_values":
+            return np.asarray(w, dtype=node.spec.dtype)
+        n = v.shape[-1]
+        v_flat = v.reshape(-1, n, n).copy()
+        for idx in range(v_flat.shape[0]):
+            for col in range(n):
+                max_row = int(np.argmax(np.abs(v_flat[idx, :, col])))
+                if v_flat[idx, max_row, col] < 0.0:
+                    v_flat[idx, :, col] *= -1.0
+        return np.asarray(v_flat.reshape(v.shape), dtype=node.spec.dtype)
+    if op == "prng_uniform":
+        from .prng import philox_uniform
+
+        return philox_uniform(
+            operands[0], node.spec.shape, node.spec.dtype, counter_offset=int(a["counter"])
+        )
+    if op == "prng_normal":
+        from .prng import philox_normal
+
+        return philox_normal(
+            operands[0], node.spec.shape, node.spec.dtype, counter_offset=int(a["counter"])
+        )
+    if op == "conv_nd":
+        if operands[0].size == 0 or operands[1].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        from .conv_codegen import conv_nd_numpy
+
+        return conv_nd_numpy(
+            operands[0],
+            operands[1],
+            strides=tuple(a["strides"]),
+            padding=tuple(a["padding"]),
+            dilations=tuple(a["dilations"]),
+        )
+    if op == "conv_nd_transpose":
+        if operands[0].size == 0 or operands[1].size == 0:
+            return np.zeros(node.spec.shape, dtype=node.spec.dtype)
+        from .conv_codegen import conv_nd_transpose_numpy
+
+        return conv_nd_transpose_numpy(
+            operands[0],
+            operands[1],
+            output_spatial=tuple(a["output_spatial"]),
+            strides=tuple(a["strides"]),
+            padding=tuple(a["padding"]),
+            dilations=tuple(a["dilations"]),
+        )
     if op == "einsum":
         if accumulation_dtype != node.spec.dtype:
             return _mixed_einsum(node, operands, accumulation_dtype)

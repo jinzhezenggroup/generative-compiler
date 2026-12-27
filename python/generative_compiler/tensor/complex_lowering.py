@@ -44,7 +44,7 @@ from .ir import (
     transpose,
 )
 from .program import Program
-from .types import Symmetry, TensorSpec
+from .types import Index, Symmetry, TensorSpec
 
 
 def _real_spec(spec: TensorSpec, *, imag_part: bool = False) -> TensorSpec:
@@ -380,6 +380,93 @@ def lower_complex_to_real(program: Program) -> Program:
                 concat(re_parts, a["axis"], target_idx),
                 concat(im_parts, a["axis"], target_idx),
             )
+        elif op in ("fft", "ifft"):
+            import math
+
+            from . import ir as _ir
+
+            src = node.inputs[0]
+            real_dt = node.spec.real_dtype
+            if src.spec.is_complex:
+                cur_re, cur_im = complex_map[src]
+                has_im = True
+            else:
+                cur_re = real_map[src]
+                cur_im = _zero_like(cur_re)
+                has_im = False
+
+            axes = tuple(a["axes"])
+            norm = str(a["norm"])
+            sign = -1.0 if op == "fft" else 1.0
+            ndim = len(src.spec.indices)
+            letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            if ndim + 1 > len(letters):
+                raise ValueError(f"{op} tensor rank {ndim} exceeds einsum alphabet")
+
+            for ax in axes:
+                n_len = src.spec.indices[ax].extent
+                if n_len <= 1:
+                    continue
+                if norm == "ortho":
+                    scale = 1.0 / math.sqrt(n_len)
+                elif (op == "ifft" and norm == "backward") or (
+                    op == "fft" and norm == "forward"
+                ):
+                    scale = 1.0 / n_len
+                else:
+                    scale = 1.0
+
+                w_re_vals: list[Fraction] = []
+                w_im_vals: list[Fraction] = []
+                for k_i in range(n_len):
+                    for j_i in range(n_len):
+                        angle = sign * 2.0 * math.pi * (k_i * j_i) / n_len
+                        w_re_vals.append(Fraction(scale * math.cos(angle)))
+                        w_im_vals.append(Fraction(scale * math.sin(angle)))
+                ax_idx = cur_re.spec.indices[ax]
+                k_idx = Index(
+                    f"{ax_idx.name}_k",
+                    ax_idx.space,
+                    ax_idx.start,
+                    ax_idx.stop,
+                    ax_idx.selection,
+                )
+                j_idx = Index(
+                    f"{ax_idx.name}_j",
+                    ax_idx.space,
+                    ax_idx.start,
+                    ax_idx.stop,
+                    ax_idx.selection,
+                )
+                w_spec = TensorSpec((k_idx, j_idx), dtype=real_dt, role="constant")
+                w_re = constant(tuple(w_re_vals), w_spec)
+                w_im = constant(tuple(w_im_vals), w_spec)
+
+                in_labels = list(letters[:ndim])
+                out_labels = list(letters[:ndim])
+                k_lbl = letters[ndim]
+                j_lbl = in_labels[ax]
+                out_labels[ax] = k_lbl
+                eq = f"{k_lbl}{j_lbl},{''.join(in_labels)}->{''.join(out_labels)}"
+
+                if has_im:
+                    next_re = add(
+                        _ir.einsum(eq, w_re, cur_re),
+                        _ir.einsum(eq, w_im, cur_im),
+                        coefficients=(1, -1),
+                    )
+                    next_im = add(
+                        _ir.einsum(eq, w_re, cur_im),
+                        _ir.einsum(eq, w_im, cur_re),
+                        coefficients=(1, 1),
+                    )
+                else:
+                    next_re = _ir.einsum(eq, w_re, cur_re)
+                    next_im = _ir.einsum(eq, w_im, cur_re)
+                    has_im = True
+                cur_re, cur_im = next_re, next_im
+
+            complex_map[node] = (cur_re, cur_im)
         else:
             raise ValueError(f"complex-to-real lowering does not support op {op!r}")
 

@@ -545,6 +545,7 @@ def emit_cuda_resident_dynamic_source(
             or i in csr_absorbed
             or i in gemm_steps
             or i in uniform_constants
+            or i in node_invariant_widths
             or st.node.op != "einsum"
             or st.node.spec.dtype != "float32"
             or len(st.inputs) != 2
@@ -553,7 +554,12 @@ def emit_cuda_resident_dynamic_source(
         if _sym_product(sym_shapes[i]) != SymDim("N", 1):
             continue
         in0, in1 = st.inputs
-        if plan.steps[in0].virtual or plan.steps[in1].virtual:
+        if (
+            plan.steps[in0].virtual
+            or plan.steps[in1].virtual
+            or in0 in node_invariant_widths
+            or in1 in node_invariant_widths
+        ):
             continue
         if (
             plan.steps[in0].node.spec.dtype != "float32"
@@ -1819,6 +1825,15 @@ def emit_cuda_resident_dynamic_source(
                 "runtime_segment_sum",
                 "runtime_segment_broadcast",
                 "cubic_spline_1d",
+                "cholesky",
+                "triangular_solve",
+                "solve",
+                "eigh_values",
+                "eigh_vectors",
+                "prng_uniform",
+                "prng_normal",
+                "conv_nd",
+                "conv_nd_transpose",
             )
         )
         sorted_gemms_3e = sorted(gemm_steps)
@@ -2149,6 +2164,12 @@ def emit_cuda_resident_dynamic_source(
             "dtype": node.spec.dtype,
             "is_dynamic": is_dyn,
             "step": step_idx,
+            "sym_shape": [
+                d.factor
+                if d.sym is None
+                else (d.sym if d.factor == 1 else f"{d.factor}*{d.sym}")
+                for d in sym_shapes[step_idx]
+            ],
         }
 
     # 6. Pre-plan FP16 static weight shadow buffers & per-symbol FP16 activation scratch.
@@ -4455,6 +4476,233 @@ __global__ void __launch_bounds__(256) {kname}(
                 i,
                 sr_w,
                 sr_r,
+                force_lane0=(i not in dyn_slot_id),
+            )
+            continue
+
+        # Standalone batched dense linear algebra CUDA kernels.
+        if node.op in (
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+        ):
+            if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
+                from .linalg_codegen import CUDA_LINALG_HELPERS
+
+                kernel_defs.append(CUDA_LINALG_HELPERS)
+            a_step = step.inputs[0]
+            a_sym = sym_shapes[a_step]
+            n_mat = int(a_sym[-1].factor)
+            batch_dim = _sym_product(a_sym[:-2])
+            batch_expr = (
+                f"{batch_dim.factor}LL"
+                if batch_dim.is_static
+                else f"({batch_dim.factor}LL * ctx->sym_extents[{sym_ids[batch_dim.sym]}])"
+            )
+            a_ptr = (
+                f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
+                if a_step in dyn_slot_id
+                else f"reinterpret_cast<const {ty}*>(ctx->static_arena + {static_offsets[a_step]}ULL)"
+            )
+            out_ptr = (
+                f"reinterpret_cast<{ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                if i in dyn_slot_id
+                else f"reinterpret_cast<{ty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
+            )
+            r_slots: list[typing.Any] = []
+            for ch in step.inputs:
+                if ch in dyn_slot_id:
+                    r_slots.append(dyn_slot_id[ch])
+                elif ch in static_offsets:
+                    r_slots.append(("static", static_offsets[ch]))
+            w_slots = (
+                (dyn_slot_id[i],)
+                if i in dyn_slot_id
+                else (("static", static_offsets[i]),)
+            )
+            if node.op == "cholesky":
+                launch = (
+                    f"gc_cuda_batched_cholesky_kernel<{ty}><<<blks, 64, 0, stream>>>("
+                    f"{a_ptr}, {out_ptr}, batch_n, {n_mat});"
+                )
+            elif node.op in ("eigh_values", "eigh_vectors"):
+                want_v = "true" if node.op == "eigh_vectors" else "false"
+                launch = (
+                    f"gc_cuda_batched_eigh_kernel<{ty}, {n_mat}, {want_v}><<<blks, 64, 0, stream>>>("
+                    f"{a_ptr}, {out_ptr}, batch_n);"
+                )
+            else:
+                b_step = step.inputs[1]
+                b_sym = sym_shapes[b_step]
+                is_vec = len(b_sym) == len(a_sym) - 1
+                nrhs = 1 if is_vec else int(b_sym[-1].factor)
+                b_ptr = (
+                    f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                    if b_step in dyn_slot_id
+                    else f"reinterpret_cast<const {ty}*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
+                )
+                if node.op == "triangular_solve":
+                    lo = 1 if bool(node.attrs["lower"]) else 0
+                    tr_a = 1 if bool(node.attrs["transpose_a"]) else 0
+                    ud = 1 if bool(node.attrs["unit_diagonal"]) else 0
+                    launch = (
+                        f"gc_cuda_batched_trsm_kernel<{ty}><<<blks, 64, 0, stream>>>("
+                        f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, {lo}, {tr_a}, {ud});"
+                    )
+                else:
+                    launch = (
+                        f"gc_cuda_batched_lu_solve_kernel<{ty}, {n_mat}, {nrhs}><<<blks, 64, 0, stream>>>("
+                        f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n);"
+                    )
+            _add_eval(
+                f"""  {{
+    const int64_t batch_n = {batch_expr};
+    if (batch_n > 0) {{
+      const int blks = static_cast<int>((batch_n + 63LL) / 64LL);
+      {launch}
+    }}
+  }}""",
+                i,
+                i,
+                w_slots,
+                tuple(r_slots),
+                force_lane0=(i not in dyn_slot_id),
+            )
+            continue
+
+        # Standalone stateless Philox-4x32-10 PRNG CUDA kernels.
+        if node.op in ("prng_uniform", "prng_normal"):
+            if not any("gc_cuda_prng_uniform_kernel" in kd for kd in kernel_defs):
+                from .prng import CUDA_PRNG_HELPERS
+
+                kernel_defs.append(CUDA_PRNG_HELPERS)
+            key_step = step.inputs[0]
+            key_ptr = (
+                f"reinterpret_cast<const int64_t*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[key_step]}])"
+                if key_step in dyn_slot_id
+                else f"reinterpret_cast<const int64_t*>(ctx->static_arena + {static_offsets[key_step]}ULL)"
+            )
+            out_ptr = (
+                f"reinterpret_cast<{ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                if i in dyn_slot_id
+                else f"reinterpret_cast<{ty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
+            )
+            cnt_dim = _sym_product(sym_shapes[i])
+            cnt_expr = (
+                f"{cnt_dim.factor}LL"
+                if cnt_dim.is_static
+                else f"({cnt_dim.factor}LL * ctx->sym_extents[{sym_ids[cnt_dim.sym]}])"
+            )
+            ctr = int(node.attrs["counter"])
+            kfn = (
+                f"gc_cuda_prng_uniform_kernel<{ty}>"
+                if node.op == "prng_uniform"
+                else f"gc_cuda_prng_normal_kernel<{ty}>"
+            )
+            r_slots_p = (
+                (dyn_slot_id[key_step],)
+                if key_step in dyn_slot_id
+                else (("static", static_offsets[key_step]),)
+            )
+            w_slots_p = (
+                (dyn_slot_id[i],)
+                if i in dyn_slot_id
+                else (("static", static_offsets[i]),)
+            )
+            _add_eval(
+                f"""  {{
+    const int64_t cnt = {cnt_expr};
+    if (cnt > 0) {{
+      const int64_t n_blocks = (cnt + 3LL) / 4LL;
+      const int blks = static_cast<int>((n_blocks + 127LL) / 128LL);
+      {kfn}<<<blks, 128, 0, stream>>>({key_ptr}, {out_ptr}, cnt, {ctr}ULL);
+    }}
+  }}""",
+                i,
+                i,
+                w_slots_p,
+                r_slots_p,
+                force_lane0=(i not in dyn_slot_id),
+            )
+            continue
+
+        # Standalone 1D/2D/3D convolution & transposed convolution CUDA kernels.
+        if node.op in ("conv_nd", "conv_nd_transpose"):
+            if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
+                from .conv_codegen import CUDA_CONV_HELPERS
+
+                kernel_defs.append(CUDA_CONV_HELPERS)
+            x_step, w_step = step.inputs[0], step.inputs[1]
+            x_sym = sym_shapes[x_step]
+            w_sym = sym_shapes[w_step]
+            y_sym = sym_shapes[i]
+            n_dim = x_sym[0]
+            n_expr = (
+                f"{n_dim.factor}LL"
+                if n_dim.is_static
+                else f"({n_dim.factor}LL * ctx->sym_extents[{sym_ids[n_dim.sym]}])"
+            )
+            co = int(w_sym[0].factor)
+            ci = int(w_sym[1].factor)
+            spatial = len(x_sym) - 2
+            pad_lead = 3 - spatial
+            if node.op == "conv_nd":
+                d_sp = (1,) * pad_lead + tuple(int(d.factor) for d in x_sym[2:])
+                o_sp = (1,) * pad_lead + tuple(int(d.factor) for d in y_sym[2:])
+                out_elems_per_n = co * o_sp[0] * o_sp[1] * o_sp[2]
+                kfn = f"gc_cuda_conv_nd_kernel<{ty}>"
+            else:
+                o_sp = (1,) * pad_lead + tuple(int(d.factor) for d in x_sym[2:])
+                d_sp = (1,) * pad_lead + tuple(int(d.factor) for d in y_sym[2:])
+                out_elems_per_n = ci * d_sp[0] * d_sp[1] * d_sp[2]
+                kfn = f"gc_cuda_conv_nd_transpose_kernel<{ty}>"
+            k_sp = (1,) * pad_lead + tuple(int(d.factor) for d in w_sym[2:])
+            s_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["strides"])
+            p_sp = (0,) * pad_lead + tuple(int(p[0]) for p in node.attrs["padding"])
+            l_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["dilations"])
+            x_ptr = (
+                f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[x_step]}])"
+                if x_step in dyn_slot_id
+                else f"reinterpret_cast<const {ty}*>(ctx->static_arena + {static_offsets[x_step]}ULL)"
+            )
+            w_ptr = (
+                f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[w_step]}])"
+                if w_step in dyn_slot_id
+                else f"reinterpret_cast<const {ty}*>(ctx->static_arena + {static_offsets[w_step]}ULL)"
+            )
+            out_ptr = (
+                f"reinterpret_cast<{ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                if i in dyn_slot_id
+                else f"reinterpret_cast<{ty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
+            )
+            r_slots_c = tuple(
+                dyn_slot_id[ch] if ch in dyn_slot_id else ("static", static_offsets[ch])
+                for ch in step.inputs
+                if ch in dyn_slot_id or ch in static_offsets
+            )
+            w_slots_c = (
+                (dyn_slot_id[i],)
+                if i in dyn_slot_id
+                else (("static", static_offsets[i]),)
+            )
+            _add_eval(
+                f"""  {{
+    const int64_t n_b = {n_expr};
+    const int64_t tot = n_b * {out_elems_per_n}LL;
+    if (tot > 0) {{
+      const int blks = static_cast<int>((tot + 127LL) / 128LL);
+      {kfn}<<<blks, 128, 0, stream>>>({x_ptr}, {w_ptr}, {out_ptr}, n_b, {ci}, {co},
+          {d_sp[0]}, {d_sp[1]}, {d_sp[2]}, {k_sp[0]}, {k_sp[1]}, {k_sp[2]},
+          {o_sp[0]}, {o_sp[1]}, {o_sp[2]}, {s_sp[0]}, {s_sp[1]}, {s_sp[2]},
+          {p_sp[0]}, {p_sp[1]}, {p_sp[2]}, {l_sp[0]}, {l_sp[1]}, {l_sp[2]});
+    }}
+  }}""",
+                i,
+                i,
+                w_slots_c,
+                r_slots_c,
                 force_lane0=(i not in dyn_slot_id),
             )
             continue

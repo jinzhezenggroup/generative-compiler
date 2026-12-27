@@ -327,14 +327,23 @@ def astype(x: object, dtype: str, *, copy: bool = True) -> SymbolicArray:
 
 
 def _promote_generic_arrays(*values: SymbolicArray) -> tuple[SymbolicArray, ...]:
-    """Promote supported generic floats by inserting explicit TensorIR casts."""
+    """Promote supported generic floating (real or complex) arrays via explicit TensorIR casts."""
     if any(not _is_generic_array(value) for value in values):
         raise TypeError("promotion requires generic arrays")
-    if any(value.dtype not in ("float32", "float64") for value in values):
+    dtypes = {value.dtype for value in values}
+    if not dtypes <= {"float32", "float64", "complex64", "complex128"}:
         raise TypeError("floating arithmetic requires real float32 or float64 arrays")
-    target = (
-        "float64" if any(value.dtype == "float64" for value in values) else "float32"
-    )
+    has_complex = bool(dtypes & {"complex64", "complex128"})
+    has_f64 = bool(dtypes & {"float64", "complex128"})
+    if has_complex:
+        target = "complex128" if has_f64 else "complex64"
+        return tuple(
+            value
+            if value.dtype == target
+            else SymbolicArray(tensor_ir.cast(value.node, target))
+            for value in values
+        )
+    target = "float64" if has_f64 else "float32"
     return tuple(astype(value, target, copy=False) for value in values)
 
 

@@ -34,6 +34,21 @@ DFT functionals, or PyTorch FX models with runtime batch/node/edge dimensions
    # 3. WebGPU 1.0 WGSL compute shaders + webgpu_plan.json
    webgpu_bundle = compile_dynamic_program(prog, backend="webgpu")
 
+For direct in-process native JIT compilation and cached execution from Python
+(supporting dynamic extents, batched dense linear algebra, Philox-4x32-10 PRNG,
+1D/2D/3D convolutions, and structured :class:`~generative_compiler.tensor.ScanProgram`
+/ :class:`~generative_compiler.tensor.WhileLoopProgram` loops with :math:`O(\sqrt{T})`
+checkpointed reverse-mode AD), use
+:func:`~generative_compiler.tensor.compile_and_load`:
+
+.. code-block:: python
+
+   from generative_compiler.tensor import compile_and_load
+
+   runner = compile_and_load(prog, backend="cpu")  # or backend="cuda"
+   outputs = runner.run({"x": x_np})
+   runner.close()
+
 All three backends share:
 
 - The exact same :func:`~generative_compiler.tensor.cuda_plan.plan_cuda` IR.
