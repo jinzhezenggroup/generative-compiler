@@ -92,3 +92,88 @@ html[data-theme="dark"] .gc-badge-optin {
 .gc-rules-table th {
   vertical-align: middle;
 }
+
+.gc-rules-table th:first-child,
+.gc-rules-table td:first-child,
+.gc-rules-table th:nth-child(3),
+.gc-rules-table td:nth-child(3),
+.gc-rules-table th:nth-child(4),
+.gc-rules-table td:nth-child(4) {
+  white-space: nowrap;
+}
+
+/* Smooth horizontal scrolling container for all Sphinx tables */
+.pst-scrollable-table-container {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Prevent long module/symbol paths in rule metadata from overflowing */
+dl.field-list > dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Responsive mobile tables: prevent multi-column tables from collapsing into
+   unreadable narrow slivers by enforcing readable minimum widths inside the
+   horizontal scroll container. */
+@media (max-width: 767.98px) {
+  .pst-scrollable-table-container {
+    border: 1px solid var(--pst-color-border);
+    border-radius: 0.375rem;
+    margin-bottom: 1.25rem;
+  }
+
+  .pst-scrollable-table-container > table.table {
+    min-width: 30rem;
+    margin-bottom: 0;
+    table-layout: auto;
+    font-size: 0.875rem;
+  }
+
+  .pst-scrollable-table-container > table.table:has(tr > :nth-child(3)) {
+    min-width: 38rem;
+  }
+
+  .pst-scrollable-table-container > table.table:has(tr > :nth-child(4)) {
+    min-width: 42rem;
+  }
+
+  .pst-scrollable-table-container > table.gc-rules-table {
+    min-width: 48rem;
+  }
+
+  .pst-scrollable-table-container > table.table th,
+  .pst-scrollable-table-container > table.table td {
+    padding: 0.5rem 0.65rem;
+    overflow-wrap: break-word;
+    word-break: normal;
+  }
+
+  .pst-scrollable-table-container > table.table th {
+    white-space: nowrap;
+  }
+
+  /* Stack Sphinx's 2-column general index into a single readable column */
+  table.genindextable tr {
+    display: flex;
+    flex-direction: column;
+  }
+
+  table.genindextable td {
+    width: 100% !important;
+  }
+
+  table.modindextable {
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+@media (max-width: 575.98px) {
+  dl.field-list {
+    grid-template-columns: 1fr;
+  }
+}
