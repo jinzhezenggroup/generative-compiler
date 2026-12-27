@@ -1,5 +1,5 @@
 """Generative Compiler: domain-agnostic TensorIR, composable higher-order AD,
-Array API 2024.12, PyTorch FX (`torch.compile`), JAX Jaxpr, and dynamic
+Array API 2025.12, PyTorch FX (`torch.compile`), JAX Jaxpr, and dynamic
 CUDA/CPU/WASM/WebGPU AOT compiler powering GenerativeQC, GenerativeMD, and
 DeePMD-kit.
 

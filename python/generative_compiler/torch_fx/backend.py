@@ -1388,7 +1388,15 @@ def make_torch_compile_backend(
             input_names=input_names,
             default_float_dtype=default_float_dtype,
         )
-        out_names = tuple(prog.outputs.keys())
+        # Preserve TorchDynamo's exact output arity and container contract:
+        # Dynamo FX graphs always return a tuple (even for a single output),
+        # and Program.outputs is sorted lexicographically so we reconstruct
+        # numeric out_0..out_{k-1} order explicitly.
+        returns_tuple = "out_0" in prog.outputs
+        if returns_tuple:
+            out_names = tuple(f"out_{i}" for i in range(len(prog.outputs)))
+        else:
+            out_names = tuple(prog.outputs.keys())
 
         def _compiled(*runtime_args: typing.Any) -> typing.Any:
             feeds: dict[str, np.ndarray] = dict(tr.weights)
@@ -1404,8 +1412,51 @@ def make_torch_compile_backend(
                 torch.as_tensor(np.asarray(res.outputs[k]), device=dev)
                 for k in out_names
             ]
+            if returns_tuple:
+                return tuple(outs)
             return outs[0] if len(outs) == 1 else tuple(outs)
 
         return _compiled
 
     return _backend
+
+
+_SUPPORTED_TORCH_COMPILE_OPTIONS = frozenset({"default_float_dtype"})
+
+
+def torch_compile_backend(
+    gm: typing.Any,
+    example_inputs: list[typing.Any],
+    *,
+    options: dict[str, typing.Any] | None = None,
+    mode: str | None = None,
+) -> typing.Callable[..., typing.Any]:
+    """Entry-point ``torch.compile`` backend registered under ``torch_dynamo_backends``.
+
+    Allows callers to write ``torch.compile(model, backend="generative_compiler")``
+    without manually importing :func:`make_torch_compile_backend`. Optional backend
+    settings may be passed via ``options={"default_float_dtype": "float64"}``.
+    """
+    if mode is not None and mode != "default":
+        raise ValueError(
+            f"Unsupported torch.compile mode for generative_compiler: {mode!r} "
+            "(expected None or 'default')"
+        )
+    default_float_dtype = "float32"
+    if options is not None:
+        unknown = sorted(set(options) - _SUPPORTED_TORCH_COMPILE_OPTIONS)
+        if unknown:
+            raise ValueError(
+                f"Unsupported generative_compiler torch.compile option(s): {unknown}; "
+                f"supported options: {sorted(_SUPPORTED_TORCH_COMPILE_OPTIONS)}"
+            )
+        if "default_float_dtype" in options:
+            default_float_dtype = str(options["default_float_dtype"])
+            if default_float_dtype not in ("float32", "float64"):
+                raise ValueError(
+                    "default_float_dtype must be 'float32' or 'float64', "
+                    f"got {default_float_dtype!r}"
+                )
+    return make_torch_compile_backend(default_float_dtype=default_float_dtype)(
+        gm, example_inputs
+    )

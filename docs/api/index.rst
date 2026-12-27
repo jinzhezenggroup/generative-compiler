@@ -94,12 +94,21 @@ PyTorch Core ATen FX Frontend (``generative_compiler.torch_fx``)
 ----------------------------------------------------------------
 
 .. autofunction:: generative_compiler.torch_fx.backend.lower_fx_to_tensor_ir
+.. autofunction:: generative_compiler.torch_fx.backend.torch_compile_backend
 .. autofunction:: generative_compiler.torch_fx.backend.make_torch_compile_backend
 .. autofunction:: generative_compiler.torch_fx.backend.enable_differentiable_inputs
 .. autofunction:: generative_compiler.torch_fx.backend.build_energy_force_program
 .. autofunction:: generative_compiler.torch_fx.backend.build_hvp_program
 .. autofunction:: generative_compiler.torch_fx.backend.build_ef_training_program
 .. autofunction:: generative_compiler.torch_fx.backend.build_efh_training_program
+.. autofunction:: generative_compiler.torch_fx.mlip_export.trace_torch_edge_mlip
+.. autofunction:: generative_compiler.torch_fx.mlip_export.unscript_e3nn_module
+
+JAX ``ClosedJaxpr`` Frontend (``generative_compiler.jax_jaxpr``)
+----------------------------------------------------------------
+
+.. autofunction:: generative_compiler.jax_jaxpr.lower.lower_jaxpr_to_tensor_ir
+.. autofunction:: generative_compiler.jax_jaxpr.mlip_export.trace_jax_edge_mlip
 
 MLIP Graph Tracing (``generative_compiler.mlip``)
 -------------------------------------------------

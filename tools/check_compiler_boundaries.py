@@ -5,10 +5,11 @@ Enforces three structural contracts adapted from GenerativeQC's compiler
 boundary audits:
 
 1. ``generative_compiler.common`` must stay strictly layer-0 (no imports from
-   ``tensor``, ``array_api``, ``torch_fx``, ``mlip``, ``torch``, ``pyscf``, or
-   ``cupy``).
+   ``tensor``, ``array_api``, ``torch_fx``, ``jax_jaxpr``, ``mlip``, ``torch``,
+   ``jax``, ``pyscf``, or ``cupy``).
 2. Importing ``generative_compiler`` and ``generative_compiler.rules`` must
-   remain lightweight (no eager imports of ``torch``, ``pyscf``, or ``cupy``).
+   remain lightweight (no eager imports of ``torch``, ``jax``, ``pyscf``, or
+   ``cupy``).
 3. No extra tracked Markdown documentation exists outside ``README.md`` (Sphinx
    documentation uses pure reStructuredText ``.rst``).
 """
@@ -29,8 +30,10 @@ FORBIDDEN_COMMON_IMPORTS = frozenset(
         "generative_compiler.tensor",
         "generative_compiler.array_api",
         "generative_compiler.torch_fx",
+        "generative_compiler.jax_jaxpr",
         "generative_compiler.mlip",
         "torch",
+        "jax",
         "pyscf",
         "cupy",
     }
@@ -95,7 +98,7 @@ def _check_lightweight_import() -> list[str]:
         "import sys\n"
         "import generative_compiler\n"
         "import generative_compiler.rules\n"
-        "bad = [m for m in ('torch', 'pyscf', 'cupy') if m in sys.modules]\n"
+        "bad = [m for m in ('torch', 'jax', 'pyscf', 'cupy') if m in sys.modules]\n"
         "assert not bad, f'unexpected heavy imports on package import: {bad}'\n"
     )
     env = os.environ.copy()

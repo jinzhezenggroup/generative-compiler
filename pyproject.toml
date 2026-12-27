@@ -67,6 +67,9 @@ Documentation = "https://generative-compiler.readthedocs.io/"
 Repository = "https://github.com/jinzhezenggroup/generative-compiler"
 Issues = "https://github.com/jinzhezenggroup/generative-compiler/issues"
 
+[project.entry-points."torch_dynamo_backends"]
+generative_compiler = "generative_compiler.torch_fx:torch_compile_backend"
+
 [tool.hatch.build.targets.wheel]
 packages = ["python/generative_compiler"]
 
