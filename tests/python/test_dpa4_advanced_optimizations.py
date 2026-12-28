@@ -795,7 +795,8 @@ def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> 
     assert "mlp_fp32tc_find_w_scale" in b_h100.cuda_source
     assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in b_h100.cuda_source
 
-    # 3. Explicit GQC_FP32_TC_MLP=1 override works on sm_120 too.
+    # 3. Explicit GQC_FP32_TC_MLP=1 override works on sm_120 too, and empty string
+    #    falls back cleanly to "auto" on sm_90.
     monkeypatch.setenv("GQC_FP32_TC_MLP", "1")
     b_tc_override = compile_dynamic_program(
         traced_288.program,
@@ -807,6 +808,40 @@ def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> 
         target="sm_120",
     )
     assert "fused_mlp_fp32tc_mma" in b_tc_override.cuda_source
+    monkeypatch.setenv("GQC_FP32_TC_MLP", "")
+    b_h100_empty = compile_dynamic_program(
+        traced_288.program,
+        backend="cuda",
+        dynamic_axes=traced_288.dynamic_axes,
+        symbol_order=traced_288.symbol_order,
+        weight_feeds=traced_288.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_90",
+    )
+    assert "fused_mlp_fp32tc_mma" in b_h100_empty.cuda_source
+
+    # 4. 48 KB SMEM target with H=256, L=4 must not crash in small_configs_fit.
+    import dataclasses
+
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cuda_plan import plan_cuda
+    from generative_compiler.tensor.cuda_resident_dynamic_emit import (
+        pack_cuda_resident_dynamic_bundle,
+    )
+
+    traced_256_l4 = _trace_silu_residual_mlp(d_in=256, h_width=256, n_layers=4)
+    low_smem_tgt = dataclasses.replace(
+        cuda_target_info("sm_75"), shared_memory_per_block_optin=49152
+    )
+    plan_low = plan_cuda(traced_256_l4.program, low_smem_tgt)
+    b_low = pack_cuda_resident_dynamic_bundle(
+        plan_low,
+        dynamic_axes=traced_256_l4.dynamic_axes,
+        symbol_order=traced_256_l4.symbol_order,
+        weight_feeds=traced_256_l4.weight_feeds,
+        gemm_precision="fp32",
+    )
+    assert b_low.manifest["fused_fp32_mlp"] is False
 
 
 def test_cell_auto_native_half_csr_bridge_codegen() -> None:
@@ -929,5 +964,5 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
     assert "count_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
     assert "fill_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
     assert "bind.is_half_list = h->cached_is_half_list;" in bridge
-    assert "ge.is_half_list == h->cached_is_half_list" in bridge
+    assert "ge.is_half_list == eff_half_list" in bridge
 

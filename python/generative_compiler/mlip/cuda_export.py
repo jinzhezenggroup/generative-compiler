@@ -255,6 +255,10 @@ static inline int half_list_bridge_env_mode() {{
   if (!env || env[0] == '\\0') return 0; // auto
   if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') return -1;
   if (env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y') return 1;
+  if (env[0] == 'o' || env[0] == 'O') {{
+    if (env[1] == 'n' || env[1] == 'N') return 1;
+    if (env[1] == 'f' || env[1] == 'F') return -1;
+  }}
   return 0;
 }}
 static constexpr int kEdgeVecIsF64 = {1 if (edge_vec_ctype == "double" or (is_dense_nlist and ext_coord_ctype == "double")) else 0};
@@ -2843,6 +2847,12 @@ int32_t gqc_mlip_cuda_eval_device_ex(
   // buffer pointers, offsets version, and edge counts stay unchanged!).
   const bool pack_x4_flag = can_reuse_topo;
   int hit_idx = -1;
+  const int32_t eff_half_list =
+      (h->cached_is_half_list != 0 ||
+       ({prefix}bridge::kCsrSupportsHalfList != 0 &&
+        {prefix}bridge::half_list_bridge_env_mode() > 0))
+          ? 1
+          : 0;
   for (int k = 0; k < gqc_mlip_cuda_context_t::kMaxGraphCache; ++k) {{
     const auto& ge = h->graph_cache[k];
     if (ge.exec != nullptr &&
@@ -2869,7 +2879,7 @@ int32_t gqc_mlip_cuda_eval_device_ex(
         ge.act_types[1] == h->cached_act_types[1] &&
         ge.act_types[2] == h->cached_act_types[2] &&
         ge.act_types[3] == h->cached_act_types[3] &&
-        ge.is_half_list == h->cached_is_half_list) {{
+        ge.is_half_list == eff_half_list) {{
       hit_idx = k;
       break;
     }}
@@ -2936,7 +2946,7 @@ int32_t gqc_mlip_cuda_eval_device_ex(
           ge.vir_scale = vir_scale;
           ge.act_p = h->cached_act_p;
           for (int _k = 0; _k < 4; ++_k) ge.act_types[_k] = h->cached_act_types[_k];
-          ge.is_half_list = h->cached_is_half_list;
+          ge.is_half_list = eff_half_list;
           exec_err = cudaGraphLaunch(ge.exec, stream);
         }} else {{
           {prefix}run_core_pipeline(

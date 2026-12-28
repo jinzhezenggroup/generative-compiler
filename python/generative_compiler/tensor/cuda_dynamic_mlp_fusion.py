@@ -2957,10 +2957,16 @@ def can_emit_fused_fp32_mlp(
         and 2 <= L <= 6
     ):
         return False
-    # Legacy aligned fast-path (H%64==0, D_IN_PAD<=H, L<=4) also has a 48 KB-safe
-    # 6xV6 tiled layer fallback so it always succeeds regardless of opt-in SMEM.
+    # Legacy aligned fast-path (H%64==0, D_IN_PAD<=H, L<=4) uses split-K for H<=192
+    # and falls back to 6xV6 for large N; for H==256, verify small_kernel_tpl fits
+    # at least (BM=4, BK=16) within max_smem_per_block (e.g. 48 KB on sm_75).
     if H % 64 == 0 and D_IN_PAD <= H and 2 <= L <= 4:
-        return True
+        if (
+            H <= 192
+            or (L * max(H, D_IN_PAD) * 4 + 2 * 16 * (H + 4)) * 4 + 256
+            <= max_smem_per_block
+        ):
+            return True
     kmax = max(H_PAD, D_IN_PAD)
     req_smem_32_8 = (kmax * 32 + 2 * 8 * H_PAD) * 4 + 1024
     return req_smem_32_8 <= max_smem_per_block
@@ -4936,16 +4942,18 @@ def emit_fused_fp32_tc_mlp_kernels(
     ptx_helpers = f"""
 __device__ __forceinline__ void {prefix}fp32tc_pow2_scale(float rmax, float& s, float& inv_s) {{
   // Pick exact power-of-2 scale s = 2^(134 - exp) so max(|v * s|) lies in [128, 256).
-  // Both hi = fp16(v * s) and lo = fp16((v * s - hi) * 2048) stay strictly within [-256, 256]
-  // with zero rounding error from scaling and full 22+ bit mantissa preservation.
+  // Clamp exp >= 8 so both s and inv_s remain normal IEEE-754 floats across the entire
+  // finite normal range [FLT_MIN, FLT_MAX] (exp in 1..254), preventing FP16 Inf/NaN on
+  // large inputs and underflow on tiny inputs while propagating 0/Inf/NaN unchanged.
   const uint32_t exp = (__float_as_uint(rmax) >> 23) & 0xffu;
-  if (exp < 8u || exp > 250u) {{
+  if (exp == 0u || exp == 255u) {{
     s = 1.0f;
     inv_s = 1.0f;
     return;
   }}
-  s = __uint_as_float((261u - exp) << 23);
-  inv_s = __uint_as_float((exp - 7u) << 23);
+  const uint32_t e_clamped = (exp < 8u) ? 8u : exp;
+  s = __uint_as_float((261u - e_clamped) << 23);
+  inv_s = __uint_as_float((e_clamped - 7u) << 23);
 }}
 __device__ __forceinline__ void {prefix}fp32tc_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

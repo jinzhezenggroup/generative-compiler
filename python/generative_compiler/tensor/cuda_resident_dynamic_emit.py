@@ -674,7 +674,7 @@ def emit_cuda_resident_dynamic_source(
     target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
     use_fp8_fused_mlp = False
     use_fp32_tc_fused_mlp = False
-    fp32_tc_env = os.environ.get("GQC_FP32_TC_MLP", "auto").strip().lower()
+    fp32_tc_env = (os.environ.get("GQC_FP32_TC_MLP") or "auto").strip().lower()
     # On datacenter Hopper/Blackwell (sm_90 / sm_100), FP32-accumulate FP16 Tensor
     # Cores deliver 15-30x CUDA-core FP32 throughput, so 3xFP16 TC emulation beats
     # SIMT FP32 by ~5x. On GeForce (sm_86/sm_89/sm_120) FP32-acc TC is throttled to

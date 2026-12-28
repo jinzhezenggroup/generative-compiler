@@ -2521,6 +2521,10 @@ static inline int half_list_env_mode() {{
   if (!env || env[0] == '\\0') return 0; // auto (follow ctx->csr.is_half_list)
   if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') return -1;
   if (env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y') return 1;
+  if (env[0] == 'o' || env[0] == 'O') {{
+    if (env[1] == 'n' || env[1] == 'N') return 1;
+    if (env[1] == 'f' || env[1] == 'F') return -1;
+  }}
   return 0;
 }}
 
