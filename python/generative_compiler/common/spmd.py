@@ -167,14 +167,14 @@ class BufferPlacement:
                     "extra_shards entries must be (mesh_axis, tensor_axis)"
                 )
             m_axis, t_axis = pair
-            _text(m_axis, "extra placement mesh axis")
+            m_axis_str = _text(m_axis, "extra placement mesh axis")
             if type(t_axis) is not int or t_axis < 0:
                 raise ValueError("extra placement tensor axis must be nonnegative int")
-            if m_axis in seen_mesh or t_axis in seen_tensor:
+            if m_axis_str in seen_mesh or t_axis in seen_tensor:
                 raise ValueError("duplicate mesh or tensor axis in multi-axis sharding")
-            seen_mesh.add(m_axis)
+            seen_mesh.add(m_axis_str)
             seen_tensor.add(t_axis)
-            normalized.append((m_axis, t_axis))
+            normalized.append((m_axis_str, t_axis))
         object.__setattr__(self, "extra_shards", tuple(normalized))
 
     @property

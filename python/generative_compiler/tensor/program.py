@@ -48,7 +48,7 @@ def _topological(roots: typing.Any) -> tuple[Node, ...]:
     """Iterative DFS handles deep equations without recursive hashing."""
     order, states = [], {}
     for root in roots:
-        stack = [(root, False)]
+        stack: list[tuple[Node, bool]] = [(root, False)]
         while stack:
             node, finish = stack.pop()
             if finish:

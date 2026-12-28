@@ -24,6 +24,11 @@ from generative_compiler.common.cuda_target import (
     normalize_cuda_architecture,
 )
 
+from .contracts import (
+    DynamicBackendName,
+    GemmPrecisionMode,
+    WeightStorageDtype,
+)
 from .cpu_resident_dynamic_emit import (
     DynamicAxisSpec,
     pack_cpu_resident_dynamic_bundle,
@@ -48,7 +53,7 @@ DEFAULT_DYNAMIC_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=Tru
 def compile_dynamic_program(
     program: Program,
     *,
-    backend: typing.Literal["cuda", "cpu", "webgpu"] = "cuda",
+    backend: DynamicBackendName = "cuda",
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
     | None = None,
     symbol_order: typing.Sequence[str] = (),
@@ -57,8 +62,8 @@ def compile_dynamic_program(
     target: str | CudaTargetInfo = "sm_80",
     schedule: TensorSchedule = DEFAULT_DYNAMIC_SCHEDULE,
     max_bytes: int = 4 * 1024**3,
-    gemm_precision: str = "fp32",
-    weight_storage_dtype: str = "float32",
+    gemm_precision: GemmPrecisionMode | str = "fp32",
+    weight_storage_dtype: WeightStorageDtype | str = "float32",
     prefix: str = "gqc_",
     extra_source: str = "",
     enable_csr_edge_fusion: bool = True,

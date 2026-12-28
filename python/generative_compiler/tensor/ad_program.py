@@ -1929,8 +1929,8 @@ def _dense_symmetry_adjoint(bar: Node, spec: TensorSpec) -> Node:
     Bound symbolic group expansion independently of tensor dimensions.
     """
     identity = tuple(range(len(spec.indices)))
-    group = {(identity, 1)}
-    pending = [(identity, 1)]
+    group: set[tuple[tuple[int, ...], int]] = {(identity, 1)}
+    pending: list[tuple[tuple[int, ...], int]] = [(identity, 1)]
     while pending:
         permutation, sign = pending.pop()
         for symmetry in spec.symmetries:

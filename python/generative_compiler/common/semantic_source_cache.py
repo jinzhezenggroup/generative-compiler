@@ -95,7 +95,7 @@ def cached_sources(
             raise ValueError("semantic source cache integrity failure") from error
 
     hit = destination is not None and destination.exists()
-    if hit:
+    if destination is not None and hit:
         sources = load(destination)
         lookup_seconds = perf_counter() - started
         generation_seconds = publication_seconds = 0.0

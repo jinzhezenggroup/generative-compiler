@@ -18,7 +18,7 @@ from .provenance import canonical_hash
 
 MAX_BYTES = 2**63 - 1
 KINDS = frozenset(("persistent", "workspace", "cache", "library", "runtime", "output"))
-RETAINED = KINDS - {"workspace"}
+RETAINED = KINDS - frozenset(("workspace",))
 
 
 def checked_bytes(value: int, name: str = "bytes") -> int:

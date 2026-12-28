@@ -33,6 +33,9 @@ jobs:
       - name: Ruff lint check
         run: ruff check python tests docs tools
 
+      - name: Pyright static type check
+        run: pyright
+
       - name: Repository hygiene, wheel assets, and compiler boundaries
         run: |
           python tools/check_repo_hygiene.py
