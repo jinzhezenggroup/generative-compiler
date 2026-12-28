@@ -49,21 +49,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install CPU PyTorch, JAX, JAX-MD, and package
+      - name: Install CPU PyTorch, JAX, and package
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install jax jaxlib jax-md
+          python -m pip install jax jaxlib
           python -m pip install -e ".[dev]"
 
       - name: Verify frontend imports and torch.compile backend registration
         run: |
           python - <<'PYEOF'
           import jax
-          import jax_md
           import torch
           import generative_compiler  # noqa: F401
-          print(f"torch={torch.__version__}, jax={jax.__version__}, jax_md={jax_md.__file__}")
+          print(f"torch={torch.__version__}, jax={jax.__version__}")
           backends = torch._dynamo.list_backends()
           assert "generative_compiler" in backends, f"backend missing: {backends}"
           PYEOF
@@ -96,6 +95,37 @@ jobs:
           assert ep["backward"]["selected_backend"] == "native_cpu", ep
           assert ep["backward"]["fallback_reason"] is None, ep
           PYEOF
+
+  jax-md-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install compatible JAX, Flax, JAX-MD, and package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "jax>=0.8,<0.10" "jaxlib>=0.8,<0.10" jax-md
+          python -m pip install -e ".[dev]"
+
+      - name: Verify real jax_md and Flax imports
+        run: |
+          python - <<'PYEOF'
+          import flax
+          import jax
+          import jax_md
+          print(f"jax={jax.__version__}, flax={flax.__version__}, jax_md={jax_md.__file__}")
+          PYEOF
+
+      - name: Run real jax_md and Flax regression tests
+        run: |
+          python -m pytest -q -rs \
+            tests/python/test_jax_jaxpr_mlip_export.py \
+            tests/python/test_original_compiler_passes.py -k "jax_md or flax or scan or mlp"
 
   ast-grep:
     runs-on: ubuntu-latest
