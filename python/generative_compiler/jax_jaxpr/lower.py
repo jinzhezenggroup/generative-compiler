@@ -64,6 +64,67 @@ def _is_int_expr(x: typing.Any) -> bool:
     )
 
 
+def _split_scan_args(
+    params: typing.Mapping[str, typing.Any],
+    invals: typing.Sequence[typing.Any],
+) -> tuple[list[typing.Any], list[typing.Any], list[typing.Any], int]:
+    """Normalize both legacy (``num_consts``/``num_carry``) and JAX 0.12+ (``ft_in``/``ft_out``) scan layouts.
+
+    Returns ``(consts, carry, xs, num_carry)``. Rejects unrecognized parameter
+    layouts with an actionable diagnostic rather than guessing zero counts.
+    """
+    if "num_consts" in params and "num_carry" in params:
+        num_consts = int(params["num_consts"])
+        num_carry = int(params["num_carry"])
+        if num_consts < 0 or num_carry < 0 or num_consts + num_carry > len(invals):
+            raise ValueError(
+                f"Invalid JAX scan counts num_consts={num_consts}, num_carry={num_carry} "
+                f"for {len(invals)} operands"
+            )
+        consts = list(invals[:num_consts])
+        carry = list(invals[num_consts : num_consts + num_carry])
+        xs = list(invals[num_consts + num_carry :])
+        return consts, carry, xs, num_carry
+
+    if "ft_in" in params and "ft_out" in params:
+        ft_in = params["ft_in"]
+        ft_out = params["ft_out"]
+        if not (
+            hasattr(ft_in, "update")
+            and hasattr(ft_in, "unpack")
+            and hasattr(ft_out, "unpack")
+        ):
+            raise ValueError(
+                f"Unsupported JAX scan ft_in/ft_out container types: "
+                f"{type(ft_in).__name__}, {type(ft_out).__name__}"
+            )
+        unpacked_in = tuple(ft_in.update(invals).unpack())
+        if len(unpacked_in) != 3:
+            raise ValueError(
+                f"Expected JAX scan ft_in to unpack into 3 groups (consts, carry, xs), "
+                f"got {len(unpacked_in)}"
+            )
+        consts, carry, xs = (list(group) for group in unpacked_in)
+        unpacked_out = tuple(ft_out.unpack())
+        if len(unpacked_out) != 2:
+            raise ValueError(
+                f"Expected JAX scan ft_out to unpack into 2 groups (carry, ys), "
+                f"got {len(unpacked_out)}"
+            )
+        num_carry = len(list(unpacked_out[0]))
+        if num_carry != len(carry):
+            raise ValueError(
+                f"JAX scan carry arity mismatch: ft_in has {len(carry)} carry leaves, "
+                f"ft_out has {num_carry}"
+            )
+        return consts, carry, xs, num_carry
+
+    raise ValueError(
+        "Unrecognized JAX scan parameter layout: expected ('num_consts', 'num_carry') "
+        f"or ('ft_in', 'ft_out'), got keys {sorted(params.keys())}"
+    )
+
+
 def _as_np_array(val: typing.Any) -> np.ndarray:
     """Convert a JAX array, NumPy array, or Python scalar to a host NumPy array."""
     if isinstance(val, np.ndarray):
@@ -431,6 +492,7 @@ class JaxprLowerer:
         x: typing.Any,
         shape: tuple[int, ...],
         broadcast_dimensions: tuple[int, ...],
+        out_dtype: str | None = None,
     ) -> typing.Any:
         tr = self.tr
         c = self._get_const(x)
@@ -449,7 +511,8 @@ class JaxprLowerer:
                 for i, d in enumerate(bdims):
                     vshape[d] = src.shape[i]
                 arr = np.broadcast_to(src.reshape(vshape), shape).copy()
-            dt = _jax_dtype_to_str(arr.dtype, self.default_float_dtype)
+            dt = out_dtype or _jax_dtype_to_str(arr.dtype, self.default_float_dtype)
+            arr = arr.astype(np.dtype(dt), copy=False)
             sym = tr.asarray(arr, dtype=dt)
             return self._register_const(sym, arr)
 
@@ -688,12 +751,8 @@ class JaxprLowerer:
         if name == "scan":
             sub = params["jaxpr"]
             length = int(params["length"])
-            num_consts = int(params["num_consts"])
-            num_carry = int(params["num_carry"])
             reverse = bool(params.get("reverse", False))
-            consts = invals[:num_consts]
-            carry = list(invals[num_consts : num_consts + num_carry])
-            xs = invals[num_consts + num_carry :]
+            consts, carry, xs, num_carry = _split_scan_args(params, invals)
             ys_accum: list[list[typing.Any]] | None = None
             steps = range(length - 1, -1, -1) if reverse else range(length)
             for i in steps:
@@ -959,8 +1018,7 @@ class JaxprLowerer:
             cb = self._get_const(invals[1])
             if ca is not None and cb is not None:
                 return self._const_to_value(np.fmod(ca, cb))
-            a = _ensure_sym(tr, invals[0])
-            b = _ensure_sym(tr, invals[1])
+            a, b = self._promote_bin(invals[0], invals[1])
             q = a / b
             q_trunc = tr.where(tr.greater_equal(q, 0.0), tr.floor(q), -tr.floor(-q))
             return a - b * q_trunc
@@ -1024,6 +1082,17 @@ class JaxprLowerer:
                 "ge": tr.greater_equal,
             }[name]
             sa, sb = self._promote_bin(a, b)
+            if str(sa.dtype) == "bool" and str(sb.dtype) == "bool":
+                if name == "ne":
+                    return tr.logical_or(
+                        tr.logical_and(sa, tr.logical_not(sb)),
+                        tr.logical_and(tr.logical_not(sa), sb),
+                    )
+                if name == "eq":
+                    return tr.logical_or(
+                        tr.logical_and(sa, sb),
+                        tr.logical_and(tr.logical_not(sa), tr.logical_not(sb)),
+                    )
             return tr_cmp(sa, sb)
 
         if name == "not":
@@ -1139,10 +1208,16 @@ class JaxprLowerer:
 
         # --- Shape, layout, slicing, padding, concatenation ---
         if name == "broadcast_in_dim":
+            out_dt = (
+                _jax_dtype_to_str(eqn.outvars[0].aval.dtype, self.default_float_dtype)
+                if eqn.outvars and hasattr(eqn.outvars[0], "aval")
+                else None
+            )
             return self._lower_broadcast_in_dim(
                 invals[0],
                 tuple(int(d) for d in params["shape"]),
                 tuple(int(d) for d in params["broadcast_dimensions"]),
+                out_dtype=out_dt,
             )
 
         if name == "reshape":
