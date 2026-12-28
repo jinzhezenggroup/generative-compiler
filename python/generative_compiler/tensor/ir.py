@@ -164,6 +164,14 @@ PRIMITIVES["stop_gradient"] = PrimitiveContract(
     "all real operands (blocked at boundary; zero JVP/VJP)",
     "identity forward; zero tangent and cotangent",
 )
+PRIMITIVES["floor"] = PrimitiveContract(
+    "all finite real operands (piecewise constant; zero JVP/VJP)",
+    "floor forward; zero tangent and cotangent",
+)
+PRIMITIVES["round"] = PrimitiveContract(
+    "all finite real operands (piecewise constant; zero JVP/VJP)",
+    "round-to-nearest-even forward; zero tangent and cotangent",
+)
 PRIMITIVES["runtime_cartesian_select"] = PRIMITIVES["runtime_indexed_select"]
 PRIMITIVES["runtime_cartesian_scatter_add"] = PRIMITIVES["runtime_indexed_scatter_add"]
 PRIMITIVES["runtime_segment_sum"] = PrimitiveContract(
@@ -455,6 +463,12 @@ def _infer(
             raise ValueError(
                 "stop_gradient requires float32, float64, complex64, or complex128 data"
             )
+        return inputs[0].spec.result(differentiable=False)
+    if op in ("floor", "round"):
+        if len(inputs) != 1:
+            raise ValueError(f"{op} requires exactly one operand")
+        if inputs[0].spec.dtype not in ("float32", "float64"):
+            raise ValueError(f"{op} requires float32 or float64 data")
         return inputs[0].spec.result(differentiable=False)
     if op in ("fft", "ifft"):
         if len(inputs) != 1:
@@ -1353,6 +1367,8 @@ _ATTRS = {
     "conv_nd": {"strides", "padding", "dilations"},
     "conv_nd_transpose": {"output_spatial", "strides", "padding", "dilations"},
     "stop_gradient": set(),
+    "floor": set(),
+    "round": set(),
     "where": set(),
     **{op: set() for op in COMPARISONS},
     **{op: set() for op in LOGICAL_OPS},
@@ -1504,6 +1520,16 @@ def complex_compose(real: Node, imag: Node) -> Node:
 def stop_gradient(value: Node) -> Node:
     """Return value unchanged in forward execution while blocking AD propagation."""
     return _make("stop_gradient", (value,))
+
+
+def floor(value: Node) -> Node:
+    """Elementwise floor (piecewise constant; zero tangent and cotangent)."""
+    return _make("floor", (value,))
+
+
+def round_nearest(value: Node) -> Node:
+    """Elementwise round-to-nearest-even (piecewise constant; zero tangent and cotangent)."""
+    return _make("round", (value,))
 
 
 def compare(op: str, left: Node, right: Node) -> Node:

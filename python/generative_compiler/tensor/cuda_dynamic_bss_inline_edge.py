@@ -63,6 +63,15 @@ _PURE_EDGE_OPS = frozenset(
         "minimum",
         "where",
         "compare",
+        "less",
+        "less_equal",
+        "greater",
+        "greater_equal",
+        "equal",
+        "not_equal",
+        "logical_and",
+        "logical_or",
+        "logical_not",
         "cast",
         "stop_gradient",
         "reshape",
@@ -1074,21 +1083,56 @@ def _emit_scalar_edge_subgraph(
             exprs[s] = res
             continue
 
-        if op == "compare":
+        if op in (
+            "compare",
+            "less",
+            "less_equal",
+            "greater",
+            "greater_equal",
+            "equal",
+            "not_equal",
+        ):
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
             cmp_map = {
                 "eq": "==",
+                "equal": "==",
                 "ne": "!=",
+                "not_equal": "!=",
                 "lt": "<",
+                "less": "<",
                 "le": "<=",
+                "less_equal": "<=",
                 "gt": ">",
+                "greater": ">",
                 "ge": ">=",
+                "greater_equal": ">=",
             }
-            sym_op = cmp_map[str(a["kind"])]
+            sym_op = cmp_map[str(a["kind"]) if op == "compare" else op]
             res = []
             for k in range(out_w):
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const bool {vn} = (({e0[k]}) {sym_op} ({e1[k]}));")
+                res.append(vn)
+            exprs[s] = res
+            continue
+
+        if op in ("logical_and", "logical_or"):
+            e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
+            lop = "&&" if op == "logical_and" else "||"
+            res = []
+            for k in range(out_w):
+                vn = f"{var_prefix}_{s}_{k}"
+                stmts.append(f"const bool {vn} = (({e0[k]}) {lop} ({e1[k]}));")
+                res.append(vn)
+            exprs[s] = res
+            continue
+
+        if op == "logical_not":
+            e0 = _get_exprs(st.inputs[0])
+            res = []
+            for k in range(out_w):
+                vn = f"{var_prefix}_{s}_{k}"
+                stmts.append(f"const bool {vn} = (!({e0[k]}));")
                 res.append(vn)
             exprs[s] = res
             continue

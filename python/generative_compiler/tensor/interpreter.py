@@ -126,6 +126,10 @@ def _evaluate(
         return (operands[0] + 1j * operands[1]).astype(node.spec.dtype, copy=False)
     if op == "stop_gradient":
         return operands[0].copy()
+    if op == "floor":
+        return np.floor(operands[0])
+    if op == "round":
+        return np.round(operands[0])
     if op == "where":
         return np.where(*operands)
     if op in ("equal", "not_equal", "greater", "greater_equal", "less", "less_equal"):

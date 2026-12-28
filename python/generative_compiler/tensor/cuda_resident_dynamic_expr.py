@@ -157,6 +157,8 @@ def _emit_device_read_expr(
         "logical_and",
         "logical_or",
         "logical_not",
+        "floor",
+        "round",
         *TRANSCENDENTALS,
         *BINARY_TRANSCENDENTALS,
         *COMPARISONS,
@@ -404,6 +406,14 @@ def _emit_device_read_expr(
             return f"gqc_sb_half({_rd(args[0], z_var)}, {_rd(args[1], z_var)}, {_rd(args[4], z_var)}, {_rd(args[5], z_var)})"
         ops = ", ".join(_rd(ch, z_var) for ch in args)
         return f"gqc_scaled_bilinear({ops})"
+    if node.op in ("floor", "round"):
+        v = _rd(args[0], z_var)
+        fn = (
+            ("floorf" if dtype == "float32" else "floor")
+            if node.op == "floor"
+            else ("rintf" if dtype == "float32" else "rint")
+        )
+        return f"{fn}({v})"
     if node.op in TRANSCENDENTALS:
         v = _rd(args[0], z_var)
         if node.op == "power":
@@ -729,6 +739,14 @@ def _emit_step_compute_stmt(
             else:
                 ops = ", ".join(_rd(ch, local_idx_var) for ch in args)
                 val = f"gqc_scaled_bilinear({ops})"
+        elif node.op in ("floor", "round"):
+            v = _rd(args[0], local_idx_var)
+            fn = (
+                ("floorf" if dtype == "float32" else "floor")
+                if node.op == "floor"
+                else ("rintf" if dtype == "float32" else "rint")
+            )
+            val = f"{fn}({v})"
         elif node.op in TRANSCENDENTALS:
             v = _rd(args[0], local_idx_var)
             if node.op == "power":

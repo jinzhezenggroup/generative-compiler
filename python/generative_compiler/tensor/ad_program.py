@@ -876,7 +876,7 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         )
     if node.op == "reduce":
         return reduce_sum(tangent, node.attrs["axes"])
-    if node.op == "stop_gradient":
+    if node.op in ("stop_gradient", "floor", "round"):
         return None
     if node.op == "broadcast":
         return broadcast(tangent, node.spec.indices, node.attrs["axes"])
@@ -1298,7 +1298,7 @@ def _vjp_graph(
             if index not in reduced
         ]
         return [broadcast(bar, node.inputs[0].spec.indices, tuple(axes))]
-    if node.op == "stop_gradient":
+    if node.op in ("stop_gradient", "floor", "round"):
         return [None]
     if node.op == "broadcast":
         axes = node.attrs["axes"]
@@ -1574,7 +1574,7 @@ def _descendants_of(program: Program, roots: typing.Any) -> set[Node]:
     roots = set(roots)
     users = {}
     for node in program.nodes:
-        if node.op == "stop_gradient":
+        if node.op in ("stop_gradient", "floor", "round"):
             continue
         for operand in node.inputs:
             users.setdefault(operand, set()).add(node)
@@ -1600,6 +1600,14 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
         return cast(inputs[0], node.spec.dtype)
     if node.op == "stop_gradient":
         return stop_gradient(inputs[0])
+    if node.op == "floor":
+        from .ir import floor as _floor
+
+        return _floor(inputs[0])
+    if node.op == "round":
+        from .ir import round_nearest as _round_nearest
+
+        return _round_nearest(inputs[0])
     if node.op in COMPARISONS:
         return compare(node.op, *inputs)
     if node.op in LOGICAL_OPS:
@@ -1973,7 +1981,7 @@ def _external_mask_zero_forward(program: Program) -> list[Node]:
     for node in program.live_nodes:
         if node not in needed:
             continue
-        if node.op in ("input", "constant", "stop_gradient"):
+        if node.op in ("input", "constant", "stop_gradient", "floor", "round"):
             tangent = _zero_like(node)
         elif node.op == "where":
             condition, left, right = node.inputs
@@ -2373,7 +2381,7 @@ def linearize(
         m = special_matches.get(cur)
         if m is not None:
             _stack.extend(m.inputs)
-        elif cur.op != "stop_gradient":
+        elif cur.op not in ("stop_gradient", "floor", "round"):
             _stack.extend(cur.inputs)
     external_where = (
         allow_external_mask_where or allow_comparison_where
@@ -2469,7 +2477,7 @@ def linearize(
             tangent = tangent_nodes.get(node.attrs["name"])
             if external_where and tangent is None:
                 tangent = _zero_like(node)
-        elif node.op in ("constant", "stop_gradient"):
+        elif node.op in ("constant", "stop_gradient", "floor", "round"):
             tangent = _zero_like(node) if external_where else None
         elif external_where and node.op == "where":
             condition, left, right = node.inputs
@@ -2682,7 +2690,7 @@ def transpose_program(
         m = special_matches.get(cur)
         if m is not None:
             _stack.extend(m.inputs)
-        elif cur.op != "stop_gradient":
+        elif cur.op not in ("stop_gradient", "floor", "round"):
             _stack.extend(cur.inputs)
     external_where = (
         allow_external_mask_where or allow_comparison_where

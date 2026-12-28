@@ -249,7 +249,7 @@ static constexpr int kESymId = {e_sid};
 static constexpr int kMSymId = {m_sid};
 static constexpr int kPSymId = {p_sid};
 static constexpr int kCsrFused = {1 if core_manifest.get("csr_edge_fused") else 0};
-static constexpr int kCsrSupportsHalfList = {1 if (core_manifest.get("csr_edge_fused") and not core_manifest.get("bss_inline_edge_fused")) else 0};
+static constexpr int kCsrSupportsHalfList = {1 if (core_manifest.get("csr_edge_fused") and not core_manifest.get("bss_inline_edge_fused") and not core_manifest.get("edge_demat_fused")) else 0};
 static inline int half_list_bridge_env_mode() {{
   const char* env = std::getenv("GQC_CSR_HALF_LIST");
   if (!env || env[0] == '\\0') return 0; // auto
@@ -2236,6 +2236,7 @@ static void {prefix}run_core_pipeline(
     bind.act_p = h->cached_act_p;
     for (int _k = 0; _k < 4; ++_k) bind.act_types[_k] = h->cached_act_types[_k];
     bind.is_half_list = h->cached_is_half_list;
+    bind.rcut_sq = {prefix}bridge::kRcutF * {prefix}bridge::kRcutF;
     {prefix}cuda_set_csr_binding(h->core, bind);
 
     {prefix}cuda_eval(h->core, stream, false);
@@ -3504,6 +3505,16 @@ def compile_mlip_cuda_bundle(
                     "node_local_region_count"
                 ],
                 "csr_edge_fused": core_bundle.manifest["csr_edge_fused"],
+                "bss_inline_edge_fused": core_bundle.manifest.get(
+                    "bss_inline_edge_fused", False
+                ),
+                "edge_demat_fused": core_bundle.manifest.get("edge_demat_fused", False),
+                "edge_demat_saved_e_slots": core_bundle.manifest.get(
+                    "edge_demat_saved_e_slots", 0
+                ),
+                "edge_demat_saved_bytes_per_edge": core_bundle.manifest.get(
+                    "edge_demat_saved_bytes_per_edge", 0
+                ),
                 "bilinear_spline_scatter_count": core_bundle.manifest.get(
                     "bilinear_spline_scatter_count", 0
                 ),

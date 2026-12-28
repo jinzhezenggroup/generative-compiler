@@ -754,6 +754,16 @@ def tanh(x: object) -> SymbolicArray:
     return SymbolicArray(tensor_ir.tanh(_array(x).node))
 
 
+def floor(x: object) -> SymbolicArray:
+    """Elementwise floor lowered directly to TensorIR."""
+    return SymbolicArray(tensor_ir.floor(_array(x).node))
+
+
+def round(x: object) -> SymbolicArray:
+    """Elementwise round-to-nearest-even lowered directly to TensorIR."""
+    return SymbolicArray(tensor_ir.round_nearest(_array(x).node))
+
+
 def atan2(x1: object, x2: object) -> SymbolicArray:
     """Elementwise two-argument arctangent with generic broadcasting and promotion."""
     if isinstance(x1, SymbolicArray) and isinstance(x2, SymbolicArray):

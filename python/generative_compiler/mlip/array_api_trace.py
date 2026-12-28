@@ -1256,6 +1256,17 @@ class ArrayApiTracer:
     def tanh(self, x: object, /) -> SymbolicArray:
         return ns.tanh(self._as_vibe(x))
 
+    def floor(self, x: object, /) -> SymbolicArray:
+        return ns.floor(self._as_vibe(x))
+
+    def round(self, x: object, /) -> SymbolicArray:
+        return ns.round(self._as_vibe(x))
+
+    def remainder(self, x1: object, x2: object, /) -> SymbolicArray:
+        a = self._as_vibe(x1)
+        b = self._as_vibe(x2)
+        return a - b * self.floor(a / b)
+
     def atan2(self, x1: object, x2: object, /) -> SymbolicArray:
         return ns.atan2(self._as_vibe(x1), self._as_vibe(x2))
 
