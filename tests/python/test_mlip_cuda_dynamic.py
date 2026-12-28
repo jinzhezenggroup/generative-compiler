@@ -1568,3 +1568,59 @@ def test_bss_wide_m_inline_edge_csr_fusion() -> None:
     assert bundle.manifest.get("bss_inline_edge_fused") is True
     assert "smem_acc[" in bundle.cuda_source
     assert "smem_dacc[" in bundle.cuda_source
+    # Regression guard: forward SMEM path must not declare unused inv_step_eff.
+    fwd_idx = bundle.cuda_source.index("bss_inline_fwd_csr(")
+    bwd_idx = bundle.cuda_source.index("bss_inline_bwd_csr(")
+    assert "inv_step_eff" not in bundle.cuda_source[fwd_idx:bwd_idx]
+
+    # Regression guard: broadcast_m dacc_layout (from reducing acc over M) must NOT be
+    # accepted by bss_inline_edge_csr (prevents OOB reads in bss_inline_bwd_csr).
+    def energy_fn_broadcast_m(g: EdgeGraphInputs):
+        tr = g.tracer
+        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+        r = tr.sqrt(tr.maximum(r2, 1e-12))
+        inv_r = 1.0 / r
+        ux = g.edge_vec[:, 0] * inv_r
+        uy = g.edge_vec[:, 1] * inv_r
+        uz = g.edge_vec[:, 2] * inv_r
+        u_vec = [ux, uy, uz, ux * uy]
+        basis_cols = [
+            u_vec[a] * u_vec[b] * u_vec[c]
+            for a in range(4)
+            for b in range(4)
+            for c in range(4)
+        ]
+        basis_e = tr.stack(basis_cols, axis=-1)
+        rad_e = tr.cubic_spline_1d(
+            r, tr.asarray(spl_np, dtype="float32"), lower=0, inv_step=Fraction(50)
+        )
+        payload = tr.reshape(rad_e, (g.n_edges, 1, 1)) * tr.reshape(
+            basis_e, (g.n_edges, n_m, 1)
+        )
+        acc = tr.scatter_add(
+            tr.zeros((g.n_atoms, n_m, 1), dtype="float32"), g.dst_idx, payload, axis=0
+        )
+        atom_e = tr.sum(acc, axis=(1, 2))
+        return tr.sum(atom_e), atom_e
+
+    traced_bm, _ = trace_edge_mlip(
+        energy_fn_broadcast_m,
+        rcut=rcut,
+        species=("Si",),
+        architecture="test-wide-m64-bss-bm",
+        edge_dtype="float32",
+        trace_n_atoms=4,
+        trace_n_edges=12,
+        include_src_idx=False,
+    )
+    bundle_bm = compile_dynamic_program(
+        traced_bm.program,
+        backend="cuda",
+        dynamic_axes=traced_bm.dynamic_axes,
+        symbol_order=traced_bm.symbol_order,
+        weight_feeds=traced_bm.weight_feeds,
+        index_target_symbols=traced_bm.index_target_symbols,
+        target="sm_120",
+        enable_csr_edge_fusion=True,
+    )
+    assert not bundle_bm.manifest.get("bss_inline_edge_fused", False)

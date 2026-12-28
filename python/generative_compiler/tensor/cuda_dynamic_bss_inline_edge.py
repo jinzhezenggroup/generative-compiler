@@ -360,6 +360,7 @@ def match_bss_inline_edge_csr(
     """Check whether a single BSS region can absorb the entire ``E``-axis graph."""
     if (
         bss.dtype != "float32"
+        or bss.dacc_layout != "contiguous"
         or bss.h_table_step is not None
         or not bss.dst_idx_is_csr_input
         or bss.dx_step is None
@@ -1502,21 +1503,27 @@ def emit_bss_inline_edge_kernels(
             s for l_i in range(1, n_l) if (s := _emit_smem_dacc_l_loop(l_i))
         )
         if use_f32_idx:
-            smem_spl_idx = f"""      const float sp_u = xv * {_f32_lit(float(m.inv_step))};
+            smem_spl_idx_fwd = f"""      const float sp_u = xv * {_f32_lit(float(m.inv_step))};
       const float sp_uc = fminf(fmaxf(sp_u, 0.0f), {float(m.n_intervals):.1f}f);
       int32_t sp_i = static_cast<int32_t>(floorf(sp_uc));
       if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
       if (sp_i < 0) sp_i = 0;
-      const float sp_dt = sp_uc - static_cast<float>(sp_i);
-      const float inv_step_eff = (sp_u >= 0.0f && sp_u < {float(m.n_intervals):.1f}f) ? {_f32_lit(float(m.inv_step))} : 0.0f;"""
+      const float sp_dt = sp_uc - static_cast<float>(sp_i);"""
+            smem_spl_idx = (
+                smem_spl_idx_fwd
+                + f"\n      const float inv_step_eff = (sp_u >= 0.0f && sp_u < {float(m.n_intervals):.1f}f) ? {_f32_lit(float(m.inv_step))} : 0.0f;"
+            )
         else:
-            smem_spl_idx = f"""      const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};
+            smem_spl_idx_fwd = f"""      const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};
       const double sp_uc = fmin(fmax(sp_u, 0.0), {float(m.n_intervals):.1f});
       int32_t sp_i = static_cast<int32_t>(floor(sp_uc));
       if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
       if (sp_i < 0) sp_i = 0;
-      const float sp_dt = static_cast<float>(sp_uc - static_cast<double>(sp_i));
-      const float inv_step_eff = (sp_u >= 0.0 && sp_u < {float(m.n_intervals):.1f}) ? {_f32_lit(float(m.inv_step))} : 0.0f;"""
+      const float sp_dt = static_cast<float>(sp_uc - static_cast<double>(sp_i));"""
+            smem_spl_idx = (
+                smem_spl_idx_fwd
+                + f"\n      const float inv_step_eff = (sp_u >= 0.0 && sp_u < {float(m.n_intervals):.1f}) ? {_f32_lit(float(m.inv_step))} : 0.0f;"
+            )
 
         do_ang_expr = "(r2 < kAngCutSq)" if can_ang_skip else "true"
         bwd_kernel_code = f"""
@@ -1961,7 +1968,7 @@ __global__ void __launch_bounds__({fwd_block_threads}) {prefix}bss_inline_fwd_cs
         {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);
         b_loc[0] = 1.0f;
       }}
-{smem_spl_idx}
+{smem_spl_idx_fwd}
       const float4* sp_base = reinterpret_cast<const float4*>(static_arena + {coeffs_static_off}ULL) + static_cast<int64_t>(sp_i) * {n_l * n_c}LL;
 {smem_fwd_l0_loop}
       if (do_ang) {{

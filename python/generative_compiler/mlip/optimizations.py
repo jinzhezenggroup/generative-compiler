@@ -1953,37 +1953,69 @@ def fit_certified_hermite_1d_table(
     """
     if n_intervals < 1:
         raise ValueError("n_intervals must be >= 1")
-    if not (x_max > x_min):
-        raise ValueError(f"Require x_max > x_min, got [{x_min}, {x_max}]")
+    if not (math.isfinite(x_min) and math.isfinite(x_max) and x_max > x_min):
+        raise ValueError(f"Require finite x_max > x_min, got [{x_min}, {x_max}]")
     step = (float(x_max) - float(x_min)) / float(n_intervals)
     knots = np.linspace(float(x_min), float(x_max), n_intervals + 1, dtype=np.float64)
-    mids = float(x_min) + (np.arange(n_intervals, dtype=np.float64) + 0.5) * step
 
     y_k = np.asarray(fn(knots), dtype=np.float64)
     d_k = np.asarray(deriv_fn(knots), dtype=np.float64)
+    if not (np.all(np.isfinite(y_k)) and np.all(np.isfinite(d_k))):
+        raise ValueError("fn and deriv_fn must return finite values on all knots")
     squeezed = y_k.ndim == 1
     if squeezed:
         y_k = y_k[:, None]
         d_k = d_k[:, None]
     coeffs64 = fit_hermite_cubic_table(y_k, d_k, step)
-    coeffs = np.asarray(coeffs64, dtype=np.dtype(dtype))
+    np_dt = np.dtype(dtype)
+    coeffs = np.asarray(coeffs64, dtype=np_dt)
+    if not np.all(np.isfinite(coeffs)):
+        raise ValueError(f"Hermite table coefficients overflowed {dtype}")
 
-    y_m = np.asarray(fn(mids), dtype=np.float64)
-    d_m = np.asarray(deriv_fn(mids), dtype=np.float64)
-    if squeezed:
-        y_m = y_m[:, None]
-        d_m = d_m[:, None]
-    ce = np.asarray(coeffs, dtype=np.float64)
-    dt = 0.5
-    pred_v = ce[:, :, 0] + dt * (ce[:, :, 1] + dt * (ce[:, :, 2] + dt * ce[:, :, 3]))
-    pred_d = (ce[:, :, 1] + dt * (2.0 * ce[:, :, 2] + 3.0 * dt * ce[:, :, 3])) / step
-    max_val_err = float(np.max(np.abs(pred_v - y_m)))
-    max_der_err = float(np.max(np.abs(pred_d - d_m)))
-    if max_value_tol is not None and max_val_err > max_value_tol:
+    # Certify value and derivative errors over interior subgrid points covering BOTH
+    # the cubic Hermite value extremum (dt = 0.5) AND the derivative extrema
+    # (dt = 0.5 +/- 1/(2*sqrt(3)) ~= 0.2113, 0.7887, since leading e'(t) vanishes at dt=0.5).
+    sub_dts = np.array(
+        [0.15, 0.5 - 0.5 / math.sqrt(3.0), 0.5, 0.5 + 0.5 / math.sqrt(3.0), 0.85],
+        dtype=np.float64,
+    )
+    inv_step_dt = np_dt.type(1.0 / step)
+    max_val_err = 0.0
+    max_der_err = 0.0
+    for dt_f64 in sub_dts:
+        pts = float(x_min) + (np.arange(n_intervals, dtype=np.float64) + float(dt_f64)) * step
+        y_p = np.asarray(fn(pts), dtype=np.float64)
+        d_p = np.asarray(deriv_fn(pts), dtype=np.float64)
+        if squeezed:
+            y_p = y_p[:, None]
+            d_p = d_p[:, None]
+        dt_t = np_dt.type(dt_f64)
+        pred_v = (
+            coeffs[:, :, 0]
+            + dt_t * (coeffs[:, :, 1] + dt_t * (coeffs[:, :, 2] + dt_t * coeffs[:, :, 3]))
+        ).astype(np.float64)
+        pred_d = (
+            (
+                coeffs[:, :, 1]
+                + dt_t
+                * (
+                    np_dt.type(2.0) * coeffs[:, :, 2]
+                    + np_dt.type(3.0) * dt_t * coeffs[:, :, 3]
+                )
+            )
+            * inv_step_dt
+        ).astype(np.float64)
+        v_err = float(np.max(np.abs(pred_v - y_p)))
+        d_err = float(np.max(np.abs(pred_d - d_p)))
+        if not (math.isfinite(v_err) and math.isfinite(d_err)):
+            raise ValueError("Non-finite error encountered during Hermite certification")
+        max_val_err = max(max_val_err, v_err)
+        max_der_err = max(max_der_err, d_err)
+    if max_value_tol is not None and (not math.isfinite(max_val_err) or max_val_err > max_value_tol):
         raise ValueError(
             f"Hermite table value error {max_val_err:.3e} > tol {max_value_tol:.3e}"
         )
-    if max_deriv_tol is not None and max_der_err > max_deriv_tol:
+    if max_deriv_tol is not None and (not math.isfinite(max_der_err) or max_der_err > max_deriv_tol):
         raise ValueError(
             f"Hermite table deriv error {max_der_err:.3e} > tol {max_deriv_tol:.3e}"
         )
@@ -2016,6 +2048,21 @@ class CertifiedRationalApprox:
     pole_free_nonnegative: bool
 
 
+def _rational_has_real_pole(q_coeffs: np.ndarray, x_min: float, x_max: float) -> bool:
+    """Return True if Q(x) = 1 + sum_{j=1..dq} q_j x^j has any real root in [x_min, x_max]."""
+    poly_desc = np.concatenate([q_coeffs[::-1], np.array([1.0], dtype=np.float64)])
+    nz = np.flatnonzero(np.abs(poly_desc) > 0.0)
+    if nz.size <= 1:
+        return False
+    roots = np.roots(poly_desc[nz[0] :])
+    tol_im = 1e-7 * max(1.0, abs(x_min), abs(x_max))
+    margin = 1e-9 * max(1.0, x_max - x_min)
+    for rt in roots:
+        if abs(rt.imag) <= tol_im and (x_min - margin) <= rt.real <= (x_max + margin):
+            return True
+    return False
+
+
 def fit_certified_rational_1d(
     fn: Callable[[np.ndarray], np.ndarray],
     *,
@@ -2033,52 +2080,91 @@ def fit_certified_rational_1d(
 
     Args:
         fn: Vectorized target function mapping 1D ``float64`` array ``x`` to ``y``.
-        x_min: Lower domain bound.
-        x_max: Upper domain bound (must satisfy ``x_max > x_min``).
+        x_min: Lower domain bound (finite).
+        x_max: Upper domain bound (finite, ``x_max > x_min``).
         deg_p: Numerator degree (``>= 0``).
         deg_q: Denominator degree (``>= 1``), normalized with constant term ``1``.
-        n_samples: Dense Chebyshev-clustered + uniform certification sample count.
-        weight_fn: Optional positive error weighting ``w(x)`` (e.g., ``s**(3/2)`` for Ewald ``g``).
+        n_samples: Fit sample count (certified off-grid on combined Chebyshev + uniform nodes).
+        weight_fn: Optional non-negative error weighting ``w(x)`` (e.g., ``s**(3/2)`` for Ewald ``g``).
         dtype: Storage precision (``"float32"`` or ``"float64"``).
         max_error_tol: Optional certified upper bound on weighted max error in ``dtype``.
         n_iters: Sanathanan-Koerner + Lawson minimax reweighting iterations.
     """
-    if not (x_max > x_min):
-        raise ValueError(f"Require x_max > x_min, got [{x_min}, {x_max}]")
+    if not (math.isfinite(x_min) and math.isfinite(x_max) and x_max > x_min):
+        raise ValueError(f"Require finite x_max > x_min, got [{x_min}, {x_max}]")
     if deg_p < 0 or deg_q < 1:
         raise ValueError(f"Require deg_p >= 0 and deg_q >= 1, got ({deg_p}, {deg_q})")
+    if n_samples < deg_p + deg_q + 2:
+        raise ValueError(f"n_samples ({n_samples}) must be >= deg_p + deg_q + 2")
+    if n_iters < 1:
+        raise ValueError("n_iters must be >= 1")
+
     x = np.linspace(float(x_min), float(x_max), int(n_samples), dtype=np.float64)
     y = np.asarray(fn(x), dtype=np.float64)
-    base_w = (
-        np.ones_like(x)
-        if weight_fn is None
-        else np.maximum(np.asarray(weight_fn(x), dtype=np.float64), 1e-6)
-    )
+    if not np.all(np.isfinite(y)):
+        raise ValueError("fn must return finite values on [x_min, x_max]")
+    if weight_fn is None:
+        base_w = np.ones_like(x)
+    else:
+        raw_w = np.asarray(weight_fn(x), dtype=np.float64)
+        if not np.all(np.isfinite(raw_w)) or np.any(raw_w < 0.0):
+            raise ValueError("weight_fn must return finite non-negative values")
+        base_w = np.maximum(raw_w, 1e-6)
+
     x_pows_p = [x**k for k in range(deg_p + 1)]
     x_pows_q = [x ** (j + 1) for j in range(deg_q)]
     A = np.vstack(x_pows_p + [-y * xq for xq in x_pows_q]).T
 
     q = np.zeros(deg_q, dtype=np.float64)
     p = np.zeros(deg_p + 1, dtype=np.float64)
+    best_p: np.ndarray | None = None
+    best_q: np.ndarray | None = None
+    best_err = float("inf")
     w = base_w.copy()
     for it in range(int(n_iters)):
         q_val = 1.0 + sum(q[j] * x_pows_q[j] for j in range(deg_q))
         eff_w = w / np.maximum(np.abs(q_val), 1e-6)
         sol, *_ = np.linalg.lstsq(A * eff_w[:, None], y * eff_w, rcond=None)
+        if not np.all(np.isfinite(sol)):
+            break
         p = sol[: deg_p + 1]
         q = sol[deg_p + 1 :]
+        p_val = sum(p[k] * x_pows_p[k] for k in range(deg_p + 1))
+        q_val = 1.0 + sum(q[j] * x_pows_q[j] for j in range(deg_q))
+        safe_q = np.where(np.abs(q_val) > 1e-12, q_val, np.copysign(1e-12, q_val))
+        err = np.abs(p_val / safe_q - y) * base_w
+        if np.all(np.abs(q_val) > 1e-8) and not _rational_has_real_pole(q, float(x_min), float(x_max)):
+            cur_max = float(np.max(err))
+            if math.isfinite(cur_max) and cur_max < best_err:
+                best_err = cur_max
+                best_p = p.copy()
+                best_q = q.copy()
         if it >= min(8, n_iters // 3):
-            p_val = sum(p[k] * x_pows_p[k] for k in range(deg_p + 1))
-            q_val = 1.0 + sum(q[j] * x_pows_q[j] for j in range(deg_q))
-            err = np.abs(p_val / q_val - y) * base_w
             w = w * (np.maximum(err, 1e-13) ** 0.4)
-            w /= np.mean(w)
+            w_mean = float(np.mean(w))
+            if not math.isfinite(w_mean) or w_mean <= 0.0:
+                break
+            w /= w_mean
+
+    if best_p is not None and best_q is not None:
+        p, q = best_p, best_q
 
     np_dt = np.dtype(dtype)
     p_out = np.asarray(p, dtype=np_dt)
     q_out = np.asarray(q, dtype=np_dt)
-    # Certify error in the exact target storage precision (e.g. FP32 Horner arithmetic).
-    x_eval = x.astype(np_dt)
+    if not (np.all(np.isfinite(p_out)) and np.all(np.isfinite(q_out))):
+        raise ValueError(f"Rational approx coefficients overflowed {dtype}")
+    if _rational_has_real_pole(q_out.astype(np.float64), float(x_min), float(x_max)):
+        raise ValueError(f"Rational approx denominator has a real pole on [{x_min}, {x_max}]")
+
+    # Certify off-grid in target storage precision using combined uniform + Chebyshev nodes.
+    n_cert = max(2048, int(n_samples))
+    theta = np.linspace(0.0, math.pi, n_cert, dtype=np.float64)
+    x_cheb = 0.5 * (float(x_min) + float(x_max)) + 0.5 * (float(x_max) - float(x_min)) * np.cos(theta)
+    x_unif = np.linspace(float(x_min), float(x_max), n_cert, dtype=np.float64)
+    x_cert = np.concatenate([x_unif, x_cheb])
+    y_cert = np.asarray(fn(x_cert), dtype=np.float64)
+    x_eval = x_cert.astype(np_dt)
     pv = np.zeros_like(x_eval)
     for c in p_out[::-1]:
         pv = pv * x_eval + c
@@ -2086,9 +2172,17 @@ def fit_certified_rational_1d(
     for c in q_out[::-1]:
         qv = qv * x_eval + c
     qv = qv * x_eval + np_dt.type(1.0)
+    if np.any(np.abs(qv.astype(np.float64)) <= 1e-12):
+        raise ValueError(f"Rational approx denominator vanishes on [{x_min}, {x_max}]")
     pred = (pv / qv).astype(np.float64)
-    eval_w = np.ones_like(x) if weight_fn is None else np.asarray(weight_fn(x), dtype=np.float64)
-    max_err = float(np.max(np.abs(pred - y) * eval_w))
+    eval_w = (
+        np.ones_like(x_cert)
+        if weight_fn is None
+        else np.asarray(weight_fn(x_cert), dtype=np.float64)
+    )
+    max_err = float(np.max(np.abs(pred - y_cert) * eval_w))
+    if not math.isfinite(max_err):
+        raise ValueError("Non-finite error encountered during rational certification")
     if max_error_tol is not None and max_err > max_error_tol:
         raise ValueError(
             f"Rational approx error {max_err:.3e} > tol {max_error_tol:.3e}"
@@ -2099,7 +2193,7 @@ def fit_certified_rational_1d(
         x_min=float(x_min),
         x_max=float(x_max),
         max_abs_error=max_err,
-        pole_free_nonnegative=bool(np.all(q_out >= 0.0)),
+        pole_free_nonnegative=bool(float(x_min) >= 0.0 and np.all(q_out >= 0.0)),
     )
 
 
@@ -2136,20 +2230,30 @@ def plan_dual_cutoff_programs(
 ) -> DualCutoffSplitPlan:
     """Partition additive potential components into cutoff groups when beneficial.
 
-    Components whose cutoffs are within ``rel_merge_tol`` of a group's max cutoff
+    Components whose cutoffs are within ``rel_merge_tol`` of a group's anchor cutoff
     share one neighbor list; distinct ranges separated by at least
     ``min_cutoff_ratio`` are separated into ascending-cutoff sub-programs.
     """
     if not components:
         raise ValueError("components must be non-empty")
+    if not (math.isfinite(min_cutoff_ratio) and min_cutoff_ratio > 1.0):
+        raise ValueError(f"Require finite min_cutoff_ratio > 1.0, got {min_cutoff_ratio}")
+    if not (math.isfinite(rel_merge_tol) and rel_merge_tol >= 0.0):
+        raise ValueError(f"Require finite rel_merge_tol >= 0.0, got {rel_merge_tol}")
     for c in components:
-        if not (c.rcut > 0.0) or not (c.cost_weight > 0.0):
-            raise ValueError(f"Invalid component {c!r}: require rcut > 0 and cost_weight > 0")
+        if not (
+            math.isfinite(c.rcut)
+            and c.rcut > 0.0
+            and math.isfinite(c.cost_weight)
+            and c.cost_weight > 0.0
+        ):
+            raise ValueError(f"Invalid component {c!r}: require finite rcut > 0 and cost_weight > 0")
     ordered = sorted(components, key=lambda c: float(c.rcut))
     raw_groups: list[list[DualCutoffComponent]] = [[ordered[0]]]
     for comp in ordered[1:]:
-        g_rc = max(x.rcut for x in raw_groups[-1])
-        if comp.rcut <= g_rc * (1.0 + rel_merge_tol):
+        # Compare against group's anchor (min) cutoff to prevent single-linkage chaining drift.
+        g_anchor = raw_groups[-1][0].rcut
+        if comp.rcut <= g_anchor * (1.0 + rel_merge_tol):
             raw_groups[-1].append(comp)
         else:
             raw_groups.append([comp])
@@ -2169,7 +2273,8 @@ def plan_dual_cutoff_programs(
     cutoffs_t = tuple(float(max(x.rcut for x in g)) for g in raw_groups)
     unsplit_work = sum(c.cost_weight * (r_max ** 3) for c in ordered)
     split_work = sum(
-        sum(c.cost_weight for c in g) * (rc ** 3) for g, rc in zip(groups_t, cutoffs_t)
+        sum(c.cost_weight for c in g) * (rc ** 3)
+        for g, rc in zip(groups_t, cutoffs_t, strict=True)
     )
     return DualCutoffSplitPlan(
         should_split=True,

@@ -270,10 +270,29 @@ def test_tier3_certified_hermite_1d_table_and_dual_cutoff_planner() -> None:
         n_intervals=128,
         dtype="float32",
         max_value_tol=5e-7,
+        max_deriv_tol=5e-5,
     )
     assert tab.coeffs.shape == (128, 4)
     assert tab.coeffs.dtype == np.float32
     assert tab.max_abs_value_error < 1e-7
+    assert tab.max_abs_deriv_error < 5e-5
+
+    # Verify derivative certification detects true interior extrema (dt = 0.5 +/- 1/(2*sqrt(3))),
+    # not zero at the midpoint dt = 0.5 where leading cubic Hermite derivative error vanishes!
+    quartic = fit_certified_hermite_1d_table(
+        lambda x: x**4,
+        lambda x: 4.0 * (x**3),
+        x_min=0.0,
+        x_max=1.0,
+        n_intervals=1,
+        dtype="float64",
+    )
+    assert quartic.max_abs_deriv_error > 0.15
+
+    with pytest.raises(ValueError, match="finite"):
+        fit_certified_hermite_1d_table(
+            ewald_g, ewald_dg, x_min=0.0, x_max=float("inf"), n_intervals=8
+        )
 
     with pytest.raises(ValueError, match="exceeds|Hermite table value error"):
         fit_certified_hermite_1d_table(
@@ -333,3 +352,19 @@ def test_tier3_certified_hermite_1d_table_and_dual_cutoff_planner() -> None:
     assert rat.q_coeffs.shape == (5,)
     assert rat.pole_free_nonnegative is True
     assert rat.max_abs_error < 1e-6
+
+    # On negative domains, pole_free_nonnegative must be False even if Q coeffs are positive.
+    rat_neg = fit_certified_rational_1d(
+        lambda x: np.exp(-0.25 * x),
+        x_min=-1.0,
+        x_max=1.0,
+        deg_p=3,
+        deg_q=2,
+        dtype="float32",
+        max_error_tol=1e-4,
+    )
+    assert rat_neg.pole_free_nonnegative is False
+
+    # Non-finite cutoff inputs must be rejected by plan_dual_cutoff_programs.
+    with pytest.raises(ValueError, match="finite"):
+        plan_dual_cutoff_programs([DualCutoffComponent("bad", rcut=float("inf"))])

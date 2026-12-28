@@ -836,6 +836,10 @@ def emit_bilinear_spline_scatter_kernels(
     h_table_static_off: int | None,
 ) -> str:
     """Emit forward and backward fused CUDA kernels (both CSR and edge-parallel paths)."""
+    if m.n_m > 32:
+        raise ValueError(
+            f"Standalone BilinearSplineScatter kernels require n_m <= 32, got n_m={m.n_m}"
+        )
     mid = m.match_id
     ty = "float" if m.dtype == "float32" else "double"
     is_f32 = m.dtype == "float32"
