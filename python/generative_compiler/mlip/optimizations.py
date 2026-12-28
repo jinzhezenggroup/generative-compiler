@@ -1910,10 +1910,283 @@ def compile_resident_mlip_md_graph(
     )
 
 
+@dataclass(frozen=True)
+class CertifiedHermiteTable:
+    """SFU-free C^1 cubic Hermite lookup table certified on a uniform 1D grid.
+
+    Designed for on-chip SMEM / constant-cache evaluation of transcendental
+    radial or electrostatic force factors (e.g., Ewald ``g(u) = erfc(u) +
+    (2/sqrt(pi)) u exp(-u^2)``, Yukawa/DSF damping, or smooth switching
+    envelopes) with ``float4``-compatible ``(a0, a1, a2, a3)`` Horner layout.
+    """
+
+    coeffs: np.ndarray
+    x_min: float
+    x_max: float
+    inv_step: float
+    max_abs_value_error: float
+    max_abs_deriv_error: float
+
+
+def fit_certified_hermite_1d_table(
+    fn: Callable[[np.ndarray], np.ndarray],
+    deriv_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    x_min: float,
+    x_max: float,
+    n_intervals: int = 128,
+    dtype: str = "float32",
+    max_value_tol: float | None = None,
+    max_deriv_tol: float | None = None,
+) -> CertifiedHermiteTable:
+    """Build and midpoint-certify a C^1 cubic Hermite table for a 1D smooth function.
+
+    Args:
+        fn: Vectorized function mapping 1D ``float64`` array ``(K,)`` to ``(K,)`` or ``(K, W)``.
+        deriv_fn: Exact first derivative ``df/dx`` with the same output shape as ``fn``.
+        x_min: Lower domain bound.
+        x_max: Upper domain bound (must satisfy ``x_max > x_min``).
+        n_intervals: Number of uniform cubic intervals (default 128 -> 2 KB in ``float4`` SMEM).
+        dtype: Output storage dtype (``"float32"`` or ``"float64"``).
+        max_value_tol: Optional certified upper bound on midpoint value error.
+        max_deriv_tol: Optional certified upper bound on midpoint derivative error.
+    """
+    if n_intervals < 1:
+        raise ValueError("n_intervals must be >= 1")
+    if not (x_max > x_min):
+        raise ValueError(f"Require x_max > x_min, got [{x_min}, {x_max}]")
+    step = (float(x_max) - float(x_min)) / float(n_intervals)
+    knots = np.linspace(float(x_min), float(x_max), n_intervals + 1, dtype=np.float64)
+    mids = float(x_min) + (np.arange(n_intervals, dtype=np.float64) + 0.5) * step
+
+    y_k = np.asarray(fn(knots), dtype=np.float64)
+    d_k = np.asarray(deriv_fn(knots), dtype=np.float64)
+    squeezed = y_k.ndim == 1
+    if squeezed:
+        y_k = y_k[:, None]
+        d_k = d_k[:, None]
+    coeffs64 = fit_hermite_cubic_table(y_k, d_k, step)
+    coeffs = np.asarray(coeffs64, dtype=np.dtype(dtype))
+
+    y_m = np.asarray(fn(mids), dtype=np.float64)
+    d_m = np.asarray(deriv_fn(mids), dtype=np.float64)
+    if squeezed:
+        y_m = y_m[:, None]
+        d_m = d_m[:, None]
+    ce = np.asarray(coeffs, dtype=np.float64)
+    dt = 0.5
+    pred_v = ce[:, :, 0] + dt * (ce[:, :, 1] + dt * (ce[:, :, 2] + dt * ce[:, :, 3]))
+    pred_d = (ce[:, :, 1] + dt * (2.0 * ce[:, :, 2] + 3.0 * dt * ce[:, :, 3])) / step
+    max_val_err = float(np.max(np.abs(pred_v - y_m)))
+    max_der_err = float(np.max(np.abs(pred_d - d_m)))
+    if max_value_tol is not None and max_val_err > max_value_tol:
+        raise ValueError(
+            f"Hermite table value error {max_val_err:.3e} > tol {max_value_tol:.3e}"
+        )
+    if max_deriv_tol is not None and max_der_err > max_deriv_tol:
+        raise ValueError(
+            f"Hermite table deriv error {max_der_err:.3e} > tol {max_deriv_tol:.3e}"
+        )
+    out_coeffs = coeffs[:, 0, :] if squeezed else coeffs
+    return CertifiedHermiteTable(
+        coeffs=np.ascontiguousarray(out_coeffs),
+        x_min=float(x_min),
+        x_max=float(x_max),
+        inv_step=float(n_intervals) / (float(x_max) - float(x_min)),
+        max_abs_value_error=max_val_err,
+        max_abs_deriv_error=max_der_err,
+    )
+
+
+@dataclass(frozen=True)
+class CertifiedRationalApprox:
+    """Zero-SMEM, zero-branch, pole-free rational ``P(x) / Q(x)`` approximation.
+
+    Replaces transcendental SFU calls and bank-conflicted SMEM lookup tables in
+    GPU inner loops (e.g., the analytic singularity-cancelled Ewald force factor
+    ``Phi(s) = (erf(sqrt(s)) - (2/sqrt(pi)) sqrt(s) exp(-s)) / s^(3/2)`` in
+    ``s = alpha^2 * r^2``) with two independent Horner FMA chains + one ``rcp``.
+    """
+
+    p_coeffs: np.ndarray  # (deg_p + 1,) ascending powers [p0, p1, ..., p_dp]
+    q_coeffs: np.ndarray  # (deg_q,) ascending powers [q1, ..., q_dq] with q0 == 1
+    x_min: float
+    x_max: float
+    max_abs_error: float
+    pole_free_nonnegative: bool
+
+
+def fit_certified_rational_1d(
+    fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    x_min: float,
+    x_max: float,
+    deg_p: int = 5,
+    deg_q: int = 5,
+    n_samples: int = 4096,
+    weight_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    dtype: str = "float32",
+    max_error_tol: float | None = None,
+    n_iters: int = 40,
+) -> CertifiedRationalApprox:
+    """Fit a certified minimax rational ``P(x) / (1 + sum q_j x^j)`` via Sanathanan-Koerner + Lawson.
+
+    Args:
+        fn: Vectorized target function mapping 1D ``float64`` array ``x`` to ``y``.
+        x_min: Lower domain bound.
+        x_max: Upper domain bound (must satisfy ``x_max > x_min``).
+        deg_p: Numerator degree (``>= 0``).
+        deg_q: Denominator degree (``>= 1``), normalized with constant term ``1``.
+        n_samples: Dense Chebyshev-clustered + uniform certification sample count.
+        weight_fn: Optional positive error weighting ``w(x)`` (e.g., ``s**(3/2)`` for Ewald ``g``).
+        dtype: Storage precision (``"float32"`` or ``"float64"``).
+        max_error_tol: Optional certified upper bound on weighted max error in ``dtype``.
+        n_iters: Sanathanan-Koerner + Lawson minimax reweighting iterations.
+    """
+    if not (x_max > x_min):
+        raise ValueError(f"Require x_max > x_min, got [{x_min}, {x_max}]")
+    if deg_p < 0 or deg_q < 1:
+        raise ValueError(f"Require deg_p >= 0 and deg_q >= 1, got ({deg_p}, {deg_q})")
+    x = np.linspace(float(x_min), float(x_max), int(n_samples), dtype=np.float64)
+    y = np.asarray(fn(x), dtype=np.float64)
+    base_w = (
+        np.ones_like(x)
+        if weight_fn is None
+        else np.maximum(np.asarray(weight_fn(x), dtype=np.float64), 1e-6)
+    )
+    x_pows_p = [x**k for k in range(deg_p + 1)]
+    x_pows_q = [x ** (j + 1) for j in range(deg_q)]
+    A = np.vstack(x_pows_p + [-y * xq for xq in x_pows_q]).T
+
+    q = np.zeros(deg_q, dtype=np.float64)
+    p = np.zeros(deg_p + 1, dtype=np.float64)
+    w = base_w.copy()
+    for it in range(int(n_iters)):
+        q_val = 1.0 + sum(q[j] * x_pows_q[j] for j in range(deg_q))
+        eff_w = w / np.maximum(np.abs(q_val), 1e-6)
+        sol, *_ = np.linalg.lstsq(A * eff_w[:, None], y * eff_w, rcond=None)
+        p = sol[: deg_p + 1]
+        q = sol[deg_p + 1 :]
+        if it >= min(8, n_iters // 3):
+            p_val = sum(p[k] * x_pows_p[k] for k in range(deg_p + 1))
+            q_val = 1.0 + sum(q[j] * x_pows_q[j] for j in range(deg_q))
+            err = np.abs(p_val / q_val - y) * base_w
+            w = w * (np.maximum(err, 1e-13) ** 0.4)
+            w /= np.mean(w)
+
+    np_dt = np.dtype(dtype)
+    p_out = np.asarray(p, dtype=np_dt)
+    q_out = np.asarray(q, dtype=np_dt)
+    # Certify error in the exact target storage precision (e.g. FP32 Horner arithmetic).
+    x_eval = x.astype(np_dt)
+    pv = np.zeros_like(x_eval)
+    for c in p_out[::-1]:
+        pv = pv * x_eval + c
+    qv = np.zeros_like(x_eval)
+    for c in q_out[::-1]:
+        qv = qv * x_eval + c
+    qv = qv * x_eval + np_dt.type(1.0)
+    pred = (pv / qv).astype(np.float64)
+    eval_w = np.ones_like(x) if weight_fn is None else np.asarray(weight_fn(x), dtype=np.float64)
+    max_err = float(np.max(np.abs(pred - y) * eval_w))
+    if max_error_tol is not None and max_err > max_error_tol:
+        raise ValueError(
+            f"Rational approx error {max_err:.3e} > tol {max_error_tol:.3e}"
+        )
+    return CertifiedRationalApprox(
+        p_coeffs=np.ascontiguousarray(p_out),
+        q_coeffs=np.ascontiguousarray(q_out),
+        x_min=float(x_min),
+        x_max=float(x_max),
+        max_abs_error=max_err,
+        pole_free_nonnegative=bool(np.all(q_out >= 0.0)),
+    )
+
+
+@dataclass(frozen=True)
+class DualCutoffComponent:
+    """One additive interaction component with its physical cutoff radius."""
+
+    name: str
+    rcut: float
+    cost_weight: float = 1.0
+
+
+@dataclass(frozen=True)
+class DualCutoffSplitPlan:
+    """Compiler rule plan deciding whether to split a multi-range potential by cutoff.
+
+    Splitting an additive potential whose expensive angular/many-body term has a
+    strictly smaller cutoff ``r_short < r_long`` (e.g., Vashishta 3B at 2.6 A vs
+    2B at 5.5 A, or AIREBO REBO at 2.0 A vs LJ at 10.2 A) into independent
+    per-cutoff edge graphs reduces edge work by ``(r_long / r_short)^3``.
+    """
+
+    should_split: bool
+    groups: tuple[tuple[DualCutoffComponent, ...], ...]
+    group_cutoffs: tuple[float, ...]
+    estimated_edge_work_ratio: float
+
+
+def plan_dual_cutoff_programs(
+    components: Sequence[DualCutoffComponent],
+    *,
+    min_cutoff_ratio: float = 1.25,
+    rel_merge_tol: float = 0.05,
+) -> DualCutoffSplitPlan:
+    """Partition additive potential components into cutoff groups when beneficial.
+
+    Components whose cutoffs are within ``rel_merge_tol`` of a group's max cutoff
+    share one neighbor list; distinct ranges separated by at least
+    ``min_cutoff_ratio`` are separated into ascending-cutoff sub-programs.
+    """
+    if not components:
+        raise ValueError("components must be non-empty")
+    for c in components:
+        if not (c.rcut > 0.0) or not (c.cost_weight > 0.0):
+            raise ValueError(f"Invalid component {c!r}: require rcut > 0 and cost_weight > 0")
+    ordered = sorted(components, key=lambda c: float(c.rcut))
+    raw_groups: list[list[DualCutoffComponent]] = [[ordered[0]]]
+    for comp in ordered[1:]:
+        g_rc = max(x.rcut for x in raw_groups[-1])
+        if comp.rcut <= g_rc * (1.0 + rel_merge_tol):
+            raw_groups[-1].append(comp)
+        else:
+            raw_groups.append([comp])
+
+    r_max = ordered[-1].rcut
+    r_min = ordered[0].rcut
+    should_split = len(raw_groups) > 1 and (r_max / r_min) >= float(min_cutoff_ratio)
+    if not should_split:
+        return DualCutoffSplitPlan(
+            should_split=False,
+            groups=(tuple(ordered),),
+            group_cutoffs=(float(r_max),),
+            estimated_edge_work_ratio=1.0,
+        )
+
+    groups_t = tuple(tuple(g) for g in raw_groups)
+    cutoffs_t = tuple(float(max(x.rcut for x in g)) for g in raw_groups)
+    unsplit_work = sum(c.cost_weight * (r_max ** 3) for c in ordered)
+    split_work = sum(
+        sum(c.cost_weight for c in g) * (rc ** 3) for g, rc in zip(groups_t, cutoffs_t)
+    )
+    return DualCutoffSplitPlan(
+        should_split=True,
+        groups=groups_t,
+        group_cutoffs=cutoffs_t,
+        estimated_edge_work_ratio=float(split_work / max(unsplit_work, 1e-30)),
+    )
+
+
 __all__ = [
+    "CertifiedHermiteTable",
+    "CertifiedRationalApprox",
     "CompiledResidentMlipMd",
     "ConservativeAmpPlan",
     "CsrNeighborList",
+    "DualCutoffComponent",
+    "DualCutoffSplitPlan",
     "RematerializedMultihopGradResult",
     "RematerializedMultihopProgram",
     "ResidentMlipMdBurstResult",
@@ -1929,8 +2202,11 @@ __all__ = [
     "build_resident_mlip_md_while_loop",
     "build_shared_edge_geometry_program",
     "compile_resident_mlip_md_graph",
+    "fit_certified_hermite_1d_table",
+    "fit_certified_rational_1d",
     "fit_hermite_cubic_table",
     "morton_reorder_atoms",
     "pack_csr_neighbors",
+    "plan_dual_cutoff_programs",
     "tabulate_radial_mlp_program",
 ]

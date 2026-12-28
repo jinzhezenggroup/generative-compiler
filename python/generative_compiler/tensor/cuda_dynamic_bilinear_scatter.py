@@ -24,6 +24,7 @@ SevenNet, Allegro, DeePMD SeA, PaiNN, etc.) without model-specific assumptions.
 
 from __future__ import annotations
 
+import math
 import typing
 from dataclasses import dataclass
 from fractions import Fraction
@@ -114,8 +115,9 @@ def _match_spline_radial_factor(
     n_c: int,
     dtype: str,
 ) -> tuple[int, int, int, tuple[int, ...], int, set[int]] | None:
-    """Match ``R_m`` = optional ``gather(axis=1, positions=l_map)`` of ``cubic_spline_1d(deriv=0)``."""
-    cur, vis = _unwrap_virtual_unary(plan, factor_step, ("reshape",))
+    """Match ``R_m`` = optional ``gather(axis=1, positions=l_map)`` or ``broadcast``
+    of ``cubic_spline_1d(deriv=0)``."""
+    cur, vis = _unwrap_virtual_unary(plan, factor_step, ("reshape", "broadcast"))
     st = plan.steps[cur]
     l_map: tuple[int, ...] | None = None
     if st.node.op == "gather" and int(st.node.attrs.get("axis", -1)) == 1:
@@ -124,7 +126,7 @@ def _match_spline_radial_factor(
             return None
         l_map = pos
         vis.add(cur)
-        cur, vis2 = _unwrap_virtual_unary(plan, st.inputs[0], ("reshape",))
+        cur, vis2 = _unwrap_virtual_unary(plan, st.inputs[0], ("reshape", "broadcast"))
         vis |= vis2
         st = plan.steps[cur]
 
@@ -147,9 +149,12 @@ def _match_spline_radial_factor(
     if n_l < 1 or n_l > 16:
         return None
     if l_map is None:
-        if n_l != n_m:
+        if n_l == n_m:
+            l_map = tuple(range(n_m))
+        elif n_l == 1:
+            l_map = (0,) * n_m
+        else:
             return None
-        l_map = tuple(range(n_m))
     else:
         if min(l_map) < 0 or max(l_map) >= n_l:
             return None
@@ -289,7 +294,11 @@ def match_bilinear_spline_scatter_regions(
             continue
         n_m = int(out_sh[1].factor)
         n_c = int(out_sh[2].factor)
-        if not (1 <= n_m <= 32 and 1 <= n_c <= 256):
+        # Allow standard (M <= 32, C <= 256) regions AND wide-M high-lmax regions
+        # (32 < M <= 256 when M * C <= 512, e.g. Vashishta 3-body lmax=12 M=170 C=1)
+        # that lower into SMEM-accumulated zero-HBM BssInlineEdge CSR kernels.
+        wide_m_ok = 32 < n_m <= 256 and n_m * n_c <= 512
+        if not ((1 <= n_m <= 32 and 1 <= n_c <= 256) or wide_m_ok):
             continue
 
         payload_step, dst_idx_step = st.inputs
@@ -419,6 +428,16 @@ def match_bilinear_spline_scatter_regions(
                 continue
             bwd_internal.add(dr_root)
             dr_m_in = plan.steps[dr_root].inputs[0]
+        elif (
+            dr_node.op == "reduce"
+            and l_map == (0,) * n_m
+            and (
+                tuple(dr_node.attrs.get("axes", ())) == (1,)
+                or (n_c == 1 and tuple(dr_node.attrs.get("axes", ())) == (1, 2))
+            )
+        ):
+            bwd_internal.add(dr_root)
+            dr_m_in = plan.steps[dr_root].inputs[0]
         elif l_map == tuple(range(n_m)):
             dr_m_in = dr_root
         else:
@@ -486,8 +505,11 @@ def match_bilinear_spline_scatter_regions(
                 dacc_node.op == "reshape"
                 and len(dacc_st.inputs) == 1
                 and not plan.steps[dacc_st.inputs[0]].virtual
-                and sym_shapes[dacc_st.inputs[0]]
-                == (SymDim("N", 1), SymDim(None, n_m), SymDim(None, n_c))
+                and len(sym_shapes[dacc_st.inputs[0]]) >= 2
+                and sym_shapes[dacc_st.inputs[0]][0] == SymDim("N", 1)
+                and all(d.sym is None for d in sym_shapes[dacc_st.inputs[0]][1:])
+                and math.prod(int(d.factor) for d in sym_shapes[dacc_st.inputs[0]][1:])
+                == n_m * n_c
             ):
                 if consumers[dacc_step] == {bwd_select_step}:
                     bwd_internal.add(dacc_step)
