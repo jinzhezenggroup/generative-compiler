@@ -482,6 +482,8 @@ def _is_pure_vec_ew_step(
         "log",
         "power",
         "stop_gradient",
+        "floor",
+        "round",
         "where",
         "broadcast",
         "reshape",

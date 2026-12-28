@@ -927,6 +927,44 @@ class JaxprLowerer:
         if name == "tanh":
             return tr.tanh(_ensure_sym(tr, invals[0]))
 
+        if name == "floor":
+            ca = self._get_const(invals[0])
+            if ca is not None:
+                return self._const_to_value(np.floor(ca))
+            return tr.floor(_ensure_sym(tr, invals[0]))
+
+        if name == "round":
+            method = params.get("rounding_method", 0)
+            is_away_from_zero = (
+                (isinstance(method, int) and method == 0)
+                or "AWAY_FROM_ZERO" in str(method)
+            )
+            ca = self._get_const(invals[0])
+            if ca is not None:
+                if is_away_from_zero:
+                    return self._const_to_value(np.sign(ca) * np.floor(np.abs(ca) + 0.5))
+                return self._const_to_value(np.round(ca))
+            x = _ensure_sym(tr, invals[0])
+            if is_away_from_zero:
+                return tr.where(
+                    tr.greater_equal(x, 0.0),
+                    tr.floor(x + 0.5),
+                    -tr.floor(-x + 0.5),
+                )
+            return tr.round(x)
+
+        if name == "rem":
+            # XLA/JAX lax.rem is C-style truncated remainder (fmod: sign matches dividend).
+            ca = self._get_const(invals[0])
+            cb = self._get_const(invals[1])
+            if ca is not None and cb is not None:
+                return self._const_to_value(np.fmod(ca, cb))
+            a = _ensure_sym(tr, invals[0])
+            b = _ensure_sym(tr, invals[1])
+            q = a / b
+            q_trunc = tr.where(tr.greater_equal(q, 0.0), tr.floor(q), -tr.floor(-q))
+            return a - b * q_trunc
+
         if name == "logistic":
             x = _ensure_sym(tr, invals[0])
             return 0.5 * (1.0 + tr.tanh(0.5 * x))

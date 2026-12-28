@@ -200,6 +200,10 @@ def _evaluate(
         return _require(namespace, "astype")(operands[0], dtype, copy=True)
     if op == "stop_gradient":
         return operands[0]
+    if op == "floor":
+        return _require(namespace, "floor")(operands[0])
+    if op == "round":
+        return _require(namespace, "round")(operands[0])
     if op in ("logical_and", "logical_or"):
         return _require(namespace, op)(operands[0], operands[1])
     if op == "logical_not":

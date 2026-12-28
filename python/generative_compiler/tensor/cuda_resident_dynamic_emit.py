@@ -72,6 +72,11 @@ from .cuda_dynamic_bss_inline_edge import (
     emit_bss_inline_edge_kernels,
     match_bss_inline_edge_csr,
 )
+from .cuda_dynamic_edge_demat import (
+    GeneralEdgeDematMatch,
+    emit_general_edge_demat_kernels,
+    match_general_edge_demat_csr,
+)
 from .cuda_dynamic_edge_fusion import (
     FactorizedCsrEdgeMatch,
     emit_factorized_csr_edge_kernels,
@@ -528,10 +533,34 @@ def emit_cuda_resident_dynamic_source(
         # loaded by tid < M; restrict fallback standalone BSS to M <= 32.
         bss_matches = [m for m in bss_matches if m.n_m <= 32]
 
+    # 1c. Pass 3: General E-axis dematerialization & symbolic rematerialization for
+    #     arbitrary non-BSS edge-update + scatter graphs (Morse/Yukawa/LJ/SchNet-style).
+    edge_demat_match: GeneralEdgeDematMatch | None = None
+    if (
+        enable_csr_edge_fusion
+        and csr_match is None
+        and bss_inline_match is None
+        and not bss_matches
+        and "N" in sym_ids
+        and "E" in sym_ids
+    ):
+        edge_demat_match = match_general_edge_demat_csr(
+            plan,
+            sym_shapes,
+            excluded_steps=csr_absorbed,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            mutable_static_steps=mutable_static_steps,
+        )
+
     bss_absorbed: frozenset[int] = (
         bss_inline_match.all_absorbed_e_steps
         if bss_inline_match is not None
-        else frozenset().union(*(m.absorbed_steps for m in bss_matches))
+        else (
+            edge_demat_match.all_absorbed_e_steps
+            if edge_demat_match is not None
+            else frozenset().union(*(m.absorbed_steps for m in bss_matches))
+        )
     )
     bss_bwd_skip_steps: set[int] = set()
     bss_hbm_keep: set[int] = set()
@@ -541,6 +570,12 @@ def emit_cuda_resident_dynamic_source(
         bss_hbm_keep.update((bm0.fwd_scatter_step, bm0.dacc_step))
         if plan.steps[bm0.dacc_step].virtual:
             force_materialize_steps.add(bm0.dacc_step)
+    elif edge_demat_match is not None:
+        bss_hbm_keep.add(edge_demat_match.fwd_scatter_step)
+        if edge_demat_match.d_out_step is not None:
+            bss_hbm_keep.add(edge_demat_match.d_out_step)
+            if plan.steps[edge_demat_match.d_out_step].virtual:
+                force_materialize_steps.add(edge_demat_match.d_out_step)
     else:
         for bm in bss_matches:
             bss_hbm_keep.update(
@@ -776,6 +811,10 @@ def emit_cuda_resident_dynamic_source(
             bm.bwd_trigger_step for bm in bss_matches
         }
         csr_barriers = csr_barriers | frozenset(bss_barriers)
+    if edge_demat_match is not None:
+        csr_barriers = csr_barriers | frozenset(
+            (edge_demat_match.fwd_scatter_step, edge_demat_match.edge_grad_step)
+        )
 
     node_regions: list[_NodeLocalRegion] = []
     step_to_region: dict[int, _NodeLocalRegion] = {}
@@ -2235,6 +2274,11 @@ def emit_cuda_resident_dynamic_source(
             slot_last[bm0.dacc_step] = max(
                 slot_last[bm0.dacc_step], bss_inline_match.edge_grad_step
             )
+    elif edge_demat_match is not None:
+        if edge_demat_match.d_out_step is not None and edge_demat_match.d_out_step in slot_last:
+            slot_last[edge_demat_match.d_out_step] = max(
+                slot_last[edge_demat_match.d_out_step], edge_demat_match.edge_grad_step
+            )
     else:
         for bm in bss_matches:
             for s_in in (
@@ -2659,6 +2703,24 @@ def emit_cuda_resident_dynamic_source(
         kernel_defs.append(in_code)
         bss_fwd_launch_by_step[bm0.fwd_scatter_step] = in_fwd
         bss_bwd_launch_by_step[bss_inline_match.edge_grad_step] = in_bwd
+    elif edge_demat_match is not None:
+        ed_code, ed_fwd, ed_bwd = emit_general_edge_demat_kernels(
+            edge_demat_match,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            prefix=prefix,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            fwd_out_dyn_slot=dyn_slot_id[edge_demat_match.fwd_scatter_step],
+            bwd_in_dyn_slot=(
+                dyn_slot_id[edge_demat_match.d_out_step]
+                if edge_demat_match.d_out_step is not None
+                else None
+            ),
+        )
+        kernel_defs.append(ed_code)
+        bss_fwd_launch_by_step[edge_demat_match.fwd_scatter_step] = ed_fwd
+        bss_bwd_launch_by_step[edge_demat_match.edge_grad_step] = ed_bwd
     else:
         for bm in bss_matches:
             h_tab_dyn = (
@@ -4250,8 +4312,8 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk) {kname}(
                 (bm for bm in bss_matches if bm.bwd_trigger_step == i),
                 bss_inline_match.bss if bss_inline_match is not None else None,
             )
-            r_bm = (
-                [
+            if bm_b is not None:
+                r_bm = [
                     dyn_slot_id[s]
                     for s in (
                         bm_b.dacc_step,
@@ -4263,18 +4325,22 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk) {kname}(
                     )
                     if s is not None and s in dyn_slot_id
                 ]
-                if bm_b is not None
-                else []
-            )
-            w_bm = (
-                [
+                w_bm = [
                     dyn_slot_id[s]
                     for s in (bm_b.dx_step, bm_b.db_step, bm_b.dh_table_step)
                     if s is not None and s in dyn_slot_id
                 ]
-                if bm_b is not None
-                else []
-            )
+            elif edge_demat_match is not None and edge_demat_match.edge_grad_step == i:
+                r_bm = (
+                    [dyn_slot_id[edge_demat_match.d_out_step]]
+                    if edge_demat_match.d_out_step is not None
+                    and edge_demat_match.d_out_step in dyn_slot_id
+                    else []
+                )
+                w_bm = []
+            else:
+                r_bm = []
+                w_bm = []
             _add_eval(
                 bss_bwd_launch_by_step[i], i, i, w_bm, r_bm, force_lane0=True, cost=3
             )
@@ -6376,6 +6442,7 @@ struct {prefix}CsrBinding {{
   int32_t act_p = 0;
   int32_t act_types[4] = {{0, 0, 0, 0}};
   int32_t is_half_list = 0;
+  float rcut_sq = 3.402823466e+38f;
 }};
 
 struct {prefix}CudaContext {{
@@ -6686,9 +6753,22 @@ static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool
         "dag_parallel_lanes": int(
             len(set(dag_sched.lane_of.values())) if has_dag_lanes else 1
         ),
-        "csr_edge_fused": (csr_match is not None) or (bss_inline_match is not None),
+        "csr_edge_fused": (
+            (csr_match is not None)
+            or (bss_inline_match is not None)
+            or (edge_demat_match is not None)
+        ),
         "bilinear_spline_scatter_count": len(bss_matches),
         "bss_inline_edge_fused": bss_inline_match is not None,
+        "edge_demat_fused": edge_demat_match is not None,
+        "edge_demat_saved_e_slots": (
+            edge_demat_match.cost.saved_e_slots if edge_demat_match is not None else 0
+        ),
+        "edge_demat_saved_bytes_per_edge": (
+            edge_demat_match.cost.saved_bytes_per_edge
+            if edge_demat_match is not None
+            else 0
+        ),
         "fused_fp32_mlp": mlp_match is not None,
         "uses_cusolver": uses_cusolver,
         "uses_conv_gemm": uses_conv_gemm,

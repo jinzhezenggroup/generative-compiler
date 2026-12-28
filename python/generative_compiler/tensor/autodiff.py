@@ -308,7 +308,7 @@ def _real_derivative_nodes(program: Program) -> set[Node]:
         node = pending.pop()
         if node.spec.dtype not in ("bool", "int64") and node not in needed:
             needed.add(node)
-            if node.op != "stop_gradient":
+            if node.op not in ("stop_gradient", "floor", "round"):
                 pending.extend(node.inputs)
     return needed
 
@@ -1041,6 +1041,8 @@ def _jvp_conv_nd_transpose(
 _JVP_RULES = {
     "cast": _jvp_cast,
     "stop_gradient": _jvp_stop_gradient,
+    "floor": _jvp_stop_gradient,
+    "round": _jvp_stop_gradient,
     "fft": _jvp_fft,
     "ifft": _jvp_fft,
     "cholesky": _jvp_cholesky,
@@ -1672,6 +1674,8 @@ def _vjp_conv_nd_transpose(
 _VJP_RULES = {
     "cast": _vjp_cast,
     "stop_gradient": _vjp_stop_gradient,
+    "floor": _vjp_stop_gradient,
+    "round": _vjp_stop_gradient,
     "fft": _vjp_fft,
     "ifft": _vjp_fft,
     "cholesky": _vjp_cholesky,
@@ -1750,7 +1754,7 @@ def _jvp_arrays(
         if node.op == "input":
             result[node] = tangents.get(node.attrs["name"], _zeros(node.spec))
             continue
-        if node.op in ("constant", "stop_gradient"):
+        if node.op in ("constant", "stop_gradient", "floor", "round"):
             result[node] = _zeros(node.spec)
             continue
         operands = [values[operand] for operand in node.inputs]

@@ -2111,8 +2111,13 @@ def fit_certified_rational_1d(
             raise ValueError("weight_fn must return finite non-negative values")
         base_w = np.maximum(raw_w, 1e-6)
 
-    x_pows_p = [x**k for k in range(deg_p + 1)]
-    x_pows_q = [x ** (j + 1) for j in range(deg_q)]
+    # Normalize x -> t = x / x_scale in [-1, 1] during lstsq to keep Vandermonde columns
+    # well-conditioned on large domains (e.g., r^2 in [0, 144]), then unscale coefficients.
+    x_scale = max(abs(float(x_min)), abs(float(x_max)), 1.0)
+    t = x / x_scale
+    t_min, t_max = float(x_min) / x_scale, float(x_max) / x_scale
+    x_pows_p = [t**k for k in range(deg_p + 1)]
+    x_pows_q = [t ** (j + 1) for j in range(deg_q)]
     A = np.vstack(x_pows_p + [-y * xq for xq in x_pows_q]).T
 
     q = np.zeros(deg_q, dtype=np.float64)
@@ -2133,7 +2138,7 @@ def fit_certified_rational_1d(
         q_val = 1.0 + sum(q[j] * x_pows_q[j] for j in range(deg_q))
         safe_q = np.where(np.abs(q_val) > 1e-12, q_val, np.copysign(1e-12, q_val))
         err = np.abs(p_val / safe_q - y) * base_w
-        if np.all(np.abs(q_val) > 1e-8) and not _rational_has_real_pole(q, float(x_min), float(x_max)):
+        if np.all(np.abs(q_val) > 1e-8) and not _rational_has_real_pole(q, t_min, t_max):
             cur_max = float(np.max(err))
             if math.isfinite(cur_max) and cur_max < best_err:
                 best_err = cur_max
@@ -2148,6 +2153,10 @@ def fit_certified_rational_1d(
 
     if best_p is not None and best_q is not None:
         p, q = best_p, best_q
+
+    # Unscale back to raw x powers.
+    p = np.array([p[k] / (x_scale**k) for k in range(deg_p + 1)], dtype=np.float64)
+    q = np.array([q[j] / (x_scale ** (j + 1)) for j in range(deg_q)], dtype=np.float64)
 
     np_dt = np.dtype(dtype)
     p_out = np.asarray(p, dtype=np_dt)

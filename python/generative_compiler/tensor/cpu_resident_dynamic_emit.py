@@ -416,6 +416,8 @@ def propagate_symbolic_shapes(
             "scaled_bilinear",
             "cast",
             "stop_gradient",
+            "floor",
+            "round",
             "logical_not",
             "logical_and",
             "logical_or",
@@ -557,6 +559,8 @@ def propagate_symbolic_shapes(
             "scaled_bilinear",
             "cast",
             "stop_gradient",
+            "floor",
+            "round",
             "logical_not",
             "logical_and",
             "logical_or",
@@ -1673,6 +1677,10 @@ def _dyn_eval_body(
         )
     if node.op == "stop_gradient":
         return f"return {_dyn_read(args[0], 'z')};"
+    if node.op == "floor":
+        return f"return std::floor({_dyn_read(args[0], 'z')});"
+    if node.op == "round":
+        return f"return std::rint({_dyn_read(args[0], 'z')});"
     if node.op in (
         "reshape",
         "transpose",

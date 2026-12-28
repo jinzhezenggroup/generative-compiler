@@ -504,6 +504,16 @@ class CoreAtenFxLowerer:
         if name == "aten.abs.default":
             return tr.abs(_ensure_sym(tr, args[0]))
 
+        if name == "aten.floor.default":
+            return tr.floor(_ensure_sym(tr, args[0]))
+
+        if name == "aten.round.default":
+            return tr.round(_ensure_sym(tr, args[0]))
+
+        if name in ("aten.remainder.Scalar", "aten.remainder.Tensor"):
+            a, b = self._promote_bin(args[0], args[1])
+            return tr.remainder(a, b)
+
         if name == "aten.clamp.default":
             x = _ensure_sym(tr, args[0])
             lo = args[1] if len(args) > 1 else kwargs.get("min")

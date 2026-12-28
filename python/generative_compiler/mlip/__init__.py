@@ -4,11 +4,28 @@ for atomistic MLIPs and graph-structured scientific potentials.
 
 from __future__ import annotations
 
+from .angular_factorization import (
+    AngularFactorizationResult,
+    TripletAngularMatch,
+    detect_o_nd2_triplet_angular,
+    factorize_triplet_angular_to_o_e,
+)
 from .array_api_trace import (
     ArrayApiTracer,
     TracedMlipProgram,
     _prune_ad_zero_branches,
     fold_static_weight_subgraphs,
+)
+from .auto_compress import (
+    AutoCompressionReport,
+    MixedPrecisionPlan,
+    OpPrecisionAssignment,
+    auto_compress_edge_mlip,
+    synthesize_mixed_precision_plan,
+)
+from .framework_accel import (
+    accelerate_jax_md,
+    accelerate_torch_md,
 )
 from .optimizations import (
     CertifiedHermiteTable,
@@ -41,27 +58,54 @@ from .optimizations import (
     plan_dual_cutoff_programs,
     tabulate_radial_mlp_program,
 )
+from .singularity_surrogate import (
+    CertifiedSingularitySurrogate,
+    SingularityAnalysis,
+    SurrogateStrategyDecision,
+    analyze_radial_singularity,
+    lower_singularity_surrogate,
+    select_surrogate_strategy,
+)
+from .spatial_cutoff_lowering import (
+    AllPairsCutoffMatch,
+    build_spatial_cell_list_csr,
+    detect_all_pairs_spatial_cutoff,
+    lower_all_pairs_o_n2_to_o_n,
+)
 from .spec import MlipModelSpec
 
 __all__ = [
+    "AllPairsCutoffMatch",
+    "AngularFactorizationResult",
     "ArrayApiTracer",
+    "AutoCompressionReport",
     "CertifiedHermiteTable",
     "CertifiedRationalApprox",
+    "CertifiedSingularitySurrogate",
     "CompiledResidentMlipMd",
     "ConservativeAmpPlan",
     "CsrNeighborList",
     "DualCutoffComponent",
     "DualCutoffSplitPlan",
+    "MixedPrecisionPlan",
     "MlipModelSpec",
+    "OpPrecisionAssignment",
     "RematerializedMultihopGradResult",
     "RematerializedMultihopProgram",
     "ResidentMlipMdBurstResult",
     "ResidentMlipMdTrajectoryResult",
     "SharedEdgeGeometry",
+    "SingularityAnalysis",
+    "SurrogateStrategyDecision",
     "TabulatedRadialResult",
     "TracedMlipProgram",
+    "TripletAngularMatch",
     "_prune_ad_zero_branches",
+    "accelerate_jax_md",
+    "accelerate_torch_md",
+    "analyze_radial_singularity",
     "apply_conservative_amp_policy",
+    "auto_compress_edge_mlip",
     "build_dual_stream_short_long_program",
     "build_edge_geometry_nodes",
     "build_flash_neighbor_attention_program",
@@ -69,13 +113,21 @@ __all__ = [
     "build_rematerialized_multihop_program",
     "build_resident_mlip_md_while_loop",
     "build_shared_edge_geometry_program",
+    "build_spatial_cell_list_csr",
     "compile_resident_mlip_md_graph",
+    "detect_all_pairs_spatial_cutoff",
+    "detect_o_nd2_triplet_angular",
+    "factorize_triplet_angular_to_o_e",
     "fit_certified_hermite_1d_table",
     "fit_certified_rational_1d",
     "fit_hermite_cubic_table",
     "fold_static_weight_subgraphs",
+    "lower_all_pairs_o_n2_to_o_n",
+    "lower_singularity_surrogate",
     "morton_reorder_atoms",
     "pack_csr_neighbors",
     "plan_dual_cutoff_programs",
+    "select_surrogate_strategy",
+    "synthesize_mixed_precision_plan",
     "tabulate_radial_mlp_program",
 ]
