@@ -271,3 +271,24 @@ def test_torch_compile_pruned_grad_fft_backward_and_fp16_fallback(tmp_path: Path
     t16 = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
     y16 = compiled_fp16(t16)
     torch.testing.assert_close(y16.float(), t16.float() * 2.0 + 1.0, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("execution", ["interpreter", "native_cpu"])
+def test_detach_blocks_only_the_detached_branch(execution: str, tmp_path: Path) -> None:
+    def fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return (x * x.detach()).sum(), (x * x.clone()).sum()
+
+    x = torch.tensor([2.0, 3.0], dtype=torch.float64, requires_grad=True)
+    compiled = torch.compile(
+        fn,
+        backend="generative_compiler",
+        fullgraph=True,
+        dynamic=False,
+        options={"execution": execution, "cache_dir": str(tmp_path)},
+    )
+    detached, cloned = compiled(x)
+    torch.testing.assert_close((detached, cloned), fn(x))
+    (g1,) = torch.autograd.grad(detached, x, retain_graph=True)
+    (g2,) = torch.autograd.grad(cloned, x)
+    torch.testing.assert_close(g1, x.detach())
+    torch.testing.assert_close(g2, 2 * x.detach())
