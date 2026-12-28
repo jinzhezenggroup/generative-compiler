@@ -29,15 +29,13 @@ from .contracts import (
     GemmPrecisionMode,
     WeightStorageDtype,
 )
-from .cpu_resident_dynamic_emit import (
-    DynamicAxisSpec,
-    pack_cpu_resident_dynamic_bundle,
-)
+from .cpu_resident_dynamic_emit import pack_cpu_resident_dynamic_bundle
 from .cuda_plan import TensorSchedule, plan_cuda
 from .cuda_resident_dynamic_emit import (
     CudaResidentDynamicBundle,
     pack_cuda_resident_dynamic_bundle,
 )
+from .dynamic_symbolic import DynamicAxisSpec
 from .webgpu_emit import pack_webgpu_dynamic_bundle
 
 if typing.TYPE_CHECKING:

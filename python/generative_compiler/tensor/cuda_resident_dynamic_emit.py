@@ -41,16 +41,7 @@ import os
 import typing
 from fractions import Fraction
 
-from .cpu_resident_dynamic_emit import (
-    DynamicAxisSpec,
-    SymDim,
-    _gemm_sym_dims,
-    _pack_static_arena,
-    _sym_product,
-    _uniform_constant_value,
-    pack_dynamic_weights_blob,
-    propagate_symbolic_shapes,
-)
+from .cpu_resident_dynamic_emit import _uniform_constant_value
 from .cpu_resident_emit import (
     _PREFIX_RE,
     _accumulation_dtype,
@@ -145,6 +136,15 @@ from .cuda_resident_dynamic_plan import (
 )
 from .cuda_resident_dynamic_plan import (
     _plan_node_local_regions as _plan_node_local_regions,
+)
+from .dynamic_symbolic import (
+    DynamicAxisSpec,
+    SymDim,
+    _gemm_sym_dims,
+    _pack_static_arena,
+    _sym_product,
+    pack_dynamic_weights_blob,
+    propagate_symbolic_shapes,
 )
 from .scaled_arithmetic import emit_scaled_bilinear
 
@@ -6125,578 +6125,40 @@ __global__ void __launch_bounds__(256) {kname}(
         "gqc_sb_f32_", dtype="float32", atomic_error=False
     ) + emit_scaled_bilinear("gqc_sb_f64_", dtype="float64", atomic_error=False)
 
-    cusolver_include = "#include <cusolverDn.h>\n" if uses_cusolver else ""
-    bf16_include = (
-        ("#include <cuda_bf16.h>\n" if use_bf16_gemm else "")
-        + ("#include <cuda_fp8.h>\n" if use_fp8_fused_mlp else "")
+    from ._cuda_dynamic.host_api_template import render_cuda_dynamic_source
+
+    cuda_source = render_cuda_dynamic_source(
+        prefix=prefix,
+        uses_cusolver=uses_cusolver,
+        uses_conv_gemm=uses_conv_gemm,
+        use_bf16_gemm=use_bf16_gemm,
+        use_fp8_fused_mlp=use_fp8_fused_mlp,
+        scaled_bilinear_defs=scaled_bilinear_defs,
+        static_arena_bytes=static_arena_bytes,
+        blob_cursor=blob_cursor,
+        fp16_weights_bytes=fp16_weights_bytes,
+        mlp_wt_bytes=mlp_wt_bytes,
+        csr_spline_bytes=csr_spline_bytes,
+        sym_order=sym_order,
+        dyn_slot_specs=dyn_slot_specs,
+        public_slots=public_slots,
+        n_copy_entries=n_copy_entries,
+        all_copy_inits=all_copy_inits,
+        dyn_spec_init=dyn_spec_init,
+        pub_slot_init=pub_slot_init,
+        kernel_defs=kernel_defs,
+        dag_ctx_fields=dag_ctx_fields,
+        mlp_create_setup=mlp_create_setup,
+        dag_create_code=dag_create_code,
+        dag_destroy_code=dag_destroy_code,
+        load_time_stmts=load_time_stmts,
+        fp16_conv_stmts=fp16_conv_stmts,
+        fp16_scratch_code=fp16_scratch_code,
+        mlp_scratch_code=mlp_scratch_code,
+        topo_eval_stmts=topo_eval_stmts,
+        final_eval_stmts=final_eval_stmts,
+        extra_cuda=extra_cuda,
     )
-    bf16_cast_kernel = (
-        f"""
-__global__ void __launch_bounds__(256) {prefix}cast_f32_to_bf16_vec(
-    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {{
-  const int64_t i4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t base = i4 * 4LL;
-  if (base + 3LL < n) {{
-    const float4 v = *reinterpret_cast<const float4*>(src + base);
-    __nv_bfloat162 h0 = __float22bfloat162_rn(make_float2(v.x, v.y));
-    __nv_bfloat162 h1 = __float22bfloat162_rn(make_float2(v.z, v.w));
-    uint2 u;
-    u.x = *reinterpret_cast<const uint32_t*>(&h0);
-    u.y = *reinterpret_cast<const uint32_t*>(&h1);
-    *reinterpret_cast<uint2*>(dst + base) = u;
-  }} else {{
-    for (int64_t j = base; j < n && j < base + 4LL; ++j) {{
-      dst[j] = __float2bfloat16(src[j]);
-    }}
-  }}
-}}
-"""
-        if use_bf16_gemm
-        else ""
-    )
-    cusolver_ctx_fields = (
-        "  cusolverDnHandle_t cusolver = nullptr;\n"
-        "  void* cusolver_work = nullptr;\n"
-        "  size_t cusolver_work_bytes = 0;\n"
-        "  int* d_cusolver_piv = nullptr;\n"
-        "  size_t cusolver_piv_bytes = 0;\n"
-        "  int* d_cusolver_info = nullptr;\n"
-        if uses_cusolver
-        else ""
-    )
-    cusolver_create_code = (
-        "  if (cusolverDnCreate(&ctx->cusolver) != CUSOLVER_STATUS_SUCCESS) {\n"
-        f"    {prefix}cuda_destroy(ctx);\n"
-        "    return nullptr;\n"
-        "  }\n"
-        "  if (cudaMalloc(&ctx->d_cusolver_info, sizeof(int)) != cudaSuccess) {\n"
-        f"    {prefix}cuda_destroy(ctx);\n"
-        "    return nullptr;\n"
-        "  }\n"
-        if uses_cusolver
-        else ""
-    )
-    cusolver_destroy_code = (
-        "  if (ctx->d_cusolver_info) cudaFree(ctx->d_cusolver_info);\n"
-        "  if (ctx->d_cusolver_piv) cudaFree(ctx->d_cusolver_piv);\n"
-        "  if (ctx->cusolver_work) cudaFree(ctx->cusolver_work);\n"
-        "  if (ctx->cusolver) cusolverDnDestroy(ctx->cusolver);\n"
-        if uses_cusolver
-        else ""
-    )
-    conv_gemm_ctx_fields = (
-        "  void* conv_im2col_buf = nullptr;\n"
-        "  size_t conv_im2col_bytes = 0;\n"
-        if uses_conv_gemm
-        else ""
-    )
-    conv_gemm_destroy_code = (
-        "  if (ctx->conv_im2col_buf) cudaFree(ctx->conv_im2col_buf);\n"
-        if uses_conv_gemm
-        else ""
-    )
-
-    cuda_source = f"""// Auto-generated by GenerativeQC TensorIR Dynamic CUDA AOT Emitter.
-// Zero LibTorch dependencies; compiles with nvcc -lcublas.
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-{bf16_include}#include <cublas_v2.h>
-{cusolver_include}#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <vector>
-#include <algorithm>
-#include <limits>
-#include <type_traits>
-
-namespace {{
-
-__device__ __forceinline__ float finite(float value, int* error, int node) {{
-  if (!isfinite(value)) {{
-    if (*error == 0) *error = -(node + 1);
-    return 0.0f;
-  }}
-  return value;
-}}
-__device__ __forceinline__ double finite(double value, int* error, int node) {{
-  if (!isfinite(value)) {{
-    if (*error == 0) *error = -(node + 1);
-    return 0.0;
-  }}
-  return value;
-}}
-{scaled_bilinear_defs}
-__device__ __forceinline__ float gqc_safe_div(float a, float b) {{
-  return (b == 0.0f) ? 0.0f : __fdividef(a, b);
-}}
-__device__ __forceinline__ double gqc_safe_div(double a, double b) {{
-  return (b == 0.0) ? 0.0 : (a / b);
-}}
-__device__ __forceinline__ float gqc_scaled_bilinear(
-    float a, float b, float c, float d, float e, float f) {{
-  int err = 0;
-  return gqc_sb_f32_scaled_bilinear(a, b, c, d, e, f, &err, 0);
-}}
-__device__ __forceinline__ double gqc_scaled_bilinear(
-    double a, double b, double c, double d, double e, double f) {{
-  int err = 0;
-  return gqc_sb_f64_scaled_bilinear(a, b, c, d, e, f, &err, 0);
-}}
-__device__ __forceinline__ float gqc_sb_half(float a, float b, float e, float f) {{
-  if (a == 0.0f || b == 0.0f || e == 0.0f || f == 0.0f) return 0.0f;
-  const float q = gqc_safe_div(a, e) * gqc_safe_div(b, f);
-  return isfinite(q) ? q : gqc_scaled_bilinear(a, b, 0.0f, 0.0f, e, f);
-}}
-__device__ __forceinline__ double gqc_sb_half(double a, double b, double e, double f) {{
-  if (a == 0.0 || b == 0.0 || e == 0.0 || f == 0.0) return 0.0;
-  const double q = gqc_safe_div(a, e) * gqc_safe_div(b, f);
-  return isfinite(q) ? q : gqc_scaled_bilinear(a, b, 0.0, 0.0, e, f);
-}}
-__device__ __forceinline__ float gqc_atomic_max(float* addr, float val) {{
-  int* addr_i = reinterpret_cast<int*>(addr);
-  int old_i = *addr_i;
-  int assumed_i;
-  do {{
-    assumed_i = old_i;
-    const float old_f = __int_as_float(assumed_i);
-    if (!(val > old_f)) break;
-    old_i = atomicCAS(addr_i, assumed_i, __float_as_int(val));
-  }} while (assumed_i != old_i);
-  return __int_as_float(old_i);
-}}
-__device__ __forceinline__ double gqc_atomic_max(double* addr, double val) {{
-  unsigned long long* addr_ull = reinterpret_cast<unsigned long long*>(addr);
-  unsigned long long old_ull = *addr_ull;
-  unsigned long long assumed_ull;
-  do {{
-    assumed_ull = old_ull;
-    const double old_d = __longlong_as_double(static_cast<long long>(assumed_ull));
-    if (!(val > old_d)) break;
-    old_ull = atomicCAS(
-        addr_ull,
-        assumed_ull,
-        static_cast<unsigned long long>(__double_as_longlong(val)));
-  }} while (assumed_ull != old_ull);
-  return __longlong_as_double(static_cast<long long>(old_ull));
-}}
-__device__ __forceinline__ int64_t gqc_atomic_max(int64_t* addr, int64_t val) {{
-  unsigned long long* addr_ull = reinterpret_cast<unsigned long long*>(addr);
-  unsigned long long old_ull = *addr_ull;
-  unsigned long long assumed_ull;
-  do {{
-    assumed_ull = old_ull;
-    const int64_t old_v = static_cast<int64_t>(assumed_ull);
-    if (!(val > old_v)) break;
-    old_ull = atomicCAS(addr_ull, assumed_ull, static_cast<unsigned long long>(val));
-  }} while (assumed_ull != old_ull);
-  return static_cast<int64_t>(old_ull);
-}}
-
-__global__ void __launch_bounds__(256) {prefix}cast_f32_to_f16_vec(
-    const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {{
-  const int64_t i4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t base = i4 * 4LL;
-  if (base + 3LL < n) {{
-    const float4 v = *reinterpret_cast<const float4*>(src + base);
-    __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
-    __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
-    uint2 u;
-    u.x = *reinterpret_cast<const uint32_t*>(&h0);
-    u.y = *reinterpret_cast<const uint32_t*>(&h1);
-    *reinterpret_cast<uint2*>(dst + base) = u;
-  }} else {{
-    for (int64_t j = base; j < n && j < base + 4LL; ++j) {{
-      dst[j] = __float2half_rn(src[j]);
-    }}
-  }}
-}}
-{bf16_cast_kernel}
-
-inline float gqc_f16_to_f32_host(uint16_t h) {{
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-  const uint32_t exp = (h >> 10) & 0x1Fu;
-  const uint32_t mant = h & 0x03FFu;
-  uint32_t bits = 0;
-  if (exp == 0) {{
-    if (mant != 0) {{
-      uint32_t m = mant;
-      int e = -14;
-      while ((m & 0x0400u) == 0) {{ m <<= 1; --e; }}
-      m &= 0x03FFu;
-      bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-    }} else {{
-      bits = sign;
-    }}
-  }} else if (exp == 31) {{
-    bits = sign | 0x7F800000u | (mant << 13);
-  }} else {{
-    bits = sign | ((exp + 112u) << 23) | (mant << 13);
-  }}
-  float out;
-  std::memcpy(&out, &bits, sizeof(out));
-  return out;
-}}
-
-struct {prefix}CopySpec {{
-  size_t arena_off;
-  size_t blob_off;
-  size_t blob_nbytes;
-  int is_fp16_src;
-}};
-
-struct {prefix}DynSpec {{
-  int sym_id;
-  size_t bytes_per_unit;
-  int first_step;
-  int last_step;
-}};
-
-struct {prefix}PubSlot {{
-  int is_dyn;
-  size_t off_or_id;
-  size_t static_nbytes;
-}};
-
-static constexpr size_t {prefix}kStaticArenaBytes = {static_arena_bytes}ULL;
-static constexpr size_t {prefix}kWeightsBlobBytes = {blob_cursor}ULL;
-static constexpr size_t {prefix}kFp16WeightsBytes = {fp16_weights_bytes}ULL;
-static constexpr size_t {prefix}kMlpWtArenaBytes = {mlp_wt_bytes}ULL;
-static constexpr size_t {prefix}kCsrSplineArenaBytes = {csr_spline_bytes}ULL;
-static constexpr int {prefix}kNumSyms = {len(sym_order)};
-static constexpr int {prefix}kNumDynSlots = {len(dyn_slot_specs)};
-static constexpr int {prefix}kNumPubSlots = {len(public_slots)};
-static constexpr int {prefix}kNumCopyEntries = {n_copy_entries};
-
-static const {prefix}CopySpec {prefix}kCopySpecs[{max(1, n_copy_entries)}] = {{
-  {all_copy_inits or "{0ULL, 0ULL, 0ULL, 0}"}
-}};
-
-static const {prefix}DynSpec {prefix}kDynSpecs[{max(1, len(dyn_slot_specs))}] = {{
-  {dyn_spec_init or "{0, 0ULL, 0, 0}"}
-}};
-
-static const {prefix}PubSlot {prefix}kPubSlots[{max(1, len(public_slots))}] = {{
-  {pub_slot_init or "{0, 0ULL, 0ULL}"}
-}};
-
-}} // namespace
-
-{chr(10).join(kernel_defs)}
-
-struct {prefix}CsrBinding {{
-  const int32_t* d_row_ptr = nullptr;
-  const int32_t* d_col_idx = nullptr;
-  const float4* d_x4 = nullptr;
-  const float* d_edge_vec = nullptr;
-  const int32_t* d_dst_type = nullptr;
-  const int32_t* d_src_type_e = nullptr;
-  int32_t n_nodes = 0;
-  int32_t n_edges = 0;
-  float* d_f_f32 = nullptr;
-  double* d_virial6 = nullptr;
-  int32_t compute_virial = 0;
-  double* d_atom_virial6 = nullptr;
-  int32_t compute_atom_virial = 0;
-  int32_t act_p = 0;
-  int32_t act_types[4] = {{0, 0, 0, 0}};
-  int32_t is_half_list = 0;
-  float rcut_sq = 3.402823466e+38f;
-}};
-
-struct {prefix}CudaContext {{
-  cublasHandle_t cublas = nullptr;
-  uint8_t* static_arena = nullptr;
-  uint8_t* fp16_weights_arena = nullptr;
-  uint8_t* mlp_wt_arena = nullptr;
-  uint8_t* csr_spline_arena = nullptr;
-  uint8_t* dynamic_arena = nullptr;
-  size_t dynamic_capacity = 0;
-  int64_t sym_extents[{max(1, len(sym_order))}] = {{}};
-  size_t dyn_offsets[{max(1, len(dyn_slot_specs))}] = {{}};
-  size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
-  size_t* d_dyn_offsets = nullptr;
-  int* d_linalg_err = nullptr;
-{cusolver_ctx_fields}{conv_gemm_ctx_fields}  bool prepared = false;
-  bool dyn_offsets_synced = false;
-  uint64_t dyn_offsets_ver = 0;
-  size_t fp16_scratch_offset = 0;
-  size_t mlp_scratch_offset = 0;
-  float mlp_b_out_host = 0.0f;
-  float csr_rcut_sq_skip = 1.0e30f;
-  {prefix}CsrBinding csr = {{}};
-{dag_ctx_fields}  bool weights_loaded = false;
-}};
-
-static void {prefix}cuda_destroy({prefix}CudaContext* ctx);
-
-static {prefix}CudaContext* {prefix}cuda_create() {{
-  auto* ctx = new {prefix}CudaContext();
-  if (cublasCreate(&ctx->cublas) != CUBLAS_STATUS_SUCCESS) {{
-    delete ctx;
-    return nullptr;
-  }}
-  if ({prefix}kStaticArenaBytes > 0) {{
-    if (cudaMalloc(&ctx->static_arena, {prefix}kStaticArenaBytes) != cudaSuccess) {{
-      cublasDestroy(ctx->cublas);
-      delete ctx;
-      return nullptr;
-    }}
-  }}
-  if ({prefix}kFp16WeightsBytes > 0) {{
-    if (cudaMalloc(&ctx->fp16_weights_arena, {prefix}kFp16WeightsBytes) != cudaSuccess) {{
-      if (ctx->static_arena) cudaFree(ctx->static_arena);
-      cublasDestroy(ctx->cublas);
-      delete ctx;
-      return nullptr;
-    }}
-  }}
-  if ({prefix}kMlpWtArenaBytes > 0) {{
-    if (cudaMalloc(&ctx->mlp_wt_arena, {prefix}kMlpWtArenaBytes) != cudaSuccess) {{
-      if (ctx->fp16_weights_arena) cudaFree(ctx->fp16_weights_arena);
-      if (ctx->static_arena) cudaFree(ctx->static_arena);
-      cublasDestroy(ctx->cublas);
-      delete ctx;
-      return nullptr;
-    }}
-  }}
-  if ({prefix}kCsrSplineArenaBytes > 0) {{
-    if (cudaMalloc(&ctx->csr_spline_arena, {prefix}kCsrSplineArenaBytes) != cudaSuccess) {{
-      if (ctx->mlp_wt_arena) cudaFree(ctx->mlp_wt_arena);
-      if (ctx->fp16_weights_arena) cudaFree(ctx->fp16_weights_arena);
-      if (ctx->static_arena) cudaFree(ctx->static_arena);
-      cublasDestroy(ctx->cublas);
-      delete ctx;
-      return nullptr;
-    }}
-  }}
-{mlp_create_setup}
-  if (cudaMalloc(&ctx->d_dyn_offsets, static_cast<size_t>({max(1, len(dyn_slot_specs))}) * sizeof(size_t)) != cudaSuccess) {{
-    {prefix}cuda_destroy(ctx);
-    return nullptr;
-  }}
-  if (cudaMalloc(&ctx->d_linalg_err, sizeof(int)) != cudaSuccess ||
-      cudaMemset(ctx->d_linalg_err, 0, sizeof(int)) != cudaSuccess) {{
-    {prefix}cuda_destroy(ctx);
-    return nullptr;
-  }}
-{cusolver_create_code}{dag_create_code}  return ctx;
-}}
-
-static void {prefix}cuda_destroy({prefix}CudaContext* ctx) {{
-  if (!ctx) return;
-{dag_destroy_code}{conv_gemm_destroy_code}{cusolver_destroy_code}  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
-  if (ctx->d_dyn_offsets) cudaFree(ctx->d_dyn_offsets);
-  if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
-  if (ctx->csr_spline_arena) cudaFree(ctx->csr_spline_arena);
-  if (ctx->mlp_wt_arena) cudaFree(ctx->mlp_wt_arena);
-  if (ctx->fp16_weights_arena) cudaFree(ctx->fp16_weights_arena);
-  if (ctx->static_arena) cudaFree(ctx->static_arena);
-  if (ctx->cublas) cublasDestroy(ctx->cublas);
-  delete ctx;
-}}
-
-static size_t {prefix}cuda_weights_bytes() {{
-  return {prefix}kWeightsBlobBytes;
-}}
-
-static int {prefix}cuda_load_weights({prefix}CudaContext* ctx, const void* blob, size_t nbytes) {{
-  if (!ctx || (nbytes > 0 && !blob) || nbytes != {prefix}kWeightsBlobBytes) return -1;
-  std::vector<uint8_t> host_static({prefix}kStaticArenaBytes, 0);
-  const uint8_t* src = reinterpret_cast<const uint8_t*>(blob);
-  for (int i = 0; i < {prefix}kNumCopyEntries; ++i) {{
-    const auto& c = {prefix}kCopySpecs[i];
-    if (c.blob_nbytes == 0ULL) continue;
-    if (!c.is_fp16_src) {{
-      std::memcpy(host_static.data() + c.arena_off, src + c.blob_off, c.blob_nbytes);
-    }} else {{
-      const size_t n = c.blob_nbytes / 2ULL;
-      const uint16_t* hptr = reinterpret_cast<const uint16_t*>(src + c.blob_off);
-      float* fptr = reinterpret_cast<float*>(host_static.data() + c.arena_off);
-      for (size_t k = 0; k < n; ++k) fptr[k] = gqc_f16_to_f32_host(hptr[k]);
-    }}
-  }}
-  if ({prefix}kStaticArenaBytes > 0) {{
-    if (cudaMemcpy(ctx->static_arena, host_static.data(), {prefix}kStaticArenaBytes, cudaMemcpyHostToDevice) != cudaSuccess) {{
-      return -2;
-    }}
-  }}
-{chr(10).join(load_time_stmts)}
-{chr(10).join(fp16_conv_stmts)}
-  if (cudaDeviceSynchronize() != cudaSuccess) return -3;
-  ctx->weights_loaded = true;
-  return 0;
-}}
-
-static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_extents, int n_syms) {{
-  if (!ctx || !sym_extents || n_syms != {prefix}kNumSyms) return -1;
-  int64_t next_extents[{max(1, len(sym_order))}] = {{}};
-  for (int k = 0; k < {prefix}kNumSyms; ++k) {{
-    if (sym_extents[k] < 0) return -2;
-    next_extents[k] = sym_extents[k];
-  }}
-  // Deterministic 256-byte aligned first-fit lifetime packing with overflow checks.
-  struct Interval {{ int last; size_t off; size_t sz; }};
-  struct Block {{ size_t off; size_t sz; }};
-  std::vector<Interval> live;
-  std::vector<Block> free_b;
-  size_t peak = 0;
-  size_t next_offs[{max(1, len(dyn_slot_specs))}] = {{}};
-  size_t next_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
-  for (int i = 0; i < {prefix}kNumDynSlots; ++i) {{
-    const auto& sp = {prefix}kDynSpecs[i];
-    const int cur_step = sp.first_step;
-    size_t write_idx = 0;
-    for (size_t k = 0; k < live.size(); ++k) {{
-      if (live[k].last < cur_step) {{
-        free_b.push_back({{live[k].off, live[k].sz}});
-      }} else {{
-        live[write_idx++] = live[k];
-      }}
-    }}
-    live.resize(write_idx);
-    if (free_b.size() > 1) {{
-      std::sort(free_b.begin(), free_b.end(), [](const Block& a, const Block& b) {{ return a.off < b.off; }});
-      size_t m = 0;
-      for (size_t k = 1; k < free_b.size(); ++k) {{
-        if (free_b[m].off + free_b[m].sz == free_b[k].off) free_b[m].sz += free_b[k].sz;
-        else free_b[++m] = free_b[k];
-      }}
-      free_b.resize(m + 1);
-    }}
-    const size_t sym_n = static_cast<size_t>(next_extents[sp.sym_id]);
-    if (sp.bytes_per_unit > 0 && sym_n > (std::numeric_limits<size_t>::max() - 255ULL) / sp.bytes_per_unit) {{
-      return -5;
-    }}
-    const size_t raw_sz = sym_n * sp.bytes_per_unit;
-    const size_t aligned = (raw_sz + 255ULL) & ~255ULL;
-    size_t chosen = 0;
-    bool found = false;
-    for (size_t k = 0; k < free_b.size(); ++k) {{
-      if (free_b[k].sz >= aligned) {{
-        chosen = free_b[k].off;
-        if (free_b[k].sz == aligned) free_b.erase(free_b.begin() + k);
-        else {{ free_b[k].off += aligned; free_b[k].sz -= aligned; }}
-        found = true;
-        break;
-      }}
-    }}
-    if (!found) {{
-      if (aligned > std::numeric_limits<size_t>::max() - peak) return -5;
-      chosen = peak;
-      peak += aligned;
-    }}
-    next_offs[i] = chosen;
-    next_nbytes[i] = raw_sz;
-    live.push_back({{sp.last_step, chosen, aligned}});
-  }}
-  size_t prev_offs[{max(1, len(dyn_slot_specs))}];
-  std::memcpy(prev_offs, ctx->dyn_offsets, sizeof(prev_offs));
-  std::memcpy(ctx->sym_extents, next_extents, sizeof(next_extents));
-  std::memcpy(ctx->dyn_offsets, next_offs, sizeof(next_offs));
-  std::memcpy(ctx->dyn_nbytes, next_nbytes, sizeof(next_nbytes));
-{fp16_scratch_code}
-{mlp_scratch_code}
-  if (peak > ctx->dynamic_capacity) {{
-    if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
-    ctx->dynamic_arena = nullptr;
-    ctx->dynamic_capacity = 0;
-    ctx->prepared = false;
-    ctx->dyn_offsets_synced = false;
-    const size_t extra = (peak >> 3) + 4096ULL;
-    if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
-    const size_t alloc_bytes = peak + extra;
-    if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) return -3;
-    ctx->dynamic_capacity = alloc_bytes;
-  }}
-  if (!ctx->dyn_offsets_synced || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0) {{
-    if (cudaMemcpy(ctx->d_dyn_offsets, ctx->dyn_offsets, sizeof(prev_offs), cudaMemcpyHostToDevice) != cudaSuccess) {{
-      ctx->prepared = false;
-      ctx->dyn_offsets_synced = false;
-      return -4;
-    }}
-    ctx->dyn_offsets_synced = true;
-    ctx->dyn_offsets_ver++;
-  }}
-  ctx->prepared = true;
-  return 0;
-}}
-
-static void* {prefix}cuda_slot_ptr({prefix}CudaContext* ctx, int slot_id) {{
-  if (!ctx || slot_id < 0 || slot_id >= {prefix}kNumPubSlots) return nullptr;
-  const auto& ps = {prefix}kPubSlots[slot_id];
-  if (ps.is_dyn) {{
-    if (!ctx->prepared || ctx->dyn_nbytes[ps.off_or_id] == 0) return nullptr;
-    return ctx->dynamic_arena + ctx->dyn_offsets[ps.off_or_id];
-  }}
-  return ctx->static_arena + ps.off_or_id;
-}}
-
-static size_t {prefix}cuda_slot_bytes({prefix}CudaContext* ctx, int slot_id) {{
-  if (!ctx || slot_id < 0 || slot_id >= {prefix}kNumPubSlots) return 0;
-  const auto& ps = {prefix}kPubSlots[slot_id];
-  if (ps.is_dyn) return ctx->prepared ? ctx->dyn_nbytes[ps.off_or_id] : 0;
-  return ps.static_nbytes;
-}}
-
-static int {prefix}cuda_last_error({prefix}CudaContext* ctx) {{
-  if (!ctx || !ctx->d_linalg_err) return 0;
-  int h_err = 0;
-  if (cudaMemcpy(&h_err, ctx->d_linalg_err, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return -98;
-  return h_err;
-}}
-
-static void {prefix}cuda_set_csr_binding({prefix}CudaContext* ctx, const {prefix}CsrBinding& binding) {{
-  if (ctx) ctx->csr = binding;
-}}
-
-static int {prefix}cuda_topo_eval({prefix}CudaContext* ctx, cudaStream_t stream) {{
-  if (!ctx || !ctx->weights_loaded) return -1;
-{chr(10).join(topo_eval_stmts)}
-  return 0;
-}}
-
-static void {prefix}cuda_pin_l2_cache({prefix}CudaContext* ctx, cudaStream_t stream) {{
-#if CUDART_VERSION >= 11000
-  if constexpr ({prefix}kCsrSplineArenaBytes > 0ULL) {{
-    if (!ctx || !ctx->csr_spline_arena) return;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return;
-    int max_win = 0;
-    if (cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess) return;
-    const size_t win_bytes = {prefix}kCsrSplineArenaBytes;
-    if (max_win <= 0 || win_bytes > static_cast<size_t>(max_win)) return;
-    cudaStreamAttrValue attr = {{}};
-    attr.accessPolicyWindow.base_ptr = ctx->csr_spline_arena;
-    attr.accessPolicyWindow.num_bytes = win_bytes;
-    attr.accessPolicyWindow.hitRatio = 1.0f;
-    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
-    cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
-  }} else {{
-    (void)ctx;
-    (void)stream;
-  }}
-#else
-  (void)ctx;
-  (void)stream;
-#endif
-}}
-
-static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool run_topo = true, bool reset_err = true) {{
-  if (!ctx || !ctx->weights_loaded) return -1;
-  if ({prefix}kNumDynSlots > 0 && !ctx->prepared) return -2;
-  if (reset_err && ctx->d_linalg_err) cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream);
-  if (run_topo) {{
-    {prefix}cuda_topo_eval(ctx, stream);
-  }}
-  cublasSetStream(ctx->cublas, stream);
-{chr(10).join(final_eval_stmts)}
-  return 0;
-}}
-
-{extra_cuda}
-"""
 
     manifest = {
         "format": "gqc-tensor-cuda-dynamic-v1",

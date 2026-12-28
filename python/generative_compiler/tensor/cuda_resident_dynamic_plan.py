@@ -14,17 +14,17 @@ from fractions import Fraction
 
 from generative_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
 
-from .cpu_resident_dynamic_emit import (
-    SymDim,
-    _gemm_sym_dims,
-    _sym_product,
-    _sym_strides,
-)
 from .cpu_resident_emit import (
     _ctype,
 )
 from .cuda_dtype import scalar_type
 from .cuda_gemm import gemm_contract
+from .dynamic_symbolic import (
+    SymDim,
+    _gemm_sym_dims,
+    _sym_product,
+    _sym_strides,
+)
 from .rational_power import emit_rational_power_statements
 
 

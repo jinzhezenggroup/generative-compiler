@@ -39,17 +39,17 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from .cpu_resident_dynamic_emit import (
+from .cpu_resident_dynamic_emit import _uniform_constant_value
+from .cpu_resident_emit import _accumulation_dtype
+from .cuda_plan import _index_table_values
+from .dynamic_symbolic import (
     DynamicAxisSpec,
     SymDim,
     _gemm_sym_dims,
     _sym_product,
     _sym_strides,
-    _uniform_constant_value,
     propagate_symbolic_shapes,
 )
-from .cpu_resident_emit import _accumulation_dtype
-from .cuda_plan import _index_table_values
 from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
 from .rational_power import emit_rational_power_statements
 

@@ -10,10 +10,6 @@ from __future__ import annotations
 
 import typing
 
-from .cpu_resident_dynamic_emit import (
-    SymDim,
-    _sym_product,
-)
 from .cpu_resident_emit import (
     _accumulation_dtype,
     _ctype,
@@ -27,6 +23,10 @@ from .cuda_resident_dynamic_plan import (
     _cuda_sym_flat,
     _emit_cuda_rational_power,
     _local_eff_shape,
+)
+from .dynamic_symbolic import (
+    SymDim,
+    _sym_product,
 )
 from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
 

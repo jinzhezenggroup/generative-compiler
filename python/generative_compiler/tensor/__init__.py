@@ -1,9 +1,12 @@
-"""Development TensorIR: typed equations, CPU execution, replay, and AD.
+"""TensorIR: typed tensor equations, composable AD, optimizer passes, and multi-backend AOT codegen.
 
-Integral operators remain in generative_compiler.integral.  This package supplies primitive
-JVP/VJP rules, demand-driven derivative programs, packed-layout adjoints, and
-plans for the existing CUDA lowering path; it supplies no CCSD method or
-complete solver.
+Layered architecture:
+- **Core IR & Types**: ``types.py``, ``ir.py``, ``program.py``, ``contracts.py``
+- **Automatic Differentiation**: ``ad_program.py``, ``autodiff.py``, ``special_ad.py``, ``implicit_ad.py``
+- **Optimization & Scheduling**: ``optimize.py``, ``fusion.py``, ``cuda_plan.py``, ``affine_passes.py``
+- **Shared Dynamic Substrate**: ``dynamic_symbolic.py``, ``dynamic_compile.py``, ``native_jit.py``
+- **Multi-Backend Emitters**: CPU/WASM (``cpu_resident_dynamic_emit.py``), CUDA
+  (``cuda_resident_dynamic_emit.py``, ``_cuda_dynamic/``), and WebGPU (``webgpu_emit.py``)
 """
 
 from importlib import import_module
