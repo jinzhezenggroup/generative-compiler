@@ -4,6 +4,13 @@ API Reference
 This section documents the public Python API of ``generative-compiler``,
 extracted directly from source docstrings via ``sphinx.ext.autodoc``.
 
+Top-Level Acceleration API (``generative_compiler``)
+----------------------------------------------------
+
+.. autofunction:: generative_compiler.accelerate
+.. autoclass:: generative_compiler.mlip.framework_accel.AcceleratedPotential
+   :members:
+
 Optimization Rules Registry (``generative_compiler.rules``)
 -----------------------------------------------------------
 
@@ -96,6 +103,7 @@ PyTorch Core ATen FX Frontend (``generative_compiler.torch_fx``)
 .. autofunction:: generative_compiler.torch_fx.backend.lower_fx_to_tensor_ir
 .. autofunction:: generative_compiler.torch_fx.backend.torch_compile_backend
 .. autofunction:: generative_compiler.torch_fx.backend.make_torch_compile_backend
+.. autofunction:: generative_compiler.torch_fx.backend.get_last_torch_compile_execution
 .. autofunction:: generative_compiler.torch_fx.backend.enable_differentiable_inputs
 .. autofunction:: generative_compiler.torch_fx.backend.build_energy_force_program
 .. autofunction:: generative_compiler.torch_fx.backend.build_ef_training_program
