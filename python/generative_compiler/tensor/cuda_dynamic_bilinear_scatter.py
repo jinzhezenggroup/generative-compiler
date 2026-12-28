@@ -561,6 +561,37 @@ def match_bilinear_spline_scatter_regions(
                 continue
             seen_bwd.add(cur)
             cst = plan.steps[cur]
+            if (
+                n_c == 1
+                and db_step is None
+                and cst.node.op == "reshape"
+                and len(cst.inputs) == 1
+                and sym_shapes[cur] == (SymDim("E", 1), SymDim(None, n_m))
+            ):
+                # When C == 1, the VJP of reshape(B_e, (E, M, 1)) is a direct
+                # reshape((E, M, 1) -> (E, M)) of dAcc_e * R_m [* H_src] (no reduce axis).
+                f_list, f_int = _flatten_mul_factors(plan, cst.inputs[0])
+                got_dacc = got_r = got_h = False
+                ok_db = True
+                for ff in f_list:
+                    rff, _ = _unwrap_virtual_unary(plan, ff, ("reshape", "broadcast"))
+                    if rff == bwd_select_step and not got_dacc:
+                        got_dacc = True
+                    elif _is_same_spline_factor(ff) and not got_r:
+                        got_r = True
+                    elif _is_same_h(ff) and not got_h:
+                        got_h = True
+                    else:
+                        ok_db = False
+                        break
+                if ok_db and got_dacc and got_r and (h_select_step is None or got_h):
+                    # Use the non-virtual multiply step (cst.inputs[0]) as db_step so
+                    # downstream consumers reading through virtual reshape `cur` see a
+                    # materialized dynamic slot without aliasing into absorbed steps.
+                    db_cand = cst.inputs[0]
+                    bwd_internal |= (f_int - {db_cand})
+                    db_step = db_cand
+                    continue
             if (cst.node.op == "multiply" and len(cst.inputs) == 2) or (
                 cst.virtual and cst.node.op == "reshape" and len(cst.inputs) == 1
             ):
