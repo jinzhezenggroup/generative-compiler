@@ -13,7 +13,7 @@ import typing
 if typing.TYPE_CHECKING:
     from . import array_api, common, jax_jaxpr, mlip, rules, tensor, torch_fx
 
-__version__ = "0.1.7"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
