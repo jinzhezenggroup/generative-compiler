@@ -585,13 +585,15 @@ def match_bilinear_spline_scatter_regions(
                         ok_db = False
                         break
                 if ok_db and got_dacc and got_r and (h_select_step is None or got_h):
-                    # Use the non-virtual multiply step (cst.inputs[0]) as db_step so
-                    # downstream consumers reading through virtual reshape `cur` see a
-                    # materialized dynamic slot without aliasing into absorbed steps.
-                    db_cand = cst.inputs[0]
-                    bwd_internal |= (f_int - {db_cand})
-                    db_step = db_cand
-                    continue
+                    # Unwrap any virtual reshapes to the non-virtual multiply step so
+                    # downstream consumers never walk past a virtual db_step into absorbed nodes.
+                    db_cand, db_virt = _unwrap_virtual_unary(
+                        plan, cst.inputs[0], ("reshape",)
+                    )
+                    if not plan.steps[db_cand].virtual:
+                        bwd_internal |= f_int - {db_cand} - db_virt
+                        db_step = db_cand
+                        continue
             if (cst.node.op == "multiply" and len(cst.inputs) == 2) or (
                 cst.virtual and cst.node.op == "reshape" and len(cst.inputs) == 1
             ):
