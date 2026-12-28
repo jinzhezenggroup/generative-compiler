@@ -2655,6 +2655,75 @@ def make_torch_compile_backend(
                 cache_dir=cache_dir,
             )
 
+        # When a single tensor carries >= 2 distinct symbolic dimensions (e.g. Conv2d
+        # input `(B, C, H, W)` with symbolic B, H, W), linear dynamic resident lowering
+        # cannot represent non-linear `B * H * W` products in a single bundle. Dispatch
+        # soundly by caching a compiled native callable per concrete runtime shape signature.
+        has_multi_sym_tensor = any(len(ax_map) > 1 for ax_map in tensor_sym_dims)
+        if has_multi_sym_tensor:
+            total_args_ms = len(example_inputs)
+            specialized_cache: dict[
+                tuple[typing.Any, ...], typing.Callable[..., typing.Any]
+            ] = {}
+
+            def _multi_sym_dispatch(*rt_args: typing.Any) -> typing.Any:
+                shape_key = tuple(
+                    (tuple(int(d) for d in a.shape), str(a.dtype), a.device.type)
+                    if isinstance(a, torch.Tensor)
+                    else ("scalar", int(a))
+                    for a in rt_args
+                )
+                fn_spec = specialized_cache.get(shape_key)
+                if fn_spec is None:
+                    rt_scalars = {
+                        pos: int(rt_args[pos]) for pos in sym_arg_positions
+                    }
+                    rt_tensors = tuple(
+                        torch.zeros(
+                            tuple(int(d) for d in rt_args[pos].shape),
+                            dtype=rt_args[pos].dtype,
+                            device="cpu",
+                        )
+                        for pos in tensor_positions
+                    )
+
+                    def _rt_wrapped(*t_args: typing.Any) -> typing.Any:
+                        full: list[typing.Any] = [None] * total_args_ms
+                        for pos, val in rt_scalars.items():
+                            full[pos] = val
+                        for pos, tv in zip(tensor_positions, t_args, strict=True):
+                            full[pos] = tv
+                        return gm(*full)
+
+                    p_spec, tr_spec = lower_fx_to_tensor_ir(
+                        _rt_wrapped,
+                        rt_tensors,
+                        input_names=input_names,
+                        default_float_dtype=default_float_dtype,
+                    )
+                    ret_tup = "out_0" in p_spec.outputs
+                    o_names = (
+                        tuple(f"out_{i}" for i in range(len(p_spec.outputs)))
+                        if ret_tup
+                        else tuple(p_spec.outputs.keys())
+                    )
+                    fn_spec = _build_native_torch_callable(
+                        p_spec,
+                        dict(tr_spec.weights),
+                        input_names,
+                        o_names,
+                        returns_tuple=ret_tup,
+                        execution=execution,
+                        enable_autograd=enable_autograd,
+                        target=target,
+                        cache_dir=cache_dir,
+                    )
+                    specialized_cache[shape_key] = fn_spec
+                t_vals = tuple(rt_args[pos] for pos in tensor_positions)
+                return fn_spec(*t_vals)
+
+            return _multi_sym_dispatch
+
         # Assign a distinct prime concrete trace extent to each symbolic dimension.
         primes = _pick_distinct_primes(len(symbol_order), static_dims)
         sym_to_prime = dict(zip(symbol_order, primes, strict=True))

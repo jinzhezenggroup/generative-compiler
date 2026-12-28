@@ -622,7 +622,19 @@ def lower_all_pairs_o_n2_to_o_n(
             elif op == "logical_not":
                 out = _ir.logical_not(*ins)
             elif op == "cast":
-                out = _ir.cast(ins[0], nd.spec.dtype)
+                src_x = ins[0]
+                if src_x.spec.dtype == nd.spec.dtype:
+                    out = src_x
+                elif (
+                    nd.spec.dtype == "float32"
+                    and src_x.op == "cast"
+                    and src_x.spec.dtype == "float64"
+                    and src_x.inputs[0].spec.dtype == "float32"
+                ):
+                    # IEEE-754 float32 -> float64 -> float32 is bit-exact identity.
+                    out = src_x.inputs[0]
+                else:
+                    out = _ir.cast(src_x, nd.spec.dtype)
             elif op == "power":
                 exp_n, exp_d = a["exponent"]
                 out = _ir.power(ins[0], Fraction(exp_n, exp_d))
@@ -640,9 +652,14 @@ def lower_all_pairs_o_n2_to_o_n(
 
     e_ij_edge = node_map[match.pair_energy_node]
     if e_ij_edge.spec.dtype != dt:
-        from generative_compiler.tensor import cast as _cast
+        if e_ij_edge.op == "cast" and e_ij_edge.inputs[0].spec.dtype == dt:
+            # Collapse redundant round-trip float32 -> float64 -> float32 casts
+            # (e.g. jax_md high_precision_sum) so Pass 3 FP32 edge demat stays eligible.
+            e_ij_edge = e_ij_edge.inputs[0]
+        else:
+            from generative_compiler.tensor import cast as _cast
 
-        e_ij_edge = _cast(e_ij_edge, dt)
+            e_ij_edge = _cast(e_ij_edge, dt)
     if abs(match.energy_scale - 1.0) > 1e-12:
         sc_c = constant(
             (Fraction(float(match.energy_scale)),),

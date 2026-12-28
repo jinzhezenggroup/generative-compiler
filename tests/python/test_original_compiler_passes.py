@@ -785,13 +785,26 @@ def test_pass6_real_jax_md_pair_potentials_zero_code_change() -> None:
         ),
     ]
     for name, e_fn, exp_rcut in cases:
-        fast_fn, match, _ = accelerate_jax_md(
+        fast_fn, match, manifest = accelerate_jax_md(
             e_fn, example_pos=jnp.asarray(pos[:12]), box=box_l, backend="cpu"
         )
         assert match.is_periodic is True, name
         assert abs(match.rcut - exp_rcut) < 1e-4, name
-        e_ref, g_ref = jax.value_and_grad(e_fn)(jnp.asarray(pos))
-        e_fast, g_fast = jax.value_and_grad(fast_fn)(jnp.asarray(pos))
-        assert abs(float(e_fast) - float(e_ref)) / len(pos) < 1e-5, name
-        assert float(np.sqrt(np.mean((np.asarray(g_fast) - np.asarray(g_ref)) ** 2))) < 1e-4, name
+        assert manifest.get("edge_demat_fused") is True, (name, manifest)
+        assert manifest.get("native_cell_list") is True, (name, manifest)
+        assert manifest.get("verlet_skin_cache") is True, (name, manifest)
+        assert manifest.get("is_inversion_symmetric") is True, (name, manifest)
+        if hasattr(jax, "ffi"):
+            assert manifest.get("jax_ffi_enabled") is True, (name, manifest)
+
+        fast_vg = jax.jit(jax.value_and_grad(fast_fn))
+        ref_vg = jax.jit(jax.value_and_grad(e_fn))
+        # Verify initial call, small MD displacement (Verlet skin hit), and large jump (rebuild).
+        pos_small_step = (pos + rng.uniform(-0.02, 0.02, pos.shape)).astype(np.float32)
+        pos_large_jump = (pos + rng.uniform(-1.2, 1.2, pos.shape)).astype(np.float32)
+        for tag, p_arr in (("init", pos), ("skin_hit", pos_small_step), ("rebuild", pos_large_jump)):
+            e_ref, g_ref = ref_vg(jnp.asarray(p_arr))
+            e_fast, g_fast = fast_vg(jnp.asarray(p_arr))
+            assert abs(float(e_fast) - float(e_ref)) / len(p_arr) < 1e-5, (name, tag)
+            assert float(np.sqrt(np.mean((np.asarray(g_fast) - np.asarray(g_ref)) ** 2))) < 1e-4, (name, tag)
 

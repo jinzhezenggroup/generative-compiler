@@ -2162,6 +2162,15 @@ def _canonicalize_view(node: Node) -> Node:
                     return tr_node
     if node.op == "cast" and node.attrs["dtype"] == value.spec.dtype:
         return value
+    if (
+        node.op == "cast"
+        and value.op == "cast"
+        and node.attrs["dtype"] == "float32"
+        and value.spec.dtype == "float64"
+        and value.inputs[0].spec.dtype == "float32"
+        and _same_value_type(node, value.inputs[0])
+    ):
+        return value.inputs[0]
     if node.op == "reshape":
         source = value.inputs[0] if value.op == "reshape" else value
         if node.spec.indices == source.spec.indices:
