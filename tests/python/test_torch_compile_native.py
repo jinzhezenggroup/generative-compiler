@@ -292,3 +292,151 @@ def test_detach_blocks_only_the_detached_branch(execution: str, tmp_path: Path) 
     (g2,) = torch.autograd.grad(cloned, x)
     torch.testing.assert_close(g1, x.detach())
     torch.testing.assert_close(g2, 2 * x.detach())
+
+
+@pytest.mark.parametrize("dynamic", [None, True])
+def test_torch_compile_symint_dynamic_shapes_and_grad(
+    dynamic: bool | None, tmp_path: Path
+) -> None:
+    """Issue #31: torch.compile handles SymInt dynamic batch sizes, gradients, and MLIP (N, E)."""
+    compile_calls = [0]
+    from generative_compiler.torch_fx.backend import make_torch_compile_backend
+
+    inner_backend = make_torch_compile_backend(
+        execution="native_cpu",
+        cache_dir=str(tmp_path),
+    )
+
+    def counting_backend(gm, example_inputs):
+        compile_calls[0] += 1
+        return inner_backend(gm, example_inputs)
+
+    def f(x: torch.Tensor) -> torch.Tensor:
+        return x.sin().sum()
+
+    compiled = torch.compile(f, backend=counting_backend, fullgraph=True, dynamic=dynamic)
+    for n in (4, 7, 5, 7, 11):
+        x_ref = torch.arange(1, n + 1, dtype=torch.float32, requires_grad=True)
+        x_cmp = x_ref.detach().clone().requires_grad_(True)
+        y_ref = f(x_ref)
+        y_cmp = compiled(x_cmp)
+        torch.testing.assert_close(y_cmp, y_ref, atol=1e-5, rtol=1e-5)
+        y_ref.backward()
+        y_cmp.backward()
+        torch.testing.assert_close(x_cmp.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # dynamic=True compiles strictly once across all 5 varying shapes!
+    if dynamic is True:
+        assert compile_calls[0] == 1
+    else:
+        assert compile_calls[0] <= 2
+
+    # Varying (N, E) edge-scatter graph with independent node & edge symbolic extents.
+    def edge_mlip(edge_vec: torch.Tensor, dst_idx: torch.Tensor, atom_bias: torch.Tensor) -> torch.Tensor:
+        r2 = (edge_vec * edge_vec).sum(dim=-1)
+        e_ij = torch.exp(-0.25 * r2)
+        atom_e = atom_bias.index_add(0, dst_idx, e_ij)
+        return atom_e.sum()
+
+    c_mlip = torch.compile(
+        edge_mlip,
+        backend="generative_compiler",
+        fullgraph=True,
+        options={"execution": "native_cpu", "cache_dir": str(tmp_path)},
+    )
+    rng = np.random.default_rng(11)
+    for n_at, n_ed in ((5, 13), (9, 24), (6, 17)):
+        ev = torch.tensor(rng.normal(size=(n_ed, 3)), dtype=torch.float32, requires_grad=True)
+        di = torch.tensor(rng.integers(0, n_at, size=(n_ed,)), dtype=torch.int64)
+        ab = torch.tensor(rng.normal(size=(n_at,)), dtype=torch.float32, requires_grad=True)
+        ev_c = ev.detach().clone().requires_grad_(True)
+        ab_c = ab.detach().clone().requires_grad_(True)
+        torch._dynamo.mark_dynamic(ev_c, 0)
+        torch._dynamo.mark_dynamic(di, 0)
+        torch._dynamo.mark_dynamic(ab_c, 0)
+        er = edge_mlip(ev, di, ab)
+        ec = c_mlip(ev_c, di, ab_c)
+        torch.testing.assert_close(ec, er, atol=1e-5, rtol=1e-5)
+        er.backward()
+        ec.backward()
+        torch.testing.assert_close(ev_c.grad, ev.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(ab_c.grad, ab.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("execution", ["native_cpu", "interpreter"])
+def test_torch_compile_double_backward_gradgradcheck_and_force_loss(
+    execution: str, tmp_path: Path
+) -> None:
+    """Issue #32: create_graph=True preserves the derivative graph for double backward,
+    passing gradcheck/gradgradcheck and edge-model force-loss parameter gradients."""
+
+    def cubic(x: torch.Tensor) -> torch.Tensor:
+        return (x * x * x).sum()
+
+    compiled = torch.compile(
+        cubic,
+        fullgraph=True,
+        dynamic=False,
+        backend="generative_compiler",
+        options={
+            "default_float_dtype": "float64",
+            "execution": execution,
+            "cache_dir": str(tmp_path),
+        },
+    )
+    x = torch.tensor([2.0, 3.0], dtype=torch.float64, requires_grad=True)
+    (g,) = torch.autograd.grad(compiled(x), x, create_graph=True)
+    assert g.requires_grad is True
+    torch.testing.assert_close(g, torch.tensor([12.0, 27.0], dtype=torch.float64))
+    (hv,) = torch.autograd.grad(g.sum(), x)
+    torch.testing.assert_close(hv, torch.tensor([12.0, 18.0], dtype=torch.float64))
+
+    # Full float64 gradcheck & gradgradcheck on smooth multi-output function with nontrivial seeds.
+    def smooth_multi(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        z = torch.sin(a * b) + 0.5 * a * a
+        return z.sum(), (z * b).sum(dim=-1)
+
+    c_multi = torch.compile(
+        smooth_multi,
+        fullgraph=True,
+        dynamic=False,
+        backend="generative_compiler",
+        options={
+            "default_float_dtype": "float64",
+            "execution": execution,
+            "cache_dir": str(tmp_path),
+        },
+    )
+    a0 = torch.tensor([[0.4, -0.7], [1.1, 0.3]], dtype=torch.float64, requires_grad=True)
+    b0 = torch.tensor([[0.6, 0.9], [-0.5, 0.8]], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(c_multi, (a0, b0), eps=1e-6, atol=1e-5)
+    assert torch.autograd.gradgradcheck(c_multi, (a0, b0), eps=1e-6, atol=1e-5)
+
+    # Edge-model force-loss parameter gradient parity vs eager PyTorch!
+    def edge_energy(edge_vec: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        r2 = (edge_vec * edge_vec).sum(dim=-1, keepdim=True)
+        h = torch.tanh(r2 * w[None, :])
+        return (h * h).sum()
+
+    c_edge = torch.compile(
+        edge_energy,
+        fullgraph=True,
+        dynamic=False,
+        backend="generative_compiler",
+        options={
+            "default_float_dtype": "float64",
+            "execution": execution,
+            "cache_dir": str(tmp_path),
+        },
+    )
+    ev = torch.randn(8, 3, dtype=torch.float64, requires_grad=True)
+    w_ref = torch.randn(4, dtype=torch.float64, requires_grad=True)
+    w_cmp = w_ref.detach().clone().requires_grad_(True)
+    ev_c = ev.detach().clone().requires_grad_(True)
+
+    (f_ref,) = torch.autograd.grad(edge_energy(ev, w_ref), ev, create_graph=True)
+    (gw_ref,) = torch.autograd.grad((f_ref * f_ref).sum(), w_ref)
+
+    (f_cmp,) = torch.autograd.grad(c_edge(ev_c, w_cmp), ev_c, create_graph=True)
+    (gw_cmp,) = torch.autograd.grad((f_cmp * f_cmp).sum(), w_cmp)
+    torch.testing.assert_close(gw_cmp, gw_ref, atol=1e-9, rtol=1e-9)
