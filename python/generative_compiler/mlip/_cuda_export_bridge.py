@@ -127,7 +127,7 @@ def _build_mlip_cuda_bridge(
 
     return f"""
 // === GenerativeQC Model-Agnostic MLIP CUDA C ABI Bridge ===
-#include <generativeqc/c_api/mlip_cuda.h>
+#include <generative_compiler/c_api/mlip_cuda.h>
 #include <cub/cub.cuh>
 #include <dlfcn.h>
 #include <cstdio>

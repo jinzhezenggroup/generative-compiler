@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Reproducible scientific compiler benchmarks (Issue #37).
+"""Reproducible multi-domain scientific compiler benchmarks & regression guard.
 
 Runs standalone CPU benchmarks with zero external model downloads, emitting
 machine-readable JSON + a human-readable summary covering:
 
-1. Quantum-chemistry 4-index / Fock-like tensor contraction (NumPy & optional
-   eager PyTorch vs native compiled TensorIR).
+1. Quantum-chemistry DF 3-center Coulomb contraction (NumPy vs native compiled
+   TensorIR, with trace/optimize/compile/cache-reload breakdown).
 2. Dynamic ``(N, E)`` interatomic potential energy + conservative force graph
-   (eager reference vs native compiled TensorIR, plus optimizer ablation).
-3. Effective execution-path verification (``selected_backend``,
-   ``fallback_reason``, ``effective_precision``) through ``torch.compile``.
+   (native compiled TensorIR, optimizer pass ablation, and ``torch.compile``
+   effective execution-path verification).
+3. PyTorch ``torch.compile(backend="generative_compiler")`` end-to-end MLP
+   forward + backward vs eager PyTorch (when PyTorch is installed).
+4. JAX ``jaxpr`` lowering + native compiled execution vs eager JAX (when JAX
+   is installed).
+
+Supports ``--compare-baseline <path>`` to fail fast on accuracy drift or
+throughput regressions beyond ``--max-regression-ratio``.
 """
 
 from __future__ import annotations
@@ -66,8 +72,14 @@ def bench_qc_contraction(n_ao: int, n_aux: int, n_iters: int, cache_dir: Path) -
     t0 = time.perf_counter()
     p_sp = IndexSpace("aux", "auxiliary", n_aux)
     m_sp = IndexSpace("ao", "ao", n_ao)
-    b_in = input_tensor("B", TensorSpec((Index("P", p_sp), Index("p", m_sp), Index("q", m_sp)), dtype="float64", role="input"))
-    d_in = input_tensor("D", TensorSpec((Index("r", m_sp), Index("s", m_sp)), dtype="float64", role="input"))
+    b_in = input_tensor(
+        "B",
+        TensorSpec((Index("P", p_sp), Index("p", m_sp), Index("q", m_sp)), dtype="float64", role="input"),
+    )
+    d_in = input_tensor(
+        "D",
+        TensorSpec((Index("r", m_sp), Index("s", m_sp)), dtype="float64", role="input"),
+    )
     gamma = einsum("Prs,rs->P", b_in, d_in)
     j_mat = einsum("Ppq,P->pq", b_in, gamma)
     prog_raw = Program({"J": j_mat})
@@ -99,6 +111,7 @@ def bench_qc_contraction(n_ao: int, n_aux: int, n_iters: int, cache_dir: Path) -
     runner_cached.close()
     return {
         "name": f"qc_df_coulomb_ao{n_ao}_aux{n_aux}",
+        "domain": "quantum_chemistry",
         "dtype": "float64",
         "trace_ms": trace_ms,
         "optimize_ms": opt_ms,
@@ -127,16 +140,22 @@ def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
         u = 0.35 * (ex * ex - 2.0 * ex)
         uc = tr.clip(r / rcut, 0.0, 1.0)
         env = (1.0 - uc) * (1.0 - uc)
-        atom_e = tr.scatter_add(tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, 0.5 * u * env, axis=0)
+        atom_e = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, 0.5 * u * env, axis=0
+        )
         return tr.sum(atom_e), atom_e
 
     t0 = time.perf_counter()
     traced, _ = trace_edge_mlip(morse_graph, rcut=rcut, species=("Ar",), edge_dtype="float32")
     trace_diff_ms = (time.perf_counter() - t0) * 1e3
 
+    n_nodes_raw = len(traced.program.live_nodes)
+    opt_prog = optimize(traced.program)
+    n_nodes_opt = len(opt_prog.live_nodes)
+
     t1 = time.perf_counter()
     runner_opt = compile_and_load(
-        traced.program,
+        opt_prog,
         backend="cpu",
         dynamic_axes=traced.dynamic_axes,
         symbol_order=traced.symbol_order,
@@ -155,7 +174,7 @@ def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
     got = runner_opt.run(feeds, sym_extents={"N": n_atoms})
     runner_opt.close()
 
-    # Exact NumPy reference for energy + edge_grad
+    # Exact NumPy reference for energy
     r2_np = np.sum(evec.astype(np.float64) ** 2, axis=-1)
     r_np = np.sqrt(r2_np + 1e-12)
     ex_np = np.exp(-1.4 * (r_np - 2.5))
@@ -165,7 +184,7 @@ def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
     e_ref = float(np.sum(0.5 * u_np * env_np))
     e_got = float(np.asarray(got["energy"]).reshape(-1)[0])
 
-    # Optional PyTorch eager + torch.compile effective execution-path verification
+    # Optional PyTorch torch.compile effective execution-path verification
     torch_info: dict[str, object] = {"available": False}
     try:
         import torch
@@ -194,43 +213,230 @@ def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
 
     return {
         "name": f"dynamic_mlip_N{n_atoms}_E{n_edges}",
+        "domain": "mlip",
         "dtype": "float32",
         "trace_and_diff_ms": trace_diff_ms,
         "compile_ms": compile_ms,
+        "optimizer_ablation": {
+            "live_nodes_before": n_nodes_raw,
+            "live_nodes_after": n_nodes_opt,
+        },
         "native_cpu": t_nat,
         "energy_abs_err_per_atom": abs(e_got - e_ref) / max(n_atoms, 1),
         "torch_compile_check": torch_info,
     }
 
 
+def bench_torch_compile_mlp(batch: int, width: int, n_iters: int, cache_dir: Path) -> dict[str, object]:
+    """Benchmark PyTorch torch.compile(backend='generative_compiler') forward+backward vs eager."""
+    try:
+        import torch
+        from generative_compiler.torch_fx import get_last_torch_compile_execution
+    except Exception as exc:
+        return {
+            "name": f"torch_compile_mlp_B{batch}_W{width}",
+            "domain": "pytorch_fx",
+            "available": False,
+            "reason": str(exc),
+        }
+
+    torch.manual_seed(11)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(width, width),
+        torch.nn.SiLU(),
+        torch.nn.Linear(width, width),
+        torch.nn.SiLU(),
+        torch.nn.Linear(width, 1),
+    ).to(dtype=torch.float32)
+    x_base = torch.randn(batch, width, dtype=torch.float32)
+
+    def _eager_step() -> tuple[float, np.ndarray]:
+        x = x_base.detach().clone().requires_grad_(True)
+        y = model(x).sum()
+        g = torch.autograd.grad(y, x)[0]
+        return float(y.detach()), g.detach().numpy()
+
+    compiled = torch.compile(
+        model,
+        backend="generative_compiler",
+        fullgraph=True,
+        dynamic=False,
+        options={"execution": "native_cpu", "cache_dir": str(cache_dir)},
+    )
+
+    def _compiled_step() -> tuple[float, np.ndarray]:
+        x = x_base.detach().clone().requires_grad_(True)
+        y = compiled(x).sum()
+        g = torch.autograd.grad(y, x)[0]
+        return float(y.detach()), g.detach().numpy()
+
+    e_ref, g_ref = _eager_step()
+    e_got, g_got = _compiled_step()
+    exec_path = get_last_torch_compile_execution()
+
+    t_comp = _time_iters(_compiled_step, 2, n_iters)
+    t_eager = _time_iters(_eager_step, 2, n_iters)
+    return {
+        "name": f"torch_compile_mlp_B{batch}_W{width}",
+        "domain": "pytorch_fx",
+        "available": True,
+        "dtype": "float32",
+        "native_cpu": t_comp,
+        "eager_ref": t_eager,
+        "speedup_vs_eager": float(t_eager["median_ms"] / max(t_comp["median_ms"], 1e-9)),
+        "max_abs_err": float(max(abs(e_got - e_ref), float(np.max(np.abs(g_got - g_ref))))),
+        "execution_path": exec_path,
+    }
+
+
+def bench_jax_jaxpr_lowering(batch: int, width: int, n_iters: int, cache_dir: Path) -> dict[str, object]:
+    """Benchmark JAX Jaxpr -> TensorIR -> native CPU AOT compilation vs eager JAX."""
+    try:
+        import jax
+        import jax.numpy as jnp
+        from generative_compiler.jax_jaxpr.lower import lower_jaxpr_to_tensor_ir
+    except Exception as exc:
+        return {
+            "name": f"jax_jaxpr_mlp_B{batch}_W{width}",
+            "domain": "jax_jaxpr",
+            "available": False,
+            "reason": str(exc),
+        }
+
+    rng = np.random.default_rng(19)
+    x_np = rng.normal(0.0, 0.5, (batch, width)).astype(np.float32)
+    w1_np = rng.normal(0.0, 0.2, (width, width)).astype(np.float32)
+    w2_np = rng.normal(0.0, 0.2, (width, width)).astype(np.float32)
+    w1_j, w2_j = jnp.asarray(w1_np), jnp.asarray(w2_np)
+
+    def jax_fn(x):
+        h = x @ w1_j
+        h = h / (1.0 + jnp.exp(-h))
+        return jnp.sum((h @ w2_j) ** 2)
+
+    t0 = time.perf_counter()
+    tr, out = lower_jaxpr_to_tensor_ir(jax_fn, (jnp.asarray(x_np),))
+    prog = optimize(Program({"out": out.node}))
+    lower_ms = (time.perf_counter() - t0) * 1e3
+
+    t1 = time.perf_counter()
+    runner = compile_and_load(prog, backend="cpu", weight_feeds=tr.weights, cache_dir=cache_dir)
+    compile_ms = (time.perf_counter() - t1) * 1e3
+
+    in_name = next(
+        nd.attrs["name"]
+        for nd in prog.live_nodes
+        if nd.op == "input" and nd.attrs["name"] not in tr.weights
+    )
+    ref_val = float(jax_fn(jnp.asarray(x_np)))
+    got_val = float(np.asarray(runner.run({in_name: x_np})["out"]).reshape(-1)[0])
+    max_err = abs(got_val - ref_val)
+
+    x_j = jnp.asarray(x_np)
+    jit_fn = jax.jit(jax_fn)
+    t_nat = _time_iters(lambda: runner.run({in_name: x_np}), 2, n_iters)
+    t_jax = _time_iters(lambda: float(jit_fn(x_j)), 2, n_iters)
+    runner.close()
+    return {
+        "name": f"jax_jaxpr_mlp_B{batch}_W{width}",
+        "domain": "jax_jaxpr",
+        "available": True,
+        "dtype": "float32",
+        "lower_and_opt_ms": lower_ms,
+        "compile_ms": compile_ms,
+        "native_cpu": t_nat,
+        "jax_jit_ref": t_jax,
+        "max_abs_err": float(max_err),
+    }
+
+
+def _check_against_baseline(
+    report: dict[str, object], baseline_path: Path, max_ratio: float
+) -> list[str]:
+    """Compare benchmark report against a saved baseline JSON and report regressions."""
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    base_map = {b["name"]: b for b in baseline.get("benchmarks", [])}
+    failures: list[str] = []
+    for cur in report.get("benchmarks", []):  # type: ignore[union-attr]
+        name = cur["name"]
+        if cur.get("available") is False:
+            continue
+        if "max_abs_err" in cur and float(cur["max_abs_err"]) > 1e-3:
+            failures.append(f"{name}: max_abs_err={cur['max_abs_err']} exceeds 1e-3")
+        if "energy_abs_err_per_atom" in cur and float(cur["energy_abs_err_per_atom"]) > 1e-4:
+            failures.append(
+                f"{name}: energy_abs_err_per_atom={cur['energy_abs_err_per_atom']} exceeds 1e-4"
+            )
+        prev = base_map.get(name)
+        if prev and "native_cpu" in cur and "native_cpu" in prev:
+            cur_ms = float(cur["native_cpu"]["median_ms"])
+            prev_ms = max(float(prev["native_cpu"]["median_ms"]), 1e-6)
+            ratio = cur_ms / prev_ms
+            if ratio > max_ratio:
+                failures.append(
+                    f"{name}: native_cpu median regressed {ratio:.2f}x "
+                    f"({prev_ms:.3f} ms -> {cur_ms:.3f} ms, limit {max_ratio:.2f}x)"
+                )
+    return failures
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Reproducible generative-compiler benchmarks")
+    parser = argparse.ArgumentParser(description="Reproducible multi-domain compiler benchmarks")
     parser.add_argument("--quick", action="store_true", help="Run small fast sizes for CI/smoke checks")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
+    parser.add_argument(
+        "--compare-baseline",
+        type=Path,
+        default=None,
+        help="Optional baseline JSON path for automated accuracy/latency regression checks",
+    )
+    parser.add_argument(
+        "--max-regression-ratio",
+        type=float,
+        default=2.0,
+        help="Maximum allowed median latency slowdown ratio vs baseline (default: 2.0)",
+    )
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="gc_bench_") as td:
         cdir = Path(td)
         if args.quick:
-            qc_res = bench_qc_contraction(n_ao=16, n_aux=48, n_iters=5, cache_dir=cdir)
-            mlip_res = bench_dynamic_mlip(n_atoms=128, avg_deg=12, n_iters=5, cache_dir=cdir)
+            benchmarks = [
+                bench_qc_contraction(n_ao=16, n_aux=48, n_iters=5, cache_dir=cdir),
+                bench_dynamic_mlip(n_atoms=128, avg_deg=12, n_iters=5, cache_dir=cdir),
+                bench_torch_compile_mlp(batch=32, width=32, n_iters=5, cache_dir=cdir),
+                bench_jax_jaxpr_lowering(batch=32, width=32, n_iters=5, cache_dir=cdir),
+            ]
         else:
-            qc_res = bench_qc_contraction(n_ao=48, n_aux=160, n_iters=20, cache_dir=cdir)
-            mlip_res = bench_dynamic_mlip(n_atoms=2048, avg_deg=24, n_iters=20, cache_dir=cdir)
+            benchmarks = [
+                bench_qc_contraction(n_ao=48, n_aux=160, n_iters=20, cache_dir=cdir),
+                bench_dynamic_mlip(n_atoms=2048, avg_deg=24, n_iters=20, cache_dir=cdir),
+                bench_torch_compile_mlp(batch=256, width=128, n_iters=20, cache_dir=cdir),
+                bench_jax_jaxpr_lowering(batch=256, width=128, n_iters=20, cache_dir=cdir),
+            ]
 
-    report = {
+    report: dict[str, object] = {
         "environment": {
             "python": sys.version.split()[0],
             "platform": platform.platform(),
             "numpy": np.__version__,
             "peak_rss_kb": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
         },
-        "benchmarks": [qc_res, mlip_res],
+        "benchmarks": benchmarks,
     }
     text = json.dumps(report, indent=2)
     if args.json_out is not None:
         args.json_out.write_text(text + "\n", encoding="utf-8")
     print(text)
+
+    if args.compare_baseline is not None:
+        failures = _check_against_baseline(
+            report, args.compare_baseline, args.max_regression_ratio
+        )
+        if failures:
+            for msg in failures:
+                print(f"REGRESSION: {msg}", file=sys.stderr)
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
