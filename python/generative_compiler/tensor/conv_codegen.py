@@ -174,10 +174,14 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
     const std::int64_t w_ck = Ci * K0 * w_k12;
     const std::int64_t y_o12 = O1 * O2;
     const std::int64_t y_co = Co * O0 * y_o12;
+    std::atomic<int> local_err{0};
+    #ifdef _OPENMP
+    #pragma omp parallel for collapse(2) schedule(static) if (N * Co >= 4)
+    #endif
     for (std::int64_t n = 0; n < N; ++n) {
-        const T* xn = x + n * x_cd;
-        T* yn = y + n * y_co;
         for (std::int64_t co = 0; co < Co; ++co) {
+            const T* xn = x + n * x_cd;
+            T* yn = y + n * y_co;
             const T* wco = w + co * w_ck;
             T* yco = yn + co * O0 * y_o12;
             for (std::int64_t o0 = 0; o0 < O0; ++o0) {
@@ -205,8 +209,8 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
                         }
                         const T out_v = static_cast<T>(acc);
                         if (!std::isfinite(out_v)) {
-                            if (err && *err == 0) *err = step_id + 1;
-                            return;
+                            int expected = 0;
+                            local_err.compare_exchange_strong(expected, step_id + 1, std::memory_order_relaxed);
                         }
                         yco[o0 * y_o12 + o1 * O2 + o2] = out_v;
                     }
@@ -214,6 +218,8 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
             }
         }
     }
+    const int e_code = local_err.load(std::memory_order_relaxed);
+    if (e_code != 0 && err && *err == 0) *err = e_code;
 }
 
 template <typename T>
@@ -381,5 +387,195 @@ __global__ void gc_cuda_conv_nd_transpose_kernel(const T* __restrict__ y, const 
     }
   }
   x[idx] = static_cast<T>(acc);
+}
+"""
+
+
+CUDA_CONV_IM2COL_HELPERS = r"""
+template <typename T>
+__global__ void gc_cuda_im2col_3d_kernel(const T* __restrict__ x_n,
+                                         T* __restrict__ col,
+                                         int Ci,
+                                         int D0, int D1, int D2,
+                                         int K0, int K1, int K2,
+                                         int O0, int O1, int O2,
+                                         int S0, int S1, int S2,
+                                         int P0, int P1, int P2,
+                                         int L0, int L1, int L2) {
+  const int64_t K_col = static_cast<int64_t>(Ci) * K0 * K1 * K2;
+  const int64_t O_vol = static_cast<int64_t>(O0) * O1 * O2;
+  const int64_t total = K_col * O_vol;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int64_t row = idx / O_vol;  // row in [0, Ci*K0*K1*K2)
+  int64_t o_rem = idx % O_vol;
+  const int o2 = static_cast<int>(o_rem % O2); o_rem /= O2;
+  const int o1 = static_cast<int>(o_rem % O1); o_rem /= O1;
+  const int o0 = static_cast<int>(o_rem);
+  int64_t r_rem = row;
+  const int k2 = static_cast<int>(r_rem % K2); r_rem /= K2;
+  const int k1 = static_cast<int>(r_rem % K1); r_rem /= K1;
+  const int k0 = static_cast<int>(r_rem % K0); r_rem /= K0;
+  const int ci = static_cast<int>(r_rem);
+  const int i0 = o0 * S0 - P0 + k0 * L0;
+  const int i1 = o1 * S1 - P1 + k1 * L1;
+  const int i2 = o2 * S2 - P2 + k2 * L2;
+  if (i0 >= 0 && i0 < D0 && i1 >= 0 && i1 < D1 && i2 >= 0 && i2 < D2) {
+    col[idx] = x_n[((static_cast<int64_t>(ci) * D0 + i0) * D1 + i1) * D2 + i2];
+  } else {
+    col[idx] = static_cast<T>(0);
+  }
+}
+
+template <typename T>
+__global__ void gc_cuda_col2im_3d_kernel(const T* __restrict__ col,
+                                         T* __restrict__ x_n,
+                                         int Ci,
+                                         int D0, int D1, int D2,
+                                         int K0, int K1, int K2,
+                                         int O0, int O1, int O2,
+                                         int S0, int S1, int S2,
+                                         int P0, int P1, int P2,
+                                         int L0, int L1, int L2) {
+  const int64_t total = static_cast<int64_t>(Ci) * D0 * D1 * D2;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  int64_t rem = idx;
+  const int i2 = static_cast<int>(rem % D2); rem /= D2;
+  const int i1 = static_cast<int>(rem % D1); rem /= D1;
+  const int i0 = static_cast<int>(rem % D0); rem /= D0;
+  const int ci = static_cast<int>(rem);
+  const int64_t O_vol = static_cast<int64_t>(O0) * O1 * O2;
+  const int64_t O12 = static_cast<int64_t>(O1) * O2;
+  double acc = 0.0;
+  for (int k0 = 0; k0 < K0; ++k0) {
+    const int t0 = i0 + P0 - k0 * L0;
+    if (t0 < 0 || (t0 % S0) != 0) continue;
+    const int o0 = t0 / S0;
+    if (o0 >= O0) continue;
+    for (int k1 = 0; k1 < K1; ++k1) {
+      const int t1 = i1 + P1 - k1 * L1;
+      if (t1 < 0 || (t1 % S1) != 0) continue;
+      const int o1 = t1 / S1;
+      if (o1 >= O1) continue;
+      for (int k2 = 0; k2 < K2; ++k2) {
+        const int t2 = i2 + P2 - k2 * L2;
+        if (t2 < 0 || (t2 % S2) != 0) continue;
+        const int o2 = t2 / S2;
+        if (o2 >= O2) continue;
+        const int64_t row = ((static_cast<int64_t>(ci) * K0 + k0) * K1 + k1) * K2 + k2;
+        const int64_t o_idx = static_cast<int64_t>(o0) * O12 + static_cast<int64_t>(o1) * O2 + o2;
+        acc += static_cast<double>(col[row * O_vol + o_idx]);
+      }
+    }
+  }
+  x_n[idx] = static_cast<T>(acc);
+}
+
+template <typename T>
+inline int gc_cuda_conv_nd_gemm(cublasHandle_t handle,
+                                void** col_ptr, size_t* col_cap,
+                                const T* x, const T* w, T* y,
+                                int64_t N, int Ci, int Co,
+                                int D0, int D1, int D2,
+                                int K0, int K1, int K2,
+                                int O0, int O1, int O2,
+                                int S0, int S1, int S2,
+                                int P0, int P1, int P2,
+                                int L0, int L1, int L2,
+                                bool use_tf32,
+                                cudaStream_t stream) {
+  const int64_t K_col = static_cast<int64_t>(Ci) * K0 * K1 * K2;
+  const int64_t O_vol = static_cast<int64_t>(O0) * O1 * O2;
+  if (N <= 0 || K_col <= 0 || O_vol <= 0 || Co <= 0) return 0;
+  const size_t need = static_cast<size_t>(K_col * O_vol) * sizeof(T);
+  if (need > *col_cap || *col_ptr == nullptr) {
+    if (*col_ptr) { cudaFree(*col_ptr); *col_ptr = nullptr; *col_cap = 0; }
+    if (cudaMalloc(col_ptr, need) != cudaSuccess) return -91;
+    *col_cap = need;
+  }
+  if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) return -92;
+  T* col = static_cast<T*>(*col_ptr);
+  const int64_t x_stride = static_cast<int64_t>(Ci) * D0 * D1 * D2;
+  const int64_t y_stride = static_cast<int64_t>(Co) * O_vol;
+  const int blks = static_cast<int>((K_col * O_vol + 255LL) / 256LL);
+  const T alpha = static_cast<T>(1), beta = static_cast<T>(0);
+  for (int64_t n = 0; n < N; ++n) {
+    gc_cuda_im2col_3d_kernel<T><<<blks, 256, 0, stream>>>(
+        x + n * x_stride, col, Ci, D0, D1, D2, K0, K1, K2, O0, O1, O2, S0, S1, S2, P0, P1, P2, L0, L1, L2);
+    // Row-major: Y_n (Co x O_vol) = W (Co x K_col) * Col (K_col x O_vol)
+    // Col-major: Y_n^T (O_vol x Co) = Col^T (O_vol x K_col) * W^T (K_col x Co)
+    cublasStatus_t st;
+    if constexpr (std::is_same_v<T, double>) {
+      st = cublasDgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                       static_cast<int>(O_vol), Co, static_cast<int>(K_col),
+                       &alpha, col, static_cast<int>(O_vol), w, static_cast<int>(K_col),
+                       &beta, y + n * y_stride, static_cast<int>(O_vol));
+    } else {
+      const cublasComputeType_t ctype = use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+      st = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        static_cast<int>(O_vol), Co, static_cast<int>(K_col),
+                        &alpha, col, CUDA_R_32F, static_cast<int>(O_vol),
+                        w, CUDA_R_32F, static_cast<int>(K_col),
+                        &beta, y + n * y_stride, CUDA_R_32F, static_cast<int>(O_vol),
+                        ctype, CUBLAS_GEMM_DEFAULT);
+    }
+    if (st != CUBLAS_STATUS_SUCCESS) return -93;
+  }
+  return 0;
+}
+
+template <typename T>
+inline int gc_cuda_conv_nd_transpose_gemm(cublasHandle_t handle,
+                                          void** col_ptr, size_t* col_cap,
+                                          const T* y, const T* w, T* x,
+                                          int64_t N, int Ci, int Co,
+                                          int D0, int D1, int D2,
+                                          int K0, int K1, int K2,
+                                          int O0, int O1, int O2,
+                                          int S0, int S1, int S2,
+                                          int P0, int P1, int P2,
+                                          int L0, int L1, int L2,
+                                          bool use_tf32,
+                                          cudaStream_t stream) {
+  const int64_t K_col = static_cast<int64_t>(Ci) * K0 * K1 * K2;
+  const int64_t O_vol = static_cast<int64_t>(O0) * O1 * O2;
+  const int64_t x_stride = static_cast<int64_t>(Ci) * D0 * D1 * D2;
+  const int64_t y_stride = static_cast<int64_t>(Co) * O_vol;
+  if (N <= 0 || K_col <= 0 || O_vol <= 0 || Co <= 0) return 0;
+  const size_t need = static_cast<size_t>(K_col * O_vol) * sizeof(T);
+  if (need > *col_cap || *col_ptr == nullptr) {
+    if (*col_ptr) { cudaFree(*col_ptr); *col_ptr = nullptr; *col_cap = 0; }
+    if (cudaMalloc(col_ptr, need) != cudaSuccess) return -91;
+    *col_cap = need;
+  }
+  if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) return -92;
+  T* col = static_cast<T*>(*col_ptr);
+  const int blks = static_cast<int>((x_stride + 255LL) / 256LL);
+  const T alpha = static_cast<T>(1), beta = static_cast<T>(0);
+  for (int64_t n = 0; n < N; ++n) {
+    // Row-major: Col (K_col x O_vol) = W^T (K_col x Co) * Y_n (Co x O_vol)
+    // Col-major: Col^T (O_vol x K_col) = Y_n^T (O_vol x Co) * W (Co x K_col) = Y_n^T * (W^T)^T
+    cublasStatus_t st;
+    if constexpr (std::is_same_v<T, double>) {
+      st = cublasDgemm(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                       static_cast<int>(O_vol), static_cast<int>(K_col), Co,
+                       &alpha, y + n * y_stride, static_cast<int>(O_vol),
+                       w, static_cast<int>(K_col),
+                       &beta, col, static_cast<int>(O_vol));
+    } else {
+      const cublasComputeType_t ctype = use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+      st = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                        static_cast<int>(O_vol), static_cast<int>(K_col), Co,
+                        &alpha, y + n * y_stride, CUDA_R_32F, static_cast<int>(O_vol),
+                        w, CUDA_R_32F, static_cast<int>(K_col),
+                        &beta, col, CUDA_R_32F, static_cast<int>(O_vol),
+                        ctype, CUBLAS_GEMM_DEFAULT);
+    }
+    if (st != CUBLAS_STATUS_SUCCESS) return -93;
+    gc_cuda_col2im_3d_kernel<T><<<blks, 256, 0, stream>>>(
+        col, x + n * x_stride, Ci, D0, D1, D2, K0, K1, K2, O0, O1, O2, S0, S1, S2, P0, P1, P2, L0, L1, L2);
+  }
+  return 0;
 }
 """

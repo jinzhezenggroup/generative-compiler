@@ -667,6 +667,7 @@ def emit_cuda_resident_dynamic_source(
             uniform_constants,
             output_step_set,
             csr_absorbed,
+            max_layers=6 if gemm_precision in ("fp16", "fp16_fast") else 4,
         )
         if cand_mlp is not None and (
             gemm_precision == "fp32"
@@ -2355,6 +2356,8 @@ def emit_cuda_resident_dynamic_source(
 
     # 7. Emit kernels & dispatch sequence!
     kernel_defs: list[str] = []
+    uses_cusolver = False
+    uses_conv_gemm = False
     load_time_stmts: list[str] = []
     topo_eval_stmts: list[str] = []
     eval_stmts: list[str] = []
@@ -4659,7 +4662,7 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             continue
 
-        # Standalone batched dense linear algebra CUDA kernels.
+        # Standalone batched dense linear algebra CUDA kernels (small-N inline, large-N cuSOLVER/cuBLAS).
         if node.op in (
             "cholesky",
             "triangular_solve",
@@ -4667,10 +4670,6 @@ __global__ void __launch_bounds__(256) {kname}(
             "eigh_values",
             "eigh_vectors",
         ):
-            if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
-                from .linalg_codegen import CUDA_LINALG_HELPERS
-
-                kernel_defs.append(CUDA_LINALG_HELPERS)
             a_step = step.inputs[0]
             a_sym = sym_shapes[a_step]
             n_mat = int(a_sym[-1].factor)
@@ -4681,13 +4680,20 @@ __global__ void __launch_bounds__(256) {kname}(
                 nrhs_check = 1 if is_vec_c else int(b_sym_c[-1].factor)
             if n_mat == 0 or nrhs_check == 0:
                 continue
-            if node.op in ("solve", "eigh_values", "eigh_vectors") and (
-                n_mat > 32 or n_mat * (n_mat + nrhs_check) > 1024
-            ):
-                raise ValueError(
-                    f"CUDA standalone {node.op} requires n <= 32 and n*(n+nrhs) <= 1024 "
-                    f"(got n={n_mat}, nrhs={nrhs_check}) to prevent per-thread stack overflow"
-                )
+            use_large_linalg = n_mat > 32 or (
+                node.op == "solve" and n_mat * (n_mat + nrhs_check) > 1024
+            )
+            if use_large_linalg:
+                uses_cusolver = True
+                if not any("gc_cuda_cusolver_batched_cholesky" in kd for kd in kernel_defs):
+                    from .linalg_codegen import CUDA_CUSOLVER_HELPERS
+
+                    kernel_defs.append(CUDA_CUSOLVER_HELPERS)
+            else:
+                if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
+                    from .linalg_codegen import CUDA_LINALG_HELPERS
+
+                    kernel_defs.append(CUDA_LINALG_HELPERS)
             batch_dim = _sym_product(a_sym[:-2])
             batch_expr = (
                 f"{batch_dim.factor}LL"
@@ -4715,6 +4721,64 @@ __global__ void __launch_bounds__(256) {kname}(
                 if i in dyn_slot_id
                 else (("static", static_offsets[i]),)
             )
+            if use_large_linalg:
+                if node.op == "cholesky":
+                    call_stmt = (
+                        f"int rc_l = gc_cuda_cusolver_batched_cholesky<{ty}>("
+                        f"ctx->cusolver, &ctx->cusolver_work, &ctx->cusolver_work_bytes, &ctx->d_cusolver_info, "
+                        f"{a_ptr}, {out_ptr}, batch_n, {n_mat}, ctx->d_linalg_err, stream);\n"
+                        f"      if (rc_l != 0) return rc_l;"
+                    )
+                elif node.op in ("eigh_values", "eigh_vectors"):
+                    want_v = "true" if node.op == "eigh_vectors" else "false"
+                    call_stmt = (
+                        f"int rc_l = gc_cuda_cusolver_batched_eigh<{ty}>("
+                        f"ctx->cusolver, &ctx->cusolver_work, &ctx->cusolver_work_bytes, &ctx->d_cusolver_info, "
+                        f"{a_ptr}, {out_ptr}, batch_n, {n_mat}, {want_v}, ctx->d_linalg_err, stream);\n"
+                        f"      if (rc_l != 0) return rc_l;"
+                    )
+                else:
+                    b_step = step.inputs[1]
+                    b_sym = sym_shapes[b_step]
+                    is_vec = len(b_sym) == len(a_sym) - 1
+                    nrhs = 1 if is_vec else int(b_sym[-1].factor)
+                    b_ptr = (
+                        f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                        if b_step in dyn_slot_id
+                        else f"reinterpret_cast<const {ty}*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
+                    )
+                    if node.op == "triangular_solve":
+                        lo = "true" if bool(node.attrs["lower"]) else "false"
+                        tr_a = "true" if bool(node.attrs["transpose_a"]) else "false"
+                        ud = "true" if bool(node.attrs["unit_diagonal"]) else "false"
+                        call_stmt = (
+                            f"int rc_l = gc_cuda_cublas_batched_trsm<{ty}>("
+                            f"ctx->cublas, {a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, "
+                            f"{lo}, {tr_a}, {ud}, stream);\n"
+                            f"      if (rc_l != 0) return rc_l;"
+                        )
+                    else:
+                        call_stmt = (
+                            f"int rc_l = gc_cuda_cusolver_batched_solve<{ty}>("
+                            f"ctx->cusolver, &ctx->cusolver_work, &ctx->cusolver_work_bytes, "
+                            f"&ctx->d_cusolver_piv, &ctx->cusolver_piv_bytes, &ctx->d_cusolver_info, "
+                            f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, ctx->d_linalg_err, stream);\n"
+                            f"      if (rc_l != 0) return rc_l;"
+                        )
+                _add_eval(
+                    f"""  {{
+    const int64_t batch_n = {batch_expr};
+    if (batch_n > 0) {{
+      {call_stmt}
+    }}
+  }}""",
+                    i,
+                    i,
+                    w_slots,
+                    tuple(r_slots),
+                    force_lane0=True,
+                )
+                continue
             if node.op == "cholesky":
                 launch = (
                     f"gc_cuda_batched_cholesky_kernel<{ty}><<<blks, 64, 0, stream>>>("
@@ -4821,12 +4885,9 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             continue
 
-        # Standalone 1D/2D/3D convolution & transposed convolution CUDA kernels.
+        # Standalone 1D/2D/3D convolution & transposed convolution CUDA kernels
+        # (Im2Col + cublasGemmEx for medium/large convs; direct kernel for tiny shapes).
         if node.op in ("conv_nd", "conv_nd_transpose"):
-            if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
-                from .conv_codegen import CUDA_CONV_HELPERS
-
-                kernel_defs.append(CUDA_CONV_HELPERS)
             x_step, w_step = step.inputs[0], step.inputs[1]
             x_sym = sym_shapes[x_step]
             w_sym = sym_shapes[w_step]
@@ -4855,6 +4916,13 @@ __global__ void __launch_bounds__(256) {kname}(
             s_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["strides"])
             p_sp = (0,) * pad_lead + tuple(int(p[0]) for p in node.attrs["padding"])
             l_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["dilations"])
+            k_vol = k_sp[0] * k_sp[1] * k_sp[2]
+            o_vol = o_sp[0] * o_sp[1] * o_sp[2]
+            use_im2col_gemm = (
+                co * ci * k_vol >= 64
+                and o_vol >= 4
+                and ci * k_vol * o_vol <= 64 * 1024 * 1024
+            )
             x_ptr = (
                 f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[x_step]}])"
                 if x_step in dyn_slot_id
@@ -4880,8 +4948,44 @@ __global__ void __launch_bounds__(256) {kname}(
                 if i in dyn_slot_id
                 else (("static", static_offsets[i]),)
             )
-            _add_eval(
-                f"""  {{
+            if use_im2col_gemm:
+                uses_conv_gemm = True
+                if not any("gc_cuda_conv_nd_gemm" in kd for kd in kernel_defs):
+                    from .conv_codegen import CUDA_CONV_IM2COL_HELPERS
+
+                    kernel_defs.append(CUDA_CONV_IM2COL_HELPERS)
+                gfn = (
+                    f"gc_cuda_conv_nd_gemm<{ty}>"
+                    if node.op == "conv_nd"
+                    else f"gc_cuda_conv_nd_transpose_gemm<{ty}>"
+                )
+                use_tf32 = "true" if gemm_precision == "tf32" else "false"
+                _add_eval(
+                    f"""  {{
+    const int64_t n_b = {n_expr};
+    if (n_b > 0) {{
+      int rc_c = {gfn}(ctx->cublas, &ctx->conv_im2col_buf, &ctx->conv_im2col_bytes,
+          {x_ptr}, {w_ptr}, {out_ptr}, n_b, {ci}, {co},
+          {d_sp[0]}, {d_sp[1]}, {d_sp[2]}, {k_sp[0]}, {k_sp[1]}, {k_sp[2]},
+          {o_sp[0]}, {o_sp[1]}, {o_sp[2]}, {s_sp[0]}, {s_sp[1]}, {s_sp[2]},
+          {p_sp[0]}, {p_sp[1]}, {p_sp[2]}, {l_sp[0]}, {l_sp[1]}, {l_sp[2]},
+          {use_tf32}, stream);
+      if (rc_c != 0) return rc_c;
+    }}
+  }}""",
+                    i,
+                    i,
+                    w_slots_c,
+                    r_slots_c,
+                    force_lane0=True,
+                )
+            else:
+                if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
+                    from .conv_codegen import CUDA_CONV_HELPERS
+
+                    kernel_defs.append(CUDA_CONV_HELPERS)
+                _add_eval(
+                    f"""  {{
     const int64_t n_b = {n_expr};
     const int64_t tot = n_b * {out_elems_per_n}LL;
     if (tot > 0) {{
@@ -4892,12 +4996,12 @@ __global__ void __launch_bounds__(256) {kname}(
           {p_sp[0]}, {p_sp[1]}, {p_sp[2]}, {l_sp[0]}, {l_sp[1]}, {l_sp[2]});
     }}
   }}""",
-                i,
-                i,
-                w_slots_c,
-                r_slots_c,
-                force_lane0=(i not in dyn_slot_id),
-            )
+                    i,
+                    i,
+                    w_slots_c,
+                    r_slots_c,
+                    force_lane0=(i not in dyn_slot_id),
+                )
             continue
 
         # General standalone CUDA kernel for runtime_indexed_scatter_add and
@@ -5806,18 +5910,62 @@ __global__ void __launch_bounds__(256) {kname}(
         "gqc_sb_f32_", dtype="float32", atomic_error=False
     ) + emit_scaled_bilinear("gqc_sb_f64_", dtype="float64", atomic_error=False)
 
+    cusolver_include = "#include <cusolverDn.h>\n" if uses_cusolver else ""
+    cusolver_ctx_fields = (
+        "  cusolverDnHandle_t cusolver = nullptr;\n"
+        "  void* cusolver_work = nullptr;\n"
+        "  size_t cusolver_work_bytes = 0;\n"
+        "  int* d_cusolver_piv = nullptr;\n"
+        "  size_t cusolver_piv_bytes = 0;\n"
+        "  int* d_cusolver_info = nullptr;\n"
+        if uses_cusolver
+        else ""
+    )
+    cusolver_create_code = (
+        "  if (cusolverDnCreate(&ctx->cusolver) != CUSOLVER_STATUS_SUCCESS) {\n"
+        f"    {prefix}cuda_destroy(ctx);\n"
+        "    return nullptr;\n"
+        "  }\n"
+        "  if (cudaMalloc(&ctx->d_cusolver_info, sizeof(int)) != cudaSuccess) {\n"
+        f"    {prefix}cuda_destroy(ctx);\n"
+        "    return nullptr;\n"
+        "  }\n"
+        if uses_cusolver
+        else ""
+    )
+    cusolver_destroy_code = (
+        "  if (ctx->d_cusolver_info) cudaFree(ctx->d_cusolver_info);\n"
+        "  if (ctx->d_cusolver_piv) cudaFree(ctx->d_cusolver_piv);\n"
+        "  if (ctx->cusolver_work) cudaFree(ctx->cusolver_work);\n"
+        "  if (ctx->cusolver) cusolverDnDestroy(ctx->cusolver);\n"
+        if uses_cusolver
+        else ""
+    )
+    conv_gemm_ctx_fields = (
+        "  void* conv_im2col_buf = nullptr;\n"
+        "  size_t conv_im2col_bytes = 0;\n"
+        if uses_conv_gemm
+        else ""
+    )
+    conv_gemm_destroy_code = (
+        "  if (ctx->conv_im2col_buf) cudaFree(ctx->conv_im2col_buf);\n"
+        if uses_conv_gemm
+        else ""
+    )
+
     cuda_source = f"""// Auto-generated by GenerativeQC TensorIR Dynamic CUDA AOT Emitter.
 // Zero LibTorch dependencies; compiles with nvcc -lcublas.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
-#include <cmath>
+{cusolver_include}#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 namespace {{
 
@@ -6004,6 +6152,8 @@ struct {prefix}CsrBinding {{
   float* d_f_f32 = nullptr;
   double* d_virial6 = nullptr;
   int32_t compute_virial = 0;
+  double* d_atom_virial6 = nullptr;
+  int32_t compute_atom_virial = 0;
   int32_t act_p = 0;
   int32_t act_types[4] = {{0, 0, 0, 0}};
 }};
@@ -6021,7 +6171,7 @@ struct {prefix}CudaContext {{
   size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t* d_dyn_offsets = nullptr;
   int* d_linalg_err = nullptr;
-  bool prepared = false;
+{cusolver_ctx_fields}{conv_gemm_ctx_fields}  bool prepared = false;
   bool dyn_offsets_synced = false;
   uint64_t dyn_offsets_ver = 0;
   size_t fp16_scratch_offset = 0;
@@ -6084,12 +6234,12 @@ static {prefix}CudaContext* {prefix}cuda_create() {{
     {prefix}cuda_destroy(ctx);
     return nullptr;
   }}
-{dag_create_code}  return ctx;
+{cusolver_create_code}{dag_create_code}  return ctx;
 }}
 
 static void {prefix}cuda_destroy({prefix}CudaContext* ctx) {{
   if (!ctx) return;
-{dag_destroy_code}  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
+{dag_destroy_code}{conv_gemm_destroy_code}{cusolver_destroy_code}  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
   if (ctx->d_dyn_offsets) cudaFree(ctx->d_dyn_offsets);
   if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
   if (ctx->csr_spline_arena) cudaFree(ctx->csr_spline_arena);
@@ -6287,10 +6437,10 @@ static void {prefix}cuda_pin_l2_cache({prefix}CudaContext* ctx, cudaStream_t str
 #endif
 }}
 
-static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool run_topo = true) {{
+static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool run_topo = true, bool reset_err = true) {{
   if (!ctx || !ctx->weights_loaded) return -1;
   if ({prefix}kNumDynSlots > 0 && !ctx->prepared) return -2;
-  if (ctx->d_linalg_err) cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream);
+  if (reset_err && ctx->d_linalg_err) cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream);
   if (run_topo) {{
     {prefix}cuda_topo_eval(ctx, stream);
   }}
@@ -6320,6 +6470,8 @@ static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool
         "bilinear_spline_scatter_count": len(bss_matches),
         "bss_inline_edge_fused": bss_inline_match is not None,
         "fused_fp32_mlp": mlp_match is not None,
+        "uses_cusolver": uses_cusolver,
+        "uses_conv_gemm": uses_conv_gemm,
         "dynamic_inputs": dynamic_inputs,
         "outputs": outputs_meta,
         "weights_bin": {

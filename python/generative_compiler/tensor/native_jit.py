@@ -39,6 +39,41 @@ if typing.TYPE_CHECKING:
 
 _MEM_CACHE_LOCK = threading.RLock()
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
+_NVCC_VER_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _probe_nvcc_version(nvcc: str) -> tuple[int, int]:
+    """Return ``(major, minor)`` version parsed from ``nvcc --version``."""
+    with _MEM_CACHE_LOCK:
+        cached = _NVCC_VER_CACHE.get(nvcc)
+        if cached is not None:
+            return cached
+    ver = (12, 0)
+    try:
+        proc = subprocess.run(
+            [nvcc, "--version"], capture_output=True, text=True, check=False, timeout=15
+        )
+        import re
+
+        m = re.search(r"release\s+(\d+)\.(\d+)", proc.stdout + proc.stderr)
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)))
+    except Exception:
+        pass
+    with _MEM_CACHE_LOCK:
+        _NVCC_VER_CACHE[nvcc] = ver
+    return ver
+
+
+def _resolve_nvcc_arch_flags(nvcc: str, norm_arch: str) -> list[str]:
+    """Return nvcc architecture flags, preserving Blackwell sm_120 compatibility on older CUDA toolkits."""
+    digits = norm_arch.removeprefix("sm_")
+    arch_num = int(digits) if digits.isdigit() else 80
+    major, minor = _probe_nvcc_version(nvcc)
+    if arch_num >= 100 and (major, minor) < (12, 8):
+        # Emit forward-compatible sm_89 PTX that JIT-compiles cleanly on RTX 5090 / Blackwell drivers.
+        return ["-gencode=arch=compute_89,code=compute_89"]
+    return [f"-arch={norm_arch}"]
 
 
 def _default_cache_dir() -> Path:
@@ -124,13 +159,24 @@ int {prefix}jit_copy_out(void* ptr, int slot_id, void* dst, std::size_t nbytes,
   return (cudaMemcpyAsync(dst, src, nbytes, kind, stream) == cudaSuccess) ? 0 : -2;
 }}
 
+int {prefix}jit_reset_err(void* ptr, void* stream_ptr) {{
+  auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
+  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+  if (ctx && ctx->d_linalg_err) {{
+    if (cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream) != cudaSuccess) return -1;
+  }}
+  return 0;
+}}
+
 int {prefix}jit_run(void* ptr, void* stream_ptr, int sync) {{
   auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  int rc = {prefix}cuda_eval(ctx, stream, true);
+  // sync == -1 runs in sticky-error mode for resident multi-step loops (caller resets once before loop).
+  const bool reset_err = (sync >= 0);
+  int rc = {prefix}cuda_eval(ctx, stream, true, reset_err);
   if (rc != 0) return rc;
   if (cudaGetLastError() != cudaSuccess) return -97;
-  if (sync) {{
+  if (sync > 0) {{
     if (cudaStreamSynchronize(stream) != cudaSuccess) return -99;
     int lerr = {prefix}cuda_last_error(ctx);
     if (lerr != 0) return lerr;
@@ -687,7 +733,7 @@ def compile_and_load(
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
         h = hashlib.sha256()
-        h.update(b"cpu_v2\0")
+        h.update(b"cpu_v3\0")
         h.update(cxx.encode("utf-8"))
         h.update(b"mt" if threaded_cpu else b"st")
         runtime_hdr = Path(tensor_inc) / "cpu_resident_runtime.hpp"
@@ -713,8 +759,12 @@ def compile_and_load(
                 ]
             )
             if threaded_cpu:
-                cmd.extend(["-DGENERATIVEQC_CPU_RESIDENT_THREADS", "-pthread"])
+                cmd.extend(["-DGENERATIVEQC_CPU_RESIDENT_THREADS", "-fopenmp", "-pthread"])
+            if os.name == "posix":
+                cmd.append("-DGENERATIVEQC_CPU_DYNAMIC_LAPACK")
             cmd.extend([str(src), "-o", str(out)])
+            if os.name == "posix":
+                cmd.append("-ldl")
             return cmd
 
         so_path = _atomic_build_shared(
@@ -732,10 +782,13 @@ def compile_and_load(
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
         norm_arch = normalize_cuda_architecture(target)
+        arch_flags = _resolve_nvcc_arch_flags(nvcc, norm_arch)
+        uses_cusolver = bool(manifest.get("uses_cusolver", False))
         h = hashlib.sha256()
-        h.update(b"cuda_v2\0")
+        h.update(b"cuda_v3\0")
         h.update(nvcc.encode("utf-8"))
-        h.update(norm_arch.encode("utf-8"))
+        h.update(",".join(arch_flags).encode("utf-8"))
+        h.update(b"cusolver" if uses_cusolver else b"nocs")
         h.update(source_text.encode("utf-8"))
         build_key = h.hexdigest()[:24]
 
@@ -747,15 +800,17 @@ def compile_and_load(
                 "--shared",
                 "-Xcompiler",
                 "-fPIC",
-                f"-arch={norm_arch}",
+                *arch_flags,
                 "-I",
                 tensor_inc,
                 str(src),
                 "-o",
                 str(out),
                 "-lcublas",
-                "-lcudart",
             ]
+            if uses_cusolver:
+                cmd.append("-lcusolver")
+            cmd.append("-lcudart")
             return cmd
 
         so_path = _atomic_build_shared(
