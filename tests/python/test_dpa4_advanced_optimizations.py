@@ -594,5 +594,132 @@ def test_resident_mlip_md_while_loop_cpu_nve_and_skin_rebuild(tmp_path: Path) ->
         np.testing.assert_allclose(burst.r, r_ref_sim, atol=1e-12)
         np.testing.assert_allclose(burst.v, v_ref_sim, atol=1e-12)
         np.testing.assert_allclose(burst.f, f_ref_sim, atol=1e-12)
+
+        # Verify periodic 3D Morton atom reordering reproduces exact trajectory
+        # and restores original atom indices cleanly.
+        traj_morton = md.run_trajectory(
+            r0,
+            v0,
+            inv_mass,
+            cutoff=cutoff,
+            skin=skin,
+            total_steps=40,
+            box=box,
+            max_steps_per_burst=16,
+            morton_reorder_interval=1,
+        )
+        assert traj_morton.total_steps == 40
+        np.testing.assert_allclose(traj_morton.r, traj.r, atol=1e-10)
+        np.testing.assert_allclose(traj_morton.v, traj.v, atol=1e-10)
+        np.testing.assert_allclose(
+            traj_morton.final_total_energy, traj.final_total_energy, atol=1e-10
+        )
     finally:
         md.close()
+
+
+def test_fp8_tc_mlp_codegen_and_sm80_fallback() -> None:
+    """Verify FP8 (e4m3) TC MMA codegen on sm_89+/sm_120 and clean BF16 fallback on sm_80."""
+    traced_288 = _trace_silu_residual_mlp(d_in=288, h_width=240, n_layers=3)
+    b_fp8 = compile_dynamic_program(
+        traced_288.program,
+        backend="cuda",
+        dynamic_axes=traced_288.dynamic_axes,
+        symbol_order=traced_288.symbol_order,
+        weight_feeds=traced_288.weight_feeds,
+        target="sm_120",
+        gemm_precision="fp8",
+    )
+    assert "#include <cuda_fp8.h>" in b_fp8.cuda_source
+    assert "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" in b_fp8.cuda_source
+    assert "fused_mlp_fp8_mma" in b_fp8.cuda_source
+    assert "fp8_compute_wscale" in b_fp8.cuda_source
+    assert b_fp8.manifest["cublas_gemm_count"] == 0
+
+    # On sm_80 (Ampere, lacks native e4m3 MMA), gemm_precision="fp8" falls back to BF16 MMA.
+    b_sm80 = compile_dynamic_program(
+        traced_288.program,
+        backend="cuda",
+        dynamic_axes=traced_288.dynamic_axes,
+        symbol_order=traced_288.symbol_order,
+        weight_feeds=traced_288.weight_feeds,
+        target="sm_80",
+        gemm_precision="fp8",
+    )
+    assert "fused_mlp_bf16_mma" in b_sm80.cuda_source
+    assert "fused_mlp_fp8_mma" not in b_sm80.cuda_source
+
+    amp_fp8 = apply_conservative_amp_policy(traced_288.program, compute_precision="fp8")
+    assert amp_fp8.gemm_precision == "fp8"
+    assert amp_fp8.energy_dtype == "float64"
+
+
+def test_dpa4c_half_list_symmetry_codegen() -> None:
+    """Verify DPA-4c CSR edge fusion emits chessboard half-list geometric/spline symmetry kernels."""
+    import math
+
+    from generative_compiler.mlip.array_api_trace import tabulate_1d_subprogram
+
+    c0 = 8
+    def _rad_fn(tr: ArrayApiTracer, r_1d):
+        n = int(r_1d.shape[0])
+        s = tr.maximum(tr.subtract(1.0, tr.divide(r_1d, 3.5)), 0.0)
+        env = tr.multiply(tr.multiply(s, s), s)
+        cols = [tr.reshape(env, (n, 1))]
+        for k in range(c0):
+            c = tr.sin(tr.multiply(r_1d, 0.5 * (k + 1))) if k % 2 == 0 else tr.cos(tr.multiply(r_1d, 0.5 * (k + 1)))
+            cols.append(tr.reshape(c, (n, 1)))
+        return tr.concat(cols, axis=-1)
+
+    coeffs, lower, inv_step = tabulate_1d_subprogram(_rad_fn, lower=0.0, upper=3.6, step=0.05, dtype="float32")
+    rng = np.random.default_rng(5)
+    sc_tbl = rng.uniform(0.5, 1.5, size=(2, 2, c0)).astype(np.float32)
+    sh_tbl = rng.normal(0.0, 0.1, size=(2, 2, c0)).astype(np.float32)
+    out_w = 2 + c0 + 3 * c0 + 5 * c0
+    w1 = rng.normal(0.0, 0.1, size=(out_w, 32)).astype(np.float32)
+    w2 = rng.normal(0.0, 0.1, size=(32, 1)).astype(np.float32)
+
+    def _dpa4c_fn(graph: EdgeGraphInputs):
+        xp = graph.xp
+        ev = graph.edge_vec
+        e_len = graph.n_edges
+        r = xp.sqrt(xp.add(xp.sum(xp.multiply(ev, ev), axis=-1), 1.0e-12))
+        u = xp.multiply(ev, xp.reshape(xp.divide(1.0, r), (e_len, 1)))
+        ux, uy, uz = u[:, 0:1], u[:, 1:2], u[:, 2:3]
+        spl = xp.cubic_spline_1d(r, xp.asarray(coeffs, dtype="float32"), lower=lower, inv_step=inv_step)
+        env, rad = spl[:, 0:1], spl[:, 1:1 + c0]
+        sc = xp.indexed_select(xp.asarray(sc_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
+        sh = xp.indexed_select(xp.asarray(sh_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
+        amp = xp.multiply(xp.add(xp.multiply(rad, sc), sh), env)
+        env2 = xp.multiply(env, env)
+        env4 = xp.multiply(env2, env2)
+        s3 = math.sqrt(3.0)
+        deg1 = xp.reshape(xp.multiply(xp.reshape(xp.concat([ux, uy, uz], axis=-1), (e_len, 3, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 3 * c0))
+        h2 = xp.concat([
+            xp.multiply(s3, xp.multiply(ux, uy)),
+            xp.multiply(s3, xp.multiply(uy, uz)),
+            xp.multiply(0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)),
+            xp.multiply(s3, xp.multiply(ux, uz)),
+            xp.multiply(0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))),
+        ], axis=-1)
+        deg2 = xp.reshape(xp.multiply(xp.reshape(h2, (e_len, 5, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 5 * c0))
+        payload = xp.concat([env2, env4, amp, xp.multiply(xp.concat([deg1, deg2], axis=-1), env)], axis=-1)
+        nf = xp.scatter_add(xp.zeros((graph.n_atoms, out_w), dtype="float32"), graph.dst_idx, payload, axis=0)
+        ae = xp.astype(xp.reshape(xp.matmul(xp.tanh(xp.matmul(nf, xp.asarray(w1, dtype="float32"))), xp.asarray(w2, dtype="float32")), (graph.n_atoms,)), "float64")
+        return xp.sum(ae), ae
+
+    traced, _ = trace_edge_mlip(_dpa4c_fn, rcut=3.5, species=("H", "O"), architecture="dpa4c-hl", edge_dtype="float32")
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+        gemm_precision="fp16",
+    )
+    assert bundle.manifest["csr_edge_fused"] is True
+    assert "csr_edge_fwd_half_kernel" in bundle.cuda_source
+    assert "csr_edge_bwd_half_kernel" in bundle.cuda_source
+    assert "GQC_CSR_HALF_LIST" in bundle.cuda_source

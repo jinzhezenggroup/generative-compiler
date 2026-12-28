@@ -610,7 +610,7 @@ class ConservativeAmpPlan:
 def apply_conservative_amp_policy(
     program: Program,
     *,
-    compute_precision: typing.Literal["fp16", "bf16", "tf32", "fp32"] = "tf32",
+    compute_precision: typing.Literal["fp8", "fp16", "bf16", "tf32", "fp32"] = "tf32",
     weight_storage_dtype: typing.Literal["float16", "float32"] = "float32",
     energy_outputs: typing.Sequence[str] = ("energy", "virial"),
     force_outputs: typing.Sequence[str] = ("forces",),
@@ -1704,14 +1704,35 @@ class CompiledResidentMlipMd:
         box: np.ndarray | None = None,
         max_steps_per_burst: int | None = None,
         extra_params: Mapping[str, typing.Any] | None = None,
+        morton_reorder_interval: int = 0,
     ) -> ResidentMlipMdTrajectoryResult:
-        """Run ``total_steps`` NVE MD steps using multi-step resident bursts + automatic skin rebuilds."""
+        """Run ``total_steps`` NVE MD steps using multi-step resident bursts + automatic skin rebuilds.
+
+        When ``morton_reorder_interval > 0`` (and ``extra_params`` has no
+        atom-indexed arrays), every ``morton_reorder_interval``-th ``ago == 0``
+        rebuild spatially reorders atoms in 3D Morton Z-order to maximize L2
+        locality for coordinates and force scatters, restoring original atom
+        indices before returning.
+        """
         np_dt = np.dtype(self.dtype)
         r = np.asarray(r0, dtype=np_dt).copy()
         v = np.asarray(v0, dtype=np_dt).copy()
-        inv_m = np.asarray(inv_mass, dtype=np_dt)
+        inv_m = np.asarray(inv_mass, dtype=np_dt).copy()
         mass = 1.0 / np.maximum(inv_m.astype(np.float64), 1e-30)
         half_skin_sq = (0.5 * float(skin)) ** 2
+        perm_to_orig = np.arange(self.n_atoms, dtype=np.int64)
+
+        def _apply_morton_reorder() -> None:
+            nonlocal r, v, mass, inv_m, perm_to_orig
+            p_m, _, _ = morton_reorder_atoms(r, box=box)
+            r = np.ascontiguousarray(r[p_m])
+            v = np.ascontiguousarray(v[p_m])
+            mass = np.ascontiguousarray(mass[p_m])
+            inv_m = np.ascontiguousarray(inv_m[p_m])
+            perm_to_orig = np.ascontiguousarray(perm_to_orig[p_m])
+
+        if morton_reorder_interval > 0:
+            _apply_morton_reorder()
 
         edge_src, edge_dst, edge_shift, edge_mask = self._pack_nlist(
             r, cutoff, skin, box
@@ -1760,6 +1781,10 @@ class CompiledResidentMlipMd:
             used_graph = used_graph or burst.used_conditional_graph
             if done < total_steps and burst.skin_exceeded:
                 # ago == 0 neighbor-list rebuild triggered by device-side skin check.
+                if morton_reorder_interval > 0 and (
+                    n_rebuilds % morton_reorder_interval == 0
+                ):
+                    _apply_morton_reorder()
                 edge_src, edge_dst, edge_shift, edge_mask = self._pack_nlist(
                     r, cutoff, skin, box
                 )
@@ -1791,6 +1816,12 @@ class CompiledResidentMlipMd:
             extra_params=extra_params,
         )
         e_kin_f = 0.5 * float(np.sum(mass[:, None] * (v.astype(np.float64) ** 2)))
+        if morton_reorder_interval > 0:
+            inv_orig = np.empty_like(perm_to_orig)
+            inv_orig[perm_to_orig] = np.arange(self.n_atoms, dtype=np.int64)
+            r = np.ascontiguousarray(r[inv_orig])
+            v = np.ascontiguousarray(v[inv_orig])
+            f = np.ascontiguousarray(f[inv_orig])
         return ResidentMlipMdTrajectoryResult(
             r=r,
             v=v,

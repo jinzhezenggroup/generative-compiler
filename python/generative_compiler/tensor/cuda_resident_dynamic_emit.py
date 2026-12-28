@@ -78,8 +78,10 @@ from .cuda_dynamic_edge_fusion import (
 )
 from .cuda_dynamic_mlp_fusion import (
     FusedFp32MlpMatch,
+    can_emit_fused_fp8_mlp,
     can_emit_fused_fp16_mlp,
     can_emit_fused_fp32_mlp,
+    emit_fused_fp8_mlp_kernels,
     emit_fused_fp16_mlp_kernels,
     emit_fused_fp32_mlp_kernels,
     match_fused_fp32_mlp_chain,
@@ -161,12 +163,13 @@ def emit_cuda_resident_dynamic_source(
     """Emit standalone zero-LibTorch dynamic-extent CUDA C++ source and layout manifest."""
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CUDA resident symbol prefix must be empty or a C identifier")
-    if gemm_precision not in ("fp32", "tf32", "fp16", "fp16_fast", "bf16"):
+    if gemm_precision not in ("fp32", "tf32", "fp16", "fp16_fast", "bf16", "fp8"):
         raise ValueError(
-            "gemm_precision must be 'fp32', 'tf32', 'fp16', 'fp16_fast', or 'bf16'"
+            "gemm_precision must be 'fp32', 'tf32', 'fp16', 'fp16_fast', 'bf16', or 'fp8'"
         )
     use_fp16_gemm = gemm_precision in ("fp16", "fp16_fast")
-    use_bf16_gemm = gemm_precision == "bf16"
+    use_fp8_gemm = gemm_precision == "fp8"
+    use_bf16_gemm = gemm_precision in ("bf16", "fp8")
     use_lowp_gemm = use_fp16_gemm or use_bf16_gemm
     lowp_ty = "__nv_bfloat16" if use_bf16_gemm else "__half"
     lowp_ty2 = "__nv_bfloat162" if use_bf16_gemm else "__half2"
@@ -665,9 +668,11 @@ def emit_cuda_resident_dynamic_source(
     #     ONE tiled kernel with zero intermediate HBM allocation/traffic!
     mlp_match: FusedFp32MlpMatch | None = None
     target_sm_major = int(getattr(plan.target, "compute_capability_major", 8))
+    target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
+    use_fp8_fused_mlp = False
     max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
     if (
-        gemm_precision in ("fp32", "fp16", "fp16_fast", "bf16")
+        gemm_precision in ("fp32", "fp16", "fp16_fast", "bf16", "fp8")
         and enable_node_local_fusion
         and "N" in sym_ids
     ):
@@ -680,17 +685,24 @@ def emit_cuda_resident_dynamic_source(
             uniform_constants,
             output_step_set,
             csr_absorbed,
-            max_layers=6 if gemm_precision in ("fp16", "fp16_fast") else 4,
+            max_layers=6 if gemm_precision in ("fp16", "fp16_fast", "bf16", "fp8") else 4,
         )
-        if cand_mlp is not None and (
-            (gemm_precision == "fp32" and can_emit_fused_fp32_mlp(cand_mlp))
-            or (
+        if cand_mlp is not None:
+            if (
+                use_fp8_gemm
+                and (target_sm_major, target_sm_minor) >= (8, 9)
+                and can_emit_fused_fp8_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
+            ):
+                mlp_match = cand_mlp
+                use_fp8_fused_mlp = True
+            elif gemm_precision == "fp32" and can_emit_fused_fp32_mlp(cand_mlp):
+                mlp_match = cand_mlp
+            elif (
                 use_lowp_gemm
                 and target_sm_major >= 8
                 and can_emit_fused_fp16_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
-            )
-        ):
-            mlp_match = cand_mlp
+            ):
+                mlp_match = cand_mlp
     mlp_absorbed = mlp_match.absorbed_steps if mlp_match is not None else frozenset()
     mlp_hbm_keep = mlp_match.hbm_keep_steps if mlp_match is not None else frozenset()
     if mlp_match is not None:
@@ -2590,7 +2602,25 @@ def emit_cuda_resident_dynamic_source(
     mlp_scratch_bufs = 0
     mlp_scratch_width = 0
     if mlp_match is not None:
-        if use_lowp_gemm:
+        if use_fp8_fused_mlp:
+            (
+                mlp_code,
+                mlp_create_setup,
+                mlp_load_stmts,
+                mlp_eval_launch,
+                mlp_wt_bytes,
+                mlp_scratch_bufs,
+                mlp_scratch_width,
+            ) = emit_fused_fp8_mlp_kernels(
+                mlp_match,
+                prefix=prefix,
+                static_offsets=static_offsets,
+                dyn_slot_id=dyn_slot_id,
+                n_sym_id=sym_ids["N"],
+                max_smem_per_block=max_smem_optin,
+                x_is_bf16=(mlp_match.x_step in fp16_dyn_steps),
+            )
+        elif use_lowp_gemm:
             (
                 mlp_code,
                 mlp_create_setup,
@@ -5926,7 +5956,10 @@ __global__ void __launch_bounds__(256) {kname}(
     ) + emit_scaled_bilinear("gqc_sb_f64_", dtype="float64", atomic_error=False)
 
     cusolver_include = "#include <cusolverDn.h>\n" if uses_cusolver else ""
-    bf16_include = "#include <cuda_bf16.h>\n" if use_bf16_gemm else ""
+    bf16_include = (
+        ("#include <cuda_bf16.h>\n" if use_bf16_gemm else "")
+        + ("#include <cuda_fp8.h>\n" if use_fp8_fused_mlp else "")
+    )
     bf16_cast_kernel = (
         f"""
 __global__ void __launch_bounds__(256) {prefix}cast_f32_to_bf16_vec(

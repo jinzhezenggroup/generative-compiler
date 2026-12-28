@@ -3473,7 +3473,7 @@ def main(argv: list[str] | None = None) -> int:
         "--species", nargs="+", default=None, help="Active species subset (e.g. O H)"
     )
     parser.add_argument(
-        "--precision", choices=("fp32", "tf32", "fp16", "bf16"), default="fp32"
+        "--precision", choices=("fp32", "tf32", "fp16", "bf16", "fp8"), default="fp32"
     )
     parser.add_argument("--spline-step", type=float, default=0.01)
     parser.add_argument(
