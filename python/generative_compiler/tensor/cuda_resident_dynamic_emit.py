@@ -79,6 +79,7 @@ from .cuda_dynamic_edge_fusion import (
 from .cuda_dynamic_mlp_fusion import (
     FusedFp32MlpMatch,
     can_emit_fused_fp16_mlp,
+    can_emit_fused_fp32_mlp,
     emit_fused_fp16_mlp_kernels,
     emit_fused_fp32_mlp_kernels,
     match_fused_fp32_mlp_chain,
@@ -160,11 +161,23 @@ def emit_cuda_resident_dynamic_source(
     """Emit standalone zero-LibTorch dynamic-extent CUDA C++ source and layout manifest."""
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CUDA resident symbol prefix must be empty or a C identifier")
-    if gemm_precision not in ("fp32", "tf32", "fp16", "fp16_fast"):
+    if gemm_precision not in ("fp32", "tf32", "fp16", "fp16_fast", "bf16"):
         raise ValueError(
-            "gemm_precision must be 'fp32', 'tf32', 'fp16', or 'fp16_fast'"
+            "gemm_precision must be 'fp32', 'tf32', 'fp16', 'fp16_fast', or 'bf16'"
         )
     use_fp16_gemm = gemm_precision in ("fp16", "fp16_fast")
+    use_bf16_gemm = gemm_precision == "bf16"
+    use_lowp_gemm = use_fp16_gemm or use_bf16_gemm
+    lowp_ty = "__nv_bfloat16" if use_bf16_gemm else "__half"
+    lowp_ty2 = "__nv_bfloat162" if use_bf16_gemm else "__half2"
+    lowp_cuda_ty = "CUDA_R_16BF" if use_bf16_gemm else "CUDA_R_16F"
+    lowp_f_to_1 = "__float2bfloat16" if use_bf16_gemm else "__float2half_rn"
+    lowp_f2_to_2 = "__float22bfloat162_rn" if use_bf16_gemm else "__float22half2_rn"
+    lowp_cast_kname = (
+        f"{prefix}cast_f32_to_bf16_vec"
+        if use_bf16_gemm
+        else f"{prefix}cast_f32_to_f16_vec"
+    )
     if weight_storage_dtype not in ("float32", "float16"):
         raise ValueError("weight_storage_dtype must be 'float32' or 'float16'")
     for step in plan.steps:
@@ -647,14 +660,14 @@ def emit_cuda_resident_dynamic_source(
         )
     )
 
-    # 2b. Fully-fused residual-MLP forward+head+backward pass (strict FP32 and sm_80+ FP16 TC):
+    # 2b. Fully-fused residual-MLP forward+head+backward pass (strict FP32 and sm_80+ FP16/BF16 TC):
     #     Collapses 2L cuBLAS GEMMs + 2L-1 elementwise/head/reduction steps into
     #     ONE tiled kernel with zero intermediate HBM allocation/traffic!
     mlp_match: FusedFp32MlpMatch | None = None
     target_sm_major = int(getattr(plan.target, "compute_capability_major", 8))
     max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
     if (
-        gemm_precision in ("fp32", "fp16", "fp16_fast")
+        gemm_precision in ("fp32", "fp16", "fp16_fast", "bf16")
         and enable_node_local_fusion
         and "N" in sym_ids
     ):
@@ -670,9 +683,10 @@ def emit_cuda_resident_dynamic_source(
             max_layers=6 if gemm_precision in ("fp16", "fp16_fast") else 4,
         )
         if cand_mlp is not None and (
-            gemm_precision == "fp32"
+            (gemm_precision == "fp32" and can_emit_fused_fp32_mlp(cand_mlp))
             or (
-                target_sm_major >= 8
+                use_lowp_gemm
+                and target_sm_major >= 8
                 and can_emit_fused_fp16_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
             )
         ):
@@ -2255,12 +2269,12 @@ def emit_cuda_resident_dynamic_source(
     # 6. Pre-plan FP16 static weight shadow buffers & per-symbol FP16 activation scratch.
     fp16_weight_map: dict[
         int, tuple[int, int]
-    ] = {}  # static step_idx -> (fp16_byte_off, n_elems)
+    ] = {}  # static step_idx -> (lowp_byte_off, n_elems)
     fp16_weights_bytes = 0
     fp16_scratch_by_sym: dict[int, int] = {}  # sym_id -> max elems per sym unit
     fp16_scratch_static = 0
     fp16_scratch_pad = 0
-    if use_fp16_gemm:
+    if use_lowp_gemm:
         for i in sorted(gemm_steps):
             st = plan.steps[i]
             kind = str(st.gemm)
@@ -2319,7 +2333,7 @@ def emit_cuda_resident_dynamic_source(
         int, tuple[int, bool]
     ] = {}  # reg_id -> (a_step, skip_fp32_store)
     fused_fp16_gemms: set[int] = set()
-    if use_fp16_gemm:
+    if use_lowp_gemm:
         sorted_gemms = sorted(gemm_steps)
         for g_idx_pos, g_step in enumerate(sorted_gemms):
             st = plan.steps[g_step]
@@ -2576,7 +2590,7 @@ def emit_cuda_resident_dynamic_source(
     mlp_scratch_bufs = 0
     mlp_scratch_width = 0
     if mlp_match is not None:
-        if use_fp16_gemm:
+        if use_lowp_gemm:
             (
                 mlp_code,
                 mlp_create_setup,
@@ -2594,6 +2608,7 @@ def emit_cuda_resident_dynamic_source(
                 max_smem_per_block=max_smem_optin,
                 x_is_fp16=(mlp_match.x_step in fp16_dyn_steps),
                 fp16_acc=(gemm_precision == "fp16_fast"),
+                use_bf16=use_bf16_gemm,
             )
         else:
             (
@@ -2679,8 +2694,8 @@ def emit_cuda_resident_dynamic_source(
         slot_params = "".join(f", size_t dyn_off_{sl}" for sl in sorted_slots)
         slot_args = "".join(f", ctx->dyn_offsets[{sl}]" for sl in sorted_slots)
         if fused_fp16_info is not None:
-            slot_params += ", __half* __restrict__ fp16_out"
-            slot_args += ", reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset)"
+            slot_params += f", {lowp_ty}* __restrict__ fp16_out"
+            slot_args += f", reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset)"
         if fused_epi_info is not None and fused_epi_info[1] is not None:
             tot_step_e = fused_epi_info[1]
             tot_ty = _ctype(plan.steps[tot_step_e].node.spec.dtype)
@@ -2732,8 +2747,8 @@ def emit_cuda_resident_dynamic_source(
                             )
                         if s == fp16_step:
                             stores.append(
-                                f"{indent}{{ __half2 h0 = __float22half2_rn(make_float2(out_f4_{sl}_0, out_f4_{sl}_1)); "
-                                f"__half2 h1 = __float22half2_rn(make_float2(out_f4_{sl}_2, out_f4_{sl}_3)); "
+                                f"{indent}{{ {lowp_ty2} h0 = {lowp_f2_to_2}(make_float2(out_f4_{sl}_0, out_f4_{sl}_1)); "
+                                f"{lowp_ty2} h1 = {lowp_f2_to_2}(make_float2(out_f4_{sl}_2, out_f4_{sl}_3)); "
                                 f"uint2 u; u.x = *reinterpret_cast<const uint32_t*>(&h0); u.y = *reinterpret_cast<const uint32_t*>(&h1); "
                                 f"reinterpret_cast<uint2*>(fp16_out)[idx4] = u; }}"
                             )
@@ -2985,8 +3000,8 @@ __global__ void __launch_bounds__(256) {kname}(
         )
         smem_slot_args = ", ctx->d_dyn_offsets" if use_offs_ptr else slot_args
         if use_offs_ptr and fused_fp16_info is not None:
-            smem_slot_params += ", __half* __restrict__ fp16_out"
-            smem_slot_args += ", reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset)"
+            smem_slot_params += f", {lowp_ty}* __restrict__ fp16_out"
+            smem_slot_args += f", reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset)"
 
         # Hoist dyn_offs[] into uniform registers ONCE at kernel entry instead of
         # re-reading __ldg(dyn_offs + sl) inside every inner loop!
@@ -3133,7 +3148,7 @@ __global__ void __launch_bounds__(256) {kname}(
                                 )
                         if s == fp16_step:
                             stores.append(
-                                f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + j] = __float2half_rn(val_s);"
+                                f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + j] = {lowp_f_to_1}(val_s);"
                             )
                     inner_block = "\n    ".join(
                         [*pre, f"const float val_s = {val};", *stores]
@@ -3562,7 +3577,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                                     )
                             if s == fp16_step:
                                 stores_sp.append(
-                                    f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + j] = __float2half_rn(val_s);"
+                                    f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + j] = {lowp_f_to_1}(val_s);"
                                 )
                         sync_tail_sp = "\n  __syncwarp(node_mask);" if need_sync else ""
                         if not sp_r:
@@ -3734,7 +3749,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                                 )
                         if s == fp16_step:
                             stores_e.append(
-                                f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = __float2half_rn(val_s);"
+                                f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
                             )
                     if k_split_r == 3:
                         shfl_code = (
@@ -3889,7 +3904,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                             )
                         if s == fp16_step:
                             stores_e.append(
-                                f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = __float2half_rn(val_s);"
+                                f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
                             )
                     if k_split_r == 3:
                         shfl_code = (
@@ -3967,7 +3982,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                         )
                 if s == fp16_step:
                     stores.append(
-                        f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + j] = __float2half_rn(val_s);"
+                        f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + j] = {lowp_f_to_1}(val_s);"
                     )
             inner_block = "\n    ".join([*pre, f"const float val_s = {val};", *stores])
             sync_tail = "\n  __syncwarp(node_mask);" if need_sync else ""
@@ -4348,31 +4363,31 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"static_cast<int>({m_host_expr})" if trans_a else f"{k_g_val}"
                 )
                 if (
-                    use_fp16_gemm
+                    use_lowp_gemm
                     and b_step in fp16_weight_map
                     and a_step in dyn_slot_id
                     and not trans_a
                 ):
                     b16_off, _ = fp16_weight_map[b_step]
                     if a_step in fp16_dyn_steps:
-                        a16_setup = f"      const __half* a16 = reinterpret_cast<const __half*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
+                        a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
                     elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
-                        a16_setup = "      const __half* a16 = reinterpret_cast<const __half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                        a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                         last_fp16_scratch_step = a_step
                     else:
                         a16_setup = (
-                            "      __half* a16 = reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                             f"      const int64_t total_a = static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
-                            f"      {prefix}cast_f32_to_f16_vec<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
                         )
                         last_fp16_scratch_step = a_step
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
       const float alpha = {alpha_val:.9e}f, beta = {beta_val};
-{a16_setup}      const __half* b16 = reinterpret_cast<const __half*>(ctx->fp16_weights_arena + {b16_off}ULL);
+{a16_setup}      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);
       cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_g, {k_g_val},
-                   &alpha, b16, CUDA_R_16F, {ldb_cm}, a16, CUDA_R_16F, {lda_expr},
+                   &alpha, b16, {lowp_cuda_ty}, {ldb_cm}, a16, {lowp_cuda_ty}, {lda_expr},
                    &beta, {c_ptr}, {c_cuda_ty}, {ldc_cm},
                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }}
@@ -4401,33 +4416,33 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"static_cast<int>({m_host_expr})" if trans_a else f"{k_g_val}"
                 )
                 if (
-                    use_fp16_gemm
+                    use_lowp_gemm
                     and b_step in fp16_weight_map
                     and a_step in dyn_slot_id
                 ):
                     b16_off, _ = fp16_weight_map[b_step]
                     if a_step in fp16_dyn_steps:
-                        a16_setup_b2 = f"      const __half* a16 = reinterpret_cast<const __half*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
+                        a16_setup_b2 = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
                     elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
-                        a16_setup_b2 = "      const __half* a16 = reinterpret_cast<const __half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                        a16_setup_b2 = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                         last_fp16_scratch_step = a_step
                     else:
                         a16_setup_b2 = (
                             f"      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
-                            "      __half* a16 = reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
-                            f"      {prefix}cast_f32_to_f16_vec<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
+                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
                         )
                         last_fp16_scratch_step = a_step
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
       const float alpha = {alpha_val:.9e}f, beta = {beta_val};
-{a16_setup_b2}      const __half* b16 = reinterpret_cast<const __half*>(ctx->fp16_weights_arena + {b16_off}ULL);
+{a16_setup_b2}      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);
       cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_g, {k_g_val},
           &alpha,
-          b16, CUDA_R_16F, {ldb_cm}, {k_g_val * n_g_val}LL,
-          a16, CUDA_R_16F, {lda_expr}, static_cast<long long>(M_g) * {k_g_val}LL,
+          b16, {lowp_cuda_ty}, {ldb_cm}, {k_g_val * n_g_val}LL,
+          a16, {lowp_cuda_ty}, {lda_expr}, static_cast<long long>(M_g) * {k_g_val}LL,
           &beta,
           {c_ptr}, {c_cuda_ty}, {ldc_cm}, static_cast<long long>(M_g) * {n_g_val}LL,
           {b_cnt}, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -4458,7 +4473,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     if b_dim.factor == 1
                     else f"({b_dim.factor}LL * ctx->sym_extents[{sym_ids[b_dim.sym]}])"
                 )
-                if use_fp16_gemm and a_step in dyn_slot_id and b_step in dyn_slot_id:
+                if use_lowp_gemm and a_step in dyn_slot_id and b_step in dyn_slot_id:
                     a_is_f16 = a_step in fp16_dyn_steps
                     b_is_f16 = b_step in fp16_dyn_steps
                     a_in_scratch = not a_is_f16 and (
@@ -4467,28 +4482,28 @@ __global__ void __launch_bounds__(256) {kname}(
                     ab_setup_lines: list[str] = []
                     if a_is_f16:
                         ab_setup_lines.append(
-                            f"      const __half* a16 = reinterpret_cast<const __half*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);"
+                            f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);"
                         )
                     elif a_in_scratch:
                         ab_setup_lines.append(
                             f"      const int64_t total_a = static_cast<int64_t>(B_g) * {m_g_val * k_g_val}LL;"
                         )
                         ab_setup_lines.append(
-                            "      __half* a16 = reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
                     else:
                         ab_setup_lines.append(
                             f"      const int64_t total_a = static_cast<int64_t>(B_g) * {m_g_val * k_g_val}LL;"
                         )
                         ab_setup_lines.append(
-                            "      __half* a16 = reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
                         ab_setup_lines.append(
-                            f"      {prefix}cast_f32_to_f16_vec<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
                         )
                     if b_is_f16:
                         ab_setup_lines.append(
-                            f"      const __half* b16 = reinterpret_cast<const __half*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}]);"
+                            f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}]);"
                         )
                         if not a_is_f16:
                             last_fp16_scratch_step = a_step
@@ -4499,14 +4514,14 @@ __global__ void __launch_bounds__(256) {kname}(
                         if a_is_f16:
                             if last_fp16_scratch_step == b_step:
                                 ab_setup_lines.append(
-                                    "      const __half* b16 = reinterpret_cast<const __half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                    f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                                 )
                             else:
                                 ab_setup_lines.append(
-                                    "      __half* b16 = reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                    f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                                 )
                                 ab_setup_lines.append(
-                                    f"      {prefix}cast_f32_to_f16_vec<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
+                                    f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                                 )
                             last_fp16_scratch_step = b_step
                         else:
@@ -4514,10 +4529,10 @@ __global__ void __launch_bounds__(256) {kname}(
                                 "      const int64_t a16_aligned = (total_a + 127LL) & ~127LL;"
                             )
                             ab_setup_lines.append(
-                                "      __half* b16 = a16 + a16_aligned;"
+                                f"      {lowp_ty}* b16 = a16 + a16_aligned;"
                             )
                             ab_setup_lines.append(
-                                f"      {prefix}cast_f32_to_f16_vec<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
+                                f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                             )
                             last_fp16_scratch_step = a_step
                     ab_setup_str = "\n".join(ab_setup_lines) + "\n"
@@ -4528,8 +4543,8 @@ __global__ void __launch_bounds__(256) {kname}(
 {ab_setup_str}      cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, {k_g_val},
           &alpha,
-          b16, CUDA_R_16F, {ldb_cm}, {k_g_val * n_g_val}LL,
-          a16, CUDA_R_16F, {lda_val}, {m_g_val * k_g_val}LL,
+          b16, {lowp_cuda_ty}, {ldb_cm}, {k_g_val * n_g_val}LL,
+          a16, {lowp_cuda_ty}, {lda_val}, {m_g_val * k_g_val}LL,
           &beta,
           {c_ptr}, {c_cuda_ty}, {ldc_cm}, {m_g_val * n_g_val}LL,
           B_g, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -5860,9 +5875,9 @@ __global__ void __launch_bounds__(256) {kname}(
     fp16_conv_stmts = []
     for ch, (off16, elems) in sorted(fp16_weight_map.items()):
         fp16_conv_stmts.append(
-            f"  {prefix}cast_f32_to_f16_vec<<<static_cast<int>(({elems}LL + 1023LL) / 1024LL), 256>>>("
+            f"  {lowp_cast_kname}<<<static_cast<int>(({elems}LL + 1023LL) / 1024LL), 256>>>("
             f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[ch]}ULL), "
-            f"reinterpret_cast<__half*>(ctx->fp16_weights_arena + {off16}ULL), {elems}LL);"
+            f"reinterpret_cast<{lowp_ty}*>(ctx->fp16_weights_arena + {off16}ULL), {elems}LL);"
         )
 
     dyn_spec_init = ",\n  ".join(
@@ -5874,13 +5889,13 @@ __global__ void __launch_bounds__(256) {kname}(
     )
 
     n_sym_id = sym_ids.get("N", -1)
-    if use_fp16_gemm and (fp16_scratch_by_sym or fp16_scratch_static > 0):
+    if use_lowp_gemm and (fp16_scratch_by_sym or fp16_scratch_static > 0):
         need_lines = [
-            f"  size_t fp16_need = {fp16_scratch_static}ULL * sizeof(__half);"
+            f"  size_t fp16_need = {fp16_scratch_static}ULL * sizeof({lowp_ty});"
         ]
         for m_sid, factor in sorted(fp16_scratch_by_sym.items()):
             need_lines.append(
-                f"  fp16_need = std::max<size_t>(fp16_need, (static_cast<size_t>(ctx->sym_extents[{m_sid}]) * static_cast<size_t>({factor}ULL) + {fp16_scratch_pad}ULL) * sizeof(__half));"
+                f"  fp16_need = std::max<size_t>(fp16_need, (static_cast<size_t>(ctx->sym_extents[{m_sid}]) * static_cast<size_t>({factor}ULL) + {fp16_scratch_pad}ULL) * sizeof({lowp_ty}));"
             )
         need_lines.extend(
             [
@@ -5911,6 +5926,31 @@ __global__ void __launch_bounds__(256) {kname}(
     ) + emit_scaled_bilinear("gqc_sb_f64_", dtype="float64", atomic_error=False)
 
     cusolver_include = "#include <cusolverDn.h>\n" if uses_cusolver else ""
+    bf16_include = "#include <cuda_bf16.h>\n" if use_bf16_gemm else ""
+    bf16_cast_kernel = (
+        f"""
+__global__ void __launch_bounds__(256) {prefix}cast_f32_to_bf16_vec(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {{
+  const int64_t i4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t base = i4 * 4LL;
+  if (base + 3LL < n) {{
+    const float4 v = *reinterpret_cast<const float4*>(src + base);
+    __nv_bfloat162 h0 = __float22bfloat162_rn(make_float2(v.x, v.y));
+    __nv_bfloat162 h1 = __float22bfloat162_rn(make_float2(v.z, v.w));
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&h0);
+    u.y = *reinterpret_cast<const uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(dst + base) = u;
+  }} else {{
+    for (int64_t j = base; j < n && j < base + 4LL; ++j) {{
+      dst[j] = __float2bfloat16(src[j]);
+    }}
+  }}
+}}
+"""
+        if use_bf16_gemm
+        else ""
+    )
     cusolver_ctx_fields = (
         "  cusolverDnHandle_t cusolver = nullptr;\n"
         "  void* cusolver_work = nullptr;\n"
@@ -5957,7 +5997,7 @@ __global__ void __launch_bounds__(256) {kname}(
 // Zero LibTorch dependencies; compiles with nvcc -lcublas.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#include <cublas_v2.h>
+{bf16_include}#include <cublas_v2.h>
 {cusolver_include}#include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -6068,6 +6108,7 @@ __global__ void __launch_bounds__(256) {prefix}cast_f32_to_f16_vec(
     }}
   }}
 }}
+{bf16_cast_kernel}
 
 inline float gqc_f16_to_f32_host(uint16_t h) {{
   const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
