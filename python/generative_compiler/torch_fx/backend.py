@@ -1613,6 +1613,86 @@ def build_efh_training_program(
     return prog_train, active
 
 
+def _parse_symint_dim(
+    dim: typing.Any, torch: typing.Any
+) -> tuple[str, int] | None:
+    """Return ``(symbol_name, factor)`` if ``dim`` is a linear ``SymInt``, ``None`` if static int.
+
+    Raises ``NotImplementedError`` for unsupported nonlinear/affine symbolic expressions
+    (e.g. ``s0 + 1`` or ``s0 * s1``) so Dynamo fails cleanly rather than miscompiling.
+    """
+    if isinstance(dim, (int, np.integer)) and not isinstance(dim, bool):
+        return None
+    if not isinstance(dim, torch.SymInt):
+        raise NotImplementedError(
+            f"Unsupported non-integer dimension {dim!r} ({type(dim).__name__}) "
+            "in generative_compiler torch.compile backend"
+        )
+    node = getattr(dim, "node", None)
+    expr = getattr(node, "expr", None)
+    if expr is None:
+        return (str(dim), 1)
+    # Try constant integer hint when SymInt has already simplified to a constant.
+    if getattr(expr, "is_Integer", False):
+        return None
+    if getattr(expr, "is_Symbol", False):
+        return (str(expr), 1)
+    if getattr(expr, "is_Mul", False):
+        coeff, rest = expr.as_coeff_Mul()
+        if getattr(coeff, "is_Integer", False) and int(coeff) > 0 and getattr(rest, "is_Symbol", False):
+            return (str(rest), int(coeff))
+    raise NotImplementedError(
+        f"Unsupported symbolic dimension expression {expr!r} in generative_compiler "
+        "torch.compile backend (only pure SymInt symbols or positive integer multiples k*s are supported)"
+    )
+
+
+def _is_scalar_shape_arg(val: typing.Any, torch: typing.Any) -> bool:
+    """Return True if ``val`` is a scalar SymInt or Python int shape argument from Dynamo."""
+    return isinstance(val, torch.SymInt) or (
+        isinstance(val, (int, np.integer)) and not isinstance(val, bool)
+    )
+
+
+def _pick_distinct_primes(count: int, forbidden: set[int]) -> list[int]:
+    """Return ``count`` distinct primes >= 7 disjoint from ``forbidden``."""
+    out: list[int] = []
+    cand = 7
+    while len(out) < count:
+        if cand not in forbidden and all(cand % d != 0 for d in range(2, int(cand**0.5) + 1)):
+            out.append(cand)
+        cand += 2
+    return out
+
+
+def _infer_index_target_symbols(
+    prog: Program,
+    dynamic_axes: dict[str, dict[int, str | tuple[str, int]]],
+    prime_to_sym: dict[int, str],
+) -> dict[str, str]:
+    """Infer ``index_target_symbols`` for int64 dynamic index inputs used in scatter/select ops."""
+    idx_targets: dict[str, str] = {}
+    if not dynamic_axes or not prime_to_sym:
+        return idx_targets
+    for nd in prog.live_nodes:
+        if nd.op == "runtime_indexed_scatter_add" and len(nd.inputs) >= 2:
+            axes = tuple(int(a) for a in nd.attrs.get("axes", (0,)))
+            for ax, idx_nd in zip(axes, nd.inputs[1:], strict=True):
+                if idx_nd.op == "input":
+                    target_dim = int(nd.spec.shape[ax])
+                    if target_dim in prime_to_sym:
+                        idx_targets[idx_nd.attrs["name"]] = prime_to_sym[target_dim]
+        elif nd.op == "runtime_indexed_select" and len(nd.inputs) >= 2:
+            axes = tuple(int(a) for a in nd.attrs.get("axes", (0,)))
+            src_nd = nd.inputs[0]
+            for ax, idx_nd in zip(axes, nd.inputs[1:], strict=True):
+                if idx_nd.op == "input":
+                    target_dim = int(src_nd.spec.shape[ax])
+                    if target_dim in prime_to_sym:
+                        idx_targets[idx_nd.attrs["name"]] = prime_to_sym[target_dim]
+    return idx_targets
+
+
 def _build_native_torch_callable(
     prog: Program,
     weights: dict[str, np.ndarray],
@@ -1624,22 +1704,65 @@ def _build_native_torch_callable(
     enable_autograd: bool = True,
     target: str = "sm_80",
     cache_dir: str | None = None,
+    dynamic_axes: dict[str, dict[int, str | tuple[str, int]]] | None = None,
+    symbol_order: tuple[str, ...] = (),
+    index_target_symbols: dict[str, str] | None = None,
+    tensor_positions: tuple[int, ...] | None = None,
+    sym_arg_positions: dict[int, str] | None = None,
+    total_orig_args: int | None = None,
+    interpreter_relower_fn: typing.Callable[
+        [tuple[typing.Any, ...]], tuple[Program, dict[str, np.ndarray]]
+    ]
+    | None = None,
 ) -> typing.Callable[..., typing.Any]:
-    """Build a native CPU/CUDA compiled PyTorch callable with autograd VJP bridge."""
+    """Build a native CPU/CUDA compiled PyTorch callable with recursive autograd VJP bridge."""
     torch = _require_torch()
     from ..tensor.native_jit import CompiledDynamicProgram, compile_and_load
 
     opt_prog = optimize(prog)
-    # Track compiled forward & backward runners lazily keyed by device kind ("cpu"|"cuda")
-    # and differentiable input mask so repeated calls hit cached native .so handles.
+    dyn_axes_map: dict[str, dict[int, str | tuple[str, int]]] = dict(dynamic_axes or {})
+    sym_order_t: tuple[str, ...] = tuple(symbol_order)
+    idx_tgt_map: dict[str, str] = dict(index_target_symbols or {})
+    t_positions: tuple[int, ...] = (
+        tuple(tensor_positions)
+        if tensor_positions is not None
+        else tuple(range(len(input_names)))
+    )
+    s_positions: dict[int, str] = dict(sym_arg_positions or {})
+    n_expected_args = (
+        int(total_orig_args)
+        if total_orig_args is not None
+        else len(t_positions) + len(s_positions)
+    )
+
+    # Track compiled forward, backward, higher-order backward, and execution provenance.
     fwd_cache: dict[str, CompiledDynamicProgram | None] = {}
+    fwd_fallback_reason: dict[str, str | None] = {}
     bwd_cache: dict[
         tuple[str, tuple[int, ...], tuple[int, ...]],
-        tuple[Program, CompiledDynamicProgram | None, tuple[str, ...], tuple[str, ...]],
+        tuple[Program, CompiledDynamicProgram | None, tuple[str, ...], tuple[str, ...], dict[str, dict[int, str | tuple[str, int]]]],
     ] = {}
+    bwd_fallback_reason: dict[tuple[str, tuple[int, ...], tuple[int, ...]], str | None] = {}
+    bwd_diff_callable_cache: dict[
+        tuple[str, tuple[int, ...], tuple[int, ...]],
+        typing.Callable[..., typing.Any],
+    ] = {}
+    interp_shape_cache: dict[tuple[typing.Any, ...], tuple[Program, dict[str, np.ndarray]]] = {}
+    last_execution: dict[str, dict[str, typing.Any]] = {}
+
+    def _effective_precision(program_ref: Program) -> str:
+        dts = sorted(
+            {
+                nd.spec.dtype
+                for nd in program_ref.live_nodes
+                if nd.spec.dtype in ("float32", "float64", "complex64", "complex128")
+            }
+        )
+        return ",".join(dts) if dts else "none"
 
     def _get_fwd_runner(dev_kind: str) -> CompiledDynamicProgram | None:
         if execution == "interpreter":
+            fwd_fallback_reason[dev_kind] = "requested_interpreter"
             return None
         chosen = dev_kind if execution == "auto" else (
             "cuda" if execution == "native_cuda" else "cpu"
@@ -1650,14 +1773,19 @@ def _build_native_torch_callable(
             runner = compile_and_load(
                 opt_prog,
                 backend=chosen,  # type: ignore[arg-type]
+                dynamic_axes=dyn_axes_map or None,
+                symbol_order=sym_order_t,
                 weight_feeds=weights,
+                index_target_symbols=idx_tgt_map or None,
                 target=target,
                 cache_dir=cache_dir,
             )
-        except Exception:
+            fwd_fallback_reason[chosen] = None
+        except Exception as exc:
             if execution != "auto":
                 raise
             runner = None
+            fwd_fallback_reason[chosen] = f"{type(exc).__name__}: {exc}"
         fwd_cache[chosen] = runner
         return runner
 
@@ -1668,14 +1796,37 @@ def _build_native_torch_callable(
         feed_tensors: tuple[typing.Any, ...],
         req_out_names: tuple[str, ...],
         dev: typing.Any,
+        *,
+        sym_overrides: dict[str, int] | None = None,
+        phase: str = "forward",
+        fallback_reason: str | None = None,
+        orig_runtime_args: tuple[typing.Any, ...] | None = None,
     ) -> list[typing.Any]:
         if runner is None:
+            active_prog = program_ref
+            active_weights = weights
+            if (
+                phase == "forward"
+                and sym_order_t
+                and interpreter_relower_fn is not None
+                and orig_runtime_args is not None
+            ):
+                shape_key = tuple(
+                    (tuple(int(d) for d in a.shape), str(a.dtype))
+                    if isinstance(a, torch.Tensor)
+                    else ("scalar", int(a))
+                    for a in orig_runtime_args
+                )
+                if shape_key not in interp_shape_cache:
+                    interp_shape_cache[shape_key] = interpreter_relower_fn(orig_runtime_args)
+                active_prog, active_weights = interp_shape_cache[shape_key]
+
             in_dtypes = {
                 nd.attrs["name"]: nd.spec.dtype
-                for nd in program_ref.live_nodes
+                for nd in active_prog.live_nodes
                 if nd.op == "input"
             }
-            feeds: dict[str, np.ndarray] = dict(weights)
+            feeds: dict[str, np.ndarray] = dict(active_weights)
             for nm, arg in zip(feed_names, feed_tensors, strict=True):
                 if nm not in in_dtypes:
                     continue
@@ -1687,7 +1838,12 @@ def _build_native_torch_callable(
                     feeds[nm] = np.asarray(t_cpu.numpy(), dtype=np.dtype(exp_dt))
                 else:
                     feeds[nm] = np.asarray(arg, dtype=np.dtype(exp_dt))
-            res = execute(program_ref, feeds)
+            res = execute(active_prog, feeds)
+            last_execution[phase] = {
+                "selected_backend": "interpreter",
+                "fallback_reason": fallback_reason,
+                "effective_precision": _effective_precision(active_prog),
+            }
             return [
                 torch.as_tensor(np.asarray(res.outputs[k]), device=dev)
                 for k in req_out_names
@@ -1696,6 +1852,7 @@ def _build_native_torch_callable(
         is_cuda_runner = runner.backend == "cuda"
         keepalive: list[typing.Any] = []
         in_ptrs: dict[str, tuple[int, int, bool]] = {}
+        runtime_shapes: dict[str, tuple[int, ...]] = {}
         for nm, arg in zip(feed_names, feed_tensors, strict=True):
             if nm not in runner.manifest["dynamic_inputs"]:
                 continue
@@ -1708,6 +1865,7 @@ def _build_native_torch_callable(
             }[exp_dtype]
             if isinstance(arg, torch.Tensor):
                 t = arg.detach()
+                runtime_shapes[nm] = tuple(int(d) for d in t.shape)
                 if is_cuda_runner and t.is_cuda:
                     if t.dtype != torch_dt:
                         t = t.to(dtype=torch_dt)
@@ -1720,14 +1878,21 @@ def _build_native_torch_callable(
                     in_ptrs[nm] = (int(t.data_ptr()), int(t.numel() * t.element_size()), False)
             else:
                 arr = np.ascontiguousarray(arg, dtype=np.dtype(exp_dtype))
+                runtime_shapes[nm] = tuple(int(d) for d in arr.shape)
                 keepalive.append(arr)
                 in_ptrs[nm] = (int(arr.ctypes.data), int(arr.nbytes), False)
 
+        sym_vals = (
+            runner.infer_sym_extents(runtime_shapes, sym_overrides)
+            if runner.symbol_order
+            else ()
+        )
         out_tensors: list[typing.Any] = []
         out_ptrs: dict[str, tuple[int, int, bool]] = {}
         out_dev = dev if (is_cuda_runner and dev is not None and dev.type == "cuda") else torch.device("cpu")
         for k in req_out_names:
-            shp, exp_dtype = runner.output_specs[k]
+            _, exp_dtype = runner.output_specs[k]
+            shp = runner.output_shape(k, sym_vals)
             torch_dt = {
                 "float32": torch.float32,
                 "float64": torch.float64,
@@ -1745,7 +1910,12 @@ def _build_native_torch_callable(
         stream = 0
         if is_cuda_runner and out_dev.type == "cuda":
             stream = int(torch.cuda.current_stream(out_dev).cuda_stream)
-        runner.run_raw_ptrs(in_ptrs, out_ptrs, sym_extents=(), stream=stream, sync=True)
+        runner.run_raw_ptrs(in_ptrs, out_ptrs, sym_extents=sym_vals, stream=stream, sync=True)
+        last_execution[phase] = {
+            "selected_backend": f"native_{runner.backend}",
+            "fallback_reason": None,
+            "effective_precision": _effective_precision(program_ref),
+        }
         if dev is not None and out_dev != dev:
             out_tensors = [t.to(device=dev) for t in out_tensors]
         return out_tensors
@@ -1754,7 +1924,13 @@ def _build_native_torch_callable(
         dev_kind: str,
         diff_indices: tuple[int, ...],
         active_out_indices: tuple[int, ...],
-    ) -> tuple[Program, CompiledDynamicProgram | None, tuple[str, ...], tuple[str, ...]]:
+    ) -> tuple[
+        Program,
+        CompiledDynamicProgram | None,
+        tuple[str, ...],
+        tuple[str, ...],
+        dict[str, dict[int, str | tuple[str, int]]],
+    ]:
         key = (dev_kind, diff_indices, active_out_indices)
         if key in bwd_cache:
             return bwd_cache[key]
@@ -1777,7 +1953,38 @@ def _build_native_torch_callable(
             next(g for g, orig in vjp_res.output_map.items() if orig == nm)
             for nm in diff_names
         )
+        # Propagate dynamic axes onto both primal inputs and seed inputs in bwd_prog.
+        bwd_dyn_axes: dict[str, dict[int, str | tuple[str, int]]] = {}
+        live_bwd_ins = {
+            nd.attrs["name"]: nd for nd in bwd_prog.live_nodes if nd.op == "input"
+        }
+        for nm, ax_map in dyn_axes_map.items():
+            if nm in live_bwd_ins:
+                bwd_dyn_axes[nm] = dict(ax_map)
+        # Also map any dynamic axes on seed inputs by matching prime extents from fwd outputs.
+        if sym_order_t:
+            fwd_runner_ref = fwd_cache.get(
+                dev_kind if execution == "auto" else ("cuda" if execution == "native_cuda" else "cpu")
+            )
+            if fwd_runner_ref is not None:
+                for seed_nm, orig_out_nm in zip(seed_names, seed_out_names, strict=True):
+                    if seed_nm not in live_bwd_ins:
+                        continue
+                    out_meta = fwd_runner_ref.manifest["outputs"].get(orig_out_nm, {})
+                    sym_shp = out_meta.get("sym_shape", ())
+                    ax_m: dict[int, str | tuple[str, int]] = {}
+                    for ax_i, entry in enumerate(sym_shp):
+                        if isinstance(entry, str):
+                            if "*" in entry:
+                                fac_s, sym_s = entry.split("*", 1)
+                                ax_m[ax_i] = (sym_s, int(fac_s))
+                            else:
+                                ax_m[ax_i] = entry
+                    if ax_m:
+                        bwd_dyn_axes[seed_nm] = ax_m
+
         bwd_runner: CompiledDynamicProgram | None = None
+        bwd_fb: str | None = "requested_interpreter" if execution == "interpreter" else None
         if execution != "interpreter":
             chosen = dev_kind if execution == "auto" else (
                 "cuda" if execution == "native_cuda" else "cpu"
@@ -1786,52 +1993,86 @@ def _build_native_torch_callable(
                 bwd_runner = compile_and_load(
                     bwd_prog,
                     backend=chosen,  # type: ignore[arg-type]
+                    dynamic_axes=bwd_dyn_axes or None,
+                    symbol_order=sym_order_t,
                     weight_feeds=weights,
+                    index_target_symbols=idx_tgt_map or None,
                     target=target,
                     cache_dir=cache_dir,
                 )
-            except Exception:
+                bwd_fb = None
+            except Exception as exc:
                 if execution != "auto":
                     raise
                 bwd_runner = None
-        entry = (bwd_prog, bwd_runner, seed_names, grad_out_names)
+                bwd_fb = f"{type(exc).__name__}: {exc}"
+        bwd_fallback_reason[key] = bwd_fb
+        entry = (bwd_prog, bwd_runner, seed_names, grad_out_names, bwd_dyn_axes)
         bwd_cache[key] = entry
         return entry
+
+    def _split_runtime_args(
+        runtime_args: tuple[typing.Any, ...],
+    ) -> tuple[tuple[typing.Any, ...], dict[str, int]]:
+        if not s_positions and len(t_positions) == len(runtime_args):
+            return runtime_args, {}
+        tensor_vals = tuple(runtime_args[i] for i in t_positions)
+        sym_ovr = {
+            sym: int(runtime_args[pos])
+            for pos, sym in s_positions.items()
+            if sym in sym_order_t
+        }
+        return tensor_vals, sym_ovr
 
     class _TensorIRAutogradFn(torch.autograd.Function):
         @staticmethod
         def forward(ctx: typing.Any, *runtime_args: typing.Any) -> typing.Any:
+            tensor_vals, sym_ovr = _split_runtime_args(runtime_args)
             dev = next(
-                (a.device for a in runtime_args if isinstance(a, torch.Tensor)),
+                (a.device for a in tensor_vals if isinstance(a, torch.Tensor)),
                 torch.device("cpu"),
             )
             dev_kind = "cuda" if dev.type == "cuda" else "cpu"
             runner = _get_fwd_runner(dev_kind)
+            chosen_key = dev_kind if execution == "auto" else (
+                "cuda" if execution == "native_cuda" else "cpu"
+            )
             outs = _run_compiled(
-                runner, opt_prog, input_names, runtime_args, out_names, dev
+                runner,
+                opt_prog,
+                input_names,
+                tensor_vals,
+                out_names,
+                dev,
+                sym_overrides=sym_ovr or None,
+                phase="forward",
+                fallback_reason=fwd_fallback_reason.get(chosen_key),
+                orig_runtime_args=runtime_args,
             )
             ctx.dev = dev
             ctx.dev_kind = dev_kind
+            ctx.sym_ovr = sym_ovr
             live_opt_ins = {
                 nd.attrs["name"] for nd in opt_prog.nodes if nd.op == "input"
             }
             ctx.diff_indices = tuple(
                 i
-                for i, a in enumerate(runtime_args)
+                for i, a in enumerate(tensor_vals)
                 if isinstance(a, torch.Tensor)
                 and a.requires_grad
                 and input_names[i] in live_opt_ins
             )
-            ctx.n_args = len(runtime_args)
+            ctx.n_tensor_args = len(tensor_vals)
+            ctx.n_orig_args = len(runtime_args)
             ctx.save_for_backward(
-                *(a for a in runtime_args if isinstance(a, torch.Tensor))
+                *(a for a in tensor_vals if isinstance(a, torch.Tensor))
             )
-            ctx.tensor_positions = tuple(
-                i for i, a in enumerate(runtime_args) if isinstance(a, torch.Tensor)
+            ctx.inner_tensor_positions = tuple(
+                i for i, a in enumerate(tensor_vals) if isinstance(a, torch.Tensor)
             )
-            ctx.non_tensor_args = {
+            ctx.inner_non_tensor_args = {
                 i: a
-                for i, a in enumerate(runtime_args)
+                for i, a in enumerate(tensor_vals)
                 if not isinstance(a, torch.Tensor)
             }
             return tuple(outs)
@@ -1840,21 +2081,27 @@ def _build_native_torch_callable(
         def backward(ctx: typing.Any, *grad_outputs: typing.Any) -> tuple[typing.Any, ...]:
             diff_indices: tuple[int, ...] = ctx.diff_indices
             if not diff_indices:
-                return tuple(None for _ in range(ctx.n_args))
+                return tuple(None for _ in range(ctx.n_orig_args))
             active_out_indices = tuple(
                 i for i, g in enumerate(grad_outputs) if g is not None
             )
             if not active_out_indices:
-                return tuple(None for _ in range(ctx.n_args))
+                return tuple(None for _ in range(ctx.n_orig_args))
 
-            bwd_prog, bwd_runner, seed_names, grad_out_names = _get_bwd_plan(
-                ctx.dev_kind, diff_indices, active_out_indices
-            )
+            try:
+                bwd_prog, bwd_runner, seed_names, grad_out_names, bwd_dyn_axes = _get_bwd_plan(
+                    ctx.dev_kind, diff_indices, active_out_indices
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"generative_compiler backward derivation failed: {exc}"
+                ) from exc
+
             saved = ctx.saved_tensors
-            reconstructed: list[typing.Any] = [None] * ctx.n_args
-            for pos, t in zip(ctx.tensor_positions, saved, strict=True):
+            reconstructed: list[typing.Any] = [None] * ctx.n_tensor_args
+            for pos, t in zip(ctx.inner_tensor_positions, saved, strict=True):
                 reconstructed[pos] = t
-            for pos, v in ctx.non_tensor_args.items():
+            for pos, v in ctx.inner_non_tensor_args.items():
                 reconstructed[pos] = v
 
             bwd_feed_names = (*input_names, *seed_names)
@@ -1862,41 +2109,99 @@ def _build_native_torch_callable(
                 *reconstructed,
                 *(grad_outputs[i] for i in active_out_indices),
             )
-            grads = _run_compiled(
-                bwd_runner,
-                bwd_prog,
-                bwd_feed_names,
-                bwd_feed_vals,
-                grad_out_names,
-                ctx.dev,
-            )
-            out_grads: list[typing.Any] = [None] * ctx.n_args
+
+            # Issue #32: when create_graph=True, PyTorch enables grad inside backward().
+            # Recurse through a compiled differentiable TensorIR callable for bwd_prog so
+            # both primal inputs and upstream cotangents keep full higher-order autograd!
+            if torch.is_grad_enabled() and any(
+                isinstance(v, torch.Tensor) and v.requires_grad for v in bwd_feed_vals
+            ):
+                bwd_key = (ctx.dev_kind, diff_indices, active_out_indices)
+                bwd_callable = bwd_diff_callable_cache.get(bwd_key)
+                if bwd_callable is None:
+                    bwd_callable = _build_native_torch_callable(
+                        bwd_prog,
+                        weights,
+                        bwd_feed_names,
+                        grad_out_names,
+                        returns_tuple=True,
+                        execution=execution,
+                        enable_autograd=True,
+                        target=target,
+                        cache_dir=cache_dir,
+                        dynamic_axes=bwd_dyn_axes or None,
+                        symbol_order=sym_order_t,
+                        index_target_symbols=idx_tgt_map or None,
+                    )
+                    bwd_diff_callable_cache[bwd_key] = bwd_callable
+                try:
+                    grads = list(bwd_callable(*bwd_feed_vals))
+                except Exception as exc:
+                    raise RuntimeError(
+                        "generative_compiler higher-order backward (create_graph=True) "
+                        f"failed: {exc}"
+                    ) from exc
+                bwd_exec = getattr(bwd_callable, "_generative_compiler_last_execution", {})
+                if "forward" in bwd_exec:
+                    last_execution["backward"] = dict(bwd_exec["forward"])
+            else:
+                bwd_key = (ctx.dev_kind, diff_indices, active_out_indices)
+                grads = _run_compiled(
+                    bwd_runner,
+                    bwd_prog,
+                    bwd_feed_names,
+                    bwd_feed_vals,
+                    grad_out_names,
+                    ctx.dev,
+                    sym_overrides=ctx.sym_ovr or None,
+                    phase="backward",
+                    fallback_reason=bwd_fallback_reason.get(bwd_key),
+                )
+
+            out_grads_orig: list[typing.Any] = [None] * ctx.n_orig_args
             for idx, g in zip(diff_indices, grads, strict=True):
                 orig = reconstructed[idx]
                 if isinstance(orig, torch.Tensor) and g.dtype != orig.dtype:
                     g = g.to(dtype=orig.dtype)
-                out_grads[idx] = g
-            return tuple(out_grads)
+                out_grads_orig[t_positions[idx]] = g
+            return tuple(out_grads_orig)
 
     def _compiled(*runtime_args: typing.Any) -> typing.Any:
+        if len(runtime_args) != n_expected_args:
+            raise ValueError(
+                f"Expected {n_expected_args} arguments, got {len(runtime_args)}"
+            )
+        tensor_vals, sym_ovr = _split_runtime_args(runtime_args)
         needs_grad = (
             enable_autograd
             and torch.is_grad_enabled()
             and any(
-                isinstance(a, torch.Tensor) and a.requires_grad for a in runtime_args
+                isinstance(a, torch.Tensor) and a.requires_grad for a in tensor_vals
             )
         )
         if needs_grad:
             outs = list(_TensorIRAutogradFn.apply(*runtime_args))
         else:
             dev = next(
-                (a.device for a in runtime_args if isinstance(a, torch.Tensor)),
+                (a.device for a in tensor_vals if isinstance(a, torch.Tensor)),
                 torch.device("cpu"),
             )
             dev_kind = "cuda" if dev.type == "cuda" else "cpu"
             runner = _get_fwd_runner(dev_kind)
+            chosen_key = dev_kind if execution == "auto" else (
+                "cuda" if execution == "native_cuda" else "cpu"
+            )
             outs = _run_compiled(
-                runner, opt_prog, input_names, runtime_args, out_names, dev
+                runner,
+                opt_prog,
+                input_names,
+                tensor_vals,
+                out_names,
+                dev,
+                sym_overrides=sym_ovr or None,
+                phase="forward",
+                fallback_reason=fwd_fallback_reason.get(chosen_key),
+                orig_runtime_args=runtime_args,
             )
         if returns_tuple:
             return tuple(outs)
@@ -1904,6 +2209,7 @@ def _build_native_torch_callable(
 
     _compiled._generative_compiler_program = opt_prog  # type: ignore[attr-defined]
     _compiled._generative_compiler_fwd_cache = fwd_cache  # type: ignore[attr-defined]
+    _compiled._generative_compiler_last_execution = last_execution  # type: ignore[attr-defined]
     return _compiled
 
 
@@ -1935,7 +2241,7 @@ def make_torch_compile_backend(
     enable_autograd:
         When ``True`` (default), inputs with ``requires_grad=True`` run through
         a ``torch.autograd.Function`` bridge backed by compiled reverse-mode
-        TensorIR VJP programs.
+        TensorIR VJP programs (supporting ``create_graph=True`` higher-order AD).
     """
     if execution not in ("auto", "native_cpu", "native_cuda", "interpreter"):
         raise ValueError(
@@ -1946,23 +2252,198 @@ def make_torch_compile_backend(
     def _backend(
         gm: typing.Any, example_inputs: list[typing.Any]
     ) -> typing.Callable[..., typing.Any]:
-        input_names = tuple(f"in_{i}" for i in range(len(example_inputs)))
+        torch = _require_torch()
+
+        # Issue #31: Separate scalar SymInt/int shape inputs from tensor buffers while
+        # preserving original argument order, and map symbolic tensor dimensions onto
+        # distinct prime trace extents + TensorIR dynamic_axes!
+        sym_arg_positions: dict[int, str] = {}
+        tensor_positions: list[int] = []
+        raw_tensor_examples: list[typing.Any] = []
+        seen_symbols: list[str] = []
+        static_dims: set[int] = set()
+        tensor_sym_dims: list[dict[int, tuple[str, int]]] = []
+
+        # Inspect FX placeholder FakeTensor metadata (`node.meta["val"].shape`) when available,
+        # because TorchDynamo passes concrete shapes on `example_inputs` while placing the
+        # true `torch.SymInt` dimensions on the placeholder `FakeTensor`s!
+        placeholders = [
+            nd for nd in gm.graph.nodes if nd.op == "placeholder"
+        ] if hasattr(gm, "graph") else []
+
+        for pos, ex in enumerate(example_inputs):
+            meta = (
+                placeholders[pos].meta
+                if pos < len(placeholders) and hasattr(placeholders[pos], "meta")
+                else {}
+            )
+            meta_val = meta.get("example_value", meta.get("val"))
+            if _is_scalar_shape_arg(ex, torch) or _is_scalar_shape_arg(meta_val, torch):
+                src_sym = meta_val if _is_scalar_shape_arg(meta_val, torch) else ex
+                parsed = _parse_symint_dim(src_sym, torch)
+                if parsed is not None:
+                    sym_name, fac = parsed
+                    if fac != 1:
+                        raise NotImplementedError(
+                            f"Scaled scalar SymInt argument {src_sym!r} is not supported"
+                        )
+                    sym_arg_positions[pos] = sym_name
+                    if sym_name not in seen_symbols:
+                        seen_symbols.append(sym_name)
+                else:
+                    sym_name = f"const_arg_{pos}"
+                    sym_arg_positions[pos] = sym_name
+            elif isinstance(ex, torch.Tensor):
+                tensor_positions.append(pos)
+                raw_tensor_examples.append(ex)
+                shp_src = (
+                    meta_val.shape
+                    if isinstance(meta_val, torch.Tensor) and len(meta_val.shape) == len(ex.shape)
+                    else ex.shape
+                )
+                ax_map: dict[int, tuple[str, int]] = {}
+                for ax, dim in enumerate(shp_src):
+                    parsed = _parse_symint_dim(dim, torch)
+                    if parsed is None:
+                        static_dims.add(int(dim))
+                    else:
+                        sym_name, fac = parsed
+                        ax_map[ax] = (sym_name, fac)
+                        if sym_name not in seen_symbols:
+                            seen_symbols.append(sym_name)
+                tensor_sym_dims.append(ax_map)
+            else:
+                raise NotImplementedError(
+                    f"Unsupported example input type {type(ex).__name__} at position {pos} "
+                    "in generative_compiler torch.compile backend"
+                )
+
+        input_names = tuple(f"in_{i}" for i in range(len(tensor_positions)))
+        used_tensor_syms = {
+            sname
+            for ax_map in tensor_sym_dims
+            for (sname, _fac) in ax_map.values()
+        }
+        symbol_order = tuple(s for s in seen_symbols if s in used_tensor_syms)
+
+        if not symbol_order and not sym_arg_positions:
+            prog, tr = lower_fx_to_tensor_ir(
+                gm,
+                tuple(raw_tensor_examples),
+                input_names=input_names,
+                default_float_dtype=default_float_dtype,
+            )
+            returns_tuple = "out_0" in prog.outputs
+            out_names = (
+                tuple(f"out_{i}" for i in range(len(prog.outputs)))
+                if returns_tuple
+                else tuple(prog.outputs.keys())
+            )
+            return _build_native_torch_callable(
+                prog,
+                dict(tr.weights),
+                input_names,
+                out_names,
+                returns_tuple=returns_tuple,
+                execution=execution,
+                enable_autograd=enable_autograd,
+                target=target,
+                cache_dir=cache_dir,
+            )
+
+        # Assign a distinct prime concrete trace extent to each symbolic dimension.
+        primes = _pick_distinct_primes(len(symbol_order), static_dims)
+        sym_to_prime = dict(zip(symbol_order, primes, strict=True))
+        prime_to_sym = {p: s for s, p in sym_to_prime.items()}
+
+        dynamic_axes: dict[str, dict[int, str | tuple[str, int]]] = {}
+        concrete_tensor_examples: list[typing.Any] = []
+        for t_idx, (ex, ax_map) in enumerate(
+            zip(raw_tensor_examples, tensor_sym_dims, strict=True)
+        ):
+            t_name = input_names[t_idx]
+            concrete_shape: list[int] = []
+            for ax, dim in enumerate(ex.shape):
+                if ax in ax_map:
+                    sname, fac = ax_map[ax]
+                    concrete_shape.append(sym_to_prime[sname] * fac)
+                else:
+                    concrete_shape.append(int(dim))
+            if ax_map:
+                dynamic_axes[t_name] = {
+                    ax: (sname if fac == 1 else (sname, fac))
+                    for ax, (sname, fac) in ax_map.items()
+                }
+            # Construct concrete CPU trace tensors with valid zero values (valid indices for int64!).
+            concrete_tensor_examples.append(
+                torch.zeros(tuple(concrete_shape), dtype=ex.dtype, device="cpu")
+            )
+
+        const_scalar_vals = {
+            pos: (
+                sym_to_prime[sname]
+                if sname in sym_to_prime
+                else int(example_inputs[pos])
+            )
+            for pos, sname in sym_arg_positions.items()
+        }
+        total_args = len(example_inputs)
+
+        def _wrapped_gm(*t_args: typing.Any) -> typing.Any:
+            full_args: list[typing.Any] = [None] * total_args
+            for pos, val in const_scalar_vals.items():
+                full_args[pos] = val
+            for pos, t_val in zip(tensor_positions, t_args, strict=True):
+                full_args[pos] = t_val
+            return gm(*full_args)
+
         prog, tr = lower_fx_to_tensor_ir(
-            gm,
-            tuple(example_inputs),
+            _wrapped_gm,
+            tuple(concrete_tensor_examples),
             input_names=input_names,
             default_float_dtype=default_float_dtype,
         )
-        # Preserve TorchDynamo's exact output arity and container contract:
-        # Dynamo FX graphs always return a tuple (even for a single output),
-        # and Program.outputs is sorted lexicographically so we reconstruct
-        # numeric out_0..out_{k-1} order explicitly.
-        returns_tuple = "out_0" in prog.outputs
-        if returns_tuple:
-            out_names = tuple(f"out_{i}" for i in range(len(prog.outputs)))
-        else:
-            out_names = tuple(prog.outputs.keys())
+        index_target_symbols = _infer_index_target_symbols(
+            prog, dynamic_axes, prime_to_sym
+        )
 
+        def _relower_for_interpreter(
+            rt_args: tuple[typing.Any, ...],
+        ) -> tuple[Program, dict[str, np.ndarray]]:
+            rt_scalars = {
+                pos: int(rt_args[pos]) for pos in sym_arg_positions
+            }
+            rt_tensors = tuple(
+                torch.zeros(
+                    tuple(int(d) for d in rt_args[pos].shape),
+                    dtype=rt_args[pos].dtype,
+                    device="cpu",
+                )
+                for pos in tensor_positions
+            )
+
+            def _rt_wrapped(*t_args: typing.Any) -> typing.Any:
+                full: list[typing.Any] = [None] * total_args
+                for pos, val in rt_scalars.items():
+                    full[pos] = val
+                for pos, t_val in zip(tensor_positions, t_args, strict=True):
+                    full[pos] = t_val
+                return gm(*full)
+
+            p_rt, tr_rt = lower_fx_to_tensor_ir(
+                _rt_wrapped,
+                rt_tensors,
+                input_names=input_names,
+                default_float_dtype=default_float_dtype,
+            )
+            return optimize(p_rt), dict(tr_rt.weights)
+
+        returns_tuple = "out_0" in prog.outputs
+        out_names = (
+            tuple(f"out_{i}" for i in range(len(prog.outputs)))
+            if returns_tuple
+            else tuple(prog.outputs.keys())
+        )
         return _build_native_torch_callable(
             prog,
             dict(tr.weights),
@@ -1973,6 +2454,15 @@ def make_torch_compile_backend(
             enable_autograd=enable_autograd,
             target=target,
             cache_dir=cache_dir,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            index_target_symbols=index_target_symbols,
+            tensor_positions=tuple(tensor_positions),
+            sym_arg_positions={
+                pos: sname for pos, sname in sym_arg_positions.items() if sname in sym_to_prime
+            },
+            total_orig_args=total_args,
+            interpreter_relower_fn=_relower_for_interpreter,
         )
 
     return _backend
