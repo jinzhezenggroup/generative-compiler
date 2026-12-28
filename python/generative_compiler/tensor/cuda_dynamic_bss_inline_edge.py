@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
 
-from .cpu_resident_dynamic_emit import SymDim
+from .dynamic_symbolic import SymDim
 
 if typing.TYPE_CHECKING:
     import numpy as np  # noqa: TID251

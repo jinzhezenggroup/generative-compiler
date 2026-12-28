@@ -25,7 +25,7 @@ import typing
 from dataclasses import dataclass
 from fractions import Fraction
 
-from .cpu_resident_dynamic_emit import SymDim, _sym_product
+from .dynamic_symbolic import SymDim, _sym_product
 
 
 @dataclass(frozen=True)

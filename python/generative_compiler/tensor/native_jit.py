@@ -26,14 +26,14 @@ import numpy as np
 from generative_compiler.common.cuda_target import normalize_cuda_architecture
 from generative_compiler.common.paths import asset_path
 
-from .cpu_resident_dynamic_emit import _parse_dynamic_axis_spec
 from .dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE, compile_dynamic_program
+from .dynamic_symbolic import _parse_dynamic_axis_spec
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from .cpu_resident_dynamic_emit import DynamicAxisSpec
     from .cuda_plan import TensorSchedule
+    from .dynamic_symbolic import DynamicAxisSpec
     from .program import Program
 
 
