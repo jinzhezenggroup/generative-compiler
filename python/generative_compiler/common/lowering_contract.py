@@ -376,9 +376,12 @@ class LoweringCost:
         if self.kind not in ("measured", "estimated"):
             raise ValueError("unknown lowering cost evidence kind")
         for label, value in asdict(self).items():
-            if label not in ("source", "kind") and (
-                value is not None or not label.endswith("_ns")
-            ):
+            if label in ("source", "kind"):
+                continue
+            if value is None:
+                if not label.endswith("_ns"):
+                    raise ValueError(f"{label} must be an integer")
+            else:
                 checked_bytes(value, label)
 
     @property

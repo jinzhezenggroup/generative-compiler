@@ -8,6 +8,8 @@ runtime residual-producing requests need a different executable implementation.
 
 from __future__ import annotations
 
+import typing
+
 from .backend import TargetInfo
 from .library import LibraryRequest
 from .lowering_contract import (
@@ -118,6 +120,25 @@ def ordinary_eigh_portfolio(
     )
     assert request.scientific_identity is not None
     compilation = CompilationIdentity(request.scientific_identity, source_identity)
+    provider_specs: tuple[
+        tuple[
+            str,
+            typing.Literal["generated", "library", "runtime"],
+            str,
+            str,
+            bool,
+        ],
+        ...,
+    ] = (
+        (
+            "native.cuda",
+            "runtime",
+            "small-symmetric-eigh",
+            source_identity,
+            True,
+        ),
+        ("cusolver", "library", "xsyevd", "runtime-query-required", False),
+    )
     candidates = tuple(
         LoweringCandidate(
             request,
@@ -133,16 +154,7 @@ def ordinary_eigh_portfolio(
             ),
             target=target,
         )
-        for provider, kind, algorithm, version, capture in (
-            (
-                "native.cuda",
-                "runtime",
-                "small-symmetric-eigh",
-                source_identity,
-                True,
-            ),
-            ("cusolver", "library", "xsyevd", "runtime-query-required", False),
-        )
+        for provider, kind, algorithm, version, capture in provider_specs
     )
     return request, candidates, target, compilation
 
