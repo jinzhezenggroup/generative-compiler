@@ -125,6 +125,8 @@ def test_torch_compile_native_cpu_multi_output_and_modes(tmp_path: Path) -> None
     a = torch.randn(4, 5, dtype=torch.float32, requires_grad=True)
     b = torch.randn(5, 3, dtype=torch.float32, requires_grad=True)
 
+    from generative_compiler.torch_fx import get_last_torch_compile_execution
+
     ref_z, ref_s = fn(a.detach(), b.detach())
     for mode in ("auto", "native_cpu", "interpreter"):
         comp = torch.compile(
@@ -138,6 +140,17 @@ def test_torch_compile_native_cpu_multi_output_and_modes(tmp_path: Path) -> None
         torch.testing.assert_close(z, ref_z, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(s, ref_s, atol=1e-5, rtol=1e-5)
         (z.sum() + 0.5 * s.sum()).backward()
+
+        exec_meta = get_last_torch_compile_execution()
+        if mode in ("auto", "native_cpu"):
+            assert exec_meta["forward"]["selected_backend"] == "native_cpu"
+            assert exec_meta["forward"]["fallback_reason"] is None
+            assert exec_meta["backward"]["selected_backend"] == "native_cpu"
+            assert exec_meta["backward"]["fallback_reason"] is None
+        else:
+            assert exec_meta["forward"]["selected_backend"] == "interpreter"
+            assert exec_meta["forward"]["fallback_reason"] == "requested_interpreter"
+            assert exec_meta["backward"]["selected_backend"] == "interpreter"
 
         a_e = a.detach().clone().requires_grad_(True)
         b_e = b.detach().clone().requires_grad_(True)

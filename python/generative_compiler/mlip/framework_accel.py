@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .native_pair_runtime import compile_fused_pair_kernel
 from .spatial_cutoff_lowering import (
     AllPairsCutoffMatch,
     build_spatial_cell_list_csr,
@@ -37,6 +38,11 @@ class _CompiledEdgeKernel:
     manifest: dict[str, typing.Any]
     eval_np_fn: typing.Callable[[np.ndarray, np.ndarray | None], tuple[float, np.ndarray]]
     close_fn: typing.Callable[[], None] | None = None
+    ffi_target_name: str | None = None
+    ffi_platform: str | None = None
+    eval_cuda_ptrs_fn: (
+        typing.Callable[[int, int, np.ndarray | None, int, int, int], None] | None
+    ) = None
 
     def close(self) -> None:
         if self.close_fn is not None:
@@ -51,6 +57,7 @@ def _compile_traced_for_runtime(
     box: np.ndarray | float | None,
     backend: typing.Literal["auto", "cuda", "cpu"] = "auto",
     cuda_arch: str = "120",
+    enable_jax_ffi: bool = False,
 ) -> _CompiledEdgeKernel:
     """Compile a lowered ``(N, E)`` TracedMlipProgram to native CUDA ``.so`` or CPU C++."""
     box_arr = (
@@ -72,9 +79,34 @@ def _compile_traced_for_runtime(
 
     use_cuda = backend == "cuda"
     if backend == "auto":
-        import shutil
+        from ..tensor.native_jit import _find_nvcc
 
-        use_cuda = shutil.which("nvcc") is not None
+        use_cuda = _find_nvcc() is not None
+
+    # Fast path: single-pass fused C++17(OpenMP) or CUDA cell-list + Verlet skin +
+    # Pass 3 edge-demat shared library (zero Python neighbor list, zero E-axis HBM,
+    # optional zero-callback XLA FFI for JAX).
+    fused = compile_fused_pair_kernel(
+        traced,
+        spec,
+        box=box_arr,
+        is_periodic=box_arr is not None,
+        backend="cuda" if use_cuda else "cpu",
+        cuda_arch=cuda_arch,
+        enable_jax_ffi=enable_jax_ffi,
+    )
+    if fused is not None:
+        return _CompiledEdgeKernel(
+            rcut=fused.rcut,
+            box=fused.box,
+            backend=fused.backend,
+            temp_dir=None,
+            manifest=dict(fused.manifest),
+            eval_np_fn=fused.eval_np_fn,
+            ffi_target_name=fused.ffi_target_name,
+            ffi_platform=fused.ffi_platform,
+            eval_cuda_ptrs_fn=fused.eval_cuda_ptrs_fn,
+        )
 
     if use_cuda:
         from .cuda_export import compile_mlip_cuda_bundle
@@ -306,8 +338,28 @@ def accelerate_torch_md(
                 raise NotImplementedError(
                     "Differentiating accelerate_torch_md energy w.r.t. box_t is not yet supported"
                 )
-            pos_np = pos_t.detach().cpu().numpy()
             b_ovr = None if box_t is None else box_t.detach().cpu().numpy()
+            if (
+                pos_t.is_cuda
+                and kernel.eval_cuda_ptrs_fn is not None
+                and pos_t.dtype == torch.float32
+            ):
+                pos_c = pos_t.detach().contiguous()
+                n_loc = int(pos_c.shape[0])
+                e_t = torch.empty((), dtype=torch.float32, device=pos_c.device)
+                g_t = torch.empty((n_loc, 3), dtype=torch.float32, device=pos_c.device)
+                stream_ptr = int(torch.cuda.current_stream(pos_c.device).cuda_stream)
+                kernel.eval_cuda_ptrs_fn(
+                    int(pos_c.data_ptr()),
+                    n_loc,
+                    b_ovr,
+                    int(e_t.data_ptr()),
+                    int(g_t.data_ptr()),
+                    stream_ptr,
+                )
+                ctx.save_for_backward(g_t)
+                return e_t
+            pos_np = pos_t.detach().cpu().numpy()
             e_val, g_pos = kernel.eval_np_fn(pos_np, b_ovr)
             ctx.save_for_backward(
                 torch.as_tensor(g_pos, dtype=pos_t.dtype, device=pos_t.device)
@@ -364,12 +416,65 @@ def accelerate_jax_md(
             f"Boundary-condition mismatch: traced function is "
             f"{'periodic' if match.is_periodic else 'open-BC'} but box={'provided' if box_np is not None else 'None'}"
         )
+    resolved_backend: typing.Literal["cuda", "cpu"]
+    if backend == "auto":
+        resolved_backend = "cuda" if jax.default_backend() == "gpu" else "cpu"
+    else:
+        resolved_backend = backend
+
     kernel = _compile_traced_for_runtime(
-        traced, spec, box=box_np, backend=backend, cuda_arch=cuda_arch
+        traced,
+        spec,
+        box=box_np,
+        backend=resolved_backend,
+        cuda_arch=cuda_arch,
+        enable_jax_ffi=True,
     )
+
+    jax_plat = jax.default_backend()
+    use_ffi_direct = kernel.ffi_target_name is not None and (
+        (kernel.ffi_platform == "cpu" and jax_plat == "cpu")
+        or (kernel.ffi_platform == "CUDA" and jax_plat == "gpu")
+    )
+    box_vec = (
+        np.full(3, float(box_np), dtype=np.float64)
+        if box_np is not None and np.ndim(box_np) == 0
+        else (
+            np.asarray(box_np, dtype=np.float64).reshape(3)
+            if box_np is not None
+            else np.zeros(3, dtype=np.float64)
+        )
+    )
+    lx_attr = np.float64(box_vec[0])
+    ly_attr = np.float64(box_vec[1])
+    lz_attr = np.float64(box_vec[2])
+    per_attr = np.int32(1 if box_np is not None else 0)
+
+    def _run_ffi(pos_j: typing.Any) -> tuple[typing.Any, typing.Any]:
+        assert kernel.ffi_target_name is not None
+        pos_f32 = jnp.asarray(pos_j, dtype=jnp.float32)
+        call_fn = jax.ffi.ffi_call(
+            kernel.ffi_target_name,
+            (
+                jax.ShapeDtypeStruct((), jnp.float32),
+                jax.ShapeDtypeStruct(pos_f32.shape, jnp.float32),
+            ),
+        )
+        e_f32, g_f32 = call_fn(
+            pos_f32,
+            lx=lx_attr,
+            ly=ly_attr,
+            lz=lz_attr,
+            is_periodic=per_attr,
+        )
+        return e_f32.astype(pos_j.dtype), g_f32.astype(pos_j.dtype)
 
     @jax.custom_vjp
     def _fast_energy(pos_j: typing.Any) -> typing.Any:
+        if use_ffi_direct:
+            e_out, _ = _run_ffi(pos_j)
+            return e_out
+
         def _cb(p_np: np.ndarray) -> np.ndarray:
             e_val, _ = kernel.eval_np_fn(np.asarray(p_np, dtype=np.float64), None)
             return np.asarray(e_val, dtype=pos_j.dtype)
@@ -379,6 +484,9 @@ def accelerate_jax_md(
         )
 
     def _fwd(pos_j: typing.Any):
+        if use_ffi_direct:
+            return _run_ffi(pos_j)
+
         def _cb_both(p_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             e_val, g_pos = kernel.eval_np_fn(np.asarray(p_np, dtype=np.float64), None)
             return np.asarray(e_val, dtype=pos_j.dtype), g_pos.astype(pos_j.dtype)
