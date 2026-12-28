@@ -142,30 +142,6 @@ self-contained AOT bundle for CUDA, CPU/WASM, or WebGPU:
    # Emit WebGPU 1.0 WGSL compute shaders + execution manifest
    webgpu_bundle = compile_dynamic_program(grad_prog, backend="webgpu")
 
-One-Line Zero-Code-Change Acceleration (``gc.accelerate``)
-----------------------------------------------------------
-
-If you already have an unmodified JAX / JAX-MD or PyTorch all-pairs cutoff
-potential, :func:`generative_compiler.accelerate` lowers it automatically from
-:math:`O(N^2)` to :math:`O(N)` native C++17 (OpenMP) or zero-sync CUDA FFI
-kernels on first call—inferring the cutoff radius, periodic box, and active
-device without changing your physics code:
-
-.. code-block:: python
-
-   import jax
-   from jax_md import energy, space
-   import generative_compiler as gc
-
-   disp_fn, shift_fn = space.periodic(box_l)
-   energy_fn = gc.accelerate(
-       energy.morse_pair(disp_fn, r_onset=4.0, r_cutoff=5.0, sigma=2.5, epsilon=0.35, alpha=1.4)
-   )
-   force_fn = jax.jit(jax.grad(lambda r: -energy_fn(r)))
-
-   # Inspect compiled backend and fusion provenance without tuple unpacking:
-   print(energy_fn.backend, energy_fn.stats["edge_demat_fused"], energy_fn.match.rcut)
-
 Next Steps
 ----------
 

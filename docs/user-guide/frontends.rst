@@ -173,54 +173,7 @@ with the primitive factories in :mod:`generative_compiler.tensor.ir`:
    out = add(G, F, coefficients=(1, 1))
    prog = Program({"out": out})
 
-5. Zero-Code-Change Potential Acceleration (``gc.accelerate``)
---------------------------------------------------------------
-
-For unmodified :math:`O(N^2)` pairwise cutoff potentials written in JAX /
-JAX-MD or PyTorch, :func:`generative_compiler.accelerate` provides a single
-lazy wrapper and decorator returning an
-:class:`~generative_compiler.mlip.AcceleratedPotential`:
-
-- Automatically detects JAX/JAX-MD vs PyTorch on first invocation (including
-  inside ``jax.jit``, ``jax.value_and_grad``, and ``jax.lax.fori_loop``).
-- Automatically extracts the spatial cutoff ``rcut`` and periodic box
-  dimensions (scalar cubic or 3-vector orthorhombic) from minimum-image
-  wrapping in the traced graph.
-- Compiles and caches a fused :math:`O(N)` native C++17 (OpenMP) or zero-sync
-  CUDA cell-list + Verlet skin + edge-dematerialized kernel, registered via
-  XLA FFI (``jax.ffi``) for JAX and direct device pointers for PyTorch CUDA.
-
-.. code-block:: python
-
-   import jax
-   from jax_md import energy, space
-   import generative_compiler as gc
-
-   # One-line drop-in acceleration for unmodified jax_md potentials:
-   disp_fn, shift_fn = space.periodic(box_l)
-   energy_fn = gc.accelerate(
-       energy.morse_pair(
-           disp_fn, r_onset=4.0, r_cutoff=5.0, sigma=2.5, epsilon=0.35, alpha=1.4
-       )
-   )
-   force_fn = jax.jit(jax.grad(lambda r: -energy_fn(r)))
-
-   # Decorator form for custom PyTorch or JAX potentials:
-   @gc.accelerate
-   def custom_pair_potential(pos):
-       ...
-
-   # Optional explicit controls (box, backend, rcut, cuda_arch):
-   @gc.accelerate(box=box_l, backend="auto", rcut=5.0)
-   def explicit_potential(pos):
-       ...
-
-   # Inspect compiler metadata cleanly via attributes:
-   print(energy_fn.backend)               # "cuda" or "cpu"
-   print(energy_fn.stats)                 # edge_demat_fused, jax_ffi_enabled, rcut, box, ...
-   print(energy_fn.match.inferred_box)    # (Lx, Ly, Lz) or None
-
-6. MLIP Graph Tracing & Static Weight Folding (``generative_compiler.mlip``)
+5. MLIP Graph Tracing & Static Weight Folding (``generative_compiler.mlip``)
 ----------------------------------------------------------------------------
 
 For atomistic machine-learning interatomic potentials (MLIPs) using the

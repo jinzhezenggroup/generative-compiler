@@ -4,13 +4,6 @@ API Reference
 This section documents the public Python API of ``generative-compiler``,
 extracted directly from source docstrings via ``sphinx.ext.autodoc``.
 
-Top-Level Acceleration API (``generative_compiler``)
-----------------------------------------------------
-
-.. autofunction:: generative_compiler.accelerate
-.. autoclass:: generative_compiler.mlip.framework_accel.AcceleratedPotential
-   :members:
-
 Optimization Rules Registry (``generative_compiler.rules``)
 -----------------------------------------------------------
 

@@ -56,7 +56,7 @@ def symmetric_rank_k_bind_old_output(
     program: Program, output: str, beta: float, old_output: object
 ) -> object:
     """Materialize the logical old input from physical upper storage for reference use."""
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     if not isfinite(beta):
         raise ValueError("rank-k beta must be finite")

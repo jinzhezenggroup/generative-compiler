@@ -81,7 +81,7 @@ def block_error(
     actual: typing.Any, reference: typing.Any, *, atol: float, rtol: float
 ) -> dict:
     """Compare every entry using an absolute floor, including near-zero values."""
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     if not all(math.isfinite(x) and x >= 0 for x in (atol, rtol)) or atol + rtol == 0:
         raise ValueError("tolerances must be finite, nonnegative, and not both zero")
@@ -122,7 +122,7 @@ def finite_difference(
     passed each time so an evaluator cannot silently retune subsequent steps.
     Analytic input is a gradient, never a force. No best-step gate is inferred.
     """
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     if len(set(steps)) < 3 or any(not math.isfinite(h) or h <= 0 for h in steps):
         raise ValueError("at least three distinct positive finite step sizes required")

@@ -15,7 +15,7 @@ from .cuda_dtype import scalar_type
 
 def _product(left: typing.Any, right: typing.Any) -> typing.Any:
     """Dekker product/residual on normalized FP32/FP64 mantissas."""
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     precision = np.finfo(left.dtype).nmant + 1
     splitter = left.dtype.type((1 << ((precision + 1) // 2)) + 1)
@@ -46,7 +46,7 @@ def scaled_bilinear_value(
     """
     # Native source emission shares this module but must remain usable by the
     # stdlib-only CMake generator interpreter. NumPy belongs to evaluation.
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     if np.any(e == 0) or np.any(f == 0):
         raise ValueError("tensor division by zero (scaled_bilinear)")

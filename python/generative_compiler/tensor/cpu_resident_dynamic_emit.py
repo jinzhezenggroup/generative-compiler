@@ -3101,8 +3101,6 @@ def pack_dynamic_weights_blob(
     import struct
     from fractions import Fraction
 
-    import numpy as np
-
     weights = dict(weight_feeds or {})
     output_step_set = {idx for _, idx in plan.outputs}
     ptr_materialized_inputs = {
@@ -3150,7 +3148,10 @@ def pack_dynamic_weights_blob(
                 struct.pack(f"<{len(table_vals)}q", *(int(v) for v in table_vals))
             )
 
-    for entry in manifest["weights_bin"]["weights"]:
+    weight_entries = manifest["weights_bin"]["weights"]
+    if weight_entries:
+        import numpy as np  # noqa: TID251
+    for entry in weight_entries:
         name = entry["name"]
         raw_input = weights[name]
         dtype = entry["dtype"]

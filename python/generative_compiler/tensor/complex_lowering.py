@@ -15,7 +15,7 @@ from fractions import Fraction
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
 
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
 from .ir import (
     Node,
@@ -488,7 +488,7 @@ def split_complex_feeds(
     program: Program, feeds: Mapping[str, typing.Any]
 ) -> dict[str, np.ndarray]:
     """Split complex feed tensors into ``name__re`` and ``name__im`` arrays for a real-lowered program."""
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     _validate_split_names(
         (

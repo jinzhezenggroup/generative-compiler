@@ -23,12 +23,6 @@ from .auto_compress import (
     auto_compress_edge_mlip,
     synthesize_mixed_precision_plan,
 )
-from .framework_accel import (
-    AcceleratedPotential,
-    accelerate,
-    accelerate_jax_md,
-    accelerate_torch_md,
-)
 from .optimizations import (
     CertifiedHermiteTable,
     CertifiedRationalApprox,
@@ -77,11 +71,9 @@ from .spatial_cutoff_lowering import (
 from .spec import MlipModelSpec
 
 __all__ = [
-    "AcceleratedPotential",
     "AllPairsCutoffMatch",
     "AngularFactorizationResult",
     "ArrayApiTracer",
-    "accelerate",
     "AutoCompressionReport",
     "CertifiedHermiteTable",
     "CertifiedRationalApprox",
@@ -105,8 +97,6 @@ __all__ = [
     "TracedMlipProgram",
     "TripletAngularMatch",
     "_prune_ad_zero_branches",
-    "accelerate_jax_md",
-    "accelerate_torch_md",
     "analyze_radial_singularity",
     "apply_conservative_amp_policy",
     "auto_compress_edge_mlip",

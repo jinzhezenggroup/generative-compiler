@@ -47,7 +47,7 @@ from .types import Index, IndexSpace, TensorSpec
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
 
 def _identity_node(r: int, r_idx: Index, r2_idx: Index, dtype: str) -> Node:
@@ -246,7 +246,7 @@ class WoodburyProjectedSolver:
         """Solve ``A X = B`` for 1D ``(n,)`` or 2D ``(n, k)`` RHS."""
         # Lazy runtime imports keep pure-IR Woodbury program builders usable in
         # dependency-free codegen environments (e.g. ``python -S``).
-        import numpy as np
+        import numpy as np  # noqa: TID251
 
         from .interpreter import execute
 
@@ -293,7 +293,7 @@ class WoodburyProjectedSolver:
         def _solve(
             matvec: Callable[[np.ndarray], np.ndarray], rhs: np.ndarray
         ) -> np.ndarray:
-            import numpy as np
+            import numpy as np  # noqa: TID251
 
             sol = self.solve_batch(rhs)
             if verify_tol is not None:
@@ -322,7 +322,7 @@ def factor_woodbury_operator(
     When ``v_mat is None`` and ``m_mat is None``, assumes symmetric unit
     coupling ``A = diag(D) + U U^T`` and uses Cholesky factorization.
     """
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     from .interpreter import execute
 

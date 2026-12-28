@@ -262,7 +262,23 @@ def detect_all_pairs_spatial_cutoff(
         return None
 
     # Only classify as periodic MIC when an explicit floor/round wrap sits between raw_diff and diff_node.
-    # Reject arbitrary non-MIC transforms (e.g. coordinate rescaling raw_diff / 2.5) so we never erase them!
+    # Reject arbitrary non-MIC transforms (e.g. coordinate rescaling raw_diff / 2.5) AND any
+    # non-orthogonal / triclinic linear box transforms (e.g. 3x3 matrix einsum in
+    # jax_md.space.periodic_general or manual frac = raw_diff @ inv_box) so we fail closed.
+    _NON_ORTHORHOMBIC_MIC_OPS = frozenset(
+        (
+            "einsum",
+            "matmul",
+            "dot",
+            "transpose",
+            "slice",
+            "gather",
+            "indexed_gather",
+            "reduce",
+            "runtime_indexed_select",
+            "runtime_indexed_scatter_add",
+        )
+    )
     is_periodic = False
     box_node: Node | None = None
     inferred_box: tuple[float, float, float] | None = None
@@ -275,6 +291,15 @@ def detect_all_pairs_spatial_cutoff(
             if cur in seen or cur == raw_diff:
                 continue
             seen.add(cur)
+            if cur.op in _NON_ORTHORHOMBIC_MIC_OPS:
+                return None
+            if (
+                cur.op in ("input", "constant")
+                and cur != pos_node
+                and sum(1 for d in cur.spec.shape if int(d) > 1) >= 2
+            ):
+                # Reject 2D (3, 3) triclinic box matrices or higher-rank non-orthorhombic tensors.
+                return None
             if cur.op in ("floor", "round"):
                 has_periodic_wrap = True
                 # Common MIC patterns: floor(dr / box + 0.5), round(dr / box), floor(dr * inv_box + 0.5)
