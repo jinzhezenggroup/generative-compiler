@@ -84,15 +84,13 @@ from .cuda_dynamic_edge_fusion import (
 )
 from .cuda_dynamic_mlp_fusion import (
     FusedFp32MlpMatch,
-    can_emit_fused_fp8_mlp,
-    can_emit_fused_fp16_mlp,
-    can_emit_fused_fp32_mlp,
-    can_emit_fused_fp32_tc_mlp,
+    FusedMlpSelectionDecision,
     emit_fused_fp8_mlp_kernels,
     emit_fused_fp16_mlp_kernels,
     emit_fused_fp32_mlp_kernels,
     emit_fused_fp32_tc_mlp_kernels,
     match_fused_fp32_mlp_chain,
+    select_fused_mlp_implementation,
 )
 from .cuda_gemm import gemm_contract
 from .cuda_plan import ALIGNMENT, ELEMENTWISE, _index_table_values, aligned
@@ -171,12 +169,11 @@ def emit_cuda_resident_dynamic_source(
     """Emit standalone zero-LibTorch dynamic-extent CUDA C++ source and layout manifest."""
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CUDA resident symbol prefix must be empty or a C identifier")
-    if gemm_precision not in ("fp32", "tf32", "fp16", "fp16_fast", "bf16", "fp8"):
+    if gemm_precision not in ("fp32", "fp32_native", "tf32", "fp16", "fp16_fast", "bf16", "fp8"):
         raise ValueError(
-            "gemm_precision must be 'fp32', 'tf32', 'fp16', 'fp16_fast', 'bf16', or 'fp8'"
+            "gemm_precision must be 'fp32', 'fp32_native', 'tf32', 'fp16', 'fp16_fast', 'bf16', or 'fp8'"
         )
     use_fp16_gemm = gemm_precision in ("fp16", "fp16_fast")
-    use_fp8_gemm = gemm_precision == "fp8"
     use_bf16_gemm = gemm_precision in ("bf16", "fp8")
     use_lowp_gemm = use_fp16_gemm or use_bf16_gemm
     lowp_ty = "__nv_bfloat16" if use_bf16_gemm else "__half"
@@ -705,34 +702,17 @@ def emit_cuda_resident_dynamic_source(
         )
     )
 
-    # 2b. Fully-fused residual-MLP forward+head+backward pass (strict FP32 and sm_80+ FP16/BF16 TC):
-    #     Collapses 2L cuBLAS GEMMs + 2L-1 elementwise/head/reduction steps into
-    #     ONE tiled kernel with zero intermediate HBM allocation/traffic!
+    # 2b. Fully-fused residual-MLP forward+head+backward pass (separated match -> decision -> emit):
     mlp_match: FusedFp32MlpMatch | None = None
+    mlp_decision: FusedMlpSelectionDecision | None = None
     target_sm_major = int(getattr(plan.target, "compute_capability_major", 8))
     target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
     use_fp8_fused_mlp = False
     use_fp32_tc_fused_mlp = False
     fp32_tc_env = (os.environ.get("GQC_FP32_TC_MLP") or "auto").strip().lower()
-    # Exact-FP32 3xFP16 Tensor Core fused MLP (+ hybrid small-N split-K):
-    # On Hopper/Ada/Blackwell (sm_89, sm_90, sm_100, sm_120), 4-buffer single-barrier
-    # ldmatrix + mma.sync.m16n8k16 with SMEM-offloaded zero-spill ds0 outperforms
-    # pure FP32 SIMT across medium/large N while hybrid split-K matches small-N SIMT
-    # at F_RMSE ~ 1e-6 eV/A. Pure SIMT remains selectable via GQC_FP32_TC_MLP=0.
-    prefer_fp32_tc = (
-        fp32_tc_env in ("1", "true", "yes", "on")
-        or (
-            fp32_tc_env == "auto"
-            and (
-                target_sm_major >= 9
-                or (target_sm_major, target_sm_minor) == (8, 9)
-            )
-        )
-    )
-    allow_fp32_tc = fp32_tc_env not in ("0", "false", "no", "off")
     max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
     if (
-        gemm_precision in ("fp32", "fp16", "fp16_fast", "bf16", "fp8")
+        gemm_precision in ("fp32", "fp32_native", "fp16", "fp16_fast", "bf16", "fp8")
         and enable_node_local_fusion
         and "N" in sym_ids
     ):
@@ -748,39 +728,18 @@ def emit_cuda_resident_dynamic_source(
             max_layers=6,
         )
         if cand_mlp is not None:
-            if (
-                use_fp8_gemm
-                and (target_sm_major, target_sm_minor) >= (8, 9)
-                and can_emit_fused_fp8_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
-            ):
+            mlp_decision = select_fused_mlp_implementation(
+                cand_mlp,
+                gemm_precision=gemm_precision,
+                target_sm_major=target_sm_major,
+                target_sm_minor=target_sm_minor,
+                max_smem_per_block=max_smem_optin,
+                fp32_tc_policy=fp32_tc_env,
+            )
+            if mlp_decision.selected is not None:
                 mlp_match = cand_mlp
-                use_fp8_fused_mlp = True
-            elif (
-                gemm_precision == "fp32"
-                and prefer_fp32_tc
-                and target_sm_major >= 8
-                and can_emit_fused_fp32_tc_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
-            ):
-                mlp_match = cand_mlp
-                use_fp32_tc_fused_mlp = True
-            elif gemm_precision == "fp32" and can_emit_fused_fp32_mlp(
-                cand_mlp, max_smem_per_block=max_smem_optin
-            ):
-                mlp_match = cand_mlp
-            elif (
-                gemm_precision == "fp32"
-                and allow_fp32_tc
-                and target_sm_major >= 8
-                and can_emit_fused_fp32_tc_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
-            ):
-                mlp_match = cand_mlp
-                use_fp32_tc_fused_mlp = True
-            elif (
-                use_lowp_gemm
-                and target_sm_major >= 8
-                and can_emit_fused_fp16_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
-            ):
-                mlp_match = cand_mlp
+                use_fp8_fused_mlp = mlp_decision.selected == "fp8_tc"
+                use_fp32_tc_fused_mlp = mlp_decision.selected == "fp32_3xfp16_compensated_tc"
     mlp_absorbed = mlp_match.absorbed_steps if mlp_match is not None else frozenset()
     mlp_hbm_keep = mlp_match.hbm_keep_steps if mlp_match is not None else frozenset()
     if mlp_match is not None:
@@ -6770,6 +6729,20 @@ static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool
             else 0
         ),
         "fused_fp32_mlp": mlp_match is not None,
+        "fused_mlp_implementation": (
+            mlp_decision.selected if mlp_decision is not None else None
+        ),
+        "fused_mlp_operand_precision": (
+            mlp_decision.operand_precision if mlp_decision is not None else "none"
+        ),
+        "fused_mlp_accum_precision": (
+            mlp_decision.accum_precision if mlp_decision is not None else "none"
+        ),
+        "fused_mlp_declined_candidates": (
+            [[k, v] for k, v in mlp_decision.declined_candidates]
+            if mlp_decision is not None
+            else []
+        ),
         "uses_cusolver": uses_cusolver,
         "uses_conv_gemm": uses_conv_gemm,
         "dynamic_inputs": dynamic_inputs,
