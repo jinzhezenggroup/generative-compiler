@@ -212,3 +212,50 @@ def direct_gemm_kind(g: GemmContract, layouts: typing.Any) -> str | None:
         allow_swap=True,
     )
     return None if matched is None else matched.kind
+
+
+SPLITK_DEFAULT_MAX_SPLITS = 64
+SPLITK_DEFAULT_MIN_CHUNK = 4096
+SPLITK_MAX_OUTPUT_ELEMENTS = 16384
+SPLITK_MIN_K_OVER_MN_RATIO = 16
+# On CUDA 12.9+ / sm_120, cuBLAS enables its own hardware-tuned internal split-K
+# once the handle workspace is >= 256 KiB (e.g. 17.3 ms vs 5,692 ms at 0 B for
+# 36x36x3.5M FP64). Compiler-emitted batched split-K is therefore profitable
+# only when cuBLAS lacks sufficient workspace (< 256 KiB) to run internal split-K.
+SPLITK_CUBLAS_WORKSPACE_THRESHOLD = 256 * 1024
+
+
+def select_splitk_splits(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    batch: int = 1,
+    max_splits: int = SPLITK_DEFAULT_MAX_SPLITS,
+    min_chunk: int = SPLITK_DEFAULT_MIN_CHUNK,
+    max_output_elements: int = SPLITK_MAX_OUTPUT_ELEMENTS,
+    min_k_ratio: int = SPLITK_MIN_K_OVER_MN_RATIO,
+) -> int:
+    """Choose a deterministic split-K partition count for tall-skinny direct GEMMs.
+
+    Returns ``1`` (ordinary single GEMM) whenever the output matrix is already
+    large enough to occupy GPU SMs, the contraction is batched, or ``k`` is not
+    strongly reduction-dominated. When eligible, returns ``S in [2, max_splits]``
+    bounded by ``k // min_chunk`` so each strided-batched split does substantial
+    work without creating excessive reduction overhead.
+    """
+    if (
+        batch != 1
+        or m <= 0
+        or n <= 0
+        or k <= 0
+        or max_splits < 2
+        or min_chunk <= 0
+    ):
+        return 1
+    if m * n > max_output_elements:
+        return 1
+    if k < 2 * min_chunk or k < min_k_ratio * max(m, n):
+        return 1
+    splits = min(max_splits, k // min_chunk)
+    return splits if splits >= 2 else 1

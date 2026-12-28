@@ -11,7 +11,7 @@ import typing
 from math import prod
 
 from .cuda_dtype import scalar_type, storage_ctype
-from .cuda_gemm import gemm_contract
+from .cuda_gemm import SPLITK_DEFAULT_MIN_CHUNK, gemm_contract
 from .cuda_plan import (
     ALIGNMENT,
     ELEMENTWISE,
@@ -1998,10 +1998,21 @@ def _launch(
             post_gemm_check = f"    check_finite<<<blocks({node.spec.size}LL, {threads}), {threads}, 0, ctx.stream>>>({pointer}, {node.spec.size}LL, ctx.error, {i});"
         else:
             post_gemm_check = f"    check_scale<<<blocks({node.spec.size}LL, {threads}), {threads}, 0, ctx.stream>>>({pointer}, {node.spec.size}LL, {scalar.literal(coeff)}, ctx.error, {i});"
+        if step.splitk_splits >= 2 and step.splitk_offset >= 0:
+            scratch = f"reinterpret_cast<{ty}*>(p + {step.splitk_offset})"
+            gemm_call = (
+                f"    splitk_gemm(ctx, '{ta}', '{tb}', {m}, {n}, {g.k}, {a}, {b}, {pointer},\n"
+                f"                {scratch}, {step.splitk_splits * m * n}ULL, {scalar.zero},\n"
+                f"                {step.splitk_splits}, {SPLITK_DEFAULT_MIN_CHUNK});"
+            )
+        else:
+            gemm_call = (
+                f"    gemm(ctx, '{ta}', '{tb}', {m}, {n}, {g.k}, {a}, {b}, {pointer},\n"
+                f"         {m * g.k}LL, {g.k * n}LL, {m * n}LL, {g.batch}, {scalar.zero});"
+            )
         return f"""
 ctx.section(profile, metrics.library_ms, [&] {{
-    gemm(ctx, '{ta}', '{tb}', {m}, {n}, {g.k}, {a}, {b}, {pointer},
-         {m * g.k}LL, {g.k * n}LL, {m * n}LL, {g.batch}, {scalar.zero});
+{gemm_call}
 }});
 ctx.section(profile, metrics.kernel_ms, [&] {{
 {post_gemm_check}
