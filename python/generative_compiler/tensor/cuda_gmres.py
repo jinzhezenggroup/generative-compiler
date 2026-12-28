@@ -26,6 +26,7 @@ using Status = CudaGmresStatus;
 constexpr unsigned threads = 256;
 struct State : CudaGmresDeviceReceipt {
   int breakdown;
+  int verify_residual;
   std::size_t column;
   double norm_before;
   double norm_after;
@@ -370,6 +371,23 @@ __global__ void residual(const double* rhs, const double* image, double* output,
   }
 }
 
+__global__ void decide_verification(const double* target, std::size_t restart, std::size_t limit,
+                                    State* state, cudaGraphConditionalHandle verify_condition) {
+  int should_verify = 0;
+  if (!state->code) {
+    const auto column = state->column;
+    const double projected = fabs(target[column + 1]);
+    if (!isfinite(projected)) {
+      fail(state, Status::numerical_failure);
+    } else if (projected <= state->tolerance || state->breakdown || column + 1 == restart ||
+               state->iterations + 1 == limit) {
+      should_verify = 1;
+    }
+  }
+  state->verify_residual = should_verify;
+  cudaGraphSetConditional(verify_condition, should_verify != 0);
+}
+
 __global__ void complete_iteration(State* state, std::size_t restart, std::size_t limit,
                                     cudaGraphConditionalHandle condition) {
   ++state->iterations;
@@ -381,6 +399,29 @@ __global__ void complete_iteration(State* state, std::size_t restart, std::size_
     else if (++state->column == restart) {
       state->column = 0;
       ++state->restarts;
+    }
+  }
+  cudaGraphSetConditional(condition, state->code == 0);
+}
+
+__global__ void complete_iteration_gated(State* state, [[maybe_unused]] std::size_t restart,
+                                         std::size_t limit,
+                                         cudaGraphConditionalHandle condition) {
+  ++state->iterations;
+  if (!state->code) {
+    if (state->verify_residual) {
+      if (state->residual_norm <= state->tolerance)
+        state->code = static_cast<int>(Status::converged);
+      else if (state->breakdown) state->code = static_cast<int>(Status::breakdown);
+      else if (state->iterations == limit) state->code = static_cast<int>(Status::iteration_limit);
+      else {
+        // True residual was evaluated from candidate; restart cleanly from it
+        // (both at cycle end and when a mid-cycle projected residual was optimistic).
+        state->column = 0;
+        ++state->restarts;
+      }
+    } else {
+      ++state->column;
     }
   }
   cudaGraphSetConditional(condition, state->code == 0);
