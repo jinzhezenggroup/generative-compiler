@@ -38,6 +38,18 @@ def _require_torch() -> typing.Any:
     return _torch
 
 
+def _tensor_ir_decompositions(torch: typing.Any) -> dict[typing.Any, typing.Any]:
+    """Preserve ATen ops whose semantics the TensorIR frontend needs."""
+    from torch._decomp import core_aten_decompositions
+
+    decomps = dict(core_aten_decompositions())
+    decomps.pop(torch.ops.aten.stack.default, None)
+    # TensorIR differentiates after tracing. Decomposing detach to alias loses
+    # the gradient boundary before CoreAtenFxLowerer can see it.
+    decomps.pop(torch.ops.aten.detach.default, None)
+    return decomps
+
+
 def _torch_dtype_to_str(dt: typing.Any, default: str = "float64") -> str:
     torch = _require_torch()
     if dt is None:
@@ -271,6 +283,9 @@ class CoreAtenFxLowerer:
             "aten.detach.default",
             "aten.lift_fresh_copy.default",
         ):
+            if name == "aten.detach.default" and _is_sym(args[0]):
+                if args[0].dtype in ("float32", "float64", "complex64", "complex128"):
+                    return tr.stop_gradient(args[0])
             if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
                 return args[0]
             if id(args[0]) in self._const_int_vals:
@@ -1321,15 +1336,12 @@ def lower_fx_to_tensor_ir(
 ) -> tuple[Program, ArrayApiTracer]:
     """Capture a pure PyTorch function via ``make_fx(functionalize(fn))`` into TensorIR."""
     torch = _require_torch()
-    from torch._decomp import core_aten_decompositions
     from torch.func import functionalize
     from torch.fx.experimental.proxy_tensor import make_fx
 
-    decomps = dict(core_aten_decompositions())
-    decomps.pop(torch.ops.aten.stack.default, None)
     gm = make_fx(
         functionalize(fn),
-        decomposition_table=decomps,
+        decomposition_table=_tensor_ir_decompositions(torch),
     )(*example_inputs)
     tr = ArrayApiTracer()
     sym_inputs: list[SymbolicArray] = []

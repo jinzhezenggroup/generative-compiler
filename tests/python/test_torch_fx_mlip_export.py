@@ -186,3 +186,21 @@ def test_trace_torch_edge_mlip_real_mace_parity() -> None:
     assert abs(e_got - e_ref.item()) < 1e-4
     np.testing.assert_allclose(ea_got, ea_ref.detach().numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(g_got, g_ref.detach().numpy(), rtol=1e-4, atol=1e-4)
+
+
+def test_edge_gradient_respects_detach() -> None:
+    def model(edge_vec, dst_idx, src_idx, dst_type):
+        term = (edge_vec * edge_vec.detach()).sum(dim=-1)
+        atom = torch.zeros_like(dst_type, dtype=edge_vec.dtype).index_add(0, dst_idx, term)
+        return atom.sum(), atom
+
+    traced, _ = trace_torch_edge_mlip(
+        model, rcut=4.0, species=("H", "O"), trace_n_atoms=7, trace_n_edges=17
+    )
+    edge = np.random.default_rng(7).normal(size=(17, 3)).astype(np.float32)
+    dst = np.arange(17, dtype=np.int64) % 7
+    src = (dst + 1) % 7
+    typ = np.arange(7, dtype=np.int64) % 2
+    total, _, grad = _eval_traced(traced, edge, dst, src, typ)
+    np.testing.assert_allclose(total, np.sum(edge * edge), rtol=1e-6)
+    np.testing.assert_allclose(grad, edge, atol=1e-6)

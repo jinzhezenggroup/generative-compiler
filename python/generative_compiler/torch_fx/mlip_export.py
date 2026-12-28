@@ -24,7 +24,12 @@ from ..mlip.export_common import (
     validate_edge_mlip_config,
 )
 from ..mlip.spec import MlipModelSpec
-from .backend import CoreAtenFxLowerer, _ensure_sym, _require_torch
+from .backend import (
+    CoreAtenFxLowerer,
+    _ensure_sym,
+    _require_torch,
+    _tensor_ir_decompositions,
+)
 
 _pick_distinct_prime = pick_distinct_prime
 _infer_arity = infer_edge_mlip_arity
@@ -92,7 +97,6 @@ def trace_torch_edge_mlip(
     into a zero-PyTorch native CUDA / CPU / WASM shared library.
     """
     torch = _require_torch()
-    from torch._decomp import core_aten_decompositions
     from torch.func import functionalize
     from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -141,12 +145,10 @@ def trace_torch_edge_mlip(
             return fn(ev, di, si, dt, dte, ste)
         return fn(ev, di, si, dt)
 
-    decomps = dict(core_aten_decompositions())
-    decomps.pop(torch.ops.aten.stack.default, None)
     with torch.no_grad():
         gm = make_fx(
             functionalize(_traced_entry),
-            decomposition_table=decomps,
+            decomposition_table=_tensor_ir_decompositions(torch),
         )(ex_edge_vec, ex_dst_idx, ex_src_idx, ex_dst_type, ex_dst_type_e, ex_src_type_e)
 
     tracer, edge_vec, dst_idx, src_idx, dst_type, dst_type_e, src_type_e = (
