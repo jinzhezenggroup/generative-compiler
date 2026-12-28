@@ -2280,15 +2280,8 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                     f"        ov1[r] = {ov1_e};\n"
                     f"        const float ds1 = {ds1_e};\n"
                     f"        if constexpr (!DS_IN_HBM) {{\n"
-                    f"          if constexpr (SM_DS_COLS > 0 && {l_idx} == 0) {{\n"
-                    f"            const int flat0 = r * 4 + i;\n"
-                    f"            if (flat0 < SM_DS_COLS) sm_ds[flat0 * THREADS + tid] = ds0;\n"
-                    f"            else ds_reg0_rem[flat0 - SM_DS_COLS] = ds0;\n"
-                    f"            ds_reg0_c1[r][i] = ds1;\n"
-                    f"          }} else {{\n"
-                    f"            ds_reg[{l_idx} - (SM_DS_COLS > 0 ? 1 : 0)][r][i] = ds0;\n"
-                    f"            ds_reg[{l_idx} - (SM_DS_COLS > 0 ? 1 : 0)][r][4 + i] = ds1;\n"
-                    f"          }}\n"
+                    f"          ds_reg[{l_idx}][r][i] = ds0;\n"
+                    f"          ds_reg[{l_idx}][r][4 + i] = ds1;\n"
                     f"        }} else {{\n"
                     f"          acc[r][i] = ds0;\n"
                     f"          acc[r][4 + i] = ds1;\n"
@@ -2424,19 +2417,9 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                     lf_bwd_blocks.append(
                         f"    if constexpr (!DS_IN_HBM) {{\n"
                         f"      #pragma unroll\n"
-                        f"      for (int r = 0; r < TM; ++r) {{\n"
+                        f"      for (int r = 0; r < TM; ++r)\n"
                         f"        #pragma unroll\n"
-                        f"        for (int i = 0; i < 4; ++i) {{\n"
-                        f"          if constexpr (SM_DS_COLS > 0 && {l_idx} == 0) {{\n"
-                        f"            const int flat0 = r * 4 + i;\n"
-                        f"            acc[r][i] = (flat0 < SM_DS_COLS) ? sm_ds[flat0 * THREADS + tid] : ds_reg0_rem[flat0 - SM_DS_COLS];\n"
-                        f"            acc[r][4 + i] = ds_reg0_c1[r][i];\n"
-                        f"          }} else {{\n"
-                        f"            acc[r][i] = ds_reg[{l_idx} - (SM_DS_COLS > 0 ? 1 : 0)][r][i];\n"
-                        f"            acc[r][4 + i] = ds_reg[{l_idx} - (SM_DS_COLS > 0 ? 1 : 0)][r][4 + i];\n"
-                        f"          }}\n"
-                        f"        }}\n"
-                        f"      }}\n"
+                        f"        for (int c = 0; c < 8; ++c) acc[r][c] = ds_reg[{l_idx}][r][c];\n"
                         f"    }} else {{\n"
                         f"      const float* __restrict__ sk_g = ds_scratch + {l_idx}ULL * ds_stride;\n"
                         f"      #pragma unroll\n"
@@ -2479,22 +2462,8 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                         f"        }}\n"
                         f"      }}\n"
                     )
-                    save_skip_reg0 = (
-                        f"        if constexpr (!DS_IN_HBM) {{\n"
-                        f"          const float skv0 = (c_base0 + i < {H}) ? dh0 : 0.0f;\n"
-                        f"          if constexpr (SM_DS_COLS > 0 && {l_idx - 1} == 0) {{\n"
-                        f"            const int flat0 = r * 4 + i;\n"
-                        f"            if (flat0 < SM_DS_COLS) sm_ds[flat0 * THREADS + tid] = skv0;\n"
-                        f"            else ds_reg0_rem[flat0 - SM_DS_COLS] = skv0;\n"
-                        f"          }} else ds_reg[{l_idx - 1} - (SM_DS_COLS > 0 ? 1 : 0)][r][i] = skv0;\n"
-                        f"        }}\n"
-                    )
-                    save_skip_reg1 = (
-                        f"        if constexpr (!DS_IN_HBM) {{\n"
-                        f"          if constexpr (SM_DS_COLS > 0 && {l_idx - 1} == 0) ds_reg0_c1[r][i] = (c_base1 + i < {H}) ? dh1 : 0.0f;\n"
-                        f"          else ds_reg[{l_idx - 1} - (SM_DS_COLS > 0 ? 1 : 0)][r][4 + i] = (c_base1 + i < {H}) ? dh1 : 0.0f;\n"
-                        f"        }}\n"
-                    )
+                    save_skip_reg0 = f"        if constexpr (!DS_IN_HBM) ds_reg[{l_idx - 1}][r][i] = (c_base0 + i < {H}) ? dh0 : 0.0f;\n"
+                    save_skip_reg1 = f"        if constexpr (!DS_IN_HBM) ds_reg[{l_idx - 1}][r][4 + i] = (c_base1 + i < {H}) ? dh1 : 0.0f;\n"
                 else:
                     save_skip_hbm = (
                         f"      if constexpr (DS_IN_HBM) {{\n"
@@ -2508,21 +2477,8 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                         f"        }}\n"
                         f"      }}\n"
                     )
-                    save_skip_reg0 = (
-                        f"        if constexpr (!DS_IN_HBM) {{\n"
-                        f"          if constexpr (SM_DS_COLS > 0 && {l_idx - 1} == 0) {{\n"
-                        f"            const int flat0 = r * 4 + i;\n"
-                        f"            if (flat0 < SM_DS_COLS) sm_ds[flat0 * THREADS + tid] = dh0;\n"
-                        f"            else ds_reg0_rem[flat0 - SM_DS_COLS] = dh0;\n"
-                        f"          }} else ds_reg[{l_idx - 1} - (SM_DS_COLS > 0 ? 1 : 0)][r][i] = dh0;\n"
-                        f"        }}\n"
-                    )
-                    save_skip_reg1 = (
-                        f"        if constexpr (!DS_IN_HBM) {{\n"
-                        f"          if constexpr (SM_DS_COLS > 0 && {l_idx - 1} == 0) ds_reg0_c1[r][i] = dh1;\n"
-                        f"          else ds_reg[{l_idx - 1} - (SM_DS_COLS > 0 ? 1 : 0)][r][4 + i] = dh1;\n"
-                        f"        }}\n"
-                    )
+                    save_skip_reg0 = f"        if constexpr (!DS_IN_HBM) ds_reg[{l_idx - 1}][r][i] = dh0;\n"
+                    save_skip_reg1 = f"        if constexpr (!DS_IN_HBM) ds_reg[{l_idx - 1}][r][4 + i] = dh1;\n"
             else:
                 save_skip_hbm = ""
                 save_skip_reg0 = ""
@@ -2554,20 +2510,11 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                 f"      #pragma unroll\n"
                 f"      for (int r = 0; r < TM; ++r) {{\n"
                 f"        const float dh0 = acc[r][i];\n"
-                f"        float d0v, d1v;\n"
-                f"        if constexpr (DS_IN_HBM) {{\n"
-                f"          d0v = ds_loc[r][i]; d1v = ds_loc[r][4 + i];\n"
-                f"        }} else if constexpr (SM_DS_COLS > 0 && {l_idx - 1} == 0) {{\n"
-                f"          const int flat0 = r * 4 + i;\n"
-                f"          d0v = (flat0 < SM_DS_COLS) ? sm_ds[flat0 * THREADS + tid] : ds_reg0_rem[flat0 - SM_DS_COLS];\n"
-                f"          d1v = ds_reg0_c1[r][i];\n"
-                f"        }} else {{\n"
-                f"          d0v = ds_reg[{l_idx - 1} - (SM_DS_COLS > 0 ? 1 : 0)][r][i];\n"
-                f"          d1v = ds_reg[{l_idx - 1} - (SM_DS_COLS > 0 ? 1 : 0)][r][4 + i];\n"
-                f"        }}\n"
+                f"        const float d0v = DS_IN_HBM ? ds_loc[r][i] : ds_reg[{l_idx - 1}][r][i];\n"
                 f"        dz0[r] = dh0 * d0v;\n"
                 + save_skip_reg0
                 + "        const float dh1 = acc[r][4 + i];\n"
+                + f"        const float d1v = DS_IN_HBM ? ds_loc[r][4 + i] : ds_reg[{l_idx - 1}][r][4 + i];\n"
                 + "        dz1[r] = dh1 * d1v;\n"
                 + save_skip_reg1
                 + "      }\n"
@@ -2731,7 +2678,6 @@ __global__ void __launch_bounds__((BM / (TM * 4)) * {lf_n_warps_n} * 32, MIN_BLK
     float* __restrict__ ds_scratch = nullptr,
     size_t ds_stride = 0) {{
   constexpr int THREADS = (BM / (TM * 4)) * {lf_n_warps_n} * 32;
-  constexpr int SM_DS_COLS = 0;
   constexpr int B_F4 = (BK * {H_PAD}) / 4;
   constexpr int B_IT = (B_F4 + THREADS - 1) / THREADS;
   constexpr int SWZ_MASK = (BM >= 32) ? 7 : ((BM >> 2) - 1);
@@ -2739,7 +2685,6 @@ __global__ void __launch_bounds__((BM / (TM * 4)) * {lf_n_warps_n} * 32, MIN_BLK
   float* sm_act = sm_lf;
   float* sm_w0 = sm_act + {large_fused_kmax} * BM;
   float* sm_w1 = sm_w0 + BK * {H_PAD};
-  float* sm_ds = sm_w1 + BK * {H_PAD};
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -2866,10 +2811,7 @@ __global__ void __launch_bounds__((BM / (TM * 4)) * {lf_n_warps_n} * 32, MIN_BLK
     }}
   }};
 
-  constexpr int kDsRegLayers = DS_IN_HBM ? 1 : ((SM_DS_COLS > 0) ? ({max(1, L - 2)}) : ({L - 1}));
-  float ds_reg[kDsRegLayers][DS_IN_HBM ? 1 : TM][DS_IN_HBM ? 1 : 8];
-  float ds_reg0_rem[(SM_DS_COLS > 0) ? (4 * TM - SM_DS_COLS) : 1];
-  float ds_reg0_c1[(SM_DS_COLS > 0) ? TM : 1][(SM_DS_COLS > 0) ? 4 : 1];
+  float ds_reg[DS_IN_HBM ? 1 : ({L - 1})][DS_IN_HBM ? 1 : TM][DS_IN_HBM ? 1 : 8];
 {chr(10).join(lf_fwd_blocks)}
 {chr(10).join(lf_bwd_blocks)}
 {lf_bwd0_block}
@@ -5036,9 +4978,10 @@ def can_emit_fused_fp32_tc_mlp(
         and 2 <= L <= 6
     ):
         return False
-    # 3-stage cp.async ring (BK=16) for W_hi/W_lo plus (sm_act_hi, sm_act_lo) and tiny
-    # per-row metadata tail (sm_inv_sa, sm_sa, sm_rmax_u). Require at least BM=32 to fit.
-    req_smem_32 = (32 * ACT_STRIDE * 4) + (3 * 16 * H_PAD * 2) + (32 * 4 * 4)
+    # 4-buffer double-staged (sm_whi0, sm_wlo0, sm_whi1, sm_wlo1) for BK=16 plus
+    # (sm_act_hi, sm_act_lo) and per-row metadata tail (sm_inv_sa, sm_rmax_u).
+    # Must match _smem_bytes(32, sm_ds0=False) in emit_fused_fp32_tc_mlp_kernels.
+    req_smem_32 = (32 * ACT_STRIDE * 4) + (4 * 16 * H_PAD * 2) + (32 * 2 * 4)
     return req_smem_32 <= max_smem_per_block
 
 
