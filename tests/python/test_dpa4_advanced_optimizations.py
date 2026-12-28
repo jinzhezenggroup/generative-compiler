@@ -1158,3 +1158,26 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
         assert int(sm_f_str) <= 760
     assert cu_csr.count(f"* {out_w}ULL + j] = val_s;") == 1
 
+    # 3. 4-buffer 3xFP16 TC SMEM guard must reject 64 KB targets for H=256 (smem_32=65792 > 65536)
+    #    and fall back cleanly to SIMT FP32 instead of emitting an invalid cudaFuncSetAttribute.
+    import dataclasses
+
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cuda_plan import plan_cuda
+    from generative_compiler.tensor.cuda_resident_dynamic_emit import (
+        pack_cuda_resident_dynamic_bundle,
+    )
+
+    tgt_64k = dataclasses.replace(
+        cuda_target_info("sm_120"), shared_memory_per_block_optin=65536
+    )
+    b_64k = pack_cuda_resident_dynamic_bundle(
+        plan_cuda(traced_air.program, tgt_64k),
+        dynamic_axes=traced_air.dynamic_axes,
+        symbol_order=traced_air.symbol_order,
+        weight_feeds=traced_air.weight_feeds,
+        gemm_precision="fp32",
+    )
+    assert "fused_mlp_fp32tc_mma" not in b_64k.cuda_source
+    assert "fused_mlp_fp32_large" in b_64k.cuda_source
+
