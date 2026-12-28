@@ -70,6 +70,36 @@ class AllPairsCutoffMatch:
     n_trace_atoms: int
     sign_j_minus_i: bool       # True if diff = pos[j] - pos[i], False if pos[i] - pos[j]
     pairwise_nodes: tuple[Node, ...]
+    inferred_box: tuple[float, float, float] | None = None
+
+
+def _const_vec3(
+    nd: Node, weight_feeds: typing.Mapping[str, np.ndarray]
+) -> tuple[float, float, float] | None:
+    """Extract a positive 3-vector ``(Lx, Ly, Lz)`` from a constant or static weight."""
+    s = _const_scalar(nd, weight_feeds)
+    if s is not None and s > 0.0:
+        return (float(s), float(s), float(s))
+    cur = nd
+    while cur.op in ("broadcast", "reshape", "cast", "stop_gradient") and cur.inputs:
+        cur = cur.inputs[0]
+    if cur.op == "constant":
+        vals = cur.attrs.get("values", ())
+        if len(vals) == 3:
+            out = tuple(
+                float(Fraction(v[0], v[1])) if isinstance(v, tuple) and len(v) == 2 else float(v)
+                for v in vals
+            )
+            if all(v > 0.0 for v in out):
+                return (out[0], out[1], out[2])
+    if cur.op == "input" and cur.attrs.get("name") in weight_feeds:
+        arr = np.asarray(weight_feeds[cur.attrs["name"]], dtype=np.float64).reshape(-1)
+        if arr.size == 1 and arr[0] > 0.0:
+            v = float(arr[0])
+            return (v, v, v)
+        if arr.size == 3 and np.all(arr > 0.0):
+            return (float(arr[0]), float(arr[1]), float(arr[2]))
+    return None
 
 
 def _const_scalar(nd: Node, weight_feeds: typing.Mapping[str, np.ndarray]) -> float | None:
@@ -235,6 +265,7 @@ def detect_all_pairs_spatial_cutoff(
     # Reject arbitrary non-MIC transforms (e.g. coordinate rescaling raw_diff / 2.5) so we never erase them!
     is_periodic = False
     box_node: Node | None = None
+    inferred_box: tuple[float, float, float] | None = None
     if diff_node != raw_diff:
         seen: set[Node] = set()
         stk = [diff_node]
@@ -246,6 +277,25 @@ def detect_all_pairs_spatial_cutoff(
             seen.add(cur)
             if cur.op in ("floor", "round"):
                 has_periodic_wrap = True
+                # Common MIC patterns: floor(dr / box + 0.5), round(dr / box), floor(dr * inv_box + 0.5)
+                if cur.inputs and inferred_box is None:
+                    cands = [cur.inputs[0]]
+                    if cur.inputs[0].op == "add":
+                        cands.extend(cur.inputs[0].inputs)
+                    for arg in cands:
+                        if arg.op == "divide" and len(arg.inputs) == 2:
+                            inferred_box = _const_vec3(arg.inputs[1], wfeeds)
+                        elif arg.op == "multiply" and len(arg.inputs) == 2:
+                            for ch in arg.inputs:
+                                inv_b = _const_vec3(ch, wfeeds)
+                                if inv_b is not None:
+                                    inferred_box = (1.0 / inv_b[0], 1.0 / inv_b[1], 1.0 / inv_b[2])
+                                    break
+                        if inferred_box is not None:
+                            break
+            elif cur.op == "remainder" and len(cur.inputs) == 2 and inferred_box is None:
+                # JAX jnp.mod(dr + box/2, box) - box/2 lowers via remainder(..., box)
+                inferred_box = _const_vec3(cur.inputs[1], wfeeds)
             if cur.op == "input" and cur != pos_node and cur.attrs.get("name") not in wfeeds:
                 box_node = cur
             for ch in cur.inputs:
@@ -451,6 +501,7 @@ def detect_all_pairs_spatial_cutoff(
         n_trace_atoms=n_atoms,
         sign_j_minus_i=sign_j_minus_i,
         pairwise_nodes=pairwise_topo,
+        inferred_box=inferred_box,
     )
 
 
