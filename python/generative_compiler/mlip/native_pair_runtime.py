@@ -347,7 +347,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 #define __ldg(p) (*(p))
 #endif
 
-static inline float rsqrtf(float x) {{ return 1.0f / std::sqrt(x); }}
+static inline float gqc_rsqrtf(float x) {{ return 1.0f / std::sqrt(x); }}
+#ifndef rsqrtf
+#define rsqrtf(x) gqc_rsqrtf(x)
+#endif
 static inline float gqc_safe_div(float a, float b) {{ return (b != 0.0f) ? (a / b) : 0.0f; }}
 static inline float gqc_scaled_bilinear(
     float a, float b, float c, float d, float e, float f) {{
@@ -376,6 +379,9 @@ static inline void eval_edge_fwd_bwd(
   egy = {eg_exprs[1]};
   egz = {eg_exprs[2]};
 }}
+#ifdef rsqrtf
+#undef rsqrtf
+#endif
 
 struct CpuVerletState {{
   std::mutex mu;
