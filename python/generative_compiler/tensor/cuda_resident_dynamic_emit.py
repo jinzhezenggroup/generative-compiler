@@ -1038,7 +1038,7 @@ def emit_cuda_resident_dynamic_source(
         # 3b-ii. Generic Cross-Region SMEM NodeLocal Rematerialization:
         #        When an earlier SMEM NodeLocal region `reg_p` (e.g. descriptor/moment
         #        forward or E-axis spherical harmonics) writes intermediates solely
-        #        consumed by 1-2 downstream SMEM NodeLocal regions (e.g. forward
+        #        consumed by 1-3 downstream SMEM NodeLocal regions (e.g. forward
         #        contraction + node-local reverse-AD), and recomputing their intra-`reg_p`
         #        closure at the start of each consumer both reduces net HBM traffic
         #        and fits within per-node static SMEM budget, drop those intermediates
@@ -3007,7 +3007,7 @@ __global__ void __launch_bounds__(256) {kname}(
 
         # 1-thread-per-row (kNodeW=1) register-resident fast path for scalar-dominated
         # regions (e.g., E-axis radial/bond-order/spherical-harmonic chains where
-        # kNodeW=8/32 leaves 87%-97% of lanes idle on width-1 steps, serializes 49-way
+        # kNodeW=8/32 leaves 87%-97% of lanes idle on width-1 steps, serializes wide
         # concat branches across lanes, and pays __syncwarp).
         # Pack live intermediates (including rematerialized steps) with 1-float alignment
         # and unroll inner<=64 loops so NVCC constant-folds concat branches and promotes

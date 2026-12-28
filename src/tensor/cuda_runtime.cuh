@@ -479,6 +479,127 @@ inline cublasStatus_t submit_column_geam(const ColumnGeamView<Handle>& view) {
                      view.output, view.output_ld);
 }
 
+/** Choose deterministic split-K partition count for tall-skinny GEMM.
+ *
+ * Returns 1 (plain GEMM fallback) when scratch cannot hold at least two
+ * [rows, columns] partial matrices, when reduction is below 2 * min_chunk, or
+ * on non-positive dimensions. Safe against rows * columns overflow.
+ */
+inline int select_splitk_column_gemm_splits(int rows, int columns, int reduction,
+                                            std::size_t scratch_elements, int max_splits = 64,
+                                            int min_chunk = 4096) noexcept {
+  if (rows <= 0 || columns <= 0 || reduction <= 0 || max_splits < 2 || min_chunk <= 0) return 1;
+  const std::size_t m = static_cast<std::size_t>(rows);
+  const std::size_t n = static_cast<std::size_t>(columns);
+  if (m > scratch_elements / n) return 1;
+  const std::size_t output_elements = m * n;
+  const std::size_t by_scratch = scratch_elements / output_elements;
+  const std::size_t by_reduction =
+      static_cast<std::size_t>(reduction) / static_cast<std::size_t>(min_chunk);
+  const std::size_t limit = std::min(static_cast<std::size_t>(max_splits), by_scratch);
+  const std::size_t selected = std::min(limit, by_reduction);
+  return selected >= 2 ? static_cast<int>(selected) : 1;
+}
+
+/** Shape-aware deterministic split-K FP64 column-major GEMM view.
+ *
+ * Evaluates C = alpha * op(A) * op(B) + beta * C using caller-borrowed
+ * scratch when K >> (rows, columns) underutilizes GPU SMs as one GEMM.
+ * Splits K into S equal strided-batched chunks, reduces partials in fixed
+ * ascending split order (no atomics), and folds any remainder with a single
+ * trailing GEMM. alpha and beta are host pointers matching CUBLAS_POINTER_MODE_HOST.
+ * Falls back directly to submit_column_gemm when S < 2 or scratch/stream is null.
+ */
+struct ColumnSplitKGemmView {
+  cublasHandle_t handle{};
+  cudaStream_t stream{};
+  bool transpose_left{}, transpose_right{};
+  int rows{}, columns{}, reduction{};
+  const double* alpha{};
+  const double* left{};
+  int left_ld{};
+  const double* right{};
+  int right_ld{};
+  const double* beta{};
+  double* output{};
+  int output_ld{};
+  double* scratch{};
+  std::size_t scratch_elements{};
+  int max_splits{64};
+  int min_chunk{4096};
+};
+
+#if defined(__CUDACC__)
+/** Deterministically fold S tightly packed [rows, columns] partials into output. */
+template <class Scalar>
+static __global__ void reduce_splitk_column_matrix_kernel(const Scalar* partials, Scalar* output,
+                                                          int rows, int columns, int output_ld,
+                                                          Scalar beta, int splits) {
+  const std::size_t row_count = static_cast<std::size_t>(rows);
+  const std::size_t count = row_count * static_cast<std::size_t>(columns);
+  for (std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < count; index += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    Scalar sum = Scalar(0);
+    for (int split = 0; split < splits; ++split) {
+      sum += partials[static_cast<std::size_t>(split) * count + index];
+    }
+    const std::size_t row = index % row_count;
+    const std::size_t col = index / row_count;
+    Scalar& dst = output[col * static_cast<std::size_t>(output_ld) + row];
+    dst = (beta == Scalar(0)) ? sum : (beta * dst + sum);
+  }
+}
+
+inline cublasStatus_t submit_splitk_column_gemm(const ColumnSplitKGemmView& view,
+                                                cudaError_t* reduction_error = nullptr,
+                                                int* used_splits = nullptr) {
+  if (reduction_error) *reduction_error = cudaSuccess;
+  const int splits =
+      (view.scratch != nullptr && view.stream != nullptr)
+          ? select_splitk_column_gemm_splits(view.rows, view.columns, view.reduction,
+                                             view.scratch_elements, view.max_splits, view.min_chunk)
+          : 1;
+  if (used_splits) *used_splits = splits;
+  if (splits < 2) {
+    return submit_column_gemm({view.handle, view.transpose_left, view.transpose_right, view.rows,
+                               view.columns, view.reduction, view.alpha, view.left, view.left_ld,
+                               view.right, view.right_ld, view.beta, view.output, view.output_ld});
+  }
+  const int chunk = view.reduction / splits;
+  const int tail = view.reduction - chunk * splits;
+  const long long left_stride =
+      view.transpose_left ? static_cast<long long>(chunk)
+                          : static_cast<long long>(chunk) * static_cast<long long>(view.left_ld);
+  const long long right_stride =
+      view.transpose_right ? static_cast<long long>(chunk) * static_cast<long long>(view.right_ld)
+                           : static_cast<long long>(chunk);
+  const std::size_t count =
+      static_cast<std::size_t>(view.rows) * static_cast<std::size_t>(view.columns);
+  const double zero = 0.0;
+  const auto batched = submit_column_batched_gemm(
+      {view.handle, view.transpose_left, view.transpose_right, view.rows, view.columns, chunk,
+       view.alpha, view.left, view.left_ld, left_stride, view.right, view.right_ld, right_stride,
+       &zero, view.scratch, view.rows, static_cast<long long>(count), splits});
+  if (batched != CUBLAS_STATUS_SUCCESS) return batched;
+  reduce_splitk_column_matrix_kernel<double>
+      <<<blocks(static_cast<I>(count), 128), 128, 0, view.stream>>>(
+          view.scratch, view.output, view.rows, view.columns, view.output_ld,
+          view.beta ? *view.beta : 0.0, splits);
+  const cudaError_t kernel_error = cudaGetLastError();
+  if (reduction_error) *reduction_error = kernel_error;
+  if (kernel_error != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+  if (tail > 0) {
+    const double one = 1.0;
+    return submit_column_gemm(
+        {view.handle, view.transpose_left, view.transpose_right, view.rows, view.columns, tail,
+         view.alpha, view.left + static_cast<long long>(splits) * left_stride, view.left_ld,
+         view.right + static_cast<long long>(splits) * right_stride, view.right_ld, &one,
+         view.output, view.output_ld});
+  }
+  return CUBLAS_STATUS_SUCCESS;
+}
+#endif  // defined(__CUDACC__)
+
 // Row-major C = op(A) op(B) is column-major C^T = op(B)^T op(A)^T.
 // Arguments expose every transpose, leading dimension, stride and beta.
 // Borrow an already admitted provider handle. Ownership, workspace and stream
@@ -520,4 +641,64 @@ inline void gemm(Context& context, char a_trans, char b_trans, int m, int n, int
                                          a, lda, a_stride, &beta, c, n, c_stride, batches));
   }
 }
+
+#if defined(__CUDACC__)
+/** Row-major deterministic split-K FP64 GEMM reusing arena-planned scratch. */
+inline void splitk_gemm(Context& context, char a_trans, char b_trans, int m, int n, int k,
+                        const double* a, const double* b, double* c, double* scratch,
+                        std::size_t scratch_elements, double beta, int max_splits = 64,
+                        int min_chunk = 4096) {
+  const double one = 1.0;
+  cudaError_t reduction_error = cudaSuccess;
+  const auto status =
+      submit_splitk_column_gemm({context.handle, context.stream, b_trans != 'N', a_trans != 'N', n,
+                                 m, k, &one, b, b_trans == 'N' ? n : k, a, a_trans == 'N' ? k : m,
+                                 &beta, c, n, scratch, scratch_elements, max_splits, min_chunk},
+                                &reduction_error);
+  cuda_check(reduction_error);
+  blas_check(status);
+}
+
+/** Row-major deterministic split-K FP32 GEMM reusing arena-planned scratch. */
+inline void splitk_gemm(Context& context, char a_trans, char b_trans, int m, int n, int k,
+                        const float* a, const float* b, float* c, float* scratch,
+                        std::size_t scratch_elements, float beta, int max_splits = 64,
+                        int min_chunk = 4096) {
+  const int splits =
+      (scratch != nullptr && context.stream != nullptr)
+          ? select_splitk_column_gemm_splits(n, m, k, scratch_elements, max_splits, min_chunk)
+          : 1;
+  if (splits < 2) {
+    gemm(context, a_trans, b_trans, m, n, k, a, b, c, 0, 0, 0, 1, beta);
+    return;
+  }
+  const int chunk = k / splits;
+  const int tail = k - chunk * splits;
+  const auto ta = a_trans == 'N' ? CUBLAS_OP_N : CUBLAS_OP_T;
+  const auto tb = b_trans == 'N' ? CUBLAS_OP_N : CUBLAS_OP_T;
+  const int lda = a_trans == 'N' ? k : m;
+  const int ldb = b_trans == 'N' ? n : k;
+  const long long a_stride = a_trans == 'N'
+                                 ? static_cast<long long>(chunk)
+                                 : static_cast<long long>(chunk) * static_cast<long long>(lda);
+  const long long b_stride = b_trans == 'N'
+                                 ? static_cast<long long>(chunk) * static_cast<long long>(ldb)
+                                 : static_cast<long long>(chunk);
+  const std::size_t count = static_cast<std::size_t>(m) * static_cast<std::size_t>(n);
+  const float one = 1.0f;
+  const float zero = 0.0f;
+  blas_check(cublasSgemmStridedBatched(context.handle, tb, ta, n, m, chunk, &one, b, ldb, b_stride,
+                                       a, lda, a_stride, &zero, scratch, n,
+                                       static_cast<long long>(count), splits));
+  reduce_splitk_column_matrix_kernel<float>
+      <<<blocks(static_cast<I>(count), 128), 128, 0, context.stream>>>(scratch, c, n, m, n, beta,
+                                                                       splits);
+  cuda_check(cudaGetLastError());
+  if (tail > 0) {
+    blas_check(cublasSgemm(context.handle, tb, ta, n, m, tail, &one,
+                           b + static_cast<long long>(splits) * b_stride, ldb,
+                           a + static_cast<long long>(splits) * a_stride, lda, &one, c, n));
+  }
+}
+#endif  // defined(__CUDACC__)
 }  // namespace generativeqc_tensor

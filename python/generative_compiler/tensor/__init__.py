@@ -139,6 +139,19 @@ from .materialization import (
     plan_materializations,
 )
 from .optimize import PASSES, optimize, prepare_for_backend, rewrite
+from .packed_symmetric import (
+    PackedSymmetricSpec,
+    build_pack_symmetric_program,
+    build_packed_symmetric_contraction_program,
+    build_unpack_symmetric_program,
+    emit_packed_symmetric_cuda_helpers,
+    lower_triangle_gather_tables,
+    lower_triangle_pair_index,
+    pack_symmetric_node,
+    packed_symmetric_bytes,
+    packed_symmetric_size,
+    unpack_symmetric_node,
+)
 from .precision import (
     CastBoundary,
     PrecisionDirective,
@@ -169,6 +182,13 @@ from .special_ad import (
     recognize_special_derivatives,
 )
 from .types import Index, IndexSpace, Symmetry, TensorSpec
+from .woodbury import (
+    WoodburyProjectedSolver,
+    build_woodbury_apply_program,
+    build_woodbury_factor_program,
+    build_woodbury_solve_program,
+    factor_woodbury_operator,
+)
 
 if TYPE_CHECKING:
     from .autodiff import (
@@ -337,6 +357,7 @@ __all__ = [
     "Node",
     "NodeComplexity",
     "PackedLayout",
+    "PackedSymmetricSpec",
     "PrecisionDirective",
     "PrecisionSchedule",
     "Program",
@@ -362,6 +383,9 @@ __all__ = [
     "block_sparse_from_ao_grid_layout",
     "block_sparse_from_screened_pairs",
     "broadcast",
+    "build_pack_symmetric_program",
+    "build_packed_symmetric_contraction_program",
+    "build_unpack_symmetric_program",
     "capabilities",
     "cast",
     "cholesky",
@@ -391,6 +415,7 @@ __all__ = [
     "eigh_values",
     "eigh_vectors",
     "einsum",
+    "emit_packed_symmetric_cuda_helpers",
     "energy_program",
     "execute",
     "execute_scan",
@@ -415,10 +440,15 @@ __all__ = [
     "logical_or",
     "lower_complex_to_real",
     "lower_precision",
+    "lower_triangle_gather_tables",
+    "lower_triangle_pair_index",
     "materialization_footprint",
     "multiply",
     "node_complexity",
     "optimize",
+    "pack_symmetric_node",
+    "packed_symmetric_bytes",
+    "packed_symmetric_size",
     "plan_affine_schedule",
     "plan_elementwise_fusion",
     "plan_materializations",
@@ -453,9 +483,15 @@ __all__ = [
     "transpose",
     "transpose_program",
     "triangular_solve",
+    "unpack_symmetric_node",
     "vjp",
     "vjp_scan",
     "vjp_while",
+    "WoodburyProjectedSolver",
+    "build_woodbury_apply_program",
+    "build_woodbury_factor_program",
+    "build_woodbury_solve_program",
+    "factor_woodbury_operator",
     "weighted_density_program",
     "where",
 ]
