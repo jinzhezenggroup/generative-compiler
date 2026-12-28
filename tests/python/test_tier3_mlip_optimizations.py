@@ -237,4 +237,134 @@ def test_tier3_review_regressions_full_list_and_flash_ad() -> None:
     d_in = next(k for k, v in jvp.input_map.items() if v == "q_edge")
     d_out = next(k for k, v in jvp.output_map.items() if v == "out")
     jvp_out = execute(jvp.program, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src, d_in: dq}).outputs
+    np.testing.assert_allclose(float(np.sum(g_out[g_q_name] * dq)), (ep - em) / (2.0 * eps), rtol=1e-6)
     np.testing.assert_allclose(float(np.sum(jvp_out[d_out])), (ep - em) / (2.0 * eps), rtol=1e-6)
+
+
+def test_tier3_certified_hermite_1d_table_and_dual_cutoff_planner() -> None:
+    """Verify SFU-free 128-entry C^1 Hermite force table certification and dual-cutoff split rules."""
+    import math
+
+    import pytest
+    from generative_compiler.mlip import (
+        DualCutoffComponent,
+        fit_certified_hermite_1d_table,
+        fit_certified_rational_1d,
+        plan_dual_cutoff_programs,
+    )
+
+    two_over_sqrt_pi = 2.0 / math.sqrt(math.pi)
+
+    def ewald_g(u: np.ndarray) -> np.ndarray:
+        erfc_u = np.vectorize(math.erfc)(u)
+        return erfc_u + two_over_sqrt_pi * u * np.exp(-u * u)
+
+    def ewald_dg(u: np.ndarray) -> np.ndarray:
+        return -2.0 * two_over_sqrt_pi * (u * u) * np.exp(-u * u)
+
+    tab = fit_certified_hermite_1d_table(
+        ewald_g,
+        ewald_dg,
+        x_min=0.0,
+        x_max=3.2,
+        n_intervals=128,
+        dtype="float32",
+        max_value_tol=5e-7,
+        max_deriv_tol=5e-5,
+    )
+    assert tab.coeffs.shape == (128, 4)
+    assert tab.coeffs.dtype == np.float32
+    assert tab.max_abs_value_error < 1e-7
+    assert tab.max_abs_deriv_error < 5e-5
+
+    # Verify derivative certification detects true interior extrema (dt = 0.5 +/- 1/(2*sqrt(3))),
+    # not zero at the midpoint dt = 0.5 where leading cubic Hermite derivative error vanishes!
+    quartic = fit_certified_hermite_1d_table(
+        lambda x: x**4,
+        lambda x: 4.0 * (x**3),
+        x_min=0.0,
+        x_max=1.0,
+        n_intervals=1,
+        dtype="float64",
+    )
+    assert quartic.max_abs_deriv_error > 0.15
+
+    with pytest.raises(ValueError, match="finite"):
+        fit_certified_hermite_1d_table(
+            ewald_g, ewald_dg, x_min=0.0, x_max=float("inf"), n_intervals=8
+        )
+
+    with pytest.raises(ValueError, match="exceeds|Hermite table value error"):
+        fit_certified_hermite_1d_table(
+            ewald_g,
+            ewald_dg,
+            x_min=0.0,
+            x_max=3.2,
+            n_intervals=4,
+            dtype="float32",
+            max_value_tol=1e-9,
+        )
+
+    # Vashishta SiO2: 3-body at 2.6 A vs 2-body at 5.5 A -> split cuts edge work dramatically.
+    plan_vash = plan_dual_cutoff_programs(
+        [
+            DualCutoffComponent("vashishta_2b", rcut=5.5, cost_weight=1.0),
+            DualCutoffComponent("vashishta_3b", rcut=2.6, cost_weight=10.0),
+        ]
+    )
+    assert plan_vash.should_split is True
+    assert plan_vash.group_cutoffs == (2.6, 5.5)
+    assert plan_vash.estimated_edge_work_ratio < 0.25
+
+    # Nearly equal cutoffs stay merged in a single neighbor list.
+    plan_same = plan_dual_cutoff_programs(
+        [
+            DualCutoffComponent("short_a", rcut=5.0),
+            DualCutoffComponent("short_b", rcut=5.1),
+        ]
+    )
+    assert plan_same.should_split is False
+    assert plan_same.estimated_edge_work_ratio == 1.0
+
+    # Analytic singularity-cancelled Ewald force factor Phi(s) in s = alpha^2 * r^2:
+    # pole-free P5/Q5 hits < 1e-6 FP32 error across u = alpha*r in [0, 4.0] with zero SMEM!
+    def ewald_phi(s: np.ndarray) -> np.ndarray:
+        out = np.empty_like(s)
+        for idx, sv in enumerate(s):
+            if sv < 1e-8:
+                out[idx] = (4.0 / (3.0 * math.sqrt(math.pi))) * (1.0 - 0.6 * sv)
+            else:
+                uv = math.sqrt(sv)
+                out[idx] = (math.erf(uv) - two_over_sqrt_pi * uv * math.exp(-sv)) / (uv * sv)
+        return out
+
+    rat = fit_certified_rational_1d(
+        ewald_phi,
+        x_min=0.0,
+        x_max=16.0,
+        deg_p=5,
+        deg_q=5,
+        weight_fn=lambda s: s**1.5,
+        dtype="float32",
+        max_error_tol=1e-6,
+    )
+    assert rat.p_coeffs.shape == (6,)
+    assert rat.q_coeffs.shape == (5,)
+    assert rat.pole_free_nonnegative is True
+    assert rat.max_abs_error < 1e-6
+
+    # On negative domains, pole_free_nonnegative must be False even if Q coeffs are positive.
+    rat_neg = fit_certified_rational_1d(
+        lambda x: np.exp(-0.25 * x),
+        x_min=-1.0,
+        x_max=1.0,
+        deg_p=3,
+        deg_q=2,
+        dtype="float32",
+        max_error_tol=1e-4,
+    )
+    assert rat_neg.pole_free_nonnegative is False
+
+    # Non-finite cutoff inputs must be rejected by plan_dual_cutoff_programs.
+    with pytest.raises(ValueError, match="finite"):
+        plan_dual_cutoff_programs([DualCutoffComponent("bad", rcut=float("inf"))])

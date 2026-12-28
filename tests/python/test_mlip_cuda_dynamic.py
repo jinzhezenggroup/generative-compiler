@@ -1483,3 +1483,144 @@ def test_bss_single_channel_inline_edge_csr_fusion() -> None:
     assert bundle.manifest.get("bss_inline_edge_fused") is True
     assert "bss_inline_fwd_csr" in bundle.cuda_source
     assert "bss_inline_bwd_csr" in bundle.cuda_source
+
+
+def test_bss_wide_m_inline_edge_csr_fusion() -> None:
+    """Verify wide-M (32 < M <= 256, M * C <= 512, e.g. Vashishta-3B lmax=12 M=170 C=1)
+    activates zero-HBM bss_inline_edge_fused CSR lowering with SMEM-accumulated forward
+    and SMEM-dAcc backward kernels."""
+    from fractions import Fraction
+
+    from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+    from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+
+    n_int = 203
+    step = 0.02
+    r_grid = np.arange(n_int + 1, dtype=np.float64) * step
+    rcut = 4.0
+    mask = r_grid < rcut
+    w = np.where(mask, np.exp(1.0 / np.minimum(r_grid - rcut, -1e-4)), 0.0)
+    y = w[:, None]
+    dy = np.gradient(y, step, axis=0)
+    dy[~mask] = 0.0
+    y0, y1 = y[:-1], y[1:]
+    d0, d1 = dy[:-1] * step, dy[1:] * step
+    a0, a1 = y0, d0
+    a2 = 3.0 * (y1 - y0) - (2.0 * d0 + d1)
+    a3 = 2.0 * (y0 - y1) + (d0 + d1)
+    spl_np = np.ascontiguousarray(np.stack([a0, a1, a2, a3], axis=-1), dtype=np.float32)
+
+    n_m = 64
+    weights_np = np.linspace(0.1, 1.0, n_m, dtype=np.float32)
+
+    def energy_fn(g: EdgeGraphInputs):
+        tr = g.tracer
+        r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-24)
+        inv_r = 1.0 / r
+        ux = g.edge_vec[:, 0] * inv_r
+        uy = g.edge_vec[:, 1] * inv_r
+        uz = g.edge_vec[:, 2] * inv_r
+        # Build 64 smooth polynomial angular basis functions (simulates high-lmax Y_lm).
+        pows_x = [ux * 0.0 + 1.0, ux, ux * ux, ux * ux * ux]
+        pows_y = [uy * 0.0 + 1.0, uy, uy * uy, uy * uy * uy]
+        pows_z = [uz * 0.0 + 1.0, uz, uz * uz, uz * uz * uz]
+        basis_cols = [
+            pows_x[a] * pows_y[b] * pows_z[c]
+            for a in range(4)
+            for b in range(4)
+            for c in range(4)
+        ]
+        basis_e = tr.stack(basis_cols, axis=-1)  # (E, 64)
+        rad_e = tr.cubic_spline_1d(
+            r, tr.asarray(spl_np, dtype="float32"), lower=0, inv_step=Fraction(50)
+        )  # (E, 1)
+        payload = tr.reshape(rad_e, (g.n_edges, 1, 1)) * tr.reshape(
+            basis_e, (g.n_edges, n_m, 1)
+        )
+        acc = tr.scatter_add(
+            tr.zeros((g.n_atoms, n_m, 1), dtype="float32"), g.dst_idx, payload, axis=0
+        )
+        w_t = tr.asarray(weights_np, dtype="float32")
+        atom_e = 0.5 * tr.sum(acc[:, :, 0] * acc[:, :, 0] * w_t[None, :], axis=-1)
+        return tr.sum(atom_e), atom_e
+
+    traced, _ = trace_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Si",),
+        architecture="test-wide-m64-bss",
+        edge_dtype="float32",
+        trace_n_atoms=4,
+        trace_n_edges=12,
+        include_src_idx=False,
+    )
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+        enable_csr_edge_fusion=True,
+    )
+    assert bundle.manifest.get("csr_edge_fused") is True
+    assert bundle.manifest.get("bss_inline_edge_fused") is True
+    assert "smem_acc[" in bundle.cuda_source
+    assert "smem_dacc[" in bundle.cuda_source
+    # Regression guard: forward SMEM path must not declare unused inv_step_eff.
+    fwd_idx = bundle.cuda_source.index("bss_inline_fwd_csr(")
+    bwd_idx = bundle.cuda_source.index("bss_inline_bwd_csr(")
+    assert "inv_step_eff" not in bundle.cuda_source[fwd_idx:bwd_idx]
+
+    # Regression guard: broadcast_m dacc_layout (from reducing acc over M) must NOT be
+    # accepted by bss_inline_edge_csr (prevents OOB reads in bss_inline_bwd_csr).
+    def energy_fn_broadcast_m(g: EdgeGraphInputs):
+        tr = g.tracer
+        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+        r = tr.sqrt(tr.maximum(r2, 1e-12))
+        inv_r = 1.0 / r
+        ux = g.edge_vec[:, 0] * inv_r
+        uy = g.edge_vec[:, 1] * inv_r
+        uz = g.edge_vec[:, 2] * inv_r
+        u_vec = [ux, uy, uz, ux * uy]
+        basis_cols = [
+            u_vec[a] * u_vec[b] * u_vec[c]
+            for a in range(4)
+            for b in range(4)
+            for c in range(4)
+        ]
+        basis_e = tr.stack(basis_cols, axis=-1)
+        rad_e = tr.cubic_spline_1d(
+            r, tr.asarray(spl_np, dtype="float32"), lower=0, inv_step=Fraction(50)
+        )
+        payload = tr.reshape(rad_e, (g.n_edges, 1, 1)) * tr.reshape(
+            basis_e, (g.n_edges, n_m, 1)
+        )
+        acc = tr.scatter_add(
+            tr.zeros((g.n_atoms, n_m, 1), dtype="float32"), g.dst_idx, payload, axis=0
+        )
+        atom_e = tr.sum(acc, axis=(1, 2))
+        return tr.sum(atom_e), atom_e
+
+    traced_bm, _ = trace_edge_mlip(
+        energy_fn_broadcast_m,
+        rcut=rcut,
+        species=("Si",),
+        architecture="test-wide-m64-bss-bm",
+        edge_dtype="float32",
+        trace_n_atoms=4,
+        trace_n_edges=12,
+        include_src_idx=False,
+    )
+    bundle_bm = compile_dynamic_program(
+        traced_bm.program,
+        backend="cuda",
+        dynamic_axes=traced_bm.dynamic_axes,
+        symbol_order=traced_bm.symbol_order,
+        weight_feeds=traced_bm.weight_feeds,
+        index_target_symbols=traced_bm.index_target_symbols,
+        target="sm_120",
+        enable_csr_edge_fusion=True,
+    )
+    assert not bundle_bm.manifest.get("bss_inline_edge_fused", False)

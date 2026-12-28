@@ -523,6 +523,10 @@ def emit_cuda_resident_dynamic_source(
             uniform_constants=uniform_constants,
             static_offsets=static_offsets,
         )
+    if bss_inline_match is None:
+        # Standalone BSS keeps M accumulators in per-thread registers and smem_b[M]
+        # loaded by tid < M; restrict fallback standalone BSS to M <= 32.
+        bss_matches = [m for m in bss_matches if m.n_m <= 32]
 
     bss_absorbed: frozenset[int] = (
         bss_inline_match.all_absorbed_e_steps

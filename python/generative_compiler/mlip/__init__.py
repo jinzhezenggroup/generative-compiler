@@ -11,9 +11,13 @@ from .array_api_trace import (
     fold_static_weight_subgraphs,
 )
 from .optimizations import (
+    CertifiedHermiteTable,
+    CertifiedRationalApprox,
     CompiledResidentMlipMd,
     ConservativeAmpPlan,
     CsrNeighborList,
+    DualCutoffComponent,
+    DualCutoffSplitPlan,
     RematerializedMultihopGradResult,
     RematerializedMultihopProgram,
     ResidentMlipMdBurstResult,
@@ -29,18 +33,25 @@ from .optimizations import (
     build_resident_mlip_md_while_loop,
     build_shared_edge_geometry_program,
     compile_resident_mlip_md_graph,
+    fit_certified_hermite_1d_table,
+    fit_certified_rational_1d,
     fit_hermite_cubic_table,
     morton_reorder_atoms,
     pack_csr_neighbors,
+    plan_dual_cutoff_programs,
     tabulate_radial_mlp_program,
 )
 from .spec import MlipModelSpec
 
 __all__ = [
     "ArrayApiTracer",
+    "CertifiedHermiteTable",
+    "CertifiedRationalApprox",
     "CompiledResidentMlipMd",
     "ConservativeAmpPlan",
     "CsrNeighborList",
+    "DualCutoffComponent",
+    "DualCutoffSplitPlan",
     "MlipModelSpec",
     "RematerializedMultihopGradResult",
     "RematerializedMultihopProgram",
@@ -59,9 +70,12 @@ __all__ = [
     "build_resident_mlip_md_while_loop",
     "build_shared_edge_geometry_program",
     "compile_resident_mlip_md_graph",
+    "fit_certified_hermite_1d_table",
+    "fit_certified_rational_1d",
     "fit_hermite_cubic_table",
     "fold_static_weight_subgraphs",
     "morton_reorder_atoms",
     "pack_csr_neighbors",
+    "plan_dual_cutoff_programs",
     "tabulate_radial_mlp_program",
 ]

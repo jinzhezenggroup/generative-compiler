@@ -360,6 +360,7 @@ def match_bss_inline_edge_csr(
     """Check whether a single BSS region can absorb the entire ``E``-axis graph."""
     if (
         bss.dtype != "float32"
+        or bss.dacc_layout != "contiguous"
         or bss.h_table_step is not None
         or not bss.dst_idx_is_csr_input
         or bss.dx_step is None
@@ -431,12 +432,15 @@ def match_bss_inline_edge_csr(
 
     # Validate every E-axis step outside the BSS internal core.
     bss_core = set(bss.absorbed_steps) | {bss.dx_step, bss.db_step}
+    max_edge_width = (
+        max(32, bss.n_m) if (bss.n_m <= 256 and bss.n_m * bss.n_c <= 512) else 32
+    )
 
     def _validate_edge_step(s: int) -> bool:
         sh = sym_shapes[s]
         if not sh or sh[0] != SymDim("E", 1) or any(d.sym is not None for d in sh[1:]):
             return False
-        if prod(int(d.factor) for d in sh[1:]) > 32:
+        if prod(int(d.factor) for d in sh[1:]) > max_edge_width:
             return False
         st = plan.steps[s]
         op = st.node.op
@@ -1421,6 +1425,10 @@ def emit_bss_inline_edge_kernels(
     # Choose SMEM-dAcc 1-thread-per-edge backward when atom dAcc fits cleanly in SMEM
     # (eliminates all per-edge warp shuffles, idle channel lanes, and register spills).
     use_smem_dacc_bwd = n_m * n_c <= 512
+    # For wide-M high-lmax potentials (M > 32, M * C <= 512, e.g. Vashishta-3B M=170 C=1),
+    # register acc[c_iters][M] and smem_b[sw][sub_w][M] would overflow registers/SMEM;
+    # use the symmetric 1-thread-per-edge SMEM-accumulator forward kernel instead!
+    use_smem_acc_fwd = n_m > 32 and n_m * n_c <= 512
     bwd_atom_stride = n_m * n_c + (1 if (n_m * n_c) % 4 == 0 else 0)
     if use_smem_dacc_bwd:
         bwd_block_threads = 128
@@ -1435,6 +1443,15 @@ def emit_bss_inline_edge_kernels(
         bwd_block_threads = block_threads
         bwd_sub_w = sub_w
         bwd_sw_per_blk = sw_per_blk
+
+    if use_smem_acc_fwd:
+        fwd_block_threads = bwd_block_threads
+        fwd_sub_w = bwd_sub_w
+        fwd_sw_per_blk = bwd_sw_per_blk
+    else:
+        fwd_block_threads = block_threads
+        fwd_sub_w = sub_w
+        fwd_sw_per_blk = sw_per_blk
 
     bwd_sub_mask_expr = (
         "0xffffffffu"
@@ -1486,21 +1503,27 @@ def emit_bss_inline_edge_kernels(
             s for l_i in range(1, n_l) if (s := _emit_smem_dacc_l_loop(l_i))
         )
         if use_f32_idx:
-            smem_spl_idx = f"""      const float sp_u = xv * {_f32_lit(float(m.inv_step))};
+            smem_spl_idx_fwd = f"""      const float sp_u = xv * {_f32_lit(float(m.inv_step))};
       const float sp_uc = fminf(fmaxf(sp_u, 0.0f), {float(m.n_intervals):.1f}f);
       int32_t sp_i = static_cast<int32_t>(floorf(sp_uc));
       if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
       if (sp_i < 0) sp_i = 0;
-      const float sp_dt = sp_uc - static_cast<float>(sp_i);
-      const float inv_step_eff = (sp_u >= 0.0f && sp_u < {float(m.n_intervals):.1f}f) ? {_f32_lit(float(m.inv_step))} : 0.0f;"""
+      const float sp_dt = sp_uc - static_cast<float>(sp_i);"""
+            smem_spl_idx = (
+                smem_spl_idx_fwd
+                + f"\n      const float inv_step_eff = (sp_u >= 0.0f && sp_u < {float(m.n_intervals):.1f}f) ? {_f32_lit(float(m.inv_step))} : 0.0f;"
+            )
         else:
-            smem_spl_idx = f"""      const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};
+            smem_spl_idx_fwd = f"""      const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};
       const double sp_uc = fmin(fmax(sp_u, 0.0), {float(m.n_intervals):.1f});
       int32_t sp_i = static_cast<int32_t>(floor(sp_uc));
       if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
       if (sp_i < 0) sp_i = 0;
-      const float sp_dt = static_cast<float>(sp_uc - static_cast<double>(sp_i));
-      const float inv_step_eff = (sp_u >= 0.0 && sp_u < {float(m.n_intervals):.1f}) ? {_f32_lit(float(m.inv_step))} : 0.0f;"""
+      const float sp_dt = static_cast<float>(sp_uc - static_cast<double>(sp_i));"""
+            smem_spl_idx = (
+                smem_spl_idx_fwd
+                + f"\n      const float inv_step_eff = (sp_u >= 0.0 && sp_u < {float(m.n_intervals):.1f}) ? {_f32_lit(float(m.inv_step))} : 0.0f;"
+            )
 
         do_ang_expr = "(r2 < kAngCutSq)" if can_ang_skip else "true"
         bwd_kernel_code = f"""
@@ -1861,49 +1884,112 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
   }}
 }}"""
 
-    code = f"""
-namespace {prefix}bss_inline {{
+    if use_smem_acc_fwd:
+        def _emit_smem_acc_fwd_l_loop(l_i: int) -> str:
+            ac = im.active_c_by_l[l_i]
+            grp = l_groups[l_i]
+            if ac <= 0 or not grp:
+                return ""
+            unroll_dir = "#pragma unroll" if ac <= 8 else "#pragma unroll 4"
+            indent = "      " if l_i == 0 else "        "
+            lines = [
+                f"{indent}{unroll_dir}",
+                f"{indent}for (int c = 0; c < {ac}; ++c) {{",
+                f"{indent}  const float4 sc = __ldg(sp_base + {l_i * n_c} + c);",
+                f"{indent}  const float R_l = fmaf(sp_dt, fmaf(sp_dt, fmaf(sp_dt, sc.w, sc.z), sc.y), sc.x);",
+            ]
+            for m_i in grp:
+                b_val = "1.0f" if (m_i == 0 and im.b0_is_one) else f"b_loc[{m_i}]"
+                lines.append(
+                    f"{indent}  atomicAdd(sa + {m_i * n_c} + c, R_l * {b_val});"
+                )
+            lines.append(f"{indent}}}")
+            return "\n".join(lines)
 
-__device__ __forceinline__ void {prefix}bss_inline_edge_x_only(
-    float dx, float dy, float dz, int64_t ti, int64_t tj,
+        smem_fwd_l0_loop = _emit_smem_acc_fwd_l_loop(0)
+        smem_fwd_lang_loops = "\n".join(
+            s for l_i in range(1, n_l) if (s := _emit_smem_acc_fwd_l_loop(l_i))
+        )
+        fwd_do_ang_expr = "(r2 < kAngCutSq)" if can_ang_skip else "true"
+        fwd_kernel_code = f"""template <int kSplit>
+__global__ void __launch_bounds__({fwd_block_threads}) {prefix}bss_inline_fwd_csr(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_col_idx,
+    const float4* __restrict__ d_x4,
     const uint8_t* __restrict__ static_arena,
-    float& out_x) {{
-  {chr(10).join("  " + s for s in xonly_stmts)}
-  out_x = {x_expr_only};
-}}
+    float* __restrict__ d_Acc) {{
+  constexpr int kM = {n_m};
+  constexpr int kC = {n_c};
+  constexpr int kFwdSubW = {fwd_sub_w};
+  constexpr int kFwdSwPerBlk = {fwd_sw_per_blk};
+  constexpr int kAtomStride = {bwd_atom_stride};
+  constexpr float kRcutSq = {_f32_lit(r_cut_sq)};
+  constexpr float kAngCutSq = {_f32_lit(r_ang_sq)};
 
-__device__ __forceinline__ void {prefix}bss_inline_edge_fwd(
-    float dx, float dy, float dz, int64_t ti, int64_t tj,
-    const uint8_t* __restrict__ static_arena,
-    float& out_x, float* out_b) {{
-  {chr(10).join("  " + s for s in fwd_stmts)}
-  out_x = {x_expr_fwd};
-{b_out_assign}
-}}
+  const int lane = threadIdx.x & 31;
+  const int sw_id = threadIdx.x / kFwdSubW;
+  const int l_sub = threadIdx.x & (kFwdSubW - 1);
+  const unsigned sub_mask = {bwd_sub_mask_expr};
 
-__device__ __forceinline__ void {prefix}bss_inline_edge_bwd(
-    float dx, float dy, float dz, int64_t ti, int64_t tj,
-    const uint8_t* __restrict__ static_arena,
-    float g_x_in, const float* g_b_in,
-    float& out_gx, float& out_gy, float& out_gz) {{
-  {chr(10).join("  " + s for s in bwd_stmts)}
-  out_gx = {eg_exprs[0]};
-  out_gy = {eg_exprs[1]};
-  out_gz = {eg_exprs[2]};
-}}
+  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kFwdSwPerBlk + sw_id;
+  const int32_t i = gid / kSplit;
+  const int s = gid % kSplit;
+  if (i >= n_nodes) return;
 
-__device__ __forceinline__ void {prefix}bss_inline_edge_bwd_x_only(
-    float dx, float dy, float dz, int64_t ti, int64_t tj,
-    const uint8_t* __restrict__ static_arena,
-    float g_x_in,
-    float& out_gx, float& out_gy, float& out_gz) {{
-  {chr(10).join("  " + s for s in bwd_xonly_stmts)}
-  out_gx = {eg_xonly_exprs[0]};
-  out_gy = {eg_xonly_exprs[1]};
-  out_gz = {eg_xonly_exprs[2]};
-}}
+  const int32_t beg = d_row_ptr[i];
+  const int32_t end = d_row_ptr[i + 1];
+  const float4 xi4 = __ldg(d_x4 + i);
+  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
 
-template <int kSplit>
+  __shared__ float smem_acc[kFwdSwPerBlk][kAtomStride];
+  float* sa = &smem_acc[sw_id][0];
+  #pragma unroll
+  for (int idx = l_sub; idx < kM * kC; idx += kFwdSubW) {{
+    sa[idx] = 0.0f;
+  }}
+  __syncwarp(sub_mask);
+
+  for (int32_t e = beg + s * kFwdSubW + l_sub; e < end; e += kSplit * kFwdSubW) {{
+    const int32_t j = __ldg(d_col_idx + e);
+    const float4 xj4 = __ldg(d_x4 + j);
+    const float dx = xj4.x - xi4.x;
+    const float dy = xj4.y - xi4.y;
+    const float dz = xj4.z - xi4.z;
+    const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+    if (r2 > 1e-12f && r2 < kRcutSq) {{
+      const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));
+      const bool do_ang = {fwd_do_ang_expr};
+      float xv = 0.0f;
+      float b_loc[kM];
+      if (do_ang) {{
+        {prefix}bss_inline_edge_fwd(dx, dy, dz, ti, tj, static_arena, xv, b_loc);
+      }} else {{
+        {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);
+        b_loc[0] = 1.0f;
+      }}
+{smem_spl_idx_fwd}
+      const float4* sp_base = reinterpret_cast<const float4*>(static_arena + {coeffs_static_off}ULL) + static_cast<int64_t>(sp_i) * {n_l * n_c}LL;
+{smem_fwd_l0_loop}
+      if (do_ang) {{
+{smem_fwd_lang_loops}
+      }}
+    }}
+  }}
+  __syncwarp(sub_mask);
+
+  float* out_i = d_Acc + static_cast<int64_t>(i) * (kM * kC);
+  #pragma unroll
+  for (int idx = l_sub; idx < kM * kC; idx += kFwdSubW) {{
+    if constexpr (kSplit == 1) {{
+      out_i[idx] = sa[idx];
+    }} else {{
+      atomicAdd(out_i + idx, sa[idx]);
+    }}
+  }}
+}}"""
+    else:
+        fwd_kernel_code = f"""template <int kSplit>
 __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_fwd_csr(
     int32_t n_nodes,
     const int32_t* __restrict__ d_row_ptr,
@@ -2001,7 +2087,51 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_fwd_csr(
       }}
     }}
   }}
+}}"""
+
+    code = f"""
+namespace {prefix}bss_inline {{
+
+__device__ __forceinline__ void {prefix}bss_inline_edge_x_only(
+    float dx, float dy, float dz, int64_t ti, int64_t tj,
+    const uint8_t* __restrict__ static_arena,
+    float& out_x) {{
+  {chr(10).join("  " + s for s in xonly_stmts)}
+  out_x = {x_expr_only};
 }}
+
+__device__ __forceinline__ void {prefix}bss_inline_edge_fwd(
+    float dx, float dy, float dz, int64_t ti, int64_t tj,
+    const uint8_t* __restrict__ static_arena,
+    float& out_x, float* out_b) {{
+  {chr(10).join("  " + s for s in fwd_stmts)}
+  out_x = {x_expr_fwd};
+{b_out_assign}
+}}
+
+__device__ __forceinline__ void {prefix}bss_inline_edge_bwd(
+    float dx, float dy, float dz, int64_t ti, int64_t tj,
+    const uint8_t* __restrict__ static_arena,
+    float g_x_in, const float* g_b_in,
+    float& out_gx, float& out_gy, float& out_gz) {{
+  {chr(10).join("  " + s for s in bwd_stmts)}
+  out_gx = {eg_exprs[0]};
+  out_gy = {eg_exprs[1]};
+  out_gz = {eg_exprs[2]};
+}}
+
+__device__ __forceinline__ void {prefix}bss_inline_edge_bwd_x_only(
+    float dx, float dy, float dz, int64_t ti, int64_t tj,
+    const uint8_t* __restrict__ static_arena,
+    float g_x_in,
+    float& out_gx, float& out_gy, float& out_gz) {{
+  {chr(10).join("  " + s for s in bwd_xonly_stmts)}
+  out_gx = {eg_xonly_exprs[0]};
+  out_gy = {eg_xonly_exprs[1]};
+  out_gz = {eg_xonly_exprs[2]};
+}}
+
+{fwd_kernel_code}
 {bwd_kernel_code}
 
 }} // namespace {prefix}bss_inline
@@ -2016,22 +2146,22 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_fwd_csr(
         cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
       }} else if (n_nodes <= 384) {{
         cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
-        const int blocks = (n_nodes * 8 + {sw_per_blk - 1}) / {sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<8><<<blocks, {block_threads}, 0, stream>>>(
+        const int blocks = (n_nodes * 8 + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
+        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<8><<<blocks, {fwd_block_threads}, 0, stream>>>(
             n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
       }} else if (n_nodes <= 1024) {{
         cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
-        const int blocks = (n_nodes * 4 + {sw_per_blk - 1}) / {sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<4><<<blocks, {block_threads}, 0, stream>>>(
+        const int blocks = (n_nodes * 4 + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
+        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<4><<<blocks, {fwd_block_threads}, 0, stream>>>(
             n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
       }} else if (n_nodes <= 4096) {{
         cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
-        const int blocks = (n_nodes * 2 + {sw_per_blk - 1}) / {sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<2><<<blocks, {block_threads}, 0, stream>>>(
+        const int blocks = (n_nodes * 2 + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
+        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<2><<<blocks, {fwd_block_threads}, 0, stream>>>(
             n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
       }} else {{
-        const int blocks = (n_nodes + {sw_per_blk - 1}) / {sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<1><<<blocks, {block_threads}, 0, stream>>>(
+        const int blocks = (n_nodes + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
+        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<1><<<blocks, {fwd_block_threads}, 0, stream>>>(
             n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
       }}
     }}
