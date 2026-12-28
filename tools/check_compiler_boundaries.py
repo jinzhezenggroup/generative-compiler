@@ -8,8 +8,9 @@ boundary audits:
    ``tensor``, ``array_api``, ``torch_fx``, ``jax_jaxpr``, ``mlip``, ``torch``,
    ``jax``, ``pyscf``, or ``cupy``).
 2. Importing ``generative_compiler`` and ``generative_compiler.rules`` must
-   remain lightweight (no eager imports of ``torch``, ``jax``, ``pyscf``, or
-   ``cupy``).
+   remain lightweight (no eager imports of ``numpy``, ``torch``, ``jax``,
+   ``pyscf``, or ``cupy``), and core IR / AD / optimizer / AOT dynamic codegen
+   (CPU, CUDA, WebGPU) must succeed without ``numpy`` installed.
 3. No extra tracked Markdown documentation exists outside ``README.md`` (Sphinx
    documentation uses pure reStructuredText ``.rst``).
 """
@@ -98,7 +99,7 @@ def _check_lightweight_import() -> list[str]:
         "import sys\n"
         "import generative_compiler\n"
         "import generative_compiler.rules\n"
-        "bad = [m for m in ('torch', 'jax', 'pyscf', 'cupy') if m in sys.modules]\n"
+        "bad = [m for m in ('numpy', 'torch', 'jax', 'pyscf', 'cupy') if m in sys.modules]\n"
         "assert not bad, f'unexpected heavy imports on package import: {bad}'\n"
     )
     env = os.environ.copy()
@@ -122,6 +123,52 @@ def _check_lightweight_import() -> list[str]:
     return []
 
 
+def _check_numpy_free_aot_codegen() -> list[str]:
+    """Verify pure-IR construction, AD, optimization, and AOT codegen need no NumPy."""
+    code = (
+        "import sys\n"
+        "sys.modules['numpy'] = None\n"
+        "from generative_compiler.tensor.ad_program import linearize, transpose_program\n"
+        "from generative_compiler.tensor.dynamic_compile import compile_dynamic_program\n"
+        "from generative_compiler.tensor.ir import input_tensor, multiply, reduce_sum\n"
+        "from generative_compiler.tensor.optimize import optimize\n"
+        "from generative_compiler.tensor.program import Program\n"
+        "from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec\n"
+        "i = Index('i', IndexSpace('N', 'batch', 4))\n"
+        "x = input_tensor('x', TensorSpec((i,), 'float32', role='input', differentiable=True))\n"
+        "y = multiply(x, x)\n"
+        "s = reduce_sum(y, (0,))\n"
+        "prog = Program(outputs={'s': s})\n"
+        "opt = optimize(prog)\n"
+        "_ = linearize(opt, ('x',))\n"
+        "bwd = transpose_program(opt, ('s',)).program\n"
+        "dyn = {'x': {0: 'N'}}\n"
+        "cpu = compile_dynamic_program(bwd, backend='cpu', dynamic_axes=dyn, symbol_order=('N',))\n"
+        "cuda = compile_dynamic_program(bwd, backend='cuda', dynamic_axes=dyn, symbol_order=('N',))\n"
+        "wgpu = compile_dynamic_program(bwd, backend='webgpu', dynamic_axes=dyn, symbol_order=('N',))\n"
+        "assert len(cpu.cpp_source) > 100 and len(cuda.cuda_source) > 100 and len(wgpu.wgsl_source) > 100\n"
+    )
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{PYTHON_ROOT}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(PYTHON_ROOT)
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return [f"numpy-free AOT codegen check failed: {proc.stderr.strip()}"]
+    return []
+
+
 def _check_markdown_policy() -> list[str]:
     out = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
     tracked = [entry.decode("utf-8") for entry in out.split(b"\x00") if entry]
@@ -137,6 +184,7 @@ def main() -> int:
     errors = [
         *_check_common_imports(),
         *_check_lightweight_import(),
+        *_check_numpy_free_aot_codegen(),
         *_check_markdown_policy(),
     ]
     if errors:

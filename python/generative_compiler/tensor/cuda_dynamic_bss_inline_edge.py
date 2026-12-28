@@ -36,11 +36,11 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
 
-import numpy as np
-
 from .cpu_resident_dynamic_emit import SymDim
 
 if typing.TYPE_CHECKING:
+    import numpy as np  # noqa: TID251
+
     from .cuda_dynamic_bilinear_scatter import BilinearSplineScatterMatch
 
 _PURE_EDGE_OPS = frozenset(
@@ -168,6 +168,8 @@ def _extract_static_array(
     step_idx: int,
     weight_feeds: typing.Mapping[str, typing.Any],
 ) -> np.ndarray | None:
+    import numpy as np  # noqa: TID251
+
     node = plan.steps[step_idx].node
     if node.op == "constant":
         vals = node.attrs.get("values")
@@ -196,6 +198,8 @@ def _analyze_x_and_spline_cutoffs(
 
     Returns ``(active_c_by_l, r_cut_max, r_cut_ang, x_is_r_plus_const, x_eps)``.
     """
+    import numpy as np  # noqa: TID251
+
     n_l, n_c = bss.n_l, bss.n_c
     coeffs = _extract_static_array(plan, bss.coeffs_step, weight_feeds)
     active_c = [n_c] * n_l
@@ -614,7 +618,7 @@ def match_bss_inline_edge_csr(
                             len(add_coeffs) == 2
                             and add_coeffs[ch_i] == (1, 1)
                             and arr is not None
-                            and np.all(arr == 1.0)
+                            and bool((arr == 1.0).all())
                             and other in uniform_constants
                             and _uniform_val_to_float(uniform_constants[other]) == 0.0
                         ):

@@ -50,7 +50,7 @@ from .types import TensorSpec
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
 
 @dataclass(frozen=True)
@@ -1123,7 +1123,7 @@ def detect_variational_stationarity(
     atol: float = 1e-10,
 ) -> StationarityReport:
     """Numerically verify ``dE/dc == 0`` for variational parameters ``variational_inputs``."""
-    import numpy as np
+    import numpy as np  # noqa: TID251
 
     from .autodiff import vjp
 

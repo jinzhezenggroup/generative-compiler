@@ -1,7 +1,7 @@
 # Codecov configuration for Generative Compiler.
 # GPU-only CUDA codegen/runtime execution paths are not exercised on GitHub-hosted
 # CPU runners, so status checks start as informational while tracking PR patch
-# and flag-segmented coverage across core, PyTorch/JAX frontends, and JAX-MD.
+# and flag-segmented coverage across core and PyTorch/JAX frontends.
 
 codecov:
   require_ci_to_pass: true
@@ -30,10 +30,6 @@ flags:
       - python/generative_compiler/
     carryforward: true
   python-frontend:
-    paths:
-      - python/generative_compiler/
-    carryforward: true
-  python-jax-md:
     paths:
       - python/generative_compiler/
     carryforward: true

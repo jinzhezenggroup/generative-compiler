@@ -41,8 +41,6 @@ import os
 import typing
 from fractions import Fraction
 
-import numpy as np
-
 from .cpu_resident_dynamic_emit import (
     DynamicAxisSpec,
     SymDim,
@@ -392,8 +390,10 @@ def emit_cuda_resident_dynamic_source(
     # Compile-time evaluate small static-only float32 tensors (<= 4096 elems, e.g.
     # sparse Clebsch-Gordan / spherical-coupling matrices) so NodeLocal contractions
     # can skip exact-zero entries and eliminate wasted dense FMA loops & __ldg traffic.
-    static_const_values: dict[int, np.ndarray] = {}
+    static_const_values: dict[int, typing.Any] = {}
     if weight_feeds:
+        import numpy as np  # noqa: TID251
+
         for i, st in enumerate(plan.steps):
             if is_dynamic_step[i] or depends_on_dyn_input[i]:
                 continue
@@ -3645,7 +3645,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                             continue
                         if not set(red_lbls_sp).issubset(set(w_lbls)):
                             continue
-                        nnz_w = int(np.count_nonzero(w_arr != 0.0))
+                        nnz_w = int((w_arr != 0.0).sum())
                         if nnz_w > int(0.45 * w_arr.size):
                             continue
                         w_out_lbls = tuple(

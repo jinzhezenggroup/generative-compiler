@@ -32,27 +32,6 @@ pip install "generative-compiler[jax]"
 
 ## Quick Examples
 
-### Zero-Code-Change Potential Acceleration (`gc.accelerate`)
-
-Automatically lower unmodified $O(N^2)$ JAX / JAX-MD or PyTorch pairwise potentials into $O(N)$ native C++17 (OpenMP) or zero-sync CUDA XLA FFI kernels—auto-inferring cutoff radius, periodic box, backend, and GPU architecture on first call:
-
-```python
-import jax
-from jax_md import energy, space
-import generative_compiler as gc
-
-disp_fn, shift_fn = space.periodic(box_l)
-energy_fn = gc.accelerate(
-    energy.morse_pair(disp_fn, r_onset=4.0, r_cutoff=5.0, sigma=2.5, epsilon=0.35, alpha=1.4)
-)
-force_fn = jax.jit(jax.grad(lambda r: -energy_fn(r)))
-
-# Also works as a decorator for PyTorch or JAX functions:
-@gc.accelerate
-def my_potential(pos):
-    ...
-```
-
 ### PyTorch `torch.compile` Backend
 
 ```python

@@ -342,11 +342,11 @@ def _wgsl_f32_lit(val: float) -> str:
 
 
 def _wgsl_ds_lit(val: float) -> str:
-    import numpy as np
+    import struct
 
     f_val = float(val)
-    hi = float(np.float32(f_val))
-    lo = float(np.float32(f_val - hi))
+    hi = float(struct.unpack("<f", struct.pack("<f", f_val))[0])
+    lo = float(struct.unpack("<f", struct.pack("<f", f_val - hi))[0])
     return f"vec2<f32>({_wgsl_f32_lit(hi)}, {_wgsl_f32_lit(lo)})"
 
 

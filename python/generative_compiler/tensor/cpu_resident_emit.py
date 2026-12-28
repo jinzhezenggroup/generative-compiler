@@ -1465,8 +1465,6 @@ def pack_cpu_resident_bundle(
     address_bits: int = 32,
 ) -> CpuResidentBundle:
     """Emit C++17 source and pack static data + persistent weights into one blob + manifest."""
-    import numpy as np
-
     weights = dict(weight_feeds or {})
     cpp_source, manifest = emit_cpu_resident_source(
         plan,
@@ -1478,7 +1476,10 @@ def pack_cpu_resident_bundle(
     )
 
     blob_parts: list[bytes] = [raw for _, raw in _collect_static_records(plan)]
-    for entry in manifest["weights_bin"]["weights"]:
+    weight_entries = manifest["weights_bin"]["weights"]
+    if weight_entries:
+        import numpy as np  # noqa: TID251
+    for entry in weight_entries:
         name = entry["name"]
         raw_input = weights[name]
         dtype = entry["dtype"]

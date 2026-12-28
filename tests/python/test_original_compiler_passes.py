@@ -481,11 +481,21 @@ def test_pass5_o_nd2_triplet_angular_factorization_to_o_e_bss() -> None:
     assert abs(float(np.asarray(out_e).reshape(-1)[0]) - e_ref) / max(abs(e_ref), 1.0) < 1e-4
 
 
-def test_pass4_and_pass6_torch_and_jax_zero_code_change_o_n2_to_o_n() -> None:
-    """Verify Pass 4 + Pass 6 automatically lower naive O(N^2) PyTorch AND JAX / JAX-MD
-    all-pairs potentials into O(N) spatial cell-list + Pass 3 zero-HBM CUDA/CPU kernels
-    with exact energy & conservative force parity."""
-    from generative_compiler.mlip import accelerate_jax_md, accelerate_torch_md
+def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
+    """Verify pure Pass 4 (``O(N^2) -> O(N)`` spatial cutoff TensorIR lowering) on
+    PyTorch FX and JAX Jaxpr graphs, including box inference, conservative force
+    parity via TensorIR execution, Pass 3 CUDA codegen eligibility, and fail-closed
+    rejection of triclinic 3x3 boxes and long-range 1/r interactions."""
+    from generative_compiler.jax_jaxpr.lower import lower_jaxpr_to_tensor_ir
+    from generative_compiler.mlip import (
+        build_spatial_cell_list_csr,
+        detect_all_pairs_spatial_cutoff,
+        lower_all_pairs_o_n2_to_o_n,
+    )
+    from generative_compiler.tensor import Program, optimize
+    from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+    from generative_compiler.tensor.native_jit import compile_and_load
+    from generative_compiler.torch_fx.backend import lower_fx_to_tensor_ir
 
     torch = pytest.importorskip("torch")
     jax = pytest.importorskip("jax")
@@ -494,7 +504,6 @@ def test_pass4_and_pass6_torch_and_jax_zero_code_change_o_n2_to_o_n() -> None:
     rcut = 5.0
     box_l = 12.0
 
-    # --- A. Naive O(N^2) PyTorch periodic Morse energy (unmodified user code!) ---
     def naive_torch_morse(pos):
         diff = pos[:, None, :] - pos[None, :, :]
         diff = diff - box_l * torch.floor(diff / box_l + 0.5)
@@ -507,44 +516,6 @@ def test_pass4_and_pass6_torch_and_jax_zero_code_change_o_n2_to_o_n() -> None:
         e_ij = torch.where((r2 > 1e-10) & (r2 < rcut * rcut), u * env, torch.zeros_like(u))
         return 0.5 * torch.sum(e_ij)
 
-    rng = np.random.default_rng(42)
-    # 3x3x3 = 27-atom periodic crystal (and then run on LARGER N=125 with ZERO recompile!)
-    gx, gy, gz = np.meshgrid(np.arange(3), np.arange(3), np.arange(3), indexing="ij")
-    pos_small = (np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1) * 4.0 + rng.uniform(-0.2, 0.2, (27, 3))).astype(np.float32)
-
-    fast_torch, match_t, _ = accelerate_torch_md(
-        naive_torch_morse,
-        example_pos=torch.tensor(pos_small[:12]),
-        box=box_l,
-        backend="cpu",
-    )
-    assert match_t.is_periodic is True
-    assert abs(match_t.rcut - rcut) < 1e-5
-
-    p_ref = torch.tensor(pos_small, requires_grad=True)
-    e_ref = naive_torch_morse(p_ref)
-    g_ref = torch.autograd.grad(e_ref, p_ref)[0].detach().numpy()
-
-    p_fast = torch.tensor(pos_small, requires_grad=True)
-    e_fast = fast_torch(p_fast)
-    g_fast = torch.autograd.grad(e_fast, p_fast)[0].detach().numpy()
-
-    assert abs(float(e_fast) - float(e_ref)) / len(pos_small) < 1e-5
-    assert float(np.sqrt(np.mean((g_fast - g_ref) ** 2))) < 1e-4
-
-    # Also verify ergonomic @gc.accelerate decorator on PyTorch with auto-inferred box.
-    import generative_compiler as gc
-
-    dec_torch_morse = gc.accelerate(naive_torch_morse)
-    p_dec = torch.tensor(pos_small, requires_grad=True)
-    e_dec = dec_torch_morse(p_dec)
-    g_dec = torch.autograd.grad(e_dec, p_dec)[0].detach().numpy()
-    assert abs(float(e_dec.detach()) - float(e_ref.detach())) / len(pos_small) < 1e-5
-    assert float(np.sqrt(np.mean((g_dec - g_ref) ** 2))) < 1e-4
-    assert dec_torch_morse.backend == "cpu"
-    assert dec_torch_morse.stats["edge_demat_fused"] is True
-
-    # --- B. Naive O(N^2) JAX periodic Morse energy (unmodified JAX user code!) ---
     def naive_jax_morse(pos):
         diff = pos[:, None, :] - pos[None, :, :]
         diff = diff - box_l * jnp.floor(diff / box_l + 0.5)
@@ -557,19 +528,124 @@ def test_pass4_and_pass6_torch_and_jax_zero_code_change_o_n2_to_o_n() -> None:
         e_ij = jnp.where((r2 > 1e-10) & (r2 < rcut * rcut), u * env, 0.0)
         return 0.5 * jnp.sum(e_ij)
 
-    fast_jax, match_j, _ = accelerate_jax_md(
-        naive_jax_morse,
-        example_pos=jnp.asarray(pos_small[:12]),
-        box=box_l,
-        backend="cpu",
+    rng = np.random.default_rng(42)
+    gx, gy, gz = np.meshgrid(np.arange(3), np.arange(3), np.arange(3), indexing="ij")
+    pos_small = (
+        np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1) * 4.0
+        + rng.uniform(-0.2, 0.2, (27, 3))
+    ).astype(np.float32)
+
+    p_ref = torch.tensor(pos_small, requires_grad=True)
+    e_ref = float(naive_torch_morse(p_ref).detach())
+    g_ref = torch.autograd.grad(naive_torch_morse(p_ref), p_ref)[0].detach().numpy()
+
+    def _eval_traced_ir(traced, pos_np: np.ndarray) -> tuple[float, np.ndarray]:
+        runner = compile_and_load(
+            traced.program,
+            backend="cpu",
+            dynamic_axes=traced.dynamic_axes,
+            symbol_order=traced.symbol_order,
+            weight_feeds=traced.weight_feeds,
+            index_target_symbols=traced.index_target_symbols,
+        )
+        pos_ext, row_ptr, col_idx, owner = build_spatial_cell_list_csr(
+            pos_np, rcut, box=np.full(3, box_l, dtype=np.float64)
+        )
+        n_loc = int(pos_np.shape[0])
+        dst_idx = np.repeat(np.arange(n_loc, dtype=np.int64), np.diff(row_ptr))
+        edge_vec = (pos_ext[col_idx] - pos_ext[dst_idx]).astype(np.float32)
+        res = runner.run(
+            {
+                "edge_vec": edge_vec,
+                "dst_idx": dst_idx,
+                "bar_energy": np.ones((), dtype=np.float32),
+            },
+            sym_extents={"N": n_loc},
+        )
+        eg = np.asarray(res["edge_grad"], dtype=np.float64)
+        grad_pos = np.zeros((n_loc, 3), dtype=np.float64)
+        np.add.at(grad_pos, dst_idx, -eg)
+        np.add.at(grad_pos, owner[col_idx], eg)
+        return float(np.asarray(res["energy"]).reshape(-1)[0]), grad_pos
+
+    # 1. PyTorch FX -> TensorIR -> Pass 4 O(N) lowering + Pass 3 CUDA AOT codegen
+    prog_t, tr_t = lower_fx_to_tensor_ir(
+        naive_torch_morse, (torch.tensor(pos_small[:12]),), input_names=("pos",)
     )
+    traced_t, _, match_t = lower_all_pairs_o_n2_to_o_n(prog_t, weight_feeds=tr_t.weights)
+    assert match_t.is_periodic is True
+    assert abs(match_t.rcut - rcut) < 1e-5
+    assert match_t.inferred_box == (12.0, 12.0, 12.0)
+    e_got_t, g_got_t = _eval_traced_ir(traced_t, pos_small)
+    assert abs(e_got_t - e_ref) / len(pos_small) < 1e-5
+    assert float(np.sqrt(np.mean((g_got_t - g_ref) ** 2))) < 1e-4
+
+    cuda_b = compile_dynamic_program(
+        traced_t.program,
+        backend="cuda",
+        dynamic_axes=traced_t.dynamic_axes,
+        symbol_order=traced_t.symbol_order,
+        weight_feeds=traced_t.weight_feeds,
+        index_target_symbols=traced_t.index_target_symbols,
+        target="sm_120",
+        enable_csr_edge_fusion=True,
+    )
+    assert cuda_b.manifest.get("edge_demat_fused") is True
+
+    # 2. JAX Jaxpr -> TensorIR -> Pass 4 O(N) lowering
+    tr_j, out_j = lower_jaxpr_to_tensor_ir(naive_jax_morse, (jnp.asarray(pos_small[:12]),))
+    prog_j = optimize(Program({"out": out_j.node}))
+    traced_j, _, match_j = lower_all_pairs_o_n2_to_o_n(prog_j, weight_feeds=tr_j.weights)
     assert match_j.is_periodic is True
     assert abs(match_j.rcut - rcut) < 1e-5
-
+    assert match_j.inferred_box == (12.0, 12.0, 12.0)
     e_jref, g_jref = jax.value_and_grad(naive_jax_morse)(jnp.asarray(pos_small))
-    e_jfast, g_jfast = jax.value_and_grad(fast_jax)(jnp.asarray(pos_small))
-    assert abs(float(e_jfast) - float(e_jref)) / len(pos_small) < 1e-5
-    assert float(np.sqrt(np.mean((np.asarray(g_jfast) - np.asarray(g_jref)) ** 2))) < 1e-4
+    e_got_j, g_got_j = _eval_traced_ir(traced_j, pos_small)
+    assert abs(e_got_j - float(e_jref)) / len(pos_small) < 1e-5
+    assert float(np.sqrt(np.mean((g_got_j - np.asarray(g_jref)) ** 2))) < 1e-4
+
+    # 3. Fail-closed checks: triclinic 3x3 box MIC and long-range 1/r return None
+    triclinic_box = jnp.array(
+        [[12.0, 2.5, 0.0], [0.0, 12.0, 0.0], [0.0, 0.0, 12.0]], dtype=jnp.float32
+    )
+    inv_tri = jnp.linalg.inv(triclinic_box)
+
+    def manual_triclinic_morse(pos):
+        raw = pos[:, None, :] - pos[None, :, :]
+        diff = raw - jnp.round(raw @ inv_tri) @ triclinic_box
+        r2 = jnp.sum(diff * diff, axis=-1)
+        r = jnp.sqrt(r2 + 1e-12)
+        ex = jnp.exp(-1.4 * (r - 2.5))
+        u = 0.35 * (ex * ex - 2.0 * ex)
+        e_ij = jnp.where((r2 > 1e-10) & (r2 < 25.0), u, 0.0)
+        return 0.5 * jnp.sum(e_ij)
+
+    tr_tri, out_tri = lower_jaxpr_to_tensor_ir(
+        manual_triclinic_morse, (jnp.asarray(pos_small[:8]),)
+    )
+    assert (
+        detect_all_pairs_spatial_cutoff(
+            optimize(Program({"out": out_tri.node})), weight_feeds=tr_tri.weights
+        )
+        is None
+    )
+
+    def long_range_coulomb(pos):
+        diff = pos[:, None, :] - pos[None, :, :]
+        r2 = jnp.sum(diff * diff, axis=-1)
+        r = jnp.sqrt(r2 + 1e-8)
+        e_ij = jnp.where(r2 > 1e-6, 1.0 / r, 0.0)
+        return 0.5 * jnp.sum(e_ij)
+
+    tr_lr, out_lr = lower_jaxpr_to_tensor_ir(
+        long_range_coulomb, (jnp.asarray(pos_small[:8]),)
+    )
+    assert (
+        detect_all_pairs_spatial_cutoff(
+            optimize(Program({"out": out_lr.node})), weight_feeds=tr_lr.weights
+        )
+        is None
+    )
 
 
 def test_reviewer_regressions_and_training_mode_bypass() -> None:
@@ -755,84 +831,4 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     assert b_const.manifest.get("edge_demat_fused") is True
     assert "r2 < rcut_sq" in b_const.cuda_source
 
-
-def test_pass6_real_jax_md_pair_potentials_zero_code_change() -> None:
-    """Verify Pass 4 + Pass 6 accelerate unmodified real jax_md.energy pair potentials
-    (morse_pair, lennard_jones_pair, soft_sphere_pair) with jax_md.space.periodic."""
-    jax = pytest.importorskip("jax")
-    import jax.numpy as jnp
-
-    pytest.importorskip("jax_md")
-    from generative_compiler.mlip import accelerate_jax_md
-    from jax_md import energy, space
-
-    box_l = 12.0
-    disp_fn, _ = space.periodic(box_l)
-    rng = np.random.default_rng(42)
-    gx, gy, gz = np.meshgrid(np.arange(3), np.arange(3), np.arange(3), indexing="ij")
-    pos = (
-        np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1) * 4.0
-        + rng.uniform(-0.2, 0.2, (27, 3))
-    ).astype(np.float32)
-
-    cases = [
-        (
-            "morse_pair",
-            energy.morse_pair(
-                disp_fn, r_onset=4.0, r_cutoff=5.0, sigma=2.5, epsilon=0.35, alpha=1.4
-            ),
-            5.0,
-        ),
-        (
-            "lennard_jones_pair",
-            energy.lennard_jones_pair(
-                disp_fn, r_onset=1.6, r_cutoff=2.0, sigma=2.5, epsilon=0.35
-            ),
-            5.0,
-        ),
-        (
-            "soft_sphere_pair",
-            energy.soft_sphere_pair(disp_fn, sigma=4.5, epsilon=1.0, alpha=2.0),
-            4.5,
-        ),
-    ]
-    for name, e_fn, exp_rcut in cases:
-        fast_fn, match, manifest = accelerate_jax_md(
-            e_fn, example_pos=jnp.asarray(pos[:12]), box=box_l, backend="cpu"
-        )
-        assert match.is_periodic is True, name
-        assert abs(match.rcut - exp_rcut) < 1e-4, name
-        assert manifest.get("edge_demat_fused") is True, (name, manifest)
-        assert manifest.get("native_cell_list") is True, (name, manifest)
-        assert manifest.get("verlet_skin_cache") is True, (name, manifest)
-        assert manifest.get("is_inversion_symmetric") is True, (name, manifest)
-        if hasattr(jax, "ffi"):
-            assert manifest.get("jax_ffi_enabled") is True, (name, manifest)
-
-        fast_vg = jax.jit(jax.value_and_grad(fast_fn))
-        ref_vg = jax.jit(jax.value_and_grad(e_fn))
-        # Verify initial call, small MD displacement (Verlet skin hit), and large jump (rebuild).
-        pos_small_step = (pos + rng.uniform(-0.02, 0.02, pos.shape)).astype(np.float32)
-        pos_large_jump = (pos + rng.uniform(-1.2, 1.2, pos.shape)).astype(np.float32)
-        for tag, p_arr in (("init", pos), ("skin_hit", pos_small_step), ("rebuild", pos_large_jump)):
-            e_ref, g_ref = ref_vg(jnp.asarray(p_arr))
-            e_fast, g_fast = fast_vg(jnp.asarray(p_arr))
-            assert abs(float(e_fast) - float(e_ref)) / len(p_arr) < 1e-5, (name, tag)
-            assert float(np.sqrt(np.mean((np.asarray(g_fast) - np.asarray(g_ref)) ** 2))) < 1e-4, (name, tag)
-
-    # Verify the ergonomic one-line gc.accelerate(energy_fn) API:
-    # zero extra arguments (auto-infers box, rcut, framework, backend), works directly inside jax.jit!
-    import generative_compiler as gc
-
-    morse_e = energy.morse_pair(
-        disp_fn, r_onset=4.0, r_cutoff=5.0, sigma=2.5, epsilon=0.35, alpha=1.4
-    )
-    fast_morse = gc.accelerate(morse_e)
-    e_ref, g_ref = jax.jit(jax.value_and_grad(morse_e))(jnp.asarray(pos))
-    e_got, g_got = jax.jit(jax.value_and_grad(fast_morse))(jnp.asarray(pos))
-    assert abs(float(e_got) - float(e_ref)) / len(pos) < 1e-5
-    assert float(np.sqrt(np.mean((np.asarray(g_got) - np.asarray(g_ref)) ** 2))) < 1e-4
-    assert fast_morse.backend == "cpu"
-    assert fast_morse.match is not None and fast_morse.match.inferred_box == (12.0, 12.0, 12.0)
-    assert fast_morse.stats["edge_demat_fused"] is True
 
