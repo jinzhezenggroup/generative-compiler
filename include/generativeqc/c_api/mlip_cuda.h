@@ -31,7 +31,9 @@ enum {
   /** Runtime supports one-shot GPU 3D cell-list -> radial-bucketed CSR directly from d_x. */
   GQC_MLIP_CUDA_CAP_CELL_AUTO = 1u << 6,
   /** Runtime supports per-atom symmetric 6-component virial [nall, 6] via *_ex entry points. */
-  GQC_MLIP_CUDA_CAP_ATOM_VIRIAL = 1u << 7
+  GQC_MLIP_CUDA_CAP_ATOM_VIRIAL = 1u << 7,
+  /** Runtime supports zero-sync device energy/virial output via gqc_mlip_cuda_eval_device_async. */
+  GQC_MLIP_CUDA_CAP_ASYNC_EV = 1u << 8
 };
 
 /** Neighbor-list memory layout selector for gqc_mlip_cuda_nlist_view_t. */
@@ -212,6 +214,20 @@ int32_t gqc_mlip_cuda_eval_host_ex(gqc_mlip_cuda_handle_t handle,
                                    double* h_e_atom, double* h_etotal, double* h_virial6,
                                    double* h_atom_virial6);
 
+/**
+ * Fully asynchronous device evaluation writing or accumulating total energy and
+ * optional 6-component global virial directly into caller-owned device buffer
+ * \p d_ev7 ([etotal, vir_xx, vir_yy, vir_zz, vir_xy, vir_xz, vir_yz]) on
+ * \p cuda_stream with ZERO host synchronization.
+ *
+ * When \p ev7_accumulate != 0, active outputs are added (+=) into \p d_ev7;
+ * otherwise \p d_ev7[0..6] is overwritten (inactive slots zeroed).
+ */
+int32_t gqc_mlip_cuda_eval_device_async(gqc_mlip_cuda_handle_t handle,
+                                        const gqc_mlip_cuda_nlist_view_t* view, double* d_f,
+                                        double* d_e_atom, double* d_ev7, int32_t ev7_accumulate,
+                                        double* d_atom_virial6, void* cuda_stream);
+
 /** Return a human-readable diagnostic for the most recent error on \p handle (or global). */
 const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t handle);
 
@@ -231,6 +247,9 @@ typedef int32_t (*gqc_mlip_cuda_eval_device_ex_fn)(gqc_mlip_cuda_handle_t,
 typedef int32_t (*gqc_mlip_cuda_eval_host_ex_fn)(gqc_mlip_cuda_handle_t,
                                                  const gqc_mlip_cuda_host_view_t*, double*,
                                                  double*, double*, double*, double*);
+typedef int32_t (*gqc_mlip_cuda_eval_device_async_fn)(gqc_mlip_cuda_handle_t,
+                                                      const gqc_mlip_cuda_nlist_view_t*, double*,
+                                                      double*, double*, int32_t, double*, void*);
 typedef const char* (*gqc_mlip_cuda_last_error_fn)(gqc_mlip_cuda_handle_t);
 
 #ifdef __cplusplus
