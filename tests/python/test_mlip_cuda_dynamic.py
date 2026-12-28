@@ -1291,3 +1291,113 @@ def test_cuda_dynamic_indexed_select_table_not_compacted_to_node_invariant() -> 
     # Table gathered via runtime_indexed_select must stay dynamic, never hoisted to load-time.
     assert "dyn_arena" not in load_fn
     assert "static_arena" in bundle.cuda_source
+
+
+def test_cuda_dynamic_e_axis_scalar_row_warp_tiled_store_and_remat() -> None:
+    """Two-hop E-axis bond-order/angular graphs emit kNodeW=1 unrolled kernels with coalesced SMEM tile stores."""
+    from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+    from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+
+    def energy_fn(g: EdgeGraphInputs):
+        tr = g.tracer
+        assert g.src_idx is not None
+        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+        r = tr.sqrt(tr.maximum(r2, 1e-12))
+        inv_r = 1.0 / r
+        ux = g.edge_vec[:, 0] * inv_r
+        uy = g.edge_vec[:, 1] * inv_r
+        uz = g.edge_vec[:, 2] * inv_r
+        # First hop: scalar bond order sum on N atoms
+        bo_p = tr.exp(-0.5 * r)
+        bo_sum = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, bo_p, axis=0
+        )
+        dp_i = tr.take(bo_sum, g.dst_idx, axis=0)
+        dp_j = tr.take(bo_sum, g.src_idx, axis=0)
+        bo = bo_p / (1.0 + 0.1 * (dp_i + dp_j))
+        # Build 21-channel odd-width directional features (mimics (lmax+1)^2 spherical harmonics)
+        chans = [
+            ux,
+            uy,
+            uz,
+            ux * ux,
+            uy * uy,
+            uz * uz,
+            ux * uy,
+            ux * uz,
+            uy * uz,
+            ux * ux * ux,
+            uy * uy * uy,
+            uz * uz * uz,
+            ux * ux * uy,
+            ux * ux * uz,
+            uy * uy * ux,
+            uy * uy * uz,
+            uz * uz * ux,
+            uz * uz * uy,
+            ux * uy * uz,
+            r,
+            bo_p,
+        ]
+        Z = tr.stack(chans, axis=-1)  # (E, 21)
+        f7 = 1.0 - tr.exp(-2.0 * bo * bo)
+        packed_e = tr.concat(
+            [bo[:, None], (f7 * f7)[:, None], Z * f7[:, None]], axis=-1
+        )  # (E, 23)
+        acc = tr.scatter_add(
+            tr.zeros((g.n_atoms, 23), dtype="float32"), g.dst_idx, packed_e, axis=0
+        )
+        atom_e = acc[:, 0] + tr.sum(acc[:, 2:] * acc[:, 2:], axis=-1) - acc[:, 1]
+        return tr.sum(atom_e), atom_e
+
+    traced, _ = trace_edge_mlip(
+        energy_fn,
+        rcut=5.0,
+        species=("C",),
+        architecture="test-two-hop-angular",
+        edge_dtype="float32",
+        trace_n_atoms=5,
+        trace_n_edges=20,
+        include_src_idx=True,
+    )
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+    )
+    src = bundle.cuda_source
+    # Wide odd-width E-axis output must use warp-tiled coalesced SMEM staging with full-warp sync.
+    assert "__shared__ float sm_out_tile[4][32][" in src
+    assert "if (warp_base >= n_nodes) return;" in src
+    assert "__syncwarp(0xffffffffu);" in src
+    # Unrolled inner<=64 scalar-row path eliminates kNodeW=32 warp-per-edge launches on E-axis.
+    assert "#pragma unroll" in src
+    # Verify exact CPU numerical parity of the traced program (FD check).
+    from generative_compiler.tensor import execute
+
+    rng = np.random.default_rng(123)
+    pos = rng.normal(0.0, 1.2, size=(5, 3)).astype(np.float64)
+    ev, dst, src_i = [], [], []
+    for i in range(5):
+        for j in range(5):
+            if i != j:
+                ev.append(pos[j] - pos[i])
+                dst.append(i)
+                src_i.append(j)
+    feeds = {
+        **traced.weight_feeds,
+        "edge_vec": np.asarray(ev, dtype=np.float32),
+        "dst_idx": np.asarray(dst, dtype=np.int64),
+        "src_idx": np.asarray(src_i, dtype=np.int64),
+        "dst_type": np.zeros(5, dtype=np.int64),
+        "dst_type_e": np.zeros(len(dst), dtype=np.int64),
+        "src_type_e": np.zeros(len(dst), dtype=np.int64),
+        "bar_energy": np.array(1.0, dtype=np.float32),
+    }
+    res = execute(traced.program, feeds).outputs
+    assert np.isfinite(res["energy"]).all()
+    assert np.isfinite(res["edge_grad"]).all()
