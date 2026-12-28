@@ -142,8 +142,10 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
     root = Path(__file__).resolve().parents[2]
     hdr = (root / "include" / "generativeqc" / "c_api" / "mlip_cuda.h").read_text(encoding="utf-8")
     assert "GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" in hdr
+    assert "GQC_MLIP_CUDA_CAP_ASYNC_EV" in hdr
     assert "gqc_mlip_cuda_eval_device_ex" in hdr
     assert "gqc_mlip_cuda_eval_host_ex" in hdr
+    assert "gqc_mlip_cuda_eval_device_async" in hdr
 
     w1 = np.ones((4, 8), dtype=np.float32) * 0.1
     w2 = np.ones((8, 1), dtype=np.float32) * 0.1
@@ -169,8 +171,11 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
     )
     bridge = _build_mlip_cuda_bridge(spec, bundle.manifest, model_id="simple_av", precision_mode="fp32", species=("H", "O"))
     assert "GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" in bridge
+    assert "GQC_MLIP_CUDA_CAP_ASYNC_EV" in bridge
     assert "gqc_mlip_cuda_eval_device_ex" in bridge
     assert "gqc_mlip_cuda_eval_host_ex" in bridge
+    assert "gqc_mlip_cuda_eval_device_async" in bridge
+    assert "copy_or_accum_ev7_kernel" in bridge
     assert "finalize_atom_virial_kernel" in bridge
     assert "d_atom_virial6" in bundle.cuda_source
 

@@ -829,28 +829,72 @@ def match_factorized_csr_edge_regions(
     if p_widths[0] != 1 or p_widths[1] != 1 or p_widths[2] != channels:
         return None
 
-    # Walk angular_payload = multiply(concat(deg_1, deg_2, ...), broadcast(env))
+    # Walk angular_payload = multiply(angular_terms, broadcast(env)) where
+    # angular_terms is either:
+    #   (a) concat(deg_1, deg_2, ...) of per-degree outer products, or
+    #   (b) multiply(gather(amplitude, chan_pos, axis=1), gather(basis, harm_pos, axis=1))
+    #       from flat segment_sum moment aggregation (e.g. updated DPA-4c).
     ang_mul = plan.steps[payload_step.inputs[3]]
     if ang_mul.node.op != "multiply":
         return None
     ang_concat = None
+    ang_inner_mul = None
     for ch in ang_mul.inputs:
         c_idx = _unwrap_virtual(plan, ch)
-        if plan.steps[c_idx].node.op == "concat":
+        c_op = plan.steps[c_idx].node.op
+        if c_op == "concat":
             ang_concat = plan.steps[c_idx]
             break
-    if ang_concat is None:
-        return None
-    lmax = len(ang_concat.inputs)
-    if lmax not in (2, 3, 4):
-        return None
-    deg_ch = [channels]
-    for deg, ch in enumerate(ang_concat.inputs, start=1):
-        w = sym_shapes[ch][1].factor
-        harm = 2 * deg + 1
-        if w % harm != 0:
+        if c_op == "multiply":
+            ang_inner_mul = plan.steps[c_idx]
+
+    deg_ch: list[int] = [channels]
+    lmax = 0
+    if ang_concat is not None:
+        lmax = len(ang_concat.inputs)
+        if lmax not in (2, 3, 4):
             return None
-        deg_ch.append(w // harm)
+        for deg, ch in enumerate(ang_concat.inputs, start=1):
+            w = sym_shapes[ch][1].factor
+            harm = 2 * deg + 1
+            if w % harm != 0:
+                return None
+            deg_ch.append(w // harm)
+    elif ang_inner_mul is not None and len(ang_inner_mul.inputs) == 2:
+        gather_positions: list[tuple[int, ...]] = []
+        for g_ch in ang_inner_mul.inputs:
+            g_idx = _unwrap_virtual(plan, g_ch)
+            g_st = plan.steps[g_idx]
+            if g_st.node.op not in ("gather", "indexed_gather"):
+                return None
+            if int(g_st.node.attrs.get("axis", -1)) != 1:
+                return None
+            pos = g_st.node.attrs.get("positions", g_st.node.attrs.get("indices"))
+            if not pos:
+                return None
+            gather_positions.append(tuple(int(p) for p in pos))
+        # Identify the harmonic-index gather (min == 1, max == (lmax + 1)^2 - 1).
+        harm_pos: tuple[int, ...] | None = None
+        for pos in gather_positions:
+            if min(pos) == 1:
+                for cand_lmax in (2, 3, 4):
+                    if max(pos) == (cand_lmax + 1) * (cand_lmax + 1) - 1:
+                        harm_pos = pos
+                        lmax = cand_lmax
+                        break
+            if harm_pos is not None:
+                break
+        if harm_pos is None or lmax not in (2, 3, 4):
+            return None
+        for deg in range(1, lmax + 1):
+            h_start = deg * deg
+            h_end = (deg + 1) * (deg + 1)
+            counts = [harm_pos.count(h) for h in range(h_start, h_end)]
+            if counts[0] <= 0 or any(c != counts[0] for c in counts):
+                return None
+            deg_ch.append(counts[0])
+    else:
+        return None
     if 2 + sum((2 * l + 1) * deg_ch[l] for l in range(lmax + 1)) != out_width:
         return None
 

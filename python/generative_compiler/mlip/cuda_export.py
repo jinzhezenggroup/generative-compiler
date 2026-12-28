@@ -197,7 +197,7 @@ def _build_mlip_cuda_bridge(
     caps = (
         "(GQC_MLIP_CUDA_CAP_DEVICE_EVAL | GQC_MLIP_CUDA_CAP_HOST_EVAL | "
         "GQC_MLIP_CUDA_CAP_VIRIAL | GQC_MLIP_CUDA_CAP_CUDA_GRAPH | "
-        "GQC_MLIP_CUDA_CAP_CELL_AUTO"
+        "GQC_MLIP_CUDA_CAP_CELL_AUTO | GQC_MLIP_CUDA_CAP_ASYNC_EV"
         + (" | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" if not is_dense_nlist else "")
         + (" | GQC_MLIP_CUDA_CAP_ATOM_ENERGY" if atom_energy_slot >= 0 else "")
         + ")"
@@ -1645,6 +1645,26 @@ __global__ void __launch_bounds__(32) pack_ev_out_kernel(
   }}
 }}
 
+// Copy or accumulate packed [etotal, virial6[0..5]] into caller-owned device
+// memory on the active CUDA stream with zero host synchronization.
+__global__ void __launch_bounds__(32) copy_or_accum_ev7_kernel(
+    const double* __restrict__ src_ev7,
+    double* __restrict__ dst_ev7,
+    int32_t accumulate,
+    int32_t write_energy,
+    int32_t write_virial) {{
+  const int k = threadIdx.x;
+  if (k < 7) {{
+    const bool active = (k == 0) ? (write_energy != 0) : (write_virial != 0);
+    const double val = active ? src_ev7[k] : 0.0;
+    if (accumulate) {{
+      if (active) dst_ev7[k] += val;
+    }} else {{
+      dst_ev7[k] = val;
+    }}
+  }}
+}}
+
 // Minimal self-contained FIPS 180-4 SHA-256 used at load time to verify that
 // the loaded sidecar weights file matches kModelInfo.weights_sha256.
 static std::string sha256_hex(const uint8_t* data, size_t len) {{
@@ -2359,28 +2379,22 @@ static void {prefix}run_core_pipeline(
   }}
 }}
 
-int32_t gqc_mlip_cuda_eval_device_ex(
+// Shared device-side evaluation core: launches or replays the cached CUDA Graph
+// on `stream` (populating d_f, optional d_e_atom/d_atom_virial6, and h->d_ev7
+// when compute_energy || compute_virial) without any host synchronization.
+static int32_t {prefix}eval_device_core(
     gqc_mlip_cuda_handle_t h,
     const gqc_mlip_cuda_nlist_view_t* view,
     double* d_f,
     double* d_e_atom,
-    double* h_etotal,
-    double* h_virial6,
     double* d_atom_virial6,
-    void* cuda_stream) {{
-  if (!h || !view) return -1;
+    cudaStream_t stream) {{
   const int32_t nlocal = view->nlocal;
   const int32_t nall = view->nall;
-  if (nlocal <= 0) {{
-    if (h_etotal) *h_etotal = 0.0;
-    if (h_virial6) for (int k = 0; k < 6; ++k) h_virial6[k] = 0.0;
-    return 0;
-  }}
   if (nall < nlocal) {{
     h->last_error = "nall must be >= nlocal";
     return -1;
   }}
-  cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
   if (h->l2_pinned_stream != stream) {{
     {prefix}cuda_pin_l2_cache(h->core, stream);
     h->l2_pinned_stream = stream;
@@ -2970,6 +2984,28 @@ int32_t gqc_mlip_cuda_eval_device_ex(
     h->last_error = std::string("CUDA graph launch error: ") + cudaGetErrorString(exec_err);
     return -10;
   }}
+  return 0;
+}}
+
+int32_t gqc_mlip_cuda_eval_device_ex(
+    gqc_mlip_cuda_handle_t h,
+    const gqc_mlip_cuda_nlist_view_t* view,
+    double* d_f,
+    double* d_e_atom,
+    double* h_etotal,
+    double* h_virial6,
+    double* d_atom_virial6,
+    void* cuda_stream) {{
+  if (!h || !view) return -1;
+  if (view->nlocal <= 0) {{
+    if (h_etotal) *h_etotal = 0.0;
+    if (h_virial6) for (int k = 0; k < 6; ++k) h_virial6[k] = 0.0;
+    return 0;
+  }}
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+  const int32_t core_rc = {prefix}eval_device_core(
+      h, view, d_f, d_e_atom, d_atom_virial6, stream);
+  if (core_rc != 0) return core_rc;
 
   if (view->compute_energy || view->compute_virial) {{
     const cudaError_t copy_err =
@@ -2987,6 +3023,43 @@ int32_t gqc_mlip_cuda_eval_device_ex(
     if (h_virial6 && view->compute_virial) {{
       for (int k = 0; k < 6; ++k) h_virial6[k] = h->h_ev7_pinned[1 + k];
     }}
+  }}
+  const cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {{
+    h->last_error = std::string("CUDA error: ") + cudaGetErrorString(err);
+    return -10;
+  }}
+  return 0;
+}}
+
+int32_t gqc_mlip_cuda_eval_device_async(
+    gqc_mlip_cuda_handle_t h,
+    const gqc_mlip_cuda_nlist_view_t* view,
+    double* d_f,
+    double* d_e_atom,
+    double* d_ev7,
+    int32_t ev7_accumulate,
+    double* d_atom_virial6,
+    void* cuda_stream) {{
+  if (!h || !view) return -1;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+  if (view->nlocal <= 0) {{
+    if (d_ev7 && !ev7_accumulate && (view->compute_energy || view->compute_virial)) {{
+      const cudaError_t zerr = cudaMemsetAsync(d_ev7, 0, 7 * sizeof(double), stream);
+      if (zerr != cudaSuccess) {{
+        h->last_error = std::string("CUDA memset(ev7) error: ") + cudaGetErrorString(zerr);
+        return -10;
+      }}
+    }}
+    return 0;
+  }}
+  const int32_t core_rc = {prefix}eval_device_core(
+      h, view, d_f, d_e_atom, d_atom_virial6, stream);
+  if (core_rc != 0) return core_rc;
+
+  if (d_ev7 && (view->compute_energy || view->compute_virial)) {{
+    {prefix}bridge::copy_or_accum_ev7_kernel<<<1, 32, 0, stream>>>(
+        h->d_ev7, d_ev7, ev7_accumulate, view->compute_energy, view->compute_virial);
   }}
   const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {{
