@@ -11,6 +11,8 @@ applies Pass 4 (``O(N^2) -> O(N)`` spatial cutoff lowering) + Pass 3 (zero-HBM
 from __future__ import annotations
 
 import ctypes
+import functools
+import sys
 import tempfile
 import typing
 import weakref
@@ -322,6 +324,8 @@ def accelerate_torch_md(
         rcut_hint=rcut_hint,
         architecture="torch-md-auto-o-n",
     )
+    if box_np is None and match.is_periodic and match.inferred_box is not None:
+        box_np = np.asarray(match.inferred_box, dtype=np.float64)
     if match.is_periodic != (box_np is not None):
         raise ValueError(
             f"Boundary-condition mismatch: traced function is "
@@ -411,6 +415,8 @@ def accelerate_jax_md(
         rcut_hint=rcut_hint,
         architecture="jax-md-auto-o-n",
     )
+    if box_np is None and match.is_periodic and match.inferred_box is not None:
+        box_np = np.asarray(match.inferred_box, dtype=np.float64)
     if match.is_periodic != (box_np is not None):
         raise ValueError(
             f"Boundary-condition mismatch: traced function is "
@@ -509,7 +515,253 @@ def accelerate_jax_md(
     return _fast_energy, match, kernel.manifest
 
 
+def _detect_cuda_arch(framework: str, pos: typing.Any, cuda_arch: str) -> str:
+    """Resolve ``cuda_arch="auto"`` from the active PyTorch or JAX CUDA device."""
+    if cuda_arch != "auto":
+        return cuda_arch
+    if framework == "torch":
+        import torch
+
+        if isinstance(pos, torch.Tensor) and pos.is_cuda:
+            major, minor = torch.cuda.get_device_capability(pos.device)
+            return f"{major}{minor}"
+    elif framework == "jax":
+        try:
+            import jax
+
+            devs = [d for d in jax.devices() if d.platform == "gpu"]
+            if devs:
+                cc = getattr(devs[0], "compute_capability", None)
+                if isinstance(cc, str) and "." in cc:
+                    return cc.replace(".", "")
+        except Exception:
+            pass
+    return "120"
+
+
+class AcceleratedPotential:
+    """Drop-in lazy accelerator returned by :func:`generative_compiler.accelerate`.
+
+    Auto-detects JAX / JAX-MD vs PyTorch on first invocation (even inside
+    ``jax.jit`` or ``jax.value_and_grad``), automatically lowers ``O(N^2)``
+    cutoff pair interactions to ``O(N)`` native C++17(OpenMP) or zero-sync CUDA
+    FFI kernels, and exposes compilation metadata via ``.stats``, ``.match``,
+    and ``.backend`` attributes.
+    """
+
+    def __init__(
+        self,
+        fn: typing.Callable[..., typing.Any],
+        *,
+        box: typing.Any = None,
+        backend: typing.Literal["auto", "cuda", "cpu"] = "auto",
+        rcut: float | None = None,
+        cuda_arch: str = "auto",
+    ) -> None:
+        self._fn = fn
+        self._box = box
+        self._backend = backend
+        self._rcut = rcut
+        self._cuda_arch = cuda_arch
+        self._compiled: dict[tuple[typing.Any, ...], tuple[typing.Callable[..., typing.Any], AllPairsCutoffMatch, dict[str, typing.Any]]] = {}
+        self._last_match: AllPairsCutoffMatch | None = None
+        self._last_stats: dict[str, typing.Any] | None = None
+        functools.update_wrapper(self, fn)
+
+    @property
+    def match(self) -> AllPairsCutoffMatch | None:
+        """Detected spatial cutoff pattern from the most recent compilation."""
+        return self._last_match
+
+    @property
+    def stats(self) -> dict[str, typing.Any]:
+        """Execution & compiler manifest metadata (backend, edge_demat_fused, FFI, rcut)."""
+        return dict(self._last_stats) if self._last_stats is not None else {}
+
+    @property
+    def backend(self) -> str | None:
+        """Active compiled backend (``"cuda"`` or ``"cpu"``), or ``None`` before first call."""
+        return None if self._last_stats is None else str(self._last_stats.get("backend"))
+
+    def _detect_framework(self, pos: typing.Any) -> str:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None and isinstance(pos, torch_mod.Tensor):
+            return "torch"
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is not None:
+            tracer_cls = getattr(getattr(jax_mod, "core", None), "Tracer", ())
+            array_cls = getattr(jax_mod, "Array", ())
+            if isinstance(pos, (array_cls, tracer_cls)):
+                return "jax"
+        # NumPy / array-like input: prefer JAX if imported, otherwise PyTorch.
+        if jax_mod is not None:
+            return "jax"
+        if torch_mod is not None:
+            return "torch"
+        raise TypeError(
+            f"Unsupported input type {type(pos).__name__} for generative_compiler.accelerate; "
+            "pass a JAX array/tracer or PyTorch tensor."
+        )
+
+    def __call__(self, pos: typing.Any, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        if kwargs:
+            raise TypeError(
+                f"AcceleratedPotential does not accept keyword arguments at call time: {tuple(kwargs)}"
+            )
+        fw = self._detect_framework(pos)
+        box_arg = args[0] if args else self._box
+
+        if fw == "torch":
+            import torch
+
+            pos_t = pos if isinstance(pos, torch.Tensor) else torch.as_tensor(pos)
+            resolved_be: typing.Literal["cuda", "cpu"]
+            if self._backend == "auto":
+                resolved_be = "cuda" if pos_t.is_cuda else "cpu"
+            else:
+                resolved_be = self._backend
+            arch = _detect_cuda_arch("torch", pos_t, self._cuda_arch)
+            box_key = (
+                "tensor_arg"
+                if (args and isinstance(box_arg, torch.Tensor))
+                else (None if box_arg is None else tuple(np.asarray(box_arg, dtype=np.float64).reshape(-1).tolist()))
+            )
+            key = ("torch", str(pos_t.dtype), resolved_be, arch, box_key)
+            entry = self._compiled.get(key)
+            if entry is None:
+                n_trace = min(int(pos_t.shape[0]), 12)
+                ex_pos = torch.zeros((n_trace, int(pos_t.shape[1])), dtype=pos_t.dtype, device="cpu")
+                ex_box = (
+                    box_arg.detach().cpu()
+                    if isinstance(box_arg, torch.Tensor)
+                    else box_arg
+                )
+                fast_fn, match, manifest = accelerate_torch_md(
+                    self._fn,
+                    example_pos=ex_pos,
+                    box=ex_box,
+                    rcut_hint=self._rcut,
+                    backend=resolved_be,
+                    cuda_arch=arch,
+                )
+                stats = {**manifest, "rcut": float(match.rcut), "is_periodic": bool(match.is_periodic)}
+                entry = (fast_fn, match, stats)
+                self._compiled[key] = entry
+            fast_fn, match, stats = entry
+            self._last_match = match
+            self._last_stats = stats
+            return fast_fn(pos_t, *args)
+
+        import jax
+        import jax.numpy as jnp
+
+        resolved_be_j: typing.Literal["cuda", "cpu"]
+        if self._backend == "auto":
+            resolved_be_j = "cuda" if jax.default_backend() == "gpu" else "cpu"
+        else:
+            resolved_be_j = self._backend
+        arch_j = _detect_cuda_arch("jax", pos, self._cuda_arch)
+        box_key_j = (
+            None
+            if box_arg is None
+            else tuple(np.asarray(box_arg, dtype=np.float64).reshape(-1).tolist())
+        )
+        pos_dtype = getattr(pos, "dtype", np.float32)
+        key = ("jax", str(pos_dtype), resolved_be_j, arch_j, box_key_j)
+        entry = self._compiled.get(key)
+        if entry is None:
+            n_trace = min(int(pos.shape[0]), 12)
+            # Run jaxpr tracing under ensure_compile_time_eval with a concrete NumPy array
+            # so lazy compilation works cleanly even when first called inside jax.jit/jax.grad!
+            with jax.ensure_compile_time_eval():
+                ex_pos = jnp.asarray(
+                    np.zeros((n_trace, int(pos.shape[1])), dtype=np.dtype(pos_dtype))
+                )
+                fast_fn, match, manifest = accelerate_jax_md(
+                    self._fn,
+                    example_pos=ex_pos,
+                    box=box_arg,
+                    rcut_hint=self._rcut,
+                    backend=resolved_be_j,
+                    cuda_arch=arch_j,
+                )
+            stats = {
+                **manifest,
+                "rcut": float(match.rcut),
+                "is_periodic": bool(match.is_periodic),
+                "box": match.inferred_box if box_arg is None else box_key_j,
+            }
+            entry = (fast_fn, match, stats)
+            self._compiled[key] = entry
+        fast_fn, match, stats = entry
+        self._last_match = match
+        self._last_stats = stats
+        return fast_fn(pos)
+
+
+@typing.overload
+def accelerate(
+    fn: typing.Callable[..., typing.Any],
+    *,
+    box: typing.Any = None,
+    backend: typing.Literal["auto", "cuda", "cpu"] = "auto",
+    rcut: float | None = None,
+    cuda_arch: str = "auto",
+) -> AcceleratedPotential: ...
+
+
+@typing.overload
+def accelerate(
+    fn: None = None,
+    *,
+    box: typing.Any = None,
+    backend: typing.Literal["auto", "cuda", "cpu"] = "auto",
+    rcut: float | None = None,
+    cuda_arch: str = "auto",
+) -> typing.Callable[[typing.Callable[..., typing.Any]], AcceleratedPotential]: ...
+
+
+def accelerate(
+    fn: typing.Callable[..., typing.Any] | None = None,
+    *,
+    box: typing.Any = None,
+    backend: typing.Literal["auto", "cuda", "cpu"] = "auto",
+    rcut: float | None = None,
+    cuda_arch: str = "auto",
+) -> AcceleratedPotential | typing.Callable[[typing.Callable[..., typing.Any]], AcceleratedPotential]:
+    """Zero-code-change accelerator for JAX / JAX-MD and PyTorch pairwise potentials.
+
+    Can be used directly as a one-line wrapper or as a decorator::
+
+        import generative_compiler as gc
+
+        # Drop-in acceleration for unmodified jax_md potentials (auto-infers box, rcut, GPU/CPU):
+        energy_fn = gc.accelerate(energy.morse_pair(disp_fn, ...))
+        force_fn = jax.jit(jax.grad(lambda r: -energy_fn(r)))
+
+        # Or as a decorator for PyTorch / JAX functions:
+        @gc.accelerate(box=box_l)
+        def my_potential(pos):
+            ...
+    """
+
+    def _wrap(target_fn: typing.Callable[..., typing.Any]) -> AcceleratedPotential:
+        return AcceleratedPotential(
+            target_fn,
+            box=box,
+            backend=backend,
+            rcut=rcut,
+            cuda_arch=cuda_arch,
+        )
+
+    if fn is not None:
+        return _wrap(fn)
+    return _wrap
+
+
 __all__ = [
+    "AcceleratedPotential",
+    "accelerate",
     "accelerate_jax_md",
     "accelerate_torch_md",
 ]

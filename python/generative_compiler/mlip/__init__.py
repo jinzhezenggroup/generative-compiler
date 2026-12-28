@@ -24,6 +24,8 @@ from .auto_compress import (
     synthesize_mixed_precision_plan,
 )
 from .framework_accel import (
+    AcceleratedPotential,
+    accelerate,
     accelerate_jax_md,
     accelerate_torch_md,
 )
@@ -75,9 +77,11 @@ from .spatial_cutoff_lowering import (
 from .spec import MlipModelSpec
 
 __all__ = [
+    "AcceleratedPotential",
     "AllPairsCutoffMatch",
     "AngularFactorizationResult",
     "ArrayApiTracer",
+    "accelerate",
     "AutoCompressionReport",
     "CertifiedHermiteTable",
     "CertifiedRationalApprox",

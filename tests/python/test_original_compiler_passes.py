@@ -532,6 +532,18 @@ def test_pass4_and_pass6_torch_and_jax_zero_code_change_o_n2_to_o_n() -> None:
     assert abs(float(e_fast) - float(e_ref)) / len(pos_small) < 1e-5
     assert float(np.sqrt(np.mean((g_fast - g_ref) ** 2))) < 1e-4
 
+    # Also verify ergonomic @gc.accelerate decorator on PyTorch with auto-inferred box.
+    import generative_compiler as gc
+
+    dec_torch_morse = gc.accelerate(naive_torch_morse)
+    p_dec = torch.tensor(pos_small, requires_grad=True)
+    e_dec = dec_torch_morse(p_dec)
+    g_dec = torch.autograd.grad(e_dec, p_dec)[0].detach().numpy()
+    assert abs(float(e_dec.detach()) - float(e_ref.detach())) / len(pos_small) < 1e-5
+    assert float(np.sqrt(np.mean((g_dec - g_ref) ** 2))) < 1e-4
+    assert dec_torch_morse.backend == "cpu"
+    assert dec_torch_morse.stats["edge_demat_fused"] is True
+
     # --- B. Naive O(N^2) JAX periodic Morse energy (unmodified JAX user code!) ---
     def naive_jax_morse(pos):
         diff = pos[:, None, :] - pos[None, :, :]
@@ -807,4 +819,20 @@ def test_pass6_real_jax_md_pair_potentials_zero_code_change() -> None:
             e_fast, g_fast = fast_vg(jnp.asarray(p_arr))
             assert abs(float(e_fast) - float(e_ref)) / len(p_arr) < 1e-5, (name, tag)
             assert float(np.sqrt(np.mean((np.asarray(g_fast) - np.asarray(g_ref)) ** 2))) < 1e-4, (name, tag)
+
+    # Verify the ergonomic one-line gc.accelerate(energy_fn) API:
+    # zero extra arguments (auto-infers box, rcut, framework, backend), works directly inside jax.jit!
+    import generative_compiler as gc
+
+    morse_e = energy.morse_pair(
+        disp_fn, r_onset=4.0, r_cutoff=5.0, sigma=2.5, epsilon=0.35, alpha=1.4
+    )
+    fast_morse = gc.accelerate(morse_e)
+    e_ref, g_ref = jax.jit(jax.value_and_grad(morse_e))(jnp.asarray(pos))
+    e_got, g_got = jax.jit(jax.value_and_grad(fast_morse))(jnp.asarray(pos))
+    assert abs(float(e_got) - float(e_ref)) / len(pos) < 1e-5
+    assert float(np.sqrt(np.mean((np.asarray(g_got) - np.asarray(g_ref)) ** 2))) < 1e-4
+    assert fast_morse.backend == "cpu"
+    assert fast_morse.match is not None and fast_morse.match.inferred_box == (12.0, 12.0, 12.0)
+    assert fast_morse.stats["edge_demat_fused"] is True
 
