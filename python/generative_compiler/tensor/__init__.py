@@ -169,6 +169,13 @@ from .special_ad import (
     recognize_special_derivatives,
 )
 from .types import Index, IndexSpace, Symmetry, TensorSpec
+from .woodbury import (
+    WoodburyProjectedSolver,
+    build_woodbury_apply_program,
+    build_woodbury_factor_program,
+    build_woodbury_solve_program,
+    factor_woodbury_operator,
+)
 
 if TYPE_CHECKING:
     from .autodiff import (
@@ -400,6 +407,11 @@ __all__ = [
     "vjp",
     "vjp_scan",
     "vjp_while",
+    "WoodburyProjectedSolver",
+    "build_woodbury_apply_program",
+    "build_woodbury_factor_program",
+    "build_woodbury_solve_program",
+    "factor_woodbury_operator",
     "weighted_density_program",
     "where",
 ]
