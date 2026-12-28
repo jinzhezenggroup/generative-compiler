@@ -1,6 +1,7 @@
 # Generative Compiler (`generative-compiler`)
 
 [![Documentation Status](https://readthedocs.org/projects/generative-compiler/badge/?version=latest)](https://compiler.jinzhezeng.group/en/latest/?badge=latest)
+[![Codecov](https://codecov.io/gh/jinzhezenggroup/generative-compiler/graph/badge.svg)](https://codecov.io/gh/jinzhezenggroup/generative-compiler)
 
 **Domain-agnostic TensorIR, composable automatic differentiation, Array API 2025.12, PyTorch FX (`torch.compile`), JAX Jaxpr, and dynamic AOT CUDA / CPU / WASM / WebGPU compiler** powering:
 

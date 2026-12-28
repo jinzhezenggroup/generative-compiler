@@ -8,6 +8,9 @@ on:
   merge_group:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
@@ -36,8 +39,27 @@ jobs:
           python tools/check_wheel_jit_assets.py
           python tools/check_compiler_boundaries.py
 
-      - name: Run full standalone test suite
+      - name: Run full standalone test suite (Python 3.11)
+        if: matrix.python-version != '3.13'
         run: pytest -n auto -q
+
+      - name: Run full standalone test suite with coverage (Python 3.13)
+        if: matrix.python-version == '3.13'
+        run: |
+          pytest -n auto -q \
+            --cov=generative_compiler \
+            --cov-branch \
+            --cov-report=xml:coverage-python-core.xml \
+            --cov-report=term-missing:skip-covered
+
+      - name: Upload Python core coverage artifact
+        if: matrix.python-version == '3.13'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-python-core
+          path: coverage-python-core.xml
+          if-no-files-found: error
+          retention-days: 7
 
   frontend-tests:
     runs-on: ubuntu-latest
@@ -67,9 +89,13 @@ jobs:
           assert "generative_compiler" in backends, f"backend missing: {backends}"
           PYEOF
 
-      - name: Run PyTorch and JAX frontend regression suites
+      - name: Run PyTorch and JAX frontend regression suites with coverage
         run: |
           python -m pytest -q -rs \
+            --cov=generative_compiler \
+            --cov-branch \
+            --cov-report=xml:coverage-python-frontend.xml \
+            --cov-report=term-missing:skip-covered \
             tests/python/test_torch_compile_native.py \
             tests/python/test_torch_fx_backend.py \
             tests/python/test_torch_fx_mlip_export.py \
@@ -78,6 +104,14 @@ jobs:
             tests/python/test_conv_nd_primitive.py \
             tests/python/test_fft_primitive.py \
             tests/python/test_linalg_primitives.py
+
+      - name: Upload Python frontend coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-python-frontend
+          path: coverage-python-frontend.xml
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Reproducible benchmark smoke and execution-path check
         run: |
@@ -121,11 +155,23 @@ jobs:
           print(f"jax={jax.__version__}, flax={flax.__version__}, jax_md={jax_md.__file__}")
           PYEOF
 
-      - name: Run real jax_md and Flax regression tests
+      - name: Run real jax_md and Flax regression tests with coverage
         run: |
           python -m pytest -q -rs \
+            --cov=generative_compiler \
+            --cov-branch \
+            --cov-report=xml:coverage-python-jax-md.xml \
+            --cov-report=term-missing:skip-covered \
             tests/python/test_jax_jaxpr_mlip_export.py \
             tests/python/test_original_compiler_passes.py -k "jax_md or flax or scan or mlp"
+
+      - name: Upload Python JAX-MD coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-python-jax-md
+          path: coverage-python-jax-md.xml
+          if-no-files-found: error
+          retention-days: 7
 
   ast-grep:
     runs-on: ubuntu-latest
@@ -165,3 +211,83 @@ jobs:
         env:
           SPHINX_OFFLINE: "1"
         run: sphinx-build -W --keep-going -b html docs docs/_build/html
+
+  upload-coverage:
+    name: Upload coverage to Codecov
+    runs-on: ubuntu-latest
+    needs: [lint-and-test, frontend-tests, jax-md-tests]
+    if: ${{ !cancelled() && (needs.lint-and-test.result == 'success' || needs.frontend-tests.result == 'success' || needs.jax-md-tests.result == 'success') }}
+    # Coverage upload is observability rather than a correctness gate; keep OIDC
+    # isolated from jobs that build or execute pull-request code.
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download Python core coverage
+        id: download_py_core
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-python-core
+          path: coverage/python-core
+
+      - name: Upload Python core coverage to Codecov
+        if: ${{ !cancelled() && steps.download_py_core.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: coverage/python-core/coverage-python-core.xml
+          flags: python-core
+          name: generative-compiler-python-core
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+          version: v11.3.1
+
+      - name: Download Python frontend coverage
+        id: download_py_frontend
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-python-frontend
+          path: coverage/python-frontend
+
+      - name: Upload Python frontend coverage to Codecov
+        if: ${{ !cancelled() && steps.download_py_frontend.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: coverage/python-frontend/coverage-python-frontend.xml
+          flags: python-frontend
+          name: generative-compiler-python-frontend
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+          version: v11.3.1
+
+      - name: Download Python JAX-MD coverage
+        id: download_py_jax_md
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-python-jax-md
+          path: coverage/python-jax-md
+
+      - name: Upload Python JAX-MD coverage to Codecov
+        if: ${{ !cancelled() && steps.download_py_jax_md.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: coverage/python-jax-md/coverage-python-jax-md.xml
+          flags: python-jax-md
+          name: generative-compiler-python-jax-md
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+          version: v11.3.1
