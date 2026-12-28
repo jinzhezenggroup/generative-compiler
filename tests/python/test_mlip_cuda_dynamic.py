@@ -1403,3 +1403,83 @@ def test_cuda_dynamic_e_axis_scalar_row_warp_tiled_store_and_remat() -> None:
     res = execute(traced.program, feeds).outputs
     assert np.isfinite(res["energy"]).all()
     assert np.isfinite(res["edge_grad"]).all()
+
+
+def test_bss_single_channel_inline_edge_csr_fusion() -> None:
+    """Verify C==1 BilinearSplineScatter (e.g. Stillinger-Weber 3-body) activates
+    both BSS matching and zero-HBM bss_inline_edge_fused CSR lowering."""
+    from fractions import Fraction
+
+    from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+    from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+
+    # 3-channel radial Hermite spline on [0, 4.0] with 3 zero-padded tail intervals.
+    n_int = 403
+    step = 0.01
+    r_grid = np.arange(n_int + 1, dtype=np.float64) * step
+    rcut = 4.0
+    mask = r_grid < rcut
+    w = np.where(mask, np.exp(1.2 / np.minimum(r_grid - rcut, -1e-4)), 0.0)
+    e2 = np.where(mask, 0.5 * (r_grid - rcut) ** 2, 0.0)
+    y = np.stack([e2, w * w, w], axis=-1)
+    dy = np.gradient(y, step, axis=0)
+    dy[~mask] = 0.0
+    y0, y1 = y[:-1], y[1:]
+    d0, d1 = dy[:-1] * step, dy[1:] * step
+    a0, a1 = y0, d0
+    a2 = 3.0 * (y1 - y0) - (2.0 * d0 + d1)
+    a3 = 2.0 * (y0 - y1) + (d0 + d1)
+    spl_np = np.ascontiguousarray(np.stack([a0, a1, a2, a3], axis=-1), dtype=np.float32)
+
+    def energy_fn(g: EdgeGraphInputs):
+        tr = g.tracer
+        r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-24)
+        inv_r = 1.0 / r
+        ux = g.edge_vec[:, 0] * inv_r
+        uy = g.edge_vec[:, 1] * inv_r
+        uz = g.edge_vec[:, 2] * inv_r
+        one = ux * 0.0 + 1.0
+        rad_e = tr.cubic_spline_1d(
+            r, tr.asarray(spl_np, dtype="float32"), lower=0, inv_step=Fraction(100)
+        )
+        basis_e = tr.stack(
+            [one, one, one, ux, uy, uz, ux * ux, uy * uy, uz * uz], axis=-1
+        )  # (E, 9)
+        l_map = tr.asarray([0, 1, 2, 2, 2, 2, 2, 2, 2], dtype="int64")
+        rad_m = tr.take(tr.reshape(rad_e, (g.n_edges, 3, 1)), l_map, axis=1)
+        payload = rad_m * tr.reshape(basis_e, (g.n_edges, 9, 1))
+        acc = tr.scatter_add(
+            tr.zeros((g.n_atoms, 9, 1), dtype="float32"), g.dst_idx, payload, axis=0
+        )
+        atom_e = (
+            acc[:, 0, 0]
+            + 0.5 * tr.sum(acc[:, 3:9, 0] * acc[:, 3:9, 0], axis=-1)
+            + 0.1 * acc[:, 2, 0] * acc[:, 2, 0]
+            - 0.2 * acc[:, 1, 0]
+        )
+        return tr.sum(atom_e), atom_e
+
+    traced, _ = trace_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Si",),
+        architecture="test-sw-c1-bss",
+        edge_dtype="float32",
+        trace_n_atoms=4,
+        trace_n_edges=12,
+        include_src_idx=False,
+    )
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+        enable_csr_edge_fusion=True,
+    )
+    assert bundle.manifest.get("csr_edge_fused") is True
+    assert bundle.manifest.get("bss_inline_edge_fused") is True
+    assert "bss_inline_fwd_csr" in bundle.cuda_source
+    assert "bss_inline_bwd_csr" in bundle.cuda_source

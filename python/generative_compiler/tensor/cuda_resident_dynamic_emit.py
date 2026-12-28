@@ -555,7 +555,7 @@ def emit_cuda_resident_dynamic_source(
                 )
                 if s is not None
             )
-            for s_req in (bm.x_step, bm.b_step, bm.dacc_step, bm.h_table_step):
+            for s_req in (bm.x_step, bm.b_step, bm.dacc_step, bm.h_table_step, bm.db_step):
                 if s_req is not None and plan.steps[s_req].virtual:
                     force_materialize_steps.add(s_req)
             for s_out in (bm.dx_step, bm.db_step, bm.dh_table_step):
