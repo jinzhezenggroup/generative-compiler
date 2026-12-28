@@ -41,7 +41,13 @@ from .batch_schedule import (
     index_table_values,
 )
 from .cuda_dtype import program_precision, scalar_type
-from .cuda_gemm import GemmContract, direct_gemm_kind, gemm_contract
+from .cuda_gemm import (
+    SPLITK_CUBLAS_WORKSPACE_THRESHOLD,
+    GemmContract,
+    direct_gemm_kind,
+    gemm_contract,
+    select_splitk_splits,
+)
 from .cuda_layout import LayoutDecision, conversion_bytes, select_layouts
 from .ir import (
     BINARY_TRANSCENDENTALS,
@@ -200,6 +206,7 @@ class TensorSchedule:
     shared_streamed_reductions: bool = field(default=False, kw_only=True)
     inplace_donation: bool = field(default=False, kw_only=True)
     direct_gemm: bool = True
+    splitk_gemm: bool = field(default=True, kw_only=True)
     layouts: bool = False
     elements_per_thread: int = 1
     reduction_unroll: int = 1
@@ -224,6 +231,7 @@ class TensorSchedule:
             "shared_streamed_reductions",
             "inplace_donation",
             "direct_gemm",
+            "splitk_gemm",
             "layouts",
         ):
             if type(getattr(self, name)) is not bool:
@@ -271,6 +279,8 @@ class Step:
     gemm: str  # none, packed, direct-NN, direct-NT, direct-TN, direct-TT
     layout: DenseLayout | None
     donated_from: int | None = None
+    splitk_splits: int = 1
+    splitk_offset: int = -1
 
 
 @dataclass(frozen=True)
@@ -619,6 +629,14 @@ class TensorPlan:
                     else _materialized_layout(s).to_payload(),
                     "view_map": s.node.attrs if s.virtual else None,
                     "donated_from": s.donated_from,
+                    **(
+                        {
+                            "splitk_splits": s.splitk_splits,
+                            "splitk_offset": s.splitk_offset,
+                        }
+                        if s.splitk_splits > 1
+                        else {}
+                    ),
                 }
                 for s in self.steps
             ],
@@ -654,7 +672,10 @@ def estimated_cuda_launches(plan: TensorPlan) -> int:
         if not contraction.k:
             launches += 1
         elif step.gemm.startswith("direct-"):
-            launches += 2
+            if step.splitk_splits >= 2:
+                launches += 3 + (1 if contraction.k % step.splitk_splits else 0)
+            else:
+                launches += 2
         else:
             tiles = [
                 (size + tile - 1) // tile
@@ -1404,6 +1425,97 @@ def plan_cuda(
                 )
             axis = max(range(3), key=lambda k: tile[k])
             tile[axis] = max(1, tile[axis] // 2)
+
+        # Shape-aware deterministic split-K planning for tall-skinny direct GEMMs
+        # on zero/small-workspace cuBLAS handles (< 256 KiB), where cuBLAS cannot
+        # activate its internal split-K kernel and otherwise suffers a >100x SM
+        # underutilization cliff. Transient partial-product scratch is packed as a
+        # single-phase [i, i] interval so pack_arena_intervals reuses already-dead
+        # arena holes first and automatically shrinks splits under tight budgets.
+        if (
+            selected.splitk_gemm
+            and active_library_bytes < SPLITK_CUBLAS_WORKSPACE_THRESHOLD
+        ):
+            splitk_candidates: dict[int, tuple[int, int]] = {}
+            for i, step in enumerate(steps):
+                if not step.gemm.startswith("direct-"):
+                    continue
+                g = _require_gemm(step.node)
+                splits = select_splitk_splits(g.m, g.n, g.k, batch=g.batch)
+                if splits >= 2:
+                    splitk_candidates[i] = (
+                        splits,
+                        g.m * g.n * step.node.spec.itemsize,
+                    )
+            if splitk_candidates:
+                base_fixed = checked_size(
+                    host
+                    + active_library_bytes
+                    + active_provider_bytes
+                    + aligned(reservations.total)
+                    + ALIGNMENT,
+                    "base fixed tensor bytes",
+                )
+                active_splits = {i: sp for i, (sp, _) in splitk_candidates.items()}
+                while active_splits:
+                    splitk_intervals: list[ArenaInterval[typing.Any]] = [
+                        *intervals,
+                        *(
+                            ArenaInterval(
+                                key=("splitk", i),
+                                aligned_bytes=aligned(
+                                    sp * splitk_candidates[i][1]
+                                ),
+                                first_phase=i,
+                                last_phase=i,
+                            )
+                            for i, sp in active_splits.items()
+                        ),
+                    ]
+                    packed_sk = pack_arena_intervals(
+                        splitk_intervals,
+                        alignment=ALIGNMENT,
+                        base_offset=table_capacity,
+                    )
+                    candidate_capacity = packed_sk.total_bytes
+                    if (
+                        checked_size(
+                            base_fixed + candidate_capacity + panel,
+                            "tensor peak bytes",
+                        )
+                        <= max_bytes
+                    ):
+                        capacity = candidate_capacity
+                        sk_offsets: dict[int, int] = dict(offsets)
+                        for root, members in chain_members.items():
+                            chosen = packed_sk.offsets[root]
+                            for member in members:
+                                sk_offsets[member] = chosen
+                        steps = [
+                            replace(
+                                s,
+                                offset=sk_offsets[i],
+                                splitk_splits=active_splits.get(i, 1),
+                                splitk_offset=(
+                                    packed_sk.offsets[("splitk", i)]
+                                    if i in active_splits
+                                    else -1
+                                ),
+                            )
+                            for i, s in enumerate(steps)
+                        ]
+                        break
+                    # Shrink the largest split-K scratch footprint to stay within budget.
+                    largest_step = max(
+                        active_splits,
+                        key=lambda idx: active_splits[idx] * splitk_candidates[idx][1],
+                    )
+                    halved = active_splits[largest_step] // 2
+                    if halved >= 2:
+                        active_splits[largest_step] = halved
+                    else:
+                        del active_splits[largest_step]
+
         return TensorPlan(
             program,
             target,
