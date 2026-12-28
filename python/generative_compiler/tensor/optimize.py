@@ -733,7 +733,9 @@ def _canonical_einsum_signature(
                     consistent = False
                     break
                 by_label[permuted] = sign
-            options = list(by_label.items()) if consistent else [(lbl, 1)]
+            options: list[tuple[tuple[int, ...], int]] = (
+                list(by_label.items()) if consistent else [(lbl, 1)]
+            )
         else:
             options = [(lbl, 1)]
         if total_combinations * len(options) > _MAX_EINSUM_SYM_PRODUCT:

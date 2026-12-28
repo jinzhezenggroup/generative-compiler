@@ -82,10 +82,9 @@ class _TypedRecord:
         raise NotImplementedError
 
     def __eq__(self, other: object) -> bool:
-        if type(self) is not type(other):
+        if type(self) is not type(other) or not isinstance(other, _TypedRecord):
             return NotImplemented
-        peer = other
-        return canonical_hash(self.to_payload()) == canonical_hash(peer.to_payload())
+        return canonical_hash(self.to_payload()) == canonical_hash(other.to_payload())
 
     def __hash__(self) -> int:
         return hash((type(self), canonical_hash(self.to_payload())))

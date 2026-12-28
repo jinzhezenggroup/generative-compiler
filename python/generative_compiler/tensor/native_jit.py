@@ -502,7 +502,7 @@ class CompiledDynamicProgram:
                     sym, fac = entry
                     dims.append(int(fac) if sym is None else int(fac) * sym_map[sym])
                 else:
-                    dims.append(int(entry))
+                    dims.append(int(typing.cast(typing.Any, entry)))
             return tuple(dims)
         return self.output_specs[name][0]
 
@@ -726,10 +726,13 @@ def compile_and_load(
     tensor_inc = str(asset_path("src/tensor"))
 
     if backend == "cpu":
+        from .cpu_resident_emit import CpuResidentBundle
+
         cxx = _find_cxx_compiler()
         if cxx is None:
             raise RuntimeError("No C++17 compiler (g++/clang++) found in PATH")
-        source_text = bundle.cpp_source  # type: ignore[union-attr]
+        assert isinstance(bundle, CpuResidentBundle)
+        source_text = bundle.cpp_source
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
         h = hashlib.sha256()
@@ -775,10 +778,13 @@ def compile_and_load(
             compile_cmd_fn=_cpu_cmd,
         )
     else:
+        from .cuda_resident_dynamic_emit import CudaResidentDynamicBundle
+
         nvcc = _find_nvcc()
         if nvcc is None:
             raise RuntimeError("No nvcc compiler found for native CUDA JIT compilation")
-        source_text = bundle.cuda_source  # type: ignore[union-attr]
+        assert isinstance(bundle, CudaResidentDynamicBundle)
+        source_text = bundle.cuda_source
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
         norm_arch = normalize_cuda_architecture(target)

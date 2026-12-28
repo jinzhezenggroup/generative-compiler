@@ -8,6 +8,11 @@ Importing this package never loads a native library or probes a GPU.
 
 from __future__ import annotations
 
+import typing
+
+if typing.TYPE_CHECKING:
+    from . import array_api, common, jax_jaxpr, mlip, rules, tensor, torch_fx
+
 __version__ = "0.1.7"
 
 __all__ = [

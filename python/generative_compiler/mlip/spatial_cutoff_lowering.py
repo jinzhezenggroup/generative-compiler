@@ -87,7 +87,9 @@ def _const_vec3(
         vals = cur.attrs.get("values", ())
         if len(vals) == 3:
             out = tuple(
-                float(Fraction(v[0], v[1])) if isinstance(v, tuple) and len(v) == 2 else float(v)
+                float(Fraction(v[0], v[1]))
+                if isinstance(v, tuple) and len(v) == 2
+                else float(typing.cast(typing.Any, v))
                 for v in vals
             )
             if all(v > 0.0 for v in out):
@@ -113,7 +115,7 @@ def _const_scalar(nd: Node, weight_feeds: typing.Mapping[str, np.ndarray]) -> fl
             v0 = vals[0]
             if isinstance(v0, tuple) and len(v0) == 2:
                 return float(Fraction(v0[0], v0[1]))
-            return float(v0)
+            return float(typing.cast(typing.Any, v0))
     if cur.op == "input" and cur.attrs.get("name") in weight_feeds:
         arr = np.asarray(weight_feeds[cur.attrs["name"]], dtype=np.float64)
         if arr.size > 0 and np.all(arr == arr.flat[0]):

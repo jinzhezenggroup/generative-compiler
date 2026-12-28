@@ -366,9 +366,9 @@ def _infer(
             raise ValueError(
                 "where supports only generic arrays; scientific domains are unsupported"
             )
-        domains = tuple(index.domain for index in left.spec.indices)
+        where_domains = tuple(index.domain for index in left.spec.indices)
         if any(
-            tuple(index.domain for index in value.spec.indices) != domains
+            tuple(index.domain for index in value.spec.indices) != where_domains
             for value in (condition, right)
         ):
             raise ValueError(
@@ -1133,11 +1133,11 @@ def _infer(
         ):
             raise ValueError("concat supports only generic arrays")
         axis = _axes((a["axis"],), len(base.indices))[0]
-        domains = tuple(index.domain for index in base.indices)
+        concat_domains = tuple(index.domain for index in base.indices)
         if any(
-            len(spec.indices) != len(domains)
+            len(spec.indices) != len(concat_domains)
             or any(
-                index.domain != domains[position]
+                index.domain != concat_domains[position]
                 for position, index in enumerate(spec.indices)
                 if position != axis
             )
@@ -1755,16 +1755,20 @@ def prng_normal(
 def _norm_conv_padding(
     padding: int | typing.Sequence[int | tuple[int, int]], spatial: int
 ) -> tuple[tuple[int, int], ...]:
-    if type(padding) is int:
+    if isinstance(padding, bool):
+        raise TypeError("padding must be an int or sequence, not bool")
+    if isinstance(padding, int):
         return ((padding, padding),) * spatial
     seq = tuple(padding)
     if len(seq) != spatial:
         raise ValueError(f"padding length {len(seq)} does not match spatial rank {spatial}")
-    return tuple((p, p) if type(p) is int else (int(p[0]), int(p[1])) for p in seq)
+    return tuple((p, p) if isinstance(p, int) else (int(p[0]), int(p[1])) for p in seq)
 
 
 def _norm_conv_tuple(val: int | typing.Sequence[int], spatial: int) -> tuple[int, ...]:
-    if type(val) is int:
+    if isinstance(val, bool):
+        raise TypeError("convolution tuple argument must be an int or sequence, not bool")
+    if isinstance(val, int):
         return (val,) * spatial
     seq = tuple(int(v) for v in val)
     if len(seq) != spatial:
@@ -1799,7 +1803,7 @@ def conv_nd(
         if out_indices is not None
         else None
     )
-    spec = _infer("conv_nd", (x, w), attrs, declared)
+    spec = _infer("conv_nd", (x, w), attrs, typing.cast(TensorSpec, declared))
     return Node("conv_nd", (x, w), spec, tuple(attrs.items()))
 
 
@@ -1832,7 +1836,7 @@ def conv_nd_transpose(
         if out_indices is not None
         else None
     )
-    spec = _infer("conv_nd_transpose", (y, w), attrs, declared)
+    spec = _infer("conv_nd_transpose", (y, w), attrs, typing.cast(TensorSpec, declared))
     return Node("conv_nd_transpose", (y, w), spec, tuple(attrs.items()))
 
 

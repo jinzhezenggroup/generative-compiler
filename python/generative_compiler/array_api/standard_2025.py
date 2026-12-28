@@ -105,7 +105,7 @@ def isdtype(dtype: object, kind: object, /) -> builtins.bool:
         raise TypeError(f"unsupported dtype: {dtype!r}")
     kinds = kind if isinstance(kind, tuple) else (kind,)
     for entry in kinds:
-        if entry in _DTYPE_KINDS:
+        if isinstance(entry, str) and entry in _DTYPE_KINDS:
             if dtype in _DTYPE_KINDS[entry]:
                 return True
         elif entry in _ALL_DTYPES:

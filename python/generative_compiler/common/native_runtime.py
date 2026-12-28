@@ -358,7 +358,7 @@ def compile_cuda_object(
                 options=(
                     "--relocatable-device-code=true",
                     "-Xcompiler=-fPIC",
-                    *options,
+                    *(str(opt) for opt in options),
                 ),
             )
             (folder / "compiler.log").write_text(result.stdout + result.stderr)
