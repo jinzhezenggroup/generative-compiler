@@ -52,11 +52,11 @@ Common AD Composition Patterns
      - Directional derivative :math:`\mathrm{d}y = J\,\mathrm{d}x`
      - ``linearize(prog, ('x',), outputs=('y',))``
    * - Forward-over-Reverse
-     - Directional derivative of gradient :math:`H\mathbf{v}`
+     - Directional second derivative :math:`\mathrm{d}(\nabla E)[\mathbf{v}]`
      - ``linearize(VJP(E), ('R',), outputs=('bar_R',))``
 
-Forward-over-Reverse HVP Example
---------------------------------
+Forward-over-Reverse Composition Example
+----------------------------------------
 
 .. code-block:: python
 
@@ -79,7 +79,7 @@ Forward-over-Reverse HVP Example
    n = IndexSpace("n", "batch", 5)
    spec = TensorSpec((Index("i", n),), dtype="float64", role="input", differentiable=True)
    x = input_tensor("x", spec)
-   # f(x) = sum_i x_i^4 / 4  ->  grad = x^3,  H @ v = 3 x^2 * v
+   # f(x) = sum_i x_i^4  ->  grad = 4 x^3,  d(grad)[v] = 12 x^2 * v
    x2 = multiply(x, x)
    x4 = multiply(x2, x2)
    f = reduce_sum(x4, (0,))
@@ -99,12 +99,12 @@ Forward-over-Reverse HVP Example
    # 2. Generate reverse-mode gradient Program
    vjp_prog = optimize(transpose_program(prog, ("f",), inputs=("x",)).program)
 
-   # 3. Compose forward-mode JVP over VJP to get exact H @ v Program
-   hvp_prog = optimize(linearize(vjp_prog, ("x",), outputs=("bar_x",)).program)
+   # 3. Compose forward-mode JVP over VJP for exact directional 2nd derivative
+   d2_prog = optimize(linearize(vjp_prog, ("x",), outputs=("bar_x",)).program)
 
    v = rng.standard_normal(5)
    out = execute(
-       hvp_prog,
+       d2_prog,
        {"x": feeds["x"], "bar_f": np.array(1.0), "d_x": v},
    )
    # Exact match with analytical 12 * x^2 * v
@@ -157,7 +157,7 @@ graph and emit numerically stable, simplified closed-form derivatives
   - ``x * log(x)`` (Entropy) :math:`\to` ``log(x) + 1`` (:ref:`SAD009 <rule-SAD009>`)
   - Normalized weights / partition-of-unity ``p / sum(p)`` :math:`\to` ``(bar - sum(w * bar)) / sum(p)`` (:ref:`SAD013 <rule-SAD013>`)
   - Symmetric quadratic form :math:`c\, x^T A x` :math:`\to` :math:`2c\, A x` (:ref:`SAD010 <rule-SAD010>`)
-  - Polynomial degree / affine zero-Hessian short-circuit (:ref:`SAD011 <rule-SAD011>`)
+  - Polynomial degree / affine vanishing 2nd-derivative short-circuit (:ref:`SAD011 <rule-SAD011>`)
 - **Removable-singularity guards** (opt in via ``guard_singularities=True``):
   - Euclidean norm ``sqrt(sum(x^2))`` at ``x = 0`` (:ref:`SAD005 <rule-SAD005>`)
   - ``sin(x) / x`` (sinc) through ``x = 0`` (:ref:`SAD007 <rule-SAD007>`)

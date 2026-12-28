@@ -108,18 +108,18 @@ that can be optimized, composed, or compiled to native code:
    )
    print("dE/dx shape:", vjp_res.outputs["bar_x"].shape)
 
-   # 2nd-order Hessian-vector product: linearize(VJP) gives H @ v
-   hvp = linearize(grad_prog, ("x",), outputs=("bar_x",))
-   hvp_prog = optimize(hvp.program)
-   hvp_res = execute(
-       hvp_prog,
+   # Forward-over-reverse directional 2nd derivative via linearize(VJP)
+   d2 = linearize(grad_prog, ("x",), outputs=("bar_x",))
+   d2_prog = optimize(d2.program)
+   d2_res = execute(
+       d2_prog,
        {
            **feeds,
            "bar_energy": np.array(1.0, dtype=np.float64),
            "d_x": np.ones_like(feeds["x"]),
        },
    )
-   print("H @ v shape:", hvp_res.outputs["d_bar_x"].shape)
+   print("d(dE/dx)[v] shape:", d2_res.outputs["d_bar_x"].shape)
 
 Step 5: Compile to Standalone CUDA, CPU/WASM, or WebGPU
 -------------------------------------------------------
