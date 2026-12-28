@@ -59,6 +59,7 @@ def _trace_silu_residual_mlp(
     n_layers: int = 3,
     n_trace: int = 16,
     seed: int = 17,
+    clip_bound: float | None = None,
 ):
     """Build a multi-layer SiLU residual MLP + scalar head for dynamic CUDA lowering."""
     rng = np.random.default_rng(seed)
@@ -76,8 +77,9 @@ def _trace_silu_residual_mlp(
                 tr.matmul(h, tr.asarray(w_np, dtype="float32")),
                 tr.asarray(b_np, dtype="float32"),
             )
-            # SiLU(z) = z / (1 + exp(-z))
-            sig = tr.divide(1.0, tr.add(1.0, tr.exp(tr.multiply(z, -1.0))))
+            # SiLU(z) = z / (1 + exp(-z)), optionally overflow-clamped like _stable_tracer_sigmoid.
+            z_sig = tr.clip(z, -clip_bound, clip_bound) if clip_bound is not None else z
+            sig = tr.divide(1.0, tr.add(1.0, tr.exp(tr.multiply(z_sig, -1.0))))
             y = tr.multiply(z, sig)
             h = tr.add(h, y) if l_idx > 0 else y
         w_out = (rng.normal(size=(h_width, 1)) * (0.5 / np.sqrt(h_width))).astype(
@@ -965,4 +967,44 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
     assert "fill_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
     assert "bind.is_half_list = h->cached_is_half_list;" in bridge
     assert "ge.is_half_list == eff_half_list" in bridge
+
+
+def test_clipped_silu_fused_mlp_matching(monkeypatch) -> None:
+    """Verify overflow-clamped SiLU (clip(z, -80, 80)) fuses while tight clamps stay unfused."""
+    monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
+
+    # 1. DPA4C-Air / GenerativeMD _stable_tracer_sigmoid pattern: clip(z, -80, 80)
+    #    must match fused strict-FP32 MLP on both H=256 (multiple of 64) and H=240.
+    for d_in, h_width in ((219, 256), (288, 240)):
+        traced = _trace_silu_residual_mlp(
+            d_in=d_in, h_width=h_width, n_layers=3, clip_bound=80.0
+        )
+        bundle = compile_dynamic_program(
+            traced.program,
+            backend="cuda",
+            dynamic_axes=traced.dynamic_axes,
+            symbol_order=traced.symbol_order,
+            weight_feeds=traced.weight_feeds,
+            target="sm_120",
+            gemm_precision="fp32",
+        )
+        assert "gqc_fused_mlp_fp32_large" in bundle.cuda_source
+        assert bundle.manifest["cublas_gemm_count"] == 0
+
+    # 2. A tight clamp clip(z, -2, 2) materially alters sigmoid(z) and must NOT be fused
+    #    as standard SiLU.
+    traced_tight = _trace_silu_residual_mlp(
+        d_in=219, h_width=256, n_layers=3, clip_bound=2.0
+    )
+    bundle_tight = compile_dynamic_program(
+        traced_tight.program,
+        backend="cuda",
+        dynamic_axes=traced_tight.dynamic_axes,
+        symbol_order=traced_tight.symbol_order,
+        weight_feeds=traced_tight.weight_feeds,
+        target="sm_120",
+        gemm_precision="fp32",
+    )
+    assert "gqc_fused_mlp_fp32_large" not in bundle_tight.cuda_source
+    assert bundle_tight.manifest["cublas_gemm_count"] > 0
 
