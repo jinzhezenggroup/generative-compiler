@@ -249,6 +249,18 @@ static constexpr int kESymId = {e_sid};
 static constexpr int kMSymId = {m_sid};
 static constexpr int kPSymId = {p_sid};
 static constexpr int kCsrFused = {1 if core_manifest.get("csr_edge_fused") else 0};
+static constexpr int kCsrSupportsHalfList = {1 if (core_manifest.get("csr_edge_fused") and not core_manifest.get("bss_inline_edge_fused")) else 0};
+static inline int half_list_bridge_env_mode() {{
+  const char* env = std::getenv("GQC_CSR_HALF_LIST");
+  if (!env || env[0] == '\\0') return 0; // auto
+  if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') return -1;
+  if (env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y') return 1;
+  if (env[0] == 'o' || env[0] == 'O') {{
+    if (env[1] == 'n' || env[1] == 'N') return 1;
+    if (env[1] == 'f' || env[1] == 'F') return -1;
+  }}
+  return 0;
+}}
 static constexpr int kEdgeVecIsF64 = {1 if (edge_vec_ctype == "double" or (is_dense_nlist and ext_coord_ctype == "double")) else 0};
 static constexpr double kInvForceScale = 1.0 / 268435456.0; // 2^-28
 
@@ -749,7 +761,7 @@ __global__ void __launch_bounds__(256) cell_scatter_x4_kernel(
   d_cell_x4[pos] = make_float4(p.x, p.y, p.z, __int_as_float(a));
 }}
 
-template <bool kIncludeSkin, int kWarpsPerBlk>
+template <bool kIncludeSkin, int kWarpsPerBlk, bool kHalfList = false>
 __global__ void __launch_bounds__(kWarpsPerBlk * 32) count_edges_cell_binned_warp_kernel(
     int32_t nlocal, int32_t ncx, int32_t ncy, int32_t ncz, float r_search_sq_f,
     const void* __restrict__ d_x, int32_t x_is_f32, double coord_scale,
@@ -798,7 +810,13 @@ __global__ void __launch_bounds__(kWarpsPerBlk * 32) count_edges_cell_binned_war
         const int32_t j = __float_as_int(p.w);
         const float dx = p.x - xi4.x, dy = p.y - xi4.y, dz = p.z - xi4.z;
         const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-        if (j != i && r2 > 0.0f && r2 < r_search_sq_f) {{
+        bool keep_pair = (j != i && r2 > 0.0f && r2 < r_search_sq_f);
+        if constexpr (kHalfList) {{
+          if (keep_pair && j < nlocal) {{
+            keep_pair = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
+          }}
+        }}
+        if (keep_pair) {{
           if constexpr (!kIncludeSkin && kEdgeVecIsF64 != 0) {{
             double xj_d, yj_d, zj_d;
             load_pos_angstrom(d_x, x_is_f32, j, coord_scale, xj_d, yj_d, zj_d);
@@ -866,7 +884,7 @@ __global__ void __launch_bounds__(kWarpsPerBlk * 32) count_edges_cell_binned_war
   }}
 }}
 
-template <bool kIncludeSkin, int kWarpsPerBlk>
+template <bool kIncludeSkin, int kWarpsPerBlk, bool kHalfList = false>
 __global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_edges_cell_binned_warp_kernel(
     int32_t nlocal, int32_t ncx, int32_t ncy, int32_t ncz, float r_search_sq_f,
     const void* __restrict__ d_x, int32_t x_is_f32, double coord_scale,
@@ -920,7 +938,13 @@ __global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_edges_cell_binned_warp
         j = __float_as_int(q.w);
         const float dx = q.x - xi4.x, dy = q.y - xi4.y, dz = q.z - xi4.z;
         const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-        if (j != i && r2 > 0.0f && r2 < r_search_sq_f) {{
+        bool keep_pair = (j != i && r2 > 0.0f && r2 < r_search_sq_f);
+        if constexpr (kHalfList) {{
+          if (keep_pair && j < nlocal) {{
+            keep_pair = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
+          }}
+        }}
+        if (keep_pair) {{
           if constexpr (!kIncludeSkin && kEdgeVecIsF64 != 0) {{
             double xj_d, yj_d, zj_d;
             load_pos_angstrom(d_x, x_is_f32, j, coord_scale, xj_d, yj_d, zj_d);
@@ -1733,6 +1757,7 @@ struct gqc_mlip_cuda_context_t {{
   uint32_t* d_species_mask = nullptr;
   int32_t cached_act_p = 0;
   int32_t cached_act_types[4] = {{0, 0, 0, 0}};
+  int32_t cached_is_half_list = 0;
   double* d_virial6 = nullptr;
   double* d_atom_virial6 = nullptr;
   int32_t cap_atom_virial_nall = 0;
@@ -1803,6 +1828,7 @@ struct gqc_mlip_cuda_context_t {{
     bool pack_x4_now = false;
     int32_t act_p = 0;
     int32_t act_types[4] = {{0, 0, 0, 0}};
+    int32_t is_half_list = 0;
   }};
   GraphCacheEntry graph_cache[kMaxGraphCache];
   uint64_t graph_lru_clock = 0;
@@ -2189,6 +2215,7 @@ static void {prefix}run_core_pipeline(
     bind.compute_atom_virial = compute_av;
     bind.act_p = h->cached_act_p;
     for (int _k = 0; _k < 4; ++_k) bind.act_types[_k] = h->cached_act_types[_k];
+    bind.is_half_list = h->cached_is_half_list;
     {prefix}cuda_set_csr_binding(h->core, bind);
 
     {prefix}cuda_eval(h->core, stream, false);
@@ -2439,6 +2466,10 @@ int32_t gqc_mlip_cuda_eval_device_ex(
     }}
     cudaMemsetAsync(h->d_counts, 0, static_cast<size_t>(nlocal + 1) * sizeof(int32_t), stream);
     const bool is_cell_auto = (view->neigh_layout == GQC_MLIP_NLIST_LAYOUT_CELL_AUTO);
+    const bool build_half_csr =
+        is_cell_auto && ({prefix}bridge::kCsrSupportsHalfList != 0) &&
+        ({prefix}bridge::half_list_bridge_env_mode() > 0);
+    h->cached_is_half_list = build_half_csr ? 1 : 0;
     int32_t cell_nc[3] = {{1, 1, 1}};
     float cell_r_search_sq_f = {prefix}bridge::kRcutF * {prefix}bridge::kRcutF;
     const bool use_warp_nlist =
@@ -2532,15 +2563,30 @@ int32_t gqc_mlip_cuda_eval_device_ex(
       {prefix}bridge::cell_scatter_x4_kernel<<<blk_all, 256, 0, stream>>>(
           nall, cell_nc[0], cell_nc[1], h->d_x4, h->d_cell_atom,
           h->d_cell_lin_to_morton, h->d_cell_write, h->d_cell_x4);
-      if (nlocal <= 512) {{
-        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1><<<nlocal, 32, 0, stream>>>(
+      if (build_half_csr) {{
+        if (nlocal <= 512) {{
+          {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, true><<<nlocal, 32, 0, stream>>>(
+              nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
+              view->d_x, view->x_is_f32, coord_scale,
+              h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
+              h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
+        }} else {{
+          const int blk_w = (nlocal + 3) / 4;
+          {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, true><<<blk_w, 128, 0, stream>>>(
+              nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
+              view->d_x, view->x_is_f32, coord_scale,
+              h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
+              h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
+        }}
+      }} else if (nlocal <= 512) {{
+        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, false><<<nlocal, 32, 0, stream>>>(
             nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
             view->d_x, view->x_is_f32, coord_scale,
             h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
             h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
       }} else {{
         const int blk_w = (nlocal + 3) / 4;
-        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4><<<blk_w, 128, 0, stream>>>(
+        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, false><<<blk_w, 128, 0, stream>>>(
             nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
             view->d_x, view->x_is_f32, coord_scale,
             h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
@@ -2678,15 +2724,30 @@ int32_t gqc_mlip_cuda_eval_device_ex(
     }}
     if ((is_cell_auto ? nlocal : view->inum) > 0 && total_edges > 0) {{
       if (is_cell_auto) {{
-        if (nlocal <= 512) {{
-          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1><<<nlocal, 32, 0, stream>>>(
+        if (build_half_csr) {{
+          if (nlocal <= 512) {{
+            {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, true><<<nlocal, 32, 0, stream>>>(
+                nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
+                view->d_x, view->x_is_f32, coord_scale,
+                h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
+                h->d_row_ptr, h->d_bcounts, h->d_col_idx);
+          }} else {{
+            const int blk_w = (nlocal + 3) / 4;
+            {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, true><<<blk_w, 128, 0, stream>>>(
+                nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
+                view->d_x, view->x_is_f32, coord_scale,
+                h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
+                h->d_row_ptr, h->d_bcounts, h->d_col_idx);
+          }}
+        }} else if (nlocal <= 512) {{
+          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, false><<<nlocal, 32, 0, stream>>>(
               nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
               h->d_row_ptr, h->d_bcounts, h->d_col_idx);
         }} else {{
           const int blk_w = (nlocal + 3) / 4;
-          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4><<<blk_w, 128, 0, stream>>>(
+          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, false><<<blk_w, 128, 0, stream>>>(
               nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
@@ -2786,6 +2847,12 @@ int32_t gqc_mlip_cuda_eval_device_ex(
   // buffer pointers, offsets version, and edge counts stay unchanged!).
   const bool pack_x4_flag = can_reuse_topo;
   int hit_idx = -1;
+  const int32_t eff_half_list =
+      (h->cached_is_half_list != 0 ||
+       ({prefix}bridge::kCsrSupportsHalfList != 0 &&
+        {prefix}bridge::half_list_bridge_env_mode() > 0))
+          ? 1
+          : 0;
   for (int k = 0; k < gqc_mlip_cuda_context_t::kMaxGraphCache; ++k) {{
     const auto& ge = h->graph_cache[k];
     if (ge.exec != nullptr &&
@@ -2811,7 +2878,8 @@ int32_t gqc_mlip_cuda_eval_device_ex(
         ge.act_types[0] == h->cached_act_types[0] &&
         ge.act_types[1] == h->cached_act_types[1] &&
         ge.act_types[2] == h->cached_act_types[2] &&
-        ge.act_types[3] == h->cached_act_types[3]) {{
+        ge.act_types[3] == h->cached_act_types[3] &&
+        ge.is_half_list == eff_half_list) {{
       hit_idx = k;
       break;
     }}
@@ -2878,6 +2946,7 @@ int32_t gqc_mlip_cuda_eval_device_ex(
           ge.vir_scale = vir_scale;
           ge.act_p = h->cached_act_p;
           for (int _k = 0; _k < 4; ++_k) ge.act_types[_k] = h->cached_act_types[_k];
+          ge.is_half_list = eff_half_list;
           exec_err = cudaGraphLaunch(ge.exec, stream);
         }} else {{
           {prefix}run_core_pipeline(

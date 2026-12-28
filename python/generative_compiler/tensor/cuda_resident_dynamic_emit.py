@@ -37,6 +37,7 @@ Key generic compiler passes
 from __future__ import annotations
 
 import math
+import os
 import typing
 from fractions import Fraction
 
@@ -81,9 +82,11 @@ from .cuda_dynamic_mlp_fusion import (
     can_emit_fused_fp8_mlp,
     can_emit_fused_fp16_mlp,
     can_emit_fused_fp32_mlp,
+    can_emit_fused_fp32_tc_mlp,
     emit_fused_fp8_mlp_kernels,
     emit_fused_fp16_mlp_kernels,
     emit_fused_fp32_mlp_kernels,
+    emit_fused_fp32_tc_mlp_kernels,
     match_fused_fp32_mlp_chain,
 )
 from .cuda_gemm import gemm_contract
@@ -670,6 +673,21 @@ def emit_cuda_resident_dynamic_source(
     target_sm_major = int(getattr(plan.target, "compute_capability_major", 8))
     target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
     use_fp8_fused_mlp = False
+    use_fp32_tc_fused_mlp = False
+    fp32_tc_env = (os.environ.get("GQC_FP32_TC_MLP") or "auto").strip().lower()
+    # On datacenter Hopper/Blackwell (sm_90 / sm_100), FP32-accumulate FP16 Tensor
+    # Cores deliver 15-30x CUDA-core FP32 throughput, so 3xFP16 TC emulation beats
+    # SIMT FP32 by ~5x. On GeForce (sm_86/sm_89/sm_120) FP32-acc TC is throttled to
+    # 2x FP32 (making 3xFP16 0.67x of native CUDA-core FP32 FMA), so generalized
+    # SIMT FP32 is preferred in "auto" mode unless explicitly overridden.
+    prefer_fp32_tc = (
+        fp32_tc_env in ("1", "true", "yes", "on")
+        or (
+            fp32_tc_env == "auto"
+            and (target_sm_major, target_sm_minor) in ((9, 0), (10, 0))
+        )
+    )
+    allow_fp32_tc = fp32_tc_env not in ("0", "false", "no", "off")
     max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
     if (
         gemm_precision in ("fp32", "fp16", "fp16_fast", "bf16", "fp8")
@@ -685,7 +703,7 @@ def emit_cuda_resident_dynamic_source(
             uniform_constants,
             output_step_set,
             csr_absorbed,
-            max_layers=6 if gemm_precision in ("fp16", "fp16_fast", "bf16", "fp8") else 4,
+            max_layers=6,
         )
         if cand_mlp is not None:
             if (
@@ -695,8 +713,26 @@ def emit_cuda_resident_dynamic_source(
             ):
                 mlp_match = cand_mlp
                 use_fp8_fused_mlp = True
-            elif gemm_precision == "fp32" and can_emit_fused_fp32_mlp(cand_mlp):
+            elif (
+                gemm_precision == "fp32"
+                and prefer_fp32_tc
+                and target_sm_major >= 8
+                and can_emit_fused_fp32_tc_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
+            ):
                 mlp_match = cand_mlp
+                use_fp32_tc_fused_mlp = True
+            elif gemm_precision == "fp32" and can_emit_fused_fp32_mlp(
+                cand_mlp, max_smem_per_block=max_smem_optin
+            ):
+                mlp_match = cand_mlp
+            elif (
+                gemm_precision == "fp32"
+                and allow_fp32_tc
+                and target_sm_major >= 8
+                and can_emit_fused_fp32_tc_mlp(cand_mlp, max_smem_per_block=max_smem_optin)
+            ):
+                mlp_match = cand_mlp
+                use_fp32_tc_fused_mlp = True
             elif (
                 use_lowp_gemm
                 and target_sm_major >= 8
@@ -2639,6 +2675,23 @@ def emit_cuda_resident_dynamic_source(
                 x_is_fp16=(mlp_match.x_step in fp16_dyn_steps),
                 fp16_acc=(gemm_precision == "fp16_fast"),
                 use_bf16=use_bf16_gemm,
+            )
+        elif use_fp32_tc_fused_mlp:
+            (
+                mlp_code,
+                mlp_create_setup,
+                mlp_load_stmts,
+                mlp_eval_launch,
+                mlp_wt_bytes,
+                mlp_scratch_bufs,
+                mlp_scratch_width,
+            ) = emit_fused_fp32_tc_mlp_kernels(
+                mlp_match,
+                prefix=prefix,
+                static_offsets=static_offsets,
+                dyn_slot_id=dyn_slot_id,
+                n_sym_id=sym_ids["N"],
+                max_smem_per_block=max_smem_optin,
             )
         else:
             (
@@ -5939,7 +5992,7 @@ __global__ void __launch_bounds__(256) {kname}(
         fp16_scratch_code = "  ctx->fp16_scratch_offset = 0ULL;"
 
     mlp_scratch_code = (
-        f"  if (ctx->sym_extents[{n_sym_id}] > 1536) {{\n"
+        f"  if (ctx->sym_extents[{n_sym_id}] > 0) {{\n"
         f"    const size_t bstr = ((static_cast<size_t>(ctx->sym_extents[{n_sym_id}]) * {mlp_scratch_width}ULL * sizeof(float)) + 255ULL) & ~255ULL;\n"
         f"    peak = (peak + {ALIGNMENT - 1}ULL) & ~{ALIGNMENT - 1}ULL;\n"
         f"    ctx->mlp_scratch_offset = peak;\n"
@@ -6230,6 +6283,7 @@ struct {prefix}CsrBinding {{
   int32_t compute_atom_virial = 0;
   int32_t act_p = 0;
   int32_t act_types[4] = {{0, 0, 0, 0}};
+  int32_t is_half_list = 0;
 }};
 
 struct {prefix}CudaContext {{

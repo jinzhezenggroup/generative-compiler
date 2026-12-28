@@ -2518,11 +2518,17 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
 // nearly in half while remaining mathematically identical for asymmetric pair tables and all lmax.
 static inline int half_list_env_mode() {{
   const char* env = std::getenv("GQC_CSR_HALF_LIST");
-  if (!env || env[0] == '\\0') return 0;
-  return (env[0] == '1' || env[0] == 't' || env[0] == 'T') ? 1 : 0;
+  if (!env || env[0] == '\\0') return 0; // auto (follow ctx->csr.is_half_list)
+  if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') return -1;
+  if (env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y') return 1;
+  if (env[0] == 'o' || env[0] == 'O') {{
+    if (env[1] == 'n' || env[1] == 'N') return 1;
+    if (env[1] == 'f' || env[1] == 'F') return -1;
+  }}
+  return 0;
 }}
 
-template <int kSplit>
+template <int kSplit, bool kPreFiltered = false>
 __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_half_kernel(
     int32_t n_nodes,
     const int32_t* __restrict__ row_ptr,
@@ -2585,9 +2591,11 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_half_kernel(
   for (int e = e_beg + sp * kSubPerWarp + sub_id; e < e_end; e += stride_e) {{
     const int j = __ldg(col_idx + e);
     const bool is_local_pair = (j < n_nodes && j != i);
-    if (is_local_pair) {{
-      const bool keep = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
-      if (!keep) continue;
+    if constexpr (!kPreFiltered) {{
+      if (is_local_pair) {{
+        const bool keep = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
+        if (!keep) continue;
+      }}
     }}
     const float4 xj4 = __ldg(d_x4 + j);
     const float dx = xj4.x - xi;
@@ -2806,7 +2814,7 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_half_kernel(
   }}
 }}
 
-template <int kSplit, bool kVirial, bool kAtomVirial>
+template <int kSplit, bool kVirial, bool kAtomVirial, bool kPreFiltered = false>
 __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
     int32_t n_nodes,
     const int32_t* __restrict__ row_ptr,
@@ -2855,9 +2863,11 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
   for (int e = e_beg + sp * kSubPerWarp + sub_id; e < e_end; e += stride_e) {{
     const int j = __ldg(col_idx + e);
     const bool is_local_pair = (j < n_nodes && j != i);
-    if (is_local_pair) {{
-      const bool keep = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
-      if (!keep) continue;
+    if constexpr (!kPreFiltered) {{
+      if (is_local_pair) {{
+        const bool keep = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
+        if (!keep) continue;
+      }}
     }}
     const float4 xj4 = __ldg(d_x4 + j);
     const float dx = xj4.x - xi;
@@ -3222,9 +3232,15 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
         return (
             f"        cudaMemsetAsync(out_m, 0, static_cast<size_t>(n_nodes) * {S} * sizeof(float), stream);\n"
             f"        const int blocks = {blocks_expr};\n"
-            f"        {prefix}csr_edge::{prefix}csr_edge_fwd_half_kernel<{split_k}><<<blocks, 128, 0, stream>>>(\n"
-            f"            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
-            f"            spl_p, sc_p, sh_p, mx_p, rcut_skip, out_m);"
+            f"        if (pre_filtered) {{\n"
+            f"          {prefix}csr_edge::{prefix}csr_edge_fwd_half_kernel<{split_k}, true><<<blocks, 128, 0, stream>>>(\n"
+            f"              n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
+            f"              spl_p, sc_p, sh_p, mx_p, rcut_skip, out_m);\n"
+            f"        }} else {{\n"
+            f"          {prefix}csr_edge::{prefix}csr_edge_fwd_half_kernel<{split_k}, false><<<blocks, 128, 0, stream>>>(\n"
+            f"              n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
+            f"              spl_p, sc_p, sh_p, mx_p, rcut_skip, out_m);\n"
+            f"        }}"
         )
 
     fwd_launch = f"""  {{
@@ -3235,7 +3251,8 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
     const float* sh_p = reinterpret_cast<const float*>(ctx->static_arena + {shift_off}ULL);
     const float* mx_p = {mix_ptr_expr};
     const float rcut_skip = ctx->csr_rcut_sq_skip;
-    const bool use_half_list = (ctx->csr.d_x4 != nullptr) && ({prefix}csr_edge::half_list_env_mode() != 0);
+    const bool pre_filtered = (ctx->csr.is_half_list != 0);
+    const bool use_half_list = (ctx->csr.d_x4 != nullptr) && (pre_filtered || {prefix}csr_edge::half_list_env_mode() > 0);
 {act_setup}
     if (n_nodes > 0) {{
       if (use_half_list) {{
@@ -3267,9 +3284,15 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
 
         def _hvcall(vir_b: str, avir_b: str) -> str:
             return (
-                f"{prefix}csr_edge::{prefix}csr_edge_bwd_half_kernel<{split_k}, {vir_b}, {avir_b}><<<blocks, 128, 0, stream>>>(\n"
-                f"              n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
-                f"              spl_p, sc_p, sh_p, mx_p, bar_m, rcut_skip, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6);"
+                f"if (pre_filtered) {{\n"
+                f"              {prefix}csr_edge::{prefix}csr_edge_bwd_half_kernel<{split_k}, {vir_b}, {avir_b}, true><<<blocks, 128, 0, stream>>>(\n"
+                f"                  n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
+                f"                  spl_p, sc_p, sh_p, mx_p, bar_m, rcut_skip, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6);\n"
+                f"            }} else {{\n"
+                f"              {prefix}csr_edge::{prefix}csr_edge_bwd_half_kernel<{split_k}, {vir_b}, {avir_b}, false><<<blocks, 128, 0, stream>>>(\n"
+                f"                  n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
+                f"                  spl_p, sc_p, sh_p, mx_p, bar_m, rcut_skip, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6);\n"
+                f"            }}"
             )
 
         return (
@@ -3338,7 +3361,8 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
     const float* sh_p = reinterpret_cast<const float*>(ctx->static_arena + {shift_off}ULL);
     const float* mx_p = {mix_ptr_expr};
     const float rcut_skip = ctx->csr_rcut_sq_skip;
-    const bool use_half_list = (ctx->csr.d_x4 != nullptr) && ({prefix}csr_edge::half_list_env_mode() != 0);
+    const bool pre_filtered = (ctx->csr.is_half_list != 0);
+    const bool use_half_list = (ctx->csr.d_x4 != nullptr) && (pre_filtered || {prefix}csr_edge::half_list_env_mode() > 0);
 {act_setup}
     if (n_nodes > 0) {{
       if (use_half_list) {{
