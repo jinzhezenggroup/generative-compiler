@@ -173,3 +173,63 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
     assert "gqc_mlip_cuda_eval_host_ex" in bridge
     assert "finalize_atom_virial_kernel" in bridge
     assert "d_atom_virial6" in bundle.cuda_source
+
+
+def test_tier3_review_regressions_full_list_and_flash_ad() -> None:
+    """Regression coverage for full-list force/virial scaling and flash-attention AD parity."""
+    from generative_compiler.tensor import linearize, transpose_program
+
+    # 1. Full neighbor list E = 0.25 * ||dr_0||^2 + 0.25 * ||dr_1||^2 == 0.5 * x^2
+    e_i = Index("e", IndexSpace("edges", "pair", 2))
+    xyz = Index("c", IndexSpace("xyz", "cartesian", 3))
+    n_i = Index("n", IndexSpace("atoms", "atom", 2))
+    dr = input_tensor("dr", TensorSpec((e_i, xyz), "float64", role="input"))
+    e_prog = Program({"energy": einsum("ec,ec->", dr, dr, coefficient="1/4")})
+    efv_full = build_mlip_energy_force_virial_program(
+        e_prog, n_atoms_index=n_i, half_neighbor_list=False, include_atom_virial=True
+    )
+    out = execute(
+        efv_full,
+        {
+            "dr": np.array([[2.0, 0.0, 0.0], [-2.0, 0.0, 0.0]]),
+            "edge_src": np.array([0, 1], dtype=np.int64),
+            "edge_dst": np.array([1, 0], dtype=np.int64),
+        },
+    ).outputs
+    np.testing.assert_allclose(out["energy"], 2.0, atol=1e-12)
+    np.testing.assert_allclose(out["forces"][1, 0], -2.0, atol=1e-12)
+    np.testing.assert_allclose(out["virial"][0, 0], -4.0, atol=1e-12)
+    np.testing.assert_allclose(np.sum(out["atom_virial"], axis=0), out["virial"], atol=1e-12)
+
+    # 2. Flash neighbor attention exact NumPy softmax parity + VJP & JVP differentiability
+    rng = np.random.default_rng(17)
+    att_prog = build_flash_neighbor_attention_program(n_atoms=4, n_edges=6, n_heads=2, head_dim=3, dtype="float64")
+    q_e = rng.normal(size=(6, 2, 3))
+    k_e = rng.normal(size=(6, 2, 3))
+    v_e = rng.normal(size=(6, 2, 3))
+    src = np.array([0, 0, 1, 2, 2, 3], dtype=np.int64)
+    got = execute(att_prog, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src}).outputs["out"]
+    scores_ref = np.einsum("ehd,ehd->eh", q_e, k_e) / np.sqrt(3.0)
+    ref = np.zeros((4, 2, 3), dtype=np.float64)
+    for atom in range(4):
+        idx = np.where(src == atom)[0]
+        s = scores_ref[idx]
+        w = np.exp(s - np.max(s, axis=0, keepdims=True))
+        w = w / np.sum(w, axis=0, keepdims=True)
+        ref[atom] = np.einsum("eh,ehd->hd", w, v_e[idx])
+    np.testing.assert_allclose(got, ref, atol=1e-11)
+
+    vjp = transpose_program(att_prog, ("out",), inputs=("q_edge", "k_edge", "v_edge"))
+    cot = next(iter(vjp.input_map))
+    g_out = execute(vjp.program, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src, cot: np.ones_like(got)}).outputs
+    g_q_name = next(k for k, v in vjp.output_map.items() if v == "q_edge")
+    dq = rng.normal(size=q_e.shape)
+    eps = 1e-6
+    ep = float(np.sum(execute(att_prog, {"q_edge": q_e + eps * dq, "k_edge": k_e, "v_edge": v_e, "edge_src": src}).outputs["out"]))
+    em = float(np.sum(execute(att_prog, {"q_edge": q_e - eps * dq, "k_edge": k_e, "v_edge": v_e, "edge_src": src}).outputs["out"]))
+    np.testing.assert_allclose(float(np.sum(g_out[g_q_name] * dq)), (ep - em) / (2.0 * eps), rtol=1e-6)
+    jvp = linearize(att_prog, ("q_edge",))
+    d_in = next(k for k, v in jvp.input_map.items() if v == "q_edge")
+    d_out = next(k for k, v in jvp.output_map.items() if v == "out")
+    jvp_out = execute(jvp.program, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src, d_in: dq}).outputs
+    np.testing.assert_allclose(float(np.sum(jvp_out[d_out])), (ep - em) / (2.0 * eps), rtol=1e-6)

@@ -197,7 +197,8 @@ def _build_mlip_cuda_bridge(
     caps = (
         "(GQC_MLIP_CUDA_CAP_DEVICE_EVAL | GQC_MLIP_CUDA_CAP_HOST_EVAL | "
         "GQC_MLIP_CUDA_CAP_VIRIAL | GQC_MLIP_CUDA_CAP_CUDA_GRAPH | "
-        "GQC_MLIP_CUDA_CAP_CELL_AUTO | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL"
+        "GQC_MLIP_CUDA_CAP_CELL_AUTO"
+        + (" | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" if not is_dense_nlist else "")
         + (" | GQC_MLIP_CUDA_CAP_ATOM_ENERGY" if atom_energy_slot >= 0 else "")
         + ")"
     )
@@ -2289,9 +2290,15 @@ int32_t gqc_mlip_cuda_eval_device_ex(
     h->last_error = "failed to allocate GPU node buffers";
     return -2;
   }}
-  if (d_atom_virial6 != nullptr && !h->ensure_atom_virial_cap(nall)) {{
-    h->last_error = "failed to allocate GPU per-atom virial buffer";
-    return -2;
+  if (d_atom_virial6 != nullptr) {{
+    if constexpr ({prefix}bridge::kIsDenseNlist != 0) {{
+      h->last_error = "per-atom virial requires relative edge displacements and is unsupported on dense-nlist models";
+      return -9;
+    }}
+    if (!h->ensure_atom_virial_cap(nall)) {{
+      h->last_error = "failed to allocate GPU per-atom virial buffer";
+      return -2;
+    }}
   }}
 
   if constexpr ({prefix}bridge::kSrcIdxSlot >= 0 || {prefix}bridge::kMappingSlot >= 0) {{
@@ -3192,11 +3199,12 @@ def compile_mlip_cuda_bundle(
         tmp_weights.write_bytes(core_bundle.weights_blob)
 
         adapter = CudaCompilerAdapter(nvcc=nvcc_path, target=primary_target)
+        libs = ("cublas", "cusolver", "dl") if core_bundle.manifest.get("uses_cusolver") else ("cublas", "dl")
         compile_res = adapter.compile_shared(
             tmp_cu,
             tmp_so,
             includes=(abi_include_dir,),
-            libraries=("cublas", "dl"),
+            libraries=libs,
             options=tuple(extra_opts),
             architecture_options=tuple(arch_opts) if arch_opts else None,
         )

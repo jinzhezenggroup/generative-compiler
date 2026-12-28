@@ -159,13 +159,24 @@ int {prefix}jit_copy_out(void* ptr, int slot_id, void* dst, std::size_t nbytes,
   return (cudaMemcpyAsync(dst, src, nbytes, kind, stream) == cudaSuccess) ? 0 : -2;
 }}
 
+int {prefix}jit_reset_err(void* ptr, void* stream_ptr) {{
+  auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
+  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+  if (ctx && ctx->d_linalg_err) {{
+    if (cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream) != cudaSuccess) return -1;
+  }}
+  return 0;
+}}
+
 int {prefix}jit_run(void* ptr, void* stream_ptr, int sync) {{
   auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  int rc = {prefix}cuda_eval(ctx, stream, true);
+  // sync == -1 runs in sticky-error mode for resident multi-step loops (caller resets once before loop).
+  const bool reset_err = (sync >= 0);
+  int rc = {prefix}cuda_eval(ctx, stream, true, reset_err);
   if (rc != 0) return rc;
   if (cudaGetLastError() != cudaSuccess) return -97;
-  if (sync) {{
+  if (sync > 0) {{
     if (cudaStreamSynchronize(stream) != cudaSuccess) return -99;
     int lerr = {prefix}cuda_last_error(ctx);
     if (lerr != 0) return lerr;

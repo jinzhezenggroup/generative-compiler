@@ -39,6 +39,7 @@ from generative_compiler.tensor import (
     runtime_indexed_max,
     runtime_indexed_scatter_add,
     runtime_indexed_select,
+    stop_gradient,
     transpose_program,
 )
 
@@ -194,15 +195,16 @@ def tabulate_radial_mlp_program(
     coeffs64 = fit_hermite_cubic_table(knot_vals, knot_slopes, step)
     coeffs = np.asarray(coeffs64, dtype=np.dtype(dtype))
 
-    # Measure midpoint error (worst point inside each uniform Hermite interval).
+    # Measure midpoint error using the actual emitted coefficient precision.
     mid_vals, mid_slopes = _eval_batch_1d(mids)
+    coeffs_eval = np.asarray(coeffs, dtype=np.float64)
     dt = 0.5
     spline_mid_v = (
-        coeffs64[:, :, 0]
-        + dt * (coeffs64[:, :, 1] + dt * (coeffs64[:, :, 2] + dt * coeffs64[:, :, 3]))
+        coeffs_eval[:, :, 0]
+        + dt * (coeffs_eval[:, :, 1] + dt * (coeffs_eval[:, :, 2] + dt * coeffs_eval[:, :, 3]))
     )
     spline_mid_d = (
-        coeffs64[:, :, 1] + dt * (2.0 * coeffs64[:, :, 2] + 3.0 * dt * coeffs64[:, :, 3])
+        coeffs_eval[:, :, 1] + dt * (2.0 * coeffs_eval[:, :, 2] + 3.0 * dt * coeffs_eval[:, :, 3])
     ) / step
     max_val_err = float(np.max(np.abs(spline_mid_v - mid_vals)))
     max_der_err = float(np.max(np.abs(spline_mid_d - mid_slopes)))
@@ -262,15 +264,14 @@ def build_mlip_energy_force_virial_program(
     Given an edge-vector energy program ``E(dr)`` where ``dr[e] = R[dst[e]] - R[src[e]]``
     has shape ``(E, 3)``:
     - Computes ``g_e = dE / d(dr_e)`` via one :func:`transpose_program`;
-    - Atomic forces: ``F[dst[e]] -= g_e`` and ``F[src[e]] += g_e``
-      (for ``half_neighbor_list=True`` each undirected pair appears once, so
-      Newton's 3rd law is exact at half the edge count; for
-      ``half_neighbor_list=False`` each directed edge appears twice so both
-      contributions are scaled by ``1/2``);
-    - Stress/Virial tensor: ``W_{ab} = -sum_e dr_{e,a} * g_{e,b}``
-      (scaled by ``1`` for half-list, ``1/2`` for full-list) directly from the
-      same ``g_e`` tensor — avoiding a second differentiation w.r.t. the cell
-      matrix ``h``.
+    - Atomic forces: ``F[dst[e]] -= g_e`` and ``F[src[e]] += g_e``;
+    - Stress/Virial tensor: ``W_{ab} = -sum_e dr_{e,a} * g_{e,b}`` directly
+      from the same ``g_e`` tensor — avoiding a second differentiation w.r.t.
+      the cell matrix ``h``.
+
+    By the chain rule, both half and full neighbor lists share prefactor ``1``
+    whenever ``E(dr)`` already represents the total potential energy (including
+    any ``1/2`` pair-counting factor or per-atom energy sum ``E = sum_i E_i``).
     """
     from generative_compiler.tensor import ad_program as _adp
 
@@ -315,8 +316,11 @@ def build_mlip_energy_force_virial_program(
     g_dr = g_prog.outputs[g_out_name]  # dE / d(dr_e), shape (E, 3)
 
     # Share the primal energy node with the exact same input graph.
+    # By the chain rule, dE/dR and -dE/d(strain) always have prefactor 1 for any
+    # E(dr) that represents the total energy (half or full neighbor list).
+    _ = half_neighbor_list
     e_node = diff_prog.outputs[energy_output]
-    scale = Fraction(1, 1) if half_neighbor_list else Fraction(1, 2)
+    scale = Fraction(1, 1)
 
     src_in = input_tensor(src_index_name, TensorSpec((e_idx,), dtype="int64", role="input"))
     dst_in = input_tensor(dst_index_name, TensorSpec((e_idx,), dtype="int64", role="input"))
@@ -554,10 +558,12 @@ def build_flash_neighbor_attention_program(
     scores = einsum("ehd,ehd->eh", q_edge, k_edge, coefficient=inv_sqrt_d)
 
     # Numerically stable segment-wise max subtraction (online-softmax invariant).
+    # Softmax is shift-invariant (d softmax(x - c) / dc == 0), so detaching
+    # max_on_edge is mathematically exact and keeps both JVP and VJP clean.
     neg_big = constant(-1000000, TensorSpec(dtype=dtype, role="constant"))
     init_max = broadcast(neg_big, (n_idx, h_idx), ())
     max_per_atom = runtime_indexed_max(init_max, scores, ((0, edge_src),))
-    max_on_edge = runtime_indexed_select(max_per_atom, ((0, edge_src),), e_idx)
+    max_on_edge = stop_gradient(runtime_indexed_select(max_per_atom, ((0, edge_src),), e_idx))
 
     shifted = add(scores, max_on_edge, coefficients=(1, -1))
     weights = exp(shifted)  # (E, H)
@@ -602,18 +608,26 @@ def apply_conservative_amp_policy(
     """
     new_outs: dict[str, Node] = {}
     for name, node in program.outputs.items():
-        if name in energy_outputs and node.spec.dtype == "float32":
+        if name in energy_outputs and node.spec.dtype != "float64":
             new_outs[name] = cast(node, "float64")
         elif name in force_outputs and node.spec.dtype not in ("float32", "float64"):
             new_outs[name] = cast(node, "float32")
         else:
             new_outs[name] = node
+    energy_dt = next(
+        (new_outs[nm].spec.dtype for nm in energy_outputs if nm in new_outs),
+        "float64",
+    )
+    force_dt = next(
+        (new_outs[nm].spec.dtype for nm in force_outputs if nm in new_outs),
+        "float32",
+    )
     return ConservativeAmpPlan(
         program=Program(new_outs, program.definitions),
         gemm_precision=compute_precision,
         weight_storage_dtype=weight_storage_dtype,
-        energy_dtype="float64",
-        force_dtype="float32",
+        energy_dtype=energy_dt,
+        force_dtype=force_dt,
     )
 
 

@@ -5,7 +5,7 @@ native resident loops, and higher-order automatic differentiation:
 
 1. **Niklasson SP2 / TC2 linear-scaling density matrix purification**
    (:func:`build_sp2_purification_while_loop`, :func:`compile_sp2_purify`) and
-   **SCF Loop-Invariant Code Motion (LICM)** (:func:`build_scf_licm_step_program`) —
+   **SCF Loop-Invariant Code Motion (LICM)** (:func:`build_scf_licm_programs`) —
    replaces O(N^3) diagonalization with pure GEMM iterations (100% Tensor Core)
    executing inside a zero-host-sync C++17 or CUDA 12.4 conditional ``WHILE``
    graph, and hoists geometry-fixed overlap factorizations ``L = cholesky(S)``
@@ -101,21 +101,24 @@ def build_sp2_purification_while_loop(
     i_ax = Index("i", IndexSpace(f"_array_extent_{n_ao}", "matrix", n_ao))
     j_ax = Index("j", IndexSpace(f"_array_extent_{n_ao}", "matrix", n_ao))
     mat_spec = TensorSpec((i_ax, j_ax), dtype=dtype, role="input")
+    err_spec = TensorSpec((), dtype=dtype, role="input")
+
+    # Condition checks the scalar idempotency residual carried from the prior body
+    # iteration (zero GEMMs in cond; exactly ONE N x N GEMM per iteration in body).
+    idem_in = input_tensor("idem_err2", err_spec)
+    tol_sq_f = Fraction(str(tol)) ** 2
+    if tol_sq_f <= 0:
+        raise ValueError(f"tol must be positive, got {tol!r}")
+    tol_sq_c = constant(tol_sq_f, TensorSpec((), dtype=dtype, role="constant"))
+    cond_node = compare("greater", idem_in, tol_sq_c)
 
     x_in = input_tensor("X", mat_spec)
     x2 = einsum("ik,kj->ij", x_in, x_in)
     diff = add(x_in, x2, coefficients=(1, -1))
-    idem_err2 = reduce_sum(multiply(diff, diff), (0, 1))
-    tol_sq_c = constant(
-        Fraction(str(tol * tol)).limit_denominator(10**24),
-        TensorSpec((), dtype=dtype, role="constant"),
-    )
-    cond_node = compare("greater", idem_err2, tol_sq_c)
+    idem_err2_next = reduce_sum(multiply(diff, diff), (0, 1))
 
-    # Trace Tr(X) = sum_{i,j} I_{ij} * X_{ij}
-    eye_vals = tuple(1 if r == c else 0 for r in range(n_ao) for c in range(n_ao))
-    eye_c = constant(eye_vals, TensorSpec((i_ax, j_ax), dtype=dtype, role="constant"))
-    tr_x = reduce_sum(multiply(x_in, eye_c), (0, 1))
+    # O(N) diagonal trace without materializing an N x N identity constant.
+    tr_x = einsum("ii->", x_in)
     n_occ_c = constant(n_occ, TensorSpec((), dtype=dtype, role="constant"))
     use_sq = broadcast(compare("greater_equal", tr_x, n_occ_c), (i_ax, j_ax), ())
     two_x_minus_x2 = add(x_in, x2, coefficients=(2, -1))
@@ -123,12 +126,26 @@ def build_sp2_purification_while_loop(
 
     return WhileLoopProgram(
         cond=optimize(Program({"cond": cond_node})),
-        body=optimize(Program({"X_next": x_next})),
-        carry_inputs=("X",),
-        carry_outputs=("X_next",),
+        body=optimize(Program({"X_next": x_next, "idem_err2_next": idem_err2_next})),
+        carry_inputs=("X", "idem_err2"),
+        carry_outputs=("X_next", "idem_err2_next"),
         param_inputs=(),
         max_steps=max_steps,
     )
+
+
+class _CompiledSp2While(CompiledResidentWhile):
+    """Thin wrapper defaulting scalar ``idem_err2`` carry when callers pass only ``{"X": X0}``."""
+
+    def __call__(
+        self,
+        init_carry: Mapping[str, np.ndarray],
+        params: Mapping[str, np.ndarray] | None = None,
+    ) -> typing.Any:
+        if "idem_err2" not in init_carry:
+            x0 = np.asarray(init_carry["X"])
+            init_carry = {**init_carry, "idem_err2": np.array(1.0, dtype=x0.dtype)}
+        return super().__call__(init_carry, params)
 
 
 def gershgorin_initial_sp2_guess(fock: np.ndarray) -> np.ndarray:
@@ -159,13 +176,15 @@ def compile_sp2_purify(
     loop = build_sp2_purification_while_loop(
         n_ao=n_ao, n_occ=n_occ, tol=tol, max_steps=max_steps, dtype=dtype
     )
-    return compile_resident_while(
+    compiled = compile_resident_while(
         loop,
         backend=backend,
         target=target,
         cache_dir=cache_dir,
         use_conditional_graph=use_conditional_graph,
     )
+    compiled.__class__ = _CompiledSp2While
+    return compiled
 
 
 def build_scf_licm_programs(
@@ -313,8 +332,10 @@ def build_fused_xc_grid_program(
         f = val if isinstance(val, Fraction) else Fraction(val).limit_denominator(10**12)
         return broadcast(constant(f, TensorSpec((), dtype=dtype, role="constant")), (g_ax,), ())
 
-    # Smooth floor rho_s = rho + 1e-18 to keep derivatives finite at vacuum grid points
-    rho_s = add(rho, _c(Fraction(1, 10**18)))
+    # Smooth dtype-safe density floor to keep derivatives finite and prevent
+    # rho^(8/3) subnormal underflow to zero in float32 at vacuum grid points.
+    rho_floor = Fraction(1, 10**12) if dtype == "float32" else Fraction(1, 10**18)
+    rho_s = add(rho, _c(rho_floor))
 
     # Slater LDA exchange energy density: e_x = -C_x * rho^(4/3), C_x = (3/4)*(3/pi)^(1/3)
     c_x = 0.75 * ((3.0 / math.pi) ** (1.0 / 3.0))
@@ -329,7 +350,8 @@ def build_fused_xc_grid_program(
         # Reduced gradient squared: s^2 = sigma / (4 * (3*pi^2)^(2/3) * rho^(8/3))
         c_s2 = 4.0 * ((3.0 * math.pi * math.pi) ** (2.0 / 3.0))
         rho_83 = multiply(rho_43, rho_43)
-        s2 = divide(sigma, multiply(_c(c_s2), rho_83))
+        s2_floor = Fraction(1, 10**30) if dtype == "float32" else Fraction(1, 10**60)
+        s2 = divide(sigma, add(multiply(_c(c_s2), rho_83), _c(s2_floor)))
         kappa = 0.804
         mu_pbe = 0.2195149727645171
         # F_x = 1 + kappa - kappa / (1 + (mu/kappa) * s^2)
@@ -457,8 +479,13 @@ def solve_implicit_scf_response(
         return _adp._rebuild(prog, repl)
 
     all_diff = (state_name, *param_names)
-    e_live_names = {nd.attrs["name"] for nd in energy_program.live_nodes if nd.op == "input"}
-    r_live_names = {nd.attrs["name"] for nd in residual_program.live_nodes if nd.op == "input"}
+    if max_gmres_iter < 1:
+        raise ValueError(f"max_gmres_iter must be >= 1, got {max_gmres_iter}")
+
+    e_input_nodes = {nd.attrs["name"]: nd for nd in energy_program.live_nodes if nd.op == "input"}
+    r_input_nodes = {nd.attrs["name"]: nd for nd in residual_program.live_nodes if nd.op == "input"}
+    e_live_names = set(e_input_nodes)
+    r_live_names = set(r_input_nodes)
     e_diff = tuple(nm for nm in all_diff if nm in e_live_names)
     r_diff = tuple(nm for nm in all_diff if nm in r_live_names)
     if state_name not in r_diff:
@@ -467,23 +494,39 @@ def solve_implicit_scf_response(
     e_vjp = transpose_program(_mark_diff(energy_program, set(e_diff)), (energy_output,), inputs=e_diff)
     r_vjp = transpose_program(_mark_diff(residual_program, set(r_diff)), (residual_output,), inputs=r_diff)
 
-    base_feeds = {
-        state_name: np.asarray(converged_state, dtype=np.float64),
-        **{k: np.asarray(params[k], dtype=np.float64) for k in param_names},
+    all_input_nodes = {**e_input_nodes, **r_input_nodes}
+    raw_feeds: dict[str, np.ndarray] = {state_name: np.asarray(converged_state)}
+    for k, val in params.items():
+        if k in all_input_nodes or k in param_names:
+            raw_feeds[k] = np.asarray(val)
+
+    e_feeds = {
+        k: np.asarray(raw_feeds[k], dtype=np.dtype(e_input_nodes[k].spec.dtype))
+        for k in e_live_names
+        if k in raw_feeds
     }
     e_cot = next(iter(e_vjp.input_map))
-    e_feeds = {k: v for k, v in base_feeds.items() if k in e_live_names}
-    e_grads = execute(e_vjp.program, {**e_feeds, e_cot: np.array(1.0)}).outputs
+    e_cot_node = next(nd for nd in e_vjp.program.live_nodes if nd.op == "input" and nd.attrs["name"] == e_cot)
+    e_grads = execute(
+        e_vjp.program,
+        {**e_feeds, e_cot: np.array(1.0, dtype=np.dtype(e_cot_node.spec.dtype))},
+    ).outputs
     e_by_orig = {orig: np.asarray(e_grads[g_nm], dtype=np.float64) for g_nm, orig in e_vjp.output_map.items()}
-    g_p = e_by_orig.get(state_name, np.zeros_like(base_feeds[state_name]))
+    g_p = e_by_orig.get(state_name, np.zeros_like(np.asarray(converged_state, dtype=np.float64)))
 
     r_cot = next(iter(r_vjp.input_map))
+    r_cot_node = next(nd for nd in r_vjp.program.live_nodes if nd.op == "input" and nd.attrs["name"] == r_cot)
+    r_cot_dtype = np.dtype(r_cot_node.spec.dtype)
     r_state_out = next(g_nm for g_nm, orig in r_vjp.output_map.items() if orig == state_name)
-    r_feeds = {k: v for k, v in base_feeds.items() if k in r_live_names}
+    r_feeds = {
+        k: np.asarray(raw_feeds[k], dtype=np.dtype(r_input_nodes[k].spec.dtype))
+        for k in r_live_names
+        if k in raw_feeds
+    }
     state_shape = g_p.shape
 
     def matvec_jt(v_flat: np.ndarray) -> np.ndarray:
-        v_mat = v_flat.reshape(state_shape)
+        v_mat = v_flat.reshape(state_shape).astype(r_cot_dtype, copy=False)
         out = execute(r_vjp.program, {**r_feeds, r_cot: v_mat}).outputs[r_state_out]
         return np.asarray(out, dtype=np.float64).ravel()
 
@@ -522,11 +565,11 @@ def solve_implicit_scf_response(
         z_flat = V[:iters].T @ y_sol
 
     z_mat = z_flat.reshape(state_shape)
-    r_grads = execute(r_vjp.program, {**r_feeds, r_cot: z_mat}).outputs
+    r_grads = execute(r_vjp.program, {**r_feeds, r_cot: z_mat.astype(r_cot_dtype, copy=False)}).outputs
     r_by_orig = {orig: np.asarray(r_grads[g_nm], dtype=np.float64) for g_nm, orig in r_vjp.output_map.items()}
     total_grad = {
-        pn: e_by_orig.get(pn, np.zeros_like(base_feeds[pn]))
-        - r_by_orig.get(pn, np.zeros_like(base_feeds[pn]))
+        pn: e_by_orig.get(pn, np.zeros_like(np.asarray(params[pn], dtype=np.float64)))
+        - r_by_orig.get(pn, np.zeros_like(np.asarray(params[pn], dtype=np.float64)))
         for pn in param_names
     }
     return ImplicitScfResponseResult(

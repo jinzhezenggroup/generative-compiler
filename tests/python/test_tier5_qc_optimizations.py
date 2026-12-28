@@ -150,3 +150,22 @@ def test_tier5_schwarz_df_fused_xc_and_implicit_scf_response(tmp_path: Path) -> 
         tm = th_val.copy()
         tm[idx] -= eps
         np.testing.assert_allclose(imp.total_grad["theta"][idx], (_tot_e(tp, a_val) - _tot_e(tm, a_val)) / (2.0 * eps), rtol=1e-7)
+    # Also verify parameter A gradient and float32 + fixed non-differentiated parameter support
+    for r_i in range(2):
+        for c_i in range(2):
+            ap, am = a_val.copy(), a_val.copy()
+            ap[r_i, c_i] += eps
+            am[r_i, c_i] -= eps
+            np.testing.assert_allclose(imp.total_grad["A"][r_i, c_i], (_tot_e(th_val, ap) - _tot_e(th_val, am)) / (2.0 * eps), rtol=1e-6)
+
+    # 4. Float32 vacuum rho=0 GGA-PBE XC must remain finite (no rho^(8/3) subnormal division by zero)
+    xc32 = build_fused_xc_grid_program(n_grid=8, functional="gga_pbe", dtype="float32")
+    out32 = execute(
+        xc32,
+        {
+            "rho": np.array([0.0, 1e-10, 0.1, 0.5, 1.0, 2.0, 0.0, 0.25], dtype=np.float32),
+            "sigma": np.array([0.0, 1e-12, 0.05, 0.2, 0.5, 1.0, 1e-6, 0.1], dtype=np.float32),
+            "weights": np.ones(8, dtype=np.float32),
+        },
+    ).outputs
+    assert np.isfinite(out32["e_xc_density"]).all() and np.isfinite(out32["E_xc"])

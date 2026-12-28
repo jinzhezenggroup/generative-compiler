@@ -208,6 +208,7 @@ void {prefix}jit_destroy(void*);
 int {prefix}jit_load_weights(void*, const void*, std::size_t);
 int {prefix}jit_prepare(void*, const std::int64_t*, int);
 void* {prefix}jit_slot_ptr(void*, int);
+int {prefix}jit_reset_err(void*, void*);
 int {prefix}jit_run(void*, void*, int);
 int {prefix}jit_sync(void*, void*);
 
@@ -303,6 +304,8 @@ int gc_resident_scan_cuda(
   cudaGraphExec_t body_exec = nullptr;
   bool graph_ready = false;
 
+  // Reset sticky linalg error flag once before iterating over t = 0..T-1.
+  if ({prefix}jit_reset_err(ctx, stream) != 0) {{ cleanup(); return -17; }}
   for (std::int64_t t = 0; t < T; ++t) {{
     for (int c = 0; c < n_carry; ++c) {{
       if (carry_in_slots[c] < 0 || carry_bytes[c] == 0) continue;
@@ -321,7 +324,7 @@ int gc_resident_scan_cuda(
     if (use_cuda_graph && !graph_ready && t == 1 && T >= 2) {{
       // Capture body execution into a reusable CUDA Graph for steps t=1..T-1.
       if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {{
-        int rc_cap = {prefix}jit_run(ctx, stream, 0);
+        int rc_cap = {prefix}jit_run(ctx, stream, -1);
         cudaError_t end_st = cudaStreamEndCapture(stream, &body_graph);
         if (rc_cap == 0 && end_st == cudaSuccess && body_graph != nullptr) {{
           if (cudaGraphInstantiate(&body_exec, body_graph, nullptr, nullptr, 0) == cudaSuccess) {{
@@ -343,7 +346,7 @@ int gc_resident_scan_cuda(
         cudaGraphExecDestroy(body_exec); cudaGraphDestroy(body_graph); cleanup(); return -16;
       }}
     }} else {{
-      int rc = {prefix}jit_run(ctx, stream, 0);
+      int rc = {prefix}jit_run(ctx, stream, -1);
       if (rc != 0) {{
         if (body_exec) cudaGraphExecDestroy(body_exec);
         if (body_graph) cudaGraphDestroy(body_graph);
@@ -526,7 +529,9 @@ __global__ void gc_while_cond_update_kernel(
   }}
   const int cur_steps = d_state[0];
   const bool keep_going = (*cond_flag != 0) && (cur_steps < max_steps);
-  if (*cond_flag == 0) {{
+  // Match CPU/reference semantics: only mark converged when cond became false
+  // before exhausting max_steps (not when stopping at cur_steps == max_steps).
+  if (*cond_flag == 0 && (!increment_step || cur_steps < max_steps)) {{
     d_state[1] = 1;
   }}
   cudaGraphSetConditional(handle, keep_going ? 1u : 0u);
@@ -541,6 +546,7 @@ void {cond_prefix}jit_destroy(void*);
 int {cond_prefix}jit_load_weights(void*, const void*, std::size_t);
 int {cond_prefix}jit_prepare(void*, const std::int64_t*, int);
 void* {cond_prefix}jit_slot_ptr(void*, int);
+int {cond_prefix}jit_reset_err(void*, void*);
 int {cond_prefix}jit_run(void*, void*, int);
 int {cond_prefix}jit_sync(void*, void*);
 
@@ -549,6 +555,7 @@ void {body_prefix}jit_destroy(void*);
 int {body_prefix}jit_load_weights(void*, const void*, std::size_t);
 int {body_prefix}jit_prepare(void*, const std::int64_t*, int);
 void* {body_prefix}jit_slot_ptr(void*, int);
+int {body_prefix}jit_reset_err(void*, void*);
 int {body_prefix}jit_run(void*, void*, int);
 int {body_prefix}jit_sync(void*, void*);
 
@@ -655,6 +662,12 @@ int gc_resident_while_cuda(
     return 0;
   }};
 
+  // Reset sticky linalg error flags once before entering the while loop.
+  if ({cond_prefix}jit_reset_err(cond_ctx, stream) != 0 ||
+      {body_prefix}jit_reset_err(body_ctx, stream) != 0) {{
+    cudaFree(d_state); if (d_carry) cudaFree(d_carry); cudaStreamDestroy(stream); return -17;
+  }}
+
   bool ran_cond_graph = false;
 #if CUDART_VERSION >= 12040
   if (use_conditional_graph && max_steps > 0) {{
@@ -669,7 +682,7 @@ int gc_resident_while_cuda(
         // 1. Capture initial condition check.
         bool ok = true;
         if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {{
-          if (emit_copy_carry_to_cond() != 0 || {cond_prefix}jit_run(cond_ctx, stream, 0) != 0) ok = false;
+          if (emit_copy_carry_to_cond() != 0 || {cond_prefix}jit_run(cond_ctx, stream, -1) != 0) ok = false;
           gc_while_cond_update_kernel<<<1, 1, 0, stream>>>(d_cond_out, d_state, max_steps, 0, handle);
           if (cudaStreamEndCapture(stream, &init_sub) != cudaSuccess || !init_sub) ok = false;
         }} else {{
@@ -678,10 +691,10 @@ int gc_resident_while_cuda(
         // 2. Capture one iteration (body -> carry update -> next cond -> handle update).
         if (ok && cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {{
           if (emit_copy_carry_to_body() != 0 ||
-              {body_prefix}jit_run(body_ctx, stream, 0) != 0 ||
+              {body_prefix}jit_run(body_ctx, stream, -1) != 0 ||
               emit_copy_body_to_carry() != 0 ||
               emit_copy_carry_to_cond() != 0 ||
-              {cond_prefix}jit_run(cond_ctx, stream, 0) != 0) {{
+              {cond_prefix}jit_run(cond_ctx, stream, -1) != 0) {{
             ok = false;
           }}
           gc_while_cond_update_kernel<<<1, 1, 0, stream>>>(d_cond_out, d_state, max_steps, 1, handle);
@@ -731,7 +744,7 @@ int gc_resident_while_cuda(
     uint8_t h_cond = 0;
     while (h_state[0] < max_steps) {{
       int rc = emit_copy_carry_to_cond();
-      if (rc == 0) rc = {cond_prefix}jit_run(cond_ctx, stream, 0);
+      if (rc == 0) rc = {cond_prefix}jit_run(cond_ctx, stream, -1);
       if (rc != 0) {{ cudaFree(d_state); if (d_carry) cudaFree(d_carry); cudaStreamDestroy(stream); return rc; }}
       cudaMemcpyAsync(&h_cond, d_cond_out, 1, cudaMemcpyDeviceToHost, stream);
       if (cudaStreamSynchronize(stream) != cudaSuccess) {{
@@ -742,7 +755,7 @@ int gc_resident_while_cuda(
         break;
       }}
       rc = emit_copy_carry_to_body();
-      if (rc == 0) rc = {body_prefix}jit_run(body_ctx, stream, 0);
+      if (rc == 0) rc = {body_prefix}jit_run(body_ctx, stream, -1);
       if (rc == 0) rc = emit_copy_body_to_carry();
       if (rc != 0) {{ cudaFree(d_state); if (d_carry) cudaFree(d_carry); cudaStreamDestroy(stream); return rc; }}
       h_state[0] += 1;
@@ -939,6 +952,10 @@ class CompiledResidentScan:
             if xn in self._in_specs:
                 sh, dt = self._in_specs[xn]
                 arr = np.asarray(xs_in[xn], dtype=_dtype_to_numpy(dt))
+                if arr.shape != (T, *sh):
+                    raise ValueError(
+                        f"Scan input {xn!r} shape mismatch: got {arr.shape}, expected {(T, *sh)}"
+                    )
             else:
                 arr = np.asarray(xs_in[xn])
             if not arr.flags.c_contiguous:
@@ -964,8 +981,12 @@ class CompiledResidentScan:
             if pn not in (params or {}):
                 continue
             if pn in self._in_specs:
-                _, dt = self._in_specs[pn]
+                sh, dt = self._in_specs[pn]
                 arr = np.asarray((params or {})[pn], dtype=_dtype_to_numpy(dt))
+                if arr.shape != sh:
+                    raise ValueError(
+                        f"Scan parameter {pn!r} shape mismatch: got {arr.shape}, expected {sh}"
+                    )
             else:
                 arr = np.asarray((params or {})[pn])
             if not arr.flags.c_contiguous:
@@ -1204,8 +1225,12 @@ class CompiledResidentWhile:
             if pn not in (params or {}):
                 continue
             if pn in self._param_specs:
-                _, dt = self._param_specs[pn]
+                sh, dt = self._param_specs[pn]
                 arr = np.asarray((params or {})[pn], dtype=_dtype_to_numpy(dt))
+                if arr.shape != sh:
+                    raise ValueError(
+                        f"While parameter {pn!r} shape mismatch: got {arr.shape}, expected {sh}"
+                    )
             else:
                 arr = np.asarray((params or {})[pn])
             if not arr.flags.c_contiguous:

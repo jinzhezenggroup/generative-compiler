@@ -112,3 +112,47 @@ def test_tier4_shake_rattle_and_pimd_normal_modes(tmp_path: Path) -> None:
 
     q_a, p_a = pimd_normal_mode_step(q_b, p_b, masses=masses, dt=0.25, beta=1.0, backend="cpu", cache_dir=str(tmp_path))
     np.testing.assert_allclose(_ring_h(q_a, p_a), _ring_h(q_b, p_b), rtol=1e-12)
+
+
+def test_tier4_pme_order2_nyquist_and_triclinic_virial(tmp_path: Path) -> None:
+    """Regression tests for B-spline order=2 derivatives, odd-order Nyquist mode, and triclinic virial."""
+    rng = np.random.default_rng(123)
+    pos = rng.uniform(0.5, 5.5, size=(6, 3))
+    q = np.array([1.0, -1.0, 0.6, -0.6, 0.4, -0.4], dtype=np.float64)
+    box = np.array([[6.5, 0.4, 0.0], [0.2, 6.2, 0.3], [0.0, 0.1, 6.8]], dtype=np.float64)
+
+    for order in (2, 3, 4):
+        pme = compile_pme_reciprocal(mesh=(16, 16, 16), alpha=0.4, order=order, backend="cpu", cache_dir=str(tmp_path))
+        try:
+            res = pme.evaluate(pos, q, box)
+            assert np.isfinite(res.energy) and np.isfinite(res.forces).all() and np.isfinite(res.virial).all()
+            eps = 1e-6
+            # Force vs FD parity (catches order=2 zero derivative and order=3 Nyquist blowup)
+            for i in range(2):
+                for c in range(3):
+                    pp, pm = pos.copy(), pos.copy()
+                    pp[i, c] += eps
+                    pm[i, c] -= eps
+                    fd = -(pme.evaluate(pp, q, box).energy - pme.evaluate(pm, q, box).energy) / (2.0 * eps)
+                    np.testing.assert_allclose(res.forces[i, c], fd, rtol=1e-5, atol=1e-6)
+            if order == 4:
+                # Full 3x3 triclinic virial vs box-strain FD
+                for a in range(3):
+                    for b in range(a, 3):
+                        strain = np.zeros((3, 3))
+                        strain[a, b] += eps
+                        strain[b, a] += eps if a != b else 0.0
+                        if a != b:
+                            strain *= 0.5
+                        ep = pme.evaluate(pos @ (np.eye(3) + strain).T, q, box @ (np.eye(3) + strain).T).energy
+                        em = pme.evaluate(pos @ (np.eye(3) - strain).T, q, box @ (np.eye(3) - strain).T).energy
+                        np.testing.assert_allclose(res.virial[a, b], -(ep - em) / (2.0 * eps), rtol=1e-5, atol=1e-6)
+        finally:
+            pme.close()
+
+    # Empty bond list guard in RATTLE
+    v0 = rng.normal(size=(3, 3))
+    np.testing.assert_allclose(
+        rattle_velocity_projection(pos[:3], v0, np.ones(3), np.array([], dtype=np.int64), np.array([], dtype=np.int64)),
+        v0,
+    )

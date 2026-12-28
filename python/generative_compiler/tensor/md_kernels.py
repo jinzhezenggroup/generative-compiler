@@ -131,7 +131,9 @@ def build_verlet_skin_while_loop(
     cond_node = compare("less", n_exceeded, half_c)
 
     # Body: exact velocity-Verlet step
-    dt_f = Fraction(dt) if isinstance(dt, Fraction) else Fraction(str(dt)).limit_denominator(10**9)
+    dt_f = dt if isinstance(dt, Fraction) else Fraction(str(dt))
+    if dt_f <= 0:
+        raise ValueError(f"dt must be positive, got {dt!r}")
     half_dt = dt_f / 2
     inv_m_b = broadcast(inv_m, pos_indices, mass_bcast_axes)
     a0 = multiply(f_in, inv_m_b)
@@ -141,12 +143,22 @@ def build_verlet_skin_while_loop(
     a1 = multiply(f_next, inv_m_b)
     v_next = add(v_half, a1, coefficients=(1, half_dt))
 
+    body_prog = optimize(Program({"r_next": r_next, "v_next": v_next, "f_next": f_next}))
+    base_params = ("r_ref", "inv_mass", "half_skin_sq")
+    carry_set = {"r", "v", "f"}
+    extra_params = tuple(
+        nd.attrs["name"]
+        for nd in body_prog.live_nodes
+        if nd.op == "input"
+        and nd.attrs["name"] not in carry_set
+        and nd.attrs["name"] not in base_params
+    )
     return WhileLoopProgram(
         cond=optimize(Program({"cond": cond_node})),
-        body=optimize(Program({"r_next": r_next, "v_next": v_next, "f_next": f_next})),
+        body=body_prog,
         carry_inputs=("r", "v", "f"),
         carry_outputs=("r_next", "v_next", "f_next"),
-        param_inputs=("r_ref", "inv_mass", "half_skin_sq"),
+        param_inputs=base_params + extra_params,
         max_steps=max_steps,
     )
 
@@ -188,42 +200,21 @@ def compile_resident_verlet_md(
 
 
 def _cardinal_bspline_and_deriv(u: np.ndarray, order: int) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate cardinal B-spline weights M_p(u) and derivatives dM_p/du for u in [0, 1)."""
+    """Evaluate Essmann cardinal B-spline weights M_p(u + j) and derivatives dM_p/du for u in [0, 1)."""
     if order < 2:
         raise ValueError("B-spline order must be >= 2")
     n = u.shape[0]
-    m = np.zeros((n, order), dtype=np.float64)
-    # Order 2 (linear hat)
-    m[:, 0] = 1.0 - u
-    m[:, 1] = u
-    dm = np.zeros((n, order), dtype=np.float64)
-    for k in range(3, order + 1):
-        if k == order:
-            # Derivative recurrence: M'_p(u + j) = M_{p-1}(u + j) - M_{p-1}(u + j - 1)
-            dm[:, 0] = -m[:, 0]
-            for j in range(1, order - 1):
-                dm[:, j] = m[:, j - 1] - m[:, j]
-            dm[:, order - 1] = m[:, order - 2]
-        prev = m.copy()
-        inv_k1 = 1.0 / float(k - 1)
-        m[:, k - 1] = (u * prev[:, k - 2]) * inv_k1
-        for j in range(k - 2, 0, -1):
-            m[:, j] = ((u + j) * prev[:, j] + (k - u - j) * prev[:, j - 1]) * inv_k1
-        m[:, 0] = ((1.0 - u) * prev[:, 0]) * inv_k1
-    # Note: above uses u_j = u + j with u = frac in [0, 1). In standard Essmann
-    # convention, grid offset j in {0, ..., p-1} uses weight M_p(u + j) where
-    # M_p is supported on [0, p]; our loop sets m[:, j] = M_p(j + 1 - u) for
-    # grid index floor(s) - j (or reversed for floor(s) + j). Let's use the
-    # explicit Essmann formula directly so sign of dm is 100% exact!
     m_ess = np.zeros((n, order), dtype=np.float64)
     dm_ess = np.zeros((n, order), dtype=np.float64)
-    # Essmann M_2(x) for x in [0, 2]: M_2(u) = u, M_2(u+1) = 1 - u (Wait: M_2(x) = 1 - |x-1|).
-    # For grid points g_j = floor(s) - j + 1 (or floor(s) + j with x = u + (p-1-j)):
-    # Better: evaluate M_p(x) at x_j = u + j for j = 0..p-1 where x_j in [j, j+1) ⊂ [0, p]!
-    # Then grid index is k_j = (floor(s) - j) mod K, so s - k_j = u + j = x_j,
-    # and d(M_p(s - k_j))/ds = +M'_p(x_j)!
+    # Evaluate M_p(x) at x_j = u + j for j = 0..p-1 where x_j in [j, j+1) ⊂ [0, p].
+    # With grid index k_j = (floor(s) - j) mod K, s - k_j = u + j = x_j, so
+    # d(M_p(s - k_j))/ds = +M'_p(x_j).
     m_ess[:, 0] = u
     m_ess[:, 1] = 1.0 - u
+    if order == 2:
+        dm_ess[:, 0] = 1.0
+        dm_ess[:, 1] = -1.0
+        return m_ess, dm_ess
     for k in range(3, order + 1):
         if k == order:
             dm_ess[:, 0] = m_ess[:, 0]
@@ -242,10 +233,6 @@ def _cardinal_bspline_and_deriv(u: np.ndarray, order: int) -> tuple[np.ndarray, 
 
 def _bspline_modulus_sq(k_dim: int, order: int) -> np.ndarray:
     """Compute |b(m)|^2 for Essmann cardinal B-spline of given ``order`` on length ``k_dim``."""
-    # M_p(j) for j = 0..p-1 evaluated at u = 0
-    m0, _ = _cardinal_bspline_and_deriv(np.array([0.0]), order)
-    # Wait: M_p(0) = 0, so evaluate at integer knots 1..p-1 by setting u -> 0+ in m_ess[0, j] = M_p(j)
-    # Let's compute M_p(k) for k = 1..p-1 directly via Cox-de Boor!
     knots = np.zeros(order + 1, dtype=np.float64)
     knots[1] = 1.0  # M_2(1) = 1
     for deg in range(3, order + 1):
@@ -256,11 +243,14 @@ def _bspline_modulus_sq(k_dim: int, order: int) -> np.ndarray:
     m_idx = np.arange(k_dim, dtype=np.float64)
     k_vals = np.arange(order - 1, dtype=np.float64)  # 0..p-2 -> M_p(k+1)
     # b(m) = exp(2*pi*i*(p-1)*m / K) / sum_{k=0}^{p-2} M_p(k+1) * exp(2*pi*i*m*k / K)
+    # Odd orders on even mesh sizes have an exact zero at the Nyquist mode m = K/2;
+    # zero out singular modes per Essmann PME convention.
     denom = np.sum(
         knots[1:order][None, :] * np.exp(2j * np.pi * m_idx[:, None] * k_vals[None, :] / k_dim),
         axis=1,
     )
-    return 1.0 / np.maximum(np.abs(denom) ** 2, 1e-30)
+    abs2 = np.abs(denom) ** 2
+    return np.where(abs2 > 1e-24, 1.0 / np.where(abs2 > 1e-24, abs2, 1.0), 0.0)
 
 
 @dataclass(frozen=True)
@@ -506,9 +496,12 @@ def build_shake_while_loop(
     diff = add(dist2, d0_sq, coefficients=(1, -1))
     err_sq = multiply(diff, diff)
 
+    tol_sq_f = Fraction(str(tol)) ** 2
+    if tol_sq_f <= 0:
+        raise ValueError(f"tol must be positive, got {tol!r}")
     tol_sq_c = broadcast(
         constant(
-            Fraction(str(tol * tol)).limit_denominator(10**24),
+            tol_sq_f,
             TensorSpec((), dtype=dtype, role="constant"),
         ),
         (b_idx,),
@@ -609,6 +602,8 @@ def rattle_velocity_projection(
     im = np.asarray(inv_mass, dtype=np.float64)
     bi = np.asarray(bond_i, dtype=np.int64)
     bj = np.asarray(bond_j, dtype=np.int64)
+    if bi.size == 0:
+        return v
     dr = r[bj] - r[bi]
     dr2 = np.sum(dr * dr, axis=-1)
     m_sum = im[bi] + im[bj]
@@ -705,11 +700,9 @@ def compile_respa_inner_scan(
     f_in = input_tensor("f_fast", TensorSpec((n_idx, c_idx), dtype=dtype, role="input"))
     inv_m = input_tensor("inv_mass", TensorSpec((n_idx,), dtype=dtype, role="input"))
 
-    dt_f = (
-        Fraction(dt_inner)
-        if isinstance(dt_inner, Fraction)
-        else Fraction(str(dt_inner)).limit_denominator(10**9)
-    )
+    dt_f = dt_inner if isinstance(dt_inner, Fraction) else Fraction(str(dt_inner))
+    if dt_f <= 0:
+        raise ValueError(f"dt_inner must be positive, got {dt_inner!r}")
     half_dt = dt_f / 2
     inv_m_b = broadcast(inv_m, (n_idx, c_idx), (0,))
     v_half = add(v_in, multiply(f_in, inv_m_b), coefficients=(1, half_dt))
@@ -717,11 +710,18 @@ def compile_respa_inner_scan(
     f_next = fast_force_builder(r_next)
     v_next = add(v_half, multiply(f_next, inv_m_b), coefficients=(1, half_dt))
 
+    body_prog = optimize(Program({"r_next": r_next, "v_next": v_next, "f_next": f_next}))
+    carry_set = {"r", "v", "f_fast"}
+    extra_params = tuple(
+        nd.attrs["name"]
+        for nd in body_prog.live_nodes
+        if nd.op == "input" and nd.attrs["name"] not in carry_set and nd.attrs["name"] != "inv_mass"
+    )
     scan = ScanProgram(
-        body=optimize(Program({"r_next": r_next, "v_next": v_next, "f_next": f_next})),
+        body=body_prog,
         carry_inputs=("r", "v", "f_fast"),
         carry_outputs=("r_next", "v_next", "f_next"),
-        param_inputs=("inv_mass",),
+        param_inputs=("inv_mass",) + extra_params,
     )
     return compile_resident_scan(scan, backend=backend, target=target, cache_dir=cache_dir)
 

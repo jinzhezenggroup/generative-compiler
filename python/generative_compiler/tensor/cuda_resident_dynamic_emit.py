@@ -667,6 +667,7 @@ def emit_cuda_resident_dynamic_source(
             uniform_constants,
             output_step_set,
             csr_absorbed,
+            max_layers=6 if gemm_precision in ("fp16", "fp16_fast") else 4,
         )
         if cand_mlp is not None and (
             gemm_precision == "fp32"
@@ -6436,10 +6437,10 @@ static void {prefix}cuda_pin_l2_cache({prefix}CudaContext* ctx, cudaStream_t str
 #endif
 }}
 
-static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool run_topo = true) {{
+static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool run_topo = true, bool reset_err = true) {{
   if (!ctx || !ctx->weights_loaded) return -1;
   if ({prefix}kNumDynSlots > 0 && !ctx->prepared) return -2;
-  if (ctx->d_linalg_err) cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream);
+  if (reset_err && ctx->d_linalg_err) cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream);
   if (run_topo) {{
     {prefix}cuda_topo_eval(ctx, stream);
   }}

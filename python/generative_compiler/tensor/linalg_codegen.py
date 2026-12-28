@@ -17,10 +17,10 @@ from __future__ import annotations
 CPU_LINALG_HELPERS = r"""
 namespace gc_dyn_lapack {
 #if defined(__linux__) && !defined(__EMSCRIPTEN__) && defined(GENERATIVEQC_CPU_DYNAMIC_LAPACK)
-using dpotrf_fn = void (*)(const char*, const int*, double*, const int*, int*);
-using spotrf_fn = void (*)(const char*, const int*, float*, const int*, int*);
-using dsyevd_fn = void (*)(const char*, const char*, const int*, double*, const int*, double*, double*, const int*, int*, const int*, int*);
-using ssyevd_fn = void (*)(const char*, const char*, const int*, float*, const int*, float*, float*, const int*, int*, const int*, int*);
+using dpotrf_fn = void (*)(const char*, const int*, double*, const int*, int*, std::size_t);
+using spotrf_fn = void (*)(const char*, const int*, float*, const int*, int*, std::size_t);
+using dsyevd_fn = void (*)(const char*, const char*, const int*, double*, const int*, double*, double*, const int*, int*, const int*, int*, std::size_t, std::size_t);
+using ssyevd_fn = void (*)(const char*, const char*, const int*, float*, const int*, float*, float*, const int*, int*, const int*, int*, std::size_t, std::size_t);
 using dgesv_fn = void (*)(const int*, const int*, double*, const int*, int*, double*, const int*, int*);
 using sgesv_fn = void (*)(const int*, const int*, float*, const int*, int*, float*, const int*, int*);
 
@@ -55,6 +55,7 @@ inline const Table& table() noexcept {
                 t.sgesv = reinterpret_cast<sgesv_fn>(dlsym(h, "sgesv_"));
                 break;
             }
+            dlclose(h);
         }
         return t;
     }();
@@ -91,7 +92,7 @@ inline void gc_dyn_batched_cholesky(const T* a_in, T* l_out, std::int64_t batch,
             const char uplo = 'U';  // col-major U == row-major L!
             const int ni = static_cast<int>(n);
             int info = 0;
-            tbl.dpotrf(&uplo, &ni, buf.data(), &ni, &info);
+            tbl.dpotrf(&uplo, &ni, buf.data(), &ni, &info, std::size_t{1});
             if (info != 0) { lapack_err.store(step_id + 1); continue; }
             for (std::int64_t i = 0; i < n; ++i) {
                 for (std::int64_t j = 0; j < n; ++j) {
@@ -323,12 +324,12 @@ inline void gc_dyn_batched_eigh(const T* a_in, T* out, std::int64_t batch,
             int lwork = -1, liwork = -1, info = 0;
             double wk_q = 0.0;
             int iwk_q = 0;
-            tbl.dsyevd(&jobz, &uplo, &ni, buf.data(), &ni, w.data(), &wk_q, &lwork, &iwk_q, &liwork, &info);
+            tbl.dsyevd(&jobz, &uplo, &ni, buf.data(), &ni, w.data(), &wk_q, &lwork, &iwk_q, &liwork, &info, std::size_t{1}, std::size_t{1});
             lwork = std::max(1, static_cast<int>(wk_q));
             liwork = std::max(1, iwk_q);
             std::vector<double> work(static_cast<std::size_t>(lwork));
             std::vector<int> iwork(static_cast<std::size_t>(liwork));
-            tbl.dsyevd(&jobz, &uplo, &ni, buf.data(), &ni, w.data(), work.data(), &lwork, iwork.data(), &liwork, &info);
+            tbl.dsyevd(&jobz, &uplo, &ni, buf.data(), &ni, w.data(), work.data(), &lwork, iwork.data(), &liwork, &info, std::size_t{1}, std::size_t{1});
             if (info != 0) { lapack_err.store(step_id + 1); continue; }
             if (!want_vectors) {
                 T* wo = out + b * n;
@@ -780,9 +781,9 @@ __global__ void gc_cuda_eigh_cm_to_rm_canon_kernel(const T* __restrict__ v_cm,
   }
 }
 
-__global__ void gc_cuda_propagate_info_err_kernel(const int* __restrict__ d_info,
-                                                  int* __restrict__ d_err,
-                                                  int err_code) {
+static __global__ void gc_cuda_propagate_info_err_kernel(const int* __restrict__ d_info,
+                                                         int* __restrict__ d_err,
+                                                         int err_code) {
   if (threadIdx.x == 0 && blockIdx.x == 0 && d_info && d_err) {
     if (*d_info != 0) atomicCAS(d_err, 0, err_code);
   }
@@ -904,12 +905,17 @@ inline int gc_cuda_cusolver_batched_solve(cusolverDnHandle_t handle,
     cusolverStatus_t st1, st2;
     if constexpr (std::is_same_v<T, double>) {
       st1 = cusolverDnDgetrf(handle, n, n, a_cm, n, ws, *piv_ptr, *info_ptr);
-      st2 = cusolverDnDgetrs(handle, CUBLAS_OP_N, n, nrhs, a_cm, n, *piv_ptr, b_cm, n, *info_ptr);
     } else {
       st1 = cusolverDnSgetrf(handle, n, n, a_cm, n, ws, *piv_ptr, *info_ptr);
+    }
+    if (st1 != CUSOLVER_STATUS_SUCCESS) return -83;
+    gc_cuda_propagate_info_err_kernel<<<1, 1, 0, stream>>>(*info_ptr, d_err, 3);
+    if constexpr (std::is_same_v<T, double>) {
+      st2 = cusolverDnDgetrs(handle, CUBLAS_OP_N, n, nrhs, a_cm, n, *piv_ptr, b_cm, n, *info_ptr);
+    } else {
       st2 = cusolverDnSgetrs(handle, CUBLAS_OP_N, n, nrhs, a_cm, n, *piv_ptr, b_cm, n, *info_ptr);
     }
-    if (st1 != CUSOLVER_STATUS_SUCCESS || st2 != CUSOLVER_STATUS_SUCCESS) return -83;
+    if (st2 != CUSOLVER_STATUS_SUCCESS) return -83;
     gc_cuda_propagate_info_err_kernel<<<1, 1, 0, stream>>>(*info_ptr, d_err, 3);
     gc_cuda_transpose_2d_kernel<T><<<blks_b, 256, 0, stream>>>(b_cm, x, nrhs, n);
   }

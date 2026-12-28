@@ -2451,17 +2451,19 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
       const float g_comp = (l8 == 0) ? -g_x : ((l8 == 1) ? -g_y : -g_z);
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + l8, g_comp);
     }}
-    // Coalesced 6-lane per-atom half-virial scatter onto src atom j (reuses lanes 0..5 of kEdgeW=8).
+    // Coalesced per-atom half-virial scatter onto src atom j.
+    // Loops stride-kEdgeW so kEdgeW=8 runs single-pass (lanes 0..5) and kEdgeW=4 covers all 6 Voigt entries.
     if constexpr (kAtomVirial) {{
-      if (l8 < 6) {{
+#pragma unroll
+      for (int vc = l8; vc < 6; vc += kEdgeW) {{
         double hv = 0.0;
-        if (l8 == 0) hv = -0.5 * static_cast<double>(dx) * static_cast<double>(g_x);
-        else if (l8 == 1) hv = -0.5 * static_cast<double>(dy) * static_cast<double>(g_y);
-        else if (l8 == 2) hv = -0.5 * static_cast<double>(dz) * static_cast<double>(g_z);
-        else if (l8 == 3) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_y) + static_cast<double>(dy) * static_cast<double>(g_x));
-        else if (l8 == 4) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_z) + static_cast<double>(dz) * static_cast<double>(g_x));
+        if (vc == 0) hv = -0.5 * static_cast<double>(dx) * static_cast<double>(g_x);
+        else if (vc == 1) hv = -0.5 * static_cast<double>(dy) * static_cast<double>(g_y);
+        else if (vc == 2) hv = -0.5 * static_cast<double>(dz) * static_cast<double>(g_z);
+        else if (vc == 3) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_y) + static_cast<double>(dy) * static_cast<double>(g_x));
+        else if (vc == 4) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_z) + static_cast<double>(dz) * static_cast<double>(g_x));
         else hv = -0.25 * (static_cast<double>(dy) * static_cast<double>(g_z) + static_cast<double>(dz) * static_cast<double>(g_y));
-        atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + l8, hv);
+        atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + vc, hv);
       }}
     }}
   }}

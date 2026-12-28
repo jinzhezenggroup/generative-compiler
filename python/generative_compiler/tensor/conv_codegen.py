@@ -174,6 +174,7 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
     const std::int64_t w_ck = Ci * K0 * w_k12;
     const std::int64_t y_o12 = O1 * O2;
     const std::int64_t y_co = Co * O0 * y_o12;
+    std::atomic<int> local_err{0};
     #ifdef _OPENMP
     #pragma omp parallel for collapse(2) schedule(static) if (N * Co >= 4)
     #endif
@@ -208,7 +209,8 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
                         }
                         const T out_v = static_cast<T>(acc);
                         if (!std::isfinite(out_v)) {
-                            if (err && *err == 0) *err = step_id + 1;
+                            int expected = 0;
+                            local_err.compare_exchange_strong(expected, step_id + 1, std::memory_order_relaxed);
                         }
                         yco[o0 * y_o12 + o1 * O2 + o2] = out_v;
                     }
@@ -216,6 +218,8 @@ inline void gc_dyn_conv_nd(const T* x, const T* w, T* y,
             }
         }
     }
+    const int e_code = local_err.load(std::memory_order_relaxed);
+    if (e_code != 0 && err && *err == 0) *err = e_code;
 }
 
 template <typename T>
