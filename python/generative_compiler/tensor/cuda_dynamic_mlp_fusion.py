@@ -4950,16 +4950,25 @@ __global__ void __launch_bounds__(WARPS_M * {WARPS_N} * 32) {fp8_kname}(
     )
 
 
+def required_smem_fused_fp32_tc_mlp(match: FusedFp32MlpMatch) -> int:
+    """Return the minimum per-block SMEM bytes required by the 3xFP16 compensated TC MLP."""
+    H_PAD = ((match.hidden_width + 63) // 64) * 64
+    D_IN_SWZ = ((match.d_in + 63) // 64) * 64
+    ACT_STRIDE = max(H_PAD, D_IN_SWZ)
+    return (32 * ACT_STRIDE * 4) + (4 * 16 * H_PAD * 2) + (32 * 2 * 4)
+
+
 def can_emit_fused_fp32_tc_mlp(
     match: FusedFp32MlpMatch,
     *,
     max_smem_per_block: int = 101376,
 ) -> bool:
-    """Return True if ``match`` can lower to the exact-FP32 3xFP16 Tensor Core MMA MLP.
+    """Return True if ``match`` can lower to the compensated 3xFP16 Tensor Core MMA MLP.
 
-    Uses exact power-of-2 dynamic scaling with 2-slice FP16 splitting
+    Uses power-of-2 dynamic scaling with 2-slice FP16 splitting
     (``x * s = x_hi + 2^-11 * x_lo``) and 3 ``mma.sync.aligned.m16n8k16.f32.f16``
-    operations per GEMM tile to preserve full IEEE-754 FP32 (~23-bit) accuracy while
+    products per GEMM tile (accumulated in FP32; omits the ``lo_A * lo_B / 2048^2``
+    cross-term, achieving ~22-bit mantissa / ~2 FP32 ULP accuracy) while
     supporting non-multiple-of-64 hidden widths (e.g. ``H = 240``), wide inputs
     ``D_IN <= 512`` (including ``D_IN > H``), and ``2 <= L <= 6`` layers on ``sm_80+``.
     """
@@ -4968,8 +4977,6 @@ def can_emit_fused_fp32_tc_mlp(
     H = match.hidden_width
     D_IN = match.d_in
     H_PAD = ((H + 63) // 64) * 64
-    D_IN_SWZ = ((D_IN + 63) // 64) * 64
-    ACT_STRIDE = max(H_PAD, D_IN_SWZ)
     L = len(match.layers)
     if not (
         1 <= H <= 256
@@ -4981,8 +4988,209 @@ def can_emit_fused_fp32_tc_mlp(
     # 4-buffer double-staged (sm_whi0, sm_wlo0, sm_whi1, sm_wlo1) for BK=16 plus
     # (sm_act_hi, sm_act_lo) and per-row metadata tail (sm_inv_sa, sm_rmax_u).
     # Must match _smem_bytes(32, sm_ds0=False) in emit_fused_fp32_tc_mlp_kernels.
-    req_smem_32 = (32 * ACT_STRIDE * 4) + (4 * 16 * H_PAD * 2) + (32 * 2 * 4)
-    return req_smem_32 <= max_smem_per_block
+    return required_smem_fused_fp32_tc_mlp(match) <= max_smem_per_block
+
+
+@dataclass(frozen=True)
+class FusedMlpSelectionDecision:
+    """Pure policy/legality/cost decision for selecting a fused CUDA MLP kernel."""
+
+    selected: str | None
+    operand_precision: str
+    accum_precision: str
+    required_smem_bytes: int
+    declined_candidates: tuple[tuple[str, str], ...]
+    rationale: str
+
+
+def select_fused_mlp_implementation(
+    match: FusedFp32MlpMatch,
+    *,
+    gemm_precision: str,
+    target_sm_major: int,
+    target_sm_minor: int = 0,
+    max_smem_per_block: int = 101376,
+    fp32_tc_policy: str = "auto",
+) -> FusedMlpSelectionDecision:
+    """Pure decision function selecting a fused CUDA MLP implementation (Issues #33, #36).
+
+    Separates precision policy, architecture capability, and shared-memory resource
+    admission from kernel code emission.
+
+    Policy mapping:
+    - ``gemm_precision == "fp32_native"``: strictly requires native IEEE-754 FP32
+      SIMT operands; never selects the 3xFP16 compensated Tensor Core path regardless
+      of ``fp32_tc_policy`` / ``GQC_FP32_TC_MLP``.
+    - ``gemm_precision == "fp32"``: respects ``fp32_tc_policy`` (``"auto"``, ``"1"``/
+      ``"true"``, or ``"0"``/``"false"``). ``"auto"`` prefers 3xFP16 compensated TC
+      on ``sm_89+`` / ``sm_90+`` and native FP32 SIMT on ``sm_80``/``sm_86``; ``"0"``
+      disables 3xFP16 compensated TC completely.
+    - ``gemm_precision == "fp8"`` / ``"fp16"`` / ``"fp16_fast"`` / ``"bf16"``: selects
+      the matching Tensor Core fused MLP when supported by the target SM and SMEM limit.
+    """
+    policy = fp32_tc_policy.strip().lower()
+    declined: list[tuple[str, str]] = []
+    sm = (int(target_sm_major), int(target_sm_minor))
+    H = match.hidden_width
+    D_IN = match.d_in
+
+    if gemm_precision == "fp8":
+        if sm < (8, 9):
+            declined.append(("fp8_tc", f"target sm_{sm[0]}{sm[1]} < sm_89"))
+        elif not can_emit_fused_fp8_mlp(match, max_smem_per_block=max_smem_per_block):
+            declined.append(("fp8_tc", f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})"))
+        else:
+            return FusedMlpSelectionDecision(
+                selected="fp8_tc",
+                operand_precision="fp8",
+                accum_precision="fp32",
+                required_smem_bytes=0,
+                declined_candidates=tuple(declined),
+                rationale=f"Selected FP8 Tensor Core fused MLP on sm_{sm[0]}{sm[1]}.",
+            )
+        # Fall back to BF16 TC when FP8 cannot emit (matches existing emit policy).
+        if sm[0] >= 8 and can_emit_fused_fp16_mlp(match, max_smem_per_block=max_smem_per_block):
+            return FusedMlpSelectionDecision(
+                selected="bf16_tc",
+                operand_precision="bf16",
+                accum_precision="fp32",
+                required_smem_bytes=0,
+                declined_candidates=tuple(declined),
+                rationale=f"Fell back to BF16 Tensor Core fused MLP on sm_{sm[0]}{sm[1]}.",
+            )
+        declined.append(("bf16_tc", f"inadmissible shape/SMEM or sm_{sm[0]}{sm[1]} < sm_80"))
+        return FusedMlpSelectionDecision(
+            selected=None,
+            operand_precision="none",
+            accum_precision="none",
+            required_smem_bytes=0,
+            declined_candidates=tuple(declined),
+            rationale="No admissible FP8/BF16 fused MLP implementation.",
+        )
+
+    if gemm_precision == "fp32_native":
+        declined.append(
+            ("fp32_3xfp16_compensated_tc", "disallowed by gemm_precision='fp32_native'")
+        )
+        if can_emit_fused_fp32_mlp(match, max_smem_per_block=max_smem_per_block):
+            return FusedMlpSelectionDecision(
+                selected="fp32_simt",
+                operand_precision="fp32_native",
+                accum_precision="fp32",
+                required_smem_bytes=0,
+                declined_candidates=tuple(declined),
+                rationale="Selected strict native IEEE FP32 SIMT fused MLP (gemm_precision='fp32_native').",
+            )
+        declined.append(
+            ("fp32_simt", f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})")
+        )
+        return FusedMlpSelectionDecision(
+            selected=None,
+            operand_precision="none",
+            accum_precision="none",
+            required_smem_bytes=0,
+            declined_candidates=tuple(declined),
+            rationale="Strict native FP32 SIMT fused MLP not admissible; falling back to cuBLAS FP32 GEMMs.",
+        )
+
+    if gemm_precision == "fp32":
+        prefer_fp32_tc = policy in ("1", "true", "yes", "on") or (
+            policy == "auto" and (sm[0] >= 9 or sm == (8, 9))
+        )
+        allow_fp32_tc = policy not in ("0", "false", "no", "off")
+        req_tc_smem = required_smem_fused_fp32_tc_mlp(match)
+
+        def _try_tc() -> FusedMlpSelectionDecision | None:
+            if not allow_fp32_tc:
+                declined.append(("fp32_3xfp16_compensated_tc", f"disabled by policy={policy!r}"))
+                return None
+            if sm[0] < 8:
+                declined.append(("fp32_3xfp16_compensated_tc", f"target sm_{sm[0]}{sm[1]} < sm_80"))
+                return None
+            if not can_emit_fused_fp32_tc_mlp(match, max_smem_per_block=max_smem_per_block):
+                declined.append(
+                    (
+                        "fp32_3xfp16_compensated_tc",
+                        f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, req_smem={req_tc_smem} > {max_smem_per_block})",
+                    )
+                )
+                return None
+            return FusedMlpSelectionDecision(
+                selected="fp32_3xfp16_compensated_tc",
+                operand_precision="fp32_3xfp16_compensated",
+                accum_precision="fp32",
+                required_smem_bytes=req_tc_smem,
+                declined_candidates=tuple(declined),
+                rationale=(
+                    f"Selected compensated 3xFP16 Tensor Core fused MLP on sm_{sm[0]}{sm[1]} "
+                    f"(policy={policy!r}, req_smem={req_tc_smem}B)."
+                ),
+            )
+
+        def _try_simt() -> FusedMlpSelectionDecision | None:
+            if can_emit_fused_fp32_mlp(match, max_smem_per_block=max_smem_per_block):
+                return FusedMlpSelectionDecision(
+                    selected="fp32_simt",
+                    operand_precision="fp32_native",
+                    accum_precision="fp32",
+                    required_smem_bytes=0,
+                    declined_candidates=tuple(declined),
+                    rationale=f"Selected native FP32 SIMT fused MLP on sm_{sm[0]}{sm[1]} (policy={policy!r}).",
+                )
+            declined.append(
+                ("fp32_simt", f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})")
+            )
+            return None
+
+        if prefer_fp32_tc:
+            res = _try_tc() or _try_simt()
+        else:
+            res = _try_simt() or _try_tc()
+        if res is not None:
+            return res
+        return FusedMlpSelectionDecision(
+            selected=None,
+            operand_precision="none",
+            accum_precision="none",
+            required_smem_bytes=0,
+            declined_candidates=tuple(declined),
+            rationale="No admissible FP32 fused MLP implementation; using cuBLAS GEMMs.",
+        )
+
+    if gemm_precision in ("fp16", "fp16_fast", "bf16"):
+        cand_name = "bf16_tc" if gemm_precision == "bf16" else "fp16_tc"
+        acc_prec = "fp16" if gemm_precision == "fp16_fast" else "fp32"
+        if sm[0] < 8:
+            declined.append((cand_name, f"target sm_{sm[0]}{sm[1]} < sm_80"))
+        elif can_emit_fused_fp16_mlp(match, max_smem_per_block=max_smem_per_block):
+            return FusedMlpSelectionDecision(
+                selected=cand_name,
+                operand_precision="bf16" if gemm_precision == "bf16" else "fp16",
+                accum_precision=acc_prec,
+                required_smem_bytes=0,
+                declined_candidates=tuple(declined),
+                rationale=f"Selected {cand_name} fused MLP (accum={acc_prec}) on sm_{sm[0]}{sm[1]}.",
+            )
+        else:
+            declined.append((cand_name, f"inadmissible shape/SMEM (H={H}, D_IN={D_IN})"))
+        return FusedMlpSelectionDecision(
+            selected=None,
+            operand_precision="none",
+            accum_precision="none",
+            required_smem_bytes=0,
+            declined_candidates=tuple(declined),
+            rationale=f"No admissible {cand_name} fused MLP implementation.",
+        )
+
+    declined.append(("fused_mlp", f"gemm_precision={gemm_precision!r} does not enable fused MLP"))
+    return FusedMlpSelectionDecision(
+        selected=None,
+        operand_precision="none",
+        accum_precision="none",
+        required_smem_bytes=0,
+        declined_candidates=tuple(declined),
+        rationale=f"Fused MLP skipped for gemm_precision={gemm_precision!r}.",
+    )
 
 
 def emit_fused_fp32_tc_mlp_kernels(
@@ -4994,16 +5202,16 @@ def emit_fused_fp32_tc_mlp_kernels(
     n_sym_id: int,
     max_smem_per_block: int = 101376,
 ) -> tuple[str, str, str, str, int, int, int]:
-    """Emit load-time 2-slice FP16 weight packing + exact-FP32 3xFP16 Tensor Core MLP.
+    """Emit load-time 2-slice FP16 weight packing + compensated 3xFP16 Tensor Core MLP.
 
-    Computes each GEMM via exact power-of-2 per-row activation scaling and per-layer
+    Computes each GEMM via power-of-2 per-row activation scaling and per-layer
     weight scaling into ``[128, 256)`` followed by 2-slice splitting
     ``v = hi + 2^-11 * lo`` (zero FP16 subnormal loss and zero overflow across the
     entire FP32 normal range ``[2^-119, 2^123]``) and three
     ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`` instructions
-    (``A_hi*W_hi + 2^-11 * (A_lo*W_hi + A_hi*W_lo)``). A 3-stage ``cp.async`` ring
-    overlaps ``W_hi`` and ``W_lo`` tiles while reusing ``A_hi`` and ``W_hi`` register
-    fragments across the paired MMAs.
+    (``A_hi*W_hi + 2^-11 * (A_lo*W_hi + A_hi*W_lo)``, omitting ``lo_A*lo_B/2048^2``).
+    A 3-stage ``cp.async`` ring overlaps ``W_hi`` and ``W_lo`` tiles while reusing
+    ``A_hi`` and ``W_hi`` register fragments across the paired MMAs.
     """
     H = match.hidden_width
     H_PAD = ((H + 63) // 64) * 64
