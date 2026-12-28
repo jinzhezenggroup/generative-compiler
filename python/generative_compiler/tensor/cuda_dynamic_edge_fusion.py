@@ -2511,6 +2511,650 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
   }}
 }}
 
+// --- Half-Neighbor-List Geometric/Spline Symmetry Kernels (Newton's 3rd Law / Parity (-1)^l) ---
+// Uses chessboard orientation keep(i, j) = (((i ^ j) & 1) ? (i < j) : (i > j)) on local-local
+// pairs so every atom processes ~50% of local neighbors (zero warp tail imbalance), cutting
+// d_x4 reads, rsqrtf, spherical harmonics, spline L1/L2 loads, and backward force/virial atomics
+// nearly in half while remaining mathematically identical for asymmetric pair tables and all lmax.
+static inline int half_list_env_mode() {{
+  const char* env = std::getenv("GQC_CSR_HALF_LIST");
+  if (!env || env[0] == '\\0') return 0;
+  return (env[0] == '1' || env[0] == 't' || env[0] == 'T') ? 1 : 0;
+}}
+
+template <int kSplit>
+__global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_half_kernel(
+    int32_t n_nodes,
+    const int32_t* __restrict__ row_ptr,
+    const int32_t* __restrict__ col_idx,
+    const float4* __restrict__ d_x4,
+    const {spl_ptr_ty}* __restrict__ spline_tbl,
+    const float* __restrict__ scale_tbl,
+    const float* __restrict__ shift_tbl,
+    const float* __restrict__ mix_tbl,
+    float rcut_sq_skip,
+    float* __restrict__ out_moments) {{
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int sub_id = lane >> kLaneShift;
+  const int l8 = lane & kLaneMask;
+  const unsigned sub_mask = kSubMaskBase << (sub_id * kEdgeW);
+  const int global_warp = blockIdx.x * 4 + warp_in_blk;
+  const int i = global_warp / kSplit;
+  const int sp = global_warp % kSplit;
+  if (i >= n_nodes) return;
+
+  const int e_beg = row_ptr[i];
+  const int e_end = row_ptr[i + 1];
+  const float4 xi4 = __ldg(d_x4 + i);
+  const float xi = xi4.x, yi = xi4.y, zi = xi4.z;
+  const int ti = __float_as_int(xi4.w);
+
+  constexpr int kN1 = (kC1 + kEdgeW - 1) / kEdgeW;
+  constexpr int kN2 = (kC2 + kEdgeW - 1) / kEdgeW;
+  constexpr int kN3 = kLmax >= 3 ? ((kC3 + kEdgeW - 1) / kEdgeW) : 1;
+  constexpr int kN4 = kLmax >= 4 ? ((kC4 + kEdgeW - 1) / kEdgeW) : 1;
+
+  float acc_e2 = 0.0f;
+  float acc_e4 = 0.0f;
+  float acc_c0[kCPerLane];
+#pragma unroll
+  for (int k = 0; k < kCPerLane; ++k) acc_c0[k] = 0.0f;
+  float acc_l1[kN1][3];
+  float acc_l2[kN2][5];
+  float acc_l3[kN3][7];
+  float acc_l4[kN4][9];
+#pragma unroll
+  for (int k = 0; k < kN1; ++k)
+    for (int m = 0; m < 3; ++m) acc_l1[k][m] = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kN2; ++k)
+    for (int m = 0; m < 5; ++m) acc_l2[k][m] = 0.0f;
+  if constexpr (kLmax >= 3) {{
+#pragma unroll
+    for (int k = 0; k < kN3; ++k)
+      for (int m = 0; m < 7; ++m) acc_l3[k][m] = 0.0f;
+  }}
+  if constexpr (kLmax >= 4) {{
+#pragma unroll
+    for (int k = 0; k < kN4; ++k)
+      for (int m = 0; m < 9; ++m) acc_l4[k][m] = 0.0f;
+  }}
+
+  const int stride_e = kSubPerWarp * kSplit;
+  for (int e = e_beg + sp * kSubPerWarp + sub_id; e < e_end; e += stride_e) {{
+    const int j = __ldg(col_idx + e);
+    const bool is_local_pair = (j < n_nodes && j != i);
+    if (is_local_pair) {{
+      const bool keep = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
+      if (!keep) continue;
+    }}
+    const float4 xj4 = __ldg(d_x4 + j);
+    const float dx = xj4.x - xi;
+    const float dy = xj4.y - yi;
+    const float dz = xj4.z - zi;
+    const int tj = __float_as_int(xj4.w);
+
+    const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+    if (r2 >= rcut_sq_skip) continue;
+    const float r2e = r2 + kEpsSq;
+    float inv_r = rsqrtf(r2e);
+    inv_r = inv_r * fmaf(-0.5f * r2e, inv_r * inv_r, 1.5f);
+    const float r = r2e * inv_r;
+
+    const float u_raw = (r - kLower) * kInvH;
+    const float u_c = fminf(fmaxf(u_raw, 0.0f), static_cast<float>(kM));
+    int s_idx = static_cast<int>(floorf(u_c));
+    if (s_idx >= kM) s_idx = kM - 1;
+    if (s_idx < 0) s_idx = 0;
+    const float dt = u_c - static_cast<float>(s_idx);
+    {row_sp_setup}
+
+    float env;
+    float modes[kR > 0 ? kR : 1];
+    if constexpr (kR == 0) {{
+      env = eval_cubic(__ldg(row_sp + 0), dt);
+      if (env == 0.0f) continue;
+    }} else if constexpr (kR < kEdgeW) {{
+      float hdr_v = 0.0f;
+      if (l8 <= kR) hdr_v = eval_cubic(__ldg(row_sp + l8), dt);
+      env = __shfl_sync(sub_mask, hdr_v, 0, kEdgeW);
+      if (env == 0.0f) continue;
+#pragma unroll
+      for (int m = 0; m < kR; ++m) modes[m] = __shfl_sync(sub_mask, hdr_v, m + 1, kEdgeW);
+    }} else {{
+      env = eval_cubic(__ldg(row_sp + 0), dt);
+      if (env == 0.0f) continue;
+      float my_m = (l8 < kR) ? eval_cubic(__ldg(row_sp + 1 + l8), dt) : 0.0f;
+#pragma unroll
+      for (int m = 0; m < kR; ++m) modes[m] = __shfl_sync(sub_mask, my_m, m, kEdgeW);
+    }}
+
+    const float env2 = env * env;
+    const float env4 = env2 * env2;
+    float* __restrict__ dst_j = is_local_pair ? (out_moments + static_cast<size_t>(j) * kS) : nullptr;
+    if (l8 == 0) {{
+      acc_e2 += env2;
+      acc_e4 += env4;
+      if (is_local_pair) {{
+        atomicAdd(dst_j + 0, env2);
+        atomicAdd(dst_j + 1, env4);
+      }}
+    }}
+
+    const float ux = dx * inv_r, uy = dy * inv_r, uz = dz * inv_r;
+    float b1[3], b2[5], b3[7], b4[9];
+    eval_harmonics(ux, uy, uz, b1, b2, b3, b4);
+
+    const int pair_ij = (ti * kP + tj) * kC0;
+    const int pair_ji = (tj * kP + ti) * kC0;
+    const bool same_sp = (ti == tj);
+#pragma unroll
+    for (int k = 0; k < kCPerLane; ++k) {{
+      const int c = l8 + k * kEdgeW;
+      if (c >= kC0) break;
+      const float g = {ch_eval_fwd};
+      float val_ij = fmaf(__ldg(scale_tbl + pair_ij + c), g, __ldg(shift_tbl + pair_ij + c));
+      if constexpr (kR > 0) {{
+        const float* __restrict__ mp = mix_tbl + (pair_ij + c) * kR;
+#pragma unroll
+        for (int m = 0; m < kR; ++m) val_ij = fmaf(__ldg(mp + m), modes[m], val_ij);
+      }}
+      const float amp_ij = env * val_ij;
+      acc_c0[k] += amp_ij;
+      const float a_dir_ij = env * amp_ij;
+      if (k < kN1 && c < kC1) {{
+        const int k1 = (k < kN1) ? k : 0;
+#pragma unroll
+        for (int m = 0; m < 3; ++m) acc_l1[k1][m] = fmaf(a_dir_ij, b1[m], acc_l1[k1][m]);
+      }}
+      if (k < kN2 && c < kC2) {{
+        const int k2 = (k < kN2) ? k : 0;
+#pragma unroll
+        for (int m = 0; m < 5; ++m) acc_l2[k2][m] = fmaf(a_dir_ij, b2[m], acc_l2[k2][m]);
+      }}
+      if constexpr (kLmax >= 3) {{
+        if (k < kN3 && c < kC3) {{
+          const int k3 = (k < kN3) ? k : 0;
+#pragma unroll
+          for (int m = 0; m < 7; ++m) acc_l3[k3][m] = fmaf(a_dir_ij, b3[m], acc_l3[k3][m]);
+        }}
+      }}
+      if constexpr (kLmax >= 4) {{
+        if (k < kN4 && c < kC4) {{
+          const int k4 = (k < kN4) ? k : 0;
+#pragma unroll
+          for (int m = 0; m < 9; ++m) acc_l4[k4][m] = fmaf(a_dir_ij, b4[m], acc_l4[k4][m]);
+        }}
+      }}
+
+      if (is_local_pair) {{
+        float val_ji = val_ij;
+        if (!same_sp) {{
+          val_ji = fmaf(__ldg(scale_tbl + pair_ji + c), g, __ldg(shift_tbl + pair_ji + c));
+          if constexpr (kR > 0) {{
+            const float* __restrict__ mp_ji = mix_tbl + (pair_ji + c) * kR;
+#pragma unroll
+            for (int m = 0; m < kR; ++m) val_ji = fmaf(__ldg(mp_ji + m), modes[m], val_ji);
+          }}
+        }}
+        const float amp_ji = env * val_ji;
+        const float a_dir_ji = env * amp_ji;
+        atomicAdd(dst_j + kOffC0 + c, amp_ji);
+        if (c < kC1) {{
+          // l = 1 has odd parity: Y_1(-u) = -Y_1(u)
+#pragma unroll
+          for (int m = 0; m < 3; ++m) atomicAdd(dst_j + kOffL1 + m * kC1 + c, -a_dir_ji * b1[m]);
+        }}
+        if (c < kC2) {{
+          // l = 2 has even parity: Y_2(-u) = +Y_2(u)
+#pragma unroll
+          for (int m = 0; m < 5; ++m) atomicAdd(dst_j + kOffL2 + m * kC2 + c, a_dir_ji * b2[m]);
+        }}
+        if constexpr (kLmax >= 3) {{
+          if (c < kC3) {{
+            // l = 3 has odd parity: Y_3(-u) = -Y_3(u)
+#pragma unroll
+            for (int m = 0; m < 7; ++m) atomicAdd(dst_j + kOffL3 + m * kC3 + c, -a_dir_ji * b3[m]);
+          }}
+        }}
+        if constexpr (kLmax >= 4) {{
+          if (c < kC4) {{
+            // l = 4 has even parity: Y_4(-u) = +Y_4(u)
+#pragma unroll
+            for (int m = 0; m < 9; ++m) atomicAdd(dst_j + kOffL4 + m * kC4 + c, a_dir_ji * b4[m]);
+          }}
+        }}
+      }}
+    }}
+  }}
+
+  auto red4 = [](float v) {{
+#pragma unroll
+    for (int off = 16; off >= kEdgeW; off >>= 1) {{
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    }}
+    return v;
+  }};
+  acc_e2 = red4(acc_e2);
+  acc_e4 = red4(acc_e4);
+#pragma unroll
+  for (int k = 0; k < kCPerLane; ++k) acc_c0[k] = red4(acc_c0[k]);
+#pragma unroll
+  for (int k = 0; k < kN1; ++k)
+    for (int m = 0; m < 3; ++m) acc_l1[k][m] = red4(acc_l1[k][m]);
+#pragma unroll
+  for (int k = 0; k < kN2; ++k)
+    for (int m = 0; m < 5; ++m) acc_l2[k][m] = red4(acc_l2[k][m]);
+  if constexpr (kLmax >= 3) {{
+#pragma unroll
+    for (int k = 0; k < kN3; ++k)
+      for (int m = 0; m < 7; ++m) acc_l3[k][m] = red4(acc_l3[k][m]);
+  }}
+  if constexpr (kLmax >= 4) {{
+#pragma unroll
+    for (int k = 0; k < kN4; ++k)
+      for (int m = 0; m < 9; ++m) acc_l4[k][m] = red4(acc_l4[k][m]);
+  }}
+
+  if (sub_id != 0) return;
+  float* __restrict__ dst = out_moments + static_cast<size_t>(i) * kS;
+  if (l8 == 0) {{
+    atomicAdd(dst + 0, acc_e2);
+    atomicAdd(dst + 1, acc_e4);
+  }}
+#pragma unroll
+  for (int k = 0; k < kCPerLane; ++k) {{
+    const int c = l8 + k * kEdgeW;
+    if (c < kC0) atomicAdd(dst + kOffC0 + c, acc_c0[k]);
+  }}
+#pragma unroll
+  for (int k = 0; k < kN1; ++k) {{
+    const int c = l8 + k * kEdgeW;
+    if (c < kC1) {{
+#pragma unroll
+      for (int m = 0; m < 3; ++m) atomicAdd(dst + kOffL1 + m * kC1 + c, acc_l1[k][m]);
+    }}
+  }}
+#pragma unroll
+  for (int k = 0; k < kN2; ++k) {{
+    const int c = l8 + k * kEdgeW;
+    if (c < kC2) {{
+#pragma unroll
+      for (int m = 0; m < 5; ++m) atomicAdd(dst + kOffL2 + m * kC2 + c, acc_l2[k][m]);
+    }}
+  }}
+  if constexpr (kLmax >= 3) {{
+#pragma unroll
+    for (int k = 0; k < kN3; ++k) {{
+      const int c = l8 + k * kEdgeW;
+      if (c < kC3) {{
+#pragma unroll
+        for (int m = 0; m < 7; ++m) atomicAdd(dst + kOffL3 + m * kC3 + c, acc_l3[k][m]);
+      }}
+    }}
+  }}
+  if constexpr (kLmax >= 4) {{
+#pragma unroll
+    for (int k = 0; k < kN4; ++k) {{
+      const int c = l8 + k * kEdgeW;
+      if (c < kC4) {{
+#pragma unroll
+        for (int m = 0; m < 9; ++m) atomicAdd(dst + kOffL4 + m * kC4 + c, acc_l4[k][m]);
+      }}
+    }}
+  }}
+}}
+
+template <int kSplit, bool kVirial, bool kAtomVirial>
+__global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
+    int32_t n_nodes,
+    const int32_t* __restrict__ row_ptr,
+    const int32_t* __restrict__ col_idx,
+    const float4* __restrict__ d_x4,
+    const {spl_ptr_ty}* __restrict__ spline_tbl,
+    const float* __restrict__ scale_tbl,
+    const float* __restrict__ shift_tbl,
+    const float* __restrict__ mix_tbl,
+    const float* __restrict__ grad_out,
+    float rcut_sq_skip,
+    float* __restrict__ d_f_f32,
+    double* __restrict__ d_virial6,
+    double* __restrict__ d_atom_virial6) {{
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int sub_id = lane >> kLaneShift;
+  const int l8 = lane & kLaneMask;
+  const unsigned sub_mask = kSubMaskBase << (sub_id * kEdgeW);
+  const int global_warp = blockIdx.x * 4 + warp_in_blk;
+  const int i = global_warp / kSplit;
+  const int sp = global_warp % kSplit;
+  if (i >= n_nodes) return;
+
+  __shared__ float sm_bar[4][kS];
+  float* bar = sm_bar[warp_in_blk];
+  const float* __restrict__ src_bar = grad_out + static_cast<size_t>(i) * kS;
+  for (int idx = lane; idx < kS; idx += 32) {{
+    bar[idx] = __ldg(src_bar + idx);
+  }}
+  __syncwarp();
+
+  const int e_beg = row_ptr[i];
+  const int e_end = row_ptr[i + 1];
+  const float4 xi4 = __ldg(d_x4 + i);
+  const float xi = xi4.x, yi = xi4.y, zi = xi4.z;
+  const int ti = __float_as_int(xi4.w);
+
+  const float bar_e2 = bar[0];
+  const float bar_e4 = bar[1];
+
+  float fx_dst = 0.0f, fy_dst = 0.0f, fz_dst = 0.0f;
+  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
+
+  const int stride_e = kSubPerWarp * kSplit;
+  for (int e = e_beg + sp * kSubPerWarp + sub_id; e < e_end; e += stride_e) {{
+    const int j = __ldg(col_idx + e);
+    const bool is_local_pair = (j < n_nodes && j != i);
+    if (is_local_pair) {{
+      const bool keep = (((i ^ j) & 1) != 0) ? (i < j) : (i > j);
+      if (!keep) continue;
+    }}
+    const float4 xj4 = __ldg(d_x4 + j);
+    const float dx = xj4.x - xi;
+    const float dy = xj4.y - yi;
+    const float dz = xj4.z - zi;
+    const int tj = __float_as_int(xj4.w);
+
+    const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+    if (r2 >= rcut_sq_skip) continue;
+    const float r2e = r2 + kEpsSq;
+    float inv_r = rsqrtf(r2e);
+    inv_r = inv_r * fmaf(-0.5f * r2e, inv_r * inv_r, 1.5f);
+    const float r = r2e * inv_r;
+
+    const float u_raw = (r - kLower) * kInvH;
+    const bool in_b = (u_raw >= 0.0f && u_raw < static_cast<float>(kM));
+    const float u_c = fminf(fmaxf(u_raw, 0.0f), static_cast<float>(kM));
+    int s_idx = static_cast<int>(floorf(u_c));
+    if (s_idx >= kM) s_idx = kM - 1;
+    if (s_idx < 0) s_idx = 0;
+    const float dt = u_c - static_cast<float>(s_idx);
+    {row_sp_setup}
+
+    float env, denv;
+    float modes[kR > 0 ? kR : 1];
+    float dmodes[kR > 0 ? kR : 1];
+    if constexpr (kR == 0) {{
+      eval_cubic_pair(__ldg(row_sp + 0), dt, env, denv);
+      if (env == 0.0f && (!in_b || denv == 0.0f)) continue;
+    }} else if constexpr (kR < kEdgeW) {{
+      float hdr_v = 0.0f, hdr_dv = 0.0f;
+      if (l8 <= kR) eval_cubic_pair(__ldg(row_sp + l8), dt, hdr_v, hdr_dv);
+      env = __shfl_sync(sub_mask, hdr_v, 0, kEdgeW);
+      denv = __shfl_sync(sub_mask, hdr_dv, 0, kEdgeW);
+      if (env == 0.0f && (!in_b || denv == 0.0f)) continue;
+#pragma unroll
+      for (int m = 0; m < kR; ++m) {{
+        modes[m] = __shfl_sync(sub_mask, hdr_v, m + 1, kEdgeW);
+        dmodes[m] = __shfl_sync(sub_mask, hdr_dv, m + 1, kEdgeW);
+      }}
+    }} else {{
+      eval_cubic_pair(__ldg(row_sp + 0), dt, env, denv);
+      if (env == 0.0f && (!in_b || denv == 0.0f)) continue;
+      float my_m = 0.0f, my_dm = 0.0f;
+      if (l8 < kR) eval_cubic_pair(__ldg(row_sp + 1 + l8), dt, my_m, my_dm);
+#pragma unroll
+      for (int m = 0; m < kR; ++m) {{
+        modes[m] = __shfl_sync(sub_mask, my_m, m, kEdgeW);
+        dmodes[m] = __shfl_sync(sub_mask, my_dm, m, kEdgeW);
+      }}
+    }}
+
+    const float* __restrict__ bar_j = is_local_pair ? (grad_out + static_cast<size_t>(j) * kS) : nullptr;
+    float d_env = (l8 == 0) ? (2.0f * env * bar_e2 + 4.0f * env * env * env * bar_e4) : 0.0f;
+    if (is_local_pair && l8 == 0) {{
+      d_env += 2.0f * env * __ldg(bar_j + 0) + 4.0f * env * env * env * __ldg(bar_j + 1);
+    }}
+    float d_r = 0.0f;
+
+    const float ux = dx * inv_r, uy = dy * inv_r, uz = dz * inv_r;
+    float b1[3], b2[5], b3[7], b4[9];
+    eval_harmonics(ux, uy, uz, b1, b2, b3, b4);
+    float db1[3] = {{0.0f, 0.0f, 0.0f}};
+    float db2[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    float db3[7] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    float db4[9] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+
+    const int pair_ij = (ti * kP + tj) * kC0;
+    const int pair_ji = (tj * kP + ti) * kC0;
+    const bool same_sp = (ti == tj);
+#pragma unroll
+    for (int k = 0; k < kCPerLane; ++k) {{
+      const int c = l8 + k * kEdgeW;
+      if (c >= kC0) break;
+      {ch_eval_pair_bwd}
+
+      const float sc_ij = __ldg(scale_tbl + pair_ij + c);
+      float val_ij = fmaf(sc_ij, g, __ldg(shift_tbl + pair_ij + c));
+      float dval_ij = sc_ij * dg;
+      if constexpr (kR > 0) {{
+        const float* __restrict__ mp = mix_tbl + (pair_ij + c) * kR;
+#pragma unroll
+        for (int m = 0; m < kR; ++m) {{
+          const float u_m = __ldg(mp + m);
+          val_ij = fmaf(u_m, modes[m], val_ij);
+          dval_ij = fmaf(u_m, dmodes[m], dval_ij);
+        }}
+      }}
+      const float amp_ij = env * val_ij;
+      const float e_amp_ij = env * amp_ij;
+      const float bar_amp_i = bar[kOffC0 + c];
+      float dir_dot_i = 0.0f;
+      if (c < kC1) {{
+#pragma unroll
+        for (int m = 0; m < 3; ++m) {{
+          const float b_bar = bar[kOffL1 + m * kC1 + c];
+          dir_dot_i = fmaf(b_bar, b1[m], dir_dot_i);
+          db1[m] = fmaf(b_bar, e_amp_ij, db1[m]);
+        }}
+      }}
+      if (c < kC2) {{
+#pragma unroll
+        for (int m = 0; m < 5; ++m) {{
+          const float b_bar = bar[kOffL2 + m * kC2 + c];
+          dir_dot_i = fmaf(b_bar, b2[m], dir_dot_i);
+          db2[m] = fmaf(b_bar, e_amp_ij, db2[m]);
+        }}
+      }}
+      if constexpr (kLmax >= 3) {{
+        if (c < kC3) {{
+#pragma unroll
+          for (int m = 0; m < 7; ++m) {{
+            const float b_bar = bar[kOffL3 + m * kC3 + c];
+            dir_dot_i = fmaf(b_bar, b3[m], dir_dot_i);
+            db3[m] = fmaf(b_bar, e_amp_ij, db3[m]);
+          }}
+        }}
+      }}
+      if constexpr (kLmax >= 4) {{
+        if (c < kC4) {{
+#pragma unroll
+          for (int m = 0; m < 9; ++m) {{
+            const float b_bar = bar[kOffL4 + m * kC4 + c];
+            dir_dot_i = fmaf(b_bar, b4[m], dir_dot_i);
+            db4[m] = fmaf(b_bar, e_amp_ij, db4[m]);
+          }}
+        }}
+      }}
+      d_env = fmaf(bar_amp_i, val_ij, d_env);
+      d_env = fmaf(2.0f * env * val_ij, dir_dot_i, d_env);
+      const float coeff_dval_i = fmaf(env, bar_amp_i, env * env * dir_dot_i);
+      d_r = fmaf(coeff_dval_i, dval_ij, d_r);
+
+      // Combine reverse edge (j -> i) differentiated directly w.r.t. dr_ij = x_j - x_i:
+      // r(-dr_ij) = r(dr_ij) (even) and Y_l(-u) = (-1)^l Y_l(u), so ONE harmonics VJP
+      // and ONE atomic force/virial scatter handles both (i -> j) and (j -> i) simultaneously!
+      if (is_local_pair) {{
+        float val_ji = val_ij;
+        float dval_ji = dval_ij;
+        if (!same_sp) {{
+          const float sc_ji = __ldg(scale_tbl + pair_ji + c);
+          val_ji = fmaf(sc_ji, g, __ldg(shift_tbl + pair_ji + c));
+          dval_ji = sc_ji * dg;
+          if constexpr (kR > 0) {{
+            const float* __restrict__ mp_ji = mix_tbl + (pair_ji + c) * kR;
+#pragma unroll
+            for (int m = 0; m < kR; ++m) {{
+              const float u_m = __ldg(mp_ji + m);
+              val_ji = fmaf(u_m, modes[m], val_ji);
+              dval_ji = fmaf(u_m, dmodes[m], dval_ji);
+            }}
+          }}
+        }}
+        const float amp_ji = env * val_ji;
+        const float e_amp_ji = env * amp_ji;
+        const float bar_amp_j = __ldg(bar_j + kOffC0 + c);
+        float dir_dot_j = 0.0f;
+        if (c < kC1) {{
+#pragma unroll
+          for (int m = 0; m < 3; ++m) {{
+            const float b_bar = __ldg(bar_j + kOffL1 + m * kC1 + c);
+            dir_dot_j = fmaf(b_bar, -b1[m], dir_dot_j);
+            db1[m] = fmaf(b_bar, -e_amp_ji, db1[m]);
+          }}
+        }}
+        if (c < kC2) {{
+#pragma unroll
+          for (int m = 0; m < 5; ++m) {{
+            const float b_bar = __ldg(bar_j + kOffL2 + m * kC2 + c);
+            dir_dot_j = fmaf(b_bar, b2[m], dir_dot_j);
+            db2[m] = fmaf(b_bar, e_amp_ji, db2[m]);
+          }}
+        }}
+        if constexpr (kLmax >= 3) {{
+          if (c < kC3) {{
+#pragma unroll
+            for (int m = 0; m < 7; ++m) {{
+              const float b_bar = __ldg(bar_j + kOffL3 + m * kC3 + c);
+              dir_dot_j = fmaf(b_bar, -b3[m], dir_dot_j);
+              db3[m] = fmaf(b_bar, -e_amp_ji, db3[m]);
+            }}
+          }}
+        }}
+        if constexpr (kLmax >= 4) {{
+          if (c < kC4) {{
+#pragma unroll
+            for (int m = 0; m < 9; ++m) {{
+              const float b_bar = __ldg(bar_j + kOffL4 + m * kC4 + c);
+              dir_dot_j = fmaf(b_bar, b4[m], dir_dot_j);
+              db4[m] = fmaf(b_bar, e_amp_ji, db4[m]);
+            }}
+          }}
+        }}
+        d_env = fmaf(bar_amp_j, val_ji, d_env);
+        d_env = fmaf(2.0f * env * val_ji, dir_dot_j, d_env);
+        const float coeff_dval_j = fmaf(env, bar_amp_j, env * env * dir_dot_j);
+        d_r = fmaf(coeff_dval_j, dval_ji, d_r);
+      }}
+    }}
+
+    float dux = 0.0f, duy = 0.0f, duz = 0.0f;
+    eval_harmonics_vjp(ux, uy, uz, db1, db2, db3, db4, dux, duy, duz);
+    d_r = fmaf(d_env, denv, d_r);
+
+    auto red8 = [&](float v) {{
+#pragma unroll
+      for (int off = kEdgeW / 2; off >= 1; off >>= 1) {{
+        v += __shfl_down_sync(sub_mask, v, off, kEdgeW);
+      }}
+      return v;
+    }};
+    d_r = red8(d_r);
+    dux = red8(dux);
+    duy = red8(duy);
+    duz = red8(duz);
+
+    float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+    if (l8 == 0) {{
+      d_r = in_b ? (d_r * kInvH) : 0.0f;
+      const float u_dot_du = fmaf(ux, dux, fmaf(uy, duy, uz * duz));
+      gx = fmaf(d_r, ux, (dux - u_dot_du * ux) * inv_r);
+      gy = fmaf(d_r, uy, (duy - u_dot_du * uy) * inv_r);
+      gz = fmaf(d_r, uz, (duz - u_dot_du * uz) * inv_r);
+      fx_dst += gx;
+      fy_dst += gy;
+      fz_dst += gz;
+      if constexpr (kVirial || kAtomVirial) {{
+        v0 = fmaf(-dx, gx, v0);
+        v1 = fmaf(-dy, gy, v1);
+        v2 = fmaf(-dz, gz, v2);
+        v3 = fmaf(-0.5f, fmaf(dx, gy, dy * gx), v3);
+        v4 = fmaf(-0.5f, fmaf(dx, gz, dz * gx), v4);
+        v5 = fmaf(-0.5f, fmaf(dy, gz, dz * gy), v5);
+      }}
+    }}
+    const float g_x = __shfl_sync(sub_mask, gx, 0, kEdgeW);
+    const float g_y = __shfl_sync(sub_mask, gy, 0, kEdgeW);
+    const float g_z = __shfl_sync(sub_mask, gz, 0, kEdgeW);
+    if (l8 < 3) {{
+      const float g_comp = (l8 == 0) ? -g_x : ((l8 == 1) ? -g_y : -g_z);
+      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + l8, g_comp);
+    }}
+    if constexpr (kAtomVirial) {{
+#pragma unroll
+      for (int vc = l8; vc < 6; vc += kEdgeW) {{
+        double hv = 0.0;
+        if (vc == 0) hv = -0.5 * static_cast<double>(dx) * static_cast<double>(g_x);
+        else if (vc == 1) hv = -0.5 * static_cast<double>(dy) * static_cast<double>(g_y);
+        else if (vc == 2) hv = -0.5 * static_cast<double>(dz) * static_cast<double>(g_z);
+        else if (vc == 3) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_y) + static_cast<double>(dy) * static_cast<double>(g_x));
+        else if (vc == 4) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_z) + static_cast<double>(dz) * static_cast<double>(g_x));
+        else hv = -0.25 * (static_cast<double>(dy) * static_cast<double>(g_z) + static_cast<double>(dz) * static_cast<double>(g_y));
+        atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + vc, hv);
+      }}
+    }}
+  }}
+
+  auto red4_f = [](float v) {{
+#pragma unroll
+    for (int off = 16; off >= kEdgeW; off >>= 1) {{
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    }}
+    return v;
+  }};
+  fx_dst = red4_f(fx_dst);
+  fy_dst = red4_f(fy_dst);
+  fz_dst = red4_f(fz_dst);
+  if constexpr (kVirial || kAtomVirial) {{
+    v0 = red4_f(v0); v1 = red4_f(v1); v2 = red4_f(v2);
+    v3 = red4_f(v3); v4 = red4_f(v4); v5 = red4_f(v5);
+  }}
+  const float fi_x = __shfl_sync(0xffffffffu, fx_dst, 0);
+  const float fi_y = __shfl_sync(0xffffffffu, fy_dst, 0);
+  const float fi_z = __shfl_sync(0xffffffffu, fz_dst, 0);
+  if (lane < 3) {{
+    const float fc = (lane == 0) ? fi_x : ((lane == 1) ? fi_y : fi_z);
+    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + lane, fc);
+  }}
+  if constexpr (kVirial || kAtomVirial) {{
+    const double vv0 = static_cast<double>(__shfl_sync(0xffffffffu, v0, 0));
+    const double vv1 = static_cast<double>(__shfl_sync(0xffffffffu, v1, 0));
+    const double vv2 = static_cast<double>(__shfl_sync(0xffffffffu, v2, 0));
+    const double vv3 = static_cast<double>(__shfl_sync(0xffffffffu, v3, 0));
+    const double vv4 = static_cast<double>(__shfl_sync(0xffffffffu, v4, 0));
+    const double vv5 = static_cast<double>(__shfl_sync(0xffffffffu, v5, 0));
+    if (lane < 6) {{
+      const double vc = (lane == 0) ? vv0 : ((lane == 1) ? vv1 : ((lane == 2) ? vv2 : ((lane == 3) ? vv3 : ((lane == 4) ? vv4 : vv5))));
+      if constexpr (kVirial) {{
+        atomicAdd(d_virial6 + lane, vc);
+      }}
+      if constexpr (kAtomVirial) {{
+        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + lane, 0.5 * vc);
+      }}
+    }}
+  }}
+}}
+
 }} // namespace {prefix}csr_edge
 """
 
@@ -2571,6 +3215,18 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
         f"    }}"
     )
 
+    def _fwd_half_dispatch(split_k: int) -> str:
+        blocks_expr = (
+            "(n_nodes + 3) / 4" if split_k == 1 else f"(n_nodes * {split_k} + 3) / 4"
+        )
+        return (
+            f"        cudaMemsetAsync(out_m, 0, static_cast<size_t>(n_nodes) * {S} * sizeof(float), stream);\n"
+            f"        const int blocks = {blocks_expr};\n"
+            f"        {prefix}csr_edge::{prefix}csr_edge_fwd_half_kernel<{split_k}><<<blocks, 128, 0, stream>>>(\n"
+            f"            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
+            f"            spl_p, sc_p, sh_p, mx_p, rcut_skip, out_m);"
+        )
+
     fwd_launch = f"""  {{
     const int32_t n_nodes = ctx->csr.n_nodes;
     float* out_m = reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{fwd_out_dyn_slot}]);
@@ -2579,9 +3235,20 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
     const float* sh_p = reinterpret_cast<const float*>(ctx->static_arena + {shift_off}ULL);
     const float* mx_p = {mix_ptr_expr};
     const float rcut_skip = ctx->csr_rcut_sq_skip;
+    const bool use_half_list = (ctx->csr.d_x4 != nullptr) && ({prefix}csr_edge::half_list_env_mode() != 0);
 {act_setup}
     if (n_nodes > 0) {{
-      if (n_nodes <= 384) {{
+      if (use_half_list) {{
+        if (n_nodes <= 384) {{
+{_fwd_half_dispatch(8)}
+        }} else if (n_nodes <= 768) {{
+{_fwd_half_dispatch(4)}
+        }} else if (n_nodes <= 8192) {{
+{_fwd_half_dispatch(2)}
+        }} else {{
+{_fwd_half_dispatch(1)}
+        }}
+      }} else if (n_nodes <= 384) {{
 {_fwd_dispatch(8)}
       }} else if (n_nodes <= 768) {{
 {_fwd_dispatch(4)}
@@ -2592,6 +3259,33 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
       }}
     }}
   }}"""
+
+    def _bwd_half_call(split_k: int) -> str:
+        blocks_expr = (
+            "(n_nodes + 3) / 4" if split_k == 1 else f"(n_nodes * {split_k} + 3) / 4"
+        )
+
+        def _hvcall(vir_b: str, avir_b: str) -> str:
+            return (
+                f"{prefix}csr_edge::{prefix}csr_edge_bwd_half_kernel<{split_k}, {vir_b}, {avir_b}><<<blocks, 128, 0, stream>>>(\n"
+                f"              n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
+                f"              spl_p, sc_p, sh_p, mx_p, bar_m, rcut_skip, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6);"
+            )
+
+        return (
+            f"        const int blocks = {blocks_expr};\n"
+            f"        if (ctx->csr.compute_atom_virial) {{\n"
+            f"          if (ctx->csr.compute_virial) {{\n"
+            f"            {_hvcall('true', 'true')}\n"
+            f"          }} else {{\n"
+            f"            {_hvcall('false', 'true')}\n"
+            f"          }}\n"
+            f"        }} else if (ctx->csr.compute_virial) {{\n"
+            f"          {_hvcall('true', 'false')}\n"
+            f"        }} else {{\n"
+            f"          {_hvcall('false', 'false')}\n"
+            f"        }}"
+        )
 
     def _bwd_call(split_k: int) -> str:
         blocks_expr = (
@@ -2644,9 +3338,20 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
     const float* sh_p = reinterpret_cast<const float*>(ctx->static_arena + {shift_off}ULL);
     const float* mx_p = {mix_ptr_expr};
     const float rcut_skip = ctx->csr_rcut_sq_skip;
+    const bool use_half_list = (ctx->csr.d_x4 != nullptr) && ({prefix}csr_edge::half_list_env_mode() != 0);
 {act_setup}
     if (n_nodes > 0) {{
-      if (n_nodes <= 384) {{
+      if (use_half_list) {{
+        if (n_nodes <= 384) {{
+{_bwd_half_call(8)}
+        }} else if (n_nodes <= 768) {{
+{_bwd_half_call(4)}
+        }} else if (n_nodes <= 8192) {{
+{_bwd_half_call(2)}
+        }} else {{
+{_bwd_half_call(1)}
+        }}
+      }} else if (n_nodes <= 384) {{
 {_bwd_call(8)}
       }} else if (n_nodes <= 768) {{
 {_bwd_call(4)}

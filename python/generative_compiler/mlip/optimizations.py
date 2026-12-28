@@ -26,6 +26,7 @@ from generative_compiler.tensor import (
     add,
     broadcast,
     cast,
+    compare,
     constant,
     cubic_spline_1d,
     divide,
@@ -36,15 +37,28 @@ from generative_compiler.tensor import (
     linearize,
     multiply,
     optimize,
+    reduce_sum,
     runtime_indexed_max,
     runtime_indexed_scatter_add,
     runtime_indexed_select,
+    sqrt,
     stop_gradient,
+    tanh,
     transpose_program,
+    where,
+)
+from generative_compiler.tensor.control_flow import (
+    ScanProgram,
+    WhileLoopProgram,
+    vjp_scan,
+)
+from generative_compiler.tensor.native_loop import (
+    CompiledResidentWhile,
+    compile_resident_while,
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +610,7 @@ class ConservativeAmpPlan:
 def apply_conservative_amp_policy(
     program: Program,
     *,
-    compute_precision: typing.Literal["fp16", "tf32", "fp32"] = "tf32",
+    compute_precision: typing.Literal["fp8", "fp16", "bf16", "tf32", "fp32"] = "tf32",
     weight_storage_dtype: typing.Literal["float16", "float32"] = "float32",
     energy_outputs: typing.Sequence[str] = ("energy", "virial"),
     force_outputs: typing.Sequence[str] = ("forces",),
@@ -669,14 +683,1252 @@ def build_dual_stream_short_long_program(
     return Program(outputs)
 
 
+# ---------------------------------------------------------------------------
+# 6. Cross-Layer Shared Edge-Geometry Builder (Multi-Hop DPA-4 / Repformer)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SharedEdgeGeometry:
+    """Shared per-edge radial/angular geometry SSA nodes reused across all hops.
+
+    Computing ``(r, u_xyz, env(r))`` once from ``edge_vec`` and sharing those
+    TensorIR nodes across every message-passing hop eliminates ``(L - 1)``
+    redundant ``sqrt`` / division / cutoff-envelope subgraphs in both forward
+    and Reverse-AD backward passes.
+    """
+
+    edge_vec: Node
+    r: Node
+    u_xyz: Node
+    env: Node
+    r_cut: float
+    r_smth: float
+    edge_src: Node | None = None
+    edge_dst: Node | None = None
+
+
+def _frac(value: float | Fraction) -> Fraction:
+    if isinstance(value, Fraction):
+        return value
+    return Fraction(str(float(value))).limit_denominator(10**12)
+
+
+def _arr_index(name: str, size: int) -> Index:
+    """Create a generic positional Index compatible with ``where`` / ``compare``."""
+    return Index(name, IndexSpace(f"_array_extent_{size}", "matrix", size))
+
+
+def build_edge_geometry_nodes(
+    edge_vec: Node,
+    *,
+    r_cut: float,
+    r_smth: float | None = None,
+    eps: float = 1e-12,
+    edge_src: Node | None = None,
+    edge_dst: Node | None = None,
+) -> SharedEdgeGeometry:
+    """Build shared ``(r, u_xyz, env(r))`` TensorIR nodes from ``edge_vec`` ``(E, 3)``.
+
+    Uses the standard smooth C^2 quintic switching envelope:
+        ``u = clip((r - r_smth) / (r_cut - r_smth), 0, 1)``
+        ``env(r) = 1 - u^3 * (10 - 15*u + 6*u^2)``
+    which equals ``1`` for ``r <= r_smth`` and smoothly vanishes with continuous
+    first and second derivatives at ``r >= r_cut``.
+    """
+    if len(edge_vec.spec.shape) != 2 or edge_vec.spec.shape[1] != 3:
+        raise ValueError(
+            f"Expected edge_vec shape (E, 3), got {edge_vec.spec.shape}"
+        )
+    r_cut_f = float(r_cut)
+    r_smth_f = 0.5 * r_cut_f if r_smth is None else float(r_smth)
+    if not (0.0 <= r_smth_f < r_cut_f):
+        raise ValueError(
+            f"Require 0 <= r_smth < r_cut, got r_smth={r_smth_f}, r_cut={r_cut_f}"
+        )
+
+    e_idx, xyz_idx = edge_vec.spec.indices
+    dtype = edge_vec.spec.dtype
+
+    # r = sqrt(||dr||^2 + eps), u_xyz = dr / r
+    r2 = reduce_sum(multiply(edge_vec, edge_vec), (1,))
+    eps_b = broadcast(
+        constant(_frac(eps), TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
+    )
+    r = sqrt(add(r2, eps_b))
+    u_xyz = divide(edge_vec, broadcast(r, (e_idx, xyz_idx), (0,)))
+
+    # Smooth C^2 quintic switching envelope env(r) in [0, 1].
+    inv_span = _frac(1.0 / (r_cut_f - r_smth_f))
+    zero_e = broadcast(
+        constant(0, TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
+    )
+    one_e = broadcast(
+        constant(1, TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
+    )
+    r_smth_e = broadcast(
+        constant(_frac(r_smth_f), TensorSpec(dtype=dtype, role="constant")),
+        (e_idx,),
+        (),
+    )
+    s_raw = add(
+        zero_e,
+        add(r, r_smth_e, coefficients=(1, -1)),
+        coefficients=(0, inv_span),
+    )
+    s = where(
+        compare("less", s_raw, zero_e),
+        zero_e,
+        where(compare("greater", s_raw, one_e), one_e, s_raw),
+    )
+    s2 = multiply(s, s)
+    s3 = multiply(s2, s)
+    ten_e = broadcast(
+        constant(10, TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
+    )
+    poly = add(add(ten_e, s, coefficients=(1, -15)), s2, coefficients=(1, 6))
+    env = add(one_e, multiply(s3, poly), coefficients=(1, -1))
+
+    return SharedEdgeGeometry(
+        edge_vec=edge_vec,
+        r=r,
+        u_xyz=u_xyz,
+        env=env,
+        r_cut=r_cut_f,
+        r_smth=r_smth_f,
+        edge_src=edge_src,
+        edge_dst=edge_dst,
+    )
+
+
+def build_shared_edge_geometry_program(
+    layer_builders: Sequence[Callable[[Node, SharedEdgeGeometry, int], Node]],
+    *,
+    n_atoms: int,
+    n_edges: int,
+    node_dim: int,
+    r_cut: float,
+    r_smth: float | None = None,
+    eps: float = 1e-12,
+    dtype: str = "float32",
+    edge_vec_name: str = "edge_vec",
+    node_init_name: str = "h0",
+    src_index_name: str = "edge_src",
+    dst_index_name: str = "edge_dst",
+    readout_builder: Callable[[Node, SharedEdgeGeometry], Node | Mapping[str, Node]]
+    | None = None,
+    include_geometry_outputs: bool = False,
+) -> Program:
+    """Build a multi-hop message-passing Program reusing ``(r, u_xyz, env(r))`` once.
+
+    Each callable in ``layer_builders`` receives ``(h_node, geom, layer_idx)``
+    where ``geom`` holds the single shared ``(r, u_xyz, env)`` SSA nodes. Because
+    geometry is built once outside the layer loop, the compiled TensorIR DAG
+    contains only one ``sqrt`` and one cutoff-envelope computation across all hops.
+    """
+    if not layer_builders:
+        raise ValueError("layer_builders must contain at least one layer")
+
+    n_idx = _arr_index("n", n_atoms)
+    e_idx = _arr_index("e", n_edges)
+    d_idx = _arr_index("d", node_dim)
+    xyz_idx = _arr_index("c", 3)
+
+    edge_vec = input_tensor(
+        edge_vec_name,
+        TensorSpec((e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    h = input_tensor(
+        node_init_name,
+        TensorSpec((n_idx, d_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    edge_src = input_tensor(
+        src_index_name, TensorSpec((e_idx,), dtype="int64", role="input")
+    )
+    edge_dst = input_tensor(
+        dst_index_name, TensorSpec((e_idx,), dtype="int64", role="input")
+    )
+
+    geom = build_edge_geometry_nodes(
+        edge_vec,
+        r_cut=r_cut,
+        r_smth=r_smth,
+        eps=eps,
+        edge_src=edge_src,
+        edge_dst=edge_dst,
+    )
+
+    for layer_idx, builder in enumerate(layer_builders):
+        h = builder(h, geom, layer_idx)
+
+    outputs: dict[str, Node] = {"h_final": h}
+    if readout_builder is not None:
+        ro = readout_builder(h, geom)
+        if isinstance(ro, Node):
+            outputs["energy"] = ro
+        else:
+            outputs.update(ro)
+    if include_geometry_outputs:
+        outputs["r"] = geom.r
+        outputs["u_xyz"] = geom.u_xyz
+        outputs["env"] = geom.env
+    return optimize(Program(outputs))
+
+
+# ---------------------------------------------------------------------------
+# 7. Edge Activation Rematerialization (Checkpointed Multi-Hop Reverse AD)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RematerializedMultihopGradResult:
+    """Result and saved-activation footprint report for rematerialized multi-hop VJP."""
+
+    energy: float
+    h_final: np.ndarray
+    grad_h0: np.ndarray
+    grad_edge_vec: np.ndarray
+    grad_layer_weights: dict[str, np.ndarray]
+    grad_w_out: np.ndarray
+    checkpoints_stored: int
+    recomputed_steps: int
+    saved_node_bytes: int
+    naive_edge_activation_bytes: int
+    memory_reduction_ratio: float
+
+
+@dataclass(frozen=True)
+class RematerializedMultihopProgram:
+    """Multi-hop DPA-4/Repformer program checkpointing only ``(N, D)`` node states.
+
+    Precomputes shared edge geometry ``(r, u_xyz, env)`` once, executes ``L``
+    message-passing hops via :class:`ScanProgram` storing only ``(N, D)`` node
+    checkpoints, and rematerializes ``(E, C)`` edge messages one hop at a time
+    inside Reverse-AD (:func:`vjp_scan`).
+    """
+
+    geometry_program: Program
+    scan: ScanProgram
+    readout_program: Program
+    n_layers: int
+    n_atoms: int
+    n_edges: int
+    node_dim: int
+    edge_channels: int
+    r_cut: float
+    r_smth: float
+    eps: float
+    dtype: str
+
+    def to_unrolled_program(self) -> Program:
+        """Build the mathematically equivalent naive unrolled ``L``-layer Program.
+
+        Useful as an uncheckpointed reference baseline for verifying exact
+        forward/gradient parity and comparing saved activation footprints.
+        """
+        n_idx = _arr_index("n", self.n_atoms)
+        e_idx = _arr_index("e", self.n_edges)
+        d_idx = _arr_index("d", self.node_dim)
+        c_idx = _arr_index("ch", self.edge_channels)
+        xyz_idx = _arr_index("c", 3)
+
+        edge_vec = input_tensor(
+            "edge_vec",
+            TensorSpec(
+                (e_idx, xyz_idx), dtype=self.dtype, role="parameter", differentiable=True
+            ),
+        )
+        h = input_tensor(
+            "h0",
+            TensorSpec(
+                (n_idx, d_idx), dtype=self.dtype, role="parameter", differentiable=True
+            ),
+        )
+        edge_src = input_tensor(
+            "edge_src", TensorSpec((e_idx,), dtype="int64", role="input")
+        )
+        edge_dst = input_tensor(
+            "edge_dst", TensorSpec((e_idx,), dtype="int64", role="input")
+        )
+        geom = build_edge_geometry_nodes(
+            edge_vec,
+            r_cut=self.r_cut,
+            r_smth=self.r_smth,
+            eps=self.eps,
+            edge_src=edge_src,
+            edge_dst=edge_dst,
+        )
+
+        for l_idx in range(self.n_layers):
+            w_msg = input_tensor(
+                f"w_msg_{l_idx}",
+                TensorSpec(
+                    (d_idx, c_idx), dtype=self.dtype, role="parameter", differentiable=True
+                ),
+            )
+            w_dir = input_tensor(
+                f"w_dir_{l_idx}",
+                TensorSpec(
+                    (xyz_idx, c_idx),
+                    dtype=self.dtype,
+                    role="parameter",
+                    differentiable=True,
+                ),
+            )
+            w_rad = input_tensor(
+                f"w_rad_{l_idx}",
+                TensorSpec(
+                    (c_idx,), dtype=self.dtype, role="parameter", differentiable=True
+                ),
+            )
+            w_upd = input_tensor(
+                f"w_upd_{l_idx}",
+                TensorSpec(
+                    (c_idx, d_idx), dtype=self.dtype, role="parameter", differentiable=True
+                ),
+            )
+            h = _multihop_edge_message_layer(
+                h,
+                geom.r,
+                geom.u_xyz,
+                geom.env,
+                edge_src,
+                edge_dst,
+                w_msg,
+                w_dir,
+                w_rad,
+                w_upd,
+            )
+
+        w_out = input_tensor(
+            "w_out",
+            TensorSpec(
+                (d_idx,), dtype=self.dtype, role="parameter", differentiable=True
+            ),
+        )
+        e_atom = einsum("nd,d->n", h, w_out)
+        energy = reduce_sum(e_atom, (0,))
+        return optimize(Program({"energy": energy, "h_final": h}))
+
+    def value_and_grad(
+        self,
+        *,
+        h0: np.ndarray,
+        edge_vec: np.ndarray,
+        edge_src: np.ndarray,
+        edge_dst: np.ndarray,
+        w_msg: np.ndarray,
+        w_dir: np.ndarray,
+        w_rad: np.ndarray,
+        w_upd: np.ndarray,
+        w_out: np.ndarray,
+        checkpoint_every: int | None = 1,
+        backend: typing.Literal["interpreter", "cpu", "cuda"] = "interpreter",
+        target: str = "sm_120",
+        cache_dir: str | None = None,
+    ) -> RematerializedMultihopGradResult:
+        """Evaluate energy and exact gradients while checkpointing only ``(N, D)`` node states.
+
+        Setting ``checkpoint_every=1`` checkpoints node state ``(N, D)`` at every
+        hop while discarding all ``(E, C)`` edge activations (rematerializing one
+        hop's ``(E, C)`` messages at a time during backward); setting
+        ``checkpoint_every=None`` uses O(sqrt(L)) node checkpoints too.
+        """
+        np_dt = np.dtype(self.dtype)
+        h0_a = np.asarray(h0, dtype=np_dt)
+        ev_a = np.asarray(edge_vec, dtype=np_dt)
+        src_a = np.asarray(edge_src, dtype=np.int64)
+        dst_a = np.asarray(edge_dst, dtype=np.int64)
+        w_out_a = np.asarray(w_out, dtype=np_dt)
+        xs_feeds = {
+            "w_msg": np.asarray(w_msg, dtype=np_dt),
+            "w_dir": np.asarray(w_dir, dtype=np_dt),
+            "w_rad": np.asarray(w_rad, dtype=np_dt),
+            "w_upd": np.asarray(w_upd, dtype=np_dt),
+        }
+
+        # 1. Shared edge geometry forward (computed once across all L hops).
+        geom_out = execute(self.geometry_program, {"edge_vec": ev_a}).outputs
+        scan_params = {
+            "r": geom_out["r"],
+            "u_xyz": geom_out["u_xyz"],
+            "env": geom_out["env"],
+            "edge_src": src_a,
+            "edge_dst": dst_a,
+        }
+
+        # 2. Forward-only readout seed: run scan to get h_final, then differentiate readout.
+        #    We compute readout VJP on the exact h_final and chain back through vjp_scan.
+        from generative_compiler.tensor.control_flow import execute_scan
+
+        fwd_scan = execute_scan(
+            self.scan,
+            {"h": h0_a},
+            xs=xs_feeds,
+            params=scan_params,
+            length=self.n_layers,
+        )
+        h_final = fwd_scan.final_carry["h"]
+        ro_out = execute(
+            self.readout_program, {"h": h_final, "w_out": w_out_a}
+        ).outputs
+        energy = float(ro_out["energy"])
+
+        ro_vjp = transpose_program(
+            self.readout_program,
+            ("energy",),
+            inputs=("h", "w_out"),
+            allow_external_mask_where=True,
+            allow_comparison_where=True,
+        )
+        ro_seed = next(iter(ro_vjp.input_map))
+        ro_grads = execute(
+            ro_vjp.program,
+            {
+                "h": h_final,
+                "w_out": w_out_a,
+                ro_seed: np.array(1.0, dtype=np_dt),
+            },
+        ).outputs
+        ro_grad_map = {orig: gname for gname, orig in ro_vjp.output_map.items()}
+        bar_h_final = np.asarray(ro_grads[ro_grad_map["h"]], dtype=np_dt)
+        grad_w_out = np.asarray(ro_grads[ro_grad_map["w_out"]], dtype=np_dt)
+
+        # 3. Checkpointed multi-hop reverse pass: stores ONLY (N, D) node checkpoints
+        #    and rematerializes (E, C) edge activations one layer at a time!
+        scan_vjp = vjp_scan(
+            self.scan,
+            {"h": h0_a},
+            cotangents_final_carry={"h": bar_h_final},
+            xs=xs_feeds,
+            params=scan_params,
+            length=self.n_layers,
+            checkpoint_every=checkpoint_every,
+            backend=backend,
+            target=target,
+            cache_dir=cache_dir,
+        )
+
+        # 4. Chain shared geometry cotangents (bar_r, bar_u_xyz, bar_env) -> grad_edge_vec.
+        geom_vjp = transpose_program(
+            self.geometry_program,
+            ("r", "u_xyz", "env"),
+            inputs=("edge_vec",),
+            allow_external_mask_where=True,
+            allow_comparison_where=True,
+        )
+        geom_seed_for = {orig: seed for seed, orig in geom_vjp.input_map.items()}
+        geom_grad_name = next(
+            g for g, orig in geom_vjp.output_map.items() if orig == "edge_vec"
+        )
+        geom_vjp_feeds: dict[str, np.ndarray] = {"edge_vec": ev_a}
+        for g_key in ("r", "u_xyz", "env"):
+            if g_key in geom_seed_for:
+                geom_vjp_feeds[geom_seed_for[g_key]] = np.asarray(
+                    scan_vjp.grad_params.get(g_key, np.zeros_like(geom_out[g_key])),
+                    dtype=np_dt,
+                )
+        grad_edge_vec = np.asarray(
+            execute(geom_vjp.program, geom_vjp_feeds).outputs[geom_grad_name],
+            dtype=np_dt,
+        )
+
+        itemsize = int(np_dt.itemsize)
+        saved_node_bytes = (
+            int(scan_vjp.checkpoints_stored) * self.n_atoms * self.node_dim * itemsize
+        )
+        # Naive uncheckpointed reverse AD retains (E, C) pre-activation + post-activation
+        # edge tensors across all L hops simultaneously.
+        naive_edge_bytes = (
+            2 * self.n_layers * self.n_edges * self.edge_channels * itemsize
+        )
+        ratio = float(naive_edge_bytes) / float(max(saved_node_bytes, 1))
+        return RematerializedMultihopGradResult(
+            energy=energy,
+            h_final=h_final,
+            grad_h0=scan_vjp.grad_init_carry["h"],
+            grad_edge_vec=grad_edge_vec,
+            grad_layer_weights=dict(scan_vjp.grad_xs),
+            grad_w_out=grad_w_out,
+            checkpoints_stored=int(scan_vjp.checkpoints_stored),
+            recomputed_steps=int(scan_vjp.recomputed_steps),
+            saved_node_bytes=saved_node_bytes,
+            naive_edge_activation_bytes=naive_edge_bytes,
+            memory_reduction_ratio=ratio,
+        )
+
+
+def _multihop_edge_message_layer(
+    h: Node,
+    r: Node,
+    u_xyz: Node,
+    env: Node,
+    edge_src: Node,
+    edge_dst: Node,
+    w_msg: Node,
+    w_dir: Node,
+    w_rad: Node,
+    w_upd: Node,
+) -> Node:
+    """Single DPA-4/Repformer-style residual edge-message-passing hop."""
+    n_idx, d_idx = h.spec.indices
+    e_idx = r.spec.indices[0]
+    c_idx = w_msg.spec.indices[1]
+
+    h_src = runtime_indexed_select(h, ((0, edge_src),), e_idx)
+    h_dst = runtime_indexed_select(h, ((0, edge_dst),), e_idx)
+    h_pair = add(h_src, h_dst)
+
+    # Combine node-pair projection + angular direction + radial modulation -> (E, C).
+    msg_node = einsum("ed,dc->ec", h_pair, w_msg)
+    msg_dir = einsum("ea,ac->ec", u_xyz, w_dir)
+    msg_rad = multiply(
+        broadcast(r, (e_idx, c_idx), (0,)),
+        broadcast(w_rad, (e_idx, c_idx), (1,)),
+    )
+    pre_act = add(add(msg_node, msg_dir), msg_rad)
+    edge_msg = multiply(broadcast(env, (e_idx, c_idx), (0,)), tanh(pre_act))
+
+    # Project (E, C) -> (E, D) and scatter-add into destination atoms with residual skip.
+    msg_d = einsum("ec,cd->ed", edge_msg, w_upd)
+    agg = runtime_indexed_scatter_add(msg_d, ((0, edge_dst),), (n_idx, d_idx))
+    return add(h, agg)
+
+
+def build_rematerialized_multihop_program(
+    *,
+    n_layers: int,
+    n_atoms: int,
+    n_edges: int,
+    node_dim: int,
+    edge_channels: int,
+    r_cut: float,
+    r_smth: float | None = None,
+    eps: float = 1e-12,
+    dtype: str = "float64",
+) -> RematerializedMultihopProgram:
+    """Build a multi-hop message-passing MLIP that checkpoints only ``(N, D)`` node states.
+
+    Combines cross-layer shared edge geometry ``(r, u_xyz, env)`` (computed once)
+    with a :class:`ScanProgram` over hops so Reverse-AD (:func:`vjp_scan`) saves
+    only node checkpoints ``(N, D)`` while rematerializing ``(E, C)`` edge
+    activations one hop at a time during the backward sweep.
+    """
+    if n_layers < 1:
+        raise ValueError("n_layers must be >= 1")
+    r_cut_f = float(r_cut)
+    r_smth_f = 0.5 * r_cut_f if r_smth is None else float(r_smth)
+
+    n_idx = _arr_index("n", n_atoms)
+    e_idx = _arr_index("e", n_edges)
+    d_idx = _arr_index("d", node_dim)
+    c_idx = _arr_index("ch", edge_channels)
+    xyz_idx = _arr_index("c", 3)
+
+    # 1. Shared edge geometry program (executed once for all L hops).
+    ev_in = input_tensor(
+        "edge_vec",
+        TensorSpec((e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    geom = build_edge_geometry_nodes(ev_in, r_cut=r_cut_f, r_smth=r_smth_f, eps=eps)
+    geometry_program = optimize(
+        Program({"r": geom.r, "u_xyz": geom.u_xyz, "env": geom.env})
+    )
+
+    # 2. Single-hop scan body: carry is ONLY h (N, D); per-layer weights are xs;
+    #    shared (r, u_xyz, env, edge_src, edge_dst) are invariant params.
+    h_in = input_tensor(
+        "h",
+        TensorSpec((n_idx, d_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    r_in = input_tensor(
+        "r", TensorSpec((e_idx,), dtype=dtype, role="parameter", differentiable=True)
+    )
+    u_in = input_tensor(
+        "u_xyz",
+        TensorSpec((e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    env_in = input_tensor(
+        "env", TensorSpec((e_idx,), dtype=dtype, role="parameter", differentiable=True)
+    )
+    src_in = input_tensor("edge_src", TensorSpec((e_idx,), dtype="int64", role="input"))
+    dst_in = input_tensor("edge_dst", TensorSpec((e_idx,), dtype="int64", role="input"))
+    w_msg_in = input_tensor(
+        "w_msg",
+        TensorSpec((d_idx, c_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    w_dir_in = input_tensor(
+        "w_dir",
+        TensorSpec((xyz_idx, c_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    w_rad_in = input_tensor(
+        "w_rad",
+        TensorSpec((c_idx,), dtype=dtype, role="parameter", differentiable=True),
+    )
+    w_upd_in = input_tensor(
+        "w_upd",
+        TensorSpec((c_idx, d_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    h_next = _multihop_edge_message_layer(
+        h_in, r_in, u_in, env_in, src_in, dst_in, w_msg_in, w_dir_in, w_rad_in, w_upd_in
+    )
+    scan = ScanProgram(
+        body=optimize(Program({"h_next": h_next})),
+        carry_inputs=("h",),
+        carry_outputs=("h_next",),
+        xs_inputs=("w_msg", "w_dir", "w_rad", "w_upd"),
+        ys_outputs=(),
+        param_inputs=("r", "u_xyz", "env", "edge_src", "edge_dst"),
+    )
+
+    # 3. Linear node readout head: energy = sum_i h_final[i] · w_out.
+    h_ro = input_tensor(
+        "h",
+        TensorSpec((n_idx, d_idx), dtype=dtype, role="parameter", differentiable=True),
+    )
+    w_out_ro = input_tensor(
+        "w_out",
+        TensorSpec((d_idx,), dtype=dtype, role="parameter", differentiable=True),
+    )
+    readout_program = optimize(
+        Program({"energy": reduce_sum(einsum("nd,d->n", h_ro, w_out_ro), (0,))})
+    )
+
+    return RematerializedMultihopProgram(
+        geometry_program=geometry_program,
+        scan=scan,
+        readout_program=readout_program,
+        n_layers=n_layers,
+        n_atoms=n_atoms,
+        n_edges=n_edges,
+        node_dim=node_dim,
+        edge_channels=edge_channels,
+        r_cut=r_cut_f,
+        r_smth=r_smth_f,
+        eps=eps,
+        dtype=dtype,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Multi-Step ago > 0 Resident MD + MLIP CUDA Conditional WHILE Graph Helper
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ResidentMlipMdBurstResult:
+    """Result of one device-resident ``ago > 0`` multi-step MD + MLIP burst."""
+
+    r: np.ndarray
+    v: np.ndarray
+    f: np.ndarray
+    steps: int
+    skin_exceeded: bool
+    used_conditional_graph: bool
+
+
+@dataclass(frozen=True)
+class ResidentMlipMdTrajectoryResult:
+    """Summary of an NVE MD trajectory driven by multi-step CUDA Conditional Graphs."""
+
+    r: np.ndarray
+    v: np.ndarray
+    f: np.ndarray
+    total_steps: int
+    n_rebuilds: int
+    burst_steps: tuple[int, ...]
+    used_conditional_graph: bool
+    initial_total_energy: float
+    final_total_energy: float
+
+
+def build_resident_mlip_md_while_loop(
+    edge_energy_program: Program,
+    *,
+    n_atoms: int,
+    max_edges: int,
+    dt: float | Fraction,
+    max_steps: int = 32,
+    edge_vec_name: str = "dr",
+    energy_output: str = "energy",
+    half_neighbor_list: bool = True,
+    use_edge_shift: bool = True,
+    use_edge_mask: bool = True,
+    extra_param_names: Sequence[str] = (),
+    dtype: str = "float64",
+) -> tuple[WhileLoopProgram, Program]:
+    """Fuse an edge-graph MLIP force evaluator into a resident Verlet+skin ``WhileLoopProgram``.
+
+    Multiple ``ago > 0`` MD steps run completely device-resident inside a single
+    CUDA 12.4 Conditional ``WHILE`` Graph reusing the fixed neighbor list
+    ``(edge_src, edge_dst, edge_shift, edge_mask)`` until any atom's displacement
+    from ``r_ref`` exceeds ``skin / 2`` (triggering an ``ago == 0`` rebuild) or
+    ``max_steps`` is reached.
+
+    Returns ``(while_loop, energy_force_program)`` where ``energy_force_program``
+    evaluates ``(energy, forces)`` directly from ``(r, edge_src, edge_dst, ...)``
+    for initial step-0 forces and energy diagnostics.
+    """
+    from generative_compiler.tensor import ad_program as _adp
+
+    dr_node = next(
+        (
+            nd
+            for nd in edge_energy_program.live_nodes
+            if nd.op == "input" and nd.attrs["name"] == edge_vec_name
+        ),
+        None,
+    )
+    if dr_node is None:
+        raise KeyError(f"Edge vector input {edge_vec_name!r} not found in program")
+    if len(dr_node.spec.shape) != 2 or dr_node.spec.shape[1] != 3:
+        raise ValueError(f"Expected edge vector shape (E, 3), got {dr_node.spec.shape}")
+    if int(dr_node.spec.shape[0]) != int(max_edges):
+        raise ValueError(
+            f"edge_energy_program edge count {dr_node.spec.shape[0]} != max_edges {max_edges}"
+        )
+
+    e_idx, c_idx = dr_node.spec.indices
+    n_idx = Index("n", IndexSpace(f"_array_extent_{n_atoms}", "matrix", n_atoms))
+    ed_dtype = dr_node.spec.dtype
+
+    # 1. Differentiate E(dr) once via Reverse AD -> g_dr = dE / d(dr) of shape (E, 3).
+    diff_dr = input_tensor(
+        edge_vec_name,
+        TensorSpec((e_idx, c_idx), dtype=ed_dtype, role="parameter", differentiable=True),
+    )
+    diff_prog = _adp._rebuild(edge_energy_program, {dr_node: diff_dr})
+    vjp = transpose_program(
+        diff_prog,
+        (energy_output,),
+        inputs=(edge_vec_name,),
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    bar_in_name = next(iter(vjp.input_map))
+    g_out_name = next(k for k, v in vjp.output_map.items() if v == edge_vec_name)
+    bar_node = next(
+        nd
+        for nd in vjp.program.live_nodes
+        if nd.op == "input" and nd.attrs["name"] == bar_in_name
+    )
+    one_s = constant(1, TensorSpec(dtype=bar_node.spec.dtype, role="constant"))
+    g_prog = _adp._rebuild(vjp.program, {bar_node: one_s})
+    g_dr_base = g_prog.outputs[g_out_name]
+    e_base = diff_prog.outputs[energy_output]
+    # By the chain rule, F = -grad_R E(dr) always has prefactor 1 regardless of
+    # half vs. full neighbor list (pair counting belongs inside E(dr)).
+    _ = half_neighbor_list
+    scale = Fraction(1, 1)
+
+    # 2. Shared neighbor-topology parameter nodes kept device-resident across ago > 0 steps.
+    edge_src_in = input_tensor(
+        "edge_src", TensorSpec((e_idx,), dtype="int64", role="input")
+    )
+    edge_dst_in = input_tensor(
+        "edge_dst", TensorSpec((e_idx,), dtype="int64", role="input")
+    )
+    edge_shift_in = (
+        input_tensor(
+            "edge_shift", TensorSpec((e_idx, c_idx), dtype=ed_dtype, role="input")
+        )
+        if use_edge_shift
+        else None
+    )
+    edge_mask_in = (
+        input_tensor("edge_mask", TensorSpec((e_idx,), dtype=ed_dtype, role="input"))
+        if use_edge_mask
+        else None
+    )
+
+    def _build_forces_and_energy(pos_node: Node) -> tuple[Node, Node]:
+        pos_ed = pos_node if pos_node.spec.dtype == ed_dtype else cast(pos_node, ed_dtype)
+        r_src = runtime_indexed_select(pos_ed, ((0, edge_src_in),), e_idx)
+        r_dst = runtime_indexed_select(pos_ed, ((0, edge_dst_in),), e_idx)
+        dr_cur = add(r_dst, r_src, coefficients=(1, -1))
+        if edge_shift_in is not None:
+            dr_cur = add(dr_cur, edge_shift_in)
+
+        # Substitute all edge_vec input nodes in e_base and g_dr_base with dr_cur.
+        e_sub = _adp._rebuild(
+            Program({"energy": e_base}),
+            {
+                nd: dr_cur
+                for nd in diff_prog.nodes
+                if nd.op == "input" and nd.attrs["name"] == edge_vec_name
+            },
+        )
+        g_sub = _adp._rebuild(
+            Program({"g_dr": g_dr_base}),
+            {
+                nd: dr_cur
+                for nd in g_prog.nodes
+                if nd.op == "input" and nd.attrs["name"] == edge_vec_name
+            },
+        )
+        g_cur = g_sub.outputs["g_dr"]
+        if edge_mask_in is not None:
+            g_cur = multiply(g_cur, broadcast(edge_mask_in, (e_idx, c_idx), (0,)))
+        zero_eb = broadcast(
+            constant(0, TensorSpec(dtype=ed_dtype, role="constant")),
+            (e_idx, c_idx),
+            (),
+        )
+        f_src = add(zero_eb, g_cur, coefficients=(0, scale))
+        f_dst = add(zero_eb, g_cur, coefficients=(0, -scale))
+        forces_ed = add(
+            runtime_indexed_scatter_add(f_src, ((0, edge_src_in),), (n_idx, c_idx)),
+            runtime_indexed_scatter_add(f_dst, ((0, edge_dst_in),), (n_idx, c_idx)),
+        )
+        forces_out = forces_ed if ed_dtype == dtype else cast(forces_ed, dtype)
+        energy_out = e_sub.outputs["energy"]
+        return energy_out, forces_out
+
+    # Standalone energy+forces program for ago == 0 initialization & diagnostics.
+    r_ef = input_tensor("r", TensorSpec((n_idx, c_idx), dtype=dtype, role="input"))
+    e_ef, f_ef = _build_forces_and_energy(r_ef)
+    ef_prog = optimize(Program({"energy": e_ef, "forces": f_ef}))
+
+    # 3. Resident Velocity-Verlet + device-side skin check WhileLoopProgram.
+    r_in = input_tensor("r", TensorSpec((n_idx, c_idx), dtype=dtype, role="input"))
+    v_in = input_tensor("v", TensorSpec((n_idx, c_idx), dtype=dtype, role="input"))
+    f_in = input_tensor("f", TensorSpec((n_idx, c_idx), dtype=dtype, role="input"))
+    r_ref = input_tensor("r_ref", TensorSpec((n_idx, c_idx), dtype=dtype, role="input"))
+    inv_m = input_tensor("inv_mass", TensorSpec((n_idx,), dtype=dtype, role="input"))
+    half_skin_sq = input_tensor(
+        "half_skin_sq", TensorSpec((), dtype=dtype, role="input")
+    )
+
+    # Cond: keep running while no atom has moved farther than skin / 2 from r_ref.
+    disp = add(r_in, r_ref, coefficients=(1, -1))
+    disp2 = reduce_sum(multiply(disp, disp), (1,))
+    exceeded = compare("greater", disp2, broadcast(half_skin_sq, (n_idx,), ()))
+    one_n = broadcast(
+        constant(1, TensorSpec(dtype=dtype, role="constant")), (n_idx,), ()
+    )
+    zero_n = broadcast(
+        constant(0, TensorSpec(dtype=dtype, role="constant")), (n_idx,), ()
+    )
+    n_exceeded = reduce_sum(where(exceeded, one_n, zero_n), (0,))
+    cond_node = compare(
+        "less",
+        n_exceeded,
+        constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant")),
+    )
+
+    # Body: Velocity-Verlet step calling the fused MLIP force graph.
+    dt_f = _frac(dt)
+    half_dt = dt_f / 2
+    inv_m_b = broadcast(inv_m, (n_idx, c_idx), (0,))
+    v_half = add(v_in, multiply(f_in, inv_m_b), coefficients=(1, half_dt))
+    r_next = add(r_in, v_half, coefficients=(1, dt_f))
+    _, f_next = _build_forces_and_energy(r_next)
+    v_next = add(v_half, multiply(f_next, inv_m_b), coefficients=(1, half_dt))
+
+    param_names: list[str] = [
+        "r_ref",
+        "inv_mass",
+        "half_skin_sq",
+        "edge_src",
+        "edge_dst",
+    ]
+    if use_edge_shift:
+        param_names.append("edge_shift")
+    if use_edge_mask:
+        param_names.append("edge_mask")
+    for p_extra in extra_param_names:
+        if p_extra not in param_names:
+            param_names.append(p_extra)
+
+    while_loop = WhileLoopProgram(
+        cond=optimize(Program({"cond": cond_node})),
+        body=optimize(
+            Program({"r_next": r_next, "v_next": v_next, "f_next": f_next})
+        ),
+        carry_inputs=("r", "v", "f"),
+        carry_outputs=("r_next", "v_next", "f_next"),
+        param_inputs=tuple(param_names),
+        max_steps=max_steps,
+    )
+    return while_loop, ef_prog
+
+
+class CompiledResidentMlipMd:
+    """Device-resident multi-step ``ago > 0`` MD + MLIP CUDA Conditional Graph driver."""
+
+    def __init__(
+        self,
+        *,
+        compiled_while: CompiledResidentWhile,
+        energy_force_program: Program,
+        n_atoms: int,
+        max_edges: int,
+        half_neighbor_list: bool,
+        use_edge_shift: bool,
+        use_edge_mask: bool,
+        dtype: str,
+    ) -> None:
+        self.compiled_while = compiled_while
+        self.energy_force_program = energy_force_program
+        self.n_atoms = n_atoms
+        self.max_edges = max_edges
+        self.half_neighbor_list = half_neighbor_list
+        self.use_edge_shift = use_edge_shift
+        self.use_edge_mask = use_edge_mask
+        self.dtype = dtype
+
+    def _pack_nlist(
+        self,
+        positions: np.ndarray,
+        cutoff: float,
+        skin: float,
+        box: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Build padded ``(edge_src, edge_dst, edge_shift, edge_mask)`` at ``ago == 0``."""
+        pos = np.asarray(positions, dtype=np.float64)
+        r_search = float(cutoff) + float(skin)
+        nl = pack_csr_neighbors(
+            pos, r_search, box=box, half_list=self.half_neighbor_list
+        )
+        n_active = int(nl.edge_src.size)
+        if n_active > self.max_edges:
+            raise RuntimeError(
+                f"Active neighbor edges ({n_active}) exceed compiled max_edges ({self.max_edges})"
+            )
+        src = np.zeros((self.max_edges,), dtype=np.int64)
+        dst = np.zeros((self.max_edges,), dtype=np.int64)
+        shift = np.zeros((self.max_edges, 3), dtype=np.dtype(self.dtype))
+        mask = np.zeros((self.max_edges,), dtype=np.dtype(self.dtype))
+        if n_active > 0:
+            src[:n_active] = nl.edge_src
+            dst[:n_active] = nl.edge_dst
+            # Continuous periodic image shift S_e so r[dst] - r[src] + S_e == mic(r[dst] - r[src]).
+            raw_diff = pos[nl.edge_dst] - pos[nl.edge_src]
+            shift[:n_active] = (nl.edge_vec - raw_diff).astype(np.dtype(self.dtype))
+            mask[:n_active] = 1.0
+        # Place padded dummy edges far beyond cutoff so r > 0 and never causes 0/0.
+        if n_active < self.max_edges:
+            shift[n_active:, 0] = float(r_search + 2.0)
+        return src, dst, shift, mask
+
+    def evaluate_energy_forces(
+        self,
+        r: np.ndarray,
+        edge_src: np.ndarray,
+        edge_dst: np.ndarray,
+        *,
+        edge_shift: np.ndarray | None = None,
+        edge_mask: np.ndarray | None = None,
+        extra_params: Mapping[str, typing.Any] | None = None,
+    ) -> tuple[float, np.ndarray]:
+        """Evaluate potential energy and conservative forces at ``ago == 0``."""
+        np_dt = np.dtype(self.dtype)
+        feeds: dict[str, np.ndarray] = {
+            "r": np.asarray(r, dtype=np_dt),
+            "edge_src": np.asarray(edge_src, dtype=np.int64),
+            "edge_dst": np.asarray(edge_dst, dtype=np.int64),
+        }
+        if self.use_edge_shift and edge_shift is not None:
+            feeds["edge_shift"] = np.asarray(edge_shift, dtype=np_dt)
+        if self.use_edge_mask and edge_mask is not None:
+            feeds["edge_mask"] = np.asarray(edge_mask, dtype=np_dt)
+        if extra_params:
+            for k, v in extra_params.items():
+                feeds[k] = np.asarray(v)
+        live_in = {
+            nd.attrs["name"]
+            for nd in self.energy_force_program.live_nodes
+            if nd.op == "input"
+        }
+        out = execute(
+            self.energy_force_program, {k: v for k, v in feeds.items() if k in live_in}
+        ).outputs
+        return float(out["energy"]), np.asarray(out["forces"], dtype=np_dt)
+
+    def run_burst(
+        self,
+        *,
+        r: np.ndarray,
+        v: np.ndarray,
+        f: np.ndarray,
+        r_ref: np.ndarray,
+        inv_mass: np.ndarray,
+        half_skin_sq: float,
+        edge_src: np.ndarray,
+        edge_dst: np.ndarray,
+        edge_shift: np.ndarray | None = None,
+        edge_mask: np.ndarray | None = None,
+        extra_params: Mapping[str, typing.Any] | None = None,
+        max_steps: int | None = None,
+    ) -> ResidentMlipMdBurstResult:
+        """Execute up to ``max_steps`` device-resident ``ago > 0`` MD steps inside one WHILE graph."""
+        np_dt = np.dtype(self.dtype)
+        params: dict[str, typing.Any] = {
+            "r_ref": np.asarray(r_ref, dtype=np_dt),
+            "inv_mass": np.asarray(inv_mass, dtype=np_dt),
+            "half_skin_sq": np.array(half_skin_sq, dtype=np_dt),
+            "edge_src": np.asarray(edge_src, dtype=np.int64),
+            "edge_dst": np.asarray(edge_dst, dtype=np.int64),
+        }
+        if self.use_edge_shift and edge_shift is not None:
+            params["edge_shift"] = np.asarray(edge_shift, dtype=np_dt)
+        if self.use_edge_mask and edge_mask is not None:
+            params["edge_mask"] = np.asarray(edge_mask, dtype=np_dt)
+        if extra_params:
+            params.update(extra_params)
+
+        res = self.compiled_while(
+            {
+                "r": np.asarray(r, dtype=np_dt),
+                "v": np.asarray(v, dtype=np_dt),
+                "f": np.asarray(f, dtype=np_dt),
+            },
+            params=params,
+            max_steps=max_steps,
+        )
+        return ResidentMlipMdBurstResult(
+            r=res.final_carry["r"],
+            v=res.final_carry["v"],
+            f=res.final_carry["f"],
+            steps=int(res.steps),
+            skin_exceeded=bool(res.converged),
+            used_conditional_graph=bool(self.compiled_while.last_used_conditional_graph),
+        )
+
+    def run_trajectory(
+        self,
+        r0: np.ndarray,
+        v0: np.ndarray,
+        inv_mass: np.ndarray,
+        *,
+        cutoff: float,
+        skin: float,
+        total_steps: int,
+        box: np.ndarray | None = None,
+        max_steps_per_burst: int | None = None,
+        extra_params: Mapping[str, typing.Any] | None = None,
+        morton_reorder_interval: int = 0,
+    ) -> ResidentMlipMdTrajectoryResult:
+        """Run ``total_steps`` NVE MD steps using multi-step resident bursts + automatic skin rebuilds.
+
+        When ``morton_reorder_interval > 0`` (and ``extra_params`` has no
+        atom-indexed arrays), every ``morton_reorder_interval``-th ``ago == 0``
+        rebuild spatially reorders atoms in 3D Morton Z-order to maximize L2
+        locality for coordinates and force scatters, restoring original atom
+        indices before returning.
+        """
+        np_dt = np.dtype(self.dtype)
+        r = np.asarray(r0, dtype=np_dt).copy()
+        v = np.asarray(v0, dtype=np_dt).copy()
+        inv_m = np.asarray(inv_mass, dtype=np_dt).copy()
+        mass = 1.0 / np.maximum(inv_m.astype(np.float64), 1e-30)
+        half_skin_sq = (0.5 * float(skin)) ** 2
+        perm_to_orig = np.arange(self.n_atoms, dtype=np.int64)
+
+        def _apply_morton_reorder() -> None:
+            nonlocal r, v, mass, inv_m, perm_to_orig
+            p_m, _, _ = morton_reorder_atoms(r, box=box)
+            r = np.ascontiguousarray(r[p_m])
+            v = np.ascontiguousarray(v[p_m])
+            mass = np.ascontiguousarray(mass[p_m])
+            inv_m = np.ascontiguousarray(inv_m[p_m])
+            perm_to_orig = np.ascontiguousarray(perm_to_orig[p_m])
+
+        if morton_reorder_interval > 0:
+            if extra_params:
+                for p_name, p_val in extra_params.items():
+                    p_arr = np.asarray(p_val)
+                    if p_arr.ndim >= 1 and p_arr.shape[0] == self.n_atoms:
+                        raise ValueError(
+                            f"morton_reorder_interval > 0 cannot safely reorder atom-indexed "
+                            f"extra_params[{p_name!r}] with shape {p_arr.shape}"
+                        )
+            _apply_morton_reorder()
+
+        edge_src, edge_dst, edge_shift, edge_mask = self._pack_nlist(
+            r, cutoff, skin, box
+        )
+        r_ref = r.copy()
+        e_pot0, f = self.evaluate_energy_forces(
+            r,
+            edge_src,
+            edge_dst,
+            edge_shift=edge_shift,
+            edge_mask=edge_mask,
+            extra_params=extra_params,
+        )
+        e_kin0 = 0.5 * float(np.sum(mass[:, None] * (v.astype(np.float64) ** 2)))
+        e_tot0 = e_pot0 + e_kin0
+
+        done = 0
+        n_rebuilds = 1
+        burst_steps: list[int] = []
+        used_graph = False
+        burst_cap = (
+            self.compiled_while.loop.max_steps
+            if max_steps_per_burst is None
+            else int(max_steps_per_burst)
+        )
+
+        while done < total_steps:
+            req = min(burst_cap, total_steps - done)
+            burst = self.run_burst(
+                r=r,
+                v=v,
+                f=f,
+                r_ref=r_ref,
+                inv_mass=inv_m,
+                half_skin_sq=half_skin_sq,
+                edge_src=edge_src,
+                edge_dst=edge_dst,
+                edge_shift=edge_shift,
+                edge_mask=edge_mask,
+                extra_params=extra_params,
+                max_steps=req,
+            )
+            r, v, f = burst.r, burst.v, burst.f
+            done += burst.steps
+            burst_steps.append(burst.steps)
+            used_graph = used_graph or burst.used_conditional_graph
+            if burst.skin_exceeded:
+                # ago == 0 neighbor-list rebuild triggered by device-side skin check
+                # (also run when done == total_steps so final e_pot_f uses fresh neighbors).
+                if done < total_steps and morton_reorder_interval > 0 and (
+                    n_rebuilds % morton_reorder_interval == 0
+                ):
+                    _apply_morton_reorder()
+                edge_src, edge_dst, edge_shift, edge_mask = self._pack_nlist(
+                    r, cutoff, skin, box
+                )
+                r_ref = r.copy()
+                if done < total_steps:
+                    _, f = self.evaluate_energy_forces(
+                        r,
+                        edge_src,
+                        edge_dst,
+                        edge_shift=edge_shift,
+                        edge_mask=edge_mask,
+                        extra_params=extra_params,
+                    )
+                n_rebuilds += 1
+            elif burst.steps == 0:
+                # Guard against degenerate zero-skin input where condition is immediately false.
+                edge_src, edge_dst, edge_shift, edge_mask = self._pack_nlist(
+                    r, cutoff, skin, box
+                )
+                r_ref = r.copy()
+                n_rebuilds += 1
+                break
+
+        e_pot_f, _ = self.evaluate_energy_forces(
+            r,
+            edge_src,
+            edge_dst,
+            edge_shift=edge_shift,
+            edge_mask=edge_mask,
+            extra_params=extra_params,
+        )
+        e_kin_f = 0.5 * float(np.sum(mass[:, None] * (v.astype(np.float64) ** 2)))
+        if morton_reorder_interval > 0:
+            inv_orig = np.empty_like(perm_to_orig)
+            inv_orig[perm_to_orig] = np.arange(self.n_atoms, dtype=np.int64)
+            r = np.ascontiguousarray(r[inv_orig])
+            v = np.ascontiguousarray(v[inv_orig])
+            f = np.ascontiguousarray(f[inv_orig])
+        return ResidentMlipMdTrajectoryResult(
+            r=r,
+            v=v,
+            f=f,
+            total_steps=done,
+            n_rebuilds=n_rebuilds,
+            burst_steps=tuple(burst_steps),
+            used_conditional_graph=used_graph,
+            initial_total_energy=e_tot0,
+            final_total_energy=e_pot_f + e_kin_f,
+        )
+
+    def close(self) -> None:
+        self.compiled_while.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def compile_resident_mlip_md_graph(
+    edge_energy_program: Program,
+    *,
+    n_atoms: int,
+    max_edges: int,
+    dt: float | Fraction,
+    max_steps: int = 32,
+    edge_vec_name: str = "dr",
+    energy_output: str = "energy",
+    half_neighbor_list: bool = True,
+    use_edge_shift: bool = True,
+    use_edge_mask: bool = True,
+    extra_param_names: Sequence[str] = (),
+    dtype: str = "float64",
+    backend: typing.Literal["cpu", "cuda"] = "cpu",
+    target: str = "sm_120",
+    cache_dir: str | None = None,
+    use_conditional_graph: bool = True,
+) -> CompiledResidentMlipMd:
+    """Compile a device-resident multi-step ``ago > 0`` MD + MLIP CUDA Conditional Graph."""
+    while_loop, ef_prog = build_resident_mlip_md_while_loop(
+        edge_energy_program,
+        n_atoms=n_atoms,
+        max_edges=max_edges,
+        dt=dt,
+        max_steps=max_steps,
+        edge_vec_name=edge_vec_name,
+        energy_output=energy_output,
+        half_neighbor_list=half_neighbor_list,
+        use_edge_shift=use_edge_shift,
+        use_edge_mask=use_edge_mask,
+        extra_param_names=extra_param_names,
+        dtype=dtype,
+    )
+    compiled_while = compile_resident_while(
+        while_loop,
+        backend=backend,
+        target=target,
+        cache_dir=cache_dir,
+        use_conditional_graph=use_conditional_graph,
+    )
+    return CompiledResidentMlipMd(
+        compiled_while=compiled_while,
+        energy_force_program=ef_prog,
+        n_atoms=n_atoms,
+        max_edges=max_edges,
+        half_neighbor_list=half_neighbor_list,
+        use_edge_shift=use_edge_shift,
+        use_edge_mask=use_edge_mask,
+        dtype=dtype,
+    )
+
+
 __all__ = [
+    "CompiledResidentMlipMd",
     "ConservativeAmpPlan",
     "CsrNeighborList",
+    "RematerializedMultihopGradResult",
+    "RematerializedMultihopProgram",
+    "ResidentMlipMdBurstResult",
+    "ResidentMlipMdTrajectoryResult",
+    "SharedEdgeGeometry",
     "TabulatedRadialResult",
     "apply_conservative_amp_policy",
     "build_dual_stream_short_long_program",
+    "build_edge_geometry_nodes",
     "build_flash_neighbor_attention_program",
     "build_mlip_energy_force_virial_program",
+    "build_rematerialized_multihop_program",
+    "build_resident_mlip_md_while_loop",
+    "build_shared_edge_geometry_program",
+    "compile_resident_mlip_md_graph",
     "fit_hermite_cubic_table",
     "morton_reorder_atoms",
     "pack_csr_neighbors",
