@@ -2314,7 +2314,7 @@ def linearize(
     ``recognize_special_derivatives`` (default ``True``) automatically detects
     composite special derivatives (such as LogSumExp, Softplus, Sigmoid, SiLU,
     LogAddExp, ``x * log(x)``, symmetric quadratic forms, and affine
-    zero-Hessian subgraphs) and emits overflow-free / simplified derivatives.
+    zero-second-derivative subgraphs) and emits overflow-free / simplified derivatives.
     ``guard_singularities=True`` additionally activates removable-singularity
     guards for ``sqrt(sum(x^2))``, ``sin(x) / x``, and ``(exp(x) - 1) / x``.
     ``allow_higher_order_where=True`` permits arbitrary-order differentiation
@@ -2625,7 +2625,7 @@ def transpose_program(
     ``recognize_special_derivatives`` (default ``True``) automatically detects
     composite special derivatives (LogSumExp, Softplus, Sigmoid, SiLU,
     LogAddExp, ``x * log(x)``, symmetric quadratic forms, and affine
-    zero-Hessian subgraphs). ``guard_singularities=True`` additionally
+    zero-second-derivative subgraphs). ``guard_singularities=True`` additionally
     activates removable-singularity guards for ``sqrt(sum(x^2))``,
     ``sin(x) / x``, and ``(exp(x) - 1) / x``. ``allow_higher_order_where=True``
     permits arbitrary-order differentiation through ``where`` selectors.

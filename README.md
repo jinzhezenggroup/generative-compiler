@@ -43,6 +43,17 @@ compiled = torch.compile(model, backend="generative_compiler")
 out = compiled(torch.randn(10, 8))
 ```
 
+## Reproducible Benchmarks
+
+A standalone, zero-download benchmark script compares native compiled TensorIR
+against eager PyTorch / NumPy on a QC tensor contraction and a dynamic
+``(N, E)`` energy+force graph (including optimizer ablation and effective
+execution-path verification):
+
+```bash
+python benchmarks/reproducible_compiler_bench.py --quick
+```
+
 ## Documentation
 
 Full user guides, API reference, and the auto-generated optimization rules catalog are published on Read the Docs:

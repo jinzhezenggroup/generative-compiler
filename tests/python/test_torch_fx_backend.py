@@ -316,3 +316,150 @@ def test_torch_compile_backend_entry_point_and_options() -> None:
             torch.testing.assert_close(
                 compiled_mlp(inp), mlp(inp), rtol=1e-5, atol=1e-5
             )
+
+
+def test_batched_directional_training_accumulation_and_execution_path() -> None:
+    """Issue #35 & #37: verify block-batched directional 2nd-order gradient accumulation
+    against an explicit dense PyTorch reference (nonzero targets, partial final block,
+    zero dense matrix materialization) and verify effective execution path metadata."""
+    torch = pytest.importorskip("torch")
+    from generative_compiler.torch_fx.backend import (
+        accumulate_directional_training_gradients,
+        build_batched_directional_training_program,
+        build_energy_force_program,
+        lower_fx_to_tensor_ir,
+    )
+
+    torch.manual_seed(13)
+    n_atoms, hidden = 5, 6
+    src_idx = torch.tensor([0, 1, 2, 3, 4, 0, 2], dtype=torch.int64)
+    dst_idx = torch.tensor([1, 2, 3, 4, 0, 3, 4], dtype=torch.int64)
+    coord = torch.randn(n_atoms, 3, dtype=torch.float64, requires_grad=True)
+    w1 = torch.randn(1, hidden, dtype=torch.float64, requires_grad=True)
+    b1 = torch.randn(hidden, dtype=torch.float64, requires_grad=True)
+    w2 = torch.randn(hidden, 1, dtype=torch.float64, requires_grad=True)
+
+    def energy_fn(r, w1_, b1_, w2_):
+        dr = r[dst_idx] - r[src_idx]
+        r2 = (dr * dr).sum(dim=-1, keepdim=True)
+        h = torch.tanh(r2 @ w1_ + b1_)
+        return (h @ w2_).sum()
+
+    # Exact dense PyTorch reference for full directional 2nd-derivative loss + ALL param grads
+    d = n_atoms * 3  # 15 -> with block_size=4, blocks are [4, 4, 4, 3] (partial final block!)
+    e_ref = torch.tensor(0.35, dtype=torch.float64)
+    f_ref = torch.randn(n_atoms, 3, dtype=torch.float64)
+    rng = np.random.default_rng(2026)
+    target_cols = torch.tensor(rng.normal(0.0, 0.25, (d, n_atoms, 3)), dtype=torch.float64)
+    basis_dirs = torch.eye(d, dtype=torch.float64).reshape(d, n_atoms, 3)
+
+    e_pt = energy_fn(coord, w1, b1, w2)
+    (g_pt,) = torch.autograd.grad(e_pt, coord, create_graph=True)
+    loss_dir_pt = torch.tensor(0.0, dtype=torch.float64)
+    for j in range(d):
+        (col_j,) = torch.autograd.grad((g_pt * basis_dirs[j]).sum(), coord, create_graph=True)
+        loss_dir_pt = loss_dir_pt + ((col_j - target_cols[j]) ** 2).sum()
+    loss_ref = 0.5 * ((e_pt - e_ref) ** 2 + ((g_pt + f_ref) ** 2).sum() + loss_dir_pt)
+    grads_ref = torch.autograd.grad(loss_ref, (w1, b1, w2))
+
+    # Trace to TensorIR and build both block_size=1 and block_size=4 programs!
+    prog_e, tr = lower_fx_to_tensor_ir(
+        energy_fn,
+        (coord.detach(), w1.detach(), b1.detach(), w2.detach()),
+        input_names=("coord", "w1", "b1", "w2"),
+        differentiable_inputs={"coord", "w1", "b1", "w2"},
+        default_float_dtype="float64",
+    )
+    prog_ef = build_energy_force_program(
+        Program({"energy": prog_e.outputs["out"]}, prog_e.nodes),
+        energy_output="energy",
+        coord_input="coord",
+    )
+    base_feeds = {
+        **tr.weights,
+        "coord": coord.detach().numpy(),
+        "w1": w1.detach().numpy(),
+        "b1": b1.detach().numpy(),
+        "w2": w2.detach().numpy(),
+        "e_ref": e_ref.numpy(),
+        "f_ref": f_ref.numpy(),
+        "bar_energy": np.array(1.0, dtype=np.float64),
+    }
+
+    for bsz in (1, 4):
+        prog_blk, active = build_batched_directional_training_program(
+            prog_ef, ("w1", "b1", "w2"), coord_input="coord", block_size=bsz, dtype="float64"
+        )
+        assert active == ("w1", "b1", "w2")
+        loss_got, grads_got, mem_info = accumulate_directional_training_gradients(
+            prog_blk,
+            active,
+            base_feeds,
+            directions=basis_dirs.numpy(),
+            target_columns=target_cols.numpy(),
+            coord_input="coord",
+            block_size=bsz,
+            dtype="float64",
+        )
+        assert mem_info["predicted_matrix_bytes"] == 0
+        assert mem_info["reference_label_bytes"] == target_cols.numpy().nbytes
+        assert mem_info["workspace_bytes"] > 0
+        assert np.isclose(loss_got, float(loss_ref.item()), atol=1e-12, rtol=1e-12)
+        for nm, g_pt_ref in zip(("w1", "b1", "w2"), grads_ref, strict=True):
+            np.testing.assert_allclose(grads_got[nm], g_pt_ref.detach().numpy(), atol=1e-11, rtol=1e-11)
+
+        if bsz == 4:
+            loss_nat, grads_nat, mem_nat = accumulate_directional_training_gradients(
+                prog_blk,
+                active,
+                base_feeds,
+                directions=basis_dirs.numpy(),
+                target_columns=target_cols.numpy(),
+                coord_input="coord",
+                block_size=bsz,
+                dtype="float64",
+                use_compiled=True,
+                backend="cpu",
+            )
+            assert mem_nat["predicted_matrix_bytes"] == 0
+            assert np.isclose(loss_nat, float(loss_ref.item()), atol=1e-12, rtol=1e-12)
+            for nm, g_pt_ref in zip(("w1", "b1", "w2"), grads_ref, strict=True):
+                np.testing.assert_allclose(grads_nat[nm], g_pt_ref.detach().numpy(), atol=1e-11, rtol=1e-11)
+
+    # Issue #37: verify effective execution path metadata is exposed on torch.compile callables.
+    from generative_compiler.torch_fx import get_last_torch_compile_execution
+
+    def simple_fn(x: torch.Tensor) -> torch.Tensor:
+        return (x * x).sum()
+
+    c_nat = torch.compile(
+        simple_fn,
+        backend="generative_compiler",
+        fullgraph=True,
+        dynamic=False,
+        options={"default_float_dtype": "float64", "execution": "native_cpu"},
+    )
+    x_t = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, requires_grad=True)
+    y_t = c_nat(x_t)
+    y_t.backward()
+    nat_exec = get_last_torch_compile_execution()
+    assert nat_exec["forward"]["selected_backend"] == "native_cpu"
+    assert nat_exec["forward"]["fallback_reason"] is None
+    assert nat_exec["forward"]["effective_precision"] == "float64"
+    assert nat_exec["backward"]["selected_backend"] == "native_cpu"
+    assert nat_exec["backward"]["fallback_reason"] is None
+
+    # Trigger execution check via interpreter mode too
+    c_int = torch.compile(
+        simple_fn,
+        backend="generative_compiler",
+        fullgraph=True,
+        dynamic=False,
+        options={"default_float_dtype": "float64", "execution": "interpreter"},
+    )
+    y_i = c_int(x_t.detach())
+    torch.testing.assert_close(y_i, y_t.detach())
+    int_exec = get_last_torch_compile_execution()
+    assert int_exec["forward"]["selected_backend"] == "interpreter"
+    assert int_exec["forward"]["fallback_reason"] == "requested_interpreter"
+    assert "backward" not in int_exec

@@ -1613,6 +1613,301 @@ def build_efh_training_program(
     return prog_train, active
 
 
+def build_batched_directional_training_program(
+    prog_ef: Program,
+    theta_names: typing.Sequence[str],
+    *,
+    coord_input: str = "coord",
+    block_size: int = 1,
+    dtype: str = "float32",
+) -> tuple[Program, tuple[str, ...]]:
+    """Build a block-batched 2nd-order directional training program.
+
+    Evaluates ``block_size`` forward-over-reverse directional second-derivative
+    probes in one shared primal/force forward pass and one reverse-mode VJP
+    pass, without materializing the full dense ``(d, d)`` predicted matrix.
+    Each column slot ``k`` accepts direction ``d_<coord_input>_k``, reference
+    column ``target_col_k``, and scalar mask ``w_dir_k`` (``1.0`` for active
+    columns, ``0.0`` for padded tail columns on a partial final block). Scalar
+    input ``w_ef`` weights the energy and force loss terms (``1.0`` on the
+    first block, ``0.0`` on subsequent blocks).
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size}")
+
+    prog_diff = enable_differentiable_inputs(prog_ef, {coord_input, *theta_names})
+    jvp = linearize(
+        prog_diff,
+        (coord_input,),
+        outputs=("grad_coord",),
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    jvp_prog = jvp.program
+
+    # Share primal input nodes across prog_diff and all block_size JVP probes
+    # so optimize() CSE reuses one primal/force evaluation per block.
+    tangent_name = f"d_{coord_input}"
+    shared_ins: dict[str, typing.Any] = {}
+    tangent_in_nd = None
+    for nd in jvp_prog.nodes:
+        if nd.op == "input":
+            nm = nd.attrs["name"]
+            if nm == tangent_name:
+                tangent_in_nd = nd
+            else:
+                shared_ins[nm] = nd
+    if tangent_in_nd is None:
+        raise ValueError(
+            f"Linearized program missing tangent input {tangent_name!r}"
+        )
+
+    rebuilt_base = ad_program._rebuild(
+        prog_diff,
+        {
+            nd: shared_ins[nd.attrs["name"]]
+            for nd in prog_diff.nodes
+            if nd.op == "input" and nd.attrs["name"] in shared_ins
+        },
+    )
+    e_raw = rebuilt_base.outputs["energy"]
+    e_nd = e_raw if e_raw.spec.dtype == dtype else tensor_ir.cast(e_raw, dtype)
+    g_raw = rebuilt_base.outputs["grad_coord"]
+    g_nd = g_raw if g_raw.spec.dtype == dtype else tensor_ir.cast(g_raw, dtype)
+
+    e_ref = tensor_ir.input_tensor(
+        "e_ref",
+        TensorSpec(indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+    )
+    f_ref = tensor_ir.input_tensor(
+        "f_ref",
+        TensorSpec(indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+    )
+    w_ef = tensor_ir.input_tensor(
+        "w_ef",
+        TensorSpec(indices=(), dtype=dtype, role="input", differentiable=False),
+    )
+    half_c = tensor_ir.constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant"))
+
+    de = tensor_ir.add(e_nd, e_ref, coefficients=(1, -1))
+    le = tensor_ir.multiply(de, de)
+    df = tensor_ir.add(g_nd, f_ref, coefficients=(1, 1))
+    lf = tensor_ir.reduce_sum(
+        tensor_ir.multiply(df, df), tuple(range(len(g_nd.spec.indices)))
+    )
+
+    all_nodes: list[typing.Any] = list(rebuilt_base.nodes)
+    all_nodes.extend([e_nd, g_nd, e_ref, f_ref, w_ef, half_c, de, le, df, lf])
+
+    l_dir_total = None
+    for k in range(block_size):
+        v_k = tensor_ir.input_tensor(
+            f"d_{coord_input}_{k}",
+            TensorSpec(
+                indices=tangent_in_nd.spec.indices,
+                dtype=tangent_in_nd.spec.dtype,
+                role="input",
+                differentiable=False,
+            ),
+        )
+        repl_k = {
+            nd: shared_ins[nd.attrs["name"]]
+            for nd in jvp_prog.nodes
+            if nd.op == "input" and nd.attrs["name"] in shared_ins
+        }
+        repl_k[tangent_in_nd] = v_k
+        jvp_k = ad_program._rebuild(jvp_prog, repl_k)
+        d_raw = jvp_k.outputs["d_grad_coord"]
+        d_k = d_raw if d_raw.spec.dtype == dtype else tensor_ir.cast(d_raw, dtype)
+        t_k = tensor_ir.input_tensor(
+            f"target_col_{k}",
+            TensorSpec(indices=d_k.spec.indices, dtype=dtype, role="input", differentiable=False),
+        )
+        w_k = tensor_ir.input_tensor(
+            f"w_dir_{k}",
+            TensorSpec(indices=(), dtype=dtype, role="input", differentiable=False),
+        )
+        diff_k = tensor_ir.add(d_k, t_k, coefficients=(1, -1))
+        sq_k = tensor_ir.reduce_sum(
+            tensor_ir.multiply(diff_k, diff_k), tuple(range(len(d_k.spec.indices)))
+        )
+        l_k = tensor_ir.multiply(sq_k, w_k)
+        all_nodes.extend(jvp_k.nodes)
+        all_nodes.extend([v_k, d_k, t_k, w_k, diff_k, sq_k, l_k])
+        l_dir_total = l_k if l_dir_total is None else tensor_ir.add(l_dir_total, l_k)
+        if l_dir_total is not l_k:
+            all_nodes.append(l_dir_total)
+
+    assert l_dir_total is not None
+    ef_term = tensor_ir.multiply(tensor_ir.add(le, lf), w_ef)
+    loss_nd = tensor_ir.multiply(tensor_ir.add(ef_term, l_dir_total), half_c)
+    all_nodes.extend([ef_term, loss_nd])
+
+    prog_loss = Program({"loss": loss_nd}, tuple(dict.fromkeys(all_nodes)))
+    live_in = {nd.attrs["name"] for nd in prog_loss.nodes if nd.op == "input"}
+    active = tuple(t for t in theta_names if t in live_in)
+    vjp = transpose_program(
+        prog_loss,
+        ("loss",),
+        inputs=active,
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    rev = vjp.program
+    rev_ins = {nd.attrs["name"]: nd for nd in rev.nodes if nd.op == "input"}
+    rebuilt = ad_program._rebuild(
+        prog_loss,
+        {
+            nd: rev_ins[nd.attrs["name"]]
+            for nd in prog_loss.nodes
+            if nd.op == "input" and nd.attrs["name"] in rev_ins
+        },
+    )
+    prog_train = optimize(
+        _prune_ad_zero_branches(
+            Program(
+                {"loss": rebuilt.outputs["loss"], **rev.outputs},
+                tuple(dict.fromkeys((*rebuilt.nodes, *rev.nodes))),
+            )
+        )
+    )
+    return prog_train, active
+
+
+def accumulate_directional_training_gradients(
+    prog_block: Program,
+    active_params: typing.Sequence[str],
+    base_feeds: typing.Mapping[str, typing.Any],
+    *,
+    directions: typing.Any,
+    target_columns: typing.Any,
+    coord_input: str = "coord",
+    block_size: int = 1,
+    dtype: str = "float32",
+    runner: typing.Any = None,
+    use_compiled: bool = False,
+    backend: str = "cpu",
+    cache_dir: str | None = None,
+    sym_extents: typing.Mapping[str, int] | None = None,
+) -> tuple[float, dict[str, np.ndarray], dict[str, int]]:
+    """Accumulate loss and parameter gradients across directional column blocks.
+
+    Processes ``directions`` and ``target_columns`` in blocks of ``block_size``
+    (zero-masking unused tail slots when ``n_directions % block_size != 0``) so
+    no dense ``(n_directions, d)`` predicted matrix is ever allocated.
+
+    Returns ``(total_loss, param_grads, memory_accounting)`` where
+    ``memory_accounting`` separates ``predicted_matrix_bytes`` (always ``0``),
+    ``reference_label_bytes`` (caller-provided target storage), and
+    ``workspace_bytes`` (block buffer + accumulated gradient storage).
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size}")
+
+    np_dt = np.dtype(dtype)
+    dirs_arr = np.asarray(directions, dtype=np_dt)
+    tgts_arr = np.asarray(target_columns, dtype=np_dt)
+    if dirs_arr.shape != tgts_arr.shape:
+        raise ValueError(
+            f"directions shape {dirs_arr.shape} != target_columns shape {tgts_arr.shape}"
+        )
+    if dirs_arr.ndim < 2:
+        raise ValueError(
+            f"directions must have leading column axis (K, *coord_shape), got {dirs_arr.shape}"
+        )
+
+    n_dirs = int(dirs_arr.shape[0])
+    col_shape = dirs_arr.shape[1:]
+    zero_dir = np.zeros(col_shape, dtype=np_dt)
+    zero_col = np.zeros(col_shape, dtype=np_dt)
+    one_s = np.array(1.0, dtype=np_dt)
+    zero_s = np.array(0.0, dtype=np_dt)
+
+    live_inputs = {nd.attrs["name"]: nd for nd in prog_block.live_nodes if nd.op == "input"}
+    owned_runner = None
+    active_runner = runner
+    if active_runner is None and use_compiled:
+        from ..tensor.native_jit import compile_and_load
+
+        owned_runner = compile_and_load(
+            prog_block,
+            backend=backend,  # type: ignore[arg-type]
+            cache_dir=cache_dir,
+        )
+        active_runner = owned_runner
+
+    total_loss = 0.0
+    grads: dict[str, np.ndarray] = {}
+    starts = list(range(0, n_dirs, block_size)) if n_dirs > 0 else [0]
+    try:
+        for block_idx, start in enumerate(starts):
+            end = min(start + block_size, n_dirs)
+            feeds: dict[str, typing.Any] = {
+                k: v for k, v in base_feeds.items() if k in live_inputs
+            }
+            if "bar_loss" in live_inputs and "bar_loss" not in feeds:
+                feeds["bar_loss"] = one_s
+            if "w_ef" in live_inputs:
+                feeds["w_ef"] = one_s if block_idx == 0 else zero_s
+            for k in range(block_size):
+                idx = start + k
+                d_key = f"d_{coord_input}_{k}"
+                t_key = f"target_col_{k}"
+                w_key = f"w_dir_{k}"
+                if idx < end:
+                    if d_key in live_inputs:
+                        feeds[d_key] = dirs_arr[idx]
+                    if t_key in live_inputs:
+                        feeds[t_key] = tgts_arr[idx]
+                    if w_key in live_inputs:
+                        feeds[w_key] = one_s
+                else:
+                    if d_key in live_inputs:
+                        feeds[d_key] = zero_dir
+                    if t_key in live_inputs:
+                        feeds[t_key] = zero_col
+                    if w_key in live_inputs:
+                        feeds[w_key] = zero_s
+
+            if active_runner is not None:
+                out = active_runner.run(feeds, sym_extents=sym_extents)
+            else:
+                out = execute(prog_block, feeds).outputs
+
+            total_loss += float(np.asarray(out["loss"]).reshape(-1)[0])
+            for nm in active_params:
+                g_val = np.asarray(out[f"bar_{nm}"], dtype=np_dt)
+                if nm not in grads:
+                    grads[nm] = np.array(g_val, copy=True)
+                else:
+                    grads[nm] = grads[nm] + g_val
+    finally:
+        if owned_runner is not None:
+            owned_runner.close()
+
+    workspace_bytes = int(
+        block_size * (zero_dir.nbytes + zero_col.nbytes)
+        + sum(g.nbytes for g in grads.values())
+    )
+    mem_info = {
+        "predicted_matrix_bytes": 0,
+        "reference_label_bytes": int(tgts_arr.nbytes),
+        "workspace_bytes": workspace_bytes,
+        "n_directions": n_dirs,
+        "block_size": int(block_size),
+        "n_blocks": len(starts),
+    }
+    return total_loss, grads, mem_info
+
+
+_LAST_TORCH_COMPILE_EXECUTION: dict[str, dict[str, typing.Any]] = {}
+
+
+def get_last_torch_compile_execution() -> dict[str, dict[str, typing.Any]]:
+    """Return effective backend/precision metadata from the most recent ``torch.compile`` run."""
+    return {phase: dict(info) for phase, info in _LAST_TORCH_COMPILE_EXECUTION.items()}
+
+
 def _parse_symint_dim(
     dim: typing.Any, torch: typing.Any
 ) -> tuple[str, int] | None:
@@ -1839,11 +2134,15 @@ def _build_native_torch_callable(
                 else:
                     feeds[nm] = np.asarray(arg, dtype=np.dtype(exp_dt))
             res = execute(active_prog, feeds)
-            last_execution[phase] = {
+            exec_info = {
                 "selected_backend": "interpreter",
                 "fallback_reason": fallback_reason,
                 "effective_precision": _effective_precision(active_prog),
             }
+            last_execution[phase] = exec_info
+            if phase == "forward":
+                _LAST_TORCH_COMPILE_EXECUTION.clear()
+            _LAST_TORCH_COMPILE_EXECUTION[phase] = dict(exec_info)
             return [
                 torch.as_tensor(np.asarray(res.outputs[k]), device=dev)
                 for k in req_out_names
@@ -1911,11 +2210,15 @@ def _build_native_torch_callable(
         if is_cuda_runner and out_dev.type == "cuda":
             stream = int(torch.cuda.current_stream(out_dev).cuda_stream)
         runner.run_raw_ptrs(in_ptrs, out_ptrs, sym_extents=sym_vals, stream=stream, sync=True)
-        last_execution[phase] = {
+        exec_info = {
             "selected_backend": f"native_{runner.backend}",
             "fallback_reason": None,
             "effective_precision": _effective_precision(program_ref),
         }
+        last_execution[phase] = exec_info
+        if phase == "forward":
+            _LAST_TORCH_COMPILE_EXECUTION.clear()
+        _LAST_TORCH_COMPILE_EXECUTION[phase] = dict(exec_info)
         if dev is not None and out_dev != dev:
             out_tensors = [t.to(device=dev) for t in out_tensors]
         return out_tensors
@@ -2144,6 +2447,7 @@ def _build_native_torch_callable(
                 bwd_exec = getattr(bwd_callable, "_generative_compiler_last_execution", {})
                 if "forward" in bwd_exec:
                     last_execution["backward"] = dict(bwd_exec["forward"])
+                    _LAST_TORCH_COMPILE_EXECUTION["backward"] = dict(bwd_exec["forward"])
             else:
                 bwd_key = (ctx.dev_kind, diff_indices, active_out_indices)
                 grads = _run_compiled(

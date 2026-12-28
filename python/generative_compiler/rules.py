@@ -177,7 +177,7 @@ RULE_CATEGORIES: tuple[RuleCategory, ...] = (
         description=(
             "Automatic graph-level recognition of numerically stable composite "
             "derivatives, removable singularities, symmetric quadratic forms, "
-            "affine zero-Hessian subgraphs, and variational Hellmann--Feynman "
+            "affine zero-second-derivative subgraphs, and variational Hellmann--Feynman "
             "stationarity inside ``linearize`` and ``transpose_program``."
         ),
     ),
@@ -593,7 +593,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         why_it_helps=(
             "Removes unnecessary transpose kernels and unlocks contraction "
             "sharing across symmetric tensors (such as two-electron integrals, "
-            "density matrices, and Hessian blocks)."
+            "density matrices, and symmetric operator blocks)."
         ),
         safety_and_invariants=(
             "Never infers symmetry from tensor shape—uses only explicitly "
@@ -925,8 +925,8 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         example_after="out = real_grad",
         controls=(
             "Applied automatically by PyTorch FX AD builders "
-            "(``build_energy_force_program``, ``build_hvp_program``, "
-            "``build_ef_training_program``, ``build_efh_training_program``) and "
+            "(``build_energy_force_program``, ``build_ef_training_program``, "
+            "and higher-order AD builders) and "
             "MLIP tracing pipelines; also directly callable via "
             "``generative_compiler.mlip._prune_ad_zero_branches``."
         ),
@@ -2109,7 +2109,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         why_it_helps=(
             "Eliminates overflow in ``exp(x) / sum(exp(x))``, removes redundant "
             "divisions, avoids differentiating through the cancelled ``max`` "
-            "shift ``m``, and composes smoothly to 2nd/3rd-order Hessians."
+            "shift ``m``, and composes smoothly to higher-order derivatives."
         ),
         safety_and_invariants=(
             "100% branchless (zero ``where`` nodes) and exact across all finite "
@@ -2201,7 +2201,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         why_it_helps=(
             "Avoids duplicate exponentials and squared divisions in neural "
             "network activations (such as MLIP SiLU MLPs) while staying smooth "
-            "for 2nd/3rd-order force and Hessian training."
+            "for higher-order differentiable training."
         ),
         safety_and_invariants=(
             "Branchless and exact across all finite inputs; respects external "
@@ -2417,21 +2417,21 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
     ),
     OptimizationRule(
         code="SAD011",
-        name="affine-zero-hessian-short-circuit",
+        name="affine-zero-second-derivative-short-circuit",
         category="SAD",
         pass_name="analyze_polynomial_degrees",
         semantics="bit-exact",
         default_policy="default",
         backends=("all",),
         source="generative_compiler.tensor.special_ad:analyze_polynomial_degrees",
-        summary="Track exact polynomial degrees to short-circuit zero derivatives and affine zero Hessians.",
+        summary="Track exact polynomial degrees to short-circuit zero higher-order derivatives of constant and affine subgraphs.",
         what_it_does=(
             "Computes an exact upper bound on every node's polynomial degree "
             "with respect to the differentiated inputs (0 = constant, 1 = affine/"
             "linear, k = polynomial of degree <= k). Outputs of degree 0 "
             "short-circuit immediately to zero; differentiating an affine "
             "program's derivative yields degree 0 and short-circuits the entire "
-            "2nd-order Hessian graph immediately."
+            "2nd-order derivative graph immediately."
         ),
         why_it_helps=(
             "Eliminates unnecessary zero-tangent DAG construction on constant "
