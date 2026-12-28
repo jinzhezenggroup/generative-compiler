@@ -995,7 +995,9 @@ def test_coderabbit_compiler_edge_cases_and_guards() -> None:
         return b_m.cuda_source
 
     assert "fused_mlp_fp32" in _compile_silu_mlp(128, 128)
-    assert "fused_mlp_fp32" not in _compile_silu_mlp(144, 128)
+    # Wide inputs (D_IN > H) now lower to chunked strict-FP32 fused MLP, while H > 256 falls back.
+    assert "fused_mlp_fp32" in _compile_silu_mlp(144, 128)
+    assert "fused_mlp_fp32" not in _compile_silu_mlp(320, 320)
     assert match_fused_fp32_mlp_chain is not None
     assert emit_fused_fp32_mlp_kernels is not None
     # Verify execute() agrees on the uniform spline program too.

@@ -142,7 +142,8 @@ def test_fused_tc_mlp_unpadded_hidden_wide_input_and_bf16_codegen() -> None:
     assert "__float2bfloat16" in b_bf16.cuda_source
     assert "(col0 < 240)" in b_bf16.cuda_source
 
-    # Strict FP32 path keeps its H%64==0 invariant and falls back cleanly.
+    # Strict FP32 path now also fuses H=240 via generalized padded SIMT MLP,
+    # while unsupported widths > 256 still fall back cleanly to cuBLAS.
     b_fp32 = compile_dynamic_program(
         traced_240.program,
         backend="cuda",
@@ -152,7 +153,19 @@ def test_fused_tc_mlp_unpadded_hidden_wide_input_and_bf16_codegen() -> None:
         gemm_precision="fp32",
         target="sm_120",
     )
-    assert b_fp32.manifest["fused_fp32_mlp"] is False
+    assert b_fp32.manifest["fused_fp32_mlp"] is True
+    assert "fused_mlp_fp32_large" in b_fp32.cuda_source
+    traced_320 = _trace_silu_residual_mlp(d_in=320, h_width=320, n_layers=3)
+    b_fp32_320 = compile_dynamic_program(
+        traced_320.program,
+        backend="cuda",
+        dynamic_axes=traced_320.dynamic_axes,
+        symbol_order=traced_320.symbol_order,
+        weight_feeds=traced_320.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert b_fp32_320.manifest["fused_fp32_mlp"] is False
 
     # 2. Wide input D_IN=288 > H=240 (H_PAD=256, ACT_STRIDE=320, 2 backward chunks).
     traced_wide = _trace_silu_residual_mlp(d_in=288, h_width=240, n_layers=3)
@@ -723,3 +736,198 @@ def test_dpa4c_half_list_symmetry_codegen() -> None:
     assert "csr_edge_fwd_half_kernel" in bundle.cuda_source
     assert "csr_edge_bwd_half_kernel" in bundle.cuda_source
     assert "GQC_CSR_HALF_LIST" in bundle.cuda_source
+    assert "int32_t is_half_list = 0;" in bundle.cuda_source
+    assert "csr_edge_fwd_half_kernel<1, true>" in bundle.cuda_source
+    assert "csr_edge_bwd_half_kernel<1, false, false, true>" in bundle.cuda_source
+
+
+def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> None:
+    """Verify strict-FP32 fused MLP supports H=240, D_IN=288>H, L<=6, and arch-aware 3xFP16 TC."""
+    # 1. Classic DeePMD/DPA-4c shape (288 -> 240, L=3) on GeForce sm_120:
+    #    must emit generalized strict-FP32 SIMT fused MLP with zero cuBLAS GEMMs.
+    traced_288 = _trace_silu_residual_mlp(d_in=288, h_width=240, n_layers=3)
+    monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
+    b_simt = compile_dynamic_program(
+        traced_288.program,
+        backend="cuda",
+        dynamic_axes=traced_288.dynamic_axes,
+        symbol_order=traced_288.symbol_order,
+        weight_feeds=traced_288.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert b_simt.manifest["fused_fp32_mlp"] is True
+    assert b_simt.manifest["cublas_gemm_count"] == 0
+    assert "fused_mlp_fp32_large" in b_simt.cuda_source
+    assert "mlp_pack_fp32_w" in b_simt.cuda_source
+    assert "mlp_pack_fp32_wt" in b_simt.cuda_source
+    assert "Bwd Layer 0 chunk 1/2" in b_simt.cuda_source
+    assert "chunk_npad=32" in b_simt.cuda_source
+    # Small-N scratch allocation guard must cover n_nodes > 0 (not > 1536) for L>=5.
+    traced_l5 = _trace_silu_residual_mlp(d_in=288, h_width=240, n_layers=5)
+    b_l5 = compile_dynamic_program(
+        traced_l5.program,
+        backend="cuda",
+        dynamic_axes=traced_l5.dynamic_axes,
+        symbol_order=traced_l5.symbol_order,
+        weight_feeds=traced_l5.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert b_l5.manifest["fused_fp32_mlp"] is True
+    assert b_l5.manifest["cublas_gemm_count"] == 0
+    assert "if (ctx->sym_extents[0] > 0)" in b_l5.cuda_source
+
+    # 2. Datacenter Hopper/Blackwell (sm_90 / sm_100) auto-selects exact-FP32 3xFP16 TC MMA.
+    b_h100 = compile_dynamic_program(
+        traced_288.program,
+        backend="cuda",
+        dynamic_axes=traced_288.dynamic_axes,
+        symbol_order=traced_288.symbol_order,
+        weight_feeds=traced_288.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_90",
+    )
+    assert b_h100.manifest["fused_fp32_mlp"] is True
+    assert b_h100.manifest["cublas_gemm_count"] == 0
+    assert "fused_mlp_fp32tc_mma" in b_h100.cuda_source
+    assert "fp32tc_pow2_scale" in b_h100.cuda_source
+    assert "mlp_fp32tc_find_w_scale" in b_h100.cuda_source
+    assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in b_h100.cuda_source
+
+    # 3. Explicit GQC_FP32_TC_MLP=1 override works on sm_120 too.
+    monkeypatch.setenv("GQC_FP32_TC_MLP", "1")
+    b_tc_override = compile_dynamic_program(
+        traced_288.program,
+        backend="cuda",
+        dynamic_axes=traced_288.dynamic_axes,
+        symbol_order=traced_288.symbol_order,
+        weight_feeds=traced_288.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert "fused_mlp_fp32tc_mma" in b_tc_override.cuda_source
+
+
+def test_cell_auto_native_half_csr_bridge_codegen() -> None:
+    """Verify CELL_AUTO emits pre-filtered chessboard Half-CSR and CUDA Graph cache keying."""
+    import math
+
+    from generative_compiler.mlip.array_api_trace import tabulate_1d_subprogram
+
+    c0 = 8
+
+    def _rad_fn(tr: ArrayApiTracer, r_1d):
+        n = int(r_1d.shape[0])
+        s = tr.maximum(tr.subtract(1.0, tr.divide(r_1d, 3.5)), 0.0)
+        env = tr.multiply(tr.multiply(s, s), s)
+        cols = [tr.reshape(env, (n, 1))]
+        for k in range(c0):
+            c = tr.sin(tr.multiply(r_1d, 0.5 * (k + 1)))
+            cols.append(tr.reshape(c, (n, 1)))
+        return tr.concat(cols, axis=-1)
+
+    coeffs, lower, inv_step = tabulate_1d_subprogram(
+        _rad_fn, lower=0.0, upper=3.6, step=0.05, dtype="float32"
+    )
+    rng = np.random.default_rng(11)
+    sc_tbl = rng.uniform(0.5, 1.5, size=(2, 2, c0)).astype(np.float32)
+    sh_tbl = rng.normal(0.0, 0.1, size=(2, 2, c0)).astype(np.float32)
+    out_w = 2 + c0 + 3 * c0 + 5 * c0
+    w1 = rng.normal(0.0, 0.1, size=(out_w, 64)).astype(np.float32)
+    w2 = rng.normal(0.0, 0.1, size=(64, 1)).astype(np.float32)
+
+    def _dpa4c_fn(graph: EdgeGraphInputs):
+        xp = graph.xp
+        ev = graph.edge_vec
+        e_len = graph.n_edges
+        r = xp.sqrt(xp.add(xp.sum(xp.multiply(ev, ev), axis=-1), 1.0e-12))
+        u = xp.multiply(ev, xp.reshape(xp.divide(1.0, r), (e_len, 1)))
+        ux, uy, uz = u[:, 0:1], u[:, 1:2], u[:, 2:3]
+        spl = xp.cubic_spline_1d(
+            r, xp.asarray(coeffs, dtype="float32"), lower=lower, inv_step=inv_step
+        )
+        env, rad = spl[:, 0:1], spl[:, 1 : 1 + c0]
+        sc = xp.indexed_select(
+            xp.asarray(sc_tbl, dtype="float32"),
+            ((0, graph.dst_type_e), (1, graph.src_type_e)),
+        )
+        sh = xp.indexed_select(
+            xp.asarray(sh_tbl, dtype="float32"),
+            ((0, graph.dst_type_e), (1, graph.src_type_e)),
+        )
+        amp = xp.multiply(xp.add(xp.multiply(rad, sc), sh), env)
+        env2 = xp.multiply(env, env)
+        env4 = xp.multiply(env2, env2)
+        s3 = math.sqrt(3.0)
+        deg1 = xp.reshape(
+            xp.multiply(
+                xp.reshape(xp.concat([ux, uy, uz], axis=-1), (e_len, 3, 1)),
+                xp.reshape(amp, (e_len, 1, c0)),
+            ),
+            (e_len, 3 * c0),
+        )
+        h2 = xp.concat(
+            [
+                xp.multiply(s3, xp.multiply(ux, uy)),
+                xp.multiply(s3, xp.multiply(uy, uz)),
+                xp.multiply(0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)),
+                xp.multiply(s3, xp.multiply(ux, uz)),
+                xp.multiply(0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))),
+            ],
+            axis=-1,
+        )
+        deg2 = xp.reshape(
+            xp.multiply(xp.reshape(h2, (e_len, 5, 1)), xp.reshape(amp, (e_len, 1, c0))),
+            (e_len, 5 * c0),
+        )
+        payload = xp.concat(
+            [env2, env4, amp, xp.multiply(xp.concat([deg1, deg2], axis=-1), env)],
+            axis=-1,
+        )
+        nf = xp.scatter_add(
+            xp.zeros((graph.n_atoms, out_w), dtype="float32"),
+            graph.dst_idx,
+            payload,
+            axis=0,
+        )
+        ae = xp.astype(
+            xp.reshape(
+                xp.matmul(
+                    xp.tanh(xp.matmul(nf, xp.asarray(w1, dtype="float32"))),
+                    xp.asarray(w2, dtype="float32"),
+                ),
+                (graph.n_atoms,),
+            ),
+            "float64",
+        )
+        return xp.sum(ae), ae
+
+    traced, spec = trace_edge_mlip(
+        _dpa4c_fn, rcut=3.5, species=("H", "O"), architecture="dpa4c-fp32", edge_dtype="float32"
+    )
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+        gemm_precision="fp32",
+    )
+    bridge = _build_mlip_cuda_bridge(
+        spec,
+        bundle.manifest,
+        model_id="dpa4c_fp32_half",
+        precision_mode="fp32",
+        species=("H", "O"),
+        prefix="gqc_",
+    )
+    assert "kCsrSupportsHalfList = 1" in bridge
+    assert "half_list_bridge_env_mode()" in bridge
+    assert "count_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
+    assert "fill_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
+    assert "bind.is_half_list = h->cached_is_half_list;" in bridge
+    assert "ge.is_half_list == h->cached_is_half_list" in bridge
+
