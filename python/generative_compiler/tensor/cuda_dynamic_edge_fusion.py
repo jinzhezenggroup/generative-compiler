@@ -1901,7 +1901,7 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_kernel(
   }}
 }}
 
-template <int kSplit, bool kVirial, int kActP>
+template <int kSplit, bool kVirial, bool kAtomVirial, int kActP>
 __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
     int32_t n_nodes,
     const int32_t* __restrict__ row_ptr,
@@ -1921,7 +1921,8 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
     int32_t act_t2,
     int32_t act_t3,
     float* __restrict__ d_f_f32,
-    double* __restrict__ d_virial6) {{
+    double* __restrict__ d_virial6,
+    double* __restrict__ d_atom_virial6) {{
   constexpr bool kUseSlotted = (kActP > 0);
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -2433,7 +2434,7 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
       fy_dst += gy;
       fz_dst += gz;
 
-      if constexpr (kVirial) {{
+      if constexpr (kVirial || kAtomVirial) {{
         v0 = fmaf(-dx, gx, v0);
         v1 = fmaf(-dy, gy, v1);
         v2 = fmaf(-dz, gz, v2);
@@ -2450,6 +2451,19 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
       const float g_comp = (l8 == 0) ? -g_x : ((l8 == 1) ? -g_y : -g_z);
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + l8, g_comp);
     }}
+    // Coalesced 6-lane per-atom half-virial scatter onto src atom j (reuses lanes 0..5 of kEdgeW=8).
+    if constexpr (kAtomVirial) {{
+      if (l8 < 6) {{
+        double hv = 0.0;
+        if (l8 == 0) hv = -0.5 * static_cast<double>(dx) * static_cast<double>(g_x);
+        else if (l8 == 1) hv = -0.5 * static_cast<double>(dy) * static_cast<double>(g_y);
+        else if (l8 == 2) hv = -0.5 * static_cast<double>(dz) * static_cast<double>(g_z);
+        else if (l8 == 3) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_y) + static_cast<double>(dy) * static_cast<double>(g_x));
+        else if (l8 == 4) hv = -0.25 * (static_cast<double>(dx) * static_cast<double>(g_z) + static_cast<double>(dz) * static_cast<double>(g_x));
+        else hv = -0.25 * (static_cast<double>(dy) * static_cast<double>(g_z) + static_cast<double>(dz) * static_cast<double>(g_y));
+        atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + l8, hv);
+      }}
+    }}
   }}
 
   // Warp-reduce dst forces & virial across the kSubPerWarp edge-groups in FP32.
@@ -2463,21 +2477,34 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
   fx_dst = red4_f(fx_dst);
   fy_dst = red4_f(fy_dst);
   fz_dst = red4_f(fz_dst);
-  if constexpr (kVirial) {{
+  if constexpr (kVirial || kAtomVirial) {{
     v0 = red4_f(v0); v1 = red4_f(v1); v2 = red4_f(v2);
     v3 = red4_f(v3); v4 = red4_f(v4); v5 = red4_f(v5);
   }}
-  if (lane == 0) {{
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 0ULL, fx_dst);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 1ULL, fy_dst);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 2ULL, fz_dst);
-    if constexpr (kVirial) {{
-      atomicAdd(d_virial6 + 0, static_cast<double>(v0));
-      atomicAdd(d_virial6 + 1, static_cast<double>(v1));
-      atomicAdd(d_virial6 + 2, static_cast<double>(v2));
-      atomicAdd(d_virial6 + 3, static_cast<double>(v3));
-      atomicAdd(d_virial6 + 4, static_cast<double>(v4));
-      atomicAdd(d_virial6 + 5, static_cast<double>(v5));
+  // Coalesced 3-lane force scatter for dst atom i (1 warp instruction vs 3 serial atomics).
+  const float fi_x = __shfl_sync(0xffffffffu, fx_dst, 0);
+  const float fi_y = __shfl_sync(0xffffffffu, fy_dst, 0);
+  const float fi_z = __shfl_sync(0xffffffffu, fz_dst, 0);
+  if (lane < 3) {{
+    const float fc = (lane == 0) ? fi_x : ((lane == 1) ? fi_y : fi_z);
+    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + lane, fc);
+  }}
+  // Coalesced 6-lane virial scatter for global virial and dst atom i half-virial.
+  if constexpr (kVirial || kAtomVirial) {{
+    const double vv0 = static_cast<double>(__shfl_sync(0xffffffffu, v0, 0));
+    const double vv1 = static_cast<double>(__shfl_sync(0xffffffffu, v1, 0));
+    const double vv2 = static_cast<double>(__shfl_sync(0xffffffffu, v2, 0));
+    const double vv3 = static_cast<double>(__shfl_sync(0xffffffffu, v3, 0));
+    const double vv4 = static_cast<double>(__shfl_sync(0xffffffffu, v4, 0));
+    const double vv5 = static_cast<double>(__shfl_sync(0xffffffffu, v5, 0));
+    if (lane < 6) {{
+      const double vc = (lane == 0) ? vv0 : ((lane == 1) ? vv1 : ((lane == 2) ? vv2 : ((lane == 3) ? vv3 : ((lane == 4) ? vv4 : vv5))));
+      if constexpr (kVirial) {{
+        atomicAdd(d_virial6 + lane, vc);
+      }}
+      if constexpr (kAtomVirial) {{
+        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + lane, 0.5 * vc);
+      }}
     }}
   }}
 }}
@@ -2569,35 +2596,41 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
             "(n_nodes + 3) / 4" if split_k == 1 else f"(n_nodes * {split_k} + 3) / 4"
         )
 
-        def _vcall(vir_b: str, act_p_k: int) -> str:
+        def _vcall(vir_b: str, avir_b: str, act_p_k: int) -> str:
             return (
-                f"{prefix}csr_edge::{prefix}csr_edge_bwd_kernel<{split_k}, {vir_b}, {act_p_k}><<<blocks, 128, 0, stream>>>(\n"
+                f"{prefix}csr_edge::{prefix}csr_edge_bwd_kernel<{split_k}, {vir_b}, {avir_b}, {act_p_k}><<<blocks, 128, 0, stream>>>(\n"
                 f"              n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4,\n"
                 f"              ctx->csr.d_edge_vec, ctx->csr.d_dst_type, ctx->csr.d_src_type_e,\n"
-                f"              spl_p, sc_p, sh_p, mx_p, bar_m, rcut_skip, at0, at1, at2, at3, ctx->csr.d_f_f32, ctx->csr.d_virial6);"
+                f"              spl_p, sc_p, sh_p, mx_p, bar_m, rcut_skip, at0, at1, at2, at3, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6);"
             )
 
-        def _act_branch(vir_b: str) -> str:
+        def _act_branch(vir_b: str, avir_b: str) -> str:
             if not CAN_SLOTTED:
-                return f"          {_vcall(vir_b, 0)}"
+                return f"          {_vcall(vir_b, avir_b, 0)}"
             return (
                 f"          if (eff_act_p == 1) {{\n"
-                f"            {_vcall(vir_b, 1)}\n"
+                f"            {_vcall(vir_b, avir_b, 1)}\n"
                 f"          }} else if (eff_act_p == 2) {{\n"
-                f"            {_vcall(vir_b, 2)}\n"
+                f"            {_vcall(vir_b, avir_b, 2)}\n"
                 f"          }} else if (eff_act_p == 3 || eff_act_p == 4) {{\n"
-                f"            {_vcall(vir_b, 4)}\n"
+                f"            {_vcall(vir_b, avir_b, 4)}\n"
                 f"          }} else {{\n"
-                f"            {_vcall(vir_b, 0)}\n"
+                f"            {_vcall(vir_b, avir_b, 0)}\n"
                 f"          }}"
             )
 
         return (
             f"        const int blocks = {blocks_expr};\n"
-            f"        if (ctx->csr.compute_virial) {{\n"
-            f"{_act_branch('true')}\n"
+            f"        if (ctx->csr.compute_atom_virial) {{\n"
+            f"          if (ctx->csr.compute_virial) {{\n"
+            f"{_act_branch('true', 'true')}\n"
+            f"          }} else {{\n"
+            f"{_act_branch('false', 'true')}\n"
+            f"          }}\n"
+            f"        }} else if (ctx->csr.compute_virial) {{\n"
+            f"{_act_branch('true', 'false')}\n"
             f"        }} else {{\n"
-            f"{_act_branch('false')}\n"
+            f"{_act_branch('false', 'false')}\n"
             f"        }}"
         )
 

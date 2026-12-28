@@ -29,7 +29,9 @@ enum {
   GQC_MLIP_CUDA_CAP_CUDA_GRAPH = 1u << 4,
   GQC_MLIP_CUDA_CAP_CHARGE_SPIN = 1u << 5,
   /** Runtime supports one-shot GPU 3D cell-list -> radial-bucketed CSR directly from d_x. */
-  GQC_MLIP_CUDA_CAP_CELL_AUTO = 1u << 6
+  GQC_MLIP_CUDA_CAP_CELL_AUTO = 1u << 6,
+  /** Runtime supports per-atom symmetric 6-component virial [nall, 6] via *_ex entry points. */
+  GQC_MLIP_CUDA_CAP_ATOM_VIRIAL = 1u << 7
 };
 
 /** Neighbor-list memory layout selector for gqc_mlip_cuda_nlist_view_t. */
@@ -193,6 +195,23 @@ int32_t gqc_mlip_cuda_eval_host(gqc_mlip_cuda_handle_t handle,
                                 const gqc_mlip_cuda_host_view_t* view, double* h_f,
                                 double* h_e_atom, double* h_etotal, double* h_virial6);
 
+/**
+ * Extended device evaluation also accumulating per-atom symmetric 6-component
+ * virials (+=) into \p d_atom_virial6 ([nall, 6] double, LAMMPS Voigt order
+ * [xx, yy, zz, xy, xz, yz] in eV) when \p d_atom_virial6 is non-NULL.
+ * Satisfies sum_{k < nall} d_atom_virial6[k] == h_virial6.
+ */
+int32_t gqc_mlip_cuda_eval_device_ex(gqc_mlip_cuda_handle_t handle,
+                                     const gqc_mlip_cuda_nlist_view_t* view, double* d_f,
+                                     double* d_e_atom, double* h_etotal, double* h_virial6,
+                                     double* d_atom_virial6, void* cuda_stream);
+
+/** Extended host convenience wrapper also accumulating [nall, 6] per-atom virials. */
+int32_t gqc_mlip_cuda_eval_host_ex(gqc_mlip_cuda_handle_t handle,
+                                   const gqc_mlip_cuda_host_view_t* view, double* h_f,
+                                   double* h_e_atom, double* h_etotal, double* h_virial6,
+                                   double* h_atom_virial6);
+
 /** Return a human-readable diagnostic for the most recent error on \p handle (or global). */
 const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t handle);
 
@@ -206,6 +225,12 @@ typedef int32_t (*gqc_mlip_cuda_eval_device_fn)(gqc_mlip_cuda_handle_t,
 typedef int32_t (*gqc_mlip_cuda_eval_host_fn)(gqc_mlip_cuda_handle_t,
                                               const gqc_mlip_cuda_host_view_t*, double*, double*,
                                               double*, double*);
+typedef int32_t (*gqc_mlip_cuda_eval_device_ex_fn)(gqc_mlip_cuda_handle_t,
+                                                   const gqc_mlip_cuda_nlist_view_t*, double*,
+                                                   double*, double*, double*, double*, void*);
+typedef int32_t (*gqc_mlip_cuda_eval_host_ex_fn)(gqc_mlip_cuda_handle_t,
+                                                 const gqc_mlip_cuda_host_view_t*, double*,
+                                                 double*, double*, double*, double*);
 typedef const char* (*gqc_mlip_cuda_last_error_fn)(gqc_mlip_cuda_handle_t);
 
 #ifdef __cplusplus

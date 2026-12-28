@@ -1036,17 +1036,18 @@ def emit_cuda_resident_dynamic_source(
 
         # 3b-ii. Generic Cross-Region SMEM NodeLocal Rematerialization:
         #        When an earlier SMEM NodeLocal region `reg_p` (e.g. descriptor/moment
-        #        forward) writes intermediates solely consumed by a later SMEM
-        #        NodeLocal region `reg_c` (e.g. node-local reverse-AD), and recomputing
-        #        their intra-`reg_p` closure at the start of `reg_c` both reduces HBM
-        #        traffic and fits within per-node static SMEM budget, drop those
-        #        intermediates from `reg_p.external_outputs` (zero HBM write/read/slot)
-        #        and rematerialize them directly in `reg_c`'s SMEM workspace.
+        #        forward or E-axis spherical harmonics) writes intermediates solely
+        #        consumed by 1-2 downstream SMEM NodeLocal regions (e.g. forward
+        #        contraction + node-local reverse-AD), and recomputing their intra-`reg_p`
+        #        closure at the start of each consumer both reduces net HBM traffic
+        #        and fits within per-node static SMEM budget, drop those intermediates
+        #        from `reg_p.external_outputs` (zero HBM write/read/slot) and
+        #        rematerialize them directly in each consumer's local workspace.
         smem_s2r = {
             s: reg for reg in node_regions if not reg.is_vec_ew for s in reg.steps
         }
         reg_by_id = {reg.region_id: reg for reg in node_regions}
-        droppable_by_pair: dict[tuple[int, int], set[int]] = {}
+        droppable_by_group: dict[tuple[int, tuple[int, ...]], set[int]] = {}
         for reg_p in node_regions:
             if reg_p.is_vec_ew:
                 continue
@@ -1069,70 +1070,113 @@ def emit_cuda_resident_dynamic_source(
                         ok = False
                         break
                     target_c_ids.add(rc.region_id)
-                if ok and len(target_c_ids) == 1:
-                    c_id = next(iter(target_c_ids))
-                    droppable_by_pair.setdefault((reg_p.region_id, c_id), set()).add(s)
+                max_consumers = 3 if reg_p.sym_name == "E" else 1
+                if ok and 1 <= len(target_c_ids) <= max_consumers:
+                    c_key = tuple(sorted(target_c_ids))
+                    droppable_by_group.setdefault((reg_p.region_id, c_key), set()).add(
+                        s
+                    )
 
-        if droppable_by_pair:
+        if droppable_by_group:
             max_static_smem = min(
                 48128, int(getattr(plan.target, "shared_memory_per_block", 49152))
             )
             # Keep <32, 4> (4 nodes/block * 4 bytes/float = 16 bytes per smem float) within static SMEM.
             max_remat_smem_floats = max_static_smem // 16
-            for (p_id, c_id), drop_set in sorted(droppable_by_pair.items()):
+            for (p_id, c_ids), drop_set in sorted(droppable_by_group.items()):
                 reg_p = reg_by_id[p_id]
-                reg_c = reg_by_id[c_id]
                 p_all_steps = (*reg_p.remat_steps, *reg_p.steps)
                 p_set = set(p_all_steps)
-                c_existing = set(reg_c.steps) | set(reg_c.remat_steps)
-                # Collect intra-reg_p transitive closure needed to recompute drop_set
-                # (including any previously rematerialized steps in reg_p.remat_steps).
-                closure: set[int] = set()
-                ext_dyn_in: set[int] = set()
-                stack = list(drop_set)
-                while stack:
-                    cur = stack.pop()
-                    if cur in closure:
-                        continue
-                    closure.add(cur)
-                    for d in (cur, *_collect_virtual_deps(plan, cur)):
-                        for ch in plan.steps[d].inputs:
-                            if plan.steps[ch].virtual:
-                                continue
-                            if ch in p_set:
-                                stack.append(ch)
-                            elif is_dynamic_step[ch]:
-                                ext_dyn_in.add(ch)
-                if not closure or (closure & c_existing):
-                    continue
-                remat_from_p = tuple(s for s in p_all_steps if s in closure)
-                # Compute-vs-bandwidth guard: skip cross-region rematerialization of
-                # heavy contraction closures (e.g. multi-CG tensor products) where
-                # recomputing costs more than reading producer intermediates from L2.
-                remat_einsum_work = sum(
-                    int(_sym_product(sym_shapes[rs]).factor)
-                    for rs in remat_from_p
-                    if plan.steps[rs].node.op == "einsum"
-                )
-                if remat_einsum_work > 64:
-                    continue
-                # Verify net HBM reduction: saved write+read (2 * dropped_floats) vs extra reads in reg_c.
                 dropped_floats = sum(
                     int(_sym_product(sym_shapes[s]).factor) for s in drop_set
                 )
-                c_ext_in = reg_ext_dyn_in.get(c_id, set())
-                extra_in_floats = sum(
-                    int(_sym_product(sym_shapes[ch]).factor)
-                    for ch in ext_dyn_in
-                    if ch not in c_ext_in
-                )
-                if 2 * dropped_floats <= extra_in_floats:
+                per_consumer_plan: list[
+                    tuple[
+                        int,
+                        tuple[int, ...],
+                        set[int],
+                        dict[int, int],
+                        int,
+                        frozenset[int],
+                        frozenset[int],
+                    ]
+                ] = []
+                total_extra_in_floats = 0
+                group_ok = True
+                for c_id in c_ids:
+                    reg_c = reg_by_id[c_id]
+                    c_step_set = set(reg_c.steps)
+                    c_existing = c_step_set | set(reg_c.remat_steps)
+                    drop_for_c = {
+                        s
+                        for s in drop_set
+                        if (all_consumers[s] - p_set) & c_step_set
+                    }
+                    if not drop_for_c:
+                        group_ok = False
+                        break
+                    # Collect intra-reg_p transitive closure needed to recompute drop_for_c
+                    # (including any previously rematerialized steps in reg_p.remat_steps).
+                    closure: set[int] = set()
+                    ext_dyn_in: set[int] = set()
+                    stack = list(drop_for_c)
+                    while stack:
+                        cur = stack.pop()
+                        if cur in closure:
+                            continue
+                        closure.add(cur)
+                        for d in (cur, *_collect_virtual_deps(plan, cur)):
+                            for ch in plan.steps[d].inputs:
+                                if plan.steps[ch].virtual:
+                                    continue
+                                if ch in p_set:
+                                    stack.append(ch)
+                                elif is_dynamic_step[ch]:
+                                    ext_dyn_in.add(ch)
+                    if not closure or (closure & c_existing):
+                        group_ok = False
+                        break
+                    remat_from_p = tuple(s for s in p_all_steps if s in closure)
+                    # Compute-vs-bandwidth guard: skip cross-region rematerialization of
+                    # heavy contraction closures (e.g. multi-CG tensor products).
+                    remat_einsum_work = sum(
+                        int(_sym_product(sym_shapes[rs]).factor)
+                        for rs in remat_from_p
+                        if plan.steps[rs].node.op == "einsum"
+                    )
+                    max_einsum_w = 0 if len(c_ids) > 1 else 64
+                    if remat_einsum_work > max_einsum_w:
+                        group_ok = False
+                        break
+                    c_ext_in = reg_ext_dyn_in.get(c_id, set())
+                    total_extra_in_floats += sum(
+                        int(_sym_product(sym_shapes[ch]).factor)
+                        for ch in ext_dyn_in
+                        if ch not in c_ext_in
+                    )
+                    comb_steps = (*reg_c.remat_steps, *remat_from_p, *reg_c.steps)
+                    c_offs, c_smem_f, c_aliases, c_inlines = _pack_smem_intervals(
+                        comb_steps, plan, sym_shapes, reg_c.external_outputs
+                    )
+                    if c_smem_f > max_remat_smem_floats:
+                        group_ok = False
+                        break
+                    per_consumer_plan.append(
+                        (
+                            c_id,
+                            remat_from_p,
+                            ext_dyn_in,
+                            c_offs,
+                            c_smem_f,
+                            c_aliases,
+                            c_inlines,
+                        )
+                    )
+                if not group_ok:
                     continue
-                comb_steps = (*reg_c.remat_steps, *remat_from_p, *reg_c.steps)
-                c_offs, c_smem_f, c_aliases, c_inlines = _pack_smem_intervals(
-                    comb_steps, plan, sym_shapes, reg_c.external_outputs
-                )
-                if c_smem_f > max_remat_smem_floats:
+                # Verify net HBM reduction: saved 1 write + len(c_ids) reads vs extra reads.
+                saved_hbm = (1 + len(c_ids)) * dropped_floats
+                if saved_hbm <= (2 if len(c_ids) > 1 else 1) * total_extra_in_floats:
                     continue
                 new_ext_p = reg_p.external_outputs - drop_set
                 p_offs, p_smem_f, p_aliases, p_inlines = _pack_smem_intervals(
@@ -1151,25 +1195,35 @@ def emit_cuda_resident_dynamic_source(
                     smem_aliases=p_aliases,
                     smem_inlines=p_inlines,
                 )
-                reg_by_id[c_id] = _NodeLocalRegion(
-                    region_id=reg_c.region_id,
-                    steps=reg_c.steps,
-                    external_outputs=reg_c.external_outputs,
-                    smem_offsets=c_offs,
-                    smem_floats=c_smem_f,
-                    is_vec_ew=False,
-                    vec_width=0,
-                    sym_name=reg_c.sym_name,
-                    remat_steps=(*reg_c.remat_steps, *remat_from_p),
-                    smem_aliases=c_aliases,
-                    smem_inlines=c_inlines,
-                )
-                reg_ext_dyn_in[c_id] = c_ext_in | ext_dyn_in
-                # Record newly introduced rematerialized reads in all_consumers
-                # so later liveness/in-place passes (e.g. gemm_beta1_alias) do
-                # not overwrite a still-live dynamic tensor before reg_c runs.
-                for ch in ext_dyn_in:
-                    all_consumers[ch].add(reg_c.steps[0])
+                for (
+                    c_id,
+                    remat_from_p,
+                    ext_dyn_in,
+                    c_offs,
+                    c_smem_f,
+                    c_aliases,
+                    c_inlines,
+                ) in per_consumer_plan:
+                    reg_c = reg_by_id[c_id]
+                    reg_by_id[c_id] = _NodeLocalRegion(
+                        region_id=reg_c.region_id,
+                        steps=reg_c.steps,
+                        external_outputs=reg_c.external_outputs,
+                        smem_offsets=c_offs,
+                        smem_floats=c_smem_f,
+                        is_vec_ew=False,
+                        vec_width=0,
+                        sym_name=reg_c.sym_name,
+                        remat_steps=(*reg_c.remat_steps, *remat_from_p),
+                        smem_aliases=c_aliases,
+                        smem_inlines=c_inlines,
+                    )
+                    reg_ext_dyn_in[c_id] = reg_ext_dyn_in.get(c_id, set()) | ext_dyn_in
+                    # Record newly introduced rematerialized reads in all_consumers
+                    # so later liveness/in-place passes (e.g. gemm_beta1_alias) do
+                    # not overwrite a still-live dynamic tensor before reg_c runs.
+                    for ch in ext_dyn_in:
+                        all_consumers[ch].add(reg_c.steps[0])
             node_regions = [reg_by_id[reg.region_id] for reg in node_regions]
 
         # Relocate any reusable mutable static-arena step whose read lifetime was
@@ -2301,6 +2355,8 @@ def emit_cuda_resident_dynamic_source(
 
     # 7. Emit kernels & dispatch sequence!
     kernel_defs: list[str] = []
+    uses_cusolver = False
+    uses_conv_gemm = False
     load_time_stmts: list[str] = []
     topo_eval_stmts: list[str] = []
     eval_stmts: list[str] = []
@@ -2573,6 +2629,15 @@ def emit_cuda_resident_dynamic_source(
         zero_ins = reg_zero_inputs.get(reg.region_id, set())
         all_eval_steps = (*reg.remat_steps, *reg.steps)
         all_eval_set = set(all_eval_steps)
+
+        # Skip dead regions whose outputs were completely eliminated by cross-region remat.
+        if (
+            not reg.external_outputs
+            and fused_dot_info is None
+            and fused_epi_info is None
+            and fused_fp16_info is None
+        ):
+            return "", ""
 
         # Collect external dynamic slots referenced by this region.
         ext_slots: set[int] = set()
@@ -2941,21 +3006,31 @@ __global__ void __launch_bounds__(256) {kname}(
 
         # 1-thread-per-row (kNodeW=1) register-resident fast path for scalar-dominated
         # regions (e.g., E-axis radial/bond-order/spherical-harmonic chains where
-        # kNodeW=8/32 leaves 87%-97% of lanes idle on width-1 steps and pays __syncwarp).
-        # Pack live intermediates with 1-float alignment (zero 4-float padding) and require
-        # every sm_node-resident tensor to have inner<=16 so NVCC unrolls and promotes
-        # sm_node[] completely into scalar registers with 0 shared memory and 0 barriers!
+        # kNodeW=8/32 leaves 87%-97% of lanes idle on width-1 steps, serializes 49-way
+        # concat branches across lanes, and pays __syncwarp).
+        # Pack live intermediates (including rematerialized steps) with 1-float alignment
+        # and unroll inner<=64 loops so NVCC constant-folds concat branches and promotes
+        # sm_node[] into coalesced per-thread registers with 0 shared memory and 0 barriers.
         if (
             active_eval_steps
-            and not reg.remat_steps
+            and not zero_ins
             and reg.region_id not in fused_dot_epilogue
         ):
+            remat_step_set = frozenset(reg.remat_steps)
             s_offs, s_floats, s_aliases, s_inlines = _pack_smem_intervals(
-                list(reg.steps), plan, sym_shapes, reg.external_outputs, align=1
+                list(all_eval_steps), plan, sym_shapes, reg.external_outputs, align=1
             )
             s_active = [
-                s for s in reg.steps if s not in s_aliases and s not in s_inlines
+                s for s in all_eval_steps if s not in s_aliases and s not in s_inlines
             ]
+            has_heavy_op = any(
+                plan.steps[s].node.op == "einsum"
+                or (
+                    plan.steps[s].node.op == "reduce"
+                    and int(_sym_product(sym_shapes[plan.steps[s].inputs[0]]).factor) > 64
+                )
+                for s in s_active
+            )
             s_widths = [int(_sym_product(sym_shapes[s]).factor) for s in s_active]
             s_max_w = max(s_widths, default=0)
             s_narrow_cnt = sum(1 for w in s_widths if w <= 4)
@@ -2967,10 +3042,11 @@ __global__ void __launch_bounds__(256) {kname}(
                 ),
                 default=0,
             )
-            use_scalar_row = s_stored_max_w <= 16 and (
-                (s_max_w <= 8 and s_floats <= 48)
+            use_scalar_row = (not has_heavy_op) and (
+                (s_stored_max_w <= 16 and s_max_w <= 8 and s_floats <= 48)
                 or (
                     reg_sym == "E"
+                    and s_stored_max_w <= 64
                     and s_floats <= 200
                     and s_narrow_cnt * 2 >= len(s_active)
                     and s_max_w <= 200
@@ -2978,6 +3054,34 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             if use_scalar_row:
                 blk_thr = 256 if s_floats <= 32 else 128
+                # Avoid burning 100+ registers hoisting dyn_offs[] when a region touches
+                # many slots; __ldg(dyn_offs + sl) hits L1 read-only cache in 1 cycle.
+                s_use_offs_ptr = bool(use_offs_ptr and len(sorted_slots) > 20)
+                s_hoisted_offs = "" if s_use_offs_ptr else hoisted_offs
+
+                # Detect wide external float32 outputs (16 <= inner <= 64) so each warp
+                # stages them through a bank-conflict-free SMEM tile and flushes 100%
+                # coalesced 128-byte stores instead of stride-inner uncoalesced writes.
+                tiled_store_steps: set[int] = set()
+                max_tiled_w = 0
+                for s in s_active:
+                    inner_chk = int(_sym_product(sym_shapes[s]).factor)
+                    if (
+                        16 <= inner_chk <= 64
+                        and s not in remat_step_set
+                        and s in reg.external_outputs
+                        and s in dyn_slot_id
+                        and s not in fp16_dyn_steps
+                        and s != fp16_step
+                    ):
+                        tiled_store_steps.add(s)
+                        max_tiled_w = max(max_tiled_w, inner_chk)
+                if tiled_store_steps:
+                    blk_thr = 128  # 4 warps * 32 * 65 * 4 B = 33.2 KB <= 48 KB SMEM
+                has_tiled = bool(tiled_store_steps)
+                tile_stride = (
+                    (max_tiled_w + 1) if (max_tiled_w % 2 == 0) else max_tiled_w
+                )
                 s_body: list[str] = []
                 for s in s_active:
                     inner = int(_sym_product(sym_shapes[s]).factor)
@@ -2996,16 +3100,27 @@ __global__ void __launch_bounds__(256) {kname}(
                         node_var="node_i",
                         node_sym=reg_sym,
                         node_invariant_widths=node_invariant_widths,
-                        use_dyn_offs_ptr=eff_use_offs_ptr,
+                        use_dyn_offs_ptr=s_use_offs_ptr,
                         smem_inlines=s_inlines,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
                     )
                     stores: list[str] = []
                     if s in s_offs:
                         stores.append(f"sm_node[{s_offs[s]} + j] = val_s;")
-                    if s in reg.external_outputs and s in dyn_slot_id:
+                    is_tiled_s = s in tiled_store_steps
+                    if is_tiled_s:
+                        stores.append("sm_out_tile[warp_id][lane][j] = val_s;")
+                    elif (
+                        s not in remat_step_set
+                        and s in reg.external_outputs
+                        and s in dyn_slot_id
+                    ):
                         sl = dyn_slot_id[s]
-                        off_e = f"dyn_off_{sl}"
+                        off_e = (
+                            f"__ldg(dyn_offs + {sl})"
+                            if s_use_offs_ptr
+                            else f"dyn_off_{sl}"
+                        )
                         if not (s == fp16_step and fp16_skip_f32):
                             if s in fp16_dyn_steps:
                                 stores.append(
@@ -3023,36 +3138,75 @@ __global__ void __launch_bounds__(256) {kname}(
                         [*pre, f"const float val_s = {val};", *stores]
                     )
                     if inner == 1:
-                        s_body.append(
+                        step_code = (
                             f"  {{\n"
                             f"    const unsigned int j = 0u;\n"
                             f"    {inner_block}\n"
                             f"  }}"
                         )
-                    elif inner <= 16:
-                        s_body.append(
+                    elif inner <= 64:
+                        step_code = (
                             f"#pragma unroll\n"
                             f"  for (unsigned int j = 0u; j < {inner}u; ++j) {{\n"
                             f"    {inner_block}\n"
                             f"  }}"
                         )
                     else:
-                        s_body.append(
+                        step_code = (
                             f"  for (unsigned int j = 0u; j < {inner}u; ++j) {{\n"
                             f"    {inner_block}\n"
                             f"  }}"
                         )
+                    if has_tiled:
+                        s_body.append(f"  if (active) {{\n{step_code}\n  }}")
+                        if is_tiled_s:
+                            sl = dyn_slot_id[s]
+                            off_e = (
+                                f"__ldg(dyn_offs + {sl})"
+                                if s_use_offs_ptr
+                                else f"dyn_off_{sl}"
+                            )
+                            s_body.append(
+                                f"  __syncwarp(0xffffffffu);\n"
+                                f"  {{\n"
+                                f"    float* __restrict__ out_p = reinterpret_cast<float*>(dyn_arena + {off_e}) + static_cast<size_t>(warp_base) * {inner}ULL;\n"
+                                f"    const int tot_t = n_valid * {inner};\n"
+                                f"    for (int t = lane; t < tot_t; t += 32) {{\n"
+                                f"      const int r = t / {inner};\n"
+                                f"      const int c = t - r * {inner};\n"
+                                f"      out_p[t] = sm_out_tile[warp_id][r][c];\n"
+                                f"    }}\n"
+                                f"  }}\n"
+                                f"  __syncwarp(0xffffffffu);"
+                            )
+                    else:
+                        s_body.append(step_code)
                 local_sm_decl = (
                     f"  float sm_node[{s_floats}];\n" if s_floats > 0 else ""
                 )
+                if has_tiled:
+                    tile_decl = f"  __shared__ float sm_out_tile[{blk_thr // 32}][32][{tile_stride}];\n"
+                    hdr_idx = (
+                        "  const int64_t warp_base = static_cast<int64_t>(blockIdx.x) * blockDim.x + static_cast<int64_t>(threadIdx.x & ~31);\n"
+                        "  if (warp_base >= n_nodes) return;\n"
+                        "  const int lane = threadIdx.x & 31;\n"
+                        "  const int warp_id = threadIdx.x >> 5;\n"
+                        "  const int64_t node_i = warp_base + lane;\n"
+                        "  const bool active = (node_i < n_nodes);\n"
+                        "  const int n_valid = static_cast<int>((n_nodes - warp_base) < 32LL ? (n_nodes - warp_base) : 32LL);\n"
+                    )
+                else:
+                    tile_decl = ""
+                    hdr_idx = (
+                        "  const int64_t node_i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                        "  if (node_i >= n_nodes) return;\n"
+                    )
                 ksrc = f"""
 __global__ void __launch_bounds__({blk_thr}) {kname}(
     int64_t n_nodes,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
-  const int64_t node_i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (node_i >= n_nodes) return;
-{hoisted_offs}{local_sm_decl}{chr(10).join(s_body)}
+{tile_decl}{hdr_idx}{s_hoisted_offs}{local_sm_decl}{chr(10).join(s_body)}
 }}
 """
                 launch = f"""  {{
@@ -3999,6 +4153,8 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk) {kname}(
             if reg.region_id not in region_emitted:
                 region_emitted.add(reg.region_id)
                 ksrc, launch = _emit_region_kernel(reg)
+                if not launch:
+                    continue
                 kernel_defs.append(ksrc)
                 w_r, r_r = _region_rw_slots(reg)
                 uses_fp16_scr = reg.region_id in fused_fp16_reg_step
@@ -4505,7 +4661,7 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             continue
 
-        # Standalone batched dense linear algebra CUDA kernels.
+        # Standalone batched dense linear algebra CUDA kernels (small-N inline, large-N cuSOLVER/cuBLAS).
         if node.op in (
             "cholesky",
             "triangular_solve",
@@ -4513,10 +4669,6 @@ __global__ void __launch_bounds__(256) {kname}(
             "eigh_values",
             "eigh_vectors",
         ):
-            if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
-                from .linalg_codegen import CUDA_LINALG_HELPERS
-
-                kernel_defs.append(CUDA_LINALG_HELPERS)
             a_step = step.inputs[0]
             a_sym = sym_shapes[a_step]
             n_mat = int(a_sym[-1].factor)
@@ -4527,13 +4679,20 @@ __global__ void __launch_bounds__(256) {kname}(
                 nrhs_check = 1 if is_vec_c else int(b_sym_c[-1].factor)
             if n_mat == 0 or nrhs_check == 0:
                 continue
-            if node.op in ("solve", "eigh_values", "eigh_vectors") and (
-                n_mat > 32 or n_mat * (n_mat + nrhs_check) > 1024
-            ):
-                raise ValueError(
-                    f"CUDA standalone {node.op} requires n <= 32 and n*(n+nrhs) <= 1024 "
-                    f"(got n={n_mat}, nrhs={nrhs_check}) to prevent per-thread stack overflow"
-                )
+            use_large_linalg = n_mat > 32 or (
+                node.op == "solve" and n_mat * (n_mat + nrhs_check) > 1024
+            )
+            if use_large_linalg:
+                uses_cusolver = True
+                if not any("gc_cuda_cusolver_batched_cholesky" in kd for kd in kernel_defs):
+                    from .linalg_codegen import CUDA_CUSOLVER_HELPERS
+
+                    kernel_defs.append(CUDA_CUSOLVER_HELPERS)
+            else:
+                if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
+                    from .linalg_codegen import CUDA_LINALG_HELPERS
+
+                    kernel_defs.append(CUDA_LINALG_HELPERS)
             batch_dim = _sym_product(a_sym[:-2])
             batch_expr = (
                 f"{batch_dim.factor}LL"
@@ -4561,6 +4720,64 @@ __global__ void __launch_bounds__(256) {kname}(
                 if i in dyn_slot_id
                 else (("static", static_offsets[i]),)
             )
+            if use_large_linalg:
+                if node.op == "cholesky":
+                    call_stmt = (
+                        f"int rc_l = gc_cuda_cusolver_batched_cholesky<{ty}>("
+                        f"ctx->cusolver, &ctx->cusolver_work, &ctx->cusolver_work_bytes, &ctx->d_cusolver_info, "
+                        f"{a_ptr}, {out_ptr}, batch_n, {n_mat}, ctx->d_linalg_err, stream);\n"
+                        f"      if (rc_l != 0) return rc_l;"
+                    )
+                elif node.op in ("eigh_values", "eigh_vectors"):
+                    want_v = "true" if node.op == "eigh_vectors" else "false"
+                    call_stmt = (
+                        f"int rc_l = gc_cuda_cusolver_batched_eigh<{ty}>("
+                        f"ctx->cusolver, &ctx->cusolver_work, &ctx->cusolver_work_bytes, &ctx->d_cusolver_info, "
+                        f"{a_ptr}, {out_ptr}, batch_n, {n_mat}, {want_v}, ctx->d_linalg_err, stream);\n"
+                        f"      if (rc_l != 0) return rc_l;"
+                    )
+                else:
+                    b_step = step.inputs[1]
+                    b_sym = sym_shapes[b_step]
+                    is_vec = len(b_sym) == len(a_sym) - 1
+                    nrhs = 1 if is_vec else int(b_sym[-1].factor)
+                    b_ptr = (
+                        f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                        if b_step in dyn_slot_id
+                        else f"reinterpret_cast<const {ty}*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
+                    )
+                    if node.op == "triangular_solve":
+                        lo = "true" if bool(node.attrs["lower"]) else "false"
+                        tr_a = "true" if bool(node.attrs["transpose_a"]) else "false"
+                        ud = "true" if bool(node.attrs["unit_diagonal"]) else "false"
+                        call_stmt = (
+                            f"int rc_l = gc_cuda_cublas_batched_trsm<{ty}>("
+                            f"ctx->cublas, {a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, "
+                            f"{lo}, {tr_a}, {ud}, stream);\n"
+                            f"      if (rc_l != 0) return rc_l;"
+                        )
+                    else:
+                        call_stmt = (
+                            f"int rc_l = gc_cuda_cusolver_batched_solve<{ty}>("
+                            f"ctx->cusolver, &ctx->cusolver_work, &ctx->cusolver_work_bytes, "
+                            f"&ctx->d_cusolver_piv, &ctx->cusolver_piv_bytes, &ctx->d_cusolver_info, "
+                            f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, ctx->d_linalg_err, stream);\n"
+                            f"      if (rc_l != 0) return rc_l;"
+                        )
+                _add_eval(
+                    f"""  {{
+    const int64_t batch_n = {batch_expr};
+    if (batch_n > 0) {{
+      {call_stmt}
+    }}
+  }}""",
+                    i,
+                    i,
+                    w_slots,
+                    tuple(r_slots),
+                    force_lane0=True,
+                )
+                continue
             if node.op == "cholesky":
                 launch = (
                     f"gc_cuda_batched_cholesky_kernel<{ty}><<<blks, 64, 0, stream>>>("
@@ -4667,12 +4884,9 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             continue
 
-        # Standalone 1D/2D/3D convolution & transposed convolution CUDA kernels.
+        # Standalone 1D/2D/3D convolution & transposed convolution CUDA kernels
+        # (Im2Col + cublasGemmEx for medium/large convs; direct kernel for tiny shapes).
         if node.op in ("conv_nd", "conv_nd_transpose"):
-            if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
-                from .conv_codegen import CUDA_CONV_HELPERS
-
-                kernel_defs.append(CUDA_CONV_HELPERS)
             x_step, w_step = step.inputs[0], step.inputs[1]
             x_sym = sym_shapes[x_step]
             w_sym = sym_shapes[w_step]
@@ -4701,6 +4915,13 @@ __global__ void __launch_bounds__(256) {kname}(
             s_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["strides"])
             p_sp = (0,) * pad_lead + tuple(int(p[0]) for p in node.attrs["padding"])
             l_sp = (1,) * pad_lead + tuple(int(v) for v in node.attrs["dilations"])
+            k_vol = k_sp[0] * k_sp[1] * k_sp[2]
+            o_vol = o_sp[0] * o_sp[1] * o_sp[2]
+            use_im2col_gemm = (
+                co * ci * k_vol >= 64
+                and o_vol >= 4
+                and ci * k_vol * o_vol <= 64 * 1024 * 1024
+            )
             x_ptr = (
                 f"reinterpret_cast<const {ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[x_step]}])"
                 if x_step in dyn_slot_id
@@ -4726,8 +4947,44 @@ __global__ void __launch_bounds__(256) {kname}(
                 if i in dyn_slot_id
                 else (("static", static_offsets[i]),)
             )
-            _add_eval(
-                f"""  {{
+            if use_im2col_gemm:
+                uses_conv_gemm = True
+                if not any("gc_cuda_conv_nd_gemm" in kd for kd in kernel_defs):
+                    from .conv_codegen import CUDA_CONV_IM2COL_HELPERS
+
+                    kernel_defs.append(CUDA_CONV_IM2COL_HELPERS)
+                gfn = (
+                    f"gc_cuda_conv_nd_gemm<{ty}>"
+                    if node.op == "conv_nd"
+                    else f"gc_cuda_conv_nd_transpose_gemm<{ty}>"
+                )
+                use_tf32 = "true" if gemm_precision == "tf32" else "false"
+                _add_eval(
+                    f"""  {{
+    const int64_t n_b = {n_expr};
+    if (n_b > 0) {{
+      int rc_c = {gfn}(ctx->cublas, &ctx->conv_im2col_buf, &ctx->conv_im2col_bytes,
+          {x_ptr}, {w_ptr}, {out_ptr}, n_b, {ci}, {co},
+          {d_sp[0]}, {d_sp[1]}, {d_sp[2]}, {k_sp[0]}, {k_sp[1]}, {k_sp[2]},
+          {o_sp[0]}, {o_sp[1]}, {o_sp[2]}, {s_sp[0]}, {s_sp[1]}, {s_sp[2]},
+          {p_sp[0]}, {p_sp[1]}, {p_sp[2]}, {l_sp[0]}, {l_sp[1]}, {l_sp[2]},
+          {use_tf32}, stream);
+      if (rc_c != 0) return rc_c;
+    }}
+  }}""",
+                    i,
+                    i,
+                    w_slots_c,
+                    r_slots_c,
+                    force_lane0=True,
+                )
+            else:
+                if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
+                    from .conv_codegen import CUDA_CONV_HELPERS
+
+                    kernel_defs.append(CUDA_CONV_HELPERS)
+                _add_eval(
+                    f"""  {{
     const int64_t n_b = {n_expr};
     const int64_t tot = n_b * {out_elems_per_n}LL;
     if (tot > 0) {{
@@ -4738,12 +4995,12 @@ __global__ void __launch_bounds__(256) {kname}(
           {p_sp[0]}, {p_sp[1]}, {p_sp[2]}, {l_sp[0]}, {l_sp[1]}, {l_sp[2]});
     }}
   }}""",
-                i,
-                i,
-                w_slots_c,
-                r_slots_c,
-                force_lane0=(i not in dyn_slot_id),
-            )
+                    i,
+                    i,
+                    w_slots_c,
+                    r_slots_c,
+                    force_lane0=(i not in dyn_slot_id),
+                )
             continue
 
         # General standalone CUDA kernel for runtime_indexed_scatter_add and
@@ -5652,18 +5909,62 @@ __global__ void __launch_bounds__(256) {kname}(
         "gqc_sb_f32_", dtype="float32", atomic_error=False
     ) + emit_scaled_bilinear("gqc_sb_f64_", dtype="float64", atomic_error=False)
 
+    cusolver_include = "#include <cusolverDn.h>\n" if uses_cusolver else ""
+    cusolver_ctx_fields = (
+        "  cusolverDnHandle_t cusolver = nullptr;\n"
+        "  void* cusolver_work = nullptr;\n"
+        "  size_t cusolver_work_bytes = 0;\n"
+        "  int* d_cusolver_piv = nullptr;\n"
+        "  size_t cusolver_piv_bytes = 0;\n"
+        "  int* d_cusolver_info = nullptr;\n"
+        if uses_cusolver
+        else ""
+    )
+    cusolver_create_code = (
+        "  if (cusolverDnCreate(&ctx->cusolver) != CUSOLVER_STATUS_SUCCESS) {\n"
+        f"    {prefix}cuda_destroy(ctx);\n"
+        "    return nullptr;\n"
+        "  }\n"
+        "  if (cudaMalloc(&ctx->d_cusolver_info, sizeof(int)) != cudaSuccess) {\n"
+        f"    {prefix}cuda_destroy(ctx);\n"
+        "    return nullptr;\n"
+        "  }\n"
+        if uses_cusolver
+        else ""
+    )
+    cusolver_destroy_code = (
+        "  if (ctx->d_cusolver_info) cudaFree(ctx->d_cusolver_info);\n"
+        "  if (ctx->d_cusolver_piv) cudaFree(ctx->d_cusolver_piv);\n"
+        "  if (ctx->cusolver_work) cudaFree(ctx->cusolver_work);\n"
+        "  if (ctx->cusolver) cusolverDnDestroy(ctx->cusolver);\n"
+        if uses_cusolver
+        else ""
+    )
+    conv_gemm_ctx_fields = (
+        "  void* conv_im2col_buf = nullptr;\n"
+        "  size_t conv_im2col_bytes = 0;\n"
+        if uses_conv_gemm
+        else ""
+    )
+    conv_gemm_destroy_code = (
+        "  if (ctx->conv_im2col_buf) cudaFree(ctx->conv_im2col_buf);\n"
+        if uses_conv_gemm
+        else ""
+    )
+
     cuda_source = f"""// Auto-generated by GenerativeQC TensorIR Dynamic CUDA AOT Emitter.
 // Zero LibTorch dependencies; compiles with nvcc -lcublas.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
-#include <cmath>
+{cusolver_include}#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 namespace {{
 
@@ -5850,6 +6151,8 @@ struct {prefix}CsrBinding {{
   float* d_f_f32 = nullptr;
   double* d_virial6 = nullptr;
   int32_t compute_virial = 0;
+  double* d_atom_virial6 = nullptr;
+  int32_t compute_atom_virial = 0;
   int32_t act_p = 0;
   int32_t act_types[4] = {{0, 0, 0, 0}};
 }};
@@ -5867,7 +6170,7 @@ struct {prefix}CudaContext {{
   size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t* d_dyn_offsets = nullptr;
   int* d_linalg_err = nullptr;
-  bool prepared = false;
+{cusolver_ctx_fields}{conv_gemm_ctx_fields}  bool prepared = false;
   bool dyn_offsets_synced = false;
   uint64_t dyn_offsets_ver = 0;
   size_t fp16_scratch_offset = 0;
@@ -5930,12 +6233,12 @@ static {prefix}CudaContext* {prefix}cuda_create() {{
     {prefix}cuda_destroy(ctx);
     return nullptr;
   }}
-{dag_create_code}  return ctx;
+{cusolver_create_code}{dag_create_code}  return ctx;
 }}
 
 static void {prefix}cuda_destroy({prefix}CudaContext* ctx) {{
   if (!ctx) return;
-{dag_destroy_code}  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
+{dag_destroy_code}{conv_gemm_destroy_code}{cusolver_destroy_code}  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
   if (ctx->d_dyn_offsets) cudaFree(ctx->d_dyn_offsets);
   if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
   if (ctx->csr_spline_arena) cudaFree(ctx->csr_spline_arena);
@@ -6166,6 +6469,8 @@ static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool
         "bilinear_spline_scatter_count": len(bss_matches),
         "bss_inline_edge_fused": bss_inline_match is not None,
         "fused_fp32_mlp": mlp_match is not None,
+        "uses_cusolver": uses_cusolver,
+        "uses_conv_gemm": uses_conv_gemm,
         "dynamic_inputs": dynamic_inputs,
         "outputs": outputs_meta,
         "weights_bin": {

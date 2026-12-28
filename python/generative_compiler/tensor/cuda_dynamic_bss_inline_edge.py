@@ -1504,7 +1504,7 @@ def emit_bss_inline_edge_kernels(
 
         do_ang_expr = "(r2 < kAngCutSq)" if can_ang_skip else "true"
         bwd_kernel_code = f"""
-template <int kSplit, bool kVirial>
+template <int kSplit, bool kVirial, bool kAtomVirial>
 __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_csr(
     int32_t n_nodes,
     const int32_t* __restrict__ d_row_ptr,
@@ -1513,7 +1513,8 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
     const uint8_t* __restrict__ static_arena,
     const float* __restrict__ d_dAcc,
     float* __restrict__ d_f_f32,
-    double* __restrict__ d_virial6) {{
+    double* __restrict__ d_virial6,
+    double* __restrict__ d_atom_virial6) {{
   constexpr int kM = {n_m};
   constexpr int kC = {n_c};
   constexpr int kBwdSubW = {bwd_sub_w};
@@ -1590,13 +1591,23 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 0ULL, -gx);
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 1ULL, -gy);
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 2ULL, -gz);
-      if constexpr (kVirial) {{
-        v0 = fmaf(-dx, gx, v0);
-        v1 = fmaf(-dy, gy, v1);
-        v2 = fmaf(-dz, gz, v2);
-        v3 = fmaf(-0.5f, fmaf(dx, gy, dy * gx), v3);
-        v4 = fmaf(-0.5f, fmaf(dx, gz, dz * gx), v4);
-        v5 = fmaf(-0.5f, fmaf(dy, gz, dz * gy), v5);
+      if constexpr (kVirial || kAtomVirial) {{
+        const float w0 = -dx * gx;
+        const float w1 = -dy * gy;
+        const float w2 = -dz * gz;
+        const float w3 = -0.5f * fmaf(dx, gy, dy * gx);
+        const float w4 = -0.5f * fmaf(dx, gz, dz * gx);
+        const float w5 = -0.5f * fmaf(dy, gz, dz * gy);
+        v0 += w0; v1 += w1; v2 += w2;
+        v3 += w3; v4 += w4; v5 += w5;
+        if constexpr (kAtomVirial) {{
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 0ULL, 0.5 * static_cast<double>(w0));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 1ULL, 0.5 * static_cast<double>(w1));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 2ULL, 0.5 * static_cast<double>(w2));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 3ULL, 0.5 * static_cast<double>(w3));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 4ULL, 0.5 * static_cast<double>(w4));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 5ULL, 0.5 * static_cast<double>(w5));
+        }}
       }}
     }}
   }}
@@ -1607,7 +1618,7 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
     fy_i += __shfl_down_sync(sub_mask, fy_i, off, kBwdSubW);
     fz_i += __shfl_down_sync(sub_mask, fz_i, off, kBwdSubW);
   }}
-  if constexpr (kVirial) {{
+  if constexpr (kVirial || kAtomVirial) {{
     #pragma unroll
     for (int off = kBwdSubW / 2; off >= 1; off >>= 1) {{
       v0 += __shfl_down_sync(sub_mask, v0, off, kBwdSubW);
@@ -1630,11 +1641,19 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
       atomicAdd(d_virial6 + 4, static_cast<double>(v4));
       atomicAdd(d_virial6 + 5, static_cast<double>(v5));
     }}
+    if constexpr (kAtomVirial) {{
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 1ULL, 0.5 * static_cast<double>(v1));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 2ULL, 0.5 * static_cast<double>(v2));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
+    }}
   }}
 }}"""
     else:
         bwd_kernel_code = f"""
-template <int kSplit, bool kVirial>
+template <int kSplit, bool kVirial, bool kAtomVirial>
 __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
     int32_t n_nodes,
     const int32_t* __restrict__ d_row_ptr,
@@ -1643,7 +1662,8 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
     const uint8_t* __restrict__ static_arena,
     const float* __restrict__ d_dAcc,
     float* __restrict__ d_f_f32,
-    double* __restrict__ d_virial6) {{
+    double* __restrict__ d_virial6,
+    double* __restrict__ d_atom_virial6) {{
   constexpr int kM = {n_m};
   constexpr int kC = {n_c};
   constexpr int kSubW = {sub_w};
@@ -1779,13 +1799,23 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 0ULL, -gx);
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 1ULL, -gy);
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 2ULL, -gz);
-      if constexpr (kVirial) {{
-        v0 = fmaf(-dx, gx, v0);
-        v1 = fmaf(-dy, gy, v1);
-        v2 = fmaf(-dz, gz, v2);
-        v3 = fmaf(-0.5f, fmaf(dx, gy, dy * gx), v3);
-        v4 = fmaf(-0.5f, fmaf(dx, gz, dz * gx), v4);
-        v5 = fmaf(-0.5f, fmaf(dy, gz, dz * gy), v5);
+      if constexpr (kVirial || kAtomVirial) {{
+        const float w0 = -dx * gx;
+        const float w1 = -dy * gy;
+        const float w2 = -dz * gz;
+        const float w3 = -0.5f * fmaf(dx, gy, dy * gx);
+        const float w4 = -0.5f * fmaf(dx, gz, dz * gx);
+        const float w5 = -0.5f * fmaf(dy, gz, dz * gy);
+        v0 += w0; v1 += w1; v2 += w2;
+        v3 += w3; v4 += w4; v5 += w5;
+        if constexpr (kAtomVirial) {{
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 0ULL, 0.5 * static_cast<double>(w0));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 1ULL, 0.5 * static_cast<double>(w1));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 2ULL, 0.5 * static_cast<double>(w2));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 3ULL, 0.5 * static_cast<double>(w3));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 4ULL, 0.5 * static_cast<double>(w4));
+          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 5ULL, 0.5 * static_cast<double>(w5));
+        }}
       }}
     }}
     __syncwarp(sub_mask);
@@ -1797,7 +1827,7 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
     fy_i += __shfl_down_sync(sub_mask, fy_i, off, kSubW);
     fz_i += __shfl_down_sync(sub_mask, fz_i, off, kSubW);
   }}
-  if constexpr (kVirial) {{
+  if constexpr (kVirial || kAtomVirial) {{
     #pragma unroll
     for (int off = kSubW / 2; off >= 1; off >>= 1) {{
       v0 += __shfl_down_sync(sub_mask, v0, off, kSubW);
@@ -1819,6 +1849,14 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
       atomicAdd(d_virial6 + 3, static_cast<double>(v3));
       atomicAdd(d_virial6 + 4, static_cast<double>(v4));
       atomicAdd(d_virial6 + 5, static_cast<double>(v5));
+    }}
+    if constexpr (kAtomVirial) {{
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 1ULL, 0.5 * static_cast<double>(v1));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 2ULL, 0.5 * static_cast<double>(v2));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
+      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
     }}
   }}
 }}"""
@@ -1999,28 +2037,38 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_fwd_csr(
     }}
   }}"""
 
+    def _bss_bwd_dispatch(split_k: int) -> str:
+        args = "n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6"
+        return (
+            f"        if (cav) {{\n"
+            f"          if (cv) {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, true, true><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
+            f"          else {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, false, true><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
+            f"        }} else if (cv) {{\n"
+            f"          {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, true, false><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
+            f"        }} else {{\n"
+            f"          {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, false, false><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
+            f"        }}"
+        )
+
     bwd_launch = f"""  {{
     const int32_t n_nodes = ctx->csr.n_nodes;
     const float* in_dacc = reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{bwd_in_dyn_slot}]);
     if (n_nodes > 0 && ctx->csr.n_edges > 0) {{
       if (ctx->csr.d_x4 == nullptr || ctx->csr.d_row_ptr == nullptr || ctx->csr.d_f_f32 == nullptr) return -4;
       const bool cv = (ctx->csr.compute_virial != 0);
+      const bool cav = (ctx->csr.compute_atom_virial != 0);
       if (n_nodes <= 384) {{
         const int blocks = (n_nodes * 8 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-        if (cv) {prefix}bss_inline::{prefix}bss_inline_bwd_csr<8, true><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
-        else {prefix}bss_inline::{prefix}bss_inline_bwd_csr<8, false><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
+{_bss_bwd_dispatch(8)}
       }} else if (n_nodes <= 1024) {{
         const int blocks = (n_nodes * 4 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-        if (cv) {prefix}bss_inline::{prefix}bss_inline_bwd_csr<4, true><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
-        else {prefix}bss_inline::{prefix}bss_inline_bwd_csr<4, false><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
+{_bss_bwd_dispatch(4)}
       }} else if (n_nodes <= 4096) {{
         const int blocks = (n_nodes * 2 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-        if (cv) {prefix}bss_inline::{prefix}bss_inline_bwd_csr<2, true><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
-        else {prefix}bss_inline::{prefix}bss_inline_bwd_csr<2, false><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
+{_bss_bwd_dispatch(2)}
       }} else {{
         const int blocks = (n_nodes + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-        if (cv) {prefix}bss_inline::{prefix}bss_inline_bwd_csr<1, true><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
-        else {prefix}bss_inline::{prefix}bss_inline_bwd_csr<1, false><<<blocks, {bwd_block_threads}, 0, stream>>>(n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6);
+{_bss_bwd_dispatch(1)}
       }}
     }}
   }}"""

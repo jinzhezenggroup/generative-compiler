@@ -2703,7 +2703,7 @@ def can_emit_fused_fp16_mlp(
     H = match.hidden_width
     D_IN_PAD = ((match.d_in + 15) // 16) * 16
     L = len(match.layers)
-    if not (H % 64 == 0 and 64 <= H <= 256 and 2 <= L <= 4 and D_IN_PAD <= H):
+    if not (H % 64 == 0 and 64 <= H <= 256 and 2 <= L <= 6 and D_IN_PAD <= H):
         return False
     # BM=64, BK=32 needs (64*H + 2*32*H) * sizeof(__half) bytes.
     req_smem_64 = (64 * H + 2 * 32 * H) * 2

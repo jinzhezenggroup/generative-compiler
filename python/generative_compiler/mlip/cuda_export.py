@@ -197,7 +197,7 @@ def _build_mlip_cuda_bridge(
     caps = (
         "(GQC_MLIP_CUDA_CAP_DEVICE_EVAL | GQC_MLIP_CUDA_CAP_HOST_EVAL | "
         "GQC_MLIP_CUDA_CAP_VIRIAL | GQC_MLIP_CUDA_CAP_CUDA_GRAPH | "
-        "GQC_MLIP_CUDA_CAP_CELL_AUTO"
+        "GQC_MLIP_CUDA_CAP_CELL_AUTO | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL"
         + (" | GQC_MLIP_CUDA_CAP_ATOM_ENERGY" if atom_energy_slot >= 0 else "")
         + ")"
     )
@@ -1113,6 +1113,45 @@ __global__ void __launch_bounds__(256) finalize_forces_kernel(
   }}
 }}
 
+// Fold accumulated per-atom symmetric 6-component virials (+=) into double* d_atom_virial6 [nall, 6].
+__global__ void __launch_bounds__(256) finalize_atom_virial_kernel(
+    int32_t nlocal,
+    int32_t nall,
+    const double* __restrict__ d_av_buf,
+    const void* __restrict__ d_tag,
+    const int32_t* __restrict__ d_map_array,
+    int32_t tag_size,
+    int32_t map_tag_max,
+    double vir_scale,
+    double* __restrict__ d_av_out) {{
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= nall) return;
+  const size_t base = static_cast<size_t>(idx) * 6ULL;
+  double v[6];
+  bool nonzero = false;
+#pragma unroll
+  for (int c = 0; c < 6; ++c) {{
+    v[c] = d_av_buf[base + static_cast<size_t>(c)] * vir_scale;
+    if (v[c] != 0.0) nonzero = true;
+  }}
+  if (!nonzero) return;
+  if (idx < nlocal) {{
+#pragma unroll
+    for (int c = 0; c < 6; ++c) atomicAdd(d_av_out + base + static_cast<size_t>(c), v[c]);
+  }} else if (d_map_array && d_tag) {{
+    int64_t t = (tag_size == 8)
+                    ? reinterpret_cast<const int64_t*>(d_tag)[idx]
+                    : static_cast<int64_t>(reinterpret_cast<const int32_t*>(d_tag)[idx]);
+    int32_t owner = (t >= 0 && t <= map_tag_max) ? d_map_array[t] : -1;
+    const size_t dst_base = (owner >= 0 && owner < nlocal) ? (static_cast<size_t>(owner) * 6ULL) : base;
+#pragma unroll
+    for (int c = 0; c < 6; ++c) atomicAdd(d_av_out + dst_base + static_cast<size_t>(c), v[c]);
+  }} else {{
+#pragma unroll
+    for (int c = 0; c < 6; ++c) d_av_out[base + static_cast<size_t>(c)] += v[c];
+  }}
+}}
+
 // Generic non-CSR-fused edge input upload kernel: materializes (E, 3) edge_vec
 // (in full FP64 when TEdge=double), dst_idx, optional owner-mapped src_idx in [0, N),
 // dst_type_e, src_type_e, and edge_mask from the active r < rcut CSR topology.
@@ -1336,7 +1375,9 @@ __global__ void __launch_bounds__(256) scatter_coord_grad_kernel(
     const TGrad* __restrict__ d_coord_grad,
     TGrad* __restrict__ d_f_buf,
     double* __restrict__ d_virial6,
-    int32_t compute_virial) {{
+    int32_t compute_virial,
+    double* __restrict__ d_atom_virial6,
+    int32_t compute_atom_virial) {{
   const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0;
   if (k < nall) {{
@@ -1346,7 +1387,7 @@ __global__ void __launch_bounds__(256) scatter_coord_grad_kernel(
     d_f_buf[static_cast<size_t>(k) * 4ULL + 0ULL] = fx;
     d_f_buf[static_cast<size_t>(k) * 4ULL + 1ULL] = fy;
     d_f_buf[static_cast<size_t>(k) * 4ULL + 2ULL] = fz;
-    if (compute_virial) {{
+    if (compute_virial || compute_atom_virial) {{
       double xk, yk, zk;
       load_pos_angstrom(d_x, x_is_f32, k, coord_scale, xk, yk, zk);
       const double fxd = static_cast<double>(fx);
@@ -1358,6 +1399,15 @@ __global__ void __launch_bounds__(256) scatter_coord_grad_kernel(
       v3 = 0.5 * (xk * fyd + yk * fxd);
       v4 = 0.5 * (xk * fzd + zk * fxd);
       v5 = 0.5 * (yk * fzd + zk * fyd);
+      if (compute_atom_virial) {{
+        const size_t av_base = static_cast<size_t>(k) * 6ULL;
+        d_atom_virial6[av_base + 0ULL] = v0;
+        d_atom_virial6[av_base + 1ULL] = v1;
+        d_atom_virial6[av_base + 2ULL] = v2;
+        d_atom_virial6[av_base + 3ULL] = v3;
+        d_atom_virial6[av_base + 4ULL] = v4;
+        d_atom_virial6[av_base + 5ULL] = v5;
+      }}
     }}
   }}
   if (compute_virial) {{
@@ -1396,14 +1446,16 @@ __global__ void __launch_bounds__(256) scatter_edge_grad_kernel(
     const TGrad* __restrict__ d_edge_grad,
     TGrad* __restrict__ d_f_buf,
     double* __restrict__ d_virial6,
-    int32_t compute_virial) {{
+    int32_t compute_virial,
+    double* __restrict__ d_atom_virial6,
+    int32_t compute_atom_virial) {{
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal) return;
   const int32_t e_beg = d_row_ptr[i];
   const int32_t e_end = d_row_ptr[i + 1];
   const float4 xi4 = __ldg(d_x4 + i);
   double xi_d = 0.0, yi_d = 0.0, zi_d = 0.0;
-  if (compute_virial && kEdgeVecIsF64 != 0) {{
+  if ((compute_virial || compute_atom_virial) && kEdgeVecIsF64 != 0) {{
     load_pos_angstrom(d_x, x_is_f32, i, coord_scale, xi_d, yi_d, zi_d);
   }}
   TGrad fx_i = static_cast<TGrad>(0), fy_i = static_cast<TGrad>(0), fz_i = static_cast<TGrad>(0);
@@ -1422,7 +1474,7 @@ __global__ void __launch_bounds__(256) scatter_edge_grad_kernel(
     atomicAdd(d_f_buf + static_cast<size_t>(j) * 4ULL + 0ULL, -gx);
     atomicAdd(d_f_buf + static_cast<size_t>(j) * 4ULL + 1ULL, -gy);
     atomicAdd(d_f_buf + static_cast<size_t>(j) * 4ULL + 2ULL, -gz);
-    if (compute_virial) {{
+    if (compute_virial || compute_atom_virial) {{
       double dx, dy, dz;
       if constexpr (kEdgeVecIsF64 != 0) {{
         double xj_d, yj_d, zj_d;
@@ -1434,12 +1486,22 @@ __global__ void __launch_bounds__(256) scatter_edge_grad_kernel(
         dy = static_cast<double>(xj4.y - xi4.y);
         dz = static_cast<double>(xj4.z - xi4.z);
       }}
-      v0 -= dx * gxd;
-      v1 -= dy * gyd;
-      v2 -= dz * gzd;
-      v3 -= 0.5 * (dx * gyd + dy * gxd);
-      v4 -= 0.5 * (dx * gzd + dz * gxd);
-      v5 -= 0.5 * (dy * gzd + dz * gyd);
+      const double w0 = -dx * gxd;
+      const double w1 = -dy * gyd;
+      const double w2 = -dz * gzd;
+      const double w3 = -0.5 * (dx * gyd + dy * gxd);
+      const double w4 = -0.5 * (dx * gzd + dz * gxd);
+      const double w5 = -0.5 * (dy * gzd + dz * gyd);
+      v0 += w0; v1 += w1; v2 += w2; v3 += w3; v4 += w4; v5 += w5;
+      if (compute_atom_virial) {{
+        const size_t jb = static_cast<size_t>(j) * 6ULL;
+        atomicAdd(d_atom_virial6 + jb + 0ULL, 0.5 * w0);
+        atomicAdd(d_atom_virial6 + jb + 1ULL, 0.5 * w1);
+        atomicAdd(d_atom_virial6 + jb + 2ULL, 0.5 * w2);
+        atomicAdd(d_atom_virial6 + jb + 3ULL, 0.5 * w3);
+        atomicAdd(d_atom_virial6 + jb + 4ULL, 0.5 * w4);
+        atomicAdd(d_atom_virial6 + jb + 5ULL, 0.5 * w5);
+      }}
     }}
   }}
   if (e_end > e_beg) {{
@@ -1453,6 +1515,15 @@ __global__ void __launch_bounds__(256) scatter_edge_grad_kernel(
       atomicAdd(d_virial6 + 3, v3);
       atomicAdd(d_virial6 + 4, v4);
       atomicAdd(d_virial6 + 5, v5);
+    }}
+    if (compute_atom_virial) {{
+      const size_t ib = static_cast<size_t>(i) * 6ULL;
+      atomicAdd(d_atom_virial6 + ib + 0ULL, 0.5 * v0);
+      atomicAdd(d_atom_virial6 + ib + 1ULL, 0.5 * v1);
+      atomicAdd(d_atom_virial6 + ib + 2ULL, 0.5 * v2);
+      atomicAdd(d_atom_virial6 + ib + 3ULL, 0.5 * v3);
+      atomicAdd(d_atom_virial6 + ib + 4ULL, 0.5 * v4);
+      atomicAdd(d_atom_virial6 + ib + 5ULL, 0.5 * v5);
     }}
   }}
 }}
@@ -1595,6 +1666,8 @@ struct gqc_mlip_cuda_context_t {{
   int32_t cached_act_p = 0;
   int32_t cached_act_types[4] = {{0, 0, 0, 0}};
   double* d_virial6 = nullptr;
+  double* d_atom_virial6 = nullptr;
+  int32_t cap_atom_virial_nall = 0;
   double* d_ev7 = nullptr;
   double* h_ev7_pinned = nullptr;
   void* d_cub_tmp = nullptr;
@@ -1618,6 +1691,7 @@ struct gqc_mlip_cuda_context_t {{
   int32_t* d_host_map = nullptr;
   double* d_host_f = nullptr;
   double* d_host_eatom = nullptr;
+  double* d_host_avirial = nullptr;
   int32_t* d_host_row_ptr = nullptr;
   int32_t* d_host_col_idx = nullptr;
   int32_t cap_host_nall = 0;
@@ -1640,6 +1714,7 @@ struct gqc_mlip_cuda_context_t {{
     const int32_t* dremap = nullptr;
     double* df = nullptr;
     double* deatom = nullptr;
+    double* davirial = nullptr;
     const void* dtag = nullptr;
     const int32_t* dmap = nullptr;
     const void* dyn_arena = nullptr;
@@ -1775,6 +1850,20 @@ struct gqc_mlip_cuda_context_t {{
       d_f_f64 = new_f64;
       cap_nall = cap;
     }}
+    return true;
+  }}
+
+  bool ensure_atom_virial_cap(int32_t nall) {{
+    if (nall <= cap_atom_virial_nall && d_atom_virial6 != nullptr) return true;
+    const int32_t cap = nall + (nall >> 3) + 64;
+    double* new_av = nullptr;
+    if (cudaMalloc(&new_av, static_cast<size_t>(cap) * 6ULL * sizeof(double)) != cudaSuccess) {{
+      return false;
+    }}
+    invalidate_graph();
+    if (d_atom_virial6) cudaFree(d_atom_virial6);
+    d_atom_virial6 = new_av;
+    cap_atom_virial_nall = cap;
     return true;
   }}
 
@@ -1944,6 +2033,7 @@ void gqc_mlip_cuda_destroy(gqc_mlip_cuda_handle_t h) {{
   if (h->d_species_mask) cudaFree(h->d_species_mask);
   if (h->d_bad_ghost) cudaFree(h->d_bad_ghost);
   if (h->d_virial6) cudaFree(h->d_virial6);
+  if (h->d_atom_virial6) cudaFree(h->d_atom_virial6);
   if (h->d_ev7) cudaFree(h->d_ev7);
   if (h->h_ev7_pinned) cudaFreeHost(h->h_ev7_pinned);
   if (h->d_cub_tmp) cudaFree(h->d_cub_tmp);
@@ -1960,6 +2050,7 @@ void gqc_mlip_cuda_destroy(gqc_mlip_cuda_handle_t h) {{
   if (h->d_host_map) cudaFree(h->d_host_map);
   if (h->d_host_f) cudaFree(h->d_host_f);
   if (h->d_host_eatom) cudaFree(h->d_host_eatom);
+  if (h->d_host_avirial) cudaFree(h->d_host_avirial);
   if (h->d_host_row_ptr) cudaFree(h->d_host_row_ptr);
   if (h->d_host_col_idx) cudaFree(h->d_host_col_idx);
   if (h->core) {prefix}cuda_destroy(h->core);
@@ -1971,6 +2062,7 @@ static void {prefix}run_core_pipeline(
     const gqc_mlip_cuda_nlist_view_t* view,
     double* d_f,
     double* d_e_atom,
+    double* d_atom_virial6_out,
     double coord_scale,
     double ener_scale,
     double force_scale,
@@ -1979,6 +2071,7 @@ static void {prefix}run_core_pipeline(
     cudaStream_t stream) {{
   const int32_t nlocal = view->nlocal;
   const int32_t nall = view->nall;
+  const int32_t compute_av = (d_atom_virial6_out != nullptr) ? 1 : 0;
   if (pack_x4_now && nall > 0) {{
     const int blk_all = (nall + 255) / 256;
     {prefix}bridge::pack_x4_kernel<<<blk_all, 256, 0, stream>>>(
@@ -1998,6 +2091,9 @@ static void {prefix}run_core_pipeline(
   if (view->compute_virial) {{
     cudaMemsetAsync(h->d_virial6, 0, 6 * sizeof(double), stream);
   }}
+  if (compute_av && nall > 0) {{
+    cudaMemsetAsync(h->d_atom_virial6, 0, static_cast<size_t>(nall) * 6ULL * sizeof(double), stream);
+  }}
   if constexpr ({prefix}bridge::kCsrFused) {{
     {prefix}CsrBinding bind;
     bind.d_row_ptr = h->d_row_ptr;
@@ -2011,6 +2107,8 @@ static void {prefix}run_core_pipeline(
     bind.d_f_f32 = h->d_f_f32;
     bind.d_virial6 = h->d_virial6;
     bind.compute_virial = view->compute_virial;
+    bind.d_atom_virial6 = compute_av ? h->d_atom_virial6 : nullptr;
+    bind.compute_atom_virial = compute_av;
     bind.act_p = h->cached_act_p;
     for (int _k = 0; _k < 4; ++_k) bind.act_types[_k] = h->cached_act_types[_k];
     {prefix}cuda_set_csr_binding(h->core, bind);
@@ -2058,11 +2156,13 @@ static void {prefix}run_core_pipeline(
       if constexpr (kUseF64Force) {{
         {prefix}bridge::scatter_coord_grad_kernel<double><<<blk_all, 256, 0, stream>>>(
             nall, view->d_x, view->x_is_f32, coord_scale,
-            reinterpret_cast<const double*>(p_cgrad), h->d_f_f64, h->d_virial6, view->compute_virial);
+            reinterpret_cast<const double*>(p_cgrad), h->d_f_f64, h->d_virial6, view->compute_virial,
+            h->d_atom_virial6, compute_av);
       }} else {{
         {prefix}bridge::scatter_coord_grad_kernel<float><<<blk_all, 256, 0, stream>>>(
             nall, view->d_x, view->x_is_f32, coord_scale,
-            reinterpret_cast<const float*>(p_cgrad), h->d_f_f32, h->d_virial6, view->compute_virial);
+            reinterpret_cast<const float*>(p_cgrad), h->d_f_f32, h->d_virial6, view->compute_virial,
+            h->d_atom_virial6, compute_av);
       }}
     }}
   }} else {{
@@ -2109,12 +2209,14 @@ static void {prefix}run_core_pipeline(
         {prefix}bridge::scatter_edge_grad_kernel<double><<<blk_n, 256, 0, stream>>>(
             nlocal, h->d_row_ptr, h->d_col_idx,
             view->d_x, view->x_is_f32, coord_scale, h->d_x4,
-            reinterpret_cast<const double*>(p_egrad), h->d_f_f64, h->d_virial6, view->compute_virial);
+            reinterpret_cast<const double*>(p_egrad), h->d_f_f64, h->d_virial6, view->compute_virial,
+            h->d_atom_virial6, compute_av);
       }} else {{
         {prefix}bridge::scatter_edge_grad_kernel<float><<<blk_n, 256, 0, stream>>>(
             nlocal, h->d_row_ptr, h->d_col_idx,
             view->d_x, view->x_is_f32, coord_scale, h->d_x4,
-            reinterpret_cast<const float*>(p_egrad), h->d_f_f32, h->d_virial6, view->compute_virial);
+            reinterpret_cast<const float*>(p_egrad), h->d_f_f32, h->d_virial6, view->compute_virial,
+            h->d_atom_virial6, compute_av);
       }}
     }}
   }}
@@ -2131,6 +2233,12 @@ static void {prefix}run_core_pipeline(
           view->tag_size, view->map_tag_max, force_scale, d_f);
     }}
   }}
+  if (compute_av && nall > 0) {{
+    const int blk = (nall + 255) / 256;
+    {prefix}bridge::finalize_atom_virial_kernel<<<blk, 256, 0, stream>>>(
+        nlocal, nall, h->d_atom_virial6, view->d_tag, view->d_map_array,
+        view->tag_size, view->map_tag_max, vir_scale, d_atom_virial6_out);
+  }}
   if (d_e_atom && {prefix}bridge::kAtomEnergySlot >= 0 && nlocal > 0) {{
     const {atom_energy_ctype}* src_ea = reinterpret_cast<const {atom_energy_ctype}*>(
         {prefix}cuda_slot_ptr(h->core, {prefix}bridge::kAtomEnergySlot));
@@ -2146,13 +2254,14 @@ static void {prefix}run_core_pipeline(
   }}
 }}
 
-int32_t gqc_mlip_cuda_eval_device(
+int32_t gqc_mlip_cuda_eval_device_ex(
     gqc_mlip_cuda_handle_t h,
     const gqc_mlip_cuda_nlist_view_t* view,
     double* d_f,
     double* d_e_atom,
     double* h_etotal,
     double* h_virial6,
+    double* d_atom_virial6,
     void* cuda_stream) {{
   if (!h || !view) return -1;
   const int32_t nlocal = view->nlocal;
@@ -2178,6 +2287,10 @@ int32_t gqc_mlip_cuda_eval_device(
 
   if (!h->ensure_node_caps(nlocal, nall)) {{
     h->last_error = "failed to allocate GPU node buffers";
+    return -2;
+  }}
+  if (d_atom_virial6 != nullptr && !h->ensure_atom_virial_cap(nall)) {{
+    h->last_error = "failed to allocate GPU per-atom virial buffer";
     return -2;
   }}
 
@@ -2560,6 +2673,7 @@ int32_t gqc_mlip_cuda_eval_device(
         ge.pack_x4_now == pack_x4_flag &&
         ge.dx == view->d_x && ge.dtype == view->d_type && ge.dremap == view->d_type_remap &&
         ge.df == d_f && ge.deatom == d_e_atom &&
+        ge.davirial == d_atom_virial6 &&
         ge.dtag == view->d_tag && ge.dmap == view->d_map_array &&
         ge.dyn_arena == h->core->dynamic_arena &&
         ({prefix}bridge::kCsrFused == 0 || ge.dyn_ver == h->core->dyn_offsets_ver) &&
@@ -2610,7 +2724,7 @@ int32_t gqc_mlip_cuda_eval_device(
     cudaGraph_t graph = nullptr;
     if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {{
       {prefix}run_core_pipeline(
-          h, view, d_f, d_e_atom, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
+          h, view, d_f, d_e_atom, d_atom_virial6, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
       if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {{
         if (cudaGraphInstantiate(&h->graph_cache[slot].exec, graph, nullptr, nullptr, 0) == cudaSuccess) {{
           auto& ge = h->graph_cache[slot];
@@ -2625,6 +2739,7 @@ int32_t gqc_mlip_cuda_eval_device(
           ge.dremap = view->d_type_remap;
           ge.df = d_f;
           ge.deatom = d_e_atom;
+          ge.davirial = d_atom_virial6;
           ge.dtag = view->d_tag;
           ge.dmap = view->d_map_array;
           ge.dyn_arena = h->core->dynamic_arena;
@@ -2644,20 +2759,20 @@ int32_t gqc_mlip_cuda_eval_device(
           exec_err = cudaGraphLaunch(ge.exec, stream);
         }} else {{
           {prefix}run_core_pipeline(
-              h, view, d_f, d_e_atom, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
+              h, view, d_f, d_e_atom, d_atom_virial6, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
         }}
         cudaGraphDestroy(graph);
       }} else {{
         {prefix}run_core_pipeline(
-            h, view, d_f, d_e_atom, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
+            h, view, d_f, d_e_atom, d_atom_virial6, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
       }}
     }} else {{
       {prefix}run_core_pipeline(
-          h, view, d_f, d_e_atom, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
+          h, view, d_f, d_e_atom, d_atom_virial6, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
     }}
   }} else {{
     {prefix}run_core_pipeline(
-        h, view, d_f, d_e_atom, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
+        h, view, d_f, d_e_atom, d_atom_virial6, coord_scale, ener_scale, force_scale, vir_scale, pack_x4_flag, stream);
   }}
   if (exec_err != cudaSuccess) {{
     h->invalidate_graph();
@@ -2690,13 +2805,26 @@ int32_t gqc_mlip_cuda_eval_device(
   return 0;
 }}
 
-int32_t gqc_mlip_cuda_eval_host(
+int32_t gqc_mlip_cuda_eval_device(
+    gqc_mlip_cuda_handle_t h,
+    const gqc_mlip_cuda_nlist_view_t* view,
+    double* d_f,
+    double* d_e_atom,
+    double* h_etotal,
+    double* h_virial6,
+    void* cuda_stream) {{
+  return gqc_mlip_cuda_eval_device_ex(
+      h, view, d_f, d_e_atom, h_etotal, h_virial6, nullptr, cuda_stream);
+}}
+
+int32_t gqc_mlip_cuda_eval_host_ex(
     gqc_mlip_cuda_handle_t h,
     const gqc_mlip_cuda_host_view_t* view,
     double* h_f,
     double* h_e_atom,
     double* h_etotal,
-    double* h_virial6) {{
+    double* h_virial6,
+    double* h_atom_virial6) {{
   if (!h || !view) return -1;
   const int32_t nlocal = view->nlocal;
   const int32_t nall = view->nall;
@@ -2738,6 +2866,7 @@ int32_t gqc_mlip_cuda_eval_host(
     int32_t* new_hmap = nullptr;
     double* new_hf = nullptr;
     double* new_hea = nullptr;
+    double* new_hav = nullptr;
     int32_t* new_hrow = nullptr;
     if (cudaMalloc(&new_hx, static_cast<size_t>(cap) * 3 * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&new_htype, static_cast<size_t>(cap) * sizeof(int32_t)) != cudaSuccess ||
@@ -2745,8 +2874,10 @@ int32_t gqc_mlip_cuda_eval_host(
         cudaMalloc(&new_hmap, static_cast<size_t>(cap) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&new_hf, static_cast<size_t>(cap) * 3 * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&new_hea, static_cast<size_t>(cap) * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&new_hav, static_cast<size_t>(cap) * 6 * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&new_hrow, static_cast<size_t>(cap + 1) * sizeof(int32_t)) != cudaSuccess) {{
       if (new_hrow) cudaFree(new_hrow);
+      if (new_hav) cudaFree(new_hav);
       if (new_hea) cudaFree(new_hea);
       if (new_hf) cudaFree(new_hf);
       if (new_hmap) cudaFree(new_hmap);
@@ -2762,6 +2893,7 @@ int32_t gqc_mlip_cuda_eval_host(
     if (h->d_host_map) cudaFree(h->d_host_map);
     if (h->d_host_f) cudaFree(h->d_host_f);
     if (h->d_host_eatom) cudaFree(h->d_host_eatom);
+    if (h->d_host_avirial) cudaFree(h->d_host_avirial);
     if (h->d_host_row_ptr) cudaFree(h->d_host_row_ptr);
     h->d_host_x = new_hx;
     h->d_host_type = new_htype;
@@ -2769,6 +2901,7 @@ int32_t gqc_mlip_cuda_eval_host(
     h->d_host_map = new_hmap;
     h->d_host_f = new_hf;
     h->d_host_eatom = new_hea;
+    h->d_host_avirial = new_hav;
     h->d_host_row_ptr = new_hrow;
     h->cap_host_nall = cap;
   }}
@@ -2795,7 +2928,8 @@ int32_t gqc_mlip_cuda_eval_host(
       !check_host_cuda(cudaMemcpy(h->d_host_type, view->type, static_cast<size_t>(nall) * sizeof(int32_t), cudaMemcpyHostToDevice), "copy type") ||
       !check_host_cuda(cudaMemcpy(h->d_host_row_ptr, row_ptr.data(), static_cast<size_t>(nlocal + 1) * sizeof(int32_t), cudaMemcpyHostToDevice), "copy row_ptr") ||
       (raw_edges > 0 && !check_host_cuda(cudaMemcpy(h->d_host_col_idx, col_idx.data(), static_cast<size_t>(raw_edges) * sizeof(int32_t), cudaMemcpyHostToDevice), "copy col_idx")) ||
-      !check_host_cuda(cudaMemset(h->d_host_f, 0, static_cast<size_t>(nall) * 3 * sizeof(double)), "zero f")) {{
+      !check_host_cuda(cudaMemset(h->d_host_f, 0, static_cast<size_t>(nall) * 3 * sizeof(double)), "zero f") ||
+      (h_atom_virial6 && !check_host_cuda(cudaMemset(h->d_host_avirial, 0, static_cast<size_t>(nall) * 6 * sizeof(double)), "zero avirial"))) {{
     return -10;
   }}
 
@@ -2844,8 +2978,9 @@ int32_t gqc_mlip_cuda_eval_host(
   dview.total_charge = view->total_charge;
   dview.spin_multiplicity = view->spin_multiplicity;
 
-  const int32_t rc = gqc_mlip_cuda_eval_device(
-      h, &dview, h->d_host_f, h_e_atom ? h->d_host_eatom : nullptr, h_etotal, h_virial6, nullptr);
+  const int32_t rc = gqc_mlip_cuda_eval_device_ex(
+      h, &dview, h->d_host_f, h_e_atom ? h->d_host_eatom : nullptr, h_etotal, h_virial6,
+      h_atom_virial6 ? h->d_host_avirial : nullptr, nullptr);
   if (rc != 0) return rc;
   if (!check_host_cuda(cudaDeviceSynchronize(), "sync")) return -10;
 
@@ -2865,7 +3000,26 @@ int32_t gqc_mlip_cuda_eval_host(
       return -10;
     }}
   }}
+  if (h_atom_virial6) {{
+    std::vector<double> av_tmp(static_cast<size_t>(nall) * 6);
+    if (!check_host_cuda(cudaMemcpy(av_tmp.data(), h->d_host_avirial, av_tmp.size() * sizeof(double), cudaMemcpyDeviceToHost), "copy avirial")) {{
+      return -10;
+    }}
+    for (size_t idx = 0; idx < av_tmp.size(); ++idx) {{
+      h_atom_virial6[idx] += av_tmp[idx];
+    }}
+  }}
   return 0;
+}}
+
+int32_t gqc_mlip_cuda_eval_host(
+    gqc_mlip_cuda_handle_t h,
+    const gqc_mlip_cuda_host_view_t* view,
+    double* h_f,
+    double* h_e_atom,
+    double* h_etotal,
+    double* h_virial6) {{
+  return gqc_mlip_cuda_eval_host_ex(h, view, h_f, h_e_atom, h_etotal, h_virial6, nullptr);
 }}
 
 const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t h) {{
@@ -3026,7 +3180,10 @@ def compile_mlip_cuda_bundle(
 
     extra_opts: list[str] = ["-diag-suppress", "177", "-Xcompiler", "-O3"]
     if compress_fatbin:
-        extra_opts.append("--compress-mode=size")
+        from ..tensor.native_jit import _probe_nvcc_version
+
+        if _probe_nvcc_version(str(nvcc_path)) >= (12, 8):
+            extra_opts.append("--compress-mode=size")
     if cuda_lib64.is_dir():
         extra_opts.extend(["-L", str(cuda_lib64), "-Xlinker", f"-rpath,{cuda_lib64}"])
 

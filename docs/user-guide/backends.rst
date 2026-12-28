@@ -67,16 +67,25 @@ Target-Specific Highlights
    * - Backend
      - Key Lowering & Optimization Capabilities
    * - ``cuda``
-     - Zero-LibTorch standalone CUDA C++, CUDA Graph capture, multi-stream DAG
-       lane scheduling (:ref:`LOW003 <rule-LOW003>`), NodeLocal ``float4`` /
-       warp-SMEM fusion (:ref:`FUS004 <rule-FUS004>`), CSR / BSS / inline-edge
-       fusion (:ref:`FUS005 <rule-FUS005>`--:ref:`FUS007 <rule-FUS007>`), fused
+     - Zero-LibTorch standalone CUDA C++, CUDA Graph body capture & CUDA 12.4
+       device-side conditional ``WHILE`` graphs
+       (:func:`~generative_compiler.tensor.compile_resident_scan`,
+       :func:`~generative_compiler.tensor.compile_resident_while`), tiered
+       inline + ``cuSOLVER`` / ``cuBLAS`` dense linear algebra, native
+       ``cuFFT`` N-D FFT (:func:`~generative_compiler.tensor.compile_native_fft`),
+       Im2Col + ``cublasGemmEx`` convolutions, multi-stream DAG lane scheduling
+       (:ref:`LOW003 <rule-LOW003>`), NodeLocal ``float4`` / warp-SMEM fusion
+       (:ref:`FUS004 <rule-FUS004>`), CSR / BSS / inline-edge fusion
+       (:ref:`FUS005 <rule-FUS005>`--:ref:`FUS007 <rule-FUS007>`), fused
        residual MLP chains (:ref:`FUS008 <rule-FUS008>`), and direct
        ``cublasGemmEx`` / ``cublasGemmStridedBatchedEx`` (:ref:`LOW001 <rule-LOW001>`).
    * - ``cpu``
      - Portable C++17 / WASM-SIMD resident dynamic bundle with BLAS GEMM
-       lowering, symbolic arena coloring (:ref:`MEM002 <rule-MEM002>`), and
-       elementwise DAG fusion (:ref:`FUS001 <rule-FUS001>`).
+       lowering, OpenMP parallelism & runtime LAPACK dispatch for large dense
+       linear algebra, Cooley-Tukey / Bluestein :math:`O(N\log N)` native FFT,
+       native C++ resident ``scan``/``while`` loops, symbolic arena coloring
+       (:ref:`MEM002 <rule-MEM002>`), and elementwise DAG fusion
+       (:ref:`FUS001 <rule-FUS001>`).
    * - ``webgpu``
      - Portable WebGPU 1.0 WGSL compute shaders (``<= 3`` storage buffers per
        stage, 32x32x16 tiled ``f32`` GEMM, single ``queue.submit()`` dispatch)
