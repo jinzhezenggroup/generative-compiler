@@ -173,6 +173,12 @@ from .scf import (
     hf_force_program,
     weighted_density_program,
 )
+from .separable_contraction import (
+    build_separable_hankel_contraction_program,
+    naive_hankel_flops,
+    separable_hankel_contraction_node,
+    separable_hankel_flops,
+)
 from .special_ad import (
     SpecialDerivativeMatch,
     StationarityReport,
@@ -329,6 +335,7 @@ __all__ = [
     "broadcast",
     "build_pack_symmetric_program",
     "build_packed_symmetric_contraction_program",
+    "build_separable_hankel_contraction_program",
     "build_unpack_symmetric_program",
     "capabilities",
     "cast",
@@ -388,6 +395,7 @@ __all__ = [
     "lower_triangle_pair_index",
     "materialization_footprint",
     "multiply",
+    "naive_hankel_flops",
     "node_complexity",
     "optimize",
     "pack_symmetric_node",
@@ -417,6 +425,8 @@ __all__ = [
     "scaled_bilinear",
     "scatter_add",
     "segment_sum",
+    "separable_hankel_contraction_node",
+    "separable_hankel_flops",
     "sin",
     "slice_tensor",
     "solve",

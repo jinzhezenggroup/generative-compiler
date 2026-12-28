@@ -246,3 +246,178 @@ def static_cuda_cost(
         limiting_resources=limiting,
         diagnostics=tuple(diagnostics),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class InlineBoundaryDecision:
+    """Deterministic register-spill-aware inline vs ``__noinline__`` recommendation.
+
+    Captures the empirically verified CUDA/PTXAS tradeoff: inlining a helper
+    with dynamically indexed local arrays or a large register frame into a
+    high-register hot kernel forces ``nvcc`` to spill the caller's live working
+    set into local memory, whereas keeping the helper ``__noinline__`` isolates
+    its register frame.
+    """
+
+    should_inline: bool
+    recommended_qualifier: str
+    estimated_combined_registers: int
+    register_budget: int
+    reason: str
+
+
+def advise_cuda_inline_boundary(
+    target: CudaTargetInfo,
+    block_threads: int,
+    *,
+    caller_registers: int,
+    callee_local_array_bytes: int = 0,
+    callee_scalar_registers: int = 0,
+    dynamic_local_indexing: bool = False,
+    target_resident_blocks: int = 2,
+) -> InlineBoundaryDecision:
+    """Advise whether a CUDA helper should be forced inline or ``__noinline__``.
+
+    Uses target register-file limits without probing a GPU. Dynamically indexed
+    local arrays cannot be promoted to registers by PTXAS and trigger local
+    memory frame traffic; large static local arrays that push combined register
+    pressure over the per-thread budget similarly trigger caller spills.
+    """
+    if not isinstance(target, CudaTargetInfo):
+        raise TypeError("advise_cuda_inline_boundary requires CudaTargetInfo")
+    if (
+        type(block_threads) is not int
+        or not 0 < block_threads <= target.maximum_threads_per_block
+    ):
+        raise ValueError("block_threads must fit the CUDA target")
+    for name, val in (
+        ("caller_registers", caller_registers),
+        ("callee_local_array_bytes", callee_local_array_bytes),
+        ("callee_scalar_registers", callee_scalar_registers),
+    ):
+        if type(val) is not int or val < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
+    if type(target_resident_blocks) is not int or target_resident_blocks <= 0:
+        raise ValueError("target_resident_blocks must be a positive integer")
+
+    max_regs_for_occupancy = target.registers_per_sm // (
+        block_threads * target_resident_blocks
+    )
+    budget = min(target.maximum_registers_per_thread, max_regs_for_occupancy)
+    array_regs = (callee_local_array_bytes + 3) // 4
+    combined = caller_registers + callee_scalar_registers + array_regs
+
+    if dynamic_local_indexing and callee_local_array_bytes > 0:
+        return InlineBoundaryDecision(
+            should_inline=False,
+            recommended_qualifier="__device__ __noinline__",
+            estimated_combined_registers=combined,
+            register_budget=budget,
+            reason=(
+                "dynamically indexed local array prevents register promotion "
+                "and risks spilling caller working set into local memory"
+            ),
+        )
+    if combined > budget:
+        return InlineBoundaryDecision(
+            should_inline=False,
+            recommended_qualifier="__device__ __noinline__",
+            estimated_combined_registers=combined,
+            register_budget=budget,
+            reason=(
+                f"combined register estimate ({combined}) exceeds per-thread "
+                f"budget ({budget}) for {target_resident_blocks} resident blocks/SM"
+            ),
+        )
+    return InlineBoundaryDecision(
+        should_inline=True,
+        recommended_qualifier="__device__ __forceinline__",
+        estimated_combined_registers=combined,
+        register_budget=budget,
+        reason="combined register footprint fits target occupancy budget without spill risk",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class GridExpansionDecision:
+    """Recommendation for expanding an under-saturated 1D batch grid into 2D."""
+
+    expand_2d: bool
+    grid_x: int
+    grid_y: int
+    inner_tile: int
+    saturation_before: float
+    saturation_after: float
+
+
+def advise_cuda_2d_grid_expansion(
+    target: CudaTargetInfo,
+    block_threads: int,
+    *,
+    batch_count: int,
+    inner_work_items: int,
+    sm_count: int | None = None,
+    registers_per_thread: int | None = None,
+    min_inner_tile: int = 1,
+) -> GridExpansionDecision:
+    """Advise 2D ``(batch, inner_tile)`` grid expansion when a 1D grid under-saturates SMs.
+
+    For low-batch kernels whose inner loop over independent components/channels
+    is serial, splitting the inner dimension across ``gridDim.y`` raises device
+    wave saturation without increasing per-thread register pressure.
+    """
+    if not isinstance(target, CudaTargetInfo):
+        raise TypeError("advise_cuda_2d_grid_expansion requires CudaTargetInfo")
+    if (
+        type(block_threads) is not int
+        or not 0 < block_threads <= target.maximum_threads_per_block
+    ):
+        raise ValueError("block_threads must fit the CUDA target")
+    for name, val in (
+        ("batch_count", batch_count),
+        ("inner_work_items", inner_work_items),
+        ("min_inner_tile", min_inner_tile),
+    ):
+        if type(val) is not int or val <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    eff_sm = target.sm_count if sm_count is None else sm_count
+    if eff_sm is None or type(eff_sm) is not int or eff_sm <= 0:
+        raise ValueError("positive sm_count is required on target or argument")
+
+    resident = min(
+        target.maximum_blocks_per_sm,
+        target.maximum_threads_per_sm // block_threads,
+    )
+    if registers_per_thread is not None and registers_per_thread > 0:
+        resident = min(
+            resident,
+            target.registers_per_sm // (registers_per_thread * block_threads),
+        )
+    resident = max(1, resident)
+    one_wave = resident * eff_sm
+    sat_before = min(1.0, batch_count / one_wave)
+
+    max_y_tiles = inner_work_items // min_inner_tile
+    if batch_count >= one_wave or max_y_tiles < 2:
+        return GridExpansionDecision(
+            expand_2d=False,
+            grid_x=batch_count,
+            grid_y=1,
+            inner_tile=inner_work_items,
+            saturation_before=sat_before,
+            saturation_after=sat_before,
+        )
+
+    needed_y = math.ceil(one_wave / batch_count)
+    grid_y = min(max_y_tiles, needed_y)
+    inner_tile = math.ceil(inner_work_items / grid_y)
+    grid_y = math.ceil(inner_work_items / inner_tile)
+    sat_after = min(1.0, (batch_count * grid_y) / one_wave)
+    return GridExpansionDecision(
+        expand_2d=grid_y > 1,
+        grid_x=batch_count,
+        grid_y=grid_y,
+        inner_tile=inner_tile,
+        saturation_before=sat_before,
+        saturation_after=sat_after,
+    )
