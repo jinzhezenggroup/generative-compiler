@@ -188,13 +188,6 @@ from .special_ad import (
     recognize_special_derivatives,
 )
 from .types import Index, IndexSpace, Symmetry, TensorSpec
-from .woodbury import (
-    WoodburyProjectedSolver,
-    build_woodbury_apply_program,
-    build_woodbury_factor_program,
-    build_woodbury_solve_program,
-    factor_woodbury_operator,
-)
 
 if TYPE_CHECKING:
     from .autodiff import (
@@ -211,6 +204,13 @@ if TYPE_CHECKING:
     )
     from .interpreter import Execution, execute
     from .packing import PackedLayout
+    from .woodbury import (
+        WoodburyProjectedSolver,
+        build_woodbury_apply_program,
+        build_woodbury_factor_program,
+        build_woodbury_solve_program,
+        factor_woodbury_operator,
+    )
 
 
 # Keep compiler/codegen-only imports dependency-light.  NumPy-backed reference
@@ -273,6 +273,11 @@ _LAZY_EXPORTS = {
     "gershgorin_initial_sp2_guess": ("qc_optimizations", "gershgorin_initial_sp2_guess"),
     "screen_schwarz_shell_pairs": ("qc_optimizations", "screen_schwarz_shell_pairs"),
     "solve_implicit_scf_response": ("qc_optimizations", "solve_implicit_scf_response"),
+    "WoodburyProjectedSolver": ("woodbury", "WoodburyProjectedSolver"),
+    "build_woodbury_apply_program": ("woodbury", "build_woodbury_apply_program"),
+    "build_woodbury_factor_program": ("woodbury", "build_woodbury_factor_program"),
+    "build_woodbury_solve_program": ("woodbury", "build_woodbury_solve_program"),
+    "factor_woodbury_operator": ("woodbury", "factor_woodbury_operator"),
 }
 
 

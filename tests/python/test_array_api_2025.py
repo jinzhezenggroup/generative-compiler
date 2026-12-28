@@ -247,3 +247,15 @@ def test_ad_through_new_array_api_2025_12_ops() -> None:
 
     dloss = execute(jvp_prog, {"x": xv, "d_x": dx}).outputs["d_loss"]
     assert float(dloss) == pytest.approx(float(np.dot(expected_grad, dx)), rel=1e-12)
+
+
+def test_capabilities_operation_matrix_matches_supported_functions() -> None:
+    """Keep static SUPPORTED_FUNCTIONS in sync with _OPERATION_GROUPS."""
+    from generative_compiler.array_api.capabilities import (
+        SUPPORTED_FUNCTIONS,
+        capabilities,
+    )
+
+    report = capabilities()
+    matrix = report["operation_matrix"]
+    assert set(matrix) == SUPPORTED_FUNCTIONS == set(report["functions"])
