@@ -117,25 +117,85 @@ def _unwrap_static_1d(
     return None
 
 
+def _get_uniform_float(
+    plan: typing.Any,
+    uniform_constants: dict[int, typing.Any],
+    idx: int,
+) -> float | None:
+    """Return the scalar float value of a uniform constant (through reshape/broadcast), or None."""
+    cur = idx
+    for _ in range(6):
+        if cur in uniform_constants:
+            v = uniform_constants[cur]
+            if isinstance(v, tuple) and len(v) == 2:
+                return float(Fraction(v[0], v[1]))
+            return float(v)
+        st = plan.steps[cur]
+        if st.node.op in ("broadcast", "reshape") and len(st.inputs) == 1:
+            cur = st.inputs[0]
+            continue
+        break
+    return None
+
+
 def _is_uniform_value(
     plan: typing.Any,
     uniform_constants: dict[int, typing.Any],
     idx: int,
     target: float,
 ) -> bool:
-    cur = idx
-    for _ in range(6):
-        if cur in uniform_constants:
-            v = uniform_constants[cur]
-            if isinstance(v, tuple) and len(v) == 2:
-                return float(Fraction(v[0], v[1])) == target
-            return float(v) == target
-        st = plan.steps[cur]
-        if st.node.op in ("broadcast", "reshape") and len(st.inputs) == 1:
-            cur = st.inputs[0]
-            continue
-        break
-    return False
+    val = _get_uniform_float(plan, uniform_constants, idx)
+    return val is not None and val == target
+
+
+def _find_clip_candidates(
+    plan: typing.Any,
+    uniform_constants: dict[int, typing.Any],
+    z_step: int,
+    consumers_all: dict[int, set[int]],
+) -> list[tuple[int, set[int]]]:
+    """Return ``(z_eff, clip_steps)`` pairs for unclipped ``z`` and large-bound ``clip(z, lo, hi)``.
+
+    Matches overflow-guard clamps emitted by ``_stable_tracer_sigmoid`` (e.g. ``[-80, 80]``),
+    where ``lo <= -40.0`` and ``hi >= 40.0`` make ``sigmoid(clip(z, lo, hi))`` bit-identical
+    to FP32 ``sigmoid(z)`` while preventing ``exp(large)`` overflow during AD.
+    """
+    out: list[tuple[int, set[int]]] = [(z_step, set())]
+
+    def _step_one_clamp(src: int) -> list[tuple[int, set[int]]]:
+        found: list[tuple[int, set[int]]] = []
+        for c_cmp in sorted(consumers_all[src]):
+            st_cmp = plan.steps[c_cmp]
+            if st_cmp.node.op not in ("less", "greater") or len(st_cmp.inputs) != 2:
+                continue
+            if st_cmp.inputs[0] != src:
+                continue
+            bound_step = st_cmp.inputs[1]
+            bval = _get_uniform_float(plan, uniform_constants, bound_step)
+            if bval is None:
+                continue
+            if st_cmp.node.op == "less" and bval > -40.0:
+                continue
+            if st_cmp.node.op == "greater" and bval < 40.0:
+                continue
+            for c_w in sorted(consumers_all[c_cmp]):
+                st_w = plan.steps[c_w]
+                if (
+                    st_w.node.op == "where"
+                    and len(st_w.inputs) == 3
+                    and st_w.inputs[0] == c_cmp
+                    and st_w.inputs[1] == bound_step
+                    and st_w.inputs[2] == src
+                ):
+                    found.append((c_w, {c_cmp, c_w}))
+        return found
+
+    first = _step_one_clamp(z_step)
+    for w1, s1 in first:
+        out.append((w1, s1))
+        for w2, s2 in _step_one_clamp(w1):
+            out.append((w2, s1 | s2))
+    return out
 
 
 def _unwrap_neg(
@@ -190,15 +250,22 @@ def _match_silu_forward(
 
     neg_step: int | None = None
     exp_step: int | None = None
-    for c in sorted(consumers_all[z_step]):
-        if _unwrap_neg(plan, uniform_constants, c) == z_step:
-            for c2 in sorted(consumers_all[c]):
-                if plan.steps[c2].node.op == "exp":
-                    neg_step = c
-                    exp_step = c2
+    clip_steps: set[int] = set()
+    for z_eff, c_steps in _find_clip_candidates(
+        plan, uniform_constants, z_step, consumers_all
+    ):
+        for c in sorted(consumers_all[z_eff]):
+            if _unwrap_neg(plan, uniform_constants, c) == z_eff:
+                for c2 in sorted(consumers_all[c]):
+                    if plan.steps[c2].node.op == "exp":
+                        neg_step = c
+                        exp_step = c2
+                        clip_steps = set(c_steps)
+                        break
+                if exp_step is not None:
                     break
-            if exp_step is not None:
-                break
+        if exp_step is not None:
+            break
     if neg_step is None or exp_step is None:
         return None
 
@@ -240,7 +307,7 @@ def _match_silu_forward(
     if y_step is None:
         return None
 
-    steps_set = {gemm_step, z_step, neg_step, exp_step, den_step, sig_step, y_step}
+    steps_set = {gemm_step, z_step, neg_step, exp_step, den_step, sig_step, y_step} | clip_steps
     for inp in plan.steps[z_step].inputs:
         if inp != gemm_step and plan.steps[inp].virtual:
             steps_set.add(inp)
@@ -338,6 +405,85 @@ def _match_silu_backward(
         if st_a.node.op != "multiply" or sig_step not in st_a.inputs:
             continue
         dh_raw = st_a.inputs[1] if st_a.inputs[0] == sig_step else st_a.inputs[0]
+
+        # Form C (clamped / explicit sigmoid-derivative SiLU backward):
+        #   dz = dh * sig + where(lt, 0, where(gt, 0, (dh * z) * (sig * (1 - sig))))
+        # Unwrap 0..2 zero-gating ``where(cond, 0.0, inner)`` wrappers from ``clip(z, -80, 80)``.
+        def _is_z_or_z_clip(node_idx: int) -> bool:
+            if node_idx == z_step:
+                return True
+            st_n = plan.steps[node_idx]
+            return (
+                st_n.node.op == "where"
+                and len(st_n.inputs) == 3
+                and st_n.inputs[2] == z_step
+            )
+
+        b_cur = _unwrap_identity_add(plan, cand_b)
+        where_steps: set[int] = {cand_b, b_cur}
+        ok_where = True
+        for _ in range(2):
+            st_w = plan.steps[b_cur]
+            if st_w.node.op != "where" or len(st_w.inputs) != 3:
+                break
+            cond_s, t_branch, f_branch = st_w.inputs
+            st_cond = plan.steps[cond_s]
+            if (
+                st_cond.node.op in ("less", "greater")
+                and len(st_cond.inputs) == 2
+                and _is_z_or_z_clip(st_cond.inputs[0])
+                and _is_uniform_value(plan, uniform_constants, t_branch, 0.0)
+            ):
+                bval = _get_uniform_float(plan, uniform_constants, st_cond.inputs[1])
+                if bval is not None and (
+                    (st_cond.node.op == "less" and bval <= -40.0)
+                    or (st_cond.node.op == "greater" and bval >= 40.0)
+                ):
+                    where_steps.add(b_cur)
+                    where_steps.add(t_branch)
+                    b_cur = _unwrap_identity_add(plan, f_branch)
+                    where_steps.add(b_cur)
+                    continue
+            ok_where = False
+            break
+        if ok_where:
+            st_prod = plan.steps[b_cur]
+            if st_prod.node.op == "multiply" and len(st_prod.inputs) == 2:
+                for p0, p1 in (
+                    (st_prod.inputs[0], st_prod.inputs[1]),
+                    (st_prod.inputs[1], st_prod.inputs[0]),
+                ):
+                    st_p0 = plan.steps[p0]
+                    st_p1 = plan.steps[p1]
+                    if (
+                        st_p0.node.op == "multiply"
+                        and set(st_p0.inputs) == {dh_raw, z_step}
+                        and st_p1.node.op == "multiply"
+                        and sig_step in st_p1.inputs
+                    ):
+                        oms_cand = (
+                            st_p1.inputs[1]
+                            if st_p1.inputs[0] == sig_step
+                            else st_p1.inputs[0]
+                        )
+                        st_oms = plan.steps[oms_cand]
+                        if (
+                            st_oms.node.op == "add"
+                            and len(st_oms.inputs) == 2
+                            and tuple(st_oms.node.attrs["coefficients"])
+                            == ((1, 1), (-1, 1))
+                            and _is_uniform_value(
+                                plan, uniform_constants, st_oms.inputs[0], 1.0
+                            )
+                            and st_oms.inputs[1] == sig_step
+                        ):
+                            steps_set.update(
+                                {cand_a, p0, p1, oms_cand, st_oms.inputs[0]}
+                            )
+                            steps_set.update(where_steps)
+                            return dh_raw, steps_set
+
+        # Form B (chain-rule SiLU backward):
         mul_e = _unwrap_neg(plan, uniform_constants, cand_b)
         if mul_e is None:
             continue
