@@ -29,9 +29,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
-
-from .interpreter import execute
 from .ir import (
     Node,
     add,
@@ -49,6 +46,8 @@ from .types import Index, IndexSpace, TensorSpec
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    import numpy as np
 
 
 def _identity_node(r: int, r_idx: Index, r2_idx: Index, dtype: str) -> Node:
@@ -245,6 +244,12 @@ class WoodburyProjectedSolver:
 
     def solve_batch(self, rhs: np.ndarray) -> np.ndarray:
         """Solve ``A X = B`` for 1D ``(n,)`` or 2D ``(n, k)`` RHS."""
+        # Lazy runtime imports keep pure-IR Woodbury program builders usable in
+        # dependency-free codegen environments (e.g. ``python -S``).
+        import numpy as np
+
+        from .interpreter import execute
+
         b = np.asarray(rhs, dtype=np.float64)
         squeeze = b.ndim == 1
         b2 = b[:, None] if squeeze else b
@@ -288,6 +293,8 @@ class WoodburyProjectedSolver:
         def _solve(
             matvec: Callable[[np.ndarray], np.ndarray], rhs: np.ndarray
         ) -> np.ndarray:
+            import numpy as np
+
             sol = self.solve_batch(rhs)
             if verify_tol is not None:
                 res = np.linalg.norm(matvec(sol) - rhs)
@@ -315,6 +322,10 @@ def factor_woodbury_operator(
     When ``v_mat is None`` and ``m_mat is None``, assumes symmetric unit
     coupling ``A = diag(D) + U U^T`` and uses Cholesky factorization.
     """
+    import numpy as np
+
+    from .interpreter import execute
+
     d = np.asarray(d_vec, dtype=np.float64)
     u = np.asarray(u_mat, dtype=np.float64)
     if d.ndim != 1 or u.ndim != 2 or d.shape[0] != u.shape[0]:

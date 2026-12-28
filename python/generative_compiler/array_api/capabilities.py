@@ -303,6 +303,22 @@ SUPPORTED_FUNCTIONS = frozenset(
         "linalg.cross",
         "linalg.matrix_norm",
         "linalg.vector_norm",
+        "linalg.cholesky",
+        "linalg.eigh",
+        "linalg.eigvalsh",
+        "linalg.inv",
+        "linalg.solve",
+        "linalg.triangular_solve",
+        "fft.fft",
+        "fft.ifft",
+        "fft.fftn",
+        "fft.ifftn",
+        "fft.rfft",
+        "fft.irfft",
+        "random.philox_uniform",
+        "random.philox_normal",
+        "nn.conv_nd",
+        "nn.conv_nd_transpose",
     }
 )
 
