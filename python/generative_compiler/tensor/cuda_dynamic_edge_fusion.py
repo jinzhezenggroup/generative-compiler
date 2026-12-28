@@ -2517,12 +2517,9 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
 // d_x4 reads, rsqrtf, spherical harmonics, spline L1/L2 loads, and backward force/virial atomics
 // nearly in half while remaining mathematically identical for asymmetric pair tables and all lmax.
 static inline int half_list_env_mode() {{
-  static const int mode = []() {{
-    const char* env = std::getenv("GQC_CSR_HALF_LIST");
-    if (!env || env[0] == '\\0') return 0;
-    return (env[0] == '1' || env[0] == 't' || env[0] == 'T') ? 1 : 0;
-  }}();
-  return mode;
+  const char* env = std::getenv("GQC_CSR_HALF_LIST");
+  if (!env || env[0] == '\\0') return 0;
+  return (env[0] == '1' || env[0] == 't' || env[0] == 'T') ? 1 : 0;
 }}
 
 template <int kSplit>
@@ -2666,24 +2663,28 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_half_kernel(
       const float amp_ij = env * val_ij;
       acc_c0[k] += amp_ij;
       const float a_dir_ij = env * amp_ij;
-      if (c < kC1) {{
+      if (k < kN1 && c < kC1) {{
+        const int k1 = (k < kN1) ? k : 0;
 #pragma unroll
-        for (int m = 0; m < 3; ++m) acc_l1[k][m] = fmaf(a_dir_ij, b1[m], acc_l1[k][m]);
+        for (int m = 0; m < 3; ++m) acc_l1[k1][m] = fmaf(a_dir_ij, b1[m], acc_l1[k1][m]);
       }}
-      if (c < kC2) {{
+      if (k < kN2 && c < kC2) {{
+        const int k2 = (k < kN2) ? k : 0;
 #pragma unroll
-        for (int m = 0; m < 5; ++m) acc_l2[k][m] = fmaf(a_dir_ij, b2[m], acc_l2[k][m]);
+        for (int m = 0; m < 5; ++m) acc_l2[k2][m] = fmaf(a_dir_ij, b2[m], acc_l2[k2][m]);
       }}
       if constexpr (kLmax >= 3) {{
-        if (c < kC3) {{
+        if (k < kN3 && c < kC3) {{
+          const int k3 = (k < kN3) ? k : 0;
 #pragma unroll
-          for (int m = 0; m < 7; ++m) acc_l3[k][m] = fmaf(a_dir_ij, b3[m], acc_l3[k][m]);
+          for (int m = 0; m < 7; ++m) acc_l3[k3][m] = fmaf(a_dir_ij, b3[m], acc_l3[k3][m]);
         }}
       }}
       if constexpr (kLmax >= 4) {{
-        if (c < kC4) {{
+        if (k < kN4 && c < kC4) {{
+          const int k4 = (k < kN4) ? k : 0;
 #pragma unroll
-          for (int m = 0; m < 9; ++m) acc_l4[k][m] = fmaf(a_dir_ij, b4[m], acc_l4[k][m]);
+          for (int m = 0; m < 9; ++m) acc_l4[k4][m] = fmaf(a_dir_ij, b4[m], acc_l4[k4][m]);
         }}
       }}
 

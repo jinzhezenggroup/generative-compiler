@@ -1416,7 +1416,10 @@ def build_resident_mlip_md_while_loop(
     g_prog = _adp._rebuild(vjp.program, {bar_node: one_s})
     g_dr_base = g_prog.outputs[g_out_name]
     e_base = diff_prog.outputs[energy_output]
-    scale = Fraction(1, 1) if half_neighbor_list else Fraction(1, 2)
+    # By the chain rule, F = -grad_R E(dr) always has prefactor 1 regardless of
+    # half vs. full neighbor list (pair counting belongs inside E(dr)).
+    _ = half_neighbor_list
+    scale = Fraction(1, 1)
 
     # 2. Shared neighbor-topology parameter nodes kept device-resident across ago > 0 steps.
     edge_src_in = input_tensor(
@@ -1732,6 +1735,14 @@ class CompiledResidentMlipMd:
             perm_to_orig = np.ascontiguousarray(perm_to_orig[p_m])
 
         if morton_reorder_interval > 0:
+            if extra_params:
+                for p_name, p_val in extra_params.items():
+                    p_arr = np.asarray(p_val)
+                    if p_arr.ndim >= 1 and p_arr.shape[0] == self.n_atoms:
+                        raise ValueError(
+                            f"morton_reorder_interval > 0 cannot safely reorder atom-indexed "
+                            f"extra_params[{p_name!r}] with shape {p_arr.shape}"
+                        )
             _apply_morton_reorder()
 
         edge_src, edge_dst, edge_shift, edge_mask = self._pack_nlist(
@@ -1779,9 +1790,10 @@ class CompiledResidentMlipMd:
             done += burst.steps
             burst_steps.append(burst.steps)
             used_graph = used_graph or burst.used_conditional_graph
-            if done < total_steps and burst.skin_exceeded:
-                # ago == 0 neighbor-list rebuild triggered by device-side skin check.
-                if morton_reorder_interval > 0 and (
+            if burst.skin_exceeded:
+                # ago == 0 neighbor-list rebuild triggered by device-side skin check
+                # (also run when done == total_steps so final e_pot_f uses fresh neighbors).
+                if done < total_steps and morton_reorder_interval > 0 and (
                     n_rebuilds % morton_reorder_interval == 0
                 ):
                     _apply_morton_reorder()
@@ -1789,14 +1801,15 @@ class CompiledResidentMlipMd:
                     r, cutoff, skin, box
                 )
                 r_ref = r.copy()
-                _, f = self.evaluate_energy_forces(
-                    r,
-                    edge_src,
-                    edge_dst,
-                    edge_shift=edge_shift,
-                    edge_mask=edge_mask,
-                    extra_params=extra_params,
-                )
+                if done < total_steps:
+                    _, f = self.evaluate_energy_forces(
+                        r,
+                        edge_src,
+                        edge_dst,
+                        edge_shift=edge_shift,
+                        edge_mask=edge_mask,
+                        extra_params=extra_params,
+                    )
                 n_rebuilds += 1
             elif burst.steps == 0:
                 # Guard against degenerate zero-skin input where condition is immediately false.

@@ -525,6 +525,8 @@ def match_fused_fp32_mlp_chain(
             continue
 
         fwd_layers = list(reversed(fwd_layers_rev))
+        if fwd_layers[0]["has_residual"]:
+            continue
         x_step = fwd_layers[0]["a_step"]
         d_in = int(fwd_layers[0]["in_width"])
         # Accept rectangular wide inputs (D_IN_PAD > H) up to max_d_in; strict FP32
@@ -3662,7 +3664,8 @@ def can_emit_fused_fp8_mlp(
     if not (1 <= H <= 256 and 2 <= L <= 6 and D_IN_SWZ <= 512):
         return False
     # 1 byte per FP8 element: sm_act[BM, ACT_STRIDE] + 2 * sm_w[H_PAD, BK=64]
-    smem_need = 64 * ACT_STRIDE + 2 * H_PAD * 64
+    # plus 64 bytes reserved for static __shared__ sm_amax_bits (sm_e aliases sm_w0).
+    smem_need = 64 * ACT_STRIDE + 2 * H_PAD * 64 + 64
     return smem_need <= max_smem_per_block
 
 
@@ -3829,6 +3832,8 @@ __device__ __forceinline__ void {prefix}mma_m16n8k32_f32_e4m3(
       "{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+#error "FP8 e4m3 MMA requires sm_89 or newer; compile fatbins targeting < sm_89 with bf16/fp16"
 #endif
 }}
 __device__ __forceinline__ uint8_t {prefix}f32_to_fp8_e4m3(float v) {{
@@ -4030,14 +4035,14 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
             store_et_r0 = "          if (r0_m < valid_m) atomicAdd(out_etot, e0);\n" if has_etot else ""
             store_et_r1 = "          if (r1_m < valid_m) atomicAdd(out_etot, e1);\n" if has_etot else ""
             sm_e_block = (
-                f"    __shared__ {ea_ctype} sm_e[BM][{WARPS_N}];\n"
+                f"    {ea_ctype}* sm_e = reinterpret_cast<{ea_ctype}*>(sm_w0);\n"
                 if WARPS_N > 1
                 else ""
             )
             e_reduce_code = (
                 f"      if (t == 0) {{\n"
-                f"        sm_e[r0_m][warp_n] = static_cast<{ea_ctype}>(ep0);\n"
-                f"        sm_e[r1_m][warp_n] = static_cast<{ea_ctype}>(ep1);\n"
+                f"        sm_e[r0_m * {WARPS_N} + warp_n] = static_cast<{ea_ctype}>(ep0);\n"
+                f"        sm_e[r1_m * {WARPS_N} + warp_n] = static_cast<{ea_ctype}>(ep1);\n"
                 f"      }}\n"
                 if WARPS_N > 1
                 else f"      if (t == 0) {{\n"
@@ -4055,7 +4060,7 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"        const int r1_m = row1 + mt * 16;\n"
                 f"        {ea_ctype} e0 = static_cast<{ea_ctype}>(0), e1 = static_cast<{ea_ctype}>(0);\n"
                 f"        #pragma unroll\n"
-                f"        for (int wn = 0; wn < {WARPS_N}; ++wn) {{ e0 += sm_e[r0_m][wn]; e1 += sm_e[r1_m][wn]; }}\n"
+                f"        for (int wn = 0; wn < {WARPS_N}; ++wn) {{ e0 += sm_e[r0_m * {WARPS_N} + wn]; e1 += sm_e[r1_m * {WARPS_N} + wn]; }}\n"
                 f"{b_add_r0}{b_add_r1}{store_ea_r0}{store_ea_r1}{store_et_r0}{store_et_r1}"
                 f"      }}\n"
                 f"    }}\n"
@@ -4119,23 +4124,24 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
         fwd_blocks.append("  }")
 
     bwd_blocks: list[str] = []
-    has_skip = match.layers[-1].has_residual
+    has_skip = any(ly.has_residual for ly in match.layers[1:])
     if has_skip:
-        wb_decl, wb_load = _load_vec2_stmt("wb_p", w_out_bwd_off, "wbv", indent="      ")
-        bwd_blocks.append(
-            f"  float skip_reg[MTILES][8][4];\n"
-            f"  {{\n"
-            f"{wb_decl}"
-            f"    #pragma unroll\n"
-            f"    for (int nt = 0; nt < 8; ++nt) {{\n"
-            f"{wb_load}"
-            f"      #pragma unroll\n"
-            f"      for (int mt = 0; mt < MTILES; ++mt) {{\n"
-            f"        skip_reg[mt][nt][0] = wbv.x; skip_reg[mt][nt][1] = wbv.y; skip_reg[mt][nt][2] = wbv.x; skip_reg[mt][nt][3] = wbv.y;\n"
-            f"      }}\n"
-            f"    }}\n"
-            f"  }}"
-        )
+        bwd_blocks.append("  float skip_reg[MTILES][8][4];")
+        if match.layers[-1].has_residual:
+            wb_decl, wb_load = _load_vec2_stmt("wb_p", w_out_bwd_off, "wbv", indent="      ")
+            bwd_blocks.append(
+                f"  {{\n"
+                f"{wb_decl}"
+                f"    #pragma unroll\n"
+                f"    for (int nt = 0; nt < 8; ++nt) {{\n"
+                f"{wb_load}"
+                f"      #pragma unroll\n"
+                f"      for (int mt = 0; mt < MTILES; ++mt) {{\n"
+                f"        skip_reg[mt][nt][0] = wbv.x; skip_reg[mt][nt][1] = wbv.y; skip_reg[mt][nt][2] = wbv.x; skip_reg[mt][nt][3] = wbv.y;\n"
+                f"      }}\n"
+                f"    }}\n"
+                f"  }}"
+            )
     for l_idx in range(L - 1, 0, -1):
         ly = match.layers[l_idx]
         wt_off = wt_fp8_offsets[l_idx]
@@ -4163,12 +4169,6 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 "        const float g2 = m0 * (fmaf(acc[mt][nt][2], sc_l, skip_reg[mt][nt][2]));\n"
                 "        const float g3 = m1 * (fmaf(acc[mt][nt][3], sc_l, skip_reg[mt][nt][3]));\n"
             )
-            upd_skip = (
-                "        skip_reg[mt][nt][0] = g0; skip_reg[mt][nt][1] = g1;\n"
-                "        skip_reg[mt][nt][2] = g2; skip_reg[mt][nt][3] = g3;\n"
-                if match.layers[l_idx - 1].has_residual
-                else ""
-            )
         else:
             add_skip = (
                 "        const float g0 = m0 * (acc[mt][nt][0] * sc_l);\n"
@@ -4176,7 +4176,14 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 "        const float g2 = m0 * (acc[mt][nt][2] * sc_l);\n"
                 "        const float g3 = m1 * (acc[mt][nt][3] * sc_l);\n"
             )
-            upd_skip = ""
+        # Always propagate g0..g3 into skip_reg whenever the preceding layer has a residual,
+        # regardless of whether the current layer itself has a residual.
+        upd_skip = (
+            "        skip_reg[mt][nt][0] = g0; skip_reg[mt][nt][1] = g1;\n"
+            "        skip_reg[mt][nt][2] = g2; skip_reg[mt][nt][3] = g3;\n"
+            if match.layers[l_idx - 1].has_residual
+            else ""
+        )
         bwd_blocks.append(
             f"    float local_amax = 0.0f;\n"
             f"    #pragma unroll\n"
@@ -4442,7 +4449,7 @@ __global__ void __launch_bounds__(WARPS_M * {WARPS_N} * 32) {fp8_kname}(
     smem_32 = _smem_bytes(32)
     thr_16 = 1 * WARPS_N * 32
     thr_32 = 2 * WARPS_N * 32
-    if 4 * WARPS_N * 32 <= 512 and _smem_bytes(128) <= max_smem_per_block:
+    if 4 * WARPS_N * 32 <= 512 and _smem_bytes(128) + 64 <= max_smem_per_block:
         bm_lg, wm_lg, mt_lg = 128, 4, 2
     else:
         bm_lg, wm_lg, mt_lg = 64, 4, 1

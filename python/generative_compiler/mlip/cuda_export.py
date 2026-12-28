@@ -3240,11 +3240,22 @@ def compile_mlip_cuda_bundle(
     active_species = tuple(species) if species is not None else tuple(spec.type_map)
 
     # Normalize SM targets via the shared DFT compiler target catalog.
+    # Derive primary_target from the minimum SM in the fatbin so capability-gated
+    # kernels (e.g. FP8 e4m3 MMA requiring sm_89+, SMEM opt-in budgets) are valid
+    # across every architecture compiled into the shared library.
     canonical_archs = tuple(normalize_cuda_architecture(a) for a in cuda_archs)
     compile_archs = tuple(normalize_cuda_compile_architecture(a) for a in cuda_archs)
-    primary_target = cuda_target_info(
-        canonical_archs[-1] if canonical_archs else "sm_80"
+    primary_arch = (
+        min(
+            canonical_archs,
+            key=lambda a: int(a.removeprefix("sm_"))
+            if a.removeprefix("sm_").isdigit()
+            else 80,
+        )
+        if canonical_archs
+        else "sm_80"
     )
+    primary_target = cuda_target_info(primary_arch)
 
     # Compile through the unified TensorIR dynamic compiler (shared with DFT/CPU/WebGPU).
     core_bundle = compile_dynamic_program(
