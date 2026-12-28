@@ -719,10 +719,11 @@ def _plan_node_local_regions(
     if absorbed_boundary_inputs is not None:
         external_forced.update(absorbed_boundary_inputs)
         for i in force_materialize:
-            for d in (i, *_collect_virtual_deps(plan, i)):
-                for ch in plan.steps[d].inputs:
-                    if not plan.steps[ch].virtual and ch not in absorbed:
-                        external_forced.add(ch)
+            if plan.steps[i].virtual:
+                for d in (i, *_collect_virtual_deps(plan, i)):
+                    for ch in plan.steps[d].inputs:
+                        if not plan.steps[ch].virtual and ch not in absorbed:
+                            external_forced.add(ch)
     else:
         for i in absorbed | force_materialize:
             for d in (i, *_collect_virtual_deps(plan, i)):

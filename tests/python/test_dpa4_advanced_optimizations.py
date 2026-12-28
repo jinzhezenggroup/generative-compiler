@@ -144,7 +144,8 @@ def test_fused_tc_mlp_unpadded_hidden_wide_input_and_bf16_codegen() -> None:
     assert "__float2bfloat16" in b_bf16.cuda_source
     assert "(col0 < 240)" in b_bf16.cuda_source
 
-    # Strict FP32 path now also fuses H=240 via generalized padded SIMT MLP,
+    # Strict FP32 path now also fuses H=240 (auto-selecting exact-FP32 3xFP16 TC on
+    # sm_120 and generalized padded SIMT MLP on sm_80 or GQC_FP32_TC_MLP=0),
     # while unsupported widths > 256 still fall back cleanly to cuBLAS.
     b_fp32 = compile_dynamic_program(
         traced_240.program,
@@ -156,7 +157,21 @@ def test_fused_tc_mlp_unpadded_hidden_wide_input_and_bf16_codegen() -> None:
         target="sm_120",
     )
     assert b_fp32.manifest["fused_fp32_mlp"] is True
-    assert "fused_mlp_fp32_large" in b_fp32.cuda_source
+    assert (
+        "fused_mlp_fp32tc_mma" in b_fp32.cuda_source
+        or "fused_mlp_fp32_large" in b_fp32.cuda_source
+    )
+    b_fp32_sm80 = compile_dynamic_program(
+        traced_240.program,
+        backend="cuda",
+        dynamic_axes=traced_240.dynamic_axes,
+        symbol_order=traced_240.symbol_order,
+        weight_feeds=traced_240.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_80",
+    )
+    assert b_fp32_sm80.manifest["fused_fp32_mlp"] is True
+    assert "fused_mlp_fp32_large" in b_fp32_sm80.cuda_source
     traced_320 = _trace_silu_residual_mlp(d_in=320, h_width=320, n_layers=3)
     b_fp32_320 = compile_dynamic_program(
         traced_320.program,
@@ -745,10 +760,10 @@ def test_dpa4c_half_list_symmetry_codegen() -> None:
 
 def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> None:
     """Verify strict-FP32 fused MLP supports H=240, D_IN=288>H, L<=6, and arch-aware 3xFP16 TC."""
-    # 1. Classic DeePMD/DPA-4c shape (288 -> 240, L=3) on GeForce sm_120:
+    # 1. Classic DeePMD/DPA-4c shape (288 -> 240, L=3) with GQC_FP32_TC_MLP=0 (or sm_86):
     #    must emit generalized strict-FP32 SIMT fused MLP with zero cuBLAS GEMMs.
     traced_288 = _trace_silu_residual_mlp(d_in=288, h_width=240, n_layers=3)
-    monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
+    monkeypatch.setenv("GQC_FP32_TC_MLP", "0")
     b_simt = compile_dynamic_program(
         traced_288.program,
         backend="cuda",
@@ -780,24 +795,37 @@ def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> 
     assert b_l5.manifest["cublas_gemm_count"] == 0
     assert "if (ctx->sym_extents[0] > 0)" in b_l5.cuda_source
 
-    # 2. Datacenter Hopper/Blackwell (sm_90 / sm_100) auto-selects exact-FP32 3xFP16 TC MMA.
-    b_h100 = compile_dynamic_program(
+    # 2. Hopper/Ada/Blackwell (sm_89 / sm_90 / sm_100 / sm_120) auto-selects exact-FP32 3xFP16 TC MMA,
+    #    while sm_86 defaults to generalized SIMT FP32.
+    monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
+    b_sm86 = compile_dynamic_program(
         traced_288.program,
         backend="cuda",
         dynamic_axes=traced_288.dynamic_axes,
         symbol_order=traced_288.symbol_order,
         weight_feeds=traced_288.weight_feeds,
         gemm_precision="fp32",
-        target="sm_90",
+        target="sm_86",
     )
-    assert b_h100.manifest["fused_fp32_mlp"] is True
-    assert b_h100.manifest["cublas_gemm_count"] == 0
-    assert "fused_mlp_fp32tc_mma" in b_h100.cuda_source
-    assert "fp32tc_pow2_scale" in b_h100.cuda_source
-    assert "mlp_fp32tc_find_w_scale" in b_h100.cuda_source
-    assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in b_h100.cuda_source
+    assert "fused_mlp_fp32_large" in b_sm86.cuda_source
+    for tc_arch in ("sm_89", "sm_90", "sm_120"):
+        b_tc_auto = compile_dynamic_program(
+            traced_288.program,
+            backend="cuda",
+            dynamic_axes=traced_288.dynamic_axes,
+            symbol_order=traced_288.symbol_order,
+            weight_feeds=traced_288.weight_feeds,
+            gemm_precision="fp32",
+            target=tc_arch,
+        )
+        assert b_tc_auto.manifest["fused_fp32_mlp"] is True
+        assert b_tc_auto.manifest["cublas_gemm_count"] == 0
+        assert "fused_mlp_fp32tc_mma" in b_tc_auto.cuda_source
+        assert "fp32tc_pow2_scale" in b_tc_auto.cuda_source
+        assert "mlp_fp32tc_find_w_scale" in b_tc_auto.cuda_source
+        assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in b_tc_auto.cuda_source
 
-    # 3. Explicit GQC_FP32_TC_MLP=1 override works on sm_120 too, and empty string
+    # 3. Explicit GQC_FP32_TC_MLP=1 override works on sm_86 too, and empty string
     #    falls back cleanly to "auto" on sm_90.
     monkeypatch.setenv("GQC_FP32_TC_MLP", "1")
     b_tc_override = compile_dynamic_program(
@@ -807,7 +835,7 @@ def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> 
         symbol_order=traced_288.symbol_order,
         weight_feeds=traced_288.weight_feeds,
         gemm_precision="fp32",
-        target="sm_120",
+        target="sm_86",
     )
     assert "fused_mlp_fp32tc_mma" in b_tc_override.cuda_source
     monkeypatch.setenv("GQC_FP32_TC_MLP", "")
@@ -988,7 +1016,10 @@ def test_clipped_silu_fused_mlp_matching(monkeypatch) -> None:
             target="sm_120",
             gemm_precision="fp32",
         )
-        assert "gqc_fused_mlp_fp32_large" in bundle.cuda_source
+        assert (
+            "gqc_fused_mlp_fp32tc_mma" in bundle.cuda_source
+            or "gqc_fused_mlp_fp32_large" in bundle.cuda_source
+        )
         assert bundle.manifest["cublas_gemm_count"] == 0
 
     # 2. A tight clamp clip(z, -2, 2) materially alters sigmoid(z) and must NOT be fused
@@ -1005,6 +1036,125 @@ def test_clipped_silu_fused_mlp_matching(monkeypatch) -> None:
         target="sm_120",
         gemm_precision="fp32",
     )
+    assert "gqc_fused_mlp_fp32tc_mma" not in bundle_tight.cuda_source
     assert "gqc_fused_mlp_fp32_large" not in bundle_tight.cuda_source
     assert bundle_tight.manifest["cublas_gemm_count"] > 0
+
+
+def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
+    """Verify DPA-4c strict-FP32 ceiling optimizations across MLP, Edge, and NodeLocal."""
+    import math
+    import re
+
+    # 1. DPA4C-Air MLP shape (219 -> 256, L=3) on sm_120:
+    #    - Default "auto" emits hybrid small-N split-K + zero-spill SMEM-offloaded
+    #      4-buffer single-barrier 3xFP16 Tensor Core (<32, 2, 1, false, true>) with 0 scratch!
+    #    - Explicit GQC_FP32_TC_MLP=0 emits 512-thread <64, 16, 1, true, 4> SIMT large tier!
+    traced_air = _trace_silu_residual_mlp(d_in=219, h_width=256, n_layers=3, clip_bound=80.0)
+    monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
+    b_air_auto = compile_dynamic_program(
+        traced_air.program,
+        backend="cuda",
+        dynamic_axes=traced_air.dynamic_axes,
+        symbol_order=traced_air.symbol_order,
+        weight_feeds=traced_air.weight_feeds,
+        target="sm_120",
+        gemm_precision="fp32",
+    )
+    src_tc = b_air_auto.cuda_source
+    assert b_air_auto.manifest["fused_fp32_mlp"] is True
+    assert b_air_auto.manifest["cublas_gemm_count"] == 0
+    assert "gqc_fused_mlp_fp32tc_splitk<1, 8>" in src_tc
+    assert "gqc_fused_mlp_fp32tc_splitk<4, 4>" in src_tc
+    assert "gqc_fused_mlp_fp32tc_mma<32, 2, 1, false, true>" in src_tc
+    assert "sm_whi0" in src_tc and "sm_wlo0" in src_tc and "sm_whi1" in src_tc and "sm_wlo1" in src_tc
+    assert "sm_ds0" in src_tc
+    assert "ctx->mlp_scratch_offset = 0ULL;" in src_tc
+
+    monkeypatch.setenv("GQC_FP32_TC_MLP", "0")
+    b_air_simt = compile_dynamic_program(
+        traced_air.program,
+        backend="cuda",
+        dynamic_axes=traced_air.dynamic_axes,
+        symbol_order=traced_air.symbol_order,
+        weight_feeds=traced_air.weight_feeds,
+        target="sm_120",
+        gemm_precision="fp32",
+    )
+    assert "gqc_fused_mlp_fp32_large<64, 16, 1, true, 4>" in b_air_simt.cuda_source
+
+    # 2. Non-virtual force_materialize dead-HBM elimination + 9-shuffle CSR edge_bwd:
+    #    Trace a DPA-4c CSR program whose readout sums multiple moment sub-slices so
+    #    reverse-AD creates multiple intra-region scatter_add branches summed into
+    #    bar_moments, and verify:
+    #    (a) intermediate scatter_add inputs into bar_moments do NOT allocate dead HBM writes,
+    #    (b) csr_edge_bwd_kernel emits 9-shuffle __shfl_xor_sync pre-projected force reduction
+    #        plus register-hoisted reg_bar_c0 / reg_bar_l1_0..2 and bs_row pointer.
+    monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
+    m_bins, c0 = 16, 8
+    lower, inv_step = 0.5, 5.0
+    rng = np.random.default_rng(19)
+    coeffs = rng.normal(0.0, 0.05, size=(m_bins, 1 + c0, 4)).astype(np.float32)
+    sc_tbl = rng.uniform(0.5, 1.5, size=(2, 2, c0)).astype(np.float32)
+    sh_tbl = rng.normal(0.0, 0.1, size=(2, 2, c0)).astype(np.float32)
+    out_w = 2 + c0 + 3 * c0 + 5 * c0
+    w_a = rng.normal(0.0, 0.1, size=(c0, 8)).astype(np.float32)
+    w_b = rng.normal(0.0, 0.1, size=(3 * c0, 8)).astype(np.float32)
+    w_out = rng.normal(0.0, 0.1, size=(10, 1)).astype(np.float32)
+
+    def _dpa4c_sliced_fn(graph: EdgeGraphInputs):
+        xp = graph.xp
+        ev = graph.edge_vec
+        e_len = graph.n_edges
+        r = xp.sqrt(xp.add(xp.sum(xp.multiply(ev, ev), axis=-1), 1.0e-12))
+        u = xp.multiply(ev, xp.reshape(xp.divide(1.0, r), (e_len, 1)))
+        ux, uy, uz = u[:, 0:1], u[:, 1:2], u[:, 2:3]
+        spl = xp.cubic_spline_1d(r, xp.asarray(coeffs, dtype="float32"), lower=lower, inv_step=inv_step)
+        env, rad = spl[:, 0:1], spl[:, 1:1 + c0]
+        sc = xp.indexed_select(xp.asarray(sc_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
+        sh = xp.indexed_select(xp.asarray(sh_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
+        amp = xp.multiply(xp.add(xp.multiply(rad, sc), sh), env)
+        env2 = xp.multiply(env, env)
+        env4 = xp.multiply(env2, env2)
+        s3 = math.sqrt(3.0)
+        deg1 = xp.reshape(xp.multiply(xp.reshape(xp.concat([ux, uy, uz], axis=-1), (e_len, 3, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 3 * c0))
+        h2 = xp.concat([
+            xp.multiply(s3, xp.multiply(ux, uy)),
+            xp.multiply(s3, xp.multiply(uy, uz)),
+            xp.multiply(0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)),
+            xp.multiply(s3, xp.multiply(ux, uz)),
+            xp.multiply(0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))),
+        ], axis=-1)
+        deg2 = xp.reshape(xp.multiply(xp.reshape(h2, (e_len, 5, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 5 * c0))
+        payload = xp.concat([env2, env4, amp, xp.multiply(xp.concat([deg1, deg2], axis=-1), env)], axis=-1)
+        nf = xp.scatter_add(xp.zeros((graph.n_atoms, out_w), dtype="float32"), graph.dst_idx, payload, axis=0)
+        # Multiple slice branches so reverse-AD emits multiple scatter_adds summed into bar_moments:
+        s_hdr = nf[:, 0:2]
+        s_c0 = xp.matmul(nf[:, 2:2 + c0], xp.asarray(w_a, dtype="float32"))
+        s_l1 = xp.matmul(nf[:, 2 + c0:2 + 4 * c0], xp.asarray(w_b, dtype="float32"))
+        feat = xp.concat([s_hdr, xp.add(s_c0, s_l1)], axis=-1)
+        ae = xp.astype(xp.reshape(xp.matmul(xp.tanh(feat), xp.asarray(w_out, dtype="float32")), (graph.n_atoms,)), "float64")
+        return xp.sum(ae), ae
+
+    tr_s, _ = trace_edge_mlip(_dpa4c_sliced_fn, rcut=3.5, species=("H", "O"), architecture="dpa4c-fp32-opt", edge_dtype="float32")
+    b_csr = compile_dynamic_program(
+        tr_s.program,
+        backend="cuda",
+        dynamic_axes=tr_s.dynamic_axes,
+        symbol_order=tr_s.symbol_order,
+        weight_feeds=tr_s.weight_feeds,
+        index_target_symbols=tr_s.index_target_symbols,
+        target="sm_120",
+        gemm_precision="fp32",
+    )
+    cu_csr = b_csr.cuda_source
+    assert b_csr.manifest["csr_edge_fused"] is True
+    assert "__shfl_xor_sync(sub_mask, g_x, off, kEdgeW)" in cu_csr
+    assert "reg_bar_c0" in cu_csr and "reg_bar_l1_0" in cu_csr
+    assert "bs_row[(k - kN1) * kEdgeW]" in cu_csr
+    # Every N-axis <32, 8> NodeLocal region must respect the 4-block/SM SMEM cap (<= 760 floats),
+    # and backward NodeLocal region writes only the single bar_moments [out_w] HBM tensor (not 3x dead copies).
+    for sm_f_str in re.findall(r"__shared__ float sm_all\[kNodesPerBlk\]\[(\d+)\];", cu_csr):
+        assert int(sm_f_str) <= 760
+    assert cu_csr.count(f"* {out_w}ULL + j] = val_s;") == 1
 
