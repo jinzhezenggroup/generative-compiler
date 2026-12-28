@@ -72,10 +72,12 @@ def _resolve_mlip_cuda_include_dir() -> Path:
         if parent_idx < len(here.parents):
             candidates.append(here.parents[parent_idx] / "include")
     for cand in candidates:
-        if (cand / "generativeqc" / "c_api" / "mlip_cuda.h").is_file():
+        if (cand / "generative_compiler" / "c_api" / "mlip_cuda.h").is_file() or (
+            cand / "generativeqc" / "c_api" / "mlip_cuda.h"
+        ).is_file():
             return cand
     raise FileNotFoundError(
-        "Could not locate generativeqc/c_api/mlip_cuda.h in installed package assets "
+        "Could not locate generative_compiler/c_api/mlip_cuda.h in installed package assets "
         f"or repository checkout (searched: {[str(c) for c in candidates]})"
     )
 

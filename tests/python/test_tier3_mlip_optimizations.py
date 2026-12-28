@@ -140,12 +140,15 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
     from generative_compiler.tensor import compile_dynamic_program
 
     root = Path(__file__).resolve().parents[2]
-    hdr = (root / "include" / "generativeqc" / "c_api" / "mlip_cuda.h").read_text(encoding="utf-8")
+    hdr = (root / "include" / "generative_compiler" / "c_api" / "mlip_cuda.h").read_text(encoding="utf-8")
+    shim = (root / "include" / "generativeqc" / "c_api" / "mlip_cuda.h").read_text(encoding="utf-8")
+    assert "#include <generative_compiler/c_api/mlip_cuda.h>" in shim
     assert "GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" in hdr
     assert "GQC_MLIP_CUDA_CAP_ASYNC_EV" in hdr
     assert "gqc_mlip_cuda_eval_device_ex" in hdr
     assert "gqc_mlip_cuda_eval_host_ex" in hdr
     assert "gqc_mlip_cuda_eval_device_async" in hdr
+    assert "gc_mlip_cuda_info_t" in hdr
 
     w1 = np.ones((4, 8), dtype=np.float32) * 0.1
     w2 = np.ones((8, 1), dtype=np.float32) * 0.1

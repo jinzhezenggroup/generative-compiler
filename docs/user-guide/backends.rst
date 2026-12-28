@@ -51,11 +51,15 @@ checkpointed reverse-mode AD), use
 
 All three backends share:
 
-- The exact same :func:`~generative_compiler.tensor.cuda_plan.plan_cuda` IR.
+- The exact same :func:`~generative_compiler.tensor.cuda_plan.plan_cuda` IR and
+  :mod:`~generative_compiler.tensor.dynamic_symbolic` symbolic-axis propagation.
 - Byte-identical ``weights.bin`` serialization (zero duplicated model downloads
   between CPU/WASM and WebGPU).
 - Offline multi-strategy arena interval packing (:ref:`MEM001 <rule-MEM001>`).
 - Algebraic rational-power strength reduction (:ref:`LOW002 <rule-LOW002>`).
+- Standalone C ABI header ``<generative_compiler/c_api/mlip_cuda.h>`` (with
+  ``<generativeqc/c_api/mlip_cuda.h>`` retained as a backwards-compatible
+  forwarding header) for zero-LibTorch native MD consumers.
 
 Target-Specific Highlights
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
