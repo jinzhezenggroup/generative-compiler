@@ -743,3 +743,55 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     assert b_const.manifest.get("edge_demat_fused") is True
     assert "r2 < rcut_sq" in b_const.cuda_source
 
+
+def test_pass6_real_jax_md_pair_potentials_zero_code_change() -> None:
+    """Verify Pass 4 + Pass 6 accelerate unmodified real jax_md.energy pair potentials
+    (morse_pair, lennard_jones_pair, soft_sphere_pair) with jax_md.space.periodic."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    pytest.importorskip("jax_md")
+    from generative_compiler.mlip import accelerate_jax_md
+    from jax_md import energy, space
+
+    box_l = 12.0
+    disp_fn, _ = space.periodic(box_l)
+    rng = np.random.default_rng(42)
+    gx, gy, gz = np.meshgrid(np.arange(3), np.arange(3), np.arange(3), indexing="ij")
+    pos = (
+        np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1) * 4.0
+        + rng.uniform(-0.2, 0.2, (27, 3))
+    ).astype(np.float32)
+
+    cases = [
+        (
+            "morse_pair",
+            energy.morse_pair(
+                disp_fn, r_onset=4.0, r_cutoff=5.0, sigma=2.5, epsilon=0.35, alpha=1.4
+            ),
+            5.0,
+        ),
+        (
+            "lennard_jones_pair",
+            energy.lennard_jones_pair(
+                disp_fn, r_onset=1.6, r_cutoff=2.0, sigma=2.5, epsilon=0.35
+            ),
+            5.0,
+        ),
+        (
+            "soft_sphere_pair",
+            energy.soft_sphere_pair(disp_fn, sigma=4.5, epsilon=1.0, alpha=2.0),
+            4.5,
+        ),
+    ]
+    for name, e_fn, exp_rcut in cases:
+        fast_fn, match, _ = accelerate_jax_md(
+            e_fn, example_pos=jnp.asarray(pos[:12]), box=box_l, backend="cpu"
+        )
+        assert match.is_periodic is True, name
+        assert abs(match.rcut - exp_rcut) < 1e-4, name
+        e_ref, g_ref = jax.value_and_grad(e_fn)(jnp.asarray(pos))
+        e_fast, g_fast = jax.value_and_grad(fast_fn)(jnp.asarray(pos))
+        assert abs(float(e_fast) - float(e_ref)) / len(pos) < 1e-5, name
+        assert float(np.sqrt(np.mean((np.asarray(g_fast) - np.asarray(g_ref)) ** 2))) < 1e-4, name
+

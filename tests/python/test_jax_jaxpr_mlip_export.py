@@ -279,3 +279,65 @@ def test_trace_jax_scan_multilayer_and_six_arg_signature() -> None:
     np.testing.assert_allclose(got_ea, np.asarray(ref_ea), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(got_eg, np.asarray(ref_eg), rtol=1e-4, atol=1e-4)
     _assert_dynamic_cuda_codegen(traced)
+
+
+def test_jax_scan_captured_const_multi_carry_reverse_and_ft_layout() -> None:
+    """Verify scan lowering for captured constants, multiple carry leaves, reverse traversal,
+    and both legacy (num_consts/num_carry) and JAX 0.12+ (ft_in/ft_out) layouts (Issue #30)."""
+    from generative_compiler.jax_jaxpr.lower import (
+        _split_scan_args,
+        lower_jaxpr_to_tensor_ir,
+    )
+    from generative_compiler.tensor import Program, execute, optimize
+
+    scale = jnp.asarray([1.5, -0.5], dtype=jnp.float32)
+
+    def scan_fn(x):
+        def body(carry, t):
+            c0, c1 = carry
+            n0 = c0 + t * scale
+            n1 = c1 + n0 * 0.5
+            return (n0, n1), n0 - c1
+
+        init = (jnp.zeros(2, dtype=jnp.float32), jnp.ones(2, dtype=jnp.float32))
+        (f0, f1), ys = jax.lax.scan(body, init, x, reverse=True)
+        return f0, f1, ys
+
+    x_np = np.array([[1.0, 2.0], [3.0, -1.0], [0.5, 4.0]], dtype=np.float32)
+    ref_f0, ref_f1, ref_ys = scan_fn(jnp.asarray(x_np))
+    tr, outs = lower_jaxpr_to_tensor_ir(scan_fn, (jnp.asarray(x_np),))
+    prog = optimize(Program({"f0": outs[0].node, "f1": outs[1].node, "ys": outs[2].node}))
+    res = execute(prog, {**tr.weights, "arg_0": x_np})
+    np.testing.assert_allclose(res.outputs["f0"], np.asarray(ref_f0), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(res.outputs["f1"], np.asarray(ref_f1), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(res.outputs["ys"], np.asarray(ref_ys), rtol=1e-5, atol=1e-5)
+
+    # Explicitly exercise JAX 0.12+ FlatTree (ft_in / ft_out) parameter layout & error path.
+    class _MockFlatTree:
+        def __init__(self, groups):
+            self._groups = tuple(tuple(g) for g in groups)
+
+        def update(self, flat):
+            out = []
+            pos = 0
+            for g in self._groups:
+                n = len(g)
+                out.append(tuple(flat[pos : pos + n]))
+                pos += n
+            return _MockFlatTree(out)
+
+        def unpack(self):
+            return self._groups
+
+    ft_in = _MockFlatTree([(None,), (None, None), (None,)])
+    ft_out = _MockFlatTree([(None, None), (None,)])
+    consts, carry, xs, n_carry = _split_scan_args(
+        {"ft_in": ft_in, "ft_out": ft_out}, ["c0", "h0", "h1", "x0"]
+    )
+    assert consts == ["c0"]
+    assert carry == ["h0", "h1"]
+    assert xs == ["x0"]
+    assert n_carry == 2
+
+    with pytest.raises(ValueError, match="Unrecognized JAX scan parameter layout"):
+        _split_scan_args({"length": 3}, ["x0"])

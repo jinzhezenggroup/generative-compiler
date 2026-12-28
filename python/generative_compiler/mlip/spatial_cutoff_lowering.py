@@ -176,6 +176,8 @@ def detect_all_pairs_spatial_cutoff(
         return None
 
     # 3. Follow optional periodic MIC wrapping from raw_diff to the diff node consumed by r2 = sum(diff^2, -1).
+    #    Include comparison/logical ops because JAX's jnp.mod (used by jax_md.space.periodic)
+    #    lowers floored remainder via rem + sign-fixup predicates on (N, N, 3).
     r2_node: Node | None = None
     diff_node: Node | None = None
     ancestors_of_raw: set[Node] = {raw_diff}
@@ -190,6 +192,15 @@ def detect_all_pairs_spatial_cutoff(
                 "remainder",
                 "where",
                 "cast",
+                "equal",
+                "not_equal",
+                "less",
+                "less_equal",
+                "greater",
+                "greater_equal",
+                "logical_and",
+                "logical_or",
+                "logical_not",
             ):
                 ancestors_of_raw.add(nd)
         if (
@@ -372,19 +383,30 @@ def detect_all_pairs_spatial_cutoff(
     node_pos = {nd: idx for idx, nd in enumerate(nodes)}
     pairwise_topo = tuple(sorted(pairwise_set, key=lambda n: node_pos[n]))
 
-    # Identify r_node = sqrt(r2 [+ eps]) and extract upper cutoff bound rcut (using max
-    # across distance comparisons so piecewise inner cores never truncate the outer cutoff!).
+    # Identify r_node = sqrt(r2 [+ eps]) (including jax_md safe_mask where(r2 > 0, sqrt(where(r2 > 0, r2, 1)), 0))
+    # and extract upper cutoff bound rcut (using max across distance comparisons so piecewise inner cores
+    # never truncate the outer cutoff!).
     r2_family: set[Node] = {r2_node}
+    r_family: set[Node] = set()
     for nd in pairwise_topo:
-        if nd.op == "add" and any(ch in r2_family for ch in nd.inputs):
-            if all(ch in r2_family or ch in static_nodes for ch in nd.inputs):
+        if nd.op in ("add", "where", "cast") and any(ch in r2_family for ch in nd.inputs):
+            if all(
+                ch in r2_family
+                or ch in static_nodes
+                or (ch.op in ("greater", "greater_equal", "not_equal") and any(x in r2_family for x in ch.inputs))
+                for ch in nd.inputs
+            ):
                 r2_family.add(nd)
         if nd.op == "sqrt" and nd.inputs and nd.inputs[0] in r2_family:
             r_node = nd
+            r_family.add(nd)
         if nd.op == "power" and nd.inputs and nd.inputs[0] in r2_family and nd.attrs.get("exponent") == (1, 2):
             r_node = nd
+            r_family.add(nd)
+        if nd.op == "where" and r_family and any(ch in r_family for ch in nd.inputs):
+            r_node = nd
+            r_family.add(nd)
 
-    r_family: set[Node] = {r_node} if r_node is not None else set()
     for nd in pairwise_topo:
         if nd.op in ("less", "less_equal", "greater", "greater_equal") and len(nd.inputs) == 2:
             lhs, rhs = (nd.inputs[0], nd.inputs[1]) if nd.op in ("less", "less_equal") else (nd.inputs[1], nd.inputs[0])
@@ -395,6 +417,19 @@ def detect_all_pairs_spatial_cutoff(
                     extracted_rcut = cand_rc if extracted_rcut is None else max(extracted_rcut, cand_rc)
                 elif lhs in r_family:
                     extracted_rcut = cval if extracted_rcut is None else max(extracted_rcut, cval)
+                elif lhs.op == "divide" and len(lhs.inputs) == 2 and lhs.inputs[0] in r_family:
+                    # e.g. jax_md.soft_sphere_pair: (r / sigma) < 1.0 => r < sigma * 1.0
+                    sval = _const_scalar(lhs.inputs[1], wfeeds)
+                    if sval is not None and sval > 0.0:
+                        cand_rc = cval * sval
+                        extracted_rcut = cand_rc if extracted_rcut is None else max(extracted_rcut, cand_rc)
+                elif lhs.op == "multiply" and len(lhs.inputs) == 2:
+                    for a_in, b_in in ((lhs.inputs[0], lhs.inputs[1]), (lhs.inputs[1], lhs.inputs[0])):
+                        if a_in in r_family:
+                            sval = _const_scalar(b_in, wfeeds)
+                            if sval is not None and sval > 0.0:
+                                cand_rc = cval / sval
+                                extracted_rcut = cand_rc if extracted_rcut is None else max(extracted_rcut, cand_rc)
 
     final_rcut = float(extracted_rcut) if extracted_rcut is not None else (
         float(rcut_hint) if rcut_hint is not None else None
@@ -472,6 +507,10 @@ def lower_all_pairs_o_n2_to_o_n(
         if match.sign_j_minus_i
         else add(edge_vec, coefficients=(Fraction(-1, 1),))
     )
+    if diff_e.spec.dtype != match.diff_node.spec.dtype:
+        from generative_compiler.tensor import cast as _cast_diff
+
+        diff_e = _cast_diff(diff_e, match.diff_node.spec.dtype)
 
     def _map_shape_to_e(orig_nd: Node) -> tuple[Index, ...]:
         tail = orig_nd.spec.indices[2:]
@@ -484,7 +523,10 @@ def lower_all_pairs_o_n2_to_o_n(
             return constant((int(val),), TensorSpec((), dtype="int64", role="constant"))
         return constant((Fraction(float(val)),), TensorSpec((), dtype=dtype, role="constant"))
 
+    has_explicit_diag_zero_mask = False
+
     def _remap_const_or_static(orig_nd: Node) -> Node:
+        nonlocal has_explicit_diag_zero_mask
         # Static scalar/constant/weight broadcast to (N, N, *tail) -> broadcast to (E, *tail).
         c_val = _const_scalar(orig_nd, wfeeds)
         if c_val is not None:
@@ -495,6 +537,27 @@ def lower_all_pairs_o_n2_to_o_n(
             ):
                 return broadcast(c0, _map_shape_to_e(orig_nd), axes=())
             return c0
+        # Recognize off-diagonal-uniform (N, N) static masks (e.g. jax_md's 1 - eye(N)
+        # or ~eye(N) self-interaction masks!): every CSR edge has i != j by construction,
+        # so on the E axis these exact-simplify to their off-diagonal constant value.
+        if (
+            orig_nd.op == "input"
+            and orig_nd.attrs.get("name") in wfeeds
+            and orig_nd.spec.shape == (match.n_trace_atoms, match.n_trace_atoms)
+        ):
+            arr = np.asarray(wfeeds[orig_nd.attrs["name"]])
+            eye_m = np.eye(match.n_trace_atoms, dtype=bool)
+            off_vals = arr[~eye_m]
+            diag_vals = arr[eye_m]
+            if off_vals.size > 0 and np.all(off_vals == off_vals.flat[0]):
+                off_v = off_vals.flat[0]
+                if diag_vals.size > 0 and np.all(diag_vals == 0) and float(off_v) != 0.0:
+                    has_explicit_diag_zero_mask = True
+                c0 = _make_scalar_const(
+                    bool(off_v) if orig_nd.spec.dtype == "bool" else float(off_v),
+                    orig_nd.spec.dtype,
+                )
+                return broadcast(c0, _map_shape_to_e(orig_nd), axes=())
         if len(orig_nd.spec.shape) >= 2 and orig_nd.spec.shape[:2] == (
             match.n_trace_atoms,
             match.n_trace_atoms,
@@ -594,7 +657,9 @@ def lower_all_pairs_o_n2_to_o_n(
     probe_prog = Program({"e_ij": e_ij_edge})
     probe_evec = np.zeros((e_tr, 3), dtype=np.dtype(dt))
     probe_radii = np.full(e_tr, match.rcut * 1.5, dtype=np.float64)
-    probe_radii[0] = 0.0
+    # When an explicit (1 - eye(N)) diagonal mask already zeroed i == j in the original
+    # (N, N) graph, only probe r > rcut on the off-diagonal edge expression.
+    probe_radii[0] = match.rcut * 1.001 if has_explicit_diag_zero_mask else 0.0
     if e_tr > 1:
         probe_radii[1] = match.rcut * 1.001
     if e_tr > 2:
