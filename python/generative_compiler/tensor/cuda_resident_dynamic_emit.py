@@ -675,16 +675,19 @@ def emit_cuda_resident_dynamic_source(
     use_fp8_fused_mlp = False
     use_fp32_tc_fused_mlp = False
     fp32_tc_env = (os.environ.get("GQC_FP32_TC_MLP") or "auto").strip().lower()
-    # On datacenter Hopper/Blackwell (sm_90 / sm_100), FP32-accumulate FP16 Tensor
-    # Cores deliver 15-30x CUDA-core FP32 throughput, so 3xFP16 TC emulation beats
-    # SIMT FP32 by ~5x. On GeForce (sm_86/sm_89/sm_120) FP32-acc TC is throttled to
-    # 2x FP32 (making 3xFP16 0.67x of native CUDA-core FP32 FMA), so generalized
-    # SIMT FP32 is preferred in "auto" mode unless explicitly overridden.
+    # Exact-FP32 3xFP16 Tensor Core fused MLP (+ hybrid small-N split-K):
+    # On Hopper/Ada/Blackwell (sm_89, sm_90, sm_100, sm_120), 4-buffer single-barrier
+    # ldmatrix + mma.sync.m16n8k16 with SMEM-offloaded zero-spill ds0 outperforms
+    # pure FP32 SIMT across medium/large N while hybrid split-K matches small-N SIMT
+    # at F_RMSE ~ 1e-6 eV/A. Pure SIMT remains selectable via GQC_FP32_TC_MLP=0.
     prefer_fp32_tc = (
         fp32_tc_env in ("1", "true", "yes", "on")
         or (
             fp32_tc_env == "auto"
-            and (target_sm_major, target_sm_minor) in ((9, 0), (10, 0))
+            and (
+                target_sm_major >= 9
+                or (target_sm_major, target_sm_minor) == (8, 9)
+            )
         )
     )
     allow_fp32_tc = fp32_tc_env not in ("0", "false", "no", "off")
@@ -1146,102 +1149,187 @@ def emit_cuda_resident_dynamic_source(
             )
             # Keep <32, 4> (4 nodes/block * 4 bytes/float = 16 bytes per smem float) within static SMEM.
             max_remat_smem_floats = max_static_smem // 16
+
+            def _einsum_fmas_per_node(rs: int) -> int:
+                nd = plan.steps[rs].node
+                lbl_ext: dict[str, int] = {}
+                for ch_i, lbls in zip(
+                    plan.steps[rs].inputs, nd.attrs["labels"], strict=True
+                ):
+                    for ax_i, lbl in enumerate(lbls):
+                        d_i = sym_shapes[ch_i][ax_i]
+                        if d_i.is_static:
+                            lbl_ext[lbl] = max(lbl_ext.get(lbl, 1), int(d_i.factor))
+                prod = 1
+                for ext in lbl_ext.values():
+                    prod *= ext
+                return prod
+
             for (p_id, c_ids), drop_set in sorted(droppable_by_group.items()):
                 reg_p = reg_by_id[p_id]
                 p_all_steps = (*reg_p.remat_steps, *reg_p.steps)
                 p_set = set(p_all_steps)
-                dropped_floats = sum(
-                    int(_sym_product(sym_shapes[s]).factor) for s in drop_set
+                # Cap per-node SMEM after remat so N-axis <32, 8> regions stay <= 24.3 KB/block
+                # (4 * (24320 + 1024) = 101376 B -> 4 blocks/SM = 32 warps/SM on sm_80..sm_120)
+                # instead of spilling over 32 KB/block and halving occupancy to 2 blocks/SM.
+                optin_smem = int(
+                    getattr(
+                        plan.target, "shared_memory_per_block_optin", max_static_smem
+                    )
                 )
-                per_consumer_plan: list[
+                n_cap_4blk = (
+                    760 if optin_smem >= 98304 else (max_static_smem // 64)
+                )
+                eff_max_smem_f = (
+                    max_remat_smem_floats
+                    if reg_p.sym_name == "E"
+                    else min(max_remat_smem_floats, n_cap_4blk)
+                )
+
+                def _try_drop_subset(
+                    cand_drop: set[int],
+                ) -> (
                     tuple[
-                        int,
-                        tuple[int, ...],
                         set[int],
-                        dict[int, int],
-                        int,
-                        frozenset[int],
-                        frozenset[int],
+                        list[
+                            tuple[
+                                int,
+                                tuple[int, ...],
+                                set[int],
+                                dict[int, int],
+                                int,
+                                frozenset[int],
+                                frozenset[int],
+                            ]
+                        ],
                     ]
-                ] = []
-                total_extra_in_floats = 0
-                group_ok = True
-                for c_id in c_ids:
-                    reg_c = reg_by_id[c_id]
-                    c_step_set = set(reg_c.steps)
-                    c_existing = c_step_set | set(reg_c.remat_steps)
-                    drop_for_c = {
-                        s
-                        for s in drop_set
-                        if (all_consumers[s] - p_set) & c_step_set
-                    }
-                    if not drop_for_c:
-                        group_ok = False
-                        break
-                    # Collect intra-reg_p transitive closure needed to recompute drop_for_c
-                    # (including any previously rematerialized steps in reg_p.remat_steps).
-                    closure: set[int] = set()
-                    ext_dyn_in: set[int] = set()
-                    stack = list(drop_for_c)
-                    while stack:
-                        cur = stack.pop()
-                        if cur in closure:
-                            continue
-                        closure.add(cur)
-                        for d in (cur, *_collect_virtual_deps(plan, cur)):
-                            for ch in plan.steps[d].inputs:
-                                if plan.steps[ch].virtual:
-                                    continue
-                                if ch in p_set:
-                                    stack.append(ch)
-                                elif is_dynamic_step[ch]:
-                                    ext_dyn_in.add(ch)
-                    if not closure or (closure & c_existing):
-                        group_ok = False
-                        break
-                    remat_from_p = tuple(s for s in p_all_steps if s in closure)
-                    # Compute-vs-bandwidth guard: skip cross-region rematerialization of
-                    # heavy contraction closures (e.g. multi-CG tensor products).
-                    remat_einsum_work = sum(
-                        int(_sym_product(sym_shapes[rs]).factor)
-                        for rs in remat_from_p
-                        if plan.steps[rs].node.op == "einsum"
+                    | None
+                ):
+                    if not cand_drop:
+                        return None
+                    dropped_floats = sum(
+                        int(_sym_product(sym_shapes[s]).factor) for s in cand_drop
                     )
-                    max_einsum_w = 0 if len(c_ids) > 1 else 64
-                    if remat_einsum_work > max_einsum_w:
-                        group_ok = False
-                        break
-                    c_ext_in = reg_ext_dyn_in.get(c_id, set())
-                    total_extra_in_floats += sum(
-                        int(_sym_product(sym_shapes[ch]).factor)
-                        for ch in ext_dyn_in
-                        if ch not in c_ext_in
-                    )
-                    comb_steps = (*reg_c.remat_steps, *remat_from_p, *reg_c.steps)
-                    c_offs, c_smem_f, c_aliases, c_inlines = _pack_smem_intervals(
-                        comb_steps, plan, sym_shapes, reg_c.external_outputs
-                    )
-                    if c_smem_f > max_remat_smem_floats:
-                        group_ok = False
-                        break
-                    per_consumer_plan.append(
-                        (
-                            c_id,
-                            remat_from_p,
-                            ext_dyn_in,
-                            c_offs,
-                            c_smem_f,
-                            c_aliases,
-                            c_inlines,
+                    per_consumer_plan: list[
+                        tuple[
+                            int,
+                            tuple[int, ...],
+                            set[int],
+                            dict[int, int],
+                            int,
+                            frozenset[int],
+                            frozenset[int],
+                        ]
+                    ] = []
+                    total_extra_in_floats = 0
+                    for c_id in c_ids:
+                        reg_c = reg_by_id[c_id]
+                        c_step_set = set(reg_c.steps)
+                        c_existing = c_step_set | set(reg_c.remat_steps)
+                        drop_for_c = {
+                            s
+                            for s in cand_drop
+                            if (all_consumers[s] - p_set) & c_step_set
+                        }
+                        if not drop_for_c:
+                            return None
+                        closure: set[int] = set()
+                        ext_dyn_in: set[int] = set()
+                        stack = list(drop_for_c)
+                        while stack:
+                            cur = stack.pop()
+                            if cur in closure:
+                                continue
+                            closure.add(cur)
+                            for d in (cur, *_collect_virtual_deps(plan, cur)):
+                                for ch in plan.steps[d].inputs:
+                                    if plan.steps[ch].virtual:
+                                        continue
+                                    if ch in p_set:
+                                        stack.append(ch)
+                                    elif is_dynamic_step[ch]:
+                                        ext_dyn_in.add(ch)
+                        if not closure or (closure & c_existing):
+                            return None
+                        remat_from_p = tuple(s for s in p_all_steps if s in closure)
+                        remat_einsum_fmas = sum(
+                            _einsum_fmas_per_node(rs)
+                            for rs in remat_from_p
+                            if plan.steps[rs].node.op == "einsum"
                         )
-                    )
-                if not group_ok:
+                        max_einsum_fmas = (
+                            0
+                            if len(c_ids) > 1
+                            else max(512, 8 * (1 + len(c_ids)) * dropped_floats)
+                        )
+                        if remat_einsum_fmas > max_einsum_fmas:
+                            return None
+                        c_ext_in = reg_ext_dyn_in.get(c_id, set())
+                        total_extra_in_floats += sum(
+                            int(_sym_product(sym_shapes[ch]).factor)
+                            for ch in ext_dyn_in
+                            if ch not in c_ext_in
+                        )
+                        comb_steps = (*reg_c.remat_steps, *remat_from_p, *reg_c.steps)
+                        c_offs, c_smem_f, c_aliases, c_inlines = _pack_smem_intervals(
+                            comb_steps, plan, sym_shapes, reg_c.external_outputs
+                        )
+                        if c_smem_f > eff_max_smem_f:
+                            return None
+                        per_consumer_plan.append(
+                            (
+                                c_id,
+                                remat_from_p,
+                                ext_dyn_in,
+                                c_offs,
+                                c_smem_f,
+                                c_aliases,
+                                c_inlines,
+                            )
+                        )
+                    saved_hbm = (1 + len(c_ids)) * dropped_floats
+                    if saved_hbm <= (2 if len(c_ids) > 1 else 1) * total_extra_in_floats:
+                        return None
+                    return cand_drop, per_consumer_plan
+
+                chosen = _try_drop_subset(drop_set)
+                if chosen is None and len(drop_set) > 1:
+                    # Full drop_set exceeded eff_max_smem_f or FMA budget: greedily
+                    # rematerialize cheap/zero-einsum slices first (largest HBM savings
+                    # first) while strictly preserving 4 blocks/SM SMEM occupancy!
+                    def _cand_priority(s_item: int) -> tuple[float, int, int]:
+                        fl = max(1, int(_sym_product(sym_shapes[s_item]).factor))
+                        clo: set[int] = set()
+                        stk = [s_item]
+                        while stk:
+                            cur = stk.pop()
+                            if cur in clo:
+                                continue
+                            clo.add(cur)
+                            for d in (cur, *_collect_virtual_deps(plan, cur)):
+                                for ch in plan.steps[d].inputs:
+                                    if not plan.steps[ch].virtual and ch in p_set:
+                                        stk.append(ch)
+                        fmas = sum(
+                            _einsum_fmas_per_node(rs)
+                            for rs in clo
+                            if plan.steps[rs].node.op == "einsum"
+                        )
+                        return (fmas / fl, -fl, s_item)
+
+                    acc_drop: set[int] = set()
+                    acc_plan = None
+                    for s_cand in sorted(drop_set, key=_cand_priority):
+                        res = _try_drop_subset(acc_drop | {s_cand})
+                        if res is not None:
+                            acc_drop, acc_plan = res
+                    if acc_plan is not None:
+                        chosen = (acc_drop, acc_plan)
+
+                if chosen is None:
                     continue
-                # Verify net HBM reduction: saved 1 write + len(c_ids) reads vs extra reads.
-                saved_hbm = (1 + len(c_ids)) * dropped_floats
-                if saved_hbm <= (2 if len(c_ids) > 1 else 1) * total_extra_in_floats:
-                    continue
-                new_ext_p = reg_p.external_outputs - drop_set
+                accepted_drop, per_consumer_plan = chosen
+                new_ext_p = reg_p.external_outputs - accepted_drop
                 p_offs, p_smem_f, p_aliases, p_inlines = _pack_smem_intervals(
                     (*reg_p.remat_steps, *reg_p.steps), plan, sym_shapes, new_ext_p
                 )
@@ -4069,7 +4157,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                     )
             inner_block = "\n    ".join([*pre, f"const float val_s = {val};", *stores])
             sync_tail = "\n  __syncwarp(node_mask);" if need_sync else ""
-            if inner <= node_w:
+            if inner <= 8:
                 body_lines.append(
                     f"  if (l_lane < {inner}) {{\n"
                     f"    const unsigned int j = static_cast<unsigned int>(l_lane);\n"

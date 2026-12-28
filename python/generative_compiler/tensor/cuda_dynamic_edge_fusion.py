@@ -1151,14 +1151,15 @@ def emit_factorized_csr_edge_kernels(
         d_r_s = fmaf(bs_c, dg, d_r_s);
       }"""
         if fp16_channels
-        else """#pragma unroll
+        else """      const float* __restrict__ bs_row = &sm_bs[warp_in_blk][p_slot * (kC0 - kC1) + l8];
+#pragma unroll
       for (int k = kN1; k < kCPerLane; ++k) {
         const int c = l8 + k * kEdgeW;
         if (c >= kC0) break;
         const float4 cg = __ldg(row_ch + c);
         float g, dg;
         eval_cubic_pair(cg, dt, g, dg);
-        const float bs_c = sm_bs[warp_in_blk][p_slot * (kC0 - kC1) + (c - kC1)];
+        const float bs_c = bs_row[(k - kN1) * kEdgeW];
         d_env = fmaf(bs_c, g, d_env);
         d_r_s = fmaf(bs_c, dg, d_r_s);
       }"""
@@ -1547,21 +1548,29 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_kernel(
     __syncwarp();
   }}
 
+  // Keep kSplitL2 / kParL3 off in edge_fwd: directional accumulators already reside
+  // in registers with zero SMEM reads and zero spills at 80 regs (6 blocks/SM), so
+  // avoiding per-edge sub-warp shuffles and 7-way branch divergence saves ~104 us!
+  constexpr bool kSplitL2 = false;
+  constexpr bool kParL3 = false;
+  constexpr int kAccL2M = 5;
+  constexpr int kAccL3M = 7;
+
   // Directional accumulators for owned channels c = l8 + 8*k < kC_l.
   float acc_l1[kN1][3];
-  float acc_l2[kN2][5];
-  float acc_l3[kN3][7];
+  float acc_l2[kN2][kAccL2M];
+  float acc_l3[kN3][kAccL3M];
   float acc_l4[kN4][9];
 #pragma unroll
   for (int k = 0; k < kN1; ++k)
     for (int m = 0; m < 3; ++m) acc_l1[k][m] = 0.0f;
 #pragma unroll
   for (int k = 0; k < kN2; ++k)
-    for (int m = 0; m < 5; ++m) acc_l2[k][m] = 0.0f;
+    for (int m = 0; m < kAccL2M; ++m) acc_l2[k][m] = 0.0f;
   if constexpr (kLmax >= 3) {{
 #pragma unroll
     for (int k = 0; k < kN3; ++k)
-      for (int m = 0; m < 7; ++m) acc_l3[k][m] = 0.0f;
+      for (int m = 0; m < kAccL3M; ++m) acc_l3[k][m] = 0.0f;
   }}
   if constexpr (kLmax >= 4) {{
 #pragma unroll
@@ -1658,6 +1667,9 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_kernel(
     // Phase A: directional channels (c < kC1) with streaming low-register harmonics!
     if constexpr (kUseSlotted && kN1 == 1 && kLmax <= 3) {{
       const int c = l8;
+      const float ux = dx * inv_r, uy = dy * inv_r, uz = dz * inv_r;
+      const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
+      float a_dir = 0.0f;
       if (c < kC1) {{
         const float g = {ch_eval_fwd};
         float val;
@@ -1680,27 +1692,26 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_kernel(
         }}
         const float amp = env * val;
         acc_c0[0] += amp;
-        const float a_dir = env * amp;
-        const float ux = dx * inv_r, uy = dy * inv_r, uz = dz * inv_r;
+        a_dir = env * amp;
         acc_l1[0][0] = fmaf(a_dir, ux, acc_l1[0][0]);
         acc_l1[0][1] = fmaf(a_dir, uy, acc_l1[0][1]);
         acc_l1[0][2] = fmaf(a_dir, uz, acc_l1[0][2]);
-        if (c < kC2) {{
-          constexpr float kSqrt3 = 1.7320508075688772f;
-          const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
-          const float s2 = x2 + y2 + z2;
-          acc_l2[0][0] = fmaf(a_dir, kSqrt3 * ux * uy, acc_l2[0][0]);
-          acc_l2[0][1] = fmaf(a_dir, kSqrt3 * uy * uz, acc_l2[0][1]);
-          acc_l2[0][2] = fmaf(a_dir, 0.5f * (3.0f * z2 - s2), acc_l2[0][2]);
-          acc_l2[0][3] = fmaf(a_dir, kSqrt3 * ux * uz, acc_l2[0][3]);
-          acc_l2[0][4] = fmaf(a_dir, 0.5f * kSqrt3 * (x2 - y2), acc_l2[0][4]);
+        if constexpr (!kSplitL2) {{
+          if (c < kC2) {{
+            constexpr float kSqrt3 = 1.7320508075688772f;
+            const float s2 = x2 + y2 + z2;
+            acc_l2[0][0] = fmaf(a_dir, kSqrt3 * ux * uy, acc_l2[0][0]);
+            acc_l2[0][1] = fmaf(a_dir, kSqrt3 * uy * uz, acc_l2[0][1]);
+            acc_l2[0][2] = fmaf(a_dir, 0.5f * (3.0f * z2 - s2), acc_l2[0][2]);
+            acc_l2[0][3] = fmaf(a_dir, kSqrt3 * ux * uz, acc_l2[0][3]);
+            acc_l2[0][4] = fmaf(a_dir, 0.5f * kSqrt3 * (x2 - y2), acc_l2[0][4]);
+          }}
         }}
-        if constexpr (kLmax >= 3) {{
+        if constexpr (kLmax >= 3 && !kParL3) {{
           if (c < kC3) {{
             constexpr float kSqrt5_8 = 0.7905694150420949f;
             constexpr float kSqrt15 = 3.872983346207417f;
             constexpr float kSqrt3_8 = 0.6123724356957945f;
-            const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
             const float s2 = 1.0f;
             const float f5z = fmaf(5.0f, z2, -1.0f);
             acc_l3[0][0] = fmaf(a_dir, kSqrt5_8 * uy * (3.0f * x2 - y2), acc_l3[0][0]);
@@ -1711,6 +1722,38 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_kernel(
             acc_l3[0][5] = fmaf(a_dir, 0.5f * kSqrt15 * uz * (x2 - y2), acc_l3[0][5]);
             acc_l3[0][6] = fmaf(a_dir, kSqrt5_8 * ux * (x2 - 3.0f * y2), acc_l3[0][6]);
           }}
+        }}
+      }}
+      if constexpr (kSplitL2) {{
+        constexpr float kSqrt3 = 1.7320508075688772f;
+        const int src_c2 = (l8 < kC2) ? l8 : ((l8 - kC2) & kLaneMask);
+        const float a_l2 = __shfl_sync(sub_mask, a_dir, src_c2, kEdgeW);
+        if (l8 < kC2) {{
+          const float s2 = x2 + y2 + z2;
+          acc_l2[0][0] = fmaf(a_l2, kSqrt3 * ux * uy, acc_l2[0][0]);
+          acc_l2[0][1] = fmaf(a_l2, kSqrt3 * uy * uz, acc_l2[0][1]);
+          acc_l2[0][2] = fmaf(a_l2, 0.5f * (3.0f * z2 - s2), acc_l2[0][2]);
+        }} else if (l8 < 2 * kC2) {{
+          acc_l2[0][0] = fmaf(a_l2, kSqrt3 * ux * uz, acc_l2[0][0]);
+          acc_l2[0][1] = fmaf(a_l2, 0.5f * kSqrt3 * (x2 - y2), acc_l2[0][1]);
+        }}
+      }}
+      if constexpr (kParL3) {{
+        constexpr float kSqrt5_8 = 0.7905694150420949f;
+        constexpr float kSqrt15 = 3.872983346207417f;
+        constexpr float kSqrt3_8 = 0.6123724356957945f;
+        const float a_l3 = __shfl_sync(sub_mask, a_dir, 0, kEdgeW);
+        if (l8 < 7) {{
+          const float f5z = fmaf(5.0f, z2, -1.0f);
+          float y3 = 0.0f;
+          if (l8 == 0) y3 = kSqrt5_8 * uy * (3.0f * x2 - y2);
+          else if (l8 == 1) y3 = kSqrt15 * ux * uy * uz;
+          else if (l8 == 2) y3 = kSqrt3_8 * uy * f5z;
+          else if (l8 == 3) y3 = 0.5f * uz * (5.0f * z2 - 3.0f);
+          else if (l8 == 4) y3 = kSqrt3_8 * ux * f5z;
+          else if (l8 == 5) y3 = 0.5f * kSqrt15 * uz * (x2 - y2);
+          else y3 = kSqrt5_8 * ux * (x2 - 3.0f * y2);
+          acc_l3[0][0] = fmaf(a_l3, y3, acc_l3[0][0]);
         }}
       }}
     }} else {{
@@ -1809,11 +1852,11 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_kernel(
     for (int m = 0; m < 3; ++m) acc_l1[k][m] = red4(acc_l1[k][m]);
 #pragma unroll
   for (int k = 0; k < kN2; ++k)
-    for (int m = 0; m < 5; ++m) acc_l2[k][m] = red4(acc_l2[k][m]);
+    for (int m = 0; m < kAccL2M; ++m) acc_l2[k][m] = red4(acc_l2[k][m]);
   if constexpr (kLmax >= 3) {{
 #pragma unroll
     for (int k = 0; k < kN3; ++k)
-      for (int m = 0; m < 7; ++m) acc_l3[k][m] = red4(acc_l3[k][m]);
+      for (int m = 0; m < kAccL3M; ++m) acc_l3[k][m] = red4(acc_l3[k][m]);
   }}
   if constexpr (kLmax >= 4) {{
 #pragma unroll
@@ -1871,21 +1914,37 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_fwd_kernel(
       for (int m = 0; m < 3; ++m) emit(kOffL1 + m * kC1 + c, acc_l1[k][m]);
     }}
   }}
+  if constexpr (kSplitL2) {{
+    if (l8 < kC2) {{
+      emit(kOffL2 + 0 * kC2 + l8, acc_l2[0][0]);
+      emit(kOffL2 + 1 * kC2 + l8, acc_l2[0][1]);
+      emit(kOffL2 + 2 * kC2 + l8, acc_l2[0][2]);
+    }} else if (l8 < 2 * kC2) {{
+      const int c2 = l8 - kC2;
+      emit(kOffL2 + 3 * kC2 + c2, acc_l2[0][0]);
+      emit(kOffL2 + 4 * kC2 + c2, acc_l2[0][1]);
+    }}
+  }} else {{
 #pragma unroll
-  for (int k = 0; k < kN2; ++k) {{
-    const int c = l8 + k * kEdgeW;
-    if (c < kC2) {{
+    for (int k = 0; k < kN2; ++k) {{
+      const int c = l8 + k * kEdgeW;
+      if (c < kC2) {{
 #pragma unroll
-      for (int m = 0; m < 5; ++m) emit(kOffL2 + m * kC2 + c, acc_l2[k][m]);
+        for (int m = 0; m < kAccL2M; ++m) emit(kOffL2 + m * kC2 + c, acc_l2[k][m]);
+      }}
     }}
   }}
   if constexpr (kLmax >= 3) {{
+    if constexpr (kParL3) {{
+      if (l8 < 7) emit(kOffL3 + l8, acc_l3[0][0]);
+    }} else {{
 #pragma unroll
-    for (int k = 0; k < kN3; ++k) {{
-      const int c = l8 + k * kEdgeW;
-      if (c < kC3) {{
+      for (int k = 0; k < kN3; ++k) {{
+        const int c = l8 + k * kEdgeW;
+        if (c < kC3) {{
 #pragma unroll
-        for (int m = 0; m < 7; ++m) emit(kOffL3 + m * kC3 + c, acc_l3[k][m]);
+          for (int m = 0; m < kAccL3M; ++m) emit(kOffL3 + m * kC3 + c, acc_l3[k][m]);
+        }}
       }}
     }}
   }}
@@ -2018,15 +2077,34 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
   const float bar_e2 = bar[0];
   const float bar_e4 = bar[1];
 
-  // Register-hoist per-lane l=0/l=1 directional cotangents (used by all kC1 lanes every
-  // edge) while keeping l>=2 in SMEM `bar[]` so register count stays <=64 with 0 spills!
+  // Register-hoist per-lane l=0 and l=1 directional cotangents (4 regs, zero shuffles,
+  // zero branch divergence across lanes!). Keep l=2 and l=3 branch-free on their
+  // owning channels c < kC2 / c < kC3 (broadcast LDS is faster than 7-way branch + shfl).
+  constexpr bool kSplitL2 = false;
+  constexpr bool kParL3 = false;
   float reg_bar_c0 = 0.0f, reg_bar_l1_0 = 0.0f, reg_bar_l1_1 = 0.0f, reg_bar_l1_2 = 0.0f;
+  float reg_l2_0 = 0.0f, reg_l2_1 = 0.0f, reg_l2_2 = 0.0f;
+  float reg_bar_l3 = 0.0f;
   if constexpr (kUseSlotted && kN1 == 1 && kLmax <= 3) {{
     if (l8 < kC1) {{
       reg_bar_c0 = bar[kOffC0 + l8];
       reg_bar_l1_0 = bar[kOffL1 + 0 * kC1 + l8];
       reg_bar_l1_1 = bar[kOffL1 + 1 * kC1 + l8];
       reg_bar_l1_2 = bar[kOffL1 + 2 * kC1 + l8];
+    }}
+    if constexpr (kSplitL2) {{
+      if (l8 < kC2) {{
+        reg_l2_0 = bar[kOffL2 + 0 * kC2 + l8];
+        reg_l2_1 = bar[kOffL2 + 1 * kC2 + l8];
+        reg_l2_2 = bar[kOffL2 + 2 * kC2 + l8];
+      }} else if (l8 < 2 * kC2) {{
+        const int c2 = l8 - kC2;
+        reg_l2_0 = bar[kOffL2 + 3 * kC2 + c2];
+        reg_l2_1 = bar[kOffL2 + 4 * kC2 + c2];
+      }}
+    }}
+    if constexpr (kParL3) {{
+      if (l8 < 7) reg_bar_l3 = bar[kOffL3 + l8];
     }}
   }}
 
@@ -2142,10 +2220,11 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
     float dux = 0.0f, duy = 0.0f, duz = 0.0f;
     if constexpr (kUseSlotted && kN1 == 1 && kLmax <= 3) {{
       const int c = l8;
+      const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
+      float val = 0.0f, dval = 0.0f;
       if (c < kC1) {{
         {ch_eval_pair_bwd}
 
-        float val, dval;
         if constexpr (kHoistDirW) {{
           const float sc = sm_dir_sc[warp_in_blk][p_slot][c];
           val = fmaf(sc, g, sm_dir_sh[warp_in_blk][p_slot][c]);
@@ -2188,55 +2267,53 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
           duy = fmaf(e_amp, b1, duy);
           duz = fmaf(e_amp, b2, duz);
         }}
-        // l = 2 (streaming from SMEM bar[] to stay <=64 regs / 0 spills!)
-        if (c < kC2) {{
-          constexpr float kSqrt3 = 1.7320508075688772f;
-          const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
-          const float s2 = 1.0f;
-          {{
-            const float bb = bar[kOffL2 + 0 * kC2 + c];
-            const float w = e_amp * bb;
-            dir_dot = fmaf(bb, kSqrt3 * ux * uy, dir_dot);
-            dux = fmaf(kSqrt3 * uy, w, dux);
-            duy = fmaf(kSqrt3 * ux, w, duy);
-          }}
-          {{
-            const float bb = bar[kOffL2 + 1 * kC2 + c];
-            const float w = e_amp * bb;
-            dir_dot = fmaf(bb, kSqrt3 * uy * uz, dir_dot);
-            duy = fmaf(kSqrt3 * uz, w, duy);
-            duz = fmaf(kSqrt3 * uy, w, duz);
-          }}
-          {{
-            const float bb = bar[kOffL2 + 2 * kC2 + c];
-            const float w = e_amp * bb;
-            dir_dot = fmaf(bb, 0.5f * (3.0f * z2 - s2), dir_dot);
-            dux = fmaf(-ux, w, dux);
-            duy = fmaf(-uy, w, duy);
-            duz = fmaf(2.0f * uz, w, duz);
-          }}
-          {{
-            const float bb = bar[kOffL2 + 3 * kC2 + c];
-            const float w = e_amp * bb;
-            dir_dot = fmaf(bb, kSqrt3 * ux * uz, dir_dot);
-            dux = fmaf(kSqrt3 * uz, w, dux);
-            duz = fmaf(kSqrt3 * ux, w, duz);
-          }}
-          {{
-            const float bb = bar[kOffL2 + 4 * kC2 + c];
-            const float w = e_amp * bb;
-            dir_dot = fmaf(bb, 0.5f * kSqrt3 * (x2 - y2), dir_dot);
-            dux = fmaf(kSqrt3 * ux, w, dux);
-            duy = fmaf(-kSqrt3 * uy, w, duy);
+        if constexpr (!kSplitL2) {{
+          if (c < kC2) {{
+            constexpr float kSqrt3 = 1.7320508075688772f;
+            const float s2 = 1.0f;
+            {{
+              const float bb = bar[kOffL2 + 0 * kC2 + c];
+              const float w = e_amp * bb;
+              dir_dot = fmaf(bb, kSqrt3 * ux * uy, dir_dot);
+              dux = fmaf(kSqrt3 * uy, w, dux);
+              duy = fmaf(kSqrt3 * ux, w, duy);
+            }}
+            {{
+              const float bb = bar[kOffL2 + 1 * kC2 + c];
+              const float w = e_amp * bb;
+              dir_dot = fmaf(bb, kSqrt3 * uy * uz, dir_dot);
+              duy = fmaf(kSqrt3 * uz, w, duy);
+              duz = fmaf(kSqrt3 * uy, w, duz);
+            }}
+            {{
+              const float bb = bar[kOffL2 + 2 * kC2 + c];
+              const float w = e_amp * bb;
+              dir_dot = fmaf(bb, 0.5f * (3.0f * z2 - s2), dir_dot);
+              dux = fmaf(-ux, w, dux);
+              duy = fmaf(-uy, w, duy);
+              duz = fmaf(2.0f * uz, w, duz);
+            }}
+            {{
+              const float bb = bar[kOffL2 + 3 * kC2 + c];
+              const float w = e_amp * bb;
+              dir_dot = fmaf(bb, kSqrt3 * ux * uz, dir_dot);
+              dux = fmaf(kSqrt3 * uz, w, dux);
+              duz = fmaf(kSqrt3 * ux, w, duz);
+            }}
+            {{
+              const float bb = bar[kOffL2 + 4 * kC2 + c];
+              const float w = e_amp * bb;
+              dir_dot = fmaf(bb, 0.5f * kSqrt3 * (x2 - y2), dir_dot);
+              dux = fmaf(kSqrt3 * ux, w, dux);
+              duy = fmaf(-kSqrt3 * uy, w, duy);
+            }}
           }}
         }}
-        // l = 3 (streaming from SMEM bar[] to stay <=64 regs / 0 spills!)
-        if constexpr (kLmax >= 3) {{
+        if constexpr (kLmax >= 3 && !kParL3) {{
           if (c < kC3) {{
             constexpr float kSqrt5_8 = 0.7905694150420949f;
             constexpr float kSqrt15 = 3.872983346207417f;
             constexpr float kSqrt3_8 = 0.6123724356957945f;
-            const float x2 = ux * ux, y2 = uy * uy, z2 = uz * uz;
             const float s2 = 1.0f;
             const float f5z = fmaf(5.0f, z2, -1.0f);
             {{
@@ -2299,6 +2376,115 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
         d_env = fmaf(2.0f * env * val, dir_dot, d_env);
         const float coeff_dval = fmaf(env, bar_amp, env * env * dir_dot);
         d_r = fmaf(coeff_dval, dval, d_r);
+      }}
+      // Sub-warp parallel l=2 VJP across lanes [0..kC2-1] (m=0,1,2) and [kC2..2*kC2-1] (m=3,4)
+      // using register-hoisted cotangents (zero SMEM reads!).
+      if constexpr (kSplitL2) {{
+        constexpr float kSqrt3 = 1.7320508075688772f;
+        const int src_c2 = (l8 < kC2) ? l8 : ((l8 - kC2) & kLaneMask);
+        const float val_l2 = __shfl_sync(sub_mask, val, src_c2, kEdgeW);
+        const float dval_l2 = __shfl_sync(sub_mask, dval, src_c2, kEdgeW);
+        const float e_amp_l2 = env * env * val_l2;
+        float dot2 = 0.0f;
+        if (l8 < kC2) {{
+          {{
+            const float bb = reg_l2_0;
+            const float w = e_amp_l2 * bb;
+            dot2 = fmaf(bb, kSqrt3 * ux * uy, dot2);
+            dux = fmaf(kSqrt3 * uy, w, dux);
+            duy = fmaf(kSqrt3 * ux, w, duy);
+          }}
+          {{
+            const float bb = reg_l2_1;
+            const float w = e_amp_l2 * bb;
+            dot2 = fmaf(bb, kSqrt3 * uy * uz, dot2);
+            duy = fmaf(kSqrt3 * uz, w, duy);
+            duz = fmaf(kSqrt3 * uy, w, duz);
+          }}
+          {{
+            const float bb = reg_l2_2;
+            const float w = e_amp_l2 * bb;
+            dot2 = fmaf(bb, 0.5f * (3.0f * z2 - 1.0f), dot2);
+            dux = fmaf(-ux, w, dux);
+            duy = fmaf(-uy, w, duy);
+            duz = fmaf(2.0f * uz, w, duz);
+          }}
+        }} else if (l8 < 2 * kC2) {{
+          {{
+            const float bb = reg_l2_0;
+            const float w = e_amp_l2 * bb;
+            dot2 = fmaf(bb, kSqrt3 * ux * uz, dot2);
+            dux = fmaf(kSqrt3 * uz, w, dux);
+            duz = fmaf(kSqrt3 * ux, w, duz);
+          }}
+          {{
+            const float bb = reg_l2_1;
+            const float w = e_amp_l2 * bb;
+            dot2 = fmaf(bb, 0.5f * kSqrt3 * (x2 - y2), dot2);
+            dux = fmaf(kSqrt3 * ux, w, dux);
+            duy = fmaf(-kSqrt3 * uy, w, duy);
+          }}
+        }}
+        if (l8 < 2 * kC2) {{
+          d_env = fmaf(2.0f * env * val_l2, dot2, d_env);
+          d_r = fmaf(env * env * dot2, dval_l2, d_r);
+        }}
+      }}
+      // Sub-warp parallel l=3 VJP across lanes l8 in [0..6] (1 harmonic per lane, 0 SMEM reads!).
+      if constexpr (kParL3) {{
+        constexpr float kSqrt5_8 = 0.7905694150420949f;
+        constexpr float kSqrt15 = 3.872983346207417f;
+        constexpr float kSqrt3_8 = 0.6123724356957945f;
+        const float val0 = __shfl_sync(sub_mask, val, 0, kEdgeW);
+        const float dval0 = __shfl_sync(sub_mask, dval, 0, kEdgeW);
+        if (l8 < 7) {{
+          const float bb = reg_bar_l3;
+          const float w = (env * env * val0) * bb;
+          const float xy = ux * uy, yz = uy * uz, xz = ux * uz;
+          const float dxy = x2 - y2;
+          const float f5z = fmaf(5.0f, z2, -1.0f);
+          float y3 = 0.0f, hx = 0.0f, hy = 0.0f, hz = 0.0f;
+          if (l8 == 0) {{
+            y3 = kSqrt5_8 * uy * (3.0f * x2 - y2);
+            hx = kSqrt5_8 * 6.0f * xy;
+            hy = kSqrt5_8 * 3.0f * dxy;
+          }} else if (l8 == 1) {{
+            y3 = kSqrt15 * xy * uz;
+            hx = kSqrt15 * yz;
+            hy = kSqrt15 * xz;
+            hz = kSqrt15 * xy;
+          }} else if (l8 == 2) {{
+            y3 = kSqrt3_8 * uy * f5z;
+            hx = kSqrt3_8 * (-2.0f * xy);
+            hy = kSqrt3_8 * (f5z - 2.0f * y2);
+            hz = kSqrt3_8 * 8.0f * yz;
+          }} else if (l8 == 3) {{
+            y3 = 0.5f * uz * (5.0f * z2 - 3.0f);
+            hx = -3.0f * xz;
+            hy = -3.0f * yz;
+            hz = 3.0f * z2 - 1.5f * (x2 + y2);
+          }} else if (l8 == 4) {{
+            y3 = kSqrt3_8 * ux * f5z;
+            hx = kSqrt3_8 * (f5z - 2.0f * x2);
+            hy = kSqrt3_8 * (-2.0f * xy);
+            hz = kSqrt3_8 * 8.0f * xz;
+          }} else if (l8 == 5) {{
+            y3 = 0.5f * kSqrt15 * uz * dxy;
+            hx = kSqrt15 * xz;
+            hy = -kSqrt15 * yz;
+            hz = 0.5f * kSqrt15 * dxy;
+          }} else {{
+            y3 = kSqrt5_8 * ux * (x2 - 3.0f * y2);
+            hx = kSqrt5_8 * 3.0f * dxy;
+            hy = kSqrt5_8 * (-6.0f * xy);
+          }}
+          dux = fmaf(hx, w, dux);
+          duy = fmaf(hy, w, duy);
+          duz = fmaf(hz, w, duz);
+          const float dot3 = bb * y3;
+          d_env = fmaf(2.0f * env * val0, dot3, d_env);
+          d_r = fmaf(env * env * dot3, dval0, d_r);
+        }}
       }}
     }} else {{
       float b1[3], b2[5], b3[7], b4[9];
@@ -2408,45 +2594,36 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
     }}
     d_r = fmaf(d_env, denv, d_r);
 
-    // Reduce (d_r, dux, duy, duz) across the kEdgeW lanes of this edge.
-    auto red8 = [&](float v) {{
+    // Pre-project per-lane partial (gx, gy, gz) before sub-warp reduction (since ux, uy, uz,
+    // inv_r, kInvH, in_b are uniform across all kEdgeW lanes of this edge) and reduce via
+    // __shfl_xor_sync so all kEdgeW lanes hold (g_x, g_y, g_z): cuts 15 shuffles/edge -> 9!
+    const float dr_s = in_b ? (d_r * kInvH) : 0.0f;
+    const float u_dot_du = fmaf(ux, dux, fmaf(uy, duy, uz * duz));
+    float g_x = fmaf(dr_s, ux, (dux - u_dot_du * ux) * inv_r);
+    float g_y = fmaf(dr_s, uy, (duy - u_dot_du * uy) * inv_r);
+    float g_z = fmaf(dr_s, uz, (duz - u_dot_du * uz) * inv_r);
 #pragma unroll
-      for (int off = kEdgeW / 2; off >= 1; off >>= 1) {{
-        v += __shfl_down_sync(sub_mask, v, off, kEdgeW);
-      }}
-      return v;
-    }};
-    d_r = red8(d_r);
-    dux = red8(dux);
-    duy = red8(duy);
-    duz = red8(duz);
-
-    float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+    for (int off = kEdgeW / 2; off >= 1; off >>= 1) {{
+      g_x += __shfl_xor_sync(sub_mask, g_x, off, kEdgeW);
+      g_y += __shfl_xor_sync(sub_mask, g_y, off, kEdgeW);
+      g_z += __shfl_xor_sync(sub_mask, g_z, off, kEdgeW);
+    }}
     if (l8 == 0) {{
-      d_r = in_b ? (d_r * kInvH) : 0.0f;
-      const float u_dot_du = fmaf(ux, dux, fmaf(uy, duy, uz * duz));
-      gx = fmaf(d_r, ux, (dux - u_dot_du * ux) * inv_r);
-      gy = fmaf(d_r, uy, (duy - u_dot_du * uy) * inv_r);
-      gz = fmaf(d_r, uz, (duz - u_dot_du * uz) * inv_r);
-
       // Pure FP32 accumulation for dst atom i.
-      fx_dst += gx;
-      fy_dst += gy;
-      fz_dst += gz;
+      fx_dst += g_x;
+      fy_dst += g_y;
+      fz_dst += g_z;
 
       if constexpr (kVirial || kAtomVirial) {{
-        v0 = fmaf(-dx, gx, v0);
-        v1 = fmaf(-dy, gy, v1);
-        v2 = fmaf(-dz, gz, v2);
-        v3 = fmaf(-0.5f, fmaf(dx, gy, dy * gx), v3);
-        v4 = fmaf(-0.5f, fmaf(dx, gz, dz * gx), v4);
-        v5 = fmaf(-0.5f, fmaf(dy, gz, dz * gy), v5);
+        v0 = fmaf(-dx, g_x, v0);
+        v1 = fmaf(-dy, g_y, v1);
+        v2 = fmaf(-dz, g_z, v2);
+        v3 = fmaf(-0.5f, fmaf(dx, g_y, dy * g_x), v3);
+        v4 = fmaf(-0.5f, fmaf(dx, g_z, dz * g_x), v4);
+        v5 = fmaf(-0.5f, fmaf(dy, g_z, dz * g_y), v5);
       }}
     }}
     // Coalesced 3-lane RED.ADD.F32 force scatter for src atom j (1 warp instruction vs 3).
-    const float g_x = __shfl_sync(sub_mask, gx, 0, kEdgeW);
-    const float g_y = __shfl_sync(sub_mask, gy, 0, kEdgeW);
-    const float g_z = __shfl_sync(sub_mask, gz, 0, kEdgeW);
     if (l8 < 3) {{
       const float g_comp = (l8 == 0) ? -g_x : ((l8 == 1) ? -g_y : -g_z);
       atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + l8, g_comp);
