@@ -376,6 +376,8 @@ class JaxprLowerer:
             self.closed_jaxpr.consts,
             args,
         )
+        for val in outs:
+            _reject_leaked_int_shift(val)
         if len(outs) == 1:
             return outs[0]
         return tuple(outs)
