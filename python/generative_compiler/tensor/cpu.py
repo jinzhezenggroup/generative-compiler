@@ -170,23 +170,27 @@ def _cpu_codegen_policy(program: Program) -> str:
     provenance = program.provenance
     diagnostics = provenance.get("optimizer_diagnostics", {})
     preparation = provenance.get("production_preparation", {})
+    math_opt = provenance.get("math_optimization")
     if not isinstance(diagnostics, Mapping) or not isinstance(preparation, Mapping):
         raise TypeError("invalid TensorIR compiler policy provenance")
-    return canonical_hash(
-        {
-            "schema": "generativeqc.tensor.cpu-codegen-policy.v1",
-            "disabled_passes": diagnostics.get("disabled_passes", []),
-            "stopped_after": diagnostics.get("stopped_after"),
-            "preserve_reduction_order": preparation.get(
-                "preserve_reduction_order", False
-            ),
-            "precision": {
-                key: value
-                for key, value in sorted(provenance.items())
-                if key.startswith("precision_")
-            },
-        }
-    )
+    if math_opt is not None and not isinstance(math_opt, Mapping):
+        raise TypeError("invalid TensorIR math optimization provenance")
+    payload: dict[str, typing.Any] = {
+        "schema": "generativeqc.tensor.cpu-codegen-policy.v1",
+        "disabled_passes": diagnostics.get("disabled_passes", []),
+        "stopped_after": diagnostics.get("stopped_after"),
+        "preserve_reduction_order": preparation.get(
+            "preserve_reduction_order", False
+        ),
+        "precision": {
+            key: value
+            for key, value in sorted(provenance.items())
+            if key.startswith("precision_")
+        },
+    }
+    if math_opt is not None:
+        payload["math_optimization_cache_identity"] = math_opt.get("cache_identity")
+    return canonical_hash(payload)
 
 
 def _cpu_compilation_identity(program: Program, source: str) -> str:

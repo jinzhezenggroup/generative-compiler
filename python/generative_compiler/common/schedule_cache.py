@@ -57,6 +57,7 @@ class ScheduleCacheKey:
     expected_replays: int
     precision_signature: str
     provider_versions: tuple[tuple[str, str], ...]
+    math_policy_identity: str | None = None
 
     def __post_init__(self) -> None:
         _nonempty_str(self.scientific_hash, "scientific_hash")
@@ -65,6 +66,8 @@ class ScheduleCacheKey:
         _nonempty_str(self.target_identity, "target_identity")
         _nonempty_str(self.shape_bucket, "shape_bucket")
         _nonempty_str(self.precision_signature, "precision_signature")
+        if self.math_policy_identity is not None:
+            _nonempty_str(self.math_policy_identity, "math_policy_identity")
         if type(self.expected_replays) is not int or self.expected_replays < 1:
             raise ValueError("expected_replays must be a positive integer")
         pairs = tuple(
@@ -76,7 +79,7 @@ class ScheduleCacheKey:
         object.__setattr__(self, "provider_versions", pairs)
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": _KEY_SCHEMA,
             "scientific_hash": self.scientific_hash,
             "semantic_identity": self.semantic_identity,
@@ -87,6 +90,9 @@ class ScheduleCacheKey:
             "precision_signature": self.precision_signature,
             "provider_versions": [list(pair) for pair in self.provider_versions],
         }
+        if self.math_policy_identity is not None:
+            payload["math_policy_identity"] = self.math_policy_identity
+        return payload
 
     @property
     def digest(self) -> str:
@@ -101,6 +107,7 @@ def build_schedule_cache_key(
     *,
     expected_replays: int = 1,
     shape_bucket: str = "default",
+    math_policy_identity: str | None = None,
 ) -> ScheduleCacheKey:
     """Derive a deterministic :class:`ScheduleCacheKey` from typed lowering inputs."""
     target_identity = canonical_hash(asdict(target))
@@ -125,6 +132,7 @@ def build_schedule_cache_key(
         expected_replays=expected_replays,
         precision_signature=precision_signature,
         provider_versions=tuple(sorted(provider_versions.items())),
+        math_policy_identity=math_policy_identity,
     )
 
 

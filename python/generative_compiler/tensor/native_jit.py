@@ -1198,6 +1198,12 @@ def compile_and_load(
     cdir.mkdir(parents=True, exist_ok=True)
     ccache = shutil.which("ccache")
     tensor_inc = str(asset_path("src/tensor"))
+    math_opt_prov = program.provenance.get("math_optimization")
+    math_cache_id = (
+        math_opt_prov.get("cache_identity")
+        if isinstance(math_opt_prov, Mapping)
+        else None
+    )
 
     if backend == "cpu":
         from .cpu_resident_emit import CpuResidentBundle
@@ -1216,6 +1222,9 @@ def compile_and_load(
         runtime_hdr = Path(tensor_inc) / "cpu_resident_runtime.hpp"
         if runtime_hdr.is_file():
             h.update(runtime_hdr.read_bytes())
+        if isinstance(math_cache_id, str):
+            h.update(b"\0math:")
+            h.update(math_cache_id.encode("utf-8"))
         h.update(source_text.encode("utf-8"))
         build_key = h.hexdigest()[:24]
 
@@ -1271,6 +1280,9 @@ def compile_and_load(
         h.update(nvcc.encode("utf-8"))
         h.update(",".join(arch_flags).encode("utf-8"))
         h.update(b"cusolver" if uses_cusolver else b"nocs")
+        if isinstance(math_cache_id, str):
+            h.update(b"\0math:")
+            h.update(math_cache_id.encode("utf-8"))
         h.update(source_text.encode("utf-8"))
         build_key = h.hexdigest()[:24]
 

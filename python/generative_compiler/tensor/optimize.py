@@ -2730,6 +2730,8 @@ def optimize(
     allow_algebraic_contraction_rewrites: bool | None = None,
     disabled_passes: typing.Any = (),
     stop_after: str | None = None,
+    math_policy: typing.Any = None,
+    math_domain: typing.Any = None,
 ) -> Program:
     """Run the TensorIR pipeline with explicit diagnostic bisection controls.
 
@@ -2790,6 +2792,19 @@ def optimize(
         result, post_reassociation_stats = _value_number(result)
         value_numbering_diagnostics.append(post_reassociation_stats)
         result = rewrite(result, "dead_nodes")
+    if math_policy is not None:
+        from .math_ir import optimize_tensor_math
+
+        result, _ = optimize_tensor_math(
+            result,
+            domain=math_domain,
+            policy=math_policy,
+            stage="optimize",
+        )
+        if not diagnostic_bisection:
+            result, post_math_stats = _value_number(result)
+            value_numbering_diagnostics.append(post_math_stats)
+            result = rewrite(result, "dead_nodes")
     complexity_diagnostics = None
     if reassociate_contractions:
         complexity_diagnostics = {
