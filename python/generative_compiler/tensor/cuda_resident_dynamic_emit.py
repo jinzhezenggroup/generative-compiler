@@ -904,10 +904,33 @@ def emit_cuda_resident_dynamic_source(
         if i not in pinned_load_time_static and depends_on_dyn_input[i]
     )
 
+    def _is_immutable_load_time_static(step_idx: int) -> bool:
+        """Return True iff ``step_idx`` is an immutable load-time weight/constant.
+
+        Trainable/mutable runtime-supplied parameters (absent from ``static_names``
+        or marked ``differentiable=True``) must never be packed into load-time
+        device arenas such as ``csr_spline_arena`` or ``mlp_wt_arena``.
+        """
+        return (
+            step_idx in static_offsets
+            and not depends_on_runtime_input[step_idx]
+            and not plan.steps[step_idx].node.spec.differentiable
+        )
+
     # 1. Detect factorized CSR edge fusion (E->N forward + N->E backward).
     csr_match: FactorizedCsrEdgeMatch | None = None
     if enable_csr_edge_fusion and "N" in sym_ids and "E" in sym_ids:
-        csr_match = match_factorized_csr_edge_regions(plan, sym_shapes)
+        cand_csr = match_factorized_csr_edge_regions(plan, sym_shapes)
+        if cand_csr is not None:
+            csr_table_steps = [
+                cand_csr.spline_coeffs_step,
+                cand_csr.scale_table_step,
+                cand_csr.shift_table_step,
+            ]
+            if cand_csr.mix_table_step is not None:
+                csr_table_steps.append(cand_csr.mix_table_step)
+            if all(_is_immutable_load_time_static(s) for s in csr_table_steps):
+                csr_match = cand_csr
     csr_absorbed = csr_match.absorbed_steps if csr_match is not None else frozenset()
 
     # 1b. Detect generic bilinear-spline edge scatter/gather regions (MACE, SeA,
@@ -1168,6 +1191,15 @@ def emit_cuda_resident_dynamic_source(
             csr_absorbed,
             max_layers=6,
         )
+        if cand_mlp is not None:
+            mlp_weight_steps = [cand_mlp.w_out_step]
+            if cand_mlp.b_out_step is not None:
+                mlp_weight_steps.append(cand_mlp.b_out_step)
+            for layer in cand_mlp.layers:
+                mlp_weight_steps.append(layer.weight_step)
+                mlp_weight_steps.append(layer.bias_step)
+            if not all(_is_immutable_load_time_static(s) for s in mlp_weight_steps):
+                cand_mlp = None
         if cand_mlp is not None:
             mlp_decision = select_fused_mlp_implementation(
                 cand_mlp,
