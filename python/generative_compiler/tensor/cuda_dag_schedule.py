@@ -13,10 +13,36 @@ import typing
 from collections import deque
 from dataclasses import dataclass
 
+FP16_SCRATCH_RESOURCE = "__fp16_scratch__"
+
 
 @dataclass(frozen=True)
 class DagOp:
-    """One schedulable GPU operation in program order."""
+    """One schedulable GPU operation in program order.
+
+    ``writes`` and ``reads`` track logical tensor buffers (dynamic slot IDs or
+    ``("static_range", start, end)`` byte intervals) used for hazard tracking
+    and chunk accumulation checks.
+
+    Shared ephemeral FP16/BF16 scratch accesses and coalescing barriers are
+    recorded explicitly on each operation rather than inferred from emitted C++
+    text:
+
+    - ``reads_scratch``: True when this operation consumes a value written to
+      ``fp16_scratch`` by an earlier operation.
+    - ``writes_scratch``: True when this operation writes into ``fp16_scratch``
+      (either overwriting offset 0 or casting an operand into a disjoint upper
+      slice). Simultaneous ``reads_scratch=True`` and ``writes_scratch=True``
+      is supported (e.g., dynamic batched GEMM reusing ``a16`` from scratch
+      while casting ``b16`` into an aligned slice).
+    - ``scratch_producer_op``: Program-order op index of the upstream scratch
+      producer consumed when ``reads_scratch=True`` (remapped across
+      reordering by :func:`remap_reordered_dag_ops`).
+    - ``coalescing_barrier``: True when the operation uses external/library
+      scratch or side-channel state (e.g., cuSOLVER, CSR/BSS, fused MLP,
+      im2col, or ``d_linalg_err``) and must not be crossed during symbolic
+      coalescing.
+    """
 
     op_id: int
     writes: tuple[typing.Any, ...]
@@ -24,6 +50,10 @@ class DagOp:
     uses_cublas: bool = False
     cost: int = 1
     force_lane0: bool = False
+    reads_scratch: bool = False
+    writes_scratch: bool = False
+    scratch_producer_op: int | None = None
+    coalescing_barrier: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,14 +94,99 @@ def _resource_conflict(
 
 
 def _default_hazard(a: DagOp, b: DagOp) -> bool:
-    """Return True if two operations conflict on shared logical or byte-range resources."""
+    """Return True if two operations conflict on shared buffers, cuBLAS, or scratch."""
     if a.uses_cublas and b.uses_cublas:
+        return True
+    if (a.writes_scratch and (b.writes_scratch or b.reads_scratch)) or (
+        b.writes_scratch and a.reads_scratch
+    ):
         return True
     return (
         _resource_conflict(a.writes, b.writes)
         or _resource_conflict(a.writes, b.reads)
         or _resource_conflict(b.writes, a.reads)
     )
+
+
+def effective_scratch_producer(ops: typing.Sequence[DagOp], idx: int) -> int | None:
+    """Return the upstream producer op index for a scratch-reading op.
+
+    Prefers the explicit ``scratch_producer_op`` recorded during lowering. If a
+    caller constructs ``DagOp(..., reads_scratch=True)`` without an explicit
+    producer index, falls back to the nearest preceding ``writes_scratch`` op.
+    """
+    op = ops[idx]
+    if not op.reads_scratch:
+        return None
+    if op.scratch_producer_op is not None:
+        return op.scratch_producer_op
+    for prev_i in range(idx - 1, -1, -1):
+        if ops[prev_i].writes_scratch:
+            return prev_i
+    return None
+
+
+def prepare_coalesce_targets(
+    ops: typing.Sequence[DagOp],
+    op_syms: typing.Sequence[str | None],
+    op_kinds: typing.Sequence[str],
+) -> tuple[list[str | None], list[str]]:
+    """Compute per-op coalescing symbols and kinds from structured scratch metadata.
+
+    A scratch consumer participates in its chunk symbol cluster iff its
+    effective scratch producer belongs to the same chunk symbol; otherwise it
+    stays grouped outside the target symbol cluster alongside its producer.
+    """
+    coal_syms: list[str | None] = []
+    coal_kinds: list[str] = []
+    for idx, (op, cs, ck) in enumerate(zip(ops, op_syms, op_kinds, strict=True)):
+        if op.reads_scratch:
+            prod = effective_scratch_producer(ops, idx)
+            if prod is None or op_syms[prod] != cs:
+                coal_syms.append(None)
+                coal_kinds.append("none")
+                continue
+        coal_syms.append(cs)
+        coal_kinds.append(ck)
+    return coal_syms, coal_kinds
+
+
+def remap_reordered_dag_ops(
+    ops: typing.Sequence[DagOp],
+    perm: typing.Sequence[int],
+) -> list[DagOp]:
+    """Apply ``perm`` to ``ops``, reindexing ``op_id`` and ``scratch_producer_op``.
+
+    Keeps all structured resource, scratch, and barrier metadata attached to
+    each operation across dependency-preserving reorderings.
+    """
+    old_to_new = {old_i: new_i for new_i, old_i in enumerate(perm)}
+    reordered: list[DagOp] = []
+    for new_i, old_k in enumerate(perm):
+        op = ops[old_k]
+        new_prod: int | None = None
+        if op.scratch_producer_op is not None:
+            new_prod = old_to_new[op.scratch_producer_op]
+            if new_prod >= new_i:
+                raise ValueError(
+                    "Reordering violated scratch producer dependency: "
+                    f"producer {new_prod} >= consumer {new_i}"
+                )
+        reordered.append(
+            DagOp(
+                op_id=new_i,
+                writes=op.writes,
+                reads=op.reads,
+                uses_cublas=op.uses_cublas,
+                cost=op.cost,
+                force_lane0=op.force_lane0,
+                reads_scratch=op.reads_scratch,
+                writes_scratch=op.writes_scratch,
+                scratch_producer_op=new_prod,
+                coalescing_barrier=op.coalescing_barrier,
+            )
+        )
+    return reordered
 
 
 def schedule_cuda_dag_lanes(
@@ -229,11 +344,23 @@ def coalesce_symbolic_dag_ops(
     if n <= 2 or not any(s == target_sym for s in op_syms):
         return list(range(n))
 
-    # Partition [0, n) at full scheduling barriers so no op ever crosses one.
+    # Partition [0, n) at full scheduling barriers (explicit barrier set,
+    # op.coalescing_barrier, or opaque side-effecting ops with no tracked
+    # buffer or scratch accesses) so no op ever crosses a barrier.
+    effective_barriers = set(barriers)
+    for idx, op in enumerate(ops):
+        if op.coalescing_barrier or (
+            not op.writes
+            and not op.reads
+            and not op.reads_scratch
+            and not op.writes_scratch
+        ):
+            effective_barriers.add(idx)
+
     intervals: list[tuple[int, int]] = []
     cur_lo = 0
     for idx in range(n):
-        if idx in barriers:
+        if idx in effective_barriers:
             if cur_lo < idx:
                 intervals.append((cur_lo, idx))
             intervals.append((idx, idx + 1))
@@ -264,8 +391,22 @@ def coalesce_symbolic_dag_ops(
         for loc_i in range(m):
             gi = lo + loc_i
             op = ops[gi]
-            w_keys = op.writes + (extra_rw[gi][0] if extra_rw is not None else ())
-            r_keys = op.reads + (extra_rw[gi][1] if extra_rw is not None else ())
+            scr_w = (FP16_SCRATCH_RESOURCE,) if op.writes_scratch else ()
+            scr_r = (FP16_SCRATCH_RESOURCE,) if op.reads_scratch else ()
+            w_keys = (
+                op.writes + scr_w + (extra_rw[gi][0] if extra_rw is not None else ())
+            )
+            r_keys = (
+                op.reads + scr_r + (extra_rw[gi][1] if extra_rw is not None else ())
+            )
+
+            # Explicit scratch producer dependency inside the same barrier interval.
+            if (
+                op.reads_scratch
+                and op.scratch_producer_op is not None
+                and lo <= op.scratch_producer_op < hi
+            ):
+                _add_edge(op.scratch_producer_op - lo, loc_i)
 
             # RAW edges from prior writers of each read key.
             for k in r_keys:
@@ -404,3 +545,100 @@ def coalesce_symbolic_dag_ops(
 
     assert len(perm) == n
     return perm
+
+
+def select_chunked_segments(
+    ops: typing.Sequence[DagOp],
+    op_syms: typing.Sequence[str | None],
+    op_kinds: typing.Sequence[str],
+    *,
+    target_sym: str,
+    target_sid: int,
+    dyn_slot_specs: typing.Sequence[tuple[int, int, int, int]],
+    pinned_full_slots: typing.AbstractSet[int],
+    slot_op_first: typing.Mapping[int, int],
+    slot_op_last: typing.Mapping[int, int],
+    min_seg_bpu: int,
+) -> list[tuple[int, int, set[int], int]]:
+    """Select maximal contiguous L2-chunkable segments for ``target_sym``.
+
+    Operates exclusively on structured ``DagOp`` resource and scratch metadata
+    (never inspecting emitted C++ statement strings) to guarantee:
+    - A scratch consumer (``reads_scratch=True``, including mixed read+write
+      ops) never starts a chunk and can only join a chunk that already contains
+      its effective scratch producer.
+    - No scratch producer inside ``[seg_lo, seg_hi]`` is separated from any
+      downstream consumer ``c > seg_hi`` whose effective scratch producer lies
+      inside ``[seg_lo, seg_hi]`` (trimmed to a fixed point).
+    """
+    n_ops = len(ops)
+    producers = [effective_scratch_producer(ops, k) for k in range(n_ops)]
+    segs: list[tuple[int, int, set[int], int]] = []
+    idx_op = 0
+    while idx_op < n_ops:
+        if op_syms[idx_op] != target_sym or ops[idx_op].reads_scratch:
+            idx_op += 1
+            continue
+        seg_lo = idx_op
+        accum_targets: list[typing.Any] = []
+        written_targets: list[typing.Any] = []
+        while idx_op < n_ops:
+            if op_syms[idx_op] != target_sym:
+                break
+            op_k = ops[idx_op]
+            if op_k.reads_scratch:
+                prod_k = producers[idx_op]
+                if prod_k is None or prod_k < seg_lo or prod_k >= idx_op:
+                    break
+            ck_k = op_kinds[idx_op]
+            acc_t = tuple(accum_targets)
+            # Never read an accumulating target inside the same chunked segment,
+            # and never write the same accumulating target twice in one segment.
+            if acc_t and _resource_conflict(op_k.reads, acc_t):
+                break
+            if ck_k == "accum" and _resource_conflict(
+                op_k.writes, acc_t + tuple(written_targets)
+            ):
+                break
+            if ck_k != "accum" and acc_t and _resource_conflict(op_k.writes, acc_t):
+                break
+            if ck_k == "accum":
+                accum_targets.extend(op_k.writes)
+            written_targets.extend(op_k.writes)
+            idx_op += 1
+
+        seg_hi = idx_op - 1
+        # Fixed-point trim: never leave a scratch producer inside [seg_lo, seg_hi]
+        # when any later op c > seg_hi consumes scratch produced inside [seg_lo, seg_hi].
+        while seg_hi >= seg_lo:
+            escaped_prod: int | None = None
+            for c_idx in range(seg_hi + 1, n_ops):
+                if not ops[c_idx].reads_scratch:
+                    continue
+                prod_c = producers[c_idx]
+                if prod_c is not None and seg_lo <= prod_c <= seg_hi:
+                    if escaped_prod is None or prod_c < escaped_prod:
+                        escaped_prod = prod_c
+            if escaped_prod is None:
+                break
+            seg_hi = escaped_prod - 1
+
+        if seg_hi < idx_op - 1:
+            idx_op = max(seg_lo + 1, seg_hi + 1)
+
+        if seg_hi > seg_lo:
+            local_sl: set[int] = set()
+            local_bpu = 0
+            for sl_id_c, (sid_c, bpu_c, _, _) in enumerate(dyn_slot_specs):
+                if (
+                    sid_c == target_sid
+                    and sl_id_c not in pinned_full_slots
+                    and sl_id_c in slot_op_first
+                    and seg_lo <= slot_op_first[sl_id_c]
+                    and slot_op_last[sl_id_c] <= seg_hi
+                ):
+                    local_sl.add(sl_id_c)
+                    local_bpu += bpu_c
+            if local_bpu >= min_seg_bpu:
+                segs.append((seg_lo, seg_hi, local_sl, local_bpu))
+    return segs
