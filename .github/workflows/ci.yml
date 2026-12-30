@@ -25,8 +25,8 @@ jobs:
     env:
       # Isolate per-runner native JIT and sccache directories for GitHub Actions caching
       # and avoid BLAS/OpenMP thread oversubscription across pytest-xdist workers.
-      GENERATIVE_COMPILER_JIT_CACHE_DIR: ${{ runner.temp }}/gc-jit-cache
-      GENERATIVEQC_JIT_SCCACHE_ROOT: ${{ runner.temp }}/gc-sccache-jit
+      GENERATIVE_COMPILER_JIT_CACHE_DIR: /tmp/gc-jit-cache
+      GENERATIVEQC_JIT_SCCACHE_ROOT: /tmp/gc-sccache-jit
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
@@ -67,8 +67,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ${{ runner.temp }}/gc-jit-cache
-            ${{ runner.temp }}/gc-sccache-jit
+            ${{ env.GENERATIVE_COMPILER_JIT_CACHE_DIR }}
+            ${{ env.GENERATIVEQC_JIT_SCCACHE_ROOT }}
           key: native-jit-${{ runner.os }}-core-py${{ matrix.python-version }}-${{ hashFiles('python/generative_compiler/tensor/*.py', 'python/generative_compiler/common/compiler_cache.py', 'src/tensor/**', 'include/**') }}
           restore-keys: |
             native-jit-${{ runner.os }}-core-py${{ matrix.python-version }}-
@@ -98,8 +98,8 @@ jobs:
   frontend-tests:
     runs-on: ubuntu-latest
     env:
-      GENERATIVE_COMPILER_JIT_CACHE_DIR: ${{ runner.temp }}/gc-jit-cache
-      GENERATIVEQC_JIT_SCCACHE_ROOT: ${{ runner.temp }}/gc-sccache-jit
+      GENERATIVE_COMPILER_JIT_CACHE_DIR: /tmp/gc-jit-cache
+      GENERATIVEQC_JIT_SCCACHE_ROOT: /tmp/gc-sccache-jit
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
@@ -138,8 +138,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ${{ runner.temp }}/gc-jit-cache
-            ${{ runner.temp }}/gc-sccache-jit
+            ${{ env.GENERATIVE_COMPILER_JIT_CACHE_DIR }}
+            ${{ env.GENERATIVEQC_JIT_SCCACHE_ROOT }}
           key: native-jit-${{ runner.os }}-frontend-py3.12-${{ hashFiles('python/generative_compiler/tensor/*.py', 'python/generative_compiler/common/compiler_cache.py', 'src/tensor/**', 'include/**') }}
           restore-keys: |
             native-jit-${{ runner.os }}-frontend-py3.12-
