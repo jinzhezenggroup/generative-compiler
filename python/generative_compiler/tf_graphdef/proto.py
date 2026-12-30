@@ -396,9 +396,7 @@ def _parse_tensor_shape(buf: memoryview, start: int, end: int) -> TfTensorShape:
     return TfTensorShape(dims=tuple(dims), unknown_rank=unknown_rank)
 
 
-def _broadcast_tf_values(
-    vals: np.ndarray, shape: tuple[int, ...]
-) -> np.ndarray:
+def _broadcast_tf_values(vals: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
     """Apply TensorFlow's TensorProto repeat-last-element rule for short ``*_val`` lists."""
     expected = int(math.prod(shape)) if shape else 1
     if vals.size == expected:
@@ -421,7 +419,9 @@ def _broadcast_tf_values(
     return vals[:expected].reshape(shape)
 
 
-def _decode_tf_string_content(content: memoryview, shape: tuple[int, ...]) -> np.ndarray:
+def _decode_tf_string_content(
+    content: memoryview, shape: tuple[int, ...]
+) -> np.ndarray:
     """Decode TF ``DT_STRING`` ``tensor_content`` (varint-length-prefixed bytes)."""
     items: list[bytes] = []
     pos = 0
@@ -479,7 +479,9 @@ def _parse_tensor_proto(buf: memoryview, start: int, end: int) -> np.ndarray:
             if wt == 0:
                 int_vals.append(_to_signed32(s))
             elif wt == 2:
-                int_vals.extend(_to_signed32(v) for v in _read_packed_varints(buf, s, e))
+                int_vals.extend(
+                    _to_signed32(v) for v in _read_packed_varints(buf, s, e)
+                )
         elif fnum == 8 and wt == 2:
             string_vals.append(bytes(buf[s:e]))
         elif fnum == 9:
@@ -791,7 +793,9 @@ def parse_graph_def(data: bytes | bytearray | memoryview) -> TfGraphDef:
     return TfGraphDef(nodes=tuple(nodes), functions=functions)
 
 
-def load_graph_def(source: TfGraphDef | bytes | bytearray | str | Path | typing.Any) -> TfGraphDef:
+def load_graph_def(
+    source: TfGraphDef | bytes | bytearray | str | Path | typing.Any,
+) -> TfGraphDef:
     """Load a :class:`TfGraphDef` from a ``.pb`` file, bytes, or live TF graph object.
 
     Accepts:
@@ -890,7 +894,9 @@ def _encode_tensor_proto(arr: np.ndarray) -> bytes:
     )
 
 
-def _encode_name_attr_list(val: str | tuple[str, typing.Mapping[str, TfAttrValue]]) -> bytes:
+def _encode_name_attr_list(
+    val: str | tuple[str, typing.Mapping[str, TfAttrValue]],
+) -> bytes:
     if isinstance(val, str):
         fn_name, fn_attrs = val, {}
     else:
@@ -997,9 +1003,13 @@ def _encode_node_def(node: TfNodeDef) -> bytes:
 def _encode_function_def(fn: TfFunctionDef) -> bytes:
     sig_parts = [_encode_len_delim(1, fn.name.encode("utf-8"))]
     for arg in fn.input_args:
-        sig_parts.append(_encode_len_delim(2, _encode_len_delim(1, arg.encode("utf-8"))))
+        sig_parts.append(
+            _encode_len_delim(2, _encode_len_delim(1, arg.encode("utf-8")))
+        )
     for arg in fn.output_args:
-        sig_parts.append(_encode_len_delim(3, _encode_len_delim(1, arg.encode("utf-8"))))
+        sig_parts.append(
+            _encode_len_delim(3, _encode_len_delim(1, arg.encode("utf-8")))
+        )
     parts = [_encode_len_delim(1, b"".join(sig_parts))]
     for nd in fn.nodes:
         parts.append(_encode_len_delim(3, _encode_node_def(nd)))

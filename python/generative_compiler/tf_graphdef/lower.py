@@ -190,6 +190,7 @@ def inspect_unsupported_ops(
         parse_tensor_name(k)[0] for k in (node_overrides or {})
     }
     supported = SUPPORTED_TF_OPS | set(custom_op_handlers or {})
+
     def _scan_graph(
         cur_graph: TfGraphDef,
         cur_outputs: list[str],
@@ -616,7 +617,9 @@ class TfGraphDefLowerer:
         if self.float_dtype_override is not None and np.issubdtype(
             arr.dtype, np.floating
         ):
-            target = np.float64 if self.float_dtype_override == "float64" else np.float32
+            target = (
+                np.float64 if self.float_dtype_override == "float64" else np.float32
+            )
             return np.asarray(arr, dtype=target)
         return arr
 
@@ -658,9 +661,7 @@ class TfGraphDefLowerer:
             eff_dt = self.resolve_float_dtype(dtype)
         return tr.asarray(arr, dtype=eff_dt)
 
-    def make_dynamic_zeros(
-        self, shape: tuple[int, ...], dtype: str
-    ) -> SymbolicArray:
+    def make_dynamic_zeros(self, shape: tuple[int, ...], dtype: str) -> SymbolicArray:
         """Construct a zero buffer that preserves dynamic symbolic axes when available."""
         tr = self.tracer
         eff_dt = self.resolve_float_dtype(dtype)
@@ -670,9 +671,7 @@ class TfGraphDefLowerer:
         for ax, ext in enumerate(shape):
             anchor = self._zero_anchor_by_extent.get(int(ext))
             if anchor is not None:
-                a_dt = (
-                    tr.astype(anchor, eff_dt) if anchor.dtype != eff_dt else anchor
-                )
+                a_dt = tr.astype(anchor, eff_dt) if anchor.dtype != eff_dt else anchor
                 view_shape = tuple(
                     int(ext) if i == ax else 1 for i in range(len(shape))
                 )
@@ -811,9 +810,11 @@ class TfGraphDefLowerer:
 
         if op == "Range":
             t_idx = node.attr_type("Tidx", TfDataType.DT_INVALID)
-            if t_idx in (TfDataType.DT_FLOAT, TfDataType.DT_DOUBLE, TfDataType.DT_HALF) or any(
-                np.issubdtype(_as_np(v).dtype, np.floating) for v in invals[:3]
-            ):
+            if t_idx in (
+                TfDataType.DT_FLOAT,
+                TfDataType.DT_DOUBLE,
+                TfDataType.DT_HALF,
+            ) or any(np.issubdtype(_as_np(v).dtype, np.floating) for v in invals[:3]):
                 start_f = float(_as_np(invals[0]).reshape(()).item())
                 limit_f = float(_as_np(invals[1]).reshape(()).item())
                 delta_f = float(_as_np(invals[2]).reshape(()).item())
@@ -1023,7 +1024,9 @@ class TfGraphDefLowerer:
         if op in ("Gather", "GatherV2"):
             params = invals[0]
             indices = invals[1]
-            axis = _static_int(invals[2]) if op == "GatherV2" and len(invals) >= 3 else 0
+            axis = (
+                _static_int(invals[2]) if op == "GatherV2" and len(invals) >= 3 else 0
+            )
             batch_dims = node.attr_i("batch_dims", 0)
             if batch_dims != 0:
                 raise NotImplementedError(
@@ -1048,12 +1051,21 @@ class TfGraphDefLowerer:
             ir_dt = self.resolve_float_dtype(
                 tf_dtype_to_ir_str(dt_t, self.default_float_dtype)
             )
-            eye_np = np.eye(depth, dtype=np.float64 if ir_dt == "float64" else np.float32)
-            eye_sym = tr.asarray(eye_np, dtype="float64" if ir_dt == "float64" else "float32")
-            # Mask OOB/negative indices (TF OneHot outputs off_value when idx < 0 or idx >= depth).
-            valid = tr.logical_and(
-                tr.greater_equal(indices, 0), tr.less(indices, depth)
+            eye_np = np.eye(
+                depth, dtype=np.float64 if ir_dt == "float64" else np.float32
             )
+            eye_sym = tr.asarray(
+                eye_np, dtype="float64" if ir_dt == "float64" else "float32"
+            )
+            # Mask negative indices via greater_equal(indices, 0); only emit upper-bound
+            # comparison when a static value_bound > depth is registered on the index array
+            # (ArrayApiTracer._int_compare requires value_bound for positive constants).
+            ge0 = tr.greater_equal(indices, 0)
+            bound = self._int_value_bound(indices)
+            if bound is not None and bound > depth:
+                valid = tr.logical_and(ge0, tr.less(indices, depth))
+            else:
+                valid = ge0
             safe_idx = tr.where(valid, indices, 0)
             oh_mask = tr.take(eye_sym, safe_idx, axis=0)
             valid_b = tr.expand_dims(valid, axis=-1)
@@ -1064,7 +1076,9 @@ class TfGraphDefLowerer:
                 res: typing.Any = tr.where(oh_bool, on_b, off_b)
             elif ir_dt == "int64":
                 if _is_symbolic(on_raw) or _is_symbolic(off_raw):
-                    raise NotImplementedError("OneHot int64 with symbolic on/off values")
+                    raise NotImplementedError(
+                        "OneHot int64 with symbolic on/off values"
+                    )
                 on_i = _static_int(on_raw)
                 off_i = _static_int(off_raw)
                 tbl_i = np.full((depth, depth), off_i, dtype=np.int64)
@@ -1331,12 +1345,11 @@ class TfGraphDefLowerer:
             approx = node.attr_b("approximate", True)
             if not approx:
                 return tr.multiply(
-                    0.5, tr.multiply(x, tr.add(1.0, tr.erf(tr.multiply(x, _INV_SQRT_2))))
+                    0.5,
+                    tr.multiply(x, tr.add(1.0, tr.erf(tr.multiply(x, _INV_SQRT_2)))),
                 )
             x3 = tr.multiply(tr.square(x), x)
-            inner = tr.multiply(
-                _SQRT_2_OVER_PI, tr.add(x, tr.multiply(0.044715, x3))
-            )
+            inner = tr.multiply(_SQRT_2_OVER_PI, tr.add(x, tr.multiply(0.044715, x3)))
             return tr.multiply(0.5, tr.multiply(x, tr.add(1.0, tr.tanh(inner))))
         if op == "Sigmoid":
             x = self.as_symbolic(invals[0])
@@ -1362,9 +1375,7 @@ class TfGraphDefLowerer:
             )
         if op == "Softplus":
             x = self.as_symbolic(invals[0])
-            return tr.add(
-                tr.maximum(x, 0.0), tr.log1p(tr.exp(tr.negative(tr.abs(x))))
-            )
+            return tr.add(tr.maximum(x, 0.0), tr.log1p(tr.exp(tr.negative(tr.abs(x)))))
         if op == "Softsign":
             x = self.as_symbolic(invals[0])
             return tr.divide(x, tr.add(1.0, tr.abs(x)))
@@ -1413,6 +1424,18 @@ class TfGraphDefLowerer:
             cond = invals[0]
             if _is_int64_like(invals[1]) or _is_int64_like(invals[2]):
                 cond_s = self.as_symbolic(cond, dtype="bool")
+                ref_shape = getattr(invals[1], "shape", ()) or getattr(
+                    invals[2], "shape", ()
+                )
+                if (
+                    op == "Select"
+                    and cond_s.ndim == 1
+                    and len(ref_shape) > 1
+                    and cond_s.shape[0] == ref_shape[0]
+                ):
+                    cond_s = tr.reshape(
+                        cond_s, (cond_s.shape[0],) + (1,) * (len(ref_shape) - 1)
+                    )
                 return tr.where(
                     cond_s,
                     self._unwrap_int_scalar(invals[1]),
@@ -1579,9 +1602,7 @@ class TfGraphDefLowerer:
         outs = sub_lowerer.run(sub_inputs, sub_outputs)
         return outs[0] if len(outs) == 1 else outs
 
-    def _try_eval_static(
-        self, node: TfNodeDef, invals: list[np.ndarray]
-    ) -> typing.Any:
+    def _try_eval_static(self, node: TfNodeDef, invals: list[np.ndarray]) -> typing.Any:
         """Eagerly fold pure-NumPy static subgraphs (shapes, type-embedding tables, etc.)."""
         op = node.op
         if op == "Reshape":

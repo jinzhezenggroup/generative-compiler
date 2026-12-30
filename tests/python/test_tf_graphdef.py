@@ -116,7 +116,9 @@ def test_tensor_proto_scalar_broadcast_rule() -> None:
     # Manually craft a TensorProto with dtype=DT_FLOAT(1), shape=(2, 3), float_val=[2.5].
     dim2 = b"\x08\x02"
     dim3 = b"\x08\x03"
-    shape_msg = b"\x12" + bytes([len(dim2)]) + dim2 + b"\x12" + bytes([len(dim3)]) + dim3
+    shape_msg = (
+        b"\x12" + bytes([len(dim2)]) + dim2 + b"\x12" + bytes([len(dim3)]) + dim3
+    )
     tensor_msg = (
         b"\x08\x01"  # dtype = DT_FLOAT
         + b"\x12"
@@ -127,9 +129,7 @@ def test_tensor_proto_scalar_broadcast_rule() -> None:
     )
     attr_val = b"\x42" + bytes([len(tensor_msg)]) + tensor_msg  # field 8: tensor
     map_entry = b"\x0a\x05value\x12" + bytes([len(attr_val)]) + attr_val
-    node_msg = (
-        b"\x0a\x01c\x12\x05Const\x2a" + bytes([len(map_entry)]) + map_entry
-    )
+    node_msg = b"\x0a\x01c\x12\x05Const\x2a" + bytes([len(map_entry)]) + map_entry
     gd_bytes = b"\x0a" + bytes([len(node_msg)]) + node_msg
 
     gd = parse_graph_def(gd_bytes)
@@ -254,13 +254,13 @@ def test_custom_op_handler_dynamic_dense_nlist_with_ad() -> None:
             nloc, nnei = d.n_atoms, d.nsel
             coord_m = tr.reshape(d.extended_coord, (d.n_all, 3))
             nlist_flat = tr.reshape(d.nlist, (nloc * nnei,))
-            coord_r = tr.reshape(
-                tr.take(coord_m, nlist_flat, axis=0), (nloc, nnei, 3)
-            )
+            coord_r = tr.reshape(tr.take(coord_m, nlist_flat, axis=0), (nloc, nnei, 3))
             coord_l = tr.reshape(d.extended_coord[:, :nloc, :], (nloc, 1, 3))
             diff = coord_r - coord_l
             mask_f = tr.reshape(tr.astype(d.nlist_mask, "float64"), (nloc, nnei, 1))
-            r = tr.sqrt(tr.sum(tr.square(diff), axis=-1, keepdims=True) + (1.0 - mask_f))
+            r = tr.sqrt(
+                tr.sum(tr.square(diff), axis=-1, keepdims=True) + (1.0 - mask_f)
+            )
             sw = tr.clip(1.0 - r / rc, 0.0, 1.0) * mask_f
             feat = tr.sum(tr.concat([sw, diff * sw], axis=-1), axis=1)  # (nloc, 4)
             return [feat]
@@ -275,7 +275,9 @@ def test_custom_op_handler_dynamic_dense_nlist_with_ad() -> None:
             inputs={
                 "t_coord": tr.reshape(d.extended_coord, (d.n_all * 3,)),
                 "t_type": tr.reshape(d.extended_atype, (d.n_all,)),
-                "t_natoms": np.array([d.n_atoms, d.n_all, d.n_atoms, 0], dtype=np.int32),
+                "t_natoms": np.array(
+                    [d.n_atoms, d.n_all, d.n_atoms, 0], dtype=np.int32
+                ),
             },
             output_names=["o_energy", "o_atom_energy"],
         )
@@ -369,7 +371,10 @@ def test_node_overrides_cut_point() -> None:
     )
     assert len(outs) == 1
     assert outs[0].shape == (2,)
-    assert "x_cut" in {inp.name for inp in outs[0].node.inputs[0].inputs or ()} or outs[0].node.op == "multiply"
+    assert (
+        "x_cut" in {inp.name for inp in outs[0].node.inputs[0].inputs or ()}
+        or outs[0].node.op == "multiply"
+    )
     assert tr is not None
 
 
@@ -424,9 +429,7 @@ def test_gelu_custom_and_unsupported_op_preflight() -> None:
 
     x_in = np.array([-2.0, -0.5, 0.5, 2.0], dtype=np.float64)
     expected = (
-        0.5
-        * x_in
-        * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x_in + 0.044715 * x_in**3)))
+        0.5 * x_in * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x_in + 0.044715 * x_in**3)))
     )
     fn = compile_graphdef_function(
         graph, {"x": x_in}, "g", backend="cpu", default_float_dtype="float64"
@@ -501,6 +504,13 @@ def test_review_regressions_ops_functiondef_einsum_and_scoped_names() -> None:
                 inputs=("oh_idx", "oh_depth", "oh_on", "oh_off"),
                 attrs={"T": TfAttrValue("type", int(TfDataType.DT_DOUBLE))},
             ),
+            # Symbolic OneHot on dynamic placeholder without registered value_bound
+            TfNodeDef(
+                "oh_sym",
+                "OneHot",
+                inputs=("import/idx", "oh_depth", "oh_on", "oh_off"),
+                attrs={"T": TfAttrValue("type", int(TfDataType.DT_DOUBLE))},
+            ),
             # Float Range & float32 Fill dtype preservation
             _const("r_s", np.float32(0.0)),
             _const("r_l", np.float32(1.0)),
@@ -517,19 +527,23 @@ def test_review_regressions_ops_functiondef_einsum_and_scoped_names() -> None:
         )
     )
     x_in = np.array([-0.4, -0.1, 0.2, 0.5], dtype=np.float64)
-    idx_in = np.array([0, 1, 2, 3], dtype=np.int32)
+    idx_in = np.array([0, 1, 2, 0], dtype=np.int32)
     fn = compile_graphdef_function(
         graph_math,
         {"import/x": x_in, "import/idx": idx_in},
-        ["s_sum", "s_prod", "s_all", "s_any"],
+        ["s_sum", "s_prod", "s_all", "s_any", "oh_sym"],
         backend="cpu",
         default_float_dtype="float64",
     )
-    got_sum, got_prod, got_all, got_any = fn(x_in, idx_in)
+    got_sum, got_prod, got_all, got_any, got_oh_sym = fn(x_in, idx_in)
     assert np.all(np.isfinite(got_sum))
     np.testing.assert_allclose(got_prod, np.prod(x_in + 2.0), rtol=1e-12, atol=1e-12)
     assert bool(got_all) is False
     assert bool(got_any) is True
+    np.testing.assert_allclose(
+        got_oh_sym,
+        np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]], dtype=np.float64),
+    )
 
     # Verify static OneHot OOB, float Range, and float32 Fill
     _, static_outs = lower_graphdef_to_tensor_ir(
@@ -543,7 +557,9 @@ def test_review_regressions_ops_functiondef_einsum_and_scoped_names() -> None:
         np.array([[1, 0, 0], [0, 0, 0], [0, 0, 1], [0, 0, 0]], dtype=np.float64),
     )
     assert static_outs[1].dtype == np.float32
-    np.testing.assert_allclose(static_outs[1], np.array([0.0, 0.25, 0.5, 0.75], dtype=np.float32))
+    np.testing.assert_allclose(
+        static_outs[1], np.array([0.0, 0.25, 0.5, 0.75], dtype=np.float32)
+    )
     assert static_outs[2].dtype == np.float32
 
     # 2. FunctionDef round-trip encoding, placeholder attr substitution, and inspect_unsupported_ops recursion
@@ -573,7 +589,10 @@ def test_review_regressions_ops_functiondef_einsum_and_scoped_names() -> None:
                 attrs={
                     "f": TfAttrValue(
                         "func",
-                        ("scale_cast", {"OutT": TfAttrValue("type", int(TfDataType.DT_DOUBLE))}),
+                        (
+                            "scale_cast",
+                            {"OutT": TfAttrValue("type", int(TfDataType.DT_DOUBLE))},
+                        ),
                     )
                 },
             ),
