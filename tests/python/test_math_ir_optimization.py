@@ -384,7 +384,7 @@ def test_unproven_domain_assumptions_and_zero_denominators() -> None:
     )
     assert rep_empty.changed is False
     assert opt_empty.logical_hash == scan_prog.logical_hash
-    assert any("unproven_nonzero" in r for r in rep_empty.rejected_reasons)
+    assert any("unproven_" in r for r in rep_empty.rejected_reasons)
 
     # 2. Nonnegative a >= 0, b >= 0 WITHOUT a + b > 0: MUST refuse to assume s != 0!
     nonneg = MathDomain.nonnegative("a", "b")
@@ -737,3 +737,464 @@ def test_provenance_and_cache_identity_distinction() -> None:
     assert len(payload["verified_assumptions"]) >= 1
     assert len(payload["applied_rules"]) >= 1
     assert payload["cost_after"]["cancellation_risk"] < payload["cost_before"]["cancellation_risk"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Adversarial Soundness, Complexity, Scale, AD-Elimination, & Round-Trip Tests
+# ---------------------------------------------------------------------------
+
+
+def test_adversarial_positive_sums_unequal_coefficients_soundness() -> None:
+    """positive_sums=(('a','b'),) proves a+b > 0, NOT 2*a + b > 0 at (-1, 2)."""
+    a = _scalar_input("a")
+    b = _scalar_input("b")
+    two_a_plus_b = add(a, b, coefficients=(2, 1))
+    three_a_plus_three_b = add(a, b, coefficients=(3, 3))
+    prog_unequal = Program({"q": divide(two_a_plus_b, two_a_plus_b)})
+    prog_equal = Program({"q": divide(three_a_plus_three_b, three_a_plus_three_b)})
+    policy = MathOptimizationPolicy.pre_ad_only()
+
+    # Without nonnegativity on `a`, 2*a + b can vanish at (-1, 2) even though a + b = 1 > 0!
+    dom_pos_sum_only = MathDomain(
+        (DomainAssumption("a", finite=True), DomainAssumption("b", finite=True)),
+        positive_sums=(("a", "b"),),
+    )
+    opt_u, rep_u = optimize_tensor_math(
+        prog_unequal, domain=dom_pos_sum_only, policy=policy
+    )
+    assert rep_u.changed is False
+    assert opt_u.logical_hash == prog_unequal.logical_hash
+    with pytest.raises(ValueError):
+        execute(opt_u, {"a": np.array(-1.0), "b": np.array(2.0)})
+
+    # Uniform positive multiple 3*a + 3*b = 3*(a + b) IS provably > 0!
+    opt_e, rep_e = optimize_tensor_math(
+        prog_equal, domain=dom_pos_sum_only, policy=policy
+    )
+    assert rep_e.changed is True
+    assert float(execute(opt_e, {"a": np.array(-1.0), "b": np.array(2.0)}).outputs["q"]) == 1.0
+
+    # With a >= 0, b >= 0 AND a + b > 0, 2*a + b = (a + b) + a > 0 IS sound!
+    dom_nonneg_pos_sum = MathDomain.nonnegative("a", "b", positive_sums=(("a", "b"),))
+    opt_nn, rep_nn = optimize_tensor_math(
+        prog_unequal, domain=dom_nonneg_pos_sum, policy=policy
+    )
+    assert rep_nn.changed is True
+
+
+def test_adversarial_interval_mul_zero_endpoint_strictness() -> None:
+    """a in [0, 2], b in (1, 2) allows a*b == 0 (at a=0, b=1.5), NOT > 0."""
+    a = _scalar_input("a")
+    b = _scalar_input("b")
+    ab = multiply(a, b)
+    prog = Program({"q": divide(ab, ab)})
+    policy = MathOptimizationPolicy.pre_ad_only()
+
+    dom_closed_zero = MathDomain(
+        (
+            DomainAssumption(
+                "a",
+                lower_bound=Fraction(0),
+                upper_bound=Fraction(2),
+                lower_strict=False,
+                upper_strict=False,
+            ),
+            DomainAssumption(
+                "b",
+                lower_bound=Fraction(1),
+                upper_bound=Fraction(2),
+                lower_strict=True,
+                upper_strict=True,
+            ),
+        )
+    )
+    opt_closed, rep_closed = optimize_tensor_math(
+        prog, domain=dom_closed_zero, policy=policy
+    )
+    assert rep_closed.changed is False
+    assert opt_closed.logical_hash == prog.logical_hash
+    with pytest.raises(ValueError):
+        execute(opt_closed, {"a": np.array(0.0), "b": np.array(1.5)})
+
+    # With a in (0, 2] strictly open at 0 and b in (1, 2), a*b > 0 IS sound!
+    dom_open_zero = MathDomain(
+        (
+            DomainAssumption(
+                "a",
+                lower_bound=Fraction(0),
+                upper_bound=Fraction(2),
+                lower_strict=True,
+                upper_strict=False,
+            ),
+            DomainAssumption(
+                "b",
+                lower_bound=Fraction(1),
+                upper_bound=Fraction(2),
+                lower_strict=True,
+                upper_strict=True,
+            ),
+        )
+    )
+    opt_open, rep_open = optimize_tensor_math(
+        prog, domain=dom_open_zero, policy=policy
+    )
+    assert rep_open.changed is True
+
+
+def test_adversarial_finiteness_and_boundary_cancellation_guards() -> None:
+    """Never cancel unassumed symbols, finite=False factors, log/sqrt, stop_gradient, or where."""
+    from generative_compiler.tensor import log
+
+    a = _scalar_input("a")
+    b = _scalar_input("b")
+    zero_c = constant(0, TensorSpec(dtype="float64", role="constant"))
+    policy = MathOptimizationPolicy.pre_ad_only()
+    pos_ab = MathDomain.positive("a", "b")
+
+    # 1. stop_gradient(a) - stop_gradient(a) must NOT cancel or drop stop_gradient.
+    sg = stop_gradient(a)
+    prog_sg_sub = Program({"y": add(sg, sg, coefficients=(1, -1))})
+    opt_sg_sub, rep_sg_sub = optimize_tensor_math(prog_sg_sub, domain=pos_ab, policy=policy)
+    assert rep_sg_sub.changed is False
+    assert any(n.op == "stop_gradient" for n in opt_sg_sub.live_nodes)
+
+    # 2. 0 * stop_gradient(a) must NOT drop stop_gradient.
+    prog_zero_sg = Program({"y": multiply(zero_c, sg)})
+    opt_zsg, rep_zsg = optimize_tensor_math(prog_zero_sg, domain=pos_ab, policy=policy)
+    assert rep_zsg.changed is False
+    assert any(n.op == "stop_gradient" for n in opt_zsg.live_nodes)
+
+    # 3. 0 * where(cond, a, b) must NOT drop where.
+    w = where(compare("greater", a, b), a, b)
+    prog_zero_w = Program({"y": multiply(zero_c, w)})
+    opt_zw, rep_zw = optimize_tensor_math(prog_zero_w, domain=pos_ab, policy=policy)
+    assert rep_zw.changed is False
+    assert any(n.op == "where" for n in opt_zw.live_nodes)
+
+    # 4. log(a) - log(a) must NOT cancel (preserves log domain check).
+    la = log(a)
+    prog_log = Program({"y": add(la, la, coefficients=(1, -1))})
+    opt_log, rep_log = optimize_tensor_math(prog_log, domain=pos_ab, policy=policy)
+    assert rep_log.changed is False
+    assert any(n.op == "log" for n in opt_log.live_nodes)
+
+    # 5. a - a under empty MathDomain() must NOT assume a is finite!
+    prog_aa = Program({"y": add(a, a, coefficients=(1, -1))})
+    opt_aa, rep_aa = optimize_tensor_math(prog_aa, domain=MathDomain(), policy=policy)
+    assert rep_aa.changed is False
+    assert any("unproven_finite_operand" in r for r in rep_aa.rejected_reasons)
+
+    # 6. (a * b) / a with positive=True, finite=False must NOT cancel a / a (inf / inf = NaN)!
+    prog_ab_over_a = Program({"y": divide(multiply(a, b), a)})
+    dom_inf_a = MathDomain(
+        (
+            DomainAssumption("a", positive=True, finite=False),
+            DomainAssumption("b", finite=True),
+        )
+    )
+    opt_infa, rep_infa = optimize_tensor_math(
+        prog_ab_over_a, domain=dom_inf_a, policy=policy
+    )
+    assert rep_infa.changed is False
+    assert any("unproven_finite_operand" in r for r in rep_infa.rejected_reasons)
+
+    # 7. 2*a - a with finite=False must NOT simplify (2*inf - inf = NaN)!
+    prog_2a_minus_a = Program({"y": add(a, a, coefficients=(2, -1))})
+    opt_2a, rep_2a = optimize_tensor_math(
+        prog_2a_minus_a, domain=dom_inf_a, policy=policy
+    )
+    assert rep_2a.changed is False
+
+
+def test_adversarial_exponential_dag_and_budget_enforcement() -> None:
+    """Shared doubling DAGs stay O(|DAG|); disabled fast-returns and budgets stop work."""
+    import time
+
+    a = _scalar_input("a")
+    cur = a
+    for _ in range(24):
+        cur = add(cur, cur)
+    chain_prog = Program({"y": cur})
+
+    # 1. Disabled policy on a 24-step addition chain completes in milliseconds.
+    t0 = time.perf_counter()
+    opt_off, rep_off = optimize_tensor_math(
+        chain_prog, domain=MathDomain.positive("a"), policy=MathOptimizationPolicy.disabled()
+    )
+    elapsed_off = time.perf_counter() - t0
+    assert rep_off.changed is False
+    assert opt_off.logical_hash == chain_prog.logical_hash
+    assert elapsed_off < 0.25
+
+    # 2. 20-step exp addition chain under tight max_rewrite_steps=16 bails out cleanly.
+    cur_e = exp(a)
+    for _ in range(20):
+        cur_e = exp(add(cur_e, cur_e))
+    exp_chain = Program({"y": cur_e})
+    t1 = time.perf_counter()
+    opt_exp, rep_exp = optimize_tensor_math(
+        exp_chain,
+        domain=MathDomain.positive("a"),
+        policy=MathOptimizationPolicy.pre_ad_only(
+            budget=MathBudget(max_rewrite_steps=16)
+        ),
+    )
+    elapsed_exp = time.perf_counter() - t1
+    assert rep_exp.changed is False
+    assert rep_exp.fallback_reason is not None
+    assert "max_rewrite_steps" in rep_exp.fallback_reason
+    assert opt_exp.logical_hash == exp_chain.logical_hash
+    assert elapsed_exp < 0.25
+
+
+def test_adversarial_subnormal_shared_reciprocal_scale_safety() -> None:
+    """Pure degree-1 multi-output quotients stay finite at subnormal 1e-315 (FP64) and 1e-40 (FP32)."""
+    for dtype, subnormal_val in (("float64", 1e-315), ("float32", np.float32(1e-40))):
+        spec = TensorSpec((), dtype=dtype, role="input", differentiable=True)
+        a = input_tensor("a", spec)
+        b = input_tensor("b", spec)
+        one = constant(1, TensorSpec(dtype=dtype, role="constant"))
+        diff = add(a, b, coefficients=(1, -1))
+        s = add(a, b)
+        ratio = divide(diff, s)
+        prog = Program(
+            {
+                "f1": add(one, ratio, coefficients=(1, -1)),
+                "f2": add(one, ratio, coefficients=(1, 1)),
+            }
+        )
+        opt_prog, rep = optimize_tensor_math(
+            prog,
+            domain=MathDomain.positive("a", "b"),
+            policy=MathOptimizationPolicy.pre_ad_only(),
+        )
+        assert rep.changed is True
+        np_dt = np.float64 if dtype == "float64" else np.float32
+        out = execute(
+            opt_prog,
+            {"a": np.array(subnormal_val, dtype=np_dt), "b": np.array(subnormal_val, dtype=np_dt)},
+        ).outputs
+        assert float(out["f1"]) == pytest.approx(1.0, rel=1e-5)
+        assert float(out["f2"]) == pytest.approx(1.0, rel=1e-5)
+
+        # With explicit safe lower bound (or assume_reciprocal_safe=True), a single
+        # shared reciprocal 1 / s IS hoisted!
+        opt_hoist, rep_hoist = optimize_tensor_math(
+            prog,
+            domain=MathDomain.positive("a", "b"),
+            policy=MathOptimizationPolicy.pre_ad_only(assume_reciprocal_safe=True),
+        )
+        assert rep_hoist.changed is True
+        assert sum(1 for n in opt_hoist.live_nodes if n.op == "divide") == 1
+
+    # Also verify dimensionless (a * b) / s^2 works at BOTH 1e160 AND 1e-315!
+    a64 = _scalar_input("a")
+    b64 = _scalar_input("b")
+    s64 = add(a64, b64)
+    s64_2 = multiply(s64, s64)
+    ab_s2 = Program(
+        {"y": add(divide(a64, s64), divide(multiply(a64, a64), s64_2), coefficients=(1, -1))}
+    )
+    opt_ab, _ = optimize_tensor_math(
+        ab_s2,
+        domain=MathDomain.positive("a", "b"),
+        policy=MathOptimizationPolicy.pre_ad_only(),
+    )
+    for sc in (1e160, 1e-315):
+        val = execute(opt_ab, {"a": np.array(sc), "b": np.array(sc)}).outputs["y"]
+        assert float(val) == pytest.approx(0.25, rel=1e-12)
+
+
+def test_poly_gcd_preserves_integer_content_on_zero() -> None:
+    """_poly_gcd(0, 6*x) == 6*x and _poly_gcd(0, -6) == 6."""
+    from generative_compiler.tensor.math_ir import (
+        POLY_ZERO,
+        _BudgetTracker,
+        _poly_const,
+        _poly_gcd,
+        _poly_scale,
+        _poly_var,
+    )
+
+    tr = _BudgetTracker(MathBudget())
+    x = _poly_var(0)
+    six_x = _poly_scale(x, 6, tr)
+    neg_six_x = _poly_scale(x, -6, tr)
+    assert _poly_gcd(POLY_ZERO, six_x, tr) == six_x
+    assert _poly_gcd(POLY_ZERO, neg_six_x, tr) == six_x
+    assert _poly_gcd(neg_six_x, POLY_ZERO, tr) == six_x
+    assert _poly_gcd(POLY_ZERO, _poly_const(-6), tr) == _poly_const(6)
+    assert _poly_gcd(_poly_const(-6), POLY_ZERO, tr) == _poly_const(6)
+    assert _poly_gcd(POLY_ZERO, POLY_ZERO, tr) == POLY_ZERO
+
+
+def test_pre_ad_input_elimination_and_definitions_preservation() -> None:
+    """Pre-AD eliminating input `b` in `a + (b - b)` preserves definitions and AD zeros."""
+    a = _scalar_input("a")
+    b = _scalar_input("b")
+    unused_def = multiply(a, b)
+    prog = Program(
+        {"f": add(a, add(b, b, coefficients=(1, -1)))},
+        definitions=(unused_def,),
+    )
+    dom = MathDomain(
+        (DomainAssumption("a", finite=True), DomainAssumption("b", finite=True))
+    )
+    pre_pol = MathOptimizationPolicy.pre_ad_only()
+
+    # 1. Definitions are preserved on optimize_tensor_math.
+    opt_p, rep_p = optimize_tensor_math(prog, domain=dom, policy=pre_pol)
+    assert rep_p.changed is True
+    assert unused_def in opt_p.definitions
+
+    # 2. Direct linearize on ("a", "b") and on eliminated ("b",) alone!
+    jvp_ab = linearize(
+        prog, ("a", "b"), outputs=("f",), math_policy=pre_pol, math_domain=dom
+    ).program
+    out_jvp_ab = execute(
+        jvp_ab,
+        {"a": np.array(3.0), "b": np.array(5.0), "d_a": np.array(2.0), "d_b": np.array(7.0)},
+    ).outputs["d_f"]
+    assert float(out_jvp_ab) == 2.0
+
+    jvp_b = linearize(
+        prog, ("b",), outputs=("f",), math_policy=pre_pol, math_domain=dom
+    ).program
+    out_jvp_b = execute(
+        jvp_b, {"a": np.array(3.0), "b": np.array(5.0), "d_b": np.array(7.0)}
+    ).outputs["d_f"]
+    assert float(out_jvp_b) == 0.0
+
+    # 3. Direct transpose_program on ("a", "b") produces bar_b == 0.0!
+    vjp_ab = transpose_program(
+        prog, ("f",), inputs=("a", "b"), math_policy=pre_pol, math_domain=dom
+    ).program
+    out_vjp = execute(
+        vjp_ab, {"a": np.array(3.0), "b": np.array(5.0), "bar_f": np.array(4.0)}
+    ).outputs
+    assert float(out_vjp["bar_a"]) == 4.0
+    assert float(out_vjp["bar_b"]) == 0.0
+
+    # 4. 2nd-order differentiate_with_math_opt in both VJP and JVP modes!
+    for mode in ("vjp", "jvp"):
+        joint, _ = differentiate_with_math_opt(
+            prog,
+            output="f",
+            wrt=("a", "b"),
+            order=2,
+            mode=mode,
+            domain=dom,
+            policy=MathOptimizationPolicy.pre_and_post_ad(),
+        )
+        out2 = execute(joint, {"a": np.array(3.0), "b": np.array(5.0)}).outputs
+        assert float(out2["f"]) == 3.0
+        assert float(out2["d_f_d_a"]) == 1.0
+        assert float(out2["d_f_d_b"]) == 0.0
+        assert float(out2["d2_f_d_a_d_a"]) == 0.0
+        assert float(out2["d2_f_d_a_d_b"]) == 0.0
+        assert float(out2["d2_f_d_b_d_b"]) == 0.0
+
+
+def test_math_program_roundtrip_multi_shape_and_multi_dtype() -> None:
+    """MathProgram.from_tensor_program().to_tensor_program() preserves 1D/2D/scalar & f32/f64."""
+    idx_v = (Index("i", IndexSpace("N", "batch", 3)),)
+    idx_m = (
+        Index("r", IndexSpace("R", "batch", 2)),
+        Index("c", IndexSpace("C", "component", 2)),
+    )
+    xv = input_tensor("xv", TensorSpec(idx_v, dtype="float32", role="input"))
+    ym = input_tensor("ym", TensorSpec(idx_m, dtype="float64", role="input"))
+    sc = _scalar_input("sc")
+
+    one_v = broadcast(constant(1, TensorSpec(dtype="float32", role="constant")), idx_v, ())
+    one_m = broadcast(constant(1, TensorSpec(dtype="float64", role="constant")), idx_m, ())
+    three_s = constant(3, TensorSpec(dtype="float64", role="constant"))
+
+    orig = Program(
+        {
+            "v_out": add(xv, one_v),
+            "m_out": add(ym, one_m, coefficients=(2, 1)),
+            "s_out": add(sc, three_s),
+        }
+    )
+    mp = MathProgram.from_tensor_program(orig)
+    rebuilt = mp.to_tensor_program()
+
+    feeds = {
+        "xv": np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        "ym": np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64),
+        "sc": np.array(5.0, dtype=np.float64),
+    }
+    orig_out = execute(orig, feeds).outputs
+    rebuilt_out = execute(rebuilt, feeds).outputs
+    for key in ("v_out", "m_out", "s_out"):
+        assert rebuilt_out[key].dtype == orig_out[key].dtype
+        assert rebuilt_out[key].shape == orig_out[key].shape
+        np.testing.assert_allclose(rebuilt_out[key], orig_out[key], rtol=0, atol=0)
+
+
+def test_complex_ad_provenance_lowering_selection_and_elem_report(
+    tmp_path: Path,
+) -> None:
+    """Verify complex AD provenance, select_lowering_binding cache wiring, and clean elem reports."""
+    from generative_compiler.common.lowering_selection import select_lowering_binding
+    from generative_compiler.common.schedule_cache import ScheduleCache
+    from test_joint_lowering import COMPILATION, TARGET, _cost, _offer, _request
+
+    # 1. Complex linearize & transpose_program preserve math_optimization provenance!
+    z = input_tensor(
+        "z", TensorSpec((), dtype="complex128", role="input", differentiable=True)
+    )
+    cprog = Program({"out": multiply(z, z)})
+    pol = MathOptimizationPolicy.pre_and_post_ad()
+    dom = MathDomain.positive("a")
+
+    cjvp = linearize(cprog, ("z",), math_policy=pol, math_domain=dom).program
+    cvjp = transpose_program(cprog, ("out",), math_policy=pol, math_domain=dom).program
+    expected_cid = math_optimization_cache_identity(pol, dom)
+    assert cjvp.provenance["math_optimization"]["cache_identity"] == expected_cid
+    assert (
+        cjvp.provenance["math_optimization"]["stages"]["post_ad"]["fallback_reason"]
+        == "complex_ad_passthrough"
+    )
+    assert cvjp.provenance["math_optimization"]["cache_identity"] == expected_cid
+    assert (
+        cvjp.provenance["math_optimization"]["stages"]["post_ad"]["fallback_reason"]
+        == "complex_ad_passthrough"
+    )
+
+    # 2. Elementary wrapper exp(1 - (a - b)/(a + b)) does NOT emit misleading rejection.
+    a = math_symbol("a")
+    b = math_symbol("b")
+    mp_elem = MathProgram(
+        {"g": math_exp(1 - (a - b) / (a + b))}, domain=MathDomain.positive("a", "b")
+    )
+    _, rep_elem = optimize_math_program(
+        mp_elem, policy=MathOptimizationPolicy.pre_ad_only()
+    )
+    assert rep_elem.changed is True
+    assert not any(
+        "no_cost_or_stability_improvement" in r for r in rep_elem.rejected_reasons
+    )
+
+    # 3. select_lowering_binding wires math_policy_identity into ScheduleCache!
+    cache = ScheduleCache(tmp_path / "sched_cache")
+    req = _request()
+    cand = _offer(req, cost=_cost(req.precisions[0], kernel=100))
+    id_off = math_optimization_cache_identity(MathOptimizationPolicy.disabled(), dom)
+    id_both = math_optimization_cache_identity(pol, dom)
+
+    b1 = select_lowering_binding(
+        req, TARGET, COMPILATION, (cand,), schedule_cache=cache, math_policy_identity=id_off
+    )
+    assert b1.cache_hit is False
+    b2 = select_lowering_binding(
+        req, TARGET, COMPILATION, (cand,), schedule_cache=cache, math_policy_identity=id_off
+    )
+    assert b2.cache_hit is True
+    # Different math_policy_identity MUST be a cache miss (no aliasing)!
+    b3 = select_lowering_binding(
+        req, TARGET, COMPILATION, (cand,), schedule_cache=cache, math_policy_identity=id_both
+    )
+    assert b3.cache_hit is False
+

@@ -396,6 +396,7 @@ class MathOptimizationPolicy:
     allow_real_algebra: bool = False
     share_reciprocals: bool = True
     scale_safe_powers: bool = True
+    assume_reciprocal_safe: bool = False
     budget: MathBudget = DEFAULT_MATH_BUDGET
 
     def __post_init__(self) -> None:
@@ -406,6 +407,7 @@ class MathOptimizationPolicy:
             "allow_real_algebra",
             "share_reciprocals",
             "scale_safe_powers",
+            "assume_reciprocal_safe",
         ):
             if type(getattr(self, flag)) is not bool:
                 raise TypeError(f"MathOptimizationPolicy.{flag} must be a bool")
@@ -424,6 +426,7 @@ class MathOptimizationPolicy:
         budget: MathBudget = DEFAULT_MATH_BUDGET,
         share_reciprocals: bool = True,
         scale_safe_powers: bool = True,
+        assume_reciprocal_safe: bool = False,
     ) -> MathOptimizationPolicy:
         """Enable real-algebra math optimization before AD only."""
         return cls(
@@ -433,6 +436,7 @@ class MathOptimizationPolicy:
             allow_real_algebra=True,
             share_reciprocals=share_reciprocals,
             scale_safe_powers=scale_safe_powers,
+            assume_reciprocal_safe=assume_reciprocal_safe,
             budget=budget,
         )
 
@@ -443,6 +447,7 @@ class MathOptimizationPolicy:
         budget: MathBudget = DEFAULT_MATH_BUDGET,
         share_reciprocals: bool = True,
         scale_safe_powers: bool = True,
+        assume_reciprocal_safe: bool = False,
     ) -> MathOptimizationPolicy:
         """Enable real-algebra math optimization after AD only."""
         return cls(
@@ -452,6 +457,7 @@ class MathOptimizationPolicy:
             allow_real_algebra=True,
             share_reciprocals=share_reciprocals,
             scale_safe_powers=scale_safe_powers,
+            assume_reciprocal_safe=assume_reciprocal_safe,
             budget=budget,
         )
 
@@ -462,6 +468,7 @@ class MathOptimizationPolicy:
         budget: MathBudget = DEFAULT_MATH_BUDGET,
         share_reciprocals: bool = True,
         scale_safe_powers: bool = True,
+        assume_reciprocal_safe: bool = False,
     ) -> MathOptimizationPolicy:
         """Enable real-algebra math optimization both before and after AD."""
         return cls(
@@ -471,6 +478,7 @@ class MathOptimizationPolicy:
             allow_real_algebra=True,
             share_reciprocals=share_reciprocals,
             scale_safe_powers=scale_safe_powers,
+            assume_reciprocal_safe=assume_reciprocal_safe,
             budget=budget,
         )
 
@@ -482,6 +490,7 @@ class MathOptimizationPolicy:
             "allow_real_algebra": self.allow_real_algebra,
             "share_reciprocals": self.share_reciprocals,
             "scale_safe_powers": self.scale_safe_powers,
+            "assume_reciprocal_safe": self.assume_reciprocal_safe,
             "budget": self.budget.to_payload(),
         }
 
@@ -663,9 +672,13 @@ class MathOpaque(MathExpr):
             raise ValueError("MathOpaque.key must be a nonempty string")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class MathAdd(MathExpr):
-    """Exact rational-weighted linear combination ``sum_i coeff_i * expr_i``."""
+    """Exact rational-weighted linear combination ``sum_i coeff_i * expr_i``.
+
+    Caches its structural hash lazily so hashing shared DAGs (e.g., repeated
+    doubling chains) stays ``O(|DAG|)`` rather than exponential.
+    """
 
     terms: tuple[tuple[Fraction, MathExpr], ...]
 
@@ -679,9 +692,25 @@ class MathAdd(MathExpr):
                 raise TypeError("MathAdd term expression must be a MathExpr")
             norm.append((c, expr))
         object.__setattr__(self, "terms", tuple(norm))
+        object.__setattr__(self, "_cached_hash", None)
+
+    def __hash__(self) -> int:
+        cached = getattr(self, "_cached_hash", None)
+        if cached is not None:
+            return cached
+        h = hash(("MathAdd", self.terms))
+        object.__setattr__(self, "_cached_hash", h)
+        return h
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(other) is not MathAdd:
+            return False
+        return hash(self) == hash(other) and self.terms == other.terms
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class MathMul(MathExpr):
     """Exact rational coefficient times integer-power product ``coeff * prod_i base_i**exp_i``."""
 
@@ -700,9 +729,29 @@ class MathMul(MathExpr):
                 raise ValueError("MathMul factor exponent must be a nonzero int")
             norm.append((base, exp_val))
         object.__setattr__(self, "factors", tuple(norm))
+        object.__setattr__(self, "_cached_hash", None)
+
+    def __hash__(self) -> int:
+        cached = getattr(self, "_cached_hash", None)
+        if cached is not None:
+            return cached
+        h = hash(("MathMul", self.coeff, self.factors))
+        object.__setattr__(self, "_cached_hash", h)
+        return h
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(other) is not MathMul:
+            return False
+        return (
+            hash(self) == hash(other)
+            and self.coeff == other.coeff
+            and self.factors == other.factors
+        )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class MathElem(MathExpr):
     """Pure scalar/elementwise elementary operation (e.g., ``exp``, ``log``, ``sqrt``)."""
 
@@ -718,6 +767,27 @@ class MathElem(MathExpr):
             raise TypeError("MathElem args must be MathExpr")
         object.__setattr__(self, "args", tuple(self.args))
         object.__setattr__(self, "attrs", tuple(sorted(self.attrs)))
+        object.__setattr__(self, "_cached_hash", None)
+
+    def __hash__(self) -> int:
+        cached = getattr(self, "_cached_hash", None)
+        if cached is not None:
+            return cached
+        h = hash(("MathElem", self.op, self.args, self.attrs))
+        object.__setattr__(self, "_cached_hash", h)
+        return h
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(other) is not MathElem:
+            return False
+        return (
+            hash(self) == hash(other)
+            and self.op == other.op
+            and self.attrs == other.attrs
+            and self.args == other.args
+        )
 
 
 def math_const(value: int | Fraction | str) -> MathConst:
@@ -828,17 +898,50 @@ def math_atan2(
     return MathElem("atan2", (_coerce_math(y), _coerce_math(x)))
 
 
+def _infer_expr_spec(
+    expr: MathExpr,
+    spec_map: Mapping[str, TensorSpec],
+) -> tuple[tuple[Index, ...], str] | None:
+    """Infer ``(indices, dtype)`` from the first typed symbol or opaque node in ``expr``."""
+    visited: set[int] = set()
+    stack: list[MathExpr] = [expr]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        if isinstance(cur, MathSymbol):
+            sp = spec_map.get(cur.name) or cur.spec
+            if sp is not None:
+                return sp.indices, sp.dtype
+        elif isinstance(cur, MathOpaque):
+            sp = cur.spec or (cur.node.spec if cur.node is not None else None)
+            if sp is not None:
+                return sp.indices, sp.dtype
+        elif isinstance(cur, MathAdd):
+            stack.extend(sub for _, sub in cur.terms)
+        elif isinstance(cur, MathMul):
+            stack.extend(base for base, _ in cur.factors)
+        elif isinstance(cur, MathElem):
+            stack.extend(cur.args)
+    return None
+
+
 @dataclass(frozen=True, init=False)
 class MathProgram:
     """Named outputs in MathIR together with explicit domain assumptions."""
 
     outputs: Mapping[str, MathExpr]
     domain: MathDomain
+    output_specs: Mapping[str, TensorSpec]
 
     def __init__(
         self,
         outputs: Mapping[str, MathExpr],
         domain: MathDomain | None = None,
+        *,
+        output_specs: Mapping[str, TensorSpec] | None = None,
     ) -> None:
         if not isinstance(outputs, Mapping) or not outputs:
             raise ValueError("MathProgram requires nonempty named outputs")
@@ -849,8 +952,19 @@ class MathProgram:
         dom = MathDomain() if domain is None else domain
         if not isinstance(dom, MathDomain):
             raise TypeError("MathProgram.domain must be a MathDomain")
+        out_specs: dict[str, TensorSpec] = {}
+        if output_specs is not None:
+            for k, sp in output_specs.items():
+                if k not in outputs:
+                    raise ValueError(f"output_specs contains unknown output {k!r}")
+                if not isinstance(sp, TensorSpec):
+                    raise TypeError("output_specs values must be TensorSpec")
+                out_specs[k] = sp
         object.__setattr__(self, "outputs", MappingProxyType(dict(sorted(outputs.items()))))
         object.__setattr__(self, "domain", dom)
+        object.__setattr__(
+            self, "output_specs", MappingProxyType(dict(sorted(out_specs.items())))
+        )
 
     @classmethod
     def from_tensor_program(
@@ -862,8 +976,9 @@ class MathProgram:
         """Extract a :class:`MathProgram` from a TensorIR :class:`Program`."""
         if not isinstance(program, Program):
             raise TypeError("from_tensor_program requires a TensorIR Program")
-        extracted, _ = _extract_program_to_math(program)
-        return cls(extracted, domain=domain)
+        extracted, _ = _extract_program_to_math(program, domain=domain)
+        out_specs = {name: node.spec for name, node in program.outputs.items()}
+        return cls(extracted, domain=domain, output_specs=out_specs)
 
     def to_tensor_program(
         self,
@@ -874,58 +989,83 @@ class MathProgram:
         differentiable: bool = True,
         provenance: Mapping[str, typing.Any] | None = None,
     ) -> Program:
-        """Lower this :class:`MathProgram` directly to a TensorIR :class:`Program`."""
+        """Lower this :class:`MathProgram` directly to a TensorIR :class:`Program`.
+
+        Preserves per-output shapes and dtypes recorded from
+        :meth:`from_tensor_program` (or inferred from typed :class:`MathSymbol` /
+        :class:`MathOpaque` operands), falling back to ``(indices, dtype)`` for
+        untyped direct-constructed scalar/elementwise expressions.
+        """
         if dtype not in REAL_FLOAT_DTYPES:
             raise ValueError(f"MathProgram lowering requires float32/float64, got {dtype!r}")
         spec_map = dict(specs) if specs is not None else {}
         input_nodes: dict[str, Node] = {}
-        memo: dict[MathExpr, Node] = {}
+        memo: dict[tuple[int, tuple[Index, ...], str], Node] = {}
 
-        def _const_node(val: Fraction) -> Node:
-            c = constant(val, TensorSpec(dtype=dtype, role="constant"))
-            if indices:
-                return broadcast(c, indices, ())
-            return c
+        def _lower_with_target(
+            root: MathExpr,
+            target_indices: tuple[Index, ...],
+            target_dtype: str,
+        ) -> Node:
+            def _const_node(val: Fraction) -> Node:
+                c = constant(val, TensorSpec(dtype=target_dtype, role="constant"))
+                if target_indices:
+                    return broadcast(c, target_indices, ())
+                return c
 
-        def _emit(expr: MathExpr) -> Node:
-            cached = memo.get(expr)
-            if cached is not None:
-                return cached
-            if isinstance(expr, MathConst):
-                out = _const_node(expr.value)
-            elif isinstance(expr, MathSymbol):
-                if expr.name not in input_nodes:
-                    sp = spec_map.get(expr.name) or expr.spec
-                    if sp is None:
-                        sp = TensorSpec(
-                            indices,
-                            dtype=dtype,
-                            role="input",
-                            differentiable=differentiable,
+            def _emit(expr: MathExpr) -> Node:
+                key = (id(expr), target_indices, target_dtype)
+                cached = memo.get(key)
+                if cached is not None:
+                    return cached
+                if isinstance(expr, MathConst):
+                    out = _const_node(expr.value)
+                elif isinstance(expr, MathSymbol):
+                    if expr.name not in input_nodes:
+                        sp = spec_map.get(expr.name) or expr.spec
+                        if sp is None:
+                            sp = TensorSpec(
+                                target_indices,
+                                dtype=target_dtype,
+                                role="input",
+                                differentiable=differentiable,
+                            )
+                        input_nodes[expr.name] = input_tensor(expr.name, sp)
+                    out = input_nodes[expr.name]
+                elif isinstance(expr, MathOpaque):
+                    if expr.node is None:
+                        raise ValueError(
+                            f"cannot lower MathOpaque {expr.key!r} without an attached TensorIR Node"
                         )
-                    input_nodes[expr.name] = input_tensor(expr.name, sp)
-                out = input_nodes[expr.name]
-            elif isinstance(expr, MathOpaque):
-                if expr.node is None:
-                    raise ValueError(
-                        f"cannot lower MathOpaque {expr.key!r} without an attached TensorIR Node"
-                    )
-                out = expr.node
-            elif isinstance(expr, MathAdd):
-                nodes = [_emit(sub) for _, sub in expr.terms]
-                coeffs = [c for c, _ in expr.terms]
-                out = add(*nodes, coefficients=coeffs)
-            elif isinstance(expr, MathMul):
-                out = _emit_math_mul(expr, _emit, _const_node)
-            elif isinstance(expr, MathElem):
-                args = tuple(_emit(a) for a in expr.args)
-                out = _emit_elementary(expr.op, args, dict(expr.attrs))
-            else:
-                raise TypeError(f"unsupported MathExpr: {type(expr)!r}")
-            memo[expr] = out
-            return out
+                    out = expr.node
+                elif isinstance(expr, MathAdd):
+                    nodes = [_emit(sub) for _, sub in expr.terms]
+                    coeffs = [c for c, _ in expr.terms]
+                    out = add(*nodes, coefficients=coeffs)
+                elif isinstance(expr, MathMul):
+                    out = _emit_math_mul(expr, _emit, _const_node)
+                elif isinstance(expr, MathElem):
+                    args = tuple(_emit(a) for a in expr.args)
+                    out = _emit_elementary(expr.op, args, dict(expr.attrs))
+                else:
+                    raise TypeError(f"unsupported MathExpr: {type(expr)!r}")
+                memo[key] = out
+                return out
 
-        outputs = {name: _emit(expr) for name, expr in self.outputs.items()}
+            return _emit(root)
+
+        outputs: dict[str, Node] = {}
+        for name, expr in self.outputs.items():
+            rec_spec = self.output_specs.get(name)
+            if rec_spec is not None:
+                out_indices, out_dtype = rec_spec.indices, rec_spec.dtype
+            else:
+                inferred = _infer_expr_spec(expr, spec_map)
+                if inferred is not None:
+                    out_indices, out_dtype = inferred
+                else:
+                    out_indices, out_dtype = indices, dtype
+            outputs[name] = _lower_with_target(expr, out_indices, out_dtype)
         return Program(outputs, provenance=provenance)
 
 
@@ -1531,11 +1671,11 @@ def _poly_gcd(p: IntPoly, q: IntPoly, tracker: _BudgetTracker) -> IntPoly:
     """Exact multivariate polynomial GCD over ``Z`` via Primitive PRS."""
     tracker.step()
     if p.is_zero:
-        _, qp = _poly_primitive(q)
-        return qp
+        if q.is_zero:
+            return POLY_ZERO
+        return _poly_neg(q) if q.leading_coeff < 0 else q
     if q.is_zero:
-        _, pp = _poly_primitive(p)
-        return pp
+        return _poly_neg(p) if p.leading_coeff < 0 else p
 
     cp, pp = _poly_primitive(p)
     cq, qq = _poly_primitive(q)
@@ -1778,6 +1918,7 @@ def _rat_reduce(
         raise ZeroDivisionError("exact rational denominator is identically zero")
     if num.is_zero:
         evidence.record_cancel(den)
+        evidence.record_finite_vars(den.variables())
         return RatFunc(POLY_ZERO, POLY_ONE)
     if den.leading_coeff < 0:
         num = _poly_neg(num)
@@ -1786,6 +1927,7 @@ def _rat_reduce(
     if not (g.is_const and g.const_value == 1):
         if not g.is_const:
             evidence.record_cancel(g)
+            evidence.record_finite_vars(g.variables())
         num_r = _poly_exact_div(num, g, tracker)
         den_r = _poly_exact_div(den, g, tracker)
         assert num_r is not None and den_r is not None
@@ -1810,13 +1952,12 @@ def _rat_add(
     t1 = _poly_mul(a.num, b_over_g, tracker)
     t2 = _poly_mul(b.num, a_over_g, tracker)
     num = _poly_add(t1, t2, tracker)
-    # Any variables present in cancelled monomials during addition require finiteness.
-    t1_monos = {m for m, _ in t1.terms}
-    t2_monos = {m for m, _ in t2.terms}
-    num_monos = {m for m, _ in num.terms}
-    vanished = (t1_monos & t2_monos) - num_monos
-    if vanished:
-        for m in vanished:
+    # Any opposite-sign combination on the same monomial (total or partial
+    # cancellation, e.g., x - x or 2*x - x) requires finiteness to avoid inf - inf.
+    t1_map = dict(t1.terms)
+    for m, c2 in t2.terms:
+        c1 = t1_map.get(m, 0)
+        if c1 != 0 and ((c1 > 0) != (c2 > 0)):
             for v, _ in m:
                 evidence.finite_var_ids.add(v)
     den = _poly_mul(a.den, b_over_g, tracker)
@@ -1828,10 +1969,12 @@ def _rat_mul(
 ) -> RatFunc:
     if a.num.is_zero:
         evidence.record_finite_vars(b.num.variables())
+        evidence.record_finite_vars(b.den.variables())
         evidence.record_cancel(b.den)
         return RatFunc(POLY_ZERO, POLY_ONE)
     if b.num.is_zero:
         evidence.record_finite_vars(a.num.variables())
+        evidence.record_finite_vars(a.den.variables())
         evidence.record_cancel(a.den)
         return RatFunc(POLY_ZERO, POLY_ONE)
     # Cross-cancel before multiplying to keep intermediate degrees minimal.
@@ -1840,13 +1983,17 @@ def _rat_mul(
     a_num, b_den = a.num, b.den
     b_num, a_den = b.num, a.den
     if not (g1.is_const and g1.const_value == 1):
-        evidence.record_cancel(g1)
+        if not g1.is_const:
+            evidence.record_cancel(g1)
+            evidence.record_finite_vars(g1.variables())
         a_num_r = _poly_exact_div(a_num, g1, tracker)
         b_den_r = _poly_exact_div(b_den, g1, tracker)
         assert a_num_r is not None and b_den_r is not None
         a_num, b_den = a_num_r, b_den_r
     if not (g2.is_const and g2.const_value == 1):
-        evidence.record_cancel(g2)
+        if not g2.is_const:
+            evidence.record_cancel(g2)
+            evidence.record_finite_vars(g2.variables())
         b_num_r = _poly_exact_div(b_num, g2, tracker)
         a_den_r = _poly_exact_div(a_den, g2, tracker)
         assert b_num_r is not None and a_den_r is not None
@@ -1877,7 +2024,9 @@ def _rat_pow(
 ) -> RatFunc:
     if exp_int == 0:
         evidence.record_finite_vars(a.num.variables())
+        evidence.record_finite_vars(a.den.variables())
         evidence.record_cancel(a.den)
+        evidence.record_cancel(a.num)
         return RatFunc(POLY_ONE, POLY_ONE)
     if exp_int < 0:
         inv = _rat_inv(a, tracker, evidence)
@@ -1893,6 +2042,7 @@ def _rat_scale(
 ) -> RatFunc:
     if frac == 0:
         evidence.record_finite_vars(a.num.variables())
+        evidence.record_finite_vars(a.den.variables())
         evidence.record_cancel(a.den)
         return RatFunc(POLY_ZERO, POLY_ONE)
     if frac == 1:
@@ -1941,12 +2091,62 @@ def _atom_sign(info: _AtomDomainInfo) -> str:
     return "unknown"
 
 
-def _atom_is_finite(info: _AtomDomainInfo) -> bool:
-    if info.assumption is not None:
-        return info.assumption.finite
-    # Real TensorIR inputs are finite-checked at runtime unless explicitly
-    # marked finite=False in DomainAssumption.
-    return True
+def _expr_is_provably_finite(
+    expr: MathExpr,
+    domain: MathDomain,
+    memo: dict[int, bool] | None = None,
+) -> bool:
+    """Return True only when ``expr`` is provably total and finite on ``domain``.
+
+    Never assumes finiteness for unannotated symbols, opaque boundary atoms
+    (``stop_gradient``, ``where``, reductions, etc.), division, or partial /
+    overflowing elementary ops (``log``, ``sqrt``, ``power``, ``exp``, ``atan2``).
+    """
+    cache = {} if memo is None else memo
+    eid = id(expr)
+    cached = cache.get(eid)
+    if cached is not None:
+        return cached
+    if isinstance(expr, MathConst):
+        res = True
+    elif isinstance(expr, MathSymbol):
+        assump = domain.assumption_for(expr.name)
+        res = assump is not None and assump.finite
+    elif isinstance(expr, MathOpaque):
+        # Opaque boundaries may carry stop_gradient/where semantics or runtime
+        # domain checks and must never be cancelled or dropped.
+        res = False
+    elif isinstance(expr, MathElem):
+        # Only globally total, bounded ops (sin/cos/tanh) are finite-preserving
+        # without runtime domain checks or overflow risks.
+        if expr.op in ("sin", "cos", "tanh"):
+            res = all(_expr_is_provably_finite(a, domain, cache) for a in expr.args)
+        else:
+            res = False
+    elif isinstance(expr, MathAdd):
+        res = all(_expr_is_provably_finite(sub, domain, cache) for _, sub in expr.terms)
+    elif isinstance(expr, MathMul):
+        if any(e < 0 for _, e in expr.factors):
+            res = False
+        else:
+            res = all(
+                _expr_is_provably_finite(base, domain, cache)
+                for base, _ in expr.factors
+            )
+    else:
+        res = False
+    cache[eid] = res
+    return res
+
+
+def _atom_is_finite(info: _AtomDomainInfo, domain: MathDomain) -> bool:
+    if isinstance(info.expr, MathConst):
+        return True
+    if isinstance(info.expr, MathOpaque):
+        return False
+    if isinstance(info.expr, MathSymbol):
+        return info.assumption is not None and info.assumption.finite
+    return _expr_is_provably_finite(info.expr, domain)
 
 
 def _mul_sign(s1: str, s2: str) -> str:
@@ -2083,14 +2283,18 @@ def _poly_sign(
         if const_c >= 0 and all(c > 0 for c in linear_coeffs.values()):
             for group in domain.positive_sums:
                 if all(n in name_to_var and name_to_var[n] in linear_coeffs for n in group):
-                    # Check all remaining variables in poly are nonnegative.
+                    # Peel off c_min * sum(group) > 0; EVERY remaining residual
+                    # term (c_i - c_min) * x_i (inside group) and c_j * x_j
+                    # (outside group) must be provably nonnegative (>= 0).
                     group_ids = {name_to_var[n] for n in group}
-                    rest_ok = all(
-                        _atom_sign(atoms[vid]) in ("pos", "nonneg")
-                        for vid in linear_coeffs
-                        if vid not in group_ids
-                    )
-                    if rest_ok:
+                    c_min = min(linear_coeffs[vid] for vid in group_ids)
+                    residual_ok = True
+                    for vid, coeff_v in linear_coeffs.items():
+                        rem_v = coeff_v - c_min if vid in group_ids else coeff_v
+                        if rem_v > 0 and _atom_sign(atoms[vid]) not in ("pos", "nonneg"):
+                            residual_ok = False
+                            break
+                    if residual_ok:
                         notes.append(f"positive_sum({' + '.join(group)})")
                         return "pos", notes
         if const_c == 0:
@@ -2175,6 +2379,16 @@ def _poly_interval(
             iv[1],
         )
 
+    def _corner_mul(
+        av: Fraction, a_s: bool, bv: Fraction, b_s: bool
+    ) -> tuple[Fraction, bool]:
+        # If one factor can attain exact 0 (closed endpoint at 0), then 0 * y == 0
+        # is attainable for any y in the nonempty other interval, so the product
+        # endpoint 0 is closed (strict=False) even if the other endpoint is open!
+        if (av == 0 and not a_s) or (bv == 0 and not b_s):
+            return (Fraction(0), False)
+        return (av * bv, a_s or b_s)
+
     def _iv_mul_nonneg_bounded(
         a: tuple[Fraction | None, bool, Fraction | None, bool],
         b: tuple[Fraction | None, bool, Fraction | None, bool],
@@ -2208,10 +2422,10 @@ def _poly_interval(
             and b[2] is not None
         ):
             corners = [
-                (a[0] * b[0], a[1] or b[1]),
-                (a[0] * b[2], a[1] or b[3]),
-                (a[2] * b[0], a[3] or b[1]),
-                (a[2] * b[2], a[3] or b[3]),
+                _corner_mul(a[0], a[1], b[0], b[1]),
+                _corner_mul(a[0], a[1], b[2], b[3]),
+                _corner_mul(a[2], a[3], b[0], b[1]),
+                _corner_mul(a[2], a[3], b[2], b[3]),
             ]
             min_v = min(v for v, _ in corners)
             max_v = max(v for v, _ in corners)
@@ -2219,10 +2433,11 @@ def _poly_interval(
             max_s = all(s for v, s in corners if v == max_v)
             return (min_v, min_s, max_v, max_s)
         if a[0] is not None and a[0] >= 0 and b[0] is not None and b[0] >= 0:
-            lo = a[0] * b[0]
-            lo_s = (a[1] and (b[0] > 0 or b[1])) or (b[1] and (a[0] > 0 or a[1]))
-            hi = None if (a[2] is None or b[2] is None) else a[2] * b[2]
-            hi_s = (a[3] or b[3]) if hi is not None else False
+            lo, lo_s = _corner_mul(a[0], a[1], b[0], b[1])
+            if a[2] is not None and b[2] is not None:
+                hi, hi_s = _corner_mul(a[2], a[3], b[2], b[3])
+            else:
+                hi, hi_s = None, False
             return (lo, lo_s, hi, hi_s)
         return (None, False, None, False)
 
@@ -2282,65 +2497,80 @@ def _is_provably_nonzero(
 # ---------------------------------------------------------------------------
 
 
-def _expr_sign(expr: MathExpr, domain: MathDomain) -> str:
+def _expr_sign(
+    expr: MathExpr,
+    domain: MathDomain,
+    memo: dict[int, str] | None = None,
+) -> str:
+    """Memoized ``O(|DAG|)`` sign deduction for a :class:`MathExpr`."""
+    cache = {} if memo is None else memo
+    eid = id(expr)
+    cached = cache.get(eid)
+    if cached is not None:
+        return cached
     if isinstance(expr, MathConst):
         if expr.value > 0:
-            return "pos"
-        if expr.value < 0:
-            return "neg"
-        return "zero"
-    if isinstance(expr, MathSymbol):
+            res = "pos"
+        elif expr.value < 0:
+            res = "neg"
+        else:
+            res = "zero"
+    elif isinstance(expr, MathSymbol):
         assump = domain.assumption_for(expr.name)
         if assump is None:
-            return "unknown"
-        if assump.positive:
-            return "pos"
-        if assump.negative:
-            return "neg"
-        if assump.nonnegative:
-            return "nonneg"
-        if assump.nonpositive:
-            return "nonpos"
-        if assump.nonzero:
-            return "nonzero"
-        return "unknown"
-    if isinstance(expr, MathOpaque):
-        return "unknown"
-    if isinstance(expr, MathElem):
-        if expr.op in ("exp", "sqrt"):
-            return "nonneg"
-        return "unknown"
-    if isinstance(expr, MathMul):
+            res = "unknown"
+        elif assump.positive:
+            res = "pos"
+        elif assump.negative:
+            res = "neg"
+        elif assump.nonnegative:
+            res = "nonneg"
+        elif assump.nonpositive:
+            res = "nonpos"
+        elif assump.nonzero:
+            res = "nonzero"
+        else:
+            res = "unknown"
+    elif isinstance(expr, MathOpaque):
+        res = "unknown"
+    elif isinstance(expr, MathElem):
+        res = "nonneg" if expr.op in ("exp", "sqrt") else "unknown"
+    elif isinstance(expr, MathMul):
         cur = "pos" if expr.coeff > 0 else ("neg" if expr.coeff < 0 else "zero")
         for base, exp_val in expr.factors:
-            bs = _expr_sign(base, domain)
+            bs = _expr_sign(base, domain, cache)
             ps = _pow_sign(bs, abs(exp_val))
             cur = _mul_sign(cur, ps)
-        return cur
-    if isinstance(expr, MathAdd):
+        res = cur
+    elif isinstance(expr, MathAdd):
         cur = "zero"
         for c, sub in expr.terms:
             cs = "pos" if c > 0 else ("neg" if c < 0 else "zero")
-            ts = _mul_sign(cs, _expr_sign(sub, domain))
+            ts = _mul_sign(cs, _expr_sign(sub, domain, cache))
             cur = _add_sign(cur, ts)
-        return cur
-    return "unknown"
+        res = cur
+    else:
+        res = "unknown"
+    cache[eid] = res
+    return res
 
 
 def _estimate_math_cost(
     exprs: Sequence[MathExpr], domain: MathDomain
 ) -> MathCostEstimate:
-    """Compute structural op/division counts and cancellation risk over a MathExpr DAG."""
-    seen: set[MathExpr] = set()
+    """Compute structural op/division counts and cancellation risk in ``O(|DAG|)``."""
+    seen_ids: set[int] = set()
+    sign_memo: dict[int, str] = {}
     ops = 0
     divisions = 0
     risk = 0
 
     def _visit(expr: MathExpr) -> None:
         nonlocal ops, divisions, risk
-        if expr in seen:
+        eid = id(expr)
+        if eid in seen_ids:
             return
-        seen.add(expr)
+        seen_ids.add(eid)
         if isinstance(expr, (MathConst, MathSymbol, MathOpaque)):
             return
         if isinstance(expr, MathAdd):
@@ -2348,7 +2578,7 @@ def _estimate_math_cost(
             for c, sub in expr.terms:
                 _visit(sub)
                 cs = "pos" if c > 0 else ("neg" if c < 0 else "zero")
-                term_signs.append(_mul_sign(cs, _expr_sign(sub, domain)))
+                term_signs.append(_mul_sign(cs, _expr_sign(sub, domain, sign_memo)))
             ops += max(1, len(expr.terms) - 1)
             if len(expr.terms) >= 2:
                 # Count cancellation-prone mixed/unknown-sign additions.
@@ -2381,7 +2611,7 @@ def _estimate_math_cost(
     for e in exprs:
         _visit(e)
     return MathCostEstimate(
-        nodes=len(seen), ops=ops, divisions=divisions, cancellation_risk=risk
+        nodes=len(seen_ids), ops=ops, divisions=divisions, cancellation_risk=risk
     )
 
 
@@ -2655,7 +2885,7 @@ def _verify_rational_soundness(
 
     for vid in sorted(evidence.finite_var_ids):
         info = atom_table.atoms[vid]
-        if not _atom_is_finite(info):
+        if not _atom_is_finite(info, domain):
             rejected.append(
                 f"unproven_finite_operand:{info.name or f'atom_{vid}'}"
             )
@@ -2777,48 +3007,66 @@ def _optimize_elementary_subexprs(
     applied_rules: list[MathRuleApplication],
     verified_assumptions: list[str],
     rejected_reasons: list[str],
+    *,
+    memo: dict[int, MathExpr] | None = None,
 ) -> MathExpr:
-    """Recursively optimize arguments inside pure elementary calls."""
+    """Recursively optimize arguments inside pure elementary calls in ``O(|DAG|)``."""
+    cache = {} if memo is None else memo
+    eid = id(expr)
+    cached = cache.get(eid)
+    if cached is not None:
+        return cached
+    tracker.step()
     if isinstance(expr, (MathConst, MathSymbol, MathOpaque)):
-        return expr
-    if isinstance(expr, MathAdd):
-        return MathAdd(
-            tuple(
-                (
-                    c,
-                    _optimize_elementary_subexprs(
-                        sub,
-                        domain,
-                        policy,
-                        tracker,
-                        applied_rules,
-                        verified_assumptions,
-                        rejected_reasons,
-                    ),
-                )
-                for c, sub in expr.terms
+        res: MathExpr = expr
+    elif isinstance(expr, MathAdd):
+        new_terms = tuple(
+            (
+                c,
+                _optimize_elementary_subexprs(
+                    sub,
+                    domain,
+                    policy,
+                    tracker,
+                    applied_rules,
+                    verified_assumptions,
+                    rejected_reasons,
+                    memo=cache,
+                ),
             )
+            for c, sub in expr.terms
         )
-    if isinstance(expr, MathMul):
-        return MathMul(
-            expr.coeff,
-            tuple(
-                (
-                    _optimize_elementary_subexprs(
-                        base,
-                        domain,
-                        policy,
-                        tracker,
-                        applied_rules,
-                        verified_assumptions,
-                        rejected_reasons,
-                    ),
-                    e,
-                )
-                for base, e in expr.factors
-            ),
+        res = (
+            expr
+            if all(nt[1] is ot[1] for nt, ot in zip(new_terms, expr.terms, strict=True))
+            else MathAdd(new_terms)
         )
-    if isinstance(expr, MathElem):
+    elif isinstance(expr, MathMul):
+        new_factors = tuple(
+            (
+                _optimize_elementary_subexprs(
+                    base,
+                    domain,
+                    policy,
+                    tracker,
+                    applied_rules,
+                    verified_assumptions,
+                    rejected_reasons,
+                    memo=cache,
+                ),
+                e,
+            )
+            for base, e in expr.factors
+        )
+        res = (
+            expr
+            if all(
+                nf[0] is of[0]
+                for nf, of in zip(new_factors, expr.factors, strict=True)
+            )
+            else MathMul(expr.coeff, new_factors)
+        )
+    elif isinstance(expr, MathElem):
         new_args: list[MathExpr] = []
         for idx, arg in enumerate(expr.args):
             opt_arg, _, _ = _simplify_math_expr_group(
@@ -2831,8 +3079,15 @@ def _optimize_elementary_subexprs(
                 rejected_reasons=rejected_reasons,
             )
             new_args.append(opt_arg[f"{expr.op}_arg{idx}"])
-        return MathElem(expr.op, tuple(new_args), expr.attrs)
-    return expr
+        res = (
+            expr
+            if all(na is oa for na, oa in zip(new_args, expr.args, strict=True))
+            else MathElem(expr.op, tuple(new_args), expr.attrs)
+        )
+    else:
+        res = expr
+    cache[eid] = res
+    return res
 
 
 def _simplify_math_expr_group(
@@ -2855,30 +3110,21 @@ def _simplify_math_expr_group(
     maps each accepted output name to its reduced ``(RatFunc, den_factors)``
     for shared-reciprocal scale-safe TensorIR lowering.
     """
-    # Step 1: Simplify inside pure elementary arguments first so e.g.
-    # exp(1 - (a - b)/(a + b)) simplifies its argument cleanly.
+    # Step 1: Simplify inside pure elementary arguments first (with shared DAG memo)
+    # so e.g. exp(1 - (a - b)/(a + b)) simplifies its argument cleanly in O(|DAG|).
+    elem_memo: dict[int, MathExpr] = {}
     prepped: dict[str, MathExpr] = {}
     for name, expr in exprs.items():
-        if isinstance(expr, MathElem):
-            prepped[name] = _optimize_elementary_subexprs(
-                expr,
-                domain,
-                policy,
-                tracker,
-                applied_rules,
-                verified_assumptions,
-                rejected_reasons,
-            )
-        else:
-            prepped[name] = _optimize_elementary_subexprs(
-                expr,
-                domain,
-                policy,
-                tracker,
-                applied_rules,
-                verified_assumptions,
-                rejected_reasons,
-            )
+        prepped[name] = _optimize_elementary_subexprs(
+            expr,
+            domain,
+            policy,
+            tracker,
+            applied_rules,
+            verified_assumptions,
+            rejected_reasons,
+            memo=elem_memo,
+        )
 
     atom_table = _AtomTable(domain)
     rat_results: dict[str, tuple[RatFunc, _AlgebraEvidence]] = {}
@@ -3012,7 +3258,10 @@ def _simplify_math_expr_group(
                     )
                 )
         else:
-            rejected_reasons.append(f"{name}:no_cost_or_stability_improvement")
+            # Do not record a misleading rejection if an inner elementary
+            # subexpression already improved this output.
+            if prepped[name] == exprs[name]:
+                rejected_reasons.append(f"{name}:no_cost_or_stability_improvement")
 
     return final_exprs, accepted_rats, atom_table
 
@@ -3033,9 +3282,9 @@ def optimize_math_program(
     started = time.perf_counter()
     domain = math_program.domain
     cache_id = math_optimization_cache_identity(eff_policy, domain)
-    cost_before = _estimate_math_cost(tuple(math_program.outputs.values()), domain)
 
     if not eff_policy.enabled:
+        zero_cost = MathCostEstimate(nodes=0, ops=0, divisions=0, cancellation_risk=0)
         return math_program, MathOptimizationReport(
             changed=False,
             stage=stage,
@@ -3046,10 +3295,12 @@ def optimize_math_program(
             verified_assumptions=(),
             rejected_reasons=("policy_disabled",),
             fallback_reason="policy_disabled",
-            cost_before=cost_before,
-            cost_after=cost_before,
+            cost_before=zero_cost,
+            cost_after=zero_cost,
             compile_time_seconds=time.perf_counter() - started,
         )
+
+    cost_before = _estimate_math_cost(tuple(math_program.outputs.values()), domain)
 
     if not eff_policy.allow_real_algebra:
         return math_program, MathOptimizationReport(
@@ -3116,7 +3367,15 @@ def optimize_math_program(
         )
 
     changed = any(new_outputs[k] != math_program.outputs[k] for k in math_program.outputs)
-    result_prog = MathProgram(new_outputs, domain=domain) if changed else math_program
+    result_prog = (
+        MathProgram(
+            new_outputs,
+            domain=domain,
+            output_specs=math_program.output_specs or None,
+        )
+        if changed
+        else math_program
+    )
     cost_after = _estimate_math_cost(tuple(result_prog.outputs.values()), domain)
     report = MathOptimizationReport(
         changed=changed,
@@ -3140,18 +3399,40 @@ def optimize_math_program(
 # ---------------------------------------------------------------------------
 
 
+def _den_factor_interval_safe_for_reciprocal(
+    den_factor: IntPoly,
+    atom_table: _AtomTable,
+    target_dtype: str,
+) -> bool:
+    """Return True if ``den_factor`` has an explicit bound safely away from 1/d overflow."""
+    iv = _poly_interval(den_factor, atom_table.atoms)
+    if iv is None:
+        return False
+    floor = Fraction(1, 10**300) if target_dtype == "float64" else Fraction(1, 10**30)
+    lo, _, hi, _ = iv
+    if lo is not None and lo >= floor:
+        return True
+    if hi is not None and hi <= -floor:
+        return True
+    return False
+
+
 class _RationalRegionEmitter:
     """Shared-DAG, scale-safe TensorIR emitter for a same-spec group of rational outputs.
 
     Key numerical and structural properties:
-    - Shares ``inv_d = 1 / d`` across all outputs that divide by ``d`` (when
-      ``policy.share_reciprocals=True`` and ``d`` is shared or has exponent >= 2),
-      while emitting direct ``divide(num, d)`` for single-use degree-1
-      denominators so subnormal inputs (e.g., ``1e-315``) never overflow ``1 / d``.
-    - Applies repeated reciprocal factors sequentially (``((num * inv_d) * inv_d)``)
-      and interleaves numerator factors with reciprocal factors when possible so
-      expressions like ``4 * b / s^3`` at ``1e120`` or ``1e-120`` and
-      ``(a * b) / s^2`` at ``1e160`` avoid intermediate overflow/underflow.
+    - Hoists a shared reciprocal ``inv_d = 1 / d`` only when ``share_reciprocals``
+      is enabled, ``d`` is reused across outputs/powers, AND either (a) ``d`` is
+      proven bounded away from subnormal reciprocal overflow, (b) the caller
+      opts in via ``assume_reciprocal_safe=True``, or (c) at least one output
+      already divides by ``d**k`` (``k >= 2``) with strictly lower numerator
+      degree (so the output itself overflows mathematically whenever ``1 / d``
+      would overflow). Pure degree-1 quotients (e.g., ``2*b/s`` and ``2*a/s``)
+      use direct ``divide`` so subnormal scales like ``1e-315`` (FP64) and
+      ``1e-40`` (FP32) stay finite.
+    - Interleaves numerator factors and denominator factors when lowering higher
+      powers so ``4 * b / s^3`` at ``1e120`` / ``1e-120`` and ``(a * b) / s^2``
+      at ``1e160`` / ``1e-315`` avoid intermediate overflow or underflow.
     - Memoizes every emitted sub-expression so shared prefixes such as
       ``b * inv_s`` and ``(b * inv_s) * inv_s`` are computed once across primal
       and derivative outputs.
@@ -3167,6 +3448,7 @@ class _RationalRegionEmitter:
         target_dtype: str,
         policy: MathOptimizationPolicy,
         den_total_uses: Mapping[IntPoly, int],
+        hoistable_reciprocals: frozenset[IntPoly],
         tracker: _BudgetTracker,
     ) -> None:
         self.atom_table = atom_table
@@ -3176,10 +3458,11 @@ class _RationalRegionEmitter:
         self.target_dtype = target_dtype
         self.policy = policy
         self.den_total_uses = den_total_uses
+        self.hoistable_reciprocals = hoistable_reciprocals
         self.tracker = tracker
 
         self._const_cache: dict[Fraction, Node] = {}
-        self._expr_cache: dict[MathExpr, Node] = {}
+        self._expr_cache: dict[int, Node] = {}
         self._poly_cache: dict[IntPoly, Node] = {}
         self._inv_cache: dict[IntPoly, Node] = {}
         self._mul_cache: dict[tuple[Node, Node], Node] = {}
@@ -3230,7 +3513,8 @@ class _RationalRegionEmitter:
         return node
 
     def emit_math_expr(self, expr: MathExpr) -> Node:
-        cached = self._expr_cache.get(expr)
+        eid = id(expr)
+        cached = self._expr_cache.get(eid)
         if cached is not None:
             return cached
         if isinstance(expr, MathConst):
@@ -3250,7 +3534,7 @@ class _RationalRegionEmitter:
             out = _emit_elementary(expr.op, args, dict(expr.attrs))
         else:
             raise TypeError(f"unsupported MathExpr: {type(expr)!r}")
-        self._expr_cache[expr] = out
+        self._expr_cache[eid] = out
         return out
 
     def _emit_monomial(self, mono: Monomial) -> Node:
@@ -3354,15 +3638,10 @@ class _RationalRegionEmitter:
                 cur = self._mul(cur, fn)
             return self._scale(cur, scale)
 
-        # Single-use degree-1 denominator: emit direct divide(num, d) to avoid
-        # forming 1/d (which could overflow on subnormal inputs like 1e-315!).
-        if (
-            len(den_flat) == 1
-            and (
-                not self.policy.share_reciprocals
-                or self.den_total_uses.get(den_flat[0], 0) <= 1
-            )
-        ):
+        # Degree-1 denominator that is NOT hoistable: emit direct divide(num, d)
+        # so subnormal inputs (e.g., 1e-315 in FP64 or 1e-40 in FP32) never
+        # overflow an intermediate 1 / d.
+        if len(den_flat) == 1 and den_flat[0] not in self.hoistable_reciprocals:
             den_node = self.emit_poly(den_flat[0])
             if not num_factor_nodes:
                 return self._div(self._const(scale), den_node)
@@ -3373,19 +3652,25 @@ class _RationalRegionEmitter:
             return self._scale(quot, scale)
 
         # Shared or higher-power denominator:
-        # Use shared inv_d = 1 / d when share_reciprocals=True, otherwise direct
-        # sequential divisions divide(cur, d).
-        use_inv = self.policy.share_reciprocals
+        # Use shared inv_d = 1 / d only for factors in hoistable_reciprocals;
+        # otherwise use direct scale-safe divisions (pairing fn / dn when possible).
         if self.policy.scale_safe_powers:
-            # Interleave numerator factors and denominator factors one-by-one so
-            # scale cancels immediately (e.g., (a * inv_s) * (b * inv_s) instead
-            # of (a * b) * (inv_s * inv_s), avoiding overflow at 1e160!).
             cur_node: Node | None = None
             n_idx = 0
             d_idx = 0
             n_len = len(num_factor_nodes)
             d_len = len(den_flat)
             while n_idx < n_len or d_idx < d_len:
+                if n_idx < n_len and d_idx < d_len and den_flat[d_idx] not in self.hoistable_reciprocals:
+                    # Pair fn / dn directly (e.g. (a / s) * (b / s)) so scale
+                    # cancels without forming 1/s or overflowing a*b / s^2.
+                    fn = num_factor_nodes[n_idx]
+                    dn = self.emit_poly(den_flat[d_idx])
+                    n_idx += 1
+                    d_idx += 1
+                    ratio = self._div(fn, dn)
+                    cur_node = ratio if cur_node is None else self._mul(cur_node, ratio)
+                    continue
                 if n_idx < n_len:
                     fn = num_factor_nodes[n_idx]
                     n_idx += 1
@@ -3393,7 +3678,7 @@ class _RationalRegionEmitter:
                 if d_idx < d_len:
                     df = den_flat[d_idx]
                     d_idx += 1
-                    if use_inv:
+                    if df in self.hoistable_reciprocals:
                         inv_d = self._emit_inv_factor(df)
                         cur_node = (
                             inv_d if cur_node is None else self._mul(cur_node, inv_d)
@@ -3408,10 +3693,11 @@ class _RationalRegionEmitter:
             assert cur_node is not None
             return self._scale(cur_node, scale)
 
-        # Non-interleaved reciprocal power lowering (still shares inv_d^k).
+        # Non-interleaved reciprocal power lowering (still shares hoistable inv_d).
+        all_hoist = all(df in self.hoistable_reciprocals for df in den_flat)
         den_prod: Node | None = None
         for df in den_flat:
-            if use_inv:
+            if all_hoist:
                 inv_d = self._emit_inv_factor(df)
                 den_prod = inv_d if den_prod is None else self._mul(den_prod, inv_d)
             else:
@@ -3419,12 +3705,12 @@ class _RationalRegionEmitter:
                 den_prod = dn if den_prod is None else self._mul(den_prod, dn)
         assert den_prod is not None
         if not num_factor_nodes:
-            res = den_prod if use_inv else self._div(self._const(Fraction(1)), den_prod)
+            res = den_prod if all_hoist else self._div(self._const(Fraction(1)), den_prod)
             return self._scale(res, scale)
         num_prod = num_factor_nodes[0]
         for fn in num_factor_nodes[1:]:
             num_prod = self._mul(num_prod, fn)
-        res = self._mul(num_prod, den_prod) if use_inv else self._div(num_prod, den_prod)
+        res = self._mul(num_prod, den_prod) if all_hoist else self._div(num_prod, den_prod)
         return self._scale(res, scale)
 
 
@@ -3459,13 +3745,25 @@ def optimize_tensor_math(
 
     started = time.perf_counter()
     cache_id = math_optimization_cache_identity(eff_policy, eff_domain)
-    extracted, opaque_nodes = _extract_program_to_math(program, domain=eff_domain)
     live_nodes = program.live_nodes
-    cost_before = _estimate_tensor_cost(
-        live_nodes, tuple(extracted.values()), eff_domain
-    )
 
-    def _finish_unchanged(reason: str) -> tuple[Program, MathOptimizationReport]:
+    def _quick_cost() -> MathCostEstimate:
+        live_ops = 0
+        divisions = 0
+        for node in live_nodes:
+            if node.op in ("input", "constant", "broadcast"):
+                continue
+            live_ops += 1
+            if node.op == "divide":
+                divisions += 1
+        return MathCostEstimate(
+            nodes=len(live_nodes), ops=live_ops, divisions=divisions, cancellation_risk=0
+        )
+
+    def _finish_unchanged(
+        reason: str, cost: MathCostEstimate | None = None
+    ) -> tuple[Program, MathOptimizationReport]:
+        c = _quick_cost() if cost is None else cost
         report = MathOptimizationReport(
             changed=False,
             stage=stage,
@@ -3476,13 +3774,15 @@ def optimize_tensor_math(
             verified_assumptions=(),
             rejected_reasons=(reason,),
             fallback_reason=reason,
-            cost_before=cost_before,
-            cost_after=cost_before,
+            cost_before=c,
+            cost_after=c,
             compile_time_seconds=time.perf_counter() - started,
         )
         tagged = _attach_math_provenance(program, report)
         return tagged, report
 
+    # Fast-path guards BEFORE any extraction or expression-level analysis so
+    # disabled or oversized graphs never pay extraction/traversal overhead.
     if not eff_policy.enabled:
         return _finish_unchanged("policy_disabled")
 
@@ -3497,6 +3797,11 @@ def optimize_tensor_math(
         return _finish_unchanged(
             f"exceeded max_region_nodes ({eff_policy.budget.max_region_nodes})"
         )
+
+    extracted, opaque_nodes = _extract_program_to_math(program, domain=eff_domain)
+    cost_before = _estimate_tensor_cost(
+        live_nodes, tuple(extracted.values()), eff_domain
+    )
 
     # Group real floating-point outputs by (indices, dtype) so each group shares
     # common reciprocals and intermediate factors cleanly.
@@ -3537,12 +3842,32 @@ def optimize_tensor_math(
             ):
                 continue
 
-            # Count total denominator factor occurrences across accepted outputs
-            # in this shape/dtype group to decide shared reciprocal lifting.
+            # Count total denominator factor occurrences and identify factors
+            # that are provably safe to hoist as shared inv_d = 1 / d without
+            # introducing subnormal reciprocal overflow.
             den_total_uses: dict[IntPoly, int] = defaultdict(int)
-            for _, (_, den_facs) in accepted_rats.items():
+            den_has_neg_scaling_higher_power: set[IntPoly] = set()
+            for _, (rat, den_facs) in accepted_rats.items():
+                total_den_deg = sum(df.total_degree * mult for df, mult in den_facs)
+                num_deg = rat.num.total_degree
                 for df, mult in den_facs:
                     den_total_uses[df] += mult
+                    if mult >= 2 and num_deg < total_den_deg:
+                        den_has_neg_scaling_higher_power.add(df)
+
+            hoistable: set[IntPoly] = set()
+            if eff_policy.share_reciprocals:
+                for df, total_uses in den_total_uses.items():
+                    if total_uses < 2:
+                        continue
+                    if (
+                        eff_policy.assume_reciprocal_safe
+                        or df in den_has_neg_scaling_higher_power
+                        or _den_factor_interval_safe_for_reciprocal(
+                            df, atom_table, target_dtype
+                        )
+                    ):
+                        hoistable.add(df)
 
             emitter = _RationalRegionEmitter(
                 atom_table=atom_table,
@@ -3552,6 +3877,7 @@ def optimize_tensor_math(
                 target_dtype=target_dtype,
                 policy=eff_policy,
                 den_total_uses=den_total_uses,
+                hoistable_reciprocals=frozenset(hoistable),
                 tracker=tracker,
             )
 
@@ -3580,9 +3906,18 @@ def optimize_tensor_math(
         )
         return _attach_math_provenance(program, report), report
 
-    candidate_prog = (
-        Program(new_outputs, provenance=program.provenance) if any_changed else program
-    )
+    if any_changed:
+        # Preserve original program.definitions plus any original input nodes
+        # that algebraic simplification eliminated from live outputs so
+        # downstream AD (linearize/transpose_program) can still differentiate
+        # w.r.t. eliminated inputs (producing exact structural zeros).
+        orig_inputs = tuple(n for n in program.nodes if n.op == "input")
+        preserved_defs = tuple(dict.fromkeys((*program.definitions, *orig_inputs)))
+        candidate_prog = Program(
+            new_outputs, definitions=preserved_defs, provenance=program.provenance
+        )
+    else:
+        candidate_prog = program
     after_extracted, _ = _extract_program_to_math(candidate_prog, domain=eff_domain)
     cost_after = _estimate_tensor_cost(
         candidate_prog.live_nodes, tuple(after_extracted.values()), eff_domain
@@ -3656,7 +3991,16 @@ def _substitute_inputs_with_constants(
         else:
             replacements[node] = node
     outputs = {name: replacements[n] for name, n in program.outputs.items()}
-    return Program(outputs, provenance=program.provenance)
+    # Retain original non-substituted input definitions so higher-order AD can
+    # still differentiate w.r.t. inputs whose first derivative simplified to 0.
+    preserved_defs = tuple(
+        dict.fromkeys(
+            replacements[n]
+            for n in (*program.definitions, *(nd for nd in program.nodes if nd.op == "input"))
+            if not (n.op == "input" and n.attrs["name"] in substitutions)
+        )
+    )
+    return Program(outputs, definitions=preserved_defs, provenance=program.provenance)
 
 
 def _merge_programs(programs: Mapping[str, tuple[Program, str]]) -> Program:
