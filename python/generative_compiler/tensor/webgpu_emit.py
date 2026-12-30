@@ -1509,8 +1509,8 @@ def emit_webgpu_dynamic_bundle(
     byte offsets from that layout and any non-uniform constants or index tables
     are embedded inline in ``plan_json["inline_static_copies"]``.
     """
-    if weight_storage_dtype not in ("float32", "float16"):
-        raise ValueError("weight_storage_dtype must be 'float32' or 'float16'")
+    if weight_storage_dtype not in ("float32", "float16", "float64"):
+        raise ValueError("weight_storage_dtype must be 'float32', 'float16', or 'float64'")
     for step in plan.steps:
         if (
             not step.virtual

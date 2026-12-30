@@ -216,7 +216,7 @@ def _build_mlip_cpu_bridge(
     type_list_c = ", ".join(f'"{_escape_c_str(sym)}"' for sym in species)
     weights_bytes = int(core_manifest["weights_bin"]["nbytes"])
     caps = (
-        "(GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_VIRIAL"
+        "(GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_VIRIAL | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL"
         + (" | GQC_MLIP_CUDA_CAP_ATOM_ENERGY" if atom_energy_slot >= 0 else "")
         + ")"
     )
@@ -230,6 +230,7 @@ def _build_mlip_cpu_bridge(
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -296,8 +297,9 @@ static std::string discover_default_weights_path() {{
   Dl_info dl_info = {{}};
   if (dladdr(reinterpret_cast<const void*>(&kModelInfo), &dl_info) != 0 && dl_info.dli_fname) {{
     std::string p(dl_info.dli_fname);
+    const std::size_t slash = p.rfind('/');
     const std::size_t dot = p.rfind('.');
-    if (dot != std::string::npos) p.resize(dot);
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.resize(dot);
     p += ".weights.bin";
     return p;
   }}
@@ -387,6 +389,22 @@ void gqc_mlip_cuda_destroy(gqc_mlip_cuda_handle_t handle) {{
   delete handle;
 }}
 
+int32_t gqc_mlip_cuda_eval_device_ex(
+    gqc_mlip_cuda_handle_t handle,
+    const gqc_mlip_cuda_nlist_view_t* view,
+    double* d_f,
+    double* d_e_atom,
+    double* h_etotal,
+    double* h_virial6,
+    double* d_atom_virial6,
+    void* cuda_stream) {{
+  (void)view; (void)d_f; (void)d_e_atom; (void)h_etotal; (void)h_virial6; (void)d_atom_virial6; (void)cuda_stream;
+  const char* msg = "This MLIP bundle was compiled for CPU host execution only; use gqc_mlip_cuda_eval_host.";
+  if (handle) handle->last_error = msg;
+  g_{prefix}cpu_last_error = msg;
+  return -100;
+}}
+
 int32_t gqc_mlip_cuda_eval_device(
     gqc_mlip_cuda_handle_t handle,
     const gqc_mlip_cuda_nlist_view_t* view,
@@ -395,11 +413,7 @@ int32_t gqc_mlip_cuda_eval_device(
     double* h_etotal,
     double* h_virial6,
     void* cuda_stream) {{
-  (void)view; (void)d_f; (void)d_e_atom; (void)h_etotal; (void)h_virial6; (void)cuda_stream;
-  const char* msg = "This MLIP bundle was compiled for CPU host execution only; use gqc_mlip_cuda_eval_host.";
-  if (handle) handle->last_error = msg;
-  g_{prefix}cpu_last_error = msg;
-  return -100;
+  return gqc_mlip_cuda_eval_device_ex(handle, view, d_f, d_e_atom, h_etotal, h_virial6, nullptr, cuda_stream);
 }}
 
 int32_t gqc_mlip_cuda_eval_device_async(
@@ -418,13 +432,14 @@ int32_t gqc_mlip_cuda_eval_device_async(
   return -100;
 }}
 
-int32_t gqc_mlip_cuda_eval_host(
+int32_t gqc_mlip_cuda_eval_host_ex(
     gqc_mlip_cuda_handle_t h,
     const gqc_mlip_cuda_host_view_t* view,
     double* h_f,
     double* h_e_atom,
     double* h_etotal,
-    double* h_virial6) {{
+    double* h_virial6,
+    double* h_atom_virial6) {{
   using namespace {prefix}cpu_bridge;
   if (!h || !h->core || !view) {{
     g_{prefix}cpu_last_error = "null handle or host view";
@@ -442,9 +457,16 @@ int32_t gqc_mlip_cuda_eval_host(
     return -2;
   }}
   const double coord_scale = (view->coord_to_angstrom > 0.0) ? view->coord_to_angstrom : 1.0;
-  const double energy_scale = (view->energy_from_ev != 0.0) ? view->energy_from_ev : 1.0;
-  const double force_scale = (view->force_from_ev_ang != 0.0) ? view->force_from_ev_ang : 1.0;
-  const double virial_scale = (view->virial_from_ev != 0.0) ? view->virial_from_ev : 1.0;
+  const double energy_scale = (view->energy_from_ev > 0.0) ? view->energy_from_ev : 1.0;
+  const double force_scale = (view->force_from_ev_ang > 0.0) ? view->force_from_ev_ang : 1.0;
+  const double virial_scale = (view->virial_from_ev > 0.0) ? view->virial_from_ev : 1.0;
+  const auto fold_target = [&](int32_t idx) noexcept -> int32_t {{
+    if (idx >= nlocal && view->ghost_owner) {{
+      const int32_t owner = view->ghost_owner[idx];
+      if (owner >= 0 && owner < nlocal) return owner;
+    }}
+    return idx;
+  }};
 
   if constexpr (kIsDenseNlist != 0) {{
     // Dense neighbor-list MLIP path (e.g. se_e2_a, se_e2_r, se_e3, hybrid, etc.)
@@ -579,20 +601,32 @@ int32_t gqc_mlip_cuda_eval_host(
         const double fy = -static_cast<double>(p_cg[static_cast<std::size_t>(k) * 3u + 1u]);
         const double fz = -static_cast<double>(p_cg[static_cast<std::size_t>(k) * 3u + 2u]);
         if (h_f) {{
-          h_f[static_cast<std::size_t>(k) * 3u + 0u] += fx * force_scale;
-          h_f[static_cast<std::size_t>(k) * 3u + 1u] += fy * force_scale;
-          h_f[static_cast<std::size_t>(k) * 3u + 2u] += fz * force_scale;
+          const int32_t dst_k = fold_target(k);
+          h_f[static_cast<std::size_t>(dst_k) * 3u + 0u] += fx * force_scale;
+          h_f[static_cast<std::size_t>(dst_k) * 3u + 1u] += fy * force_scale;
+          h_f[static_cast<std::size_t>(dst_k) * 3u + 2u] += fz * force_scale;
         }}
-        if (view->compute_virial && h_virial6) {{
+        if ((view->compute_virial && h_virial6) || h_atom_virial6) {{
           const double xk = view->x[static_cast<std::size_t>(k) * 3u + 0u] * coord_scale;
           const double yk = view->x[static_cast<std::size_t>(k) * 3u + 1u] * coord_scale;
           const double zk = view->x[static_cast<std::size_t>(k) * 3u + 2u] * coord_scale;
-          v6[0] += xk * fx;
-          v6[1] += yk * fy;
-          v6[2] += zk * fz;
-          v6[3] += 0.5 * (xk * fy + yk * fx);
-          v6[4] += 0.5 * (xk * fz + zk * fx);
-          v6[5] += 0.5 * (yk * fz + zk * fy);
+          const double w0 = xk * fx;
+          const double w1 = yk * fy;
+          const double w2 = zk * fz;
+          const double w3 = 0.5 * (xk * fy + yk * fx);
+          const double w4 = 0.5 * (xk * fz + zk * fx);
+          const double w5 = 0.5 * (yk * fz + zk * fy);
+          v6[0] += w0; v6[1] += w1; v6[2] += w2; v6[3] += w3; v6[4] += w4; v6[5] += w5;
+          if (h_atom_virial6) {{
+            const int32_t dst_k = fold_target(k);
+            const std::size_t ab = static_cast<std::size_t>(dst_k) * 6u;
+            h_atom_virial6[ab + 0u] += w0 * virial_scale;
+            h_atom_virial6[ab + 1u] += w1 * virial_scale;
+            h_atom_virial6[ab + 2u] += w2 * virial_scale;
+            h_atom_virial6[ab + 3u] += w3 * virial_scale;
+            h_atom_virial6[ab + 4u] += w4 * virial_scale;
+            h_atom_virial6[ab + 5u] += w5 * virial_scale;
+          }}
         }}
       }}
     }}
@@ -639,6 +673,10 @@ int32_t gqc_mlip_cuda_eval_host(
         }}
       }}
     }}
+    if (h->edge_i.size() > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {{
+      h->last_error = "active edge count exceeds int32_t limit";
+      return -7;
+    }}
     const int32_t n_edges = static_cast<int32_t>(h->edge_i.size());
     h->row_ptr[static_cast<std::size_t>(nlocal)] = n_edges;
 
@@ -648,6 +686,10 @@ int32_t gqc_mlip_cuda_eval_host(
       for (int32_t i = 0; i < nlocal; ++i) {{
         const std::int64_t deg = h->row_ptr[static_cast<std::size_t>(i + 1)] - h->row_ptr[static_cast<std::size_t>(i)];
         p_acc += deg * deg;
+        if (p_acc > static_cast<std::int64_t>(std::numeric_limits<int32_t>::max())) {{
+          h->last_error = "active edge-pair count exceeds int32_t limit";
+          return -7;
+        }}
       }}
       n_pairs = static_cast<int32_t>(p_acc);
     }}
@@ -757,23 +799,43 @@ int32_t gqc_mlip_cuda_eval_host(
         const double gy = static_cast<double>(p_eg[static_cast<std::size_t>(e) * 3u + 1u]);
         const double gz = static_cast<double>(p_eg[static_cast<std::size_t>(e) * 3u + 2u]);
         if (h_f) {{
+          const int32_t dst_j = fold_target(j);
           h_f[static_cast<std::size_t>(i) * 3u + 0u] += gx * force_scale;
           h_f[static_cast<std::size_t>(i) * 3u + 1u] += gy * force_scale;
           h_f[static_cast<std::size_t>(i) * 3u + 2u] += gz * force_scale;
-          h_f[static_cast<std::size_t>(j) * 3u + 0u] -= gx * force_scale;
-          h_f[static_cast<std::size_t>(j) * 3u + 1u] -= gy * force_scale;
-          h_f[static_cast<std::size_t>(j) * 3u + 2u] -= gz * force_scale;
+          h_f[static_cast<std::size_t>(dst_j) * 3u + 0u] -= gx * force_scale;
+          h_f[static_cast<std::size_t>(dst_j) * 3u + 1u] -= gy * force_scale;
+          h_f[static_cast<std::size_t>(dst_j) * 3u + 2u] -= gz * force_scale;
         }}
-        if (view->compute_virial && h_virial6) {{
+        if ((view->compute_virial && h_virial6) || h_atom_virial6) {{
           const double dx = h->edge_dx[static_cast<std::size_t>(e) * 3u + 0u];
           const double dy = h->edge_dx[static_cast<std::size_t>(e) * 3u + 1u];
           const double dz = h->edge_dx[static_cast<std::size_t>(e) * 3u + 2u];
-          v6[0] += -dx * gx;
-          v6[1] += -dy * gy;
-          v6[2] += -dz * gz;
-          v6[3] += -0.5 * (dx * gy + dy * gx);
-          v6[4] += -0.5 * (dx * gz + dz * gx);
-          v6[5] += -0.5 * (dy * gz + dz * gy);
+          const double w0 = -dx * gx;
+          const double w1 = -dy * gy;
+          const double w2 = -dz * gz;
+          const double w3 = -0.5 * (dx * gy + dy * gx);
+          const double w4 = -0.5 * (dx * gz + dz * gx);
+          const double w5 = -0.5 * (dy * gz + dz * gy);
+          v6[0] += w0; v6[1] += w1; v6[2] += w2; v6[3] += w3; v6[4] += w4; v6[5] += w5;
+          if (h_atom_virial6) {{
+            const int32_t dst_j = fold_target(j);
+            const std::size_t ib = static_cast<std::size_t>(i) * 6u;
+            const std::size_t jb = static_cast<std::size_t>(dst_j) * 6u;
+            const double s_half = 0.5 * virial_scale;
+            h_atom_virial6[ib + 0u] += w0 * s_half;
+            h_atom_virial6[ib + 1u] += w1 * s_half;
+            h_atom_virial6[ib + 2u] += w2 * s_half;
+            h_atom_virial6[ib + 3u] += w3 * s_half;
+            h_atom_virial6[ib + 4u] += w4 * s_half;
+            h_atom_virial6[ib + 5u] += w5 * s_half;
+            h_atom_virial6[jb + 0u] += w0 * s_half;
+            h_atom_virial6[jb + 1u] += w1 * s_half;
+            h_atom_virial6[jb + 2u] += w2 * s_half;
+            h_atom_virial6[jb + 3u] += w3 * s_half;
+            h_atom_virial6[jb + 4u] += w4 * s_half;
+            h_atom_virial6[jb + 5u] += w5 * s_half;
+          }}
         }}
       }}
     }}
@@ -782,6 +844,16 @@ int32_t gqc_mlip_cuda_eval_host(
     }}
     return 0;
   }}
+}}
+
+int32_t gqc_mlip_cuda_eval_host(
+    gqc_mlip_cuda_handle_t h,
+    const gqc_mlip_cuda_host_view_t* view,
+    double* h_f,
+    double* h_e_atom,
+    double* h_etotal,
+    double* h_virial6) {{
+  return gqc_mlip_cuda_eval_host_ex(h, view, h_f, h_e_atom, h_etotal, h_virial6, nullptr);
 }}
 
 const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t handle) {{
@@ -820,6 +892,12 @@ def compile_mlip_cpu_bundle(
     keep_cpp: bool = True,
 ) -> MlipCpuArtifact:
     """Compile any Array-API traced edge-graph or dense-nlist MLIP into a standalone CPU ``.so`` + ``.weights.bin``."""
+    if precision_mode not in ("fp64", "fp32"):
+        raise ValueError(
+            f"CPU MLIP precision_mode must be 'fp64' or 'fp32', got {precision_mode!r}"
+        )
+    if precision_mode == "fp64" and weight_storage_dtype == "float32":
+        weight_storage_dtype = "float64"
     input_names = {nd.attrs["name"] for nd in traced.program.nodes if nd.op == "input"}
     runtime_inputs = input_names - set(traced.weight_feeds.keys()) - {"bar_energy"}
     output_names = set(traced.program.outputs)
@@ -1010,8 +1088,15 @@ def export_mlip_cpu(
     **frontend_kwargs: typing.Any,
 ) -> MlipCpuArtifact:
     """Model-agnostic MLIP -> Array API -> TensorIR -> OpenMP C++17 CPU ``.so`` compiler."""
-    if precision_mode == "fp64" and "edge_dtype" not in frontend_kwargs:
-        frontend_kwargs["edge_dtype"] = "float64"
+    if precision_mode not in ("fp64", "fp32"):
+        raise ValueError(
+            f"CPU MLIP precision_mode must be 'fp64' or 'fp32', got {precision_mode!r}"
+        )
+    if precision_mode == "fp64":
+        if "edge_dtype" not in frontend_kwargs:
+            frontend_kwargs["edge_dtype"] = "float64"
+        if weight_storage_dtype == "float32":
+            weight_storage_dtype = "float64"
     traced, spec = load_and_trace_mlip(
         source, frontend=frontend, species=species, **frontend_kwargs
     )

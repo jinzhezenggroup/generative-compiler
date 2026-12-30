@@ -363,8 +363,11 @@ def export_mlip_cuda(
     Supports any edge-graph registered frontend (such as ``"dpa4c"``) or a
     pure-Python Array-API callable specification ``"python:pkg.mod:fn"``.
     """
-    if precision_mode == "fp64" and "edge_dtype" not in frontend_kwargs:
-        frontend_kwargs["edge_dtype"] = "float64"
+    if precision_mode == "fp64":
+        if "edge_dtype" not in frontend_kwargs:
+            frontend_kwargs["edge_dtype"] = "float64"
+        if weight_storage_dtype == "float32":
+            weight_storage_dtype = "float64"
     traced, spec = load_and_trace_mlip(
         source, frontend=frontend, species=species, **frontend_kwargs
     )

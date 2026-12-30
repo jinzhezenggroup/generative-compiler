@@ -148,6 +148,17 @@ from .dynamic_symbolic import (
 )
 from .scaled_arithmetic import emit_scaled_bilinear
 
+SUPPORTED_GEMM_PRECISIONS: tuple[str, ...] = (
+    "fp64",
+    "fp32",
+    "fp32_native",
+    "tf32",
+    "fp16",
+    "fp16_fast",
+    "bf16",
+    "fp8",
+)
+
 
 def emit_cuda_resident_dynamic_source(
     plan: typing.Any,
@@ -167,7 +178,7 @@ def emit_cuda_resident_dynamic_source(
     """Emit standalone zero-LibTorch dynamic-extent CUDA C++ source and layout manifest."""
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CUDA resident symbol prefix must be empty or a C identifier")
-    if gemm_precision not in ("fp64", "fp32", "fp32_native", "tf32", "fp16", "fp16_fast", "bf16", "fp8"):
+    if gemm_precision not in SUPPORTED_GEMM_PRECISIONS:
         raise ValueError(
             "gemm_precision must be 'fp64', 'fp32', 'fp32_native', 'tf32', 'fp16', 'fp16_fast', 'bf16', or 'fp8'"
         )
@@ -1540,6 +1551,8 @@ def emit_cuda_resident_dynamic_source(
         fp16_gemm_eligible_uses: dict[int, set[int]] = {}
         for g_step in sorted(gemm_steps):
             st = plan.steps[g_step]
+            if st.node.spec.dtype != "float32":
+                continue
             kind = str(st.gemm)
             swapped = kind.startswith("direct-swap-")
             flags = kind.removeprefix("direct-swap-").removeprefix("direct-")
@@ -1706,7 +1719,8 @@ def emit_cuda_resident_dynamic_source(
     used_beta1_res: set[int] = set()
     for g_step in sorted(unbatched_gemm_steps):
         if (
-            g_step in output_step_set
+            plan.steps[g_step].node.spec.dtype != "float32"
+            or g_step in output_step_set
             or g_step in csr_hbm_keep
             or g_step in fp16_dyn_steps
         ):
@@ -2005,6 +2019,8 @@ def emit_cuda_resident_dynamic_source(
         fp16_gemm_inputs_elig: dict[int, set[int]] = {}
         for g_step in sorted(gemm_steps):
             st_g = plan.steps[g_step]
+            if st_g.node.spec.dtype != "float32":
+                continue
             kind_g = str(st_g.gemm)
             sw_g = kind_g.startswith("direct-swap-")
             fl_g = kind_g.removeprefix("direct-swap-").removeprefix("direct-")
@@ -2420,6 +2436,8 @@ def emit_cuda_resident_dynamic_source(
     if use_lowp_gemm:
         for i in sorted(gemm_steps):
             st = plan.steps[i]
+            if st.node.spec.dtype != "float32":
+                continue
             kind = str(st.gemm)
             swapped = kind.startswith("direct-swap-")
             a_step, b_step = (
@@ -2480,6 +2498,8 @@ def emit_cuda_resident_dynamic_source(
         sorted_gemms = sorted(gemm_steps)
         for g_idx_pos, g_step in enumerate(sorted_gemms):
             st = plan.steps[g_step]
+            if st.node.spec.dtype != "float32":
+                continue
             kind = str(st.gemm)
             swapped = kind.startswith("direct-swap-")
             flags = kind.removeprefix("direct-swap-").removeprefix("direct-")

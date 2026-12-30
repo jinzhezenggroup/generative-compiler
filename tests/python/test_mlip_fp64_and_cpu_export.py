@@ -29,6 +29,7 @@ GQC_MLIP_CUDA_CAP_DEVICE_EVAL = 1 << 0
 GQC_MLIP_CUDA_CAP_HOST_EVAL = 1 << 1
 GQC_MLIP_CUDA_CAP_VIRIAL = 1 << 2
 GQC_MLIP_CUDA_CAP_ATOM_ENERGY = 1 << 3
+GQC_MLIP_CUDA_CAP_ATOM_VIRIAL = 1 << 7
 
 
 class _CMlipInfo(ctypes.Structure):
@@ -384,6 +385,154 @@ def test_compile_mlip_cpu_bundle_dense_nlist_fp64(tmp_path: Path) -> None:
         art.so_path, coords, types, rcut, nlocal=2, ghost_owner=ghost_owner
     )
     assert np.isfinite(etot) and etot > 0.0
-    # Newton's 3rd law: sum of all forces (local + ghost) == 0
-    assert np.allclose(np.sum(forces, axis=0), 0.0, atol=1e-11)
+    # Ghost forces must be folded onto local owners (matching CUDA bridge):
+    # forces[2:] remains untouched (0), and sum(forces[:2]) == 0!
+    assert np.allclose(forces[2:], 0.0, atol=1e-12)
+    assert np.allclose(np.sum(forces[:2], axis=0), 0.0, atol=1e-11)
     assert np.all(np.isfinite(vir6))
+
+
+@pytest.mark.skipif(
+    shutil.which("g++") is None and shutil.which("clang++") is None,
+    reason="C++17 compiler required",
+)
+def test_cpu_mlip_ex_symbols_ghost_folding_and_edge_cases(tmp_path: Path) -> None:
+    """Verify _ex C ABI symbols, ghost force folding, atom virials, += accumulation, ilist=None, neigh_mask, and nlocal=0."""
+    traced, spec, _ = _make_edge_mlp_program(edge_dtype="float64")
+    art = compile_mlip_cpu_bundle(
+        traced,
+        spec,
+        tmp_path,
+        model_id="test_edge_ex",
+        precision_mode="fp64",
+    )
+    assert art.manifest["weights_bytes"] > 0
+
+    lib = ctypes.CDLL(str(art.so_path))
+    lib.gqc_mlip_cuda_get_info.restype = ctypes.POINTER(_CMlipInfo)
+    lib.gqc_mlip_cuda_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.gqc_mlip_cuda_create.restype = ctypes.c_int32
+    lib.gqc_mlip_cuda_destroy.argtypes = [ctypes.c_void_p]
+    lib.gqc_mlip_cuda_eval_device_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.gqc_mlip_cuda_eval_device_ex.restype = ctypes.c_int32
+    lib.gqc_mlip_cuda_eval_host_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_CHostView),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.gqc_mlip_cuda_eval_host_ex.restype = ctypes.c_int32
+
+    info = lib.gqc_mlip_cuda_get_info().contents
+    assert info.capabilities & GQC_MLIP_CUDA_CAP_ATOM_VIRIAL
+
+    handle = ctypes.c_void_p()
+    assert lib.gqc_mlip_cuda_create(None, ctypes.byref(handle)) == 0
+    try:
+        # Device _ex must cleanly return -100 on CPU-only bundle
+        assert lib.gqc_mlip_cuda_eval_device_ex(handle, None, None, None, None, None, None, None) == -100
+
+        # 1. nlocal == 0 fast path
+        empty_v = _CHostView()
+        empty_v.nlocal = 0
+        empty_v.nall = 0
+        et_zero = ctypes.c_double(99.0)
+        vir_zero = np.ones(6, dtype=np.float64)
+        assert lib.gqc_mlip_cuda_eval_host_ex(
+            handle, ctypes.byref(empty_v), None, None, ctypes.byref(et_zero),
+            vir_zero.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None,
+        ) == 0
+        assert et_zero.value == 0.0
+        assert np.allclose(vir_zero, 0.0)
+
+        # 2. Ghost folding + atom virials + ilist=None + neigh_mask + += accumulation + non-unit scales
+        coords = np.array(
+            [[0.0, 0.0, 0.0], [1.4, 0.2, -0.1], [-1.3, 0.5, 0.2]],
+            dtype=np.float64,
+        )
+        types = np.array([0, 1, 1], dtype=np.int32)
+        ghost_owner = np.array([0, 1, 1], dtype=np.int32)
+        # Encode high bits in neighbor indices and strip via neigh_mask=0x3FFFFFFF
+        n0 = np.array([1 | (1 << 30), 2 | (1 << 30)], dtype=np.int32)
+        n1 = np.array([0 | (1 << 30)], dtype=np.int32)
+        numneigh = np.array([len(n0), len(n1)], dtype=np.int32)
+        firstneigh = (ctypes.POINTER(ctypes.c_int32) * 2)(
+            n0.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            n1.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+
+        view = _CHostView()
+        view.nlocal = 2
+        view.nall = 3
+        view.inum = 2
+        view.ilist = None
+        view.numneigh = numneigh.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        view.firstneigh = firstneigh
+        view.neigh_mask = 0x3FFFFFFF
+        view.x = coords.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        view.type = types.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        view.ghost_owner = ghost_owner.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        view.coord_to_angstrom = 1.0
+        view.energy_from_ev = 2.0
+        view.force_from_ev_ang = 2.0
+        view.virial_from_ev = 2.0
+        view.compute_energy = 1
+        view.compute_virial = 1
+        view.newton_pair = 1
+
+        init_f = np.full((3, 3), 5.0, dtype=np.float64)
+        forces = init_f.copy()
+        atom_vir = np.zeros((3, 6), dtype=np.float64)
+        etot = ctypes.c_double(0.0)
+        vir6 = np.zeros(6, dtype=np.float64)
+        rc = lib.gqc_mlip_cuda_eval_host_ex(
+            handle,
+            ctypes.byref(view),
+            forces.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            None,
+            ctypes.byref(etot),
+            vir6.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            atom_vir.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        assert rc == 0
+        # Ghost slot 2 stays untouched at initial value 5.0; local forces sum to 0 after subtracting init_f
+        assert np.allclose(forces[2], 5.0, atol=1e-12)
+        df = forces[:2] - 5.0
+        assert np.allclose(np.sum(df, axis=0), 0.0, atol=1e-11)
+        # Sum of folded per-atom virials matches global virial6
+        assert np.allclose(atom_vir[2], 0.0, atol=1e-12)
+        assert np.allclose(np.sum(atom_vir[:2], axis=0), vir6, atol=1e-11)
+    finally:
+        lib.gqc_mlip_cuda_destroy(handle)
+
+
+def test_mixed_fp32_fp64_graph_under_fp16_gemm_precision_does_not_cast_f64_weights() -> None:
+    """Regression test: FP64 GEMMs in a mixed-precision graph must never leak into fp16_weight_map."""
+    traced, _, _ = _make_edge_mlp_program(edge_dtype="float64")
+    plan = plan_cuda(traced.program, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE)
+    src, manifest = emit_cuda_resident_dynamic_source(
+        plan,
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        static_input_names=traced.weight_feeds.keys(),
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        gemm_precision="fp16",
+        weight_storage_dtype="float64",
+    )
+    assert manifest["fp16_weights_bytes"] == 0
+    assert "CUDA_R_64F" in src
+    assert "cast_f32_to_f16_vec<<<" not in src
+
