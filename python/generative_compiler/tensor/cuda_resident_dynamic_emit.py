@@ -10256,7 +10256,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 f"    const size_t _max_el = std::numeric_limits<size_t>::max() / sizeof({lowp_ty});\n"
                 f"    if (_pad_m > _max_el || (_fac_m > 0 && _ext_m > (_max_el - _pad_m) / _fac_m)) return -5;\n"
                 f"    const size_t _cand_m = (_ext_m * _fac_m + _pad_m) * sizeof({lowp_ty});\n"
-                f"    if (_cand_m > fp16_need) fp16_need = _cand_m;\n"
+                f"    fp16_need = std::max(fp16_need, _cand_m);\n"
                 f"  }}"
             )
         need_lines.extend(

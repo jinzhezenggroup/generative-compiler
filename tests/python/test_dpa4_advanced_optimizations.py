@@ -875,7 +875,7 @@ def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> 
     )
     assert b_l5.manifest["fused_fp32_mlp"] is True
     assert b_l5.manifest["cublas_gemm_count"] == 0
-    assert "if (ctx->sym_extents[0] > 0)" in b_l5.cuda_source
+    assert "if (next_extents[0] > 0)" in b_l5.cuda_source
 
     # 2. Hopper/Ada/Blackwell (sm_89 / sm_90 / sm_100 / sm_120) auto-selects exact-FP32 3xFP16 TC MMA,
     #    while sm_86 defaults to generalized SIMT FP32.
@@ -1174,7 +1174,7 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
         and "sm_wlo1" in src_tc
     )
     assert "sm_ds0" in src_tc
-    assert "ctx->mlp_scratch_offset = 0ULL;" in src_tc
+    assert "next_mlp_scratch_offset = 0ULL;" in src_tc
 
     monkeypatch.setenv("GQC_FP32_TC_MLP", "0")
     b_air_simt = compile_dynamic_program(

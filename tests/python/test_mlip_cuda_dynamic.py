@@ -745,7 +745,10 @@ def test_coderabbit_compiler_edge_cases_and_guards() -> None:
         target="sm_120",
     )
     assert "fp16_need = std::max" in bundle_b.cuda_source
-    assert "ctx->fp16_scratch_offset = peak;" in bundle_b.cuda_source
+    assert "next_fp16_scratch_offset = peak;" in bundle_b.cuda_source
+    assert (
+        "ctx->fp16_scratch_offset = next_fp16_scratch_offset;" in bundle_b.cuda_source
+    )
 
     # 4. Uniform constant spline table & precision-matched spline index math in CUDA emitter:
     #    float32 splines use native FP32 fminf/fmaxf/floorf (avoiding 1/64-rate FP64 stalls),
