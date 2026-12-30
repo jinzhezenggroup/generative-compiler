@@ -23,6 +23,11 @@ from .auto_compress import (
     auto_compress_edge_mlip,
     synthesize_mixed_precision_plan,
 )
+from .cpu_export import (
+    MlipCpuArtifact,
+    compile_mlip_cpu_bundle,
+    export_mlip_cpu,
+)
 from .optimizations import (
     CertifiedHermiteTable,
     CertifiedRationalApprox,
@@ -84,6 +89,7 @@ __all__ = [
     "DualCutoffComponent",
     "DualCutoffSplitPlan",
     "MixedPrecisionPlan",
+    "MlipCpuArtifact",
     "MlipModelSpec",
     "OpPrecisionAssignment",
     "RematerializedMultihopGradResult",
@@ -108,9 +114,11 @@ __all__ = [
     "build_resident_mlip_md_while_loop",
     "build_shared_edge_geometry_program",
     "build_spatial_cell_list_csr",
+    "compile_mlip_cpu_bundle",
     "compile_resident_mlip_md_graph",
     "detect_all_pairs_spatial_cutoff",
     "detect_o_nd2_triplet_angular",
+    "export_mlip_cpu",
     "factorize_triplet_angular_to_o_e",
     "fit_certified_hermite_1d_table",
     "fit_certified_rational_1d",

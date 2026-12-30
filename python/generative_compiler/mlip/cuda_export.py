@@ -363,6 +363,8 @@ def export_mlip_cuda(
     Supports any edge-graph registered frontend (such as ``"dpa4c"``) or a
     pure-Python Array-API callable specification ``"python:pkg.mod:fn"``.
     """
+    if precision_mode == "fp64" and "edge_dtype" not in frontend_kwargs:
+        frontend_kwargs["edge_dtype"] = "float64"
     traced, spec = load_and_trace_mlip(
         source, frontend=frontend, species=species, **frontend_kwargs
     )
@@ -435,7 +437,9 @@ def main(argv: list[str] | None = None) -> int:
         "--species", nargs="+", default=None, help="Active species subset (e.g. O H)"
     )
     parser.add_argument(
-        "--precision", choices=("fp32", "tf32", "fp16", "bf16", "fp8"), default="fp32"
+        "--precision",
+        choices=("fp64", "fp32", "tf32", "fp16", "bf16", "fp8"),
+        default="fp32",
     )
     parser.add_argument("--spline-step", type=float, default=0.01)
     parser.add_argument(

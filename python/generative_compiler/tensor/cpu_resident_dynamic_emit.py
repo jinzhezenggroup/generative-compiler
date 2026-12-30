@@ -928,8 +928,8 @@ def emit_cpu_resident_dynamic_source(
     """
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CPU resident symbol prefix must be empty or a C identifier")
-    if weight_storage_dtype not in ("float32", "float16"):
-        raise ValueError("weight_storage_dtype must be 'float32' or 'float16'")
+    if weight_storage_dtype not in ("float32", "float16", "float64"):
+        raise ValueError("weight_storage_dtype must be 'float32', 'float16', or 'float64'")
     for step in plan.steps:
         if (
             not step.virtual

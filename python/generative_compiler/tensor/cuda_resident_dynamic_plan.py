@@ -212,9 +212,11 @@ def _is_cublas_gemm_step(
     step = plan.steps[i]
     if step.virtual or i in absorbed or step.node.op != "einsum":
         return False
-    if step.node.spec.dtype != "float32":
+    if step.node.spec.dtype not in ("float32", "float64"):
         return False
     for ch in step.inputs:
+        if plan.steps[ch].node.spec.dtype != step.node.spec.dtype:
+            return False
         if plan.steps[ch].virtual or ch in uniform_constants:
             return False
         if node_invariant_widths is not None and ch in node_invariant_widths:

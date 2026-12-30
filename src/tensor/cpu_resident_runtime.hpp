@@ -23,6 +23,11 @@
 #include <thread>
 #endif
 
+#ifdef _OPENMP
+#include <atomic>
+#include <omp.h>
+#endif
+
 #ifdef GENERATIVEQC_CPU_RESIDENT_USE_EIGEN
 #include <Eigen/Core>
 #endif
@@ -179,6 +184,36 @@ inline void run_indexed_loop(std::int64_t total, int* error, Fn&& body) noexcept
     }
     if (local_err) record_parallel_error(error, local_err);
   });
+}
+#elif defined(_OPENMP)
+inline unsigned resident_thread_count() noexcept {
+  const int n = omp_get_max_threads();
+  return static_cast<unsigned>(n > 1 ? n : 1);
+}
+
+template <class Fn>
+inline void run_indexed_loop(std::int64_t total, int* error, Fn&& body) noexcept {
+  if (total < 512 || omp_in_parallel() || omp_get_max_threads() <= 1) {
+    for (std::int64_t z = 0; z < total; ++z) {
+      body(z, error);
+    }
+    return;
+  }
+  std::atomic<int> first_err{0};
+#pragma omp parallel
+  {
+    int local_err = 0;
+#pragma omp for schedule(static)
+    for (std::int64_t z = 0; z < total; ++z) {
+      body(z, &local_err);
+    }
+    if (local_err != 0) {
+      int expected = 0;
+      first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
+    }
+  }
+  const int err_val = first_err.load(std::memory_order_relaxed);
+  if (err_val != 0 && error && *error == 0) *error = err_val;
 }
 #else
 inline unsigned resident_thread_count() noexcept { return 1u; }
@@ -468,6 +503,23 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
   } else {
     for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
   }
+#elif defined(_OPENMP)
+  const std::int64_t macs = batch * m * n * k;
+  if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch > 1 && macs >= 32768) {
+#pragma omp parallel for schedule(static)
+    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
+  } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m >= 32 &&
+             macs >= 131072) {
+    const std::int64_t tiles = (m + 15) / 16;
+#pragma omp parallel for schedule(static)
+    for (std::int64_t t = 0; t < tiles; ++t) {
+      const std::int64_t m0 = t * 16;
+      const std::int64_t m1 = std::min<std::int64_t>(m, m0 + 16);
+      run_batch_item(0, m0, m1);
+    }
+  } else {
+    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
+  }
 #else
   for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
 #endif
@@ -599,6 +651,45 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
       run_tile_batch(0, m0, m1, &local_err);
       if (local_err) record_parallel_error(error, local_err);
     });
+  } else {
+    for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, error);
+  }
+#elif defined(_OPENMP)
+  const std::int64_t macs = batch * m * n * k;
+  if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch > 1 && macs >= 32768) {
+    std::atomic<int> first_err{0};
+#pragma omp parallel
+    {
+      int local_err = 0;
+#pragma omp for schedule(static)
+      for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, &local_err);
+      if (local_err != 0) {
+        int expected = 0;
+        first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
+      }
+    }
+    const int err_val = first_err.load(std::memory_order_relaxed);
+    if (err_val != 0 && error && *error == 0) *error = err_val;
+  } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m >= 32 &&
+             macs >= 131072) {
+    const std::int64_t tiles = (m + 31) / 32;
+    std::atomic<int> first_err{0};
+#pragma omp parallel
+    {
+      int local_err = 0;
+#pragma omp for schedule(static)
+      for (std::int64_t t = 0; t < tiles; ++t) {
+        const std::int64_t m0 = t * 32;
+        const std::int64_t m1 = std::min<std::int64_t>(m, m0 + 32);
+        run_tile_batch(0, m0, m1, &local_err);
+      }
+      if (local_err != 0) {
+        int expected = 0;
+        first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
+      }
+    }
+    const int err_val = first_err.load(std::memory_order_relaxed);
+    if (err_val != 0 && error && *error == 0) *error = err_val;
   } else {
     for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, error);
   }
