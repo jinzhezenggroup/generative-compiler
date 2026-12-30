@@ -413,15 +413,22 @@ def _prune_ad_zero_branches(program: Program) -> Program:
 def fold_static_weight_subgraphs(
     program: Program,
     weight_feeds: typing.Mapping[str, np.ndarray],
+    *,
+    exclude_names: typing.Iterable[str] = (),
 ) -> tuple[Program, dict[str, np.ndarray]]:
     """Compile-time fold maximal subgraphs depending solely on static constants & weights.
 
     Eliminates runtime re-evaluation of static embedding/FiLM/type-pair tables
     (e.g. ``type_embedding``, ``pair_film``, stripped pair tables) across ALL
     models without any model-specific frontend precomputation.
+
+    Inputs named in ``exclude_names`` or marked ``differentiable=True`` (and
+    any subgraph that transitively depends on them) are treated as dynamic
+    runtime inputs and are never folded.
     """
     feeds_out = dict(weight_feeds)
-    weight_names = set(feeds_out.keys())
+    excluded = frozenset(exclude_names)
+    weight_names = set(feeds_out.keys()) - excluded
 
     static_nodes: set[tensor_ir.Node] = set()
     has_weight_ancestor: set[tensor_ir.Node] = set()
@@ -429,7 +436,7 @@ def fold_static_weight_subgraphs(
         if nd.op == "constant":
             static_nodes.add(nd)
         elif nd.op == "input":
-            if nd.attrs["name"] in weight_names:
+            if nd.attrs["name"] in weight_names and not nd.spec.differentiable:
                 static_nodes.add(nd)
                 has_weight_ancestor.add(nd)
         elif nd.op == "broadcast":
@@ -510,7 +517,9 @@ def fold_static_weight_subgraphs(
             ).outputs["_sf"]
 
     repl_map: dict[tensor_ir.Node, tensor_ir.Node] = {}
-    used_names = set(feeds_out.keys())
+    used_names = set(feeds_out.keys()) | {
+        nd.attrs["name"] for nd in program.nodes if nd.op == "input"
+    }
     next_id = 0
     for i, nd in enumerate(boundaries):
         arr = np.asarray(eval_res[f"_sf_{i}"], dtype=np.dtype(nd.spec.dtype))
@@ -556,8 +565,11 @@ def fold_static_weight_subgraphs(
 def _extract_positive_constant_scalar(
     nd: tensor_ir.Node,
     weight_feeds: typing.Mapping[str, np.ndarray] | None = None,
+    *,
+    exclude_names: typing.Iterable[str] = (),
 ) -> float | None:
     """Return the positive float value of a scalar/broadcast constant node, if any."""
+    excluded = frozenset(exclude_names)
     cur = nd
     while cur.op in ("broadcast", "reshape", "cast", "stop_gradient") and cur.inputs:
         cur = cur.inputs[0]
@@ -570,19 +582,22 @@ def _extract_positive_constant_scalar(
         )
         if val is not None:
             try:
-                fval = (
-                    float(val[0]) / float(val[1])
-                    if isinstance(val, tuple) and len(val) == 2
-                    else float(val)
-                )
+                if isinstance(val, tuple):
+                    if len(val) != 2:
+                        return None
+                    fval = float(val[0]) / float(val[1])
+                else:
+                    fval = float(val)
                 if math.isfinite(fval) and fval > 0.0:
                     return fval
             except (TypeError, ValueError, ZeroDivisionError):
                 return None
     if (
         cur.op == "input"
+        and not cur.spec.differentiable
         and weight_feeds is not None
         and cur.attrs["name"] in weight_feeds
+        and cur.attrs["name"] not in excluded
     ):
         arr = np.asarray(weight_feeds[cur.attrs["name"]])
         if arr.size == 1:
@@ -606,18 +621,24 @@ def _tabulate_single_1d_root(
     spline_step: float,
     lower_eval_eps: float,
     require_einsum: builtins.bool = False,
+    exclude_names: typing.Iterable[str] = (),
 ) -> tuple[Program, dict[str, np.ndarray], builtins.bool]:
     """Tabulate the maximal pure-1D subgraph rooted at bounded scalar ``root_node``."""
     r_dtype = root_node.spec.dtype
     if r_dtype not in ("float32", "float64"):
         return program, dict(weight_feeds), False
 
-    weight_names = set(weight_feeds.keys())
+    excluded = frozenset(exclude_names)
+    weight_names = set(weight_feeds.keys()) - excluded
     static_nodes: set[tensor_ir.Node] = set()
     for nd in program.nodes:
         if (
             nd.op == "constant"
-            or (nd.op == "input" and nd.attrs["name"] in weight_names)
+            or (
+                nd.op == "input"
+                and nd.attrs["name"] in weight_names
+                and not nd.spec.differentiable
+            )
             or (nd.inputs and all(ch in static_nodes for ch in nd.inputs))
         ):
             static_nodes.add(nd)
@@ -836,9 +857,12 @@ def _tabulate_single_1d_root(
     )
 
     feeds_out = dict(weight_feeds)
+    used_names = set(feeds_out.keys()) | {
+        nd.attrs["name"] for nd in program.nodes if nd.op == "input"
+    }
     spl_name = "w_auto_rad_spline"
     idx_suffix = 0
-    while spl_name in feeds_out:
+    while spl_name in used_names:
         idx_suffix += 1
         spl_name = f"w_auto_rad_spline_{idx_suffix}"
     feeds_out[spl_name] = coeffs
@@ -903,6 +927,7 @@ def auto_tabulate_1d_radial_subgraphs(
     spline_step: float = 0.01,
     edge_vec_name: str = "edge_vec",
     lower_eval_eps: float = 1e-6,
+    exclude_names: typing.Iterable[str] = (),
 ) -> tuple[Program, dict[str, np.ndarray]]:
     """Model-agnostic TensorIR pass tabulating bounded 1D radial trunks into ``cubic_spline_1d``.
 
@@ -979,6 +1004,7 @@ def auto_tabulate_1d_radial_subgraphs(
 
     cur_prog = program
     cur_feeds = dict(weight_feeds)
+    excluded = frozenset(exclude_names)
     _, e_space, e_ext, r_nodes = _find_edge_and_r(cur_prog)
     if not r_nodes:
         return cur_prog, cur_feeds
@@ -998,6 +1024,7 @@ def auto_tabulate_1d_radial_subgraphs(
             spline_step=float(spline_step),
             lower_eval_eps=float(lower_eval_eps),
             require_einsum=False,
+            exclude_names=excluded,
         )
 
     # 2. Bounded derived 1D scalar roots (clamped distance in [0, rcut], and
@@ -1043,11 +1070,11 @@ def auto_tabulate_1d_radial_subgraphs(
                         c_other: float | None = None
                         if den_nd.inputs[0] == num_nd:
                             c_other = _extract_positive_constant_scalar(
-                                den_nd.inputs[1], cur_feeds
+                                den_nd.inputs[1], cur_feeds, exclude_names=excluded
                             )
                         elif den_nd.inputs[1] == num_nd:
                             c_other = _extract_positive_constant_scalar(
-                                den_nd.inputs[0], cur_feeds
+                                den_nd.inputs[0], cur_feeds, exclude_names=excluded
                             )
                         if c_other is not None:
                             s_step = min(float(spline_step), 1.0 / 512.0)
@@ -1065,6 +1092,7 @@ def auto_tabulate_1d_radial_subgraphs(
                 spline_step=cand_step,
                 lower_eval_eps=0.0 if cand_upper <= 1.0 else float(lower_eval_eps),
                 require_einsum=True,
+                exclude_names=excluded,
             )
             if did_tab:
                 changed = True
@@ -1329,12 +1357,41 @@ def build_edge_training_program(
        in one jointly optimized dynamic ``Program`` whose outputs are
        ``("loss", "energy", "forces", *grad_output_names)``.
 
+    Trainable parameters vs. static ``weight_feeds``:
+    - ``weight_feeds`` supplies frozen, non-trainable weights (for example,
+      ``tracer.weights`` from :class:`ArrayApiTracer`).
+    - Every name in ``trainable_param_names`` (and every subgraph transitively
+      depending on it) is excluded from :func:`fold_static_weight_subgraphs`
+      even when that name also appears in ``weight_feeds`` (e.g., holding an
+      initial parameter value), while subgraphs depending solely on
+      non-trainable ``weight_feeds`` and constants still fold when
+      ``fold_static_weights=True``.
+    - Declared trainable parameter names are also omitted from the returned
+      ``TracedMlipProgram.weight_feeds`` so downstream CPU/CUDA/WebGPU
+      emitters (:func:`compile_dynamic_program`, :func:`compile_and_load`)
+      expose them as runtime-supplied inputs (``manifest["dynamic_inputs"]``)
+      instead of baking initial values into ``weights.bin``, static
+      FP16/BF16 weight caches, or load-time hoisted transforms.
+    - Keep trainable parameter initial values and optimizer state in the
+      caller's training loop and supply them in the runtime feed dictionary
+      on each step (``{**traced.weight_feeds, **params, **batch}`` for the
+      interpreter, or ``{**params, **batch}`` for compiled runners).
+
     Returns ``(traced_program, param_to_grad_output_name)``.
     """
     primal = Program({"energy": energy_node.node})
-    cur_weights: dict[str, np.ndarray] = dict(weight_feeds)
+    trainable_set = frozenset(trainable_param_names)
+    # Strip trainable parameters before static folding and omit them from the
+    # returned static weight_feeds so neither static folding nor downstream
+    # weight packing/caching can freeze or retain stale parameter values.
+    frozen_weights: dict[str, np.ndarray] = {
+        k: v for k, v in weight_feeds.items() if k not in trainable_set
+    }
+    cur_weights: dict[str, np.ndarray] = dict(frozen_weights)
     if fold_static_weights:
-        primal, cur_weights = fold_static_weight_subgraphs(primal, cur_weights)
+        primal, cur_weights = fold_static_weight_subgraphs(
+            primal, cur_weights, exclude_names=trainable_set
+        )
 
     vjp1 = transpose_program(
         primal,
@@ -1424,7 +1481,9 @@ def build_edge_training_program(
     )
 
     live_ef_in = {nd.attrs["name"] for nd in ef_loss_prog.nodes if nd.op == "input"}
-    live_params = tuple(p for p in trainable_param_names if p in live_ef_in)
+    live_params = tuple(
+        dict.fromkeys(p for p in trainable_param_names if p in live_ef_in)
+    )
     live_pset = set(live_params)
     diff_repl = {
         nd: tensor_ir.input_tensor(
@@ -1448,10 +1507,10 @@ def build_edge_training_program(
     rev2 = vjp2.program
     rev2_inputs = {nd.attrs["name"]: nd for nd in rev2.nodes if nd.op == "input"}
     rebuilt_ef = ad_program._rebuild(
-        ef_loss_prog,
+        diff_ef_prog,
         {
             nd: rev2_inputs[nd.attrs["name"]]
-            for nd in ef_loss_prog.nodes
+            for nd in diff_ef_prog.nodes
             if nd.op == "input" and nd.attrs["name"] in rev2_inputs
         },
     )
@@ -1476,7 +1535,11 @@ def build_edge_training_program(
         )
     )
     live_joint = {nd.attrs["name"] for nd in joint.nodes if nd.op == "input"}
-    feeds = {k: v for k, v in cur_weights.items() if k in live_joint}
+    feeds = {
+        k: v
+        for k, v in cur_weights.items()
+        if k in live_joint and k not in trainable_set
+    }
     if seed1_name in live_joint:
         feeds[seed1_name] = np.array(
             1.0, dtype=np.dtype(rebuilt_primal.outputs["energy"].spec.dtype)

@@ -94,7 +94,11 @@ def _const_vec3(
             )
             if all(v > 0.0 for v in out):
                 return (out[0], out[1], out[2])
-    if cur.op == "input" and cur.attrs.get("name") in weight_feeds:
+    if (
+        cur.op == "input"
+        and not cur.spec.differentiable
+        and cur.attrs.get("name") in weight_feeds
+    ):
         arr = np.asarray(weight_feeds[cur.attrs["name"]], dtype=np.float64).reshape(-1)
         if arr.size == 1 and arr[0] > 0.0:
             v = float(arr[0])
@@ -118,7 +122,11 @@ def _const_scalar(
             if isinstance(v0, tuple) and len(v0) == 2:
                 return float(Fraction(v0[0], v0[1]))
             return float(typing.cast(typing.Any, v0))
-    if cur.op == "input" and cur.attrs.get("name") in weight_feeds:
+    if (
+        cur.op == "input"
+        and not cur.spec.differentiable
+        and cur.attrs.get("name") in weight_feeds
+    ):
         arr = np.asarray(weight_feeds[cur.attrs["name"]], dtype=np.float64)
         if arr.size > 0 and np.all(arr == arr.flat[0]):
             return float(arr.flat[0])
