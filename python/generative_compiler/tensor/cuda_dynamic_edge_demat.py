@@ -65,6 +65,9 @@ class EdgeDematCostDecision:
     recompute_flops_per_edge: int = 0
     total_gemm_flops_per_edge: int = 0
     estimated_regs_per_thread: int = 0
+    fwd_estimated_regs: int = 0
+    bwd_estimated_regs: int = 0
+    fwd_acc_smem_bytes: int = 0
     estimated_occupancy: float = 1.0
     csr_imbalance_factor: float = 1.0
     linear_hoist_preferred: bool = False
@@ -84,6 +87,9 @@ class EdgeDematCostDecision:
             "recompute_flops_per_edge": int(self.recompute_flops_per_edge),
             "total_gemm_flops_per_edge": int(self.total_gemm_flops_per_edge),
             "estimated_regs_per_thread": int(self.estimated_regs_per_thread),
+            "fwd_estimated_regs": int(self.fwd_estimated_regs),
+            "bwd_estimated_regs": int(self.bwd_estimated_regs),
+            "fwd_acc_smem_bytes": int(self.fwd_acc_smem_bytes),
             "estimated_occupancy": round(float(self.estimated_occupancy), 4),
             "csr_imbalance_factor": round(float(self.csr_imbalance_factor), 4),
             "linear_hoist_preferred": bool(self.linear_hoist_preferred),
@@ -218,6 +224,8 @@ def evaluate_edge_demat_cost(
     min_occupancy: float = 0.25,
     block_threads: int = 128,
     sub_warp_width: int = 8,
+    fwd_smem_acc_threshold: int = 16,
+    bwd_smem_dout_threshold: int = 16,
     avg_degree_hint: float | None = None,
     linear_final_projection: bool = False,
     linear_final_in_width: int = 0,
@@ -270,14 +278,23 @@ def evaluate_edge_demat_cost(
     # Estimate per-thread register usage and warp occupancy conservatively for
     # SM_70..SM_120 (65536 32-bit regs / SM, 256-reg warp granularity, 48 warps/SM).
     sw_per_blk = max(1, block_threads // max(1, sub_warp_width))
-    # When out_width > 16, accumulators and backward dOut live in SMEM per sub-warp.
-    acc_smem_bytes = sw_per_blk * (out_width + 1) * 4 if out_width > 16 else 0
+    # Forward row accumulators move to SMEM above ``fwd_smem_acc_threshold`` (16 for
+    # general edge_demat, 32 for fused edge_gemm_csr), while backward ``dout_w``
+    # moves to SMEM above ``bwd_smem_dout_threshold`` (16).
+    acc_smem_bytes = (
+        sw_per_blk * (out_width + 1) * 4 if out_width > fwd_smem_acc_threshold else 0
+    )
     dout_smem_bytes = (
-        sw_per_blk * (out_width + 1) * 4 if (has_bwd and out_width > 16) else 0
+        sw_per_blk * (out_width + 1) * 4
+        if (has_bwd and out_width > bwd_smem_dout_threshold)
+        else 0
     )
     total_smem_per_block = weight_smem_bytes + max(acc_smem_bytes, dout_smem_bytes)
 
-    acc_regs = out_width if out_width <= 16 else 0
+    fwd_acc_regs = out_width if out_width <= fwd_smem_acc_threshold else 0
+    bwd_dout_regs = (
+        out_width if (has_bwd and out_width <= bwd_smem_dout_threshold) else 0
+    )
     if fwd_peak_live_floats is not None or bwd_peak_live_floats is not None:
         fwd_live = (
             int(fwd_peak_live_floats)
@@ -289,18 +306,20 @@ def evaluate_edge_demat_cost(
             if bwd_peak_live_floats is not None
             else (int(peak_live_floats or max_hidden_width * 2) if has_bwd else 0)
         )
-        # Forward kernel holds register accumulators (for W <= 16) plus fwd_live;
-        # backward kernel holds dout_w (in regs for W <= 16, SMEM for W > 16) plus
-        # bwd_live (with 3 force accumulators instead of W forward accumulators).
-        fwd_regs = 28 + fwd_live + acc_regs
-        bwd_regs = (31 + bwd_live + acc_regs) if has_bwd else 0
+        # Forward kernel holds register accumulators (W <= fwd_smem_acc_threshold)
+        # plus fwd_live; backward kernel holds dout_w (regs for W <= bwd_smem_dout_threshold,
+        # SMEM above) plus bwd_live and 3 force accumulators.
+        fwd_regs = 28 + fwd_live + fwd_acc_regs
+        bwd_regs = (31 + bwd_live + bwd_dout_regs) if has_bwd else 0
         estimated_regs = max(fwd_regs, bwd_regs)
     else:
         if peak_live_floats is None:
             est_live = max_hidden_width * (2 if has_bwd else 1)
         else:
             est_live = int(peak_live_floats)
-        estimated_regs = 28 + est_live + acc_regs
+        fwd_regs = 28 + est_live + fwd_acc_regs
+        bwd_regs = (31 + est_live + bwd_dout_regs) if has_bwd else 0
+        estimated_regs = max(fwd_regs, bwd_regs)
     regs_per_warp = ((estimated_regs * 32 + 255) // 256) * 256
     max_warps_by_regs = 65536 // max(256, regs_per_warp)
     warps_per_block = max(1, block_threads // 32)
@@ -373,6 +392,9 @@ def evaluate_edge_demat_cost(
             recompute_flops_per_edge=recompute_flops_per_edge,
             total_gemm_flops_per_edge=total_gemm_flops_per_edge,
             estimated_regs_per_thread=estimated_regs,
+            fwd_estimated_regs=fwd_regs,
+            bwd_estimated_regs=bwd_regs,
+            fwd_acc_smem_bytes=acc_smem_bytes,
             estimated_occupancy=estimated_occupancy,
             csr_imbalance_factor=csr_imbalance_factor,
             linear_hoist_preferred=linear_hoist_preferred,
@@ -443,6 +465,9 @@ def evaluate_edge_demat_cost(
         recompute_flops_per_edge=recompute_flops_per_edge,
         total_gemm_flops_per_edge=total_gemm_flops_per_edge,
         estimated_regs_per_thread=estimated_regs,
+        fwd_estimated_regs=fwd_regs,
+        bwd_estimated_regs=bwd_regs,
+        fwd_acc_smem_bytes=acc_smem_bytes,
         estimated_occupancy=estimated_occupancy,
         csr_imbalance_factor=csr_imbalance_factor,
         linear_hoist_preferred=False,

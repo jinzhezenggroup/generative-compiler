@@ -700,6 +700,442 @@ def test_source_and_plan_invariance_across_changed_edge_counts_and_targets() -> 
         assert b_arch.cuda_source == b_small.cuda_source
 
 
+def test_regression_unwrap_static_view_never_crosses_shape_changing_reshape_and_transpose() -> (
+    None
+):
+    """_unwrap_static_view must never unwrap a shape-changing reshape across a 2D transpose."""
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cuda_dynamic_edge_gemm_csr import (
+        _unwrap_static_view,
+    )
+    from generative_compiler.tensor.cuda_plan import plan_cuda
+    from generative_compiler.tensor.ir import (
+        add as ir_add,
+    )
+    from generative_compiler.tensor.ir import (
+        broadcast as ir_broadcast,
+    )
+    from generative_compiler.tensor.ir import (
+        einsum as ir_einsum,
+    )
+    from generative_compiler.tensor.ir import (
+        input_tensor as ir_input,
+    )
+    from generative_compiler.tensor.ir import (
+        reduce_sum as ir_reduce_sum,
+    )
+    from generative_compiler.tensor.ir import (
+        reshape as ir_reshape,
+    )
+    from generative_compiler.tensor.ir import (
+        runtime_indexed_scatter_add as ir_scatter_add,
+    )
+    from generative_compiler.tensor.ir import (
+        tanh as ir_tanh,
+    )
+    from generative_compiler.tensor.ir import (
+        transpose as ir_transpose,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
+
+    rng = np.random.default_rng(701)
+    m_2x8 = (rng.standard_normal((2, 8)) * 0.3).astype(np.float32)
+    w_a = (rng.standard_normal((3, 16)) * 0.25).astype(np.float32)
+
+    for target_shape_name, make_reshaped in (
+        (
+            "flat_16",
+            lambda t_8x2, h_ax: ir_reshape(t_8x2, (h_ax,)),
+        ),
+        (
+            "mat_4x4",
+            lambda t_8x2, _h_ax: ir_reshape(
+                t_8x2,
+                (
+                    Index("r4", IndexSpace("r4", "matrix", 4)),
+                    Index("c4", IndexSpace("c4", "matrix", 4)),
+                ),
+            ),
+        ),
+    ):
+        e_ax = Index("e", IndexSpace("e24", "matrix", 24))
+        n_ax = Index("n", IndexSpace("n6", "matrix", 6))
+        d3 = Index("d", IndexSpace("d3", "matrix", 3))
+        h16 = Index("h", IndexSpace("h16", "matrix", 16))
+        r2 = Index("r2", IndexSpace("r2", "matrix", 2))
+        c8 = Index("c8", IndexSpace("c8", "matrix", 8))
+
+        ev = ir_input("edge_vec", TensorSpec((e_ax, d3), dtype="float32", role="input"))
+        di = ir_input("dst_idx", TensorSpec((e_ax,), dtype="int64", role="input"))
+        wa_in = ir_input("w_A", TensorSpec((d3, h16), dtype="float32", role="input"))
+        m_in = ir_input("m_2x8", TensorSpec((r2, c8), dtype="float32", role="input"))
+
+        t_8x2 = ir_transpose(m_in, (1, 0))
+        reshaped_t = make_reshaped(t_8x2, h16)
+        if target_shape_name == "flat_16":
+            b_e = ir_broadcast(reshaped_t, (e_ax, h16), (1,))
+            y = ir_tanh(ir_add(ir_einsum("ed,dh->eh", ev, wa_in), b_e))
+        else:
+            # Flatten (4, 4) -> (16,) after reshape to feed bias; still traverses transpose!
+            flat_after = ir_reshape(reshaped_t, (h16,))
+            b_e = ir_broadcast(flat_after, (e_ax, h16), (1,))
+            y = ir_tanh(ir_add(ir_einsum("ed,dh->eh", ev, wa_in), b_e))
+        acc = ir_scatter_add(y, ((0, di),), (n_ax, h16))
+        en = ir_reduce_sum(acc, (0, 1))
+        prog = Program({"energy": en})
+
+        plan = plan_cuda(prog, cuda_target_info("sm_120"))
+        # Locate the reshape step right after transpose(m_2x8, (1, 0)) and verify
+        # _unwrap_static_view stops BEFORE unwrapping across the transpose.
+        m_step = next(
+            idx
+            for idx, st in enumerate(plan.steps)
+            if st.node.op == "input" and st.node.attrs.get("name") == "m_2x8"
+        )
+        t_step = next(
+            idx
+            for idx, st in enumerate(plan.steps)
+            if st.node.op == "transpose" and st.inputs == (m_step,)
+        )
+        r_step = next(
+            idx
+            for idx, st in enumerate(plan.steps)
+            if st.node.op == "reshape" and t_step in st.inputs
+        )
+        root_s, trans_flag = _unwrap_static_view(plan, r_step)
+        assert root_s == t_step
+        assert trans_flag is False
+
+        # Full compilation must succeed cleanly (never silently corrupt layout).
+        bundle = _compile_cuda_bundle(
+            prog,
+            dynamic_axes={"edge_vec": {0: "E"}, "dst_idx": {0: "E"}},
+            symbol_order=("N", "E"),
+            index_target_symbols={"dst_idx": "N"},
+            weight_feeds={"w_A": w_a, "m_2x8": m_2x8},
+            target="sm_120",
+        )
+        assert bundle.cuda_source
+
+
+def test_regression_indexed_f32_expr_rejects_permuted_3d_static_broadcast() -> None:
+    """Permuted multi-axis static broadcast (axes=(2, 1, 3)) must NOT emit contiguous + _k."""
+    from generative_compiler.tensor.ir import (
+        add as ir_add,
+    )
+    from generative_compiler.tensor.ir import (
+        broadcast as ir_broadcast,
+    )
+    from generative_compiler.tensor.ir import (
+        einsum as ir_einsum,
+    )
+    from generative_compiler.tensor.ir import (
+        input_tensor as ir_input,
+    )
+    from generative_compiler.tensor.ir import (
+        reduce_sum as ir_reduce_sum,
+    )
+    from generative_compiler.tensor.ir import (
+        reshape as ir_reshape,
+    )
+    from generative_compiler.tensor.ir import (
+        runtime_indexed_scatter_add as ir_scatter_add,
+    )
+    from generative_compiler.tensor.ir import (
+        tanh as ir_tanh,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
+
+    rng = np.random.default_rng(702)
+    w_a = (rng.standard_normal((3, 16)) * 0.25).astype(np.float32)
+    bias_3d = np.arange(16, dtype=np.float32).reshape(2, 4, 2) * 0.1
+
+    e_ax = Index("e", IndexSpace("e24", "matrix", 24))
+    n_ax = Index("n", IndexSpace("n6", "matrix", 6))
+    d3 = Index("d", IndexSpace("d3", "matrix", 3))
+    h16 = Index("h", IndexSpace("h16", "matrix", 16))
+    a4 = Index("a4", IndexSpace("a4", "matrix", 4))
+    b2 = Index("b2", IndexSpace("b2", "matrix", 2))
+    c2 = Index("c2", IndexSpace("c2", "matrix", 2))
+
+    ev = ir_input("edge_vec", TensorSpec((e_ax, d3), dtype="float32", role="input"))
+    di = ir_input("dst_idx", TensorSpec((e_ax,), dtype="int64", role="input"))
+    wa_in = ir_input("w_A", TensorSpec((d3, h16), dtype="float32", role="input"))
+    b3_in = ir_input("bias_3d", TensorSpec((b2, a4, c2), dtype="float32", role="input"))
+
+    # Permuted broadcast: (2, 4, 2) -> (E, 4, 2, 2) with axes=(2, 1, 3)!
+    proj = ir_reshape(ir_einsum("ed,dh->eh", ev, wa_in), (e_ax, a4, b2, c2))
+    b_perm = ir_broadcast(b3_in, (e_ax, a4, b2, c2), (2, 1, 3))
+    added = ir_reshape(ir_add(proj, b_perm), (e_ax, h16))
+    y = ir_tanh(added)
+    acc = ir_scatter_add(y, ((0, di),), (n_ax, h16))
+    en = ir_reduce_sum(acc, (0, 1))
+
+    bundle = _compile_cuda_bundle(
+        Program({"energy": en}),
+        dynamic_axes={"edge_vec": {0: "E"}, "dst_idx": {0: "E"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={"w_A": w_a, "bias_3d": bias_3d},
+        target="sm_120",
+    )
+    assert bundle.manifest["edge_gemm_csr_fused"] is True
+    # Permuted broadcast must NOT use contiguous ``+ _k`` indexing on bias_3d!
+    src = bundle.cuda_source
+    i0 = src.index("gqc_edge_gemm_fwd_step(")
+    i1 = src.index("\n}\n", i0)
+    fwd_step_src = src[i0:i1]
+    assert "+ _k)" not in fwd_step_src
+    # Element (a4=0, b2=1, c2=0) -> flat idx 2 must read bias_3d[1, 0, 0] -> offset + 8!
+    assert "+ 8)" in fwd_step_src
+
+
+def test_regression_second_rank2_e_input_before_edge_vec_rejected_cleanly() -> None:
+    """A second rank-2 float32 E-axis input preceding edge_vec must reject, never crash."""
+    rng = np.random.default_rng(703)
+    w_a = (rng.standard_normal((3, 16)) * 0.2).astype(np.float32)
+    w_x = (rng.standard_normal((4, 16)) * 0.2).astype(np.float32)
+
+    tr = ArrayApiTracer()
+    # Register extra rank-2 E-axis input BEFORE edge_vec!
+    extra_e = tr.register_input("extra_e", (24, 4), dtype="float32")
+    ev = tr.register_input("edge_vec", (24, 3), dtype="float32")
+    di = tr.register_input("dst_idx", (24,), dtype="int64")
+    wa_sym = tr.register_input("w_A", (3, 16), dtype="float32")
+    wx_sym = tr.register_input("w_X", (4, 16), dtype="float32")
+    y = tr.tanh(ev @ wa_sym + extra_e @ wx_sym)
+    acc = tr.scatter_add(tr.zeros((6, 16), dtype="float32"), di, y, axis=0)
+    en = tr.sum(acc * acc)
+
+    bundle = _compile_cuda_bundle(
+        Program({"energy": en.node}),
+        dynamic_axes={
+            "extra_e": {0: "E"},
+            "edge_vec": {0: "E"},
+            "dst_idx": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={"w_A": w_a, "w_X": w_x},
+        target="sm_120",
+    )
+    assert bundle.manifest["edge_gemm_csr_fused"] is False
+    assert bundle.manifest["edge_gemm_csr_rejection_reason"] == "unsupported_edge_input"
+
+
+def test_regression_uniform_constant_scatter_and_edge_grad_rejected_cleanly() -> None:
+    """Zero-folded scatter/edge_grad in uniform_constants must not KeyError during emit."""
+    rng = np.random.default_rng(704)
+    w_a = (rng.standard_normal((3, 16)) * 0.2).astype(np.float32)
+
+    def zero_masked_model(g: EdgeGraphInputs):
+        tr = g.tracer
+        h = tr.tanh(g.edge_vec @ tr.asarray(w_a))
+        y = h * tr.zeros((g.n_edges, 16), dtype="float32")
+        acc = tr.scatter_add(
+            tr.zeros((g.n_atoms, 16), dtype="float32"), g.dst_idx, y, axis=0
+        )
+        return tr.sum(acc * acc)
+
+    traced, _ = trace_edge_mlip(
+        zero_masked_model,
+        rcut=5.0,
+        species=("Cu",),
+        architecture="test-zero-folded-scatter",
+        edge_dtype="float32",
+        trace_n_atoms=6,
+        trace_n_edges=24,
+        include_src_idx=False,
+    )
+    bundle = _compile_cuda_bundle(
+        traced.program,
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+    )
+    assert bundle.manifest["edge_gemm_csr_fused"] is False
+    assert bundle.cuda_source
+
+
+def test_regression_checked_cuda_memset_async_in_generated_source() -> None:
+    """Every cudaMemsetAsync call emitted by edge_gemm_csr must check cudaSuccess."""
+    traced, _, _, _ = _build_issue78_reproducer(16, seed=705)
+    bundle = _compile_cuda_bundle(
+        traced.program,
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+    )
+    assert bundle.manifest["edge_gemm_csr_fused"] is True
+    memset_lines = [
+        line.strip()
+        for line in bundle.cuda_source.splitlines()
+        if "cudaMemsetAsync(out_buf" in line
+    ]
+    assert len(memset_lines) == 10
+    for line in memset_lines:
+        assert "!= cudaSuccess" in line, f"Unchecked cudaMemsetAsync: {line}"
+
+
+def test_regression_cost_model_fwd_vs_bwd_smem_thresholds() -> None:
+    """Verify forward (W <= 32) vs backward (W <= 16) register/SMEM accounting across widths."""
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cuda_dynamic_edge_demat import (
+        evaluate_edge_demat_cost,
+    )
+    from generative_compiler.tensor.cuda_plan import plan_cuda
+    from generative_compiler.tensor.dynamic_symbolic import propagate_symbolic_shapes
+
+    for width, exp_acc_smem, exp_fwd_acc_regs, exp_bwd_dout_regs in (
+        (16, 0, 16, 16),
+        (24, 0, 24, 0),
+        (32, 0, 32, 0),
+        (48, 16 * (48 + 1) * 4, 0, 0),
+    ):
+        traced, _, _, _ = _build_issue78_reproducer(width, seed=710 + width)
+        plan = plan_cuda(traced.program, cuda_target_info("sm_120"))
+        sym_shapes, _ = propagate_symbolic_shapes(
+            plan,
+            traced.dynamic_axes,
+            traced.symbol_order,
+            index_target_symbols=traced.index_target_symbols,
+        )
+        e_steps = {
+            i
+            for i, sh in enumerate(sym_shapes)
+            if any(d.sym == "E" for d in sh)
+            and plan.steps[i].node.op not in ("input", "constant")
+        }
+        fwd_live = width
+        bwd_live = width
+        dec = evaluate_edge_demat_cost(
+            plan,
+            sym_shapes,
+            fwd_steps=e_steps,
+            bwd_steps=e_steps,
+            allowed_inputs=set(),
+            out_width=width,
+            weight_smem_bytes=1024,
+            total_gemm_flops_per_edge=2 * width * width,
+            fwd_peak_live_floats=fwd_live,
+            bwd_peak_live_floats=bwd_live,
+            fwd_smem_acc_threshold=32,
+            bwd_smem_dout_threshold=16,
+            max_regs_per_thread=256,
+            min_occupancy=0.0,
+        )
+        assert dec.fwd_acc_smem_bytes == exp_acc_smem
+        assert dec.fwd_estimated_regs == 28 + fwd_live + exp_fwd_acc_regs
+        assert dec.bwd_estimated_regs == 31 + bwd_live + exp_bwd_dout_regs
+
+
+def test_regression_non_f32_constants_and_uniform_indexed_select() -> None:
+    """Bool/int64 constants and uniform-constant runtime_indexed_select emit valid C++ literals."""
+    from types import SimpleNamespace
+
+    from generative_compiler.tensor.cuda_dynamic_edge_gemm_csr import (
+        _emit_edge_gemm_subgraph,
+    )
+    from generative_compiler.tensor.cuda_resident_dynamic_plan import SymDim
+
+    # End-to-end fused compilation using ArrayApiTracer with a bool condition,
+    # where-masking, and static table lookup on dst_type_e.
+    rng = np.random.default_rng(707)
+    w_a = (rng.standard_normal((3, 8)) * 0.25).astype(np.float32)
+
+    tr = ArrayApiTracer()
+    ev = tr.register_input("edge_vec", (24, 3), dtype="float32")
+    di = tr.register_input("dst_idx", (24,), dtype="int64")
+    dt_e = tr.register_input("dst_type_e", (24,), dtype="int64")
+    wa_sym = tr.register_input("w_A", (3, 8), dtype="float32")
+    tab_sym = tr.register_input("uni_f32_tab", (2,), dtype="float32")
+    sel_e = tr.take(tab_sym, dt_e, axis=0)
+    proj = tr.tanh(ev @ wa_sym) * sel_e[:, None]
+    y = tr.where(sel_e[:, None] > 1.0, proj, 0.0)
+    acc = tr.scatter_add(tr.zeros((6, 8), dtype="float32"), di, y, axis=0)
+    en = tr.sum(acc * acc)
+
+    bundle = _compile_cuda_bundle(
+        Program({"energy": en.node}),
+        dynamic_axes={
+            "edge_vec": {0: "E"},
+            "dst_idx": {0: "E"},
+            "dst_type_e": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={
+            "w_A": w_a,
+            "uni_f32_tab": np.array([2.0, 2.0], dtype=np.float32),
+        },
+        target="sm_120",
+    )
+    assert bundle.manifest["edge_gemm_csr_fused"] is True
+
+    # Directly verify non-f32 (int64/bool) constant and uniform_constants literal
+    # formatting in _emit_edge_gemm_subgraph without triggering Fraction(*bool).
+    def _mk_step(op: str, inputs: tuple[int, ...], dtype: str, attrs: dict):
+        return SimpleNamespace(
+            inputs=inputs,
+            node=SimpleNamespace(
+                op=op,
+                attrs=attrs,
+                spec=SimpleNamespace(dtype=dtype),
+            ),
+        )
+
+    mock_plan = SimpleNamespace(
+        steps=[
+            _mk_step("input", (), "float32", {"name": "edge_vec"}),  # 0
+            _mk_step("input", (), "int64", {"name": "dst_type_e"}),  # 1
+            _mk_step("constant", (), "bool", {"values": (True, False)}),  # 2
+            _mk_step("constant", (), "int64", {"values": (7, -3)}),  # 3
+            _mk_step("input", (), "int64", {"name": "u_i64_tab"}),  # 4
+            _mk_step("input", (), "bool", {"name": "u_bool_tab"}),  # 5
+            _mk_step("runtime_indexed_select", (4, 1), "int64", {"axes": (0,)}),  # 6
+            _mk_step("runtime_indexed_select", (5, 1), "bool", {"axes": (0,)}),  # 7
+            _mk_step("broadcast", (2,), "bool", {"axes": (1,)}),  # 8
+            _mk_step("broadcast", (3,), "int64", {"axes": (1,)}),  # 9
+        ]
+    )
+    mock_shapes = [
+        (SymDim("E", 1), SymDim(None, 3)),
+        (SymDim("E", 1),),
+        (SymDim(None, 2),),
+        (SymDim(None, 2),),
+        (SymDim(None, 2),),
+        (SymDim(None, 2),),
+        (SymDim("E", 1),),
+        (SymDim("E", 1),),
+        (SymDim("E", 1), SymDim(None, 2)),
+        (SymDim("E", 1), SymDim(None, 2)),
+    ]
+    _, exprs_u, _ = _emit_edge_gemm_subgraph(
+        mock_plan,
+        mock_shapes,
+        (6, 7, 8, 9),
+        edge_vec_step=0,
+        edge_vec_dim=3,
+        dst_type_e_step=1,
+        src_type_e_step=None,
+        projections_by_step={},
+        weight_smem_offset={},
+        extra_array_inputs={},
+        extra_expr_inputs={},
+        uniform_constants={4: 5, 5: 1},
+        static_offsets={},
+        var_prefix="u",
+    )
+    assert exprs_u[6] == ["5LL"]
+    assert exprs_u[7] == ["true"]
+    assert exprs_u[8] == ["true", "false"]
+    assert exprs_u[9] == ["7LL", "-3LL"]
+
+
 # ---------------------------------------------------------------------------
 # Real GPU Tests (RTX 5090 / sm_120): Parity, Edge Cases & Steady-State Latency
 # ---------------------------------------------------------------------------

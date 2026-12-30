@@ -138,23 +138,37 @@ def _unwrap_static_view(
 
     Returns ``(root_step, transposed_2d)`` where ``transposed_2d`` tracks whether
     an odd number of 2D axis swaps ``(1, 0)`` were unwrapped.
+
+    Never unwraps a shape-changing ``reshape`` across a ``transpose`` (in either
+    direction), because reinterpreting linear element order after a 2D transpose
+    changes element layout and cannot be represented by a simple ``(r, c) <-> (c, r)``
+    swap on the root buffer.
     """
     cur = s
     transposed = False
+    shape_changed_by_reshape = False
     while True:
         st = plan.steps[cur]
         op = st.node.op
-        if op in ("reshape", "stop_gradient") and len(st.inputs) == 1:
-            # Only unwrap reshape if we haven't seen a transpose (or if shapes preserve 1D/2D).
-            if transposed:
-                break
+        if op == "stop_gradient" and len(st.inputs) == 1:
             cur = st.inputs[0]
+            continue
+        if op == "reshape" and len(st.inputs) == 1:
+            in_s = st.inputs[0]
+            changes_shape = st.node.spec.shape != plan.steps[in_s].node.spec.shape
+            if transposed and changes_shape:
+                break
+            if changes_shape:
+                shape_changed_by_reshape = True
+            cur = in_s
             continue
         if (
             op == "transpose"
             and len(st.inputs) == 1
             and tuple(int(ax) for ax in st.node.attrs.get("axes", ())) == (1, 0)
         ):
+            if shape_changed_by_reshape:
+                break
             transposed = not transposed
             cur = st.inputs[0]
             continue
@@ -748,11 +762,9 @@ def match_edge_gemm_csr(
                 )
             src_type_e_step = inp_i
             allowed_e_inputs.add(inp_i)
-        elif name == "edge_vec" or (
-            edge_vec_step is None
-            and len(sh) == 2
-            and sh[0] == SymDim("E", 1)
-            and sh[1].sym is None
+        elif edge_vec_step is None and (
+            name == "edge_vec"
+            or (len(sh) == 2 and sh[0] == SymDim("E", 1) and sh[1].sym is None)
         ):
             if dt != "float32":
                 return _reject(
@@ -815,6 +827,11 @@ def match_edge_gemm_csr(
         )
 
     fwd_scatter_step, payload_step = scatter_candidates[0]
+    if fwd_scatter_step in u_consts:
+        return _reject(
+            "uniform_constant_scatter",
+            f"Scatter output step {fwd_scatter_step} is folded into uniform_constants.",
+        )
     if (
         plan.steps[fwd_scatter_step].node.spec.dtype != "float32"
         or plan.steps[payload_step].node.spec.dtype != "float32"
@@ -855,6 +872,11 @@ def match_edge_gemm_csr(
     if edge_grad_step is not None:
         if edge_grad_step in excluded_steps:
             return _reject("excluded_step", "edge_grad step is excluded.")
+        if edge_grad_step in u_consts:
+            return _reject(
+                "uniform_constant_edge_grad",
+                f"edge_grad step {edge_grad_step} is folded into uniform_constants.",
+            )
         if (
             sym_shapes[edge_grad_step] != (SymDim("E", 1), SymDim(None, edge_vec_dim))
             or plan.steps[edge_grad_step].node.spec.dtype != "float32"
@@ -1303,6 +1325,8 @@ def match_edge_gemm_csr(
         bwd_peak_live_floats=bwd_peak_live,
         max_regs_per_thread=max_regs_per_thread,
         min_occupancy=min_occupancy,
+        fwd_smem_acc_threshold=32,
+        bwd_smem_dout_threshold=16,
         avg_degree_hint=avg_deg_hint,
         linear_final_projection=linear_final,
         linear_final_in_width=linear_in_w,
@@ -1458,19 +1482,23 @@ def _emit_edge_gemm_subgraph(
             if dt == "int64":
                 lit = f"{int(fv)}LL"
             elif dt == "bool":
-                lit = "1" if fv != 0.0 else "0"
+                lit = "true" if fv != 0.0 else "false"
             else:
                 lit = _f32_lit(fv)
             exprs[s] = [lit] * size
             return exprs[s]
         if st.node.op == "constant":
             vals = st.node.attrs.get("values", ())
-            raw_l = [
-                f"{int(float(Fraction(*v)))}LL"
-                if dt == "int64"
-                else _f32_lit(float(Fraction(*v)))
-                for v in vals
-            ]
+            raw_l: list[str] = []
+            for v in vals:
+                if dt == "bool":
+                    raw_l.append("true" if bool(v) else "false")
+                elif dt == "int64":
+                    iv = int(Fraction(*v)) if isinstance(v, tuple) else int(v)
+                    raw_l.append(f"{iv}LL")
+                else:
+                    fv = float(Fraction(*v)) if isinstance(v, tuple) else float(v)
+                    raw_l.append(_f32_lit(fv))
             if s_trans and len(sh) == 2:
                 r_d, c_d = int(sh[0].factor), int(sh[1].factor)
                 raw_l = [raw_l[c * r_d + r] for r in range(r_d) for c in range(c_d)]
@@ -1511,12 +1539,23 @@ def _emit_edge_gemm_subgraph(
                     return _get_exprs(ch)[0]
                 ch_root, ch_trans = _unwrap_static_view(plan, ch)
                 b_axes = tuple(int(ax) for ax in st.node.attrs["axes"])
-                # Broadcast of 1D bias vector (W,) or reshaped (1, W) along last axis of (E, W).
+                non_unit_src_axes = tuple(
+                    ax
+                    for ax, dim in zip(b_axes, ch_sh, strict=True)
+                    if int(dim.factor) > 1
+                )
+                non_unit_dst_axes = tuple(
+                    ax
+                    for ax in range(1, len(sym_shapes[s]))
+                    if int(sym_shapes[s][ax].factor) > 1
+                )
+                # Direct contiguous static load is valid only for float32 static tensors
+                # with non-transposed root and strictly monotonic non-unit axis alignment.
                 if (
                     not ch_trans
                     and ch_sz == out_w
-                    and len(b_axes) >= 1
-                    and b_axes[-1] == len(sym_shapes[s]) - 1
+                    and plan.steps[ch_root].node.spec.dtype == "float32"
+                    and non_unit_src_axes == non_unit_dst_axes
                 ):
                     if ch_root in uniform_constants:
                         return _f32_lit(
@@ -1932,14 +1971,19 @@ def _emit_edge_gemm_subgraph(
             tab_s, idx_s = st.inputs
             idx_e = _get_exprs(idx_s)[0]
             if tab_s in uniform_constants:
-                exprs[s] = [
-                    _f32_lit(_uniform_val_to_float(uniform_constants[tab_s]))
-                ] * out_w
+                fv = _uniform_val_to_float(uniform_constants[tab_s])
+                if dt == "int64":
+                    lit = f"{int(fv)}LL"
+                elif dt == "bool":
+                    lit = "true" if fv != 0.0 else "false"
+                else:
+                    lit = _f32_lit(fv)
+                exprs[s] = [lit] * out_w
                 continue
             off = static_offsets[tab_s]
             res = []
             for k in range(out_w):
-                vn = f"{var_prefix}_{s}_{k}"
+                vn = _next_var("s")
                 stmts.append(
                     f"const {ctype} {vn} = __ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + ({idx_e}) * {out_w}LL + {k}LL);"
                 )
@@ -2903,27 +2947,27 @@ __device__ __forceinline__ void {prefix}edge_gemm_fwd_step(
         if (ctx->csr.d_row_ptr == nullptr) return -4;
         if (n_edges_c > 0 && ctx->csr.d_col_idx == nullptr) return -4;
         if (n_edges_c == 0) {{
-          cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream);
+          if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
         }} else if (n_nodes <= 256 && static_cast<int64_t>(n_edges_c) >= static_cast<int64_t>(n_nodes) * 64LL) {{
-          cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream);
+          if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
           const int blocks = (n_nodes * 16 + {sw_per_blk - 1}) / {sw_per_blk};
           {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<16, true><<<blocks, {block_threads}, 0, stream>>>(
               n_nodes, ctx->csr.d_row_ptr, nullptr, ctx->csr.d_col_idx, ctx->csr.d_x4,
               nullptr, nullptr, nullptr, ctx->static_arena, ctx->csr.rcut_sq, out_buf);
         }} else if (n_nodes <= 384) {{
-          cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream);
+          if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
           const int blocks = (n_nodes * 8 + {sw_per_blk - 1}) / {sw_per_blk};
           {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<8, true><<<blocks, {block_threads}, 0, stream>>>(
               n_nodes, ctx->csr.d_row_ptr, nullptr, ctx->csr.d_col_idx, ctx->csr.d_x4,
               nullptr, nullptr, nullptr, ctx->static_arena, ctx->csr.rcut_sq, out_buf);
         }} else if (n_nodes <= 1024) {{
-          cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream);
+          if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
           const int blocks = (n_nodes * 4 + {sw_per_blk - 1}) / {sw_per_blk};
           {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<4, true><<<blocks, {block_threads}, 0, stream>>>(
               n_nodes, ctx->csr.d_row_ptr, nullptr, ctx->csr.d_col_idx, ctx->csr.d_x4,
               nullptr, nullptr, nullptr, ctx->static_arena, ctx->csr.rcut_sq, out_buf);
         }} else if (n_nodes <= 4096) {{
-          cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream);
+          if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
           const int blocks = (n_nodes * 2 + {sw_per_blk - 1}) / {sw_per_blk};
           {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<2, true><<<blocks, {block_threads}, 0, stream>>>(
               n_nodes, ctx->csr.d_row_ptr, nullptr, ctx->csr.d_col_idx, ctx->csr.d_x4,
@@ -2947,7 +2991,7 @@ __device__ __forceinline__ void {prefix}edge_gemm_fwd_step(
       const int64_t n_edges_d = ctx->sym_extents[{sym_e_id}];
       if (n_nodes_d > 0) {{
         if (n_edges_d <= 0) {{
-          cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream);
+          if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
         }} else {{
           const bool has_ext_rptr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_nodes_d);
           const int32_t* d_rptr = has_ext_rptr
@@ -2958,28 +3002,28 @@ __device__ __forceinline__ void {prefix}edge_gemm_fwd_step(
               : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
           bool pre_zeroed = false;
           if (n_nodes_d <= 256 && n_edges_d >= static_cast<int64_t>(n_nodes_d) * 64LL) {{
-            cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream);
+            if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
             pre_zeroed = true;
             const int blocks = (n_nodes_d * 16 + {sw_per_blk - 1}) / {sw_per_blk};
             {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<16, false><<<blocks, {block_threads}, 0, stream>>>(
                 n_nodes_d, d_rptr, d_rval, nullptr, nullptr,
                 {ev_ptr_fwd}, {dt_ptr_fwd}, {st_ptr_fwd}, ctx->static_arena, 0.0f, out_buf);
           }} else if (n_nodes_d <= 384) {{
-            cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream);
+            if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
             pre_zeroed = true;
             const int blocks = (n_nodes_d * 8 + {sw_per_blk - 1}) / {sw_per_blk};
             {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<8, false><<<blocks, {block_threads}, 0, stream>>>(
                 n_nodes_d, d_rptr, d_rval, nullptr, nullptr,
                 {ev_ptr_fwd}, {dt_ptr_fwd}, {st_ptr_fwd}, ctx->static_arena, 0.0f, out_buf);
           }} else if (n_nodes_d <= 1024) {{
-            cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream);
+            if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
             pre_zeroed = true;
             const int blocks = (n_nodes_d * 4 + {sw_per_blk - 1}) / {sw_per_blk};
             {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<4, false><<<blocks, {block_threads}, 0, stream>>>(
                 n_nodes_d, d_rptr, d_rval, nullptr, nullptr,
                 {ev_ptr_fwd}, {dt_ptr_fwd}, {st_ptr_fwd}, ctx->static_arena, 0.0f, out_buf);
           }} else if (n_nodes_d <= 4096) {{
-            cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream);
+            if (cudaMemsetAsync(out_buf, 0, static_cast<size_t>(n_nodes_d) * {w}ULL * sizeof(float), stream) != cudaSuccess) return -4;
             pre_zeroed = true;
             const int blocks = (n_nodes_d * 2 + {sw_per_blk - 1}) / {sw_per_blk};
             {prefix}edge_gemm_csr::{prefix}edge_gemm_csr_fwd<2, false><<<blocks, {block_threads}, 0, stream>>>(
