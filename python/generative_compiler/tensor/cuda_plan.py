@@ -1018,6 +1018,30 @@ def plan_cuda(
     # contraction so oversized view operands (e.g. large broadcasts) can fall
     # back to virtual views + bounded packed panels if materializing them would
     # exceed max_bytes.
+    # Never force-materialize large repeated-index static gather views (or their
+    # trivial reshape/transpose wrappers) as direct-GEMM operands: keeping them
+    # virtual lets the dynamic emitter lower them via run-grouped cublasGemmEx
+    # directly over the compact unexpanded weight tensor without duplicating
+    # 4x-49x weight copies in static_arena.
+    def _is_large_repeated_gather_view(step_index: int) -> bool:
+        cur = step_index
+        seen: set[int] = set()
+        while cur not in seen:
+            seen.add(cur)
+            nd = nodes[cur][0]
+            if nd.op in ("reshape", "transpose", "stop_gradient"):
+                cur = nodes[cur][1][0]
+                continue
+            if nd.op in ("gather", "indexed_gather"):
+                positions = nd.attrs.get("positions", ())
+                return (
+                    int(nd.attrs.get("axis", -1)) == 0
+                    and len(positions) > len(set(positions))
+                    and nd.spec.size * nd.spec.itemsize > 65536
+                )
+            return False
+        return False
+
     direct_gemm_view_groups: list[tuple[int, frozenset[int]]] = []
     virtualizable_view_ops = VIEWS | frozenset(("concat", "gather", "indexed_gather"))
     if schedule.views and schedule.direct_gemm:
@@ -1037,6 +1061,7 @@ def plan_cuda(
                     for child in operands
                     if nodes[child][0].op in virtualizable_view_ops
                     and child not in streaming_virtuals
+                    and not _is_large_repeated_gather_view(child)
                 )
                 if group:
                     group_bytes = sum(
@@ -1061,7 +1086,9 @@ def plan_cuda(
             if node.op in VIEWS:
                 return True
             if node.op in ("gather", "indexed_gather"):
-                return len(users[step_index]) == 1
+                return len(users[step_index]) == 1 or _is_large_repeated_gather_view(
+                    step_index
+                )
             if node.op == "concat":
                 return len(users[step_index]) == 1 or len(node.inputs) <= 4
             # Keep scatter_add materialized: inlining multiple sibling

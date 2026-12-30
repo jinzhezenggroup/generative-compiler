@@ -209,7 +209,15 @@ def _try_collapse_disjoint_scatter_adds(
         if len(indices) < 2 or len(indices) > MAX_CONCAT_INPUTS:
             continue
         ref = operands[indices[0]]
+        target_axis = ref.spec.indices[ax]
         target_extent = ref.spec.shape[ax]
+        # `concat` requires a full positional result axis (no slice offset or selection).
+        if (
+            target_axis.space.size != target_extent
+            or target_axis.start != 0
+            or target_axis.selection is not None
+        ):
+            continue
         # Verify all terms share identical target spec and compatible non-axis source indices.
         ref_src = ref.inputs[0]
         ref_prefix = ref_src.spec.indices[:ax]
@@ -1435,12 +1443,53 @@ def _vjp_graph(
         return [_slice_vjp_node(node, bar, max_elements=max_elements)]
     if node.op in ("gather", "indexed_gather"):
         axis = node.attrs["axis"]
+        positions = node.attrs["positions"]
+        target_index = _safe_mapped_axis_index(
+            bar, axis, node.inputs[0].spec.indices[axis]
+        )
+        if len(positions) > 1 and all(p == positions[0] for p in positions):
+            # A uniform-position gather replicates one static slice along a
+            # possibly dynamic axis. Its exact adjoint reduces that axis first
+            # and places the single-slice sum into the static target position,
+            # keeping symbolic dynamic axes valid in higher-order AD.
+            reduced = reduce_sum(bar, (axis,))
+            if target_index.extent == 1 and int(positions[0]) == 0:
+                return [
+                    reshape(
+                        reduced,
+                        (
+                            *reduced.spec.indices[:axis],
+                            target_index,
+                            *reduced.spec.indices[axis:],
+                        ),
+                    )
+                ]
+            one_index = _safe_mapped_axis_index(
+                bar,
+                axis,
+                Index("_u1", IndexSpace("_u1", "batch", 1), 0, 1),
+            )
+            return [
+                scatter_add(
+                    reshape(
+                        reduced,
+                        (
+                            *reduced.spec.indices[:axis],
+                            one_index,
+                            *reduced.spec.indices[axis:],
+                        ),
+                    ),
+                    axis,
+                    (int(positions[0]),),
+                    target_index,
+                )
+            ]
         return [
             scatter_add(
                 bar,
                 axis,
-                node.attrs["positions"],
-                _safe_mapped_axis_index(bar, axis, node.inputs[0].spec.indices[axis]),
+                positions,
+                target_index,
             )
         ]
     if node.op == "scatter_add":

@@ -135,6 +135,9 @@ from .cuda_resident_dynamic_plan import (
     _match_broadcast_batched_gemm as _match_broadcast_batched_gemm,
 )
 from .cuda_resident_dynamic_plan import (
+    _match_run_grouped_batched_gemm as _match_run_grouped_batched_gemm,
+)
+from .cuda_resident_dynamic_plan import (
     _NodeLocalRegion as _NodeLocalRegion,
 )
 from .cuda_resident_dynamic_plan import (
@@ -142,6 +145,9 @@ from .cuda_resident_dynamic_plan import (
 )
 from .cuda_resident_dynamic_plan import (
     _plan_node_local_regions as _plan_node_local_regions,
+)
+from .cuda_resident_dynamic_plan import (
+    _RunGroupedBatchedGemm as _RunGroupedBatchedGemm,
 )
 from .dynamic_symbolic import (
     DynamicAxisSpec,
@@ -632,6 +638,7 @@ def emit_cuda_resident_dynamic_source(
         )
     )
     broadcast_batched_gemms: dict[int, _BroadcastBatchedGemm] = {}
+    run_grouped_gemms: dict[int, _RunGroupedBatchedGemm] = {}
     for i in range(len(plan.steps)):
         if i in gemm_steps:
             continue
@@ -645,7 +652,20 @@ def emit_cuda_resident_dynamic_source(
         )
         if bbg is not None:
             broadcast_batched_gemms[i] = bbg
-    all_gemm_steps = gemm_steps | frozenset(broadcast_batched_gemms)
+            continue
+        rgg = _match_run_grouped_batched_gemm(
+            plan,
+            i,
+            sym_shapes,
+            csr_absorbed,
+            uniform_constants=uniform_constants,
+            node_invariant_widths=node_invariant_widths,
+        )
+        if rgg is not None:
+            run_grouped_gemms[i] = rgg
+    all_gemm_steps = (
+        gemm_steps | frozenset(broadcast_batched_gemms) | frozenset(run_grouped_gemms)
+    )
 
     row_dot_info: dict[int, tuple[int, int, int, float]] = {}
     for i, st in enumerate(plan.steps):
@@ -2473,6 +2493,16 @@ def emit_cuda_resident_dynamic_source(
                 m_dim, n_dim = n_dim, m_dim
             if b_dim.is_static:
                 if not k_dim.is_static:
+                    # Case 1b/2b dynamic-K weight-gradient GEMM: both dynamic
+                    # operands A and B are cast into fp16_scratch on the fly.
+                    assert k_dim.sym is not None
+                    k_sid = sym_ids[k_dim.sym]
+                    a_fac = int(b_dim.factor) * int(m_dim.factor) * int(k_dim.factor)
+                    b_fac = int(b_dim.factor) * int(k_dim.factor) * int(n_dim.factor)
+                    fp16_scratch_by_sym[k_sid] = max(
+                        fp16_scratch_by_sym.get(k_sid, 0), a_fac + b_fac
+                    )
+                    fp16_scratch_pad = max(fp16_scratch_pad, 128)
                     continue
                 elems_factor = int(b_dim.factor) * int(m_dim.factor) * int(k_dim.factor)
                 if m_dim.sym is not None:
@@ -2482,6 +2512,15 @@ def emit_cuda_resident_dynamic_source(
                     )
                 else:
                     fp16_scratch_static = max(fp16_scratch_static, elems_factor)
+                if b_step in mutable_static_steps:
+                    fp16_scratch_static = max(
+                        fp16_scratch_static,
+                        int(plan.steps[b_step].node.spec.size) + 128,
+                    )
+                    fp16_scratch_pad = max(
+                        fp16_scratch_pad,
+                        int(plan.steps[b_step].node.spec.size) + 128,
+                    )
             else:
                 assert b_dim.sym is not None
                 b_sid = sym_ids[b_dim.sym]
@@ -2500,6 +2539,7 @@ def emit_cuda_resident_dynamic_source(
                 if (
                     ch not in dyn_slot_id
                     and ch not in node_invariant_widths
+                    and ch not in mutable_static_steps
                     and ch in static_offsets
                     and ch not in fp16_weight_map
                 ):
@@ -2524,6 +2564,7 @@ def emit_cuda_resident_dynamic_source(
             for ch in (bbg.a_step, bbg.b_step):
                 if (
                     ch not in dyn_slot_id
+                    and ch not in mutable_static_steps
                     and ch in static_offsets
                     and ch not in fp16_weight_map
                 ):
@@ -2531,6 +2572,29 @@ def emit_cuda_resident_dynamic_source(
                     off16 = aligned(fp16_weights_bytes)
                     fp16_weight_map[ch] = (off16, elems)
                     fp16_weights_bytes = off16 + elems * 2
+        for i, rgg in sorted(run_grouped_gemms.items()):
+            st = plan.steps[i]
+            if st.node.spec.dtype != "float32":
+                continue
+            assert rgg.m_dim.sym is not None
+            m_sid = sym_ids[rgg.m_dim.sym]
+            a_fac = rgg.b_total * int(rgg.m_dim.factor) * int(rgg.k_dim.factor)
+            fp16_scratch_by_sym[m_sid] = max(
+                fp16_scratch_by_sym.get(m_sid, 0), a_fac
+            )
+            if rgg.w_step in mutable_static_steps:
+                w_sz = int(plan.steps[rgg.w_step].node.spec.size) + 128
+                fp16_scratch_static = max(fp16_scratch_static, w_sz)
+                fp16_scratch_pad = max(fp16_scratch_pad, w_sz)
+            elif (
+                rgg.w_step not in dyn_slot_id
+                and rgg.w_step in static_offsets
+                and rgg.w_step not in fp16_weight_map
+            ):
+                elems = int(plan.steps[rgg.w_step].node.spec.size)
+                off16 = aligned(fp16_weights_bytes)
+                fp16_weight_map[rgg.w_step] = (off16, elems)
+                fp16_weights_bytes = off16 + elems * 2
 
     # 6b. Detect SymAxisLocal -> FP16 cuBLAS GEMM pairs (both vec_ew and SMEM regions!)
     #     where we can fuse FP16 conversion directly into the producer kernel and skip
@@ -3540,6 +3604,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                 if (
                     ch_st in staged_einsum_inputs
                     or ch_st in reg.smem_offsets
+                    or ch_st not in ext_in_steps
                     or ch_st not in dyn_slot_id
                     or plan.steps[ch_st].virtual
                     or ch_st in fp16_dyn_steps
@@ -4954,6 +5019,142 @@ __global__ void __launch_bounds__(256) {kname}(
             _add_eval(bbg_stmt, i, i, bbg_w_sl, bbg_r_sl, uses_cublas=True, cost=3)
             continue
 
+        if i in run_grouped_gemms:
+            # Run-grouped static-batch GEMM over a repeated-index gather weight:
+            # emits one contiguous cublasGemmEx per unique weight run, eliminating
+            # 4x-49x weight duplication and increasing Tensor Core occupancy.
+            rgg = run_grouped_gemms[i]
+            assert rgg.m_dim.sym is not None
+            op_b_cm = "CUBLAS_OP_T" if rgg.trans_b else "CUBLAS_OP_N"
+            g_dtype = step.node.spec.dtype
+            g_cty = _ctype(g_dtype)
+            g_cuda_ty = "CUDA_R_64F" if g_dtype == "float64" else "CUDA_R_32F"
+            compute_t = (
+                "CUBLAS_COMPUTE_64F"
+                if g_dtype == "float64"
+                else (
+                    "CUBLAS_COMPUTE_32F_FAST_TF32"
+                    if gemm_precision == "tf32"
+                    else "CUBLAS_COMPUTE_32F"
+                )
+            )
+            g_alpha_lit = (
+                f"{rgg.alpha:.17e}" if g_dtype == "float64" else f"{rgg.alpha:.9e}f"
+            )
+            n_g_val = int(rgg.n_dim.factor)
+            k_g_val = int(rgg.k_dim.factor)
+            ldb_cm = k_g_val if rgg.trans_b else n_g_val
+            ldc_cm = n_g_val
+            m_host_expr = (
+                f"ctx->sym_extents[{sym_ids[rgg.m_dim.sym]}]"
+                if rgg.m_dim.factor == 1
+                else f"({rgg.m_dim.factor}LL * ctx->sym_extents[{sym_ids[rgg.m_dim.sym]}])"
+            )
+            a_ptr_r = f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[rgg.a_step]}])"
+            w_ptr_r = (
+                f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[rgg.w_step]}ULL)"
+            )
+            c_ptr_r = f"reinterpret_cast<{g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+            rgg_w_sl = [dyn_slot_id[i]]
+            rgg_r_sl = tuple(
+                {
+                    dyn_slot_id[rgg.a_step],
+                    *_static_read_keys((rgg.w_step,)),
+                }
+            )
+            use_lowp_rgg = (
+                use_lowp_gemm
+                and g_dtype == "float32"
+                and (rgg.w_step in fp16_weight_map or rgg.w_step in mutable_static_steps)
+            )
+            if use_lowp_rgg:
+                c_cuda_ty_r = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
+                c_ptr_lowp_r = (
+                    f"reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                    if i in fp16_dyn_steps
+                    else c_ptr_r
+                )
+                setup_lines_r: list[str] = []
+                if rgg.a_step in fp16_dyn_steps:
+                    setup_lines_r.append(
+                        f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[rgg.a_step]}]);"
+                    )
+                elif last_fp16_scratch_step == rgg.a_step and rgg.w_step not in mutable_static_steps:
+                    setup_lines_r.append(
+                        f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                    )
+                else:
+                    setup_lines_r.append(
+                        f"      const int64_t total_a = {rgg.b_total}LL * static_cast<int64_t>(M_g) * {k_g_val}LL;"
+                    )
+                    setup_lines_r.append(
+                        f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                    )
+                    setup_lines_r.append(
+                        f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr_r}, a16, total_a);"
+                    )
+                if rgg.w_step in fp16_weight_map:
+                    w16_off, _ = fp16_weight_map[rgg.w_step]
+                    setup_lines_r.append(
+                        f"      const {lowp_ty}* w16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {w16_off}ULL);"
+                    )
+                    if rgg.a_step not in fp16_dyn_steps:
+                        last_fp16_scratch_step = rgg.a_step
+                else:
+                    w_tot = int(plan.steps[rgg.w_step].node.spec.size)
+                    if rgg.a_step in fp16_dyn_steps:
+                        setup_lines_r.append(
+                            f"      {lowp_ty}* w16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                        )
+                    else:
+                        setup_lines_r.append(
+                            "      const int64_t a16_al = (total_a + 127LL) & ~127LL;"
+                        )
+                        setup_lines_r.append(f"      {lowp_ty}* w16 = a16 + a16_al;")
+                    setup_lines_r.append(
+                        f"      {lowp_cast_kname}<<<static_cast<int>(({w_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({w_ptr_r}, w16, {w_tot}LL);"
+                    )
+                    last_fp16_scratch_step = None
+                run_calls: list[str] = []
+                for start_b, run_len, src_idx in rgg.runs:
+                    run_calls.append(
+                        f"      cublasGemmEx(ctx->cublas, {op_b_cm}, CUBLAS_OP_N, {n_g_val}, {run_len} * M_g, {k_g_val},\n"
+                        f"                   &alpha, w16 + {src_idx * k_g_val * n_g_val}LL, {lowp_cuda_ty}, {ldb_cm},\n"
+                        f"                   a16 + {start_b * k_g_val}LL * static_cast<int64_t>(M_g), {lowp_cuda_ty}, {k_g_val},\n"
+                        f"                   &beta, ({c_ptr_lowp_r}) + {start_b * n_g_val}LL * static_cast<int64_t>(M_g), {c_cuda_ty_r}, {ldc_cm},\n"
+                        f"                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);"
+                    )
+                rgg_stmt = (
+                    "  {\n"
+                    f"    const int M_g = static_cast<int>({m_host_expr});\n"
+                    "    if (M_g > 0) {\n"
+                    f"      const float alpha = {rgg.alpha:.9e}f, beta = 0.0f;\n"
+                    + "\n".join(setup_lines_r)
+                    + "\n"
+                    + "\n".join(run_calls)
+                    + "\n    }\n  }"
+                )
+            else:
+                run_calls_f: list[str] = []
+                for start_b, run_len, src_idx in rgg.runs:
+                    run_calls_f.append(
+                        f"      cublasGemmEx(ctx->cublas, {op_b_cm}, CUBLAS_OP_N, {n_g_val}, {run_len} * M_g, {k_g_val},\n"
+                        f"                   &alpha, ({w_ptr_r}) + {src_idx * k_g_val * n_g_val}LL, {g_cuda_ty}, {ldb_cm},\n"
+                        f"                   ({a_ptr_r}) + {start_b * k_g_val}LL * static_cast<int64_t>(M_g), {g_cuda_ty}, {k_g_val},\n"
+                        f"                   &beta, ({c_ptr_r}) + {start_b * n_g_val}LL * static_cast<int64_t>(M_g), {g_cuda_ty}, {ldc_cm},\n"
+                        f"                   {compute_t}, CUBLAS_GEMM_DEFAULT);"
+                    )
+                rgg_stmt = (
+                    "  {\n"
+                    f"    const int M_g = static_cast<int>({m_host_expr});\n"
+                    "    if (M_g > 0) {\n"
+                    f"      const {g_cty} alpha = {g_alpha_lit}, beta = 0;\n"
+                    + "\n".join(run_calls_f)
+                    + "\n    }\n  }"
+                )
+            _add_eval(rgg_stmt, i, i, rgg_w_sl, rgg_r_sl, uses_cublas=True, cost=3)
+            continue
+
         if i in gemm_steps:
             # Direct cuBLAS GEMM (unbatched cublasGemmEx and static/dynamic batched
             # cublasGemmStridedBatchedEx; row-major C[B,M,N] = alpha*op(A)@op(B) + beta*C
@@ -5041,7 +5242,29 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
                 lda_dynk = f"{m_g_val}" if trans_a else "K_g"
                 ldb_dynk = "K_g" if trans_b else f"{n_g_val}"
-                gemm_stmt = f"""  {{
+                if use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
+                    last_fp16_scratch_step = None
+                    gemm_stmt = f"""  {{
+    const int K_g = static_cast<int>({k_host_expr});
+    if (K_g > 0) {{
+      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      const int64_t total_a = static_cast<int64_t>(K_g) * {m_g_val}LL;
+      const int64_t total_b = static_cast<int64_t>(K_g) * {n_g_val}LL;
+      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);
+      const int64_t a16_al = (total_a + 127LL) & ~127LL;
+      {lowp_ty}* b16 = a16 + a16_al;
+      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);
+      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);
+      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
+                   &alpha, b16, {lowp_cuda_ty}, {ldb_dynk}, a16, {lowp_cuda_ty}, {lda_dynk},
+                   &beta, {c_ptr}, CUDA_R_32F, {ldc_cm},
+                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }} else {{
+      cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);
+    }}
+  }}"""
+                else:
+                    gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
     if (K_g > 0) {{
       const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
@@ -5065,7 +5288,33 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
                 lda_dynk = f"{m_g_val}" if trans_a else "K_g"
                 ldb_dynk = "K_g" if trans_b else f"{n_g_val}"
-                gemm_stmt = f"""  {{
+                if use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
+                    last_fp16_scratch_step = None
+                    gemm_stmt = f"""  {{
+    const int K_g = static_cast<int>({k_host_expr});
+    if (K_g > 0) {{
+      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(K_g) * {m_g_val}LL;
+      const int64_t total_b = {b_cnt}LL * static_cast<int64_t>(K_g) * {n_g_val}LL;
+      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);
+      const int64_t a16_al = (total_a + 127LL) & ~127LL;
+      {lowp_ty}* b16 = a16 + a16_al;
+      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);
+      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);
+      cublasGemmStridedBatchedEx(
+          ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
+          &alpha,
+          b16, {lowp_cuda_ty}, {ldb_dynk}, static_cast<long long>(K_g) * {n_g_val}LL,
+          a16, {lowp_cuda_ty}, {lda_dynk}, static_cast<long long>(K_g) * {m_g_val}LL,
+          &beta,
+          {c_ptr}, CUDA_R_32F, {ldc_cm}, {m_g_val * n_g_val}LL,
+          {b_cnt}, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }} else {{
+      cudaMemsetAsync({c_ptr}, 0, {b_cnt * m_g_val * n_g_val}ULL * sizeof(float), stream);
+    }}
+  }}"""
+                else:
+                    gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
     if (K_g > 0) {{
       const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
@@ -5093,29 +5342,50 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
                 if (
                     use_lowp_step
-                    and b_step in fp16_weight_map
+                    and (b_step in fp16_weight_map or b_step in mutable_static_steps)
                     and a_step in dyn_slot_id
                     and not trans_a
                 ):
-                    b16_off, _ = fp16_weight_map[b_step]
-                    if a_step in fp16_dyn_steps:
-                        a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
-                    elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
-                        a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
-                        last_fp16_scratch_step = a_step
+                    if b_step in fp16_weight_map:
+                        b16_off, _ = fp16_weight_map[b_step]
+                        if a_step in fp16_dyn_steps:
+                            a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
+                        elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
+                            a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                            last_fp16_scratch_step = a_step
+                        else:
+                            a16_setup = (
+                                f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                                f"      const int64_t total_a = static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
+                                f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
+                            )
+                            last_fp16_scratch_step = a_step
+                        b16_setup = f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);\n"
                     else:
-                        a16_setup = (
-                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
-                            f"      const int64_t total_a = static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
-                            f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
-                        )
-                        last_fp16_scratch_step = a_step
+                        b_tot = int(plan.steps[b_step].node.spec.size)
+                        if a_step in fp16_dyn_steps:
+                            a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
+                            b16_setup = (
+                                f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                                f"      {lowp_cast_kname}<<<static_cast<int>(({b_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, {b_tot}LL);\n"
+                            )
+                        else:
+                            a16_setup = (
+                                f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                                f"      const int64_t total_a = static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
+                                f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
+                            )
+                            b16_setup = (
+                                "      const int64_t a16_al = (total_a + 127LL) & ~127LL;\n"
+                                f"      {lowp_ty}* b16 = a16 + a16_al;\n"
+                                f"      {lowp_cast_kname}<<<static_cast<int>(({b_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, {b_tot}LL);\n"
+                            )
+                        last_fp16_scratch_step = None
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
       const float alpha = {alpha_val:.9e}f, beta = {beta_val};
-{a16_setup}      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);
-      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_g, {k_g_val},
+{a16_setup}{b16_setup}      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_g, {k_g_val},
                    &alpha, b16, {lowp_cuda_ty}, {ldb_cm}, a16, {lowp_cuda_ty}, {lda_expr},
                    &beta, {c_ptr}, {c_cuda_ty}, {ldc_cm},
                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);

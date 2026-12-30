@@ -438,12 +438,18 @@ def fold_static_weight_subgraphs(
             continue
         elif nd.op in ("gather", "indexed_gather") and (
             (positions := nd.attrs.get("positions", ()))
-            and len(positions) > 1
-            and all(p == positions[0] for p in positions)
+            and (
+                (len(positions) > 1 and all(p == positions[0] for p in positions))
+                or (
+                    len(positions) > len(set(positions))
+                    and nd.spec.size * nd.spec.itemsize > 65536
+                )
+            )
         ):
-            # Never fold uniform-position gathers: dynamic shape propagation
-            # promotes uniform-position gathers (e.g. taking index 0 N times)
-            # to dynamically-sized broadcast axes.
+            # Never fold uniform-position gathers (dynamic shape propagation
+            # promotes them to broadcast axes) or large repeated-index gathers
+            # (which would duplicate static weights by 4x-49x in weights.bin
+            # instead of lowering via run-grouped cuBLAS GEMMs).
             continue
         elif nd.inputs and all(ch in static_nodes for ch in nd.inputs):
             static_nodes.add(nd)
@@ -479,7 +485,29 @@ def fold_static_weight_subgraphs(
     sub_prog = Program(sub_outs)
     sub_in_names = {nd.attrs["name"] for nd in sub_prog.nodes if nd.op == "input"}
     sub_feeds = {k: feeds_out[k] for k in sub_in_names if k in feeds_out}
-    eval_res = execute(sub_prog, sub_feeds).outputs
+    retained_est = sum(n.spec.size * n.spec.itemsize for n in sub_prog.live_nodes) + sum(
+        n.spec.size * n.spec.itemsize for n in sub_prog.outputs.values()
+    )
+    if retained_est <= 256 * 1024 * 1024:
+        eval_res = execute(sub_prog, sub_feeds).outputs
+    else:
+        # Large multi-million-parameter models can exceed the default 256 MiB
+        # single-pass retained-byte cap when all folded weights are held live
+        # simultaneously. Evaluate each boundary independently so intermediate
+        # buffers are released immediately between folded weight tensors.
+        eval_res = {}
+        for i, nd in enumerate(boundaries):
+            one_prog = Program({"_sf": nd})
+            one_in = {n.attrs["name"] for n in one_prog.nodes if n.op == "input"}
+            one_feeds = {k: feeds_out[k] for k in one_in if k in feeds_out}
+            one_bytes = sum(
+                n.spec.size * n.spec.itemsize for n in one_prog.live_nodes
+            ) + (nd.spec.size * nd.spec.itemsize)
+            eval_res[f"_sf_{i}"] = execute(
+                one_prog,
+                one_feeds,
+                max_bytes=max(256 * 1024 * 1024, int(one_bytes) + 1024),
+            ).outputs["_sf"]
 
     repl_map: dict[tensor_ir.Node, tensor_ir.Node] = {}
     used_names = set(feeds_out.keys())
@@ -525,85 +553,65 @@ def fold_static_weight_subgraphs(
     return folded_prog, feeds_live
 
 
-def auto_tabulate_1d_radial_subgraphs(
+def _extract_positive_constant_scalar(
+    nd: tensor_ir.Node,
+    weight_feeds: typing.Mapping[str, np.ndarray] | None = None,
+) -> float | None:
+    """Return the positive float value of a scalar/broadcast constant node, if any."""
+    cur = nd
+    while cur.op in ("broadcast", "reshape", "cast", "stop_gradient") and cur.inputs:
+        cur = cur.inputs[0]
+    if cur.op == "constant":
+        vals = cur.attrs.get("values")
+        val = (
+            vals[0]
+            if isinstance(vals, tuple) and len(vals) == 1
+            else cur.attrs.get("value")
+        )
+        if val is not None:
+            try:
+                fval = (
+                    float(val[0]) / float(val[1])
+                    if isinstance(val, tuple) and len(val) == 2
+                    else float(val)
+                )
+                if math.isfinite(fval) and fval > 0.0:
+                    return fval
+            except (TypeError, ValueError, ZeroDivisionError):
+                return None
+    if (
+        cur.op == "input"
+        and weight_feeds is not None
+        and cur.attrs["name"] in weight_feeds
+    ):
+        arr = np.asarray(weight_feeds[cur.attrs["name"]])
+        if arr.size == 1:
+            try:
+                fval = float(arr.reshape(()).item())
+                if math.isfinite(fval) and fval > 0.0:
+                    return fval
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _tabulate_single_1d_root(
     program: Program,
     weight_feeds: typing.Mapping[str, np.ndarray],
     *,
-    rcut: float,
-    spline_step: float = 0.01,
-    edge_vec_name: str = "edge_vec",
-    lower_eval_eps: float = 1e-6,
-) -> tuple[Program, dict[str, np.ndarray]]:
-    """Model-agnostic TensorIR pass tabulating pure 1D radial trunks into ``cubic_spline_1d``.
+    root_node: tensor_ir.Node,
+    e_space: typing.Any,
+    e_ext: int,
+    upper_bound: float,
+    spline_step: float,
+    lower_eval_eps: float,
+    require_einsum: builtins.bool = False,
+) -> tuple[Program, dict[str, np.ndarray], builtins.bool]:
+    """Tabulate the maximal pure-1D subgraph rooted at bounded scalar ``root_node``."""
+    r_dtype = root_node.spec.dtype
+    if r_dtype not in ("float32", "float64"):
+        return program, dict(weight_feeds), False
 
-    Detects the scalar distance node ``r = sqrt(sum(edge_vec^2) [+ eps])`` and
-    its maximal pure-1D downstream subgraph (depending solely on ``r`` and
-    static constants/weights), computes exact values and TensorIR forward-mode
-    derivatives ``dy/dr`` on ``[0, rcut]`` with spacing ``spline_step``, and
-    replaces all boundary outputs with slices of a single ``cubic_spline_1d``.
-    """
-    if rcut <= 0.0 or spline_step <= 0.0:
-        return program, dict(weight_feeds)
-
-    edge_vec_node = next(
-        (
-            nd
-            for nd in program.nodes
-            if nd.op == "input" and nd.attrs["name"] == edge_vec_name
-        ),
-        None,
-    )
-    if edge_vec_node is None or len(edge_vec_node.spec.indices) != 2:
-        return program, dict(weight_feeds)
-    e_space = edge_vec_node.spec.indices[0].space
-    e_ext = int(edge_vec_node.spec.shape[0])
-
-    r_node: tensor_ir.Node | None = None
-    sq_nodes: set[tensor_ir.Node] = set()
-    sum_sq_nodes: set[tensor_ir.Node] = set()
-    for nd in program.nodes:
-        if (
-            nd.op == "multiply"
-            and len(nd.inputs) == 2
-            and nd.inputs[0] == edge_vec_node
-            and nd.inputs[1] == edge_vec_node
-        ) or (
-            nd.op == "pow"
-            and len(nd.inputs) == 1
-            and nd.inputs[0] == edge_vec_node
-            and nd.attrs.get("exponent") == (2, 1)
-        ):
-            sq_nodes.add(nd)
-        elif (
-            nd.op == "reduce"
-            and nd.attrs.get("op", "sum") == "sum"
-            and nd.inputs
-            and nd.inputs[0] in sq_nodes
-            and nd.spec.shape in ((e_ext,), (e_ext, 1))
-        ) or (
-            nd.op in ("add", "reshape", "maximum", "where", "cast")
-            and nd.spec.shape in ((e_ext,), (e_ext, 1))
-            and any(ch in sum_sq_nodes for ch in nd.inputs)
-            and all(
-                ch in sum_sq_nodes or ch.op in ("constant", "broadcast")
-                for ch in nd.inputs
-            )
-        ):
-            sum_sq_nodes.add(nd)
-        elif (
-            nd.op in ("sqrt", "pow")
-            and nd.inputs
-            and nd.inputs[0] in sum_sq_nodes
-            and nd.spec.shape in ((e_ext,), (e_ext, 1))
-            and (nd.op == "sqrt" or nd.attrs.get("exponent") == (1, 2))
-        ):
-            r_node = nd
-            break
-
-    if r_node is None or r_node.spec.dtype not in ("float32", "float64"):
-        return program, dict(weight_feeds)
-
-    r_dtype = r_node.spec.dtype
     weight_names = set(weight_feeds.keys())
     static_nodes: set[tensor_ir.Node] = set()
     for nd in program.nodes:
@@ -625,19 +633,20 @@ def auto_tabulate_1d_radial_subgraphs(
         "cubic_spline_1d",
     }
 
-    pure_1d: set[tensor_ir.Node] = {r_node}
-    trivial_from_r: set[tensor_ir.Node] = {r_node}
+    pure_1d: set[tensor_ir.Node] = {root_node}
+    trivial_from_r: set[tensor_ir.Node] = {root_node}
     has_heavy_op: set[tensor_ir.Node] = set()
+    has_einsum_op: set[tensor_ir.Node] = set()
     heavy_ops = {"einsum", "exp", "sin", "cos", "tanh", "log", "pow"}
 
     for nd in program.nodes:
-        if nd == r_node or nd.op in forbidden_ops or not nd.inputs:
+        if nd == root_node or nd.op in forbidden_ops or not nd.inputs:
             continue
         if not all(ch in pure_1d or ch in static_nodes for ch in nd.inputs):
             continue
         if not any(ch in pure_1d for ch in nd.inputs):
             continue
-        if not nd.spec.indices or nd.spec.indices[0].space != e_space:
+        if not nd.spec.indices or int(nd.spec.shape[0]) != e_ext:
             continue
         if any(idx.space == e_space for idx in nd.spec.indices[1:]):
             continue
@@ -648,6 +657,8 @@ def auto_tabulate_1d_radial_subgraphs(
             trivial_from_r.add(nd)
         if nd.op in heavy_ops or any(ch in has_heavy_op for ch in nd.inputs):
             has_heavy_op.add(nd)
+        if nd.op == "einsum" or any(ch in has_einsum_op for ch in nd.inputs):
+            has_einsum_op.add(nd)
 
     consumers: dict[tensor_ir.Node, list[tensor_ir.Node]] = {
         nd: [] for nd in program.nodes
@@ -658,9 +669,10 @@ def auto_tabulate_1d_radial_subgraphs(
                 consumers[ch].append(nd)
     out_set = set(program.outputs.values())
 
+    qualifying = has_einsum_op if require_einsum else has_heavy_op
     boundaries: list[tensor_ir.Node] = []
     for nd in program.nodes:
-        if nd not in pure_1d or nd in trivial_from_r or nd not in has_heavy_op:
+        if nd not in pure_1d or nd in trivial_from_r or nd not in qualifying:
             continue
         if nd.spec.dtype not in ("float32", "float64"):
             continue
@@ -668,9 +680,9 @@ def auto_tabulate_1d_radial_subgraphs(
             boundaries.append(nd)
 
     if not boundaries:
-        return program, dict(weight_feeds)
+        return program, dict(weight_feeds), False
 
-    n_int = max(1, math.ceil(rcut / spline_step)) + 1
+    n_int = max(1, math.ceil(upper_bound / spline_step)) + 1
     upper = n_int * spline_step
     step_frac = Fraction(upper).limit_denominator(10_000_000) / n_int
     inv_step_frac = Fraction(1, 1) / step_frac
@@ -681,9 +693,9 @@ def auto_tabulate_1d_radial_subgraphs(
         knots = np.maximum(knots, float(lower_eval_eps))
 
     g_space = ns._generic_space(n_knots)
-    r_grid_idx = Index(r_node.spec.indices[0].name, g_space)
+    r_grid_idx = Index(root_node.spec.indices[0].name, g_space)
     r_grid_spec = TensorSpec(
-        (r_grid_idx, *r_node.spec.indices[1:]),
+        (r_grid_idx, *root_node.spec.indices[1:]),
         dtype=r_dtype,
         role="parameter",
         differentiable=True,
@@ -691,7 +703,7 @@ def auto_tabulate_1d_radial_subgraphs(
     r_grid_in = tensor_ir.input_tensor("_tab_r", r_grid_spec)
 
     def _remap_spec(sp: TensorSpec) -> TensorSpec:
-        if sp.indices and sp.indices[0].space == e_space:
+        if sp.indices and (sp.indices[0].space == e_space or int(sp.shape[0]) == e_ext):
             new_idxs = (Index(sp.indices[0].name, g_space), *sp.indices[1:])
         else:
             new_idxs = sp.indices
@@ -718,18 +730,19 @@ def auto_tabulate_1d_radial_subgraphs(
         inferred = tensor_ir._infer(nd.op, new_in, dict(attrs), remapped_spec)
         return tensor_ir.Node(nd.op, new_in, inferred, attrs)
 
-    clone_map: dict[tensor_ir.Node, tensor_ir.Node] = {r_node: r_grid_in}
+    clone_map: dict[tensor_ir.Node, tensor_ir.Node] = {root_node: r_grid_in}
     for nd in program.nodes:
-        if nd == r_node:
+        if nd == root_node:
             continue
         if nd in static_nodes:
             has_remapped_in = any(clone_map.get(ch, ch) is not ch for ch in nd.inputs)
             is_edge_bc = (
                 nd.op in ("broadcast", "constant")
                 and nd.spec.indices
-                and nd.spec.indices[0].space == e_space
+                and (nd.spec.indices[0].space == e_space or int(nd.spec.shape[0]) == e_ext)
                 and not any(
-                    ch.spec.indices and ch.spec.indices[0].space == e_space
+                    ch.spec.indices
+                    and (ch.spec.indices[0].space == e_space or int(ch.spec.shape[0]) == e_ext)
                     for ch in nd.inputs
                 )
             )
@@ -801,10 +814,10 @@ def auto_tabulate_1d_radial_subgraphs(
             execute(jvp.program, feeds_jvp).outputs[d_y_name], dtype=np.float64
         )
     except (KeyError, NotImplementedError, RuntimeError, TypeError, ValueError):
-        return program, dict(weight_feeds)
+        return program, dict(weight_feeds), False
 
     if not (np.all(np.isfinite(y_vals)) and np.all(np.isfinite(dy_vals))):
-        return program, dict(weight_feeds)
+        return program, dict(weight_feeds), False
 
     y0, y1 = y_vals[:-1], y_vals[1:]
     dy0, dy1 = dy_vals[:-1], dy_vals[1:]
@@ -834,9 +847,9 @@ def auto_tabulate_1d_radial_subgraphs(
         ),
     )
     r_1d = (
-        r_node
-        if len(r_node.spec.indices) == 1
-        else tensor_ir.reshape(r_node, (r_node.spec.indices[0],))
+        root_node
+        if len(root_node.spec.indices) == 1
+        else tensor_ir.reshape(root_node, (root_node.spec.indices[0],))
     )
     spl_node = tensor_ir.cubic_spline_1d(
         r_1d, w_spl, Fraction(0), inv_step_frac, deriv=0
@@ -850,7 +863,7 @@ def auto_tabulate_1d_radial_subgraphs(
         else:
             sl = tensor_ir.slice_tensor(spl_node, ((0, e_ext), (off, off + w_i)))
         off += w_i
-        if sl.spec.shape != bnd.spec.shape:
+        if sl.spec.indices != bnd.spec.indices:
             sl = tensor_ir.reshape(sl, bnd.spec.indices)
         if sl.spec.dtype != bnd.spec.dtype:
             sl = tensor_ir.cast(sl, bnd.spec.dtype)
@@ -873,7 +886,190 @@ def auto_tabulate_1d_radial_subgraphs(
     )
     live_in = {nd.attrs["name"] for nd in tab_prog.nodes if nd.op == "input"}
     feeds_live = {k: v for k, v in feeds_out.items() if k in live_in}
-    return tab_prog, feeds_live
+    return tab_prog, feeds_live, True
+
+
+def auto_tabulate_1d_radial_subgraphs(
+    program: Program,
+    weight_feeds: typing.Mapping[str, np.ndarray],
+    *,
+    rcut: float,
+    spline_step: float = 0.01,
+    edge_vec_name: str = "edge_vec",
+    lower_eval_eps: float = 1e-6,
+) -> tuple[Program, dict[str, np.ndarray]]:
+    """Model-agnostic TensorIR pass tabulating bounded 1D radial trunks into ``cubic_spline_1d``.
+
+    Detects:
+    1. The scalar distance ``r = sqrt(sum(edge_vec^2) [+ eps])`` on ``[0, rcut]``.
+    2. Piecewise-clamped distance nodes derived from ``r`` (e.g. ``maximum(r, floor)``
+       or ``where(r < floor, floor, r)`` with ``floor <= rcut``) feeding 1D MLPs
+       on ``[0, rcut]``.
+    3. Rational-compressed nonnegative edge coordinates ``s = u / (c + u)``
+       (``c > 0``, strictly bounded in ``[0, 1]``) feeding 1D MLPs.
+
+    Computes exact values and TensorIR forward-mode derivatives ``dy/dx`` on the
+    uniform grid and replaces each pure-1D boundary with slices of a
+    ``cubic_spline_1d`` node.
+    """
+    if rcut <= 0.0 or spline_step <= 0.0:
+        return program, dict(weight_feeds)
+
+    def _find_edge_and_r(
+        prog: Program,
+    ) -> tuple[tensor_ir.Node | None, typing.Any, int, list[tensor_ir.Node]]:
+        ev = next(
+            (
+                nd
+                for nd in prog.nodes
+                if nd.op == "input" and nd.attrs["name"] == edge_vec_name
+            ),
+            None,
+        )
+        if ev is None or len(ev.spec.indices) != 2:
+            return None, None, 0, []
+        es = ev.spec.indices[0].space
+        ee = int(ev.spec.shape[0])
+        r_nodes_found: list[tensor_ir.Node] = []
+        sq: set[tensor_ir.Node] = set()
+        ssq: set[tensor_ir.Node] = set()
+        for nd in prog.nodes:
+            if (
+                nd.op == "multiply"
+                and len(nd.inputs) == 2
+                and nd.inputs[0] == ev
+                and nd.inputs[1] == ev
+            ) or (
+                nd.op == "pow"
+                and len(nd.inputs) == 1
+                and nd.inputs[0] == ev
+                and nd.attrs.get("exponent") == (2, 1)
+            ):
+                sq.add(nd)
+            elif (
+                nd.op == "reduce"
+                and nd.attrs.get("op", "sum") == "sum"
+                and nd.inputs
+                and nd.inputs[0] in sq
+                and nd.spec.shape in ((ee,), (ee, 1))
+            ) or (
+                nd.op in ("add", "reshape", "maximum", "where", "cast")
+                and nd.spec.shape in ((ee,), (ee, 1))
+                and any(ch in ssq for ch in nd.inputs)
+                and all(
+                    ch in ssq or ch.op in ("constant", "broadcast")
+                    for ch in nd.inputs
+                )
+            ):
+                ssq.add(nd)
+            elif (
+                nd.op in ("sqrt", "pow")
+                and nd.inputs
+                and nd.inputs[0] in ssq
+                and nd.spec.shape in ((ee,), (ee, 1))
+                and (nd.op == "sqrt" or nd.attrs.get("exponent") == (1, 2))
+            ):
+                r_nodes_found.append(nd)
+        return ev, es, ee, r_nodes_found
+
+    cur_prog = program
+    cur_feeds = dict(weight_feeds)
+    _, e_space, e_ext, r_nodes = _find_edge_and_r(cur_prog)
+    if not r_nodes:
+        return cur_prog, cur_feeds
+
+    # 1. Primary distance roots r in [0, rcut].
+    for r_idx in range(len(r_nodes)):
+        _, e_space, e_ext, cur_rs = _find_edge_and_r(cur_prog)
+        if r_idx >= len(cur_rs):
+            break
+        cur_prog, cur_feeds, _ = _tabulate_single_1d_root(
+            cur_prog,
+            cur_feeds,
+            root_node=cur_rs[r_idx],
+            e_space=e_space,
+            e_ext=e_ext,
+            upper_bound=float(rcut),
+            spline_step=float(spline_step),
+            lower_eval_eps=float(lower_eval_eps),
+            require_einsum=False,
+        )
+
+    # 2. Bounded derived 1D scalar roots (clamped distance in [0, rcut], and
+    #    rational-compressed coordinates s = u / (c + u) in [0, 1]) feeding MLPs.
+    for _pass in range(4):
+        _, e_space, e_ext, cur_rs = _find_edge_and_r(cur_prog)
+        if not cur_rs:
+            break
+        r_views: set[tensor_ir.Node] = set(cur_rs)
+        for nd in cur_prog.nodes:
+            if (
+                nd.op in ("reshape", "cast", "stop_gradient")
+                and len(nd.inputs) == 1
+                and nd.inputs[0] in r_views
+                and nd.spec.shape in ((e_ext,), (e_ext, 1))
+            ):
+                r_views.add(nd)
+
+        # Find candidate derived bounded roots.
+        candidates: list[tuple[tensor_ir.Node, float, float]] = []
+        for nd in cur_prog.nodes:
+            if (
+                nd.spec.dtype not in ("float32", "float64")
+                or nd.spec.shape not in ((e_ext,), (e_ext, 1))
+                or not nd.spec.indices
+            ):
+                continue
+            # (a) Clamped distance: maximum(r, floor) or where(r >= floor, r, smooth_floor)
+            #     bounded in [0, rcut].
+            if nd.op in ("maximum", "where") and any(
+                ch in r_views for ch in nd.inputs
+            ):
+                candidates.append((nd, float(rcut), float(spline_step)))
+            # (b) Rational-compressed coordinate: s = u / (c + u) in [0, 1]
+            #     where c > 0 is a positive constant.
+            elif nd.op == "divide" and len(nd.inputs) == 2:
+                num_nd, den_nd = nd.inputs
+                if den_nd.op == "add" and len(den_nd.inputs) == 2:
+                    coeffs_a = den_nd.attrs.get("coefficients", ((1, 1), (1, 1)))
+                    if all(
+                        (c == (1, 1))
+                        or (isinstance(c, (int, Fraction)) and Fraction(c) == 1)
+                        for c in coeffs_a
+                    ):
+                        c_other: float | None = None
+                        if den_nd.inputs[0] == num_nd:
+                            c_other = _extract_positive_constant_scalar(
+                                den_nd.inputs[1], cur_feeds
+                            )
+                        elif den_nd.inputs[1] == num_nd:
+                            c_other = _extract_positive_constant_scalar(
+                                den_nd.inputs[0], cur_feeds
+                            )
+                        if c_other is not None:
+                            s_step = min(float(spline_step), 1.0 / 512.0)
+                            candidates.append((nd, 1.0, s_step))
+
+        changed = False
+        for cand_nd, cand_upper, cand_step in candidates:
+            cur_prog, cur_feeds, did_tab = _tabulate_single_1d_root(
+                cur_prog,
+                cur_feeds,
+                root_node=cand_nd,
+                e_space=e_space,
+                e_ext=e_ext,
+                upper_bound=cand_upper,
+                spline_step=cand_step,
+                lower_eval_eps=0.0 if cand_upper <= 1.0 else float(lower_eval_eps),
+                require_einsum=True,
+            )
+            if did_tab:
+                changed = True
+                break
+        if not changed:
+            break
+
+    return cur_prog, cur_feeds
 
 
 def build_edge_energy_and_grad_program(
@@ -1095,4 +1291,214 @@ def build_dense_nlist_energy_and_grad_program(
         symbol_order=sym_order_live,
         seed_input_name=seed_name,
         index_target_symbols=idx_targets,
+    )
+
+
+def build_edge_training_program(
+    energy_node: SymbolicArray,
+    *,
+    trainable_param_names: typing.Sequence[str],
+    dst_idx_node: SymbolicArray,
+    src_idx_node: SymbolicArray,
+    e_ref_node: SymbolicArray,
+    f_ref_node: SymbolicArray,
+    inv_n_node: SymbolicArray,
+    w_e_node: SymbolicArray,
+    w_f_node: SymbolicArray,
+    edge_vec_name: str = "edge_vec",
+    weight_feeds: typing.Mapping[str, np.ndarray],
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, str | tuple[str, int]]],
+    symbol_order: typing.Sequence[str],
+    index_target_symbols: typing.Mapping[str, str] | None = None,
+    allow_external_mask_where: builtins.bool = True,
+    allow_comparison_where: builtins.bool = True,
+    fold_static_weights: builtins.bool = True,
+) -> tuple[TracedMlipProgram, dict[str, str]]:
+    """Build a single joint AOT energy+force+parameter-gradient training TensorIR program.
+
+    Applies two-stage reverse-mode AD with full cross-stage CSE:
+    1. First-order AD derives conservative ``edge_grad = dE/d(edge_vec)`` and
+       scatters forces ``F_i = sum_{e: dst=i} edge_grad[e] - sum_{e: src=i} edge_grad[e]``.
+    2. Constructs the weighted MSE energy+force loss
+       ``L = w_e * ((E - e_ref) * inv_n)^2 + w_f * mean((F - f_ref)^2)``.
+    3. Second-order AD differentiates ``L`` with respect to all live
+       ``trainable_param_names``, sharing forward and first-order intermediates
+       in one jointly optimized dynamic ``Program`` whose outputs are
+       ``("loss", "energy", "forces", *grad_output_names)``.
+
+    Returns ``(traced_program, param_to_grad_output_name)``.
+    """
+    primal = Program({"energy": energy_node.node})
+    cur_weights: dict[str, np.ndarray] = dict(weight_feeds)
+    if fold_static_weights:
+        primal, cur_weights = fold_static_weight_subgraphs(primal, cur_weights)
+
+    vjp1 = transpose_program(
+        primal,
+        ("energy",),
+        inputs=(edge_vec_name,),
+        allow_external_mask_where=allow_external_mask_where,
+        allow_comparison_where=allow_comparison_where,
+    )
+    rev1 = vjp1.program
+    rev1_inputs = {nd.attrs["name"]: nd for nd in rev1.nodes if nd.op == "input"}
+    rebuilt_primal = ad_program._rebuild(
+        primal,
+        {
+            nd: rev1_inputs[nd.attrs["name"]]
+            for nd in primal.nodes
+            if nd.op == "input" and nd.attrs["name"] in rev1_inputs
+        },
+    )
+    eg_name = next(
+        gen for gen, orig in vjp1.output_map.items() if orig == edge_vec_name
+    )
+    seed1_name = next(iter(vjp1.input_map))
+    edge_grad_nd = rev1.outputs[eg_name]
+
+    dst_nd = rev1_inputs.get(dst_idx_node.node.attrs["name"], dst_idx_node.node)
+    src_nd = rev1_inputs.get(src_idx_node.node.attrs["name"], src_idx_node.node)
+    f_ref_nd = f_ref_node.node
+    loss_dtype = f_ref_nd.spec.dtype
+    f_dst = tensor_ir.runtime_indexed_scatter_add(
+        edge_grad_nd, ((0, dst_nd),), f_ref_nd.spec.indices
+    )
+    f_src = tensor_ir.runtime_indexed_scatter_add(
+        edge_grad_nd, ((0, src_nd),), f_ref_nd.spec.indices
+    )
+    forces_nd = tensor_ir.add(
+        f_dst, f_src, coefficients=(Fraction(1), Fraction(-1))
+    )
+    if forces_nd.spec.dtype != loss_dtype:
+        forces_nd = tensor_ir.cast(forces_nd, loss_dtype)
+
+    e_nd = rebuilt_primal.outputs["energy"]
+    if e_nd.spec.dtype != loss_dtype:
+        e_nd = tensor_ir.cast(e_nd, loss_dtype)
+
+    e_diff = tensor_ir.add(
+        e_nd, e_ref_node.node, coefficients=(Fraction(1), Fraction(-1))
+    )
+    e_per = tensor_ir.multiply(e_diff, inv_n_node.node)
+    loss_e = tensor_ir.multiply(e_per, e_per)
+    f_diff = tensor_ir.add(
+        forces_nd, f_ref_nd, coefficients=(Fraction(1), Fraction(-1))
+    )
+    f_sq = tensor_ir.multiply(f_diff, f_diff)
+    f_sum = tensor_ir.reduce_sum(f_sq, (0, 1))
+    inv_3n = tensor_ir.add(inv_n_node.node, coefficients=(Fraction(1, 3),))
+    loss_f = tensor_ir.multiply(f_sum, inv_3n)
+    loss_nd = tensor_ir.add(
+        tensor_ir.multiply(w_e_node.node, loss_e),
+        tensor_ir.multiply(w_f_node.node, loss_f),
+    )
+
+    ef_loss_prog = optimize(
+        _prune_ad_zero_branches(
+            Program(
+                {"loss": loss_nd, "energy": e_nd, "forces": forces_nd},
+                tuple(
+                    dict.fromkeys(
+                        (
+                            *rebuilt_primal.nodes,
+                            *rev1.nodes,
+                            f_dst,
+                            f_src,
+                            forces_nd,
+                            e_nd,
+                            e_diff,
+                            e_per,
+                            loss_e,
+                            f_diff,
+                            f_sq,
+                            f_sum,
+                            inv_3n,
+                            loss_f,
+                            loss_nd,
+                        )
+                    )
+                ),
+            )
+        )
+    )
+
+    live_ef_in = {nd.attrs["name"] for nd in ef_loss_prog.nodes if nd.op == "input"}
+    live_params = tuple(p for p in trainable_param_names if p in live_ef_in)
+    live_pset = set(live_params)
+    diff_repl = {
+        nd: tensor_ir.input_tensor(
+            nd.attrs["name"], replace(nd.spec, differentiable=True)
+        )
+        for nd in ef_loss_prog.nodes
+        if nd.op == "input"
+        and nd.attrs["name"] in live_pset
+        and not nd.spec.differentiable
+    }
+    diff_ef_prog = (
+        ad_program._rebuild(ef_loss_prog, diff_repl) if diff_repl else ef_loss_prog
+    )
+    vjp2 = transpose_program(
+        diff_ef_prog,
+        ("loss",),
+        inputs=live_params,
+        allow_external_mask_where=allow_external_mask_where,
+        allow_comparison_where=allow_comparison_where,
+    )
+    rev2 = vjp2.program
+    rev2_inputs = {nd.attrs["name"]: nd for nd in rev2.nodes if nd.op == "input"}
+    rebuilt_ef = ad_program._rebuild(
+        ef_loss_prog,
+        {
+            nd: rev2_inputs[nd.attrs["name"]]
+            for nd in ef_loss_prog.nodes
+            if nd.op == "input" and nd.attrs["name"] in rev2_inputs
+        },
+    )
+    seed2_name = next(iter(vjp2.input_map))
+    out_map: dict[str, tensor_ir.Node] = {
+        "loss": rebuilt_ef.outputs["loss"],
+        "energy": rebuilt_ef.outputs["energy"],
+        "forces": rebuilt_ef.outputs["forces"],
+    }
+    grad_map: dict[str, str] = {}
+    for gen, orig in vjp2.output_map.items():
+        gkey = f"g_{orig}"
+        out_map[gkey] = rev2.outputs[gen]
+        grad_map[orig] = gkey
+
+    joint = optimize(
+        _prune_ad_zero_branches(
+            Program(
+                out_map,
+                tuple(dict.fromkeys((*rebuilt_ef.nodes, *rev2.nodes))),
+            )
+        )
+    )
+    live_joint = {nd.attrs["name"] for nd in joint.nodes if nd.op == "input"}
+    feeds = {k: v for k, v in cur_weights.items() if k in live_joint}
+    if seed1_name in live_joint:
+        feeds[seed1_name] = np.array(
+            1.0, dtype=np.dtype(rebuilt_primal.outputs["energy"].spec.dtype)
+        )
+    if seed2_name in live_joint:
+        feeds[seed2_name] = np.array(1.0, dtype=np.dtype(loss_dtype))
+    dyn_live = {k: dict(v) for k, v in dynamic_axes.items() if k in live_joint}
+    idx_targets = {
+        k: v for k, v in (index_target_symbols or {}).items() if k in live_joint
+    }
+    live_syms: set[str] = set(idx_targets.values())
+    for ax_map in dyn_live.values():
+        for spec_sym in ax_map.values():
+            live_syms.add(spec_sym if isinstance(spec_sym, str) else spec_sym[0])
+    sym_order_live = tuple(s for s in symbol_order if s in live_syms)
+    return (
+        TracedMlipProgram(
+            program=joint,
+            weight_feeds=feeds,
+            dynamic_axes=dyn_live,
+            symbol_order=sym_order_live,
+            seed_input_name=seed2_name,
+            index_target_symbols=idx_targets,
+        ),
+        grad_map,
     )

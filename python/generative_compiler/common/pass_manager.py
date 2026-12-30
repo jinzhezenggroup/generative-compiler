@@ -150,6 +150,7 @@ class PassManager(typing.Generic[T]):
         active: list[PassStage[T]] = []
         records: list[PassRecord] = []
         result = value
+        cur_fp: str | None = None
         for stage in self.stages:
             if stage.name in disabled_set:
                 continue
@@ -159,9 +160,15 @@ class PassManager(typing.Generic[T]):
                 raise ValueError(
                     f"pass {stage.name!r} requires disabled/unrun stage(s): {missing_list}"
                 )
-            before = self._fingerprint(result)
-            result = stage.transform(result)
-            after = self._fingerprint(result)
+            before = cur_fp if cur_fp is not None else self._fingerprint(result)
+            next_result = stage.transform(result)
+            after = (
+                before
+                if next_result is result
+                else self._fingerprint(next_result)
+            )
+            result = next_result
+            cur_fp = after
             changed = before != after
             records.append(
                 PassRecord(
