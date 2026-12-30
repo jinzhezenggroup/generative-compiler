@@ -80,6 +80,7 @@ class DynamicRematConfig:
     symbol_order: tuple[str, ...]
     index_target_symbols: Mapping[str, str] | None = None
     gemm_precision: str = "fp32"
+    tier0_trigger_bpu: int | None = None
     tier1_trigger_bpu: int = DEFAULT_BASELINE_TIER1_BPU
     tier2_trigger_bpu: int = DEFAULT_BASELINE_TIER2_BPU
     enabled: bool = True
@@ -1275,6 +1276,7 @@ def plan_cuda_remat_variants(
             symbol_order=sym_order,
             index_target_symbols=index_target_symbols,
             gemm_precision=prec,
+            tier0_trigger_bpu=int(baseline_tier1_bpu),
             tier1_trigger_bpu=int(baseline_tier1_bpu),
             tier2_trigger_bpu=int(baseline_tier2_bpu),
         )
@@ -1296,6 +1298,7 @@ def plan_cuda_remat_variants(
         symbol_order=sym_order,
         index_target_symbols=index_target_symbols,
         gemm_precision=prec,
+        tier0_trigger_bpu=int(min_cut_tier1_bpu),
         tier1_trigger_bpu=int(min_cut_tier1_bpu),
         tier2_trigger_bpu=int(min_cut_tier2_bpu),
     )

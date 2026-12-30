@@ -927,6 +927,7 @@ def plan_cuda(
         from .dynamic_remat import rematerialize_long_lived_dynamic_steps
 
         remat_enabled = True
+        remat_tier0_bpu: int | None = None
         remat_tier1_bpu = 81920
         remat_tier2_bpu = 163840
         if hasattr(dynamic_remat_spec, "dynamic_axes") and hasattr(
@@ -938,6 +939,8 @@ def plan_cuda(
                 dynamic_remat_spec, "index_target_symbols", None
             )
             remat_prec = getattr(dynamic_remat_spec, "gemm_precision", "fp32")
+            raw_t0 = getattr(dynamic_remat_spec, "tier0_trigger_bpu", None)
+            remat_tier0_bpu = None if raw_t0 is None else int(raw_t0)
             remat_tier1_bpu = int(
                 getattr(dynamic_remat_spec, "tier1_trigger_bpu", 81920)
             )
@@ -962,16 +965,21 @@ def plan_cuda(
             remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
             remat_prec = "fp32"
         if remat_enabled:
+            remat_kwargs: dict[str, typing.Any] = {
+                "dynamic_axes": remat_dyn_axes,
+                "symbol_order": remat_sym_order,
+                "index_target_symbols": remat_idx_targets,
+                "tier1_trigger_bpu": int(remat_tier1_bpu),
+                "tier2_trigger_bpu": int(remat_tier2_bpu),
+                "gemm_precision": str(remat_prec),
+            }
+            if remat_tier0_bpu is not None:
+                remat_kwargs["tier0_trigger_bpu"] = int(remat_tier0_bpu)
             nodes, inputs, outputs = rematerialize_long_lived_dynamic_steps(
                 nodes,
                 inputs,
                 outputs,
-                dynamic_axes=remat_dyn_axes,
-                symbol_order=remat_sym_order,
-                index_target_symbols=remat_idx_targets,
-                tier1_trigger_bpu=int(remat_tier1_bpu),
-                tier2_trigger_bpu=int(remat_tier2_bpu),
-                gemm_precision=str(remat_prec),
+                **remat_kwargs,
             )
     mixed_accumulation_steps = frozenset[int]()
     if program.provenance.get("precision_execution") is not None:

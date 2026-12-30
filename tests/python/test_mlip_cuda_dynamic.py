@@ -632,8 +632,21 @@ def test_trace_edge_mlip_generic_non_csr_cuda_and_webgpu_facade() -> None:
             fd_grad[e_i, k] = (e_plus - e_minus) / (2.0 * eps)
     np.testing.assert_allclose(res["edge_grad"], fd_grad, rtol=3e-3, atol=2e-3)
 
-    # Lower through generic dynamic CUDA (csr_edge_fused=False!) and verify
-    # standalone runtime_indexed_scatter_add + generic bridge kernels are emitted.
+    # Verify default lowering automatically dematerializes the edge potential into
+    # zero-HBM CSR kernels, while enable_csr_edge_fusion=False preserves the
+    # standalone runtime_indexed_scatter_add + generic bridge fallback path.
+    cuda_fused_bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+    )
+    assert cuda_fused_bundle.manifest["csr_edge_fused"] is True
+    assert cuda_fused_bundle.manifest["edge_demat_fused"] is True
+
     cuda_bundle = compile_dynamic_program(
         traced.program,
         backend="cuda",
@@ -642,6 +655,7 @@ def test_trace_edge_mlip_generic_non_csr_cuda_and_webgpu_facade() -> None:
         weight_feeds=traced.weight_feeds,
         index_target_symbols=traced.index_target_symbols,
         target="sm_120",
+        enable_csr_edge_fusion=False,
     )
     assert cuda_bundle.manifest["csr_edge_fused"] is False
     assert "_rscatter" in cuda_bundle.cuda_source

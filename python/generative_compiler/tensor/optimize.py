@@ -249,15 +249,81 @@ def _fraction_pair(value: Fraction) -> tuple[int, int]:
     return (value.numerator, value.denominator)
 
 
+def _uniform_bool_constant(node: Node) -> bool | None:
+    """Return the uniform boolean value of a bool constant/broadcast/reshape chain."""
+    cur = node
+    for _ in range(8):
+        if cur.spec.dtype != "bool":
+            return None
+        if cur.op == "constant":
+            if cur.attrs.get("structure") is not None:
+                return None
+            values = cur.attrs.get("values")
+            if not values:
+                return None
+            first = bool(values[0])
+            if all(bool(v) == first for v in values):
+                return first
+            return None
+        if cur.op in ("broadcast", "reshape") and len(cur.inputs) == 1:
+            cur = cur.inputs[0]
+            continue
+        return None
+    return None
+
+
 def _canonicalize_algebra(node: Node) -> Node:
     """Apply IEEE-safe algebraic identities without reassociation."""
-    if node.op == "multiply":
+    if node.op == "logical_and" and len(node.inputs) == 2:
+        left, right = node.inputs
+        lv = _uniform_bool_constant(left)
+        rv = _uniform_bool_constant(right)
+        if lv is True and _same_value_type(node, right):
+            return right
+        if rv is True and _same_value_type(node, left):
+            return left
+        if lv is False and _same_value_type(node, left):
+            return left
+        if rv is False and _same_value_type(node, right):
+            return right
+    if node.op == "logical_or" and len(node.inputs) == 2:
+        left, right = node.inputs
+        lv = _uniform_bool_constant(left)
+        rv = _uniform_bool_constant(right)
+        if lv is False and _same_value_type(node, right):
+            return right
+        if rv is False and _same_value_type(node, left):
+            return left
+        if lv is True and _same_value_type(node, left):
+            return left
+        if rv is True and _same_value_type(node, right):
+            return right
+    if node.op == "logical_not" and len(node.inputs) == 1:
+        iv = _uniform_bool_constant(node.inputs[0])
+        if iv is not None:
+            return constant(
+                (not iv,) * node.spec.size,
+                replace(
+                    node.spec,
+                    role="constant",
+                    differentiable=False,
+                    symmetries=(),
+                ),
+            )
+    if node.op == "where" and len(node.inputs) == 3:
+        cond, when_true, when_false = node.inputs
+        cv = _uniform_bool_constant(cond)
+        if cv is True and _same_value_type(node, when_true):
+            return when_true
+        if cv is False and _same_value_type(node, when_false):
+            return when_false
+    if node.op == "multiply" and len(node.inputs) == 2:
         left, right = node.inputs
         if _is_literal_one(left) and _same_value_type(node, right):
             return right
         if _is_literal_one(right) and _same_value_type(node, left):
             return left
-    if node.op == "divide":
+    if node.op == "divide" and len(node.inputs) == 2:
         numerator, denominator = node.inputs
         if _is_literal_one(denominator) and _same_value_type(node, numerator):
             return numerator
