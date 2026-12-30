@@ -179,9 +179,7 @@ def _cpu_codegen_policy(program: Program) -> str:
         "schema": "generativeqc.tensor.cpu-codegen-policy.v1",
         "disabled_passes": diagnostics.get("disabled_passes", []),
         "stopped_after": diagnostics.get("stopped_after"),
-        "preserve_reduction_order": preparation.get(
-            "preserve_reduction_order", False
-        ),
+        "preserve_reduction_order": preparation.get("preserve_reduction_order", False),
         "precision": {
             key: value
             for key, value in sorted(provenance.items())

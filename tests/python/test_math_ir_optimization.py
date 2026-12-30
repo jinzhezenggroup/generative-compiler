@@ -113,11 +113,15 @@ def test_math_ir_direct_construction_roundtrip_and_no_sympy() -> None:
     g = math_exp(1 - (a - b) / (a + b))
     mp = MathProgram({"f": f, "g": g}, domain=MathDomain.positive("a", "b"))
 
-    opt_mp, report = optimize_math_program(mp, policy=MathOptimizationPolicy.pre_ad_only())
+    opt_mp, report = optimize_math_program(
+        mp, policy=MathOptimizationPolicy.pre_ad_only()
+    )
     assert report.changed is True
     assert report.fallback_reason is None
     assert report.cost_after.cancellation_risk < report.cost_before.cancellation_risk
-    assert any(r.rule == "rational_cancellation_elimination" for r in report.applied_rules)
+    assert any(
+        r.rule == "rational_cancellation_elimination" for r in report.applied_rules
+    )
 
     # Lower to TensorIR, evaluate at (1.0, 1e-16), and round-trip back to MathProgram.
     prog = opt_mp.to_tensor_program()
@@ -171,11 +175,12 @@ def test_scan_spin_fraction_257_point_cpu_regression_four_configs(
         for (a_v, b_v), ref in zip(grid, refs, strict=True):
             out = execute(
                 joint_prog,
-                {"a": np.array(a_v, dtype=np.float64), "b": np.array(b_v, dtype=np.float64)},
+                {
+                    "a": np.array(a_v, dtype=np.float64),
+                    "b": np.array(b_v, dtype=np.float64),
+                },
             ).outputs
-            point_err = max(
-                _relative_or_abs_error(float(out[k]), ref[k]) for k in ref
-            )
+            point_err = max(_relative_or_abs_error(float(out[k]), ref[k]) for k in ref)
             if point_err > max_err:
                 max_err = point_err
             if point_err > 1e-12:
@@ -229,7 +234,10 @@ def test_scan_spin_fraction_257_point_cpu_regression_four_configs(
         )
         for (a_v, b_v), ref in zip(grid, refs, strict=True):
             native_out = native.execute(
-                {"a": np.array(a_v, dtype=np.float64), "b": np.array(b_v, dtype=np.float64)}
+                {
+                    "a": np.array(a_v, dtype=np.float64),
+                    "b": np.array(b_v, dtype=np.float64),
+                }
             )
             for k, exact_val in ref.items():
                 assert _relative_or_abs_error(float(native_out[k]), exact_val) < 1e-14
@@ -440,9 +448,10 @@ def test_unproven_domain_assumptions_and_zero_denominators() -> None:
         cancel_s_prog, domain=bounded_dom, policy=policy
     )
     assert rep_bnd.changed is True
-    assert float(
-        execute(opt_bnd, {"a": np.array(0.5), "b": np.array(-0.25)}).outputs["q"]
-    ) == 1.0
+    assert (
+        float(execute(opt_bnd, {"a": np.array(0.5), "b": np.array(-0.25)}).outputs["q"])
+        == 1.0
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -467,9 +476,7 @@ def test_extreme_scales_underflow_and_overflow_guards() -> None:
         policy=MathOptimizationPolicy.pre_and_post_ad(),
     )
     for scale in (1e120, 1e-120):
-        out = execute(
-            joint_opt, {"a": np.array(scale), "b": np.array(scale)}
-        ).outputs
+        out = execute(joint_opt, {"a": np.array(scale), "b": np.array(scale)}).outputs
         ref = _scan_exact_reference(scale, scale)
         for k, exact_val in ref.items():
             assert _relative_or_abs_error(float(out[k]), exact_val) < 1e-14
@@ -522,12 +529,25 @@ def test_stop_gradient_where_power_and_hybrid_boundaries() -> None:
     assert rep_sg.changed is False
     assert any(n.op == "stop_gradient" for n in opt_sg.live_nodes)
     jvp_sg = linearize(opt_sg, ("a",), outputs=("y",)).program
-    assert float(
-        execute(jvp_sg, {"a": np.array(2.0), "d_a": np.array(1.0)}).outputs["d_y"]
-    ) == 1.0
+    assert (
+        float(
+            execute(jvp_sg, {"a": np.array(2.0), "d_a": np.array(1.0)}).outputs["d_y"]
+        )
+        == 1.0
+    )
 
     # 2. stop_gradient wrapping an entire expression is never dropped.
-    sg_wrap = Program({"y": stop_gradient(add(constant(1), divide(add(a, b, coefficients=(1, -1)), s), coefficients=(1, -1)))})
+    sg_wrap = Program(
+        {
+            "y": stop_gradient(
+                add(
+                    constant(1),
+                    divide(add(a, b, coefficients=(1, -1)), s),
+                    coefficients=(1, -1),
+                )
+            )
+        }
+    )
     opt_sgw, rep_sgw = optimize_tensor_math(sg_wrap, domain=domain, policy=policy)
     assert rep_sgw.changed is False
     assert any(n.op == "stop_gradient" for n in opt_sgw.live_nodes)
@@ -536,7 +556,9 @@ def test_stop_gradient_where_power_and_hybrid_boundaries() -> None:
     cond = compare("greater", a, b)
     w = where(cond, a, b)
     where_no_cross = Program({"y": add(w, a, coefficients=(1, -1))})
-    opt_wnc, rep_wnc = optimize_tensor_math(where_no_cross, domain=domain, policy=policy)
+    opt_wnc, rep_wnc = optimize_tensor_math(
+        where_no_cross, domain=domain, policy=policy
+    )
     assert rep_wnc.changed is False
     assert any(n.op == "where" for n in opt_wnc.live_nodes)
 
@@ -614,7 +636,10 @@ def test_compile_work_budgets_fallback_and_no_harmful_expansion() -> None:
     )
     assert rep_adv.changed is False
     assert rep_adv.fallback_reason is not None
-    assert "max_poly_degree" in rep_adv.fallback_reason or "max_poly_terms" in rep_adv.fallback_reason
+    assert (
+        "max_poly_degree" in rep_adv.fallback_reason
+        or "max_poly_terms" in rep_adv.fallback_reason
+    )
     assert opt_adv.logical_hash == adv_prog.logical_hash
 
     # 2. Region node budget triggers immediate fallback without doing polynomial work.
@@ -636,7 +661,9 @@ def test_compile_work_budgets_fallback_and_no_harmful_expansion() -> None:
     )
     assert rep_fac.changed is False
     assert opt_fac.logical_hash == factored_prog.logical_hash
-    assert any("no_cost_or_stability_improvement" in r for r in rep_fac.rejected_reasons)
+    assert any(
+        "no_cost_or_stability_improvement" in r for r in rep_fac.rejected_reasons
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -686,9 +713,7 @@ def test_provenance_and_cache_identity_distinction() -> None:
     }
     assert len(cpu_policies) == 4
 
-    cpu_comp_ids = {
-        describe_cpu_compilation(p)[3] for p in (p1, p2, p3, p4)
-    }
+    cpu_comp_ids = {describe_cpu_compilation(p)[3] for p in (p1, p2, p3, p4)}
     assert len(cpu_comp_ids) == 4
 
     # ScheduleCacheKey must distinguish math_policy_identity while staying
@@ -733,10 +758,15 @@ def test_provenance_and_cache_identity_distinction() -> None:
     _, rep = optimize_tensor_math(scan, domain=dom_ab, policy=pol_pre)
     payload = rep.to_payload()
     assert payload["changed"] is True
-    assert payload["cache_identity"] == math_optimization_cache_identity(pol_pre, dom_ab)
+    assert payload["cache_identity"] == math_optimization_cache_identity(
+        pol_pre, dom_ab
+    )
     assert len(payload["verified_assumptions"]) >= 1
     assert len(payload["applied_rules"]) >= 1
-    assert payload["cost_after"]["cancellation_risk"] < payload["cost_before"]["cancellation_risk"]
+    assert (
+        payload["cost_after"]["cancellation_risk"]
+        < payload["cost_before"]["cancellation_risk"]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -772,7 +802,10 @@ def test_adversarial_positive_sums_unequal_coefficients_soundness() -> None:
         prog_equal, domain=dom_pos_sum_only, policy=policy
     )
     assert rep_e.changed is True
-    assert float(execute(opt_e, {"a": np.array(-1.0), "b": np.array(2.0)}).outputs["q"]) == 1.0
+    assert (
+        float(execute(opt_e, {"a": np.array(-1.0), "b": np.array(2.0)}).outputs["q"])
+        == 1.0
+    )
 
     # With a >= 0, b >= 0 AND a + b > 0, 2*a + b = (a + b) + a > 0 IS sound!
     dom_nonneg_pos_sum = MathDomain.nonnegative("a", "b", positive_sums=(("a", "b"),))
@@ -835,9 +868,7 @@ def test_adversarial_interval_mul_zero_endpoint_strictness() -> None:
             ),
         )
     )
-    opt_open, rep_open = optimize_tensor_math(
-        prog, domain=dom_open_zero, policy=policy
-    )
+    opt_open, rep_open = optimize_tensor_math(prog, domain=dom_open_zero, policy=policy)
     assert rep_open.changed is True
 
 
@@ -854,7 +885,9 @@ def test_adversarial_finiteness_and_boundary_cancellation_guards() -> None:
     # 1. stop_gradient(a) - stop_gradient(a) must NOT cancel or drop stop_gradient.
     sg = stop_gradient(a)
     prog_sg_sub = Program({"y": add(sg, sg, coefficients=(1, -1))})
-    opt_sg_sub, rep_sg_sub = optimize_tensor_math(prog_sg_sub, domain=pos_ab, policy=policy)
+    opt_sg_sub, rep_sg_sub = optimize_tensor_math(
+        prog_sg_sub, domain=pos_ab, policy=policy
+    )
     assert rep_sg_sub.changed is False
     assert any(n.op == "stop_gradient" for n in opt_sg_sub.live_nodes)
 
@@ -935,7 +968,9 @@ def test_adversarial_exponential_dag_and_budget_enforcement() -> None:
     # 1. Disabled policy on a 24-step addition chain completes in milliseconds.
     t0 = time.perf_counter()
     opt_off, rep_off = optimize_tensor_math(
-        chain_prog, domain=MathDomain.positive("a"), policy=MathOptimizationPolicy.disabled()
+        chain_prog,
+        domain=MathDomain.positive("a"),
+        policy=MathOptimizationPolicy.disabled(),
     )
     elapsed_off = time.perf_counter() - t0
     assert rep_off.changed is False
@@ -988,7 +1023,10 @@ def test_adversarial_subnormal_shared_reciprocal_scale_safety() -> None:
         np_dt = np.float64 if dtype == "float64" else np.float32
         out = execute(
             opt_prog,
-            {"a": np.array(subnormal_val, dtype=np_dt), "b": np.array(subnormal_val, dtype=np_dt)},
+            {
+                "a": np.array(subnormal_val, dtype=np_dt),
+                "b": np.array(subnormal_val, dtype=np_dt),
+            },
         ).outputs
         assert float(out["f1"]) == pytest.approx(1.0, rel=1e-5)
         assert float(out["f2"]) == pytest.approx(1.0, rel=1e-5)
@@ -1009,7 +1047,13 @@ def test_adversarial_subnormal_shared_reciprocal_scale_safety() -> None:
     s64 = add(a64, b64)
     s64_2 = multiply(s64, s64)
     ab_s2 = Program(
-        {"y": add(divide(a64, s64), divide(multiply(a64, a64), s64_2), coefficients=(1, -1))}
+        {
+            "y": add(
+                divide(a64, s64),
+                divide(multiply(a64, a64), s64_2),
+                coefficients=(1, -1),
+            )
+        }
     )
     opt_ab, _ = optimize_tensor_math(
         ab_s2,
@@ -1069,7 +1113,12 @@ def test_pre_ad_input_elimination_and_definitions_preservation() -> None:
     ).program
     out_jvp_ab = execute(
         jvp_ab,
-        {"a": np.array(3.0), "b": np.array(5.0), "d_a": np.array(2.0), "d_b": np.array(7.0)},
+        {
+            "a": np.array(3.0),
+            "b": np.array(5.0),
+            "d_a": np.array(2.0),
+            "d_b": np.array(7.0),
+        },
     ).outputs["d_f"]
     assert float(out_jvp_ab) == 2.0
 
@@ -1122,8 +1171,12 @@ def test_math_program_roundtrip_multi_shape_and_multi_dtype() -> None:
     ym = input_tensor("ym", TensorSpec(idx_m, dtype="float64", role="input"))
     sc = _scalar_input("sc")
 
-    one_v = broadcast(constant(1, TensorSpec(dtype="float32", role="constant")), idx_v, ())
-    one_m = broadcast(constant(1, TensorSpec(dtype="float64", role="constant")), idx_m, ())
+    one_v = broadcast(
+        constant(1, TensorSpec(dtype="float32", role="constant")), idx_v, ()
+    )
+    one_m = broadcast(
+        constant(1, TensorSpec(dtype="float64", role="constant")), idx_m, ()
+    )
     three_s = constant(3, TensorSpec(dtype="float64", role="constant"))
 
     orig = Program(
@@ -1201,16 +1254,30 @@ def test_complex_ad_provenance_lowering_selection_and_elem_report(
     id_both = math_optimization_cache_identity(pol, dom)
 
     b1 = select_lowering_binding(
-        req, TARGET, COMPILATION, (cand,), schedule_cache=cache, math_policy_identity=id_off
+        req,
+        TARGET,
+        COMPILATION,
+        (cand,),
+        schedule_cache=cache,
+        math_policy_identity=id_off,
     )
     assert b1.cache_hit is False
     b2 = select_lowering_binding(
-        req, TARGET, COMPILATION, (cand,), schedule_cache=cache, math_policy_identity=id_off
+        req,
+        TARGET,
+        COMPILATION,
+        (cand,),
+        schedule_cache=cache,
+        math_policy_identity=id_off,
     )
     assert b2.cache_hit is True
     # Different math_policy_identity MUST be a cache miss (no aliasing)!
     b3 = select_lowering_binding(
-        req, TARGET, COMPILATION, (cand,), schedule_cache=cache, math_policy_identity=id_both
+        req,
+        TARGET,
+        COMPILATION,
+        (cand,),
+        schedule_cache=cache,
+        math_policy_identity=id_both,
     )
     assert b3.cache_hit is False
-

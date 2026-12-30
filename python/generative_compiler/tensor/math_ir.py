@@ -872,7 +872,9 @@ def math_pow(
         if exp_int == 1:
             return b
         return MathMul(Fraction(1), ((b, exp_int),))
-    return MathElem("power", (b,), (("exponent", (exp_frac.numerator, exp_frac.denominator)),))
+    return MathElem(
+        "power", (b,), (("exponent", (exp_frac.numerator, exp_frac.denominator)),)
+    )
 
 
 def math_exp(x: MathExpr | int | Fraction | str) -> MathElem:
@@ -968,7 +970,9 @@ class MathProgram:
                 if not isinstance(sp, TensorSpec):
                     raise TypeError("output_specs values must be TensorSpec")
                 out_specs[k] = sp
-        object.__setattr__(self, "outputs", MappingProxyType(dict(sorted(outputs.items()))))
+        object.__setattr__(
+            self, "outputs", MappingProxyType(dict(sorted(outputs.items())))
+        )
         object.__setattr__(self, "domain", dom)
         object.__setattr__(
             self, "output_specs", MappingProxyType(dict(sorted(out_specs.items())))
@@ -1005,7 +1009,9 @@ class MathProgram:
         untyped direct-constructed scalar/elementwise expressions.
         """
         if dtype not in REAL_FLOAT_DTYPES:
-            raise ValueError(f"MathProgram lowering requires float32/float64, got {dtype!r}")
+            raise ValueError(
+                f"MathProgram lowering requires float32/float64, got {dtype!r}"
+            )
         spec_map = dict(specs) if specs is not None else {}
         input_nodes: dict[str, Node] = {}
         memo: dict[tuple[int, tuple[Index, ...], str], Node] = {}
@@ -1543,18 +1549,14 @@ def _poly_div_monomial(p: IntPoly, mono: Monomial) -> IntPoly:
     return IntPoly(tuple(out))
 
 
-def _poly_mul_monomial(
-    p: IntPoly, mono: Monomial, tracker: _BudgetTracker
-) -> IntPoly:
+def _poly_mul_monomial(p: IntPoly, mono: Monomial, tracker: _BudgetTracker) -> IntPoly:
     if not mono or p.is_zero:
         return p
     tracker.check_degree(p.total_degree + _monomial_degree(mono))
     return IntPoly(tuple((_monomial_mul(m, mono), c) for m, c in p.terms))
 
 
-def _poly_exact_div(
-    p: IntPoly, q: IntPoly, tracker: _BudgetTracker
-) -> IntPoly | None:
+def _poly_exact_div(p: IntPoly, q: IntPoly, tracker: _BudgetTracker) -> IntPoly | None:
     """Exact multivariate division over ``Z``; returns ``None`` if ``q`` does not divide ``p``."""
     if q.is_zero:
         raise ZeroDivisionError("polynomial division by zero")
@@ -1627,9 +1629,7 @@ def _poly_from_var_coeffs(
     return _poly_from_dict(acc, tracker)
 
 
-def _poly_content_in_var(
-    p: IntPoly, var: int, tracker: _BudgetTracker
-) -> IntPoly:
+def _poly_content_in_var(p: IntPoly, var: int, tracker: _BudgetTracker) -> IntPoly:
     """Compute polynomial content of ``p`` with respect to variable ``var``."""
     coeffs = _poly_split_var(p, var)
     items = [c for c in coeffs.values() if not c.is_zero]
@@ -1710,9 +1710,15 @@ def _poly_gcd(p: IntPoly, q: IntPoly, tracker: _BudgetTracker) -> IntPoly:
         return _finish(POLY_ONE)
 
     # Fast exact-divisibility short-circuits.
-    if pp.total_degree >= qq.total_degree and _poly_exact_div(pp, qq, tracker) is not None:
+    if (
+        pp.total_degree >= qq.total_degree
+        and _poly_exact_div(pp, qq, tracker) is not None
+    ):
         return _finish(qq)
-    if qq.total_degree >= pp.total_degree and _poly_exact_div(qq, pp, tracker) is not None:
+    if (
+        qq.total_degree >= pp.total_degree
+        and _poly_exact_div(qq, pp, tracker) is not None
+    ):
         return _finish(pp)
 
     # Pick shared variable minimizing maximum degree to keep PRS shallow.
@@ -1793,7 +1799,9 @@ def _poly_squarefree_factors(
         _record(_poly_var(v), e)
     p = _poly_div_monomial(p, mono)
     if p.is_const:
-        return sorted(factors.items(), key=lambda item: (item[0].total_degree, item[0].terms))
+        return sorted(
+            factors.items(), key=lambda item: (item[0].total_degree, item[0].terms)
+        )
 
     def _decompose(poly: IntPoly, outer_mult: int) -> None:
         _, poly = _poly_primitive(poly)
@@ -2270,20 +2278,14 @@ def _poly_sign(
         cur = _add_sign(cur, s)
     if cur in ("pos", "neg", "nonzero"):
         used_names = sorted(
-            {
-                name
-                for v in poly.variables()
-                if (name := atoms[v].name) is not None
-            }
+            {name for v in poly.variables() if (name := atoms[v].name) is not None}
         )
         notes.append(f"sign({cur}) deduced from domain on {used_names}")
         return cur, notes
 
     # 2. Check explicit positive_sums / nonzero_sums declared by caller
     #    (e.g., a >= 0, b >= 0 with positive_sums=(("a", "b"),)).
-    name_to_var = {
-        a.name: a.var_id for a in atoms if a.name is not None
-    }
+    name_to_var = {a.name: a.var_id for a in atoms if a.name is not None}
     if len(poly.terms) >= 2 and poly.total_degree == 1:
         linear_coeffs: dict[int, int] = {}
         const_c = 0
@@ -2294,7 +2296,9 @@ def _poly_sign(
                 linear_coeffs[m[0][0]] = c
         if const_c >= 0 and all(c > 0 for c in linear_coeffs.values()):
             for group in domain.positive_sums:
-                if all(n in name_to_var and name_to_var[n] in linear_coeffs for n in group):
+                if all(
+                    n in name_to_var and name_to_var[n] in linear_coeffs for n in group
+                ):
                     # Peel off c_min * sum(group) > 0; EVERY remaining residual
                     # term (c_i - c_min) * x_i (inside group) and c_j * x_j
                     # (outside group) must be provably nonnegative (>= 0).
@@ -2303,7 +2307,10 @@ def _poly_sign(
                     residual_ok = True
                     for vid, coeff_v in linear_coeffs.items():
                         rem_v = coeff_v - c_min if vid in group_ids else coeff_v
-                        if rem_v > 0 and _atom_sign(atoms[vid]) not in ("pos", "nonneg"):
+                        if rem_v > 0 and _atom_sign(atoms[vid]) not in (
+                            "pos",
+                            "nonneg",
+                        ):
                             residual_ok = False
                             break
                     if residual_ok:
@@ -2312,9 +2319,8 @@ def _poly_sign(
         if const_c == 0:
             # Check exact match with a nonzero_sum (up to common scalar factor).
             for group in domain.nonzero_sums:
-                if (
-                    len(group) == len(linear_coeffs)
-                    and all(n in name_to_var and name_to_var[n] in linear_coeffs for n in group)
+                if len(group) == len(linear_coeffs) and all(
+                    n in name_to_var and name_to_var[n] in linear_coeffs for n in group
                 ):
                     vals = set(linear_coeffs.values())
                     if len(vals) == 1:
@@ -2407,7 +2413,13 @@ def _poly_interval(
     ) -> tuple[Fraction | None, bool, Fraction | None, bool]:
         # Handle multiplicative identity / exact scalar intervals first so
         # degree-1 terms with negative lower bounds retain their exact bounds.
-        if a[0] is not None and a[2] is not None and a[0] == a[2] and not a[1] and not a[3]:
+        if (
+            a[0] is not None
+            and a[2] is not None
+            and a[0] == a[2]
+            and not a[1]
+            and not a[3]
+        ):
             c = a[0]
             if c == 1:
                 return b
@@ -2898,9 +2910,7 @@ def _verify_rational_soundness(
     for vid in sorted(evidence.finite_var_ids):
         info = atom_table.atoms[vid]
         if not _atom_is_finite(info, domain):
-            rejected.append(
-                f"unproven_finite_operand:{info.name or f'atom_{vid}'}"
-            )
+            rejected.append(f"unproven_finite_operand:{info.name or f'atom_{vid}'}")
             return False, verified, rejected
         verified.append(f"finite({info.name or f'atom_{vid}'})")
 
@@ -3073,8 +3083,7 @@ def _optimize_elementary_subexprs(
         res = (
             expr
             if all(
-                nf[0] is of[0]
-                for nf, of in zip(new_factors, expr.factors, strict=True)
+                nf[0] is of[0] for nf, of in zip(new_factors, expr.factors, strict=True)
             )
             else MathMul(expr.coeff, new_factors)
         )
@@ -3160,7 +3169,9 @@ def _simplify_math_expr_group(
         known_den_basis.extend(ev.original_denominators)
 
     # Step 2: Soundness-verify every output and compute refined denominator factors.
-    verified_candidates: dict[str, tuple[RatFunc, list[tuple[IntPoly, int]], MathExpr]] = {}
+    verified_candidates: dict[
+        str, tuple[RatFunc, list[tuple[IntPoly, int]], MathExpr]
+    ] = {}
     all_den_factors: list[IntPoly] = list(known_den_basis)
 
     raw_sqf: dict[str, list[tuple[IntPoly, int]]] = {}
@@ -3229,16 +3240,20 @@ def _simplify_math_expr_group(
         improves_stability = cand_cost.cancellation_risk < orig_cost.cancellation_risk
         improves_divs = cand_cost.divisions < orig_cost.divisions
         improves_ops = cand_cost.ops < orig_cost.ops
-        shares_common_den = (
-            policy.share_reciprocals
-            and any(den_use_counts[f] >= 2 for f, _ in den_facs)
+        shares_common_den = policy.share_reciprocals and any(
+            den_use_counts[f] >= 2 for f, _ in den_facs
         )
         # Accept when cancellation risk improves, cost strictly improves, or
         # shared reciprocal factoring applies without worsening risk/ops.
-        if improves_stability or improves_divs or improves_ops or (
-            shares_common_den
-            and cand_cost.cancellation_risk <= orig_cost.cancellation_risk
-            and cand_cost.ops <= orig_cost.ops + 2
+        if (
+            improves_stability
+            or improves_divs
+            or improves_ops
+            or (
+                shares_common_den
+                and cand_cost.cancellation_risk <= orig_cost.cancellation_risk
+                and cand_cost.ops <= orig_cost.ops + 2
+            )
         ):
             final_exprs[name] = cand_expr
             accepted_rats[name] = (rat, den_facs)
@@ -3378,7 +3393,9 @@ def optimize_math_program(
             compile_time_seconds=time.perf_counter() - started,
         )
 
-    changed = any(new_outputs[k] != math_program.outputs[k] for k in math_program.outputs)
+    changed = any(
+        new_outputs[k] != math_program.outputs[k] for k in math_program.outputs
+    )
     result_prog = (
         MathProgram(
             new_outputs,
@@ -3673,7 +3690,11 @@ class _RationalRegionEmitter:
             n_len = len(num_factor_nodes)
             d_len = len(den_flat)
             while n_idx < n_len or d_idx < d_len:
-                if n_idx < n_len and d_idx < d_len and den_flat[d_idx] not in self.hoistable_reciprocals:
+                if (
+                    n_idx < n_len
+                    and d_idx < d_len
+                    and den_flat[d_idx] not in self.hoistable_reciprocals
+                ):
                     # Pair fn / dn directly (e.g. (a / s) * (b / s)) so scale
                     # cancels without forming 1/s or overflowing a*b / s^2.
                     fn = num_factor_nodes[n_idx]
@@ -3717,12 +3738,18 @@ class _RationalRegionEmitter:
                 den_prod = dn if den_prod is None else self._mul(den_prod, dn)
         assert den_prod is not None
         if not num_factor_nodes:
-            res = den_prod if all_hoist else self._div(self._const(Fraction(1)), den_prod)
+            res = (
+                den_prod if all_hoist else self._div(self._const(Fraction(1)), den_prod)
+            )
             return self._scale(res, scale)
         num_prod = num_factor_nodes[0]
         for fn in num_factor_nodes[1:]:
             num_prod = self._mul(num_prod, fn)
-        res = self._mul(num_prod, den_prod) if all_hoist else self._div(num_prod, den_prod)
+        res = (
+            self._mul(num_prod, den_prod)
+            if all_hoist
+            else self._div(num_prod, den_prod)
+        )
         return self._scale(res, scale)
 
 
@@ -3769,7 +3796,10 @@ def optimize_tensor_math(
             if node.op == "divide":
                 divisions += 1
         return MathCostEstimate(
-            nodes=len(live_nodes), ops=live_ops, divisions=divisions, cancellation_risk=0
+            nodes=len(live_nodes),
+            ops=live_ops,
+            divisions=divisions,
+            cancellation_risk=0,
         )
 
     def _finish_unchanged(
@@ -4008,7 +4038,10 @@ def _substitute_inputs_with_constants(
     preserved_defs = tuple(
         dict.fromkeys(
             replacements[n]
-            for n in (*program.definitions, *(nd for nd in program.nodes if nd.op == "input"))
+            for n in (
+                *program.definitions,
+                *(nd for nd in program.nodes if nd.op == "input"),
+            )
             if not (n.op == "input" and n.attrs["name"] in substitutions)
         )
     )
