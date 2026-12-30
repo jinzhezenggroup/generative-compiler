@@ -216,7 +216,8 @@ def _build_mlip_cpu_bridge(
     type_list_c = ", ".join(f'"{_escape_c_str(sym)}"' for sym in species)
     weights_bytes = int(core_manifest["weights_bin"]["nbytes"])
     caps = (
-        "(GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_VIRIAL | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL"
+        "(GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_VIRIAL"
+        + (" | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" if not is_dense_nlist else "")
         + (" | GQC_MLIP_CUDA_CAP_ATOM_ENERGY" if atom_energy_slot >= 0 else "")
         + ")"
     )
@@ -470,6 +471,10 @@ int32_t gqc_mlip_cuda_eval_host_ex(
 
   if constexpr (kIsDenseNlist != 0) {{
     // Dense neighbor-list MLIP path (e.g. se_e2_a, se_e2_r, se_e3, hybrid, etc.)
+    if (h_atom_virial6 != nullptr) {{
+      h->last_error = "per-atom virial requires relative edge displacements and is unsupported on dense-nlist models";
+      return -9;
+    }}
     std::int32_t sym_extents[{max(1, n_syms)}] = {{0}};
     if constexpr (kNSymId >= 0) sym_extents[kNSymId] = nlocal;
     if constexpr (kMSymId >= 0) sym_extents[kMSymId] = nall;
@@ -606,27 +611,16 @@ int32_t gqc_mlip_cuda_eval_host_ex(
           h_f[static_cast<std::size_t>(dst_k) * 3u + 1u] += fy * force_scale;
           h_f[static_cast<std::size_t>(dst_k) * 3u + 2u] += fz * force_scale;
         }}
-        if ((view->compute_virial && h_virial6) || h_atom_virial6) {{
+        if (view->compute_virial && h_virial6) {{
           const double xk = view->x[static_cast<std::size_t>(k) * 3u + 0u] * coord_scale;
           const double yk = view->x[static_cast<std::size_t>(k) * 3u + 1u] * coord_scale;
           const double zk = view->x[static_cast<std::size_t>(k) * 3u + 2u] * coord_scale;
-          const double w0 = xk * fx;
-          const double w1 = yk * fy;
-          const double w2 = zk * fz;
-          const double w3 = 0.5 * (xk * fy + yk * fx);
-          const double w4 = 0.5 * (xk * fz + zk * fx);
-          const double w5 = 0.5 * (yk * fz + zk * fy);
-          v6[0] += w0; v6[1] += w1; v6[2] += w2; v6[3] += w3; v6[4] += w4; v6[5] += w5;
-          if (h_atom_virial6) {{
-            const int32_t dst_k = fold_target(k);
-            const std::size_t ab = static_cast<std::size_t>(dst_k) * 6u;
-            h_atom_virial6[ab + 0u] += w0 * virial_scale;
-            h_atom_virial6[ab + 1u] += w1 * virial_scale;
-            h_atom_virial6[ab + 2u] += w2 * virial_scale;
-            h_atom_virial6[ab + 3u] += w3 * virial_scale;
-            h_atom_virial6[ab + 4u] += w4 * virial_scale;
-            h_atom_virial6[ab + 5u] += w5 * virial_scale;
-          }}
+          v6[0] += xk * fx;
+          v6[1] += yk * fy;
+          v6[2] += zk * fz;
+          v6[3] += 0.5 * (xk * fy + yk * fx);
+          v6[4] += 0.5 * (xk * fz + zk * fx);
+          v6[5] += 0.5 * (yk * fz + zk * fy);
         }}
       }}
     }}
