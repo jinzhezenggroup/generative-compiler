@@ -134,15 +134,16 @@ def prepare_coalesce_targets(
     """Compute per-op coalescing symbols and kinds from structured scratch metadata.
 
     A scratch consumer participates in its chunk symbol cluster iff its
-    effective scratch producer belongs to the same chunk symbol; otherwise it
-    stays grouped outside the target symbol cluster alongside its producer.
+    effective scratch producer is a valid earlier op that itself remained
+    eligible for that same chunk symbol (transitively demoting downstream
+    consumers whose upstream producer chain was demoted).
     """
     coal_syms: list[str | None] = []
     coal_kinds: list[str] = []
     for idx, (op, cs, ck) in enumerate(zip(ops, op_syms, op_kinds, strict=True)):
         if op.reads_scratch:
             prod = effective_scratch_producer(ops, idx)
-            if prod is None or op_syms[prod] != cs:
+            if prod is None or prod < 0 or prod >= idx or coal_syms[prod] != cs:
                 coal_syms.append(None)
                 coal_kinds.append("none")
                 continue

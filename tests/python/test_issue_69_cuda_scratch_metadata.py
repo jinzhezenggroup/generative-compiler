@@ -19,6 +19,7 @@ Verifies that:
 
 from __future__ import annotations
 
+import os
 import shutil
 import typing
 
@@ -59,28 +60,34 @@ def _sp(name: str, size: int) -> IndexSpace:
 def _build_chunked_scratch_chain_program() -> tuple[
     Program, dict[str, dict[int, str]], tuple[str, ...], dict[str, str]
 ]:
-    """Build a dynamic E-axis program exercising FP16/BF16 scratch reuse and L2 chunking."""
+    """Build a dynamic E-axis program exercising FP16/BF16 scratch reuse, non-identity coalescing, and L2 chunking."""
     tr = ArrayApiTracer()
     x = tr.register_input("x", (19, 64), dtype="float32")
     w1 = tr.register_input("w1", (64, 64), dtype="float32")
     w2 = tr.register_input("w2", (64, 64), dtype="float32")
     w3 = tr.register_input("w3", (64, 64), dtype="float32")
     dst_idx = tr.register_input("dst_idx", (19,), dtype="int64")
+    # Independent static/node-axis inputs interleaved in the middle of the E-axis chain
+    # so symbolic coalescing performs a genuine non-identity reorder permutation.
+    n_feat = tr.register_input("n_feat", (7, 32), dtype="float32")
+    w_n = tr.register_input("w_n", (32, 32), dtype="float32")
 
     # NodeLocal tanh -> GEMM (fused fp16_scratch producer -> consumer)
     # plus consecutive GEMM reuse of the same activation h1_act!
     h0 = tr.tanh(x * 0.5 + 0.1)
     h1 = h0 @ w1
     h1_act = tr.tanh(h1 * 0.75 - 0.05)
+    # Interleaved unrelated N-axis op between E-axis steps (returned so it stays live).
+    n_mid = tr.tanh(n_feat @ w_n + 0.25)
     h2a = h1_act @ w2
     h2b = h1_act @ w3
     h3 = tr.tanh(h2a + h2b)
     out_n = tr.scatter_add(tr.zeros((7, 64), dtype="float32"), dst_idx, h3, axis=0)
     dw = tr.matmul(tr.matrix_transpose(h1_act), h3)
-    prog = Program({"out_n": out_n.node, "dw": dw.node})
+    prog = Program({"out_n": out_n.node, "dw": dw.node, "n_mid": n_mid.node})
     return (
         prog,
-        {"x": {0: "E"}, "dst_idx": {0: "E"}},
+        {"x": {0: "E"}, "dst_idx": {0: "E"}, "n_feat": {0: "N"}},
         ("N", "E"),
         {"dst_idx": "N"},
     )
@@ -294,14 +301,25 @@ def test_end_to_end_prefix_renames_preserve_fp16_and_bf16_scheduling(
     gemm_precision: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End-to-end compilation with adversarial prefixes ('fp16_out_', 'bss_', 'cusolver_') keeps identical scheduling."""
+    """End-to-end compilation with adversarial prefixes ('fp16_out_', 'bss_', 'cusolver_') keeps identical non-identity coalescing & chunking."""
     prog, dyn_axes, sym_order, idx_targets = _build_chunked_scratch_chain_program()
-    captured: dict[str, list[DagOp]] = {}
+    captured_ops: dict[str, list[DagOp]] = {}
+    captured_perms: dict[str, list[int]] = {}
     orig_select = dyn_emit.select_chunked_segments
+    orig_coalesce = dyn_emit.coalesce_symbolic_dag_ops
     ref_manifest: dict[str, typing.Any] | None = None
 
     for prefix in ("gqc_", "fp16_out_", "bss_", "cusolver_"):
         seen_ops: list[DagOp] = []
+        seen_perm: list[int] = []
+
+        def _spy_coalesce(
+            ops: typing.Sequence[DagOp], *args: typing.Any, **kwargs: typing.Any
+        ) -> list[int]:
+            perm = orig_coalesce(ops, *args, **kwargs)
+            seen_perm.clear()
+            seen_perm.extend(perm)
+            return perm
 
         def _spy_select(
             ops: typing.Sequence[DagOp], *args: typing.Any, **kwargs: typing.Any
@@ -310,6 +328,7 @@ def test_end_to_end_prefix_renames_preserve_fp16_and_bf16_scheduling(
                 seen_ops.extend(ops)
             return orig_select(ops, *args, **kwargs)
 
+        monkeypatch.setattr(dyn_emit, "coalesce_symbolic_dag_ops", _spy_coalesce)
         monkeypatch.setattr(dyn_emit, "select_chunked_segments", _spy_select)
         bundle: typing.Any = compile_dynamic_program(
             prog,
@@ -321,7 +340,11 @@ def test_end_to_end_prefix_renames_preserve_fp16_and_bf16_scheduling(
             prefix=prefix,
             target="sm_80",
         )
-        captured[prefix] = seen_ops
+        captured_ops[prefix] = seen_ops
+        captured_perms[prefix] = list(seen_perm)
+        # Verify genuine non-identity coalescing occurred (so a broken barrier heuristic
+        # triggered by 'bss_' or 'cusolver_' would immediately change the permutation!).
+        assert seen_perm and seen_perm != list(range(len(seen_perm)))
         assert bundle.manifest["chunked_segments"] >= 1
         assert any(op.writes_scratch for op in seen_ops)
         assert any(
@@ -340,7 +363,8 @@ def test_end_to_end_prefix_renames_preserve_fp16_and_bf16_scheduling(
             ref_manifest = cur_manifest
         else:
             assert cur_manifest == ref_manifest
-            assert captured[prefix] == captured["gqc_"]
+            assert captured_perms[prefix] == captured_perms["gqc_"]
+            assert captured_ops[prefix] == captured_ops["gqc_"]
 
 
 @pytest.mark.parametrize("gemm_precision", ["fp16", "bf16"])
@@ -655,22 +679,99 @@ def test_coalescing_barrier_and_multistream_scratch_hazards() -> None:
             assert sched.step_clock[succ_id][lp] >= sched.ord_of[pred_id]
 
 
-def _cuda_gpu_available() -> bool:
+def test_prepare_coalesce_targets_transitive_demotion_and_oob_producer_guard() -> None:
+    """prepare_coalesce_targets transitively demotes chained scratch consumers and guards invalid producer indices."""
+    # Transitive chain:
+    #   op 0 (sym=None, writes scratch)
+    #   -> op 1 (sym="E", reads+writes scratch, producer=0): demoted to None
+    #   -> op 2 (sym="E", reads scratch, producer=1): must ALSO be demoted to None!
+    ops_chain = [
+        DagOp(op_id=0, writes=(10,), reads=(1,), writes_scratch=True),
+        DagOp(
+            op_id=1,
+            writes=(11,),
+            reads=(10,),
+            reads_scratch=True,
+            writes_scratch=True,
+            scratch_producer_op=0,
+        ),
+        DagOp(
+            op_id=2,
+            writes=(12,),
+            reads=(11,),
+            reads_scratch=True,
+            scratch_producer_op=1,
+        ),
+    ]
+    coal_syms, coal_kinds = prepare_coalesce_targets(
+        ops_chain, [None, "E", "E"], ["none", "normal", "normal"]
+    )
+    assert coal_syms == [None, None, None]
+    assert coal_kinds == ["none", "none", "none"]
+
+    # Negative and forward/out-of-bounds scratch_producer_op indices are rejected cleanly.
+    ops_oob = [
+        DagOp(op_id=0, writes=(10,), reads=(1,), writes_scratch=True),
+        DagOp(
+            op_id=1,
+            writes=(11,),
+            reads=(10,),
+            reads_scratch=True,
+            scratch_producer_op=-1,
+        ),
+        DagOp(
+            op_id=2,
+            writes=(12,),
+            reads=(11,),
+            reads_scratch=True,
+            scratch_producer_op=2,
+        ),
+        DagOp(
+            op_id=3,
+            writes=(13,),
+            reads=(12,),
+            reads_scratch=True,
+            scratch_producer_op=99,
+        ),
+    ]
+    oob_syms, oob_kinds = prepare_coalesce_targets(
+        ops_oob, ["E", "E", "E", "E"], ["normal", "normal", "normal", "normal"]
+    )
+    assert oob_syms == ["E", None, None, None]
+    assert oob_kinds == ["normal", "none", "none", "none"]
+
+
+def _detect_cuda_target_and_cc() -> tuple[str, tuple[int, int]] | None:
+    """Detect the active CUDA GPU architecture and (major, minor) compute capability."""
+    cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cuda_vis is not None and cuda_vis.strip() in ("", "-1", "NoDevFiles"):
+        return None
+    has_gpu_alloc = os.environ.get("GENERATIVEQC_TENSOR_CUDA_TEST") == "1" or any(
+        bool(os.environ.get(var, "").strip())
+        for var in ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "GPU_DEVICE_ORDINAL")
+    )
+    if not has_gpu_alloc:
+        return None
     if _find_nvcc() is None or shutil.which("nvidia-smi") is None:
-        return False
+        return None
     import subprocess
 
+    cmd = ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"]
+    if cuda_vis:
+        first_dev = cuda_vis.split(",")[0].strip()
+        if first_dev:
+            cmd.extend(["-i", first_dev])
     try:
-        res = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        return res.returncode == 0 and bool(res.stdout.strip())
-    except OSError:
-        return False
+        out = subprocess.check_output(cmd, text=True, timeout=5).strip()
+        if not out:
+            return None
+        parts = out.splitlines()[0].strip().split(".")
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            return None
+        major, minor = int(parts[0]), int(parts[1])
+    except Exception:
+        return None
+    return f"sm_{major}{minor}", (major, minor)
 
 
 @pytest.mark.gpu
@@ -681,8 +782,14 @@ def test_gpu_chunked_vs_unchunked_scratch_boundary_tail_and_cuda_graph_replay(
     tmp_path: typing.Any,
 ) -> None:
     """Real GPU parity: chunked vs unchunked dynamic CUDA across chunk boundary, partial tail, and CUDA Graph replay."""
-    if not _cuda_gpu_available():
+    detected = _detect_cuda_target_and_cc()
+    if detected is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    cuda_target, cc = detected
+    if gemm_precision == "bf16" and cc < (8, 0):
+        pytest.skip(f"BF16 requires compute capability >= 8.0, found {cc[0]}.{cc[1]}")
+    if gemm_precision == "fp16" and cc < (7, 0):
+        pytest.skip(f"FP16 Tensor Core path requires >= 7.0, found {cc[0]}.{cc[1]}")
 
     prog, dyn_axes, sym_order, idx_targets = _build_chunked_gpu_parity_program()
     rng = np.random.default_rng(42)
@@ -701,7 +808,7 @@ def test_gpu_chunked_vs_unchunked_scratch_boundary_tail_and_cuda_graph_replay(
         weight_feeds=weights,
         index_target_symbols=idx_targets,
         gemm_precision=gemm_precision,
-        target="sm_120",
+        target=cuda_target,
         prefix=f"chk_{gemm_precision}_",
         cache_dir=tmp_path / "chunked",
     )
@@ -721,7 +828,7 @@ def test_gpu_chunked_vs_unchunked_scratch_boundary_tail_and_cuda_graph_replay(
             weight_feeds=weights,
             index_target_symbols=idx_targets,
             gemm_precision=gemm_precision,
-            target="sm_120",
+            target=cuda_target,
             prefix=f"unchk_{gemm_precision}_",
             cache_dir=tmp_path / "unchunked",
         )
