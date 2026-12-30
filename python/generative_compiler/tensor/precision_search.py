@@ -27,8 +27,10 @@ Design guarantees:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
+import os
 import time
 import typing
 from collections.abc import Callable, Mapping, Sequence
@@ -54,7 +56,6 @@ from .precision import (
     REDUCTION_OPS,
     SENSITIVE_OPS,
     PrecisionSchedule,
-    _sensitivity,
     describe_precision,
     lower_precision,
 )
@@ -357,6 +358,297 @@ class DerivativeEndpoint:
         }
 
 
+def _json_safe_float(value: float) -> float | str:
+    """Convert non-finite floats to JSON-safe string tokens for strict serialization."""
+    if math.isnan(value):
+        return "nan"
+    if math.isinf(value):
+        return "inf" if value > 0.0 else "-inf"
+    return float(value)
+
+
+def _fingerprint_callable_value(
+    obj: typing.Any,
+    *,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+) -> tuple[bool, typing.Any]:
+    """Deterministically fingerprint closure/default/callable state for cache keys.
+
+    Returns ``(cacheable, payload)``. Returns ``(False, ...)`` when encountering
+    opaque or cyclic state that cannot be safely content-addressed.
+    """
+    if _depth > 16:
+        return False, "max_depth_exceeded"
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return True, obj
+    if isinstance(obj, float):
+        return True, _json_safe_float(obj)
+    if isinstance(obj, complex):
+        return True, {
+            "__type__": "complex",
+            "re": _json_safe_float(obj.real),
+            "im": _json_safe_float(obj.imag),
+        }
+    if isinstance(obj, (bytes, bytearray)):
+        return True, {
+            "__type__": "bytes",
+            "sha256": hashlib.sha256(bytes(obj)).hexdigest(),
+        }
+    if isinstance(obj, Fraction):
+        return True, {"__type__": "fraction", "n": obj.numerator, "d": obj.denominator}
+    if isinstance(obj, os.PathLike):
+        return True, {"__type__": "path", "value": os.fspath(obj)}
+    if isinstance(obj, np.ndarray):
+        return True, {"__type__": "ndarray", "digest": _array_digest(obj)}
+    if isinstance(obj, np.generic):
+        return True, {
+            "__type__": "np_scalar",
+            "dtype": str(obj.dtype),
+            "digest": _array_digest(np.asarray(obj)),
+        }
+
+    seen = set() if _seen is None else _seen
+    obj_id = id(obj)
+    if obj_id in seen:
+        return False, "cyclic_reference"
+
+    if isinstance(obj, (tuple, list)):
+        seen.add(obj_id)
+        items: list[typing.Any] = []
+        try:
+            for item in obj:
+                ok, fp = _fingerprint_callable_value(
+                    item, _seen=seen, _depth=_depth + 1
+                )
+                if not ok:
+                    return False, fp
+                items.append(fp)
+        finally:
+            seen.remove(obj_id)
+        return True, {"__type__": type(obj).__name__, "items": items}
+
+    if isinstance(obj, (set, frozenset)):
+        seen.add(obj_id)
+        set_items: list[typing.Any] = []
+        try:
+            for item in obj:
+                ok, fp = _fingerprint_callable_value(
+                    item, _seen=seen, _depth=_depth + 1
+                )
+                if not ok:
+                    return False, fp
+                set_items.append(fp)
+        finally:
+            seen.remove(obj_id)
+        encoded = sorted(canonical_hash(item) for item in set_items)
+        return True, {"__type__": type(obj).__name__, "digests": encoded}
+
+    if isinstance(obj, Mapping):
+        seen.add(obj_id)
+        entries: list[tuple[str, typing.Any]] = []
+        try:
+            for k, v in obj.items():
+                ok_k, fp_k = _fingerprint_callable_value(
+                    k, _seen=seen, _depth=_depth + 1
+                )
+                if not ok_k:
+                    return False, fp_k
+                ok_v, fp_v = _fingerprint_callable_value(
+                    v, _seen=seen, _depth=_depth + 1
+                )
+                if not ok_v:
+                    return False, fp_v
+                entries.append((canonical_hash(fp_k), [fp_k, fp_v]))
+        finally:
+            seen.remove(obj_id)
+        entries.sort(key=lambda pair: pair[0])
+        return True, {"__type__": "mapping", "entries": [pair[1] for pair in entries]}
+
+    if isinstance(obj, functools.partial):
+        seen.add(obj_id)
+        try:
+            ok_fn, fp_fn = _fingerprint_callable(
+                obj.func, _seen=seen, _depth=_depth + 1
+            )
+            if not ok_fn:
+                return False, fp_fn
+            ok_a, fp_a = _fingerprint_callable_value(
+                obj.args, _seen=seen, _depth=_depth + 1
+            )
+            if not ok_a:
+                return False, fp_a
+            ok_kw, fp_kw = _fingerprint_callable_value(
+                obj.keywords or {}, _seen=seen, _depth=_depth + 1
+            )
+            if not ok_kw:
+                return False, fp_kw
+        finally:
+            seen.remove(obj_id)
+        return True, {
+            "__type__": "partial",
+            "func": fp_fn,
+            "args": fp_a,
+            "keywords": fp_kw,
+        }
+
+    if callable(obj):
+        return _fingerprint_callable(obj, _seen=seen, _depth=_depth + 1)
+
+    # Custom data-holding instances: hash class identity + __dict__ / __slots__.
+    cls = type(obj)
+    obj_dict = getattr(obj, "__dict__", None)
+    slots = getattr(cls, "__slots__", ())
+    if isinstance(slots, str):
+        slots = (slots,)
+    if obj_dict is not None or slots:
+        seen.add(obj_id)
+        state: dict[str, typing.Any] = {}
+        try:
+            if isinstance(obj_dict, dict):
+                for k, v in sorted(obj_dict.items()):
+                    ok_v, fp_v = _fingerprint_callable_value(
+                        v, _seen=seen, _depth=_depth + 1
+                    )
+                    if not ok_v:
+                        return False, fp_v
+                    state[str(k)] = fp_v
+            for slot_name in slots:
+                if hasattr(obj, slot_name):
+                    ok_v, fp_v = _fingerprint_callable_value(
+                        getattr(obj, slot_name), _seen=seen, _depth=_depth + 1
+                    )
+                    if not ok_v:
+                        return False, fp_v
+                    state[str(slot_name)] = fp_v
+        finally:
+            seen.remove(obj_id)
+        return True, {
+            "__type__": f"{cls.__module__}.{cls.__qualname__}",
+            "state": state,
+        }
+
+    return False, f"opaque:{cls.__module__}.{cls.__qualname__}"
+
+
+def _fingerprint_callable(
+    fn: typing.Any,
+    *,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+) -> tuple[bool, typing.Any]:
+    """Deterministically fingerprint a Python callable including closure and state."""
+    if _depth > 16:
+        return False, "max_depth_exceeded"
+    if isinstance(fn, functools.partial):
+        return _fingerprint_callable_value(fn, _seen=_seen, _depth=_depth)
+
+    seen = set() if _seen is None else _seen
+    fn_id = id(fn)
+    if fn_id in seen:
+        return False, "cyclic_callable"
+    seen.add(fn_id)
+    try:
+        payload: dict[str, typing.Any] = {
+            "module": getattr(fn, "__module__", None),
+            "qualname": getattr(fn, "__qualname__", type(fn).__qualname__),
+        }
+        code = getattr(fn, "__code__", None)
+        if code is None and callable(fn) and not isinstance(fn, type):
+            # Callable object instance: fingerprint __call__ code + instance state.
+            call_fn = fn.__call__
+            code = getattr(call_fn, "__code__", None)
+            cls = type(fn)
+            obj_dict = getattr(fn, "__dict__", None)
+            slots = getattr(cls, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            if obj_dict is None and not slots and code is None:
+                return False, f"opaque_callable:{cls.__module__}.{cls.__qualname__}"
+            state: dict[str, typing.Any] = {}
+            if isinstance(obj_dict, dict):
+                for k, v in sorted(obj_dict.items()):
+                    ok_v, fp_v = _fingerprint_callable_value(
+                        v, _seen=seen, _depth=_depth + 1
+                    )
+                    if not ok_v:
+                        return False, fp_v
+                    state[str(k)] = fp_v
+            for slot_name in slots:
+                if hasattr(fn, slot_name):
+                    ok_v, fp_v = _fingerprint_callable_value(
+                        getattr(fn, slot_name), _seen=seen, _depth=_depth + 1
+                    )
+                    if not ok_v:
+                        return False, fp_v
+                    state[str(slot_name)] = fp_v
+            payload["instance_type"] = f"{cls.__module__}.{cls.__qualname__}"
+            payload["instance_state"] = state
+            fn_for_meta = call_fn
+        else:
+            fn_for_meta = fn
+            bound_self = getattr(fn, "__self__", None)
+            if bound_self is not None and not isinstance(bound_self, type):
+                ok_s, fp_s = _fingerprint_callable_value(
+                    bound_self, _seen=seen, _depth=_depth + 1
+                )
+                if not ok_s:
+                    return False, fp_s
+                payload["bound_self"] = fp_s
+
+        if code is not None:
+            h = hashlib.sha256()
+            h.update(code.co_code)
+            h.update(repr(code.co_consts).encode("utf-8"))
+            h.update(repr(code.co_varnames).encode("utf-8"))
+            h.update(repr(code.co_freevars).encode("utf-8"))
+            payload["code_digest"] = h.hexdigest()
+        else:
+            # Builtin or C callable without __code__: only safe if named in a module.
+            if payload["module"] is None or getattr(fn, "__qualname__", None) is None:
+                return False, f"opaque_callable:{type(fn).__qualname__}"
+            payload["code_digest"] = None
+
+        closure = getattr(fn_for_meta, "__closure__", None)
+        if closure:
+            closure_fps: list[typing.Any] = []
+            for cell in closure:
+                try:
+                    cell_val = cell.cell_contents
+                except ValueError:
+                    closure_fps.append({"__empty_cell__": True})
+                    continue
+                ok_c, fp_c = _fingerprint_callable_value(
+                    cell_val, _seen=seen, _depth=_depth + 1
+                )
+                if not ok_c:
+                    return False, fp_c
+                closure_fps.append(fp_c)
+            payload["closure"] = closure_fps
+
+        defaults = getattr(fn_for_meta, "__defaults__", None)
+        if defaults is not None:
+            ok_d, fp_d = _fingerprint_callable_value(
+                defaults, _seen=seen, _depth=_depth + 1
+            )
+            if not ok_d:
+                return False, fp_d
+            payload["defaults"] = fp_d
+
+        kwdefaults = getattr(fn_for_meta, "__kwdefaults__", None)
+        if kwdefaults is not None:
+            ok_k, fp_k = _fingerprint_callable_value(
+                kwdefaults, _seen=seen, _depth=_depth + 1
+            )
+            if not ok_k:
+                return False, fp_k
+            payload["kwdefaults"] = fp_k
+
+        return True, payload
+    finally:
+        seen.remove(fn_id)
+
+
 @dataclass(frozen=True)
 class DerivedObservable:
     """Caller-defined post-processed observable evaluated on candidate & reference.
@@ -365,11 +657,17 @@ class DerivedObservable:
     primal outputs and derivative endpoints together with the current sample's
     input ``feeds`` (e.g., to assemble conservative atomic forces from edge
     gradients and ``dst_idx``/``src_idx``, or to compute a solver residual).
+
+    Pass ``cache_key`` to supply an explicit deterministic cache identity when
+    ``fn`` captures opaque external state; otherwise closures, defaults,
+    ``functools.partial`` bindings, and instance state are fingerprinted
+    automatically and opaque callables disable caching fail-closed.
     """
 
     name: str
     fn: Callable[[Mapping[str, np.ndarray], Mapping[str, np.ndarray]], np.ndarray]
     description: str = ""
+    cache_key: str | None = None
 
     def __post_init__(self) -> None:
         _check_nonempty_str(self.name, "derived observable name")
@@ -377,22 +675,30 @@ class DerivedObservable:
             raise TypeError("derived observable fn must be callable")
         if not isinstance(self.description, str):
             raise TypeError("derived observable description must be a string")
+        if self.cache_key is not None:
+            _check_nonempty_str(self.cache_key, "derived observable cache_key")
+
+    @property
+    def is_cacheable(self) -> bool:
+        if self.cache_key is not None:
+            return True
+        ok, _ = _fingerprint_callable(self.fn)
+        return ok
 
     def to_payload(self) -> dict[str, typing.Any]:
-        code = getattr(self.fn, "__code__", None)
-        code_sig: str | None = None
-        if code is not None:
-            h = hashlib.sha256()
-            h.update(code.co_code)
-            h.update(repr(code.co_consts).encode("utf-8"))
-            h.update(repr(code.co_varnames).encode("utf-8"))
-            code_sig = h.hexdigest()
+        if self.cache_key is not None:
+            return {
+                "name": self.name,
+                "description": self.description,
+                "cache_key": self.cache_key,
+                "cacheable": True,
+            }
+        ok, fp = _fingerprint_callable(self.fn)
         return {
             "name": self.name,
             "description": self.description,
-            "callable_module": getattr(self.fn, "__module__", None),
-            "callable_qualname": getattr(self.fn, "__qualname__", repr(self.fn)),
-            "code_digest": code_sig,
+            "cacheable": ok,
+            "callable_fingerprint": fp,
         }
 
 
@@ -538,11 +844,11 @@ class ObservableErrorSummary:
             "norm": self.norm,
             "units": self.units,
             "normalization": self.normalization,
-            "atol": self.atol,
-            "rtol": self.rtol,
-            "worst_error": self.worst_error,
-            "worst_abs_error": self.worst_abs_error,
-            "worst_threshold": self.worst_threshold,
+            "atol": _json_safe_float(self.atol),
+            "rtol": _json_safe_float(self.rtol),
+            "worst_error": _json_safe_float(self.worst_error),
+            "worst_abs_error": _json_safe_float(self.worst_abs_error),
+            "worst_threshold": _json_safe_float(self.worst_threshold),
             "passed": self.passed,
             "sample_count": self.sample_count,
         }
@@ -600,7 +906,7 @@ class RejectedCandidate:
             "reason": self.reason,
             "failed_observables": list(self.failed_observables),
             "worst_observed_errors": {
-                k: ("inf" if math.isinf(v) else ("nan" if math.isnan(v) else v))
+                k: _json_safe_float(v)
                 for k, v in sorted(self.worst_observed_errors.items())
             },
             "stage": self.stage,
@@ -650,7 +956,10 @@ class PrecisionSearchResult:
             "selected_schedule": self.selected_schedule.to_payload(),
             "region_tiers": dict(sorted(self.region_tiers.items())),
             "regions": [r.to_payload() for r in self.regions],
-            "worst_observed_errors": dict(sorted(self.worst_observed_errors.items())),
+            "worst_observed_errors": {
+                k: _json_safe_float(v)
+                for k, v in sorted(self.worst_observed_errors.items())
+            },
             "per_observable_errors": [
                 e.to_payload() for e in self.per_observable_errors
             ],
@@ -665,6 +974,23 @@ class PrecisionSearchResult:
         }
 
 
+def _clone_search_result(result: PrecisionSearchResult) -> PrecisionSearchResult:
+    """Deep-clone mutable dict fields so caller mutations never corrupt cache entries."""
+    return replace(
+        result,
+        worst_observed_errors=dict(result.worst_observed_errors),
+        region_tiers=dict(result.region_tiers),
+        rejected_candidates=tuple(
+            replace(
+                rc,
+                region_tiers=dict(rc.region_tiers),
+                worst_observed_errors=dict(rc.worst_observed_errors),
+            )
+            for rc in result.rejected_candidates
+        ),
+    )
+
+
 class PrecisionQualificationCache:
     """In-memory cache of empirically qualified per-region precision plans.
 
@@ -672,6 +998,7 @@ class PrecisionQualificationCache:
     target, allowed precision tiers, input regime signature, region partition,
     and tolerance policy digest. Changing weights, tolerances, backend, target,
     or input regime automatically produces a distinct key and invalidates hits.
+    Mutable result fields are deep-cloned on both ``put`` and ``get``.
     """
 
     def __init__(self) -> None:
@@ -685,10 +1012,10 @@ class PrecisionQualificationCache:
             self.misses += 1
             return None
         self.hits += 1
-        return entry
+        return _clone_search_result(entry)
 
     def put(self, key: str, result: PrecisionSearchResult) -> None:
-        self._entries[key] = result
+        self._entries[key] = _clone_search_result(result)
 
     def invalidate(self, key: str) -> bool:
         return self._entries.pop(key, None) is not None
@@ -735,7 +1062,8 @@ def _round_fp16(arr: np.ndarray, out_dtype: str = "float32") -> np.ndarray:
 
 def _round_bf16(arr: np.ndarray, out_dtype: str = "float32") -> np.ndarray:
     """Round an array to IEEE-754 bfloat16 (round-to-nearest-even)."""
-    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        f32 = np.ascontiguousarray(arr, dtype=np.float32)
     u32 = f32.view(np.uint32)
     is_nan = np.isnan(f32)
     lsb = (u32 >> np.uint32(16)) & np.uint32(1)
@@ -806,12 +1134,10 @@ def _normalize_feeds_sequence(
     return tuple(normalized)
 
 
-def _feeds_sequence_digest(samples: Sequence[Mapping[str, np.ndarray]]) -> str:
-    payload = [
+def _sample_digest(sample: Mapping[str, np.ndarray]) -> str:
+    return canonical_hash(
         {name: _array_digest(arr) for name, arr in sorted(sample.items())}
-        for sample in samples
-    ]
-    return canonical_hash(payload)
+    )
 
 
 def _program_input_nodes(program: Program) -> dict[str, Node]:
@@ -880,9 +1206,13 @@ def compute_weight_digest(
     ]
     weights_payload: dict[str, list[str]] = {}
     for name in sorted(selected):
-        weights_payload[name] = [
+        digests = [
             _array_digest(sample[name]) for sample in feeds_list if name in sample
         ]
+        # Deduplicate constant-across-samples weights so 2 vs 3 samples with
+        # identical weights produce the exact same weight digest.
+        unique_digests = list(dict.fromkeys(digests))
+        weights_payload[name] = unique_digests if len(unique_digests) == 1 else digests
     return canonical_hash({"constants": constants_payload, "weights": weights_payload})
 
 
@@ -891,13 +1221,23 @@ def _compute_input_regime_signature(
     samples: Sequence[Mapping[str, np.ndarray]],
     explicit_regime: str | None,
 ) -> str:
-    """Summarize the input shape/dtype/scale regime for cache keying."""
+    """Summarize the input shape/dtype/scale/topology regime for cache keying."""
     if explicit_regime is not None:
         _check_nonempty_str(explicit_regime, "input_regime")
         return explicit_regime
     input_nodes = _program_input_nodes(program)
     summary: dict[str, typing.Any] = {}
     for name, node in sorted(input_nodes.items()):
+        if node.spec.dtype in ("int64", "bool"):
+            ctrl_digests = sorted(
+                {_array_digest(sample[name]) for sample in samples if name in sample}
+            )
+            summary[name] = {
+                "shape": list(node.spec.shape),
+                "dtype": node.spec.dtype,
+                "control_digests": ctrl_digests,
+            }
+            continue
         max_abs = 0.0
         min_pos = math.inf
         for sample in samples:
@@ -923,6 +1263,29 @@ def _compute_input_regime_signature(
             "max_exp2": max_bucket,
             "min_exp2": min_bucket,
         }
+    # Also include extra integer/bool topology feeds (e.g., dst_idx/src_idx/atom_sites
+    # used by DerivedObservable or per_site normalization) so topology changes
+    # invalidate cached qualifications.
+    extra_keys = sorted(
+        {key for sample in samples for key in sample if key not in input_nodes}
+    )
+    extra_topology: dict[str, list[str]] = {}
+    for key in extra_keys:
+        digests = sorted(
+            {
+                _array_digest(sample[key])
+                for sample in samples
+                if key in sample
+                and (
+                    np.issubdtype(sample[key].dtype, np.integer)
+                    or np.issubdtype(sample[key].dtype, np.bool_)
+                )
+            }
+        )
+        if digests:
+            extra_topology[key] = digests
+    if extra_topology:
+        summary["__extra_topology__"] = extra_topology
     return canonical_hash(summary)
 
 
@@ -938,6 +1301,7 @@ def compute_qualification_cache_key(
     region_map: Mapping[str, str] | None = None,
 ) -> str:
     """Compute the canonical cache key for empirical precision qualification."""
+    canonical_tiers = sorted(set(allowed_tiers), key=lambda t: _TIER_PRECISION_RANK[t])
     return canonical_hash(
         {
             "schema": PRECISION_CACHE_SCHEMA,
@@ -945,7 +1309,7 @@ def compute_qualification_cache_key(
             "weight_digest": weight_digest,
             "backend": backend,
             "target": target,
-            "allowed_tiers": list(allowed_tiers),
+            "allowed_tiers": canonical_tiers,
             "input_regime": input_regime,
             "tolerance_policy": budget.policy_digest,
             "region_map": (None if region_map is None else sorted(region_map.items())),
@@ -1189,12 +1553,13 @@ def partition_precision_regions(
 # ---------------------------------------------------------------------------
 
 
-def _promote_program_to_fp64(program: Program) -> Program:
-    """Build an exact FP64 mathematical reference TensorIR Program.
+def _promote_program_to_fp64(program: Program) -> tuple[Program, dict[Node, Node]]:
+    """Build an exact FP64 mathematical reference TensorIR Program and node map.
 
     Promotes ``float32`` inputs, constants, and computed ops to ``float64`` and
     removes float32/float64 casts so the reference evaluates the mathematical
-    expression in full FP64 without intermediate narrowing.
+    expression in full FP64 without intermediate narrowing. Returns both the
+    promoted ``Program`` and the exact ``orig_node -> ref_node`` mapping.
     """
     mapping: dict[Node, Node] = {}
     for node in program.nodes:
@@ -1225,7 +1590,7 @@ def _promote_program_to_fp64(program: Program) -> Program:
 
     outputs = {name: mapping[node] for name, node in program.outputs.items()}
     definitions = tuple(mapping[node] for node in program.definitions)
-    return Program(outputs, definitions)
+    return Program(outputs, definitions), mapping
 
 
 def _promote_feeds_to_fp64(
@@ -1568,7 +1933,7 @@ def _simulate_vjp(
     live = program.live_nodes
     relevant: set[Node] = set()
     for node in live:
-        if node.spec.dtype in ("bool", "int64"):
+        if node.spec.dtype not in ("float32", "float64"):
             continue
         if (node.op == "input" and node.attrs["name"] == input_name) or any(
             child in relevant for child in node.inputs
@@ -1588,6 +1953,11 @@ def _simulate_vjp(
         for node in live
         if node.spec.dtype in ("float32", "float64")
     }
+    if out_node not in bars:
+        raise _CandidateFailure(
+            f"unsupported non-real dtype {out_node.spec.dtype!r} for VJP output {output_name!r}",
+            "validation",
+        )
     seed = (
         np.ones(out_node.spec.shape, dtype=np.dtype(out_node.spec.dtype))
         if cotangent is None
@@ -1599,12 +1969,14 @@ def _simulate_vjp(
         for node in reversed(live):
             if node.op in ("input", "constant") or node not in relevant:
                 continue
+            if node not in bars:
+                continue
             bar = bars[node]
             if not np.any(bar):
                 continue
             if node.op == "cast":
                 child = node.inputs[0]
-                if child in relevant:
+                if child in relevant and child in bars:
                     contrib = bar.astype(bars[child].dtype, copy=False)
                     bars[child] = bars[child] + contrib
                 continue
@@ -1658,7 +2030,7 @@ def _simulate_vjp(
                 ) from exc
 
             for child, contrib in zip(node.inputs, contributions, strict=True):
-                if child not in relevant or contrib is None:
+                if child not in relevant or child not in bars or contrib is None:
                     continue
                 c_arr = np.asarray(contrib)
                 if not np.isfinite(c_arr).all():
@@ -1666,7 +2038,21 @@ def _simulate_vjp(
                         f"non-finite VJP contribution at {node.op} in {tier}",
                         "validation",
                     )
-                bars[child] = bars[child] + c_arr.astype(bars[child].dtype, copy=False)
+                if (
+                    comp_fmt in ("float16", "bfloat16")
+                    and node.op not in _ALL_REDUCTION_OPS
+                ):
+                    c_arr = _round_to_format(
+                        c_arr, comp_fmt, out_dtype=str(bars[child].dtype)
+                    )
+                    if not np.isfinite(c_arr).all():
+                        raise _CandidateFailure(
+                            f"non-finite rounded VJP contribution at {node.op} in {tier}",
+                            "validation",
+                        )
+                else:
+                    c_arr = c_arr.astype(bars[child].dtype, copy=False)
+                bars[child] = bars[child] + c_arr
 
     matching_inputs = [
         node for node in live if node.op == "input" and node.attrs["name"] == input_name
@@ -1766,7 +2152,19 @@ def _simulate_jvp(
                 raise _CandidateFailure(
                     f"non-finite JVP output at {node.op} in {tier}", "validation"
                 )
-            tangents[node] = raw.astype(np.dtype(storage_dtype), copy=False)
+            if (
+                comp_fmt in ("float16", "bfloat16")
+                and node.op not in _ALL_REDUCTION_OPS
+            ):
+                tan_val = _round_to_format(raw, comp_fmt, out_dtype=storage_dtype)
+                if not np.isfinite(tan_val).all():
+                    raise _CandidateFailure(
+                        f"non-finite rounded JVP output at {node.op} in {tier}",
+                        "validation",
+                    )
+            else:
+                tan_val = raw.astype(np.dtype(storage_dtype), copy=False)
+            tangents[node] = tan_val
 
     out_node = program.outputs[output_name]
     result = tangents[out_node].astype(np.float64)
@@ -1780,6 +2178,18 @@ def _simulate_jvp(
 # ---------------------------------------------------------------------------
 # Observable error computation
 # ---------------------------------------------------------------------------
+
+
+def _safe_l2_norm(arr: np.ndarray) -> float:
+    """Compute overflow/underflow-safe Euclidean norm of a float64 array."""
+    flat = arr.ravel()
+    if flat.size == 0:
+        return 0.0
+    scale = float(np.max(np.abs(flat)))
+    if scale == 0.0 or not math.isfinite(scale):
+        return scale
+    scaled = flat / scale
+    return scale * float(np.linalg.norm(scaled))
 
 
 def _evaluate_observable_error(
@@ -1804,21 +2214,37 @@ def _evaluate_observable_error(
     else:  # "per_site"
         if tol.site_count is not None:
             divisor = float(tol.site_count)
-        elif tol.site_count_input is not None and tol.site_count_input in feed:
+        elif tol.site_count_input is not None:
+            if tol.site_count_input not in feed:
+                raise ValueError(
+                    f"ObservableTolerance {tol.name!r} specifies "
+                    f"site_count_input={tol.site_count_input!r}, which is missing from feeds"
+                )
             arr = np.asarray(feed[tol.site_count_input])
-            divisor = float(max(int(arr.shape[0]) if arr.ndim >= 1 else 1, 1))
+            if arr.ndim < 1 or int(arr.shape[0]) < 1:
+                raise ValueError(
+                    f"ObservableTolerance {tol.name!r} site_count_input="
+                    f"{tol.site_count_input!r} must have leading extent >= 1, "
+                    f"got shape {arr.shape}"
+                )
+            divisor = float(int(arr.shape[0]))
         else:
-            divisor = float(max(int(diff.shape[0]) if diff.ndim >= 1 else 1, 1))
+            if diff.ndim < 1 or int(diff.shape[0]) < 1:
+                raise ValueError(
+                    f"ObservableTolerance {tol.name!r} with normalization='per_site' "
+                    f"requires site_count, site_count_input, or non-empty >=1D observable"
+                )
+            divisor = float(int(diff.shape[0]))
 
     if tol.norm in ("max", "rel_max"):
         raw_err = float(np.max(np.abs(diff))) if diff.size else 0.0
         raw_ref = float(np.max(np.abs(r64))) if r64.size else 0.0
     elif tol.norm == "rmse":
-        raw_err = float(np.sqrt(np.mean(diff * diff))) if diff.size else 0.0
-        raw_ref = float(np.sqrt(np.mean(r64 * r64))) if r64.size else 0.0
+        raw_err = _safe_l2_norm(diff) / math.sqrt(diff.size) if diff.size else 0.0
+        raw_ref = _safe_l2_norm(r64) / math.sqrt(r64.size) if r64.size else 0.0
     else:  # "l2", "rel_l2"
-        raw_err = float(np.linalg.norm(diff.ravel())) if diff.size else 0.0
-        raw_ref = float(np.linalg.norm(r64.ravel())) if r64.size else 0.0
+        raw_err = _safe_l2_norm(diff)
+        raw_ref = _safe_l2_norm(r64)
 
     norm_err = raw_err / divisor
     ref_scale = (
@@ -1828,15 +2254,19 @@ def _evaluate_observable_error(
     passed = math.isfinite(norm_err) and norm_err <= abs_threshold
 
     if tol.norm in ("rel_max", "rel_l2"):
-        if norm_err == 0.0:
-            reported = 0.0
-        elif ref_scale > 0.0:
+        if ref_scale > 0.0:
             reported = norm_err / ref_scale
+            reported_threshold = tol.rtol + (tol.atol / ref_scale)
+        elif norm_err == 0.0:
+            reported = 0.0
+            reported_threshold = 1.0 if tol.atol > 0.0 else tol.rtol
+        elif tol.atol > 0.0:
+            # Finite normalized ratio against atol when reference scale is zero.
+            reported = norm_err / tol.atol
+            reported_threshold = 1.0
         else:
             reported = math.inf
-        reported_threshold = (
-            tol.rtol + (tol.atol / ref_scale) if ref_scale > 0.0 else tol.rtol
-        )
+            reported_threshold = tol.rtol
         return passed, reported, norm_err, reported_threshold
 
     return passed, norm_err, norm_err, abs_threshold
@@ -1930,23 +2360,42 @@ def _lower_candidate_program(
                     qualification=qualification_label,
                 )
             else:
-                qual = (
-                    qualification_label
-                    if _sensitivity(node.op) in ("reduction", "sensitive")
-                    or node.spec.dtype == "float64"
-                    else qualification_label
-                )
                 directives[node_name] = PrecisionDirective(
                     "float32",
                     "float32",
                     "float32",
-                    qualification=qual,
+                    qualification=qualification_label,
                 )
 
+    sub_fp32_regions = {
+        region_id: {
+            "tier": region_tiers[region_id],
+            "nodes": list(node_names),
+            "operand_dtype": _TIER_SPECS[region_tiers[region_id]][0],
+            "compute_dtype": _TIER_SPECS[region_tiers[region_id]][1],
+            "accumulation_dtype": _TIER_SPECS[region_tiers[region_id]][2],
+            "storage_dtype": _TIER_SPECS[region_tiers[region_id]][3],
+        }
+        for region_id, node_names in sorted(region_node_names.items())
+        if region_tiers[region_id] in ("fp16_accum32", "bf16_accum32")
+    }
+
     if not directives:
-        return program, describe_precision(program, strict_audit_dtype="float64")
+        lowered = program
+    else:
+        try:
+            lowered = lower_precision(program, directives, strict_audit_dtype="float64")
+        except (TypeError, ValueError) as exc:
+            raise _CandidateFailure(f"unsupported_cast: {exc}", "lowering") from exc
+
+    if sub_fp32_regions:
+        provenance = {
+            **lowered.provenance,
+            "precision_search_region_tiers": sub_fp32_regions,
+        }
+        lowered = Program(lowered.outputs, lowered.definitions, provenance=provenance)
+
     try:
-        lowered = lower_precision(program, directives, strict_audit_dtype="float64")
         schedule = describe_precision(lowered, strict_audit_dtype="float64")
     except (TypeError, ValueError) as exc:
         raise _CandidateFailure(f"unsupported_cast: {exc}", "lowering") from exc
@@ -1961,6 +2410,7 @@ def _lower_candidate_program(
 def _analyze_regions_on_calibration(
     program: Program,
     ref_program: Program,
+    orig_to_ref_map: Mapping[Node, Node],
     region_specs: tuple[tuple[str, tuple[str, ...]], ...],
     calibration_samples: tuple[dict[str, np.ndarray], ...],
     budget: PrecisionErrorBudget,
@@ -1970,22 +2420,13 @@ def _analyze_regions_on_calibration(
     ref_names = ref_program.debug_names
     live_by_name = {names[n]: n for n in program.live_nodes}
 
-    # Map original node index -> reference node for reading FP64 intermediates.
     orig_nodes = list(program.live_nodes)
-    ref_nodes_by_idx: dict[int, Node] = {}
     ref_live = list(ref_program.live_nodes)
-    # Build mapping by traversing original program alongside ref promotion.
-    ref_map_by_orig_name: dict[str, Node] = {}
-    if len(orig_nodes) == len(ref_live):
-        for orig_n, ref_n in zip(orig_nodes, ref_live, strict=True):
-            ref_map_by_orig_name[names[orig_n]] = ref_n
-    else:
-        for ref_n in ref_live:
-            if ref_names[ref_n] in live_by_name:
-                ref_map_by_orig_name[ref_names[ref_n]] = ref_n
-        for i, orig_n in enumerate(orig_nodes):
-            if names[orig_n] not in ref_map_by_orig_name and i < len(ref_live):
-                ref_nodes_by_idx[i] = ref_live[i]
+    ref_map_by_orig_name: dict[str, Node] = {
+        names[orig_n]: orig_to_ref_map[orig_n]
+        for orig_n in orig_nodes
+        if orig_n in orig_to_ref_map
+    }
 
     # Collect FP64 calibration intermediates and VJP adjoint norms.
     max_abs_by_node: dict[str, float] = {n: 0.0 for n in live_by_name}
@@ -1994,7 +2435,6 @@ def _analyze_regions_on_calibration(
     adj_by_node: dict[str, float] = {n: 0.0 for n in live_by_name}
     nonfinite_by_node: set[str] = set()
 
-    allow_where = _has_where_op(ref_program)
     # Determine which outputs have tolerances or derivative endpoints.
     tracked_outputs = list(
         dict.fromkeys(
@@ -2110,8 +2550,6 @@ def _analyze_regions_on_calibration(
                         selected=None,
                     )
                 except Exception:
-                    if not allow_where:
-                        continue
                     continue
                 for orig_n in orig_nodes:
                     n_name = names[orig_n]
@@ -2283,6 +2721,7 @@ def _validate_candidate(
     worst_err: dict[str, float] = {t.name: 0.0 for t in budget.tolerances}
     worst_abs: dict[str, float] = {t.name: 0.0 for t in budget.tolerances}
     worst_thr: dict[str, float] = {t.name: t.atol for t in budget.tolerances}
+    worst_rank: dict[str, tuple[int, float, float]] = {}
     obs_passed: dict[str, bool] = {t.name: True for t in budget.tolerances}
 
     for sample, ref_obs in zip(validation_samples, ref_validation_obs, strict=True):
@@ -2312,7 +2751,16 @@ def _validate_candidate(
             )
             if not passed:
                 obs_passed[tol.name] = False
-            if math.isnan(err) or err >= worst_err[tol.name]:
+            if math.isnan(err):
+                ratio = math.inf
+                err_key = math.inf
+            else:
+                ratio = (err / thr) if thr > 0.0 else (math.inf if err > 0.0 else 0.0)
+                err_key = err
+            sample_rank = (0 if passed else 1, ratio, err_key)
+            prev_rank = worst_rank.get(tol.name)
+            if prev_rank is None or sample_rank > prev_rank:
+                worst_rank[tol.name] = sample_rank
                 worst_err[tol.name] = err
                 worst_abs[tol.name] = abs_err
                 worst_thr[tol.name] = thr
@@ -2497,14 +2945,14 @@ def search_per_region_precision(
     cal_samples = _normalize_feeds_sequence(calibration_feeds, "calibration_feeds")
     val_samples = _normalize_feeds_sequence(validation_feeds, "validation_feeds")
 
-    independent_validation = _feeds_sequence_digest(
-        cal_samples
-    ) != _feeds_sequence_digest(val_samples)
+    cal_sample_digests = {_sample_digest(sample) for sample in cal_samples}
+    val_sample_digests = {_sample_digest(sample) for sample in val_samples}
+    independent_validation = cal_sample_digests.isdisjoint(val_sample_digests)
     if not independent_validation and not allow_identical_validation_feeds:
         raise ValueError(
-            "validation_feeds must be independent from calibration_feeds; pass "
-            "distinct validation inputs (or set allow_identical_validation_feeds=True "
-            "explicitly if testing a fixed-point diagnostic)"
+            "validation_feeds must be independent from calibration_feeds (zero sample "
+            "overlap); pass distinct validation inputs (or set "
+            "allow_identical_validation_feeds=True explicitly for fixed-point diagnostics)"
         )
 
     # Validate that every budget endpoint references valid outputs/inputs.
@@ -2553,13 +3001,32 @@ def search_per_region_precision(
                 f"require_all_floating_outputs=True but missing tolerances for: {missing_outs}"
             )
 
+    for tol in budget.tolerances:
+        if tol.normalization == "per_site" and tol.site_count_input is not None:
+            for idx, sample in enumerate(val_samples):
+                if tol.site_count_input not in sample:
+                    raise ValueError(
+                        f"ObservableTolerance {tol.name!r} specifies "
+                        f"site_count_input={tol.site_count_input!r}, which is "
+                        f"missing from validation_feeds[{idx}]"
+                    )
+                arr = np.asarray(sample[tol.site_count_input])
+                if arr.ndim < 1 or int(arr.shape[0]) < 1:
+                    raise ValueError(
+                        f"ObservableTolerance {tol.name!r} site_count_input="
+                        f"{tol.site_count_input!r} in validation_feeds[{idx}] "
+                        f"must have leading extent >= 1, got shape {arr.shape}"
+                    )
+
     eff_allowed: tuple[RegionPrecisionTier, ...] = (
         _VALID_TIERS if allowed_tiers is None else tuple(allowed_tiers)
     )
     if not eff_allowed or any(t not in _VALID_TIERS for t in eff_allowed):
         raise ValueError(f"allowed_tiers must be a non-empty subset of {_VALID_TIERS}")
+    eff_allowed = tuple(sorted(set(eff_allowed), key=lambda t: _TIER_PRECISION_RANK[t]))
 
     # Weight digest and qualification cache lookup.
+    budget_cacheable = all(d.is_cacheable for d in budget.derived_observables)
     all_samples = cal_samples + val_samples
     weight_digest = compute_weight_digest(
         program, all_samples, weight_inputs=weight_inputs
@@ -2575,7 +3042,7 @@ def search_per_region_precision(
         budget=budget,
         region_map=region_map,
     )
-    if cache is not None:
+    if cache is not None and independent_validation and budget_cacheable:
         cached = cache.get(cache_key)
         if cached is not None:
             return replace(
@@ -2585,7 +3052,7 @@ def search_per_region_precision(
             )
 
     # Build exact FP64 reference and evaluate on all validation samples first.
-    ref_program = _promote_program_to_fp64(program)
+    ref_program, orig_to_ref_map = _promote_program_to_fp64(program)
     ref_validation_obs_list: list[dict[str, np.ndarray]] = []
     for idx, sample in enumerate(val_samples):
         ref_feed = _promote_feeds_to_fp64(ref_program, sample)
@@ -2611,7 +3078,7 @@ def search_per_region_precision(
     region_specs = partition_precision_regions(program, region_map=region_map)
     region_node_names = dict(region_specs)
     regions = _analyze_regions_on_calibration(
-        program, ref_program, region_specs, cal_samples, budget
+        program, ref_program, orig_to_ref_map, region_specs, cal_samples, budget
     )
 
     baseline_tiers: dict[str, RegionPrecisionTier] = {
@@ -2736,16 +3203,38 @@ def search_per_region_precision(
     prioritized_regions = sorted(regions, key=_region_priority)
 
     # Phase 1: Single-region probing to find each region's individually qualified tier.
+    # If the un-demoted baseline failed (e.g. a float32 reduction with severe
+    # cancellation), rescue eligible float32 reductions with fp32_accum64 first
+    # so subsequent single-region probes evaluate on a qualified working base.
+    working_base: dict[str, RegionPrecisionTier] = dict(baseline_tiers)
     best_single_tier: dict[str, RegionPrecisionTier] = dict(baseline_tiers)
     single_error_margin: dict[str, float] = {r.region_id: 0.0 for r in regions}
+
+    if not qualified_pool:
+        for reg in prioritized_regions:
+            if eval_counter >= max_candidates:
+                break
+            if "fp32_accum64" in screened_tiers_by_region[reg.region_id] and (
+                _TIER_PRECISION_RANK["fp32_accum64"]
+                > _TIER_PRECISION_RANK[working_base[reg.region_id]]
+            ):
+                trial = dict(working_base)
+                trial[reg.region_id] = "fp32_accum64"
+                ev = _try_candidate(trial, f"rescue_{reg.region_id}_fp32_accum64")
+                if ev is not None and ev.qualified:
+                    qualified_pool.append(ev)
+                    working_base[reg.region_id] = "fp32_accum64"
+                    best_single_tier[reg.region_id] = "fp32_accum64"
 
     for reg in prioritized_regions:
         if eval_counter >= max_candidates:
             break
+        if best_single_tier[reg.region_id] != baseline_tiers[reg.region_id]:
+            continue
         for tier in screened_tiers_by_region[reg.region_id]:
             if eval_counter >= max_candidates:
                 break
-            trial = dict(baseline_tiers)
+            trial = dict(working_base)
             trial[reg.region_id] = tier
             ev = _try_candidate(trial, f"single_{reg.region_id}_{tier}")
             if ev is not None and ev.qualified:
@@ -2773,11 +3262,16 @@ def search_per_region_precision(
         if joint_ev is not None and joint_ev.qualified:
             qualified_pool.append(joint_ev)
         else:
-            # Combination failure: greedily combine demotable regions one-by-one,
-            # backing off individual regions to safer tiers when a joint step fails.
+            # Combination failure: apply any required promotions first, then
+            # greedily combine demotable regions one-by-one, backing off
+            # individual regions to safer tiers when a joint step fails.
             ordered_demotable = sorted(
                 demotable_regions,
                 key=lambda r: (
+                    0
+                    if _TIER_PRECISION_RANK[best_single_tier[r.region_id]]
+                    > _TIER_PRECISION_RANK[baseline_tiers[r.region_id]]
+                    else 1,
                     -(
                         max(r.element_count, 1)
                         * (
@@ -2793,13 +3287,20 @@ def search_per_region_precision(
             for reg in ordered_demotable:
                 if eval_counter >= max_candidates:
                     break
-                # Try from best_single_tier up toward baseline_tier.
+                # Try from best_single_tier up toward baseline_tier (preserving
+                # fp32_accum64 promotion on float32 reductions).
                 start_rank = _TIER_PRECISION_RANK[best_single_tier[reg.region_id]]
                 base_rank = _TIER_PRECISION_RANK[baseline_tiers[reg.region_id]]
                 step_tiers: list[RegionPrecisionTier] = [
                     t
                     for t in screened_tiers_by_region[reg.region_id]
-                    if start_rank <= _TIER_PRECISION_RANK[t] < base_rank
+                    if (start_rank <= _TIER_PRECISION_RANK[t] < base_rank)
+                    or (
+                        reg.source_dtype == "float32"
+                        and t == "fp32_accum64"
+                        and reg.has_mixed_accumulation_ops
+                        and _TIER_PRECISION_RANK[t] >= start_rank
+                    )
                 ]
                 for step_tier in step_tiers:
                     if eval_counter >= max_candidates:
@@ -2954,7 +3455,12 @@ def search_per_region_precision(
         baseline_steady_state_time_s=baseline_time_s,
     )
 
-    if cache is not None and result.qualified:
+    if (
+        cache is not None
+        and result.qualified
+        and independent_validation
+        and budget_cacheable
+    ):
         cache.put(cache_key, result)
 
     return result
