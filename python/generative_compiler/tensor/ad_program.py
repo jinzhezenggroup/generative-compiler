@@ -165,6 +165,101 @@ def _scale(node: Node, pair: typing.Any) -> Node:
     return add(node, coefficients=(coeff,))
 
 
+def _try_collapse_disjoint_scatter_adds(
+    operands: list[Node],
+    coefficients: list[Fraction],
+    *,
+    unwrapped: set[Node] | None = None,
+) -> tuple[list[Node], list[Fraction]]:
+    """Collapse exact disjoint contiguous ``scatter_add`` partitions into ``concat``.
+
+    Reverse-mode AD of slicing a tensor into disjoint contiguous pieces along
+    axis ``ax`` emits one zero-padded ``scatter_add`` per slice and sums them.
+    When unit-coefficient ``scatter_add`` terms form an exact contiguous
+    partition of ``[0, extent)`` along the same axis, joining their sources via
+    ``concat`` is mathematically identical and eliminates sparse zero-padded
+    buffers and full-tensor additions.
+    """
+    from .ir import MAX_CONCAT_INPUTS
+
+    # Group unit-coefficient contiguous scatter_add terms by axis.
+    by_axis: dict[int, list[int]] = {}
+    for pos, (op_node, coeff) in enumerate(zip(operands, coefficients, strict=True)):
+        if (
+            coeff != 1
+            or op_node.op != "scatter_add"
+            or op_node.spec.symmetries
+            or op_node.inputs[0].spec.symmetries
+        ):
+            continue
+        positions = op_node.attrs["positions"]
+        if not positions:
+            continue
+        p0 = int(positions[0])
+        if positions != tuple(range(p0, p0 + len(positions))):
+            continue
+        ax = int(op_node.attrs["axis"])
+        if len(positions) != op_node.inputs[0].spec.shape[ax]:
+            continue
+        by_axis.setdefault(ax, []).append(pos)
+
+    replaced_positions: set[int] = set()
+    insertions: dict[int, Node] = {}
+    for ax, indices in by_axis.items():
+        if len(indices) < 2 or len(indices) > MAX_CONCAT_INPUTS:
+            continue
+        ref = operands[indices[0]]
+        target_extent = ref.spec.shape[ax]
+        # Verify all terms share identical target spec and compatible non-axis source indices.
+        ref_src = ref.inputs[0]
+        ref_prefix = ref_src.spec.indices[:ax]
+        ref_suffix = ref_src.spec.indices[ax + 1 :]
+        if any(
+            operands[p].spec.indices != ref.spec.indices
+            or operands[p].spec.dtype != ref.spec.dtype
+            or operands[p].inputs[0].spec.dtype != ref.spec.dtype
+            or operands[p].inputs[0].spec.indices[:ax] != ref_prefix
+            or operands[p].inputs[0].spec.indices[ax + 1 :] != ref_suffix
+            for p in indices
+        ):
+            continue
+        ordered = sorted(indices, key=lambda p: int(operands[p].attrs["positions"][0]))
+        cursor = 0
+        exact_partition = True
+        for p in ordered:
+            sa_positions = operands[p].attrs["positions"]
+            if int(sa_positions[0]) != cursor:
+                exact_partition = False
+                break
+            cursor += len(sa_positions)
+        if not exact_partition or cursor != target_extent:
+            continue
+        concat_node = concat(
+            tuple(operands[p].inputs[0] for p in ordered),
+            ax,
+            ref.spec.indices[ax],
+        )
+        if unwrapped is not None:
+            for p in ordered:
+                unwrapped.add(operands[p])
+        first_pos = min(indices)
+        replaced_positions.update(indices)
+        insertions[first_pos] = concat_node
+
+    if not replaced_positions:
+        return operands, coefficients
+    new_operands: list[Node] = []
+    new_coeffs: list[Fraction] = []
+    for pos, (op_node, coeff) in enumerate(zip(operands, coefficients, strict=True)):
+        if pos in insertions:
+            new_operands.append(insertions[pos])
+            new_coeffs.append(Fraction(1))
+        elif pos not in replaced_positions:
+            new_operands.append(op_node)
+            new_coeffs.append(coeff)
+    return new_operands, new_coeffs
+
+
 def _combine(terms: typing.Any, *, unwrapped: set[Node] | None = None) -> Node | None:
     """Exact ordered sum of non-None terms; None means identically zero.
 
@@ -189,6 +284,11 @@ def _combine(terms: typing.Any, *, unwrapped: set[Node] | None = None) -> Node |
         else:
             operands.append(term)
             coefficients.append(Fraction(1))
+    operands, coefficients = _try_collapse_disjoint_scatter_adds(
+        operands, coefficients, unwrapped=unwrapped
+    )
+    if len(operands) == 1 and coefficients[0] == 1:
+        return operands[0]
     return add(*operands, coefficients=tuple(coefficients))
 
 

@@ -25,6 +25,7 @@ from .dynamic_symbolic import (
     _sym_product,
     _sym_strides,
 )
+from .gemm_lowering import match_direct_gemm_axes
 from .rational_power import emit_rational_power_statements
 
 
@@ -219,8 +220,6 @@ def _is_cublas_gemm_step(
             return False
         if plan.steps[ch].virtual or ch in uniform_constants:
             return False
-        if node_invariant_widths is not None and ch in node_invariant_widths:
-            return False
     kind = str(getattr(step, "gemm", ""))
     if not kind.startswith("direct-"):
         return False
@@ -236,6 +235,10 @@ def _is_cublas_gemm_step(
     )
     if swapped:
         m_dim, n_dim = n_dim, m_dim
+    a_niw = node_invariant_widths is not None and a_step in node_invariant_widths
+    b_niw = node_invariant_widths is not None and b_step in node_invariant_widths
+    if b_dim.is_static and (a_niw or b_niw):
+        return False
     # Case 1: unbatched (B=1) -> cublasGemmEx.
     #   1a: dynamic M, static N & K (forward / activation-grad projections).
     #   1b: static M & N, dynamic K (training weight-gradient contractions A^T @ B
@@ -299,18 +302,178 @@ def _is_cublas_gemm_step(
     # warp-per-row NodeLocal kernels instead of falling back to low-occupancy align1 WMMA
     # + 2x FP32->FP16 cast launches.
     if not b_dim.is_static and m_dim.is_static and n_dim.is_static and k_dim.is_static:
+        if a_niw and b_niw:
+            return False
         if _sym_product(sym_shapes[a_step]) != SymDim(
             b_dim.sym, b_dim.factor * m_dim.factor * k_dim.factor
         ) or _sym_product(sym_shapes[b_step]) != SymDim(
             b_dim.sym, b_dim.factor * k_dim.factor * n_dim.factor
         ):
             return False
+        if a_niw or b_niw:
+            # Broadcast-batched (N, M, K) @ (K, N_out) via stride=0 on the
+            # node-invariant operand (stored once in static_arena).
+            return (
+                min(m_dim.factor, n_dim.factor, k_dim.factor) >= 4
+                and (m_dim.factor * n_dim.factor * k_dim.factor) >= 4096
+            )
         return (
             min(m_dim.factor, n_dim.factor, k_dim.factor) >= 16
             and (m_dim.factor * n_dim.factor * k_dim.factor) >= 4096
         )
     return False
 
+
+
+@dataclass(frozen=True)
+class _BroadcastBatchedGemm:
+    """Direct strided-batched GEMM where one operand is unbatched (stride=0).
+
+    Represents row-major ``C[B, M, N] = alpha * op(A) @ op(B)`` where ``B`` is
+    a leading dynamic batch axis present on ``C`` and on exactly one of ``A``
+    or ``B``, while the other operand is static and broadcast across all ``B``
+    slices via ``stride = 0`` in ``cublasGemmStridedBatchedEx``.
+    """
+
+    a_step: int
+    b_step: int
+    trans_a: bool
+    trans_b: bool
+    a_batched: bool
+    b_batched: bool
+    b_dim: SymDim
+    m_dim: SymDim
+    n_dim: SymDim
+    k_dim: SymDim
+    alpha: float
+
+
+def _match_broadcast_batched_gemm(
+    plan: typing.Any,
+    i: int,
+    sym_shapes: list[tuple[SymDim, ...]],
+    absorbed: frozenset[int],
+    *,
+    uniform_constants: typing.Mapping[int, typing.Any]
+    | typing.AbstractSet[int] = frozenset(),
+    node_invariant_widths: typing.Mapping[int, int] | None = None,
+) -> _BroadcastBatchedGemm | None:
+    """Match a binary einsum with a leading dynamic batch on one operand to cuBLAS."""
+    step = plan.steps[i]
+    if step.virtual or i in absorbed or step.node.op != "einsum":
+        return None
+    if len(step.inputs) != 2 or step.node.spec.dtype not in ("float32", "float64"):
+        return None
+    in0, in1 = step.inputs
+    for ch in (in0, in1):
+        if plan.steps[ch].node.spec.dtype != step.node.spec.dtype:
+            return None
+        if plan.steps[ch].virtual or ch in uniform_constants:
+            return None
+        if node_invariant_widths is not None and ch in node_invariant_widths:
+            return None
+    a_lbls, b_lbls = step.node.attrs["labels"]
+    out_lbls = tuple(step.node.attrs["output"])
+    if len(set(a_lbls)) != len(a_lbls) or len(set(b_lbls)) != len(b_lbls):
+        return None
+    a_set, b_set, out_set = set(a_lbls), set(b_lbls), set(out_lbls)
+    if (a_set ^ b_set) - out_set:
+        return None
+    common = a_set & b_set
+    k_set = common - out_set
+    if not k_set:
+        return None
+
+    # Identify leading dynamic batch prefix on output that belongs to exactly one operand.
+    out_shape = sym_shapes[i]
+    if not out_shape or out_shape[0].is_static:
+        return None
+    b_lbl = out_lbls[0]
+    b_dim = out_shape[0]
+    if b_lbl in common:
+        return None
+    in0_batched = b_lbl in a_set
+    in1_batched = b_lbl in b_set
+    if in0_batched == in1_batched:
+        return None
+    if in0_batched and a_lbls[0] != b_lbl:
+        return None
+    if in1_batched and b_lbls[0] != b_lbl:
+        return None
+
+    # Strip the leading dynamic batch axis and verify all remaining dims are static.
+    rem_a = a_lbls[1:] if in0_batched else a_lbls
+    rem_b = b_lbls[1:] if in1_batched else b_lbls
+    rem_c = out_lbls[1:]
+    rem_sh_a = sym_shapes[in0][1:] if in0_batched else sym_shapes[in0]
+    rem_sh_b = sym_shapes[in1][1:] if in1_batched else sym_shapes[in1]
+    rem_sh_c = out_shape[1:]
+    if not (
+        all(d.is_static for d in rem_sh_a)
+        and all(d.is_static for d in rem_sh_b)
+        and all(d.is_static for d in rem_sh_c)
+    ):
+        return None
+
+    rem_a_set, rem_b_set = set(rem_a), set(rem_b)
+    m_lbls = tuple(l for l in rem_c if l in rem_a_set - rem_b_set)
+    n_lbls = tuple(l for l in rem_c if l in rem_b_set - rem_a_set)
+    k_lbls = tuple(l for l in rem_a if l in k_set)
+    if not m_lbls or not n_lbls or not k_lbls:
+        return None
+    if (rem_a_set & rem_b_set) != k_set:
+        return None
+
+    matched = match_direct_gemm_axes(
+        rem_a,
+        rem_b,
+        rem_c,
+        (),
+        m_lbls,
+        n_lbls,
+        k_lbls,
+        allow_swap=True,
+    )
+    if matched is None:
+        return None
+    swapped, left_trans, right_trans, _b_ord, left_rows, right_cols, k_ord = matched
+    dim_map: dict[int, int] = {}
+    for l, d in zip(rem_a, rem_sh_a, strict=True):
+        dim_map[l] = int(d.factor)
+    for l, d in zip(rem_b, rem_sh_b, strict=True):
+        dim_map[l] = int(d.factor)
+    m_val = 1
+    for l in left_rows:
+        m_val *= dim_map[l]
+    n_val = 1
+    for l in right_cols:
+        n_val *= dim_map[l]
+    k_val = 1
+    for l in k_ord:
+        k_val *= dim_map[l]
+    if min(m_val, n_val, k_val) < 4 or (m_val * n_val * k_val) < 1024:
+        return None
+
+    if swapped:
+        a_step, b_step = in1, in0
+        a_batched, b_batched = in1_batched, in0_batched
+    else:
+        a_step, b_step = in0, in1
+        a_batched, b_batched = in0_batched, in1_batched
+    alpha = scalar_type(step.node.spec.dtype).coefficient(step.node.attrs["coefficient"])
+    return _BroadcastBatchedGemm(
+        a_step=a_step,
+        b_step=b_step,
+        trans_a=left_trans,
+        trans_b=right_trans,
+        a_batched=a_batched,
+        b_batched=b_batched,
+        b_dim=b_dim,
+        m_dim=SymDim(None, m_val),
+        n_dim=SymDim(None, n_val),
+        k_dim=SymDim(None, k_val),
+        alpha=alpha,
+    )
 
 
 def _collect_virtual_deps(plan: typing.Any, root: int) -> list[int]:
@@ -607,6 +770,34 @@ def _pack_smem_intervals(
                 return False
         return True
 
+    # Track direct consumers inside `steps` for safe single-use gather inlining.
+    single_consumer_map: dict[int, int] = {}
+    for s_c in steps:
+        for d_c in (s_c, *_collect_virtual_deps(plan, s_c)):
+            for ch_c in plan.steps[d_c].inputs:
+                if not plan.steps[ch_c].virtual and ch_c in last_pos:
+                    single_consumer_map[ch_c] = s_c
+
+    inline_gather_consumer_ops = frozenset(
+        (
+            "add",
+            "multiply",
+            "divide",
+            "scaled_bilinear",
+            "where",
+            "cast",
+            "neg",
+            "abs",
+            "exp",
+            "log",
+            "sqrt",
+            "tanh",
+            "sin",
+            "cos",
+            "atan2",
+        )
+    )
+
     alias_root: dict[int, int] = {}
     inline_steps: set[int] = set()
     for s in steps:
@@ -633,6 +824,18 @@ def _pack_smem_intervals(
                 range(positions[0], positions[0] + len(positions))
             ):
                 inline_steps.add(s)
+        elif (
+            op == "runtime_indexed_select"
+            and use_count.get(s, 0) == 1
+            and s in single_consumer_map
+            and plan.steps[single_consumer_map[s]].node.op in inline_gather_consumer_ops
+            and _sym_product(sym_shapes[single_consumer_map[s]])
+            == _sym_product(sym_shapes[s])
+        ):
+            # Single-use cross-symbol gather fed directly into a same-width
+            # elementwise op (e.g. h_src + h_dst): inline into the consumer to
+            # avoid allocating redundant wide SMEM buffers and halving occupancy.
+            inline_steps.add(s)
         elif _is_tiny_inline_ew(s):
             inline_steps.add(s)
 
