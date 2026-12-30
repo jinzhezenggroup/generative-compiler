@@ -340,9 +340,7 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
     # Use 64x64 with a dynamic M axis so the CUDA backend lowers to real cuBLAS
     # Tensor Core GEMMs (CUDA_R_16F / CUDA_R_16BF / CUDA_R_32F).
     sz = 64
-    prog = _build_scaled_gemm_energy_program(
-        sz, sz, sz, scale_num=1, scale_den=sz * sz
-    )
+    prog = _build_scaled_gemm_energy_program(sz, sz, sz, scale_num=1, scale_den=sz * sz)
     dyn_axes = {"x": {0: "M"}}
     sym_order = ("M",)
     w_ones = np.zeros((sz, sz), dtype=np.float32)
@@ -400,9 +398,9 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
         runners.append(gpu_rec_cancel)
         e_gpu_rec_cancel = float(
             np.asarray(
-                gpu_rec_cancel.run(
-                    {"x": x_cancel, "w": w_ones}, sym_extents={"M": sz}
-                )["energy"]
+                gpu_rec_cancel.run({"x": x_cancel, "w": w_ones}, sym_extents={"M": sz})[
+                    "energy"
+                ]
             )
         )
         assert np.isfinite(e_gpu_rec_cancel)
@@ -426,9 +424,7 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
 
         e_gpu_ovf_fp16 = float(
             np.asarray(
-                gpu_fp16.run({"x": x_ovf, "w": w_ones}, sym_extents={"M": sz})[
-                    "energy"
-                ]
+                gpu_fp16.run({"x": x_ovf, "w": w_ones}, sym_extents={"M": sz})["energy"]
             )
         )
         assert (not np.isfinite(e_gpu_ovf_fp16)) or abs(e_gpu_ovf_fp16 - ref_ovf) > 0.5
@@ -461,9 +457,7 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
             x_bf16[:, 1] = -256.0
             x_bf16[:, 2] = 65536.0
             ref_bf16 = float(
-                np.asarray(
-                    execute(prog, {"x": x_bf16, "w": w_ones}).outputs["energy"]
-                )
+                np.asarray(execute(prog, {"x": x_bf16, "w": w_ones}).outputs["energy"])
             )
             plan_bf16 = synthesize_mixed_precision_plan(
                 prog,
@@ -536,7 +530,9 @@ def _make_issue71_radial_mlp(scale: float = 2.3, *, use_src_idx: bool = False):
     """Build a smooth 1D radial MLP MLIP that intentionally ignores ``dst_type``."""
     rcut = 5.0
     w1 = np.array([[0.8, -0.6, 0.5, -0.4]], dtype=np.float32)
-    w2 = np.array([[0.3], [-0.25], [0.2], [-0.15]], dtype=np.float32) * np.float32(scale)
+    w2 = np.array([[0.3], [-0.25], [0.2], [-0.15]], dtype=np.float32) * np.float32(
+        scale
+    )
 
     def _energy_fn(g: EdgeGraphInputs):
         tr = g.tracer
@@ -636,9 +632,7 @@ def test_issue71_atomic_force_assembly_constructive_cancellation_and_fd_parity()
     # Constructive accumulation on repeated indices: 3 edges (dst=0, src=1)
     dst = np.array([0, 0, 0], dtype=np.int64)
     src = np.array([1, 1, 1], dtype=np.int64)
-    dg = np.array(
-        [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64
-    )
+    dg = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
     f_con = _assemble_atomic_forces(dg, dst, src, n_atoms=3)
     np.testing.assert_allclose(f_con[0], [3.0, 0.0, 0.0])
     np.testing.assert_allclose(f_con[1], [-3.0, 0.0, 0.0])
@@ -702,9 +696,7 @@ def test_issue71_include_src_idx_modes_preserve_model_inputs(
 ) -> None:
     """Verify both ``include_src_idx=False`` and ``include_src_idx=True`` assemble
     full signed atomic forces without adding unused runtime inputs to the model."""
-    energy_fn, rcut = _make_issue71_radial_mlp(
-        scale=1.5, use_src_idx=include_src_idx
-    )
+    energy_fn, rcut = _make_issue71_radial_mlp(scale=1.5, use_src_idx=include_src_idx)
     rep = auto_compress_edge_mlip(
         energy_fn,
         rcut=rcut,
@@ -811,7 +803,9 @@ def test_issue70_fp32_gemm_accum_dtype_does_not_mask_fp32_error() -> None:
     w_in = input_tensor("w", TensorSpec((k_sp, j_sp), dtype="float32", role="input"))
     y = einsum("ik,kj->ij", x_in, w_in)
     scale = broadcast(
-        constant((Fraction(100000, 1),), TensorSpec((), dtype="float32", role="constant")),
+        constant(
+            (Fraction(100000, 1),), TensorSpec((), dtype="float32", role="constant")
+        ),
         (i_sp, j_sp),
         (),
     )
@@ -894,7 +888,9 @@ def test_issue70_incomparable_fp16_and_bf16_gemms_reconcile_assignments() -> Non
     w2 = input_tensor("w2", TensorSpec((k_sp, j_sp), dtype="float32", role="input"))
     y1 = einsum("ik,kj->ij", x1, w1)
     y2 = einsum("ik,kj->ij", x2, w2)
-    scale = constant((Fraction(1, 256),), TensorSpec((), dtype="float32", role="constant"))
+    scale = constant(
+        (Fraction(1, 256),), TensorSpec((), dtype="float32", role="constant")
+    )
     energy = multiply(reduce_sum(add(y1, y2), axes=(0, 1)), scale)
     prog = Program({"energy": energy})
 
@@ -1101,4 +1097,3 @@ def test_issue71_best_rejected_ranks_by_normalized_tolerance_ratio() -> None:
     assert rep_both.best_rejected_energy_err == pytest.approx(
         min(rep_16.best_rejected_energy_err, rep_64.best_rejected_energy_err), rel=1e-12
     )
-

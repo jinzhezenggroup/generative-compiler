@@ -465,13 +465,14 @@ def _eval_einsum_abs_and_ref_f64(
             abs_args.extend((np.abs(v64), list(labels)))
         out_labels = list(a["output"])
         ref_out = (
-            np.asarray(np.einsum(*ref_args, out_labels, optimize=False), dtype=np.float64)
+            np.asarray(
+                np.einsum(*ref_args, out_labels, optimize=False), dtype=np.float64
+            )
             * coeff
         )
-        abs_out = (
-            np.asarray(np.einsum(*abs_args, out_labels, optimize=False), dtype=np.float64)
-            * abs(coeff)
-        )
+        abs_out = np.asarray(
+            np.einsum(*abs_args, out_labels, optimize=False), dtype=np.float64
+        ) * abs(coeff)
         return ref_out, abs_out
 
     # grouped_einsum: operands = (lhs, rhs, offsets)
@@ -503,17 +504,14 @@ def _eval_einsum_abs_and_ref_f64(
                 )
                 * coeff
             )
-            abs_out[group] = (
-                np.einsum(
-                    abs_lhs64[start:stop],
-                    lhs_idx,
-                    abs_rhs64[start:stop],
-                    rhs_idx,
-                    out_labels,
-                    optimize=False,
-                )
-                * abs(coeff)
-            )
+            abs_out[group] = np.einsum(
+                abs_lhs64[start:stop],
+                lhs_idx,
+                abs_rhs64[start:stop],
+                rhs_idx,
+                out_labels,
+                optimize=False,
+            ) * abs(coeff)
     return ref_out, abs_out
 
 
@@ -535,7 +533,9 @@ def _eval_einsum_simulated(
     silently upgrading FP32 GEMMs to FP64). Returns ``None`` if any operand or
     contraction output overflows or becomes non-finite.
     """
-    del accum_dtype  # Scoped to reduction ops; GEMM precision controls contraction dtype.
+    del (
+        accum_dtype
+    )  # Scoped to reduction ops; GEMM precision controls contraction dtype.
     a = node.attrs
     is_grouped = node.op == "grouped_einsum"
     float_ops = operands[:2] if is_grouped else operands
@@ -1292,7 +1292,9 @@ def synthesize_mixed_precision_plan(
                 break
             if sim_outs is None:
                 did_validate = True
-                escalation_notes.append(f"{cand_gemm}/{cand_accum} rejected ({sim_err})")
+                escalation_notes.append(
+                    f"{cand_gemm}/{cand_accum} rejected ({sim_err})"
+                )
                 continue
             did_validate = True
             passed, e_err, f_err, m_err, out_errs, fail_reasons = (
@@ -1368,9 +1370,7 @@ def synthesize_mixed_precision_plan(
             f"energy_err={measured_e_err:.2e} (tol={target_energy_tol:.2e})"
         )
     if measured_f_err is not None:
-        err_parts.append(
-            f"force_err={measured_f_err:.2e} (tol={target_force_tol:.2e})"
-        )
+        err_parts.append(f"force_err={measured_f_err:.2e} (tol={target_force_tol:.2e})")
     if not err_parts and measured_max_err is not None:
         err_parts.append(f"max_out_err={measured_max_err:.2e}")
     err_summary = ", ".join(err_parts) if err_parts else "no floating-point outputs"
