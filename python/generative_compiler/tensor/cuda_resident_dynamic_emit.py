@@ -78,6 +78,12 @@ from .cuda_dynamic_edge_fusion import (
     emit_factorized_csr_edge_kernels,
     match_factorized_csr_edge_regions,
 )
+from .cuda_dynamic_edge_gemm_csr import (
+    EdgeGemmCsrDiagnostic,
+    EdgeGemmCsrMatch,
+    emit_edge_gemm_csr_kernels,
+    match_edge_gemm_csr,
+)
 from .cuda_dynamic_mlp_fusion import (
     FusedFp32MlpMatch,
     FusedMlpSelectionDecision,
@@ -959,8 +965,11 @@ def emit_cuda_resident_dynamic_source(
         bss_matches = [m for m in bss_matches if m.n_m <= 32]
 
     # 1c. Pass 3: General E-axis dematerialization & symbolic rematerialization for
-    #     arbitrary non-BSS edge-update + scatter graphs (Morse/Yukawa/LJ/SchNet-style).
+    #     arbitrary non-BSS edge-update + scatter graphs (Morse/Yukawa/LJ/SchNet-style),
+    #     plus Issue #78 fused small static-weight per-edge GEMM + CSR reduction (+ VJP).
     edge_demat_match: GeneralEdgeDematMatch | None = None
+    edge_gemm_csr_match: EdgeGemmCsrMatch | None = None
+    edge_gemm_csr_diag: EdgeGemmCsrDiagnostic | None = None
     if (
         enable_csr_edge_fusion
         and csr_match is None
@@ -977,6 +986,24 @@ def emit_cuda_resident_dynamic_source(
             static_offsets=static_offsets,
             mutable_static_steps=mutable_static_steps,
         )
+        if edge_demat_match is None:
+            edge_gemm_csr_match, edge_gemm_csr_diag = match_edge_gemm_csr(
+                plan,
+                sym_shapes,
+                excluded_steps=csr_absorbed,
+                static_names=static_names,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                mutable_static_steps=mutable_static_steps,
+                trace_extents=trace_extents,
+            )
+    elif not enable_csr_edge_fusion and "N" in sym_ids and "E" in sym_ids:
+        edge_gemm_csr_diag = EdgeGemmCsrDiagnostic(
+            matched=False,
+            candidate_seen=False,
+            rejection_reason="csr_edge_fusion_disabled",
+            rejection_detail="enable_csr_edge_fusion=False disabled fused edge-GEMM-CSR lowering.",
+        )
 
     bss_absorbed: frozenset[int] = (
         bss_inline_match.all_absorbed_e_steps
@@ -984,7 +1011,11 @@ def emit_cuda_resident_dynamic_source(
         else (
             edge_demat_match.all_absorbed_e_steps
             if edge_demat_match is not None
-            else frozenset().union(*(m.absorbed_steps for m in bss_matches))
+            else (
+                edge_gemm_csr_match.all_absorbed_e_steps
+                if edge_gemm_csr_match is not None
+                else frozenset().union(*(m.absorbed_steps for m in bss_matches))
+            )
         )
     )
     bss_bwd_skip_steps: set[int] = set()
@@ -1001,6 +1032,16 @@ def emit_cuda_resident_dynamic_source(
             bss_hbm_keep.add(edge_demat_match.d_out_step)
             if plan.steps[edge_demat_match.d_out_step].virtual:
                 force_materialize_steps.add(edge_demat_match.d_out_step)
+    elif edge_gemm_csr_match is not None:
+        bss_hbm_keep.add(edge_gemm_csr_match.fwd_scatter_step)
+        if edge_gemm_csr_match.d_out_step is not None:
+            bss_hbm_keep.add(edge_gemm_csr_match.d_out_step)
+            if plan.steps[edge_gemm_csr_match.d_out_step].virtual:
+                force_materialize_steps.add(edge_gemm_csr_match.d_out_step)
+        if edge_gemm_csr_match.edge_grad_step is not None:
+            # Keep public edge_grad output slot for direct dynamic execution
+            # (zero bytes when MLIP bridge prepares E=0 with kCsrFused=1).
+            bss_hbm_keep.add(edge_gemm_csr_match.edge_grad_step)
     else:
         for bm in bss_matches:
             bss_hbm_keep.update(
@@ -1249,6 +1290,11 @@ def emit_cuda_resident_dynamic_source(
         csr_barriers = csr_barriers | frozenset(
             (edge_demat_match.fwd_scatter_step, edge_demat_match.edge_grad_step)
         )
+    if edge_gemm_csr_match is not None:
+        eg_barriers = [edge_gemm_csr_match.fwd_scatter_step]
+        if edge_gemm_csr_match.edge_grad_step is not None:
+            eg_barriers.append(edge_gemm_csr_match.edge_grad_step)
+        csr_barriers = csr_barriers | frozenset(eg_barriers)
 
     # 3a-0. Cross-symbol runtime_indexed_select virtualization:
     #       When a materialized gather expands a smaller table (e.g. (N, W) or static)
@@ -3317,6 +3363,16 @@ def emit_cuda_resident_dynamic_source(
             slot_last[edge_demat_match.d_out_step] = max(
                 slot_last[edge_demat_match.d_out_step], edge_demat_match.edge_grad_step
             )
+    elif edge_gemm_csr_match is not None:
+        if (
+            edge_gemm_csr_match.edge_grad_step is not None
+            and edge_gemm_csr_match.d_out_step is not None
+            and edge_gemm_csr_match.d_out_step in slot_last
+        ):
+            slot_last[edge_gemm_csr_match.d_out_step] = max(
+                slot_last[edge_gemm_csr_match.d_out_step],
+                edge_gemm_csr_match.edge_grad_step,
+            )
     else:
         for bm in bss_matches:
             for s_in in (
@@ -3902,6 +3958,51 @@ def emit_cuda_resident_dynamic_source(
         kernel_defs.append(ed_code)
         bss_fwd_launch_by_step[edge_demat_match.fwd_scatter_step] = ed_fwd
         bss_bwd_launch_by_step[edge_demat_match.edge_grad_step] = ed_bwd
+    elif edge_gemm_csr_match is not None:
+        eg_code, eg_fwd, eg_bwd = emit_edge_gemm_csr_kernels(
+            edge_gemm_csr_match,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            prefix=prefix,
+            sym_n_id=sym_ids["N"],
+            sym_e_id=sym_ids["E"],
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            edge_vec_dyn_slot=dyn_slot_id[edge_gemm_csr_match.edge_vec_step],
+            dst_idx_dyn_slot=dyn_slot_id[edge_gemm_csr_match.dst_idx_step],
+            dst_type_e_dyn_slot=(
+                dyn_slot_id[edge_gemm_csr_match.dst_type_e_step]
+                if edge_gemm_csr_match.dst_type_e_step is not None
+                and edge_gemm_csr_match.dst_type_e_step in dyn_slot_id
+                else None
+            ),
+            src_type_e_dyn_slot=(
+                dyn_slot_id[edge_gemm_csr_match.src_type_e_step]
+                if edge_gemm_csr_match.src_type_e_step is not None
+                and edge_gemm_csr_match.src_type_e_step in dyn_slot_id
+                else None
+            ),
+            fwd_out_dyn_slot=dyn_slot_id[edge_gemm_csr_match.fwd_scatter_step],
+            bwd_in_dyn_slot=(
+                dyn_slot_id[edge_gemm_csr_match.d_out_step]
+                if edge_gemm_csr_match.d_out_step is not None
+                else None
+            ),
+            edge_grad_dyn_slot=(
+                dyn_slot_id[edge_gemm_csr_match.edge_grad_step]
+                if edge_gemm_csr_match.edge_grad_step is not None
+                and edge_gemm_csr_match.edge_grad_step in dyn_slot_id
+                else None
+            ),
+        )
+        kernel_defs.append(eg_code)
+        bss_fwd_launch_by_step[edge_gemm_csr_match.fwd_scatter_step] = eg_fwd
+        if edge_gemm_csr_match.edge_grad_step is not None and eg_bwd is not None:
+            bss_bwd_launch_by_step[edge_gemm_csr_match.edge_grad_step] = eg_bwd
+        # Enable GPU auto-CSR construction for direct dynamic execution mode
+        # (skipped at runtime whenever ctx->csr.d_row_ptr is provided by MLIP bridge).
+        uses_auto_csr = True
+        auto_csr_dst_idx_slot = dyn_slot_id[edge_gemm_csr_match.dst_idx_step]
     else:
         for bm in bss_matches:
             h_tab_dyn = (
@@ -6077,7 +6178,21 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     if s is not None and s in dyn_slot_id
                 ]
                 if bm_f is not None
-                else []
+                else (
+                    [
+                        dyn_slot_id[s]
+                        for s in (
+                            edge_gemm_csr_match.edge_vec_step,
+                            edge_gemm_csr_match.dst_idx_step,
+                            edge_gemm_csr_match.dst_type_e_step,
+                            edge_gemm_csr_match.src_type_e_step,
+                        )
+                        if s is not None and s in dyn_slot_id
+                    ]
+                    if edge_gemm_csr_match is not None
+                    and edge_gemm_csr_match.fwd_scatter_step == i
+                    else []
+                )
             )
             w_bm = [dyn_slot_id[i]] if i in dyn_slot_id else []
             _add_eval(
@@ -6122,6 +6237,22 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     else []
                 )
                 w_bm = []
+            elif (
+                edge_gemm_csr_match is not None
+                and edge_gemm_csr_match.edge_grad_step == i
+            ):
+                r_bm = [
+                    dyn_slot_id[s]
+                    for s in (
+                        edge_gemm_csr_match.d_out_step,
+                        edge_gemm_csr_match.edge_vec_step,
+                        edge_gemm_csr_match.dst_idx_step,
+                        edge_gemm_csr_match.dst_type_e_step,
+                        edge_gemm_csr_match.src_type_e_step,
+                    )
+                    if s is not None and s in dyn_slot_id
+                ]
+                w_bm = [dyn_slot_id[i]] if i in dyn_slot_id else []
             else:
                 r_bm = []
                 w_bm = []
@@ -11301,17 +11432,51 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
             (csr_match is not None)
             or (bss_inline_match is not None)
             or (edge_demat_match is not None)
+            or (
+                edge_gemm_csr_match is not None
+                and edge_gemm_csr_match.supports_csr_x4_bridge
+            )
         ),
         "bilinear_spline_scatter_count": len(bss_matches),
         "bss_inline_edge_fused": bss_inline_match is not None,
-        "edge_demat_fused": edge_demat_match is not None,
+        "edge_demat_fused": (
+            (edge_demat_match is not None) or (edge_gemm_csr_match is not None)
+        ),
         "edge_demat_saved_e_slots": (
-            edge_demat_match.cost.saved_e_slots if edge_demat_match is not None else 0
+            edge_demat_match.cost.saved_e_slots
+            if edge_demat_match is not None
+            else (
+                edge_gemm_csr_match.cost.saved_e_slots
+                if edge_gemm_csr_match is not None
+                else 0
+            )
         ),
         "edge_demat_saved_bytes_per_edge": (
             edge_demat_match.cost.saved_bytes_per_edge
             if edge_demat_match is not None
-            else 0
+            else (
+                edge_gemm_csr_match.cost.saved_bytes_per_edge
+                if edge_gemm_csr_match is not None
+                else 0
+            )
+        ),
+        "edge_gemm_csr_fused": edge_gemm_csr_match is not None,
+        "edge_gemm_csr_rejection_reason": (
+            edge_gemm_csr_diag.rejection_reason
+            if edge_gemm_csr_diag is not None
+            else None
+        ),
+        "edge_gemm_csr_cost": (
+            edge_gemm_csr_match.cost.to_manifest_dict()
+            if edge_gemm_csr_match is not None
+            else (
+                edge_gemm_csr_diag.cost.to_manifest_dict()
+                if (
+                    edge_gemm_csr_diag is not None
+                    and edge_gemm_csr_diag.cost is not None
+                )
+                else None
+            )
         ),
         "fused_fp32_mlp": mlp_match is not None,
         "fused_mlp_implementation": (
