@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from fractions import Fraction
 
 import numpy as np
@@ -47,7 +48,19 @@ from generative_compiler.tensor.cuda_panel_adjoint_tile import (
     PanelAdjointTile,
     emit_panel_adjoint_tile_support,
 )
-from generative_compiler.tensor.native_jit import compile_and_load
+from generative_compiler.tensor.native_jit import _find_nvcc, compile_and_load
+
+
+def _has_real_cuda_gpu() -> bool:
+    """Return True only when nvcc and an explicit Slurm/CUDA GPU allocation are available."""
+    if _find_nvcc() is None:
+        return False
+    return bool(
+        os.environ.get("SLURM_JOB_GPUS")
+        or os.environ.get("SLURM_STEP_GPUS")
+        or os.environ.get("GPU_DEVICE_ORDINAL")
+        or os.environ.get("GENERATIVEQC_TENSOR_CUDA_TEST") == "1"
+    )
 
 
 def test_alg009_and_alg010_canonical_tensor_optimize_and_reexports() -> None:
@@ -298,6 +311,10 @@ def test_fus008_generalized_mlp_activations_cuda_codegen(
 
 
 @pytest.mark.gpu
+@pytest.mark.skipif(
+    not _has_real_cuda_gpu(),
+    reason="requires nvcc and an allocated CUDA GPU (run via Slurm srun)",
+)
 @pytest.mark.parametrize(
     "activations",
     [
