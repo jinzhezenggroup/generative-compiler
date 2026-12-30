@@ -27,6 +27,7 @@ from ..mlip.spec import MlipModelSpec
 from .backend import (
     CoreAtenFxLowerer,
     _ensure_sym,
+    _fx_trace_compat_context,
     _require_torch,
     _tensor_ir_decompositions,
 )
@@ -141,15 +142,22 @@ def trace_torch_edge_mlip(
         dte: typing.Any,
         ste: typing.Any,
     ) -> typing.Any:
-        if arity >= 6:
-            return fn(ev, di, si, dt, dte, ste)
-        return fn(ev, di, si, dt)
+        with _fx_trace_compat_context(
+            torch,
+            specialize_static_int_scalars=True,
+            disallowed_placeholder_indices=frozenset({0}),
+        ):
+            if arity >= 6:
+                return fn(ev, di, si, dt, dte, ste)
+            return fn(ev, di, si, dt)
 
     with torch.no_grad():
         gm = make_fx(
             functionalize(_traced_entry),
             decomposition_table=_tensor_ir_decompositions(torch),
         )(ex_edge_vec, ex_dst_idx, ex_src_idx, ex_dst_type, ex_dst_type_e, ex_src_type_e)
+    gm.graph.eliminate_dead_code()
+    gm.recompile()
 
     tracer, edge_vec, dst_idx, src_idx, dst_type, dst_type_e, src_type_e = (
         init_edge_mlip_tracer(

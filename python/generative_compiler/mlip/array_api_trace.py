@@ -1676,16 +1676,79 @@ class ArrayApiTracer:
     ) -> SymbolicArray:
         return ns.min(self._as_vibe(x), axis=axis, keepdims=keepdims)
 
+    def _materialize_int64_slice(self, sl: _DeferredIntSlice) -> SymbolicArray | None:
+        """Lower a contiguous unit-step ``_DeferredIntSlice`` directly to TensorIR int64 views.
+
+        Avoids gathering the entire multi-dimensional index tensor (such as
+        ``edge_index`` of shape ``(2, E)``) only to discard unselected rows.
+        Returns ``None`` when the slice uses non-unit steps or a non-SymbolicArray
+        base so callers can fall back to commuting the slice after ``take``.
+        """
+        base = sl.base
+        if isinstance(base, _DeferredIntSlice):
+            base = self._materialize_int64_slice(base)
+        if not (isinstance(base, SymbolicArray) and base.dtype == "int64"):
+            return None
+        raw_keys = sl.key if isinstance(sl.key, tuple) else (sl.key,)
+        # Expand at most one Ellipsis into full-axis slices.
+        n_explicit = sum(1 for k in raw_keys if k is not None and k is not Ellipsis)
+        expanded: list[object] = []
+        ellipsis_seen = False
+        for k in raw_keys:
+            if k is Ellipsis:
+                if ellipsis_seen:
+                    return None
+                ellipsis_seen = True
+                expanded.extend([slice(None)] * (base.ndim - n_explicit))
+            else:
+                expanded.append(k)
+        ranges: list[tuple[int, int]] = []
+        ax = 0
+        for k in expanded:
+            if k is None:
+                continue
+            if ax >= base.ndim:
+                return None
+            dim = int(base.shape[ax])
+            if isinstance(k, (int, np.integer)) and not isinstance(k, builtins.bool):
+                idx = int(k)
+                if idx < 0:
+                    idx += dim
+                if not 0 <= idx < dim:
+                    return None
+                ranges.append((idx, idx + 1))
+            elif isinstance(k, slice):
+                if k.step not in (None, 1):
+                    return None
+                start, stop, _ = k.indices(dim)
+                ranges.append((start, stop))
+            else:
+                return None
+            ax += 1
+        while ax < base.ndim:
+            ranges.append((0, int(base.shape[ax])))
+            ax += 1
+        sliced = ns.slice(base, tuple(ranges))
+        if sliced.shape != sl.shape:
+            sliced = ns.reshape(sliced, sl.shape)
+        return sliced
+
     def take(
         self, x: object, indices: object, /, *, axis: int | None = None
     ) -> typing.Any:
         # Unwrap _DeferredIntMasked before gathering (runtime indices are pre-clamped valid).
         if isinstance(indices, _DeferredIntMasked):
             return self.take(x, indices.base, axis=axis)
-        # Commute _DeferredIntSlice: take(x, base[key], axis=pos) == take(x, base, axis=pos)[..., key, ...].
+        # Commute or materialize _DeferredIntSlice:
+        # - For int64 targets (e.g. node_types[edge_index[0]]), defer as _DeferredIntGather.
+        # - For floating targets on contiguous unit-step int64 slices (e.g. pos[edge_index[0]]),
+        #   materialize the TensorIR int64 slice+reshape directly to avoid gathering unused rows.
         if isinstance(indices, _DeferredIntSlice):
             if _is_int64_like(x):
                 return _DeferredIntGather(source=x, index=indices, shape=indices.shape)
+            mat_idx = self._materialize_int64_slice(indices)
+            if mat_idx is not None:
+                return self.take(x, mat_idx, axis=axis)
             val = self._as_vibe(x)
             pos = ns._take_axis(axis, val.ndim)
             gathered = self.take(val, indices.base, axis=pos)
@@ -1866,28 +1929,27 @@ class ArrayApiTracer:
                 return _DeferredIntGather(
                     source=x.source, index=aliased, shape=indices.shape
                 )
-            if isinstance(eff_idx, SymbolicArray) and eff_idx.ndim == 1:
+            if _is_int64_like(eff_idx):
                 return _DeferredIntGather(source=x, index=eff_idx, shape=indices.shape)
         if (
             isinstance(x, SymbolicArray)
             and x.dtype == "int64"
-            and isinstance(indices, (SymbolicArray, _DeferredIntGather))
+            and _is_int64_like(indices)
         ):
             pos = ns._take_axis(axis, x.ndim)
             if pos == 0 and x.ndim == 1:
-                if isinstance(indices, SymbolicArray) and indices.ndim == 1:
-                    return _DeferredIntGather(
-                        source=x, index=indices, shape=indices.shape
+                idx_shp = tuple(int(d) for d in typing.cast("typing.Any", indices).shape)
+                eff_idx = (
+                    indices.source
+                    if (
+                        isinstance(indices, _DeferredIntGather)
+                        and indices.index is None
+                        and isinstance(indices.source, SymbolicArray)
+                        and indices.source.ndim == 1
                     )
-                if (
-                    isinstance(indices, _DeferredIntGather)
-                    and indices.index is None
-                    and isinstance(indices.source, SymbolicArray)
-                    and indices.source.ndim == 1
-                ):
-                    return _DeferredIntGather(
-                        source=x, index=indices.source, shape=indices.shape
-                    )
+                    else indices
+                )
+                return _DeferredIntGather(source=x, index=eff_idx, shape=idx_shp)
         if isinstance(indices, _DeferredIntGather):
             if indices.index is None:
                 # Pure shape view over indices.source (e.g. (1, N) over (N,)).
@@ -2061,9 +2123,36 @@ class ArrayApiTracer:
         *,
         axis: int = 0,
     ) -> SymbolicArray:
+        if isinstance(indices, _DeferredIntMasked):
+            return self.scatter_add(target, indices.base, updates, axis=axis)
+        if isinstance(indices, _DeferredIntSlice):
+            mat_idx = self._materialize_int64_slice(indices)
+            if mat_idx is not None:
+                if mat_idx.ndim != 1:
+                    mat_idx = ns.reshape(mat_idx, (-1,))
+                return self.scatter_add(target, mat_idx, updates, axis=axis)
+        if isinstance(indices, _DeferredIntGather):
+            if indices.index is None:
+                return self.scatter_add(target, indices.source, updates, axis=axis)
+            # Commute composed scatter_add(dst, src_map[edge_idx], updates) into
+            # two associative scatter_adds so no int64 gather intermediate is needed.
+            tgt = self._as_vibe(target)
+            pos = ns._take_axis(axis, tgt.ndim)
+            src_len = int(typing.cast("typing.Any", indices.source).shape[0])
+            mid_shape = tgt.shape[:pos] + (src_len,) + tgt.shape[pos + 1 :]
+            mid = self.scatter_add(
+                self.zeros(mid_shape, dtype=tgt.dtype),
+                indices.index,
+                updates,
+                axis=pos,
+            )
+            return self.scatter_add(tgt, indices.source, mid, axis=pos)
+        idx_arr = self._as_vibe(indices)
+        if idx_arr.ndim != 1:
+            idx_arr = ns.reshape(idx_arr, (-1,))
         return ns.scatter_add(
             self._as_vibe(target),
-            self._as_vibe(indices),
+            idx_arr,
             self._as_vibe(updates),
             axis=axis,
         )
@@ -2080,9 +2169,22 @@ class ArrayApiTracer:
         # gradients; callers using scatter_max strictly as a gradient-invariant
         # shift (such as DPA4 softmax stabilization) must apply stop_gradient
         # explicitly so generic differentiable models never get silent zero forces.
+        if isinstance(indices, _DeferredIntMasked):
+            return self.scatter_max(target, indices.base, updates, axis=axis)
+        if isinstance(indices, _DeferredIntSlice):
+            mat_idx = self._materialize_int64_slice(indices)
+            if mat_idx is not None:
+                if mat_idx.ndim != 1:
+                    mat_idx = ns.reshape(mat_idx, (-1,))
+                return self.scatter_max(target, mat_idx, updates, axis=axis)
+        if isinstance(indices, _DeferredIntGather) and indices.index is None:
+            return self.scatter_max(target, indices.source, updates, axis=axis)
+        idx_arr = self._as_vibe(indices)
+        if idx_arr.ndim != 1:
+            idx_arr = ns.reshape(idx_arr, (-1,))
         return ns.scatter_max(
             self._as_vibe(target),
-            self._as_vibe(indices),
+            idx_arr,
             self._as_vibe(updates),
             axis=axis,
         )

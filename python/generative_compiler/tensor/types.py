@@ -203,9 +203,9 @@ class TensorSpec:
                 "bool TensorIR data must be general, non-differentiable, and symmetry-free"
             )
         if self.dtype == "int64":
-            if self.role not in ("input", "parameter"):
+            if self.role not in ("input", "parameter", "intermediate"):
                 raise ValueError(
-                    "int64 TensorIR values are immutable runtime control inputs"
+                    "int64 TensorIR values are immutable runtime control inputs or views"
                 )
             if (
                 self.representation != "general"

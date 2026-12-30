@@ -920,7 +920,7 @@ def _emit_prepared_cpu(
             raise ValueError(
                 "CPU lowering requires float64 or typed bool (with optional int64 control) semantics"
             )
-        if node.spec.dtype == "int64" and node.op != "input":
+        if node.spec.dtype == "int64" and node.op not in ({"input"} | BOOLEAN_VIEWS):
             raise ValueError(f"unsupported CPU int64 primitive: {node.op}")
         if node.spec.dtype == "bool" and node.op not in (
             {"input", "constant", "concat"} | BOOLEAN_VIEWS | COMPARISONS | LOGICAL_OPS

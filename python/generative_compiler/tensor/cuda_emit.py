@@ -545,7 +545,13 @@ def _value(
     """Emit scalar evaluation with each original arithmetic error boundary."""
     step = plan.steps[i]
     node, a, args = step.node, step.node.attrs, step.inputs
-    if node.spec.dtype == "int64":
+    if node.spec.dtype == "int64" and node.op not in (
+        "reshape",
+        "transpose",
+        "slice",
+        "broadcast",
+        "gather",
+    ):
         raise ValueError("int64 TensorIR controls are read-only CUDA inputs")
     shape = node.spec.shape
     c = [_coordinate("z", shape, axis) for axis in range(len(shape))]
@@ -602,7 +608,11 @@ def _value(
             zero = (
                 "static_cast<unsigned char>(0)"
                 if node.spec.dtype == "bool"
-                else scalar_type(node.spec.dtype).zero
+                else (
+                    "static_cast<I>(0)"
+                    if node.spec.dtype == "int64"
+                    else scalar_type(node.spec.dtype).zero
+                )
             )
             return f"return {zero};"
         source_shape = plan.steps[child].node.spec.shape

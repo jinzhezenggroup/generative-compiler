@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import operator
 import typing
+from contextlib import contextmanager
 from dataclasses import replace
 from fractions import Fraction
 
@@ -241,12 +242,14 @@ class CoreAtenFxLowerer:
             and cur[0] == "_expanded_int_idx"
         ):
             cur = cur[1]
-        while hasattr(cur, "source"):
+        # Only unwrap pure reshape views (`index is None`); never discard a real
+        # deferred gather (`index is not None`, e.g. `node_types[edge_index[0]]`).
+        while hasattr(cur, "source") and getattr(cur, "index", None) is None:
             cur = cur.source
         if _is_sym(cur):
             return cur
         if hasattr(cur, "shape"):
-            return self.tr.reshape(cur, (-1,))
+            return cur if len(cur.shape) == 1 else self.tr.reshape(cur, (-1,))
         return _ensure_sym(self.tr, cur, dtype="int64")
 
     def _handle_get_attr(self, val: typing.Any) -> typing.Any:
@@ -954,7 +957,20 @@ class CoreAtenFxLowerer:
             non_none = [(ax, ind) for ax, ind in enumerate(idx_list) if ind is not None]
             if len(non_none) == 1:
                 ax, ind = non_none[0]
-                return tr.take(x, self._unwrap_1d_idx(ind), axis=ax)
+                if (
+                    isinstance(ind, tuple)
+                    and len(ind) == 3
+                    and ind[0] == "_expanded_int_idx"
+                ):
+                    ind = ind[1]
+                # Preserve multi-dimensional index shapes (e.g. neighbor lists
+                # or deferred int64 gathers) instead of flattening them to 1D.
+                idx_arg = (
+                    ind
+                    if (hasattr(ind, "dtype") and str(ind.dtype) == "int64")
+                    else self._unwrap_1d_idx(ind)
+                )
+                return tr.take(x, idx_arg, axis=ax)
             if len(non_none) >= 2 and all(
                 id(ind) in self._const_int_vals for _, ind in non_none
             ):
@@ -1322,6 +1338,140 @@ def enable_differentiable_inputs(
     return Program(rebuilt.outputs, rebuilt.nodes)
 
 
+@contextmanager
+def _fx_trace_compat_context(
+    torch: typing.Any,
+    *,
+    specialize_static_int_scalars: bool = True,
+    disallowed_placeholder_indices: typing.AbstractSet[int] = frozenset(),
+) -> typing.Iterator[None]:
+    """Compatibility context for tracing unmodified PyTorch modules via ``make_fx(functionalize(fn))``.
+
+    1. Intercepts in-place ``Tensor.requires_grad_()`` as a no-op returning ``self``.
+       Unmodified MLIPs (such as ``mace-torch``'s ``prepare_graph``) call
+       ``positions.requires_grad_(True)`` inside ``forward()`` even when
+       ``compute_force=False``, which functorch's ``functionalize`` otherwise rejects.
+       TensorIR performs all differentiation symbolically post-trace.
+    2. When ``specialize_static_int_scalars=True`` (``tracing_mode="real"``),
+       intercepts ``aten._local_scalar_dense.default`` (``.item()``, ``int()``,
+       ``bool()``) and ``Tensor.tolist()`` on non-floating, non-complex tensors
+       whose FX proxy ancestors do not depend on any disallowed (floating,
+       complex, or differentiable) placeholder. This allows static graph-count
+       metadata checks (such as ``MatterSim``'s ``num_bonds`` / ``num_three_body``)
+       to specialize cleanly while continuing to reject data-dependent scalar
+       extraction from floating/differentiable tensors.
+    """
+    from torch.fx.experimental.proxy_tensor import (
+        ProxyTorchDispatchMode,
+        get_proxy_slot,
+    )
+    from torch.overrides import TorchFunctionMode
+    from torch.utils._python_dispatch import (
+        TorchDispatchMode,
+        _get_current_dispatch_mode_stack,
+    )
+
+    def _inspect_static_int_tensor(t: typing.Any) -> typing.Any | None:
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.is_floating_point()
+            or t.is_complex()
+        ):
+            return None
+        modes = [
+            m
+            for m in _get_current_dispatch_mode_stack()
+            if isinstance(m, ProxyTorchDispatchMode)
+        ]
+        with torch._C._DisableTorchDispatch():
+            layers: list[typing.Any] = []
+            cur: typing.Any = t
+            seen: set[int] = set()
+            while id(cur) not in seen:
+                seen.add(id(cur))
+                layers.append(cur)
+                if torch._C._functorch.is_functorch_wrapped_tensor(cur):
+                    cur = torch._C._functorch.get_unwrapped(cur)
+                elif hasattr(cur, "elem"):
+                    cur = cur.elem
+                elif torch._is_functional_tensor(cur):
+                    cur = torch._from_functional_tensor(cur)
+                else:
+                    break
+            real_t = layers[-1]
+            if isinstance(real_t, torch._subclasses.FakeTensor):
+                return None
+            proxy_nodes: list[typing.Any] = []
+            for mode in modes:
+                for layer in layers:
+                    slot = get_proxy_slot(layer, mode.tracer, None)
+                    if slot is not None:
+                        if hasattr(slot, "proxy") and hasattr(slot.proxy, "node"):
+                            proxy_nodes.append(slot.proxy.node)
+                        elif hasattr(slot, "node"):
+                            proxy_nodes.append(slot.node)
+            if proxy_nodes:
+                graph = proxy_nodes[0].graph
+                phs = [nd for nd in graph.nodes if nd.op == "placeholder"]
+                disallowed_nodes = {
+                    phs[i] for i in disallowed_placeholder_indices if i < len(phs)
+                }
+                visited: set[typing.Any] = set()
+                stack = list(proxy_nodes)
+                while stack:
+                    nd = stack.pop()
+                    if nd in visited:
+                        continue
+                    visited.add(nd)
+                    if nd in disallowed_nodes:
+                        return None
+                    stack.extend(nd.all_input_nodes)
+            return real_t
+
+    class _CompatFunctionMode(TorchFunctionMode):
+        def __torch_function__(
+            self,
+            func: typing.Any,
+            types: typing.Any,
+            args: tuple[typing.Any, ...] = (),
+            kwargs: dict[str, typing.Any] | None = None,
+        ) -> typing.Any:
+            if func is torch.Tensor.requires_grad_:
+                return args[0]
+            if (
+                specialize_static_int_scalars
+                and func is torch.Tensor.tolist
+                and args
+            ):
+                real_t = _inspect_static_int_tensor(args[0])
+                if real_t is not None:
+                    with torch._C._DisableTorchDispatch():
+                        return real_t.tolist()
+            return func(*args, **(kwargs or {}))
+
+    class _StaticIntScalarDispatchMode(TorchDispatchMode):
+        def __torch_dispatch__(
+            self,
+            func: typing.Any,
+            types: typing.Any,
+            args: tuple[typing.Any, ...] = (),
+            kwargs: dict[str, typing.Any] | None = None,
+        ) -> typing.Any:
+            if func is torch.ops.aten._local_scalar_dense.default and args:
+                real_t = _inspect_static_int_tensor(args[0])
+                if real_t is not None:
+                    with torch._C._DisableTorchDispatch():
+                        return func(real_t)
+            return func(*args, **(kwargs or {}))
+
+    if specialize_static_int_scalars:
+        with _CompatFunctionMode(), _StaticIntScalarDispatchMode():
+            yield
+    else:
+        with _CompatFunctionMode():
+            yield
+
+
 def lower_fx_to_tensor_ir(
     fn: typing.Callable[..., typing.Any],
     example_inputs: tuple[typing.Any, ...],
@@ -1333,20 +1483,92 @@ def lower_fx_to_tensor_ir(
         [ArrayApiTracer, dict[str, SymbolicArray]], typing.Sequence[SymbolicArray]
     ]
     | None = None,
+    tracing_mode: typing.Literal["real", "fake", "symbolic"] = "real",
+    static_inputs: typing.AbstractSet[str] = frozenset(),
 ) -> tuple[Program, ArrayApiTracer]:
-    """Capture a pure PyTorch function via ``make_fx(functionalize(fn))`` into TensorIR."""
+    """Capture a pure PyTorch function via ``make_fx(functionalize(fn))`` into TensorIR.
+
+    Parameters
+    ----------
+    tracing_mode:
+        Proxy-tensor tracing mode forwarded to ``torch.fx.experimental.proxy_tensor.make_fx``
+        (``"real"``, ``"fake"``, or ``"symbolic"``). Defaults to ``"real"``, which
+        also allows safe scalar-count specialization (``.item()`` / ``.tolist()``)
+        on non-differentiable integer/bool metadata tensors.
+    static_inputs:
+        Optional subset of ``input_names`` (disjoint from ``differentiable_inputs``)
+        to bind as concrete compile-time constants rather than traced placeholders,
+        allowing arbitrary Python metadata inspection during tracing.
+    """
     torch = _require_torch()
     from torch.func import functionalize
     from torch.fx.experimental.proxy_tensor import make_fx
 
+    if tracing_mode not in ("real", "fake", "symbolic"):
+        raise ValueError(
+            f"tracing_mode must be 'real', 'fake', or 'symbolic'; got {tracing_mode!r}"
+        )
+    if len(input_names) != len(example_inputs):
+        raise ValueError(
+            f"input_names length ({len(input_names)}) must match example_inputs length ({len(example_inputs)})"
+        )
+    unknown_static = set(static_inputs) - set(input_names)
+    if unknown_static:
+        raise ValueError(f"static_inputs contains unknown names: {sorted(unknown_static)}")
+    overlap = set(static_inputs) & set(differentiable_inputs)
+    if overlap:
+        raise ValueError(
+            f"static_inputs must be disjoint from differentiable_inputs: {sorted(overlap)}"
+        )
+
+    static_set = frozenset(static_inputs)
+    traced_positions = [
+        idx for idx, name in enumerate(input_names) if name not in static_set
+    ]
+    traced_names = [input_names[idx] for idx in traced_positions]
+    traced_examples = tuple(example_inputs[idx] for idx in traced_positions)
+
+    # Disallow specializing .item()/tolist() on any tensor derived from a
+    # differentiable, floating, or complex placeholder.
+    disallowed_ph_indices = {
+        pos
+        for pos, (name, ex) in enumerate(zip(traced_names, traced_examples, strict=True))
+        if (
+            name in differentiable_inputs
+            or (
+                isinstance(ex, torch.Tensor)
+                and (ex.is_floating_point() or ex.is_complex())
+            )
+        )
+    }
+
+    def _traced_fn(*traced_args: typing.Any) -> typing.Any:
+        with _fx_trace_compat_context(
+            torch,
+            specialize_static_int_scalars=(tracing_mode == "real"),
+            disallowed_placeholder_indices=disallowed_ph_indices,
+        ):
+            if not static_set:
+                return fn(*traced_args)
+            full_args = list(example_inputs)
+            for orig_idx, val in zip(traced_positions, traced_args, strict=True):
+                full_args[orig_idx] = val
+            return fn(*full_args)
+
     gm = make_fx(
-        functionalize(fn),
+        functionalize(_traced_fn),
         decomposition_table=_tensor_ir_decompositions(torch),
-    )(*example_inputs)
+        tracing_mode=tracing_mode,
+    )(*traced_examples)
+    # Prune dead integer metadata ops (e.g. `num_three_body.sum() > 0` consumed
+    # only by a specialized `.item()` guard) before lowering into TensorIR.
+    gm.graph.eliminate_dead_code()
+    gm.recompile()
+
     tr = ArrayApiTracer()
     sym_inputs: list[SymbolicArray] = []
     sym_by_name: dict[str, SymbolicArray] = {}
-    for name, ex in zip(input_names, example_inputs, strict=True):
+    for name, ex in zip(traced_names, traced_examples, strict=True):
         dt = _torch_dtype_to_str(ex.dtype, default_float_dtype)
         sym = tr.register_input(
             name,
@@ -1969,22 +2191,30 @@ def _infer_index_target_symbols(
     idx_targets: dict[str, str] = {}
     if not dynamic_axes or not prime_to_sym:
         return idx_targets
+    def _root_input(nd: tensor_ir.Node) -> tensor_ir.Node:
+        cur = nd
+        while cur.op in tensor_ir.INT64_VIEWS and cur.inputs:
+            cur = cur.inputs[0]
+        return cur
+
     for nd in prog.live_nodes:
         if nd.op == "runtime_indexed_scatter_add" and len(nd.inputs) >= 2:
             axes = tuple(int(a) for a in nd.attrs.get("axes", (0,)))
             for ax, idx_nd in zip(axes, nd.inputs[1:], strict=True):
-                if idx_nd.op == "input":
+                root_idx = _root_input(idx_nd)
+                if root_idx.op == "input":
                     target_dim = int(nd.spec.shape[ax])
                     if target_dim in prime_to_sym:
-                        idx_targets[idx_nd.attrs["name"]] = prime_to_sym[target_dim]
+                        idx_targets[root_idx.attrs["name"]] = prime_to_sym[target_dim]
         elif nd.op == "runtime_indexed_select" and len(nd.inputs) >= 2:
             axes = tuple(int(a) for a in nd.attrs.get("axes", (0,)))
             src_nd = nd.inputs[0]
             for ax, idx_nd in zip(axes, nd.inputs[1:], strict=True):
-                if idx_nd.op == "input":
+                root_idx = _root_input(idx_nd)
+                if root_idx.op == "input":
                     target_dim = int(src_nd.spec.shape[ax])
                     if target_dim in prime_to_sym:
-                        idx_targets[idx_nd.attrs["name"]] = prime_to_sym[target_dim]
+                        idx_targets[root_idx.attrs["name"]] = prime_to_sym[target_dim]
     return idx_targets
 
 

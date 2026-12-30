@@ -114,6 +114,7 @@ COMPARISONS = frozenset(
 )
 LOGICAL_OPS = frozenset(("logical_and", "logical_or", "logical_not"))
 BOOLEAN_VIEWS = frozenset(("transpose", "reshape", "slice", "gather", "broadcast"))
+INT64_VIEWS = BOOLEAN_VIEWS
 MAX_CONCAT_INPUTS = 64
 
 
@@ -270,11 +271,13 @@ PRIMITIVES["complex_compose"] = PrimitiveContract(
 )
 
 
-def _common(inputs: tuple[Node, ...]) -> TensorSpec:
+def _common(inputs: tuple[Node, ...], *, allow_int64: bool = False) -> TensorSpec:
     if not inputs:
         raise ValueError("operation requires operands")
     spec = inputs[0].spec
-    if spec.dtype == "int64" or any(n.spec.dtype == "int64" for n in inputs):
+    if not allow_int64 and (
+        spec.dtype == "int64" or any(n.spec.dtype == "int64" for n in inputs)
+    ):
         raise ValueError("int64 TensorIR controls cannot enter floating arithmetic")
     if any(
         (n.spec.dtype, n.spec.representation) != (spec.dtype, spec.representation)
@@ -285,9 +288,13 @@ def _common(inputs: tuple[Node, ...]) -> TensorSpec:
 
 
 def _result(
-    inputs: typing.Any, *, indices: typing.Any = None, symmetries: typing.Any = ()
+    inputs: typing.Any,
+    *,
+    indices: typing.Any = None,
+    symmetries: typing.Any = (),
+    allow_int64: bool = False,
 ) -> TensorSpec:
-    return _common(inputs).result(
+    return _common(inputs, allow_int64=allow_int64).result(
         indices=indices,
         symmetries=symmetries,
         differentiable=any(n.spec.differentiable for n in inputs),
@@ -1124,7 +1131,10 @@ def _infer(
             role="intermediate",
             differentiable=lhs.spec.differentiable or rhs.spec.differentiable,
         )
-    base = _common(inputs)
+    # Pure layout/index views (slice, reshape, transpose, gather, broadcast)
+    # preserve int64 control semantics without admitting int64 into arithmetic.
+    allow_int64 = op in INT64_VIEWS
+    base = _common(inputs, allow_int64=allow_int64)
     if op == "concat":
         if len(inputs) > MAX_CONCAT_INPUTS:
             raise ValueError(f"concat supports at most {MAX_CONCAT_INPUTS} operands")
@@ -1218,12 +1228,15 @@ def _infer(
             for s in base.symmetries
         )
         return _result(
-            inputs, indices=tuple(base.indices[i] for i in order), symmetries=symmetries
+            inputs,
+            indices=tuple(base.indices[i] for i in order),
+            symmetries=symmetries,
+            allow_int64=True,
         )
     if op == "reshape":
         if base.size != declared.size:
             raise ValueError("reshape must preserve element count")
-        return _result(inputs, indices=declared.indices)
+        return _result(inputs, indices=declared.indices, allow_int64=True)
     if op == "slice":
         if len(a["ranges"]) != len(base.indices):
             raise ValueError("slice requires one half-open range per axis")
@@ -1241,7 +1254,7 @@ def _infer(
                 if index.selection is None
                 else replace(index, selection=index.selection[start:stop])
             )
-        return _result(inputs, indices=indices)
+        return _result(inputs, indices=indices, allow_int64=True)
     if op == "gather":
         axis = _axes((a["axis"],), len(base.indices))[0]
         index = base.indices[axis]
@@ -1252,7 +1265,7 @@ def _infer(
         indices[axis] = replace(
             index, selection=tuple(index.coordinate(i) for i in positions)
         )
-        return _result(inputs, indices=indices)
+        return _result(inputs, indices=indices, allow_int64=True)
     if op in ("indexed_gather", "scatter_add", "segment_sum"):
         axis = _axes((a["axis"],), len(base.indices))[0]
         if len(declared.indices) != len(base.indices):
@@ -1311,7 +1324,7 @@ def _infer(
                 raise ValueError(
                     "broadcast must preserve existing domains; insert new axes explicitly"
                 )
-        return _result(inputs, indices=declared.indices)
+        return _result(inputs, indices=declared.indices, allow_int64=True)
     raise ValueError(f"unsupported tensor primitive: {op}")
 
 
@@ -1445,7 +1458,7 @@ def _make(
     indices: typing.Any = None,
 ) -> Node:
     inputs = tuple(inputs)
-    declared = _result(inputs, indices=indices)
+    declared = _result(inputs, indices=indices, allow_int64=(op in INT64_VIEWS))
     attrs = dict(attrs)
     spec = _infer(op, inputs, attrs, declared)
     return Node(op, inputs, spec, tuple(attrs.items()))

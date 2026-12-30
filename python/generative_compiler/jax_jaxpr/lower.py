@@ -209,6 +209,10 @@ class JaxprLowerer:
         self._nonneg_ids: set[int] = set()
         # Maps id(bool_sym) -> index tensor x whenever bool_sym == (x < 0) and x is non-negative.
         self._lt_zero_nonneg: dict[int, typing.Any] = {}
+        # Maps id(bool_sym) -> int64 index tensor x whenever bool_sym == (x < 0)
+        # so JAX's canonical negative-index wrap guard `select_n(x < 0, x, x + D)`
+        # folds cleanly back to `x` even when `nonneg_indices` was not passed.
+        self._lt_zero_int: dict[int, typing.Any] = {}
         for idx in nonneg_indices:
             self._mark_nonneg(idx, origin_1d=idx)
 
@@ -345,10 +349,13 @@ class JaxprLowerer:
         if id(idx_obj) in self._int_1d_origin:
             return self._int_1d_origin[id(idx_obj)]
         cur = idx_obj
-        while hasattr(cur, "source"):
+        # Only unwrap pure shape views (`index is None`); preserve deferred gathers.
+        while hasattr(cur, "source") and getattr(cur, "index", None) is None:
             cur = cur.source
         if _is_sym(cur):
             return cur if cur.ndim == 1 else self.tr.reshape(cur, (-1,))
+        if hasattr(cur, "shape"):
+            return cur if len(cur.shape) == 1 else self.tr.reshape(cur, (-1,))
         return _ensure_sym(self.tr, cur, dtype="int64")
 
     def run(self, *args: typing.Any) -> typing.Any:
@@ -542,9 +549,14 @@ class JaxprLowerer:
         vshape_t = tuple(vshape)
         reshaped = sym if tuple(sym.shape) == vshape_t else tr.reshape(sym, vshape_t)
 
-        # Propagate non-negative 1D index origin when expanding (E,) -> (E, 1) etc.
+        # Propagate 1D int64 index origin when expanding (E,) -> (E, 1) etc.
         is_nonneg = id(x) in self._nonneg_ids
-        origin_1d = self._int_1d_origin.get(id(x), x if is_nonneg and getattr(x, "ndim", 0) == 1 else None)
+        is_1d_int = (
+            (_is_sym(x) or _is_int_expr(x))
+            and str(x.dtype) == "int64"
+            and getattr(x, "ndim", 0) == 1
+        )
+        origin_1d = self._int_1d_origin.get(id(x), x if is_1d_int else None)
 
         if vshape_t == shape:
             res = reshaped
@@ -810,12 +822,20 @@ class JaxprLowerer:
             if ca is not None and cb is not None:
                 res_arr = ca + cb
                 return self._const_to_value(res_arr)
-            # If a is a non-negative index tensor being shifted for negative-index
-            # wrap-around (idx + D), preserve the addition cleanly without crashing
-            # on unsupported int64 math if unused after select_n folding.
-            if id(a) in self._nonneg_ids and _is_scalar_const(b):
+            # Preserve int64 + scalar_const (such as JAX's negative-index wrap
+            # guard `idx + D`) as a deferred sentinel so `select_n(idx < 0, idx, idx + D)`
+            # can fold back to `idx` without pushing int64 into floating arithmetic.
+            if (
+                id(a) in self._nonneg_ids
+                or _is_int_expr(a)
+                or (_is_sym(a) and str(a.dtype) == "int64")
+            ) and _is_scalar_const(b):
                 return ("_nonneg_shifted", a, int(b))
-            if id(b) in self._nonneg_ids and _is_scalar_const(a):
+            if (
+                id(b) in self._nonneg_ids
+                or _is_int_expr(b)
+                or (_is_sym(b) and str(b.dtype) == "int64")
+            ) and _is_scalar_const(a):
                 return ("_nonneg_shifted", b, int(a))
             sa, sb = self._promote_bin(a, b)
             return sa + sb
@@ -1065,6 +1085,18 @@ class JaxprLowerer:
                 res = ("_lt_zero_false", a)
                 self._lt_zero_nonneg[id(res)] = a
                 return res
+            if (
+                name == "lt"
+                and (_is_sym(a) or _is_int_expr(a))
+                and str(a.dtype) == "int64"
+                and _is_scalar_const(b)
+                and int(b) == 0
+            ):
+                # Materialize the boolean comparison for general consumers while
+                # tagging `a` so `select_n(a < 0, a, a + D)` folds back to `a`.
+                res = tr.less(a, 0)
+                self._lt_zero_int[id(res)] = a
+                return res
 
             # Handle symbolic int64 array vs constant int array (e.g. jax.nn.one_hot).
             if (_is_sym(a) or _is_int_expr(a)) and str(a.dtype) == "int64" and cb is not None and cb.ndim > 0:
@@ -1138,8 +1170,37 @@ class JaxprLowerer:
                 idx_ref = self._lt_zero_nonneg[id(which)]
                 if cases[0] is idx_ref:
                     return idx_ref
+            if id(which) in self._lt_zero_int and len(cases) == 2:
+                idx_ref = self._lt_zero_int[id(which)]
+                if (
+                    cases[0] is idx_ref
+                    and isinstance(cases[1], tuple)
+                    and len(cases[1]) == 3
+                    and cases[1][0] == "_nonneg_shifted"
+                    and cases[1][1] is idx_ref
+                    and cases[1][2] > 0
+                ):
+                    return idx_ref
             if len(cases) == 2:
                 cond = _ensure_sym(tr, which, dtype="bool")
+                # Fold uniform constant bool predicates before branch promotion so
+                # int64 branches selected by a known-false/known-true mask succeed.
+                const_node = (
+                    cond.node
+                    if cond.node.op == "constant"
+                    else (
+                        cond.node.inputs[0]
+                        if cond.node.op == "broadcast"
+                        and cond.node.inputs[0].op == "constant"
+                        else None
+                    )
+                )
+                if const_node is not None:
+                    vals = const_node.attrs.get("values", ())
+                    if vals and all(not v for v in vals):
+                        return cases[0]
+                    if vals and all(v for v in vals):
+                        return cases[1]
                 # JAX select_n(cond, on_false, on_true) -> where(cond, on_true, on_false)
                 on_false, on_true = self._promote_bin(cases[0], cases[1])
                 return tr.where(cond, on_true, on_false)
