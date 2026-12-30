@@ -2728,6 +2728,8 @@ def optimize(
     requested_outputs: typing.Any = None,
     reassociate_contractions: bool = False,
     allow_algebraic_contraction_rewrites: bool | None = None,
+    search_shared_contractions: bool = False,
+    contraction_search_policy: typing.Any = None,
     disabled_passes: typing.Any = (),
     stop_after: str | None = None,
     math_policy: typing.Any = None,
@@ -2739,9 +2741,16 @@ def optimize(
     changing the default production pipeline. Non-default controls are recorded
     in provenance and participate in optimizer identity so diagnostic artifacts
     cannot be mistaken for the canonical optimized program.
+
+    Set ``search_shared_contractions=True`` (optionally with an explicit
+    :class:`~generative_compiler.tensor.contraction_egraph.ContractionSearchPolicy`)
+    to run opt-in bounded multi-root contraction e-graph search across all
+    requested outputs. Strict floating-point order is preserved by default.
     """
     if type(reassociate_contractions) is not bool:
         raise TypeError("reassociate_contractions must be a Boolean")
+    if type(search_shared_contractions) is not bool:
+        raise TypeError("search_shared_contractions must be a Boolean")
     if (
         allow_algebraic_contraction_rewrites is not None
         and type(allow_algebraic_contraction_rewrites) is not bool
@@ -2749,6 +2758,21 @@ def optimize(
         raise TypeError(
             "allow_algebraic_contraction_rewrites must be a Boolean or None"
         )
+    if contraction_search_policy is not None:
+        from .contraction_egraph import ContractionSearchPolicy
+
+        if not isinstance(contraction_search_policy, ContractionSearchPolicy):
+            raise TypeError(
+                "contraction_search_policy must be a ContractionSearchPolicy or None"
+            )
+        if (
+            contraction_search_policy.allow_fp_reassociation
+            and not search_shared_contractions
+        ):
+            raise ValueError(
+                "contraction_search_policy with allow_fp_reassociation=True "
+                "requires search_shared_contractions=True"
+            )
     allow_algebraic = (
         reassociate_contractions
         if allow_algebraic_contraction_rewrites is None
@@ -2772,26 +2796,67 @@ def optimize(
         baseline,
         require_minimal=not diagnostic_bisection,
     )
-    reassociated = (
-        reassociate_einsums(baseline) if reassociate_contractions else baseline
-    )
-    result = reassociated
-    # Contraction reassociation creates binary sub-contractions that frequently
-    # recur across multi-root graphs (e.g., CC residuals and Lambda VJPs). Run
-    # algebraic contraction canonicalization + exact value numbering + dead-node
-    # pruning on the reassociated graph so duplicate binary intermediates share.
-    if (
-        reassociate_contractions
-        and not diagnostic_bisection
-        and reassociated.logical_hash != baseline.logical_hash
-    ):
-        if "contraction_canonicalization" not in run.disabled:
-            result = _canonicalize_contractions(
-                reassociated, allow_algebraic_rewrites=allow_algebraic
-            )
-        result, post_reassociation_stats = _value_number(result)
-        value_numbering_diagnostics.append(post_reassociation_stats)
-        result = rewrite(result, "dead_nodes")
+    preserve_duplication = False
+    if search_shared_contractions and not diagnostic_bisection:
+        from .contraction_egraph import (
+            ContractionSearchPolicy,
+            search_shared_contraction_dags,
+        )
+
+        eff_c_policy = (
+            ContractionSearchPolicy.enabled()
+            if contraction_search_policy is None
+            else contraction_search_policy
+        )
+        c_result = search_shared_contraction_dags(baseline, policy=eff_c_policy)
+        reassociated = c_result.program
+        result = reassociated
+        # Preserve intentional per-root duplication selected to stay under
+        # memory limits; otherwise run post-search CSE + DCE.
+        if (
+            c_result.report.changed
+            and c_result.report.cost_after.duplicated_intermediates > 0
+        ):
+            preserve_duplication = True
+        elif c_result.report.changed:
+            if allow_algebraic and "contraction_canonicalization" not in run.disabled:
+                result = _canonicalize_contractions(
+                    result, allow_algebraic_rewrites=allow_algebraic
+                )
+            result, post_egraph_stats = _value_number(result)
+            value_numbering_diagnostics.append(post_egraph_stats)
+            result = rewrite(result, "dead_nodes")
+            # Keep contraction_egraph provenance on the final CSE-cleaned program.
+            if "contraction_egraph" not in result.provenance:
+                result = Program(
+                    result.outputs,
+                    definitions=result.definitions,
+                    provenance={
+                        **result.provenance,
+                        "contraction_egraph": c_result.report.to_payload(),
+                    },
+                )
+    else:
+        reassociated = (
+            reassociate_einsums(baseline) if reassociate_contractions else baseline
+        )
+        result = reassociated
+        # Contraction reassociation creates binary sub-contractions that frequently
+        # recur across multi-root graphs (e.g., CC residuals and Lambda VJPs). Run
+        # algebraic contraction canonicalization + exact value numbering + dead-node
+        # pruning on the reassociated graph so duplicate binary intermediates share.
+        if (
+            reassociate_contractions
+            and not diagnostic_bisection
+            and reassociated.logical_hash != baseline.logical_hash
+        ):
+            if "contraction_canonicalization" not in run.disabled:
+                result = _canonicalize_contractions(
+                    reassociated, allow_algebraic_rewrites=allow_algebraic
+                )
+            result, post_reassociation_stats = _value_number(result)
+            value_numbering_diagnostics.append(post_reassociation_stats)
+            result = rewrite(result, "dead_nodes")
     if math_policy is not None:
         from .math_ir import optimize_tensor_math
 
@@ -2802,8 +2867,9 @@ def optimize(
             stage="optimize",
         )
         if not diagnostic_bisection:
-            result, post_math_stats = _value_number(result)
-            value_numbering_diagnostics.append(post_math_stats)
+            if not preserve_duplication:
+                result, post_math_stats = _value_number(result)
+                value_numbering_diagnostics.append(post_math_stats)
             result = rewrite(result, "dead_nodes")
     complexity_diagnostics = None
     if reassociate_contractions:

@@ -1998,6 +1998,7 @@ def _compile_cuda_so(
     cache_dir: Path,
     tensor_inc: str,
     math_cache_id: str | None = None,
+    contraction_cache_id: str | None = None,
 ) -> Path:
     """Compile dynamic CUDA C++ source to a content-addressed shared library."""
     nvcc = _find_nvcc()
@@ -2014,6 +2015,9 @@ def _compile_cuda_so(
     if isinstance(math_cache_id, str):
         h.update(b"\0math:")
         h.update(math_cache_id.encode("utf-8"))
+    if isinstance(contraction_cache_id, str):
+        h.update(b"\0contraction:")
+        h.update(contraction_cache_id.encode("utf-8"))
     h.update(source_text.encode("utf-8"))
     build_key = h.hexdigest()[:24]
 
@@ -2093,6 +2097,12 @@ def compile_and_load(
         if isinstance(math_opt_prov, Mapping)
         else None
     )
+    contraction_prov = program.provenance.get("contraction_egraph")
+    contraction_cache_id = (
+        contraction_prov.get("cache_identity")
+        if isinstance(contraction_prov, Mapping)
+        else None
+    )
 
     input_specs = {
         nd.attrs["name"]: (tuple(nd.spec.shape), nd.spec.dtype)
@@ -2136,6 +2146,11 @@ def compile_and_load(
                 cache_dir=cdir,
                 tensor_inc=tensor_inc,
                 math_cache_id=math_cache_id if isinstance(math_cache_id, str) else None,
+                contraction_cache_id=(
+                    contraction_cache_id
+                    if isinstance(contraction_cache_id, str)
+                    else None
+                ),
             )
             v_lib = _load_cdll(v_so)
             variant_runtimes[v_name] = _CudaVariantRuntime(
@@ -2202,6 +2217,9 @@ def compile_and_load(
         if isinstance(math_cache_id, str):
             h.update(b"\0math:")
             h.update(math_cache_id.encode("utf-8"))
+        if isinstance(contraction_cache_id, str):
+            h.update(b"\0contraction:")
+            h.update(contraction_cache_id.encode("utf-8"))
         h.update(source_text.encode("utf-8"))
         build_key = h.hexdigest()[:24]
 
@@ -2252,6 +2270,9 @@ def compile_and_load(
             cache_dir=cdir,
             tensor_inc=tensor_inc,
             math_cache_id=math_cache_id if isinstance(math_cache_id, str) else None,
+            contraction_cache_id=(
+                contraction_cache_id if isinstance(contraction_cache_id, str) else None
+            ),
         )
 
     lib = _load_cdll(so_path)
