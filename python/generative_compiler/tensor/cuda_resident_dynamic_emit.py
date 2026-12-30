@@ -148,6 +148,17 @@ from .dynamic_symbolic import (
 )
 from .scaled_arithmetic import emit_scaled_bilinear
 
+SUPPORTED_GEMM_PRECISIONS: tuple[str, ...] = (
+    "fp64",
+    "fp32",
+    "fp32_native",
+    "tf32",
+    "fp16",
+    "fp16_fast",
+    "bf16",
+    "fp8",
+)
+
 
 def emit_cuda_resident_dynamic_source(
     plan: typing.Any,
@@ -167,9 +178,9 @@ def emit_cuda_resident_dynamic_source(
     """Emit standalone zero-LibTorch dynamic-extent CUDA C++ source and layout manifest."""
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CUDA resident symbol prefix must be empty or a C identifier")
-    if gemm_precision not in ("fp32", "fp32_native", "tf32", "fp16", "fp16_fast", "bf16", "fp8"):
+    if gemm_precision not in SUPPORTED_GEMM_PRECISIONS:
         raise ValueError(
-            "gemm_precision must be 'fp32', 'fp32_native', 'tf32', 'fp16', 'fp16_fast', 'bf16', or 'fp8'"
+            "gemm_precision must be 'fp64', 'fp32', 'fp32_native', 'tf32', 'fp16', 'fp16_fast', 'bf16', or 'fp8'"
         )
     use_fp16_gemm = gemm_precision in ("fp16", "fp16_fast")
     use_bf16_gemm = gemm_precision in ("bf16", "fp8")
@@ -184,8 +195,8 @@ def emit_cuda_resident_dynamic_source(
         if use_bf16_gemm
         else f"{prefix}cast_f32_to_f16_vec"
     )
-    if weight_storage_dtype not in ("float32", "float16"):
-        raise ValueError("weight_storage_dtype must be 'float32' or 'float16'")
+    if weight_storage_dtype not in ("float32", "float16", "float64"):
+        raise ValueError("weight_storage_dtype must be 'float32', 'float16', or 'float64'")
     for step in plan.steps:
         if (
             not step.virtual
@@ -1540,6 +1551,8 @@ def emit_cuda_resident_dynamic_source(
         fp16_gemm_eligible_uses: dict[int, set[int]] = {}
         for g_step in sorted(gemm_steps):
             st = plan.steps[g_step]
+            if st.node.spec.dtype != "float32":
+                continue
             kind = str(st.gemm)
             swapped = kind.startswith("direct-swap-")
             flags = kind.removeprefix("direct-swap-").removeprefix("direct-")
@@ -1706,7 +1719,8 @@ def emit_cuda_resident_dynamic_source(
     used_beta1_res: set[int] = set()
     for g_step in sorted(unbatched_gemm_steps):
         if (
-            g_step in output_step_set
+            plan.steps[g_step].node.spec.dtype != "float32"
+            or g_step in output_step_set
             or g_step in csr_hbm_keep
             or g_step in fp16_dyn_steps
         ):
@@ -2005,6 +2019,8 @@ def emit_cuda_resident_dynamic_source(
         fp16_gemm_inputs_elig: dict[int, set[int]] = {}
         for g_step in sorted(gemm_steps):
             st_g = plan.steps[g_step]
+            if st_g.node.spec.dtype != "float32":
+                continue
             kind_g = str(st_g.gemm)
             sw_g = kind_g.startswith("direct-swap-")
             fl_g = kind_g.removeprefix("direct-swap-").removeprefix("direct-")
@@ -2420,6 +2436,8 @@ def emit_cuda_resident_dynamic_source(
     if use_lowp_gemm:
         for i in sorted(gemm_steps):
             st = plan.steps[i]
+            if st.node.spec.dtype != "float32":
+                continue
             kind = str(st.gemm)
             swapped = kind.startswith("direct-swap-")
             a_step, b_step = (
@@ -2480,6 +2498,8 @@ def emit_cuda_resident_dynamic_source(
         sorted_gemms = sorted(gemm_steps)
         for g_idx_pos, g_step in enumerate(sorted_gemms):
             st = plan.steps[g_step]
+            if st.node.spec.dtype != "float32":
+                continue
             kind = str(st.gemm)
             swapped = kind.startswith("direct-swap-")
             flags = kind.removeprefix("direct-swap-").removeprefix("direct-")
@@ -4466,34 +4486,49 @@ __global__ void __launch_bounds__(256) {kname}(
             ldb_cm = k_g_val if trans_b else n_g_val
             ldc_cm = n_g_val
             alpha_val = float(Fraction(*step.node.attrs["coefficient"]))
+            step_is_f64 = step.node.spec.dtype == "float64"
+            g_cty = "double" if step_is_f64 else "float"
+            g_cuda_ty = "CUDA_R_64F" if step_is_f64 else "CUDA_R_32F"
+            g_alpha_lit = (
+                f"{alpha_val:.17e}" if step_is_f64 else f"{alpha_val:.9e}f"
+            )
             a_ptr = (
-                f"reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
+                f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
                 if a_step in dyn_slot_id
-                else f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[a_step]}ULL)"
+                else f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[a_step]}ULL)"
             )
             b_ptr = (
-                f"reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
                 if b_step in dyn_slot_id
-                else f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
+                else f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
             )
-            c_is_f16 = i in fp16_dyn_steps
+            c_is_f16 = (not step_is_f64) and (i in fp16_dyn_steps)
             if i in dyn_slot_id:
                 c_ptr = (
                     f"reinterpret_cast<__half*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
                     if c_is_f16
-                    else f"reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                    else f"reinterpret_cast<{g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
                 )
                 gemm_w_sl: tuple[typing.Any, ...] = (dyn_slot_id[i],)
             else:
-                c_ptr = f"reinterpret_cast<float*>(ctx->static_arena + {static_offsets[i]}ULL)"
+                c_ptr = f"reinterpret_cast<{g_cty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
                 gemm_w_sl = (("static", static_offsets[i]),)
-            c_cuda_ty = "CUDA_R_16F" if c_is_f16 else "CUDA_R_32F"
-            beta_val = "1.0f" if i in gemm_beta1_alias else "0.0f"
-            compute_t = (
-                "CUBLAS_COMPUTE_32F_FAST_TF32"
-                if gemm_precision == "tf32"
-                else "CUBLAS_COMPUTE_32F"
+            c_cuda_ty = "CUDA_R_16F" if c_is_f16 else g_cuda_ty
+            beta_val = (
+                ("1.0" if i in gemm_beta1_alias else "0.0")
+                if step_is_f64
+                else ("1.0f" if i in gemm_beta1_alias else "0.0f")
             )
+            compute_t = (
+                "CUBLAS_COMPUTE_64F"
+                if step_is_f64
+                else (
+                    "CUBLAS_COMPUTE_32F_FAST_TF32"
+                    if gemm_precision == "tf32"
+                    else "CUBLAS_COMPUTE_32F"
+                )
+            )
+            use_lowp_step = use_lowp_gemm and not step_is_f64
             gemm_r_sl = tuple(
                 {
                     *(dyn_slot_id[ch] for ch in step.inputs if ch in dyn_slot_id),
@@ -4515,13 +4550,13 @@ __global__ void __launch_bounds__(256) {kname}(
                 gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
     if (K_g > 0) {{
-      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
       cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
-                   &alpha, {b_ptr}, CUDA_R_32F, {ldb_dynk}, {a_ptr}, CUDA_R_32F, {lda_dynk},
-                   &beta, {c_ptr}, CUDA_R_32F, {ldc_cm},
+                   &alpha, {b_ptr}, {g_cuda_ty}, {ldb_dynk}, {a_ptr}, {g_cuda_ty}, {lda_dynk},
+                   &beta, {c_ptr}, {g_cuda_ty}, {ldc_cm},
                    {compute_t}, CUBLAS_GEMM_DEFAULT);
     }} else {{
-      cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);
+      cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof({g_cty}), stream);
     }}
   }}"""
             elif b_dim.is_static and b_dim.factor > 1 and not k_dim.is_static:
@@ -4539,17 +4574,17 @@ __global__ void __launch_bounds__(256) {kname}(
                 gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
     if (K_g > 0) {{
-      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
       cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
           &alpha,
-          {b_ptr}, CUDA_R_32F, {ldb_dynk}, static_cast<long long>(K_g) * {n_g_val}LL,
-          {a_ptr}, CUDA_R_32F, {lda_dynk}, static_cast<long long>(K_g) * {m_g_val}LL,
+          {b_ptr}, {g_cuda_ty}, {ldb_dynk}, static_cast<long long>(K_g) * {n_g_val}LL,
+          {a_ptr}, {g_cuda_ty}, {lda_dynk}, static_cast<long long>(K_g) * {m_g_val}LL,
           &beta,
-          {c_ptr}, CUDA_R_32F, {ldc_cm}, {m_g_val * n_g_val}LL,
+          {c_ptr}, {g_cuda_ty}, {ldc_cm}, {m_g_val * n_g_val}LL,
           {b_cnt}, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }} else {{
-      cudaMemsetAsync({c_ptr}, 0, {b_cnt * m_g_val * n_g_val}ULL * sizeof(float), stream);
+      cudaMemsetAsync({c_ptr}, 0, {b_cnt * m_g_val * n_g_val}ULL * sizeof({g_cty}), stream);
     }}
   }}"""
             elif b_dim.is_static and b_dim.factor == 1:
@@ -4563,7 +4598,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"static_cast<int>({m_host_expr})" if trans_a else f"{k_g_val}"
                 )
                 if (
-                    use_lowp_gemm
+                    use_lowp_step
                     and b_step in fp16_weight_map
                     and a_step in dyn_slot_id
                     and not trans_a
@@ -4596,10 +4631,10 @@ __global__ void __launch_bounds__(256) {kname}(
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
-      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
       cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_g, {k_g_val},
-                   &alpha, {b_ptr}, CUDA_R_32F, {ldb_cm}, {a_ptr}, CUDA_R_32F, {lda_expr},
-                   &beta, {c_ptr}, CUDA_R_32F, {ldc_cm},
+                   &alpha, {b_ptr}, {g_cuda_ty}, {ldb_cm}, {a_ptr}, {g_cuda_ty}, {lda_expr},
+                   &beta, {c_ptr}, {g_cuda_ty}, {ldc_cm},
                    {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
@@ -4616,7 +4651,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"static_cast<int>({m_host_expr})" if trans_a else f"{k_g_val}"
                 )
                 if (
-                    use_lowp_gemm
+                    use_lowp_step
                     and b_step in fp16_weight_map
                     and a_step in dyn_slot_id
                 ):
@@ -4652,14 +4687,14 @@ __global__ void __launch_bounds__(256) {kname}(
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
-      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
       cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_g, {k_g_val},
           &alpha,
-          {b_ptr}, CUDA_R_32F, {ldb_cm}, {k_g_val * n_g_val}LL,
-          {a_ptr}, CUDA_R_32F, {lda_expr}, static_cast<long long>(M_g) * {k_g_val}LL,
+          {b_ptr}, {g_cuda_ty}, {ldb_cm}, {k_g_val * n_g_val}LL,
+          {a_ptr}, {g_cuda_ty}, {lda_expr}, static_cast<long long>(M_g) * {k_g_val}LL,
           &beta,
-          {c_ptr}, CUDA_R_32F, {ldc_cm}, static_cast<long long>(M_g) * {n_g_val}LL,
+          {c_ptr}, {g_cuda_ty}, {ldc_cm}, static_cast<long long>(M_g) * {n_g_val}LL,
           {b_cnt}, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
@@ -4673,7 +4708,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     if b_dim.factor == 1
                     else f"({b_dim.factor}LL * ctx->sym_extents[{sym_ids[b_dim.sym]}])"
                 )
-                if use_lowp_gemm and a_step in dyn_slot_id and b_step in dyn_slot_id:
+                if use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
                     a_is_f16 = a_step in fp16_dyn_steps
                     b_is_f16 = b_step in fp16_dyn_steps
                     a_in_scratch = not a_is_f16 and (
@@ -4754,14 +4789,14 @@ __global__ void __launch_bounds__(256) {kname}(
                     gemm_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
     if (B_g > 0) {{
-      const float alpha = {alpha_val:.9e}f, beta = {beta_val};
+      const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
       cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, {k_g_val},
           &alpha,
-          {b_ptr}, CUDA_R_32F, {ldb_cm}, {k_g_val * n_g_val}LL,
-          {a_ptr}, CUDA_R_32F, {lda_val}, {m_g_val * k_g_val}LL,
+          {b_ptr}, {g_cuda_ty}, {ldb_cm}, {k_g_val * n_g_val}LL,
+          {a_ptr}, {g_cuda_ty}, {lda_val}, {m_g_val * k_g_val}LL,
           &beta,
-          {c_ptr}, CUDA_R_32F, {ldc_cm}, {m_g_val * n_g_val}LL,
+          {c_ptr}, {g_cuda_ty}, {ldc_cm}, {m_g_val * n_g_val}LL,
           B_g, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
