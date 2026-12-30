@@ -616,6 +616,36 @@ def export_native_mlip_training_artifact(
     if not trainable_param_names:
         raise ValueError("trainable_param_names must be non-empty")
 
+    unsupported_syms = [s for s in symbol_order if s not in ("N", "E")]
+    if unsupported_syms:
+        raise ValueError(
+            "export_native_mlip_training_artifact only supports symbol_order "
+            f"subset of ('N', 'E'); got unsupported symbols {unsupported_syms}"
+        )
+    if (
+        dst_idx_node.node.spec.dtype != "int64"
+        or src_idx_node.node.spec.dtype != "int64"
+    ):
+        raise ValueError(
+            "dst_idx_node and src_idx_node must have dtype 'int64', got "
+            f"{dst_idx_node.node.spec.dtype!r} and {src_idx_node.node.spec.dtype!r}"
+        )
+
+    io_names: dict[str, str] = {
+        "edge_vec": str(edge_vec_name),
+        "d_edge_vec": f"{ad_program.TANGENT_PREFIX}{edge_vec_name}",
+        "dst_idx": str(dst_idx_node.node.attrs["name"]),
+        "src_idx": str(src_idx_node.node.attrs["name"]),
+        "dst_type": "dst_type",
+        "e_ref": str(e_ref_node.node.attrs["name"]),
+        "f_ref": str(f_ref_node.node.attrs["name"]),
+        "inv_n": str(inv_n_node.node.attrs["name"]),
+        "w_e": str(w_e_node.node.attrs["name"]),
+        "w_f": str(w_f_node.node.attrs["name"]),
+        "hvp_ref": "hvp_ref",
+        "w_h": "w_h",
+    }
+
     float_dtype = str(f_ref_node.node.spec.dtype)
     if float_dtype not in ("float32", "float64"):
         raise ValueError(
@@ -789,6 +819,7 @@ def export_native_mlip_training_artifact(
                 grad_map=grad_map,
                 dh_manifest=dh_bundle.manifest if dh_bundle is not None else None,
                 dh_grad_map=dh_grad_map,
+                io_names=io_names,
             )
 
             cxx_bin = _find_cxx_compiler(cxx)
@@ -973,6 +1004,7 @@ def export_native_mlip_training_artifact(
                 grad_map=grad_map,
                 dh_manifest=dh_cuda_b.manifest if dh_cuda_b is not None else None,
                 dh_grad_map=dh_grad_map,
+                io_names=io_names,
             )
 
             nvcc_ver = _probe_nvcc_version(str(nvcc_path))

@@ -1,4 +1,4 @@
-"""End-to-end tests for GitHub issue #80: versioned native MLIP training C ABI (CPU & RTX 5090 CUDA)."""
+"""End-to-end tests for GitHub issue #80: versioned native MLIP training C ABI (CPU & CUDA)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,21 @@ from generative_compiler.mlip import (
     build_edge_training_program,
     export_native_mlip_training_artifact,
 )
-from generative_compiler.tensor import Index, IndexSpace, TensorSpec, execute
+from generative_compiler.mlip._train_export_bridge import (
+    TRAIN_WEIGHTS_HEADER_FMT,
+    TRAIN_WEIGHTS_HEADER_SIZE,
+    fnv1a64,
+)
+from generative_compiler.tensor import (
+    Index,
+    IndexSpace,
+    TensorSpec,
+    execute,
+)
+from generative_compiler.tensor.cuda_resident_dynamic_emit import (
+    CudaResidentDynamicBundle,
+)
+from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
 from generative_compiler.tensor.ir import input_tensor as ir_input
 
 # ---------------------------------------------------------------------------
@@ -1318,22 +1333,650 @@ def test_native_cpu_training_abi_directional_hessian_accumulation(
         lib.gqc_mlip_train_destroy(handle)
 
 
+class _ParamUpdateC(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("param_id", ctypes.c_int32),
+        ("ndim", ctypes.c_int32),
+        ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("dtype", ctypes.c_int32),
+        ("nbytes", ctypes.c_uint64),
+        ("data", ctypes.c_void_p),
+        ("data_on_device", ctypes.c_int32),
+    ]
+
+
+class _StatsC(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("weight_generation", ctypes.c_uint64),
+        ("inference_calls", ctypes.c_uint64),
+        ("train_step_calls", ctypes.c_uint64),
+        ("weight_updates", ctypes.c_uint64),
+        ("rejected_updates", ctypes.c_uint64),
+        ("cuda_graph_captures", ctypes.c_uint64),
+        ("cuda_graph_replays", ctypes.c_uint64),
+    ]
+
+
+def test_cuda_trainable_silu_residual_mlp_not_packed_into_mlp_wt_arena() -> None:
+    """Trainable SiLU residual-MLP weights must NEVER be packed into load-time mlp_wt_arena."""
+    from generative_compiler.mlip._graph_builders import (
+        build_edge_energy_and_grad_program,
+    )
+
+    n_t, d_in, h_width, n_layers = 16, 128, 128, 3
+
+    def _trace(trainable: bool):
+        rng = np.random.default_rng(17)
+        tr = ArrayApiTracer(weight_min_elements=1)
+        x = tr.register_input("x", (n_t, d_in), dtype="float32", differentiable=True)
+        param_names: list[str] = []
+
+        def _param(name: str, arr: np.ndarray) -> SymbolicArray:
+            if trainable:
+                param_names.append(name)
+                return tr.register_input(
+                    name, arr.shape, dtype="float32", differentiable=True
+                )
+            return tr.asarray(arr, dtype="float32")
+
+        with tr.activate():
+            h = x
+            for l_idx in range(n_layers):
+                k_in = d_in if l_idx == 0 else h_width
+                w_np = (
+                    rng.normal(size=(k_in, h_width)) * (0.5 / np.sqrt(k_in))
+                ).astype(np.float32)
+                b_np = (rng.normal(size=(h_width,)) * 0.05).astype(np.float32)
+                z = tr.add(
+                    tr.matmul(h, _param(f"w_{l_idx}", w_np)),
+                    _param(f"b_{l_idx}", b_np),
+                )
+                sig = tr.divide(1.0, tr.add(1.0, tr.exp(tr.multiply(z, -1.0))))
+                y = tr.multiply(z, sig)
+                h = tr.add(h, y) if l_idx > 0 else y
+            w_out = (rng.normal(size=(h_width, 1)) * (0.5 / np.sqrt(h_width))).astype(
+                np.float32
+            )
+            b_out = np.array([0.125], dtype=np.float32)
+            e_atom = tr.astype(
+                tr.reshape(
+                    tr.add(
+                        tr.matmul(h, _param("w_out", w_out)),
+                        _param("b_out", b_out),
+                    ),
+                    (n_t,),
+                ),
+                "float64",
+            )
+            e_tot = tr.sum(e_atom, axis=0)
+        return build_edge_energy_and_grad_program(
+            e_tot,
+            atom_energy_node=e_atom,
+            edge_vec_name="x",
+            weight_feeds=tr.weights,
+            dynamic_axes={"x": {0: "N"}},
+            symbol_order=("N",),
+        )
+
+    # 1. Control: frozen weights SHOULD trigger fused_fp32_mlp and pack mlp_wt_arena.
+    frozen_traced = _trace(trainable=False)
+    frozen_bundle = compile_dynamic_program(
+        frozen_traced.program,
+        backend="cuda",
+        dynamic_axes=frozen_traced.dynamic_axes,
+        symbol_order=frozen_traced.symbol_order,
+        weight_feeds=frozen_traced.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_89",
+    )
+    assert isinstance(frozen_bundle, CudaResidentDynamicBundle)
+    assert frozen_bundle.manifest["fused_fp32_mlp"] is True
+    assert frozen_bundle.manifest["workspace_layout"]["persistent"]["mlp_wt_bytes"] > 0
+
+    # 2. Trainable weights MUST NOT be packed into load-time mlp_wt_arena!
+    train_traced = _trace(trainable=True)
+    train_bundle = compile_dynamic_program(
+        train_traced.program,
+        backend="cuda",
+        dynamic_axes=train_traced.dynamic_axes,
+        symbol_order=train_traced.symbol_order,
+        weight_feeds=train_traced.weight_feeds,
+        gemm_precision="fp32",
+        target="sm_89",
+    )
+    assert isinstance(train_bundle, CudaResidentDynamicBundle)
+    assert train_bundle.manifest["fused_fp32_mlp"] is False
+    assert train_bundle.manifest["workspace_layout"]["persistent"]["mlp_wt_bytes"] == 0
+    assert "kMlpWtArenaBytes = 0ULL;" in train_bundle.cuda_source
+    load_fn = train_bundle.cuda_source.split("static int gqc_cuda_load_weights(", 1)[
+        1
+    ].split("ctx->weights_loaded = true;", 1)[0]
+    assert "mlp_wt_arena" not in load_fn
+    assert "fused_mlp" not in load_fn
+
+
+def test_native_cpu_training_abi_edge_cases_and_custom_names(tmp_path: Path) -> None:
+    """Cover custom IR input names, ABI struct_size checks, MTW1 hardening, and edge cases."""
+    n_t, e_t = 4, 6
+    dtype = "float32"
+    tr = ArrayApiTracer()
+    ev = tr.register_input("evec", (e_t, 3), dtype=dtype, differentiable=True)
+    dst_idx = tr.register_input("i_dst", (e_t,), dtype="int64")
+    src_idx = tr.register_input("i_src", (e_t,), dtype="int64")
+    e_ref = tr.register_input("target_e", (), dtype=dtype)
+    f_ref = tr.register_input("target_f", (n_t, 3), dtype=dtype)
+    inv_n = tr.register_input("inv_nat", (), dtype=dtype)
+    w_e = tr.register_input("we", (), dtype=dtype)
+    w_f = tr.register_input("wf", (), dtype=dtype)
+    w_param = tr.register_input("w_scale", (3,), dtype=dtype, differentiable=True)
+
+    with tr.activate():
+        energy = tr.sum(ev * w_param) + tr.sum((ev * ev) * (w_param * w_param))
+
+    init_vals = {"w_scale": np.array([0.5, -0.25, 0.75], dtype=np.float32)}
+
+    # Validate exporter rejects non-int64 index nodes and unsupported symbol_order entries.
+    bad_dst_f32 = tr.register_input("bad_dst", (e_t,), dtype="float32")
+    with pytest.raises(ValueError, match="int64"):
+        export_native_mlip_training_artifact(
+            energy,
+            trainable_param_names=("w_scale",),
+            initial_param_values=init_vals,
+            dst_idx_node=bad_dst_f32,
+            src_idx_node=src_idx,
+            e_ref_node=e_ref,
+            f_ref_node=f_ref,
+            inv_n_node=inv_n,
+            w_e_node=w_e,
+            w_f_node=w_f,
+            out_dir=tmp_path / "bad_dtype",
+            model_id="bad_dtype",
+            edge_vec_name="evec",
+            dynamic_axes={
+                "evec": {0: "E"},
+                "bad_dst": {0: "E"},
+                "i_src": {0: "E"},
+                "target_f": {0: "N"},
+            },
+            symbol_order=("N", "E"),
+            index_target_symbols={"bad_dst": "N", "i_src": "N"},
+        )
+    with pytest.raises(ValueError, match="symbol_order"):
+        export_native_mlip_training_artifact(
+            energy,
+            trainable_param_names=("w_scale",),
+            initial_param_values=init_vals,
+            dst_idx_node=dst_idx,
+            src_idx_node=src_idx,
+            e_ref_node=e_ref,
+            f_ref_node=f_ref,
+            inv_n_node=inv_n,
+            w_e_node=w_e,
+            w_f_node=w_f,
+            out_dir=tmp_path / "bad_sym",
+            model_id="bad_sym",
+            edge_vec_name="evec",
+            dynamic_axes={
+                "evec": {0: "E"},
+                "i_dst": {0: "E"},
+                "i_src": {0: "E"},
+                "target_f": {0: "N"},
+            },
+            symbol_order=("N", "E", "M"),
+            index_target_symbols={"i_dst": "N", "i_src": "N"},
+        )
+
+    art_dir = tmp_path / "custom_names_dh"
+    artifact = export_native_mlip_training_artifact(
+        energy,
+        trainable_param_names=("w_scale",),
+        initial_param_values=init_vals,
+        dst_idx_node=dst_idx,
+        src_idx_node=src_idx,
+        e_ref_node=e_ref,
+        f_ref_node=f_ref,
+        inv_n_node=inv_n,
+        w_e_node=w_e,
+        w_f_node=w_f,
+        out_dir=art_dir,
+        model_id="custom_io_dh",
+        backend="cpu",
+        edge_vec_name="evec",
+        dynamic_axes={
+            "evec": {0: "E"},
+            "i_dst": {0: "E"},
+            "i_src": {0: "E"},
+            "target_f": {0: "N"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"i_dst": "N", "i_src": "N"},
+        enable_directional_hessian=True,
+    )
+
+    # Also export a non-DH artifact to verify trailing dh_blob rejection in GQC_MTW1.
+    art_nodh_dir = tmp_path / "custom_names_nodh"
+    artifact_nodh = export_native_mlip_training_artifact(
+        energy,
+        trainable_param_names=("w_scale",),
+        initial_param_values=init_vals,
+        dst_idx_node=dst_idx,
+        src_idx_node=src_idx,
+        e_ref_node=e_ref,
+        f_ref_node=f_ref,
+        inv_n_node=inv_n,
+        w_e_node=w_e,
+        w_f_node=w_f,
+        out_dir=art_nodh_dir,
+        model_id="custom_io_nodh",
+        backend="cpu",
+        edge_vec_name="evec",
+        dynamic_axes={
+            "evec": {0: "E"},
+            "i_dst": {0: "E"},
+            "i_src": {0: "E"},
+            "target_f": {0: "N"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"i_dst": "N", "i_src": "N"},
+        enable_directional_hessian=False,
+    )
+
+    lib = ctypes.CDLL(str(artifact.so_path))
+    lib.gqc_mlip_train_create.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.gqc_mlip_train_create.restype = ctypes.c_int32
+    lib.gqc_mlip_train_destroy.argtypes = [ctypes.c_void_p]
+    lib.gqc_mlip_train_eval_inference.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_EdgeBatchC),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    lib.gqc_mlip_train_eval_inference.restype = ctypes.c_int32
+    lib.gqc_mlip_train_step_ef.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_EdgeBatchC),
+        ctypes.POINTER(_StepConfigC),
+        ctypes.POINTER(_StepOutputC),
+        ctypes.c_void_p,
+    ]
+    lib.gqc_mlip_train_step_ef.restype = ctypes.c_int32
+    lib.gqc_mlip_train_update_params.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ParamUpdateC),
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    lib.gqc_mlip_train_update_params.restype = ctypes.c_int32
+    lib.gqc_mlip_train_get_stats.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_StatsC),
+    ]
+    lib.gqc_mlip_train_get_stats.restype = ctypes.c_int32
+
+    # 1. destroy(nullptr) must be a safe no-op.
+    lib.gqc_mlip_train_destroy(None)
+
+    # 2. GQC_MTW1 container hardening tests.
+    valid_raw = artifact.weights_path.read_bytes()
+    hdr = list(
+        struct.unpack(TRAIN_WEIGHTS_HEADER_FMT, valid_raw[:TRAIN_WEIGHTS_HEADER_SIZE])
+    )
+    payload = valid_raw[TRAIN_WEIGHTS_HEADER_SIZE:]
+
+    # 2a. Truncated container -> ERR_CORRUPT_WEIGHTS (-12).
+    trunc_path = art_dir / "trunc.weights.bin"
+    trunc_path.write_bytes(valid_raw[:16])
+    h_bad = ctypes.c_void_p()
+    assert (
+        lib.gqc_mlip_train_create(str(trunc_path).encode(), ctypes.byref(h_bad)) == -12
+    )
+
+    # 2b. 64-bit unsigned overflow in inf_b_bytes -> ERR_CORRUPT_WEIGHTS (-12).
+    ovf_hdr = list(hdr)
+    ovf_hdr[7] = 0xFFFFFFFFFFFFFFFF
+    ovf_path = art_dir / "overflow.weights.bin"
+    ovf_path.write_bytes(struct.pack(TRAIN_WEIGHTS_HEADER_FMT, *ovf_hdr) + payload)
+    assert lib.gqc_mlip_train_create(str(ovf_path).encode(), ctypes.byref(h_bad)) == -12
+
+    # 2c. Valid checksummed GQC_MTW1 containing NaN parameter -> ERR_NON_FINITE (-7).
+    nan_payload = bytearray(payload)
+    nan_payload[0:4] = np.float32(np.nan).tobytes()
+    nan_hdr = list(hdr)
+    nan_hdr[10] = fnv1a64(bytes(nan_payload))
+    nan_path = art_dir / "nan.weights.bin"
+    nan_path.write_bytes(
+        struct.pack(TRAIN_WEIGHTS_HEADER_FMT, *nan_hdr) + bytes(nan_payload)
+    )
+    assert lib.gqc_mlip_train_create(str(nan_path).encode(), ctypes.byref(h_bad)) == -7
+
+    # 2d. Unexpected trailing dh_blob in non-DH library -> ERR_CORRUPT_WEIGHTS (-12).
+    lib_nodh = ctypes.CDLL(str(artifact_nodh.so_path))
+    lib_nodh.gqc_mlip_train_create.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib_nodh.gqc_mlip_train_create.restype = ctypes.c_int32
+    nodh_raw = artifact_nodh.weights_path.read_bytes()
+    nodh_hdr = list(
+        struct.unpack(TRAIN_WEIGHTS_HEADER_FMT, nodh_raw[:TRAIN_WEIGHTS_HEADER_SIZE])
+    )
+    nodh_payload = nodh_raw[TRAIN_WEIGHTS_HEADER_SIZE:] + b"\x01\x02\x03\x04"
+    nodh_hdr[9] += 4  # dh_b_bytes
+    nodh_hdr[10] = fnv1a64(nodh_payload)
+    extra_dh_path = art_nodh_dir / "extra_dh.weights.bin"
+    extra_dh_path.write_bytes(
+        struct.pack(TRAIN_WEIGHTS_HEADER_FMT, *nodh_hdr) + nodh_payload
+    )
+    assert (
+        lib_nodh.gqc_mlip_train_create(str(extra_dh_path).encode(), ctypes.byref(h_bad))
+        == -12
+    )
+
+    # 3. Create ctx_a & ctx_b; destroy(ctx_a), then verify ctx_b remains completely functional.
+    ctx_a = ctypes.c_void_p()
+    ctx_b = ctypes.c_void_p()
+    assert lib.gqc_mlip_train_create(None, ctypes.byref(ctx_a)) == 0
+    assert lib.gqc_mlip_train_create(None, ctypes.byref(ctx_b)) == 0
+    lib.gqc_mlip_train_destroy(ctx_a)
+    try:
+        ev_arr = np.array([[1.0, 2.0, -1.0], [0.5, -0.5, 0.25]], dtype=np.float32)
+        dst_arr = np.array([0, 1], dtype=np.int64)
+        src_arr = np.array([1, 2], dtype=np.int64)
+        f_ref_arr = np.zeros((3, 3), dtype=np.float32)
+        f_out = np.zeros((3, 3), dtype=np.float32)
+        e_out = ctypes.c_double(0.0)
+        eb = _EdgeBatchC(
+            ctypes.sizeof(_EdgeBatchC),
+            3,
+            2,
+            ev_arr.ctypes.data,
+            dst_arr.ctypes.data,
+            src_arr.ctypes.data,
+            None,
+            0,
+            1,
+        )
+        assert (
+            lib.gqc_mlip_train_eval_inference(
+                ctx_b, ctypes.byref(eb), ctypes.byref(e_out), f_out.ctypes.data, 0, None
+            )
+            == 0
+        )
+        exp_e = float(
+            np.sum(ev_arr * init_vals["w_scale"])
+            + np.sum((ev_arr**2) * (init_vals["w_scale"] ** 2))
+        )
+        np.testing.assert_allclose(e_out.value, exp_e, rtol=1e-5, atol=1e-5)
+
+        # 4. Zero-edge (n_edges == 0) inference, training, and directional Hessian (edge_tangents=NULL).
+        eb_zero = _EdgeBatchC(
+            ctypes.sizeof(_EdgeBatchC), 3, 0, None, None, None, None, 0, 1
+        )
+        e_zero = ctypes.c_double(-1.0)
+        f_zero = np.ones((3, 3), dtype=np.float32)
+        assert (
+            lib.gqc_mlip_train_eval_inference(
+                ctx_b,
+                ctypes.byref(eb_zero),
+                ctypes.byref(e_zero),
+                f_zero.ctypes.data,
+                0,
+                None,
+            )
+            == 0
+        )
+        np.testing.assert_allclose(e_zero.value, 0.0, atol=1e-6)
+        np.testing.assert_allclose(f_zero, 0.0, atol=1e-6)
+
+        hvp_ref_z = np.zeros((1, 3, 3), dtype=np.float32)
+        dh_zero = _DirectionalHessianC(
+            ctypes.sizeof(_DirectionalHessianC), 1, None, hvp_ref_z.ctypes.data, 1.0, 0
+        )
+        cfg_zero = _StepConfigC(
+            ctypes.sizeof(_StepConfigC),
+            0.0,
+            f_ref_arr.ctypes.data,
+            1.0,
+            1.0,
+            1.0 / 3.0,
+            0,
+            0,
+            ctypes.pointer(dh_zero),
+        )
+        g_w = np.ones((3,), dtype=np.float32)
+        g_ptrs = (ctypes.c_void_p * 1)(g_w.ctypes.data)
+        loss_z = ctypes.c_double(-1.0)
+        out_zero = _StepOutputC(
+            ctypes.sizeof(_StepOutputC),
+            ctypes.pointer(loss_z),
+            None,
+            None,
+            None,
+            g_ptrs,
+            1,
+        )
+        assert (
+            lib.gqc_mlip_train_step_ef(
+                ctx_b,
+                ctypes.byref(eb_zero),
+                ctypes.byref(cfg_zero),
+                ctypes.byref(out_zero),
+                None,
+            )
+            == 0
+        )
+        np.testing.assert_allclose(loss_z.value, 0.0, atol=1e-6)
+        np.testing.assert_allclose(g_w, 0.0, atol=1e-6)
+
+        # 5. Negative dh->n_directions -> ERR_INVALID_ARG (-1).
+        dh_neg = _DirectionalHessianC(
+            ctypes.sizeof(_DirectionalHessianC), -1, None, hvp_ref_z.ctypes.data, 1.0, 0
+        )
+        cfg_neg = _StepConfigC(
+            ctypes.sizeof(_StepConfigC),
+            0.0,
+            f_ref_arr.ctypes.data,
+            1.0,
+            1.0,
+            1.0 / 3.0,
+            0,
+            0,
+            ctypes.pointer(dh_neg),
+        )
+        assert (
+            lib.gqc_mlip_train_step_ef(
+                ctx_b,
+                ctypes.byref(eb_zero),
+                ctypes.byref(cfg_neg),
+                ctypes.byref(out_zero),
+                None,
+            )
+            == -1
+        )
+
+        # 6. Out-of-bounds dst_idx / src_idx -> ERR_INVALID_ARG (-1).
+        oob_dst = np.array([0, 3], dtype=np.int64)
+        eb_oob = _EdgeBatchC(
+            ctypes.sizeof(_EdgeBatchC),
+            3,
+            2,
+            ev_arr.ctypes.data,
+            oob_dst.ctypes.data,
+            src_arr.ctypes.data,
+            None,
+            0,
+            1,
+        )
+        assert (
+            lib.gqc_mlip_train_eval_inference(
+                ctx_b, ctypes.byref(eb_oob), ctypes.byref(e_out), None, 0, None
+            )
+            == -1
+        )
+
+        # 7. struct_size mismatches on every versioned input struct -> ERR_INVALID_ARG (-1).
+        eb_bad_sz = _EdgeBatchC(
+            4,
+            3,
+            2,
+            ev_arr.ctypes.data,
+            dst_arr.ctypes.data,
+            src_arr.ctypes.data,
+            None,
+            0,
+            1,
+        )
+        assert (
+            lib.gqc_mlip_train_eval_inference(
+                ctx_b, ctypes.byref(eb_bad_sz), ctypes.byref(e_out), None, 0, None
+            )
+            == -1
+        )
+        cfg_bad_sz = _StepConfigC(
+            4, 0.0, f_ref_arr.ctypes.data, 1.0, 1.0, 1.0 / 3.0, 0, 0, None
+        )
+        assert (
+            lib.gqc_mlip_train_step_ef(
+                ctx_b,
+                ctypes.byref(eb),
+                ctypes.byref(cfg_bad_sz),
+                ctypes.byref(out_zero),
+                None,
+            )
+            == -1
+        )
+        out_bad_sz = _StepOutputC(4, None, None, None, None, g_ptrs, 1)
+        cfg_ok = _StepConfigC(
+            ctypes.sizeof(_StepConfigC),
+            0.0,
+            f_ref_arr.ctypes.data,
+            1.0,
+            1.0,
+            1.0 / 3.0,
+            0,
+            0,
+            None,
+        )
+        assert (
+            lib.gqc_mlip_train_step_ef(
+                ctx_b,
+                ctypes.byref(eb),
+                ctypes.byref(cfg_ok),
+                ctypes.byref(out_bad_sz),
+                None,
+            )
+            == -1
+        )
+        dh_bad_sz = _DirectionalHessianC(4, 0, None, None, 0.0, 0)
+        cfg_dh_bad = _StepConfigC(
+            ctypes.sizeof(_StepConfigC),
+            0.0,
+            f_ref_arr.ctypes.data,
+            1.0,
+            1.0,
+            1.0 / 3.0,
+            0,
+            0,
+            ctypes.pointer(dh_bad_sz),
+        )
+        assert (
+            lib.gqc_mlip_train_step_ef(
+                ctx_b,
+                ctypes.byref(eb),
+                ctypes.byref(cfg_dh_bad),
+                ctypes.byref(out_zero),
+                None,
+            )
+            == -1
+        )
+
+        # 8. update_params edge cases: struct_size mismatch, duplicate param_id, +Inf.
+        shape_3 = (ctypes.c_int64 * 1)(3)
+        good_w = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        inf_w = np.array([1.0, np.inf, 3.0], dtype=np.float32)
+
+        u_bad_sz = _ParamUpdateC(4, 0, 1, shape_3, 1, 12, good_w.ctypes.data, 0)
+        assert (
+            lib.gqc_mlip_train_update_params(ctx_b, ctypes.byref(u_bad_sz), 1, None)
+            == -1
+        )
+
+        u_dup = (_ParamUpdateC * 2)(
+            _ParamUpdateC(
+                ctypes.sizeof(_ParamUpdateC),
+                0,
+                1,
+                shape_3,
+                1,
+                12,
+                good_w.ctypes.data,
+                0,
+            ),
+            _ParamUpdateC(
+                ctypes.sizeof(_ParamUpdateC),
+                0,
+                1,
+                shape_3,
+                1,
+                12,
+                good_w.ctypes.data,
+                0,
+            ),
+        )
+        assert lib.gqc_mlip_train_update_params(ctx_b, u_dup, 2, None) == -1
+
+        u_inf = _ParamUpdateC(
+            ctypes.sizeof(_ParamUpdateC), 0, 1, shape_3, 1, 12, inf_w.ctypes.data, 0
+        )
+        assert (
+            lib.gqc_mlip_train_update_params(ctx_b, ctypes.byref(u_inf), 1, None) == -7
+        )
+
+        stats = _StatsC()
+        assert lib.gqc_mlip_train_get_stats(ctx_b, ctypes.byref(stats)) == 0
+        assert stats.weight_generation == 1
+        assert stats.rejected_updates == 3
+    finally:
+        lib.gqc_mlip_train_destroy(ctx_b)
+
+
 # ---------------------------------------------------------------------------
-# Real RTX 5090 CUDA Standalone Active-Learning & CUDA Graph Replay Test
+# Real CUDA GPU Standalone Active-Learning, Device Buffers & CUDA Graph Replay Test
 # ---------------------------------------------------------------------------
 
 
 def _detect_cuda_arch() -> str | None:
-    """Lazily detect an active CUDA GPU SM architecture inside GPU tests."""
+    """Lazily detect an active CUDA GPU SM architecture respecting CUDA_VISIBLE_DEVICES."""
     from generative_compiler.tensor.native_jit import _find_nvcc
 
+    cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cuda_vis is not None and cuda_vis.strip() in ("", "-1", "NoDevFiles"):
+        return None
+    has_gpu_alloc = os.environ.get("GENERATIVEQC_TENSOR_CUDA_TEST") == "1" or any(
+        bool(os.environ.get(var, "").strip())
+        for var in ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "GPU_DEVICE_ORDINAL")
+    )
+    if not has_gpu_alloc:
+        return None
     if _find_nvcc() is None:
         return None
     smi = shutil.which("nvidia-smi")
     if smi is None:
         return None
+    cmd = [smi, "--query-gpu=compute_cap", "--format=csv,noheader"]
+    if cuda_vis:
+        first_dev = cuda_vis.split(",")[0].strip()
+        if first_dev:
+            cmd.extend(["-i", first_dev])
     proc = subprocess.run(
-        [smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -1345,9 +1988,202 @@ def _detect_cuda_arch() -> str | None:
     return digits if digits.isdigit() else None
 
 
+def _standalone_cuda_device_buffer_driver_source() -> str:
+    """Standalone CUDA C++17 driver exercising device-resident buffers & zero-edge edge cases."""
+    return r"""
+#include <mlip_train.h>
+
+#include <cuda_runtime.h>
+#include <dlfcn.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#define CHECK_EQ(a, b, msg) do { \
+  if ((a) != (b)) { \
+    std::cerr << "CHECK_EQ failed: " << (msg) << " (" << (a) << " != " << (b) << ")\n"; \
+    return 20; \
+  } \
+} while (0)
+
+#define CHECK_CUDA(expr) do { \
+  cudaError_t _err = (expr); \
+  if (_err != cudaSuccess) { \
+    std::cerr << "CUDA error: " << cudaGetErrorString(_err) << "\n"; \
+    return 21; \
+  } \
+} while (0)
+
+int main(int argc, char** argv) {
+  if (argc < 4) return 1;
+  const std::string so_path = argv[1];
+  const std::string batch_path = argv[2];
+  const std::string out_dir = argv[3];
+
+  std::ifstream ifs(batch_path, std::ios::binary);
+  if (!ifs.is_open()) return 2;
+  int32_t n_atoms = 0, n_edges = 0;
+  double e_ref = 0.0, inv_n = 0.0, w_e = 0.0, w_f = 0.0;
+  ifs.read(reinterpret_cast<char*>(&n_atoms), sizeof(int32_t));
+  ifs.read(reinterpret_cast<char*>(&n_edges), sizeof(int32_t));
+  ifs.read(reinterpret_cast<char*>(&e_ref), sizeof(double));
+  ifs.read(reinterpret_cast<char*>(&inv_n), sizeof(double));
+  ifs.read(reinterpret_cast<char*>(&w_e), sizeof(double));
+  ifs.read(reinterpret_cast<char*>(&w_f), sizeof(double));
+  std::vector<float> h_ev(static_cast<size_t>(n_edges) * 3ULL);
+  std::vector<int64_t> h_dst(static_cast<size_t>(n_edges));
+  std::vector<int64_t> h_src(static_cast<size_t>(n_edges));
+  std::vector<float> h_fref(static_cast<size_t>(n_atoms) * 3ULL);
+  ifs.read(reinterpret_cast<char*>(h_ev.data()), static_cast<std::streamsize>(h_ev.size() * sizeof(float)));
+  ifs.read(reinterpret_cast<char*>(h_dst.data()), static_cast<std::streamsize>(h_dst.size() * sizeof(int64_t)));
+  ifs.read(reinterpret_cast<char*>(h_src.data()), static_cast<std::streamsize>(h_src.size() * sizeof(int64_t)));
+  ifs.read(reinterpret_cast<char*>(h_fref.data()), static_cast<std::streamsize>(h_fref.size() * sizeof(float)));
+
+  void* dl = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!dl) return 3;
+  auto param_desc = reinterpret_cast<gqc_mlip_train_param_desc_fn>(dlsym(dl, "gqc_mlip_train_param_desc"));
+  auto create_fn = reinterpret_cast<gqc_mlip_train_create_fn>(dlsym(dl, "gqc_mlip_train_create"));
+  auto destroy_fn = reinterpret_cast<gqc_mlip_train_destroy_fn>(dlsym(dl, "gqc_mlip_train_destroy"));
+  auto eval_inf = reinterpret_cast<gqc_mlip_train_eval_inference_fn>(dlsym(dl, "gqc_mlip_train_eval_inference"));
+  auto step_ef = reinterpret_cast<gqc_mlip_train_step_ef_fn>(dlsym(dl, "gqc_mlip_train_step_ef"));
+  auto get_param = reinterpret_cast<gqc_mlip_train_get_param_fn>(dlsym(dl, "gqc_mlip_train_get_param"));
+  auto update_params = reinterpret_cast<gqc_mlip_train_update_params_fn>(dlsym(dl, "gqc_mlip_train_update_params"));
+
+  // Safe destroy(nullptr) and independent survival after sibling destroy.
+  destroy_fn(nullptr);
+  gqc_mlip_train_handle_t ctx_tmp = nullptr, ctx = nullptr;
+  CHECK_EQ(create_fn(nullptr, &ctx_tmp), GQC_MLIP_TRAIN_OK, "create ctx_tmp");
+  CHECK_EQ(create_fn(nullptr, &ctx), GQC_MLIP_TRAIN_OK, "create ctx");
+  destroy_fn(ctx_tmp);
+
+  gqc_mlip_param_desc_t d0 = {}, d1 = {}, d2 = {};
+  CHECK_EQ(param_desc(0, &d0), GQC_MLIP_TRAIN_OK, "d0");
+  CHECK_EQ(param_desc(1, &d1), GQC_MLIP_TRAIN_OK, "d1");
+  CHECK_EQ(param_desc(2, &d2), GQC_MLIP_TRAIN_OK, "d2");
+
+  cudaStream_t stream = nullptr;
+  CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+  float *d_ev = nullptr, *d_fref = nullptr, *d_fout = nullptr;
+  int64_t *d_dst = nullptr, *d_src = nullptr;
+  float *d_g0 = nullptr, *d_g1 = nullptr, *d_gs = nullptr;
+  float *d_p2 = nullptr;
+  CHECK_CUDA(cudaMalloc(&d_ev, h_ev.size() * sizeof(float)));
+  CHECK_CUDA(cudaMalloc(&d_dst, h_dst.size() * sizeof(int64_t)));
+  CHECK_CUDA(cudaMalloc(&d_src, h_src.size() * sizeof(int64_t)));
+  CHECK_CUDA(cudaMalloc(&d_fref, h_fref.size() * sizeof(float)));
+  CHECK_CUDA(cudaMalloc(&d_fout, h_fref.size() * sizeof(float)));
+  CHECK_CUDA(cudaMalloc(&d_g0, static_cast<size_t>(d0.nbytes)));
+  CHECK_CUDA(cudaMalloc(&d_g1, static_cast<size_t>(d1.nbytes)));
+  CHECK_CUDA(cudaMalloc(&d_gs, static_cast<size_t>(d2.nbytes)));
+  CHECK_CUDA(cudaMalloc(&d_p2, static_cast<size_t>(d2.nbytes)));
+  CHECK_CUDA(cudaMemcpyAsync(d_ev, h_ev.data(), h_ev.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CHECK_CUDA(cudaMemcpyAsync(d_dst, h_dst.data(), h_dst.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+  CHECK_CUDA(cudaMemcpyAsync(d_src, h_src.data(), h_src.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+  CHECK_CUDA(cudaMemcpyAsync(d_fref, h_fref.data(), h_fref.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+  gqc_mlip_train_edge_batch_t eb = {};
+  eb.struct_size = static_cast<uint32_t>(sizeof(eb));
+  eb.n_atoms = n_atoms;
+  eb.n_edges = n_edges;
+  eb.edge_vec = d_ev;
+  eb.dst_idx = d_dst;
+  eb.src_idx = d_src;
+  eb.inputs_on_device = 1;
+  eb.float_dtype = GQC_MLIP_DTYPE_FP32;
+
+  // 1. Device-resident inference (inputs_on_device=1, outputs_on_device=1).
+  double e_dev = 0.0;
+  CHECK_EQ(eval_inf(ctx, &eb, &e_dev, d_fout, 1, static_cast<void*>(stream)), GQC_MLIP_TRAIN_OK, "dev inf");
+
+  // 2. Device-resident train_step_ef (OVERWRITE, then ACCUMULATE -> 2x gradients on GPU).
+  gqc_mlip_train_step_config_t cfg = {};
+  cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+  cfg.e_ref = e_ref;
+  cfg.f_ref = d_fref;
+  cfg.w_e = w_e;
+  cfg.w_f = w_f;
+  cfg.inv_n = inv_n;
+  cfg.grad_mode = GQC_MLIP_GRAD_OVERWRITE;
+  cfg.buffers_on_device = 1;
+  void* d_gptrs[3] = { d_g0, d_g1, d_gs };
+  double loss_dev = 0.0;
+  gqc_mlip_train_step_output_t out = {};
+  out.struct_size = static_cast<uint32_t>(sizeof(out));
+  out.out_loss = &loss_dev;
+  out.out_forces = d_fout;
+  out.grad_ptrs = d_gptrs;
+  out.n_grads = 3;
+  CHECK_EQ(step_ef(ctx, &eb, &cfg, &out, static_cast<void*>(stream)), GQC_MLIP_TRAIN_OK, "dev step overwrite");
+  cfg.grad_mode = GQC_MLIP_GRAD_ACCUMULATE;
+  CHECK_EQ(step_ef(ctx, &eb, &cfg, &out, static_cast<void*>(stream)), GQC_MLIP_TRAIN_OK, "dev step accumulate");
+
+  std::vector<float> h_gs_2x(static_cast<size_t>(d2.numel));
+  CHECK_CUDA(cudaMemcpyAsync(h_gs_2x.data(), d_gs, static_cast<size_t>(d2.nbytes), cudaMemcpyDeviceToHost, stream));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+
+  // 3. Device-resident get_param (out_on_device=1) and update_params (data_on_device=1).
+  CHECK_EQ(get_param(ctx, 2, d_p2, d2.nbytes, 1, static_cast<void*>(stream)), GQC_MLIP_TRAIN_OK, "dev get_param");
+  std::vector<float> h_p2_new = { 0.8f, -0.4f, 0.9f };
+  CHECK_CUDA(cudaMemcpyAsync(d_p2, h_p2_new.data(), static_cast<size_t>(d2.nbytes), cudaMemcpyHostToDevice, stream));
+  gqc_mlip_param_update_t u_dev = {};
+  u_dev.struct_size = static_cast<uint32_t>(sizeof(u_dev));
+  u_dev.param_id = 2;
+  u_dev.ndim = d2.ndim;
+  u_dev.shape = d2.shape;
+  u_dev.dtype = d2.dtype;
+  u_dev.nbytes = d2.nbytes;
+  u_dev.data = d_p2;
+  u_dev.data_on_device = 1;
+  CHECK_EQ(update_params(ctx, &u_dev, 1, static_cast<void*>(stream)), GQC_MLIP_TRAIN_OK, "dev update_params");
+
+  double e_after_dev_update = 0.0;
+  CHECK_EQ(eval_inf(ctx, &eb, &e_after_dev_update, d_fout, 1, static_cast<void*>(stream)), GQC_MLIP_TRAIN_OK, "dev inf after update");
+  if (std::fabs(e_after_dev_update - e_dev) < 1e-5) {
+    std::cerr << "Device update did not change energy!\n";
+    return 22;
+  }
+
+  // 4. Zero-edge inference and struct_size mismatch on CUDA.
+  gqc_mlip_train_edge_batch_t eb_z = {};
+  eb_z.struct_size = static_cast<uint32_t>(sizeof(eb_z));
+  eb_z.n_atoms = n_atoms;
+  eb_z.n_edges = 0;
+  eb_z.inputs_on_device = 1;
+  eb_z.float_dtype = GQC_MLIP_DTYPE_FP32;
+  double e_zero = -1.0;
+  CHECK_EQ(eval_inf(ctx, &eb_z, &e_zero, nullptr, 1, static_cast<void*>(stream)), GQC_MLIP_TRAIN_OK, "cuda zero-edge inf");
+  if (std::fabs(e_zero) > 1e-6) return 23;
+
+  eb_z.struct_size = 4u;
+  CHECK_EQ(eval_inf(ctx, &eb_z, &e_zero, nullptr, 1, static_cast<void*>(stream)), GQC_MLIP_TRAIN_ERR_INVALID_ARG, "cuda bad struct_size");
+
+  std::ofstream ofs(out_dir + "/dev_gs_2x.bin", std::ios::binary);
+  ofs.write(reinterpret_cast<const char*>(h_gs_2x.data()), static_cast<std::streamsize>(h_gs_2x.size() * sizeof(float)));
+  std::ofstream jfs(out_dir + "/dev_summary.json");
+  jfs.precision(17);
+  jfs << "{\"e_dev\": " << e_dev << ", \"loss_dev\": " << loss_dev << ", \"e_after\": " << e_after_dev_update << "}\n";
+
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  cudaFree(d_p2); cudaFree(d_gs); cudaFree(d_g1); cudaFree(d_g0);
+  cudaFree(d_fout); cudaFree(d_fref); cudaFree(d_src); cudaFree(d_dst); cudaFree(d_ev);
+  cudaStreamDestroy(stream);
+  destroy_fn(ctx);
+  dlclose(dl);
+  return 0;
+}
+"""
+
+
 @pytest.mark.gpu
-def test_native_cuda_training_abi_rtx5090_standalone_driver(tmp_path: Path) -> None:
-    """Real CUDA GPU test: standalone C++17 driver with CUDA Graph replay across stable & changed shapes."""
+def test_native_cuda_training_abi_standalone_driver(tmp_path: Path) -> None:
+    """Real CUDA GPU test: standalone C++17 & device-buffer drivers with CUDA Graph replay."""
     arch = _detect_cuda_arch()
     if arch is None:
         pytest.skip("CUDA GPU or nvcc not available in this environment")
@@ -1504,8 +2340,62 @@ def test_native_cuda_training_abi_rtx5090_standalone_driver(tmp_path: Path) -> N
         summary["loss_b2"], float(ref["post_b2_trn"]["loss"]), rtol=rtol, atol=atol
     )
 
+    # Also exercise device-resident buffers (inputs_on_device=1, buffers_on_device=1, data_on_device=1).
+    from generative_compiler.tensor.native_jit import _find_nvcc
+
+    nvcc_bin = _find_nvcc()
+    assert nvcc_bin is not None
+    dev_cu = art_dir / "device_buffer_driver.cu"
+    dev_exe = art_dir / "device_buffer_driver"
+    dev_cu.write_text(_standalone_cuda_device_buffer_driver_source(), encoding="utf-8")
+    cproc = subprocess.run(
+        [
+            nvcc_bin,
+            "-std=c++17",
+            "-O2",
+            f"-I{art_dir}",
+            str(dev_cu),
+            "-o",
+            str(dev_exe),
+            "-ldl",
+            "-lm",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cproc.returncode == 0, (
+        f"Device-buffer CUDA driver compile failed:\n{cproc.stderr or cproc.stdout}"
+    )
+    _assert_zero_python_or_torch_deps(dev_exe)
+
+    dev_out = art_dir / "dev_driver_out"
+    dev_out.mkdir(exist_ok=True)
+    dproc = subprocess.run(
+        [str(dev_exe), str(artifact.so_path), str(b1_path), str(dev_out)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ.copy(),
+    )
+    assert dproc.returncode == 0, (
+        f"Device-buffer CUDA driver failed (rc={dproc.returncode}):\n"
+        f"stdout:\n{dproc.stdout}\nstderr:\n{dproc.stderr}"
+    )
+    dev_sum = json.loads((dev_out / "dev_summary.json").read_text(encoding="utf-8"))
+    np.testing.assert_allclose(
+        dev_sum["e_dev"], float(ref["init_inf"]["energy"]), rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        dev_sum["loss_dev"], float(ref["steps"][0]["trn"]["loss"]), rtol=rtol, atol=atol
+    )
+    dev_gs_2x = np.fromfile(dev_out / "dev_gs_2x.bin", dtype=np.float32)
+    np.testing.assert_allclose(
+        dev_gs_2x, 2.0 * ref["steps"][0]["trn"]["g_p_shared"], rtol=rtol, atol=atol
+    )
+
     print(
-        f"[RTX 5090 CUDA MLIP Training ABI] arch=sm_{arch} "
+        f"[CUDA MLIP Training ABI] arch=sm_{arch} "
         f"train_step={summary['train_step_ms']:.3f}ms "
         f"weight_refresh={summary['weight_refresh_ms']:.3f}ms "
         f"resumed_inf={summary['resumed_inf_ms']:.3f}ms "

@@ -48,8 +48,9 @@
  *        ``gqc_mlip_train_load_weights_buffer`` always complete all device
  *        weight transfers on ``cuda_stream`` before returning.
  *
- * Canonical ``gc_mlip_train_*`` / ``GC_MLIP_TRAIN_*`` aliases are provided
- * alongside the stable ``gqc_mlip_train_*`` / ``GQC_MLIP_TRAIN_*`` ABI symbols.
+ * Canonical ``gc_mlip_train_*`` / ``GC_MLIP_TRAIN_*`` type and macro aliases
+ * are provided alongside the canonical ``gqc_mlip_train_*`` C ABI functions
+ * and ``GQC_MLIP_TRAIN_*`` constants.
  */
 
 #include <stddef.h>

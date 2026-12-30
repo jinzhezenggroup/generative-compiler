@@ -255,6 +255,30 @@ __attribute__((visibility("hidden"))) int {prefix}rt_last_error(void* ptr) {{
 """
 
 
+def _resolve_io_names(
+    io_names: typing.Mapping[str, str] | None,
+) -> dict[str, str]:
+    defaults = {
+        "edge_vec": "edge_vec",
+        "d_edge_vec": "d_edge_vec",
+        "dst_idx": "dst_idx",
+        "src_idx": "src_idx",
+        "dst_type": "dst_type",
+        "e_ref": "e_ref",
+        "f_ref": "f_ref",
+        "inv_n": "inv_n",
+        "w_e": "w_e",
+        "w_f": "w_f",
+        "hvp_ref": "hvp_ref",
+        "w_h": "w_h",
+    }
+    if io_names:
+        for k, v in io_names.items():
+            if k in defaults:
+                defaults[k] = str(v)
+    return defaults
+
+
 def build_train_cpu_bridge(
     *,
     model_id: str,
@@ -270,8 +294,10 @@ def build_train_cpu_bridge(
     grad_map: typing.Mapping[str, str],
     dh_manifest: dict[str, typing.Any] | None = None,
     dh_grad_map: typing.Mapping[str, str] | None = None,
+    io_names: typing.Mapping[str, str] | None = None,
 ) -> str:
     """Emit the standalone C++17 CPU implementation of ``mlip_train.h``."""
+    names = _resolve_io_names(io_names)
     real_t = _c_real_type(float_dtype)
     dtype_enum = _dtype_enum_expr(float_dtype)
     has_dh = dh_manifest is not None
@@ -288,10 +314,11 @@ def build_train_cpu_bridge(
     dh_out = dh_manifest["outputs"] if dh_manifest is not None else {}
     dh_syms = list(dh_manifest["symbols"]) if dh_manifest is not None else []
 
-    has_dst_type = ("dst_type" in inf_in) or ("dst_type" in trn_in)
+    dst_type_nm = names["dst_type"]
+    has_dst_type = (dst_type_nm in inf_in) or (dst_type_nm in trn_in)
     dst_type_is_i32 = (
-        "dst_type" in inf_in and inf_in["dst_type"]["dtype"] == "int32"
-    ) or ("dst_type" in trn_in and trn_in["dst_type"]["dtype"] == "int32")
+        dst_type_nm in inf_in and inf_in[dst_type_nm]["dtype"] == "int32"
+    ) or (dst_type_nm in trn_in and trn_in[dst_type_nm]["dtype"] == "int32")
 
     desc_rows, bind_rows, all_params_bytes, trainable_bytes = _emit_param_table_cpp(
         param_schema,
@@ -405,36 +432,36 @@ static constexpr int kDhNSym = {_sym_index(dh_syms, "N")};
 static constexpr int kDhESym = {_sym_index(dh_syms, "E")};
 
 // Public slot indices for inference sub-runtime.
-static constexpr int kInfEdgeVecSlot = {_slot_of(inf_in, "edge_vec")};
-static constexpr int kInfDstIdxSlot = {_slot_of(inf_in, "dst_idx")};
-static constexpr int kInfSrcIdxSlot = {_slot_of(inf_in, "src_idx")};
-static constexpr int kInfDstTypeSlot = {_slot_of(inf_in, "dst_type")};
+static constexpr int kInfEdgeVecSlot = {_slot_of(inf_in, names["edge_vec"])};
+static constexpr int kInfDstIdxSlot = {_slot_of(inf_in, names["dst_idx"])};
+static constexpr int kInfSrcIdxSlot = {_slot_of(inf_in, names["src_idx"])};
+static constexpr int kInfDstTypeSlot = {_slot_of(inf_in, names["dst_type"])};
 static constexpr int kInfEnergySlot = {_slot_of(inf_out, "energy")};
 static constexpr int kInfForcesSlot = {_slot_of(inf_out, "forces")};
 
 // Public slot indices for E/F training sub-runtime.
-static constexpr int kTrnEdgeVecSlot = {_slot_of(trn_in, "edge_vec")};
-static constexpr int kTrnDstIdxSlot = {_slot_of(trn_in, "dst_idx")};
-static constexpr int kTrnSrcIdxSlot = {_slot_of(trn_in, "src_idx")};
-static constexpr int kTrnDstTypeSlot = {_slot_of(trn_in, "dst_type")};
-static constexpr int kTrnERefSlot = {_slot_of(trn_in, "e_ref")};
-static constexpr int kTrnFRefSlot = {_slot_of(trn_in, "f_ref")};
-static constexpr int kTrnInvNSlot = {_slot_of(trn_in, "inv_n")};
-static constexpr int kTrnWESlot = {_slot_of(trn_in, "w_e")};
-static constexpr int kTrnWFSlot = {_slot_of(trn_in, "w_f")};
+static constexpr int kTrnEdgeVecSlot = {_slot_of(trn_in, names["edge_vec"])};
+static constexpr int kTrnDstIdxSlot = {_slot_of(trn_in, names["dst_idx"])};
+static constexpr int kTrnSrcIdxSlot = {_slot_of(trn_in, names["src_idx"])};
+static constexpr int kTrnDstTypeSlot = {_slot_of(trn_in, names["dst_type"])};
+static constexpr int kTrnERefSlot = {_slot_of(trn_in, names["e_ref"])};
+static constexpr int kTrnFRefSlot = {_slot_of(trn_in, names["f_ref"])};
+static constexpr int kTrnInvNSlot = {_slot_of(trn_in, names["inv_n"])};
+static constexpr int kTrnWESlot = {_slot_of(trn_in, names["w_e"])};
+static constexpr int kTrnWFSlot = {_slot_of(trn_in, names["w_f"])};
 static constexpr int kTrnLossSlot = {_slot_of(trn_out, "loss")};
 static constexpr int kTrnEnergySlot = {_slot_of(trn_out, "energy")};
 static constexpr int kTrnForcesSlot = {_slot_of(trn_out, "forces")};
 
 // Public slot indices for optional directional Hessian sub-runtime.
-static constexpr int kDhEdgeVecSlot = {_slot_of(dh_in, "edge_vec")};
-static constexpr int kDhDEdgeVecSlot = {_slot_of(dh_in, "d_edge_vec")};
-static constexpr int kDhDstIdxSlot = {_slot_of(dh_in, "dst_idx")};
-static constexpr int kDhSrcIdxSlot = {_slot_of(dh_in, "src_idx")};
-static constexpr int kDhDstTypeSlot = {_slot_of(dh_in, "dst_type")};
-static constexpr int kDhHvpRefSlot = {_slot_of(dh_in, "hvp_ref")};
-static constexpr int kDhInvNSlot = {_slot_of(dh_in, "inv_n")};
-static constexpr int kDhWHSlot = {_slot_of(dh_in, "w_h")};
+static constexpr int kDhEdgeVecSlot = {_slot_of(dh_in, names["edge_vec"])};
+static constexpr int kDhDEdgeVecSlot = {_slot_of(dh_in, names["d_edge_vec"])};
+static constexpr int kDhDstIdxSlot = {_slot_of(dh_in, names["dst_idx"])};
+static constexpr int kDhSrcIdxSlot = {_slot_of(dh_in, names["src_idx"])};
+static constexpr int kDhDstTypeSlot = {_slot_of(dh_in, names["dst_type"])};
+static constexpr int kDhHvpRefSlot = {_slot_of(dh_in, names["hvp_ref"])};
+static constexpr int kDhInvNSlot = {_slot_of(dh_in, names["inv_n"])};
+static constexpr int kDhWHSlot = {_slot_of(dh_in, names["w_h"])};
 static constexpr int kDhLossSlot = {_slot_of(dh_out, "loss_h")};
 
 struct ParamBinding {{
@@ -553,11 +580,12 @@ static int set_error(gqc_mlip_train_context_t* ctx, int code, const std::string&
   return code;
 }}
 
-static int sync_trainable_params_to_runtimes(gqc_mlip_train_context_t* ctx) {{
+static int sync_trainable_params_to_runtimes(
+    gqc_mlip_train_context_t* ctx, const std::vector<uint8_t>& param_bytes) {{
   for (int32_t i = 0; i < kNumParams; ++i) {{
     const auto& b = kParamBindings[i];
     if (!b.is_trainable) continue;
-    const uint8_t* src = ctx->all_params.data() + b.all_offset;
+    const uint8_t* src = param_bytes.data() + b.all_offset;
     if (b.inf_slot >= 0) {{
       unsigned char* dst = gqc_inf_model_slot_ptr(ctx->inf_ctx, static_cast<std::size_t>(b.inf_slot));
       if (!dst || gqc_inf_model_slot_bytes(ctx->inf_ctx, static_cast<std::size_t>(b.inf_slot)) != b.nbytes) {{
@@ -585,6 +613,21 @@ static int sync_trainable_params_to_runtimes(gqc_mlip_train_context_t* ctx) {{
   return GQC_MLIP_TRAIN_OK;
 }}
 
+static int copy_checked_slot(
+    gqc_mlip_train_context_t* ctx,
+    unsigned char* dst_ptr,
+    std::size_t slot_bytes,
+    const void* src,
+    std::size_t expected_bytes,
+    const char* label) {{
+  if (expected_bytes == 0ULL) return GQC_MLIP_TRAIN_OK;
+  if (!dst_ptr || slot_bytes != expected_bytes) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_RUNTIME, std::string("Slot size mismatch for ") + label);
+  }}
+  std::memcpy(dst_ptr, src, expected_bytes);
+  return GQC_MLIP_TRAIN_OK;
+}}
+
 static int copy_dst_type_to_slot(
     unsigned char* dst_ptr, std::size_t slot_bytes, const int64_t* dst_type, int32_t n_atoms) {{
   if (n_atoms <= 0) return GQC_MLIP_TRAIN_OK;
@@ -607,6 +650,9 @@ static int copy_dst_type_to_slot(
 static int validate_batch(
     gqc_mlip_train_context_t* ctx, const gqc_mlip_train_edge_batch_t* batch) {{
   if (!batch) return set_error(ctx, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "batch is NULL");
+  if (batch->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_edge_batch_t))) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "batch struct_size mismatch");
+  }}
   if (batch->inputs_on_device != 0) {{
     return set_error(ctx, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "CPU backend requires host input pointers");
   }}
@@ -641,11 +687,15 @@ static int init_subruntimes_from_blobs(gqc_mlip_train_context_t* ctx) {{
     if (gqc_inf_model_load_weights(ctx->inf_ctx, ctx->inf_blob.data(), ctx->inf_blob.size()) != 0) {{
       return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Failed to load inference frozen weights");
     }}
+  }} else if (!ctx->inf_blob.empty()) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Unexpected non-empty inference weights blob");
   }}
   if (gqc_trn_model_weights_bytes() > 0ULL) {{
     if (gqc_trn_model_load_weights(ctx->trn_ctx, ctx->trn_blob.data(), ctx->trn_blob.size()) != 0) {{
       return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Failed to load training frozen weights");
     }}
+  }} else if (!ctx->trn_blob.empty()) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Unexpected non-empty training weights blob");
   }}
 #if {1 if has_dh else 0}
   ctx->dh_ctx = gqc_dh_model_create();
@@ -656,9 +706,15 @@ static int init_subruntimes_from_blobs(gqc_mlip_train_context_t* ctx) {{
     if (gqc_dh_model_load_weights(ctx->dh_ctx, ctx->dh_blob.data(), ctx->dh_blob.size()) != 0) {{
       return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Failed to load directional Hessian frozen weights");
     }}
+  }} else if (!ctx->dh_blob.empty()) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Unexpected non-empty directional Hessian weights blob");
+  }}
+#else
+  if (!ctx->dh_blob.empty()) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Unexpected directional Hessian blob for non-DH library");
   }}
 #endif
-  return sync_trainable_params_to_runtimes(ctx);
+  return sync_trainable_params_to_runtimes(ctx, ctx->all_params);
 }}
 
 }}  // namespace
@@ -728,13 +784,32 @@ int32_t gqc_mlip_train_create(const char* weights_path, gqc_mlip_train_handle_t*
       all_p_bytes != kAllParamsBytes) {{
     return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container schema mismatch");
   }}
-  const uint64_t payload_bytes = all_p_bytes + inf_b_bytes + trn_b_bytes + dh_b_bytes;
-  if (static_cast<uint64_t>(raw.size()) != {TRAIN_WEIGHTS_HEADER_SIZE}ULL + payload_bytes) {{
+  uint64_t rem = static_cast<uint64_t>(raw.size()) - {TRAIN_WEIGHTS_HEADER_SIZE}ULL;
+  if (all_p_bytes > rem) {{
     return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
   }}
+  rem -= all_p_bytes;
+  if (inf_b_bytes > rem) {{
+    return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
+  }}
+  rem -= inf_b_bytes;
+  if (trn_b_bytes > rem) {{
+    return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
+  }}
+  rem -= trn_b_bytes;
+  if (dh_b_bytes != rem) {{
+    return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
+  }}
+  const uint64_t payload_bytes = static_cast<uint64_t>(raw.size()) - {TRAIN_WEIGHTS_HEADER_SIZE}ULL;
   const uint8_t* payload = raw.data() + {TRAIN_WEIGHTS_HEADER_SIZE};
   if (fnv1a64(payload, static_cast<std::size_t>(payload_bytes)) != expected_cksum) {{
     return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container checksum mismatch");
+  }}
+  for (int32_t i = 0; i < kNumParams; ++i) {{
+    const auto& b = kParamBindings[i];
+    if (b.nbytes > 0ULL && !check_all_finite(payload + b.all_offset, b.numel)) {{
+      return set_error(nullptr, GQC_MLIP_TRAIN_ERR_NON_FINITE, "Weights container contains non-finite parameter");
+    }}
   }}
 
   auto* ctx = new gqc_mlip_train_context_t();
@@ -829,16 +904,34 @@ int32_t gqc_mlip_train_eval_inference(
   }}
 
   if (kInfEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-    unsigned char* p = gqc_inf_model_slot_ptr(handle->inf_ctx, static_cast<std::size_t>(kInfEdgeVecSlot));
-    std::memcpy(p, batch->edge_vec, static_cast<std::size_t>(batch->n_edges) * 3ULL * sizeof(Real));
+    const int crc = copy_checked_slot(
+        handle,
+        gqc_inf_model_slot_ptr(handle->inf_ctx, static_cast<std::size_t>(kInfEdgeVecSlot)),
+        gqc_inf_model_slot_bytes(handle->inf_ctx, static_cast<std::size_t>(kInfEdgeVecSlot)),
+        batch->edge_vec,
+        static_cast<std::size_t>(batch->n_edges) * 3ULL * sizeof(Real),
+        "inf.edge_vec");
+    if (crc != GQC_MLIP_TRAIN_OK) return crc;
   }}
   if (kInfDstIdxSlot >= 0 && batch->n_edges > 0) {{
-    unsigned char* p = gqc_inf_model_slot_ptr(handle->inf_ctx, static_cast<std::size_t>(kInfDstIdxSlot));
-    std::memcpy(p, batch->dst_idx, static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t));
+    const int crc = copy_checked_slot(
+        handle,
+        gqc_inf_model_slot_ptr(handle->inf_ctx, static_cast<std::size_t>(kInfDstIdxSlot)),
+        gqc_inf_model_slot_bytes(handle->inf_ctx, static_cast<std::size_t>(kInfDstIdxSlot)),
+        batch->dst_idx,
+        static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t),
+        "inf.dst_idx");
+    if (crc != GQC_MLIP_TRAIN_OK) return crc;
   }}
   if (kInfSrcIdxSlot >= 0 && batch->n_edges > 0) {{
-    unsigned char* p = gqc_inf_model_slot_ptr(handle->inf_ctx, static_cast<std::size_t>(kInfSrcIdxSlot));
-    std::memcpy(p, batch->src_idx, static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t));
+    const int crc = copy_checked_slot(
+        handle,
+        gqc_inf_model_slot_ptr(handle->inf_ctx, static_cast<std::size_t>(kInfSrcIdxSlot)),
+        gqc_inf_model_slot_bytes(handle->inf_ctx, static_cast<std::size_t>(kInfSrcIdxSlot)),
+        batch->src_idx,
+        static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t),
+        "inf.src_idx");
+    if (crc != GQC_MLIP_TRAIN_OK) return crc;
   }}
   if (kInfDstTypeSlot >= 0) {{
     unsigned char* p = gqc_inf_model_slot_ptr(handle->inf_ctx, static_cast<std::size_t>(kInfDstTypeSlot));
@@ -875,6 +968,12 @@ int32_t gqc_mlip_train_step_ef(
   (void)cuda_stream;
   if (!handle || !config || !output) {{
     return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "handle/config/output is NULL");
+  }}
+  if (config->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_step_config_t))) {{
+    return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "config struct_size mismatch");
+  }}
+  if (output->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_step_output_t))) {{
+    return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "output struct_size mismatch");
   }}
   if (config->buffers_on_device != 0) {{
     return set_error(handle, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "CPU backend requires host buffers");
@@ -930,12 +1029,23 @@ int32_t gqc_mlip_train_step_ef(
   }}
 
   const gqc_mlip_train_directional_hessian_t* dh = config->directional_hessian;
-  if (dh && dh->n_directions > 0) {{
-    if (!kHasDirectionalHessian) {{
-      return set_error(handle, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "Library was exported without directional Hessian support");
+  if (dh != nullptr) {{
+    if (dh->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_directional_hessian_t))) {{
+      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "directional_hessian struct_size mismatch");
     }}
-    if (dh->inputs_on_device != 0 || !dh->edge_tangents || !dh->hvp_ref) {{
-      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "Invalid directional Hessian inputs");
+    if (dh->n_directions < 0) {{
+      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "directional_hessian n_directions must be >= 0");
+    }}
+    if (dh->n_directions > 0) {{
+      if (!kHasDirectionalHessian) {{
+        return set_error(handle, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "Library was exported without directional Hessian support");
+      }}
+      if (dh->inputs_on_device != 0) {{
+        return set_error(handle, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "CPU backend requires host directional Hessian inputs");
+      }}
+      if ((batch->n_edges > 0 && !dh->edge_tangents) || !dh->hvp_ref) {{
+        return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "Invalid directional Hessian inputs");
+      }}
     }}
   }}
 
@@ -953,16 +1063,34 @@ int32_t gqc_mlip_train_step_ef(
   const Real w_f_val = static_cast<Real>(config->w_f);
 
   if (kTrnEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-    std::memcpy(gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnEdgeVecSlot)),
-                batch->edge_vec, static_cast<std::size_t>(batch->n_edges) * 3ULL * sizeof(Real));
+    const int crc = copy_checked_slot(
+        handle,
+        gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnEdgeVecSlot)),
+        gqc_trn_model_slot_bytes(handle->trn_ctx, static_cast<std::size_t>(kTrnEdgeVecSlot)),
+        batch->edge_vec,
+        static_cast<std::size_t>(batch->n_edges) * 3ULL * sizeof(Real),
+        "trn.edge_vec");
+    if (crc != GQC_MLIP_TRAIN_OK) return crc;
   }}
   if (kTrnDstIdxSlot >= 0 && batch->n_edges > 0) {{
-    std::memcpy(gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnDstIdxSlot)),
-                batch->dst_idx, static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t));
+    const int crc = copy_checked_slot(
+        handle,
+        gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnDstIdxSlot)),
+        gqc_trn_model_slot_bytes(handle->trn_ctx, static_cast<std::size_t>(kTrnDstIdxSlot)),
+        batch->dst_idx,
+        static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t),
+        "trn.dst_idx");
+    if (crc != GQC_MLIP_TRAIN_OK) return crc;
   }}
   if (kTrnSrcIdxSlot >= 0 && batch->n_edges > 0) {{
-    std::memcpy(gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnSrcIdxSlot)),
-                batch->src_idx, static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t));
+    const int crc = copy_checked_slot(
+        handle,
+        gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnSrcIdxSlot)),
+        gqc_trn_model_slot_bytes(handle->trn_ctx, static_cast<std::size_t>(kTrnSrcIdxSlot)),
+        batch->src_idx,
+        static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t),
+        "trn.src_idx");
+    if (crc != GQC_MLIP_TRAIN_OK) return crc;
   }}
   if (kTrnDstTypeSlot >= 0) {{
     unsigned char* p = gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnDstTypeSlot));
@@ -972,8 +1100,14 @@ int32_t gqc_mlip_train_step_ef(
     }}
   }}
   if (kTrnFRefSlot >= 0) {{
-    std::memcpy(gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnFRefSlot)),
-                config->f_ref, static_cast<std::size_t>(batch->n_atoms) * 3ULL * sizeof(Real));
+    const int crc = copy_checked_slot(
+        handle,
+        gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnFRefSlot)),
+        gqc_trn_model_slot_bytes(handle->trn_ctx, static_cast<std::size_t>(kTrnFRefSlot)),
+        config->f_ref,
+        static_cast<std::size_t>(batch->n_atoms) * 3ULL * sizeof(Real),
+        "trn.f_ref");
+    if (crc != GQC_MLIP_TRAIN_OK) return crc;
   }}
   if (kTrnERefSlot >= 0) {{
     std::memcpy(gqc_trn_model_slot_ptr(handle->trn_ctx, static_cast<std::size_t>(kTrnERefSlot)), &e_ref_val, sizeof(Real));
@@ -1037,16 +1171,34 @@ int32_t gqc_mlip_train_step_ef(
       return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, "Directional Hessian prepare failed");
     }}
     if (kDhEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-      std::memcpy(gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhEdgeVecSlot)),
-                  batch->edge_vec, static_cast<std::size_t>(batch->n_edges) * 3ULL * sizeof(Real));
+      const int crc = copy_checked_slot(
+          handle,
+          gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhEdgeVecSlot)),
+          gqc_dh_model_slot_bytes(handle->dh_ctx, static_cast<std::size_t>(kDhEdgeVecSlot)),
+          batch->edge_vec,
+          static_cast<std::size_t>(batch->n_edges) * 3ULL * sizeof(Real),
+          "dh.edge_vec");
+      if (crc != GQC_MLIP_TRAIN_OK) return crc;
     }}
     if (kDhDstIdxSlot >= 0 && batch->n_edges > 0) {{
-      std::memcpy(gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhDstIdxSlot)),
-                  batch->dst_idx, static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t));
+      const int crc = copy_checked_slot(
+          handle,
+          gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhDstIdxSlot)),
+          gqc_dh_model_slot_bytes(handle->dh_ctx, static_cast<std::size_t>(kDhDstIdxSlot)),
+          batch->dst_idx,
+          static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t),
+          "dh.dst_idx");
+      if (crc != GQC_MLIP_TRAIN_OK) return crc;
     }}
     if (kDhSrcIdxSlot >= 0 && batch->n_edges > 0) {{
-      std::memcpy(gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhSrcIdxSlot)),
-                  batch->src_idx, static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t));
+      const int crc = copy_checked_slot(
+          handle,
+          gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhSrcIdxSlot)),
+          gqc_dh_model_slot_bytes(handle->dh_ctx, static_cast<std::size_t>(kDhSrcIdxSlot)),
+          batch->src_idx,
+          static_cast<std::size_t>(batch->n_edges) * sizeof(int64_t),
+          "dh.src_idx");
+      if (crc != GQC_MLIP_TRAIN_OK) return crc;
     }}
     if (kDhDstTypeSlot >= 0) {{
       unsigned char* p = gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhDstTypeSlot));
@@ -1068,14 +1220,24 @@ int32_t gqc_mlip_train_step_ef(
     const auto* hvp_ref_base = reinterpret_cast<const Real*>(dh->hvp_ref);
     for (int32_t k = 0; k < dh->n_directions; ++k) {{
       if (kDhDEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-        std::memcpy(gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhDEdgeVecSlot)),
-                    tangents_base + static_cast<std::size_t>(k) * edge_stride,
-                    edge_stride * sizeof(Real));
+        const int crc = copy_checked_slot(
+            handle,
+            gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhDEdgeVecSlot)),
+            gqc_dh_model_slot_bytes(handle->dh_ctx, static_cast<std::size_t>(kDhDEdgeVecSlot)),
+            tangents_base + static_cast<std::size_t>(k) * edge_stride,
+            edge_stride * sizeof(Real),
+            "dh.d_edge_vec");
+        if (crc != GQC_MLIP_TRAIN_OK) return crc;
       }}
       if (kDhHvpRefSlot >= 0) {{
-        std::memcpy(gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhHvpRefSlot)),
-                    hvp_ref_base + static_cast<std::size_t>(k) * atom_stride,
-                    atom_stride * sizeof(Real));
+        const int crc = copy_checked_slot(
+            handle,
+            gqc_dh_model_slot_ptr(handle->dh_ctx, static_cast<std::size_t>(kDhHvpRefSlot)),
+            gqc_dh_model_slot_bytes(handle->dh_ctx, static_cast<std::size_t>(kDhHvpRefSlot)),
+            hvp_ref_base + static_cast<std::size_t>(k) * atom_stride,
+            atom_stride * sizeof(Real),
+            "dh.hvp_ref");
+        if (crc != GQC_MLIP_TRAIN_OK) return crc;
       }}
       if (gqc_dh_model_run(handle->dh_ctx) != 0) {{
         return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, "Directional Hessian step failed");
@@ -1148,6 +1310,10 @@ int32_t gqc_mlip_train_update_params(
   std::vector<std::vector<uint8_t>> staged(static_cast<std::size_t>(n_updates));
   for (int32_t i = 0; i < n_updates; ++i) {{
     const auto& u = updates[i];
+    if (u.struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_param_update_t))) {{
+      handle->rejected_updates += 1ULL;
+      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "Update struct_size mismatch");
+    }}
     if (u.data_on_device != 0) {{
       handle->rejected_updates += 1ULL;
       return set_error(handle, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "CPU backend requires host update data");
@@ -1204,17 +1370,26 @@ int32_t gqc_mlip_train_update_params(
     }}
   }}
 
-  // Phase 2: Atomic commit across host storage and all sub-runtimes.
+  // Phase 2: Atomic commit across a candidate parameter buffer and all sub-runtimes.
+  std::vector<uint8_t> next_params = handle->all_params;
   for (int32_t i = 0; i < n_updates; ++i) {{
     const auto& b = kParamBindings[updates[i].param_id];
     if (b.nbytes > 0ULL) {{
-      std::memcpy(handle->all_params.data() + b.all_offset,
+      std::memcpy(next_params.data() + b.all_offset,
                   staged[static_cast<std::size_t>(i)].data(),
                   static_cast<std::size_t>(b.nbytes));
     }}
   }}
-  const int sync_rc = sync_trainable_params_to_runtimes(handle);
-  if (sync_rc != GQC_MLIP_TRAIN_OK) return sync_rc;
+  const int sync_rc = sync_trainable_params_to_runtimes(handle, next_params);
+  if (sync_rc != GQC_MLIP_TRAIN_OK) {{
+    const std::string orig_err = handle->last_error;
+    (void)sync_trainable_params_to_runtimes(handle, handle->all_params);
+    handle->last_error = orig_err;
+    g_last_error = orig_err;
+    handle->rejected_updates += 1ULL;
+    return sync_rc;
+  }}
+  handle->all_params = std::move(next_params);
   handle->weight_generation += 1ULL;
   handle->weight_updates += 1ULL;
   return GQC_MLIP_TRAIN_OK;
@@ -1288,15 +1463,24 @@ int32_t gqc_mlip_train_load_weights_buffer(
       return set_error(handle, GQC_MLIP_TRAIN_ERR_NON_FINITE, "Weight snapshot contains non-finite values");
     }}
   }}
+  std::vector<uint8_t> next_params = handle->all_params;
   for (int32_t i = 0; i < kNumParams; ++i) {{
     const auto& b = kParamBindings[i];
     if (!b.is_trainable || b.nbytes == 0ULL) continue;
-    std::memcpy(handle->all_params.data() + b.all_offset,
+    std::memcpy(next_params.data() + b.all_offset,
                 payload + b.trainable_offset,
                 static_cast<std::size_t>(b.nbytes));
   }}
-  const int sync_rc = sync_trainable_params_to_runtimes(handle);
-  if (sync_rc != GQC_MLIP_TRAIN_OK) return sync_rc;
+  const int sync_rc = sync_trainable_params_to_runtimes(handle, next_params);
+  if (sync_rc != GQC_MLIP_TRAIN_OK) {{
+    const std::string orig_err = handle->last_error;
+    (void)sync_trainable_params_to_runtimes(handle, handle->all_params);
+    handle->last_error = orig_err;
+    g_last_error = orig_err;
+    handle->rejected_updates += 1ULL;
+    return sync_rc;
+  }}
+  handle->all_params = std::move(next_params);
   handle->weight_generation += 1ULL;
   handle->weight_updates += 1ULL;
   return GQC_MLIP_TRAIN_OK;
@@ -1326,8 +1510,10 @@ def build_train_cuda_bridge(
     grad_map: typing.Mapping[str, str],
     dh_manifest: dict[str, typing.Any] | None = None,
     dh_grad_map: typing.Mapping[str, str] | None = None,
+    io_names: typing.Mapping[str, str] | None = None,
 ) -> str:
     """Emit the standalone CUDA C++17 implementation of ``mlip_train.h`` with CUDA Graph LRU caching."""
+    names = _resolve_io_names(io_names)
     real_t = _c_real_type(float_dtype)
     dtype_enum = _dtype_enum_expr(float_dtype)
     has_dh = dh_manifest is not None
@@ -1344,10 +1530,11 @@ def build_train_cuda_bridge(
     dh_out = dh_manifest["outputs"] if dh_manifest is not None else {}
     dh_syms = list(dh_manifest["symbol_order"]) if dh_manifest is not None else []
 
-    has_dst_type = ("dst_type" in inf_in) or ("dst_type" in trn_in)
+    dst_type_nm = names["dst_type"]
+    has_dst_type = (dst_type_nm in inf_in) or (dst_type_nm in trn_in)
     dst_type_is_i32 = (
-        "dst_type" in inf_in and inf_in["dst_type"]["dtype"] == "int32"
-    ) or ("dst_type" in trn_in and trn_in["dst_type"]["dtype"] == "int32")
+        dst_type_nm in inf_in and inf_in[dst_type_nm]["dtype"] == "int32"
+    ) or (dst_type_nm in trn_in and trn_in[dst_type_nm]["dtype"] == "int32")
 
     desc_rows, bind_rows, all_params_bytes, trainable_bytes = _emit_param_table_cpp(
         param_schema,
@@ -1471,34 +1658,34 @@ static constexpr int kDhNumSyms = {len(dh_syms)};
 static constexpr int kDhNSym = {_sym_index(dh_syms, "N")};
 static constexpr int kDhESym = {_sym_index(dh_syms, "E")};
 
-static constexpr int kInfEdgeVecSlot = {_slot_of(inf_in, "edge_vec")};
-static constexpr int kInfDstIdxSlot = {_slot_of(inf_in, "dst_idx")};
-static constexpr int kInfSrcIdxSlot = {_slot_of(inf_in, "src_idx")};
-static constexpr int kInfDstTypeSlot = {_slot_of(inf_in, "dst_type")};
+static constexpr int kInfEdgeVecSlot = {_slot_of(inf_in, names["edge_vec"])};
+static constexpr int kInfDstIdxSlot = {_slot_of(inf_in, names["dst_idx"])};
+static constexpr int kInfSrcIdxSlot = {_slot_of(inf_in, names["src_idx"])};
+static constexpr int kInfDstTypeSlot = {_slot_of(inf_in, names["dst_type"])};
 static constexpr int kInfEnergySlot = {_slot_of(inf_out, "energy")};
 static constexpr int kInfForcesSlot = {_slot_of(inf_out, "forces")};
 
-static constexpr int kTrnEdgeVecSlot = {_slot_of(trn_in, "edge_vec")};
-static constexpr int kTrnDstIdxSlot = {_slot_of(trn_in, "dst_idx")};
-static constexpr int kTrnSrcIdxSlot = {_slot_of(trn_in, "src_idx")};
-static constexpr int kTrnDstTypeSlot = {_slot_of(trn_in, "dst_type")};
-static constexpr int kTrnERefSlot = {_slot_of(trn_in, "e_ref")};
-static constexpr int kTrnFRefSlot = {_slot_of(trn_in, "f_ref")};
-static constexpr int kTrnInvNSlot = {_slot_of(trn_in, "inv_n")};
-static constexpr int kTrnWESlot = {_slot_of(trn_in, "w_e")};
-static constexpr int kTrnWFSlot = {_slot_of(trn_in, "w_f")};
+static constexpr int kTrnEdgeVecSlot = {_slot_of(trn_in, names["edge_vec"])};
+static constexpr int kTrnDstIdxSlot = {_slot_of(trn_in, names["dst_idx"])};
+static constexpr int kTrnSrcIdxSlot = {_slot_of(trn_in, names["src_idx"])};
+static constexpr int kTrnDstTypeSlot = {_slot_of(trn_in, names["dst_type"])};
+static constexpr int kTrnERefSlot = {_slot_of(trn_in, names["e_ref"])};
+static constexpr int kTrnFRefSlot = {_slot_of(trn_in, names["f_ref"])};
+static constexpr int kTrnInvNSlot = {_slot_of(trn_in, names["inv_n"])};
+static constexpr int kTrnWESlot = {_slot_of(trn_in, names["w_e"])};
+static constexpr int kTrnWFSlot = {_slot_of(trn_in, names["w_f"])};
 static constexpr int kTrnLossSlot = {_slot_of(trn_out, "loss")};
 static constexpr int kTrnEnergySlot = {_slot_of(trn_out, "energy")};
 static constexpr int kTrnForcesSlot = {_slot_of(trn_out, "forces")};
 
-static constexpr int kDhEdgeVecSlot = {_slot_of(dh_in, "edge_vec")};
-static constexpr int kDhDEdgeVecSlot = {_slot_of(dh_in, "d_edge_vec")};
-static constexpr int kDhDstIdxSlot = {_slot_of(dh_in, "dst_idx")};
-static constexpr int kDhSrcIdxSlot = {_slot_of(dh_in, "src_idx")};
-static constexpr int kDhDstTypeSlot = {_slot_of(dh_in, "dst_type")};
-static constexpr int kDhHvpRefSlot = {_slot_of(dh_in, "hvp_ref")};
-static constexpr int kDhInvNSlot = {_slot_of(dh_in, "inv_n")};
-static constexpr int kDhWHSlot = {_slot_of(dh_in, "w_h")};
+static constexpr int kDhEdgeVecSlot = {_slot_of(dh_in, names["edge_vec"])};
+static constexpr int kDhDEdgeVecSlot = {_slot_of(dh_in, names["d_edge_vec"])};
+static constexpr int kDhDstIdxSlot = {_slot_of(dh_in, names["dst_idx"])};
+static constexpr int kDhSrcIdxSlot = {_slot_of(dh_in, names["src_idx"])};
+static constexpr int kDhDstTypeSlot = {_slot_of(dh_in, names["dst_type"])};
+static constexpr int kDhHvpRefSlot = {_slot_of(dh_in, names["hvp_ref"])};
+static constexpr int kDhInvNSlot = {_slot_of(dh_in, names["inv_n"])};
+static constexpr int kDhWHSlot = {_slot_of(dh_in, names["w_h"])};
 static constexpr int kDhLossSlot = {_slot_of(dh_out, "loss_h")};
 
 __global__ void __launch_bounds__(256) gqc_train_add_vec_kernel(
@@ -1673,11 +1860,11 @@ static void clear_graph_cache(GraphCacheEntry* entries, int count) {{
 }}
 
 static int sync_trainable_params_to_runtimes(
-    gqc_mlip_train_context_t* ctx, cudaStream_t stream) {{
+    gqc_mlip_train_context_t* ctx, const std::vector<uint8_t>& param_bytes, cudaStream_t stream) {{
   for (int32_t i = 0; i < kNumParams; ++i) {{
     const auto& b = kParamBindings[i];
     if (!b.is_trainable || b.nbytes == 0ULL) continue;
-    const uint8_t* src = ctx->all_params.data() + b.all_offset;
+    const uint8_t* src = param_bytes.data() + b.all_offset;
     if (b.inf_slot >= 0) {{
       void* dst = gqc_inf_rt_slot_ptr(ctx->inf_ctx, b.inf_slot);
       if (!dst || gqc_inf_rt_slot_bytes(ctx->inf_ctx, b.inf_slot) != b.nbytes) {{
@@ -1717,6 +1904,26 @@ static int sync_trainable_params_to_runtimes(
   const cudaError_t serr = cudaStreamSynchronize(stream);
   if (serr != cudaSuccess) {{
     return set_error(ctx, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(serr));
+  }}
+  return GQC_MLIP_TRAIN_OK;
+}}
+
+static int upload_checked_slot(
+    gqc_mlip_train_context_t* ctx,
+    void* dst_ptr,
+    size_t slot_bytes,
+    const void* src,
+    size_t expected_bytes,
+    cudaMemcpyKind kind,
+    cudaStream_t stream,
+    const char* label) {{
+  if (expected_bytes == 0ULL) return GQC_MLIP_TRAIN_OK;
+  if (!dst_ptr || slot_bytes != expected_bytes) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_RUNTIME, std::string("CUDA slot size mismatch for ") + label);
+  }}
+  const cudaError_t cerr = cudaMemcpyAsync(dst_ptr, src, expected_bytes, kind, stream);
+  if (cerr != cudaSuccess) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
   }}
   return GQC_MLIP_TRAIN_OK;
 }}
@@ -1770,6 +1977,9 @@ static int upload_dst_type_slot(
 static int validate_batch(
     gqc_mlip_train_context_t* ctx, const gqc_mlip_train_edge_batch_t* batch) {{
   if (!batch) return set_error(ctx, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "batch is NULL");
+  if (batch->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_edge_batch_t))) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "batch struct_size mismatch");
+  }}
   if (batch->float_dtype != 0 && batch->float_dtype != kFloatDtype) {{
     return set_error(ctx, GQC_MLIP_TRAIN_ERR_DTYPE_MISMATCH, "batch float_dtype mismatch");
   }}
@@ -1885,6 +2095,8 @@ static int run_with_graph_cache(
     }}
   }}
 
+  // Clear any sticky error from a failed stream capture before eager fallback.
+  (void)cudaGetLastError();
   // Fallback to eager launch if stream capture is unavailable on this stream.
   if (eval_fn(rt_ctx, static_cast<void*>(stream)) != 0) {{
     return set_error(ctx, GQC_MLIP_TRAIN_ERR_RUNTIME, "CUDA eager eval failed");
@@ -1929,8 +2141,12 @@ static int init_subruntimes_from_blobs(gqc_mlip_train_context_t* ctx) {{
           ctx->dh_blob.size()) != 0) {{
     return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Failed to load CUDA directional Hessian frozen weights");
   }}
+#else
+  if (!ctx->dh_blob.empty()) {{
+    return set_error(ctx, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Unexpected directional Hessian blob for non-DH library");
+  }}
 #endif
-  return sync_trainable_params_to_runtimes(ctx, ctx->own_stream);
+  return sync_trainable_params_to_runtimes(ctx, ctx->all_params, ctx->own_stream);
 }}
 
 }}  // namespace
@@ -2000,13 +2216,32 @@ int32_t gqc_mlip_train_create(const char* weights_path, gqc_mlip_train_handle_t*
       all_p_bytes != kAllParamsBytes) {{
     return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container schema mismatch");
   }}
-  const uint64_t payload_bytes = all_p_bytes + inf_b_bytes + trn_b_bytes + dh_b_bytes;
-  if (static_cast<uint64_t>(raw.size()) != {TRAIN_WEIGHTS_HEADER_SIZE}ULL + payload_bytes) {{
+  uint64_t rem = static_cast<uint64_t>(raw.size()) - {TRAIN_WEIGHTS_HEADER_SIZE}ULL;
+  if (all_p_bytes > rem) {{
     return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
   }}
+  rem -= all_p_bytes;
+  if (inf_b_bytes > rem) {{
+    return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
+  }}
+  rem -= inf_b_bytes;
+  if (trn_b_bytes > rem) {{
+    return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
+  }}
+  rem -= trn_b_bytes;
+  if (dh_b_bytes != rem) {{
+    return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container size mismatch");
+  }}
+  const uint64_t payload_bytes = static_cast<uint64_t>(raw.size()) - {TRAIN_WEIGHTS_HEADER_SIZE}ULL;
   const uint8_t* payload = raw.data() + {TRAIN_WEIGHTS_HEADER_SIZE};
   if (fnv1a64(payload, static_cast<std::size_t>(payload_bytes)) != expected_cksum) {{
     return set_error(nullptr, GQC_MLIP_TRAIN_ERR_CORRUPT_WEIGHTS, "Weights container checksum mismatch");
+  }}
+  for (int32_t i = 0; i < kNumParams; ++i) {{
+    const auto& b = kParamBindings[i];
+    if (b.nbytes > 0ULL && !check_all_finite(payload + b.all_offset, b.numel)) {{
+      return set_error(nullptr, GQC_MLIP_TRAIN_ERR_NON_FINITE, "Weights container contains non-finite parameter");
+    }}
   }}
 
   auto* ctx = new gqc_mlip_train_context_t();
@@ -2051,6 +2286,9 @@ int32_t gqc_mlip_train_clone(gqc_mlip_train_handle_t src_handle, gqc_mlip_train_
 
 void gqc_mlip_train_destroy(gqc_mlip_train_handle_t handle) {{
   if (!handle) return;
+  if (handle->own_stream) {{
+    (void)cudaStreamSynchronize(handle->own_stream);
+  }}
   clear_graph_cache(handle->inf_graphs, gqc_mlip_train_context_t::kMaxGraphCache);
   clear_graph_cache(handle->trn_graphs, gqc_mlip_train_context_t::kMaxGraphCache);
 #if {1 if has_dh else 0}
@@ -2103,31 +2341,40 @@ int32_t gqc_mlip_train_eval_inference(
   const cudaMemcpyKind in_kind =
       batch->inputs_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
   if (kInfEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-    const cudaError_t cerr = cudaMemcpyAsync(
+    const int urc = upload_checked_slot(
+        handle,
         gqc_inf_rt_slot_ptr(handle->inf_ctx, kInfEdgeVecSlot),
+        gqc_inf_rt_slot_bytes(handle->inf_ctx, kInfEdgeVecSlot),
         batch->edge_vec,
         static_cast<size_t>(batch->n_edges) * 3ULL * sizeof(Real),
         in_kind,
-        stream);
-    if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+        stream,
+        "inf.edge_vec");
+    if (urc != GQC_MLIP_TRAIN_OK) return urc;
   }}
   if (kInfDstIdxSlot >= 0 && batch->n_edges > 0) {{
-    const cudaError_t cerr = cudaMemcpyAsync(
+    const int urc = upload_checked_slot(
+        handle,
         gqc_inf_rt_slot_ptr(handle->inf_ctx, kInfDstIdxSlot),
+        gqc_inf_rt_slot_bytes(handle->inf_ctx, kInfDstIdxSlot),
         batch->dst_idx,
         static_cast<size_t>(batch->n_edges) * sizeof(int64_t),
         in_kind,
-        stream);
-    if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+        stream,
+        "inf.dst_idx");
+    if (urc != GQC_MLIP_TRAIN_OK) return urc;
   }}
   if (kInfSrcIdxSlot >= 0 && batch->n_edges > 0) {{
-    const cudaError_t cerr = cudaMemcpyAsync(
+    const int urc = upload_checked_slot(
+        handle,
         gqc_inf_rt_slot_ptr(handle->inf_ctx, kInfSrcIdxSlot),
+        gqc_inf_rt_slot_bytes(handle->inf_ctx, kInfSrcIdxSlot),
         batch->src_idx,
         static_cast<size_t>(batch->n_edges) * sizeof(int64_t),
         in_kind,
-        stream);
-    if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+        stream,
+        "inf.src_idx");
+    if (urc != GQC_MLIP_TRAIN_OK) return urc;
   }}
   if (kInfDstTypeSlot >= 0) {{
     const int drc = upload_dst_type_slot(
@@ -2195,6 +2442,12 @@ int32_t gqc_mlip_train_step_ef(
   if (!handle || !config || !output) {{
     return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "handle/config/output is NULL");
   }}
+  if (config->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_step_config_t))) {{
+    return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "config struct_size mismatch");
+  }}
+  if (output->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_step_output_t))) {{
+    return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "output struct_size mismatch");
+  }}
   if (config->grad_mode != GQC_MLIP_GRAD_OVERWRITE && config->grad_mode != GQC_MLIP_GRAD_ACCUMULATE) {{
     return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "Invalid grad_mode");
   }}
@@ -2245,12 +2498,20 @@ int32_t gqc_mlip_train_step_ef(
   }}
 
   const gqc_mlip_train_directional_hessian_t* dh = config->directional_hessian;
-  if (dh && dh->n_directions > 0) {{
-    if (!kHasDirectionalHessian) {{
-      return set_error(handle, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "Library was exported without directional Hessian support");
+  if (dh != nullptr) {{
+    if (dh->struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_train_directional_hessian_t))) {{
+      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "directional_hessian struct_size mismatch");
     }}
-    if (!dh->edge_tangents || !dh->hvp_ref) {{
-      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "Invalid directional Hessian inputs");
+    if (dh->n_directions < 0) {{
+      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "directional_hessian n_directions must be >= 0");
+    }}
+    if (dh->n_directions > 0) {{
+      if (!kHasDirectionalHessian) {{
+        return set_error(handle, GQC_MLIP_TRAIN_ERR_UNSUPPORTED, "Library was exported without directional Hessian support");
+      }}
+      if ((batch->n_edges > 0 && !dh->edge_tangents) || !dh->hvp_ref) {{
+        return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "Invalid directional Hessian inputs");
+      }}
     }}
   }}
 
@@ -2274,31 +2535,40 @@ int32_t gqc_mlip_train_step_ef(
       config->buffers_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
 
   if (kTrnEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-    const cudaError_t cerr = cudaMemcpyAsync(
+    const int urc = upload_checked_slot(
+        handle,
         gqc_trn_rt_slot_ptr(handle->trn_ctx, kTrnEdgeVecSlot),
+        gqc_trn_rt_slot_bytes(handle->trn_ctx, kTrnEdgeVecSlot),
         batch->edge_vec,
         static_cast<size_t>(batch->n_edges) * 3ULL * sizeof(Real),
         in_kind,
-        stream);
-    if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+        stream,
+        "trn.edge_vec");
+    if (urc != GQC_MLIP_TRAIN_OK) return urc;
   }}
   if (kTrnDstIdxSlot >= 0 && batch->n_edges > 0) {{
-    const cudaError_t cerr = cudaMemcpyAsync(
+    const int urc = upload_checked_slot(
+        handle,
         gqc_trn_rt_slot_ptr(handle->trn_ctx, kTrnDstIdxSlot),
+        gqc_trn_rt_slot_bytes(handle->trn_ctx, kTrnDstIdxSlot),
         batch->dst_idx,
         static_cast<size_t>(batch->n_edges) * sizeof(int64_t),
         in_kind,
-        stream);
-    if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+        stream,
+        "trn.dst_idx");
+    if (urc != GQC_MLIP_TRAIN_OK) return urc;
   }}
   if (kTrnSrcIdxSlot >= 0 && batch->n_edges > 0) {{
-    const cudaError_t cerr = cudaMemcpyAsync(
+    const int urc = upload_checked_slot(
+        handle,
         gqc_trn_rt_slot_ptr(handle->trn_ctx, kTrnSrcIdxSlot),
+        gqc_trn_rt_slot_bytes(handle->trn_ctx, kTrnSrcIdxSlot),
         batch->src_idx,
         static_cast<size_t>(batch->n_edges) * sizeof(int64_t),
         in_kind,
-        stream);
-    if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+        stream,
+        "trn.src_idx");
+    if (urc != GQC_MLIP_TRAIN_OK) return urc;
   }}
   if (kTrnDstTypeSlot >= 0) {{
     const int drc = upload_dst_type_slot(
@@ -2312,13 +2582,16 @@ int32_t gqc_mlip_train_step_ef(
     if (drc != GQC_MLIP_TRAIN_OK) return drc;
   }}
   if (kTrnFRefSlot >= 0) {{
-    const cudaError_t cerr = cudaMemcpyAsync(
+    const int urc = upload_checked_slot(
+        handle,
         gqc_trn_rt_slot_ptr(handle->trn_ctx, kTrnFRefSlot),
+        gqc_trn_rt_slot_bytes(handle->trn_ctx, kTrnFRefSlot),
         config->f_ref,
         static_cast<size_t>(batch->n_atoms) * 3ULL * sizeof(Real),
         buf_in_kind,
-        stream);
-    if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+        stream,
+        "trn.f_ref");
+    if (urc != GQC_MLIP_TRAIN_OK) return urc;
   }}
   if (kTrnERefSlot >= 0) {{
     const cudaError_t cerr = cudaMemcpyAsync(
@@ -2484,22 +2757,40 @@ int32_t gqc_mlip_train_step_ef(
       return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, "CUDA directional Hessian prepare failed");
     }}
     if (kDhEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-      const cudaError_t cerr = cudaMemcpyAsync(
+      const int urc = upload_checked_slot(
+          handle,
           gqc_dh_rt_slot_ptr(handle->dh_ctx, kDhEdgeVecSlot),
-          batch->edge_vec, static_cast<size_t>(batch->n_edges) * 3ULL * sizeof(Real), in_kind, stream);
-      if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+          gqc_dh_rt_slot_bytes(handle->dh_ctx, kDhEdgeVecSlot),
+          batch->edge_vec,
+          static_cast<size_t>(batch->n_edges) * 3ULL * sizeof(Real),
+          in_kind,
+          stream,
+          "dh.edge_vec");
+      if (urc != GQC_MLIP_TRAIN_OK) return urc;
     }}
     if (kDhDstIdxSlot >= 0 && batch->n_edges > 0) {{
-      const cudaError_t cerr = cudaMemcpyAsync(
+      const int urc = upload_checked_slot(
+          handle,
           gqc_dh_rt_slot_ptr(handle->dh_ctx, kDhDstIdxSlot),
-          batch->dst_idx, static_cast<size_t>(batch->n_edges) * sizeof(int64_t), in_kind, stream);
-      if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+          gqc_dh_rt_slot_bytes(handle->dh_ctx, kDhDstIdxSlot),
+          batch->dst_idx,
+          static_cast<size_t>(batch->n_edges) * sizeof(int64_t),
+          in_kind,
+          stream,
+          "dh.dst_idx");
+      if (urc != GQC_MLIP_TRAIN_OK) return urc;
     }}
     if (kDhSrcIdxSlot >= 0 && batch->n_edges > 0) {{
-      const cudaError_t cerr = cudaMemcpyAsync(
+      const int urc = upload_checked_slot(
+          handle,
           gqc_dh_rt_slot_ptr(handle->dh_ctx, kDhSrcIdxSlot),
-          batch->src_idx, static_cast<size_t>(batch->n_edges) * sizeof(int64_t), in_kind, stream);
-      if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+          gqc_dh_rt_slot_bytes(handle->dh_ctx, kDhSrcIdxSlot),
+          batch->src_idx,
+          static_cast<size_t>(batch->n_edges) * sizeof(int64_t),
+          in_kind,
+          stream,
+          "dh.src_idx");
+      if (urc != GQC_MLIP_TRAIN_OK) return urc;
     }}
     if (kDhDstTypeSlot >= 0) {{
       const int drc = upload_dst_type_slot(
@@ -2529,18 +2820,28 @@ int32_t gqc_mlip_train_step_ef(
     const auto* hvp_ref_base = reinterpret_cast<const Real*>(dh->hvp_ref);
     for (int32_t k = 0; k < dh->n_directions; ++k) {{
       if (kDhDEdgeVecSlot >= 0 && batch->n_edges > 0) {{
-        const cudaError_t cerr = cudaMemcpyAsync(
+        const int urc = upload_checked_slot(
+            handle,
             gqc_dh_rt_slot_ptr(handle->dh_ctx, kDhDEdgeVecSlot),
+            gqc_dh_rt_slot_bytes(handle->dh_ctx, kDhDEdgeVecSlot),
             tangents_base + static_cast<size_t>(k) * edge_stride,
-            edge_stride * sizeof(Real), dh_kind, stream);
-        if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+            edge_stride * sizeof(Real),
+            dh_kind,
+            stream,
+            "dh.d_edge_vec");
+        if (urc != GQC_MLIP_TRAIN_OK) return urc;
       }}
       if (kDhHvpRefSlot >= 0) {{
-        const cudaError_t cerr = cudaMemcpyAsync(
+        const int urc = upload_checked_slot(
+            handle,
             gqc_dh_rt_slot_ptr(handle->dh_ctx, kDhHvpRefSlot),
+            gqc_dh_rt_slot_bytes(handle->dh_ctx, kDhHvpRefSlot),
             hvp_ref_base + static_cast<size_t>(k) * atom_stride,
-            atom_stride * sizeof(Real), dh_kind, stream);
-        if (cerr != cudaSuccess) return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, cudaGetErrorString(cerr));
+            atom_stride * sizeof(Real),
+            dh_kind,
+            stream,
+            "dh.hvp_ref");
+        if (urc != GQC_MLIP_TRAIN_OK) return urc;
       }}
       if (gqc_dh_rt_eval(handle->dh_ctx, static_cast<void*>(stream)) != 0) {{
         return set_error(handle, GQC_MLIP_TRAIN_ERR_RUNTIME, "CUDA directional Hessian eval failed");
@@ -2657,6 +2958,10 @@ int32_t gqc_mlip_train_update_params(
   std::vector<std::vector<uint8_t>> staged(static_cast<std::size_t>(n_updates));
   for (int32_t i = 0; i < n_updates; ++i) {{
     const auto& u = updates[i];
+    if (u.struct_size != static_cast<uint32_t>(sizeof(gqc_mlip_param_update_t))) {{
+      handle->rejected_updates += 1ULL;
+      return set_error(handle, GQC_MLIP_TRAIN_ERR_INVALID_ARG, "Update struct_size mismatch");
+    }}
     if (u.param_id < 0 || u.param_id >= kNumParams) {{
       handle->rejected_updates += 1ULL;
       return set_error(handle, GQC_MLIP_TRAIN_ERR_BAD_PARAM_ID, "Update param_id out of range");
@@ -2724,17 +3029,26 @@ int32_t gqc_mlip_train_update_params(
     }}
   }}
 
-  // Phase 2: Atomic commit to host + all sub-runtime device static_arena slots.
+  // Phase 2: Atomic commit to candidate buffer + all sub-runtime device static_arena slots.
+  std::vector<uint8_t> next_params = handle->all_params;
   for (int32_t i = 0; i < n_updates; ++i) {{
     const auto& b = kParamBindings[updates[i].param_id];
     if (b.nbytes > 0ULL) {{
-      std::memcpy(handle->all_params.data() + b.all_offset,
+      std::memcpy(next_params.data() + b.all_offset,
                   staged[static_cast<std::size_t>(i)].data(),
                   static_cast<std::size_t>(b.nbytes));
     }}
   }}
-  const int sync_rc = sync_trainable_params_to_runtimes(handle, stream);
-  if (sync_rc != GQC_MLIP_TRAIN_OK) return sync_rc;
+  const int sync_rc = sync_trainable_params_to_runtimes(handle, next_params, stream);
+  if (sync_rc != GQC_MLIP_TRAIN_OK) {{
+    const std::string orig_err = handle->last_error;
+    (void)sync_trainable_params_to_runtimes(handle, handle->all_params, stream);
+    handle->last_error = orig_err;
+    g_last_error = orig_err;
+    handle->rejected_updates += 1ULL;
+    return sync_rc;
+  }}
+  handle->all_params = std::move(next_params);
   handle->weight_generation += 1ULL;
   handle->weight_updates += 1ULL;
   return GQC_MLIP_TRAIN_OK;
@@ -2807,16 +3121,25 @@ int32_t gqc_mlip_train_load_weights_buffer(
       return set_error(handle, GQC_MLIP_TRAIN_ERR_NON_FINITE, "Weight snapshot contains non-finite values");
     }}
   }}
+  std::vector<uint8_t> next_params = handle->all_params;
   for (int32_t i = 0; i < kNumParams; ++i) {{
     const auto& b = kParamBindings[i];
     if (!b.is_trainable || b.nbytes == 0ULL) continue;
-    std::memcpy(handle->all_params.data() + b.all_offset,
+    std::memcpy(next_params.data() + b.all_offset,
                 payload + b.trainable_offset,
                 static_cast<std::size_t>(b.nbytes));
   }}
   cudaStream_t stream = select_stream(handle, cuda_stream);
-  const int sync_rc = sync_trainable_params_to_runtimes(handle, stream);
-  if (sync_rc != GQC_MLIP_TRAIN_OK) return sync_rc;
+  const int sync_rc = sync_trainable_params_to_runtimes(handle, next_params, stream);
+  if (sync_rc != GQC_MLIP_TRAIN_OK) {{
+    const std::string orig_err = handle->last_error;
+    (void)sync_trainable_params_to_runtimes(handle, handle->all_params, stream);
+    handle->last_error = orig_err;
+    g_last_error = orig_err;
+    handle->rejected_updates += 1ULL;
+    return sync_rc;
+  }}
+  handle->all_params = std::move(next_params);
   handle->weight_generation += 1ULL;
   handle->weight_updates += 1ULL;
   return GQC_MLIP_TRAIN_OK;
