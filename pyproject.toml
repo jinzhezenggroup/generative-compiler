@@ -155,6 +155,7 @@ ignore = ["E501", "E741", "B023", "B905"]
 "python/generative_compiler/tensor/native_loop.py" = ["TID251"]
 "python/generative_compiler/tensor/oracles.py" = ["TID251"]
 "python/generative_compiler/tensor/packing.py" = ["TID251"]
+"python/generative_compiler/tensor/precision_search.py" = ["TID251"]
 "python/generative_compiler/tensor/prng.py" = ["TID251"]
 "python/generative_compiler/tensor/qc_optimizations.py" = ["TID251"]
 
