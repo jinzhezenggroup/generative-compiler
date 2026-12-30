@@ -739,14 +739,15 @@ def emit_cuda_resident_dynamic_source(
             return not sym_shapes[st.inputs[0]][ax_op].is_static
         return False
 
-    depends_on_dyn_input: list[bool] = [False] * len(plan.steps)
+    depends_on_runtime_input: list[bool] = [False] * len(plan.steps)
     for i, step in enumerate(plan.steps):
         if step.node.op == "input":
-            depends_on_dyn_input[i] = step.node.attrs["name"] not in static_names
+            depends_on_runtime_input[i] = step.node.attrs["name"] not in static_names
         else:
-            depends_on_dyn_input[i] = any(
-                depends_on_dyn_input[ch] for ch in step.inputs
+            depends_on_runtime_input[i] = any(
+                depends_on_runtime_input[ch] for ch in step.inputs
             ) or _depends_on_sym_extent(i)
+    depends_on_dyn_input: list[bool] = list(depends_on_runtime_input)
 
     # Never compact a step (or its downstream consumers) into a 1-node static_arena
     # slot or hoist it to load-time if any consumer gathers from it via
@@ -3177,11 +3178,30 @@ def emit_cuda_resident_dynamic_source(
             if st.node.op == "reduce" and not sym_shapes[i]:
                 continue
             dyn_deps: set[int] = set()
+            has_mutable_static_dep = False
             for d in (i, *_collect_virtual_deps(plan, i)):
                 for ch in plan.steps[d].inputs:
-                    if not plan.steps[ch].virtual and is_dynamic_step[ch]:
-                        dyn_deps.add(ch)
-            if dyn_deps and dyn_deps.issubset({dst_type_step, *topo_invariant_steps}):
+                    if not plan.steps[ch].virtual:
+                        if is_dynamic_step[ch]:
+                            dyn_deps.add(ch)
+                        elif depends_on_runtime_input[ch] or (
+                            plan.steps[ch].node.op not in ("input", "constant")
+                            and depends_on_dyn_input[ch]
+                        ):
+                            # Static-shape runtime inputs (e.g. trainable parameters
+                            # such as type_emb), expressions derived from them, and
+                            # computed static steps not hoisted to load_time_stmts
+                            # are evaluated in cuda_eval (after cuda_topo_eval), so
+                            # dependents must never be hoisted into cuda_topo_eval.
+                            has_mutable_static_dep = True
+                            break
+                if has_mutable_static_dep:
+                    break
+            if (
+                not has_mutable_static_dep
+                and dyn_deps
+                and dyn_deps.issubset({dst_type_step, *topo_invariant_steps})
+            ):
                 topo_invariant_steps.add(i)
 
     # 4. Assign dynamic_arena slots ONLY for materialized dynamic tensors that live in HBM.
