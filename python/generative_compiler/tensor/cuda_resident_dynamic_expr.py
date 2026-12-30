@@ -50,6 +50,7 @@ def _emit_device_read_expr(
     use_dyn_offs_ptr: bool = False,
     smem_inlines: frozenset[int] = frozenset(),
     fp16_dyn_steps: frozenset[int] = frozenset(),
+    lowp_is_bf16: bool = False,
     mutable_static_steps: frozenset[int] = frozenset(),
     tmp_counter: list[int],
     preamble: list[str],
@@ -82,12 +83,16 @@ def _emit_device_read_expr(
             ):
                 inner = int(_sym_product(sym_shapes[step_idx]).factor)
                 if step_idx in fp16_dyn_steps and dtype == "float32":
-                    return f"__half2float(__ldg(reinterpret_cast<const __half*>(dyn_arena + {off_e}) + static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})))"
+                    lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
+                    lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
+                    return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})))"
                 if dtype in ("float32", "float64", "int64"):
                     return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr}))"
                 return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})]"
             if step_idx in fp16_dyn_steps and dtype == "float32":
-                return f"__half2float(__ldg(reinterpret_cast<const __half*>(dyn_arena + {off_e}) + ({flat_expr})))"
+                lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
+                lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
+                return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({flat_expr})))"
             if dtype in ("float32", "float64", "int64"):
                 return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + ({flat_expr}))"
             return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[{flat_expr}]"
@@ -128,6 +133,7 @@ def _emit_device_read_expr(
             use_dyn_offs_ptr=use_dyn_offs_ptr,
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -192,6 +198,7 @@ def _emit_device_read_expr(
             use_dyn_offs_ptr=use_dyn_offs_ptr,
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -303,6 +310,7 @@ def _emit_device_read_expr(
                     use_dyn_offs_ptr=use_dyn_offs_ptr,
                     smem_inlines=smem_inlines,
                     fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -343,6 +351,7 @@ def _emit_device_read_expr(
                     use_dyn_offs_ptr=use_dyn_offs_ptr,
                     smem_inlines=smem_inlines,
                     fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -386,6 +395,7 @@ def _emit_device_read_expr(
             use_dyn_offs_ptr=use_dyn_offs_ptr,
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )
@@ -525,6 +535,7 @@ def _emit_step_compute_stmt(
     use_dyn_offs_ptr: bool = False,
     smem_inlines: frozenset[int] = frozenset(),
     fp16_dyn_steps: frozenset[int] = frozenset(),
+    lowp_is_bf16: bool = False,
     mutable_static_steps: frozenset[int] = frozenset(),
     tmp_counter: list[int] | None = None,
 ) -> tuple[list[str], str]:
@@ -566,6 +577,7 @@ def _emit_step_compute_stmt(
             use_dyn_offs_ptr=use_dyn_offs_ptr,
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -708,6 +720,7 @@ def _emit_step_compute_stmt(
                         use_dyn_offs_ptr=use_dyn_offs_ptr,
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -747,6 +760,7 @@ def _emit_step_compute_stmt(
                         use_dyn_offs_ptr=use_dyn_offs_ptr,
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -996,6 +1010,7 @@ def _emit_step_compute_stmt(
                 use_dyn_offs_ptr=use_dyn_offs_ptr,
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1041,6 +1056,7 @@ def _emit_step_compute_stmt(
                 use_dyn_offs_ptr=use_dyn_offs_ptr,
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1079,6 +1095,7 @@ def _emit_step_compute_stmt(
             use_dyn_offs_ptr=use_dyn_offs_ptr,
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )
@@ -1143,6 +1160,7 @@ def _emit_step_compute_stmt(
             use_dyn_offs_ptr=use_dyn_offs_ptr,
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )
@@ -1217,6 +1235,7 @@ def _emit_step_compute_stmt(
                     use_dyn_offs_ptr=use_dyn_offs_ptr,
                     smem_inlines=smem_inlines,
                     fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )

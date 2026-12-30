@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import typing
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -63,11 +64,22 @@ def _topological(roots: typing.Any) -> tuple[Node, ...]:
     return tuple(order)
 
 
+# Immutable Node DAGs have a single canonical content hash for their entire
+# lifetime; weak-key memoization avoids re-hashing unchanged subgraphs (and
+# large constant payloads) across repeated Program constructions and passes.
+_NODE_HASH_CACHE: weakref.WeakKeyDictionary[Node, str] = weakref.WeakKeyDictionary()
+
+
 def node_hashes(nodes: typing.Any) -> dict[Node, str]:
     """Content addresses include full spin/symmetry semantics, not storage."""
-    hashes = {}
+    hashes: dict[Node, str] = {}
+    cache = _NODE_HASH_CACHE
     for node in nodes:
-        hashes[node] = hash_node(node, hashes)
+        h = cache.get(node)
+        if h is None:
+            h = hash_node(node, hashes)
+            cache[node] = h
+        hashes[node] = h
     return hashes
 
 

@@ -155,6 +155,44 @@ def _cuda_sym_expr(
 
 
 
+def _cuda_div_nonneg(
+    expr: str, dim: SymDim, sym_ids: typing.Mapping[str, int], *, use_i32: bool
+) -> str:
+    """Emit fast unsigned shift/magic-mul division for non-negative flat tensor indices."""
+    if dim.is_static:
+        f = dim.factor
+        if f == 1:
+            return f"({expr})"
+        if f > 0 and (f & (f - 1)) == 0:
+            sh = f.bit_length() - 1
+            if use_i32:
+                return f"(({expr}) >> {sh}u)"
+            return f"static_cast<int64_t>(static_cast<uint64_t>({expr}) >> {sh}u)"
+        if use_i32:
+            return f"(({expr}) / {f}u)"
+        return f"static_cast<int64_t>(static_cast<uint64_t>({expr}) / {f}ULL)"
+    return f"(({expr}) / ({_cuda_sym_expr(dim, sym_ids, use_i32=use_i32)}))"
+
+
+def _cuda_mod_nonneg(
+    expr: str, dim: SymDim, sym_ids: typing.Mapping[str, int], *, use_i32: bool
+) -> str:
+    """Emit fast unsigned bitmask/magic-mul modulo for non-negative flat tensor indices."""
+    if dim.is_static:
+        f = dim.factor
+        if f == 1:
+            return "0" if use_i32 else "0LL"
+        if f > 0 and (f & (f - 1)) == 0:
+            mask = f - 1
+            if use_i32:
+                return f"(({expr}) & {mask}u)"
+            return f"static_cast<int64_t>(static_cast<uint64_t>({expr}) & {mask}ULL)"
+        if use_i32:
+            return f"(({expr}) % {f}u)"
+        return f"static_cast<int64_t>(static_cast<uint64_t>({expr}) % {f}ULL)"
+    return f"(({expr}) % ({_cuda_sym_expr(dim, sym_ids, use_i32=use_i32)}))"
+
+
 def _cuda_sym_coord(
     linear: str,
     shape: typing.Sequence[SymDim],
@@ -169,13 +207,11 @@ def _cuda_sym_coord(
         return "0" if use_i32 else "0LL"
     lead_unit = all(s.is_static and s.factor == 1 for s in shape[:axis])
     if axis == 0 or lead_unit:
-        if stride.is_static and stride.factor == 1:
-            return f"({linear})"
-        return f"(({linear}) / ({_cuda_sym_expr(stride, sym_ids, use_i32=use_i32)}))"
-    ext_expr = _cuda_sym_expr(extent, sym_ids, use_i32=use_i32)
+        return _cuda_div_nonneg(linear, stride, sym_ids, use_i32=use_i32)
     if stride.is_static and stride.factor == 1:
-        return f"(({linear}) % ({ext_expr}))"
-    return f"((({linear}) / ({_cuda_sym_expr(stride, sym_ids, use_i32=use_i32)})) % ({ext_expr}))"
+        return _cuda_mod_nonneg(linear, extent, sym_ids, use_i32=use_i32)
+    q = _cuda_div_nonneg(linear, stride, sym_ids, use_i32=use_i32)
+    return _cuda_mod_nonneg(q, extent, sym_ids, use_i32=use_i32)
 
 
 
@@ -320,6 +356,10 @@ def _is_cublas_gemm_step(
         return (
             min(m_dim.factor, n_dim.factor, k_dim.factor) >= 16
             and (m_dim.factor * n_dim.factor * k_dim.factor) >= 4096
+        ) or (
+            min(m_dim.factor, n_dim.factor, k_dim.factor) >= 4
+            and max(m_dim.factor, n_dim.factor) >= 128
+            and (m_dim.factor * n_dim.factor * k_dim.factor) >= 32768
         )
     return False
 
@@ -840,8 +880,10 @@ def _is_node_local_step(
             if any(not src_s[ax].is_static for ax in nd.attrs["axes"]):
                 return False
         if nd.op == "einsum":
-            # Avoid trapping wide contractions (>2560 outputs/row) inside 1-warp/row kernels.
-            if int(_sym_product(sym_shapes[idx]).factor) > 2560:
+            # Avoid trapping excessively wide contractions (>4096 outputs/row) inside
+            # 1-warp/row kernels, while still permitting tiled warp-cooperative 2D
+            # matmuls up to e.g. 32x128 or 26x128.
+            if int(_sym_product(sym_shapes[idx]).factor) > 4096:
                 return False
             # Ensure node_sym appears at a leading axis of output and is NEVER contracted.
             out_lbls = nd.attrs["output"]
@@ -1265,8 +1307,8 @@ def _plan_node_local_regions(
             idx = j
 
         for grp in sub_chains:
-            # Keep single-step regions only if they are pure vec_ew (for float4!)
-            # or length >= 2 (for SMEM fusion).
+            # Keep single-step regions for pure vec_ew (128-bit float4 loads/stores)
+            # or 3D batched matmuls (warp-cooperative register-tiled Path A/B).
             w0 = int(_sym_product(sym_shapes[grp[0]]).factor)
             is_ew = (
                 w0 >= 16
@@ -1275,7 +1317,14 @@ def _plan_node_local_regions(
                     _is_pure_vec_ew_step(plan, s, sym_shapes, w0, node_sym) for s in grp
                 )
             )
-            if len(grp) == 1 and not is_ew:
+            is_warp_matmul = (
+                len(grp) == 1
+                and plan.steps[grp[0]].node.op == "einsum"
+                and len(plan.steps[grp[0]].inputs) == 2
+                and len(sym_shapes[grp[0]]) == 3
+                and w0 >= 64
+            )
+            if len(grp) == 1 and not is_ew and not is_warp_matmul:
                 continue
             grp_set = set(grp)
             ext_out = frozenset(

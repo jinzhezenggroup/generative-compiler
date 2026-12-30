@@ -19,6 +19,8 @@ chronological best-fit so already-optimal layouts remain unchanged.
 
 from __future__ import annotations
 
+import bisect
+import heapq
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, TypeVar
 
@@ -77,30 +79,32 @@ def _pack_chronological_best_fit(
             pair[0],
         ),
     )
-    placed_active: list[tuple[int, int, int]] = []
+    # Min-heap of active intervals ordered by (last_phase, off, sz) so expiry
+    # only touches intervals that actually end before `current_phase`.
+    active_heap: list[tuple[int, int, int]] = []
     free_blocks: list[list[int]] = []
     high_water = base_offset
     offsets: dict[K, int] = {}
 
     def _release_expired(current_phase: int) -> None:
-        nonlocal placed_active, free_blocks
-        still_live: list[tuple[int, int, int]] = []
-        for off, sz, last in placed_active:
-            if last < current_phase:
-                free_blocks.append([off, sz])
+        while active_heap and active_heap[0][0] < current_phase:
+            _last, off, sz = heapq.heappop(active_heap)
+            pos = bisect.bisect_left(free_blocks, [off, 0])
+            # Merge with immediate left neighbor if contiguous.
+            if pos > 0 and free_blocks[pos - 1][0] + free_blocks[pos - 1][1] == off:
+                free_blocks[pos - 1][1] += sz
+                idx_m = pos - 1
             else:
-                still_live.append((off, sz, last))
-        placed_active = still_live
-        if len(free_blocks) > 1:
-            free_blocks.sort(key=lambda b: b[0])
-            merged: list[list[int]] = [free_blocks[0]]
-            for start, length in free_blocks[1:]:
-                prev = merged[-1]
-                if prev[0] + prev[1] == start:
-                    prev[1] += length
-                else:
-                    merged.append([start, length])
-            free_blocks = merged
+                free_blocks.insert(pos, [off, sz])
+                idx_m = pos
+            # Merge with immediate right neighbor if contiguous.
+            if (
+                idx_m + 1 < len(free_blocks)
+                and free_blocks[idx_m][0] + free_blocks[idx_m][1]
+                == free_blocks[idx_m + 1][0]
+            ):
+                free_blocks[idx_m][1] += free_blocks[idx_m + 1][1]
+                free_blocks.pop(idx_m + 1)
 
     for _, item in indexed:
         need = item.aligned_bytes
@@ -132,7 +136,7 @@ def _pack_chronological_best_fit(
         else:
             chosen = _align_up(high_water, alignment)
             high_water = checked_bytes(chosen + need, "arena high-water mark")
-        placed_active.append((chosen, need, item.last_phase))
+        heapq.heappush(active_heap, (item.last_phase, chosen, need))
         offsets[item.key] = chosen
 
     return offsets, high_water
@@ -232,25 +236,40 @@ def pack_arena_intervals(
     if len(nonempty) < 2:
         return ArenaPackResult(best_offsets, best_high, best_strategy)
 
-    # Compute exact theoretical peak live bytes across all phase start points.
+    # Compute exact theoretical peak live bytes across all phase start points
+    # via an O(N log N) sweep line (births processed before deaths at each phase).
     # If chronological best-fit already achieves zero fragmentation, skip extra
     # offline passes immediately.
-    phase_points = sorted({item.first_phase for item in nonempty})
-    peak_phase = phase_points[0]
+    events: list[tuple[int, int, int]] = []
+    for item in nonempty:
+        events.append((item.first_phase, 0, item.aligned_bytes))
+        events.append((item.last_phase, 1, -item.aligned_bytes))
+    events.sort()
+    peak_phase = events[0][0]
     peak_live = -1
-    for phase in phase_points:
-        live = sum(
-            item.aligned_bytes
-            for item in nonempty
-            if item.first_phase <= phase <= item.last_phase
-        )
-        if live > peak_live:
+    live = 0
+    idx_ev = 0
+    n_ev = len(events)
+    while idx_ev < n_ev:
+        phase = events[idx_ev][0]
+        saw_birth = False
+        while idx_ev < n_ev and events[idx_ev][0] == phase and events[idx_ev][1] == 0:
+            live += events[idx_ev][2]
+            saw_birth = True
+            idx_ev += 1
+        if saw_birth and live > peak_live:
             peak_live = live
             peak_phase = phase
+        while idx_ev < n_ev and events[idx_ev][0] == phase and events[idx_ev][1] == 1:
+            live += events[idx_ev][2]
+            idx_ev += 1
     if best_high <= base_offset + peak_live:
         return ArenaPackResult(best_offsets, best_high, best_strategy)
 
     indexed = list(enumerate(intervals))
+    if len(nonempty) > 2048:
+        return ArenaPackResult(best_offsets, best_high, best_strategy)
+
     strategies: list[tuple[str, list[ArenaInterval[K]]]] = [
         (
             "greedy_by_size",

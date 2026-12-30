@@ -79,14 +79,20 @@ def compile_dynamic_program(
         if isinstance(target, CudaTargetInfo)
         else cuda_target_info(normalize_cuda_architecture(target))
     )
+    dyn_axes = dict(dynamic_axes or {})
+    weights = dict(weight_feeds or {})
+    remat_spec = (
+        (dyn_axes, tuple(symbol_order), index_target_symbols)
+        if backend == "cuda" and dyn_axes and symbol_order
+        else None
+    )
     plan = plan_cuda(
         program,
         resolved_target,
         max_bytes=max_bytes,
         schedule=schedule,
+        dynamic_remat_spec=remat_spec,
     )
-    dyn_axes = dict(dynamic_axes or {})
-    weights = dict(weight_feeds or {})
 
     if backend == "cuda":
         return pack_cuda_resident_dynamic_bundle(

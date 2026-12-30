@@ -876,6 +876,7 @@ def plan_cuda(
     library_bytes: int = 4 * 1024**2,
     provider_bytes: int = MIN_PROVIDER_BYTES,
     reassociate_contractions: bool = True,
+    dynamic_remat_spec: tuple[typing.Any, ...] | None = None,
 ) -> TensorPlan:
     """Plan all allocations before preparation; shrink packing tiles to fit.
 
@@ -922,6 +923,18 @@ def plan_cuda(
         target.target_info
     )
     nodes, inputs, outputs = _occurrences(program, schedule.recompute)
+    if dynamic_remat_spec is not None and not schedule.recompute:
+        from .dynamic_remat import rematerialize_long_lived_dynamic_steps
+
+        remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
+        nodes, inputs, outputs = rematerialize_long_lived_dynamic_steps(
+            nodes,
+            inputs,
+            outputs,
+            dynamic_axes=remat_dyn_axes,
+            symbol_order=remat_sym_order,
+            index_target_symbols=remat_idx_targets,
+        )
     mixed_accumulation_steps = frozenset[int]()
     if program.provenance.get("precision_execution") is not None:
         program_names = program.debug_names
