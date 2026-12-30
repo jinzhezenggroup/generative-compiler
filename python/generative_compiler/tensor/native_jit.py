@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import typing
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +31,7 @@ from .dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE, compile_dynamic_program
 from .dynamic_symbolic import _parse_dynamic_axis_spec
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from .cuda_plan import TensorSchedule
     from .dynamic_symbolic import DynamicAxisSpec
