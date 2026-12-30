@@ -263,10 +263,16 @@ def test_torch_fx_shapes_indexing_fft_linalg_and_error_guards() -> None:
         else:
             np.testing.assert_allclose(got[f"out_{i}"], r.numpy(), rtol=1e-9, atol=1e-9)
 
-    # Unsupported ATen op error guards
-    with pytest.raises(NotImplementedError):
-        lower_fx_to_tensor_ir(
-            lambda x: torch.linalg.vector_norm(x, ord=1, dim=-1), (x2d_t,), input_names=("x",)
+    # Unsupported ATen op error guards (invoke linalg_vector_norm directly on CoreAtenFxLowerer
+    # so the guard is independent of PyTorch core_aten_decompositions version differences).
+    from generative_compiler.torch_fx.backend import CoreAtenFxLowerer
+
+    tr_err = ArrayApiTracer()
+    sx_err = tr_err.register_input("x", (4, 4), dtype="float64")
+    gm_err = torch.fx.symbolic_trace(lambda x: x)
+    with pytest.raises(NotImplementedError, match="Only L2 norm"):
+        CoreAtenFxLowerer(gm_err, tr_err)._handle_call_function(
+            torch.ops.aten.linalg_vector_norm.default, (sx_err, 1, [-1]), {}
         )
     with pytest.raises(NotImplementedError):
         lower_fx_to_tensor_ir(
