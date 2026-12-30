@@ -58,6 +58,7 @@ class ScheduleCacheKey:
     precision_signature: str
     provider_versions: tuple[tuple[str, str], ...]
     math_policy_identity: str | None = None
+    contraction_policy_identity: str | None = None
 
     def __post_init__(self) -> None:
         _nonempty_str(self.scientific_hash, "scientific_hash")
@@ -68,6 +69,10 @@ class ScheduleCacheKey:
         _nonempty_str(self.precision_signature, "precision_signature")
         if self.math_policy_identity is not None:
             _nonempty_str(self.math_policy_identity, "math_policy_identity")
+        if self.contraction_policy_identity is not None:
+            _nonempty_str(
+                self.contraction_policy_identity, "contraction_policy_identity"
+            )
         if type(self.expected_replays) is not int or self.expected_replays < 1:
             raise ValueError("expected_replays must be a positive integer")
         pairs = tuple(
@@ -92,6 +97,8 @@ class ScheduleCacheKey:
         }
         if self.math_policy_identity is not None:
             payload["math_policy_identity"] = self.math_policy_identity
+        if self.contraction_policy_identity is not None:
+            payload["contraction_policy_identity"] = self.contraction_policy_identity
         return payload
 
     @property
@@ -108,6 +115,7 @@ def build_schedule_cache_key(
     expected_replays: int = 1,
     shape_bucket: str = "default",
     math_policy_identity: str | None = None,
+    contraction_policy_identity: str | None = None,
 ) -> ScheduleCacheKey:
     """Derive a deterministic :class:`ScheduleCacheKey` from typed lowering inputs."""
     target_identity = canonical_hash(asdict(target))
@@ -133,6 +141,7 @@ def build_schedule_cache_key(
         precision_signature=precision_signature,
         provider_versions=tuple(sorted(provider_versions.items())),
         math_policy_identity=math_policy_identity,
+        contraction_policy_identity=contraction_policy_identity,
     )
 
 

@@ -171,10 +171,13 @@ def _cpu_codegen_policy(program: Program) -> str:
     diagnostics = provenance.get("optimizer_diagnostics", {})
     preparation = provenance.get("production_preparation", {})
     math_opt = provenance.get("math_optimization")
+    contraction_egraph = provenance.get("contraction_egraph")
     if not isinstance(diagnostics, Mapping) or not isinstance(preparation, Mapping):
         raise TypeError("invalid TensorIR compiler policy provenance")
     if math_opt is not None and not isinstance(math_opt, Mapping):
         raise TypeError("invalid TensorIR math optimization provenance")
+    if contraction_egraph is not None and not isinstance(contraction_egraph, Mapping):
+        raise TypeError("invalid TensorIR contraction e-graph provenance")
     payload: dict[str, typing.Any] = {
         "schema": "generativeqc.tensor.cpu-codegen-policy.v1",
         "disabled_passes": diagnostics.get("disabled_passes", []),
@@ -188,6 +191,10 @@ def _cpu_codegen_policy(program: Program) -> str:
     }
     if math_opt is not None:
         payload["math_optimization_cache_identity"] = math_opt.get("cache_identity")
+    if contraction_egraph is not None:
+        payload["contraction_egraph_cache_identity"] = contraction_egraph.get(
+            "cache_identity"
+        )
     return canonical_hash(payload)
 
 
