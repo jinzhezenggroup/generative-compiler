@@ -817,3 +817,422 @@ def test_native_cpu_jit_charge_only_sparse_speedup(tmp_path: Path) -> None:
             )
         finally:
             full_exe.close()
+
+
+def test_frontier_input_name_collisions_same_and_different_spec(
+    tmp_path: Path,
+) -> None:
+    """Hoisted invariant frontier inputs must never collide with existing input names."""
+    b_ax = Index("b", IndexSpace("b_col", "batch", 2))
+    p_ax = Index("p", IndexSpace("p_col", "pair", 24))
+    q_ax = Index("q", IndexSpace("q_col", "auxiliary", 8))
+
+    # Case 1: Same-spec collision where a requested output shares the exact name "factor"
+    # with an invariant input AND a downstream node still consumes raw "factor".
+    factor = input_tensor("factor", TensorSpec((b_ax, p_ax, q_ax), role="input"))
+    density = input_tensor("density", TensorSpec((b_ax, p_ax), role="input"))
+    scaled_factor = add(factor, factor)  # invariant frontier: 2 * factor
+    charge = einsum("bpq,bp->bq", scaled_factor, density)  # uses 2 * factor
+    coulomb = einsum("bpq,bq->bp", factor, charge)  # uses raw 1 * factor!
+    prog_same = Program({"factor": scaled_factor, "charge": charge, "coulomb": coulomb})
+
+    plan_same = analyze_incremental_contraction(
+        prog_same,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+    )
+    assert plan_same.is_incremental
+    assert plan_same.update_program is not None
+    # Verify hoisted frontier input name is distinct from raw "factor".
+    assert plan_same.contractions[0].invariant_feed_name != "factor"
+
+    rng = np.random.default_rng(919)
+    arr_f = rng.normal(size=(2, 24, 8))
+    arr_d = rng.normal(size=(2, 24))
+    for backend in ("interpreter", "cpu"):
+        with IncrementalContractionSession(
+            plan_same,
+            backend=backend,
+            cache_dir=tmp_path if backend == "cpu" else None,
+        ) as sess:
+            sess.initialize({"factor": arr_f, "density": arr_d})
+            idx = np.array([2, 9], dtype=np.int64)
+            vals = rng.normal(size=(2, 2))
+            d_next = arr_d.copy()
+            d_next[:, idx] = vals
+            res = sess.apply_patch(
+                SparsePatch(base_version=0, indices=idx, new_values=vals)
+            )
+            assert res.diagnostics.mode == "incremental"
+            ref = execute(prog_same, {"factor": arr_f, "density": d_next}).outputs
+            for out_name in ("factor", "charge", "coulomb"):
+                np.testing.assert_allclose(
+                    res.outputs[out_name], ref[out_name], atol=1e-13, rtol=1e-13
+                )
+
+    # Case 2: Different-spec collision where an input is literally named "__gc_inc_inv_0"
+    # (and another requested frontier output has the same name as a different-shape input).
+    lit_in = input_tensor("__gc_inc_inv_0", TensorSpec((b_ax, p_ax), role="input"))
+    base_w = input_tensor("base_w", TensorSpec((b_ax, p_ax, q_ax), role="input"))
+    bias_q = input_tensor("bias_q", TensorSpec((q_ax,), role="input"))
+    w_hoist = add(base_w, broadcast(bias_q, (b_ax, p_ax, q_ax), (2,)))
+    out_y = einsum("bpq,bp->bq", w_hoist, lit_in)
+    # Requested output "bias_q" has shape (B, P, Q) while input "bias_q" has shape (Q,)!
+    prog_diff = Program({"bias_q": w_hoist, "out": out_y})
+
+    plan_diff = analyze_incremental_contraction(
+        prog_diff,
+        invariant_inputs=("base_w", "bias_q"),
+        sparse_inputs=("__gc_inc_inv_0",),
+    )
+    assert plan_diff.is_incremental
+    assert plan_diff.contractions[0].invariant_feed_name not in {
+        "__gc_inc_inv_0",
+        "base_w",
+        "bias_q",
+    }
+    arr_bw = rng.normal(size=(2, 24, 8))
+    arr_bq = rng.normal(size=(8,))
+    arr_lit = rng.normal(size=(2, 24))
+    sess_diff = IncrementalContractionSession(plan_diff)
+    sess_diff.initialize({"base_w": arr_bw, "bias_q": arr_bq, "__gc_inc_inv_0": arr_lit})
+    idx2 = np.array([0, 5], dtype=np.int64)
+    vals2 = rng.normal(size=(2, 2))
+    arr_lit2 = arr_lit.copy()
+    arr_lit2[:, idx2] = vals2
+    res_diff = sess_diff.apply_patch(
+        SparsePatch(base_version=0, indices=idx2, new_values=vals2)
+    )
+    assert res_diff.diagnostics.mode == "incremental"
+    ref_diff = execute(
+        prog_diff, {"base_w": arr_bw, "bias_q": arr_bq, "__gc_inc_inv_0": arr_lit2}
+    ).outputs
+    np.testing.assert_allclose(res_diff.outputs["out"], ref_diff["out"], atol=1e-13)
+    np.testing.assert_allclose(res_diff.outputs["bias_q"], ref_diff["bias_q"], atol=1e-13)
+
+
+def test_cpu_initialize_compiles_once_and_closes_handles_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """First CPU initialize compiles initial_program once and closes handles on failure."""
+    import generative_compiler.tensor.native_jit as native_jit_mod
+
+    prog = coulomb_program(1, 8, 12, packed=True)
+    plan = analyze_incremental_contraction(
+        prog,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+    rng = np.random.default_rng(101)
+    npair = 8 * 9 // 2
+    factor = rng.normal(size=(1, npair, 12))
+    density = rng.normal(size=(1, npair))
+
+    real_compile = native_jit_mod.compile_and_load
+    calls: list[str] = []
+
+    def spy_compile(program: Program, *args: object, **kwargs: object) -> object:
+        label = (
+            "initial"
+            if program.logical_hash == plan.initial_program.logical_hash
+            else "update"
+        )
+        calls.append(label)
+        return real_compile(program, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native_jit_mod, "compile_and_load", spy_compile)
+    with IncrementalContractionSession(plan, backend="cpu", cache_dir=tmp_path) as sess:
+        sess.initialize({"factor": factor, "density": density})
+        assert calls == ["initial", "update"]
+        # Re-initializing a fresh epoch reuses initial handle and only rebinds update handle.
+        sess.initialize({"factor": factor + 0.25, "density": density})
+        assert calls == ["initial", "update", "update"]
+
+    # Failure during update compilation must close the freshly created initial handle.
+    closed_handles: list[str] = []
+
+    class _TrackedHandle:
+        def __init__(self, inner: object, tag: str) -> None:
+            self._inner = inner
+            self._tag = tag
+
+        def run(self, feeds: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+            return self._inner.run(feeds)  # type: ignore[attr-defined]
+
+        def close(self) -> None:
+            closed_handles.append(self._tag)
+            self._inner.close()  # type: ignore[attr-defined]
+
+    def failing_update_compile(
+        program: Program, *args: object, **kwargs: object
+    ) -> object:
+        if program.logical_hash == plan.initial_program.logical_hash:
+            return _TrackedHandle(
+                real_compile(program, *args, **kwargs),  # type: ignore[arg-type]
+                "initial",
+            )
+        raise RuntimeError("simulated update compilation failure")
+
+    monkeypatch.setattr(native_jit_mod, "compile_and_load", failing_update_compile)
+    sess_fail = IncrementalContractionSession(plan, backend="cpu", cache_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="simulated update compilation failure"):
+        sess_fail.initialize({"factor": factor, "density": density})
+    assert closed_handles == ["initial"]
+    assert not sess_fail.epoch_active
+    assert sess_fail._cpu_init_exe is None
+    assert sess_fail._cpu_update_exe is None
+
+
+def test_make_sparse_patch_nan_detection_atol_and_old_array_shape() -> None:
+    """make_sparse_patch must catch NaN transitions, validate atol, and validate old_array shape."""
+    prog = coulomb_program(2, 6, 8, packed=True)
+    plan = analyze_incremental_contraction(
+        prog,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+    npair = 6 * 7 // 2
+    old = np.ones((2, npair), dtype=np.float64)
+
+    # Invalid atol values rejected.
+    for bad_atol in (-1e-6, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="atol"):
+            make_sparse_patch(
+                plan, base_version=0, old_array=old, new_array=old, atol=bad_atol  # type: ignore[arg-type]
+            )
+
+    # Introducing NaN must NOT be silently dropped as an empty patch!
+    new_nan = old.copy()
+    new_nan[1, 7] = np.nan
+    patch_nan = make_sparse_patch(plan, base_version=0, old_array=old, new_array=new_nan)
+    assert patch_nan.indices.tolist() == [7]
+    assert np.isnan(patch_nan.new_values[1, 0])
+
+    # Passing that NaN patch to a check_finite=True session must fail instead of no-op.
+    sess = IncrementalContractionSession(plan, check_finite=True)
+    sess.initialize({"factor": np.ones((2, npair, 8)), "density": old})
+    with pytest.raises(ValueError, match="non-finite"):
+        sess.apply_patch(patch_nan)
+
+    # Wrong old_array shape rejected even when explicit indices are supplied.
+    with pytest.raises(ValueError, match="old_array shape"):
+        make_sparse_patch(
+            plan,
+            base_version=0,
+            old_array=np.ones((2, npair + 1)),
+            new_array=old,
+            indices=np.array([0], dtype=np.int64),
+        )
+
+
+def test_estimate_cost_validation_and_zero_zero_speedup() -> None:
+    """estimate_cost validates inputs uniformly on incremental and non-incremental plans."""
+    b_ax = Index("b", IndexSpace("b_ec", "batch", 1))
+    p_ax = Index("p", IndexSpace("p_ec", "pair", 10))
+    d = input_tensor("d", TensorSpec((b_ax, p_ax), role="input"))
+
+    plan_noninc = analyze_incremental_contraction(
+        Program({"out": einsum("bp,bp->b", d, d)}),
+        invariant_inputs=(),
+        sparse_inputs=("d",),
+    )
+    assert not plan_noninc.is_incremental
+
+    prog_inc = coulomb_program(1, 6, 8, packed=True)
+    plan_inc = analyze_incremental_contraction(
+        prog_inc,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+
+    for plan, valid_key in ((plan_noninc, "d"), (plan_inc, "density")):
+        with pytest.raises(ValueError, match="nonnegative"):
+            plan.estimate_cost(-1)
+        with pytest.raises(TypeError):
+            plan.estimate_cost(True)
+        with pytest.raises(TypeError):
+            plan.estimate_cost(1.5)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="unknown sparse inputs"):
+            plan.estimate_cost({"bogus": 1})
+        with pytest.raises(TypeError):
+            plan.estimate_cost({valid_key: True})
+        with pytest.raises(ValueError, match="nonnegative"):
+            plan.estimate_cost({valid_key: -2})
+
+    # Verify 0/0 cost returns speedup 1.0 (not inf/nan).
+    zero_cfg = IncrementalCostModelConfig(
+        bytes_per_flop_weight=0.0,
+        validation_cost_per_entry=0.0,
+        fixed_dispatch_overhead=0.0,
+    )
+    est_noninc = plan_noninc.estimate_cost(0, config=zero_cfg)
+    assert est_noninc.estimated_speedup == 1.0
+
+
+def test_non_incremental_rank0_scalar_and_int64_dtype_validation() -> None:
+    """Support rank-0 non-incremental sparse inputs and reject float truncation on int64."""
+    # 1. Rank-0 scalar non-incremental sparse input
+    x_scalar = input_tensor("x", TensorSpec((), dtype="float64", role="input"))
+    prog_scalar = Program({"out": multiply(x_scalar, x_scalar)})
+    plan_scalar = analyze_incremental_contraction(
+        prog_scalar, invariant_inputs=(), sparse_inputs=("x",)
+    )
+    assert not plan_scalar.is_incremental
+
+    sess_s = IncrementalContractionSession(plan_scalar)
+    sess_s.initialize({"x": np.array(3.0, dtype=np.float64)})
+    res_s = sess_s.apply_patch(
+        SparsePatch(
+            base_version=0,
+            indices=np.empty((1, 0), dtype=np.int64),
+            new_values=np.array([5.0]),
+            old_values=np.array([3.0]),
+        )
+    )
+    assert res_s.diagnostics.mode == "full_replay"
+    assert res_s.diagnostics.changed_entries == 1
+    np.testing.assert_allclose(res_s.outputs["out"], np.array(25.0))
+
+    # Empty patch on rank-0 scalar -> clean noop
+    res_empty = sess_s.apply_patch(
+        SparsePatch(
+            base_version=1,
+            indices=np.empty((0,), dtype=np.int64),
+            new_values=np.empty((0,)),
+        )
+    )
+    assert res_empty.diagnostics.mode == "noop"
+
+    # Duplicate coordinate (k=2) on rank-0 scalar rejected atomically
+    with pytest.raises(ValueError, match="duplicate"):
+        sess_s.apply_patch(
+            SparsePatch(
+                base_version=2,
+                indices=np.empty((2, 0), dtype=np.int64),
+                new_values=np.array([1.0, 2.0]),
+            )
+        )
+    assert sess_s.version == 2
+
+    # 2. Non-incremental int64 sparse input must reject floating-point patch values
+    from generative_compiler.tensor import runtime_indexed_select
+
+    n_ax = Index("n", IndexSpace("src_i64", "component", 8))
+    k_ax = Index("k", IndexSpace("sel_i64", "pair", 3))
+    table = input_tensor("table", TensorSpec((n_ax,), dtype="float64", role="input"))
+    idx_in = input_tensor("idx", TensorSpec((k_ax,), dtype="int64", role="input"))
+    prog_i64 = Program({"picked": runtime_indexed_select(table, ((0, idx_in),), k_ax)})
+    plan_i64 = analyze_incremental_contraction(
+        prog_i64, invariant_inputs=("table",), sparse_inputs=("idx",)
+    )
+    assert not plan_i64.is_incremental
+
+    sess_i64 = IncrementalContractionSession(plan_i64)
+    tbl = np.arange(8.0)
+    sess_i64.initialize({"table": tbl, "idx": np.array([0, 1, 2], dtype=np.int64)})
+    # Float new_values must raise TypeError rather than silently truncating 3.9 -> 3!
+    with pytest.raises(TypeError, match="integer-typed"):
+        sess_i64.apply_patch(
+            SparsePatch(
+                base_version=0,
+                indices=np.array([1], dtype=np.int64),
+                new_values=np.array([3.9], dtype=np.float64),
+            )
+        )
+    assert sess_i64.version == 0
+    # Valid int64 patch succeeds cleanly.
+    res_i64 = sess_i64.apply_patch(
+        SparsePatch(
+            base_version=0,
+            indices=np.array([1], dtype=np.int64),
+            new_values=np.array([6], dtype=np.int64),
+        )
+    )
+    np.testing.assert_array_equal(res_i64.outputs["picked"], np.array([0.0, 6.0, 2.0]))
+
+
+def test_broadcast_effect_records_effectful_rejection() -> None:
+    """Downgrading broadcast to OPAQUE records an effectful_operation rejection."""
+    b_ax = Index("b", IndexSpace("b_eff", "batch", 2))
+    p_ax = Index("p", IndexSpace("p_eff", "component", 16))
+    q_ax = Index("q", IndexSpace("q_eff", "matrix", 6))
+
+    weights = input_tensor("weights", TensorSpec((b_ax, p_ax, q_ax), role="input"))
+    vec = input_tensor("vec", TensorSpec((b_ax, p_ax), role="input"))
+    out = reduce_sum(multiply(weights, broadcast(vec, (b_ax, p_ax, q_ax), (0, 1))), (1,))
+    prog = Program({"proj": out})
+
+    plan = analyze_incremental_contraction(
+        prog,
+        invariant_inputs=("weights",),
+        sparse_inputs=("vec",),
+        effects={"broadcast": EffectKind.OPAQUE},
+    )
+    assert not plan.is_incremental
+    assert any(r.reason == "effectful_operation" for r in plan.rejected_nodes)
+
+
+def test_native_cpu_jit_crossover_sweep_charge_vs_full(tmp_path: Path) -> None:
+    """Sweep update fractions on native CPU JIT for charge-only vs charge+coulomb."""
+    batch, nbf, naux = 1, 32, 64
+    npair = nbf * (nbf + 1) // 2  # 528
+    prog = coulomb_program(batch, nbf, naux, packed=True)
+
+    plan_q = analyze_incremental_contraction(
+        prog,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+    plan_qj = analyze_incremental_contraction(
+        prog,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge", "coulomb"),
+    )
+    cx_q = plan_q.crossover_fraction()
+    cx_qj = plan_qj.crossover_fraction()
+    assert 0.05 < cx_qj < cx_q < 0.8
+
+    k_low = 2
+    k_mid = int(0.5 * (cx_qj + cx_q) * npair)
+    k_high = int(0.65 * npair)
+    assert k_low < k_mid < k_high
+
+    rng = np.random.default_rng(4242)
+    factor = rng.normal(size=(batch, npair, naux))
+    d0 = rng.normal(size=(batch, npair))
+
+    with (
+        IncrementalContractionSession(plan_q, backend="cpu", cache_dir=tmp_path) as sq,
+        IncrementalContractionSession(plan_qj, backend="cpu", cache_dir=tmp_path) as sqj,
+    ):
+        sq.initialize({"factor": factor, "density": d0})
+        sqj.initialize({"factor": factor, "density": d0})
+
+        d_cur = d0.copy()
+        expected_modes = [
+            (k_low, "incremental", "incremental"),
+            (k_mid, "incremental", "full_replay"),
+            (k_high, "full_replay", "full_replay"),
+            (k_low, "incremental", "incremental"),
+        ]
+        for step, (k, exp_q, exp_qj) in enumerate(expected_modes):
+            idx, vals, d_cur = _random_packed_update(rng, d_cur, k)
+            patch = SparsePatch(base_version=step, indices=idx, new_values=vals)
+            rq = sq.apply_patch(patch)
+            rqj = sqj.apply_patch(patch)
+
+            assert rq.diagnostics.mode == exp_q
+            assert rqj.diagnostics.mode == exp_qj
+            assert rq.diagnostics.backend == "cpu"
+            assert rqj.diagnostics.backend == "cpu"
+
+            ref = execute(prog, {"factor": factor, "density": d_cur}).outputs
+            np.testing.assert_allclose(rq.outputs["charge"], ref["charge"], atol=1e-12)
+            np.testing.assert_allclose(rqj.outputs["charge"], ref["charge"], atol=1e-12)
+            np.testing.assert_allclose(rqj.outputs["coulomb"], ref["coulomb"], atol=1e-12)
