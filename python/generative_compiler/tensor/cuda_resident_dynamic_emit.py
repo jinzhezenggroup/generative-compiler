@@ -914,13 +914,8 @@ def emit_cuda_resident_dynamic_source(
         return (
             step_idx in static_offsets
             and not depends_on_runtime_input[step_idx]
-            and step_idx not in mutable_static_steps
             and not plan.steps[step_idx].node.spec.differentiable
         )
-
-    immutable_static_offsets: dict[int, int] = {
-        i: off for i, off in static_offsets.items() if _is_immutable_load_time_static(i)
-    }
 
     # 1. Detect factorized CSR edge fusion (E->N forward + N->E backward).
     csr_match: FactorizedCsrEdgeMatch | None = None
@@ -1190,7 +1185,7 @@ def emit_cuda_resident_dynamic_source(
             sym_shapes,
             unbatched_gemm_steps,
             row_dot_info,
-            immutable_static_offsets,
+            static_offsets,
             uniform_constants,
             output_step_set,
             csr_absorbed,
