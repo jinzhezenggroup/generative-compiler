@@ -205,6 +205,20 @@ if TYPE_CHECKING:
         jvp,
         vjp,
     )
+    from .hessian_coloring import (
+        CompressedHessianTrainingResult,
+        HessianColoringCache,
+        HessianColoringPlan,
+        HessianSupport,
+        accumulate_compressed_hessian_training_gradients,
+        clear_default_hessian_coloring_cache,
+        color_column_intersection_graph,
+        infer_hessian_support,
+        pack_hessian_targets,
+        plan_hessian_coloring,
+        validate_explicit_hessian_support,
+        verify_support_coloring,
+    )
     from .interpreter import Execution, execute
     from .packing import PackedLayout
     from .woodbury import (
@@ -290,6 +304,33 @@ _LAZY_EXPORTS = {
     "build_woodbury_factor_program": ("woodbury", "build_woodbury_factor_program"),
     "build_woodbury_solve_program": ("woodbury", "build_woodbury_solve_program"),
     "factor_woodbury_operator": ("woodbury", "factor_woodbury_operator"),
+    "CompressedHessianTrainingResult": (
+        "hessian_coloring",
+        "CompressedHessianTrainingResult",
+    ),
+    "HessianColoringCache": ("hessian_coloring", "HessianColoringCache"),
+    "HessianColoringPlan": ("hessian_coloring", "HessianColoringPlan"),
+    "HessianSupport": ("hessian_coloring", "HessianSupport"),
+    "accumulate_compressed_hessian_training_gradients": (
+        "hessian_coloring",
+        "accumulate_compressed_hessian_training_gradients",
+    ),
+    "clear_default_hessian_coloring_cache": (
+        "hessian_coloring",
+        "clear_default_hessian_coloring_cache",
+    ),
+    "color_column_intersection_graph": (
+        "hessian_coloring",
+        "color_column_intersection_graph",
+    ),
+    "infer_hessian_support": ("hessian_coloring", "infer_hessian_support"),
+    "pack_hessian_targets": ("hessian_coloring", "pack_hessian_targets"),
+    "plan_hessian_coloring": ("hessian_coloring", "plan_hessian_coloring"),
+    "validate_explicit_hessian_support": (
+        "hessian_coloring",
+        "validate_explicit_hessian_support",
+    ),
+    "verify_support_coloring": ("hessian_coloring", "verify_support_coloring"),
 }
 
 
@@ -519,6 +560,18 @@ __all__ = [
     "build_woodbury_factor_program",
     "build_woodbury_solve_program",
     "factor_woodbury_operator",
+    "CompressedHessianTrainingResult",
+    "HessianColoringCache",
+    "HessianColoringPlan",
+    "HessianSupport",
+    "accumulate_compressed_hessian_training_gradients",
+    "clear_default_hessian_coloring_cache",
+    "color_column_intersection_graph",
+    "infer_hessian_support",
+    "pack_hessian_targets",
+    "plan_hessian_coloring",
+    "validate_explicit_hessian_support",
+    "verify_support_coloring",
     "weighted_density_program",
     "where",
 ]
