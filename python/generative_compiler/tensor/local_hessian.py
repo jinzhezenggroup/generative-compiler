@@ -81,7 +81,7 @@ class DisplacementGatherSpec:
     ----------
     kind
         ``"runtime"`` for ``runtime_indexed_select`` or ``"static"`` for
-        ``indexed_gather`` / ``gather``.
+        ``indexed_gather``.
     index_node
         Rank-1 ``int64`` TensorIR index node when ``kind == "runtime"`` (either
         a direct input or a pure int64 view such as a slice of a 2D
@@ -188,6 +188,33 @@ def _fresh_name(base: str, reserved: set[str]) -> str:
         suffix += 1
         candidate = f"{base}_{suffix}"
     reserved.add(candidate)
+    return candidate
+
+
+def _fresh_ad_input_name(base: str, reserved: set[str]) -> str:
+    """Allocate an identifier whose primal, tangent (``d_*``), and cotangent (``bar_*``) names are all free."""
+    candidate = base
+    suffix = 0
+    while (
+        candidate in reserved
+        or f"d_{candidate}" in reserved
+        or f"bar_{candidate}" in reserved
+    ):
+        suffix += 1
+        candidate = f"{base}_{suffix}"
+    reserved.update((candidate, f"d_{candidate}", f"bar_{candidate}"))
+    return candidate
+
+
+def _fresh_vjp_output_name(
+    base: str, existing_input_names: typing.AbstractSet[str]
+) -> str:
+    """Choose a VJP output name whose ``bar_<name>`` cotangent input does not collide with any existing input."""
+    candidate = base
+    suffix = 0
+    while f"bar_{candidate}" in existing_input_names:
+        suffix += 1
+        candidate = f"{base}_{suffix}"
     return candidate
 
 
@@ -348,7 +375,7 @@ def _match_coord_gather(node: Node) -> tuple[Node, DisplacementGatherSpec] | Non
             input_name=idx_nd.attrs["name"] if idx_nd.op == "input" else None,
         )
 
-    if node.op in ("indexed_gather", "gather"):
+    if node.op == "indexed_gather":
         if node.attrs.get("axis") != 0 or len(node.inputs) != 1:
             return None
         coord_nd = node.inputs[0]
@@ -445,13 +472,10 @@ def _reshape_preserves_edge_axis(
             matches.append(out_ax)
 
     if len(matches) == 1:
-        out_ax = matches[0]
-        if dst_node.spec.indices[out_ax].domain == in_edge_idx.domain:
-            return out_ax
-        # Allow a domain-preserving extent match only if no semantic mismatch
-        # occurs (e.g. frontends that re-wrap extents under a fresh IndexSpace
-        # during view/squeeze/unsqueeze).
-        return out_ax
+        # In C-order row-major layout, matching (pre, e_dim, post) guarantees
+        # a flat-index bijection with e' == e, even when a frontend re-wraps
+        # extents under a fresh IndexSpace during view/squeeze/unsqueeze.
+        return matches[0]
 
     # When e_dim == 1 (e.g. N = 2 atoms, E = 1 pair), squeeze/unsqueeze can
     # create multiple extent-1 positions with identical pre/post products; prefer
@@ -796,8 +820,19 @@ def analyze_local_displacement_structure(
             coord_input=coord_input,
         )
 
-    # Scan live nodes reachable from energy_output for affine displacement cuts.
+    # Reject opaque / non-primitive ops BEFORE calling ad_program._rebuild,
+    # which invokes tensor_ir._infer and would otherwise raise on unknown ops.
     energy_only = Program({energy_output: energy_node})
+    for nd in energy_only.live_nodes:
+        if nd.op not in ("input", "constant") and nd.op not in PRIMITIVES:
+            return DisplacementBlockAnalysis(
+                eligible=False,
+                reason=f"opaque_or_unsupported_op:{nd.op}",
+                energy_output=energy_output,
+                coord_input=coord_input,
+            )
+
+    # Scan live nodes reachable from energy_output for affine displacement cuts.
     cuts: list[tuple[Node, Node, DisplacementGatherSpec, DisplacementGatherSpec]] = []
     for nd in energy_only.live_nodes:
         matched = _match_displacement_cut(nd)
@@ -826,12 +861,13 @@ def analyze_local_displacement_structure(
     dr_node, coord_nd, pos_spec, neg_spec = cuts[0]
     detected_coord_name = str(coord_nd.attrs["name"])
 
-    # Replace the single displacement cut with a fresh differentiable input and
-    # verify that NO hidden coordinate path remains reachable from energy_output.
+    # Replace the single displacement cut with a fresh differentiable input
+    # whose primal, tangent (d_*), and cotangent (bar_*) names do not collide
+    # with any existing input, and verify no hidden coordinate path remains.
     existing_names = {
-        nd.attrs["name"] for nd in energy_only.live_nodes if nd.op == "input"
+        str(nd.attrs["name"]) for nd in energy_only.live_nodes if nd.op == "input"
     }
-    delta_name = _fresh_name("delta", set(existing_names))
+    delta_name = _fresh_ad_input_name("delta", set(existing_names))
     delta_node = tensor_ir.input_tensor(
         delta_name,
         TensorSpec(
@@ -942,6 +978,24 @@ def analyze_local_displacement_structure(
     )
 
 
+def _as_strict_int64_array(value: typing.Any, label: str) -> typing.Any:
+    """Convert an integer-typed array-like to ``int64`` without truncating floats or bools."""
+    import numpy as np  # noqa: TID251
+
+    raw = np.asarray(value)
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError(
+            f"{label} must have an integer dtype (not bool/float/object), got {raw.dtype}"
+        )
+    if (
+        np.issubdtype(raw.dtype, np.unsignedinteger)
+        and raw.size > 0
+        and int(raw.max()) > int(np.iinfo(np.int64).max)
+    ):
+        raise ValueError(f"{label} contains unsigned values exceeding int64 range")
+    return raw.astype(np.int64, copy=False)
+
+
 def validate_complete_unordered_pair_graph(
     n_atoms: int,
     src: typing.Any,
@@ -950,18 +1004,20 @@ def validate_complete_unordered_pair_graph(
     """Validate one edge per unordered pair in a complete graph on ``n_atoms`` nodes.
 
     Accepts arbitrary edge ordering and arbitrary per-edge orientation
-    (``(i, j)`` or ``(j, i)``).  Rejects out-of-range indices, self-edges,
-    duplicate unordered pairs (including both ``(i, j)`` and ``(j, i)``), and
-    missing pairs.
+    (``(i, j)`` or ``(j, i)``).  Rejects non-integer dtypes, out-of-range
+    indices, self-edges, duplicate unordered pairs (including both ``(i, j)``
+    and ``(j, i)``), and missing pairs.
     """
     import numpy as np  # noqa: TID251
 
+    if isinstance(n_atoms, bool) or not isinstance(n_atoms, int):
+        raise TypeError(f"n_atoms must be an int, got {type(n_atoms).__name__}")
     if n_atoms < 2:
         raise ValueError(
             f"Complete unordered pair graph requires at least 2 atoms, got {n_atoms}"
         )
-    src_arr = np.asarray(src, dtype=np.int64)
-    dst_arr = np.asarray(dst, dtype=np.int64)
+    src_arr = _as_strict_int64_array(src, "src")
+    dst_arr = _as_strict_int64_array(dst, "dst")
     if src_arr.ndim != 1 or dst_arr.ndim != 1 or src_arr.shape != dst_arr.shape:
         raise ValueError(
             f"Expected 1D edge index arrays of matching length, got {src_arr.shape} and {dst_arr.shape}"
@@ -1064,28 +1120,37 @@ def _build_ef_pair(
     energy_output: str,
     coord_input: str,
 ) -> Program:
-    """Pure-TensorIR ``(energy, grad_coord)`` builder with ``bar_energy = 1``."""
+    """Pure-TensorIR ``(energy, grad_coord)`` builder with ``bar_<energy> = 1``."""
+    existing_in = {
+        str(nd.attrs["name"]) for nd in prog_energy.live_nodes if nd.op == "input"
+    }
+    internal_out = _fresh_vjp_output_name(energy_output, existing_in)
+    prog_for_vjp = (
+        prog_energy
+        if internal_out == energy_output
+        else Program({internal_out: prog_energy.outputs[energy_output]})
+    )
     vjp = transpose_program(
-        prog_energy,
-        (energy_output,),
+        prog_for_vjp,
+        (internal_out,),
         inputs=(coord_input,),
         allow_external_mask_where=True,
         allow_comparison_where=True,
     )
     rev = vjp.program
-    rev_ins = {nd.attrs["name"]: nd for nd in rev.nodes if nd.op == "input"}
+    rev_ins = {str(nd.attrs["name"]): nd for nd in rev.nodes if nd.op == "input"}
     rebuilt_e = ad_program._rebuild(
-        prog_energy,
+        prog_for_vjp,
         {
-            nd: rev_ins[nd.attrs["name"]]
-            for nd in prog_energy.nodes
-            if nd.op == "input" and nd.attrs["name"] in rev_ins
+            nd: rev_ins[str(nd.attrs["name"])]
+            for nd in prog_for_vjp.nodes
+            if nd.op == "input" and str(nd.attrs["name"]) in rev_ins
         },
     )
-    bar_name = f"bar_{energy_output}"
+    bar_name = f"bar_{internal_out}"
     prog = Program(
         {
-            "energy": rebuilt_e.outputs[energy_output],
+            "energy": rebuilt_e.outputs[internal_out],
             "grad_coord": rev.outputs[f"bar_{coord_input}"],
         },
         tuple(dict.fromkeys((*rebuilt_e.nodes, *rev.nodes))),
@@ -1156,6 +1221,37 @@ def _scatter_edge_to_atom(
     return tensor_ir.scatter_add(value, 0, gather_spec.positions, a_idx)
 
 
+def _validate_and_select_thetas(
+    program: Program,
+    theta_names: Sequence[str],
+    *,
+    coord_name: str,
+) -> tuple[str, ...]:
+    """Validate requested trainable parameters against live real-float inputs."""
+    live_in = {
+        str(nd.attrs["name"]): nd for nd in program.live_nodes if nd.op == "input"
+    }
+    selected: list[str] = []
+    seen: set[str] = set()
+    for name in theta_names:
+        if name in seen:
+            continue
+        seen.add(name)
+        if name == coord_name:
+            raise ValueError(
+                f"Coordinate input {coord_name!r} cannot also be passed in theta_names"
+            )
+        nd = live_in.get(name)
+        if nd is None:
+            continue
+        if nd.spec.dtype not in _REAL_FLOAT_DTYPES:
+            raise ValueError(
+                f"Trainable parameter {name!r} must have real floating dtype, got {nd.spec.dtype!r}"
+            )
+        selected.append(name)
+    return tuple(selected)
+
+
 def _compute_memory_accounting(
     program: Program,
     *,
@@ -1164,6 +1260,8 @@ def _compute_memory_accounting(
     dtype: str,
     selected_path: str,
     block_size: int,
+    atom_domain: tuple[typing.Any, ...] | None = None,
+    cartesian_domain: tuple[typing.Any, ...] | None = None,
 ) -> LocalHessianMemoryAccounting:
     """Compute logical temporary footprint and verify zero dense Hessian materialization."""
     itemsize = 8 if dtype == "float64" else 4
@@ -1179,23 +1277,30 @@ def _compute_memory_accounting(
         packed_label_bytes = (
             _CARTESIAN_DIM * (n_atoms + 2 * n_edges) * _CARTESIAN_DIM * itemsize
         )
+        # Semantic guardrail: verify displacement-block lowering never
+        # materializes a rank-4 (atom, xyz, atom, xyz) predicted Hessian tensor.
+        # Checking semantic axis domains rather than raw 2D integer shapes avoids
+        # false positives when E == 3*N and hidden == 3*N (e.g. N=7, hidden=21).
+        if atom_domain is not None and cartesian_domain is not None:
+            dense_hess_domains = (
+                atom_domain,
+                cartesian_domain,
+                atom_domain,
+                cartesian_domain,
+            )
+            for nd in program.live_nodes:
+                if (
+                    nd.op != "input"
+                    and len(nd.spec.indices) == 4
+                    and tuple(idx.domain for idx in nd.spec.indices)
+                    == dense_hess_domains
+                ):
+                    raise RuntimeError(
+                        f"Unexpected dense predicted Hessian materialization in {nd.op} with shape {nd.spec.shape}"
+                    )
     else:
         local_block_bytes = 0
         packed_label_bytes = block_size * 2 * n_atoms * _CARTESIAN_DIM * itemsize
-
-    # Guardrail: verify no non-input intermediate materializes a dense (N,3,N,3)
-    # or (3N,3N) predicted Hessian tensor.
-    dense_elems = (n_atoms * _CARTESIAN_DIM) ** 2
-    for nd in program.live_nodes:
-        if nd.op != "input" and nd.spec.size >= dense_elems and n_atoms > 2:
-            # A dense predicted Hessian would have shape (N,3,N,3) or (3N,3N).
-            if nd.spec.shape in (
-                (n_atoms, _CARTESIAN_DIM, n_atoms, _CARTESIAN_DIM),
-                (n_atoms * _CARTESIAN_DIM, n_atoms * _CARTESIAN_DIM),
-            ):
-                raise RuntimeError(
-                    f"Unexpected dense predicted Hessian materialization in {nd.op} with shape {nd.spec.shape}"
-                )
 
     fp = materialization_footprint(program)
     peak_temp = max(0, fp.peak_live_bytes - fp.input_bytes)
@@ -1269,11 +1374,13 @@ def build_local_displacement_hessian_training_program(
     if loss_dtype not in _REAL_FLOAT_DTYPES:
         raise ValueError(f"Unsupported training dtype {loss_dtype!r}")
 
-    requested_thetas = (
-        tuple(analysis.parameter_inputs) if theta_names is None else tuple(theta_names)
-    )
     delta_name = analysis.delta_input_name
     coord_name = analysis.coord_input
+    requested_thetas = (
+        tuple(analysis.parameter_inputs)
+        if theta_names is None
+        else _validate_and_select_thetas(program, theta_names, coord_name=coord_name)
+    )
 
     # 1. Derive displacement-space (energy, grad_delta) and HVP (d_grad_delta).
     body_diff = _enable_differentiable_inputs(
@@ -1406,26 +1513,40 @@ def build_local_displacement_hessian_training_program(
     prog_loss = optimize(_prune_ad_zero_branches(Program({"loss": loss_nd})))
 
     # 5. Single outer reverse-mode VJP for all trainable parameters.
-    live_in = {str(nd.attrs["name"]) for nd in prog_loss.live_nodes if nd.op == "input"}
-    active = tuple(t for t in requested_thetas if t in live_in)
+    live_in_nodes = {
+        str(nd.attrs["name"]): nd for nd in prog_loss.live_nodes if nd.op == "input"
+    }
+    active = tuple(
+        t
+        for t in requested_thetas
+        if t in live_in_nodes
+        and live_in_nodes[t].spec.differentiable
+        and live_in_nodes[t].spec.dtype in _REAL_FLOAT_DTYPES
+    )
     if active:
+        loss_vjp_name = _fresh_vjp_output_name("loss", set(live_in_nodes))
+        prog_for_vjp = (
+            prog_loss
+            if loss_vjp_name == "loss"
+            else Program({loss_vjp_name: prog_loss.outputs["loss"]})
+        )
         vjp = transpose_program(
-            prog_loss,
-            ("loss",),
+            prog_for_vjp,
+            (loss_vjp_name,),
             inputs=active,
             allow_external_mask_where=True,
             allow_comparison_where=True,
         )
         rev = vjp.program
         rev_ins = {str(nd.attrs["name"]): nd for nd in rev.nodes if nd.op == "input"}
-        rebuilt_loss = _substitute_inputs(prog_loss, rev_ins)
-        bar_loss_name = "bar_loss"
+        rebuilt_loss = _substitute_inputs(prog_for_vjp, rev_ins)
+        bar_loss_name = f"bar_{loss_vjp_name}"
         if bar_loss_name in rev_ins:
             input_map["bar_loss"] = bar_loss_name
         prog_train = optimize(
             _prune_ad_zero_branches(
                 Program(
-                    {"loss": rebuilt_loss.outputs["loss"], **rev.outputs},
+                    {"loss": rebuilt_loss.outputs[loss_vjp_name], **rev.outputs},
                     tuple(dict.fromkeys((*rebuilt_loss.nodes, *rev.nodes))),
                 )
             )
@@ -1440,6 +1561,8 @@ def build_local_displacement_hessian_training_program(
         dtype=loss_dtype,
         selected_path="displacement_blocks",
         block_size=_CARTESIAN_DIM,
+        atom_domain=atom_idx.domain,
+        cartesian_domain=analysis.cartesian_index.domain,
     )
     return LocalHessianTrainingPlan(
         selected_path="displacement_blocks",
@@ -1500,14 +1623,36 @@ def _build_coordinate_block_fallback_plan(
     t0: float,
 ) -> LocalHessianTrainingPlan:
     """Build the #35-equivalent block-batched coordinate-space directional fallback."""
+    if not isinstance(program, Program):
+        raise TypeError("plan_hessian_training_program requires a Program")
     if block_size < 1:
         raise ValueError(f"block_size must be >= 1, got {block_size}")
+    if energy_output not in program.outputs:
+        raise ValueError(
+            f"Energy output {energy_output!r} not found in program outputs "
+            f"{tuple(program.outputs.keys())}"
+        )
+    energy_node = program.outputs[energy_output]
+    if energy_node.spec.indices:
+        raise ValueError(
+            f"Energy output {energy_output!r} must be a scalar, got shape {energy_node.spec.shape}"
+        )
+    if (
+        energy_node.spec.dtype not in _REAL_FLOAT_DTYPES
+        or energy_node.spec.representation != "general"
+        or energy_node.spec.symmetries
+    ):
+        raise ValueError(
+            f"Energy output {energy_output!r} must be a general real floating scalar, "
+            f"got dtype={energy_node.spec.dtype!r}, representation={energy_node.spec.representation!r}"
+        )
 
+    energy_only = Program({energy_output: energy_node})
     coord_nd = _infer_fallback_coord_input(
-        program, coord_input=coord_input, analysis=analysis
+        energy_only, coord_input=coord_input, analysis=analysis
     )
     coord_name = str(coord_nd.attrs["name"])
-    energy_dtype = program.outputs[energy_output].spec.dtype
+    energy_dtype = energy_node.spec.dtype
     loss_dtype = energy_dtype if dtype is None else dtype
     if loss_dtype not in _REAL_FLOAT_DTYPES:
         raise ValueError(f"Unsupported training dtype {loss_dtype!r}")
@@ -1517,7 +1662,7 @@ def _build_coordinate_block_fallback_plan(
             sorted(
                 {
                     str(nd.attrs["name"])
-                    for nd in program.live_nodes
+                    for nd in energy_only.live_nodes
                     if nd.op == "input"
                     and str(nd.attrs["name"]) != coord_name
                     and nd.spec.differentiable
@@ -1526,10 +1671,12 @@ def _build_coordinate_block_fallback_plan(
             )
         )
     else:
-        requested_thetas = tuple(theta_names)
+        requested_thetas = _validate_and_select_thetas(
+            energy_only, theta_names, coord_name=coord_name
+        )
 
     prog_e_diff = _enable_differentiable_inputs(
-        program, {coord_name, *requested_thetas}
+        energy_only, {coord_name, *requested_thetas}
     )
     prog_ef = _build_ef_pair(
         prog_e_diff, energy_output=energy_output, coord_input=coord_name
@@ -1537,16 +1684,40 @@ def _build_coordinate_block_fallback_plan(
     prog_ef_diff = _enable_differentiable_inputs(
         prog_ef, {coord_name, *requested_thetas}
     )
+    # Guard against a user input named d_<coord_name> colliding with linearize().
+    ef_in_names = {
+        str(nd.attrs["name"]) for nd in prog_ef_diff.live_nodes if nd.op == "input"
+    }
+    if f"d_{coord_name}" in ef_in_names:
+        lin_coord_name = _fresh_ad_input_name(coord_name, set(ef_in_names))
+        orig_coord_nd = next(
+            nd
+            for nd in prog_ef_diff.live_nodes
+            if nd.op == "input" and str(nd.attrs["name"]) == coord_name
+        )
+        lin_coord_nd = tensor_ir.input_tensor(lin_coord_name, orig_coord_nd.spec)
+        prog_for_lin = _substitute_inputs(prog_ef_diff, {coord_name: lin_coord_nd})
+    else:
+        lin_coord_name = coord_name
+        prog_for_lin = prog_ef_diff
+
     jvp = linearize(
-        prog_ef_diff,
-        (coord_name,),
+        prog_for_lin,
+        (lin_coord_name,),
         outputs=("grad_coord",),
         allow_external_mask_where=True,
         allow_comparison_where=True,
     )
     jvp_prog = jvp.program
+    if lin_coord_name != coord_name:
+        orig_coord_nd = next(
+            nd
+            for nd in prog_ef_diff.live_nodes
+            if nd.op == "input" and str(nd.attrs["name"]) == coord_name
+        )
+        jvp_prog = _substitute_inputs(jvp_prog, {lin_coord_name: orig_coord_nd})
 
-    tangent_name = f"d_{coord_name}"
+    tangent_name = f"d_{lin_coord_name}"
     shared_ins: dict[str, Node] = {}
     tangent_in_nd: Node | None = None
     for nd in jvp_prog.nodes:
@@ -1612,25 +1783,40 @@ def _build_coordinate_block_fallback_plan(
     loss_nd = tensor_ir.multiply(tensor_ir.add(le, lf, l_dir), half_c)
     prog_loss = optimize(_prune_ad_zero_branches(Program({"loss": loss_nd})))
 
-    live_in = {str(nd.attrs["name"]) for nd in prog_loss.live_nodes if nd.op == "input"}
-    active = tuple(t for t in requested_thetas if t in live_in)
+    live_in_nodes = {
+        str(nd.attrs["name"]): nd for nd in prog_loss.live_nodes if nd.op == "input"
+    }
+    active = tuple(
+        t
+        for t in requested_thetas
+        if t in live_in_nodes
+        and live_in_nodes[t].spec.differentiable
+        and live_in_nodes[t].spec.dtype in _REAL_FLOAT_DTYPES
+    )
     if active:
+        loss_vjp_name = _fresh_vjp_output_name("loss", set(live_in_nodes))
+        prog_for_vjp = (
+            prog_loss
+            if loss_vjp_name == "loss"
+            else Program({loss_vjp_name: prog_loss.outputs["loss"]})
+        )
         vjp = transpose_program(
-            prog_loss,
-            ("loss",),
+            prog_for_vjp,
+            (loss_vjp_name,),
             inputs=active,
             allow_external_mask_where=True,
             allow_comparison_where=True,
         )
         rev = vjp.program
         rev_ins = {str(nd.attrs["name"]): nd for nd in rev.nodes if nd.op == "input"}
-        rebuilt_loss = _substitute_inputs(prog_loss, rev_ins)
-        if "bar_loss" in rev_ins:
-            input_map["bar_loss"] = "bar_loss"
+        rebuilt_loss = _substitute_inputs(prog_for_vjp, rev_ins)
+        bar_loss_name = f"bar_{loss_vjp_name}"
+        if bar_loss_name in rev_ins:
+            input_map["bar_loss"] = bar_loss_name
         prog_train = optimize(
             _prune_ad_zero_branches(
                 Program(
-                    {"loss": rebuilt_loss.outputs["loss"], **rev.outputs},
+                    {"loss": rebuilt_loss.outputs[loss_vjp_name], **rev.outputs},
                     tuple(dict.fromkeys((*rebuilt_loss.nodes, *rev.nodes))),
                 )
             )
@@ -1749,23 +1935,23 @@ def _resolve_gather_indices(
     spec: DisplacementGatherSpec, base_feeds: Mapping[str, typing.Any]
 ) -> typing.Any:
     """Resolve concrete 1D ``int64`` edge endpoints from runtime feeds or static attrs."""
-    import numpy as np  # noqa: TID251
-
     if spec.kind == "static":
-        return np.asarray(spec.positions, dtype=np.int64)
+        return _as_strict_int64_array(spec.positions, "static edge positions")
     assert spec.index_node is not None
     if spec.index_node.op == "input":
         nm = str(spec.index_node.attrs["name"])
         if nm not in base_feeds:
             raise KeyError(f"Missing runtime edge index feed {nm!r}")
-        return np.asarray(base_feeds[nm], dtype=np.int64)
+        return _as_strict_int64_array(base_feeds[nm], f"edge index feed {nm!r}")
 
     from .interpreter import execute
 
     idx_prog = Program({"idx": spec.index_node})
     live = {str(nd.attrs["name"]) for nd in idx_prog.live_nodes if nd.op == "input"}
     sub_feeds = {k: base_feeds[k] for k in live}
-    return np.asarray(execute(idx_prog, sub_feeds).outputs["idx"], dtype=np.int64)
+    return _as_strict_int64_array(
+        execute(idx_prog, sub_feeds).outputs["idx"], "resolved edge indices"
+    )
 
 
 def pack_hessian_training_feeds(

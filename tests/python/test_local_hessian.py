@@ -1177,3 +1177,244 @@ def test_float32_parity_between_local_and_coordinate_blocks() -> None:
         )
         < 1e-5
     )
+
+
+def test_regression_n7_hidden21_no_false_positive_dense_hessian() -> None:
+    """Regression #1: N=7, E=21=3*N, hidden=21 produces legitimate (21, 21) MLP
+    intermediates that must NOT trigger a false-positive dense Hessian error."""
+    rng = np.random.default_rng(721)
+    n_atoms, hidden = 7, 21
+    src, dst = np.triu_indices(n_atoms, 1)
+    assert len(src) == 3 * n_atoms == hidden
+
+    coord = rng.normal(scale=0.5, size=(n_atoms, 3))
+    w = rng.normal(scale=0.25, size=(hidden,))
+    b = rng.normal(scale=0.2, size=(hidden,))
+    u = rng.normal(scale=0.25, size=(hidden,))
+    e_ref = 0.25
+    f_ref = rng.normal(scale=0.3, size=(n_atoms, 3))
+    h_ref = rng.normal(scale=0.15, size=(n_atoms, 3, n_atoms, 3))
+
+    prog = _make_radial_mlp_program(n_atoms, hidden)
+    plan_local = plan_hessian_training_program(
+        prog, ("w", "b", "u"), dtype="float64", use_local_displacement=True
+    )
+    plan_coord = plan_hessian_training_program(
+        prog,
+        ("w", "b", "u"),
+        dtype="float64",
+        block_size=7,
+        use_local_displacement=False,
+    )
+    assert plan_local.selected_path == "displacement_blocks"
+    assert plan_coord.selected_path == "coordinate_blocks_fallback"
+    assert plan_local.memory.predicted_dense_hessian_bytes == 0
+    assert plan_coord.memory.predicted_dense_hessian_bytes == 0
+
+    feeds = {
+        "coord": coord,
+        "src": src.astype(np.int64),
+        "dst": dst.astype(np.int64),
+        "w": w,
+        "b": b,
+        "u": u,
+    }
+    loss_ref, grads_ref = _analytic_radial_reference(
+        coord, src, dst, w, b, u, e_ref=e_ref, f_ref=f_ref, h_ref=h_ref
+    )
+    res_l = execute_hessian_training(
+        plan_local, feeds, hessian_target=h_ref, energy_target=e_ref, force_target=f_ref
+    )
+    res_c = execute_hessian_training(
+        plan_coord, feeds, hessian_target=h_ref, energy_target=e_ref, force_target=f_ref
+    )
+    assert (
+        _max_scaled_err(res_l.loss, res_l.grads, loss_ref, grads_ref, ("w", "b", "u"))
+        < 1e-12
+    )
+    assert (
+        _max_scaled_err(res_c.loss, res_c.grads, loss_ref, grads_ref, ("w", "b", "u"))
+        < 1e-12
+    )
+
+
+def test_regression_internal_ad_name_collisions() -> None:
+    """Regression #2: user inputs named 'd_delta', 'bar_loss', 'bar_energy', and
+    'd_coord' must not collide with internal AD tangent/cotangent names."""
+    rng = np.random.default_rng(404)
+    n_atoms, hidden = 4, 5
+    src, dst = np.triu_indices(n_atoms, 1)
+    coord = rng.normal(scale=0.5, size=(n_atoms, 3))
+    w = rng.normal(scale=0.3, size=(hidden,))
+    b = rng.normal(scale=0.2, size=(hidden,))
+    u = rng.normal(scale=0.3, size=(hidden,))
+    e_ref = 0.15
+    f_ref = rng.normal(scale=0.2, size=(n_atoms, 3))
+    h_ref = rng.normal(scale=0.2, size=(n_atoms, 3, n_atoms, 3))
+
+    loss_ref, grads_ref = _analytic_radial_reference(
+        coord, src, dst, w, b, u, e_ref=e_ref, f_ref=f_ref, h_ref=h_ref
+    )
+
+    # Collide d_delta, bar_loss, and bar_energy simultaneously on BOTH paths
+    colliding = ("d_delta", "bar_loss", "bar_energy")
+    prog = _make_radial_mlp_program(n_atoms, hidden, param_names=colliding)
+    feeds = {
+        "coord": coord,
+        "src": src.astype(np.int64),
+        "dst": dst.astype(np.int64),
+        "d_delta": w,
+        "bar_loss": b,
+        "bar_energy": u,
+    }
+    for use_local in (True, False):
+        plan = plan_hessian_training_program(
+            prog,
+            colliding,
+            dtype="float64",
+            block_size=3,
+            use_local_displacement=use_local,
+        )
+        assert set(plan.active_params) == set(colliding)
+        assert plan.input_map["bar_loss"] != "bar_loss"
+        res = execute_hessian_training(
+            plan, feeds, hessian_target=h_ref, energy_target=e_ref, force_target=f_ref
+        )
+        mapped = {
+            "w": res.grads["d_delta"],
+            "b": res.grads["bar_loss"],
+            "u": res.grads["bar_energy"],
+        }
+        assert (
+            _max_scaled_err(res.loss, mapped, loss_ref, grads_ref, ("w", "b", "u"))
+            < 1e-12
+        )
+
+    # Also collide d_coord in coordinate-block fallback
+    prog_dc = _make_radial_mlp_program(
+        n_atoms, hidden, param_names=("d_coord", "b", "u")
+    )
+    plan_dc = plan_hessian_training_program(
+        prog_dc,
+        ("d_coord", "b", "u"),
+        dtype="float64",
+        block_size=3,
+        use_local_displacement=False,
+    )
+    res_dc = execute_hessian_training(
+        plan_dc,
+        {
+            "coord": coord,
+            "src": src.astype(np.int64),
+            "dst": dst.astype(np.int64),
+            "d_coord": w,
+            "b": b,
+            "u": u,
+        },
+        hessian_target=h_ref,
+        energy_target=e_ref,
+        force_target=f_ref,
+    )
+    mapped_dc = {
+        "w": res_dc.grads["d_coord"],
+        "b": res_dc.grads["b"],
+        "u": res_dc.grads["u"],
+    }
+    assert (
+        _max_scaled_err(res_dc.loss, mapped_dc, loss_ref, grads_ref, ("w", "b", "u"))
+        < 1e-12
+    )
+
+
+def test_regression_strict_integer_dtype_and_opaque_op_and_fallback_validation() -> (
+    None
+):
+    """Regressions #3, #4, #5, #6: strict integer dtypes, opaque op handling,
+    fallback energy_output validation, and theta_names validation."""
+    # #3: reject bool/float n_atoms and float/bool/object/overflow-uint64 edge arrays
+    bad_bool: object = True
+    bad_float: object = 3.0
+    with pytest.raises(TypeError, match="n_atoms must be an int"):
+        validate_complete_unordered_pair_graph(
+            bad_bool,  # type: ignore[arg-type]
+            np.array([0]),
+            np.array([1]),
+        )
+    with pytest.raises(TypeError, match="n_atoms must be an int"):
+        validate_complete_unordered_pair_graph(
+            bad_float,  # type: ignore[arg-type]
+            np.array([0, 0, 1]),
+            np.array([1, 2, 2]),
+        )
+    with pytest.raises(ValueError, match="integer dtype"):
+        validate_complete_unordered_pair_graph(
+            3, np.array([0.1, 0.2, 1.9]), np.array([1.1, 2.2, 2.8])
+        )
+    with pytest.raises(ValueError, match="integer dtype"):
+        validate_complete_unordered_pair_graph(2, np.array([False]), np.array([True]))
+    with pytest.raises(ValueError, match="integer dtype"):
+        validate_complete_unordered_pair_graph(
+            2, np.array(["0"], dtype=object), np.array(["1"], dtype=object)
+        )
+    with pytest.raises(ValueError, match="exceeding int64 range"):
+        validate_complete_unordered_pair_graph(
+            2, np.array([0], dtype=np.uint64), np.array([1 << 63], dtype=np.uint64)
+        )
+
+    # Also verify pack_hessian_training_feeds rejects float edge feeds
+    prog = _make_radial_mlp_program(3, 4)
+    plan_local = build_local_displacement_hessian_training_program(
+        prog, ("w", "b", "u")
+    )
+    with pytest.raises(ValueError, match="integer dtype"):
+        pack_hessian_training_feeds(
+            plan_local,
+            {
+                "coord": np.zeros((3, 3), dtype=np.float64),
+                "src": np.array([0.0, 0.0, 1.0], dtype=np.float64),
+                "dst": np.array([1.0, 2.0, 2.0], dtype=np.float64),
+                "w": np.zeros(4, dtype=np.float64),
+                "b": np.zeros(4, dtype=np.float64),
+                "u": np.zeros(4, dtype=np.float64),
+            },
+            hessian_target=np.zeros((3, 3, 3, 3), dtype=np.float64),
+        )
+
+    # #4: opaque / non-primitive op returns ineligible instead of crashing _rebuild
+    y = prog.outputs["energy"].inputs[0]
+    opaque_nd = object.__new__(tensor_ir.Node)
+    object.__setattr__(opaque_nd, "op", "opaque_custom_op")
+    object.__setattr__(opaque_nd, "inputs", (y,))
+    object.__setattr__(opaque_nd, "spec", y.spec)
+    object.__setattr__(opaque_nd, "attributes", ())
+    opaque_prog = Program({"energy": tensor_ir.reduce_sum(opaque_nd, (0, 1))})
+    ana_opaque = analyze_local_displacement_structure(opaque_prog)
+    assert not ana_opaque.eligible
+    assert ana_opaque.reason == "opaque_or_unsupported_op:opaque_custom_op"
+
+    # #5: missing / non-scalar / non-real-float energy_output raises clear ValueError
+    with pytest.raises(ValueError, match="not found in program outputs"):
+        plan_hessian_training_program(
+            prog, energy_output="nonexistent", use_local_displacement=True
+        )
+    with pytest.raises(ValueError, match="not found in program outputs"):
+        plan_hessian_training_program(
+            prog, energy_output="nonexistent", use_local_displacement=False
+        )
+    vec_prog = Program({"energy": y})
+    with pytest.raises(ValueError, match="must be a scalar"):
+        plan_hessian_training_program(vec_prog, use_local_displacement=True)
+    with pytest.raises(ValueError, match="must be a scalar"):
+        plan_hessian_training_program(vec_prog, use_local_displacement=False)
+
+    # #6: non-real-float or coordinate input in theta_names raises clear ValueError
+    with pytest.raises(ValueError, match="real floating dtype"):
+        build_local_displacement_hessian_training_program(prog, ("src", "w"))
+    with pytest.raises(ValueError, match="real floating dtype"):
+        plan_hessian_training_program(prog, ("src", "w"), use_local_displacement=False)
+    with pytest.raises(ValueError, match="cannot also be passed in theta_names"):
+        build_local_displacement_hessian_training_program(prog, ("coord", "w"))
+    with pytest.raises(ValueError, match="cannot also be passed in theta_names"):
+        plan_hessian_training_program(
+            prog, ("coord", "w"), use_local_displacement=False
+        )
