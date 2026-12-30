@@ -92,12 +92,21 @@ ARRAY_API_CASES: tuple[OpCase, ...] = (
     OpCase(
         name="eye_and_arange",
         inputs=(InputSpec("x", (3, 4)),),
-        np_ref=lambda x: x + np.eye(3, 4, k=1, dtype=x.dtype) + np.arange(0.0, 4.0, 1.0, dtype=x.dtype),
-        array_api_fn=lambda ns, x: x + ns.eye(3, 4, k=1, dtype=x.dtype) + ns.arange(0.0, 4.0, 1.0, dtype=x.dtype),
+        np_ref=lambda x: x
+        + np.eye(3, 4, k=1, dtype=x.dtype)
+        + np.arange(0.0, 4.0, 1.0, dtype=x.dtype),
+        array_api_fn=lambda ns, x: x
+        + ns.eye(3, 4, k=1, dtype=x.dtype)
+        + ns.arange(0.0, 4.0, 1.0, dtype=x.dtype),
     ),
     OpCase(
         name="vecdot_and_outer",
-        inputs=(InputSpec("a", (2, 4)), InputSpec("b", (2, 4)), InputSpec("u", (3,)), InputSpec("v", (4,))),
+        inputs=(
+            InputSpec("a", (2, 4)),
+            InputSpec("b", (2, 4)),
+            InputSpec("u", (3,)),
+            InputSpec("v", (4,)),
+        ),
         np_ref=lambda a, b, u, v: (np.sum(a * b, axis=-1), np.outer(u, v)),
         array_api_fn=lambda ns, a, b, u, v: (ns.vecdot(a, b, axis=-1), ns.outer(u, v)),
     ),
@@ -186,7 +195,10 @@ ARRAY_API_CASES: tuple[OpCase, ...] = (
     ),
     OpCase(
         name="transcendentals_and_rounding",
-        inputs=(InputSpec("x", (3, 4), kind="positive", low=0.25, high=2.5), InputSpec("y", (3, 4))),
+        inputs=(
+            InputSpec("x", (3, 4), kind="positive", low=0.25, high=2.5),
+            InputSpec("y", (3, 4)),
+        ),
         np_ref=lambda x, y: (
             np.arctan2(y, x),
             np.floor(y),
@@ -214,19 +226,29 @@ ARRAY_API_CASES: tuple[OpCase, ...] = (
         tracer_fn=lambda tr, x: (
             tr.cumulative_sum(x, axis=1),
             tr.cumulative_sum(x, axis=0),
-            tr.pow(x, 2) + tr.pow(x, 3) + tr.pow(x, 0.5) + tr.pow(x, -1) + tr.pow(x, 1.25),
+            tr.pow(x, 2)
+            + tr.pow(x, 3)
+            + tr.pow(x, 0.5)
+            + tr.pow(x, -1)
+            + tr.pow(x, 1.25),
             tr.mean(x, axis=1, keepdims=True),
         ),
     ),
     OpCase(
         name="tracer_take_along_axis_static_and_where_bool",
-        inputs=(InputSpec("x", (3, 4)), InputSpec("m1", (3, 4), kind="bool"), InputSpec("m2", (3, 4), kind="bool")),
+        inputs=(
+            InputSpec("x", (3, 4)),
+            InputSpec("m1", (3, 4), kind="bool"),
+            InputSpec("m2", (3, 4), kind="bool"),
+        ),
         np_ref=lambda x, m1, m2: (
             np.take_along_axis(x, np.array([[2, 0], [3, 1], [1, 2]]), axis=1),
             np.where(m1, m2, np.logical_not(m2)),
         ),
         tracer_fn=lambda tr, x, m1, m2: (
-            tr.take_along_axis(x, np.array([[2, 0], [3, 1], [1, 2]], dtype=np.int64), axis=1),
+            tr.take_along_axis(
+                x, np.array([[2, 0], [3, 1], [1, 2]], dtype=np.int64), axis=1
+            ),
             tr.where(m1, m2, tr.logical_not(m2)),
         ),
     ),
@@ -265,7 +287,9 @@ def test_array_api_tracer_deferred_int_and_scatter_max() -> None:
         is_valid = tr.not_equal(masked, -1)
         is_eq1 = tr.equal(idx, 1)
         clamped = tr.where(is_valid, masked, 0)
-        g_clamped = tr.take(tbl, clamped, axis=0) * tr.astype(is_valid, "float64")[:, None]
+        g_clamped = (
+            tr.take(tbl, clamped, axis=0) * tr.astype(is_valid, "float64")[:, None]
+        )
         # Deferred pair index (idx * 3 + idx2) -> O(E) indexed_select
         pair_idx = idx * 3 + idx2
         g_pair = tr.take(pair_tbl, pair_idx, axis=0)
@@ -307,14 +331,18 @@ def test_array_api_tracer_deferred_int_and_scatter_max() -> None:
     )
     np.testing.assert_allclose(res.outputs["g_tiled"], tbl_v[np.tile(idx_v, (2, 1))])
     mask_ref = idx_v < 2
-    np.testing.assert_allclose(res.outputs["g_clamped"], tbl_v[idx_v] * mask_ref[:, None])
+    np.testing.assert_allclose(
+        res.outputs["g_clamped"], tbl_v[idx_v] * mask_ref[:, None]
+    )
     np.testing.assert_array_equal(res.outputs["is_eq1"], idx_v == 1)
     np.testing.assert_allclose(res.outputs["g_pair"], pt_v[idx_v * 3 + idx2_v])
     ref_smax = init_v.copy()
     for e_i, dst_i in enumerate(idx_v):
         ref_smax[dst_i] = np.maximum(ref_smax[dst_i], vals_v[e_i])
     np.testing.assert_allclose(res.outputs["s_max"], ref_smax)
-    np.testing.assert_allclose(res.outputs["f32_rt"], tbl_v[idx_v] * mask_ref[:, None], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        res.outputs["f32_rt"], tbl_v[idx_v] * mask_ref[:, None], rtol=1e-6, atol=1e-6
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -332,17 +360,16 @@ def _torch_cases() -> tuple[OpCase, ...]:
             inputs=(InputSpec("x", (3, 4)),),
             np_ref=lambda x: x,
             torch_fn=lambda x: (
-                F.relu(x)
-                + F.silu(x)
-                + torch.sigmoid(x)
-                + torch.tanh(x)
-                + F.softplus(x)
+                F.relu(x) + F.silu(x) + torch.sigmoid(x) + torch.tanh(x) + F.softplus(x)
             ),
             check_grad=True,
         ),
         OpCase(
             name="torch_math_and_clamp",
-            inputs=(InputSpec("x", (3, 4), kind="positive", low=0.3, high=2.5), InputSpec("y", (3, 4))),
+            inputs=(
+                InputSpec("x", (3, 4), kind="positive", low=0.3, high=2.5),
+                InputSpec("y", (3, 4)),
+            ),
             np_ref=lambda x, y: x,
             torch_fn=lambda x, y: (
                 torch.rsqrt(x)
@@ -381,7 +408,17 @@ def _torch_cases() -> tuple[OpCase, ...]:
             inputs=(InputSpec("x", (3, 5)), InputSpec("w", (5,)), InputSpec("b", (5,))),
             np_ref=lambda x, w, b: x,
             torch_fn=lambda x, w, b: (
-                ((x - x.mean(dim=-1, keepdim=True)) * torch.rsqrt(((x - x.mean(dim=-1, keepdim=True)) ** 2).mean(dim=-1, keepdim=True) + 1e-5)) * w + b
+                (
+                    (x - x.mean(dim=-1, keepdim=True))
+                    * torch.rsqrt(
+                        ((x - x.mean(dim=-1, keepdim=True)) ** 2).mean(
+                            dim=-1, keepdim=True
+                        )
+                        + 1e-5
+                    )
+                )
+                * w
+                + b
                 + torch.cumsum(x, dim=-1) * 0.1
                 + torch.log1p(torch.abs(x))
                 + torch.asinh(x)
@@ -391,7 +428,10 @@ def _torch_cases() -> tuple[OpCase, ...]:
         ),
         OpCase(
             name="torch_vector_norm_remainder_tan_pow",
-            inputs=(InputSpec("x", (3, 4), kind="positive", low=0.4, high=2.0), InputSpec("y", (3, 4), kind="unit")),
+            inputs=(
+                InputSpec("x", (3, 4), kind="positive", low=0.4, high=2.0),
+                InputSpec("y", (3, 4), kind="unit"),
+            ),
             np_ref=lambda x, y: x,
             torch_fn=lambda x, y: (
                 torch.linalg.vector_norm(y, ord=2, dim=-1),
@@ -440,7 +480,9 @@ def _torch_cases() -> tuple[OpCase, ...]:
             torch_fn=lambda w, x, idx: (
                 F.embedding(idx, w)
                 + torch.index_select(w, 0, idx)
-                + torch.gather(w.unsqueeze(0), 1, idx.view(1, 6, 1).expand(1, 6, 3)).squeeze(0)
+                + torch.gather(
+                    w.unsqueeze(0), 1, idx.view(1, 6, 1).expand(1, 6, 3)
+                ).squeeze(0)
             ).sum()
             + torch.zeros(5, 3, dtype=x.dtype).index_add(0, idx, x).sum(),
             check_grad=True,
@@ -454,9 +496,15 @@ def _torch_cases() -> tuple[OpCase, ...]:
             np_ref=lambda *args: args[0],
             torch_fn=lambda x, idx: (
                 torch.full((4, 3), -10.0, dtype=x.dtype).scatter_reduce(
-                    0, idx.unsqueeze(-1).expand_as(x), x, reduce="amax", include_self=True
+                    0,
+                    idx.unsqueeze(-1).expand_as(x),
+                    x,
+                    reduce="amax",
+                    include_self=True,
                 ),
-                torch.zeros((4, 3), dtype=x.dtype).index_put((idx,), x, accumulate=True),
+                torch.zeros((4, 3), dtype=x.dtype).index_put(
+                    (idx,), x, accumulate=True
+                ),
             ),
             check_grad=False,
         ),
@@ -465,7 +513,9 @@ def _torch_cases() -> tuple[OpCase, ...]:
             inputs=(InputSpec("re", (3, 4)), InputSpec("im", (3, 4))),
             np_ref=lambda re, im: re,
             torch_fn=lambda re, im: (
-                torch.view_as_real(torch.complex(re, im).conj() * torch.complex(im, -re)),
+                torch.view_as_real(
+                    torch.complex(re, im).conj() * torch.complex(im, -re)
+                ),
                 torch.view_as_complex(torch.stack([re, im], dim=-1)).real,
             ),
             check_grad=False,
@@ -496,7 +546,10 @@ def _jax_cases() -> tuple[OpCase, ...]:
     return (
         OpCase(
             name="jax_unary_transcendentals",
-            inputs=(InputSpec("x", (3, 4), kind="positive", low=0.25, high=2.0), InputSpec("y", (3, 4), kind="unit")),
+            inputs=(
+                InputSpec("x", (3, 4), kind="positive", low=0.25, high=2.0),
+                InputSpec("y", (3, 4), kind="unit"),
+            ),
             np_ref=lambda x, y: x,
             jax_fn=lambda x, y: (
                 jnp.expm1(y * 0.5)
@@ -517,7 +570,10 @@ def _jax_cases() -> tuple[OpCase, ...]:
         ),
         OpCase(
             name="jax_rounding_rem_sign_integer_pow",
-            inputs=(InputSpec("x", (3, 4), kind="nonzero", low=0.4, high=2.5), InputSpec("y", (3, 4), kind="positive", low=0.6, high=2.0)),
+            inputs=(
+                InputSpec("x", (3, 4), kind="nonzero", low=0.4, high=2.5),
+                InputSpec("y", (3, 4), kind="positive", low=0.6, high=2.0),
+            ),
             np_ref=lambda x, y: x,
             jax_fn=lambda x, y: (
                 jnp.floor(x),
@@ -564,16 +620,23 @@ def _jax_cases() -> tuple[OpCase, ...]:
             inputs=(InputSpec("a", (2, 3, 4)), InputSpec("b", (2, 4, 5))),
             np_ref=lambda a, b: a,
             jax_fn=lambda a, b: (
-                jax.lax.dot_general(a, b, dimension_numbers=(((2,), (1,)), ((0,), (0,))))
+                jax.lax.dot_general(
+                    a, b, dimension_numbers=(((2,), (1,)), ((0,), (0,)))
+                )
                 + jax.lax.stop_gradient(
-                    jax.lax.broadcast_in_dim(a[:, 0, 0], (2, 3, 5), broadcast_dimensions=(0,))
+                    jax.lax.broadcast_in_dim(
+                        a[:, 0, 0], (2, 3, 5), broadcast_dimensions=(0,)
+                    )
                 )
                 + jax.checkpoint(lambda u: jnp.tanh(u).sum())(a)  # type: ignore[attr-defined]
             ),
         ),
         OpCase(
             name="jax_complex_and_atan2_minmax",
-            inputs=(InputSpec("a", (3, 4), kind="positive", low=0.3, high=2.0), InputSpec("b", (3, 4))),
+            inputs=(
+                InputSpec("a", (3, 4), kind="positive", low=0.3, high=2.0),
+                InputSpec("b", (3, 4)),
+            ),
             np_ref=lambda a, b: a,
             jax_fn=lambda a, b: (
                 jnp.arctan2(b, a) + jnp.maximum(a, b) + jnp.minimum(a, b),
@@ -634,9 +697,15 @@ def test_jax_int_array_compare_one_hot_and_multiway_select_n() -> None:
         prog,
         {**tr.weights, "a": a_np, "b": b_np, "c": c_np, "k": k_np.astype(np.int64)},
     )
-    ref_oh, ref_sel = fn(jnp.asarray(a_np), jnp.asarray(b_np), jnp.asarray(c_np), jnp.asarray(k_np))
-    np.testing.assert_allclose(res.outputs["oh"], np.asarray(ref_oh), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(res.outputs["sel"], np.asarray(ref_sel), rtol=1e-5, atol=1e-5)
+    ref_oh, ref_sel = fn(
+        jnp.asarray(a_np), jnp.asarray(b_np), jnp.asarray(c_np), jnp.asarray(k_np)
+    )
+    np.testing.assert_allclose(
+        res.outputs["oh"], np.asarray(ref_oh), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        res.outputs["sel"], np.asarray(ref_sel), rtol=1e-5, atol=1e-5
+    )
 
 
 @pytest.mark.differential
@@ -664,7 +733,9 @@ def test_array_api_tracer_take_along_axis_and_dtype_conversions() -> None:
         # asarray for complex scalar / array & astype complex/bool/int
         c_scalar = tr.asarray(1.5 - 0.5j, dtype="complex128")
         c_re: typing.Any = tr.real(c_scalar) + tr.imag(c_scalar)
-        b_arr: typing.Any = tr.asarray(True, dtype="float64") + tr.asarray(False, dtype="float64")
+        b_arr: typing.Any = tr.asarray(True, dtype="float64") + tr.asarray(
+            False, dtype="float64"
+        )
 
     prog = optimize(
         Program(
@@ -718,7 +789,9 @@ def test_array_api_tracer_erf_and_erfc_accuracy_tails_and_ad(dtype: str) -> None
         y_erfc = tr.erfc(sx)
         loss = tr.sum(tr.add(tr.multiply(1.7, y_erf), tr.multiply(0.6, y_erfc)))
 
-    prog = optimize(Program({"erf": y_erf.node, "erfc": y_erfc.node, "loss": loss.node}))
+    prog = optimize(
+        Program({"erf": y_erf.node, "erfc": y_erfc.node, "loss": loss.node})
+    )
     out = execute(prog, {**tr.weights, "x": xs}).outputs
     np.testing.assert_allclose(out["erf"], erf_ref, rtol=1e-5, atol=2e-6)
     np.testing.assert_allclose(out["erfc"], erfc_ref, rtol=1e-5, atol=2e-6)
@@ -730,7 +803,9 @@ def test_array_api_tracer_erf_and_erfc_accuracy_tails_and_ad(dtype: str) -> None
         # Verify 1st-order VJP/JVP and 2nd-order HVP (away from x=0 kink) via oracle.
         ad_xs = np.array([-1.4, -0.4, 0.4, 1.4], dtype=np.float64)
         tr_ad = ArrayApiTracer()
-        sx_ad = tr_ad.register_input("x", ad_xs.shape, dtype="float64", differentiable=True)
+        sx_ad = tr_ad.register_input(
+            "x", ad_xs.shape, dtype="float64", differentiable=True
+        )
         with tr_ad.activate():
             l_ad = tr_ad.sum(
                 tr_ad.add(

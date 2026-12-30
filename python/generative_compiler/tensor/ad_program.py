@@ -670,10 +670,16 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         if da is None:
             return None
         da_sym = _sym_last2(da)
-        t1 = triangular_solve(node, da_sym, lower=True, transpose_a=False, unit_diagonal=False)
+        t1 = triangular_solve(
+            node, da_sym, lower=True, transpose_a=False, unit_diagonal=False
+        )
         s = _swap_last2(
             triangular_solve(
-                node, _swap_last2(t1), lower=True, transpose_a=False, unit_diagonal=False
+                node,
+                _swap_last2(t1),
+                lower=True,
+                transpose_a=False,
+                unit_diagonal=False,
             )
         )
         phi = _tri_mask_node(node.spec, lower=True, half_diag=True)
@@ -727,7 +733,9 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         n_batch = len(da.spec.indices) - 2
         b_lbl = ALPHABET[:n_batch]
         p, q, i_l = ALPHABET[n_batch], ALPHABET[n_batch + 1], ALPHABET[n_batch + 2]
-        return einsum(f"{b_lbl}{p}{i_l},{b_lbl}{p}{q},{b_lbl}{q}{i_l}->{b_lbl}{i_l}", v, da_sym, v)
+        return einsum(
+            f"{b_lbl}{p}{i_l},{b_lbl}{p}{q},{b_lbl}{q}{i_l}->{b_lbl}{i_l}", v, da_sym, v
+        )
     if node.op == "eigh_vectors":
         da = operand_tangents[0]
         if da is None:
@@ -1100,9 +1108,7 @@ def _safe_mapped_axis_index(bar: Node, axis: int, target_index: Index) -> Index:
     name already appears on another axis of ``bar``. Renaming only the colliding axis
     preserves exact ``IndexSpace`` identity while upholding unique tensor axis names.
     """
-    other_names = {
-        idx.name for pos, idx in enumerate(bar.spec.indices) if pos != axis
-    }
+    other_names = {idx.name for pos, idx in enumerate(bar.spec.indices) if pos != axis}
     if target_index.name not in other_names:
         return target_index
     suffix = 0
@@ -1187,7 +1193,9 @@ def _vjp_graph(
             return [None]
         phi = _tri_mask_node(node.spec, lower=True, half_diag=True)
         p = multiply(phi, _batched_matmul(_swap_last2(node), bar))
-        t1 = triangular_solve(node, p, lower=True, transpose_a=True, unit_diagonal=False)
+        t1 = triangular_solve(
+            node, p, lower=True, transpose_a=True, unit_diagonal=False
+        )
         g = _swap_last2(
             triangular_solve(
                 node, _swap_last2(t1), lower=True, transpose_a=True, unit_diagonal=False
@@ -1219,15 +1227,35 @@ def _vjp_graph(
             is_vec = len(node.spec.indices) == n_batch + 1
             if is_vec:
                 raw_a = (
-                    einsum(f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}", node, bar_b, coefficient=-1)
+                    einsum(
+                        f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}",
+                        node,
+                        bar_b,
+                        coefficient=-1,
+                    )
                     if trans_a
-                    else einsum(f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}", bar_b, node, coefficient=-1)
+                    else einsum(
+                        f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}",
+                        bar_b,
+                        node,
+                        coefficient=-1,
+                    )
                 )
             else:
                 raw_a = (
-                    einsum(f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}", node, bar_b, coefficient=-1)
+                    einsum(
+                        f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}",
+                        node,
+                        bar_b,
+                        coefficient=-1,
+                    )
                     if trans_a
-                    else einsum(f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}", bar_b, node, coefficient=-1)
+                    else einsum(
+                        f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}",
+                        bar_b,
+                        node,
+                        coefficient=-1,
+                    )
                 )
             mask = _tri_mask_node(node.inputs[0].spec, lower=lower, strict=unit_diag)
             bar_a = multiply(mask, raw_a)
@@ -1305,7 +1333,9 @@ def _vjp_graph(
             else None
         )
         bar_w = (
-            _conv_nd_grad_weight_graph(x_nd, bar, w_nd.spec, strides, padding, dilations)
+            _conv_nd_grad_weight_graph(
+                x_nd, bar, w_nd.spec, strides, padding, dilations
+            )
             if active[1]
             else None
         )
@@ -1359,7 +1389,9 @@ def _vjp_graph(
                     out_indices=y_nd.spec.indices,
                 )
         bar_w = (
-            _conv_nd_grad_weight_graph(bar, y_nd, w_nd.spec, strides, padding, dilations)
+            _conv_nd_grad_weight_graph(
+                bar, y_nd, w_nd.spec, strides, padding, dilations
+            )
             if active[1]
             else None
         )
@@ -2290,14 +2322,24 @@ def _linearize_complex(
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = real_part(complex_primal_inputs[base])
-            elif base.startswith(TANGENT_PREFIX) and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs:
-                repl[nd] = real_part(complex_tangent_inputs[base[len(TANGENT_PREFIX) :]])
+            elif (
+                base.startswith(TANGENT_PREFIX)
+                and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs
+            ):
+                repl[nd] = real_part(
+                    complex_tangent_inputs[base[len(TANGENT_PREFIX) :]]
+                )
         elif nm.endswith("__im"):
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = imag_part(complex_primal_inputs[base])
-            elif base.startswith(TANGENT_PREFIX) and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs:
-                repl[nd] = imag_part(complex_tangent_inputs[base[len(TANGENT_PREFIX) :]])
+            elif (
+                base.startswith(TANGENT_PREFIX)
+                and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs
+            ):
+                repl[nd] = imag_part(
+                    complex_tangent_inputs[base[len(TANGENT_PREFIX) :]]
+                )
 
     wrapped = _rebuild(real_jvp.program, repl) if repl else real_jvp.program
     out_nodes: dict[str, Node] = {}
@@ -2361,7 +2403,9 @@ def _transpose_complex(
 
     primal_hash = program.logical_hash
     in_nodes = _input_nodes(program)
-    selected_outputs = _select_names(program.outputs, cotangent_outputs, "cotangent output")
+    selected_outputs = _select_names(
+        program.outputs, cotangent_outputs, "cotangent output"
+    )
     differentiable = {
         name: node for name, node in in_nodes.items() if node.spec.differentiable
     }
@@ -2416,13 +2460,19 @@ def _transpose_complex(
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = real_part(complex_primal_inputs[base])
-            elif base.startswith(COTANGENT_PREFIX) and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs:
+            elif (
+                base.startswith(COTANGENT_PREFIX)
+                and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs
+            ):
                 repl[nd] = real_part(complex_cot_inputs[base[len(COTANGENT_PREFIX) :]])
         elif nm.endswith("__im"):
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = imag_part(complex_primal_inputs[base])
-            elif base.startswith(COTANGENT_PREFIX) and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs:
+            elif (
+                base.startswith(COTANGENT_PREFIX)
+                and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs
+            ):
                 repl[nd] = imag_part(complex_cot_inputs[base[len(COTANGENT_PREFIX) :]])
 
     wrapped = _rebuild(real_vjp.program, repl) if repl else real_vjp.program
@@ -2564,9 +2614,9 @@ def linearize(
             _stack.extend(m.inputs)
         elif cur.op not in ("stop_gradient", "floor", "round"):
             _stack.extend(cur.inputs)
-    external_where = (
-        allow_external_mask_where or allow_comparison_where
-    ) and any(node.op == "where" for node in program.live_nodes)
+    external_where = (allow_external_mask_where or allow_comparison_where) and any(
+        node.op == "where" for node in program.live_nodes
+    )
     if external_where:
         # Reuse the reference domain proof, never widen AD_PRIMITIVES. Further
         # restrict this consumer to the actually qualified FP64 generation domain.
@@ -2727,11 +2777,7 @@ def linearize(
             "output_names": sorted(selected_outputs),
             "packed_inputs": program.provenance.get("packed_inputs", {}),
             "generation": "demand-driven",
-            **(
-                {"special_derivatives": applied_special}
-                if applied_special
-                else {}
-            ),
+            **({"special_derivatives": applied_special} if applied_special else {}),
             **derivative_precision_provenance(program),
             **(
                 {
@@ -2873,9 +2919,9 @@ def transpose_program(
             _stack.extend(m.inputs)
         elif cur.op not in ("stop_gradient", "floor", "round"):
             _stack.extend(cur.inputs)
-    external_where = (
-        allow_external_mask_where or allow_comparison_where
-    ) and any(node.op == "where" for node in program.live_nodes)
+    external_where = (allow_external_mask_where or allow_comparison_where) and any(
+        node.op == "where" for node in program.live_nodes
+    )
     if external_where:
         from .autodiff import _validate_reference_context
 
@@ -3045,11 +3091,7 @@ def transpose_program(
             "input_names": sorted(selected_inputs),
             "packed_inputs": program.provenance.get("packed_inputs", {}),
             "generation": "demand-driven",
-            **(
-                {"special_derivatives": applied_special}
-                if applied_special
-                else {}
-            ),
+            **({"special_derivatives": applied_special} if applied_special else {}),
             **derivative_precision_provenance(program),
             **(
                 {

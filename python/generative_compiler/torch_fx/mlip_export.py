@@ -158,7 +158,14 @@ def trace_torch_edge_mlip(
         gm = make_fx(
             functionalize(_traced_entry),
             decomposition_table=_tensor_ir_decompositions(torch),
-        )(ex_edge_vec, ex_dst_idx, ex_src_idx, ex_dst_type, ex_dst_type_e, ex_src_type_e)
+        )(
+            ex_edge_vec,
+            ex_dst_idx,
+            ex_src_idx,
+            ex_dst_type,
+            ex_dst_type_e,
+            ex_src_type_e,
+        )
     gm.graph.eliminate_dead_code()
     gm.recompile()
 

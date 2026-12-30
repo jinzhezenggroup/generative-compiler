@@ -404,7 +404,9 @@ def _fft_norm_scale(
         return 1.0 if inverse else (1.0 / n_prod)
     if norm == "ortho":
         return 1.0 / math.sqrt(float(n_prod))
-    raise ValueError(f"Unsupported FFT norm {norm!r}; expected 'backward', 'ortho', or 'forward'")
+    raise ValueError(
+        f"Unsupported FFT norm {norm!r}; expected 'backward', 'ortho', or 'forward'"
+    )
 
 
 class CompiledNativeFFT:
@@ -565,7 +567,9 @@ def compile_native_fft(
         raise ValueError("FFT requires at least 1D tensor")
     raw_axes = tuple(range(ndim)) if axes is None else tuple(int(a) for a in axes)
     norm_axes = tuple(a + ndim if a < 0 else a for a in raw_axes)
-    if any(not 0 <= a < ndim for a in norm_axes) or len(set(norm_axes)) != len(norm_axes):
+    if any(not 0 <= a < ndim for a in norm_axes) or len(set(norm_axes)) != len(
+        norm_axes
+    ):
         raise ValueError(f"Invalid FFT axes {axes!r} for shape {shape_t}")
     scale = _fft_norm_scale(shape_t, norm_axes, inverse=inverse, norm=norm)
 

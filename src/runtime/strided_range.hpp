@@ -14,7 +14,8 @@ struct StridedRange {
 #if defined(__CUDACC__)
   __host__ __device__
 #endif
-      constexpr std::size_t index(std::size_t element) const {
+      constexpr std::size_t
+      index(std::size_t element) const {
     return offset + (element / row_length) * row_stride + (element % row_length) * column_stride;
   }
 };

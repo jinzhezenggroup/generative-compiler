@@ -235,7 +235,9 @@ def _require_generic_real(value: SymbolicArray, name: str) -> SymbolicArray:
     if value.dtype not in _REAL_FLOAT_DTYPES:
         raise TypeError(f"{name} requires float32 or float64")
     if not _ns._is_generic_array(value):
-        raise TypeError(f"{name} requires generic arrays without scientific annotations")
+        raise TypeError(
+            f"{name} requires generic arrays without scientific annotations"
+        )
     return value
 
 
@@ -391,7 +393,9 @@ def acosh(x: object, /) -> SymbolicArray:
     """Elementwise inverse hyperbolic cosine ``log(x + sqrt((x - 1)(x + 1)))``."""
     value = _require_generic_real(_ns._array(x, "acosh"), "acosh")
     return _ns.log(
-        _ns.add(value, _ns.sqrt(_ns.multiply(_ns.subtract(value, 1), _ns.add(value, 1))))
+        _ns.add(
+            value, _ns.sqrt(_ns.multiply(_ns.subtract(value, 1), _ns.add(value, 1)))
+        )
     )
 
 
@@ -442,7 +446,9 @@ def logaddexp(x1: object, x2: object, /) -> SymbolicArray:
     m = _ns.maximum(left, right)
     return _ns.add(
         m,
-        _ns.log(_ns.add(_ns.exp(_ns.subtract(left, m)), _ns.exp(_ns.subtract(right, m)))),
+        _ns.log(
+            _ns.add(_ns.exp(_ns.subtract(left, m)), _ns.exp(_ns.subtract(right, m)))
+        ),
     )
 
 
@@ -495,7 +501,9 @@ def isnan(x: object, /) -> SymbolicArray:
 def isinf(x: object, /) -> SymbolicArray:
     """Return boolean mask of infinite entries (``not isfinite(x) and not isnan(x)``)."""
     value = _require_generic_real(_ns._array(x, "isinf"), "isinf")
-    return _ns.logical_and(_ns.logical_not(isfinite(value)), _ns.logical_not(isnan(value)))
+    return _ns.logical_and(
+        _ns.logical_not(isfinite(value)), _ns.logical_not(isnan(value))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -811,7 +819,9 @@ def _triangular(x: object, k: int, *, upper: builtins.bool, name: str) -> Symbol
     mask_2d = SymbolicArray(
         tensor_ir.constant(
             mask_values,
-            TensorSpec(_ns._generic_indices((rows, cols)), dtype="bool", role="constant"),
+            TensorSpec(
+                _ns._generic_indices((rows, cols)), dtype="bool", role="constant"
+            ),
         )
     )
     mask = _ns._broadcast_generic(mask_2d, value.shape)
@@ -899,7 +909,11 @@ def vector_norm(
     """Compute vector norm along ``axis`` for ``ord`` in {2, 1, inf, -inf, 0, p > 0}."""
     value = _ns._array(x, "linalg.vector_norm")
     if ord == 2:
-        sq = _ns.square(abs(value)) if value.dtype in _COMPLEX_FLOAT_DTYPES else _ns.square(value)
+        sq = (
+            _ns.square(abs(value))
+            if value.dtype in _COMPLEX_FLOAT_DTYPES
+            else _ns.square(value)
+        )
         return _ns.sqrt(_ns.sum(sq, axis=axis, keepdims=keepdims))
     if ord == 1:
         return _ns.sum(abs(value), axis=axis, keepdims=keepdims)
@@ -912,7 +926,9 @@ def vector_norm(
     if isinstance(ord, (int, float, Fraction)) and ord > 0:
         p = _ns._generic_scalar(ord, "vector_norm ord")
         powered = _ns.pow(abs(value), p)
-        return _ns.pow(_ns.sum(powered, axis=axis, keepdims=keepdims), Fraction(1, 1) / p)
+        return _ns.pow(
+            _ns.sum(powered, axis=axis, keepdims=keepdims), Fraction(1, 1) / p
+        )
     raise ValueError(f"unsupported vector_norm ord: {ord!r}")
 
 
@@ -1003,9 +1019,7 @@ def rfft_1d(x: object, /, *, axis: int = -1, norm: str = "backward") -> Symbolic
     ax = axis + arr.ndim if axis < 0 else axis
     full = _fft_impl(arr, axes=(ax,), norm=norm, inverse=False)
     half = arr.shape[ax] // 2 + 1
-    ranges = tuple(
-        (0, half) if d == ax else (0, arr.shape[d]) for d in range(arr.ndim)
-    )
+    ranges = tuple((0, half) if d == ax else (0, arr.shape[d]) for d in range(arr.ndim))
     return SymbolicArray(tensor_ir.slice_tensor(full.node, ranges))
 
 
@@ -1030,9 +1044,7 @@ def irfft_1d(
     work = (
         arr
         if _ns._is_generic_array(arr)
-        else SymbolicArray(
-            tensor_ir.reshape(arr.node, _ns._generic_indices(arr.shape))
-        )
+        else SymbolicArray(tensor_ir.reshape(arr.node, _ns._generic_indices(arr.shape)))
     )
     half = full_n // 2 + 1
     if m > half:
@@ -1073,9 +1085,7 @@ def irfft_1d(
             f"irfft_full_{full_n}",
             _ns._generic_space(full_n),
         )
-        spec = SymbolicArray(
-            tensor_ir.concat((work.node, mirrored.node), ax, full_idx)
-        )
+        spec = SymbolicArray(tensor_ir.concat((work.node, mirrored.node), ax, full_idx))
     inv = _fft_impl(spec, axes=(ax,), norm=norm, inverse=True)
     return real(inv)
 

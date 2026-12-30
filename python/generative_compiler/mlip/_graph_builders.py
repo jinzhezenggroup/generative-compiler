@@ -485,9 +485,9 @@ def fold_static_weight_subgraphs(
     sub_prog = Program(sub_outs)
     sub_in_names = {nd.attrs["name"] for nd in sub_prog.nodes if nd.op == "input"}
     sub_feeds = {k: feeds_out[k] for k in sub_in_names if k in feeds_out}
-    retained_est = sum(n.spec.size * n.spec.itemsize for n in sub_prog.live_nodes) + sum(
-        n.spec.size * n.spec.itemsize for n in sub_prog.outputs.values()
-    )
+    retained_est = sum(
+        n.spec.size * n.spec.itemsize for n in sub_prog.live_nodes
+    ) + sum(n.spec.size * n.spec.itemsize for n in sub_prog.outputs.values())
     if retained_est <= 256 * 1024 * 1024:
         eval_res = execute(sub_prog, sub_feeds).outputs
     else:
@@ -739,10 +739,16 @@ def _tabulate_single_1d_root(
             is_edge_bc = (
                 nd.op in ("broadcast", "constant")
                 and nd.spec.indices
-                and (nd.spec.indices[0].space == e_space or int(nd.spec.shape[0]) == e_ext)
+                and (
+                    nd.spec.indices[0].space == e_space
+                    or int(nd.spec.shape[0]) == e_ext
+                )
                 and not any(
                     ch.spec.indices
-                    and (ch.spec.indices[0].space == e_space or int(ch.spec.shape[0]) == e_ext)
+                    and (
+                        ch.spec.indices[0].space == e_space
+                        or int(ch.spec.shape[0]) == e_ext
+                    )
                     for ch in nd.inputs
                 )
             )
@@ -957,8 +963,7 @@ def auto_tabulate_1d_radial_subgraphs(
                 and nd.spec.shape in ((ee,), (ee, 1))
                 and any(ch in ssq for ch in nd.inputs)
                 and all(
-                    ch in ssq or ch.op in ("constant", "broadcast")
-                    for ch in nd.inputs
+                    ch in ssq or ch.op in ("constant", "broadcast") for ch in nd.inputs
                 )
             ):
                 ssq.add(nd)
@@ -1022,9 +1027,7 @@ def auto_tabulate_1d_radial_subgraphs(
                 continue
             # (a) Clamped distance: maximum(r, floor) or where(r >= floor, r, smooth_floor)
             #     bounded in [0, rcut].
-            if nd.op in ("maximum", "where") and any(
-                ch in r_views for ch in nd.inputs
-            ):
+            if nd.op in ("maximum", "where") and any(ch in r_views for ch in nd.inputs):
                 candidates.append((nd, float(rcut), float(spline_step)))
             # (b) Rational-compressed coordinate: s = u / (c + u) in [0, 1]
             #     where c > 0 is a positive constant.
@@ -1366,9 +1369,7 @@ def build_edge_training_program(
     f_src = tensor_ir.runtime_indexed_scatter_add(
         edge_grad_nd, ((0, src_nd),), f_ref_nd.spec.indices
     )
-    forces_nd = tensor_ir.add(
-        f_dst, f_src, coefficients=(Fraction(1), Fraction(-1))
-    )
+    forces_nd = tensor_ir.add(f_dst, f_src, coefficients=(Fraction(1), Fraction(-1)))
     if forces_nd.spec.dtype != loss_dtype:
         forces_nd = tensor_ir.cast(forces_nd, loss_dtype)
 

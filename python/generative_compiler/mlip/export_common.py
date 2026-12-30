@@ -80,9 +80,7 @@ def infer_edge_mlip_arity(fn: typing.Callable[..., typing.Any]) -> int:
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
         )
     ]
-    if any(
-        p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
-    ):
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
         return 4
     return 6 if len(params) >= 6 else 4
 
@@ -217,9 +215,7 @@ def finalize_edge_mlip_program(
             )
         total_energy = ensure_sym(tracer, out[0], dtype=edge_dtype)
         atom_energy = (
-            ensure_sym(tracer, out[1], dtype=edge_dtype)
-            if out[1] is not None
-            else None
+            ensure_sym(tracer, out[1], dtype=edge_dtype) if out[1] is not None else None
         )
     else:
         total_energy = ensure_sym(tracer, out, dtype=edge_dtype)

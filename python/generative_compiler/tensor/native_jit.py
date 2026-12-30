@@ -1013,7 +1013,11 @@ class CompiledDynamicProgram:
                     if rc == -21:
                         for name in in_names:
                             _, nbytes, _ = inputs[name]
-                            expected = int(self._fn_slot_bytes(self._ctx, int(dyn_in[name]["slot"])))
+                            expected = int(
+                                self._fn_slot_bytes(
+                                    self._ctx, int(dyn_in[name]["slot"])
+                                )
+                            )
                             if nbytes != expected:
                                 raise ValueError(
                                     f"CUDA input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
@@ -1021,7 +1025,11 @@ class CompiledDynamicProgram:
                     elif rc == -22:
                         for name in out_names:
                             _, nbytes, _ = outputs[name]
-                            expected = int(self._fn_slot_bytes(self._ctx, int(out_meta[name]["slot"])))
+                            expected = int(
+                                self._fn_slot_bytes(
+                                    self._ctx, int(out_meta[name]["slot"])
+                                )
+                            )
                             if nbytes != expected:
                                 raise ValueError(
                                     f"CUDA output {name!r} byte size mismatch: got {nbytes}, expected {expected}"
@@ -1102,7 +1110,9 @@ class CompiledDynamicProgram:
                     f"expected rank {len(expected_shape)}"
                 )
             dyn_ax_map = self.dynamic_axes.get(name, {})
-            for ax, (got_d, exp_d) in enumerate(zip(raw.shape, expected_shape, strict=True)):
+            for ax, (got_d, exp_d) in enumerate(
+                zip(raw.shape, expected_shape, strict=True)
+            ):
                 if ax not in dyn_ax_map and got_d != exp_d:
                     raise ValueError(
                         f"Input {name!r} static axis {ax} mismatch: got {got_d}, expected {exp_d}"
@@ -1226,7 +1236,9 @@ def compile_and_load(
                 ]
             )
             if threaded_cpu:
-                cmd.extend(["-DGENERATIVEQC_CPU_RESIDENT_THREADS", "-fopenmp", "-pthread"])
+                cmd.extend(
+                    ["-DGENERATIVEQC_CPU_RESIDENT_THREADS", "-fopenmp", "-pthread"]
+                )
             if os.name == "posix":
                 cmd.append("-DGENERATIVEQC_CPU_DYNAMIC_LAPACK")
             cmd.extend([str(src), "-o", str(out)])
@@ -1304,8 +1316,7 @@ def compile_and_load(
     norm_dyn_axes: dict[str, dict[int, tuple[str, int]]] = {}
     for inp_name, ax_map in (dynamic_axes or {}).items():
         norm_dyn_axes[inp_name] = {
-            int(ax): _parse_dynamic_axis_spec(spec)
-            for ax, spec in ax_map.items()
+            int(ax): _parse_dynamic_axis_spec(spec) for ax, spec in ax_map.items()
         }
     return CompiledDynamicProgram(
         backend=backend,

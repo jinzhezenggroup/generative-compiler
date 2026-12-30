@@ -149,7 +149,7 @@ ContractionRegionPlan select_contraction_region(
   const auto algorithm = offers[i].provider == "cutensor"   ? ContractionAlgorithm::CutensorAffine
                          : offers[i].provider == "cublaslt" ? ContractionAlgorithm::CublasLtMatmul
                          : offers[i].provider == "cutlass-aot" ? ContractionAlgorithm::CutlassAot
-                         : offers[i].provider == "cublas" ? ContractionAlgorithm::PedanticBlas
+                         : offers[i].provider == "cublas"      ? ContractionAlgorithm::PedanticBlas
                                                           : ContractionAlgorithm::GeneratedOrdered;
   ContractionRegionPlan result{algorithm, reservations[i], i, complete_bytes[i],
                                decision.retained_incumbent};

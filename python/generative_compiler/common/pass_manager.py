@@ -162,11 +162,7 @@ class PassManager(typing.Generic[T]):
                 )
             before = cur_fp if cur_fp is not None else self._fingerprint(result)
             next_result = stage.transform(result)
-            after = (
-                before
-                if next_result is result
-                else self._fingerprint(next_result)
-            )
+            after = before if next_result is result else self._fingerprint(next_result)
             result = next_result
             cur_fp = after
             changed = before != after

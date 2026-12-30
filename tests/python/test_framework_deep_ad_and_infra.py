@@ -169,8 +169,14 @@ def test_autodiff_and_ad_program_grouped_sparse_scaled_bilinear_and_specials() -
     im, ik, in_ = Index("m", sp_m), Index("k", sp_k), Index("n", sp_n)
     ia, ib, il = Index("a", sp_a), Index("b", sp_a), Index("l", sp_l)
 
-    lhs = input_tensor("lhs", TensorSpec((ie, im, ik), dtype="float64", role="input", differentiable=True))
-    rhs = input_tensor("rhs", TensorSpec((ie, ik, in_), dtype="float64", role="input", differentiable=True))
+    lhs = input_tensor(
+        "lhs",
+        TensorSpec((ie, im, ik), dtype="float64", role="input", differentiable=True),
+    )
+    rhs = input_tensor(
+        "rhs",
+        TensorSpec((ie, ik, in_), dtype="float64", role="input", differentiable=True),
+    )
     offs = input_tensor("offs", TensorSpec((ioff,), dtype="int64", role="input"))
     ge = grouped_einsum("mk,kn->mn", lhs, rhs, offs, ig)
 
@@ -190,16 +196,23 @@ def test_autodiff_and_ad_program_grouped_sparse_scaled_bilinear_and_specials() -
     sym_vjp_one = transpose_program(prog_ge, ("y",), inputs=("lhs",))
     ref_j = jvp(prog_ge, feeds_ge, tang_ge).output_tangents["y"]
     ref_v = vjp(prog_ge, feeds_ge, cot_ge).input_cotangents
-    got_j = execute(sym_jvp.program, {**feeds_ge, "d_lhs": tang_ge["lhs"], "d_rhs": tang_ge["rhs"]}).outputs["d_y"]
+    got_j = execute(
+        sym_jvp.program, {**feeds_ge, "d_lhs": tang_ge["lhs"], "d_rhs": tang_ge["rhs"]}
+    ).outputs["d_y"]
     np.testing.assert_allclose(got_j, ref_j, rtol=1e-11, atol=1e-11)
-    assert "d_y" in sym_jvp_one.program.outputs and "bar_lhs" in sym_vjp_one.program.outputs
+    assert (
+        "d_y" in sym_jvp_one.program.outputs
+        and "bar_lhs" in sym_vjp_one.program.outputs
+    )
     got_v = execute(sym_vjp.program, {**feeds_ge, "bar_y": cot_ge["y"]}).outputs
     np.testing.assert_allclose(got_v["bar_lhs"], ref_v["lhs"], rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(got_v["bar_rhs"], ref_v["rhs"], rtol=1e-11, atol=1e-11)
 
     # scaled_bilinear: all-active and partial-active JVP/VJP/dot_test
     sb_inputs = {
-        nm: input_tensor(nm, TensorSpec((ia,), dtype="float64", role="input", differentiable=True))
+        nm: input_tensor(
+            nm, TensorSpec((ia,), dtype="float64", role="input", differentiable=True)
+        )
         for nm in ("a", "b", "c", "d", "e", "f")
     }
     prog_sb = Program({"y": scaled_bilinear(*sb_inputs.values())})
@@ -210,17 +223,27 @@ def test_autodiff_and_ad_program_grouped_sparse_scaled_bilinear_and_specials() -
     assert "a" in vjp(prog_sb, feeds_sb, cot_sb, inputs=("a",)).input_cotangents
 
     # runtime_segment_sum / runtime_segment_broadcast / runtime_indexed_select/scatter_add / runtime_cartesian_*
-    x_e = input_tensor("x_e", TensorSpec((ie, ik), dtype="float64", role="input", differentiable=True))
+    x_e = input_tensor(
+        "x_e", TensorSpec((ie, ik), dtype="float64", role="input", differentiable=True)
+    )
     seg_s = runtime_segment_sum(x_e, offs, 0, ig)
     seg_b = runtime_segment_broadcast(seg_s, offs, 0, ie)
     idx_e = input_tensor("idx_e", TensorSpec((ie,), dtype="int64", role="input"))
-    tbl = input_tensor("tbl", TensorSpec((ia, ik), dtype="float64", role="input", differentiable=True))
+    tbl = input_tensor(
+        "tbl", TensorSpec((ia, ik), dtype="float64", role="input", differentiable=True)
+    )
     sel = runtime_indexed_select(tbl, ((0, idx_e),), ie)
     scat = runtime_indexed_scatter_add(add(sel, seg_b), ((0, idx_e),), (ia, ik))
-    mat = input_tensor("mat", TensorSpec((ia, ib), dtype="float64", role="input", differentiable=True))
+    mat = input_tensor(
+        "mat", TensorSpec((ia, ib), dtype="float64", role="input", differentiable=True)
+    )
     mp = input_tensor("mp", TensorSpec((il,), dtype="int64", role="input"))
-    csel = runtime_cartesian_select(mat, ((0, mp, Index("l0", sp_l)), (1, mp, Index("l1", sp_l))))
-    cscat = runtime_cartesian_scatter_add(csel, ((0, mp), (1, mp)), (Index("a2", sp_a), Index("b2", sp_a)))
+    csel = runtime_cartesian_select(
+        mat, ((0, mp, Index("l0", sp_l)), (1, mp, Index("l1", sp_l)))
+    )
+    cscat = runtime_cartesian_scatter_add(
+        csel, ((0, mp), (1, mp)), (Index("a2", sp_a), Index("b2", sp_a))
+    )
 
     prog_rt = Program({"scat": scat, "cscat": cscat})
     feeds_rt = {
@@ -242,26 +265,43 @@ def test_autodiff_and_ad_program_grouped_sparse_scaled_bilinear_and_specials() -
     vjp_rt = transpose_program(prog_rt, ("scat", "cscat"), inputs=("x_e", "tbl", "mat"))
     ref_rt_v = vjp(prog_rt, feeds_rt, cot_rt).input_cotangents
     got_rt_v = execute(
-        vjp_rt.program, {**feeds_rt, "bar_scat": cot_rt["scat"], "bar_cscat": cot_rt["cscat"]}
+        vjp_rt.program,
+        {**feeds_rt, "bar_scat": cot_rt["scat"], "bar_cscat": cot_rt["cscat"]},
     ).outputs
     for nm in ("x_e", "tbl", "mat"):
-        np.testing.assert_allclose(got_rt_v[f"bar_{nm}"], ref_rt_v[nm], rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(
+            got_rt_v[f"bar_{nm}"], ref_rt_v[nm], rtol=1e-11, atol=1e-11
+        )
     assert "d_scat" in lin_rt.program.outputs
 
     # atan2, sin/cos/tanh, power(0/1), sqrt(0) guard, cubic_spline_1d deriv=1,2,3
-    u = input_tensor("u", TensorSpec((ia,), dtype="float64", role="input", differentiable=True))
-    v = input_tensor("v", TensorSpec((ia,), dtype="float64", role="input", differentiable=True))
+    u = input_tensor(
+        "u", TensorSpec((ia,), dtype="float64", role="input", differentiable=True)
+    )
+    v = input_tensor(
+        "v", TensorSpec((ia,), dtype="float64", role="input", differentiable=True)
+    )
     sp_int = IndexSpace("I", "matrix", 4)
     sp_4 = IndexSpace("P4", "matrix", 4)
     sp_1 = IndexSpace("P1", "matrix", 1)
     c_vals = tuple(Fraction(i + 1, 10) for i in range(4 * 1 * 4))
     coeffs = constant(
         c_vals,
-        TensorSpec((Index("iv", sp_int), Index("ch", sp_1), Index("p4", sp_4)), dtype="float64", role="constant"),
+        TensorSpec(
+            (Index("iv", sp_int), Index("ch", sp_1), Index("p4", sp_4)),
+            dtype="float64",
+            role="constant",
+        ),
     )
-    sp1 = reduce_sum(cubic_spline_1d(u, coeffs, Fraction(0), Fraction(1), deriv=1), (1,))
-    sp2 = reduce_sum(cubic_spline_1d(u, coeffs, Fraction(0), Fraction(1), deriv=2), (1,))
-    sp3 = reduce_sum(cubic_spline_1d(u, coeffs, Fraction(0), Fraction(1), deriv=3), (1,))
+    sp1 = reduce_sum(
+        cubic_spline_1d(u, coeffs, Fraction(0), Fraction(1), deriv=1), (1,)
+    )
+    sp2 = reduce_sum(
+        cubic_spline_1d(u, coeffs, Fraction(0), Fraction(1), deriv=2), (1,)
+    )
+    sp3 = reduce_sum(
+        cubic_spline_1d(u, coeffs, Fraction(0), Fraction(1), deriv=3), (1,)
+    )
     y_tr = add(
         atan2(u, v),
         sin(u),
@@ -274,7 +314,10 @@ def test_autodiff_and_ad_program_grouped_sparse_scaled_bilinear_and_specials() -
         sp3,
     )
     prog_tr = Program({"y": y_tr})
-    feeds_tr = {"u": np.array([0.4, 1.1, 1.8, 2.3]), "v": np.array([0.9, -0.7, 1.2, -1.5])}
+    feeds_tr = {
+        "u": np.array([0.4, 1.1, 1.8, 2.3]),
+        "v": np.array([0.9, -0.7, 1.2, -1.5]),
+    }
     assert dot_test(
         prog_tr,
         feeds_tr,
@@ -282,7 +325,11 @@ def test_autodiff_and_ad_program_grouped_sparse_scaled_bilinear_and_specials() -
         {"y": rng.normal(size=(4,))},
     ).passed
     with pytest.raises(ValueError, match="nonzero radius"):
-        jvp(Program({"y": atan2(u, v)}), {"u": np.zeros(4), "v": np.zeros(4)}, {"u": np.ones(4), "v": np.ones(4)})
+        jvp(
+            Program({"y": atan2(u, v)}),
+            {"u": np.zeros(4), "v": np.zeros(4)},
+            {"u": np.ones(4), "v": np.ones(4)},
+        )
     with pytest.raises(ValueError):
         jvp(Program({"y": sqrt(u)}), {"u": np.zeros(4)}, {"u": np.ones(4)})
 
@@ -294,9 +341,16 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
     sp3 = IndexSpace("_array_extent_3", "matrix", 3)
     i0, i1 = Index("i0", sp3), Index("i1", sp3)
 
-    a = input_tensor("a", TensorSpec((i0, i1), dtype="float64", role="input", differentiable=True))
-    b_vec = input_tensor("b_vec", TensorSpec((i0,), dtype="float64", role="input", differentiable=True))
-    c_in = input_tensor("c_in", TensorSpec((i0, i1), dtype="float64", role="input", differentiable=False))
+    a = input_tensor(
+        "a", TensorSpec((i0, i1), dtype="float64", role="input", differentiable=True)
+    )
+    b_vec = input_tensor(
+        "b_vec", TensorSpec((i0,), dtype="float64", role="input", differentiable=True)
+    )
+    c_in = input_tensor(
+        "c_in",
+        TensorSpec((i0, i1), dtype="float64", role="input", differentiable=False),
+    )
     cond = compare("greater", a, c_in)
 
     chol = cholesky(a)
@@ -305,7 +359,9 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
     ev = eigh_values(a)
     evec = eigh_vectors(a)
     sp2k = IndexSpace("_array_extent_2", "matrix", 2)
-    prng_key = input_tensor("prng_key", TensorSpec((Index("k", sp2k),), dtype="int64", role="input"))
+    prng_key = input_tensor(
+        "prng_key", TensorSpec((Index("k", sp2k),), dtype="int64", role="input")
+    )
     u_rng = prng_uniform(prng_key, (i0,), dtype="float64", counter=1)
     n_rng = prng_normal(prng_key, (i0,), dtype="float64", counter=2)
     # Also exercise divide(const, y), transpose/reshape identity, concat, stop_gradient, floor, round
@@ -319,7 +375,15 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
     drop_e = einsum("ij->i", a)
 
     # Linearize & transpose with only b_vec active on linalg/prng (hits da=None / active[0]=False!)
-    prog_la = Program({"sol_v": sol_v, "tri_v": tri_v, "ev": ev, "evec": evec, "rng": add(u_rng, n_rng)})
+    prog_la = Program(
+        {
+            "sol_v": sol_v,
+            "tri_v": tri_v,
+            "ev": ev,
+            "evec": evec,
+            "rng": add(u_rng, n_rng),
+        }
+    )
     lin_b = linearize(prog_la, ("b_vec",))
     vjp_b = transpose_program(prog_la, ("sol_v", "tri_v", "ev"), inputs=("b_vec",))
     m_spd = rng.normal(size=(3, 3))
@@ -331,8 +395,12 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
     f_la = {"a": a_spd, "b_vec": b_v, "prng_key": np.array([1, 2], dtype=np.int64)}
     ref_j_la = jvp(prog_la, f_la, {"b_vec": db_v}).output_tangents
     got_j_la = execute(lin_b.program, {**f_la, "d_b_vec": db_v}).outputs
-    np.testing.assert_allclose(got_j_la["d_sol_v"], ref_j_la["sol_v"], rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(got_j_la["d_tri_v"], ref_j_la["tri_v"], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        got_j_la["d_sol_v"], ref_j_la["sol_v"], rtol=1e-10, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        got_j_la["d_tri_v"], ref_j_la["tri_v"], rtol=1e-10, atol=1e-10
+    )
     ref_v_la = vjp(
         prog_la,
         f_la,
@@ -343,7 +411,9 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
         vjp_b.program,
         {**f_la, "bar_sol_v": c_sol, "bar_tri_v": c_tri, "bar_ev": np.zeros(3)},
     ).outputs
-    np.testing.assert_allclose(got_v_la["bar_b_vec"], ref_v_la["b_vec"], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        got_v_la["bar_b_vec"], ref_v_la["b_vec"], rtol=1e-10, atol=1e-10
+    )
 
     # Linearize & transpose with comparison-where + drop_e active on a
     prog_w = Program({"sel_w": sel_w, "drop_e": drop_e})
@@ -363,11 +433,15 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
     f_w = {"a": a_spd, "c_in": np.full((3, 3), 0.7)}
     da_w = rng.normal(size=(3, 3))
     got_j_w = execute(lin_a.program, {**f_w, "d_a": da_w}).outputs
-    np.testing.assert_allclose(got_j_w["d_drop_e"], np.sum(da_w, axis=1), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(
+        got_j_w["d_drop_e"], np.sum(da_w, axis=1), rtol=1e-11, atol=1e-11
+    )
     got_v_w = execute(
         vjp_a.program, {**f_w, "bar_sel_w": np.zeros((3, 3)), "bar_drop_e": np.ones(3)}
     ).outputs
-    np.testing.assert_allclose(got_v_w["bar_a"], np.ones((3, 3)), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(
+        got_v_w["bar_a"], np.ones((3, 3)), rtol=1e-11, atol=1e-11
+    )
 
     # conv_nd & conv_nd_transpose edge stride (unused trailing spatial input elements)
     sp1 = IndexSpace("b1", "matrix", 1)
@@ -375,11 +449,21 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
     sp2 = IndexSpace("k2", "matrix", 2)
     x_c = input_tensor(
         "x_c",
-        TensorSpec((Index("b", sp1), Index("c", sp1), Index("x", sp5)), dtype="float64", role="input", differentiable=True),
+        TensorSpec(
+            (Index("b", sp1), Index("c", sp1), Index("x", sp5)),
+            dtype="float64",
+            role="input",
+            differentiable=True,
+        ),
     )
     w_c = input_tensor(
         "w_c",
-        TensorSpec((Index("co", sp1), Index("ci", sp1), Index("k", sp2)), dtype="float64", role="input", differentiable=True),
+        TensorSpec(
+            (Index("co", sp1), Index("ci", sp1), Index("k", sp2)),
+            dtype="float64",
+            role="input",
+            differentiable=True,
+        ),
     )
     cv = conv_nd(x_c, w_c, strides=(3,), padding=(0,))
     cvt = conv_nd_transpose(cv, w_c, strides=(3,), padding=(0,), output_spatial=(5,))
@@ -391,13 +475,22 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
         {"x_c": rng.normal(size=(1, 1, 5)), "w_c": rng.normal(size=(1, 1, 2))},
         {"cv": rng.normal(size=cv.spec.shape), "cvt": rng.normal(size=cvt.spec.shape)},
     ).passed
-    assert "bar_w_c" in transpose_program(prog_cv, ("cv", "cvt"), inputs=("x_c", "w_c")).program.outputs
+    assert (
+        "bar_w_c"
+        in transpose_program(
+            prog_cv, ("cv", "cvt"), inputs=("x_c", "w_c")
+        ).program.outputs
+    )
 
     # runtime_indexed_max partial active
     sp_e = IndexSpace("_array_extent_4", "matrix", 4)
     ie = Index("e", sp_e)
-    init_m = input_tensor("init_m", TensorSpec((i0,), dtype="float64", role="input", differentiable=True))
-    src_m = input_tensor("src_m", TensorSpec((ie,), dtype="float64", role="input", differentiable=True))
+    init_m = input_tensor(
+        "init_m", TensorSpec((i0,), dtype="float64", role="input", differentiable=True)
+    )
+    src_m = input_tensor(
+        "src_m", TensorSpec((ie,), dtype="float64", role="input", differentiable=True)
+    )
     idx_m = input_tensor("idx_m", TensorSpec((ie,), dtype="int64", role="input"))
     rmax = runtime_indexed_max(init_m, src_m, ((0, idx_m),))
     assert "d_m" in linearize(Program({"m": rmax}), ("src_m",)).program.outputs
@@ -439,16 +532,26 @@ def test_domain_ir_ordered_history_gram_and_ao_adjoint_tile() -> None:
         csr_offsets_from_sorted_groups((0, 3), 2)
 
     r_spec, r_offs = ragged_axis_from_segment_sizes("pairs", (2, 0, 3))
-    assert r_spec.offsets_length == 4 and r_spec.average_segment_extent == pytest.approx(5.0 / 3.0)
+    assert (
+        r_spec.offsets_length == 4
+        and r_spec.average_segment_extent == pytest.approx(5.0 / 3.0)
+    )
     assert len(r_spec.identity) == 64 and r_spec.to_payload()["total_elements"] == 5
     r_empty, _ = ragged_axis_from_segment_sizes("empty", ())
     assert r_empty.average_segment_extent == 0.0
     with pytest.raises(ValueError):
         RaggedAxisSpec("bad", 2, 10, 3, 1)
 
-    bs = block_sparse_from_screened_pairs("shells", 4, ((0, 0), (0, 2), (1, 3)), block_extent=2, symmetric=True)
-    assert bs.active_elements == 12 and bs.dense_elements == 40 and bs.density == pytest.approx(12 / 40)
+    bs = block_sparse_from_screened_pairs(
+        "shells", 4, ((0, 0), (0, 2), (1, 3)), block_extent=2, symmetric=True
+    )
+    assert (
+        bs.active_elements == 12
+        and bs.dense_elements == 40
+        and bs.density == pytest.approx(12 / 40)
+    )
     assert len(bs.identity) == 64 and bs.to_payload()["symmetric"] is True
+
     class _AoLayout:
         nao = 6
         nactive = 4
@@ -467,7 +570,9 @@ def test_domain_ir_ordered_history_gram_and_ao_adjoint_tile() -> None:
     cpu_sched = retained_history_schedule(oh_prog, "compact-cpu")
     cuda_sched = retained_history_schedule(oh_prog, "capacity-cuda")
 
-    cpu_fail = ReturnStatusFailure("fn", "st", "sys", "msg", "err", message_line="first")
+    cpu_fail = ReturnStatusFailure(
+        "fn", "st", "sys", "msg", "err", message_line="first"
+    )
     cpu_bindings = GramBindings(
         delta_f="df",
         new_u="nu",
@@ -517,7 +622,9 @@ def test_domain_ir_ordered_history_gram_and_ao_adjoint_tile() -> None:
         emit_history_gram(
             oh_prog,
             cpu_sched,
-            GramBindings(**{**vars(cpu_bindings), "coefficient_visit_counter": cu_visit}),
+            GramBindings(
+                **{**vars(cpu_bindings), "coefficient_visit_counter": cu_visit}
+            ),
         )
 
     # cuda_ao_adjoint_tile.py (ao_first=True & False, varying vs non-varying, error guard)
@@ -550,7 +657,12 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     """Exercise checked_contraction.py, native_lowering.py, and cuda_providers.py."""
     sp_m = IndexSpace("m", "matrix", 4)
     sp_b = IndexSpace("b", "batch", 2)
-    im, ik, in_, ib = Index("i", sp_m), Index("k", sp_m), Index("j", sp_m), Index("b", sp_b)
+    im, ik, in_, ib = (
+        Index("i", sp_m),
+        Index("k", sp_m),
+        Index("j", sp_m),
+        Index("b", sp_b),
+    )
     sc_spec = TensorSpec((), dtype="float64", role="input")
 
     a = input_tensor("a", TensorSpec((im, ik), dtype="float64", role="input"))
@@ -580,7 +692,9 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     sb = input_tensor("sb", sc_spec)
     sbt = input_tensor("sbt", sc_spec)
     half = constant(Fraction(1, 2), TensorSpec((), dtype="float64", role="constant"))
-    sym_upd = Program({"updated": add(acc_s, multiply(multiply(sa, half), add(sb, sbt)))})
+    sym_upd = Program(
+        {"updated": add(acc_s, multiply(multiply(sa, half), add(sb, sbt)))}
+    )
     sym_adapter = TensorLoweringAdapter(Program({"c_sym": c_sym}))
     sym_req = checked_symmetric_right_request(
         sym_adapter, c_sym, sym_upd, scalar_inputs=("sa", "sb", "sbt"), backend="cuda"
@@ -591,12 +705,16 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     b_adapter = TensorLoweringAdapter(Program({"cb": c_bmm}))
     proj_noop = projected_contraction_request(b_adapter, c_bmm)
     assert proj_noop == b_adapter.request(c_bmm, backend="cuda")
-    proj_lead = projected_contraction_request(b_adapter, c_bmm, fixed_modes=(0,), operand_order=(1, 0))
+    proj_lead = projected_contraction_request(
+        b_adapter, c_bmm, fixed_modes=(0,), operand_order=(1, 0)
+    )
     assert proj_lead != proj_noop
     with pytest.raises(ValueError, match="leading"):
         projected_contraction_request(b_adapter, c_bmm, fixed_modes=(1,))
     with pytest.raises(ValueError):
-        emit_contraction_region_portfolio(req, "0" * 64, name="p", blas_context_contract="bad")
+        emit_contraction_region_portfolio(
+            req, "0" * 64, name="p", blas_context_contract="bad"
+        )
 
     dim_fn = lambda idx: str(idx.extent)  # noqa: E731
     init_plain = contraction_initializer(
@@ -622,10 +740,18 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     assert "1.0" in init_chk and upd_prog.logical_hash in init_chk
 
     plain_wg, weighted_wg = canonical_regions("cuda", orbital_count=3)
-    for sched_name in ("occupied-cpu", "occupied-cuda", "occupied-scalar-cuda", "column-scaled-cpu", "checked-pair-cuda"):
+    for sched_name in (
+        "occupied-cpu",
+        "occupied-cuda",
+        "occupied-scalar-cuda",
+        "column-scaled-cpu",
+        "checked-pair-cuda",
+    ):
         cand = weighted_gram_candidate(plain_wg, sched_name)  # type: ignore[arg-type]
         assert isinstance(cand, LoweringCandidate)
-    assert isinstance(weighted_gram_candidate(weighted_wg, "occupied-cuda"), LoweringCandidate)
+    assert isinstance(
+        weighted_gram_candidate(weighted_wg, "occupied-cuda"), LoweringCandidate
+    )
     with pytest.raises(ValueError):
         weighted_gram_candidate(weighted_wg, "occupied-scalar-cuda")  # type: ignore[arg-type]
     plain_nonsq, _ = canonical_regions("cuda", orbital_count=2)
@@ -634,7 +760,9 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
 
     # cuda_providers.py
     sp32 = IndexSpace("r32", "matrix", 32)
-    xr = input_tensor("xr", TensorSpec((im, Index("r", sp32)), dtype="float64", role="input"))
+    xr = input_tensor(
+        "xr", TensorSpec((im, Index("r", sp32)), dtype="float64", role="input")
+    )
     prog_r = Program({"y": reduce_sum(xr, (1,))})
     t_info = cuda_target_info("sm_80")
     plan_r = plan_cuda(prog_r, t_info, schedule=TensorSchedule(threads=128, fuse=True))
@@ -646,9 +774,13 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     assert base_target is not None
     caps_cub = TargetCapabilities(
         target=base_target.target,
-        features=tuple(dict((*base_target.features, ("cub-block-reduce-header", True))).items()),
+        features=tuple(
+            dict((*base_target.features, ("cub-block-reduce-header", True))).items()
+        ),
     )
-    cands_cub = reduction_provider_candidates(plan_r, red_idx, target_capabilities=caps_cub)
+    cands_cub = reduction_provider_candidates(
+        plan_r, red_idx, target_capabilities=caps_cub
+    )
     assert sum(c.status == "ready" for c in cands_cub) > sum(
         c.status == "ready" for c in cands_default
     )
@@ -659,7 +791,9 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     assert CubReductionProvider().candidates(r_req, caps_cub)
 
     assert r_req.scientific_identity is not None
-    comp = CompilationIdentity(scientific_hash=r_req.scientific_identity, compiler_hash="a" * 64)
+    comp = CompilationIdentity(
+        scientific_hash=r_req.scientific_identity, compiler_hash="a" * 64
+    )
     full_cost = LoweringCost(
         source="unit-test",
         kind="estimated",
@@ -715,7 +849,9 @@ def test_common_resources_lifecycle_fallback_and_cpu_observation() -> None:
     )
     assert len(ident.identity) == 64
 
-    def _cand(name: str, dev_b: int, host_b: int, cost: int, p0: int = 0, p1: int = 0) -> resources.ResourceCandidate:
+    def _cand(
+        name: str, dev_b: int, host_b: int, cost: int, p0: int = 0, p1: int = 0
+    ) -> resources.ResourceCandidate:
         return resources.ResourceCandidate(
             name=name,
             mode="resident" if cost == 0 else "tiled",
@@ -783,7 +919,9 @@ def test_common_resources_lifecycle_fallback_and_cpu_observation() -> None:
             raise resources.ResourceAllocationError("device:0", "simulated oom")
         return _Owner("a_lo")
 
-    with resources.ResourceSession(plan, {"a": _make_a, "b": lambda _p: _Owner("b_hi")}) as sess:
+    with resources.ResourceSession(
+        plan, {"a": _make_a, "b": lambda _p: _Owner("b_hi")}
+    ) as sess:
         sess.advance(0)
         assert sess.provider("a").tag == "a_lo"
         assert len(sess.fallbacks) == 1
@@ -848,14 +986,18 @@ def test_common_array_graph_homogeneous_structure_special_mat_and_paths(
     """Exercise array_graph, homogeneous_schedule, structure, special_functions, materialization, paths."""
     # 1. common/special_functions.py
     assert special_functions.eval_erfcx(0.0) == pytest.approx(1.0, rel=1e-12)
-    assert special_functions.eval_erfcx(1.0) == pytest.approx(math.erfc(1.0) * math.e, rel=1e-12)
+    assert special_functions.eval_erfcx(1.0) == pytest.approx(
+        math.erfc(1.0) * math.e, rel=1e-12
+    )
     assert special_functions.eval_erfcx(25.0) == pytest.approx(
         1.0 / (math.sqrt(math.pi) * 25.0), rel=1e-2
     )
     assert special_functions.eval_erfcx(1e6) == pytest.approx(
         1.0 / (math.sqrt(math.pi) * 1e6), rel=1e-9
     )
-    assert special_functions.eval_e1_scaled(1.0) == pytest.approx(0.5963473623231941, rel=1e-12)
+    assert special_functions.eval_e1_scaled(1.0) == pytest.approx(
+        0.5963473623231941, rel=1e-12
+    )
     for x in (1e-4, 0.5, 1.5, 10.0, 100.0):
         val = special_functions.eval_e1_scaled(x)
         assert math.isfinite(val) and val > 0.0
@@ -867,7 +1009,13 @@ def test_common_array_graph_homogeneous_structure_special_mat_and_paths(
 
     # 2. common/array_graph.py (all scalar ops + lazy piecewise select_le + array_execution override)
     class _Node:
-        def __init__(self, ident: int, op: str, payload: typing.Any = None, args: tuple[int, ...] = ()) -> None:
+        def __init__(
+            self,
+            ident: int,
+            op: str,
+            payload: typing.Any = None,
+            args: tuple[int, ...] = (),
+        ) -> None:
             self.identifier = ident
             self.operation = op
             self.payload = payload
@@ -930,8 +1078,12 @@ def test_common_array_graph_homogeneous_structure_special_mat_and_paths(
     np.testing.assert_allclose(pw, np.array([1.0, 0.5]))
 
     # 3. common/homogeneous_schedule.py
-    r1 = homogeneous_schedule.HomogeneousTaskRange((1, 0), (2,), task_count=3, work_per_task=4)
-    r2 = homogeneous_schedule.HomogeneousTaskRange((1, 1), (3,), task_count=2, work_per_task=10)
+    r1 = homogeneous_schedule.HomogeneousTaskRange(
+        (1, 0), (2,), task_count=3, work_per_task=4
+    )
+    r2 = homogeneous_schedule.HomogeneousTaskRange(
+        (1, 1), (3,), task_count=2, work_per_task=10
+    )
     assert r1.weighted_work == 12 and r2.to_payload()["work_per_task"] == 10
     sched = homogeneous_schedule.HomogeneousTaskSchedule(
         packet_capacity=1,
@@ -950,9 +1102,13 @@ def test_common_array_graph_homogeneous_structure_special_mat_and_paths(
     (pkg / "tensor").mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "common" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "common" / "bad.py").write_text("from generative_compiler.tensor import ir\nimport torch\n", encoding="utf-8")
+    (pkg / "common" / "bad.py").write_text(
+        "from generative_compiler.tensor import ir\nimport torch\n", encoding="utf-8"
+    )
     (pkg / "tensor" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "tensor" / "ok.py").write_text("from ..common import paths\n", encoding="utf-8")
+    (pkg / "tensor" / "ok.py").write_text(
+        "from ..common import paths\n", encoding="utf-8"
+    )
     audit = structure.audit_structure(pkg)
     assert len(audit["errors"]) >= 2
     assert any("bad.py" in e and "tensor" in e for e in audit["errors"])
@@ -972,8 +1128,17 @@ def test_common_array_graph_homogeneous_structure_special_mat_and_paths(
         allow_reassociation=True,
         max_materialized_bytes=4096,
     )
-    assert req_m.to_payload()["external_rule_families"] == ["factorized-source", "block-source"]
-    for sk in ("exact-address-domain", "full-domain", "union-upper-bound", "unknown", "missing-structured-ir"):
+    assert req_m.to_payload()["external_rule_families"] == [
+        "factorized-source",
+        "block-source",
+    ]
+    for sk in (
+        "exact-address-domain",
+        "full-domain",
+        "union-upper-bound",
+        "unknown",
+        "missing-structured-ir",
+    ):
         certified = sk in ("exact-address-domain", "full-domain", "union-upper-bound")
         diag = common_mat.materialization_diagnostic(
             origin="tensor",

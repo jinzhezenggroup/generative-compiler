@@ -103,9 +103,7 @@ def test_woodbury_solve_jvp_and_vjp_against_finite_differences(
         feeds["V"] = rng.standard_normal((n, r)) * 0.25
         feeds["M"] = rng.standard_normal((r, r)) * 0.25
 
-    prog = build_woodbury_solve_program(
-        n, r, k, symmetric_unit_coupling=symmetric_unit
-    )
+    prog = build_woodbury_solve_program(n, r, k, symmetric_unit_coupling=symmetric_unit)
     keys = list(feeds)
     tangents = {f"d_{name}": rng.standard_normal(feeds[name].shape) for name in keys}
     jvp_prog = linearize(prog, keys).program

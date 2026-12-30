@@ -19,7 +19,9 @@ from generative_compiler.tensor.separable_contraction import (
 )
 
 
-def test_advise_cuda_inline_boundary_detects_register_spill_and_dynamic_arrays() -> None:
+def test_advise_cuda_inline_boundary_detects_register_spill_and_dynamic_arrays() -> (
+    None
+):
     target = cuda_target_info("sm_120")
 
     # Small static helper fits easily -> forceinline.

@@ -69,7 +69,9 @@ def _assert_dynamic_cuda_codegen(traced) -> None:
             m_rd = re.search(r"_rowdot<<<[^;]+ctx->dyn_offsets\[(\d+)\]\)", eval_body)
             if m_rd is not None:
                 rd_slot = int(m_rd.group(1))
-                for m_nl in re.finditer(r"gqc_nodelocal_r(\d+)[^;]*;", eval_body[:rowdot_pos]):
+                for m_nl in re.finditer(
+                    r"gqc_nodelocal_r(\d+)[^;]*;", eval_body[:rowdot_pos]
+                ):
                     rid = m_nl.group(1)
                     k_start = src.find(f"gqc_nodelocal_r{rid}(")
                     k_end = src.find("\n__global__", k_start + 1)
@@ -134,7 +136,9 @@ def test_trace_pure_jax_edge_gnn_dynamic_ne_parity() -> None:
         jnp.asarray(si_np, dtype=jnp.int32),
         jnp.asarray(dt_np, dtype=jnp.int32),
     )
-    got_e, got_ea, got_eg = _eval_traced_edge_program(traced, ev_np, di_np, si_np, dt_np)
+    got_e, got_ea, got_eg = _eval_traced_edge_program(
+        traced, ev_np, di_np, si_np, dt_np
+    )
 
     np.testing.assert_allclose(got_e, float(ref_e), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(got_ea, np.asarray(ref_ea), rtol=1e-5, atol=1e-5)
@@ -209,7 +213,9 @@ def test_trace_flax_linen_mpnn_with_one_hot_layernorm_and_segment_sum() -> None:
         jnp.asarray(si_np, dtype=jnp.int32),
         jnp.asarray(dt_np, dtype=jnp.int32),
     )
-    got_e, got_ea, got_eg = _eval_traced_edge_program(traced, ev_np, di_np, si_np, dt_np)
+    got_e, got_ea, got_eg = _eval_traced_edge_program(
+        traced, ev_np, di_np, si_np, dt_np
+    )
 
     np.testing.assert_allclose(got_e, float(ref_e), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(got_ea, np.asarray(ref_ea), rtol=1e-5, atol=1e-5)
@@ -273,7 +279,9 @@ def test_trace_jax_scan_multilayer_and_six_arg_signature() -> None:
         jnp.asarray(dte_np, dtype=jnp.int32),
         jnp.asarray(ste_np, dtype=jnp.int32),
     )
-    got_e, got_ea, got_eg = _eval_traced_edge_program(traced, ev_np, di_np, si_np, dt_np)
+    got_e, got_ea, got_eg = _eval_traced_edge_program(
+        traced, ev_np, di_np, si_np, dt_np
+    )
 
     np.testing.assert_allclose(got_e, float(ref_e), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(got_ea, np.asarray(ref_ea), rtol=1e-5, atol=1e-5)
@@ -306,11 +314,19 @@ def test_jax_scan_captured_const_multi_carry_reverse_and_ft_layout() -> None:
     x_np = np.array([[1.0, 2.0], [3.0, -1.0], [0.5, 4.0]], dtype=np.float32)
     ref_f0, ref_f1, ref_ys = scan_fn(jnp.asarray(x_np))
     tr, outs = lower_jaxpr_to_tensor_ir(scan_fn, (jnp.asarray(x_np),))
-    prog = optimize(Program({"f0": outs[0].node, "f1": outs[1].node, "ys": outs[2].node}))
+    prog = optimize(
+        Program({"f0": outs[0].node, "f1": outs[1].node, "ys": outs[2].node})
+    )
     res = execute(prog, {**tr.weights, "arg_0": x_np})
-    np.testing.assert_allclose(res.outputs["f0"], np.asarray(ref_f0), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(res.outputs["f1"], np.asarray(ref_f1), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(res.outputs["ys"], np.asarray(ref_ys), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        res.outputs["f0"], np.asarray(ref_f0), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        res.outputs["f1"], np.asarray(ref_f1), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        res.outputs["ys"], np.asarray(ref_ys), rtol=1e-5, atol=1e-5
+    )
 
     # Explicitly exercise JAX 0.12+ FlatTree (ft_in / ft_out) parameter layout & error path.
     class _MockFlatTree:
@@ -350,6 +366,7 @@ def test_compile_jax_function_at_scatter_add_and_gather() -> None:
     prev_x64 = jax.config.jax_enable_x64
     jax.config.update("jax_enable_x64", True)
     try:
+
         def scatter_forces(u: jnp.ndarray, sites: jnp.ndarray) -> jnp.ndarray:
             out = jnp.zeros((6, 3), dtype=jnp.float64)
             return out.at[sites].add(u)

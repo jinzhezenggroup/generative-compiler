@@ -543,7 +543,9 @@ def _infer(
         if len(a_spec.indices) < 2:
             raise ValueError(f"{op} matrix operand a requires rank >= 2")
         if a_spec.indices[-2].extent != a_spec.indices[-1].extent:
-            raise ValueError(f"{op} matrix operand a must be square on its last two axes")
+            raise ValueError(
+                f"{op} matrix operand a must be square on its last two axes"
+            )
         n = a_spec.indices[-1].extent
         a_batch = a_spec.indices[:-2]
         if len(b_spec.indices) == len(a_batch) + 1:
@@ -559,11 +561,15 @@ def _infer(
         if tuple(i.domain for i in a_batch) != tuple(i.domain for i in b_batch):
             raise ValueError(f"{op} batch index domains must match between a and b")
         if b_rows != n:
-            raise ValueError(f"{op} RHS row extent {b_rows} does not match matrix extent {n}")
+            raise ValueError(
+                f"{op} RHS row extent {b_rows} does not match matrix extent {n}"
+            )
         if op == "triangular_solve":
             for flag in ("lower", "transpose_a", "unit_diagonal"):
                 if type(a.get(flag)) is not bool:
-                    raise ValueError(f"triangular_solve requires boolean {flag!r} attribute")
+                    raise ValueError(
+                        f"triangular_solve requires boolean {flag!r} attribute"
+                    )
         return TensorSpec(
             b_spec.indices,
             dtype=a_spec.dtype,
@@ -617,13 +623,17 @@ def _infer(
             or len(strides) != spatial
             or any(type(s) is not int or s < 1 for s in strides)
         ):
-            raise ValueError("conv_nd strides must be positive integers matching spatial rank")
+            raise ValueError(
+                "conv_nd strides must be positive integers matching spatial rank"
+            )
         if (
             not isinstance(dilations, tuple)
             or len(dilations) != spatial
             or any(type(d) is not int or d < 1 for d in dilations)
         ):
-            raise ValueError("conv_nd dilations must be positive integers matching spatial rank")
+            raise ValueError(
+                "conv_nd dilations must be positive integers matching spatial rank"
+            )
         if (
             not isinstance(padding, tuple)
             or len(padding) != spatial
@@ -648,7 +658,9 @@ def _infer(
                 or out_indices[1].domain != w_spec.indices[0].domain
                 or tuple(i.extent for i in out_indices[2:]) != out_sp
             ):
-                raise ValueError("conv_nd declared output indices do not match inferred shape")
+                raise ValueError(
+                    "conv_nd declared output indices do not match inferred shape"
+                )
         else:
             out_indices = (
                 replace(x_spec.indices[0], name="conv_n"),
@@ -1774,18 +1786,24 @@ def _norm_conv_padding(
         return ((padding, padding),) * spatial
     seq = tuple(padding)
     if len(seq) != spatial:
-        raise ValueError(f"padding length {len(seq)} does not match spatial rank {spatial}")
+        raise ValueError(
+            f"padding length {len(seq)} does not match spatial rank {spatial}"
+        )
     return tuple((p, p) if isinstance(p, int) else (int(p[0]), int(p[1])) for p in seq)
 
 
 def _norm_conv_tuple(val: int | typing.Sequence[int], spatial: int) -> tuple[int, ...]:
     if isinstance(val, bool):
-        raise TypeError("convolution tuple argument must be an int or sequence, not bool")
+        raise TypeError(
+            "convolution tuple argument must be an int or sequence, not bool"
+        )
     if isinstance(val, int):
         return (val,) * spatial
     seq = tuple(int(v) for v in val)
     if len(seq) != spatial:
-        raise ValueError(f"conv tuple length {len(seq)} does not match spatial rank {spatial}")
+        raise ValueError(
+            f"conv tuple length {len(seq)} does not match spatial rank {spatial}"
+        )
     return seq
 
 

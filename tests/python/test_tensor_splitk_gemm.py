@@ -96,7 +96,9 @@ def test_plan_enables_splitk_and_emits_splitk_gemm_for_all_transposes(
     for live_idx in (*step.inputs, plan.outputs[0][1]):
         live_step = plan.steps[live_idx]
         l_start = live_step.offset
-        l_end = l_start + aligned(live_step.node.spec.size * live_step.node.spec.itemsize)
+        l_end = l_start + aligned(
+            live_step.node.spec.size * live_step.node.spec.itemsize
+        )
         assert sk_end <= l_start or l_end <= sk_start
 
     # Non-divisible K has batched GEMM + reduction + tail GEMM + post-check + error reset.
@@ -287,14 +289,18 @@ def test_splitk_cuda_parity_and_determinism_all_transposes(
     b_arr = rng.standard_normal((n, k) if b_trans else (k, n)).astype(np_dtype)
     expected = (a_arr.T if a_trans else a_arr) @ (b_arr.T if b_trans else b_arr)
 
-    program = _tall_skinny_program(m, n, k, a_trans=a_trans, b_trans=b_trans, dtype=dtype)
+    program = _tall_skinny_program(
+        m, n, k, a_trans=a_trans, b_trans=b_trans, dtype=dtype
+    )
     plan = plan_cuda(
         program, target, schedule=TensorSchedule(splitk_gemm=True), library_bytes=0
     )
     gemm_step = next(s for s in plan.steps if s.gemm.startswith("direct-"))
     assert gemm_step.splitk_splits == k // SPLITK_DEFAULT_MIN_CHUNK
 
-    artifact = compile_cuda(plan, compiler, tmp_path / f"cache_{dtype}_{int(a_trans)}{int(b_trans)}")
+    artifact = compile_cuda(
+        plan, compiler, tmp_path / f"cache_{dtype}_{int(a_trans)}{int(b_trans)}"
+    )
     with PreparedCuda(plan, artifact) as prepared:
         out1 = prepared.execute({"A": a_arr, "B": b_arr}).outputs["C"]
         out2 = prepared.execute({"A": a_arr, "B": b_arr}).outputs["C"]

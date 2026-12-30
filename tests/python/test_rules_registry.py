@@ -103,7 +103,9 @@ def test_lookup_and_filter_helpers() -> None:
 
     exact_opt = rules.list_rules(category="OPT", semantics="bit-exact")
     assert exact_opt
-    assert all(item.category == "OPT" and item.semantics == "bit-exact" for item in exact_opt)
+    assert all(
+        item.category == "OPT" and item.semantics == "bit-exact" for item in exact_opt
+    )
 
     cuda_rules = rules.list_rules(backend="cuda")
     assert all("all" in item.backends or "cuda" in item.backends for item in cuda_rules)

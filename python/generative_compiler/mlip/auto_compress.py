@@ -43,9 +43,9 @@ from .spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 PrecisionTier = typing.Literal["fp16_tc", "bf16_tc", "fp32", "fp64_accum"]
 
-_EPS_FP16 = 2.0 ** -10  # ~9.77e-4
-_EPS_BF16 = 2.0 ** -7   # ~7.81e-3
-_EPS_FP32 = 2.0 ** -23  # ~1.19e-7
+_EPS_FP16 = 2.0**-10  # ~9.77e-4
+_EPS_BF16 = 2.0**-7  # ~7.81e-3
+_EPS_FP32 = 2.0**-23  # ~1.19e-7
 
 
 @dataclass(frozen=True)
@@ -121,21 +121,31 @@ def _make_calibration_feeds(
     dirs /= np.maximum(np.linalg.norm(dirs, axis=-1, keepdims=True), 1e-12)
     feeds["edge_vec"] = (dirs * radii[:, None]).astype(e_dtype)
 
-    n_atoms = int(inputs_by_name["dst_type"].spec.shape[0]) if "dst_type" in inputs_by_name else 4
+    n_atoms = (
+        int(inputs_by_name["dst_type"].spec.shape[0])
+        if "dst_type" in inputs_by_name
+        else 4
+    )
     dst_type_arr = np.arange(n_atoms, dtype=np.int64) % n_species
     # Explicitly cover every (ti, tj) species pair across calibration edges!
     pairs_i: list[int] = []
     pairs_j: list[int] = []
-    atoms_by_sp = [
-        np.flatnonzero(dst_type_arr == sp) for sp in range(n_species)
-    ]
+    atoms_by_sp = [np.flatnonzero(dst_type_arr == sp) for sp in range(n_species)]
     for e_k in range(n_edges):
         ti = (e_k // n_species) % n_species
         tj = e_k % n_species
         ai_pool = atoms_by_sp[ti]
         aj_pool = atoms_by_sp[tj]
-        ai = int(ai_pool[(e_k // (n_species * n_species)) % len(ai_pool)]) if len(ai_pool) else (e_k % max(n_atoms, 1))
-        aj = int(aj_pool[(e_k // (n_species * n_species) + 1) % len(aj_pool)]) if len(aj_pool) else ((e_k + 1) % max(n_atoms, 1))
+        ai = (
+            int(ai_pool[(e_k // (n_species * n_species)) % len(ai_pool)])
+            if len(ai_pool)
+            else (e_k % max(n_atoms, 1))
+        )
+        aj = (
+            int(aj_pool[(e_k // (n_species * n_species) + 1) % len(aj_pool)])
+            if len(aj_pool)
+            else ((e_k + 1) % max(n_atoms, 1))
+        )
         pairs_i.append(ai)
         pairs_j.append(aj)
     dst_idx_arr = np.asarray(pairs_i, dtype=np.int64)
@@ -153,7 +163,9 @@ def _make_calibration_feeds(
         feeds["src_type_e"] = dst_type_arr[src_idx_arr]
     if "bar_energy" in inputs_by_name:
         bar_dt = np.dtype(inputs_by_name["bar_energy"].spec.dtype)
-        feeds["bar_energy"] = np.ones(inputs_by_name["bar_energy"].spec.shape, dtype=bar_dt)
+        feeds["bar_energy"] = np.ones(
+            inputs_by_name["bar_energy"].spec.shape, dtype=bar_dt
+        )
     return feeds
 
 
@@ -186,9 +198,13 @@ def synthesize_mixed_precision_plan(
     ``target``.
     """
     if not (math.isfinite(target_energy_tol) and target_energy_tol > 0.0):
-        raise ValueError(f"target_energy_tol must be finite and > 0, got {target_energy_tol}")
+        raise ValueError(
+            f"target_energy_tol must be finite and > 0, got {target_energy_tol}"
+        )
     if not (math.isfinite(target_force_tol) and target_force_tol > 0.0):
-        raise ValueError(f"target_force_tol must be finite and > 0, got {target_force_tol}")
+        raise ValueError(
+            f"target_force_tol must be finite and > 0, got {target_force_tol}"
+        )
 
     from generative_compiler.tensor.interpreter import _run as _interp_run
 
@@ -234,7 +250,15 @@ def synthesize_mixed_precision_plan(
 
     out_nodes = set(program.outputs.values())
     for idx, nd in enumerate(program.live_nodes):
-        if nd.op in ("input", "constant", "reshape", "broadcast", "slice", "transpose", "cast"):
+        if nd.op in (
+            "input",
+            "constant",
+            "reshape",
+            "broadcast",
+            "slice",
+            "transpose",
+            "cast",
+        ):
             continue
         if nd.spec.dtype not in ("float16", "bfloat16", "float32", "float64"):
             continue
@@ -248,11 +272,17 @@ def synthesize_mixed_precision_plan(
             cond = max(1.0, max_abs / max(rms, 1e-6), max_abs / e_scale)
         else:
             max_abs = 0.0
-            cond = 10.0 if nd.op in ("einsum", "reduce", "scatter_add", "runtime_indexed_scatter_add") else 2.0
+            cond = (
+                10.0
+                if nd.op
+                in ("einsum", "reduce", "scatter_add", "runtime_indexed_scatter_add")
+                else 2.0
+            )
         max_cond = max(max_cond, cond)
 
         is_global_reduction = (nd in out_nodes) or (
-            nd.op in ("reduce", "scatter_add", "runtime_indexed_scatter_add") and len(shape) <= 1
+            nd.op in ("reduce", "scatter_add", "runtime_indexed_scatter_add")
+            and len(shape) <= 1
         )
         if is_global_reduction:
             if cond * _EPS_FP32 > eff_tol * 0.25 or nd.spec.dtype == "float64":
@@ -261,18 +291,20 @@ def synthesize_mixed_precision_plan(
                 reason = f"Global/output reduction (cond={cond:.1f}); FP64 accum prevents drift."
             else:
                 tier = "fp32"
-                reason = f"Reduction within FP32 tolerance (cond*eps32={cond*_EPS_FP32:.2e})."
+                reason = f"Reduction within FP32 tolerance (cond*eps32={cond * _EPS_FP32:.2e})."
         elif nd.op == "einsum":
             # GEMM-like contraction: check whether FP16/BF16 Tensor Cores meet error budget.
             if cond * _EPS_FP16 <= eff_tol * 0.5 and (arr is None or max_abs < 2e4):
                 tier = "fp16_tc"
-                reason = f"GEMM safe for FP16 Tensor Cores (cond*eps16={cond*_EPS_FP16:.2e} <= {eff_tol*0.5:.2e})."
+                reason = f"GEMM safe for FP16 Tensor Cores (cond*eps16={cond * _EPS_FP16:.2e} <= {eff_tol * 0.5:.2e})."
             elif cond * _EPS_BF16 <= eff_tol * 0.5:
                 tier = "bf16_tc"
-                reason = f"GEMM safe for BF16 Tensor Cores (cond*eps_bf16={cond*_EPS_BF16:.2e})."
+                reason = f"GEMM safe for BF16 Tensor Cores (cond*eps_bf16={cond * _EPS_BF16:.2e})."
             elif cond * _EPS_FP32 <= eff_tol:
                 tier = "fp32"
-                reason = f"GEMM requires FP32/TF32 (cond={cond:.1f} exceeds FP16 budget)."
+                reason = (
+                    f"GEMM requires FP32/TF32 (cond={cond:.1f} exceeds FP16 budget)."
+                )
             else:
                 tier = "fp64_accum"
                 needs_fp64_accum = True
@@ -281,7 +313,7 @@ def synthesize_mixed_precision_plan(
         else:
             if cond * _EPS_FP32 <= eff_tol:
                 tier = "fp32"
-                reason = f"Elementwise/spline op safe in FP32 (cond*eps32={cond*_EPS_FP32:.2e})."
+                reason = f"Elementwise/spline op safe in FP32 (cond*eps32={cond * _EPS_FP32:.2e})."
             else:
                 tier = "fp64_accum"
                 needs_fp64_accum = True
@@ -361,12 +393,20 @@ def auto_compress_edge_mlip(
     """
     if not (math.isfinite(rcut) and float(rcut) > 0.0):
         raise ValueError(f"rcut must be finite and > 0, got {rcut}")
-    if not (math.isfinite(r_min_phys) and 0.0 <= float(r_min_phys) < 0.98 * float(rcut)):
-        raise ValueError(f"r_min_phys must satisfy 0 <= r_min_phys < 0.98*rcut, got {r_min_phys}")
+    if not (
+        math.isfinite(r_min_phys) and 0.0 <= float(r_min_phys) < 0.98 * float(rcut)
+    ):
+        raise ValueError(
+            f"r_min_phys must satisfy 0 <= r_min_phys < 0.98*rcut, got {r_min_phys}"
+        )
     if not (math.isfinite(target_energy_tol) and target_energy_tol > 0.0):
-        raise ValueError(f"target_energy_tol must be finite and > 0, got {target_energy_tol}")
+        raise ValueError(
+            f"target_energy_tol must be finite and > 0, got {target_energy_tol}"
+        )
     if not (math.isfinite(target_force_tol) and target_force_tol > 0.0):
-        raise ValueError(f"target_force_tol must be finite and > 0, got {target_force_tol}")
+        raise ValueError(
+            f"target_force_tol must be finite and > 0, got {target_force_tol}"
+        )
     valid_intervals = sorted(set(int(k) for k in candidate_intervals if int(k) >= 8))
     if not valid_intervals:
         raise ValueError("candidate_intervals must include at least one integer >= 8")
@@ -385,7 +425,9 @@ def auto_compress_edge_mlip(
     ref_spline_count = sum(
         1 for nd in ref_traced.program.live_nodes if nd.op == "cubic_spline_1d"
     )
-    ref_feeds = _make_calibration_feeds(ref_traced, ref_spec, r_min_phys=r_min_phys, seed=seed)
+    ref_feeds = _make_calibration_feeds(
+        ref_traced, ref_spec, r_min_phys=r_min_phys, seed=seed
+    )
     e_ref, g_ref = _eval_energy_and_grad(ref_traced, ref_feeds)
     n_atoms = max(1, int(trace_n_atoms))
 
@@ -396,7 +438,11 @@ def auto_compress_edge_mlip(
         and nd.attrs.get("name") in ref_traced.weight_feeds
         for nd in ref_traced.program.live_nodes
     )
-    if bool(training) or bool(getattr(energy_fn, "training", False)) or has_trainable_weights:
+    if (
+        bool(training)
+        or bool(getattr(energy_fn, "training", False))
+        or has_trainable_weights
+    ):
         mp_plan = synthesize_mixed_precision_plan(
             ref_traced.program,
             ref_feeds,
@@ -424,7 +470,12 @@ def auto_compress_edge_mlip(
             ),
         )
 
-    best_attempt: tuple[float, float, float, int, float, int, int, TracedMlipProgram, MlipModelSpec] | None = None
+    best_attempt: (
+        tuple[
+            float, float, float, int, float, int, int, TracedMlipProgram, MlipModelSpec
+        ]
+        | None
+    ) = None
     last_reason = "No compressible 1D radial subgraph detected in program."
 
     for n_int in valid_intervals:
@@ -450,7 +501,9 @@ def auto_compress_edge_mlip(
             if name not in ref_traced.weight_feeds:
                 tab_bytes += int(np.asarray(arr).nbytes)
         if len(spline_nodes) <= ref_spline_count or tab_bytes <= 0:
-            last_reason = "No pure 1D radial subgraph eligible for cubic_spline_1d tabulation."
+            last_reason = (
+                "No pure 1D radial subgraph eligible for cubic_spline_1d tabulation."
+            )
             break
         if tab_bytes > int(max_table_bytes):
             last_reason = (
@@ -468,7 +521,9 @@ def auto_compress_edge_mlip(
         f_rmse = float(np.sqrt(np.mean(df * df)))
         f_max = float(np.max(np.abs(df)))
 
-        if not (math.isfinite(e_err) and math.isfinite(f_rmse) and math.isfinite(f_max)):
+        if not (
+            math.isfinite(e_err) and math.isfinite(f_rmse) and math.isfinite(f_max)
+        ):
             last_reason = f"Non-finite error encountered at n_intervals={n_int}."
             continue
 
@@ -491,7 +546,9 @@ def auto_compress_edge_mlip(
         )
 
     if best_attempt is not None:
-        e_err, f_rmse, f_max, n_int, step, tab_bytes, n_spl, out_traced, out_spec = best_attempt
+        e_err, f_rmse, f_max, n_int, step, tab_bytes, n_spl, out_traced, out_spec = (
+            best_attempt
+        )
         out_feeds = dict(ref_feeds)
         for k, v in out_traced.weight_feeds.items():
             out_feeds[k] = np.asarray(v)

@@ -62,7 +62,9 @@ def _time_iters(fn, n_warm: int, n_iters: int) -> dict[str, float]:
     }
 
 
-def bench_qc_contraction(n_ao: int, n_aux: int, n_iters: int, cache_dir: Path) -> dict[str, object]:
+def bench_qc_contraction(
+    n_ao: int, n_aux: int, n_iters: int, cache_dir: Path
+) -> dict[str, object]:
     """Benchmark DF-like 3-center Coulomb contraction J_pq = sum_P B_Ppq * (sum_rs B_Prs D_rs)."""
     rng = np.random.default_rng(2026)
     b_np = rng.normal(0.0, 0.1, (n_aux, n_ao, n_ao)).astype(np.float64)
@@ -74,7 +76,11 @@ def bench_qc_contraction(n_ao: int, n_aux: int, n_iters: int, cache_dir: Path) -
     m_sp = IndexSpace("ao", "ao", n_ao)
     b_in = input_tensor(
         "B",
-        TensorSpec((Index("P", p_sp), Index("p", m_sp), Index("q", m_sp)), dtype="float64", role="input"),
+        TensorSpec(
+            (Index("P", p_sp), Index("p", m_sp), Index("q", m_sp)),
+            dtype="float64",
+            role="input",
+        ),
     )
     d_in = input_tensor(
         "D",
@@ -124,7 +130,9 @@ def bench_qc_contraction(n_ao: int, n_aux: int, n_iters: int, cache_dir: Path) -
     }
 
 
-def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path) -> dict[str, object]:
+def bench_dynamic_mlip(
+    n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
+) -> dict[str, object]:
     """Benchmark dynamic (N, E) energy + conservative forces with optimizer ablation."""
     rcut = 5.0
     rng = np.random.default_rng(7)
@@ -146,7 +154,9 @@ def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
         return tr.sum(atom_e), atom_e
 
     t0 = time.perf_counter()
-    traced, _ = trace_edge_mlip(morse_graph, rcut=rcut, species=("Ar",), edge_dtype="float32")
+    traced, _ = trace_edge_mlip(
+        morse_graph, rcut=rcut, species=("Ar",), edge_dtype="float32"
+    )
     trace_diff_ms = (time.perf_counter() - t0) * 1e3
 
     n_nodes_raw = len(traced.program.live_nodes)
@@ -170,7 +180,9 @@ def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
         "dst_idx": dst_idx,
         "bar_energy": np.ones((), dtype=np.float32),
     }
-    t_nat = _time_iters(lambda: runner_opt.run(feeds, sym_extents={"N": n_atoms}), 2, n_iters)
+    t_nat = _time_iters(
+        lambda: runner_opt.run(feeds, sym_extents={"N": n_atoms}), 2, n_iters
+    )
     got = runner_opt.run(feeds, sym_extents={"N": n_atoms})
     runner_opt.close()
 
@@ -227,7 +239,9 @@ def bench_dynamic_mlip(n_atoms: int, avg_deg: int, n_iters: int, cache_dir: Path
     }
 
 
-def bench_torch_compile_mlp(batch: int, width: int, n_iters: int, cache_dir: Path) -> dict[str, object]:
+def bench_torch_compile_mlp(
+    batch: int, width: int, n_iters: int, cache_dir: Path
+) -> dict[str, object]:
     """Benchmark PyTorch torch.compile(backend='generative_compiler') forward+backward vs eager."""
     try:
         import torch
@@ -283,13 +297,19 @@ def bench_torch_compile_mlp(batch: int, width: int, n_iters: int, cache_dir: Pat
         "dtype": "float32",
         "native_cpu": t_comp,
         "eager_ref": t_eager,
-        "speedup_vs_eager": float(t_eager["median_ms"] / max(t_comp["median_ms"], 1e-9)),
-        "max_abs_err": float(max(abs(e_got - e_ref), float(np.max(np.abs(g_got - g_ref))))),
+        "speedup_vs_eager": float(
+            t_eager["median_ms"] / max(t_comp["median_ms"], 1e-9)
+        ),
+        "max_abs_err": float(
+            max(abs(e_got - e_ref), float(np.max(np.abs(g_got - g_ref))))
+        ),
         "execution_path": exec_path,
     }
 
 
-def bench_jax_jaxpr_lowering(batch: int, width: int, n_iters: int, cache_dir: Path) -> dict[str, object]:
+def bench_jax_jaxpr_lowering(
+    batch: int, width: int, n_iters: int, cache_dir: Path
+) -> dict[str, object]:
     """Benchmark JAX Jaxpr -> TensorIR -> native CPU AOT compilation vs eager JAX."""
     try:
         import jax
@@ -320,7 +340,9 @@ def bench_jax_jaxpr_lowering(batch: int, width: int, n_iters: int, cache_dir: Pa
     lower_ms = (time.perf_counter() - t0) * 1e3
 
     t1 = time.perf_counter()
-    runner = compile_and_load(prog, backend="cpu", weight_feeds=tr.weights, cache_dir=cache_dir)
+    runner = compile_and_load(
+        prog, backend="cpu", weight_feeds=tr.weights, cache_dir=cache_dir
+    )
     compile_ms = (time.perf_counter() - t1) * 1e3
 
     in_name = next(
@@ -363,7 +385,10 @@ def _check_against_baseline(
             continue
         if "max_abs_err" in cur and float(cur["max_abs_err"]) > 1e-3:
             failures.append(f"{name}: max_abs_err={cur['max_abs_err']} exceeds 1e-3")
-        if "energy_abs_err_per_atom" in cur and float(cur["energy_abs_err_per_atom"]) > 1e-4:
+        if (
+            "energy_abs_err_per_atom" in cur
+            and float(cur["energy_abs_err_per_atom"]) > 1e-4
+        ):
             failures.append(
                 f"{name}: energy_abs_err_per_atom={cur['energy_abs_err_per_atom']} exceeds 1e-4"
             )
@@ -381,9 +406,15 @@ def _check_against_baseline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Reproducible multi-domain compiler benchmarks")
-    parser.add_argument("--quick", action="store_true", help="Run small fast sizes for CI/smoke checks")
-    parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
+    parser = argparse.ArgumentParser(
+        description="Reproducible multi-domain compiler benchmarks"
+    )
+    parser.add_argument(
+        "--quick", action="store_true", help="Run small fast sizes for CI/smoke checks"
+    )
+    parser.add_argument(
+        "--json-out", type=Path, default=None, help="Optional JSON output path"
+    )
     parser.add_argument(
         "--compare-baseline",
         type=Path,
@@ -410,9 +441,15 @@ def main() -> None:
         else:
             benchmarks = [
                 bench_qc_contraction(n_ao=48, n_aux=160, n_iters=20, cache_dir=cdir),
-                bench_dynamic_mlip(n_atoms=2048, avg_deg=24, n_iters=20, cache_dir=cdir),
-                bench_torch_compile_mlp(batch=256, width=128, n_iters=20, cache_dir=cdir),
-                bench_jax_jaxpr_lowering(batch=256, width=128, n_iters=20, cache_dir=cdir),
+                bench_dynamic_mlip(
+                    n_atoms=2048, avg_deg=24, n_iters=20, cache_dir=cdir
+                ),
+                bench_torch_compile_mlp(
+                    batch=256, width=128, n_iters=20, cache_dir=cdir
+                ),
+                bench_jax_jaxpr_lowering(
+                    batch=256, width=128, n_iters=20, cache_dir=cdir
+                ),
             ]
 
     report: dict[str, object] = {

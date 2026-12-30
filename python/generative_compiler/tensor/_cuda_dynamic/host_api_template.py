@@ -105,8 +105,7 @@ __global__ void __launch_bounds__(256) {prefix}cast_f32_to_bf16_vec(
         else ""
     )
     conv_gemm_ctx_fields = (
-        "  void* conv_im2col_buf = nullptr;\n"
-        "  size_t conv_im2col_bytes = 0;\n"
+        "  void* conv_im2col_buf = nullptr;\n  size_t conv_im2col_bytes = 0;\n"
         if uses_conv_gemm
         else ""
     )

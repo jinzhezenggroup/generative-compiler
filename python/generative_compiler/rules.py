@@ -406,8 +406,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "c2 = einsum('jk,ij->ik', B, A)   # same reduction order"
         ),
         example_after=(
-            "c1 = einsum('ij,jk->ik', A, B)\n"
-            "c2 = c1   # merged by exact_cse"
+            "c1 = einsum('ij,jk->ik', A, B)\nc2 = c1   # merged by exact_cse"
         ),
         controls=(
             "Exact mode runs by default in ``optimize()``. Disable with "
@@ -444,15 +443,8 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "contracts are never merged. Only validated pure TensorIR primitives "
             "are deduplicated."
         ),
-        example_before=(
-            "u = multiply(a, b)\n"
-            "v = multiply(a, b)\n"
-            "out = add(u, v)"
-        ),
-        example_after=(
-            "u = multiply(a, b)\n"
-            "out = add(u, u)"
-        ),
+        example_before=("u = multiply(a, b)\nv = multiply(a, b)\nout = add(u, v)"),
+        example_after=("u = multiply(a, b)\nout = add(u, u)"),
         controls=(
             "Enabled by default in ``optimize()``. Inspect statistics in "
             "``prog.provenance['optimizer_diagnostics']['value_numbering']``; "
@@ -880,10 +872,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "``'distribute-add-einsum'``. Every candidate is priced against the "
             "explicit ``MaterializationFootprint`` storage and work model."
         ),
-        example_before=(
-            "S = add(einsum(A, B), einsum(C, D))\n"
-            "y = einsum(S, X)"
-        ),
+        example_before=("S = add(einsum(A, B), einsum(C, D))\ny = einsum(S, X)"),
         example_after="y = add(einsum(A, B, X), einsum(C, D, X))  # then reassociated",
         controls=(
             "Opt in via ``plan_materializations(program, ...)`` with rule "
@@ -1700,9 +1689,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         ),
         example_before="schedule = TensorSchedule(inplace_donation=False)",
         example_after="schedule = TensorSchedule(views=True, fuse=True, inplace_donation=True)",
-        controls=(
-            "Opt in via ``TensorSchedule(inplace_donation=True)``."
-        ),
+        controls=("Opt in via ``TensorSchedule(inplace_donation=True)``."),
         related=("MEM001", "AFF007"),
     ),
     OptimizationRule(
@@ -1765,9 +1752,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         ),
         example_before="schedule = TensorSchedule(layouts=False)",
         example_after="schedule = TensorSchedule(views=True, fuse=True, layouts=True)",
-        controls=(
-            "Opt in via ``TensorSchedule(layouts=True)`` in ``plan_cuda``."
-        ),
+        controls=("Opt in via ``TensorSchedule(layouts=True)`` in ``plan_cuda``."),
         related=("LOW001", "OPT003"),
     ),
     OptimizationRule(
@@ -2272,9 +2257,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "eliminates overflow and division, and enables smooth higher-order "
             "AD on ``xp.logaddexp`` without requiring comparison-where opt-in."
         ),
-        safety_and_invariants=(
-            "100% branchless and exact for all finite inputs."
-        ),
+        safety_and_invariants=("100% branchless and exact for all finite inputs."),
         example_before="z = xp.logaddexp(x, y)",
         example_after="dz = exp(x - z) * dx + exp(y - z) * dy",
         controls=(

@@ -222,13 +222,17 @@ class CoreAtenFxLowerer:
             return a, b
         if _is_sym(a):
             a_dt = str(a.dtype)
-            if a_dt in ("int64", "int32", "bool") and isinstance(b, (float, np.floating)):
+            if a_dt in ("int64", "int32", "bool") and isinstance(
+                b, (float, np.floating)
+            ):
                 dt = self.default_float_dtype
                 return self._cast_sym(a, dt), _ensure_sym(self.tr, b, dtype=dt)
             return a, _ensure_sym(self.tr, b, dtype=a_dt)
         if _is_sym(b):
             b_dt = str(b.dtype)
-            if b_dt in ("int64", "int32", "bool") and isinstance(a, (float, np.floating)):
+            if b_dt in ("int64", "int32", "bool") and isinstance(
+                a, (float, np.floating)
+            ):
                 dt = self.default_float_dtype
                 return _ensure_sym(self.tr, a, dtype=dt), self._cast_sym(b, dt)
             return _ensure_sym(self.tr, a, dtype=b_dt), b
@@ -239,11 +243,7 @@ class CoreAtenFxLowerer:
 
     def _unwrap_1d_idx(self, idx_obj: typing.Any) -> typing.Any:
         cur = idx_obj
-        if (
-            isinstance(cur, tuple)
-            and len(cur) == 3
-            and cur[0] == "_expanded_int_idx"
-        ):
+        if isinstance(cur, tuple) and len(cur) == 3 and cur[0] == "_expanded_int_idx":
             cur = cur[1]
         # Only unwrap pure reshape views (`index is None`); never discard a real
         # deferred gather (`index is not None`, e.g. `node_types[edge_index[0]]`).
@@ -356,7 +356,11 @@ class CoreAtenFxLowerer:
                 return bool(args[0])
             return float(args[0])
 
-        if name in ("aten.arange.default", "aten.arange.start", "aten.arange.start_step"):
+        if name in (
+            "aten.arange.default",
+            "aten.arange.start",
+            "aten.arange.start_step",
+        ):
             if name == "aten.arange.default":
                 start, end, step = 0, int(args[0]), 1
             elif name == "aten.arange.start":
@@ -372,44 +376,64 @@ class CoreAtenFxLowerer:
             return sym
 
         # --- Arithmetic & unary math ---
-        if name in ("aten.add.Tensor", "aten.add_.Tensor", "aten.add.Scalar", "aten.add_.Scalar"):
+        if name in (
+            "aten.add.Tensor",
+            "aten.add_.Tensor",
+            "aten.add.Scalar",
+            "aten.add_.Scalar",
+        ):
             if isinstance(args[0], tuple) and args[0][0] == "_dummy_tail":
                 return args[0]
             alpha = kwargs.get("alpha", 1)
-            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
-                args[1], (int, float, np.integer, np.floating)
-            ):
+            if isinstance(
+                args[0], (int, float, np.integer, np.floating)
+            ) and isinstance(args[1], (int, float, np.integer, np.floating)):
                 return args[0] + args[1] * alpha
             a, b = self._promote_bin(args[0], args[1])
             if alpha != 1:
                 b = b * alpha
             return a + b
 
-        if name in ("aten.sub.Tensor", "aten.sub_.Tensor", "aten.sub.Scalar", "aten.sub_.Scalar"):
+        if name in (
+            "aten.sub.Tensor",
+            "aten.sub_.Tensor",
+            "aten.sub.Scalar",
+            "aten.sub_.Scalar",
+        ):
             alpha = kwargs.get("alpha", 1)
-            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
-                args[1], (int, float, np.integer, np.floating)
-            ):
+            if isinstance(
+                args[0], (int, float, np.integer, np.floating)
+            ) and isinstance(args[1], (int, float, np.integer, np.floating)):
                 return args[0] - args[1] * alpha
             a, b = self._promote_bin(args[0], args[1])
             if alpha != 1:
                 b = b * alpha
             return a - b
 
-        if name in ("aten.mul.Tensor", "aten.mul_.Tensor", "aten.mul.Scalar", "aten.mul_.Scalar"):
-            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
-                args[1], (int, float, np.integer, np.floating)
-            ):
+        if name in (
+            "aten.mul.Tensor",
+            "aten.mul_.Tensor",
+            "aten.mul.Scalar",
+            "aten.mul_.Scalar",
+        ):
+            if isinstance(
+                args[0], (int, float, np.integer, np.floating)
+            ) and isinstance(args[1], (int, float, np.integer, np.floating)):
                 return args[0] * args[1]
             a, b = self._promote_bin(args[0], args[1])
             if str(a.dtype) == "bool" and str(b.dtype) == "bool":
                 return tr.logical_and(a, b)
             return a * b
 
-        if name in ("aten.div.Tensor", "aten.div_.Tensor", "aten.div.Scalar", "aten.div_.Scalar"):
-            if isinstance(args[0], (int, float, np.integer, np.floating)) and isinstance(
-                args[1], (int, float, np.integer, np.floating)
-            ):
+        if name in (
+            "aten.div.Tensor",
+            "aten.div_.Tensor",
+            "aten.div.Scalar",
+            "aten.div_.Scalar",
+        ):
+            if isinstance(
+                args[0], (int, float, np.integer, np.floating)
+            ) and isinstance(args[1], (int, float, np.integer, np.floating)):
                 return args[0] / args[1]
             a, b = self._promote_bin(args[0], args[1])
             return a / b
@@ -585,7 +609,9 @@ class CoreAtenFxLowerer:
             dims = args[2] if len(args) > 2 else None
             keepdim = bool(args[3]) if len(args) > 3 else False
             if ord_val not in (2, 2.0):
-                raise NotImplementedError(f"Only L2 norm is supported, got ord={ord_val}")
+                raise NotImplementedError(
+                    f"Only L2 norm is supported, got ord={ord_val}"
+                )
             axis = tuple(_normalize_axis(d, x.ndim) for d in dims) if dims else None
             # Branch-safe smooth L2 norm avoids 0/0 in 1st/2nd/3rd-order AD at zero edges.
             sq = tr.sum(x * x, axis=axis, keepdims=keepdim)
@@ -1019,7 +1045,9 @@ class CoreAtenFxLowerer:
                     a0 = axes[0]
                     flat = np.zeros(out_idx_shape, dtype=np.int64)
                     prod = 1
-                    for ax, arr in zip(reversed(axes), reversed(bcast_arrs), strict=True):
+                    for ax, arr in zip(
+                        reversed(axes), reversed(bcast_arrs), strict=True
+                    ):
                         flat = flat + (arr % x.shape[ax]) * prod
                         prod *= x.shape[ax]
                     new_sh = x.shape[:a0] + (prod,) + x.shape[axes[-1] + 1 :]
@@ -1088,7 +1116,9 @@ class CoreAtenFxLowerer:
                 if hasattr(tr, "scatter_max"):
                     res = tr.scatter_max(dst, idx_1d, src, axis=0)
                     return SymbolicArray(tensor_ir.stop_gradient(res.node))
-                idx_node = idx_1d.node if hasattr(idx_1d, "node") else idx_1d.source.node
+                idx_node = (
+                    idx_1d.node if hasattr(idx_1d, "node") else idx_1d.source.node
+                )
                 out_node = tensor_ir.stop_gradient(
                     tensor_ir.runtime_indexed_max(
                         src.node, idx_node, dst.node.spec.indices[0], axis=0
@@ -1106,7 +1136,9 @@ class CoreAtenFxLowerer:
             if len(non_none) == 1:
                 ax, ind = non_none[0]
                 if accumulate:
-                    return tr.scatter_add(dst, self._unwrap_1d_idx(ind), values, axis=ax)
+                    return tr.scatter_add(
+                        dst, self._unwrap_1d_idx(ind), values, axis=ax
+                    )
                 if id(ind) in self._const_int_vals:
                     pos_arr = self._const_int_vals[id(ind)].reshape(-1)
                     dim_len = dst.shape[ax]
@@ -1125,7 +1157,9 @@ class CoreAtenFxLowerer:
                             sl = [slice(None)] * dst.ndim
                             sl[ax] = slice(s1, dim_len)
                             parts.append(dst[tuple(sl)])
-                        return parts[0] if len(parts) == 1 else tr.concat(parts, axis=ax)
+                        return (
+                            parts[0] if len(parts) == 1 else tr.concat(parts, axis=ax)
+                        )
                     p_mat = np.zeros(
                         (len(pos_arr), dim_len),
                         dtype=np.float64 if dst.dtype == "float64" else np.float32,
@@ -1134,14 +1168,20 @@ class CoreAtenFxLowerer:
                         p_mat[r_i, int(c_i)] = 1.0
                     keep = np.ones((dim_len,), dtype=p_mat.dtype)
                     keep[pos_arr] = 0.0
-                    keep_shape = tuple(dim_len if i == ax else 1 for i in range(dst.ndim))
-                    dst_masked = dst * tr.asarray(keep.reshape(keep_shape), dtype=dst.dtype)
+                    keep_shape = tuple(
+                        dim_len if i == ax else 1 for i in range(dst.ndim)
+                    )
+                    dst_masked = dst * tr.asarray(
+                        keep.reshape(keep_shape), dtype=dst.dtype
+                    )
                     perm = [i for i in range(dst.ndim) if i != ax] + [ax]
                     inv_perm = [0] * dst.ndim
                     for i, p_ax in enumerate(perm):
                         inv_perm[p_ax] = i
                     v_last = tr.permute_dims(values, tuple(perm))
-                    scattered_last = tr.matmul(v_last, tr.asarray(p_mat, dtype=dst.dtype))
+                    scattered_last = tr.matmul(
+                        v_last, tr.asarray(p_mat, dtype=dst.dtype)
+                    )
                     return dst_masked + tr.permute_dims(scattered_last, tuple(inv_perm))
             raise NotImplementedError(
                 f"index_put indices={indices}, accumulate={accumulate}, dst={dst.shape}"
@@ -1154,7 +1194,9 @@ class CoreAtenFxLowerer:
         if name in ("aten.conj_physical.default", "aten._conj.default"):
             return tr.conj(_ensure_sym(tr, args[0]))
         if name == "aten.complex.default":
-            return tr.complex_compose(_ensure_sym(tr, args[0]), _ensure_sym(tr, args[1]))
+            return tr.complex_compose(
+                _ensure_sym(tr, args[0]), _ensure_sym(tr, args[1])
+            )
         if name == "aten.view_as_real.default":
             z = _ensure_sym(tr, args[0])
             return tr.stack((tr.real(z), tr.imag(z)), axis=-1)
@@ -1185,7 +1227,11 @@ class CoreAtenFxLowerer:
                 if forward
                 else {0: "forward", 1: "ortho", 2: "backward"}
             )[norm_code]
-            return tr.fft(x, axes=dims, norm=norm) if forward else tr.ifft(x, axes=dims, norm=norm)
+            return (
+                tr.fft(x, axes=dims, norm=norm)
+                if forward
+                else tr.ifft(x, axes=dims, norm=norm)
+            )
         if name == "aten._fft_r2c.default":
             x = _ensure_sym(tr, args[0])
             dims = tuple(_normalize_axis(int(d), x.ndim) for d in args[1])
@@ -1270,7 +1316,9 @@ class CoreAtenFxLowerer:
             b = _ensure_sym(tr, args[1])
             upper = bool(kwargs.get("upper", args[2] if len(args) > 2 else False))
             left = bool(kwargs.get("left", args[3] if len(args) > 3 else True))
-            unit = bool(kwargs.get("unitriangular", args[4] if len(args) > 4 else False))
+            unit = bool(
+                kwargs.get("unitriangular", args[4] if len(args) > 4 else False)
+            )
             if not left:
                 return tr.matrix_transpose(
                     tr.triangular_solve(
@@ -1409,11 +1457,7 @@ def _fx_trace_compat_context(
     )
 
     def _inspect_static_int_tensor(t: typing.Any) -> typing.Any | None:
-        if (
-            not isinstance(t, torch.Tensor)
-            or t.is_floating_point()
-            or t.is_complex()
-        ):
+        if not isinstance(t, torch.Tensor) or t.is_floating_point() or t.is_complex():
             return None
         # Flush any pending in-place functional mutations with dispatch enabled
         # so both the concrete tensor values and the proxy graph reflect mutations.
@@ -1484,11 +1528,7 @@ def _fx_trace_compat_context(
         ) -> typing.Any:
             if func is torch.Tensor.requires_grad_:
                 return args[0]
-            if (
-                specialize_static_int_scalars
-                and func is torch.Tensor.tolist
-                and args
-            ):
+            if specialize_static_int_scalars and func is torch.Tensor.tolist and args:
                 real_t = _inspect_static_int_tensor(args[0])
                 if real_t is not None:
                     with torch._C._DisableTorchDispatch():
@@ -1560,7 +1600,9 @@ def lower_fx_to_tensor_ir(
         )
     unknown_static = set(static_inputs) - set(input_names)
     if unknown_static:
-        raise ValueError(f"static_inputs contains unknown names: {sorted(unknown_static)}")
+        raise ValueError(
+            f"static_inputs contains unknown names: {sorted(unknown_static)}"
+        )
     overlap = set(static_inputs) & set(differentiable_inputs)
     if overlap:
         raise ValueError(
@@ -1578,7 +1620,9 @@ def lower_fx_to_tensor_ir(
     # differentiable, floating, or complex placeholder.
     disallowed_ph_indices = {
         pos
-        for pos, (name, ex) in enumerate(zip(traced_names, traced_examples, strict=True))
+        for pos, (name, ex) in enumerate(
+            zip(traced_names, traced_examples, strict=True)
+        )
         if (
             name in differentiable_inputs
             or (
@@ -1734,13 +1778,19 @@ def build_ef_training_program(
     g_nd = prog_diff.outputs["grad_coord"]
     e_ref = tensor_ir.input_tensor(
         "e_ref",
-        TensorSpec(indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+        TensorSpec(
+            indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False
+        ),
     )
     f_ref = tensor_ir.input_tensor(
         "f_ref",
-        TensorSpec(indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+        TensorSpec(
+            indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False
+        ),
     )
-    half_c = tensor_ir.constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant"))
+    half_c = tensor_ir.constant(
+        Fraction(1, 2), TensorSpec(dtype=dtype, role="constant")
+    )
     de = tensor_ir.add(e_nd, e_ref, coefficients=(1, -1))
     le = tensor_ir.multiply(de, de)
     df = tensor_ir.add(g_nd, f_ref, coefficients=(1, 1))
@@ -1800,21 +1850,29 @@ def build_efh_training_program(
     h_nd = prog_diff.outputs["d_grad_coord"]
     e_ref = tensor_ir.input_tensor(
         "e_ref",
-        TensorSpec(indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+        TensorSpec(
+            indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False
+        ),
     )
     f_ref = tensor_ir.input_tensor(
         "f_ref",
-        TensorSpec(indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+        TensorSpec(
+            indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False
+        ),
     )
     h_ref = tensor_ir.input_tensor(
         "h_ref",
-        TensorSpec(indices=h_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+        TensorSpec(
+            indices=h_nd.spec.indices, dtype=dtype, role="input", differentiable=False
+        ),
     )
     w_ef = tensor_ir.input_tensor(
         "w_ef",
         TensorSpec(indices=(), dtype=dtype, role="input", differentiable=False),
     )
-    half_c = tensor_ir.constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant"))
+    half_c = tensor_ir.constant(
+        Fraction(1, 2), TensorSpec(dtype=dtype, role="constant")
+    )
     de = tensor_ir.add(e_nd, e_ref, coefficients=(1, -1))
     le = tensor_ir.multiply(de, de)
     df = tensor_ir.add(g_nd, f_ref, coefficients=(1, 1))
@@ -1927,9 +1985,7 @@ def build_batched_directional_training_program(
             else:
                 shared_ins[nm] = nd
     if tangent_in_nd is None:
-        raise ValueError(
-            f"Linearized program missing tangent input {tangent_name!r}"
-        )
+        raise ValueError(f"Linearized program missing tangent input {tangent_name!r}")
 
     rebuilt_base = ad_program._rebuild(
         prog_diff,
@@ -1946,17 +2002,23 @@ def build_batched_directional_training_program(
 
     e_ref = tensor_ir.input_tensor(
         "e_ref",
-        TensorSpec(indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+        TensorSpec(
+            indices=e_nd.spec.indices, dtype=dtype, role="input", differentiable=False
+        ),
     )
     f_ref = tensor_ir.input_tensor(
         "f_ref",
-        TensorSpec(indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False),
+        TensorSpec(
+            indices=g_nd.spec.indices, dtype=dtype, role="input", differentiable=False
+        ),
     )
     w_ef = tensor_ir.input_tensor(
         "w_ef",
         TensorSpec(indices=(), dtype=dtype, role="input", differentiable=False),
     )
-    half_c = tensor_ir.constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant"))
+    half_c = tensor_ir.constant(
+        Fraction(1, 2), TensorSpec(dtype=dtype, role="constant")
+    )
 
     de = tensor_ir.add(e_nd, e_ref, coefficients=(1, -1))
     le = tensor_ir.multiply(de, de)
@@ -1990,7 +2052,12 @@ def build_batched_directional_training_program(
         d_k = d_raw if d_raw.spec.dtype == dtype else tensor_ir.cast(d_raw, dtype)
         t_k = tensor_ir.input_tensor(
             f"target_col_{k}",
-            TensorSpec(indices=d_k.spec.indices, dtype=dtype, role="input", differentiable=False),
+            TensorSpec(
+                indices=d_k.spec.indices,
+                dtype=dtype,
+                role="input",
+                differentiable=False,
+            ),
         )
         w_k = tensor_ir.input_tensor(
             f"w_dir_{k}",
@@ -2092,7 +2159,9 @@ def accumulate_directional_training_gradients(
     one_s = np.array(1.0, dtype=np_dt)
     zero_s = np.array(0.0, dtype=np_dt)
 
-    live_inputs = {nd.attrs["name"]: nd for nd in prog_block.live_nodes if nd.op == "input"}
+    live_inputs = {
+        nd.attrs["name"]: nd for nd in prog_block.live_nodes if nd.op == "input"
+    }
     owned_runner = None
     active_runner = runner
     if active_runner is None and use_compiled:
@@ -2177,9 +2246,7 @@ def get_last_torch_compile_execution() -> dict[str, dict[str, typing.Any]]:
     return {phase: dict(info) for phase, info in _LAST_TORCH_COMPILE_EXECUTION.items()}
 
 
-def _parse_symint_dim(
-    dim: typing.Any, torch: typing.Any
-) -> tuple[str, int] | None:
+def _parse_symint_dim(dim: typing.Any, torch: typing.Any) -> tuple[str, int] | None:
     """Return ``(symbol_name, factor)`` if ``dim`` is a linear ``SymInt``, ``None`` if static int.
 
     Raises ``NotImplementedError`` for unsupported nonlinear/affine symbolic expressions
@@ -2203,7 +2270,11 @@ def _parse_symint_dim(
         return (str(expr), 1)
     if getattr(expr, "is_Mul", False):
         coeff, rest = expr.as_coeff_Mul()
-        if getattr(coeff, "is_Integer", False) and int(coeff) > 0 and getattr(rest, "is_Symbol", False):
+        if (
+            getattr(coeff, "is_Integer", False)
+            and int(coeff) > 0
+            and getattr(rest, "is_Symbol", False)
+        ):
             return (str(rest), int(coeff))
     raise NotImplementedError(
         f"Unsupported symbolic dimension expression {expr!r} in generative_compiler "
@@ -2223,7 +2294,9 @@ def _pick_distinct_primes(count: int, forbidden: set[int]) -> list[int]:
     out: list[int] = []
     cand = 7
     while len(out) < count:
-        if cand not in forbidden and all(cand % d != 0 for d in range(2, int(cand**0.5) + 1)):
+        if cand not in forbidden and all(
+            cand % d != 0 for d in range(2, int(cand**0.5) + 1)
+        ):
             out.append(cand)
         cand += 2
     return out
@@ -2238,6 +2311,7 @@ def _infer_index_target_symbols(
     idx_targets: dict[str, str] = {}
     if not dynamic_axes or not prime_to_sym:
         return idx_targets
+
     def _root_input(nd: tensor_ir.Node) -> tensor_ir.Node:
         cur = nd
         while cur.op in tensor_ir.INT64_VIEWS and cur.inputs:
@@ -2313,14 +2387,24 @@ def _build_native_torch_callable(
     fwd_fallback_reason: dict[str, str | None] = {}
     bwd_cache: dict[
         tuple[str, tuple[int, ...], tuple[int, ...]],
-        tuple[Program, CompiledDynamicProgram | None, tuple[str, ...], tuple[str, ...], dict[str, dict[int, str | tuple[str, int]]]],
+        tuple[
+            Program,
+            CompiledDynamicProgram | None,
+            tuple[str, ...],
+            tuple[str, ...],
+            dict[str, dict[int, str | tuple[str, int]]],
+        ],
     ] = {}
-    bwd_fallback_reason: dict[tuple[str, tuple[int, ...], tuple[int, ...]], str | None] = {}
+    bwd_fallback_reason: dict[
+        tuple[str, tuple[int, ...], tuple[int, ...]], str | None
+    ] = {}
     bwd_diff_callable_cache: dict[
         tuple[str, tuple[int, ...], tuple[int, ...]],
         typing.Callable[..., typing.Any],
     ] = {}
-    interp_shape_cache: dict[tuple[typing.Any, ...], tuple[Program, dict[str, np.ndarray]]] = {}
+    interp_shape_cache: dict[
+        tuple[typing.Any, ...], tuple[Program, dict[str, np.ndarray]]
+    ] = {}
     last_execution: dict[str, dict[str, typing.Any]] = {}
 
     def _effective_precision(program_ref: Program) -> str:
@@ -2337,8 +2421,10 @@ def _build_native_torch_callable(
         if execution == "interpreter":
             fwd_fallback_reason[dev_kind] = "requested_interpreter"
             return None
-        chosen = dev_kind if execution == "auto" else (
-            "cuda" if execution == "native_cuda" else "cpu"
+        chosen = (
+            dev_kind
+            if execution == "auto"
+            else ("cuda" if execution == "native_cuda" else "cpu")
         )
         if chosen in fwd_cache:
             return fwd_cache[chosen]
@@ -2392,7 +2478,9 @@ def _build_native_torch_callable(
                     for a in orig_runtime_args
                 )
                 if shape_key not in interp_shape_cache:
-                    interp_shape_cache[shape_key] = interpreter_relower_fn(orig_runtime_args)
+                    interp_shape_cache[shape_key] = interpreter_relower_fn(
+                        orig_runtime_args
+                    )
                 active_prog, active_weights = interp_shape_cache[shape_key]
 
             in_dtypes = {
@@ -2449,11 +2537,19 @@ def _build_native_torch_callable(
                         t = t.to(dtype=torch_dt)
                     t = t.contiguous()
                     keepalive.append(t)
-                    in_ptrs[nm] = (int(t.data_ptr()), int(t.numel() * t.element_size()), True)
+                    in_ptrs[nm] = (
+                        int(t.data_ptr()),
+                        int(t.numel() * t.element_size()),
+                        True,
+                    )
                 else:
                     t = t.to(device="cpu", dtype=torch_dt).contiguous()
                     keepalive.append(t)
-                    in_ptrs[nm] = (int(t.data_ptr()), int(t.numel() * t.element_size()), False)
+                    in_ptrs[nm] = (
+                        int(t.data_ptr()),
+                        int(t.numel() * t.element_size()),
+                        False,
+                    )
             else:
                 arr = np.ascontiguousarray(arg, dtype=np.dtype(exp_dtype))
                 runtime_shapes[nm] = tuple(int(d) for d in arr.shape)
@@ -2467,7 +2563,11 @@ def _build_native_torch_callable(
         )
         out_tensors: list[typing.Any] = []
         out_ptrs: dict[str, tuple[int, int, bool]] = {}
-        out_dev = dev if (is_cuda_runner and dev is not None and dev.type == "cuda") else torch.device("cpu")
+        out_dev = (
+            dev
+            if (is_cuda_runner and dev is not None and dev.type == "cuda")
+            else torch.device("cpu")
+        )
         for k in req_out_names:
             _, exp_dtype = runner.output_specs[k]
             shp = runner.output_shape(k, sym_vals)
@@ -2486,8 +2586,10 @@ def _build_native_torch_callable(
             )
 
         stream = 0
-        all_device_inputs = is_cuda_runner and out_dev.type == "cuda" and all(
-            is_dev for _, _, is_dev in in_ptrs.values()
+        all_device_inputs = (
+            is_cuda_runner
+            and out_dev.type == "cuda"
+            and all(is_dev for _, _, is_dev in in_ptrs.values())
         )
         if is_cuda_runner and out_dev.type == "cuda":
             stream = int(torch.cuda.current_stream(out_dev).cuda_stream)
@@ -2559,10 +2661,14 @@ def _build_native_torch_callable(
         # Also map any dynamic axes on seed inputs by matching prime extents from fwd outputs.
         if sym_order_t:
             fwd_runner_ref = fwd_cache.get(
-                dev_kind if execution == "auto" else ("cuda" if execution == "native_cuda" else "cpu")
+                dev_kind
+                if execution == "auto"
+                else ("cuda" if execution == "native_cuda" else "cpu")
             )
             if fwd_runner_ref is not None:
-                for seed_nm, orig_out_nm in zip(seed_names, seed_out_names, strict=True):
+                for seed_nm, orig_out_nm in zip(
+                    seed_names, seed_out_names, strict=True
+                ):
                     if seed_nm not in live_bwd_ins:
                         continue
                     out_meta = fwd_runner_ref.manifest["outputs"].get(orig_out_nm, {})
@@ -2579,10 +2685,14 @@ def _build_native_torch_callable(
                         bwd_dyn_axes[seed_nm] = ax_m
 
         bwd_runner: CompiledDynamicProgram | None = None
-        bwd_fb: str | None = "requested_interpreter" if execution == "interpreter" else None
+        bwd_fb: str | None = (
+            "requested_interpreter" if execution == "interpreter" else None
+        )
         if execution != "interpreter":
-            chosen = dev_kind if execution == "auto" else (
-                "cuda" if execution == "native_cuda" else "cpu"
+            chosen = (
+                dev_kind
+                if execution == "auto"
+                else ("cuda" if execution == "native_cuda" else "cpu")
             )
             try:
                 bwd_runner = compile_and_load(
@@ -2630,8 +2740,10 @@ def _build_native_torch_callable(
             )
             dev_kind = "cuda" if dev.type == "cuda" else "cpu"
             runner = _get_fwd_runner(dev_kind)
-            chosen_key = dev_kind if execution == "auto" else (
-                "cuda" if execution == "native_cuda" else "cpu"
+            chosen_key = (
+                dev_kind
+                if execution == "auto"
+                else ("cuda" if execution == "native_cuda" else "cpu")
             )
             outs = _run_compiled(
                 runner,
@@ -2674,7 +2786,9 @@ def _build_native_torch_callable(
             return tuple(outs)
 
         @staticmethod
-        def backward(ctx: typing.Any, *grad_outputs: typing.Any) -> tuple[typing.Any, ...]:
+        def backward(
+            ctx: typing.Any, *grad_outputs: typing.Any
+        ) -> tuple[typing.Any, ...]:
             diff_indices: tuple[int, ...] = ctx.diff_indices
             if not diff_indices:
                 return tuple(None for _ in range(ctx.n_orig_args))
@@ -2685,8 +2799,8 @@ def _build_native_torch_callable(
                 return tuple(None for _ in range(ctx.n_orig_args))
 
             try:
-                bwd_prog, bwd_runner, seed_names, grad_out_names, bwd_dyn_axes = _get_bwd_plan(
-                    ctx.dev_kind, diff_indices, active_out_indices
+                bwd_prog, bwd_runner, seed_names, grad_out_names, bwd_dyn_axes = (
+                    _get_bwd_plan(ctx.dev_kind, diff_indices, active_out_indices)
                 )
             except Exception as exc:
                 raise RuntimeError(
@@ -2738,10 +2852,14 @@ def _build_native_torch_callable(
                         "generative_compiler higher-order backward (create_graph=True) "
                         f"failed: {exc}"
                     ) from exc
-                bwd_exec = getattr(bwd_callable, "_generative_compiler_last_execution", {})
+                bwd_exec = getattr(
+                    bwd_callable, "_generative_compiler_last_execution", {}
+                )
                 if "forward" in bwd_exec:
                     last_execution["backward"] = dict(bwd_exec["forward"])
-                    _LAST_TORCH_COMPILE_EXECUTION["backward"] = dict(bwd_exec["forward"])
+                    _LAST_TORCH_COMPILE_EXECUTION["backward"] = dict(
+                        bwd_exec["forward"]
+                    )
             else:
                 bwd_key = (ctx.dev_kind, diff_indices, active_out_indices)
                 grads = _run_compiled(
@@ -2786,8 +2904,10 @@ def _build_native_torch_callable(
             )
             dev_kind = "cuda" if dev.type == "cuda" else "cpu"
             runner = _get_fwd_runner(dev_kind)
-            chosen_key = dev_kind if execution == "auto" else (
-                "cuda" if execution == "native_cuda" else "cpu"
+            chosen_key = (
+                dev_kind
+                if execution == "auto"
+                else ("cuda" if execution == "native_cuda" else "cpu")
             )
             outs = _run_compiled(
                 runner,
@@ -2866,9 +2986,11 @@ def make_torch_compile_backend(
         # Inspect FX placeholder FakeTensor metadata (`node.meta["val"].shape`) when available,
         # because TorchDynamo passes concrete shapes on `example_inputs` while placing the
         # true `torch.SymInt` dimensions on the placeholder `FakeTensor`s!
-        placeholders = [
-            nd for nd in gm.graph.nodes if nd.op == "placeholder"
-        ] if hasattr(gm, "graph") else []
+        placeholders = (
+            [nd for nd in gm.graph.nodes if nd.op == "placeholder"]
+            if hasattr(gm, "graph")
+            else []
+        )
 
         for pos, ex in enumerate(example_inputs):
             meta = (
@@ -2897,7 +3019,8 @@ def make_torch_compile_backend(
                 raw_tensor_examples.append(ex)
                 shp_src = (
                     meta_val.shape
-                    if isinstance(meta_val, torch.Tensor) and len(meta_val.shape) == len(ex.shape)
+                    if isinstance(meta_val, torch.Tensor)
+                    and len(meta_val.shape) == len(ex.shape)
                     else ex.shape
                 )
                 ax_map: dict[int, tuple[str, int]] = {}
@@ -2919,9 +3042,7 @@ def make_torch_compile_backend(
 
         input_names = tuple(f"in_{i}" for i in range(len(tensor_positions)))
         used_tensor_syms = {
-            sname
-            for ax_map in tensor_sym_dims
-            for (sname, _fac) in ax_map.values()
+            sname for ax_map in tensor_sym_dims for (sname, _fac) in ax_map.values()
         }
         symbol_order = tuple(s for s in seen_symbols if s in used_tensor_syms)
 
@@ -2971,9 +3092,7 @@ def make_torch_compile_backend(
                 )
                 fn_spec = specialized_cache.get(shape_key)
                 if fn_spec is None:
-                    rt_scalars = {
-                        pos: int(rt_args[pos]) for pos in sym_arg_positions
-                    }
+                    rt_scalars = {pos: int(rt_args[pos]) for pos in sym_arg_positions}
                     rt_tensors = tuple(
                         torch.zeros(
                             tuple(int(d) for d in rt_args[pos].shape),
@@ -3080,9 +3199,7 @@ def make_torch_compile_backend(
         def _relower_for_interpreter(
             rt_args: tuple[typing.Any, ...],
         ) -> tuple[Program, dict[str, np.ndarray]]:
-            rt_scalars = {
-                pos: int(rt_args[pos]) for pos in sym_arg_positions
-            }
+            rt_scalars = {pos: int(rt_args[pos]) for pos in sym_arg_positions}
             rt_tensors = tuple(
                 torch.zeros(
                     tuple(int(d) for d in rt_args[pos].shape),
@@ -3130,7 +3247,9 @@ def make_torch_compile_backend(
             index_target_symbols=index_target_symbols,
             tensor_positions=tuple(tensor_positions),
             sym_arg_positions={
-                pos: sname for pos, sname in sym_arg_positions.items() if sname in sym_to_prime
+                pos: sname
+                for pos, sname in sym_arg_positions.items()
+                if sname in sym_to_prime
             },
             total_orig_args=total_args,
             interpreter_relower_fn=_relower_for_interpreter,

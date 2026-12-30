@@ -52,7 +52,9 @@ from generative_compiler.tensor import (
 
 
 @pytest.mark.cross_backend
-def test_cross_backend_typed_elementwise_views_and_static_sparse(tmp_path: Path) -> None:
+def test_cross_backend_typed_elementwise_views_and_static_sparse(
+    tmp_path: Path,
+) -> None:
     """Verify NativeTensorProgram, cpu_resident, cuda_emit, and webgpu_emit parity
     across transcendentals, comparisons, logical ops, where, concat, high-rank transpose,
     gather, indexed_gather, scatter_add, and segment_sum.
@@ -83,7 +85,9 @@ def test_cross_backend_typed_elementwise_views_and_static_sparse(tmp_path: Path)
         TensorSpec((Index("e", sp_e), Index("f", sp_f)), dtype="float64", role="input"),
     )
     g_static = gather(src_sp, 0, (2, 0, 3, 1))
-    ig_static = indexed_gather(src_sp, 0, (1, 0, 1, 2), Index("e2", IndexSpace("e2", "matrix", 4)))
+    ig_static = indexed_gather(
+        src_sp, 0, (1, 0, 1, 2), Index("e2", IndexSpace("e2", "matrix", 4))
+    )
     sc_static = scatter_add(src_sp, 0, (0, 2, 0, 1), Index("n_out", sp_n))
     seg_static = segment_sum(src_sp, 0, (0, 2, 2, 4), Index("n_seg", sp_n))
 
@@ -104,7 +108,14 @@ def test_cross_backend_typed_elementwise_views_and_static_sparse(tmp_path: Path)
     assert_program_parity(
         prog,
         feeds,
-        backends=("interpreter", "optimize", "native_cpu", "cpu_resident", "cuda_emit", "webgpu_emit"),
+        backends=(
+            "interpreter",
+            "optimize",
+            "native_cpu",
+            "cpu_resident",
+            "cuda_emit",
+            "webgpu_emit",
+        ),
         tmp_path=tmp_path,
     )
     # floor / round on interpreter + optimize + cpu_resident
@@ -131,11 +142,15 @@ def test_cross_backend_runtime_indexed_and_ragged_csr(tmp_path: Path) -> None:
 
     table = input_tensor(
         "table",
-        TensorSpec((Index("i0", sp_n), Index("i1", sp_f)), dtype="float64", role="input"),
+        TensorSpec(
+            (Index("i0", sp_n), Index("i1", sp_f)), dtype="float64", role="input"
+        ),
     )
     init = input_tensor(
         "init",
-        TensorSpec((Index("i0", sp_n), Index("i1", sp_f)), dtype="float64", role="input"),
+        TensorSpec(
+            (Index("i0", sp_n), Index("i1", sp_f)), dtype="float64", role="input"
+        ),
     )
     idx = input_tensor(
         "idx", TensorSpec((Index("e0", sp_e),), dtype="int64", role="input")
@@ -272,7 +287,9 @@ def test_cross_backend_einsum_strided_and_large_reductions(tmp_path: Path) -> No
     res_sp = execute(prog_sp, feeds_sp)
     res_opt = execute(optimize(prog_sp), feeds_sp)
     for k in ("ge", "csel", "cscat"):
-        np.testing.assert_allclose(res_opt.outputs[k], res_sp.outputs[k], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            res_opt.outputs[k], res_sp.outputs[k], rtol=1e-12, atol=1e-12
+        )
 
     # Independent NumPy reference verification for grouped_einsum & runtime cartesian select/scatter.
     lhs_v, rhs_v, offs_v = feeds_sp["lhs"], feeds_sp["rhs"], feeds_sp["offs"]
@@ -289,7 +306,9 @@ def test_cross_backend_einsum_strided_and_large_reductions(tmp_path: Path) -> No
     for i0, a0 in enumerate(mp_v):
         for i1, b0 in enumerate(mp_v):
             cscat_ref[a0, b0] += csel_ref[i0, i1]
-    np.testing.assert_allclose(res_sp.outputs["cscat"], cscat_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res_sp.outputs["cscat"], cscat_ref, rtol=1e-12, atol=1e-12
+    )
 
 
 @pytest.mark.cross_backend
@@ -308,14 +327,18 @@ def test_dynamic_ne_gnn_parity_across_multiple_runtime_shapes(tmp_path: Path) ->
         src = ei[0]
         dst = ei[1]
         rij = tr.take(pos, dst, axis=0) - tr.take(pos, src, axis=0)
-        feat = tr.concat((tr.take(h, src, axis=0), tr.take(h, dst, axis=0), rij), axis=-1)
+        feat = tr.concat(
+            (tr.take(h, src, axis=0), tr.take(h, dst, axis=0), rij), axis=-1
+        )
         msg = tr.tanh(tr.matmul(feat, tr.asarray(w_msg, dtype="float64")))
         agg = tr.scatter_add(tr.zeros((7, 4), dtype="float64"), dst, msg, axis=0)
         energy = tr.sum(h + agg)
 
     prog = Program({"energy": energy.node, "agg": agg.node})
 
-    def _ref(p_v: np.ndarray, ei_v: np.ndarray, nt_v: np.ndarray) -> dict[str, np.ndarray]:
+    def _ref(
+        p_v: np.ndarray, ei_v: np.ndarray, nt_v: np.ndarray
+    ) -> dict[str, np.ndarray]:
         h_v = w_emb[nt_v]
         s_v, d_v = ei_v[0], ei_v[1]
         r_v = p_v[d_v] - p_v[s_v]
@@ -330,7 +353,10 @@ def test_dynamic_ne_gnn_parity_across_multiple_runtime_shapes(tmp_path: Path) ->
         ei_v = rng.integers(0, n_rt, size=(2, e_rt), dtype=np.int64)
         nt_v = rng.integers(0, 2, size=(n_rt,), dtype=np.int64)
         runtime_cases.append(
-            ({"pos": p_v, "edge_index": ei_v, "node_types": nt_v}, _ref(p_v, ei_v, nt_v))
+            (
+                {"pos": p_v, "edge_index": ei_v, "node_types": nt_v},
+                _ref(p_v, ei_v, nt_v),
+            )
         )
 
     assert_dynamic_parity(
@@ -365,7 +391,9 @@ def test_wasm_export_bundle_hvp_webgpu_sharding_and_emxx_flags(tmp_path: Path) -
         rij = tr.take(coords, dst_idx, axis=0) - tr.take(coords, src_idx, axis=0)
         r2 = tr.sum(rij * rij, axis=-1)
         edge_e = tr.exp(-0.25 * r2) * (1.0 + tr.take(h_s, dst_idx, axis=0))
-        e_atom = tr.scatter_add(tr.zeros((5,), dtype="float32"), dst_idx, edge_e, axis=0)
+        e_atom = tr.scatter_add(
+            tr.zeros((5,), dtype="float32"), dst_idx, edge_e, axis=0
+        )
         energy = tr.sum(e_atom)
     prog_e = optimize(Program({"energy": energy.node}))
     vjp = transpose_program(prog_e, ("energy",), inputs=("coords",))

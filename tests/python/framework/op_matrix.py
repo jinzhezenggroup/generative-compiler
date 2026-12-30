@@ -20,7 +20,9 @@ class InputSpec:
 
     name: str
     shape: tuple[int, ...]
-    kind: typing.Literal["float", "positive", "nonzero", "unit", "int", "bool", "complex"] = "float"
+    kind: typing.Literal[
+        "float", "positive", "nonzero", "unit", "int", "bool", "complex"
+    ] = "float"
     low: float = -2.0
     high: float = 2.0
     differentiable: bool = True
@@ -44,7 +46,9 @@ class OpCase:
     seed: int = 0
 
 
-def make_case_inputs(case: OpCase, float_dtype: str = "float64") -> dict[str, np.ndarray]:
+def make_case_inputs(
+    case: OpCase, float_dtype: str = "float64"
+) -> dict[str, np.ndarray]:
     """Generate deterministic NumPy arrays satisfying every ``InputSpec`` of ``case``."""
     name_hash = zlib.crc32(case.name.encode("utf-8")) % 10000
     rng = np.random.default_rng(case.seed + name_hash)
@@ -67,7 +71,9 @@ def make_case_inputs(case: OpCase, float_dtype: str = "float64") -> dict[str, np
         elif spec.kind == "unit":
             arr = rng.uniform(-0.85, 0.85, size=spec.shape).astype(f_dt)
         elif spec.kind == "int":
-            arr = rng.integers(int(spec.low), int(spec.high), size=spec.shape, dtype=np.int64)
+            arr = rng.integers(
+                int(spec.low), int(spec.high), size=spec.shape, dtype=np.int64
+            )
         elif spec.kind == "bool":
             arr = rng.integers(0, 2, size=spec.shape).astype(np.bool_)
         elif spec.kind == "complex":
@@ -97,7 +103,11 @@ def run_array_api_case(
     use_tracer: bool = False,
 ) -> None:
     """Execute ``case`` via ``generative_compiler.array_api`` or ``ArrayApiTracer`` and compare with NumPy."""
-    fn = case.tracer_fn if (use_tracer and case.tracer_fn is not None) else case.array_api_fn
+    fn = (
+        case.tracer_fn
+        if (use_tracer and case.tracer_fn is not None)
+        else case.array_api_fn
+    )
     if fn is None:
         return
     np_inputs = make_case_inputs(case, float_dtype=float_dtype)
@@ -110,7 +120,10 @@ def run_array_api_case(
                 s.name,
                 s.shape,
                 dtype=_spec_dtype_str(s, float_dtype),
-                differentiable=(s.differentiable and s.kind in ("float", "positive", "nonzero", "unit", "complex")),
+                differentiable=(
+                    s.differentiable
+                    and s.kind in ("float", "positive", "nonzero", "unit", "complex")
+                ),
             )
             for s in case.inputs
         ]
@@ -123,7 +136,10 @@ def run_array_api_case(
                 s.name,
                 s.shape,
                 dtype=_spec_dtype_str(s, float_dtype),
-                differentiable=(s.differentiable and s.kind in ("float", "positive", "nonzero", "unit", "complex")),
+                differentiable=(
+                    s.differentiable
+                    and s.kind in ("float", "positive", "nonzero", "unit", "complex")
+                ),
             )
             for s in case.inputs
         ]
@@ -178,9 +194,9 @@ def run_torch_fx_case(
     t_inputs = tuple(torch.as_tensor(np_inputs[s.name]) for s in case.inputs)
 
     ref_in = tuple(
-        t.detach().clone().requires_grad_(
-            case.check_grad and s.differentiable and t.is_floating_point()
-        )
+        t.detach()
+        .clone()
+        .requires_grad_(case.check_grad and s.differentiable and t.is_floating_point())
         for s, t in zip(case.inputs, t_inputs, strict=True)
     )
     ref_out = case.torch_fn(*ref_in)
@@ -220,7 +236,9 @@ def run_torch_fx_case(
             )
     else:
         cmp_in = tuple(
-            t.detach().clone().requires_grad_(
+            t.detach()
+            .clone()
+            .requires_grad_(
                 case.check_grad and s.differentiable and t.is_floating_point()
             )
             for s, t in zip(case.inputs, t_inputs, strict=True)
@@ -257,7 +275,9 @@ def run_torch_fx_case(
                 cmp_out.sum().backward()
                 for s, ri, ci in zip(case.inputs, ref_in, cmp_in, strict=True):
                     if ri.grad is None:
-                        assert ci.grad is None, f"Unexpected gradient for unused input {s.name!r}"
+                        assert ci.grad is None, (
+                            f"Unexpected gradient for unused input {s.name!r}"
+                        )
                     else:
                         assert ci.grad is not None
                         assert_allclose_typed(

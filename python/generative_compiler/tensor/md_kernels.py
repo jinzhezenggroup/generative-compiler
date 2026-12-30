@@ -96,7 +96,9 @@ def build_verlet_skin_while_loop(
     n_idx = Index("n", IndexSpace(f"_array_extent_{n_atoms}", "matrix", n_atoms))
     c_idx = Index("c", IndexSpace("_array_extent_3", "matrix", 3))
     if n_replicas is not None:
-        b_idx = Index("b", IndexSpace(f"_array_extent_{n_replicas}", "matrix", n_replicas))
+        b_idx = Index(
+            "b", IndexSpace(f"_array_extent_{n_replicas}", "matrix", n_replicas)
+        )
         pos_indices: tuple[Index, ...] = (b_idx, n_idx, c_idx)
         mass_indices: tuple[Index, ...] = (b_idx, n_idx)
         mass_bcast_axes = (0, 1)
@@ -113,7 +115,9 @@ def build_verlet_skin_while_loop(
     v_in = input_tensor("v", TensorSpec(pos_indices, dtype=dtype, role="input"))
     f_in = input_tensor("f", TensorSpec(pos_indices, dtype=dtype, role="input"))
     r_ref = input_tensor("r_ref", TensorSpec(pos_indices, dtype=dtype, role="input"))
-    inv_m = input_tensor("inv_mass", TensorSpec(mass_indices, dtype=dtype, role="input"))
+    inv_m = input_tensor(
+        "inv_mass", TensorSpec(mass_indices, dtype=dtype, role="input")
+    )
     half_skin_sq = input_tensor(
         "half_skin_sq", TensorSpec((), dtype=dtype, role="input")
     )
@@ -124,8 +128,12 @@ def build_verlet_skin_while_loop(
     dr2 = reduce_sum(multiply(dr, dr), disp_axes)  # (N,) or (B, N)
     half_skin_b = broadcast(half_skin_sq, mass_indices, ())
     exceeded = compare("greater", dr2, half_skin_b)
-    one_m = broadcast(constant(1, TensorSpec(dtype=dtype, role="constant")), mass_indices, ())
-    zero_m = broadcast(constant(0, TensorSpec(dtype=dtype, role="constant")), mass_indices, ())
+    one_m = broadcast(
+        constant(1, TensorSpec(dtype=dtype, role="constant")), mass_indices, ()
+    )
+    zero_m = broadcast(
+        constant(0, TensorSpec(dtype=dtype, role="constant")), mass_indices, ()
+    )
     n_exceeded = reduce_sum(where(exceeded, one_m, zero_m), red_axes)
     half_c = constant(Fraction(1, 2), TensorSpec(dtype=dtype, role="constant"))
     cond_node = compare("less", n_exceeded, half_c)
@@ -143,7 +151,9 @@ def build_verlet_skin_while_loop(
     a1 = multiply(f_next, inv_m_b)
     v_next = add(v_half, a1, coefficients=(1, half_dt))
 
-    body_prog = optimize(Program({"r_next": r_next, "v_next": v_next, "f_next": f_next}))
+    body_prog = optimize(
+        Program({"r_next": r_next, "v_next": v_next, "f_next": f_next})
+    )
     base_params = ("r_ref", "inv_mass", "half_skin_sq")
     carry_set = {"r", "v", "f"}
     extra_params = tuple(
@@ -199,7 +209,9 @@ def compile_resident_verlet_md(
 # ---------------------------------------------------------------------------
 
 
-def _cardinal_bspline_and_deriv(u: np.ndarray, order: int) -> tuple[np.ndarray, np.ndarray]:
+def _cardinal_bspline_and_deriv(
+    u: np.ndarray, order: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate Essmann cardinal B-spline weights M_p(u + j) and derivatives dM_p/du for u in [0, 1)."""
     if order < 2:
         raise ValueError("B-spline order must be >= 2")
@@ -246,7 +258,8 @@ def _bspline_modulus_sq(k_dim: int, order: int) -> np.ndarray:
     # Odd orders on even mesh sizes have an exact zero at the Nyquist mode m = K/2;
     # zero out singular modes per Essmann PME convention.
     denom = np.sum(
-        knots[1:order][None, :] * np.exp(2j * np.pi * m_idx[:, None] * k_vals[None, :] / k_dim),
+        knots[1:order][None, :]
+        * np.exp(2j * np.pi * m_idx[:, None] * k_vals[None, :] / k_dim),
         axis=1,
     )
     abs2 = np.abs(denom) ** 2
@@ -288,12 +301,24 @@ class CompiledPmeReciprocal:
         self.backend = backend
         c_dt = "complex128" if dtype == "float64" else "complex64"
         self._fft_fwd: CompiledNativeFFT = compile_native_fft(
-            self.mesh, axes=(0, 1, 2), inverse=False, norm="backward",
-            dtype=c_dt, backend=backend, target=target, cache_dir=cache_dir,
+            self.mesh,
+            axes=(0, 1, 2),
+            inverse=False,
+            norm="backward",
+            dtype=c_dt,
+            backend=backend,
+            target=target,
+            cache_dir=cache_dir,
         )
         self._fft_inv: CompiledNativeFFT = compile_native_fft(
-            self.mesh, axes=(0, 1, 2), inverse=True, norm="backward",
-            dtype=c_dt, backend=backend, target=target, cache_dir=cache_dir,
+            self.mesh,
+            axes=(0, 1, 2),
+            inverse=True,
+            norm="backward",
+            dtype=c_dt,
+            backend=backend,
+            target=target,
+            cache_dir=cache_dir,
         )
         self._b_mod_sq = (
             _bspline_modulus_sq(self.mesh[0], self.order),
@@ -302,7 +327,9 @@ class CompiledPmeReciprocal:
         )
         self._freqs = tuple(np.fft.fftfreq(k) * k for k in self.mesh)
 
-    def _influence_grid(self, box: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _influence_grid(
+        self, box: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(G_k, mx, my, mz)`` where ``G_k`` is the Essmann influence function."""
         box_arr = np.asarray(box, dtype=np.float64)
         if box_arr.shape == (3,):
@@ -389,7 +416,11 @@ class CompiledPmeReciprocal:
         #   * (delta_ab - 2 * (1 + pi^2 m^2 / alpha^2) * m_a m_b / m^2)
         m2 = mx * mx + my * my + mz * mz
         safe_m2 = np.where(m2 > 0.0, m2, 1.0)
-        factor = 2.0 * (1.0 + (math.pi * math.pi) * safe_m2 / (self.alpha * self.alpha)) / safe_m2
+        factor = (
+            2.0
+            * (1.0 + (math.pi * math.pi) * safe_m2 / (self.alpha * self.alpha))
+            / safe_m2
+        )
         coeff = 0.5 * coulomb_const * g_k * abs2
         m_comps = (mx, my, mz)
         virial = np.zeros((3, 3), dtype=np.float64)
@@ -507,9 +538,15 @@ def build_shake_while_loop(
         (b_idx,),
         (),
     )
-    one_b = broadcast(constant(1, TensorSpec(dtype=dtype, role="constant")), (b_idx,), ())
-    zero_b = broadcast(constant(0, TensorSpec(dtype=dtype, role="constant")), (b_idx,), ())
-    n_violated = reduce_sum(where(compare("greater", err_sq, tol_sq_c), one_b, zero_b), (0,))
+    one_b = broadcast(
+        constant(1, TensorSpec(dtype=dtype, role="constant")), (b_idx,), ()
+    )
+    zero_b = broadcast(
+        constant(0, TensorSpec(dtype=dtype, role="constant")), (b_idx,), ()
+    )
+    n_violated = reduce_sum(
+        where(compare("greater", err_sq, tol_sq_c), one_b, zero_b), (0,)
+    )
     cond_node = compare(
         "greater",
         n_violated,
@@ -523,7 +560,11 @@ def build_shake_while_loop(
     mi = runtime_indexed_select(inv_m, ((0, b_i),), b_idx)
     mj = runtime_indexed_select(inv_m, ((0, b_j),), b_idx)
     dot_d = reduce_sum(multiply(dr, dr_old), (1,))
-    eps_c = broadcast(constant(Fraction(1, 10**14), TensorSpec(dtype=dtype, role="constant")), (b_idx,), ())
+    eps_c = broadcast(
+        constant(Fraction(1, 10**14), TensorSpec(dtype=dtype, role="constant")),
+        (b_idx,),
+        (),
+    )
     denom = multiply(add(mi, mj), add(dot_d, eps_c))
     damp_f = (
         damping
@@ -532,7 +573,9 @@ def build_shake_while_loop(
     )
     lam = divide(
         add(
-            broadcast(constant(0, TensorSpec(dtype=dtype, role="constant")), (b_idx,), ()),
+            broadcast(
+                constant(0, TensorSpec(dtype=dtype, role="constant")), (b_idx,), ()
+            ),
             diff,
             coefficients=(0, damp_f / 2),
         ),
@@ -650,12 +693,24 @@ def pimd_normal_mode_step(
     m = np.asarray(masses, dtype=np.float64).reshape(1, -1, 1)
 
     fft_fwd = compile_native_fft(
-        q.shape, axes=(0,), inverse=False, norm="ortho", dtype="complex128",
-        backend=backend, target=target, cache_dir=cache_dir,
+        q.shape,
+        axes=(0,),
+        inverse=False,
+        norm="ortho",
+        dtype="complex128",
+        backend=backend,
+        target=target,
+        cache_dir=cache_dir,
     )
     fft_inv = compile_native_fft(
-        q.shape, axes=(0,), inverse=True, norm="ortho", dtype="complex128",
-        backend=backend, target=target, cache_dir=cache_dir,
+        q.shape,
+        axes=(0,),
+        inverse=True,
+        norm="ortho",
+        dtype="complex128",
+        backend=backend,
+        target=target,
+        cache_dir=cache_dir,
     )
     try:
         qk = fft_fwd.run(q.astype(np.complex128))
@@ -710,12 +765,16 @@ def compile_respa_inner_scan(
     f_next = fast_force_builder(r_next)
     v_next = add(v_half, multiply(f_next, inv_m_b), coefficients=(1, half_dt))
 
-    body_prog = optimize(Program({"r_next": r_next, "v_next": v_next, "f_next": f_next}))
+    body_prog = optimize(
+        Program({"r_next": r_next, "v_next": v_next, "f_next": f_next})
+    )
     carry_set = {"r", "v", "f_fast"}
     extra_params = tuple(
         nd.attrs["name"]
         for nd in body_prog.live_nodes
-        if nd.op == "input" and nd.attrs["name"] not in carry_set and nd.attrs["name"] != "inv_mass"
+        if nd.op == "input"
+        and nd.attrs["name"] not in carry_set
+        and nd.attrs["name"] != "inv_mass"
     )
     scan = ScanProgram(
         body=body_prog,
@@ -723,7 +782,9 @@ def compile_respa_inner_scan(
         carry_outputs=("r_next", "v_next", "f_next"),
         param_inputs=("inv_mass",) + extra_params,
     )
-    return compile_resident_scan(scan, backend=backend, target=target, cache_dir=cache_dir)
+    return compile_resident_scan(
+        scan, backend=backend, target=target, cache_dir=cache_dir
+    )
 
 
 __all__ = [

@@ -866,7 +866,6 @@ Lp64BackendStatus prepare_lp64_runtime_backend(CpuLinearAlgebraBackend& backend,
   return Lp64BackendStatus::success;
 }
 
-
 // clang-format on
 LapackInt cholesky_lower(const CpuLinearAlgebraBackend& backend, LapackInt n, double* matrix) {
   return CpuLinearAlgebraAccess::dpotrf(backend)(102, 'L', n, matrix, n);

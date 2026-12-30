@@ -64,23 +64,34 @@ def build_bilinear_spline_scatter_program(
     i_4 = Index("p4", sp_4)
     i_k = Index("k", sp_k)
 
-    x = input_tensor("x", TensorSpec((i_e,), dtype=dtype, role="input", differentiable=True))
+    x = input_tensor(
+        "x", TensorSpec((i_e,), dtype=dtype, role="input", differentiable=True)
+    )
     dst_idx = input_tensor("dst_idx", TensorSpec((i_e,), dtype="int64", role="input"))
     h_idx = input_tensor("h_idx", TensorSpec((i_e,), dtype="int64", role="input"))
 
     rng = np.random.default_rng(77)
     coeff_arr = rng.normal(scale=0.2, size=(8, n_l * n_c, 4))
-    coeff_vals = tuple(Fraction(float(v)).limit_denominator(10_000) for v in coeff_arr.ravel())
-    coeffs = constant(coeff_vals, TensorSpec((i_int, i_lc, i_4), dtype=dtype, role="constant"))
+    coeff_vals = tuple(
+        Fraction(float(v)).limit_denominator(10_000) for v in coeff_arr.ravel()
+    )
+    coeffs = constant(
+        coeff_vals, TensorSpec((i_int, i_lc, i_4), dtype=dtype, role="constant")
+    )
 
     if dynamic_h:
         h_table = input_tensor(
-            "h_table", TensorSpec((i_n, i_c), dtype=dtype, role="input", differentiable=True)
+            "h_table",
+            TensorSpec((i_n, i_c), dtype=dtype, role="input", differentiable=True),
         )
     else:
         ht_arr = rng.normal(scale=0.3, size=(4, n_c))
-        ht_vals = tuple(Fraction(float(v)).limit_denominator(10_000) for v in ht_arr.ravel())
-        h_table = constant(ht_vals, TensorSpec((i_k, i_c), dtype=dtype, role="constant"))
+        ht_vals = tuple(
+            Fraction(float(v)).limit_denominator(10_000) for v in ht_arr.ravel()
+        )
+        h_table = constant(
+            ht_vals, TensorSpec((i_k, i_c), dtype=dtype, role="constant")
+        )
 
     spl_fwd = cubic_spline_1d(x, coeffs, Fraction(0), Fraction(1), deriv=0)
     if l_map is not None:
@@ -93,7 +104,8 @@ def build_bilinear_spline_scatter_program(
 
     rm_idx = r_m.spec.indices
     basis = input_tensor(
-        "basis", TensorSpec((i_e, rm_idx[1]), dtype=dtype, role="input", differentiable=True)
+        "basis",
+        TensorSpec((i_e, rm_idx[1]), dtype=dtype, role="input", differentiable=True),
     )
     b_bcast = broadcast(basis, rm_idx, (0, 1))
     h_sel = runtime_indexed_select(h_table, ((0, h_idx),), i_e)
@@ -113,7 +125,10 @@ def build_bilinear_spline_scatter_program(
 
     diff_in = ("x", "basis", "h_table") if dynamic_h else ("x", "basis")
     vjp = transpose_program(Program({"acc_out": fwd_out}), ("acc_out",), inputs=diff_in)
-    outs = {"acc_out": fwd_out, **{f"bar_{k}": vjp.program.outputs[f"bar_{k}"] for k in diff_in}}
+    outs = {
+        "acc_out": fwd_out,
+        **{f"bar_{k}": vjp.program.outputs[f"bar_{k}"] for k in diff_in},
+    }
     prog = optimize(Program(outs))
 
     dyn_axes: dict[str, dict[int, str]] = {

@@ -39,7 +39,9 @@ class DagSchedule:
     max_live_events: int
 
 
-def _resource_conflict(a_keys: tuple[typing.Any, ...], b_keys: tuple[typing.Any, ...]) -> bool:
+def _resource_conflict(
+    a_keys: tuple[typing.Any, ...], b_keys: tuple[typing.Any, ...]
+) -> bool:
     """Return True if two resource-key tuples overlap (exact ID or byte-interval)."""
     if not a_keys or not b_keys:
         return False
@@ -331,7 +333,9 @@ def coalesce_symbolic_dag_ops(
             if acc_t and _resource_conflict(op_k.reads, acc_t):
                 return False
             if ck == "accum":
-                if _resource_conflict(op_k.writes, tuple(accum_targets) + tuple(written_targets)):
+                if _resource_conflict(
+                    op_k.writes, tuple(accum_targets) + tuple(written_targets)
+                ):
                     return False
             elif acc_t and _resource_conflict(op_k.writes, acc_t):
                 return False

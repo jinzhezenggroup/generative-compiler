@@ -5,7 +5,6 @@ Consumes planning/index helpers from
 :mod:`generative_compiler.tensor.cuda_resident_dynamic_emit`.
 """
 
-
 from __future__ import annotations
 
 import typing
@@ -306,8 +305,7 @@ def _emit_device_read_expr(
             len(ranges_s) > lead_ax
             and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
             and all(
-                ranges_s[k] == (0, src_nd_shape[k])
-                and eff_shape[k] == eff_src_s[k]
+                ranges_s[k] == (0, src_nd_shape[k]) and eff_shape[k] == eff_src_s[k]
                 for k in range(lead_ax + 1, len(ranges_s))
             )
         ):
@@ -623,7 +621,9 @@ def _emit_device_read_expr(
                 )
                 val_e = _emit_device_read_expr(
                     sub_ch,
-                    _cuda_sym_flat(sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False),
+                    _cuda_sym_flat(
+                        sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False
+                    ),
                     plan=plan,
                     sym_shapes=sym_shapes,
                     sym_ids=sym_ids,
@@ -653,7 +653,6 @@ def _emit_device_read_expr(
             return out_v
         return _rd(child, _child_flat(src_c, child))
     raise ValueError(f"unsupported virtual CUDA expression op: {node.op}")
-
 
 
 def _emit_step_compute_stmt(
@@ -780,8 +779,7 @@ def _emit_step_compute_stmt(
                 len(ranges_s) > lead_ax
                 and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
                 and all(
-                    ranges_s[k] == (0, src_nd_shape[k])
-                    and eff_shape[k] == eff_src_s[k]
+                    ranges_s[k] == (0, src_nd_shape[k]) and eff_shape[k] == eff_src_s[k]
                     for k in range(lead_ax + 1, len(ranges_s))
                 )
             ):
@@ -860,7 +858,7 @@ def _emit_step_compute_stmt(
                         use_dyn_offs_ptr=use_dyn_offs_ptr,
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                        lowp_is_bf16=lowp_is_bf16,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -900,7 +898,7 @@ def _emit_step_compute_stmt(
                         use_dyn_offs_ptr=use_dyn_offs_ptr,
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                        lowp_is_bf16=lowp_is_bf16,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -1055,7 +1053,9 @@ def _emit_step_compute_stmt(
                     )
                     val_e = _emit_device_read_expr(
                         sub_ch,
-                        _cuda_sym_flat(sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False),
+                        _cuda_sym_flat(
+                            sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False
+                        ),
                         plan=plan,
                         sym_shapes=sym_shapes,
                         sym_ids=sym_ids,
@@ -1215,7 +1215,7 @@ def _emit_step_compute_stmt(
                 use_dyn_offs_ptr=use_dyn_offs_ptr,
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                lowp_is_bf16=lowp_is_bf16,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1261,7 +1261,7 @@ def _emit_step_compute_stmt(
                 use_dyn_offs_ptr=use_dyn_offs_ptr,
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                lowp_is_bf16=lowp_is_bf16,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1440,7 +1440,7 @@ def _emit_step_compute_stmt(
                     use_dyn_offs_ptr=use_dyn_offs_ptr,
                     smem_inlines=smem_inlines,
                     fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                    lowp_is_bf16=lowp_is_bf16,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -1477,4 +1477,3 @@ def _emit_step_compute_stmt(
         return preamble, f"({narrowed} * {_cuda_lit(dtype, coeff)})"
 
     raise ValueError(f"unsupported dynamic CUDA primitive: {node.op}")
-

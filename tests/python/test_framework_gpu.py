@@ -46,12 +46,9 @@ def _detect_cuda_target() -> str | None:
     cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
     if cuda_vis is not None and cuda_vis.strip() in ("", "-1", "NoDevFiles"):
         return None
-    has_gpu_alloc = (
-        os.environ.get("GENERATIVEQC_TENSOR_CUDA_TEST") == "1"
-        or any(
-            bool(os.environ.get(var, "").strip())
-            for var in ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "GPU_DEVICE_ORDINAL")
-        )
+    has_gpu_alloc = os.environ.get("GENERATIVEQC_TENSOR_CUDA_TEST") == "1" or any(
+        bool(os.environ.get(var, "").strip())
+        for var in ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "GPU_DEVICE_ORDINAL")
     )
     if not has_gpu_alloc:
         return None
@@ -122,7 +119,9 @@ def test_gpu_native_cuda_resident_and_dynamic_jit_parity(tmp_path: Path) -> None
         leases, metrics = res_cu.run()
         assert metrics["precision"] == plan.precision
         for k in ("r1", "r2"):
-            assert_allclose_typed(res_cu.download(leases[k]), ref[k], rtol=1e-11, atol=1e-11)
+            assert_allclose_typed(
+                res_cu.download(leases[k]), ref[k], rtol=1e-11, atol=1e-11
+            )
 
     # Dynamic (N, E) CUDA JIT parity across distinct runtime shapes
     tr = ArrayApiTracer()
@@ -155,7 +154,9 @@ def test_gpu_native_cuda_resident_and_dynamic_jit_parity(tmp_path: Path) -> None
 
 
 @pytest.mark.gpu
-def test_gpu_shared_streamed_general_transpose_and_bilinear_scatter_parity(tmp_path: Path) -> None:
+def test_gpu_shared_streamed_general_transpose_and_bilinear_scatter_parity(
+    tmp_path: Path,
+) -> None:
     """Verify _shared_streamed_kernel, _general_transpose_kernel, and fused BSS CUDA JIT on real GPU."""
     target = _detect_cuda_target()
     if target is None:
@@ -182,31 +183,76 @@ def test_gpu_shared_streamed_general_transpose_and_bilinear_scatter_parity(tmp_p
     sp4 = IndexSpace("s4", "matrix", 4)
     sp16 = IndexSpace("s16", "matrix", 16)
     sp32 = IndexSpace("s32", "matrix", 32)
-    x = input_tensor("x", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
-    y = input_tensor("y", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
-    wa = input_tensor("wa", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
-    wb = input_tensor("wb", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
+    x = input_tensor(
+        "x",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
+    y = input_tensor(
+        "y",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
+    wa = input_tensor(
+        "wa",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
+    wb = input_tensor(
+        "wb",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
     shared = multiply(x, y)
-    prog_sh = Program({"r1": reduce_sum(multiply(shared, wa), (1,)), "r2": reduce_sum(multiply(shared, wb), (1,))})
+    prog_sh = Program(
+        {
+            "r1": reduce_sum(multiply(shared, wa), (1,)),
+            "r2": reduce_sum(multiply(shared, wb), (1,)),
+        }
+    )
     feeds_sh = {nm: rng.normal(size=(4, 32)) for nm in ("x", "y", "wa", "wb")}
     ref_sh = execute(prog_sh, feeds_sh).outputs
     plan_sh = plan_cuda(
         prog_sh,
         target_info,
-        schedule=TensorSchedule(threads=128, stream_reductions=True, shared_streamed_reductions=True, reduction_unroll=2),
+        schedule=TensorSchedule(
+            threads=128,
+            stream_reductions=True,
+            shared_streamed_reductions=True,
+            reduction_unroll=2,
+        ),
     )
-    with PreparedCuda(plan_sh, compile_cuda(plan_sh, compiler, tmp_path / "sh_cu")) as pc_sh:
+    with PreparedCuda(
+        plan_sh, compile_cuda(plan_sh, compiler, tmp_path / "sh_cu")
+    ) as pc_sh:
         got_sh = pc_sh.execute(feeds_sh).outputs
         for k in ("r1", "r2"):
             assert_allclose_typed(got_sh[k], ref_sh[k], rtol=1e-11, atol=1e-11)
 
-    t16 = input_tensor("t16", TensorSpec((Index("a", sp16), Index("b", sp4), Index("c", sp16)), dtype="float64", role="input"))
-    t32 = input_tensor("t32", TensorSpec((Index("a", sp32), Index("b", sp4), Index("c", sp32)), dtype="float64", role="input"))
-    prog_tr = Program({"y16": transpose(t16, (2, 1, 0)), "y32": transpose(t32, (2, 1, 0))})
-    feeds_tr = {"t16": rng.normal(size=(16, 4, 16)), "t32": rng.normal(size=(32, 4, 32))}
+    t16 = input_tensor(
+        "t16",
+        TensorSpec(
+            (Index("a", sp16), Index("b", sp4), Index("c", sp16)),
+            dtype="float64",
+            role="input",
+        ),
+    )
+    t32 = input_tensor(
+        "t32",
+        TensorSpec(
+            (Index("a", sp32), Index("b", sp4), Index("c", sp32)),
+            dtype="float64",
+            role="input",
+        ),
+    )
+    prog_tr = Program(
+        {"y16": transpose(t16, (2, 1, 0)), "y32": transpose(t32, (2, 1, 0))}
+    )
+    feeds_tr = {
+        "t16": rng.normal(size=(16, 4, 16)),
+        "t32": rng.normal(size=(32, 4, 32)),
+    }
     ref_tr = execute(prog_tr, feeds_tr).outputs
     plan_tr = plan_cuda(prog_tr, target_info, schedule=TensorSchedule(views=False))
-    with PreparedCuda(plan_tr, compile_cuda(plan_tr, compiler, tmp_path / "tr_cu")) as pc_tr:
+    with PreparedCuda(
+        plan_tr, compile_cuda(plan_tr, compiler, tmp_path / "tr_cu")
+    ) as pc_tr:
         got_tr = pc_tr.execute(feeds_tr).outputs
         for k in ("y16", "y32"):
             assert_allclose_typed(got_tr[k], ref_tr[k], rtol=1e-12, atol=1e-12)

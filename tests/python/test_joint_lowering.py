@@ -326,8 +326,10 @@ def test_selection_fails_closed_on_absence_incomplete_cost_and_missing_strict_ca
 def test_binding_identity_covers_context_but_not_measured_latency() -> None:
     request = _request()
     strict = _offer(request)
+
     def bind(req, target, compilation, offer):
         return select_lowering_binding(req, target, compilation, (offer,))
+
     binding = bind(request, TARGET, COMPILATION, strict)
     binding.validate_context(request, TARGET, COMPILATION)
     changed = replace(strict, cost=replace(strict.cost, kernel_ns=101))

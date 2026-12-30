@@ -68,7 +68,9 @@ def assert_allclose_typed(
     """Compare two array-like outputs enforcing dtype-kind and precision parity."""
     g = np.asarray(got)
     e = np.asarray(expected)
-    assert g.shape == e.shape, f"shape mismatch: got {g.shape}, expected {e.shape}. {err_msg}"
+    assert g.shape == e.shape, (
+        f"shape mismatch: got {g.shape}, expected {e.shape}. {err_msg}"
+    )
     if e.dtype == np.bool_ or g.dtype == np.bool_:
         assert g.dtype == np.bool_ and e.dtype == np.bool_, (
             f"bool dtype mismatch: got {g.dtype}, expected {e.dtype}. {err_msg}"
@@ -76,10 +78,12 @@ def assert_allclose_typed(
         np.testing.assert_array_equal(g, e, err_msg=err_msg)
         return
     if np.issubdtype(e.dtype, np.integer) or np.issubdtype(g.dtype, np.integer):
-        assert np.issubdtype(g.dtype, np.integer) and np.issubdtype(e.dtype, np.integer), (
-            f"integer dtype mismatch: got {g.dtype}, expected {e.dtype}. {err_msg}"
+        assert np.issubdtype(g.dtype, np.integer) and np.issubdtype(
+            e.dtype, np.integer
+        ), f"integer dtype mismatch: got {g.dtype}, expected {e.dtype}. {err_msg}"
+        np.testing.assert_array_equal(
+            g.astype(np.int64), e.astype(np.int64), err_msg=err_msg
         )
-        np.testing.assert_array_equal(g.astype(np.int64), e.astype(np.int64), err_msg=err_msg)
         return
     assert np.iscomplexobj(g) == np.iscomplexobj(e), (
         f"real/complex dtype mismatch: got {g.dtype}, expected {e.dtype}. {err_msg}"
@@ -105,7 +109,13 @@ def assert_program_parity(
     prog: Program,
     feeds: typing.Mapping[str, np.ndarray],
     *,
-    backends: typing.Sequence[str] = ("interpreter", "optimize", "native_cpu", "cpu_resident", "cuda_emit"),
+    backends: typing.Sequence[str] = (
+        "interpreter",
+        "optimize",
+        "native_cpu",
+        "cpu_resident",
+        "cuda_emit",
+    ),
     weights: typing.Mapping[str, np.ndarray] | None = None,
     tmp_path: Path | None = None,
     rtol: float | None = None,
@@ -124,7 +134,9 @@ def assert_program_parity(
     """
     unknown = set(backends) - _SUPPORTED_BACKENDS
     if unknown:
-        raise ValueError(f"Unsupported backend(s) in assert_program_parity: {sorted(unknown)}")
+        raise ValueError(
+            f"Unsupported backend(s) in assert_program_parity: {sorted(unknown)}"
+        )
     full_feeds: dict[str, np.ndarray] = {}
     if weights:
         full_feeds.update({k: np.asarray(v) for k, v in weights.items()})
@@ -189,7 +201,7 @@ def assert_program_parity(
     if "cuda_emit" in backends:
         plan = plan_cuda(opt_prog, cuda_target_info(target))
         cuda_src = emit_cuda(plan)
-        assert len(cuda_src) > 100 and "extern \"C\"" in cuda_src
+        assert len(cuda_src) > 100 and 'extern "C"' in cuda_src
 
     if "webgpu_emit" in backends:
         plan = plan_cuda(opt_prog, cuda_target_info(target))
@@ -243,7 +255,9 @@ def assert_dynamic_parity(
         assert len(cuda_bundle.cuda_source) > 200
 
     if run_cpu:
-        assert len(runtime_cases) > 0, "assert_dynamic_parity(run_cpu=True) requires runtime_cases"
+        assert len(runtime_cases) > 0, (
+            "assert_dynamic_parity(run_cpu=True) requires runtime_cases"
+        )
         runner = compile_and_load(
             opt_prog,
             backend="cpu",
@@ -304,7 +318,9 @@ def assert_ad_parity(
         vjp_res = execute(vjp.program, _program_feed_subset(vjp.program, vjp_feeds))
 
         def _scalar_obj(fmap: dict[str, np.ndarray]) -> float:
-            val = np.asarray(execute(prog, _program_feed_subset(prog, fmap)).outputs[output_name])
+            val = np.asarray(
+                execute(prog, _program_feed_subset(prog, fmap)).outputs[output_name]
+            )
             return float(np.sum(val.astype(np.float64) * cotangent.astype(np.float64)))
 
         for inp in diff_inputs:
@@ -320,7 +336,9 @@ def assert_ad_parity(
                 a_m[idx] -= eps
                 f_plus[inp] = a_p.astype(base_feeds[inp].dtype)
                 f_minus[inp] = a_m.astype(base_feeds[inp].dtype)
-                fd_grad[idx] = (_scalar_obj(f_plus) - _scalar_obj(f_minus)) / (2.0 * eps)
+                fd_grad[idx] = (_scalar_obj(f_plus) - _scalar_obj(f_minus)) / (
+                    2.0 * eps
+                )
             np.testing.assert_allclose(
                 got_grad,
                 fd_grad,
@@ -348,14 +366,20 @@ def assert_ad_parity(
         f_plus = dict(base_feeds)
         f_minus = dict(base_feeds)
         for inp, tan in tangents.items():
-            f_plus[inp] = (base_feeds[inp].astype(np.float64) + eps * tan.astype(np.float64)).astype(
-                base_feeds[inp].dtype
-            )
-            f_minus[inp] = (base_feeds[inp].astype(np.float64) - eps * tan.astype(np.float64)).astype(
-                base_feeds[inp].dtype
-            )
-        y_p = np.asarray(execute(prog, _program_feed_subset(prog, f_plus)).outputs[output_name], dtype=np.float64)
-        y_m = np.asarray(execute(prog, _program_feed_subset(prog, f_minus)).outputs[output_name], dtype=np.float64)
+            f_plus[inp] = (
+                base_feeds[inp].astype(np.float64) + eps * tan.astype(np.float64)
+            ).astype(base_feeds[inp].dtype)
+            f_minus[inp] = (
+                base_feeds[inp].astype(np.float64) - eps * tan.astype(np.float64)
+            ).astype(base_feeds[inp].dtype)
+        y_p = np.asarray(
+            execute(prog, _program_feed_subset(prog, f_plus)).outputs[output_name],
+            dtype=np.float64,
+        )
+        y_m = np.asarray(
+            execute(prog, _program_feed_subset(prog, f_minus)).outputs[output_name],
+            dtype=np.float64,
+        )
         fd_dout = (y_p - y_m) / (2.0 * eps)
         np.testing.assert_allclose(
             got_dout,
@@ -367,7 +391,9 @@ def assert_ad_parity(
 
     if check_hvp:
         if not check_vjp:
-            raise ValueError("check_hvp=True requires check_vjp=True so VJP is independently validated")
+            raise ValueError(
+                "check_hvp=True requires check_vjp=True so VJP is independently validated"
+            )
         if out_shape != ():
             raise ValueError("check_hvp requires a scalar output")
         vjp = transpose_program(
@@ -401,12 +427,12 @@ def assert_ad_parity(
         f_plus = {**base_feeds, f"bar_{output_name}": one}
         f_minus = {**base_feeds, f"bar_{output_name}": one}
         for inp, tan in tangents.items():
-            f_plus[inp] = (base_feeds[inp].astype(np.float64) + eps * tan.astype(np.float64)).astype(
-                base_feeds[inp].dtype
-            )
-            f_minus[inp] = (base_feeds[inp].astype(np.float64) - eps * tan.astype(np.float64)).astype(
-                base_feeds[inp].dtype
-            )
+            f_plus[inp] = (
+                base_feeds[inp].astype(np.float64) + eps * tan.astype(np.float64)
+            ).astype(base_feeds[inp].dtype)
+            f_minus[inp] = (
+                base_feeds[inp].astype(np.float64) - eps * tan.astype(np.float64)
+            ).astype(base_feeds[inp].dtype)
         g_p = execute(vjp.program, _program_feed_subset(vjp.program, f_plus)).outputs
         g_m = execute(vjp.program, _program_feed_subset(vjp.program, f_minus)).outputs
         for inp in diff_inputs:

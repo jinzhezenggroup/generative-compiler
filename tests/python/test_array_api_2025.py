@@ -15,7 +15,9 @@ from generative_compiler.tensor import (
 )
 
 
-def _vec_spec(n: int, dtype: str = "float64", *, differentiable: bool = True) -> TensorSpec:
+def _vec_spec(
+    n: int, dtype: str = "float64", *, differentiable: bool = True
+) -> TensorSpec:
     return TensorSpec(
         xp._generic_indices((n,)),
         dtype=dtype,
@@ -186,7 +188,9 @@ def test_reductions_cumulative_diff_creation_and_linalg() -> None:
     np.testing.assert_array_equal(out["xor"], np.logical_xor(b1v, b2v))
     np.testing.assert_allclose(out["count_nz"], np.count_nonzero(vv))
     np.testing.assert_allclose(out["cumsum"], np.cumsum(vv))
-    np.testing.assert_allclose(out["cumsum_init"], np.concatenate(([0.0], np.cumsum(vv))))
+    np.testing.assert_allclose(
+        out["cumsum_init"], np.concatenate(([0.0], np.cumsum(vv)))
+    )
     np.testing.assert_allclose(out["cumprod"], np.cumprod(vv))
     np.testing.assert_allclose(out["diff1"], np.diff(vv, n=1))
     np.testing.assert_allclose(out["diff2"], np.diff(vv, n=2))
