@@ -991,8 +991,8 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
     )
     assert "kCsrSupportsHalfList = 1" in bridge
     assert "half_list_bridge_env_mode()" in bridge
-    assert "count_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
-    assert "fill_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
+    assert "count_edges_cell_binned_warp_kernel<gqc_bridge::kIncludeSkinEdges != 0, 4, true>" in bridge
+    assert "fill_edges_cell_binned_warp_kernel<gqc_bridge::kIncludeSkinEdges != 0, 4, true>" in bridge
     assert "bind.is_half_list = h->cached_is_half_list;" in bridge
     assert "ge.is_half_list == eff_half_list" in bridge
 

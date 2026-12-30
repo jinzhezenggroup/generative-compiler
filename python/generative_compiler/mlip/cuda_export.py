@@ -94,6 +94,91 @@ class MlipCudaArtifact:
     manifest: dict[str, typing.Any]
 
 
+def _probe_smooth_cutoff_verlet_safe(
+    traced: typing.Any,
+    rcut: float,
+) -> bool:
+    """Verify via IR execution whether edges at ``r >= rcut`` have zero energy/force contribution.
+
+    A model whose energy and edge gradients vanish identically for ``r >= rcut``
+    can safely reuse a ``r < rcut + skin`` Verlet CSR neighbor list across
+    ``ago > 0`` MD steps without per-step neighbor list rebuilds or CPU-GPU syncs,
+    unlocking 100% CUDA Graph replay hit rates for general non-CSR-fused MLIPs.
+    """
+    try:
+        import numpy as np
+
+        from ..tensor.interpreter import execute as _exec_ir
+
+        prog = traced.program
+        in_specs: dict[str, tuple[tuple[int, ...], str]] = {
+            str(nd.attrs.get("name")): (tuple(int(d) for d in nd.spec.shape), str(nd.spec.dtype))
+            for nd in prog.nodes
+            if nd.op == "input"
+        }
+        if "edge_vec" not in in_specs or "dst_idx" not in in_specs:
+            return False
+        if "edge_mask" in in_specs or "extended_coord" in in_specs or "pair_q" in in_specs:
+            return False
+        if "energy" not in prog.outputs or "edge_grad" not in prog.outputs:
+            return False
+        e_tr = int(in_specs["edge_vec"][0][0])
+        if e_tr < 4:
+            return False
+        n_tr = int(in_specs["dst_type"][0][0]) if "dst_type" in in_specs else 3
+        if n_tr < 3:
+            return False
+        ev_dtype = np.float64 if in_specs["edge_vec"][1] == "float64" else np.float32
+
+        def _eval_outer(r_out: float) -> tuple[float, np.ndarray]:
+            feeds = dict(traced.weight_feeds)
+            ev = np.zeros((e_tr, 3), dtype=ev_dtype)
+            r_in = min(0.35 * rcut, 1.5)
+            ev[0] = [r_in, 0.0, 0.0]
+            ev[1] = [-r_in, 0.0, 0.0]
+            ev[2] = [0.0, r_in * 1.2, 0.0]
+            ev[3] = [0.0, -r_in * 1.2, 0.0]
+            ev[4:, 0] = r_out
+            di = np.zeros(e_tr, dtype=np.int64)
+            si = np.ones(e_tr, dtype=np.int64)
+            di[1], si[1] = 1, 0
+            di[2], si[2] = 0, 2
+            di[3], si[3] = 2, 0
+            dt = np.zeros(n_tr, dtype=np.int64)
+            dt[1] = 0
+            feeds["edge_vec"] = ev
+            feeds["dst_idx"] = di
+            if "src_idx" in in_specs:
+                feeds["src_idx"] = si
+            if "dst_type" in in_specs:
+                feeds["dst_type"] = dt
+            if "dst_type_e" in in_specs:
+                feeds["dst_type_e"] = dt[di]
+            if "src_type_e" in in_specs:
+                feeds["src_type_e"] = dt[si]
+            for nm in in_specs:
+                if nm not in feeds:
+                    raise KeyError(nm)
+            out = _exec_ir(prog, feeds).outputs
+            return float(np.asarray(out["energy"]).reshape(())), np.asarray(out["edge_grad"], dtype=np.float64)
+
+        e1, g1 = _eval_outer(rcut + 0.05)
+        e2, g2 = _eval_outer(rcut + 0.50)
+        if not (np.isfinite(e1) and np.isfinite(e2) and np.all(np.isfinite(g1)) and np.all(np.isfinite(g2))):
+            return False
+        if abs(e2 - e1) > 1e-6:
+            return False
+        if float(np.max(np.abs(g2[:4] - g1[:4]))) > 1e-6:
+            return False
+        if e_tr > 4 and (
+            float(np.max(np.abs(g1[4:]))) > 1e-6 or float(np.max(np.abs(g2[4:]))) > 1e-6
+        ):
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def compile_mlip_cuda_bundle(
     traced: TracedMlipProgram,
     spec: MlipModelSpec,
@@ -215,6 +300,11 @@ def compile_mlip_cuda_bundle(
         enable_node_local_fusion=enable_node_local_fusion,
     )
     assert isinstance(core_bundle, CudaResidentDynamicBundle)
+    supports_verlet_skin_reuse = (
+        (not bool(core_bundle.manifest.get("csr_edge_fused")))
+        and (not is_dense_nlist)
+        and _probe_smooth_cutoff_verlet_safe(traced, float(spec.rcut))
+    )
     bridge_cu = _build_mlip_cuda_bridge(
         spec,
         core_bundle.manifest,
@@ -222,6 +312,7 @@ def compile_mlip_cuda_bundle(
         precision_mode=precision_mode,
         species=active_species,
         prefix="gqc_",
+        supports_verlet_skin_reuse=supports_verlet_skin_reuse,
     )
     full_cu = core_bundle.cuda_source + "\n" + bridge_cu
 
