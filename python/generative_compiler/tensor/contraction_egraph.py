@@ -24,7 +24,7 @@ import time
 import typing
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from itertools import combinations, permutations, product
+from itertools import combinations, product
 from math import isfinite, prod
 from struct import pack, unpack
 
@@ -32,7 +32,7 @@ from generative_compiler.common.arena_pack import ArenaInterval, pack_arena_inte
 from generative_compiler.common.cuda_target import CudaTargetInfo, cuda_target_info
 from generative_compiler.common.provenance import canonical_hash
 
-from .complexity import _effective_extent, _einsum_domains, node_complexity
+from .complexity import _einsum_domains, node_complexity
 from .cuda_gemm import gemm_contract
 from .ir import Node, _infer
 from .precision import precision_execution_contracts, remap_precision_execution
@@ -245,6 +245,24 @@ def _target_identity_payload(target: str | CudaTargetInfo | None) -> typing.Any:
     return target.strip()
 
 
+def _search_effective_extent(
+    index: Index,
+    evaluation_extents: Mapping[str, int] | None = None,
+) -> int:
+    """Return concrete extent, or an explicit override by space name or kind."""
+    if (
+        evaluation_extents is not None
+        and index.selection is None
+        and index.start == 0
+        and index.stop == index.space.size
+    ):
+        if index.space.name in evaluation_extents:
+            return evaluation_extents[index.space.name]
+        if index.space.kind in evaluation_extents:
+            return evaluation_extents[index.space.kind]
+    return index.extent
+
+
 def _program_bound_extents(
     program: Program,
     overrides: Mapping[str, int] | None = None,
@@ -254,7 +272,7 @@ def _program_bound_extents(
     for node in program.live_nodes:
         for idx in node.spec.indices:
             key = f"{idx.space.name}:{idx.space.kind}:{idx.space.spin or 'none'}"
-            eff = _effective_extent(idx, overrides)
+            eff = _search_effective_extent(idx, overrides)
             extents[key] = max(extents.get(key, 0), eff)
     if overrides:
         for key, value in sorted(overrides.items()):
@@ -542,7 +560,7 @@ class _EClassMeta:
 
     def effective_bytes(self, evaluation_extents: Mapping[str, int] | None) -> int:
         elems = prod(
-            (_effective_extent(idx, evaluation_extents) for idx in self.indices),
+            (_search_effective_extent(idx, evaluation_extents) for idx in self.indices),
             start=1,
         )
         return elems * self.itemsize
@@ -723,11 +741,14 @@ class ContractionEGraph:
     ) -> int | None:
         """Insert a canonicalized e-node; return its e-class ID or None on budget cap."""
         canon = self._canonicalize(enode)
-        # Identity transpose collapses directly to its child e-class.
-        if isinstance(canon, _TransposeENode) and canon.axes == tuple(
-            range(len(canon.axes))
+        # Identity transpose collapses directly to its child e-class only when
+        # full TensorIR semantics (including precision contracts) match.
+        if (
+            isinstance(canon, _TransposeENode)
+            and canon.axes == tuple(range(len(canon.axes)))
+            and self._meta[self.find(canon.child)].domain_key == meta.domain_key
         ):
-            return canon.child
+            return self.find(canon.child)
 
         key = (canon, meta.domain_key)
         existing = self._hashcons.get(key)
@@ -792,7 +813,8 @@ class ContractionEGraph:
                 continue
             p_meta = self._meta[p_class]
             old_key = (p_node, p_meta.domain_key)
-            self._hashcons.pop(old_key, None)
+            if self._hashcons.get(old_key) == p_class:
+                self._hashcons.pop(old_key, None)
 
             canon = self._canonicalize(p_node)
             if p_node != canon and p_node in self._eclasses[p_class]:
@@ -802,33 +824,49 @@ class ContractionEGraph:
                 else:
                     self.enode_count = max(0, self.enode_count - 1)
 
-            if isinstance(canon, _TransposeENode) and canon.axes == tuple(
-                range(len(canon.axes))
+            if (
+                isinstance(canon, _TransposeENode)
+                and canon.axes == tuple(range(len(canon.axes)))
+                and self._meta[self.find(canon.child)].domain_key == p_meta.domain_key
             ):
                 if self.find(canon.child) != self.find(p_class):
                     self.union(canon.child, p_class)
                 continue
 
             new_key = (canon, p_meta.domain_key)
+            existing_hc = self._hashcons.get(new_key)
+            if existing_hc is not None and self.find(existing_hc) != self.find(p_class):
+                self.union(existing_hc, p_class)
+            p_class = self.find(p_class)
             self._hashcons[new_key] = p_class
 
             prev = new_parents.get(new_key)
-            if prev is not None and self.find(prev) != self.find(p_class):
+            if prev is not None and self.find(prev) != p_class:
                 self.union(prev, p_class)
             new_parents[new_key] = self.find(p_class)
 
-        self._parents_map[self.find(cid)] = [
-            (node, self.find(cls_id)) for (node, _), cls_id in new_parents.items()
-        ]
+        # Merge rather than overwrite so any parents added by mid-loop unions
+        # into `self.find(cid)` are preserved and deduplicated.
+        root_cid = self.find(cid)
+        merged: dict[tuple[_ENode, int], None] = {}
+        for p_node, cls_id in self._parents_map[root_cid]:
+            merged[(p_node, self.find(cls_id))] = None
+        for (p_node, _), cls_id in new_parents.items():
+            merged[(p_node, self.find(cls_id))] = None
+        self._parents_map[root_cid] = list(merged)
 
     def _record_rewrite(self, rule_name: str, target_cid: int, new_cid: int) -> bool:
-        if self.find(target_cid) == self.find(new_cid):
+        ra = self.find(target_cid)
+        rb = self.find(new_cid)
+        if ra == rb:
+            return False
+        if self._meta[ra].domain_key != self._meta[rb].domain_key:
             return False
         if self.rewrites_applied >= self.budget.max_rewrites:
             self.budget_exhausted = True
             self.budget_reason = "max_rewrites budget exhausted"
             return False
-        self.union(target_cid, new_cid)
+        self.union(ra, rb)
         self.rewrites_applied += 1
         self.applied_rule_names.add(rule_name)
         return True
@@ -875,14 +913,33 @@ class ContractionEGraph:
             before_enodes = self.enode_count
             before_classes = self.live_eclass_count
 
+            # Deterministically cap match collection per epoch so large e-classes
+            # cannot allocate O(max_enodes^2) pending tuples.
+            remaining_rewrites = max(
+                1, self.budget.max_rewrites - self.rewrites_applied
+            )
+            action_cap = max(
+                64, min(remaining_rewrites * 4, self.budget.max_enodes * 2)
+            )
+
             # Snapshot deterministic matches before mutating the e-graph.
             pending_actions: list[tuple[str, int, typing.Any]] = []
+            match_capped = False
             for cid in self.live_eclasses():
+                if len(pending_actions) >= action_cap:
+                    match_capped = True
+                    break
                 enodes = self.nodes(cid)
                 for enode in enodes:
+                    if len(pending_actions) >= action_cap:
+                        match_capped = True
+                        break
                     if isinstance(enode, _TransposeENode):
                         # Compose Transpose(Transpose(X, p1), p2) -> Transpose(X, p1 o p2)
                         for inner in self.nodes(enode.child):
+                            if len(pending_actions) >= action_cap:
+                                match_capped = True
+                                break
                             if isinstance(inner, _TransposeENode):
                                 composed = tuple(inner.axes[i] for i in enode.axes)
                                 pending_actions.append(
@@ -893,7 +950,9 @@ class ContractionEGraph:
                                     )
                                 )
                     elif isinstance(enode, _ContractionENode):
-                        self._collect_contraction_matches(cid, enode, pending_actions)
+                        self._collect_contraction_matches(
+                            cid, enode, pending_actions, action_cap
+                        )
 
             # Apply collected rewrites deterministically under budget caps.
             for rule, cid, payload in pending_actions:
@@ -908,7 +967,11 @@ class ContractionEGraph:
                 and self.enode_count == before_enodes
                 and self.live_eclass_count == before_classes
             ):
-                self.saturated = True
+                if match_capped:
+                    self.budget_exhausted = True
+                    self.budget_reason = "epoch match collection cap reached"
+                else:
+                    self.saturated = True
                 break
 
     def _collect_contraction_matches(
@@ -916,7 +979,10 @@ class ContractionEGraph:
         cid: int,
         enode: _ContractionENode,
         actions: list[tuple[str, int, typing.Any]],
+        action_cap: int,
     ) -> None:
+        if len(actions) >= action_cap:
+            return
         k = len(enode.children)
         if k < 2:
             return
@@ -932,6 +998,8 @@ class ContractionEGraph:
             )
             if swapped != enode:
                 actions.append(("commute_binary", cid, swapped))
+                if len(actions) >= action_cap:
+                    return
 
             # 1b. Canonical output axis normalization via Transpose(canon, perm).
             if len(enode.output) >= 2:
@@ -954,10 +1022,14 @@ class ContractionEGraph:
                             ),
                         )
                     )
+                    if len(actions) >= action_cap:
+                        return
 
         # 2. Transpose absorption into any operand of a contraction.
         for pos, child in enumerate(enode.children):
             for inner in self.nodes(child):
+                if len(actions) >= action_cap:
+                    return
                 if isinstance(inner, _TransposeENode):
                     actions.append(
                         (
@@ -970,6 +1042,8 @@ class ContractionEGraph:
         # 3. N-ary contraction binary splitting (|S| == 2 inductively covers all trees).
         if 3 <= k <= self.budget.max_region_operands:
             for i, j in combinations(range(k), 2):
+                if len(actions) >= action_cap:
+                    return
                 actions.append(("decompose_nary", cid, (enode, i, j)))
 
         # 4. Binary associativity and inner coefficient lifting.
@@ -978,6 +1052,8 @@ class ContractionEGraph:
                 child = enode.children[pos]
                 other_pos = 1 - pos
                 for inner in self.nodes(child):
+                    if len(actions) >= action_cap:
+                        return
                     if (
                         isinstance(inner, _ContractionENode)
                         and len(inner.children) == 2
@@ -989,6 +1065,8 @@ class ContractionEGraph:
                                 (enode, pos, other_pos, inner),
                             )
                         )
+                        if len(actions) >= action_cap:
+                            return
                         if inner.coefficient != (1, 1) and inner.coefficient != (0, 1):
                             actions.append(
                                 (
@@ -1004,7 +1082,13 @@ class ContractionEGraph:
 
         if rule == "compose_transpose":
             inner_child, composed = payload
-            new_cid = self.add(_TransposeENode(inner_child, composed), c_meta)
+            inner_root = self.find(inner_child)
+            if (
+                composed == tuple(range(len(composed)))
+                and self._meta[inner_root].domain_key != c_meta.domain_key
+            ):
+                return
+            new_cid = self.add(_TransposeENode(inner_root, composed), c_meta)
             if new_cid is not None:
                 self._record_rewrite(rule, cid, new_cid)
             return
@@ -1261,7 +1345,7 @@ def _node_macs_and_flops(
         return 0, 0
     domains = _einsum_domains(node)
     elements = prod(
-        (_effective_extent(idx, evaluation_extents) for idx in domains.values()),
+        (_search_effective_extent(idx, evaluation_extents) for idx in domains.values()),
         start=1,
     )
     k = len(node.inputs)
@@ -1279,7 +1363,10 @@ def _effective_node_bytes(
     node: Node, evaluation_extents: Mapping[str, int] | None = None
 ) -> int:
     elems = prod(
-        (_effective_extent(idx, evaluation_extents) for idx in node.spec.indices),
+        (
+            _search_effective_extent(idx, evaluation_extents)
+            for idx in node.spec.indices
+        ),
         start=1,
     )
     return elems * node.spec.itemsize
@@ -1294,30 +1381,13 @@ def _enode_macs(
         return 0
     domains = egraph._contraction_domains(enode)
     elems = prod(
-        (_effective_extent(idx, evaluation_extents) for idx in domains.values()),
+        (_search_effective_extent(idx, evaluation_extents) for idx in domains.values()),
         start=1,
     )
     k = len(enode.children)
     if k <= 1:
         return 0
     return (k - 1) * elems
-
-
-def _topological_from_roots(roots: Sequence[Node]) -> tuple[Node, ...]:
-    order: list[Node] = []
-    states: dict[Node, int] = {}
-    for root in roots:
-        stack: list[tuple[Node, bool]] = [(root, False)]
-        while stack:
-            node, finish = stack.pop()
-            if finish:
-                states[node] = 2
-                order.append(node)
-            elif states.get(node) != 2:
-                states[node] = 1
-                stack.append((node, True))
-                stack.extend((child, False) for child in reversed(node.inputs))
-    return tuple(order)
 
 
 def _scratch_pack_for_order(
@@ -1377,47 +1447,15 @@ def _scratch_pack_for_order(
     return peak_scratch, aligned_scratch, materialized, total_live
 
 
-def _best_memory_metrics(
+def _dependency_order_memory_metrics(
     program: Program, evaluation_extents: Mapping[str, int] | None
 ) -> tuple[int, int, int, int]:
-    """Compute exact lifetime-packed memory metrics using low-peak DFS orderings."""
-    output_nodes = tuple(program.outputs.values())
-    output_set = set(output_nodes)
-
-    candidate_orders: list[tuple[Node, ...]] = [program.dependency_order]
-    # Also test reversed output order and ascending/descending root-size orderings
-    # (bounded so compile time remains O(live_nodes)).
-    if len(output_nodes) > 1:
-        candidate_orders.append(_topological_from_roots(tuple(reversed(output_nodes))))
-        if len(output_nodes) <= 4:
-            for perm in permutations(output_nodes):
-                candidate_orders.append(_topological_from_roots(perm))
-        else:
-            by_size = tuple(
-                sorted(
-                    output_nodes,
-                    key=lambda n: _effective_node_bytes(n, evaluation_extents),
-                )
-            )
-            candidate_orders.append(_topological_from_roots(by_size))
-            candidate_orders.append(_topological_from_roots(tuple(reversed(by_size))))
-
-    best: tuple[int, int, int, int] | None = None
-    seen_orders: set[tuple[int, ...]] = set()
-    for order in candidate_orders:
-        sig = tuple(id(n) for n in order)
-        if sig in seen_orders:
-            continue
-        seen_orders.add(sig)
-        metrics = _scratch_pack_for_order(order, output_set, evaluation_extents)
-        if best is None or (metrics[0], metrics[1], metrics[3]) < (
-            best[0],
-            best[1],
-            best[3],
-        ):
-            best = metrics
-    assert best is not None
-    return best
+    """Compute exact lifetime-packed memory metrics for ``program.dependency_order``."""
+    return _scratch_pack_for_order(
+        program.dependency_order,
+        set(program.outputs.values()),
+        evaluation_extents,
+    )
 
 
 def _resolve_estimator_target(
@@ -1549,8 +1587,8 @@ def _evaluate_candidate_cost(
                             f"({count} > {limit})"
                         )
 
-    peak_scratch, aligned_scratch, materialized, total_live = _best_memory_metrics(
-        program, evaluation_extents
+    peak_scratch, aligned_scratch, materialized, total_live = (
+        _dependency_order_memory_metrics(program, evaluation_extents)
     )
 
     if policy.max_scratch_bytes is not None and peak_scratch > policy.max_scratch_bytes:
@@ -1923,14 +1961,17 @@ def _rebuild_program_from_choices(
             replacements[node] = Node(node.op, new_inputs, spec, node.attributes)
 
     outputs = {name: replacements[n] for name, n in program.outputs.items()}
+    definitions = tuple(replacements.get(d, d) for d in program.definitions)
     provenance = remap_precision_execution(
         program,
         {n: replacements[n] for n in program.live_nodes if n in replacements},
         outputs,
-        (),
+        definitions,
         allow_pruned=True,
     )
-    return Program(outputs, provenance=provenance), duplicated_count
+    return Program(
+        outputs, definitions=definitions, provenance=provenance
+    ), duplicated_count
 
 
 # ---------------------------------------------------------------------------
@@ -1976,6 +2017,15 @@ def _representative_enodes(egraph: ContractionEGraph, cid: int) -> tuple[_ENode,
     return tuple(selected)
 
 
+def _violates_axis_limits(meta: _EClassMeta, axis_limits: Mapping[str, int]) -> bool:
+    if not axis_limits:
+        return False
+    return any(
+        sum(idx.space.kind == kind for idx in meta.indices) > limit
+        for kind, limit in axis_limits.items()
+    )
+
+
 def _bottom_up_tree_costs(
     egraph: ContractionEGraph,
     evaluation_extents: Mapping[str, int] | None,
@@ -1983,11 +2033,14 @@ def _bottom_up_tree_costs(
     amortize: Mapping[int, int] | None = None,
     memory_first: bool = False,
     root_set: set[int] | None = None,
+    axis_limits: Mapping[str, int] | None = None,
 ) -> tuple[dict[int, tuple[float, int, int, _ENode]], dict[int, int]]:
     """Standard fixed-point bottom-up tree DP (returns best e-node + lower bound)."""
     # Value tuple: (amortized_macs, transpose_count, peak_intermediate_bytes, enode)
     best: dict[int, tuple[float, int, int, _ENode]] = {}
     min_own: dict[int, int] = {}
+    limits = axis_limits or {}
+    roots = root_set or set()
 
     for cid in egraph.live_eclasses():
         reps = _representative_enodes(egraph, cid)
@@ -1999,7 +2052,6 @@ def _bottom_up_tree_costs(
             if isinstance(en, _LeafENode):
                 best[cid] = (0.0, 0, 0, en)
 
-    roots = root_set or set()
     changed = True
     max_rounds = len(egraph.live_eclasses()) + 4
     rounds = 0
@@ -2007,6 +2059,16 @@ def _bottom_up_tree_costs(
         changed = False
         rounds += 1
         for cid in egraph.live_eclasses():
+            if (
+                limits
+                and cid not in roots
+                and not any(
+                    isinstance(en, _LeafENode)
+                    for en in _representative_enodes(egraph, cid)
+                )
+                and _violates_axis_limits(egraph.meta(cid), limits)
+            ):
+                continue
             for en in _representative_enodes(egraph, cid):
                 children = tuple(egraph.find(c) for c in en.children_ids())
                 if cid in children:
@@ -2076,10 +2138,13 @@ def _dag_choice_macs(
     root_cids: Sequence[int],
     choices: Mapping[int, _ENode],
     evaluation_extents: Mapping[str, int] | None,
+    *,
+    axis_limits: Mapping[str, int] | None = None,
 ) -> tuple[int, int, int] | None:
-    """Return exact (joint DAG MACs, transpose count, max inter bytes), or None if cyclic."""
+    """Return exact (joint DAG MACs, transpose count, max inter bytes), or None if invalid."""
     visited: dict[int, int] = {}
     root_set = {egraph.find(r) for r in root_cids}
+    limits = axis_limits or {}
     total_macs = 0
     transpose_count = 0
     max_inter_bytes = 0
@@ -2104,8 +2169,11 @@ def _dag_choice_macs(
         if isinstance(en, _TransposeENode):
             transpose_count += 1
         if cid not in root_set and not isinstance(en, _LeafENode):
+            c_meta = egraph.meta(cid)
+            if _violates_axis_limits(c_meta, limits):
+                return False
             max_inter_bytes = max(
-                max_inter_bytes, egraph.meta(cid).effective_bytes(evaluation_extents)
+                max_inter_bytes, c_meta.effective_bytes(evaluation_extents)
             )
         return True
 
@@ -2116,7 +2184,7 @@ def _dag_choice_macs(
 
 
 def _extract_joint_dags_bnb(
-    egraph: ContractionEGraph,
+    ctx: _RegionContext,
     root_cids: tuple[int, ...],
     *,
     policy: ContractionSearchPolicy,
@@ -2125,16 +2193,29 @@ def _extract_joint_dags_bnb(
     state_budget: int,
 ) -> tuple[list[tuple[str, dict[int, _ENode]]], bool]:
     """Exact joint multi-root DAG branch-and-bound charging shared nodes ONCE."""
+    egraph = ctx.egraph
     root_set = set(root_cids)
+    axis_limits = dict(policy.max_intermediate_axes)
     reps_by_cid = {
         cid: _representative_enodes(egraph, cid) for cid in egraph.live_eclasses()
     }
-    tree_best, _ = _bottom_up_tree_costs(egraph, evaluation_extents, root_set=root_set)
+    tree_best, _ = _bottom_up_tree_costs(
+        egraph, evaluation_extents, root_set=root_set, axis_limits=axis_limits
+    )
 
-    # Maintain top-K feasible solutions ranked by (macs, transposes, max_inter_bytes).
-    solutions: dict[
+    # Track verified-feasible solutions separately from unverified/infeasible ones:
+    # only solutions verified against full dependency-order memory limits may
+    # tighten the branch-and-bound cutoff, preventing infeasible overlapping
+    # schedules from pruning genuinely feasible DAGs.
+    feasible_solutions: dict[
         tuple[tuple[int, _ENode], ...], tuple[int, int, int, dict[int, _ENode]]
     ] = {}
+    fallback_solutions: dict[
+        tuple[tuple[int, _ENode], ...], tuple[int, int, int, dict[int, _ENode]]
+    ] = {}
+    has_mem_cap = (
+        policy.max_scratch_bytes is not None or policy.max_total_bytes is not None
+    )
     states_visited = 0
     capped = False
 
@@ -2158,6 +2239,19 @@ def _extract_joint_dags_bnb(
                         stack.append(nxt)
         return False
 
+    def _is_memory_feasible(reachable: Mapping[int, _ENode]) -> bool:
+        if not has_mem_cap:
+            return True
+        prog_cand, _ = _rebuild_program_from_choices(ctx, reachable)
+        peak_s, _, _, total_live = _dependency_order_memory_metrics(
+            prog_cand, evaluation_extents
+        )
+        if policy.max_scratch_bytes is not None and peak_s > policy.max_scratch_bytes:
+            return False
+        if policy.max_total_bytes is not None and total_live > policy.max_total_bytes:
+            return False
+        return True
+
     def _collect_solution(
         total_macs: int, total_transposes: int, max_inter_b: int
     ) -> None:
@@ -2173,14 +2267,29 @@ def _extract_joint_dags_bnb(
             for ch in en.children_ids():
                 stack.append(egraph.find(ch))
         key = tuple(sorted(reachable.items()))
-        if key not in solutions:
-            solutions[key] = (total_macs, total_transposes, max_inter_b, reachable)
+        if key in feasible_solutions or key in fallback_solutions:
+            return
+        if _is_memory_feasible(reachable):
+            feasible_solutions[key] = (
+                total_macs,
+                total_transposes,
+                max_inter_b,
+                reachable,
+            )
+        else:
+            fallback_solutions[key] = (
+                total_macs,
+                total_transposes,
+                max_inter_b,
+                reachable,
+            )
 
-    # Dynamic upper bound once we have >= max_results distinct solutions.
+    # Dynamic upper bound only tightens once we have >= max_results verified
+    # feasible solutions.
     def _current_cutoff() -> tuple[int, int] | None:
-        if len(solutions) < max_results:
+        if len(feasible_solutions) < max_results:
             return None
-        ordered = sorted(solutions.values(), key=lambda x: (x[0], x[1], x[2]))
+        ordered = sorted(feasible_solutions.values(), key=lambda x: (x[0], x[1], x[2]))
         top = ordered[max_results - 1]
         return (top[0], top[1])
 
@@ -2211,18 +2320,19 @@ def _extract_joint_dags_bnb(
         if cutoff is not None and (cur_macs, cur_transposes) > cutoff:
             return
 
-        node_bytes = (
-            0
-            if cid in root_set
-            else egraph.meta(cid).effective_bytes(evaluation_extents)
-        )
-        if (
-            policy.max_scratch_bytes is not None
-            and cid not in root_set
-            and not any(isinstance(en, _LeafENode) for en in reps_by_cid[cid])
-            and node_bytes > policy.max_scratch_bytes
-        ):
-            return
+        is_leaf_class = any(isinstance(en, _LeafENode) for en in reps_by_cid[cid])
+        c_meta = egraph.meta(cid)
+        if cid not in root_set and not is_leaf_class:
+            if _violates_axis_limits(c_meta, axis_limits):
+                return
+            node_bytes = c_meta.effective_bytes(evaluation_extents)
+            if (
+                policy.max_scratch_bytes is not None
+                and node_bytes > policy.max_scratch_bytes
+            ):
+                return
+        else:
+            node_bytes = 0
 
         # Order candidate e-nodes to explore already-shared children, direct
         # contractions (over extra transposes), and low incremental cost first.
@@ -2268,10 +2378,14 @@ def _extract_joint_dags_bnb(
 
     _dfs(root_cids, 0, 0, 0)
 
-    ranked = sorted(solutions.values(), key=lambda x: (x[0], x[1], x[2]))
-    results = [
-        (f"egraph_shared_dag_{i}", sol[3]) for i, sol in enumerate(ranked[:max_results])
-    ]
+    ranked_feasible = sorted(
+        feasible_solutions.values(), key=lambda x: (x[0], x[1], x[2])
+    )
+    ranked_fallback = sorted(
+        fallback_solutions.values(), key=lambda x: (x[0], x[1], x[2])
+    )
+    combined = (ranked_feasible + ranked_fallback)[:max_results]
+    results = [(f"egraph_shared_dag_{i}", sol[3]) for i, sol in enumerate(combined)]
     return results, capped
 
 
@@ -2285,7 +2399,10 @@ def _coordinate_descent_extract(
 ) -> dict[int, _ENode]:
     """Iteratively swap per-e-class choices to improve true joint DAG MACs."""
     choices = dict(initial_choices)
-    cur_eval = _dag_choice_macs(egraph, root_cids, choices, evaluation_extents)
+    axis_limits = dict(policy.max_intermediate_axes)
+    cur_eval = _dag_choice_macs(
+        egraph, root_cids, choices, evaluation_extents, axis_limits=axis_limits
+    )
     if cur_eval is None:
         return choices
 
@@ -2312,7 +2429,13 @@ def _coordinate_descent_extract(
                 choices[cid] = alt
                 # Ensure all newly referenced children have choices.
                 trial = dict(choices)
-                ev = _dag_choice_macs(egraph, root_cids, trial, evaluation_extents)
+                ev = _dag_choice_macs(
+                    egraph,
+                    root_cids,
+                    trial,
+                    evaluation_extents,
+                    axis_limits=axis_limits,
+                )
                 if ev is None:
                     choices[cid] = orig
                     continue
@@ -2387,10 +2510,11 @@ def _binary_association_baseline(
     if not changed:
         return None
     outputs = {name: replacements[n] for name, n in program.outputs.items()}
+    definitions = tuple(replacements.get(d, d) for d in program.definitions)
     provenance = remap_precision_execution(
-        program, replacements, outputs, (), allow_pruned=True
+        program, replacements, outputs, definitions, allow_pruned=True
     )
-    return Program(outputs, provenance=provenance)
+    return Program(outputs, definitions=definitions, provenance=provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -2406,7 +2530,7 @@ def _program_structure_key(
     for n in program.live_nodes:
         m, _ = _node_macs_and_flops(n, evaluation_extents)
         macs += m
-    peak_s, _, _, _ = _best_memory_metrics(program, evaluation_extents)
+    peak_s, _, _, _ = _dependency_order_memory_metrics(program, evaluation_extents)
     return (program.logical_hash, len(program.live_nodes), macs, peak_s)
 
 
@@ -2576,7 +2700,7 @@ def _select_and_build_result(
 
     out_prog = Program(
         winner_prog.outputs,
-        definitions=winner_prog.definitions if not changed else (),
+        definitions=winner_prog.definitions,
         provenance={
             **winner_prog.provenance,
             "contraction_egraph": report.to_payload(),
@@ -2792,9 +2916,11 @@ def search_shared_contraction_dags(
     if right_prog is not None:
         raw_candidates.append(("right_assoc", right_prog, 0, ("decompose_nary",)))
 
+    axis_limits = dict(eff_policy.max_intermediate_axes)
+
     # Portfolio extractor 1: local-min-MACs and local-min-scratch baselines.
     tree_macs, _ = _bottom_up_tree_costs(
-        egraph, ext_map, memory_first=False, root_set=root_set
+        egraph, ext_map, memory_first=False, root_set=root_set, axis_limits=axis_limits
     )
     local_mac_choices = {cid: row[3] for cid, row in tree_macs.items()}
     if all(r in local_mac_choices for r in root_cids):
@@ -2802,7 +2928,7 @@ def search_shared_contraction_dags(
         raw_candidates.append(("local_min_macs", prog_lm, dup_lm, applied_rules))
 
     tree_mem, _ = _bottom_up_tree_costs(
-        egraph, ext_map, memory_first=True, root_set=root_set
+        egraph, ext_map, memory_first=True, root_set=root_set, axis_limits=axis_limits
     )
     local_mem_choices = {cid: row[3] for cid, row in tree_mem.items()}
     if all(r in local_mem_choices for r in root_cids):
@@ -2813,7 +2939,12 @@ def search_shared_contraction_dags(
     # large multi-root graphs even when branch-and-bound hits its state cap).
     reach = _root_reach_counts(egraph, root_cids)
     tree_shared, _ = _bottom_up_tree_costs(
-        egraph, ext_map, amortize=reach, memory_first=False, root_set=root_set
+        egraph,
+        ext_map,
+        amortize=reach,
+        memory_first=False,
+        root_set=root_set,
+        axis_limits=axis_limits,
     )
     amortized_choices = {cid: row[3] for cid, row in tree_shared.items()}
     if all(r in amortized_choices for r in root_cids):
@@ -2830,7 +2961,7 @@ def search_shared_contraction_dags(
     # Portfolio extractor 3: exact joint multi-root DAG branch-and-bound.
     bnb_state_budget = max(256, eff_policy.budget.max_shortlist * 64)
     bnb_solutions, bnb_capped = _extract_joint_dags_bnb(
-        egraph,
+        ctx,
         root_cids,
         policy=eff_policy,
         evaluation_extents=ext_map,
@@ -3163,16 +3294,34 @@ def enumerate_shared_contraction_dags(
         for ch in n.inputs:
             consumers[ch].append(n)
 
-    region_set = frozenset(
+    pure_contractions = frozenset(
+        n for n in live if _is_pure_contraction(n, precision_contracts)
+    )
+    # Only transposes that are non-outputs and solely consumed by pure
+    # contractions (or other internal transposes) are internal to a flattened
+    # contraction root; transposed outputs or transposes consumed by boundary
+    # ops remain materialized outside the flattened roots.
+    internal_transposes: set[Node] = {
         n
         for n in live
-        if _is_pure_contraction(n, precision_contracts)
-        or _is_pure_transpose(n, precision_contracts)
-    )
+        if _is_pure_transpose(n, precision_contracts) and n not in outputs
+    }
+    pruning = True
+    while pruning:
+        pruning = False
+        allowed_consumers = pure_contractions | internal_transposes
+        for t_node in list(internal_transposes):
+            if not consumers[t_node] or any(
+                c not in allowed_consumers for c in consumers[t_node]
+            ):
+                internal_transposes.remove(t_node)
+                pruning = True
+
+    region_set = pure_contractions | frozenset(internal_transposes)
     roots = tuple(
         n
         for n in live
-        if _is_pure_contraction(n, precision_contracts)
+        if n in pure_contractions
         and (n in outputs or any(c not in region_set for c in consumers[n]))
     )
     if not roots:
@@ -3189,6 +3338,17 @@ def enumerate_shared_contraction_dags(
             start_time=t0,
             total_explored=1,
         )
+
+    # Nodes strictly internal to the flattened roots: safe to skip rebuilding
+    # because no non-region node or output references them directly.
+    root_set_nodes = frozenset(roots)
+    strictly_internal = frozenset(
+        n
+        for n in region_set
+        if n not in root_set_nodes
+        and n not in outputs
+        and all(c in region_set for c in consumers[n])
+    )
 
     flats: dict[Node, _FlatContraction] = {}
     per_root_trees: list[list[_TreeBlueprint]] = []
@@ -3242,11 +3402,7 @@ def enumerate_shared_contraction_dags(
                     is_root=True,
                 )
                 replacements[node] = mat
-            elif (
-                node in region_set
-                and node not in outputs
-                and all(c in region_set for c in consumers[node])
-            ):
+            elif node in strictly_internal:
                 continue
             else:
                 new_inputs = tuple(replacements[ch] for ch in node.inputs)
@@ -3258,14 +3414,15 @@ def enumerate_shared_contraction_dags(
                         node.op, new_inputs, spec, node.attributes
                     )
         out_map = {name: replacements[n] for name, n in working.outputs.items()}
+        definitions = tuple(replacements.get(d, d) for d in working.definitions)
         prov = remap_precision_execution(
             working,
             {n: replacements[n] for n in live if n in replacements},
             out_map,
-            (),
+            definitions,
             allow_pruned=True,
         )
-        cand_prog = Program(out_map, provenance=prov)
+        cand_prog = Program(out_map, definitions=definitions, provenance=prov)
         raw_candidates.append(
             (f"oracle_combo_{combo_idx}", cand_prog, 0, ("exhaustive_reassociate",))
         )

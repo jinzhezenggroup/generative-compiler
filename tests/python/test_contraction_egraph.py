@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import time
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 from generative_compiler.common.cuda_target import cuda_target_info
-from generative_compiler.common.schedule_cache import ScheduleCacheKey
+from generative_compiler.common.lowering_selection import select_lowering_binding
+from generative_compiler.common.schedule_cache import ScheduleCache, ScheduleCacheKey
 from generative_compiler.tensor import (
     CONTRACTION_EGRAPH_SCHEMA,
+    ContractionEGraph,
     ContractionSearchBudget,
     ContractionSearchPolicy,
     Index,
     IndexSpace,
+    MathOptimizationPolicy,
     Node,
     PrecisionDirective,
     Program,
@@ -35,7 +39,23 @@ from generative_compiler.tensor import (
     transpose_program,
     where,
 )
+from generative_compiler.tensor.contraction_egraph import (
+    _ContractionENode,
+    _EClassMeta,
+    _LeafENode,
+)
 from generative_compiler.tensor.native_jit import compile_and_load
+from test_joint_lowering import (
+    COMPILATION,
+    LIBRARY,
+    TARGET,
+    _cost,
+    _offer,
+    _request,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _make_matrix(
@@ -741,3 +761,432 @@ def test_input_validation_errors() -> None:
     res = search_shared_contraction_dags(pure_add, allow_fp_reassociation=True)
     assert res.report.changed is False
     assert res.program.logical_hash == pure_add.logical_hash
+
+
+# ---------------------------------------------------------------------------
+# Adversarial Regression Tests (Findings 1-10)
+# ---------------------------------------------------------------------------
+
+
+def test_precision_bound_double_transpose_preserves_eclass_domain() -> None:
+    """Finding 1: identity transpose collapse must not merge incompatible precision contracts."""
+    s = IndexSpace("n", "matrix", 6)
+    a = _make_matrix("A", s, s, "i", "k", dtype="float64")
+    b = _make_matrix("B", s, s, "k", "l", dtype="float64")
+    c = _make_matrix("C", s, s, "l", "j", dtype="float64")
+
+    x = einsum("ik,kl->il", a, b)
+    t1 = transpose(x, (1, 0))
+    t2 = transpose(t1, (1, 0))
+    y = einsum("il,lj->ij", t2, c)
+    base = Program({"Y": y})
+
+    # Attach an explicit mixed-accumulation precision directive ONLY to X.
+    names = base.debug_names
+    directives = {
+        names[x]: PrecisionDirective(
+            storage_dtype="float32",
+            compute_dtype="float32",
+            accumulation_dtype="float64",
+            qualification="double-transpose-q1",
+        )
+    }
+    prec_prog = lower_precision(base, directives)
+
+    # Must not raise ValueError when composing transpose(transpose(X)) -> X.
+    res = search_shared_contraction_dags(prec_prog, allow_fp_reassociation=True)
+    assert "precision_execution" in res.program.provenance
+
+    rng = np.random.default_rng(7611)
+    feeds = {
+        "A": rng.normal(size=(6, 6)),
+        "B": rng.normal(size=(6, 6)),
+        "C": rng.normal(size=(6, 6)),
+    }
+    ref = execute(prec_prog, feeds).outputs["Y"]
+    got = execute(res.program, feeds).outputs["Y"]
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_egraph_repair_preserves_parents_and_congruence_across_midloop_unions() -> None:
+    """Finding 2: _repair() merges parent maps across mid-loop unions and checks hashcons."""
+    eg = ContractionEGraph(ContractionSearchBudget())
+    s = IndexSpace("n", "matrix", 4)
+    meta = _EClassMeta(
+        indices=(Index("i", s), Index("j", s)),
+        dtype="float64",
+        representation="general",
+        differentiable=True,
+    )
+    a = eg.add(_LeafENode(0), meta)
+    b = eg.add(_LeafENode(1), meta)
+    c = eg.add(_LeafENode(2), meta)
+    d = eg.add(_LeafENode(3), meta)
+    assert a is not None and b is not None and c is not None and d is not None
+
+    # Two parent contractions over A and B that become congruent once union(a, b) runs.
+    p1 = eg.add(_ContractionENode((a, c), ((0, 1), (1, 2)), (0, 2), (1, 1)), meta)
+    p2 = eg.add(_ContractionENode((b, c), ((0, 1), (1, 2)), (0, 2), (1, 1)), meta)
+    assert p1 is not None and p2 is not None
+    # Two grandparent contractions over P1 and P2 that must ALSO merge via congruence!
+    g1 = eg.add(_ContractionENode((p1, d), ((0, 1), (1, 2)), (0, 2), (1, 1)), meta)
+    g2 = eg.add(_ContractionENode((p2, d), ((0, 1), (1, 2)), (0, 2), (1, 1)), meta)
+    assert g1 is not None and g2 is not None
+
+    eg.union(a, b)
+    eg.rebuild()
+
+    assert eg.find(a) == eg.find(b)
+    assert eg.find(p1) == eg.find(p2)
+    assert eg.find(g1) == eg.find(g2)
+    # Parent pointer for grandparent must still be retained on canonical p1/p2 class.
+    assert eg._parents_map[eg.find(p1)]
+
+
+def test_hard_scratch_limit_enforced_against_actual_dependency_order() -> None:
+    """Finding 3: max_scratch_bytes must be checked on program.dependency_order, not reversed outputs."""
+    # Outputs are sorted alphabetically ("A_out" before "B_out") in Program.dependency_order.
+    # - A_out computes T (256 B) -> S0 (128 B) -> Big0 (1024 B) -> reduce_sum.
+    # - B_out computes T (256 B) -> reduce_sum(T).
+    # In actual dependency_order (A_out then B_out): T stays live during S0 + Big0
+    # -> peak_scratch_bytes = 256 + 128 + 1024 = 1408 B!
+    # In reversed order (B_out then A_out): T dies before Big0 -> peak would be 1152 B.
+    # With max_scratch_bytes=1280 and allow_duplication=False, the shared candidate
+    # MUST be rejected rather than sneaking past via an unmaterialized permutation.
+    s4 = IndexSpace("s4", "matrix", 4)
+    s8 = IndexSpace("s8", "matrix", 8)
+    s32 = IndexSpace("s32", "matrix", 32)
+    s96 = IndexSpace("s96", "matrix", 96)
+    a = _make_matrix("A", s8, s96, "i", "k", dtype="float32")
+    b = _make_matrix("B", s96, s8, "k", "j", dtype="float32")
+    e0 = _make_matrix("E0", s8, s4, "j", "r", dtype="float32")
+    f0 = _make_matrix("F0", s4, s32, "r", "p", dtype="float32")
+
+    t = einsum("ik,kj->ij", a, b)  # 256 B
+    s0 = stop_gradient(einsum("ij,jr->ir", t, e0))  # 128 B
+    big0 = einsum("ir,rp->ip", s0, f0)  # 1024 B
+    a_out = reduce_sum(big0, (1,))
+    b_out = reduce_sum(t, (1,))
+    prog = Program({"A_out": a_out, "B_out": b_out})
+
+    res = search_shared_contraction_dags(
+        prog,
+        policy=ContractionSearchPolicy.enabled(
+            max_scratch_bytes=1280,
+            allow_duplication=False,
+        ),
+    )
+    assert res.report.cost_before.peak_scratch_bytes == 1408
+    assert res.report.cost_before.feasible is False
+    assert res.report.changed is False
+    assert res.report.fallback_reason is not None
+
+
+def test_optimize_preserves_duplication_when_math_policy_is_enabled() -> None:
+    """Finding 4: optimize(search_shared_contractions=True, math_policy=...) preserves duplication."""
+    s4 = IndexSpace("s4", "matrix", 4)
+    s8 = IndexSpace("s8", "matrix", 8)
+    s32 = IndexSpace("s32", "matrix", 32)
+    s96 = IndexSpace("s96", "matrix", 96)
+    a = _make_matrix("A", s8, s96, "i", "k", dtype="float32")
+    b = _make_matrix("B", s96, s8, "k", "j", dtype="float32")
+    e0 = _make_matrix("E0", s8, s4, "j", "r", dtype="float32")
+    e1 = _make_matrix("E1", s8, s4, "j", "r", dtype="float32")
+    f0 = _make_matrix("F0", s4, s32, "r", "p", dtype="float32")
+    f1 = _make_matrix("F1", s4, s32, "r", "p", dtype="float32")
+
+    t = einsum("ik,kj->ij", a, b)
+    s0 = stop_gradient(einsum("ij,jr->ir", t, e0))
+    big0 = einsum("ir,rp->ip", s0, f0)
+    y0 = reduce_sum(big0, (1,))
+    s1 = stop_gradient(einsum("ij,jr->ir", t, e1))
+    big1 = einsum("ir,rp->ip", s1, f1)
+    y1 = reduce_sum(big1, (1,))
+    prog = Program({"Y0": y0, "Y1": y1})
+
+    opt = optimize(
+        prog,
+        search_shared_contractions=True,
+        contraction_search_policy=ContractionSearchPolicy.enabled(
+            max_scratch_bytes=1280,
+            allow_duplication=True,
+        ),
+        math_policy=MathOptimizationPolicy(),
+    )
+    # Re-evaluate peak scratch on the final optimized program: duplication must
+    # still be intact (1152 B <= 1280 B), not collapsed back to 1408 B!
+    final_cost = search_shared_contraction_dags(opt).report.cost_before
+    assert final_cost.peak_scratch_bytes == 1152
+    assert final_cost.peak_scratch_bytes <= 1280
+
+    rng = np.random.default_rng(7614)
+    feeds = {
+        "A": rng.normal(scale=0.1, size=(8, 96)).astype(np.float32),
+        "B": rng.normal(scale=0.1, size=(96, 8)).astype(np.float32),
+        "E0": rng.normal(scale=0.1, size=(8, 4)).astype(np.float32),
+        "E1": rng.normal(scale=0.1, size=(8, 4)).astype(np.float32),
+        "F0": rng.normal(scale=0.1, size=(4, 32)).astype(np.float32),
+        "F1": rng.normal(scale=0.1, size=(4, 32)).astype(np.float32),
+    }
+    ref = execute(prog, feeds).outputs
+    got = execute(opt, feeds).outputs
+    for key in ("Y0", "Y1"):
+        np.testing.assert_allclose(got[key], ref[key], rtol=1e-5, atol=1e-5)
+
+
+def test_select_lowering_binding_forwards_contraction_policy_identity(
+    tmp_path: Path,
+) -> None:
+    """Finding 5: select_lowering_binding threads contraction_policy_identity into ScheduleCache."""
+    cache = ScheduleCache(tmp_path / "contraction_sched_cache")
+    request = _request()
+    strict = _offer(request, cost=_cost(request.precisions[0], kernel=100))
+    mixed = _offer(
+        request,
+        LIBRARY,
+        dtype="float32",
+        cost=_cost(request.precisions[1], kernel=20, cast=10, audit=5, prepare=100),
+    )
+
+    id_off = contraction_search_cache_identity(
+        ContractionSearchPolicy.disabled(), bound_extents={"m": 128, "n": 96}
+    )
+    id_on = contraction_search_cache_identity(
+        ContractionSearchPolicy.enabled(), bound_extents={"m": 128, "n": 96}
+    )
+    assert id_off != id_on
+
+    first = select_lowering_binding(
+        request,
+        TARGET,
+        COMPILATION,
+        (strict, mixed),
+        expected_replays=50,
+        schedule_cache=cache,
+        contraction_policy_identity=id_off,
+    )
+    assert first.cache_hit is False
+    assert cache.stats.misses == 1 and cache.stats.stores == 1
+
+    # Same contraction_policy_identity -> cache hit.
+    second = select_lowering_binding(
+        request,
+        TARGET,
+        COMPILATION,
+        (strict, mixed),
+        expected_replays=50,
+        schedule_cache=cache,
+        contraction_policy_identity=id_off,
+    )
+    assert second.cache_hit is True
+    assert cache.stats.hits == 1
+
+    # Different contraction_policy_identity -> clean cache miss.
+    third = select_lowering_binding(
+        request,
+        TARGET,
+        COMPILATION,
+        (strict, mixed),
+        expected_replays=50,
+        schedule_cache=cache,
+        contraction_policy_identity=id_on,
+    )
+    assert third.cache_hit is False
+    assert cache.stats.misses == 2 and cache.stats.stores == 2
+
+
+def test_bnb_enforces_max_intermediate_axes_on_four_root_graph() -> None:
+    """Finding 6: BnB and coordinate descent enforce max_intermediate_axes and never prune feasible DAGs."""
+    # 4-root contraction graph where unconstrained binary trees form 2-virtual
+    # intermediates (V x V), while max_intermediate_axes={"virtual": 1} forces
+    # contracting with the occupied factor (O x V) first!
+    occ = IndexSpace("o", "occupied", 2)
+    vir = IndexSpace("v", "virtual", 10)
+    a = _make_matrix("A", occ, vir, "i", "a", dtype="float64")
+    b = _make_matrix("B", vir, vir, "a", "b", dtype="float64")
+    c0 = _make_matrix("C0", vir, vir, "b", "c", dtype="float64")
+    c1 = _make_matrix("C1", vir, vir, "b", "c", dtype="float64")
+    c2 = _make_matrix("C2", vir, vir, "b", "c", dtype="float64")
+    c3 = _make_matrix("C3", vir, vir, "b", "c", dtype="float64")
+    prog = Program(
+        {
+            "Y0": einsum("ia,ab,bc->ic", a, b, c0),
+            "Y1": einsum("ia,ab,bc->ic", a, b, c1),
+            "Y2": einsum("ia,ab,bc->ic", a, b, c2),
+            "Y3": einsum("ia,ab,bc->ic", a, b, c3),
+        }
+    )
+
+    res = search_shared_contraction_dags(
+        prog,
+        allow_fp_reassociation=True,
+        max_intermediate_axes={"virtual": 1},
+    )
+    assert res.report.changed is True
+    assert res.report.cost_after.feasible is True
+    # Every newly materialized intermediate must have <= 1 virtual axis!
+    outputs = set(res.program.outputs.values())
+    for node in res.program.live_nodes:
+        if node.op not in ("input", "constant") and node not in outputs:
+            assert sum(idx.space.kind == "virtual" for idx in node.spec.indices) <= 1
+    # Shared (A @ B) of shape (O, V) has 1 virtual axis and is reused across all 4 roots:
+    # 1 shared (A @ B) + 4 outputs = 5 binary einsums!
+    assert res.report.cost_after.binary_einsum_count == 5
+    assert res.report.cost_after.shared_intermediates == 1
+
+    # Also verify BnB with tight max_scratch_bytes does not let lower-MACs
+    # overlapping infeasible plans prune a feasible higher-MACs DAG.
+    s6 = IndexSpace("s6", "matrix", 6)
+    s8 = IndexSpace("s8", "matrix", 8)
+    m_a = _make_matrix("MA", s8, s8, "i", "k", dtype="float32")
+    m_b = _make_matrix("MB", s8, s8, "k", "l", dtype="float32")
+    m_c0 = _make_matrix("MC0", s8, s6, "l", "j", dtype="float32")
+    m_c1 = _make_matrix("MC1", s8, s6, "l", "j", dtype="float32")
+    m_prog = Program(
+        {
+            "R0": einsum("ik,kl,lj->ij", m_a, m_b, m_c0),
+            "R1": einsum("ik,kl,lj->ij", m_a, m_b, m_c1),
+        }
+    )
+    # BC_t = 8*6*4 = 192 B, AB = 8*8*4 = 256 B; cap at 224 B.
+    res_cap = search_shared_contraction_dags(
+        m_prog,
+        allow_fp_reassociation=True,
+        max_scratch_bytes=224,
+        budget=ContractionSearchBudget(max_shortlist=2),
+    )
+    assert res_cap.report.changed is True
+    assert res_cap.report.cost_after.feasible is True
+    assert res_cap.report.cost_after.peak_scratch_bytes == 192
+
+
+def test_enumerate_oracle_handles_transposed_contraction_output() -> None:
+    """Finding 7: oracle must not KeyError when a pure contraction feeds a transposed output."""
+    s8 = IndexSpace("s8", "matrix", 8)
+    s6 = IndexSpace("s6", "matrix", 6)
+    a = _make_matrix("A", s8, s8, "i", "k", dtype="float64")
+    b = _make_matrix("B", s8, s8, "k", "l", dtype="float64")
+    c0 = _make_matrix("C0", s8, s6, "l", "j", dtype="float64")
+    c1 = _make_matrix("C1", s8, s6, "l", "j", dtype="float64")
+
+    y0 = einsum("ik,kl,lj->ij", a, b, c0)
+    y1 = transpose(y0, (1, 0))
+    y2 = einsum("ik,kl,lj->ij", a, b, c1)
+    prog = Program({"Y1": y1, "Y2": y2})
+
+    oracle = enumerate_shared_contraction_dags(prog, allow_fp_reassociation=True)
+    egraph = search_shared_contraction_dags(prog, allow_fp_reassociation=True)
+
+    assert oracle.report.changed is True
+    assert egraph.report.changed is True
+    assert egraph.report.cost_after.macs == oracle.report.cost_after.macs
+
+    rng = np.random.default_rng(7617)
+    feeds = {
+        "A": rng.normal(size=(8, 8)),
+        "B": rng.normal(size=(8, 8)),
+        "C0": rng.normal(size=(8, 6)),
+        "C1": rng.normal(size=(8, 6)),
+    }
+    ref = execute(prog, feeds).outputs
+    got_or = execute(oracle.program, feeds).outputs
+    got_eg = execute(egraph.program, feeds).outputs
+    for key in ("Y1", "Y2"):
+        np.testing.assert_allclose(got_or[key], ref[key], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(got_eg[key], ref[key], rtol=1e-12, atol=1e-12)
+
+
+def test_saturate_match_collection_is_bounded_under_small_rewrite_budget() -> None:
+    """Finding 8: saturate() bounds per-epoch match collection cleanly."""
+    s = IndexSpace("n", "matrix", 4)
+    a = _make_matrix("A", s, s, "a", "b", dtype="float64")
+    b = _make_matrix("B", s, s, "b", "c", dtype="float64")
+    c = _make_matrix("C", s, s, "c", "d", dtype="float64")
+    d = _make_matrix("D", s, s, "d", "e", dtype="float64")
+    e = _make_matrix("E", s, s, "e", "f", dtype="float64")
+    f0 = _make_matrix("F0", s, s, "f", "g", dtype="float64")
+    f1 = _make_matrix("F1", s, s, "f", "g", dtype="float64")
+    prog = Program(
+        {
+            "R0": einsum("ab,bc,cd,de,ef,fg->ag", a, b, c, d, e, f0),
+            "R1": einsum("ab,bc,cd,de,ef,fg->ag", a, b, c, d, e, f1),
+        }
+    )
+    t0 = time.perf_counter()
+    res = search_shared_contraction_dags(
+        prog,
+        allow_fp_reassociation=True,
+        budget=ContractionSearchBudget(
+            max_rewrites=4, max_iterations=4, max_enodes=200
+        ),
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0
+    assert res.report.egraph_stats.budget_exhausted is True
+    assert res.report.egraph_stats.rewrites_applied <= 4
+
+
+def test_evaluation_extents_by_space_name_changes_cost_and_choice() -> None:
+    """Finding 9: evaluation_extents honors IndexSpace.name overrides (not only kind)."""
+    # Concrete spaces are both size=8 and kind="matrix", distinguished ONLY by name "m" vs "n".
+    prog = _build_two_root_chain(m=8, n=8, dtype="float32")
+
+    # Override m=64, n=4:
+    # - A (B C_t) across 2 roots = 2 * (64*64*4 + 64*64*4) = 65,536 MACs, peak scratch = 64*4*4 = 1,024 B.
+    # - Shared (A B) C_t = 64^3 + 2 * 64*64*4 = 294,912 MACs, peak scratch = 64*64*4 = 16,384 B.
+    thin = search_shared_contraction_dags(
+        prog,
+        allow_fp_reassociation=True,
+        evaluation_extents={"m": 64, "n": 4},
+    )
+    assert thin.report.changed is True
+    assert thin.report.cost_after.macs == 65_536
+    assert thin.report.cost_after.peak_scratch_bytes == 1024
+    assert thin.report.cost_after.binary_einsum_count == 4
+
+    # Override m=64, n=56:
+    # - Shared (A B) C_t = 64^3 + 2 * 64*64*56 = 720,896 MACs, peak scratch = 16,384 B.
+    # - A (B C_t) = 4 * 64*64*56 = 917,504 MACs.
+    wide = search_shared_contraction_dags(
+        prog,
+        allow_fp_reassociation=True,
+        evaluation_extents={"m": 64, "n": 56},
+    )
+    assert wide.report.changed is True
+    assert wide.report.cost_after.macs == 720_896
+    assert wide.report.cost_after.peak_scratch_bytes == 16_384
+    assert wide.report.cost_after.binary_einsum_count == 3
+
+
+def test_definitions_preserved_and_conflicting_optimize_policy_rejected() -> None:
+    """Finding 10: preserve Program.definitions and reject enabled policy when search flag is False."""
+    s = IndexSpace("n", "matrix", 8)
+    s_small = IndexSpace("m", "matrix", 6)
+    a = _make_matrix("A", s, s, "i", "k", dtype="float64")
+    b = _make_matrix("B", s, s, "k", "l", dtype="float64")
+    c0 = _make_matrix("C0", s, s_small, "l", "j", dtype="float64")
+    c1 = _make_matrix("C1", s, s_small, "l", "j", dtype="float64")
+    dead = add(a, b)
+
+    prog = Program(
+        {
+            "Y0": einsum("ik,kl,lj->ij", a, b, c0),
+            "Y1": einsum("ik,kl,lj->ij", a, b, c1),
+        },
+        definitions=(dead,),
+    )
+    eg_res = search_shared_contraction_dags(prog, allow_fp_reassociation=True)
+    or_res = enumerate_shared_contraction_dags(prog, allow_fp_reassociation=True)
+    assert eg_res.report.changed is True
+    assert or_res.report.changed is True
+    assert dead in eg_res.program.definitions
+    assert dead in or_res.program.definitions
+
+    # Passing an enabled ContractionSearchPolicy with search_shared_contractions=False
+    # must fail loudly instead of silently ignoring the policy.
+    with pytest.raises(ValueError, match="search_shared_contractions=True"):
+        optimize(
+            prog,
+            search_shared_contractions=False,
+            contraction_search_policy=ContractionSearchPolicy.enabled(),
+        )

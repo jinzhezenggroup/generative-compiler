@@ -147,6 +147,7 @@ def select_lowering_binding(
     shape_bucket: str = "default",
     record_on_miss: bool = True,
     math_policy_identity: str | None = None,
+    contraction_policy_identity: str | None = None,
 ) -> LoweringBinding:
     """Rank complete prepare + replay costs, preserving a strict fallback.
 
@@ -265,6 +266,7 @@ def select_lowering_binding(
             expected_replays=expected_replays,
             shape_bucket=shape_bucket,
             math_policy_identity=math_policy_identity,
+            contraction_policy_identity=contraction_policy_identity,
         )
         cached = schedule_cache.get(cache_key)
         if cached is not None:
@@ -348,6 +350,7 @@ def select_lowering_binding(
             expected_replays=expected_replays,
             shape_bucket=shape_bucket,
             math_policy_identity=math_policy_identity,
+            contraction_policy_identity=contraction_policy_identity,
         )
         schedule_cache.put(
             cache_key,

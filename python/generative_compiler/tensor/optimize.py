@@ -2765,6 +2765,14 @@ def optimize(
             raise TypeError(
                 "contraction_search_policy must be a ContractionSearchPolicy or None"
             )
+        if (
+            contraction_search_policy.allow_fp_reassociation
+            and not search_shared_contractions
+        ):
+            raise ValueError(
+                "contraction_search_policy with allow_fp_reassociation=True "
+                "requires search_shared_contractions=True"
+            )
     allow_algebraic = (
         reassociate_contractions
         if allow_algebraic_contraction_rewrites is None
@@ -2788,6 +2796,7 @@ def optimize(
         baseline,
         require_minimal=not diagnostic_bisection,
     )
+    preserve_duplication = False
     if search_shared_contractions and not diagnostic_bisection:
         from .contraction_egraph import (
             ContractionSearchPolicy,
@@ -2806,8 +2815,10 @@ def optimize(
         # memory limits; otherwise run post-search CSE + DCE.
         if (
             c_result.report.changed
-            and c_result.report.cost_after.duplicated_intermediates == 0
+            and c_result.report.cost_after.duplicated_intermediates > 0
         ):
+            preserve_duplication = True
+        elif c_result.report.changed:
             if allow_algebraic and "contraction_canonicalization" not in run.disabled:
                 result = _canonicalize_contractions(
                     result, allow_algebraic_rewrites=allow_algebraic
@@ -2856,8 +2867,9 @@ def optimize(
             stage="optimize",
         )
         if not diagnostic_bisection:
-            result, post_math_stats = _value_number(result)
-            value_numbering_diagnostics.append(post_math_stats)
+            if not preserve_duplication:
+                result, post_math_stats = _value_number(result)
+                value_numbering_diagnostics.append(post_math_stats)
             result = rewrite(result, "dead_nodes")
     complexity_diagnostics = None
     if reassociate_contractions:
