@@ -517,9 +517,11 @@ def fold_static_weight_subgraphs(
             ).outputs["_sf"]
 
     repl_map: dict[tensor_ir.Node, tensor_ir.Node] = {}
-    used_names = set(feeds_out.keys()) | {
-        nd.attrs["name"] for nd in program.nodes if nd.op == "input"
-    }
+    used_names = (
+        set(feeds_out.keys())
+        | excluded
+        | {nd.attrs["name"] for nd in program.nodes if nd.op == "input"}
+    )
     next_id = 0
     for i, nd in enumerate(boundaries):
         arr = np.asarray(eval_res[f"_sf_{i}"], dtype=np.dtype(nd.spec.dtype))
@@ -857,9 +859,11 @@ def _tabulate_single_1d_root(
     )
 
     feeds_out = dict(weight_feeds)
-    used_names = set(feeds_out.keys()) | {
-        nd.attrs["name"] for nd in program.nodes if nd.op == "input"
-    }
+    used_names = (
+        set(feeds_out.keys())
+        | excluded
+        | {nd.attrs["name"] for nd in program.nodes if nd.op == "input"}
+    )
     spl_name = "w_auto_rad_spline"
     idx_suffix = 0
     while spl_name in used_names:
@@ -942,6 +946,10 @@ def auto_tabulate_1d_radial_subgraphs(
     Computes exact values and TensorIR forward-mode derivatives ``dy/dx`` on the
     uniform grid and replaces each pure-1D boundary with slices of a
     ``cubic_spline_1d`` node.
+
+    Inputs named in ``exclude_names`` or marked ``differentiable=True`` (and
+    any subgraph depending on them) are treated as dynamic runtime inputs and
+    are never baked into static spline tables or constant scalar denominators.
     """
     if rcut <= 0.0 or spline_step <= 0.0:
         return program, dict(weight_feeds)

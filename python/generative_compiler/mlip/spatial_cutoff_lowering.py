@@ -701,6 +701,7 @@ def lower_all_pairs_o_n2_to_o_n(
         # so on the E axis these exact-simplify to their off-diagonal constant value.
         if (
             orig_nd.op == "input"
+            and not orig_nd.spec.differentiable
             and orig_nd.attrs.get("name") in wfeeds
             and orig_nd.spec.shape == (match.n_trace_atoms, match.n_trace_atoms)
         ):

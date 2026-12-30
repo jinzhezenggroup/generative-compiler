@@ -31,6 +31,7 @@ from generative_compiler.tensor.ir import (
     input_tensor,
     multiply,
     reduce_sum,
+    runtime_indexed_select,
     sqrt,
 )
 from generative_compiler.tensor.native_jit import compile_and_load
@@ -556,6 +557,17 @@ def test_issue_79_nonzero_force_loss_interpreter_and_native_cpu_jit(
     assert (
         "p_mat" in cuda_bundle.manifest["dynamic_inputs"] and "p_mat" not in cuda_packed
     )
+    # Inspect generated CUDA source to verify no load-time or topo-eval hoisting/caching
+    # runs on trainable parameters (load_weights and topo_eval must launch zero kernels).
+    load_fn = cuda_bundle.cuda_source.split("static int gqc_cuda_load_weights(", 1)[
+        1
+    ].split("ctx->weights_loaded = true;", 1)[0]
+    assert "<<<" not in load_fn
+    assert "cast_f32_to_bf16_vec" not in load_fn
+    topo_fn = cuda_bundle.cuda_source.split("static int gqc_cuda_topo_eval(", 1)[
+        1
+    ].split("return 0;", 1)[0]
+    assert "<<<" not in topo_fn
 
 
 def test_issue_79_array_api_tracer_externalized_trainable_weight() -> None:
@@ -723,3 +735,111 @@ def test_auto_tabulate_1d_skips_differentiable_and_excluded_weights() -> None:
         exclude_names=("w_excl",),
     )
     assert not any(nd.op == "cubic_spline_1d" for nd in tab_e.live_nodes)
+
+
+def test_exclude_names_avoids_synthesized_weight_name_collisions() -> None:
+    """Synthesized w_folded_* and w_auto_rad_spline* names never collide with exclude_names."""
+    u = input_tensor("u", TensorSpec((), dtype="float32", role="input"))
+    x = input_tensor("x", TensorSpec((), dtype="float32", role="input"))
+    folded, folded_feeds = fold_static_weight_subgraphs(
+        Program({"y": multiply(x, multiply(u, u))}),
+        {"u": np.array(3.0, dtype=np.float32)},
+        exclude_names=("w_folded_0",),
+    )
+    assert "w_folded_0" not in folded_feeds
+    assert "w_folded_1" in folded_feeds
+    assert "w_folded_1" in {nd.attrs["name"] for nd in folded.nodes if nd.op == "input"}
+
+    e_i = Index("e", IndexSpace("_array_extent_8", "matrix", 8))
+    v3_i = Index("v3", IndexSpace("_array_extent_3", "matrix", 3))
+    c4_i = Index("c4", IndexSpace("_array_extent_4", "matrix", 4))
+    ev = input_tensor(
+        "edge_vec", TensorSpec((e_i, v3_i), dtype="float32", role="input")
+    )
+    r = sqrt(reduce_sum(multiply(ev, ev), (1,)))
+    w_rad = input_tensor("w_rad", TensorSpec((c4_i,), dtype="float32", role="input"))
+    tab_prog, tab_feeds = auto_tabulate_1d_radial_subgraphs(
+        Program({"out": exp(einsum("e,c->ec", r, w_rad))}),
+        {"w_rad": np.array([0.2, 0.4, 0.6, 0.8], dtype=np.float32)},
+        rcut=5.0,
+        exclude_names=("w_auto_rad_spline",),
+    )
+    assert "w_auto_rad_spline" not in tab_feeds
+    assert "w_auto_rad_spline_1" in tab_feeds
+    assert "w_auto_rad_spline_1" in {
+        nd.attrs["name"] for nd in tab_prog.nodes if nd.op == "input"
+    }
+
+
+def test_cuda_topo_eval_does_not_hoist_trainable_type_embedding() -> None:
+    """dst_type lookup into trainable type_emb or (type_emb*type_emb) stays out of cuda_topo_eval."""
+    n_i = Index("n", IndexSpace("_array_extent_64", "matrix", 64))
+    t_i = Index("t", IndexSpace("_array_extent_4", "matrix", 4))
+    d_i = Index("d", IndexSpace("_array_extent_64", "matrix", 64))
+    k_i = Index("k", IndexSpace("_array_extent_64", "matrix", 64))
+
+    dst_type = input_tensor("dst_type", TensorSpec((n_i,), dtype="int64", role="input"))
+    w_proj = input_tensor(
+        "w_proj", TensorSpec((d_i, k_i), dtype="float32", role="input")
+    )
+    type_emb = input_tensor(
+        "type_emb",
+        TensorSpec((t_i, d_i), dtype="float32", role="parameter", differentiable=True),
+    )
+    type_emb_sq = multiply(type_emb, type_emb)
+    # Disable NodeLocalRegion fusion so the runtime_indexed_select steps are not absorbed
+    # into a fused region and directly exercise topo_invariant_steps classification.
+    direct_sel = runtime_indexed_select(type_emb, ((0, dst_type),), n_i)
+    derived_sel = runtime_indexed_select(type_emb_sq, ((0, dst_type),), n_i)
+    out_direct = einsum("nd,dk->nk", direct_sel, w_proj)
+    out_derived = einsum("nd,dk->nk", derived_sel, w_proj)
+    prog = Program({"out_direct": out_direct, "out_derived": out_derived})
+    w_proj_arr = np.ones((64, 64), dtype=np.float32)
+
+    # 1. Trainable (runtime-supplied) type_emb: omitted from weight_feeds -> MUST NOT hoist
+    #    either type_emb[dst_type] or (type_emb * type_emb)[dst_type] into gqc_cuda_topo_eval!
+    bundle_trainable = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes={"dst_type": {0: "N"}},
+        symbol_order=("N",),
+        weight_feeds={"w_proj": w_proj_arr},
+        target="sm_120",
+        enable_node_local_fusion=False,
+    )
+    assert isinstance(bundle_trainable, CudaResidentDynamicBundle)
+    assert "type_emb" in bundle_trainable.manifest["dynamic_inputs"]
+    topo_trainable = bundle_trainable.cuda_source.split(
+        "static int gqc_cuda_topo_eval(", 1
+    )[1].split("return 0;", 1)[0]
+    assert "<<<" not in topo_trainable
+    load_trainable = bundle_trainable.cuda_source.split(
+        "static int gqc_cuda_load_weights(", 1
+    )[1].split("ctx->weights_loaded = true;", 1)[0]
+    assert "<<<" not in load_trainable
+
+    # 2. Frozen (inference) type_emb in weight_feeds: MUST still hoist into gqc_cuda_topo_eval
+    #    so inference keeps zero performance regression.
+    type_emb_frozen = input_tensor(
+        "type_emb",
+        TensorSpec((t_i, d_i), dtype="float32", role="input", differentiable=False),
+    )
+    sel_frozen = runtime_indexed_select(type_emb_frozen, ((0, dst_type),), n_i)
+    out_frozen = einsum("nd,dk->nk", sel_frozen, w_proj)
+    bundle_frozen = compile_dynamic_program(
+        Program({"out": out_frozen}),
+        backend="cuda",
+        dynamic_axes={"dst_type": {0: "N"}},
+        symbol_order=("N",),
+        weight_feeds={
+            "type_emb": np.ones((4, 64), dtype=np.float32),
+            "w_proj": w_proj_arr,
+        },
+        target="sm_120",
+        enable_node_local_fusion=False,
+    )
+    assert isinstance(bundle_frozen, CudaResidentDynamicBundle)
+    topo_frozen = bundle_frozen.cuda_source.split("static int gqc_cuda_topo_eval(", 1)[
+        1
+    ].split("return 0;", 1)[0]
+    assert "<<<" in topo_frozen
