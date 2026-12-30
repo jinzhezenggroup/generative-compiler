@@ -3464,6 +3464,63 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
         wide_work = sum(w for w in step_ws if w >= 16)
         narrow_work = sum(w for w in step_ws if w < 16)
         prefer_w32 = max_inner >= 32 and (max_inner >= 64 or wide_work >= narrow_work)
+
+        # Coalesced SMEM operand staging for NodeLocal einsum contractions:
+        # When an einsum reads an external dynamic float32 tensor on `reg_sym` with
+        # reuse (out_inner * red_end > operand_width), loading that operand directly
+        # inside the contraction loop can cause strided/uncoalesced HBM reads across
+        # lanes. Preloading it once into SMEM with contiguous coalesced loads turns
+        # redundant HBM traffic into L0 SMEM broadcasts whenever it fits in budget.
+        staged_einsum_inputs: dict[int, int] = {}
+        est_nodes_per_blk = 8 if prefer_w32 else 16
+        stage_cursor = (smem_f + 3) & ~3
+        for s_st in active_eval_steps:
+            nd_st = plan.steps[s_st].node
+            if nd_st.op != "einsum" or nd_st.spec.dtype != "float32":
+                continue
+            out_inner_st = int(_sym_product(sym_shapes[s_st]).factor)
+            out_lbls_st = set(nd_st.attrs["output"])
+            red_prod_st = 1
+            seen_red_st: set[int] = set()
+            for ch_st, lbls_st in zip(
+                plan.steps[s_st].inputs, nd_st.attrs["labels"], strict=True
+            ):
+                cs_st = sym_shapes[ch_st]
+                for lb_st, dm_st in zip(lbls_st, cs_st, strict=True):
+                    if lb_st not in out_lbls_st and lb_st not in seen_red_st and dm_st.is_static:
+                        seen_red_st.add(lb_st)
+                        red_prod_st *= int(dm_st.factor)
+            for ch_st in plan.steps[s_st].inputs:
+                if (
+                    ch_st in staged_einsum_inputs
+                    or ch_st in reg.smem_offsets
+                    or ch_st not in dyn_slot_id
+                    or plan.steps[ch_st].virtual
+                    or ch_st in fp16_dyn_steps
+                ):
+                    continue
+                ch_nd = plan.steps[ch_st].node
+                if ch_nd.spec.dtype != "float32":
+                    continue
+                if _leading_sym_axis(sym_shapes[ch_st], reg_sym) != 0:
+                    continue
+                ch_w = int(_sym_product(sym_shapes[ch_st]).factor)
+                if ch_w < 16 or ch_w > 384:
+                    continue
+                if out_inner_st * red_prod_st <= ch_w:
+                    continue
+                aligned_w = (ch_w + 3) & ~3
+                if (stage_cursor + aligned_w) * est_nodes_per_blk * 4 <= target_smem_blk:
+                    staged_einsum_inputs[ch_st] = stage_cursor
+                    stage_cursor += aligned_w
+        if staged_einsum_inputs:
+            smem_f = stage_cursor
+        eff_smem_offsets: dict[int, int] = (
+            {**reg.smem_offsets, **staged_einsum_inputs}
+            if staged_einsum_inputs
+            else dict(reg.smem_offsets)
+        )
+
         if prefer_w32:
             node_w = 32
             if smem_f * 8 * 4 <= target_smem_blk:
@@ -3483,6 +3540,17 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
             nodes_per_blk = 4
         threads_per_blk = nodes_per_blk * node_w
         body_lines: list[str] = []
+        if staged_einsum_inputs:
+            for ch_st, st_off in staged_einsum_inputs.items():
+                sl_st = dyn_slot_id[ch_st]
+                ch_w = int(_sym_product(sym_shapes[ch_st]).factor)
+                off_st = f"__ldg(dyn_offs + {sl_st})" if eff_use_offs_ptr else f"dyn_off_{sl_st}"
+                body_lines.append(
+                    f"  for (unsigned int j = static_cast<unsigned int>(l_lane); j < {ch_w}u; j += kNodeW) {{\n"
+                    f"    sm_node[{st_off} + j] = __ldg(reinterpret_cast<const float*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j);\n"
+                    f"  }}"
+                )
+            body_lines.append("  __syncwarp(node_mask);")
 
         # Exact SMEM-interval data-hazard analysis (RAW / WAR / WAW): emit
         # __syncwarp(node_mask) ONLY before a step that actually depends on or
@@ -4022,7 +4090,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                 sh_e = sym_shapes[s]
                 eff_e = (
                     (SymDim(None, sh_e[0].factor), *sh_e[1:])
-                    if (sh_e and sh_e[0].sym == "N")
+                    if (sh_e and sh_e[0].sym == reg_sym)
                     else sh_e
                 )
                 domains_e: dict[int, SymDim] = {}
@@ -4030,7 +4098,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                     cs_e = sym_shapes[ch_e]
                     eff_ce = (
                         (SymDim(None, cs_e[0].factor), *cs_e[1:])
-                        if (cs_e and cs_e[0].sym == "N")
+                        if (cs_e and cs_e[0].sym == reg_sym)
                         else cs_e
                     )
                     for lbl_e, dim_e in zip(lbls_e, eff_ce, strict=True):
@@ -4070,7 +4138,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                         cs_e = sym_shapes[ch_e]
                         eff_ce = (
                             (SymDim(None, cs_e[0].factor), *cs_e[1:])
-                            if (cs_e and cs_e[0].sym == "N")
+                            if (cs_e and cs_e[0].sym == reg_sym)
                             else cs_e
                         )
                         flat_ce = _cuda_sym_flat(
@@ -4090,9 +4158,9 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                                 static_offsets=static_offsets,
                                 table_offsets=table_offsets,
                                 dyn_slot_id=dyn_slot_id,
-                                smem_offsets=reg.smem_offsets,
+                                smem_offsets=eff_smem_offsets,
                                 node_var="node_i",
-                                node_sym="N",
+                                node_sym=reg_sym,
                                 node_invariant_widths=node_invariant_widths,
                                 use_dyn_offs_ptr=eff_use_offs_ptr,
                                 smem_inlines=reg.smem_inlines,
@@ -4173,7 +4241,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                 table_offsets=table_offsets,
                 mutable_static_steps=mutable_static_steps,
                 dyn_slot_id=dyn_slot_id,
-                smem_offsets=reg.smem_offsets,
+                smem_offsets=eff_smem_offsets,
                 node_var="node_i",
                 node_sym=reg_sym,
                 node_invariant_widths=node_invariant_widths,
@@ -5918,9 +5986,42 @@ __global__ void __launch_bounds__(256) {kname_r}(
         sym_params = "".join(f", int64_t sym{k}" for k in range(len(sym_order)))
         sym_args = "".join(f", ctx->sym_extents[{k}]" for k in range(len(sym_order)))
         is_node_inv = i in node_invariant_widths
+        # For standalone dynamic kernels whose leading axis is a single dynamic
+        # symbol (e.g. `(E, W)` or `(N, W)`), decompose `idx` into `(row_i, j)`
+        # using fast 32-bit unsigned division when `count <= INT32_MAX` so all
+        # inner coordinate arithmetic uses 32-bit integer ops + `__ldg` loads.
+        lead_sym_g = total_sym.sym if (not is_node_inv and total_sym.sym is not None) else None
+        inner_w_g = int(total_sym.factor)
+        can_row_decomp = (
+            lead_sym_g is not None
+            and inner_w_g >= 1
+            and _leading_sym_axis(sym_shapes[i], lead_sym_g) == 0
+            and all(d.is_static for d in sym_shapes[i][1:])
+            and step.node.op != "reduce"
+        )
+        if can_row_decomp:
+            for d_chk in (i, *_collect_virtual_deps(plan, i)):
+                st_chk = plan.steps[d_chk]
+                for inp_p, ch_chk in enumerate(st_chk.inputs):
+                    if inp_p == 0 and st_chk.node.op == "runtime_indexed_select":
+                        if any(dim.sym == lead_sym_g for dim in sym_shapes[ch_chk]):
+                            can_row_decomp = False
+                            break
+                        continue
+                    if plan.steps[ch_chk].virtual:
+                        continue
+                    cs_chk = sym_shapes[ch_chk]
+                    if any(dim.sym == lead_sym_g for dim in cs_chk):
+                        if _leading_sym_axis(cs_chk, lead_sym_g) != 0 or not all(
+                            dim.is_static for dim in cs_chk[1:]
+                        ):
+                            can_row_decomp = False
+                            break
+                if not can_row_decomp:
+                    break
         pre_g, val_g = _emit_step_compute_stmt(
             i,
-            "idx",
+            "j" if can_row_decomp else "idx",
             plan=plan,
             sym_shapes=sym_shapes,
             sym_ids=sym_ids,
@@ -5930,8 +6031,8 @@ __global__ void __launch_bounds__(256) {kname_r}(
             mutable_static_steps=mutable_static_steps,
             dyn_slot_id=dyn_slot_id,
             smem_offsets=None,
-            node_var="0LL" if is_node_inv else None,
-            node_sym="N" if is_node_inv else None,
+            node_var="row_i" if can_row_decomp else ("0LL" if is_node_inv else None),
+            node_sym=lead_sym_g if can_row_decomp else ("N" if is_node_inv else None),
             node_invariant_widths=node_invariant_widths,
             fp16_dyn_steps=frozenset(fp16_dyn_steps),
         )
@@ -5942,6 +6043,28 @@ __global__ void __launch_bounds__(256) {kname_r}(
             out_store = f"reinterpret_cast<{ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]})[idx] = {val_g};"
         else:
             out_store = f"reinterpret_cast<{ty}*>(static_arena_mut + {static_offsets[i]}ULL)[idx] = {val_g};"
+        if can_row_decomp:
+            if inner_w_g == 1:
+                decomp_hdr = (
+                    "  const int64_t row_i = idx;\n"
+                    "  const unsigned int j = 0u;\n"
+                )
+            else:
+                decomp_hdr = (
+                    f"  int64_t row_i;\n"
+                    f"  unsigned int j;\n"
+                    f"  if (count <= 2147483647LL) {{\n"
+                    f"    const unsigned int uidx = static_cast<unsigned int>(idx);\n"
+                    f"    const unsigned int urow = uidx / {inner_w_g}u;\n"
+                    f"    row_i = static_cast<int64_t>(urow);\n"
+                    f"    j = uidx - urow * {inner_w_g}u;\n"
+                    f"  }} else {{\n"
+                    f"    row_i = idx / {inner_w_g}LL;\n"
+                    f"    j = static_cast<unsigned int>(idx - row_i * {inner_w_g}LL);\n"
+                    f"  }}\n"
+                )
+        else:
+            decomp_hdr = ""
         kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {kname}(
     int64_t count,
@@ -5950,7 +6073,7 @@ __global__ void __launch_bounds__(256) {kname}(
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= count) return;
-  {chr(10).join("  " + p for p in pre_g)}
+{decomp_hdr}  {chr(10).join("  " + p for p in pre_g)}
   {out_store}
 }}
 """)

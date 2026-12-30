@@ -45,6 +45,9 @@ def _tensor_ir_decompositions(torch: typing.Any) -> dict[typing.Any, typing.Any]
 
     decomps = dict(core_aten_decompositions())
     decomps.pop(torch.ops.aten.stack.default, None)
+    # Preserve logaddexp directly so CoreAtenFxLowerer emits overflow-safe float
+    # TensorIR instead of PyTorch's bool-mask decomposition.
+    decomps.pop(torch.ops.aten.logaddexp.default, None)
     # TensorIR differentiates after tracing. Decomposing detach to alias loses
     # the gradient boundary before CoreAtenFxLowerer can see it.
     decomps.pop(torch.ops.aten.detach.default, None)
@@ -399,6 +402,8 @@ class CoreAtenFxLowerer:
             ):
                 return args[0] * args[1]
             a, b = self._promote_bin(args[0], args[1])
+            if str(a.dtype) == "bool" and str(b.dtype) == "bool":
+                return tr.logical_and(a, b)
             return a * b
 
         if name in ("aten.div.Tensor", "aten.div_.Tensor", "aten.div.Scalar", "aten.div_.Scalar"):

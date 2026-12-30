@@ -372,8 +372,24 @@ def _is_node_local_step(
     out_sym_ax = _leading_sym_axis(ss, node_sym)
     if out_sym_ax is None:
         return False
-    # Check transitive virtual inputs & materialized operands.
-    all_to_check = [i, *_collect_virtual_deps(plan, i)]
+    # Check transitive virtual inputs & materialized operands, stopping before
+    # `inputs[0]` of `runtime_indexed_select` (the indexed table on another
+    # symbol, which is validated explicitly in the `runtime_indexed_select` branch).
+    all_to_check: list[int] = []
+    _chk_seen: set[int] = set()
+    _chk_stack = [i]
+    while _chk_stack:
+        cur_chk = _chk_stack.pop()
+        if cur_chk in _chk_seen:
+            continue
+        _chk_seen.add(cur_chk)
+        all_to_check.append(cur_chk)
+        cur_st = plan.steps[cur_chk]
+        for inp_pos, ch_chk in enumerate(cur_st.inputs):
+            if inp_pos == 0 and cur_st.node.op == "runtime_indexed_select":
+                continue
+            if plan.steps[ch_chk].virtual:
+                _chk_stack.append(ch_chk)
     for idx in all_to_check:
         nd = plan.steps[idx].node
         if nd.op in (
@@ -396,21 +412,28 @@ def _is_node_local_step(
         ):
             return False
         if nd.op == "runtime_indexed_select":
-            # Allowed when gathering from a static table OR a materialized dynamic
-            # table on another symbol (e.g. (N, W) indexed by (E,) dst_idx/src_idx),
-            # provided every dynamic axis of the table is covered by 1D node_sym maps.
+            # Allowed when gathering from a static table OR a dynamic table (or virtual
+            # view such as transpose/reshape/slice thereof) on another symbol (e.g.
+            # `(N, W)` or transposed `(K, N, W)` indexed by `(E,)` dst_idx/src_idx),
+            # provided every dynamic axis of the table is covered by 1D node_sym maps
+            # and no transitive source tensor carries `node_sym`.
             src_step_sel = plan.steps[idx].inputs[0]
             src_s = sym_shapes[src_step_sel]
             sel_axes = set(nd.attrs["axes"])
             if not all(d.is_static for d in src_s):
-                if plan.steps[src_step_sel].virtual:
-                    return False
                 if any(
                     not d.is_static and ax not in sel_axes for ax, d in enumerate(src_s)
                 ):
                     return False
                 if any(d.sym == node_sym for d in src_s):
                     return False
+                if plan.steps[src_step_sel].virtual:
+                    for v_dep in (src_step_sel, *_collect_virtual_deps(plan, src_step_sel)):
+                        for v_ch in plan.steps[v_dep].inputs:
+                            if not plan.steps[v_ch].virtual and any(
+                                d.sym == node_sym for d in sym_shapes[v_ch]
+                            ):
+                                return False
             if any(
                 sym_shapes[m] != (SymDim(node_sym, 1),)
                 for m in plan.steps[idx].inputs[1:]
@@ -858,10 +881,31 @@ def _plan_node_local_regions(
                     )
                 )
 
+    _HARD_CHAIN_BREAK_OPS = frozenset(
+        (
+            "runtime_indexed_scatter_add",
+            "runtime_indexed_max",
+            "runtime_cartesian_scatter_add",
+            "runtime_segment_sum",
+            "runtime_segment_broadcast",
+            "grouped_einsum",
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+            "conv_nd",
+            "conv_nd_transpose",
+            "fft",
+            "ifft",
+        )
+    )
+    skipped_since_last = False
     for i, st in enumerate(plan.steps):
-        if i in barriers:
+        if i in barriers or i in gemm_steps:
             _finalize(cur_chain)
             cur_chain = []
+            skipped_since_last = False
             continue
         if st.virtual or i in absorbed or i in uniform_constants:
             continue
@@ -876,26 +920,47 @@ def _plan_node_local_regions(
                 chain_start = cur_chain[0]
                 chain_set = set(cur_chain)
                 breaks_causal = False
+                reads_chain = False
                 for d in (i, *_collect_virtual_deps(plan, i)):
                     for ch in plan.steps[d].inputs:
-                        if (
-                            not plan.steps[ch].virtual
-                            and ch not in uniform_constants
-                            and plan.steps[ch].node.op not in ("input", "constant")
-                            and ch >= chain_start
-                            and ch not in chain_set
-                        ):
-                            breaks_causal = True
-                            break
+                        if not plan.steps[ch].virtual:
+                            if ch in chain_set:
+                                reads_chain = True
+                            elif (
+                                ch not in uniform_constants
+                                and plan.steps[ch].node.op not in ("input", "constant")
+                                and ch >= chain_start
+                            ):
+                                breaks_causal = True
+                                break
                     if breaks_causal:
                         break
-                if breaks_causal:
+                # When unrelated non-eligible steps (e.g. interleaved ops on another
+                # dynamic symbol) appeared since the previous chain step, fuse `i`
+                # across them only if `i` directly consumes `cur_chain` (eliminating
+                # the intermediate HBM round-trip without pulling unrelated future
+                # work ahead of its consumers).
+                if breaks_causal or (skipped_since_last and not reads_chain):
                     _finalize(cur_chain)
                     cur_chain = []
             cur_chain.append(i)
+            skipped_since_last = False
         else:
-            _finalize(cur_chain)
-            cur_chain = []
+            # Cross-symbol scatters/solvers or steps on the SAME symbol (e.g. fp64
+            # casts or wide contractions) remain hard boundaries; unrelated steps on
+            # other symbols / static metadata may be bridged for producer-consumer
+            # fusion within a bounded window.
+            is_same_sym = _leading_sym_axis(sym_shapes[i], node_sym) is not None
+            if (
+                st.node.op in _HARD_CHAIN_BREAK_OPS
+                or is_same_sym
+                or (cur_chain and (i - cur_chain[-1]) > 48)
+            ):
+                _finalize(cur_chain)
+                cur_chain = []
+                skipped_since_last = False
+            elif cur_chain:
+                skipped_since_last = True
     _finalize(cur_chain)
     return regions
 
