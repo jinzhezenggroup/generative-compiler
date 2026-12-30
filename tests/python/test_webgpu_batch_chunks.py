@@ -16,6 +16,7 @@ from generative_compiler.tensor import (
     WEBGPU_U32_MAX,
     Index,
     IndexSpace,
+    Node,
     Program,
     TensorSpec,
     WebGPUDeviceCapabilities,
@@ -32,15 +33,20 @@ from generative_compiler.tensor import (
     input_tensor,
     multiply,
     plan_webgpu_batch_chunks,
+    prove_webgpu_batch_axis_independence,
     reduce_sum,
+    reshape,
     runtime_indexed_scatter_add,
     runtime_indexed_select,
     scatter_add,
     segment_sum,
+    slice_tensor,
     tanh,
+    transpose,
     webgpu_plan_cache_key,
 )
 from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generative_compiler.tensor.dynamic_symbolic import propagate_symbolic_shapes
 from generative_compiler.tensor.webgpu_emit import emit_webgpu_dynamic_bundle
 
 TARGET = cuda_target_info("sm_80")
@@ -264,7 +270,8 @@ def test_odd_tail_chunks_and_host_streaming_parity() -> None:
     # Verify host streaming JS helper and JSON payload round-trip cleanly.
     js_src = plan.host_streaming_js()
     assert "executeChunkPlan" in js_src
-    assert "valid_length" in js_src
+    assert "slot_meta_u32" in js_src
+    assert "paramsStaging" in js_src
     payload = plan.to_payload()
     assert payload["chunked"] is True
     assert len(payload["chunks"]) == 4
@@ -751,27 +758,42 @@ def test_subgroup_reduction_gating_f16_independence_and_cache_keys() -> None:
     assert sg_bundle.wgsl_source.count("(") == sg_bundle.wgsl_source.count(")")
     assert "enable subgroups;" in sg_bundle.wgsl_source
     assert "enable f16;" not in sg_bundle.wgsl_source
-    assert "@builtin(subgroup_size)" in sg_bundle.wgsl_source
-    assert "@builtin(subgroup_invocation_id)" in sg_bundle.wgsl_source
     assert "subgroupAdd(" in sg_bundle.wgsl_source
-    assert (
-        "for (var s: u32 = sg_lane; s < num_sgs; s = s + sg_size)"
-        in sg_bundle.wgsl_source
-    )
+    assert "subgroupElect()" in sg_bundle.wgsl_source
+    assert "atomicAdd(&gqc_sg_count, 1u)" in sg_bundle.wgsl_source
+    assert "atomicStore(&gqc_sg_count, 0u)" in sg_bundle.wgsl_source
+    assert "atomicLoad(&gqc_sg_count)" in sg_bundle.wgsl_source
+    # Must NOT rely on non-portable linear tid/sg_size or sg_lane == 0u assumptions.
+    assert "tid / sg_size" not in sg_bundle.wgsl_source
+    assert "sg_lane == 0u" not in sg_bundle.wgsl_source
     assert sg_bundle.plan_json["uses_subgroups"] is True
     assert sg_bundle.plan_json["uses_f16"] is False
+    assert sg_bundle.plan_json["max_workgroup_bytes"] == 132
     assert sg_bundle.plan_json["dispatches"][0]["kind"] == "subgroup_reduction"
 
-    # 4. Standalone subgroupMax / portable max reduction generator.
+    # 4. Standalone subgroupMax / portable max reduction generator (incl. small wg_size < sg_size).
     sg_max_wgsl = emit_webgpu_reduction_wgsl("max", capabilities=sg_caps)
     assert "enable subgroups;" in sg_max_wgsl
     assert "subgroupMax(" in sg_max_wgsl
+    assert "subgroupElect()" in sg_max_wgsl
+    assert "atomicAdd(&gqc_sg_count, 1u)" in sg_max_wgsl
+    assert "tid / sg_size" not in sg_max_wgsl
+    assert "sg_lane == 0u" not in sg_max_wgsl
+    assert "out_idx >= valid_len" not in sg_max_wgsl
     assert "enable f16;" not in sg_max_wgsl
     assert sg_max_wgsl.count("{") == sg_max_wgsl.count("}")
+
+    sg_small_wg = emit_webgpu_reduction_wgsl(
+        "sum", capabilities=sg_caps, workgroup_size=16
+    )
+    assert "subgroupElect()" in sg_small_wg
+    assert "array<f32, 4>" in sg_small_wg
+    assert sg_small_wg.count("{") == sg_small_wg.count("}")
 
     base_max_wgsl = emit_webgpu_reduction_wgsl("max", capabilities=base_caps)
     assert "enable subgroups;" not in base_max_wgsl
     assert "subgroupMax" not in base_max_wgsl
+    assert "out_idx >= valid_len" not in base_max_wgsl
     assert "workgroupBarrier();" in base_max_wgsl
 
     # 5. shader_f16 is independent: enabling it never forces enable f16 or subgroups.
@@ -851,6 +873,20 @@ def test_subgroup_reduction_gating_f16_independence_and_cache_keys() -> None:
     k_ext = webgpu_plan_cache_key(
         prog, bound_extents={"N": 101}, limits=lim_a, capabilities=base_caps
     )
+    k_max_chunk_10 = webgpu_plan_cache_key(
+        prog,
+        bound_extents={"N": 100},
+        limits=lim_a,
+        capabilities=base_caps,
+        max_chunk_rows=10,
+    )
+    k_max_chunk_20 = webgpu_plan_cache_key(
+        prog,
+        bound_extents={"N": 100},
+        limits=lim_a,
+        capabilities=base_caps,
+        max_chunk_rows=20,
+    )
 
     assert k_base == k_base_repeat
     distinct_keys = {
@@ -861,8 +897,18 @@ def test_subgroup_reduction_gating_f16_independence_and_cache_keys() -> None:
         k_lim_b,
         k_lim_c,
         k_ext,
+        k_max_chunk_10,
+        k_max_chunk_20,
     }
-    assert len(distinct_keys) == 7
+    assert len(distinct_keys) == 9
+
+    plan_cap_none = plan_webgpu_batch_chunks(
+        prog, {"N": 100}, limits=lim_a, capabilities=base_caps
+    )
+    plan_cap_10 = plan_webgpu_batch_chunks(
+        prog, {"N": 100}, limits=lim_a, capabilities=base_caps, max_chunk_rows=10
+    )
+    assert plan_cap_none.cache_key != plan_cap_10.cache_key
 
     # 8. Pre-emitted subgroup bundle requires subgroups=True on target device and chunks cleanly.
     with pytest.raises(WebGPULimitError) as cap_exc:
@@ -938,3 +984,317 @@ def test_webgpu_chunk_planner_is_numpy_free() -> None:
         timeout=30,
     )
     assert proc.returncode == 0, f"NumPy-free check failed:\n{proc.stderr}"
+
+
+def test_transpose_batch_preserving_and_batch_moving_regression() -> None:
+    """Regression #1: transpose reads node.attrs['axes'] cleanly without KeyError."""
+    n = _idx("n", 4, space_name="N", kind="batch")
+    a = _idx("a", 3, space_name="A", kind="matrix")
+    b = _idx("b", 5, space_name="B", kind="matrix")
+    x3 = input_tensor("x", TensorSpec((n, a, b), dtype="float32", role="input"))
+    t_keep = transpose(x3, (0, 2, 1))
+    prog_keep = Program({"y": multiply(t_keep, t_keep)})
+
+    tight_limits = WebGPUDeviceLimits(
+        max_storage_buffer_binding_size=4096,
+        max_buffer_size=8192,
+    )
+    plan_keep = plan_webgpu_batch_chunks(
+        prog_keep,
+        {"N": 90},
+        limits=tight_limits,
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+    )
+    assert plan_keep.chunked is True
+    assert plan_keep.independence_proof is not None
+    assert plan_keep.independence_proof.splittable is True
+    _assert_all_chunk_limits(plan_keep)
+
+    rng = np.random.default_rng(11)
+    x_arr = rng.standard_normal((90, 3, 5)).astype(np.float32)
+    sim = execute_webgpu_batch_chunks_reference(
+        prog_keep,
+        plan_keep,
+        {"x": x_arr},
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+    )
+    expected = np.transpose(x_arr, (0, 2, 1)) ** 2
+    np.testing.assert_array_equal(sim.outputs["y"], expected)
+
+    # Batch-moving transpose (1, 0): must emit cleanly (no KeyError), fit unchunked
+    # when small, and reject chunking when output batch axis != 0.
+    f = _idx("f", 8, space_name="F", kind="matrix")
+    x2 = input_tensor("x", TensorSpec((n, f), dtype="float32", role="input"))
+    prog_move = Program({"y": transpose(x2, (1, 0))})
+    plan_move_fits = plan_webgpu_batch_chunks(
+        prog_move,
+        {"N": 8},
+        limits=WebGPUDeviceLimits(),
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+    )
+    assert plan_move_fits.chunked is False
+
+    with pytest.raises(WebGPULimitError) as move_exc:
+        plan_webgpu_batch_chunks(
+            prog_move,
+            {"N": 200},
+            limits=WebGPUDeviceLimits(
+                max_storage_buffer_binding_size=2048, max_buffer_size=4096
+            ),
+            dynamic_axes={"x": {0: "N"}},
+            symbol_order=("N",),
+        )
+    assert move_exc.value.failing_resource == "batch_axis_independence"
+    assert move_exc.value.independence_proof is not None
+    assert move_exc.value.independence_proof.splittable is False
+
+
+def test_host_streaming_js_slot_meta_params_staging_and_non_f32_transfers() -> None:
+    """Regression #2: slot_meta_u32 per chunk, paramsStaging copy, and host/device encoding."""
+    prog = _mlp_reduce_program(in_f=16, out_f=8, trace_rows=4)
+    limits = WebGPUDeviceLimits(
+        max_storage_buffer_binding_size=16_384,
+        max_buffer_size=32_768,
+    )
+    plan = plan_webgpu_batch_chunks(
+        prog,
+        {"N": 100},
+        limits=limits,
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        static_input_names=("W", "b"),
+        max_chunk_rows=40,
+    )
+    assert plan.chunked is True
+    assert [(c.base_row, c.valid_length) for c in plan.chunks] == [
+        (0, 40),
+        (40, 40),
+        (80, 20),
+    ]
+    # slot_meta_u32 must reflect each chunk's exact valid_length (40 vs 20) and word offsets.
+    assert plan.chunks[0].slot_meta_u32[0] == 40
+    assert plan.chunks[-1].slot_meta_u32[0] == 20
+    for ch in plan.chunks:
+        assert len(ch.slot_meta_u32) >= 4
+        for slot_id, word_off in ch.slot_word_offsets.items():
+            assert ch.slot_meta_u32[1 + slot_id] == word_off
+        assert ch.to_payload()["slot_meta_u32"] == list(ch.slot_meta_u32)
+
+    js = plan.host_streaming_js()
+    # Must upload slotMeta per chunk and copy staged params inside command encoder
+    # instead of calling queue.writeBuffer(buffers.params, ...) inside the pass loop.
+    assert (
+        "device.queue.writeBuffer(buffers.slotMeta, 0, new Uint32Array(chunk.slot_meta_u32));"
+        in js
+    )
+    assert "device.queue.writeBuffer(buffers.paramsStaging, 0, packedParams);" in js
+    assert (
+        "encoder.copyBufferToBuffer(buffers.paramsStaging, paramIdx * 48, buffers.params, 0, 48);"
+        in js
+    )
+    assert "device.queue.writeBuffer(buffers.params," not in js
+    assert "packHostSliceToDevice" in js
+    assert "unpackDeviceSliceToHost" in js
+
+    # Non-32-bit host dtype (float64 -> ds_f32, int64 -> i32, bool -> u32) transfer descriptors.
+    n = _idx("n", 4, space_name="N", kind="batch")
+    f = _idx("f", 4, space_name="F", kind="matrix")
+    x64 = input_tensor("x64", TensorSpec((n, f), dtype="float64", role="input"))
+    prog64 = Program({"y64": multiply(x64, x64)})
+    plan64 = plan_webgpu_batch_chunks(
+        prog64,
+        {"N": 25},
+        dynamic_axes={"x64": {0: "N"}},
+        symbol_order=("N",),
+        max_chunk_rows=10,
+    )
+    tr_in = plan64.chunks[1].input_transfers[0]
+    assert tr_in.dtype == "float64"
+    assert tr_in.device_encoding == "ds_f32"
+    assert tr_in.requires_host_conversion is True
+    assert tr_in.host_itemsize == 8
+    assert tr_in.element_count == 10 * 4
+    assert tr_in.host_byte_offset == 10 * 4 * 8
+    assert tr_in.host_byte_length == 10 * 4 * 8
+    assert tr_in.byte_length == 10 * 4 * 8
+
+
+def test_empty_batch_global_reduction_does_not_skip_or_return_garbage() -> None:
+    """Regression #3: reduce_sum(x, (0,)) at N=0 executes and produces exact zeros."""
+    n = _idx("n", 4, space_name="N", kind="batch")
+    f = _idx("f", 8, space_name="F", kind="matrix")
+    x = input_tensor("x", TensorSpec((n, f), dtype="float32", role="input"))
+    prog = Program({"s": reduce_sum(x, (0,))})
+
+    plan = plan_webgpu_batch_chunks(
+        prog,
+        {"N": 0},
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+    )
+    # Output s has shape (8,) (non-empty!) so 0-dispatch fast path MUST NOT trigger.
+    assert plan.chunked is False
+    assert len(plan.chunks) == 1
+    assert plan.total_dispatches >= 1
+    assert plan.chunks[0].slot_meta_u32[0] == 0
+
+    x_empty = np.empty((0, 8), dtype=np.float32)
+    sim = execute_webgpu_batch_chunks_reference(
+        prog,
+        plan,
+        {"x": x_empty},
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+    )
+    assert sim.chunks_executed == 1
+    assert sim.outputs["s"].shape == (8,)
+    assert sim.outputs["s"].dtype == np.float32
+    np.testing.assert_array_equal(sim.outputs["s"], np.zeros((8,), dtype=np.float32))
+
+
+def test_rank3_subgroup_reduction_and_u32_2d_wg_overflow_check() -> None:
+    """Regressions #5 & #6: rank-3 (N,H,F)->(N,H) subgroup reduction + u32 2D WG overflow."""
+    n = _idx("n", 4, space_name="N", kind="batch")
+    h = _idx("h", 4, space_name="H", kind="matrix")
+    f = _idx("f", 32, space_name="F", kind="matrix")
+    x = input_tensor("x", TensorSpec((n, h, f), dtype="float32", role="input"))
+    prog = Program({"s": reduce_sum(x, (2,))})
+    sg_caps = WebGPUDeviceCapabilities(
+        subgroups=True, subgroup_min_size=4, subgroup_max_size=64
+    )
+
+    plan = plan_webgpu_batch_chunks(
+        prog,
+        {"N": 35},
+        limits=WebGPUDeviceLimits(
+            max_storage_buffer_binding_size=16_384, max_buffer_size=32_768
+        ),
+        capabilities=sg_caps,
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        max_chunk_rows=12,
+    )
+    assert plan.chunked is True
+    assert [(c.base_row, c.valid_length) for c in plan.chunks] == [
+        (0, 12),
+        (12, 12),
+        (24, 11),
+    ]
+    _assert_all_chunk_limits(plan)
+    # Check params_u32 on rank-3 subgroup reduction: out_elems = valid_length * 4!
+    tail_d = plan.chunks[-1].dispatches[0]
+    assert tail_d.kind == "subgroup_reduction"
+    assert tail_d.params_u32[0] == 11 * 4
+    assert tail_d.params_u32[4] == 11
+    assert tail_d.params_u32[5] == 32
+    assert tail_d.params_u32[6] == plan.chunks[-1].slot_word_offsets[0]
+    assert tail_d.params_u32[7] == plan.chunks[-1].slot_word_offsets[1]
+
+    rng = np.random.default_rng(55)
+    x_arr = rng.standard_normal((35, 4, 32)).astype(np.float32)
+    sim = execute_webgpu_batch_chunks_reference(
+        prog,
+        plan,
+        {"x": x_arr},
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+    )
+    np.testing.assert_allclose(
+        sim.outputs["s"], x_arr.sum(axis=2), rtol=1e-5, atol=1e-5
+    )
+
+    # Regression #6: 2D workgroup index gx * gy - 1 > WEBGPU_U32_MAX on reduction dispatch!
+    # With max_wg = 100,000 and out_elems = 4,294,950,000 (<= U32_MAX):
+    # gx = 100,000, gy = 42,950 -> gx * gy - 1 = 4,294,999,999 > WEBGPU_U32_MAX!
+    f1 = _idx("f1", 1, space_name="F1", kind="matrix")
+    x1 = input_tensor("x", TensorSpec((n, f1), dtype="float32", role="input"))
+    prog_red1 = Program({"s": reduce_sum(x1, (1,))})
+    huge_wg_limits = WebGPUDeviceLimits(
+        max_storage_buffer_binding_size=64 * 1024**3,
+        max_buffer_size=64 * 1024**3,
+        max_compute_workgroups_per_dimension=100_000,
+    )
+    from generative_compiler.tensor.webgpu_chunking import _evaluate_chunk
+
+    red_bundle = emit_webgpu_dynamic_bundle(
+        plan_cuda(prog_red1, TARGET, schedule=NO_FUSE_SCHED),
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        capabilities=sg_caps,
+    )
+    # Construct a minimal synthetic plan_json with tiny work slots (so slot checks pass)
+    # and a reduction dispatch whose out_elems = 4,294,950,000 triggers gx * gy - 1 > U32_MAX.
+    synth_plan = dict(red_bundle.plan_json)
+    synth_plan["work_slots"] = []
+    synth_plan["inputs"] = {}
+    synth_plan["outputs"] = {}
+    ev_overflow = _evaluate_chunk(
+        synth_plan,
+        {"N": 4_294_950_000},
+        limits=huge_wg_limits,
+        weights_arena_bytes=16,
+        slot_meta_bytes=16,
+        chunk_index=0,
+        base_row=0,
+        valid_length=4_294_950_000,
+        is_tail=False,
+        batch_symbol="N",
+        input_batch_axes={},
+        output_batch_axes={},
+    )
+    assert ev_overflow.ok is False
+    assert ev_overflow.failure is not None
+    assert ev_overflow.failure.failing_resource == "dispatch_u32_index_range"
+    assert "max 2D workgroup id" in ev_overflow.failure.reason
+
+
+def test_defense_in_depth_floor_round_slice_reshape_and_simulator() -> None:
+    """Regression #8: floor/round in proof, non-batch slice + reshape parity."""
+    n = _idx("n", 4, space_name="N", kind="batch")
+    f = _idx("f", 8, space_name="F", kind="matrix")
+    x = input_tensor("x", TensorSpec((n, f), dtype="float32", role="input"))
+
+    # 1. floor and round are recognized as row-independent elementwise ops in proof.
+    inter_spec = TensorSpec(x.spec.indices, dtype="float32")
+    fl = Node("floor", (x,), inter_spec)
+    rd = Node("round", (fl,), inter_spec)
+    prog_fr = Program({"y": rd})
+    plan_fr = plan_cuda(prog_fr, TARGET, schedule=NO_FUSE_SCHED)
+    sym_shapes_fr, _ = propagate_symbolic_shapes(plan_fr, {"x": {0: "N"}}, ("N",))
+    proof_fr = prove_webgpu_batch_axis_independence(plan_fr, sym_shapes_fr, "N")
+    assert proof_fr.splittable is True
+
+    # 2. Non-batch slice x[:, 2:6] + row-preserving reshape (N, 4) -> (N, 2, 2) chunks & matches CPU!
+    sl = slice_tensor(x, ((0, 4), (2, 6)))
+    d0 = _idx("d0", 2, space_name="D0", kind="matrix")
+    d1 = _idx("d1", 2, space_name="D1", kind="matrix")
+    rs = reshape(sl, (n, d0, d1))
+    prog_sr = Program({"y": multiply(rs, rs)})
+
+    plan_sr = plan_webgpu_batch_chunks(
+        prog_sr,
+        {"N": 50},
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        max_chunk_rows=17,
+    )
+    assert plan_sr.chunked is True
+    assert [(c.base_row, c.valid_length) for c in plan_sr.chunks] == [
+        (0, 17),
+        (17, 17),
+        (34, 16),
+    ]
+    rng = np.random.default_rng(77)
+    x_arr = rng.standard_normal((50, 8)).astype(np.float32)
+    sim = execute_webgpu_batch_chunks_reference(
+        prog_sr,
+        plan_sr,
+        {"x": x_arr},
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+    )
+    expected = x_arr[:, 2:6].reshape(50, 2, 2) ** 2
+    np.testing.assert_array_equal(sim.outputs["y"], expected)

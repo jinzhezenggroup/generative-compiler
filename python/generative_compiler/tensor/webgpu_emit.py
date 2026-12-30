@@ -1543,37 +1543,25 @@ def _emit_cooperative_reduce_kernel(
 
     reduce_total_dim = _sym_product([d for d, _ in red_spans])
     ep = f"gqc_step_{step_idx}"
-    lines: list[str] = []
+    lines: list[str] = [
+        "@compute @workgroup_size(128, 1, 1)",
+        f"fn {ep}(",
+        "  @builtin(workgroup_id) wg_id: vec3<u32>,",
+        "  @builtin(local_invocation_id) lid: vec3<u32>,",
+        ") {",
+        "  let out_idx: u32 = wg_id.y * params.u1 + wg_id.x;",
+        "  if (out_idx >= params.u0) { return; }",
+        "  let tid: u32 = lid.x;",
+    ]
     if use_subgroups:
         lines.extend(
             [
-                "@compute @workgroup_size(128, 1, 1)",
-                f"fn {ep}(",
-                "  @builtin(workgroup_id) wg_id: vec3<u32>,",
-                "  @builtin(local_invocation_id) lid: vec3<u32>,",
-                "  @builtin(subgroup_invocation_id) sg_lane: u32,",
-                "  @builtin(subgroup_size) sg_size: u32,",
-                ") {",
+                "  if (tid == 0u) {",
+                "    atomicStore(&gqc_sg_count, 0u);",
+                "  }",
+                "  workgroupBarrier();",
             ]
         )
-    else:
-        lines.extend(
-            [
-                "@compute @workgroup_size(128, 1, 1)",
-                f"fn {ep}(",
-                "  @builtin(workgroup_id) wg_id: vec3<u32>,",
-                "  @builtin(local_invocation_id) lid: vec3<u32>,",
-                ") {",
-            ]
-        )
-
-    lines.extend(
-        [
-            "  let out_idx: u32 = wg_id.y * params.u1 + wg_id.x;",
-            "  if (out_idx >= params.u0) { return; }",
-            "  let tid: u32 = lid.x;",
-        ]
-    )
     lines.extend(z_stmts)
     if base_expr != "0u":
         lines.append(f"  let r_base: u32 = {base_expr};")
@@ -1627,19 +1615,24 @@ def _emit_cooperative_reduce_kernel(
         lines.extend(
             [
                 "  let sg_sum: f32 = subgroupAdd(local_acc);",
-                "  let sg_id: u32 = tid / sg_size;",
-                "  let num_sgs: u32 = (128u + sg_size - 1u) / sg_size;",
-                "  if (sg_lane == 0u) {",
-                "    gqc_sg_partials[sg_id] = sg_sum;",
+                "  if (subgroupElect()) {",
+                "    let slot: u32 = atomicAdd(&gqc_sg_count, 1u);",
+                "    gqc_sg_partials[slot] = sg_sum;",
                 "  }",
                 "  workgroupBarrier();",
-                "  var stage2: f32 = 0.0;",
-                "  for (var s: u32 = sg_lane; s < num_sgs; s = s + sg_size) {",
-                "    stage2 = stage2 + gqc_sg_partials[s];",
+                "  let num_sgs: u32 = atomicLoad(&gqc_sg_count);",
+                "  if (tid < 32u && tid >= num_sgs) {",
+                "    gqc_sg_partials[tid] = 0.0;",
                 "  }",
-                "  let total: f32 = subgroupAdd(stage2);",
+                "  workgroupBarrier();",
+                "  for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {",
+                "    if (tid < stride) {",
+                "      gqc_sg_partials[tid] = gqc_sg_partials[tid] + gqc_sg_partials[tid + stride];",
+                "    }",
+                "    workgroupBarrier();",
+                "  }",
                 "  if (tid == 0u) {",
-                f"    work_arena[slot_meta[{out_meta_idx}u] + out_idx] = bitcast<u32>(total);",
+                f"    work_arena[slot_meta[{out_meta_idx}u] + out_idx] = bitcast<u32>(gqc_sg_partials[0u]);",
                 "  }",
                 "}",
             ]
@@ -2260,6 +2253,7 @@ def emit_webgpu_dynamic_bundle(
                 uses_subgroups = True
             else:
                 uses_workgroup_reduce = True
+            child_step = step.inputs[0]
             dispatches.append(
                 {
                     "kind": "subgroup_reduction"
@@ -2270,8 +2264,10 @@ def emit_webgpu_dynamic_bundle(
                     "step": i,
                     "total": _sym_dim_json(total_dim, sym_ids),
                     "reduce_len": _sym_dim_json(reduce_total_dim, sym_ids),
+                    "in_slot": work_slot_id.get(child_step),
+                    "out_slot": out_slot,
                     "workgroup_size": 128,
-                    "workgroup_bytes": 128 if use_sg_here else 512,
+                    "workgroup_bytes": 132 if use_sg_here else 512,
                     "uses_subgroups": use_sg_here,
                 }
             )
@@ -2414,7 +2410,10 @@ def emit_webgpu_dynamic_bundle(
     if uses_shared_gemm:
         main_module_parts.append(_WGSL_SHARED_GEMM_F32)
     if uses_subgroups:
-        main_module_parts.append("var<workgroup> gqc_sg_partials: array<f32, 32>;\n")
+        main_module_parts.append(
+            "var<workgroup> gqc_sg_partials: array<f32, 32>;\n"
+            "var<workgroup> gqc_sg_count: atomic<u32>;\n"
+        )
     if uses_workgroup_reduce:
         main_module_parts.append("var<workgroup> gqc_red_smem: array<f32, 128>;\n")
     main_module_parts.extend(main_readers)
@@ -2470,7 +2469,7 @@ def emit_webgpu_dynamic_bundle(
     max_workgroup_bytes = max(
         (4096 if uses_shared_gemm else 0),
         (512 if uses_workgroup_reduce else 0),
-        (128 if uses_subgroups else 0),
+        (132 if uses_subgroups else 0),
     )
     plan_json: dict[str, typing.Any] = {
         "format": "gqc-webgpu-tensorir-v1",

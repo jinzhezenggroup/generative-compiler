@@ -107,6 +107,8 @@ _ELEMENTWISE_OPS = frozenset(
         "cast",
         "stop_gradient",
         "where",
+        "floor",
+        "round",
         "logical_not",
         "logical_and",
         "logical_or",
@@ -115,6 +117,19 @@ _ELEMENTWISE_OPS = frozenset(
         *BINARY_TRANSCENDENTALS,
     )
 )
+
+_HOST_DTYPE_ITEMSIZE: dict[str, int] = {
+    "float32": 4,
+    "float64": 8,
+    "int64": 8,
+    "bool": 1,
+}
+_DEVICE_DTYPE_ENCODING: dict[str, str] = {
+    "float32": "f32",
+    "float64": "ds_f32",
+    "int64": "i32",
+    "bool": "u32",
+}
 
 _DEFAULT_WEBGPU_PLAN_TARGET = cuda_target_info("sm_80")
 _DEFAULT_WEBGPU_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=True)
@@ -402,7 +417,14 @@ class WebGPULimitError(ValueError):
 
 @dataclass(frozen=True)
 class WebGPUChunkBufferTransfer:
-    """Host <-> GPU streaming slice descriptor for one input or output in a chunk."""
+    """Host <-> GPU streaming slice descriptor for one input or output in a chunk.
+
+    Separates host byte layout (``host_itemsize``, ``host_byte_offset``,
+    ``host_byte_length``) from packed WGSL device storage bytes
+    (``byte_length``, ``device_encoding``) so non-32-bit host dtypes
+    (``float64`` -> ``ds_f32``, ``int64`` -> ``i32``, ``bool`` -> ``u32``)
+    declare explicit conversion requirements rather than raw byte copies.
+    """
 
     name: str
     slot: int
@@ -410,9 +432,14 @@ class WebGPUChunkBufferTransfer:
     batch_axis: int | None
     base_row: int
     valid_length: int
+    element_count: int
+    host_itemsize: int
     host_byte_offset: int
+    host_byte_length: int
     byte_length: int
     arena_byte_offset: int
+    device_encoding: str = "f32"
+    requires_host_conversion: bool = False
     staging_byte_offset: int | None = None
 
     def to_payload(self) -> dict[str, typing.Any]:
@@ -423,9 +450,14 @@ class WebGPUChunkBufferTransfer:
             "batch_axis": self.batch_axis,
             "base_row": self.base_row,
             "valid_length": self.valid_length,
+            "element_count": self.element_count,
+            "host_itemsize": self.host_itemsize,
             "host_byte_offset": self.host_byte_offset,
+            "host_byte_length": self.host_byte_length,
             "byte_length": self.byte_length,
             "arena_byte_offset": self.arena_byte_offset,
+            "device_encoding": self.device_encoding,
+            "requires_host_conversion": self.requires_host_conversion,
             "staging_byte_offset": self.staging_byte_offset,
         }
 
@@ -479,6 +511,7 @@ class WebGPUBatchChunk:
     total_device_bytes: int
     slot_byte_offsets: dict[int, int]
     slot_word_offsets: dict[int, int]
+    slot_meta_u32: tuple[int, ...]
     input_transfers: tuple[WebGPUChunkBufferTransfer, ...]
     output_transfers: tuple[WebGPUChunkBufferTransfer, ...]
     dispatches: tuple[WebGPUChunkDispatch, ...]
@@ -502,6 +535,7 @@ class WebGPUBatchChunk:
             "slot_word_offsets": {
                 str(k): v for k, v in sorted(self.slot_word_offsets.items())
             },
+            "slot_meta_u32": list(self.slot_meta_u32),
             "input_transfers": [t.to_payload() for t in self.input_transfers],
             "output_transfers": [t.to_payload() for t in self.output_transfers],
             "dispatches": [d.to_payload() for d in self.dispatches],
@@ -563,36 +597,110 @@ class WebGPUBatchChunkPlan:
         }
 
     def host_streaming_js(self) -> str:
-        """Emit a compact JS/WebGPU host streaming loop descriptor for this plan.
+        """Emit a WebGPU JS host streaming loop descriptor for this chunk plan.
 
-        Uploads ``weights_arena`` once, allocates one reusable ``work_arena`` and
-        readback staging buffer sized for the peak chunk, and streams each
-        ``(base_row, valid_length)`` chunk with per-dispatch ``StepParams``
-        encoding ``base_row`` / ``valid_length`` so odd tails never touch OOB rows.
+        Key WebGPU runtime invariants enforced by this loop:
+        - ``weights_arena`` stays immutable and resident across all chunks.
+        - Per-chunk ``chunk.slot_meta_u32`` (encoding ``valid_length`` and
+          repacked slot word offsets) is uploaded to ``buffers.slotMeta``
+          before dispatching each chunk so odd tails read exact extents.
+        - Per-dispatch ``StepParams`` (12 x ``u32`` = 48 B) are packed into
+          ``buffers.paramsStaging`` once per chunk and copied into
+          ``buffers.params`` via ``encoder.copyBufferToBuffer`` before each
+          compute pass (avoiding ``queue.writeBuffer`` races inside one
+          submitted ``GPUCommandEncoder``).
+        - Host slices respect ``host_byte_offset`` / ``host_byte_length`` and
+          explicitly convert non-32-bit host dtypes (``ds_f32``, ``i32``,
+          ``u32``) while zero-copying native ``f32`` slices.
         """
         return (
             "// GQC WebGPU host-streamed batch chunk executor\n"
             f"// cache_key: {self.cache_key}\n"
             f"// chunked: {str(self.chunked).lower()}, total_rows: {self.total_rows}, "
             f"chunk_size: {self.chunk_size}, num_chunks: {len(self.chunks)}\n"
+            "function packHostSliceToDevice(tr, hostBytes) {\n"
+            "  const raw = hostBytes.subarray(tr.host_byte_offset, tr.host_byte_offset + tr.host_byte_length);\n"
+            "  if (!tr.requires_host_conversion) return raw;\n"
+            "  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);\n"
+            "  const out = new ArrayBuffer(tr.byte_length);\n"
+            "  const outU32 = new Uint32Array(out);\n"
+            "  const outF32 = new Float32Array(out);\n"
+            "  const outI32 = new Int32Array(out);\n"
+            "  if (tr.device_encoding === 'ds_f32') {\n"
+            "    for (let i = 0; i < tr.element_count; i++) {\n"
+            "      const v = dv.getFloat64(i * 8, true);\n"
+            "      const hi = Math.fround(v);\n"
+            "      outF32[2 * i] = hi;\n"
+            "      outF32[2 * i + 1] = Math.fround(v - hi);\n"
+            "    }\n"
+            "  } else if (tr.device_encoding === 'i32') {\n"
+            "    for (let i = 0; i < tr.element_count; i++) {\n"
+            "      outI32[i] = Number(dv.getBigInt64(i * 8, true));\n"
+            "    }\n"
+            "  } else if (tr.device_encoding === 'u32') {\n"
+            "    for (let i = 0; i < tr.element_count; i++) {\n"
+            "      outU32[i] = raw[i] ? 1 : 0;\n"
+            "    }\n"
+            "  }\n"
+            "  return new Uint8Array(out);\n"
+            "}\n"
+            "function unpackDeviceSliceToHost(tr, deviceBytes, hostBytes) {\n"
+            "  if (!tr.requires_host_conversion) {\n"
+            "    hostBytes.set(deviceBytes, tr.host_byte_offset);\n"
+            "    return;\n"
+            "  }\n"
+            "  const srcDv = new DataView(deviceBytes.buffer, deviceBytes.byteOffset, deviceBytes.byteLength);\n"
+            "  const dstDv = new DataView(hostBytes.buffer, hostBytes.byteOffset + tr.host_byte_offset, tr.host_byte_length);\n"
+            "  if (tr.device_encoding === 'ds_f32') {\n"
+            "    for (let i = 0; i < tr.element_count; i++) {\n"
+            "      const hi = srcDv.getFloat32(i * 8, true);\n"
+            "      const lo = srcDv.getFloat32(i * 8 + 4, true);\n"
+            "      dstDv.setFloat64(i * 8, hi + lo, true);\n"
+            "    }\n"
+            "  } else if (tr.device_encoding === 'i32') {\n"
+            "    for (let i = 0; i < tr.element_count; i++) {\n"
+            "      dstDv.setBigInt64(i * 8, BigInt(srcDv.getInt32(i * 4, true)), true);\n"
+            "    }\n"
+            "  } else if (tr.device_encoding === 'u32') {\n"
+            "    for (let i = 0; i < tr.element_count; i++) {\n"
+            "      hostBytes[tr.host_byte_offset + i] = srcDv.getUint32(i * 4, true) ? 1 : 0;\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
             "export async function executeChunkPlan(device, pipelines, buffers, hostInputs, hostOutputs, chunkPlan) {\n"
             "  // weights_arena stays immutable and resident across all chunks.\n"
             "  for (const chunk of chunkPlan.chunks) {\n"
-            "    if (chunk.valid_length === 0) continue;\n"
+            "    device.queue.writeBuffer(buffers.slotMeta, 0, new Uint32Array(chunk.slot_meta_u32));\n"
             "    for (const tr of chunk.input_transfers) {\n"
-            "      const src = hostInputs[tr.name].subarray(tr.host_byte_offset, tr.host_byte_offset + tr.byte_length);\n"
-            "      device.queue.writeBuffer(buffers.workArena, tr.arena_byte_offset, src);\n"
+            "      if (tr.byte_length === 0) continue;\n"
+            "      const packed = packHostSliceToDevice(tr, hostInputs[tr.name]);\n"
+            "      device.queue.writeBuffer(buffers.workArena, tr.arena_byte_offset, packed);\n"
+            "    }\n"
+            "    // Stage all per-dispatch StepParams (12 x u32 = 48 B each) before encoding\n"
+            "    // so copyBufferToBuffer updates buffers.params in command-stream order.\n"
+            "    const activeDispatches = chunk.dispatches.filter(\n"
+            "      (d) => d.kind !== 'clear_slot' && d.workgroups[0] > 0 && d.workgroups[1] > 0 && d.workgroups[2] > 0,\n"
+            "    );\n"
+            "    if (activeDispatches.length > 0) {\n"
+            "      const packedParams = new Uint32Array(activeDispatches.length * 12);\n"
+            "      for (let i = 0; i < activeDispatches.length; i++) {\n"
+            "        packedParams.set(activeDispatches[i].params_u32, i * 12);\n"
+            "      }\n"
+            "      device.queue.writeBuffer(buffers.paramsStaging, 0, packedParams);\n"
             "    }\n"
             "    const encoder = device.createCommandEncoder();\n"
+            "    let paramIdx = 0;\n"
             "    for (const d of chunk.dispatches) {\n"
             "      if (d.kind === 'clear_slot') {\n"
-            "        encoder.clearBuffer(buffers.workArena, d.params_u32[0], d.params_u32[1]);\n"
+            "        if (d.params_u32[1] > 0) {\n"
+            "          encoder.clearBuffer(buffers.workArena, d.params_u32[0], d.params_u32[1]);\n"
+            "        }\n"
             "        continue;\n"
             "      }\n"
             "      const [gx, gy, gz] = d.workgroups;\n"
             "      if (gx === 0 || gy === 0 || gz === 0) continue;\n"
-            "      // params_u32 includes (total, grid_x, zm, base_row, valid_length, ...)\n"
-            "      device.queue.writeBuffer(buffers.params, 0, new Uint32Array(d.params_u32));\n"
+            "      encoder.copyBufferToBuffer(buffers.paramsStaging, paramIdx * 48, buffers.params, 0, 48);\n"
+            "      paramIdx += 1;\n"
             "      const pass = encoder.beginComputePass();\n"
             "      pass.setPipeline(pipelines[d.entry_point]);\n"
             "      pass.setBindGroup(0, buffers.bindGroup[d.module]);\n"
@@ -600,21 +708,23 @@ class WebGPUBatchChunkPlan:
             "      pass.end();\n"
             "    }\n"
             "    for (const tr of chunk.output_transfers) {\n"
+            "      if (tr.byte_length === 0) continue;\n"
             "      encoder.copyBufferToBuffer(\n"
             "        buffers.workArena, tr.arena_byte_offset,\n"
             "        buffers.staging, tr.staging_byte_offset, tr.byte_length,\n"
             "      );\n"
             "    }\n"
             "    device.queue.submit([encoder.finish()]);\n"
-            "    await buffers.staging.mapAsync(GPUMapMode.READ);\n"
-            "    const mapped = new Uint8Array(buffers.staging.getMappedRange());\n"
-            "    for (const tr of chunk.output_transfers) {\n"
-            "      hostOutputs[tr.name].set(\n"
-            "        mapped.subarray(tr.staging_byte_offset, tr.staging_byte_offset + tr.byte_length),\n"
-            "        tr.host_byte_offset,\n"
-            "      );\n"
+            "    if (chunk.staging_bytes > 0) {\n"
+            "      await buffers.staging.mapAsync(GPUMapMode.READ);\n"
+            "      const mapped = new Uint8Array(buffers.staging.getMappedRange());\n"
+            "      for (const tr of chunk.output_transfers) {\n"
+            "        if (tr.byte_length === 0) continue;\n"
+            "        const slice = mapped.subarray(tr.staging_byte_offset, tr.staging_byte_offset + tr.byte_length);\n"
+            "        unpackDeviceSliceToHost(tr, slice, hostOutputs[tr.name]);\n"
+            "      }\n"
+            "      buffers.staging.unmap();\n"
             "    }\n"
-            "    buffers.staging.unmap();\n"
             "  }\n"
             "}\n"
         )
@@ -849,6 +959,16 @@ def prove_webgpu_batch_axis_independence(
                     op=op,
                 )
             batch_lbl = next(iter(batch_labels))
+            # Reject any non-batch operand that happens to share batch_lbl.
+            for c_step, c_bax, c_labels in zip(
+                step.inputs, in_baxes, labels_list, strict=True
+            ):
+                if c_bax is None and batch_lbl in c_labels:
+                    return _reject(
+                        f"step {i} (einsum): non-batch operand step {c_step} shares batch label {batch_lbl}",
+                        step_idx=i,
+                        op=op,
+                    )
             if batch_lbl not in out_labels:
                 return _reject(
                     f"step {i} (einsum): global contraction/reduction over batch symbol {batch_symbol!r} couples all rows",
@@ -861,19 +981,39 @@ def prove_webgpu_batch_axis_independence(
                     step_idx=i,
                     op=op,
                 )
+            if out_bax is None or out_labels[out_bax] != batch_lbl:
+                return _reject(
+                    f"step {i} (einsum): output batch axis {out_bax} does not match batch label {batch_lbl}",
+                    step_idx=i,
+                    op=op,
+                )
             continue
 
         if op == "broadcast":
+            bcast_axes: tuple[int, ...] = tuple(node.attrs["axes"])
+            c_bax = in_baxes[0]
             if out_bax is None:
                 return _reject(
                     f"step {i} (broadcast): output lost batch symbol {batch_symbol!r}",
                     step_idx=i,
                     op=op,
                 )
+            if c_bax is not None and bcast_axes[c_bax] != out_bax:
+                return _reject(
+                    f"step {i} (broadcast): input batch axis {c_bax} mapped to {bcast_axes[c_bax]} != output batch axis {out_bax}",
+                    step_idx=i,
+                    op=op,
+                )
+            if c_bax is None and out_bax in bcast_axes:
+                return _reject(
+                    f"step {i} (broadcast): batch axis {out_bax} collides with preserved input axis",
+                    step_idx=i,
+                    op=op,
+                )
             continue
 
         if op == "transpose":
-            perm: tuple[int, ...] = node.attrs["permutation"]
+            perm: tuple[int, ...] = node.attrs["axes"]
             c_bax = in_baxes[0]
             if c_bax is None or out_bax is None or perm[out_bax] != c_bax:
                 return _reject(
@@ -906,8 +1046,19 @@ def prove_webgpu_batch_axis_independence(
                     op=op,
                 )
             in_shape = sym_shapes[step.inputs[0]]
-            # Row-preserving reshape requires identical leading product and
-            # identical trailing product around the unit-factor batch axis.
+            # Row-preserving reshape requires all non-batch dims around the batch
+            # axis to be static with identical leading and trailing products.
+            if not (
+                all(d.is_static for d in in_shape[:c_bax])
+                and all(d.is_static for d in in_shape[c_bax + 1 :])
+                and all(d.is_static for d in out_shape[:out_bax])
+                and all(d.is_static for d in out_shape[out_bax + 1 :])
+            ):
+                return _reject(
+                    f"step {i} (reshape): non-static surrounding dimensions around batch axis {batch_symbol!r}",
+                    step_idx=i,
+                    op=op,
+                )
             in_lead = math.prod(d.factor for d in in_shape[:c_bax])
             out_lead = math.prod(d.factor for d in out_shape[:out_bax])
             in_trail = math.prod(d.factor for d in in_shape[c_bax + 1 :])
@@ -1021,18 +1172,18 @@ def emit_webgpu_reduction_wgsl(
         if op == "sum"
         else "local_acc = max(local_acc, v);"
     )
-    stage2_combine = (
-        "stage2 = stage2 + gqc_sg_partials[s];"
-        if op == "sum"
-        else "stage2 = max(stage2, gqc_sg_partials[s]);"
-    )
     sg_builtin = "subgroupAdd" if op == "sum" else "subgroupMax"
+    sg_tree_combine = (
+        "gqc_sg_partials[tid] = gqc_sg_partials[tid] + gqc_sg_partials[tid + stride];"
+        if op == "sum"
+        else "gqc_sg_partials[tid] = max(gqc_sg_partials[tid], gqc_sg_partials[tid + stride]);"
+    )
     tree_combine = (
         "gqc_red_smem[tid] = gqc_red_smem[tid] + gqc_red_smem[tid + stride];"
         if op == "sum"
         else "gqc_red_smem[tid] = max(gqc_red_smem[tid], gqc_red_smem[tid + stride]);"
     )
-    # Worst-case subgroup count when subgroup_min_size == 4: ceil(wg_sz / 4).
+    # Worst-case subgroup count when subgroup_min_size == 4: power-of-2 ceil(wg_sz / 4).
     max_subgroups = max(1, (wg_sz + 3) // 4)
 
     parts: list[str] = []
@@ -1052,43 +1203,56 @@ def emit_webgpu_reduction_wgsl(
         )
 
     if caps.subgroups:
+        stage2_tree = ""
+        if max_subgroups > 1:
+            stage2_tree = (
+                f"  if (tid < {max_subgroups}u && tid >= num_sgs) {{\n"
+                f"    gqc_sg_partials[tid] = {identity_expr};\n"
+                "  }\n"
+                "  workgroupBarrier();\n"
+                f"  for (var stride: u32 = {max_subgroups // 2}u; stride > 0u; stride = stride >> 1u) {{\n"
+                "    if (tid < stride) {\n"
+                f"      {sg_tree_combine}\n"
+                "    }\n"
+                "    workgroupBarrier();\n"
+                "  }\n"
+            )
         parts.append(
-            f"var<workgroup> gqc_sg_partials: array<f32, {max_subgroups}>;\n\n"
+            f"var<workgroup> gqc_sg_partials: array<f32, {max_subgroups}>;\n"
+            "var<workgroup> gqc_sg_count: atomic<u32>;\n\n"
             f"@compute @workgroup_size({wg_sz}, 1, 1)\n"
             f"fn {ep}(\n"
             "  @builtin(workgroup_id) wg_id: vec3<u32>,\n"
             "  @builtin(local_invocation_id) lid: vec3<u32>,\n"
-            "  @builtin(subgroup_invocation_id) sg_lane: u32,\n"
-            "  @builtin(subgroup_size) sg_size: u32,\n"
             ") {\n"
             "  let out_idx: u32 = wg_id.y * params.u1 + wg_id.x;\n"
-            "  let valid_len: u32 = params.u4;\n"
-            "  if (out_idx >= params.u0 || (valid_len > 0u && out_idx >= valid_len)) { return; }\n"
+            "  if (out_idx >= params.u0) { return; }\n"
+            "  let tid: u32 = lid.x;\n"
+            "  if (tid == 0u) {\n"
+            "    atomicStore(&gqc_sg_count, 0u);\n"
+            "  }\n"
+            "  workgroupBarrier();\n"
             "  let reduce_len: u32 = params.u5;\n"
             "  let in_base: u32 = params.u6 + out_idx * reduce_len;\n"
             "  let out_base: u32 = params.u7;\n"
-            "  let tid: u32 = lid.x;\n"
             f"  var local_acc: f32 = {identity_expr};\n"
             f"  for (var idx: u32 = tid; idx < reduce_len; idx = idx + {wg_sz}u) {{\n"
             "    let v: f32 = bitcast<f32>(work_arena[in_base + idx]);\n"
             f"    {combine_stmt}\n"
             "  }\n"
             f"  let sg_val: f32 = {sg_builtin}(local_acc);\n"
-            "  let sg_id: u32 = tid / sg_size;\n"
-            f"  let num_sgs: u32 = ({wg_sz}u + sg_size - 1u) / sg_size;\n"
-            "  if (sg_lane == 0u) {\n"
-            "    gqc_sg_partials[sg_id] = sg_val;\n"
+            "  // Portable W3C WGSL subgroup collection: subgroupElect() picks one\n"
+            "  // active invocation per subgroup regardless of hardware lane mapping\n"
+            "  // or workgroup_size < subgroup_size.\n"
+            "  if (subgroupElect()) {\n"
+            "    let slot: u32 = atomicAdd(&gqc_sg_count, 1u);\n"
+            "    gqc_sg_partials[slot] = sg_val;\n"
             "  }\n"
             "  workgroupBarrier();\n"
-            "  // Uniform stage-2 stride loop handles every legal subgroup_size in [4, 128],\n"
-            "  // including narrow widths (4 or 8) where num_sgs > sg_size.\n"
-            f"  var stage2: f32 = {identity_expr};\n"
-            "  for (var s: u32 = sg_lane; s < num_sgs; s = s + sg_size) {\n"
-            f"    {stage2_combine}\n"
-            "  }\n"
-            f"  let total: f32 = {sg_builtin}(stage2);\n"
+            "  let num_sgs: u32 = atomicLoad(&gqc_sg_count);\n"
+            f"{stage2_tree}"
             "  if (tid == 0u) {\n"
-            "    work_arena[out_base + out_idx] = bitcast<u32>(total);\n"
+            "    work_arena[out_base + out_idx] = bitcast<u32>(gqc_sg_partials[0u]);\n"
             "  }\n"
             "}\n"
         )
@@ -1101,8 +1265,7 @@ def emit_webgpu_reduction_wgsl(
             "  @builtin(local_invocation_id) lid: vec3<u32>,\n"
             ") {\n"
             "  let out_idx: u32 = wg_id.y * params.u1 + wg_id.x;\n"
-            "  let valid_len: u32 = params.u4;\n"
-            "  if (out_idx >= params.u0 || (valid_len > 0u && out_idx >= valid_len)) { return; }\n"
+            "  if (out_idx >= params.u0) { return; }\n"
             "  let reduce_len: u32 = params.u5;\n"
             "  let in_base: u32 = params.u6 + out_idx * reduce_len;\n"
             "  let out_base: u32 = params.u7;\n"
@@ -1234,12 +1397,15 @@ def webgpu_plan_cache_key(
     symbol_order: Sequence[str] | None = None,
     static_input_names: Iterable[str] = (),
     reduction_strategy: str = "auto",
+    max_chunk_rows: int | None = None,
 ) -> str:
     """Compute a deterministic cache key incorporating program, limits, and capabilities."""
     from .webgpu_emit import WebGpuDynamicBundle
 
     eff_limits = limits if limits is not None else WebGPUDeviceLimits()
     eff_caps = capabilities if capabilities is not None else WebGPUDeviceCapabilities()
+    if max_chunk_rows is not None:
+        _require_pos_int(max_chunk_rows, "max_chunk_rows")
 
     if isinstance(bundle_or_program, WebGpuDynamicBundle):
         identity: dict[str, typing.Any] = {
@@ -1291,6 +1457,7 @@ def webgpu_plan_cache_key(
         "limits": eff_limits.to_payload(),
         "capabilities": eff_caps.to_payload(),
         "reduction_strategy": reduction_strategy,
+        "max_chunk_rows": max_chunk_rows,
         "batch_symbol": batch_symbol,
         "bound_extents": (
             None
@@ -1338,7 +1505,7 @@ def _dispatch_workgroup_bytes(dispatch: Mapping[str, typing.Any]) -> int:
     if kind == "gemm_f32":
         return 4096
     if kind == "subgroup_reduction":
-        return 128
+        return 132
     if kind == "workgroup_reduction":
         return 512
     return 0
@@ -1728,10 +1895,14 @@ def _evaluate_chunk(
         sid = int(meta["sym_id"])
         epu = int(meta["elements_per_unit"])
         wpe = int(meta["words_per_elem"])
+        dt_str = str(meta["dtype"])
+        host_itemsize = _HOST_DTYPE_ITEMSIZE.get(dt_str, wpe * 4)
+        dev_encoding = _DEVICE_DTYPE_ENCODING.get(dt_str, "f32")
+        needs_conv = dev_encoding != "f32"
         bax = input_batch_axes.get(name)
-        chunk_bytes = (
-            epu * wpe * 4 if sid < 0 else epu * trial_extents[symbols[sid]] * wpe * 4
-        )
+        elem_count = epu if sid < 0 else epu * trial_extents[symbols[sid]]
+        chunk_bytes = elem_count * wpe * 4
+        host_bytes = elem_count * host_itemsize
         if chunk_bytes > limits.max_buffer_size:
             return _TrialEvaluation(
                 ok=False,
@@ -1753,18 +1924,23 @@ def _evaluate_chunk(
                 ),
             )
         is_chunked_in = bax is not None and sid >= 0 and symbols[sid] == batch_symbol
-        row_bytes = epu * wpe * 4 if is_chunked_in else 0
+        host_row_bytes = epu * host_itemsize if is_chunked_in else 0
         input_transfers.append(
             WebGPUChunkBufferTransfer(
                 name=name,
                 slot=slot_id,
-                dtype=str(meta["dtype"]),
+                dtype=dt_str,
                 batch_axis=bax,
                 base_row=base_row if is_chunked_in else 0,
                 valid_length=valid_length if is_chunked_in else 0,
-                host_byte_offset=base_row * row_bytes if is_chunked_in else 0,
+                element_count=elem_count,
+                host_itemsize=host_itemsize,
+                host_byte_offset=base_row * host_row_bytes if is_chunked_in else 0,
+                host_byte_length=host_bytes,
                 byte_length=chunk_bytes,
                 arena_byte_offset=slot_byte_offsets[slot_id],
+                device_encoding=dev_encoding,
+                requires_host_conversion=needs_conv,
             )
         )
 
@@ -1775,10 +1951,14 @@ def _evaluate_chunk(
         sid = int(meta["sym_id"])
         epu = int(meta["elements_per_unit"])
         wpe = int(meta["words_per_elem"])
+        dt_str = str(meta["dtype"])
+        host_itemsize = _HOST_DTYPE_ITEMSIZE.get(dt_str, wpe * 4)
+        dev_encoding = _DEVICE_DTYPE_ENCODING.get(dt_str, "f32")
+        needs_conv = dev_encoding != "f32"
         bax = output_batch_axes.get(name)
-        chunk_bytes = (
-            epu * wpe * 4 if sid < 0 else epu * trial_extents[symbols[sid]] * wpe * 4
-        )
+        elem_count = epu if sid < 0 else epu * trial_extents[symbols[sid]]
+        chunk_bytes = elem_count * wpe * 4
+        host_bytes = elem_count * host_itemsize
         staging_off = _align_up(staging_cursor, 4)
         staging_cursor = staging_off + chunk_bytes
         if staging_cursor > WEBGPU_U32_MAX:
@@ -1805,18 +1985,23 @@ def _evaluate_chunk(
                 ),
             )
         is_chunked_out = bax is not None and sid >= 0 and symbols[sid] == batch_symbol
-        row_bytes = epu * wpe * 4 if is_chunked_out else 0
+        host_row_bytes = epu * host_itemsize if is_chunked_out else 0
         output_transfers.append(
             WebGPUChunkBufferTransfer(
                 name=name,
                 slot=slot_id,
-                dtype=str(meta["dtype"]),
+                dtype=dt_str,
                 batch_axis=bax,
                 base_row=base_row if is_chunked_out else 0,
                 valid_length=valid_length if is_chunked_out else 0,
-                host_byte_offset=base_row * row_bytes if is_chunked_out else 0,
+                element_count=elem_count,
+                host_itemsize=host_itemsize,
+                host_byte_offset=base_row * host_row_bytes if is_chunked_out else 0,
+                host_byte_length=host_bytes,
                 byte_length=chunk_bytes,
                 arena_byte_offset=slot_byte_offsets[slot_id],
+                device_encoding=dev_encoding,
+                requires_host_conversion=needs_conv,
                 staging_byte_offset=staging_off,
             )
         )
@@ -2029,6 +2214,35 @@ def _evaluate_chunk(
                             entry_point=ep,
                         ),
                     )
+                # Ensure 2D workgroup index (wg_id.y * grid_x + wg_id.x) never wraps u32.
+                max_wg_idx = gx * gy - 1
+                if max_wg_idx > WEBGPU_U32_MAX:
+                    return _TrialEvaluation(
+                        ok=False,
+                        failure=WebGPULimitFailure(
+                            failing_resource="dispatch_u32_index_range",
+                            required_value=max_wg_idx,
+                            limit_value=WEBGPU_U32_MAX,
+                            reason=(
+                                f"reduction step {step_id} max 2D workgroup id {max_wg_idx} "
+                                "overflows 32-bit u32"
+                            ),
+                            step=step_id,
+                            entry_point=ep,
+                        ),
+                    )
+            in_slot_raw = d.get("in_slot")
+            out_slot_raw = d.get("out_slot")
+            in_word_off = (
+                slot_word_offsets[int(in_slot_raw)]
+                if in_slot_raw is not None and int(in_slot_raw) in slot_word_offsets
+                else 0
+            )
+            out_word_off = (
+                slot_word_offsets[int(out_slot_raw)]
+                if out_slot_raw is not None and int(out_slot_raw) in slot_word_offsets
+                else 0
+            )
             params_u32 = (
                 out_elems,
                 gx,
@@ -2036,8 +2250,8 @@ def _evaluate_chunk(
                 base_row_u32,
                 valid_length,
                 red_len,
-                0,
-                0,
+                in_word_off,
+                out_word_off,
                 0,
                 0,
                 0,
@@ -2149,6 +2363,26 @@ def _evaluate_chunk(
             )
         )
 
+    # Encode chunk-specific slot_meta table ([sym_extents..., slot_word_offsets...])
+    # so odd tails and repacked arenas see exact per-chunk extents and offsets.
+    slot_meta_words_list = [int(trial_extents[sym]) for sym in symbols]
+    for slot_idx in range(len(plan_json["work_slots"])):
+        slot_meta_words_list.append(slot_word_offsets[slot_idx])
+    while len(slot_meta_words_list) < 4:
+        slot_meta_words_list.append(0)
+    for w_val in slot_meta_words_list:
+        if w_val > WEBGPU_U32_MAX:
+            return _TrialEvaluation(
+                ok=False,
+                failure=WebGPULimitFailure(
+                    failing_resource="slot_meta_u32_range",
+                    required_value=w_val,
+                    limit_value=WEBGPU_U32_MAX,
+                    reason=f"slot_meta entry {w_val} exceeds 32-bit u32 range",
+                ),
+            )
+    slot_meta_u32 = tuple(slot_meta_words_list)
+
     chunk = WebGPUBatchChunk(
         chunk_index=chunk_index,
         base_row=base_row,
@@ -2163,6 +2397,7 @@ def _evaluate_chunk(
         total_device_bytes=total_device_bytes,
         slot_byte_offsets=slot_byte_offsets,
         slot_word_offsets=slot_word_offsets,
+        slot_meta_u32=slot_meta_u32,
         input_transfers=tuple(input_transfers),
         output_transfers=tuple(output_transfers),
         dispatches=tuple(chunk_dispatches),
@@ -2299,6 +2534,7 @@ def plan_webgpu_batch_chunks(
         capabilities=eff_caps,
         batch_symbol=chosen_batch_sym,
         reduction_strategy=reduction_strategy,
+        max_chunk_rows=max_chunk_rows,
     )
 
     # Step 1: Validate chunk-invariant fixed resources first (e.g. immutable weights).
@@ -2317,29 +2553,62 @@ def plan_webgpu_batch_chunks(
     output_batch_axes = proof.output_batch_axes if proof is not None else {}
     total_rows = norm_extents[chosen_batch_sym] if chosen_batch_sym is not None else 0
 
-    # Step 2: Empty batch fast path (N == 0 -> 0 dispatches, valid empty output).
+    # Step 2: Empty batch 0-dispatch fast path ONLY when every output genuinely
+    # depends on chosen_batch_sym (so every output has 0 elements) and no other
+    # dynamic symbol or static work slot/dispatch produces non-zero work.
     if chosen_batch_sym is not None and total_rows == 0:
-        return WebGPUBatchChunkPlan(
-            schema=WEBGPU_CHUNK_PLAN_SCHEMA,
-            chunked=False,
-            batch_symbol=chosen_batch_sym,
-            total_rows=0,
-            chunk_size=0,
-            bound_extents=norm_extents,
-            limits=eff_limits,
-            capabilities=eff_caps,
-            cache_key=cache_key,
-            weights_arena_bytes=weights_arena_bytes,
-            slot_meta_bytes=slot_meta_bytes,
-            max_work_arena_bytes=0,
-            max_staging_bytes=0,
-            peak_device_bytes=weights_arena_bytes + slot_meta_bytes,
-            total_dispatches=0,
-            chunks=(),
-            independence_proof=proof,
-            unchunked_failure=None,
-            bundle=bundle,
+        all_outputs_empty = bool(plan_json["outputs"]) and all(
+            int(meta["sym_id"]) >= 0
+            and symbols[int(meta["sym_id"])] == chosen_batch_sym
+            for meta in plan_json["outputs"].values()
         )
+        all_slots_empty = all(
+            (
+                int(slot["words_per_unit"])
+                if int(slot["sym_id"]) < 0
+                else int(slot["words_per_unit"])
+                * norm_extents[symbols[int(slot["sym_id"])]]
+            )
+            == 0
+            for slot in plan_json["work_slots"]
+        )
+        all_dispatches_empty = True
+        for d in plan_json["dispatches"]:
+            kind = str(d["kind"])
+            if kind == "clear_slot":
+                continue
+            if kind == "gemm_f32":
+                b_v = _eval_sym_json(d["batch"], symbols, norm_extents)
+                m_v = _eval_sym_json(d["m"], symbols, norm_extents)
+                n_v = _eval_sym_json(d["n"], symbols, norm_extents)
+                if b_v * m_v * n_v != 0:
+                    all_dispatches_empty = False
+                    break
+            elif _eval_sym_json(d["total"], symbols, norm_extents) != 0:
+                all_dispatches_empty = False
+                break
+        if all_outputs_empty and all_slots_empty and all_dispatches_empty:
+            return WebGPUBatchChunkPlan(
+                schema=WEBGPU_CHUNK_PLAN_SCHEMA,
+                chunked=False,
+                batch_symbol=chosen_batch_sym,
+                total_rows=0,
+                chunk_size=0,
+                bound_extents=norm_extents,
+                limits=eff_limits,
+                capabilities=eff_caps,
+                cache_key=cache_key,
+                weights_arena_bytes=weights_arena_bytes,
+                slot_meta_bytes=slot_meta_bytes,
+                max_work_arena_bytes=0,
+                max_staging_bytes=0,
+                peak_device_bytes=weights_arena_bytes + slot_meta_bytes,
+                total_dispatches=0,
+                chunks=(),
+                independence_proof=proof,
+                unchunked_failure=None,
+                bundle=bundle,
+            )
 
     # Step 3: Evaluate unchunked execution first. Preserve unchanged if it fits!
     unchunked_eval = _evaluate_chunk(
@@ -2535,16 +2804,15 @@ def plan_webgpu_batch_chunks(
 # ---------------------------------------------------------------------------
 
 
-def _specialize_program_for_batch_extent(
+def _specialize_program_for_extents(
     program: Program,
-    batch_symbol: str,
-    new_extent: int,
+    target_extents: Mapping[str, int],
     *,
     dynamic_axes: Mapping[str, Mapping[int, DynamicAxisSpec]] | None,
     symbol_order: Sequence[str] | None,
     static_input_names: Iterable[str],
 ) -> Program:
-    """Clone ``program`` with every ``batch_symbol`` axis resized to ``new_extent``."""
+    """Clone ``program`` with every dynamic symbol in ``target_extents`` resized."""
     plan = plan_cuda(
         program,
         _DEFAULT_WEBGPU_PLAN_TARGET,
@@ -2552,7 +2820,7 @@ def _specialize_program_for_batch_extent(
     )
     dyn_axes, sym_order, _ = _infer_dynamic_spec_from_plan(
         plan,
-        {batch_symbol: new_extent},
+        target_extents,
         dynamic_axes=dynamic_axes,
         symbol_order=symbol_order,
         static_input_names=static_input_names,
@@ -2562,12 +2830,13 @@ def _specialize_program_for_batch_extent(
         step.node: sym_shapes[i] for i, step in enumerate(plan.steps)
     }
 
-    # Pick a batch IndexSpace name that cannot collide with any static axis space
+    resized_syms = set(target_extents.keys())
+    # Pick resized IndexSpace names that cannot collide with any static axis space
     # name (for example when a square trace shape (4, 4) reuses _array_extent_4).
     static_space_names: set[str] = set()
     for node, shape in node_sym_shapes.items():
         for idx, dim in zip(node.spec.indices, shape, strict=True):
-            if dim.sym != batch_symbol:
+            if dim.sym is None or dim.sym not in resized_syms:
                 static_space_names.add(idx.space.name)
 
     remapped: dict[Node, Node] = {}
@@ -2576,14 +2845,11 @@ def _specialize_program_for_batch_extent(
         new_indices: list[Index] = []
         changed = False
         for idx, dim in zip(node.spec.indices, shape, strict=True):
-            if dim.sym == batch_symbol:
-                if dim.factor != 1:
-                    raise ValueError(
-                        f"cannot specialize non-unit batch factor {dim.factor}*{batch_symbol}"
-                    )
+            if dim.sym is not None and dim.sym in resized_syms:
+                new_extent = dim.factor * target_extents[dim.sym]
                 space_name = idx.space.name
                 if space_name in static_space_names:
-                    space_name = f"__chunk_{batch_symbol}"
+                    space_name = f"__chunk_{dim.sym}_{dim.factor}"
                 new_space = IndexSpace(
                     space_name, idx.space.kind, new_extent, spin=idx.space.spin
                 )
@@ -2593,6 +2859,50 @@ def _specialize_program_for_batch_extent(
                 new_indices.append(idx)
 
         new_inputs = tuple(remapped[c] for c in node.inputs)
+        new_attrs = node.attributes
+
+        # Update full-axis slice ranges along any resized symbolic axis.
+        if node.op == "slice" and node.inputs:
+            in_shape = node_sym_shapes[node.inputs[0]]
+            orig_ranges: tuple[tuple[int, int], ...] = node.attrs["ranges"]
+            updated_ranges: list[tuple[int, int]] = []
+            ranges_changed = False
+            for ax, ((start, stop), in_dim) in enumerate(
+                zip(orig_ranges, in_shape, strict=True)
+            ):
+                if in_dim.sym is not None and in_dim.sym in resized_syms:
+                    orig_in_len = int(node.inputs[0].spec.shape[ax])
+                    if start != 0 or stop != orig_in_len:
+                        raise ValueError(
+                            f"cannot specialize partial slice ({start}, {stop}) on dynamic axis {ax}"
+                        )
+                    updated_ranges.append(
+                        (0, in_dim.factor * target_extents[in_dim.sym])
+                    )
+                    ranges_changed = True
+                else:
+                    updated_ranges.append((start, stop))
+            if ranges_changed:
+                attrs_dict = dict(node.attributes)
+                attrs_dict["ranges"] = tuple(updated_ranges)
+                new_attrs = tuple(sorted(attrs_dict.items()))
+                changed = True
+
+        # Resize uniform constant payloads if a constant carries a resized symbol.
+        if node.op == "constant" and changed:
+            vals = node.attrs["values"]
+            new_size = math.prod(idx.extent for idx in new_indices)
+            unique_vals = set(vals)
+            if len(unique_vals) == 1:
+                fill_val = vals[0]
+                attrs_dict = dict(node.attributes)
+                attrs_dict["values"] = tuple(fill_val for _ in range(new_size))
+                new_attrs = tuple(sorted(attrs_dict.items()))
+            elif new_size != len(vals):
+                raise ValueError(
+                    "cannot resize non-uniform constant payload along dynamic symbol"
+                )
+
         if not changed and all(
             a is b for a, b in zip(new_inputs, node.inputs, strict=True)
         ):
@@ -2605,7 +2915,7 @@ def _specialize_program_for_batch_extent(
                 role=node.spec.role,
                 differentiable=node.spec.differentiable,
             )
-            remapped[node] = Node(node.op, new_inputs, new_spec, node.attributes)
+            remapped[node] = Node(node.op, new_inputs, new_spec, new_attrs)
 
     return Program({name: remapped[node] for name, node in program.outputs.items()})
 
@@ -2624,8 +2934,10 @@ def execute_webgpu_batch_chunks_reference(
     Verifies:
     - Chunk ranges partition ``[0, total_rows)`` contiguously with no gaps or overlap.
     - Immutable/static weight feeds stay byte-identical across every chunk.
-    - Empty batches (``total_rows == 0``) execute zero chunks and return correctly
-      shaped empty arrays.
+    - Empty batches (``total_rows == 0``) either execute zero chunks when all
+      outputs are 0-element arrays or execute the unchunked ``N = 0`` program so
+      batch-reduced/non-batch outputs receive exact mathematical results (for
+      example zeros for ``reduce_sum(x, (0,))``).
     """
     import numpy as np  # noqa: TID251
 
@@ -2647,17 +2959,20 @@ def execute_webgpu_batch_chunks_reference(
             arr = np.ascontiguousarray(np.asarray(feeds[wname]))
             weight_digests_before[wname] = hashlib.sha256(arr.tobytes()).hexdigest()
 
-    # Empty batch: 0 chunks, return valid empty arrays matching each output spec.
-    if batch_sym is not None and chunk_plan.total_rows == 0:
-        if chunk_plan.chunks:
-            raise ValueError("empty batch chunk_plan must have zero chunks")
+    # True 0-dispatch empty fast path: every output must have 0 elements!
+    if not chunk_plan.chunks:
+        if batch_sym is None or chunk_plan.total_rows != 0:
+            raise ValueError("empty chunk list is only valid when total_rows == 0")
         empty_outputs: dict[str, typing.Any] = {}
         for out_name, out_node in program.outputs.items():
             shape = list(out_node.spec.shape)
             bax = output_batch_axes.get(out_name)
-            if bax is not None:
-                shape[bax] = 0
-            empty_outputs[out_name] = np.empty(
+            if bax is None:
+                raise ValueError(
+                    f"0-dispatch empty fast path cannot omit non-batch output {out_name!r}"
+                )
+            shape[bax] = 0
+            empty_outputs[out_name] = np.zeros(
                 tuple(shape), dtype=np.dtype(out_node.spec.dtype)
             )
         return WebGPUChunkedExecutionResult(
@@ -2676,7 +2991,10 @@ def execute_webgpu_batch_chunks_reference(
                 raise ValueError(
                     f"non-contiguous chunk base_row={ch.base_row}, expected {cursor}"
                 )
-            if ch.valid_length <= 0:
+            if ch.valid_length < 0 or (
+                ch.valid_length == 0
+                and not (chunk_plan.total_rows == 0 and len(chunk_plan.chunks) == 1)
+            ):
                 raise ValueError(
                     f"chunk {ch.chunk_index} must have positive valid_length, got {ch.valid_length}"
                 )
@@ -2686,26 +3004,26 @@ def execute_webgpu_batch_chunks_reference(
                 f"chunks covered {cursor} rows, expected total_rows={chunk_plan.total_rows}"
             )
 
-    # Cache specialized chunk programs by valid_length so full chunks reuse the
-    # same specialized Program while the odd tail builds its exact tail Program.
-    prog_cache: dict[int, Program] = {}
+    # Cache specialized chunk programs by bound extents tuple so full chunks reuse
+    # the same specialized Program while odd tails build their exact tail Program.
+    prog_cache: dict[tuple[tuple[str, int], ...], Program] = {}
     reconstructed: dict[str, typing.Any] = {}
     chunk_ranges: list[tuple[int, int]] = []
 
     for ch in chunk_plan.chunks:
         valid_len = ch.valid_length
-        if batch_sym is not None:
-            chunk_prog = prog_cache.get(valid_len)
+        if ch.bound_extents:
+            ext_key = tuple(sorted(ch.bound_extents.items()))
+            chunk_prog = prog_cache.get(ext_key)
             if chunk_prog is None:
-                chunk_prog = _specialize_program_for_batch_extent(
+                chunk_prog = _specialize_program_for_extents(
                     program,
-                    batch_sym,
-                    valid_len,
+                    ch.bound_extents,
                     dynamic_axes=dynamic_axes,
                     symbol_order=symbol_order,
                     static_input_names=static_names,
                 )
-                prog_cache[valid_len] = chunk_prog
+                prog_cache[ext_key] = chunk_prog
         else:
             chunk_prog = program
 
