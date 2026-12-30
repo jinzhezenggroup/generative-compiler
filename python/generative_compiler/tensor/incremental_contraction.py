@@ -323,9 +323,7 @@ def _fresh_identifier(base: str, used: set[str]) -> str:
     return candidate
 
 
-def _validate_name_sequence(
-    names: Sequence[str], label: str
-) -> tuple[str, ...]:
+def _validate_name_sequence(names: Sequence[str], label: str) -> tuple[str, ...]:
     if isinstance(names, (str, bytes)) or not isinstance(names, Sequence):
         raise TypeError(f"{label} must be a sequence of names")
     result = tuple(names)
@@ -454,12 +452,17 @@ def _try_parse_einsum_contraction(
         ax for ax, lbl in enumerate(labels_sparse) if lbl in contracted_labels
     )
     contracted_inv_axes = tuple(
-        labels_inv.index(lbl) for lbl in (labels_sparse[ax] for ax in contracted_sparse_axes)
+        labels_inv.index(lbl)
+        for lbl in (labels_sparse[ax] for ax in contracted_sparse_axes)
     )
     contracted_extents = tuple(
         sparse_node.spec.shape[ax] for ax in contracted_sparse_axes
     )
-    if prod(contracted_extents) == 0 or node.spec.size == 0 or sparse_node.spec.size == 0:
+    if (
+        prod(contracted_extents) == 0
+        or node.spec.size == 0
+        or sparse_node.spec.size == 0
+    ):
         return None, "zero_contracted_extent"
 
     # Compute exact loop space for cost estimation.
@@ -573,9 +576,11 @@ def _try_parse_reduce_multiply_contraction(
             return None, "effectful_operation"
         lhs_uses_sparse = bool(deps_by_node[lhs] & sparse_names)
         rhs_uses_sparse = bool(deps_by_node[rhs] & sparse_names)
-        if (lhs_uses_sparse and rhs_uses_sparse) or (
-            lhs_uses_sparse and not rhs_inv
-        ) or (rhs_uses_sparse and not lhs_inv):
+        if (
+            (lhs_uses_sparse and rhs_uses_sparse)
+            or (lhs_uses_sparse and not rhs_inv)
+            or (rhs_uses_sparse and not lhs_inv)
+        ):
             return None, "bilinear_or_nonlinear_dependence"
         return None, None
 
@@ -601,7 +606,11 @@ def _try_parse_reduce_multiply_contraction(
     contracted_extents = tuple(
         sparse_node.spec.shape[ax] for ax in contracted_sparse_axes
     )
-    if prod(contracted_extents) == 0 or node.spec.size == 0 or sparse_node.spec.size == 0:
+    if (
+        prod(contracted_extents) == 0
+        or node.spec.size == 0
+        or sparse_node.spec.size == 0
+    ):
         return None, "zero_contracted_extent"
 
     return (
@@ -743,11 +752,9 @@ class IncrementalContractionPlan:
             name: config.validation_cost_per_entry for name in self.sparse_contracts
         }
         for spec in self.contractions:
-            eff_bytes = (
-                config.gather_bandwidth_penalty
-                * float(spec.gather_bytes_per_changed_entry)
-                + float(spec.delta_bytes_per_changed_entry)
-            )
+            eff_bytes = config.gather_bandwidth_penalty * float(
+                spec.gather_bytes_per_changed_entry
+            ) + float(spec.delta_bytes_per_changed_entry)
             per_entry_by_input[spec.sparse_input] += (
                 float(spec.flops_per_changed_entry) + w_bytes * eff_bytes
             )
@@ -769,8 +776,8 @@ class IncrementalContractionPlan:
         if not self.is_incremental:
             return 0.0
         cfg = DEFAULT_COST_MODEL_CONFIG if config is None else config
-        full_cost, fixed_inc_cost, per_entry_cost, total_entries = self._cost_components(
-            cfg
+        full_cost, fixed_inc_cost, per_entry_cost, total_entries = (
+            self._cost_components(cfg)
         )
         if total_entries <= 0 or per_entry_cost <= 0.0:
             return 0.0
@@ -834,9 +841,9 @@ class IncrementalContractionPlan:
 
         if not self.is_incremental:
             changed = sum(counts.values())
-            full_cost = float(self.full_replay_flops) + cfg.bytes_per_flop_weight * float(
-                self.full_replay_bytes
-            )
+            full_cost = float(
+                self.full_replay_flops
+            ) + cfg.bytes_per_flop_weight * float(self.full_replay_bytes)
             return IncrementalCostEstimate(
                 update_fraction=1.0 if changed > 0 else 0.0,
                 changed_entries=changed,
@@ -1329,7 +1336,9 @@ def analyze_incremental_contraction(
             )
 
     if require_incremental and not accepted_parsed:
-        reasons = ", ".join(sorted({r.reason for r in rejected})) or "no_linear_contraction"
+        reasons = (
+            ", ".join(sorted({r.reason for r in rejected})) or "no_linear_contraction"
+        )
         raise ValueError(
             f"program has no incrementalizable linear contraction ({reasons})"
         )
@@ -1438,9 +1447,8 @@ def analyze_incremental_contraction(
             inv_node.spec.size // p_total
         ) * inv_node.spec.itemsize
         delta_bytes_per_entry = (
-            (parsed.sparse_node.spec.size // p_total) * parsed.sparse_node.spec.itemsize
-            + len(contract.contracted_axes) * 8
-        )
+            parsed.sparse_node.spec.size // p_total
+        ) * parsed.sparse_node.spec.itemsize + len(contract.contracted_axes) * 8
         state_bytes = checked_bytes(
             node.spec.size * node.spec.itemsize, "incremental state bytes"
         )
@@ -1474,9 +1482,7 @@ def analyze_incremental_contraction(
     # Compute total dynamic full-replay cost and downstream dense cost.
     incremental_node_set = {p.node for p in accepted_parsed}
     accepted_consumed_mul = {
-        p.consumed_multiply
-        for p in accepted_parsed
-        if p.consumed_multiply is not None
+        p.consumed_multiply for p in accepted_parsed if p.consumed_multiply is not None
     }
     # A consumed multiply is eliminated from downstream work only if every
     # live consumer of it is an incrementalized contraction.
@@ -1488,7 +1494,10 @@ def analyze_incremental_contraction(
     output_node_set = set(pruned_program.outputs.values())
     eliminated_nodes = set(incremental_node_set)
     for mul_node in accepted_consumed_mul:
-        if mul_node not in output_node_set and consumers[mul_node] <= incremental_node_set:
+        if (
+            mul_node not in output_node_set
+            and consumers[mul_node] <= incremental_node_set
+        ):
             eliminated_nodes.add(mul_node)
             # Also drop a pure broadcast of sparse input solely feeding this multiply.
             for ch in mul_node.inputs:
@@ -1759,9 +1768,7 @@ def make_sparse_patch(
             raise ValueError("either indices or old_array must be supplied")
         # Flag any entry outside atol as well as any transition involving NaN or
         # differing infinities so non-finite updates are never silently dropped.
-        diff = ~np.isclose(
-            new_arr, old_arr, rtol=0.0, atol=float(atol), equal_nan=True
-        )
+        diff = ~np.isclose(new_arr, old_arr, rtol=0.0, atol=float(atol), equal_nan=True)
         if contract.free_axes:
             changed_mask = np.any(diff, axis=contract.free_axes)
         else:
@@ -1796,7 +1803,9 @@ def make_sparse_patch(
             coords_2d = raw_idx.astype(np.int64, copy=True)
             idx_out = coords_2d
 
-    sel = _selector_for_coords(len(contract.full_shape), contract.contracted_axes, coords_2d)
+    sel = _selector_for_coords(
+        len(contract.full_shape), contract.contracted_axes, coords_2d
+    )
     new_vals = np.array(new_arr[sel], dtype=contract.dtype, copy=True)
     old_vals = None
     if old_arr is not None:
@@ -1853,7 +1862,9 @@ class IncrementalContractionSession:
         ):
             raise ValueError("rebuild_interval must be None or a positive integer")
         if backend not in ("interpreter", "cpu"):
-            raise ValueError(f"unsupported backend {backend!r}; expected 'interpreter' or 'cpu'")
+            raise ValueError(
+                f"unsupported backend {backend!r}; expected 'interpreter' or 'cpu'"
+            )
         if type(check_finite) is not bool:
             raise TypeError("check_finite must be a bool")
 
@@ -1896,8 +1907,7 @@ class IncrementalContractionSession:
             sorted(
                 name
                 for name in self._input_specs
-                if name not in plan.invariant_inputs
-                and name not in plan.sparse_inputs
+                if name not in plan.invariant_inputs and name not in plan.sparse_inputs
             )
         )
 
@@ -1951,7 +1961,9 @@ class IncrementalContractionSession:
             raise EpochInvalidatedError("no active epoch; call initialize() first")
         if name is None:
             if len(self._plan.sparse_inputs) != 1:
-                raise ValueError("input name required when multiple sparse inputs exist")
+                raise ValueError(
+                    "input name required when multiple sparse inputs exist"
+                )
             name = self._plan.sparse_inputs[0]
         if name not in self._sparse_state:
             raise KeyError(f"unknown sparse input {name!r}")
@@ -1988,16 +2000,22 @@ class IncrementalContractionSession:
         spec = self._input_specs[name]
         raw = np.asarray(value)
         if spec.dtype in ("float32", "float64"):
-            if raw.dtype == np.bool_ or np.issubdtype(raw.dtype, np.complexfloating) or not (
-                np.issubdtype(raw.dtype, np.floating)
-                or np.issubdtype(raw.dtype, np.integer)
+            if (
+                raw.dtype == np.bool_
+                or np.issubdtype(raw.dtype, np.complexfloating)
+                or not (
+                    np.issubdtype(raw.dtype, np.floating)
+                    or np.issubdtype(raw.dtype, np.integer)
+                )
             ):
                 raise TypeError(
                     f"input {name!r} requires real numeric data for dtype {spec.dtype}, got {raw.dtype}"
                 )
         elif spec.dtype == "int64":
             if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
-                raise TypeError(f"input {name!r} requires integer data, got {raw.dtype}")
+                raise TypeError(
+                    f"input {name!r} requires integer data, got {raw.dtype}"
+                )
         arr = np.array(raw, dtype=spec.dtype, copy=True, order="C")
         if arr.shape != spec.shape:
             raise ValueError(
@@ -2133,7 +2151,10 @@ class IncrementalContractionSession:
             raise
 
         # Atomic commit after all validation, execution, and compilation succeed.
-        if self._cpu_update_exe is not None and self._cpu_update_exe is not new_update_exe:
+        if (
+            self._cpu_update_exe is not None
+            and self._cpu_update_exe is not new_update_exe
+        ):
             self._cpu_update_exe.close()
         self._cpu_init_exe = new_init_exe
         self._cpu_update_exe = new_update_exe
@@ -2222,7 +2243,9 @@ class IncrementalContractionSession:
             patches = (patch,)
         elif isinstance(patch, Sequence) and not isinstance(patch, (str, bytes)):
             if not patch or any(not isinstance(p, SparsePatch) for p in patch):
-                raise TypeError("patches must be a SparsePatch or nonempty sequence of SparsePatch")
+                raise TypeError(
+                    "patches must be a SparsePatch or nonempty sequence of SparsePatch"
+                )
             patches = tuple(patch)
         else:
             raise TypeError("patch must be a SparsePatch or sequence of SparsePatch")
@@ -2428,7 +2451,9 @@ class IncrementalContractionSession:
         patch_map = self._normalize_patches(patch)
         validated_patches: dict[
             str,
-            tuple[np.ndarray, tuple[typing.Any, ...], np.ndarray, np.ndarray, np.ndarray],
+            tuple[
+                np.ndarray, tuple[typing.Any, ...], np.ndarray, np.ndarray, np.ndarray
+            ],
         ] = {}
         for name, item in patch_map.items():
             validated_patches[name] = self._validate_single_patch(name, item)
@@ -2456,7 +2481,13 @@ class IncrementalContractionSession:
                 name: np.array(arr, copy=True)
                 for name, arr in self._sparse_state.items()
             }
-            for name, (_coords, sel, _old, new_vals, _delta) in validated_patches.items():
+            for name, (
+                _coords,
+                sel,
+                _old,
+                new_vals,
+                _delta,
+            ) in validated_patches.items():
                 _write_patch_values(new_sparse[name], sel, new_vals)
             merged_feeds: dict[str, typing.Any] = {
                 **self._invariant_feeds,
@@ -2464,9 +2495,7 @@ class IncrementalContractionSession:
                 **new_sparse,
                 **validated_other,
             }
-            return self.initialize(
-                merged_feeds, reason="invariant_changed_epoch_reset"
-            )
+            return self.initialize(merged_feeds, reason="invariant_changed_epoch_reset")
 
         count_keys = (
             self._plan.sparse_contracts
@@ -2481,9 +2510,7 @@ class IncrementalContractionSession:
             )
             for name in count_keys
         }
-        total_changed_all = sum(
-            int(v[0].shape[0]) for v in validated_patches.values()
-        )
+        total_changed_all = sum(int(v[0].shape[0]) for v in validated_patches.values())
         total_entries = sum(
             c.total_contracted_entries for c in self._plan.sparse_contracts.values()
         )
@@ -2520,9 +2547,9 @@ class IncrementalContractionSession:
         cost = self._plan.estimate_cost(changed_counts, config=self._cost_config)
         # Also force full replay if a non-incrementalized sparse input was patched
         # without touching an incrementalized contraction.
-        has_zero_contract_patch = any(
-            k == 0 for k in changed_counts.values()
-        ) and self._plan.is_incremental
+        has_zero_contract_patch = (
+            any(k == 0 for k in changed_counts.values()) and self._plan.is_incremental
+        )
 
         mode: typing.Literal["incremental", "full_replay", "periodic_rebuild"]
         if not self._plan.is_incremental:
@@ -2576,7 +2603,9 @@ class IncrementalContractionSession:
                     coords_2d = np.empty(
                         (0, len(contract.contracted_axes)), dtype=np.int64
                     )
-                    delta = np.empty(contract.patch_value_shape(0), dtype=contract.dtype)
+                    delta = np.empty(
+                        contract.patch_value_shape(0), dtype=contract.dtype
+                    )
                 patch_sizes[s_name] = k
                 for col, idx_name in enumerate(contract.index_input_names):
                     update_feeds[idx_name] = np.ascontiguousarray(
@@ -2590,7 +2619,13 @@ class IncrementalContractionSession:
             applied_for_exec: list[tuple[str, tuple[typing.Any, ...], np.ndarray]] = []
             try:
                 if needs_dense:
-                    for name, (_c, sel, old_vals, new_vals, _d) in validated_patches.items():
+                    for name, (
+                        _c,
+                        sel,
+                        old_vals,
+                        new_vals,
+                        _d,
+                    ) in validated_patches.items():
                         _write_patch_values(self._sparse_state[name], sel, new_vals)
                         applied_for_exec.append((name, sel, old_vals))
                     for name in self._plan._update_reads_dense_sparse:

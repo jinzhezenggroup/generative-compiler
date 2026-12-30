@@ -143,7 +143,10 @@ def test_coulomb_incremental_long_sequence_and_output_pruning(
             assert res.diagnostics.mode == "noop"
         else:
             assert res.diagnostics.mode == "incremental"
-            assert res.diagnostics.estimated_executed_flops < res.diagnostics.estimated_full_flops
+            assert (
+                res.diagnostics.estimated_executed_flops
+                < res.diagnostics.estimated_full_flops
+            )
 
         ref = execute(prog, {"factor": factor, "density": density}).outputs
         for out_name in requested_outputs:
@@ -161,8 +164,12 @@ def test_generic_non_chemistry_contractions_and_hoisted_invariant_frontier() -> 
     r_ax = Index("r", IndexSpace("replicas", "batch", 2))
 
     # 1. Non-contiguous multi-axis einsum with hoisted invariant intermediate and rational coeff.
-    w0 = input_tensor("kernel_base", TensorSpec((m_ax, k1_ax, n_ax, k2_ax), role="input"))
-    w1 = input_tensor("kernel_shift", TensorSpec((m_ax, k1_ax, n_ax, k2_ax), role="input"))
+    w0 = input_tensor(
+        "kernel_base", TensorSpec((m_ax, k1_ax, n_ax, k2_ax), role="input")
+    )
+    w1 = input_tensor(
+        "kernel_shift", TensorSpec((m_ax, k1_ax, n_ax, k2_ax), role="input")
+    )
     w_eff = add(w0, w1, coefficients=(1, Fraction(1, 2)))
     signal = input_tensor("signal", TensorSpec((k1_ax, r_ax, k2_ax), role="input"))
     response = einsum("manc,arc->mnr", w_eff, signal, coefficient=Fraction(3, 2))
@@ -275,7 +282,9 @@ def test_patch_validation_and_atomic_state_preservation(packed: bool) -> None:
     else:
         valid_idx = np.array([[0, 2], [3, 5]], dtype=np.int64)
     valid_vals = rng.normal(size=(batch, 2))
-    session.apply_patch(SparsePatch(base_version=0, indices=valid_idx, new_values=valid_vals))
+    session.apply_patch(
+        SparsePatch(base_version=0, indices=valid_idx, new_values=valid_vals)
+    )
     if packed:
         density[:, valid_idx] = valid_vals
     else:
@@ -291,46 +300,88 @@ def test_patch_validation_and_atomic_state_preservation(packed: bool) -> None:
         assert session.version == saved_version
         assert session.epoch == saved_epoch
         np.testing.assert_array_equal(session.current_outputs()["charge"], saved_out)
-        np.testing.assert_array_equal(session.current_sparse_input("density"), saved_dense)
+        np.testing.assert_array_equal(
+            session.current_sparse_input("density"), saved_dense
+        )
 
     # 1. Stale version (base_version=0 instead of 1)
     with pytest.raises(StalePatchVersionError):
-        session.apply_patch(SparsePatch(base_version=0, indices=valid_idx, new_values=valid_vals))
+        session.apply_patch(
+            SparsePatch(base_version=0, indices=valid_idx, new_values=valid_vals)
+        )
     _assert_untouched()
 
     # 2. Out-of-bounds positive index
-    oob_idx = np.array([999], dtype=np.int64) if packed else np.array([[0, nbf]], dtype=np.int64)
+    oob_idx = (
+        np.array([999], dtype=np.int64)
+        if packed
+        else np.array([[0, nbf]], dtype=np.int64)
+    )
     with pytest.raises(ValueError, match="out of bounds"):
-        session.apply_patch(SparsePatch(base_version=1, indices=oob_idx, new_values=np.zeros((batch, 1))))
+        session.apply_patch(
+            SparsePatch(
+                base_version=1, indices=oob_idx, new_values=np.zeros((batch, 1))
+            )
+        )
     _assert_untouched()
 
     # 3. Negative index
-    neg_idx = np.array([-1], dtype=np.int64) if packed else np.array([[-1, 0]], dtype=np.int64)
+    neg_idx = (
+        np.array([-1], dtype=np.int64)
+        if packed
+        else np.array([[-1, 0]], dtype=np.int64)
+    )
     with pytest.raises(ValueError, match="out of bounds"):
-        session.apply_patch(SparsePatch(base_version=1, indices=neg_idx, new_values=np.zeros((batch, 1))))
+        session.apply_patch(
+            SparsePatch(
+                base_version=1, indices=neg_idx, new_values=np.zeros((batch, 1))
+            )
+        )
     _assert_untouched()
 
     # 4. Duplicate coordinates
-    dup_idx = np.array([2, 2], dtype=np.int64) if packed else np.array([[1, 2], [1, 2]], dtype=np.int64)
+    dup_idx = (
+        np.array([2, 2], dtype=np.int64)
+        if packed
+        else np.array([[1, 2], [1, 2]], dtype=np.int64)
+    )
     with pytest.raises(ValueError, match="duplicate"):
-        session.apply_patch(SparsePatch(base_version=1, indices=dup_idx, new_values=np.zeros((batch, 2))))
+        session.apply_patch(
+            SparsePatch(
+                base_version=1, indices=dup_idx, new_values=np.zeros((batch, 2))
+            )
+        )
     _assert_untouched()
 
     # 5. Wrong new_values shape
     with pytest.raises(ValueError, match="shape mismatch"):
-        session.apply_patch(SparsePatch(base_version=1, indices=valid_idx, new_values=np.zeros((batch, 3))))
+        session.apply_patch(
+            SparsePatch(
+                base_version=1, indices=valid_idx, new_values=np.zeros((batch, 3))
+            )
+        )
     _assert_untouched()
 
     # 6. Wrong indices rank
-    bad_rank_idx = np.array([0, 1], dtype=np.int64) if not packed else np.zeros((2, 2), dtype=np.int64)
+    bad_rank_idx = (
+        np.array([0, 1], dtype=np.int64)
+        if not packed
+        else np.zeros((2, 2), dtype=np.int64)
+    )
     with pytest.raises(ValueError):
-        session.apply_patch(SparsePatch(base_version=1, indices=bad_rank_idx, new_values=np.zeros((batch, 2))))
+        session.apply_patch(
+            SparsePatch(
+                base_version=1, indices=bad_rank_idx, new_values=np.zeros((batch, 2))
+            )
+        )
     _assert_untouched()
 
     # 7. Non-finite new_values
     nan_vals = np.full((batch, 2), np.nan)
     with pytest.raises(ValueError, match="non-finite"):
-        session.apply_patch(SparsePatch(base_version=1, indices=valid_idx, new_values=nan_vals))
+        session.apply_patch(
+            SparsePatch(base_version=1, indices=valid_idx, new_values=nan_vals)
+        )
     _assert_untouched()
 
     # 8. Mismatched old_values
@@ -349,12 +400,18 @@ def test_patch_validation_and_atomic_state_preservation(packed: bool) -> None:
     # 9. Boolean indices rejected
     with pytest.raises(TypeError):
         session.apply_patch(
-            SparsePatch(base_version=1, indices=np.array([True]), new_values=np.zeros((batch, 1)))
+            SparsePatch(
+                base_version=1,
+                indices=np.array([True]),
+                new_values=np.zeros((batch, 1)),
+            )
         )
     _assert_untouched()
 
     # 10. Empty patch succeeds cleanly as a no-op with bit-identical outputs!
-    empty_idx = np.empty((0,), dtype=np.int64) if packed else np.empty((0, 2), dtype=np.int64)
+    empty_idx = (
+        np.empty((0,), dtype=np.int64) if packed else np.empty((0, 2), dtype=np.int64)
+    )
     empty_res = session.apply_patch(
         SparsePatch(base_version=1, indices=empty_idx, new_values=np.empty((batch, 0)))
     )
@@ -465,7 +522,9 @@ def test_bilinear_and_quadratic_dependence_rejected_for_incrementalization() -> 
         quad_einsum, invariant_inputs=(), sparse_inputs=("d",)
     )
     assert not plan1.is_incremental
-    assert any(r.reason == "bilinear_or_nonlinear_dependence" for r in plan1.rejected_nodes)
+    assert any(
+        r.reason == "bilinear_or_nonlinear_dependence" for r in plan1.rejected_nodes
+    )
     with pytest.raises(ValueError, match="bilinear_or_nonlinear_dependence"):
         analyze_incremental_contraction(
             quad_einsum,
@@ -499,7 +558,9 @@ def test_bilinear_and_quadratic_dependence_rejected_for_incrementalization() -> 
         quad_comp, invariant_inputs=("factor",), sparse_inputs=("d",)
     )
     assert not plan2.is_incremental
-    assert any(r.reason == "bilinear_or_nonlinear_dependence" for r in plan2.rejected_nodes)
+    assert any(
+        r.reason == "bilinear_or_nonlinear_dependence" for r in plan2.rejected_nodes
+    )
 
     # Case 3: Bilinear product with another non-invariant changing tensor (Δy Δd cross term)
     bilinear = Program({"out": einsum("bpq,bp->bq", y, d)})
@@ -507,7 +568,9 @@ def test_bilinear_and_quadratic_dependence_rejected_for_incrementalization() -> 
         bilinear, invariant_inputs=(), sparse_inputs=("d",)
     )
     assert not plan3.is_incremental
-    assert any(r.reason == "bilinear_or_nonlinear_dependence" for r in plan3.rejected_nodes)
+    assert any(
+        r.reason == "bilinear_or_nonlinear_dependence" for r in plan3.rejected_nodes
+    )
 
 
 def test_strict_bitwise_rebuild_interval_and_cost_model_crossover() -> None:
@@ -565,7 +628,9 @@ def test_strict_bitwise_rebuild_interval_and_cost_model_crossover() -> None:
         modes.append(res.diagnostics.mode)
         if res.diagnostics.mode == "periodic_rebuild":
             assert res.diagnostics.steps_since_rebuild == 0
-            ref = execute(prog, {"factor": factor, "density": d_drift}).outputs["charge"]
+            ref = execute(prog, {"factor": factor, "density": d_drift}).outputs[
+                "charge"
+            ]
             np.testing.assert_array_equal(res.outputs["charge"], ref)
     assert modes == [
         "incremental",
@@ -593,22 +658,34 @@ def test_strict_bitwise_rebuild_interval_and_cost_model_crossover() -> None:
 
     # Small k -> incremental for both
     idx_s, vals_s, _ = _random_packed_update(rng, density, k_small)
-    r_c_s = s_charge.apply_patch(SparsePatch(base_version=0, indices=idx_s, new_values=vals_s))
-    r_f_s = s_full.apply_patch(SparsePatch(base_version=0, indices=idx_s, new_values=vals_s))
+    r_c_s = s_charge.apply_patch(
+        SparsePatch(base_version=0, indices=idx_s, new_values=vals_s)
+    )
+    r_f_s = s_full.apply_patch(
+        SparsePatch(base_version=0, indices=idx_s, new_values=vals_s)
+    )
     assert r_c_s.diagnostics.mode == "incremental"
     assert r_f_s.diagnostics.mode == "incremental"
 
     # Mid k -> incremental for charge-only, full_replay for charge+coulomb!
     idx_m, vals_m, _ = _random_packed_update(rng, density, k_mid)
-    r_c_m = s_charge.apply_patch(SparsePatch(base_version=1, indices=idx_m, new_values=vals_m))
-    r_f_m = s_full.apply_patch(SparsePatch(base_version=1, indices=idx_m, new_values=vals_m))
+    r_c_m = s_charge.apply_patch(
+        SparsePatch(base_version=1, indices=idx_m, new_values=vals_m)
+    )
+    r_f_m = s_full.apply_patch(
+        SparsePatch(base_version=1, indices=idx_m, new_values=vals_m)
+    )
     assert r_c_m.diagnostics.mode == "incremental"
     assert r_f_m.diagnostics.mode == "full_replay"
 
     # Large k -> full_replay for both
     idx_l, vals_l, _ = _random_packed_update(rng, density, k_large)
-    r_c_l = s_charge.apply_patch(SparsePatch(base_version=2, indices=idx_l, new_values=vals_l))
-    r_f_l = s_full.apply_patch(SparsePatch(base_version=2, indices=idx_l, new_values=vals_l))
+    r_c_l = s_charge.apply_patch(
+        SparsePatch(base_version=2, indices=idx_l, new_values=vals_l)
+    )
+    r_f_l = s_full.apply_patch(
+        SparsePatch(base_version=2, indices=idx_l, new_values=vals_l)
+    )
     assert r_c_l.diagnostics.mode == "full_replay"
     assert r_f_l.diagnostics.mode == "full_replay"
 
@@ -619,7 +696,9 @@ def test_strict_bitwise_rebuild_interval_and_cost_model_crossover() -> None:
     )
     capped.initialize({"factor": factor, "density": density})
     idx_cap, vals_cap, _ = _random_packed_update(rng, density, max(8, int(0.1 * npair)))
-    r_cap = capped.apply_patch(SparsePatch(base_version=0, indices=idx_cap, new_values=vals_cap))
+    r_cap = capped.apply_patch(
+        SparsePatch(base_version=0, indices=idx_cap, new_values=vals_cap)
+    )
     assert r_cap.diagnostics.mode == "full_replay"
     assert r_cap.diagnostics.reason == "update_fraction_exceeds_max_limit"
 
@@ -656,8 +735,12 @@ def test_native_cpu_jit_parity_and_varying_patch_sizes(
         init_res = session.initialize({"factor": factor, "density": density})
         assert init_res.diagnostics.backend == "cpu"
         ref0 = execute(prog, {"factor": factor, "density": density}).outputs
-        np.testing.assert_allclose(init_res.outputs["charge"], ref0["charge"], atol=1e-13)
-        np.testing.assert_allclose(init_res.outputs["coulomb"], ref0["coulomb"], atol=1e-13)
+        np.testing.assert_allclose(
+            init_res.outputs["charge"], ref0["charge"], atol=1e-13
+        )
+        np.testing.assert_allclose(
+            init_res.outputs["coulomb"], ref0["coulomb"], atol=1e-13
+        )
 
         # Run multiple varying patch sizes K=1, 4, 2, 5 through ONE compiled dynamic library.
         for step, k in enumerate((1, 4, 2, 5, 1), start=1):
@@ -672,7 +755,9 @@ def test_native_cpu_jit_parity_and_varying_patch_sizes(
             assert res.diagnostics.backend == "cpu"
             ref = execute(prog, {"factor": factor, "density": density}).outputs
             np.testing.assert_allclose(res.outputs["charge"], ref["charge"], atol=1e-13)
-            np.testing.assert_allclose(res.outputs["coulomb"], ref["coulomb"], atol=1e-13)
+            np.testing.assert_allclose(
+                res.outputs["coulomb"], ref["coulomb"], atol=1e-13
+            )
 
         # Updating invariants on CPU JIT must rebind resident weights cleanly for epoch 2.
         factor_epoch2 = rng.normal(size=factor.shape)
@@ -688,8 +773,12 @@ def test_native_cpu_jit_parity_and_varying_patch_sizes(
         )
         assert res_e2_step.diagnostics.mode == "incremental"
         ref_e2 = execute(prog, {"factor": factor_epoch2, "density": density}).outputs
-        np.testing.assert_allclose(res_e2_step.outputs["charge"], ref_e2["charge"], atol=1e-13)
-        np.testing.assert_allclose(res_e2_step.outputs["coulomb"], ref_e2["coulomb"], atol=1e-13)
+        np.testing.assert_allclose(
+            res_e2_step.outputs["charge"], ref_e2["charge"], atol=1e-13
+        )
+        np.testing.assert_allclose(
+            res_e2_step.outputs["coulomb"], ref_e2["coulomb"], atol=1e-13
+        )
 
 
 def test_multi_contraction_serialization_and_input_validation() -> None:
@@ -717,7 +806,10 @@ def test_multi_contraction_serialization_and_input_validation() -> None:
 
     # Generated initial & update TensorIR programs round-trip cleanly through Program JSON.
     upd3 = plan_a.build_update_program(3)
-    assert Program.loads(plan_a.initial_program.dumps()).logical_hash == plan_a.initial_program.logical_hash
+    assert (
+        Program.loads(plan_a.initial_program.dumps()).logical_hash
+        == plan_a.initial_program.logical_hash
+    )
     assert Program.loads(upd3.dumps()).logical_hash == upd3.logical_hash
 
     rng = np.random.default_rng(1357)
@@ -744,15 +836,24 @@ def test_multi_contraction_serialization_and_input_validation() -> None:
 
     # Strict analysis input validation.
     with pytest.raises(ValueError, match="both invariant and sparse"):
-        analyze_incremental_contraction(prog, invariant_inputs=("A1",), sparse_inputs=("A1",))
+        analyze_incremental_contraction(
+            prog, invariant_inputs=("A1",), sparse_inputs=("A1",)
+        )
     with pytest.raises(ValueError, match="absent"):
-        analyze_incremental_contraction(prog, invariant_inputs=("missing",), sparse_inputs=("x",))
+        analyze_incremental_contraction(
+            prog, invariant_inputs=("missing",), sparse_inputs=("x",)
+        )
     with pytest.raises(ValueError, match="requested outputs absent"):
         analyze_incremental_contraction(
-            prog, invariant_inputs=("A1", "A2"), sparse_inputs=("x",), requested_outputs=("nope",)
+            prog,
+            invariant_inputs=("A1", "A2"),
+            sparse_inputs=("x",),
+            requested_outputs=("nope",),
         )
     with pytest.raises(TypeError):
-        analyze_incremental_contraction(prog, invariant_inputs="A1", sparse_inputs=("x",))
+        analyze_incremental_contraction(
+            prog, invariant_inputs="A1", sparse_inputs=("x",)
+        )
 
 
 def test_native_cpu_jit_charge_only_sparse_speedup(tmp_path: Path) -> None:
@@ -791,7 +892,10 @@ def test_native_cpu_jit_charge_only_sparse_speedup(tmp_path: Path) -> None:
             for step in range(25):
                 idx, vals, d_cur = _random_packed_update(rng, d_cur, 2)
                 patches.append(
-                    (SparsePatch(base_version=step, indices=idx, new_values=vals), d_cur.copy())
+                    (
+                        SparsePatch(base_version=step, indices=idx, new_values=vals),
+                        d_cur.copy(),
+                    )
                 )
 
             # Warmup both paths.
@@ -895,7 +999,9 @@ def test_frontier_input_name_collisions_same_and_different_spec(
     arr_bq = rng.normal(size=(8,))
     arr_lit = rng.normal(size=(2, 24))
     sess_diff = IncrementalContractionSession(plan_diff)
-    sess_diff.initialize({"base_w": arr_bw, "bias_q": arr_bq, "__gc_inc_inv_0": arr_lit})
+    sess_diff.initialize(
+        {"base_w": arr_bw, "bias_q": arr_bq, "__gc_inc_inv_0": arr_lit}
+    )
     idx2 = np.array([0, 5], dtype=np.int64)
     vals2 = rng.normal(size=(2, 2))
     arr_lit2 = arr_lit.copy()
@@ -908,7 +1014,9 @@ def test_frontier_input_name_collisions_same_and_different_spec(
         prog_diff, {"base_w": arr_bw, "bias_q": arr_bq, "__gc_inc_inv_0": arr_lit2}
     ).outputs
     np.testing.assert_allclose(res_diff.outputs["out"], ref_diff["out"], atol=1e-13)
-    np.testing.assert_allclose(res_diff.outputs["bias_q"], ref_diff["bias_q"], atol=1e-13)
+    np.testing.assert_allclose(
+        res_diff.outputs["bias_q"], ref_diff["bias_q"], atol=1e-13
+    )
 
 
 def test_cpu_initialize_compiles_once_and_closes_handles_on_error(
@@ -1001,13 +1109,19 @@ def test_make_sparse_patch_nan_detection_atol_and_old_array_shape() -> None:
     for bad_atol in (-1e-6, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="atol"):
             make_sparse_patch(
-                plan, base_version=0, old_array=old, new_array=old, atol=bad_atol  # type: ignore[arg-type]
+                plan,
+                base_version=0,
+                old_array=old,
+                new_array=old,
+                atol=bad_atol,  # type: ignore[arg-type]
             )
 
     # Introducing NaN must NOT be silently dropped as an empty patch!
     new_nan = old.copy()
     new_nan[1, 7] = np.nan
-    patch_nan = make_sparse_patch(plan, base_version=0, old_array=old, new_array=new_nan)
+    patch_nan = make_sparse_patch(
+        plan, base_version=0, old_array=old, new_array=new_nan
+    )
     assert patch_nan.indices.tolist() == [7]
     assert np.isnan(patch_nan.new_values[1, 0])
 
@@ -1163,7 +1277,9 @@ def test_broadcast_effect_records_effectful_rejection() -> None:
 
     weights = input_tensor("weights", TensorSpec((b_ax, p_ax, q_ax), role="input"))
     vec = input_tensor("vec", TensorSpec((b_ax, p_ax), role="input"))
-    out = reduce_sum(multiply(weights, broadcast(vec, (b_ax, p_ax, q_ax), (0, 1))), (1,))
+    out = reduce_sum(
+        multiply(weights, broadcast(vec, (b_ax, p_ax, q_ax), (0, 1))), (1,)
+    )
     prog = Program({"proj": out})
 
     plan = analyze_incremental_contraction(
@@ -1209,7 +1325,9 @@ def test_native_cpu_jit_crossover_sweep_charge_vs_full(tmp_path: Path) -> None:
 
     with (
         IncrementalContractionSession(plan_q, backend="cpu", cache_dir=tmp_path) as sq,
-        IncrementalContractionSession(plan_qj, backend="cpu", cache_dir=tmp_path) as sqj,
+        IncrementalContractionSession(
+            plan_qj, backend="cpu", cache_dir=tmp_path
+        ) as sqj,
     ):
         sq.initialize({"factor": factor, "density": d0})
         sqj.initialize({"factor": factor, "density": d0})
@@ -1235,4 +1353,6 @@ def test_native_cpu_jit_crossover_sweep_charge_vs_full(tmp_path: Path) -> None:
             ref = execute(prog, {"factor": factor, "density": d_cur}).outputs
             np.testing.assert_allclose(rq.outputs["charge"], ref["charge"], atol=1e-12)
             np.testing.assert_allclose(rqj.outputs["charge"], ref["charge"], atol=1e-12)
-            np.testing.assert_allclose(rqj.outputs["coulomb"], ref["coulomb"], atol=1e-12)
+            np.testing.assert_allclose(
+                rqj.outputs["coulomb"], ref["coulomb"], atol=1e-12
+            )
