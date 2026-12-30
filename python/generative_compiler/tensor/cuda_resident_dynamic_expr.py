@@ -30,6 +30,96 @@ from .dynamic_symbolic import (
 from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
 
 
+def _const_numeric_val(v: typing.Any) -> float | None:
+    """Return finite float value for a uniform constant entry, or None."""
+    if isinstance(v, tuple) and len(v) == 2:
+        num, den = v
+        if den == 0:
+            return None
+        return float(num) / float(den)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = float(v)
+        return f if (f == f and abs(f) != float("inf")) else None
+    return None
+
+
+def _is_strictly_positive_step(
+    step_idx: int,
+    plan: typing.Any,
+    uniform_constants: typing.Mapping[int, typing.Any],
+) -> bool:
+    """Return True if ``step_idx`` is statically proven strictly positive (> 0).
+
+    Detects sums of non-negative terms (e.g. ``1.0 + exp(y)`` in sigmoid/SiLU/
+    softmax or ``eps + x*x`` in RMSNorm/distance) where at least one constant
+    term is strictly positive and all remaining terms are provably >= 0.
+    """
+    if step_idx in uniform_constants:
+        c = _const_numeric_val(uniform_constants[step_idx])
+        return c is not None and c > 0.0
+    st = plan.steps[step_idx]
+    nd = st.node
+    if nd.op == "add":
+        has_pos_const = False
+        for ch, cf in zip(st.inputs, nd.attrs["coefficients"], strict=True):
+            cf_v = _const_numeric_val(cf)
+            if cf_v is None or cf_v == 0.0:
+                continue
+            if ch in uniform_constants:
+                c_v = _const_numeric_val(uniform_constants[ch])
+                if c_v is None:
+                    return False
+                prod = cf_v * c_v
+                if prod < 0.0:
+                    return False
+                if prod > 0.0:
+                    has_pos_const = True
+                continue
+            if cf_v < 0.0:
+                return False
+            ch_st = plan.steps[ch]
+            ch_op = ch_st.node.op
+            if ch_op in ("exp", "square", "abs"):
+                continue
+            if (
+                ch_op == "multiply"
+                and len(ch_st.inputs) == 2
+                and ch_st.inputs[0] == ch_st.inputs[1]
+            ):
+                continue
+            return False
+        return has_pos_const
+    return False
+
+
+def _emit_cuda_divide(
+    num_step: int,
+    den_step: int,
+    idx_expr: str,
+    *,
+    dtype: str,
+    plan: typing.Any,
+    uniform_constants: typing.Mapping[int, typing.Any],
+    rd_fn: typing.Callable[[int, str], str],
+) -> str:
+    """Emit fast exact CUDA division using algebraic denominator analysis."""
+    if den_step in uniform_constants:
+        c = _const_numeric_val(uniform_constants[den_step])
+        if c is not None and c != 0.0:
+            if dtype == "float32":
+                return (
+                    f"(({rd_fn(num_step, idx_expr)}) * ({_cuda_lit(dtype, 1.0 / c)}))"
+                )
+            return f"(({rd_fn(num_step, idx_expr)}) / ({_cuda_lit(dtype, c)}))"
+    if _is_strictly_positive_step(den_step, plan, uniform_constants):
+        if dtype == "float32":
+            return (
+                f"__fdividef({rd_fn(num_step, idx_expr)}, {rd_fn(den_step, idx_expr)})"
+            )
+        return f"(({rd_fn(num_step, idx_expr)}) / ({rd_fn(den_step, idx_expr)}))"
+    return f"gqc_safe_div({rd_fn(num_step, idx_expr)}, {rd_fn(den_step, idx_expr)})"
+
+
 def _cse_ldg_expr(
     expr: str,
     preamble: list[str],
@@ -502,7 +592,15 @@ def _emit_device_read_expr(
     if node.op == "multiply":
         return f"(({_rd(args[0], z_var)}) * ({_rd(args[1], z_var)}))"
     if node.op == "divide":
-        return f"gqc_safe_div({_rd(args[0], z_var)}, {_rd(args[1], z_var)})"
+        return _emit_cuda_divide(
+            args[0],
+            args[1],
+            z_var,
+            dtype=dtype,
+            plan=plan,
+            uniform_constants=uniform_constants,
+            rd_fn=_rd,
+        )
     if node.op == "scaled_bilinear":
 
         def _is_zero_sb(ch: int) -> bool:
@@ -926,7 +1024,15 @@ def _emit_step_compute_stmt(
         elif node.op == "multiply":
             val = f"(({_rd(args[0], local_idx_var)}) * ({_rd(args[1], local_idx_var)}))"
         elif node.op == "divide":
-            val = f"gqc_safe_div({_rd(args[0], local_idx_var)}, {_rd(args[1], local_idx_var)})"
+            val = _emit_cuda_divide(
+                args[0],
+                args[1],
+                local_idx_var,
+                dtype=dtype,
+                plan=plan,
+                uniform_constants=uniform_constants,
+                rd_fn=_rd,
+            )
         elif node.op == "scaled_bilinear":
 
             def _is_zero_sb_c(ch: int) -> bool:

@@ -592,6 +592,8 @@ def _run_mincut_remat(
     max_einsum_macs: int = 262144,
     per_node_overhead_bytes: int = 12,
     min_cross_bpu: int = 1024,
+    reorder_by_phase: bool = True,
+    jit_emit_before_consumer: bool = False,
 ) -> tuple[
     list[tuple[Node, tuple[int, ...]]],
     tuple[int, ...],
@@ -609,17 +611,22 @@ def _run_mincut_remat(
 
     # Step 1: Monotonic phase grouping eliminates DFS phase interleaving so every
     # phase p occupies a clean contiguous interval [lo_p, hi_p] aligned with L2 chunks.
+    # For bandwidth-driven cheap elementwise remat (reorder_by_phase=False), keep
+    # the original tight DFS intra-phase order so L2 chunk sizes stay maximal.
     e_phase, has_e_anc, sub_key = _compute_phases(nodes, step_sym, big_sym)
     max_phase = max(e_phase, default=0)
     if max_phase < 1:
         return nodes, inputs, outputs, False
 
-    nodes, inputs, outputs = _reorder_by_phase(nodes, inputs, outputs, e_phase, sub_key)
-    sym_shapes = _infer_step_sym_shapes(
-        nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
-    )
-    step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
-    e_phase, has_e_anc, sub_key = _compute_phases(nodes, step_sym, big_sym)
+    if reorder_by_phase:
+        nodes, inputs, outputs = _reorder_by_phase(
+            nodes, inputs, outputs, e_phase, sub_key
+        )
+        sym_shapes = _infer_step_sym_shapes(
+            nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
+        )
+        step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
+        e_phase, has_e_anc, sub_key = _compute_phases(nodes, step_sym, big_sym)
 
     # Effective per-unit storage bytes (modeling 2-byte BF16/FP16 float32 activations).
     step_bpu: list[int] = []
@@ -676,7 +683,7 @@ def _run_mincut_remat(
                     step_sym[ch] == big_sym
                     and nodes[ch][0].op not in ("input", "constant")
                     and e_phase[ch] < p
-                    and ch < ins_pos
+                    and (jit_emit_before_consumer or ch < ins_pos)
                 ):
                     targets_p.add(ch)
                     cross_use_phases.setdefault(ch, set()).add(p)
@@ -875,28 +882,40 @@ def _run_mincut_remat(
         return local_map[root]
 
     for old_i in range(n_steps):
-        p_ins = insert_phase_at.get(old_i)
-        if p_ins is not None:
-            needed_p, remat_t_p = phase_remat_plan[p_ins]
-            local_map_p = phase_local_maps.setdefault(p_ins, {})
-            # Order targets by their first use inside phase p_ins for tighter lifetimes.
-            ordered_targets: list[int] = []
-            seen_t: set[int] = set()
-            for c_st in phase_consumers[p_ins]:
-                for ch in nodes[c_st][1]:
-                    if ch in remat_t_p and ch not in seen_t:
-                        seen_t.add(ch)
-                        ordered_targets.append(ch)
-            for t_u in ordered_targets:
-                _emit_cone_dfs(t_u, needed_p, local_map_p)
+        if not jit_emit_before_consumer:
+            p_ins = insert_phase_at.get(old_i)
+            if p_ins is not None:
+                needed_p, remat_t_p = phase_remat_plan[p_ins]
+                local_map_p = phase_local_maps.setdefault(p_ins, {})
+                # Order targets by their first use inside phase p_ins for tighter lifetimes.
+                ordered_targets: list[int] = []
+                seen_t: set[int] = set()
+                for c_st in phase_consumers[p_ins]:
+                    for ch in nodes[c_st][1]:
+                        if ch in remat_t_p and ch not in seen_t:
+                            seen_t.add(ch)
+                            ordered_targets.append(ch)
+                for t_u in ordered_targets:
+                    _emit_cone_dfs(t_u, needed_p, local_map_p)
 
         nd, ops = nodes[old_i]
         p_cur = e_phase[old_i]
-        if p_cur in phase_local_maps and sub_key[old_i] in (0, 1):
-            local_map_p = phase_local_maps[p_cur]
-            remat_t_p = phase_remat_plan[p_cur][1]
+        if p_cur in phase_remat_plan and sub_key[old_i] in (0, 1):
+            needed_p, remat_t_p = phase_remat_plan[p_cur]
+            local_map_p = phase_local_maps.setdefault(p_cur, {})
+            if jit_emit_before_consumer:
+                for ch in ops:
+                    if (
+                        ch in remat_t_p
+                        and ch not in local_map_p
+                        and old_to_new[ch] >= 0
+                    ):
+                        _emit_cone_dfs(ch, needed_p, local_map_p)
             remapped = tuple(
-                local_map_p[ch] if ch in remat_t_p else old_to_new[ch] for ch in ops
+                local_map_p[ch]
+                if (ch in remat_t_p and ch in local_map_p)
+                else old_to_new[ch]
+                for ch in ops
             )
         else:
             remapped = tuple(old_to_new[ch] for ch in ops)
@@ -928,6 +947,7 @@ def rematerialize_long_lived_dynamic_steps(
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
     symbol_order: typing.Sequence[str],
     index_target_symbols: typing.Mapping[str, str] | None = None,
+    tier0_trigger_bpu: int = 2048,
     tier1_trigger_bpu: int = 81920,
     tier2_trigger_bpu: int = 163840,
     gemm_precision: str = "fp32",
@@ -976,7 +996,34 @@ def rematerialize_long_lived_dynamic_steps(
         for i in range(n_steps)
     ]
     init_peak, _ = _compute_peak_bpu(nodes, outputs, step_sym, step_bpu, big_sym)
+    if init_peak < tier0_trigger_bpu:
+        return nodes, inputs, outputs
+
+    # Tier 0 (bandwidth-driven cheap elementwise JIT remat): when cross-phase
+    # dynamic footprint exceeds L2 cache (>= tier0_trigger_bpu) but does not need
+    # full GEMM block checkpointing (< tier1_trigger_bpu), run exact s-t min-cut
+    # with allow_einsum=False and emit cloned cheap ops just-in-time before their
+    # consumer without phase reordering. This eliminates saved sigmoid/SiLU/SwiGLU/
+    # elementwise activations from HBM and fuses recomputation into consumer
+    # NodeLocal kernels while keeping intra-phase DFS L2 chunk sizes maximal.
     if init_peak < tier1_trigger_bpu:
+        nodes, inputs, outputs, _ = _run_mincut_remat(
+            nodes,
+            inputs,
+            outputs,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            index_target_symbols=index_target_symbols,
+            big_sym=big_sym,
+            ai_target=24.0 if lowp_mode else 12.0,
+            lowp_mode=lowp_mode,
+            allow_einsum=False,
+            max_einsum_macs=0,
+            per_node_overhead_bytes=6 if lowp_mode else 12,
+            min_cross_bpu=256 if lowp_mode else 512,
+            reorder_by_phase=False,
+            jit_emit_before_consumer=True,
+        )
         return nodes, inputs, outputs
 
     # Roofline-calibrated remat arithmetic intensity (FLOPs per saved HBM byte):
