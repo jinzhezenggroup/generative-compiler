@@ -48,6 +48,7 @@ cuda = [
   "nvidia-cuda-runtime-cu12>=12.9.79; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 dev = [
+  "hypothesis>=6.100",
   "pyright>=1.1.380",
   "pytest>=8",
   "pytest-cov>=5.0",
@@ -81,6 +82,14 @@ packages = ["python/generative_compiler"]
 [tool.pytest.ini_options]
 pythonpath = ["python"]
 testpaths = ["tests/python"]
+markers = [
+  "differential: frontend differential op-matrix tests (Array API, PyTorch FX, JAX Jaxpr)",
+  "cross_backend: cross-backend parity and dynamic-shape codegen/execution tests",
+  "property: Hypothesis property-based compiler fuzzing (optimizer, AD, codegen invariants)",
+  "frontend: tests requiring optional frontend frameworks (PyTorch or JAX)",
+  "gpu: tests requiring a real CUDA GPU (run via Slurm srun)",
+  "slow: long-running stress or full-model tests",
+]
 
 [tool.coverage.run]
 branch = true

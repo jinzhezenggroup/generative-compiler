@@ -1043,6 +1043,72 @@ class ArrayApiTracer:
         """NumPy-compatible alias for :meth:`asinh`."""
         return self.asinh(x)
 
+    def _as7126_pos_erfc(self, ax: SymbolicArray) -> SymbolicArray:
+        """Abramowitz-Stegun 7.1.26 approximation of ``erfc(ax)`` for ``ax >= 0``.
+
+        Evaluates ``(poly(t) * t) * exp(-ax^2)`` directly with max absolute error
+        ``< 1.5e-7`` on ``[0, inf)`` and without catastrophic cancellation in the
+        positive tail of ``erfc``.
+        """
+        t = self.divide(1.0, self.add(1.0, self.multiply(0.3275911, ax)))
+        poly = self.add(
+            self.multiply(
+                self.add(
+                    self.multiply(
+                        self.add(
+                            self.multiply(
+                                self.add(
+                                    self.multiply(1.061405429, t),
+                                    -1.453152027,
+                                ),
+                                t,
+                            ),
+                            1.421413741,
+                        ),
+                        t,
+                    ),
+                    -0.284496736,
+                ),
+                t,
+            ),
+            0.254829592,
+        )
+        return self.multiply(
+            self.multiply(poly, t),
+            self.exp(self.negative(self.multiply(ax, ax))),
+        )
+
+    def erf(self, x: object, /) -> SymbolicArray:
+        """Error function via Abramowitz-Stegun 7.1.26 (max abs error < 1.5e-7).
+
+        Lowered purely through TensorIR primitives (``add``, ``multiply``,
+        ``divide``, ``exp``, ``where``) so ``torch_fx`` (``aten.erf.default``)
+        and ``jax_jaxpr`` (``erf``) work across CPU/CUDA/WASM backends without a
+        bespoke erf IR op. Note that the approximation uses ``where(x >= 0, ...)``
+        so direct TensorIR AD requires ``allow_comparison_where=True`` (1st order)
+        and ``allow_higher_order_where=True`` (2nd order), and ``erf(0.0)`` has a
+        ~1e-9 polynomial residual.
+        """
+        v = self._as_vibe(x)
+        nonneg = self.greater_equal(v, 0.0)
+        ax = self.where(nonneg, v, self.negative(v))
+        pos_erfc = self._as7126_pos_erfc(ax)
+        pos_erf = self.subtract(1.0, pos_erfc)
+        return self.where(nonneg, pos_erf, self.negative(pos_erf))
+
+    def erfc(self, x: object, /) -> SymbolicArray:
+        """Complementary error function via direct A&S 7.1.26 tail evaluation.
+
+        For ``x >= 0``, returns ``_as7126_pos_erfc(x)`` directly rather than
+        ``1 - erf(x)`` to avoid catastrophic cancellation in the positive tail;
+        for ``x < 0``, returns ``2 - _as7126_pos_erfc(-x)``.
+        """
+        v = self._as_vibe(x)
+        nonneg = self.greater_equal(v, 0.0)
+        ax = self.where(nonneg, v, self.negative(v))
+        pos_erfc = self._as7126_pos_erfc(ax)
+        return self.where(nonneg, pos_erfc, self.subtract(2.0, pos_erfc))
+
     def cumulative_sum(
         self,
         x: object,
