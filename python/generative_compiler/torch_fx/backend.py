@@ -279,6 +279,9 @@ class CoreAtenFxLowerer:
         if target is operator.getitem:
             return args[0][args[1]]
 
+        if name == "aten.sym_size.int":
+            return int(args[0].shape[int(args[1])])
+
         # --- Alias / clone / dtype cast ---
         if name in (
             "aten.alias.default",
@@ -505,6 +508,35 @@ class CoreAtenFxLowerer:
 
         if name == "aten.log1p.default":
             return tr.log(1.0 + _ensure_sym(tr, args[0]))
+
+        if name == "aten.asinh.default":
+            return tr.asinh(_ensure_sym(tr, args[0]))
+
+        if name == "aten.logaddexp.default":
+            a, b = self._promote_bin(args[0], args[1])
+            return tr.logaddexp(a, b)
+
+        if name == "aten.cumsum.default":
+            src = args[0]
+            dim = int(args[1])
+            dt_kw = kwargs.get("dtype")
+            target_dt = (
+                _torch_dtype_to_str(dt_kw, self.default_float_dtype)
+                if dt_kw is not None
+                else None
+            )
+            if id(src) in self._const_int_vals:
+                arr = self._const_int_vals[id(src)]
+                ax = _normalize_axis(dim, arr.ndim)
+                out_arr = np.cumsum(arr, axis=ax)
+                out_dt = target_dt or "int64"
+                if out_dt == "int64":
+                    sym = tr.asarray(out_arr.astype(np.int64), dtype="int64")
+                    self._const_int_vals[id(sym)] = out_arr.astype(np.int64)
+                    return sym
+                return tr.asarray(out_arr.astype(np.dtype(out_dt)), dtype=out_dt)
+            x = _ensure_sym(tr, src)
+            return tr.cumulative_sum(x, axis=dim, dtype=target_dt)
 
         if name == "aten.tanh.default":
             return tr.tanh(_ensure_sym(tr, args[0]))
@@ -1378,6 +1410,10 @@ def _fx_trace_compat_context(
             or t.is_complex()
         ):
             return None
+        # Flush any pending in-place functional mutations with dispatch enabled
+        # so both the concrete tensor values and the proxy graph reflect mutations.
+        if torch._is_functional_tensor(t):
+            torch._sync(t)
         modes = [
             m
             for m in _get_current_dispatch_mode_stack()
@@ -1410,6 +1446,11 @@ def _fx_trace_compat_context(
                             proxy_nodes.append(slot.proxy.node)
                         elif hasattr(slot, "node"):
                             proxy_nodes.append(slot.node)
+            # Fail closed for wrapped tensors inside ProxyTorchDispatchMode when
+            # their proxy lineage cannot be recovered; unwrapped closure constants
+            # and module buffers have len(layers) == 1.
+            if modes and len(layers) > 1 and not proxy_nodes:
+                return None
             if proxy_nodes:
                 graph = proxy_nodes[0].graph
                 phs = [nd for nd in graph.nodes if nd.op == "placeholder"]
@@ -1559,6 +1600,7 @@ def lower_fx_to_tensor_ir(
         functionalize(_traced_fn),
         decomposition_table=_tensor_ir_decompositions(torch),
         tracing_mode=tracing_mode,
+        _allow_non_fake_inputs=(tracing_mode != "real"),
     )(*traced_examples)
     # Prune dead integer metadata ops (e.g. `num_three_body.sum() > 0` consumed
     # only by a specialized `.item()` guard) before lowering into TensorIR.
@@ -2228,6 +2270,7 @@ def _build_native_torch_callable(
     execution: str = "auto",
     enable_autograd: bool = True,
     target: str = "sm_80",
+    gemm_precision: str = "fp32",
     cache_dir: str | None = None,
     dynamic_axes: dict[str, dict[int, str | tuple[str, int]]] | None = None,
     symbol_order: tuple[str, ...] = (),
@@ -2303,6 +2346,7 @@ def _build_native_torch_callable(
                 weight_feeds=weights,
                 index_target_symbols=idx_tgt_map or None,
                 target=target,
+                gemm_precision=gemm_precision,
                 cache_dir=cache_dir,
             )
             fwd_fallback_reason[chosen] = None
@@ -2437,9 +2481,22 @@ def _build_native_torch_callable(
             )
 
         stream = 0
+        all_device_inputs = is_cuda_runner and out_dev.type == "cuda" and all(
+            is_dev for _, _, is_dev in in_ptrs.values()
+        )
         if is_cuda_runner and out_dev.type == "cuda":
             stream = int(torch.cuda.current_stream(out_dev).cuda_stream)
-        runner.run_raw_ptrs(in_ptrs, out_ptrs, sym_extents=sym_vals, stream=stream, sync=True)
+        # Keep execution asynchronous on PyTorch's active CUDA stream when every
+        # input and output lives on device (PyTorch's stream-ordered allocator
+        # preserves live buffers until queued ops finish). Synchronize only when
+        # staging from host buffers so temporary host memory stays valid.
+        runner.run_raw_ptrs(
+            in_ptrs,
+            out_ptrs,
+            sym_extents=sym_vals,
+            stream=stream,
+            sync=not all_device_inputs,
+        )
         exec_info = {
             "selected_backend": f"native_{runner.backend}",
             "fallback_reason": None,
@@ -2531,6 +2588,7 @@ def _build_native_torch_callable(
                     weight_feeds=weights,
                     index_target_symbols=idx_tgt_map or None,
                     target=target,
+                    gemm_precision=gemm_precision,
                     cache_dir=cache_dir,
                 )
                 bwd_fb = None
@@ -2661,6 +2719,7 @@ def _build_native_torch_callable(
                         execution=execution,
                         enable_autograd=True,
                         target=target,
+                        gemm_precision=gemm_precision,
                         cache_dir=cache_dir,
                         dynamic_axes=bwd_dyn_axes or None,
                         symbol_order=sym_order_t,
@@ -2753,6 +2812,7 @@ def make_torch_compile_backend(
     execution: str = "auto",
     enable_autograd: bool = True,
     target: str = "sm_80",
+    gemm_precision: str = "fp32",
     cache_dir: str | None = None,
 ) -> typing.Callable[[typing.Any, list[typing.Any]], typing.Callable[..., typing.Any]]:
     """Return a ``torch.compile(model, backend=...)`` callable backed by TensorIR.
@@ -2882,6 +2942,7 @@ def make_torch_compile_backend(
                 execution=execution,
                 enable_autograd=enable_autograd,
                 target=target,
+                gemm_precision=gemm_precision,
                 cache_dir=cache_dir,
             )
 
@@ -2946,6 +3007,7 @@ def make_torch_compile_backend(
                         execution=execution,
                         enable_autograd=enable_autograd,
                         target=target,
+                        gemm_precision=gemm_precision,
                         cache_dir=cache_dir,
                     )
                     specialized_cache[shape_key] = fn_spec
@@ -3056,6 +3118,7 @@ def make_torch_compile_backend(
             execution=execution,
             enable_autograd=enable_autograd,
             target=target,
+            gemm_precision=gemm_precision,
             cache_dir=cache_dir,
             dynamic_axes=dynamic_axes,
             symbol_order=symbol_order,
@@ -3077,6 +3140,7 @@ _SUPPORTED_TORCH_COMPILE_OPTIONS = frozenset(
         "execution",
         "enable_autograd",
         "target",
+        "gemm_precision",
         "cache_dir",
     }
 )
@@ -3111,6 +3175,7 @@ def torch_compile_backend(
     execution = "auto"
     enable_autograd = True
     target = "sm_80"
+    gemm_precision = "fp32"
     cache_dir: str | None = None
     if options is not None:
         unknown = sorted(set(options) - _SUPPORTED_TORCH_COMPILE_OPTIONS)
@@ -3132,6 +3197,8 @@ def torch_compile_backend(
             enable_autograd = bool(options["enable_autograd"])
         if "target" in options:
             target = str(options["target"])
+        if "gemm_precision" in options:
+            gemm_precision = str(options["gemm_precision"])
         if "cache_dir" in options and options["cache_dir"] is not None:
             cache_dir = str(options["cache_dir"])
     return make_torch_compile_backend(
@@ -3139,5 +3206,6 @@ def torch_compile_backend(
         execution=execution,
         enable_autograd=enable_autograd,
         target=target,
+        gemm_precision=gemm_precision,
         cache_dir=cache_dir,
     )(gm, example_inputs)

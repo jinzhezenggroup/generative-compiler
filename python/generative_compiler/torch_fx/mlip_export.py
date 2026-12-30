@@ -145,7 +145,10 @@ def trace_torch_edge_mlip(
         with _fx_trace_compat_context(
             torch,
             specialize_static_int_scalars=True,
-            disallowed_placeholder_indices=frozenset({0}),
+            # Block all 6 dynamic graph inputs (ev, di, si, dt, dte, ste) from
+            # specializing .item()/tolist() against random sample inputs, while
+            # still permitting module buffers / local constants and requires_grad_().
+            disallowed_placeholder_indices=frozenset(range(6)),
         ):
             if arity >= 6:
                 return fn(ev, di, si, dt, dte, ste)

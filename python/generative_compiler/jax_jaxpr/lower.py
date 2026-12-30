@@ -132,9 +132,18 @@ def _as_np_array(val: typing.Any) -> np.ndarray:
     return np.asarray(val)
 
 
+def _reject_leaked_int_shift(x: typing.Any) -> None:
+    if isinstance(x, tuple) and len(x) == 3 and x[0] == "_nonneg_shifted":
+        raise NotImplementedError(
+            f"Runtime integer arithmetic on int64 index tensors (offset {x[2]:+d}) "
+            "is not supported outside JAX's negative-index normalization guard."
+        )
+
+
 def _ensure_sym(
     tr: ArrayApiTracer, x: typing.Any, *, dtype: str | None = None
 ) -> typing.Any:
+    _reject_leaked_int_shift(x)
     if isinstance(x, SymbolicArray):
         if dtype is not None and str(x.dtype) != dtype:
             return tr.astype(x, dtype)
@@ -256,6 +265,7 @@ class JaxprLowerer:
         return any(sym_z.shape[0] == dim_sz for sym_z in self.sym_zero_anchors)
 
     def _cast_sym(self, x: typing.Any, target_dt: str) -> typing.Any:
+        _reject_leaked_int_shift(x)
         tr = self.tr
         c = self._get_const(x)
         if c is not None:
@@ -346,6 +356,7 @@ class JaxprLowerer:
         return self._register_const(sym, arr)
 
     def _unwrap_1d_idx(self, idx_obj: typing.Any) -> typing.Any:
+        _reject_leaked_int_shift(idx_obj)
         if id(idx_obj) in self._int_1d_origin:
             return self._int_1d_origin[id(idx_obj)]
         cur = idx_obj
@@ -1618,6 +1629,14 @@ def compile_jax_function(
     :func:`~generative_compiler.tensor.native_jit.compile_and_load`, and returns
     a callable accepting NumPy / JAX arrays directly without invoking XLA at
     runtime.
+
+    Notes
+    -----
+    Runtime integer index arrays used in gathers or ``.at[idx].add(...)`` /
+    ``.at[idx].max(...)`` must contain non-negative indices ``0 <= idx < extent``.
+    JAX's negative-index wrap guard is folded to preserve direct TensorIR
+    indexing, and out-of-range or negative runtime indices are rejected by
+    native bounds checks.
     """
     from ..tensor import (
         Program,

@@ -409,5 +409,14 @@ def test_compile_jax_function_at_scatter_add_and_gather() -> None:
             rtol=1e-13,
             atol=1e-13,
         )
+
+        # Runtime integer arithmetic outside JAX's negative-index guard raises a clear error.
+        with pytest.raises(NotImplementedError, match="int64 index tensors"):
+            compile_jax_function(
+                lambda u, sites: u[sites + 1],
+                (u_ex, sites_i32),
+                backend="cpu",
+                default_float_dtype="float64",
+            )
     finally:
         jax.config.update("jax_enable_x64", prev_x64)

@@ -24,7 +24,7 @@ from .cuda_plan import (
 from .cuda_reduction import (
     cooperative_reduction_provider,
 )
-from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
+from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, INT64_VIEWS, TRANSCENDENTALS
 from .rational_power import emit_rational_power_statements
 from .scaled_arithmetic import emit_scaled_bilinear
 from .transpose_lowering import coalesce_transpose as _coalesce_transpose
@@ -545,13 +545,7 @@ def _value(
     """Emit scalar evaluation with each original arithmetic error boundary."""
     step = plan.steps[i]
     node, a, args = step.node, step.node.attrs, step.inputs
-    if node.spec.dtype == "int64" and node.op not in (
-        "reshape",
-        "transpose",
-        "slice",
-        "broadcast",
-        "gather",
-    ):
+    if node.spec.dtype == "int64" and node.op not in INT64_VIEWS:
         raise ValueError("int64 TensorIR controls are read-only CUDA inputs")
     shape = node.spec.shape
     c = [_coordinate("z", shape, axis) for axis in range(len(shape))]

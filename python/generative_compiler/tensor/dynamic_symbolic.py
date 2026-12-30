@@ -891,10 +891,17 @@ def propagate_symbolic_shapes(
             # the scatter loop cannot read past a differently-sized map.
             for mapping in maps_max:
                 if sym_shapes[mapping][0] != src_s[0]:
-                    raise ValueError(
-                        f"step {i} (runtime_indexed_max) map step {mapping} domain "
-                        f"{sym_shapes[mapping][0]} does not match source domain {src_s[0]}"
-                    )
+                    if (
+                        src_s[0].is_static
+                        and not sym_shapes[mapping][0].is_static
+                        and _upgrade_broadcast_axis(src_step, 0, sym_shapes[mapping][0])
+                    ):
+                        src_s = sym_shapes[src_step]
+                    else:
+                        raise ValueError(
+                            f"step {i} (runtime_indexed_max) map step {mapping} domain "
+                            f"{sym_shapes[mapping][0]} does not match source domain {src_s[0]}"
+                        )
             # Validate unselected source axes match initializer destination axes.
             src_ax = 1
             for ax in range(len(init_s)):
@@ -944,7 +951,8 @@ def propagate_symbolic_shapes(
                     map_target_sym.setdefault(mapping, set()).add(init_s[ax])
             s = tuple(init_s)
         elif node.op == "runtime_indexed_scatter_add":
-            src_s = sym_shapes[args[0]]
+            src_step = args[0]
+            src_s = sym_shapes[src_step]
             maps_sc = args[1:]
             selected_axes = tuple(a["axes"])
             selected_set = set(selected_axes)
@@ -952,10 +960,17 @@ def propagate_symbolic_shapes(
             # Validate every index map matches the source domain symbolically.
             for mapping in maps_sc:
                 if sym_shapes[mapping][0] != src_s[0]:
-                    raise ValueError(
-                        f"step {i} (runtime_indexed_scatter_add) map step {mapping} domain "
-                        f"{sym_shapes[mapping][0]} does not match source domain {src_s[0]}"
-                    )
+                    if (
+                        src_s[0].is_static
+                        and not sym_shapes[mapping][0].is_static
+                        and _upgrade_broadcast_axis(src_step, 0, sym_shapes[mapping][0])
+                    ):
+                        src_s = sym_shapes[src_step]
+                    else:
+                        raise ValueError(
+                            f"step {i} (runtime_indexed_scatter_add) map step {mapping} domain "
+                            f"{sym_shapes[mapping][0]} does not match source domain {src_s[0]}"
+                        )
             dims_out: list[SymDim] = []
             src_ax = 1
             for ax, d in enumerate(shape):
@@ -1055,6 +1070,16 @@ def propagate_symbolic_shapes(
             raise ValueError(
                 f"unsupported primitive in symbolic shape propagation: {node.op}"
             )
+
+        # Propagate index-map target symbols through pure int64 views
+        # (e.g. `edge_index[1]` -> slice + reshape of a 2D `(2, E)` int64 input).
+        if (
+            node.spec.dtype == "int64"
+            and node.op in ("slice", "reshape", "transpose", "broadcast", "gather")
+            and args
+            and args[0] in map_target_sym
+        ):
+            map_target_sym.setdefault(i, set()).update(map_target_sym[args[0]])
 
         # Validate linearity and exact trace-shape agreement.
         _sym_product(s)

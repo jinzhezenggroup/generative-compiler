@@ -510,6 +510,8 @@ def test_torch_compile_int64_index_gather_and_2d_edge_index() -> None:
 
     # Also verify dynamic shapes, multi-D int64 gathers (neighbor lists),
     # and composed scatter_add on batch[edge_index[0]].
+    from generative_compiler.torch_fx import get_last_torch_compile_execution
+
     compiled_dyn = torch.compile(
         gnn_step,
         backend="generative_compiler",
@@ -525,6 +527,7 @@ def test_torch_compile_int64_index_gather_and_2d_edge_index() -> None:
         l_ref.backward()
         l_cmp = compiled_dyn(p2, ei, nt, embed)
         l_cmp.backward()
+        assert get_last_torch_compile_execution()["forward"]["selected_backend"] == "native_cpu"
         np.testing.assert_allclose(
             l_cmp.detach().numpy(), l_ref.detach().numpy(), rtol=1e-13, atol=1e-13
         )
@@ -565,6 +568,7 @@ def test_torch_compile_int64_index_gather_and_2d_edge_index() -> None:
     lr.backward()
     lc = cmp_nb(pc, nlist0, node_types, embed, edge_index, batch0)
     lc.backward()
+    assert get_last_torch_compile_execution()["forward"]["selected_backend"] == "native_cpu"
     np.testing.assert_allclose(lc.detach().numpy(), lr.detach().numpy(), rtol=1e-13, atol=1e-13)
     assert pr.grad is not None and pc.grad is not None
     np.testing.assert_allclose(pc.grad.numpy(), pr.grad.numpy(), rtol=1e-13, atol=1e-13)
@@ -717,7 +721,8 @@ def test_lower_fx_requires_grad_and_static_int_metadata() -> None:
             static_inputs={"coord"},
         )
 
-    # trace_torch_edge_mlip also tolerates in-place requires_grad_() inside forward().
+    # trace_torch_edge_mlip also tolerates in-place requires_grad_() inside forward()
+    # with exact energy/force parity, while rejecting .item() on dynamic graph inputs.
     def mace_like_edge(ev: torch.Tensor, di: torch.Tensor, si: torch.Tensor, dt: torch.Tensor):
         ev.requires_grad_(True)
         r2 = (ev * ev).sum(dim=-1)
@@ -725,6 +730,218 @@ def test_lower_fx_requires_grad_and_static_int_metadata() -> None:
         return ea.sum(), ea
 
     traced_m, _ = trace_torch_edge_mlip(
-        mace_like_edge, rcut=5.0, species=("H", "O"), edge_dtype="float64"
+        mace_like_edge,
+        rcut=5.0,
+        species=("H", "O"),
+        edge_dtype="float64",
+        trace_n_atoms=7,
+        trace_n_edges=11,
     )
-    assert "energy" in traced_m.program.outputs
+    ev_t = torch.randn(11, 3, dtype=torch.float64, requires_grad=True)
+    di_t = torch.tensor([0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3], dtype=torch.int64)
+    si_t = torch.tensor([1, 2, 3, 4, 5, 6, 0, 2, 3, 4, 5], dtype=torch.int64)
+    dt_t = torch.tensor([0, 1, 0, 1, 0, 1, 0], dtype=torch.int64)
+    ref_e, _ = mace_like_edge(ev_t, di_t, si_t, dt_t)
+    (ref_eg,) = torch.autograd.grad(ref_e, (ev_t,))
+    res_m = execute(
+        traced_m.program,
+        {
+            **traced_m.weight_feeds,
+            "edge_vec": ev_t.detach().numpy(),
+            "dst_idx": di_t.numpy(),
+            "src_idx": si_t.numpy(),
+            "dst_type": dt_t.numpy(),
+            "dst_type_e": dt_t.numpy()[di_t.numpy()],
+            "src_type_e": dt_t.numpy()[si_t.numpy()],
+        },
+    )
+    np.testing.assert_allclose(res_m.outputs["energy"], ref_e.detach().numpy(), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(res_m.outputs["edge_grad"], ref_eg.detach().numpy(), rtol=1e-13, atol=1e-13)
+
+    def bad_dynamic_dt_item(ev: torch.Tensor, di: torch.Tensor, si: torch.Tensor, dt: torch.Tensor):
+        n_h = (dt == 0).sum().item()
+        return (ev * ev).sum() + float(n_h)
+
+    with pytest.raises(RuntimeError, match="_local_scalar_dense"):
+        trace_torch_edge_mlip(
+            bad_dynamic_dt_item, rcut=5.0, species=("H", "O"), edge_dtype="float64"
+        )
+
+    # In-place mutated functional int tensors must sync before .tolist(), and
+    # float-mutated int tensors must still be rejected.
+    def mutated_int_tolist(pos: torch.Tensor) -> torch.Tensor:
+        x = torch.zeros(2, dtype=torch.long)
+        y = x[0:1]
+        x.fill_(5)
+        vals = y.tolist()
+        return pos.sum() * float(vals[0])
+
+    prog_mut, tr_mut = lower_fx_to_tensor_ir(
+        mutated_int_tolist,
+        (pos0,),
+        input_names=("coord",),
+        differentiable_inputs={"coord"},
+        default_float_dtype="float64",
+    )
+    res_mut = execute(prog_mut, {**tr_mut.weights, "coord": pos0.numpy()})
+    np.testing.assert_allclose(
+        res_mut.outputs["out"], float(pos0.sum().item()) * 5.0, rtol=1e-13, atol=1e-13
+    )
+
+    def bad_float_mutated_tolist(pos: torch.Tensor) -> torch.Tensor:
+        x = torch.zeros(2, dtype=torch.long)
+        x[0] = (pos.sum() > 0).long()
+        return pos.sum() * float(x.tolist()[0])
+
+    with pytest.raises(RuntimeError, match="_local_scalar_dense|tolist|data-dependent"):
+        lower_fx_to_tensor_ir(
+            bad_float_mutated_tolist,
+            (pos0,),
+            input_names=("coord",),
+            differentiable_inputs={"coord"},
+            default_float_dtype="float64",
+        )
+
+    # tracing_mode="fake" supports nn.Module parameters/buffers and static_inputs,
+    # and tracing_mode="symbolic" supports aten.sym_size.int shape queries.
+    class TinyMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(3, dtype=torch.float64) * 2.0)
+
+        def forward(self, pos: torch.Tensor, ei: torch.Tensor) -> torch.Tensor:
+            return (pos[ei[0]] * self.w).sum()
+
+    mod = TinyMod().eval()
+    prog_fk, tr_fk = lower_fx_to_tensor_ir(
+        mod,
+        (pos0, ei0),
+        input_names=("coord", "ei"),
+        differentiable_inputs={"coord"},
+        static_inputs={"ei"},
+        default_float_dtype="float64",
+        tracing_mode="fake",
+    )
+    res_fk = execute(prog_fk, {**tr_fk.weights, "coord": pos0.numpy()})
+    np.testing.assert_allclose(
+        res_fk.outputs["out"], mod(pos0, ei0).detach().numpy(), rtol=1e-13, atol=1e-13
+    )
+
+    def sym_shape_fn(pos: torch.Tensor) -> torch.Tensor:
+        z = torch.zeros(pos.shape[0], 3, dtype=pos.dtype)
+        return (pos + z).sum()
+
+    prog_sym, tr_sym = lower_fx_to_tensor_ir(
+        sym_shape_fn,
+        (pos0,),
+        input_names=("coord",),
+        differentiable_inputs={"coord"},
+        default_float_dtype="float64",
+        tracing_mode="symbolic",
+    )
+    res_sym = execute(prog_sym, {**tr_sym.weights, "coord": pos0.numpy()})
+    np.testing.assert_allclose(
+        res_sym.outputs["out"], sym_shape_fn(pos0).detach().numpy(), rtol=1e-13, atol=1e-13
+    )
+
+
+def test_int64_views_edge_cases_dynamic_symdim_and_native_cpu_dtype(
+    tmp_path,
+) -> None:
+    """Verify INT64_VIEWS edge cases: empty start>stop slice, chained reshaped gather,
+    dynamic SymDim propagation through edge_index views & composed scatter_add, and
+    exact int64 output publication in NativeTensorProgram.
+    """
+    from pathlib import Path
+
+    from generative_compiler.common.cpp_adapter import CppCompilerAdapter
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cpu import NativeTensorProgram
+    from generative_compiler.tensor.cuda_plan import plan_cuda
+    from generative_compiler.tensor.dynamic_symbolic import propagate_symbolic_shapes
+
+    # 1. Empty slice with start > stop on int64 does not crash _materialize_int64_slice.
+    tr0 = ArrayApiTracer()
+    pos0 = tr0.register_input("pos", (5, 3), dtype="float64")
+    ei0 = tr0.register_input("edge_index", (2, 5), dtype="int64")
+    with tr0.activate():
+        empty_idx = ei0[0, 3:1]
+        empty_gathered = tr0.take(pos0, empty_idx, axis=0)
+    assert empty_gathered.shape == (0, 3)
+
+    # 2. Chained _DeferredIntGather over reshaped multi-D int64 index preserves 1D shape.
+    tr1 = ArrayApiTracer()
+    tbl1 = tr1.register_input("tbl", (4, 8), dtype="float64")
+    nt1 = tr1.register_input("nt", (5,), dtype="int64")
+    ei1 = tr1.register_input("ei", (2, 6), dtype="int64")
+    with tr1.activate():
+        flat_ei = tr1.reshape(ei1, (12,))
+        chained = tr1.take(nt1, flat_ei, axis=0)
+        out1 = tr1.take(tbl1, chained, axis=0)
+    assert out1.shape == (12, 8)
+
+    # 3. Dynamic SymDim propagation through edge_index[1] view and composed batch[edge_index[1]] scatter_add.
+    tr2 = ArrayApiTracer()
+    pos2 = tr2.register_input("pos", (7, 4), dtype="float32")
+    ei2 = tr2.register_input("edge_index", (2, 11), dtype="int64")
+    batch2 = tr2.register_input("batch", (7,), dtype="int64")
+    with tr2.activate():
+        msg = tr2.take(pos2, ei2[0], axis=0)
+        node_agg = tr2.scatter_add(tr2.zeros((7, 4), dtype="float32"), ei2[1], msg, axis=0)
+        graph_agg = tr2.scatter_add(
+            tr2.zeros((2, 4), dtype="float32"), batch2[ei2[1]], msg, axis=0
+        )
+    prog2 = optimize(Program({"node_agg": node_agg.node, "graph_agg": graph_agg.node}))
+    plan2 = plan_cuda(prog2, cuda_target_info("sm_80"))
+    sym_shapes, _ = propagate_symbolic_shapes(
+        plan2,
+        dynamic_axes={"pos": {0: "N"}, "edge_index": {1: "E"}, "batch": {0: "N"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"edge_index": "N"},
+    )
+    out_steps = dict(plan2.outputs)
+    assert sym_shapes[out_steps["node_agg"]][0].sym == "N"
+    assert sym_shapes[out_steps["graph_agg"]][0].is_static
+    assert sym_shapes[out_steps["graph_agg"]][0].factor == 2
+
+    # 4. NativeTensorProgram.execute() preserves exact int64 output dtype (> 2^53).
+    tr3 = ArrayApiTracer()
+    ei3 = tr3.register_input("ei", (2, 3), dtype="int64")
+    with tr3.activate():
+        row1 = tr3._materialize_int64_slice(ei3[1])
+    assert row1 is not None
+    prog3 = Program({"row1": row1.node})
+    native3 = NativeTensorProgram(
+        prog3, compiler=CppCompilerAdapter(Path("c++")), cache=tmp_path
+    )
+    big_vals = np.array(
+        [[1, 2, 3], [(1 << 55) + 7, (1 << 55) + 9, (1 << 55) + 11]], dtype=np.int64
+    )
+    out3 = native3.execute({"ei": big_vals})
+    assert out3["row1"].dtype == np.int64
+    np.testing.assert_array_equal(out3["row1"], big_vals[1])
+
+    # 5. Composed scatter_add over reshaped (1, N) source map works; non-1D (2, 3) rejects clearly.
+    tr4 = ArrayApiTracer()
+    dst4 = tr4.register_input("dst", (2, 3), dtype="float64")
+    upd4 = tr4.register_input("upd", (4, 3), dtype="float64")
+    raw_map = tr4.register_input("raw_map", (5,), dtype="int64")
+    idx4 = tr4.register_input("idx", (4,), dtype="int64")
+    bad_2d = tr4.register_input("bad_2d", (2, 3), dtype="int64")
+    with tr4.activate():
+        from generative_compiler.mlip._symbolic_int import _DeferredIntGather
+
+        ok_sc = tr4.scatter_add(
+            dst4,
+            _DeferredIntGather(source=tr4.reshape(raw_map, (1, 5)), index=idx4, shape=(4,)),
+            upd4,
+            axis=0,
+        )
+        assert ok_sc.shape == (2, 3)
+        with pytest.raises(ValueError, match="1D source index map"):
+            tr4.scatter_add(
+                dst4,
+                _DeferredIntGather(source=bad_2d, index=idx4, shape=(4,)),
+                upd4,
+                axis=0,
+            )
