@@ -38,8 +38,14 @@ def test_higher_order_ad_slice_scatter_axis_collision() -> None:
     d_i = Index("d", IndexSpace(f"_array_extent_{d_in}", "matrix", d_in))
     c_i = Index("c", IndexSpace(f"_array_extent_{2 * h}", "matrix", 2 * h))
 
-    x = input_tensor("x", TensorSpec((n_i, d_i), dtype="float64", role="parameter", differentiable=True))
-    w = input_tensor("w", TensorSpec((d_i, c_i), dtype="float64", role="parameter", differentiable=True))
+    x = input_tensor(
+        "x",
+        TensorSpec((n_i, d_i), dtype="float64", role="parameter", differentiable=True),
+    )
+    w = input_tensor(
+        "w",
+        TensorSpec((d_i, c_i), dtype="float64", role="parameter", differentiable=True),
+    )
     h_pre = einsum("nd,dc->nc", x, w)
     a = slice_tensor(h_pre, ((0, n), (0, h)))
     g = reshape(slice_tensor(h_pre, ((0, n), (h, 2 * h))), a.spec.indices)
@@ -53,7 +59,9 @@ def test_higher_order_ad_slice_scatter_axis_collision() -> None:
     gx_node = vjp1.program.outputs[gx_name]
 
     # 2nd-order AD: d(sum(gx^2)) / dw
-    loss_prog = optimize(Program({"loss": reduce_sum(multiply(gx_node, gx_node), (0, 1))}))
+    loss_prog = optimize(
+        Program({"loss": reduce_sum(multiply(gx_node, gx_node), (0, 1))})
+    )
     vjp2 = transpose_program(loss_prog, ("loss",), inputs=("w",))
     seed2 = next(iter(vjp2.input_map))
     gw_name = next(g_nm for g_nm, orig in vjp2.output_map.items() if orig == "w")
@@ -72,8 +80,16 @@ def test_higher_order_ad_slice_scatter_axis_collision() -> None:
             wp[i, j] += eps
             wm = w_np.copy()
             wm[i, j] -= eps
-            lp = float(execute(loss_prog, {"x": x_np, "w": wp, seed1: np.array(1.0)}).outputs["loss"])
-            lm = float(execute(loss_prog, {"x": x_np, "w": wm, seed1: np.array(1.0)}).outputs["loss"])
+            lp = float(
+                execute(loss_prog, {"x": x_np, "w": wp, seed1: np.array(1.0)}).outputs[
+                    "loss"
+                ]
+            )
+            lm = float(
+                execute(loss_prog, {"x": x_np, "w": wm, seed1: np.array(1.0)}).outputs[
+                    "loss"
+                ]
+            )
             gw_fd[i, j] = (lp - lm) / (2.0 * eps)
     np.testing.assert_allclose(gw_ad, gw_fd, atol=1e-6, rtol=1e-5)
 
@@ -92,7 +108,9 @@ def test_array_api_tracer_logaddexp_asinh_cumsum_and_bounded_int64() -> None:
         cs_const = tr.cumulative_sum(np.array([2, 3, 5], dtype=np.int64), axis=0)
         idx_clipped = tr.clip(idx, 0, 3)
         idx_maxed = tr.maximum(idx_clipped, tr.zeros_like(idx_clipped))
-        tbl = tr.asarray(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64), dtype="float64")
+        tbl = tr.asarray(
+            np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64), dtype="float64"
+        )
         gathered = tr.take(tbl, idx_maxed, axis=0)
 
     prog = optimize(
@@ -117,7 +135,9 @@ def test_array_api_tracer_logaddexp_asinh_cumsum_and_bounded_int64() -> None:
     np.testing.assert_allclose(out["ash2"], np.arcsinh(y_np), atol=1e-12)
     np.testing.assert_allclose(out["cs"], np.cumsum(x_np), atol=1e-12)
     np.testing.assert_array_equal(out["cs_const"], np.array([2, 5, 10], dtype=np.int64))
-    np.testing.assert_allclose(out["gathered"], np.array([1.0, 4.0, 2.0, 3.0, 1.0]), atol=1e-12)
+    np.testing.assert_allclose(
+        out["gathered"], np.array([1.0, 4.0, 2.0, 3.0, 1.0]), atol=1e-12
+    )
 
 
 def test_dynamic_cuda_virtual_gather_fusion_and_row_decomp_codegen() -> None:
@@ -129,10 +149,14 @@ def test_dynamic_cuda_virtual_gather_fusion_and_row_decomp_codegen() -> None:
     c_i = Index("c", IndexSpace("_array_extent_32", "matrix", 32))
     m_i = Index("m", IndexSpace("_array_extent_4", "matrix", 4))
 
-    h_node = input_tensor("h_node", TensorSpec((k_i, n_i, c_i), dtype="float32", role="input"))
+    h_node = input_tensor(
+        "h_node", TensorSpec((k_i, n_i, c_i), dtype="float32", role="input")
+    )
     src_idx = input_tensor("src_idx", TensorSpec((e_i,), dtype="int64", role="input"))
     dst_idx = input_tensor("dst_idx", TensorSpec((e_i,), dtype="int64", role="input"))
-    rot = input_tensor("rot", TensorSpec((e_i, m_i, k_i), dtype="float32", role="input"))
+    rot = input_tensor(
+        "rot", TensorSpec((e_i, m_i, k_i), dtype="float32", role="input")
+    )
 
     # Virtual transpose (K, N, C) -> (N, K, C), gathered by src & dst, summed, then contracted by edge matrix.
     h_nkc = transpose(h_node, (1, 0, 2))
@@ -188,14 +212,26 @@ def test_ad_combine_collapses_disjoint_scatter_adds_to_concat() -> None:
     rng = np.random.default_rng(11)
     n_i = Index("n", IndexSpace("_array_extent_8", "matrix", 8))
     c_i = Index("c", IndexSpace("_array_extent_4", "matrix", 4))
-    x = input_tensor("x", TensorSpec((n_i, c_i), dtype="float64", role="parameter", differentiable=True))
+    x = input_tensor(
+        "x",
+        TensorSpec((n_i, c_i), dtype="float64", role="parameter", differentiable=True),
+    )
 
     s0 = slice_tensor(x, ((0, 2), (0, 4)))
     s1 = slice_tensor(x, ((2, 5), (0, 4)))
     s2 = slice_tensor(x, ((5, 8), (0, 4)))
-    w0 = constant(tuple(range(1, 9)), TensorSpec(s0.spec.indices, dtype="float64", role="constant"))
-    w1 = constant(tuple(range(1, 13)), TensorSpec(s1.spec.indices, dtype="float64", role="constant"))
-    w2 = constant(tuple(range(1, 13)), TensorSpec(s2.spec.indices, dtype="float64", role="constant"))
+    w0 = constant(
+        tuple(range(1, 9)),
+        TensorSpec(s0.spec.indices, dtype="float64", role="constant"),
+    )
+    w1 = constant(
+        tuple(range(1, 13)),
+        TensorSpec(s1.spec.indices, dtype="float64", role="constant"),
+    )
+    w2 = constant(
+        tuple(range(1, 13)),
+        TensorSpec(s2.spec.indices, dtype="float64", role="constant"),
+    )
     loss = add(
         reduce_sum(multiply(s0, w0), (0, 1)),
         reduce_sum(multiply(s1, w1), (0, 1)),
@@ -280,7 +316,9 @@ def test_view_canonicalization_slice_of_concat_and_scatter_add() -> None:
     )
 
 
-def test_dynamic_cuda_node_invariant_strided_gemm_zero_div_slice_and_warp_matmuls() -> None:
+def test_dynamic_cuda_node_invariant_strided_gemm_zero_div_slice_and_warp_matmuls() -> (
+    None
+):
     """Verify node-invariant stride=0 batched GEMM, zero-div slice, and warp-cooperative matmuls."""
     n_t, e_t = 17, 29
     n_i = Index("n", IndexSpace(f"_array_extent_{n_t}", "matrix", n_t))
@@ -291,15 +329,21 @@ def test_dynamic_cuda_node_invariant_strided_gemm_zero_div_slice_and_warp_matmul
 
     # 1. Node-invariant broadcast (N, 16, 8) @ dynamic (N, 8, 64) AND direct
     #    unbatched-weight (16, 8) @ dynamic (N, 8, 64) -> cublasGemmStridedBatchedEx stride=0.
-    w_static = input_tensor("w_static", TensorSpec((o_i, k_i), dtype="float32", role="parameter"))
+    w_static = input_tensor(
+        "w_static", TensorSpec((o_i, k_i), dtype="float32", role="parameter")
+    )
     w_bcast = broadcast(w_static, (n_i, o_i, k_i), (1, 2))
-    x_dyn = input_tensor("x_dyn", TensorSpec((n_i, k_i, c_i), dtype="float32", role="input"))
+    x_dyn = input_tensor(
+        "x_dyn", TensorSpec((n_i, k_i, c_i), dtype="float32", role="input")
+    )
     y_batched = einsum("nok,nkc->noc", w_bcast, x_dyn)
     y_bbg = einsum("ok,nkc->noc", w_static, x_dyn)
 
     # 2. Leading-axis slice on trailing-dynamic (4, 8, E) -> zero-div arithmetic.
     f4_i = Index("f4", IndexSpace("_array_extent_4", "matrix", 4))
-    z_trail = input_tensor("z_trail", TensorSpec((f4_i, k_i, e_i), dtype="float32", role="input"))
+    z_trail = input_tensor(
+        "z_trail", TensorSpec((f4_i, k_i, e_i), dtype="float32", role="input")
+    )
     z_s1 = slice_tensor(z_trail, ((1, 2), (0, 8), (0, e_t)))
     z_s2 = slice_tensor(z_trail, ((2, 3), (0, 8), (0, e_t)))
     z_prod = multiply(z_s1, reshape(z_s2, z_s1.spec.indices))
@@ -308,13 +352,21 @@ def test_dynamic_cuda_node_invariant_strided_gemm_zero_div_slice_and_warp_matmul
     m10_i = Index("m10", IndexSpace("_array_extent_10", "matrix", 10))
     m16_i = Index("m16", IndexSpace("_array_extent_16", "matrix", 16))
     m32_i = Index("m32", IndexSpace("_array_extent_32", "matrix", 32))
-    a_e = input_tensor("a_e", TensorSpec((e_i, m10_i, m16_i), dtype="float32", role="input"))
-    b_e = input_tensor("b_e", TensorSpec((e_i, m16_i, m32_i), dtype="float32", role="input"))
-    c_e = input_tensor("c_e", TensorSpec((e_i, k_i, m32_i), dtype="float32", role="input"))
+    a_e = input_tensor(
+        "a_e", TensorSpec((e_i, m10_i, m16_i), dtype="float32", role="input")
+    )
+    b_e = input_tensor(
+        "b_e", TensorSpec((e_i, m16_i, m32_i), dtype="float32", role="input")
+    )
+    c_e = input_tensor(
+        "c_e", TensorSpec((e_i, k_i, m32_i), dtype="float32", role="input")
+    )
     mid_nn = einsum("emk,ekc->emc", a_e, b_e)
     out_nt = einsum("emc,ekc->emk", mid_nn, c_e)
 
-    prog = optimize(Program({"y": y_batched, "y_bbg": y_bbg, "z": z_prod, "out_nt": out_nt}))
+    prog = optimize(
+        Program({"y": y_batched, "y_bbg": y_bbg, "z": z_prod, "out_nt": out_nt})
+    )
     bundle = compile_dynamic_program(
         prog,
         backend="cuda",
@@ -348,7 +400,9 @@ def test_run_grouped_batched_gemm_and_zero_weight_duplication() -> None:
     k_i = Index("k", IndexSpace("_array_extent_64", "matrix", 64))
     o_i = Index("o", IndexSpace("_array_extent_128", "matrix", 128))
 
-    w = input_tensor("w", TensorSpec((d_i, k_i, o_i), dtype="float32", role="parameter"))
+    w = input_tensor(
+        "w", TensorSpec((d_i, k_i, o_i), dtype="float32", role="parameter")
+    )
     x = input_tensor("x", TensorSpec((b_i, n_i, k_i), dtype="float32", role="input"))
     w_rep = indexed_gather(w, 0, (0, 1, 1, 1, 2, 2, 2, 2, 2), b_i)
     y = einsum("bnk,bko->bno", x, w_rep)
@@ -418,14 +472,27 @@ def test_bounded_1d_derived_root_auto_tabulation() -> None:
     h_i = Index("h", IndexSpace("_array_extent_8", "matrix", 8))
     o_i = Index("o", IndexSpace("_array_extent_4", "matrix", 4))
 
-    ev = input_tensor("edge_vec", TensorSpec((e_i, v3_i), dtype="float32", role="input"))
-    scale = input_tensor("pair_scale", TensorSpec((e_i, one_i), dtype="float32", role="input"))
+    ev = input_tensor(
+        "edge_vec", TensorSpec((e_i, v3_i), dtype="float32", role="input")
+    )
+    scale = input_tensor(
+        "pair_scale", TensorSpec((e_i, one_i), dtype="float32", role="input")
+    )
     w1 = input_tensor("w1", TensorSpec((one_i, h_i), dtype="float32", role="parameter"))
     w2 = input_tensor("w2", TensorSpec((h_i, o_i), dtype="float32", role="parameter"))
 
     r2 = reduce_sum(multiply(ev, ev), (1,))
     r = sqrt(
-        add(r2, broadcast(constant(Fraction(1, 10000), TensorSpec((), dtype="float32", role="constant")), (e_i,), ()))
+        add(
+            r2,
+            broadcast(
+                constant(
+                    Fraction(1, 10000), TensorSpec((), dtype="float32", role="constant")
+                ),
+                (e_i,),
+                (),
+            ),
+        )
     )
     u = divide(reshape(r, (e_i, one_i)), scale)
     c15 = broadcast(
@@ -478,7 +545,10 @@ def test_build_edge_training_program_joint_second_order_ad() -> None:
         ir_input(
             "p_0",
             TensorSpec(
-                (Index("a0", IndexSpace("_array_extent_3", "matrix", 3)), Index("a1", IndexSpace("_array_extent_16", "matrix", 16))),
+                (
+                    Index("a0", IndexSpace("_array_extent_3", "matrix", 3)),
+                    Index("a1", IndexSpace("_array_extent_16", "matrix", 16)),
+                ),
                 dtype="float32",
                 role="input",
                 differentiable=True,
@@ -489,7 +559,10 @@ def test_build_edge_training_program_joint_second_order_ad() -> None:
         ir_input(
             "p_1",
             TensorSpec(
-                (Index("b0", IndexSpace("_array_extent_16", "matrix", 16)), Index("b1", IndexSpace("_array_extent_1", "matrix", 1))),
+                (
+                    Index("b0", IndexSpace("_array_extent_16", "matrix", 16)),
+                    Index("b1", IndexSpace("_array_extent_1", "matrix", 1)),
+                ),
                 dtype="float32",
                 role="input",
                 differentiable=True,
@@ -556,18 +629,24 @@ def test_tiled_warp_2d_matmul_wide_n_and_k_lowering() -> None:
     # 1. Tiled Path B (NN with N=64, K=25, M=7 < 8) + Tiled Path A (NT with K=64, N=25, M=7).
     m7 = Index("m7", IndexSpace("m7_sp", "matrix", 7))
     w_e = input_tensor("w_e", TensorSpec((e_i, m7, k25), dtype="float32", role="input"))
-    x_e = input_tensor("x_e", TensorSpec((e_i, k25, c64), dtype="float32", role="input"))
+    x_e = input_tensor(
+        "x_e", TensorSpec((e_i, k25, c64), dtype="float32", role="input")
+    )
     y_nn = einsum("emk,ekc->emc", w_e, x_e)
     z_nt = einsum("emc,ekc->emk", y_nn, x_e)
 
     # 2. Tiled Path B2 (NN with N=64, K=36 > 28, M=7) -> M/K tiled acc_m[8] path.
     w36 = input_tensor("w36", TensorSpec((e_i, m7, k36), dtype="float32", role="input"))
-    x36 = input_tensor("x36", TensorSpec((e_i, k36, c64), dtype="float32", role="input"))
+    x36 = input_tensor(
+        "x36", TensorSpec((e_i, k36, c64), dtype="float32", role="input")
+    )
     y36 = einsum("emk,ekc->emc", w36, x36)
 
     # 3. Wide-N batched contraction with small K=9 -> Case 3 cublasGemmStridedBatchedEx.
     a_n = input_tensor("a_n", TensorSpec((n_i, m26, k9), dtype="float32", role="input"))
-    b_n = input_tensor("b_n", TensorSpec((n_i, k9, c512), dtype="float32", role="input"))
+    b_n = input_tensor(
+        "b_n", TensorSpec((n_i, k9, c512), dtype="float32", role="input")
+    )
     c_n = einsum("nmk,nkc->nmc", a_n, b_n)
 
     # 4. Wide-N batched contraction already validated in c_n above.
@@ -612,17 +691,23 @@ def test_selective_dynamic_rematerialization_reduces_peak_memory() -> None:
         tanh,
     )
 
-    n_t, e_t, m_d, c_d = 7, 19, 16, 32
+    n_t, e_t, m_d, c_d = 7, 19, 32, 32
     n_i = Index("n", IndexSpace("N_sp", "matrix", n_t))
     e_i = Index("e", IndexSpace("E_sp", "matrix", e_t))
     m_i = Index("m", IndexSpace("M_sp", "matrix", m_d))
     c_i = Index("c", IndexSpace("C_sp", "matrix", c_d))
     k_i = Index("k", IndexSpace("K_sp", "matrix", 12))
 
-    h0 = input_tensor("h0", TensorSpec((n_i, m_i, c_i), dtype="float32", role="input", differentiable=True))
+    h0 = input_tensor(
+        "h0",
+        TensorSpec((n_i, m_i, c_i), dtype="float32", role="input", differentiable=True),
+    )
     src = input_tensor("src_idx", TensorSpec((e_i,), dtype="int64", role="input"))
     dst = input_tensor("dst_idx", TensorSpec((e_i,), dtype="int64", role="input"))
-    rot = input_tensor("rot", TensorSpec((e_i, k_i, m_i), dtype="float32", role="input", differentiable=True))
+    rot = input_tensor(
+        "rot",
+        TensorSpec((e_i, k_i, m_i), dtype="float32", role="input", differentiable=True),
+    )
 
     # Build a 12-layer message-passing chain so forward gather+add buffers stay live
     # across >120 steps until backward, exceeding the Tier-1 remat threshold.
@@ -713,7 +798,9 @@ def test_bf16_dynamic_arena_and_warp_matmul_storage() -> None:
     c64 = Index("c64", IndexSpace("c64_sp", "matrix", 64))
     d64 = Index("d64", IndexSpace("c64_sp", "matrix", 64))
     w_e = input_tensor("w_e", TensorSpec((e_i, m7, k25), dtype="float32", role="input"))
-    x_e = input_tensor("x_e", TensorSpec((e_i, k25, c64), dtype="float32", role="input"))
+    x_e = input_tensor(
+        "x_e", TensorSpec((e_i, k25, c64), dtype="float32", role="input")
+    )
     w_proj = constant(
         tuple(f"{(k % 7) - 3}/100" for k in range(64 * 64)),
         TensorSpec((c64, d64), dtype="float32", role="constant"),
@@ -771,4 +858,7 @@ def test_concat_conditional_reads_avoid_speculative_ldg() -> None:
     else_idx = src.index("else if", cc_idx)
     branch_snippet = src[else_idx : else_idx + 350]
     assert "__ldg(" not in branch_snippet
-    assert "reinterpret_cast<const __nv_bfloat16*>(" in branch_snippet or "reinterpret_cast<const float*>(" in branch_snippet
+    assert (
+        "reinterpret_cast<const __nv_bfloat16*>(" in branch_snippet
+        or "reinterpret_cast<const float*>(" in branch_snippet
+    )

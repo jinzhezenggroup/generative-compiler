@@ -66,9 +66,13 @@ class GeneralEdgeDematMatch:
     payload_step: int
     fwd_scatter_step: int
     out_width: int
-    d_out_step: int | None        # Dynamic (N, W) dOut tensor (None when uniform constant/scalar only)
+    d_out_step: (
+        int | None
+    )  # Dynamic (N, W) dOut tensor (None when uniform constant/scalar only)
     d_out_uniform_const: float | None  # Scalar constant if dOut is in uniform_constants
-    bwd_gather_step: int | None   # runtime_indexed_select(d_out_step, dst_idx) if present
+    bwd_gather_step: (
+        int | None
+    )  # runtime_indexed_select(d_out_step, dst_idx) if present
     edge_grad_step: int
     fwd_edge_steps: tuple[int, ...]
     bwd_edge_steps: tuple[int, ...]
@@ -171,7 +175,8 @@ def evaluate_edge_demat_cost(
     non_virt = [
         s
         for s in demat_steps
-        if not plan.steps[s].virtual and plan.steps[s].node.op not in ("input", "constant")
+        if not plan.steps[s].virtual
+        and plan.steps[s].node.op not in ("input", "constant")
     ]
     saved_bytes = 0
     for s in non_virt:
@@ -184,12 +189,14 @@ def evaluate_edge_demat_cost(
     fwd_arith = sum(
         1
         for s in fwd_steps - allowed_inputs
-        if not plan.steps[s].virtual and plan.steps[s].node.op not in ("input", "constant")
+        if not plan.steps[s].virtual
+        and plan.steps[s].node.op not in ("input", "constant")
     )
     bwd_arith = sum(
         1
         for s in bwd_steps - allowed_inputs
-        if not plan.steps[s].virtual and plan.steps[s].node.op not in ("input", "constant")
+        if not plan.steps[s].virtual
+        and plan.steps[s].node.op not in ("input", "constant")
     )
     total_ops = fwd_arith + bwd_arith
 
@@ -327,7 +334,10 @@ def match_general_edge_demat_csr(
             continue
         if not _is_n_step(sym_shapes[i]) or not _is_e_step(sym_shapes[pay_s]):
             continue
-        if st.node.spec.dtype != "float32" or plan.steps[pay_s].node.spec.dtype != "float32":
+        if (
+            st.node.spec.dtype != "float32"
+            or plan.steps[pay_s].node.spec.dtype != "float32"
+        ):
             continue
         scatter_candidates.append((i, pay_s))
 
@@ -395,7 +405,10 @@ def match_general_edge_demat_csr(
             cand_dout = st.inputs[0]
             dout_tail = _tail_shape(sym_shapes[cand_dout])
             dout_w = int(prod(dout_tail)) if dout_tail else 1
-            if dout_w != out_width or plan.steps[cand_dout].node.spec.dtype != "float32":
+            if (
+                dout_w != out_width
+                or plan.steps[cand_dout].node.spec.dtype != "float32"
+            ):
                 return None
             if cand_dout in u_consts:
                 uval = u_consts[cand_dout]
@@ -444,7 +457,11 @@ def match_general_edge_demat_csr(
             continue
         if _is_e_step(sym_shapes[i]):
             if st.virtual and all(
-                (ch in allowed_e_inputs or ch in absorbed_all or _is_static_step(sym_shapes[ch]))
+                (
+                    ch in allowed_e_inputs
+                    or ch in absorbed_all
+                    or _is_static_step(sym_shapes[ch])
+                )
                 for ch in st.inputs
             ):
                 extra_virt_e.add(i)
@@ -472,9 +489,14 @@ def match_general_edge_demat_csr(
                     and plan.steps[ch].node.op != "constant"
                 ):
                     return None
-                if ch in s_offs and ch not in u_consts and plan.steps[ch].node.spec.dtype not in (
-                    "float32",
-                    "int64",
+                if (
+                    ch in s_offs
+                    and ch not in u_consts
+                    and plan.steps[ch].node.spec.dtype
+                    not in (
+                        "float32",
+                        "int64",
+                    )
                 ):
                     return None
 

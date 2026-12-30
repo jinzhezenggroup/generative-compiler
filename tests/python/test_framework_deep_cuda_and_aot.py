@@ -83,7 +83,9 @@ def test_cuda_dynamic_bilinear_scatter_match_and_emit_fp32_and_fp64() -> None:
         dynamic_h=True,
         dacc_layout="contiguous",
     )
-    plan_a = plan_cuda(prog_a, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE)
+    plan_a = plan_cuda(
+        prog_a, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE
+    )
     sym_a, _ = propagate_symbolic_shapes(
         plan_a, dynamic_axes=dyn_a, symbol_order=("N", "E"), index_target_symbols=idx_a
     )
@@ -117,9 +119,14 @@ def test_cuda_dynamic_bilinear_scatter_match_and_emit_fp32_and_fp64() -> None:
             dynamic_h=False,
             dacc_layout=layout,
         )
-        plan_b = plan_cuda(prog_b, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE)
+        plan_b = plan_cuda(
+            prog_b, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE
+        )
         sym_b, _ = propagate_symbolic_shapes(
-            plan_b, dynamic_axes=dyn_b, symbol_order=("N", "E"), index_target_symbols=idx_b
+            plan_b,
+            dynamic_axes=dyn_b,
+            symbol_order=("N", "E"),
+            index_target_symbols=idx_b,
         )
         matches_b = match_bilinear_spline_scatter_regions(plan_b, sym_b)
         assert len(matches_b) == 1
@@ -135,7 +142,10 @@ def test_cuda_dynamic_bilinear_scatter_match_and_emit_fp32_and_fp64() -> None:
             target="sm_80",
             enable_csr_edge_fusion=True,
         )
-        assert "bss_0_fwd_" in bundle_b.cuda_source and "bss_0_bwd_" in bundle_b.cuda_source
+        assert (
+            "bss_0_fwd_" in bundle_b.cuda_source
+            and "bss_0_bwd_" in bundle_b.cuda_source
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -158,11 +168,19 @@ def test_cuda_emit_general_transpose_cooperative_einsum_and_shared_streamed() ->
 
     t16 = input_tensor(
         "t16",
-        TensorSpec((Index("a", sp16), Index("b", sp4), Index("c", sp16)), dtype="float64", role="input"),
+        TensorSpec(
+            (Index("a", sp16), Index("b", sp4), Index("c", sp16)),
+            dtype="float64",
+            role="input",
+        ),
     )
     t32 = input_tensor(
         "t32",
-        TensorSpec((Index("a", sp32), Index("b", sp4), Index("c", sp32)), dtype="float64", role="input"),
+        TensorSpec(
+            (Index("a", sp32), Index("b", sp4), Index("c", sp32)),
+            dtype="float64",
+            role="input",
+        ),
     )
     t4d = input_tensor(
         "t4d",
@@ -187,15 +205,23 @@ def test_cuda_emit_general_transpose_cooperative_einsum_and_shared_streamed() ->
     sp6 = IndexSpace("s6", "matrix", 6)
     xr = input_tensor(
         "xr",
-        TensorSpec((Index("a", sp4), Index("b", sp6), Index("r", sp32)), dtype="float64", role="input"),
+        TensorSpec(
+            (Index("a", sp4), Index("b", sp6), Index("r", sp32)),
+            dtype="float64",
+            role="input",
+        ),
     )
     a2 = input_tensor(
-        "a2", TensorSpec((Index("i", sp4), Index("k", sp32)), dtype="float64", role="input")
+        "a2",
+        TensorSpec((Index("i", sp4), Index("k", sp32)), dtype="float64", role="input"),
     )
     b2 = input_tensor(
-        "b2", TensorSpec((Index("k", sp32), Index("j", sp6)), dtype="float64", role="input")
+        "b2",
+        TensorSpec((Index("k", sp32), Index("j", sp6)), dtype="float64", role="input"),
     )
-    bk = input_tensor("bk", TensorSpec((Index("k", sp32),), dtype="float64", role="input"))
+    bk = input_tensor(
+        "bk", TensorSpec((Index("k", sp32),), dtype="float64", role="input")
+    )
     v_a = add(a2, a2, coefficients=(1, 1))
     prog_coop = Program(
         {
@@ -212,10 +238,22 @@ def test_cuda_emit_general_transpose_cooperative_einsum_and_shared_streamed() ->
     assert "oz_1" in src_coop and "src_base" in src_coop
 
     # C. _shared_streamed_kernel: 2 sibling reductions sharing a 2D virtual producer
-    x = input_tensor("x", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
-    y = input_tensor("y", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
-    wa = input_tensor("wa", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
-    wb = input_tensor("wb", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
+    x = input_tensor(
+        "x",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
+    y = input_tensor(
+        "y",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
+    wa = input_tensor(
+        "wa",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
+    wb = input_tensor(
+        "wb",
+        TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"),
+    )
     shared = multiply(x, y)
     r1 = reduce_sum(multiply(shared, wa), (1,))
     r2 = reduce_sum(multiply(shared, wb), (1,))
@@ -279,7 +317,9 @@ def test_runtime_aot_cpu_and_cuda_split_and_uncovered_ops() -> None:
     seg_x = input_tensor("seg_x", TensorSpec((ie, ik), dtype="float64", role="input"))
     seg_y = input_tensor("seg_y", TensorSpec((im, ie), dtype="float64", role="input"))
     glhs = input_tensor("glhs", TensorSpec((ie, im, ik), dtype="float64", role="input"))
-    grhs = input_tensor("grhs", TensorSpec((ie, ik, in_), dtype="float64", role="input"))
+    grhs = input_tensor(
+        "grhs", TensorSpec((ie, ik, in_), dtype="float64", role="input")
+    )
     gvec = input_tensor("gvec", TensorSpec((ie, ik), dtype="float64", role="input"))
 
     sb = scaled_bilinear(a, d, d, e_in, f_in, a)
@@ -328,7 +368,9 @@ def test_runtime_aot_cpu_and_cuda_split_and_uncovered_ops() -> None:
         specializations=(RuntimeAotSpecialization("small_m", "m <= 4", prog_small),),
     )
 
-    cpu_src = emit_runtime_aot_cpu((fn_ops,), shape_spec, namespace="aot_cpu", fuse_elementwise=False)
+    cpu_src = emit_runtime_aot_cpu(
+        (fn_ops,), shape_spec, namespace="aot_cpu", fuse_elementwise=False
+    )
     assert "namespace aot_cpu" in cpu_src
     cuda_src = emit_runtime_aot_cuda(
         (fn_ops,), shape_spec, namespace="aot_cuda", fuse_elementwise=False
@@ -377,9 +419,13 @@ def test_runtime_aot_cpu_and_cuda_split_and_uncovered_ops() -> None:
 
     # Error guards: empty functions, invalid shard_count, non-contiguous gather/scatter, missing offset_for_slice
     with pytest.raises(ValueError, match="RuntimeAotFunction"):
-        emit_runtime_aot_cpu_split((), shape_spec, namespace="x", header_include="x.hpp", shard_count=1)
+        emit_runtime_aot_cpu_split(
+            (), shape_spec, namespace="x", header_include="x.hpp", shard_count=1
+        )
     with pytest.raises(ValueError, match="RuntimeAotFunction"):
-        emit_runtime_aot_cuda_split((), shape_spec, namespace="x", header_include="x.cuh", shard_count=1)
+        emit_runtime_aot_cuda_split(
+            (), shape_spec, namespace="x", header_include="x.cuh", shard_count=1
+        )
     with pytest.raises(ValueError, match="shard"):
         emit_runtime_aot_cuda_split(
             (fn_spec,), shape_spec, namespace="x", header_include="x.cuh", shard_count=0
@@ -390,19 +436,31 @@ def test_runtime_aot_cpu_and_cuda_split_and_uncovered_ops() -> None:
     )
     with pytest.raises(ValueError, match="contiguous"):
         emit_runtime_aot_cpu(
-            (RuntimeAotFunction("f", Program({"y": indexed_gather(a, 0, (0, 2), isub)})),),
+            (
+                RuntimeAotFunction(
+                    "f", Program({"y": indexed_gather(a, 0, (0, 2), isub)})
+                ),
+            ),
             shape_spec,
             namespace="x",
         )
     with pytest.raises(ValueError, match="offset"):
         emit_runtime_aot_cpu(
-            (RuntimeAotFunction("f", Program({"y": slice_tensor(a, ((1, 3), (0, 4)))})),),
+            (
+                RuntimeAotFunction(
+                    "f", Program({"y": slice_tensor(a, ((1, 3), (0, 4)))})
+                ),
+            ),
             no_off_spec,
             namespace="x",
         )
     with pytest.raises(ValueError, match="contiguous"):
         emit_runtime_aot_cuda(
-            (RuntimeAotFunction("f", Program({"y": scatter_add(ig_slab, 0, (0, 2), im)})),),
+            (
+                RuntimeAotFunction(
+                    "f", Program({"y": scatter_add(ig_slab, 0, (0, 2), im)})
+                ),
+            ),
             shape_spec,
             namespace="x",
         )
@@ -420,13 +478,20 @@ def test_host_affine_reduction_nest_interior_3op_einsum_and_trace() -> None:
     sp_b = IndexSpace("B", "matrix", 4)
     sp_p = IndexSpace("P", "matrix", 5)
     sp_q = IndexSpace("Q", "matrix", 5)
-    ia, ib, ip, iq = Index("a", sp_a), Index("b", sp_b), Index("p", sp_p), Index("q", sp_q)
+    ia, ib, ip, iq = (
+        Index("a", sp_a),
+        Index("b", sp_b),
+        Index("p", sp_p),
+        Index("q", sp_q),
+    )
 
     x3 = input_tensor("x3", TensorSpec((ia, ip, ib), dtype="float64", role="input"))
     u = input_tensor("u", TensorSpec((ia, ib), dtype="float64", role="input"))
     v = input_tensor("v", TensorSpec((ia, ip), dtype="float64", role="input"))
     w = input_tensor("w", TensorSpec((ip, iq, ib), dtype="float64", role="input"))
-    tr_in = input_tensor("tr_in", TensorSpec((ia, iq, Index("q2", sp_q)), dtype="float64", role="input"))
+    tr_in = input_tensor(
+        "tr_in", TensorSpec((ia, iq, Index("q2", sp_q)), dtype="float64", role="input")
+    )
 
     interior_red = reduce_sum(x3, (1,))
     e3 = einsum("ab,ap,pqb->ab", u, v, w, coefficient=Fraction(1, 2))

@@ -94,9 +94,17 @@ def _make_edge_mlp_program(edge_dtype: str = "float64"):
         node_feat = tr.scatter_add(
             tr.zeros((g.n_atoms, 8), dtype=edge_dtype), g.dst_idx, e_feat, axis=0
         )  # (N, 8)
-        h1 = tr.tanh(tr.matmul(node_feat, tr.asarray(w1, dtype=edge_dtype)) + tr.asarray(b1, dtype=edge_dtype))
-        h2 = tr.tanh(tr.matmul(h1, tr.asarray(w2, dtype=edge_dtype)) + tr.asarray(b2, dtype=edge_dtype))
-        atom_e = tr.reshape(tr.matmul(h2, tr.asarray(w3, dtype=edge_dtype)), (g.n_atoms,))
+        h1 = tr.tanh(
+            tr.matmul(node_feat, tr.asarray(w1, dtype=edge_dtype))
+            + tr.asarray(b1, dtype=edge_dtype)
+        )
+        h2 = tr.tanh(
+            tr.matmul(h1, tr.asarray(w2, dtype=edge_dtype))
+            + tr.asarray(b2, dtype=edge_dtype)
+        )
+        atom_e = tr.reshape(
+            tr.matmul(h2, tr.asarray(w3, dtype=edge_dtype)), (g.n_atoms,)
+        )
         return tr.sum(atom_e), atom_e
 
     traced, spec = trace_edge_mlip(
@@ -144,7 +152,10 @@ def _eval_host_so(
 ):
     lib = ctypes.CDLL(str(so_path))
     lib.gqc_mlip_cuda_get_info.restype = ctypes.POINTER(_CMlipInfo)
-    lib.gqc_mlip_cuda_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.gqc_mlip_cuda_create.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
     lib.gqc_mlip_cuda_create.restype = ctypes.c_int32
     lib.gqc_mlip_cuda_destroy.argtypes = [ctypes.c_void_p]
     lib.gqc_mlip_cuda_eval_host.argtypes = [
@@ -171,14 +182,22 @@ def _eval_host_so(
         neigh_lists = []
         numneigh = np.zeros(nloc, dtype=np.int32)
         for i in range(nloc):
-            nbrs = [j for j in range(nall) if j != i and float(np.linalg.norm(x_c[j] - x_c[i])) < rcut + 0.5]
+            nbrs = [
+                j
+                for j in range(nall)
+                if j != i and float(np.linalg.norm(x_c[j] - x_c[i])) < rcut + 0.5
+            ]
             arr = np.array(nbrs, dtype=np.int32)
             neigh_lists.append(arr)
             numneigh[i] = len(arr)
         firstneigh = (ctypes.POINTER(ctypes.c_int32) * nloc)(
             *[arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) for arr in neigh_lists]
         )
-        go_c = np.ascontiguousarray(ghost_owner, dtype=np.int32) if ghost_owner is not None else None
+        go_c = (
+            np.ascontiguousarray(ghost_owner, dtype=np.int32)
+            if ghost_owner is not None
+            else None
+        )
 
         view = _CHostView()
         view.nlocal = nloc
@@ -190,7 +209,11 @@ def _eval_host_so(
         view.neigh_mask = 0
         view.x = x_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         view.type = t_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-        view.ghost_owner = go_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if go_c is not None else None
+        view.ghost_owner = (
+            go_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            if go_c is not None
+            else None
+        )
         view.coord_to_angstrom = 1.0
         view.energy_from_ev = 1.0
         view.force_from_ev_ang = 1.0
@@ -222,7 +245,9 @@ def _eval_host_so(
 def test_cuda_dynamic_emit_fp64_accepts_precision_and_emits_cublas_64f() -> None:
     """emit_cuda_resident_dynamic_source must accept gemm_precision='fp64' and emit CUDA_R_64F/CUBLAS_COMPUTE_64F."""
     traced, _, _ = _make_edge_mlp_program(edge_dtype="float64")
-    plan = plan_cuda(traced.program, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE)
+    plan = plan_cuda(
+        traced.program, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE
+    )
     src, manifest = emit_cuda_resident_dynamic_source(
         plan,
         dynamic_axes=traced.dynamic_axes,
@@ -256,7 +281,10 @@ def test_cuda_dynamic_emit_fp64_accepts_precision_and_emits_cublas_64f() -> None
     shutil.which("g++") is None and shutil.which("clang++") is None,
     reason="C++17 compiler required",
 )
-@pytest.mark.parametrize("precision_mode,edge_dtype,atol", [("fp64", "float64", 1e-11), ("fp32", "float32", 1e-5)])
+@pytest.mark.parametrize(
+    "precision_mode,edge_dtype,atol",
+    [("fp64", "float64", 1e-11), ("fp32", "float32", 1e-5)],
+)
 def test_compile_mlip_cpu_bundle_edge_graph_energy_forces_virial(
     tmp_path: Path, precision_mode: str, edge_dtype: str, atol: float
 ) -> None:
@@ -322,7 +350,9 @@ def test_compile_mlip_cpu_bundle_edge_graph_energy_forces_virial(
 
     # Zero-edge isolated atoms must succeed cleanly without crash or NaN
     far_coords = np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]], dtype=np.float64)
-    _, e_far, _, f_far, _ = _eval_host_so(art.so_path, far_coords, np.array([0, 1], dtype=np.int32), rcut)
+    _, e_far, _, f_far, _ = _eval_host_so(
+        art.so_path, far_coords, np.array([0, 1], dtype=np.int32), rcut
+    )
     assert np.isfinite(e_far)
     assert np.allclose(f_far, 0.0, atol=1e-12)
 
@@ -410,7 +440,10 @@ def test_cpu_mlip_ex_symbols_ghost_folding_and_edge_cases(tmp_path: Path) -> Non
 
     lib = ctypes.CDLL(str(art.so_path))
     lib.gqc_mlip_cuda_get_info.restype = ctypes.POINTER(_CMlipInfo)
-    lib.gqc_mlip_cuda_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.gqc_mlip_cuda_create.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
     lib.gqc_mlip_cuda_create.restype = ctypes.c_int32
     lib.gqc_mlip_cuda_destroy.argtypes = [ctypes.c_void_p]
     lib.gqc_mlip_cuda_eval_device_ex.argtypes = [
@@ -442,7 +475,12 @@ def test_cpu_mlip_ex_symbols_ghost_folding_and_edge_cases(tmp_path: Path) -> Non
     assert lib.gqc_mlip_cuda_create(None, ctypes.byref(handle)) == 0
     try:
         # Device _ex must cleanly return -100 on CPU-only bundle
-        assert lib.gqc_mlip_cuda_eval_device_ex(handle, None, None, None, None, None, None, None) == -100
+        assert (
+            lib.gqc_mlip_cuda_eval_device_ex(
+                handle, None, None, None, None, None, None, None
+            )
+            == -100
+        )
 
         # 1. nlocal == 0 fast path
         empty_v = _CHostView()
@@ -450,10 +488,18 @@ def test_cpu_mlip_ex_symbols_ghost_folding_and_edge_cases(tmp_path: Path) -> Non
         empty_v.nall = 0
         et_zero = ctypes.c_double(99.0)
         vir_zero = np.ones(6, dtype=np.float64)
-        assert lib.gqc_mlip_cuda_eval_host_ex(
-            handle, ctypes.byref(empty_v), None, None, ctypes.byref(et_zero),
-            vir_zero.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), None,
-        ) == 0
+        assert (
+            lib.gqc_mlip_cuda_eval_host_ex(
+                handle,
+                ctypes.byref(empty_v),
+                None,
+                None,
+                ctypes.byref(et_zero),
+                vir_zero.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                None,
+            )
+            == 0
+        )
         assert et_zero.value == 0.0
         assert np.allclose(vir_zero, 0.0)
 
@@ -518,10 +564,14 @@ def test_cpu_mlip_ex_symbols_ghost_folding_and_edge_cases(tmp_path: Path) -> Non
         lib.gqc_mlip_cuda_destroy(handle)
 
 
-def test_mixed_fp32_fp64_graph_under_fp16_gemm_precision_does_not_cast_f64_weights() -> None:
+def test_mixed_fp32_fp64_graph_under_fp16_gemm_precision_does_not_cast_f64_weights() -> (
+    None
+):
     """Regression test: FP64 GEMMs in a mixed-precision graph must never leak into fp16_weight_map."""
     traced, _, _ = _make_edge_mlp_program(edge_dtype="float64")
-    plan = plan_cuda(traced.program, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE)
+    plan = plan_cuda(
+        traced.program, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE
+    )
     src, manifest = emit_cuda_resident_dynamic_source(
         plan,
         dynamic_axes=traced.dynamic_axes,
@@ -535,4 +585,3 @@ def test_mixed_fp32_fp64_graph_under_fp16_gemm_precision_does_not_cast_f64_weigh
     assert manifest["fp16_weights_bytes"] == 0
     assert "CUDA_R_64F" in src
     assert "cast_f32_to_f16_vec<<<" not in src
-

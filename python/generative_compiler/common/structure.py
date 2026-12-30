@@ -136,9 +136,7 @@ def audit_structure(package: Path = PACKAGE) -> dict:
             errors.append(f"{relative}: unknown compiler owner {owner}")
             continue
         name = ".".join(parts)
-        parent = "generative_compiler." + ".".join(
-            parts if is_package else parts[:-1]
-        )
+        parent = "generative_compiler." + ".".join(parts if is_package else parts[:-1])
         text = path.read_text(encoding="utf-8")
         tree = ast.parse(text, filename=str(path))
         modules.append(

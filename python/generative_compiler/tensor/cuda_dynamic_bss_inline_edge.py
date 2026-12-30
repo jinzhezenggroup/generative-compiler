@@ -1933,6 +1933,7 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
 }}"""
 
     if use_smem_acc_fwd:
+
         def _emit_smem_acc_fwd_l_loop(l_i: int) -> str:
             ac = im.active_c_by_l[l_i]
             grp = l_groups[l_i]

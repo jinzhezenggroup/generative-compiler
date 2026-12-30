@@ -82,7 +82,7 @@ def compile_dynamic_program(
     dyn_axes = dict(dynamic_axes or {})
     weights = dict(weight_feeds or {})
     remat_spec = (
-        (dyn_axes, tuple(symbol_order), index_target_symbols)
+        (dyn_axes, tuple(symbol_order), index_target_symbols, str(gemm_precision))
         if backend == "cuda" and dyn_axes and symbol_order
         else None
     )

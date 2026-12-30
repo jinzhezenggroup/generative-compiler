@@ -230,9 +230,13 @@ def _build_mlip_cpu_bridge(
         + ")"
     )
     ctx_type = "gqc_mlip_cuda_context_t" if export_c_abi else f"{prefix}cpu_context_t"
-    handle_type = "gqc_mlip_cuda_handle_t" if export_c_abi else f"{prefix}cpu_context_t*"
+    handle_type = (
+        "gqc_mlip_cuda_handle_t" if export_c_abi else f"{prefix}cpu_context_t*"
+    )
     abi_open = 'extern "C" {' if export_c_abi else f"namespace {prefix}cpu_impl {{"
-    abi_close = '}  // extern "C"' if export_c_abi else f"}}  // namespace {prefix}cpu_impl"
+    abi_close = (
+        '}  // extern "C"' if export_c_abi else f"}}  // namespace {prefix}cpu_impl"
+    )
     fn_prefix = "gqc_mlip_cuda_" if export_c_abi else ""
     fn_qual = "" if export_c_abi else "static "
     device_stubs = (

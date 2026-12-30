@@ -5,7 +5,6 @@ Internal planning layer backing :mod:`generative_compiler.tensor.runtime_aot`,
 :mod:`generative_compiler.tensor.runtime_aot_cuda`.
 """
 
-
 from __future__ import annotations
 
 import json
@@ -39,9 +38,7 @@ if TYPE_CHECKING:
     from .types import Index, TensorSpec
 
 
-
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*$")
-
 
 
 def _check_ident(name: str, label: str) -> str:
@@ -50,13 +47,11 @@ def _check_ident(name: str, label: str) -> str:
     return name
 
 
-
 def _fraction_hex(pair: tuple[int, int]) -> str:
     value = float(Fraction(*pair))
     if not math.isfinite(value):
         raise ValueError(f"non-finite rational literal: {pair}")
     return value.hex()
-
 
 
 @dataclass(frozen=True)
@@ -91,7 +86,6 @@ class SpacePartition:
         raise ValueError(f"unmapped symbolic slice start offset {start}")
 
 
-
 def _emit_runtime_check_stmts(
     checks: Iterable[tuple[str, str]], *, indent: str = "  "
 ) -> list[str]:
@@ -101,7 +95,6 @@ def _emit_runtime_check_stmts(
         encoded = json.dumps(msg, ensure_ascii=True)
         stmts.append(f"{indent}if (!({cond})) throw std::invalid_argument({encoded});")
     return stmts
-
 
 
 @dataclass(frozen=True)
@@ -223,7 +216,6 @@ class RuntimeShapeSpec:
         )
 
 
-
 def _matrix_operand(
     value: Node,
     labels: tuple[int, ...],
@@ -241,7 +233,6 @@ def _matrix_operand(
         return value, labels
     axes = tuple(labels.index(label) for label in order)
     return transpose(value, axes), order
-
 
 
 def pack_gemm_contractions(program: Program, *, allow_batch: bool = True) -> Program:
@@ -369,7 +360,6 @@ def pack_gemm_contractions(program: Program, *, allow_batch: bool = True) -> Pro
     )
 
 
-
 def _same_post_pack_node(left: Node, right: Node) -> bool:
     """Exact semantic equivalence guard for post-pack value numbering."""
     return (
@@ -380,7 +370,6 @@ def _same_post_pack_node(left: Node, right: Node) -> bool:
         and len(left.inputs) == len(right.inputs)
         and all(a is b for a, b in zip(left.inputs, right.inputs, strict=True))
     )
-
 
 
 def _peak_safe_post_pack_cse(program: Program) -> Program:
@@ -570,7 +559,6 @@ def _peak_safe_post_pack_cse(program: Program) -> Program:
     return rewrite(rebuilt, "dead_nodes")
 
 
-
 def prepare_runtime_program(
     program: Program,
     *,
@@ -603,7 +591,6 @@ def prepare_runtime_program(
     )
 
 
-
 @dataclass(frozen=True)
 class _PackedGemmRecipe:
     a_trans: bool
@@ -615,7 +602,6 @@ class _PackedGemmRecipe:
     batched: bool
     alpha_hex: str
     swapped: bool = False
-
 
 
 def _label_dims(node: Node, shape_spec: RuntimeShapeSpec) -> dict[int, str]:
@@ -631,7 +617,6 @@ def _label_dims(node: Node, shape_spec: RuntimeShapeSpec) -> dict[int, str]:
     return dims
 
 
-
 def _prod_expr(factors: Iterable[str], *, checked: bool) -> str:
     items = [f for f in factors if f != "1"]
     if not items:
@@ -643,7 +628,6 @@ def _prod_expr(factors: Iterable[str], *, checked: bool) -> str:
     return "(" + " * ".join(items) + ")"
 
 
-
 def _spec_size(
     spec: TensorSpec, shape_spec: RuntimeShapeSpec, *, checked: bool = True
 ) -> str:
@@ -652,7 +636,6 @@ def _spec_size(
     return _prod_expr(
         (shape_spec.dimension_for_index(i) for i in spec.indices), checked=checked
     )
-
 
 
 def _packed_gemm_recipe(
@@ -676,7 +659,6 @@ def _packed_gemm_recipe(
         alpha_hex=_fraction_hex(node.attrs["coefficient"]),
         swapped=direct.swapped,
     )
-
 
 
 def _classify_constant(node: Node) -> tuple[str, float]:
@@ -715,7 +697,6 @@ def _classify_constant(node: Node) -> tuple[str, float]:
     )
 
 
-
 def _contiguous_scatter_start(node: Node) -> int | None:
     positions = node.attrs["positions"]
     if not positions:
@@ -724,7 +705,6 @@ def _contiguous_scatter_start(node: Node) -> int | None:
     if all(pos == start + i for i, pos in enumerate(positions)):
         return start
     return None
-
 
 
 def _flat_coords_expr(
@@ -737,7 +717,6 @@ def _flat_coords_expr(
         dim = shape_spec.dimension_for_index(index)
         expr = f"(({expr}) * ({dim}) + ({coord}))"
     return expr
-
 
 
 def _coalesce_symbolic_transpose(
@@ -754,7 +733,6 @@ def _coalesce_symbolic_transpose(
     )
 
 
-
 def _flat_dims_coords_expr(coords: Sequence[str], dims: Sequence[str]) -> str:
     """Emit Horner row-major flat offset from explicit symbolic dimension expressions."""
     if not coords:
@@ -765,19 +743,16 @@ def _flat_dims_coords_expr(coords: Sequence[str], dims: Sequence[str]) -> str:
     return expr
 
 
-
 def _execution_nodes(program: Program) -> tuple[Node, ...]:
     if program.provenance.get("native_execution_order") == "dependencies":
         return program.dependency_order
     return program.live_nodes
 
 
-
 def _ordered_inputs(program: Program) -> tuple[str, ...]:
     return tuple(
         sorted(node.attrs["name"] for node in program.live_nodes if node.op == "input")
     )
-
 
 
 def _input_field_decls(program: Program) -> tuple[str, ...]:
@@ -794,7 +769,6 @@ def _input_field_decls(program: Program) -> tuple[str, ...]:
     return tuple(decls)
 
 
-
 @dataclass(frozen=True)
 class _GroupedGemmRecipe:
     """Matrix-multiply shape recipe for GEMM-shaped ``grouped_einsum`` nodes."""
@@ -805,7 +779,6 @@ class _GroupedGemmRecipe:
     k_expr: str
     n_expr: str
     alpha_hex: str
-
 
 
 def _grouped_gemm_recipe(
@@ -852,14 +825,12 @@ def _grouped_gemm_recipe(
     )
 
 
-
 def _product_expr(dims: list[str]) -> str:
     if not dims:
         return "std::size_t{1}"
     if len(dims) == 1:
         return f"({dims[0]})"
     return "checked_product({" + ", ".join(dims) + "})"
-
 
 
 def _grouped_label_dims(node: Node, shape_spec: RuntimeShapeSpec) -> dict[int, str]:
@@ -872,14 +843,12 @@ def _grouped_label_dims(node: Node, shape_spec: RuntimeShapeSpec) -> dict[int, s
     return dims
 
 
-
 def _is_finite_fraction(value: Fraction) -> bool:
     """Return True iff *value* converts to a finite IEEE-754 float64 without overflow."""
     try:
         return math.isfinite(float(value))
     except OverflowError:
         return False
-
 
 
 @dataclass(frozen=True)
@@ -890,13 +859,11 @@ class _GemmAccumOverride:
     beta_hex: str
 
 
-
 @dataclass(frozen=True)
 class _ResidualAddPlan:
     """Remaining non-GEMM terms added in-place onto an accumulated ``add`` slot."""
 
     terms: tuple[tuple[Node, tuple[int, int]], ...]
-
 
 
 @dataclass(frozen=True)
@@ -909,7 +876,6 @@ class _PreparedProgramPlan:
     view_aliases: Mapping[Node, Node]
     gemm_overrides: Mapping[Node, _GemmAccumOverride]
     residual_adds: Mapping[Node, _ResidualAddPlan]
-
 
 
 def _plan_runtime_program(
@@ -1058,7 +1024,6 @@ def _plan_runtime_program(
     )
 
 
-
 def _lower_aot_power(
     var: str, exponent: tuple[int, int], *, cuda: bool, prefix: str
 ) -> tuple[list[str], str]:
@@ -1086,7 +1051,6 @@ def _lower_aot_power(
         return lowered
     pow_fn = "pow" if cuda else "std::pow"
     return [], f"{pow_fn}({var}, {float(exp_frac).hex()})"
-
 
 
 def _broadcast_coord_decode_lines(
@@ -1117,7 +1081,6 @@ def _broadcast_coord_decode_lines(
     return lines
 
 
-
 @dataclass(frozen=True)
 class RuntimeAotSpecialization:
     """Specialized TensorIR graph dispatched when a runtime condition holds.
@@ -1135,7 +1098,6 @@ class RuntimeAotSpecialization:
         _check_ident(self.suffix, "specialization suffix")
         if not self.condition.strip():
             raise ValueError("specialization condition must be non-empty")
-
 
 
 @dataclass(frozen=True)
@@ -1180,7 +1142,6 @@ class RuntimeAotFunction:
         return (self.program, *(spec.program for spec in self.specializations))
 
 
-
 def _scaled_bilinear_cpu_helper() -> str:
     return r"""inline bool generated_scaled_bilinear(
     double a, double b, double c, double d, double e, double f, double& out) {
@@ -1203,7 +1164,6 @@ def _scaled_bilinear_cpu_helper() -> str:
   out = std::scalbn(numerator / (me * mf), exponent - ee - ef);
   return std::isfinite(out);
 }"""
-
 
 
 def _common_preamble(namespace: str, *, include_scaled_bilinear: bool) -> list[str]:
@@ -1230,7 +1190,6 @@ def _common_preamble(namespace: str, *, include_scaled_bilinear: bool) -> list[s
     return lines
 
 
-
 def _work_terms_lines(
     program: Program, shape_spec: RuntimeShapeSpec, *, indent: str = "  "
 ) -> list[str]:
@@ -1247,7 +1206,6 @@ def _work_terms_lines(
         )
     lines.append(f"{indent}return total;")
     return lines
-
 
 
 def _emit_work_query(fn: RuntimeAotFunction, shape_spec: RuntimeShapeSpec) -> list[str]:
@@ -1267,14 +1225,12 @@ def _emit_work_query(fn: RuntimeAotFunction, shape_spec: RuntimeShapeSpec) -> li
     return lines
 
 
-
 def _arena_size_lines(arena: SymbolicArenaPlan, *, indent: str = "  ") -> list[str]:
     lines = [f"{indent}std::size_t required = 0;"]
     for size_expr in arena.sizes:
         lines.append(f"{indent}required = checked_add(required, {size_expr});")
     lines.append(f"{indent}return required;")
     return lines
-
 
 
 def _emit_arena_query(
@@ -1297,7 +1253,6 @@ def _emit_arena_query(
     lines += _arena_size_lines(arena, indent="  ")
     lines.append("}")
     return lines
-
 
 
 def _validate_aot_bundle(
@@ -1348,7 +1303,6 @@ def _validate_aot_bundle(
                         f"specialization {spec_sym!r} output {out_name!r} shape {spec_shape} "
                         f"differs from primary shape {primary_outputs[out_name]}"
                     )
-
 
 
 def _partition_functions(
@@ -1548,4 +1502,3 @@ def _emit_fused_group_body(
             lines.append(f"{indent}if (!{mp}isfinite({v})) {dialect.err_nonfinite}")
 
     return lines, local_var
-

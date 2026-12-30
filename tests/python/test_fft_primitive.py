@@ -42,7 +42,9 @@ def test_fft_ifft_2d_batched_value_ad_and_native_cpu(
     ny = Index("y", IndexSpace("gy", "matrix", 5))
     dtype = "complex128" if is_complex else "float64"
 
-    u = input_tensor("u", TensorSpec((b, nx, ny), dtype=dtype, role="parameter", differentiable=True))
+    u = input_tensor(
+        "u", TensorSpec((b, nx, ny), dtype=dtype, role="parameter", differentiable=True)
+    )
     k_filter = input_tensor(
         "k_filter",
         TensorSpec((nx, ny), dtype="complex128", role="input", differentiable=False),
@@ -141,7 +143,9 @@ def test_torch_fx_and_jax_fft_lowering() -> None:
     torch = pytest.importorskip("torch")
     from generative_compiler.torch_fx import lower_fx_to_tensor_ir
 
-    def torch_fno_block(x: torch.Tensor, w_re: torch.Tensor, w_im: torch.Tensor) -> torch.Tensor:
+    def torch_fno_block(
+        x: torch.Tensor, w_re: torch.Tensor, w_im: torch.Tensor
+    ) -> torch.Tensor:
         xf = torch.fft.rfft(x, dim=-1)
         wf = torch.complex(w_re, w_im)
         return torch.fft.irfft(xf * wf, n=8, dim=-1)
@@ -150,7 +154,10 @@ def test_torch_fx_and_jax_fft_lowering() -> None:
     wr_t = torch.randn(5, dtype=torch.float64)
     wi_t = torch.randn(5, dtype=torch.float64)
     prog_t, _ = lower_fx_to_tensor_ir(
-        torch_fno_block, (x_t, wr_t, wi_t), input_names=("x", "wr", "wi"), default_float_dtype="float64"
+        torch_fno_block,
+        (x_t, wr_t, wi_t),
+        input_names=("x", "wr", "wi"),
+        default_float_dtype="float64",
     )
     out_t = execute(
         prog_t, {"x": x_t.numpy(), "wr": wr_t.numpy(), "wi": wi_t.numpy()}
@@ -167,8 +174,12 @@ def test_torch_fx_and_jax_fft_lowering() -> None:
 
     x_j = jnp.asarray(np.random.default_rng(11).normal(size=(2, 6)).astype(np.float32))
     _, sym_out = lower_jaxpr_to_tensor_ir(jax_spectral, (x_j,))
-    out_j = execute(Program({"out": sym_out.node}), {"arg_0": np.asarray(x_j)}).outputs["out"]
-    np.testing.assert_allclose(out_j, np.asarray(jax_spectral(x_j)), atol=1e-5, rtol=1e-5)
+    out_j = execute(Program({"out": sym_out.node}), {"arg_0": np.asarray(x_j)}).outputs[
+        "out"
+    ]
+    np.testing.assert_allclose(
+        out_j, np.asarray(jax_spectral(x_j)), atol=1e-5, rtol=1e-5
+    )
     assert jax is not None
 
 
@@ -190,9 +201,15 @@ def test_fft_review_regressions(tmp_path: Path) -> None:
     z_val = rng.normal(size=(5,)) + 1j * rng.normal(size=(5,))
     r_val = rng.normal(size=(5,))
     outs = execute(prog_irfft, {"z": z_val, "r": r_val}).outputs
-    np.testing.assert_allclose(outs["trunc"], np.fft.irfft(z_val, n=6, axis=-1), atol=1e-12)
-    np.testing.assert_allclose(outs["pad"], np.fft.irfft(z_val, n=12, axis=-1), atol=1e-12)
-    np.testing.assert_allclose(outs["from_real"], np.fft.irfft(r_val, n=8, axis=-1), atol=1e-12)
+    np.testing.assert_allclose(
+        outs["trunc"], np.fft.irfft(z_val, n=6, axis=-1), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        outs["pad"], np.fft.irfft(z_val, n=12, axis=-1), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        outs["from_real"], np.fft.irfft(r_val, n=8, axis=-1), atol=1e-12
+    )
 
     # 2. PyTorch 2D irfft2 + view_as_complex + complex-real promotion
     torch = pytest.importorskip("torch")
@@ -206,10 +223,15 @@ def test_fft_review_regressions(tmp_path: Path) -> None:
     x_t = torch.randn(2, 6, 8, dtype=torch.float64)
     z_ri = torch.randn(6, 5, 2, dtype=torch.float64)
     prog_pt, _ = lower_fx_to_tensor_ir(
-        torch_irfft2_fn, (x_t, z_ri), input_names=("x", "z_ri"), default_float_dtype="float64"
+        torch_irfft2_fn,
+        (x_t, z_ri),
+        input_names=("x", "z_ri"),
+        default_float_dtype="float64",
     )
     out_pt = execute(prog_pt, {"x": x_t.numpy(), "z_ri": z_ri.numpy()}).outputs["out"]
-    np.testing.assert_allclose(out_pt, torch_irfft2_fn(x_t, z_ri).numpy(), atol=1e-11, rtol=1e-11)
+    np.testing.assert_allclose(
+        out_pt, torch_irfft2_fn(x_t, z_ri).numpy(), atol=1e-11, rtol=1e-11
+    )
 
     # 3. JAX 2D irfft2 + compile_jax_function on complex/FFT graph
     jax = pytest.importorskip("jax")
@@ -220,10 +242,14 @@ def test_fft_review_regressions(tmp_path: Path) -> None:
         return jnp.fft.irfft2(jnp.fft.rfft2(x) * 1.5, s=(4, 6))
 
     x_j = jnp.asarray(rng.normal(size=(2, 4, 6)).astype(np.float32))
-    comp_jax = compile_jax_function(jax_irfft2_fn, (x_j,), backend="cpu", cache_dir=str(tmp_path))
+    comp_jax = compile_jax_function(
+        jax_irfft2_fn, (x_j,), backend="cpu", cache_dir=str(tmp_path)
+    )
     try:
         out_j = comp_jax(np.asarray(x_j))
-        np.testing.assert_allclose(out_j, np.asarray(jax_irfft2_fn(x_j)), atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(
+            out_j, np.asarray(jax_irfft2_fn(x_j)), atol=1e-4, rtol=1e-4
+        )
     finally:
         comp_jax._generative_compiler_runner.close()
     assert jax is not None

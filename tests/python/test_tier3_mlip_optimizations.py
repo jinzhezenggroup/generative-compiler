@@ -45,12 +45,18 @@ def test_tier3_radial_tabulation_and_derivative_accuracy() -> None:
     w2 = input_tensor("W2", TensorSpec((h_ax, m_ax), "float64", role="input"))
     h = tanh(
         add(
-            multiply(broadcast(s_in, (e_ax, h_ax), (0,)), broadcast(w1, (e_ax, h_ax), (1,))),
+            multiply(
+                broadcast(s_in, (e_ax, h_ax), (0,)), broadcast(w1, (e_ax, h_ax), (1,))
+            ),
             broadcast(b1, (e_ax, h_ax), (1,)),
         )
     )
     mlp_prog = Program({"G": einsum("eh,hm->em", h, w2)})
-    wf = {"W1": rng.normal(size=(8,)) * 0.5, "b1": rng.normal(size=(8,)) * 0.2, "W2": rng.normal(size=(8, 5)) * 0.4}
+    wf = {
+        "W1": rng.normal(size=(8,)) * 0.5,
+        "b1": rng.normal(size=(8,)) * 0.2,
+        "W2": rng.normal(size=(8, 5)) * 0.4,
+    }
 
     tab = tabulate_radial_mlp_program(
         mlp_prog,
@@ -65,11 +71,15 @@ def test_tier3_radial_tabulation_and_derivative_accuracy() -> None:
     )
     s_test = rng.uniform(0.05, 1.95, size=(12,))
     g_ref = execute(mlp_prog, {**wf, "s": s_test}).outputs["G"]
-    g_tab = execute(tab.program, {"s": s_test, tab.coeffs_input_name: tab.coeffs}).outputs["G"]
+    g_tab = execute(
+        tab.program, {"s": s_test, tab.coeffs_input_name: tab.coeffs}
+    ).outputs["G"]
     np.testing.assert_allclose(g_tab, g_ref, atol=1e-7)
 
 
-def test_tier3_shared_force_virial_morton_csr_flash_attention_and_amp(tmp_path: Path) -> None:
+def test_tier3_shared_force_virial_morton_csr_flash_attention_and_amp(
+    tmp_path: Path,
+) -> None:
     """Verify Morton reorder, zero-padding CSR, single-pass force+virial, flash attention, AMP, and dual-stream."""
     rng = np.random.default_rng(42)
     pos = rng.uniform(0.0, 6.0, size=(10, 3))
@@ -78,9 +88,19 @@ def test_tier3_shared_force_virial_morton_csr_flash_attention_and_amp(tmp_path: 
 
     perm, inv_perm, pos_sorted = morton_reorder_atoms(pos, box=box)
     np.testing.assert_allclose(pos_sorted[inv_perm], pos)
-    nl = pack_csr_neighbors(pos_sorted, cutoff=3.2, box=box, types=types[perm], half_list=True, type_bucketed=True)
+    nl = pack_csr_neighbors(
+        pos_sorted,
+        cutoff=3.2,
+        box=box,
+        types=types[perm],
+        half_list=True,
+        type_bucketed=True,
+    )
     assert nl.edge_src.size > 0
-    assert nl.type_buckets is not None and sum(v.size for v in nl.type_buckets.values()) == nl.edge_src.size
+    assert (
+        nl.type_buckets is not None
+        and sum(v.size for v in nl.type_buckets.values()) == nl.edge_src.size
+    )
 
     e_cnt = nl.edge_src.size
     e_i = Index("e", IndexSpace("edges", "pair", e_cnt))
@@ -88,19 +108,31 @@ def test_tier3_shared_force_virial_morton_csr_flash_attention_and_amp(tmp_path: 
     n_i = Index("n", IndexSpace("atoms", "atom", 10))
     dr_in = input_tensor("dr", TensorSpec((e_i, xyz), "float64", role="input"))
     r2 = reduce_sum(multiply(dr_in, dr_in), (1,))
-    e_pair = exp(add(broadcast(constant(0, TensorSpec(dtype="float64", role="constant")), (e_i,), ()), r2, coefficients=(0, "-1/2")))
+    e_pair = exp(
+        add(
+            broadcast(
+                constant(0, TensorSpec(dtype="float64", role="constant")), (e_i,), ()
+            ),
+            r2,
+            coefficients=(0, "-1/2"),
+        )
+    )
     e_prog = Program({"energy": reduce_sum(e_pair, (0,))})
 
     efv_prog = build_mlip_energy_force_virial_program(
         e_prog, n_atoms_index=n_i, half_neighbor_list=True, include_atom_virial=True
     )
-    efv = execute(efv_prog, {"dr": nl.edge_vec, "edge_src": nl.edge_src, "edge_dst": nl.edge_dst}).outputs
+    efv = execute(
+        efv_prog, {"dr": nl.edge_vec, "edge_src": nl.edge_src, "edge_dst": nl.edge_dst}
+    ).outputs
     # Newton's 3rd law: total force sums to zero
     np.testing.assert_allclose(np.sum(efv["forces"], axis=0), 0.0, atol=1e-12)
     # Virial symmetry, exact per-atom conservation sum_i atom_virial[i] == virial, & FD parity
     np.testing.assert_allclose(efv["virial"], efv["virial"].T, atol=1e-12)
     assert efv["atom_virial"].shape == (10, 3, 3)
-    np.testing.assert_allclose(np.sum(efv["atom_virial"], axis=0), efv["virial"], atol=1e-12)
+    np.testing.assert_allclose(
+        np.sum(efv["atom_virial"], axis=0), efv["virial"], atol=1e-12
+    )
     eps = 1e-6
     for a_c in range(3):
         s_p = np.eye(3)
@@ -109,17 +141,25 @@ def test_tier3_shared_force_virial_morton_csr_flash_attention_and_amp(tmp_path: 
         s_m[a_c, a_c] -= eps
         ep = float(execute(e_prog, {"dr": nl.edge_vec @ s_p.T}).outputs["energy"])
         em = float(execute(e_prog, {"dr": nl.edge_vec @ s_m.T}).outputs["energy"])
-        np.testing.assert_allclose(efv["virial"][a_c, a_c], -(ep - em) / (2.0 * eps), atol=1e-7)
+        np.testing.assert_allclose(
+            efv["virial"][a_c, a_c], -(ep - em) / (2.0 * eps), atol=1e-7
+        )
 
     # Flash online-softmax neighbor attention native CPU JIT
-    att_prog = build_flash_neighbor_attention_program(n_atoms=10, n_edges=e_cnt, n_heads=2, head_dim=4, dtype="float64")
+    att_prog = build_flash_neighbor_attention_program(
+        n_atoms=10, n_edges=e_cnt, n_heads=2, head_dim=4, dtype="float64"
+    )
     q_e = rng.normal(size=(e_cnt, 2, 4))
     k_e = rng.normal(size=(e_cnt, 2, 4))
     v_e = rng.normal(size=(e_cnt, 2, 4))
-    att_ref = execute(att_prog, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": nl.edge_src}).outputs["out"]
+    att_ref = execute(
+        att_prog, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": nl.edge_src}
+    ).outputs["out"]
     exe_att = compile_and_load(att_prog, backend="cpu", cache_dir=str(tmp_path))
     try:
-        att_nat = exe_att.run({"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": nl.edge_src})["out"]
+        att_nat = exe_att.run(
+            {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": nl.edge_src}
+        )["out"]
         np.testing.assert_allclose(att_nat, att_ref, atol=1e-12)
     finally:
         exe_att.close()
@@ -128,7 +168,9 @@ def test_tier3_shared_force_virial_morton_csr_flash_attention_and_amp(tmp_path: 
     amp = apply_conservative_amp_policy(efv_prog, compute_precision="tf32")
     assert amp.energy_dtype == "float64"
     dual = build_dual_stream_short_long_program(efv_prog, efv_prog)
-    d_out = execute(dual, {"dr": nl.edge_vec, "edge_src": nl.edge_src, "edge_dst": nl.edge_dst}).outputs
+    d_out = execute(
+        dual, {"dr": nl.edge_vec, "edge_src": nl.edge_src, "edge_dst": nl.edge_dst}
+    ).outputs
     np.testing.assert_allclose(d_out["energy"], 2.0 * efv["energy"], atol=1e-12)
     np.testing.assert_allclose(d_out["forces"], 2.0 * efv["forces"], atol=1e-12)
 
@@ -140,8 +182,12 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
     from generative_compiler.tensor import compile_dynamic_program
 
     root = Path(__file__).resolve().parents[2]
-    hdr = (root / "include" / "generative_compiler" / "c_api" / "mlip_cuda.h").read_text(encoding="utf-8")
-    shim = (root / "include" / "generativeqc" / "c_api" / "mlip_cuda.h").read_text(encoding="utf-8")
+    hdr = (
+        root / "include" / "generative_compiler" / "c_api" / "mlip_cuda.h"
+    ).read_text(encoding="utf-8")
+    shim = (root / "include" / "generativeqc" / "c_api" / "mlip_cuda.h").read_text(
+        encoding="utf-8"
+    )
     assert "#include <generative_compiler/c_api/mlip_cuda.h>" in shim
     assert "GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" in hdr
     assert "GQC_MLIP_CUDA_CAP_ASYNC_EV" in hdr
@@ -155,14 +201,40 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
 
     def _simple_pot(graph: EdgeGraphInputs) -> tuple[object, object]:
         xp = graph.xp
-        r = xp.sqrt(xp.add(xp.sum(xp.multiply(graph.edge_vec, graph.edge_vec), axis=-1, keepdims=True), 1e-6))
-        feat = xp.concat([r, xp.multiply(r, r), xp.exp(xp.multiply(r, -0.5)), xp.exp(xp.multiply(r, -1.0))], axis=1)
-        agg = xp.scatter_add(xp.zeros((graph.n_atoms, 4), dtype="float32"), graph.dst_idx, feat, axis=0)
+        r = xp.sqrt(
+            xp.add(
+                xp.sum(
+                    xp.multiply(graph.edge_vec, graph.edge_vec), axis=-1, keepdims=True
+                ),
+                1e-6,
+            )
+        )
+        feat = xp.concat(
+            [
+                r,
+                xp.multiply(r, r),
+                xp.exp(xp.multiply(r, -0.5)),
+                xp.exp(xp.multiply(r, -1.0)),
+            ],
+            axis=1,
+        )
+        agg = xp.scatter_add(
+            xp.zeros((graph.n_atoms, 4), dtype="float32"), graph.dst_idx, feat, axis=0
+        )
         h = xp.tanh(xp.matmul(agg, xp.asarray(w1, dtype="float32")))
-        ae = xp.astype(xp.reshape(xp.matmul(h, xp.asarray(w2, dtype="float32")), (graph.n_atoms,)), "float64")
+        ae = xp.astype(
+            xp.reshape(xp.matmul(h, xp.asarray(w2, dtype="float32")), (graph.n_atoms,)),
+            "float64",
+        )
         return xp.sum(ae), ae
 
-    traced, spec = trace_edge_mlip(_simple_pot, rcut=3.5, species=("H", "O"), architecture="simple-av", edge_dtype="float32")
+    traced, spec = trace_edge_mlip(
+        _simple_pot,
+        rcut=3.5,
+        species=("H", "O"),
+        architecture="simple-av",
+        edge_dtype="float32",
+    )
     bundle = compile_dynamic_program(
         traced.program,
         backend="cuda",
@@ -172,7 +244,13 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
         index_target_symbols=traced.index_target_symbols,
         target="sm_120",
     )
-    bridge = _build_mlip_cuda_bridge(spec, bundle.manifest, model_id="simple_av", precision_mode="fp32", species=("H", "O"))
+    bridge = _build_mlip_cuda_bridge(
+        spec,
+        bundle.manifest,
+        model_id="simple_av",
+        precision_mode="fp32",
+        species=("H", "O"),
+    )
     assert "GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" in bridge
     assert "GQC_MLIP_CUDA_CAP_ASYNC_EV" in bridge
     assert "gqc_mlip_cuda_eval_device_ex" in bridge
@@ -207,16 +285,22 @@ def test_tier3_review_regressions_full_list_and_flash_ad() -> None:
     np.testing.assert_allclose(out["energy"], 2.0, atol=1e-12)
     np.testing.assert_allclose(out["forces"][1, 0], -2.0, atol=1e-12)
     np.testing.assert_allclose(out["virial"][0, 0], -4.0, atol=1e-12)
-    np.testing.assert_allclose(np.sum(out["atom_virial"], axis=0), out["virial"], atol=1e-12)
+    np.testing.assert_allclose(
+        np.sum(out["atom_virial"], axis=0), out["virial"], atol=1e-12
+    )
 
     # 2. Flash neighbor attention exact NumPy softmax parity + VJP & JVP differentiability
     rng = np.random.default_rng(17)
-    att_prog = build_flash_neighbor_attention_program(n_atoms=4, n_edges=6, n_heads=2, head_dim=3, dtype="float64")
+    att_prog = build_flash_neighbor_attention_program(
+        n_atoms=4, n_edges=6, n_heads=2, head_dim=3, dtype="float64"
+    )
     q_e = rng.normal(size=(6, 2, 3))
     k_e = rng.normal(size=(6, 2, 3))
     v_e = rng.normal(size=(6, 2, 3))
     src = np.array([0, 0, 1, 2, 2, 3], dtype=np.int64)
-    got = execute(att_prog, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src}).outputs["out"]
+    got = execute(
+        att_prog, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src}
+    ).outputs["out"]
     scores_ref = np.einsum("ehd,ehd->eh", q_e, k_e) / np.sqrt(3.0)
     ref = np.zeros((4, 2, 3), dtype=np.float64)
     for atom in range(4):
@@ -229,19 +313,61 @@ def test_tier3_review_regressions_full_list_and_flash_ad() -> None:
 
     vjp = transpose_program(att_prog, ("out",), inputs=("q_edge", "k_edge", "v_edge"))
     cot = next(iter(vjp.input_map))
-    g_out = execute(vjp.program, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src, cot: np.ones_like(got)}).outputs
+    g_out = execute(
+        vjp.program,
+        {
+            "q_edge": q_e,
+            "k_edge": k_e,
+            "v_edge": v_e,
+            "edge_src": src,
+            cot: np.ones_like(got),
+        },
+    ).outputs
     g_q_name = next(k for k, v in vjp.output_map.items() if v == "q_edge")
     dq = rng.normal(size=q_e.shape)
     eps = 1e-6
-    ep = float(np.sum(execute(att_prog, {"q_edge": q_e + eps * dq, "k_edge": k_e, "v_edge": v_e, "edge_src": src}).outputs["out"]))
-    em = float(np.sum(execute(att_prog, {"q_edge": q_e - eps * dq, "k_edge": k_e, "v_edge": v_e, "edge_src": src}).outputs["out"]))
-    np.testing.assert_allclose(float(np.sum(g_out[g_q_name] * dq)), (ep - em) / (2.0 * eps), rtol=1e-6)
+    ep = float(
+        np.sum(
+            execute(
+                att_prog,
+                {
+                    "q_edge": q_e + eps * dq,
+                    "k_edge": k_e,
+                    "v_edge": v_e,
+                    "edge_src": src,
+                },
+            ).outputs["out"]
+        )
+    )
+    em = float(
+        np.sum(
+            execute(
+                att_prog,
+                {
+                    "q_edge": q_e - eps * dq,
+                    "k_edge": k_e,
+                    "v_edge": v_e,
+                    "edge_src": src,
+                },
+            ).outputs["out"]
+        )
+    )
+    np.testing.assert_allclose(
+        float(np.sum(g_out[g_q_name] * dq)), (ep - em) / (2.0 * eps), rtol=1e-6
+    )
     jvp = linearize(att_prog, ("q_edge",))
     d_in = next(k for k, v in jvp.input_map.items() if v == "q_edge")
     d_out = next(k for k, v in jvp.output_map.items() if v == "out")
-    jvp_out = execute(jvp.program, {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src, d_in: dq}).outputs
-    np.testing.assert_allclose(float(np.sum(g_out[g_q_name] * dq)), (ep - em) / (2.0 * eps), rtol=1e-6)
-    np.testing.assert_allclose(float(np.sum(jvp_out[d_out])), (ep - em) / (2.0 * eps), rtol=1e-6)
+    jvp_out = execute(
+        jvp.program,
+        {"q_edge": q_e, "k_edge": k_e, "v_edge": v_e, "edge_src": src, d_in: dq},
+    ).outputs
+    np.testing.assert_allclose(
+        float(np.sum(g_out[g_q_name] * dq)), (ep - em) / (2.0 * eps), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        float(np.sum(jvp_out[d_out])), (ep - em) / (2.0 * eps), rtol=1e-6
+    )
 
 
 def test_tier3_certified_hermite_1d_table_and_dual_cutoff_planner() -> None:
@@ -338,7 +464,9 @@ def test_tier3_certified_hermite_1d_table_and_dual_cutoff_planner() -> None:
                 out[idx] = (4.0 / (3.0 * math.sqrt(math.pi))) * (1.0 - 0.6 * sv)
             else:
                 uv = math.sqrt(sv)
-                out[idx] = (math.erf(uv) - two_over_sqrt_pi * uv * math.exp(-sv)) / (uv * sv)
+                out[idx] = (math.erf(uv) - two_over_sqrt_pi * uv * math.exp(-sv)) / (
+                    uv * sv
+                )
         return out
 
     rat = fit_certified_rational_1d(

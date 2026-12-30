@@ -87,7 +87,9 @@ def _atomic_build_multi_tu_shared(
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def _slot_maps(manifest: dict[str, typing.Any]) -> tuple[dict[str, int], dict[str, int]]:
+def _slot_maps(
+    manifest: dict[str, typing.Any],
+) -> tuple[dict[str, int], dict[str, int]]:
     dyn_in = manifest.get("dynamic_inputs", {})
     out_meta = manifest.get("outputs", {})
     in_slots = {str(name): int(info["slot"]) for name, info in dyn_in.items()}
@@ -828,13 +830,19 @@ class CompiledResidentScan:
             load_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
             load_fn.restype = ctypes.c_int
             prep_fn = getattr(lib, f"{prefix}model_prepare")
-            prep_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t]
+            prep_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_size_t,
+            ]
             prep_fn.restype = ctypes.c_int
             self._ctx = ctypes.c_void_p(create_fn())
             if not self._ctx:
                 raise RuntimeError("Failed to create resident CPU scan context")
             if weights_blob:
-                w_buf = (ctypes.c_ubyte * len(weights_blob)).from_buffer_copy(weights_blob)
+                w_buf = (ctypes.c_ubyte * len(weights_blob)).from_buffer_copy(
+                    weights_blob
+                )
                 if load_fn(self._ctx, w_buf, len(weights_blob)) != 0:
                     raise RuntimeError("Failed to load weights for resident CPU scan")
             dummy = ctypes.c_int32(0)
@@ -873,7 +881,11 @@ class CompiledResidentScan:
             load_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
             load_fn.restype = ctypes.c_int
             prep_fn = getattr(lib, f"{prefix}jit_prepare")
-            prep_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64), ctypes.c_int]
+            prep_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_int,
+            ]
             prep_fn.restype = ctypes.c_int
             self._ctx = ctypes.c_void_p(create_fn())
             if not self._ctx:
@@ -937,7 +949,9 @@ class CompiledResidentScan:
             if not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr)
             if arr.shape != sh:
-                raise ValueError(f"Carry {ci!r} shape mismatch: got {arr.shape}, expected {sh}")
+                raise ValueError(
+                    f"Carry {ci!r} shape mismatch: got {arr.shape}, expected {sh}"
+                )
             out_a = np.empty(sh, dtype=np_dt)
             carry_in_arrs.append(arr)
             carry_final_arrs[ci] = out_a
@@ -1039,7 +1053,9 @@ class CompiledResidentScan:
             else:
                 rc = int(self._run_fn(*args))
             if rc != 0:
-                raise RuntimeError(f"Resident {self.backend} scan execution failed (rc={rc})")
+                raise RuntimeError(
+                    f"Resident {self.backend} scan execution failed (rc={rc})"
+                )
 
         return ScanExecutionResult(final_carry=carry_final_arrs, ys=ys_arrs, steps=T)
 
@@ -1102,18 +1118,28 @@ class CompiledResidentWhile:
                 l_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
                 l_fn.restype = ctypes.c_int
                 p_fn = getattr(lib, f"{pfx}model_prepare")
-                p_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t]
+                p_fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_size_t,
+                ]
                 p_fn.restype = ctypes.c_int
                 ctx = ctypes.c_void_p(c_fn())
                 if not ctx:
-                    raise RuntimeError(f"Failed to create resident CPU while sub-context {pfx}")
+                    raise RuntimeError(
+                        f"Failed to create resident CPU while sub-context {pfx}"
+                    )
                 if weights:
                     w_buf = (ctypes.c_ubyte * len(weights)).from_buffer_copy(weights)
                     if l_fn(ctx, w_buf, len(weights)) != 0:
-                        raise RuntimeError(f"Failed to load weights for resident CPU while {pfx}")
+                        raise RuntimeError(
+                            f"Failed to load weights for resident CPU while {pfx}"
+                        )
                 dummy = ctypes.c_int32(0)
                 if p_fn(ctx, ctypes.byref(dummy), 0) != 0:
-                    raise RuntimeError(f"Failed to prepare resident CPU while sub-context {pfx}")
+                    raise RuntimeError(
+                        f"Failed to prepare resident CPU while sub-context {pfx}"
+                    )
                 return ctx, d_fn
             c_fn = getattr(lib, f"{pfx}jit_create")
             c_fn.restype = ctypes.c_void_p
@@ -1123,7 +1149,11 @@ class CompiledResidentWhile:
             l_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
             l_fn.restype = ctypes.c_int
             p_fn = getattr(lib, f"{pfx}jit_prepare")
-            p_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64), ctypes.c_int]
+            p_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_int,
+            ]
             p_fn.restype = ctypes.c_int
             ctx = ctypes.c_void_p(c_fn())
             w_p = (
@@ -1132,7 +1162,9 @@ class CompiledResidentWhile:
                 else ctypes.c_void_p(0)
             )
             if not ctx or l_fn(ctx, w_p, len(weights)) != 0 or p_fn(ctx, None, 0) != 0:
-                raise RuntimeError(f"Failed to initialize resident CUDA while sub-context {pfx}")
+                raise RuntimeError(
+                    f"Failed to initialize resident CUDA while sub-context {pfx}"
+                )
             return ctx, d_fn
 
         self._cond_ctx, self._cond_destroy = _init_ctx(cond_prefix, cond_weights)
@@ -1208,7 +1240,9 @@ class CompiledResidentWhile:
             if not arr.flags.c_contiguous:
                 arr = np.ascontiguousarray(arr)
             if arr.shape != sh:
-                raise ValueError(f"Carry {ci!r} shape mismatch: got {arr.shape}, expected {sh}")
+                raise ValueError(
+                    f"Carry {ci!r} shape mismatch: got {arr.shape}, expected {sh}"
+                )
             out_a = np.empty(sh, dtype=np_dt)
             carry_in_arrs.append(arr)
             carry_final_arrs[ci] = out_a
@@ -1292,7 +1326,9 @@ class CompiledResidentWhile:
                 args.extend([ctypes.byref(out_steps), ctypes.byref(out_conv)])
                 rc = int(self._run_fn(*args))
             if rc != 0:
-                raise RuntimeError(f"Resident {self.backend} while execution failed (rc={rc})")
+                raise RuntimeError(
+                    f"Resident {self.backend} while execution failed (rc={rc})"
+                )
 
         return WhileExecutionResult(
             final_carry=carry_final_arrs,
@@ -1359,7 +1395,18 @@ def compile_resident_scan(
             cmd: list[str] = []
             if ccache and len(srcs) == 1:
                 cmd.append(ccache)
-            cmd.extend([cxx, "-std=c++17", "-O2", "-shared", "-fPIC", "-ffp-contract=off", "-I", tensor_inc])
+            cmd.extend(
+                [
+                    cxx,
+                    "-std=c++17",
+                    "-O2",
+                    "-shared",
+                    "-fPIC",
+                    "-ffp-contract=off",
+                    "-I",
+                    tensor_inc,
+                ]
+            )
             if os.name == "posix":
                 cmd.append("-DGENERATIVEQC_CPU_DYNAMIC_LAPACK")
             cmd.extend([str(p) for p in srcs])
@@ -1393,10 +1440,19 @@ def compile_resident_scan(
 
         def _cuda_cmd(srcs: list[Path], out: Path) -> list[str]:
             cmd: list[str] = [
-                nvcc, "-std=c++17", "-O2", "--shared", "-Xcompiler", "-fPIC",
-                *arch_flags, "-I", tensor_inc,
+                nvcc,
+                "-std=c++17",
+                "-O2",
+                "--shared",
+                "-Xcompiler",
+                "-fPIC",
+                *arch_flags,
+                "-I",
+                tensor_inc,
                 *[str(p) for p in srcs],
-                "-o", str(out), "-lcublas",
+                "-o",
+                str(out),
+                "-lcublas",
             ]
             if uses_cusolver:
                 cmd.append("-lcusolver")
@@ -1473,7 +1529,16 @@ def compile_resident_while(
         build_key = "while_cpu_" + h.hexdigest()[:20]
 
         def _cpu_cmd(srcs: list[Path], out: Path) -> list[str]:
-            cmd = [cxx, "-std=c++17", "-O2", "-shared", "-fPIC", "-ffp-contract=off", "-I", tensor_inc]
+            cmd = [
+                cxx,
+                "-std=c++17",
+                "-O2",
+                "-shared",
+                "-fPIC",
+                "-ffp-contract=off",
+                "-I",
+                tensor_inc,
+            ]
             if os.name == "posix":
                 cmd.append("-DGENERATIVEQC_CPU_DYNAMIC_LAPACK")
             cmd.extend([str(p) for p in srcs])
@@ -1512,10 +1577,19 @@ def compile_resident_while(
 
         def _cuda_cmd(srcs: list[Path], out: Path) -> list[str]:
             cmd = [
-                nvcc, "-std=c++17", "-O2", "--shared", "-Xcompiler", "-fPIC",
-                *arch_flags, "-I", tensor_inc,
+                nvcc,
+                "-std=c++17",
+                "-O2",
+                "--shared",
+                "-Xcompiler",
+                "-fPIC",
+                *arch_flags,
+                "-I",
+                tensor_inc,
                 *[str(p) for p in srcs],
-                "-o", str(out), "-lcublas",
+                "-o",
+                str(out),
+                "-lcublas",
             ]
             if uses_cusolver:
                 cmd.append("-lcusolver")

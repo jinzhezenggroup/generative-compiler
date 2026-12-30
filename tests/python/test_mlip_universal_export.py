@@ -171,7 +171,9 @@ def _trace_weighted_mlp_mlip(edge_dtype: str = "float64"):
         b2_sym = tr.asarray(b2, dtype=edge_dtype)
         h = tr.tanh(tr.matmul(feat, w1_sym) + b1_sym)
         e_edge = tr.reshape(tr.matmul(h, w2_sym) + b2_sym, (g.n_edges,)) * sw
-        atom_e = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=edge_dtype), g.dst_idx, e_edge, axis=0)
+        atom_e = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype=edge_dtype), g.dst_idx, e_edge, axis=0
+        )
         return tr.sum(atom_e), atom_e
 
     return trace_edge_mlip(
@@ -239,7 +241,9 @@ def _eval_host_ctypes(
         ctypes.byref(etot),
         vir6.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
-    assert rc == 0, lib.gqc_mlip_cuda_last_error(handle).decode("utf-8", errors="replace")
+    assert rc == 0, lib.gqc_mlip_cuda_last_error(handle).decode(
+        "utf-8", errors="replace"
+    )
     return float(etot.value), f, vir6
 
 
@@ -365,7 +369,17 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
         encoding="utf-8",
     )
     subprocess.run(
-        [cxx, "-std=c++17", "-O2", "-fPIC", "-shared", f"-I{abi_inc}", str(mock_payload_cpp), "-o", str(mock_payload_so)],
+        [
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            f"-I{abi_inc}",
+            str(mock_payload_cpp),
+            "-o",
+            str(mock_payload_so),
+        ],
         check=True,
     )
 
@@ -374,22 +388,43 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     univ_ver = tmp_path / "exports.map"
     univ_so = tmp_path / "mock_univ.so"
     univ_w = tmp_path / "mock_univ.weights.bin"
-    univ_cpp.write_text(cpu_cpp_core + "\n" + cpu_bridge_internal + "\n" + dispatcher_cpp, encoding="utf-8")
-    univ_asm.write_text(_build_payload_incbin_asm(mock_payload_so, sym_prefix="gqc_u_"), encoding="utf-8")
+    univ_cpp.write_text(
+        cpu_cpp_core + "\n" + cpu_bridge_internal + "\n" + dispatcher_cpp,
+        encoding="utf-8",
+    )
+    univ_asm.write_text(
+        _build_payload_incbin_asm(mock_payload_so, sym_prefix="gqc_u_"),
+        encoding="utf-8",
+    )
     univ_ver.write_text(_build_universal_version_script(), encoding="utf-8")
     univ_w.write_bytes(weights_blob)
     subprocess.run(
         [
-            cxx, "-std=c++17", "-O2", "-fPIC", "-shared", *omp_flag,
-            "-Wl,-Bsymbolic-functions", f"-Wl,--version-script,{univ_ver}",
-            f"-I{abi_inc}", f"-I{rt_inc}", str(univ_cpp), str(univ_asm), "-o", str(univ_so), "-lm", "-ldl",
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            *omp_flag,
+            "-Wl,-Bsymbolic-functions",
+            f"-Wl,--version-script,{univ_ver}",
+            f"-I{abi_inc}",
+            f"-I{rt_inc}",
+            str(univ_cpp),
+            str(univ_asm),
+            "-o",
+            str(univ_so),
+            "-lm",
+            "-ldl",
         ],
         check=True,
     )
 
     # Zero CUDA runtime DT_NEEDED dependencies!
     needed = _elf_needed_libs(univ_so)
-    assert not any("cuda" in lib.lower() or "cublas" in lib.lower() for lib in needed), needed
+    assert not any(
+        "cuda" in lib.lower() or "cublas" in lib.lower() for lib in needed
+    ), needed
 
     lib = ctypes.CDLL(str(univ_so))
     lib.gqc_mlip_cuda_get_info.restype = ctypes.POINTER(_MlipInfo)
@@ -405,7 +440,10 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     assert lib.gqc_mlip_cuda_create(None, ctypes.byref(handle)) == 0
     try:
         # Native CPU eval_host matches FD forces in FP64 using the shared weights.bin!
-        pos = np.array([[0.0, 0.0, 0.0], [2.1, 0.2, 0.1], [0.5, 2.4, 0.3], [1.9, 1.8, 2.0]], dtype=np.float64)
+        pos = np.array(
+            [[0.0, 0.0, 0.0], [2.1, 0.2, 0.1], [0.5, 2.4, 0.3], [1.9, 1.8, 2.0]],
+            dtype=np.float64,
+        )
         e0, f0, v0 = _eval_host_ctypes(lib, handle, pos, spec.rcut)
         assert np.isfinite(e0) and abs(e0) > 1e-6
         h = 1e-5
@@ -416,25 +454,44 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
             pm = pos.copy()
             pm[0, ax] -= h
             em, _, _ = _eval_host_ctypes(lib, handle, pm, spec.rcut)
-            assert f0[0, ax] == pytest.approx(-(ep - em) / (2.0 * h), rel=1e-6, abs=1e-7)
+            assert f0[0, ax] == pytest.approx(
+                -(ep - em) / (2.0 * h), rel=1e-6, abs=1e-7
+            )
         # Virial trace matches -dE/d(ln L) scaling!
         s_eps = 1e-5
         ep_s, _, _ = _eval_host_ctypes(lib, handle, pos * (1.0 + s_eps), spec.rcut)
         em_s, _, _ = _eval_host_ctypes(lib, handle, pos * (1.0 - s_eps), spec.rcut)
-        assert float(v0[0] + v0[1] + v0[2]) == pytest.approx(-(ep_s - em_s) / (2.0 * s_eps), rel=1e-5, abs=1e-6)
+        assert float(v0[0] + v0[1] + v0[2]) == pytest.approx(
+            -(ep_s - em_s) / (2.0 * s_eps), rel=1e-5, abs=1e-6
+        )
 
         # Lazy memfd_create + dlopen device dispatch reaches the embedded payload!
         dview = _DeviceView()
         dview.nlocal = 4
         dview.nall = 4
         e_dev = ctypes.c_double(0.0)
-        assert lib.gqc_mlip_cuda_eval_device(handle, ctypes.byref(dview), None, None, ctypes.byref(e_dev), None, None) == 0
+        assert (
+            lib.gqc_mlip_cuda_eval_device(
+                handle, ctypes.byref(dview), None, None, ctypes.byref(e_dev), None, None
+            )
+            == 0
+        )
         assert e_dev.value == pytest.approx(-42.25)
 
         ev7 = np.zeros(7, dtype=np.float64)
-        assert lib.gqc_mlip_cuda_eval_device_async(
-            handle, ctypes.byref(dview), None, None, ev7.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), 0, None, None
-        ) == 0
+        assert (
+            lib.gqc_mlip_cuda_eval_device_async(
+                handle,
+                ctypes.byref(dview),
+                None,
+                None,
+                ev7.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                0,
+                None,
+                None,
+            )
+            == 0
+        )
         assert ev7[0] == pytest.approx(-84.5)
     finally:
         lib.gqc_mlip_cuda_destroy(handle)
@@ -445,13 +502,28 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     bad_asm = tmp_path / "bad_univ.S"
     bad_so = tmp_path / "bad_univ.so"
     bad_w = tmp_path / "bad_univ.weights.bin"
-    bad_asm.write_text(_build_payload_incbin_asm(bad_payload, sym_prefix="gqc_u_"), encoding="utf-8")
+    bad_asm.write_text(
+        _build_payload_incbin_asm(bad_payload, sym_prefix="gqc_u_"), encoding="utf-8"
+    )
     bad_w.write_bytes(weights_blob)
     subprocess.run(
         [
-            cxx, "-std=c++17", "-O2", "-fPIC", "-shared", *omp_flag,
-            "-Wl,-Bsymbolic-functions", f"-Wl,--version-script,{univ_ver}",
-            f"-I{abi_inc}", f"-I{rt_inc}", str(univ_cpp), str(bad_asm), "-o", str(bad_so), "-lm", "-ldl",
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            *omp_flag,
+            "-Wl,-Bsymbolic-functions",
+            f"-Wl,--version-script,{univ_ver}",
+            f"-I{abi_inc}",
+            f"-I{rt_inc}",
+            str(univ_cpp),
+            str(bad_asm),
+            "-o",
+            str(bad_so),
+            "-lm",
+            "-ldl",
         ],
         check=True,
     )
@@ -462,7 +534,9 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     orig_cwd = os.getcwd()
     try:
         os.chdir(tmp_path)
-        assert bad_lib.gqc_mlip_cuda_create(b"bad_univ.weights.bin", ctypes.byref(bh)) == 0
+        assert (
+            bad_lib.gqc_mlip_cuda_create(b"bad_univ.weights.bin", ctypes.byref(bh)) == 0
+        )
         os.chdir("/")
     finally:
         os.chdir(orig_cwd)
@@ -472,13 +546,20 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
         assert e_cpu_only == pytest.approx(e0, rel=1e-12, abs=1e-12)
         # eval_device returns clean error code -10 with diagnostic message
         dview = _DeviceView()
-        rc_dev = bad_lib.gqc_mlip_cuda_eval_device(bh, ctypes.byref(dview), None, None, None, None, None)
+        rc_dev = bad_lib.gqc_mlip_cuda_eval_device(
+            bh, ctypes.byref(dview), None, None, None, None, None
+        )
         assert rc_dev == -10
         err_msg = bad_lib.gqc_mlip_cuda_last_error(bh).decode("utf-8", errors="replace")
         assert "device='cpu'" in err_msg or "embedded CUDA payload" in err_msg
         # Null view updates h->last_error instead of returning stale error
         assert bad_lib.gqc_mlip_cuda_eval_host(bh, None, None, None, None, None) == -1
-        assert "null" in bad_lib.gqc_mlip_cuda_last_error(bh).decode("utf-8", errors="replace").lower()
+        assert (
+            "null"
+            in bad_lib.gqc_mlip_cuda_last_error(bh)
+            .decode("utf-8", errors="replace")
+            .lower()
+        )
     finally:
         bad_lib.gqc_mlip_cuda_destroy(bh)
 
@@ -505,21 +586,45 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     )
     subprocess.run(
         [
-            cxx, "-std=c++17", "-O2", "-fPIC", "-shared", "-Wl,-Bsymbolic-functions",
-            f"-I{abi_inc}", str(mock_payload_b_cpp), "-o", str(mock_payload_b_so),
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            "-Wl,-Bsymbolic-functions",
+            f"-I{abi_inc}",
+            str(mock_payload_b_cpp),
+            "-o",
+            str(mock_payload_b_so),
         ],
         check=True,
     )
     univ_b_asm = tmp_path / "mock_univ_b.S"
     univ_b_so = tmp_path / "mock_univ_b.so"
     univ_b_w = tmp_path / "mock_univ_b.weights.bin"
-    univ_b_asm.write_text(_build_payload_incbin_asm(mock_payload_b_so, sym_prefix="gqc_u_"), encoding="utf-8")
+    univ_b_asm.write_text(
+        _build_payload_incbin_asm(mock_payload_b_so, sym_prefix="gqc_u_"),
+        encoding="utf-8",
+    )
     univ_b_w.write_bytes(weights_blob)
     subprocess.run(
         [
-            cxx, "-std=c++17", "-O2", "-fPIC", "-shared", *omp_flag,
-            "-Wl,-Bsymbolic-functions", f"-Wl,--version-script,{univ_ver}",
-            f"-I{abi_inc}", f"-I{rt_inc}", str(univ_cpp), str(univ_b_asm), "-o", str(univ_b_so), "-lm", "-ldl",
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            *omp_flag,
+            "-Wl,-Bsymbolic-functions",
+            f"-Wl,--version-script,{univ_ver}",
+            f"-I{abi_inc}",
+            f"-I{rt_inc}",
+            str(univ_cpp),
+            str(univ_b_asm),
+            "-o",
+            str(univ_b_so),
+            "-lm",
+            "-ldl",
         ],
         check=True,
     )
@@ -531,8 +636,18 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     try:
         dview = _DeviceView()
         ea, eb = ctypes.c_double(0.0), ctypes.c_double(0.0)
-        assert lib_a_g.gqc_mlip_cuda_eval_device(ha, ctypes.byref(dview), None, None, ctypes.byref(ea), None, None) == 0
-        assert lib_b_g.gqc_mlip_cuda_eval_device(hb, ctypes.byref(dview), None, None, ctypes.byref(eb), None, None) == 0
+        assert (
+            lib_a_g.gqc_mlip_cuda_eval_device(
+                ha, ctypes.byref(dview), None, None, ctypes.byref(ea), None, None
+            )
+            == 0
+        )
+        assert (
+            lib_b_g.gqc_mlip_cuda_eval_device(
+                hb, ctypes.byref(dview), None, None, ctypes.byref(eb), None, None
+            )
+            == 0
+        )
         assert ea.value == pytest.approx(-42.25)
         assert eb.value == pytest.approx(-99.5)
     finally:
@@ -544,7 +659,9 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     sys.platform != "linux" or not _HAS_CXX or shutil.which("nvcc") is None,
     reason="Requires Linux, C++17 compiler, and nvcc to build real CUDA payload",
 )
-def test_compile_mlip_universal_bundle_real_nvcc_zero_cuda_dt_needed(tmp_path: Path) -> None:
+def test_compile_mlip_universal_bundle_real_nvcc_zero_cuda_dt_needed(
+    tmp_path: Path,
+) -> None:
     """Real nvcc + g++ universal export produces one .so with zero CUDA DT_NEEDED and exact CPU eval_host."""
     traced, spec = _trace_weighted_mlp_mlip("float64")
     art = compile_mlip_universal_bundle(
@@ -562,7 +679,9 @@ def test_compile_mlip_universal_bundle_real_nvcc_zero_cuda_dt_needed(tmp_path: P
 
     # Critical Option-B invariant: ZERO CUDA runtime libraries in DT_NEEDED!
     needed = _elf_needed_libs(art.so_path)
-    assert not any("cuda" in lib.lower() or "cublas" in lib.lower() for lib in needed), needed
+    assert not any(
+        "cuda" in lib.lower() or "cublas" in lib.lower() for lib in needed
+    ), needed
 
     lib = ctypes.CDLL(str(art.so_path))
     lib.gqc_mlip_cuda_get_info.restype = ctypes.POINTER(_MlipInfo)
@@ -572,15 +691,31 @@ def test_compile_mlip_universal_bundle_real_nvcc_zero_cuda_dt_needed(tmp_path: P
     assert (info.capabilities & CAP_HOST_EVAL) != 0
 
     h = ctypes.c_void_p(None)
-    assert lib.gqc_mlip_cuda_create(str(art.weights_path).encode(), ctypes.byref(h)) == 0
+    assert (
+        lib.gqc_mlip_cuda_create(str(art.weights_path).encode(), ctypes.byref(h)) == 0
+    )
     try:
-        pos = np.array([[0.0, 0.0, 0.0], [2.2, 0.1, 0.0], [0.4, 2.3, 0.2], [1.8, 1.9, 2.1]], dtype=np.float64)
+        pos = np.array(
+            [[0.0, 0.0, 0.0], [2.2, 0.1, 0.0], [0.4, 2.3, 0.2], [1.8, 1.9, 2.1]],
+            dtype=np.float64,
+        )
         e_u, f_u, _ = _eval_host_ctypes(lib, h, pos, spec.rcut)
         # Cross-check against standalone cpu_export!
-        cpu_art = compile_mlip_cpu_bundle(traced, spec, tmp_path / "cpu_ref", model_id="mlp_cpu_ref", precision_mode="fp64")
+        cpu_art = compile_mlip_cpu_bundle(
+            traced,
+            spec,
+            tmp_path / "cpu_ref",
+            model_id="mlp_cpu_ref",
+            precision_mode="fp64",
+        )
         clib = ctypes.CDLL(str(cpu_art.so_path))
         ch = ctypes.c_void_p(None)
-        assert clib.gqc_mlip_cuda_create(str(cpu_art.weights_path).encode(), ctypes.byref(ch)) == 0
+        assert (
+            clib.gqc_mlip_cuda_create(
+                str(cpu_art.weights_path).encode(), ctypes.byref(ch)
+            )
+            == 0
+        )
         try:
             e_c, f_c, _ = _eval_host_ctypes(clib, ch, pos, spec.rcut)
         finally:

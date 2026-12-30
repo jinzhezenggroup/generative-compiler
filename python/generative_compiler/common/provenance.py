@@ -29,7 +29,9 @@ _HEX_LOWER = frozenset("0123456789abcdef")
 
 def is_sha256_digest(value: typing.Any) -> bool:
     """Return True when ``value`` is a lowercase 64-hex-character SHA-256 digest."""
-    return type(value) is str and len(value) == 64 and all(c in _HEX_LOWER for c in value)
+    return (
+        type(value) is str and len(value) == 64 and all(c in _HEX_LOWER for c in value)
+    )
 
 
 def validate_sha256_digest(

@@ -5,7 +5,6 @@ Internal planning and scalar-expression layer backing
 :mod:`generative_compiler.tensor.cuda_resident_dynamic_emit`.
 """
 
-
 from __future__ import annotations
 
 import typing
@@ -38,7 +37,6 @@ class CudaResidentDynamicBundle:
     manifest: dict[str, typing.Any]
 
 
-
 @dataclass(frozen=True)
 class _NodeLocalRegion:
     region_id: int
@@ -54,7 +52,6 @@ class _NodeLocalRegion:
     smem_inlines: frozenset[int] = frozenset()
 
 
-
 def _leading_sym_axis(shape: tuple[SymDim, ...], node_sym: str) -> int | None:
     """Return axis index of ``node_sym`` if all preceding axes are static size 1
     and all following axes are static, else ``None``."""
@@ -64,7 +61,6 @@ def _leading_sym_axis(shape: tuple[SymDim, ...], node_sym: str) -> int | None:
         if not (d.is_static and d.factor == 1):
             return None
     return None
-
 
 
 def _local_eff_shape(
@@ -78,7 +74,6 @@ def _local_eff_shape(
     if ax is None:
         return False, shape
     return True, (*shape[:ax], SymDim(None, shape[ax].factor), *shape[ax + 1 :])
-
 
 
 def _emit_cuda_rational_power(
@@ -119,7 +114,6 @@ def _emit_cuda_rational_power(
     return f"{fn}({v_expr}, {_cuda_lit(dtype, exponent)})"
 
 
-
 def _cuda_lit(dtype: str, value: typing.Any) -> str:
     """Spell a TensorIR scalar literal using the shared DFT ``cuda_dtype`` contract."""
     if dtype == "bool":
@@ -135,12 +129,10 @@ def _cuda_lit(dtype: str, value: typing.Any) -> str:
     return f"{fval:.17e}{sc.suffix}"
 
 
-
 def _cuda_cast(expr: str, src_dtype: str, dst_dtype: str) -> str:
     if src_dtype == dst_dtype:
         return expr
     return f"static_cast<{_ctype(dst_dtype)}>({expr})"
-
 
 
 def _cuda_sym_expr(
@@ -152,7 +144,6 @@ def _cuda_sym_expr(
     if dim.factor == 1:
         return f"sym{sid}"
     return f"({dim.factor}LL * sym{sid})"
-
 
 
 def _cuda_div_nonneg(
@@ -214,7 +205,6 @@ def _cuda_sym_coord(
     return _cuda_mod_nonneg(q, extent, sym_ids, use_i32=use_i32)
 
 
-
 def _cuda_sym_flat(
     coordinates: typing.Sequence[str],
     shape: typing.Sequence[SymDim],
@@ -233,7 +223,6 @@ def _cuda_sym_flat(
                 f"(({coord}) * ({_cuda_sym_expr(stride, sym_ids, use_i32=use_i32)}))"
             )
     return " + ".join(terms) or ("0" if use_i32 else "0LL")
-
 
 
 def _is_cublas_gemm_step(
@@ -291,8 +280,7 @@ def _is_cublas_gemm_step(
                 return False
             return (
                 int(k_dim.factor) >= 32
-                and (int(m_dim.factor) * int(n_dim.factor) * int(k_dim.factor))
-                >= 16384
+                and (int(m_dim.factor) * int(n_dim.factor) * int(k_dim.factor)) >= 16384
             )
         if m_dim.is_static and n_dim.is_static and not k_dim.is_static:
             if _sym_product(sym_shapes[a_step]) != SymDim(
@@ -376,7 +364,6 @@ def _is_cublas_gemm_step(
             and (m_dim.factor * n_dim.factor * k_dim.factor) >= 32768
         )
     return False
-
 
 
 @dataclass(frozen=True)
@@ -514,7 +501,9 @@ def _match_broadcast_batched_gemm(
     else:
         a_step, b_step = in0, in1
         a_batched, b_batched = in0_batched, in1_batched
-    alpha = scalar_type(step.node.spec.dtype).coefficient(step.node.attrs["coefficient"])
+    alpha = scalar_type(step.node.spec.dtype).coefficient(
+        step.node.attrs["coefficient"]
+    )
     return _BroadcastBatchedGemm(
         a_step=a_step,
         b_step=b_step,
@@ -721,7 +710,11 @@ def _match_run_grouped_batched_gemm(
     # Exactly one operand is materialized dynamic (B, M_dyn, K) and the other is
     # a virtual repeated-index gather view (B, K, N) or (B, N, K).
     w_info_1 = _unwrap_run_grouped_weight(plan, in1, sym_shapes)
-    w_info_0 = None if w_info_1 is not None else _unwrap_run_grouped_weight(plan, in0, sym_shapes)
+    w_info_0 = (
+        None
+        if w_info_1 is not None
+        else _unwrap_run_grouped_weight(plan, in0, sym_shapes)
+    )
     if w_info_1 is not None:
         a_step, w_step, positions, w_trans_inner = in0, *w_info_1
         a_rem, w_rem = a_lbls[1:], b_lbls[1:]
@@ -797,7 +790,9 @@ def _match_run_grouped_batched_gemm(
 
     # Effective transpose of w_step's (K, N) slice in row-major order.
     eff_trans_b = right_trans ^ w_trans_inner
-    alpha = scalar_type(step.node.spec.dtype).coefficient(step.node.attrs["coefficient"])
+    alpha = scalar_type(step.node.spec.dtype).coefficient(
+        step.node.attrs["coefficient"]
+    )
     return _RunGroupedBatchedGemm(
         a_step=a_step,
         w_step=w_step,
@@ -827,7 +822,6 @@ def _collect_virtual_deps(plan: typing.Any, root: int) -> list[int]:
 
     _visit(root)
     return out
-
 
 
 def _is_node_local_step(
@@ -926,7 +920,10 @@ def _is_node_local_step(
                 if any(d.sym == node_sym for d in src_s):
                     return False
                 if plan.steps[src_step_sel].virtual:
-                    for v_dep in (src_step_sel, *_collect_virtual_deps(plan, src_step_sel)):
+                    for v_dep in (
+                        src_step_sel,
+                        *_collect_virtual_deps(plan, src_step_sel),
+                    ):
                         for v_ch in plan.steps[v_dep].inputs:
                             if not plan.steps[v_ch].virtual and any(
                                 d.sym == node_sym for d in sym_shapes[v_ch]
@@ -983,7 +980,6 @@ def _is_node_local_step(
             ):
                 return False
     return True
-
 
 
 def _is_pure_vec_ew_step(
@@ -1062,8 +1058,7 @@ def _is_pure_vec_ew_step(
             sel_axes = set(nd.attrs["axes"])
             if not all(d.is_static for d in src_s):
                 if any(
-                    not d.is_static and ax not in sel_axes
-                    for ax, d in enumerate(src_s)
+                    not d.is_static and ax not in sel_axes for ax, d in enumerate(src_s)
                 ):
                     return False
                 if any(d.sym == node_sym for d in src_s):
@@ -1078,9 +1073,7 @@ def _is_pure_vec_ew_step(
                                 d.sym == node_sym for d in sym_shapes[v_ch]
                             ):
                                 return False
-            if any(
-                sym_shapes[m] != (SymDim(node_sym, 1),) for m in st.inputs[1:]
-            ):
+            if any(sym_shapes[m] != (SymDim(node_sym, 1),) for m in st.inputs[1:]):
                 return False
             continue
         if nd.op == "slice":
@@ -1094,8 +1087,7 @@ def _is_pure_vec_ew_step(
                 or not all(d.is_static for d in src_s[1:])
                 or ranges_s[0] != (0, src_nd_shape[0])
                 or any(
-                    ranges_s[k] != (0, src_nd_shape[k])
-                    for k in range(2, len(ranges_s))
+                    ranges_s[k] != (0, src_nd_shape[k]) for k in range(2, len(ranges_s))
                 )
             ):
                 return False
@@ -1123,7 +1115,6 @@ def _is_pure_vec_ew_step(
             if p not in (SymDim(node_sym, width), SymDim(node_sym, 1)):
                 return False
     return True
-
 
 
 def _pack_smem_intervals(
@@ -1330,7 +1321,6 @@ def _pack_smem_intervals(
     )
 
 
-
 def _plan_node_local_regions(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
@@ -1418,12 +1408,12 @@ def _plan_node_local_regions(
                     j += 1
                 tail_set = set(chain[j:])
                 split_extra_writes = any(
-                    s not in external_forced and any(u in tail_set for u in consumers[s])
+                    s not in external_forced
+                    and any(u in tail_set for u in consumers[s])
                     for s in ew_group
                 )
-                if (
-                    j == len(chain)
-                    or (not split_extra_writes and (len(ew_group) >= 2 or w0 >= 192))
+                if j == len(chain) or (
+                    not split_extra_writes and (len(ew_group) >= 2 or w0 >= 192)
                 ):
                     sub_chains.append(ew_group)
                     idx = j
@@ -1608,4 +1598,3 @@ def _plan_node_local_regions(
                 skipped_since_last = True
     _finalize(cur_chain)
     return regions
-

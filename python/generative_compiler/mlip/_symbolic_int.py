@@ -265,4 +265,3 @@ class _DeferredPairIndex(_IntExprMixin):
         return typing.cast("typing.Any", self.i_idx).__array_namespace__(
             api_version=api_version
         )
-

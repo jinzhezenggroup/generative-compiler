@@ -1239,7 +1239,9 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
     )
     use_large_fused_bm16 = use_large_fused and (not use_small_legacy)
 
-    def _lf_load_vec4_pair(ptr_name: str, off: int, out0: str, out1: str, indent: str = "    ") -> str:
+    def _lf_load_vec4_pair(
+        ptr_name: str, off: int, out0: str, out1: str, indent: str = "    "
+    ) -> str:
         """Emit safe float4 loads for c_base0/c_base1 (bounds-checked when H < H_PAD)."""
         if not H_IS_PADDED:
             return (
@@ -2194,12 +2196,7 @@ def can_emit_fused_fp32_mlp(
     H_PAD = ((H + 63) // 64) * 64
     D_IN_PAD = ((D_IN + 15) // 16) * 16
     L = len(match.layers)
-    if not (
-        1 <= H <= 256
-        and 1 <= D_IN <= 512
-        and 64 <= H_PAD <= 256
-        and 2 <= L <= 6
-    ):
+    if not (1 <= H <= 256 and 1 <= D_IN <= 512 and 64 <= H_PAD <= 256 and 2 <= L <= 6):
         return False
     # Legacy aligned fast-path (H%64==0, D_IN_PAD<=H, L<=4) uses split-K for H<=192
     # and falls back to 6xV6 for large N; for H==256, verify small_kernel_tpl fits

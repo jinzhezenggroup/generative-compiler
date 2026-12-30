@@ -154,7 +154,10 @@ def test_host_affine_emit_policies_and_error_guards() -> None:
     # Validation error contracts
     with pytest.raises(TypeError, match="ordered_binary_contractions"):
         emit_affine_host(
-            {"k": prog}, namespace="ns", extents=extents, ordered_binary_contractions=1  # type: ignore[arg-type]
+            {"k": prog},
+            namespace="ns",
+            extents=extents,
+            ordered_binary_contractions=1,  # type: ignore[arg-type]
         )
     with pytest.raises(TypeError, match="AffineSchedulePolicy"):
         emit_affine_host({"k": prog}, namespace="ns", extents=extents, schedule="bad")  # type: ignore[arg-type]
@@ -181,7 +184,9 @@ def test_indexed_cuda_reduction_plan_and_emit() -> None:
 
     # Aliased output verifies deduplication of roots
     prog = Program({"vec": vec_out, "vec_alias": vec_out, "scalar": sc_out})
-    sched = IndexedReductionSchedule(threads=128, maximum_partials=64, scalar_tile_elements=1024)
+    sched = IndexedReductionSchedule(
+        threads=128, maximum_partials=64, scalar_tile_elements=1024
+    )
     plan = plan_indexed_reduction(prog, sched)
     payload = plan.to_payload()
     assert payload["schema"] == "generativeqc.indexed-cuda-reduction.v1"
@@ -224,7 +229,12 @@ def test_materialization_footprint_and_plan_materializations() -> None:
     sp_j = IndexSpace("j", "orbital", 4)
     sp_k = IndexSpace("k", "orbital", 4)
     sp_p = IndexSpace("p", "auxiliary", 6)
-    ii, ij, ik, ip = Index("i", sp_i), Index("j", sp_j), Index("k", sp_k), Index("p", sp_p)
+    ii, ij, ik, ip = (
+        Index("i", sp_i),
+        Index("j", sp_j),
+        Index("k", sp_k),
+        Index("p", sp_p),
+    )
 
     b1 = input_tensor("b1", TensorSpec((ip, ii, ij), dtype="float64", role="input"))
     b2 = input_tensor("b2", TensorSpec((ip, ik, ij), dtype="float64", role="input"))
@@ -236,7 +246,9 @@ def test_materialization_footprint_and_plan_materializations() -> None:
     out = einsum("ik,pkj->pij", eri_sum, b2)
     prog = Program({"out": out})
 
-    fp = materialization_footprint(prog, evaluation_extents={"orbital": 20, "auxiliary": 60})
+    fp = materialization_footprint(
+        prog, evaluation_extents={"orbital": 20, "auxiliary": 60}
+    )
     assert fp.to_payload()["materialized_bytes"] > 0
     assert fp.to_payload()["peak_live_bytes"] > 0
 
@@ -302,7 +314,7 @@ def test_cuda_reduction_fusion_and_shared_streamed_codegen() -> None:
     assert isinstance(exec_groups, tuple)
 
     cuda_src = emit_cuda(plan)
-    assert "__global__" in cuda_src and "extern \"C\"" in cuda_src
+    assert "__global__" in cuda_src and 'extern "C"' in cuda_src
 
 
 @pytest.mark.cross_backend
@@ -328,7 +340,9 @@ def test_cuda_tune_statistics_screening_and_calibration() -> None:
     assert 1 <= len(scheds) <= 8
 
     cal = _compile_cost_calibration(
-        {"generated_source_bytes": 4096}, {"compile_seconds": 0.8, "generated_source_bytes": 4096}, 1.0
+        {"generated_source_bytes": 4096},
+        {"compile_seconds": 0.8, "generated_source_bytes": 4096},
+        1.0,
     )
     assert cal["compiler_seconds_per_source_kib"] == pytest.approx(0.2)
 
@@ -342,9 +356,7 @@ def test_cuda_tune_statistics_screening_and_calibration() -> None:
     sp_act = _screening_plan(_Policy(), 6, 4, 6)
     assert sp_act["active"] is True
 
-    pairs = [
-        {"selection": "baseline", "seconds": s} for s in base
-    ] + [
+    pairs = [{"selection": "baseline", "seconds": s} for s in base] + [
         {"selection": "candidate", "seconds": s} for s in fast
     ]
     assert _screening_speedup(pairs) > 1.3
@@ -370,7 +382,11 @@ def test_cuda_compiler_identity_helpers_and_evidence_lifecycle(tmp_path: Path) -
     assert len(digest) == 64 and nbytes == len("hello-compiler")
 
     env_map, host_path, inc_roots = cci._overrides()
-    assert isinstance(env_map, dict) and isinstance(host_path, Path) and isinstance(inc_roots, tuple)
+    assert (
+        isinstance(env_map, dict)
+        and isinstance(host_path, Path)
+        and isinstance(inc_roots, tuple)
+    )
 
     # Probe real nvcc if available on this host
     nvcc_bin = shutil.which("nvcc")
@@ -378,7 +394,8 @@ def test_cuda_compiler_identity_helpers_and_evidence_lifecycle(tmp_path: Path) -
         from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
 
         facts = cci.compiler_dependency_facts(
-            CudaCompilerAdapter(Path(nvcc_bin), cuda_target_info("sm_80")), ("-std=c++17",)
+            CudaCompilerAdapter(Path(nvcc_bin), cuda_target_info("sm_80")),
+            ("-std=c++17",),
         )
         assert "toolchain" in facts and "compiler_executables" in facts
 
@@ -425,7 +442,12 @@ def test_native_dynamic_common_helpers() -> None:
     sp_o = IndexSpace("o", "occupied", 3)
     sp_v = IndexSpace("v", "virtual", 5)
     sp_q = IndexSpace("q", "batch", 2)
-    io, iv, iv2, iq = Index("i", sp_o), Index("a", sp_v), Index("b", sp_v), Index("q", sp_q)
+    io, iv, iv2, iq = (
+        Index("i", sp_o),
+        Index("a", sp_v),
+        Index("b", sp_v),
+        Index("q", sp_q),
+    )
     a = input_tensor("a", TensorSpec((io, iv), dtype="float64", role="input"))
     b = input_tensor("b", TensorSpec((iv, iv2), dtype="float64", role="input"))
     c = einsum("ia,ab->ib", a, b)

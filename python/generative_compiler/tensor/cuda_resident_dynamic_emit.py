@@ -33,7 +33,6 @@ Key generic compiler passes
    TensorIR programs compile cleanly.
 """
 
-
 from __future__ import annotations
 
 import dataclasses
@@ -250,7 +249,9 @@ def _try_emit_warp_2d_matmul(
             return f"sm_node[{eff_smem_offsets[ch_x]} + {flat_x}]"
         if ch_x in dyn_slot_id:
             sl_x = dyn_slot_id[ch_x]
-            off_x = f"__ldg(dyn_offs + {sl_x})" if eff_use_offs_ptr else f"dyn_off_{sl_x}"
+            off_x = (
+                f"__ldg(dyn_offs + {sl_x})" if eff_use_offs_ptr else f"dyn_off_{sl_x}"
+            )
             return (
                 f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_x}) "
                 f"+ static_cast<size_t>(node_i) * {n_rows_x * n_cols_x}ULL + {flat_x})"
@@ -260,10 +261,14 @@ def _try_emit_warp_2d_matmul(
     def _mm_stores(col_expr: str) -> list[str]:
         stores: list[str] = []
         if s in eff_smem_offsets and s in reg.smem_offsets:
-            stores.append(f"sm_node[{eff_smem_offsets[s]} + am * {n_mm}u + {col_expr}] = val_s;")
+            stores.append(
+                f"sm_node[{eff_smem_offsets[s]} + am * {n_mm}u + {col_expr}] = val_s;"
+            )
         if s in reg.external_outputs and s in dyn_slot_id:
             sl_o = dyn_slot_id[s]
-            off_o = f"__ldg(dyn_offs + {sl_o})" if eff_use_offs_ptr else f"dyn_off_{sl_o}"
+            off_o = (
+                f"__ldg(dyn_offs + {sl_o})" if eff_use_offs_ptr else f"dyn_off_{sl_o}"
+            )
             if not (s == fp16_step and fp16_skip_f32):
                 if s in fp16_dyn_steps:
                     stores.append(
@@ -296,18 +301,32 @@ def _try_emit_warp_2d_matmul(
         )
     ):
         k_nt = int(sh0_mm[2].factor)
-        a_ch_nt, b_ch_nt = (in0_mm, in1_mm) if l0_mm[1] == m_lbl_mm else (in1_mm, in0_mm)
+        a_ch_nt, b_ch_nt = (
+            (in0_mm, in1_mm) if l0_mm[1] == m_lbl_mm else (in1_mm, in0_mm)
+        )
         scaled_nt = (
             "row_out"
             if coeff == (1, 1)
             else f"({_cuda_lit('float32', coeff)} * row_out)"
         )
         if k_nt <= 32 and n_mm <= 16:
-            a_ld_raw = _mm_load_2d(a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt)
-            b_ld_raw = _mm_load_2d(b_ch_nt, "bn", "static_cast<unsigned int>(l_lane)", n_mm, k_nt)
+            a_ld_raw = _mm_load_2d(
+                a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt
+            )
+            b_ld_raw = _mm_load_2d(
+                b_ch_nt, "bn", "static_cast<unsigned int>(l_lane)", n_mm, k_nt
+            )
             if a_ld_raw is not None and b_ld_raw is not None:
-                a_ld = a_ld_raw if k_nt == 32 else f"((l_lane < {k_nt}) ? ({a_ld_raw}) : 0.0f)"
-                b_ld = b_ld_raw if k_nt == 32 else f"((l_lane < {k_nt}) ? ({b_ld_raw}) : 0.0f)"
+                a_ld = (
+                    a_ld_raw
+                    if k_nt == 32
+                    else f"((l_lane < {k_nt}) ? ({a_ld_raw}) : 0.0f)"
+                )
+                b_ld = (
+                    b_ld_raw
+                    if k_nt == 32
+                    else f"((l_lane < {k_nt}) ? ({b_ld_raw}) : 0.0f)"
+                )
                 stores_nt = _mm_stores("static_cast<unsigned int>(l_lane)")
                 return (
                     f"  {{\n"
@@ -342,8 +361,14 @@ def _try_emit_warp_2d_matmul(
             b_ld_t = _mm_load_2d(b_ch_nt, "bn_g", "kk", n_mm, k_nt)
             if a_ld_t is not None and b_ld_t is not None:
                 k_exact = (k_nt % 32) == 0
-                a_expr_t = a_ld_t if k_exact else f"((kk < {k_nt}u) ? ({a_ld_t}) : 0.0f)"
-                b_cond_t = f"bn_g < {n_mm}u" if k_exact else f"(bn_g < {n_mm}u && kk < {k_nt}u)"
+                a_expr_t = (
+                    a_ld_t if k_exact else f"((kk < {k_nt}u) ? ({a_ld_t}) : 0.0f)"
+                )
+                b_cond_t = (
+                    f"bn_g < {n_mm}u"
+                    if k_exact
+                    else f"(bn_g < {n_mm}u && kk < {k_nt}u)"
+                )
                 stores_nt_t = _mm_stores("out_col")
                 return (
                     f"  {{\n"
@@ -400,15 +425,35 @@ def _try_emit_warp_2d_matmul(
         if l1_mm[2] == n_lbl_mm and l1_mm[1] not in out_lbls_mm:
             k_lbl_nn = l1_mm[1]
             if l0_mm[1] == m_lbl_mm and l0_mm[2] == k_lbl_nn:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in0_mm, in1_mm, False, int(sh1_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in0_mm,
+                    in1_mm,
+                    False,
+                    int(sh1_mm[1].factor),
+                )
             elif l0_mm[1] == k_lbl_nn and l0_mm[2] == m_lbl_mm:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in0_mm, in1_mm, True, int(sh1_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in0_mm,
+                    in1_mm,
+                    True,
+                    int(sh1_mm[1].factor),
+                )
         elif l0_mm[2] == n_lbl_mm and l0_mm[1] not in out_lbls_mm:
             k_lbl_nn = l0_mm[1]
             if l1_mm[1] == m_lbl_mm and l1_mm[2] == k_lbl_nn:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in1_mm, in0_mm, False, int(sh0_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in1_mm,
+                    in0_mm,
+                    False,
+                    int(sh0_mm[1].factor),
+                )
             elif l1_mm[1] == k_lbl_nn and l1_mm[2] == m_lbl_mm:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in1_mm, in0_mm, True, int(sh0_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in1_mm,
+                    in0_mm,
+                    True,
+                    int(sh0_mm[1].factor),
+                )
         if a_ch_nn is not None and b_ch_nn is not None and k_nn >= 4:
             scaled_nn = (
                 "ein_acc"
@@ -423,7 +468,9 @@ def _try_emit_warp_2d_matmul(
                 f"      const unsigned int col = col_base + static_cast<unsigned int>(l_lane);\n"
             )
             col_loop_close = "" if n_mm <= 32 else "    }\n"
-            col_guard_open = "" if (n_mm % 32 == 0) else f"      if (col < {n_mm}u) {{\n"
+            col_guard_open = (
+                "" if (n_mm % 32 == 0) else f"      if (col < {n_mm}u) {{\n"
+            )
             col_guard_close = "" if (n_mm % 32 == 0) else "      }\n"
             if k_nn <= 28:
                 a_ld_nn = (
@@ -528,7 +575,9 @@ def emit_cuda_resident_dynamic_source(
         else f"{prefix}cast_f32_to_f16_vec"
     )
     if weight_storage_dtype not in ("float32", "float16", "float64"):
-        raise ValueError("weight_storage_dtype must be 'float32', 'float16', or 'float64'")
+        raise ValueError(
+            "weight_storage_dtype must be 'float32', 'float16', or 'float64'"
+        )
     for step in plan.steps:
         if (
             not step.virtual
@@ -934,7 +983,13 @@ def emit_cuda_resident_dynamic_source(
                 )
                 if s is not None
             )
-            for s_req in (bm.x_step, bm.b_step, bm.dacc_step, bm.h_table_step, bm.db_step):
+            for s_req in (
+                bm.x_step,
+                bm.b_step,
+                bm.dacc_step,
+                bm.h_table_step,
+                bm.db_step,
+            ):
                 if s_req is not None and plan.steps[s_req].virtual:
                     force_materialize_steps.add(s_req)
             for s_out in (bm.dx_step, bm.db_step, bm.dh_table_step):
@@ -1112,7 +1167,9 @@ def emit_cuda_resident_dynamic_source(
             if mlp_decision.selected is not None:
                 mlp_match = cand_mlp
                 use_fp8_fused_mlp = mlp_decision.selected == "fp8_tc"
-                use_fp32_tc_fused_mlp = mlp_decision.selected == "fp32_3xfp16_compensated_tc"
+                use_fp32_tc_fused_mlp = (
+                    mlp_decision.selected == "fp32_3xfp16_compensated_tc"
+                )
     mlp_absorbed = mlp_match.absorbed_steps if mlp_match is not None else frozenset()
     mlp_hbm_keep = mlp_match.hbm_keep_steps if mlp_match is not None else frozenset()
     if mlp_match is not None:
@@ -1154,7 +1211,9 @@ def emit_cuda_resident_dynamic_source(
     #       expression/NodeLocal/reduction/scatter op (not a direct GEMM or fused
     #       library kernel), mark it virtual so consumers read the L2-resident source
     #       table directly via __ldg without writing/reading multi-GB gathered buffers.
-    _virt_sel_users: dict[int, list[int]] = {idx_u: [] for idx_u in range(len(plan.steps))}
+    _virt_sel_users: dict[int, list[int]] = {
+        idx_u: [] for idx_u in range(len(plan.steps))
+    }
     for idx_u, st_u in enumerate(plan.steps):
         for ch_u in st_u.inputs:
             _virt_sel_users[ch_u].append(idx_u)
@@ -1239,10 +1298,7 @@ def emit_cuda_resident_dynamic_source(
         tbl_ok = True
         if plan.steps[tbl_vs].virtual:
             v_deps_tbl = (tbl_vs, *_collect_virtual_deps(plan, tbl_vs))
-            if (
-                len(v_deps_tbl) > 12
-                or plan.steps[tbl_vs].node.op not in _view_only_ops
-            ):
+            if len(v_deps_tbl) > 12 or plan.steps[tbl_vs].node.op not in _view_only_ops:
                 tbl_ok = False
             else:
                 for v_dep in v_deps_tbl:
@@ -1254,17 +1310,16 @@ def emit_cuda_resident_dynamic_source(
                             if any(d.sym == sym_vs for d in sym_shapes[v_ch]):
                                 tbl_ok = False
                                 break
-                            if (
-                                v_ch in mutable_static_steps
-                                and plan.steps[v_ch].node.op not in ("input", "constant")
-                            ):
+                            if v_ch in mutable_static_steps and plan.steps[
+                                v_ch
+                            ].node.op not in ("input", "constant"):
                                 tbl_ok = False
                                 break
                     if not tbl_ok:
                         break
-        elif (
-            tbl_vs in mutable_static_steps
-            and plan.steps[tbl_vs].node.op not in ("input", "constant")
+        elif tbl_vs in mutable_static_steps and plan.steps[tbl_vs].node.op not in (
+            "input",
+            "constant",
         ):
             tbl_ok = False
         if not tbl_ok:
@@ -1317,7 +1372,10 @@ def emit_cuda_resident_dynamic_source(
         for s_vs, max_c in _virt_sel_updates.items():
             for dep_vs in (s_vs, *_collect_virtual_deps(temp_plan, s_vs)):
                 for ch_vs in cloned_steps[dep_vs].inputs:
-                    if not cloned_steps[ch_vs].virtual and cloned_steps[ch_vs].last_use < max_c:
+                    if (
+                        not cloned_steps[ch_vs].virtual
+                        and cloned_steps[ch_vs].last_use < max_c
+                    ):
                         cloned_steps[ch_vs] = dataclasses.replace(
                             cloned_steps[ch_vs], last_use=max_c
                         )
@@ -1654,6 +1712,7 @@ def emit_cuda_resident_dynamic_source(
                     continue
                 w_s = int(_sym_product(sym_shapes[s]).factor)
                 saved_fl = w_s * (1 + len(cons_regs))
+
                 # If an external dynamic input `ch` is only accessed through `slice`
                 # views inside `closure` (e.g. half-channel gated activations), threads
                 # only fetch the sliced sub-range from HBM rather than the full width.
@@ -1703,7 +1762,10 @@ def emit_cuda_resident_dynamic_source(
             for reg in node_regions:
                 dropped = remat_drop_by_prod.get(reg.region_id, set())
                 added = tuple(
-                    sorted(set(reg.remat_steps) | remat_add_by_cons.get(reg.region_id, set()))
+                    sorted(
+                        set(reg.remat_steps)
+                        | remat_add_by_cons.get(reg.region_id, set())
+                    )
                 )
                 for ch in remat_new_ext_by_cons.get(reg.region_id, set()):
                     all_consumers[ch].add(reg.steps[0])
@@ -1812,9 +1874,7 @@ def emit_cuda_resident_dynamic_source(
                         plan.target, "shared_memory_per_block_optin", max_static_smem
                     )
                 )
-                n_cap_4blk = (
-                    760 if optin_smem >= 98304 else (max_static_smem // 64)
-                )
+                n_cap_4blk = 760 if optin_smem >= 98304 else (max_static_smem // 64)
                 eff_max_smem_f = (
                     max_remat_smem_floats
                     if reg_p.sym_name == "E"
@@ -1921,7 +1981,11 @@ def emit_cuda_resident_dynamic_source(
                         if reg_c.is_vec_ew:
                             if len(remat_from_p) > 12 or not all(
                                 _is_pure_vec_ew_step(
-                                    plan, rs, sym_shapes, reg_c.vec_width, reg_c.sym_name
+                                    plan,
+                                    rs,
+                                    sym_shapes,
+                                    reg_c.vec_width,
+                                    reg_c.sym_name,
                                 )
                                 for rs in remat_from_p
                             ):
@@ -1952,7 +2016,10 @@ def emit_cuda_resident_dynamic_source(
                             )
                         )
                     saved_hbm = (1 + len(c_ids)) * dropped_floats
-                    if saved_hbm <= (2 if len(c_ids) > 1 else 1) * total_extra_in_floats:
+                    if (
+                        saved_hbm
+                        <= (2 if len(c_ids) > 1 else 1) * total_extra_in_floats
+                    ):
                         return None
                     return cand_drop, per_consumer_plan
 
@@ -2852,9 +2919,7 @@ def emit_cuda_resident_dynamic_source(
             if bd_g.is_static and bd_g.factor == 1:
                 if not kd_g.is_static:
                     m_gv, n_gv = int(md_g.factor), int(nd_g.factor)
-                    can_lowp_dk = (
-                        is_dynamic_step[a_g] and is_dynamic_step[b_g]
-                    ) or (
+                    can_lowp_dk = (is_dynamic_step[a_g] and is_dynamic_step[b_g]) or (
                         ta_g
                         and not tb_g
                         and m_gv <= 128
@@ -2864,12 +2929,16 @@ def emit_cuda_resident_dynamic_source(
                     if can_lowp_dk:
                         if a_g in concat_gemm_elided:
                             for sub_a, _, _ in concat_gemm_elided[a_g]:
-                                fp16_gemm_inputs_elig.setdefault(sub_a, set()).add(g_step)
+                                fp16_gemm_inputs_elig.setdefault(sub_a, set()).add(
+                                    g_step
+                                )
                         elif is_dynamic_step[a_g]:
                             fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
                         if b_g in concat_gemm_elided:
                             for sub_b, _, _ in concat_gemm_elided[b_g]:
-                                fp16_gemm_inputs_elig.setdefault(sub_b, set()).add(g_step)
+                                fp16_gemm_inputs_elig.setdefault(sub_b, set()).add(
+                                    g_step
+                                )
                         elif is_dynamic_step[b_g]:
                             fp16_gemm_inputs_elig.setdefault(b_g, set()).add(g_step)
                         raw_f32_required.add(g_step)
@@ -2886,7 +2955,9 @@ def emit_cuda_resident_dynamic_source(
                     if is_f16_g:
                         if a_g in concat_gemm_elided:
                             for sub_a, _, _ in concat_gemm_elided[a_g]:
-                                fp16_gemm_inputs_elig.setdefault(sub_a, set()).add(g_step)
+                                fp16_gemm_inputs_elig.setdefault(sub_a, set()).add(
+                                    g_step
+                                )
                         else:
                             fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
                         fp16_gemm_outputs_elig.add(g_step)
@@ -2896,9 +2967,7 @@ def emit_cuda_resident_dynamic_source(
                 if not kd_g.is_static:
                     b_gv = int(bd_g.factor)
                     m_gv, n_gv = int(md_g.factor), int(nd_g.factor)
-                    can_lowp_dk_b = (
-                        is_dynamic_step[a_g] and is_dynamic_step[b_g]
-                    ) or (
+                    can_lowp_dk_b = (is_dynamic_step[a_g] and is_dynamic_step[b_g]) or (
                         ta_g
                         and not tb_g
                         and m_gv <= 128
@@ -2931,9 +3000,9 @@ def emit_cuda_resident_dynamic_source(
                     else:
                         raw_f32_required.update((a_g, b_g, g_step))
             else:
-                is_f16_g = (
-                    is_dynamic_step[a_g] or a_g in node_invariant_widths
-                ) and (is_dynamic_step[b_g] or b_g in node_invariant_widths)
+                is_f16_g = (is_dynamic_step[a_g] or a_g in node_invariant_widths) and (
+                    is_dynamic_step[b_g] or b_g in node_invariant_widths
+                )
                 if is_f16_g:
                     if is_dynamic_step[a_g]:
                         fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
@@ -3176,7 +3245,10 @@ def emit_cuda_resident_dynamic_source(
                 slot_last[bm0.dacc_step], bss_inline_match.edge_grad_step
             )
     elif edge_demat_match is not None:
-        if edge_demat_match.d_out_step is not None and edge_demat_match.d_out_step in slot_last:
+        if (
+            edge_demat_match.d_out_step is not None
+            and edge_demat_match.d_out_step in slot_last
+        ):
             slot_last[edge_demat_match.d_out_step] = max(
                 slot_last[edge_demat_match.d_out_step], edge_demat_match.edge_grad_step
             )
@@ -3452,11 +3524,11 @@ def emit_cuda_resident_dynamic_source(
             dyn_fac = (
                 int(bbg.b_dim.factor) * int(bbg.m_dim.factor) * int(bbg.k_dim.factor)
                 if bbg.a_batched
-                else int(bbg.b_dim.factor) * int(bbg.k_dim.factor) * int(bbg.n_dim.factor)
+                else int(bbg.b_dim.factor)
+                * int(bbg.k_dim.factor)
+                * int(bbg.n_dim.factor)
             )
-            fp16_scratch_by_sym[b_sid] = max(
-                fp16_scratch_by_sym.get(b_sid, 0), dyn_fac
-            )
+            fp16_scratch_by_sym[b_sid] = max(fp16_scratch_by_sym.get(b_sid, 0), dyn_fac)
             for ch in (bbg.a_step, bbg.b_step):
                 is_const_wt = (
                     ch not in dyn_slot_id
@@ -3484,9 +3556,7 @@ def emit_cuda_resident_dynamic_source(
             assert rgg.m_dim.sym is not None
             m_sid = sym_ids[rgg.m_dim.sym]
             a_fac = rgg.b_total * int(rgg.m_dim.factor) * int(rgg.k_dim.factor)
-            fp16_scratch_by_sym[m_sid] = max(
-                fp16_scratch_by_sym.get(m_sid, 0), a_fac
-            )
+            fp16_scratch_by_sym[m_sid] = max(fp16_scratch_by_sym.get(m_sid, 0), a_fac)
             if (
                 rgg.w_step in mutable_static_steps
                 and rgg.w_step not in dyn_slot_id
@@ -3669,9 +3739,7 @@ def emit_cuda_resident_dynamic_source(
                 w_slots.add(dyn_slot_id[ea_s])
             if tot_s is not None:
                 w_slots.add(
-                    dyn_slot_id[tot_s]
-                    if tot_s in dyn_slot_id
-                    else _static_key(tot_s)
+                    dyn_slot_id[tot_s] if tot_s in dyn_slot_id else _static_key(tot_s)
                 )
             for dd in (ea_s, *_collect_virtual_deps(plan, ea_s)):
                 for ch in plan.steps[dd].inputs:
@@ -4075,7 +4143,7 @@ def emit_cuda_resident_dynamic_source(
                         local_vars=lvars,
                         node_invariant_widths=node_invariant_widths,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=lane_tmp,
                     )
                     for pl in pre:
@@ -4113,7 +4181,7 @@ def emit_cuda_resident_dynamic_source(
                     local_vars={d_step: "dot_val"},
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=[0],
                 )
                 ea_pre_str = "\n      ".join(pre_ea)
@@ -4235,7 +4303,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         local_vars=lvars,
                         node_invariant_widths=node_invariant_widths,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=lane_tmp,
                     )
                     for pl in pre:
@@ -4326,7 +4394,8 @@ __global__ void __launch_bounds__(256) {kname}(
                 plan.steps[s].node.op == "einsum"
                 or (
                     plan.steps[s].node.op == "reduce"
-                    and int(_sym_product(sym_shapes[plan.steps[s].inputs[0]]).factor) > 64
+                    and int(_sym_product(sym_shapes[plan.steps[s].inputs[0]]).factor)
+                    > 64
                 )
                 for s in s_active
             )
@@ -4422,7 +4491,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         use_dyn_offs_ptr=s_use_offs_ptr,
                         smem_inlines=s_inlines,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                     )
                     stores: list[str] = []
                     if s in s_offs:
@@ -4650,8 +4719,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                                 for c in st_s.inputs
                             )
                             and all(
-                                cons not in all_eval_set_lr
-                                for cons in all_consumers[s]
+                                cons not in all_eval_set_lr for cons in all_consumers[s]
                             )
                         ):
                             lr_concat_outputs[s] = tuple(st_s.inputs)
@@ -4717,7 +4785,9 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                                     v_c = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + j))"
                                 else:
                                     v_c = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + j)"
-                            col_off = f"{seg_i * lane_w_lr}ULL + j" if seg_i > 0 else "j"
+                            col_off = (
+                                f"{seg_i * lane_w_lr}ULL + j" if seg_i > 0 else "j"
+                            )
                             if s in fp16_dyn_steps:
                                 lr_body.append(
                                     f"  reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_c})[static_cast<size_t>(node_i) * {tot_w_c}ULL + {col_off}] = {lowp_f_to_1}({v_c});"
@@ -4856,7 +4926,11 @@ __global__ void __launch_bounds__(256) {kname}(
             ):
                 cs_st = sym_shapes[ch_st]
                 for lb_st, dm_st in zip(lbls_st, cs_st, strict=True):
-                    if lb_st not in out_lbls_st and lb_st not in seen_red_st and dm_st.is_static:
+                    if (
+                        lb_st not in out_lbls_st
+                        and lb_st not in seen_red_st
+                        and dm_st.is_static
+                    ):
                         seen_red_st.add(lb_st)
                         red_prod_st *= int(dm_st.factor)
             for ch_st in plan.steps[s_st].inputs:
@@ -4880,7 +4954,9 @@ __global__ void __launch_bounds__(256) {kname}(
                 if out_inner_st * red_prod_st <= ch_w:
                     continue
                 aligned_w = (ch_w + 3) & ~3
-                if (stage_cursor + aligned_w) * est_nodes_per_blk * 4 <= target_smem_blk:
+                if (
+                    stage_cursor + aligned_w
+                ) * est_nodes_per_blk * 4 <= target_smem_blk:
                     staged_einsum_inputs[ch_st] = stage_cursor
                     stage_cursor += aligned_w
         if staged_einsum_inputs:
@@ -4900,9 +4976,7 @@ __global__ void __launch_bounds__(256) {kname}(
         nl_local_vars: dict[int, str] = {}
         nl_reg_decls: list[str] = []
         smem_alias_targets_nl = {
-            plan.steps[al].inputs[0]
-            for al in reg.smem_aliases
-            if plan.steps[al].inputs
+            plan.steps[al].inputs[0] for al in reg.smem_aliases if plan.steps[al].inputs
         }
         if prefer_w32 and not staged_einsum_inputs:
             step_direct_or_virt_consumers: dict[int, list[tuple[int, bool]]] = {
@@ -4997,6 +5071,12 @@ __global__ void __launch_bounds__(256) {kname}(
                     live_iv.append((cand_off, cand_off + sz_r, last_use_nl[s_r]))
                     if cand_off + sz_r > new_smem_peak:
                         new_smem_peak = cand_off + sz_r
+                # Preserve SMEM alias offsets (e.g. reshape aliases of SMEM steps).
+                for s_al in all_eval_steps:
+                    if s_al in reg.smem_aliases and plan.steps[s_al].inputs:
+                        al_src = plan.steps[s_al].inputs[0]
+                        if al_src in new_smem_offs:
+                            new_smem_offs[s_al] = new_smem_offs[al_src]
                 eff_smem_offsets = new_smem_offs
                 smem_f = new_smem_peak
 
@@ -5023,7 +5103,11 @@ __global__ void __launch_bounds__(256) {kname}(
             for ch_st, st_off in staged_einsum_inputs.items():
                 sl_st = dyn_slot_id[ch_st]
                 ch_w = int(_sym_product(sym_shapes[ch_st]).factor)
-                off_st = f"__ldg(dyn_offs + {sl_st})" if eff_use_offs_ptr else f"dyn_off_{sl_st}"
+                off_st = (
+                    f"__ldg(dyn_offs + {sl_st})"
+                    if eff_use_offs_ptr
+                    else f"dyn_off_{sl_st}"
+                )
                 body_lines.append(
                     f"  for (unsigned int j = static_cast<unsigned int>(l_lane); j < {ch_w}u; j += kNodeW) {{\n"
                     f"    sm_node[{st_off} + j] = __ldg(reinterpret_cast<const float*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j);\n"
@@ -5135,7 +5219,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         use_dyn_offs_ptr=eff_use_offs_ptr,
                         smem_inlines=reg.smem_inlines,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=[0],
                         preamble=sub_pre,
                     )
@@ -5144,7 +5228,11 @@ __global__ void __launch_bounds__(256) {kname}(
                         stores_r.append(f"sm_node[{eff_smem_offsets[s]}] = val_s;")
                     if s in reg.external_outputs and s in dyn_slot_id:
                         sl = dyn_slot_id[s]
-                        off_e = f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
+                        off_e = (
+                            f"__ldg(dyn_offs + {sl})"
+                            if eff_use_offs_ptr
+                            else f"dyn_off_{sl}"
+                        )
                         if s in fp16_dyn_steps:
                             stores_r.append(
                                 f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i)] = {lowp_f_to_1}(val_s);"
@@ -5324,7 +5412,7 @@ __global__ void __launch_bounds__(256) {kname}(
                             use_dyn_offs_ptr=eff_use_offs_ptr,
                             smem_inlines=reg.smem_inlines,
                             fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                            lowp_is_bf16=use_bf16_gemm,
                             tmp_counter=[0],
                             preamble=sub_pre_sp,
                         )
@@ -5335,7 +5423,11 @@ __global__ void __launch_bounds__(256) {kname}(
                             )
                         if s in reg.external_outputs and s in dyn_slot_id:
                             sl_sp = dyn_slot_id[s]
-                            off_sp = f"__ldg(dyn_offs + {sl_sp})" if eff_use_offs_ptr else f"dyn_off_{sl_sp}"
+                            off_sp = (
+                                f"__ldg(dyn_offs + {sl_sp})"
+                                if eff_use_offs_ptr
+                                else f"dyn_off_{sl_sp}"
+                            )
                             if not (s == fp16_step and fp16_skip_f32):
                                 if s in fp16_dyn_steps:
                                     stores_sp.append(
@@ -5490,7 +5582,7 @@ __global__ void __launch_bounds__(256) {kname}(
                                 use_dyn_offs_ptr=eff_use_offs_ptr,
                                 smem_inlines=reg.smem_inlines,
                                 fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                                lowp_is_bf16=use_bf16_gemm,
                                 tmp_counter=tmp_e,
                                 preamble=sub_pre_e,
                             )
@@ -5509,7 +5601,11 @@ __global__ void __launch_bounds__(256) {kname}(
                         )
                     if s in reg.external_outputs and s in dyn_slot_id:
                         sl_e = dyn_slot_id[s]
-                        off_ee = f"__ldg(dyn_offs + {sl_e})" if eff_use_offs_ptr else f"dyn_off_{sl_e}"
+                        off_ee = (
+                            f"__ldg(dyn_offs + {sl_e})"
+                            if eff_use_offs_ptr
+                            else f"dyn_off_{sl_e}"
+                        )
                         if not (s == fp16_step and fp16_skip_f32):
                             if s in fp16_dyn_steps:
                                 stores_e.append(
@@ -5672,7 +5768,11 @@ __global__ void __launch_bounds__(256) {kname}(
                         )
                     if s in reg.external_outputs and s in dyn_slot_id:
                         sl_e = dyn_slot_id[s]
-                        off_ee = f"__ldg(dyn_offs + {sl_e})" if eff_use_offs_ptr else f"dyn_off_{sl_e}"
+                        off_ee = (
+                            f"__ldg(dyn_offs + {sl_e})"
+                            if eff_use_offs_ptr
+                            else f"dyn_off_{sl_e}"
+                        )
                         if not (s == fp16_step and fp16_skip_f32):
                             if s in fp16_dyn_steps:
                                 stores_e.append(
@@ -5794,7 +5894,9 @@ __global__ void __launch_bounds__(256) {kname}(
                 stores.append(f"sm_node[{eff_smem_offsets[s]} + j] = val_s;")
             if s in reg.external_outputs and s in dyn_slot_id:
                 sl = dyn_slot_id[s]
-                off_e = f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
+                off_e = (
+                    f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
+                )
                 if not (s == fp16_step and fp16_skip_f32):
                     if s in fp16_dyn_steps:
                         stores.append(
@@ -5978,9 +6080,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     if s is not None and s in dyn_slot_id
                 ]
                 w_mlp = [
-                    dyn_slot_id[s]
-                    if s in dyn_slot_id
-                    else _static_key(s)
+                    dyn_slot_id[s] if s in dyn_slot_id else _static_key(s)
                     for s in (
                         mlp_match.dx_step,
                         mlp_match.atom_energy_step,
@@ -6124,7 +6224,9 @@ __global__ void __launch_bounds__(256) {kname}(
             b_ptr_b = _bbg_ptr(bbg.b_step)
             c_ptr_b = f"reinterpret_cast<{g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
             bbg_w_sl = [dyn_slot_id[i]]
-            bbg_r_sl = [dyn_slot_id[s] for s in (bbg.a_step, bbg.b_step) if s in dyn_slot_id]
+            bbg_r_sl = [
+                dyn_slot_id[s] for s in (bbg.a_step, bbg.b_step) if s in dyn_slot_id
+            ]
             use_lowp_bbg = (
                 use_lowp_gemm
                 and g_dtype == "float32"
@@ -6246,9 +6348,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 else f"({rgg.m_dim.factor}LL * ctx->sym_extents[{sym_ids[rgg.m_dim.sym]}])"
             )
             a_ptr_r = f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[rgg.a_step]}])"
-            w_ptr_r = (
-                f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[rgg.w_step]}ULL)"
-            )
+            w_ptr_r = f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[rgg.w_step]}ULL)"
             c_ptr_r = f"reinterpret_cast<{g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
             rgg_w_sl = [dyn_slot_id[i]]
             rgg_r_sl = tuple(
@@ -6260,7 +6360,9 @@ __global__ void __launch_bounds__(256) {kname}(
             use_lowp_rgg = (
                 use_lowp_gemm
                 and g_dtype == "float32"
-                and (rgg.w_step in fp16_weight_map or rgg.w_step in mutable_static_steps)
+                and (
+                    rgg.w_step in fp16_weight_map or rgg.w_step in mutable_static_steps
+                )
             )
             if use_lowp_rgg:
                 c_cuda_ty_r = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
@@ -6274,7 +6376,10 @@ __global__ void __launch_bounds__(256) {kname}(
                     setup_lines_r.append(
                         f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[rgg.a_step]}]);"
                     )
-                elif last_fp16_scratch_step == rgg.a_step and rgg.w_step not in mutable_static_steps:
+                elif (
+                    last_fp16_scratch_step == rgg.a_step
+                    and rgg.w_step not in mutable_static_steps
+                ):
                     setup_lines_r.append(
                         f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                     )
@@ -6389,9 +6494,7 @@ __global__ void __launch_bounds__(256) {kname}(
             step_is_f64 = step.node.spec.dtype == "float64"
             g_cty = "double" if step_is_f64 else "float"
             g_cuda_ty = "CUDA_R_64F" if step_is_f64 else "CUDA_R_32F"
-            g_alpha_lit = (
-                f"{alpha_val:.17e}" if step_is_f64 else f"{alpha_val:.9e}f"
-            )
+            g_alpha_lit = f"{alpha_val:.17e}" if step_is_f64 else f"{alpha_val:.9e}f"
             a_ptr = (
                 ""
                 if a_step in concat_gemm_elided
@@ -6516,10 +6619,14 @@ __global__ void __launch_bounds__(256) {kname}(
                             )
                             if use_nr_s:
                                 uses_dynk_gemm_tn_narrow = True
-                                sw_nr = (sm_v < sn_v) and (sn_v > 16 or (sn_v > 8 and sm_v <= 8))
+                                sw_nr = (sm_v < sn_v) and (
+                                    sn_v > 16 or (sn_v > 8 and sm_v <= 8)
+                                )
                                 nm_s, nn_s = (sn_v, sm_v) if sw_nr else (sm_v, sn_v)
                                 na_s, nb_s = (sb_p, sa_p) if sw_nr else (sa_p, sb_p)
-                                nta_s, ntb_s = (sb_ty, sa_ty) if sw_nr else (sa_ty, sb_ty)
+                                nta_s, ntb_s = (
+                                    (sb_ty, sa_ty) if sw_nr else (sa_ty, sb_ty)
+                                )
                                 ntr_s = 1 if sw_nr else 0
                                 max_m_s = 32 if nm_s <= 32 else 64
                                 max_n_s = 4 if nn_s <= 4 else (8 if nn_s <= 8 else 16)
@@ -6555,27 +6662,51 @@ __global__ void __launch_bounds__(256) {kname}(
                                 )
                         else:
                             any_cublas_sub = True
-                            if use_lowp_step and sub_a_s in dyn_slot_id and sub_b_s in dyn_slot_id:
+                            if (
+                                use_lowp_step
+                                and sub_a_s in dyn_slot_id
+                                and sub_b_s in dyn_slot_id
+                            ):
                                 st_lines: list[str] = [
                                     "      { const int K_g = static_cast<int>(K_g64); const float alpha = "
                                     + f"{alpha_val:.9e}f, beta = {beta_val};"
                                 ]
                                 if sa_lowp:
-                                    st_lines.append(f"        const {lowp_ty}* a16 = {sa_p};")
+                                    st_lines.append(
+                                        f"        const {lowp_ty}* a16 = {sa_p};"
+                                    )
                                 else:
-                                    st_lines.append(f"        const int64_t total_a = K_g64 * {sm_v}LL;")
-                                    st_lines.append(f"        {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);")
-                                    st_lines.append(f"        {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({sa_p}, a16, total_a);")
+                                    st_lines.append(
+                                        f"        const int64_t total_a = K_g64 * {sm_v}LL;"
+                                    )
+                                    st_lines.append(
+                                        f"        {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                    )
+                                    st_lines.append(
+                                        f"        {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({sa_p}, a16, total_a);"
+                                    )
                                 if sb_lowp:
-                                    st_lines.append(f"        const {lowp_ty}* b16 = {sb_p};")
+                                    st_lines.append(
+                                        f"        const {lowp_ty}* b16 = {sb_p};"
+                                    )
                                 else:
-                                    st_lines.append(f"        const int64_t total_b = K_g64 * {sn_v}LL;")
+                                    st_lines.append(
+                                        f"        const int64_t total_b = K_g64 * {sn_v}LL;"
+                                    )
                                     if sa_lowp:
-                                        st_lines.append(f"        {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);")
+                                        st_lines.append(
+                                            f"        {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                        )
                                     else:
-                                        st_lines.append("        const int64_t a16_al = (total_a + 127LL) & ~127LL;")
-                                        st_lines.append(f"        {lowp_ty}* b16 = a16 + a16_al;")
-                                    st_lines.append(f"        {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({sb_p}, b16, total_b);")
+                                        st_lines.append(
+                                            "        const int64_t a16_al = (total_a + 127LL) & ~127LL;"
+                                        )
+                                        st_lines.append(
+                                            f"        {lowp_ty}* b16 = a16 + a16_al;"
+                                        )
+                                    st_lines.append(
+                                        f"        {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({sb_p}, b16, total_b);"
+                                    )
                                 if not (sa_lowp and sb_lowp):
                                     last_fp16_scratch_step = None
                                 st_lines.append(
@@ -6646,8 +6777,18 @@ __global__ void __launch_bounds__(256) {kname}(
                         wd_expr = "0" if beta_is_one else "(split_k == 1 ? 1 : 0)"
                         use_wmma_dk = use_lowp_gemm and (
                             (m_g_val >= 16 and n_g_val >= 16)
-                            or (a_is_lowp_dk and b_is_lowp_dk and m_g_val >= 8 and n_g_val >= 16)
-                            or (a_is_lowp_dk and b_is_lowp_dk and n_g_val >= 8 and m_g_val >= 16)
+                            or (
+                                a_is_lowp_dk
+                                and b_is_lowp_dk
+                                and m_g_val >= 8
+                                and n_g_val >= 16
+                            )
+                            or (
+                                a_is_lowp_dk
+                                and b_is_lowp_dk
+                                and n_g_val >= 8
+                                and m_g_val >= 16
+                            )
                         )
                         use_narrow_dk = (not use_wmma_dk) and (
                             (m_g_val <= 32 and n_g_val <= 16)
@@ -6657,9 +6798,17 @@ __global__ void __launch_bounds__(256) {kname}(
                         )
                         if use_narrow_dk:
                             uses_dynk_gemm_tn_narrow = True
-                            swap_nr = (m_g_val < n_g_val) and (n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8))
-                            nr_m, nr_n = (n_g_val, m_g_val) if swap_nr else (m_g_val, n_g_val)
-                            nr_a, nr_b = (b_ptr_dk, a_ptr_dk) if swap_nr else (a_ptr_dk, b_ptr_dk)
+                            swap_nr = (m_g_val < n_g_val) and (
+                                n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8)
+                            )
+                            nr_m, nr_n = (
+                                (n_g_val, m_g_val) if swap_nr else (m_g_val, n_g_val)
+                            )
+                            nr_a, nr_b = (
+                                (b_ptr_dk, a_ptr_dk)
+                                if swap_nr
+                                else (a_ptr_dk, b_ptr_dk)
+                            )
                             nr_ta, nr_tb = (tb_dk, ta_dk) if swap_nr else (ta_dk, tb_dk)
                             nr_tr = 1 if swap_nr else 0
                             max_m_nr = 32 if nr_m <= 32 else 64
@@ -6679,8 +6828,12 @@ __global__ void __launch_bounds__(256) {kname}(
   }}"""
                         elif use_wmma_dk:
                             uses_dynk_gemm_tn_wmma = True
-                            bm_tk = 16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
-                            bn_tk = 16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64)
+                            bm_tk = (
+                                16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                            )
+                            bn_tk = (
+                                16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64)
+                            )
                             gx_tk = (n_g_val + bn_tk - 1) // bn_tk
                             gy_tk = (m_g_val + bm_tk - 1) // bm_tk
                             gxy_tk = max(1, gx_tk * gy_tk)
@@ -6699,7 +6852,9 @@ __global__ void __launch_bounds__(256) {kname}(
 {zero_on_empty}    }}
   }}"""
                         else:
-                            bm_tk = 16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                            bm_tk = (
+                                16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                            )
                             gx_tk = (n_g_val + 63) // 64
                             gy_tk = (m_g_val + bm_tk - 1) // bm_tk
                             gxy_tk = max(1, gx_tk * gy_tk)
@@ -6718,24 +6873,48 @@ __global__ void __launch_bounds__(256) {kname}(
     }} else {{
 {zero_on_empty}    }}
   }}"""
-                    elif use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
+                    elif (
+                        use_lowp_step
+                        and a_step in dyn_slot_id
+                        and b_step in dyn_slot_id
+                    ):
                         dk_setup_1b: list[str] = []
                         if a_is_lowp_dk:
-                            dk_setup_1b.append(f"      const {lowp_ty}* a16 = {a_ptr_dk};")
+                            dk_setup_1b.append(
+                                f"      const {lowp_ty}* a16 = {a_ptr_dk};"
+                            )
                         else:
-                            dk_setup_1b.append(f"      const int64_t total_a = static_cast<int64_t>(K_g) * {m_g_val}LL;")
-                            dk_setup_1b.append(f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);")
-                            dk_setup_1b.append(f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);")
+                            dk_setup_1b.append(
+                                f"      const int64_t total_a = static_cast<int64_t>(K_g) * {m_g_val}LL;"
+                            )
+                            dk_setup_1b.append(
+                                f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                            )
+                            dk_setup_1b.append(
+                                f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
+                            )
                         if b_is_lowp_dk:
-                            dk_setup_1b.append(f"      const {lowp_ty}* b16 = {b_ptr_dk};")
+                            dk_setup_1b.append(
+                                f"      const {lowp_ty}* b16 = {b_ptr_dk};"
+                            )
                         else:
-                            dk_setup_1b.append(f"      const int64_t total_b = static_cast<int64_t>(K_g) * {n_g_val}LL;")
+                            dk_setup_1b.append(
+                                f"      const int64_t total_b = static_cast<int64_t>(K_g) * {n_g_val}LL;"
+                            )
                             if a_is_lowp_dk:
-                                dk_setup_1b.append(f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);")
+                                dk_setup_1b.append(
+                                    f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                )
                             else:
-                                dk_setup_1b.append("      const int64_t a16_al = (total_a + 127LL) & ~127LL;")
-                                dk_setup_1b.append(f"      {lowp_ty}* b16 = a16 + a16_al;")
-                            dk_setup_1b.append(f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);")
+                                dk_setup_1b.append(
+                                    "      const int64_t a16_al = (total_a + 127LL) & ~127LL;"
+                                )
+                                dk_setup_1b.append(
+                                    f"      {lowp_ty}* b16 = a16 + a16_al;"
+                                )
+                            dk_setup_1b.append(
+                                f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
+                            )
                         if not (a_is_lowp_dk and b_is_lowp_dk):
                             last_fp16_scratch_step = None
                         dk_setup_1b_str = "\n".join(dk_setup_1b) + "\n"
@@ -6820,8 +6999,18 @@ __global__ void __launch_bounds__(256) {kname}(
                     wd_expr = "0" if beta_is_one else "(split_k == 1 ? 1 : 0)"
                     use_wmma_dkb = use_lowp_gemm and (
                         (m_g_val >= 16 and n_g_val >= 16)
-                        or (a_is_lowp_dkb and b_is_lowp_dkb and m_g_val >= 8 and n_g_val >= 16)
-                        or (a_is_lowp_dkb and b_is_lowp_dkb and n_g_val >= 8 and m_g_val >= 16)
+                        or (
+                            a_is_lowp_dkb
+                            and b_is_lowp_dkb
+                            and m_g_val >= 8
+                            and n_g_val >= 16
+                        )
+                        or (
+                            a_is_lowp_dkb
+                            and b_is_lowp_dkb
+                            and n_g_val >= 8
+                            and m_g_val >= 16
+                        )
                     )
                     use_narrow_dk = (not use_wmma_dkb) and (
                         (m_g_val <= 32 and n_g_val <= 16)
@@ -6831,9 +7020,17 @@ __global__ void __launch_bounds__(256) {kname}(
                     )
                     if use_narrow_dk:
                         uses_dynk_gemm_tn_narrow = True
-                        swap_nr = (m_g_val < n_g_val) and (n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8))
-                        nr_m, nr_n = (n_g_val, m_g_val) if swap_nr else (m_g_val, n_g_val)
-                        nr_a, nr_b = (b_ptr_dkb, a_ptr_dkb) if swap_nr else (a_ptr_dkb, b_ptr_dkb)
+                        swap_nr = (m_g_val < n_g_val) and (
+                            n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8)
+                        )
+                        nr_m, nr_n = (
+                            (n_g_val, m_g_val) if swap_nr else (m_g_val, n_g_val)
+                        )
+                        nr_a, nr_b = (
+                            (b_ptr_dkb, a_ptr_dkb)
+                            if swap_nr
+                            else (a_ptr_dkb, b_ptr_dkb)
+                        )
                         nr_ta, nr_tb = (tb_dkb, ta_dkb) if swap_nr else (ta_dkb, tb_dkb)
                         nr_tr = 1 if swap_nr else 0
                         max_m_nrb = 32 if nr_m <= 32 else 64
@@ -6897,19 +7094,33 @@ __global__ void __launch_bounds__(256) {kname}(
                     if a_is_lowp_dkb:
                         dk_setup_2b.append(f"      const {lowp_ty}* a16 = {a_ptr_dkb};")
                     else:
-                        dk_setup_2b.append(f"      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(K_g) * {m_g_val}LL;")
-                        dk_setup_2b.append(f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);")
-                        dk_setup_2b.append(f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);")
+                        dk_setup_2b.append(
+                            f"      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(K_g) * {m_g_val}LL;"
+                        )
+                        dk_setup_2b.append(
+                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                        )
+                        dk_setup_2b.append(
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
+                        )
                     if b_is_lowp_dkb:
                         dk_setup_2b.append(f"      const {lowp_ty}* b16 = {b_ptr_dkb};")
                     else:
-                        dk_setup_2b.append(f"      const int64_t total_b = {b_cnt}LL * static_cast<int64_t>(K_g) * {n_g_val}LL;")
+                        dk_setup_2b.append(
+                            f"      const int64_t total_b = {b_cnt}LL * static_cast<int64_t>(K_g) * {n_g_val}LL;"
+                        )
                         if a_is_lowp_dkb:
-                            dk_setup_2b.append(f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);")
+                            dk_setup_2b.append(
+                                f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                            )
                         else:
-                            dk_setup_2b.append("      const int64_t a16_al = (total_a + 127LL) & ~127LL;")
+                            dk_setup_2b.append(
+                                "      const int64_t a16_al = (total_a + 127LL) & ~127LL;"
+                            )
                             dk_setup_2b.append(f"      {lowp_ty}* b16 = a16 + a16_al;")
-                        dk_setup_2b.append(f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);")
+                        dk_setup_2b.append(
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
+                        )
                     if not (a_is_lowp_dkb and b_is_lowp_dkb):
                         last_fp16_scratch_step = None
                     dk_setup_2b_str = "\n".join(dk_setup_2b) + "\n"
@@ -7020,7 +7231,9 @@ __global__ void __launch_bounds__(256) {kname}(
                                 )
                                 last_fp16_scratch_step = None
                             c1_lines.append(a16_s)
-                            c1_lines.append(f"      const float beta_{j_sl} = {sub_beta_lit};")
+                            c1_lines.append(
+                                f"      const float beta_{j_sl} = {sub_beta_lit};"
+                            )
                             c1_lines.append(
                                 f"      cublasGemmEx(ctx->cublas, {op_b_cm}, CUBLAS_OP_N, {n_g_val}, M_g, {k_w},\n"
                                 f"                   &alpha, b16_base + {b_off_el}LL, {lowp_cuda_ty}, {ldb_cm}, a16_{j_sl}, {lowp_cuda_ty}, {k_w},\n"
@@ -7032,7 +7245,9 @@ __global__ void __launch_bounds__(256) {kname}(
                             sub_beta_lit = beta_val if j_sl == 0 else "1.0f"
                             b_off_el = k_off if trans_b else k_off * n_g_val
                             sa_f_p = f"reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[sub_a]}])"
-                            c1_lines.append(f"      const float beta_{j_sl} = {sub_beta_lit};")
+                            c1_lines.append(
+                                f"      const float beta_{j_sl} = {sub_beta_lit};"
+                            )
                             c1_lines.append(
                                 f"      cublasGemmEx(ctx->cublas, {op_b_cm}, CUBLAS_OP_N, {n_g_val}, M_g, {k_w},\n"
                                 f"                   &alpha, ({b_ptr}) + {b_off_el}LL, CUDA_R_32F, {ldb_cm}, {sa_f_p}, CUDA_R_32F, {k_w},\n"
@@ -7211,12 +7426,16 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);"
                         )
                     elif a_in_scratch:
-                        ab_setup_lines.append(f"      const int64_t total_a = {a_tot_expr};")
+                        ab_setup_lines.append(
+                            f"      const int64_t total_a = {a_tot_expr};"
+                        )
                         ab_setup_lines.append(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
                     else:
-                        ab_setup_lines.append(f"      const int64_t total_a = {a_tot_expr};")
+                        ab_setup_lines.append(
+                            f"      const int64_t total_a = {a_tot_expr};"
+                        )
                         ab_setup_lines.append(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
@@ -7230,7 +7449,9 @@ __global__ void __launch_bounds__(256) {kname}(
                         if not a_is_f16 and not a_is_niw:
                             last_fp16_scratch_step = a_step
                     else:
-                        ab_setup_lines.append(f"      const int64_t total_b = {b_tot_expr};")
+                        ab_setup_lines.append(
+                            f"      const int64_t total_b = {b_tot_expr};"
+                        )
                         if a_is_f16:
                             if not b_is_niw and last_fp16_scratch_step == b_step:
                                 ab_setup_lines.append(
@@ -7408,11 +7629,7 @@ __global__ void __launch_bounds__(256) {kname}(
 }}
 """)
             cnt_expr = f"({src_total.factor}LL * ctx->sym_extents[{sid}])"
-            sr_w = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (_static_key(i),)
-            )
+            sr_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             sr_r = tuple(
                 {
                     *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
@@ -7461,12 +7678,16 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             if use_large_linalg:
                 uses_cusolver = True
-                if not any("gc_cuda_cusolver_batched_cholesky" in kd for kd in kernel_defs):
+                if not any(
+                    "gc_cuda_cusolver_batched_cholesky" in kd for kd in kernel_defs
+                ):
                     from .linalg_codegen import CUDA_CUSOLVER_HELPERS
 
                     kernel_defs.append(CUDA_CUSOLVER_HELPERS)
             else:
-                if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
+                if not any(
+                    "gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs
+                ):
                     from .linalg_codegen import CUDA_LINALG_HELPERS
 
                     kernel_defs.append(CUDA_LINALG_HELPERS)
@@ -7492,11 +7713,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     r_slots.append(dyn_slot_id[ch])
                 elif ch in static_offsets:
                     r_slots.append(_static_key(ch))
-            w_slots = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (_static_key(i),)
-            )
+            w_slots = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             if use_large_linalg:
                 if node.op == "cholesky":
                     call_stmt = (
@@ -7639,11 +7856,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 if key_step in dyn_slot_id
                 else (_static_key(key_step),)
             )
-            w_slots_p = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (_static_key(i),)
-            )
+            w_slots_p = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             _add_eval(
                 f"""  {{
     const int64_t cnt = {cnt_expr};
@@ -7719,11 +7932,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 for ch in step.inputs
                 if ch in dyn_slot_id or ch in static_offsets
             )
-            w_slots_c = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (_static_key(i),)
-            )
+            w_slots_c = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             if use_im2col_gemm:
                 uses_conv_gemm = True
                 if not any("gc_cuda_conv_nd_gemm" in kd for kd in kernel_defs):
@@ -7878,7 +8087,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=tmp_sc,
                     preamble=pre_sc,
                 )
@@ -8009,7 +8218,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=tmp_init,
                     preamble=pre_init,
                 )
@@ -8225,7 +8434,7 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=tmp_csr,
                     preamble=pre_csr_val,
                 )
@@ -8248,7 +8457,7 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                         node_sym=None,
                         node_invariant_widths=node_invariant_widths,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=tmp_ci,
                         preamble=pre_csr_init,
                     )
@@ -8325,7 +8534,9 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                     # Hoist loop-invariant axis-1 concat dispatch outside the edge loop
                     # so inner CSR accumulation avoids 64-bit div/mod and per-edge branching.
                     src_nd_csr = plan.steps[src_step].node
-                    hoisted_concat_branches: list[tuple[int, int, str, int, bool]] | None = None
+                    hoisted_concat_branches: (
+                        list[tuple[int, int, str, int, bool]] | None
+                    ) = None
                     if (
                         not is_max
                         and src_nd_csr.op == "concat"
@@ -8350,24 +8561,48 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                                 c_ok = False
                                 break
                             ch_lowp = (ch_c in fp16_dyn_steps) and (dtype == "float32")
-                            c_branches.append((c_off, c_off + ch_w, f"dyn_off_{dyn_slot_id[ch_c]}", ch_w, ch_lowp))
+                            c_branches.append(
+                                (
+                                    c_off,
+                                    c_off + ch_w,
+                                    f"dyn_off_{dyn_slot_id[ch_c]}",
+                                    ch_w,
+                                    ch_lowp,
+                                )
+                            )
                             c_off += ch_w
                         if c_ok and c_off == w_sc and c_branches:
                             hoisted_concat_branches = c_branches
 
-                    def _emit_csr_edge_loop(eg_start: str, eg_step: str, indent: str = "  ") -> str:
+                    def _emit_csr_edge_loop(
+                        eg_start: str, eg_step: str, indent: str = "  "
+                    ) -> str:
                         if hoisted_concat_branches is not None:
                             lines_c: list[str] = []
-                            for b_idx, (c_lo, c_hi, d_off_v, ch_w, ch_lowp) in enumerate(hoisted_concat_branches):
+                            for b_idx, (
+                                c_lo,
+                                c_hi,
+                                d_off_v,
+                                ch_w,
+                                ch_lowp,
+                            ) in enumerate(hoisted_concat_branches):
                                 kw = "if" if b_idx == 0 else "else if"
                                 lines_c.append(f"{indent}{kw} (col < {c_hi}LL) {{")
                                 c_loc = "col" if c_lo == 0 else f"(col - {c_lo}LL)"
                                 if ch_lowp:
-                                    lines_c.append(f"{indent}  const {lowp_ty}* __restrict__ sp = reinterpret_cast<const {lowp_ty}*>(dyn_arena + {d_off_v}) + {c_loc};")
-                                    lines_c.append(f"{indent}  for (int32_t e = beg + {eg_start}; e < end; e += {eg_step}) acc += {lowp_1_to_f}(sp[static_cast<int64_t>(e) * {ch_w}LL]);")
+                                    lines_c.append(
+                                        f"{indent}  const {lowp_ty}* __restrict__ sp = reinterpret_cast<const {lowp_ty}*>(dyn_arena + {d_off_v}) + {c_loc};"
+                                    )
+                                    lines_c.append(
+                                        f"{indent}  for (int32_t e = beg + {eg_start}; e < end; e += {eg_step}) acc += {lowp_1_to_f}(sp[static_cast<int64_t>(e) * {ch_w}LL]);"
+                                    )
                                 else:
-                                    lines_c.append(f"{indent}  const {ty}* __restrict__ sp = reinterpret_cast<const {ty}*>(dyn_arena + {d_off_v}) + {c_loc};")
-                                    lines_c.append(f"{indent}  for (int32_t e = beg + {eg_start}; e < end; e += {eg_step}) acc += sp[static_cast<int64_t>(e) * {ch_w}LL];")
+                                    lines_c.append(
+                                        f"{indent}  const {ty}* __restrict__ sp = reinterpret_cast<const {ty}*>(dyn_arena + {d_off_v}) + {c_loc};"
+                                    )
+                                    lines_c.append(
+                                        f"{indent}  for (int32_t e = beg + {eg_start}; e < end; e += {eg_step}) acc += sp[static_cast<int64_t>(e) * {ch_w}LL];"
+                                    )
                                 lines_c.append(f"{indent}}}")
                             return "\n".join(lines_c)
                         inner = "\n".join(f"{indent}  {p}" for p in pre_csr_val)
@@ -8484,11 +8719,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
                 n_sid_csr = sym_ids["N"]
-                sc_w = (
-                    (dyn_slot_id[i],)
-                    if i in dyn_slot_id
-                    else (_static_key(i),)
-                )
+                sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 sc_r = tuple(
                     {
                         *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
@@ -8556,9 +8787,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     else ""
                 )
                 if sc_chunk_ok and can_seg_rscatter:
-                    sc_chunk_body = (
-                        f"  {{\n{seg_launch_code}\n  }}"
-                    )
+                    sc_chunk_body = f"  {{\n{seg_launch_code}\n  }}"
                 elif sc_chunk_ok and can_auto_csr_step:
                     sc_chunk_body = f"""  {{
     const int64_t dst_cnt = {dst_cnt_expr};
@@ -8605,11 +8834,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     chunk_stmt=sc_chunk_body,
                 )
             else:
-                sc_w = (
-                    (dyn_slot_id[i],)
-                    if i in dyn_slot_id
-                    else (_static_key(i),)
-                )
+                sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 sc_r = tuple(
                     {
                         *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
@@ -8683,9 +8908,8 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
             red_axes_r = tuple(node.attrs["axes"])
             red_shape_r = tuple(src_s_r[ax] for ax in red_axes_r)
             red_dim_r = _sym_product(red_shape_r)
-            if (
-                (red_dim_r.is_static and int(red_dim_r.factor) >= 32)
-                or (not red_dim_r.is_static and i not in fp16_dyn_steps)
+            if (red_dim_r.is_static and int(red_dim_r.factor) >= 32) or (
+                not red_dim_r.is_static and i not in fp16_dyn_steps
             ):
                 ext_slots_r: set[int] = set()
                 if i in dyn_slot_id:
@@ -8736,7 +8960,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=[0],
                     preamble=sub_pre_r,
                 )
@@ -8807,7 +9031,11 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                         bx_r = (
                             32
                             if w_out_r <= 32
-                            else (64 if w_out_r <= 64 else (128 if w_out_r <= 128 else 256))
+                            else (
+                                64
+                                if w_out_r <= 64
+                                else (128 if w_out_r <= 128 else 256)
+                            )
                         )
                         by_r = 256 // bx_r
                         if by_r > 1:
@@ -8818,13 +9046,13 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
     {acc_ty_r} sum = sm_c[0][tx];
 #pragma unroll
     for (int r = 1; r < {by_r}; ++r) sum += sm_c[r][tx];
-    const {ty} out_v = {_cuda_cast('sum', acc_dt_r, dtype)};
+    const {ty} out_v = {_cuda_cast("sum", acc_dt_r, dtype)};
     if (!accum_only && gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
     else atomicAdd({out_ptr_dev_r} + idx, out_v);
   }}"""
                         else:
                             epilogue_co = f"""  if (idx < count) {{
-    const {ty} out_v = {_cuda_cast('acc', acc_dt_r, dtype)};
+    const {ty} out_v = {_cuda_cast("acc", acc_dt_r, dtype)};
     if (!accum_only && gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
     else atomicAdd({out_ptr_dev_r} + idx, out_v);
   }}"""
@@ -8910,7 +9138,7 @@ __global__ void __launch_bounds__(256) {kname_r}(
 #pragma unroll
     for (int off = 4; off > 0; off >>= 1) acc += __shfl_down_sync(0xffu, acc, off);
     if (threadIdx.x == 0) {{
-      const {ty} out_v = {_cuda_cast('acc', acc_dt_r, dtype)};
+      const {ty} out_v = {_cuda_cast("acc", acc_dt_r, dtype)};
       if (!accum_only && gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
       else atomicAdd({out_ptr_dev_r} + idx, out_v);
     }}
@@ -9017,18 +9245,18 @@ __global__ void __launch_bounds__(256) {kname_r}(
                 if i in topo_invariant_steps:
                     topo_eval_stmts.append(cr_stmt)
                 else:
-                    cr_w = (
-                        (dyn_slot_id[i],)
-                        if i in dyn_slot_id
-                        else (_static_key(i),)
-                    )
+                    cr_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                     cr_r = tuple(
                         {
                             *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
                             *_static_read_keys((i,)),
                         }
                     )
-                    cr_chunk_ok = (not red_dim_r.is_static) and (i not in dyn_slot_id) and (red_dim_r.sym is not None)
+                    cr_chunk_ok = (
+                        (not red_dim_r.is_static)
+                        and (i not in dyn_slot_id)
+                        and (red_dim_r.sym is not None)
+                    )
                     cr_pre_zero = (
                         f"  {{ const int64_t cnt = {cnt_expr}; if (cnt > 0) cudaMemsetAsync({out_ptr_host_r}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream); }}"
                         if cr_chunk_ok
@@ -9044,12 +9272,28 @@ __global__ void __launch_bounds__(256) {kname_r}(
                         chunk_sym=(
                             red_dim_r.sym
                             if cr_chunk_ok
-                            else (total_sym.sym if (red_dim_r.is_static and total_sym.sym is not None and i in dyn_slot_id) else None)
+                            else (
+                                total_sym.sym
+                                if (
+                                    red_dim_r.is_static
+                                    and total_sym.sym is not None
+                                    and i in dyn_slot_id
+                                )
+                                else None
+                            )
                         ),
                         chunk_kind=(
                             "accum"
                             if cr_chunk_ok
-                            else ("normal" if (red_dim_r.is_static and total_sym.sym is not None and i in dyn_slot_id) else "none")
+                            else (
+                                "normal"
+                                if (
+                                    red_dim_r.is_static
+                                    and total_sym.sym is not None
+                                    and i in dyn_slot_id
+                                )
+                                else "none"
+                            )
                         ),
                         pre_zero_stmt=cr_pre_zero,
                         chunk_stmt=cr_chunk_stmt if cr_chunk_ok else "",
@@ -9130,7 +9374,9 @@ __global__ void __launch_bounds__(256) {kname_r}(
                             preamble=sub_pre_e,
                         )
                     )
-                prod_e = " * ".join(f"({f})" for f in factors_e) or _cuda_lit(dtype, (1, 1))
+                prod_e = " * ".join(f"({f})" for f in factors_e) or _cuda_lit(
+                    dtype, (1, 1)
+                )
                 acc_dt_e = _accumulation_dtype(plan, i)
                 acc_ty_e = _ctype(acc_dt_e)
                 coeff_e = node.attrs["coefficient"]
@@ -9243,18 +9489,16 @@ __global__ void __launch_bounds__(256) {kname_e}(
                 if i in topo_invariant_steps:
                     topo_eval_stmts.append(ce_stmt)
                 else:
-                    ce_w = (
-                        (dyn_slot_id[i],)
-                        if i in dyn_slot_id
-                        else (_static_key(i),)
-                    )
+                    ce_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                     ce_r = tuple(
                         {
                             *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
                             *_static_read_keys((i,)),
                         }
                     )
-                    ce_chunk_ok = (i not in dyn_slot_id) and (ein_red_dim.sym is not None)
+                    ce_chunk_ok = (i not in dyn_slot_id) and (
+                        ein_red_dim.sym is not None
+                    )
                     ce_pre_zero = (
                         f"  cudaMemsetAsync({out_ptr_host_e}, 0, {w_out_e}ULL * sizeof({ty}), stream);"
                         if ce_chunk_ok
@@ -9291,7 +9535,9 @@ __global__ void __launch_bounds__(256) {kname_e}(
         # symbol (e.g. `(E, W)` or `(N, W)`), decompose `idx` into `(row_i, j)`
         # using fast 32-bit unsigned division when `count <= INT32_MAX` so all
         # inner coordinate arithmetic uses 32-bit integer ops + `__ldg` loads.
-        lead_sym_g = total_sym.sym if (not is_node_inv and total_sym.sym is not None) else None
+        lead_sym_g = (
+            total_sym.sym if (not is_node_inv and total_sym.sym is not None) else None
+        )
         inner_w_g = int(total_sym.factor)
         can_row_decomp = (
             lead_sym_g is not None
@@ -9336,7 +9582,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
             node_sym=lead_sym_g if can_row_decomp else ("N" if is_node_inv else None),
             node_invariant_widths=node_invariant_widths,
             fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+            lowp_is_bf16=use_bf16_gemm,
         )
         kname = f"{prefix}step_{i}_gen"
         if i in dyn_slot_id and i in fp16_dyn_steps and dtype == "float32":
@@ -9348,8 +9594,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
         if can_row_decomp:
             if inner_w_g == 1:
                 decomp_hdr = (
-                    "  const int64_t row_i = idx;\n"
-                    "  const unsigned int j = 0u;\n"
+                    "  const int64_t row_i = idx;\n  const unsigned int j = 0u;\n"
                 )
             else:
                 decomp_hdr = (
@@ -9409,11 +9654,7 @@ __global__ void __launch_bounds__(256) {kname}(
             if i in topo_invariant_steps:
                 topo_eval_stmts.append(gen_stmt)
             else:
-                g_w = (
-                    (dyn_slot_id[i],)
-                    if i in dyn_slot_id
-                    else (_static_key(i),)
-                )
+                g_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 g_r = tuple(
                     {
                         *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
@@ -9441,8 +9682,13 @@ __global__ void __launch_bounds__(256) {kname}(
                                 gen_chunk_ok = False
                                 break
                         for inp_p, ch_chk in enumerate(st_chk.inputs):
-                            if inp_p == 0 and st_chk.node.op == "runtime_indexed_select":
-                                if any(dim.sym == lead_sym_g for dim in sym_shapes[ch_chk]):
+                            if (
+                                inp_p == 0
+                                and st_chk.node.op == "runtime_indexed_select"
+                            ):
+                                if any(
+                                    dim.sym == lead_sym_g for dim in sym_shapes[ch_chk]
+                                ):
                                     gen_chunk_ok = False
                                     break
                                 continue
@@ -9471,9 +9717,7 @@ __global__ void __launch_bounds__(256) {kname}(
     #       of high-cardinality symbolic-axis runs so Pass 7a can form maximal
     #       L2-resident chunked segments while strictly preserving all RAW/WAR/WAW
     #       hazards, fp16_scratch sequencing, and fused-library barriers.
-    public_dyn_slots: set[int] = {
-        int(val) for is_d, val, _ in public_slots if is_d
-    }
+    public_dyn_slots: set[int] = {int(val) for is_d, val, _ in public_slots if is_d}
     topo_dyn_slots: set[int] = {
         dyn_slot_id[s_t] for s_t in topo_invariant_steps if s_t in dyn_slot_id
     }
@@ -9545,25 +9789,6 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
                 for new_i, k in enumerate(perm)
             ]
-            eval_step_ranges = [(new_i, new_i) for new_i in range(len(perm))]
-            # Recompute exact dynamic-slot lifetimes in the reordered op timeline
-            # (pinned inputs/outputs/topo slots stay live across [0, len(perm)]).
-            re_first: dict[int, int] = {}
-            re_last: dict[int, int] = {}
-            for new_i, op_item in enumerate(eval_dag_ops):
-                for sl in (*op_item.reads, *op_item.writes):
-                    if isinstance(sl, int):
-                        if sl not in re_first:
-                            re_first[sl] = new_i
-                        re_last[sl] = new_i
-            n_ops_re = len(eval_dag_ops)
-            for sl_i, (sid_s, bpu_s, _, _) in enumerate(dyn_slot_specs):
-                if sl_i in pinned_full_slots:
-                    dyn_slot_specs[sl_i] = (sid_s, bpu_s, 0, n_ops_re)
-                else:
-                    nf = re_first.get(sl_i, 0)
-                    nl = re_last.get(sl_i, nf)
-                    dyn_slot_specs[sl_i] = (sid_s, bpu_s, nf, nl)
 
     # 7a. Symbolic-axis chunked/tiled L2-resident streaming:
     #     Automatically detects maximal contiguous runs of S-chunkable ops whose
@@ -9572,7 +9797,11 @@ __global__ void __launch_bounds__(256) {kname}(
     #     execution over [0, S) in S_CHUNK-sized chunks so transient intermediates stay
     #     hot in L2 cache and peak VRAM drops sharply, with zero overhead when S <= S_CHUNK.
 
-    # Record the [first_op, last_op] span of every dynamic slot across eval_dag_ops.
+    # Record the [first_op, last_op] span of every dynamic slot across eval_dag_ops
+    # and unconditionally normalize eval_step_ranges + dyn_slot_specs to op-index
+    # coordinates so cross-chunk liveness extension and 4-stream DAG lifetime
+    # extension always operate in the exact same coordinate system (even when
+    # coalesce_symbolic_dag_ops returns the identity permutation).
     slot_op_first: dict[int, int] = {}
     slot_op_last: dict[int, int] = {}
     for op_i, op_item in enumerate(eval_dag_ops):
@@ -9581,6 +9810,16 @@ __global__ void __launch_bounds__(256) {kname}(
                 if sl not in slot_op_first:
                     slot_op_first[sl] = op_i
                 slot_op_last[sl] = op_i
+    if eval_dag_ops:
+        n_ops_norm = len(eval_dag_ops)
+        eval_step_ranges = [(op_i, op_i) for op_i in range(n_ops_norm)]
+        for sl_i, (sid_s, bpu_s, _, _) in enumerate(dyn_slot_specs):
+            if sl_i in pinned_full_slots:
+                dyn_slot_specs[sl_i] = (sid_s, bpu_s, 0, n_ops_norm)
+            else:
+                nf = slot_op_first.get(sl_i, 0)
+                nl = slot_op_last.get(sl_i, nf)
+                dyn_slot_specs[sl_i] = (sid_s, bpu_s, nf, nl)
 
     best_chunk_sym: str | None = None
     best_chunk_segs: list[tuple[int, int, set[int], int]] = []
@@ -9599,9 +9838,11 @@ __global__ void __launch_bounds__(256) {kname}(
             seg_lo = idx_op
             accum_targets: list[typing.Any] = []
             written_targets: list[typing.Any] = []
+            has_scr_writer_in_seg = False
+            last_scr_writer_op = -1
             while idx_op < n_ops_all:
                 cs_k, ck_k, _, _, up_k = eval_chunk_info[idx_op]
-                if cs_k != cand_sym or up_k:
+                if cs_k != cand_sym or (up_k and not has_scr_writer_in_seg):
                     break
                 op_k = eval_dag_ops[idx_op]
                 acc_t = tuple(accum_targets)
@@ -9618,8 +9859,23 @@ __global__ void __launch_bounds__(256) {kname}(
                 if ck_k == "accum":
                     accum_targets.extend(op_k.writes)
                 written_targets.extend(op_k.writes)
+                if not up_k and "fp16_scratch_offset" in eval_stmts[idx_op]:
+                    has_scr_writer_in_seg = True
+                    last_scr_writer_op = idx_op
                 idx_op += 1
             seg_hi = idx_op - 1
+            # Never split an fp16_scratch producer inside [seg_lo, seg_hi] from an
+            # immediately following uses_prev_scr consumer outside the segment.
+            if (
+                seg_hi >= seg_lo
+                and seg_hi + 1 < n_ops_all
+                and eval_chunk_info[seg_hi + 1][4]
+                and last_scr_writer_op >= seg_lo
+            ):
+                seg_hi = last_scr_writer_op - 1
+                idx_op = last_scr_writer_op
+                if idx_op <= seg_lo:
+                    idx_op = seg_lo + 1
             if seg_hi > seg_lo:
                 local_sl: set[int] = set()
                 local_bpu = 0
@@ -10568,7 +10824,12 @@ __device__ __forceinline__ void {prefix}dynk_load4(const __half* __restrict__ p,
 {bf16_dynk_helpers}""",
         )
 
-    if uses_auto_csr and auto_csr_dst_idx_slot is not None and "N" in sym_ids and "E" in sym_ids:
+    if (
+        uses_auto_csr
+        and auto_csr_dst_idx_slot is not None
+        and "N" in sym_ids
+        and "E" in sym_ids
+    ):
         kernel_defs.insert(
             0,
             f"""
@@ -10708,7 +10969,9 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
     }}
   }}"""
     else:
-        auto_csr_scratch_code = "  ctx->auto_csr_offset = 0ULL;\n  ctx->auto_csr_blk_offset = 0ULL;"
+        auto_csr_scratch_code = (
+            "  ctx->auto_csr_offset = 0ULL;\n  ctx->auto_csr_blk_offset = 0ULL;"
+        )
         auto_csr_eval_code = ""
 
     if mutable_fp16_eval_stmts:
@@ -10860,7 +11123,6 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
     return cuda_source, manifest
 
 
-
 def pack_cuda_resident_dynamic_bundle(
     plan: typing.Any,
     *,
@@ -10897,4 +11159,3 @@ def pack_cuda_resident_dynamic_bundle(
         weights_blob=weights_blob,
         manifest=manifest,
     )
-

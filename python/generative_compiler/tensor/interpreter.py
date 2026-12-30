@@ -296,13 +296,19 @@ def _evaluate(
         from .prng import philox_uniform
 
         return philox_uniform(
-            operands[0], node.spec.shape, node.spec.dtype, counter_offset=int(a["counter"])
+            operands[0],
+            node.spec.shape,
+            node.spec.dtype,
+            counter_offset=int(a["counter"]),
         )
     if op == "prng_normal":
         from .prng import philox_normal
 
         return philox_normal(
-            operands[0], node.spec.shape, node.spec.dtype, counter_offset=int(a["counter"])
+            operands[0],
+            node.spec.shape,
+            node.spec.dtype,
+            counter_offset=int(a["counter"]),
         )
     if op == "conv_nd":
         if operands[0].size == 0 or operands[1].size == 0:

@@ -520,9 +520,14 @@ class ArrayApiTracer:
             "complex128",
         ):
             return SymbolicArray(tensor_ir.cast(val.node, target))
-        if val.dtype in ("complex64", "complex128") and target in ("float32", "float64"):
+        if val.dtype in ("complex64", "complex128") and target in (
+            "float32",
+            "float64",
+        ):
             re = tensor_ir.real_part(val.node)
-            return SymbolicArray(re if re.spec.dtype == target else tensor_ir.cast(re, target))
+            return SymbolicArray(
+                re if re.spec.dtype == target else tensor_ir.cast(re, target)
+            )
         if val.dtype == "bool" and target == "int64":
             return _DeferredBoolAsInt(val)
         if val.dtype == "bool" and target in ("float32", "float64"):
@@ -1048,7 +1053,9 @@ class ArrayApiTracer:
                     one_c = (
                         one_scalar
                         if not denom.node.spec.indices
-                        else tensor_ir.broadcast(one_scalar, denom.node.spec.indices, ())
+                        else tensor_ir.broadcast(
+                            one_scalar, denom.node.spec.indices, ()
+                        )
                     )
                     return SymbolicArray(tensor_ir.divide(one_c, denom.node))
                 return self.pow(v, Fraction(num, den))
@@ -1060,9 +1067,7 @@ class ArrayApiTracer:
             dts = {v.dtype, x2.dtype}
             if dts & {"complex64", "complex128"}:
                 target_dt = (
-                    "complex128"
-                    if (dts & {"float64", "complex128"})
-                    else "complex64"
+                    "complex128" if (dts & {"float64", "complex128"}) else "complex64"
                 )
             else:
                 target_dt = "float64" if "float64" in dts else "float32"
@@ -1090,7 +1095,9 @@ class ArrayApiTracer:
         a = self._as_vibe(x1)
         b = self._as_vibe(x2)
         m = self.maximum(a, b)
-        return self.add(m, self.log1p(self.exp(self.negative(self.abs(self.subtract(a, b))))))
+        return self.add(
+            m, self.log1p(self.exp(self.negative(self.abs(self.subtract(a, b)))))
+        )
 
     def asinh(self, x: object, /) -> SymbolicArray:
         """Numerically stable differentiable inverse hyperbolic sine (Array API 2022.12+)."""
@@ -1189,17 +1196,15 @@ class ArrayApiTracer:
         if isinstance(x, np.ndarray) or (
             isinstance(x, SymbolicArray) and id(x.node) in self._const_int_arrays
         ):
-            arr = (
-                x
-                if isinstance(x, np.ndarray)
-                else self._const_int_arrays[id(x.node)]
-            )
+            arr = x if isinstance(x, np.ndarray) else self._const_int_arrays[id(x.node)]
             ax = 0 if axis is None else (axis + arr.ndim if axis < 0 else axis)
             out = np.cumsum(arr, axis=ax)
             if include_initial:
                 pad_shape = list(out.shape)
                 pad_shape[ax] = 1
-                out = np.concatenate([np.zeros(pad_shape, dtype=out.dtype), out], axis=ax)
+                out = np.concatenate(
+                    [np.zeros(pad_shape, dtype=out.dtype), out], axis=ax
+                )
             target_dt = _norm_dtype(dtype) if dtype is not None else str(out.dtype)
             return self.asarray(out, dtype=target_dt)
         v = self._as_vibe(x)
@@ -1225,7 +1230,9 @@ class ArrayApiTracer:
             out_v = self.permute_dims(self.matmul(vt, triu_sym), tuple(inv_perm))
         if include_initial:
             z_shape = tuple(1 if i == ax else int(d) for i, d in enumerate(out_v.shape))
-            out_v = self.concat((self.zeros(z_shape, dtype=out_v.dtype), out_v), axis=ax)
+            out_v = self.concat(
+                (self.zeros(z_shape, dtype=out_v.dtype), out_v), axis=ax
+            )
         return out_v
 
     def sqrt(self, x: object, /) -> SymbolicArray:
@@ -1256,7 +1263,11 @@ class ArrayApiTracer:
 
     def real(self, x: object, /) -> SymbolicArray:
         arr = self._as_vibe(x)
-        return SymbolicArray(tensor_ir.real_part(arr.node)) if arr.node.spec.is_complex else arr
+        return (
+            SymbolicArray(tensor_ir.real_part(arr.node))
+            if arr.node.spec.is_complex
+            else arr
+        )
 
     def imag(self, x: object, /) -> SymbolicArray:
         arr = self._as_vibe(x)
@@ -1266,7 +1277,11 @@ class ArrayApiTracer:
 
     def conj(self, x: object, /) -> SymbolicArray:
         arr = self._as_vibe(x)
-        return SymbolicArray(tensor_ir.conjugate(arr.node)) if arr.node.spec.is_complex else arr
+        return (
+            SymbolicArray(tensor_ir.conjugate(arr.node))
+            if arr.node.spec.is_complex
+            else arr
+        )
 
     def complex_compose(self, re: object, im: object, /) -> SymbolicArray:
         return SymbolicArray(
@@ -2201,7 +2216,9 @@ class ArrayApiTracer:
         ):
             pos = ns._take_axis(axis, x.ndim)
             if pos == 0 and x.ndim == 1:
-                idx_shp = tuple(int(d) for d in typing.cast("typing.Any", indices).shape)
+                idx_shp = tuple(
+                    int(d) for d in typing.cast("typing.Any", indices).shape
+                )
                 eff_idx = (
                     indices.source
                     if (
@@ -2389,9 +2406,7 @@ class ArrayApiTracer:
         if idx_arr.ndim == 1:
             return idx_arr, upd_arr
         orig_idx_shape = idx_arr.shape
-        expected_multi_upd = (
-            tgt.shape[:pos] + orig_idx_shape + tgt.shape[pos + 1 :]
-        )
+        expected_multi_upd = tgt.shape[:pos] + orig_idx_shape + tgt.shape[pos + 1 :]
         flat_idx = ns.reshape(idx_arr, (-1,))
         if upd_arr.shape == expected_multi_upd:
             flat_upd_shape = (

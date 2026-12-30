@@ -104,11 +104,11 @@ def separable_hankel_contraction_node(
         length = extents[axis]
         out_len = 1 + sum(extents[j] - 1 for j in range(axis))
         # Build flat Hankel index table: positions[k * length + n] = k + n.
-        positions = tuple(
-            k + n for k in range(out_len) for n in range(length)
-        )
+        positions = tuple(k + n for k in range(out_len) for n in range(length))
         gathered = gather(current, batch_rank, positions)
-        k_idx = Index(f"hk_{axis}", IndexSpace(f"hankel_k_{axis}_{out_len}", "matrix", out_len))
+        k_idx = Index(
+            f"hk_{axis}", IndexSpace(f"hankel_k_{axis}_{out_len}", "matrix", out_len)
+        )
         n_idx = axis_factors[axis].spec.indices[-1]
         hankel_2d = reshape(gathered, (*batch_indices, k_idx, n_idx))
         # Contract along the axis factor: (*batch, out_len, length) x (*batch, length) -> (*batch, out_len).
@@ -181,7 +181,10 @@ def build_separable_hankel_contraction_program(
     kernel = input_tensor(
         "kernel",
         TensorSpec(
-            (*batch_indices, Index("m", IndexSpace(f"hankel_m_{k_len}", "matrix", k_len))),
+            (
+                *batch_indices,
+                Index("m", IndexSpace(f"hankel_m_{k_len}", "matrix", k_len)),
+            ),
             dtype=dtype,
             role="input",
             differentiable=True,

@@ -362,6 +362,7 @@ class LoweringCandidate(_TypedRecord):
                 )
             original = self.request.operands
             layouts = self.execution.layouts
+
             def logical(rows):
                 return [
                     (
@@ -374,6 +375,7 @@ class LoweringCandidate(_TypedRecord):
                     )
                     for row in rows
                 ]
+
             if logical(original) != logical(layouts):
                 raise ValueError(
                     "provider layout changes logical axes, effects or symmetry"

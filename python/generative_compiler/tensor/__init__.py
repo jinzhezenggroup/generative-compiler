@@ -269,11 +269,20 @@ _LAZY_EXPORTS = {
     "XcKernelPrograms": ("qc_optimizations", "XcKernelPrograms"),
     "build_fused_xc_grid_program": ("qc_optimizations", "build_fused_xc_grid_program"),
     "build_scf_licm_programs": ("qc_optimizations", "build_scf_licm_programs"),
-    "build_screened_df_coulomb_program": ("qc_optimizations", "build_screened_df_coulomb_program"),
-    "build_sp2_purification_while_loop": ("qc_optimizations", "build_sp2_purification_while_loop"),
+    "build_screened_df_coulomb_program": (
+        "qc_optimizations",
+        "build_screened_df_coulomb_program",
+    ),
+    "build_sp2_purification_while_loop": (
+        "qc_optimizations",
+        "build_sp2_purification_while_loop",
+    ),
     "compile_sp2_purify": ("qc_optimizations", "compile_sp2_purify"),
     "derive_xc_kernels": ("qc_optimizations", "derive_xc_kernels"),
-    "gershgorin_initial_sp2_guess": ("qc_optimizations", "gershgorin_initial_sp2_guess"),
+    "gershgorin_initial_sp2_guess": (
+        "qc_optimizations",
+        "gershgorin_initial_sp2_guess",
+    ),
     "screen_schwarz_shell_pairs": ("qc_optimizations", "screen_schwarz_shell_pairs"),
     "solve_implicit_scf_response": ("qc_optimizations", "solve_implicit_scf_response"),
     "WoodburyProjectedSolver": ("woodbury", "WoodburyProjectedSolver"),

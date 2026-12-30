@@ -73,11 +73,34 @@ def test_splitk_dynamic_k_gemm_64x64_and_narrow_and_batched_codegen() -> None:
     n4 = _sp("n4", 4)
     b4 = _sp("b4", 4)
 
-    a_32 = input_tensor("a_32", TensorSpec((Index("e", e_sp), Index("m", m32)), dtype="float32", role="input"))
-    b_64 = input_tensor("b_64", TensorSpec((Index("e", e_sp), Index("n", n64)), dtype="float32", role="input"))
-    b_4 = input_tensor("b_4", TensorSpec((Index("e", e_sp), Index("k", n4)), dtype="float32", role="input"))
-    ba = input_tensor("ba", TensorSpec((Index("b", b4), Index("e", e_sp), Index("m", m32)), dtype="float32", role="input"))
-    bb = input_tensor("bb", TensorSpec((Index("b", b4), Index("e", e_sp), Index("n", n64)), dtype="float32", role="input"))
+    a_32 = input_tensor(
+        "a_32",
+        TensorSpec((Index("e", e_sp), Index("m", m32)), dtype="float32", role="input"),
+    )
+    b_64 = input_tensor(
+        "b_64",
+        TensorSpec((Index("e", e_sp), Index("n", n64)), dtype="float32", role="input"),
+    )
+    b_4 = input_tensor(
+        "b_4",
+        TensorSpec((Index("e", e_sp), Index("k", n4)), dtype="float32", role="input"),
+    )
+    ba = input_tensor(
+        "ba",
+        TensorSpec(
+            (Index("b", b4), Index("e", e_sp), Index("m", m32)),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    bb = input_tensor(
+        "bb",
+        TensorSpec(
+            (Index("b", b4), Index("e", e_sp), Index("n", n64)),
+            dtype="float32",
+            role="input",
+        ),
+    )
 
     g_med = einsum("em,en->mn", a_32, b_64)
     g_nar = einsum("em,ek->mk", a_32, b_4)
@@ -87,7 +110,13 @@ def test_splitk_dynamic_k_gemm_64x64_and_narrow_and_batched_codegen() -> None:
     prog = Program({"med": g_med, "nar": g_nar, "nar_t": g_nar_t, "bat": g_bat})
     src, _ = _emit_cuda(
         prog,
-        dynamic_axes={"a_32": {0: "E"}, "b_64": {0: "E"}, "b_4": {0: "E"}, "ba": {1: "E"}, "bb": {1: "E"}},
+        dynamic_axes={
+            "a_32": {0: "E"},
+            "b_64": {0: "E"},
+            "b_4": {0: "E"},
+            "ba": {1: "E"},
+            "bb": {1: "E"},
+        },
         symbol_order=("E",),
     )
     assert "dynk_gemm_tn_64x64<float, float," in src
@@ -139,9 +168,17 @@ def test_coalesced_outer_reduce_and_parallel_dynamic_k_einsum() -> None:
     n_sp = _sp("n", 11)
     c32 = _sp("c32", 32)
 
-    x = input_tensor("x", TensorSpec((Index("n", n_sp), Index("c", c32)), dtype="float32", role="input"))
-    y = input_tensor("y", TensorSpec((Index("n", n_sp), Index("c", c32)), dtype="float32", role="input"))
-    v = input_tensor("v", TensorSpec((Index("n", n_sp),), dtype="float32", role="input"))
+    x = input_tensor(
+        "x",
+        TensorSpec((Index("n", n_sp), Index("c", c32)), dtype="float32", role="input"),
+    )
+    y = input_tensor(
+        "y",
+        TensorSpec((Index("n", n_sp), Index("c", c32)), dtype="float32", role="input"),
+    )
+    v = input_tensor(
+        "v", TensorSpec((Index("n", n_sp),), dtype="float32", role="input")
+    )
 
     red = reduce_sum(x, (0,))
     # 3-operand dynamic-K contraction bypasses binary cuBLAS GEMM and lowers to _coop_ein.
@@ -188,9 +225,18 @@ def test_mutable_bf16_weight_caching_and_run_grouped_unwrap() -> None:
     n16 = _sp("n16", 16)
     t2 = _sp("t2", 2)
 
-    x1 = input_tensor("x1", TensorSpec((Index("e", e_sp), Index("k", k16)), dtype="float32", role="input"))
-    x2 = input_tensor("x2", TensorSpec((Index("e", e_sp), Index("k", k16)), dtype="float32", role="input"))
-    w = input_tensor("w", TensorSpec((Index("k", k16), Index("n", n16)), dtype="float32", role="input"))
+    x1 = input_tensor(
+        "x1",
+        TensorSpec((Index("e", e_sp), Index("k", k16)), dtype="float32", role="input"),
+    )
+    x2 = input_tensor(
+        "x2",
+        TensorSpec((Index("e", e_sp), Index("k", k16)), dtype="float32", role="input"),
+    )
+    w = input_tensor(
+        "w",
+        TensorSpec((Index("k", k16), Index("n", n16)), dtype="float32", role="input"),
+    )
     y1 = einsum("ek,kn->en", x1, w)
     y2 = einsum("ek,kn->en", x2, w)
 
@@ -198,11 +244,19 @@ def test_mutable_bf16_weight_caching_and_run_grouped_unwrap() -> None:
     # and exercises `_unwrap_run_grouped_weight` below `gather` (reshape-below-gather).
     a_b = input_tensor(
         "a_b",
-        TensorSpec((Index("b", b6), Index("e", e_sp), Index("d", d2), Index("k", k16)), dtype="float32", role="input"),
+        TensorSpec(
+            (Index("b", b6), Index("e", e_sp), Index("d", d2), Index("k", k16)),
+            dtype="float32",
+            role="input",
+        ),
     )
     w_tbl = input_tensor(
         "w_tbl",
-        TensorSpec((Index("t", t2), Index("k", k16), Index("n", n16)), dtype="float32", role="input"),
+        TensorSpec(
+            (Index("t", t2), Index("k", k16), Index("n", n16)),
+            dtype="float32",
+            role="input",
+        ),
     )
     w_g = gather(
         reshape(w_tbl, (Index("t", t2), Index("k", k16), Index("n", n16))),
@@ -271,10 +325,18 @@ def test_smooth_cutoff_verlet_probe_and_two_tier_graph_shim() -> None:
     from types import SimpleNamespace
 
     prog_ef = Program(
-        {"energy": traced.program.outputs["energy"], "edge_grad": traced.program.outputs["forces"]}
+        {
+            "energy": traced.program.outputs["energy"],
+            "edge_grad": traced.program.outputs["forces"],
+        }
     )
     wf = {"bar_energy": np.array(1.0, dtype=np.float32)}
-    assert _probe_smooth_cutoff_verlet_safe(SimpleNamespace(program=prog_ef, weight_feeds=wf), rcut=5.0) is True
+    assert (
+        _probe_smooth_cutoff_verlet_safe(
+            SimpleNamespace(program=prog_ef, weight_feeds=wf), rcut=5.0
+        )
+        is True
+    )
 
     shim = _cuda_extern_c_shim("gqc_")
     assert "gqc_jit_create" in shim
@@ -292,8 +354,14 @@ def test_dag_schedule_static_range_overlap_and_symbolic_coalescing() -> None:
         schedule_cuda_dag_lanes,
     )
 
-    assert _resource_conflict((("static_range", 0, 64),), (("static_range", 64, 128),)) is False
-    assert _resource_conflict((("static_range", 0, 64),), (("static_range", 32, 96),)) is True
+    assert (
+        _resource_conflict((("static_range", 0, 64),), (("static_range", 64, 128),))
+        is False
+    )
+    assert (
+        _resource_conflict((("static_range", 0, 64),), (("static_range", 32, 96),))
+        is True
+    )
 
     # 16 independent ops writing disjoint static_range slices fan out across >1 lane.
     disjoint_ops = [
@@ -308,10 +376,18 @@ def test_dag_schedule_static_range_overlap_and_symbolic_coalescing() -> None:
     # while RAW-dependent static op (op 4 reading op 3's accum output) stays after op 3.
     ops_c = [
         DagOp(op_id=0, writes=(10,), reads=(1,)),
-        DagOp(op_id=1, writes=(("static_range", 0, 32),), reads=(("static_range", 100, 132),)),
+        DagOp(
+            op_id=1,
+            writes=(("static_range", 0, 32),),
+            reads=(("static_range", 100, 132),),
+        ),
         DagOp(op_id=2, writes=(11,), reads=(10,)),
         DagOp(op_id=3, writes=(("static_range", 200, 264),), reads=(11,)),
-        DagOp(op_id=4, writes=(("static_range", 300, 364),), reads=(("static_range", 200, 264),)),
+        DagOp(
+            op_id=4,
+            writes=(("static_range", 300, 364),),
+            reads=(("static_range", 200, 264),),
+        ),
     ]
     perm = coalesce_symbolic_dag_ops(
         ops_c,
@@ -331,10 +407,22 @@ def test_bf16_dynamic_activations_and_templated_dynk_gemm_codegen() -> None:
     k32 = _sp("k32", 32)
     n32 = _sp("n32", 32)
 
-    x = input_tensor("x", TensorSpec((Index("e", e_sp), Index("k", k32)), dtype="float32", role="input"))
-    w1 = input_tensor("w1", TensorSpec((Index("k", k32), Index("n", n32)), dtype="float32", role="input"))
-    w2 = input_tensor("w2", TensorSpec((Index("n", n32), Index("k", k32)), dtype="float32", role="input"))
-    dy = input_tensor("dy", TensorSpec((Index("e", e_sp), Index("k", k32)), dtype="float32", role="input"))
+    x = input_tensor(
+        "x",
+        TensorSpec((Index("e", e_sp), Index("k", k32)), dtype="float32", role="input"),
+    )
+    w1 = input_tensor(
+        "w1",
+        TensorSpec((Index("k", k32), Index("n", n32)), dtype="float32", role="input"),
+    )
+    w2 = input_tensor(
+        "w2",
+        TensorSpec((Index("n", n32), Index("k", k32)), dtype="float32", role="input"),
+    )
+    dy = input_tensor(
+        "dy",
+        TensorSpec((Index("e", e_sp), Index("k", k32)), dtype="float32", role="input"),
+    )
 
     h = einsum("ek,kn->en", x, w1)
     y = einsum("en,nk->ek", h, w2)
@@ -444,17 +532,34 @@ def test_wmma_bn_variants_wide_narrow_and_sm_count_wave_alignment() -> None:
     n16 = _sp("n16", 16)
     n4 = _sp("n4", 4)
 
-    a32 = input_tensor("a32", TensorSpec((Index("e", e_sp), Index("m", m32)), dtype="float32", role="input"))
-    a64 = input_tensor("a64", TensorSpec((Index("e", e_sp), Index("m6", m64)), dtype="float32", role="input"))
-    b16 = input_tensor("b16", TensorSpec((Index("e", e_sp), Index("n", n16)), dtype="float32", role="input"))
-    b4 = input_tensor("b4", TensorSpec((Index("e", e_sp), Index("k", n4)), dtype="float32", role="input"))
+    a32 = input_tensor(
+        "a32",
+        TensorSpec((Index("e", e_sp), Index("m", m32)), dtype="float32", role="input"),
+    )
+    a64 = input_tensor(
+        "a64",
+        TensorSpec((Index("e", e_sp), Index("m6", m64)), dtype="float32", role="input"),
+    )
+    b16 = input_tensor(
+        "b16",
+        TensorSpec((Index("e", e_sp), Index("n", n16)), dtype="float32", role="input"),
+    )
+    b4 = input_tensor(
+        "b4",
+        TensorSpec((Index("e", e_sp), Index("k", n4)), dtype="float32", role="input"),
+    )
 
     g_32x16 = einsum("em,en->mn", a32, b16)
     g_64x4 = einsum("em,ek->mk", a64, b4)
     prog = Program({"g_32x16": g_32x16, "g_64x4": g_64x4})
     src, _ = _emit_cuda(
         prog,
-        dynamic_axes={"a32": {0: "E"}, "a64": {0: "E"}, "b16": {0: "E"}, "b4": {0: "E"}},
+        dynamic_axes={
+            "a32": {0: "E"},
+            "a64": {0: "E"},
+            "b16": {0: "E"},
+            "b4": {0: "E"},
+        },
         symbol_order=("E",),
         gemm_precision="bf16",
     )
@@ -515,3 +620,376 @@ def test_nodelocal_lane_register_promotion_and_virtual_concat_zero_smem() -> Non
         prog2, dynamic_axes={"x": {0: "E"}, "g": {0: "E"}}, symbol_order=("E",)
     )
     assert "float reg_s" in src2
+
+
+def test_symbolic_mincut_remat_discovers_narrow_checkpoint_cut_and_exact_parity() -> (
+    None
+):
+    """Symbolic Min-Cut rematerializes wide edge fanouts across phases with exact numerics."""
+    import numpy as np
+    from generative_compiler.tensor import execute
+    from generative_compiler.tensor.ad_program import transpose_program
+    from generative_compiler.tensor.cuda_plan import _occurrences
+    from generative_compiler.tensor.dynamic_remat import (
+        _compute_peak_bpu,
+        _infer_step_sym_shapes,
+        rematerialize_long_lived_dynamic_steps,
+    )
+    from generative_compiler.tensor.dynamic_symbolic import _sym_product
+    from generative_compiler.tensor.ir import (
+        Node,
+        add,
+        multiply,
+        reduce_sum,
+        runtime_indexed_scatter_add,
+        runtime_indexed_select,
+        tanh,
+    )
+
+    n_sp = _sp("n", 5)
+    e_sp = _sp("e", 13)
+    c_sp = _sp("c", 64)
+    w_sp = _sp("w", 16)
+    h0 = input_tensor(
+        "h0",
+        TensorSpec(
+            (Index("n", n_sp), Index("c", c_sp)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
+    )
+    e_in = input_tensor(
+        "e_in",
+        TensorSpec(
+            (Index("e", e_sp), Index("w", w_sp)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
+    )
+    w_up = input_tensor(
+        "w_up",
+        TensorSpec(
+            (Index("w", w_sp), Index("c", c_sp)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
+    )
+    src = input_tensor(
+        "src_idx", TensorSpec((Index("e", e_sp),), dtype="int64", role="input")
+    )
+    dst = input_tensor(
+        "dst_idx", TensorSpec((Index("e", e_sp),), dtype="int64", role="input")
+    )
+
+    # Multi-layer graph: narrow edge state e_in (16-wide) + node gathers expand into
+    # wide 64-channel edge intermediates across 5 E->N->E synchronizing phases.
+    h = h0
+    e_proj = einsum("ew,wc->ec", e_in, w_up)
+    acc = None
+    for _ in range(5):
+        gi = runtime_indexed_select(h, ((0, dst),), Index("e", e_sp))
+        gj = runtime_indexed_select(h, ((0, src),), Index("e", e_sp))
+        e_wide = tanh(add(add(gi, gj), e_proj))
+        e_gate = multiply(e_wide, add(gi, e_proj))
+        h = add(
+            h,
+            runtime_indexed_scatter_add(
+                e_gate, ((0, dst),), (Index("n", n_sp), Index("c", c_sp))
+            ),
+        )
+        loss_l = reduce_sum(multiply(h, h), (0, 1))
+        acc = loss_l if acc is None else add(acc, loss_l)
+    assert acc is not None
+
+    grad_prog = transpose_program(
+        Program({"loss": acc}), ("loss",), inputs=("h0", "e_in", "w_up")
+    ).program
+    dyn_axes = {
+        "h0": {0: "N"},
+        "e_in": {0: "E"},
+        "src_idx": {0: "E"},
+        "dst_idx": {0: "E"},
+    }
+    sym_order = ("N", "E")
+    idx_targets = {"src_idx": "N", "dst_idx": "N"}
+
+    nodes0, in0, out0 = _occurrences(grad_prog, False)
+    nodes1, in1, out1 = rematerialize_long_lived_dynamic_steps(
+        nodes0,
+        in0,
+        out0,
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        index_target_symbols=idx_targets,
+        tier1_trigger_bpu=1024,
+        tier2_trigger_bpu=2048,
+        gemm_precision="bf16",
+    )
+
+    def _peak(nodes_l, ins_l, outs_l) -> int:
+        ss = _infer_step_sym_shapes(nodes_l, ins_l, dyn_axes, sym_order, idx_targets)
+        syms = [_sym_product(s).sym for s in ss]
+        bpus = [
+            int(_sym_product(s).factor * nodes_l[i][0].spec.itemsize)
+            if syms[i] == "E"
+            else 0
+            for i, s in enumerate(ss)
+        ]
+        pk, _ = _compute_peak_bpu(nodes_l, outs_l, syms, bpus, "E")
+        return pk
+
+    assert _peak(nodes1, in1, out1) < _peak(nodes0, in0, out0)
+    # Strict topological validity check.
+    for i_s, (_, ops_s) in enumerate(nodes1):
+        assert all(0 <= ch < i_s for ch in ops_s)
+
+    # Verify exact numerical parity by evaluating the original and rematerialized plans.
+    rng = np.random.default_rng(7)
+    feeds = {
+        "h0": rng.normal(size=(5, 64)).astype(np.float32),
+        "e_in": rng.normal(size=(13, 16)).astype(np.float32),
+        "w_up": rng.normal(size=(16, 64)).astype(np.float32) * 0.1,
+        "src_idx": rng.integers(0, 5, size=(13,), dtype=np.int64),
+        "dst_idx": rng.integers(0, 5, size=(13,), dtype=np.int64),
+        "bar_loss": np.array(1.0, dtype=np.float32),
+    }
+    ref_out = execute(grad_prog, feeds).outputs
+    # Reconstruct Program from rematerialized step list and evaluate.
+    rebuilt: list[Node] = []
+
+    for nd, ops in nodes1:
+        if nd.op in ("input", "constant"):
+            rebuilt.append(nd)
+        else:
+            rebuilt.append(
+                Node(nd.op, tuple(rebuilt[ch] for ch in ops), nd.spec, nd.attributes)
+            )
+    remat_prog = Program({name: rebuilt[idx] for name, idx in out1})
+    rem_out = execute(remat_prog, feeds).outputs
+    for name in ref_out:
+        np.testing.assert_allclose(rem_out[name], ref_out[name], rtol=1e-5, atol=1e-5)
+
+
+def test_symbolic_mincut_remat_respects_roofline_ai_and_general_ops() -> None:
+    """Min-Cut recognizes (1, E, M) einsums & static scatter_add while keeping high-AI GEMMs."""
+    from generative_compiler.tensor.dynamic_remat import (
+        _dinic_min_cut,
+        _per_unit_einsum_macs,
+        _remat_op_flops,
+    )
+    from generative_compiler.tensor.dynamic_symbolic import SymDim
+    from generative_compiler.tensor.ir import scatter_add
+
+    # 1. Exact Dinic min-cut: cheap cone (cost 4) is rematerialized vs saving target (cost 100);
+    #    expensive node (cost 500) is kept as checkpoint (cost 20) while its cheap child (cost 4) remats.
+    # Graph: src=0, snk=1, A=(2,3), B=(4,5); A -> B -> snk
+    # A: remat=500, save=20; B: remat=4, save=100
+    # Optimal cut: keep A (20) + remat B (4) = 24 < min(save B=100, remat A+B=504).
+    inf = 1 << 40
+    edges = [
+        (0, 2, 500),  # remat A
+        (2, 3, 20),  # save A
+        (0, 4, 4),  # remat B
+        (4, 5, 100),  # save B
+        (3, 4, inf),  # A -> B
+        (5, 1, inf),  # B -> snk
+    ]
+    s_reach = _dinic_min_cut(6, 0, 1, edges)
+    assert 2 in s_reach and 3 not in s_reach  # A is checkpointed
+    assert 4 not in s_reach and 5 not in s_reach  # B is rematerialized
+
+    # 2. Leading-1 broadcast einsum (1, E, 32) @ (1, 32, 16) -> (1, E, 16)
+    b1 = _sp("b1", 1)
+    e_sp = _sp("e", 11)
+    k32 = _sp("k", 32)
+    m16 = _sp("m", 16)
+    x = input_tensor(
+        "x",
+        TensorSpec(
+            (Index("b", b1), Index("e", e_sp), Index("k", k32)),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    w = input_tensor(
+        "w",
+        TensorSpec(
+            (Index("b", b1), Index("k", k32), Index("m", m16)),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    y = einsum("bek,bkm->bem", x, w)
+    sym_sh = [
+        (SymDim(None, 1), SymDim("E", 1), SymDim(None, 32)),
+        (SymDim(None, 1), SymDim(None, 32), SymDim(None, 16)),
+        (SymDim(None, 1), SymDim("E", 1), SymDim(None, 16)),
+    ]
+    assert _per_unit_einsum_macs(y, (0, 1), 2, sym_sh, "E") == 512
+
+    # 3. Static-axis scatter_add (slice adjoint on static channel axis 1)
+    c4 = _sp("c4", 4)
+    c9 = _sp("c9", 9)
+    xs = input_tensor(
+        "xs",
+        TensorSpec((Index("e", e_sp), Index("c4", c4)), dtype="float32", role="input"),
+    )
+    sc = scatter_add(xs, 1, (0, 1, 2, 3), Index("c9", c9))
+    sc_sh = [
+        (SymDim("E", 1), SymDim(None, 4)),
+        (SymDim("E", 1), SymDim(None, 9)),
+    ]
+    fl = _remat_op_flops(
+        sc, (0,), 1, sc_sh, ["E", "E"], "E", allow_einsum=True, max_einsum_macs=4096
+    )
+    assert fl is not None and fl > 0
+
+
+def test_bf16_fp16_scratch_stays_chunked_and_smem_alias_repacks_cleanly() -> None:
+    """BF16 NodeLocal->fp16_scratch->GEMM stays in one L2 chunk; SMEM reshape aliases repack cleanly."""
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (19, 32), dtype="float32")
+    w1 = tr.register_input("w1", (32, 32), dtype="float32")
+    w2 = tr.register_input("w2", (32, 32), dtype="float32")
+    # Build a multi-op E-axis chain with fused NodeLocal->BF16 GEMM + reshape alias + reduction.
+    h1 = tr.tanh(x * 1.5 + 0.2)
+    h2 = h1 @ w1
+    h3 = h2 * h1 + x
+    # Reshape alias inside region followed by reduction & wide matmul.
+    h3_v = tr.reshape(h3, (19, 4, 8))
+    h4 = tr.reshape(h3_v * 2.0, (19, 32)) + tr.sum(h3 * x, axis=1, keepdims=True)
+    out = h4 @ w2
+    prog = Program({"out": out.node})
+    src, _ = _emit_cuda(
+        prog,
+        dynamic_axes={"x": {0: "E"}},
+        symbol_order=("E",),
+        gemm_precision="bf16",
+    )
+    assert "kDynSpecs" in src
+    assert "cuda_eval" in src
+
+
+def test_identity_perm_chunked_cross_chunk_liveness_normalized_to_op_coords() -> None:
+    """Chunked cross-chunk liveness extension must normalize dyn_slot_specs to op indices even when perm == identity."""
+    import re
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (19, 128), dtype="float32")
+    w1 = tr.register_input("w1", (128, 128), dtype="float32")
+    w2 = tr.register_input("w2", (128, 128), dtype="float32")
+    w3 = tr.register_input("w3", (128, 128), dtype="float32")
+    # Build a clean sequential E-axis chain whose DAG coalescing permutation is identity
+    # and whose segment-local footprint triggers L2 chunked streaming.
+    h1 = tr.tanh(x @ w1)
+    h2 = tr.tanh(h1 @ w2 + h1)
+    # Cross-segment consumer of h2 after a reduction barrier forces h2 uncapped across chunk 0.
+    s_bar = tr.sum(h2, axis=0, keepdims=True)
+    h3 = tr.tanh((h2 + s_bar) @ w3)
+    out = tr.sum(h3, axis=0)
+    prog = Program({"out": out.node})
+    src, manifest = _emit_cuda(
+        prog,
+        dynamic_axes={"x": {0: "E"}},
+        symbol_order=("E",),
+        gemm_precision="fp32",
+    )
+    assert manifest["chunked_segments"] >= 1
+    m = re.search(r"kDynSpecs\[[^\]]+\]\s*=\s*\{(.*?)\};", src, re.S)
+    assert m is not None
+    specs = [
+        (int(s[0]), int(s[1]), int(s[2]), int(s[3]), int(s[4]))
+        for s in re.findall(
+            r"\{(\d+),\s*(\d+)ULL,\s*(\d+),\s*(\d+),\s*(\d+)LL\}", m.group(1)
+        )
+    ]
+    # Verify every uncapped slot referenced inside any chunk loop spans the entire chunk's
+    # capped op interval (no cross-chunk alias mismatch between step and op coordinates).
+    ev = src[src.index("cuda_eval(") :]
+    pos = 0
+    while True:
+        idx = ev.find("for (int _c = 0; _c < _n_chunks; ++_c) {", pos)
+        if idx < 0:
+            break
+        depth = 0
+        j = idx
+        while j < len(ev):
+            if ev[j] == "{":
+                depth += 1
+            elif ev[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        blk = ev[idx : j + 1]
+        slots_in_blk = sorted(
+            {int(x) for x in re.findall(r"dyn_offsets\[(\d+)\]", blk)}
+        )
+        capped_in_blk = [s for s in slots_in_blk if specs[s][4] > 0]
+        uncapped_in_blk = [s for s in slots_in_blk if specs[s][4] == 0]
+        if capped_in_blk:
+            c_lo = min(specs[s][2] for s in capped_in_blk)
+            c_hi = max(specs[s][3] for s in capped_in_blk)
+            for s in uncapped_in_blk:
+                assert specs[s][2] <= c_lo and specs[s][3] >= c_hi, (
+                    f"uncapped slot {s} [{specs[s][2]}, {specs[s][3]}] does not cover "
+                    f"chunk span [{c_lo}, {c_hi}]"
+                )
+        pos = j + 1
+
+
+def test_compact_verlet_filter_emitted_for_smooth_cutoff_generic_mlip_bridge() -> None:
+    """Compact r < rcut Verlet filter is enabled iff non-CSR-fused smooth-cutoff edge model."""
+    from generative_compiler.mlip._cuda_export_bridge import _build_mlip_cuda_bridge
+    from generative_compiler.mlip.spec import MlipModelSpec
+
+    spec = MlipModelSpec(
+        architecture="generic_gnn",
+        rcut=6.0,
+        type_map=("A", "B"),
+    )
+    base_manifest = {
+        "csr_edge_fused": False,
+        "bss_inline_edge_fused": False,
+        "edge_demat_fused": False,
+        "symbol_order": ["N", "E"],
+        "dynamic_inputs": {
+            "edge_vec": {"slot": 0, "dtype": "float32", "shape": ["E", 3]},
+            "dst_idx": {"slot": 1, "dtype": "int64", "shape": ["E"]},
+            "src_idx": {"slot": 2, "dtype": "int64", "shape": ["E"]},
+            "dst_type": {"slot": 3, "dtype": "int64", "shape": ["N"]},
+        },
+        "outputs": {
+            "energy": {"slot": 4, "dtype": "float32", "shape": []},
+            "edge_grad": {"slot": 5, "dtype": "float32", "shape": ["E", 3]},
+        },
+        "weights_bin": {"nbytes": 0, "sha256": ""},
+    }
+    src_on = _build_mlip_cuda_bridge(
+        spec,
+        base_manifest,
+        model_id="test_compact",
+        precision_mode="bf16",
+        species=("A", "B"),
+        supports_verlet_skin_reuse=True,
+    )
+    assert "kCompactVerletFilter" in src_on
+    assert "kSupportsVerletSkinReuse = 1" in src_on
+    assert "count_active_from_verlet_warp_kernel" in src_on
+    assert "clamp_active_row_ptr_kernel" in src_on
+    assert "fill_compact_verlet_edges_warp_kernel" in src_on
+    assert "pad_dummy_edges_kernel" in src_on
+    assert "d_skip_flag" in src_on
+
+    src_off = _build_mlip_cuda_bridge(
+        spec,
+        base_manifest,
+        model_id="test_no_verlet",
+        precision_mode="bf16",
+        species=("A", "B"),
+        supports_verlet_skin_reuse=False,
+    )
+    assert "kSupportsVerletSkinReuse = 0" in src_off

@@ -276,7 +276,15 @@ def _match_silu_forward(
     if y_step is None:
         return None
 
-    steps_set = {gemm_step, z_step, neg_step, exp_step, den_step, sig_step, y_step} | clip_steps
+    steps_set = {
+        gemm_step,
+        z_step,
+        neg_step,
+        exp_step,
+        den_step,
+        sig_step,
+        y_step,
+    } | clip_steps
     for inp in plan.steps[z_step].inputs:
         if inp != gemm_step and plan.steps[inp].virtual:
             steps_set.add(inp)
@@ -332,16 +340,16 @@ def _match_silu_backward(
                 if st_zm.node.op != "multiply" or z_step not in st_zm.inputs:
                     continue
                 one_minus_s = (
-                    st_zm.inputs[1]
-                    if st_zm.inputs[0] == z_step
-                    else st_zm.inputs[0]
+                    st_zm.inputs[1] if st_zm.inputs[0] == z_step else st_zm.inputs[0]
                 )
                 st_oms = plan.steps[one_minus_s]
                 if (
                     st_oms.node.op == "add"
                     and len(st_oms.inputs) == 2
                     and tuple(st_oms.node.attrs["coefficients"]) == ((1, 1), (-1, 1))
-                    and _is_uniform_value(plan, uniform_constants, st_oms.inputs[0], 1.0)
+                    and _is_uniform_value(
+                        plan, uniform_constants, st_oms.inputs[0], 1.0
+                    )
                     and st_oms.inputs[1] == sig_step
                 ):
                     steps_set.update(

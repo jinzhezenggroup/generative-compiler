@@ -41,9 +41,9 @@ from .spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 class TripletAngularMatch:
     """Detected ``O(N * d^2)`` bilinear triplet-angle contraction in a TensorIR program."""
 
-    unit_vec_node: Node         # (N, d, 3) neighbor unit vectors u_ij
-    cos_matrix_node: Node       # (N, d, d) cosine matrix u_ij . u_ik
-    radial_weight_node: Node    # (N, d) separable radial envelope w_ij
+    unit_vec_node: Node  # (N, d, 3) neighbor unit vectors u_ij
+    cos_matrix_node: Node  # (N, d, d) cosine matrix u_ij . u_ik
+    radial_weight_node: Node  # (N, d) separable radial envelope w_ij
     n_atoms: int
     max_deg: int
 
@@ -55,7 +55,7 @@ class AngularFactorizationResult:
     traced: TracedMlipProgram
     spec: MlipModelSpec
     lmax: int
-    n_basis_channels: int       # (lmax + 1)^2 + 1 (includes self-term channel)
+    n_basis_channels: int  # (lmax + 1)^2 + 1 (includes self-term channel)
     legendre_coeffs: np.ndarray
     max_angular_approx_error: float
     n_spline_intervals: int
@@ -71,7 +71,9 @@ def detect_o_nd2_triplet_angular(program: Program) -> TripletAngularMatch | None
     for nd in nodes:
         if nd.op == "einsum" and len(nd.inputs) == 2 and nd.inputs[0] == nd.inputs[1]:
             inp = nd.inputs[0]
-            labels = tuple(tuple(int(x) for x in lbl) for lbl in nd.attrs.get("labels", ()))
+            labels = tuple(
+                tuple(int(x) for x in lbl) for lbl in nd.attrs.get("labels", ())
+            )
             out_lbl = tuple(int(x) for x in nd.attrs.get("output", ()))
             coef = nd.attrs.get("coefficient", (1, 1))
             if (
@@ -128,7 +130,11 @@ def detect_o_nd2_triplet_angular(program: Program) -> TripletAngularMatch | None
     w_node: Node | None = None
     bcast_axes_by_src: dict[Node, set[tuple[int, ...]]] = {}
     for nd in nodes:
-        if nd.op == "broadcast" and nd.spec.shape == (n_atoms, max_deg, max_deg) and nd.inputs:
+        if (
+            nd.op == "broadcast"
+            and nd.spec.shape == (n_atoms, max_deg, max_deg)
+            and nd.inputs
+        ):
             src = nd.inputs[0]
             if src.spec.shape == (n_atoms, max_deg):
                 bcast_axes_by_src.setdefault(src, set()).add(
@@ -169,7 +175,10 @@ def _legendre_expansion(
         P_q[l] = ((2 * l - 1) * x_q * P_q[l - 1] - (l - 1) * P_q[l - 2]) / l
 
     coeffs_all = np.array(
-        [0.5 * (2 * l + 1) * float(np.sum(w_q * f_q * P_q[l])) for l in range(max_lmax + 1)],
+        [
+            0.5 * (2 * l + 1) * float(np.sum(w_q * f_q * P_q[l]))
+            for l in range(max_lmax + 1)
+        ],
         dtype=np.float64,
     )
 
@@ -307,7 +316,9 @@ def factorize_triplet_angular_to_o_e(
             dw = np.asarray(radial_dw_fn(r_arr), dtype=np.float64)
         else:
             h = max(1e-5 * float(rcut), 1e-6)
-            w_p = np.asarray(radial_w_fn(np.minimum(r_arr + h, r_pad)), dtype=np.float64)
+            w_p = np.asarray(
+                radial_w_fn(np.minimum(r_arr + h, r_pad)), dtype=np.float64
+            )
             w_m = np.asarray(radial_w_fn(np.maximum(r_arr - h, 0.0)), dtype=np.float64)
             dw = (w_p - w_m) / np.maximum(
                 np.minimum(r_arr + h, r_pad) - np.maximum(r_arr - h, 0.0), 1e-12
@@ -370,7 +381,9 @@ def factorize_triplet_angular_to_o_e(
         self_i = acc_n[:, 0]
         m_i = acc_n[:, 1 : 1 + c_sh]
         cw_t = tr.asarray(cw_np, dtype=dt)
-        atom_e = half_pref * (tr.sum((m_i * m_i) * cw_t[None, :], axis=-1) - f_self * self_i)
+        atom_e = half_pref * (
+            tr.sum((m_i * m_i) * cw_t[None, :], axis=-1) - f_self * self_i
+        )
         return tr.sum(atom_e), atom_e
 
     traced, spec = trace_edge_mlip(

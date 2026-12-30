@@ -745,7 +745,9 @@ def propagate_symbolic_shapes(
             # First unify any broadcast-created static axes on shared labels.
             label_sym: dict[str, SymDim] = {}
             for ch, labels in zip(args, a["labels"], strict=True):
-                for _ax, (lbl, d) in enumerate(zip(labels, sym_shapes[ch], strict=True)):
+                for _ax, (lbl, d) in enumerate(
+                    zip(labels, sym_shapes[ch], strict=True)
+                ):
                     if not d.is_static:
                         if lbl in label_sym and label_sym[lbl] != d:
                             raise ValueError(
@@ -831,7 +833,9 @@ def propagate_symbolic_shapes(
         elif node.op in ("conv_nd", "conv_nd_transpose"):
             x_s = sym_shapes[args[0]]
             w_s = sym_shapes[args[1]]
-            if not all(d.is_static for d in x_s[1:]) or not all(d.is_static for d in w_s):
+            if not all(d.is_static for d in x_s[1:]) or not all(
+                d.is_static for d in w_s
+            ):
                 raise ValueError(
                     f"step {i} ({node.op}) requires static channel and spatial dimensions"
                 )
@@ -1216,10 +1220,7 @@ def pack_dynamic_weights_blob(
     weights = dict(weight_feeds or {})
     output_step_set = {idx for _, idx in plan.outputs}
     ptr_materialized_inputs = {
-        ch
-        for st in plan.steps
-        if st.node.op in _PTR_OPERAND_OPS
-        for ch in st.inputs
+        ch for st in plan.steps if st.node.op in _PTR_OPERAND_OPS for ch in st.inputs
     }
     blob_parts: list[bytes] = []
     for step_idx, step in enumerate(plan.steps):

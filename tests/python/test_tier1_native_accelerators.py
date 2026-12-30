@@ -63,11 +63,25 @@ def test_tier1_cpu_large_n_linalg_lapack_and_openmp(tmp_path: Path) -> None:
         for idx in range(3):
             l_ref = np.linalg.cholesky(a_np[idx])
             np.testing.assert_allclose(out["L"][idx], l_ref, rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(out["tr"][idx], np.linalg.solve(l_ref, rhs_np[idx]), rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(out["sol"][idx], np.linalg.solve(a_np[idx], rhs_np[idx]), rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(out["w"][idx], np.linalg.eigvalsh(a_np[idx]), rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(
+                out["tr"][idx],
+                np.linalg.solve(l_ref, rhs_np[idx]),
+                rtol=1e-10,
+                atol=1e-10,
+            )
+            np.testing.assert_allclose(
+                out["sol"][idx],
+                np.linalg.solve(a_np[idx], rhs_np[idx]),
+                rtol=1e-10,
+                atol=1e-10,
+            )
+            np.testing.assert_allclose(
+                out["w"][idx], np.linalg.eigvalsh(a_np[idx]), rtol=1e-10, atol=1e-10
+            )
             v = out["v"][idx]
-            np.testing.assert_allclose(v @ np.diag(out["w"][idx]) @ v.T, a_np[idx], rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(
+                v @ np.diag(out["w"][idx]) @ v.T, a_np[idx], rtol=1e-10, atol=1e-10
+            )
     finally:
         exe.close()
 
@@ -84,14 +98,28 @@ def test_tier1_native_cpu_fft_radix2_and_bluestein(
     rng = np.random.default_rng(7)
     x = rng.normal(size=shape) + 1j * rng.normal(size=shape)
     fwd = compile_native_fft(
-        shape, axes, inverse=False, norm=norm, dtype="complex128", backend="cpu", cache_dir=str(tmp_path)
+        shape,
+        axes,
+        inverse=False,
+        norm=norm,
+        dtype="complex128",
+        backend="cpu",
+        cache_dir=str(tmp_path),
     )
     bwd = compile_native_fft(
-        shape, axes, inverse=True, norm=norm, dtype="complex128", backend="cpu", cache_dir=str(tmp_path)
+        shape,
+        axes,
+        inverse=True,
+        norm=norm,
+        dtype="complex128",
+        backend="cpu",
+        cache_dir=str(tmp_path),
     )
     try:
         y = fwd.run(x)
-        np.testing.assert_allclose(y, np.fft.fftn(x, axes=axes, norm=norm), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(
+            y, np.fft.fftn(x, axes=axes, norm=norm), rtol=1e-11, atol=1e-11
+        )
         np.testing.assert_allclose(bwd.run(y), x, rtol=1e-11, atol=1e-11)
     finally:
         fwd.close()
@@ -113,7 +141,9 @@ def test_tier1_cpu_openmp_conv_and_cuda_codegen_flags(tmp_path: Path) -> None:
     x = input_tensor("x", TensorSpec((b, ci, h, w_ax), "float32", role="input"))
     w = input_tensor("w", TensorSpec((co, ci, kh, kw), "float32", role="input"))
     y = conv_nd(x, w, strides=(1, 1), padding=((1, 1), (1, 1)))
-    xt = conv_nd_transpose(y, w, strides=(1, 1), padding=((1, 1), (1, 1)), output_spatial=(8, 8))
+    xt = conv_nd_transpose(
+        y, w, strides=(1, 1), padding=((1, 1), (1, 1)), output_spatial=(8, 8)
+    )
     prog = Program({"y": y, "xt": xt})
 
     exe = compile_and_load(prog, backend="cpu", cache_dir=str(tmp_path))
@@ -121,9 +151,16 @@ def test_tier1_cpu_openmp_conv_and_cuda_codegen_flags(tmp_path: Path) -> None:
         x_np = rng.normal(size=(2, 8, 8, 8)).astype(np.float32)
         w_np = rng.normal(size=(12, 8, 3, 3)).astype(np.float32)
         out = exe.run({"x": x_np, "w": w_np})
-        y_ref = conv_nd_numpy(x_np, w_np, strides=(1, 1), padding=((1, 1), (1, 1)), dilations=(1, 1))
+        y_ref = conv_nd_numpy(
+            x_np, w_np, strides=(1, 1), padding=((1, 1), (1, 1)), dilations=(1, 1)
+        )
         xt_ref = conv_nd_transpose_numpy(
-            y_ref, w_np, strides=(1, 1), padding=((1, 1), (1, 1)), dilations=(1, 1), output_spatial=(8, 8)
+            y_ref,
+            w_np,
+            strides=(1, 1),
+            padding=((1, 1), (1, 1)),
+            dilations=(1, 1),
+            output_spatial=(8, 8),
         )
         np.testing.assert_allclose(out["y"], y_ref, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(out["xt"], xt_ref, rtol=1e-4, atol=1e-4)
@@ -138,7 +175,9 @@ def test_tier1_cpu_openmp_conv_and_cuda_codegen_flags(tmp_path: Path) -> None:
     n1 = Index("n1", IndexSpace("N", "matrix", 48))
     n2 = Index("n2", IndexSpace("N", "matrix", 48))
     a_lg = input_tensor("a", TensorSpec((n1, n2), "float64", role="input"))
-    cuda_cs = compile_dynamic_program(Program({"w": eigh_values(a_lg)}), backend="cuda", target="sm_120")
+    cuda_cs = compile_dynamic_program(
+        Program({"w": eigh_values(a_lg)}), backend="cuda", target="sm_120"
+    )
     assert cuda_cs.manifest["uses_cusolver"] is True
     assert "#include <cusolverDn.h>" in cuda_cs.cuda_source
     assert isinstance(_resolve_nvcc_arch_flags("nonexistent_nvcc", "sm_120"), list)

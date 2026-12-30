@@ -112,13 +112,20 @@ def _probe_smooth_cutoff_verlet_safe(
 
         prog = traced.program
         in_specs: dict[str, tuple[tuple[int, ...], str]] = {
-            str(nd.attrs.get("name")): (tuple(int(d) for d in nd.spec.shape), str(nd.spec.dtype))
+            str(nd.attrs.get("name")): (
+                tuple(int(d) for d in nd.spec.shape),
+                str(nd.spec.dtype),
+            )
             for nd in prog.nodes
             if nd.op == "input"
         }
         if "edge_vec" not in in_specs or "dst_idx" not in in_specs:
             return False
-        if "edge_mask" in in_specs or "extended_coord" in in_specs or "pair_q" in in_specs:
+        if (
+            "edge_mask" in in_specs
+            or "extended_coord" in in_specs
+            or "pair_q" in in_specs
+        ):
             return False
         if "energy" not in prog.outputs or "edge_grad" not in prog.outputs:
             return False
@@ -160,11 +167,18 @@ def _probe_smooth_cutoff_verlet_safe(
                 if nm not in feeds:
                     raise KeyError(nm)
             out = _exec_ir(prog, feeds).outputs
-            return float(np.asarray(out["energy"]).reshape(())), np.asarray(out["edge_grad"], dtype=np.float64)
+            return float(np.asarray(out["energy"]).reshape(())), np.asarray(
+                out["edge_grad"], dtype=np.float64
+            )
 
         e1, g1 = _eval_outer(rcut + 0.05)
         e2, g2 = _eval_outer(rcut + 0.50)
-        if not (np.isfinite(e1) and np.isfinite(e2) and np.all(np.isfinite(g1)) and np.all(np.isfinite(g2))):
+        if not (
+            np.isfinite(e1)
+            and np.isfinite(e2)
+            and np.all(np.isfinite(g1))
+            and np.all(np.isfinite(g2))
+        ):
             return False
         if abs(e2 - e1) > 1e-6:
             return False
@@ -357,7 +371,11 @@ def compile_mlip_cuda_bundle(
         tmp_weights.write_bytes(core_bundle.weights_blob)
 
         adapter = CudaCompilerAdapter(nvcc=nvcc_path, target=primary_target)
-        libs = ("cublas", "cusolver", "dl") if core_bundle.manifest.get("uses_cusolver") else ("cublas", "dl")
+        libs = (
+            ("cublas", "cusolver", "dl")
+            if core_bundle.manifest.get("uses_cusolver")
+            else ("cublas", "dl")
+        )
         compile_res = adapter.compile_shared(
             tmp_cu,
             tmp_so,

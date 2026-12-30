@@ -2280,17 +2280,16 @@ def _canonicalize_view(node: Node) -> Node:
                             else ranges[k]
                             for k in range(len(ranges))
                         )
-                        if (
-                            child.spec.dtype == node.spec.dtype
-                            and all(
-                                child.spec.indices[k] == node.spec.indices[k]
-                                for k in range(len(ranges))
-                                if k != ax
-                            )
+                        if child.spec.dtype == node.spec.dtype and all(
+                            child.spec.indices[k] == node.spec.indices[k]
+                            for k in range(len(ranges))
+                            if k != ax
                         ):
                             from .ir import slice_tensor as _slice_tensor
 
-                            sliced = _canonicalize_view(_slice_tensor(child, sub_ranges))
+                            sliced = _canonicalize_view(
+                                _slice_tensor(child, sub_ranges)
+                            )
                             if (
                                 sliced.spec.indices == node.spec.indices
                                 and sliced.spec.role == node.spec.role
@@ -2359,7 +2358,8 @@ def _canonicalize_view(node: Node) -> Node:
                         p_name = f"{base_name}{sfx}"
                         sfx += 1
                     pruned_idx = Index(
-                        p_name, IndexSpace(f"_pruned_{len(kept_r)}", "matrix", len(kept_r))
+                        p_name,
+                        IndexSpace(f"_pruned_{len(kept_r)}", "matrix", len(kept_r)),
                     )
                     gathered_spec = replace(
                         src.spec,

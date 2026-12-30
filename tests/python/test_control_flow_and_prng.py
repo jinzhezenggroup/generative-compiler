@@ -44,8 +44,12 @@ def test_philox_prng_cross_backend_parity_and_mc_aad(tmp_path: Path) -> None:
     k_idx = Index("k", IndexSpace("key", "matrix", 2))
     n_idx = Index("n", IndexSpace("samples", "batch", 256))
     key = input_tensor("key", TensorSpec((k_idx,), dtype="int64", role="input"))
-    mu = input_tensor("mu", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
-    sigma = input_tensor("sigma", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
+    mu = input_tensor(
+        "mu", TensorSpec((), dtype="float64", role="parameter", differentiable=True)
+    )
+    sigma = input_tensor(
+        "sigma", TensorSpec((), dtype="float64", role="parameter", differentiable=True)
+    )
 
     u = prng_uniform(key, (n_idx,), dtype="float64", counter=0)
     z = prng_normal(key, (n_idx,), dtype="float64", counter=100)
@@ -120,9 +124,17 @@ def test_scan_program_native_cpu_and_sqrt_t_checkpointed_vjp(tmp_path: Path) -> 
     from fractions import Fraction
 
     d = Index("d", IndexSpace("dim", "matrix", 3))
-    c_in = input_tensor("state", TensorSpec((d,), dtype="float64", role="parameter", differentiable=True))
-    x_in = input_tensor("drive", TensorSpec((d,), dtype="float64", role="parameter", differentiable=True))
-    alpha = input_tensor("alpha", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
+    c_in = input_tensor(
+        "state",
+        TensorSpec((d,), dtype="float64", role="parameter", differentiable=True),
+    )
+    x_in = input_tensor(
+        "drive",
+        TensorSpec((d,), dtype="float64", role="parameter", differentiable=True),
+    )
+    alpha = input_tensor(
+        "alpha", TensorSpec((), dtype="float64", role="parameter", differentiable=True)
+    )
 
     # Nonlinear recurrence: state_{t+1} = 0.8 * state_t + alpha * sin(state_t + drive_t)
     alpha_b = broadcast(alpha, (d,), ())
@@ -147,11 +159,17 @@ def test_scan_program_native_cpu_and_sqrt_t_checkpointed_vjp(tmp_path: Path) -> 
     alpha_val = np.array(0.35, dtype=np.float64)
 
     # 1. Interpreter vs native compiled CPU scan
-    res_ref = execute_scan(scan, {"state": init_s}, {"drive": xs_drive}, {"alpha": alpha_val})
+    res_ref = execute_scan(
+        scan, {"state": init_s}, {"drive": xs_drive}, {"alpha": alpha_val}
+    )
     comp_scan = compile_scan(scan, backend="cpu", cache_dir=str(tmp_path))
     try:
-        res_nat = comp_scan({"state": init_s}, {"drive": xs_drive}, {"alpha": alpha_val})
-        np.testing.assert_allclose(res_nat.final_carry["state"], res_ref.final_carry["state"], atol=1e-12)
+        res_nat = comp_scan(
+            {"state": init_s}, {"drive": xs_drive}, {"alpha": alpha_val}
+        )
+        np.testing.assert_allclose(
+            res_nat.final_carry["state"], res_ref.final_carry["state"], atol=1e-12
+        )
         np.testing.assert_allclose(res_nat.ys["obs"], res_ref.ys["obs"], atol=1e-12)
     finally:
         comp_scan.close()
@@ -195,7 +213,9 @@ def test_scan_program_native_cpu_and_sqrt_t_checkpointed_vjp(tmp_path: Path) -> 
 
     for other in (vjp_full, vjp_cpu):
         np.testing.assert_allclose(
-            vjp_ckpt.grad_init_carry["state"], other.grad_init_carry["state"], atol=1e-12
+            vjp_ckpt.grad_init_carry["state"],
+            other.grad_init_carry["state"],
+            atol=1e-12,
         )
         np.testing.assert_allclose(
             vjp_ckpt.grad_xs["drive"], other.grad_xs["drive"], atol=1e-12
@@ -217,7 +237,10 @@ def test_scan_program_native_cpu_and_sqrt_t_checkpointed_vjp(tmp_path: Path) -> 
         {"alpha": alpha_val},
         {"alpha": d_alpha},
     )
-    lhs = float(np.sum(cot_final["state"] * d_final["state"]) + np.sum(cot_ys["obs"] * d_ys["obs"]))
+    lhs = float(
+        np.sum(cot_final["state"] * d_final["state"])
+        + np.sum(cot_ys["obs"] * d_ys["obs"])
+    )
     rhs = float(
         np.sum(vjp_ckpt.grad_init_carry["state"] * d_init)
         + np.sum(vjp_ckpt.grad_xs["drive"] * d_xs)
@@ -230,13 +253,19 @@ def test_while_loop_program_newton_sqrt_and_vjp(tmp_path: Path) -> None:
     """Verify WhileLoopProgram executes Newton sqrt and differentiates through executed steps."""
     from fractions import Fraction
 
-    x = input_tensor("x", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
-    a = input_tensor("a", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
+    x = input_tensor(
+        "x", TensorSpec((), dtype="float64", role="parameter", differentiable=True)
+    )
+    a = input_tensor(
+        "a", TensorSpec((), dtype="float64", role="parameter", differentiable=True)
+    )
 
     # Condition: (x*x - a)^2 > 1e-24
     diff = add(multiply(x, x), a, coefficients=(1, -1))
     res2 = multiply(diff, diff)
-    tol = constant(Fraction(1, 10**24), TensorSpec((), dtype="float64", role="constant"))
+    tol = constant(
+        Fraction(1, 10**24), TensorSpec((), dtype="float64", role="constant")
+    )
     cond_node = compare("greater", res2, tol)
 
     # Body: x_next = 0.5 * (x + a / x)
@@ -283,10 +312,16 @@ def test_scan_shared_output_non_diff_output_and_prng_bounds() -> None:
     from generative_compiler.tensor.prng import philox_uniform
 
     # 1. ScanProgram where carry_outputs and ys_outputs share an output name + bool output
-    c_in = input_tensor("c", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
-    x_in = input_tensor("x", TensorSpec((), dtype="float64", role="parameter", differentiable=True))
+    c_in = input_tensor(
+        "c", TensorSpec((), dtype="float64", role="parameter", differentiable=True)
+    )
+    x_in = input_tensor(
+        "x", TensorSpec((), dtype="float64", role="parameter", differentiable=True)
+    )
     c_next = add(c_in, x_in)
-    flag = compare("greater", c_next, constant(0, TensorSpec((), dtype="float64", role="constant")))
+    flag = compare(
+        "greater", c_next, constant(0, TensorSpec((), dtype="float64", role="constant"))
+    )
     scan = ScanProgram(
         body=Program({"s": c_next, "pos": flag}),
         carry_inputs=("c",),
@@ -319,7 +354,9 @@ def test_scan_shared_output_non_diff_output_and_prng_bounds() -> None:
     np.testing.assert_allclose(d_ys["s"], [1.0, 1.0, 1.0], atol=1e-12)
 
     # 2. float32 philox_uniform strictly < 1.0f & counter >= 2**64 rejected
-    u32 = philox_uniform(np.array([0, 0], dtype=np.int64), (1024,), dtype="float32", counter_offset=0)
+    u32 = philox_uniform(
+        np.array([0, 0], dtype=np.int64), (1024,), dtype="float32", counter_offset=0
+    )
     assert u32.dtype == np.float32
     assert np.all((u32 >= 0.0) & (u32 < 1.0))
     k_ax = Index("k", IndexSpace("key", "matrix", 2))

@@ -45,13 +45,38 @@ def test_cholesky_solve_trsm_eigh_ad_and_hvp() -> None:
     c_idx = Index("c", IndexSpace("n", "matrix", 4))
     k_idx = Index("k", IndexSpace("k", "matrix", 3))
 
-    a_nd = input_tensor("a", TensorSpec((b_idx, r_idx, c_idx), dtype="float64", role="parameter", differentiable=True))
-    rhs_m = input_tensor("rhs_m", TensorSpec((b_idx, r_idx, k_idx), dtype="float64", role="parameter", differentiable=True))
-    rhs_v = input_tensor("rhs_v", TensorSpec((b_idx, r_idx), dtype="float64", role="parameter", differentiable=True))
+    a_nd = input_tensor(
+        "a",
+        TensorSpec(
+            (b_idx, r_idx, c_idx),
+            dtype="float64",
+            role="parameter",
+            differentiable=True,
+        ),
+    )
+    rhs_m = input_tensor(
+        "rhs_m",
+        TensorSpec(
+            (b_idx, r_idx, k_idx),
+            dtype="float64",
+            role="parameter",
+            differentiable=True,
+        ),
+    )
+    rhs_v = input_tensor(
+        "rhs_v",
+        TensorSpec(
+            (b_idx, r_idx), dtype="float64", role="parameter", differentiable=True
+        ),
+    )
 
     l_nd = cholesky(a_nd)
-    x_trsm_m = triangular_solve(l_nd, rhs_m, lower=True, transpose_a=False, unit_diagonal=False)
-    x_trsm_t = triangular_solve(l_nd, rhs_v, lower=True, transpose_a=True, unit_diagonal=False)
+    x_trsm_m = triangular_solve(
+        l_nd, rhs_m, lower=True, transpose_a=False, unit_diagonal=False
+    )
+    x_trsm_t = triangular_solve(
+        l_nd, rhs_v, lower=True, transpose_a=True, unit_diagonal=False
+    )
     x_sol_m = solve(a_nd, rhs_m)
     x_sol_v = solve(a_nd, rhs_v)
     w_nd, v_nd = eigh(a_nd)
@@ -64,7 +89,9 @@ def test_cholesky_solve_trsm_eigh_ad_and_hvp() -> None:
     loss_sol_v = reduce_sum(multiply(x_sol_v, x_sol_v), (0, 1))
     loss_w = reduce_sum(multiply(w_nd, w_nd), (0, 1))
     # Weight eigenvectors asymmetrically so non-trivial eigenvector derivative is exercised
-    v_weight = input_tensor("vw", TensorSpec((b_idx, r_idx, c_idx), dtype="float64", role="input"))
+    v_weight = input_tensor(
+        "vw", TensorSpec((b_idx, r_idx, c_idx), dtype="float64", role="input")
+    )
     loss_v = reduce_sum(multiply(v_nd, v_weight), (0, 1, 2))
 
     # Build a well-separated SPD batch (distinct eigenvalues)
@@ -128,14 +155,18 @@ def test_cholesky_solve_trsm_eigh_ad_and_hvp() -> None:
             float(execute(prog, feeds_p).outputs["loss"])
             - float(execute(prog, feeds_m).outputs["loss"])
         ) / (2.0 * eps)
-        np.testing.assert_allclose(dloss, fd, atol=1e-6, rtol=1e-6, err_msg=f"{name} FD")
+        np.testing.assert_allclose(
+            dloss, fd, atol=1e-6, rtol=1e-6, err_msg=f"{name} FD"
+        )
 
     # 4. 2nd-order HVP through solve (FEM stiffness Hessian-vector product!)
     sol_prog = Program({"loss": loss_sol_v})
     vjp_sol = transpose_program(sol_prog, ("loss",), inputs=("a",))
     g_name = next(k for k, v in vjp_sol.output_map.items() if v == "a")
     s_name = next(iter(vjp_sol.input_map))
-    grad_prog = Program({"g": vjp_sol.program.outputs[g_name]}, vjp_sol.program.definitions)
+    grad_prog = Program(
+        {"g": vjp_sol.program.outputs[g_name]}, vjp_sol.program.definitions
+    )
     from generative_compiler.tensor import ad_program as _adp
 
     grad_prog = _adp._rebuild(
@@ -143,7 +174,12 @@ def test_cholesky_solve_trsm_eigh_ad_and_hvp() -> None:
         {
             nd: input_tensor(
                 nd.attrs["name"],
-                TensorSpec(nd.spec.indices, dtype=nd.spec.dtype, role="parameter", differentiable=True),
+                TensorSpec(
+                    nd.spec.indices,
+                    dtype=nd.spec.dtype,
+                    role="parameter",
+                    differentiable=True,
+                ),
             )
             for nd in grad_prog.nodes
             if nd.op == "input" and nd.attrs["name"] == "a"
@@ -155,8 +191,14 @@ def test_cholesky_solve_trsm_eigh_ad_and_hvp() -> None:
         {**feeds, s_name: np.array(1.0), "d_a": tangents["a"]},
     ).outputs["d_g"]
     eps = 1e-6
-    gp = execute(vjp_sol.program, {**feeds, "a": a_val + eps * tangents["a"], s_name: np.array(1.0)}).outputs[g_name]
-    gm = execute(vjp_sol.program, {**feeds, "a": a_val - eps * tangents["a"], s_name: np.array(1.0)}).outputs[g_name]
+    gp = execute(
+        vjp_sol.program,
+        {**feeds, "a": a_val + eps * tangents["a"], s_name: np.array(1.0)},
+    ).outputs[g_name]
+    gm = execute(
+        vjp_sol.program,
+        {**feeds, "a": a_val - eps * tangents["a"], s_name: np.array(1.0)},
+    ).outputs[g_name]
     np.testing.assert_allclose(hvp_out, (gp - gm) / (2.0 * eps), atol=1e-5, rtol=1e-5)
 
 
@@ -167,14 +209,22 @@ def test_linalg_native_cpu_dynamic_batch(tmp_path: Path) -> None:
     c_idx = Index("c", IndexSpace("_array_extent_4", "matrix", 4))
     k_idx = Index("k", IndexSpace("_array_extent_2", "matrix", 2))
 
-    a_nd = input_tensor("a", TensorSpec((b_idx, r_idx, c_idx), dtype="float64", role="input"))
-    b_nd = input_tensor("b", TensorSpec((b_idx, r_idx, k_idx), dtype="float64", role="input"))
+    a_nd = input_tensor(
+        "a", TensorSpec((b_idx, r_idx, c_idx), dtype="float64", role="input")
+    )
+    b_nd = input_tensor(
+        "b", TensorSpec((b_idx, r_idx, k_idx), dtype="float64", role="input")
+    )
     l_nd = cholesky(a_nd)
-    x_tri = triangular_solve(l_nd, b_nd, lower=True, transpose_a=False, unit_diagonal=False)
+    x_tri = triangular_solve(
+        l_nd, b_nd, lower=True, transpose_a=False, unit_diagonal=False
+    )
     x_sol = solve(a_nd, b_nd)
     w_nd = eigh_values(a_nd)
     v_nd = eigh_vectors(a_nd)
-    prog = optimize(Program({"l": l_nd, "x_tri": x_tri, "x_sol": x_sol, "w": w_nd, "v": v_nd}))
+    prog = optimize(
+        Program({"l": l_nd, "x_tri": x_tri, "x_sol": x_sol, "w": w_nd, "v": v_nd})
+    )
 
     runner = compile_and_load(
         prog,
@@ -195,7 +245,9 @@ def test_linalg_native_cpu_dynamic_batch(tmp_path: Path) -> None:
             w_ref, v_ref = np.linalg.eigh(0.5 * (a_rt + np.swapaxes(a_rt, -1, -2)))
             np.testing.assert_allclose(out["l"], l_ref, atol=1e-11, rtol=1e-11)
             np.testing.assert_allclose(out["x_sol"], x_sol_ref, atol=1e-11, rtol=1e-11)
-            np.testing.assert_allclose(out["l"] @ out["x_tri"], b_rt_val, atol=1e-11, rtol=1e-11)
+            np.testing.assert_allclose(
+                out["l"] @ out["x_tri"], b_rt_val, atol=1e-11, rtol=1e-11
+            )
             np.testing.assert_allclose(out["w"], w_ref, atol=1e-11, rtol=1e-11)
             # Reconstruct A_sym = V diag(w) V^T
             recon = np.einsum("bik,bk,bjk->bij", out["v"], out["w"], out["v"])
@@ -235,7 +287,9 @@ def test_linalg_frontends_array_api_torch_and_jax(tmp_path: Path) -> None:
     )
     out_xp = execute(prog_xp, {"a": a_np, "b": b_np}).outputs
     np.testing.assert_allclose(out_xp["x"], np.linalg.solve(a_np, b_np), atol=1e-12)
-    np.testing.assert_allclose(out_xp["inv"] @ a_np, np.broadcast_to(np.eye(4), (2, 4, 4)), atol=1e-11)
+    np.testing.assert_allclose(
+        out_xp["inv"] @ a_np, np.broadcast_to(np.eye(4), (2, 4, 4)), atol=1e-11
+    )
 
     # 2. PyTorch torch.compile native CPU + backward!
     torch = pytest.importorskip("torch")
@@ -308,7 +362,12 @@ def test_linalg_review_regressions(tmp_path: Path) -> None:
     # 1. Degenerate eigenvalues in eigh_vectors JVP/VJP must remain finite (no 1/0 NaN)
     r_idx = Index("r", IndexSpace("n", "matrix", 3))
     c_idx = Index("c", IndexSpace("n", "matrix", 3))
-    a_nd = input_tensor("a", TensorSpec((r_idx, c_idx), dtype="float64", role="parameter", differentiable=True))
+    a_nd = input_tensor(
+        "a",
+        TensorSpec(
+            (r_idx, c_idx), dtype="float64", role="parameter", differentiable=True
+        ),
+    )
     v_nd = eigh_vectors(a_nd)
     loss_v = reduce_sum(multiply(v_nd, v_nd), (0, 1))
     prog_deg = Program({"loss": loss_v})
@@ -316,26 +375,42 @@ def test_linalg_review_regressions(tmp_path: Path) -> None:
     vjp_deg = transpose_program(prog_deg, ("loss",), inputs=("a",))
     s_name = next(iter(vjp_deg.input_map))
     g_name = next(iter(vjp_deg.output_map))
-    grad_a = execute(vjp_deg.program, {"a": a_deg, s_name: np.array(1.0)}).outputs[g_name]
+    grad_a = execute(vjp_deg.program, {"a": a_deg, s_name: np.array(1.0)}).outputs[
+        g_name
+    ]
     assert np.all(np.isfinite(grad_a))
 
     # 2. Scale-invariant Jacobi on tiny 1e-16 SPD matrix + uniform constant operand to solve
-    a_tiny = 1e-16 * np.array([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.0]], dtype=np.float64)
-    rhs_c = constant((Fraction(1, 2),) * 3, TensorSpec((r_idx,), dtype="float64", role="constant"))
+    a_tiny = 1e-16 * np.array(
+        [[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.0]], dtype=np.float64
+    )
+    rhs_c = constant(
+        (Fraction(1, 2),) * 3, TensorSpec((r_idx,), dtype="float64", role="constant")
+    )
     a_in = input_tensor("a", TensorSpec((r_idx, c_idx), dtype="float64", role="input"))
-    prog_nat = Program({"w": eigh_values(a_in), "v": eigh_vectors(a_in), "x": ir_solve(a_in, rhs_c)})
+    prog_nat = Program(
+        {"w": eigh_values(a_in), "v": eigh_vectors(a_in), "x": ir_solve(a_in, rhs_c)}
+    )
     exe = compile_and_load(prog_nat, backend="cpu", cache_dir=str(tmp_path))
     try:
         out = exe.run({"a": a_tiny})
-        np.testing.assert_allclose(out["w"], np.linalg.eigvalsh(a_tiny), rtol=1e-10, atol=1e-26)
+        np.testing.assert_allclose(
+            out["w"], np.linalg.eigvalsh(a_tiny), rtol=1e-10, atol=1e-26
+        )
         V = out["v"]
-        np.testing.assert_allclose(V @ np.diag(out["w"]) @ V.T, a_tiny, rtol=1e-10, atol=1e-26)
-        np.testing.assert_allclose(out["x"], np.linalg.solve(a_tiny, np.full(3, 0.5)), rtol=1e-10)
+        np.testing.assert_allclose(
+            V @ np.diag(out["w"]) @ V.T, a_tiny, rtol=1e-10, atol=1e-26
+        )
+        np.testing.assert_allclose(
+            out["x"], np.linalg.solve(a_tiny, np.full(3, 0.5)), rtol=1e-10
+        )
     finally:
         exe.close()
 
     # 3. UPLO="U" in PyTorch eigh & lower=False in JAX eigh on non-symmetric input
-    asym = np.array([[4.0, 2.0, -1.0], [99.0, 5.0, 0.5], [-50.0, 30.0, 6.0]], dtype=np.float64)
+    asym = np.array(
+        [[4.0, 2.0, -1.0], [99.0, 5.0, 0.5], [-50.0, 30.0, 6.0]], dtype=np.float64
+    )
     torch = pytest.importorskip("torch")
     from generative_compiler.torch_fx import lower_fx_to_tensor_ir
 
@@ -346,7 +421,9 @@ def test_linalg_review_regressions(tmp_path: Path) -> None:
         default_float_dtype="float64",
     )
     w_u = execute(prog_u, {"m": asym}).outputs["out"]
-    np.testing.assert_allclose(w_u, torch.linalg.eigh(torch.tensor(asym), UPLO="U")[0].numpy(), atol=1e-12)
+    np.testing.assert_allclose(
+        w_u, torch.linalg.eigh(torch.tensor(asym), UPLO="U")[0].numpy(), atol=1e-12
+    )
 
     # 4. User @jax.jit function named `solve` must NOT be hijacked + JAX eigh(UPLO="U")
     jax = pytest.importorskip("jax")
@@ -354,10 +431,15 @@ def test_linalg_review_regressions(tmp_path: Path) -> None:
     from generative_compiler.jax_jaxpr import lower_jaxpr_to_tensor_ir
 
     asym32 = asym.astype(np.float32)
-    _, sym_eigh_u = lower_jaxpr_to_tensor_ir(lambda m: jnp.linalg.eigh(m, UPLO="U")[0], (asym32,))
+    _, sym_eigh_u = lower_jaxpr_to_tensor_ir(
+        lambda m: jnp.linalg.eigh(m, UPLO="U")[0], (asym32,)
+    )
     w_ju = execute(Program({"out": sym_eigh_u.node}), {"arg_0": asym32}).outputs["out"]
     np.testing.assert_allclose(
-        w_ju, np.asarray(jnp.linalg.eigh(jnp.asarray(asym32), UPLO="U")[0]), atol=1e-4, rtol=1e-4
+        w_ju,
+        np.asarray(jnp.linalg.eigh(jnp.asarray(asym32), UPLO="U")[0]),
+        atol=1e-4,
+        rtol=1e-4,
     )
 
     @jax.jit
@@ -367,5 +449,7 @@ def test_linalg_review_regressions(tmp_path: Path) -> None:
     a32 = np.eye(3, dtype=np.float32)
     b32 = np.ones((3, 3), dtype=np.float32) * 2.0
     _, sym_add = lower_jaxpr_to_tensor_ir(lambda x, y: solve(x, y), (a32, b32))
-    out_add = execute(Program({"out": sym_add.node}), {"arg_0": a32, "arg_1": b32}).outputs["out"]
+    out_add = execute(
+        Program({"out": sym_add.node}), {"arg_0": a32, "arg_1": b32}
+    ).outputs["out"]
     np.testing.assert_allclose(out_add, a32 + b32, atol=1e-6)

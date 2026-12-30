@@ -34,7 +34,9 @@ def test_trace_torch_edge_mlip_custom_gnn_module_parity() -> None:
     """An unmodified PyTorch message-passing nn.Module traces cleanly with exact forces."""
 
     class SimpleTorchMPNN(torch.nn.Module):
-        def __init__(self, n_species: int = 2, hidden: int = 12, rcut: float = 5.0) -> None:
+        def __init__(
+            self, n_species: int = 2, hidden: int = 12, rcut: float = 5.0
+        ) -> None:
             super().__init__()
             self.rcut = rcut
             self.emb = torch.nn.Embedding(n_species, hidden)
@@ -94,7 +96,9 @@ def test_trace_torch_edge_mlip_custom_gnn_module_parity() -> None:
     typ_np = rng.integers(0, 2, size=(7,), dtype=np.int64)
 
     ev_t = torch.tensor(ev_np, requires_grad=True)
-    e_ref, ea_ref = mod(ev_t, torch.tensor(dst_np), torch.tensor(src_np), torch.tensor(typ_np))
+    e_ref, ea_ref = mod(
+        ev_t, torch.tensor(dst_np), torch.tensor(src_np), torch.tensor(typ_np)
+    )
     (g_ref,) = torch.autograd.grad(e_ref, ev_t)
 
     e_got, ea_got, g_got = _eval_traced(traced, ev_np, dst_np, src_np, typ_np)
@@ -111,23 +115,27 @@ def test_trace_torch_edge_mlip_real_mace_parity() -> None:
 
     e3nn.set_optimization_defaults(jit_script_fx=False)
     torch.manual_seed(0)
-    model = mace_modules.MACE(
-        r_max=5.0,
-        num_bessel=8,
-        num_polynomial_cutoff=5,
-        max_ell=2,
-        interaction_cls=mace_blocks.RealAgnosticResidualInteractionBlock,
-        interaction_cls_first=mace_blocks.RealAgnosticInteractionBlock,
-        num_interactions=2,
-        num_elements=2,
-        hidden_irreps=e3nn.o3.Irreps("16x0e + 16x1o"),
-        MLP_irreps=e3nn.o3.Irreps("16x0e"),
-        atomic_energies=torch.tensor([-1.0, -2.0]),
-        avg_num_neighbors=4.0,
-        atomic_numbers=[1, 8],
-        correlation=3,
-        gate=torch.nn.functional.silu,
-    ).eval().to(torch.float32)
+    model = (
+        mace_modules.MACE(
+            r_max=5.0,
+            num_bessel=8,
+            num_polynomial_cutoff=5,
+            max_ell=2,
+            interaction_cls=mace_blocks.RealAgnosticResidualInteractionBlock,
+            interaction_cls_first=mace_blocks.RealAgnosticInteractionBlock,
+            num_interactions=2,
+            num_elements=2,
+            hidden_irreps=e3nn.o3.Irreps("16x0e + 16x1o"),
+            MLP_irreps=e3nn.o3.Irreps("16x0e"),
+            atomic_energies=torch.tensor([-1.0, -2.0]),
+            avg_num_neighbors=4.0,
+            atomic_numbers=[1, 8],
+            correlation=3,
+            gate=torch.nn.functional.silu,
+        )
+        .eval()
+        .to(torch.float32)
+    )
 
     eye_sp = torch.eye(2, dtype=torch.float32)
 
@@ -191,7 +199,9 @@ def test_trace_torch_edge_mlip_real_mace_parity() -> None:
 def test_edge_gradient_respects_detach() -> None:
     def model(edge_vec, dst_idx, src_idx, dst_type):
         term = (edge_vec * edge_vec.detach()).sum(dim=-1)
-        atom = torch.zeros_like(dst_type, dtype=edge_vec.dtype).index_add(0, dst_idx, term)
+        atom = torch.zeros_like(dst_type, dtype=edge_vec.dtype).index_add(
+            0, dst_idx, term
+        )
         return atom.sum(), atom
 
     traced, _ = trace_torch_edge_mlip(

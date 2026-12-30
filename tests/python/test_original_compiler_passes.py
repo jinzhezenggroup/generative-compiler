@@ -161,7 +161,9 @@ def test_pass2_auto_compress_mlip_and_mixed_precision_unlocks_bss_inline() -> No
         # Uncompressed 1D radial trunk: Gaussian RBF -> Linear -> tanh -> Linear * smooth cutoff
         dr = r[:, None] - tr.asarray(centers, dtype="float32")[None, :]
         rbf = tr.exp(-1.5 * dr * dr)
-        h1 = tr.tanh(rbf @ tr.asarray(w1, dtype="float32") + tr.asarray(b1, dtype="float32"))
+        h1 = tr.tanh(
+            rbf @ tr.asarray(w1, dtype="float32") + tr.asarray(b1, dtype="float32")
+        )
         rad_raw = h1 @ tr.asarray(w2, dtype="float32") + tr.asarray(b2, dtype="float32")
         u_c = tr.clip(r / rcut, 0.0, 1.0)
         env = (1.0 - u_c) * (1.0 - u_c) * (1.0 + 2.0 * u_c)
@@ -173,7 +175,9 @@ def test_pass2_auto_compress_mlip_and_mixed_precision_unlocks_bss_inline() -> No
         acc = tr.scatter_add(
             tr.zeros((g.n_atoms, 4, n_out), dtype="float32"), g.dst_idx, payload, axis=0
         )
-        atom_e = tr.sum(acc * acc * tr.asarray(w_node, dtype="float32")[None, :, :], axis=(1, 2))
+        atom_e = tr.sum(
+            acc * acc * tr.asarray(w_node, dtype="float32")[None, :, :], axis=(1, 2)
+        )
         return tr.sum(atom_e), atom_e
 
     report = auto_compress_edge_mlip(
@@ -194,7 +198,12 @@ def test_pass2_auto_compress_mlip_and_mixed_precision_unlocks_bss_inline() -> No
     assert report.certified_energy_err <= 1e-3
     assert report.certified_force_max <= 5e-3
     assert report.spline_node_count >= 1
-    assert report.precision_plan.recommended_gemm_precision in ("fp16", "bf16", "fp32", "fp64")
+    assert report.precision_plan.recommended_gemm_precision in (
+        "fp16",
+        "bf16",
+        "fp32",
+        "fp64",
+    )
     assert len(report.precision_plan.op_assignments) > 0
 
     # Key synergy: compiling the auto-compressed program automatically unlocks
@@ -241,7 +250,9 @@ def test_pass3_general_edge_demat_analytical_and_feature_scatter() -> None:
         u_c = tr.clip(r / rcut, 0.0, 1.0)
         env = (1.0 - u_c) * (1.0 - u_c)
         e_ij = tr.where(r < rcut, 0.5 * u_raw * env, 0.0)
-        atom_e = tr.scatter_add(tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, e_ij, axis=0)
+        atom_e = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, e_ij, axis=0
+        )
         return tr.sum(atom_e), atom_e
 
     traced_morse, _ = trace_edge_mlip(
@@ -294,7 +305,10 @@ def test_pass3_general_edge_demat_analytical_and_feature_scatter() -> None:
         node_h = tr.scatter_add(
             tr.zeros((g.n_atoms, 24), dtype="float32"), g.dst_idx, msg_e, axis=0
         )
-        atom_e = tr.sum(tr.tanh(node_h) * node_h * tr.asarray(w_out, dtype="float32")[None, :], axis=-1)
+        atom_e = tr.sum(
+            tr.tanh(node_h) * node_h * tr.asarray(w_out, dtype="float32")[None, :],
+            axis=-1,
+        )
         return tr.sum(atom_e), atom_e
 
     traced_cf, _ = trace_edge_mlip(
@@ -478,7 +492,10 @@ def test_pass5_o_nd2_triplet_angular_factorization_to_o_e_bss() -> None:
         },
         sym_extents={"N": len(pos)},
     )["energy"]
-    assert abs(float(np.asarray(out_e).reshape(-1)[0]) - e_ref) / max(abs(e_ref), 1.0) < 1e-4
+    assert (
+        abs(float(np.asarray(out_e).reshape(-1)[0]) - e_ref) / max(abs(e_ref), 1.0)
+        < 1e-4
+    )
 
 
 def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
@@ -513,7 +530,9 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
         u = 0.35 * (ex * ex - 2.0 * ex)
         uc = torch.clamp(r / rcut, 0.0, 1.0)
         env = (1.0 - uc) * (1.0 - uc)
-        e_ij = torch.where((r2 > 1e-10) & (r2 < rcut * rcut), u * env, torch.zeros_like(u))
+        e_ij = torch.where(
+            (r2 > 1e-10) & (r2 < rcut * rcut), u * env, torch.zeros_like(u)
+        )
         return 0.5 * torch.sum(e_ij)
 
     def naive_jax_morse(pos):
@@ -572,7 +591,9 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
     prog_t, tr_t = lower_fx_to_tensor_ir(
         naive_torch_morse, (torch.tensor(pos_small[:12]),), input_names=("pos",)
     )
-    traced_t, _, match_t = lower_all_pairs_o_n2_to_o_n(prog_t, weight_feeds=tr_t.weights)
+    traced_t, _, match_t = lower_all_pairs_o_n2_to_o_n(
+        prog_t, weight_feeds=tr_t.weights
+    )
     assert match_t.is_periodic is True
     assert abs(match_t.rcut - rcut) < 1e-5
     assert match_t.inferred_box == (12.0, 12.0, 12.0)
@@ -593,9 +614,13 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
     assert cuda_b.manifest.get("edge_demat_fused") is True
 
     # 2. JAX Jaxpr -> TensorIR -> Pass 4 O(N) lowering
-    tr_j, out_j = lower_jaxpr_to_tensor_ir(naive_jax_morse, (jnp.asarray(pos_small[:12]),))
+    tr_j, out_j = lower_jaxpr_to_tensor_ir(
+        naive_jax_morse, (jnp.asarray(pos_small[:12]),)
+    )
     prog_j = optimize(Program({"out": out_j.node}))
-    traced_j, _, match_j = lower_all_pairs_o_n2_to_o_n(prog_j, weight_feeds=tr_j.weights)
+    traced_j, _, match_j = lower_all_pairs_o_n2_to_o_n(
+        prog_j, weight_feeds=tr_j.weights
+    )
     assert match_j.is_periodic is True
     assert abs(match_j.rcut - rcut) < 1e-5
     assert match_j.inferred_box == (12.0, 12.0, 12.0)
@@ -686,19 +711,30 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     def ewald_f(r: np.ndarray) -> np.ndarray:
         r_a = np.asarray(r, dtype=np.float64)
         e_vec = np.array([math.erfc(alpha * float(x)) for x in r_a], dtype=np.float64)
-        return (e_vec + (2.0 * alpha / math.sqrt(math.pi)) * r_a * np.exp(-(alpha * r_a) ** 2)) / (r_a ** 3)
+        return (
+            e_vec
+            + (2.0 * alpha / math.sqrt(math.pi)) * r_a * np.exp(-((alpha * r_a) ** 2))
+        ) / (r_a**3)
 
     surr_rat = lower_singularity_surrogate(
-        ewald_f, r_min=0.0, r_max=r_max, pole_order=3, pole_coeff=1.0,
-        target="sm_120", prefer_zero_smem=True,
+        ewald_f,
+        r_min=0.0,
+        r_max=r_max,
+        pole_order=3,
+        pole_coeff=1.0,
+        target="sm_120",
+        prefer_zero_smem=True,
     )
     prog_rat, wf_rat = surr_rat.build_tensorir_program(n_edges=8)
     r_test = np.linspace(1.2, 8.5, 8, dtype=np.float64)
     ev = np.zeros((8, 3), dtype=np.float32)
     ev[:, 0] = r_test.astype(np.float32)
-    out_ir = np.asarray(execute(prog_rat, {**wf_rat, "edge_vec": ev}).outputs["surrogate"], dtype=np.float64)
+    out_ir = np.asarray(
+        execute(prog_rat, {**wf_rat, "edge_vec": ev}).outputs["surrogate"],
+        dtype=np.float64,
+    )
     ref_vals = ewald_f(r_test)
-    w_err_ir = float(np.max(np.abs((r_test ** 3) * (out_ir - ref_vals))))
+    w_err_ir = float(np.max(np.abs((r_test**3) * (out_ir - ref_vals))))
     assert w_err_ir < 1e-4, f"Rational TensorIR accuracy degraded: {w_err_ir}"
 
     # 1b. Pass 1 SMEM overflow must report 0.0 occupancy and avoid unlaunchable SMEM table
@@ -727,11 +763,16 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
             x = r / 5.0
             k = tr.asarray(np.arange(1, 9, dtype=np.float32), dtype="float32")
             feats = tr.sin(x[:, None] * (math.pi * k[None, :])) / (r[:, None] + 0.5)
-            h = tr.tanh(feats @ tr.asarray(w1, dtype="float32") + tr.asarray(b1, dtype="float32"))
+            h = tr.tanh(
+                feats @ tr.asarray(w1, dtype="float32")
+                + tr.asarray(b1, dtype="float32")
+            )
             h = h @ tr.asarray(w2, dtype="float32") + tr.asarray(b2, dtype="float32")
             env = (1.0 - x) * (1.0 - x)
             msg = h * env[:, None]
-            agg = tr.scatter_add(tr.zeros((g.n_atoms, 4), dtype="float32"), g.dst_idx, msg, axis=0)
+            agg = tr.scatter_add(
+                tr.zeros((g.n_atoms, 4), dtype="float32"), g.dst_idx, msg, axis=0
+            )
             return tr.sum(agg * agg)
 
     rep_flag = auto_compress_edge_mlip(
@@ -739,7 +780,9 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     )
     assert rep_flag.compressed is False
     assert "training" in rep_flag.reason.lower()
-    assert not any(nd.op == "cubic_spline_1d" for nd in rep_flag.traced.program.live_nodes)
+    assert not any(
+        nd.op == "cubic_spline_1d" for nd in rep_flag.traced.program.live_nodes
+    )
 
     rep_mod = auto_compress_edge_mlip(
         _TrainableRadialMlip(training=True), rcut=5.0, species=("H",), training=False
@@ -771,9 +814,15 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         u = tr.exp(-0.5 * r2)
-        return tr.sum(tr.scatter_add(tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, u, axis=0))
+        return tr.sum(
+            tr.scatter_add(
+                tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, u, axis=0
+            )
+        )
 
-    tr_p3, _ = trace_edge_mlip(simple_pair_fn, rcut=5.0, species=("Ar",), edge_dtype="float32")
+    tr_p3, _ = trace_edge_mlip(
+        simple_pair_fn, rcut=5.0, species=("Ar",), edge_dtype="float32"
+    )
     b_p3 = compile_dynamic_program(
         tr_p3.program,
         backend="cuda",
@@ -798,7 +847,9 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     d_sp2 = Index("d", IndexSpace("_array_extent_3", "matrix", 3))
     ev2 = input_tensor(
         "edge_vec",
-        TensorSpec((e_sp2, d_sp2), dtype="float32", role="parameter", differentiable=True),
+        TensorSpec(
+            (e_sp2, d_sp2), dtype="float32", role="parameter", differentiable=True
+        ),
     )
     di2 = input_tensor("dst_idx", TensorSpec((e_sp2,), dtype="int64", role="input"))
     r2_2 = reduce_sum(_mul(ev2, ev2), axes=(1,))
@@ -830,5 +881,3 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     )
     assert b_const.manifest.get("edge_demat_fused") is True
     assert "r2 < rcut_sq" in b_const.cuda_source
-
-

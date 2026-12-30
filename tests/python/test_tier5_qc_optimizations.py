@@ -37,7 +37,14 @@ def test_tier5_sp2_purification_and_scf_licm(tmp_path: Path) -> None:
     f_mat = evecs @ np.diag(evals) @ evecs.T
     p_ref = evecs[:, :n_occ] @ evecs[:, :n_occ].T
 
-    sp2 = compile_sp2_purify(n_ao=n_ao, n_occ=n_occ, tol=1e-11, max_steps=64, backend="cpu", cache_dir=str(tmp_path))
+    sp2 = compile_sp2_purify(
+        n_ao=n_ao,
+        n_occ=n_occ,
+        tol=1e-11,
+        max_steps=64,
+        backend="cpu",
+        cache_dir=str(tmp_path),
+    )
     try:
         res = sp2({"X": gershgorin_initial_sp2_guess(f_mat)})
         assert res.converged
@@ -73,7 +80,9 @@ def test_tier5_schwarz_df_fused_xc_and_implicit_scf_response(tmp_path: Path) -> 
     d_mat = 0.5 * (d_mat + d_mat.T)
     scr = screen_schwarz_shell_pairs(b_dense, threshold=1e-12)
     assert scr.compression_ratio < 0.6
-    df_prog = build_screened_df_coulomb_program(n_aux=n_aux, n_ao=n_ao, n_sig=scr.pair_mu.size)
+    df_prog = build_screened_df_coulomb_program(
+        n_aux=n_aux, n_ao=n_ao, n_sig=scr.pair_mu.size
+    )
     df_exe = compile_and_load(
         df_prog,
         backend="cpu",
@@ -82,15 +91,26 @@ def test_tier5_schwarz_df_fused_xc_and_implicit_scf_response(tmp_path: Path) -> 
         cache_dir=str(tmp_path),
     )
     try:
-        out_df = df_exe.run({"B_sig": scr.b_screened, "D": d_mat, "pair_mu": scr.pair_mu, "pair_nu": scr.pair_nu})
+        out_df = df_exe.run(
+            {
+                "B_sig": scr.b_screened,
+                "D": d_mat,
+                "pair_mu": scr.pair_mu,
+                "pair_nu": scr.pair_nu,
+            }
+        )
         j_ref = np.einsum("pmn,p->mn", b_dense, np.einsum("pmn,mn->p", b_dense, d_mat))
         np.testing.assert_allclose(out_df["J"], j_ref, atol=1e-12)
-        np.testing.assert_allclose(out_df["E_J"], 0.5 * np.sum(j_ref * d_mat), atol=1e-12)
+        np.testing.assert_allclose(
+            out_df["E_J"], 0.5 * np.sum(j_ref * d_mat), atol=1e-12
+        )
     finally:
         df_exe.close()
 
     # 2. Fused GGA-PBE XC + automatic 1st-order v_xc & 2nd-order f_xc kernels
-    xc_prog = build_fused_xc_grid_program(n_grid=24, functional="gga_pbe", dtype="float64")
+    xc_prog = build_fused_xc_grid_program(
+        n_grid=24, functional="gga_pbe", dtype="float64"
+    )
     kernels = derive_xc_kernels(xc_prog)
     rho_v = rng.uniform(0.05, 2.0, size=(24,))
     sig_v = rng.uniform(0.01, 1.5, size=(24,))
@@ -99,25 +119,66 @@ def test_tier5_schwarz_df_fused_xc_and_implicit_scf_response(tmp_path: Path) -> 
     dsig = rng.normal(size=(24,)) * 0.1
     eps = 1e-6
     vxc = execute(
-        kernels.vxc_program, {"rho": rho_v, "sigma": sig_v, "weights": wt_v, kernels.cotangent_input: np.array(1.0)}
+        kernels.vxc_program,
+        {
+            "rho": rho_v,
+            "sigma": sig_v,
+            "weights": wt_v,
+            kernels.cotangent_input: np.array(1.0),
+        },
     ).outputs
     g_rho = next(k for k, v in kernels.vxc_output_map.items() if v == "rho")
     g_sig = next(k for k, v in kernels.vxc_output_map.items() if v == "sigma")
-    ep = float(execute(xc_prog, {"rho": rho_v + eps * drho, "sigma": sig_v + eps * dsig, "weights": wt_v}).outputs["E_xc"])
-    em = float(execute(xc_prog, {"rho": rho_v - eps * drho, "sigma": sig_v - eps * dsig, "weights": wt_v}).outputs["E_xc"])
-    np.testing.assert_allclose(float(np.sum(vxc[g_rho] * drho + vxc[g_sig] * dsig)), (ep - em) / (2.0 * eps), rtol=1e-7)
+    ep = float(
+        execute(
+            xc_prog,
+            {"rho": rho_v + eps * drho, "sigma": sig_v + eps * dsig, "weights": wt_v},
+        ).outputs["E_xc"]
+    )
+    em = float(
+        execute(
+            xc_prog,
+            {"rho": rho_v - eps * drho, "sigma": sig_v - eps * dsig, "weights": wt_v},
+        ).outputs["E_xc"]
+    )
+    np.testing.assert_allclose(
+        float(np.sum(vxc[g_rho] * drho + vxc[g_sig] * dsig)),
+        (ep - em) / (2.0 * eps),
+        rtol=1e-7,
+    )
 
     fxc = execute(
         kernels.fxc_jvp_program,
-        {"rho": rho_v, "sigma": sig_v, "weights": wt_v, kernels.cotangent_input: np.array(1.0), "d_rho": drho, "d_sigma": dsig},
+        {
+            "rho": rho_v,
+            "sigma": sig_v,
+            "weights": wt_v,
+            kernels.cotangent_input: np.array(1.0),
+            "d_rho": drho,
+            "d_sigma": dsig,
+        },
     ).outputs
     v_p = execute(
-        kernels.vxc_program, {"rho": rho_v + eps * drho, "sigma": sig_v + eps * dsig, "weights": wt_v, kernels.cotangent_input: np.array(1.0)}
+        kernels.vxc_program,
+        {
+            "rho": rho_v + eps * drho,
+            "sigma": sig_v + eps * dsig,
+            "weights": wt_v,
+            kernels.cotangent_input: np.array(1.0),
+        },
     ).outputs[g_rho]
     v_m = execute(
-        kernels.vxc_program, {"rho": rho_v - eps * drho, "sigma": sig_v - eps * dsig, "weights": wt_v, kernels.cotangent_input: np.array(1.0)}
+        kernels.vxc_program,
+        {
+            "rho": rho_v - eps * drho,
+            "sigma": sig_v - eps * dsig,
+            "weights": wt_v,
+            kernels.cotangent_input: np.array(1.0),
+        },
     ).outputs[g_rho]
-    np.testing.assert_allclose(fxc[f"d_{g_rho}"], (v_p - v_m) / (2.0 * eps), rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(
+        fxc[f"d_{g_rho}"], (v_p - v_m) / (2.0 * eps), rtol=1e-6, atol=1e-7
+    )
 
     # 3. Implicit AD SCF fixed-point response gradient
     n_st = Index("s", IndexSpace("st", "matrix", 4))
@@ -125,7 +186,11 @@ def test_tier5_schwarz_df_fused_xc_and_implicit_scf_response(tmp_path: Path) -> 
     p_nd = input_tensor("P", TensorSpec((n_st,), "float64", role="input"))
     th_nd = input_tensor("theta", TensorSpec((n_st,), "float64", role="input"))
     a_nd = input_tensor("A", TensorSpec((n_st, n_st2), "float64", role="input"))
-    res_nd = add(add(p_nd, einsum("st,t->s", a_nd, p_nd), coefficients=(1, -1)), th_nd, coefficients=(1, -1))
+    res_nd = add(
+        add(p_nd, einsum("st,t->s", a_nd, p_nd), coefficients=(1, -1)),
+        th_nd,
+        coefficients=(1, -1),
+    )
     e_nd = add(einsum("s,s->", p_nd, p_nd), einsum("s,s->", th_nd, p_nd))
     a_val = rng.normal(size=(4, 4)) * 0.2
     th_val = rng.normal(size=(4,))
@@ -149,22 +214,34 @@ def test_tier5_schwarz_df_fused_xc_and_implicit_scf_response(tmp_path: Path) -> 
         tp[idx] += eps
         tm = th_val.copy()
         tm[idx] -= eps
-        np.testing.assert_allclose(imp.total_grad["theta"][idx], (_tot_e(tp, a_val) - _tot_e(tm, a_val)) / (2.0 * eps), rtol=1e-7)
+        np.testing.assert_allclose(
+            imp.total_grad["theta"][idx],
+            (_tot_e(tp, a_val) - _tot_e(tm, a_val)) / (2.0 * eps),
+            rtol=1e-7,
+        )
     # Also verify parameter A gradient and float32 + fixed non-differentiated parameter support
     for r_i in range(2):
         for c_i in range(2):
             ap, am = a_val.copy(), a_val.copy()
             ap[r_i, c_i] += eps
             am[r_i, c_i] -= eps
-            np.testing.assert_allclose(imp.total_grad["A"][r_i, c_i], (_tot_e(th_val, ap) - _tot_e(th_val, am)) / (2.0 * eps), rtol=1e-6)
+            np.testing.assert_allclose(
+                imp.total_grad["A"][r_i, c_i],
+                (_tot_e(th_val, ap) - _tot_e(th_val, am)) / (2.0 * eps),
+                rtol=1e-6,
+            )
 
     # 4. Float32 vacuum rho=0 GGA-PBE XC must remain finite (no rho^(8/3) subnormal division by zero)
     xc32 = build_fused_xc_grid_program(n_grid=8, functional="gga_pbe", dtype="float32")
     out32 = execute(
         xc32,
         {
-            "rho": np.array([0.0, 1e-10, 0.1, 0.5, 1.0, 2.0, 0.0, 0.25], dtype=np.float32),
-            "sigma": np.array([0.0, 1e-12, 0.05, 0.2, 0.5, 1.0, 1e-6, 0.1], dtype=np.float32),
+            "rho": np.array(
+                [0.0, 1e-10, 0.1, 0.5, 1.0, 2.0, 0.0, 0.25], dtype=np.float32
+            ),
+            "sigma": np.array(
+                [0.0, 1e-12, 0.05, 0.2, 0.5, 1.0, 1e-6, 0.1], dtype=np.float32
+            ),
             "weights": np.ones(8, dtype=np.float32),
         },
     ).outputs

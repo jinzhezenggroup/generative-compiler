@@ -93,7 +93,11 @@ def test_torch_fx_casts_promotions_factories_and_math() -> None:
             + torch.pow(x32, torch.scalar_tensor(0.5))
             + torch.pow(x32, y32 * 0.25 + 1.0)
         )
-        sp = F.softplus(y32, beta=1.0) + F.softplus(y32, beta=2.0) + torch.expm1(y32 * 0.25)
+        sp = (
+            F.softplus(y32, beta=1.0)
+            + F.softplus(y32, beta=2.0)
+            + torch.expm1(y32 * 0.25)
+        )
         cs = torch.cumsum(ar, dim=0, dtype=torch.float32)
         vn = torch.linalg.vector_norm(x32, ord=2, dim=-1, keepdim=True)
 
@@ -259,7 +263,9 @@ def test_torch_fx_shapes_indexing_fft_linalg_and_error_guards() -> None:
     for i, r in enumerate(ref):
         if i == 2:
             # torch_fx strips the dummy tail sentinel on (1, N, C) cat([x, x[:, -1:, :]], dim=1)
-            np.testing.assert_allclose(got["out_2"], x3d_t.numpy(), rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(
+                got["out_2"], x3d_t.numpy(), rtol=1e-9, atol=1e-9
+            )
         else:
             np.testing.assert_allclose(got[f"out_{i}"], r.numpy(), rtol=1e-9, atol=1e-9)
 
@@ -281,7 +287,9 @@ def test_torch_fx_shapes_indexing_fft_linalg_and_error_guards() -> None:
             input_names=("x", "y"),
         )
     with pytest.raises(NotImplementedError):
-        lower_fx_to_tensor_ir(lambda x, i: x[i, i], (x2d_t, idx1d_t), input_names=("x", "i"))
+        lower_fx_to_tensor_ir(
+            lambda x, i: x[i, i], (x2d_t, idx1d_t), input_names=("x", "i")
+        )
     with pytest.raises(NotImplementedError):
         lower_fx_to_tensor_ir(
             lambda x, i: x.clone().index_put((i,), x, accumulate=False),
@@ -295,7 +303,9 @@ def test_torch_fx_shapes_indexing_fft_linalg_and_error_guards() -> None:
             input_names=("x", "w"),
         )
     with pytest.raises(NotImplementedError):
-        lower_fx_to_tensor_ir(lambda x: torch.sort(x).values, (x2d_t,), input_names=("x",))
+        lower_fx_to_tensor_ir(
+            lambda x: torch.sort(x).values, (x2d_t,), input_names=("x",)
+        )
 
 
 @pytest.mark.differential
@@ -321,7 +331,9 @@ def test_torch_compile_backend_options_fallback_and_dynamic_dispatch(
     with pytest.raises(ValueError, match="Unsupported"):
         torch_compile_backend(gm, [torch.ones(2)], options={"unknown_key": 1})
     with pytest.raises(ValueError, match="default_float_dtype"):
-        torch_compile_backend(gm, [torch.ones(2)], options={"default_float_dtype": "float16"})
+        torch_compile_backend(
+            gm, [torch.ones(2)], options={"default_float_dtype": "float16"}
+        )
 
     # Auto fallback to interpreter when native compilation fails
     boom_calls = 0
@@ -341,7 +353,9 @@ def test_torch_compile_backend_options_fallback_and_dynamic_dispatch(
         torch._dynamo.reset()
         compiled_auto = torch.compile(
             simple,
-            backend=make_torch_compile_backend(execution="auto", default_float_dtype="float64"),
+            backend=make_torch_compile_backend(
+                execution="auto", default_float_dtype="float64"
+            ),
         )
         x_vals = np.array([0.2, -0.5, 0.9], dtype=np.float64)
         x = torch.as_tensor(x_vals.copy()).requires_grad_(True)
@@ -349,11 +363,15 @@ def test_torch_compile_backend_options_fallback_and_dynamic_dispatch(
         y = compiled_auto(x)
         y_ref = simple(x_ref)
         assert boom_calls > 0
-        np.testing.assert_allclose(y.detach().numpy(), y_ref.detach().numpy(), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(
+            y.detach().numpy(), y_ref.detach().numpy(), rtol=1e-11, atol=1e-11
+        )
         y.sum().backward()
         y_ref.sum().backward()
         assert x.grad is not None and x_ref.grad is not None
-        np.testing.assert_allclose(x.grad.numpy(), x_ref.grad.numpy(), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(
+            x.grad.numpy(), x_ref.grad.numpy(), rtol=1e-11, atol=1e-11
+        )
 
         # Interpreter dynamic re-lowering across distinct shapes + bfloat16 cast
         torch._dynamo.reset()
@@ -367,12 +385,20 @@ def test_torch_compile_backend_options_fallback_and_dynamic_dispatch(
         for shape in ((3, 4), (5, 2)):
             u = torch.as_tensor(rng_t.normal(size=shape).astype(np.float32))
             np.testing.assert_allclose(
-                compiled_interp(u).numpy(), (torch.sin(u) + 1.0).numpy(), rtol=1e-5, atol=1e-5
+                compiled_interp(u).numpy(),
+                (torch.sin(u) + 1.0).numpy(),
+                rtol=1e-5,
+                atol=1e-5,
             )
-        u_bf16 = torch.as_tensor(rng_t.normal(size=(3, 4)).astype(np.float32)).to(torch.bfloat16)
+        u_bf16 = torch.as_tensor(rng_t.normal(size=(3, 4)).astype(np.float32)).to(
+            torch.bfloat16
+        )
         got_bf = compiled_interp(u_bf16)
         np.testing.assert_allclose(
-            got_bf.float().numpy(), (torch.sin(u_bf16.float()) + 1.0).numpy(), rtol=2e-2, atol=2e-2
+            got_bf.float().numpy(),
+            (torch.sin(u_bf16.float()) + 1.0).numpy(),
+            rtol=2e-2,
+            atol=2e-2,
         )
     finally:
         torch._dynamo.reset()
@@ -465,7 +491,9 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
         # _materialize_int64_slice branches
         assert (
             tr._materialize_int64_slice(
-                typing.cast(_DeferredIntSlice, tr._int_getitem(tr._int_getitem(i3d, 0), 0))
+                typing.cast(
+                    _DeferredIntSlice, tr._int_getitem(tr._int_getitem(i3d, 0), 0)
+                )
             )
             is not None
         )
@@ -488,7 +516,9 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
             is not None
         )
         assert (
-            tr._materialize_int64_slice(typing.cast(_DeferredIntSlice, tr._int_getitem(i2d, -1)))
+            tr._materialize_int64_slice(
+                typing.cast(_DeferredIntSlice, tr._int_getitem(i2d, -1))
+            )
             is not None
         )
         assert (
@@ -504,10 +534,14 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
             is None
         )
         assert (
-            tr._materialize_int64_slice(_DeferredIntSlice(base=i1d, key=(0, 0), shape=())) is None
+            tr._materialize_int64_slice(
+                _DeferredIntSlice(base=i1d, key=(0, 0), shape=())
+            )
+            is None
         )
         assert (
-            tr._materialize_int64_slice(_DeferredIntSlice(base=i2d, key=99, shape=(4,))) is None
+            tr._materialize_int64_slice(_DeferredIntSlice(base=i2d, key=99, shape=(4,)))
+            is None
         )
         assert (
             tr._materialize_int64_slice(
@@ -519,7 +553,10 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
             is None
         )
         assert (
-            tr._materialize_int64_slice(_DeferredIntSlice(base=i1d, key="bad", shape=())) is None
+            tr._materialize_int64_slice(
+                _DeferredIntSlice(base=i1d, key="bad", shape=())
+            )
+            is None
         )
 
         # take branches: masked, step-slice, tile, static-take, bool, aliases, pair-index, chained gathers, const lists
@@ -540,7 +577,9 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
         _ = tr.take(g_1n, i1d, axis=1)
 
         # Pair index branches
-        tbl16 = tr.asarray(np.arange(16, dtype=np.float32).reshape(16, 1), dtype="float32")
+        tbl16 = tr.asarray(
+            np.arange(16, dtype=np.float32).reshape(16, 1), dtype="float32"
+        )
         p1 = i1d * 4 + i1d
         with pytest.raises(NotImplementedError):
             tr.take(tbl16, p1, axis=1)
@@ -624,7 +663,9 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
     np.testing.assert_array_equal(res["gb_p"], np.ones((4,), dtype=np.bool_))
     np.testing.assert_array_equal(res["gb_m"], g_m_v != 0)
     np.testing.assert_allclose(res["w1"], np.where(b_v, f1d_v, 0.0))
-    np.testing.assert_allclose(res["w2"], np.where(b_v, np.array([1, 2, 3, 4], np.float32), f1d_v))
+    np.testing.assert_allclose(
+        res["w2"], np.where(b_v, np.array([1, 2, 3, 4], np.float32), f1d_v)
+    )
     np.testing.assert_allclose(res["w3"], np.where(b_v, 0.0, f1d_v))
     np.testing.assert_allclose(res["w4"], np.where(f1d_v < 1.0, 1.0, 0.0))
     np.testing.assert_allclose(res["tk_mk"], f32_v[i1d_v])
@@ -644,7 +685,9 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
     np.testing.assert_allclose(res["c_sc1"], np.complex128(1.0 + 2.0j))
     np.testing.assert_allclose(res["c_sc2"], np.complex64(1.0 + 2.0j))
     np.testing.assert_array_equal(res["b_arr"], np.array([True, False, True, False]))
-    np.testing.assert_allclose(res["c128_arr"], np.array([1.0 + 2.0j, 3.0 + 4.0j], np.complex128))
+    np.testing.assert_allclose(
+        res["c128_arr"], np.array([1.0 + 2.0j, 3.0 + 4.0j], np.complex128)
+    )
     np.testing.assert_allclose(res["f64_arr"], np.array([1.0, 2.0], np.float64))
     np.testing.assert_allclose(res["zero_d"], np.float32(3.5))
     np.testing.assert_array_equal(res["sl_b"], (g_m_v.reshape(2, 2)[0]) != 0)
@@ -676,8 +719,12 @@ def test_array_api_tracer_pow_symbolic_exponent_edge_cases_and_ad() -> None:
     # Named IndexSpace inputs (MLIP-style) to test mixed-dtype runtime promotion
     sp_e = IndexSpace("E_pow", "matrix", 3)
     ie = Index("e", sp_e)
-    xe_32 = SymbolicArray(input_tensor("xe_32", TensorSpec((ie,), dtype="float32", role="input")))
-    ye_64 = SymbolicArray(input_tensor("ye_64", TensorSpec((ie,), dtype="float64", role="input")))
+    xe_32 = SymbolicArray(
+        input_tensor("xe_32", TensorSpec((ie,), dtype="float32", role="input"))
+    )
+    ye_64 = SymbolicArray(
+        input_tensor("ye_64", TensorSpec((ie,), dtype="float64", role="input"))
+    )
 
     with tr.activate():
         # 0-D bool exponent rejected cleanly
@@ -732,16 +779,24 @@ def test_array_api_tracer_pow_symbolic_exponent_edge_cases_and_ad() -> None:
     out = execute(prog, {k: v for k, v in feeds.items() if k in live}).outputs
 
     np.testing.assert_allclose(out["p_sq_neg"], x_neg_v**2, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(out["p_inv2"], x_pos32_v ** np.float32(-2.0), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        out["p_inv2"], x_pos32_v ** np.float32(-2.0), rtol=1e-5, atol=1e-5
+    )
     np.testing.assert_allclose(out["p_int3"], x_neg_v**3, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(out["p_cplx2"], z64_v**2, rtol=1e-12, atol=1e-12)
     assert out["p_const_prom"].dtype == np.float64
     np.testing.assert_allclose(
-        out["p_const_prom"], np.sqrt(x_pos32_v.astype(np.float64)), rtol=1e-12, atol=1e-12
+        out["p_const_prom"],
+        np.sqrt(x_pos32_v.astype(np.float64)),
+        rtol=1e-12,
+        atol=1e-12,
     )
     assert out["p_rt_prom"].dtype == np.float64
     np.testing.assert_allclose(
-        out["p_rt_prom"], x_pos32_v.astype(np.float64) ** e_rt64_v, rtol=1e-12, atol=1e-12
+        out["p_rt_prom"],
+        x_pos32_v.astype(np.float64) ** e_rt64_v,
+        rtol=1e-12,
+        atol=1e-12,
     )
     assert out["p_named"].dtype == np.float64
     np.testing.assert_allclose(
@@ -773,10 +828,14 @@ def test_array_api_tracer_pow_symbolic_exponent_edge_cases_and_ad() -> None:
     vjp_ad = transpose_program(prog_ad, ("y",), inputs=("a", "b"))
     g_ad = execute(vjp_ad.program, {**f_ad, "bar_y": c_ad["y"]}).outputs
     np.testing.assert_allclose(
-        g_ad["bar_a"], c_ad["y"] * f_ad["b"] * (f_ad["a"] ** (f_ad["b"] - 1.0)), rtol=1e-11
+        g_ad["bar_a"],
+        c_ad["y"] * f_ad["b"] * (f_ad["a"] ** (f_ad["b"] - 1.0)),
+        rtol=1e-11,
     )
     np.testing.assert_allclose(
-        g_ad["bar_b"], c_ad["y"] * (f_ad["a"] ** f_ad["b"]) * np.log(f_ad["a"]), rtol=1e-11
+        g_ad["bar_b"],
+        c_ad["y"] * (f_ad["a"] ** f_ad["b"]) * np.log(f_ad["a"]),
+        rtol=1e-11,
     )
 
 
@@ -792,10 +851,14 @@ def _make_toy_edge_mlip() -> tuple[typing.Any, typing.Any]:
         xp = g.xp
         w_sym = xp.asarray(w, dtype="float32")
         e_edge = xp.sum(g.edge_vec * g.edge_vec * w_sym, axis=-1)
-        e_atom = xp.scatter_add(xp.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, e_edge, axis=0)
+        e_atom = xp.scatter_add(
+            xp.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, e_edge, axis=0
+        )
         return xp.sum(e_atom), e_atom
 
-    return trace_edge_mlip(energy_fn, rcut=4.0, species=("H",), trace_n_atoms=3, trace_n_edges=5)
+    return trace_edge_mlip(
+        energy_fn, rcut=4.0, species=("H",), trace_n_atoms=3, trace_n_edges=5
+    )
 
 
 def _make_toy_dense_mlip() -> tuple[typing.Any, typing.Any]:
@@ -867,9 +930,16 @@ def test_mlip_cuda_and_universal_export_codegen_manifests_and_cli(
         include_ptx=True,
         keep_cu=True,
     )
-    assert art_cu.so_path.is_file() and art_cu.weights_path.is_file() and art_cu.cu_path.is_file()
+    assert (
+        art_cu.so_path.is_file()
+        and art_cu.weights_path.is_file()
+        and art_cu.cu_path.is_file()
+    )
     assert "gqc_mlip_cuda_create" in art_cu.cu_path.read_text(encoding="utf-8")
-    assert json.loads(art_cu.manifest_path.read_text(encoding="utf-8"))["model_id"] == "toy_edge"
+    assert (
+        json.loads(art_cu.manifest_path.read_text(encoding="utf-8"))["model_id"]
+        == "toy_edge"
+    )
 
     art_cu_dense = cuda_export.compile_mlip_cuda_bundle(
         traced_dense,
@@ -894,7 +964,9 @@ def test_mlip_cuda_and_universal_export_codegen_manifests_and_cli(
         include_ptx=True,
         keep_sources=True,
     )
-    assert art_u.so_path.is_file() and art_u.cpp_path.is_file() and art_u.cu_path.is_file()
+    assert (
+        art_u.so_path.is_file() and art_u.cpp_path.is_file() and art_u.cu_path.is_file()
+    )
     assert "gqc_mlip_cuda_create" in art_u.cpp_path.read_text(encoding="utf-8")
     u_man = json.loads(art_u.manifest_path.read_text(encoding="utf-8"))
     assert u_man["model_id"] == "toy_univ"
@@ -932,7 +1004,9 @@ def test_mlip_cuda_and_universal_export_codegen_manifests_and_cli(
         mp.setattr(
             CudaCompilerAdapter,
             "compile_shared",
-            lambda *_a, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="nvcc boom"),
+            lambda *_a, **_kw: SimpleNamespace(
+                returncode=1, stdout="", stderr="nvcc boom"
+            ),
         )
         with pytest.raises(RuntimeError, match="nvcc"):
             cuda_export.compile_mlip_cuda_bundle(
@@ -954,9 +1028,13 @@ def test_mlip_cuda_and_universal_export_codegen_manifests_and_cli(
             )
 
     # 4. export_mlip_cuda / export_mlip_universal / CLI main() entrypoints
-    monkeypatch.setattr(cuda_export, "load_and_trace_mlip", lambda *_a, **_kw: (traced_edge, spec_edge))
     monkeypatch.setattr(
-        universal_export, "load_and_trace_mlip", lambda *_a, **_kw: (traced_edge, spec_edge)
+        cuda_export, "load_and_trace_mlip", lambda *_a, **_kw: (traced_edge, spec_edge)
+    )
+    monkeypatch.setattr(
+        universal_export,
+        "load_and_trace_mlip",
+        lambda *_a, **_kw: (traced_edge, spec_edge),
     )
     art_e_cu = cuda_export.export_mlip_cuda(
         tmp_path / "dummy.pt", tmp_path / "exp_cu", model_id="exp_cu"
