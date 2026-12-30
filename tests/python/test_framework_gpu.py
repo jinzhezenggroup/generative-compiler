@@ -107,6 +107,15 @@ def test_gpu_native_cuda_resident_and_dynamic_jit_parity(tmp_path: Path) -> None
         for k in ("r1", "r2"):
             assert_allclose_typed(got_nat[k], ref[k], rtol=1e-11, atol=1e-11)
 
+    feeds2 = {"x": rng.normal(size=(6, 64)), "y": rng.normal(size=(6, 64))}
+    ref2 = execute(prog, feeds2).outputs
+    with PreparedCuda(plan, art_nat, execution_mode="cuda-graph") as graph_cu:
+        got_g1 = graph_cu.execute(feeds).outputs
+        got_g2 = graph_cu.execute(feeds2).outputs
+        for k in ("r1", "r2"):
+            assert_allclose_typed(got_g1[k], ref[k], rtol=1e-11, atol=1e-11)
+            assert_allclose_typed(got_g2[k], ref2[k], rtol=1e-11, atol=1e-11)
+
     art_res = compile_resident(plan, compiler, tmp_path / "res_cu")
     with PreparedResident(plan, art_res) as res_cu:
         res_cu.upload(feeds)
@@ -143,3 +152,122 @@ def test_gpu_native_cuda_resident_and_dynamic_jit_parity(tmp_path: Path) -> None
         np.add.at(en_r, ei_v[1], np.sum(rij_r * rij_r, axis=-1))
         assert_allclose_typed(got_d["e_node"], en_r, rtol=1e-12, atol=1e-12)
         assert_allclose_typed(got_d["energy"], np.sum(en_r), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.gpu
+def test_gpu_shared_streamed_general_transpose_and_bilinear_scatter_parity(tmp_path: Path) -> None:
+    """Verify _shared_streamed_kernel, _general_transpose_kernel, and fused BSS CUDA JIT on real GPU."""
+    target = _detect_cuda_target()
+    if target is None:
+        pytest.skip("Real CUDA GPU / nvcc unavailable on this host")
+    nvcc = _resolve_nvcc()
+    assert nvcc is not None
+
+    from framework import build_bilinear_spline_scatter_program
+    from generative_compiler.tensor import (
+        Index,
+        IndexSpace,
+        TensorSpec,
+        input_tensor,
+        multiply,
+        reduce_sum,
+        transpose,
+    )
+
+    rng = np.random.default_rng(910)
+    target_info = cuda_target_info(target)
+    compiler = CudaCompilerAdapter(Path(nvcc), target_info)
+
+    # 1. Shared streamed reduction kernel + general transpose (tile=16 and tile=32)
+    sp4 = IndexSpace("s4", "matrix", 4)
+    sp16 = IndexSpace("s16", "matrix", 16)
+    sp32 = IndexSpace("s32", "matrix", 32)
+    x = input_tensor("x", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
+    y = input_tensor("y", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
+    wa = input_tensor("wa", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
+    wb = input_tensor("wb", TensorSpec((Index("o", sp4), Index("r", sp32)), dtype="float64", role="input"))
+    shared = multiply(x, y)
+    prog_sh = Program({"r1": reduce_sum(multiply(shared, wa), (1,)), "r2": reduce_sum(multiply(shared, wb), (1,))})
+    feeds_sh = {nm: rng.normal(size=(4, 32)) for nm in ("x", "y", "wa", "wb")}
+    ref_sh = execute(prog_sh, feeds_sh).outputs
+    plan_sh = plan_cuda(
+        prog_sh,
+        target_info,
+        schedule=TensorSchedule(threads=128, stream_reductions=True, shared_streamed_reductions=True, reduction_unroll=2),
+    )
+    with PreparedCuda(plan_sh, compile_cuda(plan_sh, compiler, tmp_path / "sh_cu")) as pc_sh:
+        got_sh = pc_sh.execute(feeds_sh).outputs
+        for k in ("r1", "r2"):
+            assert_allclose_typed(got_sh[k], ref_sh[k], rtol=1e-11, atol=1e-11)
+
+    t16 = input_tensor("t16", TensorSpec((Index("a", sp16), Index("b", sp4), Index("c", sp16)), dtype="float64", role="input"))
+    t32 = input_tensor("t32", TensorSpec((Index("a", sp32), Index("b", sp4), Index("c", sp32)), dtype="float64", role="input"))
+    prog_tr = Program({"y16": transpose(t16, (2, 1, 0)), "y32": transpose(t32, (2, 1, 0))})
+    feeds_tr = {"t16": rng.normal(size=(16, 4, 16)), "t32": rng.normal(size=(32, 4, 32))}
+    ref_tr = execute(prog_tr, feeds_tr).outputs
+    plan_tr = plan_cuda(prog_tr, target_info, schedule=TensorSchedule(views=False))
+    with PreparedCuda(plan_tr, compile_cuda(plan_tr, compiler, tmp_path / "tr_cu")) as pc_tr:
+        got_tr = pc_tr.execute(feeds_tr).outputs
+        for k in ("y16", "y32"):
+            assert_allclose_typed(got_tr[k], ref_tr[k], rtol=1e-12, atol=1e-12)
+
+    # 2. Fused Bilinear-Spline-Scatter dynamic CUDA JIT (FP32 dynamic H_table) across runtime (N, E) shapes
+    prog_bss, dyn_bss, idx_bss = build_bilinear_spline_scatter_program(
+        dtype="float32",
+        n_atoms=5,
+        n_edges=11,
+        n_l=2,
+        n_m=4,
+        n_c=64,
+        l_map=(0, 1, 1, 1),
+        dynamic_h=True,
+        dacc_layout="contiguous",
+    )
+    runner_bss = compile_and_load(
+        prog_bss,
+        backend="cuda",
+        target=target,
+        dynamic_axes=dyn_bss,
+        symbol_order=("N", "E"),
+        index_target_symbols=idx_bss,
+        cache_dir=str(tmp_path / "bss_cu"),
+    )
+    assert runner_bss.manifest.get("bilinear_spline_scatter_count") == 1
+    # Verify exact match against reference interpreter at trace shape (5, 11)
+    feeds_bss = {
+        "x": rng.uniform(0.2, 6.5, size=(11,)).astype(np.float32),
+        "basis": rng.normal(size=(11, 4)).astype(np.float32),
+        "dst_idx": rng.integers(0, 5, size=(11,), dtype=np.int64),
+        "h_idx": rng.integers(0, 5, size=(11,), dtype=np.int64),
+        "h_table": rng.normal(size=(5, 64)).astype(np.float32),
+        "bar_acc_out": rng.normal(size=(5, 4, 64)).astype(np.float32),
+    }
+    ref_bss = execute(prog_bss, feeds_bss).outputs
+    got_bss = runner_bss.run(feeds_bss)
+    for k in ("acc_out", "bar_x", "bar_basis", "bar_h_table"):
+        assert_allclose_typed(got_bss[k], ref_bss[k], rtol=1e-4, atol=1e-4)
+
+    # Also verify exact numerical parity at distinct runtime shape (8, 17)
+    prog_bss2, _, _ = build_bilinear_spline_scatter_program(
+        dtype="float32",
+        n_atoms=8,
+        n_edges=17,
+        n_l=2,
+        n_m=4,
+        n_c=64,
+        l_map=(0, 1, 1, 1),
+        dynamic_h=True,
+        dacc_layout="contiguous",
+    )
+    feeds_bss2 = {
+        "x": rng.uniform(0.2, 6.5, size=(17,)).astype(np.float32),
+        "basis": rng.normal(size=(17, 4)).astype(np.float32),
+        "dst_idx": rng.integers(0, 8, size=(17,), dtype=np.int64),
+        "h_idx": rng.integers(0, 8, size=(17,), dtype=np.int64),
+        "h_table": rng.normal(size=(8, 64)).astype(np.float32),
+        "bar_acc_out": rng.normal(size=(8, 4, 64)).astype(np.float32),
+    }
+    ref_bss2 = execute(prog_bss2, feeds_bss2).outputs
+    got_bss2 = runner_bss.run(feeds_bss2)
+    for k in ("acc_out", "bar_x", "bar_basis", "bar_h_table"):
+        assert_allclose_typed(got_bss2[k], ref_bss2[k], rtol=1e-4, atol=1e-4)
