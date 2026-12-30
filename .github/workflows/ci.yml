@@ -17,6 +17,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-suffix: core-py3.13
+
+      - name: Install package and dev dependencies
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Ruff lint check
+        run: ruff check python tests docs tools
+
+      - name: Pyright static type check
+        run: pyright
+
+      - name: Repository hygiene, wheel assets, and compiler boundaries
+        run: |
+          python tools/check_repo_hygiene.py
+          python tools/check_wheel_jit_assets.py
+          python tools/check_compiler_boundaries.py
+
   lint-and-test:
     runs-on: ubuntu-latest
     strategy:
@@ -47,21 +78,6 @@ jobs:
 
       - name: Install package and dev dependencies
         run: uv pip install --system -e ".[dev]"
-
-      - name: Ruff lint check
-        if: matrix.python-version == '3.13'
-        run: ruff check python tests docs tools
-
-      - name: Pyright static type check
-        if: matrix.python-version == '3.13'
-        run: pyright
-
-      - name: Repository hygiene, wheel assets, and compiler boundaries
-        if: matrix.python-version == '3.13'
-        run: |
-          python tools/check_repo_hygiene.py
-          python tools/check_wheel_jit_assets.py
-          python tools/check_compiler_boundaries.py
 
       - name: Cache native JIT and sccache artifacts
         uses: actions/cache@v4
@@ -97,6 +113,27 @@ jobs:
 
   frontend-tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: torch-core
+            run_smoke: true
+            tests: >-
+              tests/python/test_torch_compile_native.py
+              tests/python/test_torch_fx_backend.py
+              tests/python/test_torch_fx_mlip_export.py
+              tests/python/test_original_compiler_passes.py
+              tests/python/test_conv_nd_primitive.py
+              tests/python/test_framework_deep_frontends.py
+          - shard: jax-and-fuzz
+            run_smoke: false
+            tests: >-
+              tests/python/test_jax_jaxpr_mlip_export.py
+              tests/python/test_framework_op_matrix.py
+              tests/python/test_framework_property_fuzz.py
+              tests/python/test_fft_primitive.py
+              tests/python/test_linalg_primitives.py
     env:
       GENERATIVE_COMPILER_JIT_CACHE_DIR: /tmp/gc-jit-cache
       GENERATIVEQC_JIT_SCCACHE_ROOT: /tmp/gc-sccache-jit
@@ -124,6 +161,7 @@ jobs:
           uv pip install --system jax jaxlib -e ".[dev]"
 
       - name: Verify frontend imports and torch.compile backend registration
+        if: matrix.run_smoke
         run: |
           python - <<'PYEOF'
           import jax
@@ -140,38 +178,29 @@ jobs:
           path: |
             ${{ env.GENERATIVE_COMPILER_JIT_CACHE_DIR }}
             ${{ env.GENERATIVEQC_JIT_SCCACHE_ROOT }}
-          key: native-jit-${{ runner.os }}-frontend-py3.12-${{ hashFiles('python/generative_compiler/tensor/*.py', 'python/generative_compiler/common/compiler_cache.py', 'src/tensor/**', 'include/**') }}
+          key: native-jit-${{ runner.os }}-frontend-${{ matrix.shard }}-py3.12-${{ hashFiles('python/generative_compiler/tensor/*.py', 'python/generative_compiler/common/compiler_cache.py', 'src/tensor/**', 'include/**') }}
           restore-keys: |
-            native-jit-${{ runner.os }}-frontend-py3.12-
+            native-jit-${{ runner.os }}-frontend-${{ matrix.shard }}-py3.12-
 
-      - name: Run PyTorch and JAX frontend regression suites with coverage
+      - name: Run PyTorch and JAX frontend regression suites with coverage (${{ matrix.shard }})
         run: |
           python -m pytest -n auto --dist worksteal -q -rs \
             --cov=generative_compiler \
             --cov-branch \
-            --cov-report=xml:coverage-python-frontend.xml \
+            --cov-report=xml:coverage-python-frontend-${{ matrix.shard }}.xml \
             --cov-report=term-missing:skip-covered \
-            tests/python/test_torch_compile_native.py \
-            tests/python/test_torch_fx_backend.py \
-            tests/python/test_torch_fx_mlip_export.py \
-            tests/python/test_jax_jaxpr_mlip_export.py \
-            tests/python/test_framework_op_matrix.py \
-            tests/python/test_framework_deep_frontends.py \
-            tests/python/test_framework_property_fuzz.py \
-            tests/python/test_original_compiler_passes.py \
-            tests/python/test_conv_nd_primitive.py \
-            tests/python/test_fft_primitive.py \
-            tests/python/test_linalg_primitives.py
+            ${{ matrix.tests }}
 
       - name: Upload Python frontend coverage artifact
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-python-frontend
-          path: coverage-python-frontend.xml
+          name: coverage-python-frontend-${{ matrix.shard }}
+          path: coverage-python-frontend-${{ matrix.shard }}.xml
           if-no-files-found: error
           retention-days: 7
 
       - name: Reproducible benchmark smoke and execution-path check
+        if: matrix.run_smoke
         run: |
           python benchmarks/reproducible_compiler_bench.py --quick --json-out /tmp/gc_bench_ci.json
           python - <<'PYEOF'
@@ -281,15 +310,23 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: coverage-python-frontend
+          pattern: coverage-python-frontend-*
+          merge-multiple: true
           path: coverage/python-frontend
 
-      - name: Upload Python frontend coverage to Codecov
+      - name: Collect Python frontend coverage XML files
+        id: collect_py_frontend
         if: ${{ !cancelled() && steps.download_py_frontend.outcome == 'success' }}
+        run: |
+          files=$(find coverage/python-frontend -maxdepth 1 -name 'coverage-python-frontend-*.xml' | sort | paste -sd, -)
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Python frontend coverage to Codecov
+        if: ${{ !cancelled() && steps.collect_py_frontend.outputs.files != '' }}
         continue-on-error: true
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
         with:
-          files: coverage/python-frontend/coverage-python-frontend.xml
+          files: ${{ steps.collect_py_frontend.outputs.files }}
           flags: python-frontend
           name: generative-compiler-python-frontend
           disable_search: true
