@@ -36,6 +36,7 @@ FORBIDDEN_COMMON_IMPORTS = frozenset(
         "generative_compiler.mlip",
         "torch",
         "jax",
+        "tensorflow",
         "pyscf",
         "cupy",
     }
@@ -100,7 +101,7 @@ def _check_lightweight_import() -> list[str]:
         "import sys\n"
         "import generative_compiler\n"
         "import generative_compiler.rules\n"
-        "bad = [m for m in ('numpy', 'torch', 'jax', 'pyscf', 'cupy') if m in sys.modules]\n"
+        "bad = [m for m in ('numpy', 'torch', 'jax', 'tensorflow', 'pyscf', 'cupy') if m in sys.modules]\n"
         "assert not bad, f'unexpected heavy imports on package import: {bad}'\n"
     )
     env = os.environ.copy()

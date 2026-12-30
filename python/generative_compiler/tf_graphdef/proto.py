@@ -214,30 +214,42 @@ class TfGraphDef:
         visiting: set[str] = set()
         order: list[TfNodeDef] = []
 
-        def _visit(node_name: str) -> None:
-            if node_name in visited:
-                return
-            if node_name in visiting:
-                raise ValueError(
-                    f"Cycle detected in TensorFlow GraphDef at node {node_name!r}"
-                )
-            node = by_name.get(node_name)
-            if node is None:
-                raise KeyError(
-                    f"TensorFlow GraphDef references missing node {node_name!r}"
-                )
-            visiting.add(node_name)
-            if node_name not in stop_nodes:
-                for raw_inp in node.inputs:
-                    src_name, _ = parse_tensor_name(raw_inp)
-                    _visit(src_name)
-            visiting.remove(node_name)
-            visited.add(node_name)
-            order.append(node)
-
+        # Iterative post-order DFS avoids Python RecursionError on deep graphs (>1000 ops).
         for out in output_names:
-            out_node, _ = parse_tensor_name(out)
-            _visit(out_node)
+            root_name, _ = parse_tensor_name(out)
+            if root_name in visited:
+                continue
+            stack: list[tuple[str, bool]] = [(root_name, False)]
+            while stack:
+                nm, expanded = stack.pop()
+                if expanded:
+                    visiting.discard(nm)
+                    if nm not in visited:
+                        visited.add(nm)
+                        order.append(by_name[nm])
+                    continue
+                if nm in visited:
+                    continue
+                if nm in visiting:
+                    raise ValueError(
+                        f"Cycle detected in TensorFlow GraphDef at node {nm!r}"
+                    )
+                node = by_name.get(nm)
+                if node is None:
+                    raise KeyError(
+                        f"TensorFlow GraphDef references missing node {nm!r}"
+                    )
+                visiting.add(nm)
+                stack.append((nm, True))
+                if nm not in stop_nodes:
+                    for raw_inp in reversed(node.inputs):
+                        src_name, _ = parse_tensor_name(raw_inp)
+                        if src_name in visiting:
+                            raise ValueError(
+                                f"Cycle detected in TensorFlow GraphDef at node {src_name!r}"
+                            )
+                        if src_name not in visited:
+                            stack.append((src_name, False))
         return order
 
 
@@ -246,7 +258,7 @@ def parse_tensor_name(spec: str) -> tuple[str, int]:
     s = spec.lstrip("^")
     if ":" in s:
         name, idx_str = s.rsplit(":", 1)
-        if idx_str.isdigit():
+        if idx_str.isascii() and idx_str.isdigit():
             return name, int(idx_str)
     return s, 0
 
@@ -394,6 +406,10 @@ def _broadcast_tf_values(
     if expected == 0:
         return np.empty(shape, dtype=vals.dtype)
     if vals.size == 0:
+        if vals.dtype == object:
+            out = np.empty(expected, dtype=object)
+            out[:] = b""
+            return out.reshape(shape)
         return np.zeros(shape, dtype=vals.dtype)
     if vals.size == 1:
         return np.full(shape, vals.item(), dtype=vals.dtype)
@@ -566,11 +582,25 @@ def _parse_tensor_proto(buf: memoryview, start: int, end: int) -> np.ndarray:
     return np.zeros(dims, dtype=np_dt)
 
 
-def _parse_name_attr_list_name(buf: memoryview, start: int, end: int) -> str:
+def _parse_name_attr_list(
+    buf: memoryview, start: int, end: int
+) -> tuple[str, dict[str, TfAttrValue]]:
+    name = ""
+    attrs: dict[str, TfAttrValue] = {}
     for fnum, wt, s, e in _iter_fields(buf, start, end):
         if fnum == 1 and wt == 2:
-            return bytes(buf[s:e]).decode("utf-8")
-    return ""
+            name = bytes(buf[s:e]).decode("utf-8")
+        elif fnum == 2 and wt == 2:
+            k = ""
+            v = TfAttrValue("empty", None)
+            for mf, mwt, ms, me in _iter_fields(buf, s, e):
+                if mf == 1 and mwt == 2:
+                    k = bytes(buf[ms:me]).decode("utf-8")
+                elif mf == 2 and mwt == 2:
+                    v = _parse_attr_value(buf, ms, me)
+            if k:
+                attrs[k] = v
+    return name, attrs
 
 
 def _parse_list_value(buf: memoryview, start: int, end: int) -> TfAttrValue:
@@ -581,7 +611,7 @@ def _parse_list_value(buf: memoryview, start: int, end: int) -> TfAttrValue:
     t_list: list[int] = []
     sh_list: list[TfTensorShape] = []
     ten_list: list[np.ndarray] = []
-    fn_list: list[str] = []
+    fn_list: list[tuple[str, dict[str, TfAttrValue]]] = []
 
     for fnum, wt, s, e in _iter_fields(buf, start, end):
         if fnum == 2 and wt == 2:
@@ -611,7 +641,7 @@ def _parse_list_value(buf: memoryview, start: int, end: int) -> TfAttrValue:
         elif fnum == 8 and wt == 2:
             ten_list.append(_parse_tensor_proto(buf, s, e))
         elif fnum == 9 and wt == 2:
-            fn_list.append(_parse_name_attr_list_name(buf, s, e))
+            fn_list.append(_parse_name_attr_list(buf, s, e))
 
     for kind, lst in (
         ("list_i", i_list),
@@ -649,7 +679,7 @@ def _parse_attr_value(buf: memoryview, start: int, end: int) -> TfAttrValue:
         if fnum == 9 and wt == 2:
             return TfAttrValue("placeholder", bytes(buf[s:e]).decode("utf-8"))
         if fnum == 10 and wt == 2:
-            return TfAttrValue("func", _parse_name_attr_list_name(buf, s, e))
+            return TfAttrValue("func", _parse_name_attr_list(buf, s, e))
     return TfAttrValue("empty", None)
 
 
@@ -815,9 +845,15 @@ def _encode_len_delim(field_num: int, payload: bytes) -> bytes:
     return _encode_tag(field_num, 2) + _encode_varint(len(payload)) + payload
 
 
-def _encode_tensor_shape(shape: tuple[int, ...]) -> bytes:
+def _encode_tensor_shape(shape: TfTensorShape | tuple[int, ...]) -> bytes:
+    if isinstance(shape, TfTensorShape):
+        if shape.unknown_rank:
+            return _encode_tag(3, 0) + _encode_varint(1)
+        dims = shape.dims
+    else:
+        dims = shape
     parts: list[bytes] = []
-    for d in shape:
+    for d in dims:
         dim_msg = _encode_tag(1, 0) + _encode_varint(int(d))
         parts.append(_encode_len_delim(2, dim_msg))
     return b"".join(parts)
@@ -827,7 +863,7 @@ def _encode_tensor_proto(arr: np.ndarray) -> bytes:
     arr_np = np.asarray(arr)
     if arr_np.ndim > 0:
         arr_np = np.ascontiguousarray(arr_np)
-    if arr_np.dtype == object:
+    if arr_np.dtype == object or arr_np.dtype.kind in ("S", "U"):
         tf_dt = TfDataType.DT_STRING
         parts = [
             _encode_tag(1, 0) + _encode_varint(int(tf_dt)),
@@ -837,7 +873,8 @@ def _encode_tensor_proto(arr: np.ndarray) -> bytes:
             b = item.encode("utf-8") if isinstance(item, str) else bytes(item)
             parts.append(_encode_len_delim(8, b))
         return b"".join(parts)
-    tf_dt = _NP_DTYPE_TO_TF[arr_np.dtype]
+    native_dt = arr_np.dtype.newbyteorder("=")
+    tf_dt = _NP_DTYPE_TO_TF[native_dt]
     le_dt = _TF_DTYPE_TO_NP[tf_dt]
     content = (
         arr_np.astype(le_dt, copy=False).tobytes()
@@ -853,6 +890,20 @@ def _encode_tensor_proto(arr: np.ndarray) -> bytes:
     )
 
 
+def _encode_name_attr_list(val: str | tuple[str, typing.Mapping[str, TfAttrValue]]) -> bytes:
+    if isinstance(val, str):
+        fn_name, fn_attrs = val, {}
+    else:
+        fn_name, fn_attrs = val
+    parts = [_encode_len_delim(1, fn_name.encode("utf-8"))]
+    for k, av in fn_attrs.items():
+        entry = _encode_len_delim(1, k.encode("utf-8")) + _encode_len_delim(
+            2, _encode_attr_value(av)
+        )
+        parts.append(_encode_len_delim(2, entry))
+    return b"".join(parts)
+
+
 def _encode_attr_value(av: TfAttrValue) -> bytes:
     if av.kind == "s":
         b = av.value.encode("utf-8") if isinstance(av.value, str) else bytes(av.value)
@@ -866,10 +917,18 @@ def _encode_attr_value(av: TfAttrValue) -> bytes:
     if av.kind == "type":
         return _encode_tag(6, 0) + _encode_varint(int(av.value))
     if av.kind == "shape":
-        sh = av.value if isinstance(av.value, TfTensorShape) else TfTensorShape(tuple(av.value))
-        return _encode_len_delim(7, _encode_tensor_shape(sh.dims))
+        sh = (
+            av.value
+            if isinstance(av.value, TfTensorShape)
+            else TfTensorShape(tuple(av.value))
+        )
+        return _encode_len_delim(7, _encode_tensor_shape(sh))
     if av.kind == "tensor":
         return _encode_len_delim(8, _encode_tensor_proto(np.asarray(av.value)))
+    if av.kind == "placeholder":
+        return _encode_len_delim(9, str(av.value).encode("utf-8"))
+    if av.kind == "func":
+        return _encode_len_delim(10, _encode_name_attr_list(av.value))
     if av.kind == "list_i":
         packed = b"".join(_encode_varint(int(v)) for v in av.value)
         return _encode_len_delim(1, _encode_len_delim(3, packed))
@@ -893,10 +952,20 @@ def _encode_attr_value(av: TfAttrValue) -> bytes:
             _encode_len_delim(
                 7,
                 _encode_tensor_shape(
-                    v.dims if isinstance(v, TfTensorShape) else tuple(v)
+                    v if isinstance(v, TfTensorShape) else TfTensorShape(tuple(v))
                 ),
             )
             for v in av.value
+        )
+        return _encode_len_delim(1, inner)
+    if av.kind == "list_tensor":
+        inner = b"".join(
+            _encode_len_delim(8, _encode_tensor_proto(np.asarray(v))) for v in av.value
+        )
+        return _encode_len_delim(1, inner)
+    if av.kind == "list_func":
+        inner = b"".join(
+            _encode_len_delim(9, _encode_name_attr_list(v)) for v in av.value
         )
         return _encode_len_delim(1, inner)
     if av.kind == "list_empty":
@@ -906,24 +975,49 @@ def _encode_attr_value(av: TfAttrValue) -> bytes:
     raise ValueError(f"Unsupported TfAttrValue kind for encoding: {av.kind!r}")
 
 
+def _encode_node_def(node: TfNodeDef) -> bytes:
+    parts = [
+        _encode_len_delim(1, node.name.encode("utf-8")),
+        _encode_len_delim(2, node.op.encode("utf-8")),
+    ]
+    for inp in node.inputs:
+        parts.append(_encode_len_delim(3, inp.encode("utf-8")))
+    for cinp in node.control_inputs:
+        parts.append(_encode_len_delim(3, f"^{cinp}".encode()))
+    if node.device:
+        parts.append(_encode_len_delim(4, node.device.encode("utf-8")))
+    for k, av in node.attrs.items():
+        entry = _encode_len_delim(1, k.encode("utf-8")) + _encode_len_delim(
+            2, _encode_attr_value(av)
+        )
+        parts.append(_encode_len_delim(5, entry))
+    return b"".join(parts)
+
+
+def _encode_function_def(fn: TfFunctionDef) -> bytes:
+    sig_parts = [_encode_len_delim(1, fn.name.encode("utf-8"))]
+    for arg in fn.input_args:
+        sig_parts.append(_encode_len_delim(2, _encode_len_delim(1, arg.encode("utf-8"))))
+    for arg in fn.output_args:
+        sig_parts.append(_encode_len_delim(3, _encode_len_delim(1, arg.encode("utf-8"))))
+    parts = [_encode_len_delim(1, b"".join(sig_parts))]
+    for nd in fn.nodes:
+        parts.append(_encode_len_delim(3, _encode_node_def(nd)))
+    for rk, rv in fn.ret.items():
+        entry = _encode_len_delim(1, rk.encode("utf-8")) + _encode_len_delim(
+            2, rv.encode("utf-8")
+        )
+        parts.append(_encode_len_delim(4, entry))
+    return b"".join(parts)
+
+
 def encode_graph_def(graph: TfGraphDef) -> bytes:
     """Serialize a :class:`TfGraphDef` back to standard TensorFlow protobuf bytes."""
-    node_msgs: list[bytes] = []
-    for node in graph.nodes:
-        parts = [
-            _encode_len_delim(1, node.name.encode("utf-8")),
-            _encode_len_delim(2, node.op.encode("utf-8")),
+    msgs: list[bytes] = [_encode_len_delim(1, _encode_node_def(n)) for n in graph.nodes]
+    if graph.functions:
+        lib_parts = [
+            _encode_len_delim(1, _encode_function_def(fn))
+            for fn in graph.functions.values()
         ]
-        for inp in node.inputs:
-            parts.append(_encode_len_delim(3, inp.encode("utf-8")))
-        for cinp in node.control_inputs:
-            parts.append(_encode_len_delim(3, f"^{cinp}".encode()))
-        if node.device:
-            parts.append(_encode_len_delim(4, node.device.encode("utf-8")))
-        for k, av in node.attrs.items():
-            entry = _encode_len_delim(1, k.encode("utf-8")) + _encode_len_delim(
-                2, _encode_attr_value(av)
-            )
-            parts.append(_encode_len_delim(5, entry))
-        node_msgs.append(_encode_len_delim(1, b"".join(parts)))
-    return b"".join(node_msgs)
+        msgs.append(_encode_len_delim(2, b"".join(lib_parts)))
+    return b"".join(msgs)

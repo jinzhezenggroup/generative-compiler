@@ -1657,6 +1657,31 @@ class ArrayApiTracer:
                 )
             cur_x = x
             cur_shp = typing.cast("typing.Any", cur_x).shape
+            if isinstance(cur_x, _DeferredPairIndex):
+                eff_reps = (
+                    (1,) * (len(cur_shp) - len(rep_tuple)) + rep_tuple
+                    if len(rep_tuple) < len(cur_shp)
+                    else rep_tuple
+                )
+                padded_shp = (
+                    (1,) * (len(eff_reps) - len(cur_shp))
+                    + tuple(int(d) for d in cur_shp)
+                    if len(eff_reps) > len(cur_shp)
+                    else tuple(int(d) for d in cur_shp)
+                )
+                out_shape = tuple(
+                    int(d) * int(r) for d, r in zip(padded_shp, eff_reps, strict=True)
+                )
+                return _DeferredPairIndex(
+                    i_idx=self.tile(cur_x.i_idx, eff_reps),
+                    j_idx=(
+                        None
+                        if cur_x.j_idx is None
+                        else self.tile(cur_x.j_idx, eff_reps)
+                    ),
+                    stride=cur_x.stride,
+                    shape=out_shape,
+                )
             if len(rep_tuple) > len(cur_shp):
                 pad = (1,) * (len(rep_tuple) - len(cur_shp))
                 cur_x = self.reshape(cur_x, pad + tuple(int(d) for d in cur_shp))
@@ -1666,17 +1691,6 @@ class ArrayApiTracer:
             out_shape = tuple(
                 int(d) * int(r) for d, r in zip(cur_shp, rep_tuple, strict=True)
             )
-            if isinstance(cur_x, _DeferredPairIndex):
-                return _DeferredPairIndex(
-                    i_idx=self.tile(cur_x.i_idx, rep_tuple),
-                    j_idx=(
-                        None
-                        if cur_x.j_idx is None
-                        else self.tile(cur_x.j_idx, rep_tuple)
-                    ),
-                    stride=cur_x.stride,
-                    shape=out_shape,
-                )
             return _DeferredIntTile(base=cur_x, reps=rep_tuple, shape=out_shape)
         val = self._as_vibe(x)
         if val.dtype == "int64" and id(val.node) in self._const_int_arrays:

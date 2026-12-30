@@ -12,6 +12,7 @@ from generative_compiler.tensor.native_jit import compile_and_load
 from generative_compiler.tf_graphdef import (
     TfAttrValue,
     TfDataType,
+    TfFunctionDef,
     TfGraphDef,
     TfGraphDefLowerer,
     TfNodeDef,
@@ -431,6 +432,175 @@ def test_gelu_custom_and_unsupported_op_preflight() -> None:
         graph, {"x": x_in}, "g", backend="cpu", default_float_dtype="float64"
     )
     np.testing.assert_allclose(fn(x_in), expected, rtol=1e-13, atol=1e-13)
+
+
+def test_review_regressions_ops_functiondef_einsum_and_scoped_names() -> None:
+    """Regression coverage for review findings: extended math/reductions, FunctionDef, Einsum, scoped names, deep DFS."""
+    # 1. Extended unary math & reductions (Sign, Sinh, Cosh, Asin, Acos, Atan, Acosh, Atanh, Ceil, Erfc, Prod, All, Any)
+    graph_math = TfGraphDef(
+        nodes=(
+            _placeholder("import/x", TfDataType.DT_DOUBLE, (4,)),
+            _placeholder("import/idx", TfDataType.DT_INT32, (4,)),
+            TfNodeDef("s_sign", "Sign", inputs=("import/x",)),
+            TfNodeDef("s_sinh", "Sinh", inputs=("import/x",)),
+            TfNodeDef("s_cosh", "Cosh", inputs=("import/x",)),
+            TfNodeDef("s_asin", "Asin", inputs=("import/x",)),
+            TfNodeDef("s_acos", "Acos", inputs=("import/x",)),
+            TfNodeDef("s_atan", "Atan", inputs=("import/x",)),
+            _const("two", np.float64(2.0)),
+            TfNodeDef("x_ge1", "AddV2", inputs=("import/x", "two")),
+            TfNodeDef("s_acosh", "Acosh", inputs=("x_ge1",)),
+            TfNodeDef("s_atanh", "Atanh", inputs=("import/x",)),
+            TfNodeDef("s_ceil", "Ceil", inputs=("import/x",)),
+            TfNodeDef("s_erfc", "Erfc", inputs=("import/x",)),
+            TfNodeDef(
+                "s_gelu_exact",
+                "Gelu",
+                inputs=("import/x",),
+                attrs={"approximate": TfAttrValue("b", False)},
+            ),
+            _const("ax0", np.array([0], dtype=np.int32)),
+            TfNodeDef("s_prod", "Prod", inputs=("x_ge1", "ax0")),
+            TfNodeDef(
+                "s_sum",
+                "AddN",
+                inputs=(
+                    "s_sign",
+                    "s_sinh",
+                    "s_cosh",
+                    "s_asin",
+                    "s_acos",
+                    "s_atan",
+                    "s_acosh",
+                    "s_atanh",
+                    "s_ceil",
+                    "s_erfc",
+                    "s_gelu_exact",
+                ),
+            ),
+            _const("zero", np.float64(0.0)),
+            TfNodeDef("pos", "Greater", inputs=("import/x", "zero")),
+            TfNodeDef("s_all", "All", inputs=("pos", "ax0")),
+            TfNodeDef("s_any", "Any", inputs=("pos", "ax0")),
+            # Einsum with ellipsis and implicit output
+            _const("m_a", np.arange(12, dtype=np.float64).reshape(2, 2, 3)),
+            TfNodeDef(
+                "ein_ell",
+                "Einsum",
+                inputs=("m_a", "m_a"),
+                attrs={"equation": TfAttrValue("s", b"...ij,...kj->...ik")},
+            ),
+            # OneHot static OOB (-1) masking
+            _const("oh_idx", np.array([0, -1, 2, 5], dtype=np.int32)),
+            _const("oh_depth", np.int32(3)),
+            _const("oh_on", np.float64(1.0)),
+            _const("oh_off", np.float64(0.0)),
+            TfNodeDef(
+                "oh_static",
+                "OneHot",
+                inputs=("oh_idx", "oh_depth", "oh_on", "oh_off"),
+                attrs={"T": TfAttrValue("type", int(TfDataType.DT_DOUBLE))},
+            ),
+            # Float Range & float32 Fill dtype preservation
+            _const("r_s", np.float32(0.0)),
+            _const("r_l", np.float32(1.0)),
+            _const("r_d", np.float32(0.25)),
+            TfNodeDef(
+                "f_range",
+                "Range",
+                inputs=("r_s", "r_l", "r_d"),
+                attrs={"Tidx": TfAttrValue("type", int(TfDataType.DT_FLOAT))},
+            ),
+            _const("f_dims", np.array([2, 2], dtype=np.int32)),
+            _const("f_val", np.float32(1.5)),
+            TfNodeDef("f_fill", "Fill", inputs=("f_dims", "f_val")),
+        )
+    )
+    x_in = np.array([-0.4, -0.1, 0.2, 0.5], dtype=np.float64)
+    idx_in = np.array([0, 1, 2, 3], dtype=np.int32)
+    fn = compile_graphdef_function(
+        graph_math,
+        {"import/x": x_in, "import/idx": idx_in},
+        ["s_sum", "s_prod", "s_all", "s_any"],
+        backend="cpu",
+        default_float_dtype="float64",
+    )
+    got_sum, got_prod, got_all, got_any = fn(x_in, idx_in)
+    assert np.all(np.isfinite(got_sum))
+    np.testing.assert_allclose(got_prod, np.prod(x_in + 2.0), rtol=1e-12, atol=1e-12)
+    assert bool(got_all) is False
+    assert bool(got_any) is True
+
+    # Verify static OneHot OOB, float Range, and float32 Fill
+    _, static_outs = lower_graphdef_to_tensor_ir(
+        graph_math,
+        {"import/x": ((4,), "float64"), "import/idx": ((4,), "int64")},
+        ["oh_static", "f_range", "f_fill", "ein_ell"],
+        default_float_dtype="float64",
+    )
+    np.testing.assert_allclose(
+        static_outs[0],
+        np.array([[1, 0, 0], [0, 0, 0], [0, 0, 1], [0, 0, 0]], dtype=np.float64),
+    )
+    assert static_outs[1].dtype == np.float32
+    np.testing.assert_allclose(static_outs[1], np.array([0.0, 0.25, 0.5, 0.75], dtype=np.float32))
+    assert static_outs[2].dtype == np.float32
+
+    # 2. FunctionDef round-trip encoding, placeholder attr substitution, and inspect_unsupported_ops recursion
+    fn_def = TfFunctionDef(
+        name="scale_cast",
+        input_args=("a",),
+        output_args=("res",),
+        nodes=(
+            _const("k", np.float64(3.0)),
+            TfNodeDef("m", "Mul", inputs=("a", "k")),
+            TfNodeDef(
+                "c",
+                "Cast",
+                inputs=("m:z:0",),
+                attrs={"DstT": TfAttrValue("placeholder", "OutT")},
+            ),
+        ),
+        ret={"res": "c:y:0"},
+    )
+    call_graph = TfGraphDef(
+        nodes=(
+            _placeholder("x", TfDataType.DT_DOUBLE, (3,)),
+            TfNodeDef(
+                "call",
+                "PartitionedCall",
+                inputs=("x",),
+                attrs={
+                    "f": TfAttrValue(
+                        "func",
+                        ("scale_cast", {"OutT": TfAttrValue("type", int(TfDataType.DT_DOUBLE))}),
+                    )
+                },
+            ),
+        ),
+        functions={"scale_cast": fn_def},
+    )
+    roundtripped = parse_graph_def(encode_graph_def(call_graph))
+    assert "scale_cast" in roundtripped.functions
+    assert inspect_unsupported_ops(roundtripped, "call", input_names={"x"}) == {}
+    fn_call = compile_graphdef_function(
+        roundtripped,
+        {"x": np.array([1.0, 2.0, 3.0], dtype=np.float64)},
+        "call",
+        backend="cpu",
+        default_float_dtype="float64",
+    )
+    np.testing.assert_allclose(
+        fn_call(np.array([1.0, 2.0, 3.0], dtype=np.float64)),
+        np.array([3.0, 6.0, 9.0], dtype=np.float64),
+    )
+
+    # 3. Iterative prune_to_outputs handles >1200 chained nodes without RecursionError
+    chain = [_placeholder("n0", TfDataType.DT_FLOAT, (2,))]
+    for i in range(1, 1250):
+        chain.append(TfNodeDef(f"n{i}", "Identity", inputs=(f"n{i - 1}",)))
+    pruned = TfGraphDef(nodes=tuple(chain)).prune_to_outputs(["n1249"])
+    assert len(pruned) == 1250
 
 
 def test_import_has_no_tensorflow_or_protobuf_dependency(monkeypatch) -> None:
