@@ -288,9 +288,9 @@ def compile_mlip_cuda_bundle(
     primary_arch = (
         min(
             canonical_archs,
-            key=lambda a: int(a.removeprefix("sm_"))
-            if a.removeprefix("sm_").isdigit()
-            else 80,
+            key=lambda a: (
+                int(a.removeprefix("sm_")) if a.removeprefix("sm_").isdigit() else 80
+            ),
         )
         if canonical_archs
         else "sm_80"
@@ -422,6 +422,13 @@ def compile_mlip_cuda_bundle(
                 "edge_demat_saved_bytes_per_edge": core_bundle.manifest.get(
                     "edge_demat_saved_bytes_per_edge", 0
                 ),
+                "edge_gemm_csr_fused": core_bundle.manifest.get(
+                    "edge_gemm_csr_fused", False
+                ),
+                "edge_gemm_csr_rejection_reason": core_bundle.manifest.get(
+                    "edge_gemm_csr_rejection_reason"
+                ),
+                "edge_gemm_csr_cost": core_bundle.manifest.get("edge_gemm_csr_cost"),
                 "bilinear_spline_scatter_count": core_bundle.manifest.get(
                     "bilinear_spline_scatter_count", 0
                 ),

@@ -44,7 +44,13 @@ from .cuda_resident_dynamic_plan import SymDim
 
 @dataclass(frozen=True)
 class EdgeDematCostDecision:
-    """Cost-model decision for E-axis dematerialization & symbolic rematerialization."""
+    """Cost-model decision for E-axis dematerialization & fused edge-GEMM-CSR lowering.
+
+    Tracks both global HBM savings and microarchitectural constraints (shared-memory
+    weight footprint, reverse-pass recomputation FLOPs, estimated per-thread register
+    pressure, warp occupancy, CSR row-length imbalance, and linear-reassociation
+    profitability) so fusion is only enabled when it beats the incumbent path.
+    """
 
     profitable: bool
     saved_e_slots: int
@@ -53,6 +59,38 @@ class EdgeDematCostDecision:
     bwd_edge_ops: int
     out_width: int
     rationale: str
+    rejection_reason: str | None = None
+    max_hidden_width: int = 0
+    weight_smem_bytes: int = 0
+    recompute_flops_per_edge: int = 0
+    total_gemm_flops_per_edge: int = 0
+    estimated_regs_per_thread: int = 0
+    estimated_occupancy: float = 1.0
+    csr_imbalance_factor: float = 1.0
+    linear_hoist_preferred: bool = False
+    net_benefit_score: float = 0.0
+
+    def to_manifest_dict(self) -> dict[str, typing.Any]:
+        """Serialize cost accounting fields into JSON-safe manifest metadata."""
+        return {
+            "profitable": bool(self.profitable),
+            "saved_e_slots": int(self.saved_e_slots),
+            "saved_bytes_per_edge": int(self.saved_bytes_per_edge),
+            "fwd_edge_ops": int(self.fwd_edge_ops),
+            "bwd_edge_ops": int(self.bwd_edge_ops),
+            "out_width": int(self.out_width),
+            "max_hidden_width": int(self.max_hidden_width),
+            "weight_smem_bytes": int(self.weight_smem_bytes),
+            "recompute_flops_per_edge": int(self.recompute_flops_per_edge),
+            "total_gemm_flops_per_edge": int(self.total_gemm_flops_per_edge),
+            "estimated_regs_per_thread": int(self.estimated_regs_per_thread),
+            "estimated_occupancy": round(float(self.estimated_occupancy), 4),
+            "csr_imbalance_factor": round(float(self.csr_imbalance_factor), 4),
+            "linear_hoist_preferred": bool(self.linear_hoist_preferred),
+            "net_benefit_score": round(float(self.net_benefit_score), 4),
+            "rejection_reason": self.rejection_reason,
+            "rationale": self.rationale,
+        }
 
 
 @dataclass(frozen=True)
@@ -169,8 +207,33 @@ def evaluate_edge_demat_cost(
     out_width: int,
     max_edge_ops: int = 240,
     max_width: int = 64,
+    weight_smem_bytes: int = 0,
+    max_weight_smem_bytes: int = 24576,
+    recompute_flops_per_edge: int = 0,
+    total_gemm_flops_per_edge: int = 0,
+    peak_live_floats: int | None = None,
+    fwd_peak_live_floats: int | None = None,
+    bwd_peak_live_floats: int | None = None,
+    max_regs_per_thread: int = 160,
+    min_occupancy: float = 0.25,
+    block_threads: int = 128,
+    sub_warp_width: int = 8,
+    avg_degree_hint: float | None = None,
+    linear_final_projection: bool = False,
+    linear_final_in_width: int = 0,
+    ridge_flops_per_byte: float = 24.0,
 ) -> EdgeDematCostDecision:
-    """Evaluate whether dematerializing forward + backward E-axis slots is profitable."""
+    """Evaluate whether dematerializing forward + backward E-axis slots is profitable.
+
+    Accounts for:
+    - Global memory traffic eliminated across forward and backward E-axis slots.
+    - Shared-memory footprint of cached static weights and per-subwarp SMEM buffers.
+    - Reverse-pass recomputation FLOPs against roofline HBM bandwidth savings.
+    - Estimated per-thread register usage, spill risk, and warp occupancy.
+    - CSR row-length / degree imbalance penalty.
+    - Linear final projection reassociation (hoisting a pure linear final matmul
+      after ``scatter_add`` when that eliminates O(degree) redundant per-edge FLOPs).
+    """
     demat_steps = (fwd_steps | bwd_steps) - allowed_inputs
     non_virt = [
         s
@@ -179,10 +242,13 @@ def evaluate_edge_demat_cost(
         and plan.steps[s].node.op not in ("input", "constant")
     ]
     saved_bytes = 0
+    max_hidden_width = out_width
     for s in non_virt:
         sh = sym_shapes[s]
         if _is_e_step(sh):
             elems_per_edge = int(prod(_tail_shape(sh))) if len(sh) > 1 else 1
+            if elems_per_edge > max_hidden_width:
+                max_hidden_width = elems_per_edge
             # Each materialized E-axis buffer incurs at least 1 write + 1 read per edge.
             saved_bytes += 2 * elems_per_edge * int(plan.steps[s].node.spec.itemsize)
 
@@ -199,8 +265,100 @@ def evaluate_edge_demat_cost(
         and plan.steps[s].node.op not in ("input", "constant")
     )
     total_ops = fwd_arith + bwd_arith
+    has_bwd = bool(bwd_steps - allowed_inputs)
 
-    if out_width < 1 or out_width > max_width:
+    # Estimate per-thread register usage and warp occupancy conservatively for
+    # SM_70..SM_120 (65536 32-bit regs / SM, 256-reg warp granularity, 48 warps/SM).
+    sw_per_blk = max(1, block_threads // max(1, sub_warp_width))
+    # When out_width > 16, accumulators and backward dOut live in SMEM per sub-warp.
+    acc_smem_bytes = sw_per_blk * (out_width + 1) * 4 if out_width > 16 else 0
+    dout_smem_bytes = (
+        sw_per_blk * (out_width + 1) * 4 if (has_bwd and out_width > 16) else 0
+    )
+    total_smem_per_block = weight_smem_bytes + max(acc_smem_bytes, dout_smem_bytes)
+
+    acc_regs = out_width if out_width <= 16 else 0
+    if fwd_peak_live_floats is not None or bwd_peak_live_floats is not None:
+        fwd_live = (
+            int(fwd_peak_live_floats)
+            if fwd_peak_live_floats is not None
+            else int(peak_live_floats or max_hidden_width)
+        )
+        bwd_live = (
+            int(bwd_peak_live_floats)
+            if bwd_peak_live_floats is not None
+            else (int(peak_live_floats or max_hidden_width * 2) if has_bwd else 0)
+        )
+        # Forward kernel holds register accumulators (for W <= 16) plus fwd_live;
+        # backward kernel holds dout_w (in regs for W <= 16, SMEM for W > 16) plus
+        # bwd_live (with 3 force accumulators instead of W forward accumulators).
+        fwd_regs = 28 + fwd_live + acc_regs
+        bwd_regs = (31 + bwd_live + acc_regs) if has_bwd else 0
+        estimated_regs = max(fwd_regs, bwd_regs)
+    else:
+        if peak_live_floats is None:
+            est_live = max_hidden_width * (2 if has_bwd else 1)
+        else:
+            est_live = int(peak_live_floats)
+        estimated_regs = 28 + est_live + acc_regs
+    regs_per_warp = ((estimated_regs * 32 + 255) // 256) * 256
+    max_warps_by_regs = 65536 // max(256, regs_per_warp)
+    warps_per_block = max(1, block_threads // 32)
+    # Use conservative 48 KB static SMEM/SM budget for occupancy estimation so the
+    # kernel maintains portable occupancy across sm_70..sm_120 without opt-in SMEM.
+    if total_smem_per_block > 49152:
+        max_warps_by_smem = 0
+    elif total_smem_per_block > 0:
+        max_warps_by_smem = (49152 // total_smem_per_block) * warps_per_block
+    else:
+        max_warps_by_smem = 48
+    active_warps = min(48, max_warps_by_regs, max_warps_by_smem)
+    estimated_occupancy = min(1.0, active_warps / 48.0)
+
+    # Account for CSR row-length imbalance / sparse-row overhead:
+    # Very low average degree (< sub_warp_width) leaves lanes idle within a sub-warp;
+    # moderate-to-high degrees amortize block weight loads and sub-warp shuffles well.
+    eff_degree = float(avg_degree_hint) if avg_degree_hint is not None else 16.0
+    if eff_degree <= 0.0:
+        csr_imbalance_factor = 2.0
+    elif eff_degree < float(sub_warp_width):
+        csr_imbalance_factor = min(2.0, float(sub_warp_width) / max(1.0, eff_degree))
+    else:
+        # Mild tail-imbalance penalty for uneven CSR row lengths.
+        csr_imbalance_factor = 1.0 + 0.5 * (float(sub_warp_width) / eff_degree)
+
+    # Effective byte-equivalent cost of reverse-pass recomputation + CSR imbalance.
+    recompute_byte_equiv = float(recompute_flops_per_edge) / max(
+        1.0, float(ridge_flops_per_byte)
+    )
+    eff_saved_bytes = float(saved_bytes) / max(1.0, csr_imbalance_factor)
+    net_benefit_score = eff_saved_bytes - recompute_byte_equiv
+
+    # Linear final projection reassociation check:
+    # If there is no outer nonlinearity between the final static projection W_last
+    # (K_last -> W_out) and scatter_add, hoisting W_last AFTER scatter_add computes
+    # sum(x_e) @ W_last in O(N * K_last * W_out) instead of O(E * K_last * W_out),
+    # eliminating (avg_degree - 1)x redundant per-edge GEMM FLOPs.
+    linear_hoist_preferred = False
+    if linear_final_projection and linear_final_in_width > 0 and out_width > 0:
+        mult = 2 if has_bwd else 1
+        hoist_saved_flops_per_node = (
+            max(0.0, eff_degree - 1.0)
+            * 2.0
+            * float(linear_final_in_width * out_width * mult)
+        )
+        node_width_delta_bytes = max(0, linear_final_in_width - out_width) * 4 * mult
+        # Strictly prefers hoisting whenever K_last <= W_out (both fewer FLOPs and
+        # narrower scatter!), or whenever per-node FLOP savings dominate the tiny
+        # N-axis width delta.
+        if linear_final_in_width <= out_width or (
+            eff_degree >= 2.0
+            and hoist_saved_flops_per_node
+            > float(node_width_delta_bytes) * ridge_flops_per_byte
+        ):
+            linear_hoist_preferred = True
+
+    def _reject(reason: str, msg: str) -> EdgeDematCostDecision:
         return EdgeDematCostDecision(
             profitable=False,
             saved_e_slots=len(non_virt),
@@ -208,27 +366,63 @@ def evaluate_edge_demat_cost(
             fwd_edge_ops=fwd_arith,
             bwd_edge_ops=bwd_arith,
             out_width=out_width,
-            rationale=f"Output width W={out_width} outside supported [1, {max_width}].",
+            rationale=msg,
+            rejection_reason=reason,
+            max_hidden_width=max_hidden_width,
+            weight_smem_bytes=weight_smem_bytes,
+            recompute_flops_per_edge=recompute_flops_per_edge,
+            total_gemm_flops_per_edge=total_gemm_flops_per_edge,
+            estimated_regs_per_thread=estimated_regs,
+            estimated_occupancy=estimated_occupancy,
+            csr_imbalance_factor=csr_imbalance_factor,
+            linear_hoist_preferred=linear_hoist_preferred,
+            net_benefit_score=net_benefit_score,
+        )
+
+    if out_width < 1 or out_width > max_width or max_hidden_width > max_width:
+        return _reject(
+            "width_exceeds_cap",
+            f"Feature width (out_width={out_width}, max_hidden={max_hidden_width}) "
+            f"outside supported [1, {max_width}].",
+        )
+    if linear_hoist_preferred:
+        return _reject(
+            "linear_final_projection_hoist_preferred",
+            f"Linear final projection ({linear_final_in_width}->{out_width}) with no "
+            f"outer nonlinearity is cheaper hoisted after CSR scatter_add "
+            f"(avg_deg={eff_degree:.1f}).",
+        )
+    if weight_smem_bytes > max_weight_smem_bytes or total_smem_per_block > 49152:
+        return _reject(
+            "weight_smem_exceeds_cap",
+            f"Shared-memory footprint (weights={weight_smem_bytes} B, "
+            f"block_total={total_smem_per_block} B) exceeds cap "
+            f"({max_weight_smem_bytes} B weights / 49152 B block).",
         )
     if total_ops > max_edge_ops:
-        return EdgeDematCostDecision(
-            profitable=False,
-            saved_e_slots=len(non_virt),
-            saved_bytes_per_edge=saved_bytes,
-            fwd_edge_ops=fwd_arith,
-            bwd_edge_ops=bwd_arith,
-            out_width=out_width,
-            rationale=f"Per-edge op count ({total_ops}) exceeds register-remat cap ({max_edge_ops}).",
+        return _reject(
+            "edge_ops_exceed_cap",
+            f"Per-edge op count ({total_ops}) exceeds register-remat cap ({max_edge_ops}).",
+        )
+    if total_gemm_flops_per_edge > 0 and (
+        estimated_regs > max_regs_per_thread or estimated_occupancy < min_occupancy
+    ):
+        return _reject(
+            "register_pressure_exceeds_cap",
+            f"Estimated per-thread registers ({estimated_regs} > {max_regs_per_thread}) "
+            f"or occupancy ({estimated_occupancy:.2f} < {min_occupancy:.2f}) risks spills.",
         )
     if saved_bytes < 16 or not non_virt:
-        return EdgeDematCostDecision(
-            profitable=False,
-            saved_e_slots=len(non_virt),
-            saved_bytes_per_edge=saved_bytes,
-            fwd_edge_ops=fwd_arith,
-            bwd_edge_ops=bwd_arith,
-            out_width=out_width,
-            rationale=f"Insufficient HBM savings ({saved_bytes} B/edge).",
+        return _reject(
+            "insufficient_hbm_savings",
+            f"Insufficient HBM savings ({saved_bytes} B/edge).",
+        )
+    if total_gemm_flops_per_edge > 0 and net_benefit_score <= 0.0:
+        return _reject(
+            "recompute_flops_unprofitable",
+            f"Reverse recomputation cost ({recompute_flops_per_edge} FLOPs/edge, "
+            f"~{recompute_byte_equiv:.1f} B eq.) exceeds imbalance-adjusted HBM savings "
+            f"({eff_saved_bytes:.1f} B/edge).",
         )
     return EdgeDematCostDecision(
         profitable=True,
@@ -239,8 +433,20 @@ def evaluate_edge_demat_cost(
         out_width=out_width,
         rationale=(
             f"Dematerializing {len(non_virt)} E-axis slots saves {saved_bytes} B/edge "
-            f"({fwd_arith} fwd + {bwd_arith} bwd per-edge ops, W={out_width})."
+            f"({fwd_arith} fwd + {bwd_arith} bwd per-edge ops, W={out_width}, "
+            f"max_H={max_hidden_width}, smem_w={weight_smem_bytes} B, "
+            f"est_regs={estimated_regs}, occ={estimated_occupancy:.2f})."
         ),
+        rejection_reason=None,
+        max_hidden_width=max_hidden_width,
+        weight_smem_bytes=weight_smem_bytes,
+        recompute_flops_per_edge=recompute_flops_per_edge,
+        total_gemm_flops_per_edge=total_gemm_flops_per_edge,
+        estimated_regs_per_thread=estimated_regs,
+        estimated_occupancy=estimated_occupancy,
+        csr_imbalance_factor=csr_imbalance_factor,
+        linear_hoist_preferred=False,
+        net_benefit_score=net_benefit_score,
     )
 
 
@@ -415,7 +621,7 @@ def match_general_edge_demat_csr(
                 cand_uconst = (
                     float(uval[0]) / float(uval[1])
                     if isinstance(uval, tuple) and len(uval) == 2
-                    else float(uval)
+                    else float(typing.cast(float, uval))
                 )
                 cand_dout_slot: int | None = None
             else:

@@ -2070,6 +2070,7 @@ def compile_and_load(
     workspace_budget_bytes: int | None = None,
     min_cut_tier1_bpu: int = DEFAULT_MIN_CUT_TIER1_BPU,
     min_cut_tier2_bpu: int = DEFAULT_MIN_CUT_TIER2_BPU,
+    enable_csr_edge_fusion: bool = True,
 ) -> CompiledDynamicProgram:
     """Compile a TensorIR ``Program`` to a cached native CPU or CUDA library and load it."""
     if backend not in ("cpu", "cuda"):
@@ -2195,6 +2196,7 @@ def compile_and_load(
         weight_storage_dtype=weight_storage_dtype,
         prefix=prefix,
         extra_source=extra_source,
+        enable_csr_edge_fusion=enable_csr_edge_fusion,
     )
 
     if backend == "cpu":

@@ -65,6 +65,9 @@ class DynamicProgramManifest(typing.TypedDict, total=False):
     edge_demat_fused: bool
     edge_demat_saved_e_slots: int
     edge_demat_saved_bytes_per_edge: int
+    edge_gemm_csr_fused: bool
+    edge_gemm_csr_rejection_reason: str | None
+    edge_gemm_csr_cost: dict[str, typing.Any] | None
 
 
 __all__ = [
