@@ -74,6 +74,11 @@ from .spatial_cutoff_lowering import (
     lower_all_pairs_o_n2_to_o_n,
 )
 from .spec import MlipModelSpec
+from .universal_export import (
+    MlipUniversalArtifact,
+    compile_mlip_universal_bundle,
+    export_mlip_universal,
+)
 
 __all__ = [
     "AllPairsCutoffMatch",
@@ -91,6 +96,7 @@ __all__ = [
     "MixedPrecisionPlan",
     "MlipCpuArtifact",
     "MlipModelSpec",
+    "MlipUniversalArtifact",
     "OpPrecisionAssignment",
     "RematerializedMultihopGradResult",
     "RematerializedMultihopProgram",
@@ -115,10 +121,12 @@ __all__ = [
     "build_shared_edge_geometry_program",
     "build_spatial_cell_list_csr",
     "compile_mlip_cpu_bundle",
+    "compile_mlip_universal_bundle",
     "compile_resident_mlip_md_graph",
     "detect_all_pairs_spatial_cutoff",
     "detect_o_nd2_triplet_angular",
     "export_mlip_cpu",
+    "export_mlip_universal",
     "factorize_triplet_angular_to_o_e",
     "fit_certified_hermite_1d_table",
     "fit_certified_rational_1d",

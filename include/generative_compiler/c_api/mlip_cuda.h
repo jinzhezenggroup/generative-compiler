@@ -38,7 +38,9 @@ enum {
   /** Runtime supports per-atom symmetric 6-component virial [nall, 6] via *_ex entry points. */
   GQC_MLIP_CUDA_CAP_ATOM_VIRIAL = 1u << 7,
   /** Runtime supports zero-sync device energy/virial output via gqc_mlip_cuda_eval_device_async. */
-  GQC_MLIP_CUDA_CAP_ASYNC_EV = 1u << 8
+  GQC_MLIP_CUDA_CAP_ASYNC_EV = 1u << 8,
+  /** Runtime executes gqc_mlip_cuda_eval_host natively on CPU (OpenMP/C++17) without CUDA. */
+  GQC_MLIP_CUDA_CAP_NATIVE_CPU = 1u << 9
 };
 
 /** Neighbor-list memory layout selector for gqc_mlip_cuda_nlist_view_t. */
