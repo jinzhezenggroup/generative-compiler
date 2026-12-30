@@ -905,6 +905,22 @@ def test_adversarial_finiteness_and_boundary_cancellation_guards() -> None:
     )
     assert rep_2a.changed is False
 
+    # 8. 1 / (1 / a) with positive=True, finite=False must NOT simplify to a
+    #    (at a = +inf, 1 / (1 / +inf) = 1 / 0 raises, whereas a = +inf).
+    one_c = constant(1, TensorSpec(dtype="float64", role="constant"))
+    prog_double_inv = Program({"y": divide(one_c, divide(one_c, a))})
+    opt_dinv, rep_dinv = optimize_tensor_math(
+        prog_double_inv, domain=dom_inf_a, policy=policy
+    )
+    assert rep_dinv.changed is False
+    assert any("unproven_finite_operand" in r for r in rep_dinv.rejected_reasons)
+
+    # 9. MathDomain rejects duplicate variable names in positive_sums / nonzero_sums.
+    with pytest.raises(ValueError, match="duplicate variable name"):
+        MathDomain(positive_sums=(("a", "a"),))
+    with pytest.raises(ValueError, match="duplicate variable name"):
+        MathDomain(nonzero_sums=(("a", "b", "a"),))
+
 
 def test_adversarial_exponential_dag_and_budget_enforcement() -> None:
     """Shared doubling DAGs stay O(|DAG|); disabled fast-returns and budgets stop work."""

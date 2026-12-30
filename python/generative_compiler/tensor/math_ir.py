@@ -253,6 +253,10 @@ class MathDomain:
             names = tuple(sorted(group))
             if not names or any(type(n) is not str or not n.strip() for n in names):
                 raise ValueError("positive_sums entries must be nonempty name tuples")
+            if len(set(names)) != len(names):
+                raise ValueError(
+                    f"duplicate variable name in positive_sums group: {group!r}"
+                )
             norm_pos_sums.append(names)
         object.__setattr__(self, "positive_sums", tuple(sorted(set(norm_pos_sums))))
 
@@ -261,6 +265,10 @@ class MathDomain:
             names = tuple(sorted(group))
             if not names or any(type(n) is not str or not n.strip() for n in names):
                 raise ValueError("nonzero_sums entries must be nonempty name tuples")
+            if len(set(names)) != len(names):
+                raise ValueError(
+                    f"duplicate variable name in nonzero_sums group: {group!r}"
+                )
             norm_nz_sums.append(names)
         object.__setattr__(self, "nonzero_sums", tuple(sorted(set(norm_nz_sums))))
 
@@ -2012,6 +2020,10 @@ def _rat_inv(
     if a.num.is_zero:
         raise ZeroDivisionError("exact rational inversion of zero")
     evidence.record_den(a.num)
+    if not a.den.is_const:
+        # Moving a.den from denominator to numerator (e.g., 1 / (1 / a) -> a)
+        # requires finiteness of a.den so a = +inf cannot turn 1 / (1 / +inf) = 1/0 into +inf.
+        evidence.record_finite_vars(a.den.variables())
     num, den = a.den, a.num
     if den.leading_coeff < 0:
         num = _poly_neg(num)
