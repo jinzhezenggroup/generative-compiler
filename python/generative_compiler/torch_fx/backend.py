@@ -481,7 +481,7 @@ class CoreAtenFxLowerer:
             return tr.erf(_ensure_sym(tr, args[0]))
 
         if name == "aten.erfc.default":
-            return 1.0 - tr.erf(_ensure_sym(tr, args[0]))
+            return tr.erfc(_ensure_sym(tr, args[0]))
 
         if name == "aten.sinh.default":
             x = _ensure_sym(tr, args[0])

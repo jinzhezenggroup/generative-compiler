@@ -1064,7 +1064,7 @@ class JaxprLowerer:
             return tr.erf(_ensure_sym(tr, invals[0]))
 
         if name == "erfc":
-            return 1.0 - tr.erf(_ensure_sym(tr, invals[0]))
+            return tr.erfc(_ensure_sym(tr, invals[0]))
 
         if name == "sign":
             x = _ensure_sym(tr, invals[0])
@@ -1658,7 +1658,11 @@ def compile_jax_function(
     out_items = tuple(out) if is_tuple_out else (out,)
     out_names = tuple(f"out_{i}" for i in range(len(out_items)))
     outputs = {
-        nm: _ensure_sym(tr, item, dtype=default_float_dtype).node
+        nm: (
+            item.node
+            if isinstance(item, SymbolicArray)
+            else _ensure_sym(tr, item, dtype=default_float_dtype).node
+        )
         for nm, item in zip(out_names, out_items, strict=True)
     }
     prog = optimize(Program(outputs))
