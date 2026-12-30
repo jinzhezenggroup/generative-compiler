@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -32,6 +33,9 @@ from generative_compiler.common.indexed_halo import (
 )
 from generative_compiler.common.program_arena import verify_program_arena
 from generative_compiler.tensor.cuda_dag_schedule import DagOp, DagSchedule
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 def _motivating_three_rank_descriptor() -> IndexedHaloExchangeDescriptor:
@@ -650,14 +654,24 @@ def test_split_phase_overlap_lowering_buffer_lifetimes_arena_and_dag_schedule() 
         feature_shape=(4,),
         dtype="float64",
     )
-    parts = (
+    fwd_parts = (
         partition_owned_rows(4, (2, 3), rank=0),
         partition_owned_rows(3, (2,), rank=1),
         partition_owned_rows(2, (), rank=2),  # send-only rank with 0 ghost rows!
     )
+    # In adjoint mode, exported owned rows receive incoming remote ghost adjoints
+    # and must belong to boundary_local_rows:
+    # - Rank 0 exports none ()
+    # - Rank 1 exports global row 4 (local index 0) to Rank 0
+    # - Rank 2 exports global row 7 (local index 0) to Ranks 0 and 1
+    adj_parts = (
+        partition_owned_rows(4, (), rank=0),
+        partition_owned_rows(3, (0,), rank=1),
+        partition_owned_rows(2, (0,), rank=2),
+    )
 
     for rank in range(3):
-        for direction in ("forward", "adjoint"):
+        for direction, parts in (("forward", fwd_parts), ("adjoint", adj_parts)):
             for donate in (True, False):
                 lowered = lower_indexed_halo_program(
                     (desc, desc),
@@ -715,7 +729,7 @@ def test_split_phase_overlap_lowering_buffer_lifetimes_arena_and_dag_schedule() 
                         )
 
     # Negative safety test: tampered schedule where interior_compute blocks on comm fails verification.
-    valid_r0 = lower_indexed_halo_program(desc, rank=0, partitions=parts[0])
+    valid_r0 = lower_indexed_halo_program(desc, rank=0, partitions=fwd_parts[0])
     bad_waits = dict(valid_r0.dag_schedule.waits_before)
     bad_waits[valid_r0.stage(0, "interior_compute").op_id] = (
         valid_r0.stage(0, "halo_start").op_id,
@@ -920,3 +934,298 @@ def test_spmd_plan_indexed_halo_exchange_lowering_and_cpp_dispatch() -> None:
     )
     assert "gqc_mpi_indexed_halo_exchange" in mpi_hdr
     assert "gqc_device_indexed_halo_exchange" in dev_hdr
+
+
+def test_adjoint_lowering_rank2_send_only_defaults_and_rejects_exported_in_interior() -> (
+    None
+):
+    """Adjoint lowering must route exported owned rows through boundary_compute (even on send-only Rank 2)."""
+    desc = _motivating_three_rank_descriptor()
+    # Rank 2 owns [4, 5], requests [], and exports row 4 (local index 0) to Ranks 0 & 1.
+    lowered_r2 = lower_indexed_halo_program(desc, rank=2, direction="adjoint")
+    assert lowered_r2.partitions[0].boundary_local_rows == (0,)
+    assert lowered_r2.partitions[0].interior_local_rows == (1,)
+    bnd_buf = next(b for b in lowered_r2.program.buffers if b.name == "l0_boundary_out")
+    assert bnd_buf.bytes == desc.row_bytes > 0
+    assert bnd_buf.layout is not None and bnd_buf.layout.shape == (1,)
+
+    # Explicit adjoint partition that puts exported local row 0 in interior_local_rows must be rejected.
+    bad_part = partition_owned_rows(2, (), rank=2)
+    with pytest.raises(ValueError, match="exported owned rows"):
+        lower_indexed_halo_program(
+            desc, rank=2, partitions=bad_part, direction="adjoint"
+        )
+
+
+def test_async_transport_exception_drains_futures_and_thread_safe_close() -> None:
+    """Verify full future draining on worker/interior errors, partial submit cleanup, and close locking."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1. _AsyncHaloRequest.wait() drains ALL futures before propagating the first error
+    # and re-raises on subsequent wait() calls instead of returning partial buffers.
+    slow_finished = False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+
+        def _fail_fast() -> None:
+            raise RuntimeError("peer transfer failed")
+
+        def _slow_peer() -> None:
+            nonlocal slow_finished
+            time.sleep(0.03)
+            slow_finished = True
+
+        f1 = pool.submit(_fail_fast)
+        f2 = pool.submit(_slow_peer)
+        req = ih._AsyncHaloRequest([f1, f2], [np.zeros(1)])
+        with pytest.raises(RuntimeError, match="peer transfer failed"):
+            req.wait()
+        assert slow_finished and f1.done() and f2.done()
+        with pytest.raises(RuntimeError, match="peer transfer failed"):
+            req.wait()
+
+    # 2. execute_indexed_halo_layers() always drains req.wait() even when interior_fn raises.
+    desc = _motivating_three_rank_descriptor()
+    parts = tuple(
+        partition_owned_rows(2, (0,) if r < 2 else (), rank=r) for r in range(3)
+    )
+    owned = scatter_global_rows(
+        desc, np.array([10.0, 11.0, 12.0, 13.0, 14.0, 15.0], dtype=np.float64)
+    )
+
+    wait_called = False
+
+    class _SpyAsyncTransport:
+        name = "spy_async"
+        is_async = True
+
+        def __init__(self, inner: AsyncIndexedHaloTransport) -> None:
+            self._inner = inner
+
+        def start_exchange(
+            self,
+            descriptor: IndexedHaloExchangeDescriptor,
+            packed_sends_by_rank: Sequence[np.ndarray],
+            *,
+            direction: ih.ExchangeDirection = "forward",
+            layer_id: int = 0,
+        ) -> ih.IndexedHaloRequest:
+            inner_req = self._inner.start_exchange(
+                descriptor, packed_sends_by_rank, direction=direction, layer_id=layer_id
+            )
+
+            class _SpyReq:
+                def wait(self) -> tuple[np.ndarray, ...]:
+                    nonlocal wait_called
+                    res = inner_req.wait()
+                    wait_called = True
+                    return res
+
+            return _SpyReq()
+
+    def _boom_interior(
+        _r: int, _owned_in: np.ndarray, _part: RankRowPartition
+    ) -> np.ndarray:
+        raise ValueError("interior failure")
+
+    def _noop_boundary(
+        _r: int, owned_in: np.ndarray, _ghosts: np.ndarray, part: RankRowPartition
+    ) -> np.ndarray:
+        return owned_in[list(part.boundary_local_rows)].copy()
+
+    with AsyncIndexedHaloTransport(default_peer_latency_s=0.015) as inner_async:
+        spy = _SpyAsyncTransport(inner_async)
+        with pytest.raises(ValueError, match="interior failure"):
+            execute_indexed_halo_layers(
+                (desc,),
+                (parts,),
+                (IndexedHaloLayerCallbacks(_boom_interior, _noop_boundary),),
+                owned,
+                transport=spy,
+                overlap=True,
+            )
+    assert wait_called
+
+    # 3. Closed transport fails closed even on zero-transfer descriptors, and partial
+    # submit failures drain already-submitted futures cleanly.
+    zero_desc = IndexedHaloExchangeDescriptor.from_owner_and_ghost_maps(
+        ((0,), (1,)), ((), ())
+    )
+    t_closed = AsyncIndexedHaloTransport()
+    t_closed.close()
+    t_closed.close()  # idempotent
+    with pytest.raises(RuntimeError, match="closed"):
+        t_closed.start_exchange(
+            zero_desc,
+            ih.pack_indexed_halo_sends(zero_desc, (np.zeros(1), np.zeros(1))),
+        )
+
+    with AsyncIndexedHaloTransport(max_workers=2) as t_partial:
+        orig_submit = t_partial._pool.submit
+        submitted_futs: list[object] = []
+
+        def _flaky_submit(*args: object, **kwargs: object) -> object:
+            if len(submitted_futs) == 1:
+                raise RuntimeError("submit boom")
+            fut = orig_submit(*args, **kwargs)  # type: ignore[arg-type]
+            submitted_futs.append(fut)
+            return fut
+
+        t_partial._pool.submit = _flaky_submit  # type: ignore[method-assign]
+        packed = ih.pack_indexed_halo_sends(desc, owned)
+        with pytest.raises(RuntimeError, match="submit boom"):
+            t_partial.start_exchange(desc, packed)
+        assert len(submitted_futs) == 1
+        assert submitted_futs[0].done()  # type: ignore[attr-defined]
+
+
+def test_verifier_cross_checks_stage_ops_comm_handle_and_arena_spaces() -> None:
+    """Verify verify_indexed_halo_lowered_program catches stage_op mismatches and missing comm_handle pins."""
+    desc = _motivating_three_rank_descriptor()
+    valid = lower_indexed_halo_program(desc, rank=0)
+
+    # 1. Tampering a stage_op's reads so it disagrees with ProgramIR PlanCall fails closed.
+    bad_stages = list(valid.stage_ops)
+    wait_idx = next(i for i, st in enumerate(bad_stages) if st.stage == "halo_wait")
+    wait_st = bad_stages[wait_idx]
+    bad_stages[wait_idx] = ih.IndexedHaloStageOp(
+        layer=wait_st.layer,
+        stage=wait_st.stage,
+        call_name=wait_st.call_name,
+        op_id=wait_st.op_id,
+        lane_role=wait_st.lane_role,
+        lane=wait_st.lane,
+        reads=tuple(r for r in wait_st.reads if "comm_handle" not in r),
+        writes=wait_st.writes,
+    )
+    tampered_stage = ih.LoweredIndexedHaloProgram(
+        schema=valid.schema,
+        rank=valid.rank,
+        direction=valid.direction,
+        topology_ids=valid.topology_ids,
+        partitions=valid.partitions,
+        program=valid.program,
+        storage_plan=valid.storage_plan,
+        arena_plan=valid.arena_plan,
+        dag_ops=valid.dag_ops,
+        dag_schedule=valid.dag_schedule,
+        stage_ops=tuple(bad_stages),
+        compute_lane=valid.compute_lane,
+        comm_lane=valid.comm_lane,
+        identity=valid.identity,
+    )
+    with pytest.raises(ValueError, match="disagree with ProgramIR call"):
+        verify_indexed_halo_lowered_program(tampered_stage)
+
+    # 2. Tampering BOTH ProgramIR call, DagOp, and stage_op to drop comm_handle from halo_wait
+    # fails closed on comm_handle pinning check.
+    from generative_compiler.common.program import PlanCall, ProgramIR
+    from generative_compiler.common.program_arena import plan_program_arena
+    from generative_compiler.common.program_storage import ProgramStoragePlan
+
+    new_calls = tuple(
+        PlanCall(
+            c.name,
+            c.provider,
+            c.identity,
+            tuple(r for r in c.reads if "comm_handle" not in r),
+            c.writes,
+        )
+        if c.name == wait_st.call_name
+        else c
+        for c in valid.program.calls
+    )
+    prog_no_handle_pin = ProgramIR(
+        valid.program.name,
+        valid.program.buffers,
+        valid.program.inputs,
+        new_calls,
+        valid.program.outputs,
+    )
+    sp_no_handle = ProgramStoragePlan(prog_no_handle_pin)
+    ap_no_handle = plan_program_arena(sp_no_handle)
+    new_dags = tuple(
+        DagOp(
+            op.op_id,
+            op.writes,
+            tuple(r for r in op.reads if "comm_handle" not in r),
+            cost=op.cost,
+            preferred_lane=op.preferred_lane,
+        )
+        if op.op_id == wait_st.op_id
+        else op
+        for op in valid.dag_ops
+    )
+    tampered_unpinned = ih.LoweredIndexedHaloProgram(
+        schema=valid.schema,
+        rank=valid.rank,
+        direction=valid.direction,
+        topology_ids=valid.topology_ids,
+        partitions=valid.partitions,
+        program=prog_no_handle_pin,
+        storage_plan=sp_no_handle,
+        arena_plan=ap_no_handle,
+        dag_ops=new_dags,
+        dag_schedule=valid.dag_schedule,
+        stage_ops=tuple(bad_stages),
+        compute_lane=valid.compute_lane,
+        comm_lane=valid.comm_lane,
+        identity=valid.identity,
+    )
+    with pytest.raises(ValueError, match="comm_handle"):
+        verify_indexed_halo_lowered_program(tampered_unpinned)
+
+
+def test_execute_indexed_halo_layers_validates_partitions_and_cache_failure_state() -> (
+    None
+):
+    """Validate per-rank partition rank/owned_count checks and failed cache builder isolation."""
+    desc = _motivating_three_rank_descriptor()
+    owned = scatter_global_rows(
+        desc, np.array([10.0, 11.0, 12.0, 13.0, 14.0, 15.0], dtype=np.float64)
+    )
+    cbs = IndexedHaloLayerCallbacks(
+        interior_fn=lambda _r, x, p: x[list(p.interior_local_rows)].copy(),
+        boundary_fn=lambda _r, x, _g, p: x[list(p.boundary_local_rows)].copy(),
+    )
+    transport = BlockingIndexedHaloTransport()
+
+    # Swapped rank IDs in partitions must fail closed.
+    bad_rank_parts = (
+        partition_owned_rows(2, (0,), rank=1),
+        partition_owned_rows(2, (0,), rank=0),
+        partition_owned_rows(2, (), rank=2),
+    )
+    with pytest.raises(ValueError, match="does not match descriptor rank"):
+        execute_indexed_halo_layers(
+            (desc,), (bad_rank_parts,), (cbs,), owned, transport=transport
+        )
+
+    # Wrong owned_count in partition must fail closed.
+    bad_count_parts = (
+        partition_owned_rows(3, (0,), rank=0),
+        partition_owned_rows(2, (0,), rank=1),
+        partition_owned_rows(2, (), rank=2),
+    )
+    with pytest.raises(ValueError, match="does not match descriptor rank"):
+        execute_indexed_halo_layers(
+            (desc,), (bad_count_parts,), (cbs,), owned, transport=transport
+        )
+
+    # Topology cache must NOT update last_topology_id when builder raises.
+    desc_b = IndexedHaloExchangeDescriptor.from_owner_and_ghost_maps(
+        owner_rows_by_rank=((0, 1), (2, 3), (4, 5)),
+        ghost_requests_by_rank=((3, 4), (4,), ()),
+        feature_shape=(),
+        dtype="float64",
+    )
+    cache: IndexedHaloTopologyCache[str] = IndexedHaloTopologyCache()
+    assert cache.get_or_build(desc, lambda d: d.topology_id) == desc.topology_id
+    assert cache.last_topology_id == desc.topology_id
+
+    def _failing_builder(_d: IndexedHaloExchangeDescriptor) -> str:
+        raise RuntimeError("build failed")
+
+    with pytest.raises(RuntimeError, match="build failed"):
+        cache.get_or_build(desc_b, _failing_builder)
+    assert cache.last_topology_id == desc.topology_id
+    assert cache.builds == 1

@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
@@ -814,13 +816,14 @@ class IndexedHaloTopologyCache(Generic[_T]):
         builder: Callable[[IndexedHaloExchangeDescriptor], _T],
     ) -> _T:
         tid = descriptor.topology_id
-        self._last_topology_id = tid
         if tid in self._entries:
             self.hits += 1
+            self._last_topology_id = tid
             return self._entries[tid]
         artifact = builder(descriptor)
         self._entries[tid] = artifact
         self.builds += 1
+        self._last_topology_id = tid
         return artifact
 
 
@@ -938,6 +941,11 @@ class LoweredIndexedHaloProgram:
         raise KeyError(f"missing stage ({layer}, {stage_kind!r})")
 
 
+def _adjoint_exported_local_rows(rp: RankHaloPlan) -> tuple[int, ...]:
+    """Local owned row indices that receive incoming remote ghost adjoints during reverse."""
+    return tuple(sorted({idx for sl in rp.sends for idx in sl.local_indices}))
+
+
 def lower_indexed_halo_program(
     descriptors: IndexedHaloExchangeDescriptor
     | Sequence[IndexedHaloExchangeDescriptor],
@@ -994,16 +1002,28 @@ def lower_indexed_halo_program(
 
     part_seq: tuple[RankRowPartition, ...]
     if partitions is None:
-        part_seq = tuple(
-            partition_owned_rows(
-                d.rank_plan(rank).owned_count,
-                range(d.rank_plan(rank).owned_count)
-                if d.rank_plan(rank).ghost_count > 0
-                else (),
-                rank=rank,
+        if direction == "forward":
+            part_seq = tuple(
+                partition_owned_rows(
+                    d.rank_plan(rank).owned_count,
+                    range(d.rank_plan(rank).owned_count)
+                    if d.rank_plan(rank).ghost_count > 0
+                    else (),
+                    rank=rank,
+                )
+                for d in desc_seq
             )
-            for d in desc_seq
-        )
+        else:
+            # In adjoint mode, incoming remote ghost adjoints scatter-add into
+            # locally owned rows that were exported during forward (`rp.sends`).
+            part_seq = tuple(
+                partition_owned_rows(
+                    d.rank_plan(rank).owned_count,
+                    _adjoint_exported_local_rows(d.rank_plan(rank)),
+                    rank=rank,
+                )
+                for d in desc_seq
+            )
     elif isinstance(partitions, RankRowPartition):
         part_seq = (partitions,)
     else:
@@ -1020,6 +1040,15 @@ def lower_indexed_halo_program(
                 f"layer {layer_idx} partition (rank={part.rank}, owned={part.owned_count}) "
                 f"does not match descriptor rank {rank} (owned={rp.owned_count})"
             )
+        if direction == "adjoint":
+            exported = set(_adjoint_exported_local_rows(rp))
+            misplaced = sorted(exported - set(part.boundary_local_rows))
+            if misplaced:
+                raise ValueError(
+                    f"layer {layer_idx} adjoint partition on rank {rank} places exported "
+                    f"owned rows {misplaced} in interior_local_rows; exported rows receive "
+                    "remote adjoints and must be in boundary_local_rows"
+                )
         if layer_idx > 0:
             prev_desc = desc_seq[layer_idx - 1]
             prev_rp = prev_desc.rank_plan(rank)
@@ -1326,6 +1355,37 @@ def verify_indexed_halo_lowered_program(lowered: LoweredIndexedHaloProgram) -> N
     phase_by_call = {
         call.name: phase for phase, call in enumerate(lowered.program.calls, start=1)
     }
+    call_by_name = {call.name: call for call in lowered.program.calls}
+    dag_by_id = {op.op_id: op for op in lowered.dag_ops}
+
+    if len(lowered.stage_ops) != len(lowered.program.calls) or len(
+        lowered.dag_ops
+    ) != len(lowered.program.calls):
+        raise ValueError(
+            "stage_ops, dag_ops, and program.calls must have matching lengths"
+        )
+    for st in lowered.stage_ops:
+        call = call_by_name.get(st.call_name)
+        if call is None:
+            raise ValueError(
+                f"stage_op references unknown ProgramIR call {st.call_name!r}"
+            )
+        if call.reads != st.reads or call.writes != st.writes:
+            raise ValueError(
+                f"stage_op {st.call_name!r} reads/writes disagree with ProgramIR call"
+            )
+        dop = dag_by_id.get(st.op_id)
+        if dop is None:
+            raise ValueError(f"stage_op references unknown DagOp op_id {st.op_id}")
+        if dop.reads != st.reads or dop.writes != st.writes:
+            raise ValueError(
+                f"stage_op {st.call_name!r} reads/writes disagree with DagOp {st.op_id}"
+            )
+        if sched.lane_of.get(st.op_id) != st.lane:
+            raise ValueError(
+                f"stage_op {st.call_name!r} lane {st.lane} disagrees with DagSchedule lane {sched.lane_of.get(st.op_id)}"
+            )
+
     ranges = {
         item.owner: (item.first_phase, item.last_phase)
         for item in lowered.storage_plan.storage_analysis().ranges
@@ -1355,29 +1415,41 @@ def verify_indexed_halo_lowered_program(lowered: LoweredIndexedHaloProgram) -> N
             )
 
         # Buffer lifetime safety:
-        # - send_buf stays live from halo_pack through halo_wait!
+        # - send_buf, comm_handle, and recv_inflight all stay pinned until halo_wait!
         send_buf = pack.writes[0]
         comm_handle, recv_inflight = start.writes
         interior_out = interior.writes[0]
         recv_ready = wait.writes[0]
         unpacked_buf = unpack.writes[0]
 
-        if send_buf not in wait.reads or recv_inflight not in wait.reads:
-            raise ValueError(
-                f"layer {layer_idx} halo_wait must pin send_buf and recv_inflight until completion"
-            )
-        send_first, send_last = ranges[send_buf]
         if (
-            send_first > phase_by_call[pack.call_name]
-            or send_last < phase_by_call[wait.call_name]
+            comm_handle not in wait.reads
+            or send_buf not in wait.reads
+            or recv_inflight not in wait.reads
         ):
             raise ValueError(
-                f"layer {layer_idx} send_buf lifetime [{send_first}..{send_last}] "
-                f"does not span halo_pack..halo_wait [{phase_by_call[pack.call_name]}..{phase_by_call[wait.call_name]}]"
+                f"layer {layer_idx} halo_wait must pin comm_handle, send_buf, and recv_inflight until completion"
             )
+        pack_phase = phase_by_call[pack.call_name]
+        start_phase = phase_by_call[start.call_name]
+        wait_phase = phase_by_call[wait.call_name]
+        for buf_label, buf_name, birth_phase in (
+            ("send_buf", send_buf, pack_phase),
+            ("comm_handle", comm_handle, start_phase),
+            ("recv_inflight", recv_inflight, start_phase),
+        ):
+            if buf_name not in ranges:
+                raise ValueError(
+                    f"layer {layer_idx} missing storage live range for {buf_label} ({buf_name!r})"
+                )
+            b_first, b_last = ranges[buf_name]
+            if b_first > birth_phase or b_last < wait_phase:
+                raise ValueError(
+                    f"layer {layer_idx} {buf_label} lifetime [{b_first}..{b_last}] "
+                    f"does not span [{birth_phase}..{wait_phase}]"
+                )
 
         # - recv_inflight must NOT be read by any call before halo_wait!
-        wait_phase = phase_by_call[wait.call_name]
         for call in lowered.program.calls:
             c_phase = phase_by_call[call.name]
             if c_phase < wait_phase and (
@@ -1402,7 +1474,7 @@ def verify_indexed_halo_lowered_program(lowered: LoweredIndexedHaloProgram) -> N
                 f"layer {layer_idx} interior_compute illegally depends on halo comm buffers"
             )
 
-        # - Arena byte-range safety: in-flight buffers must never alias interior_out!
+        # - Arena byte-range safety: in-flight buffers in the same memory space must never alias interior_out!
         if interior_out in arena_by_buf:
             int_alloc = arena_by_buf[interior_out]
             if int_alloc.aligned_bytes > 0:
@@ -1411,7 +1483,10 @@ def verify_indexed_halo_lowered_program(lowered: LoweredIndexedHaloProgram) -> N
                 for inflight_name in (send_buf, comm_handle, recv_inflight):
                     if inflight_name in arena_by_buf:
                         inf_alloc = arena_by_buf[inflight_name]
-                        if inf_alloc.aligned_bytes > 0:
+                        if (
+                            inf_alloc.space == int_alloc.space
+                            and inf_alloc.aligned_bytes > 0
+                        ):
                             f_lo = inf_alloc.offset_bytes
                             f_hi = f_lo + inf_alloc.aligned_bytes
                             if not (i_hi <= f_lo or f_hi <= i_lo):
@@ -1634,12 +1709,20 @@ class _AsyncHaloRequest:
         self._futures = futures
         self._recvs = recvs
         self._completed = False
+        self._error: BaseException | None = None
 
     def wait(self) -> tuple[np.ndarray, ...]:
         if not self._completed:
+            # Always wait for ALL in-flight peer futures to finish before raising
+            # any exception so no background thread keeps writing after wait() returns.
+            wait_futures(self._futures)
             for fut in self._futures:
-                fut.result()
+                exc = fut.exception()
+                if exc is not None and self._error is None:
+                    self._error = exc
             self._completed = True
+        if self._error is not None:
+            raise self._error
         return tuple(self._recvs)
 
 
@@ -1733,6 +1816,7 @@ class AsyncIndexedHaloTransport:
         self._pool = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="indexed-halo"
         )
+        self._lock = threading.Lock()
         self._closed = False
 
     @property
@@ -1744,9 +1828,11 @@ class AsyncIndexedHaloTransport:
         return True
 
     def close(self) -> None:
-        if not self._closed:
-            self._pool.shutdown(wait=True)
+        with self._lock:
+            if self._closed:
+                return
             self._closed = True
+        self._pool.shutdown(wait=True)
 
     def __enter__(self) -> AsyncIndexedHaloTransport:
         return self
@@ -1762,8 +1848,9 @@ class AsyncIndexedHaloTransport:
         direction: ExchangeDirection = "forward",
         layer_id: int = 0,
     ) -> IndexedHaloRequest:
-        if self._closed:
-            raise RuntimeError("AsyncIndexedHaloTransport is closed")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("AsyncIndexedHaloTransport is closed")
         sends = _validate_packed_sends(descriptor, packed_sends_by_rank, direction)
         recvs = _alloc_packed_recvs(descriptor, direction)
         transfers = _iter_active_peer_transfers(descriptor, direction)
@@ -1783,26 +1870,36 @@ class AsyncIndexedHaloTransport:
             dst_arr[dst_off : dst_off + cnt] = src_arr[src_off : src_off + cnt]
 
         futures: list[Future[None]] = []
-        for src, dst, src_slice, dst_slice in transfers:
-            delay = _lookup_latency(
-                src,
-                dst,
-                layer_id,
-                self._default_latency,
-                self._peer_latencies,
-                self._layer_peer_latencies,
-            )
-            futures.append(
-                self._pool.submit(
-                    _transfer_peer,
-                    sends[src],
-                    recvs[dst],
-                    src_slice.offset,
-                    dst_slice.offset,
-                    src_slice.count,
-                    delay,
-                )
-            )
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("AsyncIndexedHaloTransport is closed")
+            try:
+                for src, dst, src_slice, dst_slice in transfers:
+                    delay = _lookup_latency(
+                        src,
+                        dst,
+                        layer_id,
+                        self._default_latency,
+                        self._peer_latencies,
+                        self._layer_peer_latencies,
+                    )
+                    futures.append(
+                        self._pool.submit(
+                            _transfer_peer,
+                            sends[src],
+                            recvs[dst],
+                            src_slice.offset,
+                            dst_slice.offset,
+                            src_slice.count,
+                            delay,
+                        )
+                    )
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                if futures:
+                    wait_futures(futures)
+                raise
         return _AsyncHaloRequest(futures, recvs)
 
 
@@ -2163,6 +2260,17 @@ def execute_indexed_halo_layers(
             raise ValueError(
                 f"layer {layer_id} partitions length {len(parts)} != num_ranks {desc.num_ranks}"
             )
+        for r, part in enumerate(parts):
+            if not isinstance(part, RankRowPartition):
+                raise TypeError(
+                    f"layer {layer_id} partition[{r}] must be RankRowPartition"
+                )
+            rp = desc.rank_plan(r)
+            if part.rank != r or part.owned_count != rp.owned_count:
+                raise ValueError(
+                    f"layer {layer_id} partition[{r}] (rank={part.rank}, owned={part.owned_count}) "
+                    f"does not match descriptor rank {r} (owned={rp.owned_count})"
+                )
         layer_t0 = time.perf_counter()
 
         # 1. Pack
@@ -2175,17 +2283,27 @@ def execute_indexed_halo_layers(
             req = transport.start_exchange(
                 desc, packed_sends, direction="forward", layer_id=layer_id
             )
-            # 3. Interior compute overlaps with in-flight comm!
-            t0 = time.perf_counter()
-            interior_outs = tuple(
-                cbs.interior_fn(r, current_owned[r], parts[r])
-                for r in range(desc.num_ranks)
-            )
-            interior_time_s = time.perf_counter() - t0
-            # 4. Exposed wait (only residual comm time not hidden by interior work)
-            t0 = time.perf_counter()
-            packed_recvs = req.wait()
-            exposed_wait_s = time.perf_counter() - t0
+            waited = False
+            try:
+                # 3. Interior compute overlaps with in-flight comm!
+                t0 = time.perf_counter()
+                interior_outs = tuple(
+                    cbs.interior_fn(r, current_owned[r], parts[r])
+                    for r in range(desc.num_ranks)
+                )
+                interior_time_s = time.perf_counter() - t0
+                # 4. Exposed wait (only residual comm time not hidden by interior work)
+                t0 = time.perf_counter()
+                packed_recvs = req.wait()
+                waited = True
+                exposed_wait_s = time.perf_counter() - t0
+            finally:
+                if not waited:
+                    # Drain in-flight transfers before propagating interior_fn exceptions.
+                    try:
+                        req.wait()
+                    except Exception:
+                        pass
         else:
             # Blocking schedule: full start + wait is exposed before interior work!
             t0 = time.perf_counter()

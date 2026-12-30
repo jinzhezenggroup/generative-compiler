@@ -422,3 +422,5 @@ def test_multi_axis_reduce_scatter_source_bytes_and_all_to_all_halo_guards() -> 
         (2, 2),
     ]
     assert SpmdPlan.from_payload(prog5, plan_indexed.to_payload()) == plan_indexed
+    with pytest.raises(ValueError, match="IndexedHaloExchangeDescriptor"):
+        reference_collective("indexed_halo_exchange", ((1, 2), (3, 4)))

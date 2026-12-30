@@ -718,6 +718,11 @@ def reference_collective(
     """Pure CPU reference semantics for the bounded v1 collective set."""
     if kind not in COLLECTIVE_KINDS:
         raise ValueError("unknown collective kind")
+    if kind == "indexed_halo_exchange":
+        raise ValueError(
+            "indexed_halo_exchange requires an explicit IndexedHaloExchangeDescriptor; "
+            "use simulate_indexed_halo_forward or simulate_indexed_halo_adjoint"
+        )
     rows = tuple(tuple(row) for row in shard_values)
     if not rows:
         raise ValueError("collective requires at least one shard")
