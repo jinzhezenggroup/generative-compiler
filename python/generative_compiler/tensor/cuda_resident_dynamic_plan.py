@@ -476,6 +476,238 @@ def _match_broadcast_batched_gemm(
     )
 
 
+@dataclass(frozen=True)
+class _RunGroupedBatchedGemm:
+    """Static-batch GEMM whose weight operand is a repeated-index gather view.
+
+    Represents row-major ``C[B, M_dyn, N] = alpha * A[B, M_dyn, K] @ op(W[pos[b]])``
+    where ``W`` is a compact materialized tensor ``(D, K, N)`` (or ``(D, N, K)``)
+    indexed along axis 0 by contiguous runs ``(start_b, run_len, src_idx)``.
+    Each contiguous run executes as one contiguous ``cublasGemmEx`` with
+    ``M_run = run_len * M_dyn``, eliminating weight duplication while increasing
+    Tensor Core arithmetic intensity.
+    """
+
+    a_step: int
+    w_step: int
+    trans_b: bool
+    runs: tuple[tuple[int, int, int], ...]
+    b_total: int
+    m_dim: SymDim
+    n_dim: SymDim
+    k_dim: SymDim
+    alpha: float
+
+
+def _unwrap_run_grouped_weight(
+    plan: typing.Any,
+    step_idx: int,
+    sym_shapes: list[tuple[SymDim, ...]],
+) -> tuple[int, tuple[int, ...], bool] | None:
+    """Unwrap virtual reshape/transpose wrappers over an axis-0 static gather.
+
+    Returns ``(w_step, positions, transposed_inner)`` when ``step_idx`` is a
+    3-axis view ``(B, R0, R1)`` (after flattening unit axes) backed by a
+    materialized static tensor ``w_step`` indexed along axis 0 via ``gather`` or
+    ``indexed_gather``, with ``transposed_inner=True`` iff the two non-unit
+    inner dimensions of ``w_step`` are swapped relative to ``step_idx``.
+    """
+    cur = step_idx
+    if not plan.steps[cur].virtual:
+        return None
+    cur_sh = sym_shapes[cur]
+    if len(cur_sh) < 3 or not all(d.is_static for d in cur_sh):
+        return None
+    b_ext = int(cur_sh[0].factor)
+    if b_ext <= 1:
+        return None
+    transposed_inner = False
+    visited: set[int] = set()
+    while plan.steps[cur].virtual:
+        if cur in visited:
+            return None
+        visited.add(cur)
+        st = plan.steps[cur]
+        nd = st.node
+        op = nd.op
+        if op == "stop_gradient":
+            cur = st.inputs[0]
+            continue
+        if op == "reshape":
+            if len(st.inputs) != 1:
+                return None
+            inp = st.inputs[0]
+            in_sh = sym_shapes[inp]
+            if not in_sh or not all(d.is_static for d in in_sh):
+                return None
+            if int(in_sh[0].factor) != b_ext:
+                return None
+            cur = inp
+            continue
+        if op == "transpose":
+            if len(st.inputs) != 1:
+                return None
+            axes = tuple(int(a) for a in nd.attrs["axes"])
+            if not axes or axes[0] != 0:
+                return None
+            inp = st.inputs[0]
+            in_sh = sym_shapes[inp]
+            if not all(d.is_static for d in in_sh):
+                return None
+            non_unit_perm = [ax for ax in axes[1:] if int(in_sh[ax].factor) > 1]
+            if len(non_unit_perm) <= 1:
+                pass
+            elif len(non_unit_perm) == 2:
+                if non_unit_perm[0] > non_unit_perm[1]:
+                    transposed_inner = not transposed_inner
+            else:
+                return None
+            cur = inp
+            continue
+        if op in ("gather", "indexed_gather"):
+            if int(nd.attrs["axis"]) != 0 or len(st.inputs) != 1:
+                return None
+            w_step = st.inputs[0]
+            if plan.steps[w_step].virtual:
+                return None
+            w_sh = sym_shapes[w_step]
+            if not w_sh or not all(d.is_static for d in w_sh):
+                return None
+            positions = tuple(int(p) for p in nd.attrs["positions"])
+            if len(positions) != b_ext:
+                return None
+            return w_step, positions, transposed_inner
+        return None
+    return None
+
+
+def _match_run_grouped_batched_gemm(
+    plan: typing.Any,
+    i: int,
+    sym_shapes: list[tuple[SymDim, ...]],
+    absorbed: frozenset[int],
+    *,
+    uniform_constants: typing.Mapping[int, typing.Any]
+    | typing.AbstractSet[int] = frozenset(),
+    node_invariant_widths: typing.Mapping[int, int] | None = None,
+) -> _RunGroupedBatchedGemm | None:
+    """Match ``einsum`` with a static-batch repeated-gather weight to run-grouped cuBLAS."""
+    step = plan.steps[i]
+    if step.virtual or i in absorbed or step.node.op != "einsum":
+        return None
+    if len(step.inputs) != 2 or step.node.spec.dtype not in ("float32", "float64"):
+        return None
+    in0, in1 = step.inputs
+    if (
+        plan.steps[in0].node.spec.dtype != step.node.spec.dtype
+        or plan.steps[in1].node.spec.dtype != step.node.spec.dtype
+    ):
+        return None
+    a_lbls, b_lbls = step.node.attrs["labels"]
+    out_lbls = tuple(step.node.attrs["output"])
+    if len(set(a_lbls)) != len(a_lbls) or len(set(b_lbls)) != len(b_lbls):
+        return None
+    out_sh = sym_shapes[i]
+    if len(out_sh) < 3 or not out_sh[0].is_static:
+        return None
+    b_lbl = out_lbls[0]
+    b_total = int(out_sh[0].factor)
+    if b_total <= 1 or a_lbls[0] != b_lbl or b_lbls[0] != b_lbl:
+        return None
+
+    # Exactly one operand is materialized dynamic (B, M_dyn, K) and the other is
+    # a virtual repeated-index gather view (B, K, N) or (B, N, K).
+    w_info_1 = _unwrap_run_grouped_weight(plan, in1, sym_shapes)
+    w_info_0 = None if w_info_1 is not None else _unwrap_run_grouped_weight(plan, in0, sym_shapes)
+    if w_info_1 is not None:
+        a_step, w_step, positions, w_trans_inner = in0, *w_info_1
+        a_rem, w_rem = a_lbls[1:], b_lbls[1:]
+        a_rem_sh, w_rem_sh = sym_shapes[in0][1:], sym_shapes[in1][1:]
+    elif w_info_0 is not None:
+        a_step, w_step, positions, w_trans_inner = in1, *w_info_0
+        a_rem, w_rem = b_lbls[1:], a_lbls[1:]
+        a_rem_sh, w_rem_sh = sym_shapes[in1][1:], sym_shapes[in0][1:]
+    else:
+        return None
+
+    if (
+        plan.steps[a_step].virtual
+        or a_step in uniform_constants
+        or w_step in uniform_constants
+        or (node_invariant_widths is not None and a_step in node_invariant_widths)
+    ):
+        return None
+    c_rem = out_lbls[1:]
+    a_set, w_set, c_set = set(a_rem), set(w_rem), set(c_rem)
+    k_set = (a_set & w_set) - c_set
+    if not k_set or (a_set & w_set) != k_set or (a_set ^ w_set) != c_set:
+        return None
+    m_lbls = tuple(l for l in c_rem if l in a_set - w_set)
+    n_lbls = tuple(l for l in c_rem if l in w_set - a_set)
+    k_lbls = tuple(l for l in a_rem if l in k_set)
+    if not m_lbls or not n_lbls or not k_lbls:
+        return None
+
+    matched = match_direct_gemm_axes(
+        a_rem,
+        w_rem,
+        c_rem,
+        (),
+        m_lbls,
+        n_lbls,
+        k_lbls,
+        allow_swap=False,
+    )
+    if matched is None:
+        return None
+    _swapped, left_trans, right_trans, _b_ord, left_rows, right_cols, k_ord = matched
+    if left_trans:
+        return None
+    dim_map: dict[int, SymDim] = {}
+    for l, d in zip(a_rem, a_rem_sh, strict=True):
+        dim_map[l] = d
+    for l, d in zip(w_rem, w_rem_sh, strict=True):
+        dim_map[l] = d
+    m_dim = _sym_product([dim_map[l] for l in left_rows])
+    n_dim = _sym_product([dim_map[l] for l in right_cols])
+    k_dim = _sym_product([dim_map[l] for l in k_ord])
+    if m_dim.is_static or not n_dim.is_static or not k_dim.is_static:
+        return None
+    n_val, k_val = int(n_dim.factor), int(k_dim.factor)
+    if min(n_val, k_val) < 4:
+        return None
+    if _sym_product(sym_shapes[w_step][1:]) != SymDim(None, k_val * n_val):
+        return None
+
+    # Compress positions into contiguous runs (start_b, run_len, src_idx).
+    runs: list[tuple[int, int, int]] = []
+    cur_start = 0
+    cur_src = positions[0]
+    for idx_p in range(1, len(positions)):
+        if positions[idx_p] != cur_src:
+            runs.append((cur_start, idx_p - cur_start, cur_src))
+            cur_start = idx_p
+            cur_src = positions[idx_p]
+    runs.append((cur_start, len(positions) - cur_start, cur_src))
+    if len(runs) >= b_total:
+        return None
+
+    # Effective transpose of w_step's (K, N) slice in row-major order.
+    eff_trans_b = right_trans ^ w_trans_inner
+    alpha = scalar_type(step.node.spec.dtype).coefficient(step.node.attrs["coefficient"])
+    return _RunGroupedBatchedGemm(
+        a_step=a_step,
+        w_step=w_step,
+        trans_b=eff_trans_b,
+        runs=tuple(runs),
+        b_total=b_total,
+        m_dim=m_dim,
+        n_dim=n_dim,
+        k_dim=k_dim,
+        alpha=alpha,
+    )
+
+
 def _collect_virtual_deps(plan: typing.Any, root: int) -> list[int]:
     """Return all virtual steps transitively referenced by ``root`` (excluding root)."""
     out: list[int] = []

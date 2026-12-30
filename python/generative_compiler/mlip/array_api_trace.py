@@ -2535,6 +2535,9 @@ from ._graph_builders import (  # noqa: E402
     build_edge_energy_and_grad_program as build_edge_energy_and_grad_program,
 )
 from ._graph_builders import (  # noqa: E402
+    build_edge_training_program as build_edge_training_program,
+)
+from ._graph_builders import (  # noqa: E402
     build_energy_and_forces_program as build_energy_and_forces_program,
 )
 from ._graph_builders import (  # noqa: E402

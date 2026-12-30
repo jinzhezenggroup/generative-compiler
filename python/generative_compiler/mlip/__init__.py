@@ -14,6 +14,7 @@ from .array_api_trace import (
     ArrayApiTracer,
     TracedMlipProgram,
     _prune_ad_zero_branches,
+    build_edge_training_program,
     fold_static_weight_subgraphs,
 )
 from .auto_compress import (
@@ -114,6 +115,7 @@ __all__ = [
     "auto_compress_edge_mlip",
     "build_dual_stream_short_long_program",
     "build_edge_geometry_nodes",
+    "build_edge_training_program",
     "build_flash_neighbor_attention_program",
     "build_mlip_energy_force_virial_program",
     "build_rematerialized_multihop_program",

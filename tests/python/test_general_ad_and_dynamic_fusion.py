@@ -334,3 +334,209 @@ def test_dynamic_cuda_node_invariant_strided_gemm_zero_div_slice_and_warp_matmul
     assert "(z_0) / (sym1)" not in bundle.cuda_source
     assert "float b_col[16];" in bundle.cuda_source
     assert "float b_reg[8];" in bundle.cuda_source
+
+
+def test_run_grouped_batched_gemm_and_zero_weight_duplication() -> None:
+    """Repeated-index gather weights lower to run-grouped cublasGemmEx without weight bloat."""
+    from generative_compiler.mlip._graph_builders import fold_static_weight_subgraphs
+    from generative_compiler.tensor.ir import indexed_gather
+
+    n_t = 17
+    d_i = Index("d", IndexSpace("_array_extent_3", "matrix", 3))
+    b_i = Index("b", IndexSpace("_array_extent_9", "matrix", 9))
+    n_i = Index("n", IndexSpace(f"_array_extent_{n_t}", "matrix", n_t))
+    k_i = Index("k", IndexSpace("_array_extent_64", "matrix", 64))
+    o_i = Index("o", IndexSpace("_array_extent_128", "matrix", 128))
+
+    w = input_tensor("w", TensorSpec((d_i, k_i, o_i), dtype="float32", role="parameter"))
+    x = input_tensor("x", TensorSpec((b_i, n_i, k_i), dtype="float32", role="input"))
+    w_rep = indexed_gather(w, 0, (0, 1, 1, 1, 2, 2, 2, 2, 2), b_i)
+    y = einsum("bnk,bko->bno", x, w_rep)
+
+    w_arr = np.ones((3, 64, 128), dtype=np.float32)
+    folded, feeds = fold_static_weight_subgraphs(Program({"y": y}), {"w": w_arr})
+    # Repeated-index gather (>64 KiB) must NOT be materialized into a 3x larger weight copy.
+    assert sum(a.nbytes for a in feeds.values()) == w_arr.nbytes
+
+    for prec in ("fp32", "bf16"):
+        bundle = compile_dynamic_program(
+            folded,
+            backend="cuda",
+            dynamic_axes={"x": {1: "N"}},
+            symbol_order=("N",),
+            weight_feeds=feeds,
+            gemm_precision=prec,
+            target="sm_120",
+        )
+        assert bundle.manifest["static_arena_bytes"] < 2 * w_arr.nbytes
+        # 3 contiguous runs -> 3 cublasGemmEx calls instead of 9 duplicated batched slices.
+        assert bundle.cuda_source.count("cublasGemmEx(") == 3
+
+
+def test_uniform_gather_adjoint_reduction_preserves_dynamic_axis() -> None:
+    """Adjoint of a uniform-position gather reduces the dynamic axis rather than scattering it."""
+    from generative_compiler.tensor.ir import indexed_gather
+
+    n_t = 11
+    u1_i = Index("u1", IndexSpace("_array_extent_1", "matrix", 1))
+    n_i = Index("n", IndexSpace(f"_array_extent_{n_t}", "matrix", n_t))
+    c_i = Index("c", IndexSpace("_array_extent_8", "matrix", 8))
+
+    p = input_tensor(
+        "p", TensorSpec((u1_i, c_i), dtype="float32", role="input", differentiable=True)
+    )
+    x = input_tensor("x", TensorSpec((n_i, c_i), dtype="float32", role="input"))
+    p_rep = indexed_gather(p, 0, (0,) * n_t, n_i)
+    loss = reduce_sum(multiply(p_rep, x), (0, 1))
+    vjp = transpose_program(Program({"loss": loss}), ("loss",), inputs=("p",))
+    grad_prog = optimize(vjp.program)
+
+    # Dynamic symbolic propagation succeeds with no static scatter_add on symbolic axis N.
+    bundle = compile_dynamic_program(
+        grad_prog,
+        backend="cuda",
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        target="sm_120",
+    )
+    assert "cuda_eval" in bundle.cuda_source
+
+
+def test_bounded_1d_derived_root_auto_tabulation() -> None:
+    """Auto-tabulation handles rational-compressed s = u / (c + u) 1D MLPs accurately."""
+    from fractions import Fraction
+
+    from generative_compiler.mlip._graph_builders import (
+        auto_tabulate_1d_radial_subgraphs,
+    )
+    from generative_compiler.tensor.ir import constant, divide, exp, sqrt
+
+    e_t = 13
+    e_i = Index("e", IndexSpace(f"_array_extent_{e_t}", "matrix", e_t))
+    v3_i = Index("v3", IndexSpace("_array_extent_3", "matrix", 3))
+    one_i = Index("one", IndexSpace("_array_extent_1", "matrix", 1))
+    h_i = Index("h", IndexSpace("_array_extent_8", "matrix", 8))
+    o_i = Index("o", IndexSpace("_array_extent_4", "matrix", 4))
+
+    ev = input_tensor("edge_vec", TensorSpec((e_i, v3_i), dtype="float32", role="input"))
+    scale = input_tensor("pair_scale", TensorSpec((e_i, one_i), dtype="float32", role="input"))
+    w1 = input_tensor("w1", TensorSpec((one_i, h_i), dtype="float32", role="parameter"))
+    w2 = input_tensor("w2", TensorSpec((h_i, o_i), dtype="float32", role="parameter"))
+
+    r2 = reduce_sum(multiply(ev, ev), (1,))
+    r = sqrt(
+        add(r2, broadcast(constant(Fraction(1, 10000), TensorSpec((), dtype="float32", role="constant")), (e_i,), ()))
+    )
+    u = divide(reshape(r, (e_i, one_i)), scale)
+    c15 = broadcast(
+        constant(Fraction(3, 2), TensorSpec((), dtype="float32", role="constant")),
+        (e_i, one_i),
+        (),
+    )
+    s = divide(u, add(c15, u))
+    h = exp(einsum("ea,ah->eh", s, w1))
+    out = einsum("eh,ho->eo", h, w2)
+
+    rng = np.random.default_rng(7)
+    feeds = {
+        "w1": rng.normal(0.0, 0.3, size=(1, 8)).astype(np.float32),
+        "w2": rng.normal(0.0, 0.3, size=(8, 4)).astype(np.float32),
+    }
+    orig_prog = Program({"out": out})
+    tab_prog, tab_feeds = auto_tabulate_1d_radial_subgraphs(
+        orig_prog, feeds, rcut=6.0, spline_step=0.01
+    )
+    assert any(nd.op == "cubic_spline_1d" for nd in tab_prog.nodes)
+
+    test_in = {
+        "edge_vec": rng.uniform(0.3, 1.8, size=(e_t, 3)).astype(np.float32),
+        "pair_scale": rng.uniform(1.2, 2.4, size=(e_t, 1)).astype(np.float32),
+    }
+    ref = execute(orig_prog, {**feeds, **test_in}).outputs["out"]
+    got = execute(tab_prog, {**tab_feeds, **test_in}).outputs["out"]
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5)
+
+
+def test_build_edge_training_program_joint_second_order_ad() -> None:
+    """Public build_edge_training_program builds joint E+F+dW graph and emits lowp/tf32 CUDA."""
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip import ArrayApiTracer, build_edge_training_program
+    from generative_compiler.tensor.ir import input_tensor as ir_input
+
+    n_t, e_t = 5, 8
+    tr = ArrayApiTracer()
+    ev = tr.register_input("edge_vec", (e_t, 3), dtype="float32", differentiable=True)
+    dst_idx = tr.register_input("dst_idx", (e_t,), dtype="int64")
+    src_idx = tr.register_input("src_idx", (e_t,), dtype="int64")
+    e_ref = tr.register_input("e_ref", (), dtype="float32")
+    f_ref = tr.register_input("f_ref", (n_t, 3), dtype="float32")
+    inv_n = tr.register_input("inv_n", (), dtype="float32")
+    w_e = tr.register_input("w_e", (), dtype="float32")
+    w_f = tr.register_input("w_f", (), dtype="float32")
+
+    p0 = SymbolicArray(
+        ir_input(
+            "p_0",
+            TensorSpec(
+                (Index("a0", IndexSpace("_array_extent_3", "matrix", 3)), Index("a1", IndexSpace("_array_extent_16", "matrix", 16))),
+                dtype="float32",
+                role="input",
+                differentiable=True,
+            ),
+        )
+    )
+    p1 = SymbolicArray(
+        ir_input(
+            "p_1",
+            TensorSpec(
+                (Index("b0", IndexSpace("_array_extent_16", "matrix", 16)), Index("b1", IndexSpace("_array_extent_1", "matrix", 1))),
+                dtype="float32",
+                role="input",
+                differentiable=True,
+            ),
+        )
+    )
+    with tr.activate():
+        h = tr.tanh(tr.matmul(ev, p0))
+        e_edge = tr.reshape(tr.matmul(h, p1), (e_t,))
+        total_e = tr.sum(e_edge, axis=0)
+
+    traced_tr, grad_map = build_edge_training_program(
+        total_e,
+        trainable_param_names=("p_0", "p_1"),
+        dst_idx_node=dst_idx,
+        src_idx_node=src_idx,
+        e_ref_node=e_ref,
+        f_ref_node=f_ref,
+        inv_n_node=inv_n,
+        w_e_node=w_e,
+        w_f_node=w_f,
+        weight_feeds=tr.weights,
+        dynamic_axes={
+            "edge_vec": {0: "E"},
+            "dst_idx": {0: "E"},
+            "src_idx": {0: "E"},
+            "f_ref": {0: "N"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N", "src_idx": "N"},
+    )
+    assert set(grad_map) == {"p_0", "p_1"}
+    assert {"loss", "energy", "forces", "g_p_0", "g_p_1"}.issubset(
+        traced_tr.program.outputs
+    )
+    # Verify both TF32 and BF16 emit cleanly with dynamic-K weight-gradient GEMMs.
+    for prec in ("tf32", "bf16"):
+        bundle = compile_dynamic_program(
+            traced_tr.program,
+            backend="cuda",
+            dynamic_axes=traced_tr.dynamic_axes,
+            symbol_order=traced_tr.symbol_order,
+            weight_feeds=traced_tr.weight_feeds,
+            index_target_symbols=traced_tr.index_target_symbols,
+            gemm_precision=prec,
+            target="sm_120",
+        )
+        assert "cublasGemmEx" in bundle.cuda_source
+        if prec == "bf16":
+            assert "CUBLAS_GEMM_DEFAULT_TENSOR_OP" in bundle.cuda_source
