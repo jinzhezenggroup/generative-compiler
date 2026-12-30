@@ -52,6 +52,10 @@ from .dynamic_symbolic import (
 )
 from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
 from .rational_power import emit_rational_power_statements
+from .webgpu_chunking import (
+    WebGPUDeviceCapabilities,
+    prove_webgpu_batch_axis_independence,
+)
 
 WEBGPU_WGSL_MODULE_MARKER = "// === GQC_WGSL_MODULE:"
 
@@ -358,7 +362,7 @@ def _wgsl_literal(dtype: str, raw: typing.Any) -> str:
     if isinstance(raw, tuple) and len(raw) == 2:
         fval = float(Fraction(raw[0], raw[1]))
     else:
-        fval = float(raw)
+        fval = float(typing.cast("float", raw))
     if dtype == "float32":
         return _wgsl_f32_lit(fval)
     if dtype == "float64":
@@ -1490,6 +1494,176 @@ def _collect_reachable_readers(
     return sorted(needed)
 
 
+def _emit_cooperative_reduce_kernel(
+    plan: typing.Any,
+    step_idx: int,
+    *,
+    sym_shapes: list[tuple[SymDim, ...]],
+    sym_ids: dict[str, int],
+    out_meta_idx: int,
+    use_subgroups: bool,
+) -> tuple[str, SymDim]:
+    """Emit a cooperative 128-thread workgroup FP32 reduction kernel.
+
+    When ``use_subgroups`` is True, uses ``subgroupAdd`` with dynamic
+    ``@builtin(subgroup_size)`` handling (supporting every legal width in
+    ``[4, 128]`` and partial groups in uniform control flow). Otherwise emits
+    the portable WebGPU 1.0 shared-memory tree reduction fallback with zero
+    WGSL extensions.
+    """
+    step = plan.steps[step_idx]
+    node = step.node
+    child = step.inputs[0]
+    src_sym = sym_shapes[child]
+    src_strides = _sym_strides(src_sym)
+    shape = sym_shapes[step_idx]
+    reduced_axes = tuple(node.attrs["axes"])
+    reduced_set = set(reduced_axes)
+
+    z_stmts, z_coords = _hoist_wgsl_coords("zc", "out_idx", shape, sym_ids)
+    base_terms: list[tuple[str, SymDim]] = []
+    d_pos = 0
+    for ax in range(len(src_sym)):
+        if ax not in reduced_set:
+            base_terms.append((z_coords[d_pos], src_strides[ax]))
+            d_pos += 1
+    base_expr = _sym_wgsl_offset_terms(base_terms, sym_ids)
+
+    red_spans: list[tuple[SymDim, SymDim]] = []
+    idx_ax = 0
+    while idx_ax < len(reduced_axes):
+        start_ax = reduced_axes[idx_ax]
+        end_ax = start_ax
+        while idx_ax + 1 < len(reduced_axes) and reduced_axes[idx_ax + 1] == end_ax + 1:
+            idx_ax += 1
+            end_ax = reduced_axes[idx_ax]
+        span_dim = _sym_product(src_sym[start_ax : end_ax + 1])
+        red_spans.append((span_dim, src_strides[end_ax]))
+        idx_ax += 1
+
+    reduce_total_dim = _sym_product([d for d, _ in red_spans])
+    ep = f"gqc_step_{step_idx}"
+    lines: list[str] = []
+    if use_subgroups:
+        lines.extend(
+            [
+                "@compute @workgroup_size(128, 1, 1)",
+                f"fn {ep}(",
+                "  @builtin(workgroup_id) wg_id: vec3<u32>,",
+                "  @builtin(local_invocation_id) lid: vec3<u32>,",
+                "  @builtin(subgroup_invocation_id) sg_lane: u32,",
+                "  @builtin(subgroup_size) sg_size: u32,",
+                ") {",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "@compute @workgroup_size(128, 1, 1)",
+                f"fn {ep}(",
+                "  @builtin(workgroup_id) wg_id: vec3<u32>,",
+                "  @builtin(local_invocation_id) lid: vec3<u32>,",
+                ") {",
+            ]
+        )
+
+    lines.extend(
+        [
+            "  let out_idx: u32 = wg_id.y * params.u1 + wg_id.x;",
+            "  if (out_idx >= params.u0) { return; }",
+            "  let tid: u32 = lid.x;",
+        ]
+    )
+    lines.extend(z_stmts)
+    if base_expr != "0u":
+        lines.append(f"  let r_base: u32 = {base_expr};")
+
+    lines.append("  var local_acc: f32 = 0.0;")
+    if len(red_spans) == 1:
+        span_dim, span_stride = red_spans[0]
+        lines.append(f"  let reduce_len: u32 = {_sym_wgsl_expr(span_dim, sym_ids)};")
+        if span_stride.is_static and span_stride.factor == 1:
+            idx_expr = "r_lin" if base_expr == "0u" else "(r_base + r_lin)"
+        else:
+            lines.append(
+                f"  let r_stride: u32 = {_sym_wgsl_expr(span_stride, sym_ids)};"
+            )
+            step_term = "(r_lin * r_stride)"
+            idx_expr = step_term if base_expr == "0u" else f"(r_base + {step_term})"
+        lines.extend(
+            [
+                "  for (var r_lin: u32 = tid; r_lin < reduce_len; r_lin = r_lin + 128u) {",
+                f"    local_acc = local_acc + read_{child}({idx_expr});",
+                "  }",
+            ]
+        )
+    else:
+        lines.append(
+            f"  let reduce_len: u32 = {_sym_wgsl_expr(reduce_total_dim, sym_ids)};"
+        )
+        for m, (span_dim, span_stride) in enumerate(red_spans):
+            lines.append(f"  let re_{m}: u32 = {_sym_wgsl_expr(span_dim, sym_ids)};")
+            lines.append(f"  let rs_{m}: u32 = {_sym_wgsl_expr(span_stride, sym_ids)};")
+        lines.append(
+            "  for (var r_lin: u32 = tid; r_lin < reduce_len; r_lin = r_lin + 128u) {"
+        )
+        lines.append("    var rem: u32 = r_lin;")
+        lines.append(
+            "    var src_idx: u32 = 0u;"
+            if base_expr == "0u"
+            else "    var src_idx: u32 = r_base;"
+        )
+        for m in reversed(range(len(red_spans))):
+            if m > 0:
+                lines.append(f"    let rc_{m}: u32 = rem % re_{m};")
+                lines.append(f"    rem = rem / re_{m};")
+                lines.append(f"    src_idx = src_idx + rc_{m} * rs_{m};")
+            else:
+                lines.append("    src_idx = src_idx + rem * rs_0;")
+        lines.append(f"    local_acc = local_acc + read_{child}(src_idx);")
+        lines.append("  }")
+
+    if use_subgroups:
+        lines.extend(
+            [
+                "  let sg_sum: f32 = subgroupAdd(local_acc);",
+                "  let sg_id: u32 = tid / sg_size;",
+                "  let num_sgs: u32 = (128u + sg_size - 1u) / sg_size;",
+                "  if (sg_lane == 0u) {",
+                "    gqc_sg_partials[sg_id] = sg_sum;",
+                "  }",
+                "  workgroupBarrier();",
+                "  var stage2: f32 = 0.0;",
+                "  for (var s: u32 = sg_lane; s < num_sgs; s = s + sg_size) {",
+                "    stage2 = stage2 + gqc_sg_partials[s];",
+                "  }",
+                "  let total: f32 = subgroupAdd(stage2);",
+                "  if (tid == 0u) {",
+                f"    work_arena[slot_meta[{out_meta_idx}u] + out_idx] = bitcast<u32>(total);",
+                "  }",
+                "}",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "  gqc_red_smem[tid] = local_acc;",
+                "  workgroupBarrier();",
+                "  for (var stride: u32 = 64u; stride > 0u; stride = stride >> 1u) {",
+                "    if (tid < stride) {",
+                "      gqc_red_smem[tid] = gqc_red_smem[tid] + gqc_red_smem[tid + stride];",
+                "    }",
+                "    workgroupBarrier();",
+                "  }",
+                "  if (tid == 0u) {",
+                f"    work_arena[slot_meta[{out_meta_idx}u] + out_idx] = bitcast<u32>(gqc_red_smem[0u]);",
+                "  }",
+                "}",
+            ]
+        )
+    return "\n".join(lines) + "\n", reduce_total_dim
+
+
 def emit_webgpu_dynamic_bundle(
     plan: typing.Any,
     *,
@@ -1499,6 +1673,8 @@ def emit_webgpu_dynamic_bundle(
     index_target_symbols: typing.Mapping[str, str] | None = None,
     weight_storage_dtype: str = "float32",
     shared_weights_layout: typing.Mapping[str, typing.Any] | None = None,
+    capabilities: WebGPUDeviceCapabilities | None = None,
+    reduction_strategy: str = "auto",
 ) -> WebGpuDynamicBundle:
     """Emit portable WebGPU 1.0 WGSL kernels and a JSON dispatch plan for a dynamic TensorPlan.
 
@@ -1508,10 +1684,27 @@ def emit_webgpu_dynamic_bundle(
     When ``shared_weights_layout`` is provided, static weights reuse the exact
     byte offsets from that layout and any non-uniform constants or index tables
     are embedded inline in ``plan_json["inline_static_copies"]``.
+
+    Optional ``capabilities`` strictly gates WGSL subgroup reductions
+    (``enable subgroups;``) on ``capabilities.subgroups=True`` while keeping
+    portable baseline emission free of any non-core extensions. ``shader_f16``
+    is treated as an independent precision capability and never emits
+    ``enable f16;`` unless explicitly authorized.
     """
     if weight_storage_dtype not in ("float32", "float16", "float64"):
         raise ValueError(
             "weight_storage_dtype must be 'float32', 'float16', or 'float64'"
+        )
+    eff_caps = capabilities if capabilities is not None else WebGPUDeviceCapabilities()
+    if not isinstance(eff_caps, WebGPUDeviceCapabilities):
+        raise TypeError("capabilities must be a WebGPUDeviceCapabilities instance")
+    if reduction_strategy not in ("auto", "scalar", "workgroup", "subgroup"):
+        raise ValueError(
+            "reduction_strategy must be 'auto', 'scalar', 'workgroup', or 'subgroup'"
+        )
+    if reduction_strategy == "subgroup" and not eff_caps.subgroups:
+        raise ValueError(
+            "reduction_strategy='subgroup' requires WebGPUDeviceCapabilities(subgroups=True)"
         )
     for step in plan.steps:
         if (
@@ -1784,6 +1977,8 @@ def emit_webgpu_dynamic_bundle(
     main_read_roots: list[int] = []
     atomic_read_roots: list[int] = []
     uses_shared_gemm = False
+    uses_subgroups = False
+    uses_workgroup_reduce = False
     gemm_dispatches = 0
     scatter_dispatches = 0
 
@@ -1850,6 +2045,7 @@ def emit_webgpu_dynamic_bundle(
                     "n": _sym_dim_json(n_eff, sym_ids),
                     "k": _sym_dim_json(k_dim, sym_ids),
                     "alpha": alpha,
+                    "workgroup_bytes": 4096,
                 }
             )
             uses_shared_gemm = True
@@ -2035,6 +2231,52 @@ def emit_webgpu_dynamic_bundle(
             )
             continue
 
+        # 3c-bis. Capability-gated subgroup or portable workgroup FP32 reduction!
+        if (
+            node.op == "reduce"
+            and dt == "float32"
+            and _accumulation_dtype(plan, i) == "float32"
+            and tuple(node.attrs["axes"])
+            and (
+                (eff_caps.subgroups and reduction_strategy in ("auto", "subgroup"))
+                or reduction_strategy == "workgroup"
+            )
+        ):
+            use_sg_here = eff_caps.subgroups and reduction_strategy in (
+                "auto",
+                "subgroup",
+            )
+            main_read_roots.extend(step.inputs)
+            kernel_src, reduce_total_dim = _emit_cooperative_reduce_kernel(
+                plan,
+                i,
+                sym_shapes=sym_shapes,
+                sym_ids=sym_ids,
+                out_meta_idx=out_meta_idx,
+                use_subgroups=use_sg_here,
+            )
+            main_step_kernels.append(kernel_src)
+            if use_sg_here:
+                uses_subgroups = True
+            else:
+                uses_workgroup_reduce = True
+            dispatches.append(
+                {
+                    "kind": "subgroup_reduction"
+                    if use_sg_here
+                    else "workgroup_reduction",
+                    "module": "main",
+                    "entry_point": f"gqc_step_{i}",
+                    "step": i,
+                    "total": _sym_dim_json(total_dim, sym_ids),
+                    "reduce_len": _sym_dim_json(reduce_total_dim, sym_ids),
+                    "workgroup_size": 128,
+                    "workgroup_bytes": 128 if use_sg_here else 512,
+                    "uses_subgroups": use_sg_here,
+                }
+            )
+            continue
+
         # 3d. General materialized elementwise / reduction / contraction step!
         main_read_roots.extend(step.inputs)
         body = _emit_wgsl_eval_body(
@@ -2157,14 +2399,24 @@ def emit_webgpu_dynamic_bundle(
     ]
     main_module_parts = [
         f"{WEBGPU_WGSL_MODULE_MARKER} main ===",
-        _WGSL_COMMON_HELPERS,
-        "@group(0) @binding(0) var<uniform> params: StepParams;",
-        "@group(0) @binding(1) var<storage, read> weights_arena: array<u32>;",
-        "@group(0) @binding(2) var<storage, read_write> work_arena: array<u32>;",
-        "@group(0) @binding(3) var<storage, read> slot_meta: array<u32>;\n",
     ]
+    if uses_subgroups:
+        main_module_parts.append("enable subgroups;\n")
+    main_module_parts.extend(
+        [
+            _WGSL_COMMON_HELPERS,
+            "@group(0) @binding(0) var<uniform> params: StepParams;",
+            "@group(0) @binding(1) var<storage, read> weights_arena: array<u32>;",
+            "@group(0) @binding(2) var<storage, read_write> work_arena: array<u32>;",
+            "@group(0) @binding(3) var<storage, read> slot_meta: array<u32>;\n",
+        ]
+    )
     if uses_shared_gemm:
         main_module_parts.append(_WGSL_SHARED_GEMM_F32)
+    if uses_subgroups:
+        main_module_parts.append("var<workgroup> gqc_sg_partials: array<f32, 32>;\n")
+    if uses_workgroup_reduce:
+        main_module_parts.append("var<workgroup> gqc_red_smem: array<f32, 128>;\n")
     main_module_parts.extend(main_readers)
     main_module_parts.extend(main_step_kernels)
 
@@ -2205,6 +2457,21 @@ def emit_webgpu_dynamic_bundle(
         + len(main_step_kernels)
         + len(atomic_step_kernels)
     )
+    batch_axis_proofs = {
+        sym: prove_webgpu_batch_axis_independence(
+            plan,
+            sym_shapes,
+            sym,
+            static_input_names=static_names,
+            index_target_symbols=index_target_symbols,
+        ).to_payload()
+        for sym in sym_order
+    }
+    max_workgroup_bytes = max(
+        (4096 if uses_shared_gemm else 0),
+        (512 if uses_workgroup_reduce else 0),
+        (128 if uses_subgroups else 0),
+    )
     plan_json: dict[str, typing.Any] = {
         "format": "gqc-webgpu-tensorir-v1",
         "symbols": list(sym_order),
@@ -2226,7 +2493,11 @@ def emit_webgpu_dynamic_bundle(
         "gemm_dispatches": gemm_dispatches,
         "scatter_dispatches": scatter_dispatches,
         "max_storage_buffers": 3,
-        "max_workgroup_bytes": 4096 if uses_shared_gemm else 0,
+        "max_workgroup_bytes": max_workgroup_bytes,
+        "capabilities": eff_caps.to_payload(),
+        "uses_subgroups": uses_subgroups,
+        "uses_f16": False,
+        "batch_axis_proofs": batch_axis_proofs,
     }
     plan_bytes = (json.dumps(plan_json, indent=2) + "\n").encode("utf-8")
     wgsl_bytes = wgsl_source.encode("utf-8")
@@ -2250,6 +2521,8 @@ def pack_webgpu_dynamic_bundle(
     out_dir: str | Path | None = None,
     wgsl_filename: str = "kernels.wgsl",
     plan_filename: str = "webgpu_plan.json",
+    capabilities: WebGPUDeviceCapabilities | None = None,
+    reduction_strategy: str = "auto",
 ) -> WebGpuDynamicBundle:
     """Emit WebGPU 1.0 WGSL shaders + plan JSON and optionally write them to ``out_dir``."""
     weights = dict(weight_feeds or {})
@@ -2261,6 +2534,8 @@ def pack_webgpu_dynamic_bundle(
         index_target_symbols=index_target_symbols,
         weight_storage_dtype=weight_storage_dtype,
         shared_weights_layout=shared_weights_layout,
+        capabilities=capabilities,
+        reduction_strategy=reduction_strategy,
     )
     if out_dir is not None:
         target = Path(out_dir)
