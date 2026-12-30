@@ -1666,6 +1666,17 @@ class ArrayApiTracer:
             out_shape = tuple(
                 int(d) * int(r) for d, r in zip(cur_shp, rep_tuple, strict=True)
             )
+            if isinstance(cur_x, _DeferredPairIndex):
+                return _DeferredPairIndex(
+                    i_idx=self.tile(cur_x.i_idx, rep_tuple),
+                    j_idx=(
+                        None
+                        if cur_x.j_idx is None
+                        else self.tile(cur_x.j_idx, rep_tuple)
+                    ),
+                    stride=cur_x.stride,
+                    shape=out_shape,
+                )
             return _DeferredIntTile(base=cur_x, reps=rep_tuple, shape=out_shape)
         val = self._as_vibe(x)
         if val.dtype == "int64" and id(val.node) in self._const_int_arrays:
