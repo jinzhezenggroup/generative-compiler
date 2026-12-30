@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 import typing
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -47,6 +48,32 @@ _EPS_FP16 = 2.0**-10  # ~9.77e-4
 _EPS_BF16 = 2.0**-7  # ~7.81e-3
 _EPS_FP32 = 2.0**-23  # ~1.19e-7
 
+_FP16_MAX = float(np.finfo(np.float16).max)  # 65504.0
+_FP16_MIN_NORMAL = float(np.finfo(np.float16).tiny)  # 2^-14 ~= 6.10e-5
+_BF16_MAX = float.fromhex("0x1.fep+127")  # ~3.3895e+38
+_BF16_MIN_NORMAL = float(np.finfo(np.float32).tiny)  # 2^-126 ~= 1.18e-38
+_FP32_MAX = float(np.finfo(np.float32).max)
+_FP32_MIN_NORMAL = float(np.finfo(np.float32).tiny)
+
+_GEMM_PRECISION_RANK: dict[str, int] = {
+    "fp16": 0,
+    "bf16": 1,
+    "fp32": 2,
+    "fp64": 3,
+}
+_GEMM_PRECISION_TO_TIER: dict[str, PrecisionTier] = {
+    "fp16": "fp16_tc",
+    "bf16": "bf16_tc",
+    "fp32": "fp32",
+    "fp64": "fp64_accum",
+}
+_TIER_RANK: dict[PrecisionTier, int] = {
+    "fp16_tc": 0,
+    "bf16_tc": 1,
+    "fp32": 2,
+    "fp64_accum": 3,
+}
+
 
 @dataclass(frozen=True)
 class OpPrecisionAssignment:
@@ -62,7 +89,17 @@ class OpPrecisionAssignment:
 
 @dataclass(frozen=True)
 class MixedPrecisionPlan:
-    """End-to-end adjoint-guided mixed-precision synthesis report."""
+    """End-to-end adjoint-guided mixed-precision synthesis report.
+
+    When ``validated`` and ``calibration_passed`` are both ``True``, the combined
+    ``(recommended_gemm_precision, recommended_accum_dtype)`` policy was executed
+    end-to-end on the supplied calibration feeds against all floating-point
+    program outputs (energy, forces/gradients, and any other observables) and
+    verified to remain finite within the requested tolerances relative to an
+    FP64-accumulated reference. Calibration validation reflects measured agreement
+    on the supplied calibration inputs and does not establish a uniform
+    analytical error bound across unseen inputs.
+    """
 
     target_arch: str
     target_energy_tol: float
@@ -71,6 +108,13 @@ class MixedPrecisionPlan:
     recommended_accum_dtype: typing.Literal["float32", "float64"]
     max_adjoint_condition: float
     op_assignments: tuple[OpPrecisionAssignment, ...]
+    validated: bool = False
+    calibration_passed: bool = False
+    measured_energy_error: float | None = None
+    measured_force_error: float | None = None
+    measured_max_output_error: float | None = None
+    measured_output_errors: tuple[tuple[str, float], ...] = ()
+    rationale: str = ""
 
 
 @dataclass(frozen=True)
@@ -180,6 +224,464 @@ def _eval_energy_and_grad(
     return e_val, g_val
 
 
+def _round_to_fp16(arr: np.ndarray) -> np.ndarray:
+    """Round an array to IEEE-754 binary16 values, returned as float32."""
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        return np.asarray(arr, dtype=np.float16).astype(np.float32)
+
+
+def _round_to_bf16(arr: np.ndarray) -> np.ndarray:
+    """Round an array to IEEE-754 bfloat16 (round-to-nearest-even), returned as float32."""
+    orig_shape = np.shape(arr)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        flat = np.array(arr, dtype=np.float32, copy=True, order="C").ravel()
+    u = flat.view(np.uint32)
+    abs_u = u & np.uint32(0x7FFFFFFF)
+    is_nan = abs_u > np.uint32(0x7F800000)
+    is_inf = abs_u == np.uint32(0x7F800000)
+    # Round-to-nearest-even on the discarded low 16 bits; finite values above
+    # _BF16_MAX (0x7F7F0000) carry cleanly into +/-Inf (0x7F800000).
+    rounding_bias = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    rounded = (u + rounding_bias) & np.uint32(0xFFFF0000)
+    rounded = np.where(is_inf, u & np.uint32(0xFFFF0000), rounded)
+    rounded = np.where(
+        is_nan, (u & np.uint32(0xFFFF0000)) | np.uint32(0x00400000), rounded
+    )
+    return np.asarray(rounded, dtype=np.uint32).view(np.float32).reshape(orig_shape)
+
+
+def _round_to_precision(arr: np.ndarray, precision: str) -> np.ndarray:
+    """Round an array to the operand storage representation of ``precision``."""
+    if precision == "fp16":
+        return _round_to_fp16(arr)
+    if precision == "bf16":
+        return _round_to_bf16(arr)
+    if precision == "fp32":
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            return np.asarray(arr, dtype=np.float32)
+    return np.asarray(arr, dtype=np.float64)
+
+
+def _format_limits(fmt: str) -> tuple[float, float, float]:
+    """Return ``(max_finite, min_normal, eps)`` for ``fp16``/``bf16``/``fp32``."""
+    if fmt == "fp16":
+        return _FP16_MAX, _FP16_MIN_NORMAL, _EPS_FP16
+    if fmt == "bf16":
+        return _BF16_MAX, _BF16_MIN_NORMAL, _EPS_BF16
+    return _FP32_MAX, _FP32_MIN_NORMAL, _EPS_FP32
+
+
+def _eval_einsum_abs_and_ref_f64(
+    node: typing.Any, operands: typing.Sequence[np.ndarray]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact FP64 contraction and ``|A| @ |B|`` cancellation numerator."""
+    a = node.attrs
+    coeff = float(Fraction(*a["coefficient"]))
+    if node.op == "einsum":
+        if any(v.size == 0 for v in operands):
+            z = np.zeros(node.spec.shape, dtype=np.float64)
+            return z, z
+        ref_args: list[typing.Any] = []
+        abs_args: list[typing.Any] = []
+        for val, labels in zip(operands, a["labels"], strict=True):
+            v64 = np.asarray(val, dtype=np.float64)
+            ref_args.extend((v64, list(labels)))
+            abs_args.extend((np.abs(v64), list(labels)))
+        out_labels = list(a["output"])
+        ref_out = (
+            np.asarray(np.einsum(*ref_args, out_labels, optimize=False), dtype=np.float64)
+            * coeff
+        )
+        abs_out = (
+            np.asarray(np.einsum(*abs_args, out_labels, optimize=False), dtype=np.float64)
+            * abs(coeff)
+        )
+        return ref_out, abs_out
+
+    # grouped_einsum: operands = (lhs, rhs, offsets)
+    lhs, rhs, offsets = operands
+    labels = a["labels"]
+    out_labels = list(a["output"])
+    num_groups = node.spec.shape[0]
+    ref_out = np.zeros(node.spec.shape, dtype=np.float64)
+    abs_out = np.zeros(node.spec.shape, dtype=np.float64)
+    elem_label = max((lbl for row in labels for lbl in row), default=-1) + 1
+    lhs_idx = [elem_label, *labels[0]]
+    rhs_idx = [elem_label, *labels[1]]
+    lhs64 = np.asarray(lhs, dtype=np.float64)
+    rhs64 = np.asarray(rhs, dtype=np.float64)
+    abs_lhs64 = np.abs(lhs64)
+    abs_rhs64 = np.abs(rhs64)
+    for group in range(num_groups):
+        start = int(offsets[group])
+        stop = int(offsets[group + 1])
+        if stop > start and lhs64.size > 0 and rhs64.size > 0:
+            ref_out[group] = (
+                np.einsum(
+                    lhs64[start:stop],
+                    lhs_idx,
+                    rhs64[start:stop],
+                    rhs_idx,
+                    out_labels,
+                    optimize=False,
+                )
+                * coeff
+            )
+            abs_out[group] = (
+                np.einsum(
+                    abs_lhs64[start:stop],
+                    lhs_idx,
+                    abs_rhs64[start:stop],
+                    rhs_idx,
+                    out_labels,
+                    optimize=False,
+                )
+                * abs(coeff)
+            )
+    return ref_out, abs_out
+
+
+def _eval_einsum_simulated(
+    node: typing.Any,
+    operands: typing.Sequence[np.ndarray],
+    *,
+    gemm_precision: str,
+    accum_dtype: str,
+) -> np.ndarray | None:
+    """Simulate a single ``einsum`` or ``grouped_einsum`` under ``gemm_precision``.
+
+    Low-precision GEMM modes (``fp16``, ``bf16``) round EVERY floating-point
+    operand to the target storage format before contracting in FP32 (matching
+    Tensor Core operand conversion + FP32 accumulation). Returns ``None`` if any
+    operand or contraction output overflows or becomes non-finite.
+    """
+    a = node.attrs
+    is_grouped = node.op == "grouped_einsum"
+    float_ops = operands[:2] if is_grouped else operands
+
+    # Screen & round every floating-point operand to the proposed storage format.
+    fmt_max = _format_limits(gemm_precision)[0] if gemm_precision != "fp64" else math.inf
+    rounded_ops: list[np.ndarray] = []
+    for op in float_ops:
+        op64 = np.asarray(op, dtype=np.float64)
+        if not np.isfinite(op64).all():
+            return None
+        if op64.size > 0 and float(np.max(np.abs(op64))) > fmt_max:
+            return None
+        q = _round_to_precision(op, gemm_precision)
+        if not np.isfinite(q).all():
+            return None
+        rounded_ops.append(q)
+
+    # Tensor Core FP16/BF16 GEMMs accumulate in FP32; higher precision modes
+    # respect ``accum_dtype`` and the node's own precision.
+    if gemm_precision in ("fp16", "bf16"):
+        contract_dt = np.dtype(np.float32)
+    elif gemm_precision == "fp64" or accum_dtype == "float64" or node.spec.dtype == "float64":
+        contract_dt = np.dtype(np.float64)
+    else:
+        contract_dt = np.dtype(np.float32)
+
+    coeff = contract_dt.type(float(Fraction(*a["coefficient"])))
+    try:
+        with np.errstate(divide="raise", invalid="raise", over="raise"):
+            if not is_grouped:
+                if any(v.size == 0 for v in rounded_ops):
+                    res = np.zeros(node.spec.shape, dtype=contract_dt)
+                else:
+                    args: list[typing.Any] = []
+                    for val, labels in zip(rounded_ops, a["labels"], strict=True):
+                        args.extend((np.asarray(val, dtype=contract_dt), list(labels)))
+                    res = (
+                        np.asarray(
+                            np.einsum(*args, list(a["output"]), optimize=False),
+                            dtype=contract_dt,
+                        )
+                        * coeff
+                    )
+            else:
+                lhs_q = np.asarray(rounded_ops[0], dtype=contract_dt)
+                rhs_q = np.asarray(rounded_ops[1], dtype=contract_dt)
+                offsets = operands[2]
+                labels = a["labels"]
+                out_labels = list(a["output"])
+                num_groups = node.spec.shape[0]
+                src_len = lhs_q.shape[0]
+                res = np.zeros(node.spec.shape, dtype=contract_dt)
+                elem_label = max((lbl for row in labels for lbl in row), default=-1) + 1
+                lhs_idx = [elem_label, *labels[0]]
+                rhs_idx = [elem_label, *labels[1]]
+                for group in range(num_groups):
+                    start = int(offsets[group])
+                    stop = int(offsets[group + 1])
+                    if start < 0 or stop < start or stop > src_len:
+                        return None
+                    if stop > start and lhs_q.size > 0 and rhs_q.size > 0:
+                        res[group] = (
+                            np.einsum(
+                                lhs_q[start:stop],
+                                lhs_idx,
+                                rhs_q[start:stop],
+                                rhs_idx,
+                                out_labels,
+                                optimize=False,
+                            )
+                            * coeff
+                        )
+            if not np.isfinite(res).all():
+                return None
+            out = np.asarray(res, dtype=node.spec.dtype)
+            if not np.isfinite(out).all():
+                return None
+            return out
+    except (FloatingPointError, OverflowError, ValueError):
+        return None
+
+
+def _screen_gemm_format(
+    node: typing.Any,
+    operands: typing.Sequence[np.ndarray],
+    fmt: str,
+    *,
+    ref_out_f64: np.ndarray,
+    cancel_cond: float,
+    out_scale: float,
+    eff_tol: float,
+) -> tuple[bool, str, float]:
+    """Screen all floating-point operands and rounded contraction for ``fmt``.
+
+    Checks operand finiteness, finite range (overflow), subnormal/underflow
+    precision loss, rounded-operand contraction error, and cancellation
+    conditioning so unsafe low-precision GEMMs are rejected before end-to-end
+    validation.
+    """
+    fmt_max, fmt_min_normal, fmt_eps = _format_limits(fmt)
+    tol_budget = eff_tol * 0.5 if fmt in ("fp16", "bf16") else eff_tol
+    float_ops = operands[:2] if node.op == "grouped_einsum" else operands
+
+    for m, op in enumerate(float_ops):
+        op64 = np.asarray(op, dtype=np.float64)
+        if not np.isfinite(op64).all():
+            return False, f"operand {m} is non-finite", math.inf
+        op_max = float(np.max(np.abs(op64))) if op64.size else 0.0
+        if op_max > fmt_max:
+            return (
+                False,
+                f"operand {m} max_abs={op_max:.3e} exceeds {fmt.upper()} max ({fmt_max:.3e})",
+                math.inf,
+            )
+        q = _round_to_precision(op, fmt)
+        if not np.isfinite(q).all():
+            return (
+                False,
+                f"operand {m} overflows/becomes non-finite in {fmt.upper()}",
+                math.inf,
+            )
+        nz = op64 != 0.0
+        if np.any(nz):
+            if np.all(q[nz] == 0.0):
+                return (
+                    False,
+                    f"operand {m} completely underflows to zero in {fmt.upper()}",
+                    math.inf,
+                )
+            if np.any(np.abs(op64[nz]) < fmt_min_normal):
+                op_err = float(np.max(np.abs(q.astype(np.float64) - op64)))
+                op_rel_err = op_err / max(op_max, 1e-30)
+                if op_rel_err > tol_budget:
+                    return (
+                        False,
+                        f"operand {m} loses precision in {fmt.upper()} subnormal/underflow range "
+                        f"(rel_err={op_rel_err:.2e} > {tol_budget:.2e})",
+                        op_rel_err,
+                    )
+
+    y_sim = _eval_einsum_simulated(
+        node, operands, gemm_precision=fmt, accum_dtype="float32"
+    )
+    if y_sim is None or not np.isfinite(y_sim).all():
+        return (
+            False,
+            f"contraction overflows or becomes non-finite in {fmt.upper()}",
+            math.inf,
+        )
+    local_abs_err = (
+        float(np.max(np.abs(y_sim.astype(np.float64) - ref_out_f64)))
+        if ref_out_f64.size
+        else 0.0
+    )
+    local_rel_err = local_abs_err / max(out_scale, 1e-12)
+    if not math.isfinite(local_rel_err) or local_rel_err > tol_budget:
+        return (
+            False,
+            f"{fmt.upper()} rounded-operand contraction error {local_rel_err:.2e} "
+            f"exceeds budget {tol_budget:.2e} (cancel_cond={cancel_cond:.1f})",
+            local_rel_err,
+        )
+    if cancel_cond * fmt_eps > tol_budget:
+        return (
+            False,
+            f"{fmt.upper()} cancellation risk (cancel_cond={cancel_cond:.1f}, "
+            f"cancel_cond*eps={cancel_cond * fmt_eps:.2e} > {tol_budget:.2e})",
+            local_rel_err,
+        )
+    return (
+        True,
+        f"GEMM operands and contraction safe in {fmt.upper()} "
+        f"(local_rel_err={local_rel_err:.2e}, cancel_cond={cancel_cond:.1f})",
+        local_rel_err,
+    )
+
+
+def _eval_program_precision(
+    program: Program,
+    feeds: typing.Mapping[str, np.ndarray],
+    *,
+    gemm_precision: str,
+    accum_dtype: str,
+) -> tuple[dict[str, np.ndarray] | None, str | None]:
+    """Execute ``program`` end-to-end with simulated ``(gemm_precision, accum_dtype)``."""
+    from generative_compiler.tensor.interpreter import _evaluate as _interp_eval
+
+    values: dict[typing.Any, np.ndarray] = {}
+    names = program.debug_names
+    with np.errstate(divide="raise", invalid="raise", over="raise"):
+        for node in program.live_nodes:
+            op_vals = [values[n] for n in node.inputs]
+            try:
+                if node.op in ("einsum", "grouped_einsum") and node.spec.dtype in (
+                    "float16",
+                    "bfloat16",
+                    "float32",
+                    "float64",
+                ):
+                    value = _eval_einsum_simulated(
+                        node,
+                        op_vals,
+                        gemm_precision=gemm_precision,
+                        accum_dtype=accum_dtype,
+                    )
+                    if value is None:
+                        return (
+                            None,
+                            f"non-finite or overflow at {names[node]} ({node.op}) in {gemm_precision}",
+                        )
+                elif (
+                    node.op == "reduce"
+                    and accum_dtype == "float64"
+                    and node.spec.dtype in ("float16", "bfloat16", "float32")
+                ):
+                    red64 = np.sum(
+                        np.asarray(op_vals[0], dtype=np.float64),
+                        axis=node.attrs["axes"],
+                        dtype=np.float64,
+                    )
+                    value = np.asarray(red64, dtype=node.spec.dtype)
+                else:
+                    value = np.asarray(_interp_eval(node, op_vals, feeds, None))
+            except (FloatingPointError, OverflowError, ValueError) as exc:
+                return (
+                    None,
+                    f"non-finite arithmetic at {names[node]} ({node.op}) in {gemm_precision}: {exc}",
+                )
+            if (
+                np.issubdtype(value.dtype, np.floating)
+                or np.issubdtype(value.dtype, np.complexfloating)
+            ) and not np.isfinite(value).all():
+                return (
+                    None,
+                    f"non-finite tensor at {names[node]} ({node.op}) in {gemm_precision}",
+                )
+            values[node] = value
+    return {name: values[nd] for name, nd in program.outputs.items()}, None
+
+
+def _validate_policy_outputs(
+    sim_outs: typing.Mapping[str, np.ndarray],
+    ref_outs: typing.Mapping[str, np.ndarray],
+    *,
+    target_energy_tol: float,
+    target_force_tol: float,
+    feeds: typing.Mapping[str, np.ndarray],
+) -> tuple[
+    bool,
+    float | None,
+    float | None,
+    float | None,
+    tuple[tuple[str, float], ...],
+    list[str],
+]:
+    """Compare simulated outputs against FP64 reference on all floating-point observables."""
+    energy_err: float | None = None
+    force_err: float | None = None
+    max_err: float | None = None
+    out_errs: list[tuple[str, float]] = []
+    failures: list[str] = []
+
+    for name, ref_arr in ref_outs.items():
+        if not (
+            np.issubdtype(ref_arr.dtype, np.floating)
+            or np.issubdtype(ref_arr.dtype, np.complexfloating)
+        ):
+            continue
+        sim_arr = sim_outs[name]
+        if not np.isfinite(sim_arr).all():
+            out_errs.append((name, math.inf))
+            failures.append(f"{name}=non-finite")
+            max_err = math.inf
+            if name in ("energy", "atom_energy"):
+                energy_err = math.inf
+            elif name in ("forces", "edge_grad") or "force" in name or "grad" in name:
+                force_err = math.inf
+            continue
+        diff = np.asarray(sim_arr, dtype=np.float64) - np.asarray(
+            ref_arr, dtype=np.float64
+        )
+        err = float(np.max(np.abs(diff))) if diff.size else 0.0
+
+        if name in ("energy", "atom_energy"):
+            tol = target_energy_tol
+            energy_err = err if energy_err is None else max(energy_err, err)
+        elif name in ("forces", "edge_grad") or "force" in name or "grad" in name:
+            tol = target_force_tol
+            # When validating edge_grad without an explicit forces output, also
+            # check signed atomic force assembly if edge indices are available.
+            if (
+                name == "edge_grad"
+                and "forces" not in ref_outs
+                and "dst_idx" in feeds
+                and diff.ndim == 2
+                and diff.shape[1] == 3
+            ):
+                dst_i = np.asarray(feeds["dst_idx"], dtype=np.int64)
+                if dst_i.ndim == 1 and dst_i.shape[0] == diff.shape[0] and dst_i.size:
+                    src_i = (
+                        np.asarray(feeds["src_idx"], dtype=np.int64)
+                        if "src_idx" in feeds
+                        else None
+                    )
+                    n_at = int(np.max(dst_i)) + 1
+                    if src_i is not None and src_i.ndim == 1 and src_i.shape[0] == diff.shape[0]:
+                        n_at = max(n_at, int(np.max(src_i)) + 1)
+                    if "dst_type" in feeds:
+                        n_at = max(n_at, int(np.asarray(feeds["dst_type"]).shape[0]))
+                    df_atom = np.zeros((n_at, 3), dtype=np.float64)
+                    np.add.at(df_atom, dst_i, diff)
+                    if src_i is not None and src_i.ndim == 1 and src_i.shape[0] == diff.shape[0]:
+                        np.add.at(df_atom, src_i, -diff)
+                    err = max(err, float(np.max(np.abs(df_atom))))
+            force_err = err if force_err is None else max(force_err, err)
+        else:
+            tol = min(target_energy_tol, target_force_tol)
+
+        out_errs.append((name, err))
+        max_err = err if max_err is None else max(max_err, err)
+        if not math.isfinite(err) or err > tol:
+            failures.append(f"{name} err={err:.2e} > tol={tol:.2e}")
+
+    return len(failures) == 0, energy_err, force_err, max_err, tuple(out_errs), failures
+
+
 def synthesize_mixed_precision_plan(
     program: Program,
     feeds: typing.Mapping[str, np.ndarray],
@@ -190,12 +692,22 @@ def synthesize_mixed_precision_plan(
     ref_energy: float | None = None,
     ref_force_scale: float | None = None,
 ) -> MixedPrecisionPlan:
-    """Synthesize per-operator precision tiers from primal/adjoint dynamic ranges.
+    """Synthesize and calibration-validate per-operator mixed-precision policies.
 
-    Inspects every live arithmetic operator in ``program`` using calibration
-    activations, estimates its condition-number amplification relative to the
-    energy/force scale, and assigns the fastest safe precision tier for
-    ``target``.
+    1. Screens every live GEMM/contraction operator (``einsum`` and
+       ``grouped_einsum``) across ALL operands for format representability
+       (range/overflow, non-finite values, subnormal/underflow precision loss)
+       and cancellation (both componentwise ``|A| @ |B|`` conditioning and
+       direct rounded-operand contraction error) in FP16, BF16, and FP32.
+    2. Validates the combined ``(gemm_precision, accum_dtype)`` policy end-to-end
+       against ALL floating-point program observables (energy, forces/gradients,
+       and any other outputs) on the supplied calibration ``feeds`` relative to
+       an FP64-accumulated reference, escalating precision automatically when a
+       candidate produces non-finite values or exceeds tolerance.
+
+    Note: passing calibration validation confirms agreement on the supplied
+    calibration inputs and does not establish a uniform analytical error bound
+    across arbitrary unseen inputs.
     """
     if not (math.isfinite(target_energy_tol) and target_energy_tol > 0.0):
         raise ValueError(
@@ -213,23 +725,36 @@ def synthesize_mixed_precision_plan(
         if isinstance(target, CudaTargetInfo)
         else cuda_target_info(normalize_cuda_architecture(target))
     )
+    supports_bf16 = tinfo.compute_capability_major >= 8
+    feeds_dict = dict(feeds)
     val_map, _, _ = _interp_run(
-        program, dict(feeds), debug=False, max_bytes=256 * 1024 * 1024
+        program, feeds_dict, debug=False, max_bytes=256 * 1024 * 1024
     )
     out_vals = {name: val_map[nd] for name, nd in program.outputs.items()}
+
+    # Compute an FP64-accumulated reference for end-to-end precision validation.
+    ref_outs_f64, _ = _eval_program_precision(
+        program, feeds_dict, gemm_precision="fp64", accum_dtype="float64"
+    )
+    ref_outs = ref_outs_f64 if ref_outs_f64 is not None else out_vals
+
     energy_val = (
         float(ref_energy)
         if ref_energy is not None
         else (
-            float(np.asarray(out_vals["energy"]).reshape(-1)[0])
-            if "energy" in out_vals
+            float(np.asarray(ref_outs["energy"]).reshape(-1)[0])
+            if "energy" in ref_outs
             else 1.0
         )
     )
     grad_arr = (
-        np.asarray(out_vals["edge_grad"], dtype=np.float64)
-        if "edge_grad" in out_vals
-        else np.ones(1, dtype=np.float64)
+        np.asarray(ref_outs["forces"], dtype=np.float64)
+        if "forces" in ref_outs
+        else (
+            np.asarray(ref_outs["edge_grad"], dtype=np.float64)
+            if "edge_grad" in ref_outs
+            else np.ones(1, dtype=np.float64)
+        )
     )
     e_scale = max(abs(energy_val), 1.0)
     f_scale = (
@@ -242,10 +767,12 @@ def synthesize_mixed_precision_plan(
         float(target_force_tol) / f_scale,
     )
 
-    # Probe real activation magnitudes of every live floating-point operator.
+    # Probe real activation magnitudes AND operand representability/cancellation.
     assignments: list[OpPrecisionAssignment] = []
     max_cond = 1.0
     gemm_tiers: list[PrecisionTier] = []
+    gemm_all_fp16_ok = True
+    gemm_all_bf16_ok = True
     needs_fp64_accum = False
 
     out_nodes = set(program.outputs.values())
@@ -268,50 +795,109 @@ def synthesize_mixed_precision_plan(
             a64 = np.asarray(arr, dtype=np.float64)
             max_abs = float(np.max(np.abs(a64))) if a64.size else 0.0
             rms = float(np.sqrt(np.mean(a64 * a64))) if a64.size else 0.0
-            # Dynamic range / cancellation proxy: large max_abs relative to rms or energy.
             cond = max(1.0, max_abs / max(rms, 1e-6), max_abs / e_scale)
         else:
             max_abs = 0.0
+            rms = 0.0
             cond = (
                 10.0
                 if nd.op
-                in ("einsum", "reduce", "scatter_add", "runtime_indexed_scatter_add")
+                in (
+                    "einsum",
+                    "grouped_einsum",
+                    "reduce",
+                    "scatter_add",
+                    "runtime_indexed_scatter_add",
+                )
                 else 2.0
             )
-        max_cond = max(max_cond, cond)
 
         is_global_reduction = (nd in out_nodes) or (
             nd.op in ("reduce", "scatter_add", "runtime_indexed_scatter_add")
             and len(shape) <= 1
         )
-        if is_global_reduction:
+        if nd.op in ("einsum", "grouped_einsum"):
+            op_vals = [val_map[inp] for inp in nd.inputs]
+            ref_c64, abs_c64 = _eval_einsum_abs_and_ref_f64(nd, op_vals)
+            out_max = float(np.max(np.abs(ref_c64))) if ref_c64.size else 0.0
+            out_rms = (
+                float(np.sqrt(np.mean(ref_c64 * ref_c64))) if ref_c64.size else 0.0
+            )
+            out_scale = max(out_max, out_rms, 1.0)
+            denom = np.maximum(np.abs(ref_c64), max(out_rms, e_scale * 1e-3, 1e-12))
+            cancel_cond = (
+                max(1.0, float(np.max(abs_c64 / denom))) if abs_c64.size else 1.0
+            )
+            cond = max(cond, cancel_cond)
+
+            fp16_ok, fp16_msg, _ = _screen_gemm_format(
+                nd,
+                op_vals,
+                "fp16",
+                ref_out_f64=ref_c64,
+                cancel_cond=cancel_cond,
+                out_scale=out_scale,
+                eff_tol=eff_tol,
+            )
+            bf16_ok, bf16_msg, _ = (
+                _screen_gemm_format(
+                    nd,
+                    op_vals,
+                    "bf16",
+                    ref_out_f64=ref_c64,
+                    cancel_cond=cancel_cond,
+                    out_scale=out_scale,
+                    eff_tol=eff_tol,
+                )
+                if supports_bf16
+                else (
+                    False,
+                    f"BF16 Tensor Cores unsupported on {tinfo.architecture}",
+                    math.inf,
+                )
+            )
+            fp32_ok, fp32_msg, _ = _screen_gemm_format(
+                nd,
+                op_vals,
+                "fp32",
+                ref_out_f64=ref_c64,
+                cancel_cond=cancel_cond,
+                out_scale=out_scale,
+                eff_tol=eff_tol,
+            )
+            gemm_all_fp16_ok = gemm_all_fp16_ok and fp16_ok
+            gemm_all_bf16_ok = gemm_all_bf16_ok and bf16_ok
+
+            if fp16_ok:
+                tier: PrecisionTier = "fp16_tc"
+                reason = fp16_msg
+            elif bf16_ok:
+                tier = "bf16_tc"
+                reason = f"FP16 rejected ({fp16_msg}); {bf16_msg}"
+            elif fp32_ok and nd.spec.dtype != "float64":
+                tier = "fp32"
+                reason = f"FP16 rejected ({fp16_msg}); BF16 rejected ({bf16_msg}); {fp32_msg}"
+            else:
+                tier = "fp64_accum"
+                needs_fp64_accum = True
+                reason = (
+                    f"High-condition/high-precision GEMM requires FP64 "
+                    f"(FP32 rejected: {fp32_msg}; cancel_cond={cancel_cond:.1f})."
+                )
+            gemm_tiers.append(tier)
+            if is_global_reduction and tier != "fp64_accum":
+                if cond * _EPS_FP32 > eff_tol * 0.25 or nd.spec.dtype == "float64":
+                    needs_fp64_accum = True
+        elif is_global_reduction:
             if cond * _EPS_FP32 > eff_tol * 0.25 or nd.spec.dtype == "float64":
-                tier: PrecisionTier = "fp64_accum"
+                tier = "fp64_accum"
                 needs_fp64_accum = True
                 reason = f"Global/output reduction (cond={cond:.1f}); FP64 accum prevents drift."
             else:
                 tier = "fp32"
                 reason = f"Reduction within FP32 tolerance (cond*eps32={cond * _EPS_FP32:.2e})."
-        elif nd.op == "einsum":
-            # GEMM-like contraction: check whether FP16/BF16 Tensor Cores meet error budget.
-            if cond * _EPS_FP16 <= eff_tol * 0.5 and (arr is None or max_abs < 2e4):
-                tier = "fp16_tc"
-                reason = f"GEMM safe for FP16 Tensor Cores (cond*eps16={cond * _EPS_FP16:.2e} <= {eff_tol * 0.5:.2e})."
-            elif cond * _EPS_BF16 <= eff_tol * 0.5:
-                tier = "bf16_tc"
-                reason = f"GEMM safe for BF16 Tensor Cores (cond*eps_bf16={cond * _EPS_BF16:.2e})."
-            elif cond * _EPS_FP32 <= eff_tol:
-                tier = "fp32"
-                reason = (
-                    f"GEMM requires FP32/TF32 (cond={cond:.1f} exceeds FP16 budget)."
-                )
-            else:
-                tier = "fp64_accum"
-                needs_fp64_accum = True
-                reason = f"High-condition GEMM (cond={cond:.1f}) requires FP64."
-            gemm_tiers.append(tier)
         else:
-            if cond * _EPS_FP32 <= eff_tol:
+            if cond * _EPS_FP32 <= eff_tol and nd.spec.dtype != "float64":
                 tier = "fp32"
                 reason = f"Elementwise/spline op safe in FP32 (cond*eps32={cond * _EPS_FP32:.2e})."
             else:
@@ -319,6 +905,7 @@ def synthesize_mixed_precision_plan(
                 needs_fp64_accum = True
                 reason = f"High-sensitivity op (cond={cond:.1f}) requires FP64."
 
+        max_cond = max(max_cond, cond)
         assignments.append(
             OpPrecisionAssignment(
                 op=nd.op,
@@ -331,22 +918,161 @@ def synthesize_mixed_precision_plan(
         )
 
     if any(t == "fp64_accum" for t in gemm_tiers):
-        rec_gemm: typing.Literal["fp16", "bf16", "fp32", "fp64"] = "fp64"
+        init_gemm: typing.Literal["fp16", "bf16", "fp32", "fp64"] = "fp64"
     elif gemm_tiers and all(t == "fp16_tc" for t in gemm_tiers):
-        rec_gemm = "fp16"
-    elif gemm_tiers and all(t in ("fp16_tc", "bf16_tc") for t in gemm_tiers):
-        rec_gemm = "bf16"
+        init_gemm = "fp16"
+    elif (
+        gemm_tiers
+        and supports_bf16
+        and all(t in ("fp16_tc", "bf16_tc") for t in gemm_tiers)
+    ):
+        init_gemm = "bf16"
     else:
-        rec_gemm = "fp32"
+        init_gemm = "fp32"
+    init_accum: typing.Literal["float32", "float64"] = (
+        "float64" if needs_fp64_accum else "float32"
+    )
+
+    # Build escalation ladder starting from the screened candidate and validate
+    # the COMBINED policy end-to-end on all calibration observables.
+    candidates: list[
+        tuple[
+            typing.Literal["fp16", "bf16", "fp32", "fp64"],
+            typing.Literal["float32", "float64"],
+        ]
+    ] = []
+    if init_gemm == "fp16" and gemm_all_fp16_ok:
+        candidates.append(("fp16", init_accum))
+    if (
+        _GEMM_PRECISION_RANK[init_gemm] <= _GEMM_PRECISION_RANK["bf16"]
+        and gemm_tiers
+        and supports_bf16
+        and gemm_all_bf16_ok
+    ):
+        candidates.append(("bf16", init_accum))
+    if _GEMM_PRECISION_RANK[init_gemm] <= _GEMM_PRECISION_RANK["fp32"]:
+        candidates.append(("fp32", init_accum))
+        if init_accum != "float64":
+            candidates.append(("fp32", "float64"))
+    candidates.append(("fp64", "float64"))
+
+    chosen_gemm: typing.Literal["fp16", "bf16", "fp32", "fp64"] = "fp64"
+    chosen_accum: typing.Literal["float32", "float64"] = "float64"
+    cal_passed = False
+    measured_e_err: float | None = None
+    measured_f_err: float | None = None
+    measured_max_err: float | None = None
+    measured_out_errs: tuple[tuple[str, float], ...] = ()
+    escalation_notes: list[str] = []
+
+    for cand_gemm, cand_accum in candidates:
+        sim_outs, sim_err = _eval_program_precision(
+            program,
+            feeds_dict,
+            gemm_precision=cand_gemm,
+            accum_dtype=cand_accum,
+        )
+        if sim_outs is None:
+            escalation_notes.append(f"{cand_gemm}/{cand_accum} rejected ({sim_err})")
+            continue
+        passed, e_err, f_err, m_err, out_errs, fail_reasons = _validate_policy_outputs(
+            sim_outs,
+            ref_outs,
+            target_energy_tol=float(target_energy_tol),
+            target_force_tol=float(target_force_tol),
+            feeds=feeds_dict,
+        )
+        if passed:
+            chosen_gemm = cand_gemm
+            chosen_accum = cand_accum
+            cal_passed = True
+            measured_e_err = e_err
+            measured_f_err = f_err
+            measured_max_err = m_err
+            measured_out_errs = out_errs
+            break
+        escalation_notes.append(
+            f"{cand_gemm}/{cand_accum} rejected ({'; '.join(fail_reasons)})"
+        )
+        # Keep the last measured errors in case all candidates fail.
+        measured_e_err = e_err
+        measured_f_err = f_err
+        measured_max_err = m_err
+        measured_out_errs = out_errs
+
+    # Keep per-operator GEMM tiers consistent with any end-to-end escalation.
+    final_gemm_tier = _GEMM_PRECISION_TO_TIER[chosen_gemm]
+    if (
+        chosen_gemm != init_gemm or chosen_accum != init_accum
+    ) and escalation_notes:
+        esc_summary = "; ".join(escalation_notes)
+        updated_assignments: list[OpPrecisionAssignment] = []
+        for a_item in assignments:
+            if (
+                a_item.op in ("einsum", "grouped_einsum")
+                and _TIER_RANK[a_item.recommended_tier] < _TIER_RANK[final_gemm_tier]
+            ):
+                updated_assignments.append(
+                    OpPrecisionAssignment(
+                        op=a_item.op,
+                        node_name=a_item.node_name,
+                        shape=a_item.shape,
+                        adjoint_condition=a_item.adjoint_condition,
+                        recommended_tier=final_gemm_tier,
+                        reason=(
+                            f"Escalated from {a_item.recommended_tier} to {final_gemm_tier} "
+                            f"after end-to-end calibration check ({esc_summary})."
+                        ),
+                    )
+                )
+            else:
+                updated_assignments.append(a_item)
+        assignments = updated_assignments
+
+    err_parts: list[str] = []
+    if measured_e_err is not None:
+        err_parts.append(
+            f"energy_err={measured_e_err:.2e} (tol={target_energy_tol:.2e})"
+        )
+    if measured_f_err is not None:
+        err_parts.append(
+            f"force_err={measured_f_err:.2e} (tol={target_force_tol:.2e})"
+        )
+    if not err_parts and measured_max_err is not None:
+        err_parts.append(f"max_out_err={measured_max_err:.2e}")
+    err_summary = ", ".join(err_parts) if err_parts else "no floating-point outputs"
+    if cal_passed:
+        esc_prefix = (
+            f"Escalated ({'; '.join(escalation_notes)}) -> "
+            if escalation_notes
+            else ""
+        )
+        rationale = (
+            f"{esc_prefix}End-to-end calibration validated {chosen_gemm}/{chosen_accum} "
+            f"on supplied feeds ({err_summary}; empirical calibration agreement, not a "
+            f"uniform bound over unseen inputs)."
+        )
+    else:
+        rationale = (
+            f"End-to-end calibration FAILED even at {chosen_gemm}/{chosen_accum} "
+            f"({'; '.join(escalation_notes)}; {err_summary})."
+        )
 
     return MixedPrecisionPlan(
         target_arch=tinfo.architecture,
         target_energy_tol=float(target_energy_tol),
         target_force_tol=float(target_force_tol),
-        recommended_gemm_precision=rec_gemm,
-        recommended_accum_dtype="float64" if needs_fp64_accum else "float32",
+        recommended_gemm_precision=chosen_gemm,
+        recommended_accum_dtype=chosen_accum,
         max_adjoint_condition=float(max_cond),
         op_assignments=tuple(assignments),
+        validated=True,
+        calibration_passed=cal_passed,
+        measured_energy_error=measured_e_err,
+        measured_force_error=measured_f_err,
+        measured_max_output_error=measured_max_err,
+        measured_output_errors=measured_out_errs,
+        rationale=rationale,
     )
 
 
