@@ -120,8 +120,15 @@ def _build_mlip_cpu_bridge(
     species: tuple[str, ...],
     weights_sha256: str,
     prefix: str = "gqc_",
+    export_c_abi: bool = True,
 ) -> str:
-    """Emit a pure C++17 host C ABI bridge matching ``mlip_cuda.h``."""
+    """Emit a pure C++17 host C ABI bridge matching ``mlip_cuda.h``.
+
+    When ``export_c_abi`` is False, emits internal functions inside
+    ``namespace {prefix}cpu_impl`` so :mod:`universal_export` can embed the
+    native OpenMP CPU backend alongside a lazy-loaded CUDA payload inside a
+    single universal ``.so`` without C symbol collisions.
+    """
     dyn_in = core_manifest["dynamic_inputs"]
     outs = core_manifest["outputs"]
     sym_order = list(core_manifest["symbols"])
@@ -216,10 +223,63 @@ def _build_mlip_cpu_bridge(
     type_list_c = ", ".join(f'"{_escape_c_str(sym)}"' for sym in species)
     weights_bytes = int(core_manifest["weights_bin"]["nbytes"])
     caps = (
-        "(GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_VIRIAL"
+        "(GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_NATIVE_CPU | GQC_MLIP_CUDA_CAP_VIRIAL"
         + (" | GQC_MLIP_CUDA_CAP_ATOM_VIRIAL" if not is_dense_nlist else "")
         + (" | GQC_MLIP_CUDA_CAP_ATOM_ENERGY" if atom_energy_slot >= 0 else "")
         + ")"
+    )
+    ctx_type = "gqc_mlip_cuda_context_t" if export_c_abi else f"{prefix}cpu_context_t"
+    handle_type = "gqc_mlip_cuda_handle_t" if export_c_abi else f"{prefix}cpu_context_t*"
+    abi_open = 'extern "C" {' if export_c_abi else f"namespace {prefix}cpu_impl {{"
+    abi_close = '}  // extern "C"' if export_c_abi else f"}}  // namespace {prefix}cpu_impl"
+    fn_prefix = "gqc_mlip_cuda_" if export_c_abi else ""
+    device_stubs = (
+        f"""
+int32_t gqc_mlip_cuda_eval_device_ex(
+    gqc_mlip_cuda_handle_t handle,
+    const gqc_mlip_cuda_nlist_view_t* view,
+    double* d_f,
+    double* d_e_atom,
+    double* h_etotal,
+    double* h_virial6,
+    double* d_atom_virial6,
+    void* cuda_stream) {{
+  (void)view; (void)d_f; (void)d_e_atom; (void)h_etotal; (void)h_virial6; (void)d_atom_virial6; (void)cuda_stream;
+  const char* msg = "This MLIP bundle was compiled for CPU host execution only; use gqc_mlip_cuda_eval_host.";
+  if (handle) handle->last_error = msg;
+  g_{prefix}cpu_last_error = msg;
+  return -100;
+}}
+
+int32_t gqc_mlip_cuda_eval_device(
+    gqc_mlip_cuda_handle_t handle,
+    const gqc_mlip_cuda_nlist_view_t* view,
+    double* d_f,
+    double* d_e_atom,
+    double* h_etotal,
+    double* h_virial6,
+    void* cuda_stream) {{
+  return gqc_mlip_cuda_eval_device_ex(handle, view, d_f, d_e_atom, h_etotal, h_virial6, nullptr, cuda_stream);
+}}
+
+int32_t gqc_mlip_cuda_eval_device_async(
+    gqc_mlip_cuda_handle_t handle,
+    const gqc_mlip_cuda_nlist_view_t* view,
+    double* d_f,
+    double* d_e_atom,
+    double* d_ev7,
+    int32_t ev7_accumulate,
+    double* d_atom_virial6,
+    void* cuda_stream) {{
+  (void)view; (void)d_f; (void)d_e_atom; (void)d_ev7; (void)ev7_accumulate; (void)d_atom_virial6; (void)cuda_stream;
+  const char* msg = "This MLIP bundle was compiled for CPU host execution only; use gqc_mlip_cuda_eval_host.";
+  if (handle) handle->last_error = msg;
+  g_{prefix}cpu_last_error = msg;
+  return -100;
+}}
+"""
+        if export_c_abi
+        else ""
     )
 
     return f"""
@@ -310,7 +370,7 @@ static std::string discover_default_weights_path() {{
 
 }}  // namespace {prefix}cpu_bridge
 
-struct gqc_mlip_cuda_context_t {{
+struct {ctx_type} {{
   void* core = nullptr;
   std::string last_error;
   std::vector<int32_t> row_ptr;
@@ -321,19 +381,19 @@ struct gqc_mlip_cuda_context_t {{
 
 static thread_local std::string g_{prefix}cpu_last_error;
 
-extern "C" {{
+{abi_open}
 
-const gqc_mlip_cuda_info_t* gqc_mlip_cuda_get_info(void) {{
+const gqc_mlip_cuda_info_t* {fn_prefix}get_info(void) {{
   return &{prefix}cpu_bridge::kModelInfo;
 }}
 
-int32_t gqc_mlip_cuda_create(const char* weights_path, gqc_mlip_cuda_handle_t* out_handle) {{
+int32_t {fn_prefix}create(const char* weights_path, {handle_type}* out_handle) {{
   if (!out_handle) {{
     g_{prefix}cpu_last_error = "out_handle is null";
     return -1;
   }}
   *out_handle = nullptr;
-  auto* h = new (std::nothrow) gqc_mlip_cuda_context_t();
+  auto* h = new (std::nothrow) {ctx_type}();
   if (!h) {{
     g_{prefix}cpu_last_error = "failed to allocate CPU MLIP handle";
     return -2;
@@ -384,57 +444,14 @@ int32_t gqc_mlip_cuda_create(const char* weights_path, gqc_mlip_cuda_handle_t* o
   return 0;
 }}
 
-void gqc_mlip_cuda_destroy(gqc_mlip_cuda_handle_t handle) {{
+void {fn_prefix}destroy({handle_type} handle) {{
   if (!handle) return;
   if (handle->core) {prefix}model_destroy(handle->core);
   delete handle;
 }}
-
-int32_t gqc_mlip_cuda_eval_device_ex(
-    gqc_mlip_cuda_handle_t handle,
-    const gqc_mlip_cuda_nlist_view_t* view,
-    double* d_f,
-    double* d_e_atom,
-    double* h_etotal,
-    double* h_virial6,
-    double* d_atom_virial6,
-    void* cuda_stream) {{
-  (void)view; (void)d_f; (void)d_e_atom; (void)h_etotal; (void)h_virial6; (void)d_atom_virial6; (void)cuda_stream;
-  const char* msg = "This MLIP bundle was compiled for CPU host execution only; use gqc_mlip_cuda_eval_host.";
-  if (handle) handle->last_error = msg;
-  g_{prefix}cpu_last_error = msg;
-  return -100;
-}}
-
-int32_t gqc_mlip_cuda_eval_device(
-    gqc_mlip_cuda_handle_t handle,
-    const gqc_mlip_cuda_nlist_view_t* view,
-    double* d_f,
-    double* d_e_atom,
-    double* h_etotal,
-    double* h_virial6,
-    void* cuda_stream) {{
-  return gqc_mlip_cuda_eval_device_ex(handle, view, d_f, d_e_atom, h_etotal, h_virial6, nullptr, cuda_stream);
-}}
-
-int32_t gqc_mlip_cuda_eval_device_async(
-    gqc_mlip_cuda_handle_t handle,
-    const gqc_mlip_cuda_nlist_view_t* view,
-    double* d_f,
-    double* d_e_atom,
-    double* d_ev7,
-    int32_t ev7_accumulate,
-    double* d_atom_virial6,
-    void* cuda_stream) {{
-  (void)view; (void)d_f; (void)d_e_atom; (void)d_ev7; (void)ev7_accumulate; (void)d_atom_virial6; (void)cuda_stream;
-  const char* msg = "This MLIP bundle was compiled for CPU host execution only; use gqc_mlip_cuda_eval_host.";
-  if (handle) handle->last_error = msg;
-  g_{prefix}cpu_last_error = msg;
-  return -100;
-}}
-
-int32_t gqc_mlip_cuda_eval_host_ex(
-    gqc_mlip_cuda_handle_t h,
+{device_stubs}
+int32_t {fn_prefix}eval_host_ex(
+    {handle_type} h,
     const gqc_mlip_cuda_host_view_t* view,
     double* h_f,
     double* h_e_atom,
@@ -840,22 +857,22 @@ int32_t gqc_mlip_cuda_eval_host_ex(
   }}
 }}
 
-int32_t gqc_mlip_cuda_eval_host(
-    gqc_mlip_cuda_handle_t h,
+int32_t {fn_prefix}eval_host(
+    {handle_type} h,
     const gqc_mlip_cuda_host_view_t* view,
     double* h_f,
     double* h_e_atom,
     double* h_etotal,
     double* h_virial6) {{
-  return gqc_mlip_cuda_eval_host_ex(h, view, h_f, h_e_atom, h_etotal, h_virial6, nullptr);
+  return {fn_prefix}eval_host_ex(h, view, h_f, h_e_atom, h_etotal, h_virial6, nullptr);
 }}
 
-const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t handle) {{
+const char* {fn_prefix}last_error({handle_type} handle) {{
   if (handle && !handle->last_error.empty()) return handle->last_error.c_str();
   return g_{prefix}cpu_last_error.c_str();
 }}
 
-}}  // extern "C"
+{abi_close}
 """
 
 
