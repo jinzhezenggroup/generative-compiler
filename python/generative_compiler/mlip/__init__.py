@@ -75,6 +75,12 @@ from .spatial_cutoff_lowering import (
     lower_all_pairs_o_n2_to_o_n,
 )
 from .spec import MlipModelSpec
+from .train_export import (
+    MlipTrainingArtifact,
+    build_edge_directional_hessian_training_program,
+    build_edge_inference_program,
+    export_native_mlip_training_artifact,
+)
 from .universal_export import (
     MlipUniversalArtifact,
     compile_mlip_universal_bundle,
@@ -97,6 +103,7 @@ __all__ = [
     "MixedPrecisionPlan",
     "MlipCpuArtifact",
     "MlipModelSpec",
+    "MlipTrainingArtifact",
     "MlipUniversalArtifact",
     "OpPrecisionAssignment",
     "RematerializedMultihopGradResult",
@@ -114,7 +121,9 @@ __all__ = [
     "apply_conservative_amp_policy",
     "auto_compress_edge_mlip",
     "build_dual_stream_short_long_program",
+    "build_edge_directional_hessian_training_program",
     "build_edge_geometry_nodes",
+    "build_edge_inference_program",
     "build_edge_training_program",
     "build_flash_neighbor_attention_program",
     "build_mlip_energy_force_virial_program",
@@ -129,6 +138,7 @@ __all__ = [
     "detect_o_nd2_triplet_angular",
     "export_mlip_cpu",
     "export_mlip_universal",
+    "export_native_mlip_training_artifact",
     "factorize_triplet_angular_to_o_e",
     "fit_certified_hermite_1d_table",
     "fit_certified_rational_1d",
