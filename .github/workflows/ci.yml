@@ -112,6 +112,7 @@ jobs:
           retention-days: 7
 
   frontend-tests:
+    name: frontend-tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
