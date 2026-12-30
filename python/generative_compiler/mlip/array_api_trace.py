@@ -1011,6 +1011,69 @@ class ArrayApiTracer:
                     base = ns.multiply(base, base)
             assert acc is not None
             return acc
+        if isinstance(x2, SymbolicArray):
+            if x2.dtype == "bool":
+                raise TypeError("pow exponent must be numeric, not bool")
+            # Constant 0-D int64 exponent tracked in _const_int_arrays.
+            if (
+                x2.dtype == "int64"
+                and x2.shape == ()
+                and id(x2.node) in self._const_int_arrays
+            ):
+                return self.pow(v, int(self._const_int_arrays[id(x2.node)].item()))
+            if x2.dtype == "int64":
+                raise TypeError("runtime int64 pow exponent is unsupported")
+            # Constant 0-D real floating exponent: promote base if needed and route
+            # small integer values through repeated squaring so negative/zero/complex
+            # bases remain valid.
+            if (
+                x2.node.op == "constant"
+                and x2.node.spec.shape == ()
+                and x2.dtype in ("float32", "float64")
+                and len(x2.node.attrs.get("values", ())) == 1
+            ):
+                if x2.dtype == "float64":
+                    if v.dtype == "float32":
+                        v = self.astype(v, "float64")
+                    elif v.dtype == "complex64":
+                        v = self.astype(v, "complex128")
+                num, den = x2.node.attrs["values"][0]
+                if den == 1 and 0 <= num <= 16:
+                    return self.pow(v, int(num))
+                if den == 1 and -16 <= num < 0:
+                    denom = self.pow(v, int(-num))
+                    one_scalar = tensor_ir.constant(
+                        Fraction(1), TensorSpec(dtype=denom.dtype, role="constant")
+                    )
+                    one_c = (
+                        one_scalar
+                        if not denom.node.spec.indices
+                        else tensor_ir.broadcast(one_scalar, denom.node.spec.indices, ())
+                    )
+                    return SymbolicArray(tensor_ir.divide(one_c, denom.node))
+                return self.pow(v, Fraction(num, den))
+            # Runtime tensor exponent: widen real base precision before log(v)
+            # (tensor_ir.log requires real floating inputs), then cast log_v and x2
+            # to the promoted target dtype so mixed dtypes and named IndexSpaces work.
+            # Lowers via exp(x2 * log(v)) (requires strictly positive real base v > 0;
+            # supports forward and reverse symbolic AD).
+            dts = {v.dtype, x2.dtype}
+            if dts & {"complex64", "complex128"}:
+                target_dt = (
+                    "complex128"
+                    if (dts & {"float64", "complex128"})
+                    else "complex64"
+                )
+            else:
+                target_dt = "float64" if "float64" in dts else "float32"
+            if v.dtype == "float32" and target_dt in ("float64", "complex128"):
+                v = self.astype(v, "float64")
+            log_v = self.log(v)
+            if log_v.dtype != target_dt:
+                log_v = self.astype(log_v, target_dt)
+            if x2.dtype != target_dt:
+                x2 = self.astype(x2, target_dt)
+            return self.exp(self.multiply(x2, log_v))
         return ns.pow(v, _to_exact_scalar(x2, v.dtype))
 
     def exp(self, x: object, /) -> SymbolicArray:

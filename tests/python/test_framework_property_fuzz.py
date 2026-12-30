@@ -7,7 +7,8 @@ TensorIR and PyTorch expression DAGs:
 2. Backend soundness: ``NativeTensorProgram`` parity + ``emit_cuda`` validity
 3. Higher-order AD soundness: symbolic VJP, JVP, and 2nd-order HVP vs central
    finite differences
-4. PyTorch FX frontend soundness: ``lower_fx_to_tensor_ir`` + VJP vs eager PyTorch
+4. PyTorch FX & JAX Jaxpr frontend soundness: ``lower_fx_to_tensor_ir`` and
+   ``lower_jaxpr_to_tensor_ir`` + VJP vs eager PyTorch / JAX
 """
 
 from __future__ import annotations
@@ -228,3 +229,155 @@ def test_property_torch_fx_random_dag_forward_and_grad_parity(
                     rtol=1e-10,
                     atol=1e-10,
                 )
+
+
+@pytest.mark.property
+@settings(
+    max_examples=12,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+    derandomize=True,
+)
+@given(gen=tensorir_dag_strategy(min_ops=2, max_ops=6, dtypes=("float32",), allow_where=True))
+def test_property_optimizer_and_backend_equivalence_fp32(gen: GeneratedProgram) -> None:
+    """Property: random float32 TensorIR DAGs preserve semantics across optimize and CUDA emit."""
+    assert_program_parity(
+        gen.program,
+        gen.feeds,
+        backends=("interpreter", "optimize", "cuda_emit"),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+
+@pytest.mark.property
+@pytest.mark.frontend
+@pytest.mark.skipif(
+    importlib.util.find_spec("jax") is None,
+    reason="JAX is not installed",
+)
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+    derandomize=True,
+)
+@given(
+    ops=st.lists(
+        st.sampled_from(
+            (
+                "add",
+                "sub",
+                "mul",
+                "sin",
+                "cos",
+                "tanh",
+                "sigmoid",
+                "matmul",
+                "transpose",
+                "mean_sub",
+                "erf",
+                "erfc",
+            )
+        ),
+        min_size=2,
+        max_size=5,
+    ),
+    d0=st.integers(min_value=2, max_value=4),
+    d1=st.integers(min_value=2, max_value=4),
+    seed=st.integers(min_value=0, max_value=50_000),
+)
+def test_property_jax_jaxpr_random_dag_forward_and_grad_parity(
+    ops: list[str], d0: int, d1: int, seed: int
+) -> None:
+    """Property: random JAX DAGs lower via lower_jaxpr_to_tensor_ir and match eager JAX + jax.grad."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from generative_compiler.jax_jaxpr import lower_jaxpr_to_tensor_ir
+
+    prev_x64 = bool(getattr(jax.config, "x64_enabled", False))
+    jax.config.update("jax_enable_x64", True)
+    try:
+        rng = np.random.default_rng(seed)
+        x_np = rng.uniform(0.25, 1.0, size=(d0, d1)).astype(np.float64)
+        y_np = rng.uniform(0.25, 1.0, size=(d0, d1)).astype(np.float64)
+        w_np = rng.uniform(-0.5, 0.5, size=(d1, d1)).astype(np.float64)
+
+        def fn(x: typing.Any, y: typing.Any, w: typing.Any) -> typing.Any:
+            cur = x
+            for idx, op in enumerate(ops):
+                other = y if idx % 2 == 0 else cur
+                if op == "add":
+                    cur = cur + other
+                elif op == "sub":
+                    cur = cur - 0.5 * other
+                elif op == "mul":
+                    cur = cur * (0.5 * other + 0.5)
+                elif op == "sin":
+                    cur = jnp.sin(cur)
+                elif op == "cos":
+                    cur = jnp.cos(cur)
+                elif op == "tanh":
+                    cur = jnp.tanh(cur)
+                elif op == "sigmoid":
+                    cur = jax.nn.sigmoid(cur)
+                elif op == "matmul":
+                    cur = cur @ w
+                elif op == "transpose":
+                    cur = jnp.swapaxes(jnp.swapaxes(cur, 0, 1), 0, 1)
+                elif op == "mean_sub":
+                    cur = cur - jnp.mean(cur, axis=-1, keepdims=True)
+                elif op == "erf":
+                    cur = jax.scipy.special.erf(cur * 0.5)
+                elif op == "erfc":
+                    cur = jax.scipy.special.erfc(cur * 0.5)
+            return jnp.sum(cur)
+
+        xj, yj, wj = jnp.asarray(x_np), jnp.asarray(y_np), jnp.asarray(w_np)
+        e_ref = np.asarray(fn(xj, yj, wj), dtype=np.float64)
+        g_ref = jax.grad(fn, argnums=(0, 1, 2))(xj, yj, wj)
+
+        from generative_compiler.mlip.array_api_trace import ArrayApiTracer
+
+        tr = ArrayApiTracer()
+        sx = tr.register_input("x", x_np.shape, dtype="float64", differentiable=True)
+        sy = tr.register_input("y", y_np.shape, dtype="float64", differentiable=True)
+        sw = tr.register_input("w", w_np.shape, dtype="float64", differentiable=True)
+        tr, out = lower_jaxpr_to_tensor_ir(
+            fn,
+            (xj, yj, wj),
+            tracer=tr,
+            sym_inputs=(sx, sy, sw),
+            default_float_dtype="float64",
+        )
+        prog = optimize(Program({"out": out.node}))
+        feeds = {**tr.weights, "x": x_np, "y": y_np, "w": w_np}
+        live_in = {nd.attrs["name"] for nd in prog.live_nodes if nd.op == "input"}
+        got_e = execute(prog, {k: v for k, v in feeds.items() if k in live_in}).outputs["out"]
+        has_erf = "erf" in ops or "erfc" in ops
+        tol = 1e-4 if has_erf else 1e-10
+        np.testing.assert_allclose(got_e, e_ref, rtol=tol, atol=tol)
+
+        active = tuple(nm for nm in ("x", "y", "w") if nm in live_in)
+        if active:
+            vjp = transpose_program(
+                prog,
+                ("out",),
+                inputs=active,
+                allow_external_mask_where=True,
+                allow_comparison_where=True,
+            )
+            vjp_feeds = {**feeds, "bar_out": np.array(1.0, dtype=np.float64)}
+            vjp_in = {nd.attrs["name"] for nd in vjp.program.live_nodes if nd.op == "input"}
+            vjp_out = execute(
+                vjp.program, {k: v for k, v in vjp_feeds.items() if k in vjp_in}
+            ).outputs
+            ref_map = {
+                "x": np.asarray(g_ref[0], dtype=np.float64),
+                "y": np.asarray(g_ref[1], dtype=np.float64),
+                "w": np.asarray(g_ref[2], dtype=np.float64),
+            }
+            for nm in active:
+                np.testing.assert_allclose(vjp_out[f"bar_{nm}"], ref_map[nm], rtol=tol, atol=tol)
+    finally:
+        jax.config.update("jax_enable_x64", prev_x64)

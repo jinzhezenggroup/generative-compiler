@@ -15,6 +15,7 @@ Provides four reusable testing layers:
   DAGs with guaranteed safe input domains for property-based fuzzing.
 """
 
+from .builders import build_bilinear_spline_scatter_program
 from .op_matrix import (
     InputSpec,
     OpCase,
@@ -40,6 +41,7 @@ __all__ = [
     "assert_allclose_typed",
     "assert_dynamic_parity",
     "assert_program_parity",
+    "build_bilinear_spline_scatter_program",
     "make_case_inputs",
     "make_generic_input",
     "run_array_api_case",
