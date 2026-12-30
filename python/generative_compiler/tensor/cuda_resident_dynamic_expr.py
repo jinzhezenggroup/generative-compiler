@@ -31,6 +31,70 @@ from .dynamic_symbolic import (
 from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
 
 
+def _cse_ldg_expr(
+    expr: str,
+    preamble: list[str],
+    tmp_counter: list[int],
+) -> str:
+    """Hoist repeated in-bounds ``__ldg(...)`` subexpressions into local registers.
+
+    Many activation backward formulas (e.g. clamped SiLU/SwiGLU) reference the
+    same dynamic element multiple times across ternary branches; hoisting
+    identical ``node_i``/``row_i``-indexed ``__ldg(...)`` reads once per loop
+    body eliminates redundant texture/L1 instructions and prevents NVCC from
+    re-issuing duplicate global loads across predicated branches.
+    """
+    if expr.count("__ldg(") < 2:
+        return expr
+    cur = expr
+    for _ in range(16):
+        counts: dict[str, int] = {}
+        order: list[str] = []
+        pos = 0
+        n = len(cur)
+        while pos < n:
+            idx = cur.find("__ldg(", pos)
+            if idx < 0:
+                break
+            depth = 0
+            end = idx + 5
+            while end < n:
+                ch = cur[end]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            if depth == 0:
+                sub = cur[idx:end]
+                if (
+                    "?" not in sub
+                    and "rm_" not in sub
+                    and (
+                        "static_cast<size_t>(node_i)" in sub
+                        or "static_cast<size_t>(row_i)" in sub
+                        or sub.startswith("__ldg(dyn_offs +")
+                    )
+                ):
+                    if sub not in counts:
+                        order.append(sub)
+                    counts[sub] = counts.get(sub, 0) + 1
+            pos = idx + 6
+        dups = [s for s in order if counts[s] >= 2]
+        if not dups:
+            break
+        target = min(dups, key=len)
+        tid = tmp_counter[0]
+        tmp_counter[0] += 1
+        vname = f"_ld_{tid}"
+        preamble.append(f"const auto {vname} = {target};")
+        cur = cur.replace(target, vname)
+    return cur
+
+
 def _emit_device_read_expr(
     step_idx: int,
     flat_expr: str,
@@ -160,7 +224,9 @@ def _emit_device_read_expr(
         ch_i32 = use_i32 and all(d.is_static for d in eff_ch)
         return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
 
-    # Pure elementwise virtual ops pass `flat_expr` straight through without creating dead temporaries!
+    # Pure elementwise virtual ops (and slice/broadcast/transpose with an already-simple
+    # index identifier of exact type ``idx_ty``) pass ``flat_expr`` straight through so
+    # ``_cse_ldg_expr`` can deduplicate repeated loads across branches.
     if node.op in (
         "cast",
         "add",
@@ -176,6 +242,12 @@ def _emit_device_read_expr(
         *TRANSCENDENTALS,
         *BINARY_TRANSCENDENTALS,
         *COMPARISONS,
+    ) or (
+        node.op in ("slice", "broadcast", "transpose")
+        and (
+            (use_i32 and flat_expr in ("j", "0u"))
+            or (not use_i32 and flat_expr in ("idx", "0LL"))
+        )
     ):
         z_var = flat_expr
     else:
@@ -521,6 +593,64 @@ def _emit_device_read_expr(
             else:
                 src_c.append(c[out_ax] if out_ax < len(c) else "0LL")
                 out_ax += 1
+        ch_st = plan.steps[child]
+        if (
+            ch_st.virtual
+            and ch_st.node.op == "concat"
+            and int(ch_st.node.attrs["axis"]) not in selected
+            and all(
+                sym_shapes[sub_ch][int(ch_st.node.attrs["axis"])].is_static
+                for sub_ch in ch_st.inputs
+            )
+        ):
+            ax_c = int(ch_st.node.attrs["axis"])
+            out_v = f"cc_sel_{tmp_counter[0]}"
+            tmp_counter[0] += 1
+            preamble.append(f"{ty} {out_v} = {_zero(dtype)};")
+            col_expr = src_c[ax_c]
+            cursor_c = 0
+            emitted_ch = 0
+            for sub_ch in ch_st.inputs:
+                ext = int(sym_shapes[sub_ch][ax_c].factor)
+                if ext == 0 and sym_shapes[sub_ch][ax_c].sym is None:
+                    continue
+                kw = "if" if emitted_ch == 0 else "else if"
+                emitted_ch += 1
+                sub_pre_c: list[str] = []
+                sub_coords = list(src_c)
+                sub_coords[ax_c] = (
+                    f"(({col_expr}) - {cursor_c}LL)" if cursor_c else col_expr
+                )
+                val_e = _emit_device_read_expr(
+                    sub_ch,
+                    _cuda_sym_flat(sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False),
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=smem_offsets,
+                    node_var=node_var,
+                    node_sym=node_sym,
+                    local_vars=local_vars,
+                    node_invariant_widths=node_invariant_widths,
+                    use_dyn_offs_ptr=use_dyn_offs_ptr,
+                    smem_inlines=smem_inlines,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    lowp_is_bf16=lowp_is_bf16,
+                    allow_ldg=allow_ldg,
+                    tmp_counter=tmp_counter,
+                    preamble=sub_pre_c,
+                )
+                body_c = "\n  ".join([*sub_pre_c, f"{out_v} = {val_e};"])
+                preamble.append(
+                    f"{kw} (static_cast<int64_t>({col_expr}) < {cursor_c + ext}LL) {{\n  {body_c}\n}}"
+                )
+                cursor_c += ext
+            return out_v
         return _rd(child, _child_flat(src_c, child))
     raise ValueError(f"unsupported virtual CUDA expression op: {node.op}")
 
@@ -874,8 +1004,10 @@ def _emit_step_compute_stmt(
             child, maps = args[0], args[1:]
             src_s = sym_shapes[child]
             selected: dict[int, str] = {}
+            rm_tid = tmp_counter[0]
+            tmp_counter[0] += 1
             for ord_i, (ax_s, m_step) in enumerate(zip(a["axes"], maps, strict=True)):
-                mv = f"rm_r_{ord_i}"
+                mv = f"rm_r_{rm_tid}_{ord_i}"
                 m_flat = "0LL" if local_mode else c[0]
                 preamble.append(f"const int64_t {mv} = {_rd(m_step, m_flat)};")
                 selected[ax_s] = mv
@@ -889,7 +1021,70 @@ def _emit_step_compute_stmt(
                 else:
                     src_c.append(c[out_ax] if out_ax < len(c) else "0LL")
                     out_ax += 1
-            val = _rd(child, _child_flat(src_c, child))
+            # Fast path: when gathering along a selected axis from a virtual `concat`
+            # on a non-selected static axis, dispatch directly on the unflattened
+            # coordinate `src_c[ax_c]` instead of multiplying into a 64-bit linear
+            # index and dividing/modding back out inside every branch.
+            ch_st = plan.steps[child]
+            if (
+                ch_st.virtual
+                and ch_st.node.op == "concat"
+                and int(ch_st.node.attrs["axis"]) not in selected
+                and all(
+                    sym_shapes[sub_ch][int(ch_st.node.attrs["axis"])].is_static
+                    for sub_ch in ch_st.inputs
+                )
+            ):
+                ax_c = int(ch_st.node.attrs["axis"])
+                out_v = f"cc_sel_{tmp_counter[0]}"
+                tmp_counter[0] += 1
+                preamble.append(f"{ty} {out_v} = {_zero(dtype)};")
+                col_expr = src_c[ax_c]
+                cursor_c = 0
+                emitted_ch = 0
+                for sub_ch in ch_st.inputs:
+                    ext = int(sym_shapes[sub_ch][ax_c].factor)
+                    if ext == 0 and sym_shapes[sub_ch][ax_c].sym is None:
+                        continue
+                    kw = "if" if emitted_ch == 0 else "else if"
+                    emitted_ch += 1
+                    sub_pre_c: list[str] = []
+                    sub_coords = list(src_c)
+                    sub_coords[ax_c] = (
+                        f"(({col_expr}) - {cursor_c}LL)" if cursor_c else col_expr
+                    )
+                    val_e = _emit_device_read_expr(
+                        sub_ch,
+                        _cuda_sym_flat(sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False),
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=smem_offsets,
+                        node_var=node_var,
+                        node_sym=node_sym,
+                        local_vars=local_vars,
+                        node_invariant_widths=node_invariant_widths,
+                        use_dyn_offs_ptr=use_dyn_offs_ptr,
+                        smem_inlines=smem_inlines,
+                        fp16_dyn_steps=fp16_dyn_steps,
+                        lowp_is_bf16=lowp_is_bf16,
+                        tmp_counter=tmp_counter,
+                        preamble=sub_pre_c,
+                    )
+                    body_c = "\n  ".join([*sub_pre_c, f"{out_v} = {val_e};"])
+                    preamble.append(
+                        f"{kw} (static_cast<int64_t>({col_expr}) < {cursor_c + ext}LL) {{\n  {body_c}\n}}"
+                    )
+                    cursor_c += ext
+                val = out_v
+            else:
+                val = _rd(child, _child_flat(src_c, child))
+        val = _cse_ldg_expr(val, preamble, tmp_counter)
         return preamble, val
 
     c = [

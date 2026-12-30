@@ -108,41 +108,179 @@ def _find_nvcc() -> str | None:
 
 
 def _cuda_extern_c_shim(prefix: str) -> str:
-    """Append an extern \"C\" ABI wrapper around the static CUDA bundle helpers."""
+    """Append an extern \"C\" ABI wrapper around the static CUDA bundle helpers.
+
+    Includes a persistent two-tier CUDA Graph LRU cache (Tier 1: full bound
+    copy-in + eval + copy-out graph; Tier 2: core eval graph with batched C++
+    D2D copy-in/copy-out) so small dynamic graphs eliminate per-kernel host
+    launch and per-tensor ctypes overhead while remaining 100% general.
+    """
     return f"""
+namespace {{
+
+struct {prefix}JitHandle {{
+  {prefix}CudaContext* ctx = nullptr;
+  cudaStream_t graph_stream = nullptr;
+  cudaEvent_t sync_ev_in = nullptr;
+  cudaEvent_t sync_ev_out = nullptr;
+  bool graph_disabled = false;
+
+  static constexpr int kMaxFullGraphs = 8;
+  static constexpr int kMaxCoreGraphs = 8;
+
+  struct FullGraphEntry {{
+    cudaGraphExec_t exec = nullptr;
+    uint64_t lru_tick = 0;
+    const void* dyn_arena = nullptr;
+    uint64_t dyn_ver = 0;
+    std::int64_t syms[{prefix}kNumSyms > 0 ? {prefix}kNumSyms : 1] = {{}};
+    std::vector<int> in_slots;
+    std::vector<const void*> in_ptrs;
+    std::vector<std::size_t> in_bytes;
+    std::vector<int> out_slots;
+    std::vector<void*> out_ptrs;
+    std::vector<std::size_t> out_bytes;
+  }};
+  struct CoreGraphEntry {{
+    cudaGraphExec_t exec = nullptr;
+    uint64_t lru_tick = 0;
+    const void* dyn_arena = nullptr;
+    uint64_t dyn_ver = 0;
+    std::int64_t syms[{prefix}kNumSyms > 0 ? {prefix}kNumSyms : 1] = {{}};
+  }};
+
+  FullGraphEntry full_graphs[kMaxFullGraphs];
+  CoreGraphEntry core_graphs[kMaxCoreGraphs];
+  uint64_t lru_clock = 0;
+
+  void invalidate_graphs() {{
+    for (int k = 0; k < kMaxFullGraphs; ++k) {{
+      if (full_graphs[k].exec) {{
+        cudaGraphExecDestroy(full_graphs[k].exec);
+        full_graphs[k].exec = nullptr;
+      }}
+    }}
+    for (int k = 0; k < kMaxCoreGraphs; ++k) {{
+      if (core_graphs[k].exec) {{
+        cudaGraphExecDestroy(core_graphs[k].exec);
+        core_graphs[k].exec = nullptr;
+      }}
+    }}
+  }}
+
+  bool ensure_graph_stream() {{
+    if (graph_stream) return true;
+    if (cudaStreamCreateWithFlags(&graph_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+    if (cudaEventCreateWithFlags(&sync_ev_in, cudaEventDisableTiming) != cudaSuccess) return false;
+    if (cudaEventCreateWithFlags(&sync_ev_out, cudaEventDisableTiming) != cudaSuccess) return false;
+    return true;
+  }}
+
+  ~{prefix}JitHandle() {{
+    invalidate_graphs();
+    if (sync_ev_out) cudaEventDestroy(sync_ev_out);
+    if (sync_ev_in) cudaEventDestroy(sync_ev_in);
+    if (graph_stream) cudaStreamDestroy(graph_stream);
+    if (ctx) {prefix}cuda_destroy(ctx);
+  }}
+}};
+
+static bool {prefix}syms_match(const {prefix}CudaContext* ctx, const std::int64_t* cached) {{
+  for (int k = 0; k < {prefix}kNumSyms; ++k) {{
+    if (ctx->sym_extents[k] != cached[k]) return false;
+  }}
+  return true;
+}}
+
+static void {prefix}syms_copy(const {prefix}CudaContext* ctx, std::int64_t* dst) {{
+  for (int k = 0; k < {prefix}kNumSyms; ++k) dst[k] = ctx->sym_extents[k];
+}}
+
+static int {prefix}copy_in_batch(
+    {prefix}CudaContext* ctx, int n_in, const int* in_slots,
+    const void* const* in_ptrs, const std::size_t* in_bytes,
+    const int* in_is_dev, cudaStream_t stream) {{
+  for (int i = 0; i < n_in; ++i) {{
+    const std::size_t nb = in_bytes[i];
+    if (nb == 0) continue;
+    void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[i]);
+    if (!dst || !in_ptrs[i]) return -11;
+    const cudaMemcpyKind kind = in_is_dev[i] ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    if (cudaMemcpyAsync(dst, in_ptrs[i], nb, kind, stream) != cudaSuccess) return -12;
+  }}
+  return 0;
+}}
+
+static int {prefix}copy_out_batch(
+    {prefix}CudaContext* ctx, int n_out, const int* out_slots,
+    void* const* out_ptrs, const std::size_t* out_bytes,
+    const int* out_is_dev, cudaStream_t stream) {{
+  for (int i = 0; i < n_out; ++i) {{
+    const std::size_t nb = out_bytes[i];
+    if (nb == 0) continue;
+    void* src = {prefix}cuda_slot_ptr(ctx, out_slots[i]);
+    if (!src || !out_ptrs[i]) return -13;
+    const cudaMemcpyKind kind = out_is_dev[i] ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+    if (cudaMemcpyAsync(out_ptrs[i], src, nb, kind, stream) != cudaSuccess) return -14;
+  }}
+  return 0;
+}}
+
+}}  // namespace
+
 extern "C" {{
 
 void* {prefix}jit_create() {{
-  return static_cast<void*>({prefix}cuda_create());
+  auto* ctx = {prefix}cuda_create();
+  if (!ctx) return nullptr;
+  auto* h = new {prefix}JitHandle();
+  h->ctx = ctx;
+  const char* env_dis = std::getenv("GQC_DISABLE_JIT_CUDA_GRAPH");
+  h->graph_disabled = (env_dis != nullptr && env_dis[0] == '1');
+  return static_cast<void*>(h);
 }}
 
 void {prefix}jit_destroy(void* ptr) {{
-  {prefix}cuda_destroy(static_cast<{prefix}CudaContext*>(ptr));
+  delete static_cast<{prefix}JitHandle*>(ptr);
 }}
 
 int {prefix}jit_load_weights(void* ptr, const void* blob, std::size_t nbytes) {{
-  return {prefix}cuda_load_weights(static_cast<{prefix}CudaContext*>(ptr), blob, nbytes);
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
+  h->invalidate_graphs();
+  return {prefix}cuda_load_weights(h->ctx, blob, nbytes);
 }}
 
 int {prefix}jit_prepare(void* ptr, const std::int64_t* sym_extents, int n_syms) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
+  const void* prev_arena = h->ctx->dynamic_arena;
   std::int64_t dummy = 0;
   const std::int64_t* syms =
       (sym_extents != nullptr) ? sym_extents : ((n_syms == 0) ? &dummy : nullptr);
-  return {prefix}cuda_prepare(static_cast<{prefix}CudaContext*>(ptr), syms, n_syms);
+  int rc = {prefix}cuda_prepare(h->ctx, syms, n_syms);
+  if (rc != 0 || h->ctx->dynamic_arena != prev_arena) {{
+    h->invalidate_graphs();
+  }}
+  return rc;
 }}
 
 void* {prefix}jit_slot_ptr(void* ptr, int slot_id) {{
-  return {prefix}cuda_slot_ptr(static_cast<{prefix}CudaContext*>(ptr), slot_id);
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  return (h && h->ctx) ? {prefix}cuda_slot_ptr(h->ctx, slot_id) : nullptr;
 }}
 
 std::size_t {prefix}jit_slot_bytes(void* ptr, int slot_id) {{
-  return {prefix}cuda_slot_bytes(static_cast<{prefix}CudaContext*>(ptr), slot_id);
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  return (h && h->ctx) ? {prefix}cuda_slot_bytes(h->ctx, slot_id) : 0;
 }}
 
 int {prefix}jit_copy_in(void* ptr, int slot_id, const void* src, std::size_t nbytes,
                         int is_device, void* stream_ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
   if (nbytes == 0) return 0;
-  void* dst = {prefix}cuda_slot_ptr(static_cast<{prefix}CudaContext*>(ptr), slot_id);
+  void* dst = {prefix}cuda_slot_ptr(h->ctx, slot_id);
   if (!dst || !src) return -1;
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
   cudaMemcpyKind kind = is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
@@ -151,8 +289,10 @@ int {prefix}jit_copy_in(void* ptr, int slot_id, const void* src, std::size_t nby
 
 int {prefix}jit_copy_out(void* ptr, int slot_id, void* dst, std::size_t nbytes,
                          int is_device, void* stream_ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
   if (nbytes == 0) return 0;
-  void* src = {prefix}cuda_slot_ptr(static_cast<{prefix}CudaContext*>(ptr), slot_id);
+  void* src = {prefix}cuda_slot_ptr(h->ctx, slot_id);
   if (!dst || !src) return -1;
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
   cudaMemcpyKind kind = is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
@@ -160,7 +300,8 @@ int {prefix}jit_copy_out(void* ptr, int slot_id, void* dst, std::size_t nbytes,
 }}
 
 int {prefix}jit_reset_err(void* ptr, void* stream_ptr) {{
-  auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  auto* ctx = h ? h->ctx : nullptr;
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
   if (ctx && ctx->d_linalg_err) {{
     if (cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream) != cudaSuccess) return -1;
@@ -169,9 +310,9 @@ int {prefix}jit_reset_err(void* ptr, void* stream_ptr) {{
 }}
 
 int {prefix}jit_run(void* ptr, void* stream_ptr, int sync) {{
-  auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  auto* ctx = h ? h->ctx : nullptr;
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  // sync == -1 runs in sticky-error mode for resident multi-step loops (caller resets once before loop).
   const bool reset_err = (sync >= 0);
   int rc = {prefix}cuda_eval(ctx, stream, true, reset_err);
   if (rc != 0) return rc;
@@ -184,8 +325,230 @@ int {prefix}jit_run(void* ptr, void* stream_ptr, int sync) {{
   return 0;
 }}
 
+int {prefix}jit_run_bound(
+    void* ptr,
+    int n_in,
+    const int* in_slots,
+    const void* const* in_ptrs,
+    const std::size_t* in_bytes,
+    const int* in_is_dev,
+    int n_out,
+    const int* out_slots,
+    void* const* out_ptrs,
+    const std::size_t* out_bytes,
+    const int* out_is_dev,
+    void* stream_ptr,
+    int sync) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
+  auto* ctx = h->ctx;
+  for (int i = 0; i < n_in; ++i) {{
+    if (in_bytes[i] != {prefix}cuda_slot_bytes(ctx, in_slots[i])) return -21;
+  }}
+  for (int i = 0; i < n_out; ++i) {{
+    if (out_bytes[i] != {prefix}cuda_slot_bytes(ctx, out_slots[i])) return -22;
+  }}
+  cudaStream_t caller_stream = static_cast<cudaStream_t>(stream_ptr);
+  bool all_dev = true;
+  for (int i = 0; i < n_in && all_dev; ++i) {{
+    if (in_bytes[i] > 0 && !in_is_dev[i]) all_dev = false;
+  }}
+  for (int i = 0; i < n_out && all_dev; ++i) {{
+    if (out_bytes[i] > 0 && !out_is_dev[i]) all_dev = false;
+  }}
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  const bool ext_capturing =
+      (cudaStreamIsCapturing(caller_stream, &cap_status) == cudaSuccess &&
+       cap_status != cudaStreamCaptureStatusNone);
+  const bool can_graph = !h->graph_disabled && !ext_capturing && (sync >= 0);
+
+  if (can_graph) {{
+    const bool use_internal = (caller_stream == nullptr);
+    cudaStream_t run_stream = caller_stream;
+    if (use_internal) {{
+      if (!h->ensure_graph_stream()) return -30;
+      run_stream = h->graph_stream;
+      cudaEventRecord(h->sync_ev_in, nullptr);
+      cudaStreamWaitEvent(run_stream, h->sync_ev_in, 0);
+    }}
+
+    if (all_dev) {{
+      int hit = -1;
+      for (int k = 0; k < {prefix}JitHandle::kMaxFullGraphs; ++k) {{
+        const auto& ge = h->full_graphs[k];
+        if (ge.exec != nullptr &&
+            ge.dyn_arena == ctx->dynamic_arena &&
+            ge.dyn_ver == ctx->dyn_offsets_ver &&
+            {prefix}syms_match(ctx, ge.syms) &&
+            static_cast<int>(ge.in_slots.size()) == n_in &&
+            static_cast<int>(ge.out_slots.size()) == n_out &&
+            std::memcmp(ge.in_slots.data(), in_slots, static_cast<size_t>(n_in) * sizeof(int)) == 0 &&
+            std::memcmp(ge.in_ptrs.data(), in_ptrs, static_cast<size_t>(n_in) * sizeof(const void*)) == 0 &&
+            std::memcmp(ge.in_bytes.data(), in_bytes, static_cast<size_t>(n_in) * sizeof(std::size_t)) == 0 &&
+            std::memcmp(ge.out_slots.data(), out_slots, static_cast<size_t>(n_out) * sizeof(int)) == 0 &&
+            std::memcmp(ge.out_ptrs.data(), out_ptrs, static_cast<size_t>(n_out) * sizeof(void*)) == 0 &&
+            std::memcmp(ge.out_bytes.data(), out_bytes, static_cast<size_t>(n_out) * sizeof(std::size_t)) == 0) {{
+          hit = k;
+          break;
+        }}
+      }}
+      if (hit >= 0) {{
+        h->full_graphs[hit].lru_tick = ++h->lru_clock;
+        if (cudaGraphLaunch(h->full_graphs[hit].exec, run_stream) != cudaSuccess) {{
+          h->invalidate_graphs();
+          return -31;
+        }}
+        if (use_internal) {{
+          cudaEventRecord(h->sync_ev_out, run_stream);
+          cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
+        }}
+        if (sync > 0) {{
+          if (cudaStreamSynchronize(use_internal ? run_stream : caller_stream) != cudaSuccess) return -99;
+          int lerr = {prefix}cuda_last_error(ctx);
+          if (lerr != 0) return lerr;
+        }}
+        return 0;
+      }}
+      int slot = 0;
+      uint64_t best_tick = UINT64_MAX;
+      for (int k = 0; k < {prefix}JitHandle::kMaxFullGraphs; ++k) {{
+        if (h->full_graphs[k].exec == nullptr) {{ slot = k; break; }}
+        if (h->full_graphs[k].lru_tick < best_tick) {{ best_tick = h->full_graphs[k].lru_tick; slot = k; }}
+      }}
+      if (h->full_graphs[slot].exec) {{
+        cudaGraphExecDestroy(h->full_graphs[slot].exec);
+        h->full_graphs[slot].exec = nullptr;
+      }}
+      cudaGraph_t graph = nullptr;
+      if (cudaStreamBeginCapture(run_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {{
+        int rc_cap = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
+        if (rc_cap == 0) rc_cap = {prefix}cuda_eval(ctx, run_stream, true, true);
+        if (rc_cap == 0) rc_cap = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, run_stream);
+        if (cudaStreamEndCapture(run_stream, &graph) == cudaSuccess && graph != nullptr && rc_cap == 0) {{
+          cudaGraphExec_t exec = nullptr;
+          if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {{
+            auto& ge = h->full_graphs[slot];
+            ge.exec = exec;
+            ge.lru_tick = ++h->lru_clock;
+            ge.dyn_arena = ctx->dynamic_arena;
+            ge.dyn_ver = ctx->dyn_offsets_ver;
+            {prefix}syms_copy(ctx, ge.syms);
+            ge.in_slots.assign(in_slots, in_slots + n_in);
+            ge.in_ptrs.assign(in_ptrs, in_ptrs + n_in);
+            ge.in_bytes.assign(in_bytes, in_bytes + n_in);
+            ge.out_slots.assign(out_slots, out_slots + n_out);
+            ge.out_ptrs.assign(out_ptrs, out_ptrs + n_out);
+            ge.out_bytes.assign(out_bytes, out_bytes + n_out);
+            cudaGraphDestroy(graph);
+            if (cudaGraphLaunch(exec, run_stream) != cudaSuccess) {{
+              h->invalidate_graphs();
+              return -32;
+            }}
+            if (use_internal) {{
+              cudaEventRecord(h->sync_ev_out, run_stream);
+              cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
+            }}
+            if (sync > 0) {{
+              if (cudaStreamSynchronize(use_internal ? run_stream : caller_stream) != cudaSuccess) return -99;
+              int lerr = {prefix}cuda_last_error(ctx);
+              if (lerr != 0) return lerr;
+            }}
+            return 0;
+          }}
+        }}
+        if (graph) cudaGraphDestroy(graph);
+        cudaGetLastError();
+      }}
+    }}
+
+    int rc = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
+    if (rc != 0) return rc;
+    int core_hit = -1;
+    for (int k = 0; k < {prefix}JitHandle::kMaxCoreGraphs; ++k) {{
+      const auto& ge = h->core_graphs[k];
+      if (ge.exec != nullptr &&
+          ge.dyn_arena == ctx->dynamic_arena &&
+          ge.dyn_ver == ctx->dyn_offsets_ver &&
+          {prefix}syms_match(ctx, ge.syms)) {{
+        core_hit = k;
+        break;
+      }}
+    }}
+    bool ran_core = false;
+    if (core_hit >= 0) {{
+      h->core_graphs[core_hit].lru_tick = ++h->lru_clock;
+      if (cudaGraphLaunch(h->core_graphs[core_hit].exec, run_stream) == cudaSuccess) {{
+        ran_core = true;
+      }} else {{
+        h->invalidate_graphs();
+      }}
+    }} else {{
+      int slot = 0;
+      uint64_t best_tick = UINT64_MAX;
+      for (int k = 0; k < {prefix}JitHandle::kMaxCoreGraphs; ++k) {{
+        if (h->core_graphs[k].exec == nullptr) {{ slot = k; break; }}
+        if (h->core_graphs[k].lru_tick < best_tick) {{ best_tick = h->core_graphs[k].lru_tick; slot = k; }}
+      }}
+      if (h->core_graphs[slot].exec) {{
+        cudaGraphExecDestroy(h->core_graphs[slot].exec);
+        h->core_graphs[slot].exec = nullptr;
+      }}
+      cudaGraph_t graph = nullptr;
+      if (cudaStreamBeginCapture(run_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {{
+        int rc_cap = {prefix}cuda_eval(ctx, run_stream, true, true);
+        if (cudaStreamEndCapture(run_stream, &graph) == cudaSuccess && graph != nullptr && rc_cap == 0) {{
+          cudaGraphExec_t exec = nullptr;
+          if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {{
+            auto& ge = h->core_graphs[slot];
+            ge.exec = exec;
+            ge.lru_tick = ++h->lru_clock;
+            ge.dyn_arena = ctx->dynamic_arena;
+            ge.dyn_ver = ctx->dyn_offsets_ver;
+            {prefix}syms_copy(ctx, ge.syms);
+            cudaGraphDestroy(graph);
+            if (cudaGraphLaunch(exec, run_stream) == cudaSuccess) ran_core = true;
+          }}
+        }}
+        if (!ran_core && graph) cudaGraphDestroy(graph);
+        if (!ran_core) cudaGetLastError();
+      }}
+    }}
+    if (!ran_core) {{
+      rc = {prefix}cuda_eval(ctx, run_stream, true, true);
+      if (rc != 0) return rc;
+    }}
+    rc = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, run_stream);
+    if (rc != 0) return rc;
+    if (use_internal) {{
+      cudaEventRecord(h->sync_ev_out, run_stream);
+      cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
+    }}
+    if (sync > 0) {{
+      if (cudaStreamSynchronize(use_internal ? run_stream : caller_stream) != cudaSuccess) return -99;
+      int lerr = {prefix}cuda_last_error(ctx);
+      if (lerr != 0) return lerr;
+    }}
+    return 0;
+  }}
+
+  int rc = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, caller_stream);
+  if (rc != 0) return rc;
+  rc = {prefix}cuda_eval(ctx, caller_stream, true, sync >= 0);
+  if (rc != 0) return rc;
+  rc = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, caller_stream);
+  if (rc != 0) return rc;
+  if (cudaGetLastError() != cudaSuccess) return -97;
+  if (sync > 0) {{
+    if (cudaStreamSynchronize(caller_stream) != cudaSuccess) return -99;
+    int lerr = {prefix}cuda_last_error(ctx);
+    if (lerr != 0) return lerr;
+  }}
+  return 0;
+}}
+
 int {prefix}jit_sync(void* ptr, void* stream_ptr) {{
-  auto* ctx = static_cast<{prefix}CudaContext*>(ptr);
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  auto* ctx = h ? h->ctx : nullptr;
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
   if (cudaStreamSynchronize(stream) != cudaSuccess) return -1;
   int lerr = {prefix}cuda_last_error(ctx);
@@ -387,6 +750,34 @@ class CompiledDynamicProgram:
                 self._fn_sync = getattr(lib, f"{p}jit_sync")
                 self._fn_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
                 self._fn_sync.restype = ctypes.c_int
+                self._fn_run_bound = getattr(lib, f"{p}jit_run_bound", None)
+                if self._fn_run_bound is not None:
+                    self._fn_run_bound.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_int),
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.POINTER(ctypes.c_int),
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_int),
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.POINTER(ctypes.c_int),
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                    ]
+                    self._fn_run_bound.restype = ctypes.c_int
+                self._bound_in_names: tuple[str, ...] = ()
+                self._bound_out_names: tuple[str, ...] = ()
+                self._bound_in_slots: typing.Any = None
+                self._bound_in_ptrs: typing.Any = None
+                self._bound_in_bytes: typing.Any = None
+                self._bound_in_is_dev: typing.Any = None
+                self._bound_out_slots: typing.Any = None
+                self._bound_out_ptrs: typing.Any = None
+                self._bound_out_bytes: typing.Any = None
+                self._bound_out_is_dev: typing.Any = None
 
     def _init_context(self, weights_blob: bytes) -> None:
         ctx = self._fn_create()
@@ -567,6 +958,79 @@ class CompiledDynamicProgram:
                         ctypes.memmove(ptr, src, nbytes)
             else:
                 stream_arg = ctypes.c_void_p(stream)
+                if self._fn_run_bound is not None:
+                    in_names = tuple(name for name in inputs if name in dyn_in)
+                    out_names = tuple(outputs.keys())
+                    if in_names != self._bound_in_names:
+                        n_in = len(in_names)
+                        self._bound_in_names = in_names
+                        self._bound_in_slots = (ctypes.c_int * max(1, n_in))(
+                            *(int(dyn_in[n]["slot"]) for n in in_names)
+                        )
+                        self._bound_in_ptrs = (ctypes.c_void_p * max(1, n_in))()
+                        self._bound_in_bytes = (ctypes.c_size_t * max(1, n_in))()
+                        self._bound_in_is_dev = (ctypes.c_int * max(1, n_in))()
+                    if out_names != self._bound_out_names:
+                        n_out = len(out_names)
+                        self._bound_out_names = out_names
+                        self._bound_out_slots = (ctypes.c_int * max(1, n_out))(
+                            *(int(out_meta[n]["slot"]) for n in out_names)
+                        )
+                        self._bound_out_ptrs = (ctypes.c_void_p * max(1, n_out))()
+                        self._bound_out_bytes = (ctypes.c_size_t * max(1, n_out))()
+                        self._bound_out_is_dev = (ctypes.c_int * max(1, n_out))()
+                    in_ptrs = self._bound_in_ptrs
+                    in_bytes = self._bound_in_bytes
+                    in_is_dev = self._bound_in_is_dev
+                    for idx, name in enumerate(in_names):
+                        ptr, nbytes, is_dev = inputs[name]
+                        in_ptrs[idx] = ptr
+                        in_bytes[idx] = nbytes
+                        in_is_dev[idx] = 1 if is_dev else 0
+                    out_ptrs = self._bound_out_ptrs
+                    out_bytes = self._bound_out_bytes
+                    out_is_dev = self._bound_out_is_dev
+                    for idx, name in enumerate(out_names):
+                        ptr, nbytes, is_dev = outputs[name]
+                        out_ptrs[idx] = ptr
+                        out_bytes[idx] = nbytes
+                        out_is_dev[idx] = 1 if is_dev else 0
+                    rc = self._fn_run_bound(
+                        self._ctx,
+                        len(in_names),
+                        self._bound_in_slots,
+                        in_ptrs,
+                        in_bytes,
+                        in_is_dev,
+                        len(out_names),
+                        self._bound_out_slots,
+                        out_ptrs,
+                        out_bytes,
+                        out_is_dev,
+                        stream_arg,
+                        1 if sync else 0,
+                    )
+                    if rc == -21:
+                        for name in in_names:
+                            _, nbytes, _ = inputs[name]
+                            expected = int(self._fn_slot_bytes(self._ctx, int(dyn_in[name]["slot"])))
+                            if nbytes != expected:
+                                raise ValueError(
+                                    f"CUDA input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                                )
+                    elif rc == -22:
+                        for name in out_names:
+                            _, nbytes, _ = outputs[name]
+                            expected = int(self._fn_slot_bytes(self._ctx, int(out_meta[name]["slot"])))
+                            if nbytes != expected:
+                                raise ValueError(
+                                    f"CUDA output {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                                )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"Native CUDA bound execution failed (rc={rc})"
+                        )
+                    return
                 for name, (ptr, nbytes, is_dev) in inputs.items():
                     if name not in dyn_in:
                         continue

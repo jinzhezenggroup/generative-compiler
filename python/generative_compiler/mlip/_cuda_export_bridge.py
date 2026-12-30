@@ -20,6 +20,7 @@ def _build_mlip_cuda_bridge(
     precision_mode: str,
     species: tuple[str, ...],
     prefix: str = "gqc_",
+    supports_verlet_skin_reuse: bool = False,
 ) -> str:
     """Emit the model-agnostic C ABI (include/generativeqc/c_api/mlip_cuda.h) bridge."""
     dyn_in = core_manifest["dynamic_inputs"]
@@ -171,6 +172,8 @@ static constexpr int kESymId = {e_sid};
 static constexpr int kMSymId = {m_sid};
 static constexpr int kPSymId = {p_sid};
 static constexpr int kCsrFused = {1 if core_manifest.get("csr_edge_fused") else 0};
+static constexpr int kSupportsVerletSkinReuse = {1 if supports_verlet_skin_reuse else 0};
+static constexpr int kIncludeSkinEdges = (kCsrFused != 0 || kSupportsVerletSkinReuse != 0) ? 1 : 0;
 static constexpr int kCsrSupportsHalfList = {1 if (core_manifest.get("csr_edge_fused") and not core_manifest.get("bss_inline_edge_fused") and not core_manifest.get("edge_demat_fused")) else 0};
 static inline int half_list_bridge_env_mode() {{
   const char* env = std::getenv("GQC_CSR_HALF_LIST");
@@ -1234,6 +1237,75 @@ __global__ void __launch_bounds__(256) fill_generic_edges_kernel(
   }}
 }}
 
+// Warp-parallel (1 warp per atom) edge input upload kernel for small/medium N
+// so RTX 5090 / datacenter GPUs saturate SMs instead of starving on 1 block.
+template <typename TEdge, int kWarpsPerBlk>
+__global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_generic_edges_warp_kernel(
+    int32_t nlocal,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_col_idx,
+    const void* __restrict__ d_x,
+    int32_t x_is_f32,
+    double coord_scale,
+    const float4* __restrict__ d_x4,
+    const void* __restrict__ d_tag,
+    const int32_t* __restrict__ d_map_array,
+    int32_t tag_size,
+    int32_t map_tag_max,
+    TEdge* __restrict__ d_edge_vec,
+    int64_t* __restrict__ d_dst_idx,
+    int64_t* __restrict__ d_src_idx,
+    int64_t* __restrict__ d_dst_type_e,
+    int64_t* __restrict__ d_src_type_e,
+    uint8_t* __restrict__ d_edge_mask) {{
+  const int lane = threadIdx.x & 31;
+  const int warp_in_blk = (kWarpsPerBlk == 1) ? 0 : (threadIdx.x >> 5);
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * kWarpsPerBlk + warp_in_blk;
+  if (i >= nlocal) return;
+  const int32_t e_beg = d_row_ptr[i];
+  const int32_t e_end = d_row_ptr[i + 1];
+  const float4 xi4 = __ldg(d_x4 + i);
+  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
+  double xi_d = 0.0, yi_d = 0.0, zi_d = 0.0;
+  if constexpr (sizeof(TEdge) == 8) {{
+    load_pos_angstrom(d_x, x_is_f32, i, coord_scale, xi_d, yi_d, zi_d);
+  }}
+  for (int32_t e = e_beg + lane; e < e_end; e += 32) {{
+    const int32_t j = d_col_idx[e];
+    const float4 xj4 = __ldg(d_x4 + j);
+    if (d_edge_vec) {{
+      if constexpr (sizeof(TEdge) == 8) {{
+        double xj_d, yj_d, zj_d;
+        load_pos_angstrom(d_x, x_is_f32, j, coord_scale, xj_d, yj_d, zj_d);
+        d_edge_vec[static_cast<size_t>(e) * 3ULL + 0ULL] = static_cast<TEdge>(xj_d - xi_d);
+        d_edge_vec[static_cast<size_t>(e) * 3ULL + 1ULL] = static_cast<TEdge>(yj_d - yi_d);
+        d_edge_vec[static_cast<size_t>(e) * 3ULL + 2ULL] = static_cast<TEdge>(zj_d - zi_d);
+      }} else {{
+        d_edge_vec[static_cast<size_t>(e) * 3ULL + 0ULL] = static_cast<TEdge>(xj4.x - xi4.x);
+        d_edge_vec[static_cast<size_t>(e) * 3ULL + 1ULL] = static_cast<TEdge>(xj4.y - xi4.y);
+        d_edge_vec[static_cast<size_t>(e) * 3ULL + 2ULL] = static_cast<TEdge>(xj4.z - xi4.z);
+      }}
+    }}
+    if (d_dst_idx) d_dst_idx[e] = static_cast<int64_t>(i);
+    if (d_src_idx) {{
+      int32_t owner = j;
+      if (j >= nlocal && d_map_array && d_tag) {{
+        const int64_t t = (tag_size == 8)
+                              ? reinterpret_cast<const int64_t*>(d_tag)[j]
+                              : static_cast<int64_t>(reinterpret_cast<const int32_t*>(d_tag)[j]);
+        if (t >= 0 && t <= map_tag_max) {{
+          const int32_t mapped = d_map_array[t];
+          if (mapped >= 0 && mapped < nlocal) owner = mapped;
+        }}
+      }}
+      d_src_idx[e] = static_cast<int64_t>((owner >= 0 && owner < nlocal) ? owner : 0);
+    }}
+    if (d_dst_type_e) d_dst_type_e[e] = ti;
+    if (d_src_type_e) d_src_type_e[e] = static_cast<int64_t>(__float_as_int(xj4.w));
+    if (d_edge_mask) d_edge_mask[e] = 1u;
+  }}
+}}
+
 // Model-agnostic same-center edge-pair counts and index builder (P = sum_i deg(i)^2)
 // used by angular 3-body and edge-pair attention models (e.g. SE-E3, DPA1, DPA2, DPA3).
 __global__ void __launch_bounds__(256) count_edge_pairs_kernel(
@@ -1519,6 +1591,120 @@ __global__ void __launch_bounds__(256) scatter_edge_grad_kernel(
     }}
   }}
   if (e_end > e_beg) {{
+    atomicAdd(d_f_buf + static_cast<size_t>(i) * 4ULL + 0ULL, fx_i);
+    atomicAdd(d_f_buf + static_cast<size_t>(i) * 4ULL + 1ULL, fy_i);
+    atomicAdd(d_f_buf + static_cast<size_t>(i) * 4ULL + 2ULL, fz_i);
+    if (compute_virial) {{
+      atomicAdd(d_virial6 + 0, v0);
+      atomicAdd(d_virial6 + 1, v1);
+      atomicAdd(d_virial6 + 2, v2);
+      atomicAdd(d_virial6 + 3, v3);
+      atomicAdd(d_virial6 + 4, v4);
+      atomicAdd(d_virial6 + 5, v5);
+    }}
+    if (compute_atom_virial) {{
+      const size_t ib = static_cast<size_t>(i) * 6ULL;
+      atomicAdd(d_atom_virial6 + ib + 0ULL, 0.5 * v0);
+      atomicAdd(d_atom_virial6 + ib + 1ULL, 0.5 * v1);
+      atomicAdd(d_atom_virial6 + ib + 2ULL, 0.5 * v2);
+      atomicAdd(d_atom_virial6 + ib + 3ULL, 0.5 * v3);
+      atomicAdd(d_atom_virial6 + ib + 4ULL, 0.5 * v4);
+      atomicAdd(d_atom_virial6 + ib + 5ULL, 0.5 * v5);
+    }}
+  }}
+}}
+
+// Warp-parallel (1 warp per atom) edge gradient -> force & virial scatter kernel.
+// Eliminates 1-block SM starvation at small N (e.g. N=96 -> 96 active warps/SMs)
+// and warp-reduces center-atom forces & virial before a single lane-0 atomicAdd.
+template <typename TGrad, int kWarpsPerBlk>
+__global__ void __launch_bounds__(kWarpsPerBlk * 32) scatter_edge_grad_warp_kernel(
+    int32_t nlocal,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_col_idx,
+    const void* __restrict__ d_x,
+    int32_t x_is_f32,
+    double coord_scale,
+    const float4* __restrict__ d_x4,
+    const TGrad* __restrict__ d_edge_grad,
+    TGrad* __restrict__ d_f_buf,
+    double* __restrict__ d_virial6,
+    int32_t compute_virial,
+    double* __restrict__ d_atom_virial6,
+    int32_t compute_atom_virial) {{
+  const int lane = threadIdx.x & 31;
+  const int warp_in_blk = (kWarpsPerBlk == 1) ? 0 : (threadIdx.x >> 5);
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * kWarpsPerBlk + warp_in_blk;
+  if (i >= nlocal) return;
+  const int32_t e_beg = d_row_ptr[i];
+  const int32_t e_end = d_row_ptr[i + 1];
+  if (e_end <= e_beg) return;
+  const float4 xi4 = __ldg(d_x4 + i);
+  double xi_d = 0.0, yi_d = 0.0, zi_d = 0.0;
+  if ((compute_virial || compute_atom_virial) && kEdgeVecIsF64 != 0) {{
+    load_pos_angstrom(d_x, x_is_f32, i, coord_scale, xi_d, yi_d, zi_d);
+  }}
+  TGrad fx_i = static_cast<TGrad>(0), fy_i = static_cast<TGrad>(0), fz_i = static_cast<TGrad>(0);
+  double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0, v4 = 0.0, v5 = 0.0;
+  for (int32_t e = e_beg + lane; e < e_end; e += 32) {{
+    const int32_t j = d_col_idx[e];
+    const TGrad gx = d_edge_grad[static_cast<size_t>(e) * 3ULL + 0ULL];
+    const TGrad gy = d_edge_grad[static_cast<size_t>(e) * 3ULL + 1ULL];
+    const TGrad gz = d_edge_grad[static_cast<size_t>(e) * 3ULL + 2ULL];
+    const double gxd = static_cast<double>(gx);
+    const double gyd = static_cast<double>(gy);
+    const double gzd = static_cast<double>(gz);
+    fx_i += gx;
+    fy_i += gy;
+    fz_i += gz;
+    atomicAdd(d_f_buf + static_cast<size_t>(j) * 4ULL + 0ULL, -gx);
+    atomicAdd(d_f_buf + static_cast<size_t>(j) * 4ULL + 1ULL, -gy);
+    atomicAdd(d_f_buf + static_cast<size_t>(j) * 4ULL + 2ULL, -gz);
+    if (compute_virial || compute_atom_virial) {{
+      double dx, dy, dz;
+      if constexpr (kEdgeVecIsF64 != 0) {{
+        double xj_d, yj_d, zj_d;
+        load_pos_angstrom(d_x, x_is_f32, j, coord_scale, xj_d, yj_d, zj_d);
+        dx = xj_d - xi_d; dy = yj_d - yi_d; dz = zj_d - zi_d;
+      }} else {{
+        const float4 xj4 = __ldg(d_x4 + j);
+        dx = static_cast<double>(xj4.x - xi4.x);
+        dy = static_cast<double>(xj4.y - xi4.y);
+        dz = static_cast<double>(xj4.z - xi4.z);
+      }}
+      const double w0 = -dx * gxd;
+      const double w1 = -dy * gyd;
+      const double w2 = -dz * gzd;
+      const double w3 = -0.5 * (dx * gyd + dy * gxd);
+      const double w4 = -0.5 * (dx * gzd + dz * gxd);
+      const double w5 = -0.5 * (dy * gzd + dz * gyd);
+      v0 += w0; v1 += w1; v2 += w2; v3 += w3; v4 += w4; v5 += w5;
+      if (compute_atom_virial) {{
+        const size_t jb = static_cast<size_t>(j) * 6ULL;
+        atomicAdd(d_atom_virial6 + jb + 0ULL, 0.5 * w0);
+        atomicAdd(d_atom_virial6 + jb + 1ULL, 0.5 * w1);
+        atomicAdd(d_atom_virial6 + jb + 2ULL, 0.5 * w2);
+        atomicAdd(d_atom_virial6 + jb + 3ULL, 0.5 * w3);
+        atomicAdd(d_atom_virial6 + jb + 4ULL, 0.5 * w4);
+        atomicAdd(d_atom_virial6 + jb + 5ULL, 0.5 * w5);
+      }}
+    }}
+  }}
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    fx_i += __shfl_down_sync(0xffffffffu, fx_i, off);
+    fy_i += __shfl_down_sync(0xffffffffu, fy_i, off);
+    fz_i += __shfl_down_sync(0xffffffffu, fz_i, off);
+    if (compute_virial || compute_atom_virial) {{
+      v0 += __shfl_down_sync(0xffffffffu, v0, off);
+      v1 += __shfl_down_sync(0xffffffffu, v1, off);
+      v2 += __shfl_down_sync(0xffffffffu, v2, off);
+      v3 += __shfl_down_sync(0xffffffffu, v3, off);
+      v4 += __shfl_down_sync(0xffffffffu, v4, off);
+      v5 += __shfl_down_sync(0xffffffffu, v5, off);
+    }}
+  }}
+  if (lane == 0) {{
     atomicAdd(d_f_buf + static_cast<size_t>(i) * 4ULL + 0ULL, fx_i);
     atomicAdd(d_f_buf + static_cast<size_t>(i) * 4ULL + 1ULL, fy_i);
     atomicAdd(d_f_buf + static_cast<size_t>(i) * 4ULL + 2ULL, fz_i);
@@ -2123,11 +2309,15 @@ static void {prefix}run_core_pipeline(
   const int32_t nall = view->nall;
   const int32_t compute_av = (d_atom_virial6_out != nullptr) ? 1 : 0;
   if (pack_x4_now && nall > 0) {{
+    int64_t* d_dst_type_i64_re =
+        (!{prefix}bridge::kCsrFused && {prefix}bridge::kDstTypeSlot >= 0)
+            ? reinterpret_cast<int64_t*>({prefix}cuda_slot_ptr(h->core, {prefix}bridge::kDstTypeSlot))
+            : nullptr;
     const int blk_all = (nall + 255) / 256;
     {prefix}bridge::pack_x4_kernel<<<blk_all, 256, 0, stream>>>(
         nall, nlocal, view->d_x, view->x_is_f32, coord_scale,
         view->d_type, view->d_type_remap, view->type_remap_len, h->d_x4,
-        h->d_dst_type_i32, nullptr);
+        h->d_dst_type_i32, d_dst_type_i64_re);
   }}
   constexpr bool kUseF64Force =
       (!{prefix}bridge::kCsrFused &&
@@ -2238,11 +2428,20 @@ static void {prefix}run_core_pipeline(
       uint8_t* p_msk = ({prefix}bridge::kEdgeMaskSlot >= 0)
           ? reinterpret_cast<uint8_t*>({prefix}cuda_slot_ptr(h->core, {prefix}bridge::kEdgeMaskSlot))
           : nullptr;
-      {prefix}bridge::fill_generic_edges_kernel<{edge_vec_ctype}><<<blk_n, 256, 0, stream>>>(
-          nlocal, h->d_row_ptr, h->d_col_idx,
-          view->d_x, view->x_is_f32, coord_scale, h->d_x4,
-          view->d_tag, view->d_map_array, view->tag_size, view->map_tag_max,
-          p_evec, p_dst, p_src, p_dte, p_ste, p_msk);
+      if (nlocal <= 1024) {{
+        {prefix}bridge::fill_generic_edges_warp_kernel<{edge_vec_ctype}, 1><<<nlocal, 32, 0, stream>>>(
+            nlocal, h->d_row_ptr, h->d_col_idx,
+            view->d_x, view->x_is_f32, coord_scale, h->d_x4,
+            view->d_tag, view->d_map_array, view->tag_size, view->map_tag_max,
+            p_evec, p_dst, p_src, p_dte, p_ste, p_msk);
+      }} else {{
+        const int blk_w = (nlocal + 3) / 4;
+        {prefix}bridge::fill_generic_edges_warp_kernel<{edge_vec_ctype}, 4><<<blk_w, 128, 0, stream>>>(
+            nlocal, h->d_row_ptr, h->d_col_idx,
+            view->d_x, view->x_is_f32, coord_scale, h->d_x4,
+            view->d_tag, view->d_map_array, view->tag_size, view->map_tag_max,
+            p_evec, p_dst, p_src, p_dte, p_ste, p_msk);
+      }}
     }}
     {{
       {prefix}CsrBinding bind;
@@ -2252,23 +2451,40 @@ static void {prefix}run_core_pipeline(
       bind.n_edges = h->cached_edges;
       {prefix}cuda_set_csr_binding(h->core, bind);
     }}
-    {prefix}cuda_eval(h->core, stream, false);
+    {prefix}cuda_eval(h->core, stream, pack_x4_now);
     if (nlocal > 0 && h->cached_edges > 0 && {prefix}bridge::kEdgeGradSlot >= 0) {{
-      const int blk_n = (nlocal + 255) / 256;
       const {edge_grad_ctype}* p_egrad = reinterpret_cast<const {edge_grad_ctype}*>(
           {prefix}cuda_slot_ptr(h->core, {prefix}bridge::kEdgeGradSlot));
       if constexpr (kUseF64Force) {{
-        {prefix}bridge::scatter_edge_grad_kernel<double><<<blk_n, 256, 0, stream>>>(
-            nlocal, h->d_row_ptr, h->d_col_idx,
-            view->d_x, view->x_is_f32, coord_scale, h->d_x4,
-            reinterpret_cast<const double*>(p_egrad), h->d_f_f64, h->d_virial6, view->compute_virial,
-            h->d_atom_virial6, compute_av);
+        if (nlocal <= 1024) {{
+          {prefix}bridge::scatter_edge_grad_warp_kernel<double, 1><<<nlocal, 32, 0, stream>>>(
+              nlocal, h->d_row_ptr, h->d_col_idx,
+              view->d_x, view->x_is_f32, coord_scale, h->d_x4,
+              reinterpret_cast<const double*>(p_egrad), h->d_f_f64, h->d_virial6, view->compute_virial,
+              h->d_atom_virial6, compute_av);
+        }} else {{
+          const int blk_w = (nlocal + 3) / 4;
+          {prefix}bridge::scatter_edge_grad_warp_kernel<double, 4><<<blk_w, 128, 0, stream>>>(
+              nlocal, h->d_row_ptr, h->d_col_idx,
+              view->d_x, view->x_is_f32, coord_scale, h->d_x4,
+              reinterpret_cast<const double*>(p_egrad), h->d_f_f64, h->d_virial6, view->compute_virial,
+              h->d_atom_virial6, compute_av);
+        }}
       }} else {{
-        {prefix}bridge::scatter_edge_grad_kernel<float><<<blk_n, 256, 0, stream>>>(
-            nlocal, h->d_row_ptr, h->d_col_idx,
-            view->d_x, view->x_is_f32, coord_scale, h->d_x4,
-            reinterpret_cast<const float*>(p_egrad), h->d_f_f32, h->d_virial6, view->compute_virial,
-            h->d_atom_virial6, compute_av);
+        if (nlocal <= 1024) {{
+          {prefix}bridge::scatter_edge_grad_warp_kernel<float, 1><<<nlocal, 32, 0, stream>>>(
+              nlocal, h->d_row_ptr, h->d_col_idx,
+              view->d_x, view->x_is_f32, coord_scale, h->d_x4,
+              reinterpret_cast<const float*>(p_egrad), h->d_f_f32, h->d_virial6, view->compute_virial,
+              h->d_atom_virial6, compute_av);
+        }} else {{
+          const int blk_w = (nlocal + 3) / 4;
+          {prefix}bridge::scatter_edge_grad_warp_kernel<float, 4><<<blk_w, 128, 0, stream>>>(
+              nlocal, h->d_row_ptr, h->d_col_idx,
+              view->d_x, view->x_is_f32, coord_scale, h->d_x4,
+              reinterpret_cast<const float*>(p_egrad), h->d_f_f32, h->d_virial6, view->compute_virial,
+              h->d_atom_virial6, compute_av);
+        }}
       }}
     }}
   }}
@@ -2353,12 +2569,11 @@ static int32_t {prefix}eval_device_core(
     }}
   }}
 
-  // Non-CSR-fused generic models filter pairs strictly by r < rcut on every step
-  // so skin-shell candidates never enter edge_vec while pairs moving inside rcut
-  // during ago > 0 steps are always captured.
+  // Reuse cached Verlet CSR topology across ago > 0 steps for both CSR-fused
+  // models and smooth-cutoff generic models verified to vanish for r >= rcut.
   const bool can_reuse_topo =
-      ({prefix}bridge::kCsrFused != 0 && view->ago > 0 &&
-       h->cached_nlocal == nlocal && h->cached_edges >= 0);
+      (({prefix}bridge::kCsrFused != 0 || {prefix}bridge::kSupportsVerletSkinReuse != 0) &&
+       view->ago > 0 && h->cached_nlocal == nlocal && h->cached_edges >= 0);
 
   if (!can_reuse_topo) {{
     // Invalidate cached topology before rebuilding; publish only after every
@@ -2435,7 +2650,7 @@ static int32_t {prefix}eval_device_core(
         return -10;
       }}
       const float skin_f = (view->neigh_stride > 0) ? (static_cast<float>(view->neigh_stride) * 1e-3f) : 0.0f;
-      const float r_search_f = ({prefix}bridge::kCsrFused ? ({prefix}bridge::kRcutF + skin_f) : {prefix}bridge::kRcutF) + 2e-3f;
+      const float r_search_f = ({prefix}bridge::kIncludeSkinEdges ? ({prefix}bridge::kRcutF + skin_f) : {prefix}bridge::kRcutF) + 2e-3f;
       cell_r_search_sq_f = r_search_f * r_search_f;
       const float pad_f = 1e-2f;
       float cell_origin[3], cell_inv_h[3];
@@ -2506,28 +2721,28 @@ static int32_t {prefix}eval_device_core(
           h->d_cell_lin_to_morton, h->d_cell_write, h->d_cell_x4);
       if (build_half_csr) {{
         if (nlocal <= 512) {{
-          {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, true><<<nlocal, 32, 0, stream>>>(
+          {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 1, true><<<nlocal, 32, 0, stream>>>(
               nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
               h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
         }} else {{
           const int blk_w = (nlocal + 3) / 4;
-          {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, true><<<blk_w, 128, 0, stream>>>(
+          {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 4, true><<<blk_w, 128, 0, stream>>>(
               nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
               h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
         }}
       }} else if (nlocal <= 512) {{
-        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, false><<<nlocal, 32, 0, stream>>>(
+        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 1, false><<<nlocal, 32, 0, stream>>>(
             nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
             view->d_x, view->x_is_f32, coord_scale,
             h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
             h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
       }} else {{
         const int blk_w = (nlocal + 3) / 4;
-        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, false><<<blk_w, 128, 0, stream>>>(
+        {prefix}bridge::count_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 4, false><<<blk_w, 128, 0, stream>>>(
             nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
             view->d_x, view->x_is_f32, coord_scale,
             h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
@@ -2536,21 +2751,21 @@ static int32_t {prefix}eval_device_core(
     }} else if (view->inum > 0) {{
       if (use_warp_nlist) {{
         if (view->inum <= 512) {{
-          {prefix}bridge::count_edges_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1><<<view->inum, 32, 0, stream>>>(
+          {prefix}bridge::count_edges_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 1><<<view->inum, 32, 0, stream>>>(
               view->inum, nlocal, view->d_ilist, view->d_numneigh, view->d_neighbors,
               view->d_row_ptr, view->neigh_stride, view->neigh_layout, view->neigh_mask,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
         }} else {{
           const int blk_w = (view->inum + 3) / 4;
-          {prefix}bridge::count_edges_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4><<<blk_w, 128, 0, stream>>>(
+          {prefix}bridge::count_edges_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 4><<<blk_w, 128, 0, stream>>>(
               view->inum, nlocal, view->d_ilist, view->d_numneigh, view->d_neighbors,
               view->d_row_ptr, view->neigh_stride, view->neigh_layout, view->neigh_mask,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_counts, h->d_bcounts, h->d_dst_type_i32, d_dst_type_i64);
         }}
       }} else {{
-        {prefix}bridge::count_edges_binned_kernel<{prefix}bridge::kCsrFused != 0><<<blk_in, 256, 0, stream>>>(
+        {prefix}bridge::count_edges_binned_kernel<{prefix}bridge::kIncludeSkinEdges != 0><<<blk_in, 256, 0, stream>>>(
             view->inum, nlocal, view->d_ilist, view->d_numneigh, view->d_neighbors,
             view->d_row_ptr, view->neigh_stride, view->neigh_layout, view->neigh_mask,
             view->d_x, view->x_is_f32, coord_scale,
@@ -2667,28 +2882,28 @@ static int32_t {prefix}eval_device_core(
       if (is_cell_auto) {{
         if (build_half_csr) {{
           if (nlocal <= 512) {{
-            {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, true><<<nlocal, 32, 0, stream>>>(
+            {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 1, true><<<nlocal, 32, 0, stream>>>(
                 nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
                 view->d_x, view->x_is_f32, coord_scale,
                 h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
                 h->d_row_ptr, h->d_bcounts, h->d_col_idx);
           }} else {{
             const int blk_w = (nlocal + 3) / 4;
-            {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, true><<<blk_w, 128, 0, stream>>>(
+            {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 4, true><<<blk_w, 128, 0, stream>>>(
                 nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
                 view->d_x, view->x_is_f32, coord_scale,
                 h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
                 h->d_row_ptr, h->d_bcounts, h->d_col_idx);
           }}
         }} else if (nlocal <= 512) {{
-          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1, false><<<nlocal, 32, 0, stream>>>(
+          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 1, false><<<nlocal, 32, 0, stream>>>(
               nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
               h->d_row_ptr, h->d_bcounts, h->d_col_idx);
         }} else {{
           const int blk_w = (nlocal + 3) / 4;
-          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4, false><<<blk_w, 128, 0, stream>>>(
+          {prefix}bridge::fill_edges_cell_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 4, false><<<blk_w, 128, 0, stream>>>(
               nlocal, cell_nc[0], cell_nc[1], cell_nc[2], cell_r_search_sq_f,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_cell_atom, h->d_cell_lin_to_morton, h->d_cell_start, h->d_cell_x4,
@@ -2696,21 +2911,21 @@ static int32_t {prefix}eval_device_core(
         }}
       }} else if (use_warp_nlist) {{
         if (view->inum <= 512) {{
-          {prefix}bridge::fill_edges_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 1><<<view->inum, 32, 0, stream>>>(
+          {prefix}bridge::fill_edges_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 1><<<view->inum, 32, 0, stream>>>(
               view->inum, nlocal, view->d_ilist, view->d_numneigh, view->d_neighbors,
               view->d_row_ptr, view->neigh_stride, view->neigh_layout, view->neigh_mask,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_row_ptr, h->d_bcounts, h->d_col_idx);
         }} else {{
           const int blk_w = (view->inum + 3) / 4;
-          {prefix}bridge::fill_edges_binned_warp_kernel<{prefix}bridge::kCsrFused != 0, 4><<<blk_w, 128, 0, stream>>>(
+          {prefix}bridge::fill_edges_binned_warp_kernel<{prefix}bridge::kIncludeSkinEdges != 0, 4><<<blk_w, 128, 0, stream>>>(
               view->inum, nlocal, view->d_ilist, view->d_numneigh, view->d_neighbors,
               view->d_row_ptr, view->neigh_stride, view->neigh_layout, view->neigh_mask,
               view->d_x, view->x_is_f32, coord_scale,
               h->d_x4, h->d_row_ptr, h->d_bcounts, h->d_col_idx);
         }}
       }} else {{
-        {prefix}bridge::fill_edges_binned_kernel<{prefix}bridge::kCsrFused != 0><<<blk_in, 256, 0, stream>>>(
+        {prefix}bridge::fill_edges_binned_kernel<{prefix}bridge::kIncludeSkinEdges != 0><<<blk_in, 256, 0, stream>>>(
             view->inum, nlocal, view->d_ilist, view->d_numneigh, view->d_neighbors,
             view->d_row_ptr, view->neigh_stride, view->neigh_layout, view->neigh_mask,
             view->d_x, view->x_is_f32, coord_scale,
@@ -2806,7 +3021,7 @@ static int32_t {prefix}eval_device_core(
         ge.davirial == d_atom_virial6 &&
         ge.dtag == view->d_tag && ge.dmap == view->d_map_array &&
         ge.dyn_arena == h->core->dynamic_arena &&
-        ({prefix}bridge::kCsrFused == 0 || ge.dyn_ver == h->core->dyn_offsets_ver) &&
+        ge.dyn_ver == h->core->dyn_offsets_ver &&
         ge.x_is_f32 == view->x_is_f32 &&
         ge.compute_energy == view->compute_energy &&
         ge.compute_virial == view->compute_virial &&
@@ -2828,7 +3043,7 @@ static int32_t {prefix}eval_device_core(
   const bool should_capture =
       (stream != nullptr) &&
       (can_reuse_topo ||
-       (!{prefix}bridge::kCsrFused && view->ago > 0 && h->cached_edges > 0 &&
+       (!{prefix}bridge::kCsrFused && h->cached_edges > 0 &&
         h->cached_edges == h->last_seen_edges));
   h->last_seen_edges = h->cached_edges;
   cudaError_t exec_err = cudaSuccess;

@@ -8,6 +8,7 @@ branches as a hardware-parallel DAG.
 
 from __future__ import annotations
 
+import heapq
 import typing
 from collections import deque
 from dataclasses import dataclass
@@ -38,13 +39,37 @@ class DagSchedule:
     max_live_events: int
 
 
+def _resource_conflict(a_keys: tuple[typing.Any, ...], b_keys: tuple[typing.Any, ...]) -> bool:
+    """Return True if two resource-key tuples overlap (exact ID or byte-interval)."""
+    if not a_keys or not b_keys:
+        return False
+    a_ranges: list[tuple[int, int]] = []
+    a_exact: set[typing.Any] = set()
+    for k in a_keys:
+        if isinstance(k, tuple) and len(k) == 3 and k[0] == "static_range":
+            a_ranges.append((k[1], k[2]))
+        else:
+            a_exact.add(k)
+    for k in b_keys:
+        if isinstance(k, tuple) and len(k) == 3 and k[0] == "static_range":
+            s2, e2 = k[1], k[2]
+            for s1, e1 in a_ranges:
+                if s1 < e2 and s2 < e1:
+                    return True
+        elif k in a_exact:
+            return True
+    return False
+
+
 def _default_hazard(a: DagOp, b: DagOp) -> bool:
-    """Return True if two operations conflict on shared logical resource IDs."""
+    """Return True if two operations conflict on shared logical or byte-range resources."""
     if a.uses_cublas and b.uses_cublas:
         return True
-    ws_a, rs_a = set(a.writes), set(a.reads)
-    ws_b, rs_b = set(b.writes), set(b.reads)
-    return bool((ws_a & ws_b) or (ws_a & rs_b) or (ws_b & rs_a))
+    return (
+        _resource_conflict(a.writes, b.writes)
+        or _resource_conflict(a.writes, b.reads)
+        or _resource_conflict(b.writes, a.reads)
+    )
 
 
 def schedule_cuda_dag_lanes(
@@ -178,3 +203,200 @@ def schedule_cuda_dag_lanes(
         ord_of=ord_of,
         max_live_events=max_live_events,
     )
+
+
+def coalesce_symbolic_dag_ops(
+    ops: typing.Sequence[DagOp],
+    op_syms: typing.Sequence[str | None],
+    op_kinds: typing.Sequence[str],
+    *,
+    target_sym: str,
+    barriers: typing.AbstractSet[int] = frozenset(),
+    extra_rw: typing.Sequence[tuple[tuple[typing.Any, ...], tuple[typing.Any, ...]]]
+    | None = None,
+) -> list[int]:
+    """Dependency-preserving list scheduler that clusters ``target_sym`` ops.
+
+    Reorders ``ops`` within each barrier-delimited interval while strictly
+    preserving every RAW/WAR/WAW hazard (on both exact resource IDs and
+    overlapping ``("static_range", start, end)`` byte intervals) so that
+    independent static or lower-cardinality ops do not fragment contiguous
+    ``target_sym`` chunkable segments.
+    """
+    n = len(ops)
+    if n <= 2 or not any(s == target_sym for s in op_syms):
+        return list(range(n))
+
+    # Partition [0, n) at full scheduling barriers so no op ever crosses one.
+    intervals: list[tuple[int, int]] = []
+    cur_lo = 0
+    for idx in range(n):
+        if idx in barriers:
+            if cur_lo < idx:
+                intervals.append((cur_lo, idx))
+            intervals.append((idx, idx + 1))
+            cur_lo = idx + 1
+    if cur_lo < n:
+        intervals.append((cur_lo, n))
+
+    perm: list[int] = []
+    for lo, hi in intervals:
+        m = hi - lo
+        if m <= 2 or not any(op_syms[k] == target_sym for k in range(lo, hi)):
+            perm.extend(range(lo, hi))
+            continue
+
+        # Build exact RAW/WAR/WAW precedence DAG over [lo, hi).
+        succs: list[set[int]] = [set() for _ in range(m)]
+        indeg = [0] * m
+        exact_last_w: dict[typing.Any, int] = {}
+        exact_reads: dict[typing.Any, list[int]] = {}
+        range_writes: list[tuple[int, int, int]] = []
+        range_reads: list[tuple[int, int, int]] = []
+
+        def _add_edge(u: int, v: int) -> None:
+            if u != v and v not in succs[u]:
+                succs[u].add(v)
+                indeg[v] += 1
+
+        for loc_i in range(m):
+            gi = lo + loc_i
+            op = ops[gi]
+            w_keys = op.writes + (extra_rw[gi][0] if extra_rw is not None else ())
+            r_keys = op.reads + (extra_rw[gi][1] if extra_rw is not None else ())
+
+            # RAW edges from prior writers of each read key.
+            for k in r_keys:
+                if isinstance(k, tuple) and len(k) == 3 and k[0] == "static_range":
+                    s2, e2 = k[1], k[2]
+                    for s1, e1, u in range_writes:
+                        if s1 < e2 and s2 < e1:
+                            _add_edge(u, loc_i)
+                else:
+                    u = exact_last_w.get(k)
+                    if u is not None:
+                        _add_edge(u, loc_i)
+
+            # WAW and WAR edges from prior writers/readers of each write key.
+            for k in w_keys:
+                if isinstance(k, tuple) and len(k) == 3 and k[0] == "static_range":
+                    s2, e2 = k[1], k[2]
+                    for s1, e1, u in range_writes:
+                        if s1 < e2 and s2 < e1:
+                            _add_edge(u, loc_i)
+                    for s1, e1, u in range_reads:
+                        if s1 < e2 and s2 < e1:
+                            _add_edge(u, loc_i)
+                else:
+                    u = exact_last_w.get(k)
+                    if u is not None:
+                        _add_edge(u, loc_i)
+                    for u_r in exact_reads.get(k, ()):
+                        _add_edge(u_r, loc_i)
+
+            # Record reads first, then writes (same-op read+write is handled cleanly).
+            for k in r_keys:
+                if isinstance(k, tuple) and len(k) == 3 and k[0] == "static_range":
+                    range_reads.append((k[1], k[2], loc_i))
+                else:
+                    exact_reads.setdefault(k, []).append(loc_i)
+            for k in w_keys:
+                if isinstance(k, tuple) and len(k) == 3 and k[0] == "static_range":
+                    range_writes.append((k[1], k[2], loc_i))
+                else:
+                    exact_last_w[k] = loc_i
+                    exact_reads[k] = []
+
+        # Priority Kahn topological sort: flush non-target_sym ops before entering
+        # a target_sym cluster, then greedily drain all compatible target_sym ops.
+        ready_sym: list[int] = []
+        ready_other: list[int] = []
+        for loc_i in range(m):
+            if indeg[loc_i] == 0:
+                gi = lo + loc_i
+                if op_syms[gi] == target_sym:
+                    heapq.heappush(ready_sym, loc_i)
+                else:
+                    heapq.heappush(ready_other, loc_i)
+
+        in_cluster = False
+        accum_targets: list[typing.Any] = []
+        written_targets: list[typing.Any] = []
+
+        def _cluster_compatible(loc_i: int) -> bool:
+            gi = lo + loc_i
+            op_k = ops[gi]
+            ck = op_kinds[gi]
+            acc_t = tuple(accum_targets)
+            if acc_t and _resource_conflict(op_k.reads, acc_t):
+                return False
+            if ck == "accum":
+                if _resource_conflict(op_k.writes, tuple(accum_targets) + tuple(written_targets)):
+                    return False
+            elif acc_t and _resource_conflict(op_k.writes, acc_t):
+                return False
+            return True
+
+        def _emit(loc_i: int) -> None:
+            perm.append(lo + loc_i)
+            for v in succs[loc_i]:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    gv = lo + v
+                    if op_syms[gv] == target_sym:
+                        heapq.heappush(ready_sym, v)
+                    else:
+                        heapq.heappush(ready_other, v)
+
+        while ready_sym or ready_other:
+            if in_cluster:
+                chosen: int | None = None
+                deferred: list[int] = []
+                while ready_sym:
+                    cand = heapq.heappop(ready_sym)
+                    if _cluster_compatible(cand):
+                        chosen = cand
+                        break
+                    deferred.append(cand)
+                for d_i in deferred:
+                    heapq.heappush(ready_sym, d_i)
+                if chosen is not None:
+                    gi = lo + chosen
+                    if op_kinds[gi] == "accum":
+                        accum_targets.extend(ops[gi].writes)
+                    written_targets.extend(ops[gi].writes)
+                    _emit(chosen)
+                    continue
+                if ready_sym:
+                    # Remaining ready target_sym ops conflict with the current cluster's
+                    # accum targets: start a fresh target_sym cluster immediately rather
+                    # than interleaving unrelated static/lower-cardinality ops.
+                    accum_targets.clear()
+                    written_targets.clear()
+                    nxt = heapq.heappop(ready_sym)
+                    gi = lo + nxt
+                    if op_kinds[gi] == "accum":
+                        accum_targets.extend(ops[gi].writes)
+                    written_targets.extend(ops[gi].writes)
+                    _emit(nxt)
+                else:
+                    in_cluster = False
+                    accum_targets.clear()
+                    written_targets.clear()
+                    _emit(heapq.heappop(ready_other))
+            else:
+                if ready_other:
+                    _emit(heapq.heappop(ready_other))
+                else:
+                    in_cluster = True
+                    accum_targets.clear()
+                    written_targets.clear()
+                    nxt = heapq.heappop(ready_sym)
+                    gi = lo + nxt
+                    if op_kinds[gi] == "accum":
+                        accum_targets.extend(ops[gi].writes)
+                    written_targets.extend(ops[gi].writes)
+                    _emit(nxt)
+
+    assert len(perm) == n
+    return perm
