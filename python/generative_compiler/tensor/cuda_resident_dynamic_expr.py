@@ -88,6 +88,8 @@ def _emit_device_read_expr(
                 return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})]"
             if step_idx in fp16_dyn_steps and dtype == "float32":
                 return f"__half2float(__ldg(reinterpret_cast<const __half*>(dyn_arena + {off_e}) + ({flat_expr})))"
+            if dtype in ("float32", "float64", "int64"):
+                return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + ({flat_expr}))"
             return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[{flat_expr}]"
         off = static_offsets[step_idx]
         idx_e = flat_expr

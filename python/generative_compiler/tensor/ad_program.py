@@ -984,6 +984,25 @@ def _slice_vjp_node(node: Node, bar: Node, *, max_elements: int) -> Node:
     return result
 
 
+def _safe_mapped_axis_index(bar: Node, axis: int, target_index: Index) -> Index:
+    """Return ``target_index`` or a uniquely named copy avoiding collisions with ``bar``'s other axes.
+
+    Higher-order AD (``transpose_program`` of a VJP graph) can differentiate through
+    ``scatter_add`` / ``indexed_gather`` / ``segment_sum`` where the original input axis
+    name already appears on another axis of ``bar``. Renaming only the colliding axis
+    preserves exact ``IndexSpace`` identity while upholding unique tensor axis names.
+    """
+    other_names = {
+        idx.name for pos, idx in enumerate(bar.spec.indices) if pos != axis
+    }
+    if target_index.name not in other_names:
+        return target_index
+    suffix = 0
+    while f"{target_index.name}_vjp{suffix}" in other_names:
+        suffix += 1
+    return replace(target_index, name=f"{target_index.name}_vjp{suffix}")
+
+
 def _vjp_graph(
     node: Node, bar: Node, active: tuple[bool, ...], *, max_elements: int
 ) -> list[Node | None]:
@@ -1321,7 +1340,7 @@ def _vjp_graph(
                 bar,
                 axis,
                 node.attrs["positions"],
-                node.inputs[0].spec.indices[axis],
+                _safe_mapped_axis_index(bar, axis, node.inputs[0].spec.indices[axis]),
             )
         ]
     if node.op == "scatter_add":
@@ -1331,7 +1350,7 @@ def _vjp_graph(
                 bar,
                 axis,
                 node.attrs["positions"],
-                node.inputs[0].spec.indices[axis],
+                _safe_mapped_axis_index(bar, axis, node.inputs[0].spec.indices[axis]),
             )
         ]
     if node.op == "segment_sum":
@@ -1342,12 +1361,22 @@ def _vjp_graph(
             for segment, (start, stop) in enumerate(pairwise(offsets))
             for _ in range(start, stop)
         )
-        return [indexed_gather(bar, axis, positions, node.inputs[0].spec.indices[axis])]
+        return [
+            indexed_gather(
+                bar,
+                axis,
+                positions,
+                _safe_mapped_axis_index(bar, axis, node.inputs[0].spec.indices[axis]),
+            )
+        ]
     if node.op == "runtime_segment_sum":
         axis = node.attrs["axis"]
         return [
             runtime_segment_broadcast(
-                bar, node.inputs[1], axis, node.inputs[0].spec.indices[axis]
+                bar,
+                node.inputs[1],
+                axis,
+                _safe_mapped_axis_index(bar, axis, node.inputs[0].spec.indices[axis]),
             )
             if active[0]
             else None,
@@ -1357,7 +1386,10 @@ def _vjp_graph(
         axis = node.attrs["axis"]
         return [
             runtime_segment_sum(
-                bar, node.inputs[1], axis, node.inputs[0].spec.indices[axis]
+                bar,
+                node.inputs[1],
+                axis,
+                _safe_mapped_axis_index(bar, axis, node.inputs[0].spec.indices[axis]),
             )
             if active[0]
             else None,
