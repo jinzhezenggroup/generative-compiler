@@ -31,8 +31,12 @@ from generative_compiler.tensor import (
 
 def _chain_edges(n_atoms: int) -> tuple[np.ndarray, np.ndarray]:
     """Bidirectional nearest-neighbor edges for an open 1D chain of length ``n_atoms``."""
-    src = np.concatenate([np.arange(n_atoms - 1), np.arange(1, n_atoms)]).astype(np.int64)
-    dst = np.concatenate([np.arange(1, n_atoms), np.arange(n_atoms - 1)]).astype(np.int64)
+    src = np.concatenate([np.arange(n_atoms - 1), np.arange(1, n_atoms)]).astype(
+        np.int64
+    )
+    dst = np.concatenate([np.arange(1, n_atoms), np.arange(n_atoms - 1)]).astype(
+        np.int64
+    )
     return src, dst
 
 
@@ -43,7 +47,8 @@ def _build_pure_ir_chain_energy(n_atoms: int, n_edges: int) -> Program:
     edge_i = Index("e", IndexSpace("E", "pair", n_edges))
 
     coord = input_tensor(
-        "coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True)
+        "coord",
+        TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True),
     )
     w = input_tensor(
         "w", TensorSpec((atom_i,), "float64", role="input", differentiable=True)
@@ -117,15 +122,15 @@ def test_issue_75_chain_32_exact_parity_compression_and_one_hop_failure() -> Non
 
     # 1. Verify exact 2-hop support inference and 5x3 = 15 coloring.
     support = infer_hessian_support(prog_e, base_feeds, coord_input="coord")
-    expected_2hop = np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 2
+    expected_2hop = (
+        np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 2
+    )
     assert support.eligible is True
     assert support.granularity == "atom"
     np.testing.assert_array_equal(support.adjacency, expected_2hop)
 
     cache = HessianColoringCache()
-    plan = plan_hessian_coloring(
-        prog_e, base_feeds, coord_input="coord", cache=cache
-    )
+    plan = plan_hessian_coloring(prog_e, base_feeds, coord_input="coord", cache=cache)
     assert plan.used_coloring is True
     assert plan.fallback_reason is None
     assert plan.cache_hit is False
@@ -176,9 +181,7 @@ def test_issue_75_chain_32_exact_parity_compression_and_one_hop_failure() -> Non
     assert res.full_label_storage_bytes == 96 * d * 8
     assert res.out_of_support_loss > 0.0
     assert np.isclose(res.loss, loss_full, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(
-        res.grads["w"], grads_full["w"], rtol=1e-12, atol=1e-12
-    )
+    np.testing.assert_allclose(res.grads["w"], grads_full["w"], rtol=1e-12, atol=1e-12)
 
     # 4. Also verify non-unit hessian_weight preserves exact loss & gradient parity.
     w_h = 0.25
@@ -312,7 +315,9 @@ def test_disconnected_graph_components_and_isolated_atoms() -> None:
     dst = np.concatenate([dst_a, dst_b + 7]).astype(np.int64)
 
     prog_e = _build_pure_ir_chain_energy(n_atoms, int(src.shape[0]))
-    prog_ef = build_energy_force_program(prog_e, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_e, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w",), coord_input="coord", block_size=4, dtype="float64"
     )
@@ -374,7 +379,9 @@ def test_periodic_duplicate_edges_with_shifts() -> None:
     n_atoms = 12
     # Ring with TWO periodic image edges per adjacent pair (duplicate (src, dst) entries!).
     base_src = np.concatenate([np.arange(n_atoms), np.arange(n_atoms)])
-    base_dst = np.concatenate([(np.arange(n_atoms) + 1) % n_atoms, (np.arange(n_atoms) - 1) % n_atoms])
+    base_dst = np.concatenate(
+        [(np.arange(n_atoms) + 1) % n_atoms, (np.arange(n_atoms) - 1) % n_atoms]
+    )
     src = np.concatenate([base_src, base_src]).astype(np.int64)
     dst = np.concatenate([base_dst, base_dst]).astype(np.int64)
     n_edges = int(src.shape[0])
@@ -383,11 +390,23 @@ def test_periodic_duplicate_edges_with_shifts() -> None:
     xyz_i = Index("c", IndexSpace("C", "cartesian", 3))
     edge_i = Index("e", IndexSpace("E", "pair", n_edges))
 
-    coord = input_tensor("coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
-    w = input_tensor("w", TensorSpec((atom_i,), "float64", role="input", differentiable=True))
-    shift = input_tensor("shift", TensorSpec((edge_i, xyz_i), "float64", role="input", differentiable=False))
-    src_nd = input_tensor("src", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
-    dst_nd = input_tensor("dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
+    coord = input_tensor(
+        "coord",
+        TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True),
+    )
+    w = input_tensor(
+        "w", TensorSpec((atom_i,), "float64", role="input", differentiable=True)
+    )
+    shift = input_tensor(
+        "shift",
+        TensorSpec((edge_i, xyz_i), "float64", role="input", differentiable=False),
+    )
+    src_nd = input_tensor(
+        "src", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
+    dst_nd = input_tensor(
+        "dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
 
     r_dst = runtime_indexed_select(coord, ((0, dst_nd),), edge_i)
     r_src = runtime_indexed_select(coord, ((0, src_nd),), edge_i)
@@ -396,7 +415,9 @@ def test_periodic_duplicate_edges_with_shifts() -> None:
     s = runtime_indexed_scatter_add(edge_r2, ((0, dst_nd),), (atom_i,))
     energy = reduce_sum(multiply(w, multiply(s, s)), (0,))
     prog_e = Program({"energy": energy})
-    prog_ef = build_energy_force_program(prog_e, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_e, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w",), coord_input="coord", block_size=4, dtype="float64"
     )
@@ -418,7 +439,9 @@ def test_periodic_duplicate_edges_with_shifts() -> None:
 
     plan = plan_hessian_coloring(prog_e, feeds, coord_input="coord", use_cache=False)
     assert plan.used_coloring is True
-    assert plan.num_colors < d  # ring of 12 with 2-hop -> 4-hop conflict -> 6 atom colors = 18 < 36!
+    assert (
+        plan.num_colors < d
+    )  # ring of 12 with 2-hop -> 4-hop conflict -> 6 atom colors = 18 < 36!
 
     loss_full, grads_full, _ = accumulate_directional_training_gradients(
         prog_blk,
@@ -458,7 +481,9 @@ def test_cache_invalidation_on_changed_edge_at_fixed_edge_count() -> None:
     d = n_atoms * 3
 
     prog_e = _build_pure_ir_chain_energy(n_atoms, n_edges)
-    prog_ef = build_energy_force_program(prog_e, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_e, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w",), coord_input="coord", block_size=4, dtype="float64"
     )
@@ -564,10 +589,17 @@ def test_dense_coupling_and_unsupported_op_fallback() -> None:
     xyz_i = Index("c", IndexSpace("C", "cartesian", 3))
     edge_i = Index("e", IndexSpace("E", "pair", n_edges))
 
-    coord = input_tensor("coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
+    coord = input_tensor(
+        "coord",
+        TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True),
+    )
     w = input_tensor("w", TensorSpec((), "float64", role="input", differentiable=True))
-    src_nd = input_tensor("src", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
-    dst_nd = input_tensor("dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
+    src_nd = input_tensor(
+        "src", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
+    dst_nd = input_tensor(
+        "dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
 
     r_dst = runtime_indexed_select(coord, ((0, dst_nd),), edge_i)
     r_src = runtime_indexed_select(coord, ((0, src_nd),), edge_i)
@@ -578,7 +610,9 @@ def test_dense_coupling_and_unsupported_op_fallback() -> None:
     # Global nonlinearity couples EVERY atom with EVERY other atom!
     energy = multiply(w, multiply(global_sum, global_sum))
     prog_dense = Program({"energy": energy})
-    prog_ef = build_energy_force_program(prog_dense, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_dense, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w",), coord_input="coord", block_size=4, dtype="float64"
     )
@@ -595,7 +629,9 @@ def test_dense_coupling_and_unsupported_op_fallback() -> None:
     }
     t_mat = rng.normal(0.0, 0.3, (d, d)).astype(np.float64)
 
-    plan = plan_hessian_coloring(prog_dense, feeds, coord_input="coord", use_cache=False)
+    plan = plan_hessian_coloring(
+        prog_dense, feeds, coord_input="coord", use_cache=False
+    )
     assert plan.support.eligible is False
     assert plan.used_coloring is False
     assert plan.fallback_reason == "dense_coupling"
@@ -633,7 +669,9 @@ def test_dense_coupling_and_unsupported_op_fallback() -> None:
     gram = einsum("ac,bc->ab", coord, coord)
     e_eig = reduce_sum(eigh_values(gram), (0,))
     prog_eig = Program({"energy": e_eig})
-    sup_eig = infer_hessian_support(prog_eig, {"coord": feeds["coord"]}, coord_input="coord")
+    sup_eig = infer_hessian_support(
+        prog_eig, {"coord": feeds["coord"]}, coord_input="coord"
+    )
     assert sup_eig.eligible is False
     assert sup_eig.fallback_reason == "unsupported_op:eigh_values"
     plan_eig = plan_hessian_coloring(
@@ -694,7 +732,9 @@ def test_multilayer_gnn_wider_four_hop_support_and_exact_gradients() -> None:
         default_float_dtype="float64",
     )
     prog_sp = Program({"energy": prog_sp_raw.outputs["out"]}, prog_sp_raw.nodes)
-    expected_4hop = np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 4
+    expected_4hop = (
+        np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 4
+    )
     sup_sp = infer_hessian_support(
         prog_sp,
         {
@@ -719,7 +759,9 @@ def test_multilayer_gnn_wider_four_hop_support_and_exact_gradients() -> None:
         default_float_dtype="float64",
     )
     prog_e = Program({"energy": prog_raw.outputs["out"]}, prog_raw.nodes)
-    prog_ef = build_energy_force_program(prog_e, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_e, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w1", "w2", "w3"), coord_input="coord", block_size=4, dtype="float64"
     )
@@ -770,7 +812,9 @@ def test_multilayer_gnn_wider_four_hop_support_and_exact_gradients() -> None:
     )
     assert np.isclose(res.loss, loss_full, rtol=1e-12, atol=1e-12)
     for nm in ("w1", "w2", "w3"):
-        np.testing.assert_allclose(res.grads[nm], grads_full[nm], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            res.grads[nm], grads_full[nm], rtol=1e-12, atol=1e-12
+        )
 
 
 def test_zero_weights_and_numeric_cancellation_preserve_structural_support() -> None:
@@ -787,7 +831,9 @@ def test_zero_weights_and_numeric_cancellation_preserve_structural_support() -> 
     d = n_atoms * 3
 
     prog_e = _build_pure_ir_chain_energy(n_atoms, n_edges)
-    prog_ef = build_energy_force_program(prog_e, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_e, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w",), coord_input="coord", block_size=4, dtype="float64"
     )
@@ -807,7 +853,9 @@ def test_zero_weights_and_numeric_cancellation_preserve_structural_support() -> 
     t_mat = rng.normal(0.0, 0.4, (d, d)).astype(np.float64)
 
     plan = plan_hessian_coloring(prog_e, feeds, coord_input="coord", use_cache=False)
-    expected_2hop = np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 2
+    expected_2hop = (
+        np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 2
+    )
     np.testing.assert_array_equal(plan.support.adjacency, expected_2hop)
 
     loss_full, grads_full, _ = accumulate_directional_training_gradients(
@@ -839,19 +887,34 @@ def test_zero_weights_and_numeric_cancellation_preserve_structural_support() -> 
     atom_i = Index("a", IndexSpace("N", "atom", n_atoms))
     xyz_i = Index("c", IndexSpace("C", "cartesian", 3))
     edge_i = Index("e", IndexSpace("E", "pair", n_edges))
-    c_nd = input_tensor("coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
-    w1_nd = input_tensor("w1", TensorSpec((atom_i,), "float64", role="input", differentiable=True))
-    w2_nd = input_tensor("w2", TensorSpec((atom_i,), "float64", role="input", differentiable=True))
-    s_nd = input_tensor("src", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
-    d_nd = input_tensor("dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
+    c_nd = input_tensor(
+        "coord",
+        TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True),
+    )
+    w1_nd = input_tensor(
+        "w1", TensorSpec((atom_i,), "float64", role="input", differentiable=True)
+    )
+    w2_nd = input_tensor(
+        "w2", TensorSpec((atom_i,), "float64", role="input", differentiable=True)
+    )
+    s_nd = input_tensor(
+        "src", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
+    d_nd = input_tensor(
+        "dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
     dr = add(
         runtime_indexed_select(c_nd, ((0, d_nd),), edge_i),
         runtime_indexed_select(c_nd, ((0, s_nd),), edge_i),
         coefficients=(1, -1),
     )
-    s_agg = runtime_indexed_scatter_add(reduce_sum(multiply(dr, dr), (1,)), ((0, d_nd),), (atom_i,))
+    s_agg = runtime_indexed_scatter_add(
+        reduce_sum(multiply(dr, dr), (1,)), ((0, d_nd),), (atom_i,)
+    )
     act = tanh(s_agg)
-    e_cancel = reduce_sum(add(multiply(w1_nd, act), multiply(w2_nd, act), coefficients=(1, -1)), (0,))
+    e_cancel = reduce_sum(
+        add(multiply(w1_nd, act), multiply(w2_nd, act), coefficients=(1, -1)), (0,)
+    )
     prog_cancel = Program({"energy": e_cancel})
     sup_cancel = infer_hessian_support(
         prog_cancel,
@@ -867,7 +930,9 @@ def test_zero_weights_and_numeric_cancellation_preserve_structural_support() -> 
     np.testing.assert_array_equal(sup_cancel.adjacency, expected_2hop)
 
 
-def test_explicit_support_formats_coord_coloring_and_invalid_coloring_rejection() -> None:
+def test_explicit_support_formats_coord_coloring_and_invalid_coloring_rejection() -> (
+    None
+):
     """Validate explicit support formats, coordinate-level coloring, and collision rejection."""
     from generative_compiler.torch_fx.backend import (
         accumulate_directional_training_gradients,
@@ -900,12 +965,19 @@ def test_explicit_support_formats_coord_coloring_and_invalid_coloring_rejection(
     #    E = sum_{i, c} w_i * R_{i, c}^4 -> diagonal (D, D) Hessian -> ONLY 1 COLOR!
     atom_i = Index("a", IndexSpace("N", "atom", n_atoms))
     xyz_i = Index("c", IndexSpace("C", "cartesian", 3))
-    c_nd = input_tensor("coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
-    w_nd = input_tensor("w", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
+    c_nd = input_tensor(
+        "coord",
+        TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True),
+    )
+    w_nd = input_tensor(
+        "w", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True)
+    )
     r2 = multiply(c_nd, c_nd)
     e_diag = reduce_sum(multiply(w_nd, multiply(r2, r2)), (0, 1))
     prog_diag = Program({"energy": e_diag})
-    prog_ef = build_energy_force_program(prog_diag, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_diag, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w",), coord_input="coord", block_size=2, dtype="float64"
     )
@@ -952,7 +1024,9 @@ def test_explicit_support_formats_coord_coloring_and_invalid_coloring_rejection(
     assert res_coord.num_colors == 1
     assert res_coord.n_blocks == 1
     assert np.isclose(res_coord.loss, loss_full, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(res_coord.grads["w"], grads_full["w"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res_coord.grads["w"], grads_full["w"], rtol=1e-12, atol=1e-12
+    )
 
     # 3. Invalid coloring MUST be rejected by verify_support_coloring!
     colors_ok, k_ok = color_column_intersection_graph(sup_dense, verify=True)
@@ -979,7 +1053,10 @@ def test_explicit_support_formats_coord_coloring_and_invalid_coloring_rejection(
         )
     with pytest.raises(ValueError, match="monotonically"):
         validate_explicit_hessian_support(
-            {"indptr": np.array([0, 2, 1] + [2] * (n_atoms - 2)), "indices": np.array([0, 1])},
+            {
+                "indptr": np.array([0, 2, 1] + [2] * (n_atoms - 2)),
+                "indices": np.array([0, 1]),
+            },
             (n_atoms, 3),
         )
 
@@ -994,7 +1071,9 @@ def test_explicit_support_formats_coord_coloring_and_invalid_coloring_rejection(
     t_small = rng.normal(0.0, 1.0, (12, 12)).astype(np.float64)
     packed_z, const_z = pack_hessian_targets(t_small, zero_plan, dtype="float64")
     assert packed_z.shape == (0, 4, 3)
-    assert np.isclose(const_z, 0.5 * float(np.sum(t_small * t_small)), rtol=1e-13, atol=1e-13)
+    assert np.isclose(
+        const_z, 0.5 * float(np.sum(t_small * t_small)), rtol=1e-13, atol=1e-13
+    )
 
 
 def test_no_compression_saving_fallback_and_torch_fx_chain_parity() -> None:
@@ -1017,7 +1096,9 @@ def test_no_compression_saving_fallback_and_torch_fx_chain_parity() -> None:
         "src": src_s,
         "dst": dst_s,
     }
-    plan_s = plan_hessian_coloring(prog_s, feeds_s, coord_input="coord", use_cache=False)
+    plan_s = plan_hessian_coloring(
+        prog_s, feeds_s, coord_input="coord", use_cache=False
+    )
     assert plan_s.support.eligible is True
     assert plan_s.support.adjacency[0, 4] is np.bool_(False)
     assert plan_s.used_coloring is False
@@ -1065,7 +1146,9 @@ def test_no_compression_saving_fallback_and_torch_fx_chain_parity() -> None:
         default_float_dtype="float64",
     )
     prog_e = Program({"energy": prog_raw.outputs["out"]}, prog_raw.nodes)
-    prog_ef = build_energy_force_program(prog_e, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_e, energy_output="energy", coord_input="coord"
+    )
     prog_blk, active = build_batched_directional_training_program(
         prog_ef, ("w",), coord_input="coord", block_size=4, dtype="float64"
     )
@@ -1131,10 +1214,19 @@ def test_tensor_ir_op_whitelist_soundness_divide_einsum_segment_reshape() -> Non
     off_i = Index("o", IndexSpace("O", "batch", n_atoms + 1))
     one_i = Index("u", IndexSpace("U", "component", 1))
 
-    coord = input_tensor("coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
-    src_nd = input_tensor("src", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
-    dst_nd = input_tensor("dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False))
-    off_nd = input_tensor("offsets", TensorSpec((off_i,), "int64", role="input", differentiable=False))
+    coord = input_tensor(
+        "coord",
+        TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True),
+    )
+    src_nd = input_tensor(
+        "src", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
+    dst_nd = input_tensor(
+        "dst", TensorSpec((edge_i,), "int64", role="input", differentiable=False)
+    )
+    off_nd = input_tensor(
+        "offsets", TensorSpec((off_i,), "int64", role="input", differentiable=False)
+    )
     one_c = constant([1] * n_atoms, TensorSpec((atom_i,), "float64", role="constant"))
 
     r_dst = runtime_indexed_select(coord, ((0, dst_nd),), edge_i)
@@ -1159,12 +1251,16 @@ def test_tensor_ir_op_whitelist_soundness_divide_einsum_segment_reshape() -> Non
         "offsets": offsets,
     }
     sup = infer_hessian_support(prog_e, feeds, coord_input="coord")
-    expected_2hop = np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 2
+    expected_2hop = (
+        np.abs(np.arange(n_atoms)[:, None] - np.arange(n_atoms)[None, :]) <= 2
+    )
     assert sup.eligible is True
     np.testing.assert_array_equal(sup.adjacency, expected_2hop)
 
     # Numerically compute full exact Hessian via HVP and verify ZERO entries outside inferred support!
-    prog_ef = build_energy_force_program(prog_e, energy_output="energy", coord_input="coord")
+    prog_ef = build_energy_force_program(
+        prog_e, energy_output="energy", coord_input="coord"
+    )
     prog_hvp = build_hvp_program(prog_ef, coord_input="coord")
     d = n_atoms * 3
     h_full = np.zeros((d, d), dtype=np.float64)
@@ -1220,8 +1316,12 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     assert sup_a.topology_signature != sup_b.topology_signature
 
     cache_sig = HessianColoringCache()
-    plan_a = plan_hessian_coloring(explicit_support=sup_a, coord_shape=(6, 3), cache=cache_sig)
-    plan_b = plan_hessian_coloring(explicit_support=sup_b, coord_shape=(6, 3), cache=cache_sig)
+    plan_a = plan_hessian_coloring(
+        explicit_support=sup_a, coord_shape=(6, 3), cache=cache_sig
+    )
+    plan_b = plan_hessian_coloring(
+        explicit_support=sup_b, coord_shape=(6, 3), cache=cache_sig
+    )
     assert plan_a.cache_hit is False
     assert plan_b.cache_hit is False
     assert plan_a.num_colors != plan_b.num_colors
@@ -1229,7 +1329,9 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     # HessianSupport passed to validate_explicit_hessian_support enforces symmetry & canonical sig.
     asym_adj = np.zeros((6, 6), dtype=np.bool_)
     asym_adj[0, 1] = True
-    sup_asym = HessianSupport(coord_shape=(6, 3), granularity="atom", adjacency=asym_adj)
+    sup_asym = HessianSupport(
+        coord_shape=(6, 3), granularity="atom", adjacency=asym_adj
+    )
     with pytest.raises(ValueError, match="symmetric"):
         validate_explicit_hessian_support(sup_asym, (6, 3), require_symmetric=True)
     sup_sym = validate_explicit_hessian_support(sup_asym, (6, 3), symmetrize=True)
@@ -1246,7 +1348,10 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     with pytest.raises(ValueError, match="CSR"):
         validate_explicit_hessian_support((indptr, indices), (6, 3))
     sup_tagged_csr = validate_explicit_hessian_support(("csr", indptr, indices), (6, 3))
-    assert bool(sup_tagged_csr.adjacency[0, 1]) is True and bool(sup_tagged_csr.adjacency[1, 0]) is True
+    assert (
+        bool(sup_tagged_csr.adjacency[0, 1]) is True
+        and bool(sup_tagged_csr.adjacency[1, 0]) is True
+    )
 
     # Tuple of 2 edge pairs ((0, 1), (2, 3)) must NOT be transposed to (0, 2) & (1, 3)!
     sup_two_pairs = validate_explicit_hessian_support(((0, 1), (2, 3)), (6, 3))
@@ -1277,7 +1382,11 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     )
     assert plan_tight_budget.used_coloring is False
     plan_normal_budget = plan_hessian_coloring(
-        prog_e, feeds, coord_input="coord", max_tracked_cells=65536, cache=cache_inferred
+        prog_e,
+        feeds,
+        coord_input="coord",
+        max_tracked_cells=65536,
+        cache=cache_inferred,
     )
     assert plan_normal_budget.cache_hit is False
     assert plan_normal_budget.used_coloring is True
@@ -1298,7 +1407,10 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     adj_sup1 = np.abs(np.arange(12)[:, None] - np.arange(12)[None, :]) <= 2
     adj_sup2 = np.abs(np.arange(12)[:, None] - np.arange(12)[None, :]) <= 1
     p_sup1 = plan_hessian_coloring(
-        coord_shape=(12, 3), explicit_support=adj_sup1, granularity="atom", cache=lru_cache
+        coord_shape=(12, 3),
+        explicit_support=adj_sup1,
+        granularity="atom",
+        cache=lru_cache,
     )
     adj_sup2_coord = np.kron(adj_sup2, np.ones((3, 3), dtype=np.bool_))
     _p_sup2 = plan_hessian_coloring(
@@ -1310,7 +1422,9 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     assert lru_cache.size == 2
     # Searching for an atom-level subset hits p_sup1 (NOT _p_sup2 which is coord-level)
     # and moves p_sup1 to MRU, so inserting a 3rd entry evicts _p_sup2 rather than p_sup1!
-    sub_atom = validate_explicit_hessian_support(np.eye(12, dtype=np.bool_), (12, 3), granularity="atom")
+    sub_atom = validate_explicit_hessian_support(
+        np.eye(12, dtype=np.bool_), (12, 3), granularity="atom"
+    )
     hit = lru_cache.find_covering_superset(sub_atom)
     assert hit is not None
     assert hit is p_sup1
@@ -1328,7 +1442,10 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     atom_i = Index("a", IndexSpace("N", "atom", 6))
     xyz_i = Index("c", IndexSpace("C", "cartesian", 3))
     zero_i = Index("z", IndexSpace("Z", "batch", 0))
-    c_nd = input_tensor("coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
+    c_nd = input_tensor(
+        "coord",
+        TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True),
+    )
     # Zero-extent slice -> reshape -> partial reduce_sum -> final scalar sum:
     empty_sl = slice_tensor(c_nd, ((0, 0), (0, 3)))
     empty_2d = reshape(empty_sl, (zero_i, xyz_i))
@@ -1345,7 +1462,9 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
 
     # Static gather enforces max_tracked_cells budget!
     big_gather = gather(c_nd, 0, tuple(i % 6 for i in range(20)))
-    prog_gather = Program({"energy": reduce_sum(multiply(big_gather, big_gather), (0, 1))})
+    prog_gather = Program(
+        {"energy": reduce_sum(multiply(big_gather, big_gather), (0, 1))}
+    )
     sup_gather_fb = infer_hessian_support(
         prog_gather,
         {"coord": np.zeros((6, 3), dtype=np.float64)},
@@ -1375,7 +1494,9 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
     import generative_compiler.tensor.hessian_coloring as hc_mod
 
     e4_i = Index("e", IndexSpace("E", "pair", 4))
-    idx_tbl = input_tensor("idx_tbl", TensorSpec((atom_i,), "int64", role="input", differentiable=False))
+    idx_tbl = input_tensor(
+        "idx_tbl", TensorSpec((atom_i,), "int64", role="input", differentiable=False)
+    )
     derived_idx = reshape(slice_tensor(idx_tbl, ((0, 4),)), (e4_i,))
     picked = runtime_indexed_select(c_nd, ((0, derived_idx),), e4_i)
     prog_derived = Program({"energy": reduce_sum(multiply(picked, picked), (0, 1))})
@@ -1384,7 +1505,9 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
         "idx_tbl": np.arange(6, dtype=np.int64),
     }
     # Normal derived int64 evaluation succeeds and picks atoms 0..3.
-    sup_derived_ok = infer_hessian_support(prog_derived, derived_feeds, coord_input="coord")
+    sup_derived_ok = infer_hessian_support(
+        prog_derived, derived_feeds, coord_input="coord"
+    )
     assert sup_derived_ok.eligible is True
     expected_ok = np.diag([True, True, True, True, False, False])
     np.testing.assert_array_equal(sup_derived_ok.adjacency, expected_ok)
@@ -1394,8 +1517,8 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
         raise ValueError("simulated int64 eval error")
 
     monkeypatch.setattr(hc_mod, "_eval_ir_node", _boom)
-    sup_bad_idx = infer_hessian_support(prog_derived, derived_feeds, coord_input="coord")
+    sup_bad_idx = infer_hessian_support(
+        prog_derived, derived_feeds, coord_input="coord"
+    )
     assert sup_bad_idx.eligible is False
     assert sup_bad_idx.fallback_reason == "index_eval_error:slice"
-
-

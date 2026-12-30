@@ -428,7 +428,9 @@ def _adjacency_from_csr(
         )
     if size == 0:
         if ptr[0] != 0 or idx.size != 0:
-            raise ValueError("empty CSR structure must have indptr=[0] and empty indices")
+            raise ValueError(
+                "empty CSR structure must have indptr=[0] and empty indices"
+            )
         return np.zeros((0, 0), dtype=np.bool_)
     if int(ptr[0]) != 0 or int(ptr[-1]) != idx.shape[0]:
         raise ValueError(
@@ -532,7 +534,9 @@ def validate_explicit_hessian_support(
             topology_signature=_explicit_support_signature(c_shape, resolved_gran, adj),
         )
 
-    def _resolve_size(hint_size: int | None = None) -> tuple[typing.Literal["atom", "coord"], int]:
+    def _resolve_size(
+        hint_size: int | None = None,
+    ) -> tuple[typing.Literal["atom", "coord"], int]:
         if granularity == "atom":
             return "atom", n_atoms
         if granularity == "coord":
@@ -550,22 +554,24 @@ def validate_explicit_hessian_support(
     if isinstance(support, Mapping):
         if "indptr" in support and "indices" in support:
             ptr = np.asarray(support["indptr"])
-            resolved_gran, size = _resolve_size(int(ptr.shape[0]) - 1 if ptr.ndim == 1 else None)
+            resolved_gran, size = _resolve_size(
+                int(ptr.shape[0]) - 1 if ptr.ndim == 1 else None
+            )
             adj = _adjacency_from_csr(support["indptr"], support["indices"], size)
         elif "rows" in support and "cols" in support:
-            resolved_gran, size = _resolve_size(n_atoms if granularity == "auto" else None)
+            resolved_gran, size = _resolve_size(
+                n_atoms if granularity == "auto" else None
+            )
             adj = _adjacency_from_edge_pairs(support["rows"], support["cols"], size)
         else:
             raise ValueError(
                 "mapping support must contain ('indptr', 'indices') or ('rows', 'cols')"
             )
-    elif (
-        isinstance(support, tuple)
-        and len(support) == 3
-        and support[0] == "csr"
-    ):
+    elif isinstance(support, tuple) and len(support) == 3 and support[0] == "csr":
         ptr = np.asarray(support[1])
-        resolved_gran, size = _resolve_size(int(ptr.shape[0]) - 1 if ptr.ndim == 1 else None)
+        resolved_gran, size = _resolve_size(
+            int(ptr.shape[0]) - 1 if ptr.ndim == 1 else None
+        )
         adj = _adjacency_from_csr(support[1], support[2], size)
     elif (
         isinstance(support, tuple)
@@ -589,10 +595,18 @@ def validate_explicit_hessian_support(
         adj = _adjacency_from_edge_pairs(a0, a1, size)
     else:
         arr = np.asarray(support)
-        if arr.ndim == 2 and arr.shape == (n_atoms, n_atoms) and granularity in ("auto", "atom"):
+        if (
+            arr.ndim == 2
+            and arr.shape == (n_atoms, n_atoms)
+            and granularity in ("auto", "atom")
+        ):
             resolved_gran = "atom"
             adj = arr.astype(np.bool_, copy=True)
-        elif arr.ndim == 2 and arr.shape == (full_d, full_d) and granularity in ("auto", "coord"):
+        elif (
+            arr.ndim == 2
+            and arr.shape == (full_d, full_d)
+            and granularity in ("auto", "coord")
+        ):
             resolved_gran = "coord"
             adj = arr.astype(np.bool_, copy=True)
         elif (
@@ -722,10 +736,14 @@ class _AbstractTensor:
 
     @staticmethod
     def constant(shape: tuple[int, ...]) -> _AbstractTensor:
-        return _AbstractTensor(shape=shape, is_const=True, tracked_axes=(), deps=(), hess=())
+        return _AbstractTensor(
+            shape=shape, is_const=True, tracked_axes=(), deps=(), hess=()
+        )
 
     @staticmethod
-    def uniform(shape: tuple[int, ...], dep: int, hess_val: typing.Any) -> _AbstractTensor:
+    def uniform(
+        shape: tuple[int, ...], dep: int, hess_val: typing.Any
+    ) -> _AbstractTensor:
         if dep == 0 and hess_val is None:
             return _AbstractTensor.constant(shape)
         return _AbstractTensor(
@@ -844,7 +862,11 @@ def _compute_program_topology_signature(
     or parameter updates still hit the cache.
     """
     h = hashlib.sha256()
-    h.update(f"prog:{program.logical_hash}:{energy_output}:{coord_input}:{coord_shape}".encode("ascii"))
+    h.update(
+        f"prog:{program.logical_hash}:{energy_output}:{coord_input}:{coord_shape}".encode(
+            "ascii"
+        )
+    )
     ctrl_inputs = sorted(
         {
             nd.attrs["name"]: nd
@@ -990,7 +1012,9 @@ def _apply_bilinear_or_divide(
     )
 
 
-def _apply_transpose(x: _AbstractTensor, axes: tuple[int, ...], out_shape: tuple[int, ...]) -> _AbstractTensor:
+def _apply_transpose(
+    x: _AbstractTensor, axes: tuple[int, ...], out_shape: tuple[int, ...]
+) -> _AbstractTensor:
     if x.is_const or not x.tracked_axes:
         return _AbstractTensor(out_shape, x.is_const, (), x.deps, x.hess)
     # axes[out_ax] = in_ax -> inv[in_ax] = out_ax
@@ -1001,7 +1025,12 @@ def _apply_transpose(x: _AbstractTensor, axes: tuple[int, ...], out_shape: tuple
     perm = tuple(item[1] for item in mapped)
     if perm == tuple(range(len(perm))):
         return _AbstractTensor(out_shape, False, new_tracked, x.deps, x.hess)
-    idx = np.arange(len(x.deps), dtype=np.intp).reshape(x.tracked_shape).transpose(perm).ravel()
+    idx = (
+        np.arange(len(x.deps), dtype=np.intp)
+        .reshape(x.tracked_shape)
+        .transpose(perm)
+        .ravel()
+    )
     return _AbstractTensor(
         shape=out_shape,
         is_const=False,
@@ -1024,7 +1053,12 @@ def _apply_broadcast(
     perm = tuple(item[1] for item in mapped)
     if perm == tuple(range(len(perm))):
         return _AbstractTensor(out_shape, False, new_tracked, x.deps, x.hess)
-    idx = np.arange(len(x.deps), dtype=np.intp).reshape(x.tracked_shape).transpose(perm).ravel()
+    idx = (
+        np.arange(len(x.deps), dtype=np.intp)
+        .reshape(x.tracked_shape)
+        .transpose(perm)
+        .ravel()
+    )
     return _AbstractTensor(
         shape=out_shape,
         is_const=False,
@@ -1053,9 +1087,13 @@ def _apply_reduce_sum(
             kept_old_to_new[ax] = new_idx
             new_idx += 1
 
-    kept_tracked_pos = [pos for pos, ax in enumerate(x.tracked_axes) if ax not in red_set]
+    kept_tracked_pos = [
+        pos for pos, ax in enumerate(x.tracked_axes) if ax not in red_set
+    ]
     red_tracked_pos = [pos for pos, ax in enumerate(x.tracked_axes) if ax in red_set]
-    new_tracked = tuple(kept_old_to_new[x.tracked_axes[pos]] for pos in kept_tracked_pos)
+    new_tracked = tuple(
+        kept_old_to_new[x.tracked_axes[pos]] for pos in kept_tracked_pos
+    )
 
     if not red_tracked_pos:
         # Pure feature-axis reduction: zero cost, tracked cells unchanged!
@@ -1147,7 +1185,11 @@ def _apply_reshape(
         running_pre = 1
         for out_ax, dim in enumerate(out_shape):
             if running_pre == pre and dim == mid:
-                rem = math.prod(out_shape[out_ax + 1 :]) if out_ax + 1 < len(out_shape) else 1
+                rem = (
+                    math.prod(out_shape[out_ax + 1 :])
+                    if out_ax + 1 < len(out_shape)
+                    else 1
+                )
                 if rem == suf:
                     return _AbstractTensor(out_shape, False, (out_ax,), x.deps, x.hess)
             running_pre *= dim
@@ -1276,7 +1318,9 @@ def _apply_scatter_add_static(
             src_i = sum(c * int(st) for c, st in zip(coords, src_strides, strict=True))
             dst_coords = list(coords)
             dst_coords[ax_pos] = int(positions[coords[ax_pos]])
-            dst_i = sum(c * int(st) for c, st in zip(dst_coords, dst_strides, strict=True))
+            dst_i = sum(
+                c * int(st) for c, st in zip(dst_coords, dst_strides, strict=True)
+            )
             if xd[src_i]:
                 out_deps[dst_i] |= xd[src_i]
             if xh[src_i] is not None:
@@ -1537,7 +1581,9 @@ def _apply_runtime_indexed_scatter_add(
 
     src_axes = (0, *rem_tracked_src)
     xd, xh = _expand_to_axes(x, src_axes, max_tracked_cells)
-    src_idx = np.arange(len(xd), dtype=np.intp).reshape(tuple(x.shape[a] for a in src_axes))
+    src_idx = np.arange(len(xd), dtype=np.intp).reshape(
+        tuple(x.shape[a] for a in src_axes)
+    )
     out_idx = np.arange(n_out, dtype=np.intp).reshape(out_tracked_shape)
     axis_to_map = {a: m.tolist() for a, m in zip(axes, maps, strict=True)}
 
@@ -1546,8 +1592,7 @@ def _apply_runtime_indexed_scatter_add(
     for e in range(n_edge):
         src_flat = np.asarray(src_idx[e]).ravel()
         dst_sel = tuple(
-            axis_to_map[a][e] if a in selected_set else slice(None)
-            for a in out_tracked
+            axis_to_map[a][e] if a in selected_set else slice(None) for a in out_tracked
         )
         dst_flat = np.asarray(out_idx[dst_sel]).ravel()
         for di, si in zip(dst_flat.tolist(), src_flat.tolist(), strict=True):
@@ -1628,7 +1673,9 @@ def _apply_concat(
     # of shape (N, F1) and (N, F2) along axis=1), taking the cellwise union across
     # non-`axis` tracked axes is sound and avoids expanding across feature channels.
     if not any(axis in t.tracked_axes for t in inputs):
-        merged_axes = tuple(sorted({ax for t in inputs if not t.is_const for ax in t.tracked_axes}))
+        merged_axes = tuple(
+            sorted({ax for t in inputs if not t.is_const for ax in t.tracked_axes})
+        )
         n_out = math.prod(out_shape[a] for a in merged_axes) if merged_axes else 1
         if n_out > max_tracked_cells:
             raise _DenseFallback("concat_cell_budget_exceeded")
@@ -1695,9 +1742,7 @@ def _apply_einsum(
     max_tracked_cells: int,
 ) -> _AbstractTensor:
     active = [
-        (op, lbls)
-        for op, lbls in zip(operands, labels, strict=True)
-        if not op.is_const
+        (op, lbls) for op, lbls in zip(operands, labels, strict=True) if not op.is_const
     ]
     if not active:
         return _AbstractTensor.constant(out_shape)
@@ -1721,9 +1766,8 @@ def _apply_einsum(
         # Check if every tracked label appears once in op and appears in output_labels
         # (e.g. einsum("nf,fg->ng", h, W) -> zero-cost identity transfer!).
         tracked_lbls = [lbls[ax] for ax in op.tracked_axes]
-        if (
-            len(tracked_lbls) == len(set(tracked_lbls))
-            and all(lbl in output_labels for lbl in tracked_lbls)
+        if len(tracked_lbls) == len(set(tracked_lbls)) and all(
+            lbl in output_labels for lbl in tracked_lbls
         ):
             out_pos = [output_labels.index(lbl) for lbl in tracked_lbls]
             paired = sorted(zip(out_pos, range(len(tracked_lbls)), strict=True))
@@ -1787,9 +1831,7 @@ def _apply_einsum(
     out_deps = [0] * n_out
     out_hess: list[typing.Any] = [None] * n_out
     for coord in np.ndindex(iter_shape) if iter_shape else ((),):
-        out_flat = sum(
-            coord[k] * out_strides[k] for k in range(n_out_lbls)
-        )
+        out_flat = sum(coord[k] * out_strides[k] for k in range(n_out_lbls))
         prod_dep = 0
         prod_hess: typing.Any = None
         term_deps: list[int] = []
@@ -1882,7 +1924,9 @@ def infer_hessian_support(
                 if nd.op == "input" and nd.attrs["name"] == coord_input
             ]
             if not all_coord:
-                raise ValueError(f"coordinate input {coord_input!r} not found in program")
+                raise ValueError(
+                    f"coordinate input {coord_input!r} not found in program"
+                )
             coord_shape = all_coord[0].spec.shape
         n_atoms = coord_shape[0] if coord_shape else 1
         sig = _compute_program_topology_signature(
@@ -1984,7 +2028,9 @@ def infer_hessian_support(
                 elif num == den:
                     states[nd] = in_states[0]
                 else:
-                    states[nd] = _apply_unary_nonlinear(in_states[0], full_mask, n_atoms)
+                    states[nd] = _apply_unary_nonlinear(
+                        in_states[0], full_mask, n_atoms
+                    )
             elif op == "atan2":
                 merged = _apply_elementwise_union(in_states, shape, max_tracked_cells)
                 states[nd] = _apply_unary_nonlinear(merged, full_mask, n_atoms)
@@ -2003,7 +2049,9 @@ def infer_hessian_support(
                 if all(st.is_const for st in in_states):
                     states[nd] = _AbstractTensor.constant(shape)
                 else:
-                    merged = _apply_elementwise_union(in_states, shape, max_tracked_cells)
+                    merged = _apply_elementwise_union(
+                        in_states, shape, max_tracked_cells
+                    )
                     states[nd] = _apply_unary_nonlinear(merged, full_mask, n_atoms)
             elif op == "transpose":
                 states[nd] = _apply_transpose(in_states[0], tuple(a["axes"]), shape)
@@ -2100,8 +2148,12 @@ def infer_hessian_support(
                 if lhs_st.is_const and rhs_st.is_const:
                     states[nd] = _AbstractTensor.constant(shape)
                 else:
-                    offsets = _eval_int64_node(nd.inputs[2], feeds, int64_memo, coord_input)
-                    elem_lbl = max((lbl for row in a["labels"] for lbl in row), default=-1) + 1
+                    offsets = _eval_int64_node(
+                        nd.inputs[2], feeds, int64_memo, coord_input
+                    )
+                    elem_lbl = (
+                        max((lbl for row in a["labels"] for lbl in row), default=-1) + 1
+                    )
                     per_elem_shape = (nd.inputs[0].spec.shape[0], *shape[1:])
                     per_elem = _apply_einsum(
                         (lhs_st, rhs_st),
@@ -2197,12 +2249,20 @@ def verify_support_coloring(
     Raises :class:`ValueError` with the exact colliding ``(row, col1, col2, color)``
     if the coloring is invalid or under-colors any active column.
     """
-    adj = support.adjacency if isinstance(support, HessianSupport) else np.asarray(support, dtype=np.bool_)
+    adj = (
+        support.adjacency
+        if isinstance(support, HessianSupport)
+        else np.asarray(support, dtype=np.bool_)
+    )
     if adj.ndim != 2:
         raise ValueError(f"support adjacency must be 2D, got shape {adj.shape}")
     n_rows, n_cols = adj.shape
     c_arr = np.asarray(colors)
-    if c_arr.ndim != 1 or c_arr.shape[0] != n_cols or not np.issubdtype(c_arr.dtype, np.integer):
+    if (
+        c_arr.ndim != 1
+        or c_arr.shape[0] != n_cols
+        or not np.issubdtype(c_arr.dtype, np.integer)
+    ):
         raise ValueError(
             f"colors must be a 1D integer array of length {n_cols}, got shape {c_arr.shape}"
         )
@@ -2444,7 +2504,11 @@ def plan_hessian_coloring(
         raise ValueError(
             f"granularity must be 'auto', 'atom', or 'coord', got {granularity!r}"
         )
-    active_cache = _DEFAULT_COLORING_CACHE if (use_cache and cache is None) else (cache if use_cache else None)
+    active_cache = (
+        _DEFAULT_COLORING_CACHE
+        if (use_cache and cache is None)
+        else (cache if use_cache else None)
+    )
 
     cache_key: tuple[typing.Any, ...] | None = None
     support: HessianSupport
@@ -2474,7 +2538,12 @@ def plan_hessian_coloring(
         support = validate_explicit_hessian_support(
             explicit_support, c_shape, granularity=granularity
         )
-        cache_key = ("explicit", support.coord_shape, support.granularity, support.topology_signature)
+        cache_key = (
+            "explicit",
+            support.coord_shape,
+            support.granularity,
+            support.topology_signature,
+        )
         if active_cache is not None:
             cached = active_cache.get(cache_key)
             if cached is not None:
@@ -2508,7 +2577,9 @@ def plan_hessian_coloring(
                 if nd.op == "input" and nd.attrs["name"] == coord_input
             ]
             if not all_c:
-                raise ValueError(f"coordinate input {coord_input!r} not found in program")
+                raise ValueError(
+                    f"coordinate input {coord_input!r} not found in program"
+                )
             c_shape = all_c[0].spec.shape
 
         inferred_gran: typing.Literal["atom", "coord"] = (
@@ -2706,7 +2777,9 @@ def pack_hessian_targets(
     if rows.size > 0:
         col_colors = coord_colors[cols]
         if np.any(col_colors < 0):
-            raise ValueError("verified coloring plan assigned negative color to supported column")
+            raise ValueError(
+                "verified coloring plan assigned negative color to supported column"
+            )
         packed[col_colors, rows] = np.asarray(t_rc[rows, cols], dtype=np_dt)
 
     # Exact constant contribution of out-of-support target labels (accumulated in fp64).
