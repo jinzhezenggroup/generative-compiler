@@ -15,7 +15,16 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from generative_compiler.mlip import synthesize_mixed_precision_plan
+from generative_compiler.mlip import (
+    auto_compress_edge_mlip,
+    synthesize_mixed_precision_plan,
+)
+from generative_compiler.mlip.auto_compress import (
+    _assemble_atomic_forces,
+    _eval_energy_and_grad,
+    _make_calibration_sample,
+)
+from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 from generative_compiler.tensor import (
     Index,
     IndexSpace,
@@ -495,3 +504,273 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
     )
     assert np.isfinite(e_gpu_good)
     assert abs(e_gpu_good - ref_good) <= 5e-2
+
+
+def _make_issue71_radial_mlp(scale: float = 2.3, *, use_src_idx: bool = False):
+    """Build a smooth 1D radial MLP MLIP that intentionally ignores ``dst_type``."""
+    rcut = 5.0
+    w1 = np.array([[0.8, -0.6, 0.5, -0.4]], dtype=np.float32)
+    w2 = np.array([[0.3], [-0.25], [0.2], [-0.15]], dtype=np.float32) * np.float32(scale)
+
+    def _energy_fn(g: EdgeGraphInputs):
+        tr = g.tracer
+        r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-12)
+        x = r / rcut
+        env = (1.0 - x) * (1.0 - x) * (1.0 + 2.0 * x)
+        h = tr.tanh(r[:, None] @ tr.asarray(w1, dtype="float32"))
+        e_ij = (h @ tr.asarray(w2, dtype="float32"))[:, 0] * env
+        atom_e = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, e_ij, axis=0
+        )
+        if use_src_idx and g.src_idx is not None:
+            atom_e = atom_e + tr.scatter_add(
+                tr.zeros((g.n_atoms,), dtype="float32"), g.src_idx, 0.25 * e_ij, axis=0
+            )
+        return tr.sum(atom_e), atom_e
+
+    return _energy_fn, rcut
+
+
+def test_issue71_rejects_table_exceeding_assembled_atomic_force_tol_and_selects_finer() -> (
+    None
+):
+    """Reject a 32-interval table whose edge_grad max passes (<7e-5) while
+    assembled atomic force max fails (>7e-5), and pick 64 intervals when available."""
+    energy_fn, rcut = _make_issue71_radial_mlp(scale=2.3)
+
+    # 1. Exact issue #71 reproducer: candidate_intervals=(32,) with target_force_tol=7e-5
+    rep_32 = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=11,
+        trace_n_edges=37,
+        target_energy_tol=1e-2,
+        target_force_tol=7e-5,
+        candidate_intervals=(32,),
+    )
+    assert rep_32.compressed is False
+    assert rep_32.n_intervals is None
+    assert rep_32.table_bytes == 0
+    assert rep_32.best_rejected_edge_grad_max is not None
+    assert rep_32.best_rejected_force_max is not None
+    # Edge gradient error alone would have falsely passed, while assembled atomic force fails!
+    assert rep_32.best_rejected_edge_grad_max < 7e-5
+    assert rep_32.best_rejected_force_max > 7e-5
+    assert "F_atom_max=" in rep_32.reason
+    assert "unseen" in rep_32.reason.lower()
+    assert rep_32.calibration_n_atoms == 11
+    assert rep_32.calibration_n_edges == 37
+
+    # 2. Finer candidate selection: (32, 64, 128) skips 32 and accepts 64!
+    rep_fine = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=11,
+        trace_n_edges=37,
+        target_energy_tol=1e-2,
+        target_force_tol=7e-5,
+        candidate_intervals=(32, 64, 128),
+    )
+    assert rep_fine.compressed is True
+    assert rep_fine.n_intervals == 64
+    assert rep_fine.certified_force_max <= 7e-5
+    assert rep_fine.edge_grad_max > 0.0
+    assert rep_fine.edge_grad_rmse > 0.0
+    assert "F_atom_max=" in rep_fine.reason
+    assert "unseen" in rep_fine.reason.lower()
+
+    # 3. Positive control: looser force tolerance still accepts 32 intervals.
+    rep_pos = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=11,
+        trace_n_edges=37,
+        target_energy_tol=1e-2,
+        target_force_tol=5e-4,
+        candidate_intervals=(32, 64),
+    )
+    assert rep_pos.compressed is True
+    assert rep_pos.n_intervals == 32
+    assert rep_pos.certified_force_max == pytest.approx(
+        rep_32.best_rejected_force_max, rel=1e-12
+    )
+    assert rep_pos.edge_grad_max == pytest.approx(
+        rep_32.best_rejected_edge_grad_max, rel=1e-12
+    )
+
+
+def test_issue71_atomic_force_assembly_constructive_cancellation_and_fd_parity() -> (
+    None
+):
+    """Verify signed atomic force assembly handles repeated indices constructively,
+    cancels opposite errors, and matches ``-dE/dR`` finite differences."""
+    # Constructive accumulation on repeated indices: 3 edges (dst=0, src=1)
+    dst = np.array([0, 0, 0], dtype=np.int64)
+    src = np.array([1, 1, 1], dtype=np.int64)
+    dg = np.array(
+        [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64
+    )
+    f_con = _assemble_atomic_forces(dg, dst, src, n_atoms=3)
+    np.testing.assert_allclose(f_con[0], [3.0, 0.0, 0.0])
+    np.testing.assert_allclose(f_con[1], [-3.0, 0.0, 0.0])
+    np.testing.assert_allclose(f_con[2], [0.0, 0.0, 0.0])
+
+    # Cancellation on repeated indices: equal and opposite edge gradient errors
+    dg_cancel = np.array([[2.0, -1.0, 0.5], [-2.0, 1.0, -0.5]], dtype=np.float64)
+    f_can = _assemble_atomic_forces(
+        dg_cancel,
+        np.array([0, 0], dtype=np.int64),
+        np.array([1, 1], dtype=np.int64),
+        n_atoms=2,
+    )
+    np.testing.assert_allclose(f_can, np.zeros((2, 3), dtype=np.float64))
+
+    # Exact parity with -dE/dR for directed edge_vec[e] = R[src[e]] - R[dst[e]]
+    energy_fn, rcut = _make_issue71_radial_mlp(scale=1.0)
+    traced, _ = trace_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        edge_dtype="float64",
+        trace_n_atoms=4,
+        trace_n_edges=6,
+        include_src_idx=False,
+    )
+    rng = np.random.default_rng(71)
+    coords = rng.uniform(0.0, 2.5, size=(4, 3)).astype(np.float64)
+    dst_i = np.array([0, 0, 1, 1, 2, 3], dtype=np.int64)
+    src_i = np.array([1, 2, 2, 3, 3, 0], dtype=np.int64)
+
+    def _eval_at(pos: np.ndarray) -> tuple[float, np.ndarray]:
+        evec = pos[src_i] - pos[dst_i]
+        feeds = {
+            **{k: np.asarray(v) for k, v in traced.weight_feeds.items()},
+            "edge_vec": evec,
+            "dst_idx": dst_i,
+            "bar_energy": np.ones((), dtype=np.float64),
+        }
+        return _eval_energy_and_grad(traced, feeds)
+
+    _, g0 = _eval_at(coords)
+    f_assembled = _assemble_atomic_forces(g0, dst_i, src_i, n_atoms=4)
+    eps = 1e-6
+    f_fd = np.zeros_like(coords)
+    for a in range(4):
+        for c in range(3):
+            p_plus = coords.copy()
+            p_minus = coords.copy()
+            p_plus[a, c] += eps
+            p_minus[a, c] -= eps
+            e_plus, _ = _eval_at(p_plus)
+            e_minus, _ = _eval_at(p_minus)
+            f_fd[a, c] = -(e_plus - e_minus) / (2.0 * eps)
+    np.testing.assert_allclose(f_assembled, f_fd, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("include_src_idx", (False, True))
+def test_issue71_include_src_idx_modes_preserve_model_inputs(
+    include_src_idx: bool,
+) -> None:
+    """Verify both ``include_src_idx=False`` and ``include_src_idx=True`` assemble
+    full signed atomic forces without adding unused runtime inputs to the model."""
+    energy_fn, rcut = _make_issue71_radial_mlp(
+        scale=1.5, use_src_idx=include_src_idx
+    )
+    rep = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=7,
+        trace_n_edges=25,
+        include_src_idx=include_src_idx,
+        target_energy_tol=1e-2,
+        target_force_tol=1e-2,
+        candidate_intervals=(64,),
+    )
+    assert rep.compressed is True
+    live_inputs = {
+        nd.attrs["name"] for nd in rep.traced.program.live_nodes if nd.op == "input"
+    }
+    assert "dst_type" not in live_inputs
+    if include_src_idx:
+        assert "src_idx" in live_inputs
+    else:
+        assert "src_idx" not in live_inputs
+
+    # Independently recompute assembled atomic force error on the exact calibration graph
+    ref_traced, ref_spec = trace_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=7,
+        trace_n_edges=25,
+        include_src_idx=include_src_idx,
+    )
+    cal = _make_calibration_sample(
+        ref_traced, ref_spec, r_min_phys=0.6, n_atoms=7, seed=2026
+    )
+    _, g_ref = _eval_energy_and_grad(ref_traced, cal.feeds)
+    cand_feeds = dict(cal.feeds)
+    for k, v in rep.traced.weight_feeds.items():
+        cand_feeds[k] = np.asarray(v)
+    _, g_cand = _eval_energy_and_grad(rep.traced, cand_feeds)
+    df_atom = _assemble_atomic_forces(g_cand - g_ref, cal.dst_idx, cal.src_idx, 7)
+    assert rep.certified_force_max == pytest.approx(
+        float(np.max(np.abs(df_atom))), rel=1e-12
+    )
+    assert rep.certified_force_rmse == pytest.approx(
+        float(np.sqrt(np.mean(df_atom * df_atom))), rel=1e-12
+    )
+
+
+@pytest.mark.parametrize("trace_n_atoms", (2, 3, 11))
+def test_issue71_pruned_dst_type_respects_trace_n_atoms_and_full_coverage(
+    trace_n_atoms: int,
+) -> None:
+    """When ``dst_type`` is pruned, calibration must neither crash for small
+    ``trace_n_atoms`` (2, 3) nor truncate atom coverage at 4 for ``trace_n_atoms=11``."""
+    energy_fn, rcut = _make_issue71_radial_mlp(scale=1.0)
+    ref_traced, ref_spec = trace_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=37,
+        include_src_idx=False,
+    )
+    live_inputs = {
+        nd.attrs["name"] for nd in ref_traced.program.live_nodes if nd.op == "input"
+    }
+    assert "dst_type" not in live_inputs
+
+    # Both explicit n_atoms and inferred n_atoms (when dst_type is pruned) must match!
+    for explicit in (trace_n_atoms, None):
+        cal = _make_calibration_sample(
+            ref_traced, ref_spec, r_min_phys=0.6, n_atoms=explicit, seed=2026
+        )
+        assert cal.n_atoms == trace_n_atoms
+        assert int(np.min(cal.dst_idx)) == 0
+        assert int(np.max(cal.dst_idx)) == trace_n_atoms - 1
+        assert int(np.min(cal.src_idx)) == 0
+        assert int(np.max(cal.src_idx)) == trace_n_atoms - 1
+        assert set(cal.dst_idx.tolist()) == set(range(trace_n_atoms))
+        assert set(cal.src_idx.tolist()) == set(range(trace_n_atoms))
+
+    # End-to-end auto_compress_edge_mlip succeeds without out-of-bounds index crash!
+    rep = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=37,
+        target_energy_tol=1e-2,
+        target_force_tol=1e-2,
+        candidate_intervals=(64,),
+    )
+    assert rep.compressed is True
+    assert rep.calibration_n_atoms == trace_n_atoms
+    assert rep.calibration_n_edges == 37
+

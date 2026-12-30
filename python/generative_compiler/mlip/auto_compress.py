@@ -8,11 +8,15 @@ error certification and adjoint-condition-number mixed-precision synthesis:
    Given an uncompressed edge-graph ``energy_fn`` (e.g., Bessel/Gaussian radial basis +
    multi-layer radial MLP + spherical harmonics), probes candidate spline resolutions
    (``n_intervals = 64, 128, 256, ...``) bounded by the target GPU's L1/L2 cache budget,
-   runs :func:`auto_tabulate_1d_radial_subgraphs` + reverse-mode AD, and certifies BOTH
-   energy and conservative force (``edge_grad``) error against the exact uncompressed
-   model on dense off-knot calibration edges. Picks the **smallest** (most L1-resident)
-   table meeting ``(target_energy_tol, target_force_tol)``, or declines compression safely
-   if smoothness/cache bounds cannot be met.
+   runs :func:`auto_tabulate_1d_radial_subgraphs` + reverse-mode AD, and checks BOTH
+   per-atom energy and assembled conservative atomic force error
+   (``F_i = sum_{e: dst=i} edge_grad[e] - sum_{e: src=i} edge_grad[e]``) against the
+   exact uncompressed model on dense off-knot calibration edges (reporting raw
+   ``edge_grad`` statistics separately). Picks the **smallest** (most L1-resident)
+   table meeting ``(target_energy_tol, target_force_tol)`` on the sampled calibration
+   configuration, or declines compression safely if tolerance/cache bounds cannot be
+   met. Agreement on sampled calibration configurations is an empirical check and does
+   not establish a uniform analytical error bound across all unseen configurations.
 
 2. **Adjoint-Guided Mixed-Precision Policy Synthesis** (:func:`synthesize_mixed_precision_plan`):
    Uses forward primal magnitudes and reverse-mode adjoint sensitivities on the compiled
@@ -119,7 +123,29 @@ class MixedPrecisionPlan:
 
 @dataclass(frozen=True)
 class AutoCompressionReport:
-    """Certified result of automatic radial compression + mixed-precision synthesis."""
+    """Result of automatic radial compression + mixed-precision calibration checks.
+
+    Error metrics are measured on the sampled off-knot calibration graph
+    (``calibration_n_atoms`` atoms, ``calibration_n_edges`` directed edges,
+    ``calibration_seed``):
+
+    - ``certified_energy_err``: ``|E_cand - E_ref| / calibration_n_atoms`` of
+      the returned program (``0.0`` when compression is declined and the exact
+      uncompressed program is returned).
+    - ``certified_force_rmse`` / ``certified_force_max``: RMSE and max-abs
+      error of **assembled atomic forces**
+      ``F_i = sum_{e: dst=i} edge_grad[e] - sum_{e: src=i} edge_grad[e]`` for
+      the returned program.
+    - ``edge_grad_rmse`` / ``edge_grad_max``: RMSE and max-abs error of raw
+      per-edge gradients ``dE/d(edge_vec)`` reported separately from assembled
+      atomic forces.
+    - ``best_rejected_*``: measured errors of the best rejected compressed
+      candidate when compression is declined due to tolerance failure.
+
+    Passing these checks confirms agreement on the sampled calibration
+    configuration(s) only; it does not establish a uniform analytical error
+    bound across all unseen atomic configurations.
+    """
 
     traced: TracedMlipProgram
     spec: MlipModelSpec
@@ -133,16 +159,116 @@ class AutoCompressionReport:
     spline_node_count: int
     precision_plan: MixedPrecisionPlan
     reason: str
+    edge_grad_rmse: float = 0.0
+    edge_grad_max: float = 0.0
+    best_rejected_energy_err: float | None = None
+    best_rejected_force_rmse: float | None = None
+    best_rejected_force_max: float | None = None
+    best_rejected_edge_grad_rmse: float | None = None
+    best_rejected_edge_grad_max: float | None = None
+    calibration_n_atoms: int = 0
+    calibration_n_edges: int = 0
+    calibration_seed: int = 2026
+    calibration_r_range: tuple[float, float] = (0.0, 0.0)
+    calibration_metric: str = (
+        "assembled_atomic_force_from_signed_edge_grad_on_sampled_calibration_graph"
+    )
 
 
-def _make_calibration_feeds(
+@dataclass(frozen=True)
+class _CalibrationSample:
+    """Calibration feeds plus full graph topology retained even when inputs are pruned."""
+
+    feeds: dict[str, np.ndarray]
+    dst_idx: np.ndarray
+    src_idx: np.ndarray
+    n_atoms: int
+    n_edges: int
+    r_lo: float
+    r_hi: float
+    seed: int
+
+
+def _infer_calibration_n_atoms(
+    traced: TracedMlipProgram,
+    inputs_by_name: typing.Mapping[str, typing.Any],
+    explicit_n_atoms: int | None,
+) -> int:
+    """Resolve the calibration atom count without mutating ``traced.program``."""
+    if explicit_n_atoms is not None:
+        n_at = int(explicit_n_atoms)
+        if n_at < 1:
+            raise ValueError(f"n_atoms must be >= 1, got {explicit_n_atoms}")
+        if "dst_type" in inputs_by_name:
+            traced_n = int(inputs_by_name["dst_type"].spec.shape[0])
+            if traced_n != n_at:
+                raise ValueError(
+                    f"explicit n_atoms={n_at} does not match traced dst_type extent {traced_n}"
+                )
+        return n_at
+    if "dst_type" in inputs_by_name:
+        return int(inputs_by_name["dst_type"].spec.shape[0])
+    if (
+        "atom_energy" in traced.program.outputs
+        and len(traced.program.outputs["atom_energy"].spec.shape) >= 1
+    ):
+        return int(traced.program.outputs["atom_energy"].spec.shape[0])
+    # Fall back to inspecting live scatter/gather ops indexed by dst_idx/src_idx
+    # so pruned dst_type never produces out-of-range calibration indices.
+    for nd in traced.program.live_nodes:
+        if nd.op == "runtime_indexed_scatter_add":
+            axes = tuple(nd.attrs.get("axes", ()))
+            maps = nd.inputs[1:]
+            for ax, m_nd in zip(axes, maps, strict=True):
+                if m_nd.op == "input" and m_nd.attrs.get("name") in (
+                    "dst_idx",
+                    "src_idx",
+                ):
+                    return int(nd.spec.shape[int(ax)])
+        elif nd.op == "runtime_indexed_select":
+            axes = tuple(nd.attrs.get("axes", ()))
+            maps = nd.inputs[1:]
+            for ax, m_nd in zip(axes, maps, strict=True):
+                if m_nd.op == "input" and m_nd.attrs.get("name") in (
+                    "dst_idx",
+                    "src_idx",
+                ):
+                    return int(nd.inputs[0].spec.shape[int(ax)])
+    return 4
+
+
+def _assemble_atomic_forces(
+    edge_grad: np.ndarray,
+    dst_idx: np.ndarray,
+    src_idx: np.ndarray,
+    n_atoms: int,
+) -> np.ndarray:
+    """Assemble signed conservative atomic forces from directed edge gradients.
+
+    Matches :func:`generative_compiler.mlip._graph_builders.build_edge_energy_and_grad_program`
+    for directed edges ``edge_vec[e] = R[src[e]] - R[dst[e]]`` and
+    ``edge_grad[e] = dE / d(edge_vec[e])``:
+    ``F[i] = sum_{e: dst[e] == i} edge_grad[e] - sum_{e: src[e] == i} edge_grad[e]``.
+    Applies to both ``include_src_idx=True`` and ``include_src_idx=False`` and
+    uses ``np.add.at`` so repeated atom indices accumulate properly.
+    """
+    g = np.asarray(edge_grad, dtype=np.float64)
+    forces = np.zeros((int(n_atoms), *g.shape[1:]), dtype=np.float64)
+    if g.shape[0] > 0:
+        np.add.at(forces, np.asarray(dst_idx, dtype=np.int64), g)
+        np.add.at(forces, np.asarray(src_idx, dtype=np.int64), -g)
+    return forces
+
+
+def _make_calibration_sample(
     traced: TracedMlipProgram,
     spec: MlipModelSpec,
     *,
     r_min_phys: float,
+    n_atoms: int | None = None,
     seed: int = 2026,
-) -> dict[str, np.ndarray]:
-    """Build off-knot multi-shell calibration feeds matching ``traced``'s static trace shapes."""
+) -> _CalibrationSample:
+    """Build off-knot calibration feeds and retain full ``(dst_idx, src_idx, n_atoms)``."""
     rng = np.random.default_rng(seed)
     inputs_by_name = {
         nd.attrs["name"]: nd for nd in traced.program.live_nodes if nd.op == "input"
@@ -165,13 +291,9 @@ def _make_calibration_feeds(
     dirs /= np.maximum(np.linalg.norm(dirs, axis=-1, keepdims=True), 1e-12)
     feeds["edge_vec"] = (dirs * radii[:, None]).astype(e_dtype)
 
-    n_atoms = (
-        int(inputs_by_name["dst_type"].spec.shape[0])
-        if "dst_type" in inputs_by_name
-        else 4
-    )
-    dst_type_arr = np.arange(n_atoms, dtype=np.int64) % n_species
-    # Explicitly cover every (ti, tj) species pair across calibration edges!
+    resolved_n_atoms = _infer_calibration_n_atoms(traced, inputs_by_name, n_atoms)
+    dst_type_arr = np.arange(resolved_n_atoms, dtype=np.int64) % n_species
+    # Explicitly cover every (ti, tj) species pair and every atom in [0, n_atoms)!
     pairs_i: list[int] = []
     pairs_j: list[int] = []
     atoms_by_sp = [np.flatnonzero(dst_type_arr == sp) for sp in range(n_species)]
@@ -183,18 +305,20 @@ def _make_calibration_feeds(
         ai = (
             int(ai_pool[(e_k // (n_species * n_species)) % len(ai_pool)])
             if len(ai_pool)
-            else (e_k % max(n_atoms, 1))
+            else (e_k % resolved_n_atoms)
         )
         aj = (
             int(aj_pool[(e_k // (n_species * n_species) + 1) % len(aj_pool)])
             if len(aj_pool)
-            else ((e_k + 1) % max(n_atoms, 1))
+            else ((e_k + 1) % resolved_n_atoms)
         )
         pairs_i.append(ai)
         pairs_j.append(aj)
     dst_idx_arr = np.asarray(pairs_i, dtype=np.int64)
     src_idx_arr = np.asarray(pairs_j, dtype=np.int64)
 
+    # Only bind inputs that remain live in traced.program so we never introduce
+    # unused runtime inputs into the model signature.
     if "dst_idx" in inputs_by_name:
         feeds["dst_idx"] = dst_idx_arr
     if "src_idx" in inputs_by_name:
@@ -210,7 +334,30 @@ def _make_calibration_feeds(
         feeds["bar_energy"] = np.ones(
             inputs_by_name["bar_energy"].spec.shape, dtype=bar_dt
         )
-    return feeds
+    return _CalibrationSample(
+        feeds=feeds,
+        dst_idx=dst_idx_arr,
+        src_idx=src_idx_arr,
+        n_atoms=resolved_n_atoms,
+        n_edges=n_edges,
+        r_lo=r_lo,
+        r_hi=r_hi,
+        seed=int(seed),
+    )
+
+
+def _make_calibration_feeds(
+    traced: TracedMlipProgram,
+    spec: MlipModelSpec,
+    *,
+    r_min_phys: float,
+    n_atoms: int | None = None,
+    seed: int = 2026,
+) -> dict[str, np.ndarray]:
+    """Build off-knot multi-shell calibration feeds matching ``traced``'s static trace shapes."""
+    return _make_calibration_sample(
+        traced, spec, r_min_phys=r_min_phys, n_atoms=n_atoms, seed=seed
+    ).feeds
 
 
 def _eval_energy_and_grad(
@@ -603,6 +750,9 @@ def _validate_policy_outputs(
     target_energy_tol: float,
     target_force_tol: float,
     feeds: typing.Mapping[str, np.ndarray],
+    calibration_dst_idx: np.ndarray | None = None,
+    calibration_src_idx: np.ndarray | None = None,
+    calibration_n_atoms: int | None = None,
 ) -> tuple[
     bool,
     float | None,
@@ -645,30 +795,59 @@ def _validate_policy_outputs(
         elif name in ("forces", "edge_grad") or "force" in name or "grad" in name:
             tol = target_force_tol
             # When validating edge_grad without an explicit forces output, also
-            # check signed atomic force assembly if edge indices are available.
+            # check signed atomic force assembly using retained or fed indices.
             if (
                 name == "edge_grad"
                 and "forces" not in ref_outs
-                and "dst_idx" in feeds
                 and diff.ndim == 2
                 and diff.shape[1] == 3
             ):
-                dst_i = np.asarray(feeds["dst_idx"], dtype=np.int64)
-                if dst_i.ndim == 1 and dst_i.shape[0] == diff.shape[0] and dst_i.size:
-                    src_i = (
+                dst_i = (
+                    np.asarray(calibration_dst_idx, dtype=np.int64)
+                    if calibration_dst_idx is not None
+                    else (
+                        np.asarray(feeds["dst_idx"], dtype=np.int64)
+                        if "dst_idx" in feeds
+                        else None
+                    )
+                )
+                src_i = (
+                    np.asarray(calibration_src_idx, dtype=np.int64)
+                    if calibration_src_idx is not None
+                    else (
                         np.asarray(feeds["src_idx"], dtype=np.int64)
                         if "src_idx" in feeds
                         else None
                     )
-                    n_at = int(np.max(dst_i)) + 1
-                    if src_i is not None and src_i.ndim == 1 and src_i.shape[0] == diff.shape[0]:
+                )
+                if (
+                    dst_i is not None
+                    and dst_i.ndim == 1
+                    and dst_i.shape[0] == diff.shape[0]
+                    and dst_i.size
+                ):
+                    n_at = (
+                        int(calibration_n_atoms)
+                        if calibration_n_atoms is not None
+                        else int(np.max(dst_i)) + 1
+                    )
+                    if (
+                        src_i is not None
+                        and src_i.ndim == 1
+                        and src_i.shape[0] == diff.shape[0]
+                    ):
                         n_at = max(n_at, int(np.max(src_i)) + 1)
                     if "dst_type" in feeds:
                         n_at = max(n_at, int(np.asarray(feeds["dst_type"]).shape[0]))
-                    df_atom = np.zeros((n_at, 3), dtype=np.float64)
-                    np.add.at(df_atom, dst_i, diff)
-                    if src_i is not None and src_i.ndim == 1 and src_i.shape[0] == diff.shape[0]:
-                        np.add.at(df_atom, src_i, -diff)
+                    if (
+                        src_i is not None
+                        and src_i.ndim == 1
+                        and src_i.shape[0] == diff.shape[0]
+                    ):
+                        df_atom = _assemble_atomic_forces(diff, dst_i, src_i, n_at)
+                    else:
+                        df_atom = np.zeros((n_at, 3), dtype=np.float64)
+                        np.add.at(df_atom, dst_i, diff)
                     err = max(err, float(np.max(np.abs(df_atom))))
             force_err = err if force_err is None else max(force_err, err)
         else:
@@ -691,6 +870,9 @@ def synthesize_mixed_precision_plan(
     target_force_tol: float = 1e-3,
     ref_energy: float | None = None,
     ref_force_scale: float | None = None,
+    calibration_dst_idx: np.ndarray | None = None,
+    calibration_src_idx: np.ndarray | None = None,
+    calibration_n_atoms: int | None = None,
 ) -> MixedPrecisionPlan:
     """Synthesize and calibration-validate per-operator mixed-precision policies.
 
@@ -981,6 +1163,9 @@ def synthesize_mixed_precision_plan(
             target_energy_tol=float(target_energy_tol),
             target_force_tol=float(target_force_tol),
             feeds=feeds_dict,
+            calibration_dst_idx=calibration_dst_idx,
+            calibration_src_idx=calibration_src_idx,
+            calibration_n_atoms=calibration_n_atoms,
         )
         if passed:
             chosen_gemm = cand_gemm
@@ -1097,7 +1282,7 @@ def auto_compress_edge_mlip(
     seed: int = 2026,
     training: bool = False,
 ) -> AutoCompressionReport:
-    """Automatically compress 1D radial trunks of *any* Array-API MLIP with error certification.
+    """Automatically compress 1D radial trunks of *any* Array-API MLIP with calibration checks.
 
     **Inference-only safety guard**: Radial cubic-spline tabulation freezes MLP
     weights into a static lookup table, which would sever parameter gradients
@@ -1107,15 +1292,27 @@ def auto_compress_edge_mlip(
     traced TensorIR program is marked ``differentiable=True``, tabulation is
     unconditionally bypassed while mixed-precision policy synthesis still runs.
 
-    1. Traces the uncompressed reference ``energy_fn`` and evaluates exact reference
-       ``(energy, edge_grad)`` on off-knot multi-shell calibration edges.
+    1. Traces the uncompressed reference ``energy_fn`` and builds an off-knot
+       multi-shell calibration graph covering all ``trace_n_atoms`` atoms and
+       species pairs (retaining both ``dst_idx`` and ``src_idx`` even when
+       unused inputs are pruned from the traced TensorIR program).
     2. Sweeps ``candidate_intervals`` from coarsest (most L1-resident) to finest,
        invoking ``auto_tabulate_1d_radial_subgraphs`` and checking BOTH cache budget
-       (``<= max_table_bytes``) AND end-to-end energy + force error certification.
-    3. Selects the smallest certified table (unlocking zero-HBM ``BilinearSplineScatter``
+       (``<= max_table_bytes``) AND per-atom energy + **assembled atomic force**
+       error (``F_i = sum_{e: dst=i} edge_grad[e] - sum_{e: src=i} edge_grad[e]``,
+       matching :func:`generative_compiler.mlip._graph_builders.build_edge_energy_and_grad_program`
+       for both ``include_src_idx=True`` and ``include_src_idx=False``). Raw
+       ``edge_grad`` max/RMSE statistics are reported separately on the report.
+    3. Selects the smallest table meeting ``(target_energy_tol, target_force_tol)``
+       on the calibration sample (unlocking zero-HBM ``BilinearSplineScatter``
        and ``bss_inline_edge_fused`` during CUDA compilation), or safely keeps the
-       uncompressed program if no table meets the tolerance/cache budget.
-    4. Synthesizes an adjoint-guided :class:`MixedPrecisionPlan` for the resulting program.
+       exact uncompressed program if no table meets the tolerance/cache budget.
+    4. Synthesizes a calibration-validated :class:`MixedPrecisionPlan` for the
+       resulting program.
+
+    Note: passing calibration checks verifies agreement on the sampled calibration
+    configuration(s) only and does not establish a uniform analytical error bound
+    across all unseen atomic configurations.
     """
     if not (math.isfinite(rcut) and float(rcut) > 0.0):
         raise ValueError(f"rcut must be finite and > 0, got {rcut}")
@@ -1133,6 +1330,10 @@ def auto_compress_edge_mlip(
         raise ValueError(
             f"target_force_tol must be finite and > 0, got {target_force_tol}"
         )
+    if int(trace_n_atoms) < 1:
+        raise ValueError(f"trace_n_atoms must be >= 1, got {trace_n_atoms}")
+    if int(trace_n_edges) < 1:
+        raise ValueError(f"trace_n_edges must be >= 1, got {trace_n_edges}")
     valid_intervals = sorted(set(int(k) for k in candidate_intervals if int(k) >= 8))
     if not valid_intervals:
         raise ValueError("candidate_intervals must include at least one integer >= 8")
@@ -1151,11 +1352,27 @@ def auto_compress_edge_mlip(
     ref_spline_count = sum(
         1 for nd in ref_traced.program.live_nodes if nd.op == "cubic_spline_1d"
     )
-    ref_feeds = _make_calibration_feeds(
-        ref_traced, ref_spec, r_min_phys=r_min_phys, seed=seed
+    cal = _make_calibration_sample(
+        ref_traced,
+        ref_spec,
+        r_min_phys=r_min_phys,
+        n_atoms=int(trace_n_atoms),
+        seed=seed,
     )
+    ref_feeds = cal.feeds
     e_ref, g_ref = _eval_energy_and_grad(ref_traced, ref_feeds)
-    n_atoms = max(1, int(trace_n_atoms))
+    n_atoms = cal.n_atoms
+    f_ref = _assemble_atomic_forces(g_ref, cal.dst_idx, cal.src_idx, n_atoms)
+    force_scale = max(
+        float(np.max(np.abs(f_ref))) if f_ref.size else 0.0,
+        float(np.max(np.abs(g_ref))) if g_ref.size else 0.0,
+        1.0,
+    )
+    cal_sample_desc = (
+        f"calibration sample (n_atoms={cal.n_atoms}, n_edges={cal.n_edges}, "
+        f"r in [{cal.r_lo:.3f}, {cal.r_hi:.3f}]A, seed={cal.seed}; empirical sample "
+        f"agreement only, not a uniform analytical bound over unseen configurations)"
+    )
 
     # Strict training-mode bypass: never freeze trainable weights into static spline tables.
     has_trainable_weights = any(
@@ -1176,7 +1393,10 @@ def auto_compress_edge_mlip(
             target_energy_tol=target_energy_tol,
             target_force_tol=target_force_tol,
             ref_energy=e_ref,
-            ref_force_scale=max(float(np.max(np.abs(g_ref))), 1.0),
+            ref_force_scale=force_scale,
+            calibration_dst_idx=cal.dst_idx,
+            calibration_src_idx=cal.src_idx,
+            calibration_n_atoms=cal.n_atoms,
         )
         return AutoCompressionReport(
             traced=ref_traced,
@@ -1194,14 +1414,31 @@ def auto_compress_edge_mlip(
                 "Compression bypassed in training mode (or with differentiable weights) "
                 "to preserve live parameter gradients dL/dtheta."
             ),
+            edge_grad_rmse=0.0,
+            edge_grad_max=0.0,
+            calibration_n_atoms=cal.n_atoms,
+            calibration_n_edges=cal.n_edges,
+            calibration_seed=cal.seed,
+            calibration_r_range=(cal.r_lo, cal.r_hi),
         )
 
     best_attempt: (
         tuple[
-            float, float, float, int, float, int, int, TracedMlipProgram, MlipModelSpec
+            float,
+            float,
+            float,
+            float,
+            float,
+            int,
+            float,
+            int,
+            int,
+            TracedMlipProgram,
+            MlipModelSpec,
         ]
         | None
     ) = None
+    best_rejected: tuple[float, float, float, float, float] | None = None
     last_reason = "No compressible 1D radial subgraph detected in program."
 
     for n_int in valid_intervals:
@@ -1243,12 +1480,19 @@ def auto_compress_edge_mlip(
             cand_feeds[k] = np.asarray(v)
         e_cand, g_cand = _eval_energy_and_grad(cand_traced, cand_feeds)
         e_err = abs(e_cand - e_ref) / float(n_atoms)
-        df = g_cand - g_ref
-        f_rmse = float(np.sqrt(np.mean(df * df)))
-        f_max = float(np.max(np.abs(df)))
+        dg = g_cand - g_ref
+        eg_rmse = float(np.sqrt(np.mean(dg * dg))) if dg.size else 0.0
+        eg_max = float(np.max(np.abs(dg))) if dg.size else 0.0
+        df_atom = _assemble_atomic_forces(dg, cal.dst_idx, cal.src_idx, n_atoms)
+        f_rmse = float(np.sqrt(np.mean(df_atom * df_atom))) if df_atom.size else 0.0
+        f_max = float(np.max(np.abs(df_atom))) if df_atom.size else 0.0
 
         if not (
-            math.isfinite(e_err) and math.isfinite(f_rmse) and math.isfinite(f_max)
+            math.isfinite(e_err)
+            and math.isfinite(f_rmse)
+            and math.isfinite(f_max)
+            and math.isfinite(eg_rmse)
+            and math.isfinite(eg_max)
         ):
             last_reason = f"Non-finite error encountered at n_intervals={n_int}."
             continue
@@ -1258,6 +1502,8 @@ def auto_compress_edge_mlip(
                 e_err,
                 f_rmse,
                 f_max,
+                eg_rmse,
+                eg_max,
                 n_int,
                 step,
                 tab_bytes,
@@ -1266,15 +1512,29 @@ def auto_compress_edge_mlip(
                 cand_spec,
             )
             break
+
+        if best_rejected is None or f_max < best_rejected[2]:
+            best_rejected = (e_err, f_rmse, f_max, eg_rmse, eg_max)
         last_reason = (
             f"n_intervals={n_int} (step={step:.4f}A): |dE|/at={e_err:.2e} "
-            f"(tol={target_energy_tol:.2e}), F_max={f_max:.2e} (tol={target_force_tol:.2e})."
+            f"(tol={target_energy_tol:.2e}), F_atom_max={f_max:.2e} "
+            f"(tol={target_force_tol:.2e}), edge_grad_max={eg_max:.2e}."
         )
 
     if best_attempt is not None:
-        e_err, f_rmse, f_max, n_int, step, tab_bytes, n_spl, out_traced, out_spec = (
-            best_attempt
-        )
+        (
+            e_err,
+            f_rmse,
+            f_max,
+            eg_rmse,
+            eg_max,
+            n_int,
+            step,
+            tab_bytes,
+            n_spl,
+            out_traced,
+            out_spec,
+        ) = best_attempt
         out_feeds = dict(ref_feeds)
         for k, v in out_traced.weight_feeds.items():
             out_feeds[k] = np.asarray(v)
@@ -1285,7 +1545,10 @@ def auto_compress_edge_mlip(
             target_energy_tol=target_energy_tol,
             target_force_tol=target_force_tol,
             ref_energy=e_ref,
-            ref_force_scale=max(float(np.max(np.abs(g_ref))), 1.0),
+            ref_force_scale=force_scale,
+            calibration_dst_idx=cal.dst_idx,
+            calibration_src_idx=cal.src_idx,
+            calibration_n_atoms=cal.n_atoms,
         )
         return AutoCompressionReport(
             traced=out_traced,
@@ -1300,9 +1563,17 @@ def auto_compress_edge_mlip(
             spline_node_count=n_spl,
             precision_plan=mp_plan,
             reason=(
-                f"Certified auto-compression at n_intervals={n_int} (step={step:.4f}A, "
-                f"{tab_bytes / 1024.0:.1f} KB): |dE|/at={e_err:.2e}, F_max={f_max:.2e}."
+                f"Calibration-checked auto-compression at n_intervals={n_int} "
+                f"(step={step:.4f}A, {tab_bytes / 1024.0:.1f} KB): |dE|/at={e_err:.2e}, "
+                f"F_atom_max={f_max:.2e} (RMSE={f_rmse:.2e}), edge_grad_max={eg_max:.2e} "
+                f"on {cal_sample_desc}."
             ),
+            edge_grad_rmse=eg_rmse,
+            edge_grad_max=eg_max,
+            calibration_n_atoms=cal.n_atoms,
+            calibration_n_edges=cal.n_edges,
+            calibration_seed=cal.seed,
+            calibration_r_range=(cal.r_lo, cal.r_hi),
         )
 
     mp_plan = synthesize_mixed_precision_plan(
@@ -1312,7 +1583,10 @@ def auto_compress_edge_mlip(
         target_energy_tol=target_energy_tol,
         target_force_tol=target_force_tol,
         ref_energy=e_ref,
-        ref_force_scale=max(float(np.max(np.abs(g_ref))), 1.0),
+        ref_force_scale=force_scale,
+        calibration_dst_idx=cal.dst_idx,
+        calibration_src_idx=cal.src_idx,
+        calibration_n_atoms=cal.n_atoms,
     )
     return AutoCompressionReport(
         traced=ref_traced,
@@ -1324,9 +1598,23 @@ def auto_compress_edge_mlip(
         certified_energy_err=0.0,
         certified_force_rmse=0.0,
         certified_force_max=0.0,
-        spline_node_count=0,
+        spline_node_count=ref_spline_count,
         precision_plan=mp_plan,
-        reason=f"Compression skipped (kept exact uncompressed program): {last_reason}",
+        reason=(
+            f"Compression skipped (kept exact uncompressed program): {last_reason} "
+            f"[{cal_sample_desc}]"
+        ),
+        edge_grad_rmse=0.0,
+        edge_grad_max=0.0,
+        best_rejected_energy_err=best_rejected[0] if best_rejected else None,
+        best_rejected_force_rmse=best_rejected[1] if best_rejected else None,
+        best_rejected_force_max=best_rejected[2] if best_rejected else None,
+        best_rejected_edge_grad_rmse=best_rejected[3] if best_rejected else None,
+        best_rejected_edge_grad_max=best_rejected[4] if best_rejected else None,
+        calibration_n_atoms=cal.n_atoms,
+        calibration_n_edges=cal.n_edges,
+        calibration_seed=cal.seed,
+        calibration_r_range=(cal.r_lo, cal.r_hi),
     )
 
 
