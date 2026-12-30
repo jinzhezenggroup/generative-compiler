@@ -100,7 +100,10 @@ class HessianSupport:
         all trailing coordinate axes such as ``(x, y, z)``), or ``"coord"`` if
         ``adjacency`` has shape ``(D, D)`` with ``D = prod(coord_shape)``.
     adjacency
-        Read-only symmetric 2D boolean matrix encoding potentially nonzero entries.
+        Read-only 2D boolean matrix encoding potentially nonzero entries.
+        Symmetric by default; asymmetric matrices are only retained when
+        explicitly constructed with ``symmetrize=False`` in
+        :func:`validate_explicit_hessian_support`.
     eligible
         ``True`` when sparse support is sound and eligible for coloring; ``False``
         when conservative fallback to dense support was triggered.
@@ -111,6 +114,8 @@ class HessianSupport:
         abstract interpretation.
     topology_signature
         Canonical SHA-256 hex digest identifying the connectivity / support.
+        Always populated (computed automatically from ``(coord_shape, granularity,
+        adjacency)`` if omitted).
     """
 
     coord_shape: tuple[int, ...]
@@ -122,10 +127,33 @@ class HessianSupport:
     topology_signature: str | None = None
 
     def __post_init__(self) -> None:
+        c_shape = tuple(int(d) for d in self.coord_shape)
+        if any(d < 0 for d in c_shape):
+            raise ValueError(
+                f"coord_shape dimensions must be non-negative, got {c_shape}"
+            )
+        if self.granularity not in ("atom", "coord"):
+            raise ValueError(
+                f"granularity must be 'atom' or 'coord', got {self.granularity!r}"
+            )
         adj = np.array(self.adjacency, dtype=np.bool_, copy=True)
+        expected = (
+            (c_shape[0] if c_shape else 1)
+            if self.granularity == "atom"
+            else (math.prod(c_shape) if c_shape else 1)
+        )
+        if adj.ndim != 2 or adj.shape != (expected, expected):
+            raise ValueError(
+                f"HessianSupport adjacency must have shape {(expected, expected)} "
+                f"for coord_shape={c_shape} and granularity={self.granularity!r}, "
+                f"got {adj.shape}"
+            )
         adj.flags.writeable = False
         object.__setattr__(self, "adjacency", adj)
-        object.__setattr__(self, "coord_shape", tuple(int(d) for d in self.coord_shape))
+        object.__setattr__(self, "coord_shape", c_shape)
+        if self.topology_signature is None:
+            sig = _explicit_support_signature(c_shape, self.granularity, adj)
+            object.__setattr__(self, "topology_signature", sig)
 
     @property
     def full_directions(self) -> int:
@@ -328,13 +356,24 @@ class HessianColoringCache:
     def find_covering_superset(
         self, support: HessianSupport
     ) -> HessianColoringPlan | None:
-        """Return the tightest cached compressed plan whose support covers ``support``."""
-        best: HessianColoringPlan | None = None
-        for plan in self._entries.values():
-            if plan.used_coloring and plan.covers_support(support):
-                if best is None or plan.num_colors < best.num_colors:
-                    best = plan
-        return best
+        """Return the tightest cached compressed plan whose support covers ``support``.
+
+        Matches ``support.granularity`` and refreshes LRU recency on a hit.
+        """
+        best_key: tuple[typing.Any, ...] | None = None
+        best_plan: HessianColoringPlan | None = None
+        for key, plan in self._entries.items():
+            if (
+                plan.used_coloring
+                and plan.granularity == support.granularity
+                and plan.covers_support(support)
+            ):
+                if best_plan is None or plan.num_colors < best_plan.num_colors:
+                    best_key = key
+                    best_plan = plan
+        if best_key is not None:
+            self._entries.move_to_end(best_key)
+        return best_plan
 
 
 _DEFAULT_COLORING_CACHE = HessianColoringCache()
@@ -359,6 +398,17 @@ def _digest_array(arr: np.ndarray) -> str:
     h.update(b":")
     h.update(contig.tobytes())
     return h.hexdigest()
+
+
+def _explicit_support_signature(
+    coord_shape: tuple[int, ...],
+    granularity: typing.Literal["atom", "coord"],
+    adjacency: np.ndarray,
+) -> str:
+    sig_hash = hashlib.sha256()
+    sig_hash.update(f"explicit:{coord_shape}:{granularity}:".encode("ascii"))
+    sig_hash.update(_digest_array(adjacency).encode("ascii"))
+    return sig_hash.hexdigest()
 
 
 def _adjacency_from_csr(
@@ -431,14 +481,21 @@ def validate_explicit_hessian_support(
     """Validate and normalize a caller-provided Hessian structural support.
 
     Accepted formats for ``support``:
-    - An existing :class:`HessianSupport` instance (checked against ``coord_shape``).
+    - An existing :class:`HessianSupport` instance (checked against ``coord_shape``,
+      ``require_symmetric``, ``symmetrize``, and ``granularity``).
     - A 2D boolean/numeric array of shape ``(n_atoms, n_atoms)`` (atom-level) or
       ``(D, D)`` (coord-level), or a ``2 * len(coord_shape)``-D array of shape
       ``(*coord_shape, *coord_shape)`` (coord-level).
-    - A CSR mapping ``{"indptr": ..., "indices": ...}`` or tuple ``("csr", indptr, indices)``.
-    - Edge pairs: mapping ``{"rows": ..., "cols": ...}``, tuple ``(rows, cols)`` of
-      1D integer arrays, or a sequence of ``(row, col)`` integer pairs.
+    - A CSR mapping ``{"indptr": ..., "indices": ...}`` or tagged 3-tuple
+      ``("csr", indptr, indices)``.
+    - Edge pairs: mapping ``{"rows": ..., "cols": ...}``, 2-tuple ``(rows, cols)``
+      of equal-length 1D integer ``np.ndarray`` objects, or a sequence of
+      ``(row, col)`` integer pairs.
     """
+    if granularity not in ("auto", "atom", "coord"):
+        raise ValueError(
+            f"granularity must be 'auto', 'atom', or 'coord', got {granularity!r}"
+        )
     c_shape = tuple(int(d) for d in coord_shape)
     if any(d < 0 for d in c_shape):
         raise ValueError(f"coord_shape dimensions must be non-negative, got {c_shape}")
@@ -452,23 +509,28 @@ def validate_explicit_hessian_support(
             )
         if granularity != "auto" and support.granularity != granularity:
             if granularity == "coord" and support.granularity == "atom":
+                resolved_gran = "coord"
                 adj = support.to_coord_mask()
-                return HessianSupport(
-                    coord_shape=c_shape,
-                    granularity="coord",
-                    adjacency=adj,
-                    eligible=support.eligible,
-                    fallback_reason=support.fallback_reason,
-                    source="explicit",
-                    topology_signature=_digest_array(adj),
+            else:
+                raise ValueError(
+                    f"cannot narrow coord-level HessianSupport to granularity={granularity!r}"
                 )
-            raise ValueError(
-                f"cannot narrow coord-level HessianSupport to granularity={granularity!r}"
-            )
-        return support
-
-    resolved_gran: typing.Literal["atom", "coord"]
-    adj: np.ndarray
+        else:
+            resolved_gran = support.granularity
+            adj = support.adjacency.copy()
+        if require_symmetric and not np.array_equal(adj, adj.T):
+            raise ValueError("explicit Hessian support must be symmetric")
+        if symmetrize:
+            adj = adj | adj.T
+        return HessianSupport(
+            coord_shape=c_shape,
+            granularity=resolved_gran,
+            adjacency=adj,
+            eligible=support.eligible,
+            fallback_reason=support.fallback_reason,
+            source="explicit",
+            topology_signature=_explicit_support_signature(c_shape, resolved_gran, adj),
+        )
 
     def _resolve_size(hint_size: int | None = None) -> tuple[typing.Literal["atom", "coord"], int]:
         if granularity == "atom":
@@ -508,23 +570,23 @@ def validate_explicit_hessian_support(
     elif (
         isinstance(support, tuple)
         and len(support) == 2
-        and not isinstance(support[0], (int, np.integer))
-        and np.asarray(support[0]).ndim == 1
-        and np.asarray(support[1]).ndim == 1
+        and isinstance(support[0], np.ndarray)
+        and isinstance(support[1], np.ndarray)
+        and support[0].ndim == 1
+        and support[1].ndim == 1
     ):
-        a0 = np.asarray(support[0])
-        a1 = np.asarray(support[1])
-        # Distinguish CSR (len(indptr) == size + 1) from (rows, cols) edge arrays:
-        # if lengths differ or caller passed CSR-shaped pair, check explicitly.
+        a0, a1 = support
         if a0.shape[0] != a1.shape[0]:
-            resolved_gran, size = _resolve_size(int(a0.shape[0]) - 1)
-            adj = _adjacency_from_csr(a0, a1, size)
+            raise ValueError(
+                f"untagged 2-tuple of 1D arrays must have matching lengths for (rows, cols), "
+                f"got {a0.shape} and {a1.shape}; pass ('csr', indptr, indices) or "
+                "{'indptr': ..., 'indices': ...} for CSR support"
+            )
+        if granularity == "auto":
+            resolved_gran, size = "atom", n_atoms
         else:
-            if granularity == "auto":
-                resolved_gran, size = "atom", n_atoms
-            else:
-                resolved_gran, size = _resolve_size()
-            adj = _adjacency_from_edge_pairs(a0, a1, size)
+            resolved_gran, size = _resolve_size()
+        adj = _adjacency_from_edge_pairs(a0, a1, size)
     else:
         arr = np.asarray(support)
         if arr.ndim == 2 and arr.shape == (n_atoms, n_atoms) and granularity in ("auto", "atom"):
@@ -570,9 +632,6 @@ def validate_explicit_hessian_support(
     if symmetrize:
         adj = adj | adj.T
 
-    sig_hash = hashlib.sha256()
-    sig_hash.update(f"explicit:{c_shape}:{resolved_gran}:".encode("ascii"))
-    sig_hash.update(_digest_array(adj).encode("ascii"))
     return HessianSupport(
         coord_shape=c_shape,
         granularity=resolved_gran,
@@ -580,7 +639,7 @@ def validate_explicit_hessian_support(
         eligible=True,
         fallback_reason=None,
         source="explicit",
-        topology_signature=sig_hash.hexdigest(),
+        topology_signature=_explicit_support_signature(c_shape, resolved_gran, adj),
     )
 
 
@@ -744,6 +803,30 @@ def _reachable_nodes(root: Node) -> tuple[Node, ...]:
     return tuple(order)
 
 
+def _validate_control_feed(
+    name: str,
+    value: typing.Any,
+    expected_dtype: str,
+) -> np.ndarray:
+    """Convert an ``int64`` or ``bool`` control feed without silently truncating floats."""
+    raw = np.asarray(value)
+    if expected_dtype == "int64":
+        if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+            raise ValueError(
+                f"control input {name!r} requires integer dtype for int64 TensorIR input, "
+                f"got {raw.dtype}"
+            )
+        return raw.astype(np.int64, copy=False)
+    if expected_dtype == "bool":
+        if raw.dtype != np.bool_:
+            raise ValueError(
+                f"control input {name!r} requires bool dtype for bool TensorIR input, "
+                f"got {raw.dtype}"
+            )
+        return raw
+    return raw.astype(np.dtype(expected_dtype), copy=False)
+
+
 def _compute_program_topology_signature(
     program: Program,
     energy_output: str,
@@ -772,7 +855,7 @@ def _compute_program_topology_signature(
     for name, nd in ctrl_inputs:
         h.update(f"|ctrl:{name}:{nd.spec.dtype}:{nd.spec.shape}:".encode("ascii"))
         if name in feeds:
-            arr = np.asarray(feeds[name], dtype=np.dtype(nd.spec.dtype))
+            arr = _validate_control_feed(name, feeds[name], nd.spec.dtype)
             h.update(_digest_array(arr).encode("ascii"))
         else:
             h.update(b"<missing>")
@@ -794,7 +877,7 @@ def _eval_int64_node(
             raise _DenseFallback("coord_dependent_index_map")
         if name not in feeds:
             raise _DenseFallback(f"missing_index_feed:{name}")
-        val = np.asarray(feeds[name], dtype=np.dtype(node.spec.dtype))
+        val = _validate_control_feed(name, feeds[name], node.spec.dtype)
         if val.shape != node.spec.shape:
             raise _DenseFallback(f"index_feed_shape_mismatch:{name}")
         memo[node] = val
@@ -805,7 +888,10 @@ def _eval_int64_node(
     child_vals = [
         _eval_int64_node(child, feeds, memo, coord_input) for child in node.inputs
     ]
-    val = np.asarray(_eval_ir_node(node, child_vals, feeds))
+    try:
+        val = np.asarray(_eval_ir_node(node, child_vals, feeds))
+    except ValueError as exc:
+        raise _DenseFallback(f"index_eval_error:{node.op}") from exc
     memo[node] = val
     return val
 
@@ -986,9 +1072,19 @@ def _apply_reduce_sum(
         return _AbstractTensor.uniform(out_shape, dep, h)
 
     # Partial reduction over a subset of tracked axes.
+    if 0 in out_shape:
+        return _AbstractTensor.constant(out_shape)
+    n_kept = math.prod(x.tracked_shape[pos] for pos in kept_tracked_pos)
+    if n_kept == 0:
+        return _AbstractTensor(
+            shape=out_shape,
+            is_const=False,
+            tracked_axes=new_tracked,
+            deps=(),
+            hess=(),
+        )
     perm = tuple(kept_tracked_pos) + tuple(red_tracked_pos)
     idx = np.arange(len(x.deps), dtype=np.intp).reshape(x.tracked_shape).transpose(perm)
-    n_kept = math.prod(x.tracked_shape[pos] for pos in kept_tracked_pos)
     idx_2d = idx.reshape(n_kept, -1)
     out_deps = [0] * n_kept
     out_hess: list[typing.Any] = [None] * n_kept
@@ -1034,6 +1130,8 @@ def _apply_reshape(
     out_shape: tuple[int, ...],
     max_tracked_cells: int,
 ) -> _AbstractTensor:
+    if 0 in out_shape:
+        return _AbstractTensor.constant(out_shape)
     if x.is_const or not x.tracked_axes:
         return _AbstractTensor(out_shape, x.is_const, (), x.deps, x.hess)
     if x.shape == out_shape:
@@ -1119,9 +1217,13 @@ def _apply_gather_static(
     axis: int,
     positions: tuple[int, ...],
     out_shape: tuple[int, ...],
+    max_tracked_cells: int,
 ) -> _AbstractTensor:
     if x.is_const or axis not in x.tracked_axes:
         return _AbstractTensor(out_shape, x.is_const, x.tracked_axes, x.deps, x.hess)
+    out_tracked_size = math.prod(out_shape[a] for a in x.tracked_axes)
+    if out_tracked_size > max_tracked_cells:
+        raise _DenseFallback("gather_cell_budget_exceeded")
     pos_idx = x.tracked_axes.index(axis)
     idx = np.arange(len(x.deps), dtype=np.intp).reshape(x.tracked_shape)
     taken = np.take(idx, np.asarray(positions, dtype=np.intp), axis=pos_idx).ravel()
@@ -1484,7 +1586,9 @@ def _apply_runtime_cartesian_select(
             n_after = math.prod(cur_shape[a] for a in cur.tracked_axes)
             if n_after > max_tracked_cells:
                 raise _DenseFallback("cartesian_select_cell_budget_exceeded")
-        cur = _apply_gather_static(cur, axis, tuple(mapping.tolist()), tuple(cur_shape))
+        cur = _apply_gather_static(
+            cur, axis, tuple(mapping.tolist()), tuple(cur_shape), max_tracked_cells
+        )
     return cur
 
 
@@ -1913,7 +2017,11 @@ def infer_hessian_support(
                 states[nd] = _apply_reshape(in_states[0], shape, max_tracked_cells)
             elif op in ("gather", "indexed_gather"):
                 states[nd] = _apply_gather_static(
-                    in_states[0], int(a["axis"]), tuple(a["positions"]), shape
+                    in_states[0],
+                    int(a["axis"]),
+                    tuple(a["positions"]),
+                    shape,
+                    max_tracked_cells,
                 )
             elif op == "scatter_add":
                 states[nd] = _apply_scatter_add_static(
@@ -2332,6 +2440,10 @@ def plan_hessian_coloring(
     dense/ineligible or when coloring yields no reduction (``num_colors >= D``).
     """
     t0 = time.perf_counter()
+    if granularity not in ("auto", "atom", "coord"):
+        raise ValueError(
+            f"granularity must be 'auto', 'atom', or 'coord', got {granularity!r}"
+        )
     active_cache = _DEFAULT_COLORING_CACHE if (use_cache and cache is None) else (cache if use_cache else None)
 
     cache_key: tuple[typing.Any, ...] | None = None
@@ -2399,10 +2511,22 @@ def plan_hessian_coloring(
                 raise ValueError(f"coordinate input {coord_input!r} not found in program")
             c_shape = all_c[0].spec.shape
 
+        inferred_gran: typing.Literal["atom", "coord"] = (
+            "coord" if granularity == "coord" else "atom"
+        )
         topo_sig = _compute_program_topology_signature(
             program, out_name, coord_input, c_shape, live_nodes, feeds
         )
-        cache_key = ("inferred", program.logical_hash, out_name, coord_input, c_shape, topo_sig)
+        cache_key = (
+            "inferred",
+            program.logical_hash,
+            out_name,
+            coord_input,
+            c_shape,
+            inferred_gran,
+            int(max_tracked_cells),
+            topo_sig,
+        )
         if active_cache is not None:
             cached = active_cache.get(cache_key)
             if cached is not None:
@@ -2419,6 +2543,16 @@ def plan_hessian_coloring(
             energy_output=out_name,
             max_tracked_cells=max_tracked_cells,
         )
+        if inferred_gran == "coord" and support.granularity == "atom":
+            support = HessianSupport(
+                coord_shape=support.coord_shape,
+                granularity="coord",
+                adjacency=support.to_coord_mask(),
+                eligible=support.eligible,
+                fallback_reason=support.fallback_reason,
+                source=support.source,
+                topology_signature=support.topology_signature,
+            )
 
     # Optional validated superset cache reuse (only when explicitly enabled).
     if allow_superset_cache and active_cache is not None and support.eligible:
@@ -2512,8 +2646,12 @@ def _normalize_target_matrix(
                 f"hessian_target shape {arr.shape} incompatible with coord_shape={coord_shape} "
                 f"(expected ({d}, {d}), ({d}, *{coord_shape}), or (*{coord_shape}, *{coord_shape}))"
             )
-    else:
+    elif target_layout in ("matrix", "columns"):
         resolved = target_layout
+    else:
+        raise ValueError(
+            f"unsupported target_layout {target_layout!r}; expected 'auto', 'matrix', or 'columns'"
+        )
 
     if resolved == "columns":
         if arr.shape != (d, *coord_shape) and arr.shape != (d, d):

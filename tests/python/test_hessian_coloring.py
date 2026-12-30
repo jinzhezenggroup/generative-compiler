@@ -1184,3 +1184,218 @@ def test_tensor_ir_op_whitelist_soundness_divide_einsum_segment_reshape() -> Non
     assert float(np.max(np.abs(h_full[~coord_mask]))) == 0.0
     assert float(np.max(np.abs(h_full[coord_mask]))) > 1e-3
 
+
+def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression tests covering all 5 adversarial review findings."""
+    from generative_compiler.tensor import (
+        HessianSupport,
+        broadcast,
+        gather,
+        reshape,
+        slice_tensor,
+    )
+
+    # --- Finding 1: HessianSupport shape/rank validation, symmetry, & non-None signature ---
+    with pytest.raises(ValueError, match="adjacency must have shape"):
+        HessianSupport(
+            coord_shape=(4, 3),
+            granularity="atom",
+            adjacency=np.ones((3, 3), dtype=np.bool_),
+        )
+    with pytest.raises(ValueError, match="adjacency must have shape"):
+        HessianSupport(
+            coord_shape=(4, 3),
+            granularity="atom",
+            adjacency=np.ones((4,), dtype=np.bool_),
+        )
+
+    adj_a = np.eye(6, dtype=np.bool_)
+    adj_b = np.abs(np.arange(6)[:, None] - np.arange(6)[None, :]) <= 1
+    sup_a = HessianSupport(coord_shape=(6, 3), granularity="atom", adjacency=adj_a)
+    sup_b = HessianSupport(coord_shape=(6, 3), granularity="atom", adjacency=adj_b)
+    assert sup_a.topology_signature is not None
+    assert sup_b.topology_signature is not None
+    assert sup_a.topology_signature != sup_b.topology_signature
+
+    cache_sig = HessianColoringCache()
+    plan_a = plan_hessian_coloring(explicit_support=sup_a, coord_shape=(6, 3), cache=cache_sig)
+    plan_b = plan_hessian_coloring(explicit_support=sup_b, coord_shape=(6, 3), cache=cache_sig)
+    assert plan_a.cache_hit is False
+    assert plan_b.cache_hit is False
+    assert plan_a.num_colors != plan_b.num_colors
+
+    # HessianSupport passed to validate_explicit_hessian_support enforces symmetry & canonical sig.
+    asym_adj = np.zeros((6, 6), dtype=np.bool_)
+    asym_adj[0, 1] = True
+    sup_asym = HessianSupport(coord_shape=(6, 3), granularity="atom", adjacency=asym_adj)
+    with pytest.raises(ValueError, match="symmetric"):
+        validate_explicit_hessian_support(sup_asym, (6, 3), require_symmetric=True)
+    sup_sym = validate_explicit_hessian_support(sup_asym, (6, 3), symmetrize=True)
+    assert bool(sup_sym.adjacency[1, 0]) is True
+    sup_lifted = validate_explicit_hessian_support(sup_a, (6, 3), granularity="coord")
+    sup_direct_coord = validate_explicit_hessian_support(
+        sup_a.to_coord_mask(), (6, 3), granularity="coord"
+    )
+    assert sup_lifted.topology_signature == sup_direct_coord.topology_signature
+
+    # --- Finding 2: Unambiguous 2-tuple parsing (no untagged CSR; ((r0,c0),(r1,c1)) as pairs) ---
+    indptr = np.array([0, 1, 2, 2, 2, 2, 2], dtype=np.int64)
+    indices = np.array([1, 0], dtype=np.int64)
+    with pytest.raises(ValueError, match="CSR"):
+        validate_explicit_hessian_support((indptr, indices), (6, 3))
+    sup_tagged_csr = validate_explicit_hessian_support(("csr", indptr, indices), (6, 3))
+    assert bool(sup_tagged_csr.adjacency[0, 1]) is True and bool(sup_tagged_csr.adjacency[1, 0]) is True
+
+    # Tuple of 2 edge pairs ((0, 1), (2, 3)) must NOT be transposed to (0, 2) & (1, 3)!
+    sup_two_pairs = validate_explicit_hessian_support(((0, 1), (2, 3)), (6, 3))
+    assert bool(sup_two_pairs.adjacency[0, 1]) is True
+    assert bool(sup_two_pairs.adjacency[2, 3]) is True
+    assert bool(sup_two_pairs.adjacency[0, 2]) is False
+    assert bool(sup_two_pairs.adjacency[1, 3]) is False
+
+    # Pair of equal-length 1D ndarrays (rows, cols) still parses as (rows, cols).
+    sup_arr_pair = validate_explicit_hessian_support(
+        (np.array([0, 2], dtype=np.int64), np.array([1, 3], dtype=np.int64)), (6, 3)
+    )
+    np.testing.assert_array_equal(sup_arr_pair.adjacency, sup_two_pairs.adjacency)
+
+    # --- Finding 3: Cache key includes max_tracked_cells & granularity; superset LRU & gran ---
+    n_atoms = 16
+    src, dst = _chain_edges(n_atoms)
+    prog_e = _build_pure_ir_chain_energy(n_atoms, int(src.shape[0]))
+    feeds = {
+        "coord": np.zeros((n_atoms, 3), dtype=np.float64),
+        "w": np.ones((n_atoms,), dtype=np.float64),
+        "src": src,
+        "dst": dst,
+    }
+    cache_inferred = HessianColoringCache()
+    plan_tight_budget = plan_hessian_coloring(
+        prog_e, feeds, coord_input="coord", max_tracked_cells=4, cache=cache_inferred
+    )
+    assert plan_tight_budget.used_coloring is False
+    plan_normal_budget = plan_hessian_coloring(
+        prog_e, feeds, coord_input="coord", max_tracked_cells=65536, cache=cache_inferred
+    )
+    assert plan_normal_budget.cache_hit is False
+    assert plan_normal_budget.used_coloring is True
+    assert plan_normal_budget.granularity == "atom"
+
+    # Inferred path honors granularity="coord" explicitly and caches separately.
+    plan_inferred_coord = plan_hessian_coloring(
+        prog_e, feeds, coord_input="coord", granularity="coord", cache=cache_inferred
+    )
+    assert plan_inferred_coord.cache_hit is False
+    assert plan_inferred_coord.used_coloring is True
+    assert plan_inferred_coord.granularity == "coord"
+    assert plan_inferred_coord.support.granularity == "coord"
+    assert plan_inferred_coord.num_colors == 15
+
+    # find_covering_superset matches granularity and refreshes LRU recency on hit!
+    lru_cache = HessianColoringCache(max_entries=2)
+    adj_sup1 = np.abs(np.arange(12)[:, None] - np.arange(12)[None, :]) <= 2
+    adj_sup2 = np.abs(np.arange(12)[:, None] - np.arange(12)[None, :]) <= 1
+    p_sup1 = plan_hessian_coloring(
+        coord_shape=(12, 3), explicit_support=adj_sup1, granularity="atom", cache=lru_cache
+    )
+    adj_sup2_coord = np.kron(adj_sup2, np.ones((3, 3), dtype=np.bool_))
+    _p_sup2 = plan_hessian_coloring(
+        coord_shape=(12, 3),
+        explicit_support=adj_sup2_coord,
+        granularity="coord",
+        cache=lru_cache,
+    )
+    assert lru_cache.size == 2
+    # Searching for an atom-level subset hits p_sup1 (NOT _p_sup2 which is coord-level)
+    # and moves p_sup1 to MRU, so inserting a 3rd entry evicts _p_sup2 rather than p_sup1!
+    sub_atom = validate_explicit_hessian_support(np.eye(12, dtype=np.bool_), (12, 3), granularity="atom")
+    hit = lru_cache.find_covering_superset(sub_atom)
+    assert hit is not None
+    assert hit is p_sup1
+    assert hit.granularity == "atom"
+    # Inserting a 3rd distinct plan evicts LRU (_p_sup2), keeping p_sup1 in cache!
+    _p_sup3 = plan_hessian_coloring(
+        coord_shape=(12, 3),
+        explicit_support=np.eye(36, dtype=np.bool_),
+        granularity="coord",
+        cache=lru_cache,
+    )
+    assert lru_cache.find_covering_superset(sub_atom) is p_sup1
+
+    # --- Finding 4: Zero-extent reshape & partial reduce_sum, plus static gather budget ---
+    atom_i = Index("a", IndexSpace("N", "atom", 6))
+    xyz_i = Index("c", IndexSpace("C", "cartesian", 3))
+    zero_i = Index("z", IndexSpace("Z", "batch", 0))
+    c_nd = input_tensor("coord", TensorSpec((atom_i, xyz_i), "float64", role="input", differentiable=True))
+    # Zero-extent slice -> reshape -> partial reduce_sum -> final scalar sum:
+    empty_sl = slice_tensor(c_nd, ((0, 0), (0, 3)))
+    empty_2d = reshape(empty_sl, (zero_i, xyz_i))
+    # Broadcast empty along another tracked dim to exercise partial reduce_sum with n_kept == 0:
+    empty_3d = broadcast(empty_2d, (zero_i, atom_i, xyz_i), (0, 2))
+    empty_red = reduce_sum(empty_3d, (1, 2))
+    e_zero = add(reduce_sum(empty_red, (0,)), reduce_sum(multiply(c_nd, c_nd), (0, 1)))
+    prog_zero = Program({"energy": e_zero})
+    sup_zero = infer_hessian_support(
+        prog_zero, {"coord": np.zeros((6, 3), dtype=np.float64)}, coord_input="coord"
+    )
+    assert sup_zero.eligible is True
+    np.testing.assert_array_equal(sup_zero.adjacency, np.eye(6, dtype=np.bool_))
+
+    # Static gather enforces max_tracked_cells budget!
+    big_gather = gather(c_nd, 0, tuple(i % 6 for i in range(20)))
+    prog_gather = Program({"energy": reduce_sum(multiply(big_gather, big_gather), (0, 1))})
+    sup_gather_fb = infer_hessian_support(
+        prog_gather,
+        {"coord": np.zeros((6, 3), dtype=np.float64)},
+        coord_input="coord",
+        max_tracked_cells=10,
+    )
+    assert sup_gather_fb.eligible is False
+    assert sup_gather_fb.fallback_reason == "gather_cell_budget_exceeded"
+
+    # --- Finding 5: target_layout validation & int64 feed dtype / eval-error handling ---
+    with pytest.raises(ValueError, match="unsupported target_layout"):
+        pack_hessian_targets(
+            np.zeros((18, 18), dtype=np.float64),
+            plan_a,
+            target_layout="bogus",  # type: ignore[arg-type]
+        )
+
+    # Non-integer float feed for int64 index input must raise ValueError (never silently truncate!).
+    with pytest.raises(ValueError, match="requires integer dtype"):
+        infer_hessian_support(
+            prog_e,
+            {**feeds, "src": src.astype(np.float64) + 0.5},
+            coord_input="coord",
+        )
+
+    # Derived int64 subgraph that raises ValueError in _eval_ir_node falls back safely to dense.
+    import generative_compiler.tensor.hessian_coloring as hc_mod
+
+    e4_i = Index("e", IndexSpace("E", "pair", 4))
+    idx_tbl = input_tensor("idx_tbl", TensorSpec((atom_i,), "int64", role="input", differentiable=False))
+    derived_idx = reshape(slice_tensor(idx_tbl, ((0, 4),)), (e4_i,))
+    picked = runtime_indexed_select(c_nd, ((0, derived_idx),), e4_i)
+    prog_derived = Program({"energy": reduce_sum(multiply(picked, picked), (0, 1))})
+    derived_feeds = {
+        "coord": np.zeros((6, 3), dtype=np.float64),
+        "idx_tbl": np.arange(6, dtype=np.int64),
+    }
+    # Normal derived int64 evaluation succeeds and picks atoms 0..3.
+    sup_derived_ok = infer_hessian_support(prog_derived, derived_feeds, coord_input="coord")
+    assert sup_derived_ok.eligible is True
+    expected_ok = np.diag([True, True, True, True, False, False])
+    np.testing.assert_array_equal(sup_derived_ok.adjacency, expected_ok)
+
+    # Simulated ValueError inside _eval_ir_node triggers conservative dense fallback!
+    def _boom(*_args: object, **_kwargs: object) -> np.ndarray:
+        raise ValueError("simulated int64 eval error")
+
+    monkeypatch.setattr(hc_mod, "_eval_ir_node", _boom)
+    sup_bad_idx = infer_hessian_support(prog_derived, derived_feeds, coord_input="coord")
+    assert sup_bad_idx.eligible is False
+    assert sup_bad_idx.fallback_reason == "index_eval_error:slice"
+
+
