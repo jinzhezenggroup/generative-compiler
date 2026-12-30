@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from generative_compiler.common.cuda_target import cuda_target_info
 from generative_compiler.mlip import (
     auto_compress_edge_mlip,
     synthesize_mixed_precision_plan,
@@ -22,6 +23,7 @@ from generative_compiler.mlip import (
 from generative_compiler.mlip.auto_compress import (
     _assemble_atomic_forces,
     _eval_energy_and_grad,
+    _eval_program_precision,
     _make_calibration_sample,
 )
 from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
@@ -30,6 +32,7 @@ from generative_compiler.tensor import (
     IndexSpace,
     Program,
     TensorSpec,
+    add,
     broadcast,
     constant,
     einsum,
@@ -344,166 +347,189 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
     sym_order = ("M",)
     w_ones = np.zeros((sz, sz), dtype=np.float32)
     w_ones[:2, :] = 1.0
+    supports_bf16 = cuda_target_info(target).compute_capability_major >= 8
+    runners = []
 
-    # 1. Cancellation case (2049, -2048): FP16 fails on real GPU, recommended precision passes!
-    x_cancel = np.zeros((sz, sz), dtype=np.float32)
-    x_cancel[:, 0] = 2049.0
-    x_cancel[:, 1] = -2048.0
-    ref_cancel = float(
-        np.asarray(execute(prog, {"x": x_cancel, "w": w_ones}).outputs["energy"])
-    )
-    plan_cancel = synthesize_mixed_precision_plan(
-        prog,
-        {"x": x_cancel, "w": w_ones},
-        target=target,
-        target_energy_tol=1e-2,
-        target_force_tol=1e-2,
-    )
-    assert plan_cancel.recommended_gemm_precision not in ("fp16", "bf16")
-
-    gpu_fp16 = compile_and_load(
-        prog,
-        backend="cuda",
-        dynamic_axes=dyn_axes,
-        symbol_order=sym_order,
-        target=target,
-        gemm_precision="fp16",
-        cache_dir=tmp_path / "cancel_fp16",
-        prefix="mp70_fp16_",
-    )
-    e_gpu_fp16 = float(
-        np.asarray(
-            gpu_fp16.run({"x": x_cancel, "w": w_ones}, sym_extents={"M": sz})["energy"]
+    try:
+        # 1. Cancellation case (2049, -2048): FP16 fails on real GPU, recommended precision passes!
+        x_cancel = np.zeros((sz, sz), dtype=np.float32)
+        x_cancel[:, 0] = 2049.0
+        x_cancel[:, 1] = -2048.0
+        ref_cancel = float(
+            np.asarray(execute(prog, {"x": x_cancel, "w": w_ones}).outputs["energy"])
         )
-    )
-    assert abs(e_gpu_fp16 - ref_cancel) > 0.5  # real GPU FP16 cancels to 0.0!
-
-    gpu_rec_cancel = compile_and_load(
-        prog,
-        backend="cuda",
-        dynamic_axes=dyn_axes,
-        symbol_order=sym_order,
-        target=target,
-        gemm_precision=plan_cancel.recommended_gemm_precision,
-        cache_dir=tmp_path / "cancel_rec",
-        prefix="mp70_rec_",
-    )
-    e_gpu_rec_cancel = float(
-        np.asarray(
-            gpu_rec_cancel.run({"x": x_cancel, "w": w_ones}, sym_extents={"M": sz})[
-                "energy"
-            ]
+        plan_cancel = synthesize_mixed_precision_plan(
+            prog,
+            {"x": x_cancel, "w": w_ones},
+            target=target,
+            target_energy_tol=1e-2,
+            target_force_tol=1e-2,
         )
-    )
-    assert np.isfinite(e_gpu_rec_cancel)
-    assert abs(e_gpu_rec_cancel - ref_cancel) <= 1e-2
+        assert plan_cancel.recommended_gemm_precision not in ("fp16", "bf16")
 
-    # 2. Overflow case (100000, -99999): FP16 produces NaN on real GPU, recommended precision passes!
-    x_ovf = np.zeros((sz, sz), dtype=np.float32)
-    x_ovf[:, 0] = 100000.0
-    x_ovf[:, 1] = -99999.0
-    ref_ovf = float(
-        np.asarray(execute(prog, {"x": x_ovf, "w": w_ones}).outputs["energy"])
-    )
-    plan_ovf = synthesize_mixed_precision_plan(
-        prog,
-        {"x": x_ovf, "w": w_ones},
-        target=target,
-        target_energy_tol=1e-2,
-        target_force_tol=1e-2,
-    )
-    assert plan_ovf.recommended_gemm_precision not in ("fp16", "bf16")
-
-    e_gpu_ovf_fp16 = float(
-        np.asarray(
-            gpu_fp16.run({"x": x_ovf, "w": w_ones}, sym_extents={"M": sz})["energy"]
+        gpu_fp16 = compile_and_load(
+            prog,
+            backend="cuda",
+            dynamic_axes=dyn_axes,
+            symbol_order=sym_order,
+            target=target,
+            gemm_precision="fp16",
+            cache_dir=tmp_path / "cancel_fp16",
+            prefix="mp70_fp16_",
         )
-    )
-    assert (not np.isfinite(e_gpu_ovf_fp16)) or abs(e_gpu_ovf_fp16 - ref_ovf) > 0.5
-
-    gpu_rec_ovf = compile_and_load(
-        prog,
-        backend="cuda",
-        dynamic_axes=dyn_axes,
-        symbol_order=sym_order,
-        target=target,
-        gemm_precision=plan_ovf.recommended_gemm_precision,
-        cache_dir=tmp_path / "ovf_rec",
-        prefix="mp70_ovf_",
-    )
-    e_gpu_rec_ovf = float(
-        np.asarray(
-            gpu_rec_ovf.run({"x": x_ovf, "w": w_ones}, sym_extents={"M": sz})["energy"]
+        runners.append(gpu_fp16)
+        e_gpu_fp16 = float(
+            np.asarray(
+                gpu_fp16.run({"x": x_cancel, "w": w_ones}, sym_extents={"M": sz})[
+                    "energy"
+                ]
+            )
         )
-    )
-    assert np.isfinite(e_gpu_rec_ovf)
-    assert abs(e_gpu_rec_ovf - ref_ovf) <= 1e-2
+        assert abs(e_gpu_fp16 - ref_cancel) > 0.5  # real GPU FP16 cancels to 0.0!
 
-    # 3. BF16 cancellation case: BF16 fails on real GPU, recommended precision passes!
-    x_bf16 = np.zeros((sz, sz), dtype=np.float32)
-    x_bf16[:, 0] = 257.0
-    x_bf16[:, 1] = -256.0
-    x_bf16[:, 2] = 65536.0
-    ref_bf16 = float(
-        np.asarray(execute(prog, {"x": x_bf16, "w": w_ones}).outputs["energy"])
-    )
-    plan_bf16 = synthesize_mixed_precision_plan(
-        prog,
-        {"x": x_bf16, "w": w_ones},
-        target=target,
-        target_energy_tol=0.5,
-        target_force_tol=0.5,
-    )
-    assert plan_bf16.recommended_gemm_precision == "fp32"
-
-    gpu_bf16 = compile_and_load(
-        prog,
-        backend="cuda",
-        dynamic_axes=dyn_axes,
-        symbol_order=sym_order,
-        target=target,
-        gemm_precision="bf16",
-        cache_dir=tmp_path / "bf16_cancel",
-        prefix="mp70_bf16_",
-    )
-    e_gpu_bf16 = float(
-        np.asarray(
-            gpu_bf16.run({"x": x_bf16, "w": w_ones}, sym_extents={"M": sz})["energy"]
+        gpu_rec_cancel = compile_and_load(
+            prog,
+            backend="cuda",
+            dynamic_axes=dyn_axes,
+            symbol_order=sym_order,
+            target=target,
+            gemm_precision=plan_cancel.recommended_gemm_precision,
+            cache_dir=tmp_path / "cancel_rec",
+            prefix="mp70_rec_",
         )
-    )
-    assert abs(e_gpu_bf16 - ref_bf16) > 0.5  # real GPU BF16 cancels to 0.0!
-
-    e_gpu_rec_bf16 = float(
-        np.asarray(
-            gpu_rec_cancel.run({"x": x_bf16, "w": w_ones}, sym_extents={"M": sz})[
-                "energy"
-            ]
+        runners.append(gpu_rec_cancel)
+        e_gpu_rec_cancel = float(
+            np.asarray(
+                gpu_rec_cancel.run(
+                    {"x": x_cancel, "w": w_ones}, sym_extents={"M": sz}
+                )["energy"]
+            )
         )
-    )
-    assert abs(e_gpu_rec_bf16 - ref_bf16) <= 1e-2
+        assert np.isfinite(e_gpu_rec_cancel)
+        assert abs(e_gpu_rec_cancel - ref_cancel) <= 1e-2
 
-    # 4. Positive control: planner recommends FP16, and real GPU FP16 matches reference!
-    rng = np.random.default_rng(2026)
-    x_good = rng.uniform(0.5, 1.5, size=(sz, sz)).astype(np.float32)
-    w_good = rng.uniform(0.01, 0.03, size=(sz, sz)).astype(np.float32)
-    ref_good = float(
-        np.asarray(execute(prog, {"x": x_good, "w": w_good}).outputs["energy"])
-    )
-    plan_good = synthesize_mixed_precision_plan(
-        prog,
-        {"x": x_good, "w": w_good},
-        target=target,
-        target_energy_tol=5e-2,
-        target_force_tol=5e-2,
-    )
-    assert plan_good.recommended_gemm_precision == "fp16"
-    e_gpu_good = float(
-        np.asarray(
-            gpu_fp16.run({"x": x_good, "w": w_good}, sym_extents={"M": sz})["energy"]
+        # 2. Overflow case (100000, -99999): FP16 produces NaN on real GPU, recommended precision passes!
+        x_ovf = np.zeros((sz, sz), dtype=np.float32)
+        x_ovf[:, 0] = 100000.0
+        x_ovf[:, 1] = -99999.0
+        ref_ovf = float(
+            np.asarray(execute(prog, {"x": x_ovf, "w": w_ones}).outputs["energy"])
         )
-    )
-    assert np.isfinite(e_gpu_good)
-    assert abs(e_gpu_good - ref_good) <= 5e-2
+        plan_ovf = synthesize_mixed_precision_plan(
+            prog,
+            {"x": x_ovf, "w": w_ones},
+            target=target,
+            target_energy_tol=1e-2,
+            target_force_tol=1e-2,
+        )
+        assert plan_ovf.recommended_gemm_precision not in ("fp16", "bf16")
+
+        e_gpu_ovf_fp16 = float(
+            np.asarray(
+                gpu_fp16.run({"x": x_ovf, "w": w_ones}, sym_extents={"M": sz})[
+                    "energy"
+                ]
+            )
+        )
+        assert (not np.isfinite(e_gpu_ovf_fp16)) or abs(e_gpu_ovf_fp16 - ref_ovf) > 0.5
+
+        gpu_rec_ovf = compile_and_load(
+            prog,
+            backend="cuda",
+            dynamic_axes=dyn_axes,
+            symbol_order=sym_order,
+            target=target,
+            gemm_precision=plan_ovf.recommended_gemm_precision,
+            cache_dir=tmp_path / "ovf_rec",
+            prefix="mp70_ovf_",
+        )
+        runners.append(gpu_rec_ovf)
+        e_gpu_rec_ovf = float(
+            np.asarray(
+                gpu_rec_ovf.run({"x": x_ovf, "w": w_ones}, sym_extents={"M": sz})[
+                    "energy"
+                ]
+            )
+        )
+        assert np.isfinite(e_gpu_rec_ovf)
+        assert abs(e_gpu_rec_ovf - ref_ovf) <= 1e-2
+
+        # 3. BF16 cancellation case (Ampere+ sm_80 only): BF16 fails on real GPU, recommended passes!
+        if supports_bf16:
+            x_bf16 = np.zeros((sz, sz), dtype=np.float32)
+            x_bf16[:, 0] = 257.0
+            x_bf16[:, 1] = -256.0
+            x_bf16[:, 2] = 65536.0
+            ref_bf16 = float(
+                np.asarray(
+                    execute(prog, {"x": x_bf16, "w": w_ones}).outputs["energy"]
+                )
+            )
+            plan_bf16 = synthesize_mixed_precision_plan(
+                prog,
+                {"x": x_bf16, "w": w_ones},
+                target=target,
+                target_energy_tol=0.5,
+                target_force_tol=0.5,
+            )
+            assert plan_bf16.recommended_gemm_precision == "fp32"
+
+            gpu_bf16 = compile_and_load(
+                prog,
+                backend="cuda",
+                dynamic_axes=dyn_axes,
+                symbol_order=sym_order,
+                target=target,
+                gemm_precision="bf16",
+                cache_dir=tmp_path / "bf16_cancel",
+                prefix="mp70_bf16_",
+            )
+            runners.append(gpu_bf16)
+            e_gpu_bf16 = float(
+                np.asarray(
+                    gpu_bf16.run({"x": x_bf16, "w": w_ones}, sym_extents={"M": sz})[
+                        "energy"
+                    ]
+                )
+            )
+            assert abs(e_gpu_bf16 - ref_bf16) > 0.5  # real GPU BF16 cancels to 0.0!
+
+            e_gpu_rec_bf16 = float(
+                np.asarray(
+                    gpu_rec_cancel.run(
+                        {"x": x_bf16, "w": w_ones}, sym_extents={"M": sz}
+                    )["energy"]
+                )
+            )
+            assert abs(e_gpu_rec_bf16 - ref_bf16) <= 1e-2
+
+        # 4. Positive control: planner recommends FP16, and real GPU FP16 matches reference!
+        rng = np.random.default_rng(2026)
+        x_good = rng.uniform(0.5, 1.5, size=(sz, sz)).astype(np.float32)
+        w_good = rng.uniform(0.01, 0.03, size=(sz, sz)).astype(np.float32)
+        ref_good = float(
+            np.asarray(execute(prog, {"x": x_good, "w": w_good}).outputs["energy"])
+        )
+        plan_good = synthesize_mixed_precision_plan(
+            prog,
+            {"x": x_good, "w": w_good},
+            target=target,
+            target_energy_tol=5e-2,
+            target_force_tol=5e-2,
+        )
+        assert plan_good.recommended_gemm_precision == "fp16"
+        e_gpu_good = float(
+            np.asarray(
+                gpu_fp16.run({"x": x_good, "w": w_good}, sym_extents={"M": sz})[
+                    "energy"
+                ]
+            )
+        )
+        assert np.isfinite(e_gpu_good)
+        assert abs(e_gpu_good - ref_good) <= 5e-2
+    finally:
+        for runner in runners:
+            runner.close()
 
 
 def _make_issue71_radial_mlp(scale: float = 2.3, *, use_src_idx: bool = False):
@@ -773,4 +799,306 @@ def test_issue71_pruned_dst_type_respects_trace_n_atoms_and_full_coverage(
     assert rep.compressed is True
     assert rep.calibration_n_atoms == trace_n_atoms
     assert rep.calibration_n_edges == 37
+
+
+def test_issue70_fp32_gemm_accum_dtype_does_not_mask_fp32_error() -> None:
+    """``gemm_precision='fp32'`` with ``accum_dtype='float64'`` must still contract
+    FP32 GEMMs in FP32 and escalate to ``fp64`` when FP32 GEMM error exceeds tolerance."""
+    i_sp = Index("i", IndexSpace("_mp_fp32_i", "matrix", 4))
+    k_sp = Index("k", IndexSpace("_mp_fp32_k", "matrix", 16))
+    j_sp = Index("j", IndexSpace("_mp_fp32_j", "matrix", 4))
+    x_in = input_tensor("x", TensorSpec((i_sp, k_sp), dtype="float32", role="input"))
+    w_in = input_tensor("w", TensorSpec((k_sp, j_sp), dtype="float32", role="input"))
+    y = einsum("ik,kj->ij", x_in, w_in)
+    scale = broadcast(
+        constant((Fraction(100000, 1),), TensorSpec((), dtype="float32", role="constant")),
+        (i_sp, j_sp),
+        (),
+    )
+    obs = multiply(y, scale)
+    prog = Program({"energy": reduce_sum(y, axes=(0, 1)), "obs": obs})
+
+    # Construct float32 inputs where FP32 vs FP64 dot product differs by ~1e-6,
+    # amplified by 100000 -> ~0.1 error on ``obs`` (far above tol=1e-2).
+    rng = np.random.default_rng(701)
+    x_arr = rng.uniform(0.5, 1.5, size=(4, 16)).astype(np.float32)
+    w_arr = rng.uniform(0.5, 1.5, size=(16, 4)).astype(np.float32)
+    fp32_y = np.einsum("ik,kj->ij", x_arr, w_arr, optimize=False).astype(np.float32)
+    fp64_y = np.einsum(
+        "ik,kj->ij", x_arr.astype(np.float64), w_arr.astype(np.float64), optimize=False
+    ).astype(np.float32)
+    assert float(np.max(np.abs((fp32_y - fp64_y) * 100000.0))) > 1e-2
+
+    # Confirm simulated ("fp32", "float64") preserves FP32 GEMM error on obs.
+    sim_fp32, _, status_fp32 = _eval_program_precision(
+        prog, {"x": x_arr, "w": w_arr}, gemm_precision="fp32", accum_dtype="float64"
+    )
+    assert status_fp32 == "ok" and sim_fp32 is not None
+    assert float(np.max(np.abs(sim_fp32["obs"] - fp64_y * 100000.0))) > 1e-2
+
+    plan = synthesize_mixed_precision_plan(
+        prog,
+        {"x": x_arr, "w": w_arr},
+        target="sm_120",
+        target_energy_tol=1e-2,
+        target_force_tol=1e-2,
+    )
+    assert plan.recommended_gemm_precision == "fp64"
+    assert plan.recommended_accum_dtype == "float64"
+    assert plan.validated is True
+    assert plan.calibration_passed is True
+    assert all(
+        a.recommended_tier == "fp64_accum"
+        for a in plan.op_assignments
+        if a.op == "einsum"
+    )
+
+
+def test_issue70_float64_gemms_preserved_in_fp64() -> None:
+    """Native float64 GEMMs must never be downgraded to fp16/bf16/fp32."""
+    prog = _build_scaled_gemm_energy_program(
+        16, 16, 16, scale_num=1, scale_den=256, dtype="float64"
+    )
+    rng = np.random.default_rng(702)
+    x_f64 = rng.uniform(0.5, 1.5, size=(16, 16)).astype(np.float64)
+    w_f64 = rng.uniform(0.05, 0.15, size=(16, 16)).astype(np.float64)
+
+    plan = synthesize_mixed_precision_plan(
+        prog,
+        {"x": x_f64, "w": w_f64},
+        target="sm_120",
+        target_energy_tol=5e-2,
+        target_force_tol=5e-2,
+    )
+    assert plan.recommended_gemm_precision == "fp64"
+    assert plan.recommended_accum_dtype == "float64"
+    assert plan.validated is True
+    assert plan.calibration_passed is True
+    assert plan.measured_energy_error == 0.0
+    assert all(
+        a.recommended_tier == "fp64_accum"
+        for a in plan.op_assignments
+        if a.op == "einsum"
+    )
+
+
+def test_issue70_incomparable_fp16_and_bf16_gemms_reconcile_assignments() -> None:
+    """When one GEMM is FP16-only (precision) and another is BF16-only (range),
+    global precision must promote to fp32 and reconcile all GEMM assignments."""
+    i_sp = Index("i", IndexSpace("_mp_inc_i", "matrix", 16))
+    k_sp = Index("k", IndexSpace("_mp_inc_k", "matrix", 16))
+    j_sp = Index("j", IndexSpace("_mp_inc_j", "matrix", 16))
+    x1 = input_tensor("x1", TensorSpec((i_sp, k_sp), dtype="float32", role="input"))
+    w1 = input_tensor("w1", TensorSpec((k_sp, j_sp), dtype="float32", role="input"))
+    x2 = input_tensor("x2", TensorSpec((i_sp, k_sp), dtype="float32", role="input"))
+    w2 = input_tensor("w2", TensorSpec((k_sp, j_sp), dtype="float32", role="input"))
+    y1 = einsum("ik,kj->ij", x1, w1)
+    y2 = einsum("ik,kj->ij", x2, w2)
+    scale = constant((Fraction(1, 256),), TensorSpec((), dtype="float32", role="constant"))
+    energy = multiply(reduce_sum(add(y1, y2), axes=(0, 1)), scale)
+    prog = Program({"energy": energy})
+
+    # GEMM 1: cancel_cond=7.0 -> passes FP16 (7*9.77e-4=6.84e-3 <= 1e-2) but fails BF16 (7*7.81e-3=5.47e-2 > 1e-2).
+    x1_arr = np.zeros((16, 16), dtype=np.float32)
+    x1_arr[:, 0] = 4.0
+    x1_arr[:, 1] = -3.0
+    w1_arr = np.zeros((16, 16), dtype=np.float32)
+    w1_arr[:2, :] = 1.0
+
+    # GEMM 2: x2 ~ 68000 overflows FP16 (>65504) but is well-conditioned in BF16 (cancel_cond=1.0).
+    rng = np.random.default_rng(703)
+    x2_arr = rng.uniform(66000.0, 72000.0, size=(16, 16)).astype(np.float32)
+    w2_arr = np.full((16, 16), 1.0 / (16.0 * 68000.0), dtype=np.float32)
+
+    plan = synthesize_mixed_precision_plan(
+        prog,
+        {"x1": x1_arr, "w1": w1_arr, "x2": x2_arr, "w2": w2_arr},
+        target="sm_120",
+        target_energy_tol=4e-2,
+        target_force_tol=4e-2,
+    )
+    assert plan.recommended_gemm_precision == "fp32"
+    assert plan.validated is True
+    assert plan.calibration_passed is True
+    gemm_assigns = [a for a in plan.op_assignments if a.op == "einsum"]
+    assert len(gemm_assigns) == 2
+    assert all(a.recommended_tier == "fp32" for a in gemm_assigns)
+    assert "incompatib" in plan.rationale.lower()
+
+
+def test_issue70_unvalidated_when_eval_fails_or_no_fp_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plans must set ``validated=False`` whenever end-to-end validation could not
+    run (non-arithmetic eval error or no floating-point outputs)."""
+    # 1. Program with no floating-point outputs
+    n_sp = Index("n", IndexSpace("_mp_int_n", "matrix", 4))
+    idx_in = input_tensor("idx", TensorSpec((n_sp,), dtype="int64", role="input"))
+    prog_int = Program({"out": idx_in})
+    plan_int = synthesize_mixed_precision_plan(
+        prog_int,
+        {"idx": np.arange(4, dtype=np.int64)},
+        target="sm_120",
+        target_energy_tol=1e-2,
+        target_force_tol=1e-2,
+    )
+    assert plan_int.validated is False
+    assert plan_int.calibration_passed is False
+    assert "unvalidated" in plan_int.rationale.lower()
+
+    # 2. Non-arithmetic ValueError (e.g. unsupported primitive) classified as eval_error
+    prog_fp = _build_scaled_gemm_energy_program(16, 16, 16, scale_num=1, scale_den=256)
+    rng = np.random.default_rng(704)
+    feeds_fp = {
+        "x": rng.uniform(0.5, 1.5, size=(16, 16)).astype(np.float32),
+        "w": rng.uniform(0.05, 0.15, size=(16, 16)).astype(np.float32),
+    }
+
+    import generative_compiler.tensor.interpreter as interp_mod
+
+    orig_eval = interp_mod._evaluate
+
+    def _boom_unsupported(node, operands, feeds, accumulation_dtype=None):
+        if node.op == "multiply":
+            raise ValueError("unsupported interpreter primitive: mock_op")
+        return orig_eval(node, operands, feeds, accumulation_dtype)
+
+    monkeypatch.setattr(interp_mod, "_evaluate", _boom_unsupported)
+    outs, err_msg, status = _eval_program_precision(
+        prog_fp, feeds_fp, gemm_precision="fp32", accum_dtype="float32"
+    )
+    assert outs is None
+    assert status == "eval_error"
+    assert err_msg is not None and "evaluation error" in err_msg
+
+    # When _eval_program_precision fails on candidate validation (while _run works),
+    # synthesize_mixed_precision_plan must return validated=False!
+    monkeypatch.setattr(interp_mod, "_evaluate", orig_eval)
+    import generative_compiler.mlip.auto_compress as ac_mod
+
+    def _eval_ref_only(program, feeds, *, gemm_precision, accum_dtype):
+        if gemm_precision == "fp64":
+            return {"energy": np.array(1.0, dtype=np.float32)}, None, "ok"
+        return None, "evaluation error: unsupported op", "eval_error"
+
+    monkeypatch.setattr(ac_mod, "_eval_program_precision", _eval_ref_only)
+    plan_unval = synthesize_mixed_precision_plan(
+        prog_fp,
+        feeds_fp,
+        target="sm_120",
+        target_energy_tol=5e-2,
+        target_force_tol=5e-2,
+    )
+    assert plan_unval.validated is False
+    assert plan_unval.calibration_passed is False
+    assert "unvalidated" in plan_unval.rationale.lower()
+
+
+def test_issue71_self_edge_periodic_images_do_not_cancel_force_certification() -> None:
+    """Periodic self-image edges (``trace_n_atoms=1`` or single-atom species)
+    must not cancel ``+dg`` and ``-dg`` to zero and falsely pass certification."""
+    # Direct unit test on self-edges
+    dg = np.array([[0.1, -0.2, 0.3], [0.05, -0.1, 0.2]], dtype=np.float64)
+    f_self = _assemble_atomic_forces(
+        dg,
+        np.array([0, 0], dtype=np.int64),
+        np.array([0, 0], dtype=np.int64),
+        n_atoms=1,
+    )
+    assert f_self.shape == (2, 3)
+    np.testing.assert_allclose(f_self[0], np.sum(dg, axis=0))
+    np.testing.assert_allclose(f_self[1], -np.sum(dg, axis=0))
+
+    # Case A: single-species trace_n_atoms=1 -> all edges are (0, 0) self-edges!
+    energy_fn, rcut = _make_issue71_radial_mlp(scale=2.0)
+    rep_1 = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=1,
+        trace_n_edges=37,
+        target_energy_tol=1.0,
+        target_force_tol=1e-12,
+        candidate_intervals=(8,),
+    )
+    assert rep_1.compressed is False
+    assert rep_1.best_rejected_force_max is not None
+    assert rep_1.best_rejected_force_max > 1e-6
+
+    # Case B: two-species ("O", "H") with trace_n_atoms=2 -> O-O and H-H are self-edges!
+    # Mask cross-species edges to 0 so ONLY self-edges contribute to forces.
+    w1 = np.array([[0.8, -0.6, 0.5, -0.4]], dtype=np.float32)
+    w2 = np.array([[0.6], [-0.5], [0.4], [-0.3]], dtype=np.float32)
+
+    def _same_species_only_mlip(g: EdgeGraphInputs):
+        tr = g.tracer
+        r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-12)
+        x = r / rcut
+        env = (1.0 - x) * (1.0 - x) * (1.0 + 2.0 * x)
+        h = tr.tanh(r[:, None] @ tr.asarray(w1, dtype="float32"))
+        e_rad = (h @ tr.asarray(w2, dtype="float32"))[:, 0] * env
+        same_sp = ((g.dst_type_e == 0) & (g.src_type_e == 0)) | (
+            (g.dst_type_e == 1) & (g.src_type_e == 1)
+        )
+        e_ij = tr.where(same_sp, e_rad, 0.0)
+        atom_e = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, e_ij, axis=0
+        )
+        return tr.sum(atom_e), atom_e
+
+    rep_2 = auto_compress_edge_mlip(
+        _same_species_only_mlip,
+        rcut=rcut,
+        species=("O", "H"),
+        trace_n_atoms=2,
+        trace_n_edges=37,
+        target_energy_tol=1.0,
+        target_force_tol=1e-12,
+        candidate_intervals=(8,),
+    )
+    assert rep_2.compressed is False
+    assert rep_2.best_rejected_force_max is not None
+    assert rep_2.best_rejected_force_max > 1e-6
+
+
+def test_issue71_best_rejected_ranks_by_normalized_tolerance_ratio() -> None:
+    """When multiple candidates fail tolerance, ``best_rejected`` tracks the
+    candidate with the lowest ``max(e_err / e_tol, f_max / f_tol)`` ratio."""
+    energy_fn, rcut = _make_issue71_radial_mlp(scale=2.3)
+    rep_16 = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=11,
+        trace_n_edges=37,
+        target_energy_tol=1e-12,
+        target_force_tol=1.0,
+        candidate_intervals=(16,),
+    )
+    rep_64 = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=11,
+        trace_n_edges=37,
+        target_energy_tol=1e-12,
+        target_force_tol=1.0,
+        candidate_intervals=(64,),
+    )
+    rep_both = auto_compress_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("Ar",),
+        trace_n_atoms=11,
+        trace_n_edges=37,
+        target_energy_tol=1e-12,
+        target_force_tol=1.0,
+        candidate_intervals=(16, 64),
+    )
+    assert rep_both.compressed is False
+    assert rep_16.best_rejected_energy_err is not None
+    assert rep_64.best_rejected_energy_err is not None
+    assert rep_both.best_rejected_energy_err == pytest.approx(
+        min(rep_16.best_rejected_energy_err, rep_64.best_rejected_energy_err), rel=1e-12
+    )
 

@@ -242,6 +242,8 @@ def _assemble_atomic_forces(
     dst_idx: np.ndarray,
     src_idx: np.ndarray,
     n_atoms: int,
+    *,
+    separate_self_images: bool = True,
 ) -> np.ndarray:
     """Assemble signed conservative atomic forces from directed edge gradients.
 
@@ -251,12 +253,39 @@ def _assemble_atomic_forces(
     ``F[i] = sum_{e: dst[e] == i} edge_grad[e] - sum_{e: src[e] == i} edge_grad[e]``.
     Applies to both ``include_src_idx=True`` and ``include_src_idx=False`` and
     uses ``np.add.at`` so repeated atom indices accumulate properly.
+
+    When ``separate_self_images=True`` (the default for calibration error
+    certification), any periodic self-image edge with ``dst_idx[e] == src_idx[e]``
+    (e.g. ``trace_n_atoms == 1`` or a single-atom species in a multi-species
+    calibration graph) scatters ``+edge_grad[e]`` onto the home-cell atom
+    ``dst_idx[e]`` and ``-edge_grad[e]`` onto a dedicated virtual periodic-image
+    atom slot so home-cell and periodic-image endpoints do not falsely cancel
+    each other to zero. When no self-edges exist, the output has exact shape
+    ``(n_atoms, *edge_grad.shape[1:])``.
     """
     g = np.asarray(edge_grad, dtype=np.float64)
-    forces = np.zeros((int(n_atoms), *g.shape[1:]), dtype=np.float64)
-    if g.shape[0] > 0:
-        np.add.at(forces, np.asarray(dst_idx, dtype=np.int64), g)
-        np.add.at(forces, np.asarray(src_idx, dtype=np.int64), -g)
+    n_at = int(n_atoms)
+    if g.shape[0] == 0:
+        return np.zeros((n_at, *g.shape[1:]), dtype=np.float64)
+    dst_arr = np.asarray(dst_idx, dtype=np.int64)
+    src_arr = np.asarray(src_idx, dtype=np.int64)
+    self_mask = dst_arr == src_arr
+    if separate_self_images and bool(np.any(self_mask)):
+        # Route the -g reaction of periodic self-image edges to virtual image
+        # atom slots beyond [0, n_atoms) so self-edges never cancel to zero.
+        unique_self = np.unique(dst_arr[self_mask])
+        slot_by_atom = {int(a): n_at + k for k, a in enumerate(unique_self.tolist())}
+        src_eff = src_arr.copy()
+        for e_idx in np.flatnonzero(self_mask):
+            src_eff[e_idx] = slot_by_atom[int(dst_arr[e_idx])]
+        forces = np.zeros((n_at + len(unique_self), *g.shape[1:]), dtype=np.float64)
+        np.add.at(forces, dst_arr, g)
+        np.add.at(forces, src_eff, -g)
+        return forces
+
+    forces = np.zeros((n_at, *g.shape[1:]), dtype=np.float64)
+    np.add.at(forces, dst_arr, g)
+    np.add.at(forces, src_arr, -g)
     return forces
 
 
@@ -497,17 +526,25 @@ def _eval_einsum_simulated(
 ) -> np.ndarray | None:
     """Simulate a single ``einsum`` or ``grouped_einsum`` under ``gemm_precision``.
 
-    Low-precision GEMM modes (``fp16``, ``bf16``) round EVERY floating-point
-    operand to the target storage format before contracting in FP32 (matching
-    Tensor Core operand conversion + FP32 accumulation). Returns ``None`` if any
-    operand or contraction output overflows or becomes non-finite.
+    Native ``float64`` GEMM nodes are always preserved in FP64 (matching the
+    CUDA backend's ``use_lowp_step = use_lowp_gemm and not step_is_f64``
+    policy). For non-``float64`` GEMMs, low-precision modes (``fp16``, ``bf16``)
+    round EVERY floating-point operand to the target storage format before
+    contracting in FP32, while ``gemm_precision="fp32"`` ALWAYS contracts in
+    FP32 (keeping ``accum_dtype="float64"`` scoped to reductions rather than
+    silently upgrading FP32 GEMMs to FP64). Returns ``None`` if any operand or
+    contraction output overflows or becomes non-finite.
     """
+    del accum_dtype  # Scoped to reduction ops; GEMM precision controls contraction dtype.
     a = node.attrs
     is_grouped = node.op == "grouped_einsum"
     float_ops = operands[:2] if is_grouped else operands
 
-    # Screen & round every floating-point operand to the proposed storage format.
-    fmt_max = _format_limits(gemm_precision)[0] if gemm_precision != "fp64" else math.inf
+    # Native float64 GEMMs are never downgraded to FP16/BF16/FP32.
+    eff_prec = "fp64" if node.spec.dtype == "float64" else gemm_precision
+
+    # Screen & round every floating-point operand to the effective storage format.
+    fmt_max = _format_limits(eff_prec)[0] if eff_prec != "fp64" else math.inf
     rounded_ops: list[np.ndarray] = []
     for op in float_ops:
         op64 = np.asarray(op, dtype=np.float64)
@@ -515,19 +552,13 @@ def _eval_einsum_simulated(
             return None
         if op64.size > 0 and float(np.max(np.abs(op64))) > fmt_max:
             return None
-        q = _round_to_precision(op, gemm_precision)
+        q = _round_to_precision(op, eff_prec)
         if not np.isfinite(q).all():
             return None
         rounded_ops.append(q)
 
-    # Tensor Core FP16/BF16 GEMMs accumulate in FP32; higher precision modes
-    # respect ``accum_dtype`` and the node's own precision.
-    if gemm_precision in ("fp16", "bf16"):
-        contract_dt = np.dtype(np.float32)
-    elif gemm_precision == "fp64" or accum_dtype == "float64" or node.spec.dtype == "float64":
-        contract_dt = np.dtype(np.float64)
-    else:
-        contract_dt = np.dtype(np.float32)
+    # FP16/BF16/FP32 GEMMs contract in FP32; only FP64 GEMMs contract in FP64.
+    contract_dt = np.dtype(np.float64) if eff_prec == "fp64" else np.dtype(np.float32)
 
     coeff = contract_dt.type(float(Fraction(*a["coefficient"])))
     try:
@@ -680,14 +711,38 @@ def _screen_gemm_format(
     )
 
 
+_EvalStatus = typing.Literal["ok", "arithmetic", "eval_error"]
+
+_ARITHMETIC_VALUE_ERROR_MARKERS: tuple[str, ...] = (
+    "non-finite",
+    "overflow",
+    "divide",
+    "division",
+    "sqrt",
+    "negative",
+    "domain",
+    "singular",
+    "positive definite",
+    "not positive",
+    "nan",
+    "inf",
+)
+
+
 def _eval_program_precision(
     program: Program,
     feeds: typing.Mapping[str, np.ndarray],
     *,
     gemm_precision: str,
     accum_dtype: str,
-) -> tuple[dict[str, np.ndarray] | None, str | None]:
-    """Execute ``program`` end-to-end with simulated ``(gemm_precision, accum_dtype)``."""
+) -> tuple[dict[str, np.ndarray] | None, str | None, _EvalStatus]:
+    """Execute ``program`` end-to-end with simulated ``(gemm_precision, accum_dtype)``.
+
+    Distinguishes genuine arithmetic failures (``"arithmetic"``: overflow,
+    non-finite values, domain errors) from structural/unsupported-op evaluation
+    failures (``"eval_error"``) so callers never misreport an unrun validation
+    as an arithmetic escalation or a validated plan.
+    """
     from generative_compiler.tensor.interpreter import _evaluate as _interp_eval
 
     values: dict[typing.Any, np.ndarray] = {}
@@ -712,6 +767,7 @@ def _eval_program_precision(
                         return (
                             None,
                             f"non-finite or overflow at {names[node]} ({node.op}) in {gemm_precision}",
+                            "arithmetic",
                         )
                 elif (
                     node.op == "reduce"
@@ -726,10 +782,30 @@ def _eval_program_precision(
                     value = np.asarray(red64, dtype=node.spec.dtype)
                 else:
                     value = np.asarray(_interp_eval(node, op_vals, feeds, None))
-            except (FloatingPointError, OverflowError, ValueError) as exc:
+            except (FloatingPointError, OverflowError) as exc:
                 return (
                     None,
                     f"non-finite arithmetic at {names[node]} ({node.op}) in {gemm_precision}: {exc}",
+                    "arithmetic",
+                )
+            except ValueError as exc:
+                msg_low = str(exc).lower()
+                if any(tok in msg_low for tok in _ARITHMETIC_VALUE_ERROR_MARKERS):
+                    return (
+                        None,
+                        f"arithmetic domain error at {names[node]} ({node.op}) in {gemm_precision}: {exc}",
+                        "arithmetic",
+                    )
+                return (
+                    None,
+                    f"evaluation error at {names[node]} ({node.op}): {exc}",
+                    "eval_error",
+                )
+            except Exception as exc:
+                return (
+                    None,
+                    f"evaluation error at {names[node]} ({node.op}): {exc}",
+                    "eval_error",
                 )
             if (
                 np.issubdtype(value.dtype, np.floating)
@@ -738,9 +814,10 @@ def _eval_program_precision(
                 return (
                     None,
                     f"non-finite tensor at {names[node]} ({node.op}) in {gemm_precision}",
+                    "arithmetic",
                 )
             values[node] = value
-    return {name: values[nd] for name, nd in program.outputs.items()}, None
+    return {name: values[nd] for name, nd in program.outputs.items()}, None, "ok"
 
 
 def _validate_policy_outputs(
@@ -915,10 +992,16 @@ def synthesize_mixed_precision_plan(
     out_vals = {name: val_map[nd] for name, nd in program.outputs.items()}
 
     # Compute an FP64-accumulated reference for end-to-end precision validation.
-    ref_outs_f64, _ = _eval_program_precision(
+    ref_outs_f64, ref_err_msg, _ref_err_kind = _eval_program_precision(
         program, feeds_dict, gemm_precision="fp64", accum_dtype="float64"
     )
+    ref_valid = ref_outs_f64 is not None
     ref_outs = ref_outs_f64 if ref_outs_f64 is not None else out_vals
+    has_fp_outputs = any(
+        np.issubdtype(arr.dtype, np.floating)
+        or np.issubdtype(arr.dtype, np.complexfloating)
+        for arr in ref_outs.values()
+    )
 
     energy_val = (
         float(ref_energy)
@@ -1012,60 +1095,75 @@ def synthesize_mixed_precision_plan(
             )
             cond = max(cond, cancel_cond)
 
-            fp16_ok, fp16_msg, _ = _screen_gemm_format(
-                nd,
-                op_vals,
-                "fp16",
-                ref_out_f64=ref_c64,
-                cancel_cond=cancel_cond,
-                out_scale=out_scale,
-                eff_tol=eff_tol,
-            )
-            bf16_ok, bf16_msg, _ = (
-                _screen_gemm_format(
+            if nd.spec.dtype == "float64":
+                # Native float64 GEMMs are preserved in FP64 (matches CUDA
+                # backend policy: use_lowp_step = use_lowp_gemm and not step_is_f64).
+                gemm_all_fp16_ok = False
+                gemm_all_bf16_ok = False
+                tier: PrecisionTier = "fp64_accum"
+                needs_fp64_accum = True
+                reason = (
+                    f"Native float64 GEMM preserved in FP64 "
+                    f"(cancel_cond={cancel_cond:.1f})."
+                )
+            else:
+                fp16_ok, fp16_msg, _ = _screen_gemm_format(
                     nd,
                     op_vals,
-                    "bf16",
+                    "fp16",
                     ref_out_f64=ref_c64,
                     cancel_cond=cancel_cond,
                     out_scale=out_scale,
                     eff_tol=eff_tol,
                 )
-                if supports_bf16
-                else (
-                    False,
-                    f"BF16 Tensor Cores unsupported on {tinfo.architecture}",
-                    math.inf,
+                bf16_ok, bf16_msg, _ = (
+                    _screen_gemm_format(
+                        nd,
+                        op_vals,
+                        "bf16",
+                        ref_out_f64=ref_c64,
+                        cancel_cond=cancel_cond,
+                        out_scale=out_scale,
+                        eff_tol=eff_tol,
+                    )
+                    if supports_bf16
+                    else (
+                        False,
+                        f"BF16 Tensor Cores unsupported on {tinfo.architecture}",
+                        math.inf,
+                    )
                 )
-            )
-            fp32_ok, fp32_msg, _ = _screen_gemm_format(
-                nd,
-                op_vals,
-                "fp32",
-                ref_out_f64=ref_c64,
-                cancel_cond=cancel_cond,
-                out_scale=out_scale,
-                eff_tol=eff_tol,
-            )
-            gemm_all_fp16_ok = gemm_all_fp16_ok and fp16_ok
-            gemm_all_bf16_ok = gemm_all_bf16_ok and bf16_ok
+                fp32_ok, fp32_msg, _ = _screen_gemm_format(
+                    nd,
+                    op_vals,
+                    "fp32",
+                    ref_out_f64=ref_c64,
+                    cancel_cond=cancel_cond,
+                    out_scale=out_scale,
+                    eff_tol=eff_tol,
+                )
+                gemm_all_fp16_ok = gemm_all_fp16_ok and fp16_ok
+                gemm_all_bf16_ok = gemm_all_bf16_ok and bf16_ok
 
-            if fp16_ok:
-                tier: PrecisionTier = "fp16_tc"
-                reason = fp16_msg
-            elif bf16_ok:
-                tier = "bf16_tc"
-                reason = f"FP16 rejected ({fp16_msg}); {bf16_msg}"
-            elif fp32_ok and nd.spec.dtype != "float64":
-                tier = "fp32"
-                reason = f"FP16 rejected ({fp16_msg}); BF16 rejected ({bf16_msg}); {fp32_msg}"
-            else:
-                tier = "fp64_accum"
-                needs_fp64_accum = True
-                reason = (
-                    f"High-condition/high-precision GEMM requires FP64 "
-                    f"(FP32 rejected: {fp32_msg}; cancel_cond={cancel_cond:.1f})."
-                )
+                if fp16_ok:
+                    tier = "fp16_tc"
+                    reason = fp16_msg
+                elif bf16_ok:
+                    tier = "bf16_tc"
+                    reason = f"FP16 rejected ({fp16_msg}); {bf16_msg}"
+                elif fp32_ok:
+                    tier = "fp32"
+                    reason = (
+                        f"FP16 rejected ({fp16_msg}); BF16 rejected ({bf16_msg}); "
+                        f"{fp32_msg}"
+                    )
+                else:
+                    tier = "fp64_accum"
+                    needs_fp64_accum = True
+                    reason = (
+                        f"High-condition/high-precision GEMM requires FP64 "
+                        f"(FP32 rejected: {fp32_msg}; cancel_cond={cancel_cond:.1f})."
+                    )
             gemm_tiers.append(tier)
             if is_global_reduction and tier != "fp64_accum":
                 if cond * _EPS_FP32 > eff_tol * 0.25 or nd.spec.dtype == "float64":
@@ -1099,18 +1197,31 @@ def synthesize_mixed_precision_plan(
             )
         )
 
+    cross_gemm_note: str | None = None
     if any(t == "fp64_accum" for t in gemm_tiers):
         init_gemm: typing.Literal["fp16", "bf16", "fp32", "fp64"] = "fp64"
-    elif gemm_tiers and all(t == "fp16_tc" for t in gemm_tiers):
+    elif gemm_tiers and gemm_all_fp16_ok and all(t == "fp16_tc" for t in gemm_tiers):
         init_gemm = "fp16"
     elif (
         gemm_tiers
         and supports_bf16
+        and gemm_all_bf16_ok
         and all(t in ("fp16_tc", "bf16_tc") for t in gemm_tiers)
     ):
         init_gemm = "bf16"
     else:
         init_gemm = "fp32"
+        if (
+            gemm_tiers
+            and all(t in ("fp16_tc", "bf16_tc") for t in gemm_tiers)
+            and not gemm_all_fp16_ok
+            and not gemm_all_bf16_ok
+        ):
+            cross_gemm_note = (
+                "Cross-GEMM FP16/BF16 incompatibility: no single low-precision "
+                "format satisfies every GEMM (FP16 mantissa vs BF16 dynamic range); "
+                "promoted global GEMM precision to fp32"
+            )
     init_accum: typing.Literal["float32", "float64"] = (
         "float64" if needs_fp64_accum else "float32"
     )
@@ -1138,81 +1249,118 @@ def synthesize_mixed_precision_plan(
             candidates.append(("fp32", "float64"))
     candidates.append(("fp64", "float64"))
 
-    chosen_gemm: typing.Literal["fp16", "bf16", "fp32", "fp64"] = "fp64"
-    chosen_accum: typing.Literal["float32", "float64"] = "float64"
+    chosen_gemm: typing.Literal["fp16", "bf16", "fp32", "fp64"] = init_gemm
+    chosen_accum: typing.Literal["float32", "float64"] = init_accum
+    did_validate = False
     cal_passed = False
+    validation_abort_reason: str | None = None
     measured_e_err: float | None = None
     measured_f_err: float | None = None
     measured_max_err: float | None = None
     measured_out_errs: tuple[tuple[str, float], ...] = ()
     escalation_notes: list[str] = []
 
-    for cand_gemm, cand_accum in candidates:
-        sim_outs, sim_err = _eval_program_precision(
-            program,
-            feeds_dict,
-            gemm_precision=cand_gemm,
-            accum_dtype=cand_accum,
+    if not ref_valid:
+        validation_abort_reason = (
+            f"FP64 reference evaluation could not run ({ref_err_msg})"
         )
-        if sim_outs is None:
-            escalation_notes.append(f"{cand_gemm}/{cand_accum} rejected ({sim_err})")
-            continue
-        passed, e_err, f_err, m_err, out_errs, fail_reasons = _validate_policy_outputs(
-            sim_outs,
-            ref_outs,
-            target_energy_tol=float(target_energy_tol),
-            target_force_tol=float(target_force_tol),
-            feeds=feeds_dict,
-            calibration_dst_idx=calibration_dst_idx,
-            calibration_src_idx=calibration_src_idx,
-            calibration_n_atoms=calibration_n_atoms,
+    elif not has_fp_outputs:
+        validation_abort_reason = (
+            "program has no floating-point outputs to validate on calibration feeds"
         )
-        if passed:
-            chosen_gemm = cand_gemm
-            chosen_accum = cand_accum
-            cal_passed = True
+    else:
+        chosen_gemm = "fp64"
+        chosen_accum = "float64"
+        for cand_gemm, cand_accum in candidates:
+            sim_outs, sim_err, sim_status = _eval_program_precision(
+                program,
+                feeds_dict,
+                gemm_precision=cand_gemm,
+                accum_dtype=cand_accum,
+            )
+            if sim_status == "eval_error":
+                # Non-arithmetic evaluation error (e.g. unsupported primitive):
+                # abort validation and mark the plan explicitly unvalidated.
+                did_validate = False
+                cal_passed = False
+                chosen_gemm = init_gemm
+                chosen_accum = init_accum
+                validation_abort_reason = (
+                    f"simulated evaluation could not run at {cand_gemm}/{cand_accum} "
+                    f"({sim_err})"
+                )
+                break
+            if sim_outs is None:
+                did_validate = True
+                escalation_notes.append(f"{cand_gemm}/{cand_accum} rejected ({sim_err})")
+                continue
+            did_validate = True
+            passed, e_err, f_err, m_err, out_errs, fail_reasons = (
+                _validate_policy_outputs(
+                    sim_outs,
+                    ref_outs,
+                    target_energy_tol=float(target_energy_tol),
+                    target_force_tol=float(target_force_tol),
+                    feeds=feeds_dict,
+                    calibration_dst_idx=calibration_dst_idx,
+                    calibration_src_idx=calibration_src_idx,
+                    calibration_n_atoms=calibration_n_atoms,
+                )
+            )
+            if passed:
+                chosen_gemm = cand_gemm
+                chosen_accum = cand_accum
+                cal_passed = True
+                measured_e_err = e_err
+                measured_f_err = f_err
+                measured_max_err = m_err
+                measured_out_errs = out_errs
+                break
+            escalation_notes.append(
+                f"{cand_gemm}/{cand_accum} rejected ({'; '.join(fail_reasons)})"
+            )
+            # Keep the last measured errors in case all candidates fail.
             measured_e_err = e_err
             measured_f_err = f_err
             measured_max_err = m_err
             measured_out_errs = out_errs
-            break
-        escalation_notes.append(
-            f"{cand_gemm}/{cand_accum} rejected ({'; '.join(fail_reasons)})"
-        )
-        # Keep the last measured errors in case all candidates fail.
-        measured_e_err = e_err
-        measured_f_err = f_err
-        measured_max_err = m_err
-        measured_out_errs = out_errs
 
-    # Keep per-operator GEMM tiers consistent with any end-to-end escalation.
+    # Always reconcile per-operator GEMM tiers so no GEMM assignment stays below
+    # the final global GEMM precision (whether due to escalation or cross-GEMM
+    # FP16/BF16 incompatibility).
     final_gemm_tier = _GEMM_PRECISION_TO_TIER[chosen_gemm]
-    if (
-        chosen_gemm != init_gemm or chosen_accum != init_accum
-    ) and escalation_notes:
-        esc_summary = "; ".join(escalation_notes)
-        updated_assignments: list[OpPrecisionAssignment] = []
-        for a_item in assignments:
-            if (
-                a_item.op in ("einsum", "grouped_einsum")
-                and _TIER_RANK[a_item.recommended_tier] < _TIER_RANK[final_gemm_tier]
-            ):
-                updated_assignments.append(
-                    OpPrecisionAssignment(
-                        op=a_item.op,
-                        node_name=a_item.node_name,
-                        shape=a_item.shape,
-                        adjoint_condition=a_item.adjoint_condition,
-                        recommended_tier=final_gemm_tier,
-                        reason=(
-                            f"Escalated from {a_item.recommended_tier} to {final_gemm_tier} "
-                            f"after end-to-end calibration check ({esc_summary})."
-                        ),
-                    )
+    reconcile_reasons: list[str] = []
+    if cross_gemm_note:
+        reconcile_reasons.append(cross_gemm_note)
+    if escalation_notes:
+        reconcile_reasons.append("; ".join(escalation_notes))
+    reconcile_summary = (
+        "; ".join(reconcile_reasons)
+        if reconcile_reasons
+        else f"aligned with global GEMM precision {chosen_gemm}"
+    )
+    reconciled_assignments: list[OpPrecisionAssignment] = []
+    for a_item in assignments:
+        if (
+            a_item.op in ("einsum", "grouped_einsum")
+            and _TIER_RANK[a_item.recommended_tier] < _TIER_RANK[final_gemm_tier]
+        ):
+            reconciled_assignments.append(
+                OpPrecisionAssignment(
+                    op=a_item.op,
+                    node_name=a_item.node_name,
+                    shape=a_item.shape,
+                    adjoint_condition=a_item.adjoint_condition,
+                    recommended_tier=final_gemm_tier,
+                    reason=(
+                        f"Reconciled from {a_item.recommended_tier} to {final_gemm_tier} "
+                        f"({reconcile_summary})."
+                    ),
                 )
-            else:
-                updated_assignments.append(a_item)
-        assignments = updated_assignments
+            )
+        else:
+            reconciled_assignments.append(a_item)
+    assignments = reconciled_assignments
 
     err_parts: list[str] = []
     if measured_e_err is not None:
@@ -1226,21 +1374,27 @@ def synthesize_mixed_precision_plan(
     if not err_parts and measured_max_err is not None:
         err_parts.append(f"max_out_err={measured_max_err:.2e}")
     err_summary = ", ".join(err_parts) if err_parts else "no floating-point outputs"
-    if cal_passed:
-        esc_prefix = (
-            f"Escalated ({'; '.join(escalation_notes)}) -> "
-            if escalation_notes
-            else ""
-        )
+    prefix_parts: list[str] = []
+    if cross_gemm_note:
+        prefix_parts.append(cross_gemm_note)
+    if escalation_notes:
+        prefix_parts.append(f"Escalated ({'; '.join(escalation_notes)})")
+    rationale_prefix = f"{'; '.join(prefix_parts)} -> " if prefix_parts else ""
+    if not did_validate:
         rationale = (
-            f"{esc_prefix}End-to-end calibration validated {chosen_gemm}/{chosen_accum} "
+            f"{rationale_prefix}Unvalidated heuristic plan {chosen_gemm}/{chosen_accum}: "
+            f"{validation_abort_reason}."
+        )
+    elif cal_passed:
+        rationale = (
+            f"{rationale_prefix}End-to-end calibration validated {chosen_gemm}/{chosen_accum} "
             f"on supplied feeds ({err_summary}; empirical calibration agreement, not a "
             f"uniform bound over unseen inputs)."
         )
     else:
         rationale = (
-            f"End-to-end calibration FAILED even at {chosen_gemm}/{chosen_accum} "
-            f"({'; '.join(escalation_notes)}; {err_summary})."
+            f"{rationale_prefix}End-to-end calibration FAILED even at "
+            f"{chosen_gemm}/{chosen_accum} ({err_summary})."
         )
 
     return MixedPrecisionPlan(
@@ -1251,8 +1405,8 @@ def synthesize_mixed_precision_plan(
         recommended_accum_dtype=chosen_accum,
         max_adjoint_condition=float(max_cond),
         op_assignments=tuple(assignments),
-        validated=True,
-        calibration_passed=cal_passed,
+        validated=did_validate,
+        calibration_passed=did_validate and cal_passed,
         measured_energy_error=measured_e_err,
         measured_force_error=measured_f_err,
         measured_max_output_error=measured_max_err,
@@ -1439,6 +1593,7 @@ def auto_compress_edge_mlip(
         | None
     ) = None
     best_rejected: tuple[float, float, float, float, float] | None = None
+    best_rejected_score: float = math.inf
     last_reason = "No compressible 1D radial subgraph detected in program."
 
     for n_int in valid_intervals:
@@ -1513,8 +1668,12 @@ def auto_compress_edge_mlip(
             )
             break
 
-        if best_rejected is None or f_max < best_rejected[2]:
+        e_ratio = e_err / target_energy_tol if target_energy_tol > 0.0 else math.inf
+        f_ratio = f_max / target_force_tol if target_force_tol > 0.0 else math.inf
+        rej_score = max(e_ratio, f_ratio)
+        if best_rejected is None or rej_score < best_rejected_score:
             best_rejected = (e_err, f_rmse, f_max, eg_rmse, eg_max)
+            best_rejected_score = rej_score
         last_reason = (
             f"n_intervals={n_int} (step={step:.4f}A): |dE|/at={e_err:.2e} "
             f"(tol={target_energy_tol:.2e}), F_atom_max={f_max:.2e} "
