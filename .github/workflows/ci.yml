@@ -11,12 +11,26 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Cancel superseded runs on PR branches while preserving main and merge-group runs.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.13"]
+    env:
+      # Isolate per-runner native JIT and sccache directories for GitHub Actions caching
+      # and avoid BLAS/OpenMP thread oversubscription across pytest-xdist workers.
+      GENERATIVE_COMPILER_JIT_CACHE_DIR: ${{ runner.temp }}/gc-jit-cache
+      GENERATIVEQC_JIT_SCCACHE_ROOT: ${{ runner.temp }}/gc-sccache-jit
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -25,31 +39,48 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-suffix: core-py${{ matrix.python-version }}
+
       - name: Install package and dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+        run: uv pip install --system -e ".[dev]"
 
       - name: Ruff lint check
+        if: matrix.python-version == '3.13'
         run: ruff check python tests docs tools
 
       - name: Pyright static type check
+        if: matrix.python-version == '3.13'
         run: pyright
 
       - name: Repository hygiene, wheel assets, and compiler boundaries
+        if: matrix.python-version == '3.13'
         run: |
           python tools/check_repo_hygiene.py
           python tools/check_wheel_jit_assets.py
           python tools/check_compiler_boundaries.py
 
+      - name: Cache native JIT and sccache artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/gc-jit-cache
+            ${{ runner.temp }}/gc-sccache-jit
+          key: native-jit-${{ runner.os }}-core-py${{ matrix.python-version }}-${{ hashFiles('python/generative_compiler/tensor/*.py', 'python/generative_compiler/common/compiler_cache.py', 'src/tensor/**', 'include/**') }}
+          restore-keys: |
+            native-jit-${{ runner.os }}-core-py${{ matrix.python-version }}-
+
       - name: Run full standalone test suite (Python 3.11)
         if: matrix.python-version != '3.13'
-        run: pytest -n auto -q
+        run: pytest -n auto --dist worksteal -q
 
       - name: Run full standalone test suite with coverage (Python 3.13)
         if: matrix.python-version == '3.13'
         run: |
-          pytest -n auto -q \
+          pytest -n auto --dist worksteal -q \
             --cov=generative_compiler \
             --cov-branch \
             --cov-report=xml:coverage-python-core.xml \
@@ -66,6 +97,13 @@ jobs:
 
   frontend-tests:
     runs-on: ubuntu-latest
+    env:
+      GENERATIVE_COMPILER_JIT_CACHE_DIR: ${{ runner.temp }}/gc-jit-cache
+      GENERATIVEQC_JIT_SCCACHE_ROOT: ${{ runner.temp }}/gc-sccache-jit
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -74,12 +112,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-suffix: frontend-py3.12
+
       - name: Install CPU PyTorch, JAX, and package
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install jax jaxlib
-          python -m pip install -e ".[dev]"
+          uv pip install --system --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install --system jax jaxlib -e ".[dev]"
 
       - name: Verify frontend imports and torch.compile backend registration
         run: |
@@ -92,9 +134,19 @@ jobs:
           assert "generative_compiler" in backends, f"backend missing: {backends}"
           PYEOF
 
+      - name: Cache native JIT and sccache artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/gc-jit-cache
+            ${{ runner.temp }}/gc-sccache-jit
+          key: native-jit-${{ runner.os }}-frontend-py3.12-${{ hashFiles('python/generative_compiler/tensor/*.py', 'python/generative_compiler/common/compiler_cache.py', 'src/tensor/**', 'include/**') }}
+          restore-keys: |
+            native-jit-${{ runner.os }}-frontend-py3.12-
+
       - name: Run PyTorch and JAX frontend regression suites with coverage
         run: |
-          python -m pytest -q -rs \
+          python -m pytest -n auto --dist worksteal -q -rs \
             --cov=generative_compiler \
             --cov-branch \
             --cov-report=xml:coverage-python-frontend.xml \
@@ -146,8 +198,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-suffix: ast-grep-py3.12
+          cache-dependency-glob: .github/workflows/ci.yml
+
       - name: Install ast-grep-cli
-        run: python -m pip install "ast-grep-cli==0.50.0"
+        run: uv pip install --system "ast-grep-cli==0.50.0"
 
       - name: Test ast-grep rules
         run: ast-grep test --config sgconfig.yml --skip-snapshot-tests
@@ -165,10 +224,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-suffix: docs-py3.12
+
       - name: Install package and docs dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[docs]"
+        run: uv pip install --system -e ".[docs]"
 
       - name: Build Sphinx documentation (warnings as errors)
         env:
