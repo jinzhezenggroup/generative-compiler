@@ -136,16 +136,30 @@ def _build_five_layer_mincut_fixture(
     return grad_prog, dyn_axes, sym_order, idx_targets
 
 
-def _cuda_gpu_available() -> bool:
+def _detect_cuda_device() -> tuple[str, int, int] | None:
+    """Lazily probe CUDA GPU availability and compute capability at test runtime."""
     if _find_nvcc() is None:
-        return False
+        return None
     try:
         cudart = ctypes.CDLL("libcudart.so")
         cnt = ctypes.c_int(0)
-        rc = cudart.cudaGetDeviceCount(ctypes.byref(cnt))
-        return rc == 0 and cnt.value > 0
+        if cudart.cudaGetDeviceCount(ctypes.byref(cnt)) != 0 or cnt.value <= 0:
+            return None
+        dev = ctypes.c_int(0)
+        if cudart.cudaGetDevice(ctypes.byref(dev)) != 0:
+            return None
+        maj = ctypes.c_int(0)
+        minor = ctypes.c_int(0)
+        # cudaDevAttrComputeCapabilityMajor = 75, Minor = 76
+        if (
+            cudart.cudaDeviceGetAttribute(ctypes.byref(maj), 75, dev.value) == 0
+            and cudart.cudaDeviceGetAttribute(ctypes.byref(minor), 76, dev.value) == 0
+            and maj.value > 0
+        ):
+            return f"sm_{maj.value}{minor.value}", int(maj.value), int(minor.value)
     except OSError:
-        return False
+        return None
+    return None
 
 
 def test_same_graph_two_extents_selects_baseline_then_min_cut() -> None:
@@ -176,9 +190,15 @@ def test_same_graph_two_extents_selects_baseline_then_min_cut() -> None:
 
     # Choose a fixed workspace budget that fits baseline@small and min_cut@large
     # but is smaller than baseline@large.
-    budget = (mc_large.required_workspace_bytes + base_large.required_workspace_bytes) // 2
+    budget = (
+        mc_large.required_workspace_bytes + base_large.required_workspace_bytes
+    ) // 2
     assert base_small.required_workspace_bytes <= budget
-    assert mc_large.required_workspace_bytes <= budget < base_large.required_workspace_bytes
+    assert (
+        mc_large.required_workspace_bytes
+        <= budget
+        < base_large.required_workspace_bytes
+    )
 
     sel_small = budgeted.select(small_ext, workspace_budget_bytes=budget)
     assert sel_small.selected_variant == "baseline"
@@ -305,7 +325,9 @@ def test_dynamic_shape_changes_incumbent_preservation_and_graph_cache_keys() -> 
     large_ext = {"N": 500, "E": 50_000}
     huge_ext = {"N": 2_000, "E": 500_000}
 
-    base_large = budgeted.estimate(large_ext, variant="baseline").required_workspace_bytes
+    base_large = budgeted.estimate(
+        large_ext, variant="baseline"
+    ).required_workspace_bytes
     mc_large = budgeted.estimate(large_ext, variant="min_cut").required_workspace_bytes
     budget = (base_large + mc_large) // 2
 
@@ -625,38 +647,393 @@ def test_select_dynamic_cuda_variant_rejects_invalid_budget() -> None:
             {"N": 5, "E": 13},
             workspace_budget_bytes=True,  # type: ignore[arg-type]
         )
+    # 64-bit bounds and strict non-bool/non-float validation.
+    with pytest.raises(ValueError, match="non-negative integer"):
+        estimate_dynamic_cuda_workspace(
+            bundle,
+            {"N": True, "E": 13},  # type: ignore[dict-item]
+        )
+    with pytest.raises(ValueError, match="non-negative integer"):
+        estimate_dynamic_cuda_workspace(
+            bundle,
+            {"N": 5.5, "E": 13},  # type: ignore[dict-item]
+        )
+    with pytest.raises(ValueError, match="Missing bound extents"):
+        estimate_dynamic_cuda_workspace(bundle, {"N": 5})
+    with pytest.raises(ValueError, match="must be in"):
+        estimate_dynamic_cuda_workspace(bundle, {"N": 1 << 63, "E": 13})
+    with pytest.raises(ValueError, match=r"in \[0,"):
+        estimate_dynamic_cuda_workspace(
+            bundle, {"N": 5, "E": 13}, workspace_budget_bytes=1 << 64
+        )
 
 
-def _detect_cuda_arch() -> str:
-    try:
-        cudart = ctypes.CDLL("libcudart.so")
-        dev = ctypes.c_int(0)
-        if cudart.cudaGetDevice(ctypes.byref(dev)) != 0:
-            return "sm_80"
-        maj = ctypes.c_int(0)
-        minor = ctypes.c_int(0)
-        # cudaDevAttrComputeCapabilityMajor = 75, Minor = 76
-        if (
-            cudart.cudaDeviceGetAttribute(ctypes.byref(maj), 75, dev.value) == 0
-            and cudart.cudaDeviceGetAttribute(ctypes.byref(minor), 76, dev.value) == 0
-            and maj.value > 0
-        ):
-            return f"sm_{maj.value}{minor.value}"
-    except OSError:
-        pass
-    return "sm_80"
+def test_emitted_cuda_prepare_is_pre_mutation_safe_and_overflow_guarded() -> None:
+    """Fix #1, #2, #6: cuda_prepare computes scratches in locals, guards overflows, and checks budget before mutating ctx."""
+    grad_prog, dyn_axes, sym_order, idx_targets = _build_five_layer_mincut_fixture()
+    bundle = compile_dynamic_program(
+        grad_prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        index_target_symbols=idx_targets,
+        target="sm_80",
+        gemm_precision="bf16",
+    )
+    assert isinstance(bundle, CudaResidentDynamicBundle)
+    src = bundle.cuda_source
+    prep_start = src.index("cuda_prepare(")
+    prep_end = src.index("cuda_slot_ptr(", prep_start)
+    prep_body = src[prep_start:prep_end]
+
+    # Explicit enforce_budget flag distinguishes budget=0 from unbounded.
+    assert "bool enforce_budget = false" in prep_body
+    budget_check_pos = prep_body.index(
+        "if (enforce_budget && peak > max_workspace_bytes)"
+    )
+    ctx_mutate_pos = prep_body.index("std::memcpy(ctx->sym_extents, next_extents")
+    # Every scratch computation into next_* must precede the budget check,
+    # and ALL ctx-> mutations must come strictly AFTER the budget check.
+    assert budget_check_pos < ctx_mutate_pos
+    pre_budget = prep_body[:budget_check_pos]
+    assert "next_fp16_scratch_offset" in pre_budget
+    assert "next_mlp_scratch_offset" in pre_budget
+    assert "next_auto_csr_offset" in pre_budget
+    assert "next_chunk_offsets_arena_off" in pre_budget
+    assert "ctx->sym_extents" not in pre_budget
+    assert "ctx->dyn_offsets" not in pre_budget
+    assert "ctx->fp16_scratch_offset" not in pre_budget
+    assert "ctx->host_chunk_offsets" not in pre_budget
+    # Overflow checks return -5 before mutating ctx.
+    assert "std::numeric_limits<size_t>::max()" in pre_budget
+    assert "return -5;" in pre_budget
+
+    # Extern "C" shim passes enforce_budget, preserves cached graphs on -6, and exposes release_workspace.
+    shim_src = _cuda_extern_c_shim("gcjit_")
+    assert "int enforce_budget" in shim_src
+    assert "rc != -6" in shim_src
+    assert "void gcjit_jit_release_workspace(void* ptr)" in shim_src
+
+
+def test_min_cut_dedup_probes_catch_chunk_transition_and_asymptotic_axis() -> None:
+    """Fix #5: _min_cut_reduces_workspace probes chunk transitions (cs+1, 4*cs) and asymptotic isolated axes."""
+    from generative_compiler.tensor.cuda_workspace_budget import (
+        _min_cut_reduces_workspace,
+    )
+
+    # Case A: min_cut caps a slot at chunk_size=131072 (> 65536) while baseline leaves it uncapped,
+    # AND min_cut has a small constant extra scratch so it ONLY wins strictly above cs=131072.
+    def _mk_chunk_layout(
+        *, capped: bool, extra_static_fp16: int
+    ) -> DynamicCudaWorkspaceLayout:
+        return DynamicCudaWorkspaceLayout(
+            symbol_order=("N", "E"),
+            storage_precision="bf16",
+            use_lowp_gemm=True,
+            lowp_dtype="bfloat16",
+            alignment=256,
+            dyn_slots=(
+                DynamicCudaSlotLayout(
+                    slot_id=0,
+                    sym_id=1,
+                    sym="E",
+                    bytes_per_unit=16,
+                    first_step=0,
+                    last_step=4,
+                    max_extent_cap=131072 if capped else 0,
+                ),
+            ),
+            fp16_scratch_enabled=extra_static_fp16 > 0,
+            fp16_scratch_element_bytes=2,
+            fp16_scratch_static_elements=extra_static_fp16,
+            fp16_scratch_pad_elements=0,
+            fp16_scratch_by_sym=(),
+            mlp_scratch_enabled=False,
+            mlp_scratch_sym=None,
+            mlp_scratch_num_bufs=0,
+            mlp_scratch_width=0,
+            mlp_scratch_element_bytes=4,
+            auto_csr_scratch_enabled=False,
+            auto_csr_scratch_sym=None,
+            chunk_offsets_scratch_enabled=capped,
+            chunk_offsets_scratch_sym="E" if capped else None,
+            chunk_size=131072 if capped else 0,
+            chunk_offsets_entry_bytes=8,
+            static_arena_bytes=0,
+            fp16_weights_bytes=0,
+            mlp_wt_bytes=0,
+            csr_spline_bytes=0,
+            weight_entries_arena_bytes=0,
+            static_constants_and_tables_bytes=0,
+            static_io_bytes=0,
+        )
+
+    base_chk = _mk_chunk_layout(capped=False, extra_static_fp16=0)
+    mc_chk = _mk_chunk_layout(capped=True, extra_static_fp16=2048)
+    assert _min_cut_reduces_workspace(base_chk, mc_chk) is True
+
+    # Case B: multi-symbol layout where min_cut reduces symbol "E" slightly while
+    # paying a large overhead on symbol "N", so min_cut only wins when N=0 and E is huge (10^7).
+    def _mk_skew_layout(n_bpu: int, e_bpu: int) -> DynamicCudaWorkspaceLayout:
+        return DynamicCudaWorkspaceLayout(
+            symbol_order=("N", "E"),
+            storage_precision="fp32",
+            use_lowp_gemm=False,
+            lowp_dtype="none",
+            alignment=256,
+            dyn_slots=(
+                DynamicCudaSlotLayout(
+                    slot_id=0,
+                    sym_id=0,
+                    sym="N",
+                    bytes_per_unit=n_bpu,
+                    first_step=0,
+                    last_step=5,
+                ),
+                DynamicCudaSlotLayout(
+                    slot_id=1,
+                    sym_id=1,
+                    sym="E",
+                    bytes_per_unit=e_bpu,
+                    first_step=0,
+                    last_step=5,
+                ),
+            ),
+            fp16_scratch_enabled=False,
+            fp16_scratch_element_bytes=2,
+            fp16_scratch_static_elements=0,
+            fp16_scratch_pad_elements=0,
+            fp16_scratch_by_sym=(),
+            mlp_scratch_enabled=False,
+            mlp_scratch_sym=None,
+            mlp_scratch_num_bufs=0,
+            mlp_scratch_width=0,
+            mlp_scratch_element_bytes=4,
+            auto_csr_scratch_enabled=False,
+            auto_csr_scratch_sym=None,
+            chunk_offsets_scratch_enabled=False,
+            chunk_offsets_scratch_sym=None,
+            chunk_size=0,
+            chunk_offsets_entry_bytes=8,
+            static_arena_bytes=0,
+            fp16_weights_bytes=0,
+            mlp_wt_bytes=0,
+            csr_spline_bytes=0,
+            weight_entries_arena_bytes=0,
+            static_constants_and_tables_bytes=0,
+            static_io_bytes=0,
+        )
+
+    base_skew = _mk_skew_layout(n_bpu=4, e_bpu=16)
+    mc_skew = _mk_skew_layout(n_bpu=262144, e_bpu=12)
+    # At N=16, E=4096 or N=256, E=1_000_000, mc's huge N slot dominates;
+    # at isolated axis N=0, E=10_000_000, mc strictly beats baseline!
+    assert _min_cut_reduces_workspace(base_skew, mc_skew) is True
+
+
+def test_transactional_prepare_release_and_zero_budget_on_mock_program() -> None:
+    """Fix #2, #3, #4, #6: transactional prepared_state on native errors, inactive release, and budget=0 vs None."""
+    from pathlib import Path
+
+    from generative_compiler.tensor.native_jit import CompiledDynamicProgram
+
+    grad_prog, dyn_axes, sym_order, idx_targets = _build_five_layer_mincut_fixture()
+    budgeted = compile_dynamic_cuda_budgeted(
+        grad_prog,
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        index_target_symbols=idx_targets,
+        target="sm_80",
+        gemm_precision="bf16",
+    )
+    assert not budgeted.deduplicated
+
+    class _FakeVariantRuntime:
+        def __init__(self, name: str, manifest: dict[str, object]) -> None:
+            self.name = name
+            self.manifest = manifest
+            self.so_path = Path(f"/tmp/fake_{name}.so")
+            self._lib = None
+            self._weights_blob = b""
+            self._ctx: int | None = 1
+            self._last_syms: tuple[int, ...] | None = None
+            self.actual_workspace_bytes = 0
+            self.actual_capacity_bytes = 0
+            self.release_calls = 0
+            self.prepare_calls: list[tuple[tuple[int, ...], int | None]] = []
+            self.fail_rc: int | None = None
+
+        def release_workspace(self) -> None:
+            self.release_calls += 1
+            self.actual_workspace_bytes = 0
+            self.actual_capacity_bytes = 0
+            self._last_syms = None
+
+        def prepare(
+            self,
+            sym_values: tuple[int, ...],
+            *,
+            max_workspace_bytes: int | None = None,
+            variant_tag: int = 0,
+            bucket_hash: int = 0,
+        ) -> tuple[int, int]:
+            self.prepare_calls.append((sym_values, max_workspace_bytes))
+            if self.fail_rc is not None:
+                rc = self.fail_rc
+                if rc not in (-1, -2, -5, -6):
+                    self._last_syms = None
+                    self.actual_workspace_bytes = 0
+                    self.actual_capacity_bytes = 0
+                raise RuntimeError(f"simulated native prepare failure rc={rc}")
+            req = estimate_dynamic_cuda_workspace(
+                self.manifest, sym_values
+            ).required_workspace_bytes
+            self.actual_workspace_bytes = req
+            if max_workspace_bytes is not None:
+                self.actual_capacity_bytes = (
+                    min(req + (req >> 3) + 4096, max_workspace_bytes) if req > 0 else 0
+                )
+            else:
+                self.actual_capacity_bytes = (req + (req >> 3) + 4096) if req > 0 else 0
+            self._last_syms = sym_values
+            return self.actual_workspace_bytes, self.actual_capacity_bytes
+
+        def close(self) -> None:
+            self._ctx = None
+
+    rt_base = _FakeVariantRuntime("baseline", budgeted.variants["baseline"].manifest)
+    rt_mc = _FakeVariantRuntime("min_cut", budgeted.variants["min_cut"].manifest)
+
+    prog = CompiledDynamicProgram(
+        backend="cuda",
+        lib=None,  # type: ignore[arg-type]
+        so_path=rt_base.so_path,
+        prefix="fake_",
+        manifest=rt_base.manifest,
+        weights_blob=b"",
+        program_hash="fake",
+        input_specs={},
+        output_specs={},
+        dynamic_axes={},
+        symbol_order=("N", "E"),
+        variant_runtimes={"baseline": rt_base, "min_cut": rt_mc},  # type: ignore[arg-type]
+        deduplicated=False,
+    )
+
+    # 1. Strict validation on CompiledDynamicProgram.prepare (Fix #6).
+    with pytest.raises(ValueError, match="Missing bound extents"):
+        prog.prepare({"N": 10})
+    with pytest.raises(ValueError, match="non-negative integer"):
+        prog.prepare({"N": True, "E": 10})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="non-negative integer"):
+        prog.prepare({"N": 10.5, "E": 10})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="must be in"):
+        prog.prepare({"N": 1 << 63, "E": 10})
+    with pytest.raises(ValueError, match=r"in \[0,"):
+        prog.prepare({"N": 10, "E": 10}, workspace_budget_bytes=1 << 64)
+
+    # 2. Prepare baseline at small extent (unbounded -> max_workspace_bytes=None).
+    st1 = prog.prepare({"N": 50, "E": 500})
+    assert st1 is not None
+    assert st1.selected_variant == "baseline"
+    assert rt_base.prepare_calls[-1] == ((50, 500), None)
+    assert rt_base.actual_capacity_bytes > 0
+    assert prog.total_live_capacity_bytes == rt_base.actual_capacity_bytes
+
+    # 3. Fix #4: Native prepare returning -6 preserves prior valid prepared_state!
+    rt_base.fail_rc = -6
+    with pytest.raises(RuntimeError, match="rc=-6"):
+        prog.prepare({"N": 60, "E": 600})
+    assert prog.prepared_state == st1
+    assert rt_base._last_syms == (50, 500)
+
+    # 4. Fix #4: Native prepare returning -3 (OOM invalidating active arena) clears stale prepared_state.
+    rt_base.fail_rc = -3
+    with pytest.raises(RuntimeError, match="rc=-3"):
+        prog.prepare({"N": 70, "E": 700})
+    assert prog.prepared_state is None
+    rt_base.fail_rc = None
+
+    # 5. Fix #3: Switching from baseline to min_cut under tight budget releases baseline BEFORE allocating min_cut!
+    large_ext = {"N": 500, "E": 50_000}
+    mc_req = budgeted.estimate(large_ext, variant="min_cut").required_workspace_bytes
+    base_req = budgeted.estimate(large_ext, variant="baseline").required_workspace_bytes
+    assert mc_req < base_req
+
+    st_base_lg = prog.prepare(
+        large_ext, workspace_budget_bytes=base_req + 1024, prefer_baseline=True
+    )
+    assert st_base_lg is not None and st_base_lg.selected_variant == "baseline"
+    assert rt_base.actual_capacity_bytes > mc_req
+
+    st_mc_lg = prog.prepare(large_ext, workspace_budget_bytes=mc_req)
+    assert st_mc_lg is not None and st_mc_lg.selected_variant == "min_cut"
+    assert rt_base.release_calls == 1
+    assert rt_base.actual_capacity_bytes == 0
+    assert rt_mc.actual_capacity_bytes <= mc_req
+    assert prog.total_live_capacity_bytes <= mc_req
+
+    # 6. Fix #2: workspace_budget_bytes=0 is distinct from None (strictly enforces 0-byte budget).
+    with pytest.raises(WorkspaceBudgetExceededError) as exc0:
+        prog.prepare({"N": 10, "E": 100}, workspace_budget_bytes=0)
+    assert exc0.value.available_workspace_bytes == 0
+
+    # On an FP32 graph with 0 dynamic workspace at N=0, budget=0 shrinks prior capacity to 0.
+    n_sp = _sp("n", 4)
+    x_z = input_tensor("x", TensorSpec((Index("n", n_sp),), "float32", role="input"))
+    z_bundle = compile_dynamic_program(
+        Program({"y": add(x_z, x_z)}),
+        backend="cuda",
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        target="sm_80",
+        gemm_precision="fp32",
+    )
+    assert isinstance(z_bundle, CudaResidentDynamicBundle)
+    rt_z = _FakeVariantRuntime("baseline", z_bundle.manifest)
+    prog_z = CompiledDynamicProgram(
+        backend="cuda",
+        lib=None,  # type: ignore[arg-type]
+        so_path=rt_z.so_path,
+        prefix="fake_z_",
+        manifest=rt_z.manifest,
+        weights_blob=b"",
+        program_hash="fake_z",
+        input_specs={},
+        output_specs={},
+        dynamic_axes={},
+        symbol_order=("N",),
+        variant_runtimes={"baseline": rt_z},  # type: ignore[arg-type]
+        deduplicated=True,
+    )
+    prog_z.prepare({"N": 64})
+    assert rt_z.prepare_calls[-1] == ((64,), None)
+    assert rt_z.actual_capacity_bytes > 0
+    zero_st = prog_z.prepare({"N": 0}, workspace_budget_bytes=0)
+    assert zero_st is not None
+    assert zero_st.workspace_budget_bytes == 0
+    assert rt_z.prepare_calls[-1] == ((0,), 0)
+    assert rt_z.actual_capacity_bytes == 0
+    assert prog_z.total_live_capacity_bytes == 0
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not _cuda_gpu_available(), reason="CUDA GPU / nvcc unavailable")
 @pytest.mark.parametrize("gemm_precision", ["fp32", "bf16"])
 def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
     gemm_precision: str,
     tmp_path,
 ) -> None:
     """End-to-end real GPU test: exact parity, exact device workspace match, switching & latency."""
+    dev_info = _detect_cuda_device()
+    if dev_info is None:
+        pytest.skip("CUDA GPU or nvcc unavailable")
+    cuda_arch, cc_major, cc_minor = dev_info
+    if gemm_precision == "bf16" and (cc_major, cc_minor) < (8, 0):
+        pytest.skip(
+            f"bf16 dynamic CUDA requires compute capability >= 8.0, got {cuda_arch}"
+        )
+
     grad_prog, dyn_axes, sym_order, idx_targets = _build_five_layer_mincut_fixture()
-    cuda_arch = _detect_cuda_arch()
 
     t_compile0 = time.perf_counter()
     prog = compile_and_load(
@@ -767,8 +1144,7 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
         assert diag_base_large.selected_variant == "baseline"
         assert diag_base_large.decision_reason == "both_fit_preserve_incumbent"
         assert (
-            diag_base_large.actual_workspace_bytes
-            == base_est.required_workspace_bytes
+            diag_base_large.actual_workspace_bytes == base_est.required_workspace_bytes
         )
         assert diag_base_large.actual_capacity_bytes is not None
         assert diag_base_large.actual_capacity_bytes <= generous_budget
@@ -796,6 +1172,10 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
         assert diag_mc_large.decision_reason == "budget_requires_min_cut"
         assert diag_mc_large.actual_workspace_bytes == mc_est.required_workspace_bytes
         assert diag_mc_large.actual_capacity_bytes == tight_budget
+        # Verify inactive baseline arena was freed so total live GPU workspace <= tight_budget!
+        assert prog._variant_runtimes is not None
+        assert prog._variant_runtimes["baseline"].actual_capacity_bytes == 0
+        assert prog.total_live_capacity_bytes == tight_budget
         assert diag_mc_large.graph_cache_key != diag_base_large.graph_cache_key
 
         # Numerical parity between baseline and min_cut on GPU!
@@ -833,11 +1213,12 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
         }
 
         print(
-            f"\n[RTX 5090 Issue #74 {gemm_precision}] cold_compile={cold_compile_s:.2f}s | "
+            f"\n[CUDA {cuda_arch} Issue #74 {gemm_precision}] cold_compile={cold_compile_s:.2f}s | "
             f"baseline={base_est.required_workspace_bytes / 1024**2:.2f} MiB "
             f"({base_steady_ms:.3f} ms, hits={stats_base_after['hits']}) | "
             f"min_cut={mc_est.required_workspace_bytes / 1024**2:.2f} MiB "
             f"({mc_steady_ms:.3f} ms, hits={stats_mc_after['hits']}) | "
+            f"live_total={prog.total_live_capacity_bytes / 1024**2:.2f} MiB | "
             f"max_rel_l2={max_rel_l2:.3e}"
         )
     finally:

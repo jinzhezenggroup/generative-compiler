@@ -27,6 +27,7 @@ Implements issue #74:
 from __future__ import annotations
 
 import hashlib
+import numbers
 import typing
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -51,6 +52,8 @@ if typing.TYPE_CHECKING:
     from .program import Program
 
 ALIGNMENT = 256
+MAX_INT64 = (1 << 63) - 1
+MAX_UINT64 = (1 << 64) - 1
 DEFAULT_BASELINE_TIER1_BPU = 81920
 DEFAULT_BASELINE_TIER2_BPU = 163840
 DEFAULT_MIN_CUT_TIER1_BPU = 512
@@ -211,7 +214,11 @@ class DynamicCudaWorkspaceLayout:
         cls, manifest: Mapping[str, typing.Any]
     ) -> DynamicCudaWorkspaceLayout:
         """Parse a :class:`DynamicCudaWorkspaceLayout` from an emitted CUDA manifest."""
-        raw = manifest.get("workspace_layout") if "workspace_layout" in manifest else manifest
+        raw = (
+            manifest.get("workspace_layout")
+            if "workspace_layout" in manifest
+            else manifest
+        )
         if not isinstance(raw, Mapping) or "dyn_slots" not in raw:
             raise ValueError(
                 "Manifest does not contain 'workspace_layout' metadata required "
@@ -241,9 +248,7 @@ class DynamicCudaWorkspaceLayout:
             fp16_scratch_pad_elements=int(fp16_sc.get("pad_elements", 0)),
             fp16_scratch_by_sym=fp16_by_sym,
             mlp_scratch_enabled=bool(mlp_sc.get("enabled", False)),
-            mlp_scratch_sym=(
-                None if mlp_sc.get("sym") is None else str(mlp_sc["sym"])
-            ),
+            mlp_scratch_sym=(None if mlp_sc.get("sym") is None else str(mlp_sc["sym"])),
             mlp_scratch_num_bufs=int(mlp_sc.get("num_bufs", 0)),
             mlp_scratch_width=int(mlp_sc.get("width", 0)),
             mlp_scratch_element_bytes=int(mlp_sc.get("element_bytes", 4)),
@@ -430,7 +435,7 @@ def _normalize_bound_extents(
     symbol_order: Sequence[str],
     bound_extents: Mapping[str, int] | Sequence[int],
 ) -> dict[str, int]:
-    """Resolve and validate non-negative integer extents for every symbol."""
+    """Resolve and strictly validate non-negative int64 extents for every symbol."""
     if isinstance(bound_extents, Mapping):
         out: dict[str, int] = {}
         missing = [s for s in symbol_order if s not in bound_extents]
@@ -441,11 +446,16 @@ def _normalize_bound_extents(
             )
         for s in symbol_order:
             val = bound_extents[s]
-            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            if isinstance(val, bool) or not isinstance(val, numbers.Integral):
                 raise ValueError(
                     f"Bound extent for symbol {s!r} must be a non-negative integer, got {val!r}"
                 )
-            out[s] = int(val)
+            ival = int(val)
+            if ival < 0 or ival > MAX_INT64:
+                raise ValueError(
+                    f"Bound extent for symbol {s!r} must be in [0, {MAX_INT64}], got {ival}"
+                )
+            out[s] = ival
         return out
     if len(bound_extents) != len(symbol_order):
         raise ValueError(
@@ -454,27 +464,35 @@ def _normalize_bound_extents(
         )
     out = {}
     for s, val in zip(symbol_order, bound_extents, strict=True):
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        if isinstance(val, bool) or not isinstance(val, numbers.Integral):
             raise ValueError(
                 f"Bound extent for symbol {s!r} must be a non-negative integer, got {val!r}"
             )
-        out[s] = int(val)
+        ival = int(val)
+        if ival < 0 or ival > MAX_INT64:
+            raise ValueError(
+                f"Bound extent for symbol {s!r} must be in [0, {MAX_INT64}], got {ival}"
+            )
+        out[s] = ival
     return out
 
 
 def _validate_budget(workspace_budget_bytes: int | None) -> int | None:
     if workspace_budget_bytes is None:
         return None
-    if (
-        isinstance(workspace_budget_bytes, bool)
-        or not isinstance(workspace_budget_bytes, int)
-        or workspace_budget_bytes < 0
+    if isinstance(workspace_budget_bytes, bool) or not isinstance(
+        workspace_budget_bytes, numbers.Integral
     ):
         raise ValueError(
             "workspace_budget_bytes must be a non-negative integer or None, "
             f"got {workspace_budget_bytes!r}"
         )
-    return int(workspace_budget_bytes)
+    ival = int(workspace_budget_bytes)
+    if ival < 0 or ival > MAX_UINT64:
+        raise ValueError(
+            f"workspace_budget_bytes must be a non-negative integer in [0, {MAX_UINT64}], got {ival}"
+        )
+    return ival
 
 
 def compute_shape_bucket(
@@ -725,9 +743,7 @@ def estimate_dynamic_cuda_workspace(
     scratch_bytes = required_workspace_bytes - peak_arena_bytes
     transient_arena_bytes = max(0, peak_arena_bytes - pinned_bytes)
     io_buffer_bytes = dynamic_io_bytes + layout.static_io_bytes
-    fits_budget = (
-        None if budget is None else (required_workspace_bytes <= budget)
-    )
+    fits_budget = None if budget is None else (required_workspace_bytes <= budget)
     runtime_capacity_with_headroom_bytes = (
         required_workspace_bytes + (required_workspace_bytes >> 3) + 4096
         if required_workspace_bytes > 0
@@ -759,9 +775,7 @@ def estimate_dynamic_cuda_workspace(
         "lowp_dyn_slot_count": lowp_dyn_slot_count,
         "total_dyn_slot_count": len(layout.dyn_slots),
         "chunk_size": layout.chunk_size,
-        "chunk_capped_saved_bytes": sum(
-            int(c["saved_bytes"]) for c in chunk_capped
-        ),
+        "chunk_capped_saved_bytes": sum(int(c["saved_bytes"]) for c in chunk_capped),
         "runtime_capacity_with_headroom_bytes": runtime_capacity_with_headroom_bytes,
     }
 
@@ -804,9 +818,7 @@ def select_dynamic_cuda_variant(
     """
     if isinstance(variants, BudgetedDynamicCudaBundle):
         variant_map: Mapping[str, typing.Any] = variants.variants
-        is_dedup = (
-            variants.deduplicated if deduplicated is None else bool(deduplicated)
-        )
+        is_dedup = variants.deduplicated if deduplicated is None else bool(deduplicated)
     else:
         variant_map = variants
         is_dedup = bool(deduplicated) if deduplicated is not None else False
@@ -918,7 +930,9 @@ class DynamicCudaVariantSelector:
                 name: extract_dynamic_cuda_workspace_layout(obj)
                 for name, obj in variants.items()
             }
-            self.deduplicated = bool(deduplicated) if deduplicated is not None else False
+            self.deduplicated = (
+                bool(deduplicated) if deduplicated is not None else False
+            )
         if not self._layouts:
             raise ValueError("DynamicCudaVariantSelector requires at least one variant")
         self.variants_available: tuple[str, ...] = tuple(self._layouts.keys())
@@ -929,7 +943,9 @@ class DynamicCudaVariantSelector:
             default_workspace_budget_bytes
         )
         self._prepared_state: PreparedDynamicCudaState | None = None
-        self._prepared_cache: dict[tuple[typing.Any, ...], PreparedDynamicCudaState] = {}
+        self._prepared_cache: dict[
+            tuple[typing.Any, ...], PreparedDynamicCudaState
+        ] = {}
         self.prepare_calls: int = 0
         self.cache_hits: int = 0
 
@@ -948,7 +964,7 @@ class DynamicCudaVariantSelector:
     def layout(self, variant: str = "baseline") -> DynamicCudaWorkspaceLayout:
         return self._layouts[variant]
 
-    def prepare(
+    def plan_prepare(
         self,
         bound_extents: Mapping[str, int] | Sequence[int],
         *,
@@ -957,11 +973,11 @@ class DynamicCudaVariantSelector:
         actual_workspace_bytes: int | None = None,
         actual_capacity_bytes: int | None = None,
     ) -> tuple[PreparedDynamicCudaState, bool]:
-        """Prepare for ``bound_extents`` and ``workspace_budget_bytes``.
+        """Compute candidate prepared state WITHOUT mutating active selector state.
 
-        Returns ``(state, needs_backend_prepare)``, where ``needs_backend_prepare``
-        is ``False`` when the active prepared state already matches the selected
-        ``(selected_variant, shape_bucket)`` and satisfies the budget constraint.
+        Native runtimes call :meth:`plan_prepare`, execute the CUDA prepare call,
+        and then call :meth:`commit_prepare` only after the device call succeeds so
+        a native failure never corrupts the previously valid prepared state.
         """
         eff_budget = (
             self.default_workspace_budget_bytes
@@ -998,7 +1014,6 @@ class DynamicCudaVariantSelector:
             )
         )
         if same_active and cur is not None:
-            self.cache_hits += 1
             updated = PreparedDynamicCudaState(
                 selected_variant=selection.selected_variant,
                 estimated_workspace_bytes=selection.estimated_workspace_bytes,
@@ -1024,11 +1039,8 @@ class DynamicCudaVariantSelector:
                     else actual_capacity_bytes
                 ),
             )
-            self._prepared_state = updated
-            self._prepared_cache[cache_key] = updated
             return updated, False
 
-        self.prepare_calls += 1
         state = PreparedDynamicCudaState(
             selected_variant=selection.selected_variant,
             estimated_workspace_bytes=selection.estimated_workspace_bytes,
@@ -1037,18 +1049,83 @@ class DynamicCudaVariantSelector:
             shape_bucket=selection.shape_bucket,
             variants_available=selection.variants_available,
             deduplicated=selection.deduplicated,
-            bound_extents=selection.estimates[
-                selection.selected_variant
-            ].bound_extents,
+            bound_extents=selection.estimates[selection.selected_variant].bound_extents,
             graph_cache_key=cache_key,
             estimate=selection.estimates[selection.selected_variant],
             all_estimates=selection.estimates,
             actual_workspace_bytes=actual_workspace_bytes,
             actual_capacity_bytes=actual_capacity_bytes,
         )
-        self._prepared_state = state
-        self._prepared_cache[cache_key] = state
         return state, True
+
+    def commit_prepare(
+        self,
+        state: PreparedDynamicCudaState,
+        *,
+        from_cache: bool,
+        actual_workspace_bytes: int | None = None,
+        actual_capacity_bytes: int | None = None,
+    ) -> PreparedDynamicCudaState:
+        """Commit a validated prepared state after backend preparation succeeds."""
+        final_state = PreparedDynamicCudaState(
+            selected_variant=state.selected_variant,
+            estimated_workspace_bytes=state.estimated_workspace_bytes,
+            workspace_budget_bytes=state.workspace_budget_bytes,
+            decision_reason=state.decision_reason,
+            shape_bucket=state.shape_bucket,
+            variants_available=state.variants_available,
+            deduplicated=state.deduplicated,
+            bound_extents=state.bound_extents,
+            graph_cache_key=state.graph_cache_key,
+            estimate=state.estimate,
+            all_estimates=state.all_estimates,
+            actual_workspace_bytes=(
+                state.actual_workspace_bytes
+                if actual_workspace_bytes is None
+                else actual_workspace_bytes
+            ),
+            actual_capacity_bytes=(
+                state.actual_capacity_bytes
+                if actual_capacity_bytes is None
+                else actual_capacity_bytes
+            ),
+        )
+        if from_cache:
+            self.cache_hits += 1
+        else:
+            self.prepare_calls += 1
+        self._prepared_state = final_state
+        self._prepared_cache[final_state.graph_cache_key] = final_state
+        return final_state
+
+    def clear_prepared_state(self) -> None:
+        """Clear the active prepared state (e.g. after device arena deallocation)."""
+        self._prepared_state = None
+
+    def prepare(
+        self,
+        bound_extents: Mapping[str, int] | Sequence[int],
+        *,
+        workspace_budget_bytes: int | None = None,
+        prefer_baseline: bool = False,
+        actual_workspace_bytes: int | None = None,
+        actual_capacity_bytes: int | None = None,
+    ) -> tuple[PreparedDynamicCudaState, bool]:
+        """Prepare for ``bound_extents`` and ``workspace_budget_bytes``.
+
+        Returns ``(state, needs_backend_prepare)``, where ``needs_backend_prepare``
+        is ``False`` when the active prepared state already matches the selected
+        ``(selected_variant, shape_bucket)`` and satisfies the budget constraint.
+        """
+        state, needs_prepare = self.plan_prepare(
+            bound_extents,
+            workspace_budget_bytes=workspace_budget_bytes,
+            prefer_baseline=prefer_baseline,
+            actual_workspace_bytes=actual_workspace_bytes,
+            actual_capacity_bytes=actual_capacity_bytes,
+        )
+        committed = self.commit_prepare(state, from_cache=not needs_prepare)
+        return committed, needs_prepare
 
     def record_backend_allocation(
         self,
@@ -1088,22 +1165,72 @@ def _min_cut_reduces_workspace(
     """Return True if ``min_cut_layout`` uses strictly less workspace at any probe extent."""
     syms = baseline_layout.symbol_order
     if not syms:
-        b0 = estimate_dynamic_cuda_workspace(baseline_layout, ()).required_workspace_bytes
-        m0 = estimate_dynamic_cuda_workspace(min_cut_layout, ()).required_workspace_bytes
+        b0 = estimate_dynamic_cuda_workspace(
+            baseline_layout, ()
+        ).required_workspace_bytes
+        m0 = estimate_dynamic_cuda_workspace(
+            min_cut_layout, ()
+        ).required_workspace_bytes
         return m0 < b0
 
+    seen: set[tuple[int, ...]] = set()
     probes: list[dict[str, int]] = []
+
+    def _add_probe(ext: dict[str, int]) -> None:
+        key = tuple(ext[s] for s in syms)
+        if key not in seen:
+            seen.add(key)
+            probes.append(ext)
+
     if trace_extents and all(s in trace_extents for s in syms):
-        probes.append({s: max(1, int(trace_extents[s])) for s in syms})
-    # Probe across small, chunk-boundary, and large scales (uniform and skewed).
-    for scale in (1, 16, 256, 2048, 16384, 65536, 200000):
-        probes.append({s: scale for s in syms})
-    if len(syms) > 1:
-        for big_s in syms:
-            for small_v, big_v in ((16, 4096), (64, 65536), (128, 200000), (256, 1000000)):
-                probes.append(
-                    {s: (big_v if s == big_s else small_v) for s in syms}
-                )
+        _add_probe({s: max(1, int(trace_extents[s])) for s in syms})
+
+    # Uniform probes across small, chunk-transition, and asymptotic scales.
+    uniform_scales: list[int] = [
+        1,
+        16,
+        256,
+        2048,
+        16384,
+        65536,
+        200000,
+        1_000_000,
+        10_000_000,
+    ]
+    # Add chunk-boundary probes derived from both layouts' chunk sizes & slot caps.
+    chunk_caps: set[int] = set()
+    chunk_sym_caps: list[tuple[str | None, int]] = []
+    for lay in (baseline_layout, min_cut_layout):
+        if lay.chunk_size > 0:
+            chunk_caps.add(lay.chunk_size)
+            chunk_sym_caps.append((lay.chunk_offsets_scratch_sym, lay.chunk_size))
+        for sl in lay.dyn_slots:
+            if sl.max_extent_cap > 0:
+                chunk_caps.add(sl.max_extent_cap)
+                chunk_sym_caps.append((sl.sym, sl.max_extent_cap))
+    for cs in sorted(chunk_caps):
+        uniform_scales.extend((cs, cs + 1, 4 * cs))
+
+    for scale in uniform_scales:
+        _add_probe({s: scale for s in syms})
+
+    for c_sym, cs in chunk_sym_caps:
+        if c_sym is not None and c_sym in syms and len(syms) > 1:
+            for c_val in (cs, cs + 1, 4 * cs):
+                for other_val in (0, 1, 64):
+                    _add_probe({s: (c_val if s == c_sym else other_val) for s in syms})
+
+    # Per-symbol asymptotic axis probes and skewed multi-symbol probes.
+    for big_s in syms:
+        for small_v, big_v in (
+            (0, 10_000_000),
+            (1, 10_000_000),
+            (16, 4096),
+            (64, 65536),
+            (128, 200000),
+            (256, 1_000_000),
+        ):
+            _add_probe({s: (big_v if s == big_s else small_v) for s in syms})
 
     for ext in probes:
         b_req = estimate_dynamic_cuda_workspace(

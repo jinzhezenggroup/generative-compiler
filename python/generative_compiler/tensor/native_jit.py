@@ -32,6 +32,8 @@ from .cuda_workspace_budget import (
     DEFAULT_MIN_CUT_TIER2_BPU,
     DynamicCudaVariantSelector,
     PreparedDynamicCudaState,
+    _normalize_bound_extents,
+    _validate_budget,
     shape_bucket_hash_tag,
     variant_id_tag,
 )
@@ -287,6 +289,7 @@ int {prefix}jit_prepare_budgeted(
     const std::int64_t* sym_extents,
     int n_syms,
     std::size_t max_workspace_bytes,
+    int enforce_budget,
     std::uint64_t variant_id,
     std::uint64_t shape_bucket_hash) {{
   auto* h = static_cast<{prefix}JitHandle*>(ptr);
@@ -295,15 +298,35 @@ int {prefix}jit_prepare_budgeted(
   std::int64_t dummy = 0;
   const std::int64_t* syms =
       (sym_extents != nullptr) ? sym_extents : ((n_syms == 0) ? &dummy : nullptr);
-  int rc = {prefix}cuda_prepare(h->ctx, syms, n_syms, max_workspace_bytes);
+  int rc = {prefix}cuda_prepare(
+      h->ctx, syms, n_syms, max_workspace_bytes, enforce_budget != 0);
   if (rc == 0) {{
     h->variant_id = variant_id;
     h->shape_bucket_hash = shape_bucket_hash;
   }}
-  if (rc != 0 || h->ctx->dynamic_arena != prev_arena) {{
+  // Preserve valid cached graphs on pre-mutation rejections (-1, -2, -5, -6)
+  // whenever dynamic_arena remained untouched.
+  if ((rc != 0 && rc != -1 && rc != -2 && rc != -5 && rc != -6) ||
+      h->ctx->dynamic_arena != prev_arena) {{
     h->invalidate_graphs();
   }}
   return rc;
+}}
+
+void {prefix}jit_release_workspace(void* ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return;
+  h->invalidate_graphs();
+  if (h->ctx->dynamic_arena) {{
+    cudaFree(h->ctx->dynamic_arena);
+    h->ctx->dynamic_arena = nullptr;
+  }}
+  h->ctx->dynamic_capacity = 0;
+  h->ctx->dynamic_workspace_bytes = 0;
+  h->ctx->prepared = false;
+  h->ctx->dyn_offsets_synced = false;
+  h->ctx->chunk_prepared_extent = -1;
+  h->ctx->host_chunk_offsets.clear();
 }}
 
 std::size_t {prefix}jit_dynamic_workspace_bytes(void* ptr) {{
@@ -720,7 +743,7 @@ class _CudaVariantRuntime:
         self.symbol_order = symbol_order
         self._ctx: int | None = None
         self._last_syms: tuple[int, ...] | None = None
-        self._last_budget_cap: int = 0
+        self._last_budget_cap: int | None = None
         self._last_bucket_hash: int = 0
         self._bind_symbols()
 
@@ -755,10 +778,15 @@ class _CudaVariantRuntime:
                     ctypes.c_void_p,
                     ctypes.c_int,
                     ctypes.c_size_t,
+                    ctypes.c_int,
                     ctypes.c_uint64,
                     ctypes.c_uint64,
                 ]
                 self._fn_prepare_budgeted.restype = ctypes.c_int
+            self._fn_release_workspace = getattr(lib, f"{p}jit_release_workspace", None)
+            if self._fn_release_workspace is not None:
+                self._fn_release_workspace.argtypes = [ctypes.c_void_p]
+                self._fn_release_workspace.restype = None
             self._fn_workspace_bytes = getattr(
                 lib, f"{p}jit_dynamic_workspace_bytes", None
             )
@@ -866,31 +894,36 @@ class _CudaVariantRuntime:
                     f"Failed to initialize empty weights on cuda variant {self.name!r} (rc={rc})"
                 )
 
+    def release_workspace(self) -> None:
+        """Free this variant's dynamic workspace arena and invalidate its cached graphs."""
+        if self._ctx is not None and self._fn_release_workspace is not None:
+            self._fn_release_workspace(self._ctx)
+        self._last_syms = None
+        self._last_budget_cap = None
+        self._last_bucket_hash = 0
+
     def prepare(
         self,
         sym_values: tuple[int, ...],
         *,
-        max_workspace_bytes: int = 0,
+        max_workspace_bytes: int | None = None,
         variant_tag: int = 0,
         bucket_hash: int = 0,
     ) -> tuple[int, int]:
         self.ensure_initialized()
         assert self._ctx is not None
+        enforce = max_workspace_bytes is not None
+        budget_val = 0 if max_workspace_bytes is None else int(max_workspace_bytes)
         need_call = (
             self._last_syms != sym_values
             or self._last_bucket_hash != bucket_hash
-            or (
-                max_workspace_bytes > 0
-                and self.actual_capacity_bytes > max_workspace_bytes
-            )
-            or (
-                max_workspace_bytes != self._last_budget_cap
-                and max_workspace_bytes > 0
-                and self._last_budget_cap == 0
-            )
+            or (enforce and self.actual_capacity_bytes > budget_val)
+            or (enforce and self._last_budget_cap is None)
         )
         if need_call:
-            self._last_syms = None
+            prev_syms = self._last_syms
+            prev_cap = self._last_budget_cap
+            prev_bucket = self._last_bucket_hash
             if sym_values:
                 arr64 = (ctypes.c_int64 * len(sym_values))(*sym_values)
                 arg_ptr = arr64
@@ -902,19 +935,30 @@ class _CudaVariantRuntime:
                     self._ctx,
                     arg_ptr,
                     len(sym_values),
-                    int(max_workspace_bytes),
+                    budget_val,
+                    1 if enforce else 0,
                     int(variant_tag),
                     int(bucket_hash),
                 )
             else:
                 rc = self._fn_prepare(self._ctx, arg_ptr, len(sym_values))
             if rc != 0:
+                # Preserve prior cached prepare metadata on pure pre-mutation rejections;
+                # clear on allocation/upload errors that invalidated the native arena.
+                if rc in (-1, -2, -5, -6):
+                    self._last_syms = prev_syms
+                    self._last_budget_cap = prev_cap
+                    self._last_bucket_hash = prev_bucket
+                else:
+                    self._last_syms = None
+                    self._last_budget_cap = None
+                    self._last_bucket_hash = 0
                 raise RuntimeError(
                     f"Native cuda prepare failed for variant {self.name!r}, "
                     f"symbols {sym_values} (rc={rc})"
                 )
             self._last_syms = sym_values
-            self._last_budget_cap = int(max_workspace_bytes)
+            self._last_budget_cap = max_workspace_bytes
             self._last_bucket_hash = int(bucket_hash)
         return self.actual_workspace_bytes, self.actual_capacity_bytes
 
@@ -1221,19 +1265,24 @@ class CompiledDynamicProgram:
                         ctypes.c_void_p,
                         ctypes.c_int,
                         ctypes.c_size_t,
+                        ctypes.c_int,
                         ctypes.c_uint64,
                         ctypes.c_uint64,
                     ]
                     self._fn_prepare_budgeted.restype = ctypes.c_int
+                self._fn_release_workspace = getattr(
+                    lib, f"{p}jit_release_workspace", None
+                )
+                if self._fn_release_workspace is not None:
+                    self._fn_release_workspace.argtypes = [ctypes.c_void_p]
+                    self._fn_release_workspace.restype = None
                 self._fn_workspace_bytes = getattr(
                     lib, f"{p}jit_dynamic_workspace_bytes", None
                 )
                 if self._fn_workspace_bytes is not None:
                     self._fn_workspace_bytes.argtypes = [ctypes.c_void_p]
                     self._fn_workspace_bytes.restype = ctypes.c_size_t
-                self._fn_capacity_bytes = getattr(
-                    lib, f"{p}jit_dynamic_capacity", None
-                )
+                self._fn_capacity_bytes = getattr(lib, f"{p}jit_dynamic_capacity", None)
                 if self._fn_capacity_bytes is not None:
                     self._fn_capacity_bytes.argtypes = [ctypes.c_void_p]
                     self._fn_capacity_bytes.restype = ctypes.c_size_t
@@ -1371,6 +1420,15 @@ class CompiledDynamicProgram:
             return int(fn(self._ctx))
         return 0
 
+    @property
+    def total_live_capacity_bytes(self) -> int:
+        """Total live device dynamic workspace capacity across all compiled variants."""
+        if self._variant_runtimes is not None:
+            return sum(
+                rt.actual_capacity_bytes for rt in self._variant_runtimes.values()
+            )
+        return self.actual_capacity_bytes
+
     def graph_cache_stats(self, variant: str | None = None) -> dict[str, int]:
         """Return ``{"hits": ..., "captures": ...}`` for a CUDA variant's graph cache."""
         if self.backend != "cuda":
@@ -1402,13 +1460,12 @@ class CompiledDynamicProgram:
         with self._lock:
             if self._closed:
                 raise RuntimeError("CompiledDynamicProgram has been closed")
-            if isinstance(sym_extents, Mapping):
-                sym_values = tuple(int(sym_extents[s]) for s in self.symbol_order)
-            else:
-                sym_values = tuple(int(v) for v in sym_extents)
+            norm_ext = _normalize_bound_extents(self.symbol_order, sym_extents)
+            sym_values = tuple(norm_ext[s] for s in self.symbol_order)
+            validated_budget = _validate_budget(workspace_budget_bytes)
             self._ensure_prepared(
                 sym_values,
-                workspace_budget_bytes=workspace_budget_bytes,
+                workspace_budget_bytes=validated_budget,
                 prefer_baseline=prefer_baseline,
             )
             return self.prepared_state
@@ -1420,51 +1477,112 @@ class CompiledDynamicProgram:
         workspace_budget_bytes: int | None = None,
         prefer_baseline: bool = False,
     ) -> None:
-        if len(sym_values) != len(self.symbol_order):
-            raise ValueError(
-                f"Expected {len(self.symbol_order)} symbol extents {self.symbol_order}, "
-                f"got {sym_values}"
-            )
+        norm_ext = _normalize_bound_extents(self.symbol_order, sym_values)
+        sym_values = tuple(norm_ext[s] for s in self.symbol_order)
+        validated_budget = _validate_budget(workspace_budget_bytes)
         if self._variant_runtimes is not None:
             assert self._selector is not None
-            state, needs_prepare = self._selector.prepare(
+            prev_state = self._selector.prepared_state
+            state, needs_prepare = self._selector.plan_prepare(
                 sym_values,
-                workspace_budget_bytes=workspace_budget_bytes,
+                workspace_budget_bytes=validated_budget,
                 prefer_baseline=prefer_baseline,
             )
             rt = self._variant_runtimes[state.selected_variant]
-            if needs_prepare or rt._ctx is None or rt._last_syms != sym_values:
-                max_ws = (
-                    0
-                    if state.workspace_budget_bytes is None
-                    else int(state.workspace_budget_bytes)
+            enforce_budget = state.workspace_budget_bytes is not None
+            inactive_live = [
+                other_rt
+                for v_name, other_rt in self._variant_runtimes.items()
+                if v_name != state.selected_variant
+                and other_rt.actual_capacity_bytes > 0
+            ]
+            # Release inactive variants' dynamic arenas before allocating the new
+            # active variant whenever an explicit budget is active (or combined
+            # live capacity would exceed the budget) so total live device workspace
+            # across all variants stays within workspace_budget_bytes.
+            released_prev_active = False
+            if enforce_budget and inactive_live:
+                for other_rt in inactive_live:
+                    if (
+                        prev_state is not None
+                        and other_rt.name == prev_state.selected_variant
+                    ):
+                        released_prev_active = True
+                    other_rt.release_workspace()
+            need_rt = (
+                needs_prepare
+                or rt._ctx is None
+                or rt._last_syms != sym_values
+                or (
+                    enforce_budget
+                    and state.workspace_budget_bytes is not None
+                    and rt.actual_capacity_bytes > state.workspace_budget_bytes
                 )
-                actual_ws, actual_cap = rt.prepare(
-                    sym_values,
-                    max_workspace_bytes=max_ws,
-                    variant_tag=variant_id_tag(state.selected_variant),
-                    bucket_hash=shape_bucket_hash_tag(state.shape_bucket),
-                )
-                self._selector.record_backend_allocation(
+            )
+            if need_rt:
+                try:
+                    actual_ws, actual_cap = rt.prepare(
+                        sym_values,
+                        max_workspace_bytes=state.workspace_budget_bytes,
+                        variant_tag=variant_id_tag(state.selected_variant),
+                        bucket_hash=shape_bucket_hash_tag(state.shape_bucket),
+                    )
+                except Exception:
+                    # If the previously prepared variant's arena was released or
+                    # invalidated by an allocation failure, clear prepared_state;
+                    # otherwise preserve the untouched prior valid state.
+                    if released_prev_active or (
+                        prev_state is not None
+                        and prev_state.selected_variant == rt.name
+                        and rt._last_syms is None
+                    ):
+                        self._selector.clear_prepared_state()
+                    raise
+                self._selector.commit_prepare(
+                    state,
+                    from_cache=not needs_prepare,
                     actual_workspace_bytes=actual_ws,
                     actual_capacity_bytes=actual_cap,
+                )
+            else:
+                self._selector.commit_prepare(
+                    state,
+                    from_cache=not needs_prepare,
+                    actual_workspace_bytes=rt.actual_workspace_bytes,
+                    actual_capacity_bytes=rt.actual_capacity_bytes,
                 )
             return
 
         eff_budget = (
             self.default_workspace_budget_bytes
-            if workspace_budget_bytes is None
-            else workspace_budget_bytes
+            if validated_budget is None
+            else validated_budget
         )
         if self.backend == "cuda" and self._selector is not None:
-            state, needs_prepare = self._selector.prepare(
+            prev_syms = self._last_syms
+            state, needs_prepare = self._selector.plan_prepare(
                 sym_values,
                 workspace_budget_bytes=eff_budget,
                 prefer_baseline=prefer_baseline,
             )
-            if not needs_prepare and self._last_syms == sym_values:
+            enforce_budget = state.workspace_budget_bytes is not None
+            need_native = (
+                needs_prepare
+                or self._last_syms != sym_values
+                or (
+                    enforce_budget
+                    and state.workspace_budget_bytes is not None
+                    and self.actual_capacity_bytes > state.workspace_budget_bytes
+                )
+            )
+            if not need_native:
+                self._selector.commit_prepare(
+                    state,
+                    from_cache=True,
+                    actual_workspace_bytes=self.actual_workspace_bytes,
+                    actual_capacity_bytes=self.actual_capacity_bytes,
+                )
                 return
-            self._last_syms = None
             max_ws = (
                 0
                 if state.workspace_budget_bytes is None
@@ -1483,17 +1601,25 @@ class CompiledDynamicProgram:
                     arg_ptr,
                     len(sym_values),
                     max_ws,
+                    1 if enforce_budget else 0,
                     variant_id_tag(state.selected_variant),
                     shape_bucket_hash_tag(state.shape_bucket),
                 )
             else:
                 rc = self._fn_prepare(self._ctx, arg_ptr, len(sym_values))
             if rc != 0:
+                if rc in (-1, -2, -5, -6):
+                    self._last_syms = prev_syms
+                else:
+                    self._last_syms = None
+                    self._selector.clear_prepared_state()
                 raise RuntimeError(
                     f"Native {self.backend} prepare failed for symbols {sym_values} (rc={rc})"
                 )
             self._last_syms = sym_values
-            self._selector.record_backend_allocation(
+            self._selector.commit_prepare(
+                state,
+                from_cache=not needs_prepare,
                 actual_workspace_bytes=self.actual_workspace_bytes,
                 actual_capacity_bytes=self.actual_capacity_bytes,
             )

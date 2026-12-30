@@ -464,7 +464,12 @@ static int {prefix}cuda_load_weights({prefix}CudaContext* ctx, const void* blob,
   return 0;
 }}
 
-static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_extents, int n_syms, size_t max_workspace_bytes = 0) {{
+static int {prefix}cuda_prepare(
+    {prefix}CudaContext* ctx,
+    const int64_t* sym_extents,
+    int n_syms,
+    size_t max_workspace_bytes = 0,
+    bool enforce_budget = false) {{
   if (!ctx || !sym_extents || n_syms != {prefix}kNumSyms) return -1;
   int64_t next_extents[{max(1, len(sym_order))}] = {{}};
   for (int k = 0; k < {prefix}kNumSyms; ++k) {{
@@ -535,21 +540,43 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
     next_nbytes[i] = raw_sz;
     live.push_back({{sp.last_step, chosen, aligned}});
   }}
+  size_t next_fp16_scratch_offset = 0;
+  size_t next_mlp_scratch_offset = 0;
+  size_t next_auto_csr_offset = 0;
+  size_t next_auto_csr_blk_offset = 0;
+  size_t next_chunk_offsets_arena_off = 0;
+  std::vector<size_t> next_host_chunk_offsets;
+{fp16_scratch_code}
+{mlp_scratch_code}
+{auto_csr_scratch_code}
+{chunk_scratch_code}
+  if (enforce_budget && peak > max_workspace_bytes) {{
+    return -6;
+  }}
+  const bool must_shrink = (enforce_budget && ctx->dynamic_capacity > max_workspace_bytes);
+  const bool need_realloc = (peak > ctx->dynamic_capacity || must_shrink);
+  size_t alloc_bytes = 0;
+  if (need_realloc && peak > 0) {{
+    const size_t extra = (peak >> 3) + 4096ULL;
+    if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
+    alloc_bytes = peak + extra;
+    if (enforce_budget && alloc_bytes > max_workspace_bytes) {{
+      alloc_bytes = max_workspace_bytes;
+    }}
+  }}
   size_t prev_offs[{max(1, len(dyn_slot_specs))}];
   std::memcpy(prev_offs, ctx->dyn_offsets, sizeof(prev_offs));
   std::memcpy(ctx->sym_extents, next_extents, sizeof(next_extents));
   std::memcpy(ctx->dyn_offsets, next_offs, sizeof(next_offs));
   std::memcpy(ctx->dyn_nbytes, next_nbytes, sizeof(next_nbytes));
-{fp16_scratch_code}
-{mlp_scratch_code}
-{auto_csr_scratch_code}
-{chunk_scratch_code}
-  if (max_workspace_bytes > 0 && peak > max_workspace_bytes) {{
-    return -6;
-  }}
+  ctx->fp16_scratch_offset = next_fp16_scratch_offset;
+  ctx->mlp_scratch_offset = next_mlp_scratch_offset;
+  ctx->auto_csr_offset = next_auto_csr_offset;
+  ctx->auto_csr_blk_offset = next_auto_csr_blk_offset;
+  ctx->chunk_offsets_arena_off = next_chunk_offsets_arena_off;
+  ctx->host_chunk_offsets = std::move(next_host_chunk_offsets);
   ctx->dynamic_workspace_bytes = peak;
-  const bool must_shrink = (max_workspace_bytes > 0 && ctx->dynamic_capacity > max_workspace_bytes);
-  if (peak > ctx->dynamic_capacity || must_shrink) {{
+  if (need_realloc) {{
     if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
     ctx->dynamic_arena = nullptr;
     ctx->dynamic_capacity = 0;
@@ -557,13 +584,10 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
     ctx->dyn_offsets_synced = false;
     ctx->chunk_prepared_extent = -1;
     if (peak > 0) {{
-      const size_t extra = (peak >> 3) + 4096ULL;
-      if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
-      size_t alloc_bytes = peak + extra;
-      if (max_workspace_bytes > 0 && alloc_bytes > max_workspace_bytes) {{
-        alloc_bytes = max_workspace_bytes;
+      if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) {{
+        ctx->dynamic_workspace_bytes = 0;
+        return -3;
       }}
-      if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) return -3;
       ctx->dynamic_capacity = alloc_bytes;
     }}
   }}
