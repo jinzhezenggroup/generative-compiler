@@ -209,15 +209,38 @@ def _emit_device_read_expr(
             inv[in_ax] = out_ax
         return _rd(args[0], _child_flat([c[pos] for pos in inv], args[0]))
     if node.op == "slice":
-        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        ranges_s = a["ranges"]
+        src_nd_shape = plan.steps[args[0]].node.spec.shape
+        _, eff_src_s = _local_eff_shape(
+            sym_shapes[args[0]], node_sym if node_var is not None else None
+        )
         suf = "" if use_i32 else "LL"
+        lead_ax = 1 if local_mode else 0
+        if (
+            len(ranges_s) > lead_ax
+            and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
+            and all(
+                ranges_s[k] == (0, src_nd_shape[k])
+                and eff_shape[k] == eff_src_s[k]
+                for k in range(lead_ax + 1, len(ranges_s))
+            )
+        ):
+            start_l = int(ranges_s[lead_ax][0])
+            if start_l == 0:
+                return _rd(args[0], z_var)
+            tail_s = _sym_product(eff_src_s[lead_ax + 1 :])
+            ch_i32 = use_i32 and all(d.is_static for d in eff_src_s)
+            ch_suf = "" if ch_i32 else "LL"
+            tail_e = _cuda_sym_expr(tail_s, sym_ids, use_i32=ch_i32)
+            return _rd(args[0], f"(({start_l}{ch_suf} * ({tail_e})) + ({z_var}))")
+        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
         src_c = [
             (
                 f"{int(start)}{suf}"
                 if c[ax] in ("0", "0LL")
                 else f"(({c[ax]}) + {int(start)}{suf})"
             )
-            for ax, (start, _) in enumerate(a["ranges"])
+            for ax, (start, _) in enumerate(ranges_s)
         ]
         return _rd(args[0], _child_flat(src_c, args[0]))
     if node.op == "broadcast":
@@ -595,15 +618,43 @@ def _emit_step_compute_stmt(
                 inv[in_ax] = out_ax
             val = _rd(args[0], _child_flat([c[pos] for pos in inv], args[0]))
         elif node.op == "slice":
-            src_c = [
-                (
-                    f"{int(start)}{suf}"
-                    if c[ax] in ("0", "0LL")
-                    else f"(({c[ax]}) + {int(start)}{suf})"
+            ranges_s = a["ranges"]
+            src_nd_shape = plan.steps[args[0]].node.spec.shape
+            _, eff_src_s = _local_eff_shape(
+                sym_shapes[args[0]], node_sym if node_var is not None else None
+            )
+            lead_ax = 1 if local_mode else 0
+            if (
+                len(ranges_s) > lead_ax
+                and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
+                and all(
+                    ranges_s[k] == (0, src_nd_shape[k])
+                    and eff_shape[k] == eff_src_s[k]
+                    for k in range(lead_ax + 1, len(ranges_s))
                 )
-                for ax, (start, _) in enumerate(a["ranges"])
-            ]
-            val = _rd(args[0], _child_flat(src_c, args[0]))
+            ):
+                start_l = int(ranges_s[lead_ax][0])
+                if start_l == 0:
+                    val = _rd(args[0], local_idx_var)
+                else:
+                    tail_s = _sym_product(eff_src_s[lead_ax + 1 :])
+                    ch_i32 = use_i32 and all(d.is_static for d in eff_src_s)
+                    ch_suf = "" if ch_i32 else "LL"
+                    tail_e = _cuda_sym_expr(tail_s, sym_ids, use_i32=ch_i32)
+                    val = _rd(
+                        args[0],
+                        f"(({start_l}{ch_suf} * ({tail_e})) + ({local_idx_var}))",
+                    )
+            else:
+                src_c = [
+                    (
+                        f"{int(start)}{suf}"
+                        if c[ax] in ("0", "0LL")
+                        else f"(({c[ax]}) + {int(start)}{suf})"
+                    )
+                    for ax, (start, _) in enumerate(ranges_s)
+                ]
+                val = _rd(args[0], _child_flat(src_c, args[0]))
         elif node.op == "broadcast":
             val = _rd(args[0], _child_flat([c[ax] for ax in a["axes"]], args[0]))
         elif node.op in ("gather", "indexed_gather"):

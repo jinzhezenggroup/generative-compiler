@@ -495,50 +495,76 @@ def match_bilinear_spline_scatter_regions(
         ):
             continue
         dacc_layout = "contiguous"
-        if plan.steps[dacc_step].virtual:
+        prev_dacc_consumer = bwd_select_step
+        while plan.steps[dacc_step].virtual:
             # Unwrap zero-copy virtual reshape / (0,2,1) transpose / (0,2)
-            # broadcast views onto their materialized base buffer so cleaner
-            # AD graphs without redundant identity adds still fuse into BSS.
+            # broadcast views onto their base buffer so cleaner AD graphs
+            # without redundant identity adds still fuse into BSS. A virtual
+            # `concat` (for example from collapsed disjoint scatter_add
+            # partitions) is kept directly as `dacc_step` and materialized into
+            # a contiguous HBM slot by the dynamic CUDA emitter.
             dacc_st = plan.steps[dacc_step]
             dacc_node = dacc_st.node
             if (
                 dacc_node.op == "reshape"
                 and len(dacc_st.inputs) == 1
-                and not plan.steps[dacc_st.inputs[0]].virtual
                 and len(sym_shapes[dacc_st.inputs[0]]) >= 2
                 and sym_shapes[dacc_st.inputs[0]][0] == SymDim("N", 1)
                 and all(d.sym is None for d in sym_shapes[dacc_st.inputs[0]][1:])
                 and math.prod(int(d.factor) for d in sym_shapes[dacc_st.inputs[0]][1:])
                 == n_m * n_c
+                and (
+                    not plan.steps[dacc_st.inputs[0]].virtual
+                    or plan.steps[dacc_st.inputs[0]].node.op in ("reshape", "concat")
+                )
             ):
-                if consumers[dacc_step] == {bwd_select_step}:
+                if consumers[dacc_step] == {prev_dacc_consumer}:
                     bwd_internal.add(dacc_step)
+                prev_dacc_consumer = dacc_step
                 dacc_step = dacc_st.inputs[0]
-            elif (
+                continue
+            if (
+                dacc_node.op == "concat"
+                and len(sym_shapes[dacc_step]) >= 2
+                and sym_shapes[dacc_step][0] == SymDim("N", 1)
+                and all(d.sym is None for d in sym_shapes[dacc_step][1:])
+                and math.prod(int(d.factor) for d in sym_shapes[dacc_step][1:])
+                == n_m * n_c
+            ):
+                break
+            if (
                 dacc_node.op == "transpose"
+                and sym_shapes[dacc_step]
+                == (SymDim("N", 1), SymDim(None, n_m), SymDim(None, n_c))
                 and tuple(dacc_node.attrs.get("axes", ())) == (0, 2, 1)
                 and len(dacc_st.inputs) == 1
                 and not plan.steps[dacc_st.inputs[0]].virtual
                 and sym_shapes[dacc_st.inputs[0]]
                 == (SymDim("N", 1), SymDim(None, n_c), SymDim(None, n_m))
             ):
-                if consumers[dacc_step] == {bwd_select_step}:
+                if consumers[dacc_step] == {prev_dacc_consumer}:
                     bwd_internal.add(dacc_step)
                 dacc_step = dacc_st.inputs[0]
                 dacc_layout = "transposed"
-            elif (
+                break
+            if (
                 dacc_node.op == "broadcast"
+                and sym_shapes[dacc_step]
+                == (SymDim("N", 1), SymDim(None, n_m), SymDim(None, n_c))
                 and tuple(dacc_node.attrs.get("axes", ())) == (0, 2)
                 and len(dacc_st.inputs) == 1
                 and not plan.steps[dacc_st.inputs[0]].virtual
                 and sym_shapes[dacc_st.inputs[0]] == (SymDim("N", 1), SymDim(None, n_c))
             ):
-                if consumers[dacc_step] == {bwd_select_step}:
+                if consumers[dacc_step] == {prev_dacc_consumer}:
                     bwd_internal.add(dacc_step)
                 dacc_step = dacc_st.inputs[0]
                 dacc_layout = "broadcast_m"
-            else:
-                continue
+                break
+            dacc_step = -1
+            break
+        if dacc_step < 0:
+            continue
         bwd_internal.add(bwd_select_step)
 
         # Find all consumers of bwd_select_step to match db_step and optional dh_table_step.

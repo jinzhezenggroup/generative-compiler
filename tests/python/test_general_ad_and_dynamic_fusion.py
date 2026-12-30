@@ -11,7 +11,9 @@ from generative_compiler.tensor import (
     Program,
     TensorSpec,
     add,
+    broadcast,
     compile_dynamic_program,
+    constant,
     einsum,
     execute,
     input_tensor,
@@ -20,10 +22,12 @@ from generative_compiler.tensor import (
     reduce_sum,
     reshape,
     runtime_indexed_select,
+    scatter_add,
     slice_tensor,
     transpose,
     transpose_program,
 )
+from generative_compiler.tensor.ir import concat
 
 
 def test_higher_order_ad_slice_scatter_axis_collision() -> None:
@@ -177,3 +181,156 @@ def test_torch_fx_cumsum_asinh_logaddexp_and_gemm_precision_option() -> None:
     out = compiled(x, y)
     ref = fn(x, y)
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_ad_combine_collapses_disjoint_scatter_adds_to_concat() -> None:
+    """Verify reverse-mode AD through disjoint contiguous slices collapses to concat."""
+    rng = np.random.default_rng(11)
+    n_i = Index("n", IndexSpace("_array_extent_8", "matrix", 8))
+    c_i = Index("c", IndexSpace("_array_extent_4", "matrix", 4))
+    x = input_tensor("x", TensorSpec((n_i, c_i), dtype="float64", role="parameter", differentiable=True))
+
+    s0 = slice_tensor(x, ((0, 2), (0, 4)))
+    s1 = slice_tensor(x, ((2, 5), (0, 4)))
+    s2 = slice_tensor(x, ((5, 8), (0, 4)))
+    w0 = constant(tuple(range(1, 9)), TensorSpec(s0.spec.indices, dtype="float64", role="constant"))
+    w1 = constant(tuple(range(1, 13)), TensorSpec(s1.spec.indices, dtype="float64", role="constant"))
+    w2 = constant(tuple(range(1, 13)), TensorSpec(s2.spec.indices, dtype="float64", role="constant"))
+    loss = add(
+        reduce_sum(multiply(s0, w0), (0, 1)),
+        reduce_sum(multiply(s1, w1), (0, 1)),
+        reduce_sum(multiply(s2, w2), (0, 1)),
+    )
+    prog = optimize(Program({"loss": loss}))
+    vjp = transpose_program(prog, ("loss",), inputs=("x",))
+    vjp_opt = optimize(vjp.program)
+
+    ops = [nd.op for nd in vjp_opt.live_nodes]
+    assert "concat" in ops
+    assert "scatter_add" not in ops
+
+    seed = next(iter(vjp.input_map))
+    gx_name = next(g_nm for g_nm, orig in vjp.output_map.items() if orig == "x")
+    x_np = rng.normal(size=(8, 4))
+    gx_ad = execute(vjp_opt, {"x": x_np, seed: np.array(1.0)}).outputs[gx_name]
+    expected = np.concatenate(
+        [
+            np.arange(1, 9, dtype=np.float64).reshape(2, 4),
+            np.arange(1, 13, dtype=np.float64).reshape(3, 4),
+            np.arange(1, 13, dtype=np.float64).reshape(3, 4),
+        ],
+        axis=0,
+    )
+    np.testing.assert_allclose(gx_ad, expected, atol=1e-12)
+
+
+def test_view_canonicalization_slice_of_concat_and_scatter_add() -> None:
+    """Verify slice(concat) collapses directly and slice(scatter_add) prunes sentinel buckets."""
+    rng = np.random.default_rng(19)
+    a_i = Index("a", IndexSpace("_array_extent_2", "matrix", 2))
+    b_i = Index("b", IndexSpace("_array_extent_3", "matrix", 3))
+    c_i = Index("c", IndexSpace("_array_extent_5", "matrix", 5))
+    d_i = Index("d", IndexSpace("_array_extent_4", "matrix", 4))
+
+    ta = input_tensor("a", TensorSpec((a_i, d_i), dtype="float64", role="input"))
+    tb = input_tensor("b", TensorSpec((b_i, d_i), dtype="float64", role="input"))
+    joined = concat((ta, tb), 0, c_i)
+    sliced_b = slice_tensor(joined, ((2, 5), (0, 4)))
+    p_concat = Program({"out": sliced_b})
+    p_concat_opt = optimize(p_concat)
+    assert all(nd.op != "concat" for nd in p_concat_opt.live_nodes)
+
+    a_np = rng.normal(size=(2, 4))
+    b_np = rng.normal(size=(3, 4))
+    np.testing.assert_allclose(
+        execute(p_concat_opt, {"a": a_np, "b": b_np}).outputs["out"],
+        b_np,
+        atol=1e-12,
+    )
+
+    # Injective slice of a padded scatter_add (position 3 is a 3-entry sentinel bucket).
+    src_i = Index("s", IndexSpace("_array_extent_6", "matrix", 6))
+    tgt_i = Index("t", IndexSpace("_array_extent_4", "matrix", 4))
+    src = input_tensor("src", TensorSpec((src_i, d_i), dtype="float64", role="input"))
+    sa = scatter_add(src, 0, (2, 3, 0, 3, 1, 3), tgt_i)
+    sl_inj = slice_tensor(sa, ((0, 3), (0, 4)))
+    p_sa = Program({"out": sl_inj})
+    p_sa_opt = optimize(p_sa)
+    assert all(nd.op != "scatter_add" for nd in p_sa_opt.live_nodes)
+
+    src_np = rng.normal(size=(6, 4))
+    np.testing.assert_allclose(
+        execute(p_sa_opt, {"src": src_np}).outputs["out"],
+        execute(p_sa, {"src": src_np}).outputs["out"],
+        atol=1e-12,
+    )
+
+    # Non-injective slice with out-of-range sentinel bucket still prunes the sentinel.
+    sa_dup = scatter_add(src, 0, (0, 3, 0, 3, 1, 3), tgt_i)
+    sl_dup = slice_tensor(sa_dup, ((0, 2), (0, 4)))
+    p_dup = Program({"out": sl_dup})
+    p_dup_opt = optimize(p_dup)
+    sa_nodes = [nd for nd in p_dup_opt.live_nodes if nd.op == "scatter_add"]
+    assert len(sa_nodes) == 1
+    assert len(sa_nodes[0].attrs["positions"]) == 3
+    np.testing.assert_allclose(
+        execute(p_dup_opt, {"src": src_np}).outputs["out"],
+        execute(p_dup, {"src": src_np}).outputs["out"],
+        atol=1e-12,
+    )
+
+
+def test_dynamic_cuda_node_invariant_strided_gemm_zero_div_slice_and_warp_matmuls() -> None:
+    """Verify node-invariant stride=0 batched GEMM, zero-div slice, and warp-cooperative matmuls."""
+    n_t, e_t = 17, 29
+    n_i = Index("n", IndexSpace(f"_array_extent_{n_t}", "matrix", n_t))
+    e_i = Index("e", IndexSpace(f"_array_extent_{e_t}", "matrix", e_t))
+    k_i = Index("k", IndexSpace("_array_extent_8", "matrix", 8))
+    o_i = Index("o", IndexSpace("_array_extent_16", "matrix", 16))
+    c_i = Index("c", IndexSpace("_array_extent_64", "matrix", 64))
+
+    # 1. Node-invariant broadcast (N, 16, 8) @ dynamic (N, 8, 64) AND direct
+    #    unbatched-weight (16, 8) @ dynamic (N, 8, 64) -> cublasGemmStridedBatchedEx stride=0.
+    w_static = input_tensor("w_static", TensorSpec((o_i, k_i), dtype="float32", role="parameter"))
+    w_bcast = broadcast(w_static, (n_i, o_i, k_i), (1, 2))
+    x_dyn = input_tensor("x_dyn", TensorSpec((n_i, k_i, c_i), dtype="float32", role="input"))
+    y_batched = einsum("nok,nkc->noc", w_bcast, x_dyn)
+    y_bbg = einsum("ok,nkc->noc", w_static, x_dyn)
+
+    # 2. Leading-axis slice on trailing-dynamic (4, 8, E) -> zero-div arithmetic.
+    f4_i = Index("f4", IndexSpace("_array_extent_4", "matrix", 4))
+    z_trail = input_tensor("z_trail", TensorSpec((f4_i, k_i, e_i), dtype="float32", role="input"))
+    z_s1 = slice_tensor(z_trail, ((1, 2), (0, 8), (0, e_t)))
+    z_s2 = slice_tensor(z_trail, ((2, 3), (0, 8), (0, e_t)))
+    z_prod = multiply(z_s1, reshape(z_s2, z_s1.spec.indices))
+
+    # 3. EdgeLocal NN (10, 16) @ (16, 32) -> (10, 32) and NT (10, 32) @ (8, 32) -> (10, 8).
+    m10_i = Index("m10", IndexSpace("_array_extent_10", "matrix", 10))
+    m16_i = Index("m16", IndexSpace("_array_extent_16", "matrix", 16))
+    m32_i = Index("m32", IndexSpace("_array_extent_32", "matrix", 32))
+    a_e = input_tensor("a_e", TensorSpec((e_i, m10_i, m16_i), dtype="float32", role="input"))
+    b_e = input_tensor("b_e", TensorSpec((e_i, m16_i, m32_i), dtype="float32", role="input"))
+    c_e = input_tensor("c_e", TensorSpec((e_i, k_i, m32_i), dtype="float32", role="input"))
+    mid_nn = einsum("emk,ekc->emc", a_e, b_e)
+    out_nt = einsum("emc,ekc->emk", mid_nn, c_e)
+
+    prog = optimize(Program({"y": y_batched, "y_bbg": y_bbg, "z": z_prod, "out_nt": out_nt}))
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes={
+            "x_dyn": {0: "N"},
+            "z_trail": {2: "E"},
+            "a_e": {0: "E"},
+            "b_e": {0: "E"},
+            "c_e": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        weight_feeds={"w_static": np.ones((16, 8), dtype=np.float32)},
+        target="sm_120",
+    )
+    assert "cublasGemmStridedBatchedEx" in bundle.cuda_source
+    assert "0LL," in bundle.cuda_source
+    assert "(z_0) / (sym1)" not in bundle.cuda_source
+    assert "float b_col[16];" in bundle.cuda_source
+    assert "float b_reg[8];" in bundle.cuda_source

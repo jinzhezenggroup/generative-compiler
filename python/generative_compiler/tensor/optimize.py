@@ -2247,6 +2247,142 @@ def _canonicalize_view(node: Node) -> Node:
                 return _canonicalize_view(
                     Node("broadcast", (source,), node.spec, (("axes", b_axes),))
                 )
+        if (
+            value.op == "concat"
+            and not node.spec.symmetries
+            and not value.spec.symmetries
+        ):
+            # Slicing a concat along its concatenation axis within a single
+            # operand collapses directly to that operand (or a slice of it),
+            # eliminating multi-branch dispatch in downstream kernels.
+            ax = int(value.attrs["axis"])
+            ranges = node.attrs["ranges"]
+            if all(
+                ranges[k] == (0, value.spec.indices[k].extent)
+                for k in range(len(ranges))
+                if k != ax
+            ):
+                start, stop = ranges[ax]
+                cat_cursor = 0
+                for child in value.inputs:
+                    c_len = child.spec.shape[ax]
+                    if cat_cursor <= start and stop <= cat_cursor + c_len:
+                        if (
+                            start == cat_cursor
+                            and stop == cat_cursor + c_len
+                            and child.spec.indices == node.spec.indices
+                            and child.spec.dtype == node.spec.dtype
+                        ):
+                            return child
+                        sub_ranges = tuple(
+                            (start - cat_cursor, stop - cat_cursor)
+                            if k == ax
+                            else ranges[k]
+                            for k in range(len(ranges))
+                        )
+                        if (
+                            child.spec.dtype == node.spec.dtype
+                            and all(
+                                child.spec.indices[k] == node.spec.indices[k]
+                                for k in range(len(ranges))
+                                if k != ax
+                            )
+                        ):
+                            from .ir import slice_tensor as _slice_tensor
+
+                            sliced = _canonicalize_view(_slice_tensor(child, sub_ranges))
+                            if (
+                                sliced.spec.indices == node.spec.indices
+                                and sliced.spec.role == node.spec.role
+                            ):
+                                return sliced
+                            return _canonicalize_view(
+                                Node("reshape", (sliced,), node.spec)
+                            )
+                        break
+                    cat_cursor += c_len
+        if (
+            value.op == "scatter_add"
+            and not node.spec.symmetries
+            and not value.spec.symmetries
+            and value.inputs[0].spec.dtype == node.spec.dtype
+        ):
+            # Slicing a scatter_add along its scatter axis drops out-of-range
+            # sentinel buckets (e.g. padded zero slots from indexed_gather VJP)
+            # and collapses 1-to-1 injective scatter slices directly to
+            # indexed_gather with zero accumulation loop.
+            ax = int(value.attrs["axis"])
+            ranges = node.attrs["ranges"]
+            if all(
+                ranges[k] == (0, value.spec.indices[k].extent)
+                for k in range(len(ranges))
+                if k != ax
+            ):
+                start, stop = ranges[ax]
+                out_len = stop - start
+                positions = value.attrs["positions"]
+                src = value.inputs[0]
+                buckets: dict[int, list[int]] = {}
+                kept_r: list[int] = []
+                pruned_pos: list[int] = []
+                for r_idx, target_p in enumerate(positions):
+                    if start <= target_p < stop:
+                        t_off = int(target_p) - start
+                        buckets.setdefault(t_off, []).append(r_idx)
+                        kept_r.append(r_idx)
+                        pruned_pos.append(t_off)
+                if len(buckets) == out_len and all(
+                    len(v) == 1 for v in buckets.values()
+                ):
+                    inv_pos = tuple(buckets[t][0] for t in range(out_len))
+                    if (
+                        inv_pos == tuple(range(src.spec.shape[ax]))
+                        and node.spec.indices == src.spec.indices
+                    ):
+                        return src
+                    return _canonicalize_view(
+                        Node(
+                            "indexed_gather",
+                            (src,),
+                            node.spec,
+                            (("axis", ax), ("positions", inv_pos)),
+                        )
+                    )
+                if 0 < len(kept_r) < len(positions):
+                    from .types import Index, IndexSpace
+
+                    used_names = {idx.name for idx in src.spec.indices}
+                    base_name = f"{src.spec.indices[ax].name}_pruned"
+                    p_name = base_name
+                    sfx = 0
+                    while p_name in used_names:
+                        p_name = f"{base_name}{sfx}"
+                        sfx += 1
+                    pruned_idx = Index(
+                        p_name, IndexSpace(f"_pruned_{len(kept_r)}", "matrix", len(kept_r))
+                    )
+                    gathered_spec = replace(
+                        src.spec,
+                        indices=src.spec.indices[:ax]
+                        + (pruned_idx,)
+                        + src.spec.indices[ax + 1 :],
+                        role="intermediate",
+                        symmetries=(),
+                    )
+                    gathered = _canonicalize_view(
+                        Node(
+                            "indexed_gather",
+                            (src,),
+                            gathered_spec,
+                            (("axis", ax), ("positions", tuple(kept_r))),
+                        )
+                    )
+                    return Node(
+                        "scatter_add",
+                        (gathered,),
+                        node.spec,
+                        (("axis", ax), ("positions", tuple(pruned_pos))),
+                    )
         full = tuple((0, index.extent) for index in value.spec.indices)
         if node.attrs["ranges"] == full:
             return value

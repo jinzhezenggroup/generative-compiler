@@ -93,6 +93,9 @@ from .cuda_resident_dynamic_plan import (
     CudaResidentDynamicBundle as CudaResidentDynamicBundle,
 )
 from .cuda_resident_dynamic_plan import (
+    _BroadcastBatchedGemm as _BroadcastBatchedGemm,
+)
+from .cuda_resident_dynamic_plan import (
     _collect_virtual_deps as _collect_virtual_deps,
 )
 from .cuda_resident_dynamic_plan import (
@@ -127,6 +130,9 @@ from .cuda_resident_dynamic_plan import (
 )
 from .cuda_resident_dynamic_plan import (
     _local_eff_shape as _local_eff_shape,
+)
+from .cuda_resident_dynamic_plan import (
+    _match_broadcast_batched_gemm as _match_broadcast_batched_gemm,
 )
 from .cuda_resident_dynamic_plan import (
     _NodeLocalRegion as _NodeLocalRegion,
@@ -625,13 +631,28 @@ def emit_cuda_resident_dynamic_source(
             node_invariant_widths=node_invariant_widths,
         )
     )
+    broadcast_batched_gemms: dict[int, _BroadcastBatchedGemm] = {}
+    for i in range(len(plan.steps)):
+        if i in gemm_steps:
+            continue
+        bbg = _match_broadcast_batched_gemm(
+            plan,
+            i,
+            sym_shapes,
+            csr_absorbed,
+            uniform_constants=uniform_constants,
+            node_invariant_widths=node_invariant_widths,
+        )
+        if bbg is not None:
+            broadcast_batched_gemms[i] = bbg
+    all_gemm_steps = gemm_steps | frozenset(broadcast_batched_gemms)
 
     row_dot_info: dict[int, tuple[int, int, int, float]] = {}
     for i, st in enumerate(plan.steps):
         if (
             st.virtual
             or i in csr_absorbed
-            or i in gemm_steps
+            or i in all_gemm_steps
             or i in uniform_constants
             or i in node_invariant_widths
             or st.node.op != "einsum"
@@ -821,7 +842,7 @@ def emit_cuda_resident_dynamic_source(
                     sym_shapes,
                     uniform_constants,
                     region_absorbed,
-                    gemm_steps,
+                    all_gemm_steps,
                     axis_sym,
                     barriers=frozenset(region_barriers),
                     force_materialize=frozenset(csr_hbm_keep),
@@ -2467,7 +2488,7 @@ def emit_cuda_resident_dynamic_source(
                 a_fac = int(b_dim.factor) * int(m_dim.factor) * int(k_dim.factor)
                 b_fac = (
                     int(b_dim.factor) * int(k_dim.factor) * int(n_dim.factor)
-                    if b_step in dyn_slot_id
+                    if (b_step in dyn_slot_id or b_step in node_invariant_widths)
                     else 0
                 )
                 fp16_scratch_by_sym[b_sid] = max(
@@ -2476,6 +2497,31 @@ def emit_cuda_resident_dynamic_source(
                 if b_fac > 0:
                     fp16_scratch_pad = max(fp16_scratch_pad, 128)
             for ch in st.inputs:
+                if (
+                    ch not in dyn_slot_id
+                    and ch not in node_invariant_widths
+                    and ch in static_offsets
+                    and ch not in fp16_weight_map
+                ):
+                    elems = int(plan.steps[ch].node.spec.size)
+                    off16 = aligned(fp16_weights_bytes)
+                    fp16_weight_map[ch] = (off16, elems)
+                    fp16_weights_bytes = off16 + elems * 2
+        for i, bbg in sorted(broadcast_batched_gemms.items()):
+            st = plan.steps[i]
+            if st.node.spec.dtype != "float32":
+                continue
+            assert bbg.b_dim.sym is not None
+            b_sid = sym_ids[bbg.b_dim.sym]
+            dyn_fac = (
+                int(bbg.b_dim.factor) * int(bbg.m_dim.factor) * int(bbg.k_dim.factor)
+                if bbg.a_batched
+                else int(bbg.b_dim.factor) * int(bbg.k_dim.factor) * int(bbg.n_dim.factor)
+            )
+            fp16_scratch_by_sym[b_sid] = max(
+                fp16_scratch_by_sym.get(b_sid, 0), dyn_fac
+            )
+            for ch in (bbg.a_step, bbg.b_step):
                 if (
                     ch not in dyn_slot_id
                     and ch in static_offsets
@@ -4230,6 +4276,264 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                     )
                     continue
 
+            # Warp-cooperative register-tiled 2D per-row matmul fast paths (kNodeW=32):
+            #   Path A (NT, 16 <= K <= 32, 4 <= N <= 16):
+            #     C[M, N] = sum_k A[M, k] * B[N, k]. Lane l_lane owns k = l_lane,
+            #     eliminating stride-K uncoalesced HBM reads and SMEM bank conflicts.
+            #   Path B (NN/TN, 16 <= N <= 32, 4 <= K <= 24, M >= 4):
+            #     C[M, N] = sum_k op(A)[M, k] * B[k, N]. Lane l_lane owns column
+            #     n = l_lane, holding B[0..K-1, l_lane] in registers so all M output
+            #     rows reuse B from registers (M-fold SMEM/HBM read reduction) while
+            #     A[m, k] is a 100% uniform warp broadcast.
+            if (
+                node_w == 32
+                and st_s.node.op == "einsum"
+                and len(st_s.inputs) == 2
+                and st_s.node.spec.dtype == "float32"
+                and _accumulation_dtype(plan, s) == "float32"
+                and inner >= 64
+            ):
+                a_mm = st_s.node.attrs
+                sh_mm = sym_shapes[s]
+                out_lbls_mm = tuple(a_mm["output"])
+                if (
+                    sh_mm
+                    and sh_mm[0].sym == reg_sym
+                    and sh_mm[0].factor == 1
+                    and len(sh_mm) == 3
+                    and sh_mm[1].is_static
+                    and sh_mm[2].is_static
+                ):
+                    m_mm, n_mm = int(sh_mm[1].factor), int(sh_mm[2].factor)
+                    m_lbl_mm, n_lbl_mm = out_lbls_mm[1], out_lbls_mm[2]
+                    in0_mm, in1_mm = st_s.inputs
+                    l0_mm, l1_mm = tuple(a_mm["labels"][0]), tuple(a_mm["labels"][1])
+                    sh0_mm, sh1_mm = sym_shapes[in0_mm], sym_shapes[in1_mm]
+                    mm_ok = (
+                        len(l0_mm) == 3
+                        and len(l1_mm) == 3
+                        and l0_mm[0] == out_lbls_mm[0]
+                        and l1_mm[0] == out_lbls_mm[0]
+                        and sh0_mm[0].sym == reg_sym
+                        and sh0_mm[0].factor == 1
+                        and sh1_mm[0].sym == reg_sym
+                        and sh1_mm[0].factor == 1
+                        and sh0_mm[1].is_static
+                        and sh0_mm[2].is_static
+                        and sh1_mm[1].is_static
+                        and sh1_mm[2].is_static
+                        and not plan.steps[in0_mm].virtual
+                        and not plan.steps[in1_mm].virtual
+                        and in0_mm not in fp16_dyn_steps
+                        and in1_mm not in fp16_dyn_steps
+                        and plan.steps[in0_mm].node.spec.dtype == "float32"
+                        and plan.steps[in1_mm].node.spec.dtype == "float32"
+                    )
+                    if mm_ok:
+                        def _mm_load_2d(
+                            ch_x: int,
+                            r_expr: str,
+                            c_expr: str,
+                            n_rows_x: int,
+                            n_cols_x: int,
+                        ) -> str | None:
+                            flat_x = f"{r_expr} * {n_cols_x}u + {c_expr}"
+                            if ch_x in eff_smem_offsets:
+                                return f"sm_node[{eff_smem_offsets[ch_x]} + {flat_x}]"
+                            if ch_x in dyn_slot_id:
+                                sl_x = dyn_slot_id[ch_x]
+                                off_x = (
+                                    f"__ldg(dyn_offs + {sl_x})"
+                                    if eff_use_offs_ptr
+                                    else f"dyn_off_{sl_x}"
+                                )
+                                return f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_x}) + static_cast<size_t>(node_i) * {n_rows_x * n_cols_x}ULL + {flat_x})"
+                            return None
+
+                        # Path A: NT (K innermost on both operands, 16 <= K <= 32, 4 <= N <= 16).
+                        if (
+                            4 <= m_mm
+                            and 4 <= n_mm <= 16
+                            and l0_mm[2] == l1_mm[2]
+                            and l0_mm[2] not in out_lbls_mm
+                            and 16 <= int(sh0_mm[2].factor) <= 32
+                            and int(sh0_mm[2].factor) == int(sh1_mm[2].factor)
+                            and (
+                                (l0_mm[1] == m_lbl_mm and l1_mm[1] == n_lbl_mm)
+                                or (l0_mm[1] == n_lbl_mm and l1_mm[1] == m_lbl_mm)
+                            )
+                        ):
+                            k_nt = int(sh0_mm[2].factor)
+                            a_ch_nt, b_ch_nt = (
+                                (in0_mm, in1_mm)
+                                if l0_mm[1] == m_lbl_mm
+                                else (in1_mm, in0_mm)
+                            )
+                            a_ld_raw = _mm_load_2d(
+                                a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt
+                            )
+                            b_ld_raw = _mm_load_2d(
+                                b_ch_nt, "bn", "static_cast<unsigned int>(l_lane)", n_mm, k_nt
+                            )
+                            if a_ld_raw is not None and b_ld_raw is not None:
+                                a_ld = (
+                                    a_ld_raw
+                                    if k_nt == 32
+                                    else f"((l_lane < {k_nt}) ? ({a_ld_raw}) : 0.0f)"
+                                )
+                                b_ld = (
+                                    b_ld_raw
+                                    if k_nt == 32
+                                    else f"((l_lane < {k_nt}) ? ({b_ld_raw}) : 0.0f)"
+                                )
+                                coeff_nt = a_mm["coefficient"]
+                                scaled_nt = (
+                                    "row_out"
+                                    if coeff_nt == (1, 1)
+                                    else f"({_cuda_lit('float32', coeff_nt)} * row_out)"
+                                )
+                                stores_nt: list[str] = []
+                                if s in reg.smem_offsets:
+                                    stores_nt.append(
+                                        f"sm_node[{reg.smem_offsets[s]} + am * {n_mm}u + static_cast<unsigned int>(l_lane)] = val_s;"
+                                    )
+                                if s in reg.external_outputs and s in dyn_slot_id:
+                                    sl_nt = dyn_slot_id[s]
+                                    off_nt = (
+                                        f"__ldg(dyn_offs + {sl_nt})"
+                                        if eff_use_offs_ptr
+                                        else f"dyn_off_{sl_nt}"
+                                    )
+                                    if not (s == fp16_step and fp16_skip_f32):
+                                        stores_nt.append(
+                                            f"reinterpret_cast<float*>(dyn_arena + {off_nt})[static_cast<size_t>(node_i) * {m_mm * n_mm}ULL + am * {n_mm}u + static_cast<unsigned int>(l_lane)] = val_s;"
+                                        )
+                                    if s == fp16_step:
+                                        stores_nt.append(
+                                            f"fp16_out[static_cast<size_t>(node_i) * {m_mm * n_mm}ULL + am * {n_mm}u + static_cast<unsigned int>(l_lane)] = {lowp_f_to_1}(val_s);"
+                                        )
+                                body_lines.append(
+                                    f"  {{\n"
+                                    f"    float b_reg[{n_mm}];\n"
+                                    f"#pragma unroll\n"
+                                    f"    for (unsigned int bn = 0; bn < {n_mm}u; ++bn) {{\n"
+                                    f"      b_reg[bn] = {b_ld};\n"
+                                    f"    }}\n"
+                                    f"    for (unsigned int am = 0; am < {m_mm}u; ++am) {{\n"
+                                    f"      const float a_val = {a_ld};\n"
+                                    f"      float row_out = 0.0f;\n"
+                                    f"#pragma unroll\n"
+                                    f"      for (unsigned int bn = 0; bn < {n_mm}u; ++bn) {{\n"
+                                    f"        float acc = a_val * b_reg[bn];\n"
+                                    f"        acc += __shfl_down_sync(node_mask, acc, 16, 32);\n"
+                                    f"        acc += __shfl_down_sync(node_mask, acc, 8, 32);\n"
+                                    f"        acc += __shfl_down_sync(node_mask, acc, 4, 32);\n"
+                                    f"        acc += __shfl_down_sync(node_mask, acc, 2, 32);\n"
+                                    f"        acc += __shfl_down_sync(node_mask, acc, 1, 32);\n"
+                                    f"        const float sum_bn = __shfl_sync(node_mask, acc, 0, 32);\n"
+                                    f"        if (l_lane == static_cast<int>(bn)) row_out = sum_bn;\n"
+                                    f"      }}\n"
+                                    f"      if (l_lane < {n_mm}) {{\n"
+                                    f"        const float val_s = {scaled_nt};\n"
+                                    f"        {' '.join(stores_nt)}\n"
+                                    f"      }}\n"
+                                    f"    }}\n"
+                                    f"  }}"
+                                )
+                                continue
+
+                        # Path B: NN/TN column-register-tiled (16 <= N <= 32, 4 <= K <= 24, M >= 4).
+                        if 4 <= m_mm and 16 <= n_mm <= 32:
+                            a_ch_nn: int | None = None
+                            b_ch_nn: int | None = None
+                            a_trans_nn = False
+                            k_nn = 0
+                            if l1_mm[2] == n_lbl_mm and l1_mm[1] not in out_lbls_mm:
+                                k_lbl_nn = l1_mm[1]
+                                if l0_mm[1] == m_lbl_mm and l0_mm[2] == k_lbl_nn:
+                                    a_ch_nn, b_ch_nn, a_trans_nn = in0_mm, in1_mm, False
+                                    k_nn = int(sh1_mm[1].factor)
+                                elif l0_mm[1] == k_lbl_nn and l0_mm[2] == m_lbl_mm:
+                                    a_ch_nn, b_ch_nn, a_trans_nn = in0_mm, in1_mm, True
+                                    k_nn = int(sh1_mm[1].factor)
+                            elif l0_mm[2] == n_lbl_mm and l0_mm[1] not in out_lbls_mm:
+                                k_lbl_nn = l0_mm[1]
+                                if l1_mm[1] == m_lbl_mm and l1_mm[2] == k_lbl_nn:
+                                    a_ch_nn, b_ch_nn, a_trans_nn = in1_mm, in0_mm, False
+                                    k_nn = int(sh0_mm[1].factor)
+                                elif l1_mm[1] == k_lbl_nn and l1_mm[2] == m_lbl_mm:
+                                    a_ch_nn, b_ch_nn, a_trans_nn = in1_mm, in0_mm, True
+                                    k_nn = int(sh0_mm[1].factor)
+                            if (
+                                a_ch_nn is not None
+                                and b_ch_nn is not None
+                                and 4 <= k_nn <= 24
+                            ):
+                                a_ld_nn = (
+                                    _mm_load_2d(a_ch_nn, "bk", "am", k_nn, m_mm)
+                                    if a_trans_nn
+                                    else _mm_load_2d(a_ch_nn, "am", "bk", m_mm, k_nn)
+                                )
+                                b_ld_nn = _mm_load_2d(
+                                    b_ch_nn,
+                                    "bk",
+                                    "static_cast<unsigned int>(l_lane)",
+                                    k_nn,
+                                    n_mm,
+                                )
+                                if a_ld_nn is not None and b_ld_nn is not None:
+                                    coeff_nn = a_mm["coefficient"]
+                                    scaled_nn = (
+                                        "ein_acc"
+                                        if coeff_nn == (1, 1)
+                                        else f"({_cuda_lit('float32', coeff_nn)} * ein_acc)"
+                                    )
+                                    stores_nn: list[str] = []
+                                    if s in reg.smem_offsets:
+                                        stores_nn.append(
+                                            f"sm_node[{reg.smem_offsets[s]} + am * {n_mm}u + static_cast<unsigned int>(l_lane)] = val_s;"
+                                        )
+                                    if s in reg.external_outputs and s in dyn_slot_id:
+                                        sl_nn = dyn_slot_id[s]
+                                        off_nn = (
+                                            f"__ldg(dyn_offs + {sl_nn})"
+                                            if eff_use_offs_ptr
+                                            else f"dyn_off_{sl_nn}"
+                                        )
+                                        if not (s == fp16_step and fp16_skip_f32):
+                                            stores_nn.append(
+                                                f"reinterpret_cast<float*>(dyn_arena + {off_nn})[static_cast<size_t>(node_i) * {m_mm * n_mm}ULL + am * {n_mm}u + static_cast<unsigned int>(l_lane)] = val_s;"
+                                            )
+                                        if s == fp16_step:
+                                            stores_nn.append(
+                                                f"fp16_out[static_cast<size_t>(node_i) * {m_mm * n_mm}ULL + am * {n_mm}u + static_cast<unsigned int>(l_lane)] = {lowp_f_to_1}(val_s);"
+                                            )
+                                    lane_guard_open = (
+                                        "" if n_mm == 32 else f"    if (l_lane < {n_mm}) {{\n"
+                                    )
+                                    lane_guard_close = "" if n_mm == 32 else "    }\n"
+                                    body_lines.append(
+                                        f"  {{\n"
+                                        f"{lane_guard_open}"
+                                        f"    float b_col[{k_nn}];\n"
+                                        f"#pragma unroll\n"
+                                        f"    for (unsigned int bk = 0; bk < {k_nn}u; ++bk) {{\n"
+                                        f"      b_col[bk] = {b_ld_nn};\n"
+                                        f"    }}\n"
+                                        f"    for (unsigned int am = 0; am < {m_mm}u; ++am) {{\n"
+                                        f"      float ein_acc = 0.0f;\n"
+                                        f"#pragma unroll\n"
+                                        f"      for (unsigned int bk = 0; bk < {k_nn}u; ++bk) {{\n"
+                                        f"        ein_acc = fmaf({a_ld_nn}, b_col[bk], ein_acc);\n"
+                                        f"      }}\n"
+                                        f"      const float val_s = {scaled_nn};\n"
+                                        f"      {' '.join(stores_nn)}\n"
+                                        f"    }}\n"
+                                        f"{lane_guard_close}"
+                                        f"  }}"
+                                    )
+                                    continue
+
             pre, val = _emit_step_compute_stmt(
                 s,
                 "j",
@@ -4528,6 +4832,128 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             continue
 
+        if i in broadcast_batched_gemms:
+            # Broadcast-batched strided GEMM (one operand unbatched with stride=0,
+            # one operand batched on dynamic leading symbol B).
+            bbg = broadcast_batched_gemms[i]
+            assert bbg.b_dim.sym is not None
+            op_a_cm = "CUBLAS_OP_T" if bbg.trans_a else "CUBLAS_OP_N"
+            op_b_cm = "CUBLAS_OP_T" if bbg.trans_b else "CUBLAS_OP_N"
+            g_dtype = step.node.spec.dtype
+            g_cty = _ctype(g_dtype)
+            g_cuda_ty = "CUDA_R_64F" if g_dtype == "float64" else "CUDA_R_32F"
+            compute_t = (
+                "CUBLAS_COMPUTE_64F" if g_dtype == "float64" else "CUBLAS_COMPUTE_32F"
+            )
+            g_alpha_lit = (
+                f"{bbg.alpha:.17e}" if g_dtype == "float64" else f"{bbg.alpha:.9e}f"
+            )
+            m_g_val = int(bbg.m_dim.factor)
+            n_g_val = int(bbg.n_dim.factor)
+            k_g_val = int(bbg.k_dim.factor)
+            lda_val = m_g_val if bbg.trans_a else k_g_val
+            ldb_val = k_g_val if bbg.trans_b else n_g_val
+            ldc_val = n_g_val
+            stride_a = (m_g_val * k_g_val) if bbg.a_batched else 0
+            stride_b = (k_g_val * n_g_val) if bbg.b_batched else 0
+            stride_c = m_g_val * n_g_val
+            b_host_expr = (
+                f"ctx->sym_extents[{sym_ids[bbg.b_dim.sym]}]"
+                if bbg.b_dim.factor == 1
+                else f"({bbg.b_dim.factor}LL * ctx->sym_extents[{sym_ids[bbg.b_dim.sym]}])"
+            )
+
+            def _bbg_ptr(s_idx: int) -> str:
+                if s_idx in dyn_slot_id:
+                    return f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[s_idx]}])"
+                if s_idx in mutable_static_steps:
+                    return f"reinterpret_cast<const {g_cty}*>(ctx->static_arena_mut + {static_offsets[s_idx]}ULL)"
+                return f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[s_idx]}ULL)"
+
+            a_ptr_b = _bbg_ptr(bbg.a_step)
+            b_ptr_b = _bbg_ptr(bbg.b_step)
+            c_ptr_b = f"reinterpret_cast<{g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+            bbg_w_sl = [dyn_slot_id[i]]
+            bbg_r_sl = [dyn_slot_id[s] for s in (bbg.a_step, bbg.b_step) if s in dyn_slot_id]
+            use_lowp_bbg = (
+                use_lowp_gemm
+                and g_dtype == "float32"
+                and (
+                    (
+                        bbg.a_batched
+                        and bbg.a_step in dyn_slot_id
+                        and bbg.b_step in fp16_weight_map
+                    )
+                    or (
+                        bbg.b_batched
+                        and bbg.b_step in dyn_slot_id
+                        and bbg.a_step in fp16_weight_map
+                    )
+                )
+            )
+            if use_lowp_bbg:
+                c_cuda_ty_b = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
+                c_ptr_lowp = (
+                    f"reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                    if i in fp16_dyn_steps
+                    else c_ptr_b
+                )
+                if bbg.a_batched:
+                    b16_off, _ = fp16_weight_map[bbg.b_step]
+                    if bbg.a_step in fp16_dyn_steps:
+                        setup_b = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[bbg.a_step]}]);\n"
+                    else:
+                        setup_b = (
+                            f"      const int64_t total_dyn = static_cast<int64_t>(B_g) * {m_g_val * k_g_val}LL;\n"
+                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_dyn + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr_b}, a16, total_dyn);\n"
+                        )
+                        last_fp16_scratch_step = bbg.a_step
+                    setup_b += f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);\n"
+                else:
+                    a16_off, _ = fp16_weight_map[bbg.a_step]
+                    setup_b = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {a16_off}ULL);\n"
+                    if bbg.b_step in fp16_dyn_steps:
+                        setup_b += f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[bbg.b_step]}]);\n"
+                    else:
+                        setup_b += (
+                            f"      const int64_t total_dyn = static_cast<int64_t>(B_g) * {k_g_val * n_g_val}LL;\n"
+                            f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_dyn + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr_b}, b16, total_dyn);\n"
+                        )
+                        last_fp16_scratch_step = bbg.b_step
+                bbg_stmt = f"""  {{
+    const int B_g = static_cast<int>({b_host_expr});
+    if (B_g > 0) {{
+      const float alpha = {bbg.alpha:.9e}f, beta = 0.0f;
+{setup_b}      cublasGemmStridedBatchedEx(
+          ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, {k_g_val},
+          &alpha,
+          b16, {lowp_cuda_ty}, {ldb_val}, {stride_b}LL,
+          a16, {lowp_cuda_ty}, {lda_val}, {stride_a}LL,
+          &beta,
+          {c_ptr_lowp}, {c_cuda_ty_b}, {ldc_val}, {stride_c}LL,
+          B_g, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }}
+  }}"""
+            else:
+                bbg_stmt = f"""  {{
+    const int B_g = static_cast<int>({b_host_expr});
+    if (B_g > 0) {{
+      const {g_cty} alpha = {g_alpha_lit}, beta = 0;
+      cublasGemmStridedBatchedEx(
+          ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, {k_g_val},
+          &alpha,
+          {b_ptr_b}, {g_cuda_ty}, {ldb_val}, {stride_b}LL,
+          {a_ptr_b}, {g_cuda_ty}, {lda_val}, {stride_a}LL,
+          &beta,
+          {c_ptr_b}, {g_cuda_ty}, {ldc_val}, {stride_c}LL,
+          B_g, {compute_t}, CUBLAS_GEMM_DEFAULT);
+    }}
+  }}"""
+            _add_eval(bbg_stmt, i, i, bbg_w_sl, bbg_r_sl, uses_cublas=True, cost=3)
+            continue
+
         if i in gemm_steps:
             # Direct cuBLAS GEMM (unbatched cublasGemmEx and static/dynamic batched
             # cublasGemmStridedBatchedEx; row-major C[B,M,N] = alpha*op(A)@op(B) + beta*C
@@ -4767,37 +5193,53 @@ __global__ void __launch_bounds__(256) {kname}(
     }}
   }}"""
             else:
-                # Case 3: Dynamic batch B, static M, N, K (dynamic x dynamic on Tensor Cores!).
+                # Case 3: Dynamic batch B, static M, N, K (dynamic x dynamic or
+                # broadcast node-invariant x dynamic via stride=0 on Tensor Cores!).
                 assert b_dim.sym is not None
                 m_g_val = int(m_dim.factor)
                 lda_val = m_g_val if trans_a else k_g_val
+                a_is_niw = a_step in node_invariant_widths
+                b_is_niw = b_step in node_invariant_widths
+                stride_a_c3 = 0 if a_is_niw else m_g_val * k_g_val
+                stride_b_c3 = 0 if b_is_niw else k_g_val * n_g_val
                 b_host_expr = (
                     f"ctx->sym_extents[{sym_ids[b_dim.sym]}]"
                     if b_dim.factor == 1
                     else f"({b_dim.factor}LL * ctx->sym_extents[{sym_ids[b_dim.sym]}])"
                 )
-                if use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
+                if use_lowp_step and (
+                    (a_step in dyn_slot_id or a_is_niw)
+                    and (b_step in dyn_slot_id or b_is_niw)
+                ):
                     a_is_f16 = a_step in fp16_dyn_steps
                     b_is_f16 = b_step in fp16_dyn_steps
-                    a_in_scratch = not a_is_f16 and (
-                        i in fused_fp16_gemms or last_fp16_scratch_step == a_step
+                    a_in_scratch = (
+                        not a_is_f16
+                        and not a_is_niw
+                        and (i in fused_fp16_gemms or last_fp16_scratch_step == a_step)
                     )
                     ab_setup_lines: list[str] = []
+                    a_tot_expr = (
+                        f"{m_g_val * k_g_val}LL"
+                        if a_is_niw
+                        else f"static_cast<int64_t>(B_g) * {m_g_val * k_g_val}LL"
+                    )
+                    b_tot_expr = (
+                        f"{k_g_val * n_g_val}LL"
+                        if b_is_niw
+                        else f"static_cast<int64_t>(B_g) * {k_g_val * n_g_val}LL"
+                    )
                     if a_is_f16:
                         ab_setup_lines.append(
                             f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);"
                         )
                     elif a_in_scratch:
-                        ab_setup_lines.append(
-                            f"      const int64_t total_a = static_cast<int64_t>(B_g) * {m_g_val * k_g_val}LL;"
-                        )
+                        ab_setup_lines.append(f"      const int64_t total_a = {a_tot_expr};")
                         ab_setup_lines.append(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
                     else:
-                        ab_setup_lines.append(
-                            f"      const int64_t total_a = static_cast<int64_t>(B_g) * {m_g_val * k_g_val}LL;"
-                        )
+                        ab_setup_lines.append(f"      const int64_t total_a = {a_tot_expr};")
                         ab_setup_lines.append(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
@@ -4808,14 +5250,12 @@ __global__ void __launch_bounds__(256) {kname}(
                         ab_setup_lines.append(
                             f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}]);"
                         )
-                        if not a_is_f16:
+                        if not a_is_f16 and not a_is_niw:
                             last_fp16_scratch_step = a_step
                     else:
-                        ab_setup_lines.append(
-                            f"      const int64_t total_b = static_cast<int64_t>(B_g) * {k_g_val * n_g_val}LL;"
-                        )
+                        ab_setup_lines.append(f"      const int64_t total_b = {b_tot_expr};")
                         if a_is_f16:
-                            if last_fp16_scratch_step == b_step:
+                            if not b_is_niw and last_fp16_scratch_step == b_step:
                                 ab_setup_lines.append(
                                     f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                                 )
@@ -4826,7 +5266,7 @@ __global__ void __launch_bounds__(256) {kname}(
                                 ab_setup_lines.append(
                                     f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                                 )
-                            last_fp16_scratch_step = b_step
+                            last_fp16_scratch_step = None if b_is_niw else b_step
                         else:
                             ab_setup_lines.append(
                                 "      const int64_t a16_aligned = (total_a + 127LL) & ~127LL;"
@@ -4837,7 +5277,7 @@ __global__ void __launch_bounds__(256) {kname}(
                             ab_setup_lines.append(
                                 f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                             )
-                            last_fp16_scratch_step = a_step
+                            last_fp16_scratch_step = None if a_is_niw else a_step
                     ab_setup_str = "\n".join(ab_setup_lines) + "\n"
                     gemm_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
@@ -4846,8 +5286,8 @@ __global__ void __launch_bounds__(256) {kname}(
 {ab_setup_str}      cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, {k_g_val},
           &alpha,
-          b16, {lowp_cuda_ty}, {ldb_cm}, {k_g_val * n_g_val}LL,
-          a16, {lowp_cuda_ty}, {lda_val}, {m_g_val * k_g_val}LL,
+          b16, {lowp_cuda_ty}, {ldb_cm}, {stride_b_c3}LL,
+          a16, {lowp_cuda_ty}, {lda_val}, {stride_a_c3}LL,
           &beta,
           {c_ptr}, {c_cuda_ty}, {ldc_cm}, {m_g_val * n_g_val}LL,
           B_g, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -4861,8 +5301,8 @@ __global__ void __launch_bounds__(256) {kname}(
       cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, {k_g_val},
           &alpha,
-          {b_ptr}, {g_cuda_ty}, {ldb_cm}, {k_g_val * n_g_val}LL,
-          {a_ptr}, {g_cuda_ty}, {lda_val}, {m_g_val * k_g_val}LL,
+          {b_ptr}, {g_cuda_ty}, {ldb_cm}, {stride_b_c3}LL,
+          {a_ptr}, {g_cuda_ty}, {lda_val}, {stride_a_c3}LL,
           &beta,
           {c_ptr}, {g_cuda_ty}, {ldc_cm}, {m_g_val * n_g_val}LL,
           B_g, {compute_t}, CUBLAS_GEMM_DEFAULT);
