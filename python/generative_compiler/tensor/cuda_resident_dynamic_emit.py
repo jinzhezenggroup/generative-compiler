@@ -50,9 +50,11 @@ from .cpu_resident_emit import (
 )
 from .cuda_dag_schedule import (
     DagOp,
-    _resource_conflict,
     coalesce_symbolic_dag_ops,
+    prepare_coalesce_targets,
+    remap_reordered_dag_ops,
     schedule_cuda_dag_lanes,
+    select_chunked_segments,
 )
 from .cuda_dynamic_bilinear_scatter import (
     BilinearSplineScatterMatch,
@@ -175,6 +177,16 @@ SUPPORTED_GEMM_PRECISIONS: tuple[str, ...] = (
     "bf16",
     "fp8",
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class EvalChunkInfo:
+    """Explicit symbolic-axis chunking metadata attached to one lowered eval op."""
+
+    chunk_sym: str | None = None
+    chunk_kind: str = "none"
+    pre_zero_stmt: str = ""
+    chunk_stmt: str = ""
 
 
 def _try_emit_warp_2d_matmul(
@@ -3594,6 +3606,9 @@ def emit_cuda_resident_dynamic_source(
     fused_fp16_gemms: set[int] = set()
     if use_lowp_gemm:
         sorted_gemms = sorted(gemm_steps)
+        all_scratch_gemm_steps = sorted(
+            set(gemm_steps) | set(broadcast_batched_gemms) | set(run_grouped_gemms)
+        )
         for g_idx_pos, g_step in enumerate(sorted_gemms):
             st = plan.steps[g_step]
             if st.node.spec.dtype != "float32":
@@ -3625,6 +3640,8 @@ def emit_cuda_resident_dynamic_source(
             prev_gemm = sorted_gemms[g_idx_pos - 1] if g_idx_pos > 0 else -1
             if prev_gemm > reg.steps[0]:
                 continue
+            if any(reg.steps[0] < s_mid < g_step for s_mid in all_scratch_gemm_steps):
+                continue
             skip_fp32 = all_consumers[a_step] == {g_step}
             fused_fp16_reg_step[reg.region_id] = (a_step, skip_fp32)
             fused_fp16_gemms.add(g_step)
@@ -3643,9 +3660,8 @@ def emit_cuda_resident_dynamic_source(
     eval_stmts: list[str] = []
     eval_dag_ops: list[DagOp] = []
     eval_step_ranges: list[tuple[int, int]] = []
-    # Per-op symbolic-axis chunking metadata:
-    # (chunk_sym, chunk_kind, pre_zero_stmt, chunk_stmt, uses_prev_fp16_scratch)
-    eval_chunk_info: list[tuple[str | None, str, str, str, bool]] = []
+    # Per-op symbolic-axis chunking metadata (never derived from emitted C++ text).
+    eval_chunk_info: list[EvalChunkInfo] = []
 
     def _add_eval(
         stmt: str,
@@ -3661,23 +3677,19 @@ def emit_cuda_resident_dynamic_source(
         chunk_kind: str = "none",
         pre_zero_stmt: str = "",
         chunk_stmt: str = "",
-    ) -> None:
+        reads_scratch: bool = False,
+        writes_scratch: bool = False,
+        scratch_producer_op: int | None = None,
+        coalescing_barrier: bool = False,
+    ) -> int:
         op_id = len(eval_stmts)
         eval_stmts.append(stmt)
-        uses_prev_scr = (
-            "fp16_scratch_offset" in stmt
-            and lowp_cast_kname not in stmt
-            and "fp16_out" not in stmt
-            and "reinterpret_cast<" in stmt
-            and f"const {lowp_ty}*" in stmt
-        )
         eval_chunk_info.append(
-            (
-                chunk_sym,
-                chunk_kind,
-                pre_zero_stmt,
-                chunk_stmt or stmt,
-                uses_prev_scr,
+            EvalChunkInfo(
+                chunk_sym=chunk_sym,
+                chunk_kind=chunk_kind,
+                pre_zero_stmt=pre_zero_stmt,
+                chunk_stmt=chunk_stmt or stmt,
             )
         )
         eval_dag_ops.append(
@@ -3688,9 +3700,14 @@ def emit_cuda_resident_dynamic_source(
                 uses_cublas=uses_cublas,
                 cost=cost,
                 force_lane0=force_lane0,
+                reads_scratch=reads_scratch,
+                writes_scratch=writes_scratch,
+                scratch_producer_op=scratch_producer_op if reads_scratch else None,
+                coalescing_barrier=coalescing_barrier,
             )
         )
         eval_step_ranges.append((step_start, step_end))
+        return op_id
 
     def _static_key(step_idx: int) -> tuple[str, int, int]:
         """Return exact byte-interval resource key for a static_arena buffer."""
@@ -5967,9 +5984,16 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
         return ksrc, launch
 
     # Emit standalone general kernels & dispatch statements in exact topological plan order.
-    # Track the step currently cached in ctx->fp16_scratch_offset so consecutive GEMMs
-    # consuming the same activation skip redundant cast_f32_to_f16_vec launches.
+    # Track the step and producing eval op_id currently cached at offset 0 of
+    # ctx->fp16_scratch_offset so consecutive GEMMs consuming the same activation
+    # skip redundant casts AND record exact structured scratch producer dependencies.
     last_fp16_scratch_step: int | None = None
+    last_fp16_scratch_op: int | None = None
+
+    def _set_fp16_scratch_cache(step_id: int | None, producer_op: int | None) -> None:
+        nonlocal last_fp16_scratch_step, last_fp16_scratch_op
+        last_fp16_scratch_step = step_id
+        last_fp16_scratch_op = producer_op if step_id is not None else None
 
     for i, step in enumerate(plan.steps):
         if (
@@ -6003,7 +6027,14 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
             )
             w_bm = [dyn_slot_id[i]] if i in dyn_slot_id else []
             _add_eval(
-                bss_fwd_launch_by_step[i], i, i, w_bm, r_bm, force_lane0=True, cost=3
+                bss_fwd_launch_by_step[i],
+                i,
+                i,
+                w_bm,
+                r_bm,
+                force_lane0=True,
+                cost=3,
+                coalescing_barrier=True,
             )
             continue
         if i in bss_bwd_launch_by_step:
@@ -6041,7 +6072,14 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                 r_bm = []
                 w_bm = []
             _add_eval(
-                bss_bwd_launch_by_step[i], i, i, w_bm, r_bm, force_lane0=True, cost=3
+                bss_bwd_launch_by_step[i],
+                i,
+                i,
+                w_bm,
+                r_bm,
+                force_lane0=True,
+                cost=3,
+                coalescing_barrier=True,
             )
             continue
         if i in bss_bwd_skip_steps or i in bss_absorbed:
@@ -6056,6 +6094,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     (),
                     force_lane0=True,
                     cost=3,
+                    coalescing_barrier=True,
                 )
                 continue
             if i == csr_match.bwd_grad_output_step:
@@ -6068,6 +6107,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     (dyn_slot_id[bwd_in_s],) if bwd_in_s in dyn_slot_id else (),
                     force_lane0=True,
                     cost=3,
+                    coalescing_barrier=True,
                 )
                 continue
             if i in csr_absorbed:
@@ -6097,6 +6137,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     uses_cublas=True,
                     force_lane0=True,
                     cost=4,
+                    coalescing_barrier=True,
                 )
                 continue
             if i in mlp_absorbed:
@@ -6122,7 +6163,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     reg.region_id not in fused_dot_by_reg
                     and reg.region_id not in fused_dot_epilogue
                 )
-                _add_eval(
+                reg_op_id = _add_eval(
                     launch,
                     reg.steps[0],
                     reg.steps[-1],
@@ -6132,9 +6173,12 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     force_lane0=uses_fp16_scr or writes_static,
                     chunk_sym=reg.sym_name if nl_chunk_ok else None,
                     chunk_kind="normal" if nl_chunk_ok else "none",
+                    writes_scratch=uses_fp16_scr,
                 )
                 if uses_fp16_scr:
-                    last_fp16_scratch_step = fused_fp16_reg_step[reg.region_id][0]
+                    _set_fp16_scratch_cache(
+                        fused_fp16_reg_step[reg.region_id][0], reg_op_id
+                    )
             continue
 
         if i in row_dot_info:
@@ -6243,6 +6287,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     )
                 )
             )
+            bbg_writes_scratch = False
+            bbg_cache_step: int | None = None
             if use_lowp_bbg:
                 c_cuda_ty_b = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
                 c_ptr_lowp = (
@@ -6260,7 +6306,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_dyn + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr_b}, a16, total_dyn);\n"
                         )
-                        last_fp16_scratch_step = bbg.a_step
+                        bbg_writes_scratch = True
+                        bbg_cache_step = bbg.a_step
                     setup_b += f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);\n"
                 else:
                     a16_off, _ = fp16_weight_map[bbg.a_step]
@@ -6273,7 +6320,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_dyn + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr_b}, b16, total_dyn);\n"
                         )
-                        last_fp16_scratch_step = bbg.b_step
+                        bbg_writes_scratch = True
+                        bbg_cache_step = bbg.b_step
                 bbg_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
     if (B_g > 0) {{
@@ -6303,7 +6351,7 @@ __global__ void __launch_bounds__(256) {kname}(
           B_g, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
-            _add_eval(
+            bbg_op_id = _add_eval(
                 bbg_stmt,
                 i,
                 i,
@@ -6313,7 +6361,10 @@ __global__ void __launch_bounds__(256) {kname}(
                 cost=3,
                 chunk_sym=bbg.b_dim.sym,
                 chunk_kind="normal" if bbg.b_dim.sym is not None else "none",
+                writes_scratch=bbg_writes_scratch,
             )
+            if bbg_writes_scratch:
+                _set_fp16_scratch_cache(bbg_cache_step, bbg_op_id)
             continue
 
         if i in run_grouped_gemms:
@@ -6364,6 +6415,10 @@ __global__ void __launch_bounds__(256) {kname}(
                     rgg.w_step in fp16_weight_map or rgg.w_step in mutable_static_steps
                 )
             )
+            rgg_reads_scratch = False
+            rgg_writes_scratch = False
+            rgg_scratch_producer_op: int | None = None
+            rgg_cache_action: tuple[str, int | None] = ("keep", None)
             if use_lowp_rgg:
                 c_cuda_ty_r = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
                 c_ptr_lowp_r = (
@@ -6383,6 +6438,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     setup_lines_r.append(
                         f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                     )
+                    rgg_reads_scratch = True
+                    rgg_scratch_producer_op = last_fp16_scratch_op
                 else:
                     setup_lines_r.append(
                         f"      const int64_t total_a = {rgg.b_total}LL * static_cast<int64_t>(M_g) * {k_g_val}LL;"
@@ -6393,13 +6450,14 @@ __global__ void __launch_bounds__(256) {kname}(
                     setup_lines_r.append(
                         f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr_r}, a16, total_a);"
                     )
+                    rgg_writes_scratch = True
                 if rgg.w_step in fp16_weight_map:
                     w16_off, _ = fp16_weight_map[rgg.w_step]
                     setup_lines_r.append(
                         f"      const {lowp_ty}* w16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {w16_off}ULL);"
                     )
-                    if rgg.a_step not in fp16_dyn_steps:
-                        last_fp16_scratch_step = rgg.a_step
+                    if rgg.a_step not in fp16_dyn_steps and not rgg_reads_scratch:
+                        rgg_cache_action = ("set", rgg.a_step)
                 else:
                     w_tot = int(plan.steps[rgg.w_step].node.spec.size)
                     if rgg.a_step in fp16_dyn_steps:
@@ -6414,7 +6472,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     setup_lines_r.append(
                         f"      {lowp_cast_kname}<<<static_cast<int>(({w_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({w_ptr_r}, w16, {w_tot}LL);"
                     )
-                    last_fp16_scratch_step = None
+                    rgg_writes_scratch = True
+                    rgg_cache_action = ("clear", None)
                 run_calls: list[str] = []
                 for start_b, run_len, src_idx in rgg.runs:
                     run_calls.append(
@@ -6452,7 +6511,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     + "\n".join(run_calls_f)
                     + "\n    }\n  }"
                 )
-            _add_eval(
+            rgg_op_id = _add_eval(
                 rgg_stmt,
                 i,
                 i,
@@ -6462,7 +6521,14 @@ __global__ void __launch_bounds__(256) {kname}(
                 cost=3,
                 chunk_sym=rgg.m_dim.sym,
                 chunk_kind="normal" if rgg.m_dim.sym is not None else "none",
+                reads_scratch=rgg_reads_scratch,
+                writes_scratch=rgg_writes_scratch,
+                scratch_producer_op=rgg_scratch_producer_op,
             )
+            if rgg_cache_action[0] == "set":
+                _set_fp16_scratch_cache(rgg_cache_action[1], rgg_op_id)
+            elif rgg_cache_action[0] == "clear":
+                _set_fp16_scratch_cache(None, None)
             continue
 
         if i in gemm_steps:
@@ -6556,6 +6622,10 @@ __global__ void __launch_bounds__(256) {kname}(
                 }
             )
             gemm_uses_cublas = True
+            gemm_reads_scratch = False
+            gemm_writes_scratch = False
+            gemm_scratch_producer_op: int | None = None
+            gemm_scratch_cache_action: tuple[str, int | None] = ("keep", None)
             if b_dim.is_static and b_dim.factor == 1 and not k_dim.is_static:
                 # Case 1b: Unbatched dynamic-K GEMM (training weight gradients A^T @ B).
                 assert k_dim.sym is not None
@@ -6708,7 +6778,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                         f"        {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({sb_p}, b16, total_b);"
                                     )
                                 if not (sa_lowp and sb_lowp):
-                                    last_fp16_scratch_step = None
+                                    gemm_writes_scratch = True
+                                    gemm_scratch_cache_action = ("clear", None)
                                 st_lines.append(
                                     f"        cublasGemmEx(ctx->cublas, CUBLAS_OP_N, CUBLAS_OP_T, {sn_v}, {sm_v}, K_g,\n"
                                     f"                     &alpha, b16, {lowp_cuda_ty}, {sn_v}, a16, {lowp_cuda_ty}, {sm_v},\n"
@@ -6916,7 +6987,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                 f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                             )
                         if not (a_is_lowp_dk and b_is_lowp_dk):
-                            last_fp16_scratch_step = None
+                            gemm_writes_scratch = True
+                            gemm_scratch_cache_action = ("clear", None)
                         dk_setup_1b_str = "\n".join(dk_setup_1b) + "\n"
                         gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
@@ -7122,7 +7194,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                         )
                     if not (a_is_lowp_dkb and b_is_lowp_dkb):
-                        last_fp16_scratch_step = None
+                        gemm_writes_scratch = True
+                        gemm_scratch_cache_action = ("clear", None)
                     dk_setup_2b_str = "\n".join(dk_setup_2b) + "\n"
                     gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
@@ -7211,7 +7284,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             c1_lines.append(
                                 f"      {lowp_cast_kname}<<<static_cast<int>(({b_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16_base, {b_tot}LL);"
                             )
-                            last_fp16_scratch_step = None
+                            gemm_writes_scratch = True
+                            gemm_scratch_cache_action = ("clear", None)
                         for j_sl, (sub_a, k_off, k_w) in enumerate(c1_slices):
                             sub_beta_lit = beta_val if j_sl == 0 else "1.0f"
                             b_off_el = k_off if trans_b else k_off * n_g_val
@@ -7229,7 +7303,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                     f"      const int64_t total_a_{j_sl} = static_cast<int64_t>(M_g) * {k_w}LL;\n"
                                     f"      {lowp_cast_kname}<<<static_cast<int>((total_a_{j_sl} + 1023LL) / 1024LL), 256, 0, stream>>>({sa_f_p}, a16_{j_sl}, total_a_{j_sl});"
                                 )
-                                last_fp16_scratch_step = None
+                                gemm_writes_scratch = True
+                                gemm_scratch_cache_action = ("clear", None)
                             c1_lines.append(a16_s)
                             c1_lines.append(
                                 f"      const float beta_{j_sl} = {sub_beta_lit};"
@@ -7274,14 +7349,16 @@ __global__ void __launch_bounds__(256) {kname}(
                             a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
                         elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
                             a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
-                            last_fp16_scratch_step = a_step
+                            gemm_reads_scratch = True
+                            gemm_scratch_producer_op = last_fp16_scratch_op
                         else:
                             a16_setup = (
                                 f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                                 f"      const int64_t total_a = static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
                                 f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
                             )
-                            last_fp16_scratch_step = a_step
+                            gemm_writes_scratch = True
+                            gemm_scratch_cache_action = ("set", a_step)
                         b16_setup = f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);\n"
                     else:
                         b_tot = int(plan.steps[b_step].node.spec.size)
@@ -7302,7 +7379,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                 f"      {lowp_ty}* b16 = a16 + a16_al;\n"
                                 f"      {lowp_cast_kname}<<<static_cast<int>(({b_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, {b_tot}LL);\n"
                             )
-                        last_fp16_scratch_step = None
+                        gemm_writes_scratch = True
+                        gemm_scratch_cache_action = ("clear", None)
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
@@ -7346,14 +7424,16 @@ __global__ void __launch_bounds__(256) {kname}(
                         a16_setup_b2 = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
                     elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
                         a16_setup_b2 = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
-                        last_fp16_scratch_step = a_step
+                        gemm_reads_scratch = True
+                        gemm_scratch_producer_op = last_fp16_scratch_op
                     else:
                         a16_setup_b2 = (
                             f"      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
                         )
-                        last_fp16_scratch_step = a_step
+                        gemm_writes_scratch = True
+                        gemm_scratch_cache_action = ("set", a_step)
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
@@ -7432,6 +7512,8 @@ __global__ void __launch_bounds__(256) {kname}(
                         ab_setup_lines.append(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
+                        gemm_reads_scratch = True
+                        gemm_scratch_producer_op = last_fp16_scratch_op
                     else:
                         ab_setup_lines.append(
                             f"      const int64_t total_a = {a_tot_expr};"
@@ -7442,12 +7524,16 @@ __global__ void __launch_bounds__(256) {kname}(
                         ab_setup_lines.append(
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
                         )
+                        gemm_writes_scratch = True
                     if b_is_f16:
                         ab_setup_lines.append(
                             f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}]);"
                         )
-                        if not a_is_f16 and not a_is_niw:
-                            last_fp16_scratch_step = a_step
+                        if not a_is_f16:
+                            if a_is_niw:
+                                gemm_scratch_cache_action = ("clear", None)
+                            elif not a_in_scratch:
+                                gemm_scratch_cache_action = ("set", a_step)
                     else:
                         ab_setup_lines.append(
                             f"      const int64_t total_b = {b_tot_expr};"
@@ -7457,6 +7543,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                 ab_setup_lines.append(
                                     f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                                 )
+                                gemm_reads_scratch = True
+                                gemm_scratch_producer_op = last_fp16_scratch_op
                             else:
                                 ab_setup_lines.append(
                                     f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
@@ -7464,8 +7552,14 @@ __global__ void __launch_bounds__(256) {kname}(
                                 ab_setup_lines.append(
                                     f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                                 )
-                            last_fp16_scratch_step = None if b_is_niw else b_step
+                                gemm_writes_scratch = True
+                                gemm_scratch_cache_action = (
+                                    ("clear", None) if b_is_niw else ("set", b_step)
+                                )
                         else:
+                            # Simultaneous read+write when a_in_scratch=True:
+                            # a16 reads the prior scratch value at offset 0 while
+                            # b16 casts into a disjoint upper slice of scratch.
                             ab_setup_lines.append(
                                 "      const int64_t a16_aligned = (total_a + 127LL) & ~127LL;"
                             )
@@ -7475,7 +7569,11 @@ __global__ void __launch_bounds__(256) {kname}(
                             ab_setup_lines.append(
                                 f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                             )
-                            last_fp16_scratch_step = None if a_is_niw else a_step
+                            gemm_writes_scratch = True
+                            if a_is_niw:
+                                gemm_scratch_cache_action = ("clear", None)
+                            elif not a_in_scratch:
+                                gemm_scratch_cache_action = ("set", a_step)
                     ab_setup_str = "\n".join(ab_setup_lines) + "\n"
                     gemm_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
@@ -7534,7 +7632,7 @@ __global__ void __launch_bounds__(256) {kname}(
             elif not b_dim.is_static and b_dim.sym is not None:
                 gemm_chunk_sym = b_dim.sym
                 gemm_chunk_kind = "normal"
-            _add_eval(
+            gemm_op_id = _add_eval(
                 gemm_stmt,
                 i,
                 i,
@@ -7546,7 +7644,14 @@ __global__ void __launch_bounds__(256) {kname}(
                 chunk_kind=gemm_chunk_kind,
                 pre_zero_stmt=gemm_pre_zero,
                 chunk_stmt=gemm_chunk_stmt,
+                reads_scratch=gemm_reads_scratch,
+                writes_scratch=gemm_writes_scratch,
+                scratch_producer_op=gemm_scratch_producer_op,
             )
+            if gemm_scratch_cache_action[0] == "set":
+                _set_fp16_scratch_cache(gemm_scratch_cache_action[1], gemm_op_id)
+            elif gemm_scratch_cache_action[0] == "clear":
+                _set_fp16_scratch_cache(None, None)
             continue
 
         # Standalone step (including fast warp/block-parallel scalar FP64 reduce!).
@@ -7770,6 +7875,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     w_slots,
                     tuple(r_slots),
                     force_lane0=True,
+                    coalescing_barrier=True,
                 )
                 continue
             if node.op == "cholesky":
@@ -7819,6 +7925,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 w_slots,
                 tuple(r_slots),
                 force_lane0=(i not in dyn_slot_id),
+                coalescing_barrier=True,
             )
             continue
 
@@ -7963,6 +8070,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     w_slots_c,
                     r_slots_c,
                     force_lane0=True,
+                    coalescing_barrier=True,
                 )
             else:
                 if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
@@ -8832,6 +8940,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     chunk_kind="accum" if sc_chunk_ok else "none",
                     pre_zero_stmt=sc_pre_zero,
                     chunk_stmt=sc_chunk_body,
+                    coalescing_barrier=True,
                 )
             else:
                 sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
@@ -9726,12 +9835,15 @@ __global__ void __launch_bounds__(256) {kname}(
         pinned_full_slots.add(auto_csr_dst_idx_slot)
 
     _idx_target_syms = set((index_target_symbols or {}).values())
+    raw_chunk_syms = [cinfo.chunk_sym for cinfo in eval_chunk_info]
+    raw_chunk_kinds = [cinfo.chunk_kind for cinfo in eval_chunk_info]
+    coal_syms, coal_kinds = prepare_coalesce_targets(
+        eval_dag_ops, raw_chunk_syms, raw_chunk_kinds
+    )
     coalesce_sym: str | None = None
     best_coal_score = 0
     for cand_sym in sym_order:
-        cand_cnt = sum(
-            1 for cs, _, _, _, up in eval_chunk_info if cs == cand_sym and not up
-        )
+        cand_cnt = sum(1 for cs in coal_syms if cs == cand_sym)
         if cand_cnt < 2:
             continue
         w_sym = max(1, int(trace_extents.get(cand_sym, 1))) * (
@@ -9743,52 +9855,16 @@ __global__ void __launch_bounds__(256) {kname}(
             coalesce_sym = cand_sym
 
     if coalesce_sym is not None and len(eval_dag_ops) > 2:
-        coal_barriers: set[int] = set()
-        coal_extra_rw: list[tuple[tuple[typing.Any, ...], tuple[typing.Any, ...]]] = []
-        coal_syms: list[str | None] = []
-        coal_kinds: list[str] = []
-        for op_i, (st_txt, op_item, cinfo) in enumerate(
-            zip(eval_stmts, eval_dag_ops, eval_chunk_info)
-        ):
-            cs, ck, _, _, up = cinfo
-            coal_syms.append(None if up else cs)
-            coal_kinds.append("none" if up else ck)
-            if "fp16_scratch_offset" in st_txt:
-                coal_extra_rw.append((("__fp16_scratch__",), ("__fp16_scratch__",)))
-            else:
-                coal_extra_rw.append(((), ()))
-            if (
-                (not op_item.writes and not op_item.reads)
-                or "mlp_scratch_offset" in st_txt
-                or "cusolver" in st_txt
-                or "conv_im2col" in st_txt
-                or "ctx->csr" in st_txt
-                or "bss_" in st_txt
-                or "d_linalg_err" in st_txt
-            ):
-                coal_barriers.add(op_i)
         perm = coalesce_symbolic_dag_ops(
             eval_dag_ops,
             coal_syms,
             coal_kinds,
             target_sym=coalesce_sym,
-            barriers=coal_barriers,
-            extra_rw=coal_extra_rw,
         )
         if perm != list(range(len(eval_dag_ops))):
             eval_stmts = [eval_stmts[k] for k in perm]
             eval_chunk_info = [eval_chunk_info[k] for k in perm]
-            eval_dag_ops = [
-                DagOp(
-                    op_id=new_i,
-                    writes=eval_dag_ops[k].writes,
-                    reads=eval_dag_ops[k].reads,
-                    uses_cublas=eval_dag_ops[k].uses_cublas,
-                    cost=eval_dag_ops[k].cost,
-                    force_lane0=eval_dag_ops[k].force_lane0,
-                )
-                for new_i, k in enumerate(perm)
-            ]
+            eval_dag_ops = remap_reordered_dag_ops(eval_dag_ops, perm)
 
     # 7a. Symbolic-axis chunked/tiled L2-resident streaming:
     #     Automatically detects maximal contiguous runs of S-chunkable ops whose
@@ -9825,73 +9901,22 @@ __global__ void __launch_bounds__(256) {kname}(
     best_chunk_segs: list[tuple[int, int, set[int], int]] = []
     best_chunk_total_bpu = 0
     _min_seg_bpu = 256 if use_lowp_gemm else 512
+    post_chunk_syms = [cinfo.chunk_sym for cinfo in eval_chunk_info]
+    post_chunk_kinds = [cinfo.chunk_kind for cinfo in eval_chunk_info]
     for cand_sym in sym_order:
         cand_sid = sym_ids[cand_sym]
-        segs_c: list[tuple[int, int, set[int], int]] = []
-        idx_op = 0
-        n_ops_all = len(eval_dag_ops)
-        while idx_op < n_ops_all:
-            csym, ckind, _, _, uses_prev = eval_chunk_info[idx_op]
-            if csym != cand_sym or uses_prev:
-                idx_op += 1
-                continue
-            seg_lo = idx_op
-            accum_targets: list[typing.Any] = []
-            written_targets: list[typing.Any] = []
-            has_scr_writer_in_seg = False
-            last_scr_writer_op = -1
-            while idx_op < n_ops_all:
-                cs_k, ck_k, _, _, up_k = eval_chunk_info[idx_op]
-                if cs_k != cand_sym or (up_k and not has_scr_writer_in_seg):
-                    break
-                op_k = eval_dag_ops[idx_op]
-                acc_t = tuple(accum_targets)
-                # Never read an accumulating target inside the same chunked segment,
-                # and never write the same accumulating target twice in one segment.
-                if acc_t and _resource_conflict(op_k.reads, acc_t):
-                    break
-                if ck_k == "accum" and _resource_conflict(
-                    op_k.writes, acc_t + tuple(written_targets)
-                ):
-                    break
-                if ck_k != "accum" and acc_t and _resource_conflict(op_k.writes, acc_t):
-                    break
-                if ck_k == "accum":
-                    accum_targets.extend(op_k.writes)
-                written_targets.extend(op_k.writes)
-                if not up_k and "fp16_scratch_offset" in eval_stmts[idx_op]:
-                    has_scr_writer_in_seg = True
-                    last_scr_writer_op = idx_op
-                idx_op += 1
-            seg_hi = idx_op - 1
-            # Never split an fp16_scratch producer inside [seg_lo, seg_hi] from an
-            # immediately following uses_prev_scr consumer outside the segment.
-            if (
-                seg_hi >= seg_lo
-                and seg_hi + 1 < n_ops_all
-                and eval_chunk_info[seg_hi + 1][4]
-                and last_scr_writer_op >= seg_lo
-            ):
-                seg_hi = last_scr_writer_op - 1
-                idx_op = last_scr_writer_op
-                if idx_op <= seg_lo:
-                    idx_op = seg_lo + 1
-            if seg_hi > seg_lo:
-                local_sl: set[int] = set()
-                local_bpu = 0
-                for sl_id_c, (sid_c, bpu_c, _, _) in enumerate(dyn_slot_specs):
-                    if (
-                        sid_c == cand_sid
-                        and sl_id_c not in pinned_full_slots
-                        and sl_id_c in slot_op_first
-                        and seg_lo <= slot_op_first[sl_id_c]
-                        and slot_op_last[sl_id_c] <= seg_hi
-                    ):
-                        local_sl.add(sl_id_c)
-                        local_bpu += bpu_c
-                # Profitable only when segment-local footprint is substantial.
-                if local_bpu >= _min_seg_bpu:
-                    segs_c.append((seg_lo, seg_hi, local_sl, local_bpu))
+        segs_c = select_chunked_segments(
+            eval_dag_ops,
+            post_chunk_syms,
+            post_chunk_kinds,
+            target_sym=cand_sym,
+            target_sid=cand_sid,
+            dyn_slot_specs=dyn_slot_specs,
+            pinned_full_slots=pinned_full_slots,
+            slot_op_first=slot_op_first,
+            slot_op_last=slot_op_last,
+            min_seg_bpu=_min_seg_bpu,
+        )
         # High-cardinality source symbols (not gather/scatter index targets) dominate
         # memory traffic in graph/sparse/batched workloads; weight them accordingly.
         sym_card_weight = max(1, int(trace_extents.get(cand_sym, 1))) * (
@@ -9961,6 +9986,7 @@ __global__ void __launch_bounds__(256) {kname}(
         extend_lifetimes: bool,
         indent: str = "",
     ) -> tuple[list[str], bool, int]:
+        gi_to_local = {gi: local_i for local_i, gi in enumerate(op_indices)}
         sub_ops = [
             DagOp(
                 op_id=local_i,
@@ -9969,6 +9995,14 @@ __global__ void __launch_bounds__(256) {kname}(
                 uses_cublas=eval_dag_ops[gi].uses_cublas,
                 cost=eval_dag_ops[gi].cost,
                 force_lane0=eval_dag_ops[gi].force_lane0,
+                reads_scratch=eval_dag_ops[gi].reads_scratch,
+                writes_scratch=eval_dag_ops[gi].writes_scratch,
+                scratch_producer_op=(
+                    gi_to_local[eval_dag_ops[gi].scratch_producer_op]
+                    if eval_dag_ops[gi].scratch_producer_op in gi_to_local
+                    else None
+                ),
+                coalescing_barrier=eval_dag_ops[gi].coalescing_barrier,
             )
             for local_i, gi in enumerate(op_indices)
         ]
@@ -10046,7 +10080,7 @@ __global__ void __launch_bounds__(256) {kname}(
         else:
             final_eval_stmts = blk_lines
     else:
-        chunk_stmts_all = [info[3] for info in eval_chunk_info]
+        chunk_stmts_all = [info.chunk_stmt for info in eval_chunk_info]
         seg_body_stmts: list[str] = []
         cursor_op = 0
         for seg_lo, seg_hi, _, _ in best_chunk_segs:
@@ -10078,9 +10112,9 @@ __global__ void __launch_bounds__(256) {kname}(
             has_dag_lanes = has_dag_lanes or u_df or u_dc
             max_dag_lanes = max(max_dag_lanes, n_lf, n_lc)
             pre_zeros = [
-                f"    {eval_chunk_info[gi][2]}"
+                f"    {eval_chunk_info[gi].pre_zero_stmt}"
                 for gi in seg_idxs
-                if eval_chunk_info[gi][2]
+                if eval_chunk_info[gi].pre_zero_stmt
             ]
             seg_body_stmts.append(
                 f"  if (ctx->sym_extents[{chunk_sym_id}] <= {chunk_size}LL) {{\n"
