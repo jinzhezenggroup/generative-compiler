@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .mlp_match import FusedFp32MlpMatch
+from .mlp_match import FusedFp32MlpMatch, emit_mlp_act_cuda_expr
 
 
 def can_emit_fused_fp16_mlp(
@@ -360,21 +360,27 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
             r0y = " + p0.y" if ly.has_residual else ""
             r1x = " + p1.x" if ly.has_residual else ""
             r1y = " + p1.y" if ly.has_residual else ""
+            act4_lowp = (
+                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ")
+                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ")
+                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ")
+                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ")
+            )
             if H_IS_PADDED:
-                # Zero padded columns strictly in both activations and dsilu so non-zero
-                # derivatives at z=0 (e.g. dsilu(0)=0.5) never leak into valid columns.
+                # Zero padded columns strictly in both activations and derivatives so non-zero
+                # derivatives at z=0 (e.g. dsilu(0)=0.5, dtanh(0)=1.0) never leak into valid columns.
                 pad_mask_lines = (
                     f"        const float m0 = (col0 < {H}) ? 1.0f : 0.0f;\n"
                     f"        const float m1 = (col0 + 1 < {H}) ? 1.0f : 0.0f;\n"
                 )
-                ds_pair0 = "make_float2(m0 * fmaf(y0, 1.0f - s0, s0), m1 * fmaf(y1, 1.0f - s1, s1))"
-                ds_pair1 = "make_float2(m0 * fmaf(y2, 1.0f - s2, s2), m1 * fmaf(y3, 1.0f - s3, s3))"
+                ds_pair0 = "make_float2(m0 * da0, m1 * da1)"
+                ds_pair1 = "make_float2(m0 * da2, m1 * da3)"
                 act_pair0 = f"make_float2(m0 * (y0{r0x}), m1 * (y1{r0y}))"
                 act_pair1 = f"make_float2(m0 * (y2{r1x}), m1 * (y3{r1y}))"
             else:
                 pad_mask_lines = ""
-                ds_pair0 = "make_float2(fmaf(y0, 1.0f - s0, s0), fmaf(y1, 1.0f - s1, s1))"
-                ds_pair1 = "make_float2(fmaf(y2, 1.0f - s2, s2), fmaf(y3, 1.0f - s3, s3))"
+                ds_pair0 = "make_float2(da0, da1)"
+                ds_pair1 = "make_float2(da2, da3)"
                 act_pair0 = f"make_float2(y0{r0x}, y1{r0y})"
                 act_pair1 = f"make_float2(y2{r1x}, y3{r1y})"
             fwd_blocks.append(
@@ -386,11 +392,7 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"      for (int nt = 0; nt < 8; ++nt) {{\n"
                 f"{res_body}"
                 f"{z_unpack}"
-                f"        const float s0 = __fdividef(1.0f, 1.0f + __expf(-z0));\n"
-                f"        const float s1 = __fdividef(1.0f, 1.0f + __expf(-z1));\n"
-                f"        const float s2 = __fdividef(1.0f, 1.0f + __expf(-z2));\n"
-                f"        const float s3 = __fdividef(1.0f, 1.0f + __expf(-z3));\n"
-                f"        const float y0 = z0 * s0, y1 = z1 * s1, y2 = z2 * s2, y3 = z3 * s3;\n"
+                f"{act4_lowp}"
                 f"{pad_mask_lines}"
                 f"        ds_reg[{l_idx}][mt][nt][0] = {f2_to_el2}({ds_pair0});\n"
                 f"        ds_reg[{l_idx}][mt][nt][1] = {f2_to_el2}({ds_pair1});\n"
@@ -416,12 +418,18 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
             r0y = " + p0.y" if ly.has_residual else ""
             r1x = " + p1.x" if ly.has_residual else ""
             r1y = " + p1.y" if ly.has_residual else ""
+            act4_lowp = (
+                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ")
+                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ")
+                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ")
+                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ")
+            )
             if H_IS_PADDED:
-                dz0_expr = f"make_float2((col0 < {H}) ? (wb.x * fmaf(y0, 1.0f - s0, s0)) : 0.0f, (col0 + 1 < {H}) ? (wb.y * fmaf(y1, 1.0f - s1, s1)) : 0.0f)"
-                dz1_expr = f"make_float2((col0 < {H}) ? (wb.x * fmaf(y2, 1.0f - s2, s2)) : 0.0f, (col0 + 1 < {H}) ? (wb.y * fmaf(y3, 1.0f - s3, s3)) : 0.0f)"
+                dz0_expr = f"make_float2((col0 < {H}) ? (wb.x * da0) : 0.0f, (col0 + 1 < {H}) ? (wb.y * da1) : 0.0f)"
+                dz1_expr = f"make_float2((col0 < {H}) ? (wb.x * da2) : 0.0f, (col0 + 1 < {H}) ? (wb.y * da3) : 0.0f)"
             else:
-                dz0_expr = "make_float2(wb.x * fmaf(y0, 1.0f - s0, s0), wb.y * fmaf(y1, 1.0f - s1, s1))"
-                dz1_expr = "make_float2(wb.x * fmaf(y2, 1.0f - s2, s2), wb.y * fmaf(y3, 1.0f - s3, s3))"
+                dz0_expr = "make_float2(wb.x * da0, wb.y * da1)"
+                dz1_expr = "make_float2(wb.x * da2, wb.y * da3)"
             fwd_blocks.append(
                 f"{wo_decl}"
                 f"{wb_decl}"
@@ -437,11 +445,7 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"{wo_load}"
                 f"{wb_load}"
                 f"{z_unpack}"
-                f"        const float s0 = __fdividef(1.0f, 1.0f + __expf(-z0));\n"
-                f"        const float s1 = __fdividef(1.0f, 1.0f + __expf(-z1));\n"
-                f"        const float s2 = __fdividef(1.0f, 1.0f + __expf(-z2));\n"
-                f"        const float s3 = __fdividef(1.0f, 1.0f + __expf(-z3));\n"
-                f"        const float y0 = z0 * s0, y1 = z1 * s1, y2 = z2 * s2, y3 = z3 * s3;\n"
+                f"{act4_lowp}"
                 f"        dot0 = fmaf(y0{r0x}, wo.x, fmaf(y1{r0y}, wo.y, dot0));\n"
                 f"        dot1 = fmaf(y2{r1x}, wo.x, fmaf(y3{r1y}, wo.y, dot1));\n"
                 f"        *reinterpret_cast<{el2_ty}*>(&sm_act[r0_m * {ACT_STRIDE} + swz_h(r0_m, col0)]) = {f2_to_el2}({dz0_expr});\n"
@@ -1251,6 +1255,12 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 if H_IS_PADDED
                 else "        constexpr float m0 = 1.0f, m1 = 1.0f;\n"
             )
+            act4_fp8 = (
+                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ", fast_rcp=True)
+                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ", fast_rcp=True)
+                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ", fast_rcp=True)
+                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ", fast_rcp=True)
+            )
             fwd_blocks.append(
                 f"{b_decl}"
                 f"    float local_amax = 0.0f;\n"
@@ -1265,14 +1275,11 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"        const float z1 = fmaf(acc[mt][nt][1], sc_l, bv.y);\n"
                 f"        const float z2 = fmaf(acc[mt][nt][2], sc_l, bv.x);\n"
                 f"        const float z3 = fmaf(acc[mt][nt][3], sc_l, bv.y);\n"
-                f"        const float s0 = __frcp_rn(1.0f + __expf(-z0)), y0 = z0 * s0;\n"
-                f"        const float s1 = __frcp_rn(1.0f + __expf(-z1)), y1 = z1 * s1;\n"
-                f"        const float s2 = __frcp_rn(1.0f + __expf(-z2)), y2 = z2 * s2;\n"
-                f"        const float s3 = __frcp_rn(1.0f + __expf(-z3)), y3 = z3 * s3;\n"
+                f"{act4_fp8}"
                 f"{res_body}"
                 f"{m_decl}"
-                f"        ds_reg[{l_idx}][mt][nt][0] = __float22half2_rn(make_float2(m0 * fmaf(y0, 1.0f - s0, s0), m1 * fmaf(y1, 1.0f - s1, s1)));\n"
-                f"        ds_reg[{l_idx}][mt][nt][1] = __float22half2_rn(make_float2(m0 * fmaf(y2, 1.0f - s2, s2), m1 * fmaf(y3, 1.0f - s3, s3)));\n"
+                f"        ds_reg[{l_idx}][mt][nt][0] = __float22half2_rn(make_float2(m0 * da0, m1 * da1));\n"
+                f"        ds_reg[{l_idx}][mt][nt][1] = __float22half2_rn(make_float2(m0 * da2, m1 * da3));\n"
                 f"        const float o0 = (r0_m < valid_m) ? (m0 * (y0{r0x})) : 0.0f;\n"
                 f"        const float o1 = (r0_m < valid_m) ? (m1 * (y1{r0y})) : 0.0f;\n"
                 f"        const float o2 = (r1_m < valid_m) ? (m0 * (y2{r1x})) : 0.0f;\n"
@@ -1367,6 +1374,12 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 if WARPS_N > 1
                 else ""
             )
+            act4_fp8 = (
+                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ", fast_rcp=True)
+                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ", fast_rcp=True)
+                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ", fast_rcp=True)
+                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ", fast_rcp=True)
+            )
             fwd_blocks.append(
                 f"{b_decl}{wo_decl}{wb_decl}{sm_e_block}"
                 f"    float local_amax = 0.0f;\n"
@@ -1382,18 +1395,15 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"        const float z1 = fmaf(acc[mt][nt][1], sc_l, bv.y);\n"
                 f"        const float z2 = fmaf(acc[mt][nt][2], sc_l, bv.x);\n"
                 f"        const float z3 = fmaf(acc[mt][nt][3], sc_l, bv.y);\n"
-                f"        const float s0 = __frcp_rn(1.0f + __expf(-z0)), y0 = z0 * s0;\n"
-                f"        const float s1 = __frcp_rn(1.0f + __expf(-z1)), y1 = z1 * s1;\n"
-                f"        const float s2 = __frcp_rn(1.0f + __expf(-z2)), y2 = z2 * s2;\n"
-                f"        const float s3 = __frcp_rn(1.0f + __expf(-z3)), y3 = z3 * s3;\n"
+                f"{act4_fp8}"
                 f"{res_tail}"
                 f"{m_decl}"
                 f"        ep0 = fmaf(m0 * (y0{r0x}), wov.x, fmaf(m1 * (y1{r0y}), wov.y, ep0));\n"
                 f"        ep1 = fmaf(m0 * (y2{r1x}), wov.x, fmaf(m1 * (y3{r1y}), wov.y, ep1));\n"
-                f"        const float dz0 = (r0_m < valid_m) ? (m0 * wbv.x * fmaf(y0, 1.0f - s0, s0)) : 0.0f;\n"
-                f"        const float dz1 = (r0_m < valid_m) ? (m1 * wbv.y * fmaf(y1, 1.0f - s1, s1)) : 0.0f;\n"
-                f"        const float dz2 = (r1_m < valid_m) ? (m0 * wbv.x * fmaf(y2, 1.0f - s2, s2)) : 0.0f;\n"
-                f"        const float dz3 = (r1_m < valid_m) ? (m1 * wbv.y * fmaf(y3, 1.0f - s3, s3)) : 0.0f;\n"
+                f"        const float dz0 = (r0_m < valid_m) ? (m0 * wbv.x * da0) : 0.0f;\n"
+                f"        const float dz1 = (r0_m < valid_m) ? (m1 * wbv.y * da1) : 0.0f;\n"
+                f"        const float dz2 = (r1_m < valid_m) ? (m0 * wbv.x * da2) : 0.0f;\n"
+                f"        const float dz3 = (r1_m < valid_m) ? (m1 * wbv.y * da3) : 0.0f;\n"
                 f"        acc[mt][nt][0] = dz0; acc[mt][nt][1] = dz1; acc[mt][nt][2] = dz2; acc[mt][nt][3] = dz3;\n"
                 f"        local_amax = fmaxf(local_amax, fmaxf(fmaxf(fabsf(dz0), fabsf(dz1)), fmaxf(fabsf(dz2), fabsf(dz3))));\n"
                 f"      }}\n"

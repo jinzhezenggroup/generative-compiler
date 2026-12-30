@@ -51,6 +51,9 @@ def test_rule_codes_names_and_categories_are_valid_and_unique() -> None:
                 f"{rule.code}.{field_name} must be a non-empty string"
             )
         assert rule.backends, f"{rule.code}.backends must be non-empty"
+        assert rule.scope in ("general", "domain-pattern"), (
+            f"{rule.code}.scope must be 'general' or 'domain-pattern', got {rule.scope!r}"
+        )
 
     # Related rule codes must resolve to real rules.
     for rule in rules.OPTIMIZATION_RULES:
@@ -107,6 +110,15 @@ def test_lookup_and_filter_helpers() -> None:
 
     cuda_rules = rules.list_rules(backend="cuda")
     assert all("all" in item.backends or "cuda" in item.backends for item in cuda_rules)
+
+    general_rules = rules.list_rules(scope="general")
+    domain_rules = rules.list_rules(scope="domain-pattern")
+    assert general_rules and domain_rules
+    assert len(general_rules) + len(domain_rules) == len(rules.OPTIMIZATION_RULES)
+    assert {r.code for r in domain_rules} == {"FUS005", "FUS006", "FUS007"}
+    assert rules.get_rule("ALG009").module_path == "generative_compiler.tensor.optimize"
+    assert rules.get_rule("ALG010").module_path == "generative_compiler.tensor.optimize"
+    assert rules.get_rule("FUS008").scope == "general"
 
 
 def test_rules_module_import_is_dependency_light() -> None:

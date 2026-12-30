@@ -1,0 +1,403 @@
+"""Tests for generalized compiler rules (ALG009/ALG010, FUS008, AFF004/AFF006, RuleScope)."""
+
+from __future__ import annotations
+
+from fractions import Fraction
+
+import numpy as np
+import pytest
+from generative_compiler import rules
+from generative_compiler.array_api import namespace as xp
+from generative_compiler.array_api.array import SymbolicArray
+from generative_compiler.mlip import ArrayApiTracer
+from generative_compiler.mlip import (
+    _prune_ad_zero_branches as mlip_prune_ad_zero_branches,
+)
+from generative_compiler.mlip import (
+    fold_static_weight_subgraphs as mlip_fold_static_weight_subgraphs,
+)
+from generative_compiler.tensor import (
+    AffineSchedulePolicy,
+    AffineTargetConfig,
+    AoAdjointTileGroup,
+    AoAdjointTileSpec,
+    Index,
+    IndexSpace,
+    PanelAdjointTileGroup,
+    PanelAdjointTileSpec,
+    Program,
+    TensorSpec,
+    add,
+    compile_dynamic_program,
+    constant,
+    einsum,
+    execute,
+    fold_static_weight_subgraphs,
+    input_tensor,
+    optimize,
+    plan_affine_schedule,
+    prune_ad_zero_branches,
+    transpose_program,
+)
+from generative_compiler.tensor.cuda_ao_adjoint_tile import (
+    AoAdjointTile,
+    emit_ao_tile_support,
+)
+from generative_compiler.tensor.cuda_panel_adjoint_tile import (
+    PanelAdjointTile,
+    emit_panel_adjoint_tile_support,
+)
+from generative_compiler.tensor.native_jit import compile_and_load
+
+
+def test_alg009_and_alg010_canonical_tensor_optimize_and_reexports() -> None:
+    """Verify ALG009/ALG010 live in tensor.optimize and work on generic TensorIR."""
+    assert mlip_prune_ad_zero_branches is prune_ad_zero_branches
+    assert mlip_fold_static_weight_subgraphs is fold_static_weight_subgraphs
+
+    # ALG009: dead _zero_like AD branch is pruned while live branch survives.
+    d_sp = IndexSpace("d", "matrix", 3)
+    i = Index("i", IndexSpace("n", "batch", 4))
+    j = Index("j", d_sp)
+    j2 = Index("j2", d_sp)
+    x = input_tensor("x", TensorSpec((i, j), dtype="float32", role="input"))
+    w = input_tensor("w", TensorSpec((j, j2), dtype="float32", role="input"))
+    z_zero = add(x, x, coefficients=(0, 0))
+    dead_mm = einsum("ij,jk->ik", z_zero, w)
+    out = add(x, dead_mm, coefficients=(1, 1))
+    pruned = prune_ad_zero_branches(Program({"y": out}))
+    assert all(nd.op != "einsum" for nd in pruned.live_nodes)
+    rng = np.random.default_rng(7)
+    x_val = rng.normal(size=(4, 3)).astype(np.float32)
+    np.testing.assert_allclose(execute(pruned, {"x": x_val}).outputs["y"], x_val)
+
+    # ALG010: static weight subgraph (w_raw @ w_proj) is precomputed at compile time.
+    k = Index("k", IndexSpace("k", "matrix", 5))
+    w_raw = input_tensor("w_raw", TensorSpec((j, k), dtype="float32", role="input"))
+    w_proj = input_tensor("w_proj", TensorSpec((k, j2), dtype="float32", role="input"))
+    w_eff = einsum("jk,kl->jl", w_raw, w_proj)
+    y_dyn = einsum("ij,jl->il", x, w_eff)
+    prog = Program({"y": y_dyn})
+    wr_val = rng.normal(size=(3, 5)).astype(np.float32)
+    wp_val = rng.normal(size=(5, 3)).astype(np.float32)
+    folded, new_weights = fold_static_weight_subgraphs(
+        prog, {"w_raw": wr_val, "w_proj": wp_val}
+    )
+    assert "w_raw" not in new_weights and "w_proj" not in new_weights
+    assert len(new_weights) == 1
+    expected = x_val @ (wr_val @ wp_val)
+    got = execute(folded, {"x": x_val, **new_weights}).outputs["y"]
+    np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_panel_adjoint_tile_generalizes_beyond_qc_space_names() -> None:
+    """Verify AFF004/AFF006 PanelAdjointTile works for arbitrary (row, col) index spaces."""
+    assert AoAdjointTile is PanelAdjointTile
+    assert AoAdjointTileSpec is PanelAdjointTileSpec
+    assert AoAdjointTileGroup is PanelAdjointTileGroup
+    assert emit_ao_tile_support is emit_panel_adjoint_tile_support
+
+    cfg = AffineTargetConfig()
+    assert cfg.panel_tile_rows == cfg.ao_tile_rows == 32
+    assert cfg.panel_tile_inner == cfg.ao_tile_inner == 16
+    assert cfg.panel_tile_points == cfg.ao_tile_points == 2
+    assert cfg.panel_tile_lanes == cfg.ao_tile_rights == 2
+    assert cfg.panel_tile_threads == cfg.ao_tile_threads
+    assert cfg.panel_tile_shared_words(2, 3) == cfg.ao_tile_shared_words(2, 3)
+
+    # Non-QC domain spaces: ("sample", "basis") instead of ("point", "ao").
+    row_sp = IndexSpace("sample", "batch", 8)
+    col_sp = IndexSpace("basis", "matrix", 32)
+    r = Index("r", row_sp)
+    c0 = Index("c0", col_sp)
+    c1 = Index("c1", col_sp)
+
+    w = input_tensor("w", TensorSpec((r,), dtype="float64", role="input"))
+    panel = input_tensor("panel", TensorSpec((r, c0), dtype="float64", role="input"))
+    mat = input_tensor("mat", TensorSpec((c1, c0), dtype="float64", role="input"))
+    adj = einsum("p,pk,qk->pq", w, panel, mat)
+    out = add(adj, coefficients=(1,))
+    prog = Program({"out": out})
+
+    policy = AffineSchedulePolicy(
+        fuse_elementwise=True,
+        fuse_contraction_epilogues=True,
+        tiled_ao_adjoints=True,
+    )
+    sched = plan_affine_schedule(
+        prog,
+        name="generic_panel",
+        backend="cuda",
+        extents={"sample": "nsamples", "basis": "nbasis"},
+        policy=policy,
+        right_inputs=("mat",),
+    )
+    assert out in sched.panel_tiles
+    spec = sched.panel_tiles[out]
+    assert spec.row_space == "sample"
+    assert spec.col_space == "basis"
+    assert len(sched.panel_tile_groups) == 1
+
+    tile = PanelAdjointTile(
+        "generic_tile",
+        (w, panel, mat),
+        varying=frozenset({mat}),
+        row_extent_field="nsamples",
+        col_extent_field="nbasis",
+    )
+    tile.add(adj, "acc0", "1.0")
+    code, (m_cnt, p_cnt) = tile.emit(["  task.output[0] = acc0;"])
+    assert "shape.nbasis" in code and "shape.nsamples" in code
+    assert m_cnt == cfg.panel_tile_lanes and p_cnt == 1
+
+    support = emit_panel_adjoint_tile_support(
+        cfg, row_extent_field="nsamples", col_extent_field="nbasis"
+    )
+    assert "panel_tile_storage" in support
+    assert "shape.nbasis" in support and "shape.nsamples" in support
+
+
+def _build_mlp_fwd_bwd_program(
+    activations: tuple[str, ...],
+    *,
+    n_rows: int = 16,
+    d_in: int = 32,
+    hidden: int = 64,
+    residual: bool = True,
+    seed: int = 42,
+) -> tuple[Program, dict[str, np.ndarray], dict[str, dict[int, str]]]:
+    """Build a dynamic-N residual MLP forward + exact Reverse-AD TensorIR program."""
+    rng = np.random.default_rng(seed)
+    tr = ArrayApiTracer()
+    x_arr = tr.register_input("x", (n_rows, d_in), dtype="float32", differentiable=True)
+    weights: dict[str, np.ndarray] = {}
+
+    def _apply_act(z_arr: SymbolicArray, kind: str) -> SymbolicArray:
+        if kind == "silu":
+            sig = 1.0 / (1.0 + xp.exp(-z_arr))
+            return z_arr * sig
+        if kind == "tanh":
+            return xp.tanh(z_arr)
+        if kind == "sigmoid":
+            return 1.0 / (1.0 + xp.exp(-z_arr))
+        if kind == "relu":
+            zero = xp.zeros_like(z_arr)
+            return xp.where(z_arr > zero, z_arr, zero)
+        if kind == "relu_ge":
+            return xp.maximum(z_arr, 0.0)
+        raise ValueError(kind)
+
+    with tr.activate():
+        cur = x_arr
+        for l_idx, act_kind in enumerate(activations):
+            in_w = d_in if l_idx == 0 else hidden
+            w_val = rng.normal(
+                scale=1.0 / np.sqrt(in_w), size=(in_w, hidden)
+            ).astype(np.float32)
+            b_val = rng.normal(scale=0.1, size=(hidden,)).astype(np.float32)
+            w_arr = tr.register_input(f"w{l_idx}", w_val.shape, dtype="float32")
+            b_arr = tr.register_input(f"b{l_idx}", b_val.shape, dtype="float32")
+            weights[f"w{l_idx}"] = w_val
+            weights[f"b{l_idx}"] = b_val
+            z = (cur @ w_arr) + b_arr
+            y = _apply_act(z, act_kind)
+            if residual and l_idx > 0:
+                y = cur + y
+            cur = y
+
+        w_out_val = rng.normal(scale=0.25, size=(hidden,)).astype(np.float32)
+        b_out_val = np.array(0.05, dtype=np.float32)
+        w_out_arr = tr.register_input("w_out", w_out_val.shape, dtype="float32")
+        b_out_arr = tr.register_input("b_out", (), dtype="float32")
+        weights["w_out"] = w_out_val
+        weights["b_out"] = b_out_val
+
+        e_atom = (cur @ w_out_arr) + b_out_arr
+        e_tot = xp.sum(e_atom)
+
+    primal = Program({"e_atom": e_atom.node, "e_tot": e_tot.node})
+    vjp = transpose_program(
+        primal,
+        ("e_tot",),
+        inputs=("x",),
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    cot_name = next(iter(vjp.input_map))
+    grad_name = next(iter(vjp.output_map))
+    primal_inputs_by_name = {
+        nd.attrs["name"]: nd for nd in primal.nodes if nd.op == "input"
+    }
+    one_cot = constant(Fraction(1), TensorSpec((), dtype="float32", role="constant"))
+    repl = {}
+    for nd in vjp.program.nodes:
+        if nd.op == "input":
+            nm = nd.attrs["name"]
+            if nm == cot_name:
+                repl[nd] = one_cot
+            elif nm in primal_inputs_by_name:
+                repl[nd] = primal_inputs_by_name[nm]
+            else:
+                repl[nd] = nd
+            continue
+        new_in = tuple(repl[c] for c in nd.inputs)
+        if new_in == nd.inputs:
+            repl[nd] = nd
+        else:
+            from generative_compiler.tensor.ir import Node, _infer
+
+            spec = _infer(nd.op, new_in, nd.attrs, nd.spec)
+            repl[nd] = Node(nd.op, new_in, spec, nd.attributes)
+    combined = optimize(
+        prune_ad_zero_branches(
+            Program(
+                {
+                    "e_atom": e_atom.node,
+                    "e_tot": e_tot.node,
+                    "dx": repl[vjp.program.outputs[grad_name]],
+                }
+            )
+        )
+    )
+    dyn_axes = {"x": {0: "N"}}
+    return combined, weights, dyn_axes
+
+
+@pytest.mark.parametrize(
+    "activations",
+    [
+        ("tanh", "tanh", "tanh"),
+        ("sigmoid", "sigmoid"),
+        ("relu", "relu", "relu"),
+        ("relu_ge", "relu_ge"),
+        ("tanh", "relu", "silu"),
+    ],
+)
+@pytest.mark.parametrize("gemm_precision", ["fp32", "bf16"])
+def test_fus008_generalized_mlp_activations_cuda_codegen(
+    activations: tuple[str, ...],
+    gemm_precision: str,
+) -> None:
+    """Verify FUS008 matches and emits fused CUDA MLP kernels for Tanh/Sigmoid/ReLU/mixed."""
+    prog, weights, dyn_axes = _build_mlp_fwd_bwd_program(activations)
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=("N",),
+        weight_feeds=weights,
+        gemm_precision=gemm_precision,
+    )
+    assert bundle.manifest["fused_fp32_mlp"] is True
+    if "tanh" in activations:
+        assert "tanhf(" in bundle.cuda_source
+    if "relu" in activations:
+        assert "> 0.0f" in bundle.cuda_source
+    if "relu_ge" in activations:
+        assert ">= 0.0f" in bundle.cuda_source
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "activations",
+    [
+        ("tanh", "tanh", "tanh"),
+        ("sigmoid", "sigmoid"),
+        ("relu", "relu", "relu"),
+        ("relu_ge", "relu_ge"),
+        ("tanh", "relu", "silu"),
+    ],
+)
+@pytest.mark.parametrize("n_eval", [64, 2048])
+def test_fus008_generalized_mlp_activations_gpu_parity(
+    activations: tuple[str, ...],
+    n_eval: int,
+    tmp_path,
+) -> None:
+    """Verify real-GPU numerical parity (forward + backward) for generalized FUS008 activations."""
+    prog, weights, dyn_axes = _build_mlp_fwd_bwd_program(
+        activations, n_rows=16, d_in=32, hidden=64
+    )
+    exe = compile_and_load(
+        prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=("N",),
+        weight_feeds=weights,
+        cache_dir=str(tmp_path),
+    )
+    try:
+        assert exe.manifest["fused_fp32_mlp"] is True
+        rng = np.random.default_rng(123)
+        x_eval = rng.normal(size=(n_eval, 32)).astype(np.float32)
+        got = exe.run({"x": x_eval})
+
+        # Reference execution via pure NumPy forward + exact analytic backward.
+        hs = [x_eval]
+        zs = []
+        for l_idx, act in enumerate(activations):
+            z = hs[-1] @ weights[f"w{l_idx}"] + weights[f"b{l_idx}"]
+            zs.append(z)
+            if act == "silu":
+                s = 1.0 / (1.0 + np.exp(-z))
+                y = z * s
+            elif act == "tanh":
+                y = np.tanh(z)
+            elif act == "sigmoid":
+                y = 1.0 / (1.0 + np.exp(-z))
+            elif act == "relu":
+                y = np.where(z > 0.0, z, 0.0).astype(np.float32)
+            elif act == "relu_ge":
+                y = np.where(z >= 0.0, z, 0.0).astype(np.float32)
+            else:
+                raise AssertionError(act)
+            if l_idx > 0:
+                y = y + hs[-1]
+            hs.append(y.astype(np.float32))
+
+        ref_e_atom = hs[-1] @ weights["w_out"] + weights["b_out"]
+        ref_e_tot = np.sum(ref_e_atom, dtype=np.float32)
+
+        dh = np.broadcast_to(weights["w_out"], (n_eval, 64)).astype(np.float32)
+        for l_idx in range(len(activations) - 1, -1, -1):
+            z = zs[l_idx]
+            act = activations[l_idx]
+            if act == "silu":
+                s = 1.0 / (1.0 + np.exp(-z))
+                da = s * (1.0 + z * (1.0 - s))
+            elif act == "tanh":
+                t = np.tanh(z)
+                da = 1.0 - t * t
+            elif act == "sigmoid":
+                s = 1.0 / (1.0 + np.exp(-z))
+                da = s * (1.0 - s)
+            elif act == "relu":
+                da = (z > 0.0).astype(np.float32)
+            elif act == "relu_ge":
+                da = (z >= 0.0).astype(np.float32)
+            else:
+                raise AssertionError(act)
+            dz = (dh * da).astype(np.float32)
+            dx_prev = (dz @ weights[f"w{l_idx}"].T).astype(np.float32)
+            if l_idx > 0:
+                dh = dx_prev + dh
+            else:
+                ref_dx = dx_prev
+
+        np.testing.assert_allclose(got["e_atom"], ref_e_atom, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(got["e_tot"], ref_e_tot, rtol=2e-4, atol=2e-3)
+        np.testing.assert_allclose(got["dx"], ref_dx, rtol=1e-4, atol=1e-4)
+    finally:
+        exe.close()
+
+
+def test_rules_scope_classification_metadata() -> None:
+    """Confirm RuleScope metadata is exposed in public API and accurately partitions rules."""
+    assert "RuleScope" in rules.__all__
+    domain = {r.code for r in rules.list_rules(scope="domain-pattern")}
+    general = {r.code for r in rules.list_rules(scope="general")}
+    assert domain == {"FUS005", "FUS006", "FUS007"}
+    assert "FUS008" in general
+    assert "ALG009" in general and "ALG010" in general
+    assert "AFF004" in general and "AFF006" in general
+    assert domain.isdisjoint(general)

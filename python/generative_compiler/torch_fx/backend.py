@@ -16,7 +16,7 @@ from fractions import Fraction
 import numpy as np
 
 from ..array_api.array import SymbolicArray
-from ..mlip.array_api_trace import ArrayApiTracer, _prune_ad_zero_branches
+from ..mlip.array_api_trace import ArrayApiTracer
 from ..tensor import (
     Program,
     TensorSpec,
@@ -27,6 +27,7 @@ from ..tensor import (
     transpose_program,
 )
 from ..tensor import ir as tensor_ir
+from ..tensor.optimize import prune_ad_zero_branches as _prune_ad_zero_branches
 
 
 def _require_torch() -> typing.Any:

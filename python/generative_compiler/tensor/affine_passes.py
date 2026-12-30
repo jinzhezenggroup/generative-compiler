@@ -182,23 +182,62 @@ class AffineTargetConfig:
         return 2 * self.matrix_tile * (self.matrix_tile + 1) * 8
 
     @property
-    def ao_tile_threads(self) -> int:
-        """Thread block size for one point/AO shared-memory adjoint tile."""
+    def panel_tile_rows(self) -> int:
+        """Output columns per shared-memory batched matrix-panel adjoint tile."""
+        return self.ao_tile_rows
+
+    @property
+    def panel_tile_inner(self) -> int:
+        """Contraction depth K per shared-memory matrix-panel adjoint tile."""
+        return self.ao_tile_inner
+
+    @property
+    def panel_tile_points(self) -> int:
+        """Rows per shared-memory matrix-panel adjoint tile."""
+        return self.ao_tile_points
+
+    @property
+    def panel_tile_lanes(self) -> int:
+        """Batched right-hand-side lanes per shared-memory matrix-panel adjoint tile."""
+        return self.ao_tile_rights
+
+    @property
+    def panel_tile_threads(self) -> int:
+        """Thread block size for one batched matrix-panel shared-memory adjoint tile."""
         return self.ao_tile_rows * self.ao_tile_points * self.ao_tile_rights
 
     @property
-    def ao_tile_matrix_words(self) -> int:
-        """FP64 words per bank-conflict-padded AO density tile."""
+    def panel_tile_matrix_words(self) -> int:
+        """FP64 words per bank-conflict-padded square matrix tile."""
         return self.ao_tile_inner * (self.ao_tile_rows + 1)
 
     @property
-    def ao_tile_panel_words(self) -> int:
-        """FP64 words per shared-memory AO/weight panel tile."""
+    def panel_tile_panel_words(self) -> int:
+        """FP64 words per shared-memory row-by-inner panel tile."""
         return self.ao_tile_inner * self.ao_tile_points
 
+    def panel_tile_shared_words(self, matrices: int, panels: int) -> int:
+        """Total FP64 shared-memory words for one matrix-panel adjoint tile kernel."""
+        return matrices * self.panel_tile_matrix_words + panels * self.panel_tile_panel_words
+
+    @property
+    def ao_tile_threads(self) -> int:
+        """Backward-compatible alias for :attr:`panel_tile_threads`."""
+        return self.panel_tile_threads
+
+    @property
+    def ao_tile_matrix_words(self) -> int:
+        """Backward-compatible alias for :attr:`panel_tile_matrix_words`."""
+        return self.panel_tile_matrix_words
+
+    @property
+    def ao_tile_panel_words(self) -> int:
+        """Backward-compatible alias for :attr:`panel_tile_panel_words`."""
+        return self.panel_tile_panel_words
+
     def ao_tile_shared_words(self, matrices: int, panels: int) -> int:
-        """Total FP64 shared-memory words for one AO adjoint tile kernel."""
-        return matrices * self.ao_tile_matrix_words + panels * self.ao_tile_panel_words
+        """Backward-compatible alias for :meth:`panel_tile_shared_words`."""
+        return self.panel_tile_shared_words(matrices, panels)
 
     @property
     def register_budget_accumulators(self) -> int:
@@ -474,8 +513,8 @@ class EpilogueSplitSpec:
 
 
 @dataclass(frozen=True)
-class AoAdjointTileSpec:
-    """Shared-memory panel/matrix reuse specification for one point/AO output."""
+class PanelAdjointTileSpec:
+    """Shared-memory panel/matrix reuse specification for one matrix-panel output."""
 
     output_node: Node
     sum_count: int
@@ -484,11 +523,13 @@ class AoAdjointTileSpec:
     shared_words: int
     shared_bytes: int
     register_bucket: int
+    row_space: str = "point"
+    col_space: str = "ao"
 
 
 @dataclass(frozen=True)
-class AoAdjointTileGroup:
-    """One shared-memory + register-pressure compatible launch group of AO tiles."""
+class PanelAdjointTileGroup:
+    """One shared-memory + register-pressure compatible launch group of panel adjoint tiles."""
 
     group_id: int
     register_bucket: int
@@ -497,6 +538,11 @@ class AoAdjointTileGroup:
     max_shared_bytes: int
     occupancy_upper_bound: float | None = None
     limiting_resources: tuple[str, ...] = ()
+
+
+# Backward-compatible aliases retained for existing callers.
+AoAdjointTileSpec = PanelAdjointTileSpec
+AoAdjointTileGroup = PanelAdjointTileGroup
 
 
 @dataclass(frozen=True)
@@ -556,6 +602,16 @@ class AffineProgramSchedule:
     cse_nodes_removed: int
     pass_pipeline_identity: str
     pass_records: tuple[PassRecord, ...]
+
+    @property
+    def panel_tiles(self) -> Mapping[Node, PanelAdjointTileSpec]:
+        """Domain-neutral view of batched matrix-panel adjoint tile specs."""
+        return self.ao_tiles
+
+    @property
+    def panel_tile_groups(self) -> tuple[PanelAdjointTileGroup, ...]:
+        """Domain-neutral view of batched matrix-panel adjoint tile launch groups."""
+        return self.ao_tile_groups
 
     @property
     def identity(self) -> str:
@@ -976,28 +1032,39 @@ def _analyze_ao_adjoint_tile(
     state: _ScheduleBuildState,
     *,
     strict: bool,
-) -> AoAdjointTileSpec | None:
-    """Analyze whether a varying point/AO output admits shared-memory AO tiling."""
+) -> PanelAdjointTileSpec | None:
+    """Analyze whether a varying 2D matrix-panel output admits shared-memory tiling."""
     uses = Counter(source for node in state.nodes for source in node.inputs)
-    if uses[root] or state.node_dims[root] != ("shape.points", "shape.nao"):
+    if uses[root] or len(state.node_dims[root]) != 2 or len(root.spec.indices) != 2:
         if strict:
-            raise ValueError("tiled AO adjoints require terminal point/AO outputs")
+            raise ValueError(
+                "tiled panel adjoints require terminal 2D matrix-panel outputs"
+            )
+        return None
+    root_spaces = tuple(axis.space.name for axis in root.spec.indices)
+    if root_spaces[0] == root_spaces[1]:
+        if strict:
+            raise ValueError(
+                "tiled panel adjoints require distinct (row, col) output spaces"
+            )
         return None
     target = state.policy.target
     leaves = set(state.kernel_inputs[root])
     panels: set[tuple[Node, Node | None, Fraction]] = set()
     matrices: set[tuple[Node, bool]] = set()
     sum_count = 0
+    row_space_found: str | None = root_spaces[0]
+    col_space_found: str | None = root_spaces[1]
     seen: set[Node] = set()
 
     def walk(node: Node) -> bool:
-        nonlocal sum_count
+        nonlocal sum_count, row_space_found, col_space_found
         if node in seen:
             return True
         seen.add(node)
         if node is not root and node in leaves:
             if strict:
-                raise ValueError("unsupported direct operand in tiled AO epilogue")
+                raise ValueError("unsupported direct operand in tiled panel epilogue")
             return False
         if node.op in ("einsum", "reduce"):
             if (
@@ -1007,78 +1074,93 @@ def _analyze_ao_adjoint_tile(
             ):
                 if strict:
                     raise ValueError(
-                        "AO adjoint tile requires a weighted point/AO contraction"
+                        "panel adjoint tile requires a weighted 3-operand matrix-panel contraction"
                     )
                 return False
             weight_indices, first_indices, second_indices = node.attrs["labels"]
             weight, first, second = node.inputs
-            output_ao = node.attrs["output"][1]
-            contraction_ao = 3 - output_ao
-            ao_first = first_indices == (0, contraction_ao)
-            ao, matrix = (first, second) if ao_first else (second, first)
-            ao_indices, matrix_indices = (
+            output_col = node.attrs["output"][1]
+            contraction_col = 3 - output_col
+            panel_first = first_indices == (0, contraction_col)
+            panel, matrix = (first, second) if panel_first else (second, first)
+            panel_indices, matrix_indices = (
                 (first_indices, second_indices)
-                if ao_first
+                if panel_first
                 else (second_indices, first_indices)
             )
+            weight_spaces = tuple(axis.space.name for axis in weight.spec.indices)
+            panel_spaces = tuple(axis.space.name for axis in panel.spec.indices)
+            matrix_spaces = tuple(axis.space.name for axis in matrix.spec.indices)
             if (
                 weight_indices != (0,)
-                or ao_indices != (0, contraction_ao)
+                or panel_indices != (0, contraction_col)
                 or matrix_indices
-                not in ((output_ao, contraction_ao), (contraction_ao, output_ao))
-                or any(
-                    tuple(axis.space.name for axis in operand.spec.indices) != expected
-                    for operand, expected in (
-                        (weight, ("point",)),
-                        (ao, ("point", "ao")),
-                        (matrix, ("ao", "ao")),
-                    )
-                )
+                not in ((output_col, contraction_col), (contraction_col, output_col))
+                or len(weight_spaces) != 1
+                or len(panel_spaces) != 2
+                or len(matrix_spaces) != 2
             ):
                 if strict:
-                    raise ValueError("unsupported AO adjoint tile operand layout")
+                    raise ValueError("unsupported panel adjoint tile operand layout")
                 return False
-            column = matrix_indices[1] == contraction_ao
+            row_sp = weight_spaces[0]
+            col_sp = matrix_spaces[0]
+            if (
+                row_sp == col_sp
+                or panel_spaces != (row_sp, col_sp)
+                or matrix_spaces != (col_sp, col_sp)
+            ):
+                if strict:
+                    raise ValueError("unsupported panel adjoint tile operand layout")
+                return False
+            if row_space_found is None:
+                row_space_found = row_sp
+                col_space_found = col_sp
+            elif (row_space_found, col_space_found) != (row_sp, col_sp):
+                if strict:
+                    raise ValueError("inconsistent index spaces in panel adjoint tile")
+                return False
+            column = matrix_indices[1] == contraction_col
             matrices.add((matrix, column))
             coeff = Fraction(*node.attrs["coefficient"])
-            panel_key = (ao, weight, coeff) if ao_first else (ao, None, Fraction(1))
+            panel_key = (panel, weight, coeff) if panel_first else (panel, None, Fraction(1))
             panels.add(panel_key)
             sum_count += 1
             return True
         if node.op in ("constant", "add", "multiply"):
             return all(walk(child) for child in node.inputs)
         if strict:
-            raise ValueError("unsupported direct operand in tiled AO epilogue")
+            raise ValueError("unsupported direct operand in tiled panel epilogue")
         return False
 
     if not walk(root):
         return None
-    if sum_count == 0:
+    if sum_count == 0 or row_space_found is None or col_space_found is None:
         if strict:
-            raise ValueError("tiled AO adjoint output has no AO reduction")
+            raise ValueError("tiled panel adjoint output has no matrix-panel reduction")
         return None
     matrix_count = sum(
-        target.ao_tile_rights if matrix in state.varying else 1
+        target.panel_tile_lanes if matrix in state.varying else 1
         for matrix, _ in matrices
     )
     panel_count = sum(
-        target.ao_tile_rights
-        if (ao in state.varying or (weight is not None and weight in state.varying))
+        target.panel_tile_lanes
+        if (panel in state.varying or (weight is not None and weight in state.varying))
         else 1
-        for ao, weight, _ in panels
+        for panel, weight, _ in panels
     )
-    shared_words = target.ao_tile_shared_words(matrix_count, panel_count)
+    shared_words = target.panel_tile_shared_words(matrix_count, panel_count)
     shared_bytes = shared_words * 8
     if shared_bytes > target.max_shared_bytes:
         if strict:
             raise ValueError(
-                f"AO adjoint tile shared memory {shared_bytes} exceeds limit "
+                f"panel adjoint tile shared memory {shared_bytes} exceeds limit "
                 f"{target.max_shared_bytes}"
             )
         return None
     bucket_limit = target.effective_tile_group_accumulator_limit
     register_bucket = (sum_count - 1) // bucket_limit
-    return AoAdjointTileSpec(
+    return PanelAdjointTileSpec(
         output_node=root,
         sum_count=sum_count,
         matrix_tiles=matrix_count,
@@ -1086,6 +1168,8 @@ def _analyze_ao_adjoint_tile(
         shared_words=shared_words,
         shared_bytes=shared_bytes,
         register_bucket=register_bucket,
+        row_space=row_space_found,
+        col_space=col_space_found,
     )
 
 

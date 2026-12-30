@@ -24,10 +24,18 @@ from generative_compiler.common.value_numbering import (
 
 from .complexity import _monomial, analyze_complexity, reassociate_einsums
 from .gemm_lowering import match_direct_gemm_axes
-from .ir import PRIMITIVES, Node, _infer, constant
+from .ir import (
+    PRIMITIVES,
+    Node,
+    _infer,
+    add,
+    broadcast,
+    constant,
+    input_tensor,
+)
 from .precision import precision_execution_contracts, remap_precision_execution
 from .program import Program, hash_node
-from .types import spec_to_payload
+from .types import TensorSpec, spec_to_payload
 
 PASSES = (
     "dead_nodes",
@@ -2974,3 +2982,244 @@ def prepare_for_backend(
         },
         definitions=prepared.definitions if diagnostic_bisection else (),
     )
+
+
+def prune_ad_zero_branches(program: Program) -> Program:
+    """Eliminate dead AD zero branches anchored solely by ``_zero_like`` adds.
+
+    ``ad_program._zero_like(x)`` represents a zero tensor as
+    ``add(x, x, coefficients=(0, 0))`` so exact-mode passes can retain domain
+    checks. When lowering general AD programs (including PyTorch FX, JAX Jaxpr,
+    and Array API graphs) for native execution, dead tangent subgraphs anchored
+    by those zero-coefficient sums would otherwise stay live.
+
+    This pass originates zero markers *exclusively* from ``add`` terms with exact
+    ``(0, 1)`` coefficients (leaving intentional dynamic-axis anchors such as
+    ``x * 0.0`` untouched), drops zero-coefficient add terms, propagates those
+    AD zeros through linear/shape/scatter/multiply/einsum ops, and rebuilds the
+    reachable DAG.
+    """
+    repl: dict[Node, Node] = {}
+    is_ad_zero: set[Node] = set()
+
+    def _make_zero(spec: TensorSpec) -> Node:
+        sc = constant(
+            Fraction(0),
+            TensorSpec(
+                dtype=spec.dtype,
+                representation=spec.representation,
+                role="constant",
+            ),
+        )
+        return sc if not spec.indices else broadcast(sc, spec.indices, ())
+
+    for node in program.nodes:
+        new_in = tuple(repl[ch] for ch in node.inputs)
+        op = node.op
+        if op == "add":
+            coeffs = node.attrs["coefficients"]
+            kept_in: list[Node] = []
+            kept_cf: list[Fraction] = []
+            for ch, cf in zip(new_in, coeffs, strict=True):
+                if cf == (0, 1) or ch in is_ad_zero:
+                    continue
+                kept_in.append(ch)
+                kept_cf.append(Fraction(*cf))
+            if not kept_in:
+                z = _make_zero(node.spec)
+                repl[node] = z
+                is_ad_zero.add(z)
+                continue
+            if len(kept_in) == 1 and kept_cf[0] == 1:
+                repl[node] = kept_in[0]
+                continue
+            if len(kept_in) != len(new_in):
+                updated = add(*kept_in, coefficients=tuple(kept_cf))
+                repl[node] = updated
+                continue
+        elif (
+            op
+            in (
+                "reduce",
+                "reshape",
+                "broadcast",
+                "transpose",
+                "slice",
+                "gather",
+                "indexed_gather",
+                "scatter_add",
+                "stop_gradient",
+                "cast",
+                "runtime_indexed_select",
+                "runtime_indexed_scatter_add",
+            )
+            and new_in
+            and new_in[0] in is_ad_zero
+        ) or (op in ("multiply", "einsum") and any(ch in is_ad_zero for ch in new_in)):
+            z = _make_zero(node.spec)
+            repl[node] = z
+            is_ad_zero.add(z)
+            continue
+
+        if new_in == node.inputs:
+            repl[node] = node
+        else:
+            spec = _infer(op, new_in, node.attrs, node.spec)
+            repl[node] = Node(op, new_in, spec, node.attributes)
+
+    new_outs = {name: repl[nd] for name, nd in program.outputs.items()}
+    return Program(new_outs)
+
+
+# Backward-compatible private alias retained for internal callers.
+_prune_ad_zero_branches = prune_ad_zero_branches
+
+
+def fold_static_weight_subgraphs(
+    program: Program,
+    weight_feeds: typing.Mapping[str, typing.Any],
+) -> tuple[Program, dict[str, typing.Any]]:
+    """Compile-time fold maximal subgraphs depending solely on static constants & weights.
+
+    Evaluates maximal static subgraphs (such as frozen embedding projections,
+    FiLM parameter tables, or pre-transformed model weight tensors) once at
+    compile time and replaces each boundary node with a fresh static weight
+    input, pruning now-dead original weights from the returned feed dict.
+
+    Keeps :mod:`generative_compiler.tensor.optimize` NumPy-free at import time
+    by loading NumPy and the reference interpreter lazily on invocation.
+    """
+    import numpy as np  # noqa: TID251
+
+    from .interpreter import execute
+
+    feeds_out: dict[str, typing.Any] = dict(weight_feeds)
+    weight_names = set(feeds_out.keys())
+
+    static_nodes: set[Node] = set()
+    has_weight_ancestor: set[Node] = set()
+    for nd in program.nodes:
+        if nd.op == "constant":
+            static_nodes.add(nd)
+        elif nd.op == "input":
+            if nd.attrs["name"] in weight_names:
+                static_nodes.add(nd)
+                has_weight_ancestor.add(nd)
+        elif nd.op == "broadcast":
+            # Never fold broadcast into a static weight: downstream dynamic
+            # shape propagation may upgrade a broadcast-created axis to a
+            # runtime symbolic extent.
+            continue
+        elif nd.op in ("gather", "indexed_gather") and (
+            (positions := nd.attrs.get("positions", ()))
+            and (
+                (len(positions) > 1 and all(p == positions[0] for p in positions))
+                or (
+                    len(positions) > len(set(positions))
+                    and nd.spec.size * nd.spec.itemsize > 65536
+                )
+            )
+        ):
+            # Never fold uniform-position gathers (dynamic shape propagation
+            # promotes them to broadcast axes) or large repeated-index gathers
+            # (which would duplicate static weights in weights.bin instead of
+            # lowering via run-grouped BLAS GEMMs).
+            continue
+        elif nd.inputs and all(ch in static_nodes for ch in nd.inputs):
+            static_nodes.add(nd)
+            if any(ch in has_weight_ancestor for ch in nd.inputs):
+                has_weight_ancestor.add(nd)
+
+    consumers: dict[Node, list[Node]] = {nd: [] for nd in program.nodes}
+    for nd in program.nodes:
+        for ch in nd.inputs:
+            if ch in consumers:
+                consumers[ch].append(nd)
+    out_set = set(program.outputs.values())
+
+    boundaries: list[Node] = []
+    for nd in program.nodes:
+        if (
+            nd not in static_nodes
+            or nd not in has_weight_ancestor
+            or nd.op in ("input", "constant", "broadcast")
+        ):
+            continue
+        if nd.spec.dtype not in ("float32", "float64"):
+            continue
+        if nd in out_set or any(c not in static_nodes for c in consumers[nd]):
+            boundaries.append(nd)
+
+    if not boundaries:
+        return program, feeds_out
+
+    sub_outs = {f"_sf_{i}": nd for i, nd in enumerate(boundaries)}
+    sub_prog = Program(sub_outs)
+    sub_in_names = {nd.attrs["name"] for nd in sub_prog.nodes if nd.op == "input"}
+    sub_feeds = {k: feeds_out[k] for k in sub_in_names if k in feeds_out}
+    retained_est = sum(n.spec.size * n.spec.itemsize for n in sub_prog.live_nodes) + sum(
+        n.spec.size * n.spec.itemsize for n in sub_prog.outputs.values()
+    )
+    if retained_est <= 256 * 1024 * 1024:
+        eval_res = execute(sub_prog, sub_feeds).outputs
+    else:
+        # Large multi-million-parameter models can exceed the default 256 MiB
+        # single-pass retained-byte cap when all folded weights are held live
+        # simultaneously. Evaluate each boundary independently so intermediate
+        # buffers are released immediately between folded weight tensors.
+        eval_res = {}
+        for i, nd in enumerate(boundaries):
+            one_prog = Program({"_sf": nd})
+            one_in = {n.attrs["name"] for n in one_prog.nodes if n.op == "input"}
+            one_feeds = {k: feeds_out[k] for k in one_in if k in feeds_out}
+            one_bytes = sum(
+                n.spec.size * n.spec.itemsize for n in one_prog.live_nodes
+            ) + (nd.spec.size * nd.spec.itemsize)
+            eval_res[f"_sf_{i}"] = execute(
+                one_prog,
+                one_feeds,
+                max_bytes=max(256 * 1024 * 1024, int(one_bytes) + 1024),
+            ).outputs["_sf"]
+
+    repl_map: dict[Node, Node] = {}
+    used_names = set(feeds_out.keys())
+    next_id = 0
+    for i, nd in enumerate(boundaries):
+        arr = np.asarray(eval_res[f"_sf_{i}"], dtype=np.dtype(nd.spec.dtype))
+        if arr.ndim > 0:
+            arr = np.ascontiguousarray(arr)
+        else:
+            arr = arr.reshape(())
+        while f"w_folded_{next_id}" in used_names:
+            next_id += 1
+        wname = f"w_folded_{next_id}"
+        used_names.add(wname)
+        next_id += 1
+        feeds_out[wname] = arr
+        new_spec = TensorSpec(
+            nd.spec.indices,
+            dtype=nd.spec.dtype,
+            representation=nd.spec.representation,
+            role="input",
+            differentiable=False,
+        )
+        repl_map[nd] = input_tensor(wname, new_spec)
+
+    rebuilt: dict[Node, Node] = {}
+    for nd in program.nodes:
+        if nd in repl_map:
+            rebuilt[nd] = repl_map[nd]
+            continue
+        new_in = tuple(rebuilt[ch] for ch in nd.inputs)
+        if new_in == nd.inputs:
+            rebuilt[nd] = nd
+        else:
+            spec = _infer(nd.op, new_in, nd.attrs, nd.spec)
+            rebuilt[nd] = Node(nd.op, new_in, spec, nd.attributes)
+
+    folded_prog = optimize(
+        Program({name: rebuilt[nd] for name, nd in program.outputs.items()})
+    )
+    live_in = {nd.attrs["name"] for nd in folded_prog.nodes if nd.op == "input"}
+    feeds_live = {k: v for k, v in feeds_out.items() if k in live_in}
+    return folded_prog, feeds_live

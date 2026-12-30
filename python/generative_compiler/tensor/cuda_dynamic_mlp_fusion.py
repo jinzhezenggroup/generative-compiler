@@ -1,38 +1,34 @@
 """Generic fully-fused FP32 residual-MLP forward+backward compiler pass for TensorIR CUDA.
 
-Detects per-node multi-layer SiLU residual MLP chains followed by a scalar linear
-head (and optional per-node FP64 energy bias + total FP64 sum reduction) paired
-with their exact Reverse-AD backward chain:
+Detects per-node multi-layer residual MLP chains using general pointwise
+activations (``silu``, ``tanh``, ``sigmoid``, ``relu``, ``relu_ge``) followed
+by a scalar linear head (and optional per-node FP64 bias + total reduction)
+paired with their exact Reverse-AD backward chain:
 
     Forward:
-      h_0   = silu(X @ W_0 + b_0)
-      h_l   = silu(h_{l-1} @ W_l + b_l) [+ h_{l-1}]        (l = 1 .. L-1)
+      h_0   = act_0(X @ W_0 + b_0)
+      h_l   = act_l(h_{l-1} @ W_l + b_l) [+ h_{l-1}]        (l = 1 .. L-1)
       e_i   = float64(h_{L-1} @ w_out + b_out) [+ e_bias_i]
       E_tot = sum_i e_i                                     (optional)
 
     Backward (exact Reverse AD):
       dh_{L-1} = w_out_bwd
-      dz_l     = dh_l * dsilu(z_l)                          (l = L-1 .. 0)
+      dz_l     = dh_l * dact_l(z_l)                         (l = L-1 .. 0)
       dh_{l-1} = dz_l @ W_l^T [+ dh_l if residual_l]
       dX       = dz_0 @ W_0^T
 
-When matched under ``gemm_precision == "fp32"``, the compiler emits a hybrid
-strict IEEE FP32 execution engine with load-time pre-transposed ``W_l^T``:
-
-- **Small-N regime (``n_nodes <= 1536``)**: ONE single fully-fused kernel
-  (``cp.async`` double-buffered weight staging in SMEM, zero intermediate HBM
-  allocation or traffic, ``BM = 4 / 8 / 16`` dispatch) eliminating launch
-  latency and maximizing SM occupancy.
-- **Large-N regime (``n_nodes > 1536``)**: ``2L`` warp-tiled ``8x8`` outer-product
-  kernels (``BM=64, BN=64/128, BK=16``, overlapped ``cp.async`` weight pipeline +
-  register-prefetched ``A`` + register-double-buffered ``LDS.128`` fragments)
-  with fully fused bias/SiLU/dSiLU/residual/head/energy-reduction epilogues
-  (zero separate elementwise/reduction kernels, sustaining 45-50 TFLOPs/s strict
-  FP32 on RTX 5090).
+When matched, the compiler emits hybrid FP32 / Tensor Core execution engines
+with load-time pre-transposed ``W_l^T`` across small-N and large-N regimes.
 """
 
 from __future__ import annotations
 
+from ._cuda_dynamic.mlp_match import (
+    ACTIVATION_KIND_IDS as ACTIVATION_KIND_IDS,
+)
+from ._cuda_dynamic.mlp_match import (
+    SUPPORTED_MLP_ACTIVATIONS as SUPPORTED_MLP_ACTIVATIONS,
+)
 from ._cuda_dynamic.mlp_match import (
     FusedFp32MlpMatch as FusedFp32MlpMatch,
 )
@@ -62,6 +58,9 @@ from ._cuda_dynamic.mlp_match import (
 )
 from ._cuda_dynamic.mlp_match import (
     _unwrap_static_1d as _unwrap_static_1d,
+)
+from ._cuda_dynamic.mlp_match import (
+    emit_mlp_act_cuda_expr as emit_mlp_act_cuda_expr,
 )
 from ._cuda_dynamic.mlp_match import (
     match_fused_fp32_mlp_chain as match_fused_fp32_mlp_chain,
