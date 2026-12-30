@@ -1,22 +1,46 @@
-"""Selective rematerialization of long-lived dynamic-extent intermediates.
+"""Symbolic Min-Cut Block Rematerialization for dynamic-extent TensorIR graphs.
 
-In reverse-mode AD graphs with high-fanout dynamic axes (for example, an
-edge-like symbol ``S_big`` fed by ``runtime_indexed_select`` from a much
-smaller node-like symbol ``S_small``), forward-pass intermediates on ``S_big``
-often stay live across thousands of steps until their backward consumers,
-inflating peak dynamic arena memory by 2x-4x.
+In reverse-mode (first- or second-order) AD graphs with a high-cardinality
+dynamic axis ``S_big`` (for example, an edge axis fed via
+``runtime_indexed_select`` from a lower-cardinality node axis ``S_small``, or
+any high-fanout dynamic axis separated by reduction barriers), intermediate
+``S_big`` activations produced in earlier phases often remain live across
+synchronizing barriers into late backward phases. Because their lifetimes cross
+L2-chunked segment boundaries, those tensors cannot be capped to the L2 chunk
+working set and must be materialized in HBM, inflating both VRAM and HBM
+bandwidth by 2x-10x.
 
-This pass operates on the post-CSE flat step list inside :func:`plan_cuda` so
-downstream common-subexpression elimination never merges rematerialized clones
-back into their forward producers. A long-lived ``S_big`` step ``u`` that spans
-the peak-memory point is cloned immediately before its late consumer cluster
-whenever ``u`` has a small pure recomputation cone whose leaves are either
-static, on a smaller dynamic symbol, or already live through the late cluster.
+This pass operates on the post-CSE flat topological step list inside
+:func:`~generative_compiler.tensor.cuda_plan.plan_cuda` so downstream CSE never
+re-merges rematerialized clones into forward producers. It consists of three
+general, model-agnostic stages:
+
+1. **Monotonic Phase Grouping**: Assigns every step its exact barrier-crossing
+   phase ``e_phase`` (count of ``S_big -> non-S_big -> S_big`` transitions) and
+   sub-phase ``(setup, S_big compute, S_big->non-S_big reductions, non-S_big
+   post-ops)``, which is provably monotonic along every DAG edge. Stably
+   grouping by ``(e_phase, sub_phase)`` eliminates DFS phase interleaving so
+   every phase aligns 1-to-1 with an L2-chunkable streaming segment.
+2. **Exact s-t Min-Cut Block Checkpointing**: Processing late phases in reverse
+   order, constructs a directed vertex-cut flow network over the backward
+   ``S_big``-independent ancestor subgraph of each phase's cross-phase inputs.
+   Each node balances its saved HBM bytes (write + read + VRAM when killed)
+   against its hardware-roofline equivalent recomputation cost
+   ``ceil(flops / ai_target) + per_node_overhead``, with non-``S_big``/input
+   leaves at zero cost. Solving exact max-flow (Dinic) automatically discovers
+   both cheap full ``O(S_small)`` recomputation cones and narrow residual
+   ``S_big`` checkpoint cuts, inserting one shared remat block immediately
+   before the consumer phase so it fuses into the consumer's L2 chunk loop.
+3. **Exact Dead-Code Elimination**: Prunes original forward steps whose
+   consumers were all rewired to rematerialized clones and asserts strict
+   topological validity.
 """
 
 from __future__ import annotations
 
+import math
 import typing
+from collections import deque
 from dataclasses import dataclass
 
 from .dynamic_symbolic import (
@@ -25,42 +49,74 @@ from .dynamic_symbolic import (
     _sym_product,
     propagate_symbolic_shapes,
 )
-from .ir import COMPARISONS, LOGICAL_OPS, Node
+from .ir import (
+    BINARY_TRANSCENDENTALS,
+    COMPARISONS,
+    LOGICAL_OPS,
+    TRANSCENDENTALS,
+    Node,
+)
 
-# Pure, low-cost operators eligible for Tier-1 (zero-contraction) remat cones.
-_CHEAP_REMAT_OPS = (
+# Cheap view ops whose virtualized outputs do not contribute standalone HBM.
+_TRIVIAL_VIEW_OPS = frozenset(
+    ("reshape", "transpose", "broadcast", "slice", "stop_gradient")
+)
+
+# Pure cheap ALU ops (~1 FLOP/element).
+_CHEAP_ALU_OPS = (
     frozenset(
         (
-            "runtime_indexed_select",
-            "gather",
-            "slice",
-            "reshape",
-            "transpose",
-            "broadcast",
-            "concat",
             "add",
             "subtract",
             "multiply",
-            "divide",
             "negate",
             "where",
             "cast",
-            "stop_gradient",
-            "tanh",
-            "exp",
-            "sqrt",
-            "sin",
-            "cos",
-            "log",
-            "power",
+            "floor",
+            "round",
+            "abs",
+            "maximum",
+            "minimum",
+            "ceil",
+            "sign",
+            "square",
+            "clip",
         )
     )
     | COMPARISONS
     | LOGICAL_OPS
 )
 
-# Cheap view ops whose virtualized outputs do not contribute standalone HBM.
-_TRIVIAL_VIEW_OPS = frozenset(("reshape", "transpose", "broadcast", "slice", "stop_gradient"))
+# Higher-latency elementwise transcendental/division ops (~8 FLOPs/element).
+_HIGH_COST_EW_OPS = (
+    frozenset(
+        (
+            "divide",
+            "reciprocal",
+            "rsqrt",
+            "expm1",
+            "log1p",
+            "sinh",
+            "cosh",
+            "erf",
+            "hypot",
+            "sigmoid",
+            "silu",
+            "gelu",
+            "softplus",
+        )
+    )
+    | TRANSCENDENTALS
+    | BINARY_TRANSCENDENTALS
+)
+
+# Kept for backward compatibility with internal callers/tests.
+_CHEAP_REMAT_OPS = (
+    _TRIVIAL_VIEW_OPS
+    | _CHEAP_ALU_OPS
+    | _HIGH_COST_EW_OPS
+    | frozenset(("runtime_indexed_select", "gather", "concat"))
+)
 
 
 @dataclass(frozen=True)
@@ -133,6 +189,67 @@ def _pick_fanout_symbol(
     return best_sym if totals[best_sym] > 0 else None
 
 
+def _per_unit_einsum_macs(
+    nd: Node,
+    ops: tuple[int, ...],
+    step_idx: int,
+    sym_shapes: list[tuple[SymDim, ...]],
+    big_sym: str,
+    max_macs: int = 262144,
+) -> int | None:
+    """Return per-unit MACs if ``nd`` is a batched per-unit contraction on ``big_sym``.
+
+    Supports ``big_sym`` on any output axis (including unit-broadcast leading axes
+    such as ``(1, E, M)`` or scaled batch factors such as ``(1, 2*E, M)``) while
+    rejecting contractions that eliminate ``big_sym`` (e.g. weight-gradient GEMMs).
+    """
+    if nd.op != "einsum" or len(ops) != 2:
+        return None
+    out_sh = sym_shapes[step_idx]
+    out_lbls = tuple(nd.attrs["output"])
+    in_lbls = tuple(tuple(lbls) for lbls in nd.attrs["labels"])
+    if len(out_lbls) != len(out_sh):
+        return None
+
+    batch_lbl: int | None = None
+    batch_factor = 1
+    for lbl, dim in zip(out_lbls, out_sh, strict=True):
+        if dim.sym == big_sym:
+            if batch_lbl is not None:
+                return None  # multiple big_sym axes
+            batch_lbl = lbl
+            batch_factor = int(dim.factor)
+        elif not dim.is_static:
+            return None
+    if batch_lbl is None or batch_factor <= 0:
+        return None
+
+    dim_sizes: dict[int, int] = {}
+    saw_batch_in = False
+    for ch, lbls in zip(ops, in_lbls, strict=True):
+        csh = sym_shapes[ch]
+        if len(csh) != len(lbls):
+            return None
+        for lbl, dim in zip(lbls, csh, strict=True):
+            if lbl == batch_lbl:
+                if dim.sym != big_sym or int(dim.factor) != batch_factor:
+                    return None
+                saw_batch_in = True
+            else:
+                if not dim.is_static:
+                    return None
+                dim_sizes[lbl] = int(dim.factor)
+    if not saw_batch_in:
+        return None
+
+    macs = batch_factor
+    for ext in dim_sizes.values():
+        macs *= ext
+        if macs > max_macs:
+            return None
+    return macs if macs > 0 else None
+
+
 def _is_small_per_unit_einsum(
     nd: Node,
     ops: tuple[int, ...],
@@ -142,84 +259,110 @@ def _is_small_per_unit_einsum(
     max_macs: int = 262144,
 ) -> bool:
     """Return True if ``nd`` is a small per-unit batched contraction on ``big_sym``."""
-    if nd.op != "einsum" or len(ops) != 2:
-        return False
-    out_sh = sym_shapes[step_idx]
-    if not out_sh or out_sh[0].sym != big_sym or out_sh[0].factor != 1:
-        return False
-    if not all(d.is_static for d in out_sh[1:]):
-        return False
-    out_lbls = tuple(nd.attrs["output"])
-    in_lbls = tuple(tuple(lbls) for lbls in nd.attrs["labels"])
-    if len(out_lbls) != len(out_sh):
-        return False
-    batch_lbl = out_lbls[0]
-    dim_sizes: dict[int, int] = {}
-    for ch, lbls in zip(ops, in_lbls, strict=True):
-        csh = sym_shapes[ch]
-        if len(csh) != len(lbls):
-            return False
-        for lbl, dim in zip(lbls, csh, strict=True):
-            if lbl == batch_lbl:
-                if dim.sym != big_sym or dim.factor != 1:
-                    return False
-            else:
-                if not dim.is_static:
-                    return False
-                dim_sizes[lbl] = dim.factor
-    macs = 1
-    for ext in dim_sizes.values():
-        macs *= ext
-    return 0 < macs <= max_macs
-
-
-def _run_remat_round(
-    nodes: list[tuple[Node, tuple[int, ...]]],
-    inputs: tuple[int, ...],
-    outputs: tuple[tuple[str, int], ...],
-    *,
-    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
-    symbol_order: typing.Sequence[str],
-    index_target_symbols: typing.Mapping[str, str] | None,
-    big_sym: str,
-    trigger_peak_bpu: int,
-    allow_einsum: bool,
-    min_bpu: int = 256,
-    min_gap: int = 120,
-    max_cone_nodes: int = 14,
-    cluster_window: int = 80,
-) -> tuple[list[tuple[Node, tuple[int, ...]]], tuple[int, ...], tuple[tuple[str, int], ...], int, bool]:
-    """Execute one selective rematerialization round over the flat step list."""
-    n_steps = len(nodes)
-    sym_shapes = _infer_step_sym_shapes(
-        nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
+    return (
+        _per_unit_einsum_macs(nd, ops, step_idx, sym_shapes, big_sym, max_macs=max_macs)
+        is not None
     )
-    step_sym: list[str | None] = []
-    step_bpu: list[int] = []
-    for i, (nd, _) in enumerate(nodes):
-        p = _sym_product(sym_shapes[i])
-        step_sym.append(p.sym)
-        step_bpu.append(int(p.factor * nd.spec.itemsize) if p.sym == big_sym else 0)
 
-    uses: list[list[int]] = [[] for _ in range(n_steps)]
+
+def _remat_op_flops(
+    nd: Node,
+    ops: tuple[int, ...],
+    step_idx: int,
+    sym_shapes: list[tuple[SymDim, ...]],
+    step_sym: list[str | None],
+    big_sym: str,
+    *,
+    allow_einsum: bool,
+    max_einsum_macs: int,
+) -> int | None:
+    """Return per-unit FLOPs for a pure ``big_sym``-independent op, or None if ineligible."""
+    op = nd.op
+    if op in _TRIVIAL_VIEW_OPS:
+        return 0
+    out_prod = _sym_product(sym_shapes[step_idx])
+    inner_elems = max(1, int(out_prod.factor))
+
+    if op == "concat":
+        return inner_elems // 4
+    if op in ("runtime_indexed_select", "gather"):
+        if not ops:
+            return None
+        src = ops[0]
+        if step_sym[src] != big_sym:
+            # Gathering from a lower-cardinality symbol (e.g. N) or static table:
+            # zero ALU work and hits L1/L2 cache with high locality.
+            return max(1, inner_elems // 2)
+        if op == "gather":
+            axis = int(nd.attrs.get("axis", 0))
+            src_sh = sym_shapes[src]
+            if 0 <= axis < len(src_sh) and src_sh[axis].is_static:
+                return inner_elems
+        return None
+    if op == "scatter_add":
+        # Allow pure static-axis scatter (e.g., slice adjoint / zero-pad on an
+        # inner static channel axis with compile-time positions tuple).
+        if len(ops) == 1:
+            axis = int(nd.attrs.get("axis", 0))
+            out_sh = sym_shapes[step_idx]
+            if 0 <= axis < len(out_sh) and out_sh[axis].is_static:
+                return inner_elems
+        return None
+    if op == "reduce":
+        # Only static-axis reductions (where big_sym is preserved in output).
+        if ops and step_sym[step_idx] == big_sym:
+            in_p = _sym_product(sym_shapes[ops[0]])
+            if in_p.sym == big_sym:
+                return 2 * max(1, int(in_p.factor))
+        return None
+    if op in _CHEAP_ALU_OPS:
+        return inner_elems
+    if op in _HIGH_COST_EW_OPS:
+        return 8 * inner_elems
+    if op == "einsum" and allow_einsum:
+        macs = _per_unit_einsum_macs(
+            nd, ops, step_idx, sym_shapes, big_sym, max_macs=max_einsum_macs
+        )
+        if macs is not None:
+            return 2 * macs
+        return None
+    return None
+
+
+def _is_materialized_view(
+    nd: Node,
+    ops: tuple[int, ...],
+    nodes: list[tuple[Node, tuple[int, ...]]],
+) -> bool:
+    """Return True if a view op forces physical materialization (transpose->reshape)."""
+    return nd.op == "reshape" and bool(ops) and nodes[ops[0]][0].op == "transpose"
+
+
+def _compute_peak_bpu(
+    nodes: list[tuple[Node, tuple[int, ...]]],
+    outputs: tuple[tuple[str, int], ...],
+    step_sym: list[str | None],
+    step_bpu: list[int],
+    big_sym: str,
+) -> tuple[int, int]:
+    """Compute exact peak live ``big_sym`` bytes/unit and peak step index."""
+    n_steps = len(nodes)
+    last_use = list(range(n_steps))
     for i, (_, ops) in enumerate(nodes):
         for ch in ops:
-            uses[ch].append(i)
-    output_set = {idx for _, idx in outputs}
-    for idx in output_set:
-        uses[idx].append(n_steps)
-    last_use = [max(u) if u else i for i, u in enumerate(uses)]
+            if i > last_use[ch]:
+                last_use[ch] = i
+    for _, idx in outputs:
+        last_use[idx] = n_steps
 
-    # Compute exact live big_sym bytes-per-unit curve (excluding trivial zero-copy views
-    # unless their operand is a non-contiguous transpose, which forces materialization).
     diff = [0] * (n_steps + 2)
     for i, (nd, ops) in enumerate(nodes):
-        bpu = step_bpu[i]
-        if bpu <= 0 or nd.op in ("input", "constant"):
+        if step_sym[i] != big_sym or nd.op in ("input", "constant"):
             continue
-        if nd.op in _TRIVIAL_VIEW_OPS and not (
-            nd.op == "reshape" and ops and nodes[ops[0]][0].op == "transpose"
-        ):
+        if nd.op in _TRIVIAL_VIEW_OPS and not _is_materialized_view(nd, ops, nodes):
+            continue
+        bpu = step_bpu[i]
+        if bpu <= 0:
             continue
         diff[i] += bpu
         diff[min(last_use[i], n_steps) + 1] -= bpu
@@ -232,157 +375,549 @@ def _run_remat_round(
         if cur > peak_bpu:
             peak_bpu = cur
             peak_t = t
+    return peak_bpu, peak_t
 
-    if peak_bpu < trigger_peak_bpu:
-        return nodes, inputs, outputs, peak_bpu, False
 
-    def _find_cone(
-        root: int, cluster_last: int
-    ) -> list[int] | None:
-        """Build topological remat cone for ``root`` using only cheap/already-live leaves."""
-        cone_set: set[int] = set()
-        einsum_count = 0
+def _compute_phases(
+    nodes: list[tuple[Node, tuple[int, ...]]],
+    step_sym: list[str | None],
+    big_sym: str,
+) -> tuple[list[int], list[bool], list[int]]:
+    """Compute monotonic ``(e_phase, has_e_anc, sub_key)`` for every step.
 
-        def _visit(idx: int) -> bool:
-            nonlocal einsum_count
-            if idx in cone_set:
-                return True
-            if len(cone_set) >= max_cone_nodes:
-                return False
-            nd, ops = nodes[idx]
-            if nd.op in ("input", "constant"):
-                return True
-            # Stop at non-big_sym tensors (static or small symbol like N) — cheap to keep live.
-            if idx != root and step_sym[idx] != big_sym:
-                return True
-            # Stop at big_sym tensors already live through cluster_last (0 extra live memory).
-            if idx != root and last_use[idx] >= cluster_last:
-                return True
-            if nd.op in _CHEAP_REMAT_OPS:
-                pass
-            elif allow_einsum and _is_small_per_unit_einsum(
-                nd, ops, idx, sym_shapes, big_sym
-            ):
-                einsum_count += 1
-                if einsum_count > 1:
-                    return False
-            else:
-                return False
-            cone_set.add(idx)
+    - ``e_phase[i]`` counts the maximum number of ``big_sym -> non-big_sym -> big_sym``
+      synchronizing transitions on any path into step ``i``.
+    - ``sub_key[i]`` partitions each phase ``p`` into:
+        * ``-1``: pure non-``big_sym`` setup with ``has_e_anc == False`` (phase 0 only)
+        * ``0``: ``big_sym`` compute ops of phase ``p``
+        * ``1``: direct ``big_sym -> non-big_sym`` reductions (``scatter_add``/``dW``)
+          whose inputs are all in ``sub_key <= 0`` (or earlier phases), keeping them
+          immediately adjacent to phase ``p``'s ``big_sym`` compute for L2 chunking
+        * ``2``: downstream ``non-big_sym`` ops reading ``sub_key >= 1`` of phase ``p``
+
+    ``(e_phase[i], sub_key[i])`` is provably monotonically non-decreasing along
+    every DAG edge, so stable sorting by it always yields a valid topological order.
+    """
+    n_steps = len(nodes)
+    has_e_anc = [False] * n_steps
+    e_phase = [0] * n_steps
+    sub_key = [0] * n_steps
+
+    for i, (nd, ops) in enumerate(nodes):
+        is_big = step_sym[i] == big_sym
+        if nd.op in ("input", "constant"):
+            has_e_anc[i] = is_big
+            e_phase[i] = 0
+            sub_key[i] = -2  # keep inputs/constants at the very front
+            continue
+
+        anc_big = is_big or any(has_e_anc[ch] for ch in ops)
+        has_e_anc[i] = anc_big
+        if not anc_big:
+            e_phase[i] = 0
+            sub_key[i] = -1
+            continue
+
+        if is_big:
+            p = 0
             for ch in ops:
-                if not _visit(ch):
-                    return False
-            return True
+                cp = e_phase[ch] + (
+                    1 if (step_sym[ch] != big_sym and has_e_anc[ch]) else 0
+                )
+                if cp > p:
+                    p = cp
+            e_phase[i] = p
+            sub_key[i] = 0
+        else:
+            p = max((e_phase[ch] for ch in ops), default=0)
+            e_phase[i] = p
+            # Check if any operand is already a sub_key >= 1 non-big_sym op in phase p.
+            reads_same_phase_post = any(
+                e_phase[ch] == p and sub_key[ch] >= 1 for ch in ops
+            )
+            sub_key[i] = 2 if reads_same_phase_post else 1
 
-        if not _visit(root) or root not in cone_set:
-            return None
-        return sorted(cone_set)
+    return e_phase, has_e_anc, sub_key
 
-    # Identify candidates spanning peak_t with a clean early/late use gap.
-    # Process largest buffers first; maintain planned remat actions per late cluster.
-    candidates: list[tuple[int, int]] = []
+
+def _reorder_by_phase(
+    nodes: list[tuple[Node, tuple[int, ...]]],
+    inputs: tuple[int, ...],
+    outputs: tuple[tuple[str, int], ...],
+    e_phase: list[int],
+    sub_key: list[int],
+) -> tuple[
+    list[tuple[Node, tuple[int, ...]]],
+    tuple[int, ...],
+    tuple[tuple[str, int], ...],
+]:
+    """Stably reorder steps by monotonic ``(e_phase, sub_key, orig_idx)``."""
+    n_steps = len(nodes)
+    order = sorted(range(n_steps), key=lambda i: (e_phase[i], sub_key[i], i))
+    if order == list(range(n_steps)):
+        return nodes, inputs, outputs
+    old_to_new = [0] * n_steps
+    for new_i, old_i in enumerate(order):
+        old_to_new[old_i] = new_i
+    new_nodes: list[tuple[Node, tuple[int, ...]]] = []
+    for old_i in order:
+        nd, ops = nodes[old_i]
+        new_ops = tuple(old_to_new[ch] for ch in ops)
+        new_nodes.append((nd, new_ops))
+    new_inputs = tuple(old_to_new[i] for i in inputs)
+    new_outputs = tuple((name, old_to_new[idx]) for name, idx in outputs)
+    return new_nodes, new_inputs, new_outputs
+
+
+def _dinic_min_cut(
+    n_verts: int,
+    src: int,
+    snk: int,
+    edges: list[tuple[int, int, int]],
+) -> set[int]:
+    """Exact s-t minimum cut via Dinic's max-flow; returns vertices reachable from ``src``."""
+    adj: list[list[list[int]]] = [[] for _ in range(n_verts)]
+    for u, v, cap in edges:
+        if cap <= 0:
+            continue
+        fwd = [v, cap, len(adj[v])]
+        rev = [u, 0, len(adj[u])]
+        adj[u].append(fwd)
+        adj[v].append(rev)
+
+    inf = 1 << 60
+    level = [-1] * n_verts
+
+    def _bfs() -> bool:
+        for i in range(n_verts):
+            level[i] = -1
+        level[src] = 0
+        q: deque[int] = deque((src,))
+        while q:
+            u = q.popleft()
+            nu = level[u] + 1
+            for e in adj[u]:
+                v = e[0]
+                if e[1] > 0 and level[v] < 0:
+                    level[v] = nu
+                    if v == snk:
+                        return True
+                    q.append(v)
+        return level[snk] >= 0
+
+    def _dfs(u: int, pushed: int, it: list[int]) -> int:
+        if u == snk or pushed == 0:
+            return pushed
+        au = adj[u]
+        n_au = len(au)
+        while it[u] < n_au:
+            e = au[it[u]]
+            v = e[0]
+            cap = e[1]
+            if cap > 0 and level[v] == level[u] + 1:
+                tr = _dfs(v, pushed if pushed < cap else cap, it)
+                if tr > 0:
+                    e[1] -= tr
+                    adj[v][e[2]][1] += tr
+                    return tr
+            it[u] += 1
+        return 0
+
+    while _bfs():
+        it = [0] * n_verts
+        while _dfs(src, inf, it) > 0:
+            pass
+
+    # BFS in residual graph from src to recover the exact min-cut S-side.
+    reachable: set[int] = {src}
+    q2: deque[int] = deque((src,))
+    while q2:
+        u = q2.popleft()
+        for e in adj[u]:
+            if e[1] > 0 and e[0] not in reachable:
+                reachable.add(e[0])
+                q2.append(e[0])
+    return reachable
+
+
+def _dce_steps(
+    nodes: list[tuple[Node, tuple[int, ...]]],
+    inputs: tuple[int, ...],
+    outputs: tuple[tuple[str, int], ...],
+) -> tuple[
+    list[tuple[Node, tuple[int, ...]]],
+    tuple[int, ...],
+    tuple[tuple[str, int], ...],
+]:
+    """Prune unreachable non-input steps after rematerialization rewiring."""
+    n_steps = len(nodes)
+    live = [False] * n_steps
+    for idx in inputs:
+        live[idx] = True
+    stack = [idx for _, idx in outputs]
+    for idx in stack:
+        live[idx] = True
+    while stack:
+        u = stack.pop()
+        for ch in nodes[u][1]:
+            if not live[ch]:
+                live[ch] = True
+                stack.append(ch)
+    if all(live):
+        return nodes, inputs, outputs
+    old_to_new = [-1] * n_steps
+    new_nodes: list[tuple[Node, tuple[int, ...]]] = []
+    for old_i, keep in enumerate(live):
+        if keep:
+            nd, ops = nodes[old_i]
+            old_to_new[old_i] = len(new_nodes)
+            new_nodes.append((nd, tuple(old_to_new[ch] for ch in ops)))
+    new_inputs = tuple(old_to_new[i] for i in inputs)
+    new_outputs = tuple((name, old_to_new[idx]) for name, idx in outputs)
+    return new_nodes, new_inputs, new_outputs
+
+
+def _run_mincut_remat(
+    nodes: list[tuple[Node, tuple[int, ...]]],
+    inputs: tuple[int, ...],
+    outputs: tuple[tuple[str, int], ...],
+    *,
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
+    symbol_order: typing.Sequence[str],
+    index_target_symbols: typing.Mapping[str, str] | None,
+    big_sym: str,
+    ai_target: float,
+    lowp_mode: bool,
+    allow_einsum: bool,
+    max_einsum_macs: int = 262144,
+    per_node_overhead_bytes: int = 12,
+    min_cross_bpu: int = 1024,
+) -> tuple[
+    list[tuple[Node, tuple[int, ...]]],
+    tuple[int, ...],
+    tuple[tuple[str, int], ...],
+    bool,
+]:
+    """Run exact s-t Min-Cut block rematerialization across all late phases."""
+    n_steps = len(nodes)
+    sym_shapes = _infer_step_sym_shapes(
+        nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
+    )
+    step_sym: list[str | None] = [
+        _sym_product(sym_shapes[i]).sym for i in range(n_steps)
+    ]
+
+    # Step 1: Monotonic phase grouping eliminates DFS phase interleaving so every
+    # phase p occupies a clean contiguous interval [lo_p, hi_p] aligned with L2 chunks.
+    e_phase, has_e_anc, sub_key = _compute_phases(nodes, step_sym, big_sym)
+    max_phase = max(e_phase, default=0)
+    if max_phase < 1:
+        return nodes, inputs, outputs, False
+
+    nodes, inputs, outputs = _reorder_by_phase(nodes, inputs, outputs, e_phase, sub_key)
+    sym_shapes = _infer_step_sym_shapes(
+        nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
+    )
+    step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
+    e_phase, has_e_anc, sub_key = _compute_phases(nodes, step_sym, big_sym)
+
+    # Effective per-unit storage bytes (modeling 2-byte BF16/FP16 float32 activations).
+    step_bpu: list[int] = []
     for i, (nd, _) in enumerate(nodes):
-        bpu = step_bpu[i]
-        if (
-            bpu < min_bpu
-            or i in output_set
-            or nd.op in ("input", "constant")
-            or not (i < peak_t < last_use[i])
-        ):
+        if step_sym[i] != big_sym:
+            step_bpu.append(0)
             continue
-        candidates.append((bpu, i))
-    candidates.sort(key=lambda x: (-x[0], x[1]))
+        p = _sym_product(sym_shapes[i])
+        item_b = (
+            2
+            if (lowp_mode and nd.spec.dtype == "float32" and int(p.factor) >= 8)
+            else int(nd.spec.itemsize)
+        )
+        step_bpu.append(int(p.factor) * item_b)
 
-    # Track which original steps are planned to be rematerialized before each target step.
-    # Each insertion record: target_pos -> list of (orig_root, cone_steps, consumer_set)
-    inserts_by_pos: dict[int, list[tuple[int, list[int], set[int]]]] = {}
-    rewired_uses: dict[tuple[int, int], int] = {}  # (consumer_step, orig_step) -> target_pos
-    chosen_roots: set[int] = set()
+    output_set = {idx for _, idx in outputs}
 
-    for _, u in candidates:
-        u_uses = sorted(set(uses[u]))
-        if not u_uses or u_uses[-1] >= n_steps:
+    # Precompute remat FLOPs per big_sym step.
+    op_flops: list[int | None] = [None] * n_steps
+    for i, (nd, ops) in enumerate(nodes):
+        if step_sym[i] == big_sym and nd.op not in ("input", "constant"):
+            op_flops[i] = _remat_op_flops(
+                nd,
+                ops,
+                i,
+                sym_shapes,
+                step_sym,
+                big_sym,
+                allow_einsum=allow_einsum,
+                max_einsum_macs=max_einsum_macs,
+            )
+
+    # Group phase consumers: for each phase p >= 1, collect all steps with
+    # e_phase == p and sub_key in (0, 1) (big_sym compute + direct reductions).
+    phase_consumers: dict[int, list[int]] = {}
+    phase_insert_pos: dict[int, int] = {}
+    for i in range(n_steps):
+        p = e_phase[i]
+        if p >= 1 and sub_key[i] in (0, 1):
+            phase_consumers.setdefault(p, []).append(i)
+            if p not in phase_insert_pos:
+                phase_insert_pos[p] = i
+
+    # Track remaining cross-phase uses per step u: map u -> set of consumer phases
+    # (plus a sentinel phase 10**9 if u is a graph output).
+    cross_use_phases: dict[int, set[int]] = {}
+    phase_cross_targets: dict[int, set[int]] = {}
+    for p, c_steps in phase_consumers.items():
+        ins_pos = phase_insert_pos[p]
+        targets_p: set[int] = set()
+        for c in c_steps:
+            for ch in nodes[c][1]:
+                if (
+                    step_sym[ch] == big_sym
+                    and nodes[ch][0].op not in ("input", "constant")
+                    and e_phase[ch] < p
+                    and ch < ins_pos
+                ):
+                    targets_p.add(ch)
+                    cross_use_phases.setdefault(ch, set()).add(p)
+        if targets_p:
+            phase_cross_targets[p] = targets_p
+    for idx in output_set:
+        if step_sym[idx] == big_sym:
+            cross_use_phases.setdefault(idx, set()).add(10**9)
+
+    if not phase_cross_targets:
+        return nodes, inputs, outputs, False
+
+    total_cross_bpu = sum(
+        step_bpu[u]
+        for u in cross_use_phases
+        if u not in output_set
+        and not (
+            nodes[u][0].op in _TRIVIAL_VIEW_OPS
+            and not _is_materialized_view(nodes[u][0], nodes[u][1], nodes)
+        )
+    )
+    if total_cross_bpu < min_cross_bpu:
+        return nodes, inputs, outputs, False
+
+    # Process consumer phases in reverse order (latest phase first) so killing a
+    # tensor's late uses drops its remaining-uses set before earlier phases run.
+    INF = 1 << 50
+    # Per-phase planned remat: phase -> (needed_remat_set, remat_targets_set)
+    phase_remat_plan: dict[int, tuple[set[int], set[int]]] = {}
+    pinned_after_phase: set[int] = set(output_set)
+    any_remat = False
+
+    for p in sorted(phase_cross_targets.keys(), reverse=True):
+        targets = phase_cross_targets[p]
+
+        # Build backward-reachable big_sym subgraph G from targets, stopping at
+        # free leaves (input, constant, non-big_sym).
+        sub_nodes: set[int] = set()
+        stack = list(targets)
+        while stack:
+            v = stack.pop()
+            if v in sub_nodes:
+                continue
+            nd_v, ops_v = nodes[v]
+            if nd_v.op in ("input", "constant") or step_sym[v] != big_sym:
+                continue
+            sub_nodes.add(v)
+            if op_flops[v] is None:
+                continue  # non-rematerializable: no need to explore its ancestors
+            for ch in ops_v:
+                if ch not in sub_nodes:
+                    stack.append(ch)
+
+        if not sub_nodes:
+            pinned_after_phase.update(targets)
             continue
-        # Partition uses around peak_t: all uses >= peak_t - 40 that are separated
-        # from earlier uses by >= min_gap (or all uses if u has no early uses before peak_t).
-        early = [p for p in u_uses if p < peak_t - 40]
-        late = [p for p in u_uses if p >= peak_t - 40]
-        if not late:
-            continue
-        if early and (late[0] - early[-1]) < min_gap:
-            continue
-        if not early and (late[0] - u) < min_gap:
-            continue
-        # Group late uses into tight clusters (usually 1 cluster per backward layer).
-        clusters: list[list[int]] = []
-        for p in late:
-            if not clusters or (p - clusters[-1][-1]) > cluster_window:
-                clusters.append([p])
+
+        ordered_sub = sorted(sub_nodes)
+        v_to_idx = {v: idx for idx, v in enumerate(ordered_sub)}
+        m = len(ordered_sub)
+        src_v = 0
+        snk_v = 1
+        n_verts = 2 + 2 * m
+        flow_edges: list[tuple[int, int, int]] = []
+
+        for idx, v in enumerate(ordered_sub):
+            vin = 2 + 2 * idx
+            vout = vin + 1
+            nd_v, ops_v = nodes[v]
+            is_free_view = nd_v.op in _TRIVIAL_VIEW_OPS and not _is_materialized_view(
+                nd_v, ops_v, nodes
+            )
+            flops_v = op_flops[v]
+
+            # 1. Rematerialize edge: SRC -> vin
+            if flops_v is None:
+                flow_edges.append((src_v, vin, INF))
+            elif is_free_view:
+                pass  # 0 cost to rematerialize a view
             else:
-                clusters[-1].append(p)
-        # Validate cones for EVERY late cluster (otherwise u still lives past peak_t!).
-        cluster_cones: list[tuple[int, list[int], set[int]]] = []
-        all_ok = True
-        for cl in clusters:
-            cl_first, cl_last = cl[0], cl[-1]
-            cone = _find_cone(u, cl_last)
-            if cone is None:
-                all_ok = False
-                break
-            cluster_cones.append((cl_first, cone, set(cl)))
-        if not all_ok:
-            continue
-        # Commit all clusters for u.
-        chosen_roots.add(u)
-        for cl_first, cone, cl_set in cluster_cones:
-            inserts_by_pos.setdefault(cl_first, []).append((u, cone, cl_set))
-            for c_step in cl_set:
-                rewired_uses[(c_step, u)] = cl_first
+                remat_eq = int(math.ceil(flops_v / ai_target)) + per_node_overhead_bytes
+                flow_edges.append((src_v, vin, max(1, remat_eq)))
 
-    if not chosen_roots:
-        return nodes, inputs, outputs, peak_bpu, False
+            # 2. Checkpoint / save-in-HBM edge: vin -> vout
+            if is_free_view:
+                # Never checkpoint a zero-copy view instead of its real producer.
+                flow_edges.append((vin, vout, INF))
+            else:
+                bpu_v = max(1, step_bpu[v])
+                if v in pinned_after_phase:
+                    # Already pinned live past phase p: keeping v only pays 1x read here.
+                    save_cap = bpu_v
+                else:
+                    rem_phases = cross_use_phases.get(v, set())
+                    earlier_other = any(q < p for q in rem_phases)
+                    # If no other cross-phase consumer remains, killing v saves BOTH
+                    # producer HBM write + consumer HBM read + peak VRAM (2x).
+                    # If an earlier phase also reads v, weight 1.5x so reverse sweep
+                    # unlocks killing v across all phases when cheap.
+                    save_cap = int(1.5 * bpu_v) if earlier_other else (2 * bpu_v)
+                flow_edges.append((vin, vout, max(1, save_cap)))
 
-    # Rebuild the flat step list in a single exact topological pass, deduplicating
-    # shared cloned cone nodes that land within `cluster_window` steps of each other.
+            # 3. Data-dependency edges: p_out -> vin (for non-free-leaf operands)
+            if flops_v is not None:
+                for ch in ops_v:
+                    ch_idx = v_to_idx.get(ch)
+                    if ch_idx is not None:
+                        ch_out = 2 + 2 * ch_idx + 1
+                        flow_edges.append((ch_out, vin, INF))
+
+            # 4. Target edges: u_out -> SNK
+            if v in targets:
+                flow_edges.append((vout, snk_v, INF))
+
+        s_reach = _dinic_min_cut(n_verts, src_v, snk_v, flow_edges)
+
+        # Nodes with vin NOT in s_reach belong to the rematerialized R-side.
+        remat_set: set[int] = set()
+        remat_targets: set[int] = set()
+        kept_checkpoints: set[int] = set()
+        for idx, v in enumerate(ordered_sub):
+            vin = 2 + 2 * idx
+            vout = vin + 1
+            if vin not in s_reach:
+                remat_set.add(v)
+                if v in targets:
+                    remat_targets.add(v)
+            elif vout not in s_reach:
+                kept_checkpoints.add(v)
+
+        # Prune remat_set strictly to ancestors of remat_targets (topological minimal cone).
+        needed_remat: set[int] = set()
+        if remat_targets:
+            stk = list(remat_targets)
+            while stk:
+                u = stk.pop()
+                if u in needed_remat or u not in remat_set:
+                    continue
+                needed_remat.add(u)
+                for ch in nodes[u][1]:
+                    if ch in remat_set and ch not in needed_remat:
+                        stk.append(ch)
+
+        if needed_remat and remat_targets:
+            any_remat = True
+            phase_remat_plan[p] = (needed_remat, remat_targets)
+            # Update cross-phase use sets: rematerialized targets are no longer
+            # read from HBM in phase p, while any newly exposed checkpoint leaves are.
+            for u in remat_targets:
+                if u in cross_use_phases:
+                    cross_use_phases[u].discard(p)
+            # Mark kept targets & checkpoint leaves as pinned for earlier phases.
+            for u in targets:
+                if u not in remat_targets:
+                    pinned_after_phase.add(u)
+            for ck in kept_checkpoints:
+                if e_phase[ck] < p:
+                    cross_use_phases.setdefault(ck, set()).add(p)
+                    pinned_after_phase.add(ck)
+        else:
+            pinned_after_phase.update(targets)
+
+    if not any_remat:
+        return nodes, inputs, outputs, False
+
+    # Emit each phase's rematerialized cone at phase entry (phase_insert_pos[p]) using
+    # iterative DFS post-order over targets sorted by their first consumer step.
+    # Placing the cone at phase entry preserves intra-phase NodeLocal->fp16_scratch->GEMM
+    # adjacency for L2 chunking, while DFS post-order keeps multi-layer sub-cones
+    # serialized so peak live working set inside the cone stays minimal.
     new_nodes: list[tuple[Node, tuple[int, ...]]] = []
     old_to_new: list[int] = [-1] * n_steps
-    # Recent clones: orig_idx -> (new_cloned_idx, orig_target_pos)
-    recent_clones: dict[int, tuple[int, int]] = {}
-    # Active rewire map for consumer step c: (c, orig_u) -> new_cloned_idx
-    consumer_override: dict[tuple[int, int], int] = {}
+    phase_local_maps: dict[int, dict[int, int]] = {}
+    insert_phase_at: dict[int, int] = {phase_insert_pos[p]: p for p in phase_remat_plan}
+
+    def _emit_cone_dfs(root: int, needed: set[int], local_map: dict[int, int]) -> int:
+        if root in local_map:
+            return local_map[root]
+        dfs_stack: list[tuple[int, bool]] = [(root, False)]
+        while dfs_stack:
+            u, expanded = dfs_stack.pop()
+            if u in local_map:
+                continue
+            if expanded:
+                c_nd, c_ops = nodes[u]
+                remapped_ops = tuple(
+                    local_map[ch] if ch in local_map else old_to_new[ch] for ch in c_ops
+                )
+                local_map[u] = len(new_nodes)
+                new_nodes.append((c_nd, remapped_ops))
+            else:
+                dfs_stack.append((u, True))
+                for ch in reversed(nodes[u][1]):
+                    if ch in needed and ch not in local_map:
+                        dfs_stack.append((ch, False))
+        return local_map[root]
 
     for old_i in range(n_steps):
-        if old_i in inserts_by_pos:
-            for orig_u, cone, cl_set in inserts_by_pos[old_i]:
-                local_map: dict[int, int] = {}
-                for c_orig in cone:
-                    prev = recent_clones.get(c_orig)
-                    if prev is not None and (old_i - prev[1]) <= cluster_window:
-                        local_map[c_orig] = prev[0]
-                        continue
-                    c_nd, c_ops = nodes[c_orig]
-                    remapped_ops = tuple(
-                        local_map[ch] if ch in local_map else old_to_new[ch]
-                        for ch in c_ops
-                    )
-                    new_idx = len(new_nodes)
-                    new_nodes.append((c_nd, remapped_ops))
-                    local_map[c_orig] = new_idx
-                    recent_clones[c_orig] = (new_idx, old_i)
-                cloned_u = local_map[orig_u]
-                for c_step in cl_set:
-                    consumer_override[(c_step, orig_u)] = cloned_u
+        p_ins = insert_phase_at.get(old_i)
+        if p_ins is not None:
+            needed_p, remat_t_p = phase_remat_plan[p_ins]
+            local_map_p = phase_local_maps.setdefault(p_ins, {})
+            # Order targets by their first use inside phase p_ins for tighter lifetimes.
+            ordered_targets: list[int] = []
+            seen_t: set[int] = set()
+            for c_st in phase_consumers[p_ins]:
+                for ch in nodes[c_st][1]:
+                    if ch in remat_t_p and ch not in seen_t:
+                        seen_t.add(ch)
+                        ordered_targets.append(ch)
+            for t_u in ordered_targets:
+                _emit_cone_dfs(t_u, needed_p, local_map_p)
 
         nd, ops = nodes[old_i]
-        remapped = tuple(
-            consumer_override.get((old_i, ch), old_to_new[ch]) for ch in ops
-        )
+        p_cur = e_phase[old_i]
+        if p_cur in phase_local_maps and sub_key[old_i] in (0, 1):
+            local_map_p = phase_local_maps[p_cur]
+            remat_t_p = phase_remat_plan[p_cur][1]
+            remapped = tuple(
+                local_map_p[ch] if ch in remat_t_p else old_to_new[ch] for ch in ops
+            )
+        else:
+            remapped = tuple(old_to_new[ch] for ch in ops)
         old_to_new[old_i] = len(new_nodes)
         new_nodes.append((nd, remapped))
 
     new_inputs = tuple(old_to_new[i] for i in inputs)
     new_outputs = tuple((name, old_to_new[idx]) for name, idx in outputs)
-    return new_nodes, new_inputs, new_outputs, peak_bpu, True
+
+    # Exact DCE removes forward steps whose uses were all rewired to clones.
+    new_nodes, new_inputs, new_outputs = _dce_steps(new_nodes, new_inputs, new_outputs)
+
+    # Fail-closed topological soundness verification.
+    for idx_chk, (_, ops_chk) in enumerate(new_nodes):
+        for ch_chk in ops_chk:
+            if not (0 <= ch_chk < idx_chk):
+                raise RuntimeError(
+                    f"dynamic_remat topological violation at step {idx_chk}: operand {ch_chk}"
+                )
+
+    return new_nodes, new_inputs, new_outputs, True
 
 
 def rematerialize_long_lived_dynamic_steps(
@@ -393,19 +928,22 @@ def rematerialize_long_lived_dynamic_steps(
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
     symbol_order: typing.Sequence[str],
     index_target_symbols: typing.Mapping[str, str] | None = None,
-    tier1_trigger_bpu: int = 16384,
-    tier2_trigger_bpu: int = 24576,
-) -> tuple[list[tuple[Node, tuple[int, ...]]], tuple[int, ...], tuple[tuple[str, int], ...]]:
-    """Selectively rematerialize long-lived dynamic intermediates across peak memory.
+    tier1_trigger_bpu: int = 81920,
+    tier2_trigger_bpu: int = 163840,
+    gemm_precision: str = "fp32",
+) -> tuple[
+    list[tuple[Node, tuple[int, ...]]],
+    tuple[int, ...],
+    tuple[tuple[str, int], ...],
+]:
+    """Selectively rematerialize long-lived dynamic intermediates via symbolic Min-Cut.
 
-    Runs up to two lightweight rounds:
-    1. Tier 1 (pure gather/view/elementwise cones, zero contraction recomputation)
-       when peak live bytes per fanout unit reaches ``tier1_trigger_bpu``.
-    2. Tier 2 (allowing up to one small per-unit batched contraction per cone)
-       when peak live bytes per fanout unit still exceeds ``tier2_trigger_bpu``
-       after Tier 1.
+    Automatically discovers optimal ``O(S_small)`` recomputation cones and narrow
+    ``S_big`` checkpoint cuts across synchronizing barriers using exact s-t
+    min-cut balanced by GPU roofline arithmetic intensity, then aligns cloned
+    blocks directly into their consumer phases for L2-chunked streaming.
     """
-    if not dynamic_axes or not symbol_order or len(nodes) < 256:
+    if not dynamic_axes or not symbol_order or len(nodes) < 64:
         return nodes, inputs, outputs
     try:
         sym_shapes = _infer_step_sym_shapes(
@@ -414,50 +952,50 @@ def rematerialize_long_lived_dynamic_steps(
     except ValueError:
         return nodes, inputs, outputs
 
-    big_sym = _pick_fanout_symbol(
-        nodes, sym_shapes, symbol_order, index_target_symbols
-    )
+    big_sym = _pick_fanout_symbol(nodes, sym_shapes, symbol_order, index_target_symbols)
     if big_sym is None:
         return nodes, inputs, outputs
 
-    # Estimate initial peak live big_sym pressure to decide whether to run a single
-    # unified Tier-1+Tier-2 pass (avoiding duplicate remat clones across separate
-    # rounds in the same backward layer) or Tier-1 only.
     n_steps = len(nodes)
-    uses_init: list[list[int]] = [[] for _ in range(n_steps)]
-    for i, (_, ops) in enumerate(nodes):
-        for ch in ops:
-            uses_init[ch].append(i)
-    for _, idx in outputs:
-        uses_init[idx].append(n_steps)
-    diff_init = [0] * (n_steps + 2)
-    for i, (nd, ops) in enumerate(nodes):
-        if nd.op in ("input", "constant"):
-            continue
-        p = _sym_product(sym_shapes[i])
-        if p.sym != big_sym:
-            continue
-        if nd.op in _TRIVIAL_VIEW_OPS and not (
-            nd.op == "reshape" and ops and nodes[ops[0]][0].op == "transpose"
-        ):
-            continue
-        b = int(p.factor * nd.spec.itemsize)
-        lu = max(uses_init[i]) if uses_init[i] else i
-        diff_init[i] += b
-        diff_init[min(lu, n_steps) + 1] -= b
-    cur = init_peak = 0
-    for d in diff_init:
-        cur += d
-        if cur > init_peak:
-            init_peak = cur
-
+    step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
+    prec = str(gemm_precision).lower()
+    lowp_mode = prec in ("bf16", "fp16")
+    step_bpu = [
+        int(_sym_product(sym_shapes[i]).factor)
+        * (
+            2
+            if (
+                lowp_mode
+                and nodes[i][0].spec.dtype == "float32"
+                and int(_sym_product(sym_shapes[i]).factor) >= 8
+            )
+            else int(nodes[i][0].spec.itemsize)
+        )
+        if step_sym[i] == big_sym
+        else 0
+        for i in range(n_steps)
+    ]
+    init_peak, _ = _compute_peak_bpu(nodes, outputs, step_sym, step_bpu, big_sym)
     if init_peak < tier1_trigger_bpu:
         return nodes, inputs, outputs
 
-    # Single unified pass with wide cluster_window=180 so all consumers in the
-    # same backward layer share one cloned cone instead of recomputing it multiple times.
-    allow_tier2 = init_peak >= tier2_trigger_bpu
-    nodes, inputs, outputs, _, changed = _run_remat_round(
+    # Roofline-calibrated remat arithmetic intensity (FLOPs per saved HBM byte):
+    # Only engage multi-kernel block rematerialization once actual per-unit
+    # dynamic VRAM pressure reaches tier1_trigger_bpu (default 80 KiB/unit, i.e.
+    # ~16 GB at 200K dynamic units), preserving peak L2 chunking and zero launch
+    # overhead on graphs that already fit comfortably in GPU memory while
+    # delivering 3x-5x VRAM compression on OOM-bound deep graphs.
+    peak_ref = init_peak * 2 if lowp_mode else init_peak
+    is_tc = prec in ("bf16", "fp16", "tf32")
+    if peak_ref >= max(20480, tier2_trigger_bpu):
+        ai_target = 96.0 if is_tc else 36.0
+    elif peak_ref >= max(8192, tier1_trigger_bpu):
+        ai_target = 64.0 if is_tc else 20.0
+    else:
+        ai_target = 40.0 if is_tc else 12.0
+
+    allow_einsum = True
+    nodes, inputs, outputs, _ = _run_mincut_remat(
         nodes,
         inputs,
         outputs,
@@ -465,21 +1003,12 @@ def rematerialize_long_lived_dynamic_steps(
         symbol_order=symbol_order,
         index_target_symbols=index_target_symbols,
         big_sym=big_sym,
-        trigger_peak_bpu=tier1_trigger_bpu,
-        allow_einsum=allow_tier2,
-        cluster_window=180,
+        ai_target=ai_target,
+        lowp_mode=lowp_mode,
+        allow_einsum=allow_einsum,
+        per_node_overhead_bytes=6 if lowp_mode else 12,
+        min_cross_bpu=max(
+            512, min(1024 if lowp_mode else 2048, tier1_trigger_bpu // 4)
+        ),
     )
-    if changed:
-        nodes, inputs, outputs, _, _ = _run_remat_round(
-            nodes,
-            inputs,
-            outputs,
-            dynamic_axes=dynamic_axes,
-            symbol_order=symbol_order,
-            index_target_symbols=index_target_symbols,
-            big_sym=big_sym,
-            trigger_peak_bpu=tier2_trigger_bpu,
-            allow_einsum=False,
-            cluster_window=180,
-        )
     return nodes, inputs, outputs

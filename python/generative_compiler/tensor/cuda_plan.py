@@ -926,7 +926,13 @@ def plan_cuda(
     if dynamic_remat_spec is not None and not schedule.recompute:
         from .dynamic_remat import rematerialize_long_lived_dynamic_steps
 
-        remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
+        if len(dynamic_remat_spec) == 4:
+            remat_dyn_axes, remat_sym_order, remat_idx_targets, remat_prec = (
+                dynamic_remat_spec
+            )
+        else:
+            remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
+            remat_prec = "fp32"
         nodes, inputs, outputs = rematerialize_long_lived_dynamic_steps(
             nodes,
             inputs,
@@ -934,6 +940,7 @@ def plan_cuda(
             dynamic_axes=remat_dyn_axes,
             symbol_order=remat_sym_order,
             index_target_symbols=remat_idx_targets,
+            gemm_precision=str(remat_prec),
         )
     mixed_accumulation_steps = frozenset[int]()
     if program.provenance.get("precision_execution") is not None:
@@ -1025,6 +1032,7 @@ def plan_cuda(
         if schedule.stream_reductions
         else frozenset()
     )
+
     # Materializing a view operand of a direct-eligible GEMM (e.g. a slice or
     # batched broadcast feeding cuBLAS) avoids demoting the entire contraction
     # to the tiled host-loop packed path when views=True is enabled. Group by
@@ -1503,9 +1511,7 @@ def plan_cuda(
                         *(
                             ArenaInterval(
                                 key=("splitk", i),
-                                aligned_bytes=aligned(
-                                    sp * splitk_candidates[i][1]
-                                ),
+                                aligned_bytes=aligned(sp * splitk_candidates[i][1]),
                                 first_phase=i,
                                 last_phase=i,
                             )
