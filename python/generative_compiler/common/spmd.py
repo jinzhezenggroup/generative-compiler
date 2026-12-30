@@ -24,7 +24,14 @@ from .resources import (
 )
 
 COLLECTIVE_KINDS = frozenset(
-    ("all_reduce", "reduce_scatter", "all_gather", "all_to_all", "halo_exchange")
+    (
+        "all_reduce",
+        "reduce_scatter",
+        "all_gather",
+        "all_to_all",
+        "halo_exchange",
+        "indexed_halo_exchange",
+    )
 )
 PLACEMENT_KINDS = frozenset(("replicated", "sharded"))
 _REDUCTION_KINDS = frozenset(("sum",))
@@ -361,7 +368,11 @@ class SpmdPlan:
                     raise ValueError(
                         "reduce_scatter result placement must match its shard axes"
                     )
-            elif collective.kind in ("all_to_all", "halo_exchange"):
+            elif collective.kind in (
+                "all_to_all",
+                "halo_exchange",
+                "indexed_halo_exchange",
+            ):
                 if (
                     placement.kind != "sharded"
                     or (collective.mesh_axis, collective.tensor_axis)
@@ -382,13 +393,15 @@ class SpmdPlan:
                             "all_to_all requires tensor axis extent divisible by "
                             "mesh axis size squared for fixed-count exchange"
                         )
-                elif extent % axis_size != 0:
+                elif collective.kind == "halo_exchange" and extent % axis_size != 0:
                     # v1 halo_exchange is a whole-shard ring neighbor shift; unequal
                     # neighbor shard widths would mismatch declared local receive sizes.
                     raise ValueError(
                         "halo_exchange requires equal neighbor shard widths "
                         "(tensor axis extent divisible by mesh axis size)"
                     )
+                # indexed_halo_exchange uses an explicit IndexedHaloExchangeDescriptor
+                # with per-peer row indices and counts, so unequal shard widths are valid.
             else:
                 if placement.kind != "replicated":
                     raise ValueError("all_gather requires replicated result placement")
@@ -532,7 +545,7 @@ class SpmdPlan:
         dst_bytes = self.local_bytes(collective.buffer, rank)
         if collective.kind == "all_reduce":
             return dst_shape, owner.bytes, dst_shape, owner.bytes
-        if collective.kind in ("all_to_all", "halo_exchange"):
+        if collective.kind in ("all_to_all", "halo_exchange", "indexed_halo_exchange"):
             return dst_shape, dst_bytes, dst_shape, dst_bytes
         axis = typing.cast("int", collective.tensor_axis)
         if collective.kind == "reduce_scatter":
@@ -721,3 +734,73 @@ def reference_collective(
         reduced[slice(*partition_bounds(width, len(rows), rank))]
         for rank in range(len(rows))
     )
+
+
+from .indexed_halo import (  # noqa: E402
+    INDEXED_HALO_LOWERED_SCHEMA,
+    INDEXED_HALO_SCHEMA,
+    AsyncIndexedHaloTransport,
+    BlockingIndexedHaloTransport,
+    IndexedHaloExchangeDescriptor,
+    IndexedHaloLayerCallbacks,
+    IndexedHaloLayerMetrics,
+    IndexedHaloRequest,
+    IndexedHaloStageOp,
+    IndexedHaloStepMetrics,
+    IndexedHaloTopologyCache,
+    IndexedHaloTransport,
+    LoweredIndexedHaloProgram,
+    PeerExchangeSlice,
+    RankHaloPlan,
+    RankRowPartition,
+    assemble_global_rows,
+    execute_indexed_halo_layers,
+    execute_indexed_halo_step,
+    lower_indexed_halo_program,
+    pack_indexed_halo_sends,
+    partition_owned_rows,
+    scatter_global_rows,
+    simulate_indexed_halo_adjoint,
+    simulate_indexed_halo_forward,
+    unpack_indexed_halo_recvs,
+    verify_indexed_halo_lowered_program,
+)
+
+__all__ = [
+    "COLLECTIVE_KINDS",
+    "INDEXED_HALO_LOWERED_SCHEMA",
+    "INDEXED_HALO_SCHEMA",
+    "PLACEMENT_KINDS",
+    "AsyncIndexedHaloTransport",
+    "BlockingIndexedHaloTransport",
+    "BufferPlacement",
+    "CollectiveCost",
+    "CollectiveSpec",
+    "DeviceMesh",
+    "IndexedHaloExchangeDescriptor",
+    "IndexedHaloLayerCallbacks",
+    "IndexedHaloLayerMetrics",
+    "IndexedHaloRequest",
+    "IndexedHaloStageOp",
+    "IndexedHaloStepMetrics",
+    "IndexedHaloTopologyCache",
+    "IndexedHaloTransport",
+    "LoweredIndexedHaloProgram",
+    "PeerExchangeSlice",
+    "RankHaloPlan",
+    "RankRowPartition",
+    "SpmdPlan",
+    "assemble_global_rows",
+    "execute_indexed_halo_layers",
+    "execute_indexed_halo_step",
+    "lower_indexed_halo_program",
+    "pack_indexed_halo_sends",
+    "partition_bounds",
+    "partition_owned_rows",
+    "reference_collective",
+    "scatter_global_rows",
+    "simulate_indexed_halo_adjoint",
+    "simulate_indexed_halo_forward",
+    "unpack_indexed_halo_recvs",
+    "verify_indexed_halo_lowered_program",
+]
