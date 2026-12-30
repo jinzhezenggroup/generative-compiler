@@ -31,6 +31,7 @@ from .interpreter import _evaluate, evaluate_nodes
 from .ir import (
     BOOLEAN_VIEWS,
     COMPARISONS,
+    INT64_VIEWS,
     LOGICAL_OPS,
     Node,
     _execution_power_exponent,
@@ -268,7 +269,9 @@ def _validate_reference_context(
                 "external-mask reference AD requires generic real/Boolean arrays"
             )
         if spec.dtype == "int64":
-            if node.op != "input":
+            if node.op != "input" and not (
+                node.op in INT64_VIEWS and node.inputs[0].spec.dtype == "int64"
+            ):
                 raise ValueError("int64 TensorIR controls must be read-only inputs")
             continue
         if spec.dtype == "bool":

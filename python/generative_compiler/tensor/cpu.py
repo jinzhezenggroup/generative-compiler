@@ -56,6 +56,7 @@ from .ir import (
     BINARY_TRANSCENDENTALS,
     BOOLEAN_VIEWS,
     COMPARISONS,
+    INT64_VIEWS,
     LOGICAL_OPS,
     TRANSCENDENTALS,
 )
@@ -920,7 +921,7 @@ def _emit_prepared_cpu(
             raise ValueError(
                 "CPU lowering requires float64 or typed bool (with optional int64 control) semantics"
             )
-        if node.spec.dtype == "int64" and node.op != "input":
+        if node.spec.dtype == "int64" and node.op not in ({"input"} | INT64_VIEWS):
             raise ValueError(f"unsupported CPU int64 primitive: {node.op}")
         if node.spec.dtype == "bool" and node.op not in (
             {"input", "constant", "concat"} | BOOLEAN_VIEWS | COMPARISONS | LOGICAL_OPS
@@ -2463,10 +2464,10 @@ class NativeTensorProgram:
                 value = output[offset : offset + size * itemsize].view(np_dtype)
             else:
                 value = output[offset : offset + size]
-            if dtype_name == "bool":
+            if dtype_name in ("bool", "int64"):
                 # The scientific immutable helper deliberately converts to FP64.
-                # Boolean publication must retain its dtype on a bytes owner.
-                result[name] = np.frombuffer(value.tobytes(), dtype=np.bool_).reshape(
+                # Boolean and int64 publication must retain exact storage dtype.
+                result[name] = np.frombuffer(value.tobytes(), dtype=np_dtype).reshape(
                     shape
                 )
             else:

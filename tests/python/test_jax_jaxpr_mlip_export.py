@@ -341,3 +341,83 @@ def test_jax_scan_captured_const_multi_carry_reverse_and_ft_layout() -> None:
 
     with pytest.raises(ValueError, match="Unrecognized JAX scan parameter layout"):
         _split_scan_args({"length": 3}, ["x0"])
+
+
+def test_compile_jax_function_at_scatter_add_and_gather() -> None:
+    """Issue #52 (2): compile_jax_function handles JAX negative-index wrap guards in .at[idx].add and u[idx]."""
+    from generative_compiler.jax_jaxpr import compile_jax_function
+
+    prev_x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", True)
+    try:
+        def scatter_forces(u: jnp.ndarray, sites: jnp.ndarray) -> jnp.ndarray:
+            out = jnp.zeros((6, 3), dtype=jnp.float64)
+            return out.at[sites].add(u)
+
+        u_ex = jnp.arange(36, dtype=jnp.float64).reshape(12, 3)
+        sites_i32 = jnp.array([0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5], dtype=jnp.int32)
+        sites_i64 = jnp.array([5, 4, 3, 2, 1, 0, 2, 2, 1, 1, 0, 0], dtype=jnp.int64)
+
+        fn_scatter = compile_jax_function(
+            scatter_forces,
+            (u_ex, sites_i32),
+            backend="cpu",
+            default_float_dtype="float64",
+        )
+        np.testing.assert_allclose(
+            fn_scatter(u_ex, sites_i32),
+            np.asarray(scatter_forces(u_ex, sites_i32)),
+            rtol=1e-14,
+            atol=1e-14,
+        )
+        np.testing.assert_allclose(
+            fn_scatter(u_ex * 2.0, sites_i64),
+            np.asarray(scatter_forces(u_ex * 2.0, sites_i64)),
+            rtol=1e-14,
+            atol=1e-14,
+        )
+
+        def gather_and_scatter(
+            pos: jnp.ndarray,
+            edge_index: jnp.ndarray,
+            node_types: jnp.ndarray,
+            embed: jnp.ndarray,
+        ) -> jnp.ndarray:
+            src = edge_index[0]
+            dst = edge_index[1]
+            src_type = node_types[src]
+            w = embed[src_type]
+            rij = pos[dst] - pos[src]
+            msg = w * rij
+            return jnp.zeros_like(pos).at[dst].add(msg)
+
+        rng = np.random.default_rng(7)
+        pos_ex = jnp.asarray(rng.normal(size=(6, 3)), dtype=jnp.float64)
+        ei_ex = jnp.asarray([[0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 0]], dtype=jnp.int32)
+        nt_ex = jnp.asarray([0, 1, 0, 1, 0, 1], dtype=jnp.int32)
+        emb_ex = jnp.asarray(rng.normal(size=(2, 3)), dtype=jnp.float64)
+
+        fn_gnn = compile_jax_function(
+            gather_and_scatter,
+            (pos_ex, ei_ex, nt_ex, emb_ex),
+            backend="cpu",
+            default_float_dtype="float64",
+        )
+        np.testing.assert_allclose(
+            fn_gnn(pos_ex, ei_ex, nt_ex, emb_ex),
+            np.asarray(gather_and_scatter(pos_ex, ei_ex, nt_ex, emb_ex)),
+            rtol=1e-13,
+            atol=1e-13,
+        )
+
+        # Runtime integer arithmetic outside JAX's negative-index guard raises a clear error.
+        for bad_fn in (lambda u, sites: u[sites + 1], lambda u, sites: sites + 1):
+            with pytest.raises(NotImplementedError, match="int64 index tensors"):
+                compile_jax_function(
+                    bad_fn,
+                    (u_ex, sites_i32),
+                    backend="cpu",
+                    default_float_dtype="float64",
+                )
+    finally:
+        jax.config.update("jax_enable_x64", prev_x64)
