@@ -42,6 +42,7 @@ if typing.TYPE_CHECKING:
     from pathlib import Path
 
     from .cpu_resident_emit import CpuResidentBundle
+    from .cuda_workspace_budget import BudgetedDynamicCudaBundle
     from .program import Program
     from .webgpu_emit import WebGpuDynamicBundle
 
@@ -67,13 +68,51 @@ def compile_dynamic_program(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     out_dir: str | Path | None = None,
-) -> CudaResidentDynamicBundle | CpuResidentBundle | WebGpuDynamicBundle:
+    workspace_budget_remat: bool = False,
+    min_cut_tier1_bpu: int = 512,
+    min_cut_tier2_bpu: int = 1024,
+) -> (
+    CudaResidentDynamicBundle
+    | BudgetedDynamicCudaBundle
+    | CpuResidentBundle
+    | WebGpuDynamicBundle
+):
     """Plan and emit any TensorIR ``Program`` for CUDA, CPU/WASM, or WebGPU.
 
     Every domain (DFT SCF/XC, post-HF, geometry, MLIP) enters through the same
     TensorIR + :func:`plan_cuda` + backend emitter stack, sharing identical
     symbolic-axis propagation and ``weights.bin`` serialization.
+
+    When ``workspace_budget_remat=True`` (opt-in, ``backend="cuda"`` only),
+    returns a :class:`BudgetedDynamicCudaBundle` containing at most two
+    deduplicated variants (``"baseline"`` and ``"min_cut"``) for runtime
+    workspace-budget-driven selection.
     """
+    if workspace_budget_remat:
+        if backend != "cuda":
+            raise ValueError(
+                "workspace_budget_remat=True is supported only for backend='cuda'"
+            )
+        from .cuda_workspace_budget import compile_dynamic_cuda_budgeted
+
+        return compile_dynamic_cuda_budgeted(
+            program,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            weight_feeds=weight_feeds,
+            index_target_symbols=index_target_symbols,
+            target=target,
+            schedule=schedule,
+            max_bytes=max_bytes,
+            gemm_precision=gemm_precision,
+            weight_storage_dtype=weight_storage_dtype,
+            prefix=prefix,
+            extra_source=extra_source,
+            enable_csr_edge_fusion=enable_csr_edge_fusion,
+            enable_node_local_fusion=enable_node_local_fusion,
+            min_cut_tier1_bpu=min_cut_tier1_bpu,
+            min_cut_tier2_bpu=min_cut_tier2_bpu,
+        )
     resolved_target = (
         target
         if isinstance(target, CudaTargetInfo)

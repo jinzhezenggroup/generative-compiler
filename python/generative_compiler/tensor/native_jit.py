@@ -27,6 +27,16 @@ import numpy as np
 from generative_compiler.common.cuda_target import normalize_cuda_architecture
 from generative_compiler.common.paths import asset_path
 
+from .cuda_workspace_budget import (
+    DEFAULT_MIN_CUT_TIER1_BPU,
+    DEFAULT_MIN_CUT_TIER2_BPU,
+    DynamicCudaVariantSelector,
+    PreparedDynamicCudaState,
+    _normalize_bound_extents,
+    _validate_budget,
+    shape_bucket_hash_tag,
+    variant_id_tag,
+)
 from .dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE, compile_dynamic_program
 from .dynamic_symbolic import _parse_dynamic_axis_spec
 
@@ -125,6 +135,10 @@ struct {prefix}JitHandle {{
   cudaEvent_t sync_ev_in = nullptr;
   cudaEvent_t sync_ev_out = nullptr;
   bool graph_disabled = false;
+  uint64_t variant_id = 0;
+  uint64_t shape_bucket_hash = 0;
+  uint64_t graph_hits = 0;
+  uint64_t graph_captures = 0;
 
   static constexpr int kMaxFullGraphs = 8;
   static constexpr int kMaxCoreGraphs = 8;
@@ -134,6 +148,8 @@ struct {prefix}JitHandle {{
     uint64_t lru_tick = 0;
     const void* dyn_arena = nullptr;
     uint64_t dyn_ver = 0;
+    uint64_t variant_id = 0;
+    uint64_t shape_bucket_hash = 0;
     std::int64_t syms[{prefix}kNumSyms > 0 ? {prefix}kNumSyms : 1] = {{}};
     std::vector<int> in_slots;
     std::vector<const void*> in_ptrs;
@@ -147,6 +163,8 @@ struct {prefix}JitHandle {{
     uint64_t lru_tick = 0;
     const void* dyn_arena = nullptr;
     uint64_t dyn_ver = 0;
+    uint64_t variant_id = 0;
+    uint64_t shape_bucket_hash = 0;
     std::int64_t syms[{prefix}kNumSyms > 0 ? {prefix}kNumSyms : 1] = {{}};
   }};
 
@@ -266,6 +284,71 @@ int {prefix}jit_prepare(void* ptr, const std::int64_t* sym_extents, int n_syms) 
   return rc;
 }}
 
+int {prefix}jit_prepare_budgeted(
+    void* ptr,
+    const std::int64_t* sym_extents,
+    int n_syms,
+    std::size_t max_workspace_bytes,
+    int enforce_budget,
+    std::uint64_t variant_id,
+    std::uint64_t shape_bucket_hash) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
+  const void* prev_arena = h->ctx->dynamic_arena;
+  std::int64_t dummy = 0;
+  const std::int64_t* syms =
+      (sym_extents != nullptr) ? sym_extents : ((n_syms == 0) ? &dummy : nullptr);
+  int rc = {prefix}cuda_prepare(
+      h->ctx, syms, n_syms, max_workspace_bytes, enforce_budget != 0);
+  if (rc == 0) {{
+    h->variant_id = variant_id;
+    h->shape_bucket_hash = shape_bucket_hash;
+  }}
+  // Preserve valid cached graphs on pre-mutation rejections (-1, -2, -5, -6)
+  // whenever dynamic_arena remained untouched.
+  if ((rc != 0 && rc != -1 && rc != -2 && rc != -5 && rc != -6) ||
+      h->ctx->dynamic_arena != prev_arena) {{
+    h->invalidate_graphs();
+  }}
+  return rc;
+}}
+
+void {prefix}jit_release_workspace(void* ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return;
+  h->invalidate_graphs();
+  if (h->ctx->dynamic_arena) {{
+    cudaFree(h->ctx->dynamic_arena);
+    h->ctx->dynamic_arena = nullptr;
+  }}
+  h->ctx->dynamic_capacity = 0;
+  h->ctx->dynamic_workspace_bytes = 0;
+  h->ctx->prepared = false;
+  h->ctx->dyn_offsets_synced = false;
+  h->ctx->chunk_prepared_extent = -1;
+  h->ctx->host_chunk_offsets.clear();
+}}
+
+std::size_t {prefix}jit_dynamic_workspace_bytes(void* ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  return (h && h->ctx) ? h->ctx->dynamic_workspace_bytes : 0;
+}}
+
+std::size_t {prefix}jit_dynamic_capacity(void* ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  return (h && h->ctx) ? h->ctx->dynamic_capacity : 0;
+}}
+
+std::uint64_t {prefix}jit_graph_cache_hits(void* ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  return h ? h->graph_hits : 0;
+}}
+
+std::uint64_t {prefix}jit_graph_cache_captures(void* ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  return h ? h->graph_captures : 0;
+}}
+
 void* {prefix}jit_slot_ptr(void* ptr, int slot_id) {{
   auto* h = static_cast<{prefix}JitHandle*>(ptr);
   return (h && h->ctx) ? {prefix}cuda_slot_ptr(h->ctx, slot_id) : nullptr;
@@ -380,6 +463,8 @@ int {prefix}jit_run_bound(
         if (ge.exec != nullptr &&
             ge.dyn_arena == ctx->dynamic_arena &&
             ge.dyn_ver == ctx->dyn_offsets_ver &&
+            ge.variant_id == h->variant_id &&
+            ge.shape_bucket_hash == h->shape_bucket_hash &&
             {prefix}syms_match(ctx, ge.syms) &&
             static_cast<int>(ge.in_slots.size()) == n_in &&
             static_cast<int>(ge.out_slots.size()) == n_out &&
@@ -395,6 +480,7 @@ int {prefix}jit_run_bound(
       }}
       if (hit >= 0) {{
         h->full_graphs[hit].lru_tick = ++h->lru_clock;
+        ++h->graph_hits;
         if (cudaGraphLaunch(h->full_graphs[hit].exec, run_stream) != cudaSuccess) {{
           h->invalidate_graphs();
           return -31;
@@ -433,6 +519,9 @@ int {prefix}jit_run_bound(
             ge.lru_tick = ++h->lru_clock;
             ge.dyn_arena = ctx->dynamic_arena;
             ge.dyn_ver = ctx->dyn_offsets_ver;
+            ge.variant_id = h->variant_id;
+            ge.shape_bucket_hash = h->shape_bucket_hash;
+            ++h->graph_captures;
             {prefix}syms_copy(ctx, ge.syms);
             ge.in_slots.assign(in_slots, in_slots + n_in);
             ge.in_ptrs.assign(in_ptrs, in_ptrs + n_in);
@@ -470,6 +559,8 @@ int {prefix}jit_run_bound(
       if (ge.exec != nullptr &&
           ge.dyn_arena == ctx->dynamic_arena &&
           ge.dyn_ver == ctx->dyn_offsets_ver &&
+          ge.variant_id == h->variant_id &&
+          ge.shape_bucket_hash == h->shape_bucket_hash &&
           {prefix}syms_match(ctx, ge.syms)) {{
         core_hit = k;
         break;
@@ -478,6 +569,7 @@ int {prefix}jit_run_bound(
     bool ran_core = false;
     if (core_hit >= 0) {{
       h->core_graphs[core_hit].lru_tick = ++h->lru_clock;
+      ++h->graph_hits;
       if (cudaGraphLaunch(h->core_graphs[core_hit].exec, run_stream) == cudaSuccess) {{
         ran_core = true;
       }} else {{
@@ -505,6 +597,9 @@ int {prefix}jit_run_bound(
             ge.lru_tick = ++h->lru_clock;
             ge.dyn_arena = ctx->dynamic_arena;
             ge.dyn_ver = ctx->dyn_offsets_ver;
+            ge.variant_id = h->variant_id;
+            ge.shape_bucket_hash = h->shape_bucket_hash;
+            ++h->graph_captures;
             {prefix}syms_copy(ctx, ge.syms);
             cudaGraphDestroy(graph);
             if (cudaGraphLaunch(exec, run_stream) == cudaSuccess) ran_core = true;
@@ -625,11 +720,422 @@ def _load_cdll(so_path: Path) -> ctypes.CDLL:
         return lib
 
 
+class _CudaVariantRuntime:
+    """Lazy-initialized native CUDA runtime handle for a single compiled variant."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        lib: ctypes.CDLL,
+        so_path: Path,
+        prefix: str,
+        manifest: dict[str, typing.Any],
+        weights_blob: bytes,
+        symbol_order: tuple[str, ...],
+    ) -> None:
+        self.name = name
+        self._lib = lib
+        self.so_path = so_path
+        self.prefix = prefix
+        self.manifest = manifest
+        self._weights_blob = weights_blob
+        self.symbol_order = symbol_order
+        self._ctx: int | None = None
+        self._last_syms: tuple[int, ...] | None = None
+        self._last_budget_cap: int | None = None
+        self._last_bucket_hash: int = 0
+        self._bind_symbols()
+
+    def _bind_symbols(self) -> None:
+        p = self.prefix
+        lib = self._lib
+        with _MEM_CACHE_LOCK:
+            self._fn_create = getattr(lib, f"{p}jit_create")
+            self._fn_create.argtypes = []
+            self._fn_create.restype = ctypes.c_void_p
+            self._fn_destroy = getattr(lib, f"{p}jit_destroy")
+            self._fn_destroy.argtypes = [ctypes.c_void_p]
+            self._fn_destroy.restype = None
+            self._fn_load_weights = getattr(lib, f"{p}jit_load_weights")
+            self._fn_load_weights.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            self._fn_load_weights.restype = ctypes.c_int
+            self._fn_prepare = getattr(lib, f"{p}jit_prepare")
+            self._fn_prepare.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            self._fn_prepare.restype = ctypes.c_int
+            self._fn_prepare_budgeted = getattr(lib, f"{p}jit_prepare_budgeted", None)
+            if self._fn_prepare_budgeted is not None:
+                self._fn_prepare_budgeted.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_uint64,
+                    ctypes.c_uint64,
+                ]
+                self._fn_prepare_budgeted.restype = ctypes.c_int
+            self._fn_release_workspace = getattr(lib, f"{p}jit_release_workspace", None)
+            if self._fn_release_workspace is not None:
+                self._fn_release_workspace.argtypes = [ctypes.c_void_p]
+                self._fn_release_workspace.restype = None
+            self._fn_workspace_bytes = getattr(
+                lib, f"{p}jit_dynamic_workspace_bytes", None
+            )
+            if self._fn_workspace_bytes is not None:
+                self._fn_workspace_bytes.argtypes = [ctypes.c_void_p]
+                self._fn_workspace_bytes.restype = ctypes.c_size_t
+            self._fn_capacity_bytes = getattr(lib, f"{p}jit_dynamic_capacity", None)
+            if self._fn_capacity_bytes is not None:
+                self._fn_capacity_bytes.argtypes = [ctypes.c_void_p]
+                self._fn_capacity_bytes.restype = ctypes.c_size_t
+            self._fn_graph_hits = getattr(lib, f"{p}jit_graph_cache_hits", None)
+            if self._fn_graph_hits is not None:
+                self._fn_graph_hits.argtypes = [ctypes.c_void_p]
+                self._fn_graph_hits.restype = ctypes.c_uint64
+            self._fn_graph_captures = getattr(lib, f"{p}jit_graph_cache_captures", None)
+            if self._fn_graph_captures is not None:
+                self._fn_graph_captures.argtypes = [ctypes.c_void_p]
+                self._fn_graph_captures.restype = ctypes.c_uint64
+            self._fn_slot_bytes = getattr(lib, f"{p}jit_slot_bytes")
+            self._fn_slot_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self._fn_slot_bytes.restype = ctypes.c_size_t
+            self._fn_copy_in = getattr(lib, f"{p}jit_copy_in")
+            self._fn_copy_in.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            self._fn_copy_in.restype = ctypes.c_int
+            self._fn_copy_out = getattr(lib, f"{p}jit_copy_out")
+            self._fn_copy_out.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            self._fn_copy_out.restype = ctypes.c_int
+            self._fn_run = getattr(lib, f"{p}jit_run")
+            self._fn_run.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            self._fn_run.restype = ctypes.c_int
+            self._fn_sync = getattr(lib, f"{p}jit_sync")
+            self._fn_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._fn_sync.restype = ctypes.c_int
+            self._fn_run_bound = getattr(lib, f"{p}jit_run_bound", None)
+            if self._fn_run_bound is not None:
+                self._fn_run_bound.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_size_t),
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_size_t),
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                ]
+                self._fn_run_bound.restype = ctypes.c_int
+            self._bound_in_names: tuple[str, ...] = ()
+            self._bound_out_names: tuple[str, ...] = ()
+            self._bound_in_slots: typing.Any = None
+            self._bound_in_ptrs: typing.Any = None
+            self._bound_in_bytes: typing.Any = None
+            self._bound_in_is_dev: typing.Any = None
+            self._bound_out_slots: typing.Any = None
+            self._bound_out_ptrs: typing.Any = None
+            self._bound_out_bytes: typing.Any = None
+            self._bound_out_is_dev: typing.Any = None
+
+    def ensure_initialized(self) -> None:
+        if self._ctx is not None:
+            return
+        ctx = self._fn_create()
+        if not ctx:
+            raise RuntimeError(
+                f"Failed to create native cuda context for variant {self.name!r}"
+            )
+        self._ctx = int(ctx)
+        if self._weights_blob:
+            buf = (ctypes.c_ubyte * len(self._weights_blob)).from_buffer_copy(
+                self._weights_blob
+            )
+            rc = self._fn_load_weights(self._ctx, buf, len(self._weights_blob))
+            if rc != 0:
+                self.close()
+                raise RuntimeError(
+                    f"Failed to load weights into native cuda variant {self.name!r} (rc={rc})"
+                )
+        else:
+            rc = self._fn_load_weights(self._ctx, None, 0)
+            if rc != 0:
+                self.close()
+                raise RuntimeError(
+                    f"Failed to initialize empty weights on cuda variant {self.name!r} (rc={rc})"
+                )
+
+    def release_workspace(self) -> None:
+        """Free this variant's dynamic workspace arena and invalidate its cached graphs."""
+        if self._ctx is not None and self._fn_release_workspace is not None:
+            self._fn_release_workspace(self._ctx)
+        self._last_syms = None
+        self._last_budget_cap = None
+        self._last_bucket_hash = 0
+
+    def prepare(
+        self,
+        sym_values: tuple[int, ...],
+        *,
+        max_workspace_bytes: int | None = None,
+        variant_tag: int = 0,
+        bucket_hash: int = 0,
+    ) -> tuple[int, int]:
+        self.ensure_initialized()
+        assert self._ctx is not None
+        enforce = max_workspace_bytes is not None
+        budget_val = 0 if max_workspace_bytes is None else int(max_workspace_bytes)
+        need_call = (
+            self._last_syms != sym_values
+            or self._last_bucket_hash != bucket_hash
+            or (enforce and self.actual_capacity_bytes > budget_val)
+            or (enforce and self._last_budget_cap is None)
+        )
+        if need_call:
+            prev_syms = self._last_syms
+            prev_cap = self._last_budget_cap
+            prev_bucket = self._last_bucket_hash
+            if sym_values:
+                arr64 = (ctypes.c_int64 * len(sym_values))(*sym_values)
+                arg_ptr = arr64
+            else:
+                dummy64 = ctypes.c_int64(0)
+                arg_ptr = ctypes.byref(dummy64)
+            if self._fn_prepare_budgeted is not None:
+                rc = self._fn_prepare_budgeted(
+                    self._ctx,
+                    arg_ptr,
+                    len(sym_values),
+                    budget_val,
+                    1 if enforce else 0,
+                    int(variant_tag),
+                    int(bucket_hash),
+                )
+            else:
+                rc = self._fn_prepare(self._ctx, arg_ptr, len(sym_values))
+            if rc != 0:
+                # Preserve prior cached prepare metadata on pure pre-mutation rejections;
+                # clear on allocation/upload errors that invalidated the native arena.
+                if rc in (-1, -2, -5, -6):
+                    self._last_syms = prev_syms
+                    self._last_budget_cap = prev_cap
+                    self._last_bucket_hash = prev_bucket
+                else:
+                    self._last_syms = None
+                    self._last_budget_cap = None
+                    self._last_bucket_hash = 0
+                raise RuntimeError(
+                    f"Native cuda prepare failed for variant {self.name!r}, "
+                    f"symbols {sym_values} (rc={rc})"
+                )
+            self._last_syms = sym_values
+            self._last_budget_cap = max_workspace_bytes
+            self._last_bucket_hash = int(bucket_hash)
+        return self.actual_workspace_bytes, self.actual_capacity_bytes
+
+    @property
+    def actual_workspace_bytes(self) -> int:
+        if self._ctx is None or self._fn_workspace_bytes is None:
+            return 0
+        return int(self._fn_workspace_bytes(self._ctx))
+
+    @property
+    def actual_capacity_bytes(self) -> int:
+        if self._ctx is None or self._fn_capacity_bytes is None:
+            return 0
+        return int(self._fn_capacity_bytes(self._ctx))
+
+    def graph_cache_stats(self) -> dict[str, int]:
+        if self._ctx is None:
+            return {"hits": 0, "captures": 0}
+        hits = (
+            int(self._fn_graph_hits(self._ctx))
+            if self._fn_graph_hits is not None
+            else 0
+        )
+        caps = (
+            int(self._fn_graph_captures(self._ctx))
+            if self._fn_graph_captures is not None
+            else 0
+        )
+        return {"hits": hits, "captures": caps}
+
+    def run_raw_ptrs(
+        self,
+        inputs: Mapping[str, tuple[int, int, bool]],
+        outputs: Mapping[str, tuple[int, int, bool]],
+        *,
+        stream: int = 0,
+        sync: bool = True,
+    ) -> None:
+        if self._ctx is None:
+            raise RuntimeError(f"CUDA variant runtime {self.name!r} is not initialized")
+        dyn_in = self.manifest["dynamic_inputs"]
+        out_meta = self.manifest["outputs"]
+        stream_arg = ctypes.c_void_p(stream)
+        if self._fn_run_bound is not None:
+            in_names = tuple(name for name in inputs if name in dyn_in)
+            out_names = tuple(outputs.keys())
+            if in_names != self._bound_in_names:
+                n_in = len(in_names)
+                self._bound_in_names = in_names
+                self._bound_in_slots = (ctypes.c_int * max(1, n_in))(
+                    *(int(dyn_in[n]["slot"]) for n in in_names)
+                )
+                self._bound_in_ptrs = (ctypes.c_void_p * max(1, n_in))()
+                self._bound_in_bytes = (ctypes.c_size_t * max(1, n_in))()
+                self._bound_in_is_dev = (ctypes.c_int * max(1, n_in))()
+            if out_names != self._bound_out_names:
+                n_out = len(out_names)
+                self._bound_out_names = out_names
+                self._bound_out_slots = (ctypes.c_int * max(1, n_out))(
+                    *(int(out_meta[n]["slot"]) for n in out_names)
+                )
+                self._bound_out_ptrs = (ctypes.c_void_p * max(1, n_out))()
+                self._bound_out_bytes = (ctypes.c_size_t * max(1, n_out))()
+                self._bound_out_is_dev = (ctypes.c_int * max(1, n_out))()
+            for idx, name in enumerate(in_names):
+                ptr, nbytes, is_dev = inputs[name]
+                self._bound_in_ptrs[idx] = ptr
+                self._bound_in_bytes[idx] = nbytes
+                self._bound_in_is_dev[idx] = 1 if is_dev else 0
+            for idx, name in enumerate(out_names):
+                ptr, nbytes, is_dev = outputs[name]
+                self._bound_out_ptrs[idx] = ptr
+                self._bound_out_bytes[idx] = nbytes
+                self._bound_out_is_dev[idx] = 1 if is_dev else 0
+            rc = self._fn_run_bound(
+                self._ctx,
+                len(in_names),
+                self._bound_in_slots,
+                self._bound_in_ptrs,
+                self._bound_in_bytes,
+                self._bound_in_is_dev,
+                len(out_names),
+                self._bound_out_slots,
+                self._bound_out_ptrs,
+                self._bound_out_bytes,
+                self._bound_out_is_dev,
+                stream_arg,
+                1 if sync else 0,
+            )
+            if rc == -21:
+                for name in in_names:
+                    _, nbytes, _ = inputs[name]
+                    expected = int(
+                        self._fn_slot_bytes(self._ctx, int(dyn_in[name]["slot"]))
+                    )
+                    if nbytes != expected:
+                        raise ValueError(
+                            f"CUDA input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                        )
+            elif rc == -22:
+                for name in out_names:
+                    _, nbytes, _ = outputs[name]
+                    expected = int(
+                        self._fn_slot_bytes(self._ctx, int(out_meta[name]["slot"]))
+                    )
+                    if nbytes != expected:
+                        raise ValueError(
+                            f"CUDA output {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                        )
+            if rc != 0:
+                raise RuntimeError(f"Native CUDA bound execution failed (rc={rc})")
+            return
+
+        for name, (ptr, nbytes, is_dev) in inputs.items():
+            if name not in dyn_in:
+                continue
+            slot = int(dyn_in[name]["slot"])
+            expected = int(self._fn_slot_bytes(self._ctx, slot))
+            if nbytes != expected:
+                raise ValueError(
+                    f"CUDA input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                )
+            rc = self._fn_copy_in(
+                self._ctx,
+                slot,
+                ctypes.c_void_p(ptr),
+                nbytes,
+                1 if is_dev else 0,
+                stream_arg,
+            )
+            if rc != 0:
+                raise RuntimeError(f"CUDA copy-in failed for input {name!r} (rc={rc})")
+        rc = self._fn_run(self._ctx, stream_arg, 0)
+        if rc != 0:
+            raise RuntimeError(f"Native CUDA execution failed (rc={rc})")
+        for name, (ptr, nbytes, is_dev) in outputs.items():
+            slot = int(out_meta[name]["slot"])
+            expected = int(self._fn_slot_bytes(self._ctx, slot))
+            if nbytes != expected:
+                raise ValueError(
+                    f"CUDA output {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                )
+            rc = self._fn_copy_out(
+                self._ctx,
+                slot,
+                ctypes.c_void_p(ptr),
+                nbytes,
+                1 if is_dev else 0,
+                stream_arg,
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"CUDA copy-out failed for output {name!r} (rc={rc})"
+                )
+        if sync:
+            rc = self._fn_sync(self._ctx, stream_arg)
+            if rc != 0:
+                raise RuntimeError(
+                    f"CUDA synchronize / device execution check failed (rc={rc})"
+                )
+
+    def close(self) -> None:
+        if self._ctx is not None:
+            self._fn_destroy(self._ctx)
+            self._ctx = None
+            self._last_syms = None
+
+
 class CompiledDynamicProgram:
     """Live native CPU or CUDA handle backed by a compiled TensorIR shared library.
 
     Supports both NumPy dict execution (:meth:`run`) and zero-copy raw-pointer
     execution (:meth:`run_raw_ptrs`) for direct PyTorch / JAX / DLPack interop.
+    When compiled with ``workspace_budget_remat=True`` on CUDA, manages up to
+    two deduplicated variants (``"baseline"`` and ``"min_cut"``) and selects
+    the feasible variant at preparation time using bound extents and explicit
+    workspace budgets without querying CUDA free memory or recompiling.
     """
 
     def __init__(
@@ -646,6 +1152,10 @@ class CompiledDynamicProgram:
         output_specs: dict[str, tuple[tuple[int, ...], str]],
         dynamic_axes: Mapping[str, Mapping[int, tuple[str, int]]],
         symbol_order: tuple[str, ...],
+        variant_runtimes: Mapping[str, _CudaVariantRuntime] | None = None,
+        deduplicated: bool = True,
+        dedup_reason: str | None = None,
+        default_workspace_budget_bytes: int | None = None,
     ) -> None:
         self.backend = backend
         self._lib = lib
@@ -660,8 +1170,36 @@ class CompiledDynamicProgram:
         self._lock = threading.RLock()
         self._ctx: int | None = None
         self._last_syms: tuple[int, ...] | None = None
-        self._bind_symbols()
-        self._init_context(weights_blob)
+        self._closed = False
+        self._variant_runtimes: dict[str, _CudaVariantRuntime] | None = (
+            dict(variant_runtimes) if variant_runtimes is not None else None
+        )
+        self.deduplicated = bool(deduplicated)
+        self.dedup_reason = dedup_reason
+        self.default_workspace_budget_bytes = default_workspace_budget_bytes
+        self._selector: DynamicCudaVariantSelector | None = None
+
+        if self._variant_runtimes is not None:
+            self.variants_available: tuple[str, ...] = tuple(
+                self._variant_runtimes.keys()
+            )
+            self._selector = DynamicCudaVariantSelector(
+                {k: rt.manifest for k, rt in self._variant_runtimes.items()},
+                deduplicated=self.deduplicated,
+                default_workspace_budget_bytes=default_workspace_budget_bytes,
+            )
+            if not self.symbol_order:
+                self.prepare(())
+        else:
+            self.variants_available = ("baseline",)
+            if backend == "cuda" and "workspace_layout" in manifest:
+                self._selector = DynamicCudaVariantSelector(
+                    {"baseline": manifest},
+                    deduplicated=True,
+                    default_workspace_budget_bytes=default_workspace_budget_bytes,
+                )
+            self._bind_symbols()
+            self._init_context(weights_blob)
 
     def _bind_symbols(self) -> None:
         p = self.prefix
@@ -718,6 +1256,46 @@ class CompiledDynamicProgram:
                     ctypes.c_int,
                 ]
                 self._fn_prepare.restype = ctypes.c_int
+                self._fn_prepare_budgeted = getattr(
+                    lib, f"{p}jit_prepare_budgeted", None
+                )
+                if self._fn_prepare_budgeted is not None:
+                    self._fn_prepare_budgeted.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_size_t,
+                        ctypes.c_int,
+                        ctypes.c_uint64,
+                        ctypes.c_uint64,
+                    ]
+                    self._fn_prepare_budgeted.restype = ctypes.c_int
+                self._fn_release_workspace = getattr(
+                    lib, f"{p}jit_release_workspace", None
+                )
+                if self._fn_release_workspace is not None:
+                    self._fn_release_workspace.argtypes = [ctypes.c_void_p]
+                    self._fn_release_workspace.restype = None
+                self._fn_workspace_bytes = getattr(
+                    lib, f"{p}jit_dynamic_workspace_bytes", None
+                )
+                if self._fn_workspace_bytes is not None:
+                    self._fn_workspace_bytes.argtypes = [ctypes.c_void_p]
+                    self._fn_workspace_bytes.restype = ctypes.c_size_t
+                self._fn_capacity_bytes = getattr(lib, f"{p}jit_dynamic_capacity", None)
+                if self._fn_capacity_bytes is not None:
+                    self._fn_capacity_bytes.argtypes = [ctypes.c_void_p]
+                    self._fn_capacity_bytes.restype = ctypes.c_size_t
+                self._fn_graph_hits = getattr(lib, f"{p}jit_graph_cache_hits", None)
+                if self._fn_graph_hits is not None:
+                    self._fn_graph_hits.argtypes = [ctypes.c_void_p]
+                    self._fn_graph_hits.restype = ctypes.c_uint64
+                self._fn_graph_captures = getattr(
+                    lib, f"{p}jit_graph_cache_captures", None
+                )
+                if self._fn_graph_captures is not None:
+                    self._fn_graph_captures.argtypes = [ctypes.c_void_p]
+                    self._fn_graph_captures.restype = ctypes.c_uint64
                 self._fn_slot_bytes = getattr(lib, f"{p}jit_slot_bytes")
                 self._fn_slot_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
                 self._fn_slot_bytes.restype = ctypes.c_size_t
@@ -804,14 +1382,251 @@ class CompiledDynamicProgram:
         if not self.symbol_order:
             self._ensure_prepared(())
 
-    def _ensure_prepared(self, sym_values: tuple[int, ...]) -> None:
+    @property
+    def prepared_state(self) -> PreparedDynamicCudaState | None:
+        return None if self._selector is None else self._selector.prepared_state
+
+    @property
+    def last_execution_diagnostics(self) -> PreparedDynamicCudaState | None:
+        return self.prepared_state
+
+    @property
+    def selected_variant(self) -> str:
+        st = self.prepared_state
+        return "baseline" if st is None else st.selected_variant
+
+    @property
+    def cuda_graph_cache_key(self) -> tuple[typing.Any, ...] | None:
+        st = self.prepared_state
+        return None if st is None else st.graph_cache_key
+
+    @property
+    def actual_workspace_bytes(self) -> int:
+        if self._variant_runtimes is not None:
+            rt = self._variant_runtimes.get(self.selected_variant)
+            return 0 if rt is None else rt.actual_workspace_bytes
+        fn = getattr(self, "_fn_workspace_bytes", None)
+        if self.backend == "cuda" and self._ctx is not None and fn is not None:
+            return int(fn(self._ctx))
+        return 0
+
+    @property
+    def actual_capacity_bytes(self) -> int:
+        if self._variant_runtimes is not None:
+            rt = self._variant_runtimes.get(self.selected_variant)
+            return 0 if rt is None else rt.actual_capacity_bytes
+        fn = getattr(self, "_fn_capacity_bytes", None)
+        if self.backend == "cuda" and self._ctx is not None and fn is not None:
+            return int(fn(self._ctx))
+        return 0
+
+    @property
+    def total_live_capacity_bytes(self) -> int:
+        """Total live device dynamic workspace capacity across all compiled variants."""
+        if self._variant_runtimes is not None:
+            return sum(
+                rt.actual_capacity_bytes for rt in self._variant_runtimes.values()
+            )
+        return self.actual_capacity_bytes
+
+    def graph_cache_stats(self, variant: str | None = None) -> dict[str, int]:
+        """Return ``{"hits": ..., "captures": ...}`` for a CUDA variant's graph cache."""
+        if self.backend != "cuda":
+            return {"hits": 0, "captures": 0}
+        if self._variant_runtimes is not None:
+            target_v = self.selected_variant if variant is None else variant
+            rt = self._variant_runtimes.get(target_v)
+            return {"hits": 0, "captures": 0} if rt is None else rt.graph_cache_stats()
+        if self._ctx is None:
+            return {"hits": 0, "captures": 0}
+        fn_hits = getattr(self, "_fn_graph_hits", None)
+        fn_caps = getattr(self, "_fn_graph_captures", None)
+        hits = int(fn_hits(self._ctx)) if fn_hits is not None else 0
+        caps = int(fn_caps(self._ctx)) if fn_caps is not None else 0
+        return {"hits": hits, "captures": caps}
+
+    def prepare(
+        self,
+        sym_extents: Mapping[str, int] | Sequence[int],
+        *,
+        workspace_budget_bytes: int | None = None,
+        prefer_baseline: bool = False,
+    ) -> PreparedDynamicCudaState | None:
+        """Bind dynamic extents and select the feasible CUDA variant before launch.
+
+        Raises :class:`WorkspaceBudgetExceededError` before touching any GPU
+        kernel if no compiled variant fits ``workspace_budget_bytes``.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("CompiledDynamicProgram has been closed")
+            norm_ext = _normalize_bound_extents(self.symbol_order, sym_extents)
+            sym_values = tuple(norm_ext[s] for s in self.symbol_order)
+            validated_budget = _validate_budget(workspace_budget_bytes)
+            self._ensure_prepared(
+                sym_values,
+                workspace_budget_bytes=validated_budget,
+                prefer_baseline=prefer_baseline,
+            )
+            return self.prepared_state
+
+    def _ensure_prepared(
+        self,
+        sym_values: tuple[int, ...],
+        *,
+        workspace_budget_bytes: int | None = None,
+        prefer_baseline: bool = False,
+    ) -> None:
+        norm_ext = _normalize_bound_extents(self.symbol_order, sym_values)
+        sym_values = tuple(norm_ext[s] for s in self.symbol_order)
+        validated_budget = _validate_budget(workspace_budget_bytes)
+        if self._variant_runtimes is not None:
+            assert self._selector is not None
+            prev_state = self._selector.prepared_state
+            state, needs_prepare = self._selector.plan_prepare(
+                sym_values,
+                workspace_budget_bytes=validated_budget,
+                prefer_baseline=prefer_baseline,
+            )
+            rt = self._variant_runtimes[state.selected_variant]
+            enforce_budget = state.workspace_budget_bytes is not None
+            inactive_live = [
+                other_rt
+                for v_name, other_rt in self._variant_runtimes.items()
+                if v_name != state.selected_variant
+                and other_rt.actual_capacity_bytes > 0
+            ]
+            # Release inactive variants' dynamic arenas before allocating the new
+            # active variant whenever an explicit budget is active (or combined
+            # live capacity would exceed the budget) so total live device workspace
+            # across all variants stays within workspace_budget_bytes.
+            released_prev_active = False
+            if enforce_budget and inactive_live:
+                for other_rt in inactive_live:
+                    if (
+                        prev_state is not None
+                        and other_rt.name == prev_state.selected_variant
+                    ):
+                        released_prev_active = True
+                    other_rt.release_workspace()
+            need_rt = (
+                needs_prepare
+                or rt._ctx is None
+                or rt._last_syms != sym_values
+                or (
+                    enforce_budget
+                    and state.workspace_budget_bytes is not None
+                    and rt.actual_capacity_bytes > state.workspace_budget_bytes
+                )
+            )
+            if need_rt:
+                try:
+                    actual_ws, actual_cap = rt.prepare(
+                        sym_values,
+                        max_workspace_bytes=state.workspace_budget_bytes,
+                        variant_tag=variant_id_tag(state.selected_variant),
+                        bucket_hash=shape_bucket_hash_tag(state.shape_bucket),
+                    )
+                except Exception:
+                    # If the previously prepared variant's arena was released or
+                    # invalidated by an allocation failure, clear prepared_state;
+                    # otherwise preserve the untouched prior valid state.
+                    if released_prev_active or (
+                        prev_state is not None
+                        and prev_state.selected_variant == rt.name
+                        and rt._last_syms is None
+                    ):
+                        self._selector.clear_prepared_state()
+                    raise
+                self._selector.commit_prepare(
+                    state,
+                    from_cache=not needs_prepare,
+                    actual_workspace_bytes=actual_ws,
+                    actual_capacity_bytes=actual_cap,
+                )
+            else:
+                self._selector.commit_prepare(
+                    state,
+                    from_cache=not needs_prepare,
+                    actual_workspace_bytes=rt.actual_workspace_bytes,
+                    actual_capacity_bytes=rt.actual_capacity_bytes,
+                )
+            return
+
+        eff_budget = (
+            self.default_workspace_budget_bytes
+            if validated_budget is None
+            else validated_budget
+        )
+        if self.backend == "cuda" and self._selector is not None:
+            prev_syms = self._last_syms
+            state, needs_prepare = self._selector.plan_prepare(
+                sym_values,
+                workspace_budget_bytes=eff_budget,
+                prefer_baseline=prefer_baseline,
+            )
+            enforce_budget = state.workspace_budget_bytes is not None
+            need_native = (
+                needs_prepare
+                or self._last_syms != sym_values
+                or (
+                    enforce_budget
+                    and state.workspace_budget_bytes is not None
+                    and self.actual_capacity_bytes > state.workspace_budget_bytes
+                )
+            )
+            if not need_native:
+                self._selector.commit_prepare(
+                    state,
+                    from_cache=True,
+                    actual_workspace_bytes=self.actual_workspace_bytes,
+                    actual_capacity_bytes=self.actual_capacity_bytes,
+                )
+                return
+            max_ws = (
+                0
+                if state.workspace_budget_bytes is None
+                else int(state.workspace_budget_bytes)
+            )
+            if sym_values:
+                arr64 = (ctypes.c_int64 * len(sym_values))(*sym_values)
+                arg_ptr = arr64
+            else:
+                dummy64 = ctypes.c_int64(0)
+                arg_ptr = ctypes.byref(dummy64)
+            fn_prep_budget = getattr(self, "_fn_prepare_budgeted", None)
+            if fn_prep_budget is not None:
+                rc = fn_prep_budget(
+                    self._ctx,
+                    arg_ptr,
+                    len(sym_values),
+                    max_ws,
+                    1 if enforce_budget else 0,
+                    variant_id_tag(state.selected_variant),
+                    shape_bucket_hash_tag(state.shape_bucket),
+                )
+            else:
+                rc = self._fn_prepare(self._ctx, arg_ptr, len(sym_values))
+            if rc != 0:
+                if rc in (-1, -2, -5, -6):
+                    self._last_syms = prev_syms
+                else:
+                    self._last_syms = None
+                    self._selector.clear_prepared_state()
+                raise RuntimeError(
+                    f"Native {self.backend} prepare failed for symbols {sym_values} (rc={rc})"
+                )
+            self._last_syms = sym_values
+            self._selector.commit_prepare(
+                state,
+                from_cache=not needs_prepare,
+                actual_workspace_bytes=self.actual_workspace_bytes,
+                actual_capacity_bytes=self.actual_capacity_bytes,
+            )
+            return
+
         if self._last_syms == sym_values:
             return
-        if len(sym_values) != len(self.symbol_order):
-            raise ValueError(
-                f"Expected {len(self.symbol_order)} symbol extents {self.symbol_order}, "
-                f"got {sym_values}"
-            )
         # Invalidate cached symbols before calling prepare so an OOM failure
         # cannot leave stale _last_syms after native arena deallocation.
         self._last_syms = None
@@ -906,12 +1721,22 @@ class CompiledDynamicProgram:
         sym_extents: tuple[int, ...] = (),
         stream: int = 0,
         sync: bool = True,
+        workspace_budget_bytes: int | None = None,
+        prefer_baseline: bool = False,
     ) -> None:
         """Execute natively using raw ``(data_ptr, nbytes, is_device_ptr)`` tuples."""
         with self._lock:
-            if self._ctx is None:
+            if self._closed or (self._variant_runtimes is None and self._ctx is None):
                 raise RuntimeError("CompiledDynamicProgram has been closed")
-            self._ensure_prepared(sym_extents)
+            self._ensure_prepared(
+                sym_extents,
+                workspace_budget_bytes=workspace_budget_bytes,
+                prefer_baseline=prefer_baseline,
+            )
+            if self._variant_runtimes is not None:
+                rt = self._variant_runtimes[self.selected_variant]
+                rt.run_raw_ptrs(inputs, outputs, stream=stream, sync=sync)
+                return
             dyn_in = self.manifest["dynamic_inputs"]
             out_meta = self.manifest["outputs"]
 
@@ -1095,6 +1920,8 @@ class CompiledDynamicProgram:
         feeds: Mapping[str, typing.Any],
         *,
         sym_extents: Mapping[str, int] | None = None,
+        workspace_budget_bytes: int | None = None,
+        prefer_baseline: bool = False,
     ) -> dict[str, np.ndarray]:
         """Execute natively on NumPy inputs and return NumPy outputs."""
         dyn_in = self.manifest["dynamic_inputs"]
@@ -1135,11 +1962,23 @@ class CompiledDynamicProgram:
             out_arrays[name] = arr
             out_ptrs[name] = (int(arr.ctypes.data), int(arr.nbytes), False)
 
-        self.run_raw_ptrs(in_ptrs, out_ptrs, sym_extents=syms, stream=0, sync=True)
+        self.run_raw_ptrs(
+            in_ptrs,
+            out_ptrs,
+            sym_extents=syms,
+            stream=0,
+            sync=True,
+            workspace_budget_bytes=workspace_budget_bytes,
+            prefer_baseline=prefer_baseline,
+        )
         return out_arrays
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
+            if self._variant_runtimes is not None:
+                for rt in self._variant_runtimes.values():
+                    rt.close()
             if self._ctx is not None:
                 self._fn_destroy(self._ctx)
                 self._ctx = None
@@ -1149,6 +1988,63 @@ class CompiledDynamicProgram:
             self.close()
         except Exception:
             pass
+
+
+def _compile_cuda_so(
+    *,
+    source_text: str,
+    manifest: Mapping[str, typing.Any],
+    target: str,
+    cache_dir: Path,
+    tensor_inc: str,
+    math_cache_id: str | None = None,
+) -> Path:
+    """Compile dynamic CUDA C++ source to a content-addressed shared library."""
+    nvcc = _find_nvcc()
+    if nvcc is None:
+        raise RuntimeError("No nvcc compiler found for native CUDA JIT compilation")
+    norm_arch = normalize_cuda_architecture(target)
+    arch_flags = _resolve_nvcc_arch_flags(nvcc, norm_arch)
+    uses_cusolver = bool(manifest.get("uses_cusolver", False))
+    h = hashlib.sha256()
+    h.update(b"cuda_v3\0")
+    h.update(nvcc.encode("utf-8"))
+    h.update(",".join(arch_flags).encode("utf-8"))
+    h.update(b"cusolver" if uses_cusolver else b"nocs")
+    if isinstance(math_cache_id, str):
+        h.update(b"\0math:")
+        h.update(math_cache_id.encode("utf-8"))
+    h.update(source_text.encode("utf-8"))
+    build_key = h.hexdigest()[:24]
+
+    def _cuda_cmd(src: Path, out: Path) -> list[str]:
+        cmd: list[str] = [
+            nvcc,
+            "-std=c++17",
+            "-O2",
+            "--shared",
+            "-Xcompiler",
+            "-fPIC",
+            *arch_flags,
+            "-I",
+            tensor_inc,
+            str(src),
+            "-o",
+            str(out),
+            "-lcublas",
+        ]
+        if uses_cusolver:
+            cmd.append("-lcusolver")
+        cmd.append("-lcudart")
+        return cmd
+
+    return _atomic_build_shared(
+        source_text=source_text,
+        suffix=".cu",
+        build_key=build_key,
+        cache_dir=cache_dir,
+        compile_cmd_fn=_cuda_cmd,
+    )
 
 
 def compile_and_load(
@@ -1166,10 +2062,18 @@ def compile_and_load(
     prefix: str = "gcjit_",
     cache_dir: str | Path | None = None,
     threaded_cpu: bool = False,
+    workspace_budget_remat: bool = False,
+    workspace_budget_bytes: int | None = None,
+    min_cut_tier1_bpu: int = DEFAULT_MIN_CUT_TIER1_BPU,
+    min_cut_tier2_bpu: int = DEFAULT_MIN_CUT_TIER2_BPU,
 ) -> CompiledDynamicProgram:
     """Compile a TensorIR ``Program`` to a cached native CPU or CUDA library and load it."""
     if backend not in ("cpu", "cuda"):
         raise ValueError(f"compile_and_load supports 'cpu' or 'cuda', got {backend!r}")
+    if workspace_budget_remat and backend != "cuda":
+        raise ValueError(
+            "workspace_budget_remat=True is supported only for backend='cuda'"
+        )
 
     live_input_names = {
         nd.attrs["name"] for nd in program.live_nodes if nd.op == "input"
@@ -1179,6 +2083,89 @@ def compile_and_load(
         if weight_feeds
         else None
     )
+    cdir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    ccache = shutil.which("ccache")
+    tensor_inc = str(asset_path("src/tensor"))
+    math_opt_prov = program.provenance.get("math_optimization")
+    math_cache_id = (
+        math_opt_prov.get("cache_identity")
+        if isinstance(math_opt_prov, Mapping)
+        else None
+    )
+
+    input_specs = {
+        nd.attrs["name"]: (tuple(nd.spec.shape), nd.spec.dtype)
+        for nd in program.live_nodes
+        if nd.op == "input"
+    }
+    output_specs = {
+        name: (tuple(nd.spec.shape), nd.spec.dtype)
+        for name, nd in program.outputs.items()
+    }
+    norm_dyn_axes: dict[str, dict[int, tuple[str, int]]] = {}
+    for inp_name, ax_map in (dynamic_axes or {}).items():
+        norm_dyn_axes[inp_name] = {
+            int(ax): _parse_dynamic_axis_spec(spec) for ax, spec in ax_map.items()
+        }
+
+    if workspace_budget_remat:
+        from .cuda_workspace_budget import compile_dynamic_cuda_budgeted
+
+        budgeted = compile_dynamic_cuda_budgeted(
+            program,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            weight_feeds=filtered_weights,
+            index_target_symbols=index_target_symbols,
+            target=target,
+            schedule=schedule,
+            gemm_precision=gemm_precision,
+            weight_storage_dtype=weight_storage_dtype,
+            prefix=prefix,
+            extra_source=_cuda_extern_c_shim(prefix),
+            min_cut_tier1_bpu=min_cut_tier1_bpu,
+            min_cut_tier2_bpu=min_cut_tier2_bpu,
+        )
+        variant_runtimes: dict[str, _CudaVariantRuntime] = {}
+        for v_name, v_bundle in budgeted.variants.items():
+            v_so = _compile_cuda_so(
+                source_text=v_bundle.cuda_source,
+                manifest=v_bundle.manifest,
+                target=target,
+                cache_dir=cdir,
+                tensor_inc=tensor_inc,
+                math_cache_id=math_cache_id if isinstance(math_cache_id, str) else None,
+            )
+            v_lib = _load_cdll(v_so)
+            variant_runtimes[v_name] = _CudaVariantRuntime(
+                name=v_name,
+                lib=v_lib,
+                so_path=v_so,
+                prefix=prefix,
+                manifest=v_bundle.manifest,
+                weights_blob=v_bundle.weights_blob,
+                symbol_order=tuple(symbol_order),
+            )
+        base_rt = variant_runtimes["baseline"]
+        return CompiledDynamicProgram(
+            backend="cuda",
+            lib=base_rt._lib,
+            so_path=base_rt.so_path,
+            prefix=prefix,
+            manifest=base_rt.manifest,
+            weights_blob=base_rt._weights_blob,
+            program_hash=program.logical_hash,
+            input_specs=input_specs,
+            output_specs=output_specs,
+            dynamic_axes=norm_dyn_axes,
+            symbol_order=tuple(symbol_order),
+            variant_runtimes=variant_runtimes,
+            deduplicated=budgeted.deduplicated,
+            dedup_reason=budgeted.dedup_reason,
+            default_workspace_budget_bytes=workspace_budget_bytes,
+        )
+
     extra_source = _cuda_extern_c_shim(prefix) if backend == "cuda" else ""
     bundle = compile_dynamic_program(
         program,
@@ -1193,17 +2180,6 @@ def compile_and_load(
         weight_storage_dtype=weight_storage_dtype,
         prefix=prefix,
         extra_source=extra_source,
-    )
-
-    cdir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
-    cdir.mkdir(parents=True, exist_ok=True)
-    ccache = shutil.which("ccache")
-    tensor_inc = str(asset_path("src/tensor"))
-    math_opt_prov = program.provenance.get("math_optimization")
-    math_cache_id = (
-        math_opt_prov.get("cache_identity")
-        if isinstance(math_opt_prov, Mapping)
-        else None
     )
 
     if backend == "cpu":
@@ -1266,71 +2242,19 @@ def compile_and_load(
     else:
         from .cuda_resident_dynamic_emit import CudaResidentDynamicBundle
 
-        nvcc = _find_nvcc()
-        if nvcc is None:
-            raise RuntimeError("No nvcc compiler found for native CUDA JIT compilation")
         assert isinstance(bundle, CudaResidentDynamicBundle)
-        source_text = bundle.cuda_source
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
-        norm_arch = normalize_cuda_architecture(target)
-        arch_flags = _resolve_nvcc_arch_flags(nvcc, norm_arch)
-        uses_cusolver = bool(manifest.get("uses_cusolver", False))
-        h = hashlib.sha256()
-        h.update(b"cuda_v3\0")
-        h.update(nvcc.encode("utf-8"))
-        h.update(",".join(arch_flags).encode("utf-8"))
-        h.update(b"cusolver" if uses_cusolver else b"nocs")
-        if isinstance(math_cache_id, str):
-            h.update(b"\0math:")
-            h.update(math_cache_id.encode("utf-8"))
-        h.update(source_text.encode("utf-8"))
-        build_key = h.hexdigest()[:24]
-
-        def _cuda_cmd(src: Path, out: Path) -> list[str]:
-            cmd: list[str] = [
-                nvcc,
-                "-std=c++17",
-                "-O2",
-                "--shared",
-                "-Xcompiler",
-                "-fPIC",
-                *arch_flags,
-                "-I",
-                tensor_inc,
-                str(src),
-                "-o",
-                str(out),
-                "-lcublas",
-            ]
-            if uses_cusolver:
-                cmd.append("-lcusolver")
-            cmd.append("-lcudart")
-            return cmd
-
-        so_path = _atomic_build_shared(
-            source_text=source_text,
-            suffix=".cu",
-            build_key=build_key,
+        so_path = _compile_cuda_so(
+            source_text=bundle.cuda_source,
+            manifest=manifest,
+            target=target,
             cache_dir=cdir,
-            compile_cmd_fn=_cuda_cmd,
+            tensor_inc=tensor_inc,
+            math_cache_id=math_cache_id if isinstance(math_cache_id, str) else None,
         )
 
     lib = _load_cdll(so_path)
-    input_specs = {
-        nd.attrs["name"]: (tuple(nd.spec.shape), nd.spec.dtype)
-        for nd in program.live_nodes
-        if nd.op == "input"
-    }
-    output_specs = {
-        name: (tuple(nd.spec.shape), nd.spec.dtype)
-        for name, nd in program.outputs.items()
-    }
-    norm_dyn_axes: dict[str, dict[int, tuple[str, int]]] = {}
-    for inp_name, ax_map in (dynamic_axes or {}).items():
-        norm_dyn_axes[inp_name] = {
-            int(ax): _parse_dynamic_axis_spec(spec) for ax, spec in ax_map.items()
-        }
     return CompiledDynamicProgram(
         backend=backend,
         lib=lib,
@@ -1343,6 +2267,7 @@ def compile_and_load(
         output_specs=output_specs,
         dynamic_axes=norm_dyn_axes,
         symbol_order=tuple(symbol_order),
+        default_workspace_budget_bytes=workspace_budget_bytes,
     )
 
 

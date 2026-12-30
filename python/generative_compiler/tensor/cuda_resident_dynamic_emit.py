@@ -3189,6 +3189,7 @@ def emit_cuda_resident_dynamic_source(
     #    first_step so first-fit lifetime packing never aliases a kernel's input/output.
     dyn_slot_id: dict[int, int] = {}
     dyn_slot_specs: list[tuple[int, int, int, int]] = []
+    dyn_slot_step: list[int] = []
     full_life = len(plan.steps)
 
     slot_first: dict[int, int] = {}
@@ -3318,6 +3319,7 @@ def emit_cuda_resident_dynamic_source(
         bytes_per_unit = int(total.factor * item_sz)
         dyn_slot_id[i] = len(dyn_slot_specs)
         dyn_slot_specs.append((sid, bytes_per_unit, slot_first[i], slot_last[i]))
+        dyn_slot_step.append(i)
     for g_step, res_s in gemm_beta1_alias.items():
         dyn_slot_id[g_step] = dyn_slot_id[res_s]
     for z_step, x_src in zero_add_alias.items():
@@ -10247,30 +10249,47 @@ __global__ void __launch_bounds__(256) {kname}(
         ]
         for m_sid, factor in sorted(fp16_scratch_by_sym.items()):
             need_lines.append(
-                f"  fp16_need = std::max<size_t>(fp16_need, (static_cast<size_t>(ctx->sym_extents[{m_sid}]) * static_cast<size_t>({factor}ULL) + {fp16_scratch_pad}ULL) * sizeof({lowp_ty}));"
+                f"  {{\n"
+                f"    const size_t _ext_m = static_cast<size_t>(next_extents[{m_sid}]);\n"
+                f"    const size_t _fac_m = static_cast<size_t>({factor}ULL);\n"
+                f"    const size_t _pad_m = static_cast<size_t>({fp16_scratch_pad}ULL);\n"
+                f"    const size_t _max_el = std::numeric_limits<size_t>::max() / sizeof({lowp_ty});\n"
+                f"    if (_pad_m > _max_el || (_fac_m > 0 && _ext_m > (_max_el - _pad_m) / _fac_m)) return -5;\n"
+                f"    const size_t _cand_m = (_ext_m * _fac_m + _pad_m) * sizeof({lowp_ty});\n"
+                f"    fp16_need = std::max(fp16_need, _cand_m);\n"
+                f"  }}"
             )
         need_lines.extend(
             [
+                f"  if (peak > std::numeric_limits<size_t>::max() - {ALIGNMENT - 1}ULL) return -5;",
                 f"  peak = (peak + {ALIGNMENT - 1}ULL) & ~{ALIGNMENT - 1}ULL;",
-                "  ctx->fp16_scratch_offset = peak;",
+                "  next_fp16_scratch_offset = peak;",
+                "  if (fp16_need > std::numeric_limits<size_t>::max() - peak) return -5;",
                 "  peak += fp16_need;",
             ]
         )
         fp16_scratch_code = "\n".join(need_lines)
     else:
-        fp16_scratch_code = "  ctx->fp16_scratch_offset = 0ULL;"
+        fp16_scratch_code = "  next_fp16_scratch_offset = 0ULL;"
 
     mlp_scratch_code = (
-        f"  if (ctx->sym_extents[{n_sym_id}] > 0) {{\n"
-        f"    const size_t bstr = ((static_cast<size_t>(ctx->sym_extents[{n_sym_id}]) * {mlp_scratch_width}ULL * sizeof(float)) + 255ULL) & ~255ULL;\n"
+        f"  if (next_extents[{n_sym_id}] > 0) {{\n"
+        f"    const size_t _n_mlp = static_cast<size_t>(next_extents[{n_sym_id}]);\n"
+        f"    const size_t _row_b = {mlp_scratch_width}ULL * sizeof(float);\n"
+        f"    if (_row_b > 0 && _n_mlp > (std::numeric_limits<size_t>::max() - 255ULL) / _row_b) return -5;\n"
+        f"    const size_t bstr = (_n_mlp * _row_b + 255ULL) & ~255ULL;\n"
+        f"    if (bstr > std::numeric_limits<size_t>::max() / {mlp_scratch_bufs}ULL) return -5;\n"
+        f"    const size_t _mlp_tot = {mlp_scratch_bufs}ULL * bstr;\n"
+        f"    if (peak > std::numeric_limits<size_t>::max() - {ALIGNMENT - 1}ULL) return -5;\n"
         f"    peak = (peak + {ALIGNMENT - 1}ULL) & ~{ALIGNMENT - 1}ULL;\n"
-        f"    ctx->mlp_scratch_offset = peak;\n"
-        f"    peak += {mlp_scratch_bufs}ULL * bstr;\n"
+        f"    next_mlp_scratch_offset = peak;\n"
+        f"    if (_mlp_tot > std::numeric_limits<size_t>::max() - peak) return -5;\n"
+        f"    peak += _mlp_tot;\n"
         f"  }} else {{\n"
-        f"    ctx->mlp_scratch_offset = 0ULL;\n"
+        f"    next_mlp_scratch_offset = 0ULL;\n"
         f"  }}"
         if (mlp_match is not None and mlp_scratch_bufs > 0 and n_sym_id >= 0)
-        else "  ctx->mlp_scratch_offset = 0ULL;"
+        else "  next_mlp_scratch_offset = 0ULL;"
     )
 
     if uses_dynk_gemm_tn_wmma:
@@ -10969,19 +10988,27 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         )
         n_sid_ac = sym_ids["N"]
         e_sid_ac = sym_ids["E"]
-        auto_csr_scratch_code = f"""  if (ctx->sym_extents[{n_sid_ac}] > 0) {{
-    const size_t n_ac = static_cast<size_t>(ctx->sym_extents[{n_sid_ac}]);
+        auto_csr_scratch_code = f"""  if (next_extents[{n_sid_ac}] > 0) {{
+    const size_t n_ac = static_cast<size_t>(next_extents[{n_sid_ac}]);
+    if (n_ac > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(int32_t) - 1ULL) return -5;
     const size_t rp_bytes = ((n_ac + 1ULL) * sizeof(int32_t) + 255ULL) & ~255ULL;
+    if (n_ac > std::numeric_limits<size_t>::max() - 1024ULL) return -5;
     const size_t nb_ac = (n_ac + 1024ULL) / 1024ULL;
+    if (nb_ac > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(int32_t)) return -5;
     const size_t bm_bytes = (nb_ac * sizeof(int32_t) + 255ULL) & ~255ULL;
+    if (peak > std::numeric_limits<size_t>::max() - {ALIGNMENT - 1}ULL) return -5;
     peak = (peak + {ALIGNMENT - 1}ULL) & ~{ALIGNMENT - 1}ULL;
-    ctx->auto_csr_offset = peak;
-    peak += 256ULL + rp_bytes;
-    ctx->auto_csr_blk_offset = peak;
+    next_auto_csr_offset = peak;
+    if (256ULL > std::numeric_limits<size_t>::max() - peak) return -5;
+    peak += 256ULL;
+    if (rp_bytes > std::numeric_limits<size_t>::max() - peak) return -5;
+    peak += rp_bytes;
+    next_auto_csr_blk_offset = peak;
+    if (bm_bytes > std::numeric_limits<size_t>::max() - peak) return -5;
     peak += bm_bytes;
   }} else {{
-    ctx->auto_csr_offset = 0ULL;
-    ctx->auto_csr_blk_offset = 0ULL;
+    next_auto_csr_offset = 0ULL;
+    next_auto_csr_blk_offset = 0ULL;
   }}"""
         auto_csr_eval_code = f"""  if (ctx->csr.d_row_ptr == nullptr && ctx->sym_extents[{n_sid_ac}] > 0) {{
     const int32_t n_ac = static_cast<int32_t>(ctx->sym_extents[{n_sid_ac}]);
@@ -11004,7 +11031,7 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
   }}"""
     else:
         auto_csr_scratch_code = (
-            "  ctx->auto_csr_offset = 0ULL;\n  ctx->auto_csr_blk_offset = 0ULL;"
+            "  next_auto_csr_offset = 0ULL;\n  next_auto_csr_blk_offset = 0ULL;"
         )
         auto_csr_eval_code = ""
 
@@ -11024,24 +11051,32 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
 
     if chunk_size > 0 and chunk_sym_id >= 0:
         chunk_scratch_code = f"""  if (next_extents[{chunk_sym_id}] > {chunk_size}LL) {{
-    const int64_t _c_ext = next_extents[{chunk_sym_id}];
-    const size_t _n_chunks = static_cast<size_t>((_c_ext + {chunk_size - 1}LL) / {chunk_size}LL);
-    ctx->host_chunk_offsets.resize(_n_chunks * static_cast<size_t>({prefix}kNumDynSlots));
+    const size_t _c_ext = static_cast<size_t>(next_extents[{chunk_sym_id}]);
+    if (_c_ext > std::numeric_limits<size_t>::max() - {chunk_size - 1}ULL) return -5;
+    const size_t _n_chunks = (_c_ext + {chunk_size - 1}ULL) / {chunk_size}ULL;
+    const size_t _n_slots = static_cast<size_t>({prefix}kNumDynSlots);
+    if (_n_slots > 0 && _n_chunks > std::numeric_limits<size_t>::max() / _n_slots) return -5;
+    const size_t _n_entries = _n_chunks * _n_slots;
+    if (_n_entries > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(size_t)) return -5;
+    const size_t _c_bytes = (_n_entries * sizeof(size_t) + 255ULL) & ~255ULL;
+    if (peak > std::numeric_limits<size_t>::max() - 255ULL) return -5;
+    const size_t _c_off = (peak + 255ULL) & ~255ULL;
+    if (_c_bytes > std::numeric_limits<size_t>::max() - _c_off) return -5;
+    if (enforce_budget && _c_off + _c_bytes > max_workspace_bytes) return -6;
+    next_host_chunk_offsets.resize(_n_entries);
     for (size_t _c = 0; _c < _n_chunks; ++_c) {{
       const size_t _s0 = _c * static_cast<size_t>({chunk_size}ULL);
       for (int _sl = 0; _sl < {prefix}kNumDynSlots; ++_sl) {{
         const auto& _sp = {prefix}kDynSpecs[_sl];
         const size_t _shift = (_sp.sym_id == {chunk_sym_id} && _sp.max_extent_cap == 0) ? (_s0 * _sp.bytes_per_unit) : 0ULL;
-        ctx->host_chunk_offsets[_c * static_cast<size_t>({prefix}kNumDynSlots) + static_cast<size_t>(_sl)] = next_offs[_sl] + _shift;
+        next_host_chunk_offsets[_c * _n_slots + static_cast<size_t>(_sl)] = next_offs[_sl] + _shift;
       }}
     }}
-    const size_t _c_bytes = (ctx->host_chunk_offsets.size() * sizeof(size_t) + 255ULL) & ~255ULL;
-    peak = (peak + 255ULL) & ~255ULL;
-    ctx->chunk_offsets_arena_off = peak;
-    peak += _c_bytes;
+    next_chunk_offsets_arena_off = _c_off;
+    peak = _c_off + _c_bytes;
   }} else {{
-    ctx->host_chunk_offsets.clear();
-    ctx->chunk_offsets_arena_off = 0ULL;
+    next_host_chunk_offsets.clear();
+    next_chunk_offsets_arena_off = 0ULL;
   }}"""
         chunk_upload_code = f"""  if (!ctx->host_chunk_offsets.empty() && (offs_changed || ctx->chunk_prepared_extent != next_extents[{chunk_sym_id}])) {{
     if (cudaMemcpy(ctx->dynamic_arena + ctx->chunk_offsets_arena_off, ctx->host_chunk_offsets.data(),
@@ -11096,6 +11131,104 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         extra_cuda=extra_cuda,
     )
 
+    auto_csr_active = bool(
+        uses_auto_csr
+        and auto_csr_dst_idx_slot is not None
+        and "N" in sym_ids
+        and "E" in sym_ids
+    )
+    lowp_dtype_name = (
+        "bfloat16" if use_bf16_gemm else ("float16" if use_lowp_gemm else "none")
+    )
+    workspace_layout_slots: list[dict[str, typing.Any]] = []
+    for sl_idx, (sid, bpu, first, last) in enumerate(dyn_slot_specs):
+        step_i = dyn_slot_step[sl_idx]
+        logical_dt = str(plan.steps[step_i].node.spec.dtype)
+        is_lowp_sl = step_i in fp16_dyn_steps
+        storage_dt = lowp_dtype_name if is_lowp_sl else logical_dt
+        workspace_layout_slots.append(
+            {
+                "slot_id": int(sl_idx),
+                "sym_id": int(sid),
+                "sym": sym_order[sid],
+                "bytes_per_unit": int(bpu),
+                "first_step": int(first),
+                "last_step": int(last),
+                "max_extent_cap": int(chunk_slot_caps.get(sl_idx, 0)),
+                "storage_dtype": storage_dt,
+                "logical_dtype": logical_dt,
+                "pinned": bool(sl_idx in pinned_full_slots),
+                "is_public_io": bool(sl_idx in public_dyn_slots),
+                "is_topo_invariant": bool(sl_idx in topo_dyn_slots),
+                "is_auto_csr_dst": bool(
+                    auto_csr_dst_idx_slot is not None
+                    and sl_idx == auto_csr_dst_idx_slot
+                ),
+                "lowp_lowered": bool(is_lowp_sl),
+            }
+        )
+
+    workspace_layout = {
+        "version": 1,
+        "alignment": int(ALIGNMENT),
+        "symbol_order": list(sym_order),
+        "storage_precision": str(gemm_precision).lower(),
+        "use_lowp_gemm": bool(use_lowp_gemm),
+        "lowp_dtype": lowp_dtype_name,
+        "dyn_slots": workspace_layout_slots,
+        "fp16_scratch": {
+            "enabled": bool(
+                use_lowp_gemm and (fp16_scratch_by_sym or fp16_scratch_static > 0)
+            ),
+            "element_bytes": 2,
+            "static_elements": int(fp16_scratch_static),
+            "pad_elements": int(fp16_scratch_pad),
+            "by_sym": {
+                sym_order[m_sid]: int(fac)
+                for m_sid, fac in sorted(fp16_scratch_by_sym.items())
+            },
+        },
+        "mlp_scratch": {
+            "enabled": bool(
+                mlp_match is not None and mlp_scratch_bufs > 0 and n_sym_id >= 0
+            ),
+            "sym": sym_order[n_sym_id] if n_sym_id >= 0 else None,
+            "num_bufs": int(mlp_scratch_bufs),
+            "width": int(mlp_scratch_width),
+            "element_bytes": 4,
+        },
+        "auto_csr_scratch": {
+            "enabled": auto_csr_active,
+            "sym": "N" if auto_csr_active else None,
+        },
+        "chunk_offsets_scratch": {
+            "enabled": bool(chunk_size > 0 and chunk_sym_id >= 0),
+            "sym": (
+                sym_order[chunk_sym_id]
+                if (chunk_size > 0 and chunk_sym_id >= 0)
+                else None
+            ),
+            "chunk_size": int(chunk_size),
+            "num_dyn_slots": int(len(dyn_slot_specs)),
+            "entry_bytes": 8,
+        },
+        "persistent": {
+            "static_arena_bytes": int(static_arena_bytes),
+            "fp16_weights_bytes": int(fp16_weights_bytes),
+            "mlp_wt_bytes": int(mlp_wt_bytes),
+            "csr_spline_bytes": int(csr_spline_bytes),
+            "weight_entries_arena_bytes": int(
+                sum(int(e["nbytes"]) for e in weight_entries)
+            ),
+            "static_constants_and_tables_bytes": int(
+                sum(int(e["nbytes"]) for e in static_entries)
+            ),
+            "static_io_bytes": int(
+                sum(int(nb) for is_d, _, nb in public_slots if not is_d)
+            ),
+        },
+    }
+
     manifest = {
         "format": "gqc-tensor-cuda-dynamic-v1",
         "prefix": prefix,
@@ -11105,6 +11238,7 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         "static_arena_bytes": int(static_arena_bytes),
         "fp16_weights_bytes": int(fp16_weights_bytes),
         "dyn_slot_count": len(dyn_slot_specs),
+        "workspace_layout": workspace_layout,
         "cublas_gemm_count": len(gemm_steps),
         "node_local_region_count": len(node_regions),
         "dag_parallel_lanes": int(max_dag_lanes if has_dag_lanes else 1),
