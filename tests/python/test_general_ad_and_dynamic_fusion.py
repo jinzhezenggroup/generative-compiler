@@ -738,3 +738,37 @@ def test_bf16_dynamic_arena_and_warp_matmul_storage() -> None:
     assert "__float2bfloat16(" in src
     assert "__bfloat162float(" in src or "__bfloat1622float2(" in src
     assert "CUDA_R_16F" not in src
+
+
+def test_concat_conditional_reads_avoid_speculative_ldg() -> None:
+    """Conditional concat/scatter_add branches emit direct loads instead of __ldg()."""
+    from generative_compiler.mlip.array_api_trace import ArrayApiTracer
+
+    tr = ArrayApiTracer()
+    x0 = tr.register_input("x0", (7, 64), dtype="float32")
+    x1 = tr.register_input("x1", (7, 64), dtype="float32")
+    w0 = tr.asarray(np.linspace(-0.2, 0.2, 64 * 64, dtype=np.float32).reshape(64, 64))
+    w1 = tr.asarray(np.linspace(-0.2, 0.2, 64 * 64, dtype=np.float32).reshape(64, 64))
+    with tr.activate():
+        g0 = tr.matmul(x0, w0)
+        g1 = tr.matmul(x1, w1)
+        cat = tr.concat((g0, g1), axis=1)
+        out = cat + cat
+    bundle = compile_dynamic_program(
+        Program({"out": out.node}),
+        backend="cuda",
+        dynamic_axes={"x0": {0: "N"}, "x1": {0: "N"}},
+        symbol_order=("N",),
+        weight_feeds=tr.weights,
+        gemm_precision="bf16",
+        target="sm_120",
+    )
+    src = bundle.cuda_source
+    # Inside concat's else-if branch, loads must NOT use __ldg() so ptxas cannot
+    # speculatively hoist an underflowing unsigned offset out of the branch guard.
+    assert "cc_0 =" in src
+    cc_idx = src.index("cc_0 =")
+    else_idx = src.index("else if", cc_idx)
+    branch_snippet = src[else_idx : else_idx + 350]
+    assert "__ldg(" not in branch_snippet
+    assert "reinterpret_cast<const __nv_bfloat16*>(" in branch_snippet or "reinterpret_cast<const float*>(" in branch_snippet

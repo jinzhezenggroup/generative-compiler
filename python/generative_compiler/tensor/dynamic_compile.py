@@ -59,7 +59,7 @@ def compile_dynamic_program(
     index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo = "sm_80",
     schedule: TensorSchedule = DEFAULT_DYNAMIC_SCHEDULE,
-    max_bytes: int = 4 * 1024**3,
+    max_bytes: int = 64 * 1024**3,
     gemm_precision: GemmPrecisionMode | str = "fp32",
     weight_storage_dtype: WeightStorageDtype | str = "float32",
     prefix: str = "gqc_",
