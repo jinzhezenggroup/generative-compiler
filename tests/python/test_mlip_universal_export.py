@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +42,7 @@ from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 from generative_compiler.mlip.universal_export import (
     _build_payload_incbin_asm,
     _build_universal_dispatcher_cpp,
+    _build_universal_version_script,
 )
 from generative_compiler.tensor.cpu_resident_dynamic_emit import (
     emit_cpu_resident_dynamic_source,
@@ -240,6 +243,10 @@ def _eval_host_ctypes(
     return float(etot.value), f, vir6
 
 
+_HAS_CXX = any(shutil.which(c) is not None for c in ("g++", "clang++", "c++"))
+
+
+@pytest.mark.skipif(not _HAS_CXX, reason="Requires a C++17 compiler")
 def test_cpu_export_sets_native_cpu_capability(tmp_path: Path) -> None:
     """Standalone cpu_export advertises GQC_MLIP_CUDA_CAP_NATIVE_CPU."""
     traced, spec = _trace_weighted_mlp_mlip("float64")
@@ -258,6 +265,10 @@ def test_cpu_export_sets_native_cpu_capability(tmp_path: Path) -> None:
     assert (info.capabilities & CAP_DEVICE_EVAL) == 0
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or not _HAS_CXX,
+    reason="Requires Linux ELF toolchain and a C++17 compiler",
+)
 def test_universal_dispatcher_cpu_and_lazy_payload_without_nvcc(tmp_path: Path) -> None:
     """Test universal dispatcher end-to-end (shared weights.bin, zero CUDA DT_NEEDED, memfd lazy dlopen)."""
     traced, spec = _trace_weighted_mlp_mlip("float64")
@@ -360,14 +371,17 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
 
     univ_cpp = tmp_path / "mock_univ.cpp"
     univ_asm = tmp_path / "mock_univ.S"
+    univ_ver = tmp_path / "exports.map"
     univ_so = tmp_path / "mock_univ.so"
     univ_w = tmp_path / "mock_univ.weights.bin"
     univ_cpp.write_text(cpu_cpp_core + "\n" + cpu_bridge_internal + "\n" + dispatcher_cpp, encoding="utf-8")
     univ_asm.write_text(_build_payload_incbin_asm(mock_payload_so, sym_prefix="gqc_u_"), encoding="utf-8")
+    univ_ver.write_text(_build_universal_version_script(), encoding="utf-8")
     univ_w.write_bytes(weights_blob)
     subprocess.run(
         [
             cxx, "-std=c++17", "-O2", "-fPIC", "-shared", *omp_flag,
+            "-Wl,-Bsymbolic-functions", f"-Wl,--version-script,{univ_ver}",
             f"-I{abi_inc}", f"-I{rt_inc}", str(univ_cpp), str(univ_asm), "-o", str(univ_so), "-lm", "-ldl",
         ],
         check=True,
@@ -436,6 +450,7 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     subprocess.run(
         [
             cxx, "-std=c++17", "-O2", "-fPIC", "-shared", *omp_flag,
+            "-Wl,-Bsymbolic-functions", f"-Wl,--version-script,{univ_ver}",
             f"-I{abi_inc}", f"-I{rt_inc}", str(univ_cpp), str(bad_asm), "-o", str(bad_so), "-lm", "-ldl",
         ],
         check=True,
@@ -443,9 +458,16 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
     bad_lib = ctypes.CDLL(str(bad_so))
     bad_lib.gqc_mlip_cuda_last_error.restype = ctypes.c_char_p
     bh = ctypes.c_void_p(None)
-    assert bad_lib.gqc_mlip_cuda_create(str(bad_w).encode(), ctypes.byref(bh)) == 0
+    # Test relative path + chdir() resilience before lazy init!
+    orig_cwd = os.getcwd()
     try:
-        # Native CPU eval_host STILL works cleanly!
+        os.chdir(tmp_path)
+        assert bad_lib.gqc_mlip_cuda_create(b"bad_univ.weights.bin", ctypes.byref(bh)) == 0
+        os.chdir("/")
+    finally:
+        os.chdir(orig_cwd)
+    try:
+        # Native CPU eval_host STILL works cleanly even after chdir!
         e_cpu_only, _, _ = _eval_host_ctypes(bad_lib, bh, pos, spec.rcut)
         assert e_cpu_only == pytest.approx(e0, rel=1e-12, abs=1e-12)
         # eval_device returns clean error code -10 with diagnostic message
@@ -454,11 +476,74 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
         assert rc_dev == -10
         err_msg = bad_lib.gqc_mlip_cuda_last_error(bh).decode("utf-8", errors="replace")
         assert "device='cpu'" in err_msg or "embedded CUDA payload" in err_msg
+        # Null view updates h->last_error instead of returning stale error
+        assert bad_lib.gqc_mlip_cuda_eval_host(bh, None, None, None, None, None) == -1
+        assert "null" in bad_lib.gqc_mlip_cuda_last_error(bh).decode("utf-8", errors="replace").lower()
     finally:
         bad_lib.gqc_mlip_cuda_destroy(bh)
 
+    # Case 3: Two distinct universal models loaded simultaneously with RTLD_GLOBAL stay isolated
+    mock_payload_b_cpp = tmp_path / "mock_payload_b.cpp"
+    mock_payload_b_so = tmp_path / "mock_payload_b.so"
+    mock_payload_b_cpp.write_text(
+        """
+#include <generative_compiler/c_api/mlip_cuda.h>
+struct gqc_mlip_cuda_context_t { int tag = 2; };
+extern "C" {
+int32_t gqc_mlip_cuda_create(const char*, gqc_mlip_cuda_handle_t* out) { *out = new gqc_mlip_cuda_context_t(); return 0; }
+void gqc_mlip_cuda_destroy(gqc_mlip_cuda_handle_t h) { delete h; }
+int32_t gqc_mlip_cuda_eval_device_ex(gqc_mlip_cuda_handle_t, const gqc_mlip_cuda_nlist_view_t*,
+    double*, double*, double* h_etotal, double*, double*, void*) { if (h_etotal) *h_etotal = -99.5; return 0; }
+int32_t gqc_mlip_cuda_eval_device(gqc_mlip_cuda_handle_t h, const gqc_mlip_cuda_nlist_view_t* v,
+    double* f, double* ea, double* e, double* vir, void* s) { return gqc_mlip_cuda_eval_device_ex(h, v, f, ea, e, vir, nullptr, s); }
+int32_t gqc_mlip_cuda_eval_device_async(gqc_mlip_cuda_handle_t, const gqc_mlip_cuda_nlist_view_t*,
+    double*, double*, double* d_ev7, int32_t, double*, void*) { if (d_ev7) d_ev7[0] = -199.0; return 0; }
+const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            cxx, "-std=c++17", "-O2", "-fPIC", "-shared", "-Wl,-Bsymbolic-functions",
+            f"-I{abi_inc}", str(mock_payload_b_cpp), "-o", str(mock_payload_b_so),
+        ],
+        check=True,
+    )
+    univ_b_asm = tmp_path / "mock_univ_b.S"
+    univ_b_so = tmp_path / "mock_univ_b.so"
+    univ_b_w = tmp_path / "mock_univ_b.weights.bin"
+    univ_b_asm.write_text(_build_payload_incbin_asm(mock_payload_b_so, sym_prefix="gqc_u_"), encoding="utf-8")
+    univ_b_w.write_bytes(weights_blob)
+    subprocess.run(
+        [
+            cxx, "-std=c++17", "-O2", "-fPIC", "-shared", *omp_flag,
+            "-Wl,-Bsymbolic-functions", f"-Wl,--version-script,{univ_ver}",
+            f"-I{abi_inc}", f"-I{rt_inc}", str(univ_cpp), str(univ_b_asm), "-o", str(univ_b_so), "-lm", "-ldl",
+        ],
+        check=True,
+    )
+    lib_a_g = ctypes.CDLL(str(univ_so), mode=ctypes.RTLD_GLOBAL)
+    lib_b_g = ctypes.CDLL(str(univ_b_so), mode=ctypes.RTLD_GLOBAL)
+    ha, hb = ctypes.c_void_p(None), ctypes.c_void_p(None)
+    assert lib_a_g.gqc_mlip_cuda_create(str(univ_w).encode(), ctypes.byref(ha)) == 0
+    assert lib_b_g.gqc_mlip_cuda_create(str(univ_b_w).encode(), ctypes.byref(hb)) == 0
+    try:
+        dview = _DeviceView()
+        ea, eb = ctypes.c_double(0.0), ctypes.c_double(0.0)
+        assert lib_a_g.gqc_mlip_cuda_eval_device(ha, ctypes.byref(dview), None, None, ctypes.byref(ea), None, None) == 0
+        assert lib_b_g.gqc_mlip_cuda_eval_device(hb, ctypes.byref(dview), None, None, ctypes.byref(eb), None, None) == 0
+        assert ea.value == pytest.approx(-42.25)
+        assert eb.value == pytest.approx(-99.5)
+    finally:
+        lib_a_g.gqc_mlip_cuda_destroy(ha)
+        lib_b_g.gqc_mlip_cuda_destroy(hb)
 
-@pytest.mark.skipif(shutil.which("nvcc") is None, reason="Requires nvcc to build real CUDA payload")
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not _HAS_CXX or shutil.which("nvcc") is None,
+    reason="Requires Linux, C++17 compiler, and nvcc to build real CUDA payload",
+)
 def test_compile_mlip_universal_bundle_real_nvcc_zero_cuda_dt_needed(tmp_path: Path) -> None:
     """Real nvcc + g++ universal export produces one .so with zero CUDA DT_NEEDED and exact CPU eval_host."""
     traced, spec = _trace_weighted_mlp_mlip("float64")
@@ -468,7 +553,7 @@ def test_compile_mlip_universal_bundle_real_nvcc_zero_cuda_dt_needed(tmp_path: P
         tmp_path,
         model_id="mlp_univ_fp64",
         precision_mode="fp64",
-        cuda_archs=("120",),
+        cuda_archs=("80",),
     )
     assert art.so_path.is_file()
     assert art.weights_path.is_file()

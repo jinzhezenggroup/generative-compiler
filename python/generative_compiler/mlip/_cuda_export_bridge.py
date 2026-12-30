@@ -1994,7 +1994,7 @@ struct gqc_mlip_cuda_context_t {{
   }}
 }};
 
-static std::string g_{prefix}last_error;
+static thread_local std::string g_{prefix}last_error;
 
 extern "C" {{
 
@@ -2010,31 +2010,35 @@ int32_t gqc_mlip_cuda_create(
     return -1;
   }}
   *out_handle = nullptr;
-  std::string wpath = (weights_path && weights_path[0])
-                          ? std::string(weights_path)
-                          : {prefix}bridge::default_weights_path();
-  std::ifstream ifs(wpath, std::ios::binary | std::ios::ate);
-  if (!ifs.is_open()) {{
-    g_{prefix}last_error = "failed to open weights file: " + wpath;
-    return -2;
-  }}
-  const std::streamsize fsize = ifs.tellg();
-  if (fsize < 0 || static_cast<size_t>(fsize) != {prefix}cuda_weights_bytes()) {{
-    g_{prefix}last_error = "weights file size mismatch: " + wpath;
-    return -3;
-  }}
-  ifs.seekg(0, std::ios::beg);
-  std::vector<uint8_t> buf(static_cast<size_t>(fsize));
-  if (!ifs.read(reinterpret_cast<char*>(buf.data()), fsize)) {{
-    g_{prefix}last_error = "failed to read weights file: " + wpath;
-    return -4;
-  }}
-  if ({prefix}bridge::kModelInfo.weights_sha256 &&
-      {prefix}bridge::kModelInfo.weights_sha256[0] &&
-      {prefix}bridge::sha256_hex(buf.data(), buf.size()) !=
-          {prefix}bridge::kModelInfo.weights_sha256) {{
-    g_{prefix}last_error = "weights file SHA-256 mismatch: " + wpath;
-    return -4;
+  const size_t need_bytes = {prefix}cuda_weights_bytes();
+  std::vector<uint8_t> buf;
+  if (need_bytes > 0u) {{
+    std::string wpath = (weights_path && weights_path[0])
+                            ? std::string(weights_path)
+                            : {prefix}bridge::default_weights_path();
+    std::ifstream ifs(wpath, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {{
+      g_{prefix}last_error = "failed to open weights file: " + wpath;
+      return -2;
+    }}
+    const std::streamsize fsize = ifs.tellg();
+    if (fsize < 0 || static_cast<size_t>(fsize) != need_bytes) {{
+      g_{prefix}last_error = "weights file size mismatch: " + wpath;
+      return -3;
+    }}
+    ifs.seekg(0, std::ios::beg);
+    buf.resize(static_cast<size_t>(fsize));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), fsize)) {{
+      g_{prefix}last_error = "failed to read weights file: " + wpath;
+      return -4;
+    }}
+    if ({prefix}bridge::kModelInfo.weights_sha256 &&
+        {prefix}bridge::kModelInfo.weights_sha256[0] &&
+        {prefix}bridge::sha256_hex(buf.data(), buf.size()) !=
+            {prefix}bridge::kModelInfo.weights_sha256) {{
+      g_{prefix}last_error = "weights file SHA-256 mismatch: " + wpath;
+      return -4;
+    }}
   }}
   auto* h = new gqc_mlip_cuda_context_t();
   h->core = {prefix}cuda_create();

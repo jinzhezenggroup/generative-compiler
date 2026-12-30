@@ -21,8 +21,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import typing
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,16 +67,38 @@ def _build_payload_incbin_asm(payload_so_path: Path, *, sym_prefix: str = "gqc_u
     # Escape backslashes and double quotes for the assembler .incbin string literal.
     escaped = str(payload_so_path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
     return (
-        '.section .rodata, "a", @progbits\n'
+        '.section .rodata, "a", %progbits\n'
         ".balign 16\n"
         f".globl {sym_prefix}cuda_payload_begin\n"
         f".hidden {sym_prefix}cuda_payload_begin\n"
+        f".type {sym_prefix}cuda_payload_begin, %object\n"
         f"{sym_prefix}cuda_payload_begin:\n"
         f'  .incbin "{escaped}"\n'
         f".globl {sym_prefix}cuda_payload_end\n"
         f".hidden {sym_prefix}cuda_payload_end\n"
+        f".type {sym_prefix}cuda_payload_end, %object\n"
         f"{sym_prefix}cuda_payload_end:\n"
-        '.section .note.GNU-stack, "", @progbits\n'
+        '.section .note.GNU-stack, "", %progbits\n'
+    )
+
+
+def _build_universal_version_script() -> str:
+    """Linker version script exporting ONLY canonical `gqc_mlip_cuda_*` symbols."""
+    return (
+        "{\n"
+        "  global:\n"
+        "    gqc_mlip_cuda_get_info;\n"
+        "    gqc_mlip_cuda_create;\n"
+        "    gqc_mlip_cuda_destroy;\n"
+        "    gqc_mlip_cuda_eval_device;\n"
+        "    gqc_mlip_cuda_eval_device_ex;\n"
+        "    gqc_mlip_cuda_eval_device_async;\n"
+        "    gqc_mlip_cuda_eval_host;\n"
+        "    gqc_mlip_cuda_eval_host_ex;\n"
+        "    gqc_mlip_cuda_last_error;\n"
+        "  local:\n"
+        "    *;\n"
+        "};\n"
     )
 
 
@@ -112,8 +136,10 @@ def _build_universal_dispatcher_cpp(
 // === GenerativeCompiler Universal (OpenMP CPU + Lazy CUDA) C ABI Dispatcher ===
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <mutex>
+#include <new>
 #if defined(__unix__) || defined(__APPLE__)
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -210,6 +236,7 @@ struct CudaPayloadLib {{
     void* handle = nullptr;
     int kept_fd = -1;
     std::string first_err;
+    bool try_mkstemp = true;
 #if defined(__linux__) && defined(SYS_memfd_create)
     {{
       const int mfd = static_cast<int>(::syscall(SYS_memfd_create, "gqc_cuda_payload", MFD_CLOEXEC));
@@ -219,10 +246,19 @@ struct CudaPayloadLib {{
           handle = ::dlopen(proc_path.c_str(), RTLD_NOW | RTLD_LOCAL);
           if (handle) {{
             kept_fd = mfd;
+            try_mkstemp = false;
           }} else {{
             const char* e = ::dlerror();
             if (e) first_err = e;
             ::close(mfd);
+            // Skip mkstemp disk write when memfd succeeded and dlopen only failed due to
+            // a missing CUDA runtime dependency (e.g. libcudart/libcublas on a CPU-only node).
+            if (first_err.find("libcudart") != std::string::npos ||
+                first_err.find("libcublas") != std::string::npos ||
+                first_err.find("libcusolver") != std::string::npos ||
+                first_err.find("libcuda") != std::string::npos) {{
+              try_mkstemp = false;
+            }}
           }}
         }} else {{
           ::close(mfd);
@@ -230,7 +266,7 @@ struct CudaPayloadLib {{
       }}
     }}
 #endif
-    if (!handle) {{
+    if (!handle && try_mkstemp) {{
       const char* tmpdir_env = std::getenv("TMPDIR");
       std::string dir = (tmpdir_env && tmpdir_env[0]) ? std::string(tmpdir_env) : std::string("/tmp");
       if (!dir.empty() && dir.back() != '/') dir.push_back('/');
@@ -282,6 +318,8 @@ struct CudaPayloadLib {{
 }};
 
 static CudaPayloadLib& cuda_lib() {{
+  // Intentionally leaked process-wide singleton so CUDA runtime teardown at process
+  // exit never deadlocks inside dlclose() during static destruction.
   static CudaPayloadLib* inst = new CudaPayloadLib();
   return *inst;
 }}
@@ -291,6 +329,7 @@ static CudaPayloadLib& cuda_lib() {{
 struct gqc_mlip_cuda_context_t {{
   std::string weights_path;
   std::mutex init_mu;
+  std::mutex err_mu;
   std::atomic<{prefix}cpu_context_t*> cpu_handle{{nullptr}};
   std::atomic<gqc_mlip_cuda_handle_t> cuda_handle{{nullptr}};
   std::string last_error;
@@ -299,6 +338,21 @@ struct gqc_mlip_cuda_context_t {{
 static thread_local std::string g_{prefix}universal_last_error;
 
 namespace {prefix}universal {{
+
+static void set_error(gqc_mlip_cuda_context_t* h, const std::string& msg) {{
+  g_{prefix}universal_last_error = msg;
+  if (h) {{
+    std::lock_guard<std::mutex> lock(h->err_mu);
+    h->last_error = msg;
+  }}
+}}
+
+static void clear_error(gqc_mlip_cuda_context_t* h) {{
+  if (h) {{
+    std::lock_guard<std::mutex> lock(h->err_mu);
+    if (!h->last_error.empty()) h->last_error.clear();
+  }}
+}}
 
 static {prefix}cpu_context_t* ensure_cpu_handle(gqc_mlip_cuda_context_t* h) {{
   auto* ch = h->cpu_handle.load(std::memory_order_acquire);
@@ -310,8 +364,10 @@ static {prefix}cpu_context_t* ensure_cpu_handle(gqc_mlip_cuda_context_t* h) {{
   const int32_t rc = {prefix}cpu_impl::create(h->weights_path.c_str(), &created);
   if (rc != 0 || !created) {{
     const char* err = {prefix}cpu_impl::last_error(nullptr);
-    h->last_error = err ? std::string(err) : ("CPU MLIP init failed with code " + std::to_string(rc));
-    g_{prefix}universal_last_error = h->last_error;
+    set_error(
+        h,
+        (err && err[0] != '\\0') ? std::string(err)
+                                 : ("CPU MLIP init failed with code " + std::to_string(rc)));
     return nullptr;
   }}
   h->cpu_handle.store(created, std::memory_order_release);
@@ -327,16 +383,25 @@ static gqc_mlip_cuda_handle_t ensure_cuda_handle(gqc_mlip_cuda_context_t* h) {{
   auto& lib = cuda_lib();
   std::string load_err;
   if (!lib.ensure_loaded(load_err)) {{
-    h->last_error = load_err;
-    g_{prefix}universal_last_error = load_err;
+    set_error(h, load_err);
     return nullptr;
   }}
   gqc_mlip_cuda_handle_t created = nullptr;
-  const int32_t rc = lib.create(h->weights_path.c_str(), &created);
+  int32_t rc = 0;
+  std::string create_err;
+  {{
+    // Serialize payload create + global last_error read across concurrent handles.
+    std::lock_guard<std::mutex> lib_lock(lib.mu);
+    rc = lib.create(h->weights_path.c_str(), &created);
+    if (rc != 0 || !created) {{
+      const char* err = lib.last_error ? lib.last_error(nullptr) : nullptr;
+      create_err = (err && err[0] != '\\0')
+                       ? std::string(err)
+                       : ("CUDA MLIP init failed with code " + std::to_string(rc));
+    }}
+  }}
   if (rc != 0 || !created) {{
-    const char* err = lib.last_error ? lib.last_error(nullptr) : nullptr;
-    h->last_error = err ? std::string(err) : ("CUDA MLIP init failed with code " + std::to_string(rc));
-    g_{prefix}universal_last_error = h->last_error;
+    set_error(h, create_err);
     return nullptr;
   }}
   h->cuda_handle.store(created, std::memory_order_release);
@@ -352,7 +417,7 @@ static int32_t eval_host_ex_impl(
     double* h_virial6,
     double* h_atom_virial6) {{
   if (!h || !view) {{
-    g_{prefix}universal_last_error = "null handle or host view";
+    set_error(h, "null handle or host view");
     return -1;
   }}
   auto* ch = ensure_cpu_handle(h);
@@ -360,8 +425,12 @@ static int32_t eval_host_ex_impl(
   const int32_t rc = {prefix}cpu_impl::eval_host_ex(ch, view, h_f, h_e_atom, h_etotal, h_virial6, h_atom_virial6);
   if (rc != 0) {{
     const char* err = {prefix}cpu_impl::last_error(ch);
-    h->last_error = err ? std::string(err) : ("CPU eval_host_ex failed with code " + std::to_string(rc));
-    g_{prefix}universal_last_error = h->last_error;
+    set_error(
+        h,
+        (err && err[0] != '\\0') ? std::string(err)
+                                 : ("CPU eval_host_ex failed with code " + std::to_string(rc)));
+  }} else {{
+    clear_error(h);
   }}
   return rc;
 }}
@@ -376,7 +445,7 @@ static int32_t eval_device_ex_impl(
     double* d_atom_virial6,
     void* cuda_stream) {{
   if (!h || !view) {{
-    g_{prefix}universal_last_error = "null handle or device view";
+    set_error(h, "null handle or device view");
     return -1;
   }}
   auto* dh = ensure_cuda_handle(h);
@@ -385,8 +454,12 @@ static int32_t eval_device_ex_impl(
   const int32_t rc = lib.eval_device_ex(dh, view, d_f, d_e_atom, h_etotal, h_virial6, d_atom_virial6, cuda_stream);
   if (rc != 0) {{
     const char* err = lib.last_error ? lib.last_error(dh) : nullptr;
-    h->last_error = err ? std::string(err) : ("CUDA eval_device_ex failed with code " + std::to_string(rc));
-    g_{prefix}universal_last_error = h->last_error;
+    set_error(
+        h,
+        (err && err[0] != '\\0') ? std::string(err)
+                                 : ("CUDA eval_device_ex failed with code " + std::to_string(rc)));
+  }} else {{
+    clear_error(h);
   }}
   return rc;
 }}
@@ -405,7 +478,7 @@ int32_t gqc_mlip_cuda_create(const char* weights_path, gqc_mlip_cuda_handle_t* o
     return -1;
   }}
   *out_handle = nullptr;
-  const std::string wpath =
+  std::string wpath =
       (weights_path && weights_path[0] != '\\0')
           ? std::string(weights_path)
           : {prefix}universal::discover_default_weights_path();
@@ -423,6 +496,13 @@ int32_t gqc_mlip_cuda_create(const char* weights_path, gqc_mlip_cuda_handle_t* o
       g_{prefix}universal_last_error = "MLIP weights file size mismatch: " + wpath;
       return -5;
     }}
+#if defined(__unix__) || defined(__APPLE__)
+    // Canonicalize relative paths so a later chdir() cannot break lazy CPU/CUDA init.
+    char resolved[PATH_MAX];
+    if (::realpath(wpath.c_str(), resolved) != nullptr) {{
+      wpath = std::string(resolved);
+    }}
+#endif
   }}
 
   auto* h = new (std::nothrow) gqc_mlip_cuda_context_t();
@@ -501,7 +581,7 @@ int32_t gqc_mlip_cuda_eval_device_async(
     double* d_atom_virial6,
     void* cuda_stream) {{
   if (!h || !view) {{
-    g_{prefix}universal_last_error = "null handle or device view";
+    {prefix}universal::set_error(h, "null handle or device view");
     return -1;
   }}
   auto* dh = {prefix}universal::ensure_cuda_handle(h);
@@ -510,14 +590,25 @@ int32_t gqc_mlip_cuda_eval_device_async(
   const int32_t rc = lib.eval_device_async(dh, view, d_f, d_e_atom, d_ev7, ev7_accumulate, d_atom_virial6, cuda_stream);
   if (rc != 0) {{
     const char* err = lib.last_error ? lib.last_error(dh) : nullptr;
-    h->last_error = err ? std::string(err) : ("CUDA eval_device_async failed with code " + std::to_string(rc));
-    g_{prefix}universal_last_error = h->last_error;
+    {prefix}universal::set_error(
+        h,
+        (err && err[0] != '\\0')
+            ? std::string(err)
+            : ("CUDA eval_device_async failed with code " + std::to_string(rc)));
+  }} else {{
+    {prefix}universal::clear_error(h);
   }}
   return rc;
 }}
 
 const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t handle) {{
-  if (handle && !handle->last_error.empty()) return handle->last_error.c_str();
+  if (handle) {{
+    std::lock_guard<std::mutex> lock(handle->err_mu);
+    if (!handle->last_error.empty()) {{
+      g_{prefix}universal_last_error = handle->last_error;
+      return g_{prefix}universal_last_error.c_str();
+    }}
+  }}
   return g_{prefix}universal_last_error.c_str();
 }}
 
@@ -717,10 +808,11 @@ def compile_mlip_universal_bundle(
     so_path = target_dir / f"{model_id}.so"
     manifest_path = target_dir / f"{model_id}.manifest.json"
 
-    stage_tag = f".tmp.{id(cuda_core_bundle)}"
+    stage_tag = f".tmp.{os.getpid()}.{id(cuda_core_bundle)}"
     tmp_cu = target_dir / f"{model_id}{stage_tag}.cu"
     tmp_payload_so = target_dir / f"{model_id}{stage_tag}.cuda_payload.so"
     tmp_payload_asm = target_dir / f"{model_id}{stage_tag}.payload.S"
+    tmp_ver_script = target_dir / f"{model_id}{stage_tag}.exports.map"
     tmp_cpp = target_dir / f"{model_id}{stage_tag}.cpp"
     tmp_weights = target_dir / f"{model_id}{stage_tag}.weights.bin"
     tmp_so = target_dir / f"{model_id}{stage_tag}.so"
@@ -748,7 +840,8 @@ def compile_mlip_universal_bundle(
             ["-gencode", f"arch=compute_{last_num},code=compute_{last_num}"]
         )
 
-    payload_soname = f"gqc_cuda_payload_{model_id}_{weights_sha256[:12]}.so"
+    safe_model_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", model_id)
+    payload_soname = f"gqc_cuda_payload_{safe_model_id}_{weights_sha256[:12]}.so"
     extra_nvcc_opts: list[str] = [
         "-diag-suppress",
         "177",
@@ -756,6 +849,8 @@ def compile_mlip_universal_bundle(
         "-O3",
         "-Xlinker",
         f"-soname,{payload_soname}",
+        "-Xlinker",
+        "-Bsymbolic-functions",
     ]
     if compress_fatbin:
         from ..tensor.native_jit import _probe_nvcc_version
@@ -799,6 +894,7 @@ def compile_mlip_universal_bundle(
             _build_payload_incbin_asm(tmp_payload_so, sym_prefix="gqc_u_"),
             encoding="utf-8",
         )
+        tmp_ver_script.write_text(_build_universal_version_script(), encoding="utf-8")
         cxx_cmd = [
             cxx_bin,
             "-std=c++17",
@@ -809,6 +905,13 @@ def compile_mlip_universal_bundle(
             f"-I{abi_include_dir}",
             f"-I{runtime_include_dir}",
         ]
+        if sys.platform.startswith("linux"):
+            cxx_cmd.extend(
+                [
+                    "-Wl,-Bsymbolic-functions",
+                    f"-Wl,--version-script,{tmp_ver_script}",
+                ]
+            )
         if use_openmp:
             cxx_cmd.append("-fopenmp")
         cxx_cmd.extend(
@@ -862,7 +965,15 @@ def compile_mlip_universal_bundle(
             tmp_cpp.unlink(missing_ok=True)
             tmp_cu.unlink(missing_ok=True)
     finally:
-        for p in (tmp_cu, tmp_payload_so, tmp_payload_asm, tmp_cpp, tmp_weights, tmp_so):
+        for p in (
+            tmp_cu,
+            tmp_payload_so,
+            tmp_payload_asm,
+            tmp_ver_script,
+            tmp_cpp,
+            tmp_weights,
+            tmp_so,
+        ):
             p.unlink(missing_ok=True)
 
     return MlipUniversalArtifact(
@@ -891,6 +1002,10 @@ def export_mlip_universal(
     nvcc: str = "nvcc",
     cxx: str | None = None,
     openmp: bool = True,
+    strip_binary: bool = True,
+    keep_sources: bool = True,
+    enable_csr_edge_fusion: bool = True,
+    enable_node_local_fusion: bool = True,
     **frontend_kwargs: typing.Any,
 ) -> MlipUniversalArtifact:
     """Model-agnostic MLIP -> single universal OpenMP CPU + lazy CUDA ``.so`` compiler."""
@@ -916,6 +1031,10 @@ def export_mlip_universal(
         nvcc=nvcc,
         cxx=cxx,
         openmp=openmp,
+        strip_binary=strip_binary,
+        keep_sources=keep_sources,
+        enable_csr_edge_fusion=enable_csr_edge_fusion,
+        enable_node_local_fusion=enable_node_local_fusion,
     )
 
 

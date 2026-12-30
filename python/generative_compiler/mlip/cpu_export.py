@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import typing
 from dataclasses import dataclass
 from pathlib import Path
@@ -233,6 +234,7 @@ def _build_mlip_cpu_bridge(
     abi_open = 'extern "C" {' if export_c_abi else f"namespace {prefix}cpu_impl {{"
     abi_close = '}  // extern "C"' if export_c_abi else f"}}  // namespace {prefix}cpu_impl"
     fn_prefix = "gqc_mlip_cuda_" if export_c_abi else ""
+    fn_qual = "" if export_c_abi else "static "
     device_stubs = (
         f"""
 int32_t gqc_mlip_cuda_eval_device_ex(
@@ -383,11 +385,11 @@ static thread_local std::string g_{prefix}cpu_last_error;
 
 {abi_open}
 
-const gqc_mlip_cuda_info_t* {fn_prefix}get_info(void) {{
+{fn_qual}const gqc_mlip_cuda_info_t* {fn_prefix}get_info(void) {{
   return &{prefix}cpu_bridge::kModelInfo;
 }}
 
-int32_t {fn_prefix}create(const char* weights_path, {handle_type}* out_handle) {{
+{fn_qual}int32_t {fn_prefix}create(const char* weights_path, {handle_type}* out_handle) {{
   if (!out_handle) {{
     g_{prefix}cpu_last_error = "out_handle is null";
     return -1;
@@ -444,13 +446,13 @@ int32_t {fn_prefix}create(const char* weights_path, {handle_type}* out_handle) {
   return 0;
 }}
 
-void {fn_prefix}destroy({handle_type} handle) {{
+{fn_qual}void {fn_prefix}destroy({handle_type} handle) {{
   if (!handle) return;
   if (handle->core) {prefix}model_destroy(handle->core);
   delete handle;
 }}
 {device_stubs}
-int32_t {fn_prefix}eval_host_ex(
+{fn_qual}int32_t {fn_prefix}eval_host_ex(
     {handle_type} h,
     const gqc_mlip_cuda_host_view_t* view,
     double* h_f,
@@ -857,7 +859,7 @@ int32_t {fn_prefix}eval_host_ex(
   }}
 }}
 
-int32_t {fn_prefix}eval_host(
+{fn_qual}int32_t {fn_prefix}eval_host(
     {handle_type} h,
     const gqc_mlip_cuda_host_view_t* view,
     double* h_f,
@@ -867,7 +869,7 @@ int32_t {fn_prefix}eval_host(
   return {fn_prefix}eval_host_ex(h, view, h_f, h_e_atom, h_etotal, h_virial6, nullptr);
 }}
 
-const char* {fn_prefix}last_error({handle_type} handle) {{
+{fn_qual}const char* {fn_prefix}last_error({handle_type} handle) {{
   if (handle && !handle->last_error.empty()) return handle->last_error.c_str();
   return g_{prefix}cpu_last_error.c_str();
 }}
@@ -1024,6 +1026,8 @@ def compile_mlip_cpu_bundle(
     ]
     if use_openmp:
         cmd.append("-fopenmp")
+    if sys.platform.startswith("linux"):
+        cmd.append("-Wl,-Bsymbolic-functions")
     cmd.extend([str(tmp_cpp), "-o", str(tmp_so), "-lm"])
     if os.name == "posix":
         cmd.append("-ldl")
