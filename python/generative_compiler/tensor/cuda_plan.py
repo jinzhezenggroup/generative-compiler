@@ -876,7 +876,7 @@ def plan_cuda(
     library_bytes: int = 4 * 1024**2,
     provider_bytes: int = MIN_PROVIDER_BYTES,
     reassociate_contractions: bool = True,
-    dynamic_remat_spec: tuple[typing.Any, ...] | None = None,
+    dynamic_remat_spec: typing.Any = None,
 ) -> TensorPlan:
     """Plan all allocations before preparation; shrink packing tiles to fit.
 
@@ -926,22 +926,53 @@ def plan_cuda(
     if dynamic_remat_spec is not None and not schedule.recompute:
         from .dynamic_remat import rematerialize_long_lived_dynamic_steps
 
-        if len(dynamic_remat_spec) == 4:
+        remat_enabled = True
+        remat_tier1_bpu = 81920
+        remat_tier2_bpu = 163840
+        if hasattr(dynamic_remat_spec, "dynamic_axes") and hasattr(
+            dynamic_remat_spec, "symbol_order"
+        ):
+            remat_dyn_axes = dynamic_remat_spec.dynamic_axes
+            remat_sym_order = dynamic_remat_spec.symbol_order
+            remat_idx_targets = getattr(
+                dynamic_remat_spec, "index_target_symbols", None
+            )
+            remat_prec = getattr(dynamic_remat_spec, "gemm_precision", "fp32")
+            remat_tier1_bpu = int(
+                getattr(dynamic_remat_spec, "tier1_trigger_bpu", 81920)
+            )
+            remat_tier2_bpu = int(
+                getattr(dynamic_remat_spec, "tier2_trigger_bpu", 163840)
+            )
+            remat_enabled = bool(getattr(dynamic_remat_spec, "enabled", True))
+        elif len(dynamic_remat_spec) == 6:
+            (
+                remat_dyn_axes,
+                remat_sym_order,
+                remat_idx_targets,
+                remat_prec,
+                remat_tier1_bpu,
+                remat_tier2_bpu,
+            ) = dynamic_remat_spec
+        elif len(dynamic_remat_spec) == 4:
             remat_dyn_axes, remat_sym_order, remat_idx_targets, remat_prec = (
                 dynamic_remat_spec
             )
         else:
             remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
             remat_prec = "fp32"
-        nodes, inputs, outputs = rematerialize_long_lived_dynamic_steps(
-            nodes,
-            inputs,
-            outputs,
-            dynamic_axes=remat_dyn_axes,
-            symbol_order=remat_sym_order,
-            index_target_symbols=remat_idx_targets,
-            gemm_precision=str(remat_prec),
-        )
+        if remat_enabled:
+            nodes, inputs, outputs = rematerialize_long_lived_dynamic_steps(
+                nodes,
+                inputs,
+                outputs,
+                dynamic_axes=remat_dyn_axes,
+                symbol_order=remat_sym_order,
+                index_target_symbols=remat_idx_targets,
+                tier1_trigger_bpu=int(remat_tier1_bpu),
+                tier2_trigger_bpu=int(remat_tier2_bpu),
+                gemm_precision=str(remat_prec),
+            )
     mixed_accumulation_steps = frozenset[int]()
     if program.provenance.get("precision_execution") is not None:
         program_names = program.debug_names

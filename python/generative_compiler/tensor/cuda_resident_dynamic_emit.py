@@ -3189,6 +3189,7 @@ def emit_cuda_resident_dynamic_source(
     #    first_step so first-fit lifetime packing never aliases a kernel's input/output.
     dyn_slot_id: dict[int, int] = {}
     dyn_slot_specs: list[tuple[int, int, int, int]] = []
+    dyn_slot_step: list[int] = []
     full_life = len(plan.steps)
 
     slot_first: dict[int, int] = {}
@@ -3318,6 +3319,7 @@ def emit_cuda_resident_dynamic_source(
         bytes_per_unit = int(total.factor * item_sz)
         dyn_slot_id[i] = len(dyn_slot_specs)
         dyn_slot_specs.append((sid, bytes_per_unit, slot_first[i], slot_last[i]))
+        dyn_slot_step.append(i)
     for g_step, res_s in gemm_beta1_alias.items():
         dyn_slot_id[g_step] = dyn_slot_id[res_s]
     for z_step, x_src in zero_add_alias.items():
@@ -11096,6 +11098,104 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         extra_cuda=extra_cuda,
     )
 
+    auto_csr_active = bool(
+        uses_auto_csr
+        and auto_csr_dst_idx_slot is not None
+        and "N" in sym_ids
+        and "E" in sym_ids
+    )
+    lowp_dtype_name = (
+        "bfloat16" if use_bf16_gemm else ("float16" if use_lowp_gemm else "none")
+    )
+    workspace_layout_slots: list[dict[str, typing.Any]] = []
+    for sl_idx, (sid, bpu, first, last) in enumerate(dyn_slot_specs):
+        step_i = dyn_slot_step[sl_idx]
+        logical_dt = str(plan.steps[step_i].node.spec.dtype)
+        is_lowp_sl = step_i in fp16_dyn_steps
+        storage_dt = lowp_dtype_name if is_lowp_sl else logical_dt
+        workspace_layout_slots.append(
+            {
+                "slot_id": int(sl_idx),
+                "sym_id": int(sid),
+                "sym": sym_order[sid],
+                "bytes_per_unit": int(bpu),
+                "first_step": int(first),
+                "last_step": int(last),
+                "max_extent_cap": int(chunk_slot_caps.get(sl_idx, 0)),
+                "storage_dtype": storage_dt,
+                "logical_dtype": logical_dt,
+                "pinned": bool(sl_idx in pinned_full_slots),
+                "is_public_io": bool(sl_idx in public_dyn_slots),
+                "is_topo_invariant": bool(sl_idx in topo_dyn_slots),
+                "is_auto_csr_dst": bool(
+                    auto_csr_dst_idx_slot is not None
+                    and sl_idx == auto_csr_dst_idx_slot
+                ),
+                "lowp_lowered": bool(is_lowp_sl),
+            }
+        )
+
+    workspace_layout = {
+        "version": 1,
+        "alignment": int(ALIGNMENT),
+        "symbol_order": list(sym_order),
+        "storage_precision": str(gemm_precision).lower(),
+        "use_lowp_gemm": bool(use_lowp_gemm),
+        "lowp_dtype": lowp_dtype_name,
+        "dyn_slots": workspace_layout_slots,
+        "fp16_scratch": {
+            "enabled": bool(
+                use_lowp_gemm and (fp16_scratch_by_sym or fp16_scratch_static > 0)
+            ),
+            "element_bytes": 2,
+            "static_elements": int(fp16_scratch_static),
+            "pad_elements": int(fp16_scratch_pad),
+            "by_sym": {
+                sym_order[m_sid]: int(fac)
+                for m_sid, fac in sorted(fp16_scratch_by_sym.items())
+            },
+        },
+        "mlp_scratch": {
+            "enabled": bool(
+                mlp_match is not None and mlp_scratch_bufs > 0 and n_sym_id >= 0
+            ),
+            "sym": sym_order[n_sym_id] if n_sym_id >= 0 else None,
+            "num_bufs": int(mlp_scratch_bufs),
+            "width": int(mlp_scratch_width),
+            "element_bytes": 4,
+        },
+        "auto_csr_scratch": {
+            "enabled": auto_csr_active,
+            "sym": "N" if auto_csr_active else None,
+        },
+        "chunk_offsets_scratch": {
+            "enabled": bool(chunk_size > 0 and chunk_sym_id >= 0),
+            "sym": (
+                sym_order[chunk_sym_id]
+                if (chunk_size > 0 and chunk_sym_id >= 0)
+                else None
+            ),
+            "chunk_size": int(chunk_size),
+            "num_dyn_slots": int(len(dyn_slot_specs)),
+            "entry_bytes": 8,
+        },
+        "persistent": {
+            "static_arena_bytes": int(static_arena_bytes),
+            "fp16_weights_bytes": int(fp16_weights_bytes),
+            "mlp_wt_bytes": int(mlp_wt_bytes),
+            "csr_spline_bytes": int(csr_spline_bytes),
+            "weight_entries_arena_bytes": int(
+                sum(int(e["nbytes"]) for e in weight_entries)
+            ),
+            "static_constants_and_tables_bytes": int(
+                sum(int(e["nbytes"]) for e in static_entries)
+            ),
+            "static_io_bytes": int(
+                sum(int(nb) for is_d, _, nb in public_slots if not is_d)
+            ),
+        },
+    }
+
     manifest = {
         "format": "gqc-tensor-cuda-dynamic-v1",
         "prefix": prefix,
@@ -11105,6 +11205,7 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         "static_arena_bytes": int(static_arena_bytes),
         "fp16_weights_bytes": int(fp16_weights_bytes),
         "dyn_slot_count": len(dyn_slot_specs),
+        "workspace_layout": workspace_layout,
         "cublas_gemm_count": len(gemm_steps),
         "node_local_region_count": len(node_regions),
         "dag_parallel_lanes": int(max_dag_lanes if has_dag_lanes else 1),

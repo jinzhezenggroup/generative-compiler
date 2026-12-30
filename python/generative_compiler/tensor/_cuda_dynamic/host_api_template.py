@@ -332,6 +332,7 @@ struct {prefix}CudaContext {{
   uint8_t* csr_spline_arena = nullptr;
   uint8_t* dynamic_arena = nullptr;
   size_t dynamic_capacity = 0;
+  size_t dynamic_workspace_bytes = 0;
   int64_t sym_extents[{max(1, len(sym_order))}] = {{}};
   size_t dyn_offsets[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
@@ -463,7 +464,7 @@ static int {prefix}cuda_load_weights({prefix}CudaContext* ctx, const void* blob,
   return 0;
 }}
 
-static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_extents, int n_syms) {{
+static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_extents, int n_syms, size_t max_workspace_bytes = 0) {{
   if (!ctx || !sym_extents || n_syms != {prefix}kNumSyms) return -1;
   int64_t next_extents[{max(1, len(sym_order))}] = {{}};
   for (int k = 0; k < {prefix}kNumSyms; ++k) {{
@@ -543,18 +544,28 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
 {mlp_scratch_code}
 {auto_csr_scratch_code}
 {chunk_scratch_code}
-  if (peak > ctx->dynamic_capacity) {{
+  if (max_workspace_bytes > 0 && peak > max_workspace_bytes) {{
+    return -6;
+  }}
+  ctx->dynamic_workspace_bytes = peak;
+  const bool must_shrink = (max_workspace_bytes > 0 && ctx->dynamic_capacity > max_workspace_bytes);
+  if (peak > ctx->dynamic_capacity || must_shrink) {{
     if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
     ctx->dynamic_arena = nullptr;
     ctx->dynamic_capacity = 0;
     ctx->prepared = false;
     ctx->dyn_offsets_synced = false;
     ctx->chunk_prepared_extent = -1;
-    const size_t extra = (peak >> 3) + 4096ULL;
-    if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
-    const size_t alloc_bytes = peak + extra;
-    if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) return -3;
-    ctx->dynamic_capacity = alloc_bytes;
+    if (peak > 0) {{
+      const size_t extra = (peak >> 3) + 4096ULL;
+      if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
+      size_t alloc_bytes = peak + extra;
+      if (max_workspace_bytes > 0 && alloc_bytes > max_workspace_bytes) {{
+        alloc_bytes = max_workspace_bytes;
+      }}
+      if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) return -3;
+      ctx->dynamic_capacity = alloc_bytes;
+    }}
   }}
   const bool offs_changed = (!ctx->dyn_offsets_synced || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0);
   if (offs_changed) {{
