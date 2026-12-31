@@ -247,19 +247,72 @@ def coalesce_symbolic_dag_ops(
                     exact_last_w[k] = loc_i
                     exact_reads[k] = []
 
-        # Priority Kahn topological sort: flush non-target_sym ops before entering
-        # a target_sym cluster, then greedily drain all compatible target_sym ops.
-        ready_sym: list[int] = []
-        ready_other: list[int] = []
+        # Compute exact ASAP/ALAP symbolic-phase numbers across phase boundaries
+        # (non-target_sym -> target_sym transitions and accum -> target_sym reads)
+        # so greedy clustering maximally coalesces same-phase target_sym ops
+        # without hoisting late-phase or rematerialized producers into earlier
+        # clusters (which would defeat min-cut peak-memory reduction).
+        preds_cnt = list(indeg)
+        topo_q = [i for i in range(m) if preds_cnt[i] == 0]
+        topo_ord: list[int] = []
+        q_head = 0
+        while q_head < len(topo_q):
+            u = topo_q[q_head]
+            q_head += 1
+            topo_ord.append(u)
+            for v in succs[u]:
+                preds_cnt[v] -= 1
+                if preds_cnt[v] == 0:
+                    topo_q.append(v)
+
+        has_sym_anc = [op_syms[lo + u] == target_sym for u in range(m)]
+        for u in topo_ord:
+            if has_sym_anc[u]:
+                for v in succs[u]:
+                    has_sym_anc[v] = True
+
+        def _phase_step(u: int, v: int) -> int:
+            gu, gv = lo + u, lo + v
+            if (
+                op_syms[gv] == target_sym
+                and has_sym_anc[u]
+                and (op_syms[gu] != target_sym or op_kinds[gu] == "accum")
+            ):
+                return 1
+            return 0
+
+        asap_phase = [0] * m
+        for u in topo_ord:
+            pu = asap_phase[u]
+            for v in succs[u]:
+                cand_p = pu + _phase_step(u, v)
+                if cand_p > asap_phase[v]:
+                    asap_phase[v] = cand_p
+
+        need_phase = list(asap_phase)
+        for u in reversed(topo_ord):
+            if succs[u]:
+                al = min(need_phase[v] - _phase_step(u, v) for v in succs[u])
+                if al > need_phase[u]:
+                    need_phase[u] = al
+
+        # Phase-aware Kahn topological sort: within each phase P, flush
+        # non-target_sym ops needed at or before P, then greedily drain all
+        # compatible target_sym ops belonging to phase P without hoisting
+        # strictly later-phase ops.
+        ready_sym: list[tuple[int, int]] = []
+        ready_other: list[tuple[int, int]] = []
         for loc_i in range(m):
             if indeg[loc_i] == 0:
                 gi = lo + loc_i
+                item = (need_phase[loc_i], loc_i)
                 if op_syms[gi] == target_sym:
-                    heapq.heappush(ready_sym, loc_i)
+                    heapq.heappush(ready_sym, item)
                 else:
-                    heapq.heappush(ready_other, loc_i)
+                    heapq.heappush(ready_other, item)
 
         in_cluster = False
+        cluster_phase = 0
         accum_targets: list[typing.Any] = []
         written_targets: list[typing.Any] = []
 
@@ -285,23 +338,24 @@ def coalesce_symbolic_dag_ops(
                 indeg[v] -= 1
                 if indeg[v] == 0:
                     gv = lo + v
+                    item = (need_phase[v], v)
                     if op_syms[gv] == target_sym:
-                        heapq.heappush(ready_sym, v)
+                        heapq.heappush(ready_sym, item)
                     else:
-                        heapq.heappush(ready_other, v)
+                        heapq.heappush(ready_other, item)
 
         while ready_sym or ready_other:
             if in_cluster:
                 chosen: int | None = None
-                deferred: list[int] = []
-                while ready_sym:
-                    cand = heapq.heappop(ready_sym)
+                deferred: list[tuple[int, int]] = []
+                while ready_sym and ready_sym[0][0] <= cluster_phase:
+                    p_c, cand = heapq.heappop(ready_sym)
                     if _cluster_compatible(cand):
                         chosen = cand
                         break
-                    deferred.append(cand)
-                for d_i in deferred:
-                    heapq.heappush(ready_sym, d_i)
+                    deferred.append((p_c, cand))
+                for d_item in deferred:
+                    heapq.heappush(ready_sym, d_item)
                 if chosen is not None:
                     gi = lo + chosen
                     if op_kinds[gi] == "accum":
@@ -309,31 +363,48 @@ def coalesce_symbolic_dag_ops(
                     written_targets.extend(ops[gi].writes)
                     _emit(chosen)
                     continue
-                if ready_sym:
-                    # Remaining ready target_sym ops conflict with the current cluster's
-                    # accum targets: start a fresh target_sym cluster immediately rather
-                    # than interleaving unrelated static/lower-cardinality ops.
+                if ready_sym and ready_sym[0][0] <= cluster_phase:
+                    # Remaining same-phase target_sym ops conflict with the
+                    # current cluster's accum targets: start a fresh cluster.
                     accum_targets.clear()
                     written_targets.clear()
-                    nxt = heapq.heappop(ready_sym)
+                    _, nxt = heapq.heappop(ready_sym)
                     gi = lo + nxt
                     if op_kinds[gi] == "accum":
                         accum_targets.extend(ops[gi].writes)
                     written_targets.extend(ops[gi].writes)
                     _emit(nxt)
-                else:
+                elif ready_other and (
+                    not ready_sym or ready_other[0][0] <= ready_sym[0][0]
+                ):
                     in_cluster = False
                     accum_targets.clear()
                     written_targets.clear()
-                    _emit(heapq.heappop(ready_other))
-            else:
-                if ready_other:
-                    _emit(heapq.heappop(ready_other))
+                    _, nxt_o = heapq.heappop(ready_other)
+                    _emit(nxt_o)
                 else:
-                    in_cluster = True
+                    # Advance directly to the next ready target_sym phase.
+                    cluster_phase = ready_sym[0][0]
                     accum_targets.clear()
                     written_targets.clear()
-                    nxt = heapq.heappop(ready_sym)
+                    _, nxt = heapq.heappop(ready_sym)
+                    gi = lo + nxt
+                    if op_kinds[gi] == "accum":
+                        accum_targets.extend(ops[gi].writes)
+                    written_targets.extend(ops[gi].writes)
+                    _emit(nxt)
+            else:
+                if ready_other and (
+                    not ready_sym or ready_other[0][0] <= ready_sym[0][0]
+                ):
+                    _, nxt_o = heapq.heappop(ready_other)
+                    _emit(nxt_o)
+                else:
+                    in_cluster = True
+                    cluster_phase = ready_sym[0][0]
+                    accum_targets.clear()
+                    written_targets.clear()
+                    _, nxt = heapq.heappop(ready_sym)
                     gi = lo + nxt
                     if op_kinds[gi] == "accum":
                         accum_targets.extend(ops[gi].writes)

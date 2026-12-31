@@ -3560,9 +3560,9 @@ def emit_cuda_resident_dynamic_source(
             continue
         sh_c = sym_shapes[c_step]
         if (
-            len(sh_c) != 2
+            len(sh_c) < 2
             or sh_c[0].sym is None
-            or not sh_c[1].is_static
+            or not all(d.is_static for d in sh_c[1:])
             or int(st_c.node.attrs["axis"]) != 1
             or not (2 <= len(st_c.inputs) <= 8)
         ):
@@ -3570,20 +3570,25 @@ def emit_cuda_resident_dynamic_source(
         cons_c = all_consumers[c_step]
         if not cons_c or not all(g in gemm_steps for g in cons_c):
             continue
+        tail_w_c = 1
+        for d_tail in sh_c[2:]:
+            tail_w_c *= int(d_tail.factor)
+        total_w_c = int(sh_c[1].factor) * tail_w_c
         slices_c: list[tuple[int, int, int]] = []
         off_c = 0
         subs_ok = True
         for sub_ch in st_c.inputs:
             sh_sub = sym_shapes[sub_ch]
             if (
-                len(sh_sub) != 2
+                len(sh_sub) != len(sh_c)
                 or sh_sub[0] != sh_c[0]
+                or sh_sub[2:] != sh_c[2:]
                 or not sh_sub[1].is_static
                 or int(sh_sub[1].factor) <= 0
             ):
                 subs_ok = False
                 break
-            w_sub = int(sh_sub[1].factor)
+            w_sub = int(sh_sub[1].factor) * tail_w_c
             # Unwrap zero-copy contiguous views (reshape / stop_gradient).
             base_sub = sub_ch
             while plan.steps[base_sub].virtual and plan.steps[base_sub].node.op in (
@@ -3608,7 +3613,7 @@ def emit_cuda_resident_dynamic_source(
                 break
             slices_c.append((base_sub, off_c, w_sub))
             off_c += w_sub
-        if not subs_ok or off_c != int(sh_c[1].factor):
+        if not subs_ok or off_c != total_w_c:
             continue
         gemms_ok = True
         for g_c in cons_c:
@@ -12976,9 +12981,11 @@ __global__ void __launch_bounds__(256) {kname}(
                 kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {init_kname}(
     int64_t dst_count,
+    const int32_t* __restrict__ d_skip_flag,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_skip_flag != nullptr && *d_skip_flag != 0) return;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= dst_count) return;
   {chr(10).join("  " + p for p in pre_init)}
@@ -12986,7 +12993,7 @@ __global__ void __launch_bounds__(256) {init_kname}(
 }}
 """)
                 init_launch = f"""const int init_blks = static_cast<int>((dst_cnt + 255LL) / 256LL);
-      {init_kname}<<<init_blks, 256, 0, stream>>>(dst_cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+      {init_kname}<<<init_blks, 256, 0, stream>>>(dst_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
             else:
                 init_launch = f"cudaMemsetAsync({dst_ptr_host}, 0, static_cast<size_t>(dst_cnt) * sizeof({ty}), stream);"
             src_cnt_expr = (
@@ -13158,9 +13165,7 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                 )
             if can_csr_seg:
                 can_auto_csr_step = (
-                    (not is_max)
-                    and dst_idx_in_step is not None
-                    and dst_idx_in_step in dyn_slot_id
+                    dst_idx_in_step is not None and dst_idx_in_step in dyn_slot_id
                 )
                 if can_auto_csr_step:
                     uses_auto_csr = True
@@ -13221,7 +13226,7 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                     csr_init_block = f"{ty} acc = {_zero(dtype)};"
                     csr_upd = f"acc += ({val_csr});"
                 csr_kname = f"{kname}_csr"
-                use_warp_csr_sc = (not is_max) and (1 <= w_sc <= 8)
+                use_warp_csr_sc = 1 <= w_sc <= 8
                 if use_warp_csr_sc:
                     k_sub_w = 32 // w_sc
                     k_active = k_sub_w * w_sc
@@ -13231,14 +13236,23 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                     while rem_g > 1:
                         stride_g = (rem_g + 1) // 2
                         active_recv = rem_g - stride_g
+                        shfl_op = (
+                            "if (v_sh > acc) acc = v_sh;" if is_max else "acc += v_sh;"
+                        )
                         shfl_lines.append(
                             f"  {{ const {ty} v_sh = __shfl_down_sync(0xffffffffu, acc, {stride_g * w_sc});"
-                            f" if (eg < {active_recv}) acc += v_sh; }}"
+                            f" if (eg < {active_recv}) {{ {shfl_op} }} }}"
                         )
                         rem_g = stride_g
                     col_expr = "0" if w_sc == 1 else f"(lane % {w_sc})"
                     eg_expr = "lane" if w_sc == 1 else f"(lane / {w_sc})"
                     lane_guard = "" if k_active == 32 else f"if (lane < {k_active}) "
+                    warp_store_accum = (
+                        f"const {ty} _cur = ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane];"
+                        f" if (acc > _cur) ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane] = acc;"
+                        if is_max
+                        else f"({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane] += acc;"
+                    )
                     kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {csr_kname}(
     int32_t n_nodes,
@@ -13258,6 +13272,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   if (row >= n_nodes) return;
   const int col = {col_expr};
   const int eg = {eg_expr};
+  const int64_t tid = static_cast<int64_t>(row) * kW + col;
   int32_t beg = __ldg(d_row_ptr + row);
   int32_t end = __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
@@ -13267,7 +13282,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     beg -= edge_beg;
     end -= edge_beg;
   }}
-  {ty} acc = {_zero(dtype)};
+  {csr_init_block}
   {lane_guard}for (int32_t e = beg + eg; e < end; e += {k_sub_w}) {{
     const int64_t idx = static_cast<int64_t>(e) * kW + col;
     {chr(10).join("    " + p for p in pre_csr_val)}
@@ -13275,7 +13290,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   }}
 {chr(10).join(shfl_lines)}
   if (lane < {w_sc}) {{
-    if (accum_only) ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane] += acc;
+    if (accum_only) {{ {warp_store_accum} }}
     else ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane] = acc;
   }}
 }}
@@ -13393,7 +13408,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   }}
   {csr_init_block}
 {_emit_csr_edge_loop("0", "1", "  ")}
-  if (accum_only) ({dst_ptr_dev})[tid] += acc;
+  if (accum_only) {{ {f"const {ty} _cur = ({dst_ptr_dev})[tid]; if (acc > _cur) ({dst_ptr_dev})[tid] = acc;" if is_max else f"({dst_ptr_dev})[tid] += acc;"} }}
   else ({dst_ptr_dev})[tid] = acc;
 }}
 """)
@@ -13477,11 +13492,17 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     }
                 )
                 if can_auto_csr_step:
-                    auto_zero_call = (
-                        f"{prefix}auto_csr_zero_if_invalid_f32<<<std::min<int>(static_cast<int>((dst_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
-                        if dtype == "float32"
-                        else f"{prefix}auto_csr_zero_if_invalid_f64<<<std::min<int>(static_cast<int>((dst_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
-                    )
+                    if is_max and init_step is not None:
+                        auto_zero_call = (
+                            f"const int init_blks = static_cast<int>((dst_cnt + 255LL) / 256LL); "
+                            f"{init_kname}<<<init_blks, 256, 0, stream>>>(dst_cnt, d_rval_csr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"
+                        )
+                    else:
+                        auto_zero_call = (
+                            f"{prefix}auto_csr_zero_if_invalid_f32<<<std::min<int>(static_cast<int>((dst_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
+                            if dtype == "float32"
+                            else f"{prefix}auto_csr_zero_if_invalid_f64<<<std::min<int>(static_cast<int>((dst_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
+                        )
                     csr_fallback_stmt = f"""  {{
     const int64_t dst_cnt = {dst_cnt_expr};
     const int32_t n_csr_nodes = static_cast<int32_t>(ctx->sym_extents[{n_sid_csr}]);
@@ -13526,9 +13547,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
     }}
   }}"""
                 sc_chunk_ok = (
-                    (not is_max)
-                    and src_total.sym is not None
-                    and dst_total.sym != src_total.sym
+                    src_total.sym is not None and dst_total.sym != src_total.sym
                 )
                 sc_pre_zero = (
                     f"  {{\n    const int64_t dst_cnt = {dst_cnt_expr};\n"
@@ -13582,7 +13601,6 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     chunk_kind="accum" if sc_chunk_ok else "none",
                     pre_zero_stmt=sc_pre_zero,
                     chunk_stmt=sc_chunk_body,
-                    coalescing_barrier=True,
                 )
             else:
                 sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
@@ -13602,9 +13620,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     sc_launch_code = f"""      const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
       {kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
                 sc_chunk_ok2 = (
-                    (not is_max)
-                    and src_total.sym is not None
-                    and dst_total.sym != src_total.sym
+                    src_total.sym is not None and dst_total.sym != src_total.sym
                 )
                 sc_pre_zero2 = (
                     f"  {{\n    const int64_t dst_cnt = {dst_cnt_expr};\n"
