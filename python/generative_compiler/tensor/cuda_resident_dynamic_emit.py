@@ -227,6 +227,131 @@ def _decode_const_values(nd: typing.Any, *, as_int: bool) -> list[typing.Any] | 
     return None
 
 
+def _flatten_host_values(val: typing.Any) -> list[typing.Any]:
+    """Flatten a host scalar, nested sequence, or array-like object without importing numpy."""
+    if hasattr(val, "flat"):
+        return list(val.flat)
+    if isinstance(val, (list, tuple)):
+        out: list[typing.Any] = []
+        for item in val:
+            if isinstance(item, (list, tuple)):
+                out.extend(_flatten_host_values(item))
+            else:
+                out.append(item)
+        return out
+    return [val]
+
+
+def _nd_strides(sh: tuple[int, ...]) -> tuple[int, ...]:
+    strides = [1] * len(sh)
+    for k in range(len(sh) - 2, -1, -1):
+        strides[k] = strides[k + 1] * sh[k + 1]
+    return tuple(strides)
+
+
+def _nd_transpose(
+    vals: list[int], sh: tuple[int, ...], perm: typing.Sequence[int]
+) -> tuple[list[int], tuple[int, ...]]:
+    out_sh = tuple(sh[a] for a in perm)
+    in_st = _nd_strides(sh)
+    out_st = _nd_strides(out_sh)
+    n = math.prod(out_sh) if out_sh else 1
+    out = [0] * n
+    rank = len(out_sh)
+    for flat in range(n):
+        rem = flat
+        src_flat = 0
+        for ax in range(rank):
+            c = rem // out_st[ax]
+            rem -= c * out_st[ax]
+            src_flat += c * in_st[perm[ax]]
+        out[flat] = vals[src_flat]
+    return out, out_sh
+
+
+def _nd_slice(
+    vals: list[int], sh: tuple[int, ...], ranges: typing.Sequence[tuple[int, int]]
+) -> tuple[list[int], tuple[int, ...]]:
+    out_sh = tuple(int(e) - int(s) for s, e in ranges)
+    in_st = _nd_strides(sh)
+    out_st = _nd_strides(out_sh)
+    n = math.prod(out_sh) if out_sh else 1
+    out = [0] * n
+    rank = len(out_sh)
+    for flat in range(n):
+        rem = flat
+        src_flat = 0
+        for ax in range(rank):
+            c = rem // out_st[ax]
+            rem -= c * out_st[ax]
+            src_flat += (c + int(ranges[ax][0])) * in_st[ax]
+        out[flat] = vals[src_flat]
+    return out, out_sh
+
+
+def _nd_take(
+    vals: list[int],
+    sh: tuple[int, ...],
+    positions: typing.Sequence[int],
+    axis: int,
+) -> tuple[list[int], tuple[int, ...]]:
+    out_sh = tuple(len(positions) if ax == axis else sh[ax] for ax in range(len(sh)))
+    outer = math.prod(sh[:axis]) if axis > 0 else 1
+    inner = math.prod(sh[axis + 1 :]) if axis + 1 < len(sh) else 1
+    dim_in = sh[axis]
+    out: list[int] = []
+    for o in range(outer):
+        base_o = o * dim_in * inner
+        for p in positions:
+            p_i = int(p) % dim_in
+            start = base_o + p_i * inner
+            out.extend(vals[start : start + inner])
+    return out, out_sh
+
+
+def _nd_concat(
+    parts: typing.Sequence[tuple[list[int], tuple[int, ...]]], axis: int
+) -> tuple[list[int], tuple[int, ...]]:
+    sh0 = parts[0][1]
+    out_sh = tuple(
+        sum(p[1][axis] for p in parts) if ax == axis else sh0[ax]
+        for ax in range(len(sh0))
+    )
+    outer = math.prod(sh0[:axis]) if axis > 0 else 1
+    inner = math.prod(sh0[axis + 1 :]) if axis + 1 < len(sh0) else 1
+    out: list[int] = []
+    for o in range(outer):
+        for p_vals, p_sh in parts:
+            chunk = p_sh[axis] * inner
+            start = o * chunk
+            out.extend(p_vals[start : start + chunk])
+    return out, out_sh
+
+
+def _nd_broadcast(
+    vals: list[int], sh: tuple[int, ...], dst_sh: tuple[int, ...]
+) -> list[int]:
+    if not dst_sh:
+        return [vals[0]]
+    pad = len(dst_sh) - len(sh)
+    sh_p = (1,) * pad + sh
+    in_st = _nd_strides(sh_p)
+    out_st = _nd_strides(dst_sh)
+    n = math.prod(dst_sh)
+    out = [0] * n
+    rank = len(dst_sh)
+    for flat in range(n):
+        rem = flat
+        src_flat = 0
+        for ax in range(rank):
+            c = rem // out_st[ax]
+            rem -= c * out_st[ax]
+            if sh_p[ax] > 1:
+                src_flat += c * in_st[ax]
+        out[flat] = vals[src_flat]
+    return out
+
+
 def _compute_structural_sparsity_masks(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
@@ -234,21 +359,19 @@ def _compute_structural_sparsity_masks(
     weight_feeds: typing.Mapping[str, typing.Any] | None,
     output_step_set: typing.AbstractSet[int] = (),
 ) -> tuple[
-    dict[int, tuple[str | None, int | None, typing.Any]],
-    dict[int, tuple[str | None, int | None, typing.Any]],
+    dict[int, tuple[str | None, int | None, tuple[int, ...], list[int]]],
+    dict[int, tuple[str | None, int | None, tuple[int, ...], list[int]]],
 ]:
     """Propagate compile-time structural zero/one masks (forward) and live demand masks (backward).
 
+    Pure-Python (numpy-free) implementation suitable for AOT boundary checks.
     Returns ``(struct_masks, demand_masks)``:
-      - ``struct_masks``: ``step_id -> (sym, sym_ax, mask_u8)`` with entries in
+      - ``struct_masks``: ``step_id -> (sym, sym_ax, static_shape, flat_u8_list)`` with entries in
         ``{_SP_ZERO (0), _SP_ONE (1), _SP_DYN (2)}`` for tensors containing at least one
         provable zero or one. Mutable inputs and trainable weights are never folded.
-      - ``demand_masks``: ``step_id -> (sym, sym_ax, mask_bool)`` where ``False`` marks
-        elements provably never read by any downstream consumer or public output
-        (e.g. dead entries of a dense backward contraction immediately filtered by
-        ``gather`` / ``indexed_gather`` / ``slice`` / constant-index ``runtime_indexed_select``).
+      - ``demand_masks``: ``step_id -> (sym, sym_ax, static_shape, flat_01_list)`` where ``0`` marks
+        elements provably never read by any downstream consumer or public output.
     """
-    import numpy as np  # noqa: TID251
 
     def _split_sym(
         sh: tuple[SymDim, ...], max_static_elems: int = 512
@@ -272,9 +395,11 @@ def _compute_structural_sparsity_masks(
     # Track exact integer value sets for small immutable index tensors (including
     # broadcasted views) so constant-index runtime_indexed_scatter_add and
     # runtime_indexed_select can prove untouched/unread slices.
-    static_int_arrs: dict[int, typing.Any] = {}
+    static_int_arrs: dict[int, tuple[list[int], tuple[int, ...]]] = {}
     static_int_sets: dict[int, frozenset[int]] = {}
-    struct_masks: dict[int, tuple[str | None, int | None, typing.Any]] = {}
+    struct_masks: dict[
+        int, tuple[str | None, int | None, tuple[int, ...], list[int]]
+    ] = {}
 
     for i, st in enumerate(plan.steps):
         nd = st.node
@@ -288,13 +413,13 @@ def _compute_structural_sparsity_masks(
                 if op_i == "constant" and not depends_on_runtime_input[i]:
                     raw_i = _decode_const_values(nd, as_int=True)
                     if raw_i is not None and all(d.is_static for d in sh_i):
-                        arr = np.asarray(raw_i, dtype=np.int64)
-                        if 0 < arr.size <= 4096:
-                            arr_r = arr.reshape(tuple(int(d.factor) for d in sh_i))
-                            static_int_arrs[i] = arr_r
-                            static_int_sets[i] = frozenset(
-                                int(x) for x in arr_r.ravel()
-                            )
+                        out_sh = tuple(int(d.factor) for d in sh_i)
+                        if 0 < len(raw_i) <= 4096 and len(raw_i) == (
+                            math.prod(out_sh) if out_sh else 1
+                        ):
+                            vals_i = [int(x) for x in raw_i]
+                            static_int_arrs[i] = (vals_i, out_sh)
+                            static_int_sets[i] = frozenset(vals_i)
                 elif (
                     op_i == "input"
                     and not depends_on_runtime_input[i]
@@ -302,41 +427,49 @@ def _compute_structural_sparsity_masks(
                     and nd.attrs.get("name", "") in weight_feeds
                     and all(d.is_static for d in sh_i)
                 ):
-                    arr = np.asarray(weight_feeds[nd.attrs["name"]], dtype=np.int64)
-                    if 0 < arr.size <= 4096:
-                        arr_r = arr.reshape(tuple(int(d.factor) for d in sh_i))
-                        static_int_arrs[i] = arr_r
-                        static_int_sets[i] = frozenset(int(x) for x in arr_r.ravel())
+                    out_sh = tuple(int(d.factor) for d in sh_i)
+                    flat_w = _flatten_host_values(weight_feeds[nd.attrs["name"]])
+                    if 0 < len(flat_w) <= 4096 and len(flat_w) == (
+                        math.prod(out_sh) if out_sh else 1
+                    ):
+                        vals_i = [int(x) for x in flat_w]
+                        static_int_arrs[i] = (vals_i, out_sh)
+                        static_int_sets[i] = frozenset(vals_i)
                 elif st.inputs and all(ch in static_int_arrs for ch in st.inputs):
                     in_a = [static_int_arrs[ch] for ch in st.inputs]
                     if op_i in ("reshape", "stop_gradient") and all(
                         d.is_static for d in sh_i
                     ):
-                        arr_r = in_a[0].reshape(tuple(int(d.factor) for d in sh_i))
-                        static_int_arrs[i] = arr_r
+                        out_sh = tuple(int(d.factor) for d in sh_i)
+                        static_int_arrs[i] = (in_a[0][0], out_sh)
                         static_int_sets[i] = static_int_sets[st.inputs[0]]
                     elif op_i == "transpose" and all(d.is_static for d in sh_i):
-                        arr_r = np.transpose(in_a[0], nd.attrs["axes"]).copy()
-                        static_int_arrs[i] = arr_r
+                        vals_r, sh_r = _nd_transpose(
+                            in_a[0][0], in_a[0][1], nd.attrs["axes"]
+                        )
+                        static_int_arrs[i] = (vals_r, sh_r)
                         static_int_sets[i] = static_int_sets[st.inputs[0]]
                     elif op_i == "slice" and all(d.is_static for d in sh_i):
-                        sl = tuple(
-                            slice(int(s0), int(s1)) for s0, s1 in nd.attrs["ranges"]
+                        vals_r, sh_r = _nd_slice(
+                            in_a[0][0], in_a[0][1], nd.attrs["ranges"]
                         )
-                        arr_r = in_a[0][sl].copy()
-                        static_int_arrs[i] = arr_r
-                        static_int_sets[i] = frozenset(int(x) for x in arr_r.ravel())
+                        static_int_arrs[i] = (vals_r, sh_r)
+                        static_int_sets[i] = frozenset(vals_r)
                     elif op_i == "concat" and all(d.is_static for d in sh_i):
-                        arr_r = np.concatenate(in_a, axis=int(nd.attrs["axis"]))
-                        static_int_arrs[i] = arr_r
-                        static_int_sets[i] = frozenset(int(x) for x in arr_r.ravel())
+                        vals_r, sh_r = _nd_concat(in_a, int(nd.attrs["axis"]))
+                        static_int_arrs[i] = (vals_r, sh_r)
+                        static_int_sets[i] = frozenset(vals_r)
                     elif op_i in ("gather", "indexed_gather") and nd.attrs.get(
                         "positions"
                     ):
-                        pos = [int(p) for p in nd.attrs["positions"]]
-                        arr_r = np.take(in_a[0], pos, axis=int(nd.attrs["axis"]))
-                        static_int_arrs[i] = arr_r
-                        static_int_sets[i] = frozenset(int(x) for x in arr_r.ravel())
+                        vals_r, sh_r = _nd_take(
+                            in_a[0][0],
+                            in_a[0][1],
+                            nd.attrs["positions"],
+                            int(nd.attrs["axis"]),
+                        )
+                        static_int_arrs[i] = (vals_r, sh_r)
+                        static_int_sets[i] = frozenset(vals_r)
                     elif op_i == "broadcast":
                         static_int_sets[i] = static_int_sets[st.inputs[0]]
                 elif (
@@ -356,27 +489,29 @@ def _compute_structural_sparsity_masks(
         if sp_i is None:
             continue
         d_sym, d_sym_ax, d_st_sh = sp_i
+        d_st_sz = math.prod(d_st_sh) if d_st_sh else 1
 
         def _store_mask(
-            mask_arr: typing.Any,
+            mask_vals: list[int],
             _i: int = i,
             _sym: str | None = d_sym,
             _ax: int | None = d_sym_ax,
+            _sh: tuple[int, ...] = d_st_sh,
         ) -> None:
-            if np.any(mask_arr != _SP_DYN):
-                struct_masks[_i] = (_sym, _ax, mask_arr)
+            if any(v != _SP_DYN for v in mask_vals):
+                struct_masks[_i] = (_sym, _ax, _sh, mask_vals)
 
         try:
             if op_i == "constant" and d_sym is None and not depends_on_runtime_input[i]:
                 raw_f = _decode_const_values(nd, as_int=False)
-                if raw_f is not None:
-                    arr = np.asarray(raw_f, dtype=np.float32)
-                    if arr.size == math.prod(d_st_sh):
-                        arr_r = arr.reshape(d_st_sh)
-                        m = np.full(d_st_sh, _SP_DYN, dtype=np.uint8)
-                        m[arr_r == 0.0] = _SP_ZERO
-                        m[arr_r == 1.0] = _SP_ONE
-                        _store_mask(m)
+                if raw_f is not None and len(raw_f) == d_st_sz:
+                    m = [
+                        _SP_ZERO
+                        if float(x) == 0.0
+                        else (_SP_ONE if float(x) == 1.0 else _SP_DYN)
+                        for x in raw_f
+                    ]
+                    _store_mask(m)
             elif (
                 op_i == "input"
                 and d_sym is None
@@ -384,26 +519,28 @@ def _compute_structural_sparsity_masks(
                 and weight_feeds
                 and nd.attrs.get("name", "") in weight_feeds
             ):
-                arr = np.asarray(weight_feeds[nd.attrs["name"]], dtype=np.float32)
-                if arr.size == math.prod(d_st_sh):
-                    arr_r = arr.reshape(d_st_sh)
-                    m = np.full(d_st_sh, _SP_DYN, dtype=np.uint8)
-                    m[arr_r == 0.0] = _SP_ZERO
-                    m[arr_r == 1.0] = _SP_ONE
+                flat_w = _flatten_host_values(weight_feeds[nd.attrs["name"]])
+                if len(flat_w) == d_st_sz:
+                    m = [
+                        _SP_ZERO
+                        if float(x) == 0.0
+                        else (_SP_ONE if float(x) == 1.0 else _SP_DYN)
+                        for x in flat_w
+                    ]
                     _store_mask(m)
             elif op_i == "stop_gradient" and len(st.inputs) == 1:
                 ch = st.inputs[0]
                 if ch in struct_masks:
-                    s_sym, s_ax, s_m = struct_masks[ch]
-                    if s_sym == d_sym and s_ax == d_sym_ax and s_m.shape == d_st_sh:
-                        struct_masks[i] = (d_sym, d_sym_ax, s_m)
+                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
+                    if s_sym == d_sym and s_ax == d_sym_ax and s_sh == d_st_sh:
+                        struct_masks[i] = (d_sym, d_sym_ax, d_st_sh, s_v)
             elif op_i == "reshape" and len(st.inputs) == 1:
                 ch = st.inputs[0]
                 if ch in struct_masks:
-                    s_sym, s_ax, s_m = struct_masks[ch]
-                    if s_sym == d_sym:
+                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
+                    if s_sym == d_sym and len(s_v) == d_st_sz:
                         if s_sym is None:
-                            _store_mask(s_m.reshape(d_st_sh))
+                            _store_mask(s_v)
                         else:
                             assert s_ax is not None and d_sym_ax is not None
                             sh_c = sym_shapes[ch]
@@ -414,37 +551,40 @@ def _compute_structural_sparsity_masks(
                                 int(d.factor) for d in sh_i[d_sym_ax + 1 :]
                             )
                             if pre_c == pre_d and post_c == post_d:
-                                _store_mask(s_m.reshape(d_st_sh))
+                                _store_mask(s_v)
             elif op_i == "transpose" and len(st.inputs) == 1:
                 ch = st.inputs[0]
                 if ch in struct_masks:
-                    s_sym, s_ax, s_m = struct_masks[ch]
+                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
                     axes = tuple(int(a) for a in nd.attrs["axes"])
                     if s_sym is None and d_sym is None:
-                        _store_mask(np.transpose(s_m, axes).copy())
+                        v_t, _ = _nd_transpose(s_v, s_sh, axes)
+                        _store_mask(v_t)
                     elif s_sym == d_sym and s_ax is not None and d_sym_ax is not None:
                         if axes[d_sym_ax] == s_ax:
                             st_perm = [
                                 (a - 1 if a > s_ax else a) for a in axes if a != s_ax
                             ]
-                            _store_mask(np.transpose(s_m, st_perm).copy())
+                            v_t, _ = _nd_transpose(s_v, s_sh, st_perm)
+                            _store_mask(v_t)
             elif op_i == "slice" and len(st.inputs) == 1:
                 ch = st.inputs[0]
                 if ch in struct_masks:
-                    s_sym, s_ax, s_m = struct_masks[ch]
+                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
                     ranges = nd.attrs["ranges"]
                     if s_sym == d_sym and s_ax == d_sym_ax:
                         if s_ax is None or int(ranges[s_ax][0]) == 0:
-                            sl = tuple(
-                                slice(int(s0), int(s1))
+                            st_ranges = [
+                                (int(s0), int(s1))
                                 for ax, (s0, s1) in enumerate(ranges)
                                 if ax != s_ax
-                            )
-                            _store_mask(s_m[sl].copy())
+                            ]
+                            v_sl, _ = _nd_slice(s_v, s_sh, st_ranges)
+                            _store_mask(v_sl)
             elif op_i == "broadcast" and len(st.inputs) == 1:
                 ch = st.inputs[0]
                 if ch in struct_masks:
-                    s_sym, s_ax, s_m = struct_masks[ch]
+                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
                     b_axes = tuple(int(a) for a in nd.attrs["axes"])
                     if s_sym is None or (
                         s_sym == d_sym
@@ -454,7 +594,7 @@ def _compute_structural_sparsity_masks(
                     ):
                         dst_st_axes: list[int] = []
                         ok_b = True
-                        for k in range(s_m.ndim):
+                        for k in range(len(s_sh)):
                             src_full = k + (1 if s_ax is not None and k >= s_ax else 0)
                             dst_full = b_axes[src_full]
                             if d_sym_ax is not None and dst_full == d_sym_ax:
@@ -474,19 +614,16 @@ def _compute_structural_sparsity_masks(
                                     range(len(dst_st_axes)),
                                     key=lambda x: dst_st_axes[x],
                                 )
-                                m_ord = (
-                                    np.transpose(s_m, order)
-                                    if order != list(range(len(dst_st_axes)))
-                                    else s_m
-                                )
+                                if order != list(range(len(dst_st_axes))):
+                                    v_ord, sh_ord = _nd_transpose(s_v, s_sh, order)
+                                else:
+                                    v_ord, sh_ord = s_v, s_sh
                                 exp_sh = [1] * len(d_st_sh)
                                 for pos_k, orig_k in enumerate(order):
-                                    exp_sh[dst_st_axes[orig_k]] = m_ord.shape[pos_k]
-                                m_b = np.broadcast_to(
-                                    m_ord.reshape(exp_sh), d_st_sh
-                                ).copy()
+                                    exp_sh[dst_st_axes[orig_k]] = sh_ord[pos_k]
+                                m_b = _nd_broadcast(v_ord, tuple(exp_sh), d_st_sh)
                             else:
-                                m_b = np.broadcast_to(s_m, d_st_sh).copy()
+                                m_b = _nd_broadcast(s_v, (), d_st_sh)
                             _store_mask(m_b)
             elif op_i == "concat" and st.inputs:
                 ax_c = int(nd.attrs["axis"])
@@ -496,7 +633,7 @@ def _compute_structural_sparsity_masks(
                     st_ax_c = ax_c - (
                         1 if d_sym_ax is not None and ax_c > d_sym_ax else 0
                     )
-                    parts: list[typing.Any] = []
+                    parts_c: list[tuple[list[int], tuple[int, ...]]] = []
                     ok_cc = True
                     for ch in st.inputs:
                         sp_c = _split_sym(sym_shapes[ch])
@@ -504,11 +641,17 @@ def _compute_structural_sparsity_masks(
                             ok_cc = False
                             break
                         if ch in struct_masks:
-                            parts.append(struct_masks[ch][2])
+                            parts_c.append((struct_masks[ch][3], struct_masks[ch][2]))
                         else:
-                            parts.append(np.full(sp_c[2], _SP_DYN, dtype=np.uint8))
-                    if ok_cc and parts:
-                        _store_mask(np.concatenate(parts, axis=st_ax_c))
+                            parts_c.append(
+                                (
+                                    [_SP_DYN] * (math.prod(sp_c[2]) if sp_c[2] else 1),
+                                    sp_c[2],
+                                )
+                            )
+                    if ok_cc and parts_c:
+                        v_cc, _ = _nd_concat(parts_c, st_ax_c)
+                        _store_mask(v_cc)
             elif op_i in ("gather", "indexed_gather") and st.inputs:
                 ch = st.inputs[0]
                 ax_g = int(nd.attrs["axis"])
@@ -519,13 +662,13 @@ def _compute_structural_sparsity_masks(
                     and len(positions) > 0
                     and (d_sym_ax is None or ax_g != d_sym_ax)
                 ):
-                    s_sym, s_ax, s_m = struct_masks[ch]
+                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
                     if s_sym == d_sym and s_ax == d_sym_ax:
                         st_ax_g = ax_g - (
                             1 if d_sym_ax is not None and ax_g > d_sym_ax else 0
                         )
-                        pos = [int(p) for p in positions]
-                        _store_mask(np.take(s_m, pos, axis=st_ax_g))
+                        v_g, _ = _nd_take(s_v, s_sh, positions, st_ax_g)
+                        _store_mask(v_g)
             elif op_i == "runtime_indexed_scatter_add" and len(st.inputs) == 2:
                 map_s = st.inputs[1]
                 sc_axes = tuple(int(a) for a in nd.attrs["axes"])
@@ -538,15 +681,21 @@ def _compute_structural_sparsity_masks(
                         1 if d_sym_ax is not None and sc_axes[0] > d_sym_ax else 0
                     )
                     dim_sc = d_st_sh[st_ax_sc]
-                    valid_idx = sorted(
+                    valid_set = {
                         d_idx for d_idx in static_int_sets[map_s] if 0 <= d_idx < dim_sc
-                    )
-                    if len(valid_idx) < dim_sc:
-                        m_sc = np.zeros(d_st_sh, dtype=np.uint8)
-                        if valid_idx:
-                            idx_sl: list[typing.Any] = [slice(None)] * len(d_st_sh)
-                            idx_sl[st_ax_sc] = valid_idx
-                            m_sc[tuple(idx_sl)] = _SP_DYN
+                    }
+                    if len(valid_set) < dim_sc:
+                        inner_sc = (
+                            math.prod(d_st_sh[st_ax_sc + 1 :])
+                            if st_ax_sc + 1 < len(d_st_sh)
+                            else 1
+                        )
+                        m_sc = [
+                            _SP_DYN
+                            if ((idx // inner_sc) % dim_sc) in valid_set
+                            else _SP_ZERO
+                            for idx in range(d_st_sz)
+                        ]
                         _store_mask(m_sc)
             elif (
                 op_i == "add"
@@ -554,53 +703,47 @@ def _compute_structural_sparsity_masks(
                 and any(ch in struct_masks for ch in st.inputs)
             ):
                 coeffs_a = [float(Fraction(*cf)) for cf in nd.attrs["coefficients"]]
-                acc_m = np.zeros(d_st_sh, dtype=np.uint8)
+                acc_m = [_SP_ZERO] * d_st_sz
                 ok_add = True
                 for ch, cf in zip(st.inputs, coeffs_a, strict=True):
                     if cf == 0.0:
                         continue
                     if ch in struct_masks:
-                        s_sym, s_ax, s_m = struct_masks[ch]
-                        if s_sym != d_sym or s_ax != d_sym_ax or s_m.shape != d_st_sh:
+                        s_sym, s_ax, s_sh, s_v = struct_masks[ch]
+                        if s_sym != d_sym or s_ax != d_sym_ax or s_sh != d_st_sh:
                             ok_add = False
                             break
                         if cf == 1.0:
-                            term_m = s_m
+                            term_v = s_v
                         else:
-                            term_m = np.where(
-                                s_m == _SP_ZERO, _SP_ZERO, _SP_DYN
-                            ).astype(np.uint8)
+                            term_v = [
+                                _SP_ZERO if v == _SP_ZERO else _SP_DYN for v in s_v
+                            ]
                     else:
-                        term_m = np.full(d_st_sh, _SP_DYN, dtype=np.uint8)
-                    # Combine: ZERO + x = x; anything else non-zero + non-zero -> DYN.
-                    acc_m = np.where(
-                        acc_m == _SP_ZERO,
-                        term_m,
-                        np.where(term_m == _SP_ZERO, acc_m, _SP_DYN),
-                    ).astype(np.uint8)
+                        term_v = [_SP_DYN] * d_st_sz
+                    acc_m = [
+                        tv if av == _SP_ZERO else (av if tv == _SP_ZERO else _SP_DYN)
+                        for av, tv in zip(acc_m, term_v, strict=True)
+                    ]
                 if ok_add:
                     _store_mask(acc_m)
             elif op_i == "neg" and len(st.inputs) == 1 and st.inputs[0] in struct_masks:
-                s_sym, s_ax, s_m = struct_masks[st.inputs[0]]
-                if s_sym == d_sym and s_ax == d_sym_ax and s_m.shape == d_st_sh:
-                    _store_mask(
-                        np.where(s_m == _SP_ZERO, _SP_ZERO, _SP_DYN).astype(np.uint8)
-                    )
+                s_sym, s_ax, s_sh, s_v = struct_masks[st.inputs[0]]
+                if s_sym == d_sym and s_ax == d_sym_ax and s_sh == d_st_sh:
+                    _store_mask([_SP_ZERO if v == _SP_ZERO else _SP_DYN for v in s_v])
             elif (
                 op_i == "scale" and len(st.inputs) == 1 and st.inputs[0] in struct_masks
             ):
-                s_sym, s_ax, s_m = struct_masks[st.inputs[0]]
-                if s_sym == d_sym and s_ax == d_sym_ax and s_m.shape == d_st_sh:
+                s_sym, s_ax, s_sh, s_v = struct_masks[st.inputs[0]]
+                if s_sym == d_sym and s_ax == d_sym_ax and s_sh == d_st_sh:
                     num, den = nd.attrs["factor"]
                     if num == 0:
-                        _store_mask(np.zeros(d_st_sh, dtype=np.uint8))
+                        _store_mask([_SP_ZERO] * d_st_sz)
                     elif num == den:
-                        _store_mask(s_m)
+                        _store_mask(s_v)
                     else:
                         _store_mask(
-                            np.where(s_m == _SP_ZERO, _SP_ZERO, _SP_DYN).astype(
-                                np.uint8
-                            )
+                            [_SP_ZERO if v == _SP_ZERO else _SP_DYN for v in s_v]
                         )
             elif (
                 op_i == "multiply"
@@ -609,28 +752,27 @@ def _compute_structural_sparsity_masks(
             ):
                 # Conservative IEEE-754-safe multiply rule: only preserve 0*0->0 and 1*x->x
                 # (never folds DYN * 0 -> 0 in case DYN is non-finite).
-                m_pair: list[typing.Any] = []
+                m_pair: list[list[int]] = []
                 ok_mul = True
                 for ch in st.inputs:
                     if ch in struct_masks:
-                        s_sym, s_ax, s_m = struct_masks[ch]
-                        if s_sym != d_sym or s_ax != d_sym_ax or s_m.shape != d_st_sh:
+                        s_sym, s_ax, s_sh, s_v = struct_masks[ch]
+                        if s_sym != d_sym or s_ax != d_sym_ax or s_sh != d_st_sh:
                             ok_mul = False
                             break
-                        m_pair.append(s_m)
+                        m_pair.append(s_v)
                     else:
-                        m_pair.append(np.full(d_st_sh, _SP_DYN, dtype=np.uint8))
+                        m_pair.append([_SP_DYN] * d_st_sz)
                 if ok_mul:
                     m0, m1 = m_pair
-                    m_out = np.where(
-                        (m0 == _SP_ZERO) & (m1 == _SP_ZERO),
-                        _SP_ZERO,
-                        np.where(
-                            m0 == _SP_ONE,
-                            m1,
-                            np.where(m1 == _SP_ONE, m0, _SP_DYN),
-                        ),
-                    ).astype(np.uint8)
+                    m_out = [
+                        _SP_ZERO
+                        if (a0 == _SP_ZERO and a1 == _SP_ZERO)
+                        else (
+                            a1 if a0 == _SP_ONE else (a0 if a1 == _SP_ONE else _SP_DYN)
+                        )
+                        for a0, a1 in zip(m0, m1, strict=True)
+                    ]
                     _store_mask(m_out)
         except (ValueError, KeyError, IndexError, TypeError):
             continue
@@ -642,7 +784,9 @@ def _compute_structural_sparsity_masks(
         for ch_c in st_c.inputs:
             consumers_of.setdefault(ch_c, []).append(c_idx)
 
-    demand_masks: dict[int, tuple[str | None, int | None, typing.Any]] = {}
+    demand_masks: dict[
+        int, tuple[str | None, int | None, tuple[int, ...], list[int]]
+    ] = {}
     for i in range(len(plan.steps) - 1, -1, -1):
         if i in output_step_set:
             continue
@@ -653,10 +797,11 @@ def _compute_structural_sparsity_masks(
         if sp_i is None:
             continue
         i_sym, i_ax, i_st_sh = sp_i
+        i_st_sz = math.prod(i_st_sh) if i_st_sh else 1
         cons = consumers_of.get(i)
         if not cons:
             continue
-        agg_dem = np.zeros(i_st_sh, dtype=bool)
+        agg_dem = [0] * i_st_sz
         all_live = False
         for c in cons:
             st_c = plan.steps[c]
@@ -667,10 +812,11 @@ def _compute_structural_sparsity_masks(
                 all_live = True
                 break
             c_sym, c_ax, c_st_sh = sp_c
+            c_st_sz = math.prod(c_st_sh) if c_st_sh else 1
             c_has_dem = c in demand_masks
-            out_dem = demand_masks[c][2] if c_has_dem else None
+            out_dem = demand_masks[c][3] if c_has_dem else None
             try:
-                if op_c == "stop_gradient":
+                if op_c in ("stop_gradient", "add", "neg", "scale"):
                     if (
                         not c_has_dem
                         or c_sym != i_sym
@@ -679,9 +825,12 @@ def _compute_structural_sparsity_masks(
                     ):
                         all_live = True
                         break
-                    agg_dem |= out_dem
+                    assert out_dem is not None
+                    for k_idx in range(i_st_sz):
+                        if out_dem[k_idx]:
+                            agg_dem[k_idx] = 1
                 elif op_c == "reshape":
-                    if not c_has_dem or c_sym != i_sym:
+                    if not c_has_dem or c_sym != i_sym or c_st_sz != i_st_sz:
                         all_live = True
                         break
                     if i_sym is not None:
@@ -695,17 +844,21 @@ def _compute_structural_sparsity_masks(
                         ) != math.prod(int(d.factor) for d in sh_out[c_ax + 1 :]):
                             all_live = True
                             break
-                    agg_dem |= out_dem.reshape(i_st_sh)
+                    assert out_dem is not None
+                    for k_idx in range(i_st_sz):
+                        if out_dem[k_idx]:
+                            agg_dem[k_idx] = 1
                 elif op_c == "transpose":
                     if not c_has_dem or c_sym != i_sym:
                         all_live = True
                         break
+                    assert out_dem is not None
                     axes_t = tuple(int(a) for a in nd_c.attrs["axes"])
                     if i_sym is None:
                         inv_t = [0] * len(axes_t)
                         for o_a, i_a in enumerate(axes_t):
                             inv_t[i_a] = o_a
-                        agg_dem |= np.transpose(out_dem, inv_t)
+                        in_d, _ = _nd_transpose(out_dem, c_st_sh, inv_t)
                     else:
                         assert i_ax is not None and c_ax is not None
                         if axes_t[c_ax] != i_ax:
@@ -717,17 +870,10 @@ def _compute_structural_sparsity_masks(
                         inv_p = [0] * len(st_perm)
                         for o_a, i_a in enumerate(st_perm):
                             inv_p[i_a] = o_a
-                        agg_dem |= np.transpose(out_dem, inv_p)
-                elif op_c in ("add", "neg", "scale"):
-                    if (
-                        not c_has_dem
-                        or c_sym != i_sym
-                        or c_ax != i_ax
-                        or c_st_sh != i_st_sh
-                    ):
-                        all_live = True
-                        break
-                    agg_dem |= out_dem
+                        in_d, _ = _nd_transpose(out_dem, c_st_sh, inv_p)
+                    for k_idx in range(i_st_sz):
+                        if in_d[k_idx]:
+                            agg_dem[k_idx] = 1
                 elif op_c == "slice":
                     if c_sym != i_sym or c_ax != i_ax:
                         all_live = True
@@ -736,15 +882,25 @@ def _compute_structural_sparsity_masks(
                     if i_ax is not None and int(ranges_s[i_ax][0]) != 0:
                         all_live = True
                         break
-                    sl = tuple(
-                        slice(int(s0), int(s1))
+                    st_ranges = [
+                        (int(s0), int(s1))
                         for ax, (s0, s1) in enumerate(ranges_s)
                         if ax != i_ax
-                    )
-                    src_d = (
-                        out_dem if out_dem is not None else np.ones(c_st_sh, dtype=bool)
-                    )
-                    agg_dem[sl] |= src_d
+                    ]
+                    src_d = out_dem if out_dem is not None else [1] * c_st_sz
+                    in_st = _nd_strides(i_st_sh)
+                    out_st = _nd_strides(c_st_sh)
+                    rank_s = len(c_st_sh)
+                    for flat_c in range(c_st_sz):
+                        if not src_d[flat_c]:
+                            continue
+                        rem = flat_c
+                        dst_flat = 0
+                        for ax in range(rank_s):
+                            cc = rem // out_st[ax]
+                            rem -= cc * out_st[ax]
+                            dst_flat += (cc + st_ranges[ax][0]) * in_st[ax]
+                        agg_dem[dst_flat] = 1
                 elif op_c in ("gather", "indexed_gather"):
                     ax_g = int(nd_c.attrs["axis"])
                     positions_g = nd_c.attrs.get("positions")
@@ -758,17 +914,24 @@ def _compute_structural_sparsity_masks(
                         all_live = True
                         break
                     st_ax_g = ax_g - (1 if i_ax is not None and ax_g > i_ax else 0)
-                    src_d = (
-                        out_dem if out_dem is not None else np.ones(c_st_sh, dtype=bool)
+                    src_d = out_dem if out_dem is not None else [1] * c_st_sz
+                    outer_g = math.prod(i_st_sh[:st_ax_g]) if st_ax_g > 0 else 1
+                    inner_g = (
+                        math.prod(i_st_sh[st_ax_g + 1 :])
+                        if st_ax_g + 1 < len(i_st_sh)
+                        else 1
                     )
-                    for o_k, s_p in enumerate(positions_g):
-                        p_i = int(s_p)
-                        if 0 <= p_i < i_st_sh[st_ax_g]:
-                            o_sl: list[typing.Any] = [slice(None)] * len(c_st_sh)
-                            o_sl[st_ax_g] = o_k
-                            i_sl: list[typing.Any] = [slice(None)] * len(i_st_sh)
-                            i_sl[st_ax_g] = p_i
-                            agg_dem[tuple(i_sl)] |= src_d[tuple(o_sl)]
+                    dim_in_g = i_st_sh[st_ax_g]
+                    dim_out_g = c_st_sh[st_ax_g]
+                    for o_i in range(outer_g):
+                        for o_k, s_p in enumerate(positions_g):
+                            p_i = int(s_p)
+                            if 0 <= p_i < dim_in_g:
+                                src_base = (o_i * dim_out_g + o_k) * inner_g
+                                dst_base = (o_i * dim_in_g + p_i) * inner_g
+                                for k_in in range(inner_g):
+                                    if src_d[src_base + k_in]:
+                                        agg_dem[dst_base + k_in] = 1
                 elif op_c == "scatter_add":
                     ax_sc = int(nd_c.attrs["axis"])
                     positions_sc = nd_c.attrs.get("positions")
@@ -782,9 +945,12 @@ def _compute_structural_sparsity_masks(
                     ):
                         all_live = True
                         break
+                    assert out_dem is not None
                     st_ax_sc = ax_sc - (1 if i_ax is not None and ax_sc > i_ax else 0)
-                    pos_sc = [int(p) for p in positions_sc]
-                    agg_dem |= np.take(out_dem, pos_sc, axis=st_ax_sc)
+                    in_d, _ = _nd_take(out_dem, c_st_sh, positions_sc, st_ax_sc)
+                    for k_idx in range(i_st_sz):
+                        if in_d[k_idx]:
+                            agg_dem[k_idx] = 1
                 elif (
                     op_c == "runtime_indexed_select"
                     and len(st_c.inputs) == 2
@@ -803,15 +969,20 @@ def _compute_structural_sparsity_masks(
                         1 if i_ax is not None and sel_axes[0] > i_ax else 0
                     )
                     dim_sel = i_st_sh[st_ax_sel]
-                    valid_idx = sorted(
+                    valid_set = {
                         d_idx
                         for d_idx in static_int_sets[map_s]
                         if 0 <= d_idx < dim_sel
-                    )
-                    if valid_idx:
-                        i_sl = [slice(None)] * len(i_st_sh)
-                        i_sl[st_ax_sel] = valid_idx
-                        agg_dem[tuple(i_sl)] = True
+                    }
+                    if valid_set:
+                        inner_sel = (
+                            math.prod(i_st_sh[st_ax_sel + 1 :])
+                            if st_ax_sel + 1 < len(i_st_sh)
+                            else 1
+                        )
+                        for k_idx in range(i_st_sz):
+                            if ((k_idx // inner_sel) % dim_sel) in valid_set:
+                                agg_dem[k_idx] = 1
                 elif op_c == "concat":
                     ax_cc = int(nd_c.attrs["axis"])
                     if (
@@ -822,14 +993,22 @@ def _compute_structural_sparsity_masks(
                     ):
                         all_live = True
                         break
+                    assert out_dem is not None
                     st_ax_cc = ax_cc - (1 if i_ax is not None and ax_cc > i_ax else 0)
                     cur_off = 0
                     for ch_cc in st_c.inputs:
                         ext_cc = int(sym_shapes[ch_cc][ax_cc].factor)
                         if ch_cc == i:
-                            c_sl: list[typing.Any] = [slice(None)] * len(c_st_sh)
-                            c_sl[st_ax_cc] = slice(cur_off, cur_off + ext_cc)
-                            agg_dem |= out_dem[tuple(c_sl)]
+                            sl_ranges = [
+                                (cur_off, cur_off + ext_cc)
+                                if ax == st_ax_cc
+                                else (0, c_st_sh[ax])
+                                for ax in range(len(c_st_sh))
+                            ]
+                            in_d, _ = _nd_slice(out_dem, c_st_sh, sl_ranges)
+                            for k_idx in range(i_st_sz):
+                                if in_d[k_idx]:
+                                    agg_dem[k_idx] = 1
                         cur_off += ext_cc
                 else:
                     all_live = True
@@ -837,8 +1016,8 @@ def _compute_structural_sparsity_masks(
             except (ValueError, KeyError, IndexError, TypeError):
                 all_live = True
                 break
-        if not all_live and not bool(np.all(agg_dem)):
-            demand_masks[i] = (i_sym, i_ax, agg_dem)
+        if not all_live and not all(agg_dem):
+            demand_masks[i] = (i_sym, i_ax, i_st_sh, agg_dem)
 
     return struct_masks, demand_masks
 
@@ -1015,15 +1194,16 @@ def _try_emit_warp_2d_matmul(
         )
         if k_nt <= 32:
             # Resolve optional backward output demand mask (M, N) to skip dead dot products.
-            nt_dmask = None
+            nt_dmask: list[list[int]] | None = None
             if demand_masks and s in demand_masks and m_mm <= 32 and n_mm <= 32:
-                _dsym, _dax, _darr = demand_masks[s]
-                if (
-                    _dsym is None or (_dsym == reg_sym and _dax == 0)
-                ) and _darr.size == m_mm * n_mm:
-                    _dm2 = _darr.reshape(m_mm, n_mm)
-                    if int(_dm2.sum()) <= int(0.75 * m_mm * n_mm):
-                        nt_dmask = _dm2
+                _dsym, _dax, _dsh, _dvals = demand_masks[s]
+                if (_dsym is None or (_dsym == reg_sym and _dax == 0)) and len(
+                    _dvals
+                ) == m_mm * n_mm:
+                    if sum(_dvals) <= int(0.75 * m_mm * n_mm):
+                        nt_dmask = [
+                            _dvals[r * n_mm : (r + 1) * n_mm] for r in range(m_mm)
+                        ]
             a_ld_raw = _mm_load_2d(
                 a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt
             )
@@ -1047,7 +1227,7 @@ def _try_emit_warp_2d_matmul(
                     row_blocks: list[str] = []
                     for am_i in range(m_mm):
                         live_bns = [
-                            bn_i for bn_i in range(n_mm) if bool(nt_dmask[am_i, bn_i])
+                            bn_i for bn_i in range(n_mm) if bool(nt_dmask[am_i][bn_i])
                         ]
                         stores_am = _mm_stores(
                             "static_cast<unsigned int>(l_lane)", row_expr=f"{am_i}u"
@@ -1105,7 +1285,7 @@ def _try_emit_warp_2d_matmul(
                     col_blocks: list[str] = []
                     for bn_i in range(n_mm):
                         live_ams = [
-                            am_i for am_i in range(m_mm) if bool(nt_dmask[am_i, bn_i])
+                            am_i for am_i in range(m_mm) if bool(nt_dmask[am_i][bn_i])
                         ]
                         stores_bn = _mm_stores(
                             f"{bn_i}u", row_expr="static_cast<unsigned int>(l_lane)"
@@ -1350,7 +1530,7 @@ def _try_emit_warp_2d_matmul(
                     in1_mm,
                 )
         # Resolve compile-time structural zero/one mask for op(A)[M, K] when available.
-        a_sp_mask = None
+        a_sp_mask: list[list[int]] | None = None
         a_sp_nnz = m_mm * k_nn
         if a_ch_nn is not None and struct_masks and m_mm <= 16 and 4 <= k_nn <= 28:
             _cand_m = (
@@ -1359,17 +1539,21 @@ def _try_emit_warp_2d_matmul(
                 else struct_masks.get(a_ch_nn)
             )
             if _cand_m is not None:
-                _msym, _maxis, _marr = _cand_m
-                if (
-                    (_msym is None) or (_msym == reg_sym and _maxis == 0)
-                ) and _marr.size == m_mm * k_nn:
-                    _m2d = (
-                        _marr.reshape(k_nn, m_mm).T
-                        if a_trans_nn
-                        else _marr.reshape(m_mm, k_nn)
-                    )
-                    _nnz = int((_m2d != _SP_ZERO).sum())
-                    _nones = int((_m2d == _SP_ONE).sum())
+                _msym, _maxis, _msh, _mvals = _cand_m
+                if ((_msym is None) or (_msym == reg_sym and _maxis == 0)) and len(
+                    _mvals
+                ) == m_mm * k_nn:
+                    if a_trans_nn:
+                        _m2d = [
+                            [_mvals[bk * m_mm + am] for bk in range(k_nn)]
+                            for am in range(m_mm)
+                        ]
+                    else:
+                        _m2d = [
+                            _mvals[am * k_nn : (am + 1) * k_nn] for am in range(m_mm)
+                        ]
+                    _nnz = sum(1 for row in _m2d for v in row if v != _SP_ZERO)
+                    _nones = sum(1 for row in _m2d for v in row if v == _SP_ONE)
                     if _nnz <= int(0.75 * m_mm * k_nn) or _nones >= 1:
                         a_sp_mask = _m2d
                         a_sp_nnz = _nnz
@@ -1409,9 +1593,9 @@ def _try_emit_warp_2d_matmul(
                     ok_sp_emit = True
                     for am_i in range(m_mm):
                         nz_terms = [
-                            (bk_i, int(a_sp_mask[am_i, bk_i]))
+                            (bk_i, int(a_sp_mask[am_i][bk_i]))
                             for bk_i in range(k_nn)
-                            if int(a_sp_mask[am_i, bk_i]) != _SP_ZERO
+                            if int(a_sp_mask[am_i][bk_i]) != _SP_ZERO
                         ]
                         stores_am = _mm_stores("col", row_expr=f"{am_i}u")
                         if not nz_terms:
