@@ -139,8 +139,12 @@ def _cuda_sym_expr(
     dim: SymDim, sym_ids: typing.Mapping[str, int], *, use_i32: bool = False
 ) -> str:
     if dim.sym is None:
-        return f"{dim.factor}" if use_i32 else f"{dim.factor}LL"
+        return f"{dim.factor}u" if use_i32 else f"{dim.factor}LL"
     sid = sym_ids[dim.sym]
+    if use_i32:
+        if dim.factor == 1:
+            return f"static_cast<unsigned int>(sym{sid})"
+        return f"({dim.factor}u * static_cast<unsigned int>(sym{sid}))"
     if dim.factor == 1:
         return f"sym{sid}"
     return f"({dim.factor}LL * sym{sid})"
