@@ -156,7 +156,9 @@ def _evaluate(
         if op in ("log", "power") and np.any(value <= 0):
             raise ValueError(f"tensor {op} domain requires strictly positive input")
         if op == "log1p" and np.any(value <= -1):
-            raise ValueError("tensor log1p domain requires input strictly greater than -1")
+            raise ValueError(
+                "tensor log1p domain requires input strictly greater than -1"
+            )
         if op == "sqrt" and np.any(value < 0):
             raise ValueError("tensor sqrt domain requires nonnegative input")
         if op == "power":

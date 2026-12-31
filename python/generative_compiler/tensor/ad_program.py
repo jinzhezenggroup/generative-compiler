@@ -3434,9 +3434,7 @@ def hessian_program(
     var_tuple = tuple(diff_vars)
     if not var_tuple or len(set(var_tuple)) != len(var_tuple):
         raise ValueError("diff_vars must be a non-empty sequence of unique input names")
-    input_nodes = {
-        nd.attrs["name"]: nd for nd in primal.live_nodes if nd.op == "input"
-    }
+    input_nodes = {nd.attrs["name"]: nd for nd in primal.live_nodes if nd.op == "input"}
     for var in var_tuple:
         if var not in input_nodes:
             raise ValueError(f"differentiable input {var!r} not found in Program")
@@ -3475,9 +3473,7 @@ def hessian_program(
     # If a 1st derivative is constant (or independent of some vj in sub_vars),
     # emit an exact scalar zero for the missing entries instead of failing in
     # transpose_program with "unknown input".
-    v1_live_inputs = {
-        nd.attrs["name"] for nd in v1_prog.live_nodes if nd.op == "input"
-    }
+    v1_live_inputs = {nd.attrs["name"] for nd in v1_prog.live_nodes if nd.op == "input"}
     hess_pairs: dict[tuple[str, str], Node] = {}
     for i, vi in enumerate(var_tuple):
         sub_vars = var_tuple[i:]
@@ -3553,4 +3549,3 @@ def hessian_program(
     if canonicalize_powers:
         return canonicalize_rational_powers(fused)
     return optimize(fused)
-

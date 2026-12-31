@@ -3515,4 +3515,3 @@ def canonicalize_rational_powers(
         provenance=program.provenance,
     )
     return optimize(rebuilt)
-

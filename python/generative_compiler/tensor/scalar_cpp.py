@@ -278,7 +278,9 @@ def _schedule_min_register(
     is_temp = {
         nd: (
             nd.op != "input"
-            and not (inline_constants and nd.op == "constant" and nd not in output_nodes)
+            and not (
+                inline_constants and nd.op == "constant" and nd not in output_nodes
+            )
         )
         for nd in emitted_nodes
     }
@@ -317,9 +319,7 @@ def _schedule_min_register(
         if not is_temp[nd]:
             return (0, 0, 0, canon_pos[nd])
         # Count how many currently live temporaries this node is the LAST consumer of.
-        freed = sum(
-            1 for d in eff_deps[nd] if d in live_temps and rem_uses[d] == 1
-        )
+        freed = sum(1 for d in eff_deps[nd] if d in live_temps and rem_uses[d] == 1)
         # Net change in live temporaries (lower is better): +1 for nd minus freed.
         delta_live = 1 - freed
         return (1, delta_live, su_need[nd], canon_pos[nd])
@@ -644,7 +644,11 @@ def emit_scalar_cpp(
                     r_ch = resolve(ch)
                     if Fraction(*cf) != 0 and r_ch not in known_zero:
                         stack.append(r_ch)
-            elif cur.op == "scaled_bilinear" and direct_scaled_bilinear and simplify_bounded:
+            elif (
+                cur.op == "scaled_bilinear"
+                and direct_scaled_bilinear
+                and simplify_bounded
+            ):
                 a_n, b_n, c_n, d_n, e_n, f_n = (resolve(ch) for ch in cur.inputs)
                 if not (a_n in known_zero or b_n in known_zero):
                     stack.extend((a_n, b_n))
@@ -732,9 +736,7 @@ def emit_scalar_cpp(
                     if _scalar_constant(f_n) is None:
                         denom_div_count[f_n] = denom_div_count.get(f_n, 0) + 1
 
-    recip_targets: set[Node] = {
-        nd for nd, cnt in denom_div_count.items() if cnt >= 2
-    }
+    recip_targets: set[Node] = {nd for nd, cnt in denom_div_count.items() if cnt >= 2}
     emitted_recip: dict[Node, str] = {}
     emitted_recip2: dict[Node, str] = {}
 
@@ -813,9 +815,7 @@ def emit_scalar_cpp(
                 if not (simplify_bounded and (c_n in known_zero or d_n in known_zero)):
                     _mark_ref(c_n)
                     _mark_ref(d_n)
-                use_sq = (
-                    e_n is f_n and e_n in recip_targets and e_n in denom_sq_needed
-                )
+                use_sq = e_n is f_n and e_n in recip_targets and e_n in denom_sq_needed
                 use_pair = (
                     not use_sq
                     and (e_n in recip_targets or const_recip_literal(e_n) is not None)
@@ -1130,12 +1130,14 @@ def emit_scalar_cpp(
                         if deduplicate_checks:
                             needed_dens: list[Node] = []
                             for d_nd in (e_node, f_node):
-                                if d_nd not in proved_nonzero and d_nd not in needed_dens:
+                                if (
+                                    d_nd not in proved_nonzero
+                                    and d_nd not in needed_dens
+                                ):
                                     needed_dens.append(d_nd)
                             if needed_dens:
                                 cond = " || ".join(
-                                    f"{ref(d_nd)} == {zero_lit}"
-                                    for d_nd in needed_dens
+                                    f"{ref(d_nd)} == {zero_lit}" for d_nd in needed_dens
                                 )
                                 lines.append(f"  if ({cond}) return false;")
                                 proved_nonzero.update(needed_dens)
@@ -1234,7 +1236,9 @@ def emit_scalar_cpp(
                     for setup_line in setup_lines:
                         lines.append(f"  {setup_line}")
                 else:
-                    expression = f"{math_fn('pow')}({child}, {literal(attrs['exponent'])})"
+                    expression = (
+                        f"{math_fn('pow')}({child}, {literal(attrs['exponent'])})"
+                    )
             else:
                 expression = f"{math_fn(node.op)}({child})"
             lines.append(f"  const {scalar_type} {name} = {expression};")
@@ -1318,14 +1322,14 @@ def emit_scalar_pointwise_kernel(
 
     prepared = prepare_for_backend(program, "scalar")
     in_names = (
-        tuple(sorted({nd.attrs["name"] for nd in prepared.live_nodes if nd.op == "input"}))
+        tuple(
+            sorted({nd.attrs["name"] for nd in prepared.live_nodes if nd.op == "input"})
+        )
         if input_order is None
         else tuple(input_order)
     )
     out_names = (
-        tuple(sorted(prepared.outputs))
-        if output_order is None
-        else tuple(output_order)
+        tuple(sorted(prepared.outputs)) if output_order is None else tuple(output_order)
     )
     n_in = len(in_names)
     n_out = len(out_names)
@@ -1348,12 +1352,8 @@ def emit_scalar_pointwise_kernel(
         out_writes = [f"out_{i}[k] = o_{i};" for i in range(n_out)]
         nan_writes = [f"out_{i}[k] = {nan_lit};" for i in range(n_out)]
     else:
-        in_params = (
-            [f"const {scalar_type}* __restrict__ in_buf"] if n_in > 0 else []
-        )
-        out_params = (
-            [f"{scalar_type}* __restrict__ out_buf"] if n_out > 0 else []
-        )
+        in_params = [f"const {scalar_type}* __restrict__ in_buf"] if n_in > 0 else []
+        out_params = [f"{scalar_type}* __restrict__ out_buf"] if n_out > 0 else []
         in_args = [f"in_buf[{i} * n_pts + k]" for i in range(n_in)]
         out_writes = [f"out_buf[{i} * n_pts + k] = o_{i};" for i in range(n_out)]
         nan_writes = [f"out_buf[{i} * n_pts + k] = {nan_lit};" for i in range(n_out)]
@@ -1377,9 +1377,7 @@ def emit_scalar_pointwise_kernel(
             *(f"      {w}" for w in out_writes),
             "    }"
             + (
-                " else {\n"
-                + "\n".join(f"      {w}" for w in nan_writes)
-                + "\n    }"
+                " else {\n" + "\n".join(f"      {w}" for w in nan_writes) + "\n    }"
                 if poison_nan_on_failure
                 else ""
             ),
@@ -1402,7 +1400,9 @@ def emit_scalar_pointwise_kernel(
         + (
             [*(f"in_{i}" for i in range(n_in)), *(f"out_{i}" for i in range(n_out))]
             if layout == "soa"
-            else ([*(["in_buf"] if n_in > 0 else []), *(["out_buf"] if n_out > 0 else [])])
+            else (
+                [*(["in_buf"] if n_in > 0 else []), *(["out_buf"] if n_out > 0 else [])]
+            )
         )
     )
     body = [
@@ -1415,9 +1415,7 @@ def emit_scalar_pointwise_kernel(
         *(f"      {w}" for w in out_writes),
         "    }"
         + (
-            " else {\n"
-            + "\n".join(f"      {w}" for w in nan_writes)
-            + "\n    }"
+            " else {\n" + "\n".join(f"      {w}" for w in nan_writes) + "\n    }"
             if poison_nan_on_failure
             else ""
         ),

@@ -38,7 +38,9 @@ from generative_compiler.tensor import (
 from generative_compiler.tensor.scalar_cpp import measure_peak_live_vars
 
 
-def _compile_so(tmp_path: Path, name: str, source: str, extra_flags: list[str] | None = None) -> Path:
+def _compile_so(
+    tmp_path: Path, name: str, source: str, extra_flags: list[str] | None = None
+) -> Path:
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
@@ -92,16 +94,22 @@ def test_expm1_and_log1p_native_ir_accuracy_and_ad() -> None:
     np.testing.assert_allclose(jvp_out["e"], math.exp(0.35) * 1.7, rtol=1e-14)
     np.testing.assert_allclose(jvp_out["l"], 1.7 / 1.35, rtol=1e-14)
 
-    vjp_out = vjp(prog, {"x": x_val}, {"e": np.array(2.0), "l": np.array(3.0)}).input_cotangents
+    vjp_out = vjp(
+        prog, {"x": x_val}, {"e": np.array(2.0), "l": np.array(3.0)}
+    ).input_cotangents
     np.testing.assert_allclose(
         vjp_out["x"], 2.0 * math.exp(0.35) + 3.0 / 1.35, rtol=1e-14
     )
 
     # 2nd-order Hessian via hessian_program.
-    obj = Program({"f": add(expm1(input_tensor("x", sp)), log1p(input_tensor("x", sp)))})
+    obj = Program(
+        {"f": add(expm1(input_tensor("x", sp)), log1p(input_tensor("x", sp)))}
+    )
     hess = hessian_program(obj, "f", ("x",))
     h_out = execute(hess, {"x": x_val}).outputs
-    np.testing.assert_allclose(h_out["f"], math.expm1(0.35) + math.log1p(0.35), rtol=1e-14)
+    np.testing.assert_allclose(
+        h_out["f"], math.expm1(0.35) + math.log1p(0.35), rtol=1e-14
+    )
     np.testing.assert_allclose(h_out["v_x"], math.exp(0.35) + 1.0 / 1.35, rtol=1e-14)
     np.testing.assert_allclose(
         h_out["v2_x_x"], math.exp(0.35) - 1.0 / (1.35 * 1.35), rtol=1e-14
@@ -126,9 +134,7 @@ def test_canonicalize_rational_powers_and_prune_scaled_bilinear() -> None:
         assert Fraction(*nd.attrs["exponent"]) == Fraction(1, 3)
 
     # Also test canonicalize_rational_powers directly on q=6 exponent.
-    p6 = canonicalize_rational_powers(
-        Program({"out": power(x, Fraction(-5, 6))})
-    )
+    p6 = canonicalize_rational_powers(Program({"out": power(x, Fraction(-5, 6))}))
     val = execute(p6, {"x": np.array(2.3)}).outputs["out"]
     np.testing.assert_allclose(val, 2.3 ** (-5.0 / 6.0), rtol=1e-14)
 
@@ -149,8 +155,12 @@ def test_canonicalize_rational_powers_and_prune_scaled_bilinear() -> None:
     h = 1.0e-5
     got = execute(hess, {"x": np.array(xv), "y": np.array(yv)}).outputs
     primal_p = Program({"f": expr})
+
     def _eval(a: float, b: float) -> float:
-        return float(execute(primal_p, {"x": np.array(a), "y": np.array(b)}).outputs["f"])
+        return float(
+            execute(primal_p, {"x": np.array(a), "y": np.array(b)}).outputs["f"]
+        )
+
     fd_x = (_eval(xv + h, yv) - _eval(xv - h, yv)) / (2 * h)
     fd_y = (_eval(xv, yv + h) - _eval(xv, yv - h)) / (2 * h)
     fd_xx = (_eval(xv + h, yv) - 2 * _eval(xv, yv) + _eval(xv - h, yv)) / (h * h)
@@ -179,7 +189,11 @@ def _trace_pbe_like_xc() -> Program:
         w = n6 / (n6 + Fraction(1, 10**26))
         rs = xp.pow(Fraction(3, 12) / n_pos, Fraction(1, 3))
         rtrs = xp.sqrt(rs)
-        q1 = Fraction(2, 10) * rtrs * (Fraction(75, 10) + rtrs * (Fraction(35, 10) + rtrs))
+        q1 = (
+            Fraction(2, 10)
+            * rtrs
+            * (Fraction(75, 10) + rtrs * (Fraction(35, 10) + rtrs))
+        )
         ec0 = -Fraction(2, 10) * (1 + Fraction(2, 10) * rs) * xp.log1p(1 / q1)
         s2 = w * (sigma * (rs / n_pos) * (rs / n_pos))
         fx = 1 + (Fraction(22, 100) * s2) / (1 + Fraction(27, 100) * s2)
@@ -439,7 +453,9 @@ def test_review_edge_cases_underflow_linear_hessian_subnormals_and_const_kernel(
         {
             "a": divide(x, constant(3)),
             "b": add(dead_div, divide(constant(1), y)),
-            "c": scaled_bilinear(x, y, constant(0), constant(0), constant(3), constant(3)),
+            "c": scaled_bilinear(
+                x, y, constant(0), constant(0), constant(3), constant(3)
+            ),
         }
     )
     rc_src = emit_scalar_cpp(
@@ -512,7 +528,10 @@ def test_emit_scalar_pointwise_kernel_cpu_and_cuda_syntax(
     )
     assert "__device__ __forceinline__ bool eval_cuda_point(" in cuda_src
     assert "__global__ __launch_bounds__(128, 2) void eval_cuda_kernel(" in cuda_src
-    assert "std::" not in cuda_src.split("eval_cuda_point(")[1].split("eval_cuda_kernel")[0]
+    assert (
+        "std::"
+        not in cuda_src.split("eval_cuda_point(")[1].split("eval_cuda_kernel")[0]
+    )
 
     # Compile and run the CPU grid kernel with -Wall -Wextra -Wpedantic -Werror.
     if layout == "soa":
@@ -534,7 +553,9 @@ extern "C" void run_grid(std::int64_t n, const double* in_buf, double* out_buf) 
     )
     lib = ct.CDLL(str(so))
     xs = np.array([0.1, 1e-12, 0.5, 0.2], dtype=np.float64)
-    ys = np.array([0.2, 1e-12, -2.0, 0.4], dtype=np.float64)  # index 2 violates log1p domain
+    ys = np.array(
+        [0.2, 1e-12, -2.0, 0.4], dtype=np.float64
+    )  # index 2 violates log1p domain
     n = len(xs)
     if layout == "soa":
         lib.run_grid.argtypes = [
@@ -569,6 +590,8 @@ extern "C" void run_grid(std::int64_t n, const double* in_buf, double* out_buf) 
         s_out, p_out = out_buf[0], out_buf[1]
 
     for idx in (0, 1, 3):
-        np.testing.assert_allclose(s_out[idx], math.expm1(xs[idx]) + math.log1p(ys[idx]), rtol=1e-14)
+        np.testing.assert_allclose(
+            s_out[idx], math.expm1(xs[idx]) + math.log1p(ys[idx]), rtol=1e-14
+        )
         np.testing.assert_allclose(p_out[idx], xs[idx] * ys[idx], rtol=1e-14)
     assert math.isnan(s_out[2]) and math.isnan(p_out[2])
