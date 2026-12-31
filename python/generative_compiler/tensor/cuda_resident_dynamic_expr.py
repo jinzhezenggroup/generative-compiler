@@ -1583,6 +1583,7 @@ def _emit_step_compute_stmt(
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
                 lowp_is_bf16=lowp_is_bf16,
+                force_i32=force_i32,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1629,6 +1630,7 @@ def _emit_step_compute_stmt(
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
                 lowp_is_bf16=lowp_is_bf16,
+                force_i32=force_i32,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1668,6 +1670,7 @@ def _emit_step_compute_stmt(
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
+            force_i32=force_i32,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )
@@ -1733,6 +1736,7 @@ def _emit_step_compute_stmt(
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
+            force_i32=force_i32,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )
@@ -1808,6 +1812,7 @@ def _emit_step_compute_stmt(
                     smem_inlines=smem_inlines,
                     fp16_dyn_steps=fp16_dyn_steps,
                     lowp_is_bf16=lowp_is_bf16,
+                    force_i32=force_i32,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
