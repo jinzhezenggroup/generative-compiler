@@ -451,10 +451,14 @@ def test_backward_demand_mask_elides_dead_nt_dot_products() -> None:
         prefix="tc2b_",
     )
     src = bundle.cuda_source
-    assert "static constexpr uint8_t kBns[2] = {0, 1};" in src
-    assert "static constexpr uint8_t kBns[1] = {2};" in src
-    assert "static constexpr uint8_t kBns[1] = {3};" in src
+    # Block-grouped demand-masked NT loads each live column group once into bg_*
+    # and computes only the 6 live dot products (4 in 2x2 group + 1 + 1), never
+    # spilling full b_reg[4] or computing dead off-diagonal entries.
+    assert "const float bg_0 =" in src
+    assert "const float bg_1 =" in src
+    assert "const float bg_2 =" not in src
     assert "float b_reg[" not in src
+    assert src.count("__shfl_xor_sync(node_mask, acc_") == 6 * 5
 
 
 def test_dynk_gemm_b_operand_concat_prologue_fusion() -> None:
@@ -653,3 +657,79 @@ def test_slice_concat_multi_child_and_nd_concat_gemm_elision() -> None:
     # N-D axis-1 concat(a, b) is elided into split sub-GEMMs (no concat kernel emitted).
     assert "cc_0" not in bundle.cuda_source
     assert "cublasGemmEx(" in bundle.cuda_source
+
+
+def test_nodelocal_warp_coop_small_reduce_and_inplace_smem_reuse() -> None:
+    """Verify NodeLocal emits 32-lane warp-cooperative reductions for 1<inner<=8
+    and reuses SMEM slots in-place for lane-preserving final-consumer pointwise ops."""
+    import re
+
+    from generative_compiler.tensor.ir import reduce_sum
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 4, 32), dtype="float32")
+    y = tr.register_input("y", (16, 4, 32), dtype="float32")
+    # Force two 128-float SMEM intermediates (via cross-lane reduces/products)
+    # followed by a lane-preserving add that reuses the dying 128-float slot in-place.
+    a = tr.tanh(tr.add(x, 1.0))
+    b = tr.tanh(tr.add(y, 2.0))
+    s = tr.add(a, b)
+    r = reduce_sum(s.node, (2,))  # (E, 4) from (E, 4, 32) -> inner=4, red_end=32
+    # Also force both a and b to stay live until s via separate reductions.
+    ra = reduce_sum(a.node, (2,))
+    rb = reduce_sum(b.node, (2,))
+    prog = Program({"r": r, "ra": ra, "rb": rb, "s": s.node})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "y": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        prefix="tm3_",
+    )
+    src = bundle.cuda_source
+    # Warp-cooperative small-output reduction uses 32-lane red_r loop + __shfl_xor_sync.
+    assert "for (unsigned int out_j = 0; out_j < 4u; ++out_j)" in src
+    assert "for (int red_r = l_lane; red_r < 32; red_r += 32)" in src
+    # In-place SMEM reuse keeps SMEM peak <= 256 floats (2x128) instead of 384 (3x128).
+    sm_sizes = [int(m) for m in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src)]
+    assert sm_sizes and max(sm_sizes) <= 256
+
+
+def test_vectorized_rscatter_csr_v4_and_bf162_rscatter_seg() -> None:
+    """Verify wide BF16 E->N scatters emit lock-free uint2/float4 rscatter_csr_v4
+    and bf162-vectorized rscatter_seg fallback."""
+    from generative_compiler.tensor.ir import runtime_indexed_scatter_add
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 256), dtype="float32")
+    w = tr.register_input("w", (256, 256), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (16,), dtype="int64")
+    src_idx = tr.register_input("src_idx", (16,), dtype="int64")
+
+    h = einsum("ek,kn->en", x.node, w.node)
+    h_act = tr.tanh(tr.add(tr.asarray(h), 0.1)) if False else h
+    n_idx = Index("node", IndexSpace("_array_extent_4", "matrix", 4))
+    sc_dst = runtime_indexed_scatter_add(
+        h_act, ((0, dst_idx.node),), (n_idx, h_act.spec.indices[1])
+    )
+    sc_src = runtime_indexed_scatter_add(
+        h_act, ((0, src_idx.node),), (n_idx, h_act.spec.indices[1])
+    )
+    prog = Program({"sc_dst": sc_dst, "sc_src": sc_src})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "dst_idx": {0: "E"}, "src_idx": {0: "E"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N", "src_idx": "N"},
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tm4_",
+    )
+    src = bundle.cuda_source
+    assert "_rscatter_csr_v4(" in src
+    assert "__bfloat1622float2(" in src
+    assert "float4* __restrict__ dp" in src
+    assert "const int32_t* __restrict__ d_skip_flag," in src
