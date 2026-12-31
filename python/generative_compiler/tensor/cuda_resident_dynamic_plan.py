@@ -1385,10 +1385,14 @@ def _plan_node_local_regions(
     max_smem_floats: int = 2560,
     step_dep_overrides: typing.Mapping[int, tuple[int, ...]] | None = None,
     no_inline_steps: frozenset[int] = frozenset(),
+    inline_mma_steps: frozenset[int] = frozenset(),
+    inline_mma_max_smem_floats: int = 0,
+    inline_mma_single_max_smem_floats: int = 0,
 ) -> list[_NodeLocalRegion]:
     """Partition maximal contiguous node-local step chains into fused GPU regions."""
     eligible = [
-        _is_node_local_step(
+        (i in inline_mma_steps)
+        or _is_node_local_step(
             plan, i, sym_shapes, uniform_constants, absorbed, gemm_steps, node_sym
         )
         for i in range(len(plan.steps))
@@ -1457,14 +1461,17 @@ def _plan_node_local_regions(
             s0 = chain[idx]
             w0 = int(_sym_product(sym_shapes[s0]).factor)
             if (
-                w0 >= 16
+                s0 not in inline_mma_steps
+                and w0 >= 16
                 and (w0 % 4 == 0)
                 and _is_pure_vec_ew_step(plan, s0, sym_shapes, w0, node_sym)
             ):
                 ew_group = [s0]
                 j = idx + 1
-                while j < len(chain) and _is_pure_vec_ew_step(
-                    plan, chain[j], sym_shapes, w0, node_sym
+                while (
+                    j < len(chain)
+                    and chain[j] not in inline_mma_steps
+                    and _is_pure_vec_ew_step(plan, chain[j], sym_shapes, w0, node_sym)
                 ):
                     ew_group.append(chain[j])
                     j += 1
@@ -1490,11 +1497,13 @@ def _plan_node_local_regions(
                 # so it gets the 128-bit float4 kernel, while keeping 1-step normalizations
                 # (e.g. width 144) fused inside the SMEM subgraph to avoid HBM round-trips.
                 if (
-                    wj >= 128
+                    sj not in inline_mma_steps
+                    and wj >= 128
                     and (wj % 4 == 0)
                     and _is_pure_vec_ew_step(plan, sj, sym_shapes, wj, node_sym)
                     and (
                         j + 1 < len(chain)
+                        and chain[j + 1] not in inline_mma_steps
                         and _is_pure_vec_ew_step(
                             plan, chain[j + 1], sym_shapes, wj, node_sym
                         )
@@ -1517,7 +1526,13 @@ def _plan_node_local_regions(
                     step_dep_overrides=step_dep_overrides,
                     no_inline_steps=no_inline_steps,
                 )
-                if smem_sz > max_smem_floats:
+                cand_has_mma = any(s in inline_mma_steps for s in cand)
+                smem_cap = (
+                    inline_mma_max_smem_floats
+                    if (cand_has_mma and inline_mma_max_smem_floats > 0)
+                    else max_smem_floats
+                )
+                if smem_sz > smem_cap:
                     break
                 grp = cand
                 j += 1
@@ -1525,11 +1540,84 @@ def _plan_node_local_regions(
             idx = j
 
         for grp in sub_chains:
+            # Strip unfused leading/trailing inline MMA steps that have neither
+            # an internal NodeLocal producer nor an internal NodeLocal consumer
+            # (standalone GEMMs belong to cuBLAS; inline MMA only pays off when
+            # it eliminates at least one intermediate HBM round-trip).
+            if inline_mma_steps and any(s in inline_mma_steps for s in grp):
+                # Keep an inline MMA step iff it participates in at least one
+                # internal dependency edge within `grp` AND `grp` contains at
+                # least one non-MMA NodeLocal step.
+                g_non_mma = {s for s in grp if s not in inline_mma_steps}
+                if not g_non_mma:
+                    continue
+                g_set_all = set(grp)
+                keep_mma: set[int] = set()
+                for s_k in grp:
+                    if s_k not in inline_mma_steps:
+                        continue
+                    deps_k = (
+                        step_dep_overrides[s_k]
+                        if (step_dep_overrides and s_k in step_dep_overrides)
+                        else ()
+                    )
+                    has_int_prod = any(d in g_set_all for d in deps_k)
+                    has_int_cons = any(u in g_set_all for u in consumers[s_k])
+                    if has_int_prod or has_int_cons:
+                        keep_mma.add(s_k)
+                if len(keep_mma) < sum(1 for s in grp if s in inline_mma_steps):
+                    # Split around any dropped unfused MMA step to preserve causality.
+                    cur_sub: list[int] = []
+                    for s_k in grp:
+                        if s_k in inline_mma_steps and s_k not in keep_mma:
+                            if cur_sub:
+                                sub_chains.append(cur_sub)
+                                cur_sub = []
+                        else:
+                            cur_sub.append(s_k)
+                    if cur_sub:
+                        sub_chains.append(cur_sub)
+                    continue
+                # Verify SMEM budget for the finalized inline-MMA group.
+                _lim_mma_smf = (
+                    inline_mma_single_max_smem_floats
+                    if (len(keep_mma) == 1 and inline_mma_single_max_smem_floats > 0)
+                    else inline_mma_max_smem_floats
+                )
+                if _lim_mma_smf > 0:
+                    g_ext_chk = frozenset(
+                        s
+                        for s in grp
+                        if s in external_forced
+                        or any(u not in g_set_all for u in consumers[s])
+                    )
+                    _, sm_chk, _, _ = _pack_smem_intervals(
+                        grp,
+                        plan,
+                        sym_shapes,
+                        g_ext_chk,
+                        step_dep_overrides=step_dep_overrides,
+                        no_inline_steps=no_inline_steps,
+                    )
+                    if sm_chk > _lim_mma_smf:
+                        # Split around every inline MMA step to preserve causality.
+                        cur_sub = []
+                        for s_k in grp:
+                            if s_k in inline_mma_steps:
+                                if cur_sub:
+                                    sub_chains.append(cur_sub)
+                                    cur_sub = []
+                            else:
+                                cur_sub.append(s_k)
+                        if cur_sub:
+                            sub_chains.append(cur_sub)
+                        continue
             # Keep single-step regions for pure vec_ew (128-bit float4 loads/stores)
             # or 3D batched matmuls (warp-cooperative register-tiled Path A/B).
             w0 = int(_sym_product(sym_shapes[grp[0]]).factor)
             is_ew = (
-                w0 >= 16
+                not any(s in inline_mma_steps for s in grp)
+                and w0 >= 16
                 and (w0 % 4 == 0)
                 and all(
                     _is_pure_vec_ew_step(plan, s, sym_shapes, w0, node_sym) for s in grp
@@ -1611,7 +1699,7 @@ def _plan_node_local_regions(
     )
     skipped_since_last = False
     for i, st in enumerate(plan.steps):
-        if i in barriers or i in gemm_steps:
+        if i in barriers or (i in gemm_steps and i not in inline_mma_steps):
             _finalize(cur_chain)
             cur_chain = []
             skipped_since_last = False
@@ -1630,19 +1718,29 @@ def _plan_node_local_regions(
                 chain_set = set(cur_chain)
                 breaks_causal = False
                 reads_chain = False
-                for d in (i, *_collect_virtual_deps(plan, i)):
-                    for ch in plan.steps[d].inputs:
-                        if not plan.steps[ch].virtual:
-                            if ch in chain_set:
-                                reads_chain = True
-                            elif (
-                                ch not in uniform_constants
-                                and plan.steps[ch].node.op not in ("input", "constant")
-                                and ch >= chain_start
-                            ):
-                                breaks_causal = True
-                                break
-                    if breaks_causal:
+                deps_causal = (
+                    step_dep_overrides[i]
+                    if (
+                        i in inline_mma_steps
+                        and step_dep_overrides
+                        and i in step_dep_overrides
+                    )
+                    else tuple(
+                        ch
+                        for d in (i, *_collect_virtual_deps(plan, i))
+                        for ch in plan.steps[d].inputs
+                        if not plan.steps[ch].virtual
+                    )
+                )
+                for ch in deps_causal:
+                    if ch in chain_set:
+                        reads_chain = True
+                    elif (
+                        ch not in uniform_constants
+                        and plan.steps[ch].node.op not in ("input", "constant")
+                        and ch >= chain_start
+                    ):
+                        breaks_causal = True
                         break
                 # When unrelated non-eligible steps (e.g. interleaved ops on another
                 # dynamic symbol) appeared since the previous chain step, fuse `i`

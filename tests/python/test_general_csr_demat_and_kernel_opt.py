@@ -1658,3 +1658,122 @@ def test_batched_slice_gemm_and_target_l2_chunk_sizing() -> None:
     assert "cublasGemmStridedBatchedEx(" in src
     assert "0LL,\n" in src
     assert "2, CUBLAS_COMPUTE_32F" in src
+
+
+def test_nodelocal_inline_mma_budget_fusion_and_training_lowp_tile_keep() -> None:
+    """Verify target-derived inline NodeLocal Tensor-Core MMA absorption and
+    BF16 storage of mutable-weight TileCrossGemm outputs:
+    1) InlineMmaBudget derives CTA SMEM and occupancy limits from CudaTargetInfo.
+    2) Compact static-weight GEMMs (r=1/2, transB=False, and narrow transB=True
+       N<=16) fuse directly inside NodeLocal regions with 8-warp parallel MMA,
+       coalesced uint2 loads, and vectorized bfloat162 stores, while standalone
+       GEMMs and wide transB=True GEMMs remain on cuBLAS.
+    3) Training graphs (mutable static weights) store TileCrossGemm HBM-kept
+       outputs in BF16 instead of FP32.
+    """
+    import numpy as np
+    from generative_compiler.tensor._cuda_dynamic.nodelocal_inline_mma import (
+        InlineMmaBudget,
+    )
+    from generative_compiler.tensor.ir import add, multiply, reshape, tanh
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    # (1) InlineMmaBudget derives per-CTA SMEM limits from CudaTargetInfo.
+    b120 = InlineMmaBudget.from_target(cuda_target_info("sm_120"))
+    b90 = InlineMmaBudget.from_target(cuda_target_info("sm_90"))
+    b80 = InlineMmaBudget.from_target(cuda_target_info("sm_80"))
+    b75 = InlineMmaBudget.from_target(cuda_target_info("sm_75"))
+    assert b120.supported and b90.supported and b80.supported
+    assert not b75.supported
+    assert b120.cta_smem_bytes == 102400 // 4
+    assert b120.single_gemm_cta_smem_bytes == 102400 // 5
+    assert b80.cta_smem_bytes == min(
+        cuda_target_info("sm_80").shared_memory_per_block,
+        cuda_target_info("sm_80").shared_memory_per_sm // 4,
+    )
+    assert b120.max_smem_floats_for(2, 64, single_gemm=True) < b120.max_smem_floats_for(
+        2, 64, single_gemm=False
+    )
+
+    # (2) Multi-GEMM forward (r=2 32x32 + r=1 64x64) + narrow transB=True (64x8)
+    #     fuse into NodeLocal inline MMA; wide transB=True (64x32) stays on cuBLAS.
+    rng = np.random.default_rng(19)
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 2, 32), dtype="float32")
+    x64 = tr.register_input("x64", (16, 64), dtype="float32")
+    w1 = tr.register_input("w1", (32, 32), dtype="float32")
+    w2 = tr.register_input("w2", (64, 64), dtype="float32")
+    w3_t = tr.register_input("w3_t", (8, 64), dtype="float32")
+    w4_t = tr.register_input("w4_t", (32, 64), dtype="float32")
+
+    x_act = tanh(add(x.node, x.node))
+    g1 = einsum("erk,kn->ern", x_act, w1.node)  # r=2, K=32, N=32, transB=0
+    g1_flat = reshape(
+        g1,
+        (
+            x.node.spec.indices[0],
+            Index("w64_im", IndexSpace("_array_extent_64", "matrix", 64)),
+        ),
+    )
+    h1 = tanh(g1_flat)
+    g2 = einsum("ek,kn->en", h1, w2.node)  # r=1, K=64, N=64, transB=0
+    y_fwd = tanh(g2)
+    h_in = tanh(add(x64.node, x64.node))
+    g3 = einsum("ek,nk->en", h_in, w3_t.node)  # r=1, K=64, N=8, transB=1 (absorbed)
+    y_narrow = tanh(g3)
+    g4 = einsum(
+        "ek,nk->en", h_in, w4_t.node
+    )  # r=1, K=64, N=32, transB=1 (kept on cuBLAS)
+    y_wide = tanh(g4)
+
+    prog = Program({"y_fwd": y_fwd, "y_narrow": y_narrow, "y_wide": y_wide})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "x64": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={
+            "w1": rng.standard_normal((32, 32)).astype(np.float32),
+            "w2": rng.standard_normal((64, 64)).astype(np.float32),
+            "w3_t": rng.standard_normal((8, 64)).astype(np.float32),
+            "w4_t": rng.standard_normal((32, 64)).astype(np.float32),
+        },
+        gemm_precision="bf16",
+        prefix="tim_",
+    )
+    src = bundle.cuda_source
+    assert "// inline MMA step" in src
+    assert "transB=0" in src
+    assert "transB=1" in src
+    assert "sm_mma_a[" in src and "sm_mma_w[" in src
+    assert "tim_tile_mma_m16n8k16(" in src
+    # Wide transB=1 (N=32 > 16) stays on cuBLAS.
+    assert "cublasGemmEx(" in src
+
+    # (3) Mutable-weight training TileCrossGemm stores HBM-kept outputs in BF16.
+    tr_t = ArrayApiTracer()
+    xt = tr_t.register_input("x", (16, 32), dtype="float32")
+    dyt = tr_t.register_input("dy", (16, 32), dtype="float32")
+    wt1 = tr_t.register_input("w1", (32, 64), dtype="float32")
+    wt2 = tr_t.register_input("w2", (64, 32), dtype="float32")
+    zt = tr_t.matmul(xt, wt1)
+    ht = tr_t.tanh(zt)
+    yt = tr_t.matmul(ht, wt2)
+    dy_eff = tr_t.multiply(yt, dyt)
+    dh = einsum("ek,nk->en", dy_eff.node, wt2.node)
+    dz = multiply(dh, tr_t.subtract(1.0, tr_t.multiply(ht, ht)).node)
+    dx = einsum("ek,nk->en", dz, wt1.node)
+    dw2 = tr_t.tensordot(ht, dy_eff, axes=([0], [0]))
+    prog_t = Program({"y": yt.node, "dx": dx, "dw2": dw2.node})
+    plan_t = plan_cuda(prog_t, TARGET_SM120, schedule=SCHED)
+    bundle_t = pack_cuda_resident_dynamic_bundle(
+        plan_t,
+        dynamic_axes={"x": {0: "E"}, "dy": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="ttr_",
+    )
+    # In mutable-weight training graphs, saved H/Y buffers use BF16 storage.
+    assert "uint2* __restrict__ dst_v4 =" in bundle_t.cuda_source
+    assert "ttr_tile_gemm2_r0<" in bundle_t.cuda_source
