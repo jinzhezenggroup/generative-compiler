@@ -2279,6 +2279,39 @@ def _canonicalize_view(node: Node) -> Node:
         return _canonicalize_view(
             Node("transpose", (source,), node.spec, (("axes", axes),))
         )
+    if (
+        node.op == "transpose"
+        and value.op in ("scatter_add", "indexed_gather")
+        and not node.spec.symmetries
+        and not value.spec.symmetries
+    ):
+        # Push transpose inside scatter_add / indexed_gather when doing so
+        # cancels an inner transpose or moves a static-axis scatter/gather off
+        # axis 0 (restoring a dynamic leading axis for NodeLocal/chunking).
+        perm = tuple(int(a) for a in node.attrs["axes"])
+        ax = int(value.attrs["axis"])
+        new_ax = perm.index(ax)
+        src = value.inputs[0]
+        if (
+            src.op == "transpose" or (ax == 0 and new_ax > 0)
+        ) and not src.spec.symmetries:
+            tr_src_spec = replace(
+                src.spec,
+                indices=tuple(src.spec.indices[a] for a in perm),
+                role="intermediate",
+                symmetries=(),
+            )
+            tr_src = _canonicalize_view(
+                Node("transpose", (src,), tr_src_spec, (("axes", perm),))
+            )
+            return _canonicalize_view(
+                Node(
+                    value.op,
+                    (tr_src,),
+                    node.spec,
+                    (("axis", new_ax), ("positions", value.attrs["positions"])),
+                )
+            )
     if node.op == "transpose" and value.op == "broadcast" and not node.spec.symmetries:
         # Broadcast accepts any injective input-to-output axis map, so a
         # transpose after broadcast folds directly into the broadcast map.
@@ -2521,10 +2554,63 @@ def _canonicalize_view(node: Node) -> Node:
         full = tuple((0, index.extent) for index in value.spec.indices)
         if node.attrs["ranges"] == full:
             return value
-    if node.op == "gather":
+    if node.op in ("gather", "indexed_gather"):
         axis = node.attrs["axis"]
         positions = node.attrs["positions"]
-        if value.op == "gather" and value.attrs["axis"] == axis:
+        if (
+            value.op == "concat"
+            and int(value.attrs["axis"]) == axis
+            and not node.spec.symmetries
+            and not value.spec.symmetries
+            and positions
+        ):
+            # When every gathered position falls inside a single concat operand,
+            # bypass the concat directly (eliminating multi-branch dispatch).
+            p_min = min(positions)
+            p_max = max(positions)
+            cat_cursor = 0
+            for child in value.inputs:
+                c_len = child.spec.shape[axis]
+                if cat_cursor <= p_min and p_max < cat_cursor + c_len:
+                    if child.spec.dtype == node.spec.dtype:
+                        shifted = tuple(p - cat_cursor for p in positions)
+                        if (
+                            shifted == tuple(range(c_len))
+                            and child.spec.shape[axis] == node.spec.shape[axis]
+                        ):
+                            if (
+                                child.spec.indices == node.spec.indices
+                                and child.spec.role == node.spec.role
+                            ):
+                                return child
+                            return _canonicalize_view(
+                                Node("reshape", (child,), node.spec)
+                            )
+                        if node.op == "gather":
+                            from .ir import gather as _ir_gather
+
+                            gathered = _canonicalize_view(
+                                _ir_gather(child, axis, shifted)
+                            )
+                        else:
+                            from .ir import indexed_gather as _ir_indexed_gather
+
+                            gathered = _canonicalize_view(
+                                _ir_indexed_gather(
+                                    child, axis, shifted, node.spec.indices[axis]
+                                )
+                            )
+                        if (
+                            gathered.spec.indices == node.spec.indices
+                            and gathered.spec.role == node.spec.role
+                        ):
+                            return gathered
+                        return _canonicalize_view(
+                            Node("reshape", (gathered,), node.spec)
+                        )
+                    break
+                cat_cursor += c_len
+        if node.op == "gather" and value.op == "gather" and value.attrs["axis"] == axis:
             inner = value.attrs["positions"]
             positions = tuple(inner[index] for index in positions)
             return _canonicalize_view(
@@ -2535,7 +2621,9 @@ def _canonicalize_view(node: Node) -> Node:
                     (("axis", axis), ("positions", positions)),
                 )
             )
-        if positions == tuple(range(value.spec.indices[axis].extent)):
+        if node.op == "gather" and positions == tuple(
+            range(value.spec.indices[axis].extent)
+        ):
             if node.spec == value.spec:
                 return value
             return Node("reshape", (value,), node.spec)

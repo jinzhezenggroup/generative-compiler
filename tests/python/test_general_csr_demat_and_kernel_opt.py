@@ -733,3 +733,128 @@ def test_vectorized_rscatter_csr_v4_and_bf162_rscatter_seg() -> None:
     assert "__bfloat1622float2(" in src
     assert "float4* __restrict__ dp" in src
     assert "const int32_t* __restrict__ d_skip_flag," in src
+
+
+def test_transpose_scatter_gather_and_gather_concat_canonicalization() -> None:
+    """Verify transpose pushes through scatter_add/indexed_gather to cancel an
+    inner transpose, and single-child gather/indexed_gather(concat(...)) bypasses
+    the concat directly."""
+    import numpy as np
+    from generative_compiler.tensor import execute
+    from generative_compiler.tensor.ir import (
+        gather,
+        indexed_gather,
+        scatter_add,
+        transpose,
+    )
+    from generative_compiler.tensor.optimize import optimize
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (8, 3), dtype="float32")
+    a = tr.register_input("a", (8, 2), dtype="float32")
+    b = tr.register_input("b", (8, 4), dtype="float32")
+
+    # transpose -> scatter_add(axis=0) -> transpose cancels both transposes.
+    xt = transpose(x.node, (1, 0))
+    out_ax = Index("s_out", IndexSpace("_array_extent_5", "matrix", 5))
+    sc = scatter_add(xt, 0, (4, 1, 1), out_ax)
+    sc_back = transpose(sc, (1, 0))
+
+    # transpose -> indexed_gather(axis=0) -> transpose cancels both transposes.
+    ig_ax = Index("g_out", IndexSpace("_array_extent_4", "matrix", 4))
+    ig = indexed_gather(xt, 0, (2, 0, 2, 1), ig_ax)
+    ig_back = transpose(ig, (1, 0))
+
+    # Single-child gather and indexed_gather on concat(a, b) bypass concat.
+    cat = tr.concat([a, b], axis=1)  # (8, 6)
+    g_b = gather(cat.node, 1, (5, 2, 3))
+    ig_a = indexed_gather(
+        cat.node,
+        1,
+        (1, 0, 1),
+        Index("ga_out", IndexSpace("_array_extent_3", "matrix", 3)),
+    )
+
+    prog_raw = Program({"sc": sc_back, "ig": ig_back, "g_b": g_b, "ig_a": ig_a})
+    prog_opt = optimize(prog_raw)
+
+    assert not any(nd.op == "transpose" for nd in prog_opt.nodes)
+    assert not any(nd.op == "concat" for nd in prog_opt.nodes)
+
+    rng = np.random.default_rng(7)
+    feeds = {
+        "x": rng.standard_normal((8, 3)).astype(np.float32),
+        "a": rng.standard_normal((8, 2)).astype(np.float32),
+        "b": rng.standard_normal((8, 4)).astype(np.float32),
+    }
+    raw_out = execute(prog_raw, feeds).outputs
+    opt_out = execute(prog_opt, feeds).outputs
+    for k in raw_out:
+        np.testing.assert_allclose(opt_out[k], raw_out[k], rtol=1e-6, atol=1e-6)
+
+
+def test_rscatter_csr_v2_and_per_segment_chunk_sizing() -> None:
+    """Verify medium-width (w=64) BF16 scatters emit lock-free rscatter_csr_v2
+    plus grid-stride rscatter_seg, and segments with different peak working sets
+    independently choose power-of-2 L2 chunk sizes sharing one offset table."""
+    from generative_compiler.tensor.ir import (
+        add,
+        runtime_indexed_scatter_add,
+        runtime_indexed_select,
+        tanh,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 64), dtype="float32")
+    w0 = tr.register_input("w0", (64, 64), dtype="float32")
+    w1 = tr.register_input("w1", (64, 64), dtype="float32")
+    w2 = tr.register_input("w2", (64, 512), dtype="float32")
+    w3 = tr.register_input("w3", (512, 512), dtype="float32")
+    w4 = tr.register_input("w4", (512, 64), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (16,), dtype="int64")
+
+    # Segment 1 (narrow, fits 65536): E -> (E, 64) -> tanh -> (E, 64) -> rscatter_csr_v2 -> (N, 64)
+    h0 = tanh(einsum("ek,kn->en", x.node, w0.node))
+    h1 = einsum("ek,kn->en", h0, w1.node)
+    n_idx = Index("node", IndexSpace("_array_extent_4", "matrix", 4))
+    n1 = runtime_indexed_scatter_add(
+        h1, ((0, dst_idx.node),), (n_idx, h1.spec.indices[1])
+    )
+    n1_act = tanh(n1)
+
+    # Segment 2 (wide, exceeds 96 MiB @ 65536 so selects <=32768):
+    # gather(N->E) -> (E, 512) -> (E, 512) -> (E, 64) -> rscatter -> (N, 64)
+    e2 = runtime_indexed_select(n1_act, ((0, dst_idx.node),), x.node.spec.indices[0])
+    e2a = einsum("ek,kn->en", e2, w2.node)
+    e2b = tanh(e2a)
+    e2c = einsum("ek,kn->en", e2b, w3.node)
+    e2d = add(e2c, e2a)
+    e2e = einsum("ek,kn->en", e2d, w4.node)
+    n2 = runtime_indexed_scatter_add(
+        e2e, ((0, dst_idx.node),), (n_idx, e2e.spec.indices[1])
+    )
+
+    prog = Program({"n2": n2})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "dst_idx": {0: "E"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tm5_",
+    )
+    src = bundle.cuda_source
+    assert "_rscatter_csr_v2(" in src
+    assert "const int64_t e_stride = static_cast<int64_t>(gridDim.x) * 32LL;" in src
+    # Narrow segment keeps 65536 while wide segment independently uses <=32768
+    # indexing the shared base offset table via stride multiplication.
+    assert "if (ctx->sym_extents[1] <= 65536LL)" in src
+    assert (
+        "if (ctx->sym_extents[1] <= 32768LL)" in src
+        or "if (ctx->sym_extents[1] <= 16384LL)" in src
+    )
+    assert "* 2ULL) * tm5_kNumDynSlots" in src or "* 4ULL) * tm5_kNumDynSlots" in src
