@@ -558,3 +558,98 @@ def test_dynk_gemm_concat_b2_a_prologue_and_partial_detachment() -> None:
         if sl["bytes_per_unit"] == 0
     ]
     assert len(zero_slots_b) >= 1
+
+
+def test_chunked_warp_rmax_csr_and_rscatter_coalescing() -> None:
+    """Verify runtime_indexed_max supports warp-shuffle auto-CSR chunking and
+    rscatter_csr does not insert a spurious coalescing barrier splitting E runs."""
+    from generative_compiler.tensor.ir import (
+        reduce_sum,
+        runtime_indexed_max,
+        runtime_indexed_scatter_add,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 64), dtype="float32")
+    w1 = tr.register_input("w1", (64, 64), dtype="float32")
+    w2 = tr.register_input("w2", (64, 64), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (16,), dtype="int64")
+    init_m = tr.register_input("init_m", (4,), dtype="float32")
+
+    h1 = einsum("ek,kn->en", x.node, w1.node)
+    h2 = einsum("ek,kn->en", h1, w2.node)
+    # Narrow score for runtime_indexed_max (width 1) + wide scatter_add (width 64)
+    score = reduce_sum(h1, (1,))
+    n_idx = Index("node", IndexSpace("_array_extent_4", "matrix", 4))
+    rm = runtime_indexed_max(init_m.node, score, ((0, dst_idx.node),))
+    sc1 = runtime_indexed_scatter_add(
+        h1, ((0, dst_idx.node),), (n_idx, h1.spec.indices[1])
+    )
+    sc2 = runtime_indexed_scatter_add(
+        h2, ((0, dst_idx.node),), (n_idx, h2.spec.indices[1])
+    )
+    prog = Program({"rm": rm, "sc1": sc1, "sc2": sc2})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "dst_idx": {0: "E"}, "init_m": {0: "N"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tm1_",
+    )
+    src = bundle.cuda_source
+    # Warp-shuffle rmax_csr with accum_only max update and chunked auto-CSR path.
+    assert "_rmax_csr(" in src
+    assert "__shfl_down_sync(0xffffffffu, acc," in src
+    assert "if (acc > _cur)" in src
+    # All three E-axis ops coalesce into a single chunked loop (not split by rscatter_csr).
+    assert src.count("for (int _c = 0; _c < _n_chunks; ++_c)") == 1
+
+
+def test_slice_concat_multi_child_and_nd_concat_gemm_elision() -> None:
+    """Verify slice(concat(...)) collapses both single-child (even across distinct
+    non-axis Index names) and multi-child proper sub-ranges, and N-D axis-1
+    concat feeding a GEMM is elided."""
+    from generative_compiler.tensor.optimize import optimize
+
+    tr = ArrayApiTracer()
+    a = tr.register_input("a", (16, 1, 32), dtype="float32")
+    b = tr.register_input("b", (16, 2, 32), dtype="float32")
+    c = tr.register_input("c", (16, 4, 32), dtype="float32")
+    w = tr.register_input("w", (96, 32), dtype="float32")
+
+    cat = tr.concat([a, b, c], axis=1)  # (E, 7, 32)
+    # Multi-child proper sub-range [0:3] covers a (1) + b (2), dropping c (4).
+    sub_ab = cat[:, :3, :]
+    # Single-child slice [0:1] collapses directly to a.
+    sub_a = cat[:, :1, :]
+    # N-D axis-1 concat feeding a GEMM directly via multi-axis K contraction.
+    w_nd = tr.reshape(w, (3, 32, 32))
+    out_g = einsum("ekc,kcn->en", sub_ab.node, w_nd.node)
+    prog = optimize(Program({"out_g": out_g, "sub_a": sub_a.node}))
+
+    # No 7-wide concat should survive optimization.
+    assert not any(nd.op == "concat" and nd.spec.shape[1] == 7 for nd in prog.nodes)
+    # Single-child sub_a collapses without any concat dependency.
+    assert prog.outputs["sub_a"].op != "concat"
+
+    # `c` is completely dead after slice(concat(a, b, c), :3) collapses to concat(a, b).
+    assert not any(
+        nd.op == "input" and nd.attrs.get("name") == "c" for nd in prog.nodes
+    )
+
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"a": {0: "E"}, "b": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="fp32",
+        prefix="tm2_",
+    )
+    # N-D axis-1 concat(a, b) is elided into split sub-GEMMs (no concat kernel emitted).
+    assert "cc_0" not in bundle.cuda_source
+    assert "cublasGemmEx(" in bundle.cuda_source

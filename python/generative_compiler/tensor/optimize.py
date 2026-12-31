@@ -2330,9 +2330,11 @@ def _canonicalize_view(node: Node) -> Node:
             and not node.spec.symmetries
             and not value.spec.symmetries
         ):
-            # Slicing a concat along its concatenation axis within a single
-            # operand collapses directly to that operand (or a slice of it),
-            # eliminating multi-branch dispatch in downstream kernels.
+            # Slicing a concat along its concatenation axis collapses directly
+            # to a single operand (or slice of it) when the range falls within
+            # one child, or to a smaller concat over the overlapping proper
+            # sub-range of children, eliminating unnecessary branches and wide
+            # intermediate coordinates in downstream kernels.
             ax = int(value.attrs["axis"])
             ranges = node.attrs["ranges"]
             if all(
@@ -2342,42 +2344,97 @@ def _canonicalize_view(node: Node) -> Node:
             ):
                 start, stop = ranges[ax]
                 cat_cursor = 0
+                overlapping: list[tuple[Node, int, int, int]] = []
                 for child in value.inputs:
                     c_len = child.spec.shape[ax]
-                    if cat_cursor <= start and stop <= cat_cursor + c_len:
-                        if (
-                            start == cat_cursor
-                            and stop == cat_cursor + c_len
-                            and child.spec.indices == node.spec.indices
-                            and child.spec.dtype == node.spec.dtype
-                        ):
-                            return child
+                    c_lo = cat_cursor
+                    c_hi = cat_cursor + c_len
+                    ov_lo = max(start, c_lo)
+                    ov_hi = min(stop, c_hi)
+                    if ov_lo < ov_hi:
+                        overlapping.append((child, ov_lo - c_lo, ov_hi - c_lo, c_len))
+                    cat_cursor = c_hi
+                if len(overlapping) == 1:
+                    child, sub_lo, sub_hi, c_len = overlapping[0]
+                    if child.spec.dtype == node.spec.dtype:
+                        if sub_lo == 0 and sub_hi == c_len:
+                            if (
+                                child.spec.indices == node.spec.indices
+                                and child.spec.role == node.spec.role
+                            ):
+                                return child
+                            return _canonicalize_view(
+                                Node("reshape", (child,), node.spec)
+                            )
+                        from .ir import slice_tensor as _slice_tensor
+
                         sub_ranges = tuple(
-                            (start - cat_cursor, stop - cat_cursor)
+                            (sub_lo, sub_hi)
                             if k == ax
-                            else ranges[k]
+                            else (0, child.spec.indices[k].extent)
                             for k in range(len(ranges))
                         )
-                        if child.spec.dtype == node.spec.dtype and all(
-                            child.spec.indices[k] == node.spec.indices[k]
+                        sliced = _canonicalize_view(_slice_tensor(child, sub_ranges))
+                        if (
+                            sliced.spec.indices == node.spec.indices
+                            and sliced.spec.role == node.spec.role
+                        ):
+                            return sliced
+                        return _canonicalize_view(Node("reshape", (sliced,), node.spec))
+                elif (
+                    len(overlapping) >= 2
+                    and (stop - start) < value.spec.shape[ax]
+                    and all(
+                        ch.spec.dtype == node.spec.dtype and not ch.spec.symmetries
+                        for ch, _, _, _ in overlapping
+                    )
+                ):
+                    from .ir import concat as _ir_concat
+                    from .ir import slice_tensor as _slice_tensor
+                    from .types import Index, IndexSpace
+
+                    parts: list[Node] = []
+                    for child, sub_lo, sub_hi, c_len in overlapping:
+                        if sub_lo == 0 and sub_hi == c_len:
+                            parts.append(child)
+                        else:
+                            sub_ranges = tuple(
+                                (sub_lo, sub_hi)
+                                if k == ax
+                                else (0, child.spec.indices[k].extent)
+                                for k in range(len(ranges))
+                            )
+                            parts.append(
+                                _canonicalize_view(_slice_tensor(child, sub_ranges))
+                            )
+                    # ir.concat requires identical non-axis domains across inputs.
+                    base_doms = tuple(idx.domain for idx in parts[0].spec.indices)
+                    if all(
+                        all(
+                            p.spec.indices[k].domain == base_doms[k]
                             for k in range(len(ranges))
                             if k != ax
+                        )
+                        for p in parts[1:]
+                    ):
+                        out_len = stop - start
+                        ax_idx = Index(
+                            node.spec.indices[ax].name,
+                            IndexSpace(
+                                f"_array_extent_{out_len}",
+                                node.spec.indices[ax].space.kind,
+                                out_len,
+                            ),
+                        )
+                        sub_cat = _ir_concat(tuple(parts), ax, ax_idx)
+                        if (
+                            sub_cat.spec.indices == node.spec.indices
+                            and sub_cat.spec.role == node.spec.role
                         ):
-                            from .ir import slice_tensor as _slice_tensor
-
-                            sliced = _canonicalize_view(
-                                _slice_tensor(child, sub_ranges)
-                            )
-                            if (
-                                sliced.spec.indices == node.spec.indices
-                                and sliced.spec.role == node.spec.role
-                            ):
-                                return sliced
-                            return _canonicalize_view(
-                                Node("reshape", (sliced,), node.spec)
-                            )
-                        break
-                    cat_cursor += c_len
+                            return sub_cat
+                        return _canonicalize_view(
+                            Node("reshape", (sub_cat,), node.spec)
+                        )
         if (
             value.op == "scatter_add"
             and not node.spec.symmetries
