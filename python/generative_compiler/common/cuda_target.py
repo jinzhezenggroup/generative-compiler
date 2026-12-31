@@ -194,7 +194,7 @@ class CudaTargetInfo:
 
 @dataclass(frozen=True, slots=True)
 class CudaHardwareProfile:
-    """Extended CUDA hardware metadata (FP64 tensor cores, interconnect, bandwidth).
+    """Extended CUDA hardware metadata (FP64 tensor cores, interconnect, bandwidth, L2).
 
     Kept distinct from :class:`CudaTargetInfo`'s serialized fields so pinned
     CUDA AOT default-decision baselines remain unchanged.
@@ -204,6 +204,7 @@ class CudaHardwareProfile:
     fp64_tensor_cores: bool = False
     interconnect: str = "pcie"
     memory_bandwidth_gb_s: float | None = None
+    l2_cache_bytes: int | None = None
 
 
 _CUDA_HARDWARE_PROFILES: dict[str, CudaHardwareProfile] = {
@@ -212,28 +213,40 @@ _CUDA_HARDWARE_PROFILES: dict[str, CudaHardwareProfile] = {
         fp64_tensor_cores=True,
         interconnect="nvlink",
         memory_bandwidth_gb_s=1555.0,
+        l2_cache_bytes=40 * 1024 * 1024,
     ),
-    "sm_86": CudaHardwareProfile("sm_86", fp64_tensor_cores=False, interconnect="pcie"),
+    "sm_86": CudaHardwareProfile(
+        "sm_86",
+        fp64_tensor_cores=False,
+        interconnect="pcie",
+        l2_cache_bytes=6 * 1024 * 1024,
+    ),
     "sm_89": CudaHardwareProfile(
         "sm_89",
         fp64_tensor_cores=False,
         interconnect="pcie",
         memory_bandwidth_gb_s=1008.0,
+        l2_cache_bytes=72 * 1024 * 1024,
     ),
     "sm_90": CudaHardwareProfile(
         "sm_90",
         fp64_tensor_cores=True,
         interconnect="nvlink",
         memory_bandwidth_gb_s=3350.0,
+        l2_cache_bytes=50 * 1024 * 1024,
     ),
     "sm_100": CudaHardwareProfile(
-        "sm_100", fp64_tensor_cores=True, interconnect="nvlink"
+        "sm_100",
+        fp64_tensor_cores=True,
+        interconnect="nvlink",
+        l2_cache_bytes=128 * 1024 * 1024,
     ),
     "sm_120": CudaHardwareProfile(
         "sm_120",
         fp64_tensor_cores=False,
         interconnect="pcie",
         memory_bandwidth_gb_s=1792.0,
+        l2_cache_bytes=96 * 1024 * 1024,
     ),
 }
 
