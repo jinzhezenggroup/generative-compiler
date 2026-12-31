@@ -832,10 +832,10 @@ def test_concat_conditional_reads_avoid_speculative_ldg() -> None:
     from generative_compiler.mlip.array_api_trace import ArrayApiTracer
 
     tr = ArrayApiTracer()
-    x0 = tr.register_input("x0", (7, 64), dtype="float32")
-    x1 = tr.register_input("x1", (7, 64), dtype="float32")
-    w0 = tr.asarray(np.linspace(-0.2, 0.2, 64 * 64, dtype=np.float32).reshape(64, 64))
-    w1 = tr.asarray(np.linspace(-0.2, 0.2, 64 * 64, dtype=np.float32).reshape(64, 64))
+    x0 = tr.register_input("x0", (7, 96), dtype="float32")
+    x1 = tr.register_input("x1", (7, 96), dtype="float32")
+    w0 = tr.asarray(np.linspace(-0.2, 0.2, 96 * 96, dtype=np.float32).reshape(96, 96))
+    w1 = tr.asarray(np.linspace(-0.2, 0.2, 96 * 96, dtype=np.float32).reshape(96, 96))
     with tr.activate():
         g0 = tr.matmul(x0, w0)
         g1 = tr.matmul(x1, w1)
