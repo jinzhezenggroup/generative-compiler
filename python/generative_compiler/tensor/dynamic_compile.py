@@ -40,6 +40,7 @@ from .cuda_resident_dynamic_emit import (
 from .dynamic_symbolic import DynamicAxisSpec
 from .optimize import optimize
 from .program import Program
+from .static_support import compact_static_linear_chains
 from .webgpu_emit import pack_webgpu_dynamic_bundle
 
 if typing.TYPE_CHECKING:
@@ -199,6 +200,152 @@ def _canonicalize_transposed_batched_einsums(
     return optimize(Program(out_map, tuple(dict.fromkeys(new_nodes))))
 
 
+def _extract_static_int_list(raw: typing.Any) -> list[int] | None:
+    """Flatten a 1D compile-time integer weight feed without importing NumPy."""
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)):
+        return None
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None
+        out.append(int(item))
+    return out
+
+
+def _fold_static_map_runtime_index_ops(
+    program: Program,
+    *,
+    weight_feeds: typing.Mapping[str, typing.Any],
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
+) -> Program:
+    """Lower compile-time-constant 1D runtime_indexed_{scatter_add,select} to static ops.
+
+    When a single-axis ``runtime_indexed_scatter_add`` or ``runtime_indexed_select``
+    uses an immutable static integer index table (from ``constant`` or a non-dynamic
+    ``weight_feeds`` entry) with in-bounds positions along axis 0, rewriting it into
+    static ``scatter_add`` / ``indexed_gather`` eliminates global atomic scatters and
+    enables transpose cancellation and static-support sparse contraction fusion.
+    """
+    if not weight_feeds and not any(
+        nd.op == "constant" and nd.spec.dtype == "int64" for nd in program.nodes
+    ):
+        return program
+
+    repl: dict[tensor_ir.Node, tensor_ir.Node] = {}
+    new_nodes: list[tensor_ir.Node] = []
+    changed = False
+
+    def _get(nd: tensor_ir.Node) -> tensor_ir.Node:
+        return repl.get(nd, nd)
+
+    def _static_positions(map_nd: tensor_ir.Node) -> tuple[int, ...] | None:
+        if map_nd.spec.dtype != "int64" or len(map_nd.spec.shape) != 1:
+            return None
+        n_pos = int(map_nd.spec.shape[0])
+        if n_pos <= 0 or n_pos > 1024:
+            return None
+        if map_nd.op == "constant":
+            vals = map_nd.attrs.get("values")
+            if vals is None or len(vals) != n_pos:
+                return None
+            pos: list[int] = []
+            for v in vals:
+                if isinstance(v, tuple) and len(v) == 2 and int(v[1]) == 1:
+                    pos.append(int(v[0]))
+                elif isinstance(v, int) and not isinstance(v, bool):
+                    pos.append(int(v))
+                else:
+                    return None
+            return tuple(pos)
+        if map_nd.op == "input":
+            name = map_nd.attrs.get("name")
+            if (
+                not isinstance(name, str)
+                or name in dynamic_axes
+                or name not in weight_feeds
+            ):
+                return None
+            pos_l = _extract_static_int_list(weight_feeds[name])
+            if pos_l is None or len(pos_l) != n_pos:
+                return None
+            return tuple(pos_l)
+        return None
+
+    for nd in program.nodes:
+        cur_in = tuple(_get(c) for c in nd.inputs)
+        rewritten: tensor_ir.Node | None = None
+        if (
+            nd.op in ("runtime_indexed_scatter_add", "runtime_indexed_select")
+            and len(cur_in) == 2
+            and tuple(nd.attrs["axes"]) == (0,)
+            and not nd.spec.symmetries
+            and not cur_in[0].spec.symmetries
+        ):
+            src_nd, map_nd = cur_in
+            pos = _static_positions(map_nd)
+            if pos is not None:
+                if nd.op == "runtime_indexed_scatter_add":
+                    out_ext = int(nd.spec.shape[0])
+                    if (
+                        int(src_nd.spec.shape[0]) == len(pos)
+                        and len(src_nd.spec.shape) == len(nd.spec.shape)
+                        and all(0 <= p < out_ext for p in pos)
+                    ):
+                        out_idx0 = nd.spec.indices[0]
+                        used_names = {ix.name for ix in src_nd.spec.indices[1:]}
+                        if out_idx0.name in used_names:
+                            from dataclasses import replace as _dc_replace
+
+                            cand_nm = f"{out_idx0.name}_sc"
+                            sfx = 0
+                            while cand_nm in used_names:
+                                cand_nm = f"{out_idx0.name}_sc{sfx}"
+                                sfx += 1
+                            out_idx0 = _dc_replace(out_idx0, name=cand_nm)
+                        cand = tensor_ir.scatter_add(src_nd, 0, pos, out_idx0)
+                        if cand.spec != nd.spec:
+                            cand = tensor_ir.Node("reshape", (cand,), nd.spec)
+                        rewritten = cand
+                else:
+                    src_ext = int(src_nd.spec.shape[0])
+                    if (
+                        int(nd.spec.shape[0]) == len(pos)
+                        and len(src_nd.spec.shape) == len(nd.spec.shape)
+                        and all(0 <= p < src_ext for p in pos)
+                    ):
+                        out_idx0 = nd.spec.indices[0]
+                        used_names = {ix.name for ix in src_nd.spec.indices[1:]}
+                        if out_idx0.name in used_names:
+                            from dataclasses import replace as _dc_replace
+
+                            cand_nm = f"{out_idx0.name}_ig"
+                            sfx = 0
+                            while cand_nm in used_names:
+                                cand_nm = f"{out_idx0.name}_ig{sfx}"
+                                sfx += 1
+                            out_idx0 = _dc_replace(out_idx0, name=cand_nm)
+                        cand = tensor_ir.indexed_gather(src_nd, 0, pos, out_idx0)
+                        if cand.spec != nd.spec:
+                            cand = tensor_ir.Node("reshape", (cand,), nd.spec)
+                        rewritten = cand
+        if rewritten is not None:
+            repl[nd] = rewritten
+            changed = True
+            new_nodes.append(rewritten)
+        elif cur_in != nd.inputs:
+            rebuilt = tensor_ir.Node(nd.op, cur_in, nd.spec, nd.attributes)
+            repl[nd] = rebuilt
+            new_nodes.append(rebuilt)
+        else:
+            new_nodes.append(nd)
+    if not changed:
+        return program
+    out_map = {k: _get(v) for k, v in program.outputs.items()}
+    return optimize(Program(out_map, tuple(dict.fromkeys(new_nodes))))
+
+
 def compile_dynamic_program(
     program: Program,
     *,
@@ -270,6 +417,16 @@ def compile_dynamic_program(
     )
     dyn_axes = dict(dynamic_axes or {})
     weights = dict(weight_feeds or {})
+    if dyn_axes:
+        program = _fold_static_map_runtime_index_ops(
+            program, weight_feeds=weights, dynamic_axes=dyn_axes
+        )
+        program = compact_static_linear_chains(
+            program,
+            dynamic_axes=dyn_axes,
+            weight_feeds=weights,
+            index_target_symbols=index_target_symbols,
+        )
     if backend == "cuda" and dyn_axes and enable_node_local_fusion:
         program = _canonicalize_transposed_batched_einsums(program, max_inner=256)
     remat_spec = (

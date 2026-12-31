@@ -172,6 +172,17 @@ from .dynamic_symbolic import (
     propagate_symbolic_shapes,
 )
 from .scaled_arithmetic import emit_scaled_bilinear
+from .static_support import (
+    SP_ONE as _SP_ONE,
+)
+from .static_support import (
+    SP_ZERO as _SP_ZERO,
+)
+from .static_support import (
+    AffineEntry,
+    StaticSupport,
+    analyze_plan_static_support,
+)
 
 SUPPORTED_GEMM_PRECISIONS: tuple[str, ...] = (
     "fp64",
@@ -195,163 +206,6 @@ class EvalChunkInfo:
     chunk_stmt: str = ""
 
 
-_SP_ZERO = 0
-_SP_ONE = 1
-_SP_DYN = 2
-
-
-def _decode_const_values(nd: typing.Any, *, as_int: bool) -> list[typing.Any] | None:
-    """Extract compile-time scalar/tensor values from a ``constant`` IR node."""
-    vals = nd.attrs.get("values")
-    if vals is not None:
-        if as_int:
-            out_i: list[int] = []
-            for v in vals:
-                if isinstance(v, tuple) and len(v) == 2:
-                    if int(v[1]) == 0 or int(v[0]) % int(v[1]) != 0:
-                        return None
-                    out_i.append(int(v[0]) // int(v[1]))
-                else:
-                    out_i.append(int(v))
-            return out_i
-        out_f: list[float] = []
-        for v in vals:
-            if isinstance(v, tuple) and len(v) == 2:
-                out_f.append(float(Fraction(int(v[0]), int(v[1]))))
-            else:
-                out_f.append(float(v))
-        return out_f
-    v_single = nd.attrs.get("value")
-    if v_single is not None:
-        return [v_single]
-    return None
-
-
-def _flatten_host_values(val: typing.Any) -> list[typing.Any]:
-    """Flatten a host scalar, nested sequence, or array-like object without importing numpy."""
-    if hasattr(val, "flat"):
-        return list(val.flat)
-    if isinstance(val, (list, tuple)):
-        out: list[typing.Any] = []
-        for item in val:
-            if isinstance(item, (list, tuple)):
-                out.extend(_flatten_host_values(item))
-            else:
-                out.append(item)
-        return out
-    return [val]
-
-
-def _nd_strides(sh: tuple[int, ...]) -> tuple[int, ...]:
-    strides = [1] * len(sh)
-    for k in range(len(sh) - 2, -1, -1):
-        strides[k] = strides[k + 1] * sh[k + 1]
-    return tuple(strides)
-
-
-def _nd_transpose(
-    vals: list[int], sh: tuple[int, ...], perm: typing.Sequence[int]
-) -> tuple[list[int], tuple[int, ...]]:
-    out_sh = tuple(sh[a] for a in perm)
-    in_st = _nd_strides(sh)
-    out_st = _nd_strides(out_sh)
-    n = math.prod(out_sh) if out_sh else 1
-    out = [0] * n
-    rank = len(out_sh)
-    for flat in range(n):
-        rem = flat
-        src_flat = 0
-        for ax in range(rank):
-            c = rem // out_st[ax]
-            rem -= c * out_st[ax]
-            src_flat += c * in_st[perm[ax]]
-        out[flat] = vals[src_flat]
-    return out, out_sh
-
-
-def _nd_slice(
-    vals: list[int], sh: tuple[int, ...], ranges: typing.Sequence[tuple[int, int]]
-) -> tuple[list[int], tuple[int, ...]]:
-    out_sh = tuple(int(e) - int(s) for s, e in ranges)
-    in_st = _nd_strides(sh)
-    out_st = _nd_strides(out_sh)
-    n = math.prod(out_sh) if out_sh else 1
-    out = [0] * n
-    rank = len(out_sh)
-    for flat in range(n):
-        rem = flat
-        src_flat = 0
-        for ax in range(rank):
-            c = rem // out_st[ax]
-            rem -= c * out_st[ax]
-            src_flat += (c + int(ranges[ax][0])) * in_st[ax]
-        out[flat] = vals[src_flat]
-    return out, out_sh
-
-
-def _nd_take(
-    vals: list[int],
-    sh: tuple[int, ...],
-    positions: typing.Sequence[int],
-    axis: int,
-) -> tuple[list[int], tuple[int, ...]]:
-    out_sh = tuple(len(positions) if ax == axis else sh[ax] for ax in range(len(sh)))
-    outer = math.prod(sh[:axis]) if axis > 0 else 1
-    inner = math.prod(sh[axis + 1 :]) if axis + 1 < len(sh) else 1
-    dim_in = sh[axis]
-    out: list[int] = []
-    for o in range(outer):
-        base_o = o * dim_in * inner
-        for p in positions:
-            p_i = int(p) % dim_in
-            start = base_o + p_i * inner
-            out.extend(vals[start : start + inner])
-    return out, out_sh
-
-
-def _nd_concat(
-    parts: typing.Sequence[tuple[list[int], tuple[int, ...]]], axis: int
-) -> tuple[list[int], tuple[int, ...]]:
-    sh0 = parts[0][1]
-    out_sh = tuple(
-        sum(p[1][axis] for p in parts) if ax == axis else sh0[ax]
-        for ax in range(len(sh0))
-    )
-    outer = math.prod(sh0[:axis]) if axis > 0 else 1
-    inner = math.prod(sh0[axis + 1 :]) if axis + 1 < len(sh0) else 1
-    out: list[int] = []
-    for o in range(outer):
-        for p_vals, p_sh in parts:
-            chunk = p_sh[axis] * inner
-            start = o * chunk
-            out.extend(p_vals[start : start + chunk])
-    return out, out_sh
-
-
-def _nd_broadcast(
-    vals: list[int], sh: tuple[int, ...], dst_sh: tuple[int, ...]
-) -> list[int]:
-    if not dst_sh:
-        return [vals[0]]
-    pad = len(dst_sh) - len(sh)
-    sh_p = (1,) * pad + sh
-    in_st = _nd_strides(sh_p)
-    out_st = _nd_strides(dst_sh)
-    n = math.prod(dst_sh)
-    out = [0] * n
-    rank = len(dst_sh)
-    for flat in range(n):
-        rem = flat
-        src_flat = 0
-        for ax in range(rank):
-            c = rem // out_st[ax]
-            rem -= c * out_st[ax]
-            if sh_p[ax] > 1:
-                src_flat += c * in_st[ax]
-        out[flat] = vals[src_flat]
-    return out
-
-
 def _compute_structural_sparsity_masks(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
@@ -362,663 +216,14 @@ def _compute_structural_sparsity_masks(
     dict[int, tuple[str | None, int | None, tuple[int, ...], list[int]]],
     dict[int, tuple[str | None, int | None, tuple[int, ...], list[int]]],
 ]:
-    """Propagate compile-time structural zero/one masks (forward) and live demand masks (backward).
-
-    Pure-Python (numpy-free) implementation suitable for AOT boundary checks.
-    Returns ``(struct_masks, demand_masks)``:
-      - ``struct_masks``: ``step_id -> (sym, sym_ax, static_shape, flat_u8_list)`` with entries in
-        ``{_SP_ZERO (0), _SP_ONE (1), _SP_DYN (2)}`` for tensors containing at least one
-        provable zero or one. Mutable inputs and trainable weights are never folded.
-      - ``demand_masks``: ``step_id -> (sym, sym_ax, static_shape, flat_01_list)`` where ``0`` marks
-        elements provably never read by any downstream consumer or public output.
-    """
-
-    def _split_sym(
-        sh: tuple[SymDim, ...], max_static_elems: int = 512
-    ) -> tuple[str | None, int | None, tuple[int, ...]] | None:
-        sym: str | None = None
-        sym_ax: int | None = None
-        st_dims: list[int] = []
-        for ax, d in enumerate(sh):
-            if d.is_static:
-                st_dims.append(int(d.factor))
-            else:
-                if sym is not None or int(d.factor) != 1:
-                    return None
-                sym = d.sym
-                sym_ax = ax
-        prod = math.prod(st_dims) if st_dims else 1
-        if prod <= 0 or prod > max_static_elems:
-            return None
-        return sym, sym_ax, tuple(st_dims)
-
-    # Track exact integer value sets for small immutable index tensors (including
-    # broadcasted views) so constant-index runtime_indexed_scatter_add and
-    # runtime_indexed_select can prove untouched/unread slices.
-    static_int_arrs: dict[int, tuple[list[int], tuple[int, ...]]] = {}
-    static_int_sets: dict[int, frozenset[int]] = {}
-    struct_masks: dict[
-        int, tuple[str | None, int | None, tuple[int, ...], list[int]]
-    ] = {}
-
-    for i, st in enumerate(plan.steps):
-        nd = st.node
-        op_i = nd.op
-        sh_i = sym_shapes[i]
-        dt_i = nd.spec.dtype
-
-        # --- Static integer index tracking ---
-        if dt_i in ("int64", "int32"):
-            try:
-                if op_i == "constant" and not depends_on_runtime_input[i]:
-                    raw_i = _decode_const_values(nd, as_int=True)
-                    if raw_i is not None and all(d.is_static for d in sh_i):
-                        out_sh = tuple(int(d.factor) for d in sh_i)
-                        if 0 < len(raw_i) <= 4096 and len(raw_i) == (
-                            math.prod(out_sh) if out_sh else 1
-                        ):
-                            vals_i = [int(x) for x in raw_i]
-                            static_int_arrs[i] = (vals_i, out_sh)
-                            static_int_sets[i] = frozenset(vals_i)
-                elif (
-                    op_i == "input"
-                    and not depends_on_runtime_input[i]
-                    and weight_feeds
-                    and nd.attrs.get("name", "") in weight_feeds
-                    and all(d.is_static for d in sh_i)
-                ):
-                    out_sh = tuple(int(d.factor) for d in sh_i)
-                    flat_w = _flatten_host_values(weight_feeds[nd.attrs["name"]])
-                    if 0 < len(flat_w) <= 4096 and len(flat_w) == (
-                        math.prod(out_sh) if out_sh else 1
-                    ):
-                        vals_i = [int(x) for x in flat_w]
-                        static_int_arrs[i] = (vals_i, out_sh)
-                        static_int_sets[i] = frozenset(vals_i)
-                elif st.inputs and all(ch in static_int_arrs for ch in st.inputs):
-                    in_a = [static_int_arrs[ch] for ch in st.inputs]
-                    if op_i in ("reshape", "stop_gradient") and all(
-                        d.is_static for d in sh_i
-                    ):
-                        out_sh = tuple(int(d.factor) for d in sh_i)
-                        static_int_arrs[i] = (in_a[0][0], out_sh)
-                        static_int_sets[i] = static_int_sets[st.inputs[0]]
-                    elif op_i == "transpose" and all(d.is_static for d in sh_i):
-                        vals_r, sh_r = _nd_transpose(
-                            in_a[0][0], in_a[0][1], nd.attrs["axes"]
-                        )
-                        static_int_arrs[i] = (vals_r, sh_r)
-                        static_int_sets[i] = static_int_sets[st.inputs[0]]
-                    elif op_i == "slice" and all(d.is_static for d in sh_i):
-                        vals_r, sh_r = _nd_slice(
-                            in_a[0][0], in_a[0][1], nd.attrs["ranges"]
-                        )
-                        static_int_arrs[i] = (vals_r, sh_r)
-                        static_int_sets[i] = frozenset(vals_r)
-                    elif op_i == "concat" and all(d.is_static for d in sh_i):
-                        vals_r, sh_r = _nd_concat(in_a, int(nd.attrs["axis"]))
-                        static_int_arrs[i] = (vals_r, sh_r)
-                        static_int_sets[i] = frozenset(vals_r)
-                    elif op_i in ("gather", "indexed_gather") and nd.attrs.get(
-                        "positions"
-                    ):
-                        vals_r, sh_r = _nd_take(
-                            in_a[0][0],
-                            in_a[0][1],
-                            nd.attrs["positions"],
-                            int(nd.attrs["axis"]),
-                        )
-                        static_int_arrs[i] = (vals_r, sh_r)
-                        static_int_sets[i] = frozenset(vals_r)
-                    elif op_i == "broadcast":
-                        static_int_sets[i] = static_int_sets[st.inputs[0]]
-                elif (
-                    op_i in ("broadcast", "reshape", "stop_gradient", "transpose")
-                    and len(st.inputs) == 1
-                    and st.inputs[0] in static_int_sets
-                ):
-                    static_int_sets[i] = static_int_sets[st.inputs[0]]
-            except (ValueError, KeyError, IndexError, TypeError):
-                pass
-            continue
-
-        if dt_i != "float32":
-            continue
-
-        sp_i = _split_sym(sh_i)
-        if sp_i is None:
-            continue
-        d_sym, d_sym_ax, d_st_sh = sp_i
-        d_st_sz = math.prod(d_st_sh) if d_st_sh else 1
-
-        def _store_mask(
-            mask_vals: list[int],
-            _i: int = i,
-            _sym: str | None = d_sym,
-            _ax: int | None = d_sym_ax,
-            _sh: tuple[int, ...] = d_st_sh,
-        ) -> None:
-            if any(v != _SP_DYN for v in mask_vals):
-                struct_masks[_i] = (_sym, _ax, _sh, mask_vals)
-
-        try:
-            if op_i == "constant" and d_sym is None and not depends_on_runtime_input[i]:
-                raw_f = _decode_const_values(nd, as_int=False)
-                if raw_f is not None and len(raw_f) == d_st_sz:
-                    m = [
-                        _SP_ZERO
-                        if float(x) == 0.0
-                        else (_SP_ONE if float(x) == 1.0 else _SP_DYN)
-                        for x in raw_f
-                    ]
-                    _store_mask(m)
-            elif (
-                op_i == "input"
-                and d_sym is None
-                and not depends_on_runtime_input[i]
-                and weight_feeds
-                and nd.attrs.get("name", "") in weight_feeds
-            ):
-                flat_w = _flatten_host_values(weight_feeds[nd.attrs["name"]])
-                if len(flat_w) == d_st_sz:
-                    m = [
-                        _SP_ZERO
-                        if float(x) == 0.0
-                        else (_SP_ONE if float(x) == 1.0 else _SP_DYN)
-                        for x in flat_w
-                    ]
-                    _store_mask(m)
-            elif op_i == "stop_gradient" and len(st.inputs) == 1:
-                ch = st.inputs[0]
-                if ch in struct_masks:
-                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                    if s_sym == d_sym and s_ax == d_sym_ax and s_sh == d_st_sh:
-                        struct_masks[i] = (d_sym, d_sym_ax, d_st_sh, s_v)
-            elif op_i == "reshape" and len(st.inputs) == 1:
-                ch = st.inputs[0]
-                if ch in struct_masks:
-                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                    if s_sym == d_sym and len(s_v) == d_st_sz:
-                        if s_sym is None:
-                            _store_mask(s_v)
-                        else:
-                            assert s_ax is not None and d_sym_ax is not None
-                            sh_c = sym_shapes[ch]
-                            pre_c = math.prod(int(d.factor) for d in sh_c[:s_ax])
-                            pre_d = math.prod(int(d.factor) for d in sh_i[:d_sym_ax])
-                            post_c = math.prod(int(d.factor) for d in sh_c[s_ax + 1 :])
-                            post_d = math.prod(
-                                int(d.factor) for d in sh_i[d_sym_ax + 1 :]
-                            )
-                            if pre_c == pre_d and post_c == post_d:
-                                _store_mask(s_v)
-            elif op_i == "transpose" and len(st.inputs) == 1:
-                ch = st.inputs[0]
-                if ch in struct_masks:
-                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                    axes = tuple(int(a) for a in nd.attrs["axes"])
-                    if s_sym is None and d_sym is None:
-                        v_t, _ = _nd_transpose(s_v, s_sh, axes)
-                        _store_mask(v_t)
-                    elif s_sym == d_sym and s_ax is not None and d_sym_ax is not None:
-                        if axes[d_sym_ax] == s_ax:
-                            st_perm = [
-                                (a - 1 if a > s_ax else a) for a in axes if a != s_ax
-                            ]
-                            v_t, _ = _nd_transpose(s_v, s_sh, st_perm)
-                            _store_mask(v_t)
-            elif op_i == "slice" and len(st.inputs) == 1:
-                ch = st.inputs[0]
-                if ch in struct_masks:
-                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                    ranges = nd.attrs["ranges"]
-                    if s_sym == d_sym and s_ax == d_sym_ax:
-                        if s_ax is None or int(ranges[s_ax][0]) == 0:
-                            st_ranges = [
-                                (int(s0), int(s1))
-                                for ax, (s0, s1) in enumerate(ranges)
-                                if ax != s_ax
-                            ]
-                            v_sl, _ = _nd_slice(s_v, s_sh, st_ranges)
-                            _store_mask(v_sl)
-            elif op_i == "broadcast" and len(st.inputs) == 1:
-                ch = st.inputs[0]
-                if ch in struct_masks:
-                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                    b_axes = tuple(int(a) for a in nd.attrs["axes"])
-                    if s_sym is None or (
-                        s_sym == d_sym
-                        and s_ax is not None
-                        and d_sym_ax is not None
-                        and b_axes[s_ax] == d_sym_ax
-                    ):
-                        dst_st_axes: list[int] = []
-                        ok_b = True
-                        for k in range(len(s_sh)):
-                            src_full = k + (1 if s_ax is not None and k >= s_ax else 0)
-                            dst_full = b_axes[src_full]
-                            if d_sym_ax is not None and dst_full == d_sym_ax:
-                                ok_b = False
-                                break
-                            dst_st_axes.append(
-                                dst_full
-                                - (
-                                    1
-                                    if d_sym_ax is not None and dst_full > d_sym_ax
-                                    else 0
-                                )
-                            )
-                        if ok_b:
-                            if dst_st_axes:
-                                order = sorted(
-                                    range(len(dst_st_axes)),
-                                    key=lambda x: dst_st_axes[x],
-                                )
-                                if order != list(range(len(dst_st_axes))):
-                                    v_ord, sh_ord = _nd_transpose(s_v, s_sh, order)
-                                else:
-                                    v_ord, sh_ord = s_v, s_sh
-                                exp_sh = [1] * len(d_st_sh)
-                                for pos_k, orig_k in enumerate(order):
-                                    exp_sh[dst_st_axes[orig_k]] = sh_ord[pos_k]
-                                m_b = _nd_broadcast(v_ord, tuple(exp_sh), d_st_sh)
-                            else:
-                                m_b = _nd_broadcast(s_v, (), d_st_sh)
-                            _store_mask(m_b)
-            elif op_i == "concat" and st.inputs:
-                ax_c = int(nd.attrs["axis"])
-                if (d_sym_ax is None or ax_c != d_sym_ax) and any(
-                    ch in struct_masks for ch in st.inputs
-                ):
-                    st_ax_c = ax_c - (
-                        1 if d_sym_ax is not None and ax_c > d_sym_ax else 0
-                    )
-                    parts_c: list[tuple[list[int], tuple[int, ...]]] = []
-                    ok_cc = True
-                    for ch in st.inputs:
-                        sp_c = _split_sym(sym_shapes[ch])
-                        if sp_c is None or sp_c[0] != d_sym or sp_c[1] != d_sym_ax:
-                            ok_cc = False
-                            break
-                        if ch in struct_masks:
-                            parts_c.append((struct_masks[ch][3], struct_masks[ch][2]))
-                        else:
-                            parts_c.append(
-                                (
-                                    [_SP_DYN] * (math.prod(sp_c[2]) if sp_c[2] else 1),
-                                    sp_c[2],
-                                )
-                            )
-                    if ok_cc and parts_c:
-                        v_cc, _ = _nd_concat(parts_c, st_ax_c)
-                        _store_mask(v_cc)
-            elif op_i in ("gather", "indexed_gather") and st.inputs:
-                ch = st.inputs[0]
-                ax_g = int(nd.attrs["axis"])
-                positions = nd.attrs.get("positions")
-                if (
-                    ch in struct_masks
-                    and positions is not None
-                    and len(positions) > 0
-                    and (d_sym_ax is None or ax_g != d_sym_ax)
-                ):
-                    s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                    if s_sym == d_sym and s_ax == d_sym_ax:
-                        st_ax_g = ax_g - (
-                            1 if d_sym_ax is not None and ax_g > d_sym_ax else 0
-                        )
-                        v_g, _ = _nd_take(s_v, s_sh, positions, st_ax_g)
-                        _store_mask(v_g)
-            elif op_i == "runtime_indexed_scatter_add" and len(st.inputs) == 2:
-                map_s = st.inputs[1]
-                sc_axes = tuple(int(a) for a in nd.attrs["axes"])
-                if (
-                    len(sc_axes) == 1
-                    and map_s in static_int_sets
-                    and (d_sym_ax is None or sc_axes[0] != d_sym_ax)
-                ):
-                    st_ax_sc = sc_axes[0] - (
-                        1 if d_sym_ax is not None and sc_axes[0] > d_sym_ax else 0
-                    )
-                    dim_sc = d_st_sh[st_ax_sc]
-                    valid_set = {
-                        d_idx for d_idx in static_int_sets[map_s] if 0 <= d_idx < dim_sc
-                    }
-                    if len(valid_set) < dim_sc:
-                        inner_sc = (
-                            math.prod(d_st_sh[st_ax_sc + 1 :])
-                            if st_ax_sc + 1 < len(d_st_sh)
-                            else 1
-                        )
-                        m_sc = [
-                            _SP_DYN
-                            if ((idx // inner_sc) % dim_sc) in valid_set
-                            else _SP_ZERO
-                            for idx in range(d_st_sz)
-                        ]
-                        _store_mask(m_sc)
-            elif (
-                op_i == "add"
-                and st.inputs
-                and any(ch in struct_masks for ch in st.inputs)
-            ):
-                coeffs_a = [float(Fraction(*cf)) for cf in nd.attrs["coefficients"]]
-                acc_m = [_SP_ZERO] * d_st_sz
-                ok_add = True
-                for ch, cf in zip(st.inputs, coeffs_a, strict=True):
-                    if cf == 0.0:
-                        continue
-                    if ch in struct_masks:
-                        s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                        if s_sym != d_sym or s_ax != d_sym_ax or s_sh != d_st_sh:
-                            ok_add = False
-                            break
-                        if cf == 1.0:
-                            term_v = s_v
-                        else:
-                            term_v = [
-                                _SP_ZERO if v == _SP_ZERO else _SP_DYN for v in s_v
-                            ]
-                    else:
-                        term_v = [_SP_DYN] * d_st_sz
-                    acc_m = [
-                        tv if av == _SP_ZERO else (av if tv == _SP_ZERO else _SP_DYN)
-                        for av, tv in zip(acc_m, term_v, strict=True)
-                    ]
-                if ok_add:
-                    _store_mask(acc_m)
-            elif op_i == "neg" and len(st.inputs) == 1 and st.inputs[0] in struct_masks:
-                s_sym, s_ax, s_sh, s_v = struct_masks[st.inputs[0]]
-                if s_sym == d_sym and s_ax == d_sym_ax and s_sh == d_st_sh:
-                    _store_mask([_SP_ZERO if v == _SP_ZERO else _SP_DYN for v in s_v])
-            elif (
-                op_i == "scale" and len(st.inputs) == 1 and st.inputs[0] in struct_masks
-            ):
-                s_sym, s_ax, s_sh, s_v = struct_masks[st.inputs[0]]
-                if s_sym == d_sym and s_ax == d_sym_ax and s_sh == d_st_sh:
-                    num, den = nd.attrs["factor"]
-                    if num == 0:
-                        _store_mask([_SP_ZERO] * d_st_sz)
-                    elif num == den:
-                        _store_mask(s_v)
-                    else:
-                        _store_mask(
-                            [_SP_ZERO if v == _SP_ZERO else _SP_DYN for v in s_v]
-                        )
-            elif (
-                op_i == "multiply"
-                and len(st.inputs) == 2
-                and (st.inputs[0] in struct_masks or st.inputs[1] in struct_masks)
-            ):
-                # Conservative IEEE-754-safe multiply rule: only preserve 0*0->0 and 1*x->x
-                # (never folds DYN * 0 -> 0 in case DYN is non-finite).
-                m_pair: list[list[int]] = []
-                ok_mul = True
-                for ch in st.inputs:
-                    if ch in struct_masks:
-                        s_sym, s_ax, s_sh, s_v = struct_masks[ch]
-                        if s_sym != d_sym or s_ax != d_sym_ax or s_sh != d_st_sh:
-                            ok_mul = False
-                            break
-                        m_pair.append(s_v)
-                    else:
-                        m_pair.append([_SP_DYN] * d_st_sz)
-                if ok_mul:
-                    m0, m1 = m_pair
-                    m_out = [
-                        _SP_ZERO
-                        if (a0 == _SP_ZERO and a1 == _SP_ZERO)
-                        else (
-                            a1 if a0 == _SP_ONE else (a0 if a1 == _SP_ONE else _SP_DYN)
-                        )
-                        for a0, a1 in zip(m0, m1, strict=True)
-                    ]
-                    _store_mask(m_out)
-        except (ValueError, KeyError, IndexError, TypeError):
-            continue
-
-    # Backward element-level demand propagation: mark elements provably never read
-    # by any consumer or public output so backward NT contractions skip dead outputs.
-    consumers_of: dict[int, list[int]] = {}
-    for c_idx, st_c in enumerate(plan.steps):
-        for ch_c in st_c.inputs:
-            consumers_of.setdefault(ch_c, []).append(c_idx)
-
-    demand_masks: dict[
-        int, tuple[str | None, int | None, tuple[int, ...], list[int]]
-    ] = {}
-    for i in range(len(plan.steps) - 1, -1, -1):
-        if i in output_step_set:
-            continue
-        st_i = plan.steps[i]
-        if st_i.node.spec.dtype != "float32":
-            continue
-        sp_i = _split_sym(sym_shapes[i])
-        if sp_i is None:
-            continue
-        i_sym, i_ax, i_st_sh = sp_i
-        i_st_sz = math.prod(i_st_sh) if i_st_sh else 1
-        cons = consumers_of.get(i)
-        if not cons:
-            continue
-        agg_dem = [0] * i_st_sz
-        all_live = False
-        for c in cons:
-            st_c = plan.steps[c]
-            nd_c = st_c.node
-            op_c = nd_c.op
-            sp_c = _split_sym(sym_shapes[c])
-            if sp_c is None:
-                all_live = True
-                break
-            c_sym, c_ax, c_st_sh = sp_c
-            c_st_sz = math.prod(c_st_sh) if c_st_sh else 1
-            c_has_dem = c in demand_masks
-            out_dem = demand_masks[c][3] if c_has_dem else None
-            try:
-                if op_c in ("stop_gradient", "add", "neg", "scale"):
-                    if (
-                        not c_has_dem
-                        or c_sym != i_sym
-                        or c_ax != i_ax
-                        or c_st_sh != i_st_sh
-                    ):
-                        all_live = True
-                        break
-                    assert out_dem is not None
-                    for k_idx in range(i_st_sz):
-                        if out_dem[k_idx]:
-                            agg_dem[k_idx] = 1
-                elif op_c == "reshape":
-                    if not c_has_dem or c_sym != i_sym or c_st_sz != i_st_sz:
-                        all_live = True
-                        break
-                    if i_sym is not None:
-                        assert i_ax is not None and c_ax is not None
-                        sh_in = sym_shapes[i]
-                        sh_out = sym_shapes[c]
-                        if math.prod(int(d.factor) for d in sh_in[:i_ax]) != math.prod(
-                            int(d.factor) for d in sh_out[:c_ax]
-                        ) or math.prod(
-                            int(d.factor) for d in sh_in[i_ax + 1 :]
-                        ) != math.prod(int(d.factor) for d in sh_out[c_ax + 1 :]):
-                            all_live = True
-                            break
-                    assert out_dem is not None
-                    for k_idx in range(i_st_sz):
-                        if out_dem[k_idx]:
-                            agg_dem[k_idx] = 1
-                elif op_c == "transpose":
-                    if not c_has_dem or c_sym != i_sym:
-                        all_live = True
-                        break
-                    assert out_dem is not None
-                    axes_t = tuple(int(a) for a in nd_c.attrs["axes"])
-                    if i_sym is None:
-                        inv_t = [0] * len(axes_t)
-                        for o_a, i_a in enumerate(axes_t):
-                            inv_t[i_a] = o_a
-                        in_d, _ = _nd_transpose(out_dem, c_st_sh, inv_t)
-                    else:
-                        assert i_ax is not None and c_ax is not None
-                        if axes_t[c_ax] != i_ax:
-                            all_live = True
-                            break
-                        st_perm = [
-                            (a - 1 if a > i_ax else a) for a in axes_t if a != i_ax
-                        ]
-                        inv_p = [0] * len(st_perm)
-                        for o_a, i_a in enumerate(st_perm):
-                            inv_p[i_a] = o_a
-                        in_d, _ = _nd_transpose(out_dem, c_st_sh, inv_p)
-                    for k_idx in range(i_st_sz):
-                        if in_d[k_idx]:
-                            agg_dem[k_idx] = 1
-                elif op_c == "slice":
-                    if c_sym != i_sym or c_ax != i_ax:
-                        all_live = True
-                        break
-                    ranges_s = nd_c.attrs["ranges"]
-                    if i_ax is not None and int(ranges_s[i_ax][0]) != 0:
-                        all_live = True
-                        break
-                    st_ranges = [
-                        (int(s0), int(s1))
-                        for ax, (s0, s1) in enumerate(ranges_s)
-                        if ax != i_ax
-                    ]
-                    src_d = out_dem if out_dem is not None else [1] * c_st_sz
-                    in_st = _nd_strides(i_st_sh)
-                    out_st = _nd_strides(c_st_sh)
-                    rank_s = len(c_st_sh)
-                    for flat_c in range(c_st_sz):
-                        if not src_d[flat_c]:
-                            continue
-                        rem = flat_c
-                        dst_flat = 0
-                        for ax in range(rank_s):
-                            cc = rem // out_st[ax]
-                            rem -= cc * out_st[ax]
-                            dst_flat += (cc + st_ranges[ax][0]) * in_st[ax]
-                        agg_dem[dst_flat] = 1
-                elif op_c in ("gather", "indexed_gather"):
-                    ax_g = int(nd_c.attrs["axis"])
-                    positions_g = nd_c.attrs.get("positions")
-                    if (
-                        c_sym != i_sym
-                        or c_ax != i_ax
-                        or positions_g is None
-                        or len(positions_g) == 0
-                        or (i_ax is not None and ax_g == i_ax)
-                    ):
-                        all_live = True
-                        break
-                    st_ax_g = ax_g - (1 if i_ax is not None and ax_g > i_ax else 0)
-                    src_d = out_dem if out_dem is not None else [1] * c_st_sz
-                    outer_g = math.prod(i_st_sh[:st_ax_g]) if st_ax_g > 0 else 1
-                    inner_g = (
-                        math.prod(i_st_sh[st_ax_g + 1 :])
-                        if st_ax_g + 1 < len(i_st_sh)
-                        else 1
-                    )
-                    dim_in_g = i_st_sh[st_ax_g]
-                    dim_out_g = c_st_sh[st_ax_g]
-                    for o_i in range(outer_g):
-                        for o_k, s_p in enumerate(positions_g):
-                            p_i = int(s_p)
-                            if 0 <= p_i < dim_in_g:
-                                src_base = (o_i * dim_out_g + o_k) * inner_g
-                                dst_base = (o_i * dim_in_g + p_i) * inner_g
-                                for k_in in range(inner_g):
-                                    if src_d[src_base + k_in]:
-                                        agg_dem[dst_base + k_in] = 1
-                elif op_c == "scatter_add":
-                    ax_sc = int(nd_c.attrs["axis"])
-                    positions_sc = nd_c.attrs.get("positions")
-                    if (
-                        not c_has_dem
-                        or c_sym != i_sym
-                        or c_ax != i_ax
-                        or positions_sc is None
-                        or len(positions_sc) == 0
-                        or (i_ax is not None and ax_sc == i_ax)
-                    ):
-                        all_live = True
-                        break
-                    assert out_dem is not None
-                    st_ax_sc = ax_sc - (1 if i_ax is not None and ax_sc > i_ax else 0)
-                    in_d, _ = _nd_take(out_dem, c_st_sh, positions_sc, st_ax_sc)
-                    for k_idx in range(i_st_sz):
-                        if in_d[k_idx]:
-                            agg_dem[k_idx] = 1
-                elif (
-                    op_c == "runtime_indexed_select"
-                    and len(st_c.inputs) == 2
-                    and st_c.inputs[0] == i
-                ):
-                    map_s = st_c.inputs[1]
-                    sel_axes = tuple(int(a) for a in nd_c.attrs["axes"])
-                    if (
-                        len(sel_axes) != 1
-                        or map_s not in static_int_sets
-                        or (i_ax is not None and sel_axes[0] == i_ax)
-                    ):
-                        all_live = True
-                        break
-                    st_ax_sel = sel_axes[0] - (
-                        1 if i_ax is not None and sel_axes[0] > i_ax else 0
-                    )
-                    dim_sel = i_st_sh[st_ax_sel]
-                    valid_set = {
-                        d_idx
-                        for d_idx in static_int_sets[map_s]
-                        if 0 <= d_idx < dim_sel
-                    }
-                    if valid_set:
-                        inner_sel = (
-                            math.prod(i_st_sh[st_ax_sel + 1 :])
-                            if st_ax_sel + 1 < len(i_st_sh)
-                            else 1
-                        )
-                        for k_idx in range(i_st_sz):
-                            if ((k_idx // inner_sel) % dim_sel) in valid_set:
-                                agg_dem[k_idx] = 1
-                elif op_c == "concat":
-                    ax_cc = int(nd_c.attrs["axis"])
-                    if (
-                        not c_has_dem
-                        or c_sym != i_sym
-                        or c_ax != i_ax
-                        or (i_ax is not None and ax_cc == i_ax)
-                    ):
-                        all_live = True
-                        break
-                    assert out_dem is not None
-                    st_ax_cc = ax_cc - (1 if i_ax is not None and ax_cc > i_ax else 0)
-                    cur_off = 0
-                    for ch_cc in st_c.inputs:
-                        ext_cc = int(sym_shapes[ch_cc][ax_cc].factor)
-                        if ch_cc == i:
-                            sl_ranges = [
-                                (cur_off, cur_off + ext_cc)
-                                if ax == st_ax_cc
-                                else (0, c_st_sh[ax])
-                                for ax in range(len(c_st_sh))
-                            ]
-                            in_d, _ = _nd_slice(out_dem, c_st_sh, sl_ranges)
-                            for k_idx in range(i_st_sz):
-                                if in_d[k_idx]:
-                                    agg_dem[k_idx] = 1
-                        cur_off += ext_cc
-                else:
-                    all_live = True
-                    break
-            except (ValueError, KeyError, IndexError, TypeError):
-                all_live = True
-                break
-        if not all_live and not all(agg_dem):
-            demand_masks[i] = (i_sym, i_ax, i_st_sh, agg_dem)
-
+    """Propagate compile-time structural zero/one masks (forward) and live demand masks (backward)."""
+    _, struct_masks, demand_masks = analyze_plan_static_support(
+        plan,
+        sym_shapes,
+        depends_on_runtime_input,
+        weight_feeds,
+        output_step_set,
+    )
     return struct_masks, demand_masks
 
 
@@ -1044,6 +249,9 @@ def _try_emit_warp_2d_matmul(
     demand_masks: typing.Mapping[int, tuple[str | None, int | None, typing.Any]]
     | None = None,
     is_small_region: bool = False,
+    direct_sparse_a: tuple[int, bool, StaticSupport, tuple[int, ...]] | None = None,
+    static_offsets: typing.Mapping[int, int] | None = None,
+    uniform_constants: typing.Mapping[int, typing.Any] | None = None,
 ) -> str | None:
     """Emit a warp-cooperative register-tiled 2D batched matmul (NT / NN / TN) inside NodeLocal.
 
@@ -1114,8 +322,16 @@ def _try_emit_warp_2d_matmul(
         and plan.steps[in1_mm].node.spec.dtype == "float32"
     ):
         return None
-    in0_src = _unwrap_mm_operand(in0_mm, int(sh0_mm[1].factor) * int(sh0_mm[2].factor))
-    in1_src = _unwrap_mm_operand(in1_mm, int(sh1_mm[1].factor) * int(sh1_mm[2].factor))
+    in0_src = (
+        -1
+        if (direct_sparse_a is not None and direct_sparse_a[0] == 0)
+        else _unwrap_mm_operand(in0_mm, int(sh0_mm[1].factor) * int(sh0_mm[2].factor))
+    )
+    in1_src = (
+        -1
+        if (direct_sparse_a is not None and direct_sparse_a[0] == 1)
+        else _unwrap_mm_operand(in1_mm, int(sh1_mm[1].factor) * int(sh1_mm[2].factor))
+    )
     if in0_src is None or in1_src is None:
         return None
 
@@ -1243,15 +459,19 @@ def _try_emit_warp_2d_matmul(
                         else:
                             _grp_rows.setdefault(cols_i, []).append(am_i)
                     if _grp_rows and all(len(cols_g) <= 8 for cols_g in _grp_rows):
+                        _internal_only_nt = (
+                            s not in reg.external_outputs and s in eff_smem_offsets
+                        )
                         blk_blocks: list[str] = []
-                        for am_z in _zero_rows:
-                            stores_z = _mm_stores(
-                                "static_cast<unsigned int>(l_lane)",
-                                row_expr=f"{am_z}u",
-                            )
-                            blk_blocks.append(
-                                f"    if (l_lane < {n_mm}) {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
-                            )
+                        if not _internal_only_nt:
+                            for am_z in _zero_rows:
+                                stores_z = _mm_stores(
+                                    "static_cast<unsigned int>(l_lane)",
+                                    row_expr=f"{am_z}u",
+                                )
+                                blk_blocks.append(
+                                    f"    if (l_lane < {n_mm}) {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
+                                )
                         for cols_g, rows_g in _grp_rows.items():
                             g_lines: list[str] = ["    {"]
                             for ci_g, bn_g in enumerate(cols_g):
@@ -1271,6 +491,11 @@ def _try_emit_warp_2d_matmul(
                                 g_lines.append(
                                     f"      const float bg_{ci_g} = {b_ld_ge};"
                                 )
+                            live_col_cond = (
+                                " || ".join(f"(l_lane == {c_g})" for c_g in cols_g)
+                                if _internal_only_nt
+                                else f"l_lane < {n_mm}"
+                            )
                             for am_i in rows_g:
                                 a_ld_c = _mm_load_2d(
                                     a_ch_nt,
@@ -1308,7 +533,7 @@ def _try_emit_warp_2d_matmul(
                                 g_lines.append(
                                     f"        const float row_out = {sel_expr};"
                                 )
-                                g_lines.append(f"        if (l_lane < {n_mm}) {{")
+                                g_lines.append(f"        if ({live_col_cond}) {{")
                                 g_lines.append(
                                     f"          const float val_s = {scaled_nt};"
                                 )
@@ -1625,6 +850,216 @@ def _try_emit_warp_2d_matmul(
                     True,
                     int(sh0_mm[1].factor),
                     in1_mm,
+                )
+        # Direct source-backed block-partitioned sparse Path B:
+        # Reads nonzero entries of op(A)[M, K] straight from compact backing
+        # tensors discovered by StaticSupport, eliminating dense sparse-assembly
+        # SMEM/HBM buffers and loading only one connected block's B columns at a time.
+        if (
+            direct_sparse_a is not None
+            and a_ch_nn == -1
+            and b_ch_nn is not None
+            and b_ch_nn >= 0
+            and 4 <= k_nn <= 28
+        ):
+            _, _sp_trans, sup_a, _ = direct_sparse_a
+            scaled_nn = (
+                "ein_acc"
+                if coeff == (1, 1)
+                else f"({_cuda_lit('float32', coeff)} * ein_acc)"
+            )
+            col_loop_open = (
+                "    const unsigned int col = static_cast<unsigned int>(l_lane);\n"
+                if n_mm <= 32
+                else f"    for (unsigned int col_base = 0; col_base < {n_mm}u; col_base += 32u) {{\n"
+                f"      const unsigned int col = col_base + static_cast<unsigned int>(l_lane);\n"
+            )
+            col_loop_close = "" if n_mm <= 32 else "    }\n"
+            col_guard_open = (
+                "" if (n_mm % 32 == 0) else f"      if (col < {n_mm}u) {{\n"
+            )
+            col_guard_close = "" if (n_mm % 32 == 0) else "      }\n"
+
+            def _load_support_src(src_id: int, flat_idx: int) -> str | None:
+                if uniform_constants and src_id in uniform_constants:
+                    return _cuda_lit("float32", uniform_constants[src_id])
+                if src_id in eff_smem_offsets:
+                    return f"sm_node[{eff_smem_offsets[src_id]} + {flat_idx}u]"
+                if src_id in dyn_slot_id:
+                    sl_src = dyn_slot_id[src_id]
+                    off_src = (
+                        f"__ldg(dyn_offs + {sl_src})"
+                        if eff_use_offs_ptr
+                        else f"dyn_off_{sl_src}"
+                    )
+                    w_src = int(_sym_product(sym_shapes[src_id]).factor)
+                    if src_id in fp16_dyn_steps:
+                        return (
+                            f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_src}) "
+                            f"+ static_cast<size_t>(node_i) * {w_src}ULL + {flat_idx}u))"
+                        )
+                    return (
+                        f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_src}) "
+                        f"+ static_cast<size_t>(node_i) * {w_src}ULL + {flat_idx}u)"
+                    )
+                if static_offsets and src_id in static_offsets:
+                    return (
+                        f"__ldg(reinterpret_cast<const float*>(static_arena + {static_offsets[src_id]}ULL) "
+                        f"+ {flat_idx}u)"
+                    )
+                return None
+
+            def _emit_affine_expr(entry: AffineEntry) -> str | None:
+                parts: list[str] = []
+                if entry.const != 0:
+                    parts.append(
+                        _cuda_lit(
+                            "float32",
+                            (entry.const.numerator, entry.const.denominator),
+                        )
+                    )
+                for sid, sflat, cf in entry.terms:
+                    ld = _load_support_src(sid, sflat)
+                    if ld is None:
+                        return None
+                    if cf == 1:
+                        parts.append(ld)
+                    elif cf == -1:
+                        parts.append(f"(-({ld}))")
+                    else:
+                        lit = _cuda_lit("float32", (cf.numerator, cf.denominator))
+                        parts.append(f"({lit} * ({ld}))")
+                if not parts:
+                    return "0.0f"
+                if len(parts) == 1:
+                    return parts[0]
+                return "(" + " + ".join(parts) + ")"
+
+            grid_2d = sup_a.grid_2d(m_mm, k_nn, transpose=a_trans_nn)
+            blocks_2d = sup_a.connected_blocks_2d(m_mm, k_nn, transpose=a_trans_nn)
+            covered_rows = {r for rows_b, _ in blocks_2d for r in rows_b}
+            zero_rows_sp = [r for r in range(m_mm) if r not in covered_rows]
+            same_smem_b = (
+                s in eff_smem_offsets
+                and b_ch_nn in eff_smem_offsets
+                and eff_smem_offsets[s] == eff_smem_offsets[b_ch_nn]
+            )
+            ok_ds = True
+            body_chunks: list[str] = []
+            if same_smem_b or len(blocks_2d) <= 1:
+                active_cols = sorted({c for _, cols_b in blocks_2d for c in cols_b})
+                col_to_slot = {c: idx_c for idx_c, c in enumerate(active_cols)}
+                if active_cols:
+                    body_chunks.append(f"        float b_col[{len(active_cols)}];")
+                    for idx_c, bk_i in enumerate(active_cols):
+                        b_ld_i = _mm_load_2d(b_ch_nn, f"{bk_i}u", "col", k_nn, n_mm)
+                        if b_ld_i is None:
+                            ok_ds = False
+                            break
+                        body_chunks.append(f"        b_col[{idx_c}] = {b_ld_i};")
+                if ok_ds:
+                    for am_i in range(m_mm):
+                        stores_am = _mm_stores("col", row_expr=f"{am_i}u")
+                        nz_e = [
+                            (bk_i, grid_2d[am_i][bk_i])
+                            for bk_i in range(k_nn)
+                            if grid_2d[am_i][bk_i] is not None
+                            and not grid_2d[am_i][bk_i].is_zero
+                        ]
+                        if not nz_e:
+                            body_chunks.append(
+                                f"        {{ const float val_s = 0.0f; {' '.join(stores_am)} }}"
+                            )
+                            continue
+                        row_stmts: list[str] = []
+                        for t_idx, (bk_i, ent) in enumerate(nz_e):
+                            assert ent is not None
+                            bv = f"b_col[{col_to_slot[bk_i]}]"
+                            if ent.is_one:
+                                row_stmts.append(
+                                    f"float ein_acc = {bv};"
+                                    if t_idx == 0
+                                    else f"ein_acc += {bv};"
+                                )
+                            else:
+                                a_ex = _emit_affine_expr(ent)
+                                if a_ex is None:
+                                    ok_ds = False
+                                    break
+                                row_stmts.append(
+                                    f"float ein_acc = ({a_ex}) * {bv};"
+                                    if t_idx == 0
+                                    else f"ein_acc = fmaf({a_ex}, {bv}, ein_acc);"
+                                )
+                        if not ok_ds:
+                            break
+                        row_stmts.append(f"const float val_s = {scaled_nn};")
+                        row_stmts.append(" ".join(stores_am))
+                        body_chunks.append("        { " + " ".join(row_stmts) + " }")
+            else:
+                # Disjoint connected blocks: load only one block's B columns at a time
+                # to minimize live register footprint (e.g. max 3-5 floats instead of K).
+                for am_z in zero_rows_sp:
+                    stores_z = _mm_stores("col", row_expr=f"{am_z}u")
+                    body_chunks.append(
+                        f"        {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
+                    )
+                for rows_b, cols_b in blocks_2d:
+                    blk_lines: list[str] = ["        {"]
+                    blk_lines.append(f"          float b_blk[{len(cols_b)}];")
+                    col_to_slot = {c: idx_c for idx_c, c in enumerate(cols_b)}
+                    for idx_c, bk_i in enumerate(cols_b):
+                        b_ld_i = _mm_load_2d(b_ch_nn, f"{bk_i}u", "col", k_nn, n_mm)
+                        if b_ld_i is None:
+                            ok_ds = False
+                            break
+                        blk_lines.append(f"          b_blk[{idx_c}] = {b_ld_i};")
+                    if not ok_ds:
+                        break
+                    for am_i in rows_b:
+                        stores_am = _mm_stores("col", row_expr=f"{am_i}u")
+                        nz_e = [
+                            (bk_i, grid_2d[am_i][bk_i])
+                            for bk_i in cols_b
+                            if grid_2d[am_i][bk_i] is not None
+                            and not grid_2d[am_i][bk_i].is_zero
+                        ]
+                        row_stmts = []
+                        for t_idx, (bk_i, ent) in enumerate(nz_e):
+                            assert ent is not None
+                            bv = f"b_blk[{col_to_slot[bk_i]}]"
+                            if ent.is_one:
+                                row_stmts.append(
+                                    f"float ein_acc = {bv};"
+                                    if t_idx == 0
+                                    else f"ein_acc += {bv};"
+                                )
+                            else:
+                                a_ex = _emit_affine_expr(ent)
+                                if a_ex is None:
+                                    ok_ds = False
+                                    break
+                                row_stmts.append(
+                                    f"float ein_acc = ({a_ex}) * {bv};"
+                                    if t_idx == 0
+                                    else f"ein_acc = fmaf({a_ex}, {bv}, ein_acc);"
+                                )
+                        if not ok_ds:
+                            break
+                        row_stmts.append(f"const float val_s = {scaled_nn};")
+                        row_stmts.append(" ".join(stores_am))
+                        blk_lines.append("          { " + " ".join(row_stmts) + " }")
+                    if not ok_ds:
+                        break
+                    blk_lines.append("        }")
+                    body_chunks.append("\n".join(blk_lines))
+            if ok_ds:
+                return (
+                    f"  {{\n"
+                    f"{col_loop_open}{col_guard_open}"
+                    + "\n".join(body_chunks)
+                    + f"\n{col_guard_close}{col_loop_close}"
+                    f"  }}"
                 )
         # Resolve compile-time structural zero/one mask for op(A)[M, K] when available.
         a_sp_mask: list[list[int]] | None = None
@@ -2144,8 +1579,10 @@ def emit_cuda_resident_dynamic_source(
                 # Best-effort compile-time constant folding for static sparsity detection.
                 continue
 
-    struct_sparsity_masks, demand_sparsity_masks = _compute_structural_sparsity_masks(
-        plan, sym_shapes, depends_on_runtime_input, weight_feeds, output_step_set
+    static_support_map, struct_sparsity_masks, demand_sparsity_masks = (
+        analyze_plan_static_support(
+            plan, sym_shapes, depends_on_runtime_input, weight_feeds, output_step_set
+        )
     )
 
     pinned_load_time_static = frozenset(
@@ -2756,9 +2193,15 @@ def emit_cuda_resident_dynamic_source(
     node_regions: list[_NodeLocalRegion] = []
     step_to_region: dict[int, _NodeLocalRegion] = {}
     internal_smem_only: set[int] = set()
+    direct_sparse_a_info: dict[
+        int, tuple[int, bool, StaticSupport, tuple[int, ...]]
+    ] = {}
+    support_step_dep_overrides: dict[int, tuple[int, ...]] = {}
+    support_backing_sources: frozenset[int] = frozenset()
+    support_elided_steps: frozenset[int] = frozenset()
     if enable_node_local_fusion:
         raw_regions: list[_NodeLocalRegion] = []
-        region_absorbed = (
+        base_region_absorbed = (
             csr_absorbed
             | mlp_absorbed
             | frozenset(node_invariant_widths)
@@ -2776,8 +2219,256 @@ def emit_cuda_resident_dynamic_source(
                 continue
             for d in (i_niw, *_collect_virtual_deps(plan, i_niw)):
                 for ch in plan.steps[d].inputs:
-                    if not plan.steps[ch].virtual and ch not in region_absorbed:
+                    if not plan.steps[ch].virtual and ch not in base_region_absorbed:
                         absorbed_boundary_ins.add(ch)
+
+        # Static-support direct source-backed sparse contractions:
+        # For any NodeLocal-eligible 3D float32 NN/TN einsum whose sparse operand A
+        # has exact affine StaticSupport backed by compact materialized source(s),
+        # bypass the dense sparse-assembly chain (concat/gather/scatter_add/transpose)
+        # and dead-code-elide any assembly steps that become unreferenced.
+        def _unwrap_b_candidate(
+            ch_raw: int, reg_sym_c: str, expected_elems: int
+        ) -> int | None:
+            cur = ch_raw
+            while plan.steps[cur].virtual:
+                nd_c = plan.steps[cur].node
+                if (
+                    nd_c.op in ("reshape", "stop_gradient")
+                    and len(plan.steps[cur].inputs) == 1
+                ):
+                    cur = plan.steps[cur].inputs[0]
+                else:
+                    return None
+            sh_c = sym_shapes[cur]
+            if (
+                sh_c
+                and sh_c[0].sym == reg_sym_c
+                and sh_c[0].factor == 1
+                and all(d.is_static for d in sh_c[1:])
+                and math.prod(int(d.factor) for d in sh_c[1:]) == expected_elems
+                and plan.steps[cur].node.spec.dtype == "float32"
+                and cur not in base_region_absorbed
+            ):
+                return cur
+            return None
+
+        bypassed_a_roots: set[int] = set()
+        backing_src_set: set[int] = set()
+        for s_ds, st_ds in enumerate(plan.steps):
+            if (
+                st_ds.virtual
+                or s_ds in base_region_absorbed
+                or s_ds in all_gemm_steps
+                or st_ds.node.op != "einsum"
+                or len(st_ds.inputs) != 2
+                or st_ds.node.spec.dtype != "float32"
+                or _accumulation_dtype(plan, s_ds) != "float32"
+            ):
+                continue
+            sh_ds = sym_shapes[s_ds]
+            if not (
+                len(sh_ds) == 3
+                and sh_ds[0].sym is not None
+                and sh_ds[0].factor == 1
+                and sh_ds[1].is_static
+                and sh_ds[2].is_static
+            ):
+                continue
+            reg_sym_ds = sh_ds[0].sym
+            if not _is_node_local_step(
+                plan,
+                s_ds,
+                sym_shapes,
+                uniform_constants,
+                base_region_absorbed,
+                all_gemm_steps,
+                reg_sym_ds,
+            ):
+                continue
+            m_ds, n_ds = int(sh_ds[1].factor), int(sh_ds[2].factor)
+            if not (4 <= m_ds <= 16 and 16 <= n_ds and m_ds * n_ds >= 64):
+                continue
+            a_ds = st_ds.node.attrs
+            out_lbls_ds = tuple(a_ds["output"])
+            if len(out_lbls_ds) != 3:
+                continue
+            m_lbl_ds, n_lbl_ds = out_lbls_ds[1], out_lbls_ds[2]
+            in0_ds, in1_ds = st_ds.inputs
+            l0_ds, l1_ds = tuple(a_ds["labels"][0]), tuple(a_ds["labels"][1])
+            sh0_ds, sh1_ds = sym_shapes[in0_ds], sym_shapes[in1_ds]
+            if not (
+                len(l0_ds) == 3
+                and len(l1_ds) == 3
+                and l0_ds[0] == out_lbls_ds[0]
+                and l1_ds[0] == out_lbls_ds[0]
+                and sh0_ds[0].sym == reg_sym_ds
+                and sh0_ds[0].factor == 1
+                and sh1_ds[0].sym == reg_sym_ds
+                and sh1_ds[0].factor == 1
+                and sh0_ds[1].is_static
+                and sh0_ds[2].is_static
+                and sh1_ds[1].is_static
+                and sh1_ds[2].is_static
+            ):
+                continue
+            a_pos_ds: int | None = None
+            a_raw_ds = -1
+            b_raw_ds = -1
+            a_trans_ds = False
+            k_ds = 0
+            if l1_ds[2] == n_lbl_ds and l1_ds[1] not in out_lbls_ds:
+                k_lbl_ds = l1_ds[1]
+                if l0_ds[1] == m_lbl_ds and l0_ds[2] == k_lbl_ds:
+                    a_pos_ds, a_raw_ds, b_raw_ds, a_trans_ds, k_ds = (
+                        0,
+                        in0_ds,
+                        in1_ds,
+                        False,
+                        int(sh1_ds[1].factor),
+                    )
+                elif l0_ds[1] == k_lbl_ds and l0_ds[2] == m_lbl_ds:
+                    a_pos_ds, a_raw_ds, b_raw_ds, a_trans_ds, k_ds = (
+                        0,
+                        in0_ds,
+                        in1_ds,
+                        True,
+                        int(sh1_ds[1].factor),
+                    )
+            elif l0_ds[2] == n_lbl_ds and l0_ds[1] not in out_lbls_ds:
+                k_lbl_ds = l0_ds[1]
+                if l1_ds[1] == m_lbl_ds and l1_ds[2] == k_lbl_ds:
+                    a_pos_ds, a_raw_ds, b_raw_ds, a_trans_ds, k_ds = (
+                        1,
+                        in1_ds,
+                        in0_ds,
+                        False,
+                        int(sh0_ds[1].factor),
+                    )
+                elif l1_ds[1] == k_lbl_ds and l1_ds[2] == m_lbl_ds:
+                    a_pos_ds, a_raw_ds, b_raw_ds, a_trans_ds, k_ds = (
+                        1,
+                        in1_ds,
+                        in0_ds,
+                        True,
+                        int(sh0_ds[1].factor),
+                    )
+            if a_pos_ds is None or not (4 <= k_ds <= 28):
+                continue
+            if _unwrap_b_candidate(b_raw_ds, reg_sym_ds, k_ds * n_ds) is None:
+                continue
+            sup_ds = static_support_map.get(a_raw_ds)
+            if sup_ds is None:
+                continue
+            if not (
+                (
+                    sup_ds.sym is None
+                    or (sup_ds.sym == reg_sym_ds and sup_ds.sym_ax == 0)
+                )
+                and len(sup_ds.entries) == m_ds * k_ds
+            ):
+                continue
+            if not all(e is not None and len(e.terms) <= 2 for e in sup_ds.entries):
+                continue
+            nnz_ds = sum(1 for e in sup_ds.entries if e is not None and not e.is_zero)
+            srcs_ds = tuple(sorted(sup_ds.source_ids()))
+            if len(srcs_ds) > 4:
+                continue
+            if a_raw_ds in srcs_ds:
+                continue
+            srcs_ok = True
+            total_src_w = 0
+            for src_id in srcs_ds:
+                st_src = plan.steps[src_id]
+                if (
+                    st_src.virtual
+                    or st_src.node.spec.dtype != "float32"
+                    or src_id in base_region_absorbed
+                ):
+                    srcs_ok = False
+                    break
+                if src_id in uniform_constants or src_id in static_offsets:
+                    total_src_w += int(_sym_product(sym_shapes[src_id]).factor)
+                elif (
+                    is_dynamic_step[src_id]
+                    and _leading_sym_axis(sym_shapes[src_id], reg_sym_ds) == 0
+                ):
+                    total_src_w += int(_sym_product(sym_shapes[src_id]).factor)
+                else:
+                    srcs_ok = False
+                    break
+            if not srcs_ok:
+                continue
+            if not (nnz_ds <= int(0.75 * m_ds * k_ds) or total_src_w < m_ds * k_ds):
+                continue
+            direct_sparse_a_info[s_ds] = (a_pos_ds, a_trans_ds, sup_ds, srcs_ds)
+            support_step_dep_overrides[s_ds] = (b_raw_ds, *srcs_ds)
+            bypassed_a_roots.add(a_raw_ds)
+            backing_src_set.update(srcs_ds)
+
+        if direct_sparse_a_info:
+            support_backing_sources = frozenset(backing_src_set)
+            # Collect candidate assembly steps reachable backward from bypassed
+            # sparse A operands (stopping at backing sources / inputs / constants).
+            bypassed_anc: set[int] = set()
+            anc_stk = list(bypassed_a_roots)
+            while anc_stk:
+                cur_a = anc_stk.pop()
+                if (
+                    cur_a in bypassed_anc
+                    or cur_a in backing_src_set
+                    or cur_a in base_region_absorbed
+                    or plan.steps[cur_a].node.op in ("input", "constant")
+                ):
+                    continue
+                bypassed_anc.add(cur_a)
+                for ch_a in plan.steps[cur_a].inputs:
+                    if ch_a not in bypassed_anc:
+                        anc_stk.append(ch_a)
+            raw_cons_ds: dict[int, set[int]] = {
+                idx_d: set() for idx_d in range(len(plan.steps))
+            }
+            for idx_d, st_d in enumerate(plan.steps):
+                if (
+                    (st_d.virtual and idx_d not in csr_hbm_keep)
+                    or idx_d in csr_absorbed
+                    or idx_d in mlp_absorbed
+                    or idx_d in uniform_constants
+                ):
+                    continue
+                if idx_d in support_step_dep_overrides:
+                    for ch_d in support_step_dep_overrides[idx_d]:
+                        if not plan.steps[ch_d].virtual:
+                            raw_cons_ds[ch_d].add(idx_d)
+                        else:
+                            for dv_d in (ch_d, *_collect_virtual_deps(plan, ch_d)):
+                                for ch_dv in plan.steps[dv_d].inputs:
+                                    if not plan.steps[ch_dv].virtual:
+                                        raw_cons_ds[ch_dv].add(idx_d)
+                else:
+                    for dv_d in (idx_d, *_collect_virtual_deps(plan, idx_d)):
+                        for ch_d in plan.steps[dv_d].inputs:
+                            if not plan.steps[ch_d].virtual:
+                                raw_cons_ds[ch_d].add(idx_d)
+            protected_ds = (
+                set(output_step_set)
+                | set(csr_hbm_keep)
+                | set(mlp_hbm_keep)
+                | set(force_materialize_steps)
+                | set(all_gemm_steps)
+                | set(base_region_absorbed)
+                | set(absorbed_boundary_ins)
+                | backing_src_set
+            )
+            elided_ds: set[int] = set()
+            for u_a in sorted(bypassed_anc, reverse=True):
+                if u_a in protected_ds or plan.steps[u_a].virtual:
+                    continue
+                if raw_cons_ds[u_a].issubset(elided_ds):
+                    elided_ds.add(u_a)
+            support_elided_steps = frozenset(elided_ds)
+
+        region_absorbed = base_region_absorbed | support_elided_steps
         region_barriers = set(csr_barriers) | set(row_dot_info)
         if mlp_match is not None:
             region_barriers.add(mlp_match.anchor_step)
@@ -2793,6 +2484,8 @@ def emit_cuda_resident_dynamic_source(
                     barriers=frozenset(region_barriers),
                     force_materialize=frozenset(csr_hbm_keep),
                     absorbed_boundary_inputs=frozenset(absorbed_boundary_ins),
+                    step_dep_overrides=support_step_dep_overrides or None,
+                    no_inline_steps=support_backing_sources,
                 )
             )
         # Sort by first step and assign contiguous region_ids across all symbols.
@@ -2814,6 +2507,25 @@ def emit_cuda_resident_dynamic_source(
             for idx_r, r in enumerate(raw_regions)
         ]
 
+    def _eff_nonvirt_deps(step_i: int) -> tuple[int, ...]:
+        if step_i in support_step_dep_overrides:
+            out_d: list[int] = []
+            for ch in support_step_dep_overrides[step_i]:
+                if not plan.steps[ch].virtual:
+                    out_d.append(ch)
+                else:
+                    for dv in (ch, *_collect_virtual_deps(plan, ch)):
+                        for ch_v in plan.steps[dv].inputs:
+                            if not plan.steps[ch_v].virtual:
+                                out_d.append(ch_v)
+            return tuple(out_d)
+        return tuple(
+            ch
+            for d in (step_i, *_collect_virtual_deps(plan, step_i))
+            for ch in plan.steps[d].inputs
+            if not plan.steps[ch].virtual
+        )
+
     # 3b. Generic cheap-elementwise rematerialization across vec_ew regions:
     #     If a vec_ew region writes an activation intermediate (e.g. exp(-z), sigmoid(z))
     #     solely consumed by later vec_ew region(s) of the same width that ALREADY read
@@ -2825,13 +2537,12 @@ def emit_cuda_resident_dynamic_source(
             (st.virtual and i not in csr_hbm_keep)
             or i in csr_absorbed
             or i in mlp_absorbed
+            or i in support_elided_steps
             or i in uniform_constants
         ):
             continue
-        for d in (i, *_collect_virtual_deps(plan, i)):
-            for ch in plan.steps[d].inputs:
-                if not plan.steps[ch].virtual:
-                    all_consumers[ch].add(i)
+        for ch in _eff_nonvirt_deps(i):
+            all_consumers[ch].add(i)
     if mlp_match is not None:
         all_consumers[mlp_match.x_step].add(mlp_match.anchor_step)
         if mlp_match.e_bias_step is not None:
@@ -2943,14 +2654,9 @@ def emit_cuda_resident_dynamic_source(
             rset = set(reg.steps)
             ins: set[int] = set()
             for s in reg.steps:
-                for d in (s, *_collect_virtual_deps(plan, s)):
-                    for ch in plan.steps[d].inputs:
-                        if (
-                            not plan.steps[ch].virtual
-                            and is_dynamic_step[ch]
-                            and ch not in rset
-                        ):
-                            ins.add(ch)
+                for ch in _eff_nonvirt_deps(s):
+                    if is_dynamic_step[ch] and ch not in rset:
+                        ins.add(ch)
             reg_ext_dyn_in[reg.region_id] = ins
 
         remat_ops = frozenset(
@@ -3078,6 +2784,8 @@ def emit_cuda_resident_dynamic_source(
                             plan,
                             sym_shapes,
                             rc_obj.external_outputs,
+                            step_dep_overrides=support_step_dep_overrides or None,
+                            no_inline_steps=support_backing_sources,
                         )
                         if cand_smem_f > 760:
                             ok = False
@@ -3154,7 +2862,12 @@ def emit_cuda_resident_dynamic_source(
                         )
                     else:
                         sm_offs, sm_f, sm_al, sm_in = _pack_smem_intervals(
-                            (*added, *reg.steps), plan, sym_shapes, new_ext
+                            (*added, *reg.steps),
+                            plan,
+                            sym_shapes,
+                            new_ext,
+                            step_dep_overrides=support_step_dep_overrides or None,
+                            no_inline_steps=support_backing_sources,
                         )
                     new_regions.append(
                         _NodeLocalRegion(
@@ -3310,14 +3023,11 @@ def emit_cuda_resident_dynamic_source(
                             if cur in closure:
                                 continue
                             closure.add(cur)
-                            for d in (cur, *_collect_virtual_deps(plan, cur)):
-                                for ch in plan.steps[d].inputs:
-                                    if plan.steps[ch].virtual:
-                                        continue
-                                    if ch in p_set:
-                                        stack.append(ch)
-                                    elif is_dynamic_step[ch]:
-                                        ext_dyn_in.add(ch)
+                            for ch in _eff_nonvirt_deps(cur):
+                                if ch in p_set:
+                                    stack.append(ch)
+                                elif is_dynamic_step[ch]:
+                                    ext_dyn_in.add(ch)
                         if not closure or (closure & c_existing):
                             return None
                         remat_from_p = tuple(s for s in p_all_steps if s in closure)
@@ -3373,7 +3083,13 @@ def emit_cuda_resident_dynamic_source(
                         else:
                             c_offs, c_smem_f, c_aliases, c_inlines = (
                                 _pack_smem_intervals(
-                                    comb_steps, plan, sym_shapes, reg_c.external_outputs
+                                    comb_steps,
+                                    plan,
+                                    sym_shapes,
+                                    reg_c.external_outputs,
+                                    step_dep_overrides=support_step_dep_overrides
+                                    or None,
+                                    no_inline_steps=support_backing_sources,
                                 )
                             )
                             if c_smem_f > eff_max_smem_f:
@@ -3436,7 +3152,12 @@ def emit_cuda_resident_dynamic_source(
                 accepted_drop, per_consumer_plan = chosen
                 new_ext_p = reg_p.external_outputs - accepted_drop
                 p_offs, p_smem_f, p_aliases, p_inlines = _pack_smem_intervals(
-                    (*reg_p.remat_steps, *reg_p.steps), plan, sym_shapes, new_ext_p
+                    (*reg_p.remat_steps, *reg_p.steps),
+                    plan,
+                    sym_shapes,
+                    new_ext_p,
+                    step_dep_overrides=support_step_dep_overrides or None,
+                    no_inline_steps=support_backing_sources,
                 )
                 reg_by_id[p_id] = _NodeLocalRegion(
                     region_id=reg_p.region_id,
@@ -4861,6 +4582,8 @@ def emit_cuda_resident_dynamic_source(
             continue
         if i in mlp_absorbed and i not in mlp_hbm_keep:
             continue
+        if i in support_elided_steps:
+            continue
         if step.node.op == "input" or i in topo_invariant_steps:
             slot_first[i] = 0
             slot_last[i] = full_life
@@ -4890,11 +4613,10 @@ def emit_cuda_resident_dynamic_source(
         for s in (*reg.remat_steps, *reg.steps):
             if s not in remat_set and s in slot_first:
                 slot_first[s] = min(slot_first[s], r_first)
-            for d in (s, *_collect_virtual_deps(plan, s)):
-                for ch in plan.steps[d].inputs:
-                    ch_eff = zero_add_alias.get(ch, gemm_beta1_alias.get(ch, ch))
-                    if ch_eff in slot_last:
-                        slot_last[ch_eff] = max(slot_last[ch_eff], r_last)
+            for ch in _eff_nonvirt_deps(s):
+                ch_eff = zero_add_alias.get(ch, gemm_beta1_alias.get(ch, ch))
+                if ch_eff in slot_last:
+                    slot_last[ch_eff] = max(slot_last[ch_eff], r_last)
     for c_el, slices_el in concat_gemm_elided.items():
         max_g_el = max(all_consumers[c_el], default=c_el)
         for sub_ch, _, _ in slices_el:
@@ -5768,7 +5490,7 @@ def emit_cuda_resident_dynamic_source(
             if u in live:
                 continue
             live.add(u)
-            for ch in plan.steps[u].inputs:
+            for ch in support_step_dep_overrides.get(u, plan.steps[u].inputs):
                 if ch not in live and (
                     ch in all_set
                     or plan.steps[ch].virtual
@@ -5820,20 +5542,18 @@ def emit_cuda_resident_dynamic_source(
                     elif not plan.steps[ch].virtual and ch in mutable_static_steps:
                         r_slots.add(_static_key(ch))
         for s in all_s:
-            for d in (s, *_collect_virtual_deps(plan, s)):
-                for ch in plan.steps[d].inputs:
-                    if ch in zero_ins_r:
-                        continue
-                    if (
-                        not plan.steps[ch].virtual
-                        and ch in dyn_slot_id
-                        and ch not in reg.smem_offsets
-                        and ch not in reg.smem_inlines
-                        and (ch not in all_set or ch in reg.external_outputs)
-                    ):
-                        r_slots.add(dyn_slot_id[ch])
-                    elif not plan.steps[ch].virtual and ch in mutable_static_steps:
-                        r_slots.add(_static_key(ch))
+            for ch in _eff_nonvirt_deps(s):
+                if ch in zero_ins_r:
+                    continue
+                if (
+                    ch in dyn_slot_id
+                    and ch not in reg.smem_offsets
+                    and ch not in reg.smem_inlines
+                    and (ch not in all_set or ch in reg.external_outputs)
+                ):
+                    r_slots.add(dyn_slot_id[ch])
+                elif ch in mutable_static_steps:
+                    r_slots.add(_static_key(ch))
         return tuple(w_slots), tuple(r_slots)
 
     _PROLOGUE_POINTWISE_OPS = frozenset(
@@ -7502,20 +7222,18 @@ __global__ void __launch_bounds__(256) {kname}(
                     if not plan.steps[ch].virtual and ch in dyn_slot_id:
                         ext_slots.add(dyn_slot_id[ch])
         for s in all_eval_steps:
-            for d in (s, *_collect_virtual_deps(plan, s)):
-                for ch in plan.steps[d].inputs:
-                    if ch in zero_ins:
-                        continue
-                    if (
-                        not plan.steps[ch].virtual
-                        and ch in dyn_slot_id
-                        and ch not in reg.smem_offsets
-                        and ch not in reg.smem_inlines
-                        and (ch not in all_eval_set or ch in reg.external_outputs)
-                    ):
-                        ext_slots.add(dyn_slot_id[ch])
-                        if ch not in all_eval_set:
-                            ext_in_steps.add(ch)
+            for ch in _eff_nonvirt_deps(s):
+                if ch in zero_ins:
+                    continue
+                if (
+                    ch in dyn_slot_id
+                    and ch not in reg.smem_offsets
+                    and ch not in reg.smem_inlines
+                    and (ch not in all_eval_set or ch in reg.external_outputs)
+                ):
+                    ext_slots.add(dyn_slot_id[ch])
+                    if ch not in all_eval_set:
+                        ext_in_steps.add(ch)
         sorted_slots = sorted(ext_slots)
         slot_params = "".join(f", size_t dyn_off_{sl}" for sl in sorted_slots)
         slot_args = "".join(f", ctx->dyn_offsets[{sl}]" for sl in sorted_slots)
@@ -7948,7 +7666,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 if _u in _nl_live:
                     continue
                 _nl_live.add(_u)
-                for _ch in plan.steps[_u].inputs:
+                for _ch in support_step_dep_overrides.get(_u, plan.steps[_u].inputs):
                     if _ch not in _nl_live and (
                         _ch in _nl_eval_set
                         or plan.steps[_ch].virtual
@@ -7972,7 +7690,13 @@ __global__ void __launch_bounds__(256) {kname}(
         ):
             remat_step_set = frozenset(reg.remat_steps)
             s_offs, s_floats, s_aliases, s_inlines = _pack_smem_intervals(
-                list(all_eval_steps), plan, sym_shapes, reg.external_outputs, align=1
+                list(all_eval_steps),
+                plan,
+                sym_shapes,
+                reg.external_outputs,
+                align=1,
+                step_dep_overrides=support_step_dep_overrides or None,
+                no_inline_steps=support_backing_sources,
             )
             s_active = [
                 s for s in all_eval_steps if s not in s_aliases and s not in s_inlines
@@ -8897,7 +8621,9 @@ __global__ void __launch_bounds__(256) {kname}(
                     if (cur_u, pres_ok) in seen_u:
                         continue
                     seen_u.add((cur_u, pres_ok))
-                    for ch_u in plan.steps[cur_u].inputs:
+                    for ch_u in support_step_dep_overrides.get(
+                        cur_u, plan.steps[cur_u].inputs
+                    ):
                         if ch_u in step_direct_or_virt_consumers:
                             step_direct_or_virt_consumers[ch_u].append((u_c, pres_ok))
                         elif (
@@ -9124,6 +8850,7 @@ __global__ void __launch_bounds__(256) {kname}(
                                     and 4 <= k_cand_i <= 28
                                     and (
                                         a_cand_i in new_smem_offs
+                                        or s_r in direct_sparse_a_info
                                         or len(active_eval_steps) <= 8
                                         or (k_cand_i <= 16 and m_mm_i * k_cand_i <= 64)
                                     )
@@ -9199,7 +8926,9 @@ __global__ void __launch_bounds__(256) {kname}(
         if prefer_w32:
             _ext_consumers: dict[int, set[int]] = {}
             for _s_e in active_eval_steps:
-                for _ch_e in plan.steps[_s_e].inputs:
+                for _ch_e in support_step_dep_overrides.get(
+                    _s_e, plan.steps[_s_e].inputs
+                ):
                     if _ch_e in ext_in_steps:
                         _ext_consumers.setdefault(_ch_e, set()).add(_s_e)
             for _ch_e, _cons_e in _ext_consumers.items():
@@ -9258,7 +8987,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     ):
                         seen_red_st.add(lb_st)
                         red_prod_st *= int(dm_st.factor)
-            for ch_st in plan.steps[s_st].inputs:
+            for ch_st in support_step_dep_overrides.get(s_st, plan.steps[s_st].inputs):
                 if (
                     ch_st in staged_einsum_inputs
                     or ch_st in eff_smem_offsets
@@ -9307,7 +9036,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 _cst = plan.steps[_cur]
                 if _cst.node.op in ("runtime_indexed_select", "gather") and _cst.inputs:
                     _nl_gather_srcs.add(_cst.inputs[0])
-                for _ch in _cst.inputs:
+                for _ch in support_step_dep_overrides.get(_cur, _cst.inputs):
                     if _ch in ext_in_steps:
                         _nl_ext_use_cnt[_ch] = _nl_ext_use_cnt.get(_ch, 0) + 1
                         if _u_w > 1 or _cst.node.op in (
@@ -9526,7 +9255,9 @@ __global__ void __launch_bounds__(256) {kname}(
                 if cur_r in seen_r:
                     continue
                 seen_r.add(cur_r)
-                for ch_r in plan.steps[cur_r].inputs:
+                for ch_r in support_step_dep_overrides.get(
+                    cur_r, plan.steps[cur_r].inputs
+                ):
                     if (
                         plan.steps[ch_r].virtual
                         or ch_r in reg.smem_inlines
@@ -9999,6 +9730,9 @@ __global__ void __launch_bounds__(256) {kname}(
                     struct_masks=struct_sparsity_masks,
                     demand_masks=demand_sparsity_masks,
                     is_small_region=(len(active_eval_steps) <= 8),
+                    direct_sparse_a=direct_sparse_a_info.get(s),
+                    static_offsets=static_offsets,
+                    uniform_constants=uniform_constants,
                 )
                 if mm_code is not None:
                     body_lines.append(mm_code)
@@ -10657,6 +10391,8 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
             if i in mlp_absorbed:
                 continue
 
+        if i in support_elided_steps:
+            continue
         if i in step_to_region:
             reg = step_to_region[i]
             if reg.region_id in dynk_prologue_elided_regions:
