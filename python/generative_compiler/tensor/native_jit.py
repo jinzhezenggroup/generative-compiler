@@ -129,6 +129,48 @@ def _cuda_extern_c_shim(prefix: str) -> str:
     return f"""
 namespace {{
 
+struct {prefix}JitCopyDesc {{
+  void* dst;
+  const void* src;
+  std::size_t nbytes;
+}};
+
+__global__ void {prefix}jit_batch_copy_d2d(
+    const {prefix}JitCopyDesc* __restrict__ descs, int n_items) {{
+  const int item = static_cast<int>(blockIdx.x);
+  if (item >= n_items) return;
+  const {prefix}JitCopyDesc d = descs[item];
+  const std::size_t nb = d.nbytes;
+  const int tid = static_cast<int>(threadIdx.x);
+  uint8_t* __restrict__ dst = static_cast<uint8_t*>(d.dst);
+  const uint8_t* __restrict__ src = static_cast<const uint8_t*>(d.src);
+  if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {{
+    const std::size_t n16 = nb >> 4;
+    uint4* dst16 = reinterpret_cast<uint4*>(dst);
+    const uint4* src16 = reinterpret_cast<const uint4*>(src);
+    for (std::size_t i = static_cast<std::size_t>(tid); i < n16; i += 256) {{
+      dst16[i] = src16[i];
+    }}
+    for (std::size_t i = (n16 << 4) + static_cast<std::size_t>(tid); i < nb; i += 256) {{
+      dst[i] = src[i];
+    }}
+  }} else if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3u) == 0u) {{
+    const std::size_t n4 = nb >> 2;
+    uint32_t* dst4 = reinterpret_cast<uint32_t*>(dst);
+    const uint32_t* src4 = reinterpret_cast<const uint32_t*>(src);
+    for (std::size_t i = static_cast<std::size_t>(tid); i < n4; i += 256) {{
+      dst4[i] = src4[i];
+    }}
+    for (std::size_t i = (n4 << 2) + static_cast<std::size_t>(tid); i < nb; i += 256) {{
+      dst[i] = src[i];
+    }}
+  }} else {{
+    for (std::size_t i = static_cast<std::size_t>(tid); i < nb; i += 256) {{
+      dst[i] = src[i];
+    }}
+  }}
+}}
+
 struct {prefix}JitHandle {{
   {prefix}CudaContext* ctx = nullptr;
   cudaStream_t graph_stream = nullptr;
@@ -157,6 +199,8 @@ struct {prefix}JitHandle {{
     std::vector<int> out_slots;
     std::vector<void*> out_ptrs;
     std::vector<std::size_t> out_bytes;
+    {prefix}JitCopyDesc* d_in_descs = nullptr;
+    {prefix}JitCopyDesc* d_out_descs = nullptr;
   }};
   struct CoreGraphEntry {{
     cudaGraphExec_t exec = nullptr;
@@ -177,6 +221,14 @@ struct {prefix}JitHandle {{
       if (full_graphs[k].exec) {{
         cudaGraphExecDestroy(full_graphs[k].exec);
         full_graphs[k].exec = nullptr;
+      }}
+      if (full_graphs[k].d_in_descs) {{
+        cudaFree(full_graphs[k].d_in_descs);
+        full_graphs[k].d_in_descs = nullptr;
+      }}
+      if (full_graphs[k].d_out_descs) {{
+        cudaFree(full_graphs[k].d_out_descs);
+        full_graphs[k].d_out_descs = nullptr;
       }}
     }}
     for (int k = 0; k < kMaxCoreGraphs; ++k) {{
@@ -506,16 +558,97 @@ int {prefix}jit_run_bound(
         cudaGraphExecDestroy(h->full_graphs[slot].exec);
         h->full_graphs[slot].exec = nullptr;
       }}
+      if (h->full_graphs[slot].d_in_descs) {{
+        cudaFree(h->full_graphs[slot].d_in_descs);
+        h->full_graphs[slot].d_in_descs = nullptr;
+      }}
+      if (h->full_graphs[slot].d_out_descs) {{
+        cudaFree(h->full_graphs[slot].d_out_descs);
+        h->full_graphs[slot].d_out_descs = nullptr;
+      }}
+      // Batch small (<= 256 KiB) device-to-device parameter/gradient copies into
+      // one single-launch kernel node per direction instead of 100+ Memcpy nodes.
+      constexpr std::size_t kBatchCopyMaxBytes = 262144ULL;
+      std::vector<{prefix}JitCopyDesc> small_in, small_out;
+      std::vector<int> large_in_idx, large_out_idx;
+      bool desc_ok = true;
+      for (int i = 0; i < n_in; ++i) {{
+        const std::size_t nb = in_bytes[i];
+        if (nb == 0) continue;
+        void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[i]);
+        if (!dst || !in_ptrs[i]) {{ desc_ok = false; break; }}
+        if (nb <= kBatchCopyMaxBytes) small_in.push_back({{dst, in_ptrs[i], nb}});
+        else large_in_idx.push_back(i);
+      }}
+      for (int i = 0; i < n_out && desc_ok; ++i) {{
+        const std::size_t nb = out_bytes[i];
+        if (nb == 0) continue;
+        void* src = {prefix}cuda_slot_ptr(ctx, out_slots[i]);
+        if (!src || !out_ptrs[i]) {{ desc_ok = false; break; }}
+        if (nb <= kBatchCopyMaxBytes) small_out.push_back({{out_ptrs[i], src, nb}});
+        else large_out_idx.push_back(i);
+      }}
+      {prefix}JitCopyDesc* cap_d_in = nullptr;
+      {prefix}JitCopyDesc* cap_d_out = nullptr;
+      if (desc_ok && small_in.size() >= 4) {{
+        const std::size_t db = small_in.size() * sizeof({prefix}JitCopyDesc);
+        if (cudaMalloc(&cap_d_in, db) == cudaSuccess) {{
+          if (cudaMemcpy(cap_d_in, small_in.data(), db, cudaMemcpyHostToDevice) != cudaSuccess) {{
+            cudaFree(cap_d_in);
+            cap_d_in = nullptr;
+          }}
+        }}
+      }}
+      if (desc_ok && small_out.size() >= 4) {{
+        const std::size_t db = small_out.size() * sizeof({prefix}JitCopyDesc);
+        if (cudaMalloc(&cap_d_out, db) == cudaSuccess) {{
+          if (cudaMemcpy(cap_d_out, small_out.data(), db, cudaMemcpyHostToDevice) != cudaSuccess) {{
+            cudaFree(cap_d_out);
+            cap_d_out = nullptr;
+          }}
+        }}
+      }}
       cudaGraph_t graph = nullptr;
       if (cudaStreamBeginCapture(run_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {{
-        int rc_cap = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
+        int rc_cap = 0;
+        if (cap_d_in != nullptr) {{
+          {prefix}jit_batch_copy_d2d<<<static_cast<unsigned int>(small_in.size()), 256, 0, run_stream>>>(
+              cap_d_in, static_cast<int>(small_in.size()));
+          for (int idx_l : large_in_idx) {{
+            void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[idx_l]);
+            if (cudaMemcpyAsync(dst, in_ptrs[idx_l], in_bytes[idx_l], cudaMemcpyDeviceToDevice, run_stream) != cudaSuccess) {{
+              rc_cap = -12;
+              break;
+            }}
+          }}
+        }} else {{
+          rc_cap = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
+        }}
         if (rc_cap == 0) rc_cap = {prefix}cuda_eval(ctx, run_stream, true, true);
-        if (rc_cap == 0) rc_cap = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, run_stream);
+        if (rc_cap == 0) {{
+          if (cap_d_out != nullptr) {{
+            {prefix}jit_batch_copy_d2d<<<static_cast<unsigned int>(small_out.size()), 256, 0, run_stream>>>(
+                cap_d_out, static_cast<int>(small_out.size()));
+            for (int idx_l : large_out_idx) {{
+              void* src = {prefix}cuda_slot_ptr(ctx, out_slots[idx_l]);
+              if (cudaMemcpyAsync(out_ptrs[idx_l], src, out_bytes[idx_l], cudaMemcpyDeviceToDevice, run_stream) != cudaSuccess) {{
+                rc_cap = -14;
+                break;
+              }}
+            }}
+          }} else {{
+            rc_cap = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, run_stream);
+          }}
+        }}
         if (cudaStreamEndCapture(run_stream, &graph) == cudaSuccess && graph != nullptr && rc_cap == 0) {{
           cudaGraphExec_t exec = nullptr;
           if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {{
             auto& ge = h->full_graphs[slot];
             ge.exec = exec;
+            ge.d_in_descs = cap_d_in;
+            ge.d_out_descs = cap_d_out;
+            cap_d_in = nullptr;
+            cap_d_out = nullptr;
             ge.lru_tick = ++h->lru_clock;
             ge.dyn_arena = ctx->dynamic_arena;
             ge.dyn_ver = ctx->dyn_offsets_ver;
@@ -549,6 +682,8 @@ int {prefix}jit_run_bound(
         if (graph) cudaGraphDestroy(graph);
         cudaGetLastError();
       }}
+      if (cap_d_in) cudaFree(cap_d_in);
+      if (cap_d_out) cudaFree(cap_d_out);
     }}
 
     int rc = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);

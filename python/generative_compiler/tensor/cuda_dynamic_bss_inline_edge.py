@@ -1198,8 +1198,16 @@ def _emit_scalar_edge_subgraph(
             w_idx = f"kk * {m_dim} + mm" if w_is_km else f"mm * {k_dim} + kk"
             coef_f = float(Fraction(*coef))
             scale_expr = f"acc * {_f32_lit(coef_f)}" if coef_f != 1.0 else "acc"
+            # Fully unroll small outer loops (always for m_dim <= 16, and in
+            # forward kernels up to m_dim <= 32) so nvcc promotes out_arr[m_dim]
+            # into registers instead of spilling to a local-memory stack frame.
+            outer_unroll = (
+                "#pragma unroll\n  "
+                if (m_dim <= 16 or (var_prefix == "df" and m_dim <= 32))
+                else ""
+            )
             stmts.append(
-                f"for (int mm = 0; mm < {m_dim}; ++mm) {{\n"
+                f"{outer_unroll}for (int mm = 0; mm < {m_dim}; ++mm) {{\n"
                 f"    float acc = 0.0f;\n"
                 f"    #pragma unroll\n"
                 f"    for (int kk = 0; kk < {k_dim}; ++kk) acc = fmaf({in_arr}[kk], __ldg({w_ptr} + {w_idx}), acc);\n"
