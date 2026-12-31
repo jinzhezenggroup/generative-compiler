@@ -821,6 +821,7 @@ def _emit_scalar_edge_subgraph(
     uniform_constants: typing.Mapping[int, typing.Any],
     static_offsets: typing.Mapping[int, int],
     var_prefix: str,
+    inline_steps: frozenset[int] = frozenset(),
 ) -> tuple[list[str], dict[int, list[str]]]:
     """Emit SSA FP32 scalar C++ statements for a pure per-edge TensorIR subgraph.
 
@@ -1061,11 +1062,13 @@ def _emit_scalar_edge_subgraph(
                 stmts.append(f"const int64_t {row_var} = ({row_expr}) * {out_w}LL;")
                 res = []
                 for k in range(out_w):
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(
-                        f"const {ctype} {vn} = __ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {row_var} + {k}LL);"
-                    )
-                    res.append(vn)
+                    ld_expr = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {row_var} + {k}LL)"
+                    if s in inline_steps:
+                        res.append(ld_expr)
+                    else:
+                        vn = f"{var_prefix}_{s}_{k}"
+                        stmts.append(f"const {ctype} {vn} = {ld_expr};")
+                        res.append(vn)
             else:
                 # Virtual static view chain (e.g. gather/slice/reshape over a larger table).
                 tail_sh = tab_sh[len(idx_steps) :]
@@ -1076,11 +1079,13 @@ def _emit_scalar_edge_subgraph(
                     root_off, flat_idx = _resolve_static_view_flat_index(
                         plan, sym_shapes, static_offsets, tab_s, lead_exprs + tail_c
                     )
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(
-                        f"const {ctype} {vn} = __ldg(reinterpret_cast<const {ctype}*>(static_arena + {root_off}ULL) + ({flat_idx}));"
-                    )
-                    res.append(vn)
+                    ld_expr = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {root_off}ULL) + ({flat_idx}))"
+                    if s in inline_steps:
+                        res.append(ld_expr)
+                    else:
+                        vn = f"{var_prefix}_{s}_{k}"
+                        stmts.append(f"const {ctype} {vn} = {ld_expr};")
+                        res.append(vn)
             exprs[s] = res
             continue
 
@@ -1254,6 +1259,8 @@ def _emit_scalar_edge_subgraph(
                     and not terms_k[0].startswith("(-")
                 ):
                     res.append(terms_k[0][1:-1])
+                elif s in inline_steps:
+                    res.append(f"({' + '.join(terms_k)})")
                 else:
                     vn = f"{var_prefix}_{s}_{k}"
                     stmts.append(f"const {ctype} {vn} = {' + '.join(terms_k)};")
@@ -1272,6 +1279,8 @@ def _emit_scalar_edge_subgraph(
                     res.append(b_k)
                 elif b_k in ("1.0f", "1.0"):
                     res.append(a_k)
+                elif s in inline_steps:
+                    res.append(f"(({a_k}) * ({b_k}))")
                 else:
                     vn = f"{var_prefix}_{s}_{k}"
                     stmts.append(f"const {ctype} {vn} = ({a_k}) * ({b_k});")
@@ -1281,7 +1290,8 @@ def _emit_scalar_edge_subgraph(
 
         if op == "divide":
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
-            in1_st = plan.steps[st.inputs[1]]
+            in1_s = st.inputs[1]
+            in1_st = plan.steps[in1_s]
             sqrt_arg_e = None
             if (
                 in1_st.node.op == "sqrt"
@@ -1293,10 +1303,54 @@ def _emit_scalar_edge_subgraph(
                 )
             ):
                 sqrt_arg_e = _get_exprs(in1_st.inputs[0])
+            # Algebraic simplification 1: division by nonzero uniform constant ->
+            # multiply by reciprocal in float32 (unguarded divide in float64).
+            denom_const_f: float | None = None
+            if in1_s in uniform_constants:
+                fv_d = _uniform_val_to_float(uniform_constants[in1_s])
+                if fv_d != 0.0:
+                    denom_const_f = fv_d
+            elif in1_st.node.op == "constant":
+                cvals = in1_st.node.attrs.get("values", ())
+                if cvals:
+                    f0 = float(Fraction(*cvals[0]))
+                    if f0 != 0.0 and all(float(Fraction(*v)) == f0 for v in cvals):
+                        denom_const_f = f0
+            # Algebraic simplification 2: shared scalar denominator across >=2 lanes
+            # (e.g. dx/r, dy/r, dz/r) -> single reciprocal + vector multiply.
+            shared_inv_var: str | None = None
+            if (
+                denom_const_f is None
+                and dt == "float32"
+                and out_w >= 2
+                and len(set(e1)) == 1
+            ):
+                shared_inv_var = f"{var_prefix}_{s}_inv"
+                if sqrt_arg_e is not None and len(set(sqrt_arg_e)) == 1:
+                    stmts.append(
+                        f"const float {shared_inv_var} = (({sqrt_arg_e[0]}) > 0.0f) ? rsqrtf({sqrt_arg_e[0]}) : 0.0f;"
+                    )
+                else:
+                    stmts.append(
+                        f"const float {shared_inv_var} = gqc_safe_div(1.0f, {e1[0]});"
+                    )
             res = []
             for k in range(out_w):
-                if e0[k] == "0.0f":
-                    res.append("0.0f")
+                if e0[k] in ("0.0f", "0.0"):
+                    res.append(zero_lit)
+                elif denom_const_f is not None:
+                    vn = f"{var_prefix}_{s}_{k}"
+                    if dt == "float32":
+                        stmts.append(
+                            f"const float {vn} = ({e0[k]}) * ({_f32_lit(1.0 / denom_const_f)});"
+                        )
+                    else:
+                        stmts.append(f"const {ctype} {vn} = ({e0[k]}) / ({e1[k]});")
+                    res.append(vn)
+                elif shared_inv_var is not None:
+                    vn = f"{var_prefix}_{s}_{k}"
+                    stmts.append(f"const float {vn} = ({e0[k]}) * {shared_inv_var};")
+                    res.append(vn)
                 elif e0[k] == "1.0f" and sqrt_arg_e is not None:
                     # Fuse 1 / sqrt(x) -> (x > 0) ? rsqrtf(x) : 0 (matches gqc_safe_div at 0).
                     vn = f"{var_prefix}_{s}_{k}"
@@ -1354,7 +1408,7 @@ def _emit_scalar_edge_subgraph(
         if op in ("tanh", "exp", "log", "sin", "cos", "abs"):
             fn_map = {
                 "tanh": "tanhf",
-                "exp": "expf",
+                "exp": "__expf",
                 "log": "logf",
                 "sin": "sinf",
                 "cos": "cosf",

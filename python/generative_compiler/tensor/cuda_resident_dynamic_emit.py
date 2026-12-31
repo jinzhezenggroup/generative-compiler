@@ -4760,17 +4760,15 @@ __global__ void __launch_bounds__(256) {kname}(
                 ),
                 default=0,
             )
-            # Detect wide external float32 or BF16/FP16 outputs (16 <= inner <= 64)
-            # that can be staged through a bank-conflict-free per-warp SMEM tile for
-            # 100% coalesced stores instead of stride-inner uncoalesced writes. Only
-            # tile scalar-dominated regions with <= 2 wide outputs (<= 64 elems total);
-            # multi-output wide regions (e.g. 16+ width-16 outputs) belong in kNodeW=16.
+            # Detect wide external float32 or BF16/FP16 outputs (8 <= inner <= 64)
+            # that can be staged sequentially through a bank-conflict-free per-warp
+            # SMEM tile for 100% coalesced stores instead of stride-inner writes.
             tiled_store_steps: set[int] = set()
             max_tiled_w = 0
             cand_tiled = [
                 (s, int(_sym_product(sym_shapes[s]).factor))
                 for s in s_active
-                if 16 <= int(_sym_product(sym_shapes[s]).factor) <= 64
+                if 8 <= int(_sym_product(sym_shapes[s]).factor) <= 64
                 and s not in remat_step_set
                 and s in reg.external_outputs
                 and s in dyn_slot_id
@@ -4778,25 +4776,25 @@ __global__ void __launch_bounds__(256) {kname}(
             ]
             if (
                 cand_tiled
-                and len(cand_tiled) <= 2
+                and len(cand_tiled) <= 4
                 and sum(w_t for _, w_t in cand_tiled) <= 64
             ):
                 for s_t, w_t in cand_tiled:
                     tiled_store_steps.add(s_t)
                     max_tiled_w = max(max_tiled_w, w_t)
             s_eval_set = frozenset(all_eval_steps)
-            # Reject 1-thread-per-row when it would issue uncoalesced wide (>=32) HBM
-            # loads or untiled wide HBM stores (any output >16, or multiple outputs
-            # with width >=8 totaling >32 elements per row where 1 thread/row causes
-            # severe L2 sector write amplification and low SM occupancy), or when the
-            # region is wide rather than scalar-dominated.
+            # Reject 1-thread-per-row when it would issue uncoalesced wide (>=16) HBM
+            # loads or untiled wide HBM stores, or when every active step already has
+            # width >= 8 (where kNodeW=8/16 achieves 100% lane utilization and
+            # coalesced memory transactions without SMEM staging).
             has_wide_ext_read = any(
                 inp not in s_eval_set
                 and inp in dyn_slot_id
-                and int(_sym_product(sym_shapes[inp]).factor) >= 32
+                and int(_sym_product(sym_shapes[inp]).factor) >= 16
                 for s in s_active
                 for inp in plan.steps[s].inputs
             )
+            has_narrow_step = any(w < 8 for w in s_widths)
             untiled_store_widths = [
                 int(_sym_product(sym_shapes[s]).factor)
                 for s in s_active
@@ -4814,6 +4812,7 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             use_scalar_row = (
                 (not has_heavy_op)
+                and has_narrow_step
                 and (not has_wide_ext_read)
                 and (not has_untiled_wide_store)
                 and is_scalar_dominated
@@ -7410,8 +7409,9 @@ __global__ void __launch_bounds__(256) {kname}(
                                 ntr_s = 1 if sw_nr else 0
                                 max_m_s = 32 if nm_s <= 32 else 64
                                 max_n_s = 4 if nn_s <= 4 else (8 if nn_s <= 8 else 16)
+                                sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, 2 * ctx->sm_count); int split_k = static_cast<int>((K_g64 + 255LL) / 256LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + 255LL) / 256LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
                                     f"        {prefix}dynk_gemm_tn_narrow<{nta_s}, {ntb_s}, {max_m_s}, {max_n_s}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(\n"
                                     f"            {nm_s}, {nn_s}, K_g64, {alpha_val:.9e}f, {na_s}, {nb_s}, {sc_p}, {n_g_val}, split_k, 0, {ntr_s}); }}"
                                 )
@@ -7437,8 +7437,9 @@ __global__ void __launch_bounds__(256) {kname}(
                                 gy_s = (sm_v + bm_s - 1) // bm_s
                                 gxy_s = max(1, gx_s * gy_s)
                                 uses_dynk_gemm_tn_64 = True
+                                sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, (2 * ctx->sm_count) / {gxy_s}); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
                                     f"        dim3 grid_dk({gx_s}u, {gy_s}u, static_cast<unsigned int>(split_k));\n"
                                     f"        {prefix}dynk_gemm_tn_64x64<{sa_ty}, {sb_ty}, {bm_s}><<<grid_dk, 256, 0, stream>>>(\n"
                                     f"            {sm_v}, {sn_v}, K_g64, {alpha_val:.9e}f, {sa_p}, {sb_p}, {sc_p}, {n_g_val}, split_k, 0); }}"
@@ -7597,10 +7598,11 @@ __global__ void __launch_bounds__(256) {kname}(
                             nr_tr = 1 if swap_nr else 0
                             max_m_nr = 32 if nr_m <= 32 else 64
                             max_n_nr = 4 if nr_n <= 4 else (8 if nr_n <= 8 else 16)
+                            sk_mult_nr = 1 if (m_g_val * n_g_val <= 1024) else 2
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
-      const int max_sk = std::max(1, 2 * ctx->sm_count);
+      const int max_sk = std::max(1, ({sk_mult_nr} * ctx->sm_count));
       int split_k = static_cast<int>((K_g64 + 255LL) / 256LL);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
@@ -7644,10 +7646,11 @@ __global__ void __launch_bounds__(256) {kname}(
                             gy_tk = (m_g_val + bm_tk - 1) // bm_tk
                             gxy_tk = max(1, gx_tk * gy_tk)
                             uses_dynk_gemm_tn_64 = True
+                            sk_mult_tk = 1 if (m_g_val * n_g_val <= 1024) else 2
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
-      const int max_sk = std::max(1, (2 * ctx->sm_count) / {gxy_tk});
+      const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count) / {gxy_tk});
       int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
@@ -10682,12 +10685,12 @@ __global__ void __launch_bounds__(256) {kname}(
                     seg_peak_bpu = cur_bpu
             if seg_peak_bpu > max_seg_peak_bpu:
                 max_seg_peak_bpu = seg_peak_bpu
-        # Keep peak live segment working set within ~55% of L2 cache (leaving
-        # headroom for uncapped activations and weights) while minimizing chunk
-        # launch overhead (always a multiple of 256 for alignment).
-        # Blackwell (sm_100+/sm_120): ~96 MiB L2; Hopper (sm_90): 50 MiB; sm_80/89: 24-40 MiB.
+        # Keep per-chunk scratch within the L2 working-set budget (~52 MiB on
+        # sm_100+, 28 MiB sm_90, 18 MiB sm_80/89; allow up to 84 MiB on sm_100+
+        # for N-only edge-demat programs where E-axis buffers are already gone).
+        _n_only_demat = edge_demat_match is not None and best_chunk_sym == "N"
         _target_l2_bytes = (
-            52 * 1024 * 1024
+            (84 if _n_only_demat else 52) * 1024 * 1024
             if target_sm_major >= 10
             else (28 * 1024 * 1024 if target_sm_major >= 9 else 18 * 1024 * 1024)
         )
@@ -11028,15 +11031,6 @@ __global__ void __launch_bounds__(256) {kname}(
         kernel_defs.insert(
             0,
             f"""
-__device__ __forceinline__ void {prefix}dynk_cp_async_cg_16(
-    void* smem_ptr, const void* gmem_ptr, bool pred) {{
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
-  const int src_bytes = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\\n" :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
-#endif
-}}
-
 template <typename T_WMMA, typename TA, typename TB, int BM, int BN>
 __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
     int M, int N, int64_t K, float alpha,
@@ -11324,11 +11318,11 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64(
   constexpr int kKPerGrp = kBK / kKSplit;
   constexpr int kSA = BM + 4;
   constexpr int kSB = 68;
-  constexpr size_t kSmemAB = static_cast<size_t>(kBK * kSA + kBK * kSB) * sizeof(float);
+  constexpr int kStageElems = kBK * (kSA + kSB);
+  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof(float);
   constexpr size_t kSmemRed = static_cast<size_t>((kKSplit > 1) ? (kKSplit * BM * 64) : 1) * sizeof(float);
   alignas(16) __shared__ float4 sm_buf[((kSmemAB > kSmemRed ? kSmemAB : kSmemRed) + 15) / 16];
-  float* sA = reinterpret_cast<float*>(sm_buf);
-  float* sB = sA + kBK * kSA;
+  float* sm_base = reinterpret_cast<float*>(sm_buf);
   const int b_idx = static_cast<int>(blockIdx.z) / split_k;
   const int sk_idx = static_cast<int>(blockIdx.z) - b_idx * split_k;
   const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
@@ -11350,53 +11344,145 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64(
   constexpr int kBGrps = kBK * 16;
   float acc[4][4] = {{{{0.0f}}}};
   const int k_lo = grp * kKPerGrp;
-  for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-    for (int g = tid; g < kAGrps; g += 256) {{
-      const int lr = g / (BM >> 2);
-      const int lc4 = (g - lr * (BM >> 2)) << 2;
-      const int64_t kc = kk + lr;
-      if (kc < k_end && a_vec4 && (m0 + lc4 + 3 < M)) {{
-        float va[4];
-        {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + lc4, va);
-        *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
-      }} else {{
-        float va[4];
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {{
-          va[c] = (kc < k_end && m0 + lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + lc4 + c)) : 0.0f;
-        }}
-        *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
-      }}
-    }}
-#pragma unroll
-    for (int g = tid; g < kBGrps; g += 256) {{
-      const int lr = g >> 4;
-      const int lc4 = (g & 15) << 2;
-      const int64_t kc = kk + lr;
-      if (kc < k_end && b_vec4 && (n0 + lc4 + 3 < N)) {{
-        float vb[4];
-        {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + lc4, vb);
-        *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
-      }} else {{
-        float vb[4];
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {{
-          vb[c] = (kc < k_end && n0 + lc4 + c < N) ? {prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + lc4 + c)) : 0.0f;
-        }}
-        *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
-      }}
-    }}
-    __syncthreads();
+  auto compute_tile = [&](const float* sA_c, const float* sB_c) {{
 #pragma unroll
     for (int k = 0; k < kKPerGrp; ++k) {{
-      const float4 va = *reinterpret_cast<const float4*>(sA + (k_lo + k) * kSA + ty * 4);
-      const float4 vb = *reinterpret_cast<const float4*>(sB + (k_lo + k) * kSB + tx * 4);
+      const float4 va = *reinterpret_cast<const float4*>(sA_c + (k_lo + k) * kSA + ty * 4);
+      const float4 vb = *reinterpret_cast<const float4*>(sB_c + (k_lo + k) * kSB + tx * 4);
       acc[0][0] = fmaf(va.x, vb.x, acc[0][0]); acc[0][1] = fmaf(va.x, vb.y, acc[0][1]); acc[0][2] = fmaf(va.x, vb.z, acc[0][2]); acc[0][3] = fmaf(va.x, vb.w, acc[0][3]);
       acc[1][0] = fmaf(va.y, vb.x, acc[1][0]); acc[1][1] = fmaf(va.y, vb.y, acc[1][1]); acc[1][2] = fmaf(va.y, vb.z, acc[1][2]); acc[1][3] = fmaf(va.y, vb.w, acc[1][3]);
       acc[2][0] = fmaf(va.z, vb.x, acc[2][0]); acc[2][1] = fmaf(va.z, vb.y, acc[2][1]); acc[2][2] = fmaf(va.z, vb.z, acc[2][2]); acc[2][3] = fmaf(va.z, vb.w, acc[2][3]);
       acc[3][0] = fmaf(va.w, vb.x, acc[3][0]); acc[3][1] = fmaf(va.w, vb.y, acc[3][1]); acc[3][2] = fmaf(va.w, vb.z, acc[3][2]); acc[3][3] = fmaf(va.w, vb.w, acc[3][3]);
     }}
-    __syncthreads();
+  }};
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  if constexpr (sizeof(TA) == 4 && sizeof(TB) == 4) {{
+    if (a_vec4 && b_vec4) {{
+      // 2-stage cp.async.cg double-buffered pipeline for FP32 dynamic-K GEMM:
+      // overlaps global A/B fetches with 4x4 register-blocked FMA and halves barriers.
+      auto issue_async_stage = [&](int stage, int64_t kk_s) {{
+        float* sA_s = sm_base + stage * kStageElems;
+        float* sB_s = sA_s + kBK * kSA;
+#pragma unroll
+        for (int g = tid; g < kAGrps; g += 256) {{
+          const int lr = g / (BM >> 2);
+          const int lc4 = (g - lr * (BM >> 2)) << 2;
+          const int64_t kc = kk_s + lr;
+          const bool ok = (kc < k_end) && (m0 + lc4 + 3 < M);
+          const void* gp = ok ? static_cast<const void*>(Ab + kc * static_cast<int64_t>(M) + m0 + lc4) : static_cast<const void*>(Ab);
+          {prefix}dynk_cp_async_cg_16(sA_s + lr * kSA + lc4, gp, ok);
+        }}
+#pragma unroll
+        for (int g = tid; g < kBGrps; g += 256) {{
+          const int lr = g >> 4;
+          const int lc4 = (g & 15) << 2;
+          const int64_t kc = kk_s + lr;
+          const bool ok = (kc < k_end) && (n0 + lc4 + 3 < N);
+          const void* gp = ok ? static_cast<const void*>(Bb + kc * static_cast<int64_t>(N) + n0 + lc4) : static_cast<const void*>(Bb);
+          {prefix}dynk_cp_async_cg_16(sB_s + lr * kSB + lc4, gp, ok);
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+      }};
+      const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
+      issue_async_stage(0, k_start);
+      asm volatile("cp.async.wait_group 0;\\n");
+      __syncthreads();
+      for (int64_t it = 0; it < n_iters; ++it) {{
+        const int cur = static_cast<int>(it & 1LL);
+        const int nxt = cur ^ 1;
+        if (it + 1 < n_iters) {{
+          issue_async_stage(nxt, k_start + (it + 1) * static_cast<int64_t>(kBK));
+        }}
+        const float* sA_c = sm_base + cur * kStageElems;
+        const float* sB_c = sA_c + kBK * kSA;
+        compute_tile(sA_c, sB_c);
+        if (it + 1 < n_iters) {{
+          asm volatile("cp.async.wait_group 0;\\n");
+          __syncthreads();
+        }}
+      }}
+      if constexpr (kKSplit > 1) __syncthreads();
+    }} else {{
+      float* sA = sm_base;
+      float* sB = sA + kBK * kSA;
+      for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
+        for (int g = tid; g < kAGrps; g += 256) {{
+          const int lr = g / (BM >> 2);
+          const int lc4 = (g - lr * (BM >> 2)) << 2;
+          const int64_t kc = kk + lr;
+          float va[4];
+          if (kc < k_end && a_vec4 && (m0 + lc4 + 3 < M)) {{
+            {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + lc4, va);
+          }} else {{
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {{
+              va[c] = (kc < k_end && m0 + lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + lc4 + c)) : 0.0f;
+            }}
+          }}
+          *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
+        }}
+#pragma unroll
+        for (int g = tid; g < kBGrps; g += 256) {{
+          const int lr = g >> 4;
+          const int lc4 = (g & 15) << 2;
+          const int64_t kc = kk + lr;
+          float vb[4];
+          if (kc < k_end && b_vec4 && (n0 + lc4 + 3 < N)) {{
+            {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + lc4, vb);
+          }} else {{
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {{
+              vb[c] = (kc < k_end && n0 + lc4 + c < N) ? {prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + lc4 + c)) : 0.0f;
+            }}
+          }}
+          *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
+        }}
+        __syncthreads();
+        compute_tile(sA, sB);
+        __syncthreads();
+      }}
+    }}
+  }} else
+#endif
+  {{
+    float* sA = sm_base;
+    float* sB = sA + kBK * kSA;
+    for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
+      for (int g = tid; g < kAGrps; g += 256) {{
+        const int lr = g / (BM >> 2);
+        const int lc4 = (g - lr * (BM >> 2)) << 2;
+        const int64_t kc = kk + lr;
+        float va[4];
+        if (kc < k_end && a_vec4 && (m0 + lc4 + 3 < M)) {{
+          {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + lc4, va);
+        }} else {{
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {{
+            va[c] = (kc < k_end && m0 + lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + lc4 + c)) : 0.0f;
+          }}
+        }}
+        *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
+      }}
+#pragma unroll
+      for (int g = tid; g < kBGrps; g += 256) {{
+        const int lr = g >> 4;
+        const int lc4 = (g & 15) << 2;
+        const int64_t kc = kk + lr;
+        float vb[4];
+        if (kc < k_end && b_vec4 && (n0 + lc4 + 3 < N)) {{
+          {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + lc4, vb);
+        }} else {{
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {{
+            vb[c] = (kc < k_end && n0 + lc4 + c < N) ? {prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + lc4 + c)) : 0.0f;
+          }}
+        }}
+        *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
+      }}
+      __syncthreads();
+      compute_tile(sA, sB);
+      __syncthreads();
+    }}
   }}
   if constexpr (kKSplit == 1) {{
     if (write_direct) {{
@@ -11446,6 +11532,21 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64(
       }}
     }}
   }}
+}}
+""",
+        )
+
+    if uses_dynk_gemm_tn_wmma or uses_dynk_gemm_tn_64:
+        kernel_defs.insert(
+            0,
+            f"""
+__device__ __forceinline__ void {prefix}dynk_cp_async_cg_16(
+    void* smem_ptr, const void* gmem_ptr, bool pred) {{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+  const int src_bytes = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\\n" :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+#endif
 }}
 """,
         )

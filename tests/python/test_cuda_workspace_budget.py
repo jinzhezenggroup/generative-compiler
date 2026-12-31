@@ -1223,3 +1223,74 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
         )
     finally:
         prog.close()
+
+
+def test_variant_selector_fast_path_skips_reestimation_and_invalidates_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steady-state plan_prepare/commit_prepare replays hit O(1) cache without re-estimating."""
+    import generative_compiler.tensor.cuda_workspace_budget as wb_mod
+
+    grad_prog, dyn_axes, sym_order, idx_targets = _build_five_layer_mincut_fixture()
+    budgeted = compile_dynamic_cuda_budgeted(
+        grad_prog,
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        index_target_symbols=idx_targets,
+        target="sm_80",
+        gemm_precision="fp32",
+    )
+    selector = DynamicCudaVariantSelector(budgeted)
+
+    calls = 0
+    orig_select = wb_mod.select_dynamic_cuda_variant
+
+    def _counting_select(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_select(*args, **kwargs)
+
+    monkeypatch.setattr(wb_mod, "select_dynamic_cuda_variant", _counting_select)
+
+    st1, need1 = selector.prepare((50, 500))
+    assert need1 is True
+    assert calls == 1
+
+    # Repeated identical tuple calls must bypass select_dynamic_cuda_variant completely.
+    for _ in range(10):
+        st_rep, need_rep = selector.prepare((50, 500))
+        assert need_rep is False
+        assert st_rep is st1
+    assert calls == 1
+    assert selector.cache_hits == 10
+
+    # Changing shape calls select once, then caches that shape too.
+    st2, need2 = selector.prepare((100, 1000))
+    assert need2 is True
+    assert calls == 2
+    st2_rep, need2_rep = selector.prepare((100, 1000))
+    assert need2_rep is False
+    assert st2_rep is st2
+    assert calls == 2
+
+    # Returning to (50, 500) with active incumbent="baseline" computes once for
+    # incumbent="baseline", then alternating between shapes hits _selection_cache.
+    st3, need3 = selector.prepare((50, 500))
+    assert need3 is True
+    assert calls == 3
+    st3_alt, need3_alt = selector.prepare((100, 1000))
+    assert need3_alt is True
+    assert st3_alt.selected_variant == "baseline"
+    st3_back, need3_back = selector.prepare((50, 500))
+    assert need3_back is True
+    assert st3_back.selected_variant == "baseline"
+    assert calls == 3
+
+    # clear_prepared_state invalidates active fast-path key.
+    selector.clear_prepared_state()
+    st4, need4 = selector.prepare((50, 500))
+    assert need4 is True
+    assert st4.selected_variant == "baseline"
+    # Invalid extent still raises ValueError even after active cache is warm.
+    with pytest.raises(ValueError):
+        selector.prepare({"N": -1, "E": 10})

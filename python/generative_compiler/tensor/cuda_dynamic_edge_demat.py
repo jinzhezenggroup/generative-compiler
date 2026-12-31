@@ -1012,6 +1012,91 @@ def emit_general_edge_demat_kernels(
     assert len(fwd_out_dyn_slots) == len(m.fwd_scatters)
     assert len(bwd_in_dyn_slots) == len(m.bwd_gathers)
 
+    _view_ops = ("reshape", "transpose", "slice", "concat", "stop_gradient")
+
+    def _w(s: int) -> int:
+        sh = sym_shapes[s]
+        return (
+            int(prod(_tail_shape(sh)))
+            if _is_e_step(sh)
+            else int(prod(d.factor for d in sh))
+        )
+
+    # Identify single-consumer wide ops whose elements can be streamed inline
+    # without holding dozens/hundreds of intermediate floats live in registers.
+    def _select_inline_steps(
+        topo_steps: tuple[int, ...],
+        root_payloads: frozenset[int],
+        *,
+        allow_mul_mul: bool = True,
+    ) -> frozenset[int]:
+        topo_set = set(topo_steps)
+        consumers_in: dict[int, list[int]] = {s: [] for s in topo_steps}
+        for s in topo_steps:
+            for ch in plan.steps[s].inputs:
+                if ch in topo_set:
+                    consumers_in[ch].append(s)
+        # Mark steps that feed ONLY scatter payloads (through zero or more view ops).
+        feeds_only_payload: dict[int, bool] = {}
+        for s in reversed(topo_steps):
+            cs = consumers_in[s]
+            if not cs:
+                feeds_only_payload[s] = s in root_payloads
+            elif s in root_payloads:
+                feeds_only_payload[s] = False
+            else:
+                feeds_only_payload[s] = all(
+                    plan.steps[c].node.op in _view_ops
+                    and feeds_only_payload.get(c, False)
+                    for c in cs
+                )
+
+        def _single_eff_consumer(s: int) -> tuple[int, int] | None:
+            """Follow a single-consumer chain of pure view ops to its non-view consumer."""
+            cur = s
+            while True:
+                cs_cur = consumers_in[cur]
+                if len(cs_cur) != 1 or cur in root_payloads:
+                    return None
+                nxt = cs_cur[0]
+                if plan.steps[nxt].node.op in _view_ops:
+                    cur = nxt
+                else:
+                    return (nxt, _w(cur))
+
+        chosen: set[int] = set()
+        for s in topo_steps:
+            op = plan.steps[s].node.op
+            w_s = _w(s)
+            cs = consumers_in[s]
+            if op == "runtime_indexed_select" and w_s > 4 and len(cs) == 1:
+                c0 = cs[0]
+                if (
+                    plan.steps[c0].node.op not in ("broadcast", "einsum")
+                    and _w(c0) <= w_s
+                ):
+                    chosen.add(s)
+            elif op in ("multiply", "add") and w_s > 8:
+                if feeds_only_payload.get(s, False):
+                    chosen.add(s)
+                else:
+                    eff = _single_eff_consumer(s)
+                    if eff is not None:
+                        c0, last_w = eff
+                        c0_op = plan.steps[c0].node.op
+                        if c0_op in ("reduce", "scatter_add", "add"):
+                            # Direct single consumer reducing/summing each element once.
+                            chosen.add(s)
+                        elif allow_mul_mul and c0_op == "multiply" and _w(c0) <= last_w:
+                            # Single-consumer non-broadcast elementwise chain (no recompute).
+                            chosen.add(s)
+        return frozenset(chosen)
+
+    fwd_payload_set = frozenset(sc.payload_step for sc in m.fwd_scatters)
+    fwd_inline_steps = _select_inline_steps(
+        m.fwd_edge_steps, fwd_payload_set, allow_mul_mul=True
+    )
+
     # --- 1. Emit SSA forward subgraph ---
     fwd_stmts, fwd_exprs = _emit_scalar_edge_subgraph(
         plan,
@@ -1024,6 +1109,7 @@ def emit_general_edge_demat_kernels(
         uniform_constants=uniform_constants,
         static_offsets=static_offsets,
         var_prefix="df",
+        inline_steps=fwd_inline_steps,
     )
 
     # Partition forward scatters into register-accumulated (f64 or W <= 16) vs SMEM-accumulated (f32, W > 16).
@@ -1035,10 +1121,13 @@ def emit_general_edge_demat_kernels(
             total_smem_fwd_w += sc.width
 
     sub_w = 8
-    use_per_lane_smem_fwd = total_smem_fwd_w > 0 and total_smem_fwd_w <= 192
+    # Per-lane SMEM[W][128] needs 512*W bytes (fits >=2 blocks/SM at 128 threads up to W<=96).
+    # For wider outputs (W > 96), switch to lockstep sub-warp shuffle into per-atom
+    # transposed SMEM[W][kSwPerBlk] (8x smaller SMEM, full 128-thread blocks, 0 bank conflicts).
+    use_per_lane_smem_fwd = total_smem_fwd_w > 0 and total_smem_fwd_w <= 96
     if use_per_lane_smem_fwd:
-        fwd_sub_w = 8 if total_smem_fwd_w <= 96 else 4
-        fwd_block_threads = 128 if (total_smem_fwd_w * 128 * 4 <= 49152) else 64
+        fwd_sub_w = 8
+        fwd_block_threads = 128
     else:
         fwd_sub_w = sub_w
         fwd_block_threads = (
@@ -1084,6 +1173,17 @@ def emit_general_edge_demat_kernels(
         for ch in plan.steps[cur].inputs:
             stk.append(ch)
     bwd_topo = tuple(sorted(live_bwd))
+    # For wide backward kernels (total_smem_bwd_w > 96) where live intermediate
+    # vectors push registers past 128 and cause local-memory spills, stream
+    # single-consumer add/reduce/scatter intermediates inline; keep narrow
+    # kernels materialized in registers for full instruction-level reuse.
+    bwd_inline_steps = (
+        _select_inline_steps(
+            bwd_topo, frozenset({m.edge_grad_step}), allow_mul_mul=False
+        )
+        if total_smem_bwd_w > 96
+        else frozenset()
+    )
     bwd_stmts, bwd_exprs = _emit_scalar_edge_subgraph(
         plan,
         sym_shapes,
@@ -1095,6 +1195,7 @@ def emit_general_edge_demat_kernels(
         uniform_constants=uniform_constants,
         static_offsets=static_offsets,
         var_prefix="db",
+        inline_steps=bwd_inline_steps,
     )
     eg_exprs = bwd_exprs[m.edge_grad_step]
 
@@ -1123,13 +1224,12 @@ def emit_general_edge_demat_kernels(
             f"  for (int k = 0; k < {total_smem_fwd_w}; ++k) smem_acc[k][tid] = 0.0f;\n"
         )
     elif total_smem_fwd_w > 0:
-        fwd_smem_decl = (
-            f"  __shared__ float smem_acc[kSwPerBlk][{total_smem_fwd_w}];\n"
-            f"  float* sa = smem_acc[sw_id];\n"
-        )
+        # Transposed bank-conflict-free per-atom SMEM[W][kSwPerBlk]: lane-0 of each
+        # subwarp accesses distinct sw_id columns -> zero bank conflicts for any W.
+        fwd_smem_decl = f"  __shared__ float smem_acc[{total_smem_fwd_w}][kSwPerBlk];\n"
         fwd_smem_init = (
             f"  #pragma unroll\n"
-            f"  for (int k = l_sub; k < {total_smem_fwd_w}; k += kSubW) sa[k] = 0.0f;\n"
+            f"  for (int k = l_sub; k < {total_smem_fwd_w}; k += kSubW) smem_acc[k][sw_id] = 0.0f;\n"
             f"  __syncwarp(sub_mask);\n"
         )
 
@@ -1175,7 +1275,7 @@ def emit_general_edge_demat_kernels(
                         f"vk += __shfl_down_sync(sub_mask, vk, 4, kSubW); "
                         f"vk += __shfl_down_sync(sub_mask, vk, 2, kSubW); "
                         f"vk += __shfl_down_sync(sub_mask, vk, 1, kSubW); "
-                        f"if (l_sub == 0) sa[{off_s + k}] += vk; }}"
+                        f"if (l_sub == 0) smem_acc[{off_s + k}][sw_id] += vk; }}"
                     )
             else:
                 for k in range(sc.width):
@@ -1258,8 +1358,8 @@ def emit_general_edge_demat_kernels(
                     f"    float* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
                     f"    #pragma unroll\n"
                     f"    for (int k = l_sub; k < {sc.width}; k += kSubW) {{\n"
-                    f"      if constexpr (kSplit == 1) out_i[k] = sa[{off_s} + k];\n"
-                    f"      else atomicAdd(out_i + k, sa[{off_s} + k]);\n"
+                    f"      if constexpr (kSplit == 1) out_i[k] = smem_acc[{off_s} + k][sw_id];\n"
+                    f"      else atomicAdd(out_i + k, smem_acc[{off_s} + k][sw_id]);\n"
                     f"    }}\n"
                     f"  }}"
                 )

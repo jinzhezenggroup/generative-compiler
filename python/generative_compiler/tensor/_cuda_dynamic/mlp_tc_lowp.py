@@ -22,13 +22,13 @@ def can_emit_fused_fp16_mlp(
     D_IN_SWZ = ((D_IN + 63) // 64) * 64
     ACT_STRIDE = max(H_PAD, D_IN_SWZ)
     L = len(match.layers)
-    if not (1 <= H <= 256 and 1 <= D_IN <= 512 and 64 <= H_PAD <= 256 and 2 <= L <= 6):
+    if not (1 <= H <= 384 and 1 <= D_IN <= 768 and 64 <= H_PAD <= 384 and 2 <= L <= 6):
         return False
-    # Small/medium tiers use (BM=16, BK=32) and (BM=32, BK=32); large tier uses at
-    # least (BM=64, BK=16) so verify both dynamic SMEM footprints fit opt-in SMEM.
+    # Small/medium tiers use (BM=16, BK=32) and (BM=32, BK=32); large tier uses
+    # BM in {128, 80, 64, 48} with BK in {32, 16}, so verify both fit opt-in SMEM.
     req_smem_32 = (32 * ACT_STRIDE + 2 * 32 * H_PAD) * 2
-    req_smem_64_16 = (64 * ACT_STRIDE + 2 * 16 * H_PAD) * 2
-    return max(req_smem_32, req_smem_64_16) <= max_smem_per_block
+    req_smem_48_16 = (48 * ACT_STRIDE + 2 * 16 * H_PAD) * 2
+    return max(req_smem_32, req_smem_48_16) <= max_smem_per_block
 
 
 def emit_fused_fp16_mlp_kernels(
@@ -900,8 +900,10 @@ __global__ void __launch_bounds__(WARPS_M * {WARPS_N} * 32) {fp16_kname}(
         bm_lg, wm_lg, bk_lg, mt_lg = 80, 5, (32 if use_f16_acc else 16), 1
     elif _smem_bytes(64, 32) <= max_smem_per_block:
         bm_lg, wm_lg, bk_lg, mt_lg = 64, 4, 32, 1
-    else:
+    elif _smem_bytes(64, 16) <= max_smem_per_block:
         bm_lg, wm_lg, bk_lg, mt_lg = 64, 4, 16, 1
+    else:
+        bm_lg, wm_lg, bk_lg, mt_lg = 48, 3, 16, 1
     smem_lg = _smem_bytes(bm_lg, bk_lg)
     thr_lg = wm_lg * WARPS_N * 32
 

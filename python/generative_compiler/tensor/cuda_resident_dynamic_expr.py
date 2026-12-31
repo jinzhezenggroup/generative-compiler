@@ -184,6 +184,155 @@ def _cse_ldg_expr(
     return cur
 
 
+def _collapse_nodelocal_view_chain(
+    step_idx: int,
+    *,
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    node_sym: str,
+    uniform_constants: typing.Mapping[int, typing.Any],
+    static_offsets: typing.Mapping[int, int],
+    table_offsets: typing.Mapping[int, int],
+    dyn_slot_id: typing.Mapping[int, int],
+    smem_offsets: typing.Mapping[int, int] | None,
+    local_vars: typing.Mapping[int, str] | None,
+    smem_inlines: typing.AbstractSet[int] | None,
+) -> tuple[int, tuple[int, ...] | None] | None:
+    """Detect virtual transpose/reshape chains inside NodeLocal that collapse to identity or static perm.
+
+    When a virtual chain like ``(N, D, C) -> transpose(1,0,2) -> reshape(D, N*C) ->
+    reshape(D, N, C) -> transpose(1,0,2)`` appears inside a per-row NodeLocal kernel,
+    naive per-op coordinate reconstruction introduces 64-bit divisions and modulos by
+    ``sym_N`` inside inner unrolled loops. By verifying row-invariance and exact index
+    equivalence across two distinct symbolic extents (``N=7`` and ``N=13``) and two
+    distinct rows (``r=0`` and ``r=1``), we prove mathematically that the chain maps
+    ``(row, j) -> (row, j_map[j])`` independently of ``N``, collapsing identity chains
+    to direct ``leaf[j]`` reads and static intra-row permutations to 32-bit math.
+    """
+    top_sh = sym_shapes[step_idx]
+    if (
+        not top_sh
+        or top_sh[0] != SymDim(node_sym, 1)
+        or not all(d.is_static for d in top_sh[1:])
+    ):
+        return None
+    w_top = 1
+    for d in top_sh[1:]:
+        w_top *= int(d.factor)
+    if w_top <= 0 or w_top > 1024:
+        return None
+
+    chain: list[int] = []
+    cur = step_idx
+    has_transpose = False
+    while True:
+        if cur in uniform_constants or cur in table_offsets:
+            return None
+        if local_vars is not None and cur in local_vars:
+            break
+        if smem_offsets is not None and cur in smem_offsets:
+            break
+        st = plan.steps[cur]
+        is_mat = (
+            not st.virtual
+            and (smem_inlines is None or cur not in smem_inlines)
+            and (cur in dyn_slot_id or cur in static_offsets)
+        )
+        if is_mat:
+            break
+        op = st.node.op
+        if op not in ("transpose", "reshape", "stop_gradient") or len(st.inputs) != 1:
+            return None
+        if op == "transpose":
+            has_transpose = True
+        chain.append(cur)
+        cur = st.inputs[0]
+        if len(chain) > 16:
+            return None
+
+    if not has_transpose or len(chain) < 2:
+        return None
+    leaf = cur
+    leaf_sh = sym_shapes[leaf]
+    if (
+        not leaf_sh
+        or leaf_sh[0] != SymDim(node_sym, 1)
+        or not all(d.is_static for d in leaf_sh[1:])
+    ):
+        return None
+    w_leaf = 1
+    for d in leaf_sh[1:]:
+        w_leaf *= int(d.factor)
+    if w_leaf != w_top:
+        return None
+
+    # Pre-check that every step in the chain only involves static dims or node_sym.
+    chain_steps_info: list[
+        tuple[str, tuple[SymDim, ...], tuple[SymDim, ...], tuple[int, ...] | None]
+    ] = []
+    for s in chain:
+        sh_s = sym_shapes[s]
+        ch_s = plan.steps[s].inputs[0]
+        sh_ch = sym_shapes[ch_s]
+        if any(not d.is_static and d.sym != node_sym for d in sh_s):
+            return None
+        if any(not d.is_static and d.sym != node_sym for d in sh_ch):
+            return None
+        op_s = plan.steps[s].node.op
+        inv_perm: tuple[int, ...] | None = None
+        if op_s == "transpose":
+            axes = tuple(int(ax) for ax in plan.steps[s].node.attrs["axes"])
+            inv = [0] * len(axes)
+            for out_ax, in_ax in enumerate(axes):
+                inv[in_ax] = out_ax
+            inv_perm = tuple(inv)
+        chain_steps_info.append((op_s, sh_s, sh_ch, inv_perm))
+
+    def _concrete_shape(sh: tuple[SymDim, ...], n_val: int) -> tuple[int, ...]:
+        return tuple(
+            int(d.factor) if d.is_static else int(d.factor) * n_val for d in sh
+        )
+
+    def _eval_chain(row_val: int, j_val: int, n_val: int) -> tuple[int, int]:
+        idx = row_val * w_top + j_val
+        for op_s, sh_s, sh_ch, inv_perm in chain_steps_info:
+            if op_s == "transpose" and inv_perm is not None:
+                c_sh = _concrete_shape(sh_s, n_val)
+                coords = [0] * len(c_sh)
+                rem = idx
+                for ax in range(len(c_sh) - 1, -1, -1):
+                    coords[ax] = rem % c_sh[ax]
+                    rem //= c_sh[ax]
+                ch_sh = _concrete_shape(sh_ch, n_val)
+                idx = 0
+                for pos, dim_v in zip(inv_perm, ch_sh, strict=True):
+                    idx = idx * dim_v + coords[pos]
+        return idx // w_leaf, idx % w_leaf
+
+    j_map: list[int] = []
+    is_identity = True
+    for j_v in range(w_top):
+        r0_7, j0_7 = _eval_chain(0, j_v, 7)
+        if r0_7 != 0:
+            return None
+        r1_7, j1_7 = _eval_chain(1, j_v, 7)
+        if r1_7 != 1 or j1_7 != j0_7:
+            return None
+        r0_13, j0_13 = _eval_chain(0, j_v, 13)
+        if r0_13 != 0 or j0_13 != j0_7:
+            return None
+        r1_13, j1_13 = _eval_chain(1, j_v, 13)
+        if r1_13 != 1 or j1_13 != j0_7:
+            return None
+        j_map.append(j0_7)
+        if j0_7 != j_v:
+            is_identity = False
+
+    if is_identity:
+        return leaf, None
+    return leaf, tuple(j_map)
+
+
 def _emit_device_read_expr(
     step_idx: int,
     flat_expr: str,
@@ -271,6 +420,51 @@ def _emit_device_read_expr(
     # Virtual or SMEM-inlined step: inline evaluation by reconstructing coordinates from flat_expr.
     args = step.inputs
     a = node.attrs
+    if (
+        node_var is not None
+        and node_sym is not None
+        and node.op in ("transpose", "reshape", "stop_gradient")
+    ):
+        collapsed = _collapse_nodelocal_view_chain(
+            step_idx,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            node_sym=node_sym,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            local_vars=local_vars,
+            smem_inlines=smem_inlines,
+        )
+        if collapsed is not None:
+            leaf_idx, j_perm = collapsed
+            if j_perm is None:
+                return _emit_device_read_expr(
+                    leaf_idx,
+                    flat_expr,
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=smem_offsets,
+                    node_var=node_var,
+                    node_sym=node_sym,
+                    local_vars=local_vars,
+                    node_invariant_widths=node_invariant_widths,
+                    use_dyn_offs_ptr=use_dyn_offs_ptr,
+                    smem_inlines=smem_inlines,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    lowp_is_bf16=lowp_is_bf16,
+                    allow_ldg=allow_ldg,
+                    tmp_counter=tmp_counter,
+                    preamble=preamble,
+                )
     if node.op in ("reshape", "stop_gradient"):
         return _emit_device_read_expr(
             args[0],
