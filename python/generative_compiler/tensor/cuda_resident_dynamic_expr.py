@@ -366,7 +366,8 @@ def _emit_device_read_expr(
     ty = _ctype(dtype)
 
     if local_vars is not None and step_idx in local_vars:
-        return local_vars[step_idx]
+        lv = local_vars[step_idx]
+        return lv.replace("{z}", flat_expr) if "{z}" in lv else lv
 
     if step_idx in uniform_constants:
         return _cuda_lit(dtype, uniform_constants[step_idx])
@@ -590,6 +591,167 @@ def _emit_device_read_expr(
             sym_shapes[args[0]], node_sym if node_var is not None else None
         )
         suf = "" if use_i32 else "LL"
+        # Fast path: `slice(runtime_indexed_select(concat(...)))` along a
+        # non-selected static concat axis — prune provably dead concat branches
+        # outside `[lo, hi)`, turning 4-way divergent gather chains into a
+        # single branchless read when the slice falls within one concat child.
+        sel_st = plan.steps[args[0]]
+        if (
+            sel_st.virtual
+            and sel_st.node.op == "runtime_indexed_select"
+            and args[0] not in (smem_offsets or ())
+            and args[0] not in dyn_slot_id
+        ):
+            sel_child, sel_maps = sel_st.inputs[0], sel_st.inputs[1:]
+            cc_st = plan.steps[sel_child]
+            sel_axes = set(sel_st.node.attrs["axes"])
+            if (
+                cc_st.virtual
+                and cc_st.node.op == "concat"
+                and sel_child not in (smem_offsets or ())
+                and sel_child not in dyn_slot_id
+                and int(cc_st.node.attrs["axis"]) not in sel_axes
+                and all(
+                    sym_shapes[sub_ch][int(cc_st.node.attrs["axis"])].is_static
+                    for sub_ch in cc_st.inputs
+                )
+            ):
+                ax_c = int(cc_st.node.attrs["axis"])
+                src_s_cc = sym_shapes[sel_child]
+                out_ax_of_c = -1
+                _oa = 1
+                for _ax_s in range(len(src_s_cc)):
+                    if _ax_s not in sel_axes:
+                        if _ax_s == ax_c:
+                            out_ax_of_c = _oa
+                            break
+                        _oa += 1
+                if 0 <= out_ax_of_c < len(ranges_s):
+                    sl_lo, sl_hi = (
+                        int(ranges_s[out_ax_of_c][0]),
+                        int(ranges_s[out_ax_of_c][1]),
+                    )
+                    live_cc: list[tuple[int, int, int]] = []
+                    _cur_cc = 0
+                    for _sub_ch in cc_st.inputs:
+                        _ext = int(sym_shapes[_sub_ch][ax_c].factor)
+                        if _ext == 0 and sym_shapes[_sub_ch][ax_c].sym is None:
+                            continue
+                        if _cur_cc + _ext > sl_lo and _cur_cc < sl_hi:
+                            live_cc.append((_sub_ch, _cur_cc, _ext))
+                        _cur_cc += _ext
+                    if len(live_cc) < len(cc_st.inputs) and live_cc:
+                        c_sl = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+                        sel_c = [
+                            (
+                                f"{int(start)}{suf}"
+                                if c_sl[ax] in ("0", "0LL")
+                                else f"(({c_sl[ax]}) + {int(start)}{suf})"
+                            )
+                            for ax, (start, _) in enumerate(ranges_s)
+                        ]
+                        selected_sl: dict[int, str] = {}
+                        rm_sl_id = tmp_counter[0]
+                        tmp_counter[0] += 1
+                        for ord_i, (ax_s, m_step) in enumerate(
+                            zip(sel_st.node.attrs["axes"], sel_maps, strict=True)
+                        ):
+                            mv = f"rm_{rm_sl_id}_{ord_i}"
+                            m_flat = "0LL" if local_mode else sel_c[0]
+                            preamble.append(
+                                f"const int64_t {mv} = {_rd(m_step, m_flat)};"
+                            )
+                            selected_sl[ax_s] = mv
+                        src_c_sl: list[str] = []
+                        _oa2 = 1
+                        for _ax_s in range(len(src_s_cc)):
+                            if _ax_s in selected_sl:
+                                src_c_sl.append(selected_sl[_ax_s])
+                            else:
+                                src_c_sl.append(
+                                    sel_c[_oa2] if _oa2 < len(sel_c) else "0LL"
+                                )
+                                _oa2 += 1
+                        col_expr = src_c_sl[ax_c]
+                        if len(live_cc) == 1:
+                            sub_ch, cur_c, _ = live_cc[0]
+                            sub_coords = list(src_c_sl)
+                            sub_coords[ax_c] = (
+                                f"(({col_expr}) - {cur_c}LL)" if cur_c else col_expr
+                            )
+                            return _emit_device_read_expr(
+                                sub_ch,
+                                _cuda_sym_flat(
+                                    sub_coords,
+                                    sym_shapes[sub_ch],
+                                    sym_ids,
+                                    use_i32=False,
+                                ),
+                                plan=plan,
+                                sym_shapes=sym_shapes,
+                                sym_ids=sym_ids,
+                                uniform_constants=uniform_constants,
+                                static_offsets=static_offsets,
+                                table_offsets=table_offsets,
+                                mutable_static_steps=mutable_static_steps,
+                                dyn_slot_id=dyn_slot_id,
+                                smem_offsets=smem_offsets,
+                                node_var=node_var,
+                                node_sym=node_sym,
+                                local_vars=local_vars,
+                                node_invariant_widths=node_invariant_widths,
+                                use_dyn_offs_ptr=use_dyn_offs_ptr,
+                                smem_inlines=smem_inlines,
+                                fp16_dyn_steps=fp16_dyn_steps,
+                                lowp_is_bf16=lowp_is_bf16,
+                                allow_ldg=allow_ldg,
+                                tmp_counter=tmp_counter,
+                                preamble=preamble,
+                            )
+                        out_v = f"cc_sel_{tmp_counter[0]}"
+                        tmp_counter[0] += 1
+                        preamble.append(f"{ty} {out_v} = {_zero(dtype)};")
+                        for idx_lc, (sub_ch, cur_c, ext_c) in enumerate(live_cc):
+                            kw = "if" if idx_lc == 0 else "else if"
+                            sub_pre_c: list[str] = []
+                            sub_coords = list(src_c_sl)
+                            sub_coords[ax_c] = (
+                                f"(({col_expr}) - {cur_c}LL)" if cur_c else col_expr
+                            )
+                            val_e = _emit_device_read_expr(
+                                sub_ch,
+                                _cuda_sym_flat(
+                                    sub_coords,
+                                    sym_shapes[sub_ch],
+                                    sym_ids,
+                                    use_i32=False,
+                                ),
+                                plan=plan,
+                                sym_shapes=sym_shapes,
+                                sym_ids=sym_ids,
+                                uniform_constants=uniform_constants,
+                                static_offsets=static_offsets,
+                                table_offsets=table_offsets,
+                                mutable_static_steps=mutable_static_steps,
+                                dyn_slot_id=dyn_slot_id,
+                                smem_offsets=smem_offsets,
+                                node_var=node_var,
+                                node_sym=node_sym,
+                                local_vars=local_vars,
+                                node_invariant_widths=node_invariant_widths,
+                                use_dyn_offs_ptr=use_dyn_offs_ptr,
+                                smem_inlines=smem_inlines,
+                                fp16_dyn_steps=fp16_dyn_steps,
+                                lowp_is_bf16=lowp_is_bf16,
+                                allow_ldg=allow_ldg,
+                                tmp_counter=tmp_counter,
+                                preamble=sub_pre_c,
+                            )
+                            body_c = "\n  ".join([*sub_pre_c, f"{out_v} = {val_e};"])
+                            preamble.append(
+                                f"{kw} (static_cast<int64_t>({col_expr}) < {cur_c + ext_c}LL) {{\n  {body_c}\n}}"
+                            )
+                        return out_v
         lead_ax = 1 if local_mode else 0
         if (
             len(ranges_s) > lead_ax

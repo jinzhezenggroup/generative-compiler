@@ -332,9 +332,10 @@ __global__ void __launch_bounds__(((kBM == 64 || kBN == 64) ? 256 : 128), {max(2
   const int b_n_row_n0 = nw_col_base + ((b_m_idx >> 1) << 3) + (l_lane & 7);
   const int b_k_col_n = (b_m_idx & 1) << 3;
 
-  auto compute_stage = [&](int st) {{
+  auto compute_stage = [&](int st, int k0_c) {{
 #pragma unroll
     for (int kk = 0; kk < kBK; kk += 16) {{
+      if (k0_c + kk >= K) break;
       uint32_t a0, a1, a2, a3;
       {prefix}tile_ldmatrix_x4(a0, a1, a2, a3, &sm_a[st][a_r][kk + a_c_off]);
 #pragma unroll
@@ -365,14 +366,14 @@ __global__ void __launch_bounds__(((kBM == 64 || kBN == 64) ? 256 : 128), {max(2
         {prefix}rgg_cp_async_wait<0>();
       }}
       __syncthreads();
-      compute_stage(cur);
+      compute_stage(cur, k0);
       __syncthreads();
     }}
   }} else {{
     for (int k0 = 0; k0 < K; k0 += kBK) {{
       load_stage(0, k0);
       __syncthreads();
-      compute_stage(0);
+      compute_stage(0, k0);
       __syncthreads();
     }}
   }}

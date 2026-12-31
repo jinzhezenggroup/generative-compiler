@@ -268,6 +268,7 @@ def _try_emit_warp_2d_matmul(
     direct_sparse_a: tuple[int, bool, StaticSupport, tuple[int, ...]] | None = None,
     static_offsets: typing.Mapping[int, int] | None = None,
     uniform_constants: typing.Mapping[int, typing.Any] | None = None,
+    nl_reg_promoted: typing.Mapping[int, int] | None = None,
 ) -> str | None:
     """Emit a warp-cooperative register-tiled 2D batched matmul (NT / NN / TN) inside NodeLocal.
 
@@ -317,7 +318,11 @@ def _try_emit_warp_2d_matmul(
             and plan.steps[cur].node.spec.dtype == "float32"
         ):
             return None
-        if cur not in eff_smem_offsets and cur not in dyn_slot_id:
+        if (
+            cur not in eff_smem_offsets
+            and cur not in dyn_slot_id
+            and (nl_reg_promoted is None or cur not in nl_reg_promoted)
+        ):
             return None
         return cur
 
@@ -351,9 +356,22 @@ def _try_emit_warp_2d_matmul(
     if in0_src is None or in1_src is None:
         return None
 
+    def _in_fast_local(ch_x: int) -> bool:
+        return ch_x in eff_smem_offsets or (
+            nl_reg_promoted is not None and ch_x in nl_reg_promoted
+        )
+
     def _mm_load_2d(
         ch_x: int, r_expr: str, c_expr: str, n_rows_x: int, n_cols_x: int
     ) -> str | None:
+        if nl_reg_promoted and ch_x in nl_reg_promoted:
+            if (
+                n_cols_x == 32
+                and nl_reg_promoted[ch_x] == n_rows_x * 32
+                and c_expr in ("col", "l_lane", "static_cast<unsigned int>(l_lane)")
+            ):
+                return f"reg_s{ch_x}[{r_expr}]"
+            return None
         flat_x = f"{r_expr} * {n_cols_x}u + {c_expr}"
         if ch_x in eff_smem_offsets:
             return f"sm_node[{eff_smem_offsets[ch_x]} + {flat_x}]"
@@ -375,7 +393,15 @@ def _try_emit_warp_2d_matmul(
 
     def _mm_stores(col_expr: str, row_expr: str = "am") -> list[str]:
         stores: list[str] = []
-        if s in eff_smem_offsets and s in reg.smem_offsets:
+        if (
+            nl_reg_promoted
+            and s in nl_reg_promoted
+            and n_mm == 32
+            and nl_reg_promoted[s] == m_mm * 32
+            and col_expr in ("col", "l_lane", "static_cast<unsigned int>(l_lane)")
+        ):
+            stores.append(f"reg_s{s}[{row_expr}] = val_s;")
+        elif s in eff_smem_offsets and s in reg.smem_offsets:
             stores.append(
                 f"sm_node[{eff_smem_offsets[s]} + {row_expr} * {n_mm}u + {col_expr}] = val_s;"
             )
@@ -454,8 +480,8 @@ def _try_emit_warp_2d_matmul(
                     else f"((l_lane < {k_nt}) ? ({b_ld_raw}) : 0.0f)"
                 )
                 if nt_dmask is not None and (
-                    (b_ch_nt in eff_smem_offsets and n_mm <= 32)
-                    or (a_ch_nt in eff_smem_offsets and m_mm <= 32 and n_mm <= 32)
+                    (_in_fast_local(b_ch_nt) and n_mm <= 32)
+                    or (_in_fast_local(a_ch_nt) and m_mm <= 32 and n_mm <= 32)
                 ):
                     # Block-grouped demand-masked NT contraction:
                     # Partition active rows by their identical live-column masks.
@@ -763,7 +789,7 @@ def _try_emit_warp_2d_matmul(
                                         f"    if (l_lane < {rem_nt}) {{ {st_nt} }}"
                                     )
                         return "  {\n" + "\n".join(blk_blocks) + "\n  }"
-                if nt_dmask is not None and b_ch_nt in eff_smem_offsets and n_mm <= 32:
+                if nt_dmask is not None and _in_fast_local(b_ch_nt) and n_mm <= 32:
                     # Demand-masked streaming SMEM-B NT contraction: skip all provably
                     # dead (am, bn) dot products (zero b_reg, 0 SMEM bank conflicts).
                     row_blocks: list[str] = []
@@ -816,7 +842,7 @@ def _try_emit_warp_2d_matmul(
                             f"    }}"
                         )
                     return "  {\n" + "\n".join(row_blocks) + "\n  }"
-                if nt_dmask is not None and a_ch_nt in eff_smem_offsets and m_mm <= 32:
+                if nt_dmask is not None and _in_fast_local(a_ch_nt) and m_mm <= 32:
                     # Demand-masked streaming SMEM-A / HBM-B NT contraction: coalesced
                     # once-per-live-column HBM load + skip all dead (am, bn) dot products.
                     scaled_col = (
@@ -875,7 +901,7 @@ def _try_emit_warp_2d_matmul(
                         )
                     return "  {\n" + "\n".join(col_blocks) + "\n  }"
                 if (is_small_region and n_mm <= 16) or (
-                    b_ch_nt in eff_smem_offsets and n_mm <= 4
+                    _in_fast_local(b_ch_nt) and n_mm <= 4
                 ):
                     # Sub-case A1: Register-cached b_reg[N] for tiny regions or N <= 4.
                     stores_nt = _mm_stores("static_cast<unsigned int>(l_lane)")
@@ -904,7 +930,7 @@ def _try_emit_warp_2d_matmul(
                         f"    }}\n"
                         f"  }}"
                     )
-                if b_ch_nt in eff_smem_offsets and n_mm <= 32:
+                if _in_fast_local(b_ch_nt) and n_mm <= 32:
                     # Sub-case A2: Zero-b_reg streaming SMEM-B NT contraction.
                     # Keeps register footprint minimal in large regions while achieving
                     # 100% coalesced reads and 0 SMEM bank conflicts across k = l_lane.
@@ -932,7 +958,7 @@ def _try_emit_warp_2d_matmul(
                         f"    }}\n"
                         f"  }}"
                     )
-                if a_ch_nt in eff_smem_offsets and m_mm <= 32:
+                if _in_fast_local(a_ch_nt) and m_mm <= 32:
                     # Sub-case A3: Zero-b_reg streaming SMEM-A / HBM-B NT contraction.
                     # Outer loop loads each HBM row B[bn, l_lane] once (100% coalesced)
                     # and streams SMEM rows A[am, l_lane] conflict-free with 0 register array.
@@ -1317,7 +1343,7 @@ def _try_emit_warp_2d_matmul(
                 a_ch_nn in eff_smem_offsets
                 or is_small_region
                 or (a_sp_mask is not None and a_sp_nnz <= 28 and k_nn <= 8)
-                or (b_ch_nn in eff_smem_offsets and k_nn <= 16 and m_mm * k_nn <= 64)
+                or (_in_fast_local(b_ch_nn) and k_nn <= 16 and m_mm * k_nn <= 64)
             )
         ):
             scaled_nn = (
@@ -6019,15 +6045,14 @@ def emit_cuda_resident_dynamic_source(
                 fp16_weights_bytes = off16 + elems * 2
         for _spec_im in inline_mma_absorbed.values():
             _wb_im = _spec_im.b_step
-            if (
-                _wb_im not in dyn_slot_id
-                and _wb_im in static_offsets
-                and _wb_im not in fp16_weight_map
-            ):
-                elems = int(plan.steps[_wb_im].node.spec.size)
-                off16 = aligned(fp16_weights_bytes)
-                fp16_weight_map[_wb_im] = (off16, elems)
-                fp16_weights_bytes = off16 + elems * 2
+            if _wb_im not in dyn_slot_id and _wb_im in static_offsets:
+                if _wb_im not in fp16_weight_map:
+                    elems = int(plan.steps[_wb_im].node.spec.size)
+                    off16 = aligned(fp16_weights_bytes)
+                    fp16_weight_map[_wb_im] = (off16, elems)
+                    fp16_weights_bytes = off16 + elems * 2
+                if _wb_im in mutable_static_steps:
+                    mutable_fp16_weight_steps.add(_wb_im)
 
     # 6b. Detect SymAxisLocal -> FP16 cuBLAS GEMM pairs (both vec_ew and SMEM regions!)
     #     where we can fuse FP16 conversion directly into the producer kernel and skip
@@ -7092,6 +7117,7 @@ def emit_cuda_resident_dynamic_source(
         tile_w: int,
         k_bk: int,
         store_lowp: bool,
+        kk_var: str = "kk",
     ) -> str:
         """Emit the 4-lane vectorized SMEM tile filler for a fused dynK operand
         prologue (either ``vec_ew`` or lane-private ``concat``)."""
@@ -7281,7 +7307,7 @@ def emit_cuda_resident_dynamic_source(
         return f"""    for (int g = tid; g < {n_groups}; g += 256) {{
       const int r = g / {w4};
       const int c4 = g - r * {w4};
-      const int64_t node_i = kk + r;
+      const int64_t node_i = {kk_var} + r;
       const int base_c = c4 << 2;
       if (node_i < k_end) {{
         const int64_t idx4 = node_i * ({w4}LL) + c4;
@@ -7328,6 +7354,18 @@ def emit_cuda_resident_dynamic_source(
             k_nt = bn // 16
             k_mnt = k_mt * k_nt
             k_bk = 128 if k_mnt == 1 else (32 if (k_mnt == 16 or bn == 128) else 64)
+            other_is_lowp = other_ty == lowp_ty
+            # Derive 2-stage cp.async SMEM eligibility from CudaTargetInfo so
+            # we overlap next-tile HBM fetches with current-tile WMMA + prologue
+            # while sustaining >= 3 resident CTAs/SM.
+            _pro_smem_sm = int(getattr(plan.target, "shared_memory_per_sm", 102400))
+            _pro_smem_blk = int(getattr(plan.target, "shared_memory_per_block", 49152))
+            _pro_max_blk = max(
+                1, int(getattr(plan.target, "maximum_blocks_per_sm", 16))
+            )
+            _pro_smem_budget = min(_pro_smem_blk, _pro_smem_sm // min(3, _pro_max_blk))
+            _pro_stage_bytes = k_bk * ((bm + 8) + (bn + 8)) * 2
+            use_2stage = other_is_lowp and (2 * _pro_stage_bytes <= _pro_smem_budget)
             pro_fill = _emit_dynk_prologue_fill(
                 pro,
                 smem_ptr=smem_ptr,
@@ -7336,10 +7374,172 @@ def emit_cuda_resident_dynamic_source(
                 tile_w=tile_w,
                 k_bk=k_bk,
                 store_lowp=True,
+                kk_var="kk_s" if use_2stage else "kk",
             )
-            other_is_lowp = other_ty == lowp_ty
             if is_b2:
                 # Dual-output `_b2` with A-prologue, loading B0 and B1 from HBM.
+                if use_2stage:
+                    return f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t K, float alpha0, float alpha1,
+    const {other_ty}* __restrict__ B0,
+    const {other_ty}* __restrict__ B1,
+    float* __restrict__ C0,
+    float* __restrict__ C1,
+    int split_k,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ dyn_arena{pro_slot_params}{pro_sym_params}) {{
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  constexpr int kM_T = {bm // 16};
+  constexpr int kN_T = {bn // 16};
+  constexpr int kMN_T = kM_T * kN_T;
+  constexpr int kWKSplit = (kMN_T <= 8) ? (8 / kMN_T) : 1;
+  constexpr int kBK = {k_bk};
+  constexpr int kSA = {bm + 8};
+  constexpr int kSB = {bn + 8};
+  constexpr int kTileElems = {bm * bn};
+  constexpr int kStageElems = kBK * (kSA + kSB);
+  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof({lowp_ty});
+  constexpr size_t kSmemC = static_cast<size_t>(kWKSplit * kTileElems) * sizeof(float);
+  alignas(16) __shared__ uint4 sm_buf[((kSmemAB > kSmemC ? kSmemAB : kSmemC) + 15) / 16];
+  {lowp_ty}* sm_base = reinterpret_cast<{lowp_ty}*>(sm_buf);
+  const int sk_idx = static_cast<int>(blockIdx.z);
+  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
+  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
+  if (k_start >= k_end) return;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const bool b0_vec8 = (({n0_val} & 7) == 0) && ((reinterpret_cast<uintptr_t>(B0) & 15u) == 0u);
+  const bool b1_vec8 = (({n1_val} & 7) == 0) && ((reinterpret_cast<uintptr_t>(B1) & 15u) == 0u);
+  const {lowp_ty} zval = {prefix}dynk_zero<{lowp_ty}>();
+  nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, {lowp_ty}, nvcuda::wmma::col_major> fa;
+  nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, {lowp_ty}, nvcuda::wmma::row_major> fb;
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc0;
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc1;
+  nvcuda::wmma::fill_fragment(fc0, 0.0f);
+  if constexpr (kMN_T == 16) nvcuda::wmma::fill_fragment(fc1, 0.0f);
+  constexpr int kBcols8 = {bn >> 3};
+  constexpr int kBgroups8 = kBK * kBcols8;
+  auto issue_b = [&](int stage, int64_t kk_s) {{
+    {lowp_ty}* sB = sm_base + stage * kStageElems + kBK * kSA;
+    if (b0_vec8 && b1_vec8) {{
+#pragma unroll
+      for (int g = tid; g < kBgroups8; g += 256) {{
+        const int r = g / kBcols8;
+        const int c8 = (g - r * kBcols8) << 3;
+        const int64_t kc = kk_s + r;
+        const bool in0 = (c8 < {n0_val});
+        const bool ok = (kc < k_end) && (c8 + 7 < {n_tot});
+        const void* gp = ok
+            ? (in0 ? static_cast<const void*>(B0 + kc * {n0_val}LL + c8)
+                   : static_cast<const void*>(B1 + kc * {n1_val}LL + (c8 - {n0_val})))
+            : static_cast<const void*>(B0);
+        {prefix}dynk_cp_async_cg_16(sB + r * kSB + c8, gp, ok);
+      }}
+      asm volatile("cp.async.commit_group;\\n");
+    }} else {{
+      for (int g = tid; g < kBgroups8; g += 256) {{
+        const int r = g / kBcols8;
+        const int c8 = (g - r * kBcols8) << 3;
+        const int64_t kc = kk_s + r;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {{
+          const int cc = c8 + q;
+          sB[r * kSB + cc] = (kc < k_end && cc < {n_tot})
+              ? (cc < {n0_val} ? B0[kc * {n0_val}LL + cc] : B1[kc * {n1_val}LL + (cc - {n0_val})])
+              : zval;
+        }}
+      }}
+    }}
+  }};
+  auto fill_pro = [&](int stage, int64_t kk_s) {{
+    {lowp_ty}* sA = sm_base + stage * kStageElems;
+    {lowp_ty}* sB = sA + kBK * kSA;
+    (void)sA; (void)sB;
+{pro_fill}
+  }};
+  auto compute_stage = [&](const {lowp_ty}* sA_c, const {lowp_ty}* sB_c) {{
+    if constexpr (kMN_T <= 8) {{
+      const int kh = warp_id / kMN_T;
+      const int tile_id = warp_id - kh * kMN_T;
+      const int wm = (tile_id / kN_T) * 16;
+      const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
+      constexpr int kKPerWarp = kBK / kWKSplit;
+      const int k_base = kh * kKPerWarp;
+#pragma unroll
+      for (int ks = 0; ks < kKPerWarp; ks += 16) {{
+        nvcuda::wmma::load_matrix_sync(fa, sA_c + (k_base + ks) * kSA + wm, kSA);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + (k_base + ks) * kSB + wn, kSB);
+        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
+      }}
+    }} else {{
+      constexpr int kNPairs = kN_T / 2;
+      const int wm = (warp_id / kNPairs) * 16;
+      const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
+#pragma unroll
+      for (int ks = 0; ks < 32; ks += 16) {{
+        nvcuda::wmma::load_matrix_sync(fa, sA_c + ks * kSA + wm, kSA);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn, kSB);
+        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn + 16, kSB);
+        nvcuda::wmma::mma_sync(fc1, fa, fb, fc1);
+      }}
+    }}
+  }};
+  const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
+  issue_b(0, k_start);
+  fill_pro(0, k_start);
+  if (b0_vec8 && b1_vec8) asm volatile("cp.async.wait_group 0;\\n");
+  __syncthreads();
+  for (int64_t it = 0; it < n_iters; ++it) {{
+    const int cur = static_cast<int>(it & 1LL);
+    const int nxt = cur ^ 1;
+    const int64_t kk_nxt = k_start + (it + 1) * static_cast<int64_t>(kBK);
+    if (it + 1 < n_iters) {{
+      issue_b(nxt, kk_nxt);
+    }}
+    const {lowp_ty}* sA_c = sm_base + cur * kStageElems;
+    const {lowp_ty}* sB_c = sA_c + kBK * kSA;
+    compute_stage(sA_c, sB_c);
+    if (it + 1 < n_iters) {{
+      fill_pro(nxt, kk_nxt);
+      if (b0_vec8 && b1_vec8) asm volatile("cp.async.wait_group 0;\\n");
+      __syncthreads();
+    }}
+  }}
+  __syncthreads();
+  float* sm_c = reinterpret_cast<float*>(sm_buf);
+  if constexpr (kMN_T <= 8) {{
+    const int kh = warp_id / kMN_T;
+    const int tile_id = warp_id - kh * kMN_T;
+    const int wm = (tile_id / kN_T) * 16;
+    const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
+    nvcuda::wmma::store_matrix_sync(sm_c + kh * kTileElems + wm * {bn} + wn, fc0, {bn}, nvcuda::wmma::mem_row_major);
+  }} else {{
+    constexpr int kNPairs = kN_T / 2;
+    const int wm = (warp_id / kNPairs) * 16;
+    const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
+    nvcuda::wmma::store_matrix_sync(sm_c + wm * {bn} + wn, fc0, {bn}, nvcuda::wmma::mem_row_major);
+    nvcuda::wmma::store_matrix_sync(sm_c + wm * {bn} + wn + 16, fc1, {bn}, nvcuda::wmma::mem_row_major);
+  }}
+  __syncthreads();
+  for (int e = tid; e < kTileElems; e += 256) {{
+    const int r = e / {bn};
+    const int c = e - r * {bn};
+    if (r < {m_val} && c < {n_tot}) {{
+      float sum = sm_c[e];
+#pragma unroll
+      for (int kh = 1; kh < kWKSplit; ++kh) sum += sm_c[kh * kTileElems + e];
+      if (c < {n0_val}) {{
+        atomicAdd(C0 + r * {eff_ldc0} + c, alpha0 * sum);
+      }} else {{
+        atomicAdd(C1 + r * {eff_ldc1} + (c - {n0_val}), alpha1 * sum);
+      }}
+    }}
+  }}
+#endif
+}}
+"""
                 if other_is_lowp:
                     other_async_pre = f"""    if (b0_vec8 && b1_vec8) {{
 #pragma unroll
@@ -7498,6 +7698,154 @@ __global__ void __launch_bounds__(256) {kname}(
             other_str = "kSA" if pro_side == "B" else "kSB"
             other_cols8 = other_tw >> 3
             other_grps8 = k_bk * other_cols8
+            if use_2stage:
+                return f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t K, float alpha,
+    const {other_ty}* __restrict__ Other,
+    float* __restrict__ C,
+    int split_k, int write_direct,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ dyn_arena{pro_slot_params}{pro_sym_params}) {{
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  constexpr int kM_T = {bm // 16};
+  constexpr int kN_T = {bn // 16};
+  constexpr int kMN_T = kM_T * kN_T;
+  constexpr int kWKSplit = (kMN_T <= 8) ? (8 / kMN_T) : 1;
+  constexpr int kBK = {k_bk};
+  constexpr int kSA = {bm + 8};
+  constexpr int kSB = {bn + 8};
+  constexpr int kTileElems = {bm * bn};
+  constexpr int kStageElems = kBK * (kSA + kSB);
+  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof({lowp_ty});
+  constexpr size_t kSmemC = static_cast<size_t>(kWKSplit * kTileElems) * sizeof(float);
+  alignas(16) __shared__ uint4 sm_buf[((kSmemAB > kSmemC ? kSmemAB : kSmemC) + 15) / 16];
+  {lowp_ty}* sm_base = reinterpret_cast<{lowp_ty}*>(sm_buf);
+  const int sk_idx = static_cast<int>(blockIdx.z);
+  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
+  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
+  if (k_start >= k_end) return;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const bool other_vec8 = (({other_w} & 7) == 0) && ((reinterpret_cast<uintptr_t>(Other) & 15u) == 0u);
+  const {lowp_ty} zval = {prefix}dynk_zero<{lowp_ty}>();
+  nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, {lowp_ty}, nvcuda::wmma::col_major> fa;
+  nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, {lowp_ty}, nvcuda::wmma::row_major> fb;
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc0;
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc1;
+  nvcuda::wmma::fill_fragment(fc0, 0.0f);
+  if constexpr (kMN_T == 16) nvcuda::wmma::fill_fragment(fc1, 0.0f);
+  auto issue_other = [&](int stage, int64_t kk_s) {{
+    {lowp_ty}* sA = sm_base + stage * kStageElems;
+    {lowp_ty}* sB = sA + kBK * kSA;
+    (void)sA; (void)sB;
+    if (other_vec8) {{
+#pragma unroll
+      for (int g = tid; g < {other_grps8}; g += 256) {{
+        const int r = g / {other_cols8};
+        const int c8 = (g - r * {other_cols8}) << 3;
+        const int64_t kc = kk_s + r;
+        const bool ok = (kc < k_end) && (c8 + 7 < {other_w});
+        const void* gp = ok ? static_cast<const void*>(Other + kc * {other_w}LL + c8) : static_cast<const void*>(Other);
+        {prefix}dynk_cp_async_cg_16({other_sm} + r * {other_str} + c8, gp, ok);
+      }}
+      asm volatile("cp.async.commit_group;\\n");
+    }} else {{
+      for (int g = tid; g < {other_grps8}; g += 256) {{
+        const int r = g / {other_cols8};
+        const int c8 = (g - r * {other_cols8}) << 3;
+        const int64_t kc = kk_s + r;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {{
+          {other_sm}[r * {other_str} + c8 + q] = (kc < k_end && c8 + q < {other_w}) ? Other[kc * {other_w}LL + c8 + q] : zval;
+        }}
+      }}
+    }}
+  }};
+  auto fill_pro = [&](int stage, int64_t kk_s) {{
+    {lowp_ty}* sA = sm_base + stage * kStageElems;
+    {lowp_ty}* sB = sA + kBK * kSA;
+    (void)sA; (void)sB;
+{pro_fill}
+  }};
+  auto compute_stage = [&](const {lowp_ty}* sA_c, const {lowp_ty}* sB_c) {{
+    if constexpr (kMN_T <= 8) {{
+      const int kh = warp_id / kMN_T;
+      const int tile_id = warp_id - kh * kMN_T;
+      const int wm = (tile_id / kN_T) * 16;
+      const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
+      constexpr int kKPerWarp = kBK / kWKSplit;
+      const int k_base = kh * kKPerWarp;
+#pragma unroll
+      for (int ks = 0; ks < kKPerWarp; ks += 16) {{
+        nvcuda::wmma::load_matrix_sync(fa, sA_c + (k_base + ks) * kSA + wm, kSA);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + (k_base + ks) * kSB + wn, kSB);
+        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
+      }}
+    }} else {{
+      const int wm = (warp_id >> 1) * 16;
+      const int wn = (warp_id & 1) * 32;
+#pragma unroll
+      for (int ks = 0; ks < 32; ks += 16) {{
+        nvcuda::wmma::load_matrix_sync(fa, sA_c + ks * kSA + wm, kSA);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn, kSB);
+        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn + 16, kSB);
+        nvcuda::wmma::mma_sync(fc1, fa, fb, fc1);
+      }}
+    }}
+  }};
+  const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
+  issue_other(0, k_start);
+  fill_pro(0, k_start);
+  if (other_vec8) asm volatile("cp.async.wait_group 0;\\n");
+  __syncthreads();
+  for (int64_t it = 0; it < n_iters; ++it) {{
+    const int cur = static_cast<int>(it & 1LL);
+    const int nxt = cur ^ 1;
+    const int64_t kk_nxt = k_start + (it + 1) * static_cast<int64_t>(kBK);
+    if (it + 1 < n_iters) {{
+      issue_other(nxt, kk_nxt);
+    }}
+    const {lowp_ty}* sA_c = sm_base + cur * kStageElems;
+    const {lowp_ty}* sB_c = sA_c + kBK * kSA;
+    compute_stage(sA_c, sB_c);
+    if (it + 1 < n_iters) {{
+      fill_pro(nxt, kk_nxt);
+      if (other_vec8) asm volatile("cp.async.wait_group 0;\\n");
+      __syncthreads();
+    }}
+  }}
+  __syncthreads();
+  float* sm_c = reinterpret_cast<float*>(sm_buf);
+  if constexpr (kMN_T <= 8) {{
+    const int kh = warp_id / kMN_T;
+    const int tile_id = warp_id - kh * kMN_T;
+    const int wm = (tile_id / kN_T) * 16;
+    const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
+    nvcuda::wmma::store_matrix_sync(sm_c + kh * kTileElems + wm * {bn} + wn, fc0, {bn}, nvcuda::wmma::mem_row_major);
+  }} else {{
+    const int wm = (warp_id >> 1) * 16;
+    const int wn = (warp_id & 1) * 32;
+    nvcuda::wmma::store_matrix_sync(sm_c + wm * {bn} + wn, fc0, {bn}, nvcuda::wmma::mem_row_major);
+    nvcuda::wmma::store_matrix_sync(sm_c + wm * {bn} + wn + 16, fc1, {bn}, nvcuda::wmma::mem_row_major);
+  }}
+  __syncthreads();
+  for (int e = tid; e < kTileElems; e += 256) {{
+    const int r = e / {bn};
+    const int c = e - r * {bn};
+    if (r < {m_val} && c < {n0_val}) {{
+      float sum = sm_c[e];
+#pragma unroll
+      for (int kh = 1; kh < kWKSplit; ++kh) sum += sm_c[kh * kTileElems + e];
+      const float v = alpha * sum;
+      if (write_direct) C[r * {n0_val} + c] = v;
+      else atomicAdd(C + r * {n0_val} + c, v);
+    }}
+  }}
+#endif
+}}
+"""
             if other_is_lowp:
                 other_async_pre = f"""    if (other_vec8) {{
 #pragma unroll
@@ -9710,7 +10058,7 @@ __global__ void __launch_bounds__(256) {kname}(
             plan.steps[al].inputs[0] for al in reg.smem_aliases if plan.steps[al].inputs
         }
         if not has_inline_mma:
-            step_direct_or_virt_consumers: dict[int, list[tuple[int, bool]]] = {
+            step_direct_or_virt_consumers: dict[int, list[tuple[int, bool, bool]]] = {
                 s_c: [] for s_c in active_eval_steps if s_c in reg.smem_offsets
             }
             _LANE_PRES_OPS = _LANE_REG_POINTWISE_OPS | {
@@ -9751,30 +10099,337 @@ __global__ void __launch_bounds__(256) {kname}(
                     return non_unit_t == sorted(non_unit_t)
                 return False
 
+            def _is_lane32_view_step(st_idx: int) -> bool:
+                """True if virtual/alias step preserves inner-32 lane offset (``flat % 32 == l_lane``)."""
+                if _is_identity_view_step(st_idx):
+                    return True
+                st_v = plan.steps[st_idx]
+                op_v = st_v.node.op
+                if op_v == "slice" and len(st_v.inputs) == 1:
+                    in_sh = sym_shapes[st_v.inputs[0]]
+                    nd_in_sh = plan.steps[st_v.inputs[0]].node.spec.shape
+                    ranges_v = tuple(st_v.node.attrs.get("ranges", ()))
+                    if len(ranges_v) != len(in_sh):
+                        return False
+                    stride = 1
+                    for ax in range(len(in_sh) - 1, -1, -1):
+                        lo_v, hi_v = int(ranges_v[ax][0]), int(ranges_v[ax][1])
+                        if lo_v != 0 or hi_v != int(nd_in_sh[ax]):
+                            if (stride % 32) != 0:
+                                return False
+                        if not in_sh[ax].is_static:
+                            break
+                        stride *= int(in_sh[ax].factor)
+                    return True
+                if op_v == "concat" and st_v.inputs:
+                    ax_c = int(st_v.node.attrs["axis"])
+                    out_sh = sym_shapes[st_idx]
+                    tail = out_sh[ax_c + 1 :]
+                    if all(d.is_static for d in tail):
+                        tail_w = 1
+                        for d in tail:
+                            tail_w *= int(d.factor)
+                        return (tail_w % 32) == 0
+                    return False
+                if op_v == "broadcast" and len(st_v.inputs) == 1:
+                    in_sh = sym_shapes[st_v.inputs[0]]
+                    out_sh = sym_shapes[st_idx]
+                    axes_b = tuple(int(a) for a in st_v.node.attrs.get("axes", ()))
+                    if (
+                        in_sh
+                        and out_sh
+                        and axes_b
+                        and axes_b[-1] == len(out_sh) - 1
+                        and in_sh[-1].is_static
+                        and out_sh[-1] == in_sh[-1]
+                        and (int(in_sh[-1].factor) % 32) == 0
+                    ):
+                        return True
+                return False
+
             for u_c in active_eval_steps:
                 u_op = plan.steps[u_c].node.op
+                u_w_c = int(_sym_product(sym_shapes[u_c]).factor)
                 u_pres = u_op in _LANE_PRES_OPS or _is_unit_extent_reduce(u_c)
-                stack_u: list[tuple[int, bool]] = [(u_c, u_pres)]
-                seen_u: set[tuple[int, bool]] = set()
+                u_l32 = u_pres and (u_w_c >= 32) and ((u_w_c % 32) == 0)
+                stack_u: list[tuple[int, bool, bool]] = [(u_c, u_pres, u_l32)]
+                seen_u: set[tuple[int, bool, bool]] = set()
                 while stack_u:
-                    cur_u, pres_ok = stack_u.pop()
-                    if (cur_u, pres_ok) in seen_u:
+                    cur_u, pres_ok, l32_ok = stack_u.pop()
+                    if (cur_u, pres_ok, l32_ok) in seen_u:
                         continue
-                    seen_u.add((cur_u, pres_ok))
+                    seen_u.add((cur_u, pres_ok, l32_ok))
                     for ch_u in support_step_dep_overrides.get(
                         cur_u, plan.steps[cur_u].inputs
                     ):
                         if ch_u in step_direct_or_virt_consumers:
-                            step_direct_or_virt_consumers[ch_u].append((u_c, pres_ok))
+                            step_direct_or_virt_consumers[ch_u].append(
+                                (u_c, pres_ok, l32_ok)
+                            )
                         elif (
                             plan.steps[ch_u].virtual
                             or ch_u in reg.smem_inlines
                             or ch_u in reg.smem_aliases
                         ):
                             ch_pres = pres_ok and _is_identity_view_step(ch_u)
-                            stack_u.append((ch_u, ch_pres))
-            reg_budget_floats = 24
-            used_reg_floats = 0
+                            ch_l32 = l32_ok and _is_lane32_view_step(ch_u)
+                            stack_u.append((ch_u, ch_pres, ch_l32))
+            # Derive per-lane promoted register budget from CudaTargetInfo
+            # registers/SM and track PEAK-LIVE overlapping register intervals
+            # so sequentially non-overlapping multi-row arrays reuse registers
+            # without dropping multi-CTA residency.
+            _regs_per_sm_nl = int(getattr(plan.target, "registers_per_sm", 65536))
+            _target_threads_nl = (
+                min(4, max(1, int(getattr(plan.target, "maximum_blocks_per_sm", 16))))
+                * 256
+            )
+            _regs_per_thr_nl = _regs_per_sm_nl // max(1, _target_threads_nl)
+            reg_budget_floats = max(8, min(24, _regs_per_thr_nl - 40))
+            multi_row_reg_budget = max(0, min(18, _regs_per_thr_nl - 46))
+            _pos_of_reg = {s_r: idx_r for idx_r, s_r in enumerate(active_eval_steps)}
+            _live_reg_iv: list[tuple[int, int, int]] = []
+            _live_mr_iv: list[tuple[int, int, int]] = []
+
+            def _peak_with(
+                ivs: list[tuple[int, int, int]], b_new: int, d_new: int, nf_new: int
+            ) -> int:
+                pts = [b_new] + [b for b, d, _ in ivs if b_new <= b <= d_new]
+                return max(
+                    (sum(nf for b, d, nf in ivs if b <= t <= d) + nf_new for t in pts),
+                    default=nf_new,
+                )
+
+            def _unwrap_lane_mm_in(ch_raw: int) -> int | None:
+                cur = ch_raw
+                while plan.steps[cur].virtual:
+                    nd_c = plan.steps[cur].node
+                    if (
+                        nd_c.op in ("reshape", "stop_gradient")
+                        and len(plan.steps[cur].inputs) == 1
+                    ):
+                        cur = plan.steps[cur].inputs[0]
+                    else:
+                        return None
+                return cur
+
+            def _is_lane_aligned_mm_producer(st_idx: int, m_rows: int) -> bool:
+                """True if ``st_idx`` lowers via Path-B/direct-sparse (M, K)@(K, 32)->(M, 32)."""
+                if not prefer_w32 or m_rows < 4:
+                    return False
+                st_m = plan.steps[st_idx]
+                if (
+                    st_m.node.op != "einsum"
+                    or len(st_m.inputs) != 2
+                    or st_m.node.spec.dtype != "float32"
+                    or _accumulation_dtype(plan, st_idx) != "float32"
+                ):
+                    return False
+                sh_m = sym_shapes[st_idx]
+                a_m = st_m.node.attrs
+                out_l = tuple(a_m["output"])
+                if not (
+                    len(out_l) == 3
+                    and len(sh_m) == 3
+                    and sh_m[0].sym == reg_sym
+                    and sh_m[0].factor == 1
+                    and sh_m[1].is_static
+                    and sh_m[2].is_static
+                    and int(sh_m[1].factor) == m_rows
+                    and int(sh_m[2].factor) == 32
+                ):
+                    return False
+                in0, in1 = st_m.inputs
+                l0, l1 = tuple(a_m["labels"][0]), tuple(a_m["labels"][1])
+                sh0, sh1 = sym_shapes[in0], sym_shapes[in1]
+                if not (
+                    len(l0) == 3
+                    and len(l1) == 3
+                    and l0[0] == out_l[0]
+                    and l1[0] == out_l[0]
+                    and sh0[0].sym == reg_sym
+                    and sh0[0].factor == 1
+                    and sh1[0].sym == reg_sym
+                    and sh1[0].factor == 1
+                    and all(d.is_static for d in sh0[1:])
+                    and all(d.is_static for d in sh1[1:])
+                    and plan.steps[in0].node.spec.dtype == "float32"
+                    and plan.steps[in1].node.spec.dtype == "float32"
+                ):
+                    return False
+                # Verify operand layout matches Path-B NN/TN or direct-sparse A.
+                m_l, n_l = out_l[1], out_l[2]
+                ds_info = direct_sparse_a_info.get(st_idx)
+                if l1[2] == n_l and l1[1] not in out_l:
+                    k_l = l1[1]
+                    k_v = int(sh1[1].factor)
+                    a_ok = (l0[1] == m_l and l0[2] == k_l) or (
+                        l0[1] == k_l and l0[2] == m_l
+                    )
+                    if not a_ok or not (4 <= k_v <= 28):
+                        return False
+                    if ds_info is not None and ds_info[0] == 0:
+                        return _unwrap_lane_mm_in(in1) is not None
+                    u0, u1 = _unwrap_lane_mm_in(in0), _unwrap_lane_mm_in(in1)
+                    return (
+                        u0 is not None
+                        and u1 is not None
+                        and (u0 in reg.smem_offsets or u0 in dyn_slot_id)
+                        and (
+                            u1 in reg.smem_offsets
+                            or u1 in dyn_slot_id
+                            or u1 in nl_reg_promoted
+                        )
+                    )
+                if l0[2] == n_l and l0[1] not in out_l:
+                    k_l = l0[1]
+                    k_v = int(sh0[1].factor)
+                    a_ok = (l1[1] == m_l and l1[2] == k_l) or (
+                        l1[1] == k_l and l1[2] == m_l
+                    )
+                    if not a_ok or not (4 <= k_v <= 28):
+                        return False
+                    if ds_info is not None and ds_info[0] == 1:
+                        return _unwrap_lane_mm_in(in0) is not None
+                    u0, u1 = _unwrap_lane_mm_in(in0), _unwrap_lane_mm_in(in1)
+                    return (
+                        u0 is not None
+                        and u1 is not None
+                        and (u1 in reg.smem_offsets or u1 in dyn_slot_id)
+                        and (
+                            u0 in reg.smem_offsets
+                            or u0 in dyn_slot_id
+                            or u0 in nl_reg_promoted
+                        )
+                    )
+                return False
+
+            def _is_lane_aligned_mm_consumer(
+                u_c: int, src_step: int, m_rows: int
+            ) -> bool:
+                """True if ``u_c`` only reads ``src_step`` at lane-aligned ``(row, l_lane)``."""
+                st_m = plan.steps[u_c]
+                if (
+                    st_m.node.op != "einsum"
+                    or len(st_m.inputs) != 2
+                    or st_m.node.spec.dtype != "float32"
+                    or _accumulation_dtype(plan, u_c) != "float32"
+                ):
+                    return False
+                sh_m = sym_shapes[u_c]
+                a_m = st_m.node.attrs
+                out_l = tuple(a_m["output"])
+                if not (
+                    len(out_l) == 3
+                    and len(sh_m) == 3
+                    and sh_m[0].sym == reg_sym
+                    and sh_m[0].factor == 1
+                    and sh_m[1].is_static
+                    and sh_m[2].is_static
+                    and int(sh_m[1].factor) * int(sh_m[2].factor) >= 16
+                ):
+                    return False
+                m_u, n_u = int(sh_m[1].factor), int(sh_m[2].factor)
+                in0, in1 = st_m.inputs
+                l0, l1 = tuple(a_m["labels"][0]), tuple(a_m["labels"][1])
+                sh0, sh1 = sym_shapes[in0], sym_shapes[in1]
+                if not (
+                    len(l0) == 3
+                    and len(l1) == 3
+                    and l0[0] == out_l[0]
+                    and l1[0] == out_l[0]
+                    and sh0[0].sym == reg_sym
+                    and sh0[0].factor == 1
+                    and sh1[0].sym == reg_sym
+                    and sh1[0].factor == 1
+                    and all(d.is_static for d in sh0[1:])
+                    and all(d.is_static for d in sh1[1:])
+                    and plan.steps[in0].node.spec.dtype == "float32"
+                    and plan.steps[in1].node.spec.dtype == "float32"
+                ):
+                    return False
+                # Reject if src_step is also used as a sparse support backing source.
+                ds_info = direct_sparse_a_info.get(u_c)
+                if ds_info is not None and src_step in ds_info[3]:
+                    return False
+                u0 = (
+                    -1
+                    if (ds_info is not None and ds_info[0] == 0)
+                    else _unwrap_lane_mm_in(in0)
+                )
+                u1 = (
+                    -1
+                    if (ds_info is not None and ds_info[0] == 1)
+                    else _unwrap_lane_mm_in(in1)
+                )
+                if u0 is None or u1 is None:
+                    return False
+                if (
+                    u0 >= 0
+                    and u0 != src_step
+                    and u0 not in reg.smem_offsets
+                    and u0 not in dyn_slot_id
+                    and u0 not in nl_reg_promoted
+                ) or (
+                    u1 >= 0
+                    and u1 != src_step
+                    and u1 not in reg.smem_offsets
+                    and u1 not in dyn_slot_id
+                    and u1 not in nl_reg_promoted
+                ):
+                    return False
+                m_l, n_l = out_l[1], out_l[2]
+                # Path-A NT: (M, 32) @ (N, 32)^T -> both A and B accessed at (row, l_lane).
+                if (
+                    m_u >= 4
+                    and n_u >= 4
+                    and l0[2] == l1[2]
+                    and l0[2] not in out_l
+                    and int(sh0[2].factor) == 32
+                    and int(sh1[2].factor) == 32
+                    and (
+                        (l0[1] == m_l and l1[1] == n_l)
+                        or (l0[1] == n_l and l1[1] == m_l)
+                    )
+                ):
+                    ok0 = u0 != src_step or int(sh0[1].factor) == m_rows
+                    ok1 = u1 != src_step or int(sh1[1].factor) == m_rows
+                    return ok0 and ok1 and (u0 == src_step or u1 == src_step)
+                # Path-B / direct-sparse NN/TN: (M, K) @ (K, 32) -> only B accessed at (row, col=l_lane).
+                if m_u >= 4 and n_u == 32:
+                    if (
+                        l1[2] == n_l
+                        and l1[1] not in out_l
+                        and u1 == src_step
+                        and u0 != src_step
+                    ):
+                        k_l = l1[1]
+                        k_v = int(sh1[1].factor)
+                        return (
+                            k_v == m_rows
+                            and 4 <= k_v <= 28
+                            and (
+                                (l0[1] == m_l and l0[2] == k_l)
+                                or (l0[1] == k_l and l0[2] == m_l)
+                            )
+                        )
+                    if (
+                        l0[2] == n_l
+                        and l0[1] not in out_l
+                        and u0 == src_step
+                        and u1 != src_step
+                    ):
+                        k_l = l0[1]
+                        k_v = int(sh0[1].factor)
+                        return (
+                            k_v == m_rows
+                            and 4 <= k_v <= 28
+                            and (
+                                (l1[1] == m_l and l1[2] == k_l)
+                                or (l1[1] == k_l and l1[2] == m_l)
+                            )
+                        )
+                return False
+
             for s_p in active_eval_steps:
                 if (
                     s_p not in reg.smem_offsets
@@ -9782,52 +10437,94 @@ __global__ void __launch_bounds__(256) {kname}(
                     or plan.steps[s_p].node.spec.dtype != "float32"
                 ):
                     continue
-                if plan.steps[s_p].node.op in ("reduce", "einsum"):
+                op_p = plan.steps[s_p].node.op
+                is_unit_red_p = _is_unit_extent_reduce(s_p)
+                if op_p == "reduce" and not is_unit_red_p:
                     continue
                 w_p = int(_sym_product(sym_shapes[s_p]).factor)
+                cons_list = step_direct_or_virt_consumers.get(s_p, [])
+                if not cons_list:
+                    continue
+                b_p = _pos_of_reg[s_p]
+                d_p = max(_pos_of_reg[u_c] for u_c, _, _ in cons_list)
                 if w_p == 1:
+                    if op_p == "einsum":
+                        continue
                     # Uniform scalar promotion: every lane computes the identical
                     # scalar in a per-lane register, eliminating `if (l_lane < 1)`
                     # divergence, SMEM traffic, and intra-warp `__syncwarp` barriers!
                     if (
                         s_p in reg.external_outputs
                         or plan.steps[s_p].node.spec.dtype != "float32"
-                        or used_reg_floats + 1 > reg_budget_floats
+                        or _peak_with(_live_reg_iv, b_p, d_p, 1) > reg_budget_floats
                     ):
-                        continue
-                    cons_list = step_direct_or_virt_consumers.get(s_p, [])
-                    if not cons_list:
                         continue
                     # Promote uniform scalars across all kNodeW widths whenever
                     # consumers read through elementwise or warp-reduce paths
                     # (both receive local_vars=nl_local_vars), avoiding SMEM
                     # padding and intra-warp barriers on narrow-lane regions.
-                    if all(plan.steps[u_c].node.op != "einsum" for u_c, _ in cons_list):
+                    if all(
+                        plan.steps[u_c].node.op != "einsum" for u_c, _, _ in cons_list
+                    ):
                         nl_reg_promoted[s_p] = 1
-                        used_reg_floats += 1
+                        _live_reg_iv.append((b_p, d_p, 1))
                         nl_reg_decls.append(f"  float reg_s{s_p} = 0.0f;")
                         nl_local_vars[s_p] = f"reg_s{s_p}"
                     continue
-                if not prefer_w32 or w_p not in (32, 64):
+                if not prefer_w32 or (w_p % 32) != 0:
                     continue
                 need_rf = w_p // 32
-                if used_reg_floats + need_rf > reg_budget_floats:
-                    continue
-                cons_list = step_direct_or_virt_consumers.get(s_p, [])
-                if not cons_list:
-                    continue
-                if all(
-                    pres_ok and int(_sym_product(sym_shapes[u_c]).factor) == w_p
-                    for u_c, pres_ok in cons_list
-                ):
-                    nl_reg_promoted[s_p] = w_p
-                    used_reg_floats += need_rf
-                    if w_p == 32:
-                        nl_reg_decls.append(f"  float reg_s{s_p} = 0.0f;")
-                        nl_local_vars[s_p] = f"reg_s{s_p}"
-                    else:
-                        nl_reg_decls.append(f"  float reg_s{s_p}[2] = {{0.0f, 0.0f}};")
-                        nl_local_vars[s_p] = f"reg_s{s_p}[(j) >> 5]"
+                if need_rf in (1, 2):
+                    if (
+                        op_p == "einsum"
+                        or _peak_with(_live_reg_iv, b_p, d_p, need_rf)
+                        > reg_budget_floats
+                    ):
+                        continue
+                    if all(
+                        (pres_ok and int(_sym_product(sym_shapes[u_c]).factor) == w_p)
+                        or l32_ok
+                        for u_c, pres_ok, l32_ok in cons_list
+                    ):
+                        nl_reg_promoted[s_p] = w_p
+                        _live_reg_iv.append((b_p, d_p, need_rf))
+                        if w_p == 32:
+                            nl_reg_decls.append(f"  float reg_s{s_p} = 0.0f;")
+                            nl_local_vars[s_p] = f"reg_s{s_p}"
+                        else:
+                            nl_reg_decls.append(
+                                f"  float reg_s{s_p}[2] = {{0.0f, 0.0f}};"
+                            )
+                            nl_local_vars[s_p] = f"reg_s{s_p}[({{z}}) >> 5u]"
+                elif 3 <= need_rf <= 9:
+                    # Lane-aligned multi-row (M, 32) register-array promotion:
+                    # eliminates large per-row SMEM buffers, STS/LDS traffic, and
+                    # __syncwarp barriers when producer and every consumer access
+                    # strictly at `(row, l_lane)`.
+                    if (
+                        _peak_with(_live_reg_iv, b_p, d_p, need_rf) > reg_budget_floats
+                        or _peak_with(_live_mr_iv, b_p, d_p, need_rf)
+                        > multi_row_reg_budget
+                    ):
+                        continue
+                    prod_ok = (
+                        (op_p in _LANE_PRES_OPS)
+                        or is_unit_red_p
+                        or _is_lane_aligned_mm_producer(s_p, need_rf)
+                    )
+                    if not prod_ok:
+                        continue
+                    if all(
+                        (pres_ok and int(_sym_product(sym_shapes[u_c]).factor) == w_p)
+                        or l32_ok
+                        or _is_lane_aligned_mm_consumer(u_c, s_p, need_rf)
+                        for u_c, pres_ok, l32_ok in cons_list
+                    ):
+                        nl_reg_promoted[s_p] = w_p
+                        _live_reg_iv.append((b_p, d_p, need_rf))
+                        _live_mr_iv.append((b_p, d_p, need_rf))
+                        nl_reg_decls.append(f"  float reg_s{s_p}[{need_rf}] = {{}};")
+                        nl_local_vars[s_p] = f"reg_s{s_p}[({{z}}) >> 5u]"
             if any(s_r in reg.smem_offsets for s_r in active_eval_steps):
                 rem_smem_steps = [
                     s_r
@@ -9839,7 +10536,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     s_r: pos_of_nl[s_r] for s_r in rem_smem_steps
                 }
                 for s_r in rem_smem_steps:
-                    for u_c, _ in step_direct_or_virt_consumers.get(s_r, []):
+                    for u_c, _, _ in step_direct_or_virt_consumers.get(s_r, []):
                         if pos_of_nl[u_c] > last_use_nl[s_r]:
                             last_use_nl[s_r] = pos_of_nl[u_c]
                     if s_r in smem_alias_targets_nl:
@@ -9879,7 +10576,7 @@ __global__ void __launch_bounds__(256) {kname}(
                             ):
                                 c_recs = [
                                     p_ok
-                                    for u_c, p_ok in step_direct_or_virt_consumers.get(
+                                    for u_c, p_ok, _ in step_direct_or_virt_consumers.get(
                                         iv_step, []
                                     )
                                     if u_c == s_r
@@ -10189,7 +10886,9 @@ __global__ void __launch_bounds__(256) {kname}(
                     if (
                         len(_lbl_ch) == 3
                         and len(_lbl_ot) == 3
-                        and _other_e in eff_smem_offsets
+                        and (
+                            _other_e in eff_smem_offsets or _other_e in nl_reg_promoted
+                        )
                         and _lbl_ch[1] == _out_o[2]
                         and _lbl_ot[1] == _out_o[1]
                         and _lbl_ch[2] == _lbl_ot[2]
@@ -10233,6 +10932,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 if (
                     ch_st in staged_einsum_inputs
                     or ch_st in eff_smem_offsets
+                    or ch_st in nl_reg_promoted
                     or ch_st in _single_pass_b_only
                     or ch_st not in ext_in_steps
                     or ch_st not in dyn_slot_id
@@ -10300,6 +11000,7 @@ __global__ void __launch_bounds__(256) {kname}(
             if (
                 ch_st in staged_einsum_inputs
                 or ch_st in eff_smem_offsets
+                or ch_st in nl_reg_promoted
                 or ch_st not in dyn_slot_id
                 or plan.steps[ch_st].node.spec.dtype != "float32"
                 or _leading_sym_axis(sym_shapes[ch_st], reg_sym) != 0
@@ -11141,6 +11842,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     direct_sparse_a=direct_sparse_a_info.get(s),
                     static_offsets=static_offsets,
                     uniform_constants=uniform_constants,
+                    nl_reg_promoted=nl_reg_promoted,
                 )
                 if mm_code is not None:
                     body_lines.append(mm_code)
@@ -11505,7 +12207,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 if nl_reg_promoted[s] in (1, 32):
                     stores.append(f"reg_s{s} = val_s;")
                 else:
-                    stores.append(f"reg_s{s}[(j) >> 5] = val_s;")
+                    stores.append(f"reg_s{s}[(j) >> 5u] = val_s;")
             elif s in eff_smem_offsets and s not in staged_einsum_inputs:
                 stores.append(
                     f"sm_node[{eff_smem_offsets[s]} + j] = ({'val_s ? 1.0f : 0.0f' if s_is_b_nl else 'val_s'});"
@@ -11549,6 +12251,24 @@ __global__ void __launch_bounds__(256) {kname}(
                 body_lines.append(
                     f"  if (l_lane < {inner}) {{\n"
                     f"    const unsigned int j = static_cast<unsigned int>(l_lane);\n"
+                    f"    {inner_block}\n"
+                    f"  }}{sync_tail}"
+                )
+            elif (
+                node_w == 32
+                and inner >= 64
+                and (inner % 32) == 0
+                and (
+                    (s in nl_reg_promoted and nl_reg_promoted[s] >= 64)
+                    or "reg_s" in inner_block
+                )
+            ):
+                # Unroll lane-aligned multi-row register-array loops so `(j) >> 5u`
+                # constant-folds to compile-time indices and avoids local-memory spill.
+                body_lines.append(
+                    f"#pragma unroll\n"
+                    f"  for (unsigned int _r = 0u; _r < {inner // 32}u; ++_r) {{\n"
+                    f"    const unsigned int j = (_r << 5u) + static_cast<unsigned int>(l_lane);\n"
                     f"    {inner_block}\n"
                     f"  }}{sync_tail}"
                 )

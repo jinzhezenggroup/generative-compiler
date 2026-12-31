@@ -1548,7 +1548,13 @@ def _plan_node_local_regions(
                 # Keep an inline MMA step iff it participates in at least one
                 # internal dependency edge within `grp` AND `grp` contains at
                 # least one non-MMA NodeLocal step.
-                g_non_mma = {s for s in grp if s not in inline_mma_steps}
+                g_non_mma = {
+                    s
+                    for s in grp
+                    if s not in inline_mma_steps
+                    and plan.steps[s].node.op
+                    not in ("reshape", "transpose", "slice", "stop_gradient")
+                }
                 if not g_non_mma:
                     continue
                 g_set_all = set(grp)
