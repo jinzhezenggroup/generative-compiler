@@ -823,7 +823,10 @@ def test_coderabbit_compiler_edge_cases_and_guards() -> None:
         gemm_precision="fp16",
         target="sm_120",
     )
-    assert "cublasGemmEx(" in bundle_eg.cuda_source
+    assert (
+        "cublasGemmEx(" in bundle_eg.cuda_source
+        or "tile_mma_m16n8k16(" in bundle_eg.cuda_source
+    )
     assert "cublasGemmStridedBatchedEx(" not in bundle_eg.cuda_source
 
     # 5. Range-safe scaled_bilinear is reused from scaled_arithmetic in dynamic CUDA emitter.

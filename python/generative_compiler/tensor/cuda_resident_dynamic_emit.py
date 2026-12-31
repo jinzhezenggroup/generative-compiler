@@ -41,6 +41,12 @@ import os
 import typing
 from fractions import Fraction
 
+from ._cuda_dynamic.nodelocal_inline_mma import (
+    InlineMmaBudget,
+    InlineMmaGemmSpec,
+    emit_inline_mma_step_code,
+    match_inline_mma_gemms,
+)
 from ._cuda_dynamic.tile_gemm_fusion import (
     TileCrossGemmRegion,
     emit_tile_cross_gemm_helpers,
@@ -2592,7 +2598,57 @@ def emit_cuda_resident_dynamic_source(
             region_barriers.add(mlp_match.anchor_step)
         for _tgr in tile_gemm_regions:
             region_barriers.add(_tgr.anchor_step)
+        inline_mma_budget = InlineMmaBudget.from_target(plan.target)
+        inline_mma_candidates: dict[int, InlineMmaGemmSpec] = {}
+        if (
+            gemm_precision in ("bf16", "fp16", "fp16_fast")
+            and enable_node_local_fusion
+            and inline_mma_budget.supported
+        ):
+            inline_mma_candidates = match_inline_mma_gemms(
+                plan,
+                sym_shapes,
+                is_dynamic_step,
+                unbatched_gemm_steps,
+                budget=inline_mma_budget,
+                excluded_steps=(
+                    region_absorbed
+                    | frozenset(region_barriers)
+                    | frozenset(broadcast_batched_gemms)
+                    | frozenset(run_grouped_gemms)
+                    | frozenset(node_invariant_widths)
+                ),
+                static_offsets=static_offsets,
+                mutable_static_steps=mutable_static_steps,
+                sym_order=sym_order,
+                index_target_symbols=index_target_symbols,
+            )
+        nl_dep_overrides: dict[int, tuple[int, ...]] = dict(support_step_dep_overrides)
+        nl_no_inline: set[int] = set(support_backing_sources)
+        for _g_im, _sp_im in inline_mma_candidates.items():
+            nl_dep_overrides[_g_im] = (_sp_im.a_base_step,)
+            nl_no_inline.add(_g_im)
+            nl_no_inline.add(_sp_im.a_base_step)
+        _inline_mma_max_smf = (
+            inline_mma_budget.max_smem_floats_for(
+                inline_mma_budget.max_r, inline_mma_budget.max_n
+            )
+            if inline_mma_candidates
+            else 0
+        )
+        _inline_mma_single_smf = (
+            inline_mma_budget.max_smem_floats_for(
+                inline_mma_budget.max_r,
+                inline_mma_budget.max_n,
+                single_gemm=True,
+            )
+            if inline_mma_candidates
+            else 0
+        )
         for axis_sym in sym_order:
+            axis_mma_steps = frozenset(
+                g for g, sp in inline_mma_candidates.items() if sp.sym_name == axis_sym
+            )
             raw_regions.extend(
                 _plan_node_local_regions(
                     plan,
@@ -2604,8 +2660,11 @@ def emit_cuda_resident_dynamic_source(
                     barriers=frozenset(region_barriers),
                     force_materialize=frozenset(csr_hbm_keep),
                     absorbed_boundary_inputs=frozenset(absorbed_boundary_ins),
-                    step_dep_overrides=support_step_dep_overrides or None,
-                    no_inline_steps=support_backing_sources,
+                    step_dep_overrides=nl_dep_overrides or None,
+                    no_inline_steps=frozenset(nl_no_inline),
+                    inline_mma_steps=axis_mma_steps,
+                    inline_mma_max_smem_floats=_inline_mma_max_smf,
+                    inline_mma_single_max_smem_floats=_inline_mma_single_smf,
                 )
             )
         # Barrier-aware NodeLocal output partitioning:
@@ -2662,7 +2721,12 @@ def emit_cuda_resident_dynamic_source(
         if _cross_red_steps:
             _partitioned_regions: list[_NodeLocalRegion] = []
             for r in raw_regions:
-                if r.is_vec_ew or len(r.external_outputs) < 2 or len(r.steps) < 3:
+                if (
+                    r.is_vec_ew
+                    or len(r.external_outputs) < 2
+                    or len(r.steps) < 3
+                    or any(s in inline_mma_candidates for s in r.steps)
+                ):
                     _partitioned_regions.append(r)
                     continue
                 r_set = set(r.steps)
@@ -2815,8 +2879,8 @@ def emit_cuda_resident_dynamic_source(
                         plan,
                         sym_shapes,
                         sub_ext,
-                        step_dep_overrides=support_step_dep_overrides or None,
-                        no_inline_steps=support_backing_sources,
+                        step_dep_overrides=nl_dep_overrides or None,
+                        no_inline_steps=frozenset(nl_no_inline),
                     )
                     _partitioned_regions.append(
                         _NodeLocalRegion(
@@ -2853,7 +2917,33 @@ def emit_cuda_resident_dynamic_source(
             for idx_r, r in enumerate(raw_regions)
         ]
 
+    inline_mma_absorbed: dict[int, InlineMmaGemmSpec] = (
+        {
+            s: inline_mma_candidates[s]
+            for r in node_regions
+            for s in r.steps
+            if s in inline_mma_candidates
+        }
+        if enable_node_local_fusion
+        else {}
+    )
+    if inline_mma_absorbed:
+        _mma_abs_set = frozenset(inline_mma_absorbed)
+        gemm_steps = gemm_steps - _mma_abs_set
+        unbatched_gemm_steps = unbatched_gemm_steps - _mma_abs_set
+    # Restrict inline-MMA dependency/no-inline overrides strictly to absorbed
+    # GEMMs so unabsorbed candidates never suppress inlining in non-MMA regions.
+    if enable_node_local_fusion:
+        nl_dep_overrides = dict(support_step_dep_overrides)
+        nl_no_inline = set(support_backing_sources)
+        for _g_im, _sp_im in inline_mma_absorbed.items():
+            nl_dep_overrides[_g_im] = (_sp_im.a_base_step,)
+            nl_no_inline.add(_g_im)
+            nl_no_inline.add(_sp_im.a_base_step)
+
     def _eff_nonvirt_deps(step_i: int) -> tuple[int, ...]:
+        if step_i in inline_mma_absorbed:
+            return (inline_mma_absorbed[step_i].a_base_step,)
         if step_i in support_step_dep_overrides:
             out_d: list[int] = []
             for ch in support_step_dep_overrides[step_i]:
@@ -3137,10 +3227,41 @@ def emit_cuda_resident_dynamic_source(
                             plan,
                             sym_shapes,
                             rc_obj.external_outputs,
-                            step_dep_overrides=support_step_dep_overrides or None,
-                            no_inline_steps=support_backing_sources,
+                            step_dep_overrides=nl_dep_overrides or None,
+                            no_inline_steps=frozenset(nl_no_inline),
                         )
-                        if cand_smem_f > 760:
+                        _nl_smem_blk_3bi = min(
+                            48128,
+                            int(getattr(plan.target, "shared_memory_per_block", 49152)),
+                        )
+                        _nl_smem_sm_3bi = int(
+                            getattr(plan.target, "shared_memory_per_sm", 102400)
+                        )
+                        _nl_max_blk_3bi = max(
+                            1, int(getattr(plan.target, "maximum_blocks_per_sm", 16))
+                        )
+                        _nl_remat_smf = (
+                            min(
+                                _nl_smem_blk_3bi,
+                                _nl_smem_sm_3bi // min(4, _nl_max_blk_3bi),
+                            )
+                            // 32
+                        )
+                        _n_mma_rc = sum(
+                            1 for _x in rc_obj.steps if _x in inline_mma_absorbed
+                        )
+                        _rc_sm_lim = (
+                            (
+                                _inline_mma_single_smf
+                                if (_n_mma_rc == 1 and _inline_mma_single_smf > 0)
+                                else _inline_mma_max_smf
+                            )
+                            if (_inline_mma_max_smf > 0 and _n_mma_rc > 0)
+                            else _nl_remat_smf
+                        )
+                        if cand_smem_f > _rc_sm_lim or any(
+                            _x in inline_mma_absorbed for _x in closure
+                        ):
                             ok = False
                             break
                 if not ok:
@@ -3219,8 +3340,8 @@ def emit_cuda_resident_dynamic_source(
                             plan,
                             sym_shapes,
                             new_ext,
-                            step_dep_overrides=support_step_dep_overrides or None,
-                            no_inline_steps=support_backing_sources,
+                            step_dep_overrides=nl_dep_overrides or None,
+                            no_inline_steps=frozenset(nl_no_inline),
                         )
                     new_regions.append(
                         _NodeLocalRegion(
@@ -3434,18 +3555,32 @@ def emit_cuda_resident_dynamic_source(
                                 frozenset(),
                             )
                         else:
+                            if any(_x in inline_mma_absorbed for _x in remat_from_p):
+                                return None
                             c_offs, c_smem_f, c_aliases, c_inlines = (
                                 _pack_smem_intervals(
                                     comb_steps,
                                     plan,
                                     sym_shapes,
                                     reg_c.external_outputs,
-                                    step_dep_overrides=support_step_dep_overrides
-                                    or None,
-                                    no_inline_steps=support_backing_sources,
+                                    step_dep_overrides=nl_dep_overrides or None,
+                                    no_inline_steps=frozenset(nl_no_inline),
                                 )
                             )
-                            if c_smem_f > eff_max_smem_f:
+                            _n_mma_c = sum(
+                                1 for _x in reg_c.steps if _x in inline_mma_absorbed
+                            )
+                            _c_im_lim = (
+                                _inline_mma_single_smf
+                                if (_n_mma_c == 1 and _inline_mma_single_smf > 0)
+                                else _inline_mma_max_smf
+                            )
+                            _c_sm_lim = (
+                                min(eff_max_smem_f, _c_im_lim)
+                                if (_c_im_lim > 0 and _n_mma_c > 0)
+                                else eff_max_smem_f
+                            )
+                            if c_smem_f > _c_sm_lim:
                                 return None
                         per_consumer_plan.append(
                             (
@@ -3509,8 +3644,8 @@ def emit_cuda_resident_dynamic_source(
                     plan,
                     sym_shapes,
                     new_ext_p,
-                    step_dep_overrides=support_step_dep_overrides or None,
-                    no_inline_steps=support_backing_sources,
+                    step_dep_overrides=nl_dep_overrides or None,
+                    no_inline_steps=frozenset(nl_no_inline),
                 )
                 reg_by_id[p_id] = _NodeLocalRegion(
                     region_id=reg_p.region_id,
@@ -4816,7 +4951,12 @@ def emit_cuda_resident_dynamic_source(
                 or s_cand in uniform_constants
                 or s_cand in csr_absorbed
                 or s_cand in mlp_absorbed
-                or s_cand in tile_gemm_absorbed
+                or (
+                    s_cand in tile_gemm_absorbed
+                    and not (
+                        bool(mutable_static_steps) and s_cand in tile_gemm_hbm_keep
+                    )
+                )
                 or st_c.node.spec.dtype != "float32"
                 or st_c.node.op in non_f16_producer_ops
             ):
@@ -5692,6 +5832,17 @@ def emit_cuda_resident_dynamic_source(
                 off16 = aligned(fp16_weights_bytes)
                 fp16_weight_map[rgg.w_step] = (off16, elems)
                 fp16_weights_bytes = off16 + elems * 2
+        for _spec_im in inline_mma_absorbed.values():
+            _wb_im = _spec_im.b_step
+            if (
+                _wb_im not in dyn_slot_id
+                and _wb_im in static_offsets
+                and _wb_im not in fp16_weight_map
+            ):
+                elems = int(plan.steps[_wb_im].node.spec.size)
+                off16 = aligned(fp16_weights_bytes)
+                fp16_weight_map[_wb_im] = (off16, elems)
+                fp16_weights_bytes = off16 + elems * 2
 
     # 6b. Detect SymAxisLocal -> FP16 cuBLAS GEMM pairs (both vec_ew and SMEM regions!)
     #     where we can fuse FP16 conversion directly into the producer kernel and skip
@@ -5732,7 +5883,11 @@ def emit_cuda_resident_dynamic_source(
             if a_step not in dyn_slot_id or a_step in fp16_dyn_steps:
                 continue
             reg = step_to_region.get(a_step)
-            if reg is None or reg.region_id in fused_fp16_reg_step:
+            if (
+                reg is None
+                or reg.region_id in fused_fp16_reg_step
+                or any(s in inline_mma_absorbed for s in reg.steps)
+            ):
                 continue
             prev_gemm = sorted_gemms[g_idx_pos - 1] if g_idx_pos > 0 else -1
             if prev_gemm > reg.steps[0]:
@@ -7830,7 +7985,7 @@ __global__ void __launch_bounds__(256) {kname}(
         if mlp_load_stmts:
             load_time_stmts.append(mlp_load_stmts)
 
-    if tile_gemm_regions:
+    if tile_gemm_regions or inline_mma_absorbed:
         kernel_defs.append(
             emit_tile_cross_gemm_helpers(prefix=prefix, use_bf16=use_bf16_gemm)
         )
@@ -9237,11 +9392,19 @@ __global__ void __launch_bounds__(256) {kname}(
         target_smem_blk = min(smem_per_sm_nl // nl_target_ctas, max_static_smem)
         opt_stage_smem_blk = target_smem_blk
         smem_f = max(4, reg.smem_floats)
+        reg_mma_specs = [
+            inline_mma_absorbed[s]
+            for s in active_eval_steps
+            if s in inline_mma_absorbed
+        ]
+        has_inline_mma = bool(reg_mma_specs)
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
         max_inner = max(step_ws, default=0)
         wide_work = sum(w for w in step_ws if w >= 16)
         narrow_work = sum(w for w in step_ws if w < 16)
-        prefer_w32 = max_inner >= 32 and (max_inner >= 64 or wide_work >= narrow_work)
+        prefer_w32 = has_inline_mma or (
+            max_inner >= 32 and (max_inner >= 64 or wide_work >= narrow_work)
+        )
 
         # Per-step lane-register promotion for kNodeW=32 regions (runs BEFORE
         # SMEM operand staging so freeing SMEM via register promotion creates
@@ -9251,10 +9414,15 @@ __global__ void __launch_bounds__(256) {kname}(
         nl_local_vars: dict[int, str] = {}
         nl_reg_decls: list[str] = []
         eff_smem_offsets: dict[int, int] = dict(reg.smem_offsets)
+        for _s_al_init in all_eval_steps:
+            if _s_al_init in reg.smem_aliases and plan.steps[_s_al_init].inputs:
+                _al_src_init = plan.steps[_s_al_init].inputs[0]
+                if _al_src_init in eff_smem_offsets:
+                    eff_smem_offsets[_s_al_init] = eff_smem_offsets[_al_src_init]
         smem_alias_targets_nl = {
             plan.steps[al].inputs[0] for al in reg.smem_aliases if plan.steps[al].inputs
         }
-        if prefer_w32:
+        if prefer_w32 and not has_inline_mma:
             step_direct_or_virt_consumers: dict[int, list[tuple[int, bool]]] = {
                 s_c: [] for s_c in active_eval_steps if s_c in reg.smem_offsets
             }
@@ -9394,6 +9562,11 @@ __global__ void __launch_bounds__(256) {kname}(
                 new_smem_offs: dict[int, int] = {}
                 live_iv: list[tuple[int, int, int, int]] = []
                 new_smem_peak = 0
+                # Also record coalesced in-place chains so if online first-fit
+                # fragments SMEM above the 8-node/CTA occupancy threshold, an
+                # offline descending-size allocator can eliminate fragmentation.
+                _chain_of: dict[int, int] = {}
+                _chains: list[list[typing.Any]] = []
                 for s_r in rem_smem_steps:
                     cur_pos = pos_of_nl[s_r]
                     live_iv = [iv for iv in live_iv if iv[2] >= cur_pos]
@@ -9550,8 +9723,13 @@ __global__ void __launch_bounds__(256) {kname}(
                                             inplace_idx = iv_i
                                             break
                     if inplace_idx is not None:
-                        iv0, iv1, _, _ = live_iv.pop(inplace_idx)
+                        iv0, iv1, _, iv_prev_step = live_iv.pop(inplace_idx)
                         cand_off = iv0
+                        _cid = _chain_of[iv_prev_step]
+                        _chain_of[s_r] = _cid
+                        _chains[_cid][1] = max(_chains[_cid][1], last_use_nl[s_r])
+                        _chains[_cid][2] = max(_chains[_cid][2], sz_r)
+                        _chains[_cid][3].append(s_r)
                     else:
                         live_sorted = sorted(live_iv, key=lambda x: x[0])
                         cand_off = 0
@@ -9560,10 +9738,42 @@ __global__ void __launch_bounds__(256) {kname}(
                                 break
                             if iv1 > cand_off:
                                 cand_off = iv1
+                        _cid = len(_chains)
+                        _chain_of[s_r] = _cid
+                        _chains.append([cur_pos, last_use_nl[s_r], sz_r, [s_r]])
                     new_smem_offs[s_r] = cand_off
                     live_iv.append((cand_off, cand_off + sz_r, last_use_nl[s_r], s_r))
                     if cand_off + sz_r > new_smem_peak:
                         new_smem_peak = cand_off + sz_r
+                # Offline descending-size coalesced-chain repacking fallback:
+                # prevents in-place shrink-then-reallocate holes from pushing a
+                # region over the multi-CTA occupancy threshold (target_smem_blk).
+                if new_smem_peak * 8 * 4 > target_smem_blk and len(_chains) >= 2:
+                    _placed_ch: list[tuple[int, int, int, int]] = []
+                    _off_smem_offs: dict[int, int] = {}
+                    _off_peak = 0
+                    for _cb, _cd, _csz, _cmem in sorted(
+                        _chains, key=lambda c: (-c[2], c[0])
+                    ):
+                        _conf = sorted(
+                            (p0, p1)
+                            for p0, p1, pb, pd in _placed_ch
+                            if not (pd < _cb or _cd < pb)
+                        )
+                        _coff = 0
+                        for p0, p1 in _conf:
+                            if _coff + _csz <= p0:
+                                break
+                            if p1 > _coff:
+                                _coff = p1
+                        _placed_ch.append((_coff, _coff + _csz, _cb, _cd))
+                        for _ms in _cmem:
+                            _off_smem_offs[_ms] = _coff
+                        if _coff + _csz > _off_peak:
+                            _off_peak = _coff + _csz
+                    if _off_peak < new_smem_peak:
+                        new_smem_offs = _off_smem_offs
+                        new_smem_peak = _off_peak
                 # Preserve SMEM alias offsets (e.g. reshape aliases of SMEM steps).
                 for s_al in all_eval_steps:
                     if s_al in reg.smem_aliases and plan.steps[s_al].inputs:
@@ -9580,7 +9790,16 @@ __global__ void __launch_bounds__(256) {kname}(
         # redundant uncoalesced HBM reads into L0 SMEM broadcasts within the current
         # occupancy tier's SMEM headroom (never reducing nodes_per_blk).
         staged_einsum_inputs: dict[int, int] = {}
-        if prefer_w32:
+        if has_inline_mma:
+            est_nodes_per_blk = 16
+            _max_r_st = max(sp.r_sub for sp in reg_mma_specs)
+            _max_np_st = max(sp.n_pad for sp in reg_mma_specs)
+            stage_smem_limit = (
+                inline_mma_budget.cta_smem_bytes
+                - inline_mma_budget.mma_scratch_bytes(_max_r_st, _max_np_st)
+                - 256
+            )
+        elif prefer_w32:
             if smem_f == 0 or smem_f * 8 * 4 <= target_smem_blk:
                 est_nodes_per_blk = 8
                 stage_smem_limit = opt_stage_smem_blk
@@ -9791,6 +10010,8 @@ __global__ void __launch_bounds__(256) {kname}(
                 if is_strided_red:
                     _red_ext_strided.add(_rch)
         for ch_st in sorted(_red_ext_uses):
+            if has_inline_mma:
+                break
             if (
                 ch_st in staged_einsum_inputs
                 or ch_st in eff_smem_offsets
@@ -9906,7 +10127,7 @@ __global__ void __launch_bounds__(256) {kname}(
         # and BF16/FP16, plus contiguous virtual slices) into per-lane registers when
         # node_w == 32 (both <32, 1> and <32, nodes_per_blk> launch with kNodeW=32,
         # so j == l_lane identically), eliminating 3x-7x redundant global __ldg loads.
-        if node_w == 32:
+        if node_w == 32 and not has_inline_mma:
             _LANE_VEC_PRES = _LANE_REG_POINTWISE_OPS | {
                 "reshape",
                 "cast",
@@ -10013,6 +10234,14 @@ __global__ void __launch_bounds__(256) {kname}(
                     nl_local_vars[_sid_vh] = _vn_vh
         body_lines: list[str] = []
         if staged_einsum_inputs:
+            if has_inline_mma:
+                body_lines.append(
+                    "  for (int _ep = 0; _ep < 2; ++_ep) {\n"
+                    "    const int node_in_blk = warp_id * 2 + _ep;\n"
+                    "    const int64_t node_i = blk_m0 + node_in_blk;\n"
+                    "    if (node_i < n_nodes) {\n"
+                    "      float* __restrict__ sm_node = sm_all[node_in_blk];"
+                )
             for ch_st, st_off in staged_einsum_inputs.items():
                 sl_st = dyn_slot_id[ch_st]
                 ch_w = int(_sym_product(sym_shapes[ch_st]).factor)
@@ -10030,7 +10259,10 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"    sm_node[{st_off} + j] = {ld_st};\n"
                     f"  }}"
                 )
-            body_lines.append("  __syncwarp(node_mask);")
+            if has_inline_mma:
+                body_lines.append("      __syncwarp(node_mask);\n    }\n  }")
+            else:
+                body_lines.append("  __syncwarp(node_mask);")
 
         # Exact SMEM-interval data-hazard analysis (RAW / WAR / WAW): emit
         # __syncwarp(node_mask) ONLY before a step that actually depends on or
@@ -10074,7 +10306,59 @@ __global__ void __launch_bounds__(256) {kname}(
 
         dirty_writes: list[tuple[int, int]] = []
         dirty_reads: list[tuple[int, int]] = []
+        in_nl_ep_loop = False
         for _s_idx, s in enumerate(active_eval_steps):
+            if s in inline_mma_absorbed:
+                if in_nl_ep_loop:
+                    body_lines.append("    }\n  }\n  __syncthreads();")
+                    in_nl_ep_loop = False
+                dirty_writes.clear()
+                dirty_reads.clear()
+                _sp_im = inline_mma_absorbed[s]
+                _w16_off_im = fp16_weight_map[_sp_im.b_step][0]
+                _a_sm_im = eff_smem_offsets.get(_sp_im.a_base_step)
+                _a_sl_im = (
+                    None
+                    if _a_sm_im is not None
+                    else dyn_slot_id.get(_sp_im.a_base_step)
+                )
+                _y_sm_im = eff_smem_offsets.get(s)
+                _y_sl_im = (
+                    dyn_slot_id[s]
+                    if (s in reg.external_outputs and s in dyn_slot_id)
+                    else None
+                )
+                body_lines.append(
+                    emit_inline_mma_step_code(
+                        _sp_im,
+                        prefix=prefix,
+                        use_bf16=use_bf16_gemm,
+                        w16_off=_w16_off_im,
+                        a_smem_off=_a_sm_im,
+                        a_dyn_slot=_a_sl_im,
+                        a_is_lowp=(_sp_im.a_base_step in fp16_dyn_steps),
+                        y_smem_off=_y_sm_im,
+                        y_dyn_slot=_y_sl_im,
+                        y_is_lowp=(s in fp16_dyn_steps),
+                        use_dyn_offs_ptr=eff_use_offs_ptr,
+                        smem_f=smem_f,
+                    )
+                )
+                continue
+            if has_inline_mma and not in_nl_ep_loop:
+                _ep_in1 = (
+                    ("\n" + "\n".join("    " + d for d in nl_reg_decls))
+                    if nl_reg_decls
+                    else ""
+                )
+                body_lines.append(
+                    "  for (int _ep = 0; _ep < 2; ++_ep) {\n"
+                    "    const int node_in_blk = warp_id * 2 + _ep;\n"
+                    "    const int64_t node_i = blk_m0 + node_in_blk;\n"
+                    "    if (node_i < n_nodes) {\n"
+                    "      float* __restrict__ sm_node = sm_all[node_in_blk];" + _ep_in1
+                )
+                in_nl_ep_loop = True
             inner = int(_sym_product(sym_shapes[s]).factor)
             if inner == 0:
                 continue
@@ -10945,6 +11229,49 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"    {inner_block}\n"
                     f"  }}{sync_tail}"
                 )
+        if in_nl_ep_loop:
+            body_lines.append("    }\n  }")
+        if has_inline_mma:
+            _max_r_im = max(sp.r_sub for sp in reg_mma_specs)
+            _max_np_im = max(sp.n_pad for sp in reg_mma_specs)
+            _mma_a_elems = _max_r_im * 16 * 40
+            _mma_w_elems = 32 * (_max_np_im + 8)
+            _im_total_smem_b = 16 * smem_f * 4 + (_mma_a_elems + _mma_w_elems) * 2
+            _im_min_ctas = max(
+                2,
+                min(
+                    inline_mma_budget.target_ctas,
+                    smem_per_sm_nl // max(1, _im_total_smem_b),
+                ),
+            )
+            ksrc = f"""
+__global__ void __launch_bounds__(256, {_im_min_ctas}) {kname}(
+    int64_t n_nodes,
+    const uint8_t* __restrict__ static_arena,
+    const uint8_t* __restrict__ fp16_weights_arena,
+    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
+  constexpr int kNodeW = 32;
+  __shared__ float sm_all[16][{smem_f}];
+  __shared__ {lowp_ty} sm_mma_a[{_mma_a_elems}];
+  __shared__ {lowp_ty} sm_mma_w[{_mma_w_elems}];
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int l_lane = tid & 31;
+  const unsigned node_mask = 0xffffffffu;
+  const int64_t blk_m0 = static_cast<int64_t>(blockIdx.x) * 16LL;
+  const int valid_m = static_cast<int>(min(static_cast<int64_t>(16), n_nodes - blk_m0));
+  if (valid_m <= 0) return;
+{hoisted_offs}{chr(10).join(body_lines)}
+}}
+"""
+            launch = f"""  {{
+    const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
+    if (n_nodes > 0) {{
+      const int blocks = static_cast<int>((n_nodes + 15LL) / 16LL);
+      {kname}<<<blocks, 256, 0, stream>>>(n_nodes, ctx->static_arena, ctx->fp16_weights_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});
+    }}
+  }}"""
+            return ksrc, launch
         smem_decl_nl = (
             f"  __shared__ float sm_all[kNodesPerBlk][{smem_f}];\n"
             if smem_f > 0
