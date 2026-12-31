@@ -355,19 +355,20 @@ __global__ void __launch_bounds__(((kBM == 64 || kBN == 64) ? 256 : 128), {max(2
   if constexpr (kStages == 2 && kAligned) {{
     load_stage(0, 0);
     {prefix}rgg_cp_async_commit();
+    {prefix}rgg_cp_async_wait<0>();
+    __syncthreads();
     for (int k0 = 0; k0 < K; k0 += kBK) {{
       const int cur = (k0 >> 5) & 1;
       const int nxt = cur ^ 1;
       if (k0 + kBK < K) {{
         load_stage(nxt, k0 + kBK);
         {prefix}rgg_cp_async_commit();
-        {prefix}rgg_cp_async_wait<1>();
-      }} else {{
-        {prefix}rgg_cp_async_wait<0>();
       }}
-      __syncthreads();
       compute_stage(cur, k0);
-      __syncthreads();
+      if (k0 + kBK < K) {{
+        {prefix}rgg_cp_async_wait<0>();
+        __syncthreads();
+      }}
     }}
   }} else {{
     for (int k0 = 0; k0 < K; k0 += kBK) {{
