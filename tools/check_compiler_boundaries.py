@@ -32,6 +32,7 @@ FORBIDDEN_COMMON_IMPORTS = frozenset(
         "generative_compiler.array_api",
         "generative_compiler.torch_fx",
         "generative_compiler.jax_jaxpr",
+        "generative_compiler.pt2_export",
         "generative_compiler.tf_graphdef",
         "generative_compiler.mlip",
         "torch",
