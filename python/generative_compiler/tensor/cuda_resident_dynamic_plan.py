@@ -859,7 +859,25 @@ def _is_node_local_step(
         "conv_nd_transpose",
     ):
         return False
-    if node.spec.dtype != "float32":
+    _bool_nl_ops = frozenset(
+        (
+            "less",
+            "less_equal",
+            "greater",
+            "greater_equal",
+            "equal",
+            "not_equal",
+            "logical_and",
+            "logical_or",
+            "logical_not",
+            "where",
+            "reshape",
+            "broadcast",
+        )
+    )
+    if node.spec.dtype != "float32" and not (
+        node.spec.dtype == "bool" and node.op in _bool_nl_ops
+    ):
         return False
     ss = sym_shapes[i]
     out_sym_ax = _leading_sym_axis(ss, node_sym)
@@ -1025,7 +1043,7 @@ def _is_pure_vec_ew_step(
         "concat",
         "runtime_indexed_select",
     )
-    if plan.steps[i].node.spec.dtype != "float32":
+    if plan.steps[i].node.spec.dtype not in ("float32", "bool"):
         return False
     if _sym_product(sym_shapes[i]) != SymDim(node_sym, width):
         return False

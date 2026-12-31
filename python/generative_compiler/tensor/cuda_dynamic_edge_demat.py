@@ -1000,14 +1000,14 @@ def emit_general_edge_demat_kernels(
     static_offsets: typing.Mapping[int, int],
     fwd_out_dyn_slots: typing.Sequence[int],
     bwd_in_dyn_slots: typing.Sequence[int | None],
-) -> tuple[str, str, str]:
-    """Emit zero-HBM forward + symbolic-remat backward CUDA CSR kernels and launch snippets.
+) -> tuple[str, str, str, str]:
+    """Emit zero-HBM forward + symbolic-remat backward CUDA CSR kernels, launch snippets, and init statements.
 
-    Forward accumulates narrow/float64 scatters in per-thread registers and wide
-    ``float32`` scatters (``W > 16``) via lockstep sub-warp shuffle reduction into
-    shared memory (zero SMEM atomics, zero wide local arrays). Backward caches wide
-    ``dOut[i]`` rows once per sub-warp in shared memory so inactive skin edges do zero
-    work and register usage stays bounded even at ``W = 310+``.
+    Forward accumulates narrow/float64 scatters in per-thread registers, ``W <= 192``
+    ``float32`` scatters via zero-shuffle per-lane static SMEM, and ``192 < W <= 384``
+    via opt-in dynamic per-lane SMEM (with portable transposed lockstep static-SMEM
+    fallback for GPUs whose opt-in SMEM is smaller). Receiver-only (``ti``-only and
+    ``dout[i]``-only) expressions are hoisted outside the inner edge loop.
     """
     assert len(fwd_out_dyn_slots) == len(m.fwd_scatters)
     assert len(bwd_in_dyn_slots) == len(m.bwd_gathers)
@@ -1104,6 +1104,7 @@ def emit_general_edge_demat_kernels(
         return frozenset(chosen)
 
     fwd_payload_set = frozenset(sc.payload_step for sc in m.fwd_scatters)
+    fwd_hoist_stmts: list[str] = []
     fwd_inline_steps = _select_inline_steps(
         m.fwd_edge_steps, fwd_payload_set, allow_mul_mul=True
     )
@@ -1134,10 +1135,13 @@ def emit_general_edge_demat_kernels(
     sub_w = 8
     # Per-lane SMEM[W][kBlk] eliminates ALL per-edge warp shuffles and lets
     # inactive skin edges (~59% of Verlet neighbors) skip 100% of edge math.
-    # Use kBlk=128 for W <= 96 and kBlk=64 for 96 < W <= 192 (both <= 48 KiB
-    # static SMEM and >= 128 threads/SM). For wider outputs (W > 192), keep
-    # transposed lockstep SMEM[W][kSwPerBlk] so SM occupancy stays >= 2 warps/blk.
+    # Use static SMEM for W <= 192 (kBlk=128 for W <= 96, kBlk=64 for 96 < W <= 192,
+    # both <= 48 KiB). For 192 < W <= 384 (<= 96 KiB at kBlk=64), emit BOTH an
+    # opt-in dynamic per-lane SMEM kernel (selected on sm_80+ GPUs supporting
+    # >= W*64*4 B opt-in SMEM) and the portable transposed lockstep fallback.
     use_per_lane_smem_fwd = 0 < total_smem_fwd_w <= 192
+    use_dyn_per_lane_smem_fwd = 192 < total_smem_fwd_w <= 384
+    dyn_smem_fwd_bytes = total_smem_fwd_w * 64 * 4 if use_dyn_per_lane_smem_fwd else 0
     if use_per_lane_smem_fwd:
         fwd_sub_w = 8
         fwd_block_threads = 128 if total_smem_fwd_w <= 96 else 64
@@ -1186,6 +1190,7 @@ def emit_general_edge_demat_kernels(
         for ch in plan.steps[cur].inputs:
             stk.append(ch)
     bwd_topo = tuple(sorted(live_bwd))
+    bwd_hoist_stmts: list[str] = []
     # For wide backward kernels (total_smem_bwd_w > 96) where live intermediate
     # vectors push registers past 128 and cause local-memory spills, stream
     # single-consumer add/reduce/scatter intermediates inline; keep narrow
@@ -1401,6 +1406,9 @@ def emit_general_edge_demat_kernels(
                 f"  }}"
             )
 
+    fwd_hoist_code = (
+        "\n".join(f"  {s}" for s in fwd_hoist_stmts) + "\n" if fwd_hoist_stmts else ""
+    )
     fwd_kernel = f"""template <int kSplit>
 __global__ void __launch_bounds__({fwd_block_threads}) {prefix}edge_demat_fwd_csr(
     int32_t n_nodes,
@@ -1430,9 +1438,131 @@ __global__ void __launch_bounds__({fwd_block_threads}) {prefix}edge_demat_fwd_cs
   const int32_t end = d_row_ptr[i + 1];
   const float4 xi4 = __ldg(d_x4 + i);
   const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
-
+  (void)ti; (void)static_arena;
+{fwd_hoist_code}
 {fwd_loop_code}
 {chr(10).join(fwd_store_lines)}
+}}"""
+
+    fwd_dynsmem_kernel = ""
+    fwd_dynsmem_init_fn = ""
+    if use_dyn_per_lane_smem_fwd:
+        dyn_accum_lines: list[str] = []
+        for sc_i, sc in enumerate(m.fwd_scatters):
+            p_exprs = fwd_exprs[sc.payload_step]
+            if sc_i in smem_fwd_offs:
+                off_s = smem_fwd_offs[sc_i]
+                for k in range(sc.width):
+                    dyn_accum_lines.append(
+                        f"      smem_acc[{(off_s + k)} * kBlk + tid] += ({p_exprs[k]});"
+                    )
+            else:
+                for k in range(sc.width):
+                    dyn_accum_lines.append(f"      acc_{sc_i}[{k}] += ({p_exprs[k]});")
+        dyn_store_lines: list[str] = []
+        for sc_i, sc in enumerate(m.fwd_scatters):
+            ct = "double" if sc.dtype == "float64" else "float"
+            if sc_i in smem_fwd_offs:
+                off_s = smem_fwd_offs[sc_i]
+                dyn_store_lines.append(
+                    f"  {{\n"
+                    f"    float* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
+                    f"    #pragma unroll\n"
+                    f"    for (int k = 0; k < {sc.width}; ++k) {{\n"
+                    f"      float vk = smem_acc[({off_s} + k) * kBlk + tid];\n"
+                    f"      #pragma unroll\n"
+                    f"      for (int off = kSubW / 2; off >= 1; off >>= 1) {{\n"
+                    f"        vk += __shfl_down_sync(sub_mask, vk, off, kSubW);\n"
+                    f"      }}\n"
+                    f"      if (l_sub == 0) {{\n"
+                    f"        if constexpr (kSplit == 1) out_i[k] = vk;\n"
+                    f"        else atomicAdd(out_i + k, vk);\n"
+                    f"      }}\n"
+                    f"    }}\n"
+                    f"  }}"
+                )
+            else:
+                dyn_store_lines.append(
+                    f"  {{\n"
+                    f"    #pragma unroll\n"
+                    f"    for (int k = 0; k < {sc.width}; ++k) {{\n"
+                    f"      #pragma unroll\n"
+                    f"      for (int off = kSubW / 2; off >= 1; off >>= 1) {{\n"
+                    f"        acc_{sc_i}[k] += __shfl_down_sync(sub_mask, acc_{sc_i}[k], off, kSubW);\n"
+                    f"      }}\n"
+                    f"    }}\n"
+                    f"    if (l_sub == 0) {{\n"
+                    f"      {ct}* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
+                    f"      #pragma unroll\n"
+                    f"      for (int k = 0; k < {sc.width}; ++k) {{\n"
+                    f"        if constexpr (kSplit == 1) out_i[k] = acc_{sc_i}[k];\n"
+                    f"        else atomicAdd(out_i + k, acc_{sc_i}[k]);\n"
+                    f"      }}\n"
+                    f"    }}\n"
+                    f"  }}"
+                )
+        fwd_dynsmem_kernel = f"""
+template <int kSplit>
+__global__ void __launch_bounds__(64) {prefix}edge_demat_fwd_csr_dynsmem(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_col_idx,
+    const float4* __restrict__ d_x4,
+    const uint8_t* __restrict__ static_arena,
+    float rcut_sq,
+    {fwd_out_params}) {{
+  constexpr int kBlk = 64;
+  constexpr int kSubW = 8;
+  constexpr int kSwPerBlk = 8;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int sw_id = tid / kSubW;
+  const int l_sub = tid & (kSubW - 1);
+  const unsigned sub_mask = ((1u << kSubW) - 1u) << ((lane / kSubW) * kSubW);
+
+  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
+  const int32_t i = gid / kSplit;
+  const int s = gid % kSplit;
+  if (i >= n_nodes) return;
+
+  extern __shared__ float smem_acc[];
+  #pragma unroll
+  for (int k = 0; k < {total_smem_fwd_w}; ++k) smem_acc[k * kBlk + tid] = 0.0f;
+{chr(10).join(fwd_reg_decls)}
+  const int32_t beg = d_row_ptr[i];
+  const int32_t end = d_row_ptr[i + 1];
+  const float4 xi4 = __ldg(d_x4 + i);
+  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
+  (void)ti; (void)static_arena;
+{fwd_hoist_code}
+  for (int32_t e = beg + s * kSubW + l_sub; e < end; e += kSplit * kSubW) {{
+    const int32_t j = __ldg(d_col_idx + e);
+    const float4 xj4 = __ldg(d_x4 + j);
+    const float dx = xj4.x - xi4.x;
+    const float dy = xj4.y - xi4.y;
+    const float dz = xj4.z - xi4.z;
+    const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+    if (r2 > 1e-12f && r2 < rcut_sq) {{
+      const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));
+      (void)ti; (void)tj; (void)static_arena;
+{fwd_body_stmts}
+{chr(10).join(dyn_accum_lines)}
+    }}
+  }}
+{chr(10).join(dyn_store_lines)}
+}}"""
+        fwd_dynsmem_init_fn = f"""
+static bool {prefix}edge_demat_dynsmem_ok = false;
+static inline void {prefix}edge_demat_init_dynsmem() {{
+  constexpr int kDynSmem = {dyn_smem_fwd_bytes};
+  bool ok =
+      (cudaFuncSetAttribute({prefix}edge_demat_fwd_csr_dynsmem<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmem) == cudaSuccess) &&
+      (cudaFuncSetAttribute({prefix}edge_demat_fwd_csr_dynsmem<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmem) == cudaSuccess) &&
+      (cudaFuncSetAttribute({prefix}edge_demat_fwd_csr_dynsmem<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmem) == cudaSuccess) &&
+      (cudaFuncSetAttribute({prefix}edge_demat_fwd_csr_dynsmem<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmem) == cudaSuccess);
+  if (!ok) cudaGetLastError();
+  {prefix}edge_demat_dynsmem_ok = ok;
 }}"""
 
     # --- 4. Assemble Backward CSR kernel ---
@@ -1492,7 +1622,10 @@ __global__ void __launch_bounds__({fwd_block_threads}) {prefix}edge_demat_fwd_cs
     if total_smem_bwd_w > 0:
         bwd_void_silencers += " (void)dout_sm;"
 
-    bwd_body_stmts = "\n".join(f"  {s}" for s in bwd_stmts)
+    bwd_hoist_code = (
+        "\n".join(f"  {s}" for s in bwd_hoist_stmts) + "\n" if bwd_hoist_stmts else ""
+    )
+    bwd_body_stmts = "\n".join(f"      {s}" for s in bwd_stmts)
     bwd_kernel = f"""template <int kSplit, bool kVirial, bool kAtomVirial>
 __global__ void __launch_bounds__({bwd_block_threads}) {prefix}edge_demat_bwd_csr(
     int32_t n_nodes,
@@ -1523,7 +1656,8 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}edge_demat_bwd_cs
   const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
 
 {chr(10).join(bwd_load_lines)}
-
+  (void)ti; (void)static_arena; {bwd_void_silencers}
+{bwd_hoist_code}
   float fx_i = 0.0f, fy_i = 0.0f, fz_i = 0.0f;
   float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
 
@@ -1536,8 +1670,11 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}edge_demat_bwd_cs
     const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
     if (r2 > 1e-12f && r2 < rcut_sq) {{
       const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));
-      float gx = 0.0f, gy = 0.0f, gz = 0.0f;
-      {prefix}edge_demat_bwd_step(dx, dy, dz, ti, tj, static_arena{bwd_step_args}, gx, gy, gz);
+      (void)tj;
+{bwd_body_stmts}
+      const float gx = {eg_exprs[0]};
+      const float gy = {eg_exprs[1]};
+      const float gz = {eg_exprs[2]};
       fx_i += gx;
       fy_i += gy;
       fz_i += gz;
@@ -1608,18 +1745,9 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}edge_demat_bwd_cs
     code = f"""
 namespace {prefix}edge_demat {{
 
-__device__ __forceinline__ void {prefix}edge_demat_bwd_step(
-    float dx, float dy, float dz, int64_t ti, int64_t tj,
-    const uint8_t* __restrict__ static_arena{bwd_step_params},
-    float& out_gx, float& out_gy, float& out_gz) {{
-  (void)ti; (void)tj; (void)static_arena; {bwd_void_silencers}
-{bwd_body_stmts}
-  out_gx = {eg_exprs[0]};
-  out_gy = {eg_exprs[1]};
-  out_gz = {eg_exprs[2]};
-}}
-
 {fwd_kernel}
+{fwd_dynsmem_kernel}
+{fwd_dynsmem_init_fn}
 {bwd_kernel}
 
 }} // namespace {prefix}edge_demat
@@ -1638,6 +1766,25 @@ __device__ __forceinline__ void {prefix}edge_demat_bwd_step(
     fwd_out_args = ", ".join(f"out_buf_{sc_i}" for sc_i in range(len(m.fwd_scatters)))
 
     sp_s, sp_m, sp_l = (8, 4, 2)
+
+    def _fwd_call(split_k: int, *, allow_dynsmem: bool = True) -> str:
+        args = f"n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq, {fwd_out_args}"
+        n_sw_expr = f"n_nodes * {split_k}" if split_k > 1 else "n_nodes"
+        if use_dyn_per_lane_smem_fwd and allow_dynsmem:
+            return (
+                f"        if ({prefix}edge_demat::{prefix}edge_demat_dynsmem_ok) {{\n"
+                f"          const int blocks_dyn = ({n_sw_expr} + 7) / 8;\n"
+                f"          {prefix}edge_demat::{prefix}edge_demat_fwd_csr_dynsmem<{split_k}><<<blocks_dyn, 64, {dyn_smem_fwd_bytes}, stream>>>({args});\n"
+                f"        }} else {{\n"
+                f"          const int blocks = ({n_sw_expr} + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};\n"
+                f"          {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{split_k}><<<blocks, {fwd_block_threads}, 0, stream>>>({args});\n"
+                f"        }}"
+            )
+        return (
+            f"        const int blocks = ({n_sw_expr} + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};\n"
+            f"        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{split_k}><<<blocks, {fwd_block_threads}, 0, stream>>>({args});"
+        )
+
     fwd_launch = f"""  {{
     const int32_t n_nodes = ctx->csr.n_nodes;
 {fwd_buf_decls}
@@ -1648,23 +1795,15 @@ __device__ __forceinline__ void {prefix}edge_demat_bwd_step(
 {fwd_memsets}
       }} else if (n_nodes <= 384) {{
 {fwd_memsets}
-        const int blocks = (n_nodes * {sp_s} + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{sp_s}><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq, {fwd_out_args});
+{_fwd_call(sp_s, allow_dynsmem=True)}
       }} else if (n_nodes <= 1024) {{
 {fwd_memsets}
-        const int blocks = (n_nodes * {sp_m} + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{sp_m}><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq, {fwd_out_args});
+{_fwd_call(sp_m, allow_dynsmem=True)}
       }} else if (n_nodes <= 4096) {{
 {fwd_memsets}
-        const int blocks = (n_nodes * {sp_l} + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{sp_l}><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq, {fwd_out_args});
+{_fwd_call(sp_l, allow_dynsmem=True)}
       }} else {{
-        const int blocks = (n_nodes + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<1><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq, {fwd_out_args});
+{_fwd_call(1, allow_dynsmem=False)}
       }}
     }}
   }}"""
@@ -1712,7 +1851,12 @@ __device__ __forceinline__ void {prefix}edge_demat_bwd_step(
     }}
   }}"""
 
-    return code, fwd_launch, bwd_launch
+    load_stmts = (
+        f"  {prefix}edge_demat::{prefix}edge_demat_init_dynsmem();"
+        if use_dyn_per_lane_smem_fwd
+        else ""
+    )
+    return code, fwd_launch, bwd_launch, load_stmts
 
 
 __all__ = [
