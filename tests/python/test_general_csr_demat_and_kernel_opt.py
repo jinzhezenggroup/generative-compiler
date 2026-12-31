@@ -1276,8 +1276,11 @@ def test_tile_cross_gemm_gated_split_and_concat_coalesced_stores() -> None:
     dz1 = multiply(dh, tr.subtract(1.0, tr.multiply(z0, z0)).node)
     dz = concat((dz0, dz1), 1, z.node.spec.indices[1])
     dx = einsum("ek,nk->en", dz, w1.node)
+    # Weight gradient consuming dZ directly (exercises concat_gate save_h=True
+    # and ensures concat_gemm_elided never strips tile_gemm_hbm_keep slots).
+    dw1 = einsum("ek,en->kn", x.node, dz)
 
-    prog = Program({"y": y.node, "dx": dx})
+    prog = Program({"y": y.node, "dx": dx, "dw1": dw1})
     plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
     bundle = pack_cuda_resident_dynamic_bundle(
         plan,
