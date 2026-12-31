@@ -731,8 +731,18 @@ def exp(x: object) -> SymbolicArray:
     return SymbolicArray(tensor_ir.exp(_array(x).node))
 
 
+def expm1(x: object) -> SymbolicArray:
+    """Elementwise ``exp(x) - 1`` lowered directly to TensorIR."""
+    return SymbolicArray(tensor_ir.expm1(_array(x).node))
+
+
 def log(x: object) -> SymbolicArray:
     return SymbolicArray(tensor_ir.log(_array(x).node))
+
+
+def log1p(x: object) -> SymbolicArray:
+    """Elementwise ``log(1 + x)`` lowered directly to TensorIR."""
+    return SymbolicArray(tensor_ir.log1p(_array(x).node))
 
 
 def sqrt(x: object) -> SymbolicArray:

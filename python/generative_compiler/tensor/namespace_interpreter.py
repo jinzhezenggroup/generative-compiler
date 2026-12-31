@@ -230,10 +230,14 @@ def _evaluate(
             op,
             "range-safe frexp/ldexp residual arithmetic has no declared portable lowering",
         )
-    if op in ("exp", "log", "sqrt", "power", "sin", "cos", "tanh"):
+    if op in ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh"):
         value = operands[0]
         if op in ("log", "power") and _truth(_require(namespace, "any")(value <= 0)):
             raise ValueError(f"tensor {op} domain requires strictly positive input")
+        if op == "log1p" and _truth(_require(namespace, "any")(value <= -1)):
+            raise ValueError(
+                "tensor log1p domain requires input strictly greater than -1"
+            )
         if op == "sqrt" and _truth(_require(namespace, "any")(value < 0)):
             raise ValueError("tensor sqrt domain requires nonnegative input")
         if op == "power":

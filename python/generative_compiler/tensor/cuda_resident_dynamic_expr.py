@@ -834,7 +834,9 @@ def _emit_device_read_expr(
             )
         fn = {
             "exp": "__expf" if dtype == "float32" else "exp",
+            "expm1": "expm1f" if dtype == "float32" else "expm1",
             "log": "logf" if dtype == "float32" else "log",
+            "log1p": "log1pf" if dtype == "float32" else "log1p",
             "sqrt": "sqrtf" if dtype == "float32" else "sqrt",
             "sin": "sinf" if dtype == "float32" else "sin",
             "cos": "cosf" if dtype == "float32" else "cos",
@@ -1266,7 +1268,9 @@ def _emit_step_compute_stmt(
             else:
                 fn = {
                     "exp": "__expf" if dtype == "float32" else "exp",
+                    "expm1": "expm1f" if dtype == "float32" else "expm1",
                     "log": "logf" if dtype == "float32" else "log",
+                    "log1p": "log1pf" if dtype == "float32" else "log1p",
                     "sqrt": "sqrtf" if dtype == "float32" else "sqrt",
                     "sin": "sinf" if dtype == "float32" else "sin",
                     "cos": "cosf" if dtype == "float32" else "cos",

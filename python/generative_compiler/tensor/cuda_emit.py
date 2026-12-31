@@ -720,8 +720,12 @@ def _value(
         return f"return {prefix}scaled_bilinear({operands}, error, {i});"
     if node.op in TRANSCENDENTALS:
         lines = [f"const {ty} x = {read(args[0], 'z', prefix)};"]
-        if node.op in ("log", "power", "sqrt"):
-            predicate = "x >= 0.0" if node.op == "sqrt" else "x > 0.0"
+        if node.op in ("log", "log1p", "power", "sqrt"):
+            predicate = (
+                "x >= 0.0"
+                if node.op == "sqrt"
+                else ("x > -1.0" if node.op == "log1p" else "x > 0.0")
+            )
             lines.append(
                 f"if (!({predicate})) {{ atomicCAS(error, 0, -{len(plan.steps) + i + 1}); return 0.0; }}"
             )

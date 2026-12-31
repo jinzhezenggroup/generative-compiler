@@ -107,7 +107,9 @@ class PrimitiveContract:
     storage: str = "fresh logical value; any physical aliases are read-only"
 
 
-TRANSCENDENTALS = frozenset(("exp", "log", "sqrt", "power", "sin", "cos", "tanh"))
+TRANSCENDENTALS = frozenset(
+    ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh")
+)
 BINARY_TRANSCENDENTALS = frozenset(("atan2",))
 COMPARISONS = frozenset(
     ("equal", "not_equal", "greater", "greater_equal", "less", "less_equal")
@@ -129,7 +131,9 @@ PRIMITIVES = {
         "divide",
         "scaled_bilinear",
         "exp",
+        "expm1",
         "log",
+        "log1p",
         "sqrt",
         "power",
         "sin",
@@ -1348,7 +1352,9 @@ _ATTRS = {
     "divide": set(),
     "scaled_bilinear": set(),
     "exp": set(),
+    "expm1": set(),
     "log": set(),
+    "log1p": set(),
     "sqrt": set(),
     "sin": set(),
     "cos": set(),
@@ -1659,6 +1665,16 @@ def cos(value: Node) -> Node:
 def tanh(value: Node) -> Node:
     """Elementwise hyperbolic tangent, defined on all finite real inputs."""
     return _make("tanh", (value,))
+
+
+def expm1(value: Node) -> Node:
+    """Elementwise ``exp(x) - 1`` without catastrophic cancellation near zero."""
+    return _make("expm1", (value,))
+
+
+def log1p(value: Node) -> Node:
+    """Elementwise ``log(1 + x)`` without cancellation near zero; requires ``x > -1``."""
+    return _make("log1p", (value,))
 
 
 def atan2(y: Node, x: Node) -> Node:

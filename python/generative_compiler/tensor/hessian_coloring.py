@@ -64,7 +64,9 @@ from .program import Program
 # once any intermediate becomes globally coupled.
 _DENSE_HESS: typing.Final[object] = object()
 
-_UNARY_NONLINEAR_OPS = frozenset(("exp", "log", "sqrt", "sin", "cos", "tanh"))
+_UNARY_NONLINEAR_OPS = frozenset(
+    ("exp", "expm1", "log", "log1p", "sqrt", "sin", "cos", "tanh")
+)
 _NON_DIFF_OPS = frozenset(
     (
         "constant",

@@ -411,15 +411,15 @@ def atanh(x: object, /) -> SymbolicArray:
 
 
 def expm1(x: object, /) -> SymbolicArray:
-    """Elementwise ``exp(x) - 1``."""
+    """Elementwise ``exp(x) - 1`` lowered natively to TensorIR ``expm1``."""
     value = _require_generic_real(_ns._array(x, "expm1"), "expm1")
-    return _ns.subtract(_ns.exp(value), 1)
+    return SymbolicArray(tensor_ir.expm1(value.node))
 
 
 def log1p(x: object, /) -> SymbolicArray:
-    """Elementwise ``log(1 + x)``."""
+    """Elementwise ``log(1 + x)`` lowered natively to TensorIR ``log1p``."""
     value = _require_generic_real(_ns._array(x, "log1p"), "log1p")
-    return _ns.log(_ns.add(1, value))
+    return SymbolicArray(tensor_ir.log1p(value.node))
 
 
 def log2(x: object, /) -> SymbolicArray:

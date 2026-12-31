@@ -19,6 +19,7 @@ from .ad_program import (
     GENERATION_VERSION,
     JVPProgram,
     VJPProgram,
+    hessian_program,
     linearize,
     transpose_program,
 )
@@ -131,6 +132,7 @@ from .ir import (
     eigh_vectors,
     einsum,
     exp,
+    expm1,
     fft,
     gather,
     grouped_einsum,
@@ -139,6 +141,7 @@ from .ir import (
     indexed_gather,
     input_tensor,
     log,
+    log1p,
     logical_and,
     logical_not,
     logical_or,
@@ -228,6 +231,7 @@ from .math_ir import (
 )
 from .optimize import (
     PASSES,
+    canonicalize_rational_powers,
     fold_static_weight_subgraphs,
     optimize,
     prepare_for_backend,
@@ -257,6 +261,10 @@ from .precision import (
     lower_precision,
 )
 from .program import Program
+from .scalar_cpp import (
+    emit_scalar_cpp,
+    emit_scalar_pointwise_kernel,
+)
 from .scf import (
     SCF_TENSOR_VERSION,
     density_program,
@@ -737,6 +745,7 @@ __all__ = [
     "build_packed_symmetric_contraction_program",
     "build_separable_hankel_contraction_program",
     "build_unpack_symmetric_program",
+    "canonicalize_rational_powers",
     "capabilities",
     "cast",
     "cholesky",
@@ -768,6 +777,8 @@ __all__ = [
     "eigh_vectors",
     "einsum",
     "emit_packed_symmetric_cuda_helpers",
+    "emit_scalar_cpp",
+    "emit_scalar_pointwise_kernel",
     "energy_program",
     "enumerate_shared_contraction_dags",
     "execute",
@@ -775,12 +786,14 @@ __all__ = [
     "execute_scan",
     "execute_while",
     "exp",
+    "expm1",
     "fft",
     "fock_composition_program",
     "fold_static_weight_subgraphs",
     "gather",
     "grouped_einsum",
     "hellmann_feynman_derivative",
+    "hessian_program",
     "hf_force_program",
     "ifft",
     "imag_part",
@@ -790,6 +803,7 @@ __all__ = [
     "jvp_scan",
     "linearize",
     "log",
+    "log1p",
     "logical_and",
     "logical_not",
     "logical_or",
