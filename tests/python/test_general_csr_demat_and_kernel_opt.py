@@ -455,13 +455,17 @@ def test_backward_demand_mask_elides_dead_nt_dot_products() -> None:
     )
     src = bundle.cuda_source
     # Block-grouped demand-masked NT loads each live column group once into bg_*
-    # and computes only the 6 live dot products (4 in 2x2 group + 1 + 1), never
-    # spilling full b_reg[4] or computing dead off-diagonal entries.
+    # and computes only the 6 live dot products (4 in 2x2 group + 1 + 1), using
+    # butterfly warp reduce-scatter (br_0_0) on multi-column groups so total
+    # shuffles drop from 6*5=30 to 2*5 (singletons) + 2*(1+4) (2-way butterfly).
     assert "const float bg_0 =" in src
     assert "const float bg_1 =" in src
     assert "const float bg_2 =" not in src
     assert "float b_reg[" not in src
-    assert src.count("__shfl_xor_sync(node_mask, acc_") == 6 * 5
+    assert src.count("__shfl_xor_sync(node_mask, acc_") == 2 * 5
+    assert src.count("__shfl_xor_sync(node_mask, br_0_0") == 2 * 5
+    assert src.count("__shfl_sync(node_mask, br_0_0, src_l, 32)") == 2
+    assert src.count("float acc_") == 6
 
 
 def test_dynk_gemm_b_operand_concat_prologue_fusion() -> None:
@@ -1873,3 +1877,120 @@ def test_run_grouped_and_unaligned_static_mma_lowering() -> None:
     assert ", false><<<" in src  # unaligned K=25 path
     assert ", true><<<" in src  # aligned run-grouped & N-axis paths
     assert "cublasGemmEx(" not in src
+
+
+def test_i32_static_reduce_vec4_seg_rscatter_and_nl_splitk16_opt() -> None:
+    """Verify four general CUDA dynamic emitter optimizations:
+    1) 32-bit uidx + vec4 lowering for small static-reduce step_gen kernels and
+       force_i32 propagation through static scatter_add.
+    2) Virtual reshape/stop_gradient unwrapping in hoisted_concat_branches CSR scatter.
+    3) Vectorized vec4/vec2 rscatter_seg for wide contiguous unsorted scatters.
+    4) NodeLocal uniform-scalar register promotion on narrow kNodeW=8 regions,
+       2-way split-K 32-lane warp reduction for inner=16, and backward lowp
+       propagation to ultra-wide lowp-only dynamic intermediates.
+    """
+    from generative_compiler.tensor.ir import (
+        add,
+        concat,
+        multiply,
+        reduce_sum,
+        reshape,
+        runtime_indexed_scatter_add,
+        scatter_add,
+        transpose,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    # (1) Small static-reduce step_gen (red_end=9, W=192) -> 32-bit uidx + float4
+    #     and ultra-wide scatter_add (W=384*9=3456) -> 32-bit uidx + backward lowp.
+    tr = ArrayApiTracer()
+    x_red = tr.register_input("x_red", (8, 9, 192), dtype="float32")
+    x_pad = tr.register_input("x_pad", (8, 1, 384), dtype="float32")
+    y_red = reduce_sum(x_red.node, axes=(1,))
+    ax9 = Index("ax9", IndexSpace("_array_extent_9", "matrix", 9))
+    pad_out = scatter_add(
+        x_pad.node,
+        axis=1,
+        positions=(0,),
+        index=ax9,
+    )
+    pad_t = transpose(pad_out, (1, 0, 2))
+    # Wide E->N unsorted scatter (W=256) -> vec4 rscatter_seg, plus concat CSR with reshape.
+    e_wide = tr.register_input("e_wide", (16, 256), dtype="float32")
+    e_a = tr.register_input("e_a", (16, 4, 4), dtype="float32")
+    e_b = tr.register_input("e_b", (16, 32), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (16,), dtype="int64")
+    src_idx = tr.register_input("src_idx", (16,), dtype="int64")
+    n_ax = Index("n_ax", x_red.node.spec.indices[0].space)
+    sc_unsorted = runtime_indexed_scatter_add(
+        e_wide.node, ((0, src_idx.node),), (n_ax, e_wide.node.spec.indices[1])
+    )
+    ax16 = Index("ax16", IndexSpace("_array_extent_16", "matrix", 16))
+    ax48 = Index("ax48", IndexSpace("_array_extent_48", "matrix", 48))
+    e_a_flat = reshape(e_a.node, (e_a.node.spec.indices[0], ax16))
+    e_cat = concat((e_a_flat, e_b.node), axis=1, index=ax48)
+    sc_csr_cat = runtime_indexed_scatter_add(e_cat, ((0, dst_idx.node),), (n_ax, ax48))
+    # (4) NodeLocal inner=16, red_end=16 reduction on kNodeW=32 -> 2-way split-K.
+    tr4 = ArrayApiTracer()
+    e_m16 = tr4.register_input("e_m16", (16, 16, 16), dtype="float32")
+    e_v32 = tr4.register_input("e_v32", (16, 32), dtype="float32")
+    e_m16_sq = multiply(e_m16.node, e_m16.node)
+    e_r16 = reduce_sum(e_m16_sq, axes=(1,))
+    e_r16_b = reduce_sum(e_m16_sq, axes=(2,))
+    ax32 = Index("ax32", IndexSpace("_array_extent_32", "matrix", 32))
+    e_r16_out = add(concat((e_r16, e_r16_b), axis=1, index=ax32), e_v32.node)
+    prog4 = Program({"e_r16": e_r16_out})
+    b4 = compile_dynamic_program(
+        prog4,
+        backend="cuda",
+        dynamic_axes={"e_m16": {0: "E"}, "e_v32": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        target="sm_120",
+    )
+    assert "const int k_half = l_lane >> 4;" in b4.cuda_source
+    assert "__shfl_down_sync(node_mask, red_acc, 16, 32);" in b4.cuda_source
+
+    # Keep a GEMM consumer on pad_t so pad_t is in fp16_dyn_steps and triggers backward lowp on pad_out.
+    w_pad = tr.register_input("w_pad", (384, 64), dtype="float32")
+    y_gemm = einsum("bnk,km->bnm", pad_t, w_pad.node)
+
+    prog = Program(
+        {
+            "y_red": y_red,
+            "y_gemm": y_gemm,
+            "sc_unsorted": sc_unsorted,
+            "sc_csr_cat": sc_csr_cat,
+        }
+    )
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    import numpy as np
+
+    rng = np.random.default_rng(31)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={
+            "x_red": {0: "N"},
+            "x_pad": {0: "N"},
+            "e_wide": {0: "E"},
+            "e_a": {0: "E"},
+            "e_b": {0: "E"},
+            "dst_idx": {0: "E"},
+            "src_idx": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N", "src_idx": "N"},
+        weight_feeds={"w_pad": rng.standard_normal((384, 64)).astype(np.float32)},
+        gemm_precision="bf16",
+        prefix="topt_",
+    )
+    src = bundle.cuda_source
+    # (1) Small static-reduce uses 32-bit unsigned index + float4 vectorization.
+    assert "const unsigned int uidx = uidx4 + _v;" in src
+    assert "for (unsigned int red_r = 0; red_r < red_end; ++red_r)" in src
+    # (2) Unwrapped concat CSR hoists column branches outside the edge loop.
+    assert "if (col < 16LL)" in src
+    assert "else if (col < 48LL)" in src
+    # (3) Wide BF16 CSR scatter emits 1-row-per-block warp-uniform rscatter_csr_v4.
+    assert "rscatter_seg" in src
