@@ -1221,6 +1221,103 @@ def _try_emit_warp_2d_matmul(
                     if k_nt == 32
                     else f"((l_lane < {k_nt}) ? ({b_ld_raw}) : 0.0f)"
                 )
+                if nt_dmask is not None and (
+                    (b_ch_nt in eff_smem_offsets and n_mm <= 32)
+                    or (a_ch_nt in eff_smem_offsets and m_mm <= 32 and n_mm <= 32)
+                ):
+                    # Block-grouped demand-masked NT contraction:
+                    # Partition active rows by their identical live-column masks.
+                    # Whenever every group has <= 4 live columns, load each group's
+                    # B columns ONCE into registers, interleave the 5-stage warp
+                    # shuffle butterfly across all live columns for 2x-4x shuffle
+                    # ILP, and emit 100% coalesced row-major stores (eliminating
+                    # strided scattered stores and redundant SMEM/HBM reloads).
+                    _grp_rows: dict[tuple[int, ...], list[int]] = {}
+                    _zero_rows: list[int] = []
+                    for am_i in range(m_mm):
+                        cols_i = tuple(
+                            bn_i for bn_i in range(n_mm) if bool(nt_dmask[am_i][bn_i])
+                        )
+                        if not cols_i:
+                            _zero_rows.append(am_i)
+                        else:
+                            _grp_rows.setdefault(cols_i, []).append(am_i)
+                    if _grp_rows and all(len(cols_g) <= 4 for cols_g in _grp_rows):
+                        blk_blocks: list[str] = []
+                        for am_z in _zero_rows:
+                            stores_z = _mm_stores(
+                                "static_cast<unsigned int>(l_lane)",
+                                row_expr=f"{am_z}u",
+                            )
+                            blk_blocks.append(
+                                f"    if (l_lane < {n_mm}) {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
+                            )
+                        for cols_g, rows_g in _grp_rows.items():
+                            g_lines: list[str] = ["    {"]
+                            for ci_g, bn_g in enumerate(cols_g):
+                                b_ld_g = _mm_load_2d(
+                                    b_ch_nt,
+                                    f"{bn_g}u",
+                                    "static_cast<unsigned int>(l_lane)",
+                                    n_mm,
+                                    k_nt,
+                                )
+                                assert b_ld_g is not None
+                                b_ld_ge = (
+                                    b_ld_g
+                                    if k_nt == 32
+                                    else f"((l_lane < {k_nt}) ? ({b_ld_g}) : 0.0f)"
+                                )
+                                g_lines.append(
+                                    f"      const float bg_{ci_g} = {b_ld_ge};"
+                                )
+                            for am_i in rows_g:
+                                a_ld_c = _mm_load_2d(
+                                    a_ch_nt,
+                                    f"{am_i}u",
+                                    "static_cast<unsigned int>(l_lane)",
+                                    m_mm,
+                                    k_nt,
+                                )
+                                assert a_ld_c is not None
+                                a_ld_ce = (
+                                    a_ld_c
+                                    if k_nt == 32
+                                    else f"((l_lane < {k_nt}) ? ({a_ld_c}) : 0.0f)"
+                                )
+                                stores_am = _mm_stores(
+                                    "static_cast<unsigned int>(l_lane)",
+                                    row_expr=f"{am_i}u",
+                                )
+                                g_lines.append("      {")
+                                g_lines.append(
+                                    f"        const float a_val = {a_ld_ce};"
+                                )
+                                for ci_g in range(len(cols_g)):
+                                    g_lines.append(
+                                        f"        float acc_{ci_g} = a_val * bg_{ci_g};"
+                                    )
+                                for sh_off in (16, 8, 4, 2, 1):
+                                    for ci_g in range(len(cols_g)):
+                                        g_lines.append(
+                                            f"        acc_{ci_g} += __shfl_xor_sync(node_mask, acc_{ci_g}, {sh_off}, 32);"
+                                        )
+                                sel_expr = "0.0f"
+                                for ci_g in reversed(range(len(cols_g))):
+                                    sel_expr = f"((l_lane == {cols_g[ci_g]}) ? acc_{ci_g} : ({sel_expr}))"
+                                g_lines.append(
+                                    f"        const float row_out = {sel_expr};"
+                                )
+                                g_lines.append(f"        if (l_lane < {n_mm}) {{")
+                                g_lines.append(
+                                    f"          const float val_s = {scaled_nt};"
+                                )
+                                g_lines.append(f"          {' '.join(stores_am)}")
+                                g_lines.append("        }")
+                                g_lines.append("      }")
+                            g_lines.append("    }")
+                            blk_blocks.append("\n".join(g_lines))
+                        return "  {\n" + "\n".join(blk_blocks) + "\n  }"
                 if nt_dmask is not None and b_ch_nt in eff_smem_offsets and n_mm <= 32:
                     # Demand-masked streaming SMEM-B NT contraction: skip all provably
                     # dead (am, bn) dot products (zero b_reg, 0 SMEM bank conflicts).
@@ -8854,7 +8951,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     else:
                         nl_reg_decls.append(f"  float reg_s{s_p}[2] = {{0.0f, 0.0f}};")
                         nl_local_vars[s_p] = f"reg_s{s_p}[(j) >> 5]"
-            if nl_reg_promoted:
+            if any(s_r in reg.smem_offsets for s_r in active_eval_steps):
                 rem_smem_steps = [
                     s_r
                     for s_r in active_eval_steps
@@ -8871,21 +8968,53 @@ __global__ void __launch_bounds__(256) {kname}(
                     if s_r in smem_alias_targets_nl:
                         last_use_nl[s_r] = len(active_eval_steps) - 1
                 new_smem_offs: dict[int, int] = {}
-                live_iv: list[tuple[int, int, int]] = []
+                live_iv: list[tuple[int, int, int, int]] = []
                 new_smem_peak = 0
                 for s_r in rem_smem_steps:
                     cur_pos = pos_of_nl[s_r]
                     live_iv = [iv for iv in live_iv if iv[2] >= cur_pos]
-                    sz_r = (int(_sym_product(sym_shapes[s_r]).factor) + 3) & ~3
-                    live_sorted = sorted(live_iv, key=lambda x: x[0])
-                    cand_off = 0
-                    for iv0, iv1, _ in live_sorted:
-                        if cand_off + sz_r <= iv0:
-                            break
-                        if iv1 > cand_off:
-                            cand_off = iv1
+                    w_sr_raw = int(_sym_product(sym_shapes[s_r]).factor)
+                    sz_r = (w_sr_raw + 3) & ~3
+                    # Lane-preserving pointwise steps can safely overwrite a
+                    # same-width SMEM operand in-place when this step is its
+                    # final consumer and every path from that operand to s_r
+                    # preserves the exact per-element index `j`.
+                    inplace_idx: int | None = None
+                    if (
+                        plan.steps[s_r].node.op in _LANE_PRES_OPS
+                        and s_r not in smem_alias_targets_nl
+                    ):
+                        for iv_i, (iv0, iv1, iv_last, iv_step) in enumerate(live_iv):
+                            if (
+                                iv_last == cur_pos
+                                and (iv1 - iv0) == sz_r
+                                and int(_sym_product(sym_shapes[iv_step]).factor)
+                                == w_sr_raw
+                                and iv_step not in smem_alias_targets_nl
+                            ):
+                                c_recs = [
+                                    p_ok
+                                    for u_c, p_ok in step_direct_or_virt_consumers.get(
+                                        iv_step, []
+                                    )
+                                    if u_c == s_r
+                                ]
+                                if c_recs and all(c_recs):
+                                    inplace_idx = iv_i
+                                    break
+                    if inplace_idx is not None:
+                        iv0, iv1, _, _ = live_iv.pop(inplace_idx)
+                        cand_off = iv0
+                    else:
+                        live_sorted = sorted(live_iv, key=lambda x: x[0])
+                        cand_off = 0
+                        for iv0, iv1, _, _ in live_sorted:
+                            if cand_off + sz_r <= iv0:
+                                break
+                            if iv1 > cand_off:
+                                cand_off = iv1
                     new_smem_offs[s_r] = cand_off
-                    live_iv.append((cand_off, cand_off + sz_r, last_use_nl[s_r]))
+                    live_iv.append((cand_off, cand_off + sz_r, last_use_nl[s_r], s_r))
                     if cand_off + sz_r > new_smem_peak:
                         new_smem_peak = cand_off + sz_r
                 # Preserve SMEM alias offsets (e.g. reshape aliases of SMEM steps).
@@ -9257,29 +9386,58 @@ __global__ void __launch_bounds__(256) {kname}(
             dirty_writes.extend(step_writes)
             # Trailing __syncwarp is replaced by exact pre-step hazard barriers above.
             need_sync = False
-            # Warp-parallel reduction for inner == 1 reductions (avoids serial lane-0 loop!).
-            if inner == 1 and st_s.node.op == "reduce":
+            # Warp-parallel reduction for small-output reductions (inner == 1 on any
+            # warp width, or 1 < inner <= 8 on kNodeW == 32 with red_end >= 16),
+            # turning idle-lane stride-32 serial loops into 32-lane coalesced warp
+            # reductions with register-hoisted loop-invariant inputs.
+            if (
+                st_s.node.op == "reduce"
+                and st_s.node.spec.dtype == "float32"
+                and _accumulation_dtype(plan, s) == "float32"
+                and (inner == 1 or (1 < inner <= 8 and node_w == 32))
+            ):
                 child = st_s.inputs[0]
                 src_s = sym_shapes[child]
                 _, eff_src = _local_eff_shape(src_s, reg_sym)
                 red_axes = tuple(st_s.node.attrs["axes"])
+                red_set = set(red_axes)
                 red_shape = tuple(eff_src[ax] for ax in red_axes)
+                out_shape_r = tuple(
+                    eff_src[ax] for ax in range(len(eff_src)) if ax not in red_set
+                )
                 red_dim = _sym_product(red_shape)
-                if red_dim.is_static and red_dim.factor >= 8:
+                min_red = 8 if inner == 1 else 16
+                if (
+                    red_dim.is_static
+                    and red_dim.factor >= min_red
+                    and all(d.is_static for d in out_shape_r)
+                    and int(_sym_product(out_shape_r).factor) == inner
+                ):
                     red_end = int(red_dim.factor)
                     red_coords = [
                         _cuda_sym_coord("red_r", red_shape, ax, sym_ids, use_i32=True)
                         for ax in range(len(red_shape))
                     ]
+                    out_coords_r = (
+                        []
+                        if inner == 1
+                        else [
+                            _cuda_sym_coord(
+                                "out_j", out_shape_r, ax, sym_ids, use_i32=True
+                            )
+                            for ax in range(len(out_shape_r))
+                        ]
+                    )
                     src_c: list[str] = []
                     r_pos = 0
-                    red_set = set(red_axes)
+                    o_pos = 0
                     for ax in range(len(eff_src)):
                         if ax in red_set:
                             src_c.append(red_coords[r_pos])
                             r_pos += 1
                         else:
-                            src_c.append("0")
+                            src_c.append("0" if inner == 1 else out_coords_r[o_pos])
+                            o_pos += 1
                     sub_pre: list[str] = []
                     contrib = _emit_device_read_expr(
                         child,
@@ -9305,38 +9463,88 @@ __global__ void __launch_bounds__(256) {kname}(
                         preamble=sub_pre,
                     )
                     stores_r: list[str] = []
-                    if s in eff_smem_offsets and s not in staged_einsum_inputs:
-                        stores_r.append(f"sm_node[{eff_smem_offsets[s]}] = val_s;")
-                    if s in reg.external_outputs and s in dyn_slot_id:
-                        sl = dyn_slot_id[s]
-                        off_e = (
-                            f"__ldg(dyn_offs + {sl})"
-                            if eff_use_offs_ptr
-                            else f"dyn_off_{sl}"
+                    if inner == 1:
+                        if s in eff_smem_offsets and s not in staged_einsum_inputs:
+                            stores_r.append(f"sm_node[{eff_smem_offsets[s]}] = val_s;")
+                        if s in reg.external_outputs and s in dyn_slot_id:
+                            sl = dyn_slot_id[s]
+                            off_e = (
+                                f"__ldg(dyn_offs + {sl})"
+                                if eff_use_offs_ptr
+                                else f"dyn_off_{sl}"
+                            )
+                            if s in fp16_dyn_steps:
+                                stores_r.append(
+                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i)] = {lowp_f_to_1}(val_s);"
+                                )
+                            else:
+                                stores_r.append(
+                                    f"reinterpret_cast<float*>(dyn_arena + {off_e})[static_cast<size_t>(node_i)] = val_s;"
+                                )
+                        loop_body = "\n      ".join(
+                            [*sub_pre, f"red_acc += {contrib};"]
                         )
-                        if s in fp16_dyn_steps:
+                        body_lines.append(
+                            f"  {{\n"
+                            f"    float red_acc = 0.0f;\n"
+                            f"    for (int red_r = l_lane; red_r < {red_end}; red_r += kNodeW) {{\n"
+                            f"      {loop_body}\n"
+                            f"    }}\n"
+                            f"#pragma unroll\n"
+                            f"    for (int off = kNodeW / 2; off >= 1; off >>= 1) red_acc += __shfl_down_sync(node_mask, red_acc, off, kNodeW);\n"
+                            f"    if (l_lane == 0) {{\n"
+                            f"      const float val_s = red_acc;\n"
+                            f"      {' '.join(stores_r)}\n"
+                            f"    }}\n"
+                            f"  }}"
+                        )
+                    else:
+                        if s in eff_smem_offsets and s not in staged_einsum_inputs:
                             stores_r.append(
-                                f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i)] = {lowp_f_to_1}(val_s);"
+                                f"sm_node[{eff_smem_offsets[s]} + l_lane] = val_s;"
                             )
-                        else:
-                            stores_r.append(
-                                f"reinterpret_cast<float*>(dyn_arena + {off_e})[static_cast<size_t>(node_i)] = val_s;"
+                        if s in reg.external_outputs and s in dyn_slot_id:
+                            sl = dyn_slot_id[s]
+                            off_e = (
+                                f"__ldg(dyn_offs + {sl})"
+                                if eff_use_offs_ptr
+                                else f"dyn_off_{sl}"
                             )
-                    loop_body = "\n      ".join([*sub_pre, f"red_acc += {contrib};"])
-                    body_lines.append(
-                        f"  {{\n"
-                        f"    float red_acc = 0.0f;\n"
-                        f"    for (int red_r = l_lane; red_r < {red_end}; red_r += kNodeW) {{\n"
-                        f"      {loop_body}\n"
-                        f"    }}\n"
-                        f"#pragma unroll\n"
-                        f"    for (int off = kNodeW / 2; off >= 1; off >>= 1) red_acc += __shfl_down_sync(node_mask, red_acc, off, kNodeW);\n"
-                        f"    if (l_lane == 0) {{\n"
-                        f"      const float val_s = red_acc;\n"
-                        f"      {' '.join(stores_r)}\n"
-                        f"    }}\n"
-                        f"  }}"
-                    )
+                            if not (s == fp16_step and fp16_skip_f32):
+                                if s in fp16_dyn_steps:
+                                    stores_r.append(
+                                        f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
+                                    )
+                                else:
+                                    stores_r.append(
+                                        f"reinterpret_cast<float*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
+                                    )
+                            if s == fp16_step:
+                                stores_r.append(
+                                    f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
+                                )
+                        loop_body = "\n        ".join(
+                            [*sub_pre, f"red_acc += {contrib};"]
+                        )
+                        body_lines.append(
+                            f"  {{\n"
+                            f"    float red_out_v = 0.0f;\n"
+                            f"#pragma unroll\n"
+                            f"    for (unsigned int out_j = 0; out_j < {inner}u; ++out_j) {{\n"
+                            f"      float red_acc = 0.0f;\n"
+                            f"      for (int red_r = l_lane; red_r < {red_end}; red_r += 32) {{\n"
+                            f"        {loop_body}\n"
+                            f"      }}\n"
+                            f"#pragma unroll\n"
+                            f"      for (int off = 16; off >= 1; off >>= 1) red_acc += __shfl_xor_sync(node_mask, red_acc, off, 32);\n"
+                            f"      if (l_lane == static_cast<int>(out_j)) red_out_v = red_acc;\n"
+                            f"    }}\n"
+                            f"    if (l_lane < {inner}) {{\n"
+                            f"      const float val_s = red_out_v;\n"
+                            f"      {' '.join(stores_r)}\n"
+                            f"    }}\n"
+                            f"  }}"
+                        )
                     continue
 
             # Compile-time sparse static matrix contraction: when a 2-operand float32
@@ -13084,9 +13292,11 @@ __global__ void __launch_bounds__(256) {init_kname}(
 __global__ void __launch_bounds__(256) {seg_kname}(
     int64_t n_edges,
     int64_t n_dst_rows,
+    const int32_t* __restrict__ d_skip_flag,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_skip_flag != nullptr && *d_skip_flag != 0) return;
   constexpr int64_t kW = {w_seg}LL;
   __shared__ int64_t sm_dst[32];
   __shared__ float sm_red[8][33];
@@ -13160,7 +13370,15 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                     f"      const int64_t n_seg_d = ctx->sym_extents[{dst_sid_seg}];\n"
                     f"      if (n_seg_e > 0 && n_seg_d > 0) {{\n"
                     f"        dim3 grid_seg(static_cast<unsigned int>((n_seg_e + 31LL) / 32LL), {(w_seg + 31) // 32}u);\n"
-                    f"        {seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});\n"
+                    f"        {seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});\n"
+                    f"      }}"
+                )
+                seg_launch_skip_code = (
+                    f"      const int64_t n_seg_e = ctx->sym_extents[{src_sid_seg}];\n"
+                    f"      const int64_t n_seg_d = ctx->sym_extents[{dst_sid_seg}];\n"
+                    f"      if (n_seg_e > 0 && n_seg_d > 0) {{\n"
+                    f"        dim3 grid_seg(static_cast<unsigned int>((n_seg_e + 31LL) / 32LL), {(w_seg + 31) // 32}u);\n"
+                    f"        {seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, d_rval_csr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});\n"
                     f"      }}"
                 )
             if can_csr_seg:
@@ -13474,9 +13692,80 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
       }}"""
                     else:
-                        csr_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+                        can_vec4_csr = (
+                            (not is_max)
+                            and dtype == "float32"
+                            and (src_step in fp16_dyn_steps)
+                            and (not plan.steps[src_step].virtual)
+                            and (src_step in dyn_slot_id)
+                            and (w_sc >= 32)
+                            and (w_sc % 4 == 0)
+                        )
+                        if can_vec4_csr:
+                            csr_v4_kname = f"{csr_kname}_v4"
+                            kw4_sc = w_sc // 4
+                            src_sl_v4 = dyn_slot_id[src_step]
+                            lowp2_ty_v4 = (
+                                "__nv_bfloat162" if use_bf16_gemm else "__half2"
+                            )
+                            lowp2_f2_v4 = (
+                                "__bfloat1622float2"
+                                if use_bf16_gemm
+                                else "__half22float2"
+                            )
+                            kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {csr_v4_kname}(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_csr_valid,
+    int32_t edge_beg,
+    int32_t edge_end,
+    int accum_only,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
+  constexpr int64_t kW4 = {kw4_sc}LL;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total4 = static_cast<int64_t>(n_nodes) * kW4;
+  if (tid >= total4) return;
+  const int32_t row = static_cast<int32_t>(tid / kW4);
+  const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
+  int32_t beg = __ldg(d_row_ptr + row);
+  int32_t end = __ldg(d_row_ptr + row + 1);
+  if (accum_only) {{
+    if (beg < edge_beg) beg = edge_beg;
+    if (end > edge_end) end = edge_end;
+    if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }}
+  const uint2* __restrict__ sp = reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{src_sl_v4}) + col4;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (int32_t e = beg; e < end; ++e) {{
+    const uint2 u = __ldg(sp + static_cast<int64_t>(e) * kW4);
+    const float2 f0 = {lowp2_f2_v4}(*reinterpret_cast<const {lowp2_ty_v4}*>(&u.x));
+    const float2 f1 = {lowp2_f2_v4}(*reinterpret_cast<const {lowp2_ty_v4}*>(&u.y));
+    a0 += f0.x; a1 += f0.y; a2 += f1.x; a3 += f1.y;
+  }}
+  float4* __restrict__ dp = reinterpret_cast<float4*>({dst_ptr_dev});
+  if (accum_only) {{
+    float4 cur = dp[tid];
+    cur.x += a0; cur.y += a1; cur.z += a2; cur.w += a3;
+    dp[tid] = cur;
+  }} else {{
+    dp[tid] = make_float4(a0, a1, a2, a3);
+  }}
+}}
+""")
+                            csr_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                            csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                        else:
+                            csr_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
-                        csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+                            csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
                 if use_warp_csr_sc:
                     csr_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
@@ -13555,7 +13844,41 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     if sc_chunk_ok
                     else ""
                 )
-                if sc_chunk_ok and can_seg_rscatter:
+                if (
+                    sc_chunk_ok
+                    and can_seg_rscatter
+                    and can_auto_csr_step
+                    and (
+                        (not is_max)
+                        and dtype == "float32"
+                        and (src_step in fp16_dyn_steps)
+                        and (not plan.steps[src_step].virtual)
+                        and (src_step in dyn_slot_id)
+                        and (w_sc >= 32)
+                        and (w_sc % 4 == 0)
+                        and (not use_sm_row_csr)
+                    )
+                ):
+                    sc_chunk_body = f"""  {{
+    const int64_t dst_cnt = {dst_cnt_expr};
+    const int32_t n_csr_nodes = static_cast<int32_t>(ctx->sym_extents[{n_sid_csr}]);
+    const bool has_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_csr_nodes);
+    if (dst_cnt > 0 && n_csr_nodes >= 512) {{
+      const int32_t* d_rptr_csr = has_ext_csr
+          ? ctx->csr.d_row_ptr
+          : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);
+      const int32_t* d_rval_csr = has_ext_csr
+          ? nullptr
+          : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
+      {csr_chunk_launch_block}
+      if (!has_ext_csr) {{
+{seg_launch_skip_code}
+      }}
+    }} else if (dst_cnt > 0) {{
+{seg_launch_code}
+    }}
+  }}"""
+                elif sc_chunk_ok and can_seg_rscatter:
                     sc_chunk_body = f"  {{\n{seg_launch_code}\n  }}"
                 elif sc_chunk_ok and can_auto_csr_step:
                     sc_chunk_body = f"""  {{
