@@ -936,3 +936,37 @@ def test_nodelocal_block_grouped_nt_8col_and_vec4_i32_step_gen() -> None:
     # Wide (4, N, 64) BF16 step_gen emits vec4 uint2 store + 32-bit uidx4 fast-path.
     assert "const unsigned int uidx4 = static_cast<unsigned int>(idx4);" in src
     assert "union { __nv_bfloat16 v[4]; uint2 u; } out_u;" in src
+
+
+def test_bcast_a_batched_gemm_replaces_strided_batched_cublas() -> None:
+    """Verify dynamic-batch small broadcast-A contractions (B, K, N) with
+    node-invariant broadcast (B, M, K) emit the fused SMEM-cached
+    bcast_a_batched_gemm kernel instead of cublasGemmStridedBatchedEx."""
+    from dataclasses import replace
+
+    import numpy as np
+    from generative_compiler.tensor.ir import broadcast, tanh
+
+    tr = ArrayApiTracer()
+    a_static = tr.register_input("a_static", (9, 26), dtype="float32")
+    b_dyn = tr.register_input("b_dyn", (8, 26, 192), dtype="float32")
+    b_ax = replace(b_dyn.node.spec.indices[0], name="batch_n")
+    a_bcast = tanh(
+        broadcast(a_static.node, (b_ax, *a_static.node.spec.indices), (1, 2))
+    )
+    out = einsum("bmk,bkn->bmn", a_bcast, b_dyn.node)
+    prog = Program({"out": out})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    w_a = np.ones((9, 26), dtype=np.float32) * 0.5
+    for prec, pfx in (("bf16", "tm8b_"), ("fp32", "tm8f_")):
+        bundle = pack_cuda_resident_dynamic_bundle(
+            plan,
+            dynamic_axes={"b_dyn": {0: "N"}},
+            symbol_order=("N",),
+            weight_feeds={"a_static": w_a},
+            gemm_precision=prec,
+            prefix=pfx,
+        )
+        src = bundle.cuda_source
+        assert f"{pfx}lowp_bcast_a_batched_gemm<9, 192, 26," in src
+        assert "cublasGemmStridedBatchedEx(" not in src
