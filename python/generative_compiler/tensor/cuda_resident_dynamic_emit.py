@@ -2441,7 +2441,10 @@ def emit_cuda_resident_dynamic_source(
                 if (
                     st_src.virtual
                     or st_src.node.spec.dtype != "float32"
-                    or src_id in base_region_absorbed
+                    or (
+                        src_id in base_region_absorbed
+                        and src_id not in tile_gemm_hbm_keep
+                    )
                 ):
                     srcs_ok = False
                     break
@@ -2449,7 +2452,7 @@ def emit_cuda_resident_dynamic_source(
                     total_src_w += int(_sym_product(sym_shapes[src_id]).factor)
                 elif (
                     is_dynamic_step[src_id]
-                    and _leading_sym_axis(sym_shapes[src_id], reg_sym_ds) == 0
+                    and _leading_sym_axis(sym_shapes[src_id], reg_sym_ds) is not None
                 ):
                     total_src_w += int(_sym_product(sym_shapes[src_id]).factor)
                 else:
@@ -2548,6 +2551,232 @@ def emit_cuda_resident_dynamic_source(
                     no_inline_steps=support_backing_sources,
                 )
             )
+        # Barrier-aware NodeLocal output partitioning:
+        # When a multi-output NodeLocal region produces both tiny early outputs
+        # (<=16 floats) feeding an immediate cross-symbol reduction barrier
+        # (e.g. scatter_add / indexed_max / segment_sum) AND wide late outputs
+        # (>=64 floats) consumed strictly AFTER that reduction barrier, fusing
+        # both into one kernel hoists the wide outputs across the barrier and
+        # forces them out of post-barrier L2 chunking into full-size HBM buffers.
+        # Split such regions cleanly into an early pre-barrier slice and a late
+        # slice so ALAP phase scheduling sinks the wide outputs into L2 chunks.
+        _CROSS_RED_BARRIER_OPS = frozenset(
+            (
+                "runtime_indexed_scatter_add",
+                "runtime_indexed_max",
+                "runtime_segment_sum",
+                "runtime_cartesian_scatter_add",
+            )
+        )
+        _split_raw_cons: dict[int, set[int]] = {
+            idx_c: set() for idx_c in range(len(plan.steps))
+        }
+        _cross_red_steps: list[int] = []
+        for idx_c, st_c in enumerate(plan.steps):
+            if (
+                (st_c.virtual and idx_c not in csr_hbm_keep)
+                or idx_c in region_absorbed
+                or idx_c in uniform_constants
+            ):
+                continue
+            if st_c.node.op in _CROSS_RED_BARRIER_OPS:
+                _cross_red_steps.append(idx_c)
+            if idx_c in support_step_dep_overrides:
+                for ch_c in support_step_dep_overrides[idx_c]:
+                    if not plan.steps[ch_c].virtual:
+                        _split_raw_cons[ch_c].add(idx_c)
+                    else:
+                        for dv_c in (ch_c, *_collect_virtual_deps(plan, ch_c)):
+                            for ch_vc in plan.steps[dv_c].inputs:
+                                if not plan.steps[ch_vc].virtual:
+                                    _split_raw_cons[ch_vc].add(idx_c)
+            else:
+                for dv_c in (idx_c, *_collect_virtual_deps(plan, idx_c)):
+                    for ch_vc in plan.steps[dv_c].inputs:
+                        if not plan.steps[ch_vc].virtual:
+                            _split_raw_cons[ch_vc].add(idx_c)
+        for _tgr_s in tile_gemm_regions:
+            _split_raw_cons[_tgr_s.gemm1.in_step].add(_tgr_s.anchor_step)
+            for _ei_s in _tgr_s.pointwise.ext_inputs:
+                _split_raw_cons[_ei_s].add(_tgr_s.anchor_step)
+        for _out_s in output_step_set:
+            _split_raw_cons[_out_s].add(len(plan.steps))
+
+        if _cross_red_steps:
+            _partitioned_regions: list[_NodeLocalRegion] = []
+            for r in raw_regions:
+                if r.is_vec_ew or len(r.external_outputs) < 2 or len(r.steps) < 3:
+                    _partitioned_regions.append(r)
+                    continue
+                r_set = set(r.steps)
+                out_min_c: dict[int, int] = {}
+                for o_s in r.external_outputs:
+                    ext_cs = [c for c in _split_raw_cons[o_s] if c not in r_set]
+                    out_min_c[o_s] = min(ext_cs) if ext_cs else len(plan.steps)
+                lo_c = min(out_min_c.values())
+                hi_c = max(out_min_c.values())
+                # Find the earliest cross-symbol reduction barrier strictly separating
+                # tiny early outputs from wide late outputs.
+                chosen_barrier: int | None = None
+                for b_s in _cross_red_steps:
+                    if b_s <= r.steps[-1]:
+                        continue
+                    if b_s >= hi_c:
+                        break
+                    if b_s < lo_c:
+                        continue
+                    o_early = {o for o, mc in out_min_c.items() if mc <= b_s}
+                    o_late = {o for o, mc in out_min_c.items() if mc > b_s}
+                    if not o_early or not o_late:
+                        continue
+                    # Require at least one early output to directly feed this barrier.
+                    if not any(b_s in _split_raw_cons[o] for o in o_early):
+                        continue
+                    w_early = sum(
+                        int(_sym_product(sym_shapes[o]).factor) for o in o_early
+                    )
+                    w_late = sum(
+                        int(_sym_product(sym_shapes[o]).factor) for o in o_late
+                    )
+                    if w_early <= 16 and w_late >= 64:
+                        chosen_barrier = b_s
+                        break
+                if chosen_barrier is None:
+                    _partitioned_regions.append(r)
+                    continue
+                o_early = {o for o, mc in out_min_c.items() if mc <= chosen_barrier}
+                o_late = {o for o, mc in out_min_c.items() if mc > chosen_barrier}
+                # Compute internal backward closure of O_early within r_set.
+                s_early_set: set[int] = set(o_early)
+                stk_e = list(o_early)
+                while stk_e:
+                    cur_e = stk_e.pop()
+                    deps_e = (
+                        support_step_dep_overrides[cur_e]
+                        if cur_e in support_step_dep_overrides
+                        else (
+                            ch_e
+                            for dv_e in (cur_e, *_collect_virtual_deps(plan, cur_e))
+                            for ch_e in plan.steps[dv_e].inputs
+                            if not plan.steps[ch_e].virtual
+                        )
+                    )
+                    for ch_e in deps_e:
+                        if ch_e in r_set and ch_e not in s_early_set:
+                            s_early_set.add(ch_e)
+                            stk_e.append(ch_e)
+                s_late_steps = [s for s in r.steps if s not in s_early_set]
+                if not s_late_steps:
+                    _partitioned_regions.append(r)
+                    continue
+                # Any step in S_early consumed by S_late becomes a small external output
+                # of S_early; abort split if that interface is wide (> 16 floats).
+                s_shared: set[int] = set()
+                for s_l in s_late_steps:
+                    deps_l = (
+                        support_step_dep_overrides[s_l]
+                        if s_l in support_step_dep_overrides
+                        else (
+                            ch_l
+                            for dv_l in (s_l, *_collect_virtual_deps(plan, s_l))
+                            for ch_l in plan.steps[dv_l].inputs
+                            if not plan.steps[ch_l].virtual
+                        )
+                    )
+                    for ch_l in deps_l:
+                        if ch_l in s_early_set:
+                            s_shared.add(ch_l)
+                w_shared = sum(
+                    int(_sym_product(sym_shapes[s]).factor) for s in s_shared
+                )
+                if w_shared > 16:
+                    _partitioned_regions.append(r)
+                    continue
+                s_early_steps = [s for s in r.steps if s in s_early_set]
+                s_late_set = set(s_late_steps)
+
+                # Causal invariant: each NodeLocal region launches at its first step
+                # `sub[0]` in topological plan order. Reject the split if either
+                # sub-region depends on any non-virtual step produced at or after
+                # its own launch step `sub[0]` outside itself (which would read an
+                # uninitialized slot before its producer runs).
+                def _causal_sub_ok(sub_steps: list[int], sub_set: set[int]) -> bool:
+                    if not sub_steps:
+                        return True
+                    sub_start = sub_steps[0]
+                    for s_k in sub_steps:
+                        deps_k = (
+                            support_step_dep_overrides[s_k]
+                            if s_k in support_step_dep_overrides
+                            else (
+                                ch_k
+                                for dv_k in (s_k, *_collect_virtual_deps(plan, s_k))
+                                for ch_k in plan.steps[dv_k].inputs
+                                if not plan.steps[ch_k].virtual
+                            )
+                        )
+                        for ch_k in deps_k:
+                            if ch_k in sub_set:
+                                continue
+                            if (
+                                ch_k not in uniform_constants
+                                and plan.steps[ch_k].node.op
+                                not in ("input", "constant")
+                                and ch_k >= sub_start
+                            ):
+                                return False
+                    return True
+
+                if not (
+                    _causal_sub_ok(s_early_steps, s_early_set)
+                    and _causal_sub_ok(s_late_steps, s_late_set)
+                ):
+                    _partitioned_regions.append(r)
+                    continue
+                # Preserve every original external output belonging to each partition
+                # (including any o_late step pulled into s_early_set by shared deps),
+                # and only commit the split when wide outputs (>=64 floats) actually
+                # migrate into the post-barrier late partition.
+                ext_early = frozenset((r.external_outputs & s_early_set) | s_shared)
+                ext_late = frozenset(r.external_outputs & s_late_set)
+                w_late_eff = sum(
+                    int(_sym_product(sym_shapes[o]).factor) for o in ext_late
+                )
+                if not ext_late or w_late_eff < 64:
+                    _partitioned_regions.append(r)
+                    continue
+                # Keep each sub-group as a repacked NodeLocal region if it has >=2 steps
+                # (1-step scalar early groups fall back naturally to lightweight step_gen).
+                for sub_steps, sub_ext in (
+                    (s_early_steps, ext_early),
+                    (s_late_steps, ext_late),
+                ):
+                    if len(sub_steps) < 2:
+                        continue
+                    sub_offs, sub_smf, sub_al, sub_inl = _pack_smem_intervals(
+                        sub_steps,
+                        plan,
+                        sym_shapes,
+                        sub_ext,
+                        step_dep_overrides=support_step_dep_overrides or None,
+                        no_inline_steps=support_backing_sources,
+                    )
+                    _partitioned_regions.append(
+                        _NodeLocalRegion(
+                            region_id=0,
+                            steps=tuple(sub_steps),
+                            external_outputs=sub_ext,
+                            smem_offsets=sub_offs,
+                            smem_floats=sub_smf,
+                            is_vec_ew=False,
+                            vec_width=0,
+                            sym_name=r.sym_name,
+                            smem_aliases=sub_al,
+                            smem_inlines=sub_inl,
+                        )
+                    )
+            raw_regions = _partitioned_regions
+
         # Sort by first step and assign contiguous region_ids across all symbols.
         raw_regions.sort(key=lambda r: r.steps[0])
         node_regions = [
@@ -8697,16 +8926,20 @@ __global__ void __launch_bounds__(256) {kname}(
   }}"""
                 return ksrc, launch
 
-        # Derive per-block SMEM occupancy thresholds from the shared DFT CudaTargetInfo.
+        # Derive per-block SMEM occupancy thresholds from the shared CudaTargetInfo.
         # Prefer full 32-thread warp-per-atom (kNodeW=32) when wide steps (>=16) dominate
         # the region's work, otherwise fall back to kNodeW=8 (16 rows/block) so narrow
         # steps do not waste 75%+ of warp lanes.
+        smem_per_sm_nl = int(getattr(plan.target, "shared_memory_per_sm", 102400))
         max_static_smem = min(
             48128, int(getattr(plan.target, "shared_memory_per_block", 49152))
         )
-        # Keep per-block static SMEM <= 20 KB when choosing nodes_per_blk so at
-        # least 4-5 blocks fit concurrently per SM on modern GPUs.
-        target_smem_blk = min(20480, max_static_smem)
+        nl_target_ctas = min(
+            5, max(1, int(getattr(plan.target, "maximum_blocks_per_sm", 16)))
+        )
+        # Keep per-block static SMEM within `shared_memory_per_sm // nl_target_ctas`
+        # so multi-CTA residency is sustained across SM generations.
+        target_smem_blk = min(smem_per_sm_nl // nl_target_ctas, max_static_smem)
         opt_stage_smem_blk = target_smem_blk
         smem_f = max(4, reg.smem_floats)
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
@@ -8747,6 +8980,27 @@ __global__ void __launch_bounds__(256) {kname}(
                     for ax in axes_r
                 )
 
+            def _is_identity_view_step(st_idx: int) -> bool:
+                """Return True if virtual/alias step preserves exact flat lane index ``j``."""
+                st_v = plan.steps[st_idx]
+                op_v = st_v.node.op
+                if op_v in _LANE_PRES_OPS:
+                    return True
+                if op_v == "broadcast" and len(st_v.inputs) == 1:
+                    return _sym_product(sym_shapes[st_idx]) == _sym_product(
+                        sym_shapes[st_v.inputs[0]]
+                    )
+                if op_v == "transpose" and len(st_v.inputs) == 1:
+                    in_sh_t = sym_shapes[st_v.inputs[0]]
+                    axes_t = tuple(int(a) for a in st_v.node.attrs.get("axes", ()))
+                    non_unit_t = [
+                        a
+                        for a in axes_t
+                        if not (in_sh_t[a].is_static and in_sh_t[a].factor == 1)
+                    ]
+                    return non_unit_t == sorted(non_unit_t)
+                return False
+
             for u_c in active_eval_steps:
                 u_op = plan.steps[u_c].node.op
                 u_pres = u_op in _LANE_PRES_OPS or _is_unit_extent_reduce(u_c)
@@ -8767,9 +9021,7 @@ __global__ void __launch_bounds__(256) {kname}(
                             or ch_u in reg.smem_inlines
                             or ch_u in reg.smem_aliases
                         ):
-                            ch_pres = pres_ok and (
-                                plan.steps[ch_u].node.op in _LANE_PRES_OPS
-                            )
+                            ch_pres = pres_ok and _is_identity_view_step(ch_u)
                             stack_u.append((ch_u, ch_pres))
             reg_budget_floats = 24
             used_reg_floats = 0
@@ -9149,6 +9401,63 @@ __global__ void __launch_bounds__(256) {kname}(
                 ) * est_nodes_per_blk * 4 <= stage_smem_limit:
                     staged_einsum_inputs[ch_st] = stage_cursor
                     stage_cursor += aligned_w
+        # Also stage external dynamic tensors on `reg_sym` that are read multiple
+        # times or along strided non-innermost reduction axes inside `reduce` steps
+        # (e.g. left+right contractions of a per-edge matrix `(E, M, N)`), turning
+        # repeated / stride-N uncoalesced half-warp HBM reads into one coalesced
+        # 32-lane preload within the current occupancy tier's SMEM headroom.
+        _red_ext_uses: dict[int, int] = {}
+        _red_ext_strided: set[int] = set()
+        for s_st in active_eval_steps:
+            nd_st = plan.steps[s_st].node
+            if nd_st.op != "reduce" or nd_st.spec.dtype != "float32":
+                continue
+            out_inner_st = int(_sym_product(sym_shapes[s_st]).factor)
+            red_axes_st = tuple(int(a) for a in nd_st.attrs.get("axes", ()))
+            in_sh_st = sym_shapes[plan.steps[s_st].inputs[0]]
+            is_strided_red = (
+                out_inner_st < 32
+                and bool(red_axes_st)
+                and any(ax < len(in_sh_st) - 1 for ax in red_axes_st)
+            )
+            _r_seen: set[int] = set()
+            _r_stk = [s_st]
+            _r_found: set[int] = set()
+            while _r_stk:
+                _rc = _r_stk.pop()
+                if _rc in _r_seen:
+                    continue
+                _r_seen.add(_rc)
+                _rc_st = plan.steps[_rc]
+                for _rp, _rch in enumerate(_rc_st.inputs):
+                    if _rp == 0 and _rc_st.node.op == "runtime_indexed_select":
+                        continue
+                    if _rch in ext_in_steps and not plan.steps[_rch].virtual:
+                        _r_found.add(_rch)
+                    elif plan.steps[_rch].virtual:
+                        _r_stk.append(_rch)
+            for _rch in _r_found:
+                _red_ext_uses[_rch] = _red_ext_uses.get(_rch, 0) + 1
+                if is_strided_red:
+                    _red_ext_strided.add(_rch)
+        for ch_st in sorted(_red_ext_uses):
+            if (
+                ch_st in staged_einsum_inputs
+                or ch_st in eff_smem_offsets
+                or ch_st not in dyn_slot_id
+                or plan.steps[ch_st].node.spec.dtype != "float32"
+                or _leading_sym_axis(sym_shapes[ch_st], reg_sym) != 0
+            ):
+                continue
+            ch_w = int(_sym_product(sym_shapes[ch_st]).factor)
+            if ch_w < 32 or ch_w > 384:
+                continue
+            if _red_ext_uses[ch_st] < 2 and ch_st not in _red_ext_strided:
+                continue
+            aligned_w = (ch_w + 3) & ~3
+            if (stage_cursor + aligned_w) * est_nodes_per_blk * 4 <= stage_smem_limit:
+                staged_einsum_inputs[ch_st] = stage_cursor
+                stage_cursor += aligned_w
         if staged_einsum_inputs:
             smem_f = stage_cursor
             eff_smem_offsets.update(staged_einsum_inputs)
@@ -13582,6 +13891,7 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                 use_warp_csr_sc = 1 <= w_sc <= 8
                 can_vec4_csr = False
                 can_vec2_csr = False
+                can_f32_vec4_csr = False
                 if use_warp_csr_sc:
                     k_sub_w = 32 // w_sc
                     k_active = k_sub_w * w_sc
@@ -13767,24 +14077,45 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   else ({dst_ptr_dev})[tid] = acc;
 }}
 """)
-                    can_vec4_csr = (
+                    # Unwrap zero-copy virtual reshape/stop_gradient views so
+                    # contiguous BF16/FP16 or FP32 buffers (e.g. `(E, 4, 32) -> (E, 128)`)
+                    # qualify for lock-free vectorized `uint2`/`float4` CSR reduction.
+                    src_csr_base = src_step
+                    while (
+                        plan.steps[src_csr_base].virtual
+                        and plan.steps[src_csr_base].node.op
+                        in ("reshape", "stop_gradient")
+                        and len(plan.steps[src_csr_base].inputs) == 1
+                    ):
+                        src_csr_base = plan.steps[src_csr_base].inputs[0]
+                    src_csr_flat_ok = (
                         (not is_max)
                         and dtype == "float32"
-                        and (src_step in fp16_dyn_steps)
-                        and (not plan.steps[src_step].virtual)
-                        and (src_step in dyn_slot_id)
+                        and (not plan.steps[src_csr_base].virtual)
+                        and (src_csr_base in dyn_slot_id)
+                        and (plan.steps[src_csr_base].node.spec.dtype == "float32")
+                        and (_sym_product(sym_shapes[src_csr_base]) == src_total)
+                    )
+                    can_vec4_csr = (
+                        src_csr_flat_ok
+                        and (src_csr_base in fp16_dyn_steps)
                         and (w_sc >= 128)
                         and (w_sc % 4 == 0)
                     )
                     can_vec2_csr = (
                         (not can_vec4_csr)
-                        and (not is_max)
-                        and dtype == "float32"
-                        and (src_step in fp16_dyn_steps)
-                        and (not plan.steps[src_step].virtual)
-                        and (src_step in dyn_slot_id)
+                        and src_csr_flat_ok
+                        and (src_csr_base in fp16_dyn_steps)
                         and (w_sc >= 32)
                         and (w_sc % 2 == 0)
+                    )
+                    can_f32_vec4_csr = (
+                        (not can_vec4_csr)
+                        and (not can_vec2_csr)
+                        and src_csr_flat_ok
+                        and (src_csr_base not in fp16_dyn_steps)
+                        and (w_sc >= 32)
+                        and (w_sc % 4 == 0)
                     )
                     lowp2_ty_vc = "__nv_bfloat162" if use_bf16_gemm else "__half2"
                     lowp2_f2_vc = (
@@ -13793,7 +14124,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                     if can_vec4_csr:
                         csr_v4_kname = f"{csr_kname}_v4"
                         kw4_sc = w_sc // 4
-                        src_sl_v4 = dyn_slot_id[src_step]
+                        src_sl_v4 = dyn_slot_id[src_csr_base]
                         kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {csr_v4_kname}(
     int32_t n_nodes,
@@ -13846,7 +14177,7 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
                     elif can_vec2_csr:
                         csr_v2_kname = f"{csr_kname}_v2"
                         kw2_sc = w_sc // 2
-                        src_sl_v2 = dyn_slot_id[src_step]
+                        src_sl_v2 = dyn_slot_id[src_csr_base]
                         kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {csr_v2_kname}(
     int32_t n_nodes,
@@ -13895,6 +14226,57 @@ __global__ void __launch_bounds__(256) {csr_v2_kname}(
         {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
                         csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw2_sc}LL + 255LL) / 256LL);
         {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                    elif can_f32_vec4_csr:
+                        csr_f4_kname = f"{csr_kname}_f4"
+                        kw4_sc = w_sc // 4
+                        src_sl_f4 = dyn_slot_id[src_csr_base]
+                        kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {csr_f4_kname}(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_csr_valid,
+    int32_t edge_beg,
+    int32_t edge_end,
+    int accum_only,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
+  constexpr int64_t kW4 = {kw4_sc}LL;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total4 = static_cast<int64_t>(n_nodes) * kW4;
+  if (tid >= total4) return;
+  const int32_t row = static_cast<int32_t>(tid / kW4);
+  const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
+  int32_t beg = __ldg(d_row_ptr + row);
+  int32_t end = __ldg(d_row_ptr + row + 1);
+  if (accum_only) {{
+    if (beg < edge_beg) beg = edge_beg;
+    if (end > edge_end) end = edge_end;
+    if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }}
+  const float4* __restrict__ sp = reinterpret_cast<const float4*>(dyn_arena + dyn_off_{src_sl_f4}) + col4;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (int32_t e = beg; e < end; ++e) {{
+    const float4 v = __ldg(sp + static_cast<int64_t>(e) * kW4);
+    a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
+  }}
+  float4* __restrict__ dp = reinterpret_cast<float4*>({dst_ptr_dev});
+  if (accum_only) {{
+    float4 cur = dp[tid];
+    cur.x += a0; cur.y += a1; cur.z += a2; cur.w += a3;
+    dp[tid] = cur;
+  }} else {{
+    dp[tid] = make_float4(a0, a1, a2, a3);
+  }}
+}}
+""")
+                        csr_wide_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                        csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
                     else:
                         csr_wide_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
@@ -14045,7 +14427,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     and can_seg_rscatter
                     and can_auto_csr_step
                     and (not use_warp_csr_sc)
-                    and (can_vec4_csr or can_vec2_csr)
+                    and (can_vec4_csr or can_vec2_csr or can_f32_vec4_csr)
                 ):
                     sc_chunk_body = f"""  {{
     const int64_t dst_cnt = {dst_cnt_expr};

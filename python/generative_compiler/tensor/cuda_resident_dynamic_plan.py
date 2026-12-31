@@ -1076,7 +1076,7 @@ def _is_pure_vec_ew_step(
         if nd.spec.dtype not in ("float32", "bool", "int32", "int64"):
             return False
         if nd.op == "runtime_indexed_select":
-            if _leading_sym_axis(sym_shapes[idx], node_sym) != 0:
+            if _leading_sym_axis(sym_shapes[idx], node_sym) is None:
                 return False
             src_step_sel = st.inputs[0]
             src_s = sym_shapes[src_step_sel]
@@ -1106,26 +1106,31 @@ def _is_pure_vec_ew_step(
             src_s = sym_shapes[ch]
             ranges_s = nd.attrs["ranges"]
             src_nd_shape = plan.steps[ch].node.spec.shape
+            sym_ax_sl = _leading_sym_axis(src_s, node_sym)
             if (
-                len(ranges_s) < 2
-                or _leading_sym_axis(src_s, node_sym) != 0
-                or not all(d.is_static for d in src_s[1:])
-                or ranges_s[0] != (0, src_nd_shape[0])
+                sym_ax_sl is None
+                or len(ranges_s) <= sym_ax_sl + 1
+                or not all(d.is_static for d in src_s[sym_ax_sl + 1 :])
                 or any(
-                    ranges_s[k] != (0, src_nd_shape[k]) for k in range(2, len(ranges_s))
+                    ranges_s[k] != (0, src_nd_shape[k]) for k in range(sym_ax_sl + 1)
+                )
+                or any(
+                    ranges_s[k] != (0, src_nd_shape[k])
+                    for k in range(sym_ax_sl + 2, len(ranges_s))
                 )
             ):
                 return False
             continue
         if nd.op == "concat":
             ax_c = int(nd.attrs["axis"])
-            if ax_c < 1:
+            sym_ax_cc = _leading_sym_axis(sym_shapes[idx], node_sym)
+            if sym_ax_cc is None or ax_c <= sym_ax_cc:
                 return False
             for ch in st.inputs:
                 cs = sym_shapes[ch]
                 if (
-                    _leading_sym_axis(cs, node_sym) != 0
-                    or not all(d.is_static for d in cs[1:])
+                    _leading_sym_axis(cs, node_sym) != sym_ax_cc
+                    or not all(d.is_static for d in cs[sym_ax_cc + 1 :])
                     or not cs[ax_c].is_static
                 ):
                     return False
