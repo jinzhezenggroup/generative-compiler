@@ -1149,6 +1149,8 @@ def _pack_smem_intervals(
     external_outputs: frozenset[int],
     *,
     align: int = 4,
+    step_dep_overrides: typing.Mapping[int, tuple[int, ...]] | None = None,
+    no_inline_steps: frozenset[int] = frozenset(),
 ) -> tuple[dict[int, int], int, frozenset[int], frozenset[int]]:
     """Greedy first-fit interval packer for per-node SMEM float slots.
 
@@ -1157,20 +1159,34 @@ def _pack_smem_intervals(
     steps directly into their consumers' SMEM read expressions.
     """
     last_pos = {s: idx for idx, s in enumerate(steps)}
+
+    def _eff_nonvirt_inputs(step_i: int) -> tuple[int, ...]:
+        if step_dep_overrides and step_i in step_dep_overrides:
+            out_d: list[int] = []
+            for ch in step_dep_overrides[step_i]:
+                if not plan.steps[ch].virtual:
+                    out_d.append(ch)
+                else:
+                    for dv in (ch, *_collect_virtual_deps(plan, ch)):
+                        for ch_v in plan.steps[dv].inputs:
+                            if not plan.steps[ch_v].virtual:
+                                out_d.append(ch_v)
+            return tuple(out_d)
+        out_d = []
+        for d in (step_i, *_collect_virtual_deps(plan, step_i)):
+            for ch in plan.steps[d].inputs:
+                if not plan.steps[ch].virtual:
+                    out_d.append(ch)
+        return tuple(out_d)
+
     # Count direct/virtual-mediated uses of every step inside `steps`.
     use_count: dict[int, int] = {s: 0 for s in steps}
     for s in steps:
-        deps = [s, *_collect_virtual_deps(plan, s)]
         seen_in_s: set[int] = set()
-        for d in deps:
-            for ch in plan.steps[d].inputs:
-                if (
-                    not plan.steps[ch].virtual
-                    and ch in last_pos
-                    and ch not in seen_in_s
-                ):
-                    seen_in_s.add(ch)
-                    use_count[ch] += 1
+        for ch in _eff_nonvirt_inputs(s):
+            if ch in last_pos and ch not in seen_in_s:
+                seen_in_s.add(ch)
+                use_count[ch] += 1
 
     # Identify zero-copy reshape/stop_gradient aliases and inlineable pure index-view
     # (transpose/reshape/slice/broadcast/stop_gradient), single-use contiguous-slice
@@ -1216,10 +1232,9 @@ def _pack_smem_intervals(
     # Track direct consumers inside `steps` for safe single-use gather inlining.
     single_consumer_map: dict[int, int] = {}
     for s_c in steps:
-        for d_c in (s_c, *_collect_virtual_deps(plan, s_c)):
-            for ch_c in plan.steps[d_c].inputs:
-                if not plan.steps[ch_c].virtual and ch_c in last_pos:
-                    single_consumer_map[ch_c] = s_c
+        for ch_c in _eff_nonvirt_inputs(s_c):
+            if ch_c in last_pos:
+                single_consumer_map[ch_c] = s_c
 
     inline_gather_consumer_ops = frozenset(
         (
@@ -1246,7 +1261,7 @@ def _pack_smem_intervals(
     alias_root: dict[int, int] = {}
     inline_steps: set[int] = set()
     for s in steps:
-        if s in external_outputs:
+        if s in external_outputs or s in no_inline_steps:
             continue
         st = plan.steps[s]
         op = st.node.op
@@ -1297,15 +1312,14 @@ def _pack_smem_intervals(
             if cur in visited:
                 continue
             visited.add(cur)
-            for d in (cur, *_collect_virtual_deps(plan, cur)):
-                for ch in plan.steps[d].inputs:
-                    if plan.steps[ch].virtual or ch not in last_pos:
-                        continue
-                    if ch in inline_steps:
-                        stack.append(ch)
-                    else:
-                        r = alias_root.get(ch, ch)
-                        internal_last[r] = max(internal_last.get(r, 0), pos)
+            for ch in _eff_nonvirt_inputs(cur):
+                if ch not in last_pos:
+                    continue
+                if ch in inline_steps:
+                    stack.append(ch)
+                else:
+                    r = alias_root.get(ch, ch)
+                    internal_last[r] = max(internal_last.get(r, 0), pos)
 
     for pos, s in enumerate(steps):
         if s in alias_root or s in inline_steps:
@@ -1364,6 +1378,8 @@ def _plan_node_local_regions(
     force_materialize: frozenset[int] = frozenset(),
     absorbed_boundary_inputs: frozenset[int] | None = None,
     max_smem_floats: int = 2560,
+    step_dep_overrides: typing.Mapping[int, tuple[int, ...]] | None = None,
+    no_inline_steps: frozenset[int] = frozenset(),
 ) -> list[_NodeLocalRegion]:
     """Partition maximal contiguous node-local step chains into fused GPU regions."""
     eligible = [
@@ -1384,10 +1400,20 @@ def _plan_node_local_regions(
             or i in uniform_constants
         ):
             continue
-        for d in (i, *_collect_virtual_deps(plan, i)):
-            for ch in plan.steps[d].inputs:
+        if step_dep_overrides and i in step_dep_overrides:
+            for ch in step_dep_overrides[i]:
                 if not plan.steps[ch].virtual:
                     consumers[ch].add(i)
+                else:
+                    for dv in (ch, *_collect_virtual_deps(plan, ch)):
+                        for ch_v in plan.steps[dv].inputs:
+                            if not plan.steps[ch_v].virtual:
+                                consumers[ch_v].add(i)
+        else:
+            for d in (i, *_collect_virtual_deps(plan, i)):
+                for ch in plan.steps[d].inputs:
+                    if not plan.steps[ch].virtual:
+                        consumers[ch].add(i)
 
     # Mark externally-consumed steps (model outputs, forced-materialized boundary
     # tensors, and live inputs of absorbed subgraphs). When the caller provides
@@ -1479,7 +1505,12 @@ def _plan_node_local_regions(
                     or any(u not in cand_set for u in consumers[s])
                 )
                 _, smem_sz, _, _ = _pack_smem_intervals(
-                    cand, plan, sym_shapes, cand_ext
+                    cand,
+                    plan,
+                    sym_shapes,
+                    cand_ext,
+                    step_dep_overrides=step_dep_overrides,
+                    no_inline_steps=no_inline_steps,
                 )
                 if smem_sz > max_smem_floats:
                     break
@@ -1530,7 +1561,14 @@ def _plan_node_local_regions(
                 )
             else:
                 smem_offs, smem_floats, smem_aliases, smem_inlines = (
-                    _pack_smem_intervals(grp, plan, sym_shapes, ext_out)
+                    _pack_smem_intervals(
+                        grp,
+                        plan,
+                        sym_shapes,
+                        ext_out,
+                        step_dep_overrides=step_dep_overrides,
+                        no_inline_steps=no_inline_steps,
+                    )
                 )
                 regions.append(
                     _NodeLocalRegion(

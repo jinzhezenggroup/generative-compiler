@@ -415,11 +415,14 @@ def test_structural_sparsity_unrolled_path_b_and_one_elision() -> None:
         prefix="tc2_",
     )
     src = bundle.cuda_source
-    assert "float b_col[4];" in src
-    # Row 0 has a single provable 1.0 at bk=0 -> direct copy with no multiply.
-    assert "float ein_acc = b_col[0];" in src
-    # Sparse unrolled Path B skips the dense bk inner loop.
+    # StaticSupport automatically discovers the disjoint (1x1) + (3x3) blocks,
+    # reads directly from r9 without assembling the dense (E, 4, 4) matrix,
+    # and elides the multiply by 1.0 in row 0.
+    assert "float b_blk[1];" in src
+    assert "float b_blk[3];" in src
+    assert "float ein_acc = b_blk[0];" in src
     assert "for (unsigned int am = 0; am < 4u; ++am)" not in src
+    assert "sm_all[kNodesPerBlk][4];" in src
 
 
 def test_backward_demand_mask_elides_dead_nt_dot_products() -> None:
@@ -970,3 +973,185 @@ def test_bcast_a_batched_gemm_replaces_strided_batched_cublas() -> None:
         src = bundle.cuda_source
         assert f"{pfx}lowp_bcast_a_batched_gemm<9, 192, 26," in src
         assert "cublasGemmStridedBatchedEx(" not in src
+
+
+def test_static_support_permuted_blocks_and_direct_elision() -> None:
+    """StaticSupport discovers permuted bipartite connected blocks and elides
+    intermediate concat/gather assembly buffers completely."""
+    tr = ArrayApiTracer()
+    r9 = tr.register_input("r9", (16, 9), dtype="float32")
+    d6 = tr.register_input("d6", (16, 6), dtype="float32")
+    x = tr.register_input("x", (16, 6, 32), dtype="float32")
+    one_col = tr.ones((16, 1), dtype="float32")
+    zero_col = tr.zeros((16, 1), dtype="float32")
+    pool = tr.concat([one_col, r9, d6, zero_col], axis=1)  # (E, 17)
+    # Permuted block-diagonal (5, 6):
+    #   row 0 -> col 0 (const 1)
+    #   rows {1, 3, 4} -> cols {1, 2, 3} (from r9)
+    #   row 2 -> cols {4, 5} (from d6)
+    z = 16
+    lut = (
+        0,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        1,
+        2,
+        3,
+        z,
+        z,
+        z,
+        z,
+        z,
+        z,
+        10,
+        11,
+        z,
+        4,
+        5,
+        6,
+        z,
+        z,
+        z,
+        7,
+        8,
+        9,
+        z,
+        z,
+    )
+    a_mat = tr.reshape(tr.take(pool, lut, axis=1), (16, 5, 6))
+    y = einsum("eij,ejc->eic", a_mat.node, x.node)
+    prog = Program({"y": y})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"r9": {0: "E"}, "d6": {0: "E"}, "x": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        prefix="tss_",
+    )
+    src = bundle.cuda_source
+    assert "float b_blk[1];" in src
+    assert "float b_blk[3];" in src
+    assert "float b_blk[2];" in src
+    assert "float ein_acc = b_blk[0];" in src
+    # Dense 30-element gather and 17-element concat must be completely elided.
+    assert "cc_root" not in src
+    assert "sm_all[kNodesPerBlk][4];" in src
+
+
+def test_compact_static_linear_chains_eliminates_wide_scatter_graph() -> None:
+    """compact_static_linear_chains collapses wide multi-source scatter_add + add +
+    transpose + indexed_gather chains into direct compact gathers with exact parity."""
+    import numpy as np
+    from generative_compiler.tensor.interpreter import execute
+    from generative_compiler.tensor.ir import (
+        add,
+        indexed_gather,
+        reshape,
+        scatter_add,
+        transpose,
+    )
+    from generative_compiler.tensor.static_support import compact_static_linear_chains
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    g1 = tr.register_input("g1", (8, 4, 3), dtype="float32")
+    g2 = tr.register_input("g2", (8, 3, 4), dtype="float32")
+    # Scatter both into a wide (8, 4, 4) matrix, transpose g1, sum, flatten to (8, 16),
+    # and gather two compact 4-element slices (disjoint blocks).
+    idx4_a = Index("m4a", IndexSpace("m4a", "matrix", 4))
+    idx4_b = Index("m4b", IndexSpace("m4b", "matrix", 4))
+    s1 = scatter_add(g1.node, 2, (0, 2, 3), idx4_b)  # (8, 4, 4)
+    s1_t = transpose(s1, (0, 2, 1))
+    s2 = scatter_add(g2.node, 1, (0, 2, 3), idx4_a)  # (8, 4, 4)
+    s2_r = reshape(s2, s1_t.spec.indices)
+    tot = add(s1_t, s2_r)
+    flat = reshape(
+        tot,
+        (tot.spec.indices[0], Index("f16", IndexSpace("f16", "matrix", 16))),
+    )
+    out_a = indexed_gather(
+        flat, 1, (0, 2, 8, 10), Index("oa", IndexSpace("oa", "matrix", 4))
+    )
+    out_b = indexed_gather(
+        flat, 1, (3, 11, 12, 15), Index("ob", IndexSpace("ob", "matrix", 4))
+    )
+    prog = Program({"out_a": out_a, "out_b": out_b})
+    compacted = compact_static_linear_chains(
+        prog,
+        dynamic_axes={"g1": {0: "E"}, "g2": {0: "E"}},
+        weight_feeds={},
+    )
+    # Wide (8, 4, 4) / (8, 16) intermediate must be eliminated completely.
+    assert all(
+        (int(nd.spec.shape[1]) if len(nd.spec.shape) >= 2 else 0) < 16
+        for nd in compacted.nodes
+        if nd.op in ("add", "transpose")
+    )
+    rng = np.random.default_rng(7)
+    feeds = {
+        "g1": rng.standard_normal((8, 4, 3)).astype(np.float32),
+        "g2": rng.standard_normal((8, 3, 4)).astype(np.float32),
+    }
+    ref = execute(prog, feeds)
+    got = execute(compacted, feeds)
+    np.testing.assert_allclose(
+        got.outputs["out_a"], ref.outputs["out_a"], rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        got.outputs["out_b"], ref.outputs["out_b"], rtol=1e-6, atol=1e-6
+    )
+
+
+def test_static_map_fold_and_direct_sparse_contraction_end_to_end() -> None:
+    """compile_dynamic_program folds compile-time static-map runtime_indexed_scatter_add
+    into static scatter_add, cancels transposes, and elides the dense scattered matrix
+    via StaticSupport direct contraction."""
+    import numpy as np
+    from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+    from generative_compiler.tensor.ir import (
+        reshape,
+        runtime_indexed_scatter_add,
+        transpose,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    vals = tr.register_input("vals", (16, 6), dtype="float32")
+    x = tr.register_input("x", (16, 4, 32), dtype="float32")
+    map_idx = tr.register_input("map_idx", (6,), dtype="int64")
+    # Replicate transpose(E, 6) -> (6, E) -> runtime_indexed_scatter_add(4*4=16) -> transpose(E, 16) -> (E, 4, 4)
+    v_t = transpose(vals.node, (1, 0))
+    sc = runtime_indexed_scatter_add(
+        v_t,
+        ((0, map_idx.node),),
+        (Index("m16", IndexSpace("m16", "matrix", 16)), v_t.spec.indices[1]),
+    )
+    a_mat = reshape(
+        transpose(sc, (1, 0)),
+        (
+            vals.node.spec.indices[0],
+            Index("r4", x.node.spec.indices[1].space),
+            x.node.spec.indices[1],
+        ),
+    )
+    y = einsum("eij,ejc->eic", a_mat, x.node)
+    prog = Program({"y": y})
+    bundle = compile_dynamic_program(
+        prog,
+        dynamic_axes={"vals": {0: "E"}, "x": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={"map_idx": np.array([0, 4, 1, 5, 10, 15], dtype=np.int64)},
+        target=TARGET_SM120,
+        prefix="tsm_",
+    )
+    src = bundle.cuda_source
+    # No runtime atomic scatter kernel, and block-diagonal (2x2)+(1x1)+(1x1) discovered!
+    assert "_rscatter" not in src
+    assert "float b_blk[2];" in src
+    assert "float b_blk[1];" in src
+    assert "sm_all[kNodesPerBlk][4];" in src
