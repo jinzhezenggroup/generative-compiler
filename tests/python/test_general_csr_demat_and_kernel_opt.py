@@ -455,3 +455,106 @@ def test_backward_demand_mask_elides_dead_nt_dot_products() -> None:
     assert "static constexpr uint8_t kBns[1] = {2};" in src
     assert "static constexpr uint8_t kBns[1] = {3};" in src
     assert "float b_reg[" not in src
+
+
+def test_dynk_gemm_b_operand_concat_prologue_fusion() -> None:
+    """Single-consumer concat pointwise producer fuses directly into the SMEM
+    tile loader of a single-tile dynamic-K GEMM in both BF16 and FP32 modes."""
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 16), dtype="float32")
+    g = tr.register_input("g", (16, 32), dtype="float32")
+    h = tr.register_input("h", (16, 64), dtype="float32")
+    h0 = h[:, :32]
+    h1 = h[:, 32:]
+    sig = tr.divide(1.0, tr.add(1.0, tr.exp(tr.negative(h0))))
+    d0 = tr.multiply(tr.multiply(g, h1), sig)
+    d1 = tr.multiply(tr.multiply(g, h0), sig)
+    b_cat = tr.concat([d0, d1], axis=1)
+    dw = einsum("em,en->mn", x.node, b_cat.node)
+    prog = Program({"dw": dw})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    for prec in ("bf16", "fp32"):
+        bundle = pack_cuda_resident_dynamic_bundle(
+            plan,
+            dynamic_axes={"x": {0: "E"}, "g": {0: "E"}, "h": {0: "E"}},
+            symbol_order=("E",),
+            weight_feeds={},
+            gemm_precision=prec,
+            prefix="td1_",
+        )
+        src = bundle.cuda_source
+        assert "td1_dynk_gemm_tn_pro_" in src
+        assert "td1_nodelocal_r" not in src
+        zero_slots = [
+            sl
+            for sl in bundle.manifest["workspace_layout"]["dyn_slots"]
+            if sl["bytes_per_unit"] == 0
+        ]
+        assert len(zero_slots) >= 1
+
+
+def test_dynk_gemm_concat_b2_a_prologue_and_partial_detachment() -> None:
+    """Tests both (a) single-output vec_ew A-operand prologue into 2-slice
+    concat-split `_b2` dynamic-K GEMM and (b) bandwidth-profitable partial
+    output detachment from a multi-output region (reusing materialized sibling
+    outputs without recomputing transcendentals)."""
+    # (a) Single-output vec_ew A-prologue into A^T @ concat(B0, B1)
+    tr_a = ArrayApiTracer()
+    h = tr_a.register_input("h", (16, 64), dtype="float32")
+    b0 = tr_a.register_input("b0", (16, 32), dtype="float32")
+    b1 = tr_a.register_input("b1", (16, 32), dtype="float32")
+    h0 = h[:, :32]
+    h1 = h[:, 32:]
+    sig = tr_a.divide(1.0, tr_a.add(1.0, tr_a.exp(tr_a.negative(h0))))
+    act = tr_a.multiply(tr_a.multiply(h0, sig), h1)
+    b_all = tr_a.concat([b0, b1], axis=1)
+    dw_a = einsum("em,en->mn", act.node, b_all.node)
+    prog_a = Program({"dw": dw_a})
+    plan_a = plan_cuda(prog_a, TARGET_SM120, schedule=SCHED)
+    bundle_a = pack_cuda_resident_dynamic_bundle(
+        plan_a,
+        dynamic_axes={"h": {0: "E"}, "b0": {0: "E"}, "b1": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="td2_",
+    )
+    assert "td2_dynk_gemm_tn_b2_pro_" in bundle_a.cuda_source
+    assert "td2_nodelocal_r" not in bundle_a.cuda_source
+
+    # (b) Multi-output region: `sig` stays materialized as an external output,
+    # while `b_cat` (width 64) detaches into a zero-expf dynK prologue reading `sig`.
+    tr_b = ArrayApiTracer()
+    x_b = tr_b.register_input("x", (16, 32), dtype="float32")
+    g_b = tr_b.register_input("g", (16, 32), dtype="float32")
+    h_b = tr_b.register_input("h", (16, 64), dtype="float32")
+    h0_b = h_b[:, :32]
+    h1_b = h_b[:, 32:]
+    sig_b = tr_b.divide(1.0, tr_b.add(1.0, tr_b.exp(tr_b.negative(h0_b))))
+    d0_b = tr_b.multiply(tr_b.multiply(g_b, h1_b), sig_b)
+    d1_b = tr_b.multiply(tr_b.multiply(g_b, h0_b), sig_b)
+    b_cat_b = tr_b.concat([d0_b, d1_b], axis=1)
+    dw_b = einsum("em,en->mn", x_b.node, b_cat_b.node)
+    prog_b = Program({"sig": sig_b.node, "dw": dw_b})
+    plan_b = plan_cuda(prog_b, TARGET_SM120, schedule=SCHED)
+    bundle_b = pack_cuda_resident_dynamic_bundle(
+        plan_b,
+        dynamic_axes={"x": {0: "E"}, "g": {0: "E"}, "h": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="fp32",
+        prefix="td3_",
+    )
+    src_b = bundle_b.cuda_source
+    assert "td3_dynk_gemm_tn_pro_" in src_b
+    # Producer region remains for `sig`, while detached `b_cat` prologue avoids expf.
+    assert "td3_nodelocal_r" in src_b
+    pro_idx = src_b.index("td3_dynk_gemm_tn_pro_")
+    pro_body = src_b[pro_idx : src_b.index("\n}\n", pro_idx)]
+    assert "__expf" not in pro_body
+    zero_slots_b = [
+        sl
+        for sl in bundle_b.manifest["workspace_layout"]["dyn_slots"]
+        if sl["bytes_per_unit"] == 0
+    ]
+    assert len(zero_slots_b) >= 1
