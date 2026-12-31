@@ -47,6 +47,10 @@ from ._cuda_dynamic.nodelocal_inline_mma import (
     emit_inline_mma_step_code,
     match_inline_mma_gemms,
 )
+from ._cuda_dynamic.run_grouped_mma import (
+    RunGroupedMmaBudget,
+    emit_run_grouped_mma_helpers,
+)
 from ._cuda_dynamic.tile_gemm_fusion import (
     TileCrossGemmRegion,
     emit_tile_cross_gemm_helpers,
@@ -7985,9 +7989,111 @@ __global__ void __launch_bounds__(256) {kname}(
         if mlp_load_stmts:
             load_time_stmts.append(mlp_load_stmts)
 
-    if tile_gemm_regions or inline_mma_absorbed:
+    rgg_mma_budget = RunGroupedMmaBudget.from_target(plan.target)
+    rgg_mma_configs: dict[int, tuple[int, int, int, bool]] = {}
+    single_mma_configs: dict[int, tuple[int, int, int, bool]] = {}
+    _rgg_idx_targets = set((index_target_symbols or {}).values())
+    if use_lowp_gemm and rgg_mma_budget.supported:
+        for _rgg_i, _rgg_obj in run_grouped_gemms.items():
+            if plan.steps[_rgg_i].node.spec.dtype != "float32":
+                continue
+            if (
+                _rgg_obj.w_step not in fp16_weight_map
+                and _rgg_obj.w_step not in mutable_static_steps
+            ):
+                continue
+            _cfg_rgg = rgg_mma_budget.select_config(
+                k_dim=int(_rgg_obj.k_dim.factor),
+                n_dim=int(_rgg_obj.n_dim.factor),
+                trans_b=bool(_rgg_obj.trans_b),
+                a_is_lowp=(_rgg_obj.a_step in fp16_dyn_steps),
+                n_runs=len(_rgg_obj.runs),
+                prefer_bm64=(
+                    int(_rgg_obj.k_dim.factor) >= 128
+                    or int(_rgg_obj.n_dim.factor) >= 128
+                ),
+            )
+            if _cfg_rgg is not None:
+                rgg_mma_configs[_rgg_i] = _cfg_rgg
+        for _sg_i in gemm_steps:
+            _sg_st = plan.steps[_sg_i]
+            if (
+                _sg_st.node.spec.dtype != "float32"
+                or _sg_i not in dyn_slot_id
+                or _sg_i in fused_fp16_gemms
+                or _sg_i in gemm_beta1_alias
+                or _sg_i in static_gemm_add_scale
+                or _sg_i in interleaved_a_src
+                or _sg_i in interleaved_b_src
+                or _sg_i in interleaved_c_alias
+            ):
+                continue
+            _sb_d, _sm_d, _sn_d, _sk_d = _gemm_sym_dims(plan, _sg_i, sym_shapes)
+            _skind = str(_sg_st.gemm)
+            _sswap = _skind.startswith("direct-swap-")
+            _sflags = _skind.removeprefix("direct-swap-").removeprefix("direct-")
+            _str_a = _sflags[0] == "T"
+            _str_b = _sflags[1] == "T"
+            _sa_s, _sb_s = (
+                (_sg_st.inputs[1], _sg_st.inputs[0])
+                if _sswap
+                else (_sg_st.inputs[0], _sg_st.inputs[1])
+            )
+            if _sswap:
+                _sm_d, _sn_d = _sn_d, _sm_d
+            if (
+                _str_a
+                or not (_sb_d.is_static and int(_sb_d.factor) == 1)
+                or _sm_d.sym is None
+                or not (_sk_d.is_static and _sn_d.is_static)
+                or _sb_s not in fp16_weight_map
+                or _sa_s not in dyn_slot_id
+                or _sa_s in slice_gemm_elided
+                or _sa_s in concat_gemm_elided
+            ):
+                continue
+            _sk_v = int(_sk_d.factor)
+            _sn_v = int(_sn_d.factor)
+            if _sk_v > 512 or _sn_v > 512:
+                continue
+            _is_unaligned = (_sk_v % 8) != 0 or (_sn_v % 8) != 0
+            _is_small_target_sym = (
+                not _is_unaligned
+                and len(sym_order) > 1
+                and _sm_d.sym in _rgg_idx_targets
+                and _sk_v <= 256
+                and _sn_v <= 256
+            )
+            if not (_is_unaligned or _is_small_target_sym):
+                continue
+            _cfg_sg = rgg_mma_budget.select_config(
+                k_dim=_sk_v,
+                n_dim=_sn_v,
+                trans_b=_str_b,
+                a_is_lowp=(_sa_s in fp16_dyn_steps),
+                n_runs=1,
+                prefer_bm64=True,
+                allow_unaligned=_is_unaligned,
+            )
+            if _cfg_sg is not None:
+                single_mma_configs[_sg_i] = _cfg_sg
+
+    if (
+        tile_gemm_regions
+        or inline_mma_absorbed
+        or rgg_mma_configs
+        or single_mma_configs
+    ):
         kernel_defs.append(
             emit_tile_cross_gemm_helpers(prefix=prefix, use_bf16=use_bf16_gemm)
+        )
+    if rgg_mma_configs or single_mma_configs:
+        kernel_defs.append(
+            emit_run_grouped_mma_helpers(
+                prefix=prefix,
+                use_bf16=use_bf16_gemm,
+                min_ctas=rgg_mma_budget.min_ctas_per_sm,
+            )
         )
 
     # Emit kernels for each NodeLocalRegion.
@@ -11829,7 +11935,61 @@ __global__ void __launch_bounds__(256) {kname}(
             rgg_writes_scratch = False
             rgg_scratch_producer_op: int | None = None
             rgg_cache_action: tuple[str, int | None] = ("keep", None)
-            if use_lowp_rgg:
+            rgg_uses_cublas = True
+            if use_lowp_rgg and i in rgg_mma_configs:
+                # Fused multi-group Tensor-Core MMA kernel: executes all weight
+                # runs in one saturated grid launch, reads FP32 or BF16/FP16 A
+                # directly (zero scratch cast), and frees the cuBLAS stream.
+                rgg_bm, rgg_bn, rgg_stages, rgg_aligned = rgg_mma_configs[i]
+                rgg_a_lowp = rgg.a_step in fp16_dyn_steps
+                rgg_y_lowp = i in fp16_dyn_steps
+                rgg_uses_cublas = False
+                rgg_setup_m: list[str] = []
+                if rgg.w_step in fp16_weight_map:
+                    w16_off, _ = fp16_weight_map[rgg.w_step]
+                    rgg_setup_m.append(
+                        f"      const {lowp_ty}* w16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {w16_off}ULL);"
+                    )
+                else:
+                    w_tot = int(plan.steps[rgg.w_step].node.spec.size)
+                    rgg_setup_m.append(
+                        f"      {lowp_ty}* w16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                    )
+                    rgg_setup_m.append(
+                        f"      {lowp_cast_kname}<<<static_cast<int>(({w_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({w_ptr_r}, w16, {w_tot}LL);"
+                    )
+                    rgg_writes_scratch = True
+                    rgg_cache_action = ("clear", None)
+                a_raw_expr = f"static_cast<const void*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[rgg.a_step]}])"
+                y_raw_expr = f"static_cast<void*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                n_runs_m = len(rgg.runs)
+                sb_init = ", ".join(str(sb) for sb, _, _ in rgg.runs)
+                rl_init = ", ".join(str(rl) for _, rl, _ in rgg.runs)
+                si_init = ", ".join(str(si) for _, _, si in rgg.runs)
+                tot_tiles_expr = " + ".join(
+                    f"static_cast<int>((({rl}LL * M_g) + {rgg_bm - 1}LL) / {rgg_bm}LL)"
+                    for _, rl, _ in rgg.runs
+                )
+                n_tiles_m = (n_g_val + rgg_bn - 1) // rgg_bn
+                rgg_threads_m = 256 if (rgg_bm == 64 or rgg_bn == 64) else 128
+                rgg_tb_s = "true" if rgg.trans_b else "false"
+                rgg_al_s = "true" if rgg_a_lowp else "false"
+                rgg_yl_s = "true" if rgg_y_lowp else "false"
+                rgg_alg_s = "true" if rgg_aligned else "false"
+                rgg_stmt = (
+                    "  {\n"
+                    f"    const int64_t M_g = static_cast<int64_t>({m_host_expr});\n"
+                    "    if (M_g > 0) {\n"
+                    + "\n".join(rgg_setup_m)
+                    + "\n"
+                    + f"      const {prefix}RggRuns rgg_runs = {{{n_runs_m}, {{{sb_init}}}, {{{rl_init}}}, {{{si_init}}}}};\n"
+                    + f"      const int tot_m_tiles = {tot_tiles_expr};\n"
+                    + f"      dim3 rgg_grid(tot_m_tiles, {n_tiles_m});\n"
+                    + f"      {prefix}run_grouped_mma<{rgg_bm}, {rgg_bn}, {rgg_tb_s}, {rgg_al_s}, {rgg_yl_s}, {rgg_stages}, {rgg_alg_s}><<<rgg_grid, {rgg_threads_m}, 0, stream>>>(\n"
+                    + f"          {a_raw_expr}, w16, {y_raw_expr}, M_g, {k_g_val}, {n_g_val}, {rgg.alpha:.9e}f, rgg_runs);\n"
+                    + "    }\n  }"
+                )
+            elif use_lowp_rgg:
                 c_cuda_ty_r = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
                 c_ptr_lowp_r = (
                     f"reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
@@ -11927,7 +12087,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 i,
                 rgg_w_sl,
                 rgg_r_sl,
-                uses_cublas=True,
+                uses_cublas=rgg_uses_cublas,
                 cost=3,
                 chunk_sym=rgg.m_dim.sym,
                 chunk_kind="normal" if rgg.m_dim.sym is not None else "none",
@@ -13233,6 +13393,31 @@ __global__ void __launch_bounds__(256) {kname}(
                         + "\n".join(c1_lines)
                         + "\n    }\n  }"
                     )
+                elif i in single_mma_configs:
+                    sg_bm, sg_bn, sg_stages, sg_aligned = single_mma_configs[i]
+                    b16_off_s, _ = fp16_weight_map[b_step]
+                    sg_a_lowp = a_step in fp16_dyn_steps
+                    sg_y_lowp = i in fp16_dyn_steps
+                    gemm_uses_cublas = False
+                    sg_threads = 256 if (sg_bm == 64 or sg_bn == 64) else 128
+                    sg_ntiles = (n_g_val + sg_bn - 1) // sg_bn
+                    sg_tb_s = "true" if trans_b else "false"
+                    sg_al_s = "true" if sg_a_lowp else "false"
+                    sg_yl_s = "true" if sg_y_lowp else "false"
+                    sg_alg_s = "true" if sg_aligned else "false"
+                    a_raw_s = f"static_cast<const void*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
+                    y_raw_s = f"static_cast<void*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                    gemm_stmt = f"""  {{
+    const int64_t M_g = static_cast<int64_t>({m_host_expr});
+    if (M_g > 0) {{
+      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off_s}ULL);
+      const {prefix}RggRuns sg_runs = {{1, {{0}}, {{1}}, {{0}}}};
+      const int m_tiles = static_cast<int>((M_g + {sg_bm - 1}LL) / {sg_bm}LL);
+      dim3 sg_grid(m_tiles, {sg_ntiles});
+      {prefix}run_grouped_mma<{sg_bm}, {sg_bn}, {sg_tb_s}, {sg_al_s}, {sg_yl_s}, {sg_stages}, {sg_alg_s}><<<sg_grid, {sg_threads}, 0, stream>>>(
+          {a_raw_s}, b16, {y_raw_s}, M_g, {k_g_val}, {n_g_val}, {alpha_val:.9e}f, sg_runs);
+    }}
+  }}"""
                 elif (
                     use_lowp_step
                     and (b_step in fp16_weight_map or b_step in mutable_static_steps)

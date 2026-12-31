@@ -1777,3 +1777,99 @@ def test_nodelocal_inline_mma_budget_fusion_and_training_lowp_tile_keep() -> Non
     # In mutable-weight training graphs, saved H/Y buffers use BF16 storage.
     assert "uint2* __restrict__ dst_v4 =" in bundle_t.cuda_source
     assert "ttr_tile_gemm2_r0<" in bundle_t.cuda_source
+
+
+def test_run_grouped_and_unaligned_static_mma_lowering() -> None:
+    """Verify RunGroupedMmaBudget target derivation and fused mma.sync lowering for:
+    1) Run-grouped repeated-gather static-weight GEMMs (both transB=False/True).
+    2) Unaligned-dimension static-weight GEMMs (K%8!=0 or N%8!=0, avoiding align1 cuBLAS).
+    3) Small target-axis static-weight GEMMs (multi-stream uses_cublas=False).
+    """
+    import numpy as np
+    from generative_compiler.tensor._cuda_dynamic.run_grouped_mma import (
+        RunGroupedMmaBudget,
+    )
+    from generative_compiler.tensor.ir import (
+        indexed_gather,
+        runtime_indexed_scatter_add,
+        tanh,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    # (1) RunGroupedMmaBudget derives CTA SMEM and staging from CudaTargetInfo.
+    b120 = RunGroupedMmaBudget.from_target(cuda_target_info("sm_120"))
+    b80 = RunGroupedMmaBudget.from_target(cuda_target_info("sm_80"))
+    b75 = RunGroupedMmaBudget.from_target(cuda_target_info("sm_75"))
+    assert b120.supported and b80.supported and not b75.supported
+    assert b120.cta_smem_bytes == 102400 // 4
+    assert b120.select_config(
+        k_dim=32, n_dim=32, trans_b=False, a_is_lowp=True, n_runs=3
+    ) == (32, 32, 1, True)
+    assert b120.select_config(
+        k_dim=192, n_dim=64, trans_b=True, a_is_lowp=True, n_runs=3, prefer_bm64=True
+    ) == (64, 64, 2, True)
+    assert b120.select_config(
+        k_dim=25,
+        n_dim=64,
+        trans_b=False,
+        a_is_lowp=True,
+        n_runs=1,
+        prefer_bm64=True,
+        allow_unaligned=True,
+    ) == (64, 64, 1, False)
+    assert (
+        b120.select_config(k_dim=25, n_dim=64, trans_b=False, a_is_lowp=True, n_runs=3)
+        is None
+    )
+
+    # (2) End-to-end emission: run-grouped (1,3,5) + unaligned K=25 + target-axis N.
+    rng = np.random.default_rng(23)
+    tr = ArrayApiTracer()
+    a_rgg = tr.register_input("a_rgg", (9, 8, 64), dtype="float32")
+    w_rgg_nn = tr.register_input("w_rgg_nn", (3, 64, 64), dtype="float32")
+    w_rgg_tn = tr.register_input("w_rgg_tn", (3, 64, 64), dtype="float32")
+    x_un = tr.register_input("x_un", (16, 25), dtype="float32")
+    w_un = tr.register_input("w_un", (25, 64), dtype="float32")
+    x_n = tr.register_input("x_n", (8, 128), dtype="float32")
+    w_n = tr.register_input("w_n", (128, 128), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (16,), dtype="int64")
+
+    b9_ax = Index("b9", IndexSpace("_array_extent_9", "matrix", 9))
+    w_g_nn = indexed_gather(w_rgg_nn.node, 0, (0, 1, 1, 1, 2, 2, 2, 2, 2), b9_ax)
+    w_g_tn = indexed_gather(w_rgg_tn.node, 0, (0, 1, 1, 1, 2, 2, 2, 2, 2), b9_ax)
+    y_rgg_nn = einsum("bmk,bkn->bmn", a_rgg.node, w_g_nn)
+    y_rgg_tn = einsum("bmk,bnk->bmn", tanh(y_rgg_nn), w_g_tn)
+    y_un = einsum("ek,kn->en", x_un.node, w_un.node)
+    n_idx = Index("n_dst", x_n.node.spec.indices[0].space)
+    sc_n = runtime_indexed_scatter_add(
+        y_un, ((0, dst_idx.node),), (n_idx, y_un.spec.indices[1])
+    )
+    y_n = einsum("nk,km->nm", x_n.node, w_n.node)
+
+    prog = Program({"y_rgg": y_rgg_tn, "sc_n": sc_n, "y_n": y_n})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={
+            "a_rgg": {1: "N"},
+            "x_un": {0: "E"},
+            "x_n": {0: "N"},
+            "dst_idx": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={
+            "w_rgg_nn": rng.standard_normal((3, 64, 64)).astype(np.float32),
+            "w_rgg_tn": rng.standard_normal((3, 64, 64)).astype(np.float32),
+            "w_un": rng.standard_normal((25, 64)).astype(np.float32),
+            "w_n": rng.standard_normal((128, 128)).astype(np.float32),
+        },
+        gemm_precision="bf16",
+        prefix="trgg_",
+    )
+    src = bundle.cuda_source
+    assert "trgg_run_grouped_mma<" in src
+    assert "cp.async.cg.shared.global" in src
+    assert ", false><<<" in src  # unaligned K=25 path
+    assert ", true><<<" in src  # aligned run-grouped & N-axis paths
+    assert "cublasGemmEx(" not in src
