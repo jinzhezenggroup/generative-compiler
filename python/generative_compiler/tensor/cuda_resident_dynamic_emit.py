@@ -8845,6 +8845,7 @@ __global__ void __launch_bounds__(256) {kname}(
         # Keep per-block static SMEM <= 20 KB when choosing nodes_per_blk so at
         # least 4-5 blocks fit concurrently per SM on modern GPUs.
         target_smem_blk = min(20480, max_static_smem)
+        opt_stage_smem_blk = target_smem_blk
         smem_f = max(4, reg.smem_floats)
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
         max_inner = max(step_ws, default=0)
@@ -9036,7 +9037,7 @@ __global__ void __launch_bounds__(256) {kname}(
         if prefer_w32:
             if smem_f == 0 or smem_f * 8 * 4 <= target_smem_blk:
                 est_nodes_per_blk = 8
-                stage_smem_limit = target_smem_blk
+                stage_smem_limit = opt_stage_smem_blk
             elif smem_f * 4 * 4 <= max_static_smem:
                 est_nodes_per_blk = 4
                 stage_smem_limit = max_static_smem
@@ -13300,68 +13301,70 @@ __global__ void __launch_bounds__(256) {seg_kname}(
   constexpr int64_t kW = {w_seg}LL;
   __shared__ int64_t sm_dst[32];
   __shared__ float sm_red[8][33];
-  const int64_t e_base = static_cast<int64_t>(blockIdx.x) * 32LL;
   const int64_t c0 = static_cast<int64_t>(blockIdx.y) * 32LL;
-  const int n_e = static_cast<int>((n_edges - e_base < 32LL) ? (n_edges - e_base) : 32LL);
-  if (n_e <= 0) return;
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
-  if (tid < 32) {{
-    if (tid < n_e) {{
-      const int64_t e_ld = e_base + tid;
-      {pre_seg_m_code}
-      sm_dst[tid] = {m_rd_seg};
-    }} else {{
-      sm_dst[tid] = -1LL;
-    }}
-  }}
-  __syncthreads();
   const int64_t col = c0 + lane;
   const bool col_ok = (col < kW);
-  const int64_t d0 = sm_dst[0];
-  bool single_dst = (d0 >= 0LL && d0 < n_dst_rows);
-  if (single_dst) {{
-    for (int r = 1; r < n_e; ++r) {{
-      if (sm_dst[r] != d0) {{ single_dst = false; break; }}
+  const int64_t e_stride = static_cast<int64_t>(gridDim.x) * 32LL;
+  for (int64_t e_base = static_cast<int64_t>(blockIdx.x) * 32LL; e_base < n_edges; e_base += e_stride) {{
+    const int n_e = static_cast<int>((n_edges - e_base < 32LL) ? (n_edges - e_base) : 32LL);
+    if (tid < 32) {{
+      if (tid < n_e) {{
+        const int64_t e_ld = e_base + tid;
+        {pre_seg_m_code}
+        sm_dst[tid] = {m_rd_seg};
+      }} else {{
+        sm_dst[tid] = -1LL;
+      }}
     }}
-  }}
-  if (single_dst) {{
-    float acc = 0.0f;
-    if (col_ok) {{
-      for (int r = warp_id; r < n_e; r += 8) {{
+    __syncthreads();
+    const int64_t d0 = sm_dst[0];
+    bool single_dst = (d0 >= 0LL && d0 < n_dst_rows);
+    if (single_dst) {{
+      for (int r = 1; r < n_e; ++r) {{
+        if (sm_dst[r] != d0) {{ single_dst = false; break; }}
+      }}
+    }}
+    if (single_dst) {{
+      float acc = 0.0f;
+      if (col_ok) {{
+        for (int r = warp_id; r < n_e; r += 8) {{
+          const int64_t idx = (e_base + r) * kW + col;
+          {pre_seg_v_code}
+          acc += {val_seg};
+        }}
+      }}
+      sm_red[warp_id][lane] = acc;
+      __syncthreads();
+      if (warp_id == 0 && col_ok) {{
+        float sum = sm_red[0][lane] + sm_red[1][lane] + sm_red[2][lane] + sm_red[3][lane]
+                  + sm_red[4][lane] + sm_red[5][lane] + sm_red[6][lane] + sm_red[7][lane];
+        atomicAdd(({dst_ptr_dev}) + d0 * kW + col, sum);
+      }}
+    }} else if (col_ok) {{
+      const int r_beg = warp_id * 4;
+      const int r_end = (r_beg + 4 < n_e) ? (r_beg + 4) : n_e;
+      int64_t cur_d = -1LL;
+      float acc = 0.0f;
+      for (int r = r_beg; r < r_end; ++r) {{
+        const int64_t d = sm_dst[r];
+        if (d < 0LL || d >= n_dst_rows) continue;
         const int64_t idx = (e_base + r) * kW + col;
         {pre_seg_v_code}
-        acc += {val_seg};
+        const float v_e = {val_seg};
+        if (d == cur_d) {{
+          acc += v_e;
+        }} else {{
+          if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
+          cur_d = d;
+          acc = v_e;
+        }}
       }}
+      if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
     }}
-    sm_red[warp_id][lane] = acc;
     __syncthreads();
-    if (warp_id == 0 && col_ok) {{
-      float sum = sm_red[0][lane] + sm_red[1][lane] + sm_red[2][lane] + sm_red[3][lane]
-                + sm_red[4][lane] + sm_red[5][lane] + sm_red[6][lane] + sm_red[7][lane];
-      atomicAdd(({dst_ptr_dev}) + d0 * kW + col, sum);
-    }}
-  }} else if (col_ok) {{
-    const int r_beg = warp_id * 4;
-    const int r_end = (r_beg + 4 < n_e) ? (r_beg + 4) : n_e;
-    int64_t cur_d = -1LL;
-    float acc = 0.0f;
-    for (int r = r_beg; r < r_end; ++r) {{
-      const int64_t d = sm_dst[r];
-      if (d < 0LL || d >= n_dst_rows) continue;
-      const int64_t idx = (e_base + r) * kW + col;
-      {pre_seg_v_code}
-      const float v_e = {val_seg};
-      if (d == cur_d) {{
-        acc += v_e;
-      }} else {{
-        if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
-        cur_d = d;
-        acc = v_e;
-      }}
-    }}
-    if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
   }}
 }}
 """)
@@ -13377,7 +13380,8 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                     f"      const int64_t n_seg_e = ctx->sym_extents[{src_sid_seg}];\n"
                     f"      const int64_t n_seg_d = ctx->sym_extents[{dst_sid_seg}];\n"
                     f"      if (n_seg_e > 0 && n_seg_d > 0) {{\n"
-                    f"        dim3 grid_seg(static_cast<unsigned int>((n_seg_e + 31LL) / 32LL), {(w_seg + 31) // 32}u);\n"
+                    f"        const unsigned int gx_skip = std::min<unsigned int>(static_cast<unsigned int>((n_seg_e + 31LL) / 32LL), static_cast<unsigned int>(std::max(64, ctx->sm_count)));\n"
+                    f"        dim3 grid_seg(gx_skip, {(w_seg + 31) // 32}u);\n"
                     f"        {seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, d_rval_csr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});\n"
                     f"      }}"
                 )
@@ -13445,6 +13449,8 @@ __global__ void __launch_bounds__(256) {seg_kname}(
                     csr_upd = f"acc += ({val_csr});"
                 csr_kname = f"{kname}_csr"
                 use_warp_csr_sc = 1 <= w_sc <= 8
+                can_vec4_csr = False
+                can_vec2_csr = False
                 if use_warp_csr_sc:
                     k_sub_w = 32 // w_sc
                     k_active = k_sub_w * w_sc
@@ -13630,6 +13636,140 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   else ({dst_ptr_dev})[tid] = acc;
 }}
 """)
+                    can_vec4_csr = (
+                        (not is_max)
+                        and dtype == "float32"
+                        and (src_step in fp16_dyn_steps)
+                        and (not plan.steps[src_step].virtual)
+                        and (src_step in dyn_slot_id)
+                        and (w_sc >= 128)
+                        and (w_sc % 4 == 0)
+                    )
+                    can_vec2_csr = (
+                        (not can_vec4_csr)
+                        and (not is_max)
+                        and dtype == "float32"
+                        and (src_step in fp16_dyn_steps)
+                        and (not plan.steps[src_step].virtual)
+                        and (src_step in dyn_slot_id)
+                        and (w_sc >= 32)
+                        and (w_sc % 2 == 0)
+                    )
+                    lowp2_ty_vc = "__nv_bfloat162" if use_bf16_gemm else "__half2"
+                    lowp2_f2_vc = (
+                        "__bfloat1622float2" if use_bf16_gemm else "__half22float2"
+                    )
+                    if can_vec4_csr:
+                        csr_v4_kname = f"{csr_kname}_v4"
+                        kw4_sc = w_sc // 4
+                        src_sl_v4 = dyn_slot_id[src_step]
+                        kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {csr_v4_kname}(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_csr_valid,
+    int32_t edge_beg,
+    int32_t edge_end,
+    int accum_only,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
+  constexpr int64_t kW4 = {kw4_sc}LL;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total4 = static_cast<int64_t>(n_nodes) * kW4;
+  if (tid >= total4) return;
+  const int32_t row = static_cast<int32_t>(tid / kW4);
+  const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
+  int32_t beg = __ldg(d_row_ptr + row);
+  int32_t end = __ldg(d_row_ptr + row + 1);
+  if (accum_only) {{
+    if (beg < edge_beg) beg = edge_beg;
+    if (end > edge_end) end = edge_end;
+    if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }}
+  const uint2* __restrict__ sp = reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{src_sl_v4}) + col4;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (int32_t e = beg; e < end; ++e) {{
+    const uint2 u = __ldg(sp + static_cast<int64_t>(e) * kW4);
+    const float2 f0 = {lowp2_f2_vc}(*reinterpret_cast<const {lowp2_ty_vc}*>(&u.x));
+    const float2 f1 = {lowp2_f2_vc}(*reinterpret_cast<const {lowp2_ty_vc}*>(&u.y));
+    a0 += f0.x; a1 += f0.y; a2 += f1.x; a3 += f1.y;
+  }}
+  float4* __restrict__ dp = reinterpret_cast<float4*>({dst_ptr_dev});
+  if (accum_only) {{
+    float4 cur = dp[tid];
+    cur.x += a0; cur.y += a1; cur.z += a2; cur.w += a3;
+    dp[tid] = cur;
+  }} else {{
+    dp[tid] = make_float4(a0, a1, a2, a3);
+  }}
+}}
+""")
+                        csr_wide_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                        csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                    elif can_vec2_csr:
+                        csr_v2_kname = f"{csr_kname}_v2"
+                        kw2_sc = w_sc // 2
+                        src_sl_v2 = dyn_slot_id[src_step]
+                        kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {csr_v2_kname}(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_csr_valid,
+    int32_t edge_beg,
+    int32_t edge_end,
+    int accum_only,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
+  constexpr int64_t kW2 = {kw2_sc}LL;
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total2 = static_cast<int64_t>(n_nodes) * kW2;
+  if (tid >= total2) return;
+  const int32_t row = static_cast<int32_t>(tid / kW2);
+  const int64_t col2 = tid - static_cast<int64_t>(row) * kW2;
+  int32_t beg = __ldg(d_row_ptr + row);
+  int32_t end = __ldg(d_row_ptr + row + 1);
+  if (accum_only) {{
+    if (beg < edge_beg) beg = edge_beg;
+    if (end > edge_end) end = edge_end;
+    if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }}
+  const uint32_t* __restrict__ sp = reinterpret_cast<const uint32_t*>(dyn_arena + dyn_off_{src_sl_v2}) + col2;
+  float a0 = 0.0f, a1 = 0.0f;
+  for (int32_t e = beg; e < end; ++e) {{
+    const uint32_t u = __ldg(sp + static_cast<int64_t>(e) * kW2);
+    const float2 f0 = {lowp2_f2_vc}(*reinterpret_cast<const {lowp2_ty_vc}*>(&u));
+    a0 += f0.x; a1 += f0.y;
+  }}
+  float2* __restrict__ dp = reinterpret_cast<float2*>({dst_ptr_dev});
+  if (accum_only) {{
+    float2 cur = dp[tid];
+    cur.x += a0; cur.y += a1;
+    dp[tid] = cur;
+  }} else {{
+    dp[tid] = make_float2(a0, a1);
+  }}
+}}
+""")
+                        csr_wide_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw2_sc}LL + 255LL) / 256LL);
+        {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                        csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw2_sc}LL + 255LL) / 256LL);
+        {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                    else:
+                        csr_wide_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                        csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+
                     use_sm_row_csr = (not is_max) and (9 <= w_sc <= 128)
                     if use_sm_row_csr:
                         k_sub_sm = 256 // w_sc
@@ -13682,91 +13822,16 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                         csr_launch_block = f"""if (n_csr_nodes <= 512) {{
         {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
       }} else {{
-        const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        {csr_wide_launch}
       }}"""
                         csr_chunk_launch_block = f"""if (n_csr_nodes <= 512) {{
         {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
       }} else {{
-        const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        {csr_wide_chunk_launch}
       }}"""
                     else:
-                        can_vec4_csr = (
-                            (not is_max)
-                            and dtype == "float32"
-                            and (src_step in fp16_dyn_steps)
-                            and (not plan.steps[src_step].virtual)
-                            and (src_step in dyn_slot_id)
-                            and (w_sc >= 32)
-                            and (w_sc % 4 == 0)
-                        )
-                        if can_vec4_csr:
-                            csr_v4_kname = f"{csr_kname}_v4"
-                            kw4_sc = w_sc // 4
-                            src_sl_v4 = dyn_slot_id[src_step]
-                            lowp2_ty_v4 = (
-                                "__nv_bfloat162" if use_bf16_gemm else "__half2"
-                            )
-                            lowp2_f2_v4 = (
-                                "__bfloat1622float2"
-                                if use_bf16_gemm
-                                else "__half22float2"
-                            )
-                            kernel_defs.append(f"""
-__global__ void __launch_bounds__(256) {csr_v4_kname}(
-    int32_t n_nodes,
-    const int32_t* __restrict__ d_row_ptr,
-    const int32_t* __restrict__ d_csr_valid,
-    int32_t edge_beg,
-    int32_t edge_end,
-    int accum_only,
-    const uint8_t* __restrict__ static_arena,
-    uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
-  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
-  constexpr int64_t kW4 = {kw4_sc}LL;
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t total4 = static_cast<int64_t>(n_nodes) * kW4;
-  if (tid >= total4) return;
-  const int32_t row = static_cast<int32_t>(tid / kW4);
-  const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
-  int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
-  if (accum_only) {{
-    if (beg < edge_beg) beg = edge_beg;
-    if (end > edge_end) end = edge_end;
-    if (beg >= end) return;
-    beg -= edge_beg;
-    end -= edge_beg;
-  }}
-  const uint2* __restrict__ sp = reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{src_sl_v4}) + col4;
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  for (int32_t e = beg; e < end; ++e) {{
-    const uint2 u = __ldg(sp + static_cast<int64_t>(e) * kW4);
-    const float2 f0 = {lowp2_f2_v4}(*reinterpret_cast<const {lowp2_ty_v4}*>(&u.x));
-    const float2 f1 = {lowp2_f2_v4}(*reinterpret_cast<const {lowp2_ty_v4}*>(&u.y));
-    a0 += f0.x; a1 += f0.y; a2 += f1.x; a3 += f1.y;
-  }}
-  float4* __restrict__ dp = reinterpret_cast<float4*>({dst_ptr_dev});
-  if (accum_only) {{
-    float4 cur = dp[tid];
-    cur.x += a0; cur.y += a1; cur.z += a2; cur.w += a3;
-    dp[tid] = cur;
-  }} else {{
-    dp[tid] = make_float4(a0, a1, a2, a3);
-  }}
-}}
-""")
-                            csr_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
-        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
-                            csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
-        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
-                        else:
-                            csr_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
-                            csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                        csr_launch_block = csr_wide_launch
+                        csr_chunk_launch_block = csr_wide_chunk_launch
                 if use_warp_csr_sc:
                     csr_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
@@ -13848,16 +13913,8 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
                     sc_chunk_ok
                     and can_seg_rscatter
                     and can_auto_csr_step
-                    and (
-                        (not is_max)
-                        and dtype == "float32"
-                        and (src_step in fp16_dyn_steps)
-                        and (not plan.steps[src_step].virtual)
-                        and (src_step in dyn_slot_id)
-                        and (w_sc >= 32)
-                        and (w_sc % 4 == 0)
-                        and (not use_sm_row_csr)
-                    )
+                    and (not use_warp_csr_sc)
+                    and (can_vec4_csr or can_vec2_csr)
                 ):
                     sc_chunk_body = f"""  {{
     const int64_t dst_cnt = {dst_cnt_expr};
@@ -14914,13 +14971,15 @@ __global__ void __launch_bounds__(256) {kname}(
     chunk_slot_caps: dict[int, int] = {}
     chunk_size = 0
     chunk_sym_id = -1
+    seg_chunk_sizes: list[int] = []
     if best_chunk_sym is not None and best_chunk_segs:
         chunk_sym_id = sym_ids[best_chunk_sym]
-        # Compute exact peak simultaneously live local scratch bytes/unit
-        # (`max_seg_peak_bpu`) and total chunked op count (`total_chunk_ops`)
-        # via sweep-line over slot lifetimes so L2-resident chunk sizing matches
-        # actual arena working set and amortizes launches on deep multi-hop DAGs.
-        max_seg_peak_bpu = 0
+        # Compute exact peak simultaneously live local scratch bytes/unit per
+        # segment (`seg_peak_bpus`) and total chunked op count (`total_chunk_ops`)
+        # via sweep-line over slot lifetimes so each segment selects its own
+        # largest power-of-2 L2-resident chunk size instead of letting one wide
+        # segment force smaller chunks (and 2x launches) onto every other segment.
+        seg_peak_bpus: list[int] = []
         total_chunk_ops = 0
         for seg_s, seg_e, local_sl, _ in best_chunk_segs:
             total_chunk_ops += seg_e - seg_s + 1
@@ -14936,8 +14995,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 cur_bpu += db
                 if cur_bpu > seg_peak_bpu:
                     seg_peak_bpu = cur_bpu
-            if seg_peak_bpu > max_seg_peak_bpu:
-                max_seg_peak_bpu = seg_peak_bpu
+            seg_peak_bpus.append(seg_peak_bpu)
         # Keep per-chunk scratch within half the hardware L2 capacity (~44 MiB
         # for 64K chunks on sm_100+ Blackwell with 96-128 MiB L2, leaving the
         # remaining half for persistent inputs & saved activations; up to 96 MiB
@@ -14946,54 +15004,59 @@ __global__ void __launch_bounds__(256) {kname}(
         # all O(E) buffers and chunking targets only N, allow up to 256 MiB /
         # 262144 on sm_100+ so wide N=32K node subgraphs run in a single pass.
         _n_only_demat = edge_demat_match is not None and best_chunk_sym == "N"
-        if _n_only_demat:
-            _target_l2_bytes = (
-                256 * 1024 * 1024
-                if target_sm_major >= 10
-                else (128 * 1024 * 1024 if target_sm_major >= 9 else 64 * 1024 * 1024)
-            )
-            if target_sm_major >= 10 and max_seg_peak_bpu * 262144 <= _target_l2_bytes:
-                chunk_size = 262144
-            elif (
-                target_sm_major >= 10 and max_seg_peak_bpu * 131072 <= _target_l2_bytes
-            ):
-                chunk_size = 131072
-            elif target_sm_major >= 10 and max_seg_peak_bpu * 65536 <= _target_l2_bytes:
-                chunk_size = 65536
-            elif max_seg_peak_bpu * 32768 <= _target_l2_bytes:
-                chunk_size = 32768
-            elif max_seg_peak_bpu * 16384 <= _target_l2_bytes:
-                chunk_size = 16384
-            else:
-                chunk_size = 8192
-        else:
-            _half_l2 = (
-                44 * 1024 * 1024
-                if target_sm_major >= 10
-                else (28 * 1024 * 1024 if target_sm_major >= 9 else 18 * 1024 * 1024)
-            )
-            _full_l2 = (
-                96 * 1024 * 1024
-                if target_sm_major >= 10
-                else (44 * 1024 * 1024 if target_sm_major >= 9 else 24 * 1024 * 1024)
-            )
+        _target_l2_bytes = (
+            256 * 1024 * 1024
+            if target_sm_major >= 10
+            else (128 * 1024 * 1024 if target_sm_major >= 9 else 64 * 1024 * 1024)
+        )
+        _half_l2 = (
+            44 * 1024 * 1024
+            if target_sm_major >= 10
+            else (28 * 1024 * 1024 if target_sm_major >= 9 else 18 * 1024 * 1024)
+        )
+        _full_l2 = (
+            96 * 1024 * 1024
+            if target_sm_major >= 10
+            else (44 * 1024 * 1024 if target_sm_major >= 9 else 24 * 1024 * 1024)
+        )
+
+        def _pick_seg_chunk_size(peak_bpu: int) -> int:
+            if _n_only_demat:
+                if target_sm_major >= 10 and peak_bpu * 262144 <= _target_l2_bytes:
+                    return 262144
+                if target_sm_major >= 10 and peak_bpu * 131072 <= _target_l2_bytes:
+                    return 131072
+                if target_sm_major >= 10 and peak_bpu * 65536 <= _target_l2_bytes:
+                    return 65536
+                if peak_bpu * 32768 <= _target_l2_bytes:
+                    return 32768
+                if peak_bpu * 16384 <= _target_l2_bytes:
+                    return 16384
+                return 8192
             if (
                 target_sm_major >= 10
                 and total_chunk_ops >= (60 if use_lowp_gemm else 120)
-                and max_seg_peak_bpu * 65536 <= _full_l2
+                and peak_bpu * 65536 <= _full_l2
             ):
-                chunk_size = 65536
-            elif target_sm_major >= 10 and max_seg_peak_bpu * 65536 <= _half_l2:
-                chunk_size = 65536
-            elif max_seg_peak_bpu * 32768 <= _full_l2:
-                chunk_size = 32768
-            elif max_seg_peak_bpu * 16384 <= _full_l2:
-                chunk_size = 16384
-            else:
-                chunk_size = 8192
-        for _, _, local_sl, _ in best_chunk_segs:
+                return 65536
+            if target_sm_major >= 10 and peak_bpu * 65536 <= _half_l2:
+                return 65536
+            if peak_bpu * 32768 <= _full_l2:
+                return 32768
+            if peak_bpu * 16384 <= _full_l2:
+                return 16384
+            return 8192
+
+        seg_chunk_sizes = [_pick_seg_chunk_size(p) for p in seg_peak_bpus]
+        # Base chunk-offset table stride is the minimum power-of-2 segment chunk
+        # size so every segment with seg_cs = stride * chunk_size indexes exact
+        # precomputed offset rows at `_c * stride` with zero extra scratch tables.
+        chunk_size = min(seg_chunk_sizes)
+        for (_, _, local_sl, _), seg_cs in zip(
+            best_chunk_segs, seg_chunk_sizes, strict=True
+        ):
             for sl_c in local_sl:
-                chunk_slot_caps[sl_c] = chunk_size
+                chunk_slot_caps[sl_c] = seg_cs
 
     # 7b. Shared DFT+MLIP 4-Stream Parallel CUDA DAG scheduling (cuda_dag_schedule.py):
     #     Fans out hazard-free dynamic ops onto 4 CUDA streams with exact RAW/WAR/WAW
@@ -15105,7 +15168,15 @@ __global__ void __launch_bounds__(256) {kname}(
         chunk_stmts_all = [info.chunk_stmt for info in eval_chunk_info]
         seg_body_stmts: list[str] = []
         cursor_op = 0
-        for seg_lo, seg_hi, _, _ in best_chunk_segs:
+        for (seg_lo, seg_hi, _, _), seg_cs in zip(
+            best_chunk_segs, seg_chunk_sizes, strict=True
+        ):
+            seg_stride = seg_cs // chunk_size
+            row_idx_expr = (
+                "static_cast<size_t>(_c)"
+                if seg_stride == 1
+                else f"(static_cast<size_t>(_c) * {seg_stride}ULL)"
+            )
             if cursor_op < seg_lo:
                 pre_idxs = list(range(cursor_op, seg_lo))
                 pre_lines, u_d, n_l = _emit_dag_block(
@@ -15140,7 +15211,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 if eval_chunk_info[gi].pre_zero_stmt
             ]
             seg_body_stmts.append(
-                f"  if (ctx->sym_extents[{chunk_sym_id}] <= {chunk_size}LL) {{\n"
+                f"  if (ctx->sym_extents[{chunk_sym_id}] <= {seg_cs}LL) {{\n"
                 + "\n".join(fast_lines)
                 + "\n  } else {\n"
                 + ("\n".join(pre_zeros) + "\n" if pre_zeros else "")
@@ -15148,13 +15219,13 @@ __global__ void __launch_bounds__(256) {kname}(
                 + "    size_t* const _orig_d_offs = ctx->d_dyn_offsets;\n"
                 + f"    size_t _saved_offs[{max(1, len(dyn_slot_specs))}];\n"
                 + "    std::memcpy(_saved_offs, ctx->dyn_offsets, sizeof(_saved_offs));\n"
-                + f"    const int _n_chunks = static_cast<int>((_orig_S + {chunk_size - 1}LL) / {chunk_size}LL);\n"
+                + f"    const int _n_chunks = static_cast<int>((_orig_S + {seg_cs - 1}LL) / {seg_cs}LL);\n"
                 + "    for (int _c = 0; _c < _n_chunks; ++_c) {\n"
-                + f"      const int64_t _s0 = static_cast<int64_t>(_c) * {chunk_size}LL;\n"
-                + f"      const int64_t _s_len = (_orig_S - _s0 < {chunk_size}LL) ? (_orig_S - _s0) : {chunk_size}LL;\n"
+                + f"      const int64_t _s0 = static_cast<int64_t>(_c) * {seg_cs}LL;\n"
+                + f"      const int64_t _s_len = (_orig_S - _s0 < {seg_cs}LL) ? (_orig_S - _s0) : {seg_cs}LL;\n"
                 + f"      ctx->sym_extents[{chunk_sym_id}] = _s_len;\n"
-                + f"      std::memcpy(ctx->dyn_offsets, ctx->host_chunk_offsets.data() + static_cast<size_t>(_c) * {prefix}kNumDynSlots, sizeof(_saved_offs));\n"
-                + f"      ctx->d_dyn_offsets = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->chunk_offsets_arena_off) + static_cast<size_t>(_c) * {prefix}kNumDynSlots;\n"
+                + f"      std::memcpy(ctx->dyn_offsets, ctx->host_chunk_offsets.data() + {row_idx_expr} * {prefix}kNumDynSlots, sizeof(_saved_offs));\n"
+                + f"      ctx->d_dyn_offsets = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->chunk_offsets_arena_off) + {row_idx_expr} * {prefix}kNumDynSlots;\n"
                 + "\n".join(chunk_lines)
                 + "\n    }\n"
                 + f"    ctx->sym_extents[{chunk_sym_id}] = _orig_S;\n"
