@@ -947,7 +947,56 @@ def _emit_device_read_expr(
                 )
                 cursor_c += ext
             return out_v
-        return _rd(child, _child_flat(src_c, child))
+        # Propagate unpacked coordinates directly through virtual transpose /
+        # unit-dim reshape / stop_gradient chains instead of packing into a
+        # 64-bit flat index and re-unpacking with slow 64-bit integer div/mod.
+        cur_ch = child
+        cur_c = src_c
+        while (
+            plan.steps[cur_ch].virtual
+            and len(plan.steps[cur_ch].inputs) == 1
+            and cur_ch not in (smem_offsets or ())
+            and cur_ch not in dyn_slot_id
+        ):
+            c_st = plan.steps[cur_ch]
+            c_op = c_st.node.op
+            parent_ch = c_st.inputs[0]
+            if c_op == "stop_gradient":
+                cur_ch = parent_ch
+                continue
+            if c_op == "transpose":
+                perm = tuple(int(p) for p in c_st.node.attrs["axes"])
+                if len(perm) == len(cur_c):
+                    inv_c = ["0LL"] * len(perm)
+                    for out_a, in_a in enumerate(perm):
+                        inv_c[in_a] = cur_c[out_a]
+                    cur_ch = parent_ch
+                    cur_c = inv_c
+                    continue
+            if c_op == "reshape":
+                out_sh = sym_shapes[cur_ch]
+                in_sh = sym_shapes[parent_ch]
+                out_nu = [
+                    (ax, d)
+                    for ax, d in enumerate(out_sh)
+                    if not (d.is_static and d.factor == 1)
+                ]
+                in_nu = [
+                    (ax, d)
+                    for ax, d in enumerate(in_sh)
+                    if not (d.is_static and d.factor == 1)
+                ]
+                if len(out_nu) == len(in_nu) and all(
+                    od == id_ for (_, od), (_, id_) in zip(out_nu, in_nu, strict=True)
+                ):
+                    next_c = ["0LL"] * len(in_sh)
+                    for (oa, _), (ia, _) in zip(out_nu, in_nu, strict=True):
+                        next_c[ia] = cur_c[oa]
+                    cur_ch = parent_ch
+                    cur_c = next_c
+                    continue
+            break
+        return _rd(cur_ch, _child_flat(cur_c, cur_ch))
     raise ValueError(f"unsupported virtual CUDA expression op: {node.op}")
 
 

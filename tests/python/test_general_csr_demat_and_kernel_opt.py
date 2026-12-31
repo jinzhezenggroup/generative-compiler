@@ -14,7 +14,7 @@ from generative_compiler.mlip._graph_builders import (
 )
 from generative_compiler.mlip.array_api_trace import ArrayApiTracer
 from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
-from generative_compiler.tensor import Program, execute
+from generative_compiler.tensor import Program, einsum, execute
 from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
 from generative_compiler.tensor.cuda_resident_dynamic_emit import (
     pack_cuda_resident_dynamic_bundle,
@@ -275,3 +275,116 @@ def test_nested_static_interval_not_prezeroed_across_live_enclosing_buffer() -> 
         # Weight w occupies [0, 128*64*4) = [0, 32768); zero_static_batch must never zero offset 0.
         zspec_block = src[src.index("ZeroSpec") : src.index("zero_static_batch")]
         assert "{0ULL," not in zspec_block
+
+
+def test_warp_2d_matmul_bf16_virtual_reshape_and_shfl_xor() -> None:
+    """Warp-cooperative 2D batched matmul inside NodeLocal unwraps virtual
+    reshapes and reads SMEM/BF16 operands with __shfl_xor_sync (NT) and
+    register-tiled b_col (NN) without falling back to scalar loops.
+    """
+    tr = ArrayApiTracer()
+    # Produce SMEM-resident (N, 7, 32) and (N, 7, 7) intermediates via elementwise
+    # ops inside a single NodeLocal region, reshaped through virtual views.
+    a_in = tr.register_input("a", (16, 224), dtype="float32")
+    b_in = tr.register_input("b", (16, 224), dtype="float32")
+    a_s = tr.reshape(tr.multiply(a_in, 1.5), (16, 7, 32))
+    b_s = tr.reshape(tr.add(b_in, 0.25), (16, 7, 32))
+    # NT matmul: (N, 7, 32) @ (N, 7, 32)^T -> (N, 7, 7) (inner = 49 < 64)
+    nt_node = einsum("imk,ink->imn", a_s.node, b_s.node)
+    # NN matmul: (N, 7, 7) @ (N, 7, 32) -> (N, 7, 32) with SMEM A
+    nn_node = einsum("imk,ikn->imn", nt_node, b_s.node)
+    prog = Program({"nn_out": nn_node})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"a": {0: "N"}, "b": {0: "N"}},
+        symbol_order=("N",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tb1_",
+    )
+    src = bundle.cuda_source
+    assert "__shfl_xor_sync" in src
+    assert "float b_col[7];" in src
+
+
+def test_rscatter_csr_fallback_grid_stride_cap() -> None:
+    """Sorted-CSR scatter fallback and auto_csr_zero_if_invalid use grid-stride
+    loops with a bounded CTA grid so sorted runs never launch tens of millions
+    of early-return no-op threads.
+    """
+    tr = ArrayApiTracer()
+    vals = tr.register_input("vals", (16, 64), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (16,), dtype="int64")
+    # Use float64 scatter to exercise the auto-CSR + fallback path directly.
+    vals_f64 = tr.astype(vals, "float64")
+    out = tr.scatter_add(tr.zeros((8, 64), dtype="float64"), dst_idx, vals_f64, axis=0)
+    prog = Program({"out": out.node})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"vals": {0: "E"}, "dst_idx": {0: "E"}},
+        symbol_order=("N", "E"),
+        weight_feeds={},
+        index_target_symbols={"dst_idx": "N"},
+        prefix="tb2_",
+    )
+    src = bundle.cuda_source
+    assert "std::min<int>(" in src
+    assert "ctx->sm_count * 4" in src
+    assert "idx += stride" in src
+
+
+def test_shared_a_narrow_dual_output_dynk_gemm_b2() -> None:
+    """Two independent narrow Case-1b dynamic-K GEMMs (M=4, N=4) sharing (A, K)
+    fuse into a single dynk_gemm_tn_narrow_b2 kernel with tight kMaxM=4.
+    """
+    tr = ArrayApiTracer()
+    a = tr.register_input("a", (16, 4), dtype="float32")
+    b0 = tr.register_input("b0", (16, 4), dtype="float32")
+    b1 = tr.register_input("b1", (16, 4), dtype="float32")
+    b2 = tr.register_input("b2", (16, 4), dtype="float32")
+    c0 = tr.tensordot(a, b0, axes=([0], [0]))  # (4, 4)
+    c1 = tr.tensordot(a, b1, axes=([0], [0]))  # (4, 4) -> pairs with c0
+    c2 = tr.tensordot(b0, b2, axes=([0], [0]))  # (4, 4) -> standalone tight kMaxM=4
+    prog = Program({"c0": c0.node, "c1": c1.node, "c2": c2.node})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"a": {0: "E"}, "b0": {0: "E"}, "b1": {0: "E"}, "b2": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tb3_",
+    )
+    src = bundle.cuda_source
+    assert "tb3_dynk_gemm_tn_narrow_b2<" in src
+    assert ", 4, 4, 4>" in src
+    assert "tb3_dynk_gemm_tn_narrow<" in src
+    assert ", 4, 4>" in src
+
+
+def test_runtime_indexed_select_direct_coord_propagation_through_transpose() -> None:
+    """runtime_indexed_select over a virtual transpose((B, N, K) -> (N, B, K))
+    propagates unpacked coordinates directly without 64-bit integer div/mod.
+    """
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (9, 8, 32), dtype="float32")
+    idx = tr.register_input("dst_idx", (16,), dtype="int64")
+    x_t = tr.permute_dims(x, (1, 0, 2))  # (N, 9, 32), virtual transpose
+    gathered = tr.take(x_t, idx, axis=0)  # (E, 9, 32)
+    out = tr.multiply(gathered, 2.0)
+    prog = Program({"out": out.node})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {1: "N"}, "dst_idx": {0: "E"}},
+        symbol_order=("N", "E"),
+        weight_feeds={},
+        index_target_symbols={"dst_idx": "N"},
+        prefix="tb4_",
+    )
+    src = bundle.cuda_source
+    # Direct coordinate propagation eliminates flat-index packing + / 288ULL / % 9ULL.
+    assert "/ 288ULL" not in src
+    assert "% 9ULL" not in src
