@@ -265,10 +265,18 @@ def coalesce_symbolic_dag_ops(
                 if preds_cnt[v] == 0:
                     topo_q.append(v)
 
+        has_sym_anc = [op_syms[lo + u] == target_sym for u in range(m)]
+        for u in topo_ord:
+            if has_sym_anc[u]:
+                for v in succs[u]:
+                    has_sym_anc[v] = True
+
         def _phase_step(u: int, v: int) -> int:
             gu, gv = lo + u, lo + v
-            if op_syms[gv] == target_sym and (
-                op_syms[gu] != target_sym or op_kinds[gu] == "accum"
+            if (
+                op_syms[gv] == target_sym
+                and has_sym_anc[u]
+                and (op_syms[gu] != target_sym or op_kinds[gu] == "accum")
             ):
                 return 1
             return 0
