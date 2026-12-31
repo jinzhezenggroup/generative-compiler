@@ -1601,7 +1601,7 @@ def test_slice_gemm_elision_batch1_tile_and_nt_coalesced_stores() -> None:
     src3 = b3.cuda_source
     assert "__bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>" in src3
     sm_sizes = [int(x) for x in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src3)]
-    assert sm_sizes and max(sm_sizes) <= 160
+    assert (not sm_sizes) or max(sm_sizes) <= 160
     assert "float nt_out_0 = 0.0f;" in src3
 
 
@@ -1994,3 +1994,106 @@ def test_i32_static_reduce_vec4_seg_rscatter_and_nl_splitk16_opt() -> None:
     assert "else if (col < 48LL)" in src
     # (3) Wide BF16 CSR scatter emits 1-row-per-block warp-uniform rscatter_csr_v4.
     assert "rscatter_seg" in src
+
+
+def test_multirow_lane_reg_promotion_2stage_dynk_pro_and_slice_concat_prune() -> None:
+    """Verify PR #123 general optimizations:
+    1) Lane-aligned multi-row `(M, 32)` register-array promotion (`float reg_s...[M]`)
+       across pointwise, outer-row `slice`, and NT dot-product consumers with zero SMEM.
+    2) 2-stage `cp.async` double buffering (`2 * kStageElems`) for WMMA `dynk_pro` kernels.
+    3) `slice(runtime_indexed_select(concat(...)))` dead-branch pruning eliminates
+       unreachable concat children when static slice bounds fall in one child.
+    """
+    from generative_compiler.tensor.ir import (
+        add,
+        concat,
+        einsum,
+        gather,
+        multiply,
+        runtime_indexed_select,
+        slice_tensor,
+        tanh,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    # (1) Multi-row (7, 32) intermediate consumed by outer-row slice [1:7] + NT dot product.
+    tr1 = ArrayApiTracer()
+    x1 = tr1.register_input("x1", (16, 7, 32), dtype="float32")
+    y1 = tr1.register_input("y1", (16, 4, 32), dtype="float32")
+    h1 = tanh(add(x1.node, x1.node))  # (E, 7, 32)
+    h1_sl = slice_tensor(h1, ((0, 16), (1, 7), (0, 32)))  # (E, 6, 32) outer-row slice
+    h1_out = multiply(h1_sl, h1_sl)
+    nt1 = einsum("emk,enk->emn", y1.node, h1)  # (E, 4, 7)
+    nt_g = gather(nt1, 2, (0, 1, 2))
+    prog1 = Program({"h1_out": h1_out, "nt_g": nt_g})
+    plan1 = plan_cuda(prog1, TARGET_SM120, schedule=SCHED)
+    b1 = pack_cuda_resident_dynamic_bundle(
+        plan1,
+        dynamic_axes={"x1": {0: "E"}, "y1": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tmr_",
+    )
+    src1 = b1.cuda_source
+    import re as _re
+
+    assert "[7] = {};" in src1
+    assert ">> 5u]" in src1
+    sm_tmr = [int(x) for x in _re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src1)]
+    assert (not sm_tmr) or max(sm_tmr) <= 160
+
+    # (2) 2-stage cp.async double buffering for WMMA dynK operand-prologue GEMM.
+    tr2 = ArrayApiTracer()
+    a2 = tr2.register_input("a2", (64, 16), dtype="float32")
+    b2 = tr2.register_input("b2", (64, 64), dtype="float32")
+    w2 = tr2.register_input("w2", (16, 16), dtype="float32")
+    a2_lp = einsum("ek,kn->en", a2.node, w2.node)  # BF16 dynamic activation
+    b2_pro = tanh(multiply(b2.node, b2.node))  # Fused B-prologue
+    dw2 = einsum("em,en->mn", a2_lp, b2_pro)  # Dynamic-K (16, 64) WMMA prologue GEMM
+    prog2 = Program({"dw2": dw2})
+    plan2 = plan_cuda(prog2, TARGET_SM120, schedule=SCHED)
+    b2_out = pack_cuda_resident_dynamic_bundle(
+        plan2,
+        dynamic_axes={"a2": {0: "E"}, "b2": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="t2s_",
+    )
+    src2 = b2_out.cuda_source
+    assert "t2s_dynk_gemm_tn_pro_" in src2
+    assert "constexpr int kStageElems = kBK * (kSA + kSB);" in src2
+    assert "2 * kStageElems" in src2
+
+    # (3) slice(runtime_indexed_select(concat(c0, c1, c2))) prunes dead concat branches.
+    tr3 = ArrayApiTracer()
+    c0 = tr3.register_input("c0", (8, 4), dtype="float32")
+    c1 = tr3.register_input("c1", (8, 8), dtype="float32")
+    c2 = tr3.register_input("c2", (8, 16), dtype="float32")
+    idx3 = tr3.register_input("idx3", (16,), dtype="int64")
+    ax28 = Index("ax28", IndexSpace("_array_extent_28", "matrix", 28))
+    cat3 = concat((c0.node, c1.node, c2.node), axis=1, index=ax28)
+    sel3 = runtime_indexed_select(cat3, ((0, idx3.node),), idx3.node.spec.indices[0])
+    sl3 = slice_tensor(sel3, ((0, 16), (12, 28)))  # Strictly inside c2 ([12, 28))!
+    y3 = multiply(sl3, sl3)
+    prog3 = Program({"y3": y3})
+    plan3 = plan_cuda(prog3, TARGET_SM120, schedule=SCHED)
+    b3 = pack_cuda_resident_dynamic_bundle(
+        plan3,
+        dynamic_axes={
+            "c0": {0: "N"},
+            "c1": {0: "N"},
+            "c2": {0: "N"},
+            "idx3": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"idx3": "N"},
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tslp_",
+    )
+    src3 = b3.cuda_source
+    assert "cc_sel_" not in src3
+    assert "< 4LL" not in src3
+    assert "< 12LL" not in src3
