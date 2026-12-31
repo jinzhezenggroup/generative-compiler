@@ -211,6 +211,7 @@ def _try_emit_warp_2d_matmul(
     fp16_skip_f32: bool,
     lowp_ty: str,
     lowp_f_to_1: str,
+    lowp_1_to_f: str,
 ) -> str | None:
     """Emit a warp-cooperative register-tiled 2D batched matmul (NT / NN / TN) inside NodeLocal.
 
@@ -237,6 +238,33 @@ def _try_emit_warp_2d_matmul(
     in0_mm, in1_mm = st_s.inputs
     l0_mm, l1_mm = tuple(a_mm["labels"][0]), tuple(a_mm["labels"][1])
     sh0_mm, sh1_mm = sym_shapes[in0_mm], sym_shapes[in1_mm]
+
+    def _unwrap_mm_operand(ch_raw: int, expected_elems: int) -> int | None:
+        """Unwrap contiguous virtual reshape/stop_gradient views to a materialized SMEM/HBM source."""
+        cur = ch_raw
+        while plan.steps[cur].virtual:
+            nd_c = plan.steps[cur].node
+            if (
+                nd_c.op in ("reshape", "stop_gradient")
+                and len(plan.steps[cur].inputs) == 1
+            ):
+                cur = plan.steps[cur].inputs[0]
+            else:
+                return None
+        sh_c = sym_shapes[cur]
+        if not (
+            sh_c
+            and sh_c[0].sym == reg_sym
+            and sh_c[0].factor == 1
+            and all(d.is_static for d in sh_c[1:])
+            and math.prod(int(d.factor) for d in sh_c[1:]) == expected_elems
+            and plan.steps[cur].node.spec.dtype == "float32"
+        ):
+            return None
+        if cur not in eff_smem_offsets and cur not in dyn_slot_id:
+            return None
+        return cur
+
     if not (
         len(l0_mm) == 3
         and len(l1_mm) == 3
@@ -250,13 +278,13 @@ def _try_emit_warp_2d_matmul(
         and sh0_mm[2].is_static
         and sh1_mm[1].is_static
         and sh1_mm[2].is_static
-        and not plan.steps[in0_mm].virtual
-        and not plan.steps[in1_mm].virtual
-        and in0_mm not in fp16_dyn_steps
-        and in1_mm not in fp16_dyn_steps
         and plan.steps[in0_mm].node.spec.dtype == "float32"
         and plan.steps[in1_mm].node.spec.dtype == "float32"
     ):
+        return None
+    in0_src = _unwrap_mm_operand(in0_mm, int(sh0_mm[1].factor) * int(sh0_mm[2].factor))
+    in1_src = _unwrap_mm_operand(in1_mm, int(sh1_mm[1].factor) * int(sh1_mm[2].factor))
+    if in0_src is None or in1_src is None:
         return None
 
     def _mm_load_2d(
@@ -270,6 +298,11 @@ def _try_emit_warp_2d_matmul(
             off_x = (
                 f"__ldg(dyn_offs + {sl_x})" if eff_use_offs_ptr else f"dyn_off_{sl_x}"
             )
+            if ch_x in fp16_dyn_steps:
+                return (
+                    f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_x}) "
+                    f"+ static_cast<size_t>(node_i) * {n_rows_x * n_cols_x}ULL + {flat_x}))"
+                )
             return (
                 f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_x}) "
                 f"+ static_cast<size_t>(node_i) * {n_rows_x * n_cols_x}ULL + {flat_x})"
@@ -320,14 +353,17 @@ def _try_emit_warp_2d_matmul(
     ):
         k_nt = int(sh0_mm[2].factor)
         a_ch_nt, b_ch_nt = (
-            (in0_mm, in1_mm) if l0_mm[1] == m_lbl_mm else (in1_mm, in0_mm)
+            (in0_src, in1_src) if l0_mm[1] == m_lbl_mm else (in1_src, in0_src)
         )
         scaled_nt = (
             "row_out"
             if coeff == (1, 1)
             else f"({_cuda_lit('float32', coeff)} * row_out)"
         )
-        if k_nt <= 32 and n_mm <= 16:
+        if k_nt <= 32 and (
+            (b_ch_nt in eff_smem_offsets and n_mm <= 8)
+            or (len(reg.steps) <= 8 and n_mm <= 16)
+        ):
             a_ld_raw = _mm_load_2d(
                 a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt
             )
@@ -357,13 +393,12 @@ def _try_emit_warp_2d_matmul(
                     f"#pragma unroll\n"
                     f"      for (unsigned int bn = 0; bn < {n_mm}u; ++bn) {{\n"
                     f"        float acc = a_val * b_reg[bn];\n"
-                    f"        acc += __shfl_down_sync(node_mask, acc, 16, 32);\n"
-                    f"        acc += __shfl_down_sync(node_mask, acc, 8, 32);\n"
-                    f"        acc += __shfl_down_sync(node_mask, acc, 4, 32);\n"
-                    f"        acc += __shfl_down_sync(node_mask, acc, 2, 32);\n"
-                    f"        acc += __shfl_down_sync(node_mask, acc, 1, 32);\n"
-                    f"        const float sum_bn = __shfl_sync(node_mask, acc, 0, 32);\n"
-                    f"        if (l_lane == static_cast<int>(bn)) row_out = sum_bn;\n"
+                    f"        acc += __shfl_xor_sync(node_mask, acc, 16, 32);\n"
+                    f"        acc += __shfl_xor_sync(node_mask, acc, 8, 32);\n"
+                    f"        acc += __shfl_xor_sync(node_mask, acc, 4, 32);\n"
+                    f"        acc += __shfl_xor_sync(node_mask, acc, 2, 32);\n"
+                    f"        acc += __shfl_xor_sync(node_mask, acc, 1, 32);\n"
+                    f"        if (l_lane == static_cast<int>(bn)) row_out = acc;\n"
                     f"      }}\n"
                     f"      if (l_lane < {n_mm}) {{\n"
                     f"        const float val_s = {scaled_nt};\n"
@@ -416,13 +451,12 @@ def _try_emit_warp_2d_matmul(
                     f"          for (unsigned int kc = 0; kc < {k_chunks}u; ++kc) {{\n"
                     f"            acc = fmaf(a_reg[kc], b_reg[bn][kc], acc);\n"
                     f"          }}\n"
-                    f"          acc += __shfl_down_sync(node_mask, acc, 16, 32);\n"
-                    f"          acc += __shfl_down_sync(node_mask, acc, 8, 32);\n"
-                    f"          acc += __shfl_down_sync(node_mask, acc, 4, 32);\n"
-                    f"          acc += __shfl_down_sync(node_mask, acc, 2, 32);\n"
-                    f"          acc += __shfl_down_sync(node_mask, acc, 1, 32);\n"
-                    f"          const float sum_bn = __shfl_sync(node_mask, acc, 0, 32);\n"
-                    f"          if (l_lane == static_cast<int>(bn)) row_out = sum_bn;\n"
+                    f"          acc += __shfl_xor_sync(node_mask, acc, 16, 32);\n"
+                    f"          acc += __shfl_xor_sync(node_mask, acc, 8, 32);\n"
+                    f"          acc += __shfl_xor_sync(node_mask, acc, 4, 32);\n"
+                    f"          acc += __shfl_xor_sync(node_mask, acc, 2, 32);\n"
+                    f"          acc += __shfl_xor_sync(node_mask, acc, 1, 32);\n"
+                    f"          if (l_lane == static_cast<int>(bn)) row_out = acc;\n"
                     f"        }}\n"
                     f"        const unsigned int out_col = bn_base + static_cast<unsigned int>(l_lane);\n"
                     f"        if (l_lane < {n_blk} && out_col < {n_mm}u) {{\n"
@@ -444,15 +478,15 @@ def _try_emit_warp_2d_matmul(
             k_lbl_nn = l1_mm[1]
             if l0_mm[1] == m_lbl_mm and l0_mm[2] == k_lbl_nn:
                 a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
-                    in0_mm,
-                    in1_mm,
+                    in0_src,
+                    in1_src,
                     False,
                     int(sh1_mm[1].factor),
                 )
             elif l0_mm[1] == k_lbl_nn and l0_mm[2] == m_lbl_mm:
                 a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
-                    in0_mm,
-                    in1_mm,
+                    in0_src,
+                    in1_src,
                     True,
                     int(sh1_mm[1].factor),
                 )
@@ -460,19 +494,24 @@ def _try_emit_warp_2d_matmul(
             k_lbl_nn = l0_mm[1]
             if l1_mm[1] == m_lbl_mm and l1_mm[2] == k_lbl_nn:
                 a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
-                    in1_mm,
-                    in0_mm,
+                    in1_src,
+                    in0_src,
                     False,
                     int(sh0_mm[1].factor),
                 )
             elif l1_mm[1] == k_lbl_nn and l1_mm[2] == m_lbl_mm:
                 a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
-                    in1_mm,
-                    in0_mm,
+                    in1_src,
+                    in0_src,
                     True,
                     int(sh0_mm[1].factor),
                 )
-        if a_ch_nn is not None and b_ch_nn is not None and k_nn >= 4:
+        if (
+            a_ch_nn is not None
+            and b_ch_nn is not None
+            and k_nn >= 4
+            and (a_ch_nn in eff_smem_offsets or len(reg.steps) <= 8)
+        ):
             scaled_nn = (
                 "ein_acc"
                 if coeff == (1, 1)
@@ -4109,6 +4148,7 @@ def emit_cuda_resident_dynamic_source(
     uses_dynk_gemm_tn_64 = False
     uses_dynk_gemm_tn_64_b2 = False
     uses_dynk_gemm_tn_narrow = False
+    uses_dynk_gemm_tn_narrow_b2 = False
     uses_dynk_gemm_tn_wmma = False
     uses_dynk_gemm_tn_wmma_b2 = False
     uses_auto_csr = False
@@ -4303,15 +4343,32 @@ def emit_cuda_resident_dynamic_source(
         ):
             continue
         _mv, _nv = int(_md.factor), int(_nd.factor)
-        if not (16 <= _mv <= 64 and 8 <= _nv <= 64 and (_nv % 8 == 0)):
+        _is_wide_b2 = 16 <= _mv <= 64 and 8 <= _nv <= 64 and (_nv % 8 == 0)
+        _is_narrow_b2 = (
+            (not _is_wide_b2)
+            and 4 <= _mv <= 32
+            and (_mv % 4 == 0)
+            and 4 <= _nv <= 8
+            and (_nv % 4 == 0)
+        )
+        if not (_is_wide_b2 or _is_narrow_b2):
             continue
         _cout = static_gemm_add_target.get(_gi, _gi)
         if _cout not in static_offsets:
             continue
-        _sb2_meta[_gi] = (_as, _bs, _mv, _nv, _kd, _cout, int(_bs in fp16_dyn_steps))
-    _sb2_by_a: dict[tuple[int, SymDim, int, int], list[int]] = {}
-    for _gi, (_as, _bs, _mv, _nv, _kd, _cout, _blp) in _sb2_meta.items():
-        _sb2_by_a.setdefault((_as, _kd, _mv, _blp), []).append(_gi)
+        _sb2_meta[_gi] = (
+            _as,
+            _bs,
+            _mv,
+            _nv,
+            _kd,
+            _cout,
+            int(_bs in fp16_dyn_steps),
+            int(_is_narrow_b2),
+        )
+    _sb2_by_a: dict[tuple[int, SymDim, int, int, int], list[int]] = {}
+    for _gi, (_as, _bs, _mv, _nv, _kd, _cout, _blp, _is_nr_b2) in _sb2_meta.items():
+        _sb2_by_a.setdefault((_as, _kd, _mv, _blp, _is_nr_b2), []).append(_gi)
     for _key_a, _glist in _sb2_by_a.items():
         if len(_glist) < 2:
             continue
@@ -4319,16 +4376,20 @@ def emit_cuda_resident_dynamic_source(
         for _idx0, _g0 in enumerate(_glist):
             if _idx0 in _used_idx:
                 continue
-            _as0, _bs0, _mv0, _nv0, _kd0, _cout0, _blp0 = _sb2_meta[_g0]
+            _as0, _bs0, _mv0, _nv0, _kd0, _cout0, _blp0, _is_nr0 = _sb2_meta[_g0]
             for _idx1 in range(_idx0 + 1, len(_glist)):
                 if _idx1 in _used_idx:
                     continue
                 _g1 = _glist[_idx1]
-                _as1, _bs1, _mv1, _nv1, _kd1, _cout1, _blp1 = _sb2_meta[_g1]
-                if _nv0 + _nv1 > 128:
-                    continue
-                if use_lowp_gemm and (_nv0 + _nv1) > 64 and _mv0 > 32:
-                    continue
+                _as1, _bs1, _mv1, _nv1, _kd1, _cout1, _blp1, _is_nr1 = _sb2_meta[_g1]
+                if _is_nr0:
+                    if _nv0 + _nv1 > 16:
+                        continue
+                else:
+                    if _nv0 + _nv1 > 128:
+                        continue
+                    if use_lowp_gemm and (_nv0 + _nv1) > 64 and _mv0 > 32:
+                        continue
                 if _cout0 == _cout1:
                     continue
                 # Require b1 already live at g0 (zero lifetime extension / chunk-safe)
@@ -7406,7 +7467,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 and len(st_s.inputs) == 2
                 and st_s.node.spec.dtype == "float32"
                 and _accumulation_dtype(plan, s) == "float32"
-                and inner >= 64
+                and inner >= 16
             ):
                 mm_code = _try_emit_warp_2d_matmul(
                     s=s,
@@ -7423,6 +7484,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     fp16_skip_f32=fp16_skip_f32,
                     lowp_ty=lowp_ty,
                     lowp_f_to_1=lowp_f_to_1,
+                    lowp_1_to_f=lowp_1_to_f,
                 )
                 if mm_code is not None:
                     body_lines.append(mm_code)
@@ -8407,11 +8469,24 @@ __global__ void __launch_bounds__(256) {kname}(
                                     (sb_ty, sa_ty) if sw_nr else (sa_ty, sb_ty)
                                 )
                                 ntr_s = 1 if sw_nr else 0
-                                max_m_s = 32 if nm_s <= 32 else 64
+                                max_m_s = (
+                                    4
+                                    if nm_s <= 4
+                                    else (
+                                        8
+                                        if nm_s <= 8
+                                        else (
+                                            16
+                                            if nm_s <= 16
+                                            else (32 if nm_s <= 32 else 64)
+                                        )
+                                    )
+                                )
                                 max_n_s = 4 if nn_s <= 4 else (8 if nn_s <= 8 else 16)
                                 sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
+                                k_cta_s = 1024 if (sm_v * sn_v <= 64) else 256
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + 255LL) / 256LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + {k_cta_s - 1}LL) / {k_cta_s}LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
                                     f"        {prefix}dynk_gemm_tn_narrow<{nta_s}, {ntb_s}, {max_m_s}, {max_n_s}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(\n"
                                     f"            {nm_s}, {nn_s}, K_g64, {alpha_val:.9e}f, {na_s}, {nb_s}, {sc_p}, {n_g_val}, split_k, 0, {ntr_s}); }}"
                                 )
@@ -8545,7 +8620,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     if i in shared_a_b2_partner:
                         # Pass 3B: Emit fused shared-A dual-output dynamic-K GEMM for (i, g1).
                         g1_b2 = shared_a_b2_partner[i]
-                        _, b1_s_b2, _, n1_b2, _, c1_out_s, _ = _sb2_meta[g1_b2]
+                        _, b1_s_b2, _, n1_b2, _, c1_out_s, _, _ = _sb2_meta[g1_b2]
                         alpha1_b2 = float(
                             Fraction(*plan.steps[g1_b2].node.attrs["coefficient"])
                         )
@@ -8586,7 +8661,32 @@ __global__ void __launch_bounds__(256) {kname}(
                         )
                         n_tot_b2 = n_g_val + n1_b2
                         sk_mult_p = 1 if (m_g_val * n_tot_b2 <= 1024) else 2
-                        if use_lowp_gemm:
+                        is_narrow_pair = bool(_sb2_meta[i][7])
+                        if is_narrow_pair:
+                            uses_dynk_gemm_tn_narrow_b2 = True
+                            max_m_nb2 = (
+                                4
+                                if m_g_val <= 4
+                                else (
+                                    8 if m_g_val <= 8 else (16 if m_g_val <= 16 else 32)
+                                )
+                            )
+                            max_n0_nb2 = 4 if n_g_val <= 4 else 8
+                            max_n1_nb2 = 4 if n1_b2 <= 4 else 8
+                            k_cta_nb2 = 1024 if (m_g_val * n_tot_b2 <= 64) else 256
+                            gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+{z0_pre}    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_p} * ctx->sm_count));
+      int split_k = static_cast<int>((K_g64 + {k_cta_nb2 - 1}LL) / {k_cta_nb2}LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+      {prefix}dynk_gemm_tn_narrow_b2<{ta_dk}, {tb_dk}, {max_m_nb2}, {max_n0_nb2}, {max_n1_nb2}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(
+          {m_g_val}, {n_g_val}, {n1_b2}, K_g64, {alpha_val:.9e}f, {alpha1_b2:.9e}f, {a_ptr_dk}, {b_ptr_dk}, {b1_ptr_b2},
+          {c_ptr}, {n_g_val}, {c1_ptr_b2}, {n1_b2}, split_k);
+    }}
+  }}"""
+                        elif use_lowp_gemm:
                             uses_dynk_gemm_tn_wmma = True
                             uses_dynk_gemm_tn_wmma_b2 = True
                             bm_p = (
@@ -8693,14 +8793,25 @@ __global__ void __launch_bounds__(256) {kname}(
                             )
                             nr_ta, nr_tb = (tb_dk, ta_dk) if swap_nr else (ta_dk, tb_dk)
                             nr_tr = 1 if swap_nr else 0
-                            max_m_nr = 32 if nr_m <= 32 else 64
+                            max_m_nr = (
+                                4
+                                if nr_m <= 4
+                                else (
+                                    8
+                                    if nr_m <= 8
+                                    else (
+                                        16 if nr_m <= 16 else (32 if nr_m <= 32 else 64)
+                                    )
+                                )
+                            )
                             max_n_nr = 4 if nr_n <= 4 else (8 if nr_n <= 8 else 16)
                             sk_mult_nr = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            k_cta_nr = 1024 if (m_g_val * n_g_val <= 64) else 256
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
       const int max_sk = std::max(1, ({sk_mult_nr} * ctx->sm_count));
-      int split_k = static_cast<int>((K_g64 + 255LL) / 256LL);
+      int split_k = static_cast<int>((K_g64 + {k_cta_nr - 1}LL) / {k_cta_nr}LL);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
 {zero_before_split}      {prefix}dynk_gemm_tn_narrow<{nr_ta}, {nr_tb}, {max_m_nr}, {max_n_nr}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(
@@ -10185,6 +10296,7 @@ __global__ void __launch_bounds__(256) {kname}(
 }}
 """)
             else:
+                gs_bchk = [b.replace("return;", "continue;") for b in bounds_checks]
                 kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {kname}(
     int64_t src_count,
@@ -10193,12 +10305,13 @@ __global__ void __launch_bounds__(256) {kname}(
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
   if (d_skip_flag != nullptr && *d_skip_flag != 0) return;
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= src_count) return;
-  {chr(10).join("  " + p for p in pre_sc)}
-  {chr(10).join("  " + b for b in bounds_checks)}
-  const int64_t dst_flat = {dst_flat};
-  {atomic_stmt}
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < src_count; idx += stride) {{
+    {chr(10).join("    " + p for p in pre_sc)}
+    {chr(10).join("    " + b for b in gs_bchk)}
+    const int64_t dst_flat = {dst_flat};
+    {atomic_stmt}
+  }}
 }}
 """)
             if is_max and init_step is not None:
@@ -10730,9 +10843,9 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                 )
                 if can_auto_csr_step:
                     auto_zero_call = (
-                        f"{prefix}auto_csr_zero_if_invalid_f32<<<static_cast<int>((dst_cnt + 255LL) / 256LL), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
+                        f"{prefix}auto_csr_zero_if_invalid_f32<<<std::min<int>(static_cast<int>((dst_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
                         if dtype == "float32"
-                        else f"{prefix}auto_csr_zero_if_invalid_f64<<<static_cast<int>((dst_cnt + 255LL) / 256LL), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
+                        else f"{prefix}auto_csr_zero_if_invalid_f64<<<std::min<int>(static_cast<int>((dst_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
                     )
                     csr_fallback_stmt = f"""  {{
     const int64_t dst_cnt = {dst_cnt_expr};
@@ -10750,7 +10863,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
         {auto_zero_call}
         const int64_t src_cnt = {src_cnt_expr};
         if (src_cnt > 0) {{
-          const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
+          const int blks = std::min<int>(static_cast<int>((src_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4));
           {kname}<<<blks, 256, 0, stream>>>(src_cnt, d_rval_csr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
         }}
       }}
@@ -10806,7 +10919,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
       if (!has_ext_csr) {{
         const int64_t src_cnt = {src_cnt_expr};
         if (src_cnt > 0) {{
-          const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
+          const int blks = std::min<int>(static_cast<int>((src_cnt + 255LL) / 256LL), std::max(256, ctx->sm_count * 4));
           {kname}<<<blks, 256, 0, stream>>>(src_cnt, d_rval_csr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
         }}
       }}
@@ -11890,7 +12003,7 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             if (
                 target_sm_major >= 10
-                and total_chunk_ops >= 80
+                and total_chunk_ops >= (60 if use_lowp_gemm else 120)
                 and max_seg_peak_bpu * 65536 <= _full_l2
             ):
                 chunk_size = 65536
@@ -13488,7 +13601,193 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow(
 """,
         )
 
-    if uses_dynk_gemm_tn_64 or uses_dynk_gemm_tn_narrow or uses_dynk_gemm_tn_wmma:
+    if uses_dynk_gemm_tn_narrow_b2:
+        kernel_defs.insert(
+            0,
+            f"""
+template <typename TA, typename TB, int kMaxM = 32, int kMaxN0 = 8, int kMaxN1 = 8>
+__global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow_b2(
+    int M, int N0, int N1, int64_t K, float alpha0, float alpha1,
+    const TA* __restrict__ A,
+    const TB* __restrict__ B0,
+    const TB* __restrict__ B1,
+    float* __restrict__ C0, int ldc0,
+    float* __restrict__ C1, int ldc1,
+    int split_k) {{
+  const int sk_idx = static_cast<int>(blockIdx.x);
+  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
+  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
+  if (k_start >= k_end) return;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  __shared__ float sm_r0[8][kMaxN0][kMaxM];
+  __shared__ float sm_r1[8][kMaxN1][kMaxM];
+  const int m4 = M >> 2;
+  const int n0_4 = N0 >> 2;
+  const int n1_4 = N1 >> 2;
+  const int m4_pad = (m4 <= 1) ? 1 : ((m4 <= 2) ? 2 : ((m4 <= 4) ? 4 : 8));
+  const int shift_m4 = (m4 <= 1) ? 0 : ((m4 <= 2) ? 1 : ((m4 <= 4) ? 2 : 3));
+  const int rows_per_warp = 32 >> shift_m4;
+  const int col_m4 = lane & (m4_pad - 1);
+  const int sub_r = lane >> shift_m4;
+  const int warp_k0 = warp_id * rows_per_warp;
+  const int64_t blk_k_stride = static_cast<int64_t>(8 * rows_per_warp);
+  const int src_base = sub_r << shift_m4;
+  float acc0[4][kMaxN0];
+  float acc1[4][kMaxN1];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {{
+#pragma unroll
+    for (int j = 0; j < kMaxN0; ++j) acc0[q][j] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kMaxN1; ++j) acc1[q][j] = 0.0f;
+  }}
+  if (n0_4 <= m4_pad && n1_4 <= m4_pad) {{
+    for (int64_t kb = k_start + warp_k0; kb < k_end; kb += 2LL * blk_k_stride) {{
+      const int64_t k0 = kb + sub_r;
+      const int64_t k1 = k0 + blk_k_stride;
+      const bool v0 = (k0 < k_end);
+      const bool v1 = (k1 < k_end);
+      float a0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      float a1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      float b0_0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}}, b0_1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      float b1_0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}}, b1_1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      if (v0 && col_m4 < m4) {prefix}dynk_load4(A + k0 * static_cast<int64_t>(M) + (col_m4 << 2), a0);
+      if (v0 && col_m4 < n0_4) {prefix}dynk_load4(B0 + k0 * static_cast<int64_t>(N0) + (col_m4 << 2), b0_0);
+      if (v0 && col_m4 < n1_4) {prefix}dynk_load4(B1 + k0 * static_cast<int64_t>(N1) + (col_m4 << 2), b1_0);
+      if (v1 && col_m4 < m4) {prefix}dynk_load4(A + k1 * static_cast<int64_t>(M) + (col_m4 << 2), a1);
+      if (v1 && col_m4 < n0_4) {prefix}dynk_load4(B0 + k1 * static_cast<int64_t>(N0) + (col_m4 << 2), b0_1);
+      if (v1 && col_m4 < n1_4) {prefix}dynk_load4(B1 + k1 * static_cast<int64_t>(N1) + (col_m4 << 2), b1_1);
+#pragma unroll
+      for (int g = 0; g < (kMaxN0 >> 2); ++g) {{
+        if (g < n0_4) {{
+          const float u00 = __shfl_sync(0xffffffffu, b0_0[0], src_base + g);
+          const float u01 = __shfl_sync(0xffffffffu, b0_0[1], src_base + g);
+          const float u02 = __shfl_sync(0xffffffffu, b0_0[2], src_base + g);
+          const float u03 = __shfl_sync(0xffffffffu, b0_0[3], src_base + g);
+          const float u10 = __shfl_sync(0xffffffffu, b0_1[0], src_base + g);
+          const float u11 = __shfl_sync(0xffffffffu, b0_1[1], src_base + g);
+          const float u12 = __shfl_sync(0xffffffffu, b0_1[2], src_base + g);
+          const float u13 = __shfl_sync(0xffffffffu, b0_1[3], src_base + g);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {{
+            acc0[q][g * 4 + 0] = fmaf(a0[q], u00, fmaf(a1[q], u10, acc0[q][g * 4 + 0]));
+            acc0[q][g * 4 + 1] = fmaf(a0[q], u01, fmaf(a1[q], u11, acc0[q][g * 4 + 1]));
+            acc0[q][g * 4 + 2] = fmaf(a0[q], u02, fmaf(a1[q], u12, acc0[q][g * 4 + 2]));
+            acc0[q][g * 4 + 3] = fmaf(a0[q], u03, fmaf(a1[q], u13, acc0[q][g * 4 + 3]));
+          }}
+        }}
+      }}
+#pragma unroll
+      for (int g = 0; g < (kMaxN1 >> 2); ++g) {{
+        if (g < n1_4) {{
+          const float w00 = __shfl_sync(0xffffffffu, b1_0[0], src_base + g);
+          const float w01 = __shfl_sync(0xffffffffu, b1_0[1], src_base + g);
+          const float w02 = __shfl_sync(0xffffffffu, b1_0[2], src_base + g);
+          const float w03 = __shfl_sync(0xffffffffu, b1_0[3], src_base + g);
+          const float w10 = __shfl_sync(0xffffffffu, b1_1[0], src_base + g);
+          const float w11 = __shfl_sync(0xffffffffu, b1_1[1], src_base + g);
+          const float w12 = __shfl_sync(0xffffffffu, b1_1[2], src_base + g);
+          const float w13 = __shfl_sync(0xffffffffu, b1_1[3], src_base + g);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {{
+            acc1[q][g * 4 + 0] = fmaf(a0[q], w00, fmaf(a1[q], w10, acc1[q][g * 4 + 0]));
+            acc1[q][g * 4 + 1] = fmaf(a0[q], w01, fmaf(a1[q], w11, acc1[q][g * 4 + 1]));
+            acc1[q][g * 4 + 2] = fmaf(a0[q], w02, fmaf(a1[q], w12, acc1[q][g * 4 + 2]));
+            acc1[q][g * 4 + 3] = fmaf(a0[q], w03, fmaf(a1[q], w13, acc1[q][g * 4 + 3]));
+          }}
+        }}
+      }}
+    }}
+  }} else {{
+    for (int64_t kb = k_start + warp_k0; kb < k_end; kb += blk_k_stride) {{
+      const int64_t k = kb + sub_r;
+      if (k < k_end && col_m4 < m4) {{
+        float av[4];
+        {prefix}dynk_load4(A + k * static_cast<int64_t>(M) + (col_m4 << 2), av);
+#pragma unroll
+        for (int g = 0; g < (kMaxN0 >> 2); ++g) {{
+          if (g < n0_4) {{
+            float bv[4];
+            {prefix}dynk_load4(B0 + k * static_cast<int64_t>(N0) + (g << 2), bv);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {{
+              acc0[q][g * 4 + 0] = fmaf(av[q], bv[0], acc0[q][g * 4 + 0]);
+              acc0[q][g * 4 + 1] = fmaf(av[q], bv[1], acc0[q][g * 4 + 1]);
+              acc0[q][g * 4 + 2] = fmaf(av[q], bv[2], acc0[q][g * 4 + 2]);
+              acc0[q][g * 4 + 3] = fmaf(av[q], bv[3], acc0[q][g * 4 + 3]);
+            }}
+          }}
+        }}
+#pragma unroll
+        for (int g = 0; g < (kMaxN1 >> 2); ++g) {{
+          if (g < n1_4) {{
+            float bv[4];
+            {prefix}dynk_load4(B1 + k * static_cast<int64_t>(N1) + (g << 2), bv);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {{
+              acc1[q][g * 4 + 0] = fmaf(av[q], bv[0], acc1[q][g * 4 + 0]);
+              acc1[q][g * 4 + 1] = fmaf(av[q], bv[1], acc1[q][g * 4 + 1]);
+              acc1[q][g * 4 + 2] = fmaf(av[q], bv[2], acc1[q][g * 4 + 2]);
+              acc1[q][g * 4 + 3] = fmaf(av[q], bv[3], acc1[q][g * 4 + 3]);
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}
+#pragma unroll
+  for (int j = 0; j < kMaxN0; ++j) {{
+    if (j < N0) {{
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {{
+        float v = acc0[q][j];
+        for (int off = 16; off >= m4_pad; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (sub_r == 0 && col_m4 < m4) sm_r0[warp_id][j][(col_m4 << 2) + q] = v;
+      }}
+    }}
+  }}
+#pragma unroll
+  for (int j = 0; j < kMaxN1; ++j) {{
+    if (j < N1) {{
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {{
+        float v = acc1[q][j];
+        for (int off = 16; off >= m4_pad; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (sub_r == 0 && col_m4 < m4) sm_r1[warp_id][j][(col_m4 << 2) + q] = v;
+      }}
+    }}
+  }}
+  __syncthreads();
+  const int mn0 = M * N0;
+  for (int idx = tid; idx < mn0; idx += 256) {{
+    const int r_m = idx / N0;
+    const int r_j = idx - r_m * N0;
+    float sum = sm_r0[0][r_j][r_m];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) sum += sm_r0[w][r_j][r_m];
+    atomicAdd(C0 + r_m * ldc0 + r_j, alpha0 * sum);
+  }}
+  const int mn1 = M * N1;
+  for (int idx = tid; idx < mn1; idx += 256) {{
+    const int r_m = idx / N1;
+    const int r_j = idx - r_m * N1;
+    float sum = sm_r1[0][r_j][r_m];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) sum += sm_r1[w][r_j][r_m];
+    atomicAdd(C1 + r_m * ldc1 + r_j, alpha1 * sum);
+  }}
+}}
+""",
+        )
+
+    if (
+        uses_dynk_gemm_tn_64
+        or uses_dynk_gemm_tn_narrow
+        or uses_dynk_gemm_tn_narrow_b2
+        or uses_dynk_gemm_tn_wmma
+    ):
         bf16_dynk_helpers = (
             f"""
 template <>
@@ -13654,15 +13953,19 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_apply_pfx(
 __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f32(
     float* __restrict__ dst, int64_t n, const int32_t* __restrict__ d_valid) {{
   if (*d_valid != 0) return;
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
-  if (idx < n) dst[idx] = 0.0f;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < n; idx += stride) {{
+    dst[idx] = 0.0f;
+  }}
 }}
 
 __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
     double* __restrict__ dst, int64_t n, const int32_t* __restrict__ d_valid) {{
   if (*d_valid != 0) return;
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
-  if (idx < n) dst[idx] = 0.0;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < n; idx += stride) {{
+    dst[idx] = 0.0;
+  }}
 }}
 """,
         )
