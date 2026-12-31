@@ -41,6 +41,12 @@ import os
 import typing
 from fractions import Fraction
 
+from ._cuda_dynamic.tile_gemm_fusion import (
+    TileCrossGemmRegion,
+    emit_tile_cross_gemm_helpers,
+    emit_tile_cross_gemm_kernel,
+    match_tile_cross_gemm_regions,
+)
 from .cpu_resident_dynamic_emit import _uniform_constant_value
 from .cpu_resident_emit import (
     _PREFIX_RE,
@@ -1983,6 +1989,47 @@ def emit_cuda_resident_dynamic_source(
             if k_rd in mlp_absorbed:
                 row_dot_info.pop(k_rd, None)
 
+    # 2c. General Tile-IR Cross-GEMM 2-Layer BF16/FP16 Tensor Core fusion:
+    #     Matches arbitrary 2-GEMM chains (G1 -> lane-private pointwise DAG -> G2)
+    #     on any dynamic leading axis (E or N) and fuses them into a single sm_80+
+    #     MMA kernel keeping the intermediate activation tile in shared memory.
+    tile_gemm_regions: list[TileCrossGemmRegion] = []
+    if (
+        gemm_precision in ("bf16", "fp16", "fp16_fast")
+        and enable_node_local_fusion
+        and target_sm_major >= 8
+    ):
+        tile_gemm_regions = match_tile_cross_gemm_regions(
+            plan,
+            sym_shapes,
+            is_dynamic_step,
+            unbatched_gemm_steps,
+            target=plan.target,
+            excluded_steps=(
+                csr_absorbed
+                | mlp_absorbed
+                | frozenset(broadcast_batched_gemms)
+                | frozenset(run_grouped_gemms)
+                | frozenset(row_dot_info)
+                | frozenset(node_invariant_widths)
+            ),
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            output_step_set=output_step_set,
+        )
+    tile_gemm_by_anchor: dict[int, TileCrossGemmRegion] = {
+        r.anchor_step: r for r in tile_gemm_regions
+    }
+    tile_gemm_absorbed: frozenset[int] = frozenset().union(
+        *(r.absorbed_steps for r in tile_gemm_regions)
+    )
+    tile_gemm_hbm_keep: frozenset[int] = frozenset(
+        s for r in tile_gemm_regions for s in r.hbm_output_steps
+    )
+    if tile_gemm_regions:
+        gemm_steps = gemm_steps - tile_gemm_absorbed
+        unbatched_gemm_steps = unbatched_gemm_steps - tile_gemm_absorbed
+
     # 3. Partition per-row fused SymAxisLocal regions (both N-axis NodeLocal and
     #    E-axis EdgeLocal, or any dynamic symbol in sym_order: float4 EW + SMEM!).
     #    Break chains at CSR kernel launch barriers so no fused region ever spans
@@ -2031,11 +2078,16 @@ def emit_cuda_resident_dynamic_source(
         | set(csr_hbm_keep)
         | set(csr_absorbed)
         | set(mlp_absorbed)
+        | set(tile_gemm_absorbed)
+        | set(tile_gemm_hbm_keep)
         | set(force_materialize_steps)
         | set(node_invariant_widths)
         | set(row_dot_info)
         | set(all_gemm_steps)
     )
+    for _tgr in tile_gemm_regions:
+        _virt_sel_protected.add(_tgr.gemm1.in_step)
+        _virt_sel_protected.update(_tgr.pointwise.ext_inputs)
     if mlp_match is not None:
         _virt_sel_protected.add(mlp_match.x_step)
         if mlp_match.e_bias_step is not None:
@@ -2204,6 +2256,7 @@ def emit_cuda_resident_dynamic_source(
         base_region_absorbed = (
             csr_absorbed
             | mlp_absorbed
+            | tile_gemm_absorbed
             | frozenset(node_invariant_widths)
             | frozenset(row_dot_info)
         )
@@ -2214,6 +2267,11 @@ def emit_cuda_resident_dynamic_source(
             absorbed_boundary_ins.add(mlp_match.x_step)
             if mlp_match.e_bias_step is not None:
                 absorbed_boundary_ins.add(mlp_match.e_bias_step)
+        for _tgr in tile_gemm_regions:
+            absorbed_boundary_ins.add(_tgr.gemm1.in_step)
+            for _ei in _tgr.pointwise.ext_inputs:
+                if _ei not in base_region_absorbed:
+                    absorbed_boundary_ins.add(_ei)
         for i_niw in frozenset(node_invariant_widths) | frozenset(row_dot_info):
             if i_niw in csr_absorbed or i_niw in mlp_absorbed:
                 continue
@@ -2472,6 +2530,8 @@ def emit_cuda_resident_dynamic_source(
         region_barriers = set(csr_barriers) | set(row_dot_info)
         if mlp_match is not None:
             region_barriers.add(mlp_match.anchor_step)
+        for _tgr in tile_gemm_regions:
+            region_barriers.add(_tgr.anchor_step)
         for axis_sym in sym_order:
             raw_regions.extend(
                 _plan_node_local_regions(
@@ -2537,6 +2597,7 @@ def emit_cuda_resident_dynamic_source(
             (st.virtual and i not in csr_hbm_keep)
             or i in csr_absorbed
             or i in mlp_absorbed
+            or i in tile_gemm_absorbed
             or i in support_elided_steps
             or i in uniform_constants
         ):
@@ -2547,6 +2608,12 @@ def emit_cuda_resident_dynamic_source(
         all_consumers[mlp_match.x_step].add(mlp_match.anchor_step)
         if mlp_match.e_bias_step is not None:
             all_consumers[mlp_match.e_bias_step].add(mlp_match.anchor_step)
+    for _tgr in tile_gemm_regions:
+        all_consumers[_tgr.gemm1.in_step].add(_tgr.anchor_step)
+        all_consumers[_tgr.gemm1.weight_step].add(_tgr.anchor_step)
+        all_consumers[_tgr.gemm2.weight_step].add(_tgr.anchor_step)
+        for _ei in _tgr.pointwise.ext_inputs:
+            all_consumers[_ei].add(_tgr.anchor_step)
     for out_s in output_step_set:
         all_consumers[out_s].add(-1)
     for k_s in csr_hbm_keep:
@@ -3882,6 +3949,43 @@ def emit_cuda_resident_dynamic_source(
             ):
                 fp16_dyn_steps.add(g_step)
 
+        # Store fused TileCrossGemmRegion outputs (Y, and saved Z / H) in compact
+        # BF16/FP16 whenever every consumer supports lowp reads (vec_ew or
+        # another TileCrossGemmRegion), halving HBM traffic across tile chains.
+        for _tgr in tile_gemm_regions:
+            for _ts in _tgr.hbm_output_steps:
+                if (
+                    _ts in output_step_set
+                    or _ts in csr_hbm_keep
+                    or _ts in internal_smem_only
+                    or _ts in fp16_dyn_steps
+                    or _ts in gemm_beta1_alias
+                    or _ts in used_beta1_res
+                    or plan.steps[_ts].node.spec.dtype != "float32"
+                ):
+                    continue
+                _t_cons = all_consumers[_ts]
+                if not _t_cons:
+                    continue
+                _sp_t = _sym_product(sym_shapes[_ts])
+                if (
+                    _sp_t.sym is None
+                    or int(_sp_t.factor) < 32
+                    or (int(_sp_t.factor) % 4) != 0
+                ):
+                    continue
+                if all(
+                    (
+                        (rc := step_to_region.get(c)) is not None
+                        and rc.is_vec_ew
+                        and rc.sym_name == _sp_t.sym
+                        and rc.vec_width == int(_sp_t.factor)
+                    )
+                    or (c in tile_gemm_by_anchor)
+                    for c in _t_cons
+                ):
+                    fp16_dyn_steps.add(_ts)
+
         # Also store wide pure vec_ew outputs (e.g. z = X@W + b saved for backward
         # d_SiLU/d_GELU) in compact FP16 when all consumers are same-symbol/width
         # vec_ew regions, halving saved-activation VRAM and HBM traffic.
@@ -3908,10 +4012,13 @@ def emit_cuda_resident_dynamic_source(
                 if not ext_cons:
                     continue
                 if all(
-                    (rc := step_to_region.get(c)) is not None
-                    and rc.is_vec_ew
-                    and rc.sym_name == reg_p.sym_name
-                    and rc.vec_width == reg_p.vec_width
+                    (
+                        (rc := step_to_region.get(c)) is not None
+                        and rc.is_vec_ew
+                        and rc.sym_name == reg_p.sym_name
+                        and rc.vec_width == reg_p.vec_width
+                    )
+                    or (c in tile_gemm_by_anchor)
                     for c in ext_cons
                 ):
                     fp16_dyn_steps.add(s)
@@ -4582,6 +4689,8 @@ def emit_cuda_resident_dynamic_source(
             continue
         if i in mlp_absorbed and i not in mlp_hbm_keep:
             continue
+        if i in tile_gemm_absorbed and i not in tile_gemm_hbm_keep:
+            continue
         if i in support_elided_steps:
             continue
         if step.node.op == "input" or i in topo_invariant_steps:
@@ -4623,6 +4732,14 @@ def emit_cuda_resident_dynamic_source(
             sub_eff = zero_add_alias.get(sub_ch, gemm_beta1_alias.get(sub_ch, sub_ch))
             if sub_eff in slot_last:
                 slot_last[sub_eff] = max(slot_last[sub_eff], max_g_el)
+    for _tgr in tile_gemm_regions:
+        for _tout in _tgr.hbm_output_steps:
+            if _tout in slot_first:
+                slot_first[_tout] = min(slot_first[_tout], _tgr.first_step)
+        for _tin in (_tgr.gemm1.in_step, *_tgr.pointwise.ext_inputs):
+            _tin_eff = zero_add_alias.get(_tin, gemm_beta1_alias.get(_tin, _tin))
+            if _tin_eff in slot_last:
+                slot_last[_tin_eff] = max(slot_last[_tin_eff], _tgr.anchor_step)
     if csr_match is not None:
         bwd_in = plan.steps[csr_match.bwd_select_step].inputs[0]
         if bwd_in in slot_last:
@@ -7174,6 +7291,11 @@ __global__ void __launch_bounds__(256) {kname}(
         kernel_defs.append(mlp_code)
         if mlp_load_stmts:
             load_time_stmts.append(mlp_load_stmts)
+
+    if tile_gemm_regions:
+        kernel_defs.append(
+            emit_tile_cross_gemm_helpers(prefix=prefix, use_bf16=use_bf16_gemm)
+        )
 
     # Emit kernels for each NodeLocalRegion.
     region_emitted: set[int] = set()
@@ -10390,6 +10512,40 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                 continue
             if i in mlp_absorbed:
                 continue
+
+        if i in tile_gemm_absorbed:
+            if i in tile_gemm_by_anchor:
+                _tgr = tile_gemm_by_anchor[i]
+                _tg_ksrc, _tg_launch, _tg_w, _tg_r = emit_tile_cross_gemm_kernel(
+                    _tgr,
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                    fp16_weight_map=fp16_weight_map,
+                    node_invariant_widths=node_invariant_widths,
+                    use_bf16=use_bf16_gemm,
+                    prefix=prefix,
+                )
+                kernel_defs.append(_tg_ksrc)
+                _add_eval(
+                    _tg_launch,
+                    _tgr.first_step,
+                    _tgr.anchor_step,
+                    _tg_w,
+                    _tg_r,
+                    uses_cublas=False,
+                    force_lane0=False,
+                    cost=2,
+                    chunk_sym=_tgr.sym_name,
+                    chunk_kind="normal",
+                )
+            continue
 
         if i in support_elided_steps:
             continue

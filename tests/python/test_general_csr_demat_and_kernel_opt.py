@@ -813,17 +813,21 @@ def test_rscatter_csr_v2_and_per_segment_chunk_sizing() -> None:
     x = tr.register_input("x", (16, 64), dtype="float32")
     w0 = tr.register_input("w0", (64, 64), dtype="float32")
     w1 = tr.register_input("w1", (64, 64), dtype="float32")
+    w1b = tr.register_input("w1b", (64, 64), dtype="float32")
     w2 = tr.register_input("w2", (64, 512), dtype="float32")
     w3 = tr.register_input("w3", (512, 512), dtype="float32")
     w4 = tr.register_input("w4", (512, 64), dtype="float32")
     dst_idx = tr.register_input("dst_idx", (16,), dtype="int64")
 
-    # Segment 1 (narrow, fits 65536): E -> (E, 64) -> tanh -> (E, 64) -> rscatter_csr_v2 -> (N, 64)
+    # Segment 1 (narrow, fits 65536): 3-layer (E, 64) MLP -> rscatter_csr_v2 -> (N, 64)
+    # Even after Tile-IR 2-layer cross-GEMM fusion fuses (w0, w1), h1 -> tanh -> w1b
+    # keeps an intermediate narrow E buffer so Segment 1 exercises 65536 chunk sizing.
     h0 = tanh(einsum("ek,kn->en", x.node, w0.node))
-    h1 = einsum("ek,kn->en", h0, w1.node)
+    h1 = tanh(einsum("ek,kn->en", h0, w1.node))
+    h2 = einsum("ek,kn->en", h1, w1b.node)
     n_idx = Index("node", IndexSpace("_array_extent_4", "matrix", 4))
     n1 = runtime_indexed_scatter_add(
-        h1, ((0, dst_idx.node),), (n_idx, h1.spec.indices[1])
+        h2, ((0, dst_idx.node),), (n_idx, h2.spec.indices[1])
     )
     n1_act = tanh(n1)
 
@@ -1155,3 +1159,78 @@ def test_static_map_fold_and_direct_sparse_contraction_end_to_end() -> None:
     assert "float b_blk[2];" in src
     assert "float b_blk[1];" in src
     assert "sm_all[kNodesPerBlk][4];" in src
+
+
+def test_tile_gemm_budget_derived_from_cuda_target_info() -> None:
+    """TileGemmBudget derives SMEM, register, occupancy, and tile-M limits from
+    CudaTargetInfo rather than hardcoded per-GPU constants."""
+    from generative_compiler.tensor._cuda_dynamic.tile_gemm_fusion import TileGemmBudget
+
+    b_sm120 = TileGemmBudget.from_target(cuda_target_info("sm_120"))
+    b_sm80 = TileGemmBudget.from_target(cuda_target_info("sm_80"))
+    b_sm90 = TileGemmBudget.from_target(cuda_target_info("sm_90"))
+    b_sm75 = TileGemmBudget.from_target(cuda_target_info("sm_75"))
+
+    assert b_sm120.supported and b_sm80.supported and b_sm90.supported
+    assert not b_sm75.supported
+    assert b_sm75.select_tile_m(32, 64, 32) is None
+    # sm_80/sm_90 have >= 160 KiB SMEM/SM (3-CTA budget capped at 48 KiB block limit),
+    # while sm_120 has 100 KiB SMEM/SM (3-CTA budget = 34,133 B).
+    assert b_sm80.smem_per_cta_bytes == 49152
+    assert b_sm90.smem_per_cta_bytes == 49152
+    assert b_sm120.smem_per_cta_bytes == 102400 // 3
+    # Standard MLP tiles fit on sm_80/sm_90/sm_120; oversized H=128 exceeds reg occupancy budget.
+    assert b_sm120.select_tile_m(32, 64, 32) == (32, 64)
+    assert b_sm120.select_tile_m(96, 96, 96) == (32, 64)
+    assert b_sm120.select_tile_m(64, 128, 64) is None
+    # Wide K1=128, H=96, D2=96 fits BM=64 on sm_80 (48 KiB/CTA) while sm_120 (33.3 KiB/CTA)
+    # automatically adapts down to BM=16 to preserve 3-CTA/SM residency.
+    assert b_sm80.select_tile_m(128, 96, 96) == (32, 64)
+    assert b_sm120.select_tile_m(128, 96, 96) == (16, 16)
+
+
+def test_tile_cross_gemm_fusion_fwd_bwd_and_mutable_weights() -> None:
+    """Tile-IR 2-layer BF16 cross-GEMM fusion matches forward + backward chains
+    (with saved Z and saved H for trainable weight gradients), eliminates cuBLAS
+    calls for fused layers, and uses runtime SM-count tile dispatch."""
+    from generative_compiler.tensor.ir import multiply
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 32), dtype="float32")
+    dy = tr.register_input("dy", (16, 32), dtype="float32")
+    # Trainable (mutable) weights — not in weight_feeds!
+    w1 = tr.register_input("w1", (32, 64), dtype="float32")
+    w2 = tr.register_input("w2", (64, 32), dtype="float32")
+
+    # Forward: Z = X @ W1; H = tanh(Z); Y = H @ W2 (Z saved for external output, H saved for bwd & dW2)
+    z = tr.matmul(x, w1)
+    h = tr.tanh(z)
+    y = tr.matmul(h, w2)
+    # Backward (ordered after forward Y, just like reverse-mode AD):
+    # dH = (Y * dy) @ W2^T; dZ = dH * (1 - H^2); dX = dZ @ W1^T
+    dy_eff = tr.multiply(y, dy)
+    dh = einsum("ek,nk->en", dy_eff.node, w2.node)
+    dtanh = tr.subtract(1.0, tr.multiply(h, h))
+    dz = multiply(dh, dtanh.node)
+    dx = einsum("ek,nk->en", dz, w1.node)
+    # Weight gradient consuming H_saved (exercises save_h=True!).
+    dw2 = tr.tensordot(h, dy_eff, axes=([0], [0]))
+
+    prog = Program({"y": y.node, "z_out": z.node, "dx": dx, "dw2": dw2.node})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "dy": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="ttg_",
+    )
+    src = bundle.cuda_source
+    # Both forward (r0, save_z=True, save_h=True) and backward (r1) fuse into tile_gemm2 kernels!
+    assert "ttg_tile_gemm2_r0<" in src
+    assert "ttg_tile_gemm2_r1<" in src
+    assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in src
+    assert "static_cast<int64_t>(ctx->sm_count) *" in src
+    # Zero cuBLAS GEMM calls left (forward + backward 2-layer MLPs fused; dw2 uses dynk_gemm_tn_wmma).
+    assert "cublasGemmEx(" not in src
