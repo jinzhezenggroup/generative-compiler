@@ -55,7 +55,9 @@ def _identity_node(r: int, r_idx: Index, r2_idx: Index, dtype: str) -> Node:
     return constant(eye, TensorSpec((r_idx, r2_idx), dtype=dtype, role="constant"))
 
 
-def _validate_dims(n: int, r: int, k: int | None = None, dtype: str = "float64") -> None:
+def _validate_dims(
+    n: int, r: int, k: int | None = None, dtype: str = "float64"
+) -> None:
     if type(n) is not int or n <= 0:
         raise ValueError(f"state dimension n must be a positive int, got {n!r}")
     if type(r) is not int or r <= 0:
@@ -95,8 +97,12 @@ def build_woodbury_factor_program(
     r_idx = Index("r", r_space)
     r2_idx = Index("s", r_space)
 
-    d_in = input_tensor("D", TensorSpec((n_idx,), dtype=dtype, role="input", differentiable=True))
-    u_in = input_tensor("U", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True))
+    d_in = input_tensor(
+        "D", TensorSpec((n_idx,), dtype=dtype, role="input", differentiable=True)
+    )
+    u_in = input_tensor(
+        "U", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True)
+    )
     d_inv_u = _inv_diag_scale(d_in, u_in, n_idx, r_idx)
     eye = _identity_node(r, r_idx, r2_idx, dtype)
 
@@ -106,8 +112,12 @@ def build_woodbury_factor_program(
         chol = cholesky(cap)
         return Program({"L": chol, "d_inv_U": d_inv_u})
 
-    v_in = input_tensor("V", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True))
-    m_in = input_tensor("M", TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True))
+    v_in = input_tensor(
+        "V", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True)
+    )
+    m_in = input_tensor(
+        "M", TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True)
+    )
     v_d_inv_u = einsum("nr,ns->rs", v_in, d_inv_u)
     mvdu = einsum("ra,as->rs", m_in, v_d_inv_u)
     cap = add(eye, mvdu)
@@ -140,23 +150,43 @@ def build_woodbury_apply_program(
     r2_idx = Index("s", r_space)
     k_idx = Index("k", k_space)
 
-    d_in = input_tensor("D", TensorSpec((n_idx,), dtype=dtype, role="input", differentiable=True))
-    d_inv_u = input_tensor(
-        "d_inv_U", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True)
+    d_in = input_tensor(
+        "D", TensorSpec((n_idx,), dtype=dtype, role="input", differentiable=True)
     )
-    b_in = input_tensor("B", TensorSpec((n_idx, k_idx), dtype=dtype, role="input", differentiable=True))
+    d_inv_u = input_tensor(
+        "d_inv_U",
+        TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True),
+    )
+    b_in = input_tensor(
+        "B", TensorSpec((n_idx, k_idx), dtype=dtype, role="input", differentiable=True)
+    )
     d_inv_b = _inv_diag_scale(d_in, b_in, n_idx, k_idx)
 
     if symmetric_unit_coupling:
-        u_in = input_tensor("U", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True))
-        chol = input_tensor("L", TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True))
+        u_in = input_tensor(
+            "U",
+            TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True),
+        )
+        chol = input_tensor(
+            "L",
+            TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True),
+        )
         proj_rhs = einsum("nr,nk->rk", u_in, d_inv_b)
         y_half = triangular_solve(chol, proj_rhs, lower=True, transpose_a=False)
         y_sol = triangular_solve(chol, y_half, lower=True, transpose_a=True)
     else:
-        v_in = input_tensor("V", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True))
-        m_in = input_tensor("M", TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True))
-        w_in = input_tensor("W", TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True))
+        v_in = input_tensor(
+            "V",
+            TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True),
+        )
+        m_in = input_tensor(
+            "M",
+            TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True),
+        )
+        w_in = input_tensor(
+            "W",
+            TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True),
+        )
         v_d_inv_b = einsum("nr,nk->rk", v_in, d_inv_b)
         proj_rhs = einsum("ra,ak->rk", m_in, v_d_inv_b)
         y_sol = solve(w_in, proj_rhs)
@@ -188,9 +218,15 @@ def build_woodbury_solve_program(
     r2_idx = Index("s", r_space)
     k_idx = Index("k", k_space)
 
-    d_in = input_tensor("D", TensorSpec((n_idx,), dtype=dtype, role="input", differentiable=True))
-    u_in = input_tensor("U", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True))
-    b_in = input_tensor("B", TensorSpec((n_idx, k_idx), dtype=dtype, role="input", differentiable=True))
+    d_in = input_tensor(
+        "D", TensorSpec((n_idx,), dtype=dtype, role="input", differentiable=True)
+    )
+    u_in = input_tensor(
+        "U", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True)
+    )
+    b_in = input_tensor(
+        "B", TensorSpec((n_idx, k_idx), dtype=dtype, role="input", differentiable=True)
+    )
 
     d_inv_u = _inv_diag_scale(d_in, u_in, n_idx, r_idx)
     d_inv_b = _inv_diag_scale(d_in, b_in, n_idx, k_idx)
@@ -203,8 +239,14 @@ def build_woodbury_solve_program(
         y_half = triangular_solve(chol, proj_rhs, lower=True, transpose_a=False)
         y_sol = triangular_solve(chol, y_half, lower=True, transpose_a=True)
     else:
-        v_in = input_tensor("V", TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True))
-        m_in = input_tensor("M", TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True))
+        v_in = input_tensor(
+            "V",
+            TensorSpec((n_idx, r_idx), dtype=dtype, role="input", differentiable=True),
+        )
+        m_in = input_tensor(
+            "M",
+            TensorSpec((r_idx, r2_idx), dtype=dtype, role="input", differentiable=True),
+        )
         v_d_inv_u = einsum("nr,ns->rs", v_in, d_inv_u)
         cap = add(eye, einsum("ra,as->rs", m_in, v_d_inv_u))
         v_d_inv_b = einsum("nr,nk->rk", v_in, d_inv_b)
@@ -356,7 +398,11 @@ def factor_woodbury_operator(
         )
 
     v = u if v_mat is None else np.asarray(v_mat, dtype=np.float64)
-    m = np.eye(r, dtype=np.float64) if m_mat is None else np.asarray(m_mat, dtype=np.float64)
+    m = (
+        np.eye(r, dtype=np.float64)
+        if m_mat is None
+        else np.asarray(m_mat, dtype=np.float64)
+    )
     if v.shape != (n, r):
         raise ValueError(f"V must have shape {(n, r)}, got {v.shape}")
     if m.shape != (r, r):

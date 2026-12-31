@@ -38,7 +38,11 @@ def test_tier2_cpu_resident_scan_multi_carry_swap_and_xs_ys(tmp_path: Path) -> N
 
     # Swap carries simultaneously: c0_next = c1 + alpha * sin(x), c1_next = 0.9 * c0
     c0_next = add(c1, multiply(broadcast(alpha, (d,), ()), sin(x)))
-    c1_next = add(broadcast(constant(0, TensorSpec(dtype="float64", role="constant")), (d,), ()), c0, coefficients=(0, Fraction(9, 10)))
+    c1_next = add(
+        broadcast(constant(0, TensorSpec(dtype="float64", role="constant")), (d,), ()),
+        c0,
+        coefficients=(0, Fraction(9, 10)),
+    )
     obs = reduce_sum(multiply(c0_next, c1_next), (0,))
     scan = ScanProgram(
         body=Program({"c0_next": c0_next, "c1_next": c1_next, "obs": obs}),
@@ -59,8 +63,12 @@ def test_tier2_cpu_resident_scan_multi_carry_swap_and_xs_ys(tmp_path: Path) -> N
     try:
         out = runner(init_c, xs_val, params)
         assert out.steps == 40
-        np.testing.assert_allclose(out.final_carry["c0"], ref.final_carry["c0"], rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(out.final_carry["c1"], ref.final_carry["c1"], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            out.final_carry["c0"], ref.final_carry["c0"], rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            out.final_carry["c1"], ref.final_carry["c1"], rtol=1e-12, atol=1e-12
+        )
         np.testing.assert_allclose(out.ys["obs"], ref.ys["obs"], rtol=1e-12, atol=1e-12)
     finally:
         runner.close()

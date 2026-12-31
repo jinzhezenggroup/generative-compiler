@@ -876,7 +876,7 @@ def plan_cuda(
     library_bytes: int = 4 * 1024**2,
     provider_bytes: int = MIN_PROVIDER_BYTES,
     reassociate_contractions: bool = True,
-    dynamic_remat_spec: tuple[typing.Any, ...] | None = None,
+    dynamic_remat_spec: typing.Any = None,
 ) -> TensorPlan:
     """Plan all allocations before preparation; shrink packing tiles to fit.
 
@@ -926,15 +926,61 @@ def plan_cuda(
     if dynamic_remat_spec is not None and not schedule.recompute:
         from .dynamic_remat import rematerialize_long_lived_dynamic_steps
 
-        remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
-        nodes, inputs, outputs = rematerialize_long_lived_dynamic_steps(
-            nodes,
-            inputs,
-            outputs,
-            dynamic_axes=remat_dyn_axes,
-            symbol_order=remat_sym_order,
-            index_target_symbols=remat_idx_targets,
-        )
+        remat_enabled = True
+        remat_tier0_bpu: int | None = None
+        remat_tier1_bpu = 81920
+        remat_tier2_bpu = 163840
+        if hasattr(dynamic_remat_spec, "dynamic_axes") and hasattr(
+            dynamic_remat_spec, "symbol_order"
+        ):
+            remat_dyn_axes = dynamic_remat_spec.dynamic_axes
+            remat_sym_order = dynamic_remat_spec.symbol_order
+            remat_idx_targets = getattr(
+                dynamic_remat_spec, "index_target_symbols", None
+            )
+            remat_prec = getattr(dynamic_remat_spec, "gemm_precision", "fp32")
+            raw_t0 = getattr(dynamic_remat_spec, "tier0_trigger_bpu", None)
+            remat_tier0_bpu = None if raw_t0 is None else int(raw_t0)
+            remat_tier1_bpu = int(
+                getattr(dynamic_remat_spec, "tier1_trigger_bpu", 81920)
+            )
+            remat_tier2_bpu = int(
+                getattr(dynamic_remat_spec, "tier2_trigger_bpu", 163840)
+            )
+            remat_enabled = bool(getattr(dynamic_remat_spec, "enabled", True))
+        elif len(dynamic_remat_spec) == 6:
+            (
+                remat_dyn_axes,
+                remat_sym_order,
+                remat_idx_targets,
+                remat_prec,
+                remat_tier1_bpu,
+                remat_tier2_bpu,
+            ) = dynamic_remat_spec
+        elif len(dynamic_remat_spec) == 4:
+            remat_dyn_axes, remat_sym_order, remat_idx_targets, remat_prec = (
+                dynamic_remat_spec
+            )
+        else:
+            remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
+            remat_prec = "fp32"
+        if remat_enabled:
+            remat_kwargs: dict[str, typing.Any] = {
+                "dynamic_axes": remat_dyn_axes,
+                "symbol_order": remat_sym_order,
+                "index_target_symbols": remat_idx_targets,
+                "tier1_trigger_bpu": int(remat_tier1_bpu),
+                "tier2_trigger_bpu": int(remat_tier2_bpu),
+                "gemm_precision": str(remat_prec),
+            }
+            if remat_tier0_bpu is not None:
+                remat_kwargs["tier0_trigger_bpu"] = int(remat_tier0_bpu)
+            nodes, inputs, outputs = rematerialize_long_lived_dynamic_steps(
+                nodes,
+                inputs,
+                outputs,
+                **remat_kwargs,
+            )
     mixed_accumulation_steps = frozenset[int]()
     if program.provenance.get("precision_execution") is not None:
         program_names = program.debug_names
@@ -1025,6 +1071,7 @@ def plan_cuda(
         if schedule.stream_reductions
         else frozenset()
     )
+
     # Materializing a view operand of a direct-eligible GEMM (e.g. a slice or
     # batched broadcast feeding cuBLAS) avoids demoting the entire contraction
     # to the tiled host-loop packed path when views=True is enabled. Group by
@@ -1192,12 +1239,13 @@ def plan_cuda(
                 and _single_complete_consumer(i)
             )
             max_cheap_users = 8 if node.op in (COMPARISONS | LOGICAL_OPS) else 3
+            max_cheap_cost = 8 if node.op in (COMPARISONS | LOGICAL_OPS) else 4
             fuse_cheap_multi = (
                 schedule.fuse
                 and not fuse_single
                 and node.op in cheap_recompute_ops
                 and len(operands) <= 3
-                and expr_cost <= 4
+                and expr_cost <= max_cheap_cost
                 and 1 < len(users[i]) <= max_cheap_users
                 and _complete_consumer_step(i, 16)
             )
@@ -1503,9 +1551,7 @@ def plan_cuda(
                         *(
                             ArenaInterval(
                                 key=("splitk", i),
-                                aligned_bytes=aligned(
-                                    sp * splitk_candidates[i][1]
-                                ),
+                                aligned_bytes=aligned(sp * splitk_candidates[i][1]),
                                 first_phase=i,
                                 last_phase=i,
                             )

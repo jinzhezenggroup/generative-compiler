@@ -4,7 +4,6 @@ Consumes plans built by :mod:`generative_compiler.tensor.runtime_aot_plan` and
 is re-exported through :mod:`generative_compiler.tensor.runtime_aot`.
 """
 
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -18,7 +17,6 @@ from .program import Program
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-
 
 
 from .runtime_aot_plan import (
@@ -172,7 +170,6 @@ def _emit_cpu_fused_group(
     return lines
 
 
-
 def _emit_cpu_gemm_helper() -> list[str]:
     return [
         "using HostGemmFn = void(*)(bool trans_a, bool trans_b, std::size_t m, std::size_t n, std::size_t k,",
@@ -262,7 +259,6 @@ def _emit_cpu_gemm_helper() -> list[str]:
         "  }",
         "}",
     ]
-
 
 
 def _emit_nested_loops(
@@ -373,7 +369,6 @@ def _emit_nested_loops(
         indent = indent[:-2]
         lines.append(f"{indent}}}")
     return lines
-
 
 
 def _emit_cpu_node(
@@ -1238,7 +1233,6 @@ def _emit_cpu_node(
     return lines
 
 
-
 def _emit_cpu_program_body(
     program: Program,
     plan: _PreparedProgramPlan,
@@ -1314,7 +1308,6 @@ def _emit_cpu_program_body(
     )
     lines.append(f"{indent}  return {out_struct}{{{ret_fields}}};")
     return lines
-
 
 
 def _emit_cpu_bundle_declarations(
@@ -1442,7 +1435,6 @@ def _emit_cpu_bundle_declarations(
     return header_lines, prepared
 
 
-
 def _emit_cpu_function_definition(
     fn: RuntimeAotFunction,
     in_struct: str,
@@ -1485,7 +1477,6 @@ def _emit_cpu_function_definition(
     )
     lines.append("}")
     return lines
-
 
 
 def emit_runtime_aot_cpu_split(
@@ -1552,7 +1543,6 @@ def emit_runtime_aot_cpu_split(
         src_lines.append(f"}}  // namespace {namespace}")
         shards.append("\n".join(src_lines) + "\n")
     return "\n".join(header_lines) + "\n", tuple(shards)
-
 
 
 def emit_runtime_aot_cpu(
@@ -1653,4 +1643,3 @@ def emit_runtime_aot_cpu(
         )
     lines.append(f"}}  // namespace {namespace}")
     return "\n".join(lines) + "\n"
-

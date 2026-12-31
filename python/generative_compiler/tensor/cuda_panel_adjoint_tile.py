@@ -197,7 +197,9 @@ class PanelAdjointTile:
         matrix_var = self.matrices.setdefault(
             (matrix, column), f"matrix_{len(self.matrices)}"
         )
-        panel_key = (panel, weight, coefficient) if panel_first else (panel, None, "1.0")
+        panel_key = (
+            (panel, weight, coefficient) if panel_first else (panel, None, "1.0")
+        )
         panel_var = self.panels.setdefault(panel_key, f"panel_{len(self.panels)}")
         panel_offset = (
             "lane_idx * panel_tile_panel + "

@@ -58,17 +58,17 @@ class AllPairsCutoffMatch:
     """Verified ``O(N^2)`` finite-support all-pairs spatial interaction pattern."""
 
     pos_node: Node
-    diff_node: Node            # Canonical (N, N, 3) displacement node (post-MIC if periodic)
-    r2_node: Node              # (N, N) squared distance node
-    r_node: Node | None        # Optional (N, N) distance node
-    pair_energy_node: Node     # (N, N) pairwise energy matrix fed into sum reduction
+    diff_node: Node  # Canonical (N, N, 3) displacement node (post-MIC if periodic)
+    r2_node: Node  # (N, N) squared distance node
+    r_node: Node | None  # Optional (N, N) distance node
+    pair_energy_node: Node  # (N, N) pairwise energy matrix fed into sum reduction
     energy_output_name: str
-    energy_scale: float        # e.g., 0.5 if E = 0.5 * sum(e_ij), else 1.0
+    energy_scale: float  # e.g., 0.5 if E = 0.5 * sum(e_ij), else 1.0
     rcut: float
     is_periodic: bool
     box_node: Node | None
     n_trace_atoms: int
-    sign_j_minus_i: bool       # True if diff = pos[j] - pos[i], False if pos[i] - pos[j]
+    sign_j_minus_i: bool  # True if diff = pos[j] - pos[i], False if pos[i] - pos[j]
     pairwise_nodes: tuple[Node, ...]
     inferred_box: tuple[float, float, float] | None = None
 
@@ -94,7 +94,11 @@ def _const_vec3(
             )
             if all(v > 0.0 for v in out):
                 return (out[0], out[1], out[2])
-    if cur.op == "input" and cur.attrs.get("name") in weight_feeds:
+    if (
+        cur.op == "input"
+        and not cur.spec.differentiable
+        and cur.attrs.get("name") in weight_feeds
+    ):
         arr = np.asarray(weight_feeds[cur.attrs["name"]], dtype=np.float64).reshape(-1)
         if arr.size == 1 and arr[0] > 0.0:
             v = float(arr[0])
@@ -104,7 +108,9 @@ def _const_vec3(
     return None
 
 
-def _const_scalar(nd: Node, weight_feeds: typing.Mapping[str, np.ndarray]) -> float | None:
+def _const_scalar(
+    nd: Node, weight_feeds: typing.Mapping[str, np.ndarray]
+) -> float | None:
     """Extract scalar float value from a constant, uniform broadcast, or static weight."""
     cur = nd
     while cur.op in ("broadcast", "reshape", "cast", "stop_gradient") and cur.inputs:
@@ -116,14 +122,20 @@ def _const_scalar(nd: Node, weight_feeds: typing.Mapping[str, np.ndarray]) -> fl
             if isinstance(v0, tuple) and len(v0) == 2:
                 return float(Fraction(v0[0], v0[1]))
             return float(typing.cast(typing.Any, v0))
-    if cur.op == "input" and cur.attrs.get("name") in weight_feeds:
+    if (
+        cur.op == "input"
+        and not cur.spec.differentiable
+        and cur.attrs.get("name") in weight_feeds
+    ):
         arr = np.asarray(weight_feeds[cur.attrs["name"]], dtype=np.float64)
         if arr.size > 0 and np.all(arr == arr.flat[0]):
             return float(arr.flat[0])
     return None
 
 
-def _is_pos_broadcast_axis(nd: Node, pos_node: Node, target_axis: int, n_atoms: int) -> bool:
+def _is_pos_broadcast_axis(
+    nd: Node, pos_node: Node, target_axis: int, n_atoms: int
+) -> bool:
     """Return True if ``nd`` represents ``pos[:, None, :]`` (axis=0) or ``pos[None, :, :]`` (axis=1)."""
     if nd.spec.shape != (n_atoms, n_atoms, 3):
         return False
@@ -131,13 +143,19 @@ def _is_pos_broadcast_axis(nd: Node, pos_node: Node, target_axis: int, n_atoms: 
     if cur.op == "broadcast" and cur.inputs:
         axes = tuple(int(a) for a in cur.attrs.get("axes", ()))
         src = cur.inputs[0]
-        while src.op == "reshape" and src.spec.shape == pos_node.spec.shape and src.inputs:
+        while (
+            src.op == "reshape" and src.spec.shape == pos_node.spec.shape and src.inputs
+        ):
             src = src.inputs[0]
         if src == pos_node and axes == (target_axis, 2):
             return True
         if src.op == "reshape" and src.inputs:
             inner = src.inputs[0]
-            while inner.op == "reshape" and inner.spec.shape == pos_node.spec.shape and inner.inputs:
+            while (
+                inner.op == "reshape"
+                and inner.spec.shape == pos_node.spec.shape
+                and inner.inputs
+            ):
                 inner = inner.inputs[0]
             if inner == pos_node:
                 if (target_axis == 0 and src.spec.shape == (n_atoms, 1, 3)) or (
@@ -182,7 +200,11 @@ def detect_all_pairs_spatial_cutoff(
     raw_diff: Node | None = None
     sign_j_minus_i = True
     for nd in nodes:
-        if nd.op != "add" or len(nd.inputs) != 2 or nd.spec.shape != (n_atoms, n_atoms, 3):
+        if (
+            nd.op != "add"
+            or len(nd.inputs) != 2
+            or nd.spec.shape != (n_atoms, n_atoms, 3)
+        ):
             continue
         coeffs = nd.attrs.get("coefficients", ())
         if len(coeffs) != 2:
@@ -316,14 +338,24 @@ def detect_all_pairs_spatial_cutoff(
                             for ch in arg.inputs:
                                 inv_b = _const_vec3(ch, wfeeds)
                                 if inv_b is not None:
-                                    inferred_box = (1.0 / inv_b[0], 1.0 / inv_b[1], 1.0 / inv_b[2])
+                                    inferred_box = (
+                                        1.0 / inv_b[0],
+                                        1.0 / inv_b[1],
+                                        1.0 / inv_b[2],
+                                    )
                                     break
                         if inferred_box is not None:
                             break
-            elif cur.op == "remainder" and len(cur.inputs) == 2 and inferred_box is None:
+            elif (
+                cur.op == "remainder" and len(cur.inputs) == 2 and inferred_box is None
+            ):
                 # JAX jnp.mod(dr + box/2, box) - box/2 lowers via remainder(..., box)
                 inferred_box = _const_vec3(cur.inputs[1], wfeeds)
-            if cur.op == "input" and cur != pos_node and cur.attrs.get("name") not in wfeeds:
+            if (
+                cur.op == "input"
+                and cur != pos_node
+                and cur.attrs.get("name") not in wfeeds
+            ):
                 box_node = cur
             for ch in cur.inputs:
                 stk.append(ch)
@@ -374,7 +406,10 @@ def detect_all_pairs_spatial_cutoff(
                 break
             if axes == (0,) and inp.spec.shape == (n_atoms,) and inp.op == "reduce":
                 inner_axes = tuple(int(ax) for ax in inp.attrs.get("axes", ()))
-                if inner_axes == (1,) and inp.inputs[0].spec.shape == (n_atoms, n_atoms):
+                if inner_axes == (1,) and inp.inputs[0].spec.shape == (
+                    n_atoms,
+                    n_atoms,
+                ):
                     energy_output_name = out_name
                     pair_energy_node = inp.inputs[0]
                     energy_scale = scale
@@ -448,7 +483,11 @@ def detect_all_pairs_spatial_cutoff(
             r_axes = tuple(int(ax) for ax in cur.attrs.get("axes", ()))
             if any(ax < 2 for ax in r_axes):
                 return None
-        if len(cur.spec.shape) < 2 or cur.spec.shape[0] != n_atoms or cur.spec.shape[1] != n_atoms:
+        if (
+            len(cur.spec.shape) < 2
+            or cur.spec.shape[0] != n_atoms
+            or cur.spec.shape[1] != n_atoms
+        ):
             return None
         pairwise_set.add(cur)
         for ch in cur.inputs:
@@ -466,18 +505,28 @@ def detect_all_pairs_spatial_cutoff(
     r2_family: set[Node] = {r2_node}
     r_family: set[Node] = set()
     for nd in pairwise_topo:
-        if nd.op in ("add", "where", "cast") and any(ch in r2_family for ch in nd.inputs):
+        if nd.op in ("add", "where", "cast") and any(
+            ch in r2_family for ch in nd.inputs
+        ):
             if all(
                 ch in r2_family
                 or ch in static_nodes
-                or (ch.op in ("greater", "greater_equal", "not_equal") and any(x in r2_family for x in ch.inputs))
+                or (
+                    ch.op in ("greater", "greater_equal", "not_equal")
+                    and any(x in r2_family for x in ch.inputs)
+                )
                 for ch in nd.inputs
             ):
                 r2_family.add(nd)
         if nd.op == "sqrt" and nd.inputs and nd.inputs[0] in r2_family:
             r_node = nd
             r_family.add(nd)
-        if nd.op == "power" and nd.inputs and nd.inputs[0] in r2_family and nd.attrs.get("exponent") == (1, 2):
+        if (
+            nd.op == "power"
+            and nd.inputs
+            and nd.inputs[0] in r2_family
+            and nd.attrs.get("exponent") == (1, 2)
+        ):
             r_node = nd
             r_family.add(nd)
         if nd.op == "where" and r_family and any(ch in r_family for ch in nd.inputs):
@@ -485,31 +534,61 @@ def detect_all_pairs_spatial_cutoff(
             r_family.add(nd)
 
     for nd in pairwise_topo:
-        if nd.op in ("less", "less_equal", "greater", "greater_equal") and len(nd.inputs) == 2:
-            lhs, rhs = (nd.inputs[0], nd.inputs[1]) if nd.op in ("less", "less_equal") else (nd.inputs[1], nd.inputs[0])
+        if (
+            nd.op in ("less", "less_equal", "greater", "greater_equal")
+            and len(nd.inputs) == 2
+        ):
+            lhs, rhs = (
+                (nd.inputs[0], nd.inputs[1])
+                if nd.op in ("less", "less_equal")
+                else (nd.inputs[1], nd.inputs[0])
+            )
             cval = _const_scalar(rhs, wfeeds)
             if cval is not None and cval > 0.0:
                 if lhs in r2_family:
                     cand_rc = math.sqrt(cval)
-                    extracted_rcut = cand_rc if extracted_rcut is None else max(extracted_rcut, cand_rc)
+                    extracted_rcut = (
+                        cand_rc
+                        if extracted_rcut is None
+                        else max(extracted_rcut, cand_rc)
+                    )
                 elif lhs in r_family:
-                    extracted_rcut = cval if extracted_rcut is None else max(extracted_rcut, cval)
-                elif lhs.op == "divide" and len(lhs.inputs) == 2 and lhs.inputs[0] in r_family:
+                    extracted_rcut = (
+                        cval if extracted_rcut is None else max(extracted_rcut, cval)
+                    )
+                elif (
+                    lhs.op == "divide"
+                    and len(lhs.inputs) == 2
+                    and lhs.inputs[0] in r_family
+                ):
                     # e.g. jax_md.soft_sphere_pair: (r / sigma) < 1.0 => r < sigma * 1.0
                     sval = _const_scalar(lhs.inputs[1], wfeeds)
                     if sval is not None and sval > 0.0:
                         cand_rc = cval * sval
-                        extracted_rcut = cand_rc if extracted_rcut is None else max(extracted_rcut, cand_rc)
+                        extracted_rcut = (
+                            cand_rc
+                            if extracted_rcut is None
+                            else max(extracted_rcut, cand_rc)
+                        )
                 elif lhs.op == "multiply" and len(lhs.inputs) == 2:
-                    for a_in, b_in in ((lhs.inputs[0], lhs.inputs[1]), (lhs.inputs[1], lhs.inputs[0])):
+                    for a_in, b_in in (
+                        (lhs.inputs[0], lhs.inputs[1]),
+                        (lhs.inputs[1], lhs.inputs[0]),
+                    ):
                         if a_in in r_family:
                             sval = _const_scalar(b_in, wfeeds)
                             if sval is not None and sval > 0.0:
                                 cand_rc = cval / sval
-                                extracted_rcut = cand_rc if extracted_rcut is None else max(extracted_rcut, cand_rc)
+                                extracted_rcut = (
+                                    cand_rc
+                                    if extracted_rcut is None
+                                    else max(extracted_rcut, cand_rc)
+                                )
 
-    final_rcut = float(extracted_rcut) if extracted_rcut is not None else (
-        float(rcut_hint) if rcut_hint is not None else None
+    final_rcut = (
+        float(extracted_rcut)
+        if extracted_rcut is not None
+        else (float(rcut_hint) if rcut_hint is not None else None)
     )
     if final_rcut is None or not (math.isfinite(final_rcut) and final_rcut > 0.0):
         return None
@@ -599,7 +678,9 @@ def lower_all_pairs_o_n2_to_o_n(
             return constant((bool(val),), TensorSpec((), dtype="bool", role="constant"))
         if dtype == "int64":
             return constant((int(val),), TensorSpec((), dtype="int64", role="constant"))
-        return constant((Fraction(float(val)),), TensorSpec((), dtype=dtype, role="constant"))
+        return constant(
+            (Fraction(float(val)),), TensorSpec((), dtype=dtype, role="constant")
+        )
 
     has_explicit_diag_zero_mask = False
 
@@ -620,6 +701,7 @@ def lower_all_pairs_o_n2_to_o_n(
         # so on the E axis these exact-simplify to their off-diagonal constant value.
         if (
             orig_nd.op == "input"
+            and not orig_nd.spec.differentiable
             and orig_nd.attrs.get("name") in wfeeds
             and orig_nd.spec.shape == (match.n_trace_atoms, match.n_trace_atoms)
         ):
@@ -629,7 +711,11 @@ def lower_all_pairs_o_n2_to_o_n(
             diag_vals = arr[eye_m]
             if off_vals.size > 0 and np.all(off_vals == off_vals.flat[0]):
                 off_v = off_vals.flat[0]
-                if diag_vals.size > 0 and np.all(diag_vals == 0) and float(off_v) != 0.0:
+                if (
+                    diag_vals.size > 0
+                    and np.all(diag_vals == 0)
+                    and float(off_v) != 0.0
+                ):
                     has_explicit_diag_zero_mask = True
                 c0 = _make_scalar_const(
                     bool(off_v) if orig_nd.spec.dtype == "bool" else float(off_v),
@@ -670,9 +756,7 @@ def lower_all_pairs_o_n2_to_o_n(
             else:
                 orig_axes = tuple(int(ax) for ax in a["axes"])
                 new_axes = tuple(
-                    0 if ax in (0, 1) else ax - 1
-                    for ax in orig_axes
-                    if ax != 1
+                    0 if ax in (0, 1) else ax - 1 for ax in orig_axes if ax != 1
                 )
                 out = broadcast(ins[0], _map_shape_to_e(nd), axes=new_axes)
         elif op == "reshape":
@@ -716,7 +800,16 @@ def lower_all_pairs_o_n2_to_o_n(
             elif op == "power":
                 exp_n, exp_d = a["exponent"]
                 out = _ir.power(ins[0], Fraction(exp_n, exp_d))
-            elif op in ("exp", "log", "sqrt", "sin", "cos", "tanh", "stop_gradient", "floor"):
+            elif op in (
+                "exp",
+                "log",
+                "sqrt",
+                "sin",
+                "cos",
+                "tanh",
+                "stop_gradient",
+                "floor",
+            ):
                 out = getattr(_ir, op)(ins[0])
             elif op == "round":
                 out = _ir.round_nearest(ins[0])

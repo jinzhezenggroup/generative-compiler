@@ -24,8 +24,9 @@
 #endif
 
 #ifdef _OPENMP
-#include <atomic>
 #include <omp.h>
+
+#include <atomic>
 #endif
 
 #ifdef GENERATIVEQC_CPU_RESIDENT_USE_EIGEN

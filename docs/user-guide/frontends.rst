@@ -140,7 +140,33 @@ them directly into standalone native CPU/CUDA callables via
 
    traced, spec = trace_jax_edge_mlip(pair_energy, rcut=5.0, species=["H", "O"])
 
-4. Direct TensorIR Construction (``generative_compiler.tensor``)
+4. TensorFlow ``GraphDef`` Frontend (``generative_compiler.tf_graphdef``)
+-------------------------------------------------------------------------
+
+Lower frozen TensorFlow ``.pb`` ``GraphDef`` files (or live ``tf.Graph`` /
+TF2 ``ConcreteFunction`` objects) directly into symbolic TensorIR with
+**zero extra dependencies** (neither ``tensorflow`` nor ``google.protobuf``
+is required to parse ``.pb`` files):
+
+.. code-block:: python
+
+   from generative_compiler.tf_graphdef import (
+       compile_graphdef_function,
+       inspect_unsupported_ops,
+       lower_graphdef_to_tensor_ir,
+   )
+
+   # Preflight check on the dead-code-pruned subgraph for target output(s)
+   missing = inspect_unsupported_ops("frozen_model.pb", "o_energy")
+
+   # Lower with optional domain custom_op_handlers={op_name: fn}
+   tracer, outputs = lower_graphdef_to_tensor_ir(
+       "frozen_model.pb",
+       input_specs={"x": ((16, 4), "float64")},
+       output_names=["y"],
+   )
+
+5. Direct TensorIR Construction (``generative_compiler.tensor``)
 ----------------------------------------------------------------
 
 When you need explicit index-space kinds (for example ``occupied``,
@@ -173,7 +199,7 @@ with the primitive factories in :mod:`generative_compiler.tensor.ir`:
    out = add(G, F, coefficients=(1, 1))
    prog = Program({"out": out})
 
-5. MLIP Graph Tracing & Static Weight Folding (``generative_compiler.mlip``)
+6. MLIP Graph Tracing & Static Weight Folding (``generative_compiler.mlip``)
 ----------------------------------------------------------------------------
 
 For atomistic machine-learning interatomic potentials (MLIPs) using the

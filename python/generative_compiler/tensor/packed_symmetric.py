@@ -91,7 +91,9 @@ class PackedSymmetricSpec:
     def __post_init__(self) -> None:
         checked_size(self.order, "symmetric matrix order")
         if self.order <= 0:
-            raise ValueError(f"symmetric matrix order must be positive, got {self.order!r}")
+            raise ValueError(
+                f"symmetric matrix order must be positive, got {self.order!r}"
+            )
         for extent in self.batch_shape:
             checked_size(extent, "batch extent")
             if extent <= 0:
@@ -163,7 +165,9 @@ def pack_symmetric_node(
         if weight_off_diagonal:
             # Diagonal: 0.5*(A[i,i]+A[i,i]) = A[i,i]; off-diag: A[i,j]+A[j,i].
             half_sum = add(lower, upper, coefficients=("1/2", "1/2"))
-            w_const = constant(weights, TensorSpec((packed_idx,), dtype=dtype, role="constant"))
+            w_const = constant(
+                weights, TensorSpec((packed_idx,), dtype=dtype, role="constant")
+            )
             w_bcast = (
                 broadcast(w_const, (*batch_indices, packed_idx), (axis,))
                 if batch_indices
@@ -173,7 +177,9 @@ def pack_symmetric_node(
         return add(lower, upper, coefficients=("1/2", "1/2"))
 
     if weight_off_diagonal:
-        w_const = constant(weights, TensorSpec((packed_idx,), dtype=dtype, role="constant"))
+        w_const = constant(
+            weights, TensorSpec((packed_idx,), dtype=dtype, role="constant")
+        )
         w_bcast = (
             broadcast(w_const, (*batch_indices, packed_idx), (axis,))
             if batch_indices
@@ -216,7 +222,9 @@ def build_pack_symmetric_program(
     c_idx = Index("j", IndexSpace(f"sym_n_{order}", "matrix", order))
     dense_in = input_tensor(
         "dense",
-        TensorSpec((*b_idx, r_idx, c_idx), dtype=dtype, role="input", differentiable=True),
+        TensorSpec(
+            (*b_idx, r_idx, c_idx), dtype=dtype, role="input", differentiable=True
+        ),
     )
     packed = pack_symmetric_node(
         dense_in,
@@ -235,7 +243,9 @@ def build_unpack_symmetric_program(
     """Build a pure-TensorIR program unpacking ``(*batch, P) -> (*batch, n, n)``."""
     spec = PackedSymmetricSpec(order=order, batch_shape=batch_shape, dtype=dtype)
     b_idx = _batch_indices(spec.batch_shape, "unpack")
-    p_idx = Index("p", IndexSpace(f"sym_p_{spec.packed_extent}", "matrix", spec.packed_extent))
+    p_idx = Index(
+        "p", IndexSpace(f"sym_p_{spec.packed_extent}", "matrix", spec.packed_extent)
+    )
     packed_in = input_tensor(
         "packed",
         TensorSpec((*b_idx, p_idx), dtype=dtype, role="input", differentiable=True),
@@ -273,18 +283,26 @@ def build_packed_symmetric_contraction_program(
     _, _, _, weights = lower_triangle_gather_tables(order)
 
     a_idx = Index("a", IndexSpace(f"sym_left_{left_channels}", "matrix", left_channels))
-    c_idx = Index("c", IndexSpace(f"sym_right_{right_channels}", "matrix", right_channels))
+    c_idx = Index(
+        "c", IndexSpace(f"sym_right_{right_channels}", "matrix", right_channels)
+    )
     b_idx = Index("b", IndexSpace(f"sym_batch_{batch_size}", "matrix", batch_size))
     p_idx = Index("p", IndexSpace(f"sym_p_{p_size}", "matrix", p_size))
-    k_flat = Index("k", IndexSpace(f"sym_bp_{batch_size * p_size}", "matrix", batch_size * p_size))
+    k_flat = Index(
+        "k", IndexSpace(f"sym_bp_{batch_size * p_size}", "matrix", batch_size * p_size)
+    )
 
     left_in = input_tensor(
         "left",
-        TensorSpec((a_idx, b_idx, p_idx), dtype=dtype, role="input", differentiable=True),
+        TensorSpec(
+            (a_idx, b_idx, p_idx), dtype=dtype, role="input", differentiable=True
+        ),
     )
     right_in = input_tensor(
         "right",
-        TensorSpec((c_idx, b_idx, p_idx), dtype=dtype, role="input", differentiable=True),
+        TensorSpec(
+            (c_idx, b_idx, p_idx), dtype=dtype, role="input", differentiable=True
+        ),
     )
     w_const = constant(weights, TensorSpec((p_idx,), dtype=dtype, role="constant"))
     w_bcast = broadcast(w_const, (c_idx, b_idx, p_idx), (2,))

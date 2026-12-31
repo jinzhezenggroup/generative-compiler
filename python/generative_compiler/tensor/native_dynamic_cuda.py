@@ -1602,6 +1602,7 @@ def emit_cuda_kernel(
             perm_axes = tuple(labels[0].index(lbl) for lbl in output)
             coeff_pair = tuple(node.attrs["coefficient"])
             if _is_unit_coeff(coeff_pair):
+
                 def transform(x: str) -> str:
                     return f"__dadd_rn(0.0,{x})"
             else:
@@ -1609,6 +1610,7 @@ def emit_cuda_kernel(
 
                 def transform(x: str, lit: str = coeff_lit) -> str:
                     return f"__dmul_rn({lit},__dadd_rn(0.0,{x}))"
+
             lines += _emit_transpose_body(
                 [dims[lbl] for lbl in output],
                 perm_axes,

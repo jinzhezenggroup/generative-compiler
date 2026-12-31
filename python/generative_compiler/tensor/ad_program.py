@@ -670,10 +670,16 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         if da is None:
             return None
         da_sym = _sym_last2(da)
-        t1 = triangular_solve(node, da_sym, lower=True, transpose_a=False, unit_diagonal=False)
+        t1 = triangular_solve(
+            node, da_sym, lower=True, transpose_a=False, unit_diagonal=False
+        )
         s = _swap_last2(
             triangular_solve(
-                node, _swap_last2(t1), lower=True, transpose_a=False, unit_diagonal=False
+                node,
+                _swap_last2(t1),
+                lower=True,
+                transpose_a=False,
+                unit_diagonal=False,
             )
         )
         phi = _tri_mask_node(node.spec, lower=True, half_diag=True)
@@ -727,7 +733,9 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         n_batch = len(da.spec.indices) - 2
         b_lbl = ALPHABET[:n_batch]
         p, q, i_l = ALPHABET[n_batch], ALPHABET[n_batch + 1], ALPHABET[n_batch + 2]
-        return einsum(f"{b_lbl}{p}{i_l},{b_lbl}{p}{q},{b_lbl}{q}{i_l}->{b_lbl}{i_l}", v, da_sym, v)
+        return einsum(
+            f"{b_lbl}{p}{i_l},{b_lbl}{p}{q},{b_lbl}{q}{i_l}->{b_lbl}{i_l}", v, da_sym, v
+        )
     if node.op == "eigh_vectors":
         da = operand_tangents[0]
         if da is None:
@@ -1100,9 +1108,7 @@ def _safe_mapped_axis_index(bar: Node, axis: int, target_index: Index) -> Index:
     name already appears on another axis of ``bar``. Renaming only the colliding axis
     preserves exact ``IndexSpace`` identity while upholding unique tensor axis names.
     """
-    other_names = {
-        idx.name for pos, idx in enumerate(bar.spec.indices) if pos != axis
-    }
+    other_names = {idx.name for pos, idx in enumerate(bar.spec.indices) if pos != axis}
     if target_index.name not in other_names:
         return target_index
     suffix = 0
@@ -1187,7 +1193,9 @@ def _vjp_graph(
             return [None]
         phi = _tri_mask_node(node.spec, lower=True, half_diag=True)
         p = multiply(phi, _batched_matmul(_swap_last2(node), bar))
-        t1 = triangular_solve(node, p, lower=True, transpose_a=True, unit_diagonal=False)
+        t1 = triangular_solve(
+            node, p, lower=True, transpose_a=True, unit_diagonal=False
+        )
         g = _swap_last2(
             triangular_solve(
                 node, _swap_last2(t1), lower=True, transpose_a=True, unit_diagonal=False
@@ -1219,15 +1227,35 @@ def _vjp_graph(
             is_vec = len(node.spec.indices) == n_batch + 1
             if is_vec:
                 raw_a = (
-                    einsum(f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}", node, bar_b, coefficient=-1)
+                    einsum(
+                        f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}",
+                        node,
+                        bar_b,
+                        coefficient=-1,
+                    )
                     if trans_a
-                    else einsum(f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}", bar_b, node, coefficient=-1)
+                    else einsum(
+                        f"{b_lbl}{i_l},{b_lbl}{j_l}->{b_lbl}{i_l}{j_l}",
+                        bar_b,
+                        node,
+                        coefficient=-1,
+                    )
                 )
             else:
                 raw_a = (
-                    einsum(f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}", node, bar_b, coefficient=-1)
+                    einsum(
+                        f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}",
+                        node,
+                        bar_b,
+                        coefficient=-1,
+                    )
                     if trans_a
-                    else einsum(f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}", bar_b, node, coefficient=-1)
+                    else einsum(
+                        f"{b_lbl}{i_l}{k_l},{b_lbl}{j_l}{k_l}->{b_lbl}{i_l}{j_l}",
+                        bar_b,
+                        node,
+                        coefficient=-1,
+                    )
                 )
             mask = _tri_mask_node(node.inputs[0].spec, lower=lower, strict=unit_diag)
             bar_a = multiply(mask, raw_a)
@@ -1305,7 +1333,9 @@ def _vjp_graph(
             else None
         )
         bar_w = (
-            _conv_nd_grad_weight_graph(x_nd, bar, w_nd.spec, strides, padding, dilations)
+            _conv_nd_grad_weight_graph(
+                x_nd, bar, w_nd.spec, strides, padding, dilations
+            )
             if active[1]
             else None
         )
@@ -1359,7 +1389,9 @@ def _vjp_graph(
                     out_indices=y_nd.spec.indices,
                 )
         bar_w = (
-            _conv_nd_grad_weight_graph(bar, y_nd, w_nd.spec, strides, padding, dilations)
+            _conv_nd_grad_weight_graph(
+                bar, y_nd, w_nd.spec, strides, padding, dilations
+            )
             if active[1]
             else None
         )
@@ -2290,14 +2322,24 @@ def _linearize_complex(
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = real_part(complex_primal_inputs[base])
-            elif base.startswith(TANGENT_PREFIX) and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs:
-                repl[nd] = real_part(complex_tangent_inputs[base[len(TANGENT_PREFIX) :]])
+            elif (
+                base.startswith(TANGENT_PREFIX)
+                and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs
+            ):
+                repl[nd] = real_part(
+                    complex_tangent_inputs[base[len(TANGENT_PREFIX) :]]
+                )
         elif nm.endswith("__im"):
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = imag_part(complex_primal_inputs[base])
-            elif base.startswith(TANGENT_PREFIX) and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs:
-                repl[nd] = imag_part(complex_tangent_inputs[base[len(TANGENT_PREFIX) :]])
+            elif (
+                base.startswith(TANGENT_PREFIX)
+                and base[len(TANGENT_PREFIX) :] in complex_tangent_inputs
+            ):
+                repl[nd] = imag_part(
+                    complex_tangent_inputs[base[len(TANGENT_PREFIX) :]]
+                )
 
     wrapped = _rebuild(real_jvp.program, repl) if repl else real_jvp.program
     out_nodes: dict[str, Node] = {}
@@ -2361,7 +2403,9 @@ def _transpose_complex(
 
     primal_hash = program.logical_hash
     in_nodes = _input_nodes(program)
-    selected_outputs = _select_names(program.outputs, cotangent_outputs, "cotangent output")
+    selected_outputs = _select_names(
+        program.outputs, cotangent_outputs, "cotangent output"
+    )
     differentiable = {
         name: node for name, node in in_nodes.items() if node.spec.differentiable
     }
@@ -2416,13 +2460,19 @@ def _transpose_complex(
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = real_part(complex_primal_inputs[base])
-            elif base.startswith(COTANGENT_PREFIX) and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs:
+            elif (
+                base.startswith(COTANGENT_PREFIX)
+                and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs
+            ):
                 repl[nd] = real_part(complex_cot_inputs[base[len(COTANGENT_PREFIX) :]])
         elif nm.endswith("__im"):
             base = nm[:-4]
             if base in complex_primal_inputs:
                 repl[nd] = imag_part(complex_primal_inputs[base])
-            elif base.startswith(COTANGENT_PREFIX) and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs:
+            elif (
+                base.startswith(COTANGENT_PREFIX)
+                and base[len(COTANGENT_PREFIX) :] in complex_cot_inputs
+            ):
                 repl[nd] = imag_part(complex_cot_inputs[base[len(COTANGENT_PREFIX) :]])
 
     wrapped = _rebuild(real_vjp.program, repl) if repl else real_vjp.program
@@ -2481,6 +2531,8 @@ def linearize(
     allow_higher_order_where: bool = False,
     recognize_special_derivatives: bool = True,
     guard_singularities: bool = False,
+    math_policy: typing.Any = None,
+    math_domain: typing.Any = None,
 ) -> JVPProgram:
     """Generate a demand-driven forward derivative :class:`Program`.
 
@@ -2523,11 +2575,30 @@ def linearize(
         raise TypeError("recognize_special_derivatives must be Boolean")
     if type(guard_singularities) is not bool:
         raise TypeError("guard_singularities must be Boolean")
+    pre_math_report = None
+    if math_policy is not None:
+        from .math_ir import (
+            MathDomain,
+            MathOptimizationPolicy,
+            optimize_tensor_math,
+        )
+
+        if not isinstance(math_policy, MathOptimizationPolicy):
+            raise TypeError("math_policy must be a MathOptimizationPolicy or None")
+        if math_domain is not None and not isinstance(math_domain, MathDomain):
+            raise TypeError("math_domain must be a MathDomain or None")
+        if math_policy.enabled and math_policy.pre_ad:
+            program, pre_math_report = optimize_tensor_math(
+                program,
+                domain=math_domain,
+                policy=math_policy,
+                stage="pre_ad",
+            )
     if allow_higher_order_where:
         allow_external_mask_where = True
         allow_comparison_where = True
     if any(node.spec.is_complex for node in program.live_nodes):
-        return _linearize_complex(
+        jvp_complex = _linearize_complex(
             program,
             tangent_inputs,
             outputs=outputs,
@@ -2539,6 +2610,43 @@ def linearize(
             recognize_special_derivatives=recognize_special_derivatives,
             guard_singularities=guard_singularities,
         )
+        if math_policy is not None:
+            from .math_ir import (
+                MATH_IR_SCHEMA,
+                MathDomain,
+                math_optimization_cache_identity,
+            )
+
+            eff_domain = MathDomain() if math_domain is None else math_domain
+            prov = jvp_complex.program.provenance
+            stages_cx: dict[str, typing.Any] = {}
+            if pre_math_report is not None:
+                stages_cx["pre_ad"] = pre_math_report.to_payload()
+            if math_policy.enabled and math_policy.post_ad:
+                stages_cx["post_ad"] = {
+                    "schema": MATH_IR_SCHEMA,
+                    "stage": "post_ad",
+                    "changed": False,
+                    "fallback_reason": "complex_ad_passthrough",
+                }
+            prov["math_optimization"] = {
+                "schema": MATH_IR_SCHEMA,
+                "cache_identity": math_optimization_cache_identity(
+                    math_policy, eff_domain
+                ),
+                "policy": math_policy.to_payload(),
+                "domain": eff_domain.to_payload(),
+                "stages": stages_cx,
+            }
+            return replace(
+                jvp_complex,
+                program=Program(
+                    jvp_complex.program.outputs,
+                    definitions=jvp_complex.program.definitions,
+                    provenance=prov,
+                ),
+            )
+        return jvp_complex
     primal_hash = program.logical_hash
     program, _layouts = (
         _expand_packed_inputs(program, packed) if packed else (program, {})
@@ -2564,9 +2672,9 @@ def linearize(
             _stack.extend(m.inputs)
         elif cur.op not in ("stop_gradient", "floor", "round"):
             _stack.extend(cur.inputs)
-    external_where = (
-        allow_external_mask_where or allow_comparison_where
-    ) and any(node.op == "where" for node in program.live_nodes)
+    external_where = (allow_external_mask_where or allow_comparison_where) and any(
+        node.op == "where" for node in program.live_nodes
+    )
     if external_where:
         # Reuse the reference domain proof, never widen AD_PRIMITIVES. Further
         # restrict this consumer to the actually qualified FP64 generation domain.
@@ -2727,11 +2835,7 @@ def linearize(
             "output_names": sorted(selected_outputs),
             "packed_inputs": program.provenance.get("packed_inputs", {}),
             "generation": "demand-driven",
-            **(
-                {"special_derivatives": applied_special}
-                if applied_special
-                else {}
-            ),
+            **({"special_derivatives": applied_special} if applied_special else {}),
             **derivative_precision_provenance(program),
             **(
                 {
@@ -2769,6 +2873,70 @@ def linearize(
                 if node.op == "input" and node.spec.differentiable
             },
         )
+    if math_policy is not None:
+        from .math_ir import (
+            MATH_IR_SCHEMA,
+            DomainAssumption,
+            MathDomain,
+            math_optimization_cache_identity,
+            optimize_tensor_math,
+        )
+
+        eff_domain = MathDomain() if math_domain is None else math_domain
+        # Generated AD tangent/cotangent inputs are finite-checked by TensorIR
+        # execution; include finite=True assumptions for them unless the caller
+        # explicitly supplied an assumption for that name.
+        ad_gen_names = (
+            *(f"{TANGENT_PREFIX}{name}" for name in sorted(requested)),
+            *(
+                f"{TANGENT_PREFIX}{name}"
+                for name in program.provenance.get("tangent_inputs", ())
+            ),
+            *(
+                f"{COTANGENT_PREFIX}{name}"
+                for name in program.provenance.get("cotangent_outputs", ())
+            ),
+        )
+        ad_extra = tuple(
+            DomainAssumption(aname, finite=True)
+            for aname in dict.fromkeys(ad_gen_names)
+            if eff_domain.assumption_for(aname) is None
+        )
+        post_domain = (
+            MathDomain(
+                (*eff_domain.assumptions, *ad_extra),
+                positive_sums=eff_domain.positive_sums,
+                nonzero_sums=eff_domain.nonzero_sums,
+            )
+            if ad_extra
+            else eff_domain
+        )
+        post_math_report = None
+        if math_policy.enabled and math_policy.post_ad:
+            generated_program, post_math_report = optimize_tensor_math(
+                generated_program,
+                domain=post_domain,
+                policy=math_policy,
+                stage="post_ad",
+            )
+        prov = generated_program.provenance
+        stages: dict[str, typing.Any] = {}
+        if pre_math_report is not None:
+            stages["pre_ad"] = pre_math_report.to_payload()
+        if post_math_report is not None:
+            stages["post_ad"] = post_math_report.to_payload()
+        prov["math_optimization"] = {
+            "schema": MATH_IR_SCHEMA,
+            "cache_identity": math_optimization_cache_identity(math_policy, eff_domain),
+            "policy": math_policy.to_payload(),
+            "domain": eff_domain.to_payload(),
+            "stages": stages,
+        }
+        generated_program = Program(
+            generated_program.outputs,
+            definitions=generated_program.definitions,
+            provenance=prov,
+        )
     return JVPProgram(
         generated_program,
         primal_hash,
@@ -2791,6 +2959,8 @@ def transpose_program(
     allow_higher_order_where: bool = False,
     recognize_special_derivatives: bool = True,
     guard_singularities: bool = False,
+    math_policy: typing.Any = None,
+    math_domain: typing.Any = None,
 ) -> VJPProgram:
     """Generate a demand-driven reverse derivative :class:`Program`.
 
@@ -2832,11 +3002,30 @@ def transpose_program(
         raise TypeError("recognize_special_derivatives must be Boolean")
     if type(guard_singularities) is not bool:
         raise TypeError("guard_singularities must be Boolean")
+    pre_math_report = None
+    if math_policy is not None:
+        from .math_ir import (
+            MathDomain,
+            MathOptimizationPolicy,
+            optimize_tensor_math,
+        )
+
+        if not isinstance(math_policy, MathOptimizationPolicy):
+            raise TypeError("math_policy must be a MathOptimizationPolicy or None")
+        if math_domain is not None and not isinstance(math_domain, MathDomain):
+            raise TypeError("math_domain must be a MathDomain or None")
+        if math_policy.enabled and math_policy.pre_ad:
+            program, pre_math_report = optimize_tensor_math(
+                program,
+                domain=math_domain,
+                policy=math_policy,
+                stage="pre_ad",
+            )
     if allow_higher_order_where:
         allow_external_mask_where = True
         allow_comparison_where = True
     if any(node.spec.is_complex for node in program.live_nodes):
-        return _transpose_complex(
+        vjp_complex = _transpose_complex(
             program,
             cotangent_outputs,
             inputs=inputs,
@@ -2848,6 +3037,43 @@ def transpose_program(
             recognize_special_derivatives=recognize_special_derivatives,
             guard_singularities=guard_singularities,
         )
+        if math_policy is not None:
+            from .math_ir import (
+                MATH_IR_SCHEMA,
+                MathDomain,
+                math_optimization_cache_identity,
+            )
+
+            eff_domain = MathDomain() if math_domain is None else math_domain
+            prov = vjp_complex.program.provenance
+            stages_vcx: dict[str, typing.Any] = {}
+            if pre_math_report is not None:
+                stages_vcx["pre_ad"] = pre_math_report.to_payload()
+            if math_policy.enabled and math_policy.post_ad:
+                stages_vcx["post_ad"] = {
+                    "schema": MATH_IR_SCHEMA,
+                    "stage": "post_ad",
+                    "changed": False,
+                    "fallback_reason": "complex_ad_passthrough",
+                }
+            prov["math_optimization"] = {
+                "schema": MATH_IR_SCHEMA,
+                "cache_identity": math_optimization_cache_identity(
+                    math_policy, eff_domain
+                ),
+                "policy": math_policy.to_payload(),
+                "domain": eff_domain.to_payload(),
+                "stages": stages_vcx,
+            }
+            return replace(
+                vjp_complex,
+                program=Program(
+                    vjp_complex.program.outputs,
+                    definitions=vjp_complex.program.definitions,
+                    provenance=prov,
+                ),
+            )
+        return vjp_complex
     primal_hash = program.logical_hash
     program, layouts = (
         _expand_packed_inputs(program, packed) if packed else (program, {})
@@ -2873,9 +3099,9 @@ def transpose_program(
             _stack.extend(m.inputs)
         elif cur.op not in ("stop_gradient", "floor", "round"):
             _stack.extend(cur.inputs)
-    external_where = (
-        allow_external_mask_where or allow_comparison_where
-    ) and any(node.op == "where" for node in program.live_nodes)
+    external_where = (allow_external_mask_where or allow_comparison_where) and any(
+        node.op == "where" for node in program.live_nodes
+    )
     if external_where:
         from .autodiff import _validate_reference_context
 
@@ -3045,11 +3271,7 @@ def transpose_program(
             "input_names": sorted(selected_inputs),
             "packed_inputs": program.provenance.get("packed_inputs", {}),
             "generation": "demand-driven",
-            **(
-                {"special_derivatives": applied_special}
-                if applied_special
-                else {}
-            ),
+            **({"special_derivatives": applied_special} if applied_special else {}),
             **derivative_precision_provenance(program),
             **(
                 {
@@ -3083,6 +3305,70 @@ def transpose_program(
                 for node in generated_program.nodes
                 if node.op == "input" and node.spec.differentiable
             },
+        )
+    if math_policy is not None:
+        from .math_ir import (
+            MATH_IR_SCHEMA,
+            DomainAssumption,
+            MathDomain,
+            math_optimization_cache_identity,
+            optimize_tensor_math,
+        )
+
+        eff_domain = MathDomain() if math_domain is None else math_domain
+        # Generated AD cotangent/tangent inputs are finite-checked by TensorIR
+        # execution; include finite=True assumptions unless the caller
+        # explicitly supplied an assumption for that name.
+        ad_gen_names_vjp = (
+            *(f"{COTANGENT_PREFIX}{name}" for name in sorted(selected_outputs)),
+            *(
+                f"{TANGENT_PREFIX}{name}"
+                for name in program.provenance.get("tangent_inputs", ())
+            ),
+            *(
+                f"{COTANGENT_PREFIX}{name}"
+                for name in program.provenance.get("cotangent_outputs", ())
+            ),
+        )
+        ad_extra_vjp = tuple(
+            DomainAssumption(aname, finite=True)
+            for aname in dict.fromkeys(ad_gen_names_vjp)
+            if eff_domain.assumption_for(aname) is None
+        )
+        post_domain_vjp = (
+            MathDomain(
+                (*eff_domain.assumptions, *ad_extra_vjp),
+                positive_sums=eff_domain.positive_sums,
+                nonzero_sums=eff_domain.nonzero_sums,
+            )
+            if ad_extra_vjp
+            else eff_domain
+        )
+        post_math_report = None
+        if math_policy.enabled and math_policy.post_ad:
+            generated_program, post_math_report = optimize_tensor_math(
+                generated_program,
+                domain=post_domain_vjp,
+                policy=math_policy,
+                stage="post_ad",
+            )
+        prov = generated_program.provenance
+        stages_vjp: dict[str, typing.Any] = {}
+        if pre_math_report is not None:
+            stages_vjp["pre_ad"] = pre_math_report.to_payload()
+        if post_math_report is not None:
+            stages_vjp["post_ad"] = post_math_report.to_payload()
+        prov["math_optimization"] = {
+            "schema": MATH_IR_SCHEMA,
+            "cache_identity": math_optimization_cache_identity(math_policy, eff_domain),
+            "policy": math_policy.to_payload(),
+            "domain": eff_domain.to_payload(),
+            "stages": stages_vjp,
+        }
+        generated_program = Program(
+            generated_program.outputs,
+            definitions=generated_program.definitions,
+            provenance=prov,
         )
     return VJPProgram(
         generated_program,

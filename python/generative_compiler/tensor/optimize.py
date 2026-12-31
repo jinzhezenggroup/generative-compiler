@@ -257,15 +257,81 @@ def _fraction_pair(value: Fraction) -> tuple[int, int]:
     return (value.numerator, value.denominator)
 
 
+def _uniform_bool_constant(node: Node) -> bool | None:
+    """Return the uniform boolean value of a bool constant/broadcast/reshape chain."""
+    cur = node
+    for _ in range(8):
+        if cur.spec.dtype != "bool":
+            return None
+        if cur.op == "constant":
+            if cur.attrs.get("structure") is not None:
+                return None
+            values = cur.attrs.get("values")
+            if not values:
+                return None
+            first = bool(values[0])
+            if all(bool(v) == first for v in values):
+                return first
+            return None
+        if cur.op in ("broadcast", "reshape") and len(cur.inputs) == 1:
+            cur = cur.inputs[0]
+            continue
+        return None
+    return None
+
+
 def _canonicalize_algebra(node: Node) -> Node:
     """Apply IEEE-safe algebraic identities without reassociation."""
-    if node.op == "multiply":
+    if node.op == "logical_and" and len(node.inputs) == 2:
+        left, right = node.inputs
+        lv = _uniform_bool_constant(left)
+        rv = _uniform_bool_constant(right)
+        if lv is True and _same_value_type(node, right):
+            return right
+        if rv is True and _same_value_type(node, left):
+            return left
+        if lv is False and _same_value_type(node, left):
+            return left
+        if rv is False and _same_value_type(node, right):
+            return right
+    if node.op == "logical_or" and len(node.inputs) == 2:
+        left, right = node.inputs
+        lv = _uniform_bool_constant(left)
+        rv = _uniform_bool_constant(right)
+        if lv is False and _same_value_type(node, right):
+            return right
+        if rv is False and _same_value_type(node, left):
+            return left
+        if lv is True and _same_value_type(node, left):
+            return left
+        if rv is True and _same_value_type(node, right):
+            return right
+    if node.op == "logical_not" and len(node.inputs) == 1:
+        iv = _uniform_bool_constant(node.inputs[0])
+        if iv is not None:
+            return constant(
+                (not iv,) * node.spec.size,
+                replace(
+                    node.spec,
+                    role="constant",
+                    differentiable=False,
+                    symmetries=(),
+                ),
+            )
+    if node.op == "where" and len(node.inputs) == 3:
+        cond, when_true, when_false = node.inputs
+        cv = _uniform_bool_constant(cond)
+        if cv is True and _same_value_type(node, when_true):
+            return when_true
+        if cv is False and _same_value_type(node, when_false):
+            return when_false
+    if node.op == "multiply" and len(node.inputs) == 2:
         left, right = node.inputs
         if _is_literal_one(left) and _same_value_type(node, right):
             return right
         if _is_literal_one(right) and _same_value_type(node, left):
             return left
-    if node.op == "divide":
+    if node.op == "divide" and len(node.inputs) == 2:
         numerator, denominator = node.inputs
         if _is_literal_one(denominator) and _same_value_type(node, numerator):
             return numerator
@@ -2288,17 +2354,16 @@ def _canonicalize_view(node: Node) -> Node:
                             else ranges[k]
                             for k in range(len(ranges))
                         )
-                        if (
-                            child.spec.dtype == node.spec.dtype
-                            and all(
-                                child.spec.indices[k] == node.spec.indices[k]
-                                for k in range(len(ranges))
-                                if k != ax
-                            )
+                        if child.spec.dtype == node.spec.dtype and all(
+                            child.spec.indices[k] == node.spec.indices[k]
+                            for k in range(len(ranges))
+                            if k != ax
                         ):
                             from .ir import slice_tensor as _slice_tensor
 
-                            sliced = _canonicalize_view(_slice_tensor(child, sub_ranges))
+                            sliced = _canonicalize_view(
+                                _slice_tensor(child, sub_ranges)
+                            )
                             if (
                                 sliced.spec.indices == node.spec.indices
                                 and sliced.spec.role == node.spec.role
@@ -2367,7 +2432,8 @@ def _canonicalize_view(node: Node) -> Node:
                         p_name = f"{base_name}{sfx}"
                         sfx += 1
                     pruned_idx = Index(
-                        p_name, IndexSpace(f"_pruned_{len(kept_r)}", "matrix", len(kept_r))
+                        p_name,
+                        IndexSpace(f"_pruned_{len(kept_r)}", "matrix", len(kept_r)),
                     )
                     gathered_spec = replace(
                         src.spec,
@@ -2736,8 +2802,12 @@ def optimize(
     requested_outputs: typing.Any = None,
     reassociate_contractions: bool = False,
     allow_algebraic_contraction_rewrites: bool | None = None,
+    search_shared_contractions: bool = False,
+    contraction_search_policy: typing.Any = None,
     disabled_passes: typing.Any = (),
     stop_after: str | None = None,
+    math_policy: typing.Any = None,
+    math_domain: typing.Any = None,
 ) -> Program:
     """Run the TensorIR pipeline with explicit diagnostic bisection controls.
 
@@ -2745,9 +2815,16 @@ def optimize(
     changing the default production pipeline. Non-default controls are recorded
     in provenance and participate in optimizer identity so diagnostic artifacts
     cannot be mistaken for the canonical optimized program.
+
+    Set ``search_shared_contractions=True`` (optionally with an explicit
+    :class:`~generative_compiler.tensor.contraction_egraph.ContractionSearchPolicy`)
+    to run opt-in bounded multi-root contraction e-graph search across all
+    requested outputs. Strict floating-point order is preserved by default.
     """
     if type(reassociate_contractions) is not bool:
         raise TypeError("reassociate_contractions must be a Boolean")
+    if type(search_shared_contractions) is not bool:
+        raise TypeError("search_shared_contractions must be a Boolean")
     if (
         allow_algebraic_contraction_rewrites is not None
         and type(allow_algebraic_contraction_rewrites) is not bool
@@ -2755,6 +2832,21 @@ def optimize(
         raise TypeError(
             "allow_algebraic_contraction_rewrites must be a Boolean or None"
         )
+    if contraction_search_policy is not None:
+        from .contraction_egraph import ContractionSearchPolicy
+
+        if not isinstance(contraction_search_policy, ContractionSearchPolicy):
+            raise TypeError(
+                "contraction_search_policy must be a ContractionSearchPolicy or None"
+            )
+        if (
+            contraction_search_policy.allow_fp_reassociation
+            and not search_shared_contractions
+        ):
+            raise ValueError(
+                "contraction_search_policy with allow_fp_reassociation=True "
+                "requires search_shared_contractions=True"
+            )
     allow_algebraic = (
         reassociate_contractions
         if allow_algebraic_contraction_rewrites is None
@@ -2778,26 +2870,81 @@ def optimize(
         baseline,
         require_minimal=not diagnostic_bisection,
     )
-    reassociated = (
-        reassociate_einsums(baseline) if reassociate_contractions else baseline
-    )
-    result = reassociated
-    # Contraction reassociation creates binary sub-contractions that frequently
-    # recur across multi-root graphs (e.g., CC residuals and Lambda VJPs). Run
-    # algebraic contraction canonicalization + exact value numbering + dead-node
-    # pruning on the reassociated graph so duplicate binary intermediates share.
-    if (
-        reassociate_contractions
-        and not diagnostic_bisection
-        and reassociated.logical_hash != baseline.logical_hash
-    ):
-        if "contraction_canonicalization" not in run.disabled:
-            result = _canonicalize_contractions(
-                reassociated, allow_algebraic_rewrites=allow_algebraic
-            )
-        result, post_reassociation_stats = _value_number(result)
-        value_numbering_diagnostics.append(post_reassociation_stats)
-        result = rewrite(result, "dead_nodes")
+    preserve_duplication = False
+    if search_shared_contractions and not diagnostic_bisection:
+        from .contraction_egraph import (
+            ContractionSearchPolicy,
+            search_shared_contraction_dags,
+        )
+
+        eff_c_policy = (
+            ContractionSearchPolicy.enabled()
+            if contraction_search_policy is None
+            else contraction_search_policy
+        )
+        c_result = search_shared_contraction_dags(baseline, policy=eff_c_policy)
+        reassociated = c_result.program
+        result = reassociated
+        # Preserve intentional per-root duplication selected to stay under
+        # memory limits; otherwise run post-search CSE + DCE.
+        if (
+            c_result.report.changed
+            and c_result.report.cost_after.duplicated_intermediates > 0
+        ):
+            preserve_duplication = True
+        elif c_result.report.changed:
+            if allow_algebraic and "contraction_canonicalization" not in run.disabled:
+                result = _canonicalize_contractions(
+                    result, allow_algebraic_rewrites=allow_algebraic
+                )
+            result, post_egraph_stats = _value_number(result)
+            value_numbering_diagnostics.append(post_egraph_stats)
+            result = rewrite(result, "dead_nodes")
+            # Keep contraction_egraph provenance on the final CSE-cleaned program.
+            if "contraction_egraph" not in result.provenance:
+                result = Program(
+                    result.outputs,
+                    definitions=result.definitions,
+                    provenance={
+                        **result.provenance,
+                        "contraction_egraph": c_result.report.to_payload(),
+                    },
+                )
+    else:
+        reassociated = (
+            reassociate_einsums(baseline) if reassociate_contractions else baseline
+        )
+        result = reassociated
+        # Contraction reassociation creates binary sub-contractions that frequently
+        # recur across multi-root graphs (e.g., CC residuals and Lambda VJPs). Run
+        # algebraic contraction canonicalization + exact value numbering + dead-node
+        # pruning on the reassociated graph so duplicate binary intermediates share.
+        if (
+            reassociate_contractions
+            and not diagnostic_bisection
+            and reassociated.logical_hash != baseline.logical_hash
+        ):
+            if "contraction_canonicalization" not in run.disabled:
+                result = _canonicalize_contractions(
+                    reassociated, allow_algebraic_rewrites=allow_algebraic
+                )
+            result, post_reassociation_stats = _value_number(result)
+            value_numbering_diagnostics.append(post_reassociation_stats)
+            result = rewrite(result, "dead_nodes")
+    if math_policy is not None:
+        from .math_ir import optimize_tensor_math
+
+        result, _ = optimize_tensor_math(
+            result,
+            domain=math_domain,
+            policy=math_policy,
+            stage="optimize",
+        )
+        if not diagnostic_bisection:
+            if not preserve_duplication:
+                result, post_math_stats = _value_number(result)
+                value_numbering_diagnostics.append(post_math_stats)
+            result = rewrite(result, "dead_nodes")
     complexity_diagnostics = None
     if reassociate_contractions:
         complexity_diagnostics = {
@@ -3078,6 +3225,8 @@ _prune_ad_zero_branches = prune_ad_zero_branches
 def fold_static_weight_subgraphs(
     program: Program,
     weight_feeds: typing.Mapping[str, typing.Any],
+    *,
+    exclude_names: typing.Iterable[str] = (),
 ) -> tuple[Program, dict[str, typing.Any]]:
     """Compile-time fold maximal subgraphs depending solely on static constants & weights.
 
@@ -3085,6 +3234,10 @@ def fold_static_weight_subgraphs(
     FiLM parameter tables, or pre-transformed model weight tensors) once at
     compile time and replaces each boundary node with a fresh static weight
     input, pruning now-dead original weights from the returned feed dict.
+
+    Inputs named in ``exclude_names`` or marked ``differentiable=True`` (and
+    any subgraph that transitively depends on them) are treated as dynamic
+    runtime inputs and are never folded.
 
     Keeps :mod:`generative_compiler.tensor.optimize` NumPy-free at import time
     by loading NumPy and the reference interpreter lazily on invocation.
@@ -3094,7 +3247,8 @@ def fold_static_weight_subgraphs(
     from .interpreter import execute
 
     feeds_out: dict[str, typing.Any] = dict(weight_feeds)
-    weight_names = set(feeds_out.keys())
+    excluded = frozenset(exclude_names)
+    weight_names = set(feeds_out.keys()) - excluded
 
     static_nodes: set[Node] = set()
     has_weight_ancestor: set[Node] = set()
@@ -3102,7 +3256,7 @@ def fold_static_weight_subgraphs(
         if nd.op == "constant":
             static_nodes.add(nd)
         elif nd.op == "input":
-            if nd.attrs["name"] in weight_names:
+            if nd.attrs["name"] in weight_names and not nd.spec.differentiable:
                 static_nodes.add(nd)
                 has_weight_ancestor.add(nd)
         elif nd.op == "broadcast":
@@ -3157,9 +3311,9 @@ def fold_static_weight_subgraphs(
     sub_prog = Program(sub_outs)
     sub_in_names = {nd.attrs["name"] for nd in sub_prog.nodes if nd.op == "input"}
     sub_feeds = {k: feeds_out[k] for k in sub_in_names if k in feeds_out}
-    retained_est = sum(n.spec.size * n.spec.itemsize for n in sub_prog.live_nodes) + sum(
-        n.spec.size * n.spec.itemsize for n in sub_prog.outputs.values()
-    )
+    retained_est = sum(
+        n.spec.size * n.spec.itemsize for n in sub_prog.live_nodes
+    ) + sum(n.spec.size * n.spec.itemsize for n in sub_prog.outputs.values())
     if retained_est <= 256 * 1024 * 1024:
         eval_res = execute(sub_prog, sub_feeds).outputs
     else:
@@ -3182,7 +3336,11 @@ def fold_static_weight_subgraphs(
             ).outputs["_sf"]
 
     repl_map: dict[Node, Node] = {}
-    used_names = set(feeds_out.keys())
+    used_names = (
+        set(feeds_out.keys())
+        | excluded
+        | {nd.attrs["name"] for nd in program.nodes if nd.op == "input"}
+    )
     next_id = 0
     for i, nd in enumerate(boundaries):
         arr = np.asarray(eval_res[f"_sf_{i}"], dtype=np.dtype(nd.spec.dtype))

@@ -121,13 +121,17 @@ class CertifiedSingularitySurrogate:
         pole = np.zeros_like(inv_r, dtype=np_dt)
         if self.analysis.pole_order > 0 and self.analysis.pole_coeff != 0.0:
             pole = np_dt.type(self.analysis.pole_coeff) * (
-                inv_r ** self.analysis.pole_order
+                inv_r**self.analysis.pole_order
             )
 
         if self.decision.strategy in ("r2_smem_hermite", "r_smem_hermite"):
             assert self.hermite_table is not None
             tab = self.hermite_table
-            coord = r2 if self.decision.strategy == "r2_smem_hermite" else r_arr.astype(np_dt)
+            coord = (
+                r2
+                if self.decision.strategy == "r2_smem_hermite"
+                else r_arr.astype(np_dt)
+            )
             n_int = tab.coeffs.shape[0]
             u = np.clip(
                 (coord - np_dt.type(tab.x_min)) * np_dt.type(tab.inv_step),
@@ -261,7 +265,9 @@ class CertifiedSingularitySurrogate:
         d_idx = Index("d", IndexSpace("xyz", "matrix", 3))
         edge_vec = input_tensor(
             "edge_vec",
-            TensorSpec((e_idx, d_idx), dtype=self.dtype, role="parameter", differentiable=True),
+            TensorSpec(
+                (e_idx, d_idx), dtype=self.dtype, role="parameter", differentiable=True
+            ),
         )
 
         def _const_e(val: float):
@@ -383,8 +389,8 @@ def analyze_radial_singularity(
                 pole_coeff = 0.0
             else:
                 # Richardson extrapolation on r^p * F(r) using (r_probe, r_probe2).
-                g1 = vals[0] * (r_probe ** pole_order)
-                g2 = vals[1] * (r_probe2 ** pole_order)
+                g1 = vals[0] * (r_probe**pole_order)
+                g2 = vals[1] * (r_probe2**pole_order)
                 # Prefer clean 1.0 when within 1e-4 (standard unscaled Coulomb/Ewald pole).
                 est = 2.0 * g1 - g2 if abs(g1 - g2) < 0.05 * max(1.0, abs(g1)) else g1
                 pole_coeff = 1.0 if abs(est - 1.0) < 1e-4 else float(est)
@@ -398,7 +404,7 @@ def analyze_radial_singularity(
         r_a = np.sqrt(np.maximum(s_arr, 1e-30))
         fv = np.asarray(fn(r_a), dtype=np.float64)
         if p > 0 and c0 != 0.0:
-            fv = fv - c0 / (r_a ** p)
+            fv = fv - c0 / (r_a**p)
         return fv
 
     # Test smoothness of Psi(s) near the left boundary of [s_min, s_max] by comparing
@@ -412,11 +418,14 @@ def analyze_radial_singularity(
         dtype=np.float64,
     )
     s_mid = np.linspace(
-        s_min + 0.2 * (s_max - s_min), s_min + 0.8 * (s_max - s_min), 17, dtype=np.float64
+        s_min + 0.2 * (s_max - s_min),
+        s_min + 0.8 * (s_max - s_min),
+        17,
+        dtype=np.float64,
     )
-    d2_edge = abs(float(_psi_s(s_edge)[2] - 2.0 * _psi_s(s_edge)[1] + _psi_s(s_edge)[0])) / (
-        ds_small * ds_small
-    )
+    d2_edge = abs(
+        float(_psi_s(s_edge)[2] - 2.0 * _psi_s(s_edge)[1] + _psi_s(s_edge)[0])
+    ) / (ds_small * ds_small)
     psi_mid = _psi_s(s_mid)
     ds_mid = float(s_mid[1] - s_mid[0])
     d2_mid = float(np.max(np.abs(np.diff(psi_mid, n=2)))) / max(ds_mid * ds_mid, 1e-30)
@@ -575,12 +584,18 @@ def lower_singularity_surrogate(
         prefer_zero_smem=prefer_zero_smem,
     )
     if strategy_override is not None:
-        reg_d = 8 if strategy_override == "r2_rational_reg" else (3 if strategy_override == "r_smem_hermite" else 2)
+        reg_d = (
+            8
+            if strategy_override == "r2_rational_reg"
+            else (3 if strategy_override == "r_smem_hermite" else 2)
+        )
         decision = SurrogateStrategyDecision(
             strategy=strategy_override,
             target_arch=decision.target_arch,
             predicted_occupancy=decision.predicted_occupancy,
-            smem_bytes=0 if strategy_override == "r2_rational_reg" else n_intervals * 16,
+            smem_bytes=0
+            if strategy_override == "r2_rational_reg"
+            else n_intervals * 16,
             reg_delta=reg_d,
             extra_sfu_ops=1 if strategy_override == "r2_rational_reg" else 0,
             rationale=f"Explicit strategy_override={strategy_override!r}.",
@@ -593,7 +608,7 @@ def lower_singularity_surrogate(
         r_safe = np.maximum(r_arr, 1e-6)
         fv = np.asarray(fn(r_safe), dtype=np.float64)
         if p > 0 and c0 != 0.0:
-            fv = fv - c0 / (r_safe ** p)
+            fv = fv - c0 / (r_safe**p)
         return fv
 
     def _default_dpsi_dr(r_arr: np.ndarray) -> np.ndarray:
@@ -636,9 +651,9 @@ def lower_singularity_surrogate(
         if np.any(left):
             sl = s_arr[left]
             hl = h[left]
-            out[left] = (-3.0 * _psi_s(sl) + 4.0 * _psi_s(sl + hl) - _psi_s(sl + 2.0 * hl)) / (
-                2.0 * hl
-            )
+            out[left] = (
+                -3.0 * _psi_s(sl) + 4.0 * _psi_s(sl + hl) - _psi_s(sl + 2.0 * hl)
+            ) / (2.0 * hl)
         if np.any(~left):
             sm = s_arr[~left]
             hm = h[~left]
@@ -673,9 +688,7 @@ def lower_singularity_surrogate(
             dtype=dtype,
         )
     else:
-        weight_s = (
-            (lambda s: np.maximum(s, 0.0) ** (0.5 * p)) if p > 0 else None
-        )
+        weight_s = (lambda s: np.maximum(s, 0.0) ** (0.5 * p)) if p > 0 else None
         rat_approx = fit_certified_rational_1d(
             _psi_s,
             x_min=analysis.s_min,
@@ -701,10 +714,12 @@ def lower_singularity_surrogate(
     r_cert = np.linspace(r_lo, analysis.r_max, 4096, dtype=np.float64)
     f_ref = np.asarray(fn(r_cert), dtype=np.float64)
     f_hat = surr.evaluate_numpy(r_cert)
-    scale = (r_cert ** p) if p > 0 else np.ones_like(r_cert)
+    scale = (r_cert**p) if p > 0 else np.ones_like(r_cert)
     err = float(np.max(np.abs(f_hat - f_ref) * scale))
     if not math.isfinite(err):
-        raise ValueError("Non-finite error during singularity surrogate reconstruction check")
+        raise ValueError(
+            "Non-finite error during singularity surrogate reconstruction check"
+        )
     if max_error_tol is not None and err > max_error_tol:
         raise ValueError(
             f"Singularity surrogate error {err:.3e} ({surr.error_metric}) > tol {max_error_tol:.3e}"

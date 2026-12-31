@@ -33,9 +33,9 @@ Key generic compiler passes
    TensorIR programs compile cleanly.
 """
 
-
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import typing
@@ -48,7 +48,14 @@ from .cpu_resident_emit import (
     _ctype,
     _zero,
 )
-from .cuda_dag_schedule import DagOp, schedule_cuda_dag_lanes
+from .cuda_dag_schedule import (
+    DagOp,
+    coalesce_symbolic_dag_ops,
+    prepare_coalesce_targets,
+    remap_reordered_dag_ops,
+    schedule_cuda_dag_lanes,
+    select_chunked_segments,
+)
 from .cuda_dynamic_bilinear_scatter import (
     BilinearSplineScatterMatch,
     emit_bilinear_spline_scatter_bwd_call,
@@ -70,6 +77,12 @@ from .cuda_dynamic_edge_fusion import (
     FactorizedCsrEdgeMatch,
     emit_factorized_csr_edge_kernels,
     match_factorized_csr_edge_regions,
+)
+from .cuda_dynamic_edge_gemm_csr import (
+    EdgeGemmCsrDiagnostic,
+    EdgeGemmCsrMatch,
+    emit_edge_gemm_csr_kernels,
+    match_edge_gemm_csr,
 )
 from .cuda_dynamic_mlp_fusion import (
     FusedFp32MlpMatch,
@@ -172,6 +185,16 @@ SUPPORTED_GEMM_PRECISIONS: tuple[str, ...] = (
 )
 
 
+@dataclasses.dataclass(frozen=True)
+class EvalChunkInfo:
+    """Explicit symbolic-axis chunking metadata attached to one lowered eval op."""
+
+    chunk_sym: str | None = None
+    chunk_kind: str = "none"
+    pre_zero_stmt: str = ""
+    chunk_stmt: str = ""
+
+
 def _try_emit_warp_2d_matmul(
     *,
     s: int,
@@ -244,7 +267,9 @@ def _try_emit_warp_2d_matmul(
             return f"sm_node[{eff_smem_offsets[ch_x]} + {flat_x}]"
         if ch_x in dyn_slot_id:
             sl_x = dyn_slot_id[ch_x]
-            off_x = f"__ldg(dyn_offs + {sl_x})" if eff_use_offs_ptr else f"dyn_off_{sl_x}"
+            off_x = (
+                f"__ldg(dyn_offs + {sl_x})" if eff_use_offs_ptr else f"dyn_off_{sl_x}"
+            )
             return (
                 f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_x}) "
                 f"+ static_cast<size_t>(node_i) * {n_rows_x * n_cols_x}ULL + {flat_x})"
@@ -253,11 +278,15 @@ def _try_emit_warp_2d_matmul(
 
     def _mm_stores(col_expr: str) -> list[str]:
         stores: list[str] = []
-        if s in reg.smem_offsets:
-            stores.append(f"sm_node[{reg.smem_offsets[s]} + am * {n_mm}u + {col_expr}] = val_s;")
+        if s in eff_smem_offsets and s in reg.smem_offsets:
+            stores.append(
+                f"sm_node[{eff_smem_offsets[s]} + am * {n_mm}u + {col_expr}] = val_s;"
+            )
         if s in reg.external_outputs and s in dyn_slot_id:
             sl_o = dyn_slot_id[s]
-            off_o = f"__ldg(dyn_offs + {sl_o})" if eff_use_offs_ptr else f"dyn_off_{sl_o}"
+            off_o = (
+                f"__ldg(dyn_offs + {sl_o})" if eff_use_offs_ptr else f"dyn_off_{sl_o}"
+            )
             if not (s == fp16_step and fp16_skip_f32):
                 if s in fp16_dyn_steps:
                     stores.append(
@@ -290,18 +319,32 @@ def _try_emit_warp_2d_matmul(
         )
     ):
         k_nt = int(sh0_mm[2].factor)
-        a_ch_nt, b_ch_nt = (in0_mm, in1_mm) if l0_mm[1] == m_lbl_mm else (in1_mm, in0_mm)
+        a_ch_nt, b_ch_nt = (
+            (in0_mm, in1_mm) if l0_mm[1] == m_lbl_mm else (in1_mm, in0_mm)
+        )
         scaled_nt = (
             "row_out"
             if coeff == (1, 1)
             else f"({_cuda_lit('float32', coeff)} * row_out)"
         )
         if k_nt <= 32 and n_mm <= 16:
-            a_ld_raw = _mm_load_2d(a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt)
-            b_ld_raw = _mm_load_2d(b_ch_nt, "bn", "static_cast<unsigned int>(l_lane)", n_mm, k_nt)
+            a_ld_raw = _mm_load_2d(
+                a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt
+            )
+            b_ld_raw = _mm_load_2d(
+                b_ch_nt, "bn", "static_cast<unsigned int>(l_lane)", n_mm, k_nt
+            )
             if a_ld_raw is not None and b_ld_raw is not None:
-                a_ld = a_ld_raw if k_nt == 32 else f"((l_lane < {k_nt}) ? ({a_ld_raw}) : 0.0f)"
-                b_ld = b_ld_raw if k_nt == 32 else f"((l_lane < {k_nt}) ? ({b_ld_raw}) : 0.0f)"
+                a_ld = (
+                    a_ld_raw
+                    if k_nt == 32
+                    else f"((l_lane < {k_nt}) ? ({a_ld_raw}) : 0.0f)"
+                )
+                b_ld = (
+                    b_ld_raw
+                    if k_nt == 32
+                    else f"((l_lane < {k_nt}) ? ({b_ld_raw}) : 0.0f)"
+                )
                 stores_nt = _mm_stores("static_cast<unsigned int>(l_lane)")
                 return (
                     f"  {{\n"
@@ -336,8 +379,14 @@ def _try_emit_warp_2d_matmul(
             b_ld_t = _mm_load_2d(b_ch_nt, "bn_g", "kk", n_mm, k_nt)
             if a_ld_t is not None and b_ld_t is not None:
                 k_exact = (k_nt % 32) == 0
-                a_expr_t = a_ld_t if k_exact else f"((kk < {k_nt}u) ? ({a_ld_t}) : 0.0f)"
-                b_cond_t = f"bn_g < {n_mm}u" if k_exact else f"(bn_g < {n_mm}u && kk < {k_nt}u)"
+                a_expr_t = (
+                    a_ld_t if k_exact else f"((kk < {k_nt}u) ? ({a_ld_t}) : 0.0f)"
+                )
+                b_cond_t = (
+                    f"bn_g < {n_mm}u"
+                    if k_exact
+                    else f"(bn_g < {n_mm}u && kk < {k_nt}u)"
+                )
                 stores_nt_t = _mm_stores("out_col")
                 return (
                     f"  {{\n"
@@ -394,15 +443,35 @@ def _try_emit_warp_2d_matmul(
         if l1_mm[2] == n_lbl_mm and l1_mm[1] not in out_lbls_mm:
             k_lbl_nn = l1_mm[1]
             if l0_mm[1] == m_lbl_mm and l0_mm[2] == k_lbl_nn:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in0_mm, in1_mm, False, int(sh1_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in0_mm,
+                    in1_mm,
+                    False,
+                    int(sh1_mm[1].factor),
+                )
             elif l0_mm[1] == k_lbl_nn and l0_mm[2] == m_lbl_mm:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in0_mm, in1_mm, True, int(sh1_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in0_mm,
+                    in1_mm,
+                    True,
+                    int(sh1_mm[1].factor),
+                )
         elif l0_mm[2] == n_lbl_mm and l0_mm[1] not in out_lbls_mm:
             k_lbl_nn = l0_mm[1]
             if l1_mm[1] == m_lbl_mm and l1_mm[2] == k_lbl_nn:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in1_mm, in0_mm, False, int(sh0_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in1_mm,
+                    in0_mm,
+                    False,
+                    int(sh0_mm[1].factor),
+                )
             elif l1_mm[1] == k_lbl_nn and l1_mm[2] == m_lbl_mm:
-                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = in1_mm, in0_mm, True, int(sh0_mm[1].factor)
+                a_ch_nn, b_ch_nn, a_trans_nn, k_nn = (
+                    in1_mm,
+                    in0_mm,
+                    True,
+                    int(sh0_mm[1].factor),
+                )
         if a_ch_nn is not None and b_ch_nn is not None and k_nn >= 4:
             scaled_nn = (
                 "ein_acc"
@@ -417,7 +486,9 @@ def _try_emit_warp_2d_matmul(
                 f"      const unsigned int col = col_base + static_cast<unsigned int>(l_lane);\n"
             )
             col_loop_close = "" if n_mm <= 32 else "    }\n"
-            col_guard_open = "" if (n_mm % 32 == 0) else f"      if (col < {n_mm}u) {{\n"
+            col_guard_open = (
+                "" if (n_mm % 32 == 0) else f"      if (col < {n_mm}u) {{\n"
+            )
             col_guard_close = "" if (n_mm % 32 == 0) else "      }\n"
             if k_nn <= 28:
                 a_ld_nn = (
@@ -513,6 +584,7 @@ def emit_cuda_resident_dynamic_source(
     lowp_ty2 = "__nv_bfloat162" if use_bf16_gemm else "__half2"
     lowp_cuda_ty = "CUDA_R_16BF" if use_bf16_gemm else "CUDA_R_16F"
     lowp_f_to_1 = "__float2bfloat16" if use_bf16_gemm else "__float2half_rn"
+    lowp_1_to_f = "__bfloat162float" if use_bf16_gemm else "__half2float"
     lowp_f2_to_2 = "__float22bfloat162_rn" if use_bf16_gemm else "__float22half2_rn"
     lowp_2_to_f2 = "__bfloat1622float2" if use_bf16_gemm else "__half22float2"
     lowp_cast_kname = (
@@ -521,7 +593,9 @@ def emit_cuda_resident_dynamic_source(
         else f"{prefix}cast_f32_to_f16_vec"
     )
     if weight_storage_dtype not in ("float32", "float16", "float64"):
-        raise ValueError("weight_storage_dtype must be 'float32', 'float16', or 'float64'")
+        raise ValueError(
+            "weight_storage_dtype must be 'float32', 'float16', or 'float64'"
+        )
     for step in plan.steps:
         if (
             not step.virtual
@@ -671,14 +745,15 @@ def emit_cuda_resident_dynamic_source(
             return not sym_shapes[st.inputs[0]][ax_op].is_static
         return False
 
-    depends_on_dyn_input: list[bool] = [False] * len(plan.steps)
+    depends_on_runtime_input: list[bool] = [False] * len(plan.steps)
     for i, step in enumerate(plan.steps):
         if step.node.op == "input":
-            depends_on_dyn_input[i] = step.node.attrs["name"] not in static_names
+            depends_on_runtime_input[i] = step.node.attrs["name"] not in static_names
         else:
-            depends_on_dyn_input[i] = any(
-                depends_on_dyn_input[ch] for ch in step.inputs
+            depends_on_runtime_input[i] = any(
+                depends_on_runtime_input[ch] for ch in step.inputs
             ) or _depends_on_sym_extent(i)
+    depends_on_dyn_input: list[bool] = list(depends_on_runtime_input)
 
     # Never compact a step (or its downstream consumers) into a 1-node static_arena
     # slot or hoist it to load-time if any consumer gathers from it via
@@ -687,9 +762,10 @@ def emit_cuda_resident_dynamic_source(
     for st in plan.steps:
         if st.node.op == "runtime_indexed_select" and st.inputs:
             tbl = st.inputs[0]
-            indexed_select_tables.add(tbl)
-            for v_dep in _collect_virtual_deps(plan, tbl):
-                indexed_select_tables.add(v_dep)
+            if not _sym_product(sym_shapes[tbl]).is_static:
+                indexed_select_tables.add(tbl)
+                for v_dep in _collect_virtual_deps(plan, tbl):
+                    indexed_select_tables.add(v_dep)
     if indexed_select_tables:
         for i, step in enumerate(plan.steps):
             if (
@@ -835,10 +911,33 @@ def emit_cuda_resident_dynamic_source(
         if i not in pinned_load_time_static and depends_on_dyn_input[i]
     )
 
+    def _is_immutable_load_time_static(step_idx: int) -> bool:
+        """Return True iff ``step_idx`` is an immutable load-time weight/constant.
+
+        Trainable/mutable runtime-supplied parameters (absent from ``static_names``
+        or marked ``differentiable=True``) must never be packed into load-time
+        device arenas such as ``csr_spline_arena`` or ``mlp_wt_arena``.
+        """
+        return (
+            step_idx in static_offsets
+            and not depends_on_runtime_input[step_idx]
+            and not plan.steps[step_idx].node.spec.differentiable
+        )
+
     # 1. Detect factorized CSR edge fusion (E->N forward + N->E backward).
     csr_match: FactorizedCsrEdgeMatch | None = None
     if enable_csr_edge_fusion and "N" in sym_ids and "E" in sym_ids:
-        csr_match = match_factorized_csr_edge_regions(plan, sym_shapes)
+        cand_csr = match_factorized_csr_edge_regions(plan, sym_shapes)
+        if cand_csr is not None:
+            csr_table_steps = [
+                cand_csr.spline_coeffs_step,
+                cand_csr.scale_table_step,
+                cand_csr.shift_table_step,
+            ]
+            if cand_csr.mix_table_step is not None:
+                csr_table_steps.append(cand_csr.mix_table_step)
+            if all(_is_immutable_load_time_static(s) for s in csr_table_steps):
+                csr_match = cand_csr
     csr_absorbed = csr_match.absorbed_steps if csr_match is not None else frozenset()
 
     # 1b. Detect generic bilinear-spline edge scatter/gather regions (MACE, SeA,
@@ -867,8 +966,11 @@ def emit_cuda_resident_dynamic_source(
         bss_matches = [m for m in bss_matches if m.n_m <= 32]
 
     # 1c. Pass 3: General E-axis dematerialization & symbolic rematerialization for
-    #     arbitrary non-BSS edge-update + scatter graphs (Morse/Yukawa/LJ/SchNet-style).
+    #     arbitrary non-BSS edge-update + scatter graphs (Morse/Yukawa/LJ/SchNet-style),
+    #     plus Issue #78 fused small static-weight per-edge GEMM + CSR reduction (+ VJP).
     edge_demat_match: GeneralEdgeDematMatch | None = None
+    edge_gemm_csr_match: EdgeGemmCsrMatch | None = None
+    edge_gemm_csr_diag: EdgeGemmCsrDiagnostic | None = None
     if (
         enable_csr_edge_fusion
         and csr_match is None
@@ -877,13 +979,42 @@ def emit_cuda_resident_dynamic_source(
         and "N" in sym_ids
         and "E" in sym_ids
     ):
-        edge_demat_match = match_general_edge_demat_csr(
+        edge_gemm_csr_match, edge_gemm_csr_diag = match_edge_gemm_csr(
             plan,
             sym_shapes,
             excluded_steps=csr_absorbed,
+            static_names=static_names,
             uniform_constants=uniform_constants,
             static_offsets=static_offsets,
             mutable_static_steps=mutable_static_steps,
+            trace_extents=trace_extents,
+        )
+        # Run general multi-scatter / spline / small-einsum edge dematerialization
+        # whenever the single-scatter edge-GEMM-CSR pass did not match and did not
+        # explicitly decline a single-scatter edge-GEMM candidate on cost/safety
+        # grounds (multi-scatter graphs are outside edge-GEMM-CSR's single-scatter
+        # scope and should fall through to general edge demat).
+        _edge_gemm_declined_single = (
+            edge_gemm_csr_diag is not None
+            and edge_gemm_csr_diag.candidate_seen
+            and edge_gemm_csr_diag.rejection_reason != "multiple_scatter_reductions"
+        )
+        if edge_gemm_csr_match is None and not _edge_gemm_declined_single:
+            edge_demat_match = match_general_edge_demat_csr(
+                plan,
+                sym_shapes,
+                excluded_steps=csr_absorbed,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                mutable_static_steps=mutable_static_steps,
+                pinned_static_steps=pinned_load_time_static,
+            )
+    elif not enable_csr_edge_fusion and "N" in sym_ids and "E" in sym_ids:
+        edge_gemm_csr_diag = EdgeGemmCsrDiagnostic(
+            matched=False,
+            candidate_seen=False,
+            rejection_reason="csr_edge_fusion_disabled",
+            rejection_detail="enable_csr_edge_fusion=False disabled fused edge-GEMM-CSR lowering.",
         )
 
     bss_absorbed: frozenset[int] = (
@@ -892,7 +1023,11 @@ def emit_cuda_resident_dynamic_source(
         else (
             edge_demat_match.all_absorbed_e_steps
             if edge_demat_match is not None
-            else frozenset().union(*(m.absorbed_steps for m in bss_matches))
+            else (
+                edge_gemm_csr_match.all_absorbed_e_steps
+                if edge_gemm_csr_match is not None
+                else frozenset().union(*(m.absorbed_steps for m in bss_matches))
+            )
         )
     )
     bss_bwd_skip_steps: set[int] = set()
@@ -904,11 +1039,21 @@ def emit_cuda_resident_dynamic_source(
         if plan.steps[bm0.dacc_step].virtual:
             force_materialize_steps.add(bm0.dacc_step)
     elif edge_demat_match is not None:
-        bss_hbm_keep.add(edge_demat_match.fwd_scatter_step)
-        if edge_demat_match.d_out_step is not None:
-            bss_hbm_keep.add(edge_demat_match.d_out_step)
-            if plan.steps[edge_demat_match.d_out_step].virtual:
-                force_materialize_steps.add(edge_demat_match.d_out_step)
+        bss_hbm_keep.update(edge_demat_match.fwd_scatter_steps)
+        for d_s in edge_demat_match.bwd_d_out_steps:
+            bss_hbm_keep.add(d_s)
+            if plan.steps[d_s].virtual:
+                force_materialize_steps.add(d_s)
+    elif edge_gemm_csr_match is not None:
+        bss_hbm_keep.add(edge_gemm_csr_match.fwd_scatter_step)
+        if edge_gemm_csr_match.d_out_step is not None:
+            bss_hbm_keep.add(edge_gemm_csr_match.d_out_step)
+            if plan.steps[edge_gemm_csr_match.d_out_step].virtual:
+                force_materialize_steps.add(edge_gemm_csr_match.d_out_step)
+        if edge_gemm_csr_match.edge_grad_step is not None:
+            # Keep public edge_grad output slot for direct dynamic execution
+            # (zero bytes when MLIP bridge prepares E=0 with kCsrFused=1).
+            bss_hbm_keep.add(edge_gemm_csr_match.edge_grad_step)
     else:
         for bm in bss_matches:
             bss_hbm_keep.update(
@@ -927,7 +1072,13 @@ def emit_cuda_resident_dynamic_source(
                 )
                 if s is not None
             )
-            for s_req in (bm.x_step, bm.b_step, bm.dacc_step, bm.h_table_step, bm.db_step):
+            for s_req in (
+                bm.x_step,
+                bm.b_step,
+                bm.dacc_step,
+                bm.h_table_step,
+                bm.db_step,
+            ):
                 if s_req is not None and plan.steps[s_req].virtual:
                     force_materialize_steps.add(s_req)
             for s_out in (bm.dx_step, bm.db_step, bm.dh_table_step):
@@ -1056,13 +1207,14 @@ def emit_cuda_resident_dynamic_source(
             alpha_f = float(Fraction(*st.node.attrs["coefficient"]))
             row_dot_info[i] = (x_s, w_s, w_len, alpha_f)
 
-    # Separate unbatched dynamic-M (B=1, static K) GEMMs for fused MLP / FP16-dyn / beta=1 passes.
+    # Separate unbatched dynamic-M (B=1, dynamic M, static K) GEMMs for fused MLP / FP16-dyn / beta=1 passes.
     unbatched_gemm_steps = frozenset(
         g_s
         for g_s in gemm_steps
         if (
             (dims_u := _gemm_sym_dims(plan, g_s, sym_shapes))[0].is_static
             and dims_u[0].factor == 1
+            and not dims_u[1].is_static
             and dims_u[3].is_static
         )
     )
@@ -1093,6 +1245,15 @@ def emit_cuda_resident_dynamic_source(
             max_layers=6,
         )
         if cand_mlp is not None:
+            mlp_weight_steps = [cand_mlp.w_out_step]
+            if cand_mlp.b_out_step is not None:
+                mlp_weight_steps.append(cand_mlp.b_out_step)
+            for layer in cand_mlp.layers:
+                mlp_weight_steps.append(layer.weight_step)
+                mlp_weight_steps.append(layer.bias_step)
+            if not all(_is_immutable_load_time_static(s) for s in mlp_weight_steps):
+                cand_mlp = None
+        if cand_mlp is not None:
             mlp_decision = select_fused_mlp_implementation(
                 cand_mlp,
                 gemm_precision=gemm_precision,
@@ -1104,7 +1265,9 @@ def emit_cuda_resident_dynamic_source(
             if mlp_decision.selected is not None:
                 mlp_match = cand_mlp
                 use_fp8_fused_mlp = mlp_decision.selected == "fp8_tc"
-                use_fp32_tc_fused_mlp = mlp_decision.selected == "fp32_3xfp16_compensated_tc"
+                use_fp32_tc_fused_mlp = (
+                    mlp_decision.selected == "fp32_3xfp16_compensated_tc"
+                )
     mlp_absorbed = mlp_match.absorbed_steps if mlp_match is not None else frozenset()
     mlp_hbm_keep = mlp_match.hbm_keep_steps if mlp_match is not None else frozenset()
     if mlp_match is not None:
@@ -1137,8 +1300,189 @@ def emit_cuda_resident_dynamic_source(
         csr_barriers = csr_barriers | frozenset(bss_barriers)
     if edge_demat_match is not None:
         csr_barriers = csr_barriers | frozenset(
-            (edge_demat_match.fwd_scatter_step, edge_demat_match.edge_grad_step)
+            (*edge_demat_match.fwd_scatter_steps, edge_demat_match.edge_grad_step)
         )
+    if edge_gemm_csr_match is not None:
+        eg_barriers = [edge_gemm_csr_match.fwd_scatter_step]
+        if edge_gemm_csr_match.edge_grad_step is not None:
+            eg_barriers.append(edge_gemm_csr_match.edge_grad_step)
+        csr_barriers = csr_barriers | frozenset(eg_barriers)
+
+    # 3a-0. Cross-symbol runtime_indexed_select virtualization:
+    #       When a materialized gather expands a smaller table (e.g. (N, W) or static)
+    #       onto a larger dynamic axis (e.g. (E, W)) and every consumer is an inline
+    #       expression/NodeLocal/reduction/scatter op (not a direct GEMM or fused
+    #       library kernel), mark it virtual so consumers read the L2-resident source
+    #       table directly via __ldg without writing/reading multi-GB gathered buffers.
+    _virt_sel_users: dict[int, list[int]] = {
+        idx_u: [] for idx_u in range(len(plan.steps))
+    }
+    for idx_u, st_u in enumerate(plan.steps):
+        for ch_u in st_u.inputs:
+            _virt_sel_users[ch_u].append(idx_u)
+    _virt_sel_protected: set[int] = (
+        set(output_step_set)
+        | set(csr_hbm_keep)
+        | set(csr_absorbed)
+        | set(mlp_absorbed)
+        | set(force_materialize_steps)
+        | set(node_invariant_widths)
+        | set(row_dot_info)
+        | set(all_gemm_steps)
+    )
+    if mlp_match is not None:
+        _virt_sel_protected.add(mlp_match.x_step)
+        if mlp_match.e_bias_step is not None:
+            _virt_sel_protected.add(mlp_match.e_bias_step)
+    if csr_match is not None:
+        _virt_sel_protected.add(csr_match.bwd_select_step)
+    for bm_p in bss_matches:
+        for s_p in (
+            bm_p.x_step,
+            bm_p.b_step,
+            bm_p.dst_idx_step,
+            bm_p.dacc_step,
+            bm_p.h_table_step,
+            bm_p.h_idx_step,
+        ):
+            if s_p is not None:
+                _virt_sel_protected.add(s_p)
+    _virt_sel_disallowed_cons = (
+        set(all_gemm_steps)
+        | set(row_dot_info)
+        | set(csr_absorbed)
+        | set(mlp_absorbed)
+        | set(node_invariant_widths)
+    )
+    _virt_sel_updates: dict[int, int] = {}  # s -> max consumer step
+    _virt_sel_set: set[int] = set()
+    _view_only_ops = frozenset(
+        (
+            "concat",
+            "reshape",
+            "transpose",
+            "slice",
+            "broadcast",
+            "stop_gradient",
+            "cast",
+            "gather",
+            "indexed_gather",
+            "add",
+            "multiply",
+            "divide",
+            "where",
+        )
+    )
+    for s_vs, st_vs in enumerate(plan.steps):
+        if (
+            st_vs.virtual
+            or st_vs.node.op != "runtime_indexed_select"
+            or not is_dynamic_step[s_vs]
+            or s_vs in _virt_sel_protected
+            or s_vs in uniform_constants
+        ):
+            continue
+        sh_vs = sym_shapes[s_vs]
+        if (
+            not sh_vs
+            or sh_vs[0].sym is None
+            or sh_vs[0].factor != 1
+            or not all(d.is_static for d in sh_vs[1:])
+        ):
+            continue
+        sym_vs = sh_vs[0].sym
+        tbl_vs = st_vs.inputs[0]
+        tbl_s = sym_shapes[tbl_vs]
+        sel_axes_vs = set(st_vs.node.attrs["axes"])
+        if any(d.sym == sym_vs for d in tbl_s):
+            continue
+        if any(not d.is_static and ax not in sel_axes_vs for ax, d in enumerate(tbl_s)):
+            continue
+        tbl_ok = True
+        if plan.steps[tbl_vs].virtual:
+            v_deps_tbl = (tbl_vs, *_collect_virtual_deps(plan, tbl_vs))
+            if len(v_deps_tbl) > 12 or plan.steps[tbl_vs].node.op not in _view_only_ops:
+                tbl_ok = False
+            else:
+                for v_dep in v_deps_tbl:
+                    if plan.steps[v_dep].node.op not in _view_only_ops:
+                        tbl_ok = False
+                        break
+                    for v_ch in plan.steps[v_dep].inputs:
+                        if not plan.steps[v_ch].virtual:
+                            if any(d.sym == sym_vs for d in sym_shapes[v_ch]):
+                                tbl_ok = False
+                                break
+                            if v_ch in mutable_static_steps and plan.steps[
+                                v_ch
+                            ].node.op not in ("input", "constant"):
+                                tbl_ok = False
+                                break
+                    if not tbl_ok:
+                        break
+        elif tbl_vs in mutable_static_steps and plan.steps[tbl_vs].node.op not in (
+            "input",
+            "constant",
+        ):
+            tbl_ok = False
+        if not tbl_ok:
+            continue
+        maps_ok = True
+        for m_vs in st_vs.inputs[1:]:
+            if sym_shapes[m_vs] != (SymDim(sym_vs, 1),):
+                maps_ok = False
+                break
+            if plan.steps[m_vs].virtual and plan.steps[m_vs].node.op not in (
+                "reshape",
+                "slice",
+                "broadcast",
+                "stop_gradient",
+            ):
+                maps_ok = False
+                break
+        if not maps_ok:
+            continue
+        nv_cons: set[int] = set()
+        stk_vs = list(_virt_sel_users[s_vs])
+        seen_vs: set[int] = set()
+        cons_ok = True
+        while stk_vs:
+            cu = stk_vs.pop()
+            if cu in seen_vs:
+                continue
+            seen_vs.add(cu)
+            if plan.steps[cu].virtual:
+                stk_vs.extend(_virt_sel_users[cu])
+                continue
+            if (
+                cu in _virt_sel_disallowed_cons
+                or plan.steps[cu].node.op in _STANDALONE_EXTRA_OPS
+                or plan.steps[cu].node.op == "cubic_spline_1d"
+            ):
+                cons_ok = False
+                break
+            nv_cons.add(cu)
+        if not cons_ok or not (1 <= len(nv_cons) <= 12):
+            continue
+        _virt_sel_set.add(s_vs)
+        _virt_sel_updates[s_vs] = max(nv_cons)
+
+    if _virt_sel_set:
+        cloned_steps = list(plan.steps)
+        for s_vs in _virt_sel_set:
+            cloned_steps[s_vs] = dataclasses.replace(cloned_steps[s_vs], virtual=True)
+        temp_plan = dataclasses.replace(plan, steps=tuple(cloned_steps))
+        for s_vs, max_c in _virt_sel_updates.items():
+            for dep_vs in (s_vs, *_collect_virtual_deps(temp_plan, s_vs)):
+                for ch_vs in cloned_steps[dep_vs].inputs:
+                    if (
+                        not cloned_steps[ch_vs].virtual
+                        and cloned_steps[ch_vs].last_use < max_c
+                    ):
+                        cloned_steps[ch_vs] = dataclasses.replace(
+                            cloned_steps[ch_vs], last_use=max_c
+                        )
+        plan = dataclasses.replace(plan, steps=tuple(cloned_steps))
 
     node_regions: list[_NodeLocalRegion] = []
     step_to_region: dict[int, _NodeLocalRegion] = {}
@@ -1260,7 +1604,7 @@ def emit_cuda_resident_dynamic_source(
                     ):
                         continue
                     c_first = reg_c.steps[0]
-                    if any(g_s > p_first and g_s < c_first for g_s in gemm_steps):
+                    if (c_first - p_first) > 250:
                         continue
                     c_set = set(reg_c.steps)
                     union_set = p_set | c_set
@@ -1356,11 +1700,25 @@ def emit_cuda_resident_dynamic_source(
                 "cast",
                 "scaled_bilinear",
                 "stop_gradient",
+                "logical_and",
+                "logical_or",
+                "logical_not",
+                "equal",
+                "not_equal",
+                "less",
+                "less_equal",
+                "greater",
+                "greater_equal",
+                "slice",
+                "runtime_indexed_select",
             )
         )
         remat_drop_by_prod: dict[int, set[int]] = {}
         remat_pinned_by_prod: dict[int, set[int]] = {}
         remat_add_by_cons: dict[int, set[int]] = {}
+        remat_new_ext_by_cons: dict[int, set[int]] = {}
+        all_dropped_3bi: set[int] = set()
+        reg_by_id_3bi = {reg.region_id: reg for reg in node_regions}
         for reg_p in node_regions:
             if not reg_p.is_vec_ew:
                 continue
@@ -1382,10 +1740,9 @@ def emit_cuda_resident_dynamic_source(
                     rc = tmp_s2r.get(c)
                     if (
                         rc is None
-                        or not rc.is_vec_ew
-                        or rc.region_id == reg_p.region_id
-                        or rc.vec_width != reg_p.vec_width
+                        or rc.region_id <= reg_p.region_id
                         or rc.sym_name != reg_p.sym_name
+                        or (rc.is_vec_ew and rc.vec_width != reg_p.vec_width)
                     ):
                         ok = False
                         break
@@ -1393,10 +1750,7 @@ def emit_cuda_resident_dynamic_source(
                 if not ok:
                     continue
                 # Collect intra-region closure of `s` and verify every op is cheap and
-                # all external dynamic inputs are already read by every consuming region.
-                # Stop recursing at any intra-region external output `ch` that is NOT
-                # dropped and is already read by every consuming region (e.g. remat
-                # `tanh(0.5*z)` from already-shared `z` without recursing past `z`!).
+                # rematerializing strictly reduces net HBM traffic across producer+consumers.
                 closure: set[int] = set()
                 ext_dyn: set[int] = set()
                 pinned_here: set[int] = set()
@@ -1407,6 +1761,9 @@ def emit_cuda_resident_dynamic_source(
                     if cur in closure:
                         continue
                     closure.add(cur)
+                    if len(closure) > 12:
+                        ok = False
+                        break
                     for d in (cur, *_collect_virtual_deps(plan, cur)):
                         if plan.steps[d].node.op not in remat_ops:
                             ok = False
@@ -1428,39 +1785,119 @@ def emit_cuda_resident_dynamic_source(
                                 else:
                                     stack.append(ch)
                             elif is_dynamic_step[ch]:
+                                if ch in all_dropped_3bi:
+                                    ok = False
+                                    break
                                 ext_dyn.add(ch)
                     if not ok:
                         break
                 if not ok or not closure:
                     continue
-                if all(ext_dyn.issubset(reg_ext_dyn_in[rc_id]) for rc_id in cons_regs):
+                # Ensure any SMEM consumer stays within static SMEM occupancy budget.
+                for rc_id in cons_regs:
+                    rc_obj = reg_by_id_3bi[rc_id]
+                    if not rc_obj.is_vec_ew:
+                        cand_rem = sorted(
+                            set(rc_obj.remat_steps)
+                            | remat_add_by_cons.get(rc_id, set())
+                            | closure
+                        )
+                        _, cand_smem_f, _, _ = _pack_smem_intervals(
+                            (*cand_rem, *rc_obj.steps),
+                            plan,
+                            sym_shapes,
+                            rc_obj.external_outputs,
+                        )
+                        if cand_smem_f > 760:
+                            ok = False
+                            break
+                if not ok:
+                    continue
+                w_s = int(_sym_product(sym_shapes[s]).factor)
+                saved_fl = w_s * (1 + len(cons_regs))
+
+                # If an external dynamic input `ch` is only accessed through `slice`
+                # views inside `closure` (e.g. half-channel gated activations), threads
+                # only fetch the sliced sub-range from HBM rather than the full width.
+                def _eff_read_floats(ch_i: int) -> int:
+                    full_w = int(_sym_product(sym_shapes[ch_i]).factor)
+                    if _sym_product(sym_shapes[ch_i]).sym != reg_p.sym_name:
+                        return max(1, full_w // 16)
+                    only_sliced = True
+                    sliced_w = 0
+                    for cur_cl in closure:
+                        for d_cl in (cur_cl, *_collect_virtual_deps(plan, cur_cl)):
+                            st_cl = plan.steps[d_cl]
+                            if ch_i in st_cl.inputs:
+                                if st_cl.node.op == "slice":
+                                    sliced_w = max(
+                                        sliced_w,
+                                        int(_sym_product(sym_shapes[d_cl]).factor),
+                                    )
+                                else:
+                                    only_sliced = False
+                                    break
+                        if not only_sliced:
+                            break
+                    if only_sliced and 0 < sliced_w < full_w:
+                        return sliced_w
+                    return full_w
+
+                added_fl = sum(
+                    _eff_read_floats(ch)
+                    for rc_id in cons_regs
+                    for ch in (ext_dyn - reg_ext_dyn_in[rc_id])
+                )
+                if saved_fl > added_fl:
                     remat_drop_by_prod.setdefault(reg_p.region_id, set()).add(s)
+                    all_dropped_3bi.add(s)
                     if pinned_here:
                         remat_pinned_by_prod.setdefault(reg_p.region_id, set()).update(
                             pinned_here
                         )
                     for rc_id in cons_regs:
                         remat_add_by_cons.setdefault(rc_id, set()).update(closure)
+                        remat_new_ext_by_cons.setdefault(rc_id, set()).update(ext_dyn)
+                        reg_ext_dyn_in[rc_id].update(ext_dyn)
 
         if remat_drop_by_prod:
             new_regions: list[_NodeLocalRegion] = []
             for reg in node_regions:
                 dropped = remat_drop_by_prod.get(reg.region_id, set())
-                added = tuple(sorted(remat_add_by_cons.get(reg.region_id, set())))
-                if dropped or added:
+                added = tuple(
+                    sorted(
+                        set(reg.remat_steps)
+                        | remat_add_by_cons.get(reg.region_id, set())
+                    )
+                )
+                for ch in remat_new_ext_by_cons.get(reg.region_id, set()):
+                    all_consumers[ch].add(reg.steps[0])
+                if dropped or (added != reg.remat_steps):
+                    new_ext = reg.external_outputs - dropped
+                    if reg.is_vec_ew:
+                        sm_offs, sm_f, sm_al, sm_in = (
+                            reg.smem_offsets,
+                            reg.smem_floats,
+                            reg.smem_aliases,
+                            reg.smem_inlines,
+                        )
+                    else:
+                        sm_offs, sm_f, sm_al, sm_in = _pack_smem_intervals(
+                            (*added, *reg.steps), plan, sym_shapes, new_ext
+                        )
                     new_regions.append(
                         _NodeLocalRegion(
                             region_id=reg.region_id,
                             steps=reg.steps,
-                            external_outputs=reg.external_outputs - dropped,
-                            smem_offsets=reg.smem_offsets,
-                            smem_floats=reg.smem_floats,
+                            external_outputs=new_ext,
+                            smem_offsets=sm_offs,
+                            smem_floats=sm_f,
                             is_vec_ew=reg.is_vec_ew,
                             vec_width=reg.vec_width,
                             sym_name=reg.sym_name,
                             remat_steps=added,
-                            smem_aliases=reg.smem_aliases,
-                            smem_inlines=reg.smem_inlines,
+                            smem_aliases=sm_al,
+                            smem_inlines=sm_in,
                         )
                     )
                 else:
@@ -1470,15 +1907,11 @@ def emit_cuda_resident_dynamic_source(
         # 3b-ii. Generic Cross-Region SMEM NodeLocal Rematerialization:
         #        When an earlier SMEM NodeLocal region `reg_p` (e.g. descriptor/moment
         #        forward or E-axis spherical harmonics) writes intermediates solely
-        #        consumed by 1-3 downstream SMEM NodeLocal regions (e.g. forward
-        #        contraction + node-local reverse-AD), and recomputing their intra-`reg_p`
-        #        closure at the start of each consumer both reduces net HBM traffic
-        #        and fits within per-node static SMEM budget, drop those intermediates
-        #        from `reg_p.external_outputs` (zero HBM write/read/slot) and
-        #        rematerialize them directly in each consumer's local workspace.
-        smem_s2r = {
-            s: reg for reg in node_regions if not reg.is_vec_ew for s in reg.steps
-        }
+        #        consumed by downstream NodeLocal regions (SMEM or pure vec_ew), and
+        #        recomputing their intra-`reg_p` closure at the start of each consumer
+        #        reduces net HBM traffic within static SMEM / vec_ew constraints, drop
+        #        those intermediates from `reg_p.external_outputs` (zero HBM write/read).
+        smem_s2r = {s: reg for reg in node_regions for s in reg.steps}
         reg_by_id = {reg.region_id: reg for reg in node_regions}
         droppable_by_group: dict[tuple[int, tuple[int, ...]], set[int]] = {}
         for reg_p in node_regions:
@@ -1503,7 +1936,7 @@ def emit_cuda_resident_dynamic_source(
                         ok = False
                         break
                     target_c_ids.add(rc.region_id)
-                max_consumers = 3 if reg_p.sym_name == "E" else 1
+                max_consumers = 6 if reg_p.sym_name == "E" else 2
                 if ok and 1 <= len(target_c_ids) <= max_consumers:
                     c_key = tuple(sorted(target_c_ids))
                     droppable_by_group.setdefault((reg_p.region_id, c_key), set()).add(
@@ -1544,9 +1977,7 @@ def emit_cuda_resident_dynamic_source(
                         plan.target, "shared_memory_per_block_optin", max_static_smem
                     )
                 )
-                n_cap_4blk = (
-                    760 if optin_smem >= 98304 else (max_static_smem // 64)
-                )
+                n_cap_4blk = 760 if optin_smem >= 98304 else (max_static_smem // 64)
                 eff_max_smem_f = (
                     max_remat_smem_floats
                     if reg_p.sym_name == "E"
@@ -1632,17 +2063,50 @@ def emit_cuda_resident_dynamic_source(
                         if remat_einsum_fmas > max_einsum_fmas:
                             return None
                         c_ext_in = reg_ext_dyn_in.get(c_id, set())
+                        # Cross-symbol inputs (e.g. N-axis node tables gathered by E-axis
+                        # edges) are orders of magnitude smaller than E-axis buffers and
+                        # stay L2-resident; weight them accordingly in the HBM cost model.
                         total_extra_in_floats += sum(
-                            int(_sym_product(sym_shapes[ch]).factor)
+                            (
+                                int(_sym_product(sym_shapes[ch]).factor)
+                                if _sym_product(sym_shapes[ch]).sym == reg_p.sym_name
+                                else max(
+                                    1, int(_sym_product(sym_shapes[ch]).factor) // 16
+                                )
+                            )
                             for ch in ext_dyn_in
                             if ch not in c_ext_in
                         )
-                        comb_steps = (*reg_c.remat_steps, *remat_from_p, *reg_c.steps)
-                        c_offs, c_smem_f, c_aliases, c_inlines = _pack_smem_intervals(
-                            comb_steps, plan, sym_shapes, reg_c.external_outputs
+                        comb_remat = tuple(
+                            sorted(set(reg_c.remat_steps) | set(remat_from_p))
                         )
-                        if c_smem_f > eff_max_smem_f:
-                            return None
+                        comb_steps = (*comb_remat, *reg_c.steps)
+                        if reg_c.is_vec_ew:
+                            if len(remat_from_p) > 12 or not all(
+                                _is_pure_vec_ew_step(
+                                    plan,
+                                    rs,
+                                    sym_shapes,
+                                    reg_c.vec_width,
+                                    reg_c.sym_name,
+                                )
+                                for rs in remat_from_p
+                            ):
+                                return None
+                            c_offs, c_smem_f, c_aliases, c_inlines = (
+                                {},
+                                0,
+                                frozenset(),
+                                frozenset(),
+                            )
+                        else:
+                            c_offs, c_smem_f, c_aliases, c_inlines = (
+                                _pack_smem_intervals(
+                                    comb_steps, plan, sym_shapes, reg_c.external_outputs
+                                )
+                            )
+                            if c_smem_f > eff_max_smem_f:
+                                return None
                         per_consumer_plan.append(
                             (
                                 c_id,
@@ -1655,7 +2119,10 @@ def emit_cuda_resident_dynamic_source(
                             )
                         )
                     saved_hbm = (1 + len(c_ids)) * dropped_floats
-                    if saved_hbm <= (2 if len(c_ids) > 1 else 1) * total_extra_in_floats:
+                    if (
+                        saved_hbm
+                        <= (2 if len(c_ids) > 1 else 1) * total_extra_in_floats
+                    ):
                         return None
                     return cand_drop, per_consumer_plan
 
@@ -1729,10 +2196,12 @@ def emit_cuda_resident_dynamic_source(
                         external_outputs=reg_c.external_outputs,
                         smem_offsets=c_offs,
                         smem_floats=c_smem_f,
-                        is_vec_ew=False,
-                        vec_width=0,
+                        is_vec_ew=reg_c.is_vec_ew,
+                        vec_width=reg_c.vec_width,
                         sym_name=reg_c.sym_name,
-                        remat_steps=(*reg_c.remat_steps, *remat_from_p),
+                        remat_steps=tuple(
+                            sorted(set(reg_c.remat_steps) | set(remat_from_p))
+                        ),
                         smem_aliases=c_aliases,
                         smem_inlines=c_inlines,
                     )
@@ -1890,6 +2359,161 @@ def emit_cuda_resident_dynamic_source(
         if tot_step is not None:
             fused_dot_absorbed.add(tot_step)
         internal_smem_only.add(d_step)
+
+    # 3c-iii. Algebraic concat-GEMM splitting:
+    #         When a materialized 2D channel-axis concat C = concat(A_0, ..., A_{k-1}, axis=1)
+    #         is consumed solely by unbatched Case 1 (C @ W) and/or Case 1b (C^T @ B or
+    #         A^T @ C) GEMMs, elide the concat HBM buffer and kernel completely and emit
+    #         the mathematically identical sliced sub-GEMMs directly over A_0..A_{k-1}:
+    #           concat(A_0, A_1) @ W     = A_0 @ W[:K_0, :] + A_1 @ W[K_0:, :]  (beta=1)
+    #           concat(A_0, A_1)^T @ B   = [A_0^T @ B; A_1^T @ B]               (row slices)
+    #           A^T @ concat(B_0, B_1)   = [A^T @ B_0, A^T @ B_1]               (col slices)
+    concat_gemm_elided: dict[int, tuple[tuple[int, int, int], ...]] = {}
+    concat_drop_by_reg: dict[int, set[int]] = {}
+    for c_step, st_c in enumerate(plan.steps):
+        if (
+            st_c.virtual
+            or not is_dynamic_step[c_step]
+            or st_c.node.op != "concat"
+            or st_c.node.spec.dtype != "float32"
+            or c_step in output_step_set
+            or c_step in csr_hbm_keep
+            or c_step in csr_absorbed
+            or c_step in mlp_absorbed
+            or c_step in internal_smem_only
+            or c_step in uniform_constants
+            or c_step in force_materialize_steps
+        ):
+            continue
+        sh_c = sym_shapes[c_step]
+        if (
+            len(sh_c) != 2
+            or sh_c[0].sym is None
+            or not sh_c[1].is_static
+            or int(st_c.node.attrs["axis"]) != 1
+            or not (2 <= len(st_c.inputs) <= 8)
+        ):
+            continue
+        cons_c = all_consumers[c_step]
+        if not cons_c or not all(g in gemm_steps for g in cons_c):
+            continue
+        slices_c: list[tuple[int, int, int]] = []
+        off_c = 0
+        subs_ok = True
+        for sub_ch in st_c.inputs:
+            sh_sub = sym_shapes[sub_ch]
+            if (
+                len(sh_sub) != 2
+                or sh_sub[0] != sh_c[0]
+                or not sh_sub[1].is_static
+                or int(sh_sub[1].factor) <= 0
+            ):
+                subs_ok = False
+                break
+            w_sub = int(sh_sub[1].factor)
+            # Unwrap zero-copy contiguous views (reshape / stop_gradient).
+            base_sub = sub_ch
+            while plan.steps[base_sub].virtual and plan.steps[base_sub].node.op in (
+                "reshape",
+                "stop_gradient",
+            ):
+                base_sub = plan.steps[base_sub].inputs[0]
+            st_sub = plan.steps[base_sub]
+            if (
+                st_sub.virtual
+                or not is_dynamic_step[base_sub]
+                or st_sub.node.spec.dtype != "float32"
+                or base_sub in internal_smem_only
+                or base_sub in csr_absorbed
+                or base_sub in mlp_absorbed
+                or base_sub in uniform_constants
+                or base_sub in concat_gemm_elided
+                or _sym_product(sym_shapes[base_sub])
+                != SymDim(sh_c[0].sym, w_sub * int(sh_c[0].factor))
+            ):
+                subs_ok = False
+                break
+            slices_c.append((base_sub, off_c, w_sub))
+            off_c += w_sub
+        if not subs_ok or off_c != int(sh_c[1].factor):
+            continue
+        gemms_ok = True
+        for g_c in cons_c:
+            st_gc = plan.steps[g_c]
+            if st_gc.node.spec.dtype != "float32":
+                gemms_ok = False
+                break
+            bd_gc, _, _, kd_gc = _gemm_sym_dims(plan, g_c, sym_shapes)
+            if not (bd_gc.is_static and bd_gc.factor == 1):
+                gemms_ok = False
+                break
+            kind_gc = str(st_gc.gemm)
+            sw_gc = kind_gc.startswith("direct-swap-")
+            fl_gc = kind_gc.removeprefix("direct-swap-").removeprefix("direct-")
+            ta_gc, tb_gc = (fl_gc[0] == "T"), (fl_gc[1] == "T")
+            a_gc, b_gc = (
+                (st_gc.inputs[1], st_gc.inputs[0])
+                if sw_gc
+                else (st_gc.inputs[0], st_gc.inputs[1])
+            )
+            if kd_gc.is_static:
+                if not (
+                    not ta_gc
+                    and a_gc == c_step
+                    and b_gc != c_step
+                    and not is_dynamic_step[b_gc]
+                    and b_gc in static_offsets
+                    and b_gc not in node_invariant_widths
+                ):
+                    gemms_ok = False
+                    break
+            else:
+                if not (
+                    ta_gc
+                    and not tb_gc
+                    and (a_gc == c_step) != (b_gc == c_step)
+                    and a_gc not in concat_gemm_elided
+                    and b_gc not in concat_gemm_elided
+                    and is_dynamic_step[a_gc]
+                    and is_dynamic_step[b_gc]
+                ):
+                    gemms_ok = False
+                    break
+        if not gemms_ok:
+            continue
+        concat_gemm_elided[c_step] = tuple(slices_c)
+        internal_smem_only.add(c_step)
+        if c_step in step_to_region:
+            concat_drop_by_reg.setdefault(step_to_region[c_step].region_id, set()).add(
+                c_step
+            )
+        for sub_ch, _, _ in slices_c:
+            all_consumers[sub_ch].update(cons_c)
+
+    if concat_drop_by_reg:
+        updated_regions_c: list[_NodeLocalRegion] = []
+        for reg in node_regions:
+            dropped = concat_drop_by_reg.get(reg.region_id)
+            cur_reg = (
+                _NodeLocalRegion(
+                    region_id=reg.region_id,
+                    steps=reg.steps,
+                    external_outputs=reg.external_outputs - dropped,
+                    smem_offsets=reg.smem_offsets,
+                    smem_floats=reg.smem_floats,
+                    is_vec_ew=reg.is_vec_ew,
+                    vec_width=reg.vec_width,
+                    sym_name=reg.sym_name,
+                    remat_steps=reg.remat_steps,
+                    smem_aliases=reg.smem_aliases,
+                    smem_inlines=reg.smem_inlines,
+                )
+                if dropped
+                else reg
+            )
+            updated_regions_c.append(cur_reg)
+        node_regions = updated_regions_c
+        step_to_region = {s: reg for reg in node_regions for s in reg.steps}
 
     # 3d. Generic FP16 dynamic storage (fp16 mode only):
     #     When a vec_ew float32 output feeds one or more FP16 cuBLAS GEMMs (unbatched
@@ -2267,7 +2891,7 @@ def emit_cuda_resident_dynamic_source(
         for reg_p in node_regions:
             if (
                 not reg_p.is_vec_ew
-                or reg_p.vec_width < 64
+                or reg_p.vec_width < 16
                 or (reg_p.vec_width % 4) != 0
             ):
                 continue
@@ -2391,39 +3015,97 @@ def emit_cuda_resident_dynamic_source(
                 if sw_g
                 else (st_g.inputs[0], st_g.inputs[1])
             )
-            bd_g, _, _, kd_g = _gemm_sym_dims(plan, g_step, sym_shapes)
+            bd_g, md_g, nd_g, kd_g = _gemm_sym_dims(plan, g_step, sym_shapes)
+            if sw_g:
+                md_g, nd_g = nd_g, md_g
+            tb_g = fl_g[1] == "T"
             if bd_g.is_static and bd_g.factor == 1:
-                is_f16_g = (
-                    kd_g.is_static
-                    and not ta_g
-                    and not is_dynamic_step[b_g]
-                    and b_g not in node_invariant_widths
-                    and b_g in static_offsets
-                    and is_dynamic_step[a_g]
-                )
-                if is_f16_g:
-                    fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
-                    fp16_gemm_outputs_elig.add(g_step)
+                if not kd_g.is_static:
+                    m_gv, n_gv = int(md_g.factor), int(nd_g.factor)
+                    can_lowp_dk = (is_dynamic_step[a_g] and is_dynamic_step[b_g]) or (
+                        ta_g
+                        and not tb_g
+                        and m_gv <= 128
+                        and n_gv <= 128
+                        and (m_gv * n_gv) <= 8192
+                    )
+                    if can_lowp_dk:
+                        if a_g in concat_gemm_elided:
+                            for sub_a, _, _ in concat_gemm_elided[a_g]:
+                                fp16_gemm_inputs_elig.setdefault(sub_a, set()).add(
+                                    g_step
+                                )
+                        elif is_dynamic_step[a_g]:
+                            fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
+                        if b_g in concat_gemm_elided:
+                            for sub_b, _, _ in concat_gemm_elided[b_g]:
+                                fp16_gemm_inputs_elig.setdefault(sub_b, set()).add(
+                                    g_step
+                                )
+                        elif is_dynamic_step[b_g]:
+                            fp16_gemm_inputs_elig.setdefault(b_g, set()).add(g_step)
+                        raw_f32_required.add(g_step)
+                    else:
+                        raw_f32_required.update((a_g, b_g, g_step))
                 else:
-                    raw_f32_required.update((a_g, b_g, g_step))
+                    is_f16_g = (
+                        not ta_g
+                        and not is_dynamic_step[b_g]
+                        and b_g not in node_invariant_widths
+                        and b_g in static_offsets
+                        and is_dynamic_step[a_g]
+                    )
+                    if is_f16_g:
+                        if a_g in concat_gemm_elided:
+                            for sub_a, _, _ in concat_gemm_elided[a_g]:
+                                fp16_gemm_inputs_elig.setdefault(sub_a, set()).add(
+                                    g_step
+                                )
+                        else:
+                            fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
+                        fp16_gemm_outputs_elig.add(g_step)
+                    else:
+                        raw_f32_required.update((a_g, b_g, g_step))
             elif bd_g.is_static and bd_g.factor > 1:
-                is_f16_g = (
-                    kd_g.is_static
-                    and not is_dynamic_step[b_g]
-                    and b_g not in mutable_static_steps
-                    and b_g not in node_invariant_widths
-                    and b_g in static_offsets
-                    and is_dynamic_step[a_g]
-                )
-                if is_f16_g:
-                    fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
-                    fp16_gemm_outputs_elig.add(g_step)
+                if not kd_g.is_static:
+                    b_gv = int(bd_g.factor)
+                    m_gv, n_gv = int(md_g.factor), int(nd_g.factor)
+                    can_lowp_dk_b = (is_dynamic_step[a_g] and is_dynamic_step[b_g]) or (
+                        ta_g
+                        and not tb_g
+                        and m_gv <= 128
+                        and n_gv <= 128
+                        and (m_gv * n_gv) <= 8192
+                        and b_gv * ((m_gv + 63) // 64) * ((n_gv + 63) // 64) <= 64
+                    )
+                    if can_lowp_dk_b:
+                        if is_dynamic_step[a_g]:
+                            fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
+                        if is_dynamic_step[b_g]:
+                            fp16_gemm_inputs_elig.setdefault(b_g, set()).add(g_step)
+                        raw_f32_required.add(g_step)
+                    else:
+                        raw_f32_required.update((a_g, b_g, g_step))
                 else:
-                    raw_f32_required.update((a_g, b_g, g_step))
+                    is_f16_g = (
+                        not is_dynamic_step[b_g]
+                        and (
+                            b_g not in mutable_static_steps
+                            or plan.steps[b_g].node.op == "input"
+                        )
+                        and b_g not in node_invariant_widths
+                        and b_g in static_offsets
+                        and is_dynamic_step[a_g]
+                    )
+                    if is_f16_g:
+                        fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
+                        fp16_gemm_outputs_elig.add(g_step)
+                    else:
+                        raw_f32_required.update((a_g, b_g, g_step))
             else:
-                is_f16_g = (
-                    is_dynamic_step[a_g] or a_g in node_invariant_widths
-                ) and (is_dynamic_step[b_g] or b_g in node_invariant_widths)
+                is_f16_g = (is_dynamic_step[a_g] or a_g in node_invariant_widths) and (
+                    is_dynamic_step[b_g] or b_g in node_invariant_widths
+                )
                 if is_f16_g:
                     if is_dynamic_step[a_g]:
                         fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
@@ -2439,13 +3121,19 @@ def emit_cuda_resident_dynamic_source(
                 bbg.a_batched
                 and is_dynamic_step[bbg.a_step]
                 and not is_dynamic_step[bbg.b_step]
-                and bbg.b_step not in mutable_static_steps
+                and (
+                    bbg.b_step not in mutable_static_steps
+                    or plan.steps[bbg.b_step].node.op == "input"
+                )
                 and bbg.b_step in static_offsets
             ) or (
                 bbg.b_batched
                 and is_dynamic_step[bbg.b_step]
                 and not is_dynamic_step[bbg.a_step]
-                and bbg.a_step not in mutable_static_steps
+                and (
+                    bbg.a_step not in mutable_static_steps
+                    or plan.steps[bbg.a_step].node.op == "input"
+                )
                 and bbg.a_step in static_offsets
             )
             if b_elig:
@@ -2549,7 +3237,7 @@ def emit_cuda_resident_dynamic_source(
             is_gemm_out = (
                 s_cand in fp16_gemm_outputs_elig and w_c >= 16 and (w_c % 4 == 0)
             )
-            is_wide_edge_act = sp_c.sym == "E" and w_c >= 64
+            is_wide_edge_act = sp_c.sym == "E" and w_c >= 16 and (w_c % 4 == 0)
             if is_gemm_in or is_gemm_out or is_wide_edge_act:
                 fp16_dyn_steps.add(s_cand)
                 if g_uses_c:
@@ -2580,11 +3268,30 @@ def emit_cuda_resident_dynamic_source(
             if st.node.op == "reduce" and not sym_shapes[i]:
                 continue
             dyn_deps: set[int] = set()
+            has_mutable_static_dep = False
             for d in (i, *_collect_virtual_deps(plan, i)):
                 for ch in plan.steps[d].inputs:
-                    if not plan.steps[ch].virtual and is_dynamic_step[ch]:
-                        dyn_deps.add(ch)
-            if dyn_deps and dyn_deps.issubset({dst_type_step, *topo_invariant_steps}):
+                    if not plan.steps[ch].virtual:
+                        if is_dynamic_step[ch]:
+                            dyn_deps.add(ch)
+                        elif depends_on_runtime_input[ch] or (
+                            plan.steps[ch].node.op not in ("input", "constant")
+                            and depends_on_dyn_input[ch]
+                        ):
+                            # Static-shape runtime inputs (e.g. trainable parameters
+                            # such as type_emb), expressions derived from them, and
+                            # computed static steps not hoisted to load_time_stmts
+                            # are evaluated in cuda_eval (after cuda_topo_eval), so
+                            # dependents must never be hoisted into cuda_topo_eval.
+                            has_mutable_static_dep = True
+                            break
+                if has_mutable_static_dep:
+                    break
+            if (
+                not has_mutable_static_dep
+                and dyn_deps
+                and dyn_deps.issubset({dst_type_step, *topo_invariant_steps})
+            ):
                 topo_invariant_steps.add(i)
 
     # 4. Assign dynamic_arena slots ONLY for materialized dynamic tensors that live in HBM.
@@ -2592,6 +3299,7 @@ def emit_cuda_resident_dynamic_source(
     #    first_step so first-fit lifetime packing never aliases a kernel's input/output.
     dyn_slot_id: dict[int, int] = {}
     dyn_slot_specs: list[tuple[int, int, int, int]] = []
+    dyn_slot_step: list[int] = []
     full_life = len(plan.steps)
 
     slot_first: dict[int, int] = {}
@@ -2603,7 +3311,7 @@ def emit_cuda_resident_dynamic_source(
             or i in uniform_constants
         ):
             continue
-        if i in internal_smem_only or i in gemm_beta1_alias:
+        if i in internal_smem_only or i in gemm_beta1_alias or i in concat_gemm_elided:
             continue
         if i in csr_absorbed and i not in csr_hbm_keep:
             continue
@@ -2643,6 +3351,12 @@ def emit_cuda_resident_dynamic_source(
                     ch_eff = zero_add_alias.get(ch, gemm_beta1_alias.get(ch, ch))
                     if ch_eff in slot_last:
                         slot_last[ch_eff] = max(slot_last[ch_eff], r_last)
+    for c_el, slices_el in concat_gemm_elided.items():
+        max_g_el = max(all_consumers[c_el], default=c_el)
+        for sub_ch, _, _ in slices_el:
+            sub_eff = zero_add_alias.get(sub_ch, gemm_beta1_alias.get(sub_ch, sub_ch))
+            if sub_eff in slot_last:
+                slot_last[sub_eff] = max(slot_last[sub_eff], max_g_el)
     if csr_match is not None:
         bwd_in = plan.steps[csr_match.bwd_select_step].inputs[0]
         if bwd_in in slot_last:
@@ -2654,9 +3368,23 @@ def emit_cuda_resident_dynamic_source(
                 slot_last[bm0.dacc_step], bss_inline_match.edge_grad_step
             )
     elif edge_demat_match is not None:
-        if edge_demat_match.d_out_step is not None and edge_demat_match.d_out_step in slot_last:
-            slot_last[edge_demat_match.d_out_step] = max(
-                slot_last[edge_demat_match.d_out_step], edge_demat_match.edge_grad_step
+        for sc_s in edge_demat_match.fwd_scatter_steps:
+            if sc_s in slot_first:
+                slot_first[sc_s] = min(
+                    slot_first[sc_s], edge_demat_match.fwd_anchor_step
+                )
+        for d_s in edge_demat_match.bwd_d_out_steps:
+            if d_s in slot_last:
+                slot_last[d_s] = max(slot_last[d_s], edge_demat_match.edge_grad_step)
+    elif edge_gemm_csr_match is not None:
+        if (
+            edge_gemm_csr_match.edge_grad_step is not None
+            and edge_gemm_csr_match.d_out_step is not None
+            and edge_gemm_csr_match.d_out_step in slot_last
+        ):
+            slot_last[edge_gemm_csr_match.d_out_step] = max(
+                slot_last[edge_gemm_csr_match.d_out_step],
+                edge_gemm_csr_match.edge_grad_step,
             )
     else:
         for bm in bss_matches:
@@ -2712,6 +3440,7 @@ def emit_cuda_resident_dynamic_source(
         bytes_per_unit = int(total.factor * item_sz)
         dyn_slot_id[i] = len(dyn_slot_specs)
         dyn_slot_specs.append((sid, bytes_per_unit, slot_first[i], slot_last[i]))
+        dyn_slot_step.append(i)
     for g_step, res_s in gemm_beta1_alias.items():
         dyn_slot_id[g_step] = dyn_slot_id[res_s]
     for z_step, x_src in zero_add_alias.items():
@@ -2833,6 +3562,7 @@ def emit_cuda_resident_dynamic_source(
     fp16_weight_map: dict[
         int, tuple[int, int]
     ] = {}  # static step_idx -> (lowp_byte_off, n_elems)
+    mutable_fp16_weight_steps: set[int] = set()
     fp16_weights_bytes = 0
     fp16_scratch_by_sym: dict[int, int] = {}  # sym_id -> max elems per sym unit
     fp16_scratch_static = 0
@@ -2899,17 +3629,27 @@ def emit_cuda_resident_dynamic_source(
                 if b_fac > 0:
                     fp16_scratch_pad = max(fp16_scratch_pad, 128)
             for ch in st.inputs:
-                if (
+                is_const_wt = (
                     ch not in dyn_slot_id
                     and ch not in node_invariant_widths
                     and ch not in mutable_static_steps
                     and ch in static_offsets
-                    and ch not in fp16_weight_map
-                ):
+                )
+                is_mut_input_wt = (
+                    ch in mutable_static_steps
+                    and ch not in dyn_slot_id
+                    and ch not in node_invariant_widths
+                    and ch in static_offsets
+                    and plan.steps[ch].node.op == "input"
+                    and plan.steps[ch].node.spec.dtype == "float32"
+                )
+                if (is_const_wt or is_mut_input_wt) and ch not in fp16_weight_map:
                     elems = int(plan.steps[ch].node.spec.size)
                     off16 = aligned(fp16_weights_bytes)
                     fp16_weight_map[ch] = (off16, elems)
                     fp16_weights_bytes = off16 + elems * 2
+                    if is_mut_input_wt:
+                        mutable_fp16_weight_steps.add(ch)
         for i, bbg in sorted(broadcast_batched_gemms.items()):
             st = plan.steps[i]
             if st.node.spec.dtype != "float32":
@@ -2919,22 +3659,31 @@ def emit_cuda_resident_dynamic_source(
             dyn_fac = (
                 int(bbg.b_dim.factor) * int(bbg.m_dim.factor) * int(bbg.k_dim.factor)
                 if bbg.a_batched
-                else int(bbg.b_dim.factor) * int(bbg.k_dim.factor) * int(bbg.n_dim.factor)
+                else int(bbg.b_dim.factor)
+                * int(bbg.k_dim.factor)
+                * int(bbg.n_dim.factor)
             )
-            fp16_scratch_by_sym[b_sid] = max(
-                fp16_scratch_by_sym.get(b_sid, 0), dyn_fac
-            )
+            fp16_scratch_by_sym[b_sid] = max(fp16_scratch_by_sym.get(b_sid, 0), dyn_fac)
             for ch in (bbg.a_step, bbg.b_step):
-                if (
+                is_const_wt = (
                     ch not in dyn_slot_id
                     and ch not in mutable_static_steps
                     and ch in static_offsets
-                    and ch not in fp16_weight_map
-                ):
+                )
+                is_mut_input_wt = (
+                    ch in mutable_static_steps
+                    and ch not in dyn_slot_id
+                    and ch in static_offsets
+                    and plan.steps[ch].node.op == "input"
+                    and plan.steps[ch].node.spec.dtype == "float32"
+                )
+                if (is_const_wt or is_mut_input_wt) and ch not in fp16_weight_map:
                     elems = int(plan.steps[ch].node.spec.size)
                     off16 = aligned(fp16_weights_bytes)
                     fp16_weight_map[ch] = (off16, elems)
                     fp16_weights_bytes = off16 + elems * 2
+                    if is_mut_input_wt:
+                        mutable_fp16_weight_steps.add(ch)
         for i, rgg in sorted(run_grouped_gemms.items()):
             st = plan.steps[i]
             if st.node.spec.dtype != "float32":
@@ -2942,10 +3691,21 @@ def emit_cuda_resident_dynamic_source(
             assert rgg.m_dim.sym is not None
             m_sid = sym_ids[rgg.m_dim.sym]
             a_fac = rgg.b_total * int(rgg.m_dim.factor) * int(rgg.k_dim.factor)
-            fp16_scratch_by_sym[m_sid] = max(
-                fp16_scratch_by_sym.get(m_sid, 0), a_fac
-            )
-            if rgg.w_step in mutable_static_steps:
+            fp16_scratch_by_sym[m_sid] = max(fp16_scratch_by_sym.get(m_sid, 0), a_fac)
+            if (
+                rgg.w_step in mutable_static_steps
+                and rgg.w_step not in dyn_slot_id
+                and rgg.w_step in static_offsets
+                and plan.steps[rgg.w_step].node.op == "input"
+                and plan.steps[rgg.w_step].node.spec.dtype == "float32"
+            ):
+                if rgg.w_step not in fp16_weight_map:
+                    elems = int(plan.steps[rgg.w_step].node.spec.size)
+                    off16 = aligned(fp16_weights_bytes)
+                    fp16_weight_map[rgg.w_step] = (off16, elems)
+                    fp16_weights_bytes = off16 + elems * 2
+                    mutable_fp16_weight_steps.add(rgg.w_step)
+            elif rgg.w_step in mutable_static_steps:
                 w_sz = int(plan.steps[rgg.w_step].node.spec.size) + 128
                 fp16_scratch_static = max(fp16_scratch_static, w_sz)
                 fp16_scratch_pad = max(fp16_scratch_pad, w_sz)
@@ -2969,6 +3729,9 @@ def emit_cuda_resident_dynamic_source(
     fused_fp16_gemms: set[int] = set()
     if use_lowp_gemm:
         sorted_gemms = sorted(gemm_steps)
+        all_scratch_gemm_steps = sorted(
+            set(gemm_steps) | set(broadcast_batched_gemms) | set(run_grouped_gemms)
+        )
         for g_idx_pos, g_step in enumerate(sorted_gemms):
             st = plan.steps[g_step]
             if st.node.spec.dtype != "float32":
@@ -3000,6 +3763,8 @@ def emit_cuda_resident_dynamic_source(
             prev_gemm = sorted_gemms[g_idx_pos - 1] if g_idx_pos > 0 else -1
             if prev_gemm > reg.steps[0]:
                 continue
+            if any(reg.steps[0] < s_mid < g_step for s_mid in all_scratch_gemm_steps):
+                continue
             skip_fp32 = all_consumers[a_step] == {g_step}
             fused_fp16_reg_step[reg.region_id] = (a_step, skip_fp32)
             fused_fp16_gemms.add(g_step)
@@ -3008,11 +3773,18 @@ def emit_cuda_resident_dynamic_source(
     kernel_defs: list[str] = []
     uses_cusolver = False
     uses_conv_gemm = False
+    uses_dynk_gemm_tn_64 = False
+    uses_dynk_gemm_tn_narrow = False
+    uses_dynk_gemm_tn_wmma = False
+    uses_auto_csr = False
+    auto_csr_dst_idx_slot: int | None = None
     load_time_stmts: list[str] = []
     topo_eval_stmts: list[str] = []
     eval_stmts: list[str] = []
     eval_dag_ops: list[DagOp] = []
     eval_step_ranges: list[tuple[int, int]] = []
+    # Per-op symbolic-axis chunking metadata (never derived from emitted C++ text).
+    eval_chunk_info: list[EvalChunkInfo] = []
 
     def _add_eval(
         stmt: str,
@@ -3024,9 +3796,25 @@ def emit_cuda_resident_dynamic_source(
         uses_cublas: bool = False,
         force_lane0: bool = False,
         cost: int = 1,
-    ) -> None:
+        chunk_sym: str | None = None,
+        chunk_kind: str = "none",
+        pre_zero_stmt: str = "",
+        chunk_stmt: str = "",
+        reads_scratch: bool = False,
+        writes_scratch: bool = False,
+        scratch_producer_op: int | None = None,
+        coalescing_barrier: bool = False,
+    ) -> int:
         op_id = len(eval_stmts)
         eval_stmts.append(stmt)
+        eval_chunk_info.append(
+            EvalChunkInfo(
+                chunk_sym=chunk_sym,
+                chunk_kind=chunk_kind,
+                pre_zero_stmt=pre_zero_stmt,
+                chunk_stmt=chunk_stmt or stmt,
+            )
+        )
         eval_dag_ops.append(
             DagOp(
                 op_id=op_id,
@@ -3035,20 +3823,32 @@ def emit_cuda_resident_dynamic_source(
                 uses_cublas=uses_cublas,
                 cost=cost,
                 force_lane0=force_lane0,
+                reads_scratch=reads_scratch,
+                writes_scratch=writes_scratch,
+                scratch_producer_op=scratch_producer_op if reads_scratch else None,
+                coalescing_barrier=coalescing_barrier,
             )
         )
         eval_step_ranges.append((step_start, step_end))
+        return op_id
+
+    def _static_key(step_idx: int) -> tuple[str, int, int]:
+        """Return exact byte-interval resource key for a static_arena buffer."""
+        off = static_offsets[step_idx]
+        spec = plan.steps[step_idx].node.spec
+        nb = int(spec.size * spec.itemsize)
+        return ("static_range", off, off + max(1, nb))
 
     def _static_read_keys(roots: typing.Iterable[int]) -> set[typing.Any]:
         """Collect DAG resource keys for runtime-mutable static_arena reads."""
         out: set[typing.Any] = set()
         for r in roots:
             if not plan.steps[r].virtual and r in mutable_static_steps:
-                out.add(("static", static_offsets[r]))
+                out.add(_static_key(r))
             for d in (r, *_collect_virtual_deps(plan, r)):
                 for ch in plan.steps[d].inputs:
                     if not plan.steps[ch].virtual and ch in mutable_static_steps:
-                        out.add(("static", static_offsets[ch]))
+                        out.add(_static_key(ch))
         return out
 
     def _region_rw_slots(
@@ -3079,16 +3879,14 @@ def emit_cuda_resident_dynamic_source(
                 w_slots.add(dyn_slot_id[ea_s])
             if tot_s is not None:
                 w_slots.add(
-                    dyn_slot_id[tot_s]
-                    if tot_s in dyn_slot_id
-                    else ("static", static_offsets[tot_s])
+                    dyn_slot_id[tot_s] if tot_s in dyn_slot_id else _static_key(tot_s)
                 )
             for dd in (ea_s, *_collect_virtual_deps(plan, ea_s)):
                 for ch in plan.steps[dd].inputs:
                     if not plan.steps[ch].virtual and ch in dyn_slot_id:
                         r_slots.add(dyn_slot_id[ch])
                     elif not plan.steps[ch].virtual and ch in mutable_static_steps:
-                        r_slots.add(("static", static_offsets[ch]))
+                        r_slots.add(_static_key(ch))
         for s in all_s:
             for d in (s, *_collect_virtual_deps(plan, s)):
                 for ch in plan.steps[d].inputs:
@@ -3103,7 +3901,7 @@ def emit_cuda_resident_dynamic_source(
                     ):
                         r_slots.add(dyn_slot_id[ch])
                     elif not plan.steps[ch].virtual and ch in mutable_static_steps:
-                        r_slots.add(("static", static_offsets[ch]))
+                        r_slots.add(_static_key(ch))
         return tuple(w_slots), tuple(r_slots)
 
     csr_fwd_launch = ""
@@ -3163,16 +3961,62 @@ def emit_cuda_resident_dynamic_source(
             prefix=prefix,
             uniform_constants=uniform_constants,
             static_offsets=static_offsets,
-            fwd_out_dyn_slot=dyn_slot_id[edge_demat_match.fwd_scatter_step],
+            fwd_out_dyn_slots=[
+                dyn_slot_id[sc.fwd_scatter_step] for sc in edge_demat_match.fwd_scatters
+            ],
+            bwd_in_dyn_slots=[
+                dyn_slot_id[g.d_out_step] if g.d_out_step is not None else None
+                for g in edge_demat_match.bwd_gathers
+            ],
+        )
+        kernel_defs.append(ed_code)
+        bss_fwd_launch_by_step[edge_demat_match.fwd_anchor_step] = ed_fwd
+        bss_bwd_launch_by_step[edge_demat_match.edge_grad_step] = ed_bwd
+    elif edge_gemm_csr_match is not None:
+        eg_code, eg_fwd, eg_bwd = emit_edge_gemm_csr_kernels(
+            edge_gemm_csr_match,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            prefix=prefix,
+            sym_n_id=sym_ids["N"],
+            sym_e_id=sym_ids["E"],
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            edge_vec_dyn_slot=dyn_slot_id[edge_gemm_csr_match.edge_vec_step],
+            dst_idx_dyn_slot=dyn_slot_id[edge_gemm_csr_match.dst_idx_step],
+            dst_type_e_dyn_slot=(
+                dyn_slot_id[edge_gemm_csr_match.dst_type_e_step]
+                if edge_gemm_csr_match.dst_type_e_step is not None
+                and edge_gemm_csr_match.dst_type_e_step in dyn_slot_id
+                else None
+            ),
+            src_type_e_dyn_slot=(
+                dyn_slot_id[edge_gemm_csr_match.src_type_e_step]
+                if edge_gemm_csr_match.src_type_e_step is not None
+                and edge_gemm_csr_match.src_type_e_step in dyn_slot_id
+                else None
+            ),
+            fwd_out_dyn_slot=dyn_slot_id[edge_gemm_csr_match.fwd_scatter_step],
             bwd_in_dyn_slot=(
-                dyn_slot_id[edge_demat_match.d_out_step]
-                if edge_demat_match.d_out_step is not None
+                dyn_slot_id[edge_gemm_csr_match.d_out_step]
+                if edge_gemm_csr_match.d_out_step is not None
+                else None
+            ),
+            edge_grad_dyn_slot=(
+                dyn_slot_id[edge_gemm_csr_match.edge_grad_step]
+                if edge_gemm_csr_match.edge_grad_step is not None
+                and edge_gemm_csr_match.edge_grad_step in dyn_slot_id
                 else None
             ),
         )
-        kernel_defs.append(ed_code)
-        bss_fwd_launch_by_step[edge_demat_match.fwd_scatter_step] = ed_fwd
-        bss_bwd_launch_by_step[edge_demat_match.edge_grad_step] = ed_bwd
+        kernel_defs.append(eg_code)
+        bss_fwd_launch_by_step[edge_gemm_csr_match.fwd_scatter_step] = eg_fwd
+        if edge_gemm_csr_match.edge_grad_step is not None and eg_bwd is not None:
+            bss_bwd_launch_by_step[edge_gemm_csr_match.edge_grad_step] = eg_bwd
+        # Enable GPU auto-CSR construction for direct dynamic execution mode
+        # (skipped at runtime whenever ctx->csr.d_row_ptr is provided by MLIP bridge).
+        uses_auto_csr = True
+        auto_csr_dst_idx_slot = dyn_slot_id[edge_gemm_csr_match.dst_idx_step]
     else:
         for bm in bss_matches:
             h_tab_dyn = (
@@ -3402,6 +4246,112 @@ def emit_cuda_resident_dynamic_source(
         sym_args = "".join(f", ctx->sym_extents[{k}]" for k in range(len(sym_order)))
         kname = f"{prefix}nodelocal_r{reg.region_id}"
 
+        def _match_vec_slice_src(vs: int, target_w: int) -> tuple[int, int, int] | None:
+            """If virtual step ``vs`` is a contiguous 4-aligned inner slice (through
+            optional reshapes) of a materialized float32 dynamic buffer ``src`` with
+            shape ``(reg_sym, w_src)`` (``w_src % 4 == 0``), return ``(src, w_src, col_off)``."""
+            cur = vs
+            if (
+                not plan.steps[cur].virtual
+                or plan.steps[cur].node.spec.dtype != "float32"
+                or _sym_product(sym_shapes[cur]) != SymDim(reg_sym, target_w)
+            ):
+                return None
+            for _ in range(4):
+                st_c = plan.steps[cur]
+                if st_c.node.op == "reshape" and len(st_c.inputs) == 1:
+                    cur = st_c.inputs[0]
+                    if not plan.steps[cur].virtual:
+                        return None
+                    continue
+                break
+            st_sl = plan.steps[cur]
+            if st_sl.node.op != "slice" or len(st_sl.inputs) != 1:
+                return None
+            src = st_sl.inputs[0]
+            ranges_s = st_sl.node.attrs["ranges"]
+            src_sym = sym_shapes[src]
+            out_sym = sym_shapes[cur]
+            src_nd_shape = plan.steps[src].node.spec.shape
+            if (
+                len(ranges_s) < 2
+                or len(src_sym) != len(ranges_s)
+                or src_sym[0] != SymDim(reg_sym, 1)
+                or out_sym[0] != SymDim(reg_sym, 1)
+                or ranges_s[0] != (0, src_nd_shape[0])
+                or any(not d.is_static for d in src_sym[1:])
+                or any(not d.is_static for d in out_sym[1:])
+            ):
+                return None
+            # Unwrap any pure reshape beneath the slice to find the materialized buffer.
+            mat_src = src
+            while (
+                plan.steps[mat_src].virtual
+                and plan.steps[mat_src].node.op == "reshape"
+                and len(plan.steps[mat_src].inputs) == 1
+            ):
+                mat_src = plan.steps[mat_src].inputs[0]
+            if (
+                plan.steps[mat_src].virtual
+                or mat_src not in dyn_slot_id
+                or plan.steps[mat_src].node.spec.dtype != "float32"
+            ):
+                return None
+            w_src = int(_sym_product(src_sym).factor)
+            if w_src % 4 != 0 or _sym_product(sym_shapes[mat_src]) != SymDim(
+                reg_sym, w_src
+            ):
+                return None
+            # Find the contiguous slice axis: leading inner axes (1..ax-1) must select
+            # a single index (len 1), and trailing axes (ax+1..) must be full-range.
+            strides_src = [1] * len(src_sym)
+            for ax_i in range(len(src_sym) - 2, 0, -1):
+                strides_src[ax_i] = strides_src[ax_i + 1] * int(
+                    src_sym[ax_i + 1].factor
+                )
+            col_off = 0
+            saw_partial = False
+            for ax_i in range(1, len(ranges_s)):
+                lo_i, hi_i = int(ranges_s[ax_i][0]), int(ranges_s[ax_i][1])
+                dim_i = int(src_sym[ax_i].factor)
+                if not saw_partial:
+                    if lo_i == 0 and hi_i == dim_i:
+                        # Full axis: only contiguous if no later axis is sliced.
+                        if any(
+                            int(ranges_s[k][0]) != 0
+                            or int(ranges_s[k][1]) != int(src_sym[k].factor)
+                            for k in range(ax_i + 1, len(ranges_s))
+                        ):
+                            return None
+                        break
+                    col_off += lo_i * strides_src[ax_i]
+                    if (hi_i - lo_i) > 1:
+                        saw_partial = True
+                else:
+                    if lo_i != 0 or hi_i != dim_i:
+                        return None
+            if (col_off % 4) != 0 or (col_off + target_w) > w_src:
+                return None
+            return mat_src, w_src, col_off
+
+        def _collect_vec_slice_inputs(target_w: int) -> dict[int, tuple[int, int, int]]:
+            """Collect virtual contiguous-slice steps referenced by ``all_eval_steps``."""
+            found_sl: dict[int, tuple[int, int, int]] = {}
+            visited_sl: set[int] = set()
+            stack_sl = list(all_eval_steps)
+            while stack_sl:
+                cur_s = stack_sl.pop()
+                for ch_s in plan.steps[cur_s].inputs:
+                    if ch_s in visited_sl or not plan.steps[ch_s].virtual:
+                        continue
+                    visited_sl.add(ch_s)
+                    m_sl = _match_vec_slice_src(ch_s, target_w)
+                    if m_sl is not None:
+                        found_sl[ch_s] = m_sl
+                    else:
+                        stack_sl.append(ch_s)
+            return found_sl
+
         def _vec_in4_load(ch: int, indent: str) -> str:
             sl = dyn_slot_id[ch]
             if ch in fp16_dyn_steps:
@@ -3412,6 +4362,20 @@ def emit_cuda_resident_dynamic_source(
                     f"const float4 in4_s{ch} = make_float4(f16lo_s{ch}.x, f16lo_s{ch}.y, f16hi_s{ch}.x, f16hi_s{ch}.y);"
                 )
             return f"{indent}const float4 in4_s{ch} = reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl})[idx4];"
+
+        def _vec_slice_in4_load(
+            vs: int, mat_src: int, w_src: int, col_off: int, c4_expr: str, indent: str
+        ) -> str:
+            sl = dyn_slot_id[mat_src]
+            sidx4 = f"(node_i * ({w_src // 4}LL) + ({col_off // 4}LL) + ({c4_expr}))"
+            if mat_src in fp16_dyn_steps:
+                return (
+                    f"{indent}const uint2 raw16_s{vs} = reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{sl})[{sidx4}]; "
+                    f"const float2 f16lo_s{vs} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw16_s{vs}.x)); "
+                    f"const float2 f16hi_s{vs} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw16_s{vs}.y)); "
+                    f"const float4 in4_s{vs} = make_float4(f16lo_s{vs}.x, f16lo_s{vs}.y, f16hi_s{vs}.x, f16hi_s{vs}.y);"
+                )
+            return f"{indent}const float4 in4_s{vs} = reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl})[{sidx4}];"
 
         def _vec_out_stores(indent: str) -> tuple[list[str], list[str]]:
             decls: list[str] = []
@@ -3485,7 +4449,7 @@ def emit_cuda_resident_dynamic_source(
                         local_vars=lvars,
                         node_invariant_widths=node_invariant_widths,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=lane_tmp,
                     )
                     for pl in pre:
@@ -3523,7 +4487,7 @@ def emit_cuda_resident_dynamic_source(
                     local_vars={d_step: "dot_val"},
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=[0],
                 )
                 ea_pre_str = "\n      ".join(pre_ea)
@@ -3609,7 +4573,8 @@ __global__ void __launch_bounds__(256) {kname}(
 
         if reg.is_vec_ew:
             # 128-bit float4 register-fused elementwise kernel with vectorized float4/half2
-            # loads, optional register rematerialization, and optional fused FP16 output!
+            # loads (including contiguous inner slices such as SwiGLU/gated-activation
+            # splits), optional register rematerialization, and optional fused FP16 output!
             w = reg.vec_width
             in4_steps = sorted(
                 ch
@@ -3617,11 +4582,19 @@ __global__ void __launch_bounds__(256) {kname}(
                 if plan.steps[ch].node.spec.dtype == "float32"
                 and _sym_product(sym_shapes[ch]) == SymDim(reg_sym, w)
             )
+            vec_slice_map = _collect_vec_slice_inputs(w)
             in4_loads = [_vec_in4_load(ch, "  ") for ch in in4_steps]
+            for vs_k in sorted(vec_slice_map):
+                ms_v, ws_v, co_v = vec_slice_map[vs_k]
+                in4_loads.append(
+                    _vec_slice_in4_load(vs_k, ms_v, ws_v, co_v, "c4", "  ")
+                )
             comps = ("x", "y", "z", "w")
             lanes_body = []
             for lane_k in range(4):
                 lvars = {ch: f"in4_s{ch}.{comps[lane_k]}" for ch in in4_steps}
+                for vs_k in sorted(vec_slice_map):
+                    lvars[vs_k] = f"in4_s{vs_k}.{comps[lane_k]}"
                 for zs in zero_ins:
                     lvars[zs] = "0.0f"
                 lane_tmp = [0]
@@ -3645,7 +4618,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         local_vars=lvars,
                         node_invariant_widths=node_invariant_widths,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=lane_tmp,
                     )
                     for pl in pre:
@@ -3667,7 +4640,8 @@ __global__ void __launch_bounds__(256) {kname}(
   const int64_t total4 = n_nodes * ({w // 4}LL);
   if (idx4 >= total4) return;
   const int64_t node_i = idx4 / ({w // 4}LL);
-  const int base_c = static_cast<int>(idx4 % ({w // 4}LL)) * 4;
+  const int c4 = static_cast<int>(idx4 % ({w // 4}LL));
+  const int base_c = c4 * 4;
 {chr(10).join(in4_loads)}
 {chr(10).join(out_decls)}
 {chr(10).join(lanes_body)}
@@ -3684,9 +4658,11 @@ __global__ void __launch_bounds__(256) {kname}(
   }}"""
             return ksrc, launch
 
-        # Warp-cooperative SMEM kernel with single-pointer dyn_offs table, zero-SMEM
-        # transpose/scatter_add inlining, warp-parallel scalar reduce, and NodeWidth=8/16/32.
-        use_offs_ptr = len(sorted_slots) >= 6
+        # Warp-cooperative SMEM kernel with constant-bank parameter offsets (up to 48
+        # slots = 384 B in CUDA's 4 KB parameter bank, avoiding repeated L1TEX pointer
+        # chasing on ctx->d_dyn_offsets), zero-SMEM transpose/scatter_add inlining,
+        # warp-parallel scalar reduce, and NodeWidth=8/16/32.
+        use_offs_ptr = len(sorted_slots) > 48
         smem_slot_params = (
             ", const size_t* __restrict__ dyn_offs" if use_offs_ptr else slot_params
         )
@@ -3695,22 +4671,56 @@ __global__ void __launch_bounds__(256) {kname}(
             smem_slot_params += f", {lowp_ty}* __restrict__ fp16_out"
             smem_slot_args += f", reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset)"
 
-        # Hoist dyn_offs[] into uniform registers ONCE at kernel entry instead of
-        # re-reading __ldg(dyn_offs + sl) inside every inner loop!
+        # Hoist dyn_offs[] into uniform registers ONCE at kernel entry only when using
+        # the global pointer path for <= 12 slots; constant-bank args need no hoisting.
+        eff_use_offs_ptr = bool(use_offs_ptr and len(sorted_slots) > 12)
         hoisted_offs = (
             "".join(
                 f"  const size_t dyn_off_{sl} = __ldg(dyn_offs + {sl});\n"
                 for sl in sorted_slots
             )
-            if use_offs_ptr
+            if (use_offs_ptr and not eff_use_offs_ptr)
             else ""
         )
-        eff_use_offs_ptr = False
         active_eval_steps = [
             s
             for s in all_eval_steps
             if s not in reg.smem_aliases and s not in reg.smem_inlines
         ]
+        # Prune dead internal/rematerialized steps inside the region that do not
+        # feed any live external output (or fused epilogue), saving SMEM and ALU.
+        _nl_remat_set = frozenset(reg.remat_steps)
+        _nl_eval_set = set(all_eval_steps)
+        _nl_live_roots: list[int] = [
+            s
+            for s in all_eval_steps
+            if (
+                s not in _nl_remat_set
+                and s in reg.external_outputs
+                and s in dyn_slot_id
+            )
+        ]
+        if reg.region_id in fused_dot_epilogue:
+            _nl_live_roots.append(fused_dot_epilogue[reg.region_id][0])
+        if fused_fp16_info is not None:
+            _nl_live_roots.append(fused_fp16_info[0])
+        if _nl_live_roots:
+            _nl_live: set[int] = set()
+            _nl_stk = list(_nl_live_roots)
+            while _nl_stk:
+                _u = _nl_stk.pop()
+                if _u in _nl_live:
+                    continue
+                _nl_live.add(_u)
+                for _ch in plan.steps[_u].inputs:
+                    if _ch not in _nl_live and (
+                        _ch in _nl_eval_set
+                        or plan.steps[_ch].virtual
+                        or _ch in reg.smem_inlines
+                        or _ch in reg.smem_aliases
+                    ):
+                        _nl_stk.append(_ch)
+            active_eval_steps = [s for s in active_eval_steps if s in _nl_live]
 
         # 1-thread-per-row (kNodeW=1) register-resident fast path for scalar-dominated
         # regions (e.g., E-axis radial/bond-order/spherical-harmonic chains where
@@ -3735,13 +4745,13 @@ __global__ void __launch_bounds__(256) {kname}(
                 plan.steps[s].node.op == "einsum"
                 or (
                     plan.steps[s].node.op == "reduce"
-                    and int(_sym_product(sym_shapes[plan.steps[s].inputs[0]]).factor) > 64
+                    and int(_sym_product(sym_shapes[plan.steps[s].inputs[0]]).factor)
+                    > 64
                 )
                 for s in s_active
             )
             s_widths = [int(_sym_product(sym_shapes[s]).factor) for s in s_active]
             s_max_w = max(s_widths, default=0)
-            s_narrow_cnt = sum(1 for w in s_widths if w <= 4)
             s_stored_max_w = max(
                 (
                     int(_sym_product(sym_shapes[s]).factor)
@@ -3750,40 +4760,72 @@ __global__ void __launch_bounds__(256) {kname}(
                 ),
                 default=0,
             )
-            use_scalar_row = (not has_heavy_op) and (
-                (s_stored_max_w <= 16 and s_max_w <= 8 and s_floats <= 48)
-                or (
-                    reg_sym == "E"
-                    and s_stored_max_w <= 64
-                    and s_floats <= 200
-                    and s_narrow_cnt * 2 >= len(s_active)
-                    and s_max_w <= 200
-                )
+            # Detect wide external float32 or BF16/FP16 outputs (8 <= inner <= 64)
+            # that can be staged sequentially through a bank-conflict-free per-warp
+            # SMEM tile for 100% coalesced stores instead of stride-inner writes.
+            tiled_store_steps: set[int] = set()
+            max_tiled_w = 0
+            cand_tiled = [
+                (s, int(_sym_product(sym_shapes[s]).factor))
+                for s in s_active
+                if 8 <= int(_sym_product(sym_shapes[s]).factor) <= 64
+                and s not in remat_step_set
+                and s in reg.external_outputs
+                and s in dyn_slot_id
+                and s != fp16_step
+            ]
+            if (
+                cand_tiled
+                and len(cand_tiled) <= 4
+                and sum(w_t for _, w_t in cand_tiled) <= 64
+            ):
+                for s_t, w_t in cand_tiled:
+                    tiled_store_steps.add(s_t)
+                    max_tiled_w = max(max_tiled_w, w_t)
+            s_eval_set = frozenset(all_eval_steps)
+            # Reject 1-thread-per-row when it would issue uncoalesced wide (>=16) HBM
+            # loads or untiled wide HBM stores, or when every active step already has
+            # width >= 8 (where kNodeW=8/16 achieves 100% lane utilization and
+            # coalesced memory transactions without SMEM staging).
+            has_wide_ext_read = any(
+                inp not in s_eval_set
+                and inp in dyn_slot_id
+                and int(_sym_product(sym_shapes[inp]).factor) >= 16
+                for s in s_active
+                for inp in plan.steps[s].inputs
+            )
+            has_narrow_step = any(w < 8 for w in s_widths)
+            untiled_store_widths = [
+                int(_sym_product(sym_shapes[s]).factor)
+                for s in s_active
+                if s not in remat_step_set
+                and s in reg.external_outputs
+                and s in dyn_slot_id
+                and s not in tiled_store_steps
+            ]
+            has_untiled_wide_store = any(w > 16 for w in untiled_store_widths) or (
+                any(w >= 8 for w in untiled_store_widths)
+                and sum(untiled_store_widths) > 32
+            )
+            is_scalar_dominated = s_max_w <= 16 or (
+                len(s_widths) > 0 and sum(s_widths) <= 8 * len(s_widths)
+            )
+            use_scalar_row = (
+                (not has_heavy_op)
+                and has_narrow_step
+                and (not has_wide_ext_read)
+                and (not has_untiled_wide_store)
+                and is_scalar_dominated
+                and s_stored_max_w <= 32
+                and s_max_w <= 64
+                and s_floats <= 64
             )
             if use_scalar_row:
                 blk_thr = 256 if s_floats <= 32 else 128
                 # Avoid burning 100+ registers hoisting dyn_offs[] when a region touches
                 # many slots; __ldg(dyn_offs + sl) hits L1 read-only cache in 1 cycle.
-                s_use_offs_ptr = bool(use_offs_ptr and len(sorted_slots) > 20)
+                s_use_offs_ptr = eff_use_offs_ptr
                 s_hoisted_offs = "" if s_use_offs_ptr else hoisted_offs
-
-                # Detect wide external float32 outputs (16 <= inner <= 64) so each warp
-                # stages them through a bank-conflict-free SMEM tile and flushes 100%
-                # coalesced 128-byte stores instead of stride-inner uncoalesced writes.
-                tiled_store_steps: set[int] = set()
-                max_tiled_w = 0
-                for s in s_active:
-                    inner_chk = int(_sym_product(sym_shapes[s]).factor)
-                    if (
-                        16 <= inner_chk <= 64
-                        and s not in remat_step_set
-                        and s in reg.external_outputs
-                        and s in dyn_slot_id
-                        and s not in fp16_dyn_steps
-                        and s != fp16_step
-                    ):
-                        tiled_store_steps.add(s)
-                        max_tiled_w = max(max_tiled_w, inner_chk)
                 if tiled_store_steps:
                     blk_thr = 128  # 4 warps * 32 * 65 * 4 B = 33.2 KB <= 48 KB SMEM
                 has_tiled = bool(tiled_store_steps)
@@ -3811,7 +4853,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         use_dyn_offs_ptr=s_use_offs_ptr,
                         smem_inlines=s_inlines,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                     )
                     stores: list[str] = []
                     if s in s_offs:
@@ -3875,15 +4917,21 @@ __global__ void __launch_bounds__(256) {kname}(
                                 if s_use_offs_ptr
                                 else f"dyn_off_{sl}"
                             )
+                            if s in fp16_dyn_steps:
+                                out_cast_t = f"{lowp_ty}* __restrict__ out_p = reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e}) + static_cast<size_t>(warp_base) * {inner}ULL;"
+                                out_wr_t = f"out_p[t] = {lowp_f_to_1}(sm_out_tile[warp_id][r][c]);"
+                            else:
+                                out_cast_t = f"float* __restrict__ out_p = reinterpret_cast<float*>(dyn_arena + {off_e}) + static_cast<size_t>(warp_base) * {inner}ULL;"
+                                out_wr_t = "out_p[t] = sm_out_tile[warp_id][r][c];"
                             s_body.append(
                                 f"  __syncwarp(0xffffffffu);\n"
                                 f"  {{\n"
-                                f"    float* __restrict__ out_p = reinterpret_cast<float*>(dyn_arena + {off_e}) + static_cast<size_t>(warp_base) * {inner}ULL;\n"
+                                f"    {out_cast_t}\n"
                                 f"    const int tot_t = n_valid * {inner};\n"
                                 f"    for (int t = lane; t < tot_t; t += 32) {{\n"
                                 f"      const int r = t / {inner};\n"
                                 f"      const int c = t - r * {inner};\n"
-                                f"      out_p[t] = sm_out_tile[warp_id][r][c];\n"
+                                f"      {out_wr_t}\n"
                                 f"    }}\n"
                                 f"  }}\n"
                                 f"  __syncwarp(0xffffffffu);"
@@ -3927,6 +4975,502 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
   }}"""
                 return ksrc, launch
 
+        # Zero-SMEM lane-private register kernel for multi-width pointwise regions
+        # (e.g., gated activation backward slicing width 2*W -> W and concatenating
+        # width W + W -> 2*W) where every internal step has width == lane_w or 1
+        # and zero cross-lane reductions/contractions exist. Eliminates 10-15 KB
+        # SMEM allocation, __syncwarp barriers, and repeated global input reloads.
+        _LANE_REG_POINTWISE_OPS = frozenset(
+            {
+                "add",
+                "subtract",
+                "multiply",
+                "divide",
+                "safe_divide",
+                "neg",
+                "abs",
+                "square",
+                "sqrt",
+                "rsqrt",
+                "exp",
+                "log",
+                "sin",
+                "cos",
+                "tanh",
+                "where",
+                "less",
+                "less_equal",
+                "greater",
+                "greater_equal",
+                "equal",
+                "not_equal",
+                "logical_and",
+                "logical_or",
+                "logical_not",
+                "maximum",
+                "minimum",
+                "pow",
+                "stop_gradient",
+                "cast",
+                "constant",
+            }
+        )
+        if (
+            active_eval_steps
+            and not zero_ins
+            and reg.region_id not in fused_dot_epilogue
+            and fused_fp16_info is None
+        ):
+            all_eval_set_lr = set(all_eval_steps)
+            lr_widths = [
+                int(_sym_product(sym_shapes[s]).factor)
+                for s in active_eval_steps
+                if plan.steps[s].node.op != "concat"
+            ]
+            cand_w_set = {w for w in lr_widths if w > 1}
+            lane_w_lr = next(iter(cand_w_set)) if len(cand_w_set) == 1 else 0
+            can_lane_reg = 8 <= lane_w_lr <= 128
+            lr_concat_outputs: dict[int, tuple[int, ...]] = {}
+
+            def _lane_reg_virtual_ok(root_s: int) -> bool:
+                for d_lr in (root_s, *_collect_virtual_deps(plan, root_s)):
+                    st_d = plan.steps[d_lr]
+                    op_d = st_d.node.op
+                    if op_d in _LANE_REG_POINTWISE_OPS:
+                        continue
+                    if op_d in ("reshape", "broadcast"):
+                        for ch_d in st_d.inputs:
+                            if ch_d in all_eval_set_lr and int(
+                                _sym_product(sym_shapes[ch_d]).factor
+                            ) not in (1, lane_w_lr):
+                                return False
+                        continue
+                    if op_d == "slice":
+                        # Slicing an external tensor along inner axes is lane-private
+                        # (each lane j reads start + j); disallow slicing internal steps
+                        # whose values only live in lane-private registers.
+                        if st_d.inputs[0] in all_eval_set_lr:
+                            return False
+                        continue
+                    if op_d == "runtime_indexed_select":
+                        if st_d.inputs[0] in all_eval_set_lr:
+                            return False
+                        continue
+                    return False
+                return True
+
+            if can_lane_reg:
+                for s in all_eval_steps:
+                    st_s = plan.steps[s]
+                    op_s = st_s.node.op
+                    w_s = int(_sym_product(sym_shapes[s]).factor)
+                    if op_s == "concat":
+                        ax_c = int(st_s.node.attrs.get("axis", -1))
+                        ndim_c = len(sym_shapes[s])
+                        if ax_c < 0:
+                            ax_c += ndim_c
+                        if (
+                            s in reg.external_outputs
+                            and s not in remat_step_set
+                            and s in dyn_slot_id
+                            and ax_c >= 1
+                            and all(
+                                int(_sym_product(sym_shapes[c]).factor) == lane_w_lr
+                                and (
+                                    c in all_eval_set_lr
+                                    or (not plan.steps[c].virtual and c in dyn_slot_id)
+                                    or (
+                                        plan.steps[c].virtual
+                                        and _lane_reg_virtual_ok(c)
+                                    )
+                                )
+                                for c in st_s.inputs
+                            )
+                            and all(
+                                cons not in all_eval_set_lr for cons in all_consumers[s]
+                            )
+                        ):
+                            lr_concat_outputs[s] = tuple(st_s.inputs)
+                            continue
+                        can_lane_reg = False
+                        break
+                    if w_s not in (1, lane_w_lr):
+                        can_lane_reg = False
+                        break
+                    if not _lane_reg_virtual_ok(s):
+                        can_lane_reg = False
+                        break
+            if can_lane_reg and lane_w_lr > 0:
+                lr_use_offs_ptr = eff_use_offs_ptr
+                lr_hoisted_offs = "" if lr_use_offs_ptr else hoisted_offs
+                # Vectorized 4-element-per-thread path (float4 / uint2) when lane_w_lr
+                # is a multiple of 4: slashes thread count by 4x, coalesces sliced 2*W
+                # BF16/FP32 loads (e.g. SwiGLU / gated-activation backward) into single
+                # uint2/float4 loads with automatic CSE, and vectorizes concat stores!
+                if lane_w_lr % 4 == 0 and not lr_use_offs_ptr:
+                    w4_lr = lane_w_lr // 4
+                    in4_lr_steps = sorted(
+                        ch
+                        for ch in ext_in_steps
+                        if plan.steps[ch].node.spec.dtype == "float32"
+                        and _sym_product(sym_shapes[ch]) == SymDim(reg_sym, lane_w_lr)
+                    )
+                    slice_lr_map = _collect_vec_slice_inputs(lane_w_lr)
+                    lr4_loads: list[str] = [
+                        _vec_in4_load(ch, "  ") for ch in in4_lr_steps
+                    ]
+                    for vs_k in sorted(slice_lr_map):
+                        ms_v, ws_v, co_v = slice_lr_map[vs_k]
+                        lr4_loads.append(
+                            _vec_slice_in4_load(vs_k, ms_v, ws_v, co_v, "c4", "  ")
+                        )
+                    lr4_out_decls: list[str] = []
+                    lr4_out_stores: list[str] = []
+                    lr4_concat_segs: list[tuple[int, int, int, int]] = []
+                    for s in all_eval_steps:
+                        if s in lr_concat_outputs:
+                            sl_c = dyn_slot_id[s]
+                            tot_w_c = int(_sym_product(sym_shapes[s]).factor)
+                            tot_w4_c = tot_w_c // 4
+                            for seg_i, ch_c in enumerate(lr_concat_outputs[s]):
+                                lr4_concat_segs.append((s, seg_i, ch_c, tot_w4_c))
+                                lr4_out_decls.append(
+                                    f"  float out_c_{s}_{seg_i}_0, out_c_{s}_{seg_i}_1, out_c_{s}_{seg_i}_2, out_c_{s}_{seg_i}_3;"
+                                )
+                                cidx4 = f"(node_i * ({tot_w4_c}LL) + ({seg_i * w4_lr}LL) + c4)"
+                                if s in fp16_dyn_steps:
+                                    lr4_out_stores.append(
+                                        f"  {{ {lowp_ty2} h0 = {lowp_f2_to_2}(make_float2(out_c_{s}_{seg_i}_0, out_c_{s}_{seg_i}_1)); "
+                                        f"{lowp_ty2} h1 = {lowp_f2_to_2}(make_float2(out_c_{s}_{seg_i}_2, out_c_{s}_{seg_i}_3)); "
+                                        f"uint2 u; u.x = *reinterpret_cast<const uint32_t*>(&h0); u.y = *reinterpret_cast<const uint32_t*>(&h1); "
+                                        f"reinterpret_cast<uint2*>(dyn_arena + dyn_off_{sl_c})[{cidx4}] = u; }}"
+                                    )
+                                else:
+                                    lr4_out_stores.append(
+                                        f"  reinterpret_cast<float4*>(dyn_arena + dyn_off_{sl_c})[{cidx4}] = "
+                                        f"make_float4(out_c_{s}_{seg_i}_0, out_c_{s}_{seg_i}_1, out_c_{s}_{seg_i}_2, out_c_{s}_{seg_i}_3);"
+                                    )
+                        elif (
+                            s not in remat_step_set
+                            and s in reg.external_outputs
+                            and s in dyn_slot_id
+                        ):
+                            w_s = int(_sym_product(sym_shapes[s]).factor)
+                            sl_o = dyn_slot_id[s]
+                            if w_s == 1:
+                                lr4_out_decls.append(f"  float out_s1_{sl_o} = 0.0f;")
+                                if s in fp16_dyn_steps:
+                                    lr4_out_stores.append(
+                                        f"  if (c4 == 0) reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{sl_o})[node_i] = {lowp_f_to_1}(out_s1_{sl_o});"
+                                    )
+                                else:
+                                    lr4_out_stores.append(
+                                        f"  if (c4 == 0) reinterpret_cast<float*>(dyn_arena + dyn_off_{sl_o})[node_i] = out_s1_{sl_o};"
+                                    )
+                            else:
+                                lr4_out_decls.append(
+                                    f"  float out_f4_{sl_o}_0, out_f4_{sl_o}_1, out_f4_{sl_o}_2, out_f4_{sl_o}_3;"
+                                )
+                                if s in fp16_dyn_steps:
+                                    lr4_out_stores.append(
+                                        f"  {{ {lowp_ty2} h0 = {lowp_f2_to_2}(make_float2(out_f4_{sl_o}_0, out_f4_{sl_o}_1)); "
+                                        f"{lowp_ty2} h1 = {lowp_f2_to_2}(make_float2(out_f4_{sl_o}_2, out_f4_{sl_o}_3)); "
+                                        f"uint2 u; u.x = *reinterpret_cast<const uint32_t*>(&h0); u.y = *reinterpret_cast<const uint32_t*>(&h1); "
+                                        f"reinterpret_cast<uint2*>(dyn_arena + dyn_off_{sl_o})[idx4] = u; }}"
+                                    )
+                                else:
+                                    lr4_out_stores.append(
+                                        f"  reinterpret_cast<float4*>(dyn_arena + dyn_off_{sl_o})[idx4] = "
+                                        f"make_float4(out_f4_{sl_o}_0, out_f4_{sl_o}_1, out_f4_{sl_o}_2, out_f4_{sl_o}_3);"
+                                    )
+                    comps_lr = ("x", "y", "z", "w")
+                    lr4_lanes: list[str] = []
+                    for lane_k in range(4):
+                        lvars_k: dict[int, str] = {
+                            ch: f"in4_s{ch}.{comps_lr[lane_k]}" for ch in in4_lr_steps
+                        }
+                        for vs_k in sorted(slice_lr_map):
+                            lvars_k[vs_k] = f"in4_s{vs_k}.{comps_lr[lane_k]}"
+                        for zs in zero_ins:
+                            lvars_k[zs] = "0.0f"
+                        lane_tmp_k = [0]
+                        lr4_lanes.append(f"  {{ // float4 lane {lane_k}")
+                        lr4_lanes.append(
+                            f"    const unsigned int loc = static_cast<unsigned int>(base_c + {lane_k});"
+                        )
+                        for s in all_eval_steps:
+                            if s in lr_concat_outputs:
+                                for seg_i, ch_c in enumerate(lr_concat_outputs[s]):
+                                    if ch_c in lvars_k:
+                                        v_c = lvars_k[ch_c]
+                                    elif plan.steps[ch_c].virtual:
+                                        pre_cc, v_c = _emit_step_compute_stmt(
+                                            ch_c,
+                                            "loc",
+                                            plan=plan,
+                                            sym_shapes=sym_shapes,
+                                            sym_ids=sym_ids,
+                                            uniform_constants=uniform_constants,
+                                            static_offsets=static_offsets,
+                                            table_offsets=table_offsets,
+                                            mutable_static_steps=mutable_static_steps,
+                                            dyn_slot_id=dyn_slot_id,
+                                            smem_offsets=None,
+                                            node_var="node_i",
+                                            node_sym=reg_sym,
+                                            local_vars=lvars_k,
+                                            node_invariant_widths=node_invariant_widths,
+                                            use_dyn_offs_ptr=False,
+                                            fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                                            lowp_is_bf16=use_bf16_gemm,
+                                            tmp_counter=lane_tmp_k,
+                                        )
+                                        for pl in pre_cc:
+                                            lr4_lanes.append(f"    {pl}")
+                                    else:
+                                        sl_ch = dyn_slot_id[ch_c]
+                                        if ch_c in fp16_dyn_steps:
+                                            v_c = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + loc))"
+                                        else:
+                                            v_c = f"__ldg(reinterpret_cast<const float*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + loc)"
+                                    lr4_lanes.append(
+                                        f"    out_c_{s}_{seg_i}_{lane_k} = {v_c};"
+                                    )
+                                continue
+                            w_s = int(_sym_product(sym_shapes[s]).factor)
+                            pre_lr, val_lr = _emit_step_compute_stmt(
+                                s,
+                                "0u" if w_s == 1 else "loc",
+                                plan=plan,
+                                sym_shapes=sym_shapes,
+                                sym_ids=sym_ids,
+                                uniform_constants=uniform_constants,
+                                static_offsets=static_offsets,
+                                table_offsets=table_offsets,
+                                mutable_static_steps=mutable_static_steps,
+                                dyn_slot_id=dyn_slot_id,
+                                smem_offsets=None,
+                                node_var="node_i",
+                                node_sym=reg_sym,
+                                local_vars=lvars_k,
+                                node_invariant_widths=node_invariant_widths,
+                                use_dyn_offs_ptr=False,
+                                fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                                lowp_is_bf16=use_bf16_gemm,
+                                tmp_counter=lane_tmp_k,
+                            )
+                            for pl in pre_lr:
+                                lr4_lanes.append(f"    {pl}")
+                            vname_k = f"reg_s{s}_{lane_k}"
+                            lr4_lanes.append(f"    const float {vname_k} = {val_lr};")
+                            lvars_k[s] = vname_k
+                            if (
+                                s not in remat_step_set
+                                and s in reg.external_outputs
+                                and s in dyn_slot_id
+                            ):
+                                sl_o = dyn_slot_id[s]
+                                if w_s == 1:
+                                    if lane_k == 0:
+                                        lr4_lanes.append(
+                                            f"    out_s1_{sl_o} = {vname_k};"
+                                        )
+                                else:
+                                    lr4_lanes.append(
+                                        f"    out_f4_{sl_o}_{lane_k} = {vname_k};"
+                                    )
+                        lr4_lanes.append("  }")
+                    if (w4_lr & (w4_lr - 1)) == 0:
+                        sh_w4 = w4_lr.bit_length() - 1
+                        idx_hdr_lr4 = (
+                            f"  const int64_t idx4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                            f"  const int64_t total4 = n_nodes << {sh_w4};\n"
+                            f"  if (idx4 >= total4) return;\n"
+                            f"  const int64_t node_i = idx4 >> {sh_w4};\n"
+                            f"  const int c4 = static_cast<int>(idx4 & {w4_lr - 1}LL);\n"
+                            f"  const int base_c = c4 * 4;\n"
+                        )
+                    else:
+                        idx_hdr_lr4 = (
+                            f"  const int64_t idx4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                            f"  const int64_t total4 = n_nodes * ({w4_lr}LL);\n"
+                            f"  if (idx4 >= total4) return;\n"
+                            f"  const int64_t node_i = idx4 / ({w4_lr}LL);\n"
+                            f"  const int c4 = static_cast<int>(idx4 - node_i * ({w4_lr}LL));\n"
+                            f"  const int base_c = c4 * 4;\n"
+                        )
+                    ksrc = f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t n_nodes,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
+{idx_hdr_lr4}{lr_hoisted_offs}{chr(10).join(lr4_loads)}
+{chr(10).join(lr4_out_decls)}
+{chr(10).join(lr4_lanes)}
+{chr(10).join(lr4_out_stores)}
+}}
+"""
+                    launch = f"""  {{
+    const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
+    if (n_nodes > 0) {{
+      const int64_t total4 = n_nodes * ({w4_lr}LL);
+      const int blocks = static_cast<int>((total4 + 255LL) / 256LL);
+      {kname}<<<blocks, 256, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});
+    }}
+  }}"""
+                    return ksrc, launch
+                lvars_lr: dict[int, str] = {}
+                lr_body: list[str] = []
+                lr_tmp = [0]
+                for s in all_eval_steps:
+                    if s in lr_concat_outputs:
+                        sl_c = dyn_slot_id[s]
+                        off_c = (
+                            f"__ldg(dyn_offs + {sl_c})"
+                            if lr_use_offs_ptr
+                            else f"dyn_off_{sl_c}"
+                        )
+                        tot_w_c = int(_sym_product(sym_shapes[s]).factor)
+                        for seg_i, ch_c in enumerate(lr_concat_outputs[s]):
+                            if ch_c in lvars_lr:
+                                v_c = lvars_lr[ch_c]
+                            elif plan.steps[ch_c].virtual:
+                                pre_cc, v_c = _emit_step_compute_stmt(
+                                    ch_c,
+                                    "j",
+                                    plan=plan,
+                                    sym_shapes=sym_shapes,
+                                    sym_ids=sym_ids,
+                                    uniform_constants=uniform_constants,
+                                    static_offsets=static_offsets,
+                                    table_offsets=table_offsets,
+                                    mutable_static_steps=mutable_static_steps,
+                                    dyn_slot_id=dyn_slot_id,
+                                    smem_offsets=None,
+                                    node_var="node_i",
+                                    node_sym=reg_sym,
+                                    local_vars=lvars_lr,
+                                    node_invariant_widths=node_invariant_widths,
+                                    use_dyn_offs_ptr=lr_use_offs_ptr,
+                                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                                    lowp_is_bf16=use_bf16_gemm,
+                                    tmp_counter=lr_tmp,
+                                )
+                                for pl in pre_cc:
+                                    lr_body.append(f"  {pl}")
+                            else:
+                                sl_ch = dyn_slot_id[ch_c]
+                                off_ch = (
+                                    f"__ldg(dyn_offs + {sl_ch})"
+                                    if lr_use_offs_ptr
+                                    else f"dyn_off_{sl_ch}"
+                                )
+                                if ch_c in fp16_dyn_steps:
+                                    v_c = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + j))"
+                                else:
+                                    v_c = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + j)"
+                            col_off = (
+                                f"{seg_i * lane_w_lr}ULL + j" if seg_i > 0 else "j"
+                            )
+                            if s in fp16_dyn_steps:
+                                lr_body.append(
+                                    f"  reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_c})[static_cast<size_t>(node_i) * {tot_w_c}ULL + {col_off}] = {lowp_f_to_1}({v_c});"
+                                )
+                            else:
+                                lr_body.append(
+                                    f"  reinterpret_cast<float*>(dyn_arena + {off_c})[static_cast<size_t>(node_i) * {tot_w_c}ULL + {col_off}] = {v_c};"
+                                )
+                        continue
+                    w_s = int(_sym_product(sym_shapes[s]).factor)
+                    pre_lr, val_lr = _emit_step_compute_stmt(
+                        s,
+                        "0u" if w_s == 1 else "j",
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=None,
+                        node_var="node_i",
+                        node_sym=reg_sym,
+                        local_vars=lvars_lr,
+                        node_invariant_widths=node_invariant_widths,
+                        use_dyn_offs_ptr=lr_use_offs_ptr,
+                        fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                        lowp_is_bf16=use_bf16_gemm,
+                        tmp_counter=lr_tmp,
+                    )
+                    for pl in pre_lr:
+                        lr_body.append(f"  {pl}")
+                    vname_lr = f"reg_s{s}"
+                    lr_body.append(f"  const float {vname_lr} = {val_lr};")
+                    lvars_lr[s] = vname_lr
+                    if (
+                        s not in remat_step_set
+                        and s in reg.external_outputs
+                        and s in dyn_slot_id
+                    ):
+                        sl_o = dyn_slot_id[s]
+                        off_o = (
+                            f"__ldg(dyn_offs + {sl_o})"
+                            if lr_use_offs_ptr
+                            else f"dyn_off_{sl_o}"
+                        )
+                        if w_s == 1:
+                            if s in fp16_dyn_steps:
+                                lr_body.append(
+                                    f"  if (j == 0u) reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_o})[node_i] = {lowp_f_to_1}({vname_lr});"
+                                )
+                            else:
+                                lr_body.append(
+                                    f"  if (j == 0u) reinterpret_cast<float*>(dyn_arena + {off_o})[node_i] = {vname_lr};"
+                                )
+                        elif s in fp16_dyn_steps:
+                            lr_body.append(
+                                f"  reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_o})[static_cast<size_t>(node_i) * {w_s}ULL + j] = {lowp_f_to_1}({vname_lr});"
+                            )
+                        else:
+                            lr_body.append(
+                                f"  reinterpret_cast<float*>(dyn_arena + {off_o})[static_cast<size_t>(node_i) * {w_s}ULL + j] = {vname_lr};"
+                            )
+                if (lane_w_lr & (lane_w_lr - 1)) == 0:
+                    sh_lr = lane_w_lr.bit_length() - 1
+                    idx_hdr_lr = (
+                        f"  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                        f"  const int64_t total = n_nodes << {sh_lr};\n"
+                        f"  if (tid >= total) return;\n"
+                        f"  const int64_t node_i = tid >> {sh_lr};\n"
+                        f"  const unsigned int j = static_cast<unsigned int>(tid & {lane_w_lr - 1}LL);\n"
+                    )
+                else:
+                    idx_hdr_lr = (
+                        f"  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                        f"  const int64_t total = n_nodes * {lane_w_lr}LL;\n"
+                        f"  if (tid >= total) return;\n"
+                        f"  const int64_t node_i = tid / {lane_w_lr}LL;\n"
+                        f"  const unsigned int j = static_cast<unsigned int>(tid - node_i * {lane_w_lr}LL);\n"
+                    )
+                ksrc = f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t n_nodes,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
+{idx_hdr_lr}{lr_hoisted_offs}{chr(10).join(lr_body)}
+}}
+"""
+                launch = f"""  {{
+    const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
+    if (n_nodes > 0) {{
+      const int64_t total = n_nodes * {lane_w_lr}LL;
+      const int blocks = static_cast<int>((total + 255LL) / 256LL);
+      {kname}<<<blocks, 256, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});
+    }}
+  }}"""
+                return ksrc, launch
+
         # Derive per-block SMEM occupancy thresholds from the shared DFT CudaTargetInfo.
         # Prefer full 32-thread warp-per-atom (kNodeW=32) when wide steps (>=16) dominate
         # the region's work, otherwise fall back to kNodeW=8 (16 rows/block) so narrow
@@ -3934,7 +5478,9 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
         max_static_smem = min(
             48128, int(getattr(plan.target, "shared_memory_per_block", 49152))
         )
-        target_smem_blk = min(40960, max_static_smem)
+        # Keep per-block static SMEM <= 20 KB when choosing nodes_per_blk so at
+        # least 4-5 blocks fit concurrently per SM on modern GPUs.
+        target_smem_blk = min(20480, max_static_smem)
         smem_f = max(4, reg.smem_floats)
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
         max_inner = max(step_ws, default=0)
@@ -3964,7 +5510,11 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
             ):
                 cs_st = sym_shapes[ch_st]
                 for lb_st, dm_st in zip(lbls_st, cs_st, strict=True):
-                    if lb_st not in out_lbls_st and lb_st not in seen_red_st and dm_st.is_static:
+                    if (
+                        lb_st not in out_lbls_st
+                        and lb_st not in seen_red_st
+                        and dm_st.is_static
+                    ):
                         seen_red_st.add(lb_st)
                         red_prod_st *= int(dm_st.factor)
             for ch_st in plan.steps[s_st].inputs:
@@ -3988,7 +5538,9 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                 if out_inner_st * red_prod_st <= ch_w:
                     continue
                 aligned_w = (ch_w + 3) & ~3
-                if (stage_cursor + aligned_w) * est_nodes_per_blk * 4 <= target_smem_blk:
+                if (
+                    stage_cursor + aligned_w
+                ) * est_nodes_per_blk * 4 <= target_smem_blk:
                     staged_einsum_inputs[ch_st] = stage_cursor
                     stage_cursor += aligned_w
         if staged_einsum_inputs:
@@ -3999,9 +5551,219 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
             else dict(reg.smem_offsets)
         )
 
+        # Per-step lane-register promotion for kNodeW=32 regions:
+        # Individual width-32 or width-64 intermediates whose consumers inside
+        # the region only access them at the exact same lane index `j` stay in
+        # per-lane registers (`reg_s` or `reg_s[2]`), eliminating SMEM footprint,
+        # SMEM traffic, and `__syncwarp` barriers without bloating register count.
+        nl_reg_promoted: dict[int, int] = {}
+        nl_local_vars: dict[int, str] = {}
+        nl_reg_decls: list[str] = []
+        smem_alias_targets_nl = {
+            plan.steps[al].inputs[0] for al in reg.smem_aliases if plan.steps[al].inputs
+        }
+        if prefer_w32 and not staged_einsum_inputs:
+            step_direct_or_virt_consumers: dict[int, list[tuple[int, bool]]] = {
+                s_c: [] for s_c in active_eval_steps if s_c in reg.smem_offsets
+            }
+            _LANE_PRES_OPS = _LANE_REG_POINTWISE_OPS | {
+                "reshape",
+                "cast",
+                "stop_gradient",
+            }
+            for u_c in active_eval_steps:
+                u_op = plan.steps[u_c].node.op
+                u_pres = u_op in _LANE_PRES_OPS
+                stack_u: list[tuple[int, bool]] = [(u_c, u_pres)]
+                seen_u: set[tuple[int, bool]] = set()
+                while stack_u:
+                    cur_u, pres_ok = stack_u.pop()
+                    if (cur_u, pres_ok) in seen_u:
+                        continue
+                    seen_u.add((cur_u, pres_ok))
+                    for ch_u in plan.steps[cur_u].inputs:
+                        if ch_u in step_direct_or_virt_consumers:
+                            step_direct_or_virt_consumers[ch_u].append((u_c, pres_ok))
+                        elif (
+                            plan.steps[ch_u].virtual
+                            or ch_u in reg.smem_inlines
+                            or ch_u in reg.smem_aliases
+                        ):
+                            ch_pres = pres_ok and (
+                                plan.steps[ch_u].node.op in _LANE_PRES_OPS
+                            )
+                            stack_u.append((ch_u, ch_pres))
+            reg_budget_floats = 24
+            used_reg_floats = 0
+            for s_p in active_eval_steps:
+                if s_p not in reg.smem_offsets or s_p in smem_alias_targets_nl:
+                    continue
+                if plan.steps[s_p].node.op in ("reduce", "einsum"):
+                    continue
+                w_p = int(_sym_product(sym_shapes[s_p]).factor)
+                if w_p == 1:
+                    # Uniform scalar promotion: every lane computes the identical
+                    # scalar in a per-lane register, eliminating `if (l_lane < 1)`
+                    # divergence, SMEM traffic, and intra-warp `__syncwarp` barriers!
+                    if (
+                        s_p in reg.external_outputs
+                        or plan.steps[s_p].node.spec.dtype != "float32"
+                        or used_reg_floats + 1 > reg_budget_floats
+                    ):
+                        continue
+                    cons_list = step_direct_or_virt_consumers.get(s_p, [])
+                    if not cons_list:
+                        continue
+                    # Only promote when every consumer reads via the main elementwise
+                    # loop (which receives local_vars=nl_local_vars), not specialized
+                    # reduce/einsum fast paths that bypass local_vars.
+                    if all(
+                        plan.steps[u_c].node.op not in ("reduce", "einsum")
+                        for u_c, _ in cons_list
+                    ):
+                        nl_reg_promoted[s_p] = 1
+                        used_reg_floats += 1
+                        nl_reg_decls.append(f"  float reg_s{s_p} = 0.0f;")
+                        nl_local_vars[s_p] = f"reg_s{s_p}"
+                    continue
+                if w_p not in (32, 64):
+                    continue
+                need_rf = w_p // 32
+                if used_reg_floats + need_rf > reg_budget_floats:
+                    continue
+                cons_list = step_direct_or_virt_consumers.get(s_p, [])
+                if not cons_list:
+                    continue
+                if all(
+                    pres_ok and int(_sym_product(sym_shapes[u_c]).factor) == w_p
+                    for u_c, pres_ok in cons_list
+                ):
+                    nl_reg_promoted[s_p] = w_p
+                    used_reg_floats += need_rf
+                    if w_p == 32:
+                        nl_reg_decls.append(f"  float reg_s{s_p} = 0.0f;")
+                        nl_local_vars[s_p] = f"reg_s{s_p}"
+                    else:
+                        nl_reg_decls.append(f"  float reg_s{s_p}[2] = {{0.0f, 0.0f}};")
+                        nl_local_vars[s_p] = f"reg_s{s_p}[(j) >> 5]"
+            if nl_reg_promoted:
+                rem_smem_steps = [
+                    s_r
+                    for s_r in active_eval_steps
+                    if s_r in reg.smem_offsets and s_r not in nl_reg_promoted
+                ]
+                pos_of_nl = {s_r: idx_r for idx_r, s_r in enumerate(active_eval_steps)}
+                last_use_nl: dict[int, int] = {
+                    s_r: pos_of_nl[s_r] for s_r in rem_smem_steps
+                }
+                for s_r in rem_smem_steps:
+                    for u_c, _ in step_direct_or_virt_consumers.get(s_r, []):
+                        if pos_of_nl[u_c] > last_use_nl[s_r]:
+                            last_use_nl[s_r] = pos_of_nl[u_c]
+                    if s_r in smem_alias_targets_nl:
+                        last_use_nl[s_r] = len(active_eval_steps) - 1
+                new_smem_offs: dict[int, int] = {}
+                live_iv: list[tuple[int, int, int]] = []
+                new_smem_peak = 0
+                for s_r in rem_smem_steps:
+                    cur_pos = pos_of_nl[s_r]
+                    live_iv = [iv for iv in live_iv if iv[2] >= cur_pos]
+                    sz_r = (int(_sym_product(sym_shapes[s_r]).factor) + 3) & ~3
+                    live_sorted = sorted(live_iv, key=lambda x: x[0])
+                    cand_off = 0
+                    for iv0, iv1, _ in live_sorted:
+                        if cand_off + sz_r <= iv0:
+                            break
+                        if iv1 > cand_off:
+                            cand_off = iv1
+                    new_smem_offs[s_r] = cand_off
+                    live_iv.append((cand_off, cand_off + sz_r, last_use_nl[s_r]))
+                    if cand_off + sz_r > new_smem_peak:
+                        new_smem_peak = cand_off + sz_r
+                # Preserve SMEM alias offsets (e.g. reshape aliases of SMEM steps).
+                for s_al in all_eval_steps:
+                    if s_al in reg.smem_aliases and plan.steps[s_al].inputs:
+                        al_src = plan.steps[s_al].inputs[0]
+                        if al_src in new_smem_offs:
+                            new_smem_offs[s_al] = new_smem_offs[al_src]
+                eff_smem_offsets = new_smem_offs
+                smem_f = new_smem_peak
+
+        # Hoist repeated external width-1 scalar inputs on `reg_sym` (e.g. edge
+        # unit vectors, envelope scalars, or int64 type/dst indices) once into
+        # per-lane registers at kernel entry so downstream loops and divergent
+        # concat branches do not re-issue duplicate global __ldg loads.
+        _nl_gather_srcs: set[int] = set()
+        _nl_ext_use_cnt: dict[int, int] = {}
+        _nl_ext_in_wide: set[int] = set()
+        for _u_s in active_eval_steps:
+            _u_w = int(_sym_product(sym_shapes[_u_s]).factor)
+            _u_stk = [_u_s]
+            _u_vis: set[int] = set()
+            while _u_stk:
+                _cur = _u_stk.pop()
+                if _cur in _u_vis:
+                    continue
+                _u_vis.add(_cur)
+                _cst = plan.steps[_cur]
+                if _cst.node.op in ("runtime_indexed_select", "gather") and _cst.inputs:
+                    _nl_gather_srcs.add(_cst.inputs[0])
+                for _ch in _cst.inputs:
+                    if _ch in ext_in_steps:
+                        _nl_ext_use_cnt[_ch] = _nl_ext_use_cnt.get(_ch, 0) + 1
+                        if _u_w > 1 or _cst.node.op in (
+                            "concat",
+                            "runtime_indexed_select",
+                            "gather",
+                            "reduce",
+                            "einsum",
+                        ):
+                            _nl_ext_in_wide.add(_ch)
+                    elif (
+                        plan.steps[_ch].virtual
+                        or _ch in reg.smem_inlines
+                        or _ch in reg.smem_aliases
+                    ):
+                        _u_stk.append(_ch)
+        _hoisted_in1_cnt = 0
+        for _ch_h in sorted(_nl_ext_use_cnt):
+            if _hoisted_in1_cnt >= 12:
+                break
+            if (
+                _ch_h in nl_local_vars
+                or _ch_h in eff_smem_offsets
+                or _ch_h in uniform_constants
+                or _ch_h in zero_ins
+                or _ch_h in _nl_gather_srcs
+                or _ch_h not in dyn_slot_id
+                or _ch_h in fp16_dyn_steps
+                or plan.steps[_ch_h].virtual
+            ):
+                continue
+            _ch_dt = plan.steps[_ch_h].node.spec.dtype
+            if _ch_dt not in ("float32", "int64"):
+                continue
+            if _leading_sym_axis(sym_shapes[_ch_h], reg_sym) != 0:
+                continue
+            if int(_sym_product(sym_shapes[_ch_h]).factor) != 1:
+                continue
+            if _nl_ext_use_cnt[_ch_h] < 2 and _ch_h not in _nl_ext_in_wide:
+                continue
+            _sl_h = dyn_slot_id[_ch_h]
+            _off_h = (
+                f"__ldg(dyn_offs + {_sl_h})" if eff_use_offs_ptr else f"dyn_off_{_sl_h}"
+            )
+            _ct_h = "float" if _ch_dt == "float32" else "std::int64_t"
+            _vn_h = f"nl_in1_s{_ch_h}"
+            nl_reg_decls.append(
+                f"  const {_ct_h} {_vn_h} = __ldg(reinterpret_cast<const {_ct_h}*>(dyn_arena + {_off_h}) + static_cast<size_t>(node_i));"
+            )
+            nl_local_vars[_ch_h] = _vn_h
+            _hoisted_in1_cnt += 1
+
         if prefer_w32:
             node_w = 32
-            if smem_f * 8 * 4 <= target_smem_blk:
+            if smem_f == 0 or smem_f * 8 * 4 <= target_smem_blk:
                 nodes_per_blk = 8
             elif smem_f * 4 * 4 <= max_static_smem:
                 nodes_per_blk = 4
@@ -4022,7 +5784,11 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
             for ch_st, st_off in staged_einsum_inputs.items():
                 sl_st = dyn_slot_id[ch_st]
                 ch_w = int(_sym_product(sym_shapes[ch_st]).factor)
-                off_st = f"__ldg(dyn_offs + {sl_st})" if eff_use_offs_ptr else f"dyn_off_{sl_st}"
+                off_st = (
+                    f"__ldg(dyn_offs + {sl_st})"
+                    if eff_use_offs_ptr
+                    else f"dyn_off_{sl_st}"
+                )
                 body_lines.append(
                     f"  for (unsigned int j = static_cast<unsigned int>(l_lane); j < {ch_w}u; j += kNodeW) {{\n"
                     f"    sm_node[{st_off} + j] = __ldg(reinterpret_cast<const float*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j);\n"
@@ -4035,7 +5801,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
         # aliases an SMEM slot touched since the last barrier, slashing redundant
         # intra-warp barriers across independent steps by ~50%.
         def _smem_interval_of(step_i: int) -> tuple[int, int]:
-            off_i = reg.smem_offsets[step_i]
+            off_i = eff_smem_offsets[step_i]
             sz_i = (int(_sym_product(sym_shapes[step_i]).factor) + 3) & ~3
             return (off_i, off_i + sz_i)
 
@@ -4055,7 +5821,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                         or ch_r in reg.smem_aliases
                     ):
                         stack_r.append(ch_r)
-                    elif ch_r in reg.smem_offsets:
+                    elif ch_r in eff_smem_offsets and ch_r not in staged_einsum_inputs:
                         out_iv.append(_smem_interval_of(ch_r))
             return out_iv
 
@@ -4074,7 +5840,11 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
             inner = int(_sym_product(sym_shapes[s]).factor)
             st_s = plan.steps[s]
             step_reads = _collect_smem_reads(s)
-            step_writes = [_smem_interval_of(s)] if s in reg.smem_offsets else []
+            step_writes = (
+                [_smem_interval_of(s)]
+                if (s in eff_smem_offsets and s not in staged_einsum_inputs)
+                else []
+            )
             need_pre_sync = (
                 _intervals_overlap(step_reads, dirty_writes)
                 or _intervals_overlap(step_writes, dirty_reads)
@@ -4123,23 +5893,28 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                         table_offsets=table_offsets,
                         mutable_static_steps=mutable_static_steps,
                         dyn_slot_id=dyn_slot_id,
-                        smem_offsets=reg.smem_offsets,
+                        smem_offsets=eff_smem_offsets,
                         node_var="node_i",
                         node_sym=reg_sym,
+                        local_vars=nl_local_vars or None,
                         node_invariant_widths=node_invariant_widths,
                         use_dyn_offs_ptr=eff_use_offs_ptr,
                         smem_inlines=reg.smem_inlines,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=[0],
                         preamble=sub_pre,
                     )
                     stores_r: list[str] = []
-                    if s in reg.smem_offsets:
-                        stores_r.append(f"sm_node[{reg.smem_offsets[s]}] = val_s;")
+                    if s in eff_smem_offsets and s not in staged_einsum_inputs:
+                        stores_r.append(f"sm_node[{eff_smem_offsets[s]}] = val_s;")
                     if s in reg.external_outputs and s in dyn_slot_id:
                         sl = dyn_slot_id[s]
-                        off_e = f"dyn_off_{sl}"
+                        off_e = (
+                            f"__ldg(dyn_offs + {sl})"
+                            if eff_use_offs_ptr
+                            else f"dyn_off_{sl}"
+                        )
                         if s in fp16_dyn_steps:
                             stores_r.append(
                                 f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i)] = {lowp_f_to_1}(val_s);"
@@ -4312,32 +6087,37 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                             table_offsets=table_offsets,
                             mutable_static_steps=mutable_static_steps,
                             dyn_slot_id=dyn_slot_id,
-                            smem_offsets=reg.smem_offsets,
+                            smem_offsets=eff_smem_offsets,
                             node_var="node_i",
                             node_sym=reg_sym,
                             node_invariant_widths=node_invariant_widths,
                             use_dyn_offs_ptr=eff_use_offs_ptr,
                             smem_inlines=reg.smem_inlines,
                             fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                            lowp_is_bf16=use_bf16_gemm,
                             tmp_counter=[0],
                             preamble=sub_pre_sp,
                         )
                         stores_sp: list[str] = []
-                        if s in reg.smem_offsets:
+                        if s in eff_smem_offsets and s not in staged_einsum_inputs:
                             stores_sp.append(
-                                f"sm_node[{reg.smem_offsets[s]} + j] = val_s;"
+                                f"sm_node[{eff_smem_offsets[s]} + j] = val_s;"
                             )
                         if s in reg.external_outputs and s in dyn_slot_id:
                             sl_sp = dyn_slot_id[s]
+                            off_sp = (
+                                f"__ldg(dyn_offs + {sl_sp})"
+                                if eff_use_offs_ptr
+                                else f"dyn_off_{sl_sp}"
+                            )
                             if not (s == fp16_step and fp16_skip_f32):
                                 if s in fp16_dyn_steps:
                                     stores_sp.append(
-                                        f"reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{sl_sp})[static_cast<size_t>(node_i) * {inner}ULL + j] = {lowp_f_to_1}(val_s);"
+                                        f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_sp})[static_cast<size_t>(node_i) * {inner}ULL + j] = {lowp_f_to_1}(val_s);"
                                     )
                                 else:
                                     stores_sp.append(
-                                        f"reinterpret_cast<float*>(dyn_arena + dyn_off_{sl_sp})[static_cast<size_t>(node_i) * {inner}ULL + j] = val_s;"
+                                        f"reinterpret_cast<float*>(dyn_arena + {off_sp})[static_cast<size_t>(node_i) * {inner}ULL + j] = val_s;"
                                     )
                             if s == fp16_step:
                                 stores_sp.append(
@@ -4477,14 +6257,14 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                                 table_offsets=table_offsets,
                                 mutable_static_steps=mutable_static_steps,
                                 dyn_slot_id=dyn_slot_id,
-                                smem_offsets=reg.smem_offsets,
+                                smem_offsets=eff_smem_offsets,
                                 node_var="node_i",
                                 node_sym=reg_sym,
                                 node_invariant_widths=node_invariant_widths,
                                 use_dyn_offs_ptr=eff_use_offs_ptr,
                                 smem_inlines=reg.smem_inlines,
                                 fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                                lowp_is_bf16=use_bf16_gemm,
                                 tmp_counter=tmp_e,
                                 preamble=sub_pre_e,
                             )
@@ -4497,20 +6277,25 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                         else f"({_cuda_lit('float32', coeff_e)} * ein_acc)"
                     )
                     stores_e: list[str] = []
-                    if s in reg.smem_offsets:
+                    if s in eff_smem_offsets and s not in staged_einsum_inputs:
                         stores_e.append(
-                            f"sm_node[{reg.smem_offsets[s]} + l_lane] = val_s;"
+                            f"sm_node[{eff_smem_offsets[s]} + l_lane] = val_s;"
                         )
                     if s in reg.external_outputs and s in dyn_slot_id:
                         sl_e = dyn_slot_id[s]
+                        off_ee = (
+                            f"__ldg(dyn_offs + {sl_e})"
+                            if eff_use_offs_ptr
+                            else f"dyn_off_{sl_e}"
+                        )
                         if not (s == fp16_step and fp16_skip_f32):
                             if s in fp16_dyn_steps:
                                 stores_e.append(
-                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{sl_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
+                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
                                 )
                             else:
                                 stores_e.append(
-                                    f"reinterpret_cast<float*>(dyn_arena + dyn_off_{sl_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
+                                    f"reinterpret_cast<float*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
                                 )
                         if s == fp16_step:
                             stores_e.append(
@@ -4659,20 +6444,25 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                         else f"({_cuda_lit('float32', coeff_e)} * ein_acc)"
                     )
                     stores_e: list[str] = []
-                    if s in reg.smem_offsets:
+                    if s in eff_smem_offsets and s not in staged_einsum_inputs:
                         stores_e.append(
-                            f"sm_node[{reg.smem_offsets[s]} + l_lane] = val_s;"
+                            f"sm_node[{eff_smem_offsets[s]} + l_lane] = val_s;"
                         )
                     if s in reg.external_outputs and s in dyn_slot_id:
                         sl_e = dyn_slot_id[s]
+                        off_ee = (
+                            f"__ldg(dyn_offs + {sl_e})"
+                            if eff_use_offs_ptr
+                            else f"dyn_off_{sl_e}"
+                        )
                         if not (s == fp16_step and fp16_skip_f32):
                             if s in fp16_dyn_steps:
                                 stores_e.append(
-                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{sl_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
+                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
                                 )
                             else:
                                 stores_e.append(
-                                    f"reinterpret_cast<float*>(dyn_arena + dyn_off_{sl_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
+                                    f"reinterpret_cast<float*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
                                 )
                         if s == fp16_step:
                             stores_e.append(
@@ -4769,6 +6559,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                 smem_offsets=eff_smem_offsets,
                 node_var="node_i",
                 node_sym=reg_sym,
+                local_vars=nl_local_vars if nl_local_vars else None,
                 node_invariant_widths=node_invariant_widths,
                 use_dyn_offs_ptr=eff_use_offs_ptr,
                 smem_inlines=reg.smem_inlines,
@@ -4776,11 +6567,18 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                 lowp_is_bf16=use_bf16_gemm,
             )
             stores: list[str] = []
-            if s in reg.smem_offsets:
-                stores.append(f"sm_node[{reg.smem_offsets[s]} + j] = val_s;")
+            if s in nl_reg_promoted:
+                if nl_reg_promoted[s] in (1, 32):
+                    stores.append(f"reg_s{s} = val_s;")
+                else:
+                    stores.append(f"reg_s{s}[(j) >> 5] = val_s;")
+            elif s in eff_smem_offsets and s not in staged_einsum_inputs:
+                stores.append(f"sm_node[{eff_smem_offsets[s]} + j] = val_s;")
             if s in reg.external_outputs and s in dyn_slot_id:
                 sl = dyn_slot_id[s]
-                off_e = f"dyn_off_{sl}"
+                off_e = (
+                    f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
+                )
                 if not (s == fp16_step and fp16_skip_f32):
                     if s in fp16_dyn_steps:
                         stores.append(
@@ -4796,7 +6594,14 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                     )
             inner_block = "\n    ".join([*pre, f"const float val_s = {val};", *stores])
             sync_tail = "\n  __syncwarp(node_mask);" if need_sync else ""
-            if inner <= 8:
+            if s in nl_reg_promoted and nl_reg_promoted[s] == 1:
+                body_lines.append(
+                    f"  {{\n"
+                    f"    const unsigned int j = 0u;\n"
+                    f"    {inner_block}\n"
+                    f"  }}{sync_tail}"
+                )
+            elif inner <= 8:
                 body_lines.append(
                     f"  if (l_lane < {inner}) {{\n"
                     f"    const unsigned int j = static_cast<unsigned int>(l_lane);\n"
@@ -4809,14 +6614,24 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                     f"    {inner_block}\n"
                     f"  }}{sync_tail}"
                 )
+        smem_decl_nl = (
+            f"  __shared__ float sm_all[kNodesPerBlk][{smem_f}];\n"
+            if smem_f > 0
+            else ""
+        )
+        smem_ptr_nl = (
+            "  float* __restrict__ sm_node = sm_all[node_in_blk];\n"
+            if smem_f > 0
+            else ""
+        )
+        reg_decls_nl = ("\n".join(nl_reg_decls) + "\n") if nl_reg_decls else ""
         ksrc = f"""
 template <int kNodeW, int kNodesPerBlk>
 __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 : 2)) {kname}(
     int64_t n_nodes,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
-  __shared__ float sm_all[kNodesPerBlk][{smem_f}];
-  constexpr int kNodeShift = (kNodeW == 8) ? 3 : ((kNodeW == 16) ? 4 : 5);
+{smem_decl_nl}  constexpr int kNodeShift = (kNodeW == 8) ? 3 : ((kNodeW == 16) ? 4 : 5);
   const int node_in_blk = (kNodesPerBlk == 1) ? 0 : (threadIdx.x >> kNodeShift);
   const int l_lane = threadIdx.x & (kNodeW - 1);
   const unsigned node_mask = (kNodeW == 8)
@@ -4824,8 +6639,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
       : ((kNodeW == 16) ? ((node_in_blk & 1) ? 0xffff0000u : 0x0000ffffu) : 0xffffffffu);
   const int64_t node_i = static_cast<int64_t>(blockIdx.x) * kNodesPerBlk + node_in_blk;
   if (node_i >= n_nodes) return;
-{hoisted_offs}  float* __restrict__ sm_node = sm_all[node_in_blk];
-{chr(10).join(body_lines)}
+{hoisted_offs}{smem_ptr_nl}{reg_decls_nl}{chr(10).join(body_lines)}
 }}
 """
         launch = f"""  {{
@@ -4842,15 +6656,23 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
         return ksrc, launch
 
     # Emit standalone general kernels & dispatch statements in exact topological plan order.
-    # Track the step currently cached in ctx->fp16_scratch_offset so consecutive GEMMs
-    # consuming the same activation skip redundant cast_f32_to_f16_vec launches.
+    # Track the step and producing eval op_id currently cached at offset 0 of
+    # ctx->fp16_scratch_offset so consecutive GEMMs consuming the same activation
+    # skip redundant casts AND record exact structured scratch producer dependencies.
     last_fp16_scratch_step: int | None = None
+    last_fp16_scratch_op: int | None = None
+
+    def _set_fp16_scratch_cache(step_id: int | None, producer_op: int | None) -> None:
+        nonlocal last_fp16_scratch_step, last_fp16_scratch_op
+        last_fp16_scratch_step = step_id
+        last_fp16_scratch_op = producer_op if step_id is not None else None
 
     for i, step in enumerate(plan.steps):
         if (
             (step.virtual and i not in force_materialize_steps)
             or i in uniform_constants
             or i in fused_dot_absorbed
+            or i in concat_gemm_elided
         ):
             continue
         if step.node.op in ("input", "constant"):
@@ -4873,11 +6695,40 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     if s is not None and s in dyn_slot_id
                 ]
                 if bm_f is not None
-                else []
+                else (
+                    [
+                        dyn_slot_id[s]
+                        for s in (
+                            edge_gemm_csr_match.edge_vec_step,
+                            edge_gemm_csr_match.dst_idx_step,
+                            edge_gemm_csr_match.dst_type_e_step,
+                            edge_gemm_csr_match.src_type_e_step,
+                        )
+                        if s is not None and s in dyn_slot_id
+                    ]
+                    if edge_gemm_csr_match is not None
+                    and edge_gemm_csr_match.fwd_scatter_step == i
+                    else []
+                )
             )
-            w_bm = [dyn_slot_id[i]] if i in dyn_slot_id else []
+            if edge_demat_match is not None and edge_demat_match.fwd_anchor_step == i:
+                w_bm = [
+                    dyn_slot_id[s]
+                    for s in edge_demat_match.fwd_scatter_steps
+                    if s in dyn_slot_id
+                ]
+                r_bm = [_static_key(s) for s in edge_demat_match.mutable_static_deps]
+            else:
+                w_bm = [dyn_slot_id[i]] if i in dyn_slot_id else []
             _add_eval(
-                bss_fwd_launch_by_step[i], i, i, w_bm, r_bm, force_lane0=True, cost=3
+                bss_fwd_launch_by_step[i],
+                i,
+                i,
+                w_bm,
+                r_bm,
+                force_lane0=True,
+                cost=3,
+                coalescing_barrier=True,
             )
             continue
         if i in bss_bwd_launch_by_step:
@@ -4904,18 +6755,40 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     if s is not None and s in dyn_slot_id
                 ]
             elif edge_demat_match is not None and edge_demat_match.edge_grad_step == i:
-                r_bm = (
-                    [dyn_slot_id[edge_demat_match.d_out_step]]
-                    if edge_demat_match.d_out_step is not None
-                    and edge_demat_match.d_out_step in dyn_slot_id
-                    else []
-                )
+                r_bm = [
+                    dyn_slot_id[d_s]
+                    for d_s in edge_demat_match.bwd_d_out_steps
+                    if d_s in dyn_slot_id
+                ] + [_static_key(s) for s in edge_demat_match.mutable_static_deps]
                 w_bm = []
+            elif (
+                edge_gemm_csr_match is not None
+                and edge_gemm_csr_match.edge_grad_step == i
+            ):
+                r_bm = [
+                    dyn_slot_id[s]
+                    for s in (
+                        edge_gemm_csr_match.d_out_step,
+                        edge_gemm_csr_match.edge_vec_step,
+                        edge_gemm_csr_match.dst_idx_step,
+                        edge_gemm_csr_match.dst_type_e_step,
+                        edge_gemm_csr_match.src_type_e_step,
+                    )
+                    if s is not None and s in dyn_slot_id
+                ]
+                w_bm = [dyn_slot_id[i]] if i in dyn_slot_id else []
             else:
                 r_bm = []
                 w_bm = []
             _add_eval(
-                bss_bwd_launch_by_step[i], i, i, w_bm, r_bm, force_lane0=True, cost=3
+                bss_bwd_launch_by_step[i],
+                i,
+                i,
+                w_bm,
+                r_bm,
+                force_lane0=True,
+                cost=3,
+                coalescing_barrier=True,
             )
             continue
         if i in bss_bwd_skip_steps or i in bss_absorbed:
@@ -4930,6 +6803,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     (),
                     force_lane0=True,
                     cost=3,
+                    coalescing_barrier=True,
                 )
                 continue
             if i == csr_match.bwd_grad_output_step:
@@ -4942,6 +6816,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     (dyn_slot_id[bwd_in_s],) if bwd_in_s in dyn_slot_id else (),
                     force_lane0=True,
                     cost=3,
+                    coalescing_barrier=True,
                 )
                 continue
             if i in csr_absorbed:
@@ -4954,9 +6829,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     if s is not None and s in dyn_slot_id
                 ]
                 w_mlp = [
-                    dyn_slot_id[s]
-                    if s in dyn_slot_id
-                    else ("static", static_offsets[s])
+                    dyn_slot_id[s] if s in dyn_slot_id else _static_key(s)
                     for s in (
                         mlp_match.dx_step,
                         mlp_match.atom_energy_step,
@@ -4973,6 +6846,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     uses_cublas=True,
                     force_lane0=True,
                     cost=4,
+                    coalescing_barrier=True,
                 )
                 continue
             if i in mlp_absorbed:
@@ -4994,7 +6868,11 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     and fe_r[1] is not None
                     and fe_r[1] not in dyn_slot_id
                 )
-                _add_eval(
+                nl_chunk_ok = (
+                    reg.region_id not in fused_dot_by_reg
+                    and reg.region_id not in fused_dot_epilogue
+                )
+                reg_op_id = _add_eval(
                     launch,
                     reg.steps[0],
                     reg.steps[-1],
@@ -5002,9 +6880,14 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 
                     r_r,
                     uses_cublas=uses_fp16_scr,
                     force_lane0=uses_fp16_scr or writes_static,
+                    chunk_sym=reg.sym_name if nl_chunk_ok else None,
+                    chunk_kind="normal" if nl_chunk_ok else "none",
+                    writes_scratch=uses_fp16_scr,
                 )
                 if uses_fp16_scr:
-                    last_fp16_scratch_step = fused_fp16_reg_step[reg.region_id][0]
+                    _set_fp16_scratch_cache(
+                        fused_fp16_reg_step[reg.region_id][0], reg_op_id
+                    )
             continue
 
         if i in row_dot_info:
@@ -5088,15 +6971,15 @@ __global__ void __launch_bounds__(256) {kname}(
             def _bbg_ptr(s_idx: int) -> str:
                 if s_idx in dyn_slot_id:
                     return f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[s_idx]}])"
-                if s_idx in mutable_static_steps:
-                    return f"reinterpret_cast<const {g_cty}*>(ctx->static_arena_mut + {static_offsets[s_idx]}ULL)"
                 return f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[s_idx]}ULL)"
 
             a_ptr_b = _bbg_ptr(bbg.a_step)
             b_ptr_b = _bbg_ptr(bbg.b_step)
             c_ptr_b = f"reinterpret_cast<{g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
             bbg_w_sl = [dyn_slot_id[i]]
-            bbg_r_sl = [dyn_slot_id[s] for s in (bbg.a_step, bbg.b_step) if s in dyn_slot_id]
+            bbg_r_sl = [
+                dyn_slot_id[s] for s in (bbg.a_step, bbg.b_step) if s in dyn_slot_id
+            ]
             use_lowp_bbg = (
                 use_lowp_gemm
                 and g_dtype == "float32"
@@ -5113,6 +6996,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     )
                 )
             )
+            bbg_writes_scratch = False
+            bbg_cache_step: int | None = None
             if use_lowp_bbg:
                 c_cuda_ty_b = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
                 c_ptr_lowp = (
@@ -5130,7 +7015,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_dyn + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr_b}, a16, total_dyn);\n"
                         )
-                        last_fp16_scratch_step = bbg.a_step
+                        bbg_writes_scratch = True
+                        bbg_cache_step = bbg.a_step
                     setup_b += f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);\n"
                 else:
                     a16_off, _ = fp16_weight_map[bbg.a_step]
@@ -5143,7 +7029,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_dyn + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr_b}, b16, total_dyn);\n"
                         )
-                        last_fp16_scratch_step = bbg.b_step
+                        bbg_writes_scratch = True
+                        bbg_cache_step = bbg.b_step
                 bbg_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
     if (B_g > 0) {{
@@ -5173,7 +7060,20 @@ __global__ void __launch_bounds__(256) {kname}(
           B_g, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
-            _add_eval(bbg_stmt, i, i, bbg_w_sl, bbg_r_sl, uses_cublas=True, cost=3)
+            bbg_op_id = _add_eval(
+                bbg_stmt,
+                i,
+                i,
+                bbg_w_sl,
+                bbg_r_sl,
+                uses_cublas=True,
+                cost=3,
+                chunk_sym=bbg.b_dim.sym,
+                chunk_kind="normal" if bbg.b_dim.sym is not None else "none",
+                writes_scratch=bbg_writes_scratch,
+            )
+            if bbg_writes_scratch:
+                _set_fp16_scratch_cache(bbg_cache_step, bbg_op_id)
             continue
 
         if i in run_grouped_gemms:
@@ -5208,9 +7108,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 else f"({rgg.m_dim.factor}LL * ctx->sym_extents[{sym_ids[rgg.m_dim.sym]}])"
             )
             a_ptr_r = f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[rgg.a_step]}])"
-            w_ptr_r = (
-                f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[rgg.w_step]}ULL)"
-            )
+            w_ptr_r = f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[rgg.w_step]}ULL)"
             c_ptr_r = f"reinterpret_cast<{g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
             rgg_w_sl = [dyn_slot_id[i]]
             rgg_r_sl = tuple(
@@ -5222,8 +7120,14 @@ __global__ void __launch_bounds__(256) {kname}(
             use_lowp_rgg = (
                 use_lowp_gemm
                 and g_dtype == "float32"
-                and (rgg.w_step in fp16_weight_map or rgg.w_step in mutable_static_steps)
+                and (
+                    rgg.w_step in fp16_weight_map or rgg.w_step in mutable_static_steps
+                )
             )
+            rgg_reads_scratch = False
+            rgg_writes_scratch = False
+            rgg_scratch_producer_op: int | None = None
+            rgg_cache_action: tuple[str, int | None] = ("keep", None)
             if use_lowp_rgg:
                 c_cuda_ty_r = lowp_cuda_ty if i in fp16_dyn_steps else "CUDA_R_32F"
                 c_ptr_lowp_r = (
@@ -5236,10 +7140,15 @@ __global__ void __launch_bounds__(256) {kname}(
                     setup_lines_r.append(
                         f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[rgg.a_step]}]);"
                     )
-                elif last_fp16_scratch_step == rgg.a_step and rgg.w_step not in mutable_static_steps:
+                elif (
+                    last_fp16_scratch_step == rgg.a_step
+                    and rgg.w_step not in mutable_static_steps
+                ):
                     setup_lines_r.append(
                         f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                     )
+                    rgg_reads_scratch = True
+                    rgg_scratch_producer_op = last_fp16_scratch_op
                 else:
                     setup_lines_r.append(
                         f"      const int64_t total_a = {rgg.b_total}LL * static_cast<int64_t>(M_g) * {k_g_val}LL;"
@@ -5250,13 +7159,14 @@ __global__ void __launch_bounds__(256) {kname}(
                     setup_lines_r.append(
                         f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr_r}, a16, total_a);"
                     )
+                    rgg_writes_scratch = True
                 if rgg.w_step in fp16_weight_map:
                     w16_off, _ = fp16_weight_map[rgg.w_step]
                     setup_lines_r.append(
                         f"      const {lowp_ty}* w16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {w16_off}ULL);"
                     )
-                    if rgg.a_step not in fp16_dyn_steps:
-                        last_fp16_scratch_step = rgg.a_step
+                    if rgg.a_step not in fp16_dyn_steps and not rgg_reads_scratch:
+                        rgg_cache_action = ("set", rgg.a_step)
                 else:
                     w_tot = int(plan.steps[rgg.w_step].node.spec.size)
                     if rgg.a_step in fp16_dyn_steps:
@@ -5271,7 +7181,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     setup_lines_r.append(
                         f"      {lowp_cast_kname}<<<static_cast<int>(({w_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({w_ptr_r}, w16, {w_tot}LL);"
                     )
-                    last_fp16_scratch_step = None
+                    rgg_writes_scratch = True
+                    rgg_cache_action = ("clear", None)
                 run_calls: list[str] = []
                 for start_b, run_len, src_idx in rgg.runs:
                     run_calls.append(
@@ -5309,7 +7220,24 @@ __global__ void __launch_bounds__(256) {kname}(
                     + "\n".join(run_calls_f)
                     + "\n    }\n  }"
                 )
-            _add_eval(rgg_stmt, i, i, rgg_w_sl, rgg_r_sl, uses_cublas=True, cost=3)
+            rgg_op_id = _add_eval(
+                rgg_stmt,
+                i,
+                i,
+                rgg_w_sl,
+                rgg_r_sl,
+                uses_cublas=True,
+                cost=3,
+                chunk_sym=rgg.m_dim.sym,
+                chunk_kind="normal" if rgg.m_dim.sym is not None else "none",
+                reads_scratch=rgg_reads_scratch,
+                writes_scratch=rgg_writes_scratch,
+                scratch_producer_op=rgg_scratch_producer_op,
+            )
+            if rgg_cache_action[0] == "set":
+                _set_fp16_scratch_cache(rgg_cache_action[1], rgg_op_id)
+            elif rgg_cache_action[0] == "clear":
+                _set_fp16_scratch_cache(None, None)
             continue
 
         if i in gemm_steps:
@@ -5341,18 +7269,24 @@ __global__ void __launch_bounds__(256) {kname}(
             step_is_f64 = step.node.spec.dtype == "float64"
             g_cty = "double" if step_is_f64 else "float"
             g_cuda_ty = "CUDA_R_64F" if step_is_f64 else "CUDA_R_32F"
-            g_alpha_lit = (
-                f"{alpha_val:.17e}" if step_is_f64 else f"{alpha_val:.9e}f"
-            )
+            g_alpha_lit = f"{alpha_val:.17e}" if step_is_f64 else f"{alpha_val:.9e}f"
             a_ptr = (
-                f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
-                if a_step in dyn_slot_id
-                else f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[a_step]}ULL)"
+                ""
+                if a_step in concat_gemm_elided
+                else (
+                    f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
+                    if a_step in dyn_slot_id
+                    else f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[a_step]}ULL)"
+                )
             )
             b_ptr = (
-                f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
-                if b_step in dyn_slot_id
-                else f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
+                ""
+                if b_step in concat_gemm_elided
+                else (
+                    f"reinterpret_cast<const {g_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                    if b_step in dyn_slot_id
+                    else f"reinterpret_cast<const {g_cty}*>(ctx->static_arena + {static_offsets[b_step]}ULL)"
+                )
             )
             c_is_f16 = (not step_is_f64) and (i in fp16_dyn_steps)
             if i in dyn_slot_id:
@@ -5364,7 +7298,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 gemm_w_sl: tuple[typing.Any, ...] = (dyn_slot_id[i],)
             else:
                 c_ptr = f"reinterpret_cast<{g_cty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
-                gemm_w_sl = (("static", static_offsets[i]),)
+                gemm_w_sl = (_static_key(i),)
             c_cuda_ty = lowp_cuda_ty if c_is_f16 else g_cuda_ty
             beta_val = (
                 ("1.0" if i in gemm_beta1_alias else "0.0")
@@ -5381,13 +7315,26 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
             )
             use_lowp_step = use_lowp_gemm and not step_is_f64
+            gemm_dyn_reads: list[int] = []
+            for ch_gr in step.inputs:
+                if ch_gr in concat_gemm_elided:
+                    for sub_gr, _, _ in concat_gemm_elided[ch_gr]:
+                        if sub_gr in dyn_slot_id:
+                            gemm_dyn_reads.append(dyn_slot_id[sub_gr])
+                elif ch_gr in dyn_slot_id:
+                    gemm_dyn_reads.append(dyn_slot_id[ch_gr])
             gemm_r_sl = tuple(
                 {
-                    *(dyn_slot_id[ch] for ch in step.inputs if ch in dyn_slot_id),
+                    *gemm_dyn_reads,
                     *_static_read_keys(step.inputs),
                     *([dyn_slot_id[i]] if i in gemm_beta1_alias else []),
                 }
             )
+            gemm_uses_cublas = True
+            gemm_reads_scratch = False
+            gemm_writes_scratch = False
+            gemm_scratch_producer_op: int | None = None
+            gemm_scratch_cache_action: tuple[str, int | None] = ("keep", None)
             if b_dim.is_static and b_dim.factor == 1 and not k_dim.is_static:
                 # Case 1b: Unbatched dynamic-K GEMM (training weight gradients A^T @ B).
                 assert k_dim.sym is not None
@@ -5399,20 +7346,372 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
                 lda_dynk = f"{m_g_val}" if trans_a else "K_g"
                 ldb_dynk = "K_g" if trans_b else f"{n_g_val}"
-                if use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
-                    last_fp16_scratch_step = None
-                    gemm_stmt = f"""  {{
+                if a_step in concat_gemm_elided or b_step in concat_gemm_elided:
+                    # Algebraic concat-GEMM split for Case 1b:
+                    #   concat(A_0, ...)^T @ B -> row slices of C (ldc = N)
+                    #   A^T @ concat(B_0, ...) -> col slices of C (ldc = N)
+                    beta_is_one = i in gemm_beta1_alias
+                    split_calls: list[str] = []
+                    any_cublas_sub = False
+                    if a_step in concat_gemm_elided:
+                        sub_specs_1b = [
+                            (sub_a, b_step, m_w, n_g_val, m_off * n_g_val)
+                            for sub_a, m_off, m_w in concat_gemm_elided[a_step]
+                        ]
+                    else:
+                        sub_specs_1b = [
+                            (a_step, sub_b, m_g_val, n_w, n_off)
+                            for sub_b, n_off, n_w in concat_gemm_elided[b_step]
+                        ]
+                    zero_full_c = (
+                        ""
+                        if beta_is_one
+                        else f"      cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);\n"
+                    )
+                    for sub_a_s, sub_b_s, sm_v, sn_v, c_off_el in sub_specs_1b:
+                        sa_lowp = sub_a_s in fp16_dyn_steps
+                        sb_lowp = sub_b_s in fp16_dyn_steps
+                        sa_ty = lowp_ty if sa_lowp else "float"
+                        sb_ty = lowp_ty if sb_lowp else "float"
+                        sa_p = (
+                            f"reinterpret_cast<const {sa_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[sub_a_s]}])"
+                            if sub_a_s in dyn_slot_id
+                            else f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[sub_a_s]}ULL)"
+                        )
+                        sb_p = (
+                            f"reinterpret_cast<const {sb_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[sub_b_s]}])"
+                            if sub_b_s in dyn_slot_id
+                            else f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[sub_b_s]}ULL)"
+                        )
+                        sc_p = f"(({c_ptr}) + {c_off_el}LL)"
+                        if sm_v <= 128 and sn_v <= 128 and (sm_v * sn_v) <= 8192:
+                            use_wmma_s = use_lowp_gemm and (
+                                (sm_v >= 16 and sn_v >= 16)
+                                or (sa_lowp and sb_lowp and sm_v >= 8 and sn_v >= 16)
+                                or (sa_lowp and sb_lowp and sn_v >= 8 and sm_v >= 16)
+                            )
+                            use_nr_s = (not use_wmma_s) and (
+                                (sm_v <= 32 and sn_v <= 16)
+                                or (sn_v <= 32 and sm_v <= 16)
+                                or (sm_v <= 64 and (sm_v % 4 == 0) and sn_v <= 8)
+                                or (sn_v <= 64 and (sn_v % 4 == 0) and sm_v <= 8)
+                            )
+                            if use_nr_s:
+                                uses_dynk_gemm_tn_narrow = True
+                                sw_nr = (sm_v < sn_v) and (
+                                    sn_v > 16 or (sn_v > 8 and sm_v <= 8)
+                                )
+                                nm_s, nn_s = (sn_v, sm_v) if sw_nr else (sm_v, sn_v)
+                                na_s, nb_s = (sb_p, sa_p) if sw_nr else (sa_p, sb_p)
+                                nta_s, ntb_s = (
+                                    (sb_ty, sa_ty) if sw_nr else (sa_ty, sb_ty)
+                                )
+                                ntr_s = 1 if sw_nr else 0
+                                max_m_s = 32 if nm_s <= 32 else 64
+                                max_n_s = 4 if nn_s <= 4 else (8 if nn_s <= 8 else 16)
+                                sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
+                                split_calls.append(
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + 255LL) / 256LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"        {prefix}dynk_gemm_tn_narrow<{nta_s}, {ntb_s}, {max_m_s}, {max_n_s}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(\n"
+                                    f"            {nm_s}, {nn_s}, K_g64, {alpha_val:.9e}f, {na_s}, {nb_s}, {sc_p}, {n_g_val}, split_k, 0, {ntr_s}); }}"
+                                )
+                            elif use_wmma_s:
+                                uses_dynk_gemm_tn_wmma = True
+                                bm_s = 16 if sm_v <= 16 else (32 if sm_v <= 32 else 64)
+                                bn_s = 16 if sn_v <= 16 else (32 if sn_v <= 32 else 64)
+                                gx_s = (sn_v + bn_s - 1) // bn_s
+                                gy_s = (sm_v + bm_s - 1) // bm_s
+                                gxy_s = max(1, gx_s * gy_s)
+                                # Small output tiles (<= 1024 floats = 4 KB) contend on L2
+                                # atomicAdd at 2*sm_count CTAs; cap split-K to 1*sm_count.
+                                sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
+                                split_calls.append(
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"        dim3 grid_dk({gx_s}u, {gy_s}u, static_cast<unsigned int>(split_k));\n"
+                                    f"        {prefix}dynk_gemm_tn_wmma<{lowp_ty}, {sa_ty}, {sb_ty}, {bm_s}, {bn_s}><<<grid_dk, 256, 0, stream>>>(\n"
+                                    f"            {sm_v}, {sn_v}, K_g64, {alpha_val:.9e}f, {sa_p}, {sb_p}, {sc_p}, {n_g_val}, split_k, 0); }}"
+                                )
+                            else:
+                                bm_s = 16 if sm_v <= 16 else (32 if sm_v <= 32 else 64)
+                                gx_s = (sn_v + 63) // 64
+                                gy_s = (sm_v + bm_s - 1) // bm_s
+                                gxy_s = max(1, gx_s * gy_s)
+                                uses_dynk_gemm_tn_64 = True
+                                sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
+                                split_calls.append(
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"        dim3 grid_dk({gx_s}u, {gy_s}u, static_cast<unsigned int>(split_k));\n"
+                                    f"        {prefix}dynk_gemm_tn_64x64<{sa_ty}, {sb_ty}, {bm_s}><<<grid_dk, 256, 0, stream>>>(\n"
+                                    f"            {sm_v}, {sn_v}, K_g64, {alpha_val:.9e}f, {sa_p}, {sb_p}, {sc_p}, {n_g_val}, split_k, 0); }}"
+                                )
+                        else:
+                            any_cublas_sub = True
+                            if (
+                                use_lowp_step
+                                and sub_a_s in dyn_slot_id
+                                and sub_b_s in dyn_slot_id
+                            ):
+                                st_lines: list[str] = [
+                                    "      { const int K_g = static_cast<int>(K_g64); const float alpha = "
+                                    + f"{alpha_val:.9e}f, beta = {beta_val};"
+                                ]
+                                if sa_lowp:
+                                    st_lines.append(
+                                        f"        const {lowp_ty}* a16 = {sa_p};"
+                                    )
+                                else:
+                                    st_lines.append(
+                                        f"        const int64_t total_a = K_g64 * {sm_v}LL;"
+                                    )
+                                    st_lines.append(
+                                        f"        {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                    )
+                                    st_lines.append(
+                                        f"        {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({sa_p}, a16, total_a);"
+                                    )
+                                if sb_lowp:
+                                    st_lines.append(
+                                        f"        const {lowp_ty}* b16 = {sb_p};"
+                                    )
+                                else:
+                                    st_lines.append(
+                                        f"        const int64_t total_b = K_g64 * {sn_v}LL;"
+                                    )
+                                    if sa_lowp:
+                                        st_lines.append(
+                                            f"        {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                        )
+                                    else:
+                                        st_lines.append(
+                                            "        const int64_t a16_al = (total_a + 127LL) & ~127LL;"
+                                        )
+                                        st_lines.append(
+                                            f"        {lowp_ty}* b16 = a16 + a16_al;"
+                                        )
+                                    st_lines.append(
+                                        f"        {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({sb_p}, b16, total_b);"
+                                    )
+                                if not (sa_lowp and sb_lowp):
+                                    gemm_writes_scratch = True
+                                    gemm_scratch_cache_action = ("clear", None)
+                                st_lines.append(
+                                    f"        cublasGemmEx(ctx->cublas, CUBLAS_OP_N, CUBLAS_OP_T, {sn_v}, {sm_v}, K_g,\n"
+                                    f"                     &alpha, b16, {lowp_cuda_ty}, {sn_v}, a16, {lowp_cuda_ty}, {sm_v},\n"
+                                    f"                     &beta, {sc_p}, CUDA_R_32F, {n_g_val},\n"
+                                    f"                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP); }}"
+                                )
+                                split_calls.append("\n".join(st_lines))
+                            else:
+                                split_calls.append(
+                                    f"      {{ const int K_g = static_cast<int>(K_g64); const float alpha = {alpha_val:.9e}f, beta = {beta_val};\n"
+                                    f"        cublasGemmEx(ctx->cublas, CUBLAS_OP_N, CUBLAS_OP_T, {sn_v}, {sm_v}, K_g,\n"
+                                    f"                     &alpha, {sb_p}, CUDA_R_32F, {sn_v}, {sa_p}, CUDA_R_32F, {sm_v},\n"
+                                    f"                     &beta, {sc_p}, CUDA_R_32F, {n_g_val},\n"
+                                    f"                     {compute_t}, CUBLAS_GEMM_DEFAULT); }}"
+                                )
+                    gemm_uses_cublas = any_cublas_sub
+                    gemm_stmt = (
+                        "  {\n"
+                        f"    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});\n"
+                        f"{zero_full_c}"
+                        "    if (K_g64 > 0) {\n"
+                        + "\n".join(split_calls)
+                        + "\n    }\n  }"
+                    )
+                else:
+                    use_splitk_tn = (
+                        not step_is_f64
+                        and trans_a
+                        and not trans_b
+                        and i not in fp16_dyn_steps
+                        and m_g_val <= 128
+                        and n_g_val <= 128
+                        and (m_g_val * n_g_val) <= 8192
+                    )
+                    a_is_lowp_dk = (not step_is_f64) and (a_step in fp16_dyn_steps)
+                    b_is_lowp_dk = (not step_is_f64) and (b_step in fp16_dyn_steps)
+                    ta_dk = lowp_ty if a_is_lowp_dk else "float"
+                    tb_dk = lowp_ty if b_is_lowp_dk else "float"
+                    a_ptr_dk = (
+                        f"reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
+                        if a_is_lowp_dk
+                        else a_ptr
+                    )
+                    b_ptr_dk = (
+                        f"reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                        if b_is_lowp_dk
+                        else b_ptr
+                    )
+                    if use_splitk_tn:
+                        # High-occupancy split-K dynamic-K GEMM for small/medium output
+                        # matrices (M, N <= 128): saturates all GPU SMs instead of cuBLAS's
+                        # low-CTA large-K path and reads BF16/FP16 activations directly
+                        # while accumulating into FP32.
+                        gemm_uses_cublas = False
+                        beta_is_one = i in gemm_beta1_alias
+                        zero_on_empty = (
+                            ""
+                            if beta_is_one
+                            else f"      cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);\n"
+                        )
+                        zero_before_split = (
+                            ""
+                            if beta_is_one
+                            else f"      if (split_k > 1) cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);\n"
+                        )
+                        wd_expr = "0" if beta_is_one else "(split_k == 1 ? 1 : 0)"
+                        use_wmma_dk = use_lowp_gemm and (
+                            (m_g_val >= 16 and n_g_val >= 16)
+                            or (
+                                a_is_lowp_dk
+                                and b_is_lowp_dk
+                                and m_g_val >= 8
+                                and n_g_val >= 16
+                            )
+                            or (
+                                a_is_lowp_dk
+                                and b_is_lowp_dk
+                                and n_g_val >= 8
+                                and m_g_val >= 16
+                            )
+                        )
+                        use_narrow_dk = (not use_wmma_dk) and (
+                            (m_g_val <= 32 and n_g_val <= 16)
+                            or (n_g_val <= 32 and m_g_val <= 16)
+                            or (m_g_val <= 64 and (m_g_val % 4 == 0) and n_g_val <= 8)
+                            or (n_g_val <= 64 and (n_g_val % 4 == 0) and m_g_val <= 8)
+                        )
+                        if use_narrow_dk:
+                            uses_dynk_gemm_tn_narrow = True
+                            swap_nr = (m_g_val < n_g_val) and (
+                                n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8)
+                            )
+                            nr_m, nr_n = (
+                                (n_g_val, m_g_val) if swap_nr else (m_g_val, n_g_val)
+                            )
+                            nr_a, nr_b = (
+                                (b_ptr_dk, a_ptr_dk)
+                                if swap_nr
+                                else (a_ptr_dk, b_ptr_dk)
+                            )
+                            nr_ta, nr_tb = (tb_dk, ta_dk) if swap_nr else (ta_dk, tb_dk)
+                            nr_tr = 1 if swap_nr else 0
+                            max_m_nr = 32 if nr_m <= 32 else 64
+                            max_n_nr = 4 if nr_n <= 4 else (8 if nr_n <= 8 else 16)
+                            sk_mult_nr = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_nr} * ctx->sm_count));
+      int split_k = static_cast<int>((K_g64 + 255LL) / 256LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+{zero_before_split}      {prefix}dynk_gemm_tn_narrow<{nr_ta}, {nr_tb}, {max_m_nr}, {max_n_nr}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(
+          {nr_m}, {nr_n}, K_g64, {alpha_val:.9e}f, {nr_a}, {nr_b}, {c_ptr},
+          {n_g_val}, split_k, {wd_expr}, {nr_tr});
+    }} else {{
+{zero_on_empty}    }}
+  }}"""
+                        elif use_wmma_dk:
+                            uses_dynk_gemm_tn_wmma = True
+                            bm_tk = (
+                                16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                            )
+                            bn_tk = (
+                                16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64)
+                            )
+                            gx_tk = (n_g_val + bn_tk - 1) // bn_tk
+                            gy_tk = (m_g_val + bm_tk - 1) // bm_tk
+                            gxy_tk = max(1, gx_tk * gy_tk)
+                            sk_mult_tk = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count) / {gxy_tk});
+      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+{zero_before_split}      dim3 grid_dk({gx_tk}u, {gy_tk}u, static_cast<unsigned int>(split_k));
+      {prefix}dynk_gemm_tn_wmma<{lowp_ty}, {ta_dk}, {tb_dk}, {bm_tk}, {bn_tk}><<<grid_dk, 256, 0, stream>>>(
+          {m_g_val}, {n_g_val}, K_g64, {alpha_val:.9e}f, {a_ptr_dk}, {b_ptr_dk}, {c_ptr},
+          {n_g_val}, split_k, {wd_expr});
+    }} else {{
+{zero_on_empty}    }}
+  }}"""
+                        else:
+                            bm_tk = (
+                                16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                            )
+                            gx_tk = (n_g_val + 63) // 64
+                            gy_tk = (m_g_val + bm_tk - 1) // bm_tk
+                            gxy_tk = max(1, gx_tk * gy_tk)
+                            uses_dynk_gemm_tn_64 = True
+                            sk_mult_tk = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count) / {gxy_tk});
+      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+{zero_before_split}      dim3 grid_dk({gx_tk}u, {gy_tk}u, static_cast<unsigned int>(split_k));
+      {prefix}dynk_gemm_tn_64x64<{ta_dk}, {tb_dk}, {bm_tk}><<<grid_dk, 256, 0, stream>>>(
+          {m_g_val}, {n_g_val}, K_g64, {alpha_val:.9e}f, {a_ptr_dk}, {b_ptr_dk}, {c_ptr},
+          {n_g_val}, split_k, {wd_expr});
+    }} else {{
+{zero_on_empty}    }}
+  }}"""
+                    elif (
+                        use_lowp_step
+                        and a_step in dyn_slot_id
+                        and b_step in dyn_slot_id
+                    ):
+                        dk_setup_1b: list[str] = []
+                        if a_is_lowp_dk:
+                            dk_setup_1b.append(
+                                f"      const {lowp_ty}* a16 = {a_ptr_dk};"
+                            )
+                        else:
+                            dk_setup_1b.append(
+                                f"      const int64_t total_a = static_cast<int64_t>(K_g) * {m_g_val}LL;"
+                            )
+                            dk_setup_1b.append(
+                                f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                            )
+                            dk_setup_1b.append(
+                                f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
+                            )
+                        if b_is_lowp_dk:
+                            dk_setup_1b.append(
+                                f"      const {lowp_ty}* b16 = {b_ptr_dk};"
+                            )
+                        else:
+                            dk_setup_1b.append(
+                                f"      const int64_t total_b = static_cast<int64_t>(K_g) * {n_g_val}LL;"
+                            )
+                            if a_is_lowp_dk:
+                                dk_setup_1b.append(
+                                    f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                                )
+                            else:
+                                dk_setup_1b.append(
+                                    "      const int64_t a16_al = (total_a + 127LL) & ~127LL;"
+                                )
+                                dk_setup_1b.append(
+                                    f"      {lowp_ty}* b16 = a16 + a16_al;"
+                                )
+                            dk_setup_1b.append(
+                                f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
+                            )
+                        if not (a_is_lowp_dk and b_is_lowp_dk):
+                            gemm_writes_scratch = True
+                            gemm_scratch_cache_action = ("clear", None)
+                        dk_setup_1b_str = "\n".join(dk_setup_1b) + "\n"
+                        gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
     if (K_g > 0) {{
       const float alpha = {alpha_val:.9e}f, beta = {beta_val};
-      const int64_t total_a = static_cast<int64_t>(K_g) * {m_g_val}LL;
-      const int64_t total_b = static_cast<int64_t>(K_g) * {n_g_val}LL;
-      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);
-      const int64_t a16_al = (total_a + 127LL) & ~127LL;
-      {lowp_ty}* b16 = a16 + a16_al;
-      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);
-      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);
-      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
+{dk_setup_1b_str}      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
                    &alpha, b16, {lowp_cuda_ty}, {ldb_dynk}, a16, {lowp_cuda_ty}, {lda_dynk},
                    &beta, {c_ptr}, CUDA_R_32F, {ldc_cm},
                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -5420,8 +7719,8 @@ __global__ void __launch_bounds__(256) {kname}(
       cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);
     }}
   }}"""
-                else:
-                    gemm_stmt = f"""  {{
+                    else:
+                        gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
     if (K_g > 0) {{
       const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
@@ -5445,20 +7744,181 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
                 lda_dynk = f"{m_g_val}" if trans_a else "K_g"
                 ldb_dynk = "K_g" if trans_b else f"{n_g_val}"
-                if use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
-                    last_fp16_scratch_step = None
+                use_splitk_batched_tn = (
+                    not step_is_f64
+                    and trans_a
+                    and not trans_b
+                    and i not in fp16_dyn_steps
+                    and m_g_val <= 128
+                    and n_g_val <= 128
+                    and (m_g_val * n_g_val) <= 8192
+                    and b_cnt * ((m_g_val + 63) // 64) * ((n_g_val + 63) // 64) <= 64
+                )
+                a_is_lowp_dkb = (not step_is_f64) and (a_step in fp16_dyn_steps)
+                b_is_lowp_dkb = (not step_is_f64) and (b_step in fp16_dyn_steps)
+                ta_dkb = lowp_ty if a_is_lowp_dkb else "float"
+                tb_dkb = lowp_ty if b_is_lowp_dkb else "float"
+                a_ptr_dkb = (
+                    f"reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
+                    if a_is_lowp_dkb
+                    else a_ptr
+                )
+                b_ptr_dkb = (
+                    f"reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                    if b_is_lowp_dkb
+                    else b_ptr
+                )
+                if use_splitk_batched_tn:
+                    # Low-batch strided dynamic-K GEMM: cuBLAS launches only B CTAs
+                    # (e.g. 4 or 9 CTAs on 170 SMs); split-K saturates the whole GPU
+                    # and reads BF16/FP16 activations directly while accumulating FP32.
+                    gemm_uses_cublas = False
+                    beta_is_one = i in gemm_beta1_alias
+                    tot_c_b = b_cnt * m_g_val * n_g_val
+                    zero_on_empty = (
+                        ""
+                        if beta_is_one
+                        else f"      cudaMemsetAsync({c_ptr}, 0, {tot_c_b}ULL * sizeof(float), stream);\n"
+                    )
+                    zero_before_split = (
+                        ""
+                        if beta_is_one
+                        else f"      if (split_k > 1) cudaMemsetAsync({c_ptr}, 0, {tot_c_b}ULL * sizeof(float), stream);\n"
+                    )
+                    wd_expr = "0" if beta_is_one else "(split_k == 1 ? 1 : 0)"
+                    use_wmma_dkb = use_lowp_gemm and (
+                        (m_g_val >= 16 and n_g_val >= 16)
+                        or (
+                            a_is_lowp_dkb
+                            and b_is_lowp_dkb
+                            and m_g_val >= 8
+                            and n_g_val >= 16
+                        )
+                        or (
+                            a_is_lowp_dkb
+                            and b_is_lowp_dkb
+                            and n_g_val >= 8
+                            and m_g_val >= 16
+                        )
+                    )
+                    use_narrow_dk = (not use_wmma_dkb) and (
+                        (m_g_val <= 32 and n_g_val <= 16)
+                        or (n_g_val <= 32 and m_g_val <= 16)
+                        or (m_g_val <= 64 and (m_g_val % 4 == 0) and n_g_val <= 8)
+                        or (n_g_val <= 64 and (n_g_val % 4 == 0) and m_g_val <= 8)
+                    )
+                    if use_narrow_dk:
+                        uses_dynk_gemm_tn_narrow = True
+                        swap_nr = (m_g_val < n_g_val) and (
+                            n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8)
+                        )
+                        nr_m, nr_n = (
+                            (n_g_val, m_g_val) if swap_nr else (m_g_val, n_g_val)
+                        )
+                        nr_a, nr_b = (
+                            (b_ptr_dkb, a_ptr_dkb)
+                            if swap_nr
+                            else (a_ptr_dkb, b_ptr_dkb)
+                        )
+                        nr_ta, nr_tb = (tb_dkb, ta_dkb) if swap_nr else (ta_dkb, tb_dkb)
+                        nr_tr = 1 if swap_nr else 0
+                        max_m_nrb = 32 if nr_m <= 32 else 64
+                        max_n_nrb = 4 if nr_n <= 4 else (8 if nr_n <= 8 else 16)
+                        gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, (2 * ctx->sm_count) / {b_cnt});
+      int split_k = static_cast<int>((K_g64 + 255LL) / 256LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+{zero_before_split}      {prefix}dynk_gemm_tn_narrow<{nr_ta}, {nr_tb}, {max_m_nrb}, {max_n_nrb}><<<static_cast<unsigned int>({b_cnt} * split_k), 256, 0, stream>>>(
+          {nr_m}, {nr_n}, K_g64, {alpha_val:.9e}f, {nr_a}, {nr_b}, {c_ptr},
+          {n_g_val}, split_k, {wd_expr}, {nr_tr});
+    }} else {{
+{zero_on_empty}    }}
+  }}"""
+                    elif use_wmma_dkb:
+                        uses_dynk_gemm_tn_wmma = True
+                        bm_tkb = 16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                        bn_tkb = 16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64)
+                        gx_tk = (n_g_val + bn_tkb - 1) // bn_tkb
+                        gy_tk = (m_g_val + bm_tkb - 1) // bm_tkb
+                        gxy_tk = max(1, gx_tk * gy_tk * b_cnt)
+                        gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, (2 * ctx->sm_count) / {gxy_tk});
+      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+{zero_before_split}      dim3 grid_dk({gx_tk}u, {gy_tk}u, static_cast<unsigned int>({b_cnt} * split_k));
+      {prefix}dynk_gemm_tn_wmma<{lowp_ty}, {ta_dkb}, {tb_dkb}, {bm_tkb}, {bn_tkb}><<<grid_dk, 256, 0, stream>>>(
+          {m_g_val}, {n_g_val}, K_g64, {alpha_val:.9e}f, {a_ptr_dkb}, {b_ptr_dkb}, {c_ptr},
+          {n_g_val}, split_k, {wd_expr});
+    }} else {{
+{zero_on_empty}    }}
+  }}"""
+                    else:
+                        bm_tkb = 16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                        gx_tk = (n_g_val + 63) // 64
+                        gy_tk = (m_g_val + bm_tkb - 1) // bm_tkb
+                        gxy_tk = max(1, gx_tk * gy_tk * b_cnt)
+                        uses_dynk_gemm_tn_64 = True
+                        gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, (2 * ctx->sm_count) / {gxy_tk});
+      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+{zero_before_split}      dim3 grid_dk({gx_tk}u, {gy_tk}u, static_cast<unsigned int>({b_cnt} * split_k));
+      {prefix}dynk_gemm_tn_64x64<{ta_dkb}, {tb_dkb}, {bm_tkb}><<<grid_dk, 256, 0, stream>>>(
+          {m_g_val}, {n_g_val}, K_g64, {alpha_val:.9e}f, {a_ptr_dkb}, {b_ptr_dkb}, {c_ptr},
+          {n_g_val}, split_k, {wd_expr});
+    }} else {{
+{zero_on_empty}    }}
+  }}"""
+                elif use_lowp_step and a_step in dyn_slot_id and b_step in dyn_slot_id:
+                    dk_setup_2b: list[str] = []
+                    if a_is_lowp_dkb:
+                        dk_setup_2b.append(f"      const {lowp_ty}* a16 = {a_ptr_dkb};")
+                    else:
+                        dk_setup_2b.append(
+                            f"      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(K_g) * {m_g_val}LL;"
+                        )
+                        dk_setup_2b.append(
+                            f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                        )
+                        dk_setup_2b.append(
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
+                        )
+                    if b_is_lowp_dkb:
+                        dk_setup_2b.append(f"      const {lowp_ty}* b16 = {b_ptr_dkb};")
+                    else:
+                        dk_setup_2b.append(
+                            f"      const int64_t total_b = {b_cnt}LL * static_cast<int64_t>(K_g) * {n_g_val}LL;"
+                        )
+                        if a_is_lowp_dkb:
+                            dk_setup_2b.append(
+                                f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                            )
+                        else:
+                            dk_setup_2b.append(
+                                "      const int64_t a16_al = (total_a + 127LL) & ~127LL;"
+                            )
+                            dk_setup_2b.append(f"      {lowp_ty}* b16 = a16 + a16_al;")
+                        dk_setup_2b.append(
+                            f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
+                        )
+                    if not (a_is_lowp_dkb and b_is_lowp_dkb):
+                        gemm_writes_scratch = True
+                        gemm_scratch_cache_action = ("clear", None)
+                    dk_setup_2b_str = "\n".join(dk_setup_2b) + "\n"
                     gemm_stmt = f"""  {{
     const int K_g = static_cast<int>({k_host_expr});
     if (K_g > 0) {{
       const float alpha = {alpha_val:.9e}f, beta = {beta_val};
-      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(K_g) * {m_g_val}LL;
-      const int64_t total_b = {b_cnt}LL * static_cast<int64_t>(K_g) * {n_g_val}LL;
-      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);
-      const int64_t a16_al = (total_a + 127LL) & ~127LL;
-      {lowp_ty}* b16 = a16 + a16_al;
-      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);
-      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);
-      cublasGemmStridedBatchedEx(
+{dk_setup_2b_str}      cublasGemmStridedBatchedEx(
           ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, {m_g_val}, K_g,
           &alpha,
           b16, {lowp_cuda_ty}, {ldb_dynk}, static_cast<long long>(K_g) * {n_g_val}LL,
@@ -5487,6 +7947,26 @@ __global__ void __launch_bounds__(256) {kname}(
       cudaMemsetAsync({c_ptr}, 0, {b_cnt * m_g_val * n_g_val}ULL * sizeof({g_cty}), stream);
     }}
   }}"""
+            elif (
+                b_dim.is_static
+                and b_dim.factor == 1
+                and m_dim.is_static
+                and n_dim.is_static
+                and k_dim.is_static
+            ):
+                # Case 1c: All-static GEMM (e.g. weight-space contractions) -> cublasGemmEx.
+                m_s = int(m_dim.factor)
+                n_s = int(n_dim.factor)
+                k_s = int(k_dim.factor)
+                lda_s = m_s if trans_a else k_s
+                ldb_s = k_s if trans_b else n_s
+                gemm_stmt = f"""  {{
+    const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
+    cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_s}, {m_s}, {k_s},
+                 &alpha, {b_ptr}, {g_cuda_ty}, {ldb_s}, {a_ptr}, {g_cuda_ty}, {lda_s},
+                 &beta, {c_ptr}, {g_cuda_ty}, {n_s},
+                 {compute_t}, CUBLAS_GEMM_DEFAULT);
+  }}"""
             elif b_dim.is_static and b_dim.factor == 1:
                 assert m_dim.sym is not None
                 m_host_expr = (
@@ -5497,7 +7977,84 @@ __global__ void __launch_bounds__(256) {kname}(
                 lda_expr = (
                     f"static_cast<int>({m_host_expr})" if trans_a else f"{k_g_val}"
                 )
-                if (
+                if a_step in concat_gemm_elided:
+                    # Algebraic concat-GEMM split for Case 1:
+                    #   concat(A_0, A_1) @ W = A_0 @ W[:K_0, :] + A_1 @ W[K_0:, :]
+                    c1_slices = concat_gemm_elided[a_step]
+                    use_lowp_c1s = use_lowp_step and (
+                        b_step in fp16_weight_map or b_step in mutable_static_steps
+                    )
+                    c1_lines: list[str] = []
+                    if use_lowp_c1s:
+                        if b_step in fp16_weight_map:
+                            b16_off, _ = fp16_weight_map[b_step]
+                            c1_lines.append(
+                                f"      const {lowp_ty}* b16_base = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);"
+                            )
+                            b16_scr_pad = 0
+                        else:
+                            b_tot = int(plan.steps[b_step].node.spec.size)
+                            b16_scr_pad = (b_tot + 127) & ~127
+                            c1_lines.append(
+                                f"      {lowp_ty}* b16_base = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
+                            )
+                            c1_lines.append(
+                                f"      {lowp_cast_kname}<<<static_cast<int>(({b_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16_base, {b_tot}LL);"
+                            )
+                            gemm_writes_scratch = True
+                            gemm_scratch_cache_action = ("clear", None)
+                        for j_sl, (sub_a, k_off, k_w) in enumerate(c1_slices):
+                            sub_beta_lit = beta_val if j_sl == 0 else "1.0f"
+                            b_off_el = k_off if trans_b else k_off * n_g_val
+                            if sub_a in fp16_dyn_steps:
+                                a16_s = f"      const {lowp_ty}* a16_{j_sl} = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[sub_a]}]);"
+                            else:
+                                sa_f_p = f"reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[sub_a]}])"
+                                a16_dst = (
+                                    f"b16_base + {b16_scr_pad}LL"
+                                    if b16_scr_pad > 0
+                                    else f"reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset)"
+                                )
+                                a16_s = (
+                                    f"      {lowp_ty}* a16_{j_sl} = {a16_dst};\n"
+                                    f"      const int64_t total_a_{j_sl} = static_cast<int64_t>(M_g) * {k_w}LL;\n"
+                                    f"      {lowp_cast_kname}<<<static_cast<int>((total_a_{j_sl} + 1023LL) / 1024LL), 256, 0, stream>>>({sa_f_p}, a16_{j_sl}, total_a_{j_sl});"
+                                )
+                                gemm_writes_scratch = True
+                                gemm_scratch_cache_action = ("clear", None)
+                            c1_lines.append(a16_s)
+                            c1_lines.append(
+                                f"      const float beta_{j_sl} = {sub_beta_lit};"
+                            )
+                            c1_lines.append(
+                                f"      cublasGemmEx(ctx->cublas, {op_b_cm}, CUBLAS_OP_N, {n_g_val}, M_g, {k_w},\n"
+                                f"                   &alpha, b16_base + {b_off_el}LL, {lowp_cuda_ty}, {ldb_cm}, a16_{j_sl}, {lowp_cuda_ty}, {k_w},\n"
+                                f"                   &beta_{j_sl}, {c_ptr}, {c_cuda_ty}, {ldc_cm},\n"
+                                f"                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);"
+                            )
+                    else:
+                        for j_sl, (sub_a, k_off, k_w) in enumerate(c1_slices):
+                            sub_beta_lit = beta_val if j_sl == 0 else "1.0f"
+                            b_off_el = k_off if trans_b else k_off * n_g_val
+                            sa_f_p = f"reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[sub_a]}])"
+                            c1_lines.append(
+                                f"      const float beta_{j_sl} = {sub_beta_lit};"
+                            )
+                            c1_lines.append(
+                                f"      cublasGemmEx(ctx->cublas, {op_b_cm}, CUBLAS_OP_N, {n_g_val}, M_g, {k_w},\n"
+                                f"                   &alpha, ({b_ptr}) + {b_off_el}LL, CUDA_R_32F, {ldb_cm}, {sa_f_p}, CUDA_R_32F, {k_w},\n"
+                                f"                   &beta_{j_sl}, {c_ptr}, CUDA_R_32F, {ldc_cm},\n"
+                                f"                   {compute_t}, CUBLAS_GEMM_DEFAULT);"
+                            )
+                    gemm_stmt = (
+                        "  {\n"
+                        f"    const int M_g = static_cast<int>({m_host_expr});\n"
+                        "    if (M_g > 0) {\n"
+                        f"      const float alpha = {alpha_val:.9e}f;\n"
+                        + "\n".join(c1_lines)
+                        + "\n    }\n  }"
+                    )
+                elif (
                     use_lowp_step
                     and (b_step in fp16_weight_map or b_step in mutable_static_steps)
                     and a_step in dyn_slot_id
@@ -5509,14 +8066,16 @@ __global__ void __launch_bounds__(256) {kname}(
                             a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
                         elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
                             a16_setup = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
-                            last_fp16_scratch_step = a_step
+                            gemm_reads_scratch = True
+                            gemm_scratch_producer_op = last_fp16_scratch_op
                         else:
                             a16_setup = (
                                 f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                                 f"      const int64_t total_a = static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
                                 f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
                             )
-                            last_fp16_scratch_step = a_step
+                            gemm_writes_scratch = True
+                            gemm_scratch_cache_action = ("set", a_step)
                         b16_setup = f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->fp16_weights_arena + {b16_off}ULL);\n"
                     else:
                         b_tot = int(plan.steps[b_step].node.spec.size)
@@ -5537,7 +8096,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                 f"      {lowp_ty}* b16 = a16 + a16_al;\n"
                                 f"      {lowp_cast_kname}<<<static_cast<int>(({b_tot}LL + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, {b_tot}LL);\n"
                             )
-                        last_fp16_scratch_step = None
+                        gemm_writes_scratch = True
+                        gemm_scratch_cache_action = ("clear", None)
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
@@ -5581,14 +8141,16 @@ __global__ void __launch_bounds__(256) {kname}(
                         a16_setup_b2 = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);\n"
                     elif i in fused_fp16_gemms or last_fp16_scratch_step == a_step:
                         a16_setup_b2 = f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
-                        last_fp16_scratch_step = a_step
+                        gemm_reads_scratch = True
+                        gemm_scratch_producer_op = last_fp16_scratch_op
                     else:
                         a16_setup_b2 = (
                             f"      const int64_t total_a = {b_cnt}LL * static_cast<int64_t>(M_g) * {k_g_val}LL;\n"
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);\n"
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);\n"
                         )
-                        last_fp16_scratch_step = a_step
+                        gemm_writes_scratch = True
+                        gemm_scratch_cache_action = ("set", a_step)
                     gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
@@ -5661,31 +8223,45 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"      const {lowp_ty}* a16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}]);"
                         )
                     elif a_in_scratch:
-                        ab_setup_lines.append(f"      const int64_t total_a = {a_tot_expr};")
+                        ab_setup_lines.append(
+                            f"      const int64_t total_a = {a_tot_expr};"
+                        )
                         ab_setup_lines.append(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
+                        gemm_reads_scratch = True
+                        gemm_scratch_producer_op = last_fp16_scratch_op
                     else:
-                        ab_setup_lines.append(f"      const int64_t total_a = {a_tot_expr};")
+                        ab_setup_lines.append(
+                            f"      const int64_t total_a = {a_tot_expr};"
+                        )
                         ab_setup_lines.append(
                             f"      {lowp_ty}* a16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                         )
                         ab_setup_lines.append(
                             f"      {lowp_cast_kname}<<<static_cast<int>((total_a + 1023LL) / 1024LL), 256, 0, stream>>>({a_ptr}, a16, total_a);"
                         )
+                        gemm_writes_scratch = True
                     if b_is_f16:
                         ab_setup_lines.append(
                             f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}]);"
                         )
-                        if not a_is_f16 and not a_is_niw:
-                            last_fp16_scratch_step = a_step
+                        if not a_is_f16:
+                            if a_is_niw:
+                                gemm_scratch_cache_action = ("clear", None)
+                            elif not a_in_scratch:
+                                gemm_scratch_cache_action = ("set", a_step)
                     else:
-                        ab_setup_lines.append(f"      const int64_t total_b = {b_tot_expr};")
+                        ab_setup_lines.append(
+                            f"      const int64_t total_b = {b_tot_expr};"
+                        )
                         if a_is_f16:
                             if not b_is_niw and last_fp16_scratch_step == b_step:
                                 ab_setup_lines.append(
                                     f"      const {lowp_ty}* b16 = reinterpret_cast<const {lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
                                 )
+                                gemm_reads_scratch = True
+                                gemm_scratch_producer_op = last_fp16_scratch_op
                             else:
                                 ab_setup_lines.append(
                                     f"      {lowp_ty}* b16 = reinterpret_cast<{lowp_ty}*>(ctx->dynamic_arena + ctx->fp16_scratch_offset);"
@@ -5693,8 +8269,14 @@ __global__ void __launch_bounds__(256) {kname}(
                                 ab_setup_lines.append(
                                     f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                                 )
-                            last_fp16_scratch_step = None if b_is_niw else b_step
+                                gemm_writes_scratch = True
+                                gemm_scratch_cache_action = (
+                                    ("clear", None) if b_is_niw else ("set", b_step)
+                                )
                         else:
+                            # Simultaneous read+write when a_in_scratch=True:
+                            # a16 reads the prior scratch value at offset 0 while
+                            # b16 casts into a disjoint upper slice of scratch.
                             ab_setup_lines.append(
                                 "      const int64_t a16_aligned = (total_a + 127LL) & ~127LL;"
                             )
@@ -5704,7 +8286,11 @@ __global__ void __launch_bounds__(256) {kname}(
                             ab_setup_lines.append(
                                 f"      {lowp_cast_kname}<<<static_cast<int>((total_b + 1023LL) / 1024LL), 256, 0, stream>>>({b_ptr}, b16, total_b);"
                             )
-                            last_fp16_scratch_step = None if a_is_niw else a_step
+                            gemm_writes_scratch = True
+                            if a_is_niw:
+                                gemm_scratch_cache_action = ("clear", None)
+                            elif not a_in_scratch:
+                                gemm_scratch_cache_action = ("set", a_step)
                     ab_setup_str = "\n".join(ab_setup_lines) + "\n"
                     gemm_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
@@ -5735,7 +8321,70 @@ __global__ void __launch_bounds__(256) {kname}(
           B_g, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
-            _add_eval(gemm_stmt, i, i, gemm_w_sl, gemm_r_sl, uses_cublas=True, cost=3)
+            gemm_chunk_sym: str | None = None
+            gemm_chunk_kind = "none"
+            gemm_pre_zero = ""
+            gemm_chunk_stmt = ""
+            if b_dim.is_static and not k_dim.is_static:
+                if i not in dyn_slot_id and k_dim.sym is not None:
+                    gemm_chunk_sym = k_dim.sym
+                    gemm_chunk_kind = "accum"
+                    tot_c_chk = int(b_dim.factor) * int(m_dim.factor) * n_g_val
+                    if i not in gemm_beta1_alias:
+                        gemm_pre_zero = f"  cudaMemsetAsync({c_ptr}, 0, {tot_c_chk}ULL * sizeof({g_cty}), stream);"
+                    # Strip per-chunk zeroing and switch to accumulation (write_direct=0 / beta=1).
+                    c_lines_dk: list[str] = []
+                    for ln_dk in gemm_stmt.splitlines():
+                        if f"cudaMemsetAsync({c_ptr}," in ln_dk:
+                            continue
+                        ln_dk = ln_dk.replace("(split_k == 1 ? 1 : 0)", "0")
+                        ln_dk = ln_dk.replace("beta = 0.0f;", "beta = 1.0f;")
+                        ln_dk = ln_dk.replace("beta = 0.0;", "beta = 1.0;")
+                        c_lines_dk.append(ln_dk)
+                    gemm_chunk_stmt = "\n".join(c_lines_dk)
+            elif b_dim.is_static and k_dim.is_static:
+                if m_dim.sym is not None:
+                    gemm_chunk_sym = m_dim.sym
+                    gemm_chunk_kind = "normal"
+            elif not b_dim.is_static and b_dim.sym is not None:
+                gemm_chunk_sym = b_dim.sym
+                gemm_chunk_kind = "normal"
+            is_load_time_gemm = (
+                (not is_dynamic_step[i])
+                and (not depends_on_dyn_input[i])
+                and gemm_chunk_kind == "none"
+            )
+            if is_load_time_gemm:
+                # Purely weight-only static GEMMs (e.g. type-pair embedding MLPs)
+                # must execute in load_time_stmts in topological order BEFORE any
+                # downstream load-time static kernels consume their outputs, and
+                # doing so eliminates redundant GEMM launches from every eval step!
+                if gemm_uses_cublas:
+                    load_time_stmts.append("  cublasSetStream(ctx->cublas, 0);")
+                load_time_stmts.append(gemm_stmt)
+                if gemm_scratch_cache_action[0] == "clear":
+                    _set_fp16_scratch_cache(None, None)
+                continue
+            gemm_op_id = _add_eval(
+                gemm_stmt,
+                i,
+                i,
+                gemm_w_sl,
+                gemm_r_sl,
+                uses_cublas=gemm_uses_cublas,
+                cost=3,
+                chunk_sym=gemm_chunk_sym,
+                chunk_kind=gemm_chunk_kind,
+                pre_zero_stmt=gemm_pre_zero,
+                chunk_stmt=gemm_chunk_stmt,
+                reads_scratch=gemm_reads_scratch,
+                writes_scratch=gemm_writes_scratch,
+                scratch_producer_op=gemm_scratch_producer_op,
+            )
+            if gemm_scratch_cache_action[0] == "set":
+                _set_fp16_scratch_cache(gemm_scratch_cache_action[1], gemm_op_id)
+            elif gemm_scratch_cache_action[0] == "clear":
+                _set_fp16_scratch_cache(None, None)
             continue
 
         # Standalone step (including fast warp/block-parallel scalar FP64 reduce!).
@@ -5818,11 +8467,7 @@ __global__ void __launch_bounds__(256) {kname}(
 }}
 """)
             cnt_expr = f"({src_total.factor}LL * ctx->sym_extents[{sid}])"
-            sr_w = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (("static", static_offsets[i]),)
-            )
+            sr_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             sr_r = tuple(
                 {
                     *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
@@ -5871,12 +8516,16 @@ __global__ void __launch_bounds__(256) {kname}(
             )
             if use_large_linalg:
                 uses_cusolver = True
-                if not any("gc_cuda_cusolver_batched_cholesky" in kd for kd in kernel_defs):
+                if not any(
+                    "gc_cuda_cusolver_batched_cholesky" in kd for kd in kernel_defs
+                ):
                     from .linalg_codegen import CUDA_CUSOLVER_HELPERS
 
                     kernel_defs.append(CUDA_CUSOLVER_HELPERS)
             else:
-                if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
+                if not any(
+                    "gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs
+                ):
                     from .linalg_codegen import CUDA_LINALG_HELPERS
 
                     kernel_defs.append(CUDA_LINALG_HELPERS)
@@ -5901,12 +8550,8 @@ __global__ void __launch_bounds__(256) {kname}(
                 if ch in dyn_slot_id:
                     r_slots.append(dyn_slot_id[ch])
                 elif ch in static_offsets:
-                    r_slots.append(("static", static_offsets[ch]))
-            w_slots = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (("static", static_offsets[i]),)
-            )
+                    r_slots.append(_static_key(ch))
+            w_slots = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             if use_large_linalg:
                 if node.op == "cholesky":
                     call_stmt = (
@@ -5963,6 +8608,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     w_slots,
                     tuple(r_slots),
                     force_lane0=True,
+                    coalescing_barrier=True,
                 )
                 continue
             if node.op == "cholesky":
@@ -6012,6 +8658,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 w_slots,
                 tuple(r_slots),
                 force_lane0=(i not in dyn_slot_id),
+                coalescing_barrier=True,
             )
             continue
 
@@ -6047,13 +8694,9 @@ __global__ void __launch_bounds__(256) {kname}(
             r_slots_p = (
                 (dyn_slot_id[key_step],)
                 if key_step in dyn_slot_id
-                else (("static", static_offsets[key_step]),)
+                else (_static_key(key_step),)
             )
-            w_slots_p = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (("static", static_offsets[i]),)
-            )
+            w_slots_p = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             _add_eval(
                 f"""  {{
     const int64_t cnt = {cnt_expr};
@@ -6125,15 +8768,11 @@ __global__ void __launch_bounds__(256) {kname}(
                 else f"reinterpret_cast<{ty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
             )
             r_slots_c = tuple(
-                dyn_slot_id[ch] if ch in dyn_slot_id else ("static", static_offsets[ch])
+                dyn_slot_id[ch] if ch in dyn_slot_id else _static_key(ch)
                 for ch in step.inputs
                 if ch in dyn_slot_id or ch in static_offsets
             )
-            w_slots_c = (
-                (dyn_slot_id[i],)
-                if i in dyn_slot_id
-                else (("static", static_offsets[i]),)
-            )
+            w_slots_c = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
             if use_im2col_gemm:
                 uses_conv_gemm = True
                 if not any("gc_cuda_conv_nd_gemm" in kd for kd in kernel_defs):
@@ -6164,6 +8803,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     w_slots_c,
                     r_slots_c,
                     force_lane0=True,
+                    coalescing_barrier=True,
                 )
             else:
                 if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
@@ -6288,7 +8928,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=tmp_sc,
                     preamble=pre_sc,
                 )
@@ -6341,12 +8981,57 @@ __global__ void __launch_bounds__(256) {kname}(
                 if is_max
                 else f"atomicAdd({dst_ptr_dev} + dst_flat, {val_sc});"
             )
-            kernel_defs.append(f"""
+            use_smem_small_table_sc = (
+                (not is_max)
+                and (not can_csr_seg)
+                and dtype == "float32"
+                and dst_total.sym is None
+                and 1 <= int(dst_total.factor) <= 4096
+            )
+            if use_smem_small_table_sc:
+                # Block-SMEM pre-reduction for small static destination tables (e.g.
+                # embedding/categorical parameter gradients): eliminates global atomicAdd
+                # contention across large dynamic source counts while preserving exact
+                # bounds checks inside the grid-stride loop.
+                d_table_sz = int(dst_total.factor)
+                guarded_bchk = " ".join(
+                    b.replace("return;", "{ sc_ok = false; }") for b in bounds_checks
+                )
+                kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {kname}(
     int64_t src_count,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  __shared__ float sm_dst[{d_table_sz}];
+  for (int k = threadIdx.x; k < {d_table_sz}; k += 256) sm_dst[k] = 0.0f;
+  __syncthreads();
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < src_count; idx += stride) {{
+    {chr(10).join("    " + p for p in pre_sc)}
+    bool sc_ok = true;
+    {guarded_bchk}
+    if (sc_ok) {{
+      const int64_t dst_flat = {dst_flat};
+      atomicAdd(sm_dst + dst_flat, {val_sc});
+    }}
+  }}
+  __syncthreads();
+  for (int k = threadIdx.x; k < {d_table_sz}; k += 256) {{
+    const float v_sm = sm_dst[k];
+    if (v_sm != 0.0f) atomicAdd(({dst_ptr_dev}) + k, v_sm);
+  }}
+}}
+""")
+            else:
+                kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t src_count,
+    const int32_t* __restrict__ d_skip_flag,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_skip_flag != nullptr && *d_skip_flag != 0) return;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= src_count) return;
   {chr(10).join("  " + p for p in pre_sc)}
@@ -6374,7 +9059,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=tmp_init,
                     preamble=pre_init,
                 )
@@ -6405,7 +9090,172 @@ __global__ void __launch_bounds__(256) {init_kname}(
                 if dst_total.sym is None
                 else f"({dst_total.factor}LL * ctx->sym_extents[{sym_ids[dst_total.sym]}])"
             )
+            # Coalesced 32-row x 32-col segmented scatter-add kernel for wide
+            # (W >= 16) dynamic scatters: eliminates uncoalesced atomics, handles
+            # both sorted (single-dst block reduction -> 32x fewer atomics!) and
+            # unsorted/boundary runs (4-row warp-coalesced mini-segments), and runs
+            # inside chunked loops with zero full-N CSR scans or fallback launches.
+            can_seg_rscatter = (
+                (not is_max)
+                and dtype == "float32"
+                and len(maps) == 1
+                and tuple(node.attrs["axes"]) == (0,)
+                and src_sym
+                and src_sym[0].sym is not None
+                and int(src_sym[0].factor) == 1
+                and all(d.is_static for d in src_sym[1:])
+                and dst_sym
+                and dst_sym[0].sym is not None
+                and int(dst_sym[0].factor) == 1
+                and all(d.is_static for d in dst_sym[1:])
+                and dst_sym[0].sym != src_sym[0].sym
+                and int(src_total.factor) == int(dst_total.factor)
+                and int(src_total.factor) >= 16
+            )
+            seg_kname = f"{prefix}step_{i}_rscatter_seg"
+            seg_launch_code = ""
+            if can_seg_rscatter:
+                w_seg = int(src_total.factor)
+                src_sid_seg = sym_ids[src_sym[0].sym]
+                dst_sid_seg = sym_ids[dst_sym[0].sym]
+                pre_seg_m: list[str] = []
+                tmp_seg_m = [0]
+                m_rd_seg = _emit_device_read_expr(
+                    maps[0],
+                    "e_ld",
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=None,
+                    node_var=None,
+                    node_sym=None,
+                    node_invariant_widths=node_invariant_widths,
+                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                    lowp_is_bf16=use_bf16_gemm,
+                    tmp_counter=tmp_seg_m,
+                    preamble=pre_seg_m,
+                )
+                pre_seg_v: list[str] = []
+                tmp_seg_v = [0]
+                val_seg = _emit_device_read_expr(
+                    src_step,
+                    "idx",
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=None,
+                    node_var=None,
+                    node_sym=None,
+                    node_invariant_widths=node_invariant_widths,
+                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                    lowp_is_bf16=use_bf16_gemm,
+                    tmp_counter=tmp_seg_v,
+                    preamble=pre_seg_v,
+                )
+                pre_seg_m_code = "\n    ".join(pre_seg_m)
+                pre_seg_v_code = "\n      ".join(pre_seg_v)
+                kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {seg_kname}(
+    int64_t n_edges,
+    int64_t n_dst_rows,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  constexpr int64_t kW = {w_seg}LL;
+  __shared__ int64_t sm_dst[32];
+  __shared__ float sm_red[8][33];
+  const int64_t e_base = static_cast<int64_t>(blockIdx.x) * 32LL;
+  const int64_t c0 = static_cast<int64_t>(blockIdx.y) * 32LL;
+  const int n_e = static_cast<int>((n_edges - e_base < 32LL) ? (n_edges - e_base) : 32LL);
+  if (n_e <= 0) return;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  if (tid < 32) {{
+    if (tid < n_e) {{
+      const int64_t e_ld = e_base + tid;
+      {pre_seg_m_code}
+      sm_dst[tid] = {m_rd_seg};
+    }} else {{
+      sm_dst[tid] = -1LL;
+    }}
+  }}
+  __syncthreads();
+  const int64_t col = c0 + lane;
+  const bool col_ok = (col < kW);
+  const int64_t d0 = sm_dst[0];
+  bool single_dst = (d0 >= 0LL && d0 < n_dst_rows);
+  if (single_dst) {{
+    for (int r = 1; r < n_e; ++r) {{
+      if (sm_dst[r] != d0) {{ single_dst = false; break; }}
+    }}
+  }}
+  if (single_dst) {{
+    float acc = 0.0f;
+    if (col_ok) {{
+      for (int r = warp_id; r < n_e; r += 8) {{
+        const int64_t idx = (e_base + r) * kW + col;
+        {pre_seg_v_code}
+        acc += {val_seg};
+      }}
+    }}
+    sm_red[warp_id][lane] = acc;
+    __syncthreads();
+    if (warp_id == 0 && col_ok) {{
+      float sum = sm_red[0][lane] + sm_red[1][lane] + sm_red[2][lane] + sm_red[3][lane]
+                + sm_red[4][lane] + sm_red[5][lane] + sm_red[6][lane] + sm_red[7][lane];
+      atomicAdd(({dst_ptr_dev}) + d0 * kW + col, sum);
+    }}
+  }} else if (col_ok) {{
+    const int r_beg = warp_id * 4;
+    const int r_end = (r_beg + 4 < n_e) ? (r_beg + 4) : n_e;
+    int64_t cur_d = -1LL;
+    float acc = 0.0f;
+    for (int r = r_beg; r < r_end; ++r) {{
+      const int64_t d = sm_dst[r];
+      if (d < 0LL || d >= n_dst_rows) continue;
+      const int64_t idx = (e_base + r) * kW + col;
+      {pre_seg_v_code}
+      const float v_e = {val_seg};
+      if (d == cur_d) {{
+        acc += v_e;
+      }} else {{
+        if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
+        cur_d = d;
+        acc = v_e;
+      }}
+    }}
+    if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
+  }}
+}}
+""")
+                seg_launch_code = (
+                    f"      const int64_t n_seg_e = ctx->sym_extents[{src_sid_seg}];\n"
+                    f"      const int64_t n_seg_d = ctx->sym_extents[{dst_sid_seg}];\n"
+                    f"      if (n_seg_e > 0 && n_seg_d > 0) {{\n"
+                    f"        dim3 grid_seg(static_cast<unsigned int>((n_seg_e + 31LL) / 32LL), {(w_seg + 31) // 32}u);\n"
+                    f"        {seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});\n"
+                    f"      }}"
+                )
             if can_csr_seg:
+                can_auto_csr_step = (
+                    (not is_max)
+                    and dst_idx_in_step is not None
+                    and dst_idx_in_step in dyn_slot_id
+                )
+                if can_auto_csr_step:
+                    uses_auto_csr = True
+                    auto_csr_dst_idx_slot = dyn_slot_id[dst_idx_in_step]
                 w_sc = int(src_total.factor)
                 pre_csr_val: list[str] = []
                 tmp_csr = [0]
@@ -6425,7 +9275,7 @@ __global__ void __launch_bounds__(256) {init_kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=tmp_csr,
                     preamble=pre_csr_val,
                 )
@@ -6448,7 +9298,7 @@ __global__ void __launch_bounds__(256) {init_kname}(
                         node_sym=None,
                         node_invariant_widths=node_invariant_widths,
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                        lowp_is_bf16=use_bf16_gemm,
                         tmp_counter=tmp_ci,
                         preamble=pre_csr_init,
                     )
@@ -6484,9 +9334,14 @@ __global__ void __launch_bounds__(256) {init_kname}(
 __global__ void __launch_bounds__(256) {csr_kname}(
     int32_t n_nodes,
     const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_csr_valid,
+    int32_t edge_beg,
+    int32_t edge_end,
+    int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -6494,8 +9349,15 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   if (row >= n_nodes) return;
   const int col = {col_expr};
   const int eg = {eg_expr};
-  const int32_t beg = __ldg(d_row_ptr + row);
-  const int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t beg = __ldg(d_row_ptr + row);
+  int32_t end = __ldg(d_row_ptr + row + 1);
+  if (accum_only) {{
+    if (beg < edge_beg) beg = edge_beg;
+    if (end > edge_end) end = edge_end;
+    if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }}
   {ty} acc = {_zero(dtype)};
   {lane_guard}for (int32_t e = beg + eg; e < end; e += {k_sub_w}) {{
     const int64_t idx = static_cast<int64_t>(e) * kW + col;
@@ -6503,55 +9365,245 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     {csr_upd}
   }}
 {chr(10).join(shfl_lines)}
-  if (lane < {w_sc}) ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane] = acc;
+  if (lane < {w_sc}) {{
+    if (accum_only) ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane] += acc;
+    else ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + lane] = acc;
+  }}
 }}
 """)
-                    csr_blks_stmt = "const int blks_csr = static_cast<int>((static_cast<int64_t>(ctx->csr.n_nodes) + 7LL) / 8LL);"
                 else:
+                    # Hoist loop-invariant axis-1 concat dispatch outside the edge loop
+                    # so inner CSR accumulation avoids 64-bit div/mod and per-edge branching.
+                    src_nd_csr = plan.steps[src_step].node
+                    hoisted_concat_branches: (
+                        list[tuple[int, int, str, int, bool]] | None
+                    ) = None
+                    if (
+                        not is_max
+                        and src_nd_csr.op == "concat"
+                        and len(sym_shapes[src_step]) == 2
+                        and int(src_nd_csr.attrs.get("axis", -1)) in (1, -1)
+                    ):
+                        c_branches: list[tuple[int, int, str, int, bool]] = []
+                        c_off = 0
+                        c_ok = True
+                        for ch_c in plan.steps[src_step].inputs:
+                            ch_s = sym_shapes[ch_c]
+                            if (
+                                ch_c not in dyn_slot_id
+                                or plan.steps[ch_c].virtual
+                                or len(ch_s) not in (1, 2)
+                                or plan.steps[ch_c].node.spec.dtype != dtype
+                            ):
+                                c_ok = False
+                                break
+                            ch_w = 1 if len(ch_s) == 1 else int(ch_s[1].factor)
+                            if ch_w <= 0:
+                                c_ok = False
+                                break
+                            ch_lowp = (ch_c in fp16_dyn_steps) and (dtype == "float32")
+                            c_branches.append(
+                                (
+                                    c_off,
+                                    c_off + ch_w,
+                                    f"dyn_off_{dyn_slot_id[ch_c]}",
+                                    ch_w,
+                                    ch_lowp,
+                                )
+                            )
+                            c_off += ch_w
+                        if c_ok and c_off == w_sc and c_branches:
+                            hoisted_concat_branches = c_branches
+
+                    def _emit_csr_edge_loop(
+                        eg_start: str, eg_step: str, indent: str = "  "
+                    ) -> str:
+                        if hoisted_concat_branches is not None:
+                            lines_c: list[str] = []
+                            for b_idx, (
+                                c_lo,
+                                c_hi,
+                                d_off_v,
+                                ch_w,
+                                ch_lowp,
+                            ) in enumerate(hoisted_concat_branches):
+                                kw = "if" if b_idx == 0 else "else if"
+                                lines_c.append(f"{indent}{kw} (col < {c_hi}LL) {{")
+                                c_loc = "col" if c_lo == 0 else f"(col - {c_lo}LL)"
+                                if ch_lowp:
+                                    lines_c.append(
+                                        f"{indent}  const {lowp_ty}* __restrict__ sp = reinterpret_cast<const {lowp_ty}*>(dyn_arena + {d_off_v}) + {c_loc};"
+                                    )
+                                    lines_c.append(
+                                        f"{indent}  for (int32_t e = beg + {eg_start}; e < end; e += {eg_step}) acc += {lowp_1_to_f}(sp[static_cast<int64_t>(e) * {ch_w}LL]);"
+                                    )
+                                else:
+                                    lines_c.append(
+                                        f"{indent}  const {ty}* __restrict__ sp = reinterpret_cast<const {ty}*>(dyn_arena + {d_off_v}) + {c_loc};"
+                                    )
+                                    lines_c.append(
+                                        f"{indent}  for (int32_t e = beg + {eg_start}; e < end; e += {eg_step}) acc += sp[static_cast<int64_t>(e) * {ch_w}LL];"
+                                    )
+                                lines_c.append(f"{indent}}}")
+                            return "\n".join(lines_c)
+                        inner = "\n".join(f"{indent}  {p}" for p in pre_csr_val)
+                        return (
+                            f"{indent}for (int32_t e = beg + {eg_start}; e < end; e += {eg_step}) {{\n"
+                            f"{indent}  const int64_t idx = static_cast<int64_t>(e) * kW + col;\n"
+                            f"{inner}\n"
+                            f"{indent}  {csr_upd}\n"
+                            f"{indent}}}"
+                        )
+
                     kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {csr_kname}(
     int32_t n_nodes,
     const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_csr_valid,
+    int32_t edge_beg,
+    int32_t edge_end,
+    int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total = static_cast<int64_t>(n_nodes) * kW;
   if (tid >= total) return;
   const int32_t row = static_cast<int32_t>(tid / kW);
   const int64_t col = tid - static_cast<int64_t>(row) * kW;
-  const int32_t beg = __ldg(d_row_ptr + row);
-  const int32_t end = __ldg(d_row_ptr + row + 1);
-  {csr_init_block}
-  for (int32_t e = beg; e < end; ++e) {{
-    const int64_t idx = static_cast<int64_t>(e) * kW + col;
-    {chr(10).join("    " + p for p in pre_csr_val)}
-    {csr_upd}
+  int32_t beg = __ldg(d_row_ptr + row);
+  int32_t end = __ldg(d_row_ptr + row + 1);
+  if (accum_only) {{
+    if (beg < edge_beg) beg = edge_beg;
+    if (end > edge_end) end = edge_end;
+    if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
   }}
-  ({dst_ptr_dev})[tid] = acc;
+  {csr_init_block}
+{_emit_csr_edge_loop("0", "1", "  ")}
+  if (accum_only) ({dst_ptr_dev})[tid] += acc;
+  else ({dst_ptr_dev})[tid] = acc;
 }}
 """)
-                    csr_blks_stmt = "const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);"
+                    use_sm_row_csr = (not is_max) and (9 <= w_sc <= 128)
+                    if use_sm_row_csr:
+                        k_sub_sm = 256 // w_sc
+                        k_act_sm = k_sub_sm * w_sc
+                        csr_sm_kname = f"{csr_kname}_sm"
+                        kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {csr_sm_kname}(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_csr_valid,
+    int32_t edge_beg,
+    int32_t edge_end,
+    int accum_only,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
+  constexpr int64_t kW = {w_sc}LL;
+  constexpr int kSub = {k_sub_sm};
+  __shared__ {ty} sm_acc[{k_act_sm}];
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= n_nodes) return;
+  int32_t beg = __ldg(d_row_ptr + row);
+  int32_t end = __ldg(d_row_ptr + row + 1);
+  if (accum_only) {{
+    if (beg < edge_beg) beg = edge_beg;
+    if (end > edge_end) end = edge_end;
+    if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }}
+  const int tid_b = threadIdx.x;
+  if (tid_b < {k_act_sm}) {{
+    const int eg = tid_b / {w_sc};
+    const int64_t col = static_cast<int64_t>(tid_b - eg * {w_sc});
+    {ty} acc = {_zero(dtype)};
+{_emit_csr_edge_loop("eg", "kSub", "    ")}
+    sm_acc[tid_b] = acc;
+  }}
+  __syncthreads();
+  if (tid_b < {w_sc}) {{
+    {ty} sum = sm_acc[tid_b];
+#pragma unroll
+    for (int g = 1; g < kSub; ++g) sum += sm_acc[g * {w_sc} + tid_b];
+    if (accum_only) ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + tid_b] += sum;
+    else ({dst_ptr_dev})[static_cast<int64_t>(row) * kW + tid_b] = sum;
+  }}
+}}
+""")
+                        csr_launch_block = f"""if (n_csr_nodes <= 512) {{
+        {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+      }} else {{
+        const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+      }}"""
+                        csr_chunk_launch_block = f"""if (n_csr_nodes <= 512) {{
+        {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+      }} else {{
+        const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+      }}"""
+                    else:
+                        csr_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                        csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                if use_warp_csr_sc:
+                    csr_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                    csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
                 n_sid_csr = sym_ids["N"]
-                sc_w = (
-                    (dyn_slot_id[i],)
-                    if i in dyn_slot_id
-                    else (("static", static_offsets[i]),)
-                )
+                sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 sc_r = tuple(
                     {
                         *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
                         *_static_read_keys(dep_roots),
                     }
                 )
-                _add_eval(
-                    f"""  {{
+                if can_auto_csr_step:
+                    auto_zero_call = (
+                        f"{prefix}auto_csr_zero_if_invalid_f32<<<static_cast<int>((dst_cnt + 255LL) / 256LL), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
+                        if dtype == "float32"
+                        else f"{prefix}auto_csr_zero_if_invalid_f64<<<static_cast<int>((dst_cnt + 255LL) / 256LL), 256, 0, stream>>>({dst_ptr_host}, dst_cnt, d_rval_csr);"
+                    )
+                    csr_fallback_stmt = f"""  {{
     const int64_t dst_cnt = {dst_cnt_expr};
-    if (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == ctx->sym_extents[{n_sid_csr}]) {{
+    const int32_t n_csr_nodes = static_cast<int32_t>(ctx->sym_extents[{n_sid_csr}]);
+    const bool has_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_csr_nodes);
+    if (dst_cnt > 0 && n_csr_nodes > 0) {{
+      const int32_t* d_rptr_csr = has_ext_csr
+          ? ctx->csr.d_row_ptr
+          : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);
+      const int32_t* d_rval_csr = has_ext_csr
+          ? nullptr
+          : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
+      {csr_launch_block}
+      if (!has_ext_csr) {{
+        {auto_zero_call}
+        const int64_t src_cnt = {src_cnt_expr};
+        if (src_cnt > 0) {{
+          const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
+          {kname}<<<blks, 256, 0, stream>>>(src_cnt, d_rval_csr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        }}
+      }}
+    }}
+  }}"""
+                else:
+                    csr_fallback_stmt = f"""  {{
+    const int64_t dst_cnt = {dst_cnt_expr};
+    const int32_t n_csr_nodes = static_cast<int32_t>(ctx->sym_extents[{n_sid_csr}]);
+    if (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_csr_nodes) {{
       if (dst_cnt > 0) {{
-        {csr_blks_stmt}
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(ctx->csr.n_nodes, ctx->csr.d_row_ptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        const int32_t* d_rptr_csr = ctx->csr.d_row_ptr;
+        const int32_t* d_rval_csr = nullptr;
+        {csr_launch_block}
       }}
     }} else {{
       if (dst_cnt > 0) {{
@@ -6560,27 +9612,103 @@ __global__ void __launch_bounds__(256) {csr_kname}(
       const int64_t src_cnt = {src_cnt_expr};
       if (src_cnt > 0 && dst_cnt > 0) {{
         const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
-        {kname}<<<blks, 256, 0, stream>>>(src_cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        {kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
       }}
     }}
-  }}""",
+  }}"""
+                sc_chunk_ok = (
+                    (not is_max)
+                    and src_total.sym is not None
+                    and dst_total.sym != src_total.sym
+                )
+                sc_pre_zero = (
+                    f"  {{\n    const int64_t dst_cnt = {dst_cnt_expr};\n"
+                    f"    if (dst_cnt > 0) {{\n      {init_launch}\n    }}\n  }}"
+                    if sc_chunk_ok
+                    else ""
+                )
+                if sc_chunk_ok and can_seg_rscatter:
+                    sc_chunk_body = f"  {{\n{seg_launch_code}\n  }}"
+                elif sc_chunk_ok and can_auto_csr_step:
+                    sc_chunk_body = f"""  {{
+    const int64_t dst_cnt = {dst_cnt_expr};
+    const int32_t n_csr_nodes = static_cast<int32_t>(ctx->sym_extents[{n_sid_csr}]);
+    const bool has_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_csr_nodes);
+    if (dst_cnt > 0 && n_csr_nodes > 0) {{
+      const int32_t* d_rptr_csr = has_ext_csr
+          ? ctx->csr.d_row_ptr
+          : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);
+      const int32_t* d_rval_csr = has_ext_csr
+          ? nullptr
+          : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
+      {csr_chunk_launch_block}
+      if (!has_ext_csr) {{
+        const int64_t src_cnt = {src_cnt_expr};
+        if (src_cnt > 0) {{
+          const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
+          {kname}<<<blks, 256, 0, stream>>>(src_cnt, d_rval_csr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        }}
+      }}
+    }}
+  }}"""
+                elif sc_chunk_ok:
+                    sc_chunk_body = (
+                        f"  {{\n    const int64_t dst_cnt = {dst_cnt_expr};\n"
+                        f"    const int64_t src_cnt = {src_cnt_expr};\n"
+                        f"    if (src_cnt > 0 && dst_cnt > 0) {{\n"
+                        f"      const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);\n"
+                        f"      {kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});\n"
+                        f"    }}\n  }}"
+                    )
+                else:
+                    sc_chunk_body = ""
+                _add_eval(
+                    csr_fallback_stmt,
                     i,
                     i,
                     sc_w,
                     sc_r,
                     force_lane0=(i not in dyn_slot_id),
+                    chunk_sym=src_total.sym if sc_chunk_ok else None,
+                    chunk_kind="accum" if sc_chunk_ok else "none",
+                    pre_zero_stmt=sc_pre_zero,
+                    chunk_stmt=sc_chunk_body,
+                    coalescing_barrier=True,
                 )
             else:
-                sc_w = (
-                    (dyn_slot_id[i],)
-                    if i in dyn_slot_id
-                    else (("static", static_offsets[i]),)
-                )
+                sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 sc_r = tuple(
                     {
                         *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
                         *_static_read_keys(dep_roots),
                     }
+                )
+                if use_smem_small_table_sc:
+                    sc_launch_code = f"""      int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
+      if (blks > 256) blks = 256;
+      {kname}<<<blks, 256, 0, stream>>>(src_cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                elif can_seg_rscatter:
+                    sc_launch_code = seg_launch_code
+                else:
+                    sc_launch_code = f"""      const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
+      {kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                sc_chunk_ok2 = (
+                    (not is_max)
+                    and src_total.sym is not None
+                    and dst_total.sym != src_total.sym
+                )
+                sc_pre_zero2 = (
+                    f"  {{\n    const int64_t dst_cnt = {dst_cnt_expr};\n"
+                    f"    if (dst_cnt > 0) {{\n      {init_launch}\n    }}\n  }}"
+                    if sc_chunk_ok2
+                    else ""
+                )
+                sc_chunk_body2 = (
+                    f"  {{\n    const int64_t dst_cnt = {dst_cnt_expr};\n"
+                    f"    const int64_t src_cnt = {src_cnt_expr};\n"
+                    f"    if (src_cnt > 0 && dst_cnt > 0) {{\n{sc_launch_code}\n    }}\n  }}"
+                    if sc_chunk_ok2
+                    else ""
                 )
                 _add_eval(
                     f"""  {{
@@ -6590,8 +9718,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     }}
     const int64_t src_cnt = {src_cnt_expr};
     if (src_cnt > 0 && dst_cnt > 0) {{
-      const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
-      {kname}<<<blks, 256, 0, stream>>>(src_cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+{sc_launch_code}
     }}
   }}""",
                     i,
@@ -6599,6 +9726,10 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                     sc_w,
                     sc_r,
                     force_lane0=(i not in dyn_slot_id),
+                    chunk_sym=src_total.sym if sc_chunk_ok2 else None,
+                    chunk_kind="accum" if sc_chunk_ok2 else "none",
+                    pre_zero_stmt=sc_pre_zero2,
+                    chunk_stmt=sc_chunk_body2,
                 )
             continue
 
@@ -6609,6 +9740,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
         is_load_time = (not is_dynamic_step[i]) and (not depends_on_dyn_input[i])
         if (
             node.op == "reduce"
+            and node.attrs.get("operation", "sum") == "sum"
             and dtype in ("float32", "float64")
             and not is_node_inv
             and not is_load_time
@@ -6618,9 +9750,8 @@ __global__ void __launch_bounds__(256) {csr_kname}(
             red_axes_r = tuple(node.attrs["axes"])
             red_shape_r = tuple(src_s_r[ax] for ax in red_axes_r)
             red_dim_r = _sym_product(red_shape_r)
-            if (
-                (red_dim_r.is_static and int(red_dim_r.factor) >= 32)
-                or (not red_dim_r.is_static and i not in fp16_dyn_steps)
+            if (red_dim_r.is_static and int(red_dim_r.factor) >= 32) or (
+                not red_dim_r.is_static and i not in fp16_dyn_steps
             ):
                 ext_slots_r: set[int] = set()
                 if i in dyn_slot_id:
@@ -6671,7 +9802,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                     node_sym=None,
                     node_invariant_widths=node_invariant_widths,
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+                    lowp_is_bf16=use_bf16_gemm,
                     tmp_counter=[0],
                     preamble=sub_pre_r,
                 )
@@ -6691,8 +9822,7 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                 )
                 if not red_dim_r.is_static:
                     # 2D block-cooperative parallel reduction over a dynamic axis (e.g.
-                    # bias/norm gradients dL/db = sum_{e=0}^{E-1} dY[e, c]): grid.x = output
-                    # element, grid.y = parallel K-tiles with atomicAdd across tiles.
+                    # bias/norm gradients dL/db = sum_{e=0}^{E-1} dY[e, c]).
                     assert red_dim_r.sym is not None
                     red_end_host = (
                         f"ctx->sym_extents[{sym_ids[red_dim_r.sym]}]"
@@ -6709,10 +9839,126 @@ __global__ void __launch_bounds__(256) {csr_kname}(
                         if i in dyn_slot_id
                         else f"reinterpret_cast<{ty}*>(static_arena_mut + {static_offsets[i]}ULL)"
                     )
-                    kernel_defs.append(f"""
+                    # When reducing a contiguous leading prefix of axes into a static
+                    # contiguous trailing slice W >= 8, map threadIdx.x across W for
+                    # 100% coalesced HBM loads and direct linear addressing (red_r * W + idx).
+                    is_outer_prefix_red = (
+                        red_axes_r == tuple(range(len(red_axes_r)))
+                        and total_sym.is_static
+                        and int(total_sym.factor) >= 8
+                    )
+                    if is_outer_prefix_red:
+                        w_out_r = int(total_sym.factor)
+                        sub_pre_co: list[str] = []
+                        contrib_co = _emit_device_read_expr(
+                            child_r,
+                            f"((red_r) * ({w_out_r}LL) + (idx))",
+                            plan=plan,
+                            sym_shapes=sym_shapes,
+                            sym_ids=sym_ids,
+                            uniform_constants=uniform_constants,
+                            static_offsets=static_offsets,
+                            table_offsets=table_offsets,
+                            mutable_static_steps=mutable_static_steps,
+                            dyn_slot_id=dyn_slot_id,
+                            smem_offsets=None,
+                            node_var=None,
+                            node_sym=None,
+                            node_invariant_widths=node_invariant_widths,
+                            fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                            lowp_is_bf16=use_bf16_gemm,
+                            tmp_counter=[0],
+                            preamble=sub_pre_co,
+                        )
+                        bx_r = (
+                            32
+                            if w_out_r <= 32
+                            else (
+                                64
+                                if w_out_r <= 64
+                                else (128 if w_out_r <= 128 else 256)
+                            )
+                        )
+                        by_r = 256 // bx_r
+                        if by_r > 1:
+                            epilogue_co = f"""  __shared__ {acc_ty_r} sm_c[{by_r}][{bx_r}];
+  sm_c[ty][tx] = acc;
+  __syncthreads();
+  if (ty == 0 && idx < count) {{
+    {acc_ty_r} sum = sm_c[0][tx];
+#pragma unroll
+    for (int r = 1; r < {by_r}; ++r) sum += sm_c[r][tx];
+    const {ty} out_v = {_cuda_cast("sum", acc_dt_r, dtype)};
+    if (!accum_only && gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
+    else atomicAdd({out_ptr_dev_r} + idx, out_v);
+  }}"""
+                        else:
+                            epilogue_co = f"""  if (idx < count) {{
+    const {ty} out_v = {_cuda_cast("acc", acc_dt_r, dtype)};
+    if (!accum_only && gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
+    else atomicAdd({out_ptr_dev_r} + idx, out_v);
+  }}"""
+                        kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {kname_r}(
     int64_t count,
     int64_t red_end,
+    int accum_only,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * {bx_r}LL + tx;
+  {acc_ty_r} acc = {_zero(acc_dt_r)};
+  if (idx < count) {{
+    const int64_t stride = static_cast<int64_t>(gridDim.y) * {by_r}LL;
+    for (int64_t red_r = static_cast<int64_t>(blockIdx.y) * {by_r}LL + ty; red_r < red_end; red_r += stride) {{
+      {chr(10).join("      " + p for p in sub_pre_co)}
+      acc += {_cuda_cast(contrib_co, dtype, acc_dt_r)};
+    }}
+  }}
+{epilogue_co}
+}}
+""")
+                        gx_r = (w_out_r + bx_r - 1) // bx_r
+                        tile_div_r = max(1, by_r * 32)
+                        cr_stmt = f"""  {{
+    const int64_t cnt = {cnt_expr};
+    const int64_t red_end = {red_end_host};
+    if (cnt > 0) {{
+      if (red_end <= 0) {{
+        cudaMemsetAsync({out_ptr_host_r}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream);
+      }} else {{
+        int k_tiles = static_cast<int>((red_end + {tile_div_r - 1}LL) / {tile_div_r}LL);
+        if (k_tiles < 1) k_tiles = 1;
+        if (k_tiles > 256) k_tiles = 256;
+        if (k_tiles > 1) {{
+          cudaMemsetAsync({out_ptr_host_r}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream);
+        }}
+        dim3 grid_r({gx_r}u, static_cast<unsigned int>(k_tiles));
+        dim3 blk_r({bx_r}u, {by_r}u);
+        {kname_r}<<<grid_r, blk_r, 0, stream>>>(cnt, red_end, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+      }}
+    }}
+  }}"""
+                        cr_chunk_stmt = f"""  {{
+    const int64_t cnt = {cnt_expr};
+    const int64_t red_end = {red_end_host};
+    if (cnt > 0 && red_end > 0) {{
+      int k_tiles = static_cast<int>((red_end + {tile_div_r - 1}LL) / {tile_div_r}LL);
+      if (k_tiles < 1) k_tiles = 1;
+      if (k_tiles > 256) k_tiles = 256;
+      dim3 grid_r({gx_r}u, static_cast<unsigned int>(k_tiles));
+      dim3 blk_r({bx_r}u, {by_r}u);
+      {kname_r}<<<grid_r, blk_r, 0, stream>>>(cnt, red_end, 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+    }}
+  }}"""
+                    else:
+                        kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname_r}(
+    int64_t count,
+    int64_t red_end,
+    int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
@@ -6734,14 +9980,14 @@ __global__ void __launch_bounds__(256) {kname_r}(
 #pragma unroll
     for (int off = 4; off > 0; off >>= 1) acc += __shfl_down_sync(0xffu, acc, off);
     if (threadIdx.x == 0) {{
-      const {ty} out_v = {_cuda_cast('acc', acc_dt_r, dtype)};
-      if (gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
+      const {ty} out_v = {_cuda_cast("acc", acc_dt_r, dtype)};
+      if (!accum_only && gridDim.y == 1) ({out_ptr_dev_r})[idx] = out_v;
       else atomicAdd({out_ptr_dev_r} + idx, out_v);
     }}
   }}
 }}
 """)
-                    cr_stmt = f"""  {{
+                        cr_stmt = f"""  {{
     const int64_t cnt = {cnt_expr};
     const int64_t red_end = {red_end_host};
     if (cnt > 0) {{
@@ -6755,8 +10001,19 @@ __global__ void __launch_bounds__(256) {kname_r}(
           cudaMemsetAsync({out_ptr_host_r}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream);
         }}
         dim3 grid_r(static_cast<unsigned int>(cnt), static_cast<unsigned int>(k_tiles));
-        {kname_r}<<<grid_r, 256, 0, stream>>>(cnt, red_end, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        {kname_r}<<<grid_r, 256, 0, stream>>>(cnt, red_end, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
       }}
+    }}
+  }}"""
+                        cr_chunk_stmt = f"""  {{
+    const int64_t cnt = {cnt_expr};
+    const int64_t red_end = {red_end_host};
+    if (cnt > 0 && red_end > 0) {{
+      int k_tiles = static_cast<int>((red_end + 1023LL) / 1024LL);
+      if (k_tiles < 1) k_tiles = 1;
+      if (k_tiles > 64) k_tiles = 64;
+      dim3 grid_r(static_cast<unsigned int>(cnt), static_cast<unsigned int>(k_tiles));
+      {kname_r}<<<grid_r, 256, 0, stream>>>(cnt, red_end, 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
     }}
   }}"""
                 elif int(red_dim_r.factor) >= 512:
@@ -6830,23 +10087,279 @@ __global__ void __launch_bounds__(256) {kname_r}(
                 if i in topo_invariant_steps:
                     topo_eval_stmts.append(cr_stmt)
                 else:
-                    cr_w = (
-                        (dyn_slot_id[i],)
-                        if i in dyn_slot_id
-                        else (("static", static_offsets[i]),)
-                    )
+                    cr_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                     cr_r = tuple(
                         {
                             *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
                             *_static_read_keys((i,)),
                         }
                     )
+                    cr_chunk_ok = (
+                        (not red_dim_r.is_static)
+                        and (i not in dyn_slot_id)
+                        and (red_dim_r.sym is not None)
+                    )
+                    cr_pre_zero = (
+                        f"  {{ const int64_t cnt = {cnt_expr}; if (cnt > 0) cudaMemsetAsync({out_ptr_host_r}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream); }}"
+                        if cr_chunk_ok
+                        else ""
+                    )
                     _add_eval(
-                        cr_stmt, i, i, cr_w, cr_r, force_lane0=(i not in dyn_slot_id)
+                        cr_stmt,
+                        i,
+                        i,
+                        cr_w,
+                        cr_r,
+                        force_lane0=(i not in dyn_slot_id),
+                        chunk_sym=(
+                            red_dim_r.sym
+                            if cr_chunk_ok
+                            else (
+                                total_sym.sym
+                                if (
+                                    red_dim_r.is_static
+                                    and total_sym.sym is not None
+                                    and i in dyn_slot_id
+                                )
+                                else None
+                            )
+                        ),
+                        chunk_kind=(
+                            "accum"
+                            if cr_chunk_ok
+                            else (
+                                "normal"
+                                if (
+                                    red_dim_r.is_static
+                                    and total_sym.sym is not None
+                                    and i in dyn_slot_id
+                                )
+                                else "none"
+                            )
+                        ),
+                        pre_zero_stmt=cr_pre_zero,
+                        chunk_stmt=cr_chunk_stmt if cr_chunk_ok else "",
                     )
                 continue
 
         # General standalone 1D kernel for any remaining TensorIR primitive.
+        # Parallel 2D dynamic-K contraction for standalone non-GEMM einsums (e.g.
+        # rank-1 vector-matrix `n,nc->c`) that otherwise fall back to a 1-block
+        # serial loop over N or E in `_gen`.
+        if (
+            node.op == "einsum"
+            and dtype in ("float32", "float64")
+            and not is_node_inv
+            and not is_load_time
+            and total_sym.is_static
+            and int(total_sym.factor) >= 1
+            and i not in fp16_dyn_steps
+        ):
+            ein_out_lbls = node.attrs["output"]
+            ein_out_set = set(ein_out_lbls)
+            ein_red_lbls: list[str] = []
+            ein_red_shape: list[SymDim] = []
+            for ch_e, lbls_e in zip(step.inputs, node.attrs["labels"], strict=True):
+                for ax_e, lbl_e in enumerate(lbls_e):
+                    if lbl_e not in ein_out_set and lbl_e not in ein_red_lbls:
+                        ein_red_lbls.append(lbl_e)
+                        ein_red_shape.append(sym_shapes[ch_e][ax_e])
+            ein_red_dim = _sym_product(tuple(ein_red_shape))
+            if not ein_red_dim.is_static:
+                assert ein_red_dim.sym is not None
+                ext_slots_e: set[int] = set()
+                if i in dyn_slot_id:
+                    ext_slots_e.add(dyn_slot_id[i])
+                for d in (i, *_collect_virtual_deps(plan, i)):
+                    for ch in plan.steps[d].inputs:
+                        if ch in dyn_slot_id:
+                            ext_slots_e.add(dyn_slot_id[ch])
+                sorted_sl = sorted(ext_slots_e)
+                sl_params = "".join(f", size_t dyn_off_{sl}" for sl in sorted_sl)
+                sl_args = "".join(f", ctx->dyn_offsets[{sl}]" for sl in sorted_sl)
+                sym_params = "".join(f", int64_t sym{k}" for k in range(len(sym_order)))
+                sym_args = "".join(
+                    f", ctx->sym_extents[{k}]" for k in range(len(sym_order))
+                )
+                out_map_e = {
+                    lbl: _cuda_sym_coord("idx", sym_shapes[i], ax, sym_ids)
+                    for ax, lbl in enumerate(ein_out_lbls)
+                }
+                red_map_e = {
+                    lbl: _cuda_sym_coord("red_r", tuple(ein_red_shape), ax, sym_ids)
+                    for ax, lbl in enumerate(ein_red_lbls)
+                }
+                all_map_e = {**out_map_e, **red_map_e}
+                sub_pre_e: list[str] = []
+                factors_e: list[str] = []
+                for ch_e, lbls_e in zip(step.inputs, node.attrs["labels"], strict=True):
+                    coords_e = [all_map_e[lbl] for lbl in lbls_e]
+                    factors_e.append(
+                        _emit_device_read_expr(
+                            ch_e,
+                            _cuda_sym_flat(coords_e, sym_shapes[ch_e], sym_ids),
+                            plan=plan,
+                            sym_shapes=sym_shapes,
+                            sym_ids=sym_ids,
+                            uniform_constants=uniform_constants,
+                            static_offsets=static_offsets,
+                            table_offsets=table_offsets,
+                            mutable_static_steps=mutable_static_steps,
+                            dyn_slot_id=dyn_slot_id,
+                            smem_offsets=None,
+                            node_var=None,
+                            node_sym=None,
+                            node_invariant_widths=node_invariant_widths,
+                            fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                            lowp_is_bf16=use_bf16_gemm,
+                            tmp_counter=[0],
+                            preamble=sub_pre_e,
+                        )
+                    )
+                prod_e = " * ".join(f"({f})" for f in factors_e) or _cuda_lit(
+                    dtype, (1, 1)
+                )
+                acc_dt_e = _accumulation_dtype(plan, i)
+                acc_ty_e = _ctype(acc_dt_e)
+                coeff_e = node.attrs["coefficient"]
+                scale_e = (
+                    f"({_cuda_cast('sum', acc_dt_e, dtype)} * {_cuda_lit(dtype, coeff_e)})"
+                    if coeff_e != (1, 1)
+                    else _cuda_cast("sum", acc_dt_e, dtype)
+                )
+                kname_e = f"{prefix}step_{i}_coop_ein"
+                out_ptr_host_e = (
+                    f"reinterpret_cast<{ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}])"
+                    if i in dyn_slot_id
+                    else f"reinterpret_cast<{ty}*>(ctx->static_arena + {static_offsets[i]}ULL)"
+                )
+                out_ptr_dev_e = (
+                    f"reinterpret_cast<{ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]})"
+                    if i in dyn_slot_id
+                    else f"reinterpret_cast<{ty}*>(static_arena_mut + {static_offsets[i]}ULL)"
+                )
+                w_out_e = int(total_sym.factor)
+                bx_e = (
+                    32
+                    if w_out_e <= 32
+                    else (64 if w_out_e <= 64 else (128 if w_out_e <= 128 else 256))
+                )
+                by_e = 256 // bx_e
+                if by_e > 1:
+                    epilogue_e = f"""  __shared__ {acc_ty_e} sm_c[{by_e}][{bx_e}];
+  sm_c[ty][tx] = acc;
+  __syncthreads();
+  if (ty == 0 && idx < count) {{
+    {acc_ty_e} sum = sm_c[0][tx];
+#pragma unroll
+    for (int r = 1; r < {by_e}; ++r) sum += sm_c[r][tx];
+    const {ty} out_v = {scale_e};
+    if (!accum_only && gridDim.y == 1) ({out_ptr_dev_e})[idx] = out_v;
+    else atomicAdd({out_ptr_dev_e} + idx, out_v);
+  }}"""
+                else:
+                    scale_e1 = (
+                        f"({_cuda_cast('acc', acc_dt_e, dtype)} * {_cuda_lit(dtype, coeff_e)})"
+                        if coeff_e != (1, 1)
+                        else _cuda_cast("acc", acc_dt_e, dtype)
+                    )
+                    epilogue_e = f"""  if (idx < count) {{
+    const {ty} out_v = {scale_e1};
+    if (!accum_only && gridDim.y == 1) ({out_ptr_dev_e})[idx] = out_v;
+    else atomicAdd({out_ptr_dev_e} + idx, out_v);
+  }}"""
+                kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname_e}(
+    int64_t count,
+    int64_t red_end,
+    int accum_only,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * {bx_e}LL + tx;
+  {acc_ty_e} acc = {_zero(acc_dt_e)};
+  if (idx < count) {{
+    const int64_t stride = static_cast<int64_t>(gridDim.y) * {by_e}LL;
+    for (int64_t red_r = static_cast<int64_t>(blockIdx.y) * {by_e}LL + ty; red_r < red_end; red_r += stride) {{
+      {chr(10).join("      " + p for p in sub_pre_e)}
+      acc += {_cuda_cast(prod_e, dtype, acc_dt_e)};
+    }}
+  }}
+{epilogue_e}
+}}
+""")
+                red_end_host_e = (
+                    f"ctx->sym_extents[{sym_ids[ein_red_dim.sym]}]"
+                    if ein_red_dim.factor == 1
+                    else f"({ein_red_dim.factor}LL * ctx->sym_extents[{sym_ids[ein_red_dim.sym]}])"
+                )
+                gx_e = (w_out_e + bx_e - 1) // bx_e
+                tile_div_e = max(1, by_e * 32)
+                ce_stmt = f"""  {{
+    const int64_t cnt = {w_out_e}LL;
+    const int64_t red_end = {red_end_host_e};
+    if (cnt > 0) {{
+      if (red_end <= 0) {{
+        cudaMemsetAsync({out_ptr_host_e}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream);
+      }} else {{
+        int k_tiles = static_cast<int>((red_end + {tile_div_e - 1}LL) / {tile_div_e}LL);
+        if (k_tiles < 1) k_tiles = 1;
+        if (k_tiles > 256) k_tiles = 256;
+        if (k_tiles > 1) {{
+          cudaMemsetAsync({out_ptr_host_e}, 0, static_cast<size_t>(cnt) * sizeof({ty}), stream);
+        }}
+        dim3 grid_e({gx_e}u, static_cast<unsigned int>(k_tiles));
+        dim3 blk_e({bx_e}u, {by_e}u);
+        {kname_e}<<<grid_e, blk_e, 0, stream>>>(cnt, red_end, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+      }}
+    }}
+  }}"""
+                ce_chunk_stmt = f"""  {{
+    const int64_t cnt = {w_out_e}LL;
+    const int64_t red_end = {red_end_host_e};
+    if (cnt > 0 && red_end > 0) {{
+      int k_tiles = static_cast<int>((red_end + {tile_div_e - 1}LL) / {tile_div_e}LL);
+      if (k_tiles < 1) k_tiles = 1;
+      if (k_tiles > 256) k_tiles = 256;
+      dim3 grid_e({gx_e}u, static_cast<unsigned int>(k_tiles));
+      dim3 blk_e({bx_e}u, {by_e}u);
+      {kname_e}<<<grid_e, blk_e, 0, stream>>>(cnt, red_end, 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+    }}
+  }}"""
+                if i in topo_invariant_steps:
+                    topo_eval_stmts.append(ce_stmt)
+                else:
+                    ce_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
+                    ce_r = tuple(
+                        {
+                            *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
+                            *_static_read_keys((i,)),
+                        }
+                    )
+                    ce_chunk_ok = (i not in dyn_slot_id) and (
+                        ein_red_dim.sym is not None
+                    )
+                    ce_pre_zero = (
+                        f"  cudaMemsetAsync({out_ptr_host_e}, 0, {w_out_e}ULL * sizeof({ty}), stream);"
+                        if ce_chunk_ok
+                        else ""
+                    )
+                    _add_eval(
+                        ce_stmt,
+                        i,
+                        i,
+                        ce_w,
+                        ce_r,
+                        force_lane0=(i not in dyn_slot_id),
+                        chunk_sym=ein_red_dim.sym if ce_chunk_ok else None,
+                        chunk_kind="accum" if ce_chunk_ok else "none",
+                        pre_zero_stmt=ce_pre_zero,
+                        chunk_stmt=ce_chunk_stmt if ce_chunk_ok else "",
+                    )
+                continue
+
         ext_slots_g: set[int] = set()
         if i in dyn_slot_id:
             ext_slots_g.add(dyn_slot_id[i])
@@ -6864,7 +10377,9 @@ __global__ void __launch_bounds__(256) {kname_r}(
         # symbol (e.g. `(E, W)` or `(N, W)`), decompose `idx` into `(row_i, j)`
         # using fast 32-bit unsigned division when `count <= INT32_MAX` so all
         # inner coordinate arithmetic uses 32-bit integer ops + `__ldg` loads.
-        lead_sym_g = total_sym.sym if (not is_node_inv and total_sym.sym is not None) else None
+        lead_sym_g = (
+            total_sym.sym if (not is_node_inv and total_sym.sym is not None) else None
+        )
         inner_w_g = int(total_sym.factor)
         can_row_decomp = (
             lead_sym_g is not None
@@ -6909,7 +10424,7 @@ __global__ void __launch_bounds__(256) {kname_r}(
             node_sym=lead_sym_g if can_row_decomp else ("N" if is_node_inv else None),
             node_invariant_widths=node_invariant_widths,
             fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                lowp_is_bf16=use_bf16_gemm,
+            lowp_is_bf16=use_bf16_gemm,
         )
         kname = f"{prefix}step_{i}_gen"
         if i in dyn_slot_id and i in fp16_dyn_steps and dtype == "float32":
@@ -6921,8 +10436,7 @@ __global__ void __launch_bounds__(256) {kname_r}(
         if can_row_decomp:
             if inner_w_g == 1:
                 decomp_hdr = (
-                    "  const int64_t row_i = idx;\n"
-                    "  const unsigned int j = 0u;\n"
+                    "  const int64_t row_i = idx;\n  const unsigned int j = 0u;\n"
                 )
             else:
                 decomp_hdr = (
@@ -6982,83 +10496,417 @@ __global__ void __launch_bounds__(256) {kname}(
             if i in topo_invariant_steps:
                 topo_eval_stmts.append(gen_stmt)
             else:
-                g_w = (
-                    (dyn_slot_id[i],)
-                    if i in dyn_slot_id
-                    else (("static", static_offsets[i]),)
-                )
+                g_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 g_r = tuple(
                     {
                         *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
                         *_static_read_keys((i,)),
                     }
                 )
-                _add_eval(gen_stmt, i, i, g_w, g_r, force_lane0=(i not in dyn_slot_id))
+                gen_chunk_ok = (
+                    lead_sym_g is not None
+                    and i in dyn_slot_id
+                    and _leading_sym_axis(sym_shapes[i], lead_sym_g) is not None
+                )
+                if gen_chunk_ok:
+                    for d_chk in (i, *_collect_virtual_deps(plan, i)):
+                        st_chk = plan.steps[d_chk]
+                        if st_chk.node.op == "reduce":
+                            src_r_chk = sym_shapes[st_chk.inputs[0]]
+                            if any(
+                                src_r_chk[ax].sym == lead_sym_g
+                                for ax in st_chk.node.attrs["axes"]
+                            ):
+                                gen_chunk_ok = False
+                                break
+                        elif st_chk.node.op == "einsum":
+                            if _leading_sym_axis(sym_shapes[d_chk], lead_sym_g) is None:
+                                gen_chunk_ok = False
+                                break
+                        for inp_p, ch_chk in enumerate(st_chk.inputs):
+                            if (
+                                inp_p == 0
+                                and st_chk.node.op == "runtime_indexed_select"
+                            ):
+                                if any(
+                                    dim.sym == lead_sym_g for dim in sym_shapes[ch_chk]
+                                ):
+                                    gen_chunk_ok = False
+                                    break
+                                continue
+                            if plan.steps[ch_chk].virtual:
+                                continue
+                            cs_chk = sym_shapes[ch_chk]
+                            if any(dim.sym == lead_sym_g for dim in cs_chk):
+                                if _leading_sym_axis(cs_chk, lead_sym_g) is None:
+                                    gen_chunk_ok = False
+                                    break
+                        if not gen_chunk_ok:
+                            break
+                _add_eval(
+                    gen_stmt,
+                    i,
+                    i,
+                    g_w,
+                    g_r,
+                    force_lane0=(i not in dyn_slot_id),
+                    chunk_sym=lead_sym_g if gen_chunk_ok else None,
+                    chunk_kind="normal" if gen_chunk_ok else "none",
+                )
+
+    # 7a-0. Dependency-preserving symbolic-axis op coalescing:
+    #       Reorders independent static or lower-cardinality ops out of the middle
+    #       of high-cardinality symbolic-axis runs so Pass 7a can form maximal
+    #       L2-resident chunked segments while strictly preserving all RAW/WAR/WAW
+    #       hazards, fp16_scratch sequencing, and fused-library barriers.
+    public_dyn_slots: set[int] = {int(val) for is_d, val, _ in public_slots if is_d}
+    topo_dyn_slots: set[int] = {
+        dyn_slot_id[s_t] for s_t in topo_invariant_steps if s_t in dyn_slot_id
+    }
+    pinned_full_slots: set[int] = public_dyn_slots | topo_dyn_slots
+    if auto_csr_dst_idx_slot is not None:
+        pinned_full_slots.add(auto_csr_dst_idx_slot)
+
+    _idx_target_syms = set((index_target_symbols or {}).values())
+    raw_chunk_syms = [cinfo.chunk_sym for cinfo in eval_chunk_info]
+    raw_chunk_kinds = [cinfo.chunk_kind for cinfo in eval_chunk_info]
+    coal_syms, coal_kinds = prepare_coalesce_targets(
+        eval_dag_ops, raw_chunk_syms, raw_chunk_kinds
+    )
+    coalesce_sym: str | None = None
+    best_coal_score = 0
+    for cand_sym in sym_order:
+        cand_cnt = sum(1 for cs in coal_syms if cs == cand_sym)
+        if cand_cnt < 2:
+            continue
+        w_sym = max(1, int(trace_extents.get(cand_sym, 1))) * (
+            1 if cand_sym in _idx_target_syms else 64
+        )
+        score = cand_cnt * w_sym
+        if score > best_coal_score:
+            best_coal_score = score
+            coalesce_sym = cand_sym
+
+    if coalesce_sym is not None and len(eval_dag_ops) > 2:
+        perm = coalesce_symbolic_dag_ops(
+            eval_dag_ops,
+            coal_syms,
+            coal_kinds,
+            target_sym=coalesce_sym,
+        )
+        if perm != list(range(len(eval_dag_ops))):
+            eval_stmts = [eval_stmts[k] for k in perm]
+            eval_chunk_info = [eval_chunk_info[k] for k in perm]
+            eval_dag_ops = remap_reordered_dag_ops(eval_dag_ops, perm)
+
+    # 7a. Symbolic-axis chunked/tiled L2-resident streaming:
+    #     Automatically detects maximal contiguous runs of S-chunkable ops whose
+    #     strictly segment-local S-slots exceed L2 cache on large extents (S > S_CHUNK).
+    #     Caps those segment-local slots to min(S, S_CHUNK) in cuda_prepare and tiles
+    #     execution over [0, S) in S_CHUNK-sized chunks so transient intermediates stay
+    #     hot in L2 cache and peak VRAM drops sharply, with zero overhead when S <= S_CHUNK.
+
+    # Record the [first_op, last_op] span of every dynamic slot across eval_dag_ops
+    # and unconditionally normalize eval_step_ranges + dyn_slot_specs to op-index
+    # coordinates so cross-chunk liveness extension and 4-stream DAG lifetime
+    # extension always operate in the exact same coordinate system (even when
+    # coalesce_symbolic_dag_ops returns the identity permutation).
+    slot_op_first: dict[int, int] = {}
+    slot_op_last: dict[int, int] = {}
+    for op_i, op_item in enumerate(eval_dag_ops):
+        for sl in (*op_item.reads, *op_item.writes):
+            if isinstance(sl, int):
+                if sl not in slot_op_first:
+                    slot_op_first[sl] = op_i
+                slot_op_last[sl] = op_i
+    if eval_dag_ops:
+        n_ops_norm = len(eval_dag_ops)
+        eval_step_ranges = [(op_i, op_i) for op_i in range(n_ops_norm)]
+        for sl_i, (sid_s, bpu_s, _, _) in enumerate(dyn_slot_specs):
+            if sl_i in pinned_full_slots:
+                dyn_slot_specs[sl_i] = (sid_s, bpu_s, 0, n_ops_norm)
+            else:
+                nf = slot_op_first.get(sl_i, 0)
+                nl = slot_op_last.get(sl_i, nf)
+                dyn_slot_specs[sl_i] = (sid_s, bpu_s, nf, nl)
+
+    best_chunk_sym: str | None = None
+    best_chunk_segs: list[tuple[int, int, set[int], int]] = []
+    best_chunk_total_bpu = 0
+    _min_seg_bpu = 256 if use_lowp_gemm else 512
+    post_chunk_syms = [cinfo.chunk_sym for cinfo in eval_chunk_info]
+    post_chunk_kinds = [cinfo.chunk_kind for cinfo in eval_chunk_info]
+    for cand_sym in sym_order:
+        cand_sid = sym_ids[cand_sym]
+        segs_c = select_chunked_segments(
+            eval_dag_ops,
+            post_chunk_syms,
+            post_chunk_kinds,
+            target_sym=cand_sym,
+            target_sid=cand_sid,
+            dyn_slot_specs=dyn_slot_specs,
+            pinned_full_slots=pinned_full_slots,
+            slot_op_first=slot_op_first,
+            slot_op_last=slot_op_last,
+            min_seg_bpu=_min_seg_bpu,
+        )
+        # High-cardinality source symbols (not gather/scatter index targets) dominate
+        # memory traffic in graph/sparse/batched workloads; weight them accordingly.
+        sym_card_weight = max(1, int(trace_extents.get(cand_sym, 1))) * (
+            1 if cand_sym in _idx_target_syms else 64
+        )
+        tot_bpu_c = sum(x[3] for x in segs_c) * sym_card_weight
+        if tot_bpu_c > best_chunk_total_bpu:
+            best_chunk_total_bpu = tot_bpu_c
+            best_chunk_sym = cand_sym
+            best_chunk_segs = segs_c
+
+    chunk_slot_caps: dict[int, int] = {}
+    chunk_size = 0
+    chunk_sym_id = -1
+    if best_chunk_sym is not None and best_chunk_segs:
+        chunk_sym_id = sym_ids[best_chunk_sym]
+        # Compute exact peak simultaneously live bytes/unit inside each chunked
+        # segment via sweep-line over slot lifetimes rather than summing all dead
+        # and live slots, so L2-resident chunk sizing matches actual arena working set.
+        max_seg_peak_bpu = 0
+        for _, _, local_sl, _ in best_chunk_segs:
+            ev_bpu: list[tuple[int, int]] = []
+            for sl_c in local_sl:
+                bpu_i = int(dyn_slot_specs[sl_c][1])
+                ev_bpu.append((slot_op_first[sl_c], bpu_i))
+                ev_bpu.append((slot_op_last[sl_c] + 1, -bpu_i))
+            ev_bpu.sort()
+            cur_bpu = 0
+            seg_peak_bpu = 0
+            for _, db in ev_bpu:
+                cur_bpu += db
+                if cur_bpu > seg_peak_bpu:
+                    seg_peak_bpu = cur_bpu
+            if seg_peak_bpu > max_seg_peak_bpu:
+                max_seg_peak_bpu = seg_peak_bpu
+        # Keep per-chunk scratch within the L2 working-set budget (~52 MiB on
+        # sm_100+, 28 MiB sm_90, 18 MiB sm_80/89; allow up to 84 MiB on sm_100+
+        # for N-only edge-demat programs where E-axis buffers are already gone).
+        _n_only_demat = edge_demat_match is not None and best_chunk_sym == "N"
+        _target_l2_bytes = (
+            (84 if _n_only_demat else 52) * 1024 * 1024
+            if target_sm_major >= 10
+            else (28 * 1024 * 1024 if target_sm_major >= 9 else 18 * 1024 * 1024)
+        )
+        if target_sm_major >= 10 and max_seg_peak_bpu * 262144 <= _target_l2_bytes:
+            chunk_size = 262144
+        elif target_sm_major >= 10 and max_seg_peak_bpu * 131072 <= _target_l2_bytes:
+            chunk_size = 131072
+        elif target_sm_major >= 10 and max_seg_peak_bpu * 65536 <= _target_l2_bytes:
+            chunk_size = 65536
+        elif max_seg_peak_bpu * 32768 <= _target_l2_bytes:
+            chunk_size = 32768
+        elif max_seg_peak_bpu * 16384 <= _target_l2_bytes:
+            chunk_size = 16384
+        else:
+            chunk_size = 8192
+        for _, _, local_sl, _ in best_chunk_segs:
+            for sl_c in local_sl:
+                chunk_slot_caps[sl_c] = chunk_size
 
     # 7b. Shared DFT+MLIP 4-Stream Parallel CUDA DAG scheduling (cuda_dag_schedule.py):
     #     Fans out hazard-free dynamic ops onto 4 CUDA streams with exact RAW/WAR/WAW
     #     event synchronization so both direct execution and CUDA Graph capture run as
     #     a hardware-parallel DAG. Extends dynamic_arena lifetimes across concurrent
     #     cross-lane ops so first-fit lifetime packing is 100% alias-free.
-    dag_sched = schedule_cuda_dag_lanes(
-        eval_dag_ops, n_lanes=4, n_events=256, min_ops=128
-    )
-    has_dag_lanes = dag_sched.has_parallel_lanes
-    if has_dag_lanes:
-        lane_ops_hist: list[list[int]] = [[] for _ in range(4)]
-        for op_item in eval_dag_ops:
-            op_id = op_item.op_id
-            lb = dag_sched.lane_of[op_id]
-            clk = dag_sched.step_clock[op_id]
-            b_end = eval_step_ranges[op_id][1]
-            for la in range(4):
-                if la == lb:
-                    continue
-                sync_ord = clk[la]
-                for prev_id in reversed(lane_ops_hist[la]):
-                    if dag_sched.ord_of[prev_id] <= sync_ord:
-                        break
-                    prev_op = eval_dag_ops[prev_id]
-                    for sl in (*prev_op.reads, *prev_op.writes):
-                        if isinstance(sl, int):
-                            sid_s, bpu_s, f_s, l_s = dyn_slot_specs[sl]
-                            if b_end > l_s:
-                                dyn_slot_specs[sl] = (sid_s, bpu_s, f_s, b_end)
-            lane_ops_hist[lb].append(op_id)
-
-        dag_eval_stmts: list[str] = [
-            "  cudaStream_t lanes[4] = {stream, ctx->dag_streams[0], ctx->dag_streams[1], ctx->dag_streams[2]};",
-            "  cudaEventRecord(ctx->dag_events[0], lanes[0]);",
-            "  for (int _s = 1; _s < 4; ++_s) cudaStreamWaitEvent(lanes[_s], ctx->dag_events[0], 0);",
+    def _emit_dag_block(
+        op_indices: list[int],
+        stmts_src: list[str],
+        *,
+        min_ops_dag: int,
+        extend_lifetimes: bool,
+        indent: str = "",
+    ) -> tuple[list[str], bool, int]:
+        gi_to_local = {gi: local_i for local_i, gi in enumerate(op_indices)}
+        sub_ops = [
+            DagOp(
+                op_id=local_i,
+                writes=eval_dag_ops[gi].writes,
+                reads=eval_dag_ops[gi].reads,
+                uses_cublas=eval_dag_ops[gi].uses_cublas,
+                cost=eval_dag_ops[gi].cost,
+                force_lane0=eval_dag_ops[gi].force_lane0,
+                reads_scratch=eval_dag_ops[gi].reads_scratch,
+                writes_scratch=eval_dag_ops[gi].writes_scratch,
+                scratch_producer_op=(
+                    gi_to_local[eval_dag_ops[gi].scratch_producer_op]
+                    if eval_dag_ops[gi].scratch_producer_op in gi_to_local
+                    else None
+                ),
+                coalescing_barrier=eval_dag_ops[gi].coalescing_barrier,
+            )
+            for local_i, gi in enumerate(op_indices)
         ]
-        for op_id, stmt in enumerate(eval_stmts):
-            lane = dag_sched.lane_of[op_id]
-            for pred_id in dag_sched.waits_before[op_id]:
-                ev_idx = dag_sched.event_slot[pred_id]
-                dag_eval_stmts.append(
-                    f"  cudaStreamWaitEvent(lanes[{lane}], ctx->dag_events[{ev_idx}], 0);"
+        sched = schedule_cuda_dag_lanes(
+            sub_ops, n_lanes=4, n_events=256, min_ops=min_ops_dag
+        )
+        if not sched.has_parallel_lanes:
+            return [f"{indent}{stmts_src[gi]}" for gi in op_indices], False, 1
+        if extend_lifetimes:
+            lane_hist: list[list[int]] = [[] for _ in range(4)]
+            for local_i, _op_it in enumerate(sub_ops):
+                lb = sched.lane_of[local_i]
+                clk = sched.step_clock[local_i]
+                b_end = eval_step_ranges[op_indices[local_i]][1]
+                for la in range(4):
+                    if la == lb:
+                        continue
+                    sync_ord = clk[la]
+                    for prev_l in reversed(lane_hist[la]):
+                        if sched.ord_of[prev_l] <= sync_ord:
+                            break
+                        prev_op = sub_ops[prev_l]
+                        for sl in (*prev_op.reads, *prev_op.writes):
+                            if isinstance(sl, int):
+                                sid_s, bpu_s, f_s, l_s = dyn_slot_specs[sl]
+                                if b_end > l_s:
+                                    dyn_slot_specs[sl] = (sid_s, bpu_s, f_s, b_end)
+                lane_hist[lb].append(local_i)
+        out_lines: list[str] = [
+            f"{indent}  cudaEventRecord(ctx->dag_events[0], lanes[0]);",
+            f"{indent}  for (int _s = 1; _s < 4; ++_s) cudaStreamWaitEvent(lanes[_s], ctx->dag_events[0], 0);",
+        ]
+        for local_i, gi in enumerate(op_indices):
+            lane = sched.lane_of[local_i]
+            for pred_l in sched.waits_before[local_i]:
+                ev_idx = sched.event_slot[pred_l]
+                out_lines.append(
+                    f"{indent}  cudaStreamWaitEvent(lanes[{lane}], ctx->dag_events[{ev_idx}], 0);"
                 )
+            st_e = stmts_src[gi]
             if lane > 0:
-                stmt_emit = stmt.replace(", stream>>>", f", lanes[{lane}]>>>").replace(
+                st_e = st_e.replace(", stream>>>", f", lanes[{lane}]>>>").replace(
                     ", stream);", f", lanes[{lane}]);"
                 )
-            else:
-                stmt_emit = stmt
-            dag_eval_stmts.append(stmt_emit)
-            if op_id in dag_sched.event_slot:
-                ev_idx = dag_sched.event_slot[op_id]
-                dag_eval_stmts.append(
-                    f"  cudaEventRecord(ctx->dag_events[{ev_idx}], lanes[{lane}]);"
+            out_lines.append(f"{indent}{st_e}")
+            if local_i in sched.event_slot:
+                ev_idx = sched.event_slot[local_i]
+                out_lines.append(
+                    f"{indent}  cudaEventRecord(ctx->dag_events[{ev_idx}], lanes[{lane}]);"
                 )
-        dag_eval_stmts.append(
-            "  for (int _s = 1; _s < 4; ++_s) {\n"
-            "    cudaEventRecord(ctx->dag_events[_s], lanes[_s]);\n"
-            "    cudaStreamWaitEvent(lanes[0], ctx->dag_events[_s], 0);\n"
-            "  }"
+        out_lines.append(
+            f"{indent}  for (int _s = 1; _s < 4; ++_s) {{\n"
+            f"{indent}    cudaEventRecord(ctx->dag_events[_s], lanes[_s]);\n"
+            f"{indent}    cudaStreamWaitEvent(lanes[0], ctx->dag_events[_s], 0);\n"
+            f"{indent}  }}"
         )
-        final_eval_stmts = dag_eval_stmts
+        return out_lines, True, len(set(sched.lane_of.values()))
+
+    has_dag_lanes = False
+    max_dag_lanes = 1
+    if not best_chunk_segs:
+        blk_lines, used_dag, n_lanes_used = _emit_dag_block(
+            list(range(len(eval_stmts))),
+            eval_stmts,
+            min_ops_dag=128,
+            extend_lifetimes=True,
+        )
+        has_dag_lanes = used_dag
+        max_dag_lanes = n_lanes_used
+        if has_dag_lanes:
+            final_eval_stmts = [
+                "  cudaStream_t lanes[4] = {stream, ctx->dag_streams[0], ctx->dag_streams[1], ctx->dag_streams[2]};",
+                *blk_lines,
+            ]
+        else:
+            final_eval_stmts = blk_lines
     else:
-        final_eval_stmts = eval_stmts
+        chunk_stmts_all = [info.chunk_stmt for info in eval_chunk_info]
+        seg_body_stmts: list[str] = []
+        cursor_op = 0
+        for seg_lo, seg_hi, _, _ in best_chunk_segs:
+            if cursor_op < seg_lo:
+                pre_lines, u_d, n_l = _emit_dag_block(
+                    list(range(cursor_op, seg_lo)),
+                    eval_stmts,
+                    min_ops_dag=16,
+                    extend_lifetimes=True,
+                )
+                has_dag_lanes = has_dag_lanes or u_d
+                max_dag_lanes = max(max_dag_lanes, n_l)
+                seg_body_stmts.extend(pre_lines)
+            seg_idxs = list(range(seg_lo, seg_hi + 1))
+            fast_lines, u_df, n_lf = _emit_dag_block(
+                seg_idxs,
+                eval_stmts,
+                min_ops_dag=16,
+                extend_lifetimes=True,
+                indent="  ",
+            )
+            chunk_lines, u_dc, n_lc = _emit_dag_block(
+                seg_idxs,
+                chunk_stmts_all,
+                min_ops_dag=16,
+                extend_lifetimes=False,
+                indent="    ",
+            )
+            has_dag_lanes = has_dag_lanes or u_df or u_dc
+            max_dag_lanes = max(max_dag_lanes, n_lf, n_lc)
+            pre_zeros = [
+                f"    {eval_chunk_info[gi].pre_zero_stmt}"
+                for gi in seg_idxs
+                if eval_chunk_info[gi].pre_zero_stmt
+            ]
+            seg_body_stmts.append(
+                f"  if (ctx->sym_extents[{chunk_sym_id}] <= {chunk_size}LL) {{\n"
+                + "\n".join(fast_lines)
+                + "\n  } else {\n"
+                + ("\n".join(pre_zeros) + "\n" if pre_zeros else "")
+                + f"    const int64_t _orig_S = ctx->sym_extents[{chunk_sym_id}];\n"
+                + "    size_t* const _orig_d_offs = ctx->d_dyn_offsets;\n"
+                + f"    size_t _saved_offs[{max(1, len(dyn_slot_specs))}];\n"
+                + "    std::memcpy(_saved_offs, ctx->dyn_offsets, sizeof(_saved_offs));\n"
+                + f"    const int _n_chunks = static_cast<int>((_orig_S + {chunk_size - 1}LL) / {chunk_size}LL);\n"
+                + "    for (int _c = 0; _c < _n_chunks; ++_c) {\n"
+                + f"      const int64_t _s0 = static_cast<int64_t>(_c) * {chunk_size}LL;\n"
+                + f"      const int64_t _s_len = (_orig_S - _s0 < {chunk_size}LL) ? (_orig_S - _s0) : {chunk_size}LL;\n"
+                + f"      ctx->sym_extents[{chunk_sym_id}] = _s_len;\n"
+                + f"      std::memcpy(ctx->dyn_offsets, ctx->host_chunk_offsets.data() + static_cast<size_t>(_c) * {prefix}kNumDynSlots, sizeof(_saved_offs));\n"
+                + f"      ctx->d_dyn_offsets = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->chunk_offsets_arena_off) + static_cast<size_t>(_c) * {prefix}kNumDynSlots;\n"
+                + "\n".join(chunk_lines)
+                + "\n    }\n"
+                + f"    ctx->sym_extents[{chunk_sym_id}] = _orig_S;\n"
+                + "    ctx->d_dyn_offsets = _orig_d_offs;\n"
+                + "    std::memcpy(ctx->dyn_offsets, _saved_offs, sizeof(_saved_offs));\n"
+                + "  }"
+            )
+            cursor_op = seg_hi + 1
+        if cursor_op < len(eval_stmts):
+            tail_lines, u_dt, n_lt = _emit_dag_block(
+                list(range(cursor_op, len(eval_stmts))),
+                eval_stmts,
+                min_ops_dag=16,
+                extend_lifetimes=True,
+            )
+            has_dag_lanes = has_dag_lanes or u_dt
+            max_dag_lanes = max(max_dag_lanes, n_lt)
+            seg_body_stmts.extend(tail_lines)
+        # Cross-chunk liveness safety: every non-capped slot intersecting a chunked
+        # segment [seg_lo, seg_hi] must remain live across the ENTIRE segment so
+        # chunk iteration _c > 0 cannot overwrite earlier chunks' data or clobber
+        # still-needed inputs for later chunks.
+        for seg_lo, seg_hi, local_sl, _ in best_chunk_segs:
+            for sl_i, (sid_s, bpu_s, f_s, l_s) in enumerate(dyn_slot_specs):
+                if sl_i not in local_sl and f_s <= seg_hi and l_s >= seg_lo:
+                    dyn_slot_specs[sl_i] = (
+                        sid_s,
+                        bpu_s,
+                        min(f_s, seg_lo),
+                        max(l_s, seg_hi),
+                    )
+        if has_dag_lanes:
+            final_eval_stmts = [
+                "  cudaStream_t lanes[4] = {stream, ctx->dag_streams[0], ctx->dag_streams[1], ctx->dag_streams[2]};",
+                *seg_body_stmts,
+            ]
+        else:
+            final_eval_stmts = seg_body_stmts
 
     dag_ctx_fields = (
         "  cudaStream_t dag_streams[3] = {nullptr, nullptr, nullptr};\n"
@@ -7106,16 +10954,24 @@ __global__ void __launch_bounds__(256) {kname}(
     n_copy_entries = len(static_entries) + len(weight_entries)
 
     fp16_conv_stmts = []
+    mutable_fp16_eval_stmts = []
     for ch, (off16, elems) in sorted(fp16_weight_map.items()):
-        fp16_conv_stmts.append(
-            f"  {lowp_cast_kname}<<<static_cast<int>(({elems}LL + 1023LL) / 1024LL), 256>>>("
-            f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[ch]}ULL), "
-            f"reinterpret_cast<{lowp_ty}*>(ctx->fp16_weights_arena + {off16}ULL), {elems}LL);"
-        )
+        if ch in mutable_fp16_weight_steps:
+            mutable_fp16_eval_stmts.append(
+                f"  {lowp_cast_kname}<<<static_cast<int>(({elems}LL + 1023LL) / 1024LL), 256, 0, stream>>>("
+                f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[ch]}ULL), "
+                f"reinterpret_cast<{lowp_ty}*>(ctx->fp16_weights_arena + {off16}ULL), {elems}LL);"
+            )
+        else:
+            fp16_conv_stmts.append(
+                f"  {lowp_cast_kname}<<<static_cast<int>(({elems}LL + 1023LL) / 1024LL), 256>>>("
+                f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[ch]}ULL), "
+                f"reinterpret_cast<{lowp_ty}*>(ctx->fp16_weights_arena + {off16}ULL), {elems}LL);"
+            )
 
     dyn_spec_init = ",\n  ".join(
-        f"{{{sid}, {bpu}ULL, {first}, {last}}}"
-        for sid, bpu, first, last in dyn_slot_specs
+        f"{{{sid}, {bpu}ULL, {first}, {last}, {chunk_slot_caps.get(sl_idx, 0)}LL}}"
+        for sl_idx, (sid, bpu, first, last) in enumerate(dyn_slot_specs)
     )
     pub_slot_init = ",\n  ".join(
         f"{{{1 if is_d else 0}, {val}ULL, {nb}ULL}}" for is_d, val, nb in public_slots
@@ -7128,31 +10984,1001 @@ __global__ void __launch_bounds__(256) {kname}(
         ]
         for m_sid, factor in sorted(fp16_scratch_by_sym.items()):
             need_lines.append(
-                f"  fp16_need = std::max<size_t>(fp16_need, (static_cast<size_t>(ctx->sym_extents[{m_sid}]) * static_cast<size_t>({factor}ULL) + {fp16_scratch_pad}ULL) * sizeof({lowp_ty}));"
+                f"  {{\n"
+                f"    const size_t _ext_m = static_cast<size_t>(next_extents[{m_sid}]);\n"
+                f"    const size_t _fac_m = static_cast<size_t>({factor}ULL);\n"
+                f"    const size_t _pad_m = static_cast<size_t>({fp16_scratch_pad}ULL);\n"
+                f"    const size_t _max_el = std::numeric_limits<size_t>::max() / sizeof({lowp_ty});\n"
+                f"    if (_pad_m > _max_el || (_fac_m > 0 && _ext_m > (_max_el - _pad_m) / _fac_m)) return -5;\n"
+                f"    const size_t _cand_m = (_ext_m * _fac_m + _pad_m) * sizeof({lowp_ty});\n"
+                f"    fp16_need = std::max(fp16_need, _cand_m);\n"
+                f"  }}"
             )
         need_lines.extend(
             [
+                f"  if (peak > std::numeric_limits<size_t>::max() - {ALIGNMENT - 1}ULL) return -5;",
                 f"  peak = (peak + {ALIGNMENT - 1}ULL) & ~{ALIGNMENT - 1}ULL;",
-                "  ctx->fp16_scratch_offset = peak;",
+                "  next_fp16_scratch_offset = peak;",
+                "  if (fp16_need > std::numeric_limits<size_t>::max() - peak) return -5;",
                 "  peak += fp16_need;",
             ]
         )
         fp16_scratch_code = "\n".join(need_lines)
     else:
-        fp16_scratch_code = "  ctx->fp16_scratch_offset = 0ULL;"
+        fp16_scratch_code = "  next_fp16_scratch_offset = 0ULL;"
 
     mlp_scratch_code = (
-        f"  if (ctx->sym_extents[{n_sym_id}] > 0) {{\n"
-        f"    const size_t bstr = ((static_cast<size_t>(ctx->sym_extents[{n_sym_id}]) * {mlp_scratch_width}ULL * sizeof(float)) + 255ULL) & ~255ULL;\n"
+        f"  if (next_extents[{n_sym_id}] > 0) {{\n"
+        f"    const size_t _n_mlp = static_cast<size_t>(next_extents[{n_sym_id}]);\n"
+        f"    const size_t _row_b = {mlp_scratch_width}ULL * sizeof(float);\n"
+        f"    if (_row_b > 0 && _n_mlp > (std::numeric_limits<size_t>::max() - 255ULL) / _row_b) return -5;\n"
+        f"    const size_t bstr = (_n_mlp * _row_b + 255ULL) & ~255ULL;\n"
+        f"    if (bstr > std::numeric_limits<size_t>::max() / {mlp_scratch_bufs}ULL) return -5;\n"
+        f"    const size_t _mlp_tot = {mlp_scratch_bufs}ULL * bstr;\n"
+        f"    if (peak > std::numeric_limits<size_t>::max() - {ALIGNMENT - 1}ULL) return -5;\n"
         f"    peak = (peak + {ALIGNMENT - 1}ULL) & ~{ALIGNMENT - 1}ULL;\n"
-        f"    ctx->mlp_scratch_offset = peak;\n"
-        f"    peak += {mlp_scratch_bufs}ULL * bstr;\n"
+        f"    next_mlp_scratch_offset = peak;\n"
+        f"    if (_mlp_tot > std::numeric_limits<size_t>::max() - peak) return -5;\n"
+        f"    peak += _mlp_tot;\n"
         f"  }} else {{\n"
-        f"    ctx->mlp_scratch_offset = 0ULL;\n"
+        f"    next_mlp_scratch_offset = 0ULL;\n"
         f"  }}"
         if (mlp_match is not None and mlp_scratch_bufs > 0 and n_sym_id >= 0)
-        else "  ctx->mlp_scratch_offset = 0ULL;"
+        else "  next_mlp_scratch_offset = 0ULL;"
     )
+
+    if uses_dynk_gemm_tn_wmma:
+        kernel_defs.insert(
+            0,
+            f"""
+template <typename T_WMMA, typename TA, typename TB, int BM, int BN>
+__global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
+    int M, int N, int64_t K, float alpha,
+    const TA* __restrict__ A,
+    const TB* __restrict__ B,
+    float* __restrict__ C,
+    int ldc, int split_k, int write_direct) {{
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  constexpr int kM_T = BM / 16;
+  constexpr int kN_T = BN / 16;
+  constexpr int kMN_T = kM_T * kN_T;
+  constexpr int kWKSplit = (kMN_T <= 8) ? (8 / kMN_T) : 1;
+  constexpr int kBK = (kMN_T == 1) ? 128 : ((kMN_T == 16) ? 32 : 64);
+  constexpr int kSA = BM + 8;
+  constexpr int kSB = BN + 8;
+  constexpr int kTileElems = BM * BN;
+  constexpr int kStageElems = kBK * (kSA + kSB);
+  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof(T_WMMA);
+  constexpr size_t kSmemC = static_cast<size_t>(kWKSplit * kTileElems) * sizeof(float);
+  alignas(16) __shared__ uint4 sm_buf[((kSmemAB > kSmemC ? kSmemAB : kSmemC) + 15) / 16];
+  T_WMMA* sm_base = reinterpret_cast<T_WMMA*>(sm_buf);
+  const int b_idx = static_cast<int>(blockIdx.z) / split_k;
+  const int sk_idx = static_cast<int>(blockIdx.z) - b_idx * split_k;
+  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
+  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
+  if (k_start >= k_end) return;
+  const TA* __restrict__ Ab = A + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(M);
+  const TB* __restrict__ Bb = B + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(N);
+  float* __restrict__ Cb = C + static_cast<int64_t>(b_idx) * static_cast<int64_t>(M) * static_cast<int64_t>(ldc);
+  const int m0 = static_cast<int>(blockIdx.y) * BM;
+  const int n0 = static_cast<int>(blockIdx.x) * BN;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const bool a_vec8 = ((M & 7) == 0) && ((reinterpret_cast<uintptr_t>(Ab) & 15u) == 0u);
+  const bool b_vec8 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & 15u) == 0u);
+  const bool a_vec4 = ((M & 3) == 0) && ((reinterpret_cast<uintptr_t>(Ab) & (sizeof(TA) * 4u - 1u)) == 0u);
+  const bool b_vec4 = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & (sizeof(TB) * 4u - 1u)) == 0u);
+  const T_WMMA zval = {prefix}dynk_zero<T_WMMA>();
+  nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, T_WMMA, nvcuda::wmma::col_major> fa;
+  nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, T_WMMA, nvcuda::wmma::row_major> fb;
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc0;
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc1;
+  nvcuda::wmma::fill_fragment(fc0, 0.0f);
+  if constexpr (kMN_T == 16) nvcuda::wmma::fill_fragment(fc1, 0.0f);
+  constexpr int kAgroups8 = kBK * (BM >> 3);
+  constexpr int kBgroups8 = kBK * (BN >> 3);
+  constexpr int kAcols8 = BM >> 3;
+  constexpr int kBcols8 = BN >> 3;
+  auto compute_stage = [&](const T_WMMA* sA_c, const T_WMMA* sB_c) {{
+    if constexpr (kMN_T <= 8) {{
+      const int kh = warp_id / kMN_T;
+      const int tile_id = warp_id - kh * kMN_T;
+      const int wm = (tile_id / kN_T) * 16;
+      const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
+      constexpr int kKPerWarp = kBK / kWKSplit;
+      const int k_base = kh * kKPerWarp;
+#pragma unroll
+      for (int ks = 0; ks < kKPerWarp; ks += 16) {{
+        nvcuda::wmma::load_matrix_sync(fa, sA_c + (k_base + ks) * kSA + wm, kSA);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + (k_base + ks) * kSB + wn, kSB);
+        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
+      }}
+    }} else {{
+      const int wm = (warp_id >> 1) * 16;
+      const int wn = (warp_id & 1) * 32;
+#pragma unroll
+      for (int ks = 0; ks < 32; ks += 16) {{
+        nvcuda::wmma::load_matrix_sync(fa, sA_c + ks * kSA + wm, kSA);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn, kSB);
+        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
+        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn + 16, kSB);
+        nvcuda::wmma::mma_sync(fc1, fa, fb, fc1);
+      }}
+    }}
+  }};
+  if constexpr (sizeof(TA) == sizeof(T_WMMA) && sizeof(TB) == sizeof(T_WMMA)) {{
+    if (a_vec8 && b_vec8) {{
+      // 2-stage cp.async.cg double-buffered pipeline: bypasses register file for
+      // A/B loads, cuts per-tile barriers in half (1 __syncthreads per kBK), and
+      // overlaps next-tile HBM fetches with current-tile Tensor Core MMA.
+      auto issue_async_stage = [&](int stage, int64_t kk_s) {{
+        T_WMMA* sA_s = sm_base + stage * kStageElems;
+        T_WMMA* sB_s = sA_s + kBK * kSA;
+#pragma unroll
+        for (int g = tid; g < kAgroups8; g += 256) {{
+          const int r = g / kAcols8;
+          const int c8 = (g - r * kAcols8) << 3;
+          const int64_t kc = kk_s + r;
+          const bool ok = (kc < k_end) && (m0 + c8 + 7 < M);
+          const void* gp = ok ? static_cast<const void*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8) : static_cast<const void*>(Ab);
+          {prefix}dynk_cp_async_cg_16(sA_s + r * kSA + c8, gp, ok);
+        }}
+#pragma unroll
+        for (int g = tid; g < kBgroups8; g += 256) {{
+          const int r = g / kBcols8;
+          const int c8 = (g - r * kBcols8) << 3;
+          const int64_t kc = kk_s + r;
+          const bool ok = (kc < k_end) && (n0 + c8 + 7 < N);
+          const void* gp = ok ? static_cast<const void*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8) : static_cast<const void*>(Bb);
+          {prefix}dynk_cp_async_cg_16(sB_s + r * kSB + c8, gp, ok);
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+      }};
+      const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
+      issue_async_stage(0, k_start);
+      asm volatile("cp.async.wait_group 0;\\n");
+      __syncthreads();
+      for (int64_t it = 0; it < n_iters; ++it) {{
+        const int cur = static_cast<int>(it & 1LL);
+        const int nxt = cur ^ 1;
+        if (it + 1 < n_iters) {{
+          issue_async_stage(nxt, k_start + (it + 1) * static_cast<int64_t>(kBK));
+        }}
+        const T_WMMA* sA_c = sm_base + cur * kStageElems;
+        const T_WMMA* sB_c = sA_c + kBK * kSA;
+        compute_stage(sA_c, sB_c);
+        if (it + 1 < n_iters) {{
+          asm volatile("cp.async.wait_group 0;\\n");
+          __syncthreads();
+        }}
+      }}
+      __syncthreads();
+    }} else {{
+      T_WMMA* sA = sm_base;
+      T_WMMA* sB = sA + kBK * kSA;
+      for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
+        for (int g = tid; g < kAgroups8; g += 256) {{
+          const int r = g / kAcols8;
+          const int c8 = (g - r * kAcols8) << 3;
+          const int64_t kc = kk + r;
+          if (kc < k_end && a_vec8 && (m0 + c8 + 7 < M)) {{
+            *reinterpret_cast<uint4*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint4*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
+          }} else if (kc < k_end && a_vec4 && (m0 + c8 + 7 < M)) {{
+            *reinterpret_cast<uint2*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
+            *reinterpret_cast<uint2*>(sA + r * kSA + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + 4));
+          }} else {{
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {{
+              sA[r * kSA + c8 + q] = (kc < k_end && m0 + c8 + q < M) ? reinterpret_cast<const T_WMMA*>(Ab)[kc * static_cast<int64_t>(M) + m0 + c8 + q] : zval;
+            }}
+          }}
+        }}
+        for (int g = tid; g < kBgroups8; g += 256) {{
+          const int r = g / kBcols8;
+          const int c8 = (g - r * kBcols8) << 3;
+          const int64_t kc = kk + r;
+          if (kc < k_end && b_vec8 && (n0 + c8 + 7 < N)) {{
+            *reinterpret_cast<uint4*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint4*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
+          }} else if (kc < k_end && b_vec4 && (n0 + c8 + 7 < N)) {{
+            *reinterpret_cast<uint2*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
+            *reinterpret_cast<uint2*>(sB + r * kSB + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + 4));
+          }} else {{
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {{
+              sB[r * kSB + c8 + q] = (kc < k_end && n0 + c8 + q < N) ? reinterpret_cast<const T_WMMA*>(Bb)[kc * static_cast<int64_t>(N) + n0 + c8 + q] : zval;
+            }}
+          }}
+        }}
+        __syncthreads();
+        compute_stage(sA, sB);
+        __syncthreads();
+      }}
+    }}
+  }} else {{
+    T_WMMA* sA = sm_base;
+    T_WMMA* sB = sA + kBK * kSA;
+    for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
+      for (int g = tid; g < kAgroups8; g += 256) {{
+        const int r = g / kAcols8;
+        const int c8 = (g - r * kAcols8) << 3;
+        const int64_t kc = kk + r;
+        if constexpr (sizeof(TA) == sizeof(T_WMMA)) {{
+          if (kc < k_end && a_vec8 && (m0 + c8 + 7 < M)) {{
+            *reinterpret_cast<uint4*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint4*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
+          }} else if (kc < k_end && a_vec4 && (m0 + c8 + 7 < M)) {{
+            *reinterpret_cast<uint2*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
+            *reinterpret_cast<uint2*>(sA + r * kSA + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + 4));
+          }} else {{
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {{
+              sA[r * kSA + c8 + q] = (kc < k_end && m0 + c8 + q < M) ? reinterpret_cast<const T_WMMA*>(Ab)[kc * static_cast<int64_t>(M) + m0 + c8 + q] : zval;
+            }}
+          }}
+        }} else {{
+          if (kc < k_end && a_vec4 && (m0 + c8 + 7 < M)) {{
+            float v0[4], v1[4];
+            {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + c8, v0);
+            {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + 4, v1);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {{
+              sA[r * kSA + c8 + q] = {prefix}dynk_from_f32<T_WMMA>(v0[q]);
+              sA[r * kSA + c8 + 4 + q] = {prefix}dynk_from_f32<T_WMMA>(v1[q]);
+            }}
+          }} else {{
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {{
+              sA[r * kSA + c8 + q] = (kc < k_end && m0 + c8 + q < M) ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + q))) : zval;
+            }}
+          }}
+        }}
+      }}
+      for (int g = tid; g < kBgroups8; g += 256) {{
+        const int r = g / kBcols8;
+        const int c8 = (g - r * kBcols8) << 3;
+        const int64_t kc = kk + r;
+        if constexpr (sizeof(TB) == sizeof(T_WMMA)) {{
+          if (kc < k_end && b_vec8 && (n0 + c8 + 7 < N)) {{
+            *reinterpret_cast<uint4*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint4*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
+          }} else if (kc < k_end && b_vec4 && (n0 + c8 + 7 < N)) {{
+            *reinterpret_cast<uint2*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
+            *reinterpret_cast<uint2*>(sB + r * kSB + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + 4));
+          }} else {{
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {{
+              sB[r * kSB + c8 + q] = (kc < k_end && n0 + c8 + q < N) ? reinterpret_cast<const T_WMMA*>(Bb)[kc * static_cast<int64_t>(N) + n0 + c8 + q] : zval;
+            }}
+          }}
+        }} else {{
+          if (kc < k_end && b_vec4 && (n0 + c8 + 7 < N)) {{
+            float v0[4], v1[4];
+            {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + c8, v0);
+            {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + 4, v1);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {{
+              sB[r * kSB + c8 + q] = {prefix}dynk_from_f32<T_WMMA>(v0[q]);
+              sB[r * kSB + c8 + 4 + q] = {prefix}dynk_from_f32<T_WMMA>(v1[q]);
+            }}
+          }} else {{
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {{
+              sB[r * kSB + c8 + q] = (kc < k_end && n0 + c8 + q < N) ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + q))) : zval;
+            }}
+          }}
+        }}
+      }}
+      __syncthreads();
+      compute_stage(sA, sB);
+      __syncthreads();
+    }}
+  }}
+  float* sm_c = reinterpret_cast<float*>(sm_buf);
+  if constexpr (kMN_T <= 8) {{
+    const int kh = warp_id / kMN_T;
+    const int tile_id = warp_id - kh * kMN_T;
+    const int wm = (tile_id / kN_T) * 16;
+    const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
+    nvcuda::wmma::store_matrix_sync(sm_c + kh * kTileElems + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
+  }} else {{
+    const int wm = (warp_id >> 1) * 16;
+    const int wn = (warp_id & 1) * 32;
+    nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
+    nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn + 16, fc1, BN, nvcuda::wmma::mem_row_major);
+  }}
+  __syncthreads();
+  for (int e = tid; e < kTileElems; e += 256) {{
+    const int r = m0 + (e / BN);
+    const int c = n0 + (e - (e / BN) * BN);
+    if (r < M && c < N) {{
+      float sum = sm_c[e];
+#pragma unroll
+      for (int kh = 1; kh < kWKSplit; ++kh) sum += sm_c[kh * kTileElems + e];
+      const float v = alpha * sum;
+      if (write_direct) Cb[r * ldc + c] = v;
+      else atomicAdd(Cb + r * ldc + c, v);
+    }}
+  }}
+#endif
+}}
+""",
+        )
+
+    if uses_dynk_gemm_tn_64:
+        kernel_defs.insert(
+            0,
+            f"""
+template <typename TA, typename TB, int BM = 64>
+__global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64(
+    int M, int N, int64_t K, float alpha,
+    const TA* __restrict__ A,
+    const TB* __restrict__ B,
+    float* __restrict__ C,
+    int ldc, int split_k, int write_direct) {{
+  constexpr int kKSplit = 64 / BM;
+  constexpr int kBK = 32;
+  constexpr int kKPerGrp = kBK / kKSplit;
+  constexpr int kSA = BM + 4;
+  constexpr int kSB = 68;
+  constexpr int kStageElems = kBK * (kSA + kSB);
+  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof(float);
+  constexpr size_t kSmemRed = static_cast<size_t>((kKSplit > 1) ? (kKSplit * BM * 64) : 1) * sizeof(float);
+  alignas(16) __shared__ float4 sm_buf[((kSmemAB > kSmemRed ? kSmemAB : kSmemRed) + 15) / 16];
+  float* sm_base = reinterpret_cast<float*>(sm_buf);
+  const int b_idx = static_cast<int>(blockIdx.z) / split_k;
+  const int sk_idx = static_cast<int>(blockIdx.z) - b_idx * split_k;
+  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
+  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
+  if (k_start >= k_end) return;
+  const TA* __restrict__ Ab = A + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(M);
+  const TB* __restrict__ Bb = B + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(N);
+  float* __restrict__ Cb = C + static_cast<int64_t>(b_idx) * static_cast<int64_t>(M) * static_cast<int64_t>(ldc);
+  const int m0 = static_cast<int>(blockIdx.y) * BM;
+  const int n0 = static_cast<int>(blockIdx.x) * 64;
+  const int tid = threadIdx.x;
+  const int grp = (kKSplit == 1) ? 0 : (tid / (BM * 4));
+  const int ltid = (kKSplit == 1) ? tid : (tid - grp * (BM * 4));
+  const int ty = ltid >> 4;
+  const int tx = ltid & 15;
+  const bool a_vec4 = ((M & 3) == 0) && ((reinterpret_cast<uintptr_t>(Ab) & (sizeof(TA) * 4u - 1u)) == 0u);
+  const bool b_vec4 = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & (sizeof(TB) * 4u - 1u)) == 0u);
+  constexpr int kAGrps = kBK * (BM >> 2);
+  constexpr int kBGrps = kBK * 16;
+  float acc[4][4] = {{{{0.0f}}}};
+  const int k_lo = grp * kKPerGrp;
+  auto compute_tile = [&](const float* sA_c, const float* sB_c) {{
+#pragma unroll
+    for (int k = 0; k < kKPerGrp; ++k) {{
+      const float4 va = *reinterpret_cast<const float4*>(sA_c + (k_lo + k) * kSA + ty * 4);
+      const float4 vb = *reinterpret_cast<const float4*>(sB_c + (k_lo + k) * kSB + tx * 4);
+      acc[0][0] = fmaf(va.x, vb.x, acc[0][0]); acc[0][1] = fmaf(va.x, vb.y, acc[0][1]); acc[0][2] = fmaf(va.x, vb.z, acc[0][2]); acc[0][3] = fmaf(va.x, vb.w, acc[0][3]);
+      acc[1][0] = fmaf(va.y, vb.x, acc[1][0]); acc[1][1] = fmaf(va.y, vb.y, acc[1][1]); acc[1][2] = fmaf(va.y, vb.z, acc[1][2]); acc[1][3] = fmaf(va.y, vb.w, acc[1][3]);
+      acc[2][0] = fmaf(va.z, vb.x, acc[2][0]); acc[2][1] = fmaf(va.z, vb.y, acc[2][1]); acc[2][2] = fmaf(va.z, vb.z, acc[2][2]); acc[2][3] = fmaf(va.z, vb.w, acc[2][3]);
+      acc[3][0] = fmaf(va.w, vb.x, acc[3][0]); acc[3][1] = fmaf(va.w, vb.y, acc[3][1]); acc[3][2] = fmaf(va.w, vb.z, acc[3][2]); acc[3][3] = fmaf(va.w, vb.w, acc[3][3]);
+    }}
+  }};
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  if constexpr (sizeof(TA) == 4 && sizeof(TB) == 4) {{
+    if (a_vec4 && b_vec4) {{
+      // 2-stage cp.async.cg double-buffered pipeline for FP32 dynamic-K GEMM:
+      // overlaps global A/B fetches with 4x4 register-blocked FMA and halves barriers.
+      auto issue_async_stage = [&](int stage, int64_t kk_s) {{
+        float* sA_s = sm_base + stage * kStageElems;
+        float* sB_s = sA_s + kBK * kSA;
+#pragma unroll
+        for (int g = tid; g < kAGrps; g += 256) {{
+          const int lr = g / (BM >> 2);
+          const int lc4 = (g - lr * (BM >> 2)) << 2;
+          const int64_t kc = kk_s + lr;
+          const bool ok = (kc < k_end) && (m0 + lc4 + 3 < M);
+          const void* gp = ok ? static_cast<const void*>(Ab + kc * static_cast<int64_t>(M) + m0 + lc4) : static_cast<const void*>(Ab);
+          {prefix}dynk_cp_async_cg_16(sA_s + lr * kSA + lc4, gp, ok);
+        }}
+#pragma unroll
+        for (int g = tid; g < kBGrps; g += 256) {{
+          const int lr = g >> 4;
+          const int lc4 = (g & 15) << 2;
+          const int64_t kc = kk_s + lr;
+          const bool ok = (kc < k_end) && (n0 + lc4 + 3 < N);
+          const void* gp = ok ? static_cast<const void*>(Bb + kc * static_cast<int64_t>(N) + n0 + lc4) : static_cast<const void*>(Bb);
+          {prefix}dynk_cp_async_cg_16(sB_s + lr * kSB + lc4, gp, ok);
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+      }};
+      const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
+      issue_async_stage(0, k_start);
+      asm volatile("cp.async.wait_group 0;\\n");
+      __syncthreads();
+      for (int64_t it = 0; it < n_iters; ++it) {{
+        const int cur = static_cast<int>(it & 1LL);
+        const int nxt = cur ^ 1;
+        if (it + 1 < n_iters) {{
+          issue_async_stage(nxt, k_start + (it + 1) * static_cast<int64_t>(kBK));
+        }}
+        const float* sA_c = sm_base + cur * kStageElems;
+        const float* sB_c = sA_c + kBK * kSA;
+        compute_tile(sA_c, sB_c);
+        if (it + 1 < n_iters) {{
+          asm volatile("cp.async.wait_group 0;\\n");
+          __syncthreads();
+        }}
+      }}
+      if constexpr (kKSplit > 1) __syncthreads();
+    }} else {{
+      float* sA = sm_base;
+      float* sB = sA + kBK * kSA;
+      for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
+        for (int g = tid; g < kAGrps; g += 256) {{
+          const int lr = g / (BM >> 2);
+          const int lc4 = (g - lr * (BM >> 2)) << 2;
+          const int64_t kc = kk + lr;
+          float va[4];
+          if (kc < k_end && a_vec4 && (m0 + lc4 + 3 < M)) {{
+            {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + lc4, va);
+          }} else {{
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {{
+              va[c] = (kc < k_end && m0 + lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + lc4 + c)) : 0.0f;
+            }}
+          }}
+          *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
+        }}
+#pragma unroll
+        for (int g = tid; g < kBGrps; g += 256) {{
+          const int lr = g >> 4;
+          const int lc4 = (g & 15) << 2;
+          const int64_t kc = kk + lr;
+          float vb[4];
+          if (kc < k_end && b_vec4 && (n0 + lc4 + 3 < N)) {{
+            {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + lc4, vb);
+          }} else {{
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {{
+              vb[c] = (kc < k_end && n0 + lc4 + c < N) ? {prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + lc4 + c)) : 0.0f;
+            }}
+          }}
+          *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
+        }}
+        __syncthreads();
+        compute_tile(sA, sB);
+        __syncthreads();
+      }}
+    }}
+  }} else
+#endif
+  {{
+    float* sA = sm_base;
+    float* sB = sA + kBK * kSA;
+    for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
+      for (int g = tid; g < kAGrps; g += 256) {{
+        const int lr = g / (BM >> 2);
+        const int lc4 = (g - lr * (BM >> 2)) << 2;
+        const int64_t kc = kk + lr;
+        float va[4];
+        if (kc < k_end && a_vec4 && (m0 + lc4 + 3 < M)) {{
+          {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + lc4, va);
+        }} else {{
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {{
+            va[c] = (kc < k_end && m0 + lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + lc4 + c)) : 0.0f;
+          }}
+        }}
+        *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
+      }}
+#pragma unroll
+      for (int g = tid; g < kBGrps; g += 256) {{
+        const int lr = g >> 4;
+        const int lc4 = (g & 15) << 2;
+        const int64_t kc = kk + lr;
+        float vb[4];
+        if (kc < k_end && b_vec4 && (n0 + lc4 + 3 < N)) {{
+          {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + lc4, vb);
+        }} else {{
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {{
+            vb[c] = (kc < k_end && n0 + lc4 + c < N) ? {prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + lc4 + c)) : 0.0f;
+          }}
+        }}
+        *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
+      }}
+      __syncthreads();
+      compute_tile(sA, sB);
+      __syncthreads();
+    }}
+  }}
+  if constexpr (kKSplit == 1) {{
+    if (write_direct) {{
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {{
+        const int r = m0 + ty * 4 + i;
+        if (r < M) {{
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {{
+            const int c = n0 + tx * 4 + j;
+            if (c < N) Cb[r * ldc + c] = alpha * acc[i][j];
+          }}
+        }}
+      }}
+    }} else {{
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {{
+        const int r = m0 + ty * 4 + i;
+        if (r < M) {{
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {{
+            const int c = n0 + tx * 4 + j;
+            if (c < N) atomicAdd(Cb + r * ldc + c, alpha * acc[i][j]);
+          }}
+        }}
+      }}
+    }}
+  }} else {{
+    float* sm_r = reinterpret_cast<float*>(sm_buf);
+    constexpr int kTileElems = BM * 64;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {{
+      *reinterpret_cast<float4*>(sm_r + grp * kTileElems + (ty * 4 + i) * 64 + tx * 4) =
+          make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+    }}
+    __syncthreads();
+    for (int e = tid; e < kTileElems; e += 256) {{
+      const int r = m0 + (e >> 6);
+      const int c = n0 + (e & 63);
+      if (r < M && c < N) {{
+        float sum = sm_r[e];
+#pragma unroll
+        for (int g = 1; g < kKSplit; ++g) sum += sm_r[g * kTileElems + e];
+        const float v = alpha * sum;
+        if (write_direct) Cb[r * ldc + c] = v;
+        else atomicAdd(Cb + r * ldc + c, v);
+      }}
+    }}
+  }}
+}}
+""",
+        )
+
+    if uses_dynk_gemm_tn_wmma or uses_dynk_gemm_tn_64:
+        kernel_defs.insert(
+            0,
+            f"""
+__device__ __forceinline__ void {prefix}dynk_cp_async_cg_16(
+    void* smem_ptr, const void* gmem_ptr, bool pred) {{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+  const int src_bytes = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\\n" :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+#endif
+}}
+""",
+        )
+
+    if uses_dynk_gemm_tn_narrow:
+        kernel_defs.insert(
+            0,
+            f"""
+template <typename TA, typename TB, int kMaxM = 32, int kMaxN = 16>
+__global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow(
+    int M, int N, int64_t K, float alpha,
+    const TA* __restrict__ A,
+    const TB* __restrict__ B,
+    float* __restrict__ C,
+    int ldc, int split_k, int write_direct, int transpose_out) {{
+  const int b_idx = static_cast<int>(blockIdx.x) / split_k;
+  const int sk_idx = static_cast<int>(blockIdx.x) - b_idx * split_k;
+  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
+  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
+  if (k_start >= k_end) return;
+  const TA* __restrict__ Ab = A + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(M);
+  const TB* __restrict__ Bb = B + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(N);
+  float* __restrict__ Cb = C + static_cast<int64_t>(b_idx) * static_cast<int64_t>(transpose_out ? N : M) * static_cast<int64_t>(ldc);
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  __shared__ float sm_r[8][kMaxN][kMaxM];
+  const bool a_vec4 = ((M & 3) == 0) && ((reinterpret_cast<uintptr_t>(Ab) & (sizeof(TA) * 4u - 1u)) == 0u);
+  if (a_vec4) {{
+    // Vectorized 4-element-per-lane path: 4x wider coalesced global loads (LDG.64/LDG.128),
+    // 2x K-loop unrolling for memory latency hiding, and compile-time kMaxN unrolling.
+    const int m4 = M >> 2;
+    const int m4_pad = (m4 <= 1) ? 1 : ((m4 <= 2) ? 2 : ((m4 <= 4) ? 4 : ((m4 <= 8) ? 8 : 16)));
+    const int shift_m4 = (m4 <= 1) ? 0 : ((m4 <= 2) ? 1 : ((m4 <= 4) ? 2 : ((m4 <= 8) ? 3 : 4)));
+    const int rows_per_warp = 32 >> shift_m4;
+    const int col_m4 = lane & (m4_pad - 1);
+    const int sub_r = lane >> shift_m4;
+    const int warp_k0 = warp_id * rows_per_warp;
+    const int64_t blk_k_stride = static_cast<int64_t>(8 * rows_per_warp);
+    const bool b_vec4 = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & (sizeof(TB) * 4u - 1u)) == 0u);
+    const int n4 = N >> 2;
+    const int src_base = sub_r << shift_m4;
+    float acc[4][kMaxN];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {{
+#pragma unroll
+      for (int j = 0; j < kMaxN; ++j) acc[q][j] = 0.0f;
+    }}
+    if (b_vec4 && n4 <= m4_pad) {{
+      for (int64_t kb = k_start + warp_k0; kb < k_end; kb += 2LL * blk_k_stride) {{
+        const int64_t k0 = kb + sub_r;
+        const int64_t k1 = k0 + blk_k_stride;
+        const bool v0 = (k0 < k_end);
+        const bool v1 = (k1 < k_end);
+        float a0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        float b0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        float a1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        float b1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        if (v0 && col_m4 < m4) {prefix}dynk_load4(Ab + k0 * static_cast<int64_t>(M) + (col_m4 << 2), a0);
+        if (v0 && col_m4 < n4) {prefix}dynk_load4(Bb + k0 * static_cast<int64_t>(N) + (col_m4 << 2), b0);
+        if (v1 && col_m4 < m4) {prefix}dynk_load4(Ab + k1 * static_cast<int64_t>(M) + (col_m4 << 2), a1);
+        if (v1 && col_m4 < n4) {prefix}dynk_load4(Bb + k1 * static_cast<int64_t>(N) + (col_m4 << 2), b1);
+#pragma unroll
+        for (int g = 0; g < (kMaxN >> 2); ++g) {{
+          if (g < n4) {{
+            const float b00 = __shfl_sync(0xffffffffu, b0[0], src_base + g);
+            const float b01 = __shfl_sync(0xffffffffu, b0[1], src_base + g);
+            const float b02 = __shfl_sync(0xffffffffu, b0[2], src_base + g);
+            const float b03 = __shfl_sync(0xffffffffu, b0[3], src_base + g);
+            const float b10 = __shfl_sync(0xffffffffu, b1[0], src_base + g);
+            const float b11 = __shfl_sync(0xffffffffu, b1[1], src_base + g);
+            const float b12 = __shfl_sync(0xffffffffu, b1[2], src_base + g);
+            const float b13 = __shfl_sync(0xffffffffu, b1[3], src_base + g);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {{
+              acc[q][g * 4 + 0] = fmaf(a0[q], b00, fmaf(a1[q], b10, acc[q][g * 4 + 0]));
+              acc[q][g * 4 + 1] = fmaf(a0[q], b01, fmaf(a1[q], b11, acc[q][g * 4 + 1]));
+              acc[q][g * 4 + 2] = fmaf(a0[q], b02, fmaf(a1[q], b12, acc[q][g * 4 + 2]));
+              acc[q][g * 4 + 3] = fmaf(a0[q], b03, fmaf(a1[q], b13, acc[q][g * 4 + 3]));
+            }}
+          }}
+        }}
+      }}
+    }} else if (b_vec4) {{
+      for (int64_t kb = k_start + warp_k0; kb < k_end; kb += blk_k_stride) {{
+        const int64_t k = kb + sub_r;
+        if (k < k_end && col_m4 < m4) {{
+          float av[4];
+          {prefix}dynk_load4(Ab + k * static_cast<int64_t>(M) + (col_m4 << 2), av);
+#pragma unroll
+          for (int g = 0; g < (kMaxN >> 2); ++g) {{
+            if (g < n4) {{
+              float bv[4];
+              {prefix}dynk_load4(Bb + k * static_cast<int64_t>(N) + (g << 2), bv);
+#pragma unroll
+              for (int q = 0; q < 4; ++q) {{
+                acc[q][g * 4 + 0] = fmaf(av[q], bv[0], acc[q][g * 4 + 0]);
+                acc[q][g * 4 + 1] = fmaf(av[q], bv[1], acc[q][g * 4 + 1]);
+                acc[q][g * 4 + 2] = fmaf(av[q], bv[2], acc[q][g * 4 + 2]);
+                acc[q][g * 4 + 3] = fmaf(av[q], bv[3], acc[q][g * 4 + 3]);
+              }}
+            }}
+          }}
+        }}
+      }}
+    }} else {{
+      for (int64_t kb = k_start + warp_k0; kb < k_end; kb += blk_k_stride) {{
+        const int64_t k = kb + sub_r;
+        if (k < k_end && col_m4 < m4) {{
+          float av[4];
+          {prefix}dynk_load4(Ab + k * static_cast<int64_t>(M) + (col_m4 << 2), av);
+#pragma unroll
+          for (int j = 0; j < kMaxN; ++j) {{
+            if (j < N) {{
+              const float bj = {prefix}dynk_to_f32(__ldg(Bb + k * static_cast<int64_t>(N) + j));
+#pragma unroll
+              for (int q = 0; q < 4; ++q) acc[q][j] = fmaf(av[q], bj, acc[q][j]);
+            }}
+          }}
+        }}
+      }}
+    }}
+#pragma unroll
+    for (int j = 0; j < kMaxN; ++j) {{
+      if (j < N) {{
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {{
+          float v = acc[q][j];
+          for (int off = 16; off >= m4_pad; off >>= 1) {{
+            v += __shfl_down_sync(0xffffffffu, v, off);
+          }}
+          if (sub_r == 0 && col_m4 < m4) sm_r[warp_id][j][(col_m4 << 2) + q] = v;
+        }}
+      }}
+    }}
+  }} else {{
+    const int m_pad = (M <= 4) ? 4 : ((M <= 8) ? 8 : ((M <= 16) ? 16 : 32));
+    const int shift_m = (M <= 4) ? 2 : ((M <= 8) ? 3 : ((M <= 16) ? 4 : 5));
+    const int rows_per_warp = 32 >> shift_m;
+    const int col_m = lane & (m_pad - 1);
+    const int sub_r = lane >> shift_m;
+    const int warp_k0 = warp_id * rows_per_warp;
+    const int64_t blk_k_stride = static_cast<int64_t>(8 * rows_per_warp);
+    const bool use_shfl_b = (N <= m_pad);
+    float acc[kMaxN];
+#pragma unroll
+    for (int j = 0; j < kMaxN; ++j) acc[j] = 0.0f;
+    for (int64_t kb = k_start + warp_k0; kb < k_end; kb += blk_k_stride) {{
+      const int64_t k = kb + sub_r;
+      const bool valid = (k < k_end);
+      const float a_v = (valid && col_m < M) ? {prefix}dynk_to_f32(__ldg(Ab + k * static_cast<int64_t>(M) + col_m)) : 0.0f;
+      if (use_shfl_b) {{
+        const float b_own = (valid && col_m < N) ? {prefix}dynk_to_f32(__ldg(Bb + k * static_cast<int64_t>(N) + col_m)) : 0.0f;
+        const int src_base = sub_r << shift_m;
+#pragma unroll
+        for (int j = 0; j < kMaxN; ++j) {{
+          if (j < N) {{
+            const float b_j = __shfl_sync(0xffffffffu, b_own, src_base + j);
+            acc[j] = fmaf(a_v, b_j, acc[j]);
+          }}
+        }}
+      }} else if (valid) {{
+#pragma unroll
+        for (int j = 0; j < kMaxN; ++j) {{
+          if (j < N) {{
+            const float b_j = {prefix}dynk_to_f32(__ldg(Bb + k * static_cast<int64_t>(N) + j));
+            acc[j] = fmaf(a_v, b_j, acc[j]);
+          }}
+        }}
+      }}
+    }}
+#pragma unroll
+    for (int j = 0; j < kMaxN; ++j) {{
+      if (j < N) {{
+        float v = acc[j];
+        for (int off = 16; off >= m_pad; off >>= 1) {{
+          v += __shfl_down_sync(0xffffffffu, v, off);
+        }}
+        if (sub_r == 0 && col_m < M) sm_r[warp_id][j][col_m] = v;
+      }}
+    }}
+  }}
+  __syncthreads();
+  const int mn_tot = M * N;
+  for (int idx = tid; idx < mn_tot; idx += 256) {{
+    const int r_m = idx / N;
+    const int r_j = idx - r_m * N;
+    float sum = sm_r[0][r_j][r_m];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) sum += sm_r[w][r_j][r_m];
+    const int out_idx = transpose_out ? (r_j * ldc + r_m) : (r_m * ldc + r_j);
+    if (write_direct) Cb[out_idx] = alpha * sum;
+    else atomicAdd(Cb + out_idx, alpha * sum);
+  }}
+}}
+""",
+        )
+
+    if uses_dynk_gemm_tn_64 or uses_dynk_gemm_tn_narrow or uses_dynk_gemm_tn_wmma:
+        bf16_dynk_helpers = (
+            f"""
+template <>
+__device__ __forceinline__ __nv_bfloat16 {prefix}dynk_zero<__nv_bfloat16>() {{
+  return __float2bfloat16(0.0f);
+}}
+template <>
+__device__ __forceinline__ __nv_bfloat16 {prefix}dynk_from_f32<__nv_bfloat16>(float v) {{
+  return __float2bfloat16(v);
+}}
+template <>
+__device__ __forceinline__ float {prefix}dynk_to_f32<__nv_bfloat16>(__nv_bfloat16 v) {{
+  return __bfloat162float(v);
+}}
+__device__ __forceinline__ void {prefix}dynk_load4(const __nv_bfloat16* __restrict__ p, float out[4]) {{
+  const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
+  const __nv_bfloat162 h0 = *reinterpret_cast<const __nv_bfloat162*>(&u.x);
+  const __nv_bfloat162 h1 = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
+  const float2 f0 = __bfloat1622float2(h0);
+  const float2 f1 = __bfloat1622float2(h1);
+  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+}}
+"""
+            if use_bf16_gemm
+            else ""
+        )
+        kernel_defs.insert(
+            0,
+            f"""
+template <typename T>
+__device__ __forceinline__ T {prefix}dynk_zero() {{
+  return static_cast<T>(0.0f);
+}}
+template <>
+__device__ __forceinline__ __half {prefix}dynk_zero<__half>() {{
+  return __float2half(0.0f);
+}}
+template <typename T>
+__device__ __forceinline__ T {prefix}dynk_from_f32(float v) {{
+  return static_cast<T>(v);
+}}
+template <>
+__device__ __forceinline__ __half {prefix}dynk_from_f32<__half>(float v) {{
+  return __float2half_rn(v);
+}}
+template <typename T>
+__device__ __forceinline__ float {prefix}dynk_to_f32(T v) {{
+  return static_cast<float>(v);
+}}
+template <>
+__device__ __forceinline__ float {prefix}dynk_to_f32<__half>(__half v) {{
+  return __half2float(v);
+}}
+__device__ __forceinline__ void {prefix}dynk_load4(const float* __restrict__ p, float out[4]) {{
+  const float4 v = __ldg(reinterpret_cast<const float4*>(p));
+  out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+}}
+__device__ __forceinline__ void {prefix}dynk_load4(const __half* __restrict__ p, float out[4]) {{
+  const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
+  const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
+  const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
+  const float2 f0 = __half22float2(h0);
+  const float2 f1 = __half22float2(h1);
+  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+}}
+{bf16_dynk_helpers}""",
+        )
+
+    if (
+        uses_auto_csr
+        and auto_csr_dst_idx_slot is not None
+        and "N" in sym_ids
+        and "E" in sym_ids
+    ):
+        kernel_defs.insert(
+            0,
+            f"""
+__global__ void __launch_bounds__(256) {prefix}auto_csr_zero_init(
+    int32_t* __restrict__ row_ptr, int32_t n_nodes, int64_t n_edges,
+    int32_t* __restrict__ d_valid) {{
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx == 0) {{
+    *d_valid = (n_nodes > 0 && n_nodes <= 1048576 && n_edges >= 0 && n_edges <= 2147483647LL) ? 1 : 0;
+  }}
+  if (idx <= n_nodes) row_ptr[idx] = 0;
+}}
+
+__global__ void __launch_bounds__(256) {prefix}auto_csr_mark(
+    const int64_t* __restrict__ dst_idx, int64_t n_edges, int32_t n_nodes,
+    int32_t* __restrict__ row_ptr, int32_t* __restrict__ d_valid) {{
+  const int64_t e = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
+  if (e >= n_edges) return;
+  const int64_t d = __ldg(dst_idx + e);
+  if (d < 0LL || d >= static_cast<int64_t>(n_nodes)) {{
+    *d_valid = 0;
+    return;
+  }}
+  if (e > 0LL && d < __ldg(dst_idx + e - 1LL)) {{
+    *d_valid = 0;
+    return;
+  }}
+  if (e + 1LL == n_edges || d != __ldg(dst_idx + e + 1LL)) {{
+    row_ptr[static_cast<int32_t>(d) + 1] = static_cast<int32_t>(e + 1LL);
+  }}
+}}
+
+__global__ void __launch_bounds__(256) {prefix}auto_csr_scan_blk(
+    int32_t* __restrict__ arr, int32_t m_len, int32_t* __restrict__ blk_max,
+    const int32_t* __restrict__ d_valid) {{
+  if (*d_valid == 0) return;
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  const int warp = t >> 5;
+  const int base = static_cast<int>(blockIdx.x) * 1024 + t * 4;
+  int32_t v0 = (base + 0 < m_len) ? arr[base + 0] : 0;
+  int32_t v1 = (base + 1 < m_len) ? arr[base + 1] : 0;
+  int32_t v2 = (base + 2 < m_len) ? arr[base + 2] : 0;
+  int32_t v3 = (base + 3 < m_len) ? arr[base + 3] : 0;
+  v1 = (v1 > v0) ? v1 : v0;
+  v2 = (v2 > v1) ? v2 : v1;
+  v3 = (v3 > v2) ? v3 : v2;
+  int32_t w = v3;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {{
+    int32_t u = __shfl_up_sync(0xffffffffu, w, d);
+    if (lane >= d && u > w) w = u;
+  }}
+  __shared__ int32_t sm_w[8];
+  if (lane == 31) sm_w[warp] = w;
+  __syncthreads();
+  if (warp == 0) {{
+    int32_t bw = (lane < 8) ? sm_w[lane] : 0;
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1) {{
+      int32_t u = __shfl_up_sync(0xffffffffu, bw, d);
+      if (lane >= d && u > bw) bw = u;
+    }}
+    if (lane < 8) sm_w[lane] = bw;
+  }}
+  __syncthreads();
+  int32_t pfx = (warp > 0) ? sm_w[warp - 1] : 0;
+  int32_t prev_l = __shfl_up_sync(0xffffffffu, w, 1);
+  if (lane > 0 && prev_l > pfx) pfx = prev_l;
+  if (base + 0 < m_len) arr[base + 0] = (v0 > pfx) ? v0 : pfx;
+  if (base + 1 < m_len) arr[base + 1] = (v1 > pfx) ? v1 : pfx;
+  if (base + 2 < m_len) arr[base + 2] = (v2 > pfx) ? v2 : pfx;
+  if (base + 3 < m_len) arr[base + 3] = (v3 > pfx) ? v3 : pfx;
+  if (t == 255 && blk_max != nullptr) blk_max[blockIdx.x] = sm_w[7];
+}}
+
+__global__ void __launch_bounds__(256) {prefix}auto_csr_apply_pfx(
+    int32_t* __restrict__ arr, int32_t m_len, const int32_t* __restrict__ blk_max,
+    const int32_t* __restrict__ d_valid) {{
+  if (*d_valid == 0 || blockIdx.x == 0) return;
+  const int32_t pfx = blk_max[blockIdx.x - 1];
+  const int base = static_cast<int>(blockIdx.x) * 1024 + threadIdx.x * 4;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {{
+    if (base + k < m_len && arr[base + k] < pfx) arr[base + k] = pfx;
+  }}
+}}
+
+__global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f32(
+    float* __restrict__ dst, int64_t n, const int32_t* __restrict__ d_valid) {{
+  if (*d_valid != 0) return;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
+  if (idx < n) dst[idx] = 0.0f;
+}}
+
+__global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
+    double* __restrict__ dst, int64_t n, const int32_t* __restrict__ d_valid) {{
+  if (*d_valid != 0) return;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
+  if (idx < n) dst[idx] = 0.0;
+}}
+""",
+        )
+        n_sid_ac = sym_ids["N"]
+        e_sid_ac = sym_ids["E"]
+        auto_csr_scratch_code = f"""  if (next_extents[{n_sid_ac}] > 0) {{
+    const size_t n_ac = static_cast<size_t>(next_extents[{n_sid_ac}]);
+    if (n_ac > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(int32_t) - 1ULL) return -5;
+    const size_t rp_bytes = ((n_ac + 1ULL) * sizeof(int32_t) + 255ULL) & ~255ULL;
+    if (n_ac > std::numeric_limits<size_t>::max() - 1024ULL) return -5;
+    const size_t nb_ac = (n_ac + 1024ULL) / 1024ULL;
+    if (nb_ac > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(int32_t)) return -5;
+    const size_t bm_bytes = (nb_ac * sizeof(int32_t) + 255ULL) & ~255ULL;
+    if (peak > std::numeric_limits<size_t>::max() - {ALIGNMENT - 1}ULL) return -5;
+    peak = (peak + {ALIGNMENT - 1}ULL) & ~{ALIGNMENT - 1}ULL;
+    next_auto_csr_offset = peak;
+    if (256ULL > std::numeric_limits<size_t>::max() - peak) return -5;
+    peak += 256ULL;
+    if (rp_bytes > std::numeric_limits<size_t>::max() - peak) return -5;
+    peak += rp_bytes;
+    next_auto_csr_blk_offset = peak;
+    if (bm_bytes > std::numeric_limits<size_t>::max() - peak) return -5;
+    peak += bm_bytes;
+  }} else {{
+    next_auto_csr_offset = 0ULL;
+    next_auto_csr_blk_offset = 0ULL;
+  }}"""
+        auto_csr_eval_code = f"""  if (ctx->csr.d_row_ptr == nullptr && ctx->sym_extents[{n_sid_ac}] > 0) {{
+    const int32_t n_ac = static_cast<int32_t>(ctx->sym_extents[{n_sid_ac}]);
+    const int64_t e_ac = ctx->sym_extents[{e_sid_ac}];
+    int32_t* d_valid_ac = reinterpret_cast<int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
+    int32_t* d_rptr_ac = reinterpret_cast<int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);
+    int32_t* d_bmax_ac = reinterpret_cast<int32_t*>(ctx->dynamic_arena + ctx->auto_csr_blk_offset);
+    const int64_t* d_dst_ac = reinterpret_cast<const int64_t*>(ctx->dynamic_arena + ctx->dyn_offsets[{auto_csr_dst_idx_slot}]);
+    {prefix}auto_csr_zero_init<<<static_cast<int>((static_cast<int64_t>(n_ac) + 256LL) / 256LL), 256, 0, stream>>>(d_rptr_ac, n_ac, e_ac, d_valid_ac);
+    if (e_ac > 0) {{
+      {prefix}auto_csr_mark<<<static_cast<int>((e_ac + 255LL) / 256LL), 256, 0, stream>>>(d_dst_ac, e_ac, n_ac, d_rptr_ac, d_valid_ac);
+    }}
+    const int32_t m_ac = n_ac + 1;
+    const int n_blk_ac = static_cast<int>((m_ac + 1023) / 1024);
+    {prefix}auto_csr_scan_blk<<<n_blk_ac, 256, 0, stream>>>(d_rptr_ac, m_ac, (n_blk_ac > 1 ? d_bmax_ac : nullptr), d_valid_ac);
+    if (n_blk_ac > 1) {{
+      {prefix}auto_csr_scan_blk<<<1, 256, 0, stream>>>(d_bmax_ac, n_blk_ac, nullptr, d_valid_ac);
+      {prefix}auto_csr_apply_pfx<<<n_blk_ac, 256, 0, stream>>>(d_rptr_ac, m_ac, d_bmax_ac, d_valid_ac);
+    }}
+  }}"""
+    else:
+        auto_csr_scratch_code = (
+            "  next_auto_csr_offset = 0ULL;\n  next_auto_csr_blk_offset = 0ULL;"
+        )
+        auto_csr_eval_code = ""
+
+    if mutable_fp16_eval_stmts:
+        mut_cast_block = "\n".join(mutable_fp16_eval_stmts)
+        auto_csr_eval_code = (
+            f"{mut_cast_block}\n{auto_csr_eval_code}"
+            if auto_csr_eval_code
+            else mut_cast_block
+        )
 
     scaled_bilinear_defs = emit_scaled_bilinear(
         "gqc_sb_f32_", dtype="float32", atomic_error=False
@@ -7160,11 +11986,56 @@ __global__ void __launch_bounds__(256) {kname}(
 
     from ._cuda_dynamic.host_api_template import render_cuda_dynamic_source
 
+    if chunk_size > 0 and chunk_sym_id >= 0:
+        chunk_scratch_code = f"""  if (next_extents[{chunk_sym_id}] > {chunk_size}LL) {{
+    const size_t _c_ext = static_cast<size_t>(next_extents[{chunk_sym_id}]);
+    if (_c_ext > std::numeric_limits<size_t>::max() - {chunk_size - 1}ULL) return -5;
+    const size_t _n_chunks = (_c_ext + {chunk_size - 1}ULL) / {chunk_size}ULL;
+    const size_t _n_slots = static_cast<size_t>({prefix}kNumDynSlots);
+    if (_n_slots > 0 && _n_chunks > std::numeric_limits<size_t>::max() / _n_slots) return -5;
+    const size_t _n_entries = _n_chunks * _n_slots;
+    if (_n_entries > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(size_t)) return -5;
+    const size_t _c_bytes = (_n_entries * sizeof(size_t) + 255ULL) & ~255ULL;
+    if (peak > std::numeric_limits<size_t>::max() - 255ULL) return -5;
+    const size_t _c_off = (peak + 255ULL) & ~255ULL;
+    if (_c_bytes > std::numeric_limits<size_t>::max() - _c_off) return -5;
+    if (enforce_budget && _c_off + _c_bytes > max_workspace_bytes) return -6;
+    next_host_chunk_offsets.resize(_n_entries);
+    for (size_t _c = 0; _c < _n_chunks; ++_c) {{
+      const size_t _s0 = _c * static_cast<size_t>({chunk_size}ULL);
+      for (int _sl = 0; _sl < {prefix}kNumDynSlots; ++_sl) {{
+        const auto& _sp = {prefix}kDynSpecs[_sl];
+        const size_t _shift = (_sp.sym_id == {chunk_sym_id} && _sp.max_extent_cap == 0) ? (_s0 * _sp.bytes_per_unit) : 0ULL;
+        next_host_chunk_offsets[_c * _n_slots + static_cast<size_t>(_sl)] = next_offs[_sl] + _shift;
+      }}
+    }}
+    next_chunk_offsets_arena_off = _c_off;
+    peak = _c_off + _c_bytes;
+  }} else {{
+    next_host_chunk_offsets.clear();
+    next_chunk_offsets_arena_off = 0ULL;
+  }}"""
+        chunk_upload_code = f"""  if (!ctx->host_chunk_offsets.empty() && (offs_changed || ctx->chunk_prepared_extent != next_extents[{chunk_sym_id}])) {{
+    if (cudaMemcpy(ctx->dynamic_arena + ctx->chunk_offsets_arena_off, ctx->host_chunk_offsets.data(),
+                   ctx->host_chunk_offsets.size() * sizeof(size_t), cudaMemcpyHostToDevice) != cudaSuccess) {{
+      ctx->prepared = false;
+      ctx->chunk_prepared_extent = -1;
+      return -4;
+    }}
+    ctx->chunk_prepared_extent = next_extents[{chunk_sym_id}];
+  }} else if (ctx->host_chunk_offsets.empty()) {{
+    ctx->chunk_prepared_extent = next_extents[{chunk_sym_id}];
+  }}"""
+    else:
+        chunk_scratch_code = ""
+        chunk_upload_code = ""
+
     cuda_source = render_cuda_dynamic_source(
         prefix=prefix,
         uses_cusolver=uses_cusolver,
         uses_conv_gemm=uses_conv_gemm,
         use_bf16_gemm=use_bf16_gemm,
+        use_wmma_dynk=uses_dynk_gemm_tn_wmma,
         use_fp8_fused_mlp=use_fp8_fused_mlp,
         scaled_bilinear_defs=scaled_bilinear_defs,
         static_arena_bytes=static_arena_bytes,
@@ -7188,10 +12059,112 @@ __global__ void __launch_bounds__(256) {kname}(
         fp16_conv_stmts=fp16_conv_stmts,
         fp16_scratch_code=fp16_scratch_code,
         mlp_scratch_code=mlp_scratch_code,
+        auto_csr_scratch_code=auto_csr_scratch_code,
+        auto_csr_eval_code=auto_csr_eval_code,
+        chunk_scratch_code=chunk_scratch_code,
+        chunk_upload_code=chunk_upload_code,
         topo_eval_stmts=topo_eval_stmts,
         final_eval_stmts=final_eval_stmts,
         extra_cuda=extra_cuda,
     )
+
+    auto_csr_active = bool(
+        uses_auto_csr
+        and auto_csr_dst_idx_slot is not None
+        and "N" in sym_ids
+        and "E" in sym_ids
+    )
+    lowp_dtype_name = (
+        "bfloat16" if use_bf16_gemm else ("float16" if use_lowp_gemm else "none")
+    )
+    workspace_layout_slots: list[dict[str, typing.Any]] = []
+    for sl_idx, (sid, bpu, first, last) in enumerate(dyn_slot_specs):
+        step_i = dyn_slot_step[sl_idx]
+        logical_dt = str(plan.steps[step_i].node.spec.dtype)
+        is_lowp_sl = step_i in fp16_dyn_steps
+        storage_dt = lowp_dtype_name if is_lowp_sl else logical_dt
+        workspace_layout_slots.append(
+            {
+                "slot_id": int(sl_idx),
+                "sym_id": int(sid),
+                "sym": sym_order[sid],
+                "bytes_per_unit": int(bpu),
+                "first_step": int(first),
+                "last_step": int(last),
+                "max_extent_cap": int(chunk_slot_caps.get(sl_idx, 0)),
+                "storage_dtype": storage_dt,
+                "logical_dtype": logical_dt,
+                "pinned": bool(sl_idx in pinned_full_slots),
+                "is_public_io": bool(sl_idx in public_dyn_slots),
+                "is_topo_invariant": bool(sl_idx in topo_dyn_slots),
+                "is_auto_csr_dst": bool(
+                    auto_csr_dst_idx_slot is not None
+                    and sl_idx == auto_csr_dst_idx_slot
+                ),
+                "lowp_lowered": bool(is_lowp_sl),
+            }
+        )
+
+    workspace_layout = {
+        "version": 1,
+        "alignment": int(ALIGNMENT),
+        "symbol_order": list(sym_order),
+        "storage_precision": str(gemm_precision).lower(),
+        "use_lowp_gemm": bool(use_lowp_gemm),
+        "lowp_dtype": lowp_dtype_name,
+        "dyn_slots": workspace_layout_slots,
+        "fp16_scratch": {
+            "enabled": bool(
+                use_lowp_gemm and (fp16_scratch_by_sym or fp16_scratch_static > 0)
+            ),
+            "element_bytes": 2,
+            "static_elements": int(fp16_scratch_static),
+            "pad_elements": int(fp16_scratch_pad),
+            "by_sym": {
+                sym_order[m_sid]: int(fac)
+                for m_sid, fac in sorted(fp16_scratch_by_sym.items())
+            },
+        },
+        "mlp_scratch": {
+            "enabled": bool(
+                mlp_match is not None and mlp_scratch_bufs > 0 and n_sym_id >= 0
+            ),
+            "sym": sym_order[n_sym_id] if n_sym_id >= 0 else None,
+            "num_bufs": int(mlp_scratch_bufs),
+            "width": int(mlp_scratch_width),
+            "element_bytes": 4,
+        },
+        "auto_csr_scratch": {
+            "enabled": auto_csr_active,
+            "sym": "N" if auto_csr_active else None,
+        },
+        "chunk_offsets_scratch": {
+            "enabled": bool(chunk_size > 0 and chunk_sym_id >= 0),
+            "sym": (
+                sym_order[chunk_sym_id]
+                if (chunk_size > 0 and chunk_sym_id >= 0)
+                else None
+            ),
+            "chunk_size": int(chunk_size),
+            "num_dyn_slots": int(len(dyn_slot_specs)),
+            "entry_bytes": 8,
+        },
+        "persistent": {
+            "static_arena_bytes": int(static_arena_bytes),
+            "fp16_weights_bytes": int(fp16_weights_bytes),
+            "mlp_wt_bytes": int(mlp_wt_bytes),
+            "csr_spline_bytes": int(csr_spline_bytes),
+            "weight_entries_arena_bytes": int(
+                sum(int(e["nbytes"]) for e in weight_entries)
+            ),
+            "static_constants_and_tables_bytes": int(
+                sum(int(e["nbytes"]) for e in static_entries)
+            ),
+            "static_io_bytes": int(
+                sum(int(nb) for is_d, _, nb in public_slots if not is_d)
+            ),
+        },
+    }
 
     manifest = {
         "format": "gqc-tensor-cuda-dynamic-v1",
@@ -7202,26 +12175,62 @@ __global__ void __launch_bounds__(256) {kname}(
         "static_arena_bytes": int(static_arena_bytes),
         "fp16_weights_bytes": int(fp16_weights_bytes),
         "dyn_slot_count": len(dyn_slot_specs),
+        "workspace_layout": workspace_layout,
         "cublas_gemm_count": len(gemm_steps),
         "node_local_region_count": len(node_regions),
-        "dag_parallel_lanes": int(
-            len(set(dag_sched.lane_of.values())) if has_dag_lanes else 1
-        ),
+        "dag_parallel_lanes": int(max_dag_lanes if has_dag_lanes else 1),
+        "chunked_segments": int(len(best_chunk_segs)),
+        "chunked_capped_slots": int(len(chunk_slot_caps)),
+        "chunk_size": int(chunk_size),
         "csr_edge_fused": (
             (csr_match is not None)
             or (bss_inline_match is not None)
             or (edge_demat_match is not None)
+            or (
+                edge_gemm_csr_match is not None
+                and edge_gemm_csr_match.supports_csr_x4_bridge
+            )
         ),
         "bilinear_spline_scatter_count": len(bss_matches),
         "bss_inline_edge_fused": bss_inline_match is not None,
-        "edge_demat_fused": edge_demat_match is not None,
+        "edge_demat_fused": (
+            (edge_demat_match is not None) or (edge_gemm_csr_match is not None)
+        ),
         "edge_demat_saved_e_slots": (
-            edge_demat_match.cost.saved_e_slots if edge_demat_match is not None else 0
+            edge_demat_match.cost.saved_e_slots
+            if edge_demat_match is not None
+            else (
+                edge_gemm_csr_match.cost.saved_e_slots
+                if edge_gemm_csr_match is not None
+                else 0
+            )
         ),
         "edge_demat_saved_bytes_per_edge": (
             edge_demat_match.cost.saved_bytes_per_edge
             if edge_demat_match is not None
-            else 0
+            else (
+                edge_gemm_csr_match.cost.saved_bytes_per_edge
+                if edge_gemm_csr_match is not None
+                else 0
+            )
+        ),
+        "edge_gemm_csr_fused": edge_gemm_csr_match is not None,
+        "edge_gemm_csr_rejection_reason": (
+            edge_gemm_csr_diag.rejection_reason
+            if edge_gemm_csr_diag is not None
+            else None
+        ),
+        "edge_gemm_csr_cost": (
+            edge_gemm_csr_match.cost.to_manifest_dict()
+            if edge_gemm_csr_match is not None
+            else (
+                edge_gemm_csr_diag.cost.to_manifest_dict()
+                if (
+                    edge_gemm_csr_diag is not None
+                    and edge_gemm_csr_diag.cost is not None
+                )
+                else None
+            )
         ),
         "fused_fp32_mlp": mlp_match is not None,
         "fused_mlp_implementation": (
@@ -7251,7 +12260,6 @@ __global__ void __launch_bounds__(256) {kname}(
         },
     }
     return cuda_source, manifest
-
 
 
 def pack_cuda_resident_dynamic_bundle(
@@ -7290,4 +12298,3 @@ def pack_cuda_resident_dynamic_bundle(
         weights_blob=weights_blob,
         manifest=manifest,
     )
-

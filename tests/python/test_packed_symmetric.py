@@ -67,9 +67,9 @@ def test_pack_unpack_roundtrip_and_exact_ad(batch_shape: tuple[int, ...]) -> Non
     weighted_sym_pack = build_pack_symmetric_program(
         n, batch_shape=batch_shape, symmetrize=True, weight_off_diagonal=True
     )
-    expected_bar_packed = execute(
-        weighted_sym_pack, {"dense": bar_dense}
-    ).outputs["packed"]
+    expected_bar_packed = execute(weighted_sym_pack, {"dense": bar_dense}).outputs[
+        "packed"
+    ]
     np.testing.assert_allclose(bar_packed, expected_bar_packed, atol=1e-13, rtol=1e-13)
 
 
@@ -92,7 +92,9 @@ def test_packed_symmetric_contraction_exact_frobenius_and_ad() -> None:
     contract_prog = build_packed_symmetric_contraction_program(
         n, left_c, right_c, batch_size=batches
     )
-    actual = execute(contract_prog, {"left": l_packed, "right": r_packed}).outputs["out"]
+    actual = execute(contract_prog, {"left": l_packed, "right": r_packed}).outputs[
+        "out"
+    ]
     np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-12)
 
     # JVP + VJP dot-test on packed contraction.
@@ -100,7 +102,9 @@ def test_packed_symmetric_contraction_exact_frobenius_and_ad() -> None:
     dr = rng.standard_normal(r_packed.shape)
     bar_out = rng.standard_normal(actual.shape)
     jvp_prog = linearize(contract_prog, ["left", "right"]).program
-    vjp_prog = transpose_program(contract_prog, ["out"], inputs=["left", "right"]).program
+    vjp_prog = transpose_program(
+        contract_prog, ["out"], inputs=["left", "right"]
+    ).program
     dout = execute(
         jvp_prog, {"left": l_packed, "right": r_packed, "d_left": dl, "d_right": dr}
     ).outputs["d_out"]
@@ -108,9 +112,7 @@ def test_packed_symmetric_contraction_exact_frobenius_and_ad() -> None:
         vjp_prog, {"left": l_packed, "right": r_packed, "bar_out": bar_out}
     ).outputs
     lhs = float(np.sum(bar_out * dout))
-    rhs = float(
-        np.sum(vjp_out["bar_left"] * dl) + np.sum(vjp_out["bar_right"] * dr)
-    )
+    rhs = float(np.sum(vjp_out["bar_left"] * dl) + np.sum(vjp_out["bar_right"] * dr))
     np.testing.assert_allclose(lhs, rhs, atol=1e-12, rtol=1e-12)
 
     # Verify CUDA plan lowers the contraction to a single direct GEMM.

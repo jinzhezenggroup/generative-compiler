@@ -1458,9 +1458,7 @@ def _vjp_fft(node: Node, values: typing.Any, bar: typing.Any) -> list[np.ndarray
     return [np.asarray(grad, dtype=src_spec.dtype)]
 
 
-def _vjp_cholesky(
-    node: Node, values: typing.Any, bar: typing.Any
-) -> list[np.ndarray]:
+def _vjp_cholesky(node: Node, values: typing.Any, bar: typing.Any) -> list[np.ndarray]:
     a_arr = values[0].astype(np.float64, copy=False)
     l_mat = np.linalg.cholesky(0.5 * (a_arr + np.swapaxes(a_arr, -1, -2)))
     bar_l = bar.astype(np.float64, copy=False)
@@ -1509,9 +1507,7 @@ def _vjp_triangular_solve(
     ]
 
 
-def _vjp_solve(
-    node: Node, values: typing.Any, bar: typing.Any
-) -> list[np.ndarray]:
+def _vjp_solve(node: Node, values: typing.Any, bar: typing.Any) -> list[np.ndarray]:
     a_arr = values[0].astype(np.float64, copy=False)
     b_arr = values[1].astype(np.float64, copy=False)
     bar_x = bar.astype(np.float64, copy=False)
@@ -1582,7 +1578,13 @@ def _conv_nd_grad_weight_numpy(
     sl_list: list[slice] = [slice(None), slice(None)]
     adj_pad: list[tuple[int, int]] = []
     for d_sz, k_sz, o_sz, s, (pl, _ph), dil in zip(
-        x.shape[2:], k_spatial, bar_y.shape[2:], strides, padding, dilations, strict=True
+        x.shape[2:],
+        k_spatial,
+        bar_y.shape[2:],
+        strides,
+        padding,
+        dilations,
+        strict=True,
     ):
         i_max = (o_sz - 1) * s - pl + (k_sz - 1) * dil
         if i_max < 0:
@@ -1605,9 +1607,7 @@ def _conv_nd_grad_weight_numpy(
     return np.transpose(gw_t, perm)
 
 
-def _vjp_conv_nd(
-    node: Node, values: typing.Any, bar: typing.Any
-) -> list[np.ndarray]:
+def _vjp_conv_nd(node: Node, values: typing.Any, bar: typing.Any) -> list[np.ndarray]:
     from .conv_codegen import conv_nd_transpose_numpy
 
     x, w = values[0], values[1]
@@ -1643,7 +1643,13 @@ def _vjp_conv_nd_transpose(
     adj_pad: list[tuple[int, int]] = []
     zero_y = False
     for d_sz, k_sz, o_sz, s, (pl, _ph), dil in zip(
-        bar.shape[2:], w.shape[2:], y.shape[2:], strides, padding, dilations, strict=True
+        bar.shape[2:],
+        w.shape[2:],
+        y.shape[2:],
+        strides,
+        padding,
+        dilations,
+        strict=True,
     ):
         eff_k = (k_sz - 1) * dil + 1
         need_end = (o_sz - 1) * s - pl + eff_k

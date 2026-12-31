@@ -73,8 +73,12 @@ class ScanProgram:
 
     def __post_init__(self) -> None:
         if len(self.carry_inputs) != len(self.carry_outputs) or not self.carry_inputs:
-            raise ValueError("ScanProgram requires non-empty 1-to-1 carry_inputs/carry_outputs")
-        live_in = {nd.attrs["name"]: nd.spec for nd in self.body.live_nodes if nd.op == "input"}
+            raise ValueError(
+                "ScanProgram requires non-empty 1-to-1 carry_inputs/carry_outputs"
+            )
+        live_in = {
+            nd.attrs["name"]: nd.spec for nd in self.body.live_nodes if nd.op == "input"
+        }
         for ci, co in zip(self.carry_inputs, self.carry_outputs, strict=True):
             if co not in self.body.outputs:
                 raise ValueError(f"missing carry output {co!r} in scan body")
@@ -157,7 +161,9 @@ def _infer_scan_length(
                 f"Scan sequence input {nm!r} has length {n_t}, expected {inferred}"
             )
     if inferred is None or inferred < 0:
-        raise ValueError("Scan length must be provided explicitly when xs_inputs is empty")
+        raise ValueError(
+            "Scan length must be provided explicitly when xs_inputs is empty"
+        )
     return inferred
 
 
@@ -256,11 +262,14 @@ def jvp_scan(
     """Forward-mode JVP through ``scan`` via pure IR ``linearize(scan.body)``."""
     xs_d = {nm: np.asarray((xs or {})[nm]) for nm in scan.xs_inputs}
     T = _infer_scan_length(scan, xs_d, length)
-    live_in = {nd.attrs["name"]: nd.spec for nd in scan.body.live_nodes if nd.op == "input"}
+    live_in = {
+        nd.attrs["name"]: nd.spec for nd in scan.body.live_nodes if nd.op == "input"
+    }
     diff_names = tuple(
         nm
         for nm in (*scan.carry_inputs, *scan.xs_inputs, *scan.param_inputs)
-        if nm in live_in and live_in[nm].dtype in ("float32", "float64", "complex64", "complex128")
+        if nm in live_in
+        and live_in[nm].dtype in ("float32", "float64", "complex64", "complex128")
     )
     diff_body = _enable_diff(scan.body, set(diff_names))
     diff_outs = tuple(
@@ -287,7 +296,11 @@ def jvp_scan(
         )
         for nm in scan.carry_inputs
     }
-    param_arr = {nm: np.asarray((params or {})[nm]) for nm in scan.param_inputs if nm in (params or {})}
+    param_arr = {
+        nm: np.asarray((params or {})[nm])
+        for nm in scan.param_inputs
+        if nm in (params or {})
+    }
     d_param = {
         nm: (
             np.asarray((tangents_params or {})[nm])
@@ -361,7 +374,10 @@ def jvp_scan(
         yo: (
             np.stack(ys_list[yo], axis=0)
             if T > 0
-            else np.empty((0, *scan.body.outputs[yo].spec.shape), dtype=np.dtype(scan.body.outputs[yo].spec.dtype))
+            else np.empty(
+                (0, *scan.body.outputs[yo].spec.shape),
+                dtype=np.dtype(scan.body.outputs[yo].spec.dtype),
+            )
         )
         for yo in scan.ys_outputs
     }
@@ -369,7 +385,10 @@ def jvp_scan(
         yo: (
             np.stack(dys_list[yo], axis=0)
             if T > 0
-            else np.empty((0, *scan.body.outputs[yo].spec.shape), dtype=np.dtype(scan.body.outputs[yo].spec.dtype))
+            else np.empty(
+                (0, *scan.body.outputs[yo].spec.shape),
+                dtype=np.dtype(scan.body.outputs[yo].spec.dtype),
+            )
         )
         for yo in scan.ys_outputs
     }
@@ -405,11 +424,14 @@ def vjp_scan(
         else max(1, int(checkpoint_every))
     )
 
-    live_in = {nd.attrs["name"]: nd.spec for nd in scan.body.live_nodes if nd.op == "input"}
+    live_in = {
+        nd.attrs["name"]: nd.spec for nd in scan.body.live_nodes if nd.op == "input"
+    }
     diff_names = tuple(
         nm
         for nm in (*scan.carry_inputs, *scan.xs_inputs, *scan.param_inputs)
-        if nm in live_in and live_in[nm].dtype in ("float32", "float64", "complex64", "complex128")
+        if nm in live_in
+        and live_in[nm].dtype in ("float32", "float64", "complex64", "complex128")
     )
     diff_body = _enable_diff(scan.body, set(diff_names))
     diff_outs = tuple(
@@ -481,7 +503,10 @@ def vjp_scan(
             yo: (
                 np.stack(ys_list[yo], axis=0)
                 if T > 0
-                else np.empty((0, *scan.body.outputs[yo].spec.shape), dtype=np.dtype(scan.body.outputs[yo].spec.dtype))
+                else np.empty(
+                    (0, *scan.body.outputs[yo].spec.shape),
+                    dtype=np.dtype(scan.body.outputs[yo].spec.dtype),
+                )
             )
             for yo in scan.ys_outputs
         }
@@ -526,7 +551,9 @@ def vjp_scan(
                     recomputed_steps += 1
                     cur = {
                         ci: np.asarray(step_out[co])
-                        for ci, co in zip(scan.carry_inputs, scan.carry_outputs, strict=True)
+                        for ci, co in zip(
+                            scan.carry_inputs, scan.carry_outputs, strict=True
+                        )
                     }
 
             for offset in range(c_end - c_start - 1, -1, -1):
@@ -566,7 +593,9 @@ def vjp_scan(
                         grad_xs[nm][t] = np.asarray(grads[grad_for_in[nm]])
                 for nm in grad_params:
                     if nm in grad_for_in:
-                        grad_params[nm] = grad_params[nm] + np.asarray(grads[grad_for_in[nm]])
+                        grad_params[nm] = grad_params[nm] + np.asarray(
+                            grads[grad_for_in[nm]]
+                        )
 
         return ScanVJPResult(
             final_carry=carry,
@@ -600,9 +629,13 @@ class WhileLoopProgram:
         if self.max_steps < 0:
             raise ValueError("WhileLoopProgram max_steps must be non-negative")
         if self.cond_output not in self.cond.outputs:
-            raise ValueError(f"missing cond_output {self.cond_output!r} in cond program")
+            raise ValueError(
+                f"missing cond_output {self.cond_output!r} in cond program"
+            )
         if len(self.carry_inputs) != len(self.carry_outputs) or not self.carry_inputs:
-            raise ValueError("WhileLoopProgram requires non-empty 1-to-1 carry_inputs/carry_outputs")
+            raise ValueError(
+                "WhileLoopProgram requires non-empty 1-to-1 carry_inputs/carry_outputs"
+            )
 
 
 @dataclass(frozen=True)
@@ -626,7 +659,11 @@ def execute_while(
     """Execute a bounded :class:`WhileLoopProgram` via interpreter or native CPU/CUDA."""
     cond_in = {nd.attrs["name"] for nd in loop.cond.live_nodes if nd.op == "input"}
     body_in = {nd.attrs["name"] for nd in loop.body.live_nodes if nd.op == "input"}
-    param_arr = {nm: np.asarray((params or {})[nm]) for nm in loop.param_inputs if nm in (params or {})}
+    param_arr = {
+        nm: np.asarray((params or {})[nm])
+        for nm in loop.param_inputs
+        if nm in (params or {})
+    }
     carry = {nm: np.asarray(init_carry[nm]).copy() for nm in loop.carry_inputs}
 
     cond_runner: CompiledDynamicProgram | None = None

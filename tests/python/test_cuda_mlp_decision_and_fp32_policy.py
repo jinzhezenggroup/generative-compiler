@@ -64,7 +64,11 @@ def test_select_fused_mlp_policy_boundaries_and_native_fp32() -> None:
 
     # 1. sm_120 with gemm_precision="fp32" and auto policy prefers 3xFP16 compensated TC for H=240.
     dec_auto = select_fused_mlp_implementation(
-        m240, gemm_precision="fp32", target_sm_major=12, target_sm_minor=0, fp32_tc_policy="auto"
+        m240,
+        gemm_precision="fp32",
+        target_sm_major=12,
+        target_sm_minor=0,
+        fp32_tc_policy="auto",
     )
     assert dec_auto.selected == "fp32_3xfp16_compensated_tc"
     assert dec_auto.operand_precision == "fp32_3xfp16_compensated"
@@ -73,22 +77,36 @@ def test_select_fused_mlp_policy_boundaries_and_native_fp32() -> None:
 
     # 2. gemm_precision="fp32_native" NEVER selects 3xFP16 compensated TC, even if policy="1"!
     dec_native = select_fused_mlp_implementation(
-        m240, gemm_precision="fp32_native", target_sm_major=12, target_sm_minor=0, fp32_tc_policy="1"
+        m240,
+        gemm_precision="fp32_native",
+        target_sm_major=12,
+        target_sm_minor=0,
+        fp32_tc_policy="1",
     )
     assert dec_native.selected == "fp32_simt"
     assert dec_native.operand_precision == "fp32_native"
-    assert any(c == "fp32_3xfp16_compensated_tc" for c, _ in dec_native.declined_candidates)
+    assert any(
+        c == "fp32_3xfp16_compensated_tc" for c, _ in dec_native.declined_candidates
+    )
 
     # 3. GQC_FP32_TC_MLP=0 (fp32_tc_policy="0") disables 3xFP16 TC and selects native SIMT.
     dec_off = select_fused_mlp_implementation(
-        m256, gemm_precision="fp32", target_sm_major=12, target_sm_minor=0, fp32_tc_policy="0"
+        m256,
+        gemm_precision="fp32",
+        target_sm_major=12,
+        target_sm_minor=0,
+        fp32_tc_policy="0",
     )
     assert dec_off.selected == "fp32_simt"
     assert dec_off.operand_precision == "fp32_native"
 
     # 4. sm_80 with auto policy prefers native SIMT (when admissible).
     dec_sm80 = select_fused_mlp_implementation(
-        m240, gemm_precision="fp32", target_sm_major=8, target_sm_minor=0, fp32_tc_policy="auto"
+        m240,
+        gemm_precision="fp32",
+        target_sm_major=8,
+        target_sm_minor=0,
+        fp32_tc_policy="auto",
     )
     assert dec_sm80.selected == "fp32_simt"
     assert dec_sm80.operand_precision == "fp32_native"
@@ -103,11 +121,19 @@ def test_select_fused_mlp_policy_boundaries_and_native_fp32() -> None:
         fp32_tc_policy="1",
     )
     assert dec_low_smem.selected != "fp32_3xfp16_compensated_tc"
-    assert any("req_smem" in reason for cand, reason in dec_low_smem.declined_candidates if cand == "fp32_3xfp16_compensated_tc")
+    assert any(
+        "req_smem" in reason
+        for cand, reason in dec_low_smem.declined_candidates
+        if cand == "fp32_3xfp16_compensated_tc"
+    )
 
     # 6. D_IN=576 (> 512) is declined cleanly for 3xFP16 TC.
     dec_tw = select_fused_mlp_implementation(
-        m_too_wide, gemm_precision="fp32", target_sm_major=12, target_sm_minor=0, fp32_tc_policy="1"
+        m_too_wide,
+        gemm_precision="fp32",
+        target_sm_major=12,
+        target_sm_minor=0,
+        fp32_tc_policy="1",
     )
     assert dec_tw.selected != "fp32_3xfp16_compensated_tc"
 
@@ -153,7 +179,9 @@ def test_3xfp16_compensated_vs_native_fp32_numerical_contract() -> None:
         assert abs(got - ref) / max(abs(ref), 1e-30) < 1e-6
 
 
-def test_cuda_manifest_records_mlp_precision_and_separates_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cuda_manifest_records_mlp_precision_and_separates_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Issue #33 & #36: verify manifest records effective MLP implementation/operand precision
     and generated CUDA sources differ cleanly between fp32 (3xFP16 TC) and fp32_native."""
     from generative_compiler.mlip.array_api_trace import (
@@ -169,17 +197,27 @@ def test_cuda_manifest_records_mlp_precision_and_separates_cache(monkeypatch: py
         h = x
         for l_idx in range(3):
             k_in = d_in if l_idx == 0 else h_width
-            w_np = (rng.normal(size=(k_in, h_width)) * (0.5 / np.sqrt(k_in))).astype(np.float32)
+            w_np = (rng.normal(size=(k_in, h_width)) * (0.5 / np.sqrt(k_in))).astype(
+                np.float32
+            )
             b_np = (rng.normal(size=(h_width,)) * 0.05).astype(np.float32)
-            z = tr.add(tr.matmul(h, tr.asarray(w_np, dtype="float32")), tr.asarray(b_np, dtype="float32"))
+            z = tr.add(
+                tr.matmul(h, tr.asarray(w_np, dtype="float32")),
+                tr.asarray(b_np, dtype="float32"),
+            )
             sig = tr.divide(1.0, tr.add(1.0, tr.exp(tr.multiply(z, -1.0))))
             y = tr.multiply(z, sig)
             h = tr.add(h, y) if l_idx > 0 else y
-        w_out = (rng.normal(size=(h_width, 1)) * (0.5 / np.sqrt(h_width))).astype(np.float32)
+        w_out = (rng.normal(size=(h_width, 1)) * (0.5 / np.sqrt(h_width))).astype(
+            np.float32
+        )
         b_out = np.array([0.125], dtype=np.float32)
         e_atom = tr.astype(
             tr.reshape(
-                tr.add(tr.matmul(h, tr.asarray(w_out, dtype="float32")), tr.asarray(b_out, dtype="float32")),
+                tr.add(
+                    tr.matmul(h, tr.asarray(w_out, dtype="float32")),
+                    tr.asarray(b_out, dtype="float32"),
+                ),
                 (n_trace,),
             ),
             "float64",
@@ -219,6 +257,12 @@ def test_cuda_manifest_records_mlp_precision_and_separates_cache(monkeypatch: py
     assert b_nat.manifest["fused_mlp_implementation"] == "fp32_simt"
     assert b_nat.manifest["fused_mlp_operand_precision"] == "fp32_native"
     assert b_nat.manifest["fused_mlp_accum_precision"] == "fp32"
-    assert any(c == "fp32_3xfp16_compensated_tc" for c, _ in b_nat.manifest["fused_mlp_declined_candidates"])
+    assert any(
+        c == "fp32_3xfp16_compensated_tc"
+        for c, _ in b_nat.manifest["fused_mlp_declined_candidates"]
+    )
     # Generated CUDA source hashes MUST differ so native_jit cache keys never collide!
-    assert hashlib.sha256(b_tc.cuda_source.encode()).hexdigest() != hashlib.sha256(b_nat.cuda_source.encode()).hexdigest()
+    assert (
+        hashlib.sha256(b_tc.cuda_source.encode()).hexdigest()
+        != hashlib.sha256(b_nat.cuda_source.encode()).hexdigest()
+    )

@@ -26,6 +26,35 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
+from .indexed_halo import (
+    INDEXED_HALO_LOWERED_SCHEMA,
+    INDEXED_HALO_SCHEMA,
+    AsyncIndexedHaloTransport,
+    BlockingIndexedHaloTransport,
+    IndexedHaloExchangeDescriptor,
+    IndexedHaloLayerCallbacks,
+    IndexedHaloLayerMetrics,
+    IndexedHaloRequest,
+    IndexedHaloStageOp,
+    IndexedHaloStepMetrics,
+    IndexedHaloTopologyCache,
+    IndexedHaloTransport,
+    LoweredIndexedHaloProgram,
+    PeerExchangeSlice,
+    RankHaloPlan,
+    RankRowPartition,
+    assemble_global_rows,
+    execute_indexed_halo_layers,
+    execute_indexed_halo_step,
+    lower_indexed_halo_program,
+    pack_indexed_halo_sends,
+    partition_owned_rows,
+    scatter_global_rows,
+    simulate_indexed_halo_adjoint,
+    simulate_indexed_halo_forward,
+    unpack_indexed_halo_recvs,
+    verify_indexed_halo_lowered_program,
+)
 from .layout import DenseLayout
 from .program import PlanCall, ProgramBuffer, ProgramIR
 from .provenance import canonical_hash
@@ -474,6 +503,7 @@ _MPI_OP_SYMBOL = {
     "all_gather": "MPI_Allgather",
     "all_to_all": "MPI_Alltoall",
     "halo_exchange": "MPI_Sendrecv",
+    "indexed_halo_exchange": "gqc_mpi_indexed_halo_exchange",
 }
 
 _DEVICE_COLLECTIVE_OP_SYMBOL = {
@@ -482,6 +512,7 @@ _DEVICE_COLLECTIVE_OP_SYMBOL = {
     "all_gather": "gqc_device_all_gather",
     "all_to_all": "gqc_device_all_to_all",
     "halo_exchange": "gqc_device_halo_exchange",
+    "indexed_halo_exchange": "gqc_device_indexed_halo_exchange",
 }
 
 
@@ -790,3 +821,41 @@ def simulate_spmd_execution(
         )
     _ = math.prod
     return assembled
+
+
+__all__ = [
+    "INDEXED_HALO_LOWERED_SCHEMA",
+    "INDEXED_HALO_SCHEMA",
+    "AsyncIndexedHaloTransport",
+    "BlockingIndexedHaloTransport",
+    "CallShardingRule",
+    "IndexedHaloExchangeDescriptor",
+    "IndexedHaloLayerCallbacks",
+    "IndexedHaloLayerMetrics",
+    "IndexedHaloRequest",
+    "IndexedHaloStageOp",
+    "IndexedHaloStepMetrics",
+    "IndexedHaloTopologyCache",
+    "IndexedHaloTransport",
+    "LoweredIndexedHaloProgram",
+    "LoweredCollectiveOp",
+    "PeerExchangeSlice",
+    "RankHaloPlan",
+    "RankRowPartition",
+    "SpmdRankProgram",
+    "assemble_global_rows",
+    "emit_spmd_dispatch_cpp",
+    "execute_indexed_halo_layers",
+    "execute_indexed_halo_step",
+    "lower_indexed_halo_program",
+    "lower_spmd_program",
+    "pack_indexed_halo_sends",
+    "partition_owned_rows",
+    "propagate_spmd_sharding",
+    "scatter_global_rows",
+    "simulate_indexed_halo_adjoint",
+    "simulate_indexed_halo_forward",
+    "simulate_spmd_execution",
+    "unpack_indexed_halo_recvs",
+    "verify_indexed_halo_lowered_program",
+]

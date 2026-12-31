@@ -412,7 +412,11 @@ class JaxprLowerer:
         return [_read(v) for v in jaxpr.outvars]
 
     def _lower_int_array_compare(
-        self, op_name: str, sym_int: typing.Any, const_arr: np.ndarray, out_shape: tuple[int, ...]
+        self,
+        op_name: str,
+        sym_int: typing.Any,
+        const_arr: np.ndarray,
+        out_shape: tuple[int, ...],
     ) -> SymbolicArray:
         """Lower comparison between a bounded symbolic int64 tensor and a constant int array."""
         tr = self.tr
@@ -437,7 +441,9 @@ class JaxprLowerer:
         orig_len = origin.shape[0]
         dyn_axis = sym_shape.index(orig_len)
         # Reshape const_arr to match out_shape with axis dyn_axis collapsed to 1.
-        c_bc = np.broadcast_to(const_arr, tuple(1 if i == dyn_axis else d for i, d in enumerate(out_shape)))
+        c_bc = np.broadcast_to(
+            const_arr, tuple(1 if i == dyn_axis else d for i, d in enumerate(out_shape))
+        )
         vals = np.arange(bound, dtype=np.int64)
         v_shape = tuple(bound if i == dyn_axis else 1 for i in range(len(out_shape)))
         lut_bool = cmp_fn(vals.reshape(v_shape), c_bc)
@@ -446,7 +452,11 @@ class JaxprLowerer:
         lut_sym = tr.asarray(lut_axis0, dtype="float32")
         gathered = tr.take(lut_sym, origin, axis=0)
         if dyn_axis != 0:
-            perm = list(range(1, dyn_axis + 1)) + [0] + list(range(dyn_axis + 1, len(out_shape)))
+            perm = (
+                list(range(1, dyn_axis + 1))
+                + [0]
+                + list(range(dyn_axis + 1, len(out_shape)))
+            )
             gathered = tr.permute_dims(gathered, tuple(perm))
         return tr.greater(gathered, 0.5)
 
@@ -462,7 +472,9 @@ class JaxprLowerer:
         (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = dimension_numbers
         lhs_s, rhs_s = self._promote_bin(lhs, rhs)
         if preferred_element_type is not None:
-            pref_dt = _jax_dtype_to_str(preferred_element_type, self.default_float_dtype)
+            pref_dt = _jax_dtype_to_str(
+                preferred_element_type, self.default_float_dtype
+            )
             lhs_s = self._cast_sym(lhs_s, pref_dt)
             rhs_s = self._cast_sym(rhs_s, pref_dt)
 
@@ -474,7 +486,9 @@ class JaxprLowerer:
                 and tuple(rhs_contract) == (0,)
             ):
                 return tr.matmul(lhs_s, rhs_s)
-            res = tr.tensordot(lhs_s, rhs_s, axes=(tuple(lhs_contract), tuple(rhs_contract)))
+            res = tr.tensordot(
+                lhs_s, rhs_s, axes=(tuple(lhs_contract), tuple(rhs_contract))
+            )
             if tuple(res.shape) != out_shape:
                 res = tr.reshape(res, out_shape)
             return res
@@ -576,7 +590,9 @@ class JaxprLowerer:
         else:
             # Check if any newly-broadcast axis matches a dynamic SymDim anchor (N or E).
             new_dyn = any(
-                vshape_t[i] == 1 and shape[i] != 1 and self._has_dynamic_anchor(shape[i])
+                vshape_t[i] == 1
+                and shape[i] != 1
+                and self._has_dynamic_anchor(shape[i])
                 for i in range(len(shape))
             )
             if new_dyn and str(reshaped.dtype) in ("float32", "float64"):
@@ -738,7 +754,11 @@ class JaxprLowerer:
         name = eqn.primitive.name
         params = eqn.params
         out_aval = eqn.outvars[0].aval if len(eqn.outvars) == 1 else None
-        out_shape = tuple(int(d) for d in out_aval.shape) if out_aval is not None and hasattr(out_aval, "shape") else ()
+        out_shape = (
+            tuple(int(d) for d in out_aval.shape)
+            if out_aval is not None and hasattr(out_aval, "shape")
+            else ()
+        )
 
         # --- Sub-jaxprs (jit / pjit / custom_jvp / custom_vjp / remat / scan) ---
         if name in ("jit", "pjit"):
@@ -754,13 +774,17 @@ class JaxprLowerer:
                         for sub_k in ("jaxpr", "call_jaxpr"):
                             if sub_k in eq.params:
                                 nested = eq.params[sub_k]
-                                nested_j = nested.jaxpr if hasattr(nested, "jaxpr") else nested
+                                nested_j = (
+                                    nested.jaxpr if hasattr(nested, "jaxpr") else nested
+                                )
                                 if _has_lu_or_trsm(nested_j):
                                     return True
                     return False
 
                 if _has_lu_or_trsm(sub.jaxpr):
-                    return [tr.solve(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))]
+                    return [
+                        tr.solve(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))
+                    ]
             return self._eval_jaxpr(sub.jaxpr, sub.consts, invals)
 
         if name in ("xla_call", "custom_jvp_call", "custom_vjp_call"):
@@ -912,7 +936,7 @@ class JaxprLowerer:
                 return 1.0 / x
             if y == -2:
                 return 1.0 / (x * x)
-            return x**float(y)
+            return x ** float(y)
 
         if name == "max":
             a, b = invals
@@ -968,7 +992,11 @@ class JaxprLowerer:
 
         if name == "cbrt":
             x = _ensure_sym(tr, invals[0])
-            return tr.where(tr.greater_equal(x, 0.0), tr.abs(x) ** (1.0 / 3.0), -(tr.abs(x) ** (1.0 / 3.0)))
+            return tr.where(
+                tr.greater_equal(x, 0.0),
+                tr.abs(x) ** (1.0 / 3.0),
+                -(tr.abs(x) ** (1.0 / 3.0)),
+            )
 
         if name == "exp":
             ca = self._get_const(invals[0])
@@ -1028,13 +1056,14 @@ class JaxprLowerer:
         if name == "round":
             method = params.get("rounding_method", 0)
             is_away_from_zero = (
-                (isinstance(method, int) and method == 0)
-                or "AWAY_FROM_ZERO" in str(method)
-            )
+                isinstance(method, int) and method == 0
+            ) or "AWAY_FROM_ZERO" in str(method)
             ca = self._get_const(invals[0])
             if ca is not None:
                 if is_away_from_zero:
-                    return self._const_to_value(np.sign(ca) * np.floor(np.abs(ca) + 0.5))
+                    return self._const_to_value(
+                        np.sign(ca) * np.floor(np.abs(ca) + 0.5)
+                    )
                 return self._const_to_value(np.round(ca))
             x = _ensure_sym(tr, invals[0])
             if is_away_from_zero:
@@ -1072,7 +1101,11 @@ class JaxprLowerer:
             return tr.where(
                 tr.greater(x, 0.0),
                 tr.asarray(1.0, dtype=dt),
-                tr.where(tr.less(x, 0.0), tr.asarray(-1.0, dtype=dt), tr.asarray(0.0, dtype=dt)),
+                tr.where(
+                    tr.less(x, 0.0),
+                    tr.asarray(-1.0, dtype=dt),
+                    tr.asarray(0.0, dtype=dt),
+                ),
             )
 
         if name == "is_finite":
@@ -1094,7 +1127,12 @@ class JaxprLowerer:
                 return self._const_to_value(op_map[name](ca, cb))
 
             # Recognize JAX's negative-index normalization: lt(nonneg_idx, 0)
-            if name == "lt" and id(a) in self._nonneg_ids and _is_scalar_const(b) and int(b) == 0:
+            if (
+                name == "lt"
+                and id(a) in self._nonneg_ids
+                and _is_scalar_const(b)
+                and int(b) == 0
+            ):
                 res = ("_lt_zero_false", a)
                 self._lt_zero_nonneg[id(res)] = a
                 return res
@@ -1112,10 +1150,27 @@ class JaxprLowerer:
                 return res
 
             # Handle symbolic int64 array vs constant int array (e.g. jax.nn.one_hot).
-            if (_is_sym(a) or _is_int_expr(a)) and str(a.dtype) == "int64" and cb is not None and cb.ndim > 0:
+            if (
+                (_is_sym(a) or _is_int_expr(a))
+                and str(a.dtype) == "int64"
+                and cb is not None
+                and cb.ndim > 0
+            ):
                 return self._lower_int_array_compare(name, a, cb, out_shape)
-            if (_is_sym(b) or _is_int_expr(b)) and str(b.dtype) == "int64" and ca is not None and ca.ndim > 0:
-                flip = {"eq": "eq", "ne": "ne", "lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}
+            if (
+                (_is_sym(b) or _is_int_expr(b))
+                and str(b.dtype) == "int64"
+                and ca is not None
+                and ca.ndim > 0
+            ):
+                flip = {
+                    "eq": "eq",
+                    "ne": "ne",
+                    "lt": "gt",
+                    "le": "ge",
+                    "gt": "lt",
+                    "ge": "le",
+                }
                 return self._lower_int_array_compare(flip[name], b, ca, out_shape)
 
             tr_cmp = {
@@ -1259,7 +1314,12 @@ class JaxprLowerer:
                 else:
                     parts = [
                         tr.squeeze(
-                            cur[tuple(slice(i, i + 1) if d == ax else slice(None) for d in range(cur.ndim))],
+                            cur[
+                                tuple(
+                                    slice(i, i + 1) if d == ax else slice(None)
+                                    for d in range(cur.ndim)
+                                )
+                            ],
                             axis=ax,
                         )
                         for i in range(sz)
@@ -1362,7 +1422,11 @@ class JaxprLowerer:
             starts = tuple(int(s) for s in params["start_indices"])
             limits = tuple(int(s) for s in params["limit_indices"])
             strides = params.get("strides")
-            strides_t = tuple(int(s) for s in strides) if strides is not None else (1,) * len(starts)
+            strides_t = (
+                tuple(int(s) for s in strides)
+                if strides is not None
+                else (1,) * len(starts)
+            )
             ca = self._get_const(invals[0])
             if ca is not None:
                 sl = tuple(slice(a, b, s) for a, b, s in zip(starts, limits, strides_t))
@@ -1382,7 +1446,9 @@ class JaxprLowerer:
             x = _ensure_sym(tr, invals[0])
             cur = x
             for d in dims:
-                idx = tr.asarray(np.arange(cur.shape[d] - 1, -1, -1, dtype=np.int64), dtype="int64")
+                idx = tr.asarray(
+                    np.arange(cur.shape[d] - 1, -1, -1, dtype=np.int64), dtype="int64"
+                )
                 cur = tr.take(cur, idx, axis=d)
             return cur
 
@@ -1393,17 +1459,31 @@ class JaxprLowerer:
             cur = x
             for ax, (lo, hi, interior) in enumerate(padding_config):
                 if interior != 0:
-                    raise NotImplementedError(f"Interior padding ({interior}) is not supported")
+                    raise NotImplementedError(
+                        f"Interior padding ({interior}) is not supported"
+                    )
                 if lo == 0 and hi == 0:
                     continue
                 pieces = []
                 if lo > 0:
-                    p_shape = tuple(lo if d == ax else cur.shape[d] for d in range(cur.ndim))
-                    pieces.append(self._anchor_shape(p_shape, _scalar_val(pad_val), str(cur.dtype)))
+                    p_shape = tuple(
+                        lo if d == ax else cur.shape[d] for d in range(cur.ndim)
+                    )
+                    pieces.append(
+                        self._anchor_shape(
+                            p_shape, _scalar_val(pad_val), str(cur.dtype)
+                        )
+                    )
                 pieces.append(cur)
                 if hi > 0:
-                    p_shape = tuple(hi if d == ax else cur.shape[d] for d in range(cur.ndim))
-                    pieces.append(self._anchor_shape(p_shape, _scalar_val(pad_val), str(cur.dtype)))
+                    p_shape = tuple(
+                        hi if d == ax else cur.shape[d] for d in range(cur.ndim)
+                    )
+                    pieces.append(
+                        self._anchor_shape(
+                            p_shape, _scalar_val(pad_val), str(cur.dtype)
+                        )
+                    )
                 cur = tr.concat(pieces, axis=ax)
             return cur
 
@@ -1415,7 +1495,9 @@ class JaxprLowerer:
         if name == "conj":
             return tr.conj(_ensure_sym(tr, invals[0]))
         if name == "complex":
-            return tr.complex_compose(_ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1]))
+            return tr.complex_compose(
+                _ensure_sym(tr, invals[0]), _ensure_sym(tr, invals[1])
+            )
         if name == "fft":
             x = _ensure_sym(tr, invals[0])
             fft_type = params["fft_type"]
@@ -1433,7 +1515,8 @@ class JaxprLowerer:
                 last_ax = axes[-1]
                 half = fft_lengths[-1] // 2 + 1
                 ranges = tuple(
-                    (0, half) if d == last_ax else (0, x.shape[d]) for d in range(x.ndim)
+                    (0, half) if d == last_ax else (0, x.shape[d])
+                    for d in range(x.ndim)
                 )
                 return SymbolicArray(tensor_ir.slice_tensor(full.node, ranges))
             if fft_type == 3 or ft_str.endswith(".IRFFT") or ft_str == "IRFFT":
@@ -1448,9 +1531,7 @@ class JaxprLowerer:
                     pos = tuple(range(tail_len, 0, -1))
                     tail_idx = Index(
                         f"irfft_tail_{tail_len}",
-                        IndexSpace(
-                            f"_array_extent_{tail_len}", "matrix", tail_len
-                        ),
+                        IndexSpace(f"_array_extent_{tail_len}", "matrix", tail_len),
                     )
                     mirrored_node = tensor_ir.conjugate(
                         tensor_ir.indexed_gather(x.node, last_ax, pos, tail_idx)
@@ -1470,9 +1551,7 @@ class JaxprLowerer:
                             )
                     full_idx = Index(
                         f"irfft_full_{full_n}",
-                        IndexSpace(
-                            f"_array_extent_{full_n}", "matrix", full_n
-                        ),
+                        IndexSpace(f"_array_extent_{full_n}", "matrix", full_n),
                     )
                     spec = SymbolicArray(
                         tensor_ir.concat((x.node, mirrored_node), last_ax, full_idx)
@@ -1538,11 +1617,16 @@ class JaxprLowerer:
             lhs_dil = params.get("lhs_dilation")
             rhs_dil = params.get("rhs_dilation")
             if lhs_dil is not None and any(int(v) != 1 for v in lhs_dil):
-                raise NotImplementedError(f"conv_general_dilated lhs_dilation={lhs_dil}")
-            if int(params.get("feature_group_count", 1)) != 1 or int(
-                params.get("batch_group_count", 1)
-            ) != 1:
-                raise NotImplementedError("Grouped conv_general_dilated is not supported")
+                raise NotImplementedError(
+                    f"conv_general_dilated lhs_dilation={lhs_dil}"
+                )
+            if (
+                int(params.get("feature_group_count", 1)) != 1
+                or int(params.get("batch_group_count", 1)) != 1
+            ):
+                raise NotImplementedError(
+                    "Grouped conv_general_dilated is not supported"
+                )
             dilations = (
                 tuple(int(v) for v in rhs_dil)
                 if rhs_dil is not None

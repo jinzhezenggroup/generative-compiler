@@ -193,16 +193,18 @@ def tabulate_radial_mlp_program(
             chunk[: end - start] = pts[start:end]
             chunk[end - start :] = pts[end - 1]
             x_arr = chunk.reshape(in_node.spec.shape)
-            p_out = execute(program, {**base_feeds, radial_input: x_arr}).outputs[target_output]
+            p_out = execute(program, {**base_feeds, radial_input: x_arr}).outputs[
+                target_output
+            ]
             j_out = execute(
                 jvp.program, {**base_feeds, radial_input: x_arr, d_in_name: ones_t}
             ).outputs[d_out_name]
-            vals[start:end] = np.asarray(p_out, dtype=np.float64).reshape(batch_len, width)[
-                : end - start
-            ]
-            slopes[start:end] = np.asarray(j_out, dtype=np.float64).reshape(batch_len, width)[
-                : end - start
-            ]
+            vals[start:end] = np.asarray(p_out, dtype=np.float64).reshape(
+                batch_len, width
+            )[: end - start]
+            slopes[start:end] = np.asarray(j_out, dtype=np.float64).reshape(
+                batch_len, width
+            )[: end - start]
         return vals, slopes
 
     knot_vals, knot_slopes = _eval_batch_1d(knots)
@@ -213,12 +215,12 @@ def tabulate_radial_mlp_program(
     mid_vals, mid_slopes = _eval_batch_1d(mids)
     coeffs_eval = np.asarray(coeffs, dtype=np.float64)
     dt = 0.5
-    spline_mid_v = (
-        coeffs_eval[:, :, 0]
-        + dt * (coeffs_eval[:, :, 1] + dt * (coeffs_eval[:, :, 2] + dt * coeffs_eval[:, :, 3]))
+    spline_mid_v = coeffs_eval[:, :, 0] + dt * (
+        coeffs_eval[:, :, 1] + dt * (coeffs_eval[:, :, 2] + dt * coeffs_eval[:, :, 3])
     )
     spline_mid_d = (
-        coeffs_eval[:, :, 1] + dt * (2.0 * coeffs_eval[:, :, 2] + 3.0 * dt * coeffs_eval[:, :, 3])
+        coeffs_eval[:, :, 1]
+        + dt * (2.0 * coeffs_eval[:, :, 2] + 3.0 * dt * coeffs_eval[:, :, 3])
     ) / step
     max_val_err = float(np.max(np.abs(spline_mid_v - mid_vals)))
     max_der_err = float(np.max(np.abs(spline_mid_d - mid_slopes)))
@@ -308,7 +310,9 @@ def build_mlip_energy_force_virial_program(
 
     diff_dr = input_tensor(
         edge_vec_name,
-        TensorSpec((e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
     diff_prog = _adp._rebuild(edge_energy_program, {dr_node: diff_dr})
     vjp = transpose_program(
@@ -323,7 +327,9 @@ def build_mlip_energy_force_virial_program(
 
     # Replace scalar cotangent input bar_energy with exact constant 1.
     bar_node = next(
-        nd for nd in vjp.program.live_nodes if nd.op == "input" and nd.attrs["name"] == bar_in_name
+        nd
+        for nd in vjp.program.live_nodes
+        if nd.op == "input" and nd.attrs["name"] == bar_in_name
     )
     one_s = constant(1, TensorSpec(dtype=bar_node.spec.dtype, role="constant"))
     g_prog = _adp._rebuild(vjp.program, {bar_node: one_s})
@@ -336,16 +342,24 @@ def build_mlip_energy_force_virial_program(
     e_node = diff_prog.outputs[energy_output]
     scale = Fraction(1, 1)
 
-    src_in = input_tensor(src_index_name, TensorSpec((e_idx,), dtype="int64", role="input"))
-    dst_in = input_tensor(dst_index_name, TensorSpec((e_idx,), dtype="int64", role="input"))
+    src_in = input_tensor(
+        src_index_name, TensorSpec((e_idx,), dtype="int64", role="input")
+    )
+    dst_in = input_tensor(
+        dst_index_name, TensorSpec((e_idx,), dtype="int64", role="input")
+    )
 
     # f_dst = -scale * g_dr, f_src = +scale * g_dr
     zero_e = constant(0, TensorSpec(dtype=dtype, role="constant"))
     zero_eb = broadcast(zero_e, (e_idx, xyz_idx), ())
     f_src = add(zero_eb, g_dr, coefficients=(0, scale))
     f_dst = add(zero_eb, g_dr, coefficients=(0, -scale))
-    forces_src = runtime_indexed_scatter_add(f_src, ((0, src_in),), (n_atoms_index, xyz_idx))
-    forces_dst = runtime_indexed_scatter_add(f_dst, ((0, dst_in),), (n_atoms_index, xyz_idx))
+    forces_src = runtime_indexed_scatter_add(
+        f_src, ((0, src_in),), (n_atoms_index, xyz_idx)
+    )
+    forces_dst = runtime_indexed_scatter_add(
+        f_dst, ((0, dst_in),), (n_atoms_index, xyz_idx)
+    )
     forces = add(forces_src, forces_dst)
 
     # Virial W_{ab} = -scale * sum_e dr_{e,a} * g_{e,b}
@@ -354,7 +368,11 @@ def build_mlip_energy_force_virial_program(
     virial = einsum("ea,eb->ab", dr_w, g_w, coefficient=-scale)
 
     energy_out = e_node if out_dt == e_node.spec.dtype else cast(e_node, out_dt)
-    outputs: dict[str, Node] = {"energy": energy_out, "forces": forces, "virial": virial}
+    outputs: dict[str, Node] = {
+        "energy": energy_out,
+        "forces": forces,
+        "virial": virial,
+    }
     if include_atom_virial:
         # Per-atom virial W_{i,ab} = sum_{e incident to i} (-0.5 * scale) * dr_{e,a} * g_{e,b}.
         # Guarantees exact conservation: sum_i atom_virial[i] == virial.
@@ -556,17 +574,25 @@ def build_flash_neighbor_attention_program(
 
     q_edge = input_tensor(
         "q_edge",
-        TensorSpec((e_idx, h_idx, d_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, h_idx, d_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
     k_edge = input_tensor(
         "k_edge",
-        TensorSpec((e_idx, h_idx, d_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, h_idx, d_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
     v_edge = input_tensor(
         "v_edge",
-        TensorSpec((e_idx, h_idx, d_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, h_idx, d_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
-    edge_src = input_tensor("edge_src", TensorSpec((e_idx,), dtype="int64", role="input"))
+    edge_src = input_tensor(
+        "edge_src", TensorSpec((e_idx,), dtype="int64", role="input")
+    )
 
     inv_sqrt_d = Fraction(1.0 / math.sqrt(float(head_dim))).limit_denominator(10**9)
     scores = einsum("ehd,ehd->eh", q_edge, k_edge, coefficient=inv_sqrt_d)
@@ -577,7 +603,9 @@ def build_flash_neighbor_attention_program(
     neg_big = constant(-1000000, TensorSpec(dtype=dtype, role="constant"))
     init_max = broadcast(neg_big, (n_idx, h_idx), ())
     max_per_atom = runtime_indexed_max(init_max, scores, ((0, edge_src),))
-    max_on_edge = stop_gradient(runtime_indexed_select(max_per_atom, ((0, edge_src),), e_idx))
+    max_on_edge = stop_gradient(
+        runtime_indexed_select(max_per_atom, ((0, edge_src),), e_idx)
+    )
 
     shifted = add(scores, max_on_edge, coefficients=(1, -1))
     weights = exp(shifted)  # (E, H)
@@ -586,7 +614,9 @@ def build_flash_neighbor_attention_program(
     safe_denom = add(denom_atom, broadcast(eps_c, (n_idx, h_idx), ()))
 
     weighted_v = multiply(broadcast(weights, (e_idx, h_idx, d_idx), (0, 1)), v_edge)
-    num_atom = runtime_indexed_scatter_add(weighted_v, ((0, edge_src),), (n_idx, h_idx, d_idx))
+    num_atom = runtime_indexed_scatter_add(
+        weighted_v, ((0, edge_src),), (n_idx, h_idx, d_idx)
+    )
     out = divide(num_atom, broadcast(safe_denom, (n_idx, h_idx, d_idx), (0, 1)))
     return optimize(Program({"out": out}))
 
@@ -662,7 +692,11 @@ def build_dual_stream_short_long_program(
     e_short = short_range.outputs[energy_output]
     e_long = long_range.outputs[energy_output]
     if e_short.spec.dtype != e_long.spec.dtype:
-        target_e = "float64" if "float64" in (e_short.spec.dtype, e_long.spec.dtype) else e_short.spec.dtype
+        target_e = (
+            "float64"
+            if "float64" in (e_short.spec.dtype, e_long.spec.dtype)
+            else e_short.spec.dtype
+        )
         e_short = e_short if e_short.spec.dtype == target_e else cast(e_short, target_e)
         e_long = e_long if e_long.spec.dtype == target_e else cast(e_long, target_e)
     total_e = add(e_short, e_long)
@@ -676,8 +710,14 @@ def build_dual_stream_short_long_program(
         f_short = short_range.outputs[forces_output]
         f_long = long_range.outputs[forces_output]
         if f_short.spec.dtype != f_long.spec.dtype:
-            target_f = "float64" if "float64" in (f_short.spec.dtype, f_long.spec.dtype) else f_short.spec.dtype
-            f_short = f_short if f_short.spec.dtype == target_f else cast(f_short, target_f)
+            target_f = (
+                "float64"
+                if "float64" in (f_short.spec.dtype, f_long.spec.dtype)
+                else f_short.spec.dtype
+            )
+            f_short = (
+                f_short if f_short.spec.dtype == target_f else cast(f_short, target_f)
+            )
             f_long = f_long if f_long.spec.dtype == target_f else cast(f_long, target_f)
         outputs[forces_output] = add(f_short, f_long)
     return Program(outputs)
@@ -737,9 +777,7 @@ def build_edge_geometry_nodes(
     first and second derivatives at ``r >= r_cut``.
     """
     if len(edge_vec.spec.shape) != 2 or edge_vec.spec.shape[1] != 3:
-        raise ValueError(
-            f"Expected edge_vec shape (E, 3), got {edge_vec.spec.shape}"
-        )
+        raise ValueError(f"Expected edge_vec shape (E, 3), got {edge_vec.spec.shape}")
     r_cut_f = float(r_cut)
     r_smth_f = 0.5 * r_cut_f if r_smth is None else float(r_smth)
     if not (0.0 <= r_smth_f < r_cut_f):
@@ -836,7 +874,9 @@ def build_shared_edge_geometry_program(
 
     edge_vec = input_tensor(
         edge_vec_name,
-        TensorSpec((e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
     h = input_tensor(
         node_init_name,
@@ -935,7 +975,10 @@ class RematerializedMultihopProgram:
         edge_vec = input_tensor(
             "edge_vec",
             TensorSpec(
-                (e_idx, xyz_idx), dtype=self.dtype, role="parameter", differentiable=True
+                (e_idx, xyz_idx),
+                dtype=self.dtype,
+                role="parameter",
+                differentiable=True,
             ),
         )
         h = input_tensor(
@@ -963,7 +1006,10 @@ class RematerializedMultihopProgram:
             w_msg = input_tensor(
                 f"w_msg_{l_idx}",
                 TensorSpec(
-                    (d_idx, c_idx), dtype=self.dtype, role="parameter", differentiable=True
+                    (d_idx, c_idx),
+                    dtype=self.dtype,
+                    role="parameter",
+                    differentiable=True,
                 ),
             )
             w_dir = input_tensor(
@@ -984,7 +1030,10 @@ class RematerializedMultihopProgram:
             w_upd = input_tensor(
                 f"w_upd_{l_idx}",
                 TensorSpec(
-                    (c_idx, d_idx), dtype=self.dtype, role="parameter", differentiable=True
+                    (c_idx, d_idx),
+                    dtype=self.dtype,
+                    role="parameter",
+                    differentiable=True,
                 ),
             )
             h = _multihop_edge_message_layer(
@@ -1069,9 +1118,7 @@ class RematerializedMultihopProgram:
             length=self.n_layers,
         )
         h_final = fwd_scan.final_carry["h"]
-        ro_out = execute(
-            self.readout_program, {"h": h_final, "w_out": w_out_a}
-        ).outputs
+        ro_out = execute(self.readout_program, {"h": h_final, "w_out": w_out_a}).outputs
         energy = float(ro_out["energy"])
 
         ro_vjp = transpose_program(
@@ -1228,7 +1275,9 @@ def build_rematerialized_multihop_program(
     # 1. Shared edge geometry program (executed once for all L hops).
     ev_in = input_tensor(
         "edge_vec",
-        TensorSpec((e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
     geom = build_edge_geometry_nodes(ev_in, r_cut=r_cut_f, r_smth=r_smth_f, eps=eps)
     geometry_program = optimize(
@@ -1246,7 +1295,9 @@ def build_rematerialized_multihop_program(
     )
     u_in = input_tensor(
         "u_xyz",
-        TensorSpec((e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
     env_in = input_tensor(
         "env", TensorSpec((e_idx,), dtype=dtype, role="parameter", differentiable=True)
@@ -1259,7 +1310,9 @@ def build_rematerialized_multihop_program(
     )
     w_dir_in = input_tensor(
         "w_dir",
-        TensorSpec((xyz_idx, c_idx), dtype=dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (xyz_idx, c_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
     )
     w_rad_in = input_tensor(
         "w_rad",
@@ -1395,7 +1448,9 @@ def build_resident_mlip_md_while_loop(
     # 1. Differentiate E(dr) once via Reverse AD -> g_dr = dE / d(dr) of shape (E, 3).
     diff_dr = input_tensor(
         edge_vec_name,
-        TensorSpec((e_idx, c_idx), dtype=ed_dtype, role="parameter", differentiable=True),
+        TensorSpec(
+            (e_idx, c_idx), dtype=ed_dtype, role="parameter", differentiable=True
+        ),
     )
     diff_prog = _adp._rebuild(edge_energy_program, {dr_node: diff_dr})
     vjp = transpose_program(
@@ -1442,7 +1497,9 @@ def build_resident_mlip_md_while_loop(
     )
 
     def _build_forces_and_energy(pos_node: Node) -> tuple[Node, Node]:
-        pos_ed = pos_node if pos_node.spec.dtype == ed_dtype else cast(pos_node, ed_dtype)
+        pos_ed = (
+            pos_node if pos_node.spec.dtype == ed_dtype else cast(pos_node, ed_dtype)
+        )
         r_src = runtime_indexed_select(pos_ed, ((0, edge_src_in),), e_idx)
         r_dst = runtime_indexed_select(pos_ed, ((0, edge_dst_in),), e_idx)
         dr_cur = add(r_dst, r_src, coefficients=(1, -1))
@@ -1542,9 +1599,7 @@ def build_resident_mlip_md_while_loop(
 
     while_loop = WhileLoopProgram(
         cond=optimize(Program({"cond": cond_node})),
-        body=optimize(
-            Program({"r_next": r_next, "v_next": v_next, "f_next": f_next})
-        ),
+        body=optimize(Program({"r_next": r_next, "v_next": v_next, "f_next": f_next})),
         carry_inputs=("r", "v", "f"),
         carry_outputs=("r_next", "v_next", "f_next"),
         param_inputs=tuple(param_names),
@@ -1692,7 +1747,9 @@ class CompiledResidentMlipMd:
             f=res.final_carry["f"],
             steps=int(res.steps),
             skin_exceeded=bool(res.converged),
-            used_conditional_graph=bool(self.compiled_while.last_used_conditional_graph),
+            used_conditional_graph=bool(
+                self.compiled_while.last_used_conditional_graph
+            ),
         )
 
     def run_trajectory(
@@ -1793,8 +1850,10 @@ class CompiledResidentMlipMd:
             if burst.skin_exceeded:
                 # ago == 0 neighbor-list rebuild triggered by device-side skin check
                 # (also run when done == total_steps so final e_pot_f uses fresh neighbors).
-                if done < total_steps and morton_reorder_interval > 0 and (
-                    n_rebuilds % morton_reorder_interval == 0
+                if (
+                    done < total_steps
+                    and morton_reorder_interval > 0
+                    and (n_rebuilds % morton_reorder_interval == 0)
                 ):
                     _apply_morton_reorder()
                 edge_src, edge_dst, edge_shift, edge_mask = self._pack_nlist(
@@ -1983,7 +2042,10 @@ def fit_certified_hermite_1d_table(
     max_val_err = 0.0
     max_der_err = 0.0
     for dt_f64 in sub_dts:
-        pts = float(x_min) + (np.arange(n_intervals, dtype=np.float64) + float(dt_f64)) * step
+        pts = (
+            float(x_min)
+            + (np.arange(n_intervals, dtype=np.float64) + float(dt_f64)) * step
+        )
         y_p = np.asarray(fn(pts), dtype=np.float64)
         d_p = np.asarray(deriv_fn(pts), dtype=np.float64)
         if squeezed:
@@ -1992,7 +2054,8 @@ def fit_certified_hermite_1d_table(
         dt_t = np_dt.type(dt_f64)
         pred_v = (
             coeffs[:, :, 0]
-            + dt_t * (coeffs[:, :, 1] + dt_t * (coeffs[:, :, 2] + dt_t * coeffs[:, :, 3]))
+            + dt_t
+            * (coeffs[:, :, 1] + dt_t * (coeffs[:, :, 2] + dt_t * coeffs[:, :, 3]))
         ).astype(np.float64)
         pred_d = (
             (
@@ -2008,14 +2071,20 @@ def fit_certified_hermite_1d_table(
         v_err = float(np.max(np.abs(pred_v - y_p)))
         d_err = float(np.max(np.abs(pred_d - d_p)))
         if not (math.isfinite(v_err) and math.isfinite(d_err)):
-            raise ValueError("Non-finite error encountered during Hermite certification")
+            raise ValueError(
+                "Non-finite error encountered during Hermite certification"
+            )
         max_val_err = max(max_val_err, v_err)
         max_der_err = max(max_der_err, d_err)
-    if max_value_tol is not None and (not math.isfinite(max_val_err) or max_val_err > max_value_tol):
+    if max_value_tol is not None and (
+        not math.isfinite(max_val_err) or max_val_err > max_value_tol
+    ):
         raise ValueError(
             f"Hermite table value error {max_val_err:.3e} > tol {max_value_tol:.3e}"
         )
-    if max_deriv_tol is not None and (not math.isfinite(max_der_err) or max_der_err > max_deriv_tol):
+    if max_deriv_tol is not None and (
+        not math.isfinite(max_der_err) or max_der_err > max_deriv_tol
+    ):
         raise ValueError(
             f"Hermite table deriv error {max_der_err:.3e} > tol {max_deriv_tol:.3e}"
         )
@@ -2138,7 +2207,9 @@ def fit_certified_rational_1d(
         q_val = 1.0 + sum(q[j] * x_pows_q[j] for j in range(deg_q))
         safe_q = np.where(np.abs(q_val) > 1e-12, q_val, np.copysign(1e-12, q_val))
         err = np.abs(p_val / safe_q - y) * base_w
-        if np.all(np.abs(q_val) > 1e-8) and not _rational_has_real_pole(q, t_min, t_max):
+        if np.all(np.abs(q_val) > 1e-8) and not _rational_has_real_pole(
+            q, t_min, t_max
+        ):
             cur_max = float(np.max(err))
             if math.isfinite(cur_max) and cur_max < best_err:
                 best_err = cur_max
@@ -2164,12 +2235,16 @@ def fit_certified_rational_1d(
     if not (np.all(np.isfinite(p_out)) and np.all(np.isfinite(q_out))):
         raise ValueError(f"Rational approx coefficients overflowed {dtype}")
     if _rational_has_real_pole(q_out.astype(np.float64), float(x_min), float(x_max)):
-        raise ValueError(f"Rational approx denominator has a real pole on [{x_min}, {x_max}]")
+        raise ValueError(
+            f"Rational approx denominator has a real pole on [{x_min}, {x_max}]"
+        )
 
     # Certify off-grid in target storage precision using combined uniform + Chebyshev nodes.
     n_cert = max(2048, int(n_samples))
     theta = np.linspace(0.0, math.pi, n_cert, dtype=np.float64)
-    x_cheb = 0.5 * (float(x_min) + float(x_max)) + 0.5 * (float(x_max) - float(x_min)) * np.cos(theta)
+    x_cheb = 0.5 * (float(x_min) + float(x_max)) + 0.5 * (
+        float(x_max) - float(x_min)
+    ) * np.cos(theta)
     x_unif = np.linspace(float(x_min), float(x_max), n_cert, dtype=np.float64)
     x_cert = np.concatenate([x_unif, x_cheb])
     y_cert = np.asarray(fn(x_cert), dtype=np.float64)
@@ -2246,7 +2321,9 @@ def plan_dual_cutoff_programs(
     if not components:
         raise ValueError("components must be non-empty")
     if not (math.isfinite(min_cutoff_ratio) and min_cutoff_ratio > 1.0):
-        raise ValueError(f"Require finite min_cutoff_ratio > 1.0, got {min_cutoff_ratio}")
+        raise ValueError(
+            f"Require finite min_cutoff_ratio > 1.0, got {min_cutoff_ratio}"
+        )
     if not (math.isfinite(rel_merge_tol) and rel_merge_tol >= 0.0):
         raise ValueError(f"Require finite rel_merge_tol >= 0.0, got {rel_merge_tol}")
     for c in components:
@@ -2256,7 +2333,9 @@ def plan_dual_cutoff_programs(
             and math.isfinite(c.cost_weight)
             and c.cost_weight > 0.0
         ):
-            raise ValueError(f"Invalid component {c!r}: require finite rcut > 0 and cost_weight > 0")
+            raise ValueError(
+                f"Invalid component {c!r}: require finite rcut > 0 and cost_weight > 0"
+            )
     ordered = sorted(components, key=lambda c: float(c.rcut))
     raw_groups: list[list[DualCutoffComponent]] = [[ordered[0]]]
     for comp in ordered[1:]:
@@ -2280,9 +2359,9 @@ def plan_dual_cutoff_programs(
 
     groups_t = tuple(tuple(g) for g in raw_groups)
     cutoffs_t = tuple(float(max(x.rcut for x in g)) for g in raw_groups)
-    unsplit_work = sum(c.cost_weight * (r_max ** 3) for c in ordered)
+    unsplit_work = sum(c.cost_weight * (r_max**3) for c in ordered)
     split_work = sum(
-        sum(c.cost_weight for c in g) * (rc ** 3)
+        sum(c.cost_weight for c in g) * (rc**3)
         for g, rc in zip(groups_t, cutoffs_t, strict=True)
     )
     return DualCutoffSplitPlan(

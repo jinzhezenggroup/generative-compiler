@@ -929,7 +929,9 @@ def emit_cpu_resident_dynamic_source(
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CPU resident symbol prefix must be empty or a C identifier")
     if weight_storage_dtype not in ("float32", "float16", "float64"):
-        raise ValueError("weight_storage_dtype must be 'float32', 'float16', or 'float64'")
+        raise ValueError(
+            "weight_storage_dtype must be 'float32', 'float16', or 'float64'"
+        )
     for step in plan.steps:
         if (
             not step.virtual
@@ -985,10 +987,7 @@ def emit_cpu_resident_dynamic_source(
         )
     )
     ptr_materialized_inputs = {
-        ch
-        for st in plan.steps
-        if st.node.op in _PTR_OPERAND_OPS
-        for ch in st.inputs
+        ch for st in plan.steps if st.node.op in _PTR_OPERAND_OPS for ch in st.inputs
     }
     uniform_constants: dict[int, typing.Any] = {}
     for i, step in enumerate(plan.steps):
@@ -1238,9 +1237,7 @@ using namespace generativeqc_tensor_cpu_resident;
     _LINALG_OPS = frozenset(
         ("cholesky", "triangular_solve", "solve", "eigh_values", "eigh_vectors")
     )
-    if any(
-        plan.steps[s].node.op in _LINALG_OPS for s in range(len(plan.steps))
-    ):
+    if any(plan.steps[s].node.op in _LINALG_OPS for s in range(len(plan.steps))):
         from .linalg_codegen import CPU_LINALG_HELPERS
 
         parts.append(CPU_LINALG_HELPERS)
@@ -1336,7 +1333,13 @@ using namespace generativeqc_tensor_cpu_resident;
             continue
 
         # 1b. Batched dense linear algebra ops (cholesky, triangular_solve, solve, eigh)
-        if node.op in ("cholesky", "triangular_solve", "solve", "eigh_values", "eigh_vectors"):
+        if node.op in (
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+        ):
             a_step = step.inputs[0]
             a_sym = sym_shapes[a_step]
             n_mat = a_sym[-1].factor
@@ -1393,12 +1396,16 @@ using namespace generativeqc_tensor_cpu_resident;
             key_step = step.inputs[0]
             key_arena, key_off = step_arena_and_offset(key_step)
             out_arena, out_off = step_arena_and_offset(i)
-            key_ptr = f"reinterpret_cast<const std::int64_t*>({key_arena} + ({key_off}))"
+            key_ptr = (
+                f"reinterpret_cast<const std::int64_t*>({key_arena} + ({key_off}))"
+            )
             out_ptr = f"reinterpret_cast<{ty}*>({out_arena} + ({out_off}))"
             count_expr = _sym_product(sym_shapes[i]).cpp_expr(sym_ids)
             ctr = int(node.attrs["counter"])
             fn_name = (
-                "gc_dyn_prng_uniform" if node.op == "prng_uniform" else "gc_dyn_prng_normal"
+                "gc_dyn_prng_uniform"
+                if node.op == "prng_uniform"
+                else "gc_dyn_prng_normal"
             )
             parts.append(
                 f"static void step_{i}(DynamicResidentContext* ctx, int* /*error*/) noexcept {{\n"
@@ -1436,7 +1443,9 @@ using namespace generativeqc_tensor_cpu_resident;
             x_ptr = f"reinterpret_cast<const {ty}*>({x_arena} + ({x_off}))"
             w_ptr = f"reinterpret_cast<const {ty}*>({w_arena} + ({w_off}))"
             out_ptr = f"reinterpret_cast<{ty}*>({out_arena} + ({out_off}))"
-            fn_name = "gc_dyn_conv_nd" if node.op == "conv_nd" else "gc_dyn_conv_nd_transpose"
+            fn_name = (
+                "gc_dyn_conv_nd" if node.op == "conv_nd" else "gc_dyn_conv_nd_transpose"
+            )
             parts.append(
                 f"static void step_{i}(DynamicResidentContext* ctx, int* error) noexcept {{\n"
                 f"    {fn_name}<{ty}>({x_ptr}, {w_ptr}, {out_ptr}, {n_expr}, {ci}LL, {co}LL,\n"

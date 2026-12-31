@@ -218,7 +218,10 @@ class AffineTargetConfig:
 
     def panel_tile_shared_words(self, matrices: int, panels: int) -> int:
         """Total FP64 shared-memory words for one matrix-panel adjoint tile kernel."""
-        return matrices * self.panel_tile_matrix_words + panels * self.panel_tile_panel_words
+        return (
+            matrices * self.panel_tile_matrix_words
+            + panels * self.panel_tile_panel_words
+        )
 
     @property
     def ao_tile_threads(self) -> int:
@@ -1123,7 +1126,9 @@ def _analyze_ao_adjoint_tile(
             column = matrix_indices[1] == contraction_col
             matrices.add((matrix, column))
             coeff = Fraction(*node.attrs["coefficient"])
-            panel_key = (panel, weight, coeff) if panel_first else (panel, None, Fraction(1))
+            panel_key = (
+                (panel, weight, coeff) if panel_first else (panel, None, Fraction(1))
+            )
             panels.add(panel_key)
             sum_count += 1
             return True

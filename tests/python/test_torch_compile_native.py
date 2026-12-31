@@ -223,7 +223,9 @@ def test_native_jit_dynamic_factor_and_static_shape_validation(tmp_path: Path) -
         exe.close()
 
 
-def test_torch_compile_pruned_grad_fft_backward_and_fp16_fallback(tmp_path: Path) -> None:
+def test_torch_compile_pruned_grad_fft_backward_and_fp16_fallback(
+    tmp_path: Path,
+) -> None:
     """Verify pruned requires_grad inputs, complex/FFT backward, and fp16 interpreter fallback."""
     torch = pytest.importorskip("torch")
 
@@ -283,7 +285,9 @@ def test_torch_compile_pruned_grad_fft_backward_and_fp16_fallback(tmp_path: Path
     )
     t16 = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
     y16 = compiled_fp16(t16)
-    torch.testing.assert_close(y16.float(), t16.float() * 2.0 + 1.0, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(
+        y16.float(), t16.float() * 2.0 + 1.0, atol=1e-3, rtol=1e-3
+    )
 
 
 @pytest.mark.parametrize("execution", ["interpreter", "native_cpu"])
@@ -327,7 +331,9 @@ def test_torch_compile_symint_dynamic_shapes_and_grad(
     def f(x: torch.Tensor) -> torch.Tensor:
         return x.sin().sum()
 
-    compiled = torch.compile(f, backend=counting_backend, fullgraph=True, dynamic=dynamic)
+    compiled = torch.compile(
+        f, backend=counting_backend, fullgraph=True, dynamic=dynamic
+    )
     for n in (4, 7, 5, 7, 11):
         x_ref = torch.arange(1, n + 1, dtype=torch.float32, requires_grad=True)
         x_cmp = x_ref.detach().clone().requires_grad_(True)
@@ -345,7 +351,9 @@ def test_torch_compile_symint_dynamic_shapes_and_grad(
         assert compile_calls[0] <= 2
 
     # Varying (N, E) edge-scatter graph with independent node & edge symbolic extents.
-    def edge_mlip(edge_vec: torch.Tensor, dst_idx: torch.Tensor, atom_bias: torch.Tensor) -> torch.Tensor:
+    def edge_mlip(
+        edge_vec: torch.Tensor, dst_idx: torch.Tensor, atom_bias: torch.Tensor
+    ) -> torch.Tensor:
         r2 = (edge_vec * edge_vec).sum(dim=-1)
         e_ij = torch.exp(-0.25 * r2)
         atom_e = atom_bias.index_add(0, dst_idx, e_ij)
@@ -359,9 +367,13 @@ def test_torch_compile_symint_dynamic_shapes_and_grad(
     )
     rng = np.random.default_rng(11)
     for n_at, n_ed in ((5, 13), (9, 24), (6, 17)):
-        ev = torch.tensor(rng.normal(size=(n_ed, 3)), dtype=torch.float32, requires_grad=True)
+        ev = torch.tensor(
+            rng.normal(size=(n_ed, 3)), dtype=torch.float32, requires_grad=True
+        )
         di = torch.tensor(rng.integers(0, n_at, size=(n_ed,)), dtype=torch.int64)
-        ab = torch.tensor(rng.normal(size=(n_at,)), dtype=torch.float32, requires_grad=True)
+        ab = torch.tensor(
+            rng.normal(size=(n_at,)), dtype=torch.float32, requires_grad=True
+        )
         ev_c = ev.detach().clone().requires_grad_(True)
         ab_c = ab.detach().clone().requires_grad_(True)
         torch._dynamo.mark_dynamic(ev_c, 0)
@@ -405,7 +417,9 @@ def test_torch_compile_double_backward_gradgradcheck_and_force_loss(
     torch.testing.assert_close(hv, torch.tensor([12.0, 18.0], dtype=torch.float64))
 
     # Full float64 gradcheck & gradgradcheck on smooth multi-output function with nontrivial seeds.
-    def smooth_multi(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def smooth_multi(
+        a: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         z = torch.sin(a * b) + 0.5 * a * a
         return z.sum(), (z * b).sum(dim=-1)
 
@@ -420,8 +434,12 @@ def test_torch_compile_double_backward_gradgradcheck_and_force_loss(
             "cache_dir": str(tmp_path),
         },
     )
-    a0 = torch.tensor([[0.4, -0.7], [1.1, 0.3]], dtype=torch.float64, requires_grad=True)
-    b0 = torch.tensor([[0.6, 0.9], [-0.5, 0.8]], dtype=torch.float64, requires_grad=True)
+    a0 = torch.tensor(
+        [[0.4, -0.7], [1.1, 0.3]], dtype=torch.float64, requires_grad=True
+    )
+    b0 = torch.tensor(
+        [[0.6, 0.9], [-0.5, 0.8]], dtype=torch.float64, requires_grad=True
+    )
     assert torch.autograd.gradcheck(c_multi, (a0, b0), eps=1e-6, atol=1e-5)
     assert torch.autograd.gradgradcheck(c_multi, (a0, b0), eps=1e-6, atol=1e-5)
 

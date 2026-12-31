@@ -22,18 +22,13 @@ def can_emit_fused_fp16_mlp(
     D_IN_SWZ = ((D_IN + 63) // 64) * 64
     ACT_STRIDE = max(H_PAD, D_IN_SWZ)
     L = len(match.layers)
-    if not (
-        1 <= H <= 256
-        and 1 <= D_IN <= 512
-        and 64 <= H_PAD <= 256
-        and 2 <= L <= 6
-    ):
+    if not (1 <= H <= 384 and 1 <= D_IN <= 768 and 64 <= H_PAD <= 384 and 2 <= L <= 6):
         return False
-    # Small/medium tiers use (BM=16, BK=32) and (BM=32, BK=32); large tier uses at
-    # least (BM=64, BK=16) so verify both dynamic SMEM footprints fit opt-in SMEM.
+    # Small/medium tiers use (BM=16, BK=32) and (BM=32, BK=32); large tier uses
+    # BM in {128, 80, 64, 48} with BK in {32, 16}, so verify both fit opt-in SMEM.
     req_smem_32 = (32 * ACT_STRIDE + 2 * 32 * H_PAD) * 2
-    req_smem_64_16 = (64 * ACT_STRIDE + 2 * 16 * H_PAD) * 2
-    return max(req_smem_32, req_smem_64_16) <= max_smem_per_block
+    req_smem_48_16 = (48 * ACT_STRIDE + 2 * 16 * H_PAD) * 2
+    return max(req_smem_32, req_smem_48_16) <= max_smem_per_block
 
 
 def emit_fused_fp16_mlp_kernels(
@@ -286,7 +281,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
 }}
 """
 
-    def _load_vec2_stmt(ptr_name: str, off: int, out_var: str, indent: str = "      ") -> tuple[str, str]:
+    def _load_vec2_stmt(
+        ptr_name: str, off: int, out_var: str, indent: str = "      "
+    ) -> tuple[str, str]:
         """Emit safe float2 load for hidden-width static vectors (bounds-checked when H < H_PAD)."""
         if not H_IS_PADDED:
             decl = f"    const float2* __restrict__ {ptr_name} = reinterpret_cast<const float2*>(static_arena + {off}ULL);\n"
@@ -361,10 +358,18 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
             r1x = " + p1.x" if ly.has_residual else ""
             r1y = " + p1.y" if ly.has_residual else ""
             act4_lowp = (
-                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ")
-                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ")
-                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ")
-                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ")
+                emit_mlp_act_cuda_expr(
+                    ly.activation, "z0", "y0", "da0", indent="        "
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z1", "y1", "da1", indent="        "
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z2", "y2", "da2", indent="        "
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z3", "y3", "da3", indent="        "
+                )
             )
             if H_IS_PADDED:
                 # Zero padded columns strictly in both activations and derivatives so non-zero
@@ -405,8 +410,12 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
         else:
             wout_off = static_offsets[match.w_out_step]
             wbwd_off = static_offsets[match.w_out_bwd_step]
-            wo_decl, wo_load = _load_vec2_stmt("wo_p", wout_off, "wo", indent="        ")
-            wb_decl, wb_load = _load_vec2_stmt("wb_p", wbwd_off, "wb", indent="        ")
+            wo_decl, wo_load = _load_vec2_stmt(
+                "wo_p", wout_off, "wo", indent="        "
+            )
+            wb_decl, wb_load = _load_vec2_stmt(
+                "wb_p", wbwd_off, "wb", indent="        "
+            )
             res_body = (
                 f"        const int col0 = wn0 + nt * 8 + t * 2;\n"
                 f"        const float2 p0 = {el2_to_f2}(*reinterpret_cast<const {el2_ty}*>(&sm_act[r0_m * {ACT_STRIDE} + swz_h(r0_m, col0)]));\n"
@@ -419,10 +428,18 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
             r1x = " + p1.x" if ly.has_residual else ""
             r1y = " + p1.y" if ly.has_residual else ""
             act4_lowp = (
-                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ")
-                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ")
-                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ")
-                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ")
+                emit_mlp_act_cuda_expr(
+                    ly.activation, "z0", "y0", "da0", indent="        "
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z1", "y1", "da1", indent="        "
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z2", "y2", "da2", indent="        "
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z3", "y3", "da3", indent="        "
+                )
             )
             if H_IS_PADDED:
                 dz0_expr = f"make_float2((col0 < {H}) ? (wb.x * da0) : 0.0f, (col0 + 1 < {H}) ? (wb.y * da1) : 0.0f)"
@@ -899,8 +916,10 @@ __global__ void __launch_bounds__(WARPS_M * {WARPS_N} * 32) {fp16_kname}(
         bm_lg, wm_lg, bk_lg, mt_lg = 80, 5, (32 if use_f16_acc else 16), 1
     elif _smem_bytes(64, 32) <= max_smem_per_block:
         bm_lg, wm_lg, bk_lg, mt_lg = 64, 4, 32, 1
-    else:
+    elif _smem_bytes(64, 16) <= max_smem_per_block:
         bm_lg, wm_lg, bk_lg, mt_lg = 64, 4, 16, 1
+    else:
+        bm_lg, wm_lg, bk_lg, mt_lg = 48, 3, 16, 1
     smem_lg = _smem_bytes(bm_lg, bk_lg)
     thr_lg = wm_lg * WARPS_N * 32
 
@@ -1201,7 +1220,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
 }}
 """
 
-    def _load_vec2_stmt(ptr_name: str, off: int, out_var: str, indent: str = "      ") -> tuple[str, str]:
+    def _load_vec2_stmt(
+        ptr_name: str, off: int, out_var: str, indent: str = "      "
+    ) -> tuple[str, str]:
         if not H_IS_PADDED:
             decl = f"    const float2* __restrict__ {ptr_name} = reinterpret_cast<const float2*>(static_arena + {off}ULL);\n"
             load = f"{indent}const float2 {out_var} = __ldg({ptr_name} + ((wn0 + nt * 8) >> 1) + t);\n"
@@ -1256,10 +1277,18 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 else "        constexpr float m0 = 1.0f, m1 = 1.0f;\n"
             )
             act4_fp8 = (
-                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ", fast_rcp=True)
-                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ", fast_rcp=True)
-                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ", fast_rcp=True)
-                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ", fast_rcp=True)
+                emit_mlp_act_cuda_expr(
+                    ly.activation, "z0", "y0", "da0", indent="        ", fast_rcp=True
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z1", "y1", "da1", indent="        ", fast_rcp=True
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z2", "y2", "da2", indent="        ", fast_rcp=True
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z3", "y3", "da3", indent="        ", fast_rcp=True
+                )
             )
             fwd_blocks.append(
                 f"{b_decl}"
@@ -1337,10 +1366,26 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 if has_e_bias
                 else f"          if (r1_m < valid_m) e1 += static_cast<{ea_ctype}>({b_out_expr});\n"
             )
-            store_ea_r0 = "          if (r0_m < valid_m) out_eatom[blk_m0 + r0_m] = e0;\n" if has_eatom else ""
-            store_ea_r1 = "          if (r1_m < valid_m) out_eatom[blk_m0 + r1_m] = e1;\n" if has_eatom else ""
-            store_et_r0 = "          if (r0_m < valid_m) atomicAdd(out_etot, e0);\n" if has_etot else ""
-            store_et_r1 = "          if (r1_m < valid_m) atomicAdd(out_etot, e1);\n" if has_etot else ""
+            store_ea_r0 = (
+                "          if (r0_m < valid_m) out_eatom[blk_m0 + r0_m] = e0;\n"
+                if has_eatom
+                else ""
+            )
+            store_ea_r1 = (
+                "          if (r1_m < valid_m) out_eatom[blk_m0 + r1_m] = e1;\n"
+                if has_eatom
+                else ""
+            )
+            store_et_r0 = (
+                "          if (r0_m < valid_m) atomicAdd(out_etot, e0);\n"
+                if has_etot
+                else ""
+            )
+            store_et_r1 = (
+                "          if (r1_m < valid_m) atomicAdd(out_etot, e1);\n"
+                if has_etot
+                else ""
+            )
             sm_e_block = (
                 f"    {ea_ctype}* sm_e = reinterpret_cast<{ea_ctype}*>(sm_w0);\n"
                 if WARPS_N > 1
@@ -1375,10 +1420,18 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 else ""
             )
             act4_fp8 = (
-                emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ", fast_rcp=True)
-                + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ", fast_rcp=True)
-                + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ", fast_rcp=True)
-                + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ", fast_rcp=True)
+                emit_mlp_act_cuda_expr(
+                    ly.activation, "z0", "y0", "da0", indent="        ", fast_rcp=True
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z1", "y1", "da1", indent="        ", fast_rcp=True
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z2", "y2", "da2", indent="        ", fast_rcp=True
+                )
+                + emit_mlp_act_cuda_expr(
+                    ly.activation, "z3", "y3", "da3", indent="        ", fast_rcp=True
+                )
             )
             fwd_blocks.append(
                 f"{b_decl}{wo_decl}{wb_decl}{sm_e_block}"
@@ -1438,7 +1491,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
     if has_skip:
         bwd_blocks.append("  float skip_reg[MTILES][8][4];")
         if match.layers[-1].has_residual:
-            wb_decl, wb_load = _load_vec2_stmt("wb_p", w_out_bwd_off, "wbv", indent="      ")
+            wb_decl, wb_load = _load_vec2_stmt(
+                "wb_p", w_out_bwd_off, "wbv", indent="      "
+            )
             bwd_blocks.append(
                 f"  {{\n"
                 f"{wb_decl}"
@@ -1455,7 +1510,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
     for l_idx in range(L - 1, 0, -1):
         ly = match.layers[l_idx]
         wt_off = wt_fp8_offsets[l_idx]
-        bwd_blocks.append(f"  {{ // Fused FP8 (e4m3) TC Bwd Layer {l_idx} ({H_PAD} -> {H_PAD})")
+        bwd_blocks.append(
+            f"  {{ // Fused FP8 (e4m3) TC Bwd Layer {l_idx} ({H_PAD} -> {H_PAD})"
+        )
         bwd_blocks.append(
             f"    float acc[MTILES][8][4];\n"
             f"    #pragma unroll\n"

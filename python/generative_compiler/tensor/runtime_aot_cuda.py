@@ -4,7 +4,6 @@ Consumes plans built by :mod:`generative_compiler.tensor.runtime_aot_plan` and
 is re-exported through :mod:`generative_compiler.tensor.runtime_aot`.
 """
 
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -19,7 +18,6 @@ from .scaled_arithmetic import emit_scaled_bilinear
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
-
 
 
 from .runtime_aot_plan import (
@@ -179,7 +177,6 @@ def _emit_cuda_fused_group(
     return [
         f'  if ({iter_size}) {{ {kname}<<<cuda_grid({iter_size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {iter_size}{call_dims}); check_cuda_call(cudaGetLastError(), "AOT CUDA fused"); }}'
     ]
-
 
 
 def _emit_cuda_helpers(*, include_scaled_bilinear: bool) -> list[str]:
@@ -464,7 +461,6 @@ def _emit_cuda_helpers(*, include_scaled_bilinear: bool) -> list[str]:
 }"""
         )
     return lines
-
 
 
 def _emit_cuda_node(
@@ -1569,7 +1565,6 @@ def _emit_cuda_node(
     raise ValueError(f"unsupported TensorIR op for runtime-shape AOT CUDA: {op!r}")
 
 
-
 def _emit_cuda_program_body(
     program: Program,
     plan: _PreparedProgramPlan,
@@ -1663,7 +1658,6 @@ def _emit_cuda_program_body(
     return body_lines
 
 
-
 def _emit_cublas_scope_decls() -> list[str]:
     """Emit shared process-wide cuBLAS mutex and once-per-call validation guard."""
     return [
@@ -1709,7 +1703,6 @@ def _emit_cublas_scope_decls() -> list[str]:
         "}  // namespace generativeqc::tensor::detail",
         "#endif",
     ]
-
 
 
 def emit_runtime_aot_cuda(
@@ -1848,7 +1841,6 @@ def emit_runtime_aot_cuda(
     return "\n".join(lines) + "\n"
 
 
-
 def _emit_cuda_stage_slice(
     plan: _PreparedProgramPlan,
     kernel_prefix: str,
@@ -1925,7 +1917,6 @@ def _emit_cuda_stage_slice(
         for stmt in stmts:
             body_lines.append(indent + stmt)
     return body_lines, names
-
 
 
 def emit_runtime_aot_cuda_split(
@@ -2251,4 +2242,3 @@ def emit_runtime_aot_cuda_split(
         ]
         shards.append("\n".join(src_lines) + "\n")
     return "\n".join(header_lines) + "\n", tuple(shards)
-

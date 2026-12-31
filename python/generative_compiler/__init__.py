@@ -11,7 +11,17 @@ from __future__ import annotations
 import typing
 
 if typing.TYPE_CHECKING:
-    from . import array_api, common, jax_jaxpr, mlip, rules, tensor, torch_fx
+    from . import (
+        array_api,
+        common,
+        jax_jaxpr,
+        mlip,
+        pt2_export,
+        rules,
+        tensor,
+        tf_graphdef,
+        torch_fx,
+    )
 
 __version__ = "0.1.8"
 
@@ -21,7 +31,9 @@ __all__ = [
     "common",
     "jax_jaxpr",
     "mlip",
+    "pt2_export",
     "rules",
     "tensor",
+    "tf_graphdef",
     "torch_fx",
 ]

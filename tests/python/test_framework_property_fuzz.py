@@ -54,7 +54,9 @@ def test_property_optimizer_preserves_semantics(gen: GeneratedProgram) -> None:
     raw = execute(gen.program, gen.feeds).outputs["out"]
     opt_prog = optimize(gen.program)
     live_in = {nd.attrs["name"] for nd in opt_prog.live_nodes if nd.op == "input"}
-    opt = execute(opt_prog, {k: v for k, v in gen.feeds.items() if k in live_in}).outputs["out"]
+    opt = execute(
+        opt_prog, {k: v for k, v in gen.feeds.items() if k in live_in}
+    ).outputs["out"]
     tol = 1e-4 if gen.dtype == "float32" else 1e-11
     assert_allclose_typed(opt, raw, rtol=tol, atol=tol, err_msg=gen.description)
 
@@ -109,7 +111,9 @@ def test_property_vjp_jvp_and_hvp_match_finite_differences(
     gen: GeneratedProgram,
 ) -> None:
     """Property: symbolic 1st-order VJP/JVP and 2nd-order HVP match finite differences."""
-    live_inputs = {nd.attrs["name"] for nd in gen.program.live_nodes if nd.op == "input"}
+    live_inputs = {
+        nd.attrs["name"] for nd in gen.program.live_nodes if nd.op == "input"
+    }
     active_diff = tuple(nm for nm in gen.diff_inputs if nm in live_inputs)
     if not active_diff:
         return
@@ -142,7 +146,18 @@ def test_property_vjp_jvp_and_hvp_match_finite_differences(
 @given(
     ops=st.lists(
         st.sampled_from(
-            ("add", "sub", "mul", "sin", "cos", "tanh", "silu", "matmul", "transpose", "mean_sub")
+            (
+                "add",
+                "sub",
+                "mul",
+                "sin",
+                "cos",
+                "tanh",
+                "silu",
+                "matmul",
+                "transpose",
+                "mean_sub",
+            )
         ),
         min_size=2,
         max_size=5,
@@ -207,7 +222,9 @@ def test_property_torch_fx_random_dag_forward_and_grad_parity(
     )
     feeds = {**tr.weights, "x": x_np, "y": y_np, "w": w_np}
     live_in = {nd.attrs["name"] for nd in prog.live_nodes if nd.op == "input"}
-    got_e = execute(prog, {k: v for k, v in feeds.items() if k in live_in}).outputs["out"]
+    got_e = execute(prog, {k: v for k, v in feeds.items() if k in live_in}).outputs[
+        "out"
+    ]
     np.testing.assert_allclose(got_e, e_ref.detach().numpy(), rtol=1e-11, atol=1e-11)
 
     active = tuple(nm for nm in ("x", "y", "w") if nm in live_in)
@@ -219,7 +236,9 @@ def test_property_torch_fx_random_dag_forward_and_grad_parity(
         )
         vjp_feeds = {**feeds, "bar_out": np.array(1.0, dtype=np.float64)}
         vjp_in = {nd.attrs["name"] for nd in vjp.program.live_nodes if nd.op == "input"}
-        vjp_out = execute(vjp.program, {k: v for k, v in vjp_feeds.items() if k in vjp_in}).outputs
+        vjp_out = execute(
+            vjp.program, {k: v for k, v in vjp_feeds.items() if k in vjp_in}
+        ).outputs
         ref_map: dict[str, typing.Any] = dict(zip(("x", "y", "w"), g_ref, strict=True))
         for nm in active:
             if ref_map[nm] is not None:
@@ -238,7 +257,11 @@ def test_property_torch_fx_random_dag_forward_and_grad_parity(
     suppress_health_check=[HealthCheck.too_slow],
     derandomize=True,
 )
-@given(gen=tensorir_dag_strategy(min_ops=2, max_ops=6, dtypes=("float32",), allow_where=True))
+@given(
+    gen=tensorir_dag_strategy(
+        min_ops=2, max_ops=6, dtypes=("float32",), allow_where=True
+    )
+)
 def test_property_optimizer_and_backend_equivalence_fp32(gen: GeneratedProgram) -> None:
     """Property: random float32 TensorIR DAGs preserve semantics across optimize and CUDA emit."""
     assert_program_parity(
@@ -353,7 +376,9 @@ def test_property_jax_jaxpr_random_dag_forward_and_grad_parity(
         prog = optimize(Program({"out": out.node}))
         feeds = {**tr.weights, "x": x_np, "y": y_np, "w": w_np}
         live_in = {nd.attrs["name"] for nd in prog.live_nodes if nd.op == "input"}
-        got_e = execute(prog, {k: v for k, v in feeds.items() if k in live_in}).outputs["out"]
+        got_e = execute(prog, {k: v for k, v in feeds.items() if k in live_in}).outputs[
+            "out"
+        ]
         has_erf = "erf" in ops or "erfc" in ops
         tol = 1e-4 if has_erf else 1e-10
         np.testing.assert_allclose(got_e, e_ref, rtol=tol, atol=tol)
@@ -368,7 +393,9 @@ def test_property_jax_jaxpr_random_dag_forward_and_grad_parity(
                 allow_comparison_where=True,
             )
             vjp_feeds = {**feeds, "bar_out": np.array(1.0, dtype=np.float64)}
-            vjp_in = {nd.attrs["name"] for nd in vjp.program.live_nodes if nd.op == "input"}
+            vjp_in = {
+                nd.attrs["name"] for nd in vjp.program.live_nodes if nd.op == "input"
+            }
             vjp_out = execute(
                 vjp.program, {k: v for k, v in vjp_feeds.items() if k in vjp_in}
             ).outputs
@@ -378,6 +405,8 @@ def test_property_jax_jaxpr_random_dag_forward_and_grad_parity(
                 "w": np.asarray(g_ref[2], dtype=np.float64),
             }
             for nm in active:
-                np.testing.assert_allclose(vjp_out[f"bar_{nm}"], ref_map[nm], rtol=tol, atol=tol)
+                np.testing.assert_allclose(
+                    vjp_out[f"bar_{nm}"], ref_map[nm], rtol=tol, atol=tol
+                )
     finally:
         jax.config.update("jax_enable_x64", prev_x64)

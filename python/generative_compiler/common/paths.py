@@ -17,7 +17,17 @@ LAYOUT_VERSION = 3
 
 _ORIGINAL_FILE_HASH = file_hash
 _VALID_FAMILIES = frozenset(
-    {"array_api", "common", "dft", "integral", "method", "mlip", "tensor", "torch_fx", "xc"}
+    {
+        "array_api",
+        "common",
+        "dft",
+        "integral",
+        "method",
+        "mlip",
+        "tensor",
+        "torch_fx",
+        "xc",
+    }
 )
 _CACHE_LOCK = threading.RLock()
 # Process-local stat-validated caches avoid repeating directory walks and

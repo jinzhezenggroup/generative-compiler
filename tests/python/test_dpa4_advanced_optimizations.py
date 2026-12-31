@@ -218,12 +218,19 @@ def test_cell_auto_morton_z_order_and_bf16_bridge_codegen() -> None:
         xp = graph.xp
         r = xp.sqrt(
             xp.add(
-                xp.sum(xp.multiply(graph.edge_vec, graph.edge_vec), axis=-1, keepdims=True),
+                xp.sum(
+                    xp.multiply(graph.edge_vec, graph.edge_vec), axis=-1, keepdims=True
+                ),
                 1e-6,
             )
         )
         feat = xp.concat(
-            [r, xp.multiply(r, r), xp.exp(xp.multiply(r, -0.5)), xp.exp(xp.multiply(r, -1.0))],
+            [
+                r,
+                xp.multiply(r, r),
+                xp.exp(xp.multiply(r, -0.5)),
+                xp.exp(xp.multiply(r, -1.0)),
+            ],
             axis=1,
         )
         agg = xp.scatter_add(
@@ -232,13 +239,19 @@ def test_cell_auto_morton_z_order_and_bf16_bridge_codegen() -> None:
         h0 = xp.tanh(xp.matmul(agg, xp.asarray(w0, dtype="float32")))
         h1 = xp.tanh(xp.matmul(h0, xp.asarray(w1, dtype="float32")))
         ae = xp.astype(
-            xp.reshape(xp.matmul(h1, xp.asarray(w2, dtype="float32")), (graph.n_atoms,)),
+            xp.reshape(
+                xp.matmul(h1, xp.asarray(w2, dtype="float32")), (graph.n_atoms,)
+            ),
             "float64",
         )
         return xp.sum(ae), ae
 
     traced, spec = trace_edge_mlip(
-        _pot, rcut=3.5, species=("H", "O"), architecture="morton-bf16", edge_dtype="float32"
+        _pot,
+        rcut=3.5,
+        species=("H", "O"),
+        architecture="morton-bf16",
+        edge_dtype="float32",
     )
     bundle = compile_dynamic_program(
         traced.program,
@@ -327,10 +340,14 @@ def test_shared_edge_geometry_program_reuse_and_grad_parity() -> None:
     d_i = Index("d", IndexSpace(f"_array_extent_{d_dim}", "matrix", d_dim))
     xyz_i = Index("c", IndexSpace("_array_extent_3", "matrix", 3))
     ev = input_tensor(
-        "edge_vec", TensorSpec((e_i, xyz_i), dtype="float64", role="parameter", differentiable=True)
+        "edge_vec",
+        TensorSpec(
+            (e_i, xyz_i), dtype="float64", role="parameter", differentiable=True
+        ),
     )
     h_n = input_tensor(
-        "h0", TensorSpec((n_i, d_i), dtype="float64", role="parameter", differentiable=True)
+        "h0",
+        TensorSpec((n_i, d_i), dtype="float64", role="parameter", differentiable=True),
     )
     es = input_tensor("edge_src", TensorSpec((e_i,), dtype="int64", role="input"))
     ed = input_tensor("edge_dst", TensorSpec((e_i,), dtype="int64", role="input"))
@@ -389,8 +406,12 @@ def test_shared_edge_geometry_program_reuse_and_grad_parity() -> None:
             ev_p[e_k, c_k] += eps_fd
             ev_m = edge_vec.copy()
             ev_m[e_k, c_k] -= eps_fd
-            ep = float(execute(shared_prog, {**feeds, "edge_vec": ev_p}).outputs["energy"])
-            em = float(execute(shared_prog, {**feeds, "edge_vec": ev_m}).outputs["energy"])
+            ep = float(
+                execute(shared_prog, {**feeds, "edge_vec": ev_p}).outputs["energy"]
+            )
+            em = float(
+                execute(shared_prog, {**feeds, "edge_vec": ev_m}).outputs["energy"]
+            )
             g_fd[e_k, c_k] = (ep - em) / (2.0 * eps_fd)
     np.testing.assert_allclose(g_ev[:5], g_fd[:5], atol=1e-6)
 
@@ -531,14 +552,19 @@ def _build_smooth_cutoff_pair_energy(max_edges: int, r_cut: float = 3.2) -> Prog
     e_i = Index("e", IndexSpace(f"_array_extent_{max_edges}", "matrix", max_edges))
     c_i = Index("c", IndexSpace("_array_extent_3", "matrix", 3))
     dr = input_tensor(
-        "dr", TensorSpec((e_i, c_i), dtype="float64", role="parameter", differentiable=True)
+        "dr",
+        TensorSpec((e_i, c_i), dtype="float64", role="parameter", differentiable=True),
     )
     geom = build_edge_geometry_nodes(dr, r_cut=r_cut, r_smth=1.2, eps=1e-8)
     # Soft Morse-like pair energy modulated by C^2 envelope env(r):
     # E_e = env(r) * (exp(-1.2 * (r - 1.5)) - 0.6 * exp(-0.6 * (r - 1.5)))
-    r0_b = broadcast(constant("3/2", TensorSpec(dtype="float64", role="constant")), (e_i,), ())
+    r0_b = broadcast(
+        constant("3/2", TensorSpec(dtype="float64", role="constant")), (e_i,), ()
+    )
     diff_r = add(geom.r, r0_b, coefficients=(1, -1))
-    zero_e = broadcast(constant(0, TensorSpec(dtype="float64", role="constant")), (e_i,), ())
+    zero_e = broadcast(
+        constant(0, TensorSpec(dtype="float64", role="constant")), (e_i,), ()
+    )
     t1 = exp(add(zero_e, diff_r, coefficients=(0, "-6/5")))
     t2 = exp(add(zero_e, diff_r, coefficients=(0, "-3/5")))
     pair_e = multiply(geom.env, add(t1, t2, coefficients=(1, "-3/5")))
@@ -599,7 +625,9 @@ def test_resident_mlip_md_while_loop_cpu_nve_and_skin_rebuild(tmp_path: Path) ->
         nl = pack_csr_neighbors(r0, cutoff + skin, box=box, half_list=True)
         src, dst, shift, mask = md._pack_nlist(r0, cutoff, skin, box)
         assert nl.edge_src.size <= max_edges
-        _, f0 = md.evaluate_energy_forces(r0, src, dst, edge_shift=shift, edge_mask=mask)
+        _, f0 = md.evaluate_energy_forces(
+            r0, src, dst, edge_shift=shift, edge_mask=mask
+        )
         burst = md.run_burst(
             r=r0,
             v=v0,
@@ -691,17 +719,24 @@ def test_dpa4c_half_list_symmetry_codegen() -> None:
     from generative_compiler.mlip.array_api_trace import tabulate_1d_subprogram
 
     c0 = 8
+
     def _rad_fn(tr: ArrayApiTracer, r_1d):
         n = int(r_1d.shape[0])
         s = tr.maximum(tr.subtract(1.0, tr.divide(r_1d, 3.5)), 0.0)
         env = tr.multiply(tr.multiply(s, s), s)
         cols = [tr.reshape(env, (n, 1))]
         for k in range(c0):
-            c = tr.sin(tr.multiply(r_1d, 0.5 * (k + 1))) if k % 2 == 0 else tr.cos(tr.multiply(r_1d, 0.5 * (k + 1)))
+            c = (
+                tr.sin(tr.multiply(r_1d, 0.5 * (k + 1)))
+                if k % 2 == 0
+                else tr.cos(tr.multiply(r_1d, 0.5 * (k + 1)))
+            )
             cols.append(tr.reshape(c, (n, 1)))
         return tr.concat(cols, axis=-1)
 
-    coeffs, lower, inv_step = tabulate_1d_subprogram(_rad_fn, lower=0.0, upper=3.6, step=0.05, dtype="float32")
+    coeffs, lower, inv_step = tabulate_1d_subprogram(
+        _rad_fn, lower=0.0, upper=3.6, step=0.05, dtype="float32"
+    )
     rng = np.random.default_rng(5)
     sc_tbl = rng.uniform(0.5, 1.5, size=(2, 2, c0)).astype(np.float32)
     sh_tbl = rng.normal(0.0, 0.1, size=(2, 2, c0)).astype(np.float32)
@@ -716,29 +751,76 @@ def test_dpa4c_half_list_symmetry_codegen() -> None:
         r = xp.sqrt(xp.add(xp.sum(xp.multiply(ev, ev), axis=-1), 1.0e-12))
         u = xp.multiply(ev, xp.reshape(xp.divide(1.0, r), (e_len, 1)))
         ux, uy, uz = u[:, 0:1], u[:, 1:2], u[:, 2:3]
-        spl = xp.cubic_spline_1d(r, xp.asarray(coeffs, dtype="float32"), lower=lower, inv_step=inv_step)
-        env, rad = spl[:, 0:1], spl[:, 1:1 + c0]
-        sc = xp.indexed_select(xp.asarray(sc_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
-        sh = xp.indexed_select(xp.asarray(sh_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
+        spl = xp.cubic_spline_1d(
+            r, xp.asarray(coeffs, dtype="float32"), lower=lower, inv_step=inv_step
+        )
+        env, rad = spl[:, 0:1], spl[:, 1 : 1 + c0]
+        sc = xp.indexed_select(
+            xp.asarray(sc_tbl, dtype="float32"),
+            ((0, graph.dst_type_e), (1, graph.src_type_e)),
+        )
+        sh = xp.indexed_select(
+            xp.asarray(sh_tbl, dtype="float32"),
+            ((0, graph.dst_type_e), (1, graph.src_type_e)),
+        )
         amp = xp.multiply(xp.add(xp.multiply(rad, sc), sh), env)
         env2 = xp.multiply(env, env)
         env4 = xp.multiply(env2, env2)
         s3 = math.sqrt(3.0)
-        deg1 = xp.reshape(xp.multiply(xp.reshape(xp.concat([ux, uy, uz], axis=-1), (e_len, 3, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 3 * c0))
-        h2 = xp.concat([
-            xp.multiply(s3, xp.multiply(ux, uy)),
-            xp.multiply(s3, xp.multiply(uy, uz)),
-            xp.multiply(0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)),
-            xp.multiply(s3, xp.multiply(ux, uz)),
-            xp.multiply(0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))),
-        ], axis=-1)
-        deg2 = xp.reshape(xp.multiply(xp.reshape(h2, (e_len, 5, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 5 * c0))
-        payload = xp.concat([env2, env4, amp, xp.multiply(xp.concat([deg1, deg2], axis=-1), env)], axis=-1)
-        nf = xp.scatter_add(xp.zeros((graph.n_atoms, out_w), dtype="float32"), graph.dst_idx, payload, axis=0)
-        ae = xp.astype(xp.reshape(xp.matmul(xp.tanh(xp.matmul(nf, xp.asarray(w1, dtype="float32"))), xp.asarray(w2, dtype="float32")), (graph.n_atoms,)), "float64")
+        deg1 = xp.reshape(
+            xp.multiply(
+                xp.reshape(xp.concat([ux, uy, uz], axis=-1), (e_len, 3, 1)),
+                xp.reshape(amp, (e_len, 1, c0)),
+            ),
+            (e_len, 3 * c0),
+        )
+        h2 = xp.concat(
+            [
+                xp.multiply(s3, xp.multiply(ux, uy)),
+                xp.multiply(s3, xp.multiply(uy, uz)),
+                xp.multiply(
+                    0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)
+                ),
+                xp.multiply(s3, xp.multiply(ux, uz)),
+                xp.multiply(
+                    0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))
+                ),
+            ],
+            axis=-1,
+        )
+        deg2 = xp.reshape(
+            xp.multiply(xp.reshape(h2, (e_len, 5, 1)), xp.reshape(amp, (e_len, 1, c0))),
+            (e_len, 5 * c0),
+        )
+        payload = xp.concat(
+            [env2, env4, amp, xp.multiply(xp.concat([deg1, deg2], axis=-1), env)],
+            axis=-1,
+        )
+        nf = xp.scatter_add(
+            xp.zeros((graph.n_atoms, out_w), dtype="float32"),
+            graph.dst_idx,
+            payload,
+            axis=0,
+        )
+        ae = xp.astype(
+            xp.reshape(
+                xp.matmul(
+                    xp.tanh(xp.matmul(nf, xp.asarray(w1, dtype="float32"))),
+                    xp.asarray(w2, dtype="float32"),
+                ),
+                (graph.n_atoms,),
+            ),
+            "float64",
+        )
         return xp.sum(ae), ae
 
-    traced, _ = trace_edge_mlip(_dpa4c_fn, rcut=3.5, species=("H", "O"), architecture="dpa4c-hl", edge_dtype="float32")
+    traced, _ = trace_edge_mlip(
+        _dpa4c_fn,
+        rcut=3.5,
+        species=("H", "O"),
+        architecture="dpa4c-hl",
+        edge_dtype="float32",
+    )
     bundle = compile_dynamic_program(
         traced.program,
         backend="cuda",
@@ -793,7 +875,7 @@ def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> 
     )
     assert b_l5.manifest["fused_fp32_mlp"] is True
     assert b_l5.manifest["cublas_gemm_count"] == 0
-    assert "if (ctx->sym_extents[0] > 0)" in b_l5.cuda_source
+    assert "if (next_extents[0] > 0)" in b_l5.cuda_source
 
     # 2. Hopper/Ada/Blackwell (sm_89 / sm_90 / sm_100 / sm_120) auto-selects exact-FP32 3xFP16 TC MMA,
     #    while sm_86 defaults to generalized SIMT FP32.
@@ -823,7 +905,9 @@ def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> 
         assert "fused_mlp_fp32tc_mma" in b_tc_auto.cuda_source
         assert "fp32tc_pow2_scale" in b_tc_auto.cuda_source
         assert "mlp_fp32tc_find_w_scale" in b_tc_auto.cuda_source
-        assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in b_tc_auto.cuda_source
+        assert (
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in b_tc_auto.cuda_source
+        )
 
     # 3. Explicit GQC_FP32_TC_MLP=1 override works on sm_86 too, and empty string
     #    falls back cleanly to "auto" on sm_90.
@@ -936,9 +1020,13 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
             [
                 xp.multiply(s3, xp.multiply(ux, uy)),
                 xp.multiply(s3, xp.multiply(uy, uz)),
-                xp.multiply(0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)),
+                xp.multiply(
+                    0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)
+                ),
                 xp.multiply(s3, xp.multiply(ux, uz)),
-                xp.multiply(0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))),
+                xp.multiply(
+                    0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))
+                ),
             ],
             axis=-1,
         )
@@ -969,7 +1057,11 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
         return xp.sum(ae), ae
 
     traced, spec = trace_edge_mlip(
-        _dpa4c_fn, rcut=3.5, species=("H", "O"), architecture="dpa4c-fp32", edge_dtype="float32"
+        _dpa4c_fn,
+        rcut=3.5,
+        species=("H", "O"),
+        architecture="dpa4c-fp32",
+        edge_dtype="float32",
     )
     bundle = compile_dynamic_program(
         traced.program,
@@ -991,8 +1083,14 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
     )
     assert "kCsrSupportsHalfList = 1" in bridge
     assert "half_list_bridge_env_mode()" in bridge
-    assert "count_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
-    assert "fill_edges_cell_binned_warp_kernel<gqc_bridge::kCsrFused != 0, 4, true>" in bridge
+    assert (
+        "count_edges_cell_binned_warp_kernel<gqc_bridge::kIncludeSkinEdges != 0, 4, true>"
+        in bridge
+    )
+    assert (
+        "fill_edges_cell_binned_warp_kernel<gqc_bridge::kIncludeSkinEdges != 0, 4, true>"
+        in bridge
+    )
     assert "bind.is_half_list = h->cached_is_half_list;" in bridge
     assert "ge.is_half_list == eff_half_list" in bridge
 
@@ -1050,7 +1148,9 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
     #    - Default "auto" emits hybrid small-N split-K + zero-spill SMEM-offloaded
     #      4-buffer single-barrier 3xFP16 Tensor Core (<32, 2, 1, false, true>) with 0 scratch!
     #    - Explicit GQC_FP32_TC_MLP=0 emits 512-thread <64, 16, 1, true, 4> SIMT large tier!
-    traced_air = _trace_silu_residual_mlp(d_in=219, h_width=256, n_layers=3, clip_bound=80.0)
+    traced_air = _trace_silu_residual_mlp(
+        d_in=219, h_width=256, n_layers=3, clip_bound=80.0
+    )
     monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
     b_air_auto = compile_dynamic_program(
         traced_air.program,
@@ -1067,9 +1167,14 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
     assert "gqc_fused_mlp_fp32tc_splitk<1, 8>" in src_tc
     assert "gqc_fused_mlp_fp32tc_splitk<4, 4>" in src_tc
     assert "gqc_fused_mlp_fp32tc_mma<32, 2, 1, false, true>" in src_tc
-    assert "sm_whi0" in src_tc and "sm_wlo0" in src_tc and "sm_whi1" in src_tc and "sm_wlo1" in src_tc
+    assert (
+        "sm_whi0" in src_tc
+        and "sm_wlo0" in src_tc
+        and "sm_whi1" in src_tc
+        and "sm_wlo1" in src_tc
+    )
     assert "sm_ds0" in src_tc
-    assert "ctx->mlp_scratch_offset = 0ULL;" in src_tc
+    assert "next_mlp_scratch_offset = 0ULL;" in src_tc
 
     monkeypatch.setenv("GQC_FP32_TC_MLP", "0")
     b_air_simt = compile_dynamic_program(
@@ -1109,34 +1214,78 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
         r = xp.sqrt(xp.add(xp.sum(xp.multiply(ev, ev), axis=-1), 1.0e-12))
         u = xp.multiply(ev, xp.reshape(xp.divide(1.0, r), (e_len, 1)))
         ux, uy, uz = u[:, 0:1], u[:, 1:2], u[:, 2:3]
-        spl = xp.cubic_spline_1d(r, xp.asarray(coeffs, dtype="float32"), lower=lower, inv_step=inv_step)
-        env, rad = spl[:, 0:1], spl[:, 1:1 + c0]
-        sc = xp.indexed_select(xp.asarray(sc_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
-        sh = xp.indexed_select(xp.asarray(sh_tbl, dtype="float32"), ((0, graph.dst_type_e), (1, graph.src_type_e)))
+        spl = xp.cubic_spline_1d(
+            r, xp.asarray(coeffs, dtype="float32"), lower=lower, inv_step=inv_step
+        )
+        env, rad = spl[:, 0:1], spl[:, 1 : 1 + c0]
+        sc = xp.indexed_select(
+            xp.asarray(sc_tbl, dtype="float32"),
+            ((0, graph.dst_type_e), (1, graph.src_type_e)),
+        )
+        sh = xp.indexed_select(
+            xp.asarray(sh_tbl, dtype="float32"),
+            ((0, graph.dst_type_e), (1, graph.src_type_e)),
+        )
         amp = xp.multiply(xp.add(xp.multiply(rad, sc), sh), env)
         env2 = xp.multiply(env, env)
         env4 = xp.multiply(env2, env2)
         s3 = math.sqrt(3.0)
-        deg1 = xp.reshape(xp.multiply(xp.reshape(xp.concat([ux, uy, uz], axis=-1), (e_len, 3, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 3 * c0))
-        h2 = xp.concat([
-            xp.multiply(s3, xp.multiply(ux, uy)),
-            xp.multiply(s3, xp.multiply(uy, uz)),
-            xp.multiply(0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)),
-            xp.multiply(s3, xp.multiply(ux, uz)),
-            xp.multiply(0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))),
-        ], axis=-1)
-        deg2 = xp.reshape(xp.multiply(xp.reshape(h2, (e_len, 5, 1)), xp.reshape(amp, (e_len, 1, c0))), (e_len, 5 * c0))
-        payload = xp.concat([env2, env4, amp, xp.multiply(xp.concat([deg1, deg2], axis=-1), env)], axis=-1)
-        nf = xp.scatter_add(xp.zeros((graph.n_atoms, out_w), dtype="float32"), graph.dst_idx, payload, axis=0)
+        deg1 = xp.reshape(
+            xp.multiply(
+                xp.reshape(xp.concat([ux, uy, uz], axis=-1), (e_len, 3, 1)),
+                xp.reshape(amp, (e_len, 1, c0)),
+            ),
+            (e_len, 3 * c0),
+        )
+        h2 = xp.concat(
+            [
+                xp.multiply(s3, xp.multiply(ux, uy)),
+                xp.multiply(s3, xp.multiply(uy, uz)),
+                xp.multiply(
+                    0.5, xp.subtract(xp.multiply(3.0, xp.multiply(uz, uz)), 1.0)
+                ),
+                xp.multiply(s3, xp.multiply(ux, uz)),
+                xp.multiply(
+                    0.5 * s3, xp.subtract(xp.multiply(ux, ux), xp.multiply(uy, uy))
+                ),
+            ],
+            axis=-1,
+        )
+        deg2 = xp.reshape(
+            xp.multiply(xp.reshape(h2, (e_len, 5, 1)), xp.reshape(amp, (e_len, 1, c0))),
+            (e_len, 5 * c0),
+        )
+        payload = xp.concat(
+            [env2, env4, amp, xp.multiply(xp.concat([deg1, deg2], axis=-1), env)],
+            axis=-1,
+        )
+        nf = xp.scatter_add(
+            xp.zeros((graph.n_atoms, out_w), dtype="float32"),
+            graph.dst_idx,
+            payload,
+            axis=0,
+        )
         # Multiple slice branches so reverse-AD emits multiple scatter_adds summed into bar_moments:
         s_hdr = nf[:, 0:2]
-        s_c0 = xp.matmul(nf[:, 2:2 + c0], xp.asarray(w_a, dtype="float32"))
-        s_l1 = xp.matmul(nf[:, 2 + c0:2 + 4 * c0], xp.asarray(w_b, dtype="float32"))
+        s_c0 = xp.matmul(nf[:, 2 : 2 + c0], xp.asarray(w_a, dtype="float32"))
+        s_l1 = xp.matmul(nf[:, 2 + c0 : 2 + 4 * c0], xp.asarray(w_b, dtype="float32"))
         feat = xp.concat([s_hdr, xp.add(s_c0, s_l1)], axis=-1)
-        ae = xp.astype(xp.reshape(xp.matmul(xp.tanh(feat), xp.asarray(w_out, dtype="float32")), (graph.n_atoms,)), "float64")
+        ae = xp.astype(
+            xp.reshape(
+                xp.matmul(xp.tanh(feat), xp.asarray(w_out, dtype="float32")),
+                (graph.n_atoms,),
+            ),
+            "float64",
+        )
         return xp.sum(ae), ae
 
-    tr_s, _ = trace_edge_mlip(_dpa4c_sliced_fn, rcut=3.5, species=("H", "O"), architecture="dpa4c-fp32-opt", edge_dtype="float32")
+    tr_s, _ = trace_edge_mlip(
+        _dpa4c_sliced_fn,
+        rcut=3.5,
+        species=("H", "O"),
+        architecture="dpa4c-fp32-opt",
+        edge_dtype="float32",
+    )
     b_csr = compile_dynamic_program(
         tr_s.program,
         backend="cuda",
@@ -1154,7 +1303,9 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
     assert "bs_row[(k - kN1) * kEdgeW]" in cu_csr
     # Every N-axis <32, 8> NodeLocal region must respect the 4-block/SM SMEM cap (<= 760 floats),
     # and backward NodeLocal region writes only the single bar_moments [out_w] HBM tensor (not 3x dead copies).
-    for sm_f_str in re.findall(r"__shared__ float sm_all\[kNodesPerBlk\]\[(\d+)\];", cu_csr):
+    for sm_f_str in re.findall(
+        r"__shared__ float sm_all\[kNodesPerBlk\]\[(\d+)\];", cu_csr
+    ):
         assert int(sm_f_str) <= 760
     assert cu_csr.count(f"* {out_w}ULL + j] = val_s;") == 1
 
@@ -1180,4 +1331,3 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
     )
     assert "fused_mlp_fp32tc_mma" not in b_64k.cuda_source
     assert "fused_mlp_fp32_large" in b_64k.cuda_source
-

@@ -86,7 +86,9 @@ def test_complex_jvp_vjp_dot_test_and_second_order_hvp() -> None:
 
     j_res = jvp(prog, {"z": zv}, {"z": dz}, outputs=("energy",))
     expected_jvp = float(np.sum(4.0 * zv.real * dz.real))
-    assert float(j_res.output_tangents["energy"]) == pytest.approx(expected_jvp, rel=1e-12)
+    assert float(j_res.output_tangents["energy"]) == pytest.approx(
+        expected_jvp, rel=1e-12
+    )
 
     # IR-generating linearize & transpose_program + 2nd-order complex HVP!
     vjp_prog = transpose_program(prog, ("energy",), inputs=("z",)).program
@@ -147,7 +149,9 @@ def test_runtime_indexed_max_ad_reference_and_generated_with_ties() -> None:
     # Verify generated IR JVP and VJP programs match reference bit-for-bit
     j_prog = linearize(prog, ("init", "vals"), outputs=("out",)).program
     v_prog = transpose_program(prog, ("out",), inputs=("init", "vals")).program
-    j_gen = execute(j_prog, {**feeds, "d_init": tangents["init"], "d_vals": tangents["vals"]}).outputs["d_out"]
+    j_gen = execute(
+        j_prog, {**feeds, "d_init": tangents["init"], "d_vals": tangents["vals"]}
+    ).outputs["d_out"]
     v_gen = execute(v_prog, {**feeds, "bar_out": cotangents["out"]}).outputs
     np.testing.assert_allclose(j_gen, j_ref)
     np.testing.assert_allclose(v_gen["bar_init"], v_ref["init"])
@@ -163,7 +167,8 @@ def test_higher_order_where_ad() -> None:
     x = _vec("x", 4)
     sp = x.spec.indices[0].space
     mask = input_tensor(
-        "mask", TensorSpec((Index("i", sp),), dtype="bool", role="input", differentiable=False)
+        "mask",
+        TensorSpec((Index("i", sp),), dtype="bool", role="input", differentiable=False),
     )
     # f(x) = sum_i where(mask_i, x_i^3, 2 * x_i^2)
     branch_t = multiply(multiply(x, x), x)
@@ -214,7 +219,9 @@ def test_sad001_logsumexp_overflow_free_first_and_second_order() -> None:
 
     # Works even WITHOUT allow_comparison_where=True because max-shift is cancelled!
     vjp_prog = transpose_program(prog, ("lse",), inputs=("x",)).program
-    assert any(d["code"] == "SAD001" for d in vjp_prog.provenance["special_derivatives"])
+    assert any(
+        d["code"] == "SAD001" for d in vjp_prog.provenance["special_derivatives"]
+    )
 
     # Huge inputs where naive exp(x) / sum(exp(x)) overflows to inf/inf = NaN!
     xv = np.array([1000.0, 1001.0, 1002.0])
@@ -226,14 +233,18 @@ def test_sad001_logsumexp_overflow_free_first_and_second_order() -> None:
     # 2nd-order HVP: (diag(p) - p p^T) v, still overflow-free!
     hvp_prog = linearize(vjp_prog, ("x",), outputs=("bar_x",)).program
     v = np.array([0.5, -1.0, 0.25])
-    hv = execute(hvp_prog, {"x": xv, "bar_lse": np.array(1.0), "d_x": v}).outputs["d_bar_x"]
+    hv = execute(hvp_prog, {"x": xv, "bar_lse": np.array(1.0), "d_x": v}).outputs[
+        "d_bar_x"
+    ]
     expected_hv = p * v - p * np.dot(p, v)
     np.testing.assert_allclose(hv, expected_hv, rtol=1e-12)
 
 
 def test_sad002_softplus_sad003_sigmoid_sad004_silu() -> None:
     x = _vec("x", 4)
-    one = broadcast(constant(1, TensorSpec(dtype="float64", role="constant")), x.spec.indices, ())
+    one = broadcast(
+        constant(1, TensorSpec(dtype="float64", role="constant")), x.spec.indices, ()
+    )
     softplus = log(add(one, exp(x)))
     sigmoid = divide(one, add(one, exp(add(x, coefficients=(-1,)))))
     silu = multiply(x, sigmoid)
@@ -264,7 +275,9 @@ def test_sad002_softplus_sad003_sigmoid_sad004_silu() -> None:
         execute(vjp_sp, {"x": xv, "bar_y": ones}).outputs["bar_x"], s, rtol=1e-12
     )
     np.testing.assert_allclose(
-        execute(vjp_sg, {"x": xv, "bar_y": ones}).outputs["bar_x"], s * (1.0 - s), rtol=1e-12
+        execute(vjp_sg, {"x": xv, "bar_y": ones}).outputs["bar_x"],
+        s * (1.0 - s),
+        rtol=1e-12,
     )
     dsilu = s * (1.0 + xv * (1.0 - s))
     np.testing.assert_allclose(
@@ -313,7 +326,9 @@ def test_sad006_logaddexp_smooth_and_overflow_free() -> None:
         role="input",
         differentiable=True,
     )
-    prog = trace(lambda x, y: xp.logaddexp(x, y), {"x": spec, "y": spec}, output_name="z")
+    prog = trace(
+        lambda x, y: xp.logaddexp(x, y), {"x": spec, "y": spec}, output_name="z"
+    )
     matches = recognize_special_derivatives(prog)
     assert any(m.rule_code == "SAD006" for m in matches.values())
 
@@ -328,7 +343,9 @@ def test_sad006_logaddexp_smooth_and_overflow_free() -> None:
 
 def test_sad007_sinc_and_sad008_expm1_over_x_removable_singularities() -> None:
     x = _vec("x", 3)
-    one = broadcast(constant(1, TensorSpec(dtype="float64", role="constant")), x.spec.indices, ())
+    one = broadcast(
+        constant(1, TensorSpec(dtype="float64", role="constant")), x.spec.indices, ()
+    )
     sinc_node = divide(sin(x), x)
     expm1x_node = divide(add(exp(x), one, coefficients=(1, -1)), x)
 
@@ -347,7 +364,9 @@ def test_sad007_sinc_and_sad008_expm1_over_x_removable_singularities() -> None:
 
     xv = np.array([0.0, 1e-6, 1.2])
     g_sinc = execute(sinc_vjp, {"x": xv, "bar_y": np.ones(3)}).outputs["bar_x"]
-    expected_sinc = np.array([0.0, -1e-6 / 3.0, (1.2 * np.cos(1.2) - np.sin(1.2)) / (1.2**2)])
+    expected_sinc = np.array(
+        [0.0, -1e-6 / 3.0, (1.2 * np.cos(1.2) - np.sin(1.2)) / (1.2**2)]
+    )
     np.testing.assert_allclose(g_sinc, expected_sinc, atol=1e-12, rtol=1e-10)
 
     g_expm1 = execute(expm1_vjp, {"x": xv, "bar_y": np.ones(3)}).outputs["bar_x"]
@@ -366,7 +385,8 @@ def test_sad007_sinc_and_sad008_expm1_over_x_removable_singularities() -> None:
         ).program
     )
     d2_sinc = execute(
-        sinc_hvp, {"x": np.array([0.0, 0.0, 0.0]), "bar_y": np.ones(3), "d_x": np.ones(3)}
+        sinc_hvp,
+        {"x": np.array([0.0, 0.0, 0.0]), "bar_y": np.ones(3), "d_x": np.ones(3)},
     ).outputs["d_bar_x"]
     np.testing.assert_allclose(d2_sinc, np.full(3, -1.0 / 3.0), rtol=1e-12)
 
@@ -374,7 +394,9 @@ def test_sad007_sinc_and_sad008_expm1_over_x_removable_singularities() -> None:
 def test_sad009_entropy_and_sad010_symmetric_quadratic() -> None:
     x = _vec("x", 3)
     ent = multiply(x, log(x))
-    ent_vjp = optimize(transpose_program(Program({"y": ent}), ("y",), inputs=("x",)).program)
+    ent_vjp = optimize(
+        transpose_program(Program({"y": ent}), ("y",), inputs=("x",)).program
+    )
     assert not any(nd.op == "divide" for nd in ent_vjp.live_nodes)
     xv = np.array([0.5, 1.0, 2.5])
     np.testing.assert_allclose(
@@ -386,7 +408,9 @@ def test_sad009_entropy_and_sad010_symmetric_quadratic() -> None:
     # SAD010: Symmetric quadratic form 1/2 * x^T A x -> grad_x = A @ x
     sp = IndexSpace("n", "ao", 3)
     i, j = Index("i", sp), Index("j", sp)
-    xv_nd = input_tensor("x", TensorSpec((i,), dtype="float64", role="input", differentiable=True))
+    xv_nd = input_tensor(
+        "x", TensorSpec((i,), dtype="float64", role="input", differentiable=True)
+    )
     A_nd = input_tensor(
         "A",
         TensorSpec(
@@ -399,7 +423,9 @@ def test_sad009_entropy_and_sad010_symmetric_quadratic() -> None:
     )
     quad = einsum("i,ij,j->", xv_nd, A_nd, xv_nd, coefficient=Fraction(1, 2))
     q_prog = Program({"E": quad})
-    assert any(m.rule_code == "SAD010" for m in recognize_special_derivatives(q_prog).values())
+    assert any(
+        m.rule_code == "SAD010" for m in recognize_special_derivatives(q_prog).values()
+    )
 
     q_vjp = optimize(transpose_program(q_prog, ("E",), inputs=("x", "A")).program)
     A_val = np.array([[2.0, 0.5, -1.0], [0.5, 3.0, 0.25], [-1.0, 0.25, 4.0]])
@@ -432,8 +458,18 @@ def test_sad011_polynomial_degrees_and_sad012_hellmann_feynman() -> None:
     # SAD012: Variational energy E(theta, c) = 0.5 * (c - theta)^2 + 3 * theta^2
     # Stationary at c* = theta => dE/dc = 0 and total dE/dtheta = partial E/partial theta = 6 * theta
     sp = IndexSpace("m", "batch", 2)
-    th = input_tensor("theta", TensorSpec((Index("i", sp),), dtype="float64", role="input", differentiable=True))
-    c = input_tensor("c", TensorSpec((Index("i", sp),), dtype="float64", role="input", differentiable=True))
+    th = input_tensor(
+        "theta",
+        TensorSpec(
+            (Index("i", sp),), dtype="float64", role="input", differentiable=True
+        ),
+    )
+    c = input_tensor(
+        "c",
+        TensorSpec(
+            (Index("i", sp),), dtype="float64", role="input", differentiable=True
+        ),
+    )
     diff_ct = add(c, th, coefficients=(1, -1))
     e_var = add(
         reduce_sum(multiply(diff_ct, diff_ct), (0,)),
@@ -485,7 +521,9 @@ def test_sad013_normalized_weights_overflow_safe_and_second_order() -> None:
 
     jvp_prog = linearize(prog, ("p",), outputs=("w",)).program
     vjp_prog = transpose_program(prog, ("w",), inputs=("p",)).program
-    assert any(d["code"] == "SAD013" for d in vjp_prog.provenance["special_derivatives"])
+    assert any(
+        d["code"] == "SAD013" for d in vjp_prog.provenance["special_derivatives"]
+    )
 
     # Huge unnormalized weights p ~ 1e200 where naive S^2 = 1e400 overflows to inf!
     pv = np.array([1.0e200, 2.0e200, 3.0e200])
@@ -508,16 +546,10 @@ def test_sad013_normalized_weights_overflow_safe_and_second_order() -> None:
     # 2nd-order HVP through SAD013 composes cleanly!
     hvp_prog = linearize(vjp_prog, ("p",), outputs=("bar_p",)).program
     pv2 = np.array([1.0, 2.0, 3.0])
-    h_out = execute(
-        hvp_prog, {"p": pv2, "bar_w": bar_w, "d_p": dp}
-    ).outputs["d_bar_p"]
+    h_out = execute(hvp_prog, {"p": pv2, "bar_w": bar_w, "d_p": dp}).outputs["d_bar_p"]
     eps = 1e-6
-    g_plus = execute(
-        vjp_prog, {"p": pv2 + eps * dp, "bar_w": bar_w}
-    ).outputs["bar_p"]
-    g_minus = execute(
-        vjp_prog, {"p": pv2 - eps * dp, "bar_w": bar_w}
-    ).outputs["bar_p"]
+    g_plus = execute(vjp_prog, {"p": pv2 + eps * dp, "bar_w": bar_w}).outputs["bar_p"]
+    g_minus = execute(vjp_prog, {"p": pv2 - eps * dp, "bar_w": bar_w}).outputs["bar_p"]
     np.testing.assert_allclose(h_out, (g_plus - g_minus) / (2.0 * eps), rtol=1e-7)
 
 
@@ -562,8 +594,7 @@ def test_sad013_array_api_keepdims_2d_and_1d() -> None:
     )
     prog_1d = trace(lambda p: {"w": p / xp.sum(p, keepdims=True)}, {"p": p1_spec})
     assert any(
-        m.rule_code == "SAD013"
-        for m in recognize_special_derivatives(prog_1d).values()
+        m.rule_code == "SAD013" for m in recognize_special_derivatives(prog_1d).values()
     )
 
 

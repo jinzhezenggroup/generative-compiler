@@ -150,7 +150,9 @@ class _CompiledSp2While(CompiledResidentWhile):
 
 def gershgorin_initial_sp2_guess(fock: np.ndarray) -> np.ndarray:
     """Compute Gershgorin-bounded initial guess ``X_0 = (emax*I - F) / (emax - emin)``."""
-    f = 0.5 * (np.asarray(fock, dtype=np.float64) + np.asarray(fock, dtype=np.float64).T)
+    f = 0.5 * (
+        np.asarray(fock, dtype=np.float64) + np.asarray(fock, dtype=np.float64).T
+    )
     diag = np.diag(f)
     rad = np.sum(np.abs(f), axis=1) - np.abs(diag)
     emin = float(np.min(diag - rad))
@@ -213,10 +215,14 @@ def build_scf_licm_programs(
     # Y = L^{-1} F  ->  F_orth = (L^{-1} Y^T)^T = L^{-1} F L^{-T}
     y = triangular_solve(l_in, f_in, lower=True, transpose_a=False, unit_diagonal=False)
     y_t = transpose(y, (1, 0))
-    f_orth_t = triangular_solve(l_in, y_t, lower=True, transpose_a=False, unit_diagonal=False)
+    f_orth_t = triangular_solve(
+        l_in, y_t, lower=True, transpose_a=False, unit_diagonal=False
+    )
     f_orth = transpose(f_orth_t, (1, 0))
     c_orth = eigh_vectors(f_orth)
-    c_ao = triangular_solve(l_in, c_orth, lower=True, transpose_a=True, unit_diagonal=False)
+    c_ao = triangular_solve(
+        l_in, c_orth, lower=True, transpose_a=True, unit_diagonal=False
+    )
 
     # Occupied projection mask (first n_occ columns have weight 1, virtuals 0)
     occ_vals = tuple(1 if col < n_occ else 0 for col in range(n_ao))
@@ -295,7 +301,9 @@ def build_screened_df_coulomb_program(
     d_sig = runtime_indexed_select(d_mat, ((0, pair_mu), (1, pair_nu)), s_ax)
     v_aux = einsum("ps,s->p", b_sig, d_sig)
     j_sig = einsum("ps,p->s", b_sig, v_aux)
-    j_mat = runtime_indexed_scatter_add(j_sig, ((0, pair_mu), (1, pair_nu)), (mu_ax, nu_ax))
+    j_mat = runtime_indexed_scatter_add(
+        j_sig, ((0, pair_mu), (1, pair_nu)), (mu_ax, nu_ax)
+    )
     e_j = einsum("s,s->", j_sig, d_sig, coefficient=Fraction(1, 2))
     return optimize(Program({"J": j_mat, "E_J": e_j}))
 
@@ -329,8 +337,14 @@ def build_fused_xc_grid_program(
     weights = input_tensor("weights", TensorSpec((g_ax,), dtype=dtype, role="input"))
 
     def _c(val: float | Fraction) -> Node:
-        f = val if isinstance(val, Fraction) else Fraction(val).limit_denominator(10**12)
-        return broadcast(constant(f, TensorSpec((), dtype=dtype, role="constant")), (g_ax,), ())
+        f = (
+            val
+            if isinstance(val, Fraction)
+            else Fraction(val).limit_denominator(10**12)
+        )
+        return broadcast(
+            constant(f, TensorSpec((), dtype=dtype, role="constant")), (g_ax,), ()
+        )
 
     # Smooth dtype-safe density floor to keep derivatives finite and prevent
     # rho^(8/3) subnormal underflow to zero in float32 at vacuum grid points.
@@ -345,7 +359,8 @@ def build_fused_xc_grid_program(
 
     if functional == "gga_pbe":
         sigma = input_tensor(
-            "sigma", TensorSpec((g_ax,), dtype=dtype, role="parameter", differentiable=True)
+            "sigma",
+            TensorSpec((g_ax,), dtype=dtype, role="parameter", differentiable=True),
         )
         # Reduced gradient squared: s^2 = sigma / (4 * (3*pi^2)^(2/3) * rho^(8/3))
         c_s2 = 4.0 * ((3.0 * math.pi * math.pi) ** (2.0 / 3.0))
@@ -414,9 +429,7 @@ def derive_xc_kernels(xc_program: Program) -> XcKernelPrograms:
                 ),
             )
     vxc_diff = _adp._rebuild(vjp.program, repl)
-    fxc_lin = linearize(
-        vxc_diff, diff_inputs, outputs=tuple(vjp.output_map.keys())
-    )
+    fxc_lin = linearize(vxc_diff, diff_inputs, outputs=tuple(vjp.output_map.keys()))
     return XcKernelPrograms(
         vxc_program=optimize(vjp.program),
         fxc_jvp_program=optimize(fxc_lin.program),
@@ -482,8 +495,12 @@ def solve_implicit_scf_response(
     if max_gmres_iter < 1:
         raise ValueError(f"max_gmres_iter must be >= 1, got {max_gmres_iter}")
 
-    e_input_nodes = {nd.attrs["name"]: nd for nd in energy_program.live_nodes if nd.op == "input"}
-    r_input_nodes = {nd.attrs["name"]: nd for nd in residual_program.live_nodes if nd.op == "input"}
+    e_input_nodes = {
+        nd.attrs["name"]: nd for nd in energy_program.live_nodes if nd.op == "input"
+    }
+    r_input_nodes = {
+        nd.attrs["name"]: nd for nd in residual_program.live_nodes if nd.op == "input"
+    }
     e_live_names = set(e_input_nodes)
     r_live_names = set(r_input_nodes)
     e_diff = tuple(nm for nm in all_diff if nm in e_live_names)
@@ -491,8 +508,12 @@ def solve_implicit_scf_response(
     if state_name not in r_diff:
         raise ValueError(f"Residual program does not depend on state {state_name!r}")
 
-    e_vjp = transpose_program(_mark_diff(energy_program, set(e_diff)), (energy_output,), inputs=e_diff)
-    r_vjp = transpose_program(_mark_diff(residual_program, set(r_diff)), (residual_output,), inputs=r_diff)
+    e_vjp = transpose_program(
+        _mark_diff(energy_program, set(e_diff)), (energy_output,), inputs=e_diff
+    )
+    r_vjp = transpose_program(
+        _mark_diff(residual_program, set(r_diff)), (residual_output,), inputs=r_diff
+    )
 
     all_input_nodes = {**e_input_nodes, **r_input_nodes}
     raw_feeds: dict[str, np.ndarray] = {state_name: np.asarray(converged_state)}
@@ -506,18 +527,33 @@ def solve_implicit_scf_response(
         if k in raw_feeds
     }
     e_cot = next(iter(e_vjp.input_map))
-    e_cot_node = next(nd for nd in e_vjp.program.live_nodes if nd.op == "input" and nd.attrs["name"] == e_cot)
+    e_cot_node = next(
+        nd
+        for nd in e_vjp.program.live_nodes
+        if nd.op == "input" and nd.attrs["name"] == e_cot
+    )
     e_grads = execute(
         e_vjp.program,
         {**e_feeds, e_cot: np.array(1.0, dtype=np.dtype(e_cot_node.spec.dtype))},
     ).outputs
-    e_by_orig = {orig: np.asarray(e_grads[g_nm], dtype=np.float64) for g_nm, orig in e_vjp.output_map.items()}
-    g_p = e_by_orig.get(state_name, np.zeros_like(np.asarray(converged_state, dtype=np.float64)))
+    e_by_orig = {
+        orig: np.asarray(e_grads[g_nm], dtype=np.float64)
+        for g_nm, orig in e_vjp.output_map.items()
+    }
+    g_p = e_by_orig.get(
+        state_name, np.zeros_like(np.asarray(converged_state, dtype=np.float64))
+    )
 
     r_cot = next(iter(r_vjp.input_map))
-    r_cot_node = next(nd for nd in r_vjp.program.live_nodes if nd.op == "input" and nd.attrs["name"] == r_cot)
+    r_cot_node = next(
+        nd
+        for nd in r_vjp.program.live_nodes
+        if nd.op == "input" and nd.attrs["name"] == r_cot
+    )
     r_cot_dtype = np.dtype(r_cot_node.spec.dtype)
-    r_state_out = next(g_nm for g_nm, orig in r_vjp.output_map.items() if orig == state_name)
+    r_state_out = next(
+        g_nm for g_nm, orig in r_vjp.output_map.items() if orig == state_name
+    )
     r_feeds = {
         k: np.asarray(raw_feeds[k], dtype=np.dtype(r_input_nodes[k].spec.dtype))
         for k in r_live_names
@@ -565,8 +601,13 @@ def solve_implicit_scf_response(
         z_flat = V[:iters].T @ y_sol
 
     z_mat = z_flat.reshape(state_shape)
-    r_grads = execute(r_vjp.program, {**r_feeds, r_cot: z_mat.astype(r_cot_dtype, copy=False)}).outputs
-    r_by_orig = {orig: np.asarray(r_grads[g_nm], dtype=np.float64) for g_nm, orig in r_vjp.output_map.items()}
+    r_grads = execute(
+        r_vjp.program, {**r_feeds, r_cot: z_mat.astype(r_cot_dtype, copy=False)}
+    ).outputs
+    r_by_orig = {
+        orig: np.asarray(r_grads[g_nm], dtype=np.float64)
+        for g_nm, orig in r_vjp.output_map.items()
+    }
     total_grad = {
         pn: e_by_orig.get(pn, np.zeros_like(np.asarray(params[pn], dtype=np.float64)))
         - r_by_orig.get(pn, np.zeros_like(np.asarray(params[pn], dtype=np.float64)))

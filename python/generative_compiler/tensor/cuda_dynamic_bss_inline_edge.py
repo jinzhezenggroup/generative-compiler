@@ -85,6 +85,8 @@ _PURE_EDGE_OPS = frozenset(
         "reduce",
         "scaled_bilinear",
         "runtime_indexed_select",
+        "cubic_spline_1d",
+        "einsum",
     )
 )
 
@@ -127,6 +129,149 @@ def _f32_lit(val: float) -> str:
         return "-1.0f"
     f32 = struct.unpack("<f", struct.pack("<f", float(val)))[0]
     return f"({f32:.9e}f)"
+
+
+def _f64_lit(val: float) -> str:
+    if val == 0.0:
+        return "0.0"
+    if val == 1.0:
+        return "1.0"
+    if val == -1.0:
+        return "-1.0"
+    return f"({float(val):.17e})"
+
+
+_STATIC_VIEW_OPS = frozenset(
+    (
+        "reshape",
+        "stop_gradient",
+        "gather",
+        "indexed_gather",
+        "slice",
+        "transpose",
+        "broadcast",
+    )
+)
+
+
+def _resolve_static_view_root(
+    plan: typing.Any,
+    static_offsets: typing.Mapping[int, int],
+    s: int,
+) -> int | None:
+    """Resolve the materialized ``static_arena`` producer step through static view ops."""
+    cur = s
+    seen: set[int] = set()
+    while cur not in seen:
+        if cur in static_offsets:
+            return cur
+        seen.add(cur)
+        st = plan.steps[cur]
+        if st.node.op in _STATIC_VIEW_OPS and len(st.inputs) == 1:
+            if st.node.op in ("gather", "indexed_gather"):
+                pos = tuple(int(p) for p in st.node.attrs.get("positions", ()))
+                if not pos or (
+                    pos != tuple(range(pos[0], pos[0] + len(pos))) and len(pos) > 16
+                ):
+                    return None
+            cur = st.inputs[0]
+            continue
+        break
+    return None
+
+
+def _resolve_static_offset(
+    plan: typing.Any,
+    static_offsets: typing.Mapping[int, int],
+    s: int,
+) -> int | None:
+    """Resolve static_arena byte offset for a static step, unwrapping layout-preserving views."""
+    cur = s
+    seen: set[int] = set()
+    while cur not in seen:
+        if cur in static_offsets:
+            return static_offsets[cur]
+        seen.add(cur)
+        st = plan.steps[cur]
+        if st.node.op in ("reshape", "stop_gradient") and len(st.inputs) == 1:
+            cur = st.inputs[0]
+            continue
+        break
+    return None
+
+
+def _resolve_static_view_flat_index(
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    static_offsets: typing.Mapping[int, int],
+    s: int,
+    coords: list[str],
+) -> tuple[int, str]:
+    """Map multi-dim index expressions ``coords`` on static step ``s`` to ``(root_off, flat_idx_expr)``."""
+    cur = s
+    cur_coords = list(coords)
+    while cur not in static_offsets:
+        st = plan.steps[cur]
+        op = st.node.op
+        a = st.node.attrs
+        cur_sh = tuple(int(d.factor) for d in sym_shapes[cur])
+        in_s = st.inputs[0]
+        in_sh = tuple(int(d.factor) for d in sym_shapes[in_s])
+        if op in ("reshape", "stop_gradient"):
+            if cur_sh != in_sh:
+                flat = cur_coords[0] if cur_coords else "0LL"
+                for ax_i in range(1, len(cur_sh)):
+                    flat = f"({flat} * {cur_sh[ax_i]}LL + ({cur_coords[ax_i]}))"
+                if in_s in static_offsets:
+                    return static_offsets[in_s], flat
+                # Unravel flat index into in_sh
+                new_coords: list[str] = []
+                stride = 1
+                strides = [1] * len(in_sh)
+                for ax_i in range(len(in_sh) - 1, -1, -1):
+                    strides[ax_i] = stride
+                    stride *= in_sh[ax_i]
+                for ax_i, dim_v in enumerate(in_sh):
+                    s_v = strides[ax_i]
+                    q = flat if s_v == 1 else f"(({flat}) / {s_v}LL)"
+                    c_e = q if ax_i == 0 else f"({q} % {dim_v}LL)"
+                    new_coords.append(c_e)
+                cur_coords = new_coords
+        elif op in ("gather", "indexed_gather"):
+            ax = int(a["axis"])
+            pos = tuple(int(p) for p in a["positions"])
+            c_old = cur_coords[ax]
+            if pos == tuple(range(pos[0], pos[0] + len(pos))):
+                if pos[0] != 0:
+                    cur_coords[ax] = f"(({c_old}) + {pos[0]}LL)"
+            else:
+                chain_e = f"{pos[-1]}LL"
+                for pi in range(len(pos) - 2, -1, -1):
+                    chain_e = f"(({c_old}) == {pi}LL ? {pos[pi]}LL : {chain_e})"
+                cur_coords[ax] = chain_e
+        elif op == "slice":
+            for ax_i, (lo, _) in enumerate(a["ranges"]):
+                lo_i = int(lo)
+                if lo_i != 0:
+                    cur_coords[ax_i] = f"(({cur_coords[ax_i]}) + {lo_i}LL)"
+        elif op == "transpose":
+            perm = tuple(int(p) for p in a["axes"])
+            inv = [0] * len(perm)
+            for out_ax, src_ax in enumerate(perm):
+                inv[src_ax] = out_ax
+            cur_coords = [cur_coords[inv[src_ax]] for src_ax in range(len(in_sh))]
+        elif op == "broadcast":
+            b_axes = tuple(int(ax) for ax in a["axes"])
+            cur_coords = [cur_coords[ax] for ax in b_axes]
+        else:
+            raise KeyError(f"unsupported static view op {op} at step {cur}")
+        cur = in_s
+
+    root_sh = tuple(int(d.factor) for d in sym_shapes[cur])
+    flat = cur_coords[0] if cur_coords else "0LL"
+    for ax_i in range(1, len(root_sh)):
+        flat = f"({flat} * {root_sh[ax_i]}LL + ({cur_coords[ax_i]}))"
+    return static_offsets[cur], flat
 
 
 def _tail_shape(sh: tuple[SymDim, ...]) -> tuple[int, ...]:
@@ -676,6 +821,7 @@ def _emit_scalar_edge_subgraph(
     uniform_constants: typing.Mapping[int, typing.Any],
     static_offsets: typing.Mapping[int, int],
     var_prefix: str,
+    inline_steps: frozenset[int] = frozenset(),
 ) -> tuple[list[str], dict[int, list[str]]]:
     """Emit SSA FP32 scalar C++ statements for a pure per-edge TensorIR subgraph.
 
@@ -693,6 +839,9 @@ def _emit_scalar_edge_subgraph(
         exprs[src_type_e_step] = ["tj"]
     for k_s, v_exprs in extra_inputs.items():
         exprs[k_s] = list(v_exprs)
+    spline_lookup_cache: dict[
+        tuple[str, int, int, str, str, int], tuple[str, str, str]
+    ] = {}
 
     def _get_exprs(s: int) -> list[str]:
         if s in exprs:
@@ -710,6 +859,8 @@ def _emit_scalar_edge_subgraph(
                 lit = f"{int(fv)}LL"
             elif dt == "bool":
                 lit = "1" if fv != 0.0 else "0"
+            elif dt == "float64":
+                lit = _f64_lit(fv)
             else:
                 lit = _f32_lit(fv)
             exprs[s] = [lit] * size
@@ -719,11 +870,24 @@ def _emit_scalar_edge_subgraph(
             out_l: list[str] = []
             for v in vals:
                 fv = float(Fraction(*v))
-                out_l.append(f"{int(fv)}LL" if dt == "int64" else _f32_lit(fv))
+                if dt == "int64":
+                    out_l.append(f"{int(fv)}LL")
+                elif dt == "float64":
+                    out_l.append(_f64_lit(fv))
+                else:
+                    out_l.append(_f32_lit(fv))
             exprs[s] = out_l
             return out_l
-        off = static_offsets[s]
-        ctype = "int64_t" if dt == "int64" else "float"
+        off = _resolve_static_offset(plan, static_offsets, s)
+        if off is None:
+            raise KeyError(f"missing static offset for step {s}")
+        ctype = (
+            "int64_t"
+            if dt == "int64"
+            else (
+                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
+            )
+        )
         out_s = [
             f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {k})"
             for k in range(size)
@@ -747,7 +911,14 @@ def _emit_scalar_edge_subgraph(
         out_sh = _full_shape_1(s)
         out_w = int(prod(out_sh))
         dt = node.spec.dtype
-        ctype = "int64_t" if dt == "int64" else ("bool" if dt == "bool" else "float")
+        ctype = (
+            "int64_t"
+            if dt == "int64"
+            else (
+                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
+            )
+        )
+        zero_lit = "0.0" if dt == "float64" else "0.0f"
 
         if op in ("reshape", "stop_gradient"):
             exprs[s] = list(_get_exprs(st.inputs[0]))
@@ -866,22 +1037,176 @@ def _emit_scalar_edge_subgraph(
             continue
 
         if op == "runtime_indexed_select":
-            tab_s, idx_s = st.inputs
-            idx_e = _get_exprs(idx_s)[0]
+            tab_s = st.inputs[0]
+            idx_steps = st.inputs[1:]
             if tab_s in uniform_constants:
                 fv = _uniform_val_to_float(uniform_constants[tab_s])
-                lit = _f32_lit(fv)
+                lit = _f64_lit(fv) if dt == "float64" else _f32_lit(fv)
                 exprs[s] = [lit] * out_w
                 continue
-            off = static_offsets[tab_s]
+            tab_sh = tuple(int(d.factor) for d in sym_shapes[tab_s])
+            sel_axes = tuple(int(ax) for ax in a.get("axes", (0,)))
+            assert sel_axes == tuple(range(len(idx_steps))), (
+                f"unsupported select axes {sel_axes}"
+            )
+            off = _resolve_static_offset(plan, static_offsets, tab_s)
+            if off is not None:
+                # Contiguous static table: single linear row offset across leading axes.
+                row_expr = f"({_get_exprs(idx_steps[0])[0]})"
+                for ax_i in range(1, len(idx_steps)):
+                    dim_k = int(tab_sh[ax_i])
+                    row_expr = (
+                        f"({row_expr} * {dim_k}LL + ({_get_exprs(idx_steps[ax_i])[0]}))"
+                    )
+                row_var = f"{var_prefix}_{s}_row"
+                stmts.append(f"const int64_t {row_var} = ({row_expr}) * {out_w}LL;")
+                res = []
+                for k in range(out_w):
+                    ld_expr = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {row_var} + {k}LL)"
+                    if s in inline_steps:
+                        res.append(ld_expr)
+                    else:
+                        vn = f"{var_prefix}_{s}_{k}"
+                        stmts.append(f"const {ctype} {vn} = {ld_expr};")
+                        res.append(vn)
+            else:
+                # Virtual static view chain (e.g. gather/slice/reshape over a larger table).
+                tail_sh = tab_sh[len(idx_steps) :]
+                lead_exprs = [f"({_get_exprs(ix)[0]})" for ix in idx_steps]
+                res = []
+                for k in range(out_w):
+                    tail_c = [f"{c}LL" for c in _unravel(k, tail_sh)] if tail_sh else []
+                    root_off, flat_idx = _resolve_static_view_flat_index(
+                        plan, sym_shapes, static_offsets, tab_s, lead_exprs + tail_c
+                    )
+                    ld_expr = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {root_off}ULL) + ({flat_idx}))"
+                    if s in inline_steps:
+                        res.append(ld_expr)
+                    else:
+                        vn = f"{var_prefix}_{s}_{k}"
+                        stmts.append(f"const {ctype} {vn} = {ld_expr};")
+                        res.append(vn)
+            exprs[s] = res
+            continue
+
+        if op == "cubic_spline_1d":
+            x_s, coeffs_s = st.inputs
+            x_e = _get_exprs(x_s)[0]
+            c_off = _resolve_static_offset(plan, static_offsets, coeffs_s)
+            if c_off is None:
+                raise KeyError(
+                    f"missing static offset for spline coeffs step {coeffs_s}"
+                )
+            c_sh = sym_shapes[coeffs_s]
+            n_int = int(c_sh[0].factor)
+            lower_f = _f32_lit(float(Fraction(*a["lower"])))
+            inv_step_f = _f32_lit(float(Fraction(*a["inv_step"])))
+            deriv = int(a.get("deriv", 0))
+            # Share interval index/offset calculation across value (deriv=0) and
+            # derivative (deriv=1) evaluations on the same spline table & coordinate,
+            # keeping only (u, dt, base_ptr) live to avoid inflating register pressure.
+            sp_key = (x_e, c_off, n_int, lower_f, inv_step_f, out_w)
+            cached_sp = spline_lookup_cache.get(sp_key)
+            if cached_sp is None:
+                u_v = f"{var_prefix}_{s}_u"
+                uc_v = f"{var_prefix}_{s}_uc"
+                i_v = f"{var_prefix}_{s}_i"
+                dt_v = f"{var_prefix}_{s}_dt"
+                base_v = f"{var_prefix}_{s}_base"
+                stmts.append(
+                    f"const float {u_v} = (({x_e}) - {lower_f}) * {inv_step_f};"
+                )
+                stmts.append(
+                    f"const float {uc_v} = fminf(fmaxf({u_v}, 0.0f), {float(n_int):.1f}f);"
+                )
+                stmts.append(
+                    f"int {i_v} = static_cast<int>(floorf({uc_v})); "
+                    f"if ({i_v} >= {n_int}) {i_v} = {n_int - 1}; "
+                    f"if ({i_v} < 0) {i_v} = 0;"
+                )
+                stmts.append(
+                    f"const float {dt_v} = {uc_v} - static_cast<float>({i_v});"
+                )
+                stmts.append(
+                    f"const float4* {base_v} = reinterpret_cast<const float4*>(static_arena + {c_off}ULL) + static_cast<int64_t>({i_v}) * {out_w}LL;"
+                )
+                spline_lookup_cache[sp_key] = (u_v, dt_v, base_v)
+            else:
+                u_v, dt_v, base_v = cached_sp
+            inb_v = ""
+            if deriv == 1:
+                inb_v = f"{var_prefix}_{s}_inb"
+                stmts.append(
+                    f"const bool {inb_v} = ({u_v} >= 0.0f && {u_v} < {float(n_int):.1f}f);"
+                )
             res = []
             for k in range(out_w):
+                cv = f"{var_prefix}_{s}_c{k}"
                 vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(
-                    f"const {ctype} {vn} = __ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + ({idx_e}) * {out_w}LL + {k}LL);"
-                )
+                stmts.append(f"const float4 {cv} = __ldg({base_v} + {k}LL);")
+                if deriv == 0:
+                    stmts.append(
+                        f"const float {vn} = fmaf({dt_v}, fmaf({dt_v}, fmaf({dt_v}, {cv}.w, {cv}.z), {cv}.y), {cv}.x);"
+                    )
+                else:
+                    stmts.append(
+                        f"const float {vn} = ({inb_v} ? fmaf({dt_v}, fmaf(3.0f * {cv}.w, {dt_v}, 2.0f * {cv}.z), {cv}.y) * {inv_step_f} : 0.0f);"
+                    )
                 res.append(vn)
             exprs[s] = res
+            continue
+
+        if op == "einsum":
+            # Support small static-weight per-edge linear contractions:
+            #   (E, K) @ (K, M) -> (E, M)  [labels ((0,1),(1,2))->(0,2)]
+            #   (E, K) @ (M, K) -> (E, M)  [labels ((0,1),(2,1))->(0,2)]
+            #   (and symmetric operand orders).
+            labels = tuple(tuple(int(x) for x in lbl) for lbl in a["labels"])
+            out_lbl = tuple(int(x) for x in a["output"])
+            coef = a.get("coefficient", (1, 1))
+            in0_s, in1_s = st.inputs
+            if _is_e_step(sym_shapes[in0_s]) and _is_static_step(sym_shapes[in1_s]):
+                e_in_s, w_in_s = in0_s, in1_s
+                e_lbl, w_lbl = labels[0], labels[1]
+            elif _is_e_step(sym_shapes[in1_s]) and _is_static_step(sym_shapes[in0_s]):
+                e_in_s, w_in_s = in1_s, in0_s
+                e_lbl, w_lbl = labels[1], labels[0]
+            else:
+                raise ValueError(
+                    f"unsupported einsum operands in scalar edge subgraph: step {s}"
+                )
+            w_off = _resolve_static_offset(plan, static_offsets, w_in_s)
+            if w_off is None:
+                raise KeyError(f"missing static offset for einsum weight step {w_in_s}")
+            e_exprs = _get_exprs(e_in_s)
+            k_dim = len(e_exprs)
+            m_dim = out_w
+            # Determine whether weight is (K, M) or (M, K)
+            w_is_km = w_lbl[0] == e_lbl[1] and w_lbl[1] == out_lbl[1]
+            assert w_is_km or (w_lbl[0] == out_lbl[1] and w_lbl[1] == e_lbl[1]), (
+                f"unsupported einsum labels {labels} -> {out_lbl}"
+            )
+            in_arr = f"{var_prefix}_{s}_in"
+            out_arr = f"{var_prefix}_{s}_out"
+            w_ptr = f"{var_prefix}_{s}_w"
+            in_init = ", ".join(e_exprs)
+            stmts.append(f"const float {in_arr}[{k_dim}] = {{{in_init}}};")
+            stmts.append(
+                f"const float* {w_ptr} = reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
+            )
+            stmts.append(f"float {out_arr}[{m_dim}];")
+            w_idx = f"kk * {m_dim} + mm" if w_is_km else f"mm * {k_dim} + kk"
+            coef_f = float(Fraction(*coef))
+            scale_expr = f"acc * {_f32_lit(coef_f)}" if coef_f != 1.0 else "acc"
+            stmts.append(
+                f"for (int mm = 0; mm < {m_dim}; ++mm) {{\n"
+                f"    float acc = 0.0f;\n"
+                f"    #pragma unroll\n"
+                f"    for (int kk = 0; kk < {k_dim}; ++kk) acc = fmaf({in_arr}[kk], __ldg({w_ptr} + {w_idx}), acc);\n"
+                f"    {out_arr}[mm] = {scale_expr};\n"
+                f"  }}"
+            )
+            exprs[s] = [f"{out_arr}[{k}]" for k in range(m_dim)]
             continue
 
         if op == "reduce":
@@ -913,31 +1238,32 @@ def _emit_scalar_edge_subgraph(
         if op == "add":
             ch_exprs = [_get_exprs(c) for c in st.inputs]
             coeffs = a["coefficients"]
+            lit_fn = _f64_lit if dt == "float64" else _f32_lit
             res = []
             for k in range(out_w):
                 terms_k: list[str] = []
                 for ce, cf in zip(ch_exprs, coeffs, strict=True):
-                    if cf == (0, 1) or ce[k] == "0.0f":
+                    if cf == (0, 1) or ce[k] in ("0.0f", "0.0"):
                         continue
                     if cf == (1, 1):
                         terms_k.append(f"({ce[k]})")
                     elif cf == (-1, 1):
                         terms_k.append(f"(-({ce[k]}))")
                     else:
-                        terms_k.append(
-                            f"({_f32_lit(float(Fraction(*cf)))} * ({ce[k]}))"
-                        )
+                        terms_k.append(f"({lit_fn(float(Fraction(*cf)))} * ({ce[k]}))")
                 if not terms_k:
-                    res.append("0.0f")
+                    res.append(zero_lit)
                 elif (
                     len(terms_k) == 1
                     and terms_k[0].startswith("(")
                     and not terms_k[0].startswith("(-")
                 ):
                     res.append(terms_k[0][1:-1])
+                elif s in inline_steps:
+                    res.append(f"({' + '.join(terms_k)})")
                 else:
                     vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = {' + '.join(terms_k)};")
+                    stmts.append(f"const {ctype} {vn} = {' + '.join(terms_k)};")
                     res.append(vn)
             exprs[s] = res
             continue
@@ -947,22 +1273,25 @@ def _emit_scalar_edge_subgraph(
             res = []
             for k in range(out_w):
                 a_k, b_k = e0[k], e1[k]
-                if a_k == "0.0f" or b_k == "0.0f":
-                    res.append("0.0f")
-                elif a_k == "1.0f":
+                if a_k in ("0.0f", "0.0") or b_k in ("0.0f", "0.0"):
+                    res.append(zero_lit)
+                elif a_k in ("1.0f", "1.0"):
                     res.append(b_k)
-                elif b_k == "1.0f":
+                elif b_k in ("1.0f", "1.0"):
                     res.append(a_k)
+                elif s in inline_steps:
+                    res.append(f"(({a_k}) * ({b_k}))")
                 else:
                     vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = ({a_k}) * ({b_k});")
+                    stmts.append(f"const {ctype} {vn} = ({a_k}) * ({b_k});")
                     res.append(vn)
             exprs[s] = res
             continue
 
         if op == "divide":
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
-            in1_st = plan.steps[st.inputs[1]]
+            in1_s = st.inputs[1]
+            in1_st = plan.steps[in1_s]
             sqrt_arg_e = None
             if (
                 in1_st.node.op == "sqrt"
@@ -974,10 +1303,54 @@ def _emit_scalar_edge_subgraph(
                 )
             ):
                 sqrt_arg_e = _get_exprs(in1_st.inputs[0])
+            # Algebraic simplification 1: division by nonzero uniform constant ->
+            # multiply by reciprocal in float32 (unguarded divide in float64).
+            denom_const_f: float | None = None
+            if in1_s in uniform_constants:
+                fv_d = _uniform_val_to_float(uniform_constants[in1_s])
+                if fv_d != 0.0:
+                    denom_const_f = fv_d
+            elif in1_st.node.op == "constant":
+                cvals = in1_st.node.attrs.get("values", ())
+                if cvals:
+                    f0 = float(Fraction(*cvals[0]))
+                    if f0 != 0.0 and all(float(Fraction(*v)) == f0 for v in cvals):
+                        denom_const_f = f0
+            # Algebraic simplification 2: shared scalar denominator across >=2 lanes
+            # (e.g. dx/r, dy/r, dz/r) -> single reciprocal + vector multiply.
+            shared_inv_var: str | None = None
+            if (
+                denom_const_f is None
+                and dt == "float32"
+                and out_w >= 2
+                and len(set(e1)) == 1
+            ):
+                shared_inv_var = f"{var_prefix}_{s}_inv"
+                if sqrt_arg_e is not None and len(set(sqrt_arg_e)) == 1:
+                    stmts.append(
+                        f"const float {shared_inv_var} = (({sqrt_arg_e[0]}) > 0.0f) ? rsqrtf({sqrt_arg_e[0]}) : 0.0f;"
+                    )
+                else:
+                    stmts.append(
+                        f"const float {shared_inv_var} = gqc_safe_div(1.0f, {e1[0]});"
+                    )
             res = []
             for k in range(out_w):
-                if e0[k] == "0.0f":
-                    res.append("0.0f")
+                if e0[k] in ("0.0f", "0.0"):
+                    res.append(zero_lit)
+                elif denom_const_f is not None:
+                    vn = f"{var_prefix}_{s}_{k}"
+                    if dt == "float32":
+                        stmts.append(
+                            f"const float {vn} = ({e0[k]}) * ({_f32_lit(1.0 / denom_const_f)});"
+                        )
+                    else:
+                        stmts.append(f"const {ctype} {vn} = ({e0[k]}) / ({e1[k]});")
+                    res.append(vn)
+                elif shared_inv_var is not None:
+                    vn = f"{var_prefix}_{s}_{k}"
+                    stmts.append(f"const float {vn} = ({e0[k]}) * {shared_inv_var};")
+                    res.append(vn)
                 elif e0[k] == "1.0f" and sqrt_arg_e is not None:
                     # Fuse 1 / sqrt(x) -> (x > 0) ? rsqrtf(x) : 0 (matches gqc_safe_div at 0).
                     vn = f"{var_prefix}_{s}_{k}"
@@ -1035,7 +1408,7 @@ def _emit_scalar_edge_subgraph(
         if op in ("tanh", "exp", "log", "sin", "cos", "abs"):
             fn_map = {
                 "tanh": "tanhf",
-                "exp": "expf",
+                "exp": "__expf",
                 "log": "logf",
                 "sin": "sinf",
                 "cos": "cosf",
@@ -1933,6 +2306,7 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
 }}"""
 
     if use_smem_acc_fwd:
+
         def _emit_smem_acc_fwd_l_loop(l_i: int) -> str:
             ac = im.active_c_by_l[l_i]
             grp = l_groups[l_i]

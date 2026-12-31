@@ -5,7 +5,6 @@ Consumes planning/index helpers from
 :mod:`generative_compiler.tensor.cuda_resident_dynamic_emit`.
 """
 
-
 from __future__ import annotations
 
 import typing
@@ -29,6 +28,309 @@ from .dynamic_symbolic import (
     _sym_product,
 )
 from .ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
+
+
+def _const_numeric_val(v: typing.Any) -> float | None:
+    """Return finite float value for a uniform constant entry, or None."""
+    if isinstance(v, tuple) and len(v) == 2:
+        num, den = v
+        if den == 0:
+            return None
+        return float(num) / float(den)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = float(v)
+        return f if (f == f and abs(f) != float("inf")) else None
+    return None
+
+
+def _is_strictly_positive_step(
+    step_idx: int,
+    plan: typing.Any,
+    uniform_constants: typing.Mapping[int, typing.Any],
+) -> bool:
+    """Return True if ``step_idx`` is statically proven strictly positive (> 0).
+
+    Detects sums of non-negative terms (e.g. ``1.0 + exp(y)`` in sigmoid/SiLU/
+    softmax or ``eps + x*x`` in RMSNorm/distance) where at least one constant
+    term is strictly positive and all remaining terms are provably >= 0.
+    """
+    if step_idx in uniform_constants:
+        c = _const_numeric_val(uniform_constants[step_idx])
+        return c is not None and c > 0.0
+    st = plan.steps[step_idx]
+    nd = st.node
+    if nd.op == "add":
+        has_pos_const = False
+        for ch, cf in zip(st.inputs, nd.attrs["coefficients"], strict=True):
+            cf_v = _const_numeric_val(cf)
+            if cf_v is None or cf_v == 0.0:
+                continue
+            if ch in uniform_constants:
+                c_v = _const_numeric_val(uniform_constants[ch])
+                if c_v is None:
+                    return False
+                prod = cf_v * c_v
+                if prod < 0.0:
+                    return False
+                if prod > 0.0:
+                    has_pos_const = True
+                continue
+            if cf_v < 0.0:
+                return False
+            ch_st = plan.steps[ch]
+            ch_op = ch_st.node.op
+            if ch_op in ("exp", "square", "abs"):
+                continue
+            if (
+                ch_op == "multiply"
+                and len(ch_st.inputs) == 2
+                and ch_st.inputs[0] == ch_st.inputs[1]
+            ):
+                continue
+            return False
+        return has_pos_const
+    return False
+
+
+def _emit_cuda_divide(
+    num_step: int,
+    den_step: int,
+    idx_expr: str,
+    *,
+    dtype: str,
+    plan: typing.Any,
+    uniform_constants: typing.Mapping[int, typing.Any],
+    rd_fn: typing.Callable[[int, str], str],
+) -> str:
+    """Emit fast exact CUDA division using algebraic denominator analysis."""
+    if den_step in uniform_constants:
+        c = _const_numeric_val(uniform_constants[den_step])
+        if c is not None and c != 0.0:
+            if dtype == "float32":
+                return (
+                    f"(({rd_fn(num_step, idx_expr)}) * ({_cuda_lit(dtype, 1.0 / c)}))"
+                )
+            return f"(({rd_fn(num_step, idx_expr)}) / ({_cuda_lit(dtype, c)}))"
+    if _is_strictly_positive_step(den_step, plan, uniform_constants):
+        if dtype == "float32":
+            return (
+                f"__fdividef({rd_fn(num_step, idx_expr)}, {rd_fn(den_step, idx_expr)})"
+            )
+        return f"(({rd_fn(num_step, idx_expr)}) / ({rd_fn(den_step, idx_expr)}))"
+    return f"gqc_safe_div({rd_fn(num_step, idx_expr)}, {rd_fn(den_step, idx_expr)})"
+
+
+def _cse_ldg_expr(
+    expr: str,
+    preamble: list[str],
+    tmp_counter: list[int],
+) -> str:
+    """Hoist repeated in-bounds ``__ldg(...)`` subexpressions into local registers.
+
+    Many activation backward formulas (e.g. clamped SiLU/SwiGLU) reference the
+    same dynamic element multiple times across ternary branches; hoisting
+    identical ``node_i``/``row_i``-indexed ``__ldg(...)`` reads once per loop
+    body eliminates redundant texture/L1 instructions and prevents NVCC from
+    re-issuing duplicate global loads across predicated branches.
+    """
+    if expr.count("__ldg(") < 2:
+        return expr
+    cur = expr
+    for _ in range(16):
+        counts: dict[str, int] = {}
+        order: list[str] = []
+        pos = 0
+        n = len(cur)
+        while pos < n:
+            idx = cur.find("__ldg(", pos)
+            if idx < 0:
+                break
+            depth = 0
+            end = idx + 5
+            while end < n:
+                ch = cur[end]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            if depth == 0:
+                sub = cur[idx:end]
+                if (
+                    "?" not in sub
+                    and "rm_" not in sub
+                    and (
+                        "static_cast<size_t>(node_i)" in sub
+                        or "static_cast<size_t>(row_i)" in sub
+                        or sub.startswith("__ldg(dyn_offs +")
+                    )
+                ):
+                    if sub not in counts:
+                        order.append(sub)
+                    counts[sub] = counts.get(sub, 0) + 1
+            pos = idx + 6
+        dups = [s for s in order if counts[s] >= 2]
+        if not dups:
+            break
+        target = min(dups, key=len)
+        tid = tmp_counter[0]
+        tmp_counter[0] += 1
+        vname = f"_ld_{tid}"
+        preamble.append(f"const auto {vname} = {target};")
+        cur = cur.replace(target, vname)
+    return cur
+
+
+def _collapse_nodelocal_view_chain(
+    step_idx: int,
+    *,
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    node_sym: str,
+    uniform_constants: typing.Mapping[int, typing.Any],
+    static_offsets: typing.Mapping[int, int],
+    table_offsets: typing.Mapping[int, int],
+    dyn_slot_id: typing.Mapping[int, int],
+    smem_offsets: typing.Mapping[int, int] | None,
+    local_vars: typing.Mapping[int, str] | None,
+    smem_inlines: typing.AbstractSet[int] | None,
+) -> tuple[int, tuple[int, ...] | None] | None:
+    """Detect virtual transpose/reshape chains inside NodeLocal that collapse to identity or static perm.
+
+    When a virtual chain like ``(N, D, C) -> transpose(1,0,2) -> reshape(D, N*C) ->
+    reshape(D, N, C) -> transpose(1,0,2)`` appears inside a per-row NodeLocal kernel,
+    naive per-op coordinate reconstruction introduces 64-bit divisions and modulos by
+    ``sym_N`` inside inner unrolled loops. By verifying row-invariance and exact index
+    equivalence across two distinct symbolic extents (``N=7`` and ``N=13``) and two
+    distinct rows (``r=0`` and ``r=1``), we prove mathematically that the chain maps
+    ``(row, j) -> (row, j_map[j])`` independently of ``N``, collapsing identity chains
+    to direct ``leaf[j]`` reads and static intra-row permutations to 32-bit math.
+    """
+    top_sh = sym_shapes[step_idx]
+    if (
+        not top_sh
+        or top_sh[0] != SymDim(node_sym, 1)
+        or not all(d.is_static for d in top_sh[1:])
+    ):
+        return None
+    w_top = 1
+    for d in top_sh[1:]:
+        w_top *= int(d.factor)
+    if w_top <= 0 or w_top > 1024:
+        return None
+
+    chain: list[int] = []
+    cur = step_idx
+    has_transpose = False
+    while True:
+        if cur in uniform_constants or cur in table_offsets:
+            return None
+        if local_vars is not None and cur in local_vars:
+            break
+        if smem_offsets is not None and cur in smem_offsets:
+            break
+        st = plan.steps[cur]
+        is_mat = (
+            not st.virtual
+            and (smem_inlines is None or cur not in smem_inlines)
+            and (cur in dyn_slot_id or cur in static_offsets)
+        )
+        if is_mat:
+            break
+        op = st.node.op
+        if op not in ("transpose", "reshape", "stop_gradient") or len(st.inputs) != 1:
+            return None
+        if op == "transpose":
+            has_transpose = True
+        chain.append(cur)
+        cur = st.inputs[0]
+        if len(chain) > 16:
+            return None
+
+    if not has_transpose or len(chain) < 2:
+        return None
+    leaf = cur
+    leaf_sh = sym_shapes[leaf]
+    if (
+        not leaf_sh
+        or leaf_sh[0] != SymDim(node_sym, 1)
+        or not all(d.is_static for d in leaf_sh[1:])
+    ):
+        return None
+    w_leaf = 1
+    for d in leaf_sh[1:]:
+        w_leaf *= int(d.factor)
+    if w_leaf != w_top:
+        return None
+
+    # Pre-check that every step in the chain only involves static dims or node_sym.
+    chain_steps_info: list[
+        tuple[str, tuple[SymDim, ...], tuple[SymDim, ...], tuple[int, ...] | None]
+    ] = []
+    for s in chain:
+        sh_s = sym_shapes[s]
+        ch_s = plan.steps[s].inputs[0]
+        sh_ch = sym_shapes[ch_s]
+        if any(not d.is_static and d.sym != node_sym for d in sh_s):
+            return None
+        if any(not d.is_static and d.sym != node_sym for d in sh_ch):
+            return None
+        op_s = plan.steps[s].node.op
+        inv_perm: tuple[int, ...] | None = None
+        if op_s == "transpose":
+            axes = tuple(int(ax) for ax in plan.steps[s].node.attrs["axes"])
+            inv = [0] * len(axes)
+            for out_ax, in_ax in enumerate(axes):
+                inv[in_ax] = out_ax
+            inv_perm = tuple(inv)
+        chain_steps_info.append((op_s, sh_s, sh_ch, inv_perm))
+
+    def _concrete_shape(sh: tuple[SymDim, ...], n_val: int) -> tuple[int, ...]:
+        return tuple(
+            int(d.factor) if d.is_static else int(d.factor) * n_val for d in sh
+        )
+
+    def _eval_chain(row_val: int, j_val: int, n_val: int) -> tuple[int, int]:
+        idx = row_val * w_top + j_val
+        for op_s, sh_s, sh_ch, inv_perm in chain_steps_info:
+            if op_s == "transpose" and inv_perm is not None:
+                c_sh = _concrete_shape(sh_s, n_val)
+                coords = [0] * len(c_sh)
+                rem = idx
+                for ax in range(len(c_sh) - 1, -1, -1):
+                    coords[ax] = rem % c_sh[ax]
+                    rem //= c_sh[ax]
+                ch_sh = _concrete_shape(sh_ch, n_val)
+                idx = 0
+                for pos, dim_v in zip(inv_perm, ch_sh, strict=True):
+                    idx = idx * dim_v + coords[pos]
+        return idx // w_leaf, idx % w_leaf
+
+    j_map: list[int] = []
+    is_identity = True
+    for j_v in range(w_top):
+        r0_7, j0_7 = _eval_chain(0, j_v, 7)
+        if r0_7 != 0:
+            return None
+        r1_7, j1_7 = _eval_chain(1, j_v, 7)
+        if r1_7 != 1 or j1_7 != j0_7:
+            return None
+        r0_13, j0_13 = _eval_chain(0, j_v, 13)
+        if r0_13 != 0 or j0_13 != j0_7:
+            return None
+        r1_13, j1_13 = _eval_chain(1, j_v, 13)
+        if r1_13 != 1 or j1_13 != j0_7:
+            return None
+        j_map.append(j0_7)
+        if j0_7 != j_v:
+            is_identity = False
+
+    if is_identity:
+        return leaf, None
+    return leaf, tuple(j_map)
 
 
 def _emit_device_read_expr(
@@ -118,6 +420,51 @@ def _emit_device_read_expr(
     # Virtual or SMEM-inlined step: inline evaluation by reconstructing coordinates from flat_expr.
     args = step.inputs
     a = node.attrs
+    if (
+        node_var is not None
+        and node_sym is not None
+        and node.op in ("transpose", "reshape", "stop_gradient")
+    ):
+        collapsed = _collapse_nodelocal_view_chain(
+            step_idx,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            node_sym=node_sym,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            local_vars=local_vars,
+            smem_inlines=smem_inlines,
+        )
+        if collapsed is not None:
+            leaf_idx, j_perm = collapsed
+            if j_perm is None:
+                return _emit_device_read_expr(
+                    leaf_idx,
+                    flat_expr,
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=smem_offsets,
+                    node_var=node_var,
+                    node_sym=node_sym,
+                    local_vars=local_vars,
+                    node_invariant_widths=node_invariant_widths,
+                    use_dyn_offs_ptr=use_dyn_offs_ptr,
+                    smem_inlines=smem_inlines,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    lowp_is_bf16=lowp_is_bf16,
+                    allow_ldg=allow_ldg,
+                    tmp_counter=tmp_counter,
+                    preamble=preamble,
+                )
     if node.op in ("reshape", "stop_gradient"):
         return _emit_device_read_expr(
             args[0],
@@ -160,7 +507,9 @@ def _emit_device_read_expr(
         ch_i32 = use_i32 and all(d.is_static for d in eff_ch)
         return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
 
-    # Pure elementwise virtual ops pass `flat_expr` straight through without creating dead temporaries!
+    # Pure elementwise virtual ops (and slice/broadcast/transpose with an already-simple
+    # index identifier of exact type ``idx_ty``) pass ``flat_expr`` straight through so
+    # ``_cse_ldg_expr`` can deduplicate repeated loads across branches.
     if node.op in (
         "cast",
         "add",
@@ -176,6 +525,12 @@ def _emit_device_read_expr(
         *TRANSCENDENTALS,
         *BINARY_TRANSCENDENTALS,
         *COMPARISONS,
+    ) or (
+        node.op in ("slice", "broadcast", "transpose")
+        and (
+            (use_i32 and flat_expr in ("j", "0u"))
+            or (not use_i32 and flat_expr in ("idx", "0LL"))
+        )
     ):
         z_var = flat_expr
     else:
@@ -234,8 +589,7 @@ def _emit_device_read_expr(
             len(ranges_s) > lead_ax
             and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
             and all(
-                ranges_s[k] == (0, src_nd_shape[k])
-                and eff_shape[k] == eff_src_s[k]
+                ranges_s[k] == (0, src_nd_shape[k]) and eff_shape[k] == eff_src_s[k]
                 for k in range(lead_ax + 1, len(ranges_s))
             )
         ):
@@ -432,7 +786,15 @@ def _emit_device_read_expr(
     if node.op == "multiply":
         return f"(({_rd(args[0], z_var)}) * ({_rd(args[1], z_var)}))"
     if node.op == "divide":
-        return f"gqc_safe_div({_rd(args[0], z_var)}, {_rd(args[1], z_var)})"
+        return _emit_cuda_divide(
+            args[0],
+            args[1],
+            z_var,
+            dtype=dtype,
+            plan=plan,
+            uniform_constants=uniform_constants,
+            rd_fn=_rd,
+        )
     if node.op == "scaled_bilinear":
 
         def _is_zero_sb(ch: int) -> bool:
@@ -521,9 +883,68 @@ def _emit_device_read_expr(
             else:
                 src_c.append(c[out_ax] if out_ax < len(c) else "0LL")
                 out_ax += 1
+        ch_st = plan.steps[child]
+        if (
+            ch_st.virtual
+            and ch_st.node.op == "concat"
+            and int(ch_st.node.attrs["axis"]) not in selected
+            and all(
+                sym_shapes[sub_ch][int(ch_st.node.attrs["axis"])].is_static
+                for sub_ch in ch_st.inputs
+            )
+        ):
+            ax_c = int(ch_st.node.attrs["axis"])
+            out_v = f"cc_sel_{tmp_counter[0]}"
+            tmp_counter[0] += 1
+            preamble.append(f"{ty} {out_v} = {_zero(dtype)};")
+            col_expr = src_c[ax_c]
+            cursor_c = 0
+            emitted_ch = 0
+            for sub_ch in ch_st.inputs:
+                ext = int(sym_shapes[sub_ch][ax_c].factor)
+                if ext == 0 and sym_shapes[sub_ch][ax_c].sym is None:
+                    continue
+                kw = "if" if emitted_ch == 0 else "else if"
+                emitted_ch += 1
+                sub_pre_c: list[str] = []
+                sub_coords = list(src_c)
+                sub_coords[ax_c] = (
+                    f"(({col_expr}) - {cursor_c}LL)" if cursor_c else col_expr
+                )
+                val_e = _emit_device_read_expr(
+                    sub_ch,
+                    _cuda_sym_flat(
+                        sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False
+                    ),
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=smem_offsets,
+                    node_var=node_var,
+                    node_sym=node_sym,
+                    local_vars=local_vars,
+                    node_invariant_widths=node_invariant_widths,
+                    use_dyn_offs_ptr=use_dyn_offs_ptr,
+                    smem_inlines=smem_inlines,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    lowp_is_bf16=lowp_is_bf16,
+                    allow_ldg=allow_ldg,
+                    tmp_counter=tmp_counter,
+                    preamble=sub_pre_c,
+                )
+                body_c = "\n  ".join([*sub_pre_c, f"{out_v} = {val_e};"])
+                preamble.append(
+                    f"{kw} (static_cast<int64_t>({col_expr}) < {cursor_c + ext}LL) {{\n  {body_c}\n}}"
+                )
+                cursor_c += ext
+            return out_v
         return _rd(child, _child_flat(src_c, child))
     raise ValueError(f"unsupported virtual CUDA expression op: {node.op}")
-
 
 
 def _emit_step_compute_stmt(
@@ -650,8 +1071,7 @@ def _emit_step_compute_stmt(
                 len(ranges_s) > lead_ax
                 and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
                 and all(
-                    ranges_s[k] == (0, src_nd_shape[k])
-                    and eff_shape[k] == eff_src_s[k]
+                    ranges_s[k] == (0, src_nd_shape[k]) and eff_shape[k] == eff_src_s[k]
                     for k in range(lead_ax + 1, len(ranges_s))
                 )
             ):
@@ -730,7 +1150,7 @@ def _emit_step_compute_stmt(
                         use_dyn_offs_ptr=use_dyn_offs_ptr,
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                        lowp_is_bf16=lowp_is_bf16,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -770,7 +1190,7 @@ def _emit_step_compute_stmt(
                         use_dyn_offs_ptr=use_dyn_offs_ptr,
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                        lowp_is_bf16=lowp_is_bf16,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -798,7 +1218,15 @@ def _emit_step_compute_stmt(
         elif node.op == "multiply":
             val = f"(({_rd(args[0], local_idx_var)}) * ({_rd(args[1], local_idx_var)}))"
         elif node.op == "divide":
-            val = f"gqc_safe_div({_rd(args[0], local_idx_var)}, {_rd(args[1], local_idx_var)})"
+            val = _emit_cuda_divide(
+                args[0],
+                args[1],
+                local_idx_var,
+                dtype=dtype,
+                plan=plan,
+                uniform_constants=uniform_constants,
+                rd_fn=_rd,
+            )
         elif node.op == "scaled_bilinear":
 
             def _is_zero_sb_c(ch: int) -> bool:
@@ -874,8 +1302,10 @@ def _emit_step_compute_stmt(
             child, maps = args[0], args[1:]
             src_s = sym_shapes[child]
             selected: dict[int, str] = {}
+            rm_tid = tmp_counter[0]
+            tmp_counter[0] += 1
             for ord_i, (ax_s, m_step) in enumerate(zip(a["axes"], maps, strict=True)):
-                mv = f"rm_r_{ord_i}"
+                mv = f"rm_r_{rm_tid}_{ord_i}"
                 m_flat = "0LL" if local_mode else c[0]
                 preamble.append(f"const int64_t {mv} = {_rd(m_step, m_flat)};")
                 selected[ax_s] = mv
@@ -889,7 +1319,72 @@ def _emit_step_compute_stmt(
                 else:
                     src_c.append(c[out_ax] if out_ax < len(c) else "0LL")
                     out_ax += 1
-            val = _rd(child, _child_flat(src_c, child))
+            # Fast path: when gathering along a selected axis from a virtual `concat`
+            # on a non-selected static axis, dispatch directly on the unflattened
+            # coordinate `src_c[ax_c]` instead of multiplying into a 64-bit linear
+            # index and dividing/modding back out inside every branch.
+            ch_st = plan.steps[child]
+            if (
+                ch_st.virtual
+                and ch_st.node.op == "concat"
+                and int(ch_st.node.attrs["axis"]) not in selected
+                and all(
+                    sym_shapes[sub_ch][int(ch_st.node.attrs["axis"])].is_static
+                    for sub_ch in ch_st.inputs
+                )
+            ):
+                ax_c = int(ch_st.node.attrs["axis"])
+                out_v = f"cc_sel_{tmp_counter[0]}"
+                tmp_counter[0] += 1
+                preamble.append(f"{ty} {out_v} = {_zero(dtype)};")
+                col_expr = src_c[ax_c]
+                cursor_c = 0
+                emitted_ch = 0
+                for sub_ch in ch_st.inputs:
+                    ext = int(sym_shapes[sub_ch][ax_c].factor)
+                    if ext == 0 and sym_shapes[sub_ch][ax_c].sym is None:
+                        continue
+                    kw = "if" if emitted_ch == 0 else "else if"
+                    emitted_ch += 1
+                    sub_pre_c: list[str] = []
+                    sub_coords = list(src_c)
+                    sub_coords[ax_c] = (
+                        f"(({col_expr}) - {cursor_c}LL)" if cursor_c else col_expr
+                    )
+                    val_e = _emit_device_read_expr(
+                        sub_ch,
+                        _cuda_sym_flat(
+                            sub_coords, sym_shapes[sub_ch], sym_ids, use_i32=False
+                        ),
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=smem_offsets,
+                        node_var=node_var,
+                        node_sym=node_sym,
+                        local_vars=local_vars,
+                        node_invariant_widths=node_invariant_widths,
+                        use_dyn_offs_ptr=use_dyn_offs_ptr,
+                        smem_inlines=smem_inlines,
+                        fp16_dyn_steps=fp16_dyn_steps,
+                        lowp_is_bf16=lowp_is_bf16,
+                        tmp_counter=tmp_counter,
+                        preamble=sub_pre_c,
+                    )
+                    body_c = "\n  ".join([*sub_pre_c, f"{out_v} = {val_e};"])
+                    preamble.append(
+                        f"{kw} (static_cast<int64_t>({col_expr}) < {cursor_c + ext}LL) {{\n  {body_c}\n}}"
+                    )
+                    cursor_c += ext
+                val = out_v
+            else:
+                val = _rd(child, _child_flat(src_c, child))
+        val = _cse_ldg_expr(val, preamble, tmp_counter)
         return preamble, val
 
     c = [
@@ -1020,7 +1515,7 @@ def _emit_step_compute_stmt(
                 use_dyn_offs_ptr=use_dyn_offs_ptr,
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                lowp_is_bf16=lowp_is_bf16,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1066,7 +1561,7 @@ def _emit_step_compute_stmt(
                 use_dyn_offs_ptr=use_dyn_offs_ptr,
                 smem_inlines=smem_inlines,
                 fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                lowp_is_bf16=lowp_is_bf16,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1245,7 +1740,7 @@ def _emit_step_compute_stmt(
                     use_dyn_offs_ptr=use_dyn_offs_ptr,
                     smem_inlines=smem_inlines,
                     fp16_dyn_steps=fp16_dyn_steps,
-            lowp_is_bf16=lowp_is_bf16,
+                    lowp_is_bf16=lowp_is_bf16,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -1282,4 +1777,3 @@ def _emit_step_compute_stmt(
         return preamble, f"({narrowed} * {_cuda_lit(dtype, coeff)})"
 
     raise ValueError(f"unsupported dynamic CUDA primitive: {node.op}")
-

@@ -1182,7 +1182,9 @@ def emit_cpu_resident_source(
     if not _PREFIX_RE.match(prefix):
         raise ValueError("CPU resident symbol prefix must be empty or a C identifier")
     if weight_storage_dtype not in ("float32", "float16", "float64"):
-        raise ValueError("weight_storage_dtype must be 'float32', 'float16', or 'float64'")
+        raise ValueError(
+            "weight_storage_dtype must be 'float32', 'float16', or 'float64'"
+        )
     if address_bits not in (32, 64):
         raise ValueError("address_bits must be 32 or 64")
     max_size_t = (1 << address_bits) - 1

@@ -398,3 +398,29 @@ def test_multi_axis_reduce_scatter_source_bytes_and_all_to_all_halo_guards() -> 
             p_sharded,
             (CollectiveSpec("halo", "halo_exchange", "y", "p", "work", tensor_axis=0),),
         )
+
+    # Indexed multi-peer halo_exchange supports unequal shard widths cleanly
+    # without relaxing the v1 whole-shard halo_exchange guard above.
+    plan_indexed = SpmdPlan.lower(
+        prog5,
+        mesh2,
+        p_sharded,
+        (
+            CollectiveSpec(
+                "idx_halo",
+                "indexed_halo_exchange",
+                "y",
+                "p",
+                "work",
+                tensor_axis=0,
+            ),
+        ),
+    )
+    assert plan_indexed.required_collectives == ("indexed_halo_exchange",)
+    assert [plan_indexed.local_shape("y", rank) for rank in range(2)] == [
+        (3, 2),
+        (2, 2),
+    ]
+    assert SpmdPlan.from_payload(prog5, plan_indexed.to_payload()) == plan_indexed
+    with pytest.raises(ValueError, match="IndexedHaloExchangeDescriptor"):
+        reference_collective("indexed_halo_exchange", ((1, 2), (3, 4)))

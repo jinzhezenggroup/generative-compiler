@@ -11,6 +11,7 @@ def render_cuda_dynamic_source(
     uses_cusolver: bool,
     uses_conv_gemm: bool,
     use_bf16_gemm: bool,
+    use_wmma_dynk: bool = False,
     use_fp8_fused_mlp: bool,
     scaled_bilinear_defs: str,
     static_arena_bytes: int,
@@ -34,6 +35,10 @@ def render_cuda_dynamic_source(
     fp16_conv_stmts: typing.Sequence[str],
     fp16_scratch_code: str,
     mlp_scratch_code: str,
+    auto_csr_scratch_code: str = "",
+    auto_csr_eval_code: str = "",
+    chunk_scratch_code: str = "",
+    chunk_upload_code: str = "",
     topo_eval_stmts: typing.Sequence[str],
     final_eval_stmts: typing.Sequence[str],
     extra_cuda: str,
@@ -42,6 +47,7 @@ def render_cuda_dynamic_source(
     cusolver_include = "#include <cusolverDn.h>\n" if uses_cusolver else ""
     bf16_include = (
         ("#include <cuda_bf16.h>\n" if use_bf16_gemm else "")
+        + ("#include <mma.h>\n" if use_wmma_dynk else "")
         + ("#include <cuda_fp8.h>\n" if use_fp8_fused_mlp else "")
     )
     bf16_cast_kernel = (
@@ -99,8 +105,7 @@ __global__ void __launch_bounds__(256) {prefix}cast_f32_to_bf16_vec(
         else ""
     )
     conv_gemm_ctx_fields = (
-        "  void* conv_im2col_buf = nullptr;\n"
-        "  size_t conv_im2col_bytes = 0;\n"
+        "  void* conv_im2col_buf = nullptr;\n  size_t conv_im2col_bytes = 0;\n"
         if uses_conv_gemm
         else ""
     )
@@ -264,6 +269,7 @@ struct {prefix}DynSpec {{
   size_t bytes_per_unit;
   int first_step;
   int last_step;
+  int64_t max_extent_cap;
 }};
 
 struct {prefix}PubSlot {{
@@ -287,7 +293,7 @@ static const {prefix}CopySpec {prefix}kCopySpecs[{max(1, n_copy_entries)}] = {{
 }};
 
 static const {prefix}DynSpec {prefix}kDynSpecs[{max(1, len(dyn_slot_specs))}] = {{
-  {dyn_spec_init or "{0, 0ULL, 0, 0}"}
+  {dyn_spec_init or "{0, 0ULL, 0, 0, 0LL}"}
 }};
 
 static const {prefix}PubSlot {prefix}kPubSlots[{max(1, len(public_slots))}] = {{
@@ -326,16 +332,23 @@ struct {prefix}CudaContext {{
   uint8_t* csr_spline_arena = nullptr;
   uint8_t* dynamic_arena = nullptr;
   size_t dynamic_capacity = 0;
+  size_t dynamic_workspace_bytes = 0;
   int64_t sym_extents[{max(1, len(sym_order))}] = {{}};
   size_t dyn_offsets[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t* d_dyn_offsets = nullptr;
   int* d_linalg_err = nullptr;
-{cusolver_ctx_fields}{conv_gemm_ctx_fields}  bool prepared = false;
+{cusolver_ctx_fields}{conv_gemm_ctx_fields}  int sm_count = 128;
+  bool prepared = false;
   bool dyn_offsets_synced = false;
   uint64_t dyn_offsets_ver = 0;
   size_t fp16_scratch_offset = 0;
   size_t mlp_scratch_offset = 0;
+  size_t auto_csr_offset = 0;
+  size_t auto_csr_blk_offset = 0;
+  size_t chunk_offsets_arena_off = 0;
+  int64_t chunk_prepared_extent = -1;
+  std::vector<size_t> host_chunk_offsets;
   float mlp_b_out_host = 0.0f;
   float csr_rcut_sq_skip = 1.0e30f;
   {prefix}CsrBinding csr = {{}};
@@ -346,6 +359,15 @@ static void {prefix}cuda_destroy({prefix}CudaContext* ctx);
 
 static {prefix}CudaContext* {prefix}cuda_create() {{
   auto* ctx = new {prefix}CudaContext();
+  {{
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) == cudaSuccess) {{
+      int sm_c = 0;
+      if (cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, dev_id) == cudaSuccess && sm_c > 0) {{
+        ctx->sm_count = sm_c;
+      }}
+    }}
+  }}
   if (cublasCreate(&ctx->cublas) != CUBLAS_STATUS_SUCCESS) {{
     delete ctx;
     return nullptr;
@@ -442,7 +464,12 @@ static int {prefix}cuda_load_weights({prefix}CudaContext* ctx, const void* blob,
   return 0;
 }}
 
-static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_extents, int n_syms) {{
+static int {prefix}cuda_prepare(
+    {prefix}CudaContext* ctx,
+    const int64_t* sym_extents,
+    int n_syms,
+    size_t max_workspace_bytes = 0,
+    bool enforce_budget = false) {{
   if (!ctx || !sym_extents || n_syms != {prefix}kNumSyms) return -1;
   int64_t next_extents[{max(1, len(sym_order))}] = {{}};
   for (int k = 0; k < {prefix}kNumSyms; ++k) {{
@@ -457,7 +484,13 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
   size_t peak = 0;
   size_t next_offs[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t next_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
-  for (int i = 0; i < {prefix}kNumDynSlots; ++i) {{
+  int slot_order[{max(1, len(dyn_slot_specs))}];
+  for (int i = 0; i < {prefix}kNumDynSlots; ++i) slot_order[i] = i;
+  std::stable_sort(slot_order, slot_order + {prefix}kNumDynSlots, [](int a, int b) {{
+    return {prefix}kDynSpecs[a].first_step < {prefix}kDynSpecs[b].first_step;
+  }});
+  for (int ord = 0; ord < {prefix}kNumDynSlots; ++ord) {{
+    const int i = slot_order[ord];
     const auto& sp = {prefix}kDynSpecs[i];
     const int cur_step = sp.first_step;
     size_t write_idx = 0;
@@ -478,7 +511,10 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
       }}
       free_b.resize(m + 1);
     }}
-    const size_t sym_n = static_cast<size_t>(next_extents[sp.sym_id]);
+    const int64_t eff_ext = (sp.max_extent_cap > 0 && next_extents[sp.sym_id] > sp.max_extent_cap)
+        ? sp.max_extent_cap
+        : next_extents[sp.sym_id];
+    const size_t sym_n = static_cast<size_t>(eff_ext);
     if (sp.bytes_per_unit > 0 && sym_n > (std::numeric_limits<size_t>::max() - 255ULL) / sp.bytes_per_unit) {{
       return -5;
     }}
@@ -504,26 +540,59 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
     next_nbytes[i] = raw_sz;
     live.push_back({{sp.last_step, chosen, aligned}});
   }}
+  size_t next_fp16_scratch_offset = 0;
+  size_t next_mlp_scratch_offset = 0;
+  size_t next_auto_csr_offset = 0;
+  size_t next_auto_csr_blk_offset = 0;
+  size_t next_chunk_offsets_arena_off = 0;
+  std::vector<size_t> next_host_chunk_offsets;
+{fp16_scratch_code}
+{mlp_scratch_code}
+{auto_csr_scratch_code}
+{chunk_scratch_code}
+  if (enforce_budget && peak > max_workspace_bytes) {{
+    return -6;
+  }}
+  const bool must_shrink = (enforce_budget && ctx->dynamic_capacity > max_workspace_bytes);
+  const bool need_realloc = (peak > ctx->dynamic_capacity || must_shrink);
+  size_t alloc_bytes = 0;
+  if (need_realloc && peak > 0) {{
+    const size_t extra = (peak >> 3) + 4096ULL;
+    if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
+    alloc_bytes = peak + extra;
+    if (enforce_budget && alloc_bytes > max_workspace_bytes) {{
+      alloc_bytes = max_workspace_bytes;
+    }}
+  }}
   size_t prev_offs[{max(1, len(dyn_slot_specs))}];
   std::memcpy(prev_offs, ctx->dyn_offsets, sizeof(prev_offs));
   std::memcpy(ctx->sym_extents, next_extents, sizeof(next_extents));
   std::memcpy(ctx->dyn_offsets, next_offs, sizeof(next_offs));
   std::memcpy(ctx->dyn_nbytes, next_nbytes, sizeof(next_nbytes));
-{fp16_scratch_code}
-{mlp_scratch_code}
-  if (peak > ctx->dynamic_capacity) {{
+  ctx->fp16_scratch_offset = next_fp16_scratch_offset;
+  ctx->mlp_scratch_offset = next_mlp_scratch_offset;
+  ctx->auto_csr_offset = next_auto_csr_offset;
+  ctx->auto_csr_blk_offset = next_auto_csr_blk_offset;
+  ctx->chunk_offsets_arena_off = next_chunk_offsets_arena_off;
+  ctx->host_chunk_offsets = std::move(next_host_chunk_offsets);
+  ctx->dynamic_workspace_bytes = peak;
+  if (need_realloc) {{
     if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
     ctx->dynamic_arena = nullptr;
     ctx->dynamic_capacity = 0;
     ctx->prepared = false;
     ctx->dyn_offsets_synced = false;
-    const size_t extra = (peak >> 3) + 4096ULL;
-    if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
-    const size_t alloc_bytes = peak + extra;
-    if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) return -3;
-    ctx->dynamic_capacity = alloc_bytes;
+    ctx->chunk_prepared_extent = -1;
+    if (peak > 0) {{
+      if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) {{
+        ctx->dynamic_workspace_bytes = 0;
+        return -3;
+      }}
+      ctx->dynamic_capacity = alloc_bytes;
+    }}
   }}
-  if (!ctx->dyn_offsets_synced || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0) {{
+  const bool offs_changed = (!ctx->dyn_offsets_synced || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0);
+  if (offs_changed) {{
     if (cudaMemcpy(ctx->d_dyn_offsets, ctx->dyn_offsets, sizeof(prev_offs), cudaMemcpyHostToDevice) != cudaSuccess) {{
       ctx->prepared = false;
       ctx->dyn_offsets_synced = false;
@@ -532,6 +601,7 @@ static int {prefix}cuda_prepare({prefix}CudaContext* ctx, const int64_t* sym_ext
     ctx->dyn_offsets_synced = true;
     ctx->dyn_offsets_ver++;
   }}
+{chunk_upload_code}
   ctx->prepared = true;
   return 0;
 }}
@@ -604,6 +674,7 @@ static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool
   if (run_topo) {{
     {prefix}cuda_topo_eval(ctx, stream);
   }}
+{auto_csr_eval_code}
   cublasSetStream(ctx->cublas, stream);
 {chr(10).join(final_eval_stmts)}
   return 0;

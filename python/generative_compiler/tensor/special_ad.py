@@ -230,7 +230,11 @@ def _unwrap_broadcast_of(
     while cur not in seen:
         if cur is target:
             return True
-        if target_hash is not None and hashes is not None and hashes.get(cur) == target_hash:
+        if (
+            target_hash is not None
+            and hashes is not None
+            and hashes.get(cur) == target_hash
+        ):
             return True
         seen.add(cur)
         if cur.op in ("broadcast", "reshape") and len(cur.inputs) == 1:
@@ -701,9 +705,7 @@ def recognize_special_derivatives(
         # by any pinned/external node outside this match.
         protected: set[Node] = set()
         stack = [
-            n
-            for n in internal
-            if n in pinned or not (consumers[n] <= match.absorbed)
+            n for n in internal if n in pinned or not (consumers[n] <= match.absorbed)
         ]
         while stack:
             cur = stack.pop()
@@ -880,9 +882,7 @@ def emit_special_jvp(
         safe_norm = where(pos, root, one_r)
         safe_norm_bcast = _broadcast_reduced(safe_norm, x, axes, keepdims)
         unit = divide(x, safe_norm_bcast)
-        dot = (
-            reduce_sum(multiply(unit, dx), axes) if axes else multiply(unit, dx)
-        )
+        dot = reduce_sum(multiply(unit, dx), axes) if axes else multiply(unit, dx)
         if keepdims and axes:
             dot = reshape(dot, root.spec.indices)
         return where(pos, dot, zero_r)
@@ -985,9 +985,7 @@ def emit_special_vjp(
                 ax_coeff = Fraction(*ax_node.attrs["coefficient"])
                 scale = (2 * coeff) / ax_coeff
                 grad_vec = (
-                    ax_node
-                    if scale == 1
-                    else add(ax_node, coefficients=(scale,))
+                    ax_node if scale == 1 else add(ax_node, coefficients=(scale,))
                 )
             else:
                 grad_vec = einsum("ij,j->i", A, x, coefficient=2 * coeff)
@@ -1070,17 +1068,13 @@ def analyze_polynomial_degrees(
             degrees[node] = 1 if node.attrs["name"] in wrt_inputs else 0
         elif op in _LINEAR_PRESERVING_OPS:
             # Index maps on runtime_* ops are int64 controls (degree 0).
-            in_degs = [
-                degrees[ch] for ch in node.inputs if ch.spec.dtype != "int64"
-            ]
+            in_degs = [degrees[ch] for ch in node.inputs if ch.spec.dtype != "int64"]
             if any(d is None for d in in_degs):
                 degrees[node] = None
             else:
                 degrees[node] = max((d for d in in_degs if d is not None), default=0)
         elif op in _BILINEAR_OPS:
-            in_degs = [
-                degrees[ch] for ch in node.inputs if ch.spec.dtype != "int64"
-            ]
+            in_degs = [degrees[ch] for ch in node.inputs if ch.spec.dtype != "int64"]
             if any(d is None for d in in_degs):
                 degrees[node] = None
             else:

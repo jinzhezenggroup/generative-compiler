@@ -37,12 +37,7 @@ def can_emit_fused_fp32_tc_mlp(
     D_IN = match.d_in
     H_PAD = ((H + 63) // 64) * 64
     L = len(match.layers)
-    if not (
-        1 <= H <= 256
-        and 1 <= D_IN <= 512
-        and 64 <= H_PAD <= 256
-        and 2 <= L <= 6
-    ):
+    if not (1 <= H <= 256 and 1 <= D_IN <= 512 and 64 <= H_PAD <= 256 and 2 <= L <= 6):
         return False
     # 4-buffer double-staged (sm_whi0, sm_wlo0, sm_whi1, sm_wlo1) for BK=16 plus
     # (sm_act_hi, sm_act_lo) and per-row metadata tail (sm_inv_sa, sm_rmax_u).
@@ -97,7 +92,12 @@ def select_fused_mlp_implementation(
         if sm < (8, 9):
             declined.append(("fp8_tc", f"target sm_{sm[0]}{sm[1]} < sm_89"))
         elif not can_emit_fused_fp8_mlp(match, max_smem_per_block=max_smem_per_block):
-            declined.append(("fp8_tc", f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})"))
+            declined.append(
+                (
+                    "fp8_tc",
+                    f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})",
+                )
+            )
         else:
             return FusedMlpSelectionDecision(
                 selected="fp8_tc",
@@ -108,7 +108,9 @@ def select_fused_mlp_implementation(
                 rationale=f"Selected FP8 Tensor Core fused MLP on sm_{sm[0]}{sm[1]}.",
             )
         # Fall back to BF16 TC when FP8 cannot emit (matches existing emit policy).
-        if sm[0] >= 8 and can_emit_fused_fp16_mlp(match, max_smem_per_block=max_smem_per_block):
+        if sm[0] >= 8 and can_emit_fused_fp16_mlp(
+            match, max_smem_per_block=max_smem_per_block
+        ):
             return FusedMlpSelectionDecision(
                 selected="bf16_tc",
                 operand_precision="bf16",
@@ -117,7 +119,9 @@ def select_fused_mlp_implementation(
                 declined_candidates=tuple(declined),
                 rationale=f"Fell back to BF16 Tensor Core fused MLP on sm_{sm[0]}{sm[1]}.",
             )
-        declined.append(("bf16_tc", f"inadmissible shape/SMEM or sm_{sm[0]}{sm[1]} < sm_80"))
+        declined.append(
+            ("bf16_tc", f"inadmissible shape/SMEM or sm_{sm[0]}{sm[1]} < sm_80")
+        )
         return FusedMlpSelectionDecision(
             selected=None,
             operand_precision="none",
@@ -141,7 +145,10 @@ def select_fused_mlp_implementation(
                 rationale="Selected strict native IEEE FP32 SIMT fused MLP (gemm_precision='fp32_native').",
             )
         declined.append(
-            ("fp32_simt", f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})")
+            (
+                "fp32_simt",
+                f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})",
+            )
         )
         return FusedMlpSelectionDecision(
             selected=None,
@@ -161,12 +168,18 @@ def select_fused_mlp_implementation(
 
         def _try_tc() -> FusedMlpSelectionDecision | None:
             if not allow_fp32_tc:
-                declined.append(("fp32_3xfp16_compensated_tc", f"disabled by policy={policy!r}"))
+                declined.append(
+                    ("fp32_3xfp16_compensated_tc", f"disabled by policy={policy!r}")
+                )
                 return None
             if sm[0] < 8:
-                declined.append(("fp32_3xfp16_compensated_tc", f"target sm_{sm[0]}{sm[1]} < sm_80"))
+                declined.append(
+                    ("fp32_3xfp16_compensated_tc", f"target sm_{sm[0]}{sm[1]} < sm_80")
+                )
                 return None
-            if not can_emit_fused_fp32_tc_mlp(match, max_smem_per_block=max_smem_per_block):
+            if not can_emit_fused_fp32_tc_mlp(
+                match, max_smem_per_block=max_smem_per_block
+            ):
                 declined.append(
                     (
                         "fp32_3xfp16_compensated_tc",
@@ -197,7 +210,10 @@ def select_fused_mlp_implementation(
                     rationale=f"Selected native FP32 SIMT fused MLP on sm_{sm[0]}{sm[1]} (policy={policy!r}).",
                 )
             declined.append(
-                ("fp32_simt", f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})")
+                (
+                    "fp32_simt",
+                    f"inadmissible shape/SMEM (H={H}, D_IN={D_IN}, smem_limit={max_smem_per_block})",
+                )
             )
             return None
 
@@ -231,7 +247,9 @@ def select_fused_mlp_implementation(
                 rationale=f"Selected {cand_name} fused MLP (accum={acc_prec}) on sm_{sm[0]}{sm[1]}.",
             )
         else:
-            declined.append((cand_name, f"inadmissible shape/SMEM (H={H}, D_IN={D_IN})"))
+            declined.append(
+                (cand_name, f"inadmissible shape/SMEM (H={H}, D_IN={D_IN})")
+            )
         return FusedMlpSelectionDecision(
             selected=None,
             operand_precision="none",
@@ -241,7 +259,9 @@ def select_fused_mlp_implementation(
             rationale=f"No admissible {cand_name} fused MLP implementation.",
         )
 
-    declined.append(("fused_mlp", f"gemm_precision={gemm_precision!r} does not enable fused MLP"))
+    declined.append(
+        ("fused_mlp", f"gemm_precision={gemm_precision!r} does not enable fused MLP")
+    )
     return FusedMlpSelectionDecision(
         selected=None,
         operand_precision="none",
@@ -320,10 +340,7 @@ def emit_fused_fp32_tc_mlp_kernels(
     # D_IN_PAD <= H, launching 1-row/4-row split-K SIMT blocks fills all 170 SMs at
     # tiny atom counts (N = 96..384) where BM=16 Tensor Core tiles only launch 6..24 blocks!
     use_tc_splitk_small = (
-        (64 <= H <= 256)
-        and (H % 32 == 0)
-        and (D_IN_PAD <= H)
-        and (2 <= L <= 4)
+        (64 <= H <= 256) and (H % 32 == 0) and (D_IN_PAD <= H) and (2 <= L <= 4)
     )
     sk_wt_offsets: list[int] = []
     if use_tc_splitk_small:
@@ -561,7 +578,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
 }}
 """
 
-    def _load_vec2_stmt(ptr_name: str, off: int, out_var: str, indent: str = "      ") -> tuple[str, str]:
+    def _load_vec2_stmt(
+        ptr_name: str, off: int, out_var: str, indent: str = "      "
+    ) -> tuple[str, str]:
         if not H_IS_PADDED:
             decl = f"    const float2* __restrict__ {ptr_name} = reinterpret_cast<const float2*>(static_arena + {off}ULL);\n"
             load = f"{indent}const float2 {out_var} = __ldg({ptr_name} + ((wn0 + nt * 8) >> 1) + t);\n"
@@ -690,9 +709,15 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
 
         act4_code = (
             emit_mlp_act_cuda_expr(ly.activation, "z0", "y0", "da0", indent="        ")
-            + emit_mlp_act_cuda_expr(ly.activation, "z1", "y1", "da1", indent="        ")
-            + emit_mlp_act_cuda_expr(ly.activation, "z2", "y2", "da2", indent="        ")
-            + emit_mlp_act_cuda_expr(ly.activation, "z3", "y3", "da3", indent="        ")
+            + emit_mlp_act_cuda_expr(
+                ly.activation, "z1", "y1", "da1", indent="        "
+            )
+            + emit_mlp_act_cuda_expr(
+                ly.activation, "z2", "y2", "da2", indent="        "
+            )
+            + emit_mlp_act_cuda_expr(
+                ly.activation, "z3", "y3", "da3", indent="        "
+            )
         )
         if not is_last:
             if H_IS_PADDED:
@@ -770,15 +795,17 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"        if (rm0 > 0.0f) atomicMax(&sm_rmax_u[row0], __float_as_uint(rm0));\n"
                 f"        if (rm1 > 0.0f) atomicMax(&sm_rmax_u[row1], __float_as_uint(rm1));\n"
                 f"      }}\n"
-                f"    }}\n"
-                + _quantize_act_block(include_sm_e_reduce=False)
-                + "  }"
+                f"    }}\n" + _quantize_act_block(include_sm_e_reduce=False) + "  }"
             )
         else:
             wout_off = static_offsets[match.w_out_step]
             wbwd_off = static_offsets[match.w_out_bwd_step]
-            wo_decl, wo_load = _load_vec2_stmt("wo_p", wout_off, "wo", indent="        ")
-            wb_decl, wb_load = _load_vec2_stmt("wb_p", wbwd_off, "wb", indent="        ")
+            wo_decl, wo_load = _load_vec2_stmt(
+                "wo_p", wout_off, "wo", indent="        "
+            )
+            wb_decl, wb_load = _load_vec2_stmt(
+                "wb_p", wbwd_off, "wb", indent="        "
+            )
             if H_IS_PADDED:
                 dz0 = f"(col0 < {H}) ? (wb.x * da0) : 0.0f"
                 dz1 = f"(col0 + 1 < {H}) ? (wb.y * da1) : 0.0f"
@@ -835,9 +862,7 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"        if (rm0 > 0.0f) atomicMax(&sm_rmax_u[row0], __float_as_uint(rm0));\n"
                 f"        if (rm1 > 0.0f) atomicMax(&sm_rmax_u[row1], __float_as_uint(rm1));\n"
                 f"      }}\n"
-                f"    }}\n"
-                + _quantize_act_block(include_sm_e_reduce=True)
-                + "  }"
+                f"    }}\n" + _quantize_act_block(include_sm_e_reduce=True) + "  }"
             )
 
     bwd_blocks: list[str] = []
@@ -849,7 +874,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
         if ly.has_residual:
             if l_idx == L - 1:
                 wbwd_off = static_offsets[match.w_out_bwd_step]
-                wb_decl, wb_load = _load_vec2_stmt("wb_p", wbwd_off, "wb", indent="        ")
+                wb_decl, wb_load = _load_vec2_stmt(
+                    "wb_p", wbwd_off, "wb", indent="        "
+                )
                 skip_decl = wb_decl
                 skip_load = wb_load
                 sk0, sk1, sk2, sk3 = "wb.x", "wb.y", "wb.x", "wb.y"
@@ -974,9 +1001,7 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
             f"        if (rm0 > 0.0f) atomicMax(&sm_rmax_u[row0], __float_as_uint(rm0));\n"
             f"        if (rm1 > 0.0f) atomicMax(&sm_rmax_u[row1], __float_as_uint(rm1));\n"
             f"      }}\n"
-            f"    }}\n"
-            + _quantize_act_block(include_sm_e_reduce=False)
-            + "  }"
+            f"    }}\n" + _quantize_act_block(include_sm_e_reduce=False) + "  }"
         )
 
     bwd0_chunks: list[str] = []
@@ -1136,7 +1161,11 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                     f"      for (int j = 0; j < {sk_nt_n}; ++j) sm_sum += static_cast<double>(sm_red[tid][j]);\n"
                     f"      const {ea_ctype} ea = static_cast<{ea_ctype}>(sm_sum){e_bias_add};\n"
                     + ("      out_eatom[node_i] = ea;\n" if has_eatom else "")
-                    + ("      sm_eb[tid] = static_cast<double>(ea);\n" if has_etot else "")
+                    + (
+                        "      sm_eb[tid] = static_cast<double>(ea);\n"
+                        if has_etot
+                        else ""
+                    )
                     + "    }\n"
                     + (
                         "    __syncthreads();\n"
@@ -1213,7 +1242,11 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
                 f"        #pragma unroll\n"
                 f"        for (int i = 0; i < 4; ++i) {{\n"
                 f"          dzv[i] = dh[i] * ds_reg[{l_idx - 1}][r][i];\n"
-                + (f"          ds_reg[{l_idx - 1}][r][i] = dh[i];\n" if prev_ly.has_residual else "")
+                + (
+                    f"          ds_reg[{l_idx - 1}][r][i] = dh[i];\n"
+                    if prev_ly.has_residual
+                    else ""
+                )
                 + "        }\n"
                 + "        *reinterpret_cast<float4*>(&sm_act[r][c0]) = make_float4(dzv[0], dzv[1], dzv[2], dzv[3]);\n"
                 + "      }\n"
@@ -1309,7 +1342,9 @@ __global__ void __launch_bounds__(NK * {sk_nt_n}) {sk_kname}(
 """
 
     kname = f"{prefix}fused_mlp_fp32tc_mma"
-    kernel_src = tc_splitk_src + f"""
+    kernel_src = (
+        tc_splitk_src
+        + f"""
 template <int BM, int WARPS_M, int MT = 1, bool DS_IN_HBM = false, bool SM_DS0 = false>
 __global__ void __launch_bounds__(WARPS_M * {WARPS_N} * 32) {kname}(
     int64_t n_nodes,
@@ -1467,6 +1502,7 @@ __global__ void __launch_bounds__(WARPS_M * {WARPS_N} * 32) {kname}(
 {bwd0_block}
 }}
 """
+    )
 
     def _smem_bytes(bm: int, sm_ds0: bool = False) -> int:
         extra = (bm * H_PAD * 4) if sm_ds0 else 0
@@ -1474,7 +1510,9 @@ __global__ void __launch_bounds__(WARPS_M * {WARPS_N} * 32) {kname}(
 
     thr_16 = 1 * WARPS_N * 32
     thr_32 = 2 * WARPS_N * 32
-    sm_ds0_32 = (thr_32 >= 512) and (L >= 3) and (_smem_bytes(32, True) <= max_smem_per_block)
+    sm_ds0_32 = (
+        (thr_32 >= 512) and (L >= 3) and (_smem_bytes(32, True) <= max_smem_per_block)
+    )
     sm_ds0_32_s = "true" if sm_ds0_32 else "false"
     smem_16 = _smem_bytes(16, False)
     smem_32 = _smem_bytes(32, sm_ds0_32)

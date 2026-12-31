@@ -23,7 +23,9 @@ def philox4x32_10_u32(
         return np.empty((0,), dtype=np.uint32)
     key_arr = np.asarray(key, dtype=np.int64).reshape(-1)
     if key_arr.size != 2:
-        raise ValueError(f"PRNG key must have exactly 2 int64 entries, got {key_arr.size}")
+        raise ValueError(
+            f"PRNG key must have exactly 2 int64 entries, got {key_arr.size}"
+        )
     k0_init = np.uint32(int(key_arr[0]) & 0xFFFFFFFF)
     k1_init = np.uint32(int(key_arr[1]) & 0xFFFFFFFF)
 

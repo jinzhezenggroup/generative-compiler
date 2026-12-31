@@ -258,8 +258,8 @@ typedef int32_t (*gqc_mlip_cuda_eval_device_ex_fn)(gqc_mlip_cuda_handle_t,
                                                    const gqc_mlip_cuda_nlist_view_t*, double*,
                                                    double*, double*, double*, double*, void*);
 typedef int32_t (*gqc_mlip_cuda_eval_host_ex_fn)(gqc_mlip_cuda_handle_t,
-                                                 const gqc_mlip_cuda_host_view_t*, double*,
-                                                 double*, double*, double*, double*);
+                                                 const gqc_mlip_cuda_host_view_t*, double*, double*,
+                                                 double*, double*, double*);
 typedef int32_t (*gqc_mlip_cuda_eval_device_async_fn)(gqc_mlip_cuda_handle_t,
                                                       const gqc_mlip_cuda_nlist_view_t*, double*,
                                                       double*, double*, int32_t, double*, void*);

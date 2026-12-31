@@ -204,9 +204,9 @@ def _build_mlp_fwd_bwd_program(
         cur = x_arr
         for l_idx, act_kind in enumerate(activations):
             in_w = d_in if l_idx == 0 else hidden
-            w_val = rng.normal(
-                scale=1.0 / np.sqrt(in_w), size=(in_w, hidden)
-            ).astype(np.float32)
+            w_val = rng.normal(scale=1.0 / np.sqrt(in_w), size=(in_w, hidden)).astype(
+                np.float32
+            )
             b_val = rng.normal(scale=0.1, size=(hidden,)).astype(np.float32)
             w_arr = tr.register_input(f"w{l_idx}", w_val.shape, dtype="float32")
             b_arr = tr.register_input(f"b{l_idx}", b_val.shape, dtype="float32")

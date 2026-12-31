@@ -131,7 +131,7 @@ class FusedFp32MlpMatch:
 
 
 def _unwrap_identity_add(plan: typing.Any, idx: int) -> int:
-    """Follow single-input unit-coefficient ``add`` pass-throughs."""
+    """Follow single-input unit-coefficient ``add`` and rank-preserving ``reshape`` pass-throughs."""
     cur = idx
     while True:
         st = plan.steps[cur]
@@ -140,6 +140,9 @@ def _unwrap_identity_add(plan: typing.Any, idx: int) -> int:
             and len(st.inputs) == 1
             and tuple(st.node.attrs["coefficients"]) == ((1, 1),)
         ):
+            cur = st.inputs[0]
+            continue
+        if st.node.op == "reshape" and len(st.inputs) == 1:
             cur = st.inputs[0]
             continue
         return cur
@@ -282,22 +285,35 @@ def _match_silu_forward(
     h_width: int,
     consumers_all: dict[int, set[int]],
 ) -> tuple[int, int, int, int, int, int, set[int]] | None:
-    """Match ``z = g + b; e = exp(-z); den = 1 + e; s = 1 / den; y = z * s``."""
+    """Match ``z = reshape?(g) + b; e = exp(-z); den = 1 + e; s = 1 / den; y = z * s``."""
     z_step: int | None = None
     bias_step: int | None = None
-    for c in sorted(consumers_all[gemm_step]):
-        st = plan.steps[c]
-        if (
-            st.node.op == "add"
-            and len(st.inputs) == 2
-            and tuple(st.node.attrs["coefficients"]) == ((1, 1), (1, 1))
-        ):
-            other = st.inputs[1] if st.inputs[0] == gemm_step else st.inputs[0]
-            b_s = _unwrap_static_1d(plan, sym_shapes, static_offsets, other, h_width)
-            if b_s is not None:
-                z_step = c
-                bias_step = b_s
-                break
+    gemm_view_steps: set[int] = set()
+    gemm_eff = gemm_step
+    cand_g_views: list[tuple[int, set[int]]] = [(gemm_step, set())]
+    for c_r in sorted(consumers_all[gemm_step]):
+        if plan.steps[c_r].node.op == "reshape" and len(plan.steps[c_r].inputs) == 1:
+            cand_g_views.append((c_r, {c_r}))
+    for g_v, g_v_steps in cand_g_views:
+        for c in sorted(consumers_all[g_v]):
+            st = plan.steps[c]
+            if (
+                st.node.op == "add"
+                and len(st.inputs) == 2
+                and tuple(st.node.attrs["coefficients"]) == ((1, 1), (1, 1))
+            ):
+                other = st.inputs[1] if st.inputs[0] == g_v else st.inputs[0]
+                b_s = _unwrap_static_1d(
+                    plan, sym_shapes, static_offsets, other, h_width
+                )
+                if b_s is not None:
+                    z_step = c
+                    bias_step = b_s
+                    gemm_eff = g_v
+                    gemm_view_steps = g_v_steps
+                    break
+        if z_step is not None:
+            break
     if z_step is None or bias_step is None:
         return None
 
@@ -360,9 +376,21 @@ def _match_silu_forward(
     if y_step is None:
         return None
 
-    steps_set = {gemm_step, z_step, neg_step, exp_step, den_step, sig_step, y_step} | clip_steps
+    steps_set = (
+        {
+            gemm_step,
+            z_step,
+            neg_step,
+            exp_step,
+            den_step,
+            sig_step,
+            y_step,
+        }
+        | clip_steps
+        | gemm_view_steps
+    )
     for inp in plan.steps[z_step].inputs:
-        if inp != gemm_step and plan.steps[inp].virtual:
+        if inp != gemm_eff and plan.steps[inp].virtual:
             steps_set.add(inp)
     return bias_step, z_step, exp_step, den_step, sig_step, y_step, steps_set
 
@@ -375,21 +403,28 @@ def _match_gemm_bias(
     h_width: int,
     consumers_all: dict[int, set[int]],
 ) -> tuple[int, int, set[int]] | None:
-    """Match ``z = gemm + static_bias`` and return ``(bias_step, z_step, virtual_steps)``."""
-    for c in sorted(consumers_all[gemm_step]):
-        st = plan.steps[c]
-        if (
-            st.node.op == "add"
-            and len(st.inputs) == 2
-            and tuple(st.node.attrs["coefficients"]) == ((1, 1), (1, 1))
-        ):
-            other = st.inputs[1] if st.inputs[0] == gemm_step else st.inputs[0]
-            b_s = _unwrap_static_1d(plan, sym_shapes, static_offsets, other, h_width)
-            if b_s is not None:
-                vsteps: set[int] = set()
-                if plan.steps[other].virtual:
-                    vsteps.add(other)
-                return b_s, c, vsteps
+    """Match ``z = reshape?(gemm) + static_bias`` and return ``(bias_step, z_step, virtual_steps)``."""
+    cand_g_views: list[tuple[int, set[int]]] = [(gemm_step, set())]
+    for c_r in sorted(consumers_all[gemm_step]):
+        if plan.steps[c_r].node.op == "reshape" and len(plan.steps[c_r].inputs) == 1:
+            cand_g_views.append((c_r, {c_r}))
+    for g_v, g_v_steps in cand_g_views:
+        for c in sorted(consumers_all[g_v]):
+            st = plan.steps[c]
+            if (
+                st.node.op == "add"
+                and len(st.inputs) == 2
+                and tuple(st.node.attrs["coefficients"]) == ((1, 1), (1, 1))
+            ):
+                other = st.inputs[1] if st.inputs[0] == g_v else st.inputs[0]
+                b_s = _unwrap_static_1d(
+                    plan, sym_shapes, static_offsets, other, h_width
+                )
+                if b_s is not None:
+                    vsteps: set[int] = set(g_v_steps)
+                    if plan.steps[other].virtual:
+                        vsteps.add(other)
+                    return b_s, c, vsteps
     return None
 
 
@@ -451,9 +486,7 @@ def _match_tanh_backward(
         if not _is_uniform_value(plan, uniform_constants, one_s, 1.0):
             continue
         st_sq = plan.steps[sq_s]
-        is_ysq = (
-            st_sq.node.op == "multiply" and st_sq.inputs == (y_step, y_step)
-        ) or (
+        is_ysq = (st_sq.node.op == "multiply" and st_sq.inputs == (y_step, y_step)) or (
             st_sq.node.op == "power"
             and st_sq.inputs == (y_step,)
             and tuple(st_sq.node.attrs.get("exponent", ())) == (2, 1)
@@ -503,35 +536,49 @@ def _match_sigmoid_forward(
             if exp_step is not None:
                 break
 
-    # Path 2: ALG003 folds -(gemm + bias) directly into add(gemm, bias, ((-1, 1), (-1, 1))).
+    # Path 2: ALG003 folds -(reshape?(gemm) + bias) directly into add(g_v, bias, ((-1, 1), (-1, 1))).
     if exp_step is None:
-        for c in sorted(consumers_all[gemm_step]):
-            st = plan.steps[c]
+        cand_g_views: list[tuple[int, set[int]]] = [(gemm_step, set())]
+        for c_r in sorted(consumers_all[gemm_step]):
             if (
-                st.node.op == "add"
-                and len(st.inputs) == 2
-                and tuple(st.node.attrs["coefficients"]) == ((-1, 1), (-1, 1))
+                plan.steps[c_r].node.op == "reshape"
+                and len(plan.steps[c_r].inputs) == 1
             ):
-                other = st.inputs[1] if st.inputs[0] == gemm_step else st.inputs[0]
-                b_s = _unwrap_static_1d(plan, sym_shapes, static_offsets, other, h_width)
-                if b_s is None:
-                    continue
-                vsteps2: set[int] = {other} if plan.steps[other].virtual else set()
-                for neg_eff, c_steps in _find_clip_candidates(
-                    plan, uniform_constants, c, consumers_all
+                cand_g_views.append((c_r, {c_r}))
+        for g_v, g_v_steps in cand_g_views:
+            for c in sorted(consumers_all[g_v]):
+                st = plan.steps[c]
+                if (
+                    st.node.op == "add"
+                    and len(st.inputs) == 2
+                    and tuple(st.node.attrs["coefficients"]) == ((-1, 1), (-1, 1))
                 ):
-                    for c2 in sorted(consumers_all[neg_eff]):
-                        if plan.steps[c2].node.op == "exp":
-                            bias_step = b_s
-                            z_step = c
-                            neg_step = c
-                            exp_step = c2
-                            extra_steps = vsteps2 | set(c_steps)
+                    other = st.inputs[1] if st.inputs[0] == g_v else st.inputs[0]
+                    b_s = _unwrap_static_1d(
+                        plan, sym_shapes, static_offsets, other, h_width
+                    )
+                    if b_s is None:
+                        continue
+                    vsteps2: set[int] = set(g_v_steps)
+                    if plan.steps[other].virtual:
+                        vsteps2.add(other)
+                    for neg_eff, c_steps in _find_clip_candidates(
+                        plan, uniform_constants, c, consumers_all
+                    ):
+                        for c2 in sorted(consumers_all[neg_eff]):
+                            if plan.steps[c2].node.op == "exp":
+                                bias_step = b_s
+                                z_step = c
+                                neg_step = c
+                                exp_step = c2
+                                extra_steps = vsteps2 | set(c_steps)
+                                break
+                        if exp_step is not None:
                             break
                     if exp_step is not None:
                         break
-                if exp_step is not None:
-                    break
+            if exp_step is not None:
+                break
 
     if bias_step is None or z_step is None or neg_step is None or exp_step is None:
         return None
@@ -565,7 +612,14 @@ def _match_sigmoid_forward(
     if sig_step is None:
         return None
 
-    steps_set = {gemm_step, z_step, neg_step, exp_step, den_step, sig_step} | extra_steps
+    steps_set = {
+        gemm_step,
+        z_step,
+        neg_step,
+        exp_step,
+        den_step,
+        sig_step,
+    } | extra_steps
     return bias_step, z_step, exp_step, den_step, sig_step, steps_set
 
 
@@ -647,7 +701,9 @@ def _match_sigmoid_backward(
                 and st_oms.inputs[0] == sig_step
             )
             if ok_oms:
-                steps_set.update({cand_ds, ds_step, oms, st_oms.inputs[0], st_oms.inputs[1]})
+                steps_set.update(
+                    {cand_ds, ds_step, oms, st_oms.inputs[0], st_oms.inputs[1]}
+                )
                 steps_set.discard(sig_step)
                 return cand_dh, steps_set
 
@@ -656,7 +712,9 @@ def _match_sigmoid_backward(
     if mul_e is not None:
         st_me = plan.steps[mul_e]
         if st_me.node.op == "multiply" and exp_step in st_me.inputs:
-            sb_wrap = st_me.inputs[1] if st_me.inputs[0] == exp_step else st_me.inputs[0]
+            sb_wrap = (
+                st_me.inputs[1] if st_me.inputs[0] == exp_step else st_me.inputs[0]
+            )
             sb_step = _unwrap_identity_add(plan, sb_wrap)
             st_sb = plan.steps[sb_step]
             if st_sb.node.op == "scaled_bilinear" and len(st_sb.inputs) == 6:
@@ -729,7 +787,11 @@ def _match_relu_forward(
 
         for c_w in sorted(consumers_all[c_cmp]):
             st_w = plan.steps[c_w]
-            if st_w.node.op != "where" or len(st_w.inputs) != 3 or st_w.inputs[0] != c_cmp:
+            if (
+                st_w.node.op != "where"
+                or len(st_w.inputs) != 3
+                or st_w.inputs[0] != c_cmp
+            ):
                 continue
             t_br, f_br = st_w.inputs[1], st_w.inputs[2]
             if t_br == z_step and _is_uniform_value(plan, uniform_constants, f_br, 0.0):
@@ -753,7 +815,9 @@ def _match_relu_forward(
                         "relu_ge",
                         {gemm_step, z_step, c_cmp, c_w} | vsteps,
                     )
-            elif f_br == z_step and _is_uniform_value(plan, uniform_constants, t_br, 0.0):
+            elif f_br == z_step and _is_uniform_value(
+                plan, uniform_constants, t_br, 0.0
+            ):
                 if rel == "lt":
                     return (
                         bias_step,
@@ -853,16 +917,16 @@ def _match_silu_backward(
                 if st_zm.node.op != "multiply" or z_step not in st_zm.inputs:
                     continue
                 one_minus_s = (
-                    st_zm.inputs[1]
-                    if st_zm.inputs[0] == z_step
-                    else st_zm.inputs[0]
+                    st_zm.inputs[1] if st_zm.inputs[0] == z_step else st_zm.inputs[0]
                 )
                 st_oms = plan.steps[one_minus_s]
                 if (
                     st_oms.node.op == "add"
                     and len(st_oms.inputs) == 2
                     and tuple(st_oms.node.attrs["coefficients"]) == ((1, 1), (-1, 1))
-                    and _is_uniform_value(plan, uniform_constants, st_oms.inputs[0], 1.0)
+                    and _is_uniform_value(
+                        plan, uniform_constants, st_oms.inputs[0], 1.0
+                    )
                     and st_oms.inputs[1] == sig_step
                 ):
                     steps_set.update(
@@ -1016,11 +1080,11 @@ def match_fused_fp32_mlp_chain(
     output_step_set: set[int],
     csr_absorbed: frozenset[int],
     *,
-    max_hidden: int = 256,
-    max_d_in: int = 512,
+    max_hidden: int = 384,
+    max_d_in: int = 768,
     max_layers: int = 4,
 ) -> FusedFp32MlpMatch | None:
-    """Match a complete per-node FP32 SiLU residual-MLP forward + scalar head + Reverse-AD chain."""
+    """Match a complete per-node FP32 residual-MLP forward + scalar head + Reverse-AD chain."""
     if not gemm_steps or not row_dot_info:
         return None
 
@@ -1051,16 +1115,20 @@ def match_fused_fp32_mlp_chain(
             return None
         a_sh = sym_shapes[a_s]
         c_sh = sym_shapes[g_step]
+        # Unwrap singleton static axes (e.g. (N, 1, H) -> (N, H)) so 3D-reshaped
+        # activations still match the 2D per-node MLP chain cleanly.
+        a_nu = tuple(d for d in a_sh if not (d.is_static and d.factor == 1))
+        c_nu = tuple(d for d in c_sh if not (d.is_static and d.factor == 1))
         if (
-            len(a_sh) != 2
-            or len(c_sh) != 2
-            or a_sh[0] != SymDim("N", 1)
-            or c_sh[0] != SymDim("N", 1)
-            or not a_sh[1].is_static
-            or not c_sh[1].is_static
+            len(a_nu) != 2
+            or len(c_nu) != 2
+            or a_nu[0] != SymDim("N", 1)
+            or c_nu[0] != SymDim("N", 1)
+            or not a_nu[1].is_static
+            or not c_nu[1].is_static
         ):
             return None
-        return a_s, w_s, (kind == "direct-NT"), int(a_sh[1].factor), int(c_sh[1].factor)
+        return a_s, w_s, (kind == "direct-NT"), int(a_nu[1].factor), int(c_nu[1].factor)
 
     def _find_gemm_for_act_output(y_cand: int) -> int | None:
         """Locate the feeding GEMM step for any supported activation output op."""
@@ -1071,8 +1139,9 @@ def match_fused_fp32_mlp_chain(
             st_cz = plan.steps[z_cand]
             if st_cz.node.op == "add" and len(st_cz.inputs) == 2:
                 for ch in st_cz.inputs:
-                    if ch in gemm_steps:
-                        return ch
+                    ch_u = _unwrap_identity_add(plan, ch)
+                    if ch_u in gemm_steps:
+                        return ch_u
             return None
 
         if op == "multiply" and len(st_y.inputs) == 2:
@@ -1094,7 +1163,10 @@ def match_fused_fp32_mlp_chain(
             den_st = plan.steps[st_y.inputs[1]]
             if den_st.node.op == "add" and len(den_st.inputs) == 2:
                 for ch in den_st.inputs:
-                    if plan.steps[ch].node.op == "exp" and len(plan.steps[ch].inputs) == 1:
+                    if (
+                        plan.steps[ch].node.op == "exp"
+                        and len(plan.steps[ch].inputs) == 1
+                    ):
                         neg_s = plan.steps[ch].inputs[0]
                         # Direct folded -gemm - bias form (after ALG003)
                         cur_neg = neg_s
@@ -1139,6 +1211,13 @@ def match_fused_fp32_mlp_chain(
         cur_h = last_h_step
         ok = True
         while len(fwd_layers_rev) < max_layers:
+            cur_h_extra: set[int] = set()
+            while (
+                plan.steps[cur_h].node.op == "reshape"
+                and len(plan.steps[cur_h].inputs) == 1
+            ):
+                cur_h_extra.add(cur_h)
+                cur_h = plan.steps[cur_h].inputs[0]
             st_h = plan.steps[cur_h]
             # When cur_h = add(h_prev, y_cur), try both operand orders when both
             # operands are candidate activation ops to identify y_cur = act(gemm(h_prev, W) + b).
@@ -1170,7 +1249,12 @@ def match_fused_fp32_mlp_chain(
                 a_s, w_s, is_nt, k_in, n_out = gp
                 if is_nt or n_out != h_width:
                     continue
-                if has_res and res_src != a_s:
+                if (
+                    has_res
+                    and res_src is not None
+                    and _unwrap_identity_add(plan, res_src)
+                    != _unwrap_identity_add(plan, a_s)
+                ):
                     continue
 
                 if y_op == "multiply":
@@ -1188,6 +1272,7 @@ def match_fused_fp32_mlp_chain(
                     bias_s, z_s, exp_s, den_s, sig_s, y_s, f_steps = silu_m
                     if y_s != y_cand:
                         continue
+                    f_steps.update(cur_h_extra)
                     if has_res:
                         f_steps.add(cur_h)
                     matched_layer = {
@@ -1221,6 +1306,7 @@ def match_fused_fp32_mlp_chain(
                     bias_s, z_s, y_s, f_steps = tanh_m
                     if y_s != y_cand:
                         continue
+                    f_steps.update(cur_h_extra)
                     if has_res:
                         f_steps.add(cur_h)
                     matched_layer = {
@@ -1253,6 +1339,7 @@ def match_fused_fp32_mlp_chain(
                     bias_s, z_s, exp_s, den_s, sig_s, f_steps = sig_m
                     if sig_s != y_cand:
                         continue
+                    f_steps.update(cur_h_extra)
                     if has_res:
                         f_steps.add(cur_h)
                     matched_layer = {
@@ -1287,6 +1374,7 @@ def match_fused_fp32_mlp_chain(
                     bias_s, z_s, cond_s, y_s, z_on_true, act_kind, f_steps = relu_m
                     if y_s != y_cand:
                         continue
+                    f_steps.update(cur_h_extra)
                     if has_res:
                         f_steps.add(cur_h)
                     matched_layer = {
@@ -1334,11 +1422,36 @@ def match_fused_fp32_mlp_chain(
         total_energy_step: int | None = None
 
         cur_e = dot_step
+        # Remember the last materialized per-atom energy step along the epilogue
+        # walk so that if the walk later stops inside a virtual downstream combiner
+        # (e.g. ``float64(dot + b_out) + e_pair + e_iso``), we can cleanly stop at
+        # the materialized intermediate (such as ``dot_step``) and let the existing
+        # downstream epilogue kernel consume it without requiring new HBM buffers.
+        last_mat_ep: tuple[int, int | None, int | None, set[int]] | None = None
+        if (
+            not plan.steps[dot_step].virtual
+            and dot_step not in static_offsets
+            and _sym_product(sym_shapes[dot_step]) == SymDim("N", 1)
+            and plan.steps[dot_step].node.spec.dtype in ("float32", "float64")
+        ):
+            last_mat_ep = (dot_step, None, None, {dot_step})
         for _ in range(6):
             if cur_e in output_step_set:
                 atom_energy_step = cur_e
                 atom_energy_dtype = plan.steps[cur_e].node.spec.dtype
                 break
+            if (
+                not plan.steps[cur_e].virtual
+                and cur_e not in static_offsets
+                and _sym_product(sym_shapes[cur_e]) == SymDim("N", 1)
+                and plan.steps[cur_e].node.spec.dtype in ("float32", "float64")
+                and (
+                    e_bias_step is None
+                    or plan.steps[e_bias_step].node.spec.dtype
+                    == plan.steps[cur_e].node.spec.dtype
+                )
+            ):
+                last_mat_ep = (cur_e, b_out_step, e_bias_step, set(epilogue_steps))
             cons_e = [
                 c
                 for c in sorted(consumers_all[cur_e])
@@ -1348,37 +1461,65 @@ def match_fused_fp32_mlp_chain(
                 break
             nxt = cons_e[0]
             st_n = plan.steps[nxt]
-            if st_n.node.op in ("reshape", "cast") and len(st_n.inputs) == 1:
+            if st_n.node.op == "reshape" and len(st_n.inputs) == 1:
+                epilogue_steps.add(nxt)
+                cur_e = nxt
+                continue
+            if (
+                st_n.node.op == "cast"
+                and len(st_n.inputs) == 1
+                and (
+                    e_bias_step is None
+                    or plan.steps[e_bias_step].node.spec.dtype == st_n.node.spec.dtype
+                )
+            ):
                 epilogue_steps.add(nxt)
                 cur_e = nxt
                 continue
             if (
                 st_n.node.op == "add"
-                and len(st_n.inputs) == 2
-                and tuple(st_n.node.attrs["coefficients"]) == ((1, 1), (1, 1))
+                and len(st_n.inputs) in (2, 3)
+                and all(c == (1, 1) for c in tuple(st_n.node.attrs["coefficients"]))
+                and cur_e in st_n.inputs
             ):
-                other = st_n.inputs[1] if st_n.inputs[0] == cur_e else st_n.inputs[0]
-                b1 = _unwrap_static_1d(plan, sym_shapes, static_offsets, other, 1)
-                if (
-                    b1 is not None
-                    and b_out_step is None
-                    and st_n.node.spec.dtype == "float32"
-                ):
-                    b_out_step = b1
+                others = [inp for inp in st_n.inputs if inp != cur_e]
+                new_b_out = b_out_step
+                new_e_bias = e_bias_step
+                extra_ep: set[int] = set()
+                all_ok = True
+                for other in others:
+                    b1 = _unwrap_static_1d(plan, sym_shapes, static_offsets, other, 1)
+                    if (
+                        b1 is not None
+                        and new_b_out is None
+                        and st_n.node.spec.dtype == "float32"
+                    ):
+                        new_b_out = b1
+                        if plan.steps[other].virtual:
+                            extra_ep.add(other)
+                        continue
+                    other_u = _unwrap_identity_add(plan, other)
+                    if (
+                        new_e_bias is None
+                        and not plan.steps[other_u].virtual
+                        and other_u not in static_offsets
+                        and _sym_product(sym_shapes[other_u]) == SymDim("N", 1)
+                        and plan.steps[other_u].node.spec.dtype == st_n.node.spec.dtype
+                    ):
+                        new_e_bias = other_u
+                        walk_o = other
+                        while walk_o != other_u:
+                            if plan.steps[walk_o].virtual:
+                                extra_ep.add(walk_o)
+                            walk_o = plan.steps[walk_o].inputs[0]
+                        continue
+                    all_ok = False
+                    break
+                if all_ok:
+                    b_out_step = new_b_out
+                    e_bias_step = new_e_bias
                     epilogue_steps.add(nxt)
-                    if plan.steps[other].virtual:
-                        epilogue_steps.add(other)
-                    cur_e = nxt
-                    continue
-                if (
-                    e_bias_step is None
-                    and not plan.steps[other].virtual
-                    and other not in static_offsets
-                    and _sym_product(sym_shapes[other]) == SymDim("N", 1)
-                    and plan.steps[other].node.spec.dtype == st_n.node.spec.dtype
-                ):
-                    e_bias_step = other
-                    epilogue_steps.add(nxt)
+                    epilogue_steps.update(extra_ep)
                     cur_e = nxt
                     continue
             break
@@ -1404,7 +1545,25 @@ def match_fused_fp32_mlp_chain(
                         epilogue_steps.add(c)
                         break
                 if total_energy_step is None:
-                    continue
+                    # Also allow an internal materialized per-atom energy tensor
+                    # (e.g. fed into a downstream pair-energy + MLP-energy combiner),
+                    # rewinding to the last materialized step if the walk stopped on
+                    # a virtual node.
+                    if (
+                        not plan.steps[cur_e].virtual
+                        and cur_e not in static_offsets
+                        and _sym_product(sym_shapes[cur_e]) == SymDim("N", 1)
+                        and plan.steps[cur_e].node.spec.dtype in ("float32", "float64")
+                    ):
+                        atom_energy_step = cur_e
+                        atom_energy_dtype = plan.steps[cur_e].node.spec.dtype
+                    elif last_mat_ep is not None:
+                        atom_energy_step, b_out_step, e_bias_step, epilogue_steps = (
+                            last_mat_ep
+                        )
+                        atom_energy_dtype = plan.steps[atom_energy_step].node.spec.dtype
+                    else:
+                        continue
         if atom_energy_dtype not in ("float32", "float64"):
             continue
         # Ensure any fused per-atom energy bias has the exact same dtype as the
@@ -1524,16 +1683,27 @@ def match_fused_fp32_mlp_chain(
             if l_idx > 0:
                 if fl["has_residual"]:
                     dh_next: int | None = None
-                    for c in sorted(consumers_all[b_gemm]):
-                        st_c = plan.steps[c]
+                    b_gemm_cands = [(b_gemm, set())]
+                    for c_r in sorted(consumers_all[b_gemm]):
                         if (
-                            st_c.node.op == "add"
-                            and len(st_c.inputs) == 2
-                            and tuple(st_c.node.attrs["coefficients"])
-                            == ((1, 1), (1, 1))
-                            and set(st_c.inputs) == {dh_raw, b_gemm}
+                            plan.steps[c_r].node.op == "reshape"
+                            and len(plan.steps[c_r].inputs) == 1
                         ):
-                            dh_next = c
+                            b_gemm_cands.append((c_r, {c_r}))
+                    for bg_v, bg_extra in b_gemm_cands:
+                        for c in sorted(consumers_all[bg_v]):
+                            st_c = plan.steps[c]
+                            if (
+                                st_c.node.op == "add"
+                                and len(st_c.inputs) == 2
+                                and tuple(st_c.node.attrs["coefficients"])
+                                == ((1, 1), (1, 1))
+                                and set(st_c.inputs) == {dh_raw, bg_v}
+                            ):
+                                dh_next = c
+                                bwd_steps.update(bg_extra)
+                                break
+                        if dh_next is not None:
                             break
                     if dh_next is None:
                         bwd_ok = False
@@ -1595,6 +1765,45 @@ def match_fused_fp32_mlp_chain(
         if escaped:
             continue
 
+        # Anchor the fused forward+backward MLP strictly after all of its inputs
+        # are ready and strictly before any external consumer of ``hbm_keep``
+        # outputs (e.g. when ``atom_energy_step`` feeds a downstream energy
+        # combiner that topologically precedes ``dx_step``).
+        ready_step = max(
+            s_in
+            for s_in in (
+                x_step,
+                w_out_step,
+                w_out_bwd_step,
+                b_out_step,
+                e_bias_step,
+                *(ly.weight_step for ly in layers_fwd_order),
+                *(ly.bias_step for ly in layers_fwd_order),
+            )
+            if s_in is not None
+        )
+        ext_consumers_of_outputs = [
+            c
+            for s_out in hbm_keep
+            for c in consumers_all[s_out]
+            if c not in absorbed and c not in uniform_constants
+        ]
+        earliest_ext_consumer = (
+            min(ext_consumers_of_outputs) if ext_consumers_of_outputs else None
+        )
+        if earliest_ext_consumer is not None and earliest_ext_consumer <= dx_step:
+            cand_anchors = [
+                s_a
+                for s_a in absorbed
+                if not plan.steps[s_a].virtual
+                and ready_step < s_a < earliest_ext_consumer
+            ]
+            if not cand_anchors:
+                continue
+            anchor_step = max(cand_anchors)
+        else:
+            anchor_step = dx_step
+
         return FusedFp32MlpMatch(
             x_step=x_step,
             dx_step=dx_step,
@@ -1610,7 +1819,7 @@ def match_fused_fp32_mlp_chain(
             atom_energy_dtype=atom_energy_dtype,
             total_energy_step=total_energy_step,
             first_step=min(absorbed),
-            anchor_step=dx_step,
+            anchor_step=anchor_step,
             absorbed_steps=frozenset(absorbed),
             hbm_keep_steps=frozenset(hbm_keep),
         )

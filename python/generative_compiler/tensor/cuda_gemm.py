@@ -244,14 +244,7 @@ def select_splitk_splits(
     bounded by ``k // min_chunk`` so each strided-batched split does substantial
     work without creating excessive reduction overhead.
     """
-    if (
-        batch != 1
-        or m <= 0
-        or n <= 0
-        or k <= 0
-        or max_splits < 2
-        or min_chunk <= 0
-    ):
+    if batch != 1 or m <= 0 or n <= 0 or k <= 0 or max_splits < 2 or min_chunk <= 0:
         return 1
     if m * n > max_output_elements:
         return 1

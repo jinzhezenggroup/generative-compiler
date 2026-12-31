@@ -62,7 +62,9 @@ if typing.TYPE_CHECKING:
 _DEFAULT_UNIVERSAL_SCHEDULE = DEFAULT_DYNAMIC_SCHEDULE
 
 
-def _build_payload_incbin_asm(payload_so_path: Path, *, sym_prefix: str = "gqc_u_") -> str:
+def _build_payload_incbin_asm(
+    payload_so_path: Path, *, sym_prefix: str = "gqc_u_"
+) -> str:
     """Emit a tiny portable GNU/Clang `.S` file embedding ``payload_so_path`` in `.rodata`."""
     # Escape backslashes and double quotes for the assembler .incbin string literal.
     escaped = str(payload_so_path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
@@ -858,7 +860,9 @@ def compile_mlip_universal_bundle(
         if _probe_nvcc_version(str(nvcc_path)) >= (12, 8):
             extra_nvcc_opts.append("--compress-mode=size")
     if cuda_lib64.is_dir():
-        extra_nvcc_opts.extend(["-L", str(cuda_lib64), "-Xlinker", f"-rpath,{cuda_lib64}"])
+        extra_nvcc_opts.extend(
+            ["-L", str(cuda_lib64), "-Xlinker", f"-rpath,{cuda_lib64}"]
+        )
 
     try:
         tmp_cu.write_text(full_cu, encoding="utf-8")
@@ -885,7 +889,9 @@ def compile_mlip_universal_bundle(
                 f"(rc={nvcc_res.returncode}):\n{nvcc_res.stderr or nvcc_res.stdout}"
             )
         if strip_binary and shutil.which("strip"):
-            subprocess.run(["strip", "--strip-unneeded", str(tmp_payload_so)], check=True)
+            subprocess.run(
+                ["strip", "--strip-unneeded", str(tmp_payload_so)], check=True
+            )
         payload_bytes = tmp_payload_so.stat().st_size
 
         # 4. Compile outer universal .so with pure C++17 + OpenMP (zero CUDA DT_NEEDED!).
@@ -914,9 +920,7 @@ def compile_mlip_universal_bundle(
             )
         if use_openmp:
             cxx_cmd.append("-fopenmp")
-        cxx_cmd.extend(
-            [str(tmp_cpp), str(tmp_payload_asm), "-o", str(tmp_so), "-lm"]
-        )
+        cxx_cmd.extend([str(tmp_cpp), str(tmp_payload_asm), "-o", str(tmp_so), "-lm"])
         if os.name == "posix":
             cxx_cmd.append("-ldl")
 
