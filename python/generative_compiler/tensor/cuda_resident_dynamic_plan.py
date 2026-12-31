@@ -1284,6 +1284,8 @@ def _pack_smem_intervals(
     for pos, s in enumerate(steps):
         if s in alias_root or s in inline_steps:
             continue
+        if int(_sym_product(sym_shapes[s]).factor) == 0:
+            continue
         _mark_deps(s, pos)
 
     intervals: list[ArenaInterval[int]] = []
@@ -1295,6 +1297,8 @@ def _pack_smem_intervals(
         if s in external_outputs and s not in internal_last:
             continue
         sz = int(_sym_product(sym_shapes[s]).factor)
+        if sz == 0:
+            continue
         # Align to `align` floats (4 for warp-cooperative SMEM, 1 for register-local scalar rows).
         aligned_sz = (sz + align - 1) & ~(align - 1) if align > 1 else sz
         intervals.append(

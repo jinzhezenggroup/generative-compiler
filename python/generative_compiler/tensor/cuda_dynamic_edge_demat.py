@@ -1029,6 +1029,8 @@ def emit_general_edge_demat_kernels(
         root_payloads: frozenset[int],
         *,
         allow_mul_mul: bool = True,
+        allow_add_mul: bool = False,
+        inline_static_max_uses: int = 1,
     ) -> frozenset[int]:
         topo_set = set(topo_steps)
         consumers_in: dict[int, list[int]] = {s: [] for s in topo_steps}
@@ -1069,11 +1071,16 @@ def emit_general_edge_demat_kernels(
             op = plan.steps[s].node.op
             w_s = _w(s)
             cs = consumers_in[s]
-            if op == "runtime_indexed_select" and w_s > 4 and len(cs) == 1:
-                c0 = cs[0]
-                if (
-                    plan.steps[c0].node.op not in ("broadcast", "einsum")
-                    and _w(c0) <= w_s
+            if (
+                op == "runtime_indexed_select"
+                and w_s > 4
+                and 1 <= len(cs) <= inline_static_max_uses
+                and _is_static_step(sym_shapes[plan.steps[s].inputs[0]])
+            ):
+                if all(
+                    plan.steps[c].node.op not in ("broadcast", "einsum")
+                    and _w(c) <= w_s
+                    for c in cs
                 ):
                     chosen.add(s)
             elif op in ("multiply", "add") and w_s > 8:
@@ -1087,7 +1094,11 @@ def emit_general_edge_demat_kernels(
                         if c0_op in ("reduce", "scatter_add", "add"):
                             # Direct single consumer reducing/summing each element once.
                             chosen.add(s)
-                        elif allow_mul_mul and c0_op == "multiply" and _w(c0) <= last_w:
+                        elif (
+                            (allow_mul_mul or (allow_add_mul and op == "add"))
+                            and c0_op == "multiply"
+                            and _w(c0) <= last_w
+                        ):
                             # Single-consumer non-broadcast elementwise chain (no recompute).
                             chosen.add(s)
         return frozenset(chosen)
@@ -1121,13 +1132,15 @@ def emit_general_edge_demat_kernels(
             total_smem_fwd_w += sc.width
 
     sub_w = 8
-    # Per-lane SMEM[W][128] needs 512*W bytes (fits >=2 blocks/SM at 128 threads up to W<=96).
-    # For wider outputs (W > 96), switch to lockstep sub-warp shuffle into per-atom
-    # transposed SMEM[W][kSwPerBlk] (8x smaller SMEM, full 128-thread blocks, 0 bank conflicts).
-    use_per_lane_smem_fwd = total_smem_fwd_w > 0 and total_smem_fwd_w <= 96
+    # Per-lane SMEM[W][kBlk] eliminates ALL per-edge warp shuffles and lets
+    # inactive skin edges (~59% of Verlet neighbors) skip 100% of edge math.
+    # Use kBlk=128 for W <= 96 and kBlk=64 for 96 < W <= 192 (both <= 48 KiB
+    # static SMEM and >= 128 threads/SM). For wider outputs (W > 192), keep
+    # transposed lockstep SMEM[W][kSwPerBlk] so SM occupancy stays >= 2 warps/blk.
+    use_per_lane_smem_fwd = 0 < total_smem_fwd_w <= 192
     if use_per_lane_smem_fwd:
         fwd_sub_w = 8
-        fwd_block_threads = 128
+        fwd_block_threads = 128 if total_smem_fwd_w <= 96 else 64
     else:
         fwd_sub_w = sub_w
         fwd_block_threads = (
@@ -1179,7 +1192,11 @@ def emit_general_edge_demat_kernels(
     # kernels materialized in registers for full instruction-level reuse.
     bwd_inline_steps = (
         _select_inline_steps(
-            bwd_topo, frozenset({m.edge_grad_step}), allow_mul_mul=False
+            bwd_topo,
+            frozenset({m.edge_grad_step}),
+            allow_mul_mul=False,
+            allow_add_mul=True,
+            inline_static_max_uses=2,
         )
         if total_smem_bwd_w > 96
         else frozenset()
