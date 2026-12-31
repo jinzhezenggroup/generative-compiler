@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from .mlp_match import FusedFp32MlpMatch
+from .mlp_match import (
+    ACTIVATION_KIND_IDS,
+    FusedFp32MlpMatch,
+    emit_mlp_act_cuda_expr,
+)
 
 
 def emit_fused_fp32_mlp_kernels(
@@ -270,6 +274,9 @@ __global__ void __launch_bounds__(256) {wt_pad_kname}(
                 else ""
             )
             res_add = " + prev[i]" if ly.has_residual else ""
+            act_code_sk = emit_mlp_act_cuda_expr(
+                ly.activation, "z", "y", "da", indent="          "
+            )
             if not is_last:
                 sk_fwd_blocks.append(
                     f"    if (tk == 0) {{\n"
@@ -286,10 +293,9 @@ __global__ void __launch_bounds__(256) {wt_pad_kname}(
                     f"        #pragma unroll\n"
                     f"        for (int i = 0; i < 4; ++i) {{\n"
                     f"          const float z = z4[i];\n"
-                    f"          const float sg = __fdividef(1.0f, 1.0f + __expf(-z));\n"
-                    f"          const float y = z * sg;\n"
+                    f"{act_code_sk}"
                     f"          yv[i] = y{res_add};\n"
-                    f"          ds_reg[{l_idx}][r][i] = fmaf(y, 1.0f - sg, sg);\n"
+                    f"          ds_reg[{l_idx}][r][i] = da;\n"
                     f"        }}\n"
                     f"        *reinterpret_cast<float4*>(&sm_act[r][c0]) = make_float4(yv[0], yv[1], yv[2], yv[3]);\n"
                     f"      }}\n"
@@ -319,10 +325,9 @@ __global__ void __launch_bounds__(256) {wt_pad_kname}(
                     f"        #pragma unroll\n"
                     f"        for (int i = 0; i < 4; ++i) {{\n"
                     f"          const float z = z4[i];\n"
-                    f"          const float sg = __fdividef(1.0f, 1.0f + __expf(-z));\n"
-                    f"          const float y = z * sg;\n"
+                    f"{act_code_sk}"
                     f"          dot = fmaf(y{res_add}, wo[i], dot);\n"
-                    f"          dzv[i] = wb[i] * fmaf(y, 1.0f - sg, sg);\n"
+                    f"          dzv[i] = wb[i] * da;\n"
                     f"        }}\n"
                     f"        *reinterpret_cast<float4*>(&sm_act[r][c0]) = make_float4(dzv[0], dzv[1], dzv[2], dzv[3]);\n"
                     f"        sm_red[r][tn] = dot;\n"
@@ -576,6 +581,9 @@ __global__ void __launch_bounds__(NK * {sk_nt_n}) {splitk_kname}(
                 "      for (int r = 0; r < TM; ++r) prev[r][c] = sm_act[(c0 + c) * BM_PAD + r0 + r];"
             )
         small_body_fwd.append("    __syncthreads();")
+        act_code_sm = emit_mlp_act_cuda_expr(
+            ly.activation, "z", "y", "da", indent="        "
+        )
         if not is_last:
             res_expr = " + prev[r][c]" if ly.has_residual else ""
             small_body_fwd.append(
@@ -584,10 +592,9 @@ __global__ void __launch_bounds__(NK * {sk_nt_n}) {splitk_kname}(
                 f"      #pragma unroll\n"
                 f"      for (int r = 0; r < TM; ++r) {{\n"
                 f"        const float z = acc[r][c];\n"
-                f"        const float s = __fdividef(1.0f, 1.0f + __expf(-z));\n"
-                f"        const float y = z * s;\n"
+                f"{act_code_sm}"
                 f"        sm_act[(c0 + c) * BM_PAD + r0 + r] = y{res_expr};\n"
-                f"        sm_ds[{l_idx * H * 1} * BM_PAD + (c0 + c) * BM_PAD + r0 + r] = fmaf(y, 1.0f - s, s);\n"
+                f"        sm_ds[{l_idx * H * 1} * BM_PAD + (c0 + c) * BM_PAD + r0 + r] = da;\n"
                 f"      }}\n"
                 f"    }}\n"
                 f"    __syncthreads();"
@@ -609,10 +616,9 @@ __global__ void __launch_bounds__(NK * {sk_nt_n}) {splitk_kname}(
                 f"      #pragma unroll\n"
                 f"      for (int r = 0; r < TM; ++r) {{\n"
                 f"        const float z = acc[r][c];\n"
-                f"        const float s = __fdividef(1.0f, 1.0f + __expf(-z));\n"
-                f"        const float y = z * s;\n"
+                f"{act_code_sm}"
                 f"        dot_r[r] = fmaf(y{res_expr}, wo[c], dot_r[r]);\n"
-                f"        sm_act[(c0 + c) * BM_PAD + r0 + r] = wb[c] * fmaf(y, 1.0f - s, s);\n"
+                f"        sm_act[(c0 + c) * BM_PAD + r0 + r] = wb[c] * da;\n"
                 f"      }}\n"
                 f"    }}\n"
                 f"    // Reduce dot_r across NT_N threads sharing tm_id using sm_w0 as scratch.\n"
@@ -819,7 +825,7 @@ __global__ void __launch_bounds__((BM / TM) * ({H} / 4)) {small_kname}(
     # -------------------------------------------------------------------------
     v6_kname = f"{prefix}mlp_v6_layer"
     v6_kernel_tpl = f"""
-template <int BM, int BN, int BK, int TM, int TN, bool K_ALIGN4, int MODE, bool HAS_RES, bool SAVE_SKIP>
+template <int BM, int BN, int BK, int TM, int TN, bool K_ALIGN4, int MODE, bool HAS_RES, bool SAVE_SKIP, int ACT_KIND = 0>
 __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
     int M, int N, int N_pad, int K,
     const float* __restrict__ A,
@@ -1042,10 +1048,26 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {{
               const float z = acc[r][c4 * 4 + i];
-              const float s = __fdividef(1.0f, 1.0f + __expf(-z));
-              const float y = z * s;
+              float y, da;
+              if constexpr (ACT_KIND == 0) {{
+                const float s = __fdividef(1.0f, 1.0f + __expf(-z));
+                y = z * s;
+                da = fmaf(y, 1.0f - s, s);
+              }} else if constexpr (ACT_KIND == 1) {{
+                y = tanhf(z);
+                da = fmaf(-y, y, 1.0f);
+              }} else if constexpr (ACT_KIND == 2) {{
+                y = __fdividef(1.0f, 1.0f + __expf(-z));
+                da = y * (1.0f - y);
+              }} else if constexpr (ACT_KIND == 3) {{
+                y = (z > 0.0f) ? z : 0.0f;
+                da = (z > 0.0f) ? 1.0f : 0.0f;
+              }} else {{
+                y = (z >= 0.0f) ? z : 0.0f;
+                da = (z >= 0.0f) ? 1.0f : 0.0f;
+              }}
               yv[i] = (MODE == 1 && HAS_RES) ? (y + res_a[i]) : y;
-              dv[i] = fmaf(y, 1.0f - s, s);
+              dv[i] = da;
             }}
             *reinterpret_cast<float4*>(C_out + static_cast<size_t>(gm) * N + gn) = make_float4(yv[0], yv[1], yv[2], yv[3]);
             *reinterpret_cast<float4*>(ds_inout + static_cast<size_t>(gm) * N + gn) = make_float4(dv[0], dv[1], dv[2], dv[3]);
@@ -1081,11 +1103,27 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {{
               const float z = acc[r][c4 * 4 + i];
-              const float s = __fdividef(1.0f, 1.0f + __expf(-z));
-              const float y = z * s;
+              float y, da;
+              if constexpr (ACT_KIND == 0) {{
+                const float s = __fdividef(1.0f, 1.0f + __expf(-z));
+                y = z * s;
+                da = fmaf(y, 1.0f - s, s);
+              }} else if constexpr (ACT_KIND == 1) {{
+                y = tanhf(z);
+                da = fmaf(-y, y, 1.0f);
+              }} else if constexpr (ACT_KIND == 2) {{
+                y = __fdividef(1.0f, 1.0f + __expf(-z));
+                da = y * (1.0f - y);
+              }} else if constexpr (ACT_KIND == 3) {{
+                y = (z > 0.0f) ? z : 0.0f;
+                da = (z > 0.0f) ? 1.0f : 0.0f;
+              }} else {{
+                y = (z >= 0.0f) ? z : 0.0f;
+                da = (z >= 0.0f) ? 1.0f : 0.0f;
+              }}
               const float h = HAS_RES ? (y + res_a[i]) : y;
               dot = fmaf(h, wo[c4 * 4 + i], dot);
-              dzv[i] = wb[c4 * 4 + i] * fmaf(y, 1.0f - s, s);
+              dzv[i] = wb[c4 * 4 + i] * da;
             }}
             *reinterpret_cast<float4*>(C_out + static_cast<size_t>(gm) * N + gn) = make_float4(dzv[0], dzv[1], dzv[2], dzv[3]);
           }}
@@ -1313,15 +1351,21 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                         f"      const float m1 = (c_base1 + i < {H}) ? 1.0f : 0.0f;\n"
                     )
                     ov0_e = f"m0 * (y0{r0_add})"
-                    ds0_e = "m0 * fmaf(y0, 1.0f - s0, s0)"
+                    ds0_e = "m0 * da0"
                     ov1_e = f"m1 * (y1{r1_add})"
-                    ds1_e = "m1 * fmaf(y1, 1.0f - s1, s1)"
+                    ds1_e = "m1 * da1"
                 else:
                     pad_m_decl = ""
                     ov0_e = f"y0{r0_add}"
-                    ds0_e = "fmaf(y0, 1.0f - s0, s0)"
+                    ds0_e = "da0"
                     ov1_e = f"y1{r1_add}"
-                    ds1_e = "fmaf(y1, 1.0f - s1, s1)"
+                    ds1_e = "da1"
+                act_lf0 = emit_mlp_act_cuda_expr(
+                    ly.activation, "z0", "y0", "da0", indent="        "
+                )
+                act_lf1 = emit_mlp_act_cuda_expr(
+                    ly.activation, "z1", "y1", "da1", indent="        "
+                )
                 lf_fwd_blocks.append(
                     f"    float* __restrict__ ds_g = DS_IN_HBM ? (ds_scratch + {l_idx}ULL * ds_stride) : nullptr;\n"
                     f"    #pragma unroll\n"
@@ -1332,13 +1376,11 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                     f"      #pragma unroll\n"
                     f"      for (int r = 0; r < TM; ++r) {{\n"
                     f"        const float z0 = acc[r][i];\n"
-                    f"        const float s0 = __fdividef(1.0f, 1.0f + __expf(-z0));\n"
-                    f"        const float y0 = z0 * s0;\n"
+                    f"{act_lf0}"
                     f"        ov0[r] = {ov0_e};\n"
                     f"        const float ds0 = {ds0_e};\n"
                     f"        const float z1 = acc[r][4 + i];\n"
-                    f"        const float s1 = __fdividef(1.0f, 1.0f + __expf(-z1));\n"
-                    f"        const float y1 = z1 * s1;\n"
+                    f"{act_lf1}"
                     f"        ov1[r] = {ov1_e};\n"
                     f"        const float ds1 = {ds1_e};\n"
                     f"        if constexpr (!DS_IN_HBM) {{\n"
@@ -1388,6 +1430,12 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                 )
                 r0_add = " + pv0[r]" if ly.has_residual else ""
                 r1_add = " + pv1[r]" if ly.has_residual else ""
+                act_lf0 = emit_mlp_act_cuda_expr(
+                    ly.activation, "z0", "y0", "da0", indent="        "
+                )
+                act_lf1 = emit_mlp_act_cuda_expr(
+                    ly.activation, "z1", "y1", "da1", indent="        "
+                )
                 lf_fwd_blocks.append(
                     _lf_load_vec4_pair("wo_p", wout_off, "wo0", "wo1")
                     + _lf_load_vec4_pair("wb_p", wbwd_off, "wb0", "wb1")
@@ -1404,15 +1452,13 @@ __global__ void __launch_bounds__((BM / TM) * (BN / TN)) {v6_kname}(
                     f"      #pragma unroll\n"
                     f"      for (int r = 0; r < TM; ++r) {{\n"
                     f"        const float z0 = acc[r][i];\n"
-                    f"        const float s0 = __fdividef(1.0f, 1.0f + __expf(-z0));\n"
-                    f"        const float y0 = z0 * s0;\n"
+                    f"{act_lf0}"
                     f"        dot_r[r] = fmaf(y0{r0_add}, wo[i], dot_r[r]);\n"
-                    f"        dz0[r] = wb[i] * fmaf(y0, 1.0f - s0, s0);\n"
+                    f"        dz0[r] = wb[i] * da0;\n"
                     f"        const float z1 = acc[r][4 + i];\n"
-                    f"        const float s1 = __fdividef(1.0f, 1.0f + __expf(-z1));\n"
-                    f"        const float y1 = z1 * s1;\n"
+                    f"{act_lf1}"
                     f"        dot_r[r] = fmaf(y1{r1_add}, wo[4 + i], dot_r[r]);\n"
-                    f"        dz1[r] = wb[4 + i] * fmaf(y1, 1.0f - s1, s1);\n"
+                    f"        dz1[r] = wb[4 + i] * da1;\n"
                     f"      }}\n"
                     f"      *reinterpret_cast<float4*>(&sm_act[(c_base0 + i) * BM + sm_r0_0]) = make_float4(dz0[0], dz0[1], dz0[2], dz0[3]);\n"
                     f"      *reinterpret_cast<float4*>(&sm_act[(c_base1 + i) * BM + sm_r0_1]) = make_float4(dz1[0], dz1[1], dz1[2], dz1[3]);\n"
@@ -1971,15 +2017,16 @@ __global__ void __launch_bounds__((BM / (TM * 4)) * {lf_n_warps_n} * 32, MIN_BLK
             b_p = f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[ly.bias_step]}ULL)"
             out_buf = "buf_h0" if cur_buf_idx == 0 else "buf_h1"
             res_str = "true" if ly.has_residual else "false"
+            act_id = ACTIVATION_KIND_IDS[ly.activation]
             if l_idx == 0:
                 lines.append(
-                    f"        {v6_kname}<64, {bn}, 16, 8, 8, {k_align4}, 0, false, false><<<grid_h, {thr}, 0, stream>>>("
+                    f"        {v6_kname}<64, {bn}, 16, 8, 8, {k_align4}, 0, false, false, {act_id}><<<grid_h, {thr}, 0, stream>>>("
                     f"static_cast<int>(n_nodes), {H}, {H}, {ly.in_width}, {cur_in}, {w_p}, {b_p}, nullptr, "
                     f"{out_buf}, buf_ds0, nullptr, 0.0f, nullptr, nullptr, nullptr);"
                 )
             elif not is_last:
                 lines.append(
-                    f"        {v6_kname}<64, {bn}, 16, 8, 8, true, 1, {res_str}, false><<<grid_h, {thr}, 0, stream>>>("
+                    f"        {v6_kname}<64, {bn}, 16, 8, 8, true, 1, {res_str}, false, {act_id}><<<grid_h, {thr}, 0, stream>>>("
                     f"static_cast<int>(n_nodes), {H}, {H}, {H}, {cur_in}, {w_p}, {b_p}, {cur_in}, "
                     f"{out_buf}, buf_ds{l_idx}, nullptr, 0.0f, nullptr, nullptr, nullptr);"
                 )
@@ -2010,7 +2057,7 @@ __global__ void __launch_bounds__((BM / (TM * 4)) * {lf_n_warps_n} * 32, MIN_BLK
                     "ctx->mlp_b_out_host" if match.b_out_step is not None else "0.0f"
                 )
                 lines.append(
-                    f"        {v6_kname}<64, {bn}, 16, 8, 8, true, 2, {res_str}, false><<<grid_h, {thr}, 0, stream>>>("
+                    f"        {v6_kname}<64, {bn}, 16, 8, 8, true, 2, {res_str}, false, {act_id}><<<grid_h, {thr}, 0, stream>>>("
                     f"static_cast<int>(n_nodes), {H}, {H}, {H}, {cur_in}, {w_p}, {b_p}, {cur_in}, "
                     f"{out_buf}, {wbwd_p}, {wout_p}, {bout_host}, {eb_arg}, {ea_arg}, {et_arg});"
                 )

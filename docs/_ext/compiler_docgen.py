@@ -39,6 +39,11 @@ _POLICY_ROLE = {
     "opt-in": ":badge-optin:`opt-in`",
 }
 
+_SCOPE_ROLE = {
+    "general": ":badge-general:`general`",
+    "domain-pattern": ":badge-domain:`domain-pattern`",
+}
+
 _BADGE_CLASSES = {
     "badge-exact": "gc-badge gc-badge-exact",
     "badge-algebraic": "gc-badge gc-badge-algebraic",
@@ -46,6 +51,8 @@ _BADGE_CLASSES = {
     "badge-default": "gc-badge gc-badge-default",
     "badge-backend": "gc-badge gc-badge-backend",
     "badge-optin": "gc-badge gc-badge-optin",
+    "badge-general": "gc-badge gc-badge-general",
+    "badge-domain": "gc-badge gc-badge-domain",
 }
 
 _GENERATED_HEADER = (
@@ -109,6 +116,7 @@ def _render_rule_page(rule: OptimizationRule, category_title: str) -> str:
         f":Pass / Stage: ``{rule.pass_name}``",
         f":Semantics: {_SEMANTICS_ROLE[rule.semantics]}",
         f":Activation: {_POLICY_ROLE[rule.default_policy]}",
+        f":Scope: {_SCOPE_ROLE[rule.scope]}",
         f":Backends: {backends_text}",
         f":Implementation: {source_display}",
         "",
@@ -154,6 +162,8 @@ def _render_rules_index() -> str:
     n_exact = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "bit-exact")
     n_alg = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "algebraic")
     n_sched = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "schedule")
+    n_general = sum(1 for r in OPTIMIZATION_RULES if r.scope == "general")
+    n_domain = sum(1 for r in OPTIMIZATION_RULES if r.scope == "domain-pattern")
 
     lines: list[str] = [
         _GENERATED_HEADER,
@@ -180,6 +190,11 @@ def _render_rules_index() -> str:
         f"- {_POLICY_ROLE['backend-default']}: Enabled by default in ``prepare_for_backend()`` or ``compile_dynamic_program()``.",
         f"- {_POLICY_ROLE['opt-in']}: Requires an explicit flag, policy, or standalone pass call.",
         "",
+        "**Scope legend:**",
+        "",
+        f"- {_SCOPE_ROLE['general']} (**{n_general} rules**): Domain-neutral tensor, AD, memory, or lowering rules applicable to arbitrary workloads.",
+        f"- {_SCOPE_ROLE['domain-pattern']} (**{n_domain} rules**): Structural IR pattern matchers targeting specialized scientific / geometric message-passing topologies (fail-closed on unrelated graphs).",
+        "",
         ".. tip::",
         "",
         "   You can inspect this same rule catalog programmatically from Python:",
@@ -204,13 +219,14 @@ def _render_rules_index() -> str:
         lines.append("")
         lines.append(".. list-table::")
         lines.append("   :header-rows: 1")
-        lines.append("   :widths: 10 24 14 14 38")
+        lines.append("   :widths: 9 22 12 13 12 32")
         lines.append("   :class: gc-rules-table")
         lines.append("")
         lines.append("   * - Code")
         lines.append("     - Name")
         lines.append("     - Semantics")
         lines.append("     - Activation")
+        lines.append("     - Scope")
         lines.append("     - Summary")
 
         for rule in cat_rules:
@@ -220,6 +236,7 @@ def _render_rules_index() -> str:
             lines.append(f"     - ``{rule.name}``")
             lines.append(f"     - {_SEMANTICS_ROLE[rule.semantics]}")
             lines.append(f"     - {_POLICY_ROLE[rule.default_policy]}")
+            lines.append(f"     - {_SCOPE_ROLE[rule.scope]}")
             lines.append(f"     - {rule.summary}")
 
         lines.append("")

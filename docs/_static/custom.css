@@ -50,6 +50,19 @@
   border: 1px solid #cbd5e1;
 }
 
+/* Scope badges */
+.gc-badge-general {
+  background-color: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #6ee7b7;
+}
+
+.gc-badge-domain {
+  background-color: #fff7ed;
+  color: #9a3412;
+  border: 1px solid #fdba74;
+}
+
 /* Dark theme overrides for pydata-sphinx-theme */
 html[data-theme="dark"] .gc-badge-exact {
   background-color: #14532d;
@@ -87,6 +100,18 @@ html[data-theme="dark"] .gc-badge-optin {
   border-color: #475569;
 }
 
+html[data-theme="dark"] .gc-badge-general {
+  background-color: #064e3b;
+  color: #a7f3d0;
+  border-color: #10b981;
+}
+
+html[data-theme="dark"] .gc-badge-domain {
+  background-color: #7c2d12;
+  color: #fed7aa;
+  border-color: #f97316;
+}
+
 /* Compact rule overview tables */
 .gc-rules-table td,
 .gc-rules-table th {
@@ -98,7 +123,9 @@ html[data-theme="dark"] .gc-badge-optin {
 .gc-rules-table th:nth-child(3),
 .gc-rules-table td:nth-child(3),
 .gc-rules-table th:nth-child(4),
-.gc-rules-table td:nth-child(4) {
+.gc-rules-table td:nth-child(4),
+.gc-rules-table th:nth-child(5),
+.gc-rules-table td:nth-child(5) {
   white-space: nowrap;
 }
 

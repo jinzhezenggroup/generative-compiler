@@ -37,6 +37,8 @@ from .affine_passes import (
     CooperativeReductionSpec,
     EpilogueSplitSpec,
     MatrixTileSpec,
+    PanelAdjointTileGroup,
+    PanelAdjointTileSpec,
     plan_affine_schedule,
 )
 from .batch_schedule import (
@@ -224,7 +226,14 @@ from .math_ir import (
     optimize_math_program,
     optimize_tensor_math,
 )
-from .optimize import PASSES, optimize, prepare_for_backend, rewrite
+from .optimize import (
+    PASSES,
+    fold_static_weight_subgraphs,
+    optimize,
+    prepare_for_backend,
+    prune_ad_zero_branches,
+    rewrite,
+)
 from .packed_symmetric import (
     PackedSymmetricSpec,
     build_pack_symmetric_program,
@@ -695,6 +704,8 @@ __all__ = [
     "NodeComplexity",
     "PackedLayout",
     "PackedSymmetricSpec",
+    "PanelAdjointTileGroup",
+    "PanelAdjointTileSpec",
     "PrecisionDirective",
     "PrecisionSchedule",
     "Program",
@@ -766,6 +777,7 @@ __all__ = [
     "exp",
     "fft",
     "fock_composition_program",
+    "fold_static_weight_subgraphs",
     "gather",
     "grouped_einsum",
     "hellmann_feynman_derivative",
@@ -837,6 +849,7 @@ __all__ = [
     "prng_normal",
     "prng_uniform",
     "prepare_for_backend",
+    "prune_ad_zero_branches",
     "ragged_axis_from_segment_sizes",
     "real_part",
     "reassociate_einsums",

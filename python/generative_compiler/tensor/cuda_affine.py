@@ -599,7 +599,12 @@ def emit_affine_cuda(
     any_ao_tiles = any(plan.ao_tiles for plan in plans.values())
 
     if any_ao_tiles:
-        from .cuda_ao_adjoint_tile import AoAdjointTile, emit_ao_tile_support
+        from .cuda_panel_adjoint_tile import (
+            PanelAdjointTile as AoAdjointTile,
+        )
+        from .cuda_panel_adjoint_tile import (
+            emit_panel_adjoint_tile_support as emit_ao_tile_support,
+        )
 
     fields = sorted(set(extents.values()))
     text = [

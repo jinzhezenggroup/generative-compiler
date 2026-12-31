@@ -24,6 +24,7 @@ from dataclasses import dataclass
 
 SemanticsKind = typing.Literal["bit-exact", "algebraic", "schedule"]
 DefaultPolicy = typing.Literal["default", "backend-default", "opt-in"]
+RuleScope = typing.Literal["general", "domain-pattern"]
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,12 @@ class OptimizationRule:
         example_after: Concise after-optimization snippet or IR sketch.
         controls: How users enable, disable, or bisect this rule.
         related: Optional tuple of related rule codes.
+        scope: Generality classification of the matched pattern:
+            ``"general"`` (domain-neutral tensor/AD/schedule optimization
+            applicable to arbitrary workloads) or ``"domain-pattern"``
+            (structural IR pattern matcher targeting specialized scientific /
+            geometric message-passing topologies while failing closed on
+            unrelated graphs).
     """
 
     code: str
@@ -95,6 +102,7 @@ class OptimizationRule:
     example_after: str
     controls: str
     related: tuple[str, ...] = ()
+    scope: RuleScope = "general"
 
     @property
     def module_path(self) -> str:
@@ -884,11 +892,11 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         code="ALG009",
         name="ad-zero-branch-pruning",
         category="ALG",
-        pass_name="_prune_ad_zero_branches",
+        pass_name="prune_ad_zero_branches",
         semantics="algebraic",
         default_policy="backend-default",
         backends=("all",),
-        source="generative_compiler.mlip.array_api_trace:_prune_ad_zero_branches",
+        source="generative_compiler.tensor.optimize:prune_ad_zero_branches",
         summary="Eliminate dead AD zero branches created by ``_zero_like`` ``add(x, x, (0, 0))``.",
         what_it_does=(
             "Originates zero markers exclusively from ``add`` terms with exact "
@@ -916,8 +924,8 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "Applied automatically by PyTorch FX AD builders "
             "(``build_energy_force_program``, ``build_ef_training_program``, "
             "and higher-order AD builders) and "
-            "MLIP tracing pipelines; also directly callable via "
-            "``generative_compiler.mlip._prune_ad_zero_branches``."
+            "Array API tracing pipelines; directly callable via "
+            "``generative_compiler.tensor.optimize.prune_ad_zero_branches``."
         ),
         related=("OPT001", "ALG010"),
     ),
@@ -929,7 +937,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         semantics="algebraic",
         default_policy="opt-in",
         backends=("cpu", "cuda", "webgpu"),
-        source="generative_compiler.mlip.array_api_trace:fold_static_weight_subgraphs",
+        source="generative_compiler.tensor.optimize:fold_static_weight_subgraphs",
         summary="Precompute maximal subgraphs depending solely on static constants and model weights.",
         what_it_does=(
             "Identifies maximal subgraphs whose ancestors are exclusively static "
@@ -938,26 +946,29 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "weight input stored directly in ``weights.bin``."
         ),
         why_it_helps=(
-            "Eliminates repeated runtime evaluation of static type-embedding, "
-            "FiLM, and pair-parameter tables on every MD step or inference call "
-            "across all traced models without model-specific code."
+            "Eliminates repeated runtime evaluation of static embedding, "
+            "FiLM, and parameter-projection tables on every execution step "
+            "across arbitrary models without model-specific frontend code."
         ),
         safety_and_invariants=(
             "Never folds ``broadcast`` or uniform-position ``gather`` nodes "
-            "because dynamic shape propagation may upgrade them to dynamic ``N`` "
-            "or ``E`` axes. Restricted to floating-point boundaries."
+            "because dynamic shape propagation may upgrade them to runtime "
+            "symbolic axes. Inputs named in ``exclude_names`` or marked "
+            "``differentiable=True`` (and any subgraph transitively depending "
+            "on them) are excluded so trainable parameters remain live runtime "
+            "inputs. Restricted to floating-point boundaries."
         ),
         example_before=(
             "# Evaluated every step at runtime:\n"
-            "pair_table = mlp(static_type_embed, static_pair_weights)"
+            "proj_table = mlp(static_embed, static_weights)"
         ),
         example_after=(
             "# Precomputed once at compile time and serialized in weights.bin:\n"
-            "pair_table = input_tensor('folded_weight_0', ...)"
+            "proj_table = input_tensor('w_folded_0', ...)"
         ),
         controls=(
-            "Invoked via ``fold_static_weight_subgraphs(program, weight_feeds)`` "
-            "and automatically enabled during MLIP CUDA/WASM export."
+            "Invoked via ``generative_compiler.tensor.optimize.fold_static_weight_subgraphs(program, weight_feeds)`` "
+            "and automatically enabled during AOT bundle export."
         ),
         related=("OPT008", "MEM007"),
     ),
@@ -1084,7 +1095,8 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         what_it_does=(
             "Stage 4 of ``plan_affine_schedule``: selects eligible 2D matrix "
             "contractions for bank-conflict-padded ``(T, T + 1)`` shared-memory "
-            "tiling, selects AO adjoint tiles, and selects 1D/scalar reductions "
+            "tiling, selects batched matrix-panel adjoint tiles "
+            "(``PanelAdjointTileSpec``), and selects 1D/scalar reductions "
             "for power-of-two block-cooperative reduction under explicit "
             "``AffineTargetConfig`` shared-memory limits."
         ),
@@ -1163,13 +1175,14 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         default_policy="opt-in",
         backends=("cuda",),
         source="generative_compiler.tensor.affine_passes:_pass_register_and_tile_split_plan",
-        summary="Split interleaved epilogues and AO adjoint tile groups under register budgets.",
+        summary="Split interleaved epilogues and batched matrix-panel adjoint tile groups under register budgets.",
         what_it_does=(
             "Stage 6 of ``plan_affine_schedule``: computes the maximum concurrent "
             "FP64 accumulators permitted by ``AffineTargetConfig`` "
             "(``max_registers_per_thread``, ``base_registers_per_thread``, "
             "``registers_per_accumulator``) and partitions oversized interleaved "
-            "epilogue loops and AO adjoint tile launches into register-safe groups."
+            "epilogue loops and batched matrix-panel adjoint tile launches "
+            "(``PanelAdjointTileGroup``) into register-safe groups."
         ),
         why_it_helps=(
             "Prevents local-memory register spilling in multi-accumulator fused "
@@ -1435,6 +1448,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "toggle via ``enable_csr_edge_fusion=True/False``."
         ),
         related=("FUS004", "FUS006", "FUS007"),
+        scope="domain-pattern",
     ),
     OptimizationRule(
         code="FUS006",
@@ -1471,6 +1485,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "dynamic CUDA emitter."
         ),
         related=("FUS005", "FUS007"),
+        scope="domain-pattern",
     ),
     OptimizationRule(
         code="FUS007",
@@ -1508,6 +1523,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "single pure-edge BSS region matches."
         ),
         related=("FUS005", "FUS006"),
+        scope="domain-pattern",
     ),
     OptimizationRule(
         code="FUS008",
@@ -1518,16 +1534,17 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         default_policy="backend-default",
         backends=("cuda",),
         source="generative_compiler.tensor.cuda_dynamic_mlp_fusion:match_fused_fp32_mlp_chain",
-        summary="Fuse multi-layer SiLU residual MLP forward + reverse-AD backward chains.",
+        summary="Fuse multi-layer residual MLP forward + reverse-AD backward chains across SiLU/Tanh/Sigmoid/ReLU.",
         what_it_does=(
-            "Detects per-node multi-layer SiLU residual MLP chains followed by "
-            "a scalar linear head (and optional FP64 energy bias/sum) paired "
-            "with their exact reverse-AD backward chain, emitting:\n\n"
+            "Detects per-node multi-layer residual MLP chains using pointwise "
+            "activations (``silu``, ``tanh``, ``sigmoid``, ``relu``, ``relu_ge``; "
+            "including mixed per-layer activations) followed by a scalar linear "
+            "head (and optional per-row FP64 bias/sum) paired with their exact "
+            "reverse-AD backward chain, emitting:\n\n"
             "- **Small-N (``N <= 1536``)**: ONE fully fused ``cp.async`` "
             "double-buffered SMEM kernel with zero intermediate HBM traffic.\n"
-            "- **Large-N (``N > 1536``)**: ``2L`` warp-tiled 8x8 outer-product "
-            "kernels with fused bias/SiLU/dSiLU/residual/head/energy-reduction "
-            "epilogues (FP32 strict IEEE and FP16 variants)."
+            "- **Large-N (``N > 1536``)**: fused-epilogue warp-tiled / Tensor "
+            "Core MMA kernels across FP32, FP16, BF16, and FP8 regimes."
         ),
         why_it_helps=(
             "Eliminates launch overhead and intermediate activation/gradient "
@@ -1535,19 +1552,21 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "compute throughput on modern GPUs."
         ),
         safety_and_invariants=(
-            "Matches exact forward+backward SiLU and residual topology, pre-transposes "
-            "static ``W_l^T`` at load time, and preserves FP64 per-atom energy "
-            "bias and total energy summation precision."
+            "Matches exact forward+backward activation (preserving exact "
+            "``>`` vs ``>=`` ReLU tie policies at zero) and residual topology, "
+            "pre-transposes static ``W_l^T`` at load time, and preserves FP64 "
+            "per-row bias and total reduction precision."
         ),
         example_before=(
-            "# Separate GEMM + bias + SiLU + residual + dSiLU + backward GEMM kernels"
+            "# Separate GEMM + bias + act(silu/tanh/sigmoid/relu) + residual + dact + backward GEMM kernels"
         ),
         example_after=(
-            "# 1 fused SMEM kernel (small N) or 2L fused-epilogue tiled GEMMs (large N)"
+            "# 1 fused SMEM kernel (small N) or fused-epilogue tiled/TC GEMMs (large N)"
         ),
         controls=(
             "Enabled automatically in the dynamic CUDA emitter when matching "
-            "residual MLP chains are present (with ``gemm_precision='fp32'`` or ``'fp16'``)."
+            "residual MLP chains are present (across ``gemm_precision='fp32'``, "
+            "``'fp16'``, ``'bf16'``, or ``'fp8'``)."
         ),
         related=("FUS004", "LOW001"),
     ),
@@ -2561,8 +2580,9 @@ def list_rules(
     category: str | None = None,
     semantics: SemanticsKind | None = None,
     backend: str | None = None,
+    scope: RuleScope | None = None,
 ) -> tuple[OptimizationRule, ...]:
-    """Filter optimization rules by category, semantics contract, and/or backend."""
+    """Filter optimization rules by category, semantics, backend, and/or scope."""
     selected = rules_by_category(category)
     if semantics is not None:
         selected = tuple(rule for rule in selected if rule.semantics == semantics)
@@ -2572,6 +2592,8 @@ def list_rules(
             for rule in selected
             if "all" in rule.backends or backend in rule.backends
         )
+    if scope is not None:
+        selected = tuple(rule for rule in selected if rule.scope == scope)
     return selected
 
 
@@ -2581,6 +2603,7 @@ __all__ = [
     "DefaultPolicy",
     "OptimizationRule",
     "RuleCategory",
+    "RuleScope",
     "SemanticsKind",
     "get_category",
     "get_rule",
