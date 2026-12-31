@@ -2189,3 +2189,77 @@ def test_pr124_vectorized_bcast_a_1barrier_rgg_warp_ballot_seg_and_launch_bounds
     # (4) Target-derived NodeLocal launch_bounds (no hardcoded <=4 ? 4 : 2)
     assert "(kNodesPerBlk <= 4 ? 4 : 2)" not in src
     assert "(kNodesPerBlk == 1 ? 4 : 4)" in src or "(kNodesPerBlk == 1 ? 4 : 8)" in src
+
+
+def test_pr125_nodelocal_ext_reg_arrays_vec_preload_and_zpad_scatter() -> None:
+    """Verify PR #125 general optimizations:
+    1) Lane-aligned (M, 32) register-array promotion extended to concat/outer-reduce
+       intermediates and external contraction inputs (`staged_reg_inputs`).
+    2) Vectorized LDG.128 (float4 / uint4) wide SMEM preloads in NodeLocal.
+    3) Vectorized hoisted-branch zero-pad scatter fast path in `step_gen`.
+    """
+    from generative_compiler.tensor.ir import (
+        add,
+        broadcast,
+        concat,
+        einsum,
+        multiply,
+        reduce_sum,
+        scatter_add,
+        tanh,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    # (1) External (4, 32) operand reused by two Path-B einsums + concat + outer reduce.
+    x_a = tr.register_input("x_a", (32, 5, 4), dtype="float32")
+    x_b = tr.register_input("x_b", (32, 4, 32), dtype="float32")
+    x_c = tr.register_input("x_c", (32, 2, 32), dtype="float32")
+    mm_out = einsum("emk,ekc->emc", x_a.node, x_b.node)  # (E, 5, 32)
+    mm_out2 = einsum("emk,ekc->emc", tanh(x_a.node), x_b.node)  # (E, 5, 32)
+    ax7 = Index("cat_ax7", IndexSpace("_array_extent_7", "matrix", 7))
+    cat_out = concat((add(tanh(mm_out), mm_out2), tanh(x_c.node)), 1, ax7)  # (E, 7, 32)
+    red_out = add(
+        reduce_sum(multiply(cat_out, cat_out), (1,)),
+        reduce_sum(tanh(cat_out), (1,)),
+    )  # (E, 32) outer-axis reduce consuming materialized (7, 32) concat
+    # (2) Wide (E, 16, 16) = 256-wide tensor contracted twice in reduce -> vectorized LDG.128 preload.
+    m256 = tr.register_input("m256", (32, 16, 16), dtype="float32")
+    v16 = tr.register_input("v16", (32, 16), dtype="float32")
+    v16_row = broadcast(v16.node, m256.node.spec.indices, (0, 1))
+    v16_col = broadcast(v16.node, m256.node.spec.indices, (0, 2))
+    l_dot = reduce_sum(multiply(m256.node, v16_row), (1,))
+    r_dot = reduce_sum(multiply(m256.node, v16_col), (2,))
+    lr_out = add(l_dot, r_dot)
+    # (3) Standalone contiguous zero-pad scatter_add (N, 1, 32) -> (N, 3, 32) -> hoisted float4/uint2 path.
+    s_in = tr.register_input("s_in", (16, 1, 32), dtype="float32")
+    ax3 = Index("sc_ax3", IndexSpace("_array_extent_3", "matrix", 3))
+    sc_pad = scatter_add(s_in.node, 1, (0,), ax3)
+    prog = Program(
+        {"cat_out": cat_out, "red_out": red_out, "lr_out": lr_out, "sc_pad": sc_pad}
+    )
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={
+            "x_a": {0: "E"},
+            "x_b": {0: "E"},
+            "x_c": {0: "E"},
+            "m256": {0: "E"},
+            "v16": {0: "E"},
+            "s_in": {0: "N"},
+        },
+        symbol_order=("N", "E"),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tp125_",
+    )
+    src = bundle.cuda_source
+    # (1) External (4, 32) input and (7, 32) concat promoted into per-lane register arrays.
+    assert "[4] = {};" in src
+    assert "[7] = {};" in src
+    # (2) Vectorized LDG.128 preload for 256-wide staged SMEM input.
+    assert "const float4 _f4 = __ldg(reinterpret_cast<const float4*>" in src
+    # (3) Hoisted-branch vectorized zero-pad scatter kernel in step_gen.
+    assert "make_float4(0.0f, 0.0f, 0.0f, 0.0f)" in src
+    assert "const int64_t src_idx4 =" in src

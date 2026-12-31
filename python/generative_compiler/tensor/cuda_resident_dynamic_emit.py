@@ -10061,6 +10061,9 @@ __global__ void __launch_bounds__(256) {kname}(
             step_direct_or_virt_consumers: dict[int, list[tuple[int, bool, bool]]] = {
                 s_c: [] for s_c in active_eval_steps if s_c in reg.smem_offsets
             }
+            ext_direct_or_virt_consumers: dict[int, list[tuple[int, bool, bool]]] = {
+                e_c: [] for e_c in ext_in_steps if not plan.steps[e_c].virtual
+            }
             _LANE_PRES_OPS = _LANE_REG_POINTWISE_OPS | {
                 "reshape",
                 "cast",
@@ -10077,6 +10080,37 @@ __global__ void __launch_bounds__(256) {kname}(
                     in_sh[int(ax)].is_static and in_sh[int(ax)].factor == 1
                     for ax in axes_r
                 )
+
+            def _is_outer32_reduce(st_idx: int) -> bool:
+                """True if reduce preserves inner-32 lane alignment with unrolled outer loop."""
+                nd_r = plan.steps[st_idx].node
+                if (
+                    nd_r.op != "reduce"
+                    or not plan.steps[st_idx].inputs
+                    or nd_r.spec.dtype != "float32"
+                    or _accumulation_dtype(plan, st_idx) != "float32"
+                ):
+                    return False
+                out_w_r = int(_sym_product(sym_shapes[st_idx]).factor)
+                if out_w_r < 32 or (out_w_r % 32) != 0:
+                    return False
+                in_sh = sym_shapes[plan.steps[st_idx].inputs[0]]
+                axes_r = tuple(int(a) for a in nd_r.attrs.get("axes", ()))
+                if not axes_r:
+                    return False
+                red_p = 1
+                for ax in axes_r:
+                    if not in_sh[ax].is_static:
+                        return False
+                    red_p *= int(in_sh[ax].factor)
+                    tail_p = 1
+                    for d_t in in_sh[ax + 1 :]:
+                        if not d_t.is_static:
+                            return False
+                        tail_p *= int(d_t.factor)
+                    if (tail_p % 32) != 0:
+                        return False
+                return 1 <= red_p <= 16
 
             def _is_identity_view_step(st_idx: int) -> bool:
                 """Return True if virtual/alias step preserves exact flat lane index ``j``."""
@@ -10151,7 +10185,11 @@ __global__ void __launch_bounds__(256) {kname}(
                 u_op = plan.steps[u_c].node.op
                 u_w_c = int(_sym_product(sym_shapes[u_c]).factor)
                 u_pres = u_op in _LANE_PRES_OPS or _is_unit_extent_reduce(u_c)
-                u_l32 = u_pres and (u_w_c >= 32) and ((u_w_c % 32) == 0)
+                u_l32 = (
+                    (u_w_c >= 32)
+                    and ((u_w_c % 32) == 0)
+                    and (u_pres or _is_lane32_view_step(u_c) or _is_outer32_reduce(u_c))
+                )
                 stack_u: list[tuple[int, bool, bool]] = [(u_c, u_pres, u_l32)]
                 seen_u: set[tuple[int, bool, bool]] = set()
                 while stack_u:
@@ -10164,6 +10202,10 @@ __global__ void __launch_bounds__(256) {kname}(
                     ):
                         if ch_u in step_direct_or_virt_consumers:
                             step_direct_or_virt_consumers[ch_u].append(
+                                (u_c, pres_ok, l32_ok)
+                            )
+                        elif ch_u in ext_direct_or_virt_consumers:
+                            ext_direct_or_virt_consumers[ch_u].append(
                                 (u_c, pres_ok, l32_ok)
                             )
                         elif (
@@ -10439,7 +10481,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     continue
                 op_p = plan.steps[s_p].node.op
                 is_unit_red_p = _is_unit_extent_reduce(s_p)
-                if op_p == "reduce" and not is_unit_red_p:
+                is_outer32_red_p = _is_outer32_reduce(s_p)
+                if op_p == "reduce" and not (is_unit_red_p or is_outer32_red_p):
                     continue
                 w_p = int(_sym_product(sym_shapes[s_p]).factor)
                 cons_list = step_direct_or_virt_consumers.get(s_p, [])
@@ -10481,6 +10524,15 @@ __global__ void __launch_bounds__(256) {kname}(
                         > reg_budget_floats
                     ):
                         continue
+                    prod_ok_12 = (
+                        (op_p in _LANE_PRES_OPS)
+                        or _is_lane32_view_step(s_p)
+                        or op_p == "scatter_add"
+                        or is_unit_red_p
+                        or is_outer32_red_p
+                    )
+                    if not prod_ok_12:
+                        continue
                     if all(
                         (pres_ok and int(_sym_product(sym_shapes[u_c]).factor) == w_p)
                         or l32_ok
@@ -10509,7 +10561,10 @@ __global__ void __launch_bounds__(256) {kname}(
                         continue
                     prod_ok = (
                         (op_p in _LANE_PRES_OPS)
+                        or _is_lane32_view_step(s_p)
+                        or op_p == "scatter_add"
                         or is_unit_red_p
+                        or is_outer32_red_p
                         or _is_lane_aligned_mm_producer(s_p, need_rf)
                     )
                     if not prod_ok:
@@ -10772,6 +10827,7 @@ __global__ void __launch_bounds__(256) {kname}(
         # redundant uncoalesced HBM reads into L0 SMEM broadcasts within the current
         # occupancy tier's SMEM headroom (never reducing nodes_per_blk).
         staged_einsum_inputs: dict[int, int] = {}
+        staged_reg_inputs: list[tuple[int, int]] = []
         if has_inline_mma:
             est_nodes_per_blk = 16
             _max_r_st = max(sp.r_sub for sp in reg_mma_specs)
@@ -10949,6 +11005,49 @@ __global__ void __launch_bounds__(256) {kname}(
                     continue
                 if out_inner_st * red_prod_st <= ch_w:
                     continue
+                # Promote lane-aligned (M, 32) external contraction inputs directly
+                # into per-lane register arrays instead of SMEM + __syncwarp().
+                if (
+                    not has_inline_mma
+                    and prefer_w32
+                    and (ch_w % 32) == 0
+                    and 2 <= (ch_w // 32) <= 9
+                ):
+                    _need_ext_rf = ch_w // 32
+                    _cons_ext = ext_direct_or_virt_consumers.get(ch_st, [])
+                    if _cons_ext:
+                        _d_ext = max(_pos_of_reg[u_c] for u_c, _, _ in _cons_ext)
+                        if (
+                            _peak_with(_live_reg_iv, 0, _d_ext, _need_ext_rf)
+                            <= reg_budget_floats
+                            and (
+                                _need_ext_rf < 3
+                                or _peak_with(_live_mr_iv, 0, _d_ext, _need_ext_rf)
+                                <= multi_row_reg_budget
+                            )
+                            and all(
+                                (
+                                    pres_ok
+                                    and int(_sym_product(sym_shapes[u_c]).factor)
+                                    == ch_w
+                                )
+                                or l32_ok
+                                or _is_lane_aligned_mm_consumer(
+                                    u_c, ch_st, _need_ext_rf
+                                )
+                                for u_c, pres_ok, l32_ok in _cons_ext
+                            )
+                        ):
+                            nl_reg_promoted[ch_st] = ch_w
+                            _live_reg_iv.append((0, _d_ext, _need_ext_rf))
+                            if _need_ext_rf >= 3:
+                                _live_mr_iv.append((0, _d_ext, _need_ext_rf))
+                            nl_reg_decls.append(
+                                f"  float reg_s{ch_st}[{_need_ext_rf}] = {{}};"
+                            )
+                            nl_local_vars[ch_st] = f"reg_s{ch_st}[({{z}}) >> 5u]"
+                            staged_reg_inputs.append((ch_st, _need_ext_rf))
+                            continue
                 aligned_w = (ch_w + 3) & ~3
                 if (
                     stage_cursor + aligned_w
@@ -11219,6 +11318,25 @@ __global__ void __launch_bounds__(256) {kname}(
                 for _sid_vh in _vec_ext_steps[(_ms_h, _ws_h, _co_h, _wh)]:
                     nl_local_vars[_sid_vh] = _vn_vh
         body_lines: list[str] = []
+        if staged_reg_inputs:
+            for ch_sr, n_sr in staged_reg_inputs:
+                sl_sr = dyn_slot_id[ch_sr]
+                ch_w_sr = n_sr * 32
+                off_sr = (
+                    f"__ldg(dyn_offs + {sl_sr})"
+                    if eff_use_offs_ptr
+                    else f"dyn_off_{sl_sr}"
+                )
+                if ch_sr in fp16_dyn_steps:
+                    ld_sr = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_sr}) + static_cast<size_t>(node_i) * {ch_w_sr}ULL + (_r << 5u) + static_cast<unsigned int>(l_lane)))"
+                else:
+                    ld_sr = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_sr}) + static_cast<size_t>(node_i) * {ch_w_sr}ULL + (_r << 5u) + static_cast<unsigned int>(l_lane))"
+                body_lines.append(
+                    f"#pragma unroll\n"
+                    f"  for (unsigned int _r = 0u; _r < {n_sr}u; ++_r) {{\n"
+                    f"    reg_s{ch_sr}[_r] = {ld_sr};\n"
+                    f"  }}"
+                )
         if staged_einsum_inputs:
             if has_inline_mma:
                 body_lines.append(
@@ -11236,15 +11354,74 @@ __global__ void __launch_bounds__(256) {kname}(
                     if eff_use_offs_ptr
                     else f"dyn_off_{sl_st}"
                 )
-                if ch_st in fp16_dyn_steps:
-                    ld_st = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j))"
+                if (
+                    not has_inline_mma
+                    and node_w == 32
+                    and ch_st in fp16_dyn_steps
+                    and ch_w >= 256
+                    and (ch_w % 8) == 0
+                ):
+                    _lp2_to_f2 = (
+                        "__bfloat1622float2" if use_bf16_gemm else "__half22float2"
+                    )
+                    _lp2_ty = "__nv_bfloat162" if use_bf16_gemm else "__half2"
+                    body_lines.append(
+                        f"  for (unsigned int _v8 = static_cast<unsigned int>(l_lane) * 8u; _v8 < {ch_w}u; _v8 += 256u) {{\n"
+                        f"    const uint4 _u4 = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + _v8));\n"
+                        f"    const float2 _f0 = {_lp2_to_f2}(*reinterpret_cast<const {_lp2_ty}*>(&_u4.x));\n"
+                        f"    const float2 _f1 = {_lp2_to_f2}(*reinterpret_cast<const {_lp2_ty}*>(&_u4.y));\n"
+                        f"    const float2 _f2 = {_lp2_to_f2}(*reinterpret_cast<const {_lp2_ty}*>(&_u4.z));\n"
+                        f"    const float2 _f3 = {_lp2_to_f2}(*reinterpret_cast<const {_lp2_ty}*>(&_u4.w));\n"
+                        f"    sm_node[{st_off} + _v8 + 0u] = _f0.x; sm_node[{st_off} + _v8 + 1u] = _f0.y;\n"
+                        f"    sm_node[{st_off} + _v8 + 2u] = _f1.x; sm_node[{st_off} + _v8 + 3u] = _f1.y;\n"
+                        f"    sm_node[{st_off} + _v8 + 4u] = _f2.x; sm_node[{st_off} + _v8 + 5u] = _f2.y;\n"
+                        f"    sm_node[{st_off} + _v8 + 6u] = _f3.x; sm_node[{st_off} + _v8 + 7u] = _f3.y;\n"
+                        f"  }}"
+                    )
+                elif (
+                    not has_inline_mma
+                    and node_w == 32
+                    and ch_st in fp16_dyn_steps
+                    and ch_w >= 128
+                    and (ch_w % 4) == 0
+                ):
+                    _lp2_to_f2 = (
+                        "__bfloat1622float2" if use_bf16_gemm else "__half22float2"
+                    )
+                    _lp2_ty = "__nv_bfloat162" if use_bf16_gemm else "__half2"
+                    body_lines.append(
+                        f"  for (unsigned int _v4 = static_cast<unsigned int>(l_lane) * 4u; _v4 < {ch_w}u; _v4 += 128u) {{\n"
+                        f"    const uint2 _u2 = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + _v4));\n"
+                        f"    const float2 _f0 = {_lp2_to_f2}(*reinterpret_cast<const {_lp2_ty}*>(&_u2.x));\n"
+                        f"    const float2 _f1 = {_lp2_to_f2}(*reinterpret_cast<const {_lp2_ty}*>(&_u2.y));\n"
+                        f"    sm_node[{st_off} + _v4 + 0u] = _f0.x; sm_node[{st_off} + _v4 + 1u] = _f0.y;\n"
+                        f"    sm_node[{st_off} + _v4 + 2u] = _f1.x; sm_node[{st_off} + _v4 + 3u] = _f1.y;\n"
+                        f"  }}"
+                    )
+                elif (
+                    not has_inline_mma
+                    and node_w == 32
+                    and ch_st not in fp16_dyn_steps
+                    and ch_w >= 128
+                    and (ch_w % 4) == 0
+                ):
+                    body_lines.append(
+                        f"  for (unsigned int _v4 = static_cast<unsigned int>(l_lane) * 4u; _v4 < {ch_w}u; _v4 += 128u) {{\n"
+                        f"    const float4 _f4 = __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + _v4));\n"
+                        f"    sm_node[{st_off} + _v4 + 0u] = _f4.x; sm_node[{st_off} + _v4 + 1u] = _f4.y;\n"
+                        f"    sm_node[{st_off} + _v4 + 2u] = _f4.z; sm_node[{st_off} + _v4 + 3u] = _f4.w;\n"
+                        f"  }}"
+                    )
                 else:
-                    ld_st = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j)"
-                body_lines.append(
-                    f"  for (unsigned int j = static_cast<unsigned int>(l_lane); j < {ch_w}u; j += kNodeW) {{\n"
-                    f"    sm_node[{st_off} + j] = {ld_st};\n"
-                    f"  }}"
-                )
+                    if ch_st in fp16_dyn_steps:
+                        ld_st = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j))"
+                    else:
+                        ld_st = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j)"
+                    body_lines.append(
+                        f"  for (unsigned int j = static_cast<unsigned int>(l_lane); j < {ch_w}u; j += kNodeW) {{\n"
+                        f"    sm_node[{st_off} + j] = {ld_st};\n"
+                        f"  }}"
+                    )
             if has_inline_mma:
                 body_lines.append("      __syncwarp(node_mask);\n    }\n  }")
             else:
@@ -17321,7 +17498,112 @@ __global__ void __launch_bounds__(256) {kname_e}(
             and int(total_sym.factor) >= 32
             and (int(total_sym.factor) % 4) == 0
         )
-        if can_vec4_gen and can_row_decomp:
+        # Specialized vectorized uint2/float4 hoisted-branch path for contiguous
+        # injective static zero-pad scatters (e.g. padding a `(sym, M_in, W)`
+        # tensor into `(sym, M_out, W)` with `W % 4 == 0`), avoiding 4x scalar
+        # modulo/div and lowp<->fp32 round-trips on zero lanes.
+        _vec4_zpad_scatter: tuple[int, int, int, int, int, int, bool] | None = None
+        if (
+            can_vec4_gen
+            and step.node.op == "scatter_add"
+            and len(step.inputs) == 1
+            and i in dyn_slot_id
+            and dtype == "float32"
+            and lead_sym_g is not None
+            and _leading_sym_axis(sym_shapes[i], lead_sym_g) == 0
+            and all(d.is_static for d in sym_shapes[i][1:])
+        ):
+            _sc_src = step.inputs[0]
+            if (
+                not plan.steps[_sc_src].virtual
+                and _sc_src in dyn_slot_id
+                and (i in fp16_dyn_steps) == (_sc_src in fp16_dyn_steps)
+                and plan.steps[_sc_src].node.spec.dtype == "float32"
+                and _leading_sym_axis(sym_shapes[_sc_src], lead_sym_g) == 0
+                and all(d.is_static for d in sym_shapes[_sc_src][1:])
+                and len(sym_shapes[_sc_src]) == len(sym_shapes[i])
+            ):
+                _sc_ax = int(step.node.attrs["axis"])
+                _sc_idxs = tuple(int(v) for v in step.node.attrs["positions"])
+                if (
+                    _sc_ax >= 1
+                    and _sc_idxs
+                    and all(
+                        _sc_idxs[k] == _sc_idxs[0] + k for k in range(len(_sc_idxs))
+                    )
+                    and all(
+                        sym_shapes[_sc_src][ax] == sym_shapes[i][ax]
+                        for ax in range(len(sym_shapes[i]))
+                        if ax != _sc_ax
+                    )
+                ):
+                    _sc_tail = 1
+                    for _d_t in sym_shapes[i][_sc_ax + 1 :]:
+                        _sc_tail *= int(_d_t.factor)
+                    _sc_out_ax = int(sym_shapes[i][_sc_ax].factor)
+                    _sc_in_ax = int(sym_shapes[_sc_src][_sc_ax].factor)
+                    if (
+                        (_sc_tail % 4) == 0
+                        and _sc_in_ax == len(_sc_idxs)
+                        and 0 <= _sc_idxs[0]
+                        and _sc_idxs[0] + _sc_in_ax <= _sc_out_ax
+                    ):
+                        _sc_src_inner = int(_sym_product(sym_shapes[_sc_src]).factor)
+                        _vec4_zpad_scatter = (
+                            _sc_src,
+                            _sc_tail,
+                            _sc_out_ax,
+                            _sc_in_ax,
+                            _sc_idxs[0],
+                            _sc_src_inner,
+                            i in fp16_dyn_steps,
+                        )
+        if _vec4_zpad_scatter is not None:
+            (
+                _zs_src,
+                _zs_tail,
+                _zs_out_ax,
+                _zs_in_ax,
+                _zs_lo,
+                _zs_src_inner,
+                _zs_lp,
+            ) = _vec4_zpad_scatter
+            _zs_hi = _zs_lo + _zs_in_ax
+            _zs_block_out = _zs_out_ax * _zs_tail
+            _zs_block_in = _zs_in_ax * _zs_tail
+            _zs_vec_ty = "uint2" if _zs_lp else "float4"
+            _zs_el_ty = lowp_ty if _zs_lp else "float"
+            _zs_zero = (
+                "make_uint2(0u, 0u)"
+                if _zs_lp
+                else "make_float4(0.0f, 0.0f, 0.0f, 0.0f)"
+            )
+            _zs_dst_off = dyn_slot_id[i]
+            _zs_src_off = dyn_slot_id[_zs_src]
+            body_gen = (
+                f"  const int64_t idx4 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4LL;\n"
+                f"  if (idx4 >= count) return;\n"
+                f"  const int64_t blk_i = idx4 / {_zs_block_out}LL;\n"
+                f"  const int64_t blk_rem = idx4 - blk_i * {_zs_block_out}LL;\n"
+                f"  const unsigned int sc_t = static_cast<unsigned int>(blk_rem / {_zs_tail}LL);\n"
+                f"  {_zs_vec_ty} v_out = {_zs_zero};\n"
+                f"  if (sc_t >= {_zs_lo}u && sc_t < {_zs_hi}u) {{\n"
+                f"    const int64_t tail_off = blk_rem - static_cast<int64_t>(sc_t) * {_zs_tail}LL;\n"
+                f"    const int64_t src_idx4 = blk_i * {_zs_block_in}LL + static_cast<int64_t>(sc_t - {_zs_lo}u) * {_zs_tail}LL + tail_off;\n"
+                f"    v_out = __ldg(reinterpret_cast<const {_zs_vec_ty}*>(reinterpret_cast<const {_zs_el_ty}*>(dyn_arena + dyn_off_{_zs_src_off}) + src_idx4));\n"
+                f"  }}\n"
+                f"  *reinterpret_cast<{_zs_vec_ty}*>(reinterpret_cast<{_zs_el_ty}*>(dyn_arena + dyn_off_{_zs_dst_off}) + idx4) = v_out;"
+            )
+            kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t count,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+{body_gen}
+}}
+""")
+        elif can_vec4_gen and can_row_decomp:
             is_lp_v, rhs_v = _format_gen_val(val_g)
             out_decl = (
                 f"  union {{ {lowp_ty} v[4]; uint2 u; }} out_u;"
