@@ -139,7 +139,9 @@ CPU_PRIMITIVES = (
 
 # Elementwise ops whose domain predicates require immediate per-element early
 # return before downstream consumers can inspect their result.
-_DOMAIN_CHECKED_OPS = frozenset({"divide", "log", "sqrt", "power", "scaled_bilinear"})
+_DOMAIN_CHECKED_OPS = frozenset(
+    {"divide", "log", "log1p", "sqrt", "power", "scaled_bilinear"}
+)
 
 # Pure data-movement ops whose outputs are guaranteed finite whenever their
 # already-validated inputs are finite.
@@ -1344,11 +1346,15 @@ def _emit_prepared_cpu(
                         body_lines.append(
                             f"{indent}const double {arg} = {_val(member.inputs[0])};"
                         )
-                        if member.op in {"log", "sqrt", "power"}:
+                        if member.op in {"log", "log1p", "sqrt", "power"}:
                             pred = (
                                 f"{arg} >= 0.0"
                                 if member.op == "sqrt"
-                                else f"{arg} > 0.0"
+                                else (
+                                    f"{arg} > -1.0"
+                                    if member.op == "log1p"
+                                    else f"{arg} > 0.0"
+                                )
                             )
                             body_lines.append(f"{indent}if (!({pred})) return false;")
                         if member.op == "power":
@@ -2214,8 +2220,12 @@ def _emit_prepared_cpu(
             expression = f"({read(node.inputs[0])} / denominator)"
         elif node.op in TRANSCENDENTALS:
             body_ew.append(f"const double argument = {read(node.inputs[0])};")
-            if node.op in {"log", "sqrt", "power"}:
-                predicate = "argument >= 0.0" if node.op == "sqrt" else "argument > 0.0"
+            if node.op in {"log", "log1p", "sqrt", "power"}:
+                predicate = (
+                    "argument >= 0.0"
+                    if node.op == "sqrt"
+                    else ("argument > -1.0" if node.op == "log1p" else "argument > 0.0")
+                )
                 body_ew.append(f"if (!({predicate})) return false;")
             if node.op == "power":
                 pw_setup, expression = _lower_cpu_power(

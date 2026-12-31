@@ -429,7 +429,7 @@ def _tabulate_single_1d_root(
     trivial_from_r: set[tensor_ir.Node] = {root_node}
     has_heavy_op: set[tensor_ir.Node] = set()
     has_einsum_op: set[tensor_ir.Node] = set()
-    heavy_ops = {"einsum", "exp", "sin", "cos", "tanh", "log", "pow"}
+    heavy_ops = {"einsum", "exp", "expm1", "sin", "cos", "tanh", "log", "log1p", "pow"}
 
     for nd in program.nodes:
         if nd == root_node or nd.op in forbidden_ops or not nd.inputs:

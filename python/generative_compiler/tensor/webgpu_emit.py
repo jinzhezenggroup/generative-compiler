@@ -884,6 +884,18 @@ def _emit_wgsl_eval_body(
             call = "sqrt(max(x, 0.0))"
         elif node.op == "log":
             call = "log(max(x, 1.0e-30))"
+        elif node.op == "expm1":
+            call = (
+                "select(exp(x) - 1.0, "
+                "x * (1.0 + x * (0.5 + x * (0.16666667 + x * (0.041666668 + x * 0.008333334)))), "
+                "abs(x) < 0.1)"
+            )
+        elif node.op == "log1p":
+            call = (
+                "select(log(max(1.0 + x, 1.0e-30)), "
+                "x * (1.0 + x * (-0.5 + x * (0.33333334 + x * (-0.25 + x * 0.2)))), "
+                "abs(x) < 0.1)"
+            )
         else:
             call = f"{node.op}(x)"
         res = f"vec2<f32>({call}, 0.0)" if dtype == "float64" else call

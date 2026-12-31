@@ -31,7 +31,11 @@ from .ir import (
     add,
     broadcast,
     constant,
+    divide,
     input_tensor,
+    multiply,
+    power,
+    sqrt,
 )
 from .precision import precision_execution_contracts, remap_precision_execution
 from .program import Program, hash_node
@@ -3184,9 +3188,29 @@ def prune_ad_zero_branches(program: Program) -> Program:
                 updated = add(*kept_in, coefficients=tuple(kept_cf))
                 repl[node] = updated
                 continue
+        elif op == "scaled_bilinear":
+            a_n, b_n, c_n, d_n, e_n, f_n = new_in
+            left_z = a_n in is_ad_zero or b_n in is_ad_zero
+            right_z = c_n in is_ad_zero or d_n in is_ad_zero
+            if left_z and right_z:
+                z = _make_zero(node.spec)
+                repl[node] = z
+                is_ad_zero.add(z)
+                continue
+            if left_z or right_z:
+                z = _make_zero(node.spec)
+                new_in = (
+                    z if left_z else a_n,
+                    z if left_z else b_n,
+                    z if right_z else c_n,
+                    z if right_z else d_n,
+                    e_n,
+                    f_n,
+                )
         elif (
             op
             in (
+                "divide",
                 "reduce",
                 "reshape",
                 "broadcast",
@@ -3381,3 +3405,114 @@ def fold_static_weight_subgraphs(
     live_in = {nd.attrs["name"] for nd in folded_prog.nodes if nd.op == "input"}
     feeds_live = {k: v for k, v in feeds_out.items() if k in live_in}
     return folded_prog, feeds_live
+
+
+def _int_power_chain(base: Node, exp_pos: int) -> Node:
+    """Build a minimal-multiply binary exponentiation chain for ``exp_pos >= 1``."""
+    acc: Node | None = None
+    cur = base
+    n = exp_pos
+    while n > 0:
+        if n & 1:
+            acc = cur if acc is None else multiply(acc, cur)
+        n >>= 1
+        if n > 0:
+            cur = multiply(cur, cur)
+    assert acc is not None
+    return acc
+
+
+def canonicalize_rational_powers(
+    program: Program,
+    *,
+    max_denominator: int = 12,
+    max_numerator: int = 12,
+) -> Program:
+    """Rewrite rational ``power`` nodes into shared ``sqrt`` / ``cbrt`` algebraic factors.
+
+    AD of fractional powers such as ``x**(1/3)`` or ``x**(4/3)`` generates
+    derived powers like ``x**(-2/3)``, ``x**(-5/3)``, or ``x**(-3/2)``.
+    Factoring each nonzero rational exponent ``p/q`` with ``q in {1, 2, 3, 4, 6}``
+    into integer multiply chains plus shared ``sqrt(base)`` and ``power(base, 1/3)``
+    lets exact CSE collapse all roots of the same base into a single ``sqrt`` /
+    ``cbrt`` evaluation across primal, gradient, and Hessian graphs.
+
+    Assumes power bases lie in TensorIR's strictly-positive ``power`` domain
+    (``base > 0``). For negative exponents, inverts ``base`` / roots before
+    raising to avoid intermediate overflow on large bases.
+    """
+    mapping: dict[Node, Node] = {}
+    for nd in program.live_nodes:
+        if nd.op in ("input", "constant"):
+            mapping[nd] = nd
+            continue
+        ins = tuple(mapping[ch] for ch in nd.inputs)
+        if nd.op == "power" and nd.spec.dtype in ("float32", "float64"):
+            raw = Fraction(*nd.attrs["exponent"])
+            cand = raw.limit_denominator(max_denominator)
+            f_raw = _round_fp(raw, nd.spec.dtype)
+            f_cand = _round_fp(cand, nd.spec.dtype)
+            # Allow up to 2 ULPs of target-dtype rounding so AD-derived exponents
+            # like float(1/3) - 1.0 == -2/3 + 1 ULP still match while never
+            # snapping distinct fractions or tiny exponents to zero.
+            ulp_tol = (
+                2.0 * math.ulp(f_cand)
+                if nd.spec.dtype == "float64"
+                else 2.0 * abs(f_cand) * (2.0**-23)
+            )
+            if (
+                cand.numerator != 0
+                and cand.denominator in (1, 2, 3, 4, 6)
+                and abs(cand.numerator) <= max_numerator
+                and abs(f_raw - f_cand) <= ulp_tol
+            ):
+                base = ins[0]
+                p, q = cand.numerator, cand.denominator
+                one_scalar = constant(
+                    Fraction(1),
+                    TensorSpec(
+                        (),
+                        dtype=nd.spec.dtype,
+                        representation=nd.spec.representation,
+                        role="constant",
+                    ),
+                )
+                one = (
+                    one_scalar
+                    if not base.spec.indices
+                    else broadcast(one_scalar, base.spec.indices, ())
+                )
+                neg = p < 0
+                whole, rem = divmod(abs(p), q)
+                factor: Node | None = None
+                if whole > 0:
+                    unit_base = divide(one, base) if neg else base
+                    factor = _int_power_chain(unit_base, whole)
+                if rem > 0:
+                    if q == 2:
+                        root = sqrt(base)
+                    elif q == 3:
+                        root = power(base, Fraction(1, 3))
+                    elif q == 4:
+                        root = sqrt(sqrt(base))
+                    else:  # q == 6
+                        root = sqrt(power(base, Fraction(1, 3)))
+                    unit_root = divide(one, root) if neg else root
+                    rem_node = _int_power_chain(unit_root, rem)
+                    factor = rem_node if factor is None else multiply(factor, rem_node)
+                assert factor is not None
+                mapping[nd] = factor
+                continue
+        if ins == nd.inputs:
+            mapping[nd] = nd
+        else:
+            spec = _infer(nd.op, ins, nd.attrs, nd.spec)
+            mapping[nd] = Node(nd.op, ins, spec, nd.attributes)
+
+    rebuilt = Program(
+        {name: mapping[out] for name, out in program.outputs.items()},
+        definitions=program.definitions,
+        provenance=program.provenance,
+    )
+    return optimize(rebuilt)
+

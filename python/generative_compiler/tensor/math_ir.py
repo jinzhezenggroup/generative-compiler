@@ -52,8 +52,10 @@ from .ir import (
     cos,
     divide,
     exp,
+    expm1,
     input_tensor,
     log,
+    log1p,
     multiply,
     power,
     sin,
@@ -69,7 +71,9 @@ if typing.TYPE_CHECKING:
 
 MATH_IR_SCHEMA = "generativeqc.tensor.math-optimization.v1"
 
-ELEMENTARY_UNARY_OPS = frozenset({"exp", "log", "sqrt", "sin", "cos", "tanh"})
+ELEMENTARY_UNARY_OPS = frozenset(
+    {"exp", "expm1", "log", "log1p", "sqrt", "sin", "cos", "tanh"}
+)
 ELEMENTARY_BINARY_OPS = frozenset({"atan2"})
 REAL_FLOAT_DTYPES = frozenset({"float32", "float64"})
 
@@ -1154,6 +1158,10 @@ def _emit_elementary(
         return cos(args[0])
     if op == "tanh":
         return tanh(args[0])
+    if op == "expm1":
+        return expm1(args[0])
+    if op == "log1p":
+        return log1p(args[0])
     if op == "atan2":
         return atan2(args[0], args[1])
     if op == "power":

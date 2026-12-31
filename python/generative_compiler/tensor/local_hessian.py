@@ -67,7 +67,19 @@ from .types import Index, TensorSpec
 # locality.  Non-linear primitives in this set are rejected once the edge axis
 # has been reduced into an additive aggregate.
 _EDGE_LOCAL_UNARY_NONLINEAR_OPS = frozenset(
-    ("exp", "log", "sqrt", "power", "sin", "cos", "tanh", "floor", "round")
+    (
+        "exp",
+        "expm1",
+        "log",
+        "log1p",
+        "sqrt",
+        "power",
+        "sin",
+        "cos",
+        "tanh",
+        "floor",
+        "round",
+    )
 )
 _REAL_FLOAT_DTYPES = frozenset(("float32", "float64"))
 _CARTESIAN_DIM = 3

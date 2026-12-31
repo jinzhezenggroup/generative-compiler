@@ -60,6 +60,7 @@ from .ir import (
     eigh_vectors,
     einsum,
     exp,
+    expm1,
     fft,
     gather,
     grouped_einsum,
@@ -68,6 +69,7 @@ from .ir import (
     indexed_gather,
     input_tensor,
     log,
+    log1p,
     logical_and,
     logical_not,
     logical_or,
@@ -400,6 +402,9 @@ def _transcendental_partial(node: Node, weight: Node) -> Node:
     x = node.inputs[0]
     if node.op == "exp":
         return multiply(node, weight)
+    if node.op == "expm1":
+        # d/dx expm1(x) = exp(x); stays accurate even for large negative x where expm1(x) == -1.
+        return multiply(exp(x), weight)
     if node.op == "sin":
         return multiply(cos(x), weight)
     if node.op == "cos":
@@ -422,6 +427,17 @@ def _transcendental_partial(node: Node, weight: Node) -> Node:
     guard = _zero_like(node)
     if node.op == "log":
         return add(guard, divide(weight, x))
+    if node.op == "log1p":
+        scalar_one = constant(
+            (1,),
+            TensorSpec((), dtype=node.spec.dtype, role="constant"),
+        )
+        one = (
+            scalar_one
+            if not node.spec.indices
+            else broadcast(scalar_one, node.spec.indices, ())
+        )
+        return add(guard, divide(weight, add(one, x)))
     p = _execution_power_exponent(node.attrs["exponent"], node.spec.dtype)
     if p == 0:
         return add(guard, _zero_like(weight))
@@ -1835,10 +1851,12 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
         return multiply(*inputs)
     if node.op == "divide":
         return divide(*inputs)
-    if node.op in ("exp", "log", "sqrt", "sin", "cos", "tanh"):
+    if node.op in ("exp", "expm1", "log", "log1p", "sqrt", "sin", "cos", "tanh"):
         return {
             "exp": exp,
+            "expm1": expm1,
             "log": log,
+            "log1p": log1p,
             "sqrt": sqrt,
             "sin": sin,
             "cos": cos,
@@ -3378,3 +3396,161 @@ def transpose_program(
         {f"{COTANGENT_PREFIX}{name}": name for name in sorted(selected_outputs)},
         {f"{COTANGENT_PREFIX}{name}": name for name in sorted(selected_inputs)},
     )
+
+
+def hessian_program(
+    primal: Program,
+    output_name: str,
+    diff_vars: typing.Sequence[str],
+    *,
+    include_primal: bool = True,
+    include_gradient: bool = True,
+    output_pairs: typing.Sequence[tuple[str, str]] | None = None,
+    gradient_prefix: str = "v_",
+    hessian_prefix: str = "v2_",
+    prune_zeros: bool = True,
+    canonicalize_powers: bool = True,
+) -> Program:
+    """Derive a fused scalar ``(primal, gradient, symmetric Hessian)`` Program.
+
+    Automates 1st- and 2nd-order reverse-over-reverse AD for scalar objectives
+    (such as DFT XC/MGGA energy densities or scalar potentials) without needing
+    private IR rebuild helpers. Computes only the upper-triangular Hessian
+    entries ``(i <= j)`` and optionally runs ``prune_ad_zero_branches`` and
+    ``canonicalize_rational_powers`` so primal, gradient, and Hessian share a
+    single deduplicated DAG.
+    """
+    if not isinstance(primal, Program):
+        raise TypeError("hessian_program requires a TensorIR Program")
+    if output_name not in primal.outputs:
+        raise ValueError(f"output {output_name!r} not found in Program outputs")
+    out_node = primal.outputs[output_name]
+    if out_node.spec.shape != ():
+        raise ValueError("hessian_program requires a scalar output")
+    if out_node.spec.dtype not in ("float32", "float64"):
+        raise ValueError(
+            f"hessian_program requires float32 or float64 output, got {out_node.spec.dtype}"
+        )
+    var_tuple = tuple(diff_vars)
+    if not var_tuple or len(set(var_tuple)) != len(var_tuple):
+        raise ValueError("diff_vars must be a non-empty sequence of unique input names")
+    input_nodes = {
+        nd.attrs["name"]: nd for nd in primal.live_nodes if nd.op == "input"
+    }
+    for var in var_tuple:
+        if var not in input_nodes:
+            raise ValueError(f"differentiable input {var!r} not found in Program")
+        if input_nodes[var].spec.shape != ():
+            raise ValueError(
+                f"hessian_program requires scalar inputs; {var!r} has shape {input_nodes[var].spec.shape}"
+            )
+        if input_nodes[var].spec.dtype not in ("float32", "float64"):
+            raise ValueError(
+                f"hessian_program requires float32 or float64 inputs; {var!r} has dtype {input_nodes[var].spec.dtype}"
+            )
+
+    dtype = out_node.spec.dtype
+    one = constant(Fraction(1), TensorSpec((), dtype=dtype, role="constant"))
+
+    # 1st-order reverse-mode AD seeded at bar_<output_name> = 1.
+    vjp1 = transpose_program(primal, (output_name,), inputs=var_tuple)
+    seed1 = f"{COTANGENT_PREFIX}{output_name}"
+    repl1: dict[Node, Node] = {}
+    for nd in vjp1.program.live_nodes:
+        if nd.op == "input":
+            nm = nd.attrs["name"]
+            if nm == seed1:
+                repl1[nd] = one
+            elif nm in var_tuple:
+                repl1[nd] = input_tensor(
+                    nm, replace(input_nodes[nm].spec, differentiable=True)
+                )
+    v1_prog = _rebuild(vjp1.program, repl1)
+    if prune_zeros:
+        from .optimize import prune_ad_zero_branches
+
+        v1_prog = prune_ad_zero_branches(v1_prog)
+
+    # 2nd-order reverse-mode AD over the upper triangle (i <= j).
+    # If a 1st derivative is constant (or independent of some vj in sub_vars),
+    # emit an exact scalar zero for the missing entries instead of failing in
+    # transpose_program with "unknown input".
+    v1_live_inputs = {
+        nd.attrs["name"] for nd in v1_prog.live_nodes if nd.op == "input"
+    }
+    hess_pairs: dict[tuple[str, str], Node] = {}
+    for i, vi in enumerate(var_tuple):
+        sub_vars = var_tuple[i:]
+        bar_vi = f"{COTANGENT_PREFIX}{vi}"
+        live_sub_vars = tuple(vj for vj in sub_vars if vj in v1_live_inputs)
+        if live_sub_vars:
+            vjp2 = transpose_program(v1_prog, (bar_vi,), inputs=live_sub_vars)
+            seed2 = f"{COTANGENT_PREFIX}{bar_vi}"
+            bar_vi_dtype = v1_prog.outputs[bar_vi].spec.dtype
+            one_vi = constant(
+                Fraction(1), TensorSpec((), dtype=bar_vi_dtype, role="constant")
+            )
+            repl2 = {
+                nd: one_vi
+                for nd in vjp2.program.live_nodes
+                if nd.op == "input" and nd.attrs["name"] == seed2
+            }
+            v2_i = _rebuild(vjp2.program, repl2)
+            for vj in live_sub_vars:
+                hess_pairs[(vi, vj)] = v2_i.outputs[f"{COTANGENT_PREFIX}{vj}"]
+        for vj in sub_vars:
+            if (vi, vj) not in hess_pairs:
+                hess_pairs[(vi, vj)] = constant(
+                    Fraction(0),
+                    TensorSpec((), dtype=input_nodes[vj].spec.dtype, role="constant"),
+                )
+
+    if output_pairs is None:
+        ordered_pairs = tuple(
+            (var_tuple[i], var_tuple[j])
+            for i in range(len(var_tuple))
+            for j in range(i, len(var_tuple))
+        )
+    else:
+        ordered_pairs = tuple(output_pairs)
+
+    out_map: dict[str, Node] = {}
+
+    def _register_output(out_key: str, nd_val: Node) -> None:
+        if out_key in out_map:
+            raise ValueError(
+                f"hessian_program output name collision on {out_key!r}; "
+                "adjust gradient_prefix or hessian_prefix"
+            )
+        out_map[out_key] = nd_val
+
+    if include_primal:
+        _register_output(output_name, out_node)
+    if include_gradient:
+        for var in var_tuple:
+            _register_output(
+                f"{gradient_prefix}{var}",
+                v1_prog.outputs[f"{COTANGENT_PREFIX}{var}"],
+            )
+    for vi, vj in ordered_pairs:
+        if (vi, vj) in hess_pairs:
+            node_ij = hess_pairs[(vi, vj)]
+        elif (vj, vi) in hess_pairs:
+            node_ij = hess_pairs[(vj, vi)]
+        else:
+            raise ValueError(f"output_pairs entry {(vi, vj)!r} not in diff_vars")
+        _register_output(f"{hessian_prefix}{vi}_{vj}", node_ij)
+
+    fused = Program(out_map, provenance=primal.provenance)
+    from .optimize import (
+        canonicalize_rational_powers,
+        optimize,
+        prune_ad_zero_branches,
+    )
+
+    if prune_zeros:
+        fused = prune_ad_zero_branches(fused)
+    if canonicalize_powers:
+        return canonicalize_rational_powers(fused)
+    return optimize(fused)
+

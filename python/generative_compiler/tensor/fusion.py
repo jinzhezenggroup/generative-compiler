@@ -44,7 +44,9 @@ FUSIBLE_ELEMENTWISE_OPS: frozenset[str] = frozenset(
         "power",
         "sqrt",
         "exp",
+        "expm1",
         "log",
+        "log1p",
         "scaled_bilinear",
         "stop_gradient",
     )

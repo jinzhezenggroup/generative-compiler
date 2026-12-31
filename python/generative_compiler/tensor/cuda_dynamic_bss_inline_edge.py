@@ -54,7 +54,9 @@ _PURE_EDGE_OPS = frozenset(
         "power",
         "tanh",
         "exp",
+        "expm1",
         "log",
+        "log1p",
         "sin",
         "cos",
         "abs",
@@ -1413,11 +1415,13 @@ def _emit_scalar_edge_subgraph(
             exprs[s] = res
             continue
 
-        if op in ("tanh", "exp", "log", "sin", "cos", "abs"):
+        if op in ("tanh", "exp", "expm1", "log", "log1p", "sin", "cos", "abs"):
             fn_map = {
                 "tanh": "tanhf",
                 "exp": "__expf",
+                "expm1": "expm1f",
                 "log": "logf",
+                "log1p": "log1pf",
                 "sin": "sinf",
                 "cos": "cosf",
                 "abs": "fabsf",

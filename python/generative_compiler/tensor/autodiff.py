@@ -447,7 +447,7 @@ def _transcendental_partial(
 ) -> np.ndarray:
     """Weighted scalar partials; primal/domain validation precedes reference AD."""
     x = values[0]
-    if node.op == "exp":
+    if node.op in ("exp", "expm1"):
         return np.exp(x) * weight
     if node.op == "sin":
         return np.cos(x) * weight
@@ -460,6 +460,9 @@ def _transcendental_partial(
     if node.op == "log":
         # Divide the seed directly: forming 1/x first overflows on subnormals.
         return weight / x
+    if node.op == "log1p":
+        one = np.dtype(node.spec.dtype).type(1)
+        return weight / (one + x)
     if node.op == "sqrt":
         if np.any(x == 0):
             raise ValueError("tensor sqrt derivative requires strictly positive input")
@@ -1062,7 +1065,8 @@ _JVP_RULES = {
     "divide": _jvp_divide,
     "scaled_bilinear": _jvp_scaled_bilinear,
     **dict.fromkeys(
-        ("exp", "log", "sqrt", "power", "sin", "cos", "tanh"), _jvp_transcendental
+        ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh"),
+        _jvp_transcendental,
     ),
     "atan2": _jvp_atan2,
     "cubic_spline_1d": _jvp_cubic_spline_1d,
@@ -1701,7 +1705,8 @@ _VJP_RULES = {
     "divide": _vjp_divide,
     "scaled_bilinear": _vjp_scaled_bilinear,
     **dict.fromkeys(
-        ("exp", "log", "sqrt", "power", "sin", "cos", "tanh"), _vjp_transcendental
+        ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh"),
+        _vjp_transcendental,
     ),
     "atan2": _vjp_atan2,
     "cubic_spline_1d": _vjp_cubic_spline_1d,

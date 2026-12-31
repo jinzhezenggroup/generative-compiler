@@ -557,11 +557,15 @@ def _eval_body(plan: typing.Any, i: int, *, use_i32: bool) -> str:
         return f"return scaled_bilinear({ops}, error, {i});"
     if node.op in TRANSCENDENTALS:
         lines = [f"const {ty} x = {_read(args[0], 'z')};"]
-        if node.op in ("log", "power", "sqrt"):
+        if node.op in ("log", "log1p", "power", "sqrt"):
             pred = (
                 f"x >= static_cast<{ty}>(0)"
                 if node.op == "sqrt"
-                else f"x > static_cast<{ty}>(0)"
+                else (
+                    f"x > static_cast<{ty}>(-1)"
+                    if node.op == "log1p"
+                    else f"x > static_cast<{ty}>(0)"
+                )
             )
             lines.append(
                 f"if (!({pred})) {{ if (*error == 0) *error = -{len(plan.steps) + i + 1}; return {_zero(dtype)}; }}"
