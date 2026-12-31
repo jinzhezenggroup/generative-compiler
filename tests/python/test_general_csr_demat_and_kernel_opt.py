@@ -1216,7 +1216,7 @@ def test_tile_cross_gemm_fusion_fwd_bwd_and_mutable_weights() -> None:
     # Weight gradient consuming H_saved (exercises save_h=True!).
     dw2 = tr.tensordot(h, dy_eff, axes=([0], [0]))
 
-    prog = Program({"y": y.node, "z_out": z.node, "dx": dx, "dw2": dw2.node})
+    prog = Program({"y": y.node, "dx": dx, "dw2": dw2.node})
     plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
     bundle = pack_cuda_resident_dynamic_bundle(
         plan,
@@ -1227,10 +1227,70 @@ def test_tile_cross_gemm_fusion_fwd_bwd_and_mutable_weights() -> None:
         prefix="ttg_",
     )
     src = bundle.cuda_source
-    # Both forward (r0, save_z=True, save_h=True) and backward (r1) fuse into tile_gemm2 kernels!
+    # Both forward (r0, save_z=False, save_h=True) and backward (r1) fuse into tile_gemm2 kernels!
     assert "ttg_tile_gemm2_r0<" in src
     assert "ttg_tile_gemm2_r1<" in src
     assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in src
     assert "static_cast<int64_t>(ctx->sm_count) *" in src
     # Zero cuBLAS GEMM calls left (forward + backward 2-layer MLPs fused; dw2 uses dynk_gemm_tn_wmma).
     assert "cublasGemmEx(" not in src
+
+    # Roofline guard: when BOTH Z and H escape to external consumers, forward fusion
+    # saves zero HBM writes and is rejected (backward r0 still fuses cleanly).
+    prog_both = Program({"y": y.node, "z_out": z.node, "dx": dx, "dw2": dw2.node})
+    plan_both = plan_cuda(prog_both, TARGET_SM120, schedule=SCHED)
+    bundle_both = pack_cuda_resident_dynamic_bundle(
+        plan_both,
+        dynamic_axes={"x": {0: "E"}, "dy": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="ttgb_",
+    )
+    assert "ttgb_tile_gemm2_r0<" in bundle_both.cuda_source
+    assert "ttgb_tile_gemm2_r1<" not in bundle_both.cuda_source
+
+
+def test_tile_cross_gemm_gated_split_and_concat_coalesced_stores() -> None:
+    """Gated 2-layer MLPs (SwiGLU forward split_gate 2H->H and backward concat_gate
+    H->2H) fuse into TileCrossGemm kernels with coalesced SMEM-staged uint2 stores."""
+    from generative_compiler.tensor.ir import concat, multiply
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 16), dtype="float32")
+    dy = tr.register_input("dy", (16, 64), dtype="float32")
+    w1 = tr.register_input("w1", (16, 64), dtype="float32")
+    w2 = tr.register_input("w2", (32, 64), dtype="float32")
+
+    # Forward split_gate: Z = X @ W1 (16->64), H = tanh(Z[:, :32]) * Z[:, 32:] (32), Y = H @ W2 (32->64)
+    z = tr.matmul(x, w1)
+    z0 = z[:, :32]
+    z1 = z[:, 32:]
+    h_act = tr.multiply(tr.tanh(z0), z1)
+    y = tr.matmul(h_act, w2)
+
+    # Backward concat_gate: dH = (Y * dy) @ W2^T (64->32), dZ = concat(dH * z1, dH * (1 - z0^2)) (64), dX = dZ @ W1^T (64->16)
+    dy_eff = tr.multiply(y, dy)
+    dh = einsum("ek,nk->en", dy_eff.node, w2.node)
+    dz0 = multiply(dh, z1.node)
+    dz1 = multiply(dh, tr.subtract(1.0, tr.multiply(z0, z0)).node)
+    dz = concat((dz0, dz1), 1, z.node.spec.indices[1])
+    dx = einsum("ek,nk->en", dz, w1.node)
+
+    prog = Program({"y": y.node, "dx": dx})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "dy": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tgat_",
+    )
+    src = bundle.cuda_source
+    # Both split_gate forward (r0) and concat_gate backward (r1) fuse with zero cuBLAS calls!
+    assert "tgat_tile_gemm2_r0<" in src
+    assert "tgat_tile_gemm2_r1<" in src
+    assert "cublasGemmEx(" not in src
+    # Coalesced 64-bit (4 x BF16) SMEM-staged stores for Z and Y!
+    assert "uint2* __restrict__ dst_v4 =" in src

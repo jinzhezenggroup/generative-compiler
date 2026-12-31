@@ -97,7 +97,7 @@ class TileGemmBudget:
         target: typing.Any,
         *,
         target_ctas_per_sm: int = 3,
-        max_phi_steps: int = 24,
+        max_phi_steps: int = 40,
     ) -> TileGemmBudget:
         """Derive SMEM, register, occupancy, and tile-M budgets from ``CudaTargetInfo``."""
         cc_major = int(getattr(target, "compute_capability_major", 8))
@@ -152,31 +152,44 @@ class TileGemmBudget:
         )
 
     def select_tile_m(
-        self, k1: int, h: int, d2: int, *, elem_bytes: int = 2
+        self,
+        k1: int,
+        h: int,
+        d2: int,
+        *,
+        h2: int | None = None,
+        elem_bytes: int = 2,
     ) -> tuple[int, int] | None:
         """Select ``(bm_small, bm_large)`` that fit this target's SMEM and register budgets.
 
-        Returns ``None`` if ``(k1, h, d2)`` cannot sustain the target residency
+        Supports both standard 2-layer MLPs (``h2 is None``, where ``h1 == h2 == h``)
+        and gated MLPs where GEMM 1 outputs ``h1 = h`` and GEMM 2 consumes ``h2``
+        (e.g., split-gate ``2H -> H`` or concat-gate ``H -> 2H``).
+
+        Returns ``None`` if ``(k1, h, h2, d2)`` cannot sustain the target residency
         and warp-occupancy budgets without spilling.
         """
-        if not self.supported or k1 < 1 or h < 16 or d2 < 4:
+        h1 = h
+        h2_eff = h if h2 is None else h2
+        if not self.supported or k1 < 1 or h1 < 16 or h2_eff < 16 or d2 < 4:
             return None
         k1_pad = ((k1 + 15) // 16) * 16
-        h_pad = ((h + 15) // 16) * 16
+        h1_pad = ((h1 + 15) // 16) * 16
+        h2_pad = ((h2_eff + 15) // 16) * 16
         d2_pad = ((d2 + 15) // 16) * 16
 
         # Register estimate per thread: max(acc1, acc2) FP32 fragment accumulators
         # (4 regs per 8 output columns) + 24 regs for ldmatrix fragments, addresses,
         # and pointwise Phi temporaries, rounded up to 8-register granularity.
-        acc_regs = (max(h_pad, d2_pad) // 8) * 4
+        acc_regs = (max(h1_pad, d2_pad) // 8) * 4
         est_regs = ((acc_regs + 24 + 7) // 8) * 8
         if est_regs > self.max_regs_per_thread:
             return None
 
-        act_stride = max(k1_pad, h_pad) + 8
-        w1_stride = h_pad + 8
+        act_stride = max(k1_pad, h1_pad, h2_pad, d2_pad) + 8
+        w1_stride = h1_pad + 8
         w2_stride = d2_pad + 8
-        sm_w_elems = max(k1_pad * w1_stride, h_pad * w2_stride)
+        sm_w_elems = max(k1_pad * w1_stride, h2_pad * w2_stride)
 
         valid_bms: list[int] = []
         for bm in (16, 32, 48, 64):
@@ -229,6 +242,10 @@ class TilePointwiseStage:
     out_step: int
     ext_inputs: tuple[int, ...]
     width: int
+    gate_mode: typing.Literal["standard", "split_gate", "concat_gate"] = "standard"
+    g1_slice_lo_steps: tuple[int, ...] = ()
+    g1_slice_hi_steps: tuple[int, ...] = ()
+    concat_branches: tuple[int, int] = (-1, -1)
 
 
 @dataclass(frozen=True)
@@ -409,6 +426,92 @@ def match_tile_cross_gemm_regions(
                 stk_c.extend(consumers[c])
         return out
 
+    def _match_contiguous_inner_slice(
+        s_idx: int, sym_name: str, expected_w: int
+    ) -> tuple[int, int, int] | None:
+        """If ``s_idx`` is a contiguous inner slice of width ``expected_w`` along
+        the static inner axes of a dynamic tensor on ``sym_name``, return
+        ``(src_mat, src_w, col_lo)``."""
+        st_sl = plan.steps[s_idx]
+        if st_sl.node.op != "slice" or len(st_sl.inputs) != 1:
+            return None
+        ranges_s = st_sl.node.attrs["ranges"]
+        src = st_sl.inputs[0]
+        src_sym = sym_shapes[src]
+        out_sym = sym_shapes[s_idx]
+        src_nd_shape = plan.steps[src].node.spec.shape
+        if (
+            len(ranges_s) < 2
+            or len(src_sym) != len(ranges_s)
+            or src_sym[0] != SymDim(sym_name, 1)
+            or out_sym[0] != SymDim(sym_name, 1)
+            or ranges_s[0] != (0, src_nd_shape[0])
+            or any(not d.is_static for d in src_sym[1:])
+            or any(not d.is_static for d in out_sym[1:])
+            or _sym_product(out_sym) != SymDim(sym_name, expected_w)
+        ):
+            return None
+        src_mat, _ = _unwrap_nonvirt_chain(src)
+        if src_mat is None or plan.steps[src_mat].node.spec.dtype != "float32":
+            return None
+        src_w = int(_sym_product(src_sym).factor)
+        if _sym_product(sym_shapes[src_mat]) != SymDim(sym_name, src_w):
+            return None
+        strides = [1] * len(src_sym)
+        for ax_i in range(len(src_sym) - 2, 0, -1):
+            strides[ax_i] = strides[ax_i + 1] * int(src_sym[ax_i + 1].factor)
+        col_lo = 0
+        saw_partial = False
+        for ax_i in range(1, len(ranges_s)):
+            lo_i, hi_i = int(ranges_s[ax_i][0]), int(ranges_s[ax_i][1])
+            dim_i = int(src_sym[ax_i].factor)
+            if not saw_partial:
+                if lo_i == 0 and hi_i == dim_i:
+                    if any(
+                        int(ranges_s[k][0]) != 0
+                        or int(ranges_s[k][1]) != int(src_sym[k].factor)
+                        for k in range(ax_i + 1, len(ranges_s))
+                    ):
+                        return None
+                    break
+                col_lo += lo_i * strides[ax_i]
+                if (hi_i - lo_i) > 1:
+                    saw_partial = True
+            else:
+                if lo_i != 0 or hi_i != dim_i:
+                    return None
+        if col_lo < 0 or (col_lo + expected_w) > src_w:
+            return None
+        return src_mat, src_w, col_lo
+
+    def _match_half_concat(
+        s_idx: int, sym_name: str, full_w: int
+    ) -> tuple[int, int, int] | None:
+        """If ``s_idx`` concatenates two equal-width ``H`` (``2*H == full_w``,
+        ``H >= 16``, ``H % 16 == 0``) branches along an inner axis, return
+        ``(b0, b1, H)``."""
+        st_c = plan.steps[s_idx]
+        if (
+            st_c.node.op != "concat"
+            or len(st_c.inputs) != 2
+            or (full_w % 32) != 0
+            or full_w < 32
+        ):
+            return None
+        half_w = full_w // 2
+        ax_c = int(st_c.node.attrs.get("axis", -1))
+        sh_c = sym_shapes[s_idx]
+        if ax_c < 0:
+            ax_c += len(sh_c)
+        if ax_c < 1 or any(int(sh_c[a].factor) != 1 for a in range(1, ax_c)):
+            return None
+        b0, b1 = st_c.inputs[0], st_c.inputs[1]
+        if _sym_product(sym_shapes[b0]) != SymDim(sym_name, half_w) or _sym_product(
+            sym_shapes[b1]
+        ) != SymDim(sym_name, half_w):
+            return None
+        return b0, b1, half_w
+
     used_steps: set[int] = set()
     hbm_kept_used: set[int] = set()
     regions: list[TileCrossGemmRegion] = []
@@ -417,22 +520,44 @@ def match_tile_cross_gemm_regions(
         if g2 in used_steps:
             continue
         sym2, op2 = parsed_gemms[g2]
-        h_dim = op2.k_dim
+        h2_dim = op2.k_dim
         d_out = op2.n_dim
-        if hw_budget.select_tile_m(16, h_dim, d_out) is None:
-            continue
         if op2.weight_step not in static_offsets:
             continue
 
-        # Walk backward from op2.in_step through pure lane-private pointwise ops
-        # to locate the producer GEMM G1 on the same (sym2, h_dim).
+        # Detect whether op2.in_step is a 2-branch equal-width concat (concat_gate:
+        # G1[K1->H] -> Phi(Z) -> concat(H0, H1)[2H] -> G2[2H->D2]) or standard/split_gate.
         h_root = op2.in_step
         h_mat, h_chain = _unwrap_nonvirt_chain(h_root)
         h_chain_set = set(h_chain)
-        stk = [h_root]
-        visited: set[int] = set()
-        phi_steps: set[int] = set()
+        concat_info = (
+            _match_half_concat(h_mat, sym2, h2_dim)
+            if (
+                h_mat is not None
+                and h_mat not in excluded_steps
+                and h_mat not in used_steps
+            )
+            else None
+        )
+        if concat_info is not None:
+            cb0, cb1, phi_w = concat_info
+            is_concat_cand = True
+            stk: list[int] = [cb0, cb1]
+            phi_steps: set[int] = set(h_chain)
+            visited: set[int] = set(h_chain)
+            if hw_budget.select_tile_m(16, phi_w, d_out, h2=h2_dim) is None:
+                continue
+        else:
+            cb0, cb1, phi_w = -1, -1, h2_dim
+            is_concat_cand = False
+            stk = [h_root]
+            phi_steps = set()
+            visited = set()
+            if hw_budget.select_tile_m(16, phi_w, d_out) is None:
+                continue
+
         found_g1s: set[int] = set()
+        found_split_g1s: dict[int, list[tuple[int, int]]] = {}
         ext_ins: set[int] = set()
         ok_walk = True
 
@@ -455,7 +580,7 @@ def match_tile_cross_gemm_regions(
                     cur in hbm_kept_used
                     and plan.steps[cur].node.spec.dtype == "float32"
                     and _sym_product(sym_shapes[cur])
-                    in (SymDim(sym2, h_dim), SymDim(sym2, 1))
+                    in (SymDim(sym2, phi_w), SymDim(sym2, 1))
                 ):
                     ext_ins.add(cur)
                     continue
@@ -463,13 +588,13 @@ def match_tile_cross_gemm_regions(
                 break
             if cur in parsed_gemms and cur != g2:
                 g1_sym, g1_op = parsed_gemms[cur]
-                if g1_sym == sym2 and g1_op.n_dim == h_dim:
+                if g1_sym == sym2 and g1_op.n_dim == phi_w:
                     found_g1s.add(cur)
                     continue
-                # Otherwise treat as an external dynamic input tensor (width H or 1).
+                # Otherwise treat as an external dynamic input tensor (width phi_w or 1).
                 if plan.steps[cur].node.spec.dtype == "float32" and _sym_product(
                     sym_shapes[cur]
-                ) in (SymDim(sym2, h_dim), SymDim(sym2, 1)):
+                ) in (SymDim(sym2, phi_w), SymDim(sym2, 1)):
                     ext_ins.add(cur)
                     continue
                 ok_walk = False
@@ -479,10 +604,10 @@ def match_tile_cross_gemm_regions(
             if cur in uniform_constants:
                 continue
             if not is_dynamic_step[cur]:
-                # Static scalar or 1D broadcast/bias vector of width H.
+                # Static scalar or 1D broadcast/bias vector of width phi_w.
                 if cur in static_offsets and int(
                     _sym_product(sym_shapes[cur]).factor
-                ) in (1, h_dim):
+                ) in (1, phi_w):
                     ext_ins.add(cur)
                     continue
                 if (
@@ -494,16 +619,48 @@ def match_tile_cross_gemm_regions(
                     continue
                 ok_walk = False
                 break
-            # Dynamic node: must be either an eligible lane-private pointwise op
-            # or an external pre-computed input of matching (sym2, H) or (sym2, 1).
+            # Dynamic node: must be either an eligible lane-private pointwise op,
+            # a contiguous inner slice (for split_gate or reading saved 2H buffers),
+            # or an external pre-computed input of matching (sym2, phi_w) or (sym2, 1).
             sh_c = sym_shapes[cur]
             prod_c = _sym_product(sh_c)
-            if prod_c not in (SymDim(sym2, h_dim), SymDim(sym2, 1)):
+            if prod_c not in (SymDim(sym2, phi_w), SymDim(sym2, 1)):
                 ok_walk = False
                 break
             if sh_c[0].sym != sym2:
                 ok_walk = False
                 break
+            if op_c == "slice" and prod_c == SymDim(sym2, phi_w):
+                sl_info = _match_contiguous_inner_slice(cur, sym2, phi_w)
+                if sl_info is None:
+                    ok_walk = False
+                    break
+                src_mat, src_w, col_lo = sl_info
+                if src_mat in excluded_steps:
+                    ok_walk = False
+                    break
+                if (
+                    not is_concat_cand
+                    and (phi_w % 16) == 0
+                    and src_w == 2 * phi_w
+                    and col_lo in (0, phi_w)
+                    and src_mat in parsed_gemms
+                    and src_mat != g2
+                    and src_mat not in used_steps
+                    and parsed_gemms[src_mat][0] == sym2
+                    and parsed_gemms[src_mat][1].n_dim == 2 * phi_w
+                ):
+                    # Candidate split-gate producer G1 (2*H -> H via half slices).
+                    phi_steps.add(cur)
+                    found_split_g1s.setdefault(src_mat, []).append((cur, col_lo))
+                    continue
+                # External sliced dynamic tensor (e.g. backward reading saved forward Z[2*H]).
+                if src_mat in used_steps and src_mat not in hbm_kept_used:
+                    ok_walk = False
+                    break
+                phi_steps.add(cur)
+                ext_ins.add(src_mat)
+                continue
             if op_c in _TILE_PHI_OPS and not st_c.node.spec.symmetries:
                 # Allow h_root / h_mat to be an output_step_set via save_h below;
                 # any earlier output_step_set intermediate cannot be absorbed.
@@ -520,18 +677,47 @@ def match_tile_cross_gemm_regions(
                     break
                 ext_ins.add(cur)
 
-        if not ok_walk or not found_g1s:
+        if not ok_walk:
             continue
-        # If multiple earlier GEMMs feed Phi (e.g. backward dH GEMM plus an
-        # unfused forward Z_saved GEMM), pick the latest GEMM as G1 and treat
-        # any earlier GEMM as an external tensor input.
-        g1 = max(found_g1s)
-        for earlier_g in found_g1s:
-            if earlier_g != g1:
-                ext_ins.add(earlier_g)
+
+        # Select gate_mode and producer GEMM g1.
+        gate_mode: typing.Literal["standard", "split_gate", "concat_gate"]
+        g1_slice_lo: tuple[int, ...] = ()
+        g1_slice_hi: tuple[int, ...] = ()
+        if is_concat_cand:
+            if not found_g1s:
+                continue
+            gate_mode = "concat_gate"
+            g1 = max(found_g1s)
+            for earlier_g in found_g1s:
+                if earlier_g != g1:
+                    ext_ins.add(earlier_g)
+        elif found_g1s:
+            gate_mode = "standard"
+            g1 = max(found_g1s)
+            for earlier_g in found_g1s:
+                if earlier_g != g1:
+                    ext_ins.add(earlier_g)
+            for sp_g in found_split_g1s:
+                ext_ins.add(sp_g)
+        elif found_split_g1s:
+            gate_mode = "split_gate"
+            g1 = max(found_split_g1s)
+            for sp_g in found_split_g1s:
+                if sp_g != g1:
+                    ext_ins.add(sp_g)
+            sl_pairs = found_split_g1s[g1]
+            g1_slice_lo = tuple(sorted(s for s, lo in sl_pairs if lo == 0))
+            g1_slice_hi = tuple(sorted(s for s, lo in sl_pairs if lo == phi_w))
+            if not g1_slice_lo and not g1_slice_hi:
+                continue
+        else:
+            continue
+
         _, op1 = parsed_gemms[g1]
         k_in = op1.k_dim
-        tile_m_pair = hw_budget.select_tile_m(k_in, h_dim, d_out)
+        h1_dim = op1.n_dim
+        tile_m_pair = hw_budget.select_tile_m(k_in, h1_dim, d_out, h2=h2_dim)
         if tile_m_pair is None or op1.weight_step not in static_offsets:
             continue
         bm_small, bm_large = tile_m_pair
@@ -542,9 +728,9 @@ def match_tile_cross_gemm_regions(
             continue
 
         # Check whether the final Phi output (h_mat / virtual reshape wrapper
-        # h_chain) has external consumers strictly after g2 (e.g. dW2 = H^T @ dY
-        # in training or residual skip connections). If so, keep it inside Phi
-        # and materialize val_h to HBM via save_h=True instead of aborting!
+        # h_chain) has external consumers (e.g. dW2 = H^T @ dY in training or
+        # residual skip connections). If so, keep it inside Phi and materialize
+        # val_h to HBM via save_h=True!
         h_ext_cons: set[int] = set()
         h_virt_keep: set[int] = set()
         if h_mat is not None and h_mat != g1 and h_mat in phi_steps:
@@ -560,49 +746,82 @@ def match_tile_cross_gemm_regions(
                         h_virt_keep.add(hc)
         save_h = False
         h_save_step = -1
+        h_ext_nonvirt: set[int] = set()
         if h_ext_cons:
             h_ext_nonvirt = _nonvirt_consumers(h_ext_cons, phi_steps | {g2})
-            if (
-                h_mat is None
-                or h_mat in excluded_steps
-                or any(c != -1 and c < g2 for c in h_ext_nonvirt)
-            ):
+            if h_mat is None or h_mat in excluded_steps:
                 continue
             save_h = True
             h_save_step = h_mat
 
-        # Refine phi_steps: any step outside h_chain (or h_chain when save_h is
-        # False) with a consumer outside (phi_steps | {g2}) cannot be absorbed ->
-        # demote it and its ancestors to ext_ins (aborting if it depends on g1!).
+        # Refine phi_steps: any non-virtual step outside h_chain (or h_chain when
+        # save_h is False) with a consumer outside (phi_steps | {g2}) cannot be
+        # absorbed -> demote it to ext_ins (aborting if it depends on g1!).
+        # Virtual steps that do NOT depend on g1 (e.g. shared clamp/sigmoid/slice
+        # expressions in 2nd-order AD) can be freely inlined in registers without
+        # demotion; simply keep externally-referenced virtual steps out of
+        # absorbed_steps so other kernels still inline them cleanly.
         protected_h_outputs = h_chain_set if save_h else frozenset()
+        g1_slice_set = frozenset(g1_slice_lo) | frozenset(g1_slice_hi)
+
+        def _is_virt_g1_view(u_s: int) -> bool:
+            cur_v = u_s
+            while plan.steps[cur_v].virtual:
+                if cur_v in g1_slice_set:
+                    return True
+                op_v = plan.steps[cur_v].node.op
+                if (
+                    op_v in ("reshape", "stop_gradient")
+                    and len(plan.steps[cur_v].inputs) == 1
+                ):
+                    cur_v = plan.steps[cur_v].inputs[0]
+                    continue
+                return False
+            return False
+
+        dep_on_g1: dict[int, bool] = {g1: True}
+        for u in sorted(phi_steps):
+            dep_on_g1[u] = any(dep_on_g1.get(ch, False) for ch in plan.steps[u].inputs)
         demoted: set[int] = set()
+        shared_virt_keep: set[int] = set()
         changed_d = True
         while changed_d:
             changed_d = False
             for u in list(phi_steps):
-                if u in demoted or u in protected_h_outputs:
+                if u in demoted or u in protected_h_outputs or u in shared_virt_keep:
                     continue
-                if u in output_step_set or any(
-                    c not in phi_steps and c != g2 for c in consumers[u]
+                has_ext_c = u in output_step_set or any(
+                    (c not in phi_steps or c in demoted or c in shared_virt_keep)
+                    and c != g2
+                    for c in consumers[u]
+                )
+                if not has_ext_c:
+                    continue
+                if plan.steps[u].virtual and (
+                    not dep_on_g1.get(u, False) or _is_virt_g1_view(u)
                 ):
-                    demoted.add(u)
+                    shared_virt_keep.add(u)
                     changed_d = True
+                    continue
+                demoted.add(u)
+                changed_d = True
         # Check if any demoted step transitively depends on g1 -> if so, abort this chain
         # (an intermediate of Phi escapes to an external consumer!).
-        dep_on_g1: dict[int, bool] = {g1: True}
-        for u in sorted(phi_steps):
-            dep_on_g1[u] = any(dep_on_g1.get(ch, False) for ch in plan.steps[u].inputs)
         if any(dep_on_g1.get(u, False) for u in demoted):
             continue
         # Remove demoted steps (and any non-g1-dependent steps only feeding demoted)
         # from phi_steps and record non-virtual demoted boundary steps in ext_ins.
         if demoted:
             phi_steps -= demoted
-            # Re-walk backward from h_root stopping at {g1} | demoted | ext_ins!
             new_phi: set[int] = set()
             new_ext: set[int] = set()
-            stk2 = [h_root]
-            vis2: set[int] = set()
+            if is_concat_cand:
+                new_phi.update(h_chain)
+                stk2: list[int] = [cb0, cb1]
+                vis2: set[int] = set(h_chain)
+            else:
+                stk2 = [h_root]
+                vis2 = set()
             ok2 = True
             while stk2:
                 cur = stk2.pop()
@@ -617,6 +836,14 @@ def match_tile_cross_gemm_regions(
                     continue
                 if cur in phi_steps:
                     new_phi.add(cur)
+                    if plan.steps[cur].node.op == "slice":
+                        sl_info2 = _match_contiguous_inner_slice(cur, sym2, phi_w)
+                        if sl_info2 is None:
+                            ok2 = False
+                            break
+                        if sl_info2[0] != g1:
+                            new_ext.add(sl_info2[0])
+                        continue
                     for ch in plan.steps[cur].inputs:
                         stk2.append(ch)
                 else:
@@ -628,14 +855,37 @@ def match_tile_cross_gemm_regions(
                 continue
             phi_steps = new_phi
             ext_ins = new_ext
+            if gate_mode == "split_gate":
+                g1_slice_lo = tuple(s for s in g1_slice_lo if s in phi_steps)
+                g1_slice_hi = tuple(s for s in g1_slice_hi if s in phi_steps)
+                if not g1_slice_lo and not g1_slice_hi:
+                    continue
 
-        # Every external input to phi must be produced before g2 (and if dynamic,
-        # not in excluded_steps, with <= 4 distinct dynamic ext inputs).
+        # Require all external consumers of g1, h_mat, and g2 to execute strictly
+        # after g2 so anchoring the fused kernel at g2 preserves topological order.
+        g1_ext_cons = _nonvirt_consumers(
+            consumers[g1], (phi_steps - shared_virt_keep) | {g2}
+        )
+        g2_ext_cons = _nonvirt_consumers(consumers[g2], phi_steps | {g2})
+        all_ext_cons = g1_ext_cons | h_ext_nonvirt | g2_ext_cons
         dyn_ext_ins = [e for e in sorted(ext_ins) if is_dynamic_step[e]]
-        if len(dyn_ext_ins) > 4:
+        all_kernel_ins = (
+            x_unw,
+            op1.weight_step,
+            op2.weight_step,
+            *ext_ins,
+        )
+        max_in_step = max(all_kernel_ins) if all_kernel_ins else -1
+
+        anchor_step = g2
+        if any(c != -1 and c < g2 for c in all_ext_cons):
+            continue
+
+        # Every external input to phi must be produced strictly before anchor_step.
+        if len(dyn_ext_ins) > 6:
             continue
         if any(
-            e >= g2
+            e >= anchor_step
             or e in excluded_steps
             or (e in used_steps and e not in hbm_kept_used)
             or plan.steps[e].virtual
@@ -643,18 +893,23 @@ def match_tile_cross_gemm_regions(
             for e in dyn_ext_ins
         ):
             continue
+        if max_in_step >= anchor_step:
+            continue
         if len(phi_steps) > hw_budget.max_phi_steps:
             continue
-        # Ensure g1's own external consumers (resolved through virtual ops) all
-        # execute strictly AFTER g2 so anchoring the fused kernel at g2 preserves
-        # topological order!
-        g1_ext_cons = _nonvirt_consumers(consumers[g1], phi_steps | {g2})
-        if any(c != -1 and c < g2 for c in g1_ext_cons):
-            continue
         save_z = bool(g1_ext_cons)
-        # Keep externally-referenced virtual reshape wrappers of h_save_step out
-        # of absorbed_steps so downstream consumers still alias h_save_step cleanly.
-        absorbed = frozenset(({g1, g2} | phi_steps) - h_virt_keep)
+        # Roofline cost model: fusing G1 -> Phi -> G2 must eliminate HBM
+        # materialization of at least one intermediate (Z or H). If BOTH Z and
+        # H escape to external consumers, fusing writes 3 full matrices from one
+        # kernel with zero HBM write reduction and can block downstream dynK
+        # operand prologues.
+        if save_z and save_h:
+            continue
+        # Keep externally-referenced virtual wrappers / shared virtual ops out
+        # of absorbed_steps so downstream consumers still alias/inline them cleanly.
+        absorbed = frozenset(({g1, g2} | phi_steps) - h_virt_keep - shared_virt_keep)
+        if anchor_step not in absorbed:
+            continue
         if absorbed & used_steps:
             continue
         if op1.in_step in absorbed or op2.weight_step in absorbed:
@@ -666,10 +921,8 @@ def match_tile_cross_gemm_regions(
             continue
         # Check that g1 -> phi -> g2 actually saves HBM or launches:
         # Either save_z is False (eliminates Z) or H >= 32 (eliminates H read + launch).
-        if save_z and h_dim < 32 and not phi_steps:
+        if save_z and max(h1_dim, h2_dim) < 32 and not phi_steps:
             continue
-
-        # Also check that g1's input X is not produced inside (g1, g2) (always < g1).
         if x_unw >= g1:
             continue
 
@@ -691,7 +944,11 @@ def match_tile_cross_gemm_regions(
                 in_step=g1,
                 out_step=h_root,
                 ext_inputs=tuple(sorted(ext_ins)),
-                width=h_dim,
+                width=phi_w,
+                gate_mode=gate_mode,
+                g1_slice_lo_steps=g1_slice_lo,
+                g1_slice_hi_steps=g1_slice_hi,
+                concat_branches=(cb0, cb1),
             ),
             gemm2=op2,
             save_z=save_z,
@@ -701,7 +958,7 @@ def match_tile_cross_gemm_regions(
             bm_large=bm_large,
             absorbed_steps=absorbed,
             first_step=g1,
-            anchor_step=g2,
+            anchor_step=anchor_step,
         )
         regions.append(reg)
         used_steps.update(absorbed)
@@ -786,18 +1043,34 @@ def emit_tile_cross_gemm_kernel(
     g2 = reg.gemm2
     pw = reg.pointwise
     k1 = g1.k_dim
-    h = g1.n_dim
+    h1 = g1.n_dim
+    h2 = g2.k_dim
+    phi_w = pw.width
     d2 = g2.n_dim
+    gate_mode = pw.gate_mode
 
     k1_pad = ((k1 + 15) // 16) * 16
-    h_pad = ((h + 15) // 16) * 16
+    h1_pad = ((h1 + 15) // 16) * 16
+    h2_pad = ((h2 + 15) // 16) * 16
     d2_pad = ((d2 + 15) // 16) * 16
-    act_stride = max(k1_pad, h_pad) + 8
-    w1_stride = h_pad + 8
+    z_is_lp = reg.save_z and (g1.gemm_step in fp16_dyn_steps)
+    h_is_lp = reg.save_h and (reg.h_save_step in fp16_dyn_steps)
+    y_is_lp = g2.gemm_step in fp16_dyn_steps
+    act_stride = (
+        max(
+            k1_pad,
+            h1_pad if z_is_lp else 0,
+            h2_pad,
+            d2_pad if y_is_lp else 0,
+        )
+        + 8
+    )
+    w1_stride = h1_pad + 8
     w2_stride = d2_pad + 8
-    sm_w_elems = max(k1_pad * w1_stride, h_pad * w2_stride)
-    h_tiles8 = h_pad // 8
-    h_pairs16 = h_pad // 16
+    sm_w_elems = max(k1_pad * w1_stride, h2_pad * w2_stride)
+    h1_tiles8 = h1_pad // 8
+    h1_pairs16 = h1_pad // 16
+    phi_tiles8 = phi_w // 8 if gate_mode != "standard" else h1_tiles8
     d2_tiles8 = d2_pad // 8
     d2_pairs16 = d2_pad // 16
 
@@ -887,42 +1160,101 @@ def emit_tile_cross_gemm_kernel(
         )
 
     w1_load_code = _emit_w_load(
-        g1.weight_step, k1, h, k1_pad, h_pad, w1_stride, g1.weight_transposed
+        g1.weight_step, k1, h1, k1_pad, h1_pad, w1_stride, g1.weight_transposed
     )
     w2_load_code = _emit_w_load(
-        g2.weight_step, h, d2, h_pad, d2_pad, w2_stride, g2.weight_transposed
+        g2.weight_step, h2, d2, h2_pad, d2_pad, w2_stride, g2.weight_transposed
     )
 
     # Cooperative input X loader: loads [valid_m, K_in] -> sm_act[BM, ACT_STRIDE].
+    # Uses vectorized 64-bit (4 x BF16/FP16) coalesced loads whenever K_in % 4 == 0.
     x_is_lp = x_step in fp16_dyn_steps
-    x_ptr_expr = (
-        f"reinterpret_cast<const {el_ty}*>(dyn_arena + dyn_off_{x_sl})"
-        if x_is_lp
-        else f"reinterpret_cast<const float*>(dyn_arena + dyn_off_{x_sl})"
-    )
-    x_ld_val = (
-        f"__ldg(x_ptr + static_cast<size_t>(blk_m0 + r) * {k1}ULL + c)"
-        if x_is_lp
-        else f"{f_to_el}(__ldg(x_ptr + static_cast<size_t>(blk_m0 + r) * {k1}ULL + c))"
-    )
-    x_load_code = (
-        f"  {{\n"
-        f"    const auto* __restrict__ x_ptr = {x_ptr_expr};\n"
-        f"    for (int idx = tid; idx < BM * {k1_pad}; idx += THREADS) {{\n"
-        f"      const int r = idx / {k1_pad};\n"
-        f"      const int c = idx - r * {k1_pad};\n"
-        f"      sm_act[r * {act_stride} + c] = (r < valid_m && c < {k1}) ? {x_ld_val} : {f_to_el}(0.0f);\n"
-        f"    }}\n"
-        f"  }}"
-    )
+    if x_is_lp and (k1 % 4) == 0 and k1 == k1_pad:
+        k1_v4 = k1 // 4
+        x_load_code = (
+            f"  {{\n"
+            f"    const uint2* __restrict__ x_v4 = reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{x_sl});\n"
+            f"    const uint2 z_v4 = make_uint2(0u, 0u);\n"
+            f"    for (int idx = tid; idx < BM * {k1_v4}; idx += THREADS) {{\n"
+            f"      const int r = idx / {k1_v4};\n"
+            f"      const int c4 = idx - r * {k1_v4};\n"
+            f"      *reinterpret_cast<uint2*>(&sm_act[r * {act_stride} + c4 * 4]) = "
+            f"(r < valid_m) ? __ldg(x_v4 + static_cast<size_t>(blk_m0 + r) * {k1_v4}ULL + c4) : z_v4;\n"
+            f"    }}\n"
+            f"  }}"
+        )
+    else:
+        x_ptr_expr = (
+            f"reinterpret_cast<const {el_ty}*>(dyn_arena + dyn_off_{x_sl})"
+            if x_is_lp
+            else f"reinterpret_cast<const float*>(dyn_arena + dyn_off_{x_sl})"
+        )
+        x_ld_val = (
+            f"__ldg(x_ptr + static_cast<size_t>(blk_m0 + r) * {k1}ULL + c)"
+            if x_is_lp
+            else f"{f_to_el}(__ldg(x_ptr + static_cast<size_t>(blk_m0 + r) * {k1}ULL + c))"
+        )
+        x_load_code = (
+            f"  {{\n"
+            f"    const auto* __restrict__ x_ptr = {x_ptr_expr};\n"
+            f"    for (int idx = tid; idx < BM * {k1_pad}; idx += THREADS) {{\n"
+            f"      const int r = idx / {k1_pad};\n"
+            f"      const int c = idx - r * {k1_pad};\n"
+            f"      sm_act[r * {act_stride} + c] = (r < valid_m && c < {k1}) ? {x_ld_val} : {f_to_el}(0.0f);\n"
+            f"    }}\n"
+            f"  }}"
+        )
 
-    # Compile arbitrary pointwise DAG Phi(node_i, col_c, val_z) -> float.
+    # Helper to emit a 100%-coalesced cooperative SMEM -> HBM lowp tile stream.
+    def _emit_coalesced_smem_store_lp(dst_slot: int, width: int) -> str:
+        if (width % 4) == 0:
+            w_v4 = width // 4
+            return (
+                f"  {{\n"
+                f"    uint2* __restrict__ dst_v4 = reinterpret_cast<uint2*>(dyn_arena + dyn_off_{dst_slot});\n"
+                f"    for (int idx = tid; idx < valid_m * {w_v4}; idx += THREADS) {{\n"
+                f"      const int r = idx / {w_v4};\n"
+                f"      const int c4 = idx - r * {w_v4};\n"
+                f"      dst_v4[static_cast<size_t>(blk_m0 + r) * {w_v4}ULL + c4] = "
+                f"*reinterpret_cast<const uint2*>(&sm_act[r * {act_stride} + c4 * 4]);\n"
+                f"    }}\n"
+                f"  }}"
+            )
+        return (
+            f"  {{\n"
+            f"    {el_ty}* __restrict__ dst_p = reinterpret_cast<{el_ty}*>(dyn_arena + dyn_off_{dst_slot});\n"
+            f"    for (int idx = tid; idx < valid_m * {width}; idx += THREADS) {{\n"
+            f"      const int r = idx / {width};\n"
+            f"      const int c = idx - r * {width};\n"
+            f"      dst_p[static_cast<size_t>(blk_m0 + r) * {width}ULL + c] = sm_act[r * {act_stride} + c];\n"
+            f"    }}\n"
+            f"  }}"
+        )
+
+    # Compile arbitrary pointwise DAG Phi(node_i, col_c, ...) -> float(s).
     phi_lines: list[str] = []
-    lvars_phi: dict[int, str] = {z_step: "val_z"}
+    if gate_mode == "split_gate":
+        lvars_phi: dict[int, str] = {}
+        for s_lo in pw.g1_slice_lo_steps:
+            lvars_phi[s_lo] = "val_z0"
+        for s_hi in pw.g1_slice_hi_steps:
+            lvars_phi[s_hi] = "val_z1"
+        skip_phi = set(pw.g1_slice_lo_steps) | set(pw.g1_slice_hi_steps)
+    else:
+        lvars_phi = {z_step: "val_z"}
+        skip_phi = set()
+    if gate_mode == "concat_gate":
+        cur_c = pw.out_step
+        while plan.steps[cur_c].virtual:
+            skip_phi.add(cur_c)
+            cur_c = plan.steps[cur_c].inputs[0]
+        skip_phi.add(cur_c)
+
     phi_tmp = [0]
-    for s_p in pw.steps:
-        if plan.steps[s_p].virtual:
-            continue
+
+    def _emit_phi_step(s_p: int) -> str:
+        if s_p in lvars_phi:
+            return lvars_phi[s_p]
         w_sp = int(_sym_product(sym_shapes[s_p]).factor)
         loc_v = "0u" if w_sp == 1 else "col_c"
         pre_p, val_p = _emit_step_compute_stmt(
@@ -952,58 +1284,264 @@ def emit_tile_cross_gemm_kernel(
         v_nm = f"reg_s{s_p}"
         phi_lines.append(f"    const {v_ty} {v_nm} = {val_p};")
         lvars_phi[s_p] = v_nm
+        return v_nm
 
-    # Resolve final Phi output expression (handle virtual reshape/stop_gradient on pw.out_step).
-    cur_out = pw.out_step
-    while cur_out not in lvars_phi and plan.steps[cur_out].virtual:
-        cur_out = plan.steps[cur_out].inputs[0]
-    phi_ret_expr = lvars_phi.get(cur_out, "val_z")
+    for s_p in pw.steps:
+        if s_p in skip_phi or plan.steps[s_p].virtual:
+            continue
+        _emit_phi_step(s_p)
 
-    z_scale_expr = (
-        "raw_z" if g1.coeff == (1, 1) else f"({_cuda_lit('float32', g1.coeff)} * raw_z)"
-    )
+    def _resolve_phi_expr(s_end: int, fallback: str) -> str:
+        cur = s_end
+        while (
+            cur not in lvars_phi
+            and plan.steps[cur].virtual
+            and plan.steps[cur].node.op in ("reshape", "stop_gradient")
+            and len(plan.steps[cur].inputs) == 1
+        ):
+            cur = plan.steps[cur].inputs[0]
+        if cur in lvars_phi:
+            return lvars_phi[cur]
+        if cur in pw.steps:
+            return _emit_phi_step(cur)
+        return fallback
+
+    if gate_mode == "concat_gate":
+        phi_ret0 = _resolve_phi_expr(pw.concat_branches[0], "val_z")
+        phi_ret1 = _resolve_phi_expr(pw.concat_branches[1], "val_z")
+        phi_ret_expr = ""
+    else:
+        phi_ret_expr = _resolve_phi_expr(pw.out_step, "val_z")
+        phi_ret0 = phi_ret1 = ""
+
+    def _scale_z(raw_nm: str) -> str:
+        return (
+            raw_nm
+            if g1.coeff == (1, 1)
+            else f"({_cuda_lit('float32', g1.coeff)} * {raw_nm})"
+        )
+
     y_scale_expr = (
         "raw_y" if g2.coeff == (1, 1) else f"({_cuda_lit('float32', g2.coeff)} * raw_y)"
     )
 
-    if reg.save_z:
-        if z_step in fp16_dyn_steps:
+    # Coalesced save_z:
+    # - When Z is stored in BF16/FP16 (z_is_lp), stage acc1 -> sm_act -> HBM via
+    #   vectorized 64-bit (4 x BF16) coalesced writes right after GEMM 1 while
+    #   sm_act is dead, eliminating 8x uncoalesced 2-byte STG.U16 amplification!
+    # - When Z is stored in FP32, write directly from registers in apply_phi_store.
+    if reg.save_z and z_is_lp:
+        z_stage_code = f"""  {{
+    const int zg = lane >> 2;
+    const int zt = lane & 3;
+    const int zr0 = wm0 + zg;
+    const int zr1 = wm0 + zg + 8;
+#pragma unroll
+    for (int nt = 0; nt < {h1_tiles8}; ++nt) {{
+      const int zc0 = nt * 8 + zt * 2;
+      if (zr0 < valid_m && zc0 < {h1}) {{
+        sm_act[zr0 * {act_stride} + zc0] = {f_to_el}({_scale_z("acc1[nt][0]")});
+        if (zc0 + 1 < {h1}) sm_act[zr0 * {act_stride} + zc0 + 1] = {f_to_el}({_scale_z("acc1[nt][1]")});
+      }}
+      if (zr1 < valid_m && zc0 < {h1}) {{
+        sm_act[zr1 * {act_stride} + zc0] = {f_to_el}({_scale_z("acc1[nt][2]")});
+        if (zc0 + 1 < {h1}) sm_act[zr1 * {act_stride} + zc0 + 1] = {f_to_el}({_scale_z("acc1[nt][3]")});
+      }}
+    }}
+  }}
+  __syncthreads();
+{_emit_coalesced_smem_store_lp(z_sl, h1)}
+  __syncthreads();"""
+        z_store_stmt = ""
+    elif reg.save_z:
+        z_stage_code = ""
+
+        def _z_store(col_e: str, val_e: str) -> str:
+            return (
+                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
+                f"[static_cast<size_t>(node_i) * {h1}ULL + ({col_e})] = {val_e};"
+            )
+
+        if gate_mode == "split_gate":
             z_store_stmt = (
-                f"reinterpret_cast<{el_ty}*>(dyn_arena + dyn_off_{z_sl})"
-                f"[static_cast<size_t>(node_i) * {h}ULL + col_c] = {f_to_el}(val_z);"
+                _z_store("col_c", "val_z0")
+                + "\n      "
+                + _z_store(f"col_c + {phi_w}u", "val_z1")
             )
         else:
-            z_store_stmt = (
-                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
-                f"[static_cast<size_t>(node_i) * {h}ULL + col_c] = val_z;"
-            )
+            z_store_stmt = _z_store("col_c", "val_z")
     else:
+        z_stage_code = ""
         z_store_stmt = ""
 
-    if reg.save_h:
-        if reg.h_save_step in fp16_dyn_steps:
+    # Coalesced save_h:
+    # - When H is stored in BF16/FP16 (h_is_lp), H_act is ALREADY resident in
+    #   sm_act right after Stage 2's __syncthreads()! Stream it out coalesced
+    #   with ZERO extra barriers and ZERO extra SMEM!
+    if reg.save_h and h_is_lp:
+        h_store_stmt = ""
+        h_post_sync_store = _emit_coalesced_smem_store_lp(h_sl, h2)
+    elif reg.save_h:
+        h_post_sync_store = ""
+
+        def _h_store(col_e: str, val_e: str) -> str:
+            return (
+                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                f"[static_cast<size_t>(node_i) * {h2}ULL + ({col_e})] = {val_e};"
+            )
+
+        if gate_mode == "concat_gate":
             h_store_stmt = (
-                f"reinterpret_cast<{el_ty}*>(dyn_arena + dyn_off_{h_sl})"
-                f"[static_cast<size_t>(node_i) * {h}ULL + col_c] = {f_to_el}(val_h);"
+                _h_store("col_c", "val_h0")
+                + "\n      "
+                + _h_store(f"col_c + {phi_w}u", "val_h1")
             )
         else:
-            h_store_stmt = (
-                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
-                f"[static_cast<size_t>(node_i) * {h}ULL + col_c] = val_h;"
-            )
+            h_store_stmt = _h_store("col_c", "val_h")
     else:
         h_store_stmt = ""
+        h_post_sync_store = ""
 
-    if y_step in fp16_dyn_steps:
-        y_store_stmt = (
-            f"reinterpret_cast<{el_ty}*>(dyn_arena + dyn_off_{y_sl})"
-            f"[static_cast<size_t>(node_i) * {d2}ULL + col_c] = {f_to_el}(val_y);"
-        )
+    if gate_mode == "split_gate":
+        stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z0, float raw_z1) {{
+    if (c_loc < {phi_w} && r_loc < valid_m) {{
+      const int64_t node_i = blk_m0 + r_loc;
+      const unsigned int col_c = static_cast<unsigned int>(c_loc);
+      const float val_z0 = {_scale_z("raw_z0")};
+      const float val_z1 = {_scale_z("raw_z1")};
+      {z_store_stmt}
+{chr(10).join(phi_lines)}
+      const float val_h = {phi_ret_expr};
+      {h_store_stmt}
+      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(val_h);
+    }} else if (c_loc < {h2_pad}) {{
+      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(0.0f);
+    }}
+  }};
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int row0 = wm0 + g;
+  const int row1 = wm0 + g + 8;
+#pragma unroll
+  for (int nt = 0; nt < {phi_tiles8}; ++nt) {{
+    const int col0 = nt * 8 + t * 2;
+    apply_phi_store(row0, col0, acc1[nt][0], acc1[nt + {phi_tiles8}][0]);
+    apply_phi_store(row0, col0 + 1, acc1[nt][1], acc1[nt + {phi_tiles8}][1]);
+    apply_phi_store(row1, col0, acc1[nt][2], acc1[nt + {phi_tiles8}][2]);
+    apply_phi_store(row1, col0 + 1, acc1[nt][3], acc1[nt + {phi_tiles8}][3]);
+  }}"""
+    elif gate_mode == "concat_gate":
+        stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z) {{
+    if (c_loc < {phi_w} && r_loc < valid_m) {{
+      const int64_t node_i = blk_m0 + r_loc;
+      const unsigned int col_c = static_cast<unsigned int>(c_loc);
+      const float val_z = {_scale_z("raw_z")};
+      {z_store_stmt}
+{chr(10).join(phi_lines)}
+      const float val_h0 = {phi_ret0};
+      const float val_h1 = {phi_ret1};
+      {h_store_stmt}
+      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(val_h0);
+      sm_act[r_loc * {act_stride} + c_loc + {phi_w}] = {f_to_el}(val_h1);
+    }} else if (c_loc < {phi_w}) {{
+      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(0.0f);
+      sm_act[r_loc * {act_stride} + c_loc + {phi_w}] = {f_to_el}(0.0f);
+    }}
+  }};
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int row0 = wm0 + g;
+  const int row1 = wm0 + g + 8;
+#pragma unroll
+  for (int nt = 0; nt < {phi_tiles8}; ++nt) {{
+    const int col0 = nt * 8 + t * 2;
+    apply_phi_store(row0, col0, acc1[nt][0]);
+    apply_phi_store(row0, col0 + 1, acc1[nt][1]);
+    apply_phi_store(row1, col0, acc1[nt][2]);
+    apply_phi_store(row1, col0 + 1, acc1[nt][3]);
+  }}"""
     else:
-        y_store_stmt = (
-            f"reinterpret_cast<float*>(dyn_arena + dyn_off_{y_sl})"
-            f"[static_cast<size_t>(node_i) * {d2}ULL + col_c] = val_y;"
-        )
+        stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z) {{
+    if (c_loc < {h1} && r_loc < valid_m) {{
+      const int64_t node_i = blk_m0 + r_loc;
+      const unsigned int col_c = static_cast<unsigned int>(c_loc);
+      const float val_z = {_scale_z("raw_z")};
+      {z_store_stmt}
+{chr(10).join(phi_lines)}
+      const float val_h = {phi_ret_expr};
+      {h_store_stmt}
+      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(val_h);
+    }} else if (c_loc < {h2_pad}) {{
+      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(0.0f);
+    }}
+  }};
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int row0 = wm0 + g;
+  const int row1 = wm0 + g + 8;
+#pragma unroll
+  for (int nt = 0; nt < {h1_tiles8}; ++nt) {{
+    const int col0 = nt * 8 + t * 2;
+    apply_phi_store(row0, col0, acc1[nt][0]);
+    apply_phi_store(row0, col0 + 1, acc1[nt][1]);
+    apply_phi_store(row1, col0, acc1[nt][2]);
+    apply_phi_store(row1, col0 + 1, acc1[nt][3]);
+  }}"""
+
+    # Coalesced Y epilogue:
+    # - When Y is stored in BF16/FP16 (y_is_lp), stage acc2 -> sm_act (dead
+    #   after GEMM 2) and stream out with 100%-coalesced uint2 (4 x BF16) stores!
+    # - When Y is FP32 and d2 % 2 == 0, emit paired float2 (64-bit) stores!
+    if y_is_lp:
+        y_epilogue_code = f"""  __syncthreads();
+#pragma unroll
+  for (int nt = 0; nt < {d2_tiles8}; ++nt) {{
+    const int col0 = nt * 8 + t * 2;
+    if (row0 < valid_m && col0 < {d2}) {{
+      sm_act[row0 * {act_stride} + col0] = {f_to_el}({y_scale_expr.replace("raw_y", "acc2[nt][0]")});
+      if (col0 + 1 < {d2}) sm_act[row0 * {act_stride} + col0 + 1] = {f_to_el}({y_scale_expr.replace("raw_y", "acc2[nt][1]")});
+    }}
+    if (row1 < valid_m && col0 < {d2}) {{
+      sm_act[row1 * {act_stride} + col0] = {f_to_el}({y_scale_expr.replace("raw_y", "acc2[nt][2]")});
+      if (col0 + 1 < {d2}) sm_act[row1 * {act_stride} + col0 + 1] = {f_to_el}({y_scale_expr.replace("raw_y", "acc2[nt][3]")});
+    }}
+  }}
+  __syncthreads();
+{_emit_coalesced_smem_store_lp(y_sl, d2)}"""
+    elif (d2 % 2) == 0:
+        y_epilogue_code = f"""  {{
+    float* __restrict__ y_out = reinterpret_cast<float*>(dyn_arena + dyn_off_{y_sl});
+#pragma unroll
+    for (int nt = 0; nt < {d2_tiles8}; ++nt) {{
+      const int col0 = nt * 8 + t * 2;
+      if (col0 < {d2}) {{
+        if (row0 < valid_m) {{
+          *reinterpret_cast<float2*>(&y_out[static_cast<size_t>(blk_m0 + row0) * {d2}ULL + col0]) =
+              make_float2({y_scale_expr.replace("raw_y", "acc2[nt][0]")}, {y_scale_expr.replace("raw_y", "acc2[nt][1]")});
+        }}
+        if (row1 < valid_m) {{
+          *reinterpret_cast<float2*>(&y_out[static_cast<size_t>(blk_m0 + row1) * {d2}ULL + col0]) =
+              make_float2({y_scale_expr.replace("raw_y", "acc2[nt][2]")}, {y_scale_expr.replace("raw_y", "acc2[nt][3]")});
+        }}
+      }}
+    }}
+  }}"""
+    else:
+        y_epilogue_code = f"""  auto store_y = [&](int r_loc, int c_loc, float raw_y) {{
+    if (c_loc < {d2} && r_loc < valid_m) {{
+      const int64_t node_i = blk_m0 + r_loc;
+      const float val_y = {y_scale_expr};
+      reinterpret_cast<float*>(dyn_arena + dyn_off_{y_sl})[static_cast<size_t>(node_i) * {d2}ULL + c_loc] = val_y;
+    }}
+  }};
+#pragma unroll
+  for (int nt = 0; nt < {d2_tiles8}; ++nt) {{
+    const int col0 = nt * 8 + t * 2;
+    store_y(row0, col0, acc2[nt][0]);
+    store_y(row0, col0 + 1, acc2[nt][1]);
+    store_y(row1, col0, acc2[nt][2]);
+    store_y(row1, col0 + 1, acc2[nt][3]);
+  }}"""
 
     kname = f"{prefix}tile_gemm2_r{reg.region_id}"
     reg_sid = sym_ids[reg.sym_name]
@@ -1026,7 +1564,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
   const int valid_m = static_cast<int>(min(static_cast<int64_t>(BM), n_nodes - blk_m0));
   if (valid_m <= 0) return;
 
-  // Stage 1: Load X tile [BM, K1] and W1 [K1, H] into shared memory.
+  // Stage 1: Load X tile [BM, K1] and W1 [K1, H1] into shared memory.
 {x_load_code}
 {w1_load_code}
   __syncthreads();
@@ -1037,10 +1575,10 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
   const int b_k_off = ((b_m_idx & 1) << 3) + (lane & 7);
   const int b_n_off = (b_m_idx >> 1) << 3;
 
-  // GEMM 1: Z = X @ op(W1) [16 x H_pad per warp in FP32 registers]
-  float acc1[{h_tiles8}][4];
+  // GEMM 1: Z = X @ op(W1) [16 x H1_pad per warp in FP32 registers]
+  float acc1[{h1_tiles8}][4];
 #pragma unroll
-  for (int nt = 0; nt < {h_tiles8}; ++nt) {{
+  for (int nt = 0; nt < {h1_tiles8}; ++nt) {{
     acc1[nt][0] = 0.0f; acc1[nt][1] = 0.0f; acc1[nt][2] = 0.0f; acc1[nt][3] = 0.0f;
   }}
 #pragma unroll
@@ -1048,7 +1586,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
     uint32_t a0, a1, a2, a3;
     {prefix}tile_ldmatrix_x4(a0, a1, a2, a3, &sm_act[a_r * {act_stride} + kk + a_c_off]);
 #pragma unroll
-    for (int np = 0; np < {h_pairs16}; ++np) {{
+    for (int np = 0; np < {h1_pairs16}; ++np) {{
       uint32_t b0, b1, b2, b3;
       {prefix}tile_ldmatrix_x4_trans(
           b0, b1, b2, b3, &sm_w[(kk + b_k_off) * {w1_stride} + np * 16 + b_n_off]);
@@ -1062,35 +1600,12 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
   }}
   __syncthreads();
 
-  // Stage 2: Load W2 [H, D2] into sm_w while applying Phi(Z) -> sm_act in registers!
+  // Stage 2: Optionally stream Z -> HBM coalesced, load W2 [H2, D2], apply Phi(Z) -> sm_act!
 {w2_load_code}
-  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z) {{
-    if (c_loc < {h} && r_loc < valid_m) {{
-      const int64_t node_i = blk_m0 + r_loc;
-      const unsigned int col_c = static_cast<unsigned int>(c_loc);
-      const float val_z = {z_scale_expr};
-      {z_store_stmt}
-{chr(10).join(phi_lines)}
-      const float val_h = {phi_ret_expr};
-      {h_store_stmt}
-      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(val_h);
-    }} else if (c_loc < {h_pad}) {{
-      sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(0.0f);
-    }}
-  }};
-  const int g = lane >> 2;
-  const int t = lane & 3;
-  const int row0 = wm0 + g;
-  const int row1 = wm0 + g + 8;
-#pragma unroll
-  for (int nt = 0; nt < {h_tiles8}; ++nt) {{
-    const int col0 = nt * 8 + t * 2;
-    apply_phi_store(row0, col0, acc1[nt][0]);
-    apply_phi_store(row0, col0 + 1, acc1[nt][1]);
-    apply_phi_store(row1, col0, acc1[nt][2]);
-    apply_phi_store(row1, col0 + 1, acc1[nt][3]);
-  }}
+{z_stage_code}
+{stage2_phi_code}
   __syncthreads();
+{h_post_sync_store}
 
   // Stage 3: GEMM 2: Y = H_act @ op(W2) [16 x D2_pad per warp]
   float acc2[{d2_tiles8}][4];
@@ -1099,7 +1614,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
     acc2[nt][0] = 0.0f; acc2[nt][1] = 0.0f; acc2[nt][2] = 0.0f; acc2[nt][3] = 0.0f;
   }}
 #pragma unroll
-  for (int kk = 0; kk < {h_pad}; kk += 16) {{
+  for (int kk = 0; kk < {h2_pad}; kk += 16) {{
     uint32_t a0, a1, a2, a3;
     {prefix}tile_ldmatrix_x4(a0, a1, a2, a3, &sm_act[a_r * {act_stride} + kk + a_c_off]);
 #pragma unroll
@@ -1116,22 +1631,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
     }}
   }}
 
-  auto store_y = [&](int r_loc, int c_loc, float raw_y) {{
-    if (c_loc < {d2} && r_loc < valid_m) {{
-      const int64_t node_i = blk_m0 + r_loc;
-      const unsigned int col_c = static_cast<unsigned int>(c_loc);
-      const float val_y = {y_scale_expr};
-      {y_store_stmt}
-    }}
-  }};
-#pragma unroll
-  for (int nt = 0; nt < {d2_tiles8}; ++nt) {{
-    const int col0 = nt * 8 + t * 2;
-    store_y(row0, col0, acc2[nt][0]);
-    store_y(row0, col0 + 1, acc2[nt][1]);
-    store_y(row1, col0, acc2[nt][2]);
-    store_y(row1, col0 + 1, acc2[nt][3]);
-  }}
+{y_epilogue_code}
 }}
 """
 
