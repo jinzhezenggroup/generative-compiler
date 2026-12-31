@@ -1459,3 +1459,143 @@ def test_reduce_smem_staging_identity_view_inplace_and_csr_reshape() -> None:
         int(x) for x in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", b4.cuda_source)
     ]
     assert sm4 and max(sm4) <= 320
+
+
+def test_slice_gemm_elision_batch1_tile_and_nt_coalesced_stores() -> None:
+    """Verify general dynamic CUDA optimizations:
+    1) Zero-copy contiguous inner-slice GEMM elision (r=1 and r=2 subrows, unwrapping
+       unit-axis identity transposes) passing strided lda/ldc directly to cuBLAS.
+    2) Batch-1 (1, E, K) 3D TileCrossGemm fusion.
+    3) Demand-masked block-grouped NT contractions use register-buffered 32-lane
+       coalesced HBM stores (nt_out_*) with zero extra SMEM and skip redundant SMEM
+       staging of single-pass external B operands.
+    4) Wide N->E gathered node tensors (width >= 64) use lowp storage under bf16.
+    """
+    import re
+
+    from generative_compiler.tensor.ir import (
+        einsum,
+        gather,
+        reshape,
+        runtime_indexed_scatter_add,
+        runtime_indexed_select,
+        slice_tensor,
+        tanh,
+        transpose,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    # (1) Identity-transposed (1, E, 4, 32) sliced into r=1 (1, E, 64) and r=2 (1, 2*E, 32)
+    # feeding static-weight GEMMs -> zero-copy strided cuBLAS (lda=128, ldc=64) in BF16 & FP32.
+    tr1 = ArrayApiTracer()
+    x0 = tr1.register_input("x0", (17, 64), dtype="float32")
+    w0 = tr1.register_input("w0", (64, 128), dtype="float32")
+    x1_mat = einsum("ek,kn->en", x0.node, w0.node)
+    x1_4d = reshape(
+        x1_mat,
+        (
+            x0.node.spec.indices[0],
+            Index("m4", IndexSpace("_array_extent_4", "matrix", 4)),
+            Index("u1", IndexSpace("_array_extent_1", "matrix", 1)),
+            Index("c32", IndexSpace("_array_extent_32", "matrix", 32)),
+        ),
+    )
+    x1_t = transpose(x1_4d, (2, 0, 1, 3))
+    sl_r1 = slice_tensor(x1_t, ((0, 1), (0, 17), (0, 2), (0, 32)))
+    sl_r2 = slice_tensor(x1_t, ((0, 1), (0, 17), (2, 4), (0, 32)))
+    w1 = tr1.register_input("w1", (1, 64, 64), dtype="float32")
+    w2 = tr1.register_input("w2", (1, 32, 32), dtype="float32")
+    e_ax = Index("e_ax", x0.node.spec.indices[0].space)
+    e2_ax = Index("e2_ax", IndexSpace("_array_extent_34", "matrix", 34))
+    r1_in = reshape(sl_r1, (w1.node.spec.indices[0], e_ax, w1.node.spec.indices[1]))
+    r2_in = reshape(sl_r2, (w2.node.spec.indices[0], e2_ax, w2.node.spec.indices[1]))
+    y_r1 = einsum("bek,bkn->ben", r1_in, w1.node)
+    y_r2 = einsum("bek,bkn->ben", r2_in, w2.node)
+    prog1 = Program({"y_r1": y_r1, "y_r2": y_r2})
+    plan1 = plan_cuda(prog1, TARGET_SM120, schedule=SCHED)
+    for prec, pfx, ty_tok in (
+        ("bf16", "tsl_b_", "CUDA_R_16BF"),
+        ("fp32", "tsl_f_", "CUDA_R_32F"),
+    ):
+        b1 = pack_cuda_resident_dynamic_bundle(
+            plan1,
+            dynamic_axes={"x0": {0: "E"}},
+            symbol_order=("E",),
+            weight_feeds={},
+            gemm_precision=prec,
+            prefix=pfx,
+        )
+        src1 = b1.cuda_source
+        assert f"{ty_tok}, 128," in src1
+        assert f"{ty_tok}, 64," in src1
+        assert f"{pfx}nodelocal_r0(" not in src1
+
+    # (2) Batch-1 3D `(1, E, K) @ (1, K, H) -> tanh -> @ (1, H, D)` fuses into TileCrossGemm.
+    tr2 = ArrayApiTracer()
+    x2 = tr2.register_input("x2", (1, 17, 32), dtype="float32")
+    wb1 = tr2.register_input("wb1", (1, 32, 64), dtype="float32")
+    wb2 = tr2.register_input("wb2", (1, 64, 32), dtype="float32")
+    z2 = einsum("bek,bkn->ben", x2.node, wb1.node)
+    h2 = tanh(z2)
+    y2 = einsum("bek,bkn->ben", h2, wb2.node)
+    prog2 = Program({"y2": y2})
+    plan2 = plan_cuda(prog2, TARGET_SM120, schedule=SCHED)
+    b2 = pack_cuda_resident_dynamic_bundle(
+        plan2,
+        dynamic_axes={"x2": {1: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tb1_",
+    )
+    assert "tb1_tile_gemm2_r0<" in b2.cuda_source
+    assert "cublasGemmEx(" not in b2.cuda_source
+
+    # (3) & (4) Wide (N, 128) N->E gather in BF16 + single-pass NT no-B-staging +
+    # register-buffered 32-lane coalesced HBM stores (nt_out_0).
+    tr3 = ArrayApiTracer()
+    x_n = tr3.register_input("x_n", (8, 128), dtype="float32")
+    n_act = tr3.add(tr3.tanh(x_n), x_n)
+    dst_idx = tr3.register_input("dst_idx", (16,), dtype="int64")
+    e_gath = runtime_indexed_select(
+        n_act.node, ((0, dst_idx.node),), dst_idx.node.spec.indices[0]
+    )
+    a_sm = reshape(
+        e_gath,
+        (
+            dst_idx.node.spec.indices[0],
+            Index("m4", IndexSpace("_array_extent_4", "matrix", 4)),
+            Index("k32", IndexSpace("_array_extent_32", "matrix", 32)),
+        ),
+    )
+    b_ext = tr3.register_input("b_ext", (16, 7, 32), dtype="float32")
+    mm_nt = einsum("emk,enk->emn", a_sm, b_ext.node)
+    g_rows = gather(mm_nt, 1, (1, 2, 3))
+    g_cols = gather(g_rows, 2, (1, 3, 5))
+    n_ax = Index("n_out", IndexSpace("_array_extent_8", "matrix", 8))
+    g_flat = reshape(
+        g_cols,
+        (
+            Index("e_ax3", dst_idx.node.spec.indices[0].space),
+            Index("w9", IndexSpace("_array_extent_9", "matrix", 9)),
+        ),
+    )
+    y3 = runtime_indexed_scatter_add(
+        g_flat, ((0, dst_idx.node),), (n_ax, g_flat.spec.indices[1])
+    )
+    prog3 = Program({"y3": y3})
+    plan3 = plan_cuda(prog3, TARGET_SM120, schedule=SCHED)
+    b3 = pack_cuda_resident_dynamic_bundle(
+        plan3,
+        dynamic_axes={"x_n": {0: "N"}, "b_ext": {0: "E"}, "dst_idx": {0: "E"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tntc_",
+    )
+    src3 = b3.cuda_source
+    assert "__bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>" in src3
+    sm_sizes = [int(x) for x in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src3)]
+    assert sm_sizes and max(sm_sizes) <= 160
+    assert "float nt_out_0 = 0.0f;" in src3

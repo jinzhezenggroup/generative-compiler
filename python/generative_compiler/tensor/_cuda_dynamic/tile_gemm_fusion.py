@@ -29,7 +29,7 @@ import typing
 from dataclasses import dataclass
 
 from ..cuda_resident_dynamic_expr import _emit_step_compute_stmt
-from ..cuda_resident_dynamic_plan import _cuda_lit
+from ..cuda_resident_dynamic_plan import _cuda_lit, _leading_sym_axis
 from ..dynamic_symbolic import SymDim, _sym_product
 
 # Pure lane-private scalar/pointwise ops legal inside the fused Phi stage.
@@ -300,6 +300,28 @@ def _parse_unbatched_2d_gemm(
     dyn_lbls = tuple(lbls[dyn_pos])
     wt_lbls = tuple(lbls[wt_pos])
     out_lbls = tuple(st.node.attrs["output"])
+    sh_a = sym_shapes[a_step]
+    sh_b = sym_shapes[b_step]
+    sh_o = sym_shapes[g_step]
+    # Support both pure 2D `(M, K) @ (K, N) -> (M, N)` and batch-1 3D
+    # `(1, M, K) @ (1, K, N) -> (1, M, N)` layouts (memory-identical to 2D).
+    if len(dyn_lbls) == 3 and len(wt_lbls) == 3 and len(out_lbls) == 3:
+        if not (
+            dyn_lbls[0] == wt_lbls[0] == out_lbls[0]
+            and sh_a[0].is_static
+            and sh_a[0].factor == 1
+            and sh_b[0].is_static
+            and sh_b[0].factor == 1
+            and sh_o[0].is_static
+            and sh_o[0].factor == 1
+        ):
+            return None
+        dyn_lbls = dyn_lbls[1:]
+        wt_lbls = wt_lbls[1:]
+        out_lbls = out_lbls[1:]
+        sh_a = sh_a[1:]
+        sh_b = sh_b[1:]
+        sh_o = sh_o[1:]
     if not (len(dyn_lbls) == 2 and len(wt_lbls) == 2 and len(out_lbls) == 2):
         return None
     m_lbl, k_lbl = dyn_lbls
@@ -312,9 +334,6 @@ def _parse_unbatched_2d_gemm(
         tb = True
     else:
         return None
-    sh_a = sym_shapes[a_step]
-    sh_b = sym_shapes[b_step]
-    sh_o = sym_shapes[g_step]
     if not (
         len(sh_a) == 2
         and len(sh_b) == 2
@@ -440,14 +459,17 @@ def match_tile_cross_gemm_regions(
         src_sym = sym_shapes[src]
         out_sym = sym_shapes[s_idx]
         src_nd_shape = plan.steps[src].node.spec.shape
+        sym_ax_s = _leading_sym_axis(src_sym, sym_name)
         if (
-            len(ranges_s) < 2
+            sym_ax_s is None
+            or _leading_sym_axis(out_sym, sym_name) != sym_ax_s
+            or len(ranges_s) <= sym_ax_s + 1
             or len(src_sym) != len(ranges_s)
-            or src_sym[0] != SymDim(sym_name, 1)
-            or out_sym[0] != SymDim(sym_name, 1)
-            or ranges_s[0] != (0, src_nd_shape[0])
-            or any(not d.is_static for d in src_sym[1:])
-            or any(not d.is_static for d in out_sym[1:])
+            or src_sym[sym_ax_s] != SymDim(sym_name, 1)
+            or out_sym[sym_ax_s] != SymDim(sym_name, 1)
+            or any(ranges_s[k] != (0, src_nd_shape[k]) for k in range(sym_ax_s + 1))
+            or any(not d.is_static for d in src_sym[sym_ax_s + 1 :])
+            or any(not d.is_static for d in out_sym[sym_ax_s + 1 :])
             or _sym_product(out_sym) != SymDim(sym_name, expected_w)
         ):
             return None
@@ -458,11 +480,11 @@ def match_tile_cross_gemm_regions(
         if _sym_product(sym_shapes[src_mat]) != SymDim(sym_name, src_w):
             return None
         strides = [1] * len(src_sym)
-        for ax_i in range(len(src_sym) - 2, 0, -1):
+        for ax_i in range(len(src_sym) - 2, sym_ax_s, -1):
             strides[ax_i] = strides[ax_i + 1] * int(src_sym[ax_i + 1].factor)
         col_lo = 0
         saw_partial = False
-        for ax_i in range(1, len(ranges_s)):
+        for ax_i in range(sym_ax_s + 1, len(ranges_s)):
             lo_i, hi_i = int(ranges_s[ax_i][0]), int(ranges_s[ax_i][1])
             dim_i = int(src_sym[ax_i].factor)
             if not saw_partial:
@@ -627,7 +649,7 @@ def match_tile_cross_gemm_regions(
             if prod_c not in (SymDim(sym2, phi_w), SymDim(sym2, 1)):
                 ok_walk = False
                 break
-            if sh_c[0].sym != sym2:
+            if _leading_sym_axis(sh_c, sym2) is None:
                 ok_walk = False
                 break
             if op_c == "slice" and prod_c == SymDim(sym2, phi_w):
