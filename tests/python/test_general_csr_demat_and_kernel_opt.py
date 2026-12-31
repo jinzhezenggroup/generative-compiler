@@ -1599,3 +1599,62 @@ def test_slice_gemm_elision_batch1_tile_and_nt_coalesced_stores() -> None:
     sm_sizes = [int(x) for x in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src3)]
     assert sm_sizes and max(sm_sizes) <= 160
     assert "float nt_out_0 = 0.0f;" in src3
+
+
+def test_batched_slice_gemm_and_target_l2_chunk_sizing() -> None:
+    """Verify r>1 slice_gemm_elided emits a single cublasGemmStridedBatchedEx
+    (strideB=0, batchCount=r) and CudaHardwareProfile exposes target L2 budgets."""
+    from generative_compiler.tensor.ir import reshape, slice_tensor
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    # (1) CudaHardwareProfile exposes hardware L2 cache capacities across targets.
+    assert (
+        cuda_target_info("sm_120").hardware_profile.l2_cache_bytes == 96 * 1024 * 1024
+    )
+    assert cuda_target_info("sm_90").hardware_profile.l2_cache_bytes == 50 * 1024 * 1024
+    assert cuda_target_info("sm_80").hardware_profile.l2_cache_bytes == 40 * 1024 * 1024
+
+    # (2) r=2 contiguous inner-slice GEMM elision emits ONE strided-batched cuBLAS call
+    #     with strideB=0LL and batchCount=2 instead of two separate cublasGemmEx calls.
+    tr = ArrayApiTracer()
+    x0 = tr.register_input("x0", (17, 128), dtype="float32")
+    w0 = tr.register_input("w0", (128, 128), dtype="float32")
+    x1 = einsum("ek,kn->en", x0.node, w0.node)
+    x1_3d = reshape(
+        x1,
+        (
+            x0.node.spec.indices[0],
+            Index("m4", IndexSpace("_array_extent_4", "matrix", 4)),
+            Index("c32", IndexSpace("_array_extent_32", "matrix", 32)),
+        ),
+    )
+    sl_r2 = slice_tensor(x1_3d, ((0, 17), (1, 3), (0, 32)))
+    sl_r1 = slice_tensor(x1_3d, ((0, 17), (0, 1), (0, 32)))
+    w1 = tr.register_input("w1", (32, 32), dtype="float32")
+    w2 = tr.register_input("w2", (32, 32), dtype="float32")
+    r2_in = reshape(
+        sl_r2,
+        (
+            Index("e2", IndexSpace("_array_extent_34", "matrix", 34)),
+            w2.node.spec.indices[0],
+        ),
+    )
+    r1_in = reshape(
+        sl_r1, (Index("e_ax", x0.node.spec.indices[0].space), w1.node.spec.indices[0])
+    )
+    y1 = einsum("ek,kn->en", r1_in, w1.node)
+    y2 = einsum("mk,kn->mn", r2_in, w2.node)
+    prog = Program({"y1": y1, "y2": y2})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x0": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tbs_",
+    )
+    src = bundle.cuda_source
+    assert "cublasGemmStridedBatchedEx(" in src
+    assert "0LL,\n" in src
+    assert "2, CUBLAS_COMPUTE_32F" in src

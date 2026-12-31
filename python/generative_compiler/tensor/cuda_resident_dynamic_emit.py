@@ -12970,18 +12970,15 @@ __global__ void __launch_bounds__(256) {kname}(
                     if a_step in slice_gemm_elided and int(m_dim.factor) > 1:
                         _r_sub = int(m_dim.factor)
                         _m_e_expr = f"ctx->sym_extents[{sym_ids[m_dim.sym]}]"
-                        _sl_calls = "\n".join(
-                            f"      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_e, {k_g_val},\n"
-                            f"                   &alpha, b16, {lowp_cuda_ty}, {ldb_cm}, a16 + {_p * k_g_val}LL, {lowp_cuda_ty}, {lda_expr},\n"
-                            f"                   &beta, ({c_ptr}) + {_p * n_g_val}LL, {c_cuda_ty}, {_r_sub * n_g_val},\n"
-                            f"                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);"
-                            for _p in range(_r_sub)
-                        )
                         gemm_stmt = f"""  {{
     const int M_e = static_cast<int>({_m_e_expr});
     if (M_e > 0) {{
       const float alpha = {alpha_val:.9e}f, beta = {beta_val};
-{a16_setup}{b16_setup}{_sl_calls}
+{a16_setup}{b16_setup}      cublasGemmStridedBatchedEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_e, {k_g_val},
+                                 &alpha, b16, {lowp_cuda_ty}, {ldb_cm}, 0LL,
+                                 a16, {lowp_cuda_ty}, {lda_expr}, {k_g_val}LL,
+                                 &beta, {c_ptr}, {c_cuda_ty}, {_r_sub * n_g_val}, {n_g_val}LL,
+                                 {_r_sub}, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }}
   }}"""
                     else:
@@ -12999,18 +12996,15 @@ __global__ void __launch_bounds__(256) {kname}(
                     if a_step in slice_gemm_elided and int(m_dim.factor) > 1:
                         _r_sub = int(m_dim.factor)
                         _m_e_expr = f"ctx->sym_extents[{sym_ids[m_dim.sym]}]"
-                        _sl_calls_f = "\n".join(
-                            f"      cublasGemmEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_e, {k_g_val},\n"
-                            f"                   &alpha, {b_ptr}, {g_cuda_ty}, {ldb_cm}, ({a_ptr}) + {_p * k_g_val}LL, {g_cuda_ty}, {lda_expr},\n"
-                            f"                   &beta, ({c_ptr}) + {_p * n_g_val}LL, {g_cuda_ty}, {_r_sub * n_g_val},\n"
-                            f"                   {compute_t}, CUBLAS_GEMM_DEFAULT);"
-                            for _p in range(_r_sub)
-                        )
                         gemm_stmt = f"""  {{
     const int M_e = static_cast<int>({_m_e_expr});
     if (M_e > 0) {{
       const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
-{_sl_calls_f}
+      cublasGemmStridedBatchedEx(ctx->cublas, {op_b_cm}, {op_a_cm}, {n_g_val}, M_e, {k_g_val},
+                                 &alpha, {b_ptr}, {g_cuda_ty}, {ldb_cm}, 0LL,
+                                 {a_ptr}, {g_cuda_ty}, {lda_expr}, {k_g_val}LL,
+                                 &beta, {c_ptr}, {g_cuda_ty}, {_r_sub * n_g_val}, {n_g_val}LL,
+                                 {_r_sub}, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
                     else:
@@ -16135,11 +16129,14 @@ __global__ void __launch_bounds__(256) {kname}(
     if best_chunk_sym is not None and best_chunk_segs:
         chunk_sym_id = sym_ids[best_chunk_sym]
         # Compute exact peak simultaneously live local scratch bytes/unit per
-        # segment (`seg_peak_bpus`) and total chunked op count (`total_chunk_ops`)
-        # via sweep-line over slot lifetimes so each segment selects its own
-        # largest power-of-2 L2-resident chunk size instead of letting one wide
-        # segment force smaller chunks (and 2x launches) onto every other segment.
+        # segment (`seg_peak_bpus`), cross-segment streaming same-symbol working
+        # set (`seg_ext_bpus`), and whether each segment contains static-output
+        # accumulators (e.g., dynamic-K weight-gradient GEMMs with high L2 reuse
+        # and no CSR scan overhead) so each segment selects its largest L2-fit
+        # power-of-2 chunk size derived directly from `CudaTargetInfo`.
         seg_peak_bpus: list[int] = []
+        seg_ext_bpus: list[int] = []
+        seg_has_static_accum: list[bool] = []
         total_chunk_ops = 0
         for seg_s, seg_e, local_sl, _ in best_chunk_segs:
             total_chunk_ops += seg_e - seg_s + 1
@@ -16156,31 +16153,49 @@ __global__ void __launch_bounds__(256) {kname}(
                 if cur_bpu > seg_peak_bpu:
                     seg_peak_bpu = cur_bpu
             seg_peak_bpus.append(seg_peak_bpu)
-        # Keep per-chunk scratch within half the hardware L2 capacity (~44 MiB
-        # for 64K chunks on sm_100+ Blackwell with 96-128 MiB L2, leaving the
-        # remaining half for persistent inputs & saved activations; up to 96 MiB
-        # for 32K chunks or deep multi-hop segments with >=120 chunked ops where
-        # per-chunk launch amortization dominates). When edge_demat eliminated
-        # all O(E) buffers and chunking targets only N, allow up to 256 MiB /
-        # 262144 on sm_100+ so wide N=32K node subgraphs run in a single pass.
+            ext_sl: set[int] = set()
+            has_st_acc = False
+            for oi_s in range(seg_s, seg_e + 1):
+                op_s = eval_dag_ops[oi_s]
+                if post_chunk_kinds[oi_s] == "accum" and any(
+                    not isinstance(w_k, int) for w_k in op_s.writes
+                ):
+                    has_st_acc = True
+                for sl_x in (*op_s.reads, *op_s.writes):
+                    if (
+                        isinstance(sl_x, int)
+                        and sl_x not in local_sl
+                        and dyn_slot_specs[sl_x][0] == chunk_sym_id
+                    ):
+                        ext_sl.add(sl_x)
+            seg_ext_bpus.append(sum(int(dyn_slot_specs[sl_x][1]) for sl_x in ext_sl))
+            seg_has_static_accum.append(has_st_acc)
+        # Derive L2 chunking budgets from CudaTargetInfo's hardware profile
+        # instead of hardcoded SM-major constants.
         _n_only_demat = edge_demat_match is not None and best_chunk_sym == "N"
-        _target_l2_bytes = (
-            256 * 1024 * 1024
-            if target_sm_major >= 10
-            else (128 * 1024 * 1024 if target_sm_major >= 9 else 64 * 1024 * 1024)
-        )
-        _half_l2 = (
-            44 * 1024 * 1024
-            if target_sm_major >= 10
-            else (28 * 1024 * 1024 if target_sm_major >= 9 else 18 * 1024 * 1024)
-        )
-        _full_l2 = (
-            96 * 1024 * 1024
-            if target_sm_major >= 10
-            else (44 * 1024 * 1024 if target_sm_major >= 9 else 24 * 1024 * 1024)
-        )
+        _hw_prof = getattr(plan.target, "hardware_profile", None)
+        _prof_l2 = getattr(_hw_prof, "l2_cache_bytes", None)
+        if isinstance(_prof_l2, int) and _prof_l2 > 0:
+            _full_l2 = _prof_l2
+        else:
+            _full_l2 = (
+                96 * 1024 * 1024
+                if target_sm_major >= 10
+                else (48 * 1024 * 1024 if target_sm_major >= 9 else 24 * 1024 * 1024)
+            )
+        _half_l2 = max(8 * 1024 * 1024, (_full_l2 * 46) // 100)
+        _target_l2_bytes = max(64 * 1024 * 1024, (_full_l2 * 8) // 3)
 
-        def _pick_seg_chunk_size(peak_bpu: int) -> int:
+        any_static_accum = any(seg_has_static_accum)
+
+        def _pick_seg_chunk_size(peak_bpu: int, ext_bpu: int) -> int:
+            # Programs with static-output accumulators (dynamic-K weight-gradient
+            # GEMMs) stream saved activations across phases and re-read chunk
+            # activations repeatedly without CSR scan overhead, so require local
+            # + 0.5x cross-segment working set to fit within half L2 for 64K
+            # chunks across all segments; inference graphs with CSR scatters keep
+            # local peak within full L2 to amortize per-chunk launch/CSR cost.
+            eff_bpu = peak_bpu + (ext_bpu // 2)
             if _n_only_demat:
                 if target_sm_major >= 10 and peak_bpu * 262144 <= _target_l2_bytes:
                     return 262144
@@ -16194,12 +16209,13 @@ __global__ void __launch_bounds__(256) {kname}(
                     return 16384
                 return 8192
             if (
-                target_sm_major >= 10
+                not any_static_accum
+                and target_sm_major >= 10
                 and total_chunk_ops >= (60 if use_lowp_gemm else 120)
                 and peak_bpu * 65536 <= _full_l2
             ):
                 return 65536
-            if target_sm_major >= 10 and peak_bpu * 65536 <= _half_l2:
+            if target_sm_major >= 10 and eff_bpu * 65536 <= _half_l2:
                 return 65536
             if peak_bpu * 32768 <= _full_l2:
                 return 32768
@@ -16207,7 +16223,10 @@ __global__ void __launch_bounds__(256) {kname}(
                 return 16384
             return 8192
 
-        seg_chunk_sizes = [_pick_seg_chunk_size(p) for p in seg_peak_bpus]
+        seg_chunk_sizes = [
+            _pick_seg_chunk_size(p, e)
+            for p, e in zip(seg_peak_bpus, seg_ext_bpus, strict=True)
+        ]
         # Base chunk-offset table stride is the minimum power-of-2 segment chunk
         # size so every segment with seg_cs = stride * chunk_size indexes exact
         # precomputed offset rows at `_c * stride` with zero extra scratch tables.
