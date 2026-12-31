@@ -1242,7 +1242,7 @@ def _try_emit_warp_2d_matmul(
                             _zero_rows.append(am_i)
                         else:
                             _grp_rows.setdefault(cols_i, []).append(am_i)
-                    if _grp_rows and all(len(cols_g) <= 4 for cols_g in _grp_rows):
+                    if _grp_rows and all(len(cols_g) <= 8 for cols_g in _grp_rows):
                         blk_blocks: list[str] = []
                         for am_z in _zero_rows:
                             stores_z = _mm_stores(
@@ -1662,6 +1662,7 @@ def _try_emit_warp_2d_matmul(
                 a_ch_nn in eff_smem_offsets
                 or is_small_region
                 or (a_sp_mask is not None and a_sp_nnz <= 28 and k_nn <= 8)
+                or (b_ch_nn in eff_smem_offsets and k_nn <= 16 and m_mm * k_nn <= 64)
             )
         ):
             scaled_nn = (
@@ -8873,9 +8874,21 @@ __global__ void __launch_bounds__(256) {kname}(
                 "cast",
                 "stop_gradient",
             }
+
+            def _is_unit_extent_reduce(st_idx: int) -> bool:
+                nd_r = plan.steps[st_idx].node
+                if nd_r.op != "reduce" or not plan.steps[st_idx].inputs:
+                    return False
+                in_sh = sym_shapes[plan.steps[st_idx].inputs[0]]
+                axes_r = nd_r.attrs.get("axes", ())
+                return bool(axes_r) and all(
+                    in_sh[int(ax)].is_static and in_sh[int(ax)].factor == 1
+                    for ax in axes_r
+                )
+
             for u_c in active_eval_steps:
                 u_op = plan.steps[u_c].node.op
-                u_pres = u_op in _LANE_PRES_OPS
+                u_pres = u_op in _LANE_PRES_OPS or _is_unit_extent_reduce(u_c)
                 stack_u: list[tuple[int, bool]] = [(u_c, u_pres)]
                 seen_u: set[tuple[int, bool]] = set()
                 while stack_u:
@@ -8976,15 +8989,18 @@ __global__ void __launch_bounds__(256) {kname}(
                     live_iv = [iv for iv in live_iv if iv[2] >= cur_pos]
                     w_sr_raw = int(_sym_product(sym_shapes[s_r]).factor)
                     sz_r = (w_sr_raw + 3) & ~3
-                    # Lane-preserving pointwise steps can safely overwrite a
-                    # same-width SMEM operand in-place when this step is its
-                    # final consumer and every path from that operand to s_r
-                    # preserves the exact per-element index `j`.
+                    # Lane-preserving pointwise steps (and provably static extent-1
+                    # reductions) can safely overwrite a same-width SMEM operand
+                    # in-place when this step is its final consumer. Similarly,
+                    # single-pass Path-B 2D matmuls (N == 32, 4 <= K <= 28) preload
+                    # all K elements of each lane's column `b_col[0..K-1]` into
+                    # registers before any store, so they can safely overwrite a
+                    # dying B operand (`iv1 - iv0 >= sz_r`) in-place.
                     inplace_idx: int | None = None
                     if (
                         plan.steps[s_r].node.op in _LANE_PRES_OPS
-                        and s_r not in smem_alias_targets_nl
-                    ):
+                        or _is_unit_extent_reduce(s_r)
+                    ) and s_r not in smem_alias_targets_nl:
                         for iv_i, (iv0, iv1, iv_last, iv_step) in enumerate(live_iv):
                             if (
                                 iv_last == cur_pos
@@ -9003,6 +9019,125 @@ __global__ void __launch_bounds__(256) {kname}(
                                 if c_recs and all(c_recs):
                                     inplace_idx = iv_i
                                     break
+                    if (
+                        inplace_idx is None
+                        and plan.steps[s_r].node.op == "einsum"
+                        and len(plan.steps[s_r].inputs) == 2
+                        and plan.steps[s_r].node.spec.dtype == "float32"
+                        and _accumulation_dtype(plan, s_r) == "float32"
+                        and s_r not in smem_alias_targets_nl
+                    ):
+                        st_mm = plan.steps[s_r]
+                        a_mm = st_mm.node.attrs
+                        out_lbls_mm = tuple(a_mm["output"])
+                        sh_mm = sym_shapes[s_r]
+                        if (
+                            len(out_lbls_mm) == 3
+                            and sh_mm
+                            and sh_mm[0].sym == reg_sym
+                            and sh_mm[0].factor == 1
+                            and sh_mm[1].is_static
+                            and sh_mm[2].is_static
+                            and int(sh_mm[1].factor) >= 4
+                            and int(sh_mm[2].factor) == 32
+                        ):
+                            m_mm_i = int(sh_mm[1].factor)
+                            m_lbl_i, n_lbl_i = out_lbls_mm[1], out_lbls_mm[2]
+                            in0_i, in1_i = st_mm.inputs
+                            l0_i, l1_i = (
+                                tuple(a_mm["labels"][0]),
+                                tuple(a_mm["labels"][1]),
+                            )
+                            sh0_i, sh1_i = sym_shapes[in0_i], sym_shapes[in1_i]
+                            if (
+                                len(l0_i) == 3
+                                and len(l1_i) == 3
+                                and l0_i[0] == out_lbls_mm[0]
+                                and l1_i[0] == out_lbls_mm[0]
+                                and sh0_i[0].sym == reg_sym
+                                and sh0_i[0].factor == 1
+                                and sh1_i[0].sym == reg_sym
+                                and sh1_i[0].factor == 1
+                                and all(d.is_static for d in sh0_i[1:])
+                                and all(d.is_static for d in sh1_i[1:])
+                                and plan.steps[in0_i].node.spec.dtype == "float32"
+                                and plan.steps[in1_i].node.spec.dtype == "float32"
+                            ):
+
+                                def _unwrap_mm_in(ch_raw: int) -> int | None:
+                                    cur = ch_raw
+                                    while plan.steps[cur].virtual:
+                                        nd_c = plan.steps[cur].node
+                                        if (
+                                            nd_c.op in ("reshape", "stop_gradient")
+                                            and len(plan.steps[cur].inputs) == 1
+                                        ):
+                                            cur = plan.steps[cur].inputs[0]
+                                        else:
+                                            return None
+                                    return cur
+
+                                u0_i = _unwrap_mm_in(in0_i)
+                                u1_i = _unwrap_mm_in(in1_i)
+                                a_cand_i: int | None = None
+                                b_cand_i: int | None = None
+                                k_cand_i = 0
+                                if (
+                                    u0_i is not None
+                                    and u1_i is not None
+                                    and u0_i != u1_i
+                                ):
+                                    if (
+                                        l1_i[2] == n_lbl_i
+                                        and l1_i[1] not in out_lbls_mm
+                                    ):
+                                        k_lbl_i = l1_i[1]
+                                        if (
+                                            l0_i[1] == m_lbl_i and l0_i[2] == k_lbl_i
+                                        ) or (
+                                            l0_i[1] == k_lbl_i and l0_i[2] == m_lbl_i
+                                        ):
+                                            a_cand_i, b_cand_i, k_cand_i = (
+                                                u0_i,
+                                                u1_i,
+                                                int(sh1_i[1].factor),
+                                            )
+                                    elif (
+                                        l0_i[2] == n_lbl_i
+                                        and l0_i[1] not in out_lbls_mm
+                                    ):
+                                        k_lbl_i = l0_i[1]
+                                        if (
+                                            l1_i[1] == m_lbl_i and l1_i[2] == k_lbl_i
+                                        ) or (
+                                            l1_i[1] == k_lbl_i and l1_i[2] == m_lbl_i
+                                        ):
+                                            a_cand_i, b_cand_i, k_cand_i = (
+                                                u1_i,
+                                                u0_i,
+                                                int(sh0_i[1].factor),
+                                            )
+                                if (
+                                    a_cand_i is not None
+                                    and b_cand_i is not None
+                                    and 4 <= k_cand_i <= 28
+                                    and (
+                                        a_cand_i in new_smem_offs
+                                        or len(active_eval_steps) <= 8
+                                        or (k_cand_i <= 16 and m_mm_i * k_cand_i <= 64)
+                                    )
+                                ):
+                                    for iv_i, (iv0, iv1, iv_last, iv_step) in enumerate(
+                                        live_iv
+                                    ):
+                                        if (
+                                            iv_step == b_cand_i
+                                            and iv_last == cur_pos
+                                            and (iv1 - iv0) >= sz_r
+                                            and iv_step not in smem_alias_targets_nl
+                                        ):
+                                            inplace_idx = iv_i
+                                            break
                     if inplace_idx is not None:
                         iv0, iv1, _, _ = live_iv.pop(inplace_idx)
                         cand_off = iv0
@@ -9054,6 +9189,54 @@ __global__ void __launch_bounds__(256) {kname}(
             est_nodes_per_blk = 4
             stage_smem_limit = max_static_smem
         stage_cursor = (smem_f + 3) & ~3
+        # Identify external tensors that are solely consumed as the right-hand
+        # `(K, 32)` operand `B` of a single-pass Path-B `b_col[K]` matmul:
+        # every warp lane already loads each element of `B` exactly once into
+        # `b_col[0..K-1]` registers, so staging `B` into SMEM only wastes SMEM
+        # capacity and adds redundant SMEM writes + syncwarp + SMEM reads.
+        _single_pass_b_only: set[int] = set()
+        if prefer_w32:
+            _ext_consumers: dict[int, set[int]] = {}
+            for _s_e in active_eval_steps:
+                for _ch_e in plan.steps[_s_e].inputs:
+                    if _ch_e in ext_in_steps:
+                        _ext_consumers.setdefault(_ch_e, set()).add(_s_e)
+            for _ch_e, _cons_e in _ext_consumers.items():
+                if len(_cons_e) != 1:
+                    continue
+                _s_only = next(iter(_cons_e))
+                _nd_only = plan.steps[_s_only].node
+                _sh_only = sym_shapes[_s_only]
+                _sh_ch = sym_shapes[_ch_e]
+                if (
+                    _nd_only.op == "einsum"
+                    and len(plan.steps[_s_only].inputs) == 2
+                    and _nd_only.spec.dtype == "float32"
+                    and len(_sh_only) == 3
+                    and len(_sh_ch) == 3
+                    and _sh_only[0].sym == reg_sym
+                    and _sh_only[0].factor == 1
+                    and _sh_only[1].is_static
+                    and _sh_only[2].is_static
+                    and int(_sh_only[1].factor) >= 4
+                    and int(_sh_only[2].factor) == 32
+                    and _sh_ch[0].sym == reg_sym
+                    and _sh_ch[0].factor == 1
+                    and _sh_ch[1].is_static
+                    and _sh_ch[2].is_static
+                    and 4 <= int(_sh_ch[1].factor) <= 28
+                    and int(_sh_ch[2].factor) == 32
+                ):
+                    _a_o = _nd_only.attrs
+                    _out_o = tuple(_a_o["output"])
+                    _in_idx = plan.steps[_s_only].inputs.index(_ch_e)
+                    _lbl_ch = tuple(_a_o["labels"][_in_idx])
+                    if (
+                        len(_lbl_ch) == 3
+                        and _lbl_ch[2] == _out_o[2]
+                        and _lbl_ch[1] not in _out_o
+                    ):
+                        _single_pass_b_only.add(_ch_e)
         for s_st in active_eval_steps:
             nd_st = plan.steps[s_st].node
             if nd_st.op != "einsum" or nd_st.spec.dtype != "float32":
@@ -9078,6 +9261,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 if (
                     ch_st in staged_einsum_inputs
                     or ch_st in eff_smem_offsets
+                    or ch_st in _single_pass_b_only
                     or ch_st not in ext_in_steps
                     or ch_st not in dyn_slot_id
                     or plan.steps[ch_st].virtual
@@ -14732,34 +14916,265 @@ __global__ void __launch_bounds__(256) {kname_e}(
             lowp_is_bf16=use_bf16_gemm,
         )
         kname = f"{prefix}step_{i}_gen"
-        if i in dyn_slot_id and i in fp16_dyn_steps and dtype == "float32":
-            out_store = f"reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]})[idx] = {lowp_f_to_1}({val_g});"
-        elif i in dyn_slot_id:
-            out_store = f"reinterpret_cast<{ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]})[idx] = {val_g};"
+
+        def _format_gen_val(val_expr: str) -> tuple[bool, str]:
+            """Return (is_lowp_direct, rhs_expr) for a step_gen output value."""
+            if i in dyn_slot_id and i in fp16_dyn_steps and dtype == "float32":
+                # Strip redundant lowp -> f32 -> lowp round-trips on pure view copies.
+                prefix_lp = f"{lowp_1_to_f}("
+                if val_expr.startswith(prefix_lp) and val_expr.endswith(")"):
+                    # Verify outer parens match (not e.g. `lowp(a) + lowp(b)`).
+                    depth_p = 0
+                    matched_outer = True
+                    for ch_pos in range(len(prefix_lp) - 1, len(val_expr) - 1):
+                        c_p = val_expr[ch_pos]
+                        if c_p == "(":
+                            depth_p += 1
+                        elif c_p == ")":
+                            depth_p -= 1
+                            if depth_p == 0:
+                                matched_outer = False
+                                break
+                    if matched_outer:
+                        return True, val_expr[len(prefix_lp) : -1]
+                return True, f"{lowp_f_to_1}({val_expr})"
+            return False, val_expr
+
+        def _format_gen_store(val_expr: str) -> str:
+            is_lp, rhs = _format_gen_val(val_expr)
+            if is_lp:
+                return f"reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]})[idx] = {rhs};"
+            if i in dyn_slot_id:
+                return f"reinterpret_cast<{ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]})[idx] = {rhs};"
+            return f"reinterpret_cast<{ty}*>(static_arena_mut + {static_offsets[i]}ULL)[idx] = {rhs};"
+
+        out_store = _format_gen_store(val_g)
+        # For non-row-decomposed standalone dynamic kernels (e.g. `(B, sym, W)`
+        # transposes/concats/slices), emit a runtime-guarded 32-bit unsigned
+        # index fast-path when `count` and all referenced input totals fit in
+        # `INT32_MAX`, replacing 64-bit software division by `sym` with fast
+        # 32-bit unsigned division.
+        can_i32_gen = (
+            not can_row_decomp
+            and lead_sym_g is not None
+            and not is_node_inv
+            and step.node.op
+            not in (
+                "reduce",
+                "einsum",
+                "runtime_indexed_select",
+                "runtime_indexed_scatter_add",
+                "runtime_indexed_max",
+            )
+        )
+        i32_guard_terms: list[str] = ["count <= 2147483647LL"]
+        if can_i32_gen:
+            for d_chk in (i, *_collect_virtual_deps(plan, i)):
+                st_chk = plan.steps[d_chk]
+                if st_chk.node.op in (
+                    "reduce",
+                    "einsum",
+                    "runtime_indexed_select",
+                    "runtime_indexed_scatter_add",
+                    "runtime_indexed_max",
+                ):
+                    can_i32_gen = False
+                    break
+                for ch_chk in (d_chk, *st_chk.inputs):
+                    tot_ch = _sym_product(sym_shapes[ch_chk])
+                    if tot_ch.sym is None:
+                        if tot_ch.factor > 2147483647:
+                            can_i32_gen = False
+                            break
+                    else:
+                        sid_c = sym_ids[tot_ch.sym]
+                        lim_c = 2147483647 // max(1, int(tot_ch.factor))
+                        term_c = f"sym{sid_c} <= {lim_c}LL"
+                        if term_c not in i32_guard_terms:
+                            i32_guard_terms.append(term_c)
+                if not can_i32_gen:
+                    break
+        # Vectorize wide dynamic float32 / lowp step_gen kernels (4 contiguous
+        # elements per thread -> uint2 for BF16/FP16, float4 for FP32) whenever
+        # the static factor is >= 32 and a multiple of 4, cutting thread count,
+        # index arithmetic, and store instructions by 4x.
+        can_vec4_gen = (
+            i in dyn_slot_id
+            and dtype == "float32"
+            and (can_row_decomp or can_i32_gen)
+            and int(total_sym.factor) >= 32
+            and (int(total_sym.factor) % 4) == 0
+        )
+        if can_vec4_gen and can_row_decomp:
+            is_lp_v, rhs_v = _format_gen_val(val_g)
+            out_decl = (
+                f"  union {{ {lowp_ty} v[4]; uint2 u; }} out_u;"
+                if is_lp_v
+                else "  float out_v[4];"
+            )
+            out_assign = "out_u.v[_v]" if is_lp_v else "out_v[_v]"
+            vec_store_stmt = (
+                f"  *reinterpret_cast<uint2*>(reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]}) + idx4) = out_u.u;"
+                if is_lp_v
+                else f"  *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{dyn_slot_id[i]}) + idx4) = make_float4(out_v[0], out_v[1], out_v[2], out_v[3]);"
+            )
+            body_gen = (
+                f"  const int64_t idx4 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4LL;\n"
+                f"  if (idx4 >= count) return;\n"
+                f"  int64_t row_i;\n"
+                f"  unsigned int j0;\n"
+                f"  if (count <= 2147483647LL) {{\n"
+                f"    const unsigned int uidx4 = static_cast<unsigned int>(idx4);\n"
+                f"    const unsigned int urow = uidx4 / {inner_w_g}u;\n"
+                f"    row_i = static_cast<int64_t>(urow);\n"
+                f"    j0 = uidx4 - urow * {inner_w_g}u;\n"
+                f"  }} else {{\n"
+                f"    row_i = idx4 / {inner_w_g}LL;\n"
+                f"    j0 = static_cast<unsigned int>(idx4 - row_i * {inner_w_g}LL);\n"
+                f"  }}\n"
+                f"{out_decl}\n"
+                f"#pragma unroll\n"
+                f"  for (unsigned int _v = 0; _v < 4u; ++_v) {{\n"
+                f"    const unsigned int j = j0 + _v;\n"
+                f"    {chr(10).join('    ' + p for p in pre_g)}\n"
+                f"    {out_assign} = {rhs_v};\n"
+                f"  }}\n"
+                f"{vec_store_stmt}"
+            )
+            kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t count,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+{body_gen}
+}}
+""")
+        elif can_vec4_gen and can_i32_gen:
+            pre_g32, val_g32 = _emit_step_compute_stmt(
+                i,
+                "uidx",
+                plan=plan,
+                sym_shapes=sym_shapes,
+                sym_ids=sym_ids,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                table_offsets=table_offsets,
+                mutable_static_steps=mutable_static_steps,
+                dyn_slot_id=dyn_slot_id,
+                smem_offsets=None,
+                node_var=None,
+                node_sym=None,
+                node_invariant_widths=node_invariant_widths,
+                fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                lowp_is_bf16=use_bf16_gemm,
+                force_i32=True,
+            )
+            is_lp_v, rhs_v32 = _format_gen_val(val_g32)
+            _, rhs_v64 = _format_gen_val(val_g)
+            out_decl = (
+                f"  union {{ {lowp_ty} v[4]; uint2 u; }} out_u;"
+                if is_lp_v
+                else "  float out_v[4];"
+            )
+            out_assign = "out_u.v[_v]" if is_lp_v else "out_v[_v]"
+            vec_store_stmt = (
+                f"  *reinterpret_cast<uint2*>(reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{dyn_slot_id[i]}) + idx4) = out_u.u;"
+                if is_lp_v
+                else f"  *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{dyn_slot_id[i]}) + idx4) = make_float4(out_v[0], out_v[1], out_v[2], out_v[3]);"
+            )
+            guard_expr = " && ".join(i32_guard_terms)
+            body_gen = (
+                f"  const int64_t idx4 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4LL;\n"
+                f"  if (idx4 >= count) return;\n"
+                f"{out_decl}\n"
+                f"  if ({guard_expr}) {{\n"
+                f"    const unsigned int uidx4 = static_cast<unsigned int>(idx4);\n"
+                f"#pragma unroll\n"
+                f"    for (unsigned int _v = 0; _v < 4u; ++_v) {{\n"
+                f"      const unsigned int uidx = uidx4 + _v;\n"
+                f"      {chr(10).join('      ' + p for p in pre_g32)}\n"
+                f"      {out_assign} = {rhs_v32};\n"
+                f"    }}\n"
+                f"  }} else {{\n"
+                f"#pragma unroll\n"
+                f"    for (int64_t _v = 0; _v < 4LL; ++_v) {{\n"
+                f"      const int64_t idx = idx4 + _v;\n"
+                f"      {chr(10).join('      ' + p for p in pre_g)}\n"
+                f"      {out_assign} = {rhs_v64};\n"
+                f"    }}\n"
+                f"  }}\n"
+                f"{vec_store_stmt}"
+            )
+            kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t count,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+{body_gen}
+}}
+""")
         else:
-            out_store = f"reinterpret_cast<{ty}*>(static_arena_mut + {static_offsets[i]}ULL)[idx] = {val_g};"
-        if can_row_decomp:
-            if inner_w_g == 1:
-                decomp_hdr = (
-                    "  const int64_t row_i = idx;\n  const unsigned int j = 0u;\n"
+            if can_row_decomp:
+                if inner_w_g == 1:
+                    decomp_hdr = (
+                        "  const int64_t row_i = idx;\n  const unsigned int j = 0u;\n"
+                    )
+                else:
+                    decomp_hdr = (
+                        f"  int64_t row_i;\n"
+                        f"  unsigned int j;\n"
+                        f"  if (count <= 2147483647LL) {{\n"
+                        f"    const unsigned int uidx = static_cast<unsigned int>(idx);\n"
+                        f"    const unsigned int urow = uidx / {inner_w_g}u;\n"
+                        f"    row_i = static_cast<int64_t>(urow);\n"
+                        f"    j = uidx - urow * {inner_w_g}u;\n"
+                        f"  }} else {{\n"
+                        f"    row_i = idx / {inner_w_g}LL;\n"
+                        f"    j = static_cast<unsigned int>(idx - row_i * {inner_w_g}LL);\n"
+                        f"  }}\n"
+                    )
+                body_gen = (
+                    f"{decomp_hdr}"
+                    f"  {chr(10).join('  ' + p for p in pre_g)}\n"
+                    f"  {out_store}"
+                )
+            elif can_i32_gen:
+                pre_g32, val_g32 = _emit_step_compute_stmt(
+                    i,
+                    "uidx",
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=None,
+                    node_var=None,
+                    node_sym=None,
+                    node_invariant_widths=node_invariant_widths,
+                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                    lowp_is_bf16=use_bf16_gemm,
+                    force_i32=True,
+                )
+                out_store32 = _format_gen_store(val_g32)
+                guard_expr = " && ".join(i32_guard_terms)
+                body_gen = (
+                    f"  if ({guard_expr}) {{\n"
+                    f"    const unsigned int uidx = static_cast<unsigned int>(idx);\n"
+                    f"    {chr(10).join('    ' + p for p in pre_g32)}\n"
+                    f"    {out_store32}\n"
+                    f"  }} else {{\n"
+                    f"    {chr(10).join('    ' + p for p in pre_g)}\n"
+                    f"    {out_store}\n"
+                    f"  }}"
                 )
             else:
-                decomp_hdr = (
-                    f"  int64_t row_i;\n"
-                    f"  unsigned int j;\n"
-                    f"  if (count <= 2147483647LL) {{\n"
-                    f"    const unsigned int uidx = static_cast<unsigned int>(idx);\n"
-                    f"    const unsigned int urow = uidx / {inner_w_g}u;\n"
-                    f"    row_i = static_cast<int64_t>(urow);\n"
-                    f"    j = uidx - urow * {inner_w_g}u;\n"
-                    f"  }} else {{\n"
-                    f"    row_i = idx / {inner_w_g}LL;\n"
-                    f"    j = static_cast<unsigned int>(idx - row_i * {inner_w_g}LL);\n"
-                    f"  }}\n"
-                )
-        else:
-            decomp_hdr = ""
-        kernel_defs.append(f"""
+                body_gen = f"  {chr(10).join('  ' + p for p in pre_g)}\n  {out_store}"
+            kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {kname}(
     int64_t count,
     const uint8_t* __restrict__ static_arena,
@@ -14767,10 +15182,10 @@ __global__ void __launch_bounds__(256) {kname}(
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= count) return;
-{decomp_hdr}  {chr(10).join("  " + p for p in pre_g)}
-  {out_store}
+{body_gen}
 }}
 """)
+        blks_div_g = 1024 if can_vec4_gen else 256
         cnt_expr = (
             f"{node_invariant_widths[i]}LL"
             if is_node_inv
@@ -14786,7 +15201,7 @@ __global__ void __launch_bounds__(256) {kname}(
             load_time_stmts.append(f"""  {{
     const int64_t cnt = {cnt_expr};
     if (cnt > 0) {{
-      const int blks = static_cast<int>((cnt + 255LL) / 256LL);
+      const int blks = static_cast<int>((cnt + {blks_div_g - 1}LL) / {blks_div_g}LL);
       {kname}<<<blks, 256>>>(cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{zero_syms});
     }}
   }}""")
@@ -14794,7 +15209,7 @@ __global__ void __launch_bounds__(256) {kname}(
             gen_stmt = f"""  {{
     const int64_t cnt = {cnt_expr};
     if (cnt > 0) {{
-      const int blks = static_cast<int>((cnt + 255LL) / 256LL);
+      const int blks = static_cast<int>((cnt + {blks_div_g - 1}LL) / {blks_div_g}LL);
       {kname}<<<blks, 256, 0, stream>>>(cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
     }}
   }}"""

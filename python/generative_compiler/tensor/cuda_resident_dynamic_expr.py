@@ -355,6 +355,7 @@ def _emit_device_read_expr(
     lowp_is_bf16: bool = False,
     allow_ldg: bool = True,
     mutable_static_steps: frozenset[int] = frozenset(),
+    force_i32: bool = False,
     tmp_counter: list[int],
     preamble: list[str],
 ) -> str:
@@ -464,6 +465,7 @@ def _emit_device_read_expr(
                     fp16_dyn_steps=fp16_dyn_steps,
                     lowp_is_bf16=lowp_is_bf16,
                     allow_ldg=allow_ldg,
+                    force_i32=force_i32,
                     tmp_counter=tmp_counter,
                     preamble=preamble,
                 )
@@ -489,6 +491,7 @@ def _emit_device_read_expr(
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
             allow_ldg=allow_ldg,
+            force_i32=force_i32,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -496,7 +499,7 @@ def _emit_device_read_expr(
     local_mode, eff_shape = _local_eff_shape(
         shape, node_sym if node_var is not None else None
     )
-    use_i32 = local_mode and all(d.is_static for d in eff_shape)
+    use_i32 = force_i32 or (local_mode and all(d.is_static for d in eff_shape))
     idx_ty = "unsigned int" if use_i32 else "int64_t"
 
     def _coord(ax: int, lin_var: str) -> str:
@@ -506,7 +509,7 @@ def _emit_device_read_expr(
         _, eff_ch = _local_eff_shape(
             sym_shapes[ch_idx], node_sym if node_var is not None else None
         )
-        ch_i32 = use_i32 and all(d.is_static for d in eff_ch)
+        ch_i32 = force_i32 or (use_i32 and all(d.is_static for d in eff_ch))
         return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
 
     # Pure elementwise virtual ops (and slice/broadcast/transpose with an already-simple
@@ -530,7 +533,7 @@ def _emit_device_read_expr(
     ) or (
         node.op in ("slice", "broadcast", "transpose")
         and (
-            (use_i32 and flat_expr in ("j", "0u"))
+            (use_i32 and flat_expr in ("j", "uidx", "0u"))
             or (not use_i32 and flat_expr in ("idx", "0LL"))
         )
     ):
@@ -563,6 +566,7 @@ def _emit_device_read_expr(
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
             allow_ldg=allow_ldg,
+            force_i32=force_i32,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -599,8 +603,8 @@ def _emit_device_read_expr(
             if start_l == 0:
                 return _rd(args[0], z_var)
             tail_s = _sym_product(eff_src_s[lead_ax + 1 :])
-            ch_i32 = use_i32 and all(d.is_static for d in eff_src_s)
-            ch_suf = "" if ch_i32 else "LL"
+            ch_i32 = force_i32 or (use_i32 and all(d.is_static for d in eff_src_s))
+            ch_suf = "u" if ch_i32 else "LL"
             tail_e = _cuda_sym_expr(tail_s, sym_ids, use_i32=ch_i32)
             return _rd(args[0], f"(({start_l}{ch_suf} * ({tail_e})) + ({z_var}))")
         c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
@@ -675,6 +679,7 @@ def _emit_device_read_expr(
                     fp16_dyn_steps=fp16_dyn_steps,
                     lowp_is_bf16=lowp_is_bf16,
                     allow_ldg=False,
+                    force_i32=force_i32,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -717,6 +722,7 @@ def _emit_device_read_expr(
                     fp16_dyn_steps=fp16_dyn_steps,
                     lowp_is_bf16=lowp_is_bf16,
                     allow_ldg=False,
+                    force_i32=force_i32,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -1021,6 +1027,7 @@ def _emit_step_compute_stmt(
     fp16_dyn_steps: frozenset[int] = frozenset(),
     lowp_is_bf16: bool = False,
     mutable_static_steps: frozenset[int] = frozenset(),
+    force_i32: bool = False,
     tmp_counter: list[int] | None = None,
 ) -> tuple[list[str], str]:
     """Emit statements + value expression for a single materialized step at ``local_idx_var``."""
@@ -1032,9 +1039,9 @@ def _emit_step_compute_stmt(
     local_mode, eff_shape = _local_eff_shape(
         shape, node_sym if node_var is not None else None
     )
-    use_i32 = local_mode and all(d.is_static for d in eff_shape)
+    use_i32 = force_i32 or (local_mode and all(d.is_static for d in eff_shape))
     idx_ty = "unsigned int" if use_i32 else "int64_t"
-    suf = "" if use_i32 else "LL"
+    suf = "u" if use_i32 else "LL"
     a = node.attrs
     args = step.inputs
     preamble: list[str] = []
@@ -1062,6 +1069,7 @@ def _emit_step_compute_stmt(
             smem_inlines=smem_inlines,
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
+            force_i32=force_i32,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -1070,7 +1078,7 @@ def _emit_step_compute_stmt(
         _, eff_ch = _local_eff_shape(
             sym_shapes[ch_idx], node_sym if node_var is not None else None
         )
-        ch_i32 = use_i32 and all(d.is_static for d in eff_ch)
+        ch_i32 = force_i32 or (use_i32 and all(d.is_static for d in eff_ch))
         return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
 
     if node.op in (
@@ -1133,8 +1141,10 @@ def _emit_step_compute_stmt(
                     val = _rd(args[0], local_idx_var)
                 else:
                     tail_s = _sym_product(eff_src_s[lead_ax + 1 :])
-                    ch_i32 = use_i32 and all(d.is_static for d in eff_src_s)
-                    ch_suf = "" if ch_i32 else "LL"
+                    ch_i32 = force_i32 or (
+                        use_i32 and all(d.is_static for d in eff_src_s)
+                    )
+                    ch_suf = "u" if ch_i32 else "LL"
                     tail_e = _cuda_sym_expr(tail_s, sym_ids, use_i32=ch_i32)
                     val = _rd(
                         args[0],
@@ -1204,6 +1214,7 @@ def _emit_step_compute_stmt(
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
                         lowp_is_bf16=lowp_is_bf16,
+                        force_i32=force_i32,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -1244,6 +1255,7 @@ def _emit_step_compute_stmt(
                         smem_inlines=smem_inlines,
                         fp16_dyn_steps=fp16_dyn_steps,
                         lowp_is_bf16=lowp_is_bf16,
+                        force_i32=force_i32,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )

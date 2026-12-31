@@ -858,3 +858,81 @@ def test_rscatter_csr_v2_and_per_segment_chunk_sizing() -> None:
         or "if (ctx->sym_extents[1] <= 16384LL)" in src
     )
     assert "* 2ULL) * tm5_kNumDynSlots" in src or "* 4ULL) * tm5_kNumDynSlots" in src
+
+
+def test_nodelocal_path_b_inplace_smem_reuse_and_no_b_staging() -> None:
+    """Verify Path-B b_col matmuls fire on small external A, reuse dying SMEM B
+    slots in-place, and do not redundantly stage single-pass external B into SMEM."""
+    import re
+
+    tr = ArrayApiTracer()
+    a1 = tr.register_input("a1", (16, 7, 9), dtype="float32")
+    a2 = tr.register_input("a2", (16, 7, 7), dtype="float32")
+    b = tr.register_input("b", (16, 9, 32), dtype="float32")
+
+    # First Path-B matmul consumes external B (9, 32) directly via b_col[9]
+    # (never staging 288 floats of B into SMEM), producing SMEM (7, 32) = 224 floats.
+    # Second Path-B matmul consumes external A2 (7, 7) and dying SMEM (7, 32),
+    # reusing the 224-float SMEM slot in-place so total SMEM stays <= 288 floats.
+    h1 = einsum("emk,ekn->emn", a1.node, b.node)
+    h2 = einsum("emk,ekn->emn", a2.node, h1)
+    prog = Program({"h2": h2})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"a1": {0: "E"}, "a2": {0: "E"}, "b": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        prefix="tm6_",
+    )
+    src = bundle.cuda_source
+    assert "float b_col[9];" in src
+    assert "float b_col[7];" in src
+    sm_sizes = [int(m) for m in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src)]
+    # Without in-place reuse + no-B-staging, SMEM would need >= 224 + 224 + 288 = 736 floats.
+    assert sm_sizes and max(sm_sizes) <= 360
+
+
+def test_nodelocal_block_grouped_nt_8col_and_vec4_i32_step_gen() -> None:
+    """Verify demand-masked NT block grouping covers up to 8 live columns, and
+    wide (B, sym, W) BF16 view step_gen kernels emit 32-bit uidx + uint2 vec4
+    stores without bf16->f32->bf16 round-trips."""
+    from generative_compiler.tensor.ir import gather, transpose
+
+    tr = ArrayApiTracer()
+    # 1) Demand-masked NT with a 5-column live block (cols 4..8) shared by 2 rows.
+    a = tr.register_input("a", (16, 4, 32), dtype="float32")
+    b = tr.register_input("b", (16, 9, 32), dtype="float32")
+    a_sm = tr.tanh(tr.add(a, 0.1))
+    b_sm = tr.tanh(tr.add(b, 0.2))
+    mm_nt = einsum("emk,enk->emn", a_sm.node, b_sm.node)  # (E, 4, 9)
+    # Demand only cols {4,5,6,7,8} of rows {1,3} via gather on flattened/row axes.
+    g_rows = gather(mm_nt, 1, (1, 3))
+    g_cols = gather(g_rows, 2, (4, 5, 6, 7, 8))
+
+    # 2) Wide (4, N, 64) transposed BF16 view step_gen -> 32-bit uidx + uint2 vec4 + direct BF16 copy.
+    x_n = tr.register_input("x_n", (8, 4, 64), dtype="float32")
+    w_n = tr.register_input("w_n", (64, 64), dtype="float32")
+    h_n = einsum("nbk,kc->nbc", x_n.node, w_n.node)  # (N, 4, 64) BF16 GEMM output
+    h_t = transpose(h_n, (1, 0, 2))  # (4, N, 64) BF16 step_gen!
+    # Feed into a second BF16 GEMM so h_t is stored in BF16.
+    w_n2 = tr.register_input("w_n2", (64, 64), dtype="float32")
+    out_n = einsum("bnk,kc->bnc", h_t, w_n2.node)
+
+    prog = Program({"g_cols": g_cols, "out_n": out_n})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"a": {0: "E"}, "b": {0: "E"}, "x_n": {0: "N"}},
+        symbol_order=("N", "E"),
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="tm7_",
+    )
+    src = bundle.cuda_source
+    # 5-column block-grouped NT loads bg_0..bg_4 once and runs interleaved acc_0..acc_4.
+    assert "const float bg_4 =" in src
+    assert "float acc_4 = a_val * bg_4;" in src
+    # Wide (4, N, 64) BF16 step_gen emits vec4 uint2 store + 32-bit uidx4 fast-path.
+    assert "const unsigned int uidx4 = static_cast<unsigned int>(idx4);" in src
+    assert "union { __nv_bfloat16 v[4]; uint2 u; } out_u;" in src
