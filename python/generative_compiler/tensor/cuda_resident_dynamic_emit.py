@@ -5376,6 +5376,7 @@ def emit_cuda_resident_dynamic_source(
     uses_dynk_gemm_tn_narrow_b2 = False
     uses_dynk_gemm_tn_wmma = False
     uses_dynk_gemm_tn_wmma_b2 = False
+    uses_lowp_bcast_a_gemm = False
     uses_auto_csr = False
     # Identify static_arena computed buffers whose byte intervals are strictly
     # disjoint from all other non-aliased static buffers so their initial
@@ -12484,7 +12485,47 @@ __global__ void __launch_bounds__(256) {kname}(
                     if b_dim.factor == 1
                     else f"({b_dim.factor}LL * ctx->sym_extents[{sym_ids[b_dim.sym]}])"
                 )
-                if use_lowp_step and (
+                if (
+                    (not step_is_f64)
+                    and a_is_niw
+                    and (not b_is_niw)
+                    and b_step in dyn_slot_id
+                    and (not trans_b)
+                    and 1 <= m_g_val <= 32
+                    and 1 <= k_g_val <= 32
+                    and m_g_val * k_g_val <= 1024
+                    and 32 <= n_g_val <= 512
+                    and (n_g_val % 32) == 0
+                ):
+                    uses_lowp_bcast_a_gemm = True
+                    gemm_uses_cublas = False
+                    a_is_f16_bc = a_step in fp16_dyn_steps
+                    b_is_f16_bc = b_step in fp16_dyn_steps
+                    a_ptr_bc = (
+                        f"reinterpret_cast<const void*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a_step]}])"
+                        if a_is_f16_bc
+                        else f"reinterpret_cast<const void*>({a_ptr})"
+                    )
+                    b_ptr_bc = (
+                        f"reinterpret_cast<const void*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b_step]}])"
+                        if b_is_f16_bc
+                        else f"reinterpret_cast<const void*>({b_ptr})"
+                    )
+                    c_ptr_bc = f"reinterpret_cast<void*>({c_ptr})"
+                    ta_bc = "true" if trans_a else "false"
+                    al_bc = "true" if a_is_f16_bc else "false"
+                    bl_bc = "true" if b_is_f16_bc else "false"
+                    ol_bc = "true" if c_is_f16 else "false"
+                    b1_bc = "true" if is_beta1_gemm else "false"
+                    nthr_bc = min(256, n_g_val)
+                    gemm_stmt = f"""  {{
+    const int B_g = static_cast<int>({b_host_expr});
+    if (B_g > 0) {{
+      {prefix}lowp_bcast_a_batched_gemm<{m_g_val}, {n_g_val}, {k_g_val}, {ta_bc}, {al_bc}, {bl_bc}, {ol_bc}, {b1_bc}><<<B_g, {nthr_bc}, 0, stream>>>(
+          B_g, {alpha_val:.9e}f, {a_ptr_bc}, {b_ptr_bc}, {c_ptr_bc});
+    }}
+  }}"""
+                elif use_lowp_step and (
                     (a_step in dyn_slot_id or a_is_niw)
                     and (b_step in dyn_slot_id or b_is_niw)
                 ):
@@ -15890,6 +15931,74 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         if (mlp_match is not None and mlp_scratch_bufs > 0 and n_sym_id >= 0)
         else "  next_mlp_scratch_offset = 0ULL;"
     )
+
+    if uses_lowp_bcast_a_gemm:
+        kernel_defs.insert(
+            0,
+            f"""
+template <int M_DIM, int N_DIM, int K_DIM, bool TRANS_A, bool A_LOWP, bool B_LOWP, bool OUT_LOWP, bool BETA1>
+__global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
+    int B, float alpha,
+    const void* __restrict__ A_in,
+    const void* __restrict__ B_in,
+    void* __restrict__ C_out) {{
+  __shared__ float a_sm[M_DIM][K_DIM];
+  constexpr int kTotalA = M_DIM * K_DIM;
+  for (int idx = threadIdx.x; idx < kTotalA; idx += blockDim.x) {{
+    float av;
+    if constexpr (A_LOWP) {{
+      av = {lowp_1_to_f}(reinterpret_cast<const {lowp_ty}*>(A_in)[idx]);
+    }} else {{
+      av = reinterpret_cast<const float*>(A_in)[idx];
+    }}
+    if constexpr (TRANS_A) {{
+      const int kk = idx / M_DIM;
+      const int mm = idx - kk * M_DIM;
+      a_sm[mm][kk] = av;
+    }} else {{
+      const int mm = idx / K_DIM;
+      const int kk = idx - mm * K_DIM;
+      a_sm[mm][kk] = av;
+    }}
+  }}
+  __syncthreads();
+  const int64_t b = static_cast<int64_t>(blockIdx.x);
+  if (b >= static_cast<int64_t>(B)) return;
+  for (int col = threadIdx.x; col < N_DIM; col += blockDim.x) {{
+    float b_reg[K_DIM];
+#pragma unroll
+    for (int k = 0; k < K_DIM; ++k) {{
+      const int64_t b_idx = (b * K_DIM + k) * N_DIM + col;
+      if constexpr (B_LOWP) {{
+        b_reg[k] = {lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(B_in) + b_idx));
+      }} else {{
+        b_reg[k] = __ldg(reinterpret_cast<const float*>(B_in) + b_idx);
+      }}
+    }}
+#pragma unroll
+    for (int m = 0; m < M_DIM; ++m) {{
+      float acc = 0.0f;
+#pragma unroll
+      for (int k = 0; k < K_DIM; ++k) {{
+        const float av = a_sm[m][k];
+        if (av != 0.0f) acc = fmaf(av, b_reg[k], acc);
+      }}
+      float val = alpha * acc;
+      const int64_t c_idx = (b * M_DIM + m) * N_DIM + col;
+      if constexpr (OUT_LOWP) {{
+        {lowp_ty}* c_lp = reinterpret_cast<{lowp_ty}*>(C_out);
+        if constexpr (BETA1) val += {lowp_1_to_f}(c_lp[c_idx]);
+        c_lp[c_idx] = {lowp_f_to_1}(val);
+      }} else {{
+        float* c_f = reinterpret_cast<float*>(C_out);
+        if constexpr (BETA1) val += c_f[c_idx];
+        c_f[c_idx] = val;
+      }}
+    }}
+  }}
+}}
+""",
+        )
 
     if uses_dynk_gemm_tn_wmma:
         kernel_defs.insert(
