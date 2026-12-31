@@ -1239,12 +1239,13 @@ def plan_cuda(
                 and _single_complete_consumer(i)
             )
             max_cheap_users = 8 if node.op in (COMPARISONS | LOGICAL_OPS) else 3
+            max_cheap_cost = 8 if node.op in (COMPARISONS | LOGICAL_OPS) else 4
             fuse_cheap_multi = (
                 schedule.fuse
                 and not fuse_single
                 and node.op in cheap_recompute_ops
                 and len(operands) <= 3
-                and expr_cost <= 4
+                and expr_cost <= max_cheap_cost
                 and 1 < len(users[i]) <= max_cheap_users
                 and _complete_consumer_step(i, 16)
             )

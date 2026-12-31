@@ -947,6 +947,16 @@ class DynamicCudaVariantSelector:
         self._prepared_cache: dict[
             tuple[typing.Any, ...], PreparedDynamicCudaState
         ] = {}
+        # Memoize pure variant-selection decisions by (sym_tuple, eff_budget, incumbent)
+        # and cache the exact active call key so steady-state replays avoid re-running
+        # O(num_buffers) symbolic interval packing on every step.
+        self._selection_cache: dict[
+            tuple[tuple[int, ...], int | None, str | None],
+            DynamicCudaVariantSelection,
+        ] = {}
+        self._fast_active_key: tuple[tuple[int, ...], int | None, str | None] | None = (
+            None
+        )
         self.prepare_calls: int = 0
         self.cache_hits: int = 0
 
@@ -985,24 +995,54 @@ class DynamicCudaVariantSelector:
             if workspace_budget_bytes is None
             else _validate_budget(workspace_budget_bytes)
         )
-        incumbent = (
-            None
-            if prefer_baseline
-            else (
-                None
-                if self._prepared_state is None
-                else self._prepared_state.selected_variant
-            )
-        )
-        selection = select_dynamic_cuda_variant(
-            self._layouts,
-            bound_extents,
-            workspace_budget_bytes=eff_budget,
-            incumbent_variant=incumbent,
-            deduplicated=self.deduplicated,
-        )
-        cache_key = selection.graph_cache_key
         cur = self._prepared_state
+        incumbent = (
+            None if prefer_baseline else (None if cur is None else cur.selected_variant)
+        )
+        if (
+            cur is not None
+            and isinstance(bound_extents, tuple)
+            and len(bound_extents) == len(self.symbol_order)
+            and self._fast_active_key == (bound_extents, eff_budget, incumbent)
+            and actual_workspace_bytes is None
+            and actual_capacity_bytes is None
+            and (
+                eff_budget is None
+                or cur.actual_capacity_bytes is None
+                or cur.actual_capacity_bytes <= eff_budget
+            )
+        ):
+            return cur, False
+
+        norm_ext = _normalize_bound_extents(self.symbol_order, bound_extents)
+        sym_tuple = tuple(norm_ext[s] for s in self.symbol_order)
+        sel_key = (sym_tuple, eff_budget, incumbent)
+        if (
+            cur is not None
+            and self._fast_active_key == sel_key
+            and actual_workspace_bytes is None
+            and actual_capacity_bytes is None
+            and (
+                eff_budget is None
+                or cur.actual_capacity_bytes is None
+                or cur.actual_capacity_bytes <= eff_budget
+            )
+        ):
+            return cur, False
+
+        selection = self._selection_cache.get(sel_key)
+        if selection is None:
+            selection = select_dynamic_cuda_variant(
+                self._layouts,
+                norm_ext,
+                workspace_budget_bytes=eff_budget,
+                incumbent_variant=incumbent,
+                deduplicated=self.deduplicated,
+            )
+            if len(self._selection_cache) >= 256:
+                self._selection_cache.clear()
+            self._selection_cache[sel_key] = selection
+        cache_key = selection.graph_cache_key
         # Reuse the active prepared binding when variant and shape bucket match
         # and any previously allocated device capacity still fits the budget.
         same_active = (
@@ -1068,6 +1108,20 @@ class DynamicCudaVariantSelector:
         actual_capacity_bytes: int | None = None,
     ) -> PreparedDynamicCudaState:
         """Commit a validated prepared state after backend preparation succeeds."""
+        if (
+            from_cache
+            and state is self._prepared_state
+            and (
+                actual_workspace_bytes is None
+                or actual_workspace_bytes == state.actual_workspace_bytes
+            )
+            and (
+                actual_capacity_bytes is None
+                or actual_capacity_bytes == state.actual_capacity_bytes
+            )
+        ):
+            self.cache_hits += 1
+            return state
         final_state = PreparedDynamicCudaState(
             selected_variant=state.selected_variant,
             estimated_workspace_bytes=state.estimated_workspace_bytes,
@@ -1097,11 +1151,17 @@ class DynamicCudaVariantSelector:
             self.prepare_calls += 1
         self._prepared_state = final_state
         self._prepared_cache[final_state.graph_cache_key] = final_state
+        self._fast_active_key = (
+            tuple(final_state.bound_extents[s] for s in self.symbol_order),
+            final_state.workspace_budget_bytes,
+            final_state.selected_variant,
+        )
         return final_state
 
     def clear_prepared_state(self) -> None:
         """Clear the active prepared state (e.g. after device arena deallocation)."""
         self._prepared_state = None
+        self._fast_active_key = None
 
     def prepare(
         self,

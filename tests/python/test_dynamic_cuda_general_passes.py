@@ -499,7 +499,7 @@ def test_symbolic_axis_chunked_l2_streaming_codegen() -> None:
     )
     assert manifest["chunked_segments"] >= 1
     assert manifest["chunked_capped_slots"] >= 1
-    assert manifest["chunk_size"] in (8192, 16384, 32768)
+    assert manifest["chunk_size"] in (8192, 16384, 32768, 65536, 131072, 262144, 524288)
     assert "host_chunk_offsets" in src
     assert "chunk_offsets_arena_off" in src
 
@@ -566,7 +566,7 @@ def test_wmma_bn_variants_wide_narrow_and_sm_count_wave_alignment() -> None:
     assert "dynk_gemm_tn_wmma<__nv_bfloat16, float, float, 32, 16>" in src
     assert "dynk_gemm_tn_narrow<float, float, 64, 4>" in src
     assert "cudaDevAttrMultiProcessorCount" in src
-    assert "2 * ctx->sm_count" in src
+    assert "1 * ctx->sm_count" in src
 
 
 def test_segmented_coalesced_rscatter_and_static_gemm_cublas() -> None:

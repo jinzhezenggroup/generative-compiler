@@ -149,8 +149,13 @@ def _canonicalize_transposed_batched_einsums(
                                     new_nodes.extend((y_lead, y_t, y_out))
                                     rewritten = y_out
                                     break
-                # Pattern 2: reshape(X_(D, K, C), (D*K, C)) @ W_(C, M)
+                # Pattern 2: reshape(X_(D, K, C), (D*K, C)) @ W_(C, M), unwrapping
+                # chained reshapes (e.g. from earlier rewritten einsums in the same pass).
                 x_nd = r_nd.inputs[0]
+                while (
+                    x_nd.op == "reshape" and len(x_nd.spec.shape) == 2 and x_nd.inputs
+                ):
+                    x_nd = x_nd.inputs[0]
                 if (
                     len(x_nd.spec.shape) == 3
                     and int(r_nd.spec.shape[1]) == int(x_nd.spec.shape[2])
@@ -169,7 +174,7 @@ def _canonicalize_transposed_batched_einsums(
                         k_mid = int(x_nd.spec.shape[1])
                         c_in = int(x_nd.spec.shape[2])
                         m_dim = int(w_nd.spec.shape[0 if w_l[0] == m_lbl else 1])
-                        if k_mid * max(c_in, m_dim) <= max_inner:
+                        if k_mid >= 2 and k_mid * max(c_in, m_dim) <= max_inner:
                             w_str = "cd" if w_l[0] == k_lbl else "dc"
                             y_3d = tensor_ir.einsum(
                                 f"abc,{w_str}->abd", x_nd, w_nd, coefficient=coef
@@ -266,7 +271,7 @@ def compile_dynamic_program(
     dyn_axes = dict(dynamic_axes or {})
     weights = dict(weight_feeds or {})
     if backend == "cuda" and dyn_axes and enable_node_local_fusion:
-        program = _canonicalize_transposed_batched_einsums(program, max_inner=128)
+        program = _canonicalize_transposed_batched_einsums(program, max_inner=256)
     remat_spec = (
         (dyn_axes, tuple(symbol_order), index_target_symbols, str(gemm_precision))
         if backend == "cuda" and dyn_axes and symbol_order

@@ -523,8 +523,8 @@ def match_fused_fp32_mlp_chain(
     output_step_set: set[int],
     csr_absorbed: frozenset[int],
     *,
-    max_hidden: int = 256,
-    max_d_in: int = 512,
+    max_hidden: int = 384,
+    max_d_in: int = 768,
     max_layers: int = 4,
 ) -> FusedFp32MlpMatch | None:
     """Match a complete per-node FP32 SiLU residual-MLP forward + scalar head + Reverse-AD chain."""
@@ -558,16 +558,20 @@ def match_fused_fp32_mlp_chain(
             return None
         a_sh = sym_shapes[a_s]
         c_sh = sym_shapes[g_step]
+        # Unwrap singleton static axes (e.g. (N, 1, H) -> (N, H)) so 3D-reshaped
+        # activations still match the 2D per-node MLP chain cleanly.
+        a_nu = tuple(d for d in a_sh if not (d.is_static and d.factor == 1))
+        c_nu = tuple(d for d in c_sh if not (d.is_static and d.factor == 1))
         if (
-            len(a_sh) != 2
-            or len(c_sh) != 2
-            or a_sh[0] != SymDim("N", 1)
-            or c_sh[0] != SymDim("N", 1)
-            or not a_sh[1].is_static
-            or not c_sh[1].is_static
+            len(a_nu) != 2
+            or len(c_nu) != 2
+            or a_nu[0] != SymDim("N", 1)
+            or c_nu[0] != SymDim("N", 1)
+            or not a_nu[1].is_static
+            or not c_nu[1].is_static
         ):
             return None
-        return a_s, w_s, (kind == "direct-NT"), int(a_sh[1].factor), int(c_sh[1].factor)
+        return a_s, w_s, (kind == "direct-NT"), int(a_nu[1].factor), int(c_nu[1].factor)
 
     for dot_step, (last_h_step, w_out_step, h_width, w_out_alpha) in sorted(
         row_dot_info.items()

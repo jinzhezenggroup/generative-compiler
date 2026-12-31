@@ -371,3 +371,159 @@ def test_swiglu_training_kernel_opt_and_tier0_jit_remat_codegen() -> None:
     for idx_chk, (_, ops_chk) in enumerate(r_nodes):
         for ch_chk in ops_chk:
             assert 0 <= ch_chk < idx_chk
+
+
+def test_wide_edge_demat_transposed_smem_and_fp32_cp_async_gemm() -> None:
+    """Wide edge_demat (>96 outputs) emits transposed SMEM[W][kSwPerBlk] and FP32 dynk_gemm uses cp.async."""
+    rng = np.random.default_rng(29)
+    n_intervals = 16
+    # Wide scatter (W=128 > 96) exercises lockstep transposed SMEM[W][kSwPerBlk]
+    # and wide backward inline streaming.
+    coeffs = rng.normal(0.0, 0.2, size=(n_intervals, 128, 4)).astype(np.float32)
+    w_read = rng.normal(0.0, 0.2, size=(128, 1)).astype(np.float32)
+
+    def _wide_edge_model(g):
+        r2 = g.tracer.sum(g.edge_vec * g.edge_vec, axis=-1)
+        r = g.tracer.sqrt(r2 + 1e-6)
+        c_arr = g.tracer.asarray(coeffs)
+        spl_node = cubic_spline_1d(
+            r.node,
+            c_arr.node,
+            lower=0,
+            inv_step=Fraction(n_intervals, 5),
+            deriv=0,
+        )
+        from generative_compiler.array_api.array import SymbolicArray
+
+        spl = SymbolicArray(spl_node)
+        env = g.tracer.where(r < 5.0, (1.0 - r / 5.0) ** 2, 0.0)
+        p = spl * env[:, None]
+        n_a = g.tracer.scatter_add(
+            g.tracer.zeros((g.n_atoms, 128), dtype="float32"), g.dst_idx, p, axis=0
+        )
+        e_atom = g.tracer.reshape(
+            g.tracer.matmul(n_a, g.tracer.asarray(w_read)), (g.n_atoms,)
+        )
+        return g.tracer.sum(e_atom, axis=0), e_atom
+
+    traced, _ = trace_edge_mlip(
+        _wide_edge_model,
+        rcut=5.0,
+        species=("A", "B"),
+        architecture="synthetic-wide-scatter-spline",
+        trace_n_atoms=5,
+        trace_n_edges=13,
+    )
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+    )
+    assert isinstance(bundle, CudaResidentDynamicBundle)
+    assert bundle.manifest["edge_demat_fused"] is True
+    assert "smem_acc[128][kSwPerBlk]" in bundle.cuda_source
+
+    # Also verify FP32 dynk_gemm_tn_64x64 emits 2-stage cp.async.cg.shared.global.
+    n_sp = IndexSpace("n", "batch", 11)
+    m_sp = IndexSpace("m", "component", 32)
+    k_sp = IndexSpace("k", "component", 64)
+    a_t = input_tensor(
+        "a",
+        TensorSpec((Index("n", n_sp), Index("m", m_sp)), dtype="float32", role="input"),
+    )
+    b_t = input_tensor(
+        "b",
+        TensorSpec((Index("n", n_sp), Index("k", k_sp)), dtype="float32", role="input"),
+    )
+    c_t = einsum("nm,nk->mk", a_t, b_t)
+    bnd_fp32 = compile_dynamic_program(
+        Program({"c": c_t}),
+        backend="cuda",
+        dynamic_axes={"a": {0: "E"}, "b": {0: "E"}},
+        symbol_order=("E",),
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert isinstance(bnd_fp32, CudaResidentDynamicBundle)
+    assert "dynk_gemm_tn_64x64" in bnd_fp32.cuda_source
+    assert "cp.async.cg.shared.global" in bnd_fp32.cuda_source
+
+
+def test_canonicalize_transposed_batched_einsums_kmid_and_chained_reshape() -> None:
+    """Pattern 2 handles k_mid >= 2 and chained 2D reshapes up to max_inner=256."""
+    n_sp = IndexSpace("n", "batch", 6)
+    k_sp = IndexSpace("k", "component", 4)
+    c_sp = IndexSpace("c", "component", 16)
+    nk_sp = IndexSpace("nk", "batch", 24)
+    nk_sp2 = IndexSpace("nk2", "batch", 24)
+    m_sp = IndexSpace("m", "component", 16)
+    x = input_tensor(
+        "x",
+        TensorSpec(
+            (Index("n", n_sp), Index("k", k_sp), Index("c", c_sp)),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    w = input_tensor(
+        "w",
+        TensorSpec(
+            (Index("c", c_sp), Index("m", m_sp)),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    # Chained 2D reshape (N, 4, 16) -> (N*4, 16) -> (N*4, 16) before matmul.
+    xr1 = reshape(x, (Index("nk", nk_sp), Index("c", c_sp)))
+    xr2 = reshape(xr1, (Index("nk2", nk_sp2), Index("c", c_sp)))
+    y = einsum("bc,cm->bm", xr2, w)
+    y_back = reshape(y, (Index("n", n_sp), Index("k", k_sp), Index("m", m_sp)))
+    prog = Program({"y": y_back})
+    rewritten = _canonicalize_transposed_batched_einsums(prog, max_inner=256)
+    assert any(nd.op == "einsum" and len(nd.spec.shape) == 3 for nd in rewritten.nodes)
+    rng = np.random.default_rng(31)
+    feeds = {
+        "x": rng.normal(size=(6, 4, 16)).astype(np.float32),
+        "w": rng.normal(size=(16, 16)).astype(np.float32),
+    }
+    np.testing.assert_allclose(
+        execute(rewritten, feeds).outputs["y"],
+        execute(prog, feeds).outputs["y"],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_nodelocal_view_chain_collapses_sym0_divisions() -> None:
+    """Flattening/unflattening view chains around NodeLocal ops emit zero sym0 divisions."""
+    n_sp = IndexSpace("n", "batch", 5)
+    a_sp = IndexSpace("a", "component", 4)
+    b_sp = IndexSpace("b", "component", 8)
+    na_sp = IndexSpace("na", "batch", 20)
+    x = input_tensor(
+        "x",
+        TensorSpec(
+            (Index("n", n_sp), Index("a", a_sp), Index("b", b_sp)),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    # Round-trip (N, 4, 8) -> (N*4, 8) -> (N, 4, 8) with elementwise math.
+    flat = reshape(x, (Index("na", na_sp), Index("b", b_sp)))
+    unflat = reshape(flat, (Index("n", n_sp), Index("a", a_sp), Index("b", b_sp)))
+    out = add(multiply(unflat, unflat), x)
+    bnd = compile_dynamic_program(
+        optimize(Program({"out": out})),
+        backend="cuda",
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        target="sm_120",
+    )
+    assert isinstance(bnd, CudaResidentDynamicBundle)
+    eval_kernels = bnd.cuda_source.split("int gqc_cuda_prepare(")[0]
+    assert "/ sym0" not in eval_kernels
+    assert "% sym0" not in eval_kernels

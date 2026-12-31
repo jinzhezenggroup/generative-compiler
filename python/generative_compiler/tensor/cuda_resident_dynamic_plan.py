@@ -492,7 +492,8 @@ def _match_broadcast_batched_gemm(
     k_val = 1
     for l in k_ord:
         k_val *= dim_map[l]
-    if min(m_val, n_val, k_val) < 4 or (m_val * n_val * k_val) < 1024:
+    min_macs_bbg = 1024 if b_dim.sym == "E" else 4096
+    if min(m_val, n_val, k_val) < 4 or (m_val * n_val * k_val) < min_macs_bbg:
         return None
 
     if swapped:
