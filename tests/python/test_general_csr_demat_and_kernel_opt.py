@@ -2097,3 +2097,95 @@ def test_multirow_lane_reg_promotion_2stage_dynk_pro_and_slice_concat_prune() ->
     assert "cc_sel_" not in src3
     assert "< 4LL" not in src3
     assert "< 12LL" not in src3
+
+
+def test_pr124_vectorized_bcast_a_1barrier_rgg_warp_ballot_seg_and_launch_bounds() -> (
+    None
+):
+    """Verify PR #124 general optimizations:
+    1) Vectorized 2-column lowp2 + multi-batch-per-CTA `lowp_bcast_a_batched_gemm`
+       with compile-time unrolled K register indexing (zero local spill).
+    2) Single-barrier 2-stage `cp.async` pipeline in `run_grouped_mma`.
+    3) Single-warp `__all_sync` ballot and dynamic multi-strip reuse in `rscatter_seg`.
+    4) Target-derived `minBlocksPerMultiprocessor` launch bounds on `NodeLocal` kernels.
+    """
+    import numpy as np
+    from generative_compiler.tensor.ir import (
+        add,
+        broadcast,
+        einsum,
+        multiply,
+        reduce_sum,
+        runtime_indexed_scatter_add,
+        tanh,
+    )
+    from generative_compiler.tensor.types import Index
+
+    # (1) Broadcast-A batched GEMM (B=N, M=12, K=8, N=192) -> vectorized kCols2 + kBPerBlk.
+    tr1 = ArrayApiTracer()
+    a1 = tr1.register_input("a1", (12, 8), dtype="float32")
+    b1 = tr1.register_input("b1", (16, 8, 192), dtype="float32")
+    # Make a1 node-invariant via broadcast onto N.
+    a1_b = broadcast(
+        a1.node,
+        (
+            Index("b_n", b1.node.spec.indices[0].space),
+            Index("m_12", a1.node.spec.indices[0].space),
+            Index("k_8", a1.node.spec.indices[1].space),
+        ),
+        (1, 2),
+    )
+    c1 = einsum("bmk,bkn->bmn", a1_b, b1.node)
+    # (2) N-axis MMA with K=64, N=64 -> 1-barrier 2-stage cp.async pipeline in run_grouped_mma.
+    w_tab = tr1.register_input("w_tab", (64, 64), dtype="float32")
+    x_rg = tr1.register_input("x_rg", (16, 64), dtype="float32")
+    y_rg = einsum("mk,kn->mn", x_rg.node, w_tab.node)
+    # (3) Wide unsorted rscatter_seg (W=64) -> warp ballot sm_single + dynamic gy_seg.
+    e_src = tr1.register_input("e_src", (32, 64), dtype="float32")
+    src_idx = tr1.register_input("src_idx", (32,), dtype="int64")
+    e_act = tanh(add(e_src.node, e_src.node))
+    n_ax = Index("n_ax", b1.node.spec.indices[0].space)
+    sc_out = runtime_indexed_scatter_add(
+        e_act, ((0, src_idx.node),), (n_ax, e_act.spec.indices[1])
+    )
+    # (4) NodeLocal region with reduction + post-reduction use -> target-derived min_ctas.
+    e_sq = multiply(e_act, e_act)
+    e_red = reduce_sum(e_sq, (1,))
+    e_nl = add(e_sq, broadcast(e_red, e_sq.spec.indices, (0,)))
+    prog = Program({"c1": c1, "y_rg": y_rg, "sc_out": sc_out, "e_nl": e_nl})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    rng = np.random.default_rng(124)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={
+            "b1": {0: "N"},
+            "x_rg": {0: "N"},
+            "e_src": {0: "E"},
+            "src_idx": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        index_target_symbols={"src_idx": "N"},
+        weight_feeds={
+            "a1": rng.standard_normal((12, 8)).astype(np.float32),
+            "w_tab": rng.standard_normal((64, 64)).astype(np.float32),
+        },
+        gemm_precision="bf16",
+        prefix="tp124_",
+    )
+    src = bundle.cuda_source
+    # (1) Vectorized lowp_bcast_a_batched_gemm
+    assert "constexpr int kCols2 = N_DIM >> 1;" in src
+    assert (
+        "constexpr int kBPerBlk = (kCols2 <= 64) ? 4 : ((kCols2 <= 128) ? 2 : 1);"
+        in src
+    )
+    # (2) 1-barrier 2-stage cp.async in run_grouped_mma
+    assert "tp124_rgg_cp_async_wait<1>()" not in src
+    assert "tp124_rgg_cp_async_wait<0>();" in src
+    # (3) Warp ballot + dynamic multi-strip rscatter_seg
+    assert "__shared__ int sm_single;" in src
+    assert "__all_sync(0xffffffffu, ok_w)" in src
+    assert "n_seg_e >= 2048LL ? 1u : 2u" in src
+    # (4) Target-derived NodeLocal launch_bounds (no hardcoded <=4 ? 4 : 2)
+    assert "(kNodesPerBlk <= 4 ? 4 : 2)" not in src
+    assert "(kNodesPerBlk == 1 ? 4 : 4)" in src or "(kNodesPerBlk == 1 ? 4 : 8)" in src

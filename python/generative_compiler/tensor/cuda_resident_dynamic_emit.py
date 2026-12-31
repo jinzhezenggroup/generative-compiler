@@ -12332,9 +12332,18 @@ __global__ void __launch_bounds__(256, {_im_min_ctas}) {kname}(
             else ""
         )
         reg_decls_nl = ("\n".join(nl_reg_decls) + "\n") if nl_reg_decls else ""
+        # Derive minBlocksPerMultiprocessor from CudaTargetInfo SMEM and 64-reg
+        # occupancy budgets so kernels just above 64 regs (e.g. 66..74 regs) do
+        # not drop a full CTA/SM occupancy wave.
+        _regs_sm_lb = int(getattr(plan.target, "registers_per_sm", 65536))
+        _max_blk_lb = max(1, int(getattr(plan.target, "maximum_blocks_per_sm", 16)))
+        _smem_blk_lb = max(1, nodes_per_blk * smem_f * 4)
+        _ctas_smem_lb = smem_per_sm_nl // _smem_blk_lb
+        _ctas_64r_lb = _regs_sm_lb // (64 * threads_per_blk)
+        nl_min_ctas_main = max(2, min(_max_blk_lb, _ctas_smem_lb, _ctas_64r_lb))
         ksrc = f"""
 template <int kNodeW, int kNodesPerBlk>
-__global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk <= 4 ? 4 : 2)) {kname}(
+__global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 : {nl_min_ctas_main})) {kname}(
     int64_t n_nodes,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
@@ -12914,7 +12923,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     for _, rl, _ in rgg.runs
                 )
                 n_tiles_m = (n_g_val + rgg_bn - 1) // rgg_bn
-                rgg_threads_m = 256 if (rgg_bm == 64 or rgg_bn == 64) else 128
+                rgg_threads_m = 256 if (rgg_bm == 64 or rgg_bn >= 64) else 128
                 rgg_tb_s = "true" if rgg.trans_b else "false"
                 rgg_al_s = "true" if rgg_a_lowp else "false"
                 rgg_yl_s = "true" if rgg_y_lowp else "false"
@@ -14342,7 +14351,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     sg_a_lowp = a_step in fp16_dyn_steps
                     sg_y_lowp = i in fp16_dyn_steps
                     gemm_uses_cublas = False
-                    sg_threads = 256 if (sg_bm == 64 or sg_bn == 64) else 128
+                    sg_threads = 256 if (sg_bm == 64 or sg_bn >= 64) else 128
                     sg_ntiles = (n_g_val + sg_bn - 1) // sg_bn
                     sg_tb_s = "true" if trans_b else "false"
                     sg_al_s = "true" if sg_a_lowp else "false"
@@ -14597,11 +14606,16 @@ __global__ void __launch_bounds__(256) {kname}(
                     bl_bc = "true" if b_is_f16_bc else "false"
                     ol_bc = "true" if c_is_f16 else "false"
                     b1_bc = "true" if is_beta1_gemm else "false"
-                    nthr_bc = min(256, n_g_val)
+                    cols2_bc = n_g_val // 2
+                    b_per_blk_bc = (
+                        4 if cols2_bc <= 64 else (2 if cols2_bc <= 128 else 1)
+                    )
+                    nthr_bc = b_per_blk_bc * cols2_bc
                     gemm_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
     if (B_g > 0) {{
-      {prefix}lowp_bcast_a_batched_gemm<{m_g_val}, {n_g_val}, {k_g_val}, {ta_bc}, {al_bc}, {bl_bc}, {ol_bc}, {b1_bc}><<<B_g, {nthr_bc}, 0, stream>>>(
+      const int blks_bc = (B_g + {b_per_blk_bc - 1}) / {b_per_blk_bc};
+      {prefix}lowp_bcast_a_batched_gemm<{m_g_val}, {n_g_val}, {k_g_val}, {ta_bc}, {al_bc}, {bl_bc}, {ol_bc}, {b1_bc}><<<blks_bc, {nthr_bc}, 0, stream>>>(
           B_g, {alpha_val:.9e}f, {a_ptr_bc}, {b_ptr_bc}, {c_ptr_bc});
     }}
   }}"""
@@ -15606,78 +15620,108 @@ __global__ void __launch_bounds__(256) {seg_kname}(
   constexpr int64_t kW = {w_seg}LL;
   __shared__ int64_t sm_dst[32];
   __shared__ float sm_red[8][33];
-  const int64_t c0 = static_cast<int64_t>(blockIdx.y) * 32LL;
+  __shared__ int sm_single;
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
-  const int64_t col = c0 + lane;
-  const bool col_ok = (col < kW);
   const int64_t e_stride = static_cast<int64_t>(gridDim.x) * 32LL;
+  const bool multi_col_loop = (gridDim.y == 1u);
+  const int64_t c0_blk = static_cast<int64_t>(blockIdx.y) * 32LL;
   for (int64_t e_base = static_cast<int64_t>(blockIdx.x) * 32LL; e_base < n_edges; e_base += e_stride) {{
     const int n_e = static_cast<int>((n_edges - e_base < 32LL) ? (n_edges - e_base) : 32LL);
     if (tid < 32) {{
+      int64_t d_ld = -1LL;
       if (tid < n_e) {{
         const int64_t e_ld = e_base + tid;
         {pre_seg_m_code}
-        sm_dst[tid] = {m_rd_seg};
-      }} else {{
-        sm_dst[tid] = -1LL;
+        d_ld = {m_rd_seg};
       }}
+      sm_dst[tid] = d_ld;
+      const int64_t d0_w = __shfl_sync(0xffffffffu, d_ld, 0);
+      const bool ok_w = (tid >= n_e) || (d_ld == d0_w);
+      const bool single_dst = (d0_w >= 0LL && d0_w < n_dst_rows) && (__all_sync(0xffffffffu, ok_w) != 0);
+      if (tid == 0) sm_single = single_dst ? 1 : 0;
     }}
     __syncthreads();
-    const int64_t d0 = sm_dst[0];
-    bool single_dst = (d0 >= 0LL && d0 < n_dst_rows);
-    if (single_dst) {{
-      for (int r = 1; r < n_e; ++r) {{
-        if (sm_dst[r] != d0) {{ single_dst = false; break; }}
-      }}
-    }}
-    if (single_dst) {{
-      float acc = 0.0f;
-      if (col_ok) {{
-        for (int r = warp_id; r < n_e; r += 8) {{
-          const int64_t idx = (e_base + r) * kW + col;
-          {pre_seg_v_code}
-          acc += {val_seg};
+    if (sm_single) {{
+      const int64_t d0 = sm_dst[0];
+      const int64_t c_end = multi_col_loop ? kW : (c0_blk + 32LL);
+      for (int64_t c0 = multi_col_loop ? 0LL : c0_blk; c0 < c_end; c0 += 32LL) {{
+        const int64_t col = c0 + lane;
+        const bool col_ok = (col < kW);
+        float acc = 0.0f;
+        if (col_ok) {{
+          for (int r = warp_id; r < n_e; r += 8) {{
+            const int64_t idx = (e_base + r) * kW + col;
+            {pre_seg_v_code}
+            acc += {val_seg};
+          }}
         }}
+        sm_red[warp_id][lane] = acc;
+        __syncthreads();
+        if (warp_id == 0 && col_ok) {{
+          float sum = sm_red[0][lane] + sm_red[1][lane] + sm_red[2][lane] + sm_red[3][lane]
+                    + sm_red[4][lane] + sm_red[5][lane] + sm_red[6][lane] + sm_red[7][lane];
+          atomicAdd(({dst_ptr_dev}) + d0 * kW + col, sum);
+        }}
+        if (c0 + 32LL < c_end) __syncthreads();
       }}
-      sm_red[warp_id][lane] = acc;
-      __syncthreads();
-      if (warp_id == 0 && col_ok) {{
-        float sum = sm_red[0][lane] + sm_red[1][lane] + sm_red[2][lane] + sm_red[3][lane]
-                  + sm_red[4][lane] + sm_red[5][lane] + sm_red[6][lane] + sm_red[7][lane];
-        atomicAdd(({dst_ptr_dev}) + d0 * kW + col, sum);
-      }}
-    }} else if (col_ok) {{
+    }} else {{
       const int r_beg = warp_id * 4;
       const int r_end = (r_beg + 4 < n_e) ? (r_beg + 4) : n_e;
-      int64_t cur_d = -1LL;
-      float acc = 0.0f;
-      for (int r = r_beg; r < r_end; ++r) {{
-        const int64_t d = sm_dst[r];
-        if (d < 0LL || d >= n_dst_rows) continue;
-        const int64_t idx = (e_base + r) * kW + col;
-        {pre_seg_v_code}
-        const float v_e = {val_seg};
-        if (d == cur_d) {{
-          acc += v_e;
-        }} else {{
+      const int64_t c_end = multi_col_loop ? kW : (c0_blk + 32LL);
+      if (multi_col_loop) {{
+        // Unsorted multi-strip scatter: reuse sm_dst[r] across all 32-lane column
+        // strips (eliminates gridDim.y redundant index loads and barriers).
+        for (int r = r_beg; r < r_end; ++r) {{
+          const int64_t d = sm_dst[r];
+          if (d < 0LL || d >= n_dst_rows) continue;
+          const int64_t e_row = (e_base + r) * kW;
+          float* const dst_row = ({dst_ptr_dev}) + d * kW;
+          for (int64_t col = lane; col < kW; col += 32LL) {{
+            const int64_t idx = e_row + col;
+            {pre_seg_v_code}
+            atomicAdd(dst_row + col, {val_seg});
+          }}
+        }}
+      }} else {{
+        const int64_t col = c0_blk + lane;
+        if (col < kW) {{
+          int64_t cur_d = -1LL;
+          float acc = 0.0f;
+          for (int r = r_beg; r < r_end; ++r) {{
+            const int64_t d = sm_dst[r];
+            if (d < 0LL || d >= n_dst_rows) continue;
+            const int64_t idx = (e_base + r) * kW + col;
+            {pre_seg_v_code}
+            const float v_e = {val_seg};
+            if (d == cur_d) {{
+              acc += v_e;
+            }} else {{
+              if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
+              cur_d = d;
+              acc = v_e;
+            }}
+          }}
           if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
-          cur_d = d;
-          acc = v_e;
         }}
       }}
-      if (cur_d >= 0LL) atomicAdd(({dst_ptr_dev}) + cur_d * kW + col, acc);
     }}
-    __syncthreads();
+    if (e_base + e_stride < n_edges) __syncthreads();
   }}
 }}
 """)
+                seg_ny_full = (w_seg + 31) // 32
+                seg_gy_expr = (
+                    f"(n_seg_e >= 2048LL ? 1u : {seg_ny_full}u)"
+                    if (w_seg >= 64 and (w_seg % 32) == 0)
+                    else f"{seg_ny_full}u"
+                )
                 seg_launch_code = (
                     f"      const int64_t n_seg_e = ctx->sym_extents[{src_sid_seg}];\n"
                     f"      const int64_t n_seg_d = ctx->sym_extents[{dst_sid_seg}];\n"
                     f"      if (n_seg_e > 0 && n_seg_d > 0) {{\n"
-                    f"        dim3 grid_seg(static_cast<unsigned int>((n_seg_e + 31LL) / 32LL), {(w_seg + 31) // 32}u);\n"
+                    f"        dim3 grid_seg(static_cast<unsigned int>((n_seg_e + 31LL) / 32LL), {seg_gy_expr});\n"
                     f"        {seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});\n"
                     f"      }}"
                 )
@@ -18198,9 +18242,12 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
     const void* __restrict__ A_in,
     const void* __restrict__ B_in,
     void* __restrict__ C_out) {{
-  __shared__ float a_sm[M_DIM][K_DIM];
+  constexpr int kCols2 = N_DIM >> 1;
+  constexpr int kBPerBlk = (kCols2 <= 64) ? 4 : ((kCols2 <= 128) ? 2 : 1);
   constexpr int kTotalA = M_DIM * K_DIM;
-  for (int idx = threadIdx.x; idx < kTotalA; idx += blockDim.x) {{
+  __shared__ float a_sm[M_DIM][K_DIM];
+  const int tid = threadIdx.x;
+  for (int idx = tid; idx < kTotalA; idx += blockDim.x) {{
     float av;
     if constexpr (A_LOWP) {{
       av = {lowp_1_to_f}(reinterpret_cast<const {lowp_ty}*>(A_in)[idx]);
@@ -18218,37 +18265,91 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
     }}
   }}
   __syncthreads();
-  const int64_t b = static_cast<int64_t>(blockIdx.x);
-  if (b >= static_cast<int64_t>(B)) return;
-  for (int col = threadIdx.x; col < N_DIM; col += blockDim.x) {{
-    float b_reg[K_DIM];
+  const int sub_b = tid / kCols2;
+  const int col2 = tid - sub_b * kCols2;
+  const int64_t b = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kBPerBlk) + static_cast<int64_t>(sub_b);
+  if (sub_b >= kBPerBlk || b >= static_cast<int64_t>(B)) return;
+  if constexpr (B_LOWP) {{
+    // Vectorized 2-column lowp2 loads (1 reg/k) with compile-time unrolled K
+    // indexing so b_reg16 stays 100% in hardware registers (zero local spill).
+    {lowp_ty2} b_reg16[K_DIM];
+    const {lowp_ty2}* __restrict__ b_lp2 = reinterpret_cast<const {lowp_ty2}*>(B_in);
 #pragma unroll
     for (int k = 0; k < K_DIM; ++k) {{
-      const int64_t b_idx = (b * K_DIM + k) * N_DIM + col;
-      if constexpr (B_LOWP) {{
-        b_reg[k] = {lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(B_in) + b_idx));
-      }} else {{
-        b_reg[k] = __ldg(reinterpret_cast<const float*>(B_in) + b_idx);
-      }}
+      b_reg16[k] = __ldg(b_lp2 + (b * K_DIM + k) * kCols2 + col2);
     }}
 #pragma unroll
     for (int m = 0; m < M_DIM; ++m) {{
-      float acc = 0.0f;
+      float acc0 = 0.0f;
+      float acc1 = 0.0f;
 #pragma unroll
       for (int k = 0; k < K_DIM; ++k) {{
         const float av = a_sm[m][k];
-        if (av != 0.0f) acc = fmaf(av, b_reg[k], acc);
+        if (av != 0.0f) {{
+          const float2 bv = {lowp_2_to_f2}(b_reg16[k]);
+          acc0 = fmaf(av, bv.x, acc0);
+          acc1 = fmaf(av, bv.y, acc1);
+        }}
       }}
-      float val = alpha * acc;
-      const int64_t c_idx = (b * M_DIM + m) * N_DIM + col;
+      float v0 = alpha * acc0;
+      float v1 = alpha * acc1;
+      const int64_t c_idx2 = (b * M_DIM + m) * kCols2 + col2;
       if constexpr (OUT_LOWP) {{
-        {lowp_ty}* c_lp = reinterpret_cast<{lowp_ty}*>(C_out);
-        if constexpr (BETA1) val += {lowp_1_to_f}(c_lp[c_idx]);
-        c_lp[c_idx] = {lowp_f_to_1}(val);
+        {lowp_ty2}* c_lp2 = reinterpret_cast<{lowp_ty2}*>(C_out);
+        if constexpr (BETA1) {{
+          const float2 prev = {lowp_2_to_f2}(c_lp2[c_idx2]);
+          v0 += prev.x;
+          v1 += prev.y;
+        }}
+        c_lp2[c_idx2] = {lowp_f2_to_2}(make_float2(v0, v1));
       }} else {{
-        float* c_f = reinterpret_cast<float*>(C_out);
-        if constexpr (BETA1) val += c_f[c_idx];
-        c_f[c_idx] = val;
+        float2* c_f2 = reinterpret_cast<float2*>(C_out);
+        if constexpr (BETA1) {{
+          const float2 prev = c_f2[c_idx2];
+          v0 += prev.x;
+          v1 += prev.y;
+        }}
+        c_f2[c_idx2] = make_float2(v0, v1);
+      }}
+    }}
+  }} else {{
+    float2 b_reg[K_DIM];
+    const float2* __restrict__ b_f2 = reinterpret_cast<const float2*>(B_in);
+#pragma unroll
+    for (int k = 0; k < K_DIM; ++k) {{
+      b_reg[k] = __ldg(b_f2 + (b * K_DIM + k) * kCols2 + col2);
+    }}
+#pragma unroll
+    for (int m = 0; m < M_DIM; ++m) {{
+      float acc0 = 0.0f;
+      float acc1 = 0.0f;
+#pragma unroll
+      for (int k = 0; k < K_DIM; ++k) {{
+        const float av = a_sm[m][k];
+        if (av != 0.0f) {{
+          acc0 = fmaf(av, b_reg[k].x, acc0);
+          acc1 = fmaf(av, b_reg[k].y, acc1);
+        }}
+      }}
+      float v0 = alpha * acc0;
+      float v1 = alpha * acc1;
+      const int64_t c_idx2 = (b * M_DIM + m) * kCols2 + col2;
+      if constexpr (OUT_LOWP) {{
+        {lowp_ty2}* c_lp2 = reinterpret_cast<{lowp_ty2}*>(C_out);
+        if constexpr (BETA1) {{
+          const float2 prev = {lowp_2_to_f2}(c_lp2[c_idx2]);
+          v0 += prev.x;
+          v1 += prev.y;
+        }}
+        c_lp2[c_idx2] = {lowp_f2_to_2}(make_float2(v0, v1));
+      }} else {{
+        float2* c_f2 = reinterpret_cast<float2*>(C_out);
+        if constexpr (BETA1) {{
+          const float2 prev = c_f2[c_idx2];
+          v0 += prev.x;
+          v1 += prev.y;
+        }}
+        c_f2[c_idx2] = make_float2(v0, v1);
       }}
     }}
   }}
