@@ -388,3 +388,70 @@ def test_runtime_indexed_select_direct_coord_propagation_through_transpose() -> 
     # Direct coordinate propagation eliminates flat-index packing + / 288ULL / % 9ULL.
     assert "/ 288ULL" not in src
     assert "% 9ULL" not in src
+
+
+def test_structural_sparsity_unrolled_path_b_and_one_elision() -> None:
+    """Compile-time structural zero/one propagation skips provable zeros and
+    elides multiplies by provable ones in NodeLocal Path B contractions.
+    """
+    tr = ArrayApiTracer()
+    r9 = tr.register_input("r9", (16, 9), dtype="float32")
+    x = tr.register_input("x", (16, 4, 32), dtype="float32")
+    # Build a block-diagonal (E, 4, 4) matrix: [1, 0,0,0; 0, r0..r2; 0, r3..r5; 0, r6..r8]
+    # from concat([1.0], r9, [0.0]) gathered through a constant 16-entry LUT.
+    one_col = tr.ones((16, 1), dtype="float32")
+    zero_col = tr.zeros((16, 1), dtype="float32")
+    pool = tr.concat([one_col, r9, zero_col], axis=1)  # (E, 11)
+    lut = (0, 10, 10, 10, 10, 1, 2, 3, 10, 4, 5, 6, 10, 7, 8, 9)
+    a_mat = tr.reshape(tr.take(pool, lut, axis=1), (16, 4, 4))
+    y = einsum("eij,ejc->eic", a_mat.node, x.node)
+    prog = Program({"y": y})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"r9": {0: "E"}, "x": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        prefix="tc2_",
+    )
+    src = bundle.cuda_source
+    assert "float b_col[4];" in src
+    # Row 0 has a single provable 1.0 at bk=0 -> direct copy with no multiply.
+    assert "float ein_acc = b_col[0];" in src
+    # Sparse unrolled Path B skips the dense bk inner loop.
+    assert "for (unsigned int am = 0; am < 4u; ++am)" not in src
+
+
+def test_backward_demand_mask_elides_dead_nt_dot_products() -> None:
+    """Backward element-level demand propagation elides dead dot products in
+    NodeLocal Path A (NT) contractions whose output is filtered by static gather.
+    """
+    from generative_compiler.tensor.ir import gather, reshape
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    a = tr.register_input("a", (16, 4, 32), dtype="float32")
+    b = tr.register_input("b", (16, 4, 32), dtype="float32")
+    # Force a and b into SMEM via elementwise preprocessing inside the same NodeLocal region.
+    a1 = tr.add(a, 1.0)
+    b1 = tr.add(b, 2.0)
+    c = einsum("eik,ejk->eij", a1.node, b1.node)  # (E, 4, 4)
+    c_flat = reshape(
+        c, (c.spec.indices[0], Index("f16", IndexSpace("f16", "matrix", 16)))
+    )
+    # Only 6 of 16 entries (block-diagonal support) are ever consumed downstream.
+    picked = gather(c_flat, 1, (0, 1, 4, 5, 10, 15))
+    prog = Program({"picked": picked})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"a": {0: "E"}, "b": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        prefix="tc2b_",
+    )
+    src = bundle.cuda_source
+    assert "static constexpr uint8_t kBns[2] = {0, 1};" in src
+    assert "static constexpr uint8_t kBns[1] = {2};" in src
+    assert "static constexpr uint8_t kBns[1] = {3};" in src
+    assert "float b_reg[" not in src
