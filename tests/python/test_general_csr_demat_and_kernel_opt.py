@@ -1297,3 +1297,165 @@ def test_tile_cross_gemm_gated_split_and_concat_coalesced_stores() -> None:
     assert "cublasGemmEx(" not in src
     # Coalesced 64-bit (4 x BF16) SMEM-staged stores for Z and Y!
     assert "uint2* __restrict__ dst_v4 =" in src
+
+
+def test_reduce_smem_staging_identity_view_inplace_and_csr_reshape() -> None:
+    """Verify general structural optimizations:
+    1) Coalesced SMEM staging for multi-read / strided reduce operands in NodeLocal.
+    2) Identity-view (size-1 broadcast) in-place SMEM reuse avoiding occupancy drop.
+    3) Virtual reshape unwrapping for vectorized CSR scatter (_f4 / _v4) and
+       leading size-1 axis slice eligibility in pure vec_ew kernels.
+    4) StaticSupport bypass through materialized TileCrossGemm outputs.
+    """
+    import re
+
+    import numpy as np
+    from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+    from generative_compiler.tensor.ir import (
+        add,
+        broadcast,
+        einsum,
+        multiply,
+        reduce_sum,
+        reshape,
+        runtime_indexed_scatter_add,
+        slice_tensor,
+        transpose,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    # (1) Multi-read / strided 2D matrix reduction in NodeLocal stages the (E, 16, 16)
+    # operand once into SMEM instead of issuing redundant strided HBM loads.
+    tr1 = ArrayApiTracer()
+    mat = tr1.register_input("mat", (16, 16, 16), dtype="float32")
+    vec = tr1.register_input("vec", (16, 16), dtype="float32")
+    v_row = tr1.reshape(vec, (16, 16, 1))
+    v_col = tr1.reshape(vec, (16, 1, 16))
+    # Left and right contractions over the same (E, 16, 16) operand.
+    r_left = reduce_sum(tr1.multiply(mat, v_row).node, (1,))
+    r_right = reduce_sum(tr1.multiply(mat, v_col).node, (2,))
+    out1 = add(r_left, reshape(r_right, r_left.spec.indices))
+    prog1 = Program({"out1": out1})
+    plan1 = plan_cuda(prog1, TARGET_SM120, schedule=SCHED)
+    b1 = pack_cuda_resident_dynamic_bundle(
+        plan1,
+        dynamic_axes={"mat": {0: "E"}, "vec": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        prefix="tred_",
+    )
+    assert "j < 256u; j += kNodeW" in b1.cuda_source
+    assert "sm_node[" in b1.cuda_source
+
+    # (2) Leading size-1 axis slice -> pure vec_ew + virtual reshape -> FP32 float4 CSR scatter.
+    tr2 = ArrayApiTracer()
+    x2 = tr2.register_input("x2", (1, 17, 4, 32), dtype="float32")
+    dst2 = tr2.register_input("dst_idx", (17,), dtype="int64")
+    sl2 = slice_tensor(x2.node, ((0, 1), (0, 17), (0, 2), (0, 32)))
+    sl2_flat = reshape(
+        sl2,
+        (
+            Index("u1", IndexSpace("u1", "matrix", 1)),
+            x2.node.spec.indices[1],
+            Index("w64", IndexSpace("w64", "matrix", 64)),
+        ),
+    )
+    # Virtual reshape (E, 4, 32) -> (E, 128) feeding runtime_indexed_scatter_add -> CSR _f4!
+    x2_e = tr2.register_input("x2_e", (17, 4, 32), dtype="float32")
+    x2_act = tr2.add(tr2.tanh(x2_e), x2_e)
+    x2_flat = reshape(
+        x2_act.node,
+        (x2_act.node.spec.indices[0], Index("w128", IndexSpace("w128", "matrix", 128))),
+    )
+    n_idx = Index("node", IndexSpace("_array_extent_4", "matrix", 4))
+    sc2 = runtime_indexed_scatter_add(
+        x2_flat, ((0, dst2.node),), (n_idx, x2_flat.spec.indices[1])
+    )
+    prog2 = Program({"sl2_flat": sl2_flat, "sc2": sc2, "x2_act": x2_act.node})
+    plan2 = plan_cuda(prog2, TARGET_SM120, schedule=SCHED)
+    b2 = pack_cuda_resident_dynamic_bundle(
+        plan2,
+        dynamic_axes={"x2": {1: "E"}, "x2_e": {0: "E"}, "dst_idx": {0: "E"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        weight_feeds={},
+        prefix="tcsr_",
+    )
+    assert "_rscatter_csr_f4(" in b2.cuda_source
+    assert "tcsr_nodelocal_r" in b2.cuda_source
+
+    # (3) StaticSupport bypass through a materialized TileCrossGemm output (tile_gemm_hbm_keep).
+    tr3 = ArrayApiTracer()
+    xe = tr3.register_input("xe", (16, 32), dtype="float32")
+    w1 = tr3.register_input("w1", (32, 64), dtype="float32")
+    w2 = tr3.register_input("w2", (64, 6), dtype="float32")
+    feat = tr3.register_input("feat", (16, 4, 32), dtype="float32")
+    map_idx = tr3.register_input("map_idx", (6,), dtype="int64")
+    h_mlp = tr3.tanh(tr3.matmul(xe, w1))
+    vals = tr3.matmul(h_mlp, w2)  # Fused TileCrossGemm output (E, 6)!
+    v_t = transpose(vals.node, (1, 0))
+    sc_s = runtime_indexed_scatter_add(
+        v_t,
+        ((0, map_idx.node),),
+        (Index("m16", IndexSpace("m16", "matrix", 16)), v_t.spec.indices[1]),
+    )
+    a_mat = reshape(
+        transpose(sc_s, (1, 0)),
+        (
+            vals.node.spec.indices[0],
+            Index("r4", feat.node.spec.indices[1].space),
+            feat.node.spec.indices[1],
+        ),
+    )
+    y3 = einsum("eij,ejc->eic", a_mat, feat.node)
+    prog3 = Program({"y3": y3})
+    rng = np.random.default_rng(11)
+    b3 = compile_dynamic_program(
+        prog3,
+        dynamic_axes={"xe": {0: "E"}, "feat": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={
+            "w1": rng.standard_normal((32, 64)).astype(np.float32),
+            "w2": rng.standard_normal((64, 6)).astype(np.float32),
+            "map_idx": np.array([0, 4, 1, 5, 10, 15], dtype=np.int64),
+        },
+        gemm_precision="bf16",
+        target=TARGET_SM120,
+        prefix="tkeep_",
+    )
+    src3 = b3.cuda_source
+    assert "tkeep_tile_gemm2_r0<" in src3
+    assert "_rscatter" not in src3
+    assert "float b_blk[2];" in src3
+    # Ensure identity-view broadcast preserves in-place SMEM reuse (no duplicate 224-float slot).
+    tr4 = ArrayApiTracer()
+    u4 = tr4.register_input("u4", (16, 7, 32), dtype="float32")
+    w4 = tr4.register_input("w4", (16, 7, 7), dtype="float32")
+    s4 = tr4.register_input("s4", (32,), dtype="float32")
+    a4 = tr4.tanh(u4)
+    a4_b = broadcast(
+        a4.node,
+        (
+            a4.node.spec.indices[0],
+            a4.node.spec.indices[1],
+            Index("u1", IndexSpace("u1", "matrix", 1)),
+            a4.node.spec.indices[2],
+        ),
+        (0, 1, 3),
+    )
+    s4_b = broadcast(s4.node, a4_b.spec.indices, (3,))
+    m4 = reshape(multiply(a4_b, s4_b), a4.node.spec.indices)
+    out4 = einsum("emk,ekn->emn", w4.node, m4)
+    prog4 = Program({"out4": out4})
+    plan4 = plan_cuda(prog4, TARGET_SM120, schedule=SCHED)
+    b4 = pack_cuda_resident_dynamic_bundle(
+        plan4,
+        dynamic_axes={"u4": {0: "E"}, "w4": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        prefix="tidv_",
+    )
+    sm4 = [
+        int(x) for x in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", b4.cuda_source)
+    ]
+    assert sm4 and max(sm4) <= 320
