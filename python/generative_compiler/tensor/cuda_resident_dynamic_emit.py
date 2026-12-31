@@ -3439,6 +3439,7 @@ def emit_cuda_resident_dynamic_source(
             or c_step in csr_hbm_keep
             or c_step in csr_absorbed
             or c_step in mlp_absorbed
+            or c_step in tile_gemm_absorbed
             or c_step in internal_smem_only
             or c_step in uniform_constants
             or c_step in force_materialize_steps
@@ -3490,6 +3491,10 @@ def emit_cuda_resident_dynamic_source(
                 or base_sub in internal_smem_only
                 or base_sub in csr_absorbed
                 or base_sub in mlp_absorbed
+                or (
+                    base_sub in tile_gemm_absorbed
+                    and base_sub not in tile_gemm_hbm_keep
+                )
                 or base_sub in uniform_constants
                 or base_sub in concat_gemm_elided
                 or _sym_product(sym_shapes[base_sub])
@@ -4296,6 +4301,7 @@ def emit_cuda_resident_dynamic_source(
                 or s_cand in uniform_constants
                 or s_cand in csr_absorbed
                 or s_cand in mlp_absorbed
+                or s_cand in tile_gemm_absorbed
                 or st_c.node.spec.dtype != "float32"
                 or st_c.node.op in non_f16_producer_ops
             ):
@@ -4427,6 +4433,7 @@ def emit_cuda_resident_dynamic_source(
             and cur not in csr_absorbed
             and cur not in bss_absorbed
             and cur not in mlp_absorbed
+            and cur not in tile_gemm_absorbed
             and cur not in topo_invariant_steps
             and cur not in zero_add_alias
             and cur not in gemm_beta1_alias
@@ -4442,6 +4449,7 @@ def emit_cuda_resident_dynamic_source(
             or cur in csr_absorbed
             or cur in bss_absorbed
             or cur in mlp_absorbed
+            or cur in tile_gemm_absorbed
             or cur in topo_invariant_steps
             or cur in zero_add_alias
             or cur in gemm_beta1_alias
@@ -4455,6 +4463,7 @@ def emit_cuda_resident_dynamic_source(
             or tr_src in concat_gemm_elided
             or tr_src in csr_absorbed
             or tr_src in mlp_absorbed
+            or (tr_src in tile_gemm_absorbed and tr_src not in tile_gemm_hbm_keep)
             or plan.steps[tr_src].node.spec.dtype != plan.steps[in_step].node.spec.dtype
         ):
             return None
@@ -4485,6 +4494,7 @@ def emit_cuda_resident_dynamic_source(
             or g_step in gemm_beta1_alias
             or g_step in csr_hbm_keep
             or g_step in mlp_hbm_keep
+            or g_step in tile_gemm_hbm_keep
         ):
             return None
         cons = all_consumers[g_step]
@@ -4501,6 +4511,7 @@ def emit_cuda_resident_dynamic_source(
             and nxt not in csr_absorbed
             and nxt not in bss_absorbed
             and nxt not in mlp_absorbed
+            and nxt not in tile_gemm_absorbed
             and nxt not in topo_invariant_steps
             and nxt not in zero_add_alias
             and nxt not in gemm_beta1_alias
@@ -4521,6 +4532,7 @@ def emit_cuda_resident_dynamic_source(
             or tr_out in csr_absorbed
             or tr_out in bss_absorbed
             or tr_out in mlp_absorbed
+            or tr_out in tile_gemm_absorbed
             or tr_out in topo_invariant_steps
             or tr_out in zero_add_alias
             or tr_out in gemm_beta1_alias
@@ -4577,6 +4589,7 @@ def emit_cuda_resident_dynamic_source(
             or _gi in step_to_region
             or _gi in csr_absorbed
             or _gi in mlp_absorbed
+            or _gi in tile_gemm_absorbed
             or _gi in bss_absorbed
             or plan.steps[_gi].virtual
         ):
@@ -4983,6 +4996,7 @@ def emit_cuda_resident_dynamic_source(
             and ch not in concat_gemm_elided
             and ch not in csr_absorbed
             and ch not in mlp_absorbed
+            and ch not in tile_gemm_absorbed
             and ch not in step_to_region
         )
 
