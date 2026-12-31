@@ -423,8 +423,13 @@ def test_run_grouped_batched_gemm_and_zero_weight_duplication() -> None:
             target="sm_120",
         )
         assert bundle.manifest["static_arena_bytes"] < 2 * w_arr.nbytes
-        # 3 contiguous runs -> 3 cublasGemmEx calls instead of 9 duplicated batched slices.
-        assert bundle.cuda_source.count("cublasGemmEx(") == 3
+        if prec == "fp32":
+            # 3 contiguous runs -> 3 cublasGemmEx calls instead of 9 duplicated batched slices.
+            assert bundle.cuda_source.count("cublasGemmEx(") == 3
+        else:
+            # Low-precision sm_80+ fuses all 3 runs into one run_grouped_mma kernel launch.
+            assert "run_grouped_mma<" in bundle.cuda_source
+            assert "{3, {0, 1, 4}, {1, 3, 5}, {0, 1, 2}}" in bundle.cuda_source
 
 
 def test_uniform_gather_adjoint_reduction_preserves_dynamic_axis() -> None:
