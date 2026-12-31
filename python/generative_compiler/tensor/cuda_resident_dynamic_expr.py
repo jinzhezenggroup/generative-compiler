@@ -373,6 +373,8 @@ def _emit_device_read_expr(
     if not step.virtual and step_idx not in smem_inlines:
         if smem_offsets is not None and step_idx in smem_offsets:
             # In NodeLocal SMEM mode, flat_expr is local index inside node `node_var`.
+            if dtype == "bool":
+                return f"(sm_node[{smem_offsets[step_idx]} + ({flat_expr})] != 0.0f)"
             return f"sm_node[{smem_offsets[step_idx]} + ({flat_expr})]"
         if step_idx in dyn_slot_id:
             slot = dyn_slot_id[step_idx]

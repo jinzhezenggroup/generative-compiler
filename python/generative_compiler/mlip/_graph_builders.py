@@ -877,6 +877,446 @@ def auto_tabulate_1d_radial_subgraphs(
         if not changed:
             break
 
+    cur_prog, cur_feeds = _fold_static_linear_into_cubic_splines(
+        cur_prog, cur_feeds, exclude_names=excluded
+    )
+    cur_prog, cur_feeds = _compact_and_merge_cubic_splines(
+        cur_prog, cur_feeds, exclude_names=excluded
+    )
+    return cur_prog, cur_feeds
+
+
+def _fold_static_linear_into_cubic_splines(
+    program: Program,
+    weight_feeds: typing.Mapping[str, np.ndarray],
+    *,
+    exclude_names: frozenset[str] = frozenset(),
+    max_out_width: int = 128,
+    max_added_table_bytes: int = 8 * 1024 * 1024,
+) -> tuple[Program, dict[str, np.ndarray]]:
+    """Exact algebraic rewrite folding static linear projections into ``cubic_spline_1d`` tables.
+
+    For any per-edge static matrix multiply ``y = einsum(x, W)`` where ``W`` is a
+    frozen static 2D matrix and ``x`` is a channel-axis view/slice/gather/concat
+    of one or more ``cubic_spline_1d(deriv=0)`` outputs, linearity of cubic
+    polynomial evaluation yields the exact identity::
+
+        einsum(concat_t(spline(r_t; C_t)[:, idx_t]), W)
+            == sum_g cubic_spline_1d(r_g; sum_{t in g} C_t[:, idx_t, :] @ W_t)
+
+    grouping terms that share the same ``(r_node, lower, inv_step, n_intervals)``
+    grid. Because this runs before reverse-mode AD, both forward and backward
+    coordinate derivatives automatically eliminate the per-edge matmul and any
+    dead source spline channels.
+    """
+    cur_prog = program
+    cur_feeds = dict(weight_feeds)
+
+    for _round in range(4):
+        prog_inputs = {
+            nd.attrs["name"]: nd for nd in cur_prog.nodes if nd.op == "input"
+        }
+        static_in_names = {
+            name
+            for name, nd in prog_inputs.items()
+            if name in cur_feeds
+            and name not in exclude_names
+            and not nd.spec.differentiable
+        }
+
+        def _eval_static_2d(nd: tensor_ir.Node) -> np.ndarray | None:
+            if len(nd.spec.shape) != 2 or nd.spec.dtype not in ("float32", "float64"):
+                return None
+            anc_prog = Program({"w": nd})
+            feeds_sub: dict[str, np.ndarray] = {}
+            for a_nd in anc_prog.nodes:
+                if a_nd.op == "input":
+                    an = a_nd.attrs["name"]
+                    if an not in static_in_names:
+                        return None
+                    feeds_sub[an] = cur_feeds[an]
+            try:
+                arr = np.asarray(
+                    execute(anc_prog, feeds_sub).outputs["w"], dtype=np.float64
+                )
+            except Exception:
+                return None
+            return arr if arr.ndim == 2 and np.all(np.isfinite(arr)) else None
+
+        def _spline_coeffs_arr(spl_nd: tensor_ir.Node) -> np.ndarray | None:
+            if spl_nd.op != "cubic_spline_1d" or int(spl_nd.attrs.get("deriv", 0)) != 0:
+                return None
+            c_nd = spl_nd.inputs[1]
+            if c_nd.op != "input":
+                return None
+            cn = c_nd.attrs["name"]
+            if cn not in static_in_names:
+                return None
+            arr = np.asarray(cur_feeds[cn])
+            if arr.ndim != 3 or arr.shape[2] != 4:
+                return None
+            return arr
+
+        def _decompose_spline_channels(
+            nd: tensor_ir.Node,
+        ) -> list[tuple[tensor_ir.Node, int]] | None:
+            op = nd.op
+            if op == "cubic_spline_1d":
+                if _spline_coeffs_arr(nd) is None or len(nd.spec.shape) != 2:
+                    return None
+                return [(nd, k) for k in range(int(nd.spec.shape[1]))]
+            if op in ("stop_gradient", "cast"):
+                if nd.spec.dtype not in ("float32", "float64"):
+                    return None
+                return _decompose_spline_channels(nd.inputs[0])
+            if op == "reshape":
+                ch = nd.inputs[0]
+                if (
+                    len(nd.spec.shape) == 2
+                    and len(ch.spec.shape) == 2
+                    and nd.spec.shape[0] == ch.spec.shape[0]
+                ):
+                    return _decompose_spline_channels(ch)
+                return None
+            if op == "slice":
+                ch = nd.inputs[0]
+                if len(nd.spec.shape) != 2 or len(ch.spec.shape) != 2:
+                    return None
+                r0, r1 = nd.attrs["ranges"]
+                if int(r0[0]) != 0 or int(r0[1]) != int(ch.spec.shape[0]):
+                    return None
+                base = _decompose_spline_channels(ch)
+                if base is None:
+                    return None
+                return base[int(r1[0]) : int(r1[1])]
+            if op in ("gather", "indexed_gather"):
+                if int(nd.attrs.get("axis", -1)) != 1 or len(nd.spec.shape) != 2:
+                    return None
+                base = _decompose_spline_channels(nd.inputs[0])
+                if base is None:
+                    return None
+                pos = tuple(int(p) for p in nd.attrs["positions"])
+                return [base[p] for p in pos]
+            if op == "concat":
+                if int(nd.attrs.get("axis", -1)) != 1 or len(nd.spec.shape) != 2:
+                    return None
+                out_ch: list[tuple[tensor_ir.Node, int]] = []
+                for ch in nd.inputs:
+                    part = _decompose_spline_channels(ch)
+                    if part is None:
+                        return None
+                    out_ch.extend(part)
+                return out_ch
+            return None
+
+        repl: dict[tensor_ir.Node, tensor_ir.Node] = {}
+        used_names = (
+            set(cur_feeds.keys()) | set(exclude_names) | set(prog_inputs.keys())
+        )
+        added_bytes = 0
+
+        for nd in cur_prog.nodes:
+            if nd.op != "einsum" or len(nd.inputs) != 2:
+                continue
+            if nd.spec.dtype not in ("float32", "float64") or len(nd.spec.shape) != 2:
+                continue
+            labels = tuple(tuple(int(x) for x in lbl) for lbl in nd.attrs["labels"])
+            out_lbl = tuple(int(x) for x in nd.attrs["output"])
+            if (
+                len(labels) != 2
+                or len(out_lbl) != 2
+                or len(labels[0]) != 2
+                or len(labels[1]) != 2
+            ):
+                continue
+
+            # Identify (dynamic_spline_input, static_weight_2d) operand pair.
+            x_nd: tensor_ir.Node | None = None
+            x_lbl = w_lbl = ()
+            w_arr0 = _eval_static_2d(nd.inputs[1])
+            if w_arr0 is not None:
+                x_nd = nd.inputs[0]
+                x_lbl, w_lbl = labels[0], labels[1]
+                w_arr = w_arr0
+            else:
+                w_arr1 = _eval_static_2d(nd.inputs[0])
+                if w_arr1 is not None:
+                    x_nd = nd.inputs[1]
+                    x_lbl, w_lbl = labels[1], labels[0]
+                    w_arr = w_arr1
+                else:
+                    continue
+
+            if x_lbl[0] != out_lbl[0]:
+                continue
+            if w_lbl[0] == x_lbl[1] and w_lbl[1] == out_lbl[1]:
+                w_mat = w_arr
+            elif w_lbl[0] == out_lbl[1] and w_lbl[1] == x_lbl[1]:
+                w_mat = w_arr.T
+            else:
+                continue
+
+            k_dim, m_dim = int(w_mat.shape[0]), int(w_mat.shape[1])
+            # Only fold contracting/square projections (m_dim <= k_dim) into spline
+            # tables; expanding projections (m_dim > k_dim) inflate random-access
+            # float4 spline table bandwidth and L1/L2 pressure per edge.
+            if (
+                k_dim < 4
+                or m_dim < 1
+                or m_dim > k_dim
+                or m_dim > max_out_width
+                or k_dim * m_dim < 32
+            ):
+                continue
+
+            ch_sources = _decompose_spline_channels(x_nd)
+            if ch_sources is None or len(ch_sources) != k_dim:
+                continue
+
+            coef = float(Fraction(*nd.attrs.get("coefficient", (1, 1))))
+            if coef != 1.0:
+                w_mat = w_mat * coef
+
+            # Group channel sources by exact spline grid key (r_node, lower, inv_step, n_intervals).
+            groups: dict[
+                tuple[tensor_ir.Node, tuple[int, int], tuple[int, int], int],
+                list[tuple[tensor_ir.Node, int, int]],
+            ] = {}
+            for k_idx, (spl_nd, src_c) in enumerate(ch_sources):
+                c_arr = _spline_coeffs_arr(spl_nd)
+                assert c_arr is not None
+                g_key = (
+                    spl_nd.inputs[0],
+                    tuple(int(v) for v in spl_nd.attrs["lower"]),
+                    tuple(int(v) for v in spl_nd.attrs["inv_step"]),
+                    int(c_arr.shape[0]),
+                )
+                groups.setdefault(g_key, []).append((spl_nd, src_c, k_idx))
+
+            itemsize = 8 if nd.spec.dtype == "float64" else 4
+            need_bytes = sum(g_key[3] * m_dim * 4 * itemsize for g_key in groups)
+            if added_bytes + need_bytes > max_added_table_bytes:
+                continue
+
+            group_nodes: list[tensor_ir.Node] = []
+            np_dt = np.dtype(nd.spec.dtype)
+            ok_proj = True
+            for (r_nd, low_t, inv_t, m_int), entries in groups.items():
+                c_proj = np.zeros((m_int, m_dim, 4), dtype=np.float64)
+                by_spl: dict[tensor_ir.Node, tuple[list[int], list[int]]] = {}
+                for spl_nd, src_c, k_idx in entries:
+                    cs, ks = by_spl.setdefault(spl_nd, ([], []))
+                    cs.append(src_c)
+                    ks.append(k_idx)
+                for spl_nd, (cs, ks) in by_spl.items():
+                    c_arr = _spline_coeffs_arr(spl_nd)
+                    assert c_arr is not None
+                    c_sub = c_arr[:, cs, :].astype(np.float64, copy=False)
+                    w_sub = w_mat[ks, :]
+                    c_proj += np.einsum("ikd,km->imd", c_sub, w_sub)
+                if not np.all(np.isfinite(c_proj)):
+                    ok_proj = False
+                    break
+                c_out = np.ascontiguousarray(c_proj.astype(np_dt, copy=False))
+                spl_name = "w_auto_rad_spline_proj"
+                suf = 0
+                while spl_name in used_names:
+                    suf += 1
+                    spl_name = f"w_auto_rad_spline_proj_{suf}"
+                used_names.add(spl_name)
+                cur_feeds[spl_name] = c_out
+                w_spl_nd = tensor_ir.input_tensor(
+                    spl_name,
+                    TensorSpec(
+                        ns._generic_indices(tuple(int(d) for d in c_out.shape)),
+                        dtype=nd.spec.dtype,
+                        role="input",
+                        differentiable=False,
+                    ),
+                )
+                r_in = (
+                    r_nd
+                    if r_nd.spec.dtype == nd.spec.dtype
+                    else tensor_ir.cast(r_nd, nd.spec.dtype)
+                )
+                g_nd = tensor_ir.cubic_spline_1d(
+                    r_in, w_spl_nd, Fraction(*low_t), Fraction(*inv_t), deriv=0
+                )
+                if g_nd.spec.indices != nd.spec.indices:
+                    g_nd = tensor_ir.reshape(g_nd, nd.spec.indices)
+                group_nodes.append(g_nd)
+
+            if not ok_proj or not group_nodes:
+                continue
+            acc_nd = group_nodes[0]
+            for gn in group_nodes[1:]:
+                acc_nd = tensor_ir.add(acc_nd, gn)
+            if acc_nd.spec.indices != nd.spec.indices:
+                acc_nd = tensor_ir.reshape(acc_nd, nd.spec.indices)
+            repl[nd] = acc_nd
+            added_bytes += need_bytes
+
+        if not repl:
+            break
+
+        rebuilt: dict[tensor_ir.Node, tensor_ir.Node] = {}
+        for nd in cur_prog.nodes:
+            if nd in repl:
+                rebuilt[nd] = repl[nd]
+                continue
+            new_in = tuple(rebuilt[ch] for ch in nd.inputs)
+            if new_in == nd.inputs:
+                rebuilt[nd] = nd
+            else:
+                spec = tensor_ir._infer(nd.op, new_in, nd.attrs, nd.spec)
+                rebuilt[nd] = tensor_ir.Node(nd.op, new_in, spec, nd.attributes)
+        cur_prog = optimize(
+            Program({name: rebuilt[nd] for name, nd in cur_prog.outputs.items()})
+        )
+        live_in = {nd.attrs["name"] for nd in cur_prog.nodes if nd.op == "input"}
+        cur_feeds = {k: v for k, v in cur_feeds.items() if k in live_in}
+
+    return cur_prog, cur_feeds
+
+
+def _compact_and_merge_cubic_splines(
+    program: Program,
+    weight_feeds: typing.Mapping[str, np.ndarray],
+    *,
+    exclude_names: frozenset[str] = frozenset(),
+) -> tuple[Program, dict[str, np.ndarray]]:
+    """Prune unused channels from ``cubic_spline_1d`` tables and merge same-grid splines.
+
+    After static linear folding, earlier spline tables often retain dead channel
+    ranges that only fed the folded ``einsum`` and multiple spline nodes may share
+    the exact same ``(r_node, lower, inv_step, n_intervals, dtype)`` grid.
+    Compacting dead channels and merging same-grid tables ensures each 1D input
+    computes its interval index/polynomial offset once and loads only live channels.
+    """
+    cur_prog = program
+    cur_feeds = dict(weight_feeds)
+    out_nodes = set(cur_prog.outputs.values())
+
+    # Step 1: Compact dead channels of any cubic_spline_1d whose consumers are all
+    # axis-1 slice/gather views.
+    consumers: dict[tensor_ir.Node, list[tensor_ir.Node]] = {
+        nd: [] for nd in cur_prog.nodes
+    }
+    for nd in cur_prog.nodes:
+        for ch in nd.inputs:
+            if ch in consumers:
+                consumers[ch].append(nd)
+
+    repl_compact: dict[tensor_ir.Node, tensor_ir.Node] = {}
+    used_names = (
+        set(cur_feeds.keys())
+        | set(exclude_names)
+        | {nd.attrs["name"] for nd in cur_prog.nodes if nd.op == "input"}
+    )
+    for nd in cur_prog.nodes:
+        if (
+            nd.op != "cubic_spline_1d"
+            or int(nd.attrs.get("deriv", 0)) != 0
+            or nd in out_nodes
+            or len(nd.spec.shape) != 2
+        ):
+            continue
+        c_nd = nd.inputs[1]
+        if c_nd.op != "input" or len(consumers.get(c_nd, ())) != 1:
+            continue
+        cn = c_nd.attrs["name"]
+        if cn not in cur_feeds or cn in exclude_names or c_nd.spec.differentiable:
+            continue
+        c_arr = np.asarray(cur_feeds[cn])
+        if c_arr.ndim != 3 or c_arr.shape[2] != 4:
+            continue
+        w_spl = int(c_arr.shape[1])
+        nd_cons = consumers.get(nd, [])
+        if not nd_cons:
+            continue
+        used_ch: set[int] = set()
+        all_indexed = True
+        for cons in nd_cons:
+            if cons.op == "slice" and len(cons.spec.shape) == 2:
+                r0, r1 = cons.attrs["ranges"]
+                if int(r0[0]) != 0 or int(r0[1]) != int(nd.spec.shape[0]):
+                    all_indexed = False
+                    break
+                used_ch.update(range(int(r1[0]), int(r1[1])))
+            elif (
+                cons.op in ("gather", "indexed_gather")
+                and int(cons.attrs.get("axis", -1)) == 1
+            ):
+                used_ch.update(int(p) for p in cons.attrs["positions"])
+            else:
+                all_indexed = False
+                break
+        if not all_indexed or not used_ch or len(used_ch) >= w_spl:
+            continue
+        sorted_ch = sorted(used_ch)
+        remap = {old_c: new_c for new_c, old_c in enumerate(sorted_ch)}
+        c_new = np.ascontiguousarray(c_arr[:, sorted_ch, :])
+        new_name = f"{cn}_c"
+        suf = 0
+        while new_name in used_names:
+            suf += 1
+            new_name = f"{cn}_c{suf}"
+        used_names.add(new_name)
+        cur_feeds[new_name] = c_new
+        w_new = tensor_ir.input_tensor(
+            new_name,
+            TensorSpec(
+                ns._generic_indices(tuple(int(d) for d in c_new.shape)),
+                dtype=c_nd.spec.dtype,
+                role="input",
+                differentiable=False,
+            ),
+        )
+        spl_new = tensor_ir.cubic_spline_1d(
+            nd.inputs[0],
+            w_new,
+            Fraction(*nd.attrs["lower"]),
+            Fraction(*nd.attrs["inv_step"]),
+            deriv=0,
+        )
+        e_ext = int(nd.spec.shape[0])
+        for cons in nd_cons:
+            if cons.op == "slice":
+                r1 = cons.attrs["ranges"][1]
+                mapped = [remap[c] for c in range(int(r1[0]), int(r1[1]))]
+                if mapped == list(range(mapped[0], mapped[0] + len(mapped))):
+                    new_c_nd = tensor_ir.slice_tensor(
+                        spl_new, ((0, e_ext), (mapped[0], mapped[0] + len(mapped)))
+                    )
+                else:
+                    new_c_nd = tensor_ir.gather(spl_new, 1, tuple(mapped))
+            else:
+                pos = tuple(remap[int(p)] for p in cons.attrs["positions"])
+                new_c_nd = tensor_ir.gather(spl_new, 1, pos)
+            if new_c_nd.spec.indices != cons.spec.indices:
+                new_c_nd = tensor_ir.reshape(new_c_nd, cons.spec.indices)
+            repl_compact[cons] = new_c_nd
+
+    if repl_compact:
+        rebuilt: dict[tensor_ir.Node, tensor_ir.Node] = {}
+        for nd in cur_prog.nodes:
+            if nd in repl_compact:
+                rebuilt[nd] = repl_compact[nd]
+                continue
+            new_in = tuple(rebuilt[ch] for ch in nd.inputs)
+            if new_in == nd.inputs:
+                rebuilt[nd] = nd
+            else:
+                spec = tensor_ir._infer(nd.op, new_in, nd.attrs, nd.spec)
+                rebuilt[nd] = tensor_ir.Node(nd.op, new_in, spec, nd.attributes)
+        cur_prog = optimize(
+            Program({name: rebuilt[nd] for name, nd in cur_prog.outputs.items()})
+        )
+        live_in = {nd.attrs["name"] for nd in cur_prog.nodes if nd.op == "input"}
+        cur_feeds = {k: v for k, v in cur_feeds.items() if k in live_in}
+
+    # Keep distinct spline tables separate so each consumer retains contiguous
+    # float4 cache-line locality; return compacted program and feeds.
     return cur_prog, cur_feeds
 
 
