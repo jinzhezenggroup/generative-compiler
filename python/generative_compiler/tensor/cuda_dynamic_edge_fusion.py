@@ -2035,21 +2035,7 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
   const int global_warp = blockIdx.x * 4 + warp_in_blk;
   const int i = global_warp / kSplit;
   const int sp = global_warp % kSplit;
-  if (i >= n_nodes) return;
 
-  const int e_beg = row_ptr[i];
-  const int e_end = row_ptr[i + 1];
-  float xi = 0.0f, yi = 0.0f, zi = 0.0f;
-  int ti;
-  if (d_x4 != nullptr) {{
-    const float4 xi4 = __ldg(d_x4 + i);
-    xi = xi4.x; yi = xi4.y; zi = xi4.z;
-    ti = __float_as_int(xi4.w);
-  }} else {{
-    ti = dst_type[i];
-  }}
-
-  const int act_t[4] = {{act_t0, act_t1, act_t2, act_t3}};
   constexpr int kN1 = (kC1 + kEdgeW - 1) / kEdgeW;
   // Shared memory per warp: bar_moments[kS] + optional pre-folded scalar cotangents
   // + tiny directional pair-weight cache (eliminates 100% of pair-weight LDGs with 0 spills!).
@@ -2063,6 +2049,24 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
   __shared__ float sm_bar[4][kS];
   __shared__ float sm_bs[4][kSmemBS];
   __shared__ float sm_bsh[4][kSlotP];
+  __shared__ double s_vir_cta[4][6];
+  if constexpr (kVirial) {{
+    if (lane < 6) s_vir_cta[warp_in_blk][lane] = 0.0;
+  }}
+  if (i < n_nodes) {{
+  const int e_beg = row_ptr[i];
+  const int e_end = row_ptr[i + 1];
+  float xi = 0.0f, yi = 0.0f, zi = 0.0f;
+  int ti;
+  if (d_x4 != nullptr) {{
+    const float4 xi4 = __ldg(d_x4 + i);
+    xi = xi4.x; yi = xi4.y; zi = xi4.z;
+    ti = __float_as_int(xi4.w);
+  }} else {{
+    ti = dst_type[i];
+  }}
+
+  const int act_t[4] = {{act_t0, act_t1, act_t2, act_t3}};
   __shared__ float sm_bm[4][kSmemBM];
   __shared__ float sm_dir_sc[4][kDirP][kDirC];
   __shared__ float sm_dir_sh[4][kDirP][kDirC];
@@ -2723,11 +2727,21 @@ __global__ void __launch_bounds__(128, 8) {prefix}csr_edge_bwd_kernel(
     if (lane < 6) {{
       const double vc = (lane == 0) ? vv0 : ((lane == 1) ? vv1 : ((lane == 2) ? vv2 : ((lane == 3) ? vv3 : ((lane == 4) ? vv4 : vv5))));
       if constexpr (kVirial) {{
-        atomicAdd(d_virial6 + lane, vc);
+        s_vir_cta[warp_in_blk][lane] = vc;
       }}
       if constexpr (kAtomVirial) {{
         atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + lane, 0.5 * vc);
       }}
+    }}
+  }}
+  }}
+  if constexpr (kVirial) {{
+    __syncthreads();
+    if (threadIdx.x < 6) {{
+      const double tot =
+          s_vir_cta[0][threadIdx.x] + s_vir_cta[1][threadIdx.x] +
+          s_vir_cta[2][threadIdx.x] + s_vir_cta[3][threadIdx.x];
+      if (tot != 0.0) atomicAdd(d_virial6 + threadIdx.x, tot);
     }}
   }}
 }}
@@ -3058,9 +3072,13 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
   const int global_warp = blockIdx.x * 4 + warp_in_blk;
   const int i = global_warp / kSplit;
   const int sp = global_warp % kSplit;
-  if (i >= n_nodes) return;
 
   __shared__ float sm_bar[4][kS];
+  __shared__ double s_vir_cta[4][6];
+  if constexpr (kVirial) {{
+    if (lane < 6) s_vir_cta[warp_in_blk][lane] = 0.0;
+  }}
+  if (i < n_nodes) {{
   float* bar = sm_bar[warp_in_blk];
   const float* __restrict__ src_bar = grad_out + static_cast<size_t>(i) * kS;
   for (int idx = lane; idx < kS; idx += 32) {{
@@ -3377,11 +3395,21 @@ __global__ void __launch_bounds__(128, 6) {prefix}csr_edge_bwd_half_kernel(
     if (lane < 6) {{
       const double vc = (lane == 0) ? vv0 : ((lane == 1) ? vv1 : ((lane == 2) ? vv2 : ((lane == 3) ? vv3 : ((lane == 4) ? vv4 : vv5))));
       if constexpr (kVirial) {{
-        atomicAdd(d_virial6 + lane, vc);
+        s_vir_cta[warp_in_blk][lane] = vc;
       }}
       if constexpr (kAtomVirial) {{
         atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + lane, 0.5 * vc);
       }}
+    }}
+  }}
+  }}
+  if constexpr (kVirial) {{
+    __syncthreads();
+    if (threadIdx.x < 6) {{
+      const double tot =
+          s_vir_cta[0][threadIdx.x] + s_vir_cta[1][threadIdx.x] +
+          s_vir_cta[2][threadIdx.x] + s_vir_cta[3][threadIdx.x];
+      if (tot != 0.0) atomicAdd(d_virial6 + threadIdx.x, tot);
     }}
   }}
 }}

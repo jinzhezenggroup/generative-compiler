@@ -250,6 +250,96 @@ class CertifiedSingularitySurrogate:
             f"}}\n"
         )
 
+    def emit_cuda_rational_struct_and_eval(
+        self,
+        struct_name: str = "RationalSurrogate",
+        fn_name: str = "eval_surrogate_rat_fp32",
+    ) -> str:
+        """Emit a zero-SMEM normalized-domain ``t = r^2 / s_max`` struct and CUDA evaluator.
+
+        Normalizing ``r^2`` to ``t in [0, 1]`` keeps Horner coefficients ``O(1)`` in FP32
+        (avoiding subnormal/overflow loss on high-degree powers of ``r^2``) and uses
+        ``__fdividef(num, den)`` for minimal register pressure and zero SMEM bank conflicts.
+        """
+        if self.rational_approx is None:
+            raise ValueError(
+                "emit_cuda_rational_struct_and_eval requires strategy='r2_rational_reg'"
+            )
+        rat = self.rational_approx
+        s_scale = max(abs(float(rat.x_min)), abs(float(rat.x_max)), 1.0)
+        inv_s_scale = 1.0 / s_scale
+        p_norm = np.array(
+            [float(rat.p_coeffs[k]) * (s_scale**k) for k in range(len(rat.p_coeffs))],
+            dtype=np.float32,
+        )
+        q_norm = np.array(
+            [
+                float(rat.q_coeffs[j]) * (s_scale ** (j + 1))
+                for j in range(len(rat.q_coeffs))
+            ],
+            dtype=np.float32,
+        )
+        deg_p = len(p_norm) - 1
+        deg_q = len(q_norm)
+        p_fields = ", ".join(f"p{k}" for k in range(deg_p + 1))
+        q_fields = ", ".join(f"q{j + 1}" for j in range(deg_q))
+        p_init = ", ".join(f"{float(v):.9e}f" for v in p_norm)
+        q_init = ", ".join(f"{float(v):.9e}f" for v in q_norm)
+
+        p_horner = f"c.p{deg_p}"
+        for k in range(deg_p - 1, -1, -1):
+            p_horner = f"fmaf(t, {p_horner}, c.p{k})"
+        if deg_q > 0:
+            q_horner = f"c.q{deg_q}"
+            for j in range(deg_q - 1, 0, -1):
+                q_horner = f"fmaf(t, {q_horner}, c.q{j})"
+            q_horner = f"fmaf(t, {q_horner}, 1.0f)"
+        else:
+            q_horner = "1.0f"
+
+        pole_str = "0.0f"
+        p = self.analysis.pole_order
+        c0 = self.analysis.pole_coeff
+        if p > 0 and c0 != 0.0:
+            if p == 1:
+                base = "inv_r"
+            elif p == 2:
+                base = "inv_r2"
+            elif p == 3:
+                base = "(inv_r * inv_r2)"
+            elif p == 4:
+                base = "(inv_r2 * inv_r2)"
+            else:
+                base = f"powf(inv_r, {float(p):.1f}f)"
+            pole_str = base if abs(c0 - 1.0) <= 1e-12 else f"({c0:.9e}f * {base})"
+
+        q_decl = f"  float {q_fields};\n" if deg_q > 0 else ""
+        q_init_line = f"      {q_init},\n" if deg_q > 0 else ""
+        return (
+            f"// Zero-SMEM normalized-domain [{deg_p}/{deg_q}] minimax rational surrogate "
+            f"(pole={c0:.6g}/r^{p}, max_err={self.max_reconstructed_error:.3e})\n"
+            f"struct {struct_name} {{\n"
+            f"  float inv_s_scale;\n"
+            f"  float {p_fields};\n"
+            f"{q_decl}"
+            f"}};\n"
+            f"static inline {struct_name} make_default_{struct_name}() {{\n"
+            f"  return {struct_name}{{\n"
+            f"      {inv_s_scale:.9e}f,\n"
+            f"      {p_init},\n"
+            f"{q_init_line}"
+            f"  }};\n"
+            f"}}\n"
+            f"__device__ __forceinline__ float {fn_name}(\n"
+            f"    const {struct_name}& c, float r2, float inv_r, float inv_r2) {{\n"
+            f"  const float t = r2 * c.inv_s_scale;\n"
+            f"  const float num = {p_horner};\n"
+            f"  const float den = {q_horner};\n"
+            f"  const float corr = __fdividef(num, den);\n"
+            f"  return {pole_str} + corr;\n"
+            f"}}\n"
+        )
+
     def build_tensorir_program(
         self,
         *,
@@ -453,8 +543,16 @@ def select_surrogate_strategy(
     threads_per_block: int = 128,
     n_intervals: int = 256,
     prefer_zero_smem: bool = False,
+    bank_conflict_aware: bool = False,
 ) -> SurrogateStrategyDecision:
-    """Select optimal GPU surrogate strategy using SM occupancy and SFU/SMEM cost modeling."""
+    """Select optimal GPU surrogate strategy using SM occupancy and SFU/SMEM cost modeling.
+
+    When ``bank_conflict_aware=True`` (recommended for random-``r^2`` warp lookups inside
+    nonbonded pair loops on Ampere/Hopper/Blackwell ``sm_80+``), accounts for 4-way
+    ``LDS.128`` (``float4``) SMEM bank conflicts and the low register footprint (``+2`` regs)
+    of a normalized-domain ``[4/4]`` Horner + ``__fdividef`` rational evaluator, preferring
+    ``"r2_rational_reg"`` whenever it matches or exceeds SMEM-table occupancy.
+    """
     tinfo = (
         target
         if isinstance(target, CudaTargetInfo)
@@ -479,7 +577,8 @@ def select_surrogate_strategy(
 
     tab_smem = int(n_intervals) * 16  # float4 per interval
     occ_smem = _occ(live_regs_per_thread + 2, existing_smem_bytes + tab_smem)
-    occ_rat = _occ(live_regs_per_thread + 8, existing_smem_bytes)
+    rat_reg_delta = 2 if bank_conflict_aware else 8
+    occ_rat = _occ(live_regs_per_thread + rat_reg_delta, existing_smem_bytes)
 
     if not analysis.is_r2_smooth:
         return SurrogateStrategyDecision(
@@ -495,17 +594,22 @@ def select_surrogate_strategy(
             ),
         )
 
-    if prefer_zero_smem or (occ_rat > occ_smem + 1e-3):
+    if (
+        prefer_zero_smem
+        or (occ_rat > occ_smem + 1e-3)
+        or (bank_conflict_aware and occ_rat + 1e-3 >= occ_smem)
+    ):
         return SurrogateStrategyDecision(
             strategy="r2_rational_reg",
             target_arch=tinfo.architecture,
             predicted_occupancy=occ_rat,
             smem_bytes=0,
-            reg_delta=8,
+            reg_delta=rat_reg_delta,
             extra_sfu_ops=1,
             rationale=(
                 f"Zero-SMEM rational P(r^2)/Q(r^2) selected on {tinfo.architecture} "
-                f"(occ_rat={occ_rat:.2f} vs occ_smem={occ_smem:.2f}, existing_smem={existing_smem_bytes}B)."
+                f"(occ_rat={occ_rat:.2f} vs occ_smem={occ_smem:.2f}, "
+                f"existing_smem={existing_smem_bytes}B, bank_conflict_aware={bank_conflict_aware})."
             ),
         )
 
@@ -544,6 +648,7 @@ def lower_singularity_surrogate(
     dtype: str = "float32",
     max_error_tol: float | None = None,
     prefer_zero_smem: bool = False,
+    bank_conflict_aware: bool = False,
     strategy_override: SurrogateStrategy | None = None,
 ) -> CertifiedSingularitySurrogate:
     """Automatically analyze, select strategy, fit, and certify a singularity-cancelled surrogate.
@@ -582,6 +687,7 @@ def lower_singularity_surrogate(
         threads_per_block=threads_per_block,
         n_intervals=n_intervals,
         prefer_zero_smem=prefer_zero_smem,
+        bank_conflict_aware=bank_conflict_aware,
     )
     if strategy_override is not None:
         reg_d = (
