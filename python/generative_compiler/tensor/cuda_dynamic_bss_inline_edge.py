@@ -1987,14 +1987,15 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
   const int32_t gid = static_cast<int32_t>(blockIdx.x) * kBwdSwPerBlk + sw_id;
   const int32_t i = gid / kSplit;
   const int s = gid % kSplit;
-  if (i >= n_nodes) return;
 
+  __shared__ float smem_dacc[kBwdSwPerBlk][kAtomStride];
+  double cv0 = 0.0, cv1 = 0.0, cv2 = 0.0, cv3 = 0.0, cv4 = 0.0, cv5 = 0.0;
+  if (i < n_nodes) {{
   const int32_t beg = d_row_ptr[i];
   const int32_t end = d_row_ptr[i + 1];
   const float4 xi4 = __ldg(d_x4 + i);
   const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
 
-  __shared__ float smem_dacc[kBwdSwPerBlk][kAtomStride];
   float* sd = &smem_dacc[sw_id][0];
   const float* in_i = d_dAcc + static_cast<int64_t>(i) * (kM * kC);
   #pragma unroll
@@ -2090,12 +2091,8 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
     atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 1ULL, fy_i);
     atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 2ULL, fz_i);
     if constexpr (kVirial) {{
-      atomicAdd(d_virial6 + 0, static_cast<double>(v0));
-      atomicAdd(d_virial6 + 1, static_cast<double>(v1));
-      atomicAdd(d_virial6 + 2, static_cast<double>(v2));
-      atomicAdd(d_virial6 + 3, static_cast<double>(v3));
-      atomicAdd(d_virial6 + 4, static_cast<double>(v4));
-      atomicAdd(d_virial6 + 5, static_cast<double>(v5));
+      cv0 = static_cast<double>(v0); cv1 = static_cast<double>(v1); cv2 = static_cast<double>(v2);
+      cv3 = static_cast<double>(v3); cv4 = static_cast<double>(v4); cv5 = static_cast<double>(v5);
     }}
     if constexpr (kAtomVirial) {{
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
@@ -2104,6 +2101,32 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
+    }}
+  }}
+  }}
+  if constexpr (kVirial) {{
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {{
+      cv0 += __shfl_down_sync(0xffffffffu, cv0, off);
+      cv1 += __shfl_down_sync(0xffffffffu, cv1, off);
+      cv2 += __shfl_down_sync(0xffffffffu, cv2, off);
+      cv3 += __shfl_down_sync(0xffffffffu, cv3, off);
+      cv4 += __shfl_down_sync(0xffffffffu, cv4, off);
+      cv5 += __shfl_down_sync(0xffffffffu, cv5, off);
+    }}
+    constexpr int kNumWarps = ({bwd_block_threads} + 31) / 32;
+    __shared__ double s_vir[kNumWarps][6];
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) {{
+      s_vir[wid][0] = cv0; s_vir[wid][1] = cv1; s_vir[wid][2] = cv2;
+      s_vir[wid][3] = cv3; s_vir[wid][4] = cv4; s_vir[wid][5] = cv5;
+    }}
+    __syncthreads();
+    if (threadIdx.x < 6) {{
+      double tot = 0.0;
+      #pragma unroll
+      for (int w = 0; w < kNumWarps; ++w) tot += s_vir[w][threadIdx.x];
+      if (tot != 0.0) atomicAdd(d_virial6 + threadIdx.x, tot);
     }}
   }}
 }}"""
@@ -2136,8 +2159,14 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
   const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
   const int32_t i = gid / kSplit;
   const int s = gid % kSplit;
-  if (i >= n_nodes) return;
 
+  __shared__ float smem_b[kSwPerBlk][kSubW][kM];
+  __shared__ int32_t smem_spi[kSwPerBlk][kSubW];
+  __shared__ float smem_spdt[kSwPerBlk][kSubW];
+  __shared__ float smem_dx[kSwPerBlk][kSubW];
+  __shared__ uint8_t smem_flg[kSwPerBlk][kSubW];
+  double cv0 = 0.0, cv1 = 0.0, cv2 = 0.0, cv3 = 0.0, cv4 = 0.0, cv5 = 0.0;
+  if (i < n_nodes) {{
   const int32_t beg = d_row_ptr[i];
   const int32_t end = d_row_ptr[i + 1];
   const float4 xi4 = __ldg(d_x4 + i);
@@ -2159,12 +2188,6 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
 
   float fx_i = 0.0f, fy_i = 0.0f, fz_i = 0.0f;
   float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
-
-  __shared__ float smem_b[kSwPerBlk][kSubW][kM];
-  __shared__ int32_t smem_spi[kSwPerBlk][kSubW];
-  __shared__ float smem_spdt[kSwPerBlk][kSubW];
-  __shared__ float smem_dx[kSwPerBlk][kSubW];
-  __shared__ uint8_t smem_flg[kSwPerBlk][kSubW];
 
   for (int32_t e_base = beg + s * kSubW; e_base < end; e_base += kSplit * kSubW) {{
     const int32_t e = e_base + l_sub;
@@ -2299,12 +2322,8 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
     atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 1ULL, fy_i);
     atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 2ULL, fz_i);
     if constexpr (kVirial) {{
-      atomicAdd(d_virial6 + 0, static_cast<double>(v0));
-      atomicAdd(d_virial6 + 1, static_cast<double>(v1));
-      atomicAdd(d_virial6 + 2, static_cast<double>(v2));
-      atomicAdd(d_virial6 + 3, static_cast<double>(v3));
-      atomicAdd(d_virial6 + 4, static_cast<double>(v4));
-      atomicAdd(d_virial6 + 5, static_cast<double>(v5));
+      cv0 = static_cast<double>(v0); cv1 = static_cast<double>(v1); cv2 = static_cast<double>(v2);
+      cv3 = static_cast<double>(v3); cv4 = static_cast<double>(v4); cv5 = static_cast<double>(v5);
     }}
     if constexpr (kAtomVirial) {{
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
@@ -2313,6 +2332,32 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
       atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
+    }}
+  }}
+  }}
+  if constexpr (kVirial) {{
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {{
+      cv0 += __shfl_down_sync(0xffffffffu, cv0, off);
+      cv1 += __shfl_down_sync(0xffffffffu, cv1, off);
+      cv2 += __shfl_down_sync(0xffffffffu, cv2, off);
+      cv3 += __shfl_down_sync(0xffffffffu, cv3, off);
+      cv4 += __shfl_down_sync(0xffffffffu, cv4, off);
+      cv5 += __shfl_down_sync(0xffffffffu, cv5, off);
+    }}
+    constexpr int kNumWarps = ({block_threads} + 31) / 32;
+    __shared__ double s_vir[kNumWarps][6];
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) {{
+      s_vir[wid][0] = cv0; s_vir[wid][1] = cv1; s_vir[wid][2] = cv2;
+      s_vir[wid][3] = cv3; s_vir[wid][4] = cv4; s_vir[wid][5] = cv5;
+    }}
+    __syncthreads();
+    if (threadIdx.x < 6) {{
+      double tot = 0.0;
+      #pragma unroll
+      for (int w = 0; w < kNumWarps; ++w) tot += s_vir[w][threadIdx.x];
+      if (tot != 0.0) atomicAdd(d_virial6 + threadIdx.x, tot);
     }}
   }}
 }}"""
