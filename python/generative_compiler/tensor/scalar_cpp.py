@@ -51,10 +51,15 @@ _CPP_COMPARISON_OPS: dict[str, str] = {
 }
 
 
-def _literal(pair: typing.Any) -> str:
+def _literal(pair: typing.Any, *, as_float32: bool = False) -> str:
     value = float(Fraction(*pair))
     if not isfinite(value):
         raise ValueError("scalar C++ literal is not finite FP64")
+    if as_float32:
+        value = float(struct.unpack("!f", struct.pack("!f", value))[0])
+        if not isfinite(value):
+            raise ValueError("scalar C++ literal is not finite FP32")
+        return value.hex() + "f"
     return value.hex()
 
 
@@ -550,8 +555,7 @@ def emit_scalar_cpp(
         return f"std::{name}"
 
     def literal(value: typing.Any) -> str:
-        rendered = _literal(value)
-        return rendered + "f" if is_float else rendered
+        return _literal(value, as_float32=is_float)
 
     def literal_from_fraction(frac: Fraction) -> str:
         return literal((frac.numerator, frac.denominator))

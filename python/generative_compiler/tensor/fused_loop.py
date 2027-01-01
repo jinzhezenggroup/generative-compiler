@@ -348,7 +348,12 @@ def fuse_loop_stages(
     if not final_outputs:
         raise ValueError(f"Fused loop {name!r} produces no outputs or reductions")
 
-    fused_prog = prepare_for_backend(optimize(Program(final_outputs)), "scalar")
+    fused_prog = prepare_for_backend(
+        optimize(Program(final_outputs)),
+        "scalar",
+        allow_scalar_boolean=True,
+        allow_scalar_where=True,
+    )
 
     # Compute ordered live inputs actually referenced after whole-pipeline optimization.
     live_set = {
@@ -603,6 +608,7 @@ def _emit_fused_loop_kernel(
         prune_dead_locals=True,
         rational_power_lowering=True,
         fuse_sincos=is_cuda,
+        allow_where=True,
     )
     sincos_count = scalar_src.count("sincosf(") + scalar_src.count("sincos(")
 
