@@ -413,6 +413,7 @@ def emit_scalar_cpp(
     inline_constants: bool = False,
     prune_dead_locals: bool = False,
     rational_power_lowering: bool | None = None,
+    fuse_sincos: bool = False,
 ) -> str:
     """Lower a scalar Program to one inline C++ or CUDA device function.
 
@@ -463,6 +464,9 @@ def emit_scalar_cpp(
     ``pow`` under ``caller_owned_checks=True`` to preserve IEEE-754 ``-0.0`` /
     ``-inf`` / negative-base ``pow`` semantics; pass ``True`` to lower all
     supported ``q in {1, 2, 3, 4, 6}`` when bases are guaranteed positive).
+    fuse_sincos (opt-in) pairs live ``sin(x)`` and ``cos(x)`` nodes sharing the
+    same operand ``x`` into a single CUDA ``sincos``/``sincosf`` intrinsic call
+    when ``target == "cuda"`` (halving transcendental range-reduction overhead).
     """
 
     if not isinstance(program, Program):
@@ -830,6 +834,31 @@ def emit_scalar_cpp(
 
     index = {node: position for position, node in enumerate(nodes)}
 
+    # Pair live sin(x) and cos(x) nodes sharing the same argument on CUDA into a
+    # single hardware sincos/sincosf intrinsic when fuse_sincos=True.
+    sincos_first: dict[Node, tuple[Node, Node]] = {}
+    sincos_second: set[Node] = set()
+    if fuse_sincos and target == "cuda":
+        sin_by_arg: dict[Node, Node] = {}
+        cos_by_arg: dict[Node, Node] = {}
+        for nd in nodes:
+            if nd in known_zero:
+                continue
+            if nd.op == "sin":
+                arg_nd = resolve(nd.inputs[0])
+                sin_by_arg.setdefault(arg_nd, nd)
+            elif nd.op == "cos":
+                arg_nd = resolve(nd.inputs[0])
+                cos_by_arg.setdefault(arg_nd, nd)
+        for arg_nd, sin_nd in sin_by_arg.items():
+            cos_nd = cos_by_arg.get(arg_nd)
+            if cos_nd is None:
+                continue
+            first_nd = sin_nd if index[sin_nd] < index[cos_nd] else cos_nd
+            second_nd = cos_nd if first_nd is sin_nd else sin_nd
+            sincos_first[first_nd] = (sin_nd, cos_nd)
+            sincos_second.add(second_nd)
+
     # Inline scalar constants at use sites when inline_constants=True (unless the
     # constant is itself a direct output and needs a value, which ref() handles).
     inlined_const_nodes: set[Node] = set()
@@ -933,7 +962,25 @@ def emit_scalar_cpp(
         return emitted_recip2[r_nd]
 
     for node in nodes:
-        if node in fused_products or node in inlined_const_nodes:
+        if (
+            node in fused_products
+            or node in inlined_const_nodes
+            or node in sincos_second
+        ):
+            continue
+        if node in sincos_first:
+            sin_nd, cos_nd = sincos_first[node]
+            sin_name = ref(sin_nd)
+            cos_name = ref(cos_nd)
+            arg_expr = ref(sin_nd.inputs[0])
+            sc_fn = "sincosf" if scalar_type == "float" else "sincos"
+            lines.append(
+                f"  {scalar_type} {sin_name} = {zero_lit}, {cos_name} = {zero_lit};"
+            )
+            lines.append(f"  {sc_fn}({arg_expr}, &{sin_name}, &{cos_name});")
+            if check_values:
+                lines.append(f"  if (!{math_fn('isfinite')}({sin_name})) return false;")
+                lines.append(f"  if (!{math_fn('isfinite')}({cos_name})) return false;")
             continue
         name = ref(node)
         attrs = node.attrs
