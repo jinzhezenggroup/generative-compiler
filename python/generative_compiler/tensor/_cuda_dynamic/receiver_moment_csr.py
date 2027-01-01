@@ -1817,9 +1817,11 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                         )
                 lines.append(f"{ind}}}")
                 if stage_item_smem:
+                    lines.append(f"{ind}__syncwarp();")
                     lines.append(
                         f"{ind}if (lane < {r_stride}) dR_{it_i}[e_loc * {r_stride}LL + lane] = sm_dr[w_id][lane];"
                     )
+                    lines.append(f"{ind}__syncwarp();")
                 flat_row += it.m_rows
             else:
                 for r_loc in range(it.m_rows):

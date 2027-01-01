@@ -1724,10 +1724,12 @@ def _emit_step_compute_stmt(
                 src_c[ax_g] = f"{positions[0]}" if use_i32 else f"{positions[0]}LL"
             else:
                 t_off = table_offsets[step_idx]
+                gp_var = f"gp_root_{tmp_counter[0]}"
+                tmp_counter[0] += 1
                 preamble.append(
-                    f"const {idx_ty} gp_root = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const int64_t*>(static_arena + {t_off}ULL) + ({c[ax_g]})));"
+                    f"const {idx_ty} {gp_var} = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const int64_t*>(static_arena + {t_off}ULL) + ({c[ax_g]})));"
                 )
-                src_c[ax_g] = "gp_root"
+                src_c[ax_g] = gp_var
             val = _rd(args[0], _child_flat(src_c, args[0]), ch_coords=src_c)
         elif node.op == "concat":
             c = _hoist_coord_exprs(
@@ -1737,7 +1739,10 @@ def _emit_step_compute_stmt(
                 tmp_counter=tmp_counter,
             )
             ax_c = a["axis"]
-            preamble.append(f"{ty} cc_root = {_zero(dtype)};")
+            cc_tid = tmp_counter[0]
+            tmp_counter[0] += 1
+            cc_var = f"cc_root_{cc_tid}"
+            preamble.append(f"{ty} {cc_var} = {_zero(dtype)};")
             if all(sym_shapes[ch][ax_c].is_static for ch in args):
                 cursor_c = 0
                 emitted_ch = 0
@@ -1781,23 +1786,25 @@ def _emit_step_compute_stmt(
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
-                    body = "\n  ".join([*sub_pre, f"cc_root = {ve};"])
+                    body = "\n  ".join([*sub_pre, f"{cc_var} = {ve};"])
                     preamble.append(
                         f"{kw} (({c[ax_c]}) < {cursor_c + ext}{suf}) {{\n  {body}\n}}"
                     )
                     cursor_c += ext
             else:
-                preamble.append(f"{idx_ty} cc_root_cur = 0{suf};")
-                preamble.append("bool cc_root_done = false;")
+                cc_cur = f"cc_cur_{cc_tid}"
+                cc_done = f"cc_done_{cc_tid}"
+                preamble.append(f"{idx_ty} {cc_cur} = 0{suf};")
+                preamble.append(f"bool {cc_done} = false;")
                 for idx_ch, ch in enumerate(args):
-                    ext_v = f"cc_root_ext_{idx_ch}"
+                    ext_v = f"cc_ext_{cc_tid}_{idx_ch}"
                     ext_e = _cuda_sym_expr(
                         sym_shapes[ch][ax_c], sym_ids, use_i32=use_i32
                     )
                     preamble.append(f"const {idx_ty} {ext_v} = ({ext_e});")
                     sub_pre = []
                     src_c = list(c)
-                    src_c[ax_c] = f"(({c[ax_c]}) - cc_root_cur)"
+                    src_c[ax_c] = f"(({c[ax_c]}) - {cc_cur})"
                     _, eff_ch_cc = _local_eff_shape(
                         sym_shapes[ch], node_sym if node_var is not None else None
                     )
@@ -1828,13 +1835,13 @@ def _emit_step_compute_stmt(
                         preamble=sub_pre,
                     )
                     body = "\n  ".join(
-                        [*sub_pre, f"cc_root = {ve};", "cc_root_done = true;"]
+                        [*sub_pre, f"{cc_var} = {ve};", f"{cc_done} = true;"]
                     )
                     preamble.append(
-                        f"if (!cc_root_done && ({c[ax_c]}) < (cc_root_cur + {ext_v})) {{\n  {body}\n}}"
+                        f"if (!{cc_done} && ({c[ax_c]}) < ({cc_cur} + {ext_v})) {{\n  {body}\n}}"
                     )
-                    preamble.append(f"cc_root_cur += {ext_v};")
-            val = "cc_root"
+                    preamble.append(f"{cc_cur} += {ext_v};")
+            val = cc_var
         elif node.op == "add":
             terms = []
             for ch, cf in zip(args, a["coefficients"], strict=True):
