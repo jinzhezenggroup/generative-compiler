@@ -52,21 +52,31 @@ from generative_compiler.tensor.program import Program
 from generative_compiler.tensor.scalar_cpp import emit_scalar_cpp
 from generative_compiler.tensor.types import TensorSpec
 
-StencilGeometryKind = typing.Literal["pair_distance", "triplet_bend", "quad_twist"]
-StencilPrecision = typing.Literal["fp64", "fp32_accum_fp64"]
+StencilGeometryKind = typing.Literal[
+    "pair_distance", "triplet_bend", "quad_twist", "coord_graph"
+]
+StencilPrecision = typing.Literal["fp64", "fp32_accum_fp64", "fp32_to_fp64"]
 StencilTarget = typing.Literal["cuda", "cpp"]
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_INVARIANT_NAMES: dict[StencilGeometryKind, tuple[str, ...]] = {
+_INVARIANT_NAMES: dict[str, tuple[str, ...]] = {
     "pair_distance": ("r",),
     "triplet_bend": ("r1", "r2", "theta"),
     "quad_twist": ("phi",),
 }
-_ARITY: dict[StencilGeometryKind, int] = {
+_ARITY: dict[str, int] = {
     "pair_distance": 2,
     "triplet_bend": 3,
     "quad_twist": 4,
 }
+
+
+def _stencil_invariants(geometry: StencilGeometryKind, arity: int) -> tuple[str, ...]:
+    if geometry == "coord_graph":
+        return tuple(
+            f"d{axis}_{v}" for v in range(1, arity) for axis in ("x", "y", "z")
+        )
+    return _INVARIANT_NAMES[geometry]
 
 
 def _validate_ident(name: str, label: str) -> str:
@@ -115,7 +125,11 @@ class IndexedStencilSpec:
     The ``objective_program`` must expose a single scalar output ``"value"``
     expressed purely in terms of the geometry's scalar invariants
     (``"r"`` for ``pair_distance``; ``"r1"``, ``"r2"``, ``"theta"`` for
-    ``triplet_bend``; ``"phi"`` for ``quad_twist``) and ``param_names``.
+    ``triplet_bend``; ``"phi"`` for ``quad_twist``; or relative periodic
+    displacements ``"dx_1", "dy_1", "dz_1", ..., "dx_{K-1}", "dy_{K-1}",
+    "dz_{K-1}"`` for ``coord_graph`` with ``coord_arity=K``), per-item
+    ``param_names``, per-vertex attributes ``f"{attr}_{slot}"`` from
+    ``vertex_attr_names``, and scalar launch ``uniform_names``.
     ``grad_sign`` controls the sign applied to the spatial gradient
     (``-1`` for negative gradient / steepest descent, ``+1`` for positive gradient).
     """
@@ -125,23 +139,55 @@ class IndexedStencilSpec:
     param_names: tuple[str, ...]
     objective_program: Program
     grad_sign: typing.Literal[-1, 1] = -1
+    coord_arity: int | None = None
+    vertex_attr_names: tuple[str, ...] = ()
+    uniform_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_ident(self.name, "stencil name")
-        if self.geometry not in _INVARIANT_NAMES:
+        if self.geometry not in (*_INVARIANT_NAMES, "coord_graph"):
             raise ValueError(f"Unsupported geometry: {self.geometry!r}")
+        if self.geometry == "coord_graph":
+            if self.coord_arity is None or self.coord_arity < 2:
+                raise ValueError(
+                    "coord_graph geometry requires coord_arity >= 2"
+                )
+        elif self.coord_arity is not None and self.coord_arity != _ARITY[self.geometry]:
+            raise ValueError(
+                f"coord_arity={self.coord_arity} disagrees with {self.geometry} arity {_ARITY[self.geometry]}"
+            )
         if self.grad_sign not in (-1, 1):
             raise ValueError(f"grad_sign must be -1 or 1, got {self.grad_sign!r}")
         for pname in self.param_names:
             _validate_ident(pname, "param_name")
         if len(set(self.param_names)) != len(self.param_names):
             raise ValueError(f"Duplicate param_names in {self.name!r}")
-        invariants = set(_INVARIANT_NAMES[self.geometry])
-        overlap = invariants.intersection(self.param_names)
-        if overlap:
-            raise ValueError(
-                f"param_names collide with invariant names {sorted(overlap)}"
-            )
+        for aname in self.vertex_attr_names:
+            _validate_ident(aname, "vertex_attr_name")
+        if len(set(self.vertex_attr_names)) != len(self.vertex_attr_names):
+            raise ValueError(f"Duplicate vertex_attr_names in {self.name!r}")
+        for uname in self.uniform_names:
+            _validate_ident(uname, "uniform_name")
+        if len(set(self.uniform_names)) != len(self.uniform_names):
+            raise ValueError(f"Duplicate uniform_names in {self.name!r}")
+
+        invariants = set(_stencil_invariants(self.geometry, self.arity))
+        vattr_inputs = set(self.vertex_attr_input_names)
+        param_set = set(self.param_names)
+        uniform_set = set(self.uniform_names)
+        groups = [
+            ("invariants", invariants),
+            ("param_names", param_set),
+            ("vertex_attr_inputs", vattr_inputs),
+            ("uniform_names", uniform_set),
+        ]
+        for idx_a, (label_a, set_a) in enumerate(groups):
+            for label_b, set_b in groups[idx_a + 1 :]:
+                overlap = set_a.intersection(set_b)
+                if overlap:
+                    raise ValueError(
+                        f"{label_a} collide with {label_b}: {sorted(overlap)}"
+                    )
         if "value" not in self.objective_program.outputs:
             raise ValueError("objective_program must expose scalar output 'value'")
         val_node = self.objective_program.outputs["value"]
@@ -149,7 +195,7 @@ class IndexedStencilSpec:
             raise ValueError(
                 f"objective_program 'value' must be scalar (), got {val_node.spec.shape}"
             )
-        allowed = invariants | set(self.param_names)
+        allowed = invariants | param_set | vattr_inputs | uniform_set
         for nd in self.objective_program.live_nodes:
             if nd.op == "input":
                 nm = str(nd.attrs["name"])
@@ -164,8 +210,25 @@ class IndexedStencilSpec:
 
     @property
     def arity(self) -> int:
-        """Number of vertex indices per stencil item (2, 3, or 4)."""
+        """Number of vertex indices per stencil item."""
+        if self.geometry == "coord_graph":
+            assert self.coord_arity is not None
+            return self.coord_arity
         return _ARITY[self.geometry]
+
+    @property
+    def invariant_names(self) -> tuple[str, ...]:
+        """Ordered geometric invariant names differentiated by AD."""
+        return _stencil_invariants(self.geometry, self.arity)
+
+    @property
+    def vertex_attr_input_names(self) -> tuple[str, ...]:
+        """Ordered per-vertex attribute TensorIR input names ``<attr>_<slot>``."""
+        return tuple(
+            f"{attr}_{slot}"
+            for attr in self.vertex_attr_names
+            for slot in range(self.arity)
+        )
 
 
 @dataclass(frozen=True)
@@ -194,7 +257,7 @@ class IndexedStencilArtifact:
 
 def differentiate_stencil_ir(spec: IndexedStencilSpec) -> DifferentiatedStencilIR:
     """Run reverse-mode AD + dead-zero branch pruning + scalar IR optimization."""
-    invariants = _INVARIANT_NAMES[spec.geometry]
+    invariants = spec.invariant_names
     in_map = {
         str(nd.attrs["name"]): nd
         for nd in spec.objective_program.live_nodes
@@ -218,7 +281,12 @@ def differentiate_stencil_ir(spec: IndexedStencilSpec) -> DifferentiatedStencilI
     out_map: dict[str, Node] = {"value": primal.outputs["value"]}
     scalar_f64 = TensorSpec((), dtype="float64", role="constant")
     if live_invs:
-        vjp = transpose_program(primal, ("value",), inputs=tuple(live_invs))
+        vjp = transpose_program(
+            primal,
+            ("value",),
+            inputs=tuple(live_invs),
+            allow_comparison_where=True,
+        )
         seed_name = f"{COTANGENT_PREFIX}value"
         one = constant(1, scalar_f64)
         seed_repl = {
@@ -238,11 +306,48 @@ def differentiate_stencil_ir(spec: IndexedStencilSpec) -> DifferentiatedStencilI
         if key not in out_map:
             out_map[key] = zero_c
 
+    # Canonicalize input node specs (differentiable=False) before combining primal and
+    # VJP graphs into a single joint Program (comparison-where VJP marks inputs
+    # non-differentiable while primal keeps them differentiable).
+    canon_inputs: dict[str, Node] = {}
+
+    def _canon_clone(nd: Node, memo: dict[Node, Node]) -> Node:
+        if nd in memo:
+            return memo[nd]
+        if nd.op == "input":
+            nm = str(nd.attrs["name"])
+            if nm not in canon_inputs:
+                canon_inputs[nm] = (
+                    input_tensor(nm, replace(nd.spec, differentiable=False))
+                    if nd.spec.differentiable
+                    else nd
+                )
+            memo[nd] = canon_inputs[nm]
+            return canon_inputs[nm]
+        new_inputs = tuple(_canon_clone(a, memo) for a in nd.inputs)
+        new_spec = (
+            replace(nd.spec, differentiable=False)
+            if nd.spec.differentiable
+            else nd.spec
+        )
+        out = (
+            nd
+            if (new_inputs == nd.inputs and new_spec == nd.spec)
+            else Node(nd.op, new_inputs, new_spec, nd.attributes)
+        )
+        memo[nd] = out
+        return out
+
+    canon_memo: dict[Node, Node] = {}
+    canon_out_map = {k: _canon_clone(v, canon_memo) for k, v in out_map.items()}
+
     joint = prepare_for_backend(
         optimize(
-            prune_ad_zero_branches(Program(out_map, provenance=primal.provenance))
+            prune_ad_zero_branches(Program(canon_out_map, provenance=primal.provenance))
         ),
         "scalar",
+        allow_scalar_boolean=True,
+        allow_scalar_where=True,
     )
     active_grads = tuple(
         inv
@@ -253,13 +358,23 @@ def differentiate_stencil_ir(spec: IndexedStencilSpec) -> DifferentiatedStencilI
     for inv in active_grads:
         pruned_outputs[f"dval_d{inv}"] = joint.outputs[f"dval_d{inv}"]
     compact_joint = prepare_for_backend(
-        Program(pruned_outputs, provenance=primal.provenance), "scalar"
+        Program(pruned_outputs, provenance=primal.provenance),
+        "scalar",
+        allow_scalar_boolean=True,
+        allow_scalar_where=True,
     )
     live_in_set = {
         str(nd.attrs["name"]) for nd in compact_joint.live_nodes if nd.op == "input"
     }
     live_inputs = tuple(
-        nm for nm in (*invariants, *spec.param_names) if nm in live_in_set
+        nm
+        for nm in (
+            *invariants,
+            *spec.param_names,
+            *spec.vertex_attr_input_names,
+            *spec.uniform_names,
+        )
+        if nm in live_in_set
     )
     return DifferentiatedStencilIR(
         spec=spec,
@@ -282,63 +397,181 @@ def _emit_stencil_body(
     """Emit the per-item geometry -> IR evaluation -> pullback -> scatter body."""
     spec = diff_ir.spec
     is_cuda = target == "cuda"
-    is_mixed = precision == "fp32_accum_fp64"
-    scalar_t = "float" if is_mixed else "double"
-    sfx = "f" if is_mixed else ""
+    is_f32_eval = precision in ("fp32_accum_fp64", "fp32_to_fp64")
+    grad_is_f32 = precision == "fp32_accum_fp64"
+    scalar_t = "float" if is_f32_eval else "double"
+    sfx = "f" if is_f32_eval else ""
     ns = "" if is_cuda else "std::"
     fmax = f"{ns}fmax{sfx}" if is_cuda else "std::fmax"
     fmin = f"{ns}fmin{sfx}" if is_cuda else "std::fmin"
     sqrt_fn = f"{ns}sqrt{sfx}" if is_cuda else "std::sqrt"
     acos_fn = f"{ns}acos{sfx}" if is_cuda else "std::acos"
     atan2_fn = f"{ns}atan2{sfx}" if is_cuda else "std::atan2"
-    eps_r2 = "1e-24f" if is_mixed else "1e-30"
-    eps_sin = "1e-6f" if is_mixed else "1e-12"
+    eps_r2 = "1e-24f" if is_f32_eval else "1e-30"
+    eps_sin = "1e-6f" if is_f32_eval else "1e-12"
     sign_prefix = "-" if spec.grad_sign == -1 else ""
     neg_sign_prefix = "" if spec.grad_sign == -1 else "-"
 
     def ldg_i(ptr: str, idx: str) -> str:
-        return f"__ldg({ptr} + {idx})" if (is_cuda and is_mixed) else f"{ptr}[{idx}]"
+        return (
+            f"__ldg({ptr} + {idx})"
+            if (is_cuda and is_f32_eval)
+            else f"{ptr}[{idx}]"
+        )
 
     def ldg_x(idx: str) -> str:
-        return f"__ldg(coords + {idx})" if (is_cuda and is_mixed) else f"coords[{idx}]"
+        return (
+            f"__ldg(coords + {idx})"
+            if (is_cuda and is_f32_eval)
+            else f"coords[{idx}]"
+        )
 
-    def ldg_p(idx: str) -> str:
-        raw = f"__ldg(params + {idx})" if (is_cuda and is_mixed) else f"params[{idx}]"
-        return f"static_cast<float>({raw})" if is_mixed else raw
+    def ldg_real(ptr: str, idx: str) -> str:
+        raw = (
+            f"__ldg({ptr} + {idx})"
+            if (is_cuda and is_f32_eval)
+            else f"{ptr}[{idx}]"
+        )
+        return f"static_cast<float>({raw})" if is_f32_eval else raw
 
     def add_g(vertex_var: str, comp: int, val: str) -> str:
+        cast_val = (
+            f"static_cast<double>({val})"
+            if (is_f32_eval and not grad_is_f32)
+            else val
+        )
         if atomic_scatter:
-            return f"{detail_ns}::atomic_add_real(out_grad + 3 * {vertex_var} + {comp}, {val});"
-        return f"out_grad[3 * {vertex_var} + {comp}] += {val};"
+            return f"{detail_ns}::atomic_add_real(out_grad + 3 * {vertex_var} + {comp}, {cast_val});"
+        return f"out_grad[3 * {vertex_var} + {comp}] += {cast_val};"
+
+    vertex_vars = (
+        tuple(f"v_{v}" for v in range(spec.arity))
+        if spec.geometry == "coord_graph"
+        else ("i", "j", "k", "l")[: spec.arity]
+    )
+    inv_set = set(spec.invariant_names)
+    param_set = set(spec.param_names)
+    vattr_set = set(spec.vertex_attr_input_names)
+    uniform_set = set(spec.uniform_names)
 
     n_params = len(spec.param_names)
     param_idx = {nm: idx for idx, nm in enumerate(spec.param_names)}
-    param_loads = [
-        f"    const {scalar_t} p_{nm} = {ldg_p(f'{n_params} * {idx_var} + {param_idx[nm]}')};"
-        for nm in spec.param_names
-        if nm in diff_ir.live_inputs
-    ]
-    call_in_args = [
-        nm if nm in _INVARIANT_NAMES[spec.geometry] else f"p_{nm}"
-        for nm in diff_ir.live_inputs
-    ]
+    input_loads: list[str] = []
+    for nm in spec.param_names:
+        if nm in diff_ir.live_inputs:
+            input_loads.append(
+                f"    const {scalar_t} p_{nm} = {ldg_real('params', f'{n_params} * {idx_var} + {param_idx[nm]}')};"
+            )
+    for attr in spec.vertex_attr_names:
+        for slot, vvar in enumerate(vertex_vars):
+            in_nm = f"{attr}_{slot}"
+            if in_nm in diff_ir.live_inputs:
+                input_loads.append(
+                    f"    const {scalar_t} va_{in_nm} = {ldg_real(f'attr_{attr}', vvar)};"
+                )
+    for uname in spec.uniform_names:
+        if uname in diff_ir.live_inputs:
+            cast_u = (
+                f"static_cast<float>(u_arg_{uname})"
+                if is_f32_eval
+                else f"u_arg_{uname}"
+            )
+            input_loads.append(f"    const {scalar_t} u_{uname} = {cast_u};")
+
+    call_in_args: list[str] = []
+    for nm in diff_ir.live_inputs:
+        if nm in inv_set:
+            call_in_args.append(nm)
+        elif nm in param_set:
+            call_in_args.append(f"p_{nm}")
+        elif nm in vattr_set:
+            call_in_args.append(f"va_{nm}")
+        elif nm in uniform_set:
+            call_in_args.append(f"u_{nm}")
+        else:
+            raise AssertionError(f"Unclassified stencil input {nm!r}")
+
     out_decls = [f"    {scalar_t} v_out = 0.0{sfx};"]
     call_out_args = ["v_out"]
     for inv in diff_ir.active_grads:
         out_decls.append(f"    {scalar_t} dval_d{inv} = 0.0{sfx};")
         call_out_args.append(f"dval_d{inv}")
     ir_call = (
-        "\n".join(param_loads + out_decls)
+        "\n".join(input_loads + out_decls)
         + f"\n    {eval_fn}({', '.join([*call_in_args, *call_out_args])});\n"
         + "    val = v_out;"
     )
+
+    if spec.geometry == "coord_graph":
+        arity = spec.arity
+        lines: list[str] = []
+        for slot in range(arity):
+            lines.append(
+                f"    const int32_t v_{slot} = {ldg_i('indices', f'{arity} * {idx_var} + {slot}')};"
+            )
+        lines.append(
+            f"    const double x_0 = {ldg_x('3 * v_0 + 0')}, y_0 = {ldg_x('3 * v_0 + 1')}, z_0 = {ldg_x('3 * v_0 + 2')};"
+        )
+        for slot in range(1, arity):
+            lines.append(f"    {scalar_t} dx_{slot}, dy_{slot}, dz_{slot};")
+            lines.append(
+                f"    {detail_ns}::minimum_image_delta("
+                f"x_0, y_0, z_0, "
+                f"{ldg_x(f'3 * v_{slot} + 0')}, {ldg_x(f'3 * v_{slot} + 1')}, {ldg_x(f'3 * v_{slot} + 2')}, "
+                f"lat, dx_{slot}, dy_{slot}, dz_{slot});"
+            )
+            lines.append(f"    (void)dx_{slot}; (void)dy_{slot}; (void)dz_{slot};")
+        lines.append(ir_call)
+        lines.append(
+            f"    {scalar_t} g0x = 0.0{sfx}, g0y = 0.0{sfx}, g0z = 0.0{sfx};"
+        )
+        for slot in range(1, arity):
+            gx_e = (
+                f"{sign_prefix}dval_ddx_{slot}"
+                if f"dx_{slot}" in diff_ir.active_grads
+                else f"0.0{sfx}"
+            )
+            gy_e = (
+                f"{sign_prefix}dval_ddy_{slot}"
+                if f"dy_{slot}" in diff_ir.active_grads
+                else f"0.0{sfx}"
+            )
+            gz_e = (
+                f"{sign_prefix}dval_ddz_{slot}"
+                if f"dz_{slot}" in diff_ir.active_grads
+                else f"0.0{sfx}"
+            )
+            lines.append(
+                f"    const {scalar_t} gx_{slot} = {gx_e}, gy_{slot} = {gy_e}, gz_{slot} = {gz_e};"
+            )
+            lines.append(
+                f"    {add_g(f'v_{slot}', 0, f'gx_{slot}')} "
+                f"{add_g(f'v_{slot}', 1, f'gy_{slot}')} "
+                f"{add_g(f'v_{slot}', 2, f'gz_{slot}')}"
+            )
+            lines.append(
+                f"    g0x -= gx_{slot}; g0y -= gy_{slot}; g0z -= gz_{slot};"
+            )
+        lines.append(
+            f"    {add_g('v_0', 0, 'g0x')} {add_g('v_0', 1, 'g0y')} {add_g('v_0', 2, 'g0z')}"
+        )
+        lines.append("    if (sym6 != nullptr) {")
+        for slot in range(1, arity):
+            lines.append(
+                f"      s0 += dx_{slot} * gx_{slot}; s1 += dy_{slot} * gy_{slot}; s2 += dz_{slot} * gz_{slot};"
+            )
+            lines.append(
+                f"      s3 += dx_{slot} * gy_{slot}; s4 += dx_{slot} * gz_{slot}; s5 += dy_{slot} * gz_{slot};"
+            )
+        lines.append("    }")
+        return "\n".join(lines)
 
     if spec.geometry == "pair_distance":
         inv_r_expr = (
             f"const float r2 = {fmax}(dx * dx + dy * dy + dz * dz, {eps_r2});\n"
             f"    const float inv_r = rsqrtf(r2);\n"
             f"    const float r = r2 * inv_r;"
-            if (is_cuda and is_mixed)
+            if (is_cuda and is_f32_eval)
             else f"const {scalar_t} r2 = {fmax}(dx * dx + dy * dy + dz * dz, {eps_r2});\n"
             f"    const {scalar_t} r = {sqrt_fn}(r2);\n"
             f"    const {scalar_t} inv_r = 1.0{sfx} / r;"
@@ -356,6 +589,7 @@ def _emit_stencil_body(
         {ldg_x("3 * j + 0")}, {ldg_x("3 * j + 1")}, {ldg_x("3 * j + 2")},
         lat, dx, dy, dz);
     {inv_r_expr}
+    (void)r;
 {ir_call}
 {g_scale}    const {scalar_t} gjx = g_over_r * dx, gjy = g_over_r * dy, gjz = g_over_r * dz;
     {add_g("i", 0, "-gjx")} {add_g("i", 1, "-gjy")} {add_g("i", 2, "-gjz")}
@@ -371,7 +605,7 @@ def _emit_stencil_body(
             f"    const float r2_sq = {fmax}(wx * wx + wy * wy + wz * wz, {eps_r2});\n"
             f"    const float inv_r1 = rsqrtf(r1_sq), inv_r2 = rsqrtf(r2_sq);\n"
             f"    const float r1 = r1_sq * inv_r1, r2 = r2_sq * inv_r2;"
-            if (is_cuda and is_mixed)
+            if (is_cuda and is_f32_eval)
             else f"const {scalar_t} r1 = {sqrt_fn}({fmax}(ux * ux + uy * uy + uz * uz, {eps_r2}));\n"
             f"    const {scalar_t} r2 = {sqrt_fn}({fmax}(wx * wx + wy * wy + wz * wz, {eps_r2}));\n"
             f"    const {scalar_t} inv_r1 = 1.0{sfx} / r1, inv_r2 = 1.0{sfx} / r2;"
@@ -490,10 +724,11 @@ def _emit_stencil_kernel(
     """Emit scalar IR evaluator + geometric pullback kernel + host/CUDA wrappers."""
     spec = diff_ir.spec
     is_cuda = target == "cuda"
-    is_mixed = precision == "fp32_accum_fp64"
-    scalar_t = "float" if is_mixed else "double"
-    grad_t = "float" if is_mixed else "double"
-    sfx = "f" if is_mixed else ""
+    is_f32_eval = precision in ("fp32_accum_fp64", "fp32_to_fp64")
+    grad_is_f32 = precision == "fp32_accum_fp64"
+    scalar_t = "float" if is_f32_eval else "double"
+    grad_t = "float" if grad_is_f32 else "double"
+    sfx = "f" if is_f32_eval else ""
 
     eval_fn = f"{symbol_prefix}_{spec.name}_{precision}_eval_ir"
     out_order = ("value", *(f"dval_d{inv}" for inv in diff_ir.active_grads))
@@ -513,6 +748,7 @@ def _emit_stencil_kernel(
         prune_dead_locals=True,
         rational_power_lowering=True,
         fuse_sincos=is_cuda,
+        allow_where=True,
     )
     sincos_count = scalar_src.count("sincosf(") + scalar_src.count("sincos(")
 
@@ -526,24 +762,47 @@ def _emit_stencil_kernel(
         atomic_scatter=is_cuda,
     )
 
+    extra_k_params = "".join(
+        [f"const double* __restrict__ attr_{a}, " for a in spec.vertex_attr_names]
+        + [f"double u_arg_{u}, " for u in spec.uniform_names]
+    )
+    extra_w_params = "".join(
+        [f"const double* attr_{a}, " for a in spec.vertex_attr_names]
+        + [f"double u_arg_{u}, " for u in spec.uniform_names]
+    )
+    extra_call_args = "".join(
+        [f"attr_{a}, " for a in spec.vertex_attr_names]
+        + [f"u_arg_{u}, " for u in spec.uniform_names]
+    )
+    unused_guards: list[str] = []
+    if not any(nm in diff_ir.live_inputs for nm in spec.param_names):
+        unused_guards.append("  (void)params;")
+    for a in spec.vertex_attr_names:
+        if not any(f"{a}_{slot}" in diff_ir.live_inputs for slot in range(spec.arity)):
+            unused_guards.append(f"  (void)attr_{a};")
+    for u in spec.uniform_names:
+        if u not in diff_ir.live_inputs:
+            unused_guards.append(f"  (void)u_arg_{u};")
+    unused_block = ("\n".join(unused_guards) + "\n") if unused_guards else ""
+
     c_sym = f"{symbol_prefix}_{spec.name}_{precision}"
     if is_cuda:
         k_sym = f"{c_sym}_kernel"
-        cast_d = (lambda x: f"static_cast<double>({x})") if is_mixed else (lambda x: x)
+        cast_d = (lambda x: f"static_cast<double>({x})") if is_f32_eval else (lambda x: x)
         k_qual = "static __global__" if header_mode else "__global__"
         wrapper = (
             f"""inline cudaError_t launch_{spec.name}_{precision}(
     int32_t n_items, const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* d_lattice_h12,
     const int32_t* indices, const double* params, const double* coords,
-    {grad_t}* out_grad, double* out_val, double* out_sym6,
+    {extra_w_params}{grad_t}* out_grad, double* out_val, double* out_sym6,
     cudaStream_t stream = nullptr) {{
   if (n_items <= 0) return cudaSuccess;
   const {detail_ns}::Lattice3D lat = {detail_ns}::make_lattice(
       h6, hinv6, periodic_mask, d_lattice_h12 != nullptr);
   const int32_t grid = (n_items + {block_threads - 1}) / {block_threads};
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
-      n_items, lat, d_lattice_h12, indices, params, coords, out_grad, out_val, out_sym6);
+      n_items, lat, d_lattice_h12, indices, params, coords, {extra_call_args}out_grad, out_val, out_sym6);
   return cudaGetLastError();
 }}"""
             if header_mode
@@ -551,14 +810,14 @@ def _emit_stencil_kernel(
     int32_t n_items, const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* d_lattice_h12,
     const int32_t* indices, const double* params, const double* coords,
-    {grad_t}* out_grad, double* out_val, double* out_sym6, void* stream_ptr) {{
+    {extra_w_params}{grad_t}* out_grad, double* out_val, double* out_sym6, void* stream_ptr) {{
   if (n_items <= 0) return 0;
   const {detail_ns}::Lattice3D lat = {detail_ns}::make_lattice(
       h6, hinv6, periodic_mask, d_lattice_h12 != nullptr);
   const int32_t grid = (n_items + {block_threads - 1}) / {block_threads};
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
-      n_items, lat, d_lattice_h12, indices, params, coords, out_grad, out_val, out_sym6);
+      n_items, lat, d_lattice_h12, indices, params, coords, {extra_call_args}out_grad, out_val, out_sym6);
   return static_cast<int>(cudaGetLastError());
 }}"""
         )
@@ -566,9 +825,9 @@ def _emit_stencil_kernel(
     int32_t n_items, {detail_ns}::Lattice3D lat,
     const double* __restrict__ d_lattice_h12,
     const int32_t* __restrict__ indices, const double* __restrict__ params,
-    const double* __restrict__ coords, {grad_t}* __restrict__ out_grad,
+    const double* __restrict__ coords, {extra_k_params}{grad_t}* __restrict__ out_grad,
     double* __restrict__ out_val, double* __restrict__ sym6) {{
-  {detail_ns}::apply_dev_lattice_h12(lat, d_lattice_h12);
+{unused_block}  {detail_ns}::apply_dev_lattice_h12(lat, d_lattice_h12);
   const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   {scalar_t} val = 0.0{sfx};
   {scalar_t} s0 = 0.0{sfx}, s1 = 0.0{sfx}, s2 = 0.0{sfx}, s3 = 0.0{sfx}, s4 = 0.0{sfx}, s5 = 0.0{sfx};
@@ -590,9 +849,9 @@ def _emit_stencil_kernel(
         kernel_src = f"""inline void step_{spec.name}_{precision}(
     int32_t tid, const {detail_ns}::Lattice3D& lat,
     const int32_t* __restrict__ indices, const double* __restrict__ params,
-    const double* __restrict__ coords, {grad_t}* __restrict__ out_grad,
+    const double* __restrict__ coords, {extra_k_params}{grad_t}* __restrict__ out_grad,
     double& val_acc, double* __restrict__ sym6) noexcept {{
-  {scalar_t} val = 0.0{sfx};
+{unused_block}  {scalar_t} val = 0.0{sfx};
   {scalar_t} s0 = 0.0{sfx}, s1 = 0.0{sfx}, s2 = 0.0{sfx}, s3 = 0.0{sfx}, s4 = 0.0{sfx}, s5 = 0.0{sfx};
 {body_core}
   val_acc += static_cast<double>(val);
@@ -606,7 +865,7 @@ inline int eval_{spec.name}_{precision}(
     int32_t n_items, const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* lattice_h12,
     const int32_t* indices, const double* params, const double* coords,
-    {grad_t}* out_grad, double* out_val, double* out_sym6) noexcept {{
+    {extra_w_params}{grad_t}* out_grad, double* out_val, double* out_sym6) noexcept {{
   if (n_items <= 0) return 0;
   const {detail_ns}::Lattice3D lat = {detail_ns}::make_lattice_host(
       h6, hinv6, periodic_mask, lattice_h12);
@@ -615,7 +874,7 @@ inline int eval_{spec.name}_{precision}(
   double* sym_ptr = (out_sym6 != nullptr) ? s_acc : nullptr;
   for (int32_t tid = 0; tid < n_items; ++tid) {{
     step_{spec.name}_{precision}(
-        tid, lat, indices, params, coords, out_grad, val_acc, sym_ptr);
+        tid, lat, indices, params, coords, {extra_call_args}out_grad, val_acc, sym_ptr);
   }}
   if (out_val != nullptr) *out_val += val_acc;
   if (out_sym6 != nullptr) {{
@@ -628,9 +887,9 @@ inline int eval_{spec.name}_{precision}(
     int32_t n_items, const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* lattice_h12,
     const int32_t* indices, const double* params, const double* coords,
-    {grad_t}* out_grad, double* out_val, double* out_sym6, void* stream_ptr) {{
+    {extra_w_params}{grad_t}* out_grad, double* out_val, double* out_sym6, void* stream_ptr) {{
   (void)stream_ptr;
-  if (n_items <= 0) return 0;
+{unused_block}  if (n_items <= 0) return 0;
   const {detail_ns}::Lattice3D lat = {detail_ns}::make_lattice_host(
       h6, hinv6, periodic_mask, lattice_h12);
   double val_acc = 0.0;

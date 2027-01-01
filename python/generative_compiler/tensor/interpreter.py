@@ -151,7 +151,7 @@ def _evaluate(
         return operands[0] / operands[1]
     if op == "scaled_bilinear":
         return scaled_bilinear_value(*operands)
-    if op in ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh"):
+    if op in ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh", "erf", "erfc"):
         value = operands[0]
         if op in ("log", "power") and np.any(value <= 0):
             raise ValueError(f"tensor {op} domain requires strictly positive input")
@@ -163,6 +163,12 @@ def _evaluate(
             raise ValueError("tensor sqrt domain requires nonnegative input")
         if op == "power":
             return np.power(value, _coefficient(a["exponent"], node.spec.dtype))
+        if op in ("erf", "erfc"):
+            import math
+
+            fn_scalar = math.erf if op == "erf" else math.erfc
+            out_arr = np.vectorize(fn_scalar, otypes=[np.float64])(value)
+            return np.asarray(out_arr, dtype=value.dtype)
         unary_ops: dict[str, typing.Callable[[np.ndarray], np.ndarray]] = {
             "exp": np.exp,
             "expm1": np.expm1,

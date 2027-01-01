@@ -457,6 +457,11 @@ def _transcendental_partial(
         y = np.tanh(x)
         one = np.dtype(node.spec.dtype).type(1)
         return (one - y * y) * weight
+    if node.op in ("erf", "erfc"):
+        pref = np.dtype(node.spec.dtype).type(
+            1.12837916709551257390 if node.op == "erf" else -1.12837916709551257390
+        )
+        return pref * np.exp(-(x * x)) * weight
     if node.op == "log":
         # Divide the seed directly: forming 1/x first overflows on subnormals.
         return weight / x
@@ -1090,7 +1095,7 @@ _JVP_RULES = {
     "divide": _jvp_divide,
     "scaled_bilinear": _jvp_scaled_bilinear,
     **dict.fromkeys(
-        ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh"),
+        ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh", "erf", "erfc"),
         _jvp_transcendental,
     ),
     "atan2": _jvp_atan2,
@@ -1755,7 +1760,7 @@ _VJP_RULES = {
     "divide": _vjp_divide,
     "scaled_bilinear": _vjp_scaled_bilinear,
     **dict.fromkeys(
-        ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh"),
+        ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh", "erf", "erfc"),
         _vjp_transcendental,
     ),
     "atan2": _vjp_atan2,

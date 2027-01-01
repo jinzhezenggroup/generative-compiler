@@ -62,6 +62,11 @@ from .complexity import (
     node_complexity,
     reassociate_einsums,
 )
+from .constraint_kernel import (
+    ConstraintPrecision,
+    ConstraintSuiteSpec,
+    emit_constraint_header,
+)
 from .contraction_egraph import (
     CONTRACTION_EGRAPH_SCHEMA,
     DEFAULT_CONTRACTION_SEARCH_BUDGET,
@@ -161,6 +166,8 @@ from .ir import (
     eigh_values,
     eigh_vectors,
     einsum,
+    erf,
+    erfc,
     exp,
     expm1,
     fft,
@@ -289,6 +296,11 @@ from .packed_symmetric import (
     packed_symmetric_bytes,
     packed_symmetric_size,
     unpack_symmetric_node,
+)
+from .particle_mesh import (
+    MeshPrecision,
+    ParticleMeshSpec,
+    emit_particle_mesh_header,
 )
 from .precision import (
     CastBoundary,
@@ -805,6 +817,8 @@ __all__ = [
     "ComplexityMonomial",
     "ComplexityReport",
     "CompressedHessianTrainingResult",
+    "ConstraintPrecision",
+    "ConstraintSuiteSpec",
     "ContractionEGraph",
     "ContractionSearchBudget",
     "ContractionSearchPolicy",
@@ -884,6 +898,7 @@ __all__ = [
     "MathRuleApplication",
     "MathSymbol",
     "MatrixTileSpec",
+    "MeshPrecision",
     "MomentContractionStats",
     "Node",
     "NodeComplexity",
@@ -895,6 +910,7 @@ __all__ = [
     "PackedSymmetricSpec",
     "PanelAdjointTileGroup",
     "PanelAdjointTileSpec",
+    "ParticleMeshSpec",
     "PmeResult",
     "PrecisionDirective",
     "PrecisionErrorBudget",
@@ -1027,16 +1043,20 @@ __all__ = [
     "eigh_values",
     "eigh_vectors",
     "einsum",
+    "emit_constraint_header",
     "emit_fused_loop_header",
     "emit_fused_loop_source",
     "emit_indexed_stencil_header",
     "emit_indexed_stencil_source",
     "emit_packed_symmetric_cuda_helpers",
+    "emit_particle_mesh_header",
     "emit_scalar_cpp",
     "emit_scalar_pointwise_kernel",
     "emit_webgpu_reduction_wgsl",
     "energy_program",
     "enumerate_shared_contraction_dags",
+    "erf",
+    "erfc",
     "estimate_dynamic_cuda_workspace",
     "execute",
     "execute_hessian_training",

@@ -108,7 +108,7 @@ class PrimitiveContract:
 
 
 TRANSCENDENTALS = frozenset(
-    ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh")
+    ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh", "erf", "erfc")
 )
 BINARY_TRANSCENDENTALS = frozenset(("atan2",))
 COMPARISONS = frozenset(
@@ -139,6 +139,8 @@ PRIMITIVES = {
         "sin",
         "cos",
         "tanh",
+        "erf",
+        "erfc",
         "atan2",
         "einsum",
         "transpose",
@@ -1397,6 +1399,8 @@ _ATTRS = {
     "scaled_bilinear": set(),
     "exp": set(),
     "expm1": set(),
+    "erf": set(),
+    "erfc": set(),
     "log": set(),
     "log1p": set(),
     "sqrt": set(),
@@ -1710,6 +1714,16 @@ def cos(value: Node) -> Node:
 def tanh(value: Node) -> Node:
     """Elementwise hyperbolic tangent, defined on all finite real inputs."""
     return _make("tanh", (value,))
+
+
+def erf(value: Node) -> Node:
+    """Elementwise Gauss error function erf(x), defined on all finite real inputs."""
+    return _make("erf", (value,))
+
+
+def erfc(value: Node) -> Node:
+    """Elementwise complementary error function erfc(x) = 1 - erf(x)."""
+    return _make("erfc", (value,))
 
 
 def expm1(value: Node) -> Node:

@@ -3165,6 +3165,8 @@ def prepare_for_backend(
     allow_cpu_where: bool = False,
     allow_cuda_boolean: bool = False,
     allow_cuda_where: bool = False,
+    allow_scalar_boolean: bool = False,
+    allow_scalar_where: bool = False,
 ) -> Program:
     """Prepare one production TensorIR program before backend-specific lowering.
 
@@ -3207,8 +3209,16 @@ def prepare_for_backend(
         allow_cuda_where and (backend != "cuda" or not allow_cuda_boolean)
     ):
         raise ValueError("CUDA where admission requires the CUDA Boolean owner")
-    allow_boolean = allow_cpu_boolean or allow_cuda_boolean
-    allow_where = allow_cpu_where or allow_cuda_where
+    if type(allow_scalar_boolean) is not bool or (
+        allow_scalar_boolean and backend != "scalar"
+    ):
+        raise ValueError("Scalar Boolean admission is limited to the scalar backend")
+    if type(allow_scalar_where) is not bool or (
+        allow_scalar_where and (backend != "scalar" or not allow_scalar_boolean)
+    ):
+        raise ValueError("Scalar where admission requires the scalar Boolean owner")
+    allow_boolean = allow_cpu_boolean or allow_cuda_boolean or allow_scalar_boolean
+    allow_where = allow_cpu_where or allow_cuda_where or allow_scalar_where
     if type(preserve_reduction_order) is not bool:
         raise TypeError("preserve_reduction_order must be a Boolean")
     # Production emitters/planners prepare their input again. Carry an explicit
