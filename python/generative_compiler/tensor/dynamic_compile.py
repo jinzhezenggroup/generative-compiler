@@ -27,12 +27,12 @@ from generative_compiler.common.cuda_target import (
 
 from . import ir as tensor_ir
 from .cpu_resident_dynamic_emit import pack_cpu_resident_dynamic_bundle
-from .cuda_plan import TensorSchedule, plan_cuda
+from .cuda_plan import DEFAULT_DYNAMIC_SCHEDULE, TensorSchedule, plan_cuda
 from .cuda_resident_dynamic_emit import (
     CudaResidentDynamicBundle,
     pack_cuda_resident_dynamic_bundle,
 )
-from .optimize import optimize
+from .optimize import fold_static_weight_subgraphs, optimize
 from .program import Program
 from .static_support import compact_static_linear_chains
 from .webgpu_emit import pack_webgpu_dynamic_bundle
@@ -50,8 +50,6 @@ if typing.TYPE_CHECKING:
     from .dynamic_symbolic import DynamicAxisSpec
     from .export import DynamicProgramLike
     from .webgpu_emit import WebGpuDynamicBundle
-
-DEFAULT_DYNAMIC_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=True)
 
 
 def _canonicalize_transposed_batched_einsums(
@@ -367,6 +365,7 @@ def compile_dynamic_program(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    fold_static_weights: bool = True,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
@@ -394,6 +393,7 @@ def compile_dynamic_program(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    fold_static_weights: bool = True,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[True],
     min_cut_tier1_bpu: int = 512,
@@ -421,6 +421,7 @@ def compile_dynamic_program(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    fold_static_weights: bool = True,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
@@ -448,6 +449,7 @@ def compile_dynamic_program(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    fold_static_weights: bool = True,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
@@ -475,6 +477,7 @@ def compile_dynamic_program(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    fold_static_weights: bool = True,
     out_dir: str | Path | None = None,
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
@@ -506,6 +509,7 @@ def compile_dynamic_program(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    fold_static_weights: bool = True,
     out_dir: str | Path | None = None,
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
@@ -541,6 +545,20 @@ def compile_dynamic_program(
             index_target_symbols = program.index_target_symbols
         resolved_program = program.program
     resolved_sym_order = tuple(symbol_order or ())
+    dyn_axes = dict(dynamic_axes or {})
+    weights = dict(weight_feeds or {})
+    if dyn_axes:
+        resolved_program = _fold_static_map_runtime_index_ops(
+            resolved_program, weight_feeds=weights, dynamic_axes=dyn_axes
+        )
+    if weights and fold_static_weights:
+        # Fold pure static weight subgraphs once at compile time (ALG010),
+        # leaving dynamic-axis inputs and differentiable trainables untouched.
+        resolved_program, weights = fold_static_weight_subgraphs(
+            resolved_program,
+            weights,
+            exclude_names=frozenset(dyn_axes),
+        )
     if workspace_budget_remat:
         if backend != "cuda":
             raise ValueError(
@@ -550,9 +568,9 @@ def compile_dynamic_program(
 
         return compile_dynamic_cuda_budgeted(
             resolved_program,
-            dynamic_axes=dynamic_axes,
+            dynamic_axes=dyn_axes,
             symbol_order=resolved_sym_order,
-            weight_feeds=weight_feeds,
+            weight_feeds=weights,
             index_target_symbols=index_target_symbols,
             target=target,
             schedule=schedule,
@@ -571,12 +589,7 @@ def compile_dynamic_program(
         if isinstance(target, CudaTargetInfo)
         else cuda_target_info(normalize_cuda_architecture(target))
     )
-    dyn_axes = dict(dynamic_axes or {})
-    weights = dict(weight_feeds or {})
     if dyn_axes:
-        resolved_program = _fold_static_map_runtime_index_ops(
-            resolved_program, weight_feeds=weights, dynamic_axes=dyn_axes
-        )
         resolved_program = compact_static_linear_chains(
             resolved_program,
             dynamic_axes=dyn_axes,

@@ -1218,6 +1218,8 @@ def test_cuda_dynamic_symbolic_concat_load_time_invariant_spline_and_inum_guard(
         )
         tbl_view = tbl_full[:4, :2, :]
         sp_v = tr_vsp.cubic_spline_1d(xq_in, tbl_view, lower=0, inv_step=1, deriv=0)
+    # Disable ALG010 static-weight folding here so the slice stays a virtual view
+    # and directly exercises the virtual-slice cubic_spline_1d emitter path.
     sp_bundle = compile_dynamic_program(
         Program({"sp": sp_v.node}),
         backend="cuda",
@@ -1225,6 +1227,7 @@ def test_cuda_dynamic_symbolic_concat_load_time_invariant_spline_and_inum_guard(
         symbol_order=("N",),
         weight_feeds=tr_vsp.weights,
         target="sm_120",
+        fold_static_weights=False,
     )
     assert "make_float4(" in sp_bundle.cuda_source
 

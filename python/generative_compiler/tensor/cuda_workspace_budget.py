@@ -38,7 +38,12 @@ from generative_compiler.common.cuda_target import (
     normalize_cuda_architecture,
 )
 
-from .cuda_plan import TensorPlan, TensorSchedule, plan_cuda
+from .cuda_plan import (
+    DEFAULT_DYNAMIC_SCHEDULE,
+    TensorPlan,
+    TensorSchedule,
+    plan_cuda,
+)
 from .cuda_resident_dynamic_emit import (
     CudaResidentDynamicBundle,
     pack_cuda_resident_dynamic_bundle,
@@ -58,7 +63,6 @@ DEFAULT_BASELINE_TIER1_BPU = 81920
 DEFAULT_BASELINE_TIER2_BPU = 163840
 DEFAULT_MIN_CUT_TIER1_BPU = 512
 DEFAULT_MIN_CUT_TIER2_BPU = 1024
-DEFAULT_DYNAMIC_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=True)
 
 
 def _align_up(nbytes: int, alignment: int = ALIGNMENT) -> int:
