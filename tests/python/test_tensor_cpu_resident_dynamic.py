@@ -14,6 +14,7 @@ from generative_compiler.tensor import (
     Program,
     TensorSpec,
     add,
+    compile_and_load,
     constant,
     einsum,
     execute,
@@ -42,6 +43,62 @@ def _idx(name: str, size: int) -> Index:
 
 def _spec(indices: tuple[Index, ...], dtype: str = "float64") -> TensorSpec:
     return TensorSpec(indices, dtype=dtype, role="input")
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_dynamic_vector_contractions(tmp_path: Path, dtype: str) -> None:
+    """Both vector orientations and both matrix layouts must keep the exact K order."""
+    b, m, k = _idx("b", 3), _idx("m", 131), _idx("k", 37)
+    a = input_tensor("a", _spec((b, m, k), dtype))
+    at = input_tensor("at", _spec((b, k, m), dtype))
+    x = input_tensor("x", _spec((b, k), dtype))
+    prog = Program(
+        {
+            "ax": einsum("bmk,bk->bm", a, x, coefficient="-5/8"),
+            "xa": einsum("bk,bkm->bm", x, at, coefficient="-3/8"),
+            "atx": einsum("bkm,bk->bm", at, x),
+            "xat": einsum("bk,bmk->bm", x, a),
+            "dot": einsum("bk,bk->b", x, x),
+        }
+    )
+    runner = compile_and_load(
+        prog,
+        backend="cpu",
+        dynamic_axes={"a": {1: "M"}, "at": {2: "M"}},
+        symbol_order=("M",),
+        cache_dir=tmp_path,
+    )
+    rng = np.random.default_rng(710)
+    try:
+        assert runner.manifest["gemm_steps"] == 5
+        for rows in (0, 1, 3, 4, 128, 131):
+            mat = rng.normal(size=(3, rows, 37)).astype(dtype)
+            vec = rng.normal(size=(3, 37)).astype(dtype)
+            feeds = {"a": mat, "at": mat.transpose(0, 2, 1).copy(), "x": vec}
+            got = runner.run(feeds)
+            # Separate multiplies and additions match -ffp-contract=off, unlike BLAS.
+            ref = np.zeros((3, rows), dtype=dtype)
+            dot = np.zeros(3, dtype=dtype)
+            for j in range(37):
+                ref += mat[:, :, j] * vec[:, None, j]
+                dot += vec[:, j] * vec[:, j]
+            for name, scale in (("ax", -0.625), ("xa", -0.375), ("atx", 1), ("xat", 1)):
+                np.testing.assert_array_equal(got[name], ref * scale)
+            np.testing.assert_array_equal(got["dot"], dot)
+
+        # Validate both full groups and the scalar tail, and catch an overflow
+        # produced by finite operands inside the last partial strip.
+        for idx in (0, 15, -1):
+            bad = mat.copy()
+            bad.flat[idx] = np.nan
+            with pytest.raises(RuntimeError, match="Native CPU execution failed"):
+                runner.run({**feeds, "a": bad})
+        feeds["at"][-1, 0, -1] = np.finfo(dtype).max
+        vec[-1, 0] = 2
+        with pytest.raises(RuntimeError, match="Native CPU execution failed"):
+            runner.run(feeds)
+    finally:
+        runner.close()
 
 
 def _build_dynamic_program(n_atoms: int, n_edges: int) -> Program:

@@ -2344,9 +2344,13 @@ def compile_and_load(
         source_text = bundle.cpp_source
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
+        # Enable vectorization of runtime-sized contraction loops, as in the
+        # standalone CPU exporter. Keep the cheaper build for other graphs.
+        opt_level = "-O3" if manifest["gemm_steps"] else "-O2"
         h = hashlib.sha256()
         h.update(b"cpu_v3\0")
         h.update(cxx.encode("utf-8"))
+        h.update(opt_level.encode("ascii"))
         h.update(b"mt" if threaded_cpu else b"st")
         runtime_hdr = Path(tensor_inc) / "cpu_resident_runtime.hpp"
         if runtime_hdr.is_file():
@@ -2368,7 +2372,7 @@ def compile_and_load(
                 [
                     cxx,
                     "-std=c++17",
-                    "-O2",
+                    opt_level,
                     "-shared",
                     "-fPIC",
                     "-ffp-contract=off",
