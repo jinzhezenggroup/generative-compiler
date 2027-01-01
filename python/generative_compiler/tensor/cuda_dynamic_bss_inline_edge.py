@@ -811,6 +811,317 @@ def match_bss_inline_edge_csr(
     )
 
 
+_SCALAR_VIEW_OPS = frozenset(
+    (
+        "reshape",
+        "broadcast",
+        "transpose",
+        "slice",
+        "concat",
+        "gather",
+        "indexed_gather",
+        "stop_gradient",
+    )
+)
+
+
+def _scalar_step_shape_1(
+    sym_shapes: list[tuple[SymDim, ...]], s: int
+) -> tuple[int, ...]:
+    sh = sym_shapes[s]
+    if _is_e_step(sh):
+        return (1, *_tail_shape(sh))
+    return tuple(int(d.factor) for d in sh)
+
+
+def _compute_scalar_live_elements(
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    steps_topo: tuple[int, ...],
+    required_steps: typing.Sequence[int],
+    external_steps: frozenset[int],
+) -> tuple[dict[int, set[int]], dict[tuple[int, int], int]]:
+    """Compute exact backward element-level liveness and per-element use counts.
+
+    Returns ``(live_elems, elem_uses)`` where ``live_elems[s]`` is the set of
+    flat element indices of step ``s`` that contribute to ``required_steps``,
+    and ``elem_uses[(s, k)]`` counts how many live consumer elements read
+    ``(s, k)`` (transparently accounting for view-op forwarding and multi-output
+    contractions).
+    """
+    topo_set = set(steps_topo)
+    live_elems: dict[int, set[int]] = {}
+    elem_uses: dict[tuple[int, int], int] = {}
+
+    def _mark(step_id: int, idx: int, weight: int = 1) -> None:
+        if step_id not in topo_set or step_id in external_steps:
+            return
+        s_set = live_elems.get(step_id)
+        if s_set is None:
+            s_set = set()
+            live_elems[step_id] = s_set
+        s_set.add(idx)
+        key = (step_id, idx)
+        elem_uses[key] = elem_uses.get(key, 0) + weight
+
+    for r in required_steps:
+        r_w = int(prod(_scalar_step_shape_1(sym_shapes, r)))
+        for k in range(r_w):
+            _mark(r, k, 1)
+
+    for s in reversed(steps_topo):
+        if s in external_steps:
+            continue
+        needed = live_elems.get(s)
+        if not needed:
+            continue
+        st = plan.steps[s]
+        node = st.node
+        op = node.op
+        a = node.attrs
+        out_sh = _scalar_step_shape_1(sym_shapes, s)
+
+        if op in ("reshape", "stop_gradient"):
+            ch = st.inputs[0]
+            for k in needed:
+                _mark(ch, k, elem_uses.get((s, k), 1))
+        elif op == "broadcast":
+            ch = st.inputs[0]
+            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+            b_axes = tuple(int(ax) for ax in a["axes"])
+            for k in needed:
+                oc = _unravel(k, out_sh)
+                cc = [oc[ax] for ax in b_axes]
+                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
+        elif op == "transpose":
+            ch = st.inputs[0]
+            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+            perm = tuple(int(ax) for ax in a["axes"])
+            inv = [0] * len(perm)
+            for out_ax, src_ax in enumerate(perm):
+                inv[src_ax] = out_ax
+            for k in needed:
+                oc = _unravel(k, out_sh)
+                cc = [oc[inv[src_ax]] for src_ax in range(len(ch_sh))]
+                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
+        elif op == "slice":
+            ch = st.inputs[0]
+            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+            ranges = a["ranges"]
+            for k in needed:
+                oc = _unravel(k, out_sh)
+                cc = [oc[ax] + int(ranges[ax][0]) for ax in range(len(ch_sh))]
+                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
+        elif op == "concat":
+            ax_c = int(a["axis"])
+            ch_list = st.inputs
+            ch_shapes = [_scalar_step_shape_1(sym_shapes, c) for c in ch_list]
+            for k in needed:
+                oc = _unravel(k, out_sh)
+                pos = oc[ax_c]
+                cursor = 0
+                for ch, csh in zip(ch_list, ch_shapes, strict=True):
+                    ext = csh[ax_c]
+                    if pos < cursor + ext:
+                        cc = list(oc)
+                        cc[ax_c] = pos - cursor
+                        _mark(ch, _ravel(cc, csh), elem_uses.get((s, k), 1))
+                        break
+                    cursor += ext
+        elif op in ("gather", "indexed_gather"):
+            ch = st.inputs[0]
+            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+            ax_g = int(a["axis"])
+            positions = tuple(int(p) for p in a["positions"])
+            for k in needed:
+                oc = _unravel(k, out_sh)
+                cc = list(oc)
+                cc[ax_g] = positions[oc[ax_g]] if positions else 0
+                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
+        elif op == "scatter_add":
+            ch = st.inputs[0]
+            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+            ax_s = int(a["axis"])
+            positions = tuple(int(p) for p in a["positions"])
+            ch_w = int(prod(ch_sh))
+            for ck in range(ch_w):
+                cc = _unravel(ck, ch_sh)
+                oc = list(cc)
+                oc[ax_s] = positions[cc[ax_s]]
+                ok = _ravel(oc, out_sh)
+                if ok in needed:
+                    _mark(ch, ck, 1)
+        elif op == "reduce":
+            ch = st.inputs[0]
+            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+            red_axes = {int(ax) for ax in a["axes"]}
+            ch_w = int(prod(ch_sh))
+            for ck in range(ch_w):
+                cc = _unravel(ck, ch_sh)
+                oc = [cc[ax] for ax in range(len(ch_sh)) if ax not in red_axes]
+                ok = _ravel(oc, out_sh)
+                if ok in needed:
+                    _mark(ch, ck, 1)
+        elif op == "einsum":
+            in0_s, in1_s = st.inputs
+            e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+            k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
+            m_dim = int(prod(out_sh))
+            # If this einsum can be outer-k streamed (m_dim <= 16 < k_dim), each
+            # input element is read once; otherwise each input feeds len(needed)
+            # outputs so keep input elements materialized.
+            in_weight = 1 if (m_dim <= 16 < k_dim) else max(2, len(needed))
+            for kk in range(k_dim):
+                _mark(e_in_s, kk, in_weight)
+        elif op == "runtime_indexed_select":
+            for ix in st.inputs[1:]:
+                _mark(ix, 0, len(needed))
+        elif op == "cubic_spline_1d":
+            _mark(st.inputs[0], 0, len(needed))
+        else:
+            # Elementwise ops (add, multiply, divide, unary, compare, where, cast, etc.).
+            for ch in st.inputs:
+                for k in needed:
+                    _mark(ch, k, 1)
+
+    return live_elems, elem_uses
+
+
+def _schedule_scalar_edge_topo(
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    steps_topo: tuple[int, ...],
+    *,
+    live_elems: typing.Mapping[int, set[int]] | None,
+    inline_steps: frozenset[int],
+    inline_elems: typing.Mapping[int, frozenset[int]] | None,
+    external_steps: frozenset[int],
+    immediate_sink_steps: frozenset[int] = frozenset(),
+) -> tuple[int, ...]:
+    """Reorder a scalar edge SSA subgraph to minimize peak live register width.
+
+    Uses a general min-live-width greedy topological scheduler:
+    - Zero-register view ops and fully-inlined ops emit as soon as ready.
+    - Active chains that reduce or hold live scalar count (``delta <= 0``) finish
+      greedily so independent narrow subgraphs collapse to scalars before wider
+      subgraphs allocate registers.
+    - Wide multi-element producers (``cubic_spline_1d``, ``einsum``,
+      ``runtime_indexed_select`` with >= 8 live scalars) are deferred until their
+      consumers' other dependencies are already scheduled, eliminating long live
+      ranges for derivative tables and projections.
+    """
+    active = [
+        s
+        for s in steps_topo
+        if s not in external_steps
+        and (live_elems is None or len(live_elems.get(s, ())) > 0)
+    ]
+    if len(active) <= 2:
+        return tuple(active)
+    active_set = set(active)
+    pos_in_topo = {s: idx for idx, s in enumerate(active)}
+
+    deps: dict[int, set[int]] = {s: set() for s in active}
+    users: dict[int, set[int]] = {s: set() for s in active}
+    for s in active:
+        for ch in plan.steps[s].inputs:
+            if ch in active_set:
+                deps[s].add(ch)
+                users[ch].add(s)
+
+    def _mat_width(s: int) -> int:
+        op = plan.steps[s].node.op
+        if op in _SCALAR_VIEW_OPS or s in inline_steps:
+            return 0
+        if live_elems is not None:
+            lset = live_elems.get(s, set())
+            if inline_elems and s in inline_elems:
+                return len(lset - inline_elems[s])
+            return len(lset)
+        return int(prod(_scalar_step_shape_1(sym_shapes, s)))
+
+    mat_w = {s: _mat_width(s) for s in active}
+
+    # For wide producers (cubic_spline_1d / einsum / runtime_indexed_select),
+    # find their effective non-view consumers so we can defer emitting them until
+    # all other dependencies of those consumers are already scheduled.
+    wide_defer_ops = frozenset(("cubic_spline_1d", "einsum", "runtime_indexed_select"))
+    eff_consumers: dict[int, set[int]] = {}
+    for s in active:
+        if plan.steps[s].node.op in wide_defer_ops and mat_w[s] >= 8:
+            seen_c: set[int] = set()
+            real_c: set[int] = set()
+            stk = list(users[s])
+            while stk:
+                u = stk.pop()
+                if u in seen_c:
+                    continue
+                seen_c.add(u)
+                if plan.steps[u].node.op in _SCALAR_VIEW_OPS or u in inline_steps:
+                    stk.extend(users[u])
+                else:
+                    real_c.add(u)
+            if real_c:
+                eff_consumers[s] = real_c
+
+    unmet = {s: len(deps[s]) for s in active}
+    rem_users = {
+        s: len(users[s])
+        - (1 if s in immediate_sink_steps and len(users[s]) == 0 else 0)
+        for s in active
+    }
+    scheduled: set[int] = set()
+    ready = [s for s in active if unmet[s] == 0]
+    order: list[int] = []
+
+    while ready:
+        best_idx = 0
+        best_key: tuple[int, int, int, int] | None = None
+        for idx, s in enumerate(ready):
+            op = plan.steps[s].node.op
+            w_s = mat_w[s]
+            if op in _SCALAR_VIEW_OPS:
+                key = (-20000, 0, 0, pos_in_topo[s])
+            elif w_s == 0:
+                key = (-15000, 0, 0, pos_in_topo[s])
+            else:
+                freed = sum(mat_w[d] for d in deps[s] if rem_users[d] == 1)
+                # Steps feeding ONLY immediate sinks are flushed right after
+                # emission, so their output registers die immediately.
+                eff_out = (
+                    0 if (s in immediate_sink_steps and len(users[s]) == 0) else w_s
+                )
+                delta = eff_out - freed
+                defer = 0
+                if s in eff_consumers:
+                    # Check if any consumer still has other unscheduled deps.
+                    for c in eff_consumers[s]:
+                        if any(
+                            cd != s and cd not in scheduled and cd in active_set
+                            for cd in deps[c]
+                        ):
+                            defer = 2
+                            break
+                if defer == 0 and delta > 0:
+                    defer = 1
+                key = (defer, delta, w_s, pos_in_topo[s])
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx
+
+        chosen = ready.pop(best_idx)
+        scheduled.add(chosen)
+        order.append(chosen)
+        for d in deps[chosen]:
+            rem_users[d] -= 1
+        for u in users[chosen]:
+            unmet[u] -= 1
+            if unmet[u] == 0:
+                ready.append(u)
+
+    return tuple(order)
+
+
 def _emit_scalar_edge_subgraph(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
@@ -824,12 +1135,22 @@ def _emit_scalar_edge_subgraph(
     static_offsets: typing.Mapping[int, int],
     var_prefix: str,
     inline_steps: frozenset[int] = frozenset(),
+    required_steps: typing.Sequence[int] | None = None,
+    inline_elems: typing.Mapping[int, frozenset[int]] | None = None,
+    live_elems_override: typing.Mapping[int, set[int]] | None = None,
+    incremental_sinks: typing.Sequence[tuple[int, int, str]] | None = None,
 ) -> tuple[list[str], dict[int, list[str]]]:
     """Emit SSA FP32 scalar C++ statements for a pure per-edge TensorIR subgraph.
 
     View ops (``reshape``, ``broadcast``, ``transpose``, ``slice``, ``concat``,
     ``gather``, ``stop_gradient``) resolve purely at compile time with zero
     emitted statements or register copies.
+
+    When ``required_steps`` (or ``live_elems_override``) is provided, performs
+    exact element-level dead-code pruning and register-pressure-minimizing
+    topological scheduling. When ``incremental_sinks`` is provided, flushes
+    each ``(payload_step, elem_idx, stmt_template)`` accumulation statement as
+    soon as its last materialized producer step is emitted.
     """
     stmts: list[str] = []
     exprs: dict[int, list[str]] = {
@@ -841,9 +1162,156 @@ def _emit_scalar_edge_subgraph(
         exprs[src_type_e_step] = ["tj"]
     for k_s, v_exprs in extra_inputs.items():
         exprs[k_s] = list(v_exprs)
+    external_steps = frozenset(exprs.keys())
     spline_lookup_cache: dict[
         tuple[str, int, int, str, str, int], tuple[str, str, str]
     ] = {}
+
+    live_elems: dict[int, set[int]] | None = None
+    if live_elems_override is not None:
+        live_elems = {k: set(v) for k, v in live_elems_override.items()}
+    elif required_steps is not None:
+        live_elems, _ = _compute_scalar_live_elements(
+            plan, sym_shapes, steps_topo, required_steps, external_steps
+        )
+
+    def _is_elem_inline(s: int, k: int) -> bool:
+        if s in inline_steps:
+            return True
+        if inline_elems is not None:
+            iset = inline_elems.get(s)
+            if iset is not None and k in iset:
+                return True
+        return False
+
+    # Trace materialized producer dependencies for incremental scatter sinks so
+    # each scatter channel flushes as soon as its own producers complete.
+    sink_mat_deps: list[set[int]] = []
+    sink_trigger_map: dict[int, list[int]] = {}
+    sink_emitted: list[bool] = []
+    immediate_sink_steps: set[int] = set()
+    topo_set_orig = set(steps_topo)
+    if incremental_sinks:
+        mat_dep_cache: dict[tuple[int, int], frozenset[int]] = {}
+
+        def _get_mat_deps(step_id: int, elem_k: int) -> frozenset[int]:
+            key = (step_id, elem_k)
+            cached = mat_dep_cache.get(key)
+            if cached is not None:
+                return cached
+            if step_id not in topo_set_orig or step_id in external_steps:
+                res_d: frozenset[int] = frozenset()
+                mat_dep_cache[key] = res_d
+                return res_d
+            st = plan.steps[step_id]
+            op = st.node.op
+            a = st.node.attrs
+            out_sh = _scalar_step_shape_1(sym_shapes, step_id)
+            if op in ("reshape", "stop_gradient"):
+                res_d = _get_mat_deps(st.inputs[0], elem_k)
+            elif op == "broadcast":
+                ch = st.inputs[0]
+                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+                b_axes = tuple(int(ax) for ax in a["axes"])
+                oc = _unravel(elem_k, out_sh)
+                res_d = _get_mat_deps(ch, _ravel([oc[ax] for ax in b_axes], ch_sh))
+            elif op == "transpose":
+                ch = st.inputs[0]
+                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+                perm = tuple(int(ax) for ax in a["axes"])
+                inv = [0] * len(perm)
+                for out_ax, src_ax in enumerate(perm):
+                    inv[src_ax] = out_ax
+                oc = _unravel(elem_k, out_sh)
+                res_d = _get_mat_deps(
+                    ch, _ravel([oc[inv[sa]] for sa in range(len(ch_sh))], ch_sh)
+                )
+            elif op == "slice":
+                ch = st.inputs[0]
+                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+                ranges = a["ranges"]
+                oc = _unravel(elem_k, out_sh)
+                res_d = _get_mat_deps(
+                    ch,
+                    _ravel(
+                        [oc[ax] + int(ranges[ax][0]) for ax in range(len(ch_sh))],
+                        ch_sh,
+                    ),
+                )
+            elif op == "concat":
+                ax_c = int(a["axis"])
+                oc = _unravel(elem_k, out_sh)
+                pos = oc[ax_c]
+                cursor = 0
+                res_d = frozenset()
+                for ch in st.inputs:
+                    csh = _scalar_step_shape_1(sym_shapes, ch)
+                    ext = csh[ax_c]
+                    if pos < cursor + ext:
+                        cc = list(oc)
+                        cc[ax_c] = pos - cursor
+                        res_d = _get_mat_deps(ch, _ravel(cc, csh))
+                        break
+                    cursor += ext
+            elif op in ("gather", "indexed_gather"):
+                ch = st.inputs[0]
+                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
+                ax_g = int(a["axis"])
+                positions = tuple(int(p) for p in a["positions"])
+                oc = _unravel(elem_k, out_sh)
+                cc = list(oc)
+                cc[ax_g] = positions[oc[ax_g]] if positions else 0
+                res_d = _get_mat_deps(ch, _ravel(cc, ch_sh))
+            elif _is_elem_inline(step_id, elem_k):
+                if op == "einsum":
+                    in0_s, in1_s = st.inputs
+                    e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+                    k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
+                    u_deps: set[int] = set()
+                    for kk in range(k_dim):
+                        u_deps.update(_get_mat_deps(e_in_s, kk))
+                    res_d = frozenset(u_deps)
+                elif op == "runtime_indexed_select":
+                    u_deps = set()
+                    for ix in st.inputs[1:]:
+                        u_deps.update(_get_mat_deps(ix, 0))
+                    res_d = frozenset(u_deps)
+                elif op == "cubic_spline_1d":
+                    res_d = _get_mat_deps(st.inputs[0], 0)
+                else:
+                    u_deps = set()
+                    for ch in st.inputs:
+                        u_deps.update(_get_mat_deps(ch, elem_k))
+                    res_d = frozenset(u_deps)
+            else:
+                res_d = frozenset((step_id,))
+            mat_dep_cache[key] = res_d
+            return res_d
+
+        for s_idx, (p_step, p_k, _tmpl) in enumerate(incremental_sinks):
+            d_set = set(_get_mat_deps(p_step, p_k))
+            sink_mat_deps.append(d_set)
+            sink_emitted.append(False)
+            for ds in d_set:
+                sink_trigger_map.setdefault(ds, []).append(s_idx)
+                immediate_sink_steps.add(ds)
+
+    if live_elems is not None:
+        ordered_topo = _schedule_scalar_edge_topo(
+            plan,
+            sym_shapes,
+            steps_topo,
+            live_elems=live_elems,
+            inline_steps=inline_steps,
+            inline_elems=inline_elems,
+            external_steps=external_steps,
+            immediate_sink_steps=frozenset(immediate_sink_steps),
+        )
+    else:
+        ordered_topo = steps_topo
+
+    emitted_real: set[int] = set()
+    emitted_inline_setup: set[int] = set()
 
     def _get_exprs(s: int) -> list[str]:
         if s in exprs:
@@ -898,13 +1366,194 @@ def _emit_scalar_edge_subgraph(
         return out_s
 
     def _full_shape_1(s: int) -> tuple[int, ...]:
-        sh = sym_shapes[s]
-        if _is_e_step(sh):
-            return (1, *_tail_shape(sh))
-        return tuple(int(d.factor) for d in sh)
+        return _scalar_step_shape_1(sym_shapes, s)
 
-    for s in steps_topo:
+    def _resolve_elem_expr(step_id: int, elem_k: int) -> str:
+        """Lazily resolve a single element expression through views and inlined ops."""
+        if step_id in exprs:
+            return exprs[step_id][elem_k]
+        if _is_static_step(sym_shapes[step_id]):
+            return _get_exprs(step_id)[elem_k]
+        st = plan.steps[step_id]
+        op = st.node.op
+        a = st.node.attrs
+        out_sh = _full_shape_1(step_id)
+        dt = st.node.spec.dtype
+        zero_lit = "0.0" if dt == "float64" else "0.0f"
+        if op in ("reshape", "stop_gradient"):
+            return _resolve_elem_expr(st.inputs[0], elem_k)
+        if op == "broadcast":
+            ch = st.inputs[0]
+            ch_sh = _full_shape_1(ch)
+            b_axes = tuple(int(ax) for ax in a["axes"])
+            oc = _unravel(elem_k, out_sh)
+            return _resolve_elem_expr(ch, _ravel([oc[ax] for ax in b_axes], ch_sh))
+        if op == "transpose":
+            ch = st.inputs[0]
+            ch_sh = _full_shape_1(ch)
+            perm = tuple(int(ax) for ax in a["axes"])
+            inv = [0] * len(perm)
+            for out_ax, src_ax in enumerate(perm):
+                inv[src_ax] = out_ax
+            oc = _unravel(elem_k, out_sh)
+            return _resolve_elem_expr(
+                ch, _ravel([oc[inv[sa]] for sa in range(len(ch_sh))], ch_sh)
+            )
+        if op == "slice":
+            ch = st.inputs[0]
+            ch_sh = _full_shape_1(ch)
+            ranges = a["ranges"]
+            oc = _unravel(elem_k, out_sh)
+            return _resolve_elem_expr(
+                ch,
+                _ravel(
+                    [oc[ax] + int(ranges[ax][0]) for ax in range(len(ch_sh))], ch_sh
+                ),
+            )
+        if op == "concat":
+            ax_c = int(a["axis"])
+            oc = _unravel(elem_k, out_sh)
+            pos = oc[ax_c]
+            cursor = 0
+            for ch in st.inputs:
+                csh = _full_shape_1(ch)
+                ext = csh[ax_c]
+                if pos < cursor + ext:
+                    cc = list(oc)
+                    cc[ax_c] = pos - cursor
+                    return _resolve_elem_expr(ch, _ravel(cc, csh))
+                cursor += ext
+            return zero_lit
+        if op in ("gather", "indexed_gather"):
+            ch = st.inputs[0]
+            ch_sh = _full_shape_1(ch)
+            ax_g = int(a["axis"])
+            positions = tuple(int(p) for p in a["positions"])
+            oc = _unravel(elem_k, out_sh)
+            cc = list(oc)
+            cc[ax_g] = positions[oc[ax_g]] if positions else 0
+            return _resolve_elem_expr(ch, _ravel(cc, ch_sh))
+        if op == "multiply":
+            a_k = _resolve_elem_expr(st.inputs[0], elem_k)
+            b_k = _resolve_elem_expr(st.inputs[1], elem_k)
+            if a_k in ("0.0f", "0.0") or b_k in ("0.0f", "0.0"):
+                return zero_lit
+            if a_k in ("1.0f", "1.0"):
+                return b_k
+            if b_k in ("1.0f", "1.0"):
+                return a_k
+            return f"(({a_k}) * ({b_k}))"
+        if op == "add":
+            coeffs = a["coefficients"]
+            lit_fn = _f64_lit if dt == "float64" else _f32_lit
+            terms_k: list[str] = []
+            for ch, cf in zip(st.inputs, coeffs, strict=True):
+                ck_e = _resolve_elem_expr(ch, elem_k)
+                if cf == (0, 1) or ck_e in ("0.0f", "0.0"):
+                    continue
+                if cf == (1, 1):
+                    terms_k.append(f"({ck_e})")
+                elif cf == (-1, 1):
+                    terms_k.append(f"(-({ck_e}))")
+                else:
+                    terms_k.append(f"({lit_fn(float(Fraction(*cf)))} * ({ck_e}))")
+            if not terms_k:
+                return zero_lit
+            if (
+                len(terms_k) == 1
+                and terms_k[0].startswith("(")
+                and not terms_k[0].startswith("(-")
+            ):
+                return terms_k[0][1:-1]
+            return f"({' + '.join(terms_k)})"
+        if op == "runtime_indexed_select":
+            tab_s = st.inputs[0]
+            idx_steps = st.inputs[1:]
+            if tab_s in uniform_constants:
+                fv = _uniform_val_to_float(uniform_constants[tab_s])
+                return _f64_lit(fv) if dt == "float64" else _f32_lit(fv)
+            tab_sh = tuple(int(d.factor) for d in sym_shapes[tab_s])
+            ctype = (
+                "int64_t"
+                if dt == "int64"
+                else (
+                    "double"
+                    if dt == "float64"
+                    else ("bool" if dt == "bool" else "float")
+                )
+            )
+            off = _resolve_static_offset(plan, static_offsets, tab_s)
+            if off is not None:
+                row_expr = f"({_resolve_elem_expr(idx_steps[0], 0)})"
+                for ax_i in range(1, len(idx_steps)):
+                    dim_k = int(tab_sh[ax_i])
+                    row_expr = f"({row_expr} * {dim_k}LL + ({_resolve_elem_expr(idx_steps[ax_i], 0)}))"
+                out_w_sel = int(prod(out_sh))
+                return f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + ({row_expr}) * {out_w_sel}LL + {elem_k}LL)"
+            tail_sh = tab_sh[len(idx_steps) :]
+            lead_exprs = [f"({_resolve_elem_expr(ix, 0)})" for ix in idx_steps]
+            tail_c = [f"{c}LL" for c in _unravel(elem_k, tail_sh)] if tail_sh else []
+            root_off, flat_idx = _resolve_static_view_flat_index(
+                plan, sym_shapes, static_offsets, tab_s, lead_exprs + tail_c
+            )
+            return f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {root_off}ULL) + ({flat_idx}))"
+        if op == "einsum":
+            labels = tuple(tuple(int(x) for x in lbl) for lbl in a["labels"])
+            out_lbl = tuple(int(x) for x in a["output"])
+            coef = a.get("coefficient", (1, 1))
+            in0_s, in1_s = st.inputs
+            if _is_e_step(sym_shapes[in0_s]) and _is_static_step(sym_shapes[in1_s]):
+                e_in_s, w_in_s = in0_s, in1_s
+                e_lbl, w_lbl = labels[0], labels[1]
+            else:
+                e_in_s, w_in_s = in1_s, in0_s
+                e_lbl, w_lbl = labels[1], labels[0]
+            w_off = _resolve_static_offset(plan, static_offsets, w_in_s)
+            assert w_off is not None
+            k_dim = int(prod(_full_shape_1(e_in_s)))
+            m_dim = int(prod(out_sh))
+            w_is_km = w_lbl[0] == e_lbl[1] and w_lbl[1] == out_lbl[1]
+            w_ptr = f"{var_prefix}_{step_id}_w"
+            if step_id not in emitted_inline_setup:
+                emitted_inline_setup.add(step_id)
+                stmts.append(
+                    f"const float* {w_ptr} = reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
+                )
+            acc_e = "0.0f"
+            for kk in range(k_dim):
+                ek = _resolve_elem_expr(e_in_s, kk)
+                w_idx_k = kk * m_dim + elem_k if w_is_km else elem_k * k_dim + kk
+                acc_e = f"fmaf(({ek}), __ldg({w_ptr} + {w_idx_k}), {acc_e})"
+            coef_f = float(Fraction(*coef))
+            if coef_f != 1.0:
+                acc_e = f"(({acc_e}) * {_f32_lit(coef_f)})"
+            return acc_e
+        raise KeyError(f"cannot lazily resolve non-inlined step {step_id} ({op})")
+
+    def _flush_ready_sinks(just_emitted: int | None) -> None:
+        if not incremental_sinks:
+            return
+        cand_indices = (
+            range(len(incremental_sinks))
+            if just_emitted is None
+            else sink_trigger_map.get(just_emitted, ())
+        )
+        for s_idx in cand_indices:
+            if sink_emitted[s_idx]:
+                continue
+            if sink_mat_deps[s_idx].issubset(emitted_real):
+                sink_emitted[s_idx] = True
+                p_step, p_k, tmpl = incremental_sinks[s_idx]
+                e_str = _resolve_elem_expr(p_step, p_k)
+                stmts.append(tmpl.format(expr=e_str))
+
+    _flush_ready_sinks(None)
+
+    for s in ordered_topo:
         if s in exprs:
+            continue
+        needed = live_elems.get(s) if live_elems is not None else None
+        if live_elems is not None and not needed:
             continue
         st = plan.steps[s]
         node = st.node
@@ -933,11 +1582,11 @@ def _emit_scalar_edge_subgraph(
             b_axes = tuple(int(ax) for ax in a["axes"])
             res: list[str] = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 oc = _unravel(k, out_sh)
-                if _is_e_step(sym_shapes[ch]):
-                    cc = [oc[ax] for ax in b_axes]
-                else:
-                    cc = [oc[ax] for ax in b_axes]
+                cc = [oc[ax] for ax in b_axes]
                 res.append(ch_e[_ravel(cc, ch_sh)])
             exprs[s] = res
             continue
@@ -952,6 +1601,9 @@ def _emit_scalar_edge_subgraph(
                 inv[src_ax] = out_ax
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 oc = _unravel(k, out_sh)
                 cc = [oc[inv[src_ax]] for src_ax in range(len(ch_sh))]
                 res.append(ch_e[_ravel(cc, ch_sh)])
@@ -965,6 +1617,9 @@ def _emit_scalar_edge_subgraph(
             ranges = a["ranges"]
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 oc = _unravel(k, out_sh)
                 cc = [oc[ax] + int(ranges[ax][0]) for ax in range(len(ch_sh))]
                 res.append(ch_e[_ravel(cc, ch_sh)])
@@ -974,17 +1629,24 @@ def _emit_scalar_edge_subgraph(
         if op == "concat":
             ax_c = int(a["axis"])
             ch_list = st.inputs
-            ch_exprs = [_get_exprs(c) for c in ch_list]
             ch_shapes = [_full_shape_1(c) for c in ch_list]
+            ch_exprs: list[list[str] | None] = [None] * len(ch_list)
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 oc = _unravel(k, out_sh)
                 pos = oc[ax_c]
                 cursor = 0
                 chosen = "0.0f"
-                for ce, csh in zip(ch_exprs, ch_shapes, strict=True):
+                for ci, (c_id, csh) in enumerate(zip(ch_list, ch_shapes, strict=True)):
                     ext = csh[ax_c]
                     if pos < cursor + ext:
+                        ce = ch_exprs[ci]
+                        if ce is None:
+                            ce = _get_exprs(c_id)
+                            ch_exprs[ci] = ce
                         cc = list(oc)
                         cc[ax_c] = pos - cursor
                         chosen = ce[_ravel(cc, csh)]
@@ -1002,6 +1664,9 @@ def _emit_scalar_edge_subgraph(
             positions = tuple(int(p) for p in a["positions"])
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 oc = _unravel(k, out_sh)
                 cc = list(oc)
                 cc[ax_g] = positions[oc[ax_g]] if positions else 0
@@ -1022,12 +1687,17 @@ def _emit_scalar_edge_subgraph(
                 dst_p = positions[cc[ax_s]]
                 oc = list(cc)
                 oc[ax_s] = dst_p
+                ok = _ravel(oc, out_sh)
+                if needed is not None and ok not in needed:
+                    continue
                 v_e = ch_e[ck]
                 if v_e != "0.0f":
-                    buckets[_ravel(oc, out_sh)].append(v_e)
+                    buckets[ok].append(v_e)
             res = []
             for k, terms in enumerate(buckets):
-                if not terms:
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                elif not terms:
                     res.append("0.0f")
                 elif len(terms) == 1:
                     res.append(terms[0])
@@ -1036,6 +1706,8 @@ def _emit_scalar_edge_subgraph(
                     stmts.append(f"const float {vn} = {' + '.join(terms)};")
                     res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "runtime_indexed_select":
@@ -1045,6 +1717,8 @@ def _emit_scalar_edge_subgraph(
                 fv = _uniform_val_to_float(uniform_constants[tab_s])
                 lit = _f64_lit(fv) if dt == "float64" else _f32_lit(fv)
                 exprs[s] = [lit] * out_w
+                emitted_real.add(s)
+                _flush_ready_sinks(s)
                 continue
             tab_sh = tuple(int(d.factor) for d in sym_shapes[tab_s])
             sel_axes = tuple(int(ax) for ax in a.get("axes", (0,)))
@@ -1064,8 +1738,11 @@ def _emit_scalar_edge_subgraph(
                 stmts.append(f"const int64_t {row_var} = ({row_expr}) * {out_w}LL;")
                 res = []
                 for k in range(out_w):
+                    if needed is not None and k not in needed:
+                        res.append(zero_lit)
+                        continue
                     ld_expr = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {row_var} + {k}LL)"
-                    if s in inline_steps:
+                    if _is_elem_inline(s, k):
                         res.append(ld_expr)
                     else:
                         vn = f"{var_prefix}_{s}_{k}"
@@ -1077,18 +1754,23 @@ def _emit_scalar_edge_subgraph(
                 lead_exprs = [f"({_get_exprs(ix)[0]})" for ix in idx_steps]
                 res = []
                 for k in range(out_w):
+                    if needed is not None and k not in needed:
+                        res.append(zero_lit)
+                        continue
                     tail_c = [f"{c}LL" for c in _unravel(k, tail_sh)] if tail_sh else []
                     root_off, flat_idx = _resolve_static_view_flat_index(
                         plan, sym_shapes, static_offsets, tab_s, lead_exprs + tail_c
                     )
                     ld_expr = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {root_off}ULL) + ({flat_idx}))"
-                    if s in inline_steps:
+                    if _is_elem_inline(s, k):
                         res.append(ld_expr)
                     else:
                         vn = f"{var_prefix}_{s}_{k}"
                         stmts.append(f"const {ctype} {vn} = {ld_expr};")
                         res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "cubic_spline_1d":
@@ -1143,19 +1825,36 @@ def _emit_scalar_edge_subgraph(
                 )
             res = []
             for k in range(out_w):
-                cv = f"{var_prefix}_{s}_c{k}"
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float4 {cv} = __ldg({base_v} + {k}LL);")
-                if deriv == 0:
-                    stmts.append(
-                        f"const float {vn} = fmaf({dt_v}, fmaf({dt_v}, fmaf({dt_v}, {cv}.w, {cv}.z), {cv}.y), {cv}.x);"
-                    )
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
+                if _is_elem_inline(s, k):
+                    if deriv == 0:
+                        res.append(
+                            f"([&]() {{ const float4 _c = __ldg({base_v} + {k}LL); "
+                            f"return fmaf({dt_v}, fmaf({dt_v}, fmaf({dt_v}, _c.w, _c.z), _c.y), _c.x); }}())"
+                        )
+                    else:
+                        res.append(
+                            f"([&]() {{ const float4 _c = __ldg({base_v} + {k}LL); "
+                            f"return ({inb_v} ? fmaf({dt_v}, fmaf(3.0f * _c.w, {dt_v}, 2.0f * _c.z), _c.y) * {inv_step_f} : 0.0f); }}())"
+                        )
                 else:
-                    stmts.append(
-                        f"const float {vn} = ({inb_v} ? fmaf({dt_v}, fmaf(3.0f * {cv}.w, {dt_v}, 2.0f * {cv}.z), {cv}.y) * {inv_step_f} : 0.0f);"
-                    )
-                res.append(vn)
+                    cv = f"{var_prefix}_{s}_c{k}"
+                    vn = f"{var_prefix}_{s}_{k}"
+                    stmts.append(f"const float4 {cv} = __ldg({base_v} + {k}LL);")
+                    if deriv == 0:
+                        stmts.append(
+                            f"const float {vn} = fmaf({dt_v}, fmaf({dt_v}, fmaf({dt_v}, {cv}.w, {cv}.z), {cv}.y), {cv}.x);"
+                        )
+                    else:
+                        stmts.append(
+                            f"const float {vn} = ({inb_v} ? fmaf({dt_v}, fmaf(3.0f * {cv}.w, {dt_v}, 2.0f * {cv}.z), {cv}.y) * {inv_step_f} : 0.0f);"
+                        )
+                    res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "einsum":
@@ -1188,35 +1887,84 @@ def _emit_scalar_edge_subgraph(
             assert w_is_km or (w_lbl[0] == out_lbl[1] and w_lbl[1] == e_lbl[1]), (
                 f"unsupported einsum labels {labels} -> {out_lbl}"
             )
-            in_arr = f"{var_prefix}_{s}_in"
-            out_arr = f"{var_prefix}_{s}_out"
             w_ptr = f"{var_prefix}_{s}_w"
-            in_init = ", ".join(e_exprs)
-            stmts.append(f"const float {in_arr}[{k_dim}] = {{{in_init}}};")
-            stmts.append(
-                f"const float* {w_ptr} = reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
-            )
-            stmts.append(f"float {out_arr}[{m_dim}];")
-            w_idx = f"kk * {m_dim} + mm" if w_is_km else f"mm * {k_dim} + kk"
             coef_f = float(Fraction(*coef))
-            scale_expr = f"acc * {_f32_lit(coef_f)}" if coef_f != 1.0 else "acc"
-            # Fully unroll small outer loops (always for m_dim <= 16, and in
-            # forward kernels up to m_dim <= 32) so nvcc promotes out_arr[m_dim]
-            # into registers instead of spilling to a local-memory stack frame.
-            outer_unroll = (
-                "#pragma unroll\n  "
-                if (m_dim <= 16 or (var_prefix == "df" and m_dim <= 32))
-                else ""
-            )
-            stmts.append(
-                f"{outer_unroll}for (int mm = 0; mm < {m_dim}; ++mm) {{\n"
-                f"    float acc = 0.0f;\n"
-                f"    #pragma unroll\n"
-                f"    for (int kk = 0; kk < {k_dim}; ++kk) acc = fmaf({in_arr}[kk], __ldg({w_ptr} + {w_idx}), acc);\n"
-                f"    {out_arr}[mm] = {scale_expr};\n"
-                f"  }}"
-            )
-            exprs[s] = [f"{out_arr}[{k}]" for k in range(m_dim)]
+            if s in inline_steps and k_dim <= 32:
+                # Single-use elementwise streaming: compute each live output m
+                # on demand directly at its consumer with zero output array and
+                # zero local-memory stack frame.
+                if s not in emitted_inline_setup:
+                    emitted_inline_setup.add(s)
+                    stmts.append(
+                        f"const float* {w_ptr} = reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
+                    )
+                res = []
+                for mm in range(m_dim):
+                    if needed is not None and mm not in needed:
+                        res.append(zero_lit)
+                        continue
+                    acc_e = "0.0f"
+                    for kk in range(k_dim):
+                        w_idx_k = kk * m_dim + mm if w_is_km else mm * k_dim + kk
+                        acc_e = f"fmaf(({e_exprs[kk]}), __ldg({w_ptr} + {w_idx_k}), {acc_e})"
+                    if coef_f != 1.0:
+                        acc_e = f"(({acc_e}) * {_f32_lit(coef_f)})"
+                    res.append(acc_e)
+                exprs[s] = res
+            elif m_dim <= 16 < k_dim:
+                # Outer-k streaming accumulation: evaluates each input expression
+                # once in a single register and updates the compact register
+                # accumulator array out_arr[m_dim], eliminating wide input
+                # arrays and local-memory stack frames.
+                out_arr = f"{var_prefix}_{s}_out"
+                stmts.append(
+                    f"const float* {w_ptr} = reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
+                )
+                stmts.append(f"float {out_arr}[{m_dim}] = {{}};")
+                for kk in range(k_dim):
+                    w_idx_kk = (
+                        f"{kk} * {m_dim} + _m" if w_is_km else f"_m * {k_dim} + {kk}"
+                    )
+                    stmts.append(
+                        f"{{ const float _ek = ({e_exprs[kk]}); "
+                        f"for (int _m = 0; _m < {m_dim}; ++_m) "
+                        f"{out_arr}[_m] = fmaf(_ek, __ldg({w_ptr} + {w_idx_kk}), {out_arr}[_m]); }}"
+                    )
+                if coef_f != 1.0:
+                    stmts.append(
+                        f"#pragma unroll\n  for (int _m = 0; _m < {m_dim}; ++_m) {out_arr}[_m] *= {_f32_lit(coef_f)};"
+                    )
+                exprs[s] = [f"{out_arr}[{k}]" for k in range(m_dim)]
+            else:
+                in_arr = f"{var_prefix}_{s}_in"
+                out_arr = f"{var_prefix}_{s}_out"
+                in_init = ", ".join(e_exprs)
+                stmts.append(f"const float {in_arr}[{k_dim}] = {{{in_init}}};")
+                stmts.append(
+                    f"const float* {w_ptr} = reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
+                )
+                stmts.append(f"float {out_arr}[{m_dim}];")
+                w_idx = f"kk * {m_dim} + mm" if w_is_km else f"mm * {k_dim} + kk"
+                scale_expr = f"acc * {_f32_lit(coef_f)}" if coef_f != 1.0 else "acc"
+                # Fully unroll small outer loops (always for m_dim <= 16, and in
+                # forward kernels up to m_dim <= 32) so nvcc promotes out_arr[m_dim]
+                # into registers instead of spilling to a local-memory stack frame.
+                outer_unroll = (
+                    "#pragma unroll\n  "
+                    if (m_dim <= 16 or (var_prefix == "df" and m_dim <= 32))
+                    else ""
+                )
+                stmts.append(
+                    f"{outer_unroll}for (int mm = 0; mm < {m_dim}; ++mm) {{\n"
+                    f"    float acc = 0.0f;\n"
+                    f"    #pragma unroll\n"
+                    f"    for (int kk = 0; kk < {k_dim}; ++kk) acc = fmaf({in_arr}[kk], __ldg({w_ptr} + {w_idx}), acc);\n"
+                    f"    {out_arr}[mm] = {scale_expr};\n"
+                    f"  }}"
+                )
+                exprs[s] = [f"{out_arr}[{k}]" for k in range(m_dim)]
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "reduce":
@@ -1229,28 +1977,50 @@ def _emit_scalar_edge_subgraph(
             for ck in range(ch_w):
                 cc = _unravel(ck, ch_sh)
                 oc = [cc[ax] for ax in range(len(ch_sh)) if ax not in red_axes]
+                ok = _ravel(oc, out_sh)
+                if needed is not None and ok not in needed:
+                    continue
                 v_e = ch_e[ck]
                 if v_e != "0.0f":
-                    buckets[_ravel(oc, out_sh)].append(v_e)
+                    buckets[ok].append(v_e)
             res = []
             for k, terms in enumerate(buckets):
-                if not terms:
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                elif not terms:
                     res.append("0.0f")
                 elif len(terms) == 1:
                     res.append(terms[0])
+                elif len(terms) > 8:
+                    # Emit sequential accumulation statements for wide reductions
+                    # so nvcc evaluates inlined producer terms one at a time and
+                    # reuses a single temporary register across the reduction.
+                    vn = f"{var_prefix}_{s}_{k}"
+                    stmts.append(f"float {vn} = 0.0f;")
+                    for t_e in terms:
+                        stmts.append(f"{vn} += ({t_e});")
+                    res.append(vn)
                 else:
                     vn = f"{var_prefix}_{s}_{k}"
                     stmts.append(f"const float {vn} = {' + '.join(terms)};")
                     res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "add":
-            ch_exprs = [_get_exprs(c) for c in st.inputs]
             coeffs = a["coefficients"]
+            ch_exprs = [
+                (_get_exprs(c) if cf != (0, 1) else [])
+                for c, cf in zip(st.inputs, coeffs, strict=True)
+            ]
             lit_fn = _f64_lit if dt == "float64" else _f32_lit
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 terms_k: list[str] = []
                 for ce, cf in zip(ch_exprs, coeffs, strict=True):
                     if cf == (0, 1) or ce[k] in ("0.0f", "0.0"):
@@ -1269,19 +2039,24 @@ def _emit_scalar_edge_subgraph(
                     and not terms_k[0].startswith("(-")
                 ):
                     res.append(terms_k[0][1:-1])
-                elif s in inline_steps:
+                elif _is_elem_inline(s, k):
                     res.append(f"({' + '.join(terms_k)})")
                 else:
                     vn = f"{var_prefix}_{s}_{k}"
                     stmts.append(f"const {ctype} {vn} = {' + '.join(terms_k)};")
                     res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "multiply":
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 a_k, b_k = e0[k], e1[k]
                 if a_k in ("0.0f", "0.0") or b_k in ("0.0f", "0.0"):
                     res.append(zero_lit)
@@ -1289,13 +2064,15 @@ def _emit_scalar_edge_subgraph(
                     res.append(b_k)
                 elif b_k in ("1.0f", "1.0"):
                     res.append(a_k)
-                elif s in inline_steps:
+                elif _is_elem_inline(s, k):
                     res.append(f"(({a_k}) * ({b_k}))")
                 else:
                     vn = f"{var_prefix}_{s}_{k}"
                     stmts.append(f"const {ctype} {vn} = ({a_k}) * ({b_k});")
                     res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "divide":
@@ -1346,7 +2123,9 @@ def _emit_scalar_edge_subgraph(
                     )
             res = []
             for k in range(out_w):
-                if e0[k] in ("0.0f", "0.0"):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                elif e0[k] in ("0.0f", "0.0"):
                     res.append(zero_lit)
                 elif denom_const_f is not None:
                     vn = f"{var_prefix}_{s}_{k}"
@@ -1373,16 +2152,23 @@ def _emit_scalar_edge_subgraph(
                     stmts.append(f"const float {vn} = gqc_safe_div({e0[k]}, {e1[k]});")
                     res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "sqrt":
             e0 = _get_exprs(st.inputs[0])
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const float {vn} = sqrtf({e0[k]});")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "power":
@@ -1390,7 +2176,9 @@ def _emit_scalar_edge_subgraph(
             exp_val = float(Fraction(*a["exponent"]))
             res = []
             for k in range(out_w):
-                if exp_val == 0.0:
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                elif exp_val == 0.0:
                     res.append("1.0f")
                 elif exp_val == 1.0:
                     res.append(e0[k])
@@ -1413,6 +2201,8 @@ def _emit_scalar_edge_subgraph(
                     )
                     res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op in ("tanh", "exp", "expm1", "log", "log1p", "sin", "cos", "abs"):
@@ -1429,10 +2219,15 @@ def _emit_scalar_edge_subgraph(
             e0 = _get_exprs(st.inputs[0])
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const float {vn} = {fn_map[op]}({e0[k]});")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "clip":
@@ -1441,10 +2236,15 @@ def _emit_scalar_edge_subgraph(
             hi = _f32_lit(float(Fraction(*a["upper"])))
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const float {vn} = fminf(fmaxf({e0[k]}, {lo}), {hi});")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op in ("maximum", "minimum"):
@@ -1452,10 +2252,15 @@ def _emit_scalar_edge_subgraph(
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const float {vn} = {fn}({e0[k]}, {e1[k]});")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "where":
@@ -1466,10 +2271,15 @@ def _emit_scalar_edge_subgraph(
             )
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const {ctype} {vn} = ({ec[k]}) ? ({e1[k]}) : ({e2[k]});")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op in (
@@ -1499,10 +2309,15 @@ def _emit_scalar_edge_subgraph(
             sym_op = cmp_map[str(a["kind"]) if op == "compare" else op]
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append("false")
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const bool {vn} = (({e0[k]}) {sym_op} ({e1[k]}));")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op in ("logical_and", "logical_or"):
@@ -1510,41 +2325,61 @@ def _emit_scalar_edge_subgraph(
             lop = "&&" if op == "logical_and" else "||"
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append("false")
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const bool {vn} = (({e0[k]}) {lop} ({e1[k]}));")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "logical_not":
             e0 = _get_exprs(st.inputs[0])
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append("false")
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const bool {vn} = (!({e0[k]}));")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "cast":
             e0 = _get_exprs(st.inputs[0])
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const {ctype} {vn} = static_cast<{ctype}>({e0[k]});")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         if op == "scaled_bilinear":
             ce = [_get_exprs(c) for c in st.inputs]
             res = []
             for k in range(out_w):
+                if needed is not None and k not in needed:
+                    res.append(zero_lit)
+                    continue
                 vn = f"{var_prefix}_{s}_{k}"
                 args_k = ", ".join(c_l[k] for c_l in ce)
                 stmts.append(f"const float {vn} = gqc_scaled_bilinear({args_k});")
                 res.append(vn)
             exprs[s] = res
+            emitted_real.add(s)
+            _flush_ready_sinks(s)
             continue
 
         raise ValueError(f"unsupported scalar inline-edge op: {op}")
