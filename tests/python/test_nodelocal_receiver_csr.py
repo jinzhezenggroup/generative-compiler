@@ -169,12 +169,18 @@ def test_receiver_csr_budget_from_target() -> None:
         b = ReceiverCsrBudget.from_target(tgt)
         assert b.sm_count == (tgt.sm_count if tgt.sm_count is not None else 80)
         assert b.min_exact_csr_nodes == max(128, 2 * b.sm_count)
+        assert b.min_exact_csr_nodes_mixed == max(
+            b.min_exact_csr_nodes, 16 * b.sm_count
+        )
         assert 4 <= b.max_acc_regs <= 12
         assert 2 <= b.max_hoist_regs <= 4
         assert b.tile_e == 16
         assert b.choose_warps_per_blk(0) == 8
         assert b.choose_warps_per_blk(64) == 8
         assert b.min_ctas_per_sm(64, 8) >= 2
+        assert b.min_ctas_per_sm(64, 8, reg_pressure_floats=24) <= b.min_ctas_per_sm(
+            64, 8, reg_pressure_floats=8
+        )
 
 
 def test_receiver_csr_codegen_structure_and_gather_hoisting() -> None:
@@ -219,26 +225,34 @@ def test_receiver_csr_codegen_structure_and_gather_hoisting() -> None:
     nl_body = cu[nl_start:nl_end]
     assert "__syncthreads(" not in nl_body
 
-    # Dual-map scatter sinks (dst+src) and regions with external (E, W) side
-    # outputs or accumulators exceeding the 64-reg occupancy budget stay edge-parallel.
-    prog_dual, da_d, so_d, it_d = _build_receiver_scatter_program(
-        n_blocks32=3,
+    # Narrow dual-map scatter sinks (dst+src, <= 2 primary acc regs) and
+    # single-map regions with external (E, W) side outputs lower to
+    # receiver-centric CSR with zero sm_sc_red and zero __syncthreads().
+    prog_dual_narrow, da_dn, so_dn, it_dn = _build_receiver_scatter_program(
+        n_blocks32=2,
         dual_map=True,
-        with_side_output=False,
+        with_side_output=True,
         with_receiver_gather=False,
         second_primary_scatter=False,
     )
-    res_dual = compile_dynamic_program(
-        prog_dual,
-        dynamic_axes=da_d,
+    res_dual_narrow = compile_dynamic_program(
+        prog_dual_narrow,
+        dynamic_axes=da_dn,
         backend="cuda",
-        symbol_order=so_d,
-        index_target_symbols=it_d,
+        symbol_order=so_dn,
+        index_target_symbols=it_dn,
         gemm_precision="fp32",
         target="sm_120",
-        prefix="rc_dual_",
+        prefix="rc_dual1_",
     )
-    assert "sm_sc_red[kNodesPerBlk][33]" in res_dual.cuda_source
+    cu_dn = res_dual_narrow.cuda_source
+    assert "template <bool kExactCsr, int kTileE, int kWarpsPerBlk>" in cu_dn
+    assert "<false, 4," in cu_dn
+    assert "sm_sc_red[" not in cu_dn
+    assert "_rscatter(" not in cu_dn
+    dn_start = cu_dn.index("template <bool kExactCsr, int kTileE, int kWarpsPerBlk>")
+    dn_end = cu_dn.index("\n}\n", dn_start)
+    assert "__syncthreads(" not in cu_dn[dn_start:dn_end]
 
     prog_side, da_s, so_s, it_s = _build_receiver_scatter_program(
         n_blocks32=3,
@@ -257,7 +271,62 @@ def test_receiver_csr_codegen_structure_and_gather_hoisting() -> None:
         target="sm_120",
         prefix="rc_side_",
     )
-    assert "sm_sc_red[kNodesPerBlk][33]" in res_side.cuda_source
+    cu_side = res_side.cuda_source
+    assert "template <bool kExactCsr, int kTileE, int kWarpsPerBlk>" in cu_side
+    assert "sm_sc_red[" not in cu_side
+    assert "_rscatter(" not in cu_side
+    sd_start = cu_side.index("template <bool kExactCsr, int kTileE, int kWarpsPerBlk>")
+    sd_end = cu_side.index("\n}\n", sd_start)
+    assert "__syncthreads(" not in cu_side[sd_start:sd_end]
+
+    # Wider dual-map scatters (> 2 acc regs) stay edge-parallel: preserve
+    # sm_sc_red CTA block reduction only for the sorted primary map (map 0)
+    # and emit direct atomicAdd with zero sm_sc_d_1 / sm_sc_single_1 / barriers
+    # for the unsorted secondary map (map 1).
+    prog_dual_wide, da_dw, so_dw, it_dw = _build_receiver_scatter_program(
+        n_blocks32=4,
+        dual_map=True,
+        with_side_output=False,
+        with_receiver_gather=False,
+        second_primary_scatter=False,
+    )
+    res_dual_wide = compile_dynamic_program(
+        prog_dual_wide,
+        dynamic_axes=da_dw,
+        backend="cuda",
+        symbol_order=so_dw,
+        index_target_symbols=it_dw,
+        gemm_precision="fp32",
+        target="sm_120",
+        prefix="rc_dual4_",
+    )
+    cu_dw = res_dual_wide.cuda_source
+    assert "sm_sc_red[kNodesPerBlk][33]" in cu_dw
+    assert "sm_sc_single_0" in cu_dw
+    assert "sm_sc_single_1" not in cu_dw
+    assert "sm_sc_d_1" not in cu_dw
+    assert "_rscatter(" not in cu_dw
+
+    # Over-budget single-map sorted scatters (> max_acc_regs) stay edge-parallel
+    # and preserve sm_sc_red CTA block reduction for the single sorted map.
+    prog_wide1, da_w1, so_w1, it_w1 = _build_receiver_scatter_program(
+        n_blocks32=16,
+        dual_map=False,
+        with_side_output=False,
+        with_receiver_gather=False,
+        second_primary_scatter=False,
+    )
+    res_wide1 = compile_dynamic_program(
+        prog_wide1,
+        dynamic_axes=da_w1,
+        backend="cuda",
+        symbol_order=so_w1,
+        index_target_symbols=it_w1,
+        gemm_precision="fp32",
+        target="sm_120",
+        prefix="rc_wide1_",
+    )
+    assert "sm_sc_red[kNodesPerBlk][33]" in res_wide1.cuda_source
 
 
 @pytest.mark.parametrize("gemm_precision", ["fp32", "bf16"])
@@ -269,6 +338,7 @@ def test_receiver_csr_gpu_parity_sorted_unsorted_empty_high_degree(
     cuda_arch = _detect_cuda_arch()
     if cuda_arch is None:
         pytest.skip("CUDA device / nvcc not available")
+    assert cuda_arch is not None
     if gemm_precision == "bf16" and int(cuda_arch[3:]) < 80:
         pytest.skip(f"bf16 requires sm_80+, got {cuda_arch}")
 
@@ -347,3 +417,103 @@ def test_receiver_csr_gpu_parity_sorted_unsorted_empty_high_degree(
 
     # 4. Empty edge graph (E = 0, N = 64) -> scatter destinations must be exact zero.
     _check_case(64, np.empty((0,), dtype=np.int64), "empty_edges")
+
+
+@pytest.mark.parametrize("gemm_precision", ["fp32", "bf16"])
+def test_receiver_csr_gpu_parity_mixed_map_and_side_output(
+    tmp_path: Path, gemm_precision: str
+) -> None:
+    """Verify exact GPU parity for mixed-map (dst+src) + side-output Receiver-CSR
+    and direct-atomic wide dual-map edge-parallel lowering across sorted,
+    unsorted fallback, high-degree skewed, and empty-edge inputs."""
+    cuda_arch = _detect_cuda_arch()
+    if cuda_arch is None:
+        pytest.skip("CUDA device / nvcc not available")
+    assert cuda_arch is not None
+    if gemm_precision == "bf16" and int(cuda_arch[3:]) < 80:
+        pytest.skip(f"bf16 requires sm_80+, got {cuda_arch}")
+
+    rng = np.random.default_rng(2027)
+    for n_blocks32, with_gather, tag in (
+        (2, False, "rcsr_mixed"),
+        (4, True, "edge_direct_mixed"),
+    ):
+        prog, dyn_axes, sym_order, idx_targets = _build_receiver_scatter_program(
+            n_blocks32=n_blocks32,
+            dual_map=True,
+            with_side_output=True,
+            with_receiver_gather=with_gather,
+            second_primary_scatter=False,
+        )
+        compiled = compile_and_load(
+            prog,
+            backend="cuda",
+            dynamic_axes=dyn_axes,
+            symbol_order=sym_order,
+            index_target_symbols=idx_targets,
+            target=cuda_arch,
+            gemm_precision=gemm_precision,
+            prefix=f"rc_{tag}_{gemm_precision}_",
+            cache_dir=tmp_path / f"cache_{tag}_{gemm_precision}",
+        )
+
+        n_large = 512
+        e_large = 4096
+        active = np.array([i for i in range(n_large) if (i % 5) != 0], dtype=np.int64)
+        dst_sorted = np.sort(rng.choice(active, size=e_large, replace=True))
+        src_unsorted = rng.integers(0, n_large, size=e_large, dtype=np.int64)
+        dst_skew = np.sort(
+            np.concatenate(
+                [np.full(256, 2, dtype=np.int64), np.full(128, 17, dtype=np.int64)]
+            )
+        )
+        src_skew = rng.integers(0, 32, size=len(dst_skew), dtype=np.int64)
+        cases = [
+            (n_large, dst_sorted, src_unsorted, "sorted_dst_unsorted_src"),
+            (n_large, rng.permutation(dst_sorted), src_unsorted, "unsorted_fallback"),
+            (32, dst_skew, src_skew, "skewed"),
+            (
+                64,
+                np.empty((0,), dtype=np.int64),
+                np.empty((0,), dtype=np.int64),
+                "empty_edges",
+            ),
+        ]
+        for n_nodes, dst_idx, src_idx, label in cases:
+            n_edges = len(dst_idx)
+            feeds: dict[str, np.ndarray] = {
+                "x": rng.standard_normal((n_edges, n_blocks32, 32)).astype(np.float32)
+                * 0.5,
+                "s": rng.standard_normal((n_edges, n_blocks32, 1)).astype(np.float32)
+                * 0.5,
+                "dst_idx": dst_idx.astype(np.int64),
+                "src_idx": src_idx.astype(np.int64),
+            }
+            ref_feeds = dict(feeds)
+            if with_gather:
+                feeds["center"] = (
+                    rng.standard_normal((n_nodes, 32)).astype(np.float32) * 0.5
+                )
+                ref_feeds["center"] = feeds["center"]
+            else:
+                ref_feeds["center"] = np.zeros((n_nodes, 32), dtype=np.float32)
+            ref = _numpy_reference(
+                ref_feeds,
+                dual_map=True,
+                with_side_output=True,
+                with_receiver_gather=with_gather,
+                second_primary_scatter=False,
+            )
+            got = compiled.run(feeds, sym_extents={"N": n_nodes, "E": n_edges})
+            for key, exp in ref.items():
+                assert key in got, f"{tag}/{label}: missing output {key}"
+                assert got[key].shape == exp.shape, (
+                    f"{tag}/{label}/{key}: shape mismatch"
+                )
+                np.testing.assert_allclose(
+                    got[key],
+                    exp,
+                    rtol=1e-4,
+                    atol=2e-4,
+                    err_msg=f"{tag}/{label}/{key} ({gemm_precision}) mismatch",
+                )

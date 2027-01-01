@@ -3713,6 +3713,7 @@ def emit_cuda_resident_dynamic_source(
                 remat_steps=r.remat_steps,
                 smem_aliases=r.smem_aliases,
                 smem_inlines=r.smem_inlines,
+                smem_alias_targets=r.smem_alias_targets,
             )
             for idx_r, r in enumerate(raw_regions)
         ]
@@ -4115,6 +4116,7 @@ def emit_cuda_resident_dynamic_source(
                 remat_steps=r.remat_steps,
                 smem_aliases=r.smem_aliases,
                 smem_inlines=r.smem_inlines,
+                smem_alias_targets=r.smem_alias_targets,
             )
             for new_id, r in enumerate(merged_regs)
         ]
@@ -8409,6 +8411,18 @@ def emit_cuda_resident_dynamic_source(
                 _used_idx.add(_idx1)
                 break
     auto_csr_dst_idx_slot: int | None = None
+    canonical_csr_map_slot: int | None = None
+    if "N" in sym_ids and "E" in sym_ids:
+        for _inp_ac in plan.inputs:
+            _st_ac = plan.steps[_inp_ac]
+            if (
+                _st_ac.node.attrs.get("name") == "dst_idx"
+                and _st_ac.node.spec.dtype == "int64"
+                and _inp_ac in dyn_slot_id
+                and sym_shapes[_inp_ac] == (SymDim("E", 1),)
+            ):
+                canonical_csr_map_slot = dyn_slot_id[_inp_ac]
+                break
     nl_receiver_csr_budget = ReceiverCsrBudget.from_target(plan.target)
     nl_receiver_csr_launches: dict[int, tuple[str, str, str]] = {}
     load_time_stmts: list[str] = []
@@ -14056,10 +14070,29 @@ __global__ void __launch_bounds__(256) {kname}(
             if _mk not in _sc_map_idx:
                 _sc_map_idx[_mk] = len(_sc_unique_maps)
                 _sc_unique_maps.append(_mk)
-        _sc_extra_smem_per_node = (
-            (33 * 4 + len(_sc_unique_maps) * 8) if reg_scatters else 0
+        _eff_csr_slot_nl = (
+            auto_csr_dst_idx_slot
+            if auto_csr_dst_idx_slot is not None
+            else canonical_csr_map_slot
         )
-        _sc_extra_smem_fixed = (len(_sc_unique_maps) * 4) if reg_scatters else 0
+        # Only allocate sm_sc_red / blk_single CTA block reductions for maps
+        # eligible for sorted/CSR ordering (matching the canonical CSR map when
+        # known, or the sole map in a single-map region). Unsorted secondary
+        # maps (e.g. source indices) almost never satisfy blk_single, so
+        # skipping sm_sc_red for them eliminates wasted shared memory, branch
+        # divergence, and 2x __syncthreads() per row while preserving the 8x
+        # L2 atomic reduction on the sorted primary map.
+        _sc_blk_red_maps: set[int] = set()
+        for _mi_br, (_ms_br, _ds_br) in enumerate(_sc_unique_maps):
+            if _eff_csr_slot_nl is not None:
+                if dyn_slot_id.get(_ms_br) == _eff_csr_slot_nl:
+                    _sc_blk_red_maps.add(_mi_br)
+            elif len(_sc_unique_maps) == 1:
+                _sc_blk_red_maps.add(_mi_br)
+        _sc_extra_smem_per_node = (
+            (33 * 4 + len(_sc_blk_red_maps) * 8) if _sc_blk_red_maps else 0
+        )
+        _sc_extra_smem_fixed = (len(_sc_blk_red_maps) * 4) if _sc_blk_red_maps else 0
 
         if prefer_w32:
             node_w = 32
@@ -14091,6 +14124,13 @@ __global__ void __launch_bounds__(256) {kname}(
             and not (s == fp16_step and fp16_skip_f32)
             for s in live_reg_steps
         )
+        _rc_seen_rv: set[str] = set()
+        _rc_existing_reg_floats = 0
+        for _s_rp, _w_rp in nl_reg_promoted.items():
+            _rv_rp = nl_reg_var_names.get(_s_rp, f"reg_s{_s_rp}")
+            if _rv_rp not in _rc_seen_rv:
+                _rc_seen_rv.add(_rv_rp)
+                _rc_existing_reg_floats += 1 if _w_rp <= 32 else (_w_rp // 32)
         rc_spec = match_receiver_csr_region(
             plan=plan,
             sym_shapes=sym_shapes,
@@ -14109,6 +14149,8 @@ __global__ void __launch_bounds__(256) {kname}(
             has_inline_mma=has_inline_gemm,
             has_non_scatter_edge_outputs=has_non_scatter_edge_outputs,
             auto_csr_dst_idx_slot=auto_csr_dst_idx_slot,
+            preferred_csr_map_slot=canonical_csr_map_slot,
+            existing_reg_floats=_rc_existing_reg_floats,
             budget=nl_receiver_csr_budget,
         )
         rc_used_direct_atomic = [False]
@@ -14282,7 +14324,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     if eff_use_offs_ptr
                     else f"dyn_off_{dst_sl_u}"
                 )
-                if can_blk_red:
+                if can_blk_red and mi_u in _sc_blk_red_maps:
                     out_sc.append(
                         f"if constexpr (kNodesPerBlk > 1) {{ "
                         f"if (blk_single_{mi_u}) {{ "
@@ -15708,16 +15750,16 @@ __global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
         sc_smem_decl_nl = ""
         sc_init_nl = ""
         if reg_scatters:
-            _sc_sm_lines = ["  __shared__ float sm_sc_red[kNodesPerBlk][33];"]
+            _sc_sm_lines: list[str] = (
+                ["  __shared__ float sm_sc_red[kNodesPerBlk][33];"]
+                if _sc_blk_red_maps
+                else []
+            )
             _sc_d_loads: list[str] = []
             _sc_sm_stores: list[str] = []
             _sc_chk_lines: list[str] = []
             _sc_blk_reads: list[str] = []
             for _mi_s, (_ms_s, _ds_s) in enumerate(_sc_unique_maps):
-                _sc_sm_lines.append(
-                    f"  __shared__ int64_t sm_sc_d_{_mi_s}[kNodesPerBlk];"
-                )
-                _sc_sm_lines.append(f"  __shared__ int sm_sc_single_{_mi_s};")
                 _m_sl_s = dyn_slot_id[_ms_s]
                 _m_off_s = (
                     f"__ldg(dyn_offs + {_m_sl_s})"
@@ -15729,34 +15771,48 @@ __global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
                     if plan.steps[_ms_s].node.spec.dtype == "int64"
                     else "std::int32_t"
                 )
-                _sc_d_loads.append(
-                    f"  const int64_t sc_d_{_mi_s} = static_cast<int64_t>(__ldg(reinterpret_cast<const {_m_cty_s}*>(dyn_arena + {_m_off_s}) + static_cast<size_t>(node_i)));\n"
-                    f"  bool blk_single_{_mi_s} = false;"
+                if _mi_s in _sc_blk_red_maps:
+                    _sc_sm_lines.append(
+                        f"  __shared__ int64_t sm_sc_d_{_mi_s}[kNodesPerBlk];"
+                    )
+                    _sc_sm_lines.append(f"  __shared__ int sm_sc_single_{_mi_s};")
+                    _sc_d_loads.append(
+                        f"  const int64_t sc_d_{_mi_s} = static_cast<int64_t>(__ldg(reinterpret_cast<const {_m_cty_s}*>(dyn_arena + {_m_off_s}) + static_cast<size_t>(node_i)));\n"
+                        f"  bool blk_single_{_mi_s} = false;"
+                    )
+                    _sc_sm_stores.append(
+                        f"      if (l_lane == 0) sm_sc_d_{_mi_s}[node_in_blk] = sc_d_{_mi_s};"
+                    )
+                    _sc_chk_lines.append(
+                        f"        {{ const int64_t _d0 = sm_sc_d_{_mi_s}[0]; int _ok = (_d0 >= 0LL && _d0 < sym{_ds_s}) ? 1 : 0;\n"
+                        f"        for (int _k = 1; _k < kNodesPerBlk; ++_k) {{ if (sm_sc_d_{_mi_s}[_k] != _d0) _ok = 0; }}\n"
+                        f"        sm_sc_single_{_mi_s} = _ok; }}"
+                    )
+                    _sc_blk_reads.append(
+                        f"      blk_single_{_mi_s} = (sm_sc_single_{_mi_s} != 0);"
+                    )
+                else:
+                    _sc_d_loads.append(
+                        f"  const int64_t sc_d_{_mi_s} = static_cast<int64_t>(__ldg(reinterpret_cast<const {_m_cty_s}*>(dyn_arena + {_m_off_s}) + static_cast<size_t>(node_i)));"
+                    )
+            sc_smem_decl_nl = ("\n".join(_sc_sm_lines) + "\n") if _sc_sm_lines else ""
+            if _sc_blk_red_maps:
+                sc_init_nl = (
+                    "  const bool full_blk = (static_cast<int64_t>(blockIdx.x) * kNodesPerBlk + kNodesPerBlk <= n_nodes);\n"
+                    + "\n".join(_sc_d_loads)
+                    + "\n  if constexpr (kNodesPerBlk > 1) {\n"
+                    "    if (full_blk) {\n"
+                    + "\n".join(_sc_sm_stores)
+                    + "\n      __syncthreads();\n"
+                    "      if (threadIdx.x == 0) {\n"
+                    + "\n".join(_sc_chk_lines)
+                    + "\n      }\n"
+                    "      __syncthreads();\n"
+                    + "\n".join(_sc_blk_reads)
+                    + "\n    }\n  }\n"
                 )
-                _sc_sm_stores.append(
-                    f"      if (l_lane == 0) sm_sc_d_{_mi_s}[node_in_blk] = sc_d_{_mi_s};"
-                )
-                _sc_chk_lines.append(
-                    f"        {{ const int64_t _d0 = sm_sc_d_{_mi_s}[0]; int _ok = (_d0 >= 0LL && _d0 < sym{_ds_s}) ? 1 : 0;\n"
-                    f"        for (int _k = 1; _k < kNodesPerBlk; ++_k) {{ if (sm_sc_d_{_mi_s}[_k] != _d0) _ok = 0; }}\n"
-                    f"        sm_sc_single_{_mi_s} = _ok; }}"
-                )
-                _sc_blk_reads.append(
-                    f"      blk_single_{_mi_s} = (sm_sc_single_{_mi_s} != 0);"
-                )
-            sc_smem_decl_nl = "\n".join(_sc_sm_lines) + "\n"
-            sc_init_nl = (
-                "  const bool full_blk = (static_cast<int64_t>(blockIdx.x) * kNodesPerBlk + kNodesPerBlk <= n_nodes);\n"
-                + "\n".join(_sc_d_loads)
-                + "\n  if constexpr (kNodesPerBlk > 1) {\n"
-                "    if (full_blk) {\n"
-                + "\n".join(_sc_sm_stores)
-                + "\n      __syncthreads();\n"
-                "      if (threadIdx.x == 0) {\n"
-                + "\n".join(_sc_chk_lines)
-                + "\n      }\n"
-                "      __syncthreads();\n" + "\n".join(_sc_blk_reads) + "\n    }\n  }\n"
-            )
+            else:
+                sc_init_nl = "\n".join(_sc_d_loads) + "\n"
         smem_decl_nl = (
             f"  __shared__ float sm_all[kNodesPerBlk][{smem_f}];\n"
             if smem_f > 0
@@ -22407,10 +22463,33 @@ __global__ void __launch_bounds__(256) {kname}(
                                 if b_end > l_s:
                                     dyn_slot_specs[sl] = (sid_s, bpu_s, f_s, b_end)
                 lane_hist[lb].append(local_i)
-        out_lines: list[str] = [
-            f"{indent}  cudaEventRecord(ctx->dag_events[0], lanes[0]);",
-            f"{indent}  for (int _s = 1; _s < 4; ++_s) cudaStreamWaitEvent(lanes[_s], ctx->dag_events[0], 0);",
+        used_aux_lanes = sorted(l for l in set(sched.lane_of.values()) if l > 0)
+        first_op_on_lane: dict[int, int] = {}
+        last_op_on_lane: dict[int, int] = {}
+        for local_i in range(len(op_indices)):
+            ln_i = sched.lane_of[local_i]
+            if ln_i not in first_op_on_lane:
+                first_op_on_lane[ln_i] = local_i
+            last_op_on_lane[ln_i] = local_i
+        # Only fork lanes[s] from block entry when its first op has no incoming
+        # cross-lane wait inside this block (any op that already waits on an
+        # earlier op in this block transitively happens-after block entry on
+        # lane 0 by induction over topological order).
+        entry_fork_lanes = [
+            s
+            for s in used_aux_lanes
+            if sched.step_clock[first_op_on_lane[s]][0] < 0
+            and not sched.waits_before[first_op_on_lane[s]]
         ]
+        out_lines: list[str] = []
+        if entry_fork_lanes:
+            out_lines.append(
+                f"{indent}  cudaEventRecord(ctx->dag_events[0], lanes[0]);"
+            )
+            for s in entry_fork_lanes:
+                out_lines.append(
+                    f"{indent}  cudaStreamWaitEvent(lanes[{s}], ctx->dag_events[0], 0);"
+                )
         for local_i, gi in enumerate(op_indices):
             lane = sched.lane_of[local_i]
             for pred_l in sched.waits_before[local_i]:
@@ -22429,12 +22508,24 @@ __global__ void __launch_bounds__(256) {kname}(
                 out_lines.append(
                     f"{indent}  cudaEventRecord(ctx->dag_events[{ev_idx}], lanes[{lane}]);"
                 )
-        out_lines.append(
-            f"{indent}  for (int _s = 1; _s < 4; ++_s) {{\n"
-            f"{indent}    cudaEventRecord(ctx->dag_events[_s], lanes[_s]);\n"
-            f"{indent}    cudaStreamWaitEvent(lanes[0], ctx->dag_events[_s], 0);\n"
-            f"{indent}  }}"
+        # Only join lanes[s] back to lane 0 when lane 0 has not already observed
+        # lanes[s]'s final op via an explicit cross-lane wait inside this block.
+        last_lane0 = last_op_on_lane.get(0)
+        final_clk0 = (
+            sched.step_clock[last_lane0] if last_lane0 is not None else (-1, -1, -1, -1)
         )
+        exit_join_lanes = [
+            s
+            for s in used_aux_lanes
+            if final_clk0[s] < sched.ord_of[last_op_on_lane[s]]
+        ]
+        for s in exit_join_lanes:
+            out_lines.append(
+                f"{indent}  cudaEventRecord(ctx->dag_events[{s}], lanes[{s}]);"
+            )
+            out_lines.append(
+                f"{indent}  cudaStreamWaitEvent(lanes[0], ctx->dag_events[{s}], 0);"
+            )
         return out_lines, True, len(set(sched.lane_of.values()))
 
     has_dag_lanes = False

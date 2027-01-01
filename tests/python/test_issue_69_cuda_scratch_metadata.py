@@ -999,11 +999,67 @@ def test_nodelocal_scatter_epilogue_and_1step_fusion_codegen() -> None:
         target="sm_120",
     )
     cu = res.cuda_source
-    # Both the multi-step dual-map region (edge-parallel sm_sc_red) and the
-    # 1-step single-map scatter sink (receiver-centric CSR) fuse without standalone rscatter.
+    # Both the multi-step wide dual-map region (sm_sc_red preserved only on the
+    # sorted primary map, direct atomicAdd on the unsorted secondary map) and
+    # the 1-step single-map scatter sink (receiver-centric CSR) fuse without
+    # standalone rscatter.
     assert "sm_sc_red[kNodesPerBlk][33]" in cu
+    assert "sm_sc_single_0" in cu
+    assert "sm_sc_single_1" not in cu
+    assert "sm_sc_d_1" not in cu
     assert "template <bool kExactCsr, int kTileE, int kWarpsPerBlk>" in cu
     assert "_rscatter(" not in cu
+
+
+def test_dag_block_minimal_active_lane_sync_codegen() -> None:
+    """Verify multi-stream DAG emission only syncs active aux lanes and prunes redundant events."""
+    from generative_compiler.tensor.native_jit import compile_dynamic_program
+
+    tr = ArrayApiTracer()
+    # Build a chunkable E-axis graph with 2 independent branches (lanes 0 & 1)
+    # so lanes 2 & 3 remain completely unused, plus a serial join on lane 0.
+    x = tr.register_input("x", (19, 64), dtype="float32")
+    y = tr.register_input("y", (19, 64), dtype="float32")
+    w1 = tr.asarray(np.ones((64, 64), dtype=np.float32) * 0.05)
+    w2 = tr.asarray(np.ones((64, 64), dtype=np.float32) * 0.05)
+    w3 = tr.asarray(np.ones((64, 64), dtype=np.float32) * 0.05)
+    dst_idx = tr.register_input("dst_idx", (19,), dtype="int64")
+
+    # Wide chain forcing L2-chunked E segment with 2 parallel sub-branches.
+    a0 = tr.matmul(x, w1)
+    a1 = tr.tanh(a0 * 0.5 + 0.1)
+    a2 = tr.matmul(a1, w2)
+    b0 = tr.tanh(y * 0.3 - 0.2)
+    b1 = tr.sin(b0) + b0 * 0.5
+    s_a = tr.scatter_add(tr.zeros((7, 64), dtype="float32"), dst_idx, a2, axis=0)
+    s_b = tr.scatter_add(tr.zeros((7, 64), dtype="float32"), dst_idx, b1, axis=0)
+    out = tr.matmul(s_a + s_b, w3)
+
+    prog = Program({"out": out.node})
+    res = compile_dynamic_program(
+        prog,
+        dynamic_axes={"x": {0: "E"}, "y": {0: "E"}, "dst_idx": {0: "E"}},
+        backend="cuda",
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    cu = res.cuda_source
+    # Hardcoded 4-lane sync loops must never be emitted.
+    assert "for (int _s = 1; _s < 4; ++_s)" not in cu
+    # If multi-stream DAG scheduling activated, unused lanes must not be synced.
+    if "cudaStream_t lanes[4]" in cu:
+        for unused_lane in (2, 3):
+            if (
+                f"lanes[{unused_lane}]>>>" not in cu
+                and f"lanes[{unused_lane}]);" not in cu
+            ):
+                assert f"cudaStreamWaitEvent(lanes[{unused_lane}]," not in cu
+                assert (
+                    f"cudaEventRecord(ctx->dag_events[{unused_lane}], lanes[{unused_lane}])"
+                    not in cu
+                )
 
 
 def test_nodelocal_full_reduce_reg_promotion_and_inplace_reg_reuse() -> None:
