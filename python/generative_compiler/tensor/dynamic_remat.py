@@ -39,10 +39,15 @@ general, model-agnostic stages:
 from __future__ import annotations
 
 import math
+import os
 import typing
 from collections import deque
 from dataclasses import dataclass
 
+from ._cuda_dynamic.fused_static_chain import (
+    CHAIN_POINTWISE_OPS,
+    FusedStaticChainBudget,
+)
 from .dynamic_symbolic import (
     DynamicAxisSpec,
     SymDim,
@@ -265,6 +270,360 @@ def _is_small_per_unit_einsum(
     )
 
 
+AllowEinsumMode = bool | typing.Literal["fused_only"]
+
+
+def _is_fused_einsum_remat_enabled() -> bool:
+    """Return True unless ``GQC_FUSED_EINSUM_REMAT`` explicitly disables fused-only einsum remat."""
+    raw = os.environ.get("GQC_FUSED_EINSUM_REMAT")
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _parse_static_weight_contraction_dims(
+    nd: Node,
+    ops: tuple[int, ...],
+    step_idx: int,
+    sym_shapes: list[tuple[SymDim, ...]],
+    step_sym: list[str | None],
+    big_sym: str,
+    *,
+    max_dim: int = 192,
+    max_r: int = 2,
+) -> tuple[int, int, int, int, int] | None:
+    """Parse a per-unit static-weight contraction on ``big_sym`` -> ``(x_step, w_step, r, k, n)``."""
+    if nd.op != "einsum" or len(ops) != 2 or nd.spec.dtype != "float32":
+        return None
+    in0, in1 = ops
+    is_d0 = step_sym[in0] == big_sym
+    is_d1 = step_sym[in1] == big_sym
+    if is_d0 == is_d1:
+        return None
+    dyn_pos = 0 if is_d0 else 1
+    wt_pos = 1 - dyn_pos
+    x_step = ops[dyn_pos]
+    w_step = ops[wt_pos]
+    if step_sym[w_step] is not None:
+        return None
+    lbls = nd.attrs["labels"]
+    dyn_lbls = tuple(lbls[dyn_pos])
+    wt_lbls = tuple(lbls[wt_pos])
+    out_lbls = tuple(nd.attrs["output"])
+    sh_a = sym_shapes[x_step]
+    sh_b = sym_shapes[w_step]
+    sh_o = sym_shapes[step_idx]
+
+    if len(dyn_lbls) == 3 and len(wt_lbls) == 3 and len(out_lbls) == 3:
+        if not (
+            dyn_lbls[0] == wt_lbls[0] == out_lbls[0]
+            and sh_a[0].is_static
+            and int(sh_a[0].factor) == 1
+            and sh_b[0].is_static
+            and int(sh_b[0].factor) == 1
+            and sh_o[0].is_static
+            and int(sh_o[0].factor) == 1
+        ):
+            return None
+        dyn_lbls = dyn_lbls[1:]
+        wt_lbls = wt_lbls[1:]
+        out_lbls = out_lbls[1:]
+        sh_a = sh_a[1:]
+        sh_b = sh_b[1:]
+        sh_o = sh_o[1:]
+
+    if not (
+        len(wt_lbls) == 2
+        and len(sh_b) == 2
+        and len(dyn_lbls) >= 2
+        and len(dyn_lbls) == len(out_lbls)
+        and len(sh_a) == len(dyn_lbls)
+        and len(sh_o) == len(out_lbls)
+        and dyn_lbls[:-1] == out_lbls[:-1]
+        and sh_a[:-1] == sh_o[:-1]
+    ):
+        return None
+    k_lbl = dyn_lbls[-1]
+    n_lbl = out_lbls[-1]
+    if k_lbl in out_lbls or n_lbl in dyn_lbls[:-1]:
+        return None
+    if wt_lbls not in ((k_lbl, n_lbl), (n_lbl, k_lbl)):
+        return None
+    lead_a = sh_a[:-1]
+    if _sym_product(lead_a).sym != big_sym:
+        return None
+    if not (sh_a[-1].is_static and sh_o[-1].is_static):
+        return None
+    r_sub = int(_sym_product(lead_a).factor)
+    k_dim = int(sh_a[-1].factor)
+    n_dim = int(sh_o[-1].factor)
+    if not (1 <= r_sub <= max_r and 4 <= k_dim <= max_dim and 4 <= n_dim <= max_dim):
+        return None
+    return x_step, w_step, r_sub, k_dim, n_dim
+
+
+def _compute_fused_remat_roofline_ai(
+    target: typing.Any | None,
+    *,
+    lowp_mode: bool,
+    fallback_ai: float,
+) -> float:
+    """Compute hardware roofline FLOP/byte knee for in-register fused einsum remat."""
+    if target is None:
+        return max(fallback_ai, 64.0 if lowp_mode else 32.0)
+    cc_major = int(getattr(target, "compute_capability_major", 8))
+    hw_prof = getattr(target, "hardware_profile", None)
+    bw_gbs = getattr(hw_prof, "memory_bandwidth_gb_s", None)
+    if lowp_mode:
+        base_ai = 128.0 if cc_major >= 8 else 48.0
+    else:
+        base_ai = 48.0 if cc_major >= 9 else 32.0
+    if isinstance(bw_gbs, (int, float)) and bw_gbs > 0:
+        # Scale smoothly with target HBM bandwidth relative to 1500 GB/s baseline.
+        scale = max(0.75, min(1.5, 1500.0 / float(bw_gbs)))
+        base_ai = base_ai * scale
+    return max(fallback_ai, base_ai)
+
+
+def _find_fusable_phase_remat_einsums(
+    nodes: list[tuple[Node, tuple[int, ...]]],
+    sym_shapes: list[tuple[SymDim, ...]],
+    step_sym: list[str | None],
+    big_sym: str,
+    phase_map: list[int],
+    consumer_phase: int,
+    targets: set[int],
+    *,
+    users: list[list[int]],
+    step_bpu: list[int],
+    base_op_flops: list[int | None],
+    pinned_after_phase: set[int],
+    cross_use_phases: dict[int, set[int]],
+    ai_target: float,
+    lowp_mode: bool,
+    target: typing.Any | None = None,
+    excluded_einsums: frozenset[int] = frozenset(),
+) -> dict[int, tuple[int, frozenset[int]]]:
+    """Identify forward ``einsum`` ops guaranteed to fuse into backward ``FusedStaticChain``.
+
+    Returns ``{z_step: (recompute_flops, matched_bwd_gemm_steps)}`` for every
+    forward static-weight contraction ``Z = X @ op(W)`` reachable from ``targets``
+    whose consumer cone inside ``consumer_phase`` routes exclusively through
+    lane-private pointwise/VJP ops into matching backward static-weight
+    contraction(s) ``dX = dZ @ W_bwd`` within ``FusedStaticChainBudget`` and
+    below the ``CudaTargetInfo`` roofline knee.
+    """
+    if not _is_fused_einsum_remat_enabled():
+        return {}
+    budget = FusedStaticChainBudget.from_target(target)
+    if (lowp_mode and not budget.supported_mma) or (
+        not lowp_mode and not budget.supported_simt
+    ):
+        return {}
+    ai_fused = _compute_fused_remat_roofline_ai(
+        target, lowp_mode=lowp_mode, fallback_ai=ai_target
+    )
+
+    # Walk backward from `targets` across rematerializable non-einsum ops and
+    # candidate static-weight einsums to discover candidate forward Z contractions.
+    cand_sub: set[int] = set()
+    cand_einsums: dict[int, tuple[int, int, int, int, int]] = {}
+    stk = list(targets)
+    while stk:
+        v = stk.pop()
+        if v in cand_sub:
+            continue
+        nd_v, ops_v = nodes[v]
+        if nd_v.op in ("input", "constant") or step_sym[v] != big_sym:
+            continue
+        cand_sub.add(v)
+        if base_op_flops[v] is not None:
+            for ch in ops_v:
+                if ch not in cand_sub:
+                    stk.append(ch)
+        elif nd_v.op == "einsum" and v not in excluded_einsums:
+            parsed = _parse_static_weight_contraction_dims(
+                nd_v,
+                ops_v,
+                v,
+                sym_shapes,
+                step_sym,
+                big_sym,
+                max_dim=budget.max_dim,
+                max_r=budget.max_r,
+            )
+            if parsed is not None:
+                cand_einsums[v] = parsed
+
+    if not cand_einsums:
+        return {}
+
+    fusable: dict[int, tuple[int, frozenset[int]]] = {}
+    for z_step, (x_step, _w_step, r_sub, k_dim, n_dim) in cand_einsums.items():
+        # Input X must be narrower than Z, already live/pinned across hops, or
+        # cheaply rematerializable (non-einsum) so killing Z saves net HBM traffic.
+        x_pinned = (
+            step_sym[x_step] != big_sym
+            or nodes[x_step][0].op in ("input", "constant")
+            or x_step in pinned_after_phase
+            or bool(cross_use_phases.get(x_step))
+        )
+        x_cheap_remat = base_op_flops[x_step] is not None
+        z_bpu = step_bpu[z_step]
+        x_bpu = step_bpu[x_step]
+        if z_bpu <= 0 or (not x_pinned and not x_cheap_remat and x_bpu >= z_bpu):
+            continue
+
+        # Trace forward from z_step through:
+        # 1) forward ops inside `cand_sub` that feed `targets`, and
+        # 2) lane-private pointwise/view ops inside `consumer_phase`.
+        # Require EVERY path entering `consumer_phase` to terminate exclusively at
+        # matching backward static-weight contractions `g_bwd` on `(big_sym, r_sub)`
+        # with `k_bwd == n_dim` (exact in-register / tile-SMEM fusion match!).
+        bwd_gemms: set[int] = set()
+        saw_bad_consumer = False
+        seen_fwd: set[int] = set()
+        seen_bwd: set[int] = set()
+        fwd_stk: list[int] = [z_step]
+        bwd_stk: list[int] = []
+
+        while fwd_stk:
+            u = fwd_stk.pop()
+            if u in seen_fwd:
+                continue
+            seen_fwd.add(u)
+            if u in targets:
+                for c in users[u]:
+                    if phase_map[c] == consumer_phase:
+                        bwd_stk.append(c)
+            for c in users[u]:
+                if c in cand_sub and phase_map[c] < consumer_phase:
+                    nd_c = nodes[c][0]
+                    if nd_c.op in CHAIN_POINTWISE_OPS and step_sym[c] == big_sym:
+                        fwd_stk.append(c)
+                    else:
+                        # A non-pointwise forward op in cand_sub consumes z_step -> skip.
+                        saw_bad_consumer = True
+                        break
+            if saw_bad_consumer:
+                break
+
+        if saw_bad_consumer or not bwd_stk:
+            continue
+
+        bwd_pw_count = 0
+        while bwd_stk:
+            c = bwd_stk.pop()
+            if c in seen_bwd:
+                continue
+            seen_bwd.add(c)
+            nd_c, ops_c = nodes[c]
+            if phase_map[c] != consumer_phase:
+                saw_bad_consumer = True
+                break
+            if nd_c.op == "einsum":
+                b_parsed = _parse_static_weight_contraction_dims(
+                    nd_c,
+                    ops_c,
+                    c,
+                    sym_shapes,
+                    step_sym,
+                    big_sym,
+                    max_dim=budget.max_dim,
+                    max_r=budget.max_r,
+                )
+                if b_parsed is None:
+                    saw_bad_consumer = True
+                    break
+                _, _, br, bk, _bn = b_parsed
+                if br != r_sub or bk != n_dim:
+                    saw_bad_consumer = True
+                    break
+                bwd_gemms.add(c)
+                continue
+            if (
+                nd_c.op in CHAIN_POINTWISE_OPS
+                and step_sym[c] == big_sym
+                and nd_c.spec.dtype in ("float32", "bool")
+                and _sym_product(sym_shapes[c])
+                in (SymDim(big_sym, r_sub * n_dim), SymDim(big_sym, r_sub))
+            ):
+                bwd_pw_count += 1
+                if bwd_pw_count > budget.max_pointwise_ops:
+                    saw_bad_consumer = True
+                    break
+                c_users = [u for u in users[c] if phase_map[u] == consumer_phase]
+                if not c_users or any(phase_map[u] != consumer_phase for u in users[c]):
+                    saw_bad_consumer = True
+                    break
+                bwd_stk.extend(c_users)
+                continue
+            saw_bad_consumer = True
+            break
+
+        if saw_bad_consumer or len(bwd_gemms) != 1:
+            continue
+
+        g_bwd = next(iter(bwd_gemms))
+        b_info = _parse_static_weight_contraction_dims(
+            nodes[g_bwd][0],
+            nodes[g_bwd][1],
+            g_bwd,
+            sym_shapes,
+            step_sym,
+            big_sym,
+            max_dim=budget.max_dim,
+            max_r=budget.max_r,
+        )
+        if b_info is None:
+            continue
+        _, _, _, _, n_bwd = b_info
+
+        # Verify the 2-stage fused backward replay (K->N -> Phi_VJP -> N->N_bwd)
+        # fits strictly inside CudaTargetInfo SMEM and register budgets.
+        bn_est = 32 if max(n_dim, n_bwd) <= 32 else 64
+        needs_pp = n_dim > bn_est
+        p1 = k_dim if needs_pp else max(k_dim, n_dim)
+        p2 = n_dim if needs_pp else 0
+        hw_ok = (
+            budget.select_mma_config(
+                [(k_dim, n_dim), (n_dim, n_bwd)],
+                needs_pingpong=needs_pp,
+                max_act_primary=p1,
+                max_act_secondary=p2,
+            )
+            if lowp_mode
+            else budget.select_simt_config(
+                [(k_dim, n_dim), (n_dim, n_bwd)],
+                needs_pingpong=needs_pp,
+                max_act_primary=p1,
+                max_act_secondary=p2,
+            )
+        )
+        if hw_ok is None:
+            continue
+
+        # Roofline cost check: compare in-register recompute FLOPs against net
+        # eliminated full-E HBM bytes (write + read if killing Z, read if pinned).
+        recompute_flops = 2 * r_sub * k_dim * n_dim
+        z_saved = z_bpu if z_step in pinned_after_phase else (2 * z_bpu)
+        if x_pinned:
+            x_added = 0
+        elif x_cheap_remat:
+            x_fl = base_op_flops[x_step] or 0
+            x_added = min(2 * x_bpu, math.ceil(x_fl / max(1.0, ai_target)))
+        else:
+            x_added = 2 * x_bpu
+        net_saved_bytes = z_saved - x_added
+        if net_saved_bytes <= 0:
+            continue
+        if (float(recompute_flops) / float(net_saved_bytes)) > ai_fused:
+            continue
+        fusable[z_step] = (recompute_flops, frozenset(bwd_gemms))
+
+    return fusable
+
+
 def _remat_op_flops(
     nd: Node,
     ops: tuple[int, ...],
@@ -273,7 +632,7 @@ def _remat_op_flops(
     step_sym: list[str | None],
     big_sym: str,
     *,
-    allow_einsum: bool,
+    allow_einsum: AllowEinsumMode,
     max_einsum_macs: int,
     elementwise_only: bool = False,
 ) -> int | None:
@@ -322,7 +681,7 @@ def _remat_op_flops(
             if in_p.sym == big_sym:
                 return 2 * max(1, int(in_p.factor))
         return None
-    if op == "einsum" and allow_einsum:
+    if op == "einsum" and allow_einsum is True:
         macs = _per_unit_einsum_macs(
             nd, ops, step_idx, sym_shapes, big_sym, max_macs=max_einsum_macs
         )
@@ -607,7 +966,7 @@ def _run_mincut_remat(
     big_sym: str,
     ai_target: float,
     lowp_mode: bool,
-    allow_einsum: bool,
+    allow_einsum: AllowEinsumMode,
     max_einsum_macs: int = 262144,
     per_node_overhead_bytes: int = 12,
     min_cross_bpu: int = 1024,
@@ -616,6 +975,7 @@ def _run_mincut_remat(
     gemm_barrier_macs: int = 0,
     pre_barrier_only: bool = False,
     elementwise_only: bool = False,
+    target: typing.Any | None = None,
 ) -> tuple[
     list[tuple[Node, tuple[int, ...]]],
     tuple[int, ...],
@@ -765,6 +1125,11 @@ def _run_mincut_remat(
 
     # Process consumer phases in reverse order (latest phase first) so killing a
     # tensor's late uses drops its remaining-uses set before earlier phases run.
+    users_by_step: list[list[int]] = [[] for _ in range(n_steps)]
+    for u_i, (_, ops_u) in enumerate(nodes):
+        for ch_u in ops_u:
+            users_by_step[ch_u].append(u_i)
+
     INF = 1 << 50
     # Per-phase planned remat: phase -> (needed_remat_set, remat_targets_set)
     phase_remat_plan: dict[int, tuple[set[int], set[int]]] = {}
@@ -774,113 +1139,166 @@ def _run_mincut_remat(
     for p in sorted(phase_cross_targets.keys(), reverse=True):
         targets = phase_cross_targets[p]
 
-        # Build backward-reachable big_sym subgraph G from targets, stopping at
-        # free leaves (input, constant, non-big_sym).
-        sub_nodes: set[int] = set()
-        stack = list(targets)
-        while stack:
-            v = stack.pop()
-            if v in sub_nodes:
-                continue
-            nd_v, ops_v = nodes[v]
-            if nd_v.op in ("input", "constant") or step_sym[v] != big_sym:
-                continue
-            sub_nodes.add(v)
-            if op_flops[v] is None:
-                continue  # non-rematerializable: no need to explore its ancestors
-            for ch in ops_v:
-                if ch not in sub_nodes:
-                    stack.append(ch)
-
-        if not sub_nodes:
-            pinned_after_phase.update(targets)
-            continue
-
-        ordered_sub = sorted(sub_nodes)
-        v_to_idx = {v: idx for idx, v in enumerate(ordered_sub)}
-        m = len(ordered_sub)
-        src_v = 0
-        snk_v = 1
-        n_verts = 2 + 2 * m
-        flow_edges: list[tuple[int, int, int]] = []
-
-        for idx, v in enumerate(ordered_sub):
-            vin = 2 + 2 * idx
-            vout = vin + 1
-            nd_v, ops_v = nodes[v]
-            is_free_view = nd_v.op in _TRIVIAL_VIEW_OPS and not _is_materialized_view(
-                nd_v, ops_v, nodes
+        # When allow_einsum == "fused_only", discover forward einsums in this
+        # phase's backward cone that are guaranteed to fuse in-register into a
+        # backward FusedStaticChain / TileCrossGemm consumer (zero extra launches).
+        excluded_fused: set[int] = set()
+        ai_fused_eff = (
+            _compute_fused_remat_roofline_ai(
+                target, lowp_mode=lowp_mode, fallback_ai=ai_target
             )
-            flops_v = op_flops[v]
-
-            # 1. Rematerialize edge: SRC -> vin
-            if flops_v is None:
-                flow_edges.append((src_v, vin, INF))
-            elif is_free_view:
-                pass  # 0 cost to rematerialize a view
-            else:
-                remat_eq = math.ceil(flops_v / ai_target) + per_node_overhead_bytes
-                flow_edges.append((src_v, vin, max(1, remat_eq)))
-
-            # 2. Checkpoint / save-in-HBM edge: vin -> vout
-            if is_free_view:
-                # Never checkpoint a zero-copy view instead of its real producer.
-                flow_edges.append((vin, vout, INF))
-            else:
-                bpu_v = max(1, step_bpu[v])
-                if v in pinned_after_phase:
-                    # Already pinned live past phase p: keeping v only pays 1x read here.
-                    save_cap = bpu_v
-                else:
-                    rem_phases = cross_use_phases.get(v, set())
-                    earlier_other = any(q < p for q in rem_phases)
-                    # If no other cross-phase consumer remains, killing v saves BOTH
-                    # producer HBM write + consumer HBM read + peak VRAM (2x).
-                    # If an earlier phase also reads v, weight 1.5x so reverse sweep
-                    # unlocks killing v across all phases when cheap.
-                    save_cap = int(1.5 * bpu_v) if earlier_other else (2 * bpu_v)
-                flow_edges.append((vin, vout, max(1, save_cap)))
-
-            # 3. Data-dependency edges: p_out -> vin (for non-free-leaf operands)
-            if flops_v is not None:
-                for ch in ops_v:
-                    ch_idx = v_to_idx.get(ch)
-                    if ch_idx is not None:
-                        ch_out = 2 + 2 * ch_idx + 1
-                        flow_edges.append((ch_out, vin, INF))
-
-            # 4. Target edges: u_out -> SNK
-            if v in targets:
-                flow_edges.append((vout, snk_v, INF))
-
-        s_reach = _dinic_min_cut(n_verts, src_v, snk_v, flow_edges)
-
-        # Nodes with vin NOT in s_reach belong to the rematerialized R-side.
-        remat_set: set[int] = set()
+            if allow_einsum == "fused_only"
+            else ai_target
+        )
+        needed_remat: set[int] = set()
         remat_targets: set[int] = set()
         kept_checkpoints: set[int] = set()
-        for idx, v in enumerate(ordered_sub):
-            vin = 2 + 2 * idx
-            vout = vin + 1
-            if vin not in s_reach:
-                remat_set.add(v)
-                if v in targets:
-                    remat_targets.add(v)
-            elif vout not in s_reach:
-                kept_checkpoints.add(v)
 
-        # Prune remat_set strictly to ancestors of remat_targets (topological minimal cone).
-        needed_remat: set[int] = set()
-        if remat_targets:
-            stk = list(remat_targets)
-            while stk:
-                u = stk.pop()
-                if u in needed_remat or u not in remat_set:
+        for _retry in range(4):
+            phase_fused_einsums = (
+                _find_fusable_phase_remat_einsums(
+                    nodes,
+                    sym_shapes,
+                    step_sym,
+                    big_sym,
+                    e_phase,
+                    p,
+                    targets,
+                    users=users_by_step,
+                    step_bpu=step_bpu,
+                    base_op_flops=op_flops,
+                    pinned_after_phase=pinned_after_phase,
+                    cross_use_phases=cross_use_phases,
+                    ai_target=ai_target,
+                    lowp_mode=lowp_mode,
+                    target=target,
+                    excluded_einsums=frozenset(excluded_fused),
+                )
+                if allow_einsum == "fused_only"
+                else {}
+            )
+
+            # Build backward-reachable big_sym subgraph G from targets, stopping at
+            # free leaves (input, constant, non-big_sym).
+            sub_nodes: set[int] = set()
+            stack = list(targets)
+            while stack:
+                v = stack.pop()
+                if v in sub_nodes:
                     continue
-                needed_remat.add(u)
-                for ch in nodes[u][1]:
-                    if ch in remat_set and ch not in needed_remat:
-                        stk.append(ch)
+                nd_v, ops_v = nodes[v]
+                if nd_v.op in ("input", "constant") or step_sym[v] != big_sym:
+                    continue
+                sub_nodes.add(v)
+                if op_flops[v] is None and v not in phase_fused_einsums:
+                    continue  # non-rematerializable: no need to explore its ancestors
+                for ch in ops_v:
+                    if ch not in sub_nodes:
+                        stack.append(ch)
+
+            if not sub_nodes:
+                needed_remat = set()
+                remat_targets = set()
+                kept_checkpoints = set()
+                break
+
+            ordered_sub = sorted(sub_nodes)
+            v_to_idx = {v: idx for idx, v in enumerate(ordered_sub)}
+            m = len(ordered_sub)
+            src_v = 0
+            snk_v = 1
+            n_verts = 2 + 2 * m
+            flow_edges: list[tuple[int, int, int]] = []
+
+            for idx, v in enumerate(ordered_sub):
+                vin = 2 + 2 * idx
+                vout = vin + 1
+                nd_v, ops_v = nodes[v]
+                is_free_view = (
+                    nd_v.op in _TRIVIAL_VIEW_OPS
+                    and not _is_materialized_view(nd_v, ops_v, nodes)
+                )
+                is_fused_ein = v in phase_fused_einsums
+                flops_v = phase_fused_einsums[v][0] if is_fused_ein else op_flops[v]
+
+                # 1. Rematerialize edge: SRC -> vin
+                if flops_v is None:
+                    flow_edges.append((src_v, vin, INF))
+                elif is_free_view:
+                    pass  # 0 cost to rematerialize a view
+                elif is_fused_ein:
+                    # Executes in-register inside backward FusedStaticChain (zero launch overhead).
+                    remat_eq = math.ceil(flops_v / ai_fused_eff)
+                    flow_edges.append((src_v, vin, max(1, remat_eq)))
+                else:
+                    remat_eq = math.ceil(flops_v / ai_target) + per_node_overhead_bytes
+                    flow_edges.append((src_v, vin, max(1, remat_eq)))
+
+                # 2. Checkpoint / save-in-HBM edge: vin -> vout
+                if is_free_view:
+                    flow_edges.append((vin, vout, INF))
+                else:
+                    bpu_v = max(1, step_bpu[v])
+                    if v in pinned_after_phase:
+                        save_cap = bpu_v
+                    else:
+                        rem_phases = cross_use_phases.get(v, set())
+                        earlier_other = any(q < p for q in rem_phases)
+                        save_cap = int(1.5 * bpu_v) if earlier_other else (2 * bpu_v)
+                    flow_edges.append((vin, vout, max(1, save_cap)))
+
+                # 3. Data-dependency edges: p_out -> vin (for non-free-leaf operands)
+                if flops_v is not None:
+                    for ch in ops_v:
+                        ch_idx = v_to_idx.get(ch)
+                        if ch_idx is not None:
+                            ch_out = 2 + 2 * ch_idx + 1
+                            flow_edges.append((ch_out, vin, INF))
+
+                # 4. Target edges: u_out -> SNK
+                if v in targets:
+                    flow_edges.append((vout, snk_v, INF))
+
+            s_reach = _dinic_min_cut(n_verts, src_v, snk_v, flow_edges)
+
+            remat_set: set[int] = set()
+            remat_targets = set()
+            kept_checkpoints = set()
+            for idx, v in enumerate(ordered_sub):
+                vin = 2 + 2 * idx
+                vout = vin + 1
+                if vin not in s_reach:
+                    remat_set.add(v)
+                    if v in targets:
+                        remat_targets.add(v)
+                elif vout not in s_reach:
+                    kept_checkpoints.add(v)
+
+            needed_remat = set()
+            if remat_targets:
+                stk = list(remat_targets)
+                while stk:
+                    u = stk.pop()
+                    if u in needed_remat or u not in remat_set:
+                        continue
+                    needed_remat.add(u)
+                    for ch in nodes[u][1]:
+                        if ch in remat_set and ch not in needed_remat:
+                            stk.append(ch)
+
+            # Post-min-cut guard for allow_einsum="fused_only": reject any cloned
+            # einsum if an intermediate in its cloned cone is NOT exclusively
+            # consumed by the verified backward FusedStaticChain contraction.
+            if allow_einsum == "fused_only":
+                bad_e = [
+                    e_s
+                    for e_s in needed_remat
+                    if nodes[e_s][0].op == "einsum" and e_s not in phase_fused_einsums
+                ]
+                if bad_e:
+                    excluded_fused.update(bad_e)
+                    continue
+            break
 
         if needed_remat and remat_targets:
             any_remat = True
@@ -1297,13 +1715,13 @@ def rematerialize_long_lived_dynamic_steps(
     if init_peak < eff_tier0_bpu:
         return _run_secondary_tier0(nodes, inputs, outputs)
 
-    # Tier 0 (bandwidth-driven cheap elementwise JIT remat): when cross-phase
-    # dynamic footprint exceeds L2 cache (>= eff_tier0_bpu) but does not need
-    # full GEMM block checkpointing (< tier1_trigger_bpu), run exact s-t min-cut
-    # with allow_einsum=False and emit cloned cheap ops just-in-time before their
-    # consumer without phase reordering. This eliminates saved sigmoid/SiLU/SwiGLU/
-    # elementwise activations from HBM and fuses recomputation into consumer
-    # NodeLocal kernels while keeping intra-phase DFS L2 chunk sizes maximal.
+    # Tier 0 (bandwidth-driven cheap elementwise + fused-only einsum JIT remat):
+    # When cross-phase dynamic footprint exceeds L2 cache (>= eff_tier0_bpu) but
+    # does not need full GEMM block checkpointing (< tier1_trigger_bpu), run exact
+    # s-t min-cut with allow_einsum="fused_only" (allowing forward einsum clones
+    # strictly when they fuse in-register inside a backward FusedStaticChain /
+    # TileCrossGemm consumer with zero extra launches) and emit cloned ops
+    # just-in-time before their consumer without phase reordering.
     if init_peak < tier1_trigger_bpu:
         nodes, inputs, outputs, _ = _run_mincut_remat(
             nodes,
@@ -1315,12 +1733,13 @@ def rematerialize_long_lived_dynamic_steps(
             big_sym=big_sym,
             ai_target=ai_ew_target,
             lowp_mode=lowp_mode,
-            allow_einsum=False,
+            allow_einsum="fused_only",
             max_einsum_macs=0,
             per_node_overhead_bytes=ew_overhead_b,
             min_cross_bpu=256 if lowp_mode else 512,
             reorder_by_phase=False,
             jit_emit_before_consumer=True,
+            target=target,
         )
         nodes, inputs, outputs = _run_intra_phase_gemm_barrier_remat(
             nodes, inputs, outputs
