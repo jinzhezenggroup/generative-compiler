@@ -23,6 +23,9 @@ from generative_compiler.tensor import ir as tensor_ir
 from generative_compiler.tensor.linear_map_push import (
     push_linear_maps as push_linear_maps,
 )
+from generative_compiler.tensor.moment_contraction_push import (
+    push_post_aggregation_moment_contractions as push_post_aggregation_moment_contractions,
+)
 from generative_compiler.tensor.optimize import (
     _prune_ad_zero_branches as _prune_ad_zero_branches,
 )
@@ -1367,6 +1370,9 @@ def build_edge_energy_and_grad_program(
             spline_step=float(auto_tabulate_spline_step),
             edge_vec_name=edge_vec_name,
         )
+    primal_pre_mp: Program | None = None
+    weights_pre_mp: dict[str, np.ndarray] | None = None
+    mp_max_k = 0
     if enable_linear_map_push:
         primal, cur_weights, _ = push_linear_maps(
             primal,
@@ -1377,99 +1383,144 @@ def build_edge_energy_and_grad_program(
             allow_weight_folding=bool(fold_static_weights),
             allow_fp_reassociation=False,
         )
-    reverse = transpose_program(
-        primal,
-        ("energy",),
-        inputs=(edge_vec_name,),
-        allow_external_mask_where=allow_external_mask_where,
-        allow_comparison_where=allow_comparison_where,
-    )
-    rev_prog = reverse.program
-    rev_inputs = {nd.attrs["name"]: nd for nd in rev_prog.nodes if nd.op == "input"}
-    rebuilt_primal = ad_program._rebuild(
-        primal,
-        {
-            nd: rev_inputs[nd.attrs["name"]]
-            for nd in primal.nodes
-            if nd.op == "input" and nd.attrs["name"] in rev_inputs
-        },
-    )
-    grad_out_name = next(
-        gen for gen, orig in reverse.output_map.items() if orig == edge_vec_name
-    )
-    seed_name = next(iter(reverse.input_map))
-    edge_grad = rev_prog.outputs[grad_out_name]
-    # Anchor constant/broadcast-only edge gradients (e.g. linear energy = sum(edge_vec))
-    # to the dynamic edge_vec input so symbolic shape propagation binds edge_grad to "E".
-    edge_vec_node = rev_inputs.get(edge_vec_name)
-    if edge_vec_node is not None and dynamic_axes.get(edge_vec_name):
+        primal_cand, weights_cand, mp_stats = push_post_aggregation_moment_contractions(
+            primal,
+            cur_weights,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            index_target_symbols=index_target_symbols,
+            allow_weight_folding=bool(fold_static_weights),
+        )
+        if mp_stats.rewritten_scatters > 0:
+            mp_max_k = mp_stats.max_eliminated_k
+            if mp_max_k < 160:
+                # Retain the pre-moment-push primal for narrow Tensor Core
+                # precisions (bf16/fp16/tf32/fp8) whose FLOP/byte ridge point
+                # exceeds K < 160; SIMT precisions and wide K >= 160 use the
+                # moment-pushed graph directly.
+                primal_pre_mp = primal
+                weights_pre_mp = dict(cur_weights)
+            primal = primal_cand
+            cur_weights = weights_cand
 
-        def _is_bc_or_const(nd: tensor_ir.Node) -> builtins.bool:
-            if nd.op in ("broadcast", "constant"):
-                return True
-            if nd.op in (
-                "add",
-                "cast",
-                "stop_gradient",
-                "transpose",
-                "reshape",
-                "slice",
-            ):
-                return bool(nd.inputs) and all(_is_bc_or_const(ch) for ch in nd.inputs)
-            return False
+    def _build_vjp_traced(
+        primal_prog: Program,
+        weights_map: dict[str, np.ndarray],
+        *,
+        pre_variant: TracedMlipProgram | None = None,
+        moment_max_k: int = 0,
+    ) -> TracedMlipProgram:
+        reverse = transpose_program(
+            primal_prog,
+            ("energy",),
+            inputs=(edge_vec_name,),
+            allow_external_mask_where=allow_external_mask_where,
+            allow_comparison_where=allow_comparison_where,
+        )
+        rev_prog = reverse.program
+        rev_inputs = {nd.attrs["name"]: nd for nd in rev_prog.nodes if nd.op == "input"}
+        rebuilt_primal = ad_program._rebuild(
+            primal_prog,
+            {
+                nd: rev_inputs[nd.attrs["name"]]
+                for nd in primal_prog.nodes
+                if nd.op == "input" and nd.attrs["name"] in rev_inputs
+            },
+        )
+        grad_out_name = next(
+            gen for gen, orig in reverse.output_map.items() if orig == edge_vec_name
+        )
+        seed_name = next(iter(reverse.input_map))
+        edge_grad = rev_prog.outputs[grad_out_name]
+        # Anchor constant/broadcast-only edge gradients (e.g. linear energy = sum(edge_vec))
+        # to the dynamic edge_vec input so symbolic shape propagation binds edge_grad to "E".
+        edge_vec_node = rev_inputs.get(edge_vec_name)
+        if edge_vec_node is not None and dynamic_axes.get(edge_vec_name):
 
-        if _is_bc_or_const(edge_grad):
-            zero_c = tensor_ir.broadcast(
-                tensor_ir.constant(
-                    Fraction(0),
-                    TensorSpec(dtype=edge_vec_node.spec.dtype, role="constant"),
-                ),
-                edge_vec_node.spec.indices,
-                (),
-            )
-            zero_anchor = tensor_ir.add(
-                tensor_ir.multiply(tensor_ir.stop_gradient(edge_vec_node), zero_c),
-                zero_c,
-            )
-            edge_grad = tensor_ir.add(edge_grad, zero_anchor)
-    out_map: dict[str, tensor_ir.Node] = {
-        "energy": rebuilt_primal.outputs["energy"],
-        "edge_grad": edge_grad,
-    }
-    if atom_energy_node is not None:
-        out_map["atom_energy"] = rebuilt_primal.outputs["atom_energy"]
-    combined = optimize(
-        _prune_ad_zero_branches(
-            Program(
-                out_map,
-                tuple(
-                    dict.fromkeys((*rebuilt_primal.nodes, *rev_prog.nodes, edge_grad))
-                ),
+            def _is_bc_or_const(nd: tensor_ir.Node) -> builtins.bool:
+                if nd.op in ("broadcast", "constant"):
+                    return True
+                if nd.op in (
+                    "add",
+                    "cast",
+                    "stop_gradient",
+                    "transpose",
+                    "reshape",
+                    "slice",
+                ):
+                    return bool(nd.inputs) and all(
+                        _is_bc_or_const(ch) for ch in nd.inputs
+                    )
+                return False
+
+            if _is_bc_or_const(edge_grad):
+                zero_c = tensor_ir.broadcast(
+                    tensor_ir.constant(
+                        Fraction(0),
+                        TensorSpec(dtype=edge_vec_node.spec.dtype, role="constant"),
+                    ),
+                    edge_vec_node.spec.indices,
+                    (),
+                )
+                zero_anchor = tensor_ir.add(
+                    tensor_ir.multiply(tensor_ir.stop_gradient(edge_vec_node), zero_c),
+                    zero_c,
+                )
+                edge_grad = tensor_ir.add(edge_grad, zero_anchor)
+        out_map: dict[str, tensor_ir.Node] = {
+            "energy": rebuilt_primal.outputs["energy"],
+            "edge_grad": edge_grad,
+        }
+        if atom_energy_node is not None:
+            out_map["atom_energy"] = rebuilt_primal.outputs["atom_energy"]
+        combined = optimize(
+            _prune_ad_zero_branches(
+                Program(
+                    out_map,
+                    tuple(
+                        dict.fromkeys(
+                            (*rebuilt_primal.nodes, *rev_prog.nodes, edge_grad)
+                        )
+                    ),
+                )
             )
         )
-    )
-    live_inputs = {nd.attrs["name"] for nd in combined.nodes if nd.op == "input"}
-    feeds = {k: v for k, v in cur_weights.items() if k in live_inputs}
-    if seed_name in live_inputs:
-        feeds[seed_name] = np.array(
-            1.0, dtype=np.dtype(rebuilt_primal.outputs["energy"].spec.dtype)
+        live_inputs = {nd.attrs["name"] for nd in combined.nodes if nd.op == "input"}
+        feeds = {k: v for k, v in weights_map.items() if k in live_inputs}
+        if seed_name in live_inputs:
+            feeds[seed_name] = np.array(
+                1.0, dtype=np.dtype(rebuilt_primal.outputs["energy"].spec.dtype)
+            )
+        dyn_live = {k: dict(v) for k, v in dynamic_axes.items() if k in live_inputs}
+        idx_targets = {
+            k: v for k, v in (index_target_symbols or {}).items() if k in live_inputs
+        }
+        live_syms: set[str] = set(idx_targets.values())
+        for ax_map in dyn_live.values():
+            for spec_sym in ax_map.values():
+                live_syms.add(spec_sym if isinstance(spec_sym, str) else spec_sym[0])
+        sym_order_live = tuple(s for s in symbol_order if s in live_syms)
+        return TracedMlipProgram(
+            program=combined,
+            weight_feeds=feeds,
+            dynamic_axes=dyn_live,
+            symbol_order=sym_order_live,
+            seed_input_name=seed_name,
+            index_target_symbols=idx_targets,
+            pre_moment_push_variant=pre_variant,
+            moment_push_max_k=moment_max_k,
         )
-    dyn_live = {k: dict(v) for k, v in dynamic_axes.items() if k in live_inputs}
-    idx_targets = {
-        k: v for k, v in (index_target_symbols or {}).items() if k in live_inputs
-    }
-    live_syms: set[str] = set(idx_targets.values())
-    for ax_map in dyn_live.values():
-        for spec_sym in ax_map.values():
-            live_syms.add(spec_sym if isinstance(spec_sym, str) else spec_sym[0])
-    sym_order_live = tuple(s for s in symbol_order if s in live_syms)
-    return TracedMlipProgram(
-        program=combined,
-        weight_feeds=feeds,
-        dynamic_axes=dyn_live,
-        symbol_order=sym_order_live,
-        seed_input_name=seed_name,
-        index_target_symbols=idx_targets,
+
+    pre_traced = (
+        _build_vjp_traced(primal_pre_mp, weights_pre_mp)
+        if primal_pre_mp is not None and weights_pre_mp is not None
+        else None
+    )
+    return _build_vjp_traced(
+        primal,
+        cur_weights,
+        pre_variant=pre_traced,
+        moment_max_k=mp_max_k,
     )
 
 
@@ -1638,6 +1689,15 @@ def build_edge_training_program(
         exclude_names=trainable_set,
         allow_weight_folding=bool(fold_static_weights),
         allow_fp_reassociation=False,
+    )
+    primal, cur_weights, _ = push_post_aggregation_moment_contractions(
+        primal,
+        cur_weights,
+        dynamic_axes=dynamic_axes,
+        symbol_order=symbol_order,
+        index_target_symbols=index_target_symbols,
+        exclude_names=trainable_set,
+        allow_weight_folding=bool(fold_static_weights),
     )
 
     vjp1 = transpose_program(

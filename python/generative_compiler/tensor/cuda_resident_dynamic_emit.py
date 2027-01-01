@@ -73,6 +73,12 @@ from ._cuda_dynamic.nodelocal_receiver_csr import (
     emit_receiver_csr_scatter_stmt,
     match_receiver_csr_region,
 )
+from ._cuda_dynamic.receiver_moment_csr import (
+    ReceiverMomentBudget,
+    emit_receiver_moment_bwd_kernel_and_launch,
+    emit_receiver_moment_fwd_kernel_and_launch,
+    match_receiver_moment_csr,
+)
 from ._cuda_dynamic.run_grouped_mma import (
     RunGroupedMmaBudget,
     RunGroupedSimtFp32Budget,
@@ -2590,6 +2596,23 @@ def emit_cuda_resident_dynamic_source(
                     bss_bwd_skip_steps.add(s_out)
     csr_absorbed = csr_absorbed | bss_absorbed | frozenset(bss_bwd_skip_steps)
 
+    # 1d. Detect receiver-centric bilinear edge-to-node moment scatter / gather-contract
+    #     groups (both forward and reverse-mode AD) so (E, m_rows, K) moments are
+    #     never materialized in HBM or scattered with edge-parallel atomics.
+    rc_moment_budget = ReceiverMomentBudget.from_target(plan.target)
+    rc_moment_match = match_receiver_moment_csr(
+        plan,
+        sym_shapes,
+        output_step_set,
+        csr_absorbed,
+        rc_moment_budget,
+    )
+    rc_moment_absorbed = rc_moment_match.absorbed_steps
+    if rc_moment_match.fwd_groups or rc_moment_match.bwd_groups:
+        bss_hbm_keep.update(rc_moment_match.hbm_keep)
+        force_materialize_steps.update(rc_moment_match.force_materialize)
+        csr_absorbed = csr_absorbed | rc_moment_absorbed
+
     # 2. Identify large cuBLAS GEMMs and row-wise (N, W) @ (W,) -> (N,) dot-product
     #    einsums BEFORE node-local region planning so forward/backward vec_ew steps
     #    spanning a row_dot can fuse into ONE single warp-coalesced float4 kernel!
@@ -2866,6 +2889,8 @@ def emit_cuda_resident_dynamic_source(
         if edge_gemm_csr_match.edge_grad_step is not None:
             eg_barriers.append(edge_gemm_csr_match.edge_grad_step)
         csr_barriers = csr_barriers | frozenset(eg_barriers)
+    if rc_moment_match.barriers:
+        csr_barriers = csr_barriers | rc_moment_match.barriers
 
     # 3a-0. Cross-symbol runtime_indexed_select virtualization:
     #       When a materialized gather expands a smaller table (e.g. (N, W) or static)
@@ -6284,7 +6309,7 @@ def emit_cuda_resident_dynamic_source(
         #         launches and halving HBM bandwidth on deep multi-block graphs.
         raw_f32_required: set[int] = (
             set(output_step_set)
-            | set(csr_hbm_keep)
+            | (set(csr_hbm_keep) - rc_moment_match.lowp_eligible)
             | set(internal_smem_only)
             | set(gemm_beta1_alias)
             | set(used_beta1_res)
@@ -6312,6 +6337,7 @@ def emit_cuda_resident_dynamic_source(
                     raw_f32_required.add(s_rd_chk)
         fp16_gemm_outputs_elig: set[int] = set()
         fp16_gemm_inputs_elig: dict[int, set[int]] = {}
+        slice_elided_gemm_bases: dict[int, int] = {}
         for g_step in sorted(gemm_steps):
             st_g = plan.steps[g_step]
             if st_g.node.spec.dtype != "float32":
@@ -6371,6 +6397,7 @@ def emit_cuda_resident_dynamic_source(
                             fp16_gemm_inputs_elig.setdefault(
                                 slice_gemm_elided[a_g][0], set()
                             ).add(g_step)
+                            slice_elided_gemm_bases[g_step] = slice_gemm_elided[a_g][0]
                         else:
                             fp16_gemm_inputs_elig.setdefault(a_g, set()).add(g_step)
                         fp16_gemm_outputs_elig.add(g_step)
@@ -6517,12 +6544,15 @@ def emit_cuda_resident_dynamic_source(
         for s_cand in range(len(plan.steps)):
             st_c = plan.steps[s_cand]
             if (
-                st_c.virtual
+                (st_c.virtual and s_cand not in rc_moment_match.lowp_eligible)
                 or not is_dynamic_step[s_cand]
                 or s_cand in raw_f32_required
                 or s_cand in fp16_dyn_steps
                 or s_cand in uniform_constants
-                or s_cand in csr_absorbed
+                or (
+                    s_cand in csr_absorbed
+                    and s_cand not in rc_moment_match.lowp_eligible
+                )
                 or s_cand in mlp_absorbed
                 or (
                     s_cand in tile_gemm_absorbed
@@ -6553,8 +6583,13 @@ def emit_cuda_resident_dynamic_source(
             )
             if not ext_cons_c:
                 continue
-            # Never truncate scalar reductions or external outputs.
-            if any(u < 0 for u in ext_cons_c):
+            # Never truncate scalar reductions or external outputs (-1).
+            # Sentinel -2 marks CSR/moment hbm_keep consumers, which natively
+            # support low-precision U/dU buffers listed in rc_moment_match.lowp_eligible.
+            if any(
+                u == -1 or (u < 0 and s_cand not in rc_moment_match.lowp_eligible)
+                for u in ext_cons_c
+            ):
                 continue
             g_uses_c = fp16_gemm_inputs_elig.get(s_cand, set())
             # Keep single-consumer unbatched GEMM on zero-slot fused_fp16_reg_step
@@ -6581,6 +6616,16 @@ def emit_cuda_resident_dynamic_source(
                 fp16_dyn_steps.add(s_cand)
                 if g_uses_c:
                     fp16_dyn_gemms.update(g_uses_c)
+
+        # A slice-elided GEMM only takes the low-precision cuBLAS path when its
+        # base tensor is stored in low precision; when the base stays FP32 (e.g.
+        # a scatter_add output), keep the GEMM output FP32 so cuBLAS never writes
+        # CUDA_R_32F into a half-width low-precision buffer.
+        for _g_sl, _b_sl in slice_elided_gemm_bases.items():
+            if _b_sl not in fp16_dyn_steps:
+                fp16_dyn_steps.discard(_g_sl)
+                fp16_dyn_gemms.discard(_g_sl)
+                raw_f32_required.add(_g_sl)
 
         # Propagate low-precision storage backward one hop to ultra-wide dynamic
         # intermediates (W >= 256, W % 4 == 0, e.g. padded scatter/concat views
@@ -7469,6 +7514,33 @@ def emit_cuda_resident_dynamic_source(
             for s_out in (bm.dx_step, bm.db_step, bm.dh_table_step):
                 if s_out is not None and s_out in slot_first:
                     slot_first[s_out] = min(slot_first[s_out], bm.bwd_trigger_step)
+    for fg in rc_moment_match.fwd_groups:
+        for s_in in (fg.u_base_step, fg.dst_idx_step, *(it.r_step for it in fg.items)):
+            if s_in in slot_last:
+                slot_last[s_in] = max(slot_last[s_in], fg.anchor_step)
+        for it in fg.items:
+            if it.m_step in slot_first:
+                slot_first[it.m_step] = min(slot_first[it.m_step], fg.anchor_step)
+    for bg in rc_moment_match.bwd_groups:
+        bwd_ins: list[int] = [bg.dst_idx_step]
+        if bg.u_base_step is not None:
+            bwd_ins.append(bg.u_base_step)
+        for it in bg.items:
+            bwd_ins.append(it.dm_step)
+            if it.r_step is not None:
+                bwd_ins.append(it.r_step)
+        for s_in in bwd_ins:
+            if s_in in slot_last:
+                slot_last[s_in] = max(slot_last[s_in], bg.anchor_step)
+        bwd_outs: list[int] = []
+        if bg.du_merged and bg.du_out_step is not None:
+            bwd_outs.append(bg.du_out_step)
+        else:
+            bwd_outs.extend(it.du_step for it in bg.items if it.du_step is not None)
+        bwd_outs.extend(it.dr_step for it in bg.items if it.dr_step is not None)
+        for s_out in bwd_outs:
+            if s_out in slot_first:
+                slot_first[s_out] = min(slot_first[s_out], bg.anchor_step)
     if mlp_match is not None:
         if mlp_match.x_step in slot_last:
             slot_last[mlp_match.x_step] = max(
@@ -10663,6 +10735,140 @@ __global__ void __launch_bounds__(256) {kname}(
                         else None
                     ),
                 )
+            )
+
+    rc_moment_fwd_launch: dict[
+        int, tuple[str, str, str, str, list[int], list[int]]
+    ] = {}
+    rc_moment_bwd_launch: dict[int, tuple[str, str, str, list[int], list[int]]] = {}
+    if rc_moment_match.fwd_groups or rc_moment_match.bwd_groups:
+        if (
+            auto_csr_dst_idx_slot is None
+            and rc_moment_match.auto_csr_dst_idx_step is not None
+            and rc_moment_match.auto_csr_dst_idx_step in dyn_slot_id
+        ):
+            uses_auto_csr = True
+            auto_csr_dst_idx_slot = dyn_slot_id[rc_moment_match.auto_csr_dst_idx_step]
+        for fg in rc_moment_match.fwd_groups:
+            fg_dst_slot = dyn_slot_id[fg.dst_idx_step]
+            fg_can_auto = (
+                fg.e_sym == "E"
+                and fg.n_sym == "N"
+                and fg.dst_idx_dtype == "int64"
+                and auto_csr_dst_idx_slot is not None
+                and fg_dst_slot == auto_csr_dst_idx_slot
+            )
+            fg_r_slots = tuple(dyn_slot_id[it.r_step] for it in fg.items)
+            fg_m_slots = tuple(dyn_slot_id[it.m_step] for it in fg.items)
+            fg_u_slot = dyn_slot_id[fg.u_base_step]
+            fg_ksrc, fg_full, fg_chunk, fg_pre_zero = (
+                emit_receiver_moment_fwd_kernel_and_launch(
+                    fg,
+                    prefix=prefix,
+                    sym_e_id=sym_ids[fg.e_sym],
+                    sym_n_id=sym_ids[fg.n_sym],
+                    u_base_slot=fg_u_slot,
+                    dst_slot=fg_dst_slot,
+                    r_slots=fg_r_slots,
+                    m_slots=fg_m_slots,
+                    can_use_auto_csr=fg_can_auto,
+                    budget=rc_moment_budget,
+                    u_is_lowp=(fg.u_base_step in fp16_dyn_steps),
+                    lowp_ty=lowp_ty,
+                    lowp_1_to_f=lowp_1_to_f,
+                )
+            )
+            kernel_defs.append(fg_ksrc)
+            rc_moment_fwd_launch[fg.anchor_step] = (
+                fg_full,
+                fg_chunk,
+                fg_pre_zero,
+                fg.e_sym,
+                list(fg_m_slots),
+                [fg_u_slot, fg_dst_slot, *fg_r_slots],
+            )
+        for bg in rc_moment_match.bwd_groups:
+            bg_dst_slot = dyn_slot_id[bg.dst_idx_step]
+            bg_can_auto = (
+                bg.e_sym == "E"
+                and bg.n_sym == "N"
+                and bg.dst_idx_dtype == "int64"
+                and auto_csr_dst_idx_slot is not None
+                and bg_dst_slot == auto_csr_dst_idx_slot
+            )
+            bg_u_slot = (
+                dyn_slot_id[bg.u_base_step] if bg.u_base_step is not None else None
+            )
+            bg_dm_slots = tuple(dyn_slot_id[it.dm_step] for it in bg.items)
+            bg_r_slots = tuple(
+                dyn_slot_id[it.r_step] if it.r_step is not None else None
+                for it in bg.items
+            )
+            bg_du_out_slot = (
+                dyn_slot_id[bg.du_out_step]
+                if bg.du_merged and bg.du_out_step is not None
+                else None
+            )
+            bg_du_item_slots = tuple(
+                dyn_slot_id[it.du_step]
+                if (not bg.du_merged and it.du_step is not None)
+                else None
+                for it in bg.items
+            )
+            bg_dr_slots = tuple(
+                dyn_slot_id[it.dr_step] if it.dr_step is not None else None
+                for it in bg.items
+            )
+            bg_ksrc, bg_full, bg_chunk = emit_receiver_moment_bwd_kernel_and_launch(
+                bg,
+                prefix=prefix,
+                sym_e_id=sym_ids[bg.e_sym],
+                sym_n_id=sym_ids[bg.n_sym],
+                u_base_slot=bg_u_slot,
+                dst_slot=bg_dst_slot,
+                dm_slots=bg_dm_slots,
+                r_slots=bg_r_slots,
+                du_out_slot=bg_du_out_slot,
+                du_item_slots=bg_du_item_slots,
+                dr_slots=bg_dr_slots,
+                can_use_auto_csr=bg_can_auto,
+                budget=rc_moment_budget,
+                u_is_lowp=(
+                    bg.u_base_step is not None and bg.u_base_step in fp16_dyn_steps
+                ),
+                du_out_is_lowp=(
+                    bg.du_merged
+                    and bg.du_out_step is not None
+                    and bg.du_out_step in fp16_dyn_steps
+                ),
+                du_item_is_lowp=tuple(
+                    (
+                        not bg.du_merged
+                        and it.du_step is not None
+                        and it.du_step in fp16_dyn_steps
+                    )
+                    for it in bg.items
+                ),
+                lowp_ty=lowp_ty,
+                lowp_1_to_f=lowp_1_to_f,
+                lowp_f_to_1=lowp_f_to_1,
+            )
+            kernel_defs.append(bg_ksrc)
+            bg_reads = [bg_dst_slot, *bg_dm_slots]
+            if bg_u_slot is not None:
+                bg_reads.append(bg_u_slot)
+            bg_reads.extend(sl for sl in bg_r_slots if sl is not None)
+            bg_writes: list[int] = []
+            if bg_du_out_slot is not None:
+                bg_writes.append(bg_du_out_slot)
+            bg_writes.extend(sl for sl in bg_du_item_slots if sl is not None)
+            bg_writes.extend(sl for sl in bg_dr_slots if sl is not None)
+            rc_moment_bwd_launch[bg.anchor_step] = (
+                bg_full,
+                bg_chunk,
+                bg.e_sym,
+                bg_writes,
+                bg_reads,
             )
 
     mlp_create_setup = ""
@@ -15754,7 +15960,39 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                 coalescing_barrier=True,
             )
             continue
-        if i in bss_bwd_skip_steps or i in bss_absorbed:
+        if i in rc_moment_fwd_launch:
+            _rm_full, _rm_chunk, _rm_pz, _rm_sym, _rm_w, _rm_r = rc_moment_fwd_launch[i]
+            _add_eval(
+                _rm_full,
+                i,
+                i,
+                _rm_w,
+                _rm_r,
+                force_lane0=False,
+                cost=3,
+                chunk_sym=_rm_sym,
+                chunk_kind="accum",
+                pre_zero_stmt=_rm_pz,
+                chunk_stmt=_rm_chunk,
+                accum_writes=tuple(_rm_w),
+            )
+            continue
+        if i in rc_moment_bwd_launch:
+            _rm_full, _rm_chunk, _rm_sym, _rm_w, _rm_r = rc_moment_bwd_launch[i]
+            _add_eval(
+                _rm_full,
+                i,
+                i,
+                _rm_w,
+                _rm_r,
+                force_lane0=False,
+                cost=3,
+                chunk_sym=_rm_sym,
+                chunk_kind="normal",
+                chunk_stmt=_rm_chunk,
+            )
+            continue
+        if i in bss_bwd_skip_steps or i in bss_absorbed or i in rc_moment_absorbed:
             continue
         if csr_match is not None:
             if i == csr_match.fwd_scatter_step:
@@ -24923,6 +25161,8 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
             )
         ),
         "bilinear_spline_scatter_count": len(bss_matches),
+        "receiver_moment_fwd_groups": len(rc_moment_match.fwd_groups),
+        "receiver_moment_bwd_groups": len(rc_moment_match.bwd_groups),
         "bss_inline_edge_fused": bss_inline_match is not None,
         "edge_demat_fused": (
             (edge_demat_match is not None) or (edge_gemm_csr_match is not None)

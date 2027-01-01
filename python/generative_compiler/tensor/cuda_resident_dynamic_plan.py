@@ -1653,6 +1653,14 @@ def _is_pure_vec_ew_step(
                     or not cs[ax_c].is_static
                 ):
                     return False
+                # Each concat segment must be 4-float aligned so vectorized float4
+                # loads/stores never straddle segment boundaries (avoiding 4x branch
+                # duplication and ptxas sm_120 hoisted-LEA miscompilation).
+                part_elems = 1
+                for d_c in cs[ax_c:]:
+                    part_elems *= int(d_c.factor)
+                if (part_elems % 4) != 0:
+                    return False
             continue
         for ch in st.inputs:
             if plan.steps[ch].virtual:

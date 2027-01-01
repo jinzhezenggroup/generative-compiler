@@ -17,6 +17,10 @@ import typing
 from dataclasses import dataclass
 from pathlib import Path
 
+from generative_compiler.common.cuda_target import (
+    cuda_target_info,
+    normalize_cuda_architecture,
+)
 from generative_compiler.tensor.export import CudaCompileOptions, export_program
 
 from ._cuda_export_bridge import (
@@ -204,9 +208,40 @@ def compile_mlip_cuda_bundle(
     runtime_inputs = input_names - set(traced.weight_feeds.keys()) - {"bar_energy"}
     output_names = set(traced.program.outputs)
     is_dense_nlist = "extended_coord" in runtime_inputs and "coord_grad" in output_names
+    canonical_archs = tuple(normalize_cuda_architecture(a) for a in cuda_archs)
+    primary_arch = (
+        min(
+            canonical_archs,
+            key=lambda a: (
+                int(a.removeprefix("sm_")) if a.removeprefix("sm_").isdigit() else 80
+            ),
+        )
+        if canonical_archs
+        else "sm_80"
+    )
+    primary_target = cuda_target_info(primary_arch)
+
+    # Select roofline-optimal traced variant for precision_mode:
+    # SIMT precisions (fp32/fp64) and wide Tensor Core GEMMs (K >= 160) benefit
+    # strongly from post-aggregation moment contraction on N, whereas narrow
+    # low-precision Tensor Core GEMMs (K < 160 on sm_80+) sit well below the
+    # Tensor Core FLOP/byte ridge point where E-axis MMA beats extra HBM traffic.
+    _tc_precisions = ("bf16", "fp16", "fp16_fast", "tf32", "fp8")
+    _use_pre_moment_variant = (
+        traced.pre_moment_push_variant is not None
+        and precision_mode in _tc_precisions
+        and primary_target.compute_capability_major >= 8
+        and traced.moment_push_max_k < 160
+    )
+    active_traced = (
+        traced.pre_moment_push_variant
+        if _use_pre_moment_variant and traced.pre_moment_push_variant is not None
+        else traced
+    )
+
     supports_verlet_skin_reuse = (
         not is_dense_nlist
-    ) and _probe_smooth_cutoff_verlet_safe(traced, float(spec.rcut))
+    ) and _probe_smooth_cutoff_verlet_safe(active_traced, float(spec.rcut))
     bridge = lammps_abi_bridge(
         spec,
         model_id=model_id,
@@ -215,7 +250,7 @@ def compile_mlip_cuda_bundle(
         supports_verlet_skin_reuse=supports_verlet_skin_reuse,
     )
     art = export_program(
-        traced,
+        active_traced,
         out_dir,
         target="cuda",
         name=model_id,
