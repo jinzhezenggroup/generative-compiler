@@ -347,6 +347,8 @@ def match_receiver_csr_region(
     preferred_csr_map_slot: int | None = None,
     existing_reg_floats: int = 0,
     budget: ReceiverCsrBudget,
+    row_sym: str = "N",
+    edge_sym: str = "E",
 ) -> ReceiverCsrSpec | None:
     """Match a scatter-epilogue ``NodeLocal`` region for receiver-centric lowering.
 
@@ -467,14 +469,14 @@ def match_receiver_csr_region(
     m_st = plan.steps[primary_map_step]
     enables_new_auto_csr = (
         auto_csr_dst_idx_slot is None
-        and reg_sym == "E"
-        and primary_dst_sym == "N"
+        and reg_sym == edge_sym
+        and primary_dst_sym == row_sym
         and m_st.node.op == "input"
         and primary_map_dtype == "int64"
     )
     can_use_auto_csr = (
-        reg_sym == "E"
-        and primary_dst_sym == "N"
+        reg_sym == edge_sym
+        and primary_dst_sym == row_sym
         and primary_map_dtype == "int64"
         and (
             enables_new_auto_csr

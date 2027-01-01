@@ -636,3 +636,95 @@ def test_mem004_inplace_donation_isolates_macro_tile_phases() -> None:
     assert plan_iso.steps[idx_p0_b].donated_from == idx_p0_a
     # Cross-phase donation from hop 0 (p0_b) into hop 1 (p1_out) is blocked.
     assert plan_iso.steps[idx_p1_out].donated_from != idx_p0_b
+
+
+def test_dynamic_cuda_fusion_is_symbol_name_agnostic() -> None:
+    """FUS004, FUS005, and FUS008 trigger on arbitrary dynamic symbol names (not only N/E)."""
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cuda_plan import (
+        DEFAULT_DYNAMIC_SCHEDULE,
+        plan_cuda,
+    )
+    from generative_compiler.tensor.cuda_resident_dynamic_plan import (
+        infer_dynamic_symbol_roles,
+    )
+    from generative_compiler.tensor.dynamic_symbolic import propagate_symbolic_shapes
+
+    # 1. Residual MLP fwd+bwd with batch symbol "B" (no "N") must still match FUS008.
+    prog_mlp, weights_mlp, _dyn_n = _build_mlp_fwd_bwd_program(
+        ("silu", "silu"), n_rows=16, d_in=32, hidden=64, residual=True
+    )
+    bundle_b = compile_dynamic_program(
+        prog_mlp,
+        backend="cuda",
+        dynamic_axes={"x": {0: "B"}},
+        symbol_order=("B",),
+        weight_feeds=weights_mlp,
+        target="sm_80",
+    )
+    assert "fused_mlp" in bundle_b.cuda_source.lower()
+
+    # 2. Bilinear-spline scatter graph using ("V", "K") and "target_idx" (no "N"/"E"/"dst_idx")
+    #    must infer DynamicSymbolRoles(primary_row_sym="V", scatter_src_sym="K") and match FUS005 BSS!
+    rng = np.random.default_rng(77)
+    tr = ArrayApiTracer(weight_min_elements=1)
+    x_k = tr.register_input("x_k", (6,), dtype="float32", differentiable=True)
+    b_km = tr.register_input("b_km", (6, 4), dtype="float32", differentiable=True)
+    tgt_idx = tr.register_input("target_idx", (6,), dtype="int64")
+    with tr.activate():
+        coeffs = tr.asarray(
+            rng.normal(size=(8, 4 * 8, 4)).astype(np.float32), dtype="float32"
+        )
+        r_spl = tr.cubic_spline_1d(x_k, coeffs, lower=0, inv_step=1, deriv=0)
+        r_3d = tr.reshape(r_spl, (6, 4, 8))
+        b_3d = tr.reshape(b_km, (6, 4, 1))
+        msg = r_3d * b_3d
+        acc = tr.scatter_add(tr.zeros((4, 4, 8), dtype="float32"), tgt_idx, msg, axis=0)
+        loss = tr.sum(acc * acc)
+
+    fwd_prog = Program({"loss": loss.node, "acc": acc.node})
+    vjp = transpose_program(
+        fwd_prog,
+        ("loss",),
+        inputs=("x_k", "b_km"),
+        allow_comparison_where=True,
+    )
+    full_prog = optimize(
+        Program(
+            {
+                "loss": loss.node,
+                "dx": vjp.program.outputs["bar_x_k"],
+                "db": vjp.program.outputs["bar_b_km"],
+            }
+        )
+    )
+    dyn_vk = {
+        "x_k": {0: "K"},
+        "b_km": {0: "K"},
+        "target_idx": {0: "K"},
+    }
+    idx_vk = {"target_idx": "V"}
+    plan_vk = plan_cuda(
+        full_prog, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE
+    )
+    shapes_vk, _ = propagate_symbolic_shapes(
+        plan_vk, dyn_vk, ("V", "K"), index_target_symbols=idx_vk
+    )
+    roles = infer_dynamic_symbol_roles(plan_vk, shapes_vk, ("V", "K"))
+    assert roles.primary_row_sym == "V"
+    assert roles.scatter_src_sym == "K"
+    assert roles.canonical_dst_idx_step is not None
+    assert (
+        plan_vk.steps[roles.canonical_dst_idx_step].node.attrs["name"] == "target_idx"
+    )
+
+    bundle_vk = compile_dynamic_program(
+        full_prog,
+        backend="cuda",
+        dynamic_axes=dyn_vk,
+        symbol_order=("V", "K"),
+        index_target_symbols=idx_vk,
+        weight_feeds=tr.weights,
+        target="sm_80",
+    )
+    assert "bss_0_fwd" in bundle_vk.cuda_source

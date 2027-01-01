@@ -1080,6 +1080,7 @@ def match_fused_fp32_mlp_chain(
     output_step_set: set[int],
     csr_absorbed: frozenset[int],
     *,
+    row_sym: str = "N",
     max_hidden: int = 384,
     max_d_in: int = 768,
     max_layers: int = 4,
@@ -1122,8 +1123,8 @@ def match_fused_fp32_mlp_chain(
         if (
             len(a_nu) != 2
             or len(c_nu) != 2
-            or a_nu[0] != SymDim("N", 1)
-            or c_nu[0] != SymDim("N", 1)
+            or a_nu[0] != SymDim(row_sym, 1)
+            or c_nu[0] != SymDim(row_sym, 1)
             or not a_nu[1].is_static
             or not c_nu[1].is_static
         ):
@@ -1431,7 +1432,7 @@ def match_fused_fp32_mlp_chain(
         if (
             not plan.steps[dot_step].virtual
             and dot_step not in static_offsets
-            and _sym_product(sym_shapes[dot_step]) == SymDim("N", 1)
+            and _sym_product(sym_shapes[dot_step]) == SymDim(row_sym, 1)
             and plan.steps[dot_step].node.spec.dtype in ("float32", "float64")
         ):
             last_mat_ep = (dot_step, None, None, {dot_step})
@@ -1443,7 +1444,7 @@ def match_fused_fp32_mlp_chain(
             if (
                 not plan.steps[cur_e].virtual
                 and cur_e not in static_offsets
-                and _sym_product(sym_shapes[cur_e]) == SymDim("N", 1)
+                and _sym_product(sym_shapes[cur_e]) == SymDim(row_sym, 1)
                 and plan.steps[cur_e].node.spec.dtype in ("float32", "float64")
                 and (
                     e_bias_step is None
@@ -1503,7 +1504,7 @@ def match_fused_fp32_mlp_chain(
                         new_e_bias is None
                         and not plan.steps[other_u].virtual
                         and other_u not in static_offsets
-                        and _sym_product(sym_shapes[other_u]) == SymDim("N", 1)
+                        and _sym_product(sym_shapes[other_u]) == SymDim(row_sym, 1)
                         and plan.steps[other_u].node.spec.dtype == st_n.node.spec.dtype
                     ):
                         new_e_bias = other_u
@@ -1552,7 +1553,7 @@ def match_fused_fp32_mlp_chain(
                     if (
                         not plan.steps[cur_e].virtual
                         and cur_e not in static_offsets
-                        and _sym_product(sym_shapes[cur_e]) == SymDim("N", 1)
+                        and _sym_product(sym_shapes[cur_e]) == SymDim(row_sym, 1)
                         and plan.steps[cur_e].node.spec.dtype in ("float32", "float64")
                     ):
                         atom_energy_step = cur_e
@@ -1667,7 +1668,7 @@ def match_fused_fp32_mlp_chain(
                 w_bwd_static = _unwrap_identity_add(plan, dh_raw)
                 if w_bwd_static not in static_offsets or _sym_product(
                     sym_shapes[w_bwd_static]
-                ) != SymDim("N", h_width):
+                ) != SymDim(row_sym, h_width):
                     bwd_ok = False
                     break
                 w_out_bwd_step = w_bwd_static

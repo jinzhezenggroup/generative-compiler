@@ -604,6 +604,9 @@ def match_receiver_moment_csr(
     output_step_set: set[int] | frozenset[int],
     already_absorbed: frozenset[int],
     budget: ReceiverMomentBudget,
+    *,
+    row_sym: str = "N",
+    edge_sym: str = "E",
 ) -> ReceiverMomentMatchResult:
     """Match forward and backward bilinear receiver-CSR moment groups in ``plan``."""
     n_steps = len(plan.steps)
@@ -1035,8 +1038,8 @@ def match_receiver_moment_csr(
                 force_mat.add(it.r_step)
         if (
             auto_csr_dst_step is None
-            and fg.e_sym == "E"
-            and fg.n_sym == "N"
+            and fg.e_sym == edge_sym
+            and fg.n_sym == row_sym
             and fg.dst_idx_dtype == "int64"
             and plan.steps[fg.dst_idx_step].node.op == "input"
         ):
@@ -1068,8 +1071,8 @@ def match_receiver_moment_csr(
                 hbm_keep.add(it.dr_step)
         if (
             auto_csr_dst_step is None
-            and bg.e_sym == "E"
-            and bg.n_sym == "N"
+            and bg.e_sym == edge_sym
+            and bg.n_sym == row_sym
             and bg.dst_idx_dtype == "int64"
             and plan.steps[bg.dst_idx_step].node.op == "input"
         ):
@@ -1119,7 +1122,8 @@ def _csr_ptr_setup_code(
     verified_csr: bool = False,
 ) -> list[str]:
     """Host snippet selecting external ``ctx->csr.d_row_ptr`` or GPU ``auto_csr``."""
-    if can_use_auto_csr and e_sym == "E" and n_sym == "N":
+    del e_sym, n_sym
+    if can_use_auto_csr:
         d_rval_expr = (
             "nullptr"
             if verified_csr
@@ -1447,7 +1451,7 @@ void {kname}(
             f"static_cast<size_t>({elems_expr}) * sizeof(float), stream);"
         )
         zero_uncond_lines.append(memset_stmt)
-        if can_use_auto_csr and grp.e_sym == "E" and grp.n_sym == "N":
+        if can_use_auto_csr:
             zero_if_invalid_lines.append(
                 f"          {{ const int zb = std::min<int>(static_cast<int>((({elems_expr}) + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)); "
                 f"{prefix}auto_csr_zero_if_invalid_f32<<<zb, 256, 0, stream>>>("

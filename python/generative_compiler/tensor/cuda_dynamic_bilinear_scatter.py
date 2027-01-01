@@ -114,6 +114,7 @@ def _match_spline_radial_factor(
     n_m: int,
     n_c: int,
     dtype: str,
+    edge_sym: str = "E",
 ) -> tuple[int, int, int, tuple[int, ...], int, set[int]] | None:
     """Match ``R_m`` = optional ``gather(axis=1, positions=l_map)`` or ``broadcast``
     of ``cubic_spline_1d(deriv=0)``."""
@@ -138,7 +139,7 @@ def _match_spline_radial_factor(
     spl_shape = sym_shapes[cur]
     if (
         len(spl_shape) != 2
-        or spl_shape[0] != SymDim("E", 1)
+        or spl_shape[0] != SymDim(edge_sym, 1)
         or spl_shape[1].sym is not None
     ):
         return None
@@ -161,7 +162,7 @@ def _match_spline_radial_factor(
 
     x_step, coeffs_step = st.inputs
     x_shape = sym_shapes[x_step]
-    if x_shape != (SymDim("E", 1),) or plan.steps[x_step].node.spec.dtype != dtype:
+    if x_shape != (SymDim(edge_sym, 1),) or plan.steps[x_step].node.spec.dtype != dtype:
         return None
     c_st = plan.steps[coeffs_step]
     c_shape = sym_shapes[coeffs_step]
@@ -183,6 +184,7 @@ def _match_basis_factor(
     *,
     n_m: int,
     dtype: str,
+    edge_sym: str = "E",
 ) -> tuple[int, set[int]] | None:
     """Match ``B`` broadcast from ``(E, M)`` (or ``(E, M, 1)``) into ``(E, M, C)``."""
     cur, vis = _unwrap_virtual_unary(plan, factor_step, ("reshape", "broadcast"))
@@ -190,7 +192,7 @@ def _match_basis_factor(
     sh = sym_shapes[cur]
     if st.node.spec.dtype != dtype:
         return None
-    if sh == (SymDim("E", 1), SymDim(None, n_m)):
+    if sh == (SymDim(edge_sym, 1), SymDim(None, n_m)):
         return cur, vis
     return None
 
@@ -202,6 +204,8 @@ def _match_h_src_factor(
     *,
     n_c: int,
     dtype: str,
+    row_sym: str = "N",
+    edge_sym: str = "E",
 ) -> tuple[int, int, int, bool, int, set[int]] | None:
     """Match ``H_src`` = ``runtime_indexed_select(H_table, h_idx, axes=(0,))`` broadcast to ``(E, M, C)``."""
     cur, vis = _unwrap_virtual_unary(plan, factor_step, ("reshape", "broadcast"))
@@ -213,7 +217,7 @@ def _match_h_src_factor(
         or st.node.spec.dtype != dtype
     ):
         return None
-    if sym_shapes[cur] != (SymDim("E", 1), SymDim(None, n_c)):
+    if sym_shapes[cur] != (SymDim(edge_sym, 1), SymDim(None, n_c)):
         return None
     h_table_step, h_idx_step = st.inputs
     ht_sh = sym_shapes[h_table_step]
@@ -221,7 +225,7 @@ def _match_h_src_factor(
         return None
     if plan.steps[h_table_step].node.spec.dtype != dtype:
         return None
-    if ht_sh[0] == SymDim("N", 1):
+    if ht_sh[0] == SymDim(row_sym, 1):
         h_is_dyn = True
         h_static_rows = 0
     elif ht_sh[0].sym is None and int(ht_sh[0].factor) >= 1:
@@ -229,7 +233,7 @@ def _match_h_src_factor(
         h_static_rows = int(ht_sh[0].factor)
     else:
         return None
-    if sym_shapes[h_idx_step] != (SymDim("E", 1),):
+    if sym_shapes[h_idx_step] != (SymDim(edge_sym, 1),):
         return None
     if plan.steps[h_idx_step].node.spec.dtype != "int64":
         return None
@@ -266,6 +270,8 @@ def match_bilinear_spline_scatter_regions(
     *,
     excluded_steps: frozenset[int] = frozenset(),
     uniform_constants: typing.Mapping[int, typing.Any] | None = None,
+    row_sym: str = "N",
+    edge_sym: str = "E",
 ) -> list[BilinearSplineScatterMatch]:
     """Match all non-overlapping fused bilinear-spline scatter/gather regions in ``plan``."""
     uniform_set = uniform_constants or {}
@@ -287,7 +293,7 @@ def match_bilinear_spline_scatter_regions(
         out_sh = sym_shapes[fwd_idx]
         if (
             len(out_sh) != 3
-            or out_sh[0] != SymDim("N", 1)
+            or out_sh[0] != SymDim(row_sym, 1)
             or out_sh[1].sym is not None
             or out_sh[2].sym is not None
         ):
@@ -303,12 +309,12 @@ def match_bilinear_spline_scatter_regions(
 
         payload_step, dst_idx_step = st.inputs
         if sym_shapes[payload_step] != (
-            SymDim("E", 1),
+            SymDim(edge_sym, 1),
             SymDim(None, n_m),
             SymDim(None, n_c),
         ):
             continue
-        if sym_shapes[dst_idx_step] != (SymDim("E", 1),):
+        if sym_shapes[dst_idx_step] != (SymDim(edge_sym, 1),):
             continue
         if plan.steps[dst_idx_step].node.spec.dtype != "int64":
             continue
@@ -324,21 +330,38 @@ def match_bilinear_spline_scatter_regions(
         for f_step in factors:
             if spl_info is None:
                 cand = _match_spline_radial_factor(
-                    plan, sym_shapes, f_step, n_m=n_m, n_c=n_c, dtype=dtype
+                    plan,
+                    sym_shapes,
+                    f_step,
+                    n_m=n_m,
+                    n_c=n_c,
+                    dtype=dtype,
+                    edge_sym=edge_sym,
                 )
                 if cand is not None:
                     spl_info = cand
                     continue
             if b_info is None:
                 cand_b = _match_basis_factor(
-                    plan, sym_shapes, f_step, n_m=n_m, dtype=dtype
+                    plan,
+                    sym_shapes,
+                    f_step,
+                    n_m=n_m,
+                    dtype=dtype,
+                    edge_sym=edge_sym,
                 )
                 if cand_b is not None:
                     b_info = cand_b
                     continue
             if h_info is None:
                 cand_h = _match_h_src_factor(
-                    plan, sym_shapes, f_step, n_c=n_c, dtype=dtype
+                    plan,
+                    sym_shapes,
+                    f_step,
+                    n_c=n_c,
+                    dtype=dtype,
+                    row_sym=row_sym,
+                    edge_sym=edge_sym,
                 )
                 if cand_h is not None:
                     h_info = cand_h
@@ -408,7 +431,7 @@ def match_bilinear_spline_scatter_regions(
             dx_st.virtual
             or dx_st.node.op != "reduce"
             or tuple(dx_st.node.attrs.get("axes", ())) != (1,)
-            or sym_shapes[dx_step] != (SymDim("E", 1),)
+            or sym_shapes[dx_step] != (SymDim(edge_sym, 1),)
         ):
             continue
 
@@ -472,7 +495,7 @@ def match_bilinear_spline_scatter_regions(
                 and len(f_st.inputs) == 2
                 and f_st.inputs[1] == dst_idx_step
                 and sym_shapes[fb_root]
-                == (SymDim("E", 1), SymDim(None, n_m), SymDim(None, n_c))
+                == (SymDim(edge_sym, 1), SymDim(None, n_m), SymDim(None, n_c))
             ):
                 bwd_select_step = fb_root
                 bwd_internal |= fb_vis
@@ -489,7 +512,7 @@ def match_bilinear_spline_scatter_regions(
             continue
         dacc_step = plan.steps[bwd_select_step].inputs[0]
         if sym_shapes[dacc_step] != (
-            SymDim("N", 1),
+            SymDim(row_sym, 1),
             SymDim(None, n_m),
             SymDim(None, n_c),
         ):
@@ -509,7 +532,7 @@ def match_bilinear_spline_scatter_regions(
                 dacc_node.op == "reshape"
                 and len(dacc_st.inputs) == 1
                 and len(sym_shapes[dacc_st.inputs[0]]) >= 2
-                and sym_shapes[dacc_st.inputs[0]][0] == SymDim("N", 1)
+                and sym_shapes[dacc_st.inputs[0]][0] == SymDim(row_sym, 1)
                 and all(d.sym is None for d in sym_shapes[dacc_st.inputs[0]][1:])
                 and math.prod(int(d.factor) for d in sym_shapes[dacc_st.inputs[0]][1:])
                 == n_m * n_c
@@ -526,7 +549,7 @@ def match_bilinear_spline_scatter_regions(
             if (
                 dacc_node.op == "concat"
                 and len(sym_shapes[dacc_step]) >= 2
-                and sym_shapes[dacc_step][0] == SymDim("N", 1)
+                and sym_shapes[dacc_step][0] == SymDim(row_sym, 1)
                 and all(d.sym is None for d in sym_shapes[dacc_step][1:])
                 and math.prod(int(d.factor) for d in sym_shapes[dacc_step][1:])
                 == n_m * n_c
@@ -535,12 +558,12 @@ def match_bilinear_spline_scatter_regions(
             if (
                 dacc_node.op == "transpose"
                 and sym_shapes[dacc_step]
-                == (SymDim("N", 1), SymDim(None, n_m), SymDim(None, n_c))
+                == (SymDim(row_sym, 1), SymDim(None, n_m), SymDim(None, n_c))
                 and tuple(dacc_node.attrs.get("axes", ())) == (0, 2, 1)
                 and len(dacc_st.inputs) == 1
                 and not plan.steps[dacc_st.inputs[0]].virtual
                 and sym_shapes[dacc_st.inputs[0]]
-                == (SymDim("N", 1), SymDim(None, n_c), SymDim(None, n_m))
+                == (SymDim(row_sym, 1), SymDim(None, n_c), SymDim(None, n_m))
             ):
                 if consumers[dacc_step] == {prev_dacc_consumer}:
                     bwd_internal.add(dacc_step)
@@ -550,11 +573,12 @@ def match_bilinear_spline_scatter_regions(
             if (
                 dacc_node.op == "broadcast"
                 and sym_shapes[dacc_step]
-                == (SymDim("N", 1), SymDim(None, n_m), SymDim(None, n_c))
+                == (SymDim(row_sym, 1), SymDim(None, n_m), SymDim(None, n_c))
                 and tuple(dacc_node.attrs.get("axes", ())) == (0, 2)
                 and len(dacc_st.inputs) == 1
                 and not plan.steps[dacc_st.inputs[0]].virtual
-                and sym_shapes[dacc_st.inputs[0]] == (SymDim("N", 1), SymDim(None, n_c))
+                and sym_shapes[dacc_st.inputs[0]]
+                == (SymDim(row_sym, 1), SymDim(None, n_c))
             ):
                 if consumers[dacc_step] == {prev_dacc_consumer}:
                     bwd_internal.add(dacc_step)
@@ -585,7 +609,13 @@ def match_bilinear_spline_scatter_regions(
             _l_map: tuple[int, ...] = l_map,
         ) -> bool:
             cand = _match_spline_radial_factor(
-                plan, sym_shapes, step_id, n_m=_n_m, n_c=_n_c, dtype=_dtype
+                plan,
+                sym_shapes,
+                step_id,
+                n_m=_n_m,
+                n_c=_n_c,
+                dtype=_dtype,
+                edge_sym=edge_sym,
             )
             return cand is not None and cand[0] == _spl_fwd and cand[3] == _l_map
 
@@ -614,7 +644,7 @@ def match_bilinear_spline_scatter_regions(
                 and db_step is None
                 and cst.node.op == "reshape"
                 and len(cst.inputs) == 1
-                and sym_shapes[cur] == (SymDim("E", 1), SymDim(None, n_m))
+                and sym_shapes[cur] == (SymDim(edge_sym, 1), SymDim(None, n_m))
             ):
                 # When C == 1, the VJP of reshape(B_e, (E, M, 1)) is a direct
                 # reshape((E, M, 1) -> (E, M)) of dAcc_e * R_m [* H_src] (no reduce axis).
@@ -654,7 +684,7 @@ def match_bilinear_spline_scatter_regions(
                 if (
                     db_step is not None
                     or cst.virtual
-                    or sym_shapes[cur] != (SymDim("E", 1), SymDim(None, n_m))
+                    or sym_shapes[cur] != (SymDim(edge_sym, 1), SymDim(None, n_m))
                 ):
                     bwd_walk_ok = False
                     break
@@ -688,7 +718,7 @@ def match_bilinear_spline_scatter_regions(
                     h_select_step is None
                     or not h_is_dyn
                     or dh_table_step is not None
-                    or sym_shapes[cur] != (SymDim("E", 1), SymDim(None, n_c))
+                    or sym_shapes[cur] != (SymDim(edge_sym, 1), SymDim(None, n_c))
                 ):
                     bwd_walk_ok = False
                     break
@@ -732,7 +762,7 @@ def match_bilinear_spline_scatter_regions(
                     or tuple(nst.node.attrs.get("axes", ())) != (0,)
                     or len(nst.inputs) != 2
                     or nst.inputs[1] != h_idx_step
-                    or sym_shapes[nxt] != (SymDim("N", 1), SymDim(None, n_c))
+                    or sym_shapes[nxt] != (SymDim(row_sym, 1), SymDim(None, n_c))
                 ):
                     bwd_walk_ok = False
                     break

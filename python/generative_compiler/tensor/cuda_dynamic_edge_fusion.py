@@ -101,8 +101,10 @@ def _collect_e_axis_ancestors(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
     root_steps: typing.Iterable[int],
+    *,
+    edge_sym: str = "E",
 ) -> set[int]:
-    """Collect all non-input E-axis steps reachable backward from ``root_steps``."""
+    """Collect all non-input edge-axis steps reachable backward from ``root_steps``."""
     visited: set[int] = set()
     stack = list(root_steps)
     while stack:
@@ -113,7 +115,7 @@ def _collect_e_axis_ancestors(
         if st.node.op in ("input", "constant"):
             continue
         ps = _sym_product(sym_shapes[cur])
-        if cur not in root_steps and ps.sym != "E":
+        if cur not in root_steps and ps.sym != edge_sym:
             continue
         visited.add(cur)
         stack.extend(st.inputs)
@@ -646,6 +648,9 @@ def _verify_factorized_csr_edge_equivalence(
 def match_factorized_csr_edge_regions(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
+    *,
+    row_sym: str = "N",
+    edge_sym: str = "E",
 ) -> FactorizedCsrEdgeMatch | None:
     """Structurally match a factorized spline-affine-directional E->N / N->E pair in TensorIR.
 
@@ -658,8 +663,8 @@ def match_factorized_csr_edge_regions(
         for i, s in enumerate(plan.steps)
         if not s.virtual
         and s.node.op == "runtime_indexed_scatter_add"
-        and _sym_product(sym_shapes[i]).sym == "N"
-        and _sym_product(sym_shapes[s.inputs[0]]).sym == "E"
+        and _sym_product(sym_shapes[i]).sym == row_sym
+        and _sym_product(sym_shapes[s.inputs[0]]).sym == edge_sym
     ]
     if len(scatter_steps) != 1:
         return None
@@ -669,7 +674,11 @@ def match_factorized_csr_edge_regions(
         return None
     dst_idx_step = sc_step.inputs[1]
     out_sym = sym_shapes[fwd_sc]
-    if len(out_sym) != 2 or out_sym[0] != SymDim("N", 1) or not out_sym[1].is_static:
+    if (
+        len(out_sym) != 2
+        or out_sym[0] != SymDim(row_sym, 1)
+        or not out_sym[1].is_static
+    ):
         return None
     out_width = out_sym[1].factor
 
@@ -679,7 +688,7 @@ def match_factorized_csr_edge_regions(
         return None
     bwd_grad_step = out_by_name["edge_grad"]
     grad_sym = sym_shapes[bwd_grad_step]
-    if grad_sym != (SymDim("E", 1), SymDim(None, 3)):
+    if grad_sym != (SymDim(edge_sym, 1), SymDim(None, 3)):
         return None
 
     # Locate required E-axis inputs by name.
@@ -699,7 +708,7 @@ def match_factorized_csr_edge_regions(
         for i, s in enumerate(plan.steps)
         if not s.virtual
         and s.node.op == "runtime_indexed_select"
-        and _sym_product(sym_shapes[i]).sym == "E"
+        and _sym_product(sym_shapes[i]).sym == edge_sym
         and len(s.inputs) == 2
         and s.inputs[1] == dst_idx_step
         and sym_shapes[s.inputs[0]] == out_sym
@@ -709,8 +718,10 @@ def match_factorized_csr_edge_regions(
     bwd_sel_step = bwd_sels[0]
 
     # 2. Collect all E-axis ancestors of forward scatter and backward edge_grad.
-    fwd_anc = _collect_e_axis_ancestors(plan, sym_shapes, [fwd_sc])
-    bwd_anc = _collect_e_axis_ancestors(plan, sym_shapes, [bwd_grad_step])
+    fwd_anc = _collect_e_axis_ancestors(plan, sym_shapes, [fwd_sc], edge_sym=edge_sym)
+    bwd_anc = _collect_e_axis_ancestors(
+        plan, sym_shapes, [bwd_grad_step], edge_sym=edge_sym
+    )
 
     # Verify there is a single cubic_spline_1d(deriv=0) in fwd_anc and deriv=1 in bwd_anc
     # sharing the same static (M, W, 4) coeffs input.
@@ -906,7 +917,7 @@ def match_factorized_csr_edge_regions(
         if i in all_region or st.node.op in ("input", "constant"):
             continue
         for ch in st.inputs:
-            if ch in absorbed and _sym_product(sym_shapes[ch]).sym == "E":
+            if ch in absorbed and _sym_product(sym_shapes[ch]).sym == edge_sym:
                 return None
 
     # 6. Algebraically verify that both the forward payload and backward edge_grad

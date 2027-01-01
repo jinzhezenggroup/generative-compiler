@@ -298,12 +298,12 @@ def _ravel(coords: typing.Sequence[int], shape: tuple[int, ...]) -> int:
     return flat
 
 
-def _is_e_step(sh: tuple[SymDim, ...]) -> bool:
-    return any(d.sym == "E" for d in sh)
+def _is_e_step(sh: tuple[SymDim, ...], edge_sym: str = "E") -> bool:
+    return any(d.sym == edge_sym for d in sh)
 
 
-def _is_n_step(sh: tuple[SymDim, ...]) -> bool:
-    return any(d.sym == "N" for d in sh)
+def _is_n_step(sh: tuple[SymDim, ...], row_sym: str = "N") -> bool:
+    return any(d.sym == row_sym for d in sh)
 
 
 def _is_static_step(sh: tuple[SymDim, ...]) -> bool:
@@ -516,6 +516,7 @@ def match_bss_inline_edge_csr(
     weight_feeds: typing.Mapping[str, typing.Any],
     uniform_constants: typing.Mapping[int, typing.Any],
     static_offsets: typing.Mapping[int, int],
+    edge_sym: str = "E",
 ) -> BssInlineEdgeMatch | None:
     """Check whether a single BSS region can absorb the entire ``E``-axis graph."""
     if (
@@ -534,12 +535,12 @@ def match_bss_inline_edge_csr(
     src_type_e_step: int | None = None
     allowed_e_inputs: set[int] = {bss.dst_idx_step}
     for inp_i in plan.inputs:
-        if not _is_e_step(sym_shapes[inp_i]):
+        if not _is_e_step(sym_shapes[inp_i], edge_sym):
             continue
         name = plan.steps[inp_i].node.attrs.get("name")
         if name == "edge_vec":
             if (
-                sym_shapes[inp_i] != (SymDim("E", 1), SymDim(None, 3))
+                sym_shapes[inp_i] != (SymDim(edge_sym, 1), SymDim(None, 3))
                 or plan.steps[inp_i].node.spec.dtype != "float32"
             ):
                 return None
@@ -547,7 +548,7 @@ def match_bss_inline_edge_csr(
             allowed_e_inputs.add(inp_i)
         elif name == "dst_type_e":
             if (
-                sym_shapes[inp_i] != (SymDim("E", 1),)
+                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
                 or plan.steps[inp_i].node.spec.dtype != "int64"
             ):
                 return None
@@ -555,7 +556,7 @@ def match_bss_inline_edge_csr(
             allowed_e_inputs.add(inp_i)
         elif name == "src_type_e":
             if (
-                sym_shapes[inp_i] != (SymDim("E", 1),)
+                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
                 or plan.steps[inp_i].node.spec.dtype != "int64"
             ):
                 return None
@@ -573,10 +574,10 @@ def match_bss_inline_edge_csr(
     # Locate the unique E-axis output: edge_grad of shape (E, 3) float32.
     edge_grad_step: int | None = None
     for out_name, step_idx in plan.outputs:
-        if _is_e_step(sym_shapes[step_idx]):
+        if _is_e_step(sym_shapes[step_idx], edge_sym):
             if (
                 out_name != "edge_grad"
-                or sym_shapes[step_idx] != (SymDim("E", 1), SymDim(None, 3))
+                or sym_shapes[step_idx] != (SymDim(edge_sym, 1), SymDim(None, 3))
                 or plan.steps[step_idx].node.spec.dtype != "float32"
             ):
                 return None
@@ -598,7 +599,11 @@ def match_bss_inline_edge_csr(
 
     def _validate_edge_step(s: int) -> bool:
         sh = sym_shapes[s]
-        if not sh or sh[0] != SymDim("E", 1) or any(d.sym is not None for d in sh[1:]):
+        if (
+            not sh
+            or sh[0] != SymDim(edge_sym, 1)
+            or any(d.sym is not None for d in sh[1:])
+        ):
             return False
         if prod(int(d.factor) for d in sh[1:]) > max_edge_width:
             return False
