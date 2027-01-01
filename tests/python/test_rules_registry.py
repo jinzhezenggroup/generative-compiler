@@ -223,3 +223,36 @@ def test_no_extra_markdown_docs_outside_readme() -> None:
     root = Path(__file__).resolve().parents[2]
     docs_md = list((root / "docs").rglob("*.md"))
     assert docs_md == [], f"Unexpected Markdown files in docs/: {docs_md}"
+
+
+def test_all_rule_diagrams_render_valid_svg() -> None:
+    """Verify every active optimization rule and the pipeline map render valid SVG XML."""
+    import importlib.util
+    import xml.etree.ElementTree as ET
+
+    root = Path(__file__).resolve().parents[2]
+    mod_path = root / "docs" / "_ext" / "rule_diagrams.py"
+    spec = importlib.util.spec_from_file_location("_test_rule_diagrams", mod_path)
+    assert spec is not None and spec.loader is not None
+    rule_diagrams = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = rule_diagrams
+    spec.loader.exec_module(rule_diagrams)
+
+    counts = {
+        cat.prefix: len(rules.rules_by_category(cat.prefix))
+        for cat in rules.RULE_CATEGORIES
+    }
+    overview_svg = rule_diagrams.render_pipeline_overview_svg(
+        rules.RULE_CATEGORIES, counts
+    )
+    overview_root = ET.fromstring(overview_svg)
+    assert overview_root.tag.endswith("svg")
+
+    for rule in rules.OPTIMIZATION_RULES:
+        assert rule.code in rule_diagrams._RULE_DIAGRAMS, (
+            f"Missing tailored SVG diagram for rule {rule.code}"
+        )
+        svg_text = rule_diagrams.render_rule_diagram_svg(rule)
+        parsed = ET.fromstring(svg_text)
+        assert parsed.tag.endswith("svg")
+        assert rule.code in svg_text

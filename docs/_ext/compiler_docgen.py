@@ -17,6 +17,8 @@ ignored by Git so the Python source code remains the single source of truth.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import textwrap
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,9 +27,29 @@ from docutils import nodes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import ModuleType
 
     from generative_compiler.rules import OptimizationRule, RuleRedirect
     from sphinx.application import Sphinx
+
+_RULE_DIAGRAMS_MODULE: ModuleType | None = None
+
+
+def _load_rule_diagrams() -> ModuleType:
+    """Load sibling ``rule_diagrams.py`` via importlib so type-checkers need no sys.path hacks."""
+    global _RULE_DIAGRAMS_MODULE
+    if _RULE_DIAGRAMS_MODULE is not None:
+        return _RULE_DIAGRAMS_MODULE
+    mod_path = Path(__file__).resolve().with_name("rule_diagrams.py")
+    spec = importlib.util.spec_from_file_location("_gc_rule_diagrams", mod_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load rule_diagrams module from {mod_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    _RULE_DIAGRAMS_MODULE = module
+    return module
+
 
 _SEMANTICS_ROLE = {
     "bit-exact": ":badge-exact:`bit-exact`",
@@ -98,15 +120,22 @@ def _code_block(snippet: str, language: str = "python") -> str:
     return f".. code-block:: {language}\n\n{indented}\n"
 
 
+def _raw_html_block(html: str) -> str:
+    indented = textwrap.indent(html.strip(), "   ")
+    return f".. raw:: html\n\n{indented}\n"
+
+
 def _render_rule_page(rule: OptimizationRule, category_title: str) -> str:
     """Render one dedicated reStructuredText page for a single OptimizationRule."""
     from generative_compiler.rules import redirects_for_rule
 
+    rule_diagrams = _load_rule_diagrams()
     page_title = f"{rule.name} (``{rule.code}``)"
     backends_text = ", ".join(f"``{b}``" for b in rule.backends)
     source_mod, source_sym = rule.module_path, rule.symbol_name
     source_display = f"``{source_mod}.{source_sym}``"
     redirects = redirects_for_rule(rule.code)
+    diagram_svg = rule_diagrams.render_rule_diagram_svg(rule)
 
     lines: list[str] = [
         _GENERATED_HEADER,
@@ -132,6 +161,8 @@ def _render_rule_page(rule: OptimizationRule, category_title: str) -> str:
     lines.extend(
         [
             "",
+            _heading("Visual overview", "-"),
+            _raw_html_block(diagram_svg),
             _heading("What it does", "-"),
             rule.what_it_does,
             "",
@@ -206,6 +237,7 @@ def _render_rules_index() -> str:
         rules_by_category,
     )
 
+    rule_diagrams = _load_rule_diagrams()
     total = len(OPTIMIZATION_RULES)
     n_redirects = len(RULE_REDIRECTS)
     n_exact = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "bit-exact")
@@ -213,6 +245,12 @@ def _render_rules_index() -> str:
     n_sched = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "schedule")
     n_general = sum(1 for r in OPTIMIZATION_RULES if r.scope == "general")
     n_domain = sum(1 for r in OPTIMIZATION_RULES if r.scope == "domain-pattern")
+    counts_by_prefix = {
+        cat.prefix: len(rules_by_category(cat.prefix)) for cat in RULE_CATEGORIES
+    }
+    pipeline_svg = rule_diagrams.render_pipeline_overview_svg(
+        RULE_CATEGORIES, counts_by_prefix
+    )
 
     lines: list[str] = [
         _GENERATED_HEADER,
@@ -227,6 +265,10 @@ def _render_rules_index() -> str:
             ":mod:`generative_compiler.rules` on every documentation build."
         ),
         "",
+        _heading("Compiler Pipeline Map", "-"),
+        "Click any stage below to jump directly to its rules:",
+        "",
+        _raw_html_block(pipeline_svg),
         (
             f"- {_SEMANTICS_ROLE['bit-exact']} (**{n_exact} rules**): "
             "Strict IEEE-754 bitwise preservation; never reassociates floating-point reductions."
