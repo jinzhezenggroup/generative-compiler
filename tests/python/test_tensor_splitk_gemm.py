@@ -105,7 +105,11 @@ def test_plan_enables_splitk_and_emits_splitk_gemm_for_all_transposes(
     assert estimated_cuda_launches(plan) == 5
     source = emit_cuda(plan)
     assert "splitk_gemm(" in source
-    assert "splitk_splits" in plan.to_payload()["steps"][plan.outputs[0][1]]
+    payload_steps = plan.to_payload()["steps"]
+    assert isinstance(payload_steps, list)
+    output_step_payload = payload_steps[plan.outputs[0][1]]
+    assert isinstance(output_step_payload, dict)
+    assert "splitk_splits" in output_step_payload
 
 
 def test_splitk_scratch_reuses_dead_arena_hole_with_zero_extra_bytes() -> None:
@@ -211,6 +215,7 @@ def test_splitk_column_gemm_selector_cpp_contract(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable")
+    assert compiler is not None
     runtime = (ROOT / "src/tensor/cuda_runtime.cuh").read_text()
     marker = "inline int select_splitk_column_gemm_splits("
     start = runtime.index(marker)

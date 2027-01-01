@@ -260,7 +260,9 @@ def test_unified_lowering_generic_target_fp64_exec_order_strides_and_identity() 
     )
     art2d = lower_tensor_program(prog2d, spec2d, AVX2_FMA_TARGET)
     assert art2d.lowering_binding.selected.request.operands[0].strides == (3, 1)
-    assert art2d.lowering_binding.selected.execution.layouts[0].strides == (3, 1)
+    execution = art2d.lowering_binding.selected.execution
+    assert execution is not None
+    assert execution.layouts[0].strides == (3, 1)
 
     # 4) Artifact identity reflects emitted execution contract (runtime_checks and namespace).
     base_art = lower_tensor_program(prog, spec, AVX2_FMA_TARGET, namespace="ns_a")

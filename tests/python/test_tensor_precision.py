@@ -125,7 +125,9 @@ def test_precision_schedule_and_cuda_cost_identity_include_casts() -> None:
     payload = plan.to_payload()
     assert payload["precision"] == "typed-fp32-fp64"
     assert payload["precision_schedule_identity"] == precision.identity
-    assert payload["arithmetic"].endswith("no TF32 or implicit casts")
+    arithmetic = payload["arithmetic"]
+    assert isinstance(arithmetic, str)
+    assert arithmetic.endswith("no TF32 or implicit casts")
     traffic = plan.semantic_traffic
     assert traffic["precision_cast_read_bytes"] == precision.cast_read_bytes
     assert traffic["precision_cast_write_bytes"] == precision.cast_write_bytes

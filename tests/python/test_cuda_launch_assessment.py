@@ -73,12 +73,9 @@ def test_grid_bound_never_exceeds_sm_bound(
     if grid_blocks is None:
         assert record.whole_device_warp_occupancy_upper_bound is None
     else:
-        assert (
-            0
-            <= record.whole_device_warp_occupancy_upper_bound
-            <= record.per_sm_warp_occupancy_upper_bound
-            <= 1
-        )
+        whole_device = record.whole_device_warp_occupancy_upper_bound
+        assert whole_device is not None
+        assert 0 <= whole_device <= record.per_sm_warp_occupancy_upper_bound <= 1
 
 
 def test_unknown_sm_count_stays_unknown(limits: CudaLaunchLimits) -> None:

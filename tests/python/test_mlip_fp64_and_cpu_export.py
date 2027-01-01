@@ -133,7 +133,8 @@ def _make_edge_mlp_program(
 
 
 def _eval_edge_mlp_numpy(
-    coords: np.ndarray, weights: tuple[np.ndarray, ...]
+    coords: np.ndarray,
+    weights: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float],
 ) -> tuple[float, np.ndarray]:
     w1, b1, w2, b2, w3, rcut = weights
     n = coords.shape[0]

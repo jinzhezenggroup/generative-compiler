@@ -247,6 +247,7 @@ def test_conditional_cuda_gmres_emission_and_state_machine(tmp_path: Path) -> No
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable")
+    assert compiler is not None
 
     # Compile and test the exact projected-residual gating and restart state machine.
     def _extract(marker: str) -> str:

@@ -193,10 +193,12 @@ def test_weighted_gram_reuses_existing_strict_rank_k_portfolio() -> None:
     incumbent = next(
         c for c in route.candidates if c.providers[0].name == "generated.cuda"
     )
+    scientific_identity = route.request.scientific_identity
+    assert isinstance(scientific_identity, str)
     binding = bind_structured_route(
         route,
         target,
-        CompilationIdentity(route.request.scientific_identity, SOURCE),
+        CompilationIdentity(scientific_identity, SOURCE),
         qualified_incumbent=incumbent.identity,
     )
     assert binding.retained_incumbent
@@ -205,7 +207,7 @@ def test_weighted_gram_reuses_existing_strict_rank_k_portfolio() -> None:
         bind_structured_route(
             route,
             target,
-            CompilationIdentity(route.request.scientific_identity, SOURCE),
+            CompilationIdentity(scientific_identity, SOURCE),
         )
 
 

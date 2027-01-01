@@ -80,6 +80,7 @@ def test_gpu_native_cuda_resident_and_dynamic_jit_parity(tmp_path: Path) -> None
     target = _detect_cuda_target()
     if target is None:
         pytest.skip("Real CUDA GPU / nvcc unavailable on this host")
+    assert target is not None
     nvcc = _resolve_nvcc()
     assert nvcc is not None
 
@@ -161,6 +162,7 @@ def test_gpu_shared_streamed_general_transpose_and_bilinear_scatter_parity(
     target = _detect_cuda_target()
     if target is None:
         pytest.skip("Real CUDA GPU / nvcc unavailable on this host")
+    assert target is not None
     nvcc = _resolve_nvcc()
     assert nvcc is not None
 

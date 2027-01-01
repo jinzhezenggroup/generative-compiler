@@ -22,6 +22,7 @@ from framework import (
     run_jax_jaxpr_case,
     run_torch_fx_case,
 )
+from generative_compiler.array_api.array import SymbolicArray
 from generative_compiler.mlip.array_api_trace import ArrayApiTracer
 from generative_compiler.tensor import Program, execute, optimize
 
@@ -634,7 +635,7 @@ def _jax_cases() -> tuple[OpCase, ...]:
                         a[:, 0, 0], (2, 3, 5), broadcast_dimensions=(0,)
                     )
                 )
-                + jax.checkpoint(lambda u: jnp.tanh(u).sum())(a)  # type: ignore[attr-defined]
+                + jax.checkpoint(lambda u: jnp.tanh(u).sum())(a)
             ),
         ),
         OpCase(
@@ -731,10 +732,12 @@ def test_array_api_tracer_take_along_axis_and_dtype_conversions() -> None:
     with tr.activate():
         # Dynamic axis=0 take_along_axis with tiled trailing dim
         idx0_2d = tr.tile(tr.reshape(idx0, (4, 1)), (1, 4))
-        g0: typing.Any = tr.take_along_axis(arr2, idx0_2d, axis=0)
+        g0 = tr.take_along_axis(arr2, idx0_2d, axis=0)
+        assert isinstance(g0, SymbolicArray)
         # Dynamic axis=1 take_along_axis with batch=1 and tiled trailing dim
         idx1_3d = tr.tile(tr.reshape(idx1, (1, 3, 1)), (1, 1, 3))
-        g1: typing.Any = tr.take_along_axis(arr3, idx1_3d, axis=1)
+        g1 = tr.take_along_axis(arr3, idx1_3d, axis=1)
+        assert isinstance(g1, SymbolicArray)
         # Dynamic axis=1 take_along_axis on int64 array -> _DeferredIntGather -> emb lookup
         nt_g = tr.take_along_axis(nt, idx1, axis=1)
         emb_g = tr.take(emb, nt_g, axis=0)

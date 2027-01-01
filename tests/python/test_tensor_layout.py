@@ -213,7 +213,9 @@ def test_invalid_layouts_fail_closed(options: typing.Any) -> None:
 
 def test_layout_descriptors_do_not_retain_mutable_sequences() -> None:
     shape, order = [2, 3], [1, 0]
-    layout = DenseLayout(shape, order)
+    layout = DenseLayout(
+        typing.cast("typing.Any", shape), typing.cast("typing.Any", order)
+    )
     shape[0], order[0] = 99, 0
     assert layout.shape == (2, 3)
     assert layout.order == (1, 0)
@@ -271,7 +273,9 @@ def test_producer_layout_removes_packing(kind: typing.Any) -> None:
     assert plan.layout_decision.trials <= MAX_LAYOUT_TRIALS
     assert f"pack_{len(plan.steps) - 1}" not in emit_cuda(plan)
     for index in (*plan.inputs, *(i for _, i in plan.outputs)):
-        assert plan.steps[index].layout.is_c_contiguous
+        step_layout = plan.steps[index].layout
+        assert step_layout is not None
+        assert step_layout.is_c_contiguous
     assert len(plan.steps) == len(baseline.steps)
     assert plan.arena_bytes == baseline.arena_bytes
 
@@ -375,7 +379,7 @@ def test_views_outputs_and_explicit_fallback_keep_their_contracts() -> None:
     assert step.layout.is_c_contiguous
     assert plan.layout_decision.changed_steps == ()
     with pytest.raises(TypeError, match="boolean"):
-        TensorSchedule(layouts=1)
+        TensorSchedule(layouts=typing.cast("typing.Any", 1))
 
 
 def _assert_disjoint_live_allocations(plan: TensorPlan) -> None:

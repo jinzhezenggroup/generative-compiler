@@ -792,6 +792,7 @@ def test_gpu_chunked_vs_unchunked_scratch_boundary_tail_and_cuda_graph_replay(
     detected = _detect_cuda_target_and_cc()
     if detected is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    assert detected is not None
     cuda_target, cc = detected
     if gemm_precision == "bf16" and cc < (8, 0):
         pytest.skip(f"BF16 requires compute capability >= 8.0, found {cc[0]}.{cc[1]}")

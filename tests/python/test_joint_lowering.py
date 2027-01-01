@@ -207,7 +207,18 @@ def test_registry_compares_joint_variants_and_retains_negative_evidence() -> Non
     )
     assert {candidate.request_hash for candidate in offered} == {request.identity}
     assert offered[-1].reason == rejected.reason
-    assert len({candidate.execution.precision.identity for candidate in offered}) == 2
+    executions = [candidate.execution for candidate in offered]
+    assert all(execution is not None for execution in executions)
+    assert (
+        len(
+            {
+                execution.precision.identity
+                for execution in executions
+                if execution is not None
+            }
+        )
+        == 2
+    )
     with pytest.raises(ValueError, match="another request"):
         collect_lowering_candidates(
             request,
@@ -293,11 +304,13 @@ def test_shared_resource_capture_and_order_gates_keep_negative_offers(
 ) -> None:
     request = _request(constraints=constraints)
     candidate = _offer(request, workspace_bytes=workspace, provider_bytes=provider)
+    assert candidate.execution is not None
     candidate = replace(candidate, execution=replace(candidate.execution, **execution))
     (rejected,) = collect_lowering_candidates(
         request, TARGET, (_Provider(GENERATED, (candidate,)),)
     )
     assert rejected.status == "unsupported"
+    assert rejected.reason is not None
     assert reason in rejected.reason
     # Direct selection cannot bypass registry admission by reusing the ready row.
     with pytest.raises(ValueError, match=reason):
@@ -309,6 +322,7 @@ def test_selection_fails_closed_on_absence_incomplete_cost_and_missing_strict_ca
 ):
     request = _request()
     strict = _offer(request)
+    assert strict.cost is not None
     missing = replace(strict, cost=replace(strict.cost, cast_ns=None))
     with pytest.raises(ValueError, match="complete prepare"):
         select_lowering_binding(request, TARGET, COMPILATION, (missing,))
@@ -342,6 +356,8 @@ def test_binding_identity_covers_context_but_not_measured_latency() -> None:
 
     binding = bind(request, TARGET, COMPILATION, strict)
     binding.validate_context(request, TARGET, COMPILATION)
+    assert strict.cost is not None
+    assert strict.execution is not None
     changed = replace(strict, cost=replace(strict.cost, kernel_ns=101))
     assert (
         binding.cache_identity
@@ -398,19 +414,22 @@ def test_precision_layout_contract_rejects_implicit_changes() -> None:
                 request.operands,
             ),
         )
+    offer = _offer(request)
+    assert offer.execution is not None
     with pytest.raises(ValueError, match="logical axes"):
         replace(
-            _offer(request),
+            offer,
             execution=replace(
-                _offer(request).execution,
+                offer.execution,
                 layouts=(
                     replace(request.operands[0], modes=(2, 0)),
                     *request.operands[1:],
                 ),
             ),
         )
+    mixed = _offer(request, dtype="float32")
+    assert mixed.cost is not None
     with pytest.raises(ValueError, match="omits explicit cast traffic"):
-        mixed = _offer(request, dtype="float32")
         replace(mixed, cost=replace(mixed.cost, cast_bytes=0))
     with pytest.raises(ValueError, match="cast traffic"):
         CastBoundary("bad", "float64", "float32", 2, 8, 8)

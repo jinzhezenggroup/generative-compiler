@@ -1,5 +1,7 @@
 """Symbolic complexity diagnostics and opt-in contraction-tree rewrites."""
 
+from typing import Any, cast
+
 import numpy as np
 import pytest
 from generative_compiler.tensor import (
@@ -218,7 +220,10 @@ def test_degree_reduction_policy_requires_an_explicit_boolean(policy: object) ->
     space = IndexSpace("ao", "ao", 2)
     matrix = _matrix("density", space, "i", "j")
     with pytest.raises(TypeError, match="require_degree_reduction"):
-        reassociate_einsums(Program({"out": matrix}), require_degree_reduction=policy)
+        reassociate_einsums(
+            Program({"out": matrix}),
+            require_degree_reduction=cast("Any", policy),
+        )
 
 
 def test_post_reassociation_cse_shares_common_binary_intermediates() -> None:

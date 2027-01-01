@@ -129,6 +129,7 @@ def test_packed_symmetric_cuda_helpers_cpp17_exact_inverse(tmp_path: Path) -> No
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable")
+    assert compiler is not None
     header = tmp_path / "packed_sym.hpp"
     header.write_text(emit_packed_symmetric_cuda_helpers())
     probe = tmp_path / "probe.cpp"

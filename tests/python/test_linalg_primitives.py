@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -352,7 +352,7 @@ def test_linalg_frontends_array_api_torch_and_jax(tmp_path: Path) -> None:
     np.testing.assert_allclose(L_j, np.asarray(L_r), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(x_j, np.asarray(x_r), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(w_j, np.asarray(w_r), atol=1e-4, rtol=1e-4)
-    comp_jax._generative_compiler_runner.close()
+    cast("Any", comp_jax)._generative_compiler_runner.close()
     assert jax is not None and einsum is not None
 
 

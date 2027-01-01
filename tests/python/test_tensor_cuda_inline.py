@@ -152,6 +152,7 @@ def test_inline_cuda_add_preserves_seeded_accumulation(
     launcher = shutil.which("sccache") or shutil.which("ccache")
     if not compiler or not launcher:
         pytest.skip("C++ compiler and verified compiler cache are required")
+    assert compiler is not None and launcher is not None
     subprocess.run([launcher, "--version"], check=True, capture_output=True)
     scalar = input_tensor("scalar", TensorSpec(role="input"))
     program = Program(
@@ -236,6 +237,7 @@ def test_inline_cuda_preserves_bound_expression_precedence(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler is unavailable")
+    assert compiler is not None
     index = Index("t", IndexSpace("singleton", "batch", 1))
     spec = TensorSpec((index,), role="input")
     left, right = input_tensor("left", spec), input_tensor("right", spec)

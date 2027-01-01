@@ -1,6 +1,7 @@
 """CPU allocation is explicit without breaking existing positional profiles."""
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from generative_compiler.common.cuda_adapter import (
@@ -13,7 +14,7 @@ from generative_compiler.common.cuda_adapter import (
 @pytest.mark.parametrize("cpus", (True, False, 1.5, float("nan"), "4", 0, -1))
 @pytest.mark.parametrize("path", ("profile", "resolver", "executor"))
 def test_cpu_allocation_rejects_nonpositive_or_noninteger_counts(
-    cpus: object, path: str
+    cpus: Any, path: str
 ) -> None:
     with pytest.raises(ValueError, match="positive integer"):
         if path == "profile":

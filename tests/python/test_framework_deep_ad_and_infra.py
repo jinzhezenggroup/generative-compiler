@@ -503,13 +503,13 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
     with pytest.raises(TypeError):
         transpose_program("bad", ("sol_v",))  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        linearize(prog_la, "a")  # type: ignore[arg-type]
+        linearize(prog_la, "a")
     with pytest.raises(ValueError):
         linearize(prog_la, ())
     with pytest.raises(ValueError):
         linearize(prog_la, ("missing_in",))
     with pytest.raises(TypeError):
-        linearize(prog_la, ("a",), allow_comparison_where=1)  # type: ignore[arg-type]
+        linearize(prog_la, ("a",), allow_comparison_where=typing.cast("typing.Any", 1))
     with pytest.raises(ValueError):
         linearize(prog_la, ("a",), max_elements=-1)
     with pytest.raises(ValueError):
@@ -624,9 +624,7 @@ def test_domain_ir_ordered_history_gram_and_ao_adjoint_tile() -> None:
         emit_history_gram(
             oh_prog,
             cpu_sched,
-            GramBindings(
-                **{**vars(cpu_bindings), "coefficient_visit_counter": cu_visit}
-            ),
+            replace(cpu_bindings, coefficient_visit_counter=cu_visit),
         )
 
     # cuda_ao_adjoint_tile.py (ao_first=True & False, varying vs non-varying, error guard)
@@ -749,16 +747,16 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
         "column-scaled-cpu",
         "checked-pair-cuda",
     ):
-        cand = weighted_gram_candidate(plain_wg, sched_name)  # type: ignore[arg-type]
+        cand = weighted_gram_candidate(plain_wg, sched_name)
         assert isinstance(cand, LoweringCandidate)
     assert isinstance(
         weighted_gram_candidate(weighted_wg, "occupied-cuda"), LoweringCandidate
     )
     with pytest.raises(ValueError):
-        weighted_gram_candidate(weighted_wg, "occupied-scalar-cuda")  # type: ignore[arg-type]
+        weighted_gram_candidate(weighted_wg, "occupied-scalar-cuda")
     plain_nonsq, _ = canonical_regions("cuda", orbital_count=2)
     with pytest.raises(ValueError, match="square"):
-        weighted_gram_candidate(plain_nonsq, "occupied-cuda")  # type: ignore[arg-type]
+        weighted_gram_candidate(plain_nonsq, "occupied-cuda")
 
     # cuda_providers.py
     sp32 = IndexSpace("r32", "matrix", 32)

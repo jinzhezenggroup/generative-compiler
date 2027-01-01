@@ -154,7 +154,7 @@ def test_primitive_rules_and_dot_products(normal_draws: int) -> None:
     # Bound |ty/y| <= 1 and |f'(0)| <= 2 so the fixed h <= 1e-3 steps
     # have truncation error <= 2*h**2/(1-h**2), independent of RNG order.
     yv = np.copysign(
-        1.0 + np.maximum.reduce((np.abs(yv), np.abs(xv), np.abs(tx), np.abs(ty))),
+        1.0 + np.max((np.abs(yv), np.abs(xv), np.abs(tx), np.abs(ty)), axis=0),
         yv,
     )
     program = Program({"out": divide(x, y)})

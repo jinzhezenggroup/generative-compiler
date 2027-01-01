@@ -653,13 +653,13 @@ def test_select_dynamic_cuda_variant_rejects_invalid_budget() -> None:
         select_dynamic_cuda_variant(
             {"baseline": bundle},
             {"N": 5, "E": 13},
-            workspace_budget_bytes=True,  # type: ignore[arg-type]
+            workspace_budget_bytes=True,
         )
     # 64-bit bounds and strict non-bool/non-float validation.
     with pytest.raises(ValueError, match="non-negative integer"):
         estimate_dynamic_cuda_workspace(
             bundle,
-            {"N": True, "E": 13},  # type: ignore[dict-item]
+            {"N": True, "E": 13},
         )
     with pytest.raises(ValueError, match="non-negative integer"):
         estimate_dynamic_cuda_workspace(
@@ -932,7 +932,7 @@ def test_transactional_prepare_release_and_zero_budget_on_mock_program() -> None
     with pytest.raises(ValueError, match="Missing bound extents"):
         prog.prepare({"N": 10})
     with pytest.raises(ValueError, match="non-negative integer"):
-        prog.prepare({"N": True, "E": 10})  # type: ignore[dict-item]
+        prog.prepare({"N": True, "E": 10})
     with pytest.raises(ValueError, match="non-negative integer"):
         prog.prepare({"N": 10.5, "E": 10})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="must be in"):
@@ -1035,6 +1035,7 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
     dev_info = _detect_cuda_device()
     if dev_info is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    assert dev_info is not None
     cuda_arch, cc_major, cc_minor = dev_info
     if gemm_precision == "bf16" and (cc_major, cc_minor) < (8, 0):
         pytest.skip(

@@ -47,6 +47,7 @@ def _compile_so(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
+    assert compiler is not None
     cpp_path = tmp_path / f"{name}.cpp"
     so_path = tmp_path / f"{name}.so"
     cpp_path.write_text(source)

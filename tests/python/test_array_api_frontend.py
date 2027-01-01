@@ -1,6 +1,8 @@
 """Issue #633 bounded Array API frontend and TensorIR-equivalence tests."""
 
+from collections.abc import Iterable
 from fractions import Fraction
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -167,7 +169,7 @@ def test_preview_unsupported_conveniences_fail_closed() -> None:
     with pytest.raises(ValueError, match="explicit TensorIR index metadata"):
         xp.sum(vector, keepdims=True)
     with pytest.raises(TypeError, match="axis must be"):
-        xp.sum(vector, axis=[0])
+        xp.sum(vector, axis=cast("Any", [0]))
     with pytest.raises(ValueError, match="rank-2"):
         xp.matmul(vector, vector)
     with pytest.raises(TypeError, match="scientific domains"):
@@ -309,7 +311,7 @@ def test_shape_index_frontend_fails_closed_on_ambiguous_semantics() -> None:
     with pytest.raises(TypeError, match="static tuple"):
         xp.take(vector, [0, 1], axis=0)
     with pytest.raises(TypeError, match="static tuple"):
-        xp.slice(vector, (slice(0, 2),))
+        xp.slice(vector, cast("Any", (slice(0, 2),)))
 
 
 def test_captured_take_reuses_existing_jvp_and_vjp_rules() -> None:
@@ -361,4 +363,6 @@ def test_capability_report_describes_array_api_2025_12_surface() -> None:
     assert report["take_indices"] == "static-int-tuple"
     assert report["generic_slice_steps"] == "static-nonzero"
     assert report["scientific_slice_ranges"] == "static-half-open-unit-step"
-    assert "einsum_extension" in report["functions"]
+    functions = report["functions"]
+    assert isinstance(functions, Iterable)
+    assert "einsum_extension" in functions

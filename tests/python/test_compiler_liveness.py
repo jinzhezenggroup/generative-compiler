@@ -108,7 +108,7 @@ def test_duplicate_node_key_and_invalid_effect_fail_closed() -> None:
     with pytest.raises(ValueError, match="duplicate liveness node key"):
         analyze_liveness(graph, roots=("y",))
     with pytest.raises(TypeError, match="EffectKind"):
-        LivenessNode("bad", (), ("x",), "pure")
+        LivenessNode("bad", (), ("x",), typing.cast("typing.Any", "pure"))
 
 
 def test_tensor_program_live_nodes_share_common_output_demand_analysis() -> None:

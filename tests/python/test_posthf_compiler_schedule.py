@@ -1,5 +1,7 @@
 """Compiler-owned generic post-HF source-reuse scheduling."""
 
+from typing import Any, cast
+
 import pytest
 from generative_compiler.common.source_reuse import (
     SourceReuseRequest,
@@ -115,4 +117,4 @@ def test_ordered_prefix_reuse_matches_rccsd_transform_trie() -> None:
 
 def test_ordered_prefix_reuse_rejects_non_rank4_requests() -> None:
     with pytest.raises(ValueError, match="rank-4"):
-        ordered_prefix_reuse_plan([(0, 1, 2)])
+        ordered_prefix_reuse_plan(cast("Any", [(0, 1, 2)]))

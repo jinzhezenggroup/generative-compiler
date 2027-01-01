@@ -808,6 +808,7 @@ def _compile_standalone_cpp_driver(
     cxx = shutil.which("g++") or shutil.which("clang++")
     if cxx is None:
         pytest.skip("No C++17 compiler (g++/clang++) available")
+    assert cxx is not None
     cpp_path = out_dir / "active_learning_driver.cpp"
     exe_path = out_dir / "active_learning_driver"
     cpp_path.write_text(driver_src, encoding="utf-8")
@@ -2191,6 +2192,7 @@ def test_native_cuda_training_abi_standalone_driver(tmp_path: Path) -> None:
     arch = _detect_cuda_arch()
     if arch is None:
         pytest.skip("CUDA GPU or nvcc not available in this environment")
+    assert arch is not None
 
     dtype = "float32"
     fix = _build_extended_mlip_fixture(n_t=5, e_t=8, dtype=dtype, seed=80)

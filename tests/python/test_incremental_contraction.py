@@ -1113,7 +1113,7 @@ def test_make_sparse_patch_nan_detection_atol_and_old_array_shape() -> None:
                 base_version=0,
                 old_array=old,
                 new_array=old,
-                atol=bad_atol,  # type: ignore[arg-type]
+                atol=bad_atol,
             )
 
     # Introducing NaN must NOT be silently dropped as an empty patch!

@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from generative_compiler.common.prepared_execution import (
@@ -14,8 +15,8 @@ def digest(value: object) -> str:
     return canonical_hash(value)
 
 
-def request(**changes: object) -> PreparedExecutionRequest:
-    values = {
+def request(**changes: Any) -> PreparedExecutionRequest:
+    values: dict[str, Any] = {
         "kind": "test",
         "scientific_identity": digest("science"),
         "target_identity": digest("target"),

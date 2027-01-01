@@ -34,12 +34,30 @@ jobs:
           cache-suffix: core-py3.13
 
       - name: Install package and dev dependencies
-        run: uv pip install --system -e ".[dev]"
+        run: uv pip install --system -e ".[dev,docs]"
 
       - name: Ruff lint and format check
         run: |
           ruff check .
           ruff format --check .
+
+      - name: Ty static type check (100% coverage)
+        run: |
+          # Enforce strict import resolution across all non-optional-frontend
+          # packages, tools, and docs (torch/jax are checked with full stubs in
+          # frontend-tests), plus full-repo type checking across all 434 files.
+          ty check \
+            python/generative_compiler/__init__.py \
+            python/generative_compiler/rules.py \
+            python/generative_compiler/array_api \
+            python/generative_compiler/common \
+            python/generative_compiler/mlip \
+            python/generative_compiler/pt2_export \
+            python/generative_compiler/tensor \
+            python/generative_compiler/tf_graphdef \
+            tools \
+            docs
+          ty check --ignore unresolved-import
 
       - name: Pyright static type check
         run: pyright
@@ -161,7 +179,11 @@ jobs:
       - name: Install CPU PyTorch, JAX, and package
         run: |
           uv pip install --system --index-url https://download.pytorch.org/whl/cpu torch
-          uv pip install --system jax jaxlib -e ".[dev]"
+          uv pip install --system jax jaxlib -e ".[dev,docs]"
+
+      - name: Ty full-repo static type check (with PyTorch & JAX)
+        if: matrix.run_smoke
+        run: ty check
 
       - name: Verify frontend imports and torch.compile backend registration
         if: matrix.run_smoke

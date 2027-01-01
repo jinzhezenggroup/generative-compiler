@@ -278,6 +278,7 @@ def test_packed_spatial_and_spin_orbital_metrics_are_distinct() -> None:
 
 def test_transpose_carries_symmetry_and_constant_zero_orbits() -> None:
     case = example_cases()[1]
+    assert case.packing is not None
     t = input_tensor("t", case.packing.spec)
     p = Program({"permuted": transpose(t, (2, 0, 3, 1))})
     value = case.inputs["g"]

@@ -1,14 +1,16 @@
 """Executable cache checks for input consumption and local-header topology."""
 
 import ctypes
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from generative_compiler.common.cpp_adapter import CppCompilerAdapter
 from generative_compiler.common.native_runtime import compile_runtime_bundle
 
 
-def value(artifact: object, symbol: str = "value") -> int:
+def value(artifact: Any, symbol: str = "value") -> int:
     call = getattr(ctypes.CDLL(str(artifact.library)), symbol)
     call.restype = ctypes.c_int
     return call()
@@ -66,15 +68,18 @@ def test_local_header_association_participates_in_bundle_identity(
 
 @pytest.mark.parametrize("libraries", (("m",), iter(("m",))))
 def test_bundle_library_arguments_reach_compiler(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, libraries: object
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, libraries: Iterable[str]
 ) -> None:
     source = tmp_path / "value.cpp"
     source.write_text('extern "C" int value(){return 19;}\n')
     original = CppCompilerAdapter.compile_shared_many
 
     def checked(
-        self: object, sources: object, output: object, **kwargs: object
-    ) -> object:
+        self: CppCompilerAdapter,
+        sources: Iterable[Path],
+        output: Path,
+        **kwargs: Any,
+    ) -> Any:
         assert tuple(kwargs["libraries"]) == ("m",)
         return original(self, sources, output, **kwargs)
 

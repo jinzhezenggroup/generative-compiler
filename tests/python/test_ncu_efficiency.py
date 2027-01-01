@@ -126,8 +126,9 @@ def test_partial_local_counters_do_not_claim_a_measured_total(
         local_load_requests=measured_requests,
         local_store_requests=measured_requests,
     ).to_payload()
-    fields = payload["evidence"]
-    assert isinstance(fields, dict)
+    raw_fields = payload["evidence"]
+    assert isinstance(raw_fields, dict)
+    fields = typing.cast("dict[str, typing.Any]", raw_fields)
     if omit_counter:
         del fields[missing_counter]
     else:
@@ -154,8 +155,9 @@ def test_unknown_barrier_counter_does_not_rule_out_barrier_tuning(
         local_load_requests=7,
         local_store_requests=7,
     ).to_payload()
-    fields = payload["evidence"]
-    assert isinstance(fields, dict)
+    raw_fields = payload["evidence"]
+    assert isinstance(raw_fields, dict)
+    fields = typing.cast("dict[str, typing.Any]", raw_fields)
     if omit_counter:
         del fields["barrier_cycles_per_issued_instruction"]
 

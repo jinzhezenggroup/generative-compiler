@@ -343,6 +343,7 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
     target = _detect_cuda_target()
     if target is None:
         pytest.skip("Real CUDA GPU / nvcc unavailable on this host")
+    assert target is not None
 
     # Use 64x64 with a dynamic M axis so the CUDA backend lowers to real cuBLAS
     # Tensor Core GEMMs (CUDA_R_16F / CUDA_R_16BF / CUDA_R_32F).

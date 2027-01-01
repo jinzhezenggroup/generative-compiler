@@ -86,7 +86,7 @@ def test_dense_layout_is_part_of_boundary_identity_and_strict_replay() -> None:
     with pytest.raises(ValueError, match="itemsize"):
         ProgramBuffer("matrix", 48, itemsize=8)
     with pytest.raises(TypeError, match="DenseLayout"):
-        ProgramBuffer("matrix", 48, layout="C", itemsize=8)
+        ProgramBuffer("matrix", 48, layout=typing.cast("typing.Any", "C"), itemsize=8)
 
 
 def test_serialization_is_detached_strict_and_deterministic() -> None:

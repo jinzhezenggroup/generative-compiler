@@ -187,6 +187,7 @@ def test_scalar_cpp_and_cuda_emit_rational_power_lowering_parity(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable")
+    assert compiler is not None
 
     out_decls = ", ".join(f"o_{k}" for k in range(len(exponents)))
     exp_list = ", ".join(f"{float(e):.17g}" for e in exponents)

@@ -1,5 +1,6 @@
 """Execute generated affine arithmetic with a serial host CUDA launch shim."""
 
+import importlib
 import re
 import shutil
 import subprocess
@@ -39,6 +40,7 @@ def test_affine_cuda_add_preserves_seeded_accumulation(
     launcher = shutil.which("sccache") or shutil.which("ccache")
     if not compiler or not launcher:
         pytest.skip("C++ compiler and verified compiler cache are required")
+    assert compiler is not None and launcher is not None
     subprocess.run([launcher, "--version"], check=True, capture_output=True)
     scalar = input_tensor("scalar", TensorSpec(role="input"))
     program = Program(
@@ -120,6 +122,7 @@ def test_affine_cuda_schedule_preserves_checks_outputs_and_duplicate_operands(
     launcher = shutil.which("sccache") or shutil.which("ccache")
     if not compiler or not launcher:
         pytest.skip("C++ compiler and verified compiler cache are required")
+    assert compiler is not None and launcher is not None
     subprocess.run([launcher, "--version"], check=True, capture_output=True)
     indices = (Index("sample", IndexSpace("sample", "batch", 3)),) if vector else ()
     first = input_tensor("first", TensorSpec(indices, role="input"))
@@ -203,6 +206,7 @@ def test_affine_cuda_publication_overlap_covers_right_lanes(tmp_path: Path) -> N
     launcher = shutil.which("sccache") or shutil.which("ccache")
     if not compiler or not launcher:
         pytest.skip("C++ compiler and verified compiler cache are required")
+    assert compiler is not None and launcher is not None
     subprocess.run([launcher, "--version"], check=True, capture_output=True)
     scalar = input_tensor("scalar", TensorSpec(role="input"))
     program = Program({"value": multiply(scalar, scalar)})
@@ -288,6 +292,7 @@ def test_affine_cuda_multi_axis_epilogue_interleaving_and_hoisting(
     launcher = shutil.which("sccache") or shutil.which("ccache")
     if not compiler or not launcher:
         pytest.skip("C++ compiler and verified compiler cache are required")
+    assert compiler is not None and launcher is not None
     subprocess.run([launcher, "--version"], check=True, capture_output=True)
 
     from generative_compiler.tensor import (
@@ -410,6 +415,7 @@ def test_affine_cuda_matrix_kernel_parity_and_division_free_lowering(
     launcher = shutil.which("sccache") or shutil.which("ccache")
     if not compiler or not launcher:
         pytest.skip("C++ compiler and verified compiler cache are required")
+    assert compiler is not None and launcher is not None
     subprocess.run([launcher, "--version"], check=True, capture_output=True)
 
     from dataclasses import replace
@@ -662,7 +668,8 @@ def test_affine_cuda_tiled_transpose_and_broadcast_device_parity(
         pytest.skip("requires an explicitly allocated CUDA device")
 
     from generative_compiler.tensor import broadcast, transpose
-    from generativeqc.profiles import find_nvcc
+
+    find_nvcc = importlib.import_module("generativeqc.profiles").find_nvcc
 
     nvcc = find_nvcc()
     assert nvcc is not None, "CUDA hardware test requires NVCC"
