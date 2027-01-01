@@ -158,7 +158,9 @@ def _load_cudart() -> ctypes.CDLL:
     ]
     nvcc = shutil.which("nvcc")
     if nvcc is not None:
-        candidates.append(str(Path(nvcc).resolve().parents[1] / "lib64" / "libcudart.so"))
+        candidates.append(
+            str(Path(nvcc).resolve().parents[1] / "lib64" / "libcudart.so")
+        )
     for name in candidates:
         try:
             lib = ctypes.CDLL(name)
@@ -189,7 +191,9 @@ def _reserve_vram_down_to(
     total_b = ctypes.c_size_t(0)
     for step_sz in (1024 * 1024 * 1024, 128 * 1024 * 1024, 16 * 1024 * 1024):
         while True:
-            assert cudart.cudaMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b)) == 0
+            assert (
+                cudart.cudaMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b)) == 0
+            )
             if free_b.value <= target_free_bytes + step_sz:
                 break
             ptr = ctypes.c_void_p(0)
@@ -296,7 +300,10 @@ def test_gpu_mlip_bridge_cuda_prepare_oom_message(tmp_path: Path) -> None:
     # Load compiled MLIP .so and trigger an intentional cuda_prepare(full) OOM via huge
     # synthetic neighbor count / VRAM reservation, verifying the formatted last_error.
     lib = ctypes.CDLL(str(art.so_path))
-    lib.gqc_mlip_cuda_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.gqc_mlip_cuda_create.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
     lib.gqc_mlip_cuda_create.restype = ctypes.c_int32
     lib.gqc_mlip_cuda_destroy.argtypes = [ctypes.c_void_p]
     lib.gqc_mlip_cuda_last_error.argtypes = [ctypes.c_void_p]
