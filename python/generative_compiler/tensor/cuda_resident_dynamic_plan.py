@@ -990,6 +990,20 @@ def _is_node_local_step(
                         return False
             if not saw_out_ax_node:
                 return False
+        if nd.op == "sampled_contract":
+            if int(_sym_product(sym_shapes[idx]).factor) > 4096:
+                return False
+            if _leading_sym_axis(sym_shapes[idx], node_sym) is None:
+                return False
+            s0_sc = sym_shapes[plan.steps[idx].inputs[0]]
+            s1_sc = sym_shapes[plan.steps[idx].inputs[1]]
+            if not (
+                s0_sc[-2].is_static
+                and s0_sc[-1].is_static
+                and s1_sc[-2].is_static
+                and s1_sc[-1].is_static
+            ):
+                return False
         # Verify every non-virtual input is either static or leading node_sym
         # (except the indexed source table of runtime_indexed_select, validated above).
         for inp_pos, ch in enumerate(plan.steps[idx].inputs):
@@ -1629,12 +1643,18 @@ def _plan_node_local_regions(
                     _is_pure_vec_ew_step(plan, s, sym_shapes, w0, node_sym) for s in grp
                 )
             )
-            is_warp_matmul = (
-                len(grp) == 1
-                and plan.steps[grp[0]].node.op == "einsum"
-                and len(plan.steps[grp[0]].inputs) == 2
-                and len(sym_shapes[grp[0]]) == 3
-                and w0 >= 64
+            is_warp_matmul = len(grp) == 1 and (
+                (
+                    plan.steps[grp[0]].node.op == "einsum"
+                    and len(plan.steps[grp[0]].inputs) == 2
+                    and len(sym_shapes[grp[0]]) == 3
+                    and w0 >= 64
+                )
+                or (
+                    plan.steps[grp[0]].node.op == "sampled_contract"
+                    and len(plan.steps[grp[0]].inputs) == 2
+                    and len(sym_shapes[grp[0]]) == 2
+                )
             )
             if len(grp) == 1 and not is_ew and not is_warp_matmul:
                 continue

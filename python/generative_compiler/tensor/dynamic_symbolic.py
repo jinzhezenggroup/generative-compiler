@@ -731,6 +731,37 @@ def propagate_symbolic_shapes(
             broadcast_created[i] = {
                 ax for ax in broadcast_created[args[0]] if ax != axis
             }
+        elif node.op == "sampled_contract":
+            s0, s1 = sym_shapes[args[0]], sym_shapes[args[1]]
+            batch_rank = len(s0) - 2
+            if not (
+                s0[-2].is_static
+                and s0[-1].is_static
+                and s1[-2].is_static
+                and s1[-1].is_static
+            ):
+                raise ValueError(
+                    f"step {i} (sampled_contract) requires static inner matrix axes"
+                )
+            batch_dims: list[SymDim] = []
+            for ax in range(batch_rank):
+                d0, d1 = s0[ax], s1[ax]
+                if d0 == d1:
+                    batch_dims.append(d0)
+                elif d0.is_static and ax in broadcast_created[args[0]]:
+                    batch_dims.append(d1)
+                elif d1.is_static and ax in broadcast_created[args[1]]:
+                    batch_dims.append(d0)
+                else:
+                    raise ValueError(
+                        f"step {i} (sampled_contract) incompatible batch dims {d0} vs {d1} on axis {ax}"
+                    )
+            s = (*batch_dims, SymDim(None, shape[-1]))
+            broadcast_created[i] = {
+                ax
+                for ax in range(batch_rank)
+                if ax in broadcast_created[args[0]] and ax in broadcast_created[args[1]]
+            }
         elif node.op == "reduce":
             src_s = sym_shapes[args[0]]
             red_axes = set(a["axes"])

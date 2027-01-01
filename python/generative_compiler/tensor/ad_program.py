@@ -87,6 +87,7 @@ from .ir import (
     runtime_indexed_select,
     runtime_segment_broadcast,
     runtime_segment_sum,
+    sampled_contract,
     scaled_bilinear,
     scatter_add,
     segment_sum,
@@ -968,6 +969,23 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         return segment_sum(
             tangent, axis, node.attrs["offsets"], node.spec.indices[axis]
         )
+    if node.op == "sampled_contract":
+        dlhs, drhs = operand_tangents
+        lhs, rhs = node.inputs
+        rows = node.attrs["row_indices"]
+        cols = node.attrs["col_indices"]
+        coeff = _coefficient(node.attrs["coefficient"])
+        out_idx = node.spec.indices[-1]
+        terms: list[Node] = []
+        if dlhs is not None:
+            terms.append(
+                sampled_contract(dlhs, rhs, rows, cols, out_idx, coefficient=coeff)
+            )
+        if drhs is not None:
+            terms.append(
+                sampled_contract(lhs, drhs, rows, cols, out_idx, coefficient=coeff)
+            )
+        return _combine(terms)
     if node.op == "runtime_segment_sum":
         axis = node.attrs["axis"]
         return runtime_segment_sum(
@@ -1016,9 +1034,15 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
 
 
 def _vjp_einsum(
-    node: Node, bar: Node, active: tuple[bool, ...], *, max_elements: int
+    node: Node,
+    bar: Node,
+    active: tuple[bool, ...],
+    *,
+    max_elements: int,
+    primal_sparse_pairs: typing.Mapping[Node, tuple[tuple[int, ...], tuple[int, ...]]]
+    | None = None,
 ) -> list[Node | None]:
-    """Build only requested operand adjoints, including diagonal embeddings."""
+    """Build only requested operand adjoints, including diagonal embeddings and structured sparse VJPs."""
     labels = node.attrs["labels"]
     output = node.attrs["output"]
     coefficient = _coefficient(node.attrs["coefficient"])
@@ -1032,6 +1056,71 @@ def _vjp_einsum(
             contributions.append(None)
             continue
         operand = node.inputs[differentiated]
+        # Structured sparse VJP: when differentiating a binary batched matrix
+        # contraction Y = A @ X (or A^T @ X) w.r.t. an operand A whose primal
+        # StaticSupport proves <= 75% of entries are non-constant, emit a
+        # compact ``sampled_contract`` over ONLY the live (row, col) pairs
+        # instead of a dense (M, K) contraction.
+        if (
+            primal_sparse_pairs is not None
+            and operand in primal_sparse_pairs
+            and len(labels) == 2
+            and len(operand_labels) >= 2
+            and len(set(operand_labels)) == len(operand_labels)
+            and operand.spec.dtype in ("float32", "float64")
+            and not operand.spec.symmetries
+        ):
+            other_idx = 1 - differentiated
+            other = node.inputs[other_idx]
+            other_labels = labels[other_idx]
+            op_batch = operand_labels[:-2]
+            op_r, op_c = operand_labels[-2], operand_labels[-1]
+            if (
+                len(other_labels) == len(operand_labels)
+                and len(output) == len(operand_labels)
+                and other_labels[:-2] == op_batch
+                and output[:-2] == op_batch
+                and other_labels[-1] == output[-1]
+                and other_labels[-1] not in operand_labels
+                and bar.spec.shape[-1] >= 4
+            ):
+                nz_rows, nz_cols = primal_sparse_pairs[operand]
+                m_op, n_op = operand.spec.shape[-2], operand.spec.shape[-1]
+                if (output[-2] == op_r and other_labels[-2] == op_c) or (
+                    output[-2] == op_c and other_labels[-2] == op_r
+                ):
+                    transposed_op = output[-2] == op_c
+                    sc_rows = nz_cols if transposed_op else nz_rows
+                    sc_cols = nz_rows if transposed_op else nz_cols
+                    flat_positions = tuple(
+                        r * n_op + c for r, c in zip(nz_rows, nz_cols, strict=True)
+                    )
+                    q_len = len(flat_positions)
+                    q_index = Index(
+                        f"_svjp_q_{q_len}",
+                        IndexSpace(f"_svjp_dim_{q_len}", "auxiliary", q_len),
+                    )
+                    flat_index = Index(
+                        f"_svjp_flat_{m_op * n_op}",
+                        IndexSpace(
+                            f"_svjp_dim_{m_op * n_op}", "auxiliary", m_op * n_op
+                        ),
+                    )
+                    sc_node = sampled_contract(
+                        bar,
+                        other,
+                        sc_rows,
+                        sc_cols,
+                        q_index,
+                        coefficient=coefficient,
+                    )
+                    sc_axis = len(sc_node.spec.indices) - 1
+                    flat_target = _safe_mapped_axis_index(sc_node, sc_axis, flat_index)
+                    scattered = scatter_add(
+                        sc_node, sc_axis, flat_positions, flat_target
+                    )
+                    contributions.append(reshape(scattered, operand.spec.indices))
+                    continue
         occurrences = {}
         for axis, label in enumerate(operand_labels):
             occurrences.setdefault(label, []).append(axis)
@@ -1134,7 +1223,13 @@ def _safe_mapped_axis_index(bar: Node, axis: int, target_index: Index) -> Index:
 
 
 def _vjp_graph(
-    node: Node, bar: Node, active: tuple[bool, ...], *, max_elements: int
+    node: Node,
+    bar: Node,
+    active: tuple[bool, ...],
+    *,
+    max_elements: int,
+    primal_sparse_pairs: typing.Mapping[Node, tuple[tuple[int, ...], tuple[int, ...]]]
+    | None = None,
 ) -> list[Node | None]:
     """Build active operand adjoints; prune before allocating any constants.
 
@@ -1439,7 +1534,13 @@ def _vjp_graph(
             for index, needed in enumerate(active)
         ]
     if node.op == "einsum":
-        return _vjp_einsum(node, bar, active, max_elements=max_elements)
+        return _vjp_einsum(
+            node,
+            bar,
+            active,
+            max_elements=max_elements,
+            primal_sparse_pairs=primal_sparse_pairs,
+        )
     if node.op == "transpose":
         inverse = _inverse_permutation(node.attrs["axes"])
         if inverse == tuple(range(len(inverse))):
@@ -1566,6 +1667,49 @@ def _vjp_graph(
                 _safe_mapped_axis_index(bar, axis, node.inputs[0].spec.indices[axis]),
             )
         ]
+    if node.op == "sampled_contract":
+        lhs, rhs = node.inputs
+        rows = node.attrs["row_indices"]
+        cols = node.attrs["col_indices"]
+        coeff = _coefficient(node.attrs["coefficient"])
+        bar_s = _scale(bar, node.attrs["coefficient"]) if coeff != 1 else bar
+        batch_rank = len(lhs.spec.indices) - 2
+        mat_axis = batch_rank
+        q_idx = bar_s.spec.indices[-1]
+        out_contribs: list[Node | None] = [None, None]
+        if active[0]:
+            rhs_sel = indexed_gather(
+                rhs, mat_axis, cols, _safe_mapped_axis_index(rhs, mat_axis, q_idx)
+            )
+            b_exp = broadcast(bar_s, rhs_sel.spec.indices, tuple(range(batch_rank + 1)))
+            prod_l = multiply(b_exp, rhs_sel)
+            dl = scatter_add(
+                prod_l,
+                mat_axis,
+                rows,
+                _safe_mapped_axis_index(prod_l, mat_axis, lhs.spec.indices[mat_axis]),
+            )
+            if dl.spec.indices != lhs.spec.indices:
+                dl = reshape(dl, lhs.spec.indices)
+            out_contribs[0] = dl
+        if active[1]:
+            lhs_sel = indexed_gather(
+                lhs, mat_axis, rows, _safe_mapped_axis_index(lhs, mat_axis, q_idx)
+            )
+            b_exp_r = broadcast(
+                bar_s, lhs_sel.spec.indices, tuple(range(batch_rank + 1))
+            )
+            prod_r = multiply(b_exp_r, lhs_sel)
+            dr = scatter_add(
+                prod_r,
+                mat_axis,
+                cols,
+                _safe_mapped_axis_index(prod_r, mat_axis, rhs.spec.indices[mat_axis]),
+            )
+            if dr.spec.indices != rhs.spec.indices:
+                dr = reshape(dr, rhs.spec.indices)
+            out_contribs[1] = dr
+        return out_contribs
     if node.op == "runtime_segment_sum":
         axis = node.attrs["axis"]
         return [
@@ -1967,6 +2111,15 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
         axis = node.attrs["axis"]
         return segment_sum(
             inputs[0], axis, node.attrs["offsets"], node.spec.indices[axis]
+        )
+    if node.op == "sampled_contract":
+        return sampled_contract(
+            inputs[0],
+            inputs[1],
+            node.attrs["row_indices"],
+            node.attrs["col_indices"],
+            node.spec.indices[-1],
+            coefficient=Fraction(*node.attrs["coefficient"]),
         )
     if node.op == "runtime_segment_sum":
         axis = node.attrs["axis"]
@@ -3177,6 +3330,14 @@ def transpose_program(
         cotangent = _derivative_input(node, generated)
         cotangent_nodes.append(cotangent)
         bar_terms.setdefault(node, []).append(cotangent)
+    # Pre-AD StaticSupport analysis on primal einsum matrix operands so
+    # ``_vjp_einsum`` emits structured ``sampled_contract`` VJPs directly
+    # without constructing dense cotangents for sparse/block-diagonal matrices.
+    primal_sparse_pairs: dict[Node, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+    if any(n.op == "einsum" for n in relevant):
+        from .static_support import analyze_primal_sparse_matrix_pairs
+
+        primal_sparse_pairs = analyze_primal_sparse_matrix_pairs(program, relevant)
     generated_nodes: list[Node] = list(cotangent_nodes)
     unwrapped_adds: set[Node] = set()
     applied_special: list[dict[str, str]] = []
@@ -3220,7 +3381,13 @@ def transpose_program(
                 where(condition, zero, bar) if active[2] else None,
             ]
         else:
-            contributions = _vjp_graph(node, bar, active, max_elements=max_elements)
+            contributions = _vjp_graph(
+                node,
+                bar,
+                active,
+                max_elements=max_elements,
+                primal_sparse_pairs=primal_sparse_pairs,
+            )
         for operand, contribution in zip(node.inputs, contributions, strict=True):
             if contribution is None:
                 continue

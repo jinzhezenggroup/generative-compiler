@@ -247,6 +247,324 @@ def _compute_structural_sparsity_masks(
     return struct_masks, demand_masks
 
 
+def _try_emit_warp_sampled_contract(
+    *,
+    s: int,
+    st_s: typing.Any,
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    reg: typing.Any,
+    reg_sym: str,
+    eff_smem_offsets: typing.Mapping[int, int],
+    dyn_slot_id: typing.Mapping[int, int],
+    fp16_dyn_steps: typing.AbstractSet[int],
+    eff_use_offs_ptr: bool,
+    fp16_step: int | None,
+    fp16_skip_f32: bool,
+    lowp_ty: str,
+    lowp_f_to_1: str,
+    lowp_1_to_f: str,
+    nl_reg_promoted: typing.AbstractSet[int] = frozenset(),
+    nl_reg_var_names: typing.Mapping[int, str] = {},
+) -> str | None:
+    """Emit a zero-dense-buffer warp-cooperative (kNodeW=32) kernel for ``sampled_contract``.
+
+    Computes ``out[node_i, q] = coeff * sum_{k=0}^{K-1} lhs[node_i, r_q, k] * rhs[node_i, c_q, k]``
+    using lane-parallel inner-K products, register-reused operand rows grouped by
+    identical column masks, and <=8-way butterfly ``__shfl_xor_sync`` reductions.
+    Writes ONLY the ``Q`` live outputs (never allocating or writing a dense M x N buffer).
+    """
+    sh_o = sym_shapes[s]
+    if len(sh_o) != 2 or sh_o[0] != SymDim(reg_sym, 1) or not sh_o[1].is_static:
+        return None
+    q_len = int(sh_o[1].factor)
+    if q_len <= 0 or q_len > 1024:
+        return None
+    in0, in1 = st_s.inputs[0], st_s.inputs[1]
+    sh0, sh1 = sym_shapes[in0], sym_shapes[in1]
+    if (
+        len(sh0) != 3
+        or len(sh1) != 3
+        or sh0[0] != SymDim(reg_sym, 1)
+        or sh1[0] != SymDim(reg_sym, 1)
+        or not (
+            sh0[1].is_static
+            and sh0[2].is_static
+            and sh1[1].is_static
+            and sh1[2].is_static
+        )
+    ):
+        return None
+    k_sc = int(sh0[2].factor)
+    if k_sc > 32 or k_sc != int(sh1[2].factor):
+        return None
+    m_sc = int(sh0[1].factor)
+    n_sc = int(sh1[1].factor)
+
+    def _unwrap_mat(src: int) -> int | None:
+        cur = src
+        while plan.steps[cur].virtual:
+            nd_c = plan.steps[cur].node
+            if (
+                nd_c.op in ("reshape", "stop_gradient")
+                and len(plan.steps[cur].inputs) == 1
+            ):
+                cur = plan.steps[cur].inputs[0]
+                continue
+            return None
+        return cur if plan.steps[cur].node.spec.dtype == "float32" else None
+
+    a_src = _unwrap_mat(in0)
+    b_src = _unwrap_mat(in1)
+    if a_src is None or b_src is None:
+        return None
+
+    def _load_2d(src: int, r_idx: int, rows_dim: int) -> str | None:
+        if nl_reg_promoted and src in nl_reg_promoted:
+            if nl_reg_promoted[src] == rows_dim * 32:
+                v_reg = nl_reg_var_names.get(src, f"reg_s{src}")
+                return f"{v_reg}[{r_idx}]"
+            return None
+        if src in eff_smem_offsets:
+            return f"sm_node[{eff_smem_offsets[src]}u + {r_idx * k_sc}u + static_cast<unsigned int>(l_lane)]"
+        if src in dyn_slot_id:
+            sl = dyn_slot_id[src]
+            off_e = f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
+            flat_e = f"static_cast<size_t>(node_i) * {rows_dim * k_sc}ULL + {r_idx * k_sc}u + static_cast<unsigned int>(l_lane)"
+            if src in fp16_dyn_steps:
+                return f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_e}) + ({flat_e})))"
+            return f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_e}) + ({flat_e}))"
+        return None
+
+    if _load_2d(a_src, 0, m_sc) is None or _load_2d(b_src, 0, n_sc) is None:
+        return None
+
+    rows = tuple(int(r) for r in st_s.node.attrs["row_indices"])
+    cols = tuple(int(c) for c in st_s.node.attrs["col_indices"])
+    coeff = tuple(int(x) for x in st_s.node.attrs["coefficient"])
+
+    # Orient so the outer row grouping has fewer distinct RHS columns loaded per group
+    # (swapping lhs <-> rhs is exact because dot(a_r, b_c) == dot(b_c, a_r)).
+    if len(set(cols)) > len(set(rows)):
+        a_src, b_src = b_src, a_src
+        m_sc, n_sc = n_sc, m_sc
+        rows, cols = cols, rows
+
+    # Group by (row -> list of (col, q_idx)), then group rows with identical col tuples
+    # so RHS column vectors are loaded ONCE into registers per group!
+    by_row: dict[int, list[tuple[int, int]]] = {}
+    for q_i, (r_i, c_i) in enumerate(zip(rows, cols, strict=True)):
+        by_row.setdefault(r_i, []).append((c_i, q_i))
+    by_col_sig: dict[tuple[int, ...], list[tuple[int, tuple[int, ...]]]] = {}
+    for r_i, pairs_r in sorted(by_row.items()):
+        pairs_sorted = sorted(pairs_r, key=lambda x: x[0])
+        c_sig = tuple(c_i for c_i, _ in pairs_sorted)
+        q_sig = tuple(q_i for _, q_i in pairs_sorted)
+        by_col_sig.setdefault(c_sig, []).append((r_i, q_sig))
+
+    internal_smem = s not in reg.external_outputs and s in eff_smem_offsets
+    reg_coal_hbm = (
+        (not internal_smem)
+        and (s in reg.external_outputs)
+        and (s in dyn_slot_id)
+        and (s not in eff_smem_offsets)
+        and (s != fp16_step)
+        and (q_len <= 64)
+    )
+    need_smem_w = s in eff_smem_offsets
+    need_hbm_w = (
+        (s in reg.external_outputs)
+        and (s in dyn_slot_id)
+        and (not (fp16_skip_f32 and s == fp16_step))
+    )
+    need_fp16_w = (s == fp16_step) and (s in dyn_slot_id)
+
+    def _emit_bfly(acc_vars: list[str]) -> tuple[list[str], str]:
+        n_a = len(acc_vars)
+        if n_a == 1:
+            v0 = acc_vars[0]
+            return (
+                [
+                    f"        {v0} += __shfl_xor_sync(node_mask, {v0}, {sh}, 32);"
+                    for sh in (16, 8, 4, 2, 1)
+                ],
+                v0,
+            )
+        p2 = 1 << (n_a - 1).bit_length()
+        cur: list[str | None] = list(acc_vars) + [None] * (p2 - n_a)
+        out_l: list[str] = []
+        st_i = 0
+        bit = 1
+        while len(cur) > 1:
+            nxt: list[str | None] = []
+            for k_i in range(0, len(cur), 2):
+                lo_v, hi_v = cur[k_i], cur[k_i + 1]
+                if lo_v is None and hi_v is None:
+                    nxt.append(None)
+                    continue
+                lo_e = lo_v if lo_v is not None else "0.0f"
+                hi_e = hi_v if hi_v is not None else "0.0f"
+                vn = f"scb_{st_i}_{k_i // 2}"
+                out_l.append(
+                    f"        float {vn} = ((l_lane & {bit}) ? ({lo_e}) : ({hi_e}));"
+                )
+                out_l.append(
+                    f"        {vn} = ((l_lane & {bit}) ? ({hi_e}) : ({lo_e})) + __shfl_xor_sync(node_mask, {vn}, {bit}, 32);"
+                )
+                nxt.append(vn)
+            cur = nxt
+            bit <<= 1
+            st_i += 1
+        rs_v = cur[0]
+        assert rs_v is not None
+        sh_off = p2
+        while sh_off <= 16:
+            out_l.append(
+                f"        {rs_v} += __shfl_xor_sync(node_mask, {rs_v}, {sh_off}, 32);"
+            )
+            sh_off <<= 1
+        return out_l, rs_v
+
+    lines: list[str] = ["  {"]
+    if reg_coal_hbm:
+        n_slots = (q_len + 31) // 32
+        for sk_i in range(n_slots):
+            lines.append(f"    float sc_out_{sk_i} = 0.0f;")
+
+    def _emit_direct_store(q_expr: str, val_expr: str) -> list[str]:
+        st_l: list[str] = []
+        if need_smem_w:
+            st_l.append(f"sm_node[{eff_smem_offsets[s]}u + ({q_expr})] = {val_expr};")
+        if need_hbm_w:
+            sl_h = dyn_slot_id[s]
+            off_h = (
+                f"__ldg(dyn_offs + {sl_h})" if eff_use_offs_ptr else f"dyn_off_{sl_h}"
+            )
+            if s in fp16_dyn_steps:
+                st_l.append(
+                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_h})[static_cast<size_t>(node_i) * {q_len}ULL + ({q_expr})] = {lowp_f_to_1}({val_expr});"
+                )
+            else:
+                st_l.append(
+                    f"reinterpret_cast<float*>(dyn_arena + {off_h})[static_cast<size_t>(node_i) * {q_len}ULL + ({q_expr})] = {val_expr};"
+                )
+        if need_fp16_w:
+            st_l.append(
+                f"fp16_out[static_cast<size_t>(node_i) * {q_len}ULL + ({q_expr})] = {lowp_f_to_1}({val_expr});"
+            )
+        return st_l
+
+    for c_sig_full, r_entries in by_col_sig.items():
+        # Slice wide column sets into <=8-col chunks so butterfly reduction stays <=8-way.
+        for c0 in range(0, len(c_sig_full), 8):
+            c_chunk = c_sig_full[c0 : c0 + 8]
+            lines.append("    {")
+            for ci, c_val in enumerate(c_chunk):
+                b_rd = _load_2d(b_src, c_val, n_sc)
+                assert b_rd is not None
+                b_expr = (
+                    b_rd if k_sc == 32 else f"((l_lane < {k_sc}) ? ({b_rd}) : 0.0f)"
+                )
+                lines.append(f"      const float bv_{ci} = {b_expr};")
+            # Batch up to 4 small rows (when len(c_chunk) <= 4) into one 8-way butterfly!
+            max_rb = min(len(r_entries), 8 // max(1, len(c_chunk)))
+            for rb0 in range(0, len(r_entries), max_rb):
+                r_batch = r_entries[rb0 : rb0 + max_rb]
+                lines.append("      {")
+                acc_vars: list[str] = []
+                q_metas: list[int] = []
+                for bi, (r_val, q_sig_full) in enumerate(r_batch):
+                    q_chunk = q_sig_full[c0 : c0 + 8]
+                    a_rd = _load_2d(a_src, r_val, m_sc)
+                    assert a_rd is not None
+                    a_expr = (
+                        a_rd if k_sc == 32 else f"((l_lane < {k_sc}) ? ({a_rd}) : 0.0f)"
+                    )
+                    lines.append(f"        const float av_{bi} = {a_expr};")
+                    for ci, q_out in enumerate(q_chunk):
+                        vn = f"p_{len(acc_vars)}"
+                        lines.append(f"        float {vn} = av_{bi} * bv_{ci};")
+                        acc_vars.append(vn)
+                        q_metas.append(q_out)
+                bfly_lines, rs_v = _emit_bfly(acc_vars)
+                lines.extend(bfly_lines)
+                v_scaled = (
+                    rs_v
+                    if coeff == (1, 1)
+                    else f"({_cuda_lit('float32', coeff)} * {rs_v})"
+                )
+                if reg_coal_hbm:
+                    if len(q_metas) == 1:
+                        q0 = q_metas[0]
+                        lines.append(
+                            f"        if (l_lane == {q0 % 32}) sc_out_{q0 // 32} = {v_scaled};"
+                        )
+                    else:
+                        by_sk: dict[int, list[tuple[int, int]]] = {}
+                        for m_i, q_out in enumerate(q_metas):
+                            by_sk.setdefault(q_out // 32, []).append((q_out % 32, m_i))
+                        for sk_i, items in sorted(by_sk.items()):
+                            lines.append("        {")
+                            lines.append("          int src_l = 0;")
+                            for it_k, (ow_l, m_i) in enumerate(items):
+                                kw = "if" if it_k == 0 else "else if"
+                                lines.append(
+                                    f"          {kw} (l_lane == {ow_l}) src_l = {m_i};"
+                                )
+                            lines.append(
+                                f"          const float vr = __shfl_sync(node_mask, {rs_v}, src_l, 32);"
+                            )
+                            vr_s = (
+                                "vr"
+                                if coeff == (1, 1)
+                                else f"({_cuda_lit('float32', coeff)} * vr)"
+                            )
+                            cond = " || ".join(
+                                f"(l_lane == {ow_l})" for ow_l, _ in items
+                            )
+                            lines.append(
+                                f"          if ({cond}) sc_out_{sk_i} = {vr_s};"
+                            )
+                            lines.append("        }")
+                else:
+                    # Direct lane-matched write: lane m_i ALREADY holds q_metas[m_i]!
+                    for m_i, q_out in enumerate(q_metas):
+                        sts = _emit_direct_store(f"{q_out}u", v_scaled)
+                        lines.append(
+                            f"        if (l_lane == {m_i}) {{ {' '.join(sts)} }}"
+                        )
+                lines.append("      }")
+            lines.append("    }")
+
+    if reg_coal_hbm:
+        sl_sc = dyn_slot_id[s]
+        off_sc = (
+            f"__ldg(dyn_offs + {sl_sc})" if eff_use_offs_ptr else f"dyn_off_{sl_sc}"
+        )
+        n_slots = (q_len + 31) // 32
+        for sk_i in range(n_slots):
+            base_q = sk_i * 32
+            rem_q = q_len - base_q
+            if s in fp16_dyn_steps:
+                st_q = (
+                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_sc})"
+                    f"[static_cast<size_t>(node_i) * {q_len}ULL + {base_q}u + static_cast<unsigned int>(l_lane)]"
+                    f" = {lowp_f_to_1}(sc_out_{sk_i});"
+                )
+            else:
+                st_q = (
+                    f"reinterpret_cast<float*>(dyn_arena + {off_sc})"
+                    f"[static_cast<size_t>(node_i) * {q_len}ULL + {base_q}u + static_cast<unsigned int>(l_lane)]"
+                    f" = sc_out_{sk_i};"
+                )
+            if rem_q >= 32:
+                lines.append(f"    {st_q}")
+            else:
+                lines.append(f"    if (l_lane < {rem_q}) {{ {st_q} }}")
+    lines.append("  }")
+    return "\n".join(lines)
+
+
 def _try_emit_warp_2d_matmul(
     *,
     s: int,
@@ -10802,10 +11120,17 @@ __global__ void __launch_bounds__(256) {kname}(
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
         max_inner = max(step_ws, default=0)
         has_warp_mm = any(
-            plan.steps[s].node.op == "einsum"
-            and len(plan.steps[s].inputs) == 2
-            and len(sym_shapes[s]) == 3
-            and int(_sym_product(sym_shapes[s]).factor) >= 16
+            (
+                plan.steps[s].node.op == "einsum"
+                and len(plan.steps[s].inputs) == 2
+                and len(sym_shapes[s]) == 3
+                and int(_sym_product(sym_shapes[s]).factor) >= 16
+            )
+            or (
+                plan.steps[s].node.op == "sampled_contract"
+                and len(plan.steps[s].inputs) == 2
+                and len(sym_shapes[s]) == 2
+            )
             for s in active_eval_steps
         )
         # Exact warp lane-cycle cost model: executing a width-w step on kNodeW
@@ -11133,6 +11458,59 @@ __global__ void __launch_bounds__(256) {kname}(
                 """True if ``u_c`` only reads ``src_step`` at lane-aligned ``(row, l_lane)``."""
                 st_m = plan.steps[u_c]
                 if (
+                    st_m.node.op == "sampled_contract"
+                    and len(st_m.inputs) == 2
+                    and st_m.node.spec.dtype == "float32"
+                    and _accumulation_dtype(plan, u_c) == "float32"
+                ):
+                    sh_m = sym_shapes[u_c]
+                    if not (
+                        len(sh_m) == 2
+                        and sh_m[0].sym == reg_sym
+                        and sh_m[0].factor == 1
+                        and sh_m[1].is_static
+                        and 0 < int(sh_m[1].factor) <= 1024
+                    ):
+                        return False
+                    in0, in1 = st_m.inputs
+                    sh0, sh1 = sym_shapes[in0], sym_shapes[in1]
+                    if not (
+                        len(sh0) == 3
+                        and len(sh1) == 3
+                        and sh0[0].sym == reg_sym
+                        and sh0[0].factor == 1
+                        and sh1[0].sym == reg_sym
+                        and sh1[0].factor == 1
+                        and sh0[1].is_static
+                        and sh0[2].is_static
+                        and sh1[1].is_static
+                        and sh1[2].is_static
+                        and int(sh0[2].factor) == 32
+                        and int(sh1[2].factor) == 32
+                        and plan.steps[in0].node.spec.dtype == "float32"
+                        and plan.steps[in1].node.spec.dtype == "float32"
+                    ):
+                        return False
+                    u0 = _unwrap_lane_mm_in(in0)
+                    u1 = _unwrap_lane_mm_in(in1)
+                    if u0 is None or u1 is None:
+                        return False
+                    if (
+                        u0 != src_step
+                        and u0 not in reg.smem_offsets
+                        and u0 not in dyn_slot_id
+                        and u0 not in nl_reg_promoted
+                    ) or (
+                        u1 != src_step
+                        and u1 not in reg.smem_offsets
+                        and u1 not in dyn_slot_id
+                        and u1 not in nl_reg_promoted
+                    ):
+                        return False
+                    ok0 = u0 != src_step or int(sh0[1].factor) == m_rows
+                    ok1 = u1 != src_step or int(sh1[1].factor) == m_rows
+                    return ok0 and ok1 and (u0 == src_step or u1 == src_step)
+                if (
                     st_m.node.op != "einsum"
                     or len(st_m.inputs) != 2
                     or st_m.node.spec.dtype != "float32"
@@ -11371,7 +11749,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     # (both receive local_vars=nl_local_vars), avoiding SMEM
                     # padding and intra-warp barriers on narrow-lane regions.
                     if all(
-                        plan.steps[u_c].node.op != "einsum" for u_c, _, _ in cons_list
+                        plan.steps[u_c].node.op not in ("einsum", "sampled_contract")
+                        for u_c, _, _ in cons_list
                     ):
                         nl_reg_promoted[s_p] = 1
                         _live_reg_iv.append((b_p, d_p, 1))
@@ -11868,26 +12247,58 @@ __global__ void __launch_bounds__(256) {kname}(
                             ]
                             if max(_cols_per_row, default=0) <= 16:
                                 _single_pass_b_only.add(_ch_e)
+                elif (
+                    _nd_only.op == "sampled_contract"
+                    and len(plan.steps[_s_only].inputs) == 2
+                    and _nd_only.spec.dtype == "float32"
+                    and len(_sh_only) == 2
+                    and len(_sh_ch) == 3
+                    and _sh_only[0].sym == reg_sym
+                    and _sh_only[0].factor == 1
+                    and _sh_only[1].is_static
+                    and _sh_ch[0].sym == reg_sym
+                    and _sh_ch[0].factor == 1
+                    and _sh_ch[1].is_static
+                    and _sh_ch[2].is_static
+                    and 4 <= int(_sh_ch[1].factor) <= 32
+                    and 16 <= int(_sh_ch[2].factor) <= 32
+                ):
+                    _in_idx = plan.steps[_s_only].inputs.index(_ch_e)
+                    _other_e = plan.steps[_s_only].inputs[1 - _in_idx]
+                    if _other_e in eff_smem_offsets or _other_e in nl_reg_promoted:
+                        _sc_r = tuple(int(r) for r in _nd_only.attrs["row_indices"])
+                        _sc_c = tuple(int(c) for c in _nd_only.attrs["col_indices"])
+                        _swapped = len(set(_sc_c)) > len(set(_sc_r))
+                        _b_idx = 0 if _swapped else 1
+                        if _in_idx == _b_idx:
+                            _single_pass_b_only.add(_ch_e)
         for s_st in active_eval_steps:
             nd_st = plan.steps[s_st].node
-            if nd_st.op != "einsum" or nd_st.spec.dtype != "float32":
+            if (
+                nd_st.op not in ("einsum", "sampled_contract")
+                or nd_st.spec.dtype != "float32"
+            ):
                 continue
             out_inner_st = int(_sym_product(sym_shapes[s_st]).factor)
-            out_lbls_st = set(nd_st.attrs["output"])
-            red_prod_st = 1
-            seen_red_st: set[int] = set()
-            for ch_st, lbls_st in zip(
-                plan.steps[s_st].inputs, nd_st.attrs["labels"], strict=True
-            ):
-                cs_st = sym_shapes[ch_st]
-                for lb_st, dm_st in zip(lbls_st, cs_st, strict=True):
-                    if (
-                        lb_st not in out_lbls_st
-                        and lb_st not in seen_red_st
-                        and dm_st.is_static
-                    ):
-                        seen_red_st.add(lb_st)
-                        red_prod_st *= int(dm_st.factor)
+            if nd_st.op == "sampled_contract":
+                _k_sc_st = sym_shapes[plan.steps[s_st].inputs[0]][-1]
+                red_prod_st = int(_k_sc_st.factor) if _k_sc_st.is_static else 1
+            else:
+                out_lbls_st = set(nd_st.attrs["output"])
+                red_prod_st = 1
+                seen_red_st: set[int] = set()
+                for ch_st, lbls_st in zip(
+                    plan.steps[s_st].inputs, nd_st.attrs["labels"], strict=True
+                ):
+                    cs_st = sym_shapes[ch_st]
+                    for lb_st, dm_st in zip(lbls_st, cs_st, strict=True):
+                        if (
+                            lb_st not in out_lbls_st
+                            and lb_st not in seen_red_st
+                            and dm_st.is_static
+                        ):
+                            seen_red_st.add(lb_st)
+                            red_prod_st *= int(dm_st.factor)
             for ch_st in support_step_dep_overrides.get(s_st, plan.steps[s_st].inputs):
                 if (
                     ch_st in staged_einsum_inputs
@@ -12979,6 +13390,35 @@ __global__ void __launch_bounds__(256) {kname}(
                 )
                 if mm_code is not None:
                     body_lines.append(mm_code)
+                    continue
+
+            if (
+                node_w == 32
+                and st_s.node.op == "sampled_contract"
+                and st_s.node.spec.dtype == "float32"
+                and _accumulation_dtype(plan, s) == "float32"
+            ):
+                sc_code = _try_emit_warp_sampled_contract(
+                    s=s,
+                    st_s=st_s,
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    reg=reg,
+                    reg_sym=reg_sym,
+                    eff_smem_offsets=eff_smem_offsets,
+                    dyn_slot_id=dyn_slot_id,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    eff_use_offs_ptr=eff_use_offs_ptr,
+                    fp16_step=fp16_step,
+                    fp16_skip_f32=fp16_skip_f32,
+                    lowp_ty=lowp_ty,
+                    lowp_f_to_1=lowp_f_to_1,
+                    lowp_1_to_f=lowp_1_to_f,
+                    nl_reg_promoted=nl_reg_promoted,
+                    nl_reg_var_names=nl_reg_var_names,
+                )
+                if sc_code is not None:
+                    body_lines.append(sc_code)
                     continue
 
             # 2D Warp-parallel einsum: split the contraction axis `ein_r` across

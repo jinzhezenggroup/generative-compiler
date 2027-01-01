@@ -125,7 +125,13 @@ def _index_table_length(node: Node) -> int | None:
 
 def _index_table_values(node: Node) -> tuple[int, ...] | None:
     """Keep existing emitter/admission clients on the one shared table owner."""
-    if node.op not in ("gather", "indexed_gather", "scatter_add", "segment_sum"):
+    if node.op not in (
+        "gather",
+        "indexed_gather",
+        "scatter_add",
+        "segment_sum",
+        "sampled_contract",
+    ):
         return None
     return index_table_values(node)
 
@@ -136,6 +142,9 @@ def _logical_node_flops(node: Node) -> int:
     contract = gemm_contract(node)
     if contract is not None:
         return contract.flops
+    if node.op == "sampled_contract":
+        k_ext = node.inputs[0].spec.shape[-1]
+        return int(2 * node.spec.size * k_ext)
     if node.op == "einsum":
         domains = {}
         for child, labels in zip(node.inputs, node.attrs["labels"], strict=True):
