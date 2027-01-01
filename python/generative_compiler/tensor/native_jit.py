@@ -1317,47 +1317,53 @@ class CompiledDynamicProgram:
         self.default_workspace_budget_bytes = default_workspace_budget_bytes
         self._selector: DynamicCudaVariantSelector | None = None
 
-        dyn_in_manifest = manifest["dynamic_inputs"]
-        out_manifest = manifest["outputs"]
+        dyn_in_manifest = manifest.get("dynamic_inputs", {})
+        out_manifest = manifest.get("outputs", {})
         sym_to_idx = {sym: idx for idx, sym in enumerate(self.symbol_order)}
-        self._dyn_in_plan: tuple[
-            tuple[
-                str,
-                int,
-                tuple[int, ...],
-                np.dtype[typing.Any],
-                tuple[tuple[int, int], ...],
-                tuple[tuple[int, int, str, int], ...],
-                int,
-            ],
-            ...,
-        ] = tuple(
-            (
-                name,
-                int(dyn_in_manifest[name]["slot"]),
-                input_specs[name][0],
-                _dtype_to_numpy(input_specs[name][1]),
-                tuple(
-                    (ax, exp_d)
-                    for ax, exp_d in enumerate(input_specs[name][0])
-                    if ax not in self.dynamic_axes.get(name, {})
-                ),
-                tuple(
-                    (ax, sym_to_idx[sym], sym, factor)
-                    for ax, (sym, factor) in self.dynamic_axes.get(name, {}).items()
-                ),
-                len(input_specs[name][0]),
+        if backend == "cpu" and self._variant_runtimes is None:
+            self._dyn_in_plan: tuple[
+                tuple[
+                    str,
+                    int,
+                    tuple[int, ...],
+                    np.dtype[typing.Any],
+                    tuple[tuple[int, int], ...],
+                    tuple[tuple[int, int, str, int], ...],
+                    int,
+                ],
+                ...,
+            ] = tuple(
+                (
+                    name,
+                    int(dyn_in_manifest[name]["slot"]),
+                    input_specs[name][0],
+                    _dtype_to_numpy(input_specs[name][1]),
+                    tuple(
+                        (ax, exp_d)
+                        for ax, exp_d in enumerate(input_specs[name][0])
+                        if ax not in self.dynamic_axes.get(name, {})
+                    ),
+                    tuple(
+                        (ax, sym_to_idx[sym], sym, factor)
+                        for ax, (sym, factor) in self.dynamic_axes.get(name, {}).items()
+                    ),
+                    len(input_specs[name][0]),
+                )
+                for name in dyn_in_manifest
+                if name in input_specs
             )
-            for name in dyn_in_manifest
-        )
-        self._out_plan: tuple[tuple[str, int, np.dtype[typing.Any]], ...] = tuple(
-            (
-                name,
-                int(out_manifest[name]["slot"]),
-                _dtype_to_numpy(output_specs[name][1]),
+            self._out_plan: tuple[tuple[str, int, np.dtype[typing.Any]], ...] = tuple(
+                (
+                    name,
+                    int(out_manifest[name]["slot"]),
+                    _dtype_to_numpy(output_specs[name][1]),
+                )
+                for name in output_specs
+                if name in out_manifest
             )
-            for name in output_specs
-        )
+        else:
+            self._dyn_in_plan = ()
+            self._out_plan = ()
         self._cached_out_shapes: (
             tuple[tuple[int, ...], tuple[tuple[int, ...], ...]] | None
         ) = None
@@ -2273,8 +2279,8 @@ class CompiledDynamicProgram:
             and workspace_budget_bytes is None
         ):
             n_syms = len(self.symbol_order)
-            resolved_syms: list[int | None] | None = [None] * n_syms if n_syms else None
-            if sym_extents is not None and resolved_syms is not None:
+            resolved_syms: list[int | None] = [None] * n_syms
+            if n_syms and sym_extents is not None:
                 for idx, sym in enumerate(self.symbol_order):
                     if sym in sym_extents:
                         resolved_syms[idx] = sym_extents[sym]
@@ -2313,7 +2319,6 @@ class CompiledDynamicProgram:
                             f"Input {name!r} static axis {ax} mismatch: got {shp[ax]}, expected {exp_d}"
                         )
                 if dyn_checks:
-                    assert resolved_syms is not None
                     for ax, sym_idx, sym, factor in dyn_checks:
                         raw_dim = shp[ax]
                         if raw_dim % factor != 0:
@@ -2331,7 +2336,7 @@ class CompiledDynamicProgram:
                         resolved_syms[sym_idx] = dim_val
                 in_arrs.append(arr)
 
-            if resolved_syms is not None:
+            if n_syms:
                 if None in resolved_syms:
                     missing = [
                         s
