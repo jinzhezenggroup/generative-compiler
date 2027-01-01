@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import math
 import os
 import shutil
 import subprocess
@@ -1316,6 +1317,70 @@ class CompiledDynamicProgram:
         self.default_workspace_budget_bytes = default_workspace_budget_bytes
         self._selector: DynamicCudaVariantSelector | None = None
 
+        dyn_in_manifest = manifest["dynamic_inputs"]
+        out_manifest = manifest["outputs"]
+        sym_to_idx = {sym: idx for idx, sym in enumerate(self.symbol_order)}
+        self._dyn_in_plan: tuple[
+            tuple[
+                str,
+                int,
+                tuple[int, ...],
+                np.dtype[typing.Any],
+                tuple[tuple[int, int], ...],
+                tuple[tuple[int, int, str, int], ...],
+                int,
+            ],
+            ...,
+        ] = tuple(
+            (
+                name,
+                int(dyn_in_manifest[name]["slot"]),
+                input_specs[name][0],
+                _dtype_to_numpy(input_specs[name][1]),
+                tuple(
+                    (ax, exp_d)
+                    for ax, exp_d in enumerate(input_specs[name][0])
+                    if ax not in self.dynamic_axes.get(name, {})
+                ),
+                tuple(
+                    (ax, sym_to_idx[sym], sym, factor)
+                    for ax, (sym, factor) in self.dynamic_axes.get(name, {}).items()
+                ),
+                len(input_specs[name][0]),
+            )
+            for name in dyn_in_manifest
+        )
+        self._out_plan: tuple[tuple[str, int, np.dtype[typing.Any]], ...] = tuple(
+            (
+                name,
+                int(out_manifest[name]["slot"]),
+                _dtype_to_numpy(output_specs[name][1]),
+            )
+            for name in output_specs
+        )
+        self._cached_out_shapes: (
+            tuple[tuple[int, ...], tuple[tuple[int, ...], ...]] | None
+        ) = None
+        # Cached per-symbol NumPy views over resident native CPU slot buffers.
+        # Cleared before every prepare() reallocation and before close().
+        self._cpu_slot_cache: (
+            tuple[
+                tuple[tuple[str, int, np.ndarray | None], ...],
+                tuple[
+                    tuple[
+                        str,
+                        int,
+                        tuple[int, ...],
+                        np.dtype[typing.Any],
+                        np.ndarray | None,
+                    ],
+                    ...,
+                ],
+            ]
+            | None
+        ) = None
+        self._cpu_slot_cache_syms: tuple[int, ...] | None = None
+
         if self._variant_runtimes is not None:
             self.variants_available: tuple[str, ...] = tuple(
                 self._variant_runtimes.keys()
@@ -1614,6 +1679,14 @@ class CompiledDynamicProgram:
         workspace_budget_bytes: int | None = None,
         prefer_baseline: bool = False,
     ) -> None:
+        if (
+            self._variant_runtimes is None
+            and self._selector is None
+            and workspace_budget_bytes is None
+            and self._last_syms == sym_values
+            and all(type(v) is int for v in sym_values)
+        ):
+            return
         norm_ext = _normalize_bound_extents(self.symbol_order, sym_values)
         sym_values = tuple(norm_ext[s] for s in self.symbol_order)
         validated_budget = _validate_budget(workspace_budget_bytes)
@@ -1767,6 +1840,8 @@ class CompiledDynamicProgram:
         # Invalidate cached symbols before calling prepare so an OOM failure
         # cannot leave stale _last_syms after native arena deallocation.
         self._last_syms = None
+        self._cpu_slot_cache = None
+        self._cpu_slot_cache_syms = None
         if self.backend == "cpu":
             if sym_values:
                 arr = (ctypes.c_int32 * len(sym_values))(*sym_values)
@@ -2052,6 +2127,135 @@ class CompiledDynamicProgram:
                             f"CUDA synchronize / device execution check failed (rc={rc})"
                         )
 
+    def _run_cpu_ordered(
+        self,
+        in_arrs: Sequence[np.ndarray],
+        syms: tuple[int, ...],
+        *,
+        force_prepare_check: bool = False,
+    ) -> dict[str, np.ndarray]:
+        """Execute a prepared CPU program on pre-validated, plan-ordered C-contiguous inputs.
+
+        Internal helper shared by :meth:`run` and stateful runtimes (such as
+        :class:`IncrementalContractionSession`) that have already validated input
+        shapes, dtypes, and contiguity. Still enforces lifecycle, lock, byte-size,
+        and return-code checks, and always returns freshly owned output copies.
+        """
+        with self._lock:
+            if self._closed or self._ctx is None:
+                raise RuntimeError("CompiledDynamicProgram has been closed")
+            if force_prepare_check or self._last_syms != syms:
+                self._ensure_prepared(syms)
+            slot_cache = self._cpu_slot_cache
+            if slot_cache is None or self._cpu_slot_cache_syms != syms:
+                cached = self._cached_out_shapes
+                if cached is not None and cached[0] == syms:
+                    out_shapes = cached[1]
+                else:
+                    out_shapes = tuple(
+                        self.output_shape(name, syms) for name, _, _ in self._out_plan
+                    )
+                    self._cached_out_shapes = (syms, out_shapes)
+                in_views_list: list[tuple[str, int, np.ndarray | None]] = []
+                cache_valid = True
+                for (
+                    name,
+                    slot,
+                    expected_shape,
+                    np_dtype,
+                    _static_checks,
+                    dyn_checks,
+                    _exp_ndim,
+                ) in self._dyn_in_plan:
+                    expected = int(self._fn_slot_bytes(self._ctx, slot))
+                    ptr = int(self._fn_slot_ptr(self._ctx, slot) or 0)
+                    if dyn_checks:
+                        in_shape_list = list(expected_shape)
+                        for ax, sym_idx, _sym, factor in dyn_checks:
+                            in_shape_list[ax] = syms[sym_idx] * factor
+                        in_shape = tuple(in_shape_list)
+                    else:
+                        in_shape = expected_shape
+                    view: np.ndarray | None = None
+                    if expected > 0:
+                        if (
+                            ptr != 0
+                            and expected == math.prod(in_shape) * np_dtype.itemsize
+                        ):
+                            raw_buf = (ctypes.c_ubyte * expected).from_address(ptr)
+                            view = np.frombuffer(raw_buf, dtype=np_dtype).reshape(
+                                in_shape
+                            )
+                        else:
+                            cache_valid = False
+                    in_views_list.append((name, expected, view))
+                out_views_list: list[
+                    tuple[
+                        str,
+                        int,
+                        tuple[int, ...],
+                        np.dtype[typing.Any],
+                        np.ndarray | None,
+                    ]
+                ] = []
+                for (name, slot, np_dtype), out_shape in zip(
+                    self._out_plan, out_shapes, strict=True
+                ):
+                    expected = int(self._fn_slot_bytes(self._ctx, slot))
+                    ptr = int(self._fn_slot_ptr(self._ctx, slot) or 0)
+                    out_nbytes = math.prod(out_shape) * np_dtype.itemsize
+                    view = None
+                    if expected > 0:
+                        if ptr != 0 and expected == out_nbytes:
+                            raw_buf = (ctypes.c_ubyte * expected).from_address(ptr)
+                            view = np.frombuffer(raw_buf, dtype=np_dtype).reshape(
+                                out_shape
+                            )
+                        else:
+                            cache_valid = False
+                    out_views_list.append((name, expected, out_shape, np_dtype, view))
+                slot_cache = (tuple(in_views_list), tuple(out_views_list))
+                if cache_valid:
+                    self._cpu_slot_cache = slot_cache
+                    self._cpu_slot_cache_syms = syms
+
+            in_views, out_views = slot_cache
+            for arr, (name, expected, view) in zip(in_arrs, in_views, strict=True):
+                nbytes = arr.nbytes
+                if nbytes != expected:
+                    raise ValueError(
+                        f"Input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                    )
+                if nbytes > 0:
+                    if view is None:
+                        raise RuntimeError(
+                            f"Null buffer pointer copying input {name!r}"
+                        )
+                    view[...] = arr
+            rc = self._fn_run(self._ctx)
+            if rc != 0:
+                raise RuntimeError(f"Native CPU execution failed (rc={rc})")
+            out_arrays: dict[str, np.ndarray] = {}
+            for name, expected, out_shape, np_dtype, view in out_views:
+                if expected == 0:
+                    out_nbytes = math.prod(out_shape) * np_dtype.itemsize
+                    if out_nbytes != 0:
+                        raise ValueError(
+                            f"Output {name!r} byte size mismatch: got {out_nbytes}, expected 0"
+                        )
+                    out_arrays[name] = np.empty(out_shape, dtype=np_dtype)
+                elif view is not None:
+                    # Always return a fresh owned copy; never expose slot view.
+                    out_arrays[name] = view.copy()
+                else:
+                    out_nbytes = math.prod(out_shape) * np_dtype.itemsize
+                    if out_nbytes != expected:
+                        raise ValueError(
+                            f"Output {name!r} byte size mismatch: got {out_nbytes}, expected {expected}"
+                        )
+                    raise RuntimeError(f"Null buffer pointer copying output {name!r}")
+        return out_arrays
+
     def run(
         self,
         feeds: Mapping[str, typing.Any],
@@ -2061,6 +2265,90 @@ class CompiledDynamicProgram:
         prefer_baseline: bool = False,
     ) -> dict[str, np.ndarray]:
         """Execute natively on NumPy inputs and return NumPy outputs."""
+        # Fast direct CPU path using cached NumPy views over prepared native
+        # slot buffers, avoiding per-call dict/ctypes wrapper allocations.
+        if (
+            self.backend == "cpu"
+            and self._variant_runtimes is None
+            and workspace_budget_bytes is None
+        ):
+            n_syms = len(self.symbol_order)
+            resolved_syms: list[int | None] | None = [None] * n_syms if n_syms else None
+            if sym_extents is not None and resolved_syms is not None:
+                for idx, sym in enumerate(self.symbol_order):
+                    if sym in sym_extents:
+                        resolved_syms[idx] = sym_extents[sym]
+
+            in_arrs: list[np.ndarray] = []
+            for (
+                name,
+                _slot,
+                _expected_shape,
+                np_dtype,
+                static_checks,
+                dyn_checks,
+                exp_ndim,
+            ) in self._dyn_in_plan:
+                if name not in feeds:
+                    raise KeyError(f"Missing required runtime input {name!r}")
+                val = feeds[name]
+                if (
+                    type(val) is np.ndarray
+                    and val.dtype == np_dtype
+                    and val.flags.c_contiguous
+                ):
+                    arr = val
+                else:
+                    raw = np.asarray(val, dtype=np_dtype)
+                    arr = raw if raw.flags.c_contiguous else np.ascontiguousarray(raw)
+                shp = arr.shape
+                if len(shp) != exp_ndim:
+                    raise ValueError(
+                        f"Input {name!r} rank mismatch: got {len(shp)} ({shp}), "
+                        f"expected rank {exp_ndim}"
+                    )
+                for ax, exp_d in static_checks:
+                    if shp[ax] != exp_d:
+                        raise ValueError(
+                            f"Input {name!r} static axis {ax} mismatch: got {shp[ax]}, expected {exp_d}"
+                        )
+                if dyn_checks:
+                    assert resolved_syms is not None
+                    for ax, sym_idx, sym, factor in dyn_checks:
+                        raw_dim = shp[ax]
+                        if raw_dim % factor != 0:
+                            raise ValueError(
+                                f"Runtime extent {raw_dim} on input {name!r} axis {ax} is not "
+                                f"divisible by symbolic factor {factor} for {sym!r}"
+                            )
+                        dim_val = raw_dim // factor
+                        prev = resolved_syms[sym_idx]
+                        if prev is not None and prev != dim_val:
+                            raise ValueError(
+                                f"Inconsistent runtime extent for symbol {sym!r}: "
+                                f"{prev} vs {dim_val} on input {name!r} axis {ax}"
+                            )
+                        resolved_syms[sym_idx] = dim_val
+                in_arrs.append(arr)
+
+            if resolved_syms is not None:
+                if None in resolved_syms:
+                    missing = [
+                        s
+                        for s, v in zip(self.symbol_order, resolved_syms, strict=True)
+                        if v is None
+                    ]
+                    raise ValueError(
+                        f"Could not infer runtime extents for symbols {missing}"
+                    )
+                syms = tuple(typing.cast("list[int]", resolved_syms))
+            else:
+                syms = ()
+
+            return self._run_cpu_ordered(
+                in_arrs, syms, force_prepare_check=(sym_extents is not None)
+            )
+
         dyn_in = self.manifest["dynamic_inputs"]
         arrays: dict[str, np.ndarray] = {}
         shapes: dict[str, tuple[int, ...]] = {}
@@ -2113,6 +2401,8 @@ class CompiledDynamicProgram:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._cpu_slot_cache = None
+            self._cpu_slot_cache_syms = None
             if self._variant_runtimes is not None:
                 for rt in self._variant_runtimes.values():
                     rt.close()
@@ -2348,7 +2638,7 @@ def compile_and_load(
         weights_blob = bundle.weights_blob
         # Enable vectorization of runtime-sized contraction loops, as in the
         # standalone CPU exporter. Keep the cheaper build for other graphs.
-        opt_level = "-O3" if manifest["gemm_steps"] else "-O2"
+        opt_level = "-O3" if manifest.get("gemm_steps", 0) else "-O2"
         h = hashlib.sha256()
         h.update(b"cpu_v3\0")
         h.update(cxx.encode("utf-8"))

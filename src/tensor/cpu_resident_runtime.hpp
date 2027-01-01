@@ -409,14 +409,16 @@ template <class T>
 inline void validate_real_span(const unsigned char* arena, std::size_t offset, std::size_t count,
                                int* error, int step) noexcept {
   int bad = 0;
-  // Give the vectorizer a full group even for runtime-sized spans.
-  std::size_t z = 0;
-  for (; count - z >= 16; z += 16) {
+  // Give the vectorizer a full group even for runtime-sized spans. Using a
+  // masked upper bound guarantees z += 16 cannot wrap and avoids GCC
+  // -Waggressive-loop-optimizations warnings on the scalar tail loop.
+  const std::size_t bulk = count & ~std::size_t{15};
+  for (std::size_t z = 0; z < bulk; z += 16) {
     for (std::size_t j = 0; j < 16; ++j) {
       bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(arena, offset, z + j)));
     }
   }
-  for (; z < count; ++z) {
+  for (std::size_t z = bulk; z < count; ++z) {
     bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(arena, offset, z)));
   }
   if (bad && *error == 0) *error = step + 1;

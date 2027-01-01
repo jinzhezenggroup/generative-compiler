@@ -1415,3 +1415,115 @@ def test_native_cpu_jit_crossover_sweep_charge_vs_full(tmp_path: Path) -> None:
             np.testing.assert_allclose(
                 rqj.outputs["coulomb"], ref["coulomb"], atol=1e-12
             )
+
+
+def test_native_cpu_jit_fast_path_validation_and_aliasing(tmp_path: Path) -> None:
+    """Exercise cached CPU slot views, input validation, and caller output isolation."""
+    # Dynamic symbolic CPU program: y[2*N, 3] = x[2*N, 4] @ w[4, 3]
+    n_idx = Index("n", IndexSpace("dyn_n", "matrix", 4))
+    m_idx = Index("m", IndexSpace("stat_m", "matrix", 4))
+    k_idx = Index("k", IndexSpace("stat_k", "matrix", 3))
+    x = input_tensor("x", TensorSpec((n_idx, m_idx), "float64", role="input"))
+    w = input_tensor("w", TensorSpec((m_idx, k_idx), "float64", role="input"))
+    y = einsum("nm,mk->nk", x, w)
+    prog = Program({"y": y})
+
+    rng = np.random.default_rng(123)
+    w_val = rng.normal(size=(4, 3))
+    exe = compile_and_load(
+        prog,
+        backend="cpu",
+        dynamic_axes={"x": {0: ("N", 2)}},
+        symbol_order=("N",),
+        weight_feeds={"w": w_val},
+        weight_storage_dtype="float64",
+        cache_dir=tmp_path,
+    )
+    try:
+        x_val = rng.normal(size=(6, 4))
+        out1 = exe.run({"x": x_val})["y"]
+        np.testing.assert_allclose(out1, x_val @ w_val, atol=1e-12)
+        # Mutating caller output must not corrupt cached slot views.
+        out1[...] = -999.0
+        out2 = exe.run({"x": np.asfortranarray(x_val)}, sym_extents={"N": 3})["y"]
+        np.testing.assert_allclose(out2, x_val @ w_val, atol=1e-12)
+
+        # Zero-sized dynamic extent.
+        out_empty = exe.run({"x": np.empty((0, 4), dtype=np.float64)})["y"]
+        assert out_empty.shape == (0, 3)
+
+        # Validation error paths on the direct CPU fast path.
+        with pytest.raises(KeyError, match="Missing required runtime input"):
+            exe.run({})
+        with pytest.raises(ValueError, match="rank mismatch"):
+            exe.run({"x": np.zeros((6,), dtype=np.float64)})
+        with pytest.raises(ValueError, match="static axis 1 mismatch"):
+            exe.run({"x": np.zeros((6, 5), dtype=np.float64)})
+        with pytest.raises(ValueError, match="not divisible by symbolic factor"):
+            exe.run({"x": np.zeros((5, 4), dtype=np.float64)})
+        with pytest.raises(ValueError, match="Inconsistent runtime extent"):
+            exe.run({"x": np.zeros((6, 4), dtype=np.float64)}, sym_extents={"N": 2})
+        exe.prepare((1,))
+        with pytest.raises(ValueError, match="non-negative integer"):
+            exe.prepare((True,))
+    finally:
+        exe.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        exe.run({"x": np.zeros((2, 4), dtype=np.float64)})
+
+    # Single-contract CPU session fast path: caller mutation isolation + fallbacks.
+    c_prog = coulomb_program(1, 8, 12, packed=True)
+    plan = analyze_incremental_contraction(
+        c_prog,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+    npair = 8 * 9 // 2
+    factor = rng.normal(size=(1, npair, 12))
+    d0 = rng.normal(size=(1, npair))
+    with IncrementalContractionSession(
+        plan, backend="cpu", rebuild_interval=2, cache_dir=tmp_path
+    ) as sess:
+        sess.initialize({"factor": factor, "density": d0})
+        idx1, vals1, d1 = _random_packed_update(rng, d0, 2)
+        res1 = sess.apply_patch(
+            SparsePatch(base_version=0, indices=idx1, new_values=vals1)
+        )
+        assert res1.diagnostics.mode == "incremental"
+        # Mutate returned output in place and verify retained state is unaffected.
+        res1.outputs["charge"][...] = 0.0
+        ref1 = execute(c_prog, {"factor": factor, "density": d1}).outputs["charge"]
+        np.testing.assert_allclose(sess.current_outputs()["charge"], ref1, atol=1e-12)
+
+        # Unknown input name must raise without mutating session version.
+        with pytest.raises(ValueError, match="unknown sparse input"):
+            sess.apply_patch(
+                SparsePatch(
+                    base_version=1,
+                    indices=idx1,
+                    new_values=vals1,
+                    input_name="wrong",
+                )
+            )
+        assert sess.version == 1
+
+        # Empty patch falls through cleanly to noop.
+        res_noop = sess.apply_patch(
+            SparsePatch(
+                base_version=1,
+                indices=np.empty((0,), dtype=np.int64),
+                new_values=np.empty((1, 0), dtype=np.float64),
+            )
+        )
+        assert res_noop.diagnostics.mode == "noop"
+
+        # Next non-empty step hits rebuild_interval=2 -> periodic_rebuild.
+        idx2, vals2, d2 = _random_packed_update(rng, d1, 2)
+        res2 = sess.apply_patch(
+            SparsePatch(base_version=2, indices=idx2, new_values=vals2)
+        )
+        assert res2.diagnostics.mode == "periodic_rebuild"
+        ref2 = execute(c_prog, {"factor": factor, "density": d2}).outputs["charge"]
+        np.testing.assert_allclose(res2.outputs["charge"], ref2, atol=1e-12)
