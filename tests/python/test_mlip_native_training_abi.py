@@ -1714,9 +1714,8 @@ def test_native_cpu_training_abi_edge_cases_and_custom_names(tmp_path: Path) -> 
             )
             == 0
         )
-        exp_e = float(
-            np.sum(ev_arr * init_vals["w_scale"])
-            + np.sum((ev_arr**2) * (init_vals["w_scale"] ** 2))
+        exp_e = float(np.sum(ev_arr * init_vals["w_scale"])) + float(
+            np.sum((ev_arr**2) * (init_vals["w_scale"] ** 2))
         )
         np.testing.assert_allclose(e_out.value, exp_e, rtol=1e-5, atol=1e-5)
 

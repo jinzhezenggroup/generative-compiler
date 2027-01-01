@@ -538,7 +538,7 @@ class JaxprLowerer:
                 src = c
                 bdims = list(broadcast_dimensions)
                 if bdims != sorted(bdims):
-                    order = np.argsort(bdims)
+                    order = tuple(int(i) for i in np.argsort(bdims))
                     src = np.transpose(src, order)
                     bdims = [bdims[i] for i in order]
                 vshape = [1] * len(shape)
