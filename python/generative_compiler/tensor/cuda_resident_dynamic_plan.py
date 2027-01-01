@@ -7,8 +7,10 @@ Internal planning and scalar-expression layer backing
 
 from __future__ import annotations
 
+import re
 import typing
 from dataclasses import dataclass
+from fractions import Fraction
 
 from generative_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
 
@@ -25,9 +27,6 @@ from .dynamic_symbolic import (
 )
 from .gemm_lowering import match_direct_gemm_axes
 from .rational_power import emit_rational_power_statements
-
-if typing.TYPE_CHECKING:
-    from fractions import Fraction
 
 
 @dataclass(frozen=True)
@@ -52,6 +51,7 @@ class _NodeLocalRegion:
     remat_steps: tuple[int, ...] = ()
     smem_aliases: frozenset[int] = frozenset()
     smem_inlines: frozenset[int] = frozenset()
+    smem_alias_targets: tuple[tuple[int, int], ...] = ()
 
 
 def _leading_sym_axis(shape: tuple[SymDim, ...], node_sym: str) -> int | None:
@@ -65,17 +65,470 @@ def _leading_sym_axis(shape: tuple[SymDim, ...], node_sym: str) -> int | None:
     return None
 
 
+def _single_sym_axis(shape: tuple[SymDim, ...], node_sym: str) -> int | None:
+    """Return axis index of ``node_sym`` if it is the sole dynamic axis in
+    ``shape``, all other axes are static, and either all preceding axes have
+    size 1 (leading symbol) or the symbolic axis itself has factor 1
+    (``(B_static, node_sym, W)`` layout)."""
+    found: int | None = None
+    pre_prod = 1
+    for ax, d in enumerate(shape):
+        if d.sym == node_sym:
+            if found is not None:
+                return None
+            found = ax
+        elif d.is_static:
+            if found is None:
+                pre_prod *= int(d.factor)
+        else:
+            return None
+    if found is None:
+        return None
+    if pre_prod > 1 and int(shape[found].factor) != 1:
+        return None
+    return found
+
+
+def _nonlead_sym_layout(
+    shape: tuple[SymDim, ...], node_sym: str
+) -> tuple[int, int] | None:
+    """Return ``(b_static, w_tail)`` when ``node_sym`` is a non-leading axis
+    with static outer batch ``b_static > 1`` and static trailing width
+    ``w_tail >= 1`` (shape layout ``(b_static, node_sym, w_tail)``), else ``None``."""
+    ax = _single_sym_axis(shape, node_sym)
+    if ax is None:
+        return None
+    b_static = 1
+    for d in shape[:ax]:
+        b_static *= int(d.factor)
+    if b_static <= 1:
+        return None
+    w_tail = 1
+    for d in shape[ax + 1 :]:
+        w_tail *= int(d.factor)
+    return b_static, w_tail
+
+
+def _hbm_node_offset_expr(
+    node_var: str,
+    flat_expr: str,
+    shape: tuple[SymDim, ...],
+    node_sym: str,
+    sym_ids: typing.Mapping[str, int],
+) -> str:
+    """Return the global linear element offset expression in a row-major HBM
+    buffer for local index ``flat_expr`` of node ``node_var``.
+
+    Handles both leading-symbol ``(node_sym, W)`` layouts (``node_var * W + j``)
+    and non-leading ``(B_static, node_sym, w_tail)`` layouts
+    (``((j / w_tail) * sym + node_var) * w_tail + (j % w_tail)``).
+    """
+    nl = _nonlead_sym_layout(shape, node_sym)
+    if nl is None:
+        inner = int(_sym_product(shape).factor)
+        flat_rhs = flat_expr if flat_expr.isidentifier() else f"({flat_expr})"
+        return f"static_cast<size_t>({node_var}) * {inner}ULL + {flat_rhs}"
+    _b_static, w_tail = nl
+    sym_e = f"static_cast<size_t>(sym{sym_ids[node_sym]})"
+    if w_tail == 1:
+        return f"static_cast<size_t>({flat_expr}) * {sym_e} + static_cast<size_t>({node_var})"
+    if (w_tail & (w_tail - 1)) == 0:
+        sh = w_tail.bit_length() - 1
+        mask = w_tail - 1
+        return (
+            f"(((static_cast<size_t>({flat_expr}) >> {sh}u) * {sym_e}"
+            f" + static_cast<size_t>({node_var})) << {sh}u)"
+            f" + (static_cast<size_t>({flat_expr}) & {mask}ULL)"
+        )
+    return (
+        f"((static_cast<size_t>({flat_expr}) / {w_tail}ULL) * {sym_e}"
+        f" + static_cast<size_t>({node_var})) * {w_tail}ULL"
+        f" + (static_cast<size_t>({flat_expr}) % {w_tail}ULL)"
+    )
+
+
+def _is_order_preserving_transpose(
+    in_shape: tuple[SymDim, ...], axes: typing.Sequence[int]
+) -> bool:
+    """Return True if ``transpose(axes)`` preserves the relative order of all
+    non-unit axes (making it a zero-copy identity in flat row-major memory)."""
+    non_unit_in = [
+        ax for ax, d in enumerate(in_shape) if not (d.is_static and d.factor == 1)
+    ]
+    non_unit_perm = [
+        int(ax)
+        for ax in axes
+        if not (in_shape[int(ax)].is_static and in_shape[int(ax)].factor == 1)
+    ]
+    return non_unit_perm == non_unit_in
+
+
 def _local_eff_shape(
     shape: tuple[SymDim, ...], node_sym: str | None
 ) -> tuple[bool, tuple[SymDim, ...]]:
-    """Return ``(is_local, eff_shape)`` replacing the leading ``node_sym`` axis
-    (even after leading static size-1 axes) with its static factor."""
+    """Return ``(is_local, eff_shape)`` replacing the single ``node_sym`` axis
+    (leading or non-leading ``(B_static, node_sym, W)``) with its static factor."""
     if node_sym is None or not shape:
         return False, shape
-    ax = _leading_sym_axis(shape, node_sym)
+    ax = _single_sym_axis(shape, node_sym)
     if ax is None:
         return False, shape
     return True, (*shape[:ax], SymDim(None, shape[ax].factor), *shape[ax + 1 :])
+
+
+# ---------------------------------------------------------------------------
+# Algebraic register-array subscript simplifier for unrolled NodeLocal loops
+# ---------------------------------------------------------------------------
+
+_REG_IDX_TOKEN_RE = re.compile(
+    r"\s*(>>|<<|[+\-*/%&()]|[0-9]+(?:[uU][lL]{0,2}|[lL]{1,2})?|[A-Za-z_]\w*)"
+)
+
+
+def _parse_int_expr(text: str) -> tuple | None:
+    """Parse a restricted unsigned C integer expression into a small AST."""
+    tokens: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        if text[pos].isspace():
+            pos += 1
+            continue
+        m = _REG_IDX_TOKEN_RE.match(text, pos)
+        if m is None:
+            return None
+        tokens.append(m.group(1))
+        pos = m.end()
+    if not tokens:
+        return None
+    idx = [0]
+
+    def peek() -> str | None:
+        return tokens[idx[0]] if idx[0] < len(tokens) else None
+
+    def parse_bitand() -> tuple | None:
+        lhs = parse_shift()
+        if lhs is None:
+            return None
+        while peek() == "&":
+            idx[0] += 1
+            rhs = parse_shift()
+            if rhs is None:
+                return None
+            lhs = ("&", lhs, rhs)
+        return lhs
+
+    def parse_shift() -> tuple | None:
+        lhs = parse_add()
+        if lhs is None:
+            return None
+        while peek() in (">>", "<<"):
+            op = tokens[idx[0]]
+            idx[0] += 1
+            rhs = parse_add()
+            if rhs is None:
+                return None
+            lhs = (op, lhs, rhs)
+        return lhs
+
+    def parse_add() -> tuple | None:
+        lhs = parse_mul()
+        if lhs is None:
+            return None
+        while peek() in ("+", "-"):
+            op = tokens[idx[0]]
+            idx[0] += 1
+            rhs = parse_mul()
+            if rhs is None:
+                return None
+            lhs = (op, lhs, rhs)
+        return lhs
+
+    def parse_mul() -> tuple | None:
+        lhs = parse_atom()
+        if lhs is None:
+            return None
+        while peek() in ("*", "/", "%"):
+            op = tokens[idx[0]]
+            idx[0] += 1
+            rhs = parse_atom()
+            if rhs is None:
+                return None
+            lhs = (op, lhs, rhs)
+        return lhs
+
+    def parse_atom() -> tuple | None:
+        tok = peek()
+        if tok is None:
+            return None
+        if tok == "(":
+            idx[0] += 1
+            inner = parse_bitand()
+            if inner is None or peek() != ")":
+                return None
+            idx[0] += 1
+            return inner
+        idx[0] += 1
+        if tok[0].isdigit():
+            digits = tok.rstrip("uUlL")
+            return ("const", int(digits))
+        if tok[0].isalpha() or tok[0] == "_":
+            return ("var", tok)
+        return None
+
+    ast = parse_bitand()
+    if ast is None or idx[0] != len(tokens):
+        return None
+    return ast
+
+
+def _ast_const(node: tuple) -> int | None:
+    return node[1] if node[0] == "const" else None
+
+
+def _ast_add(a: tuple, b: tuple) -> tuple:
+    ca, cb = _ast_const(a), _ast_const(b)
+    if ca is not None and cb is not None:
+        return ("const", ca + cb)
+    if ca == 0:
+        return b
+    if cb == 0:
+        return a
+    return ("+", a, b)
+
+
+def _ast_sub(a: tuple, b: tuple) -> tuple:
+    ca, cb = _ast_const(a), _ast_const(b)
+    if ca is not None and cb is not None and ca >= cb:
+        return ("const", ca - cb)
+    if cb == 0:
+        return a
+    return ("-", a, b)
+
+
+def _ast_mul_const(a: tuple, c: int) -> tuple:
+    if c == 0:
+        return ("const", 0)
+    if c == 1:
+        return a
+    ca = _ast_const(a)
+    if ca is not None:
+        return ("const", ca * c)
+    return ("*", a, ("const", c))
+
+
+def _ast_mod_const(a: tuple, m: int) -> tuple:
+    if m == 1:
+        return ("const", 0)
+    ca = _ast_const(a)
+    if ca is not None:
+        return ("const", ca % m)
+    if (m & (m - 1)) == 0:
+        return ("&", a, ("const", m - 1))
+    return ("%", a, ("const", m))
+
+
+def _ast_to_cuda(node: tuple) -> str:
+    kind = node[0]
+    if kind == "const":
+        return f"{node[1]}u"
+    if kind == "var":
+        return node[1]
+    op, lhs, rhs = node
+    return f"({_ast_to_cuda(lhs)} {op} {_ast_to_cuda(rhs)})"
+
+
+def _decompose_divmod_pow2(
+    node: tuple,
+    *,
+    row_node: tuple,
+    lane_vars: frozenset[str],
+    shift: int,
+) -> tuple[tuple, tuple | None] | None:
+    """Decompose non-negative integer AST ``node`` as ``q * W + r`` with
+    ``W = 1 << shift`` and ``0 <= r < W``.
+
+    Returns ``(q_ast, r_ast_or_lane)`` where ``r == ("const", 0)`` denotes an
+    exact multiple of ``W``, ``r == ("const", c)`` denotes a known constant
+    remainder ``0 <= c < W``, and ``r is None`` denotes an arbitrary runtime
+    remainder strictly bounded in ``[0, W)`` (e.g. ``l_lane`` or ``x & (W-1)``).
+    Returns ``None`` if the remainder cannot be proven to lie in ``[0, W)``.
+    """
+    w = 1 << shift
+    mask = w - 1
+    kind = node[0]
+    if kind == "const":
+        c = node[1]
+        if c < 0:
+            return None
+        return ("const", c // w), ("const", c % w)
+    if kind == "var":
+        if node[1] in lane_vars:
+            return row_node, None
+        return None
+    op, lhs, rhs = node
+    if op == "+":
+        dl = _decompose_divmod_pow2(
+            lhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+        )
+        dr = _decompose_divmod_pow2(
+            rhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+        )
+        if dl is None or dr is None:
+            return None
+        ql, rl = dl
+        qr, rr = dr
+        cl = _ast_const(rl) if rl is not None else None
+        cr = _ast_const(rr) if rr is not None else None
+        if cl == 0:
+            return _ast_add(ql, qr), rr
+        if cr == 0:
+            return _ast_add(ql, qr), rl
+        if cl is not None and cr is not None:
+            s = cl + cr
+            return _ast_add(_ast_add(ql, qr), ("const", s // w)), ("const", s % w)
+        return None
+    if op == "*":
+        cl, cr = _ast_const(lhs), _ast_const(rhs)
+        if cr is not None and cr > 0 and (cr % w) == 0:
+            lhs_s = _simplify_shifts_in_ast(
+                lhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+            )
+            return _ast_mul_const(lhs_s, cr // w), ("const", 0)
+        if cl is not None and cl > 0 and (cl % w) == 0:
+            rhs_s = _simplify_shifts_in_ast(
+                rhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+            )
+            return _ast_mul_const(rhs_s, cl // w), ("const", 0)
+        return None
+    if op == "%":
+        cr = _ast_const(rhs)
+        if cr is not None and cr > 0 and (cr % w) == 0:
+            dl = _decompose_divmod_pow2(
+                lhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+            )
+            if dl is None:
+                return None
+            ql, rl = dl
+            return _ast_mod_const(ql, cr // w), rl
+        return None
+    if op == "&":
+        cr = _ast_const(rhs)
+        if cr is None:
+            return None
+        if cr == mask:
+            return ("const", 0), None
+        m = cr + 1
+        if m > 0 and (m & (m - 1)) == 0 and m >= w:
+            dl = _decompose_divmod_pow2(
+                lhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+            )
+            if dl is None:
+                return None
+            ql, rl = dl
+            return _ast_mod_const(ql, m // w), rl
+        return None
+    if op == "<<":
+        cr = _ast_const(rhs)
+        if cr is not None and cr >= shift:
+            lhs_s = _simplify_shifts_in_ast(
+                lhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+            )
+            return _ast_mul_const(lhs_s, 1 << (cr - shift)), ("const", 0)
+        return None
+    return None
+
+
+def _simplify_shifts_in_ast(
+    node: tuple,
+    *,
+    row_node: tuple,
+    lane_vars: frozenset[str],
+    shift: int,
+) -> tuple:
+    """Recursively simplify ``E >> shift`` subtrees inside an integer AST."""
+    kind = node[0]
+    if kind in ("const", "var"):
+        return node
+    op, lhs, rhs = node
+    if op == ">>" and _ast_const(rhs) == shift:
+        dec = _decompose_divmod_pow2(
+            lhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+        )
+        if dec is not None:
+            return dec[0]
+    lhs_s = _simplify_shifts_in_ast(
+        lhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+    )
+    rhs_s = _simplify_shifts_in_ast(
+        rhs, row_node=row_node, lane_vars=lane_vars, shift=shift
+    )
+    if op == "+":
+        return _ast_add(lhs_s, rhs_s)
+    if op == "-":
+        return _ast_sub(lhs_s, rhs_s)
+    return (op, lhs_s, rhs_s)
+
+
+def _simplify_reg_array_subscripts(
+    code: str,
+    *,
+    row_var: str | None,
+    lane_var: str = "j",
+    shift: int = 5,
+) -> str:
+    """Algebraically simplify ``reg_s<id>[<expr>]`` subscripts inside an
+    unrolled NodeLocal loop where ``lane_var == (row_var << shift) + l_lane``
+    and ``0 <= l_lane < (1 << shift)`` (or ``row_var is None`` for ``0 <= j < 1<<shift``).
+
+    Eliminates runtime-lane dependence inside register-array indices such as
+    ``((j % 192u) >> 5u)`` -> ``(_r % 6u)`` so NVCC constant-folds every
+    unrolled subscript and avoids spilling the register array to local stack.
+    """
+    if "reg_s" not in code or "[" not in code:
+        return code
+    # Collect local alias variables of `lane_var` (e.g. `const unsigned int z_0 = static_cast<unsigned int>(j);`).
+    lane_aliases: set[str] = {lane_var}
+    alias_pat = re.compile(
+        r"const\s+unsigned\s+int\s+(z_\d+)\s*=\s*(?:static_cast<unsigned\s+int>\(\s*)?([A-Za-z_]\w*)\s*\)?\s*;"
+    )
+    for m_al in alias_pat.finditer(code):
+        if m_al.group(2) in lane_aliases:
+            lane_aliases.add(m_al.group(1))
+    lane_vars = frozenset(lane_aliases)
+    row_node: tuple = ("var", row_var) if row_var is not None else ("const", 0)
+    sub_pat = re.compile(r"(reg_s\d+\[)([^\[\]]+)(\])")
+
+    def _repl(match: re.Match[str]) -> str:
+        prefix_s, expr_s, suffix_s = match.group(1), match.group(2), match.group(3)
+        ast = _parse_int_expr(expr_s)
+        if ast is None:
+            return match.group(0)
+        simp = _simplify_shifts_in_ast(
+            ast, row_node=row_node, lane_vars=lane_vars, shift=shift
+        )
+        # Only replace if simplification eliminated `lane_vars` from the subscript
+        # (proving compile-time unrollability without depending on runtime l_lane).
+        rendered = _ast_to_cuda(simp)
+        if rendered.startswith("(") and rendered.endswith(")"):
+            # Strip one pair of redundant outer parentheses inside `[...]`.
+            depth = 0
+            balanced = True
+            for ci, ch in enumerate(rendered):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and ci != len(rendered) - 1:
+                        balanced = False
+                        break
+            if balanced:
+                rendered = rendered[1:-1]
+        if any(re.search(rf"\b{re.escape(lv)}\b", rendered) for lv in lane_vars):
+            return match.group(0)
+        return f"{prefix_s}{rendered}{suffix_s}"
+
+    return sub_pat.sub(_repl, code)
 
 
 def _emit_cuda_rational_power(
@@ -886,9 +1339,17 @@ def _is_node_local_step(
     ):
         return False
     ss = sym_shapes[i]
-    out_sym_ax = _leading_sym_axis(ss, node_sym)
+    out_sym_ax = _single_sym_axis(ss, node_sym)
     if out_sym_ax is None:
         return False
+    nl_out_top = _nonlead_sym_layout(ss, node_sym)
+    if nl_out_top is not None:
+        # Non-leading `(B_static, node_sym, w_tail)` in 1-warp-per-node
+        # NodeLocal requires warp-coalesced trailing width (`w_tail % 32 == 0`)
+        # so it never emits stride-`sym` uncoalesced accesses or breaks E-axis
+        # L2 chunking on narrow `(B, E, 1)` shapes.
+        if nl_out_top[1] < 32 or (nl_out_top[1] % 32) != 0:
+            return False
     # Check transitive virtual inputs & materialized operands, stopping before
     # `inputs[0]` of `runtime_indexed_select` (the indexed table on another
     # symbol, which is validated explicitly in the `runtime_indexed_select` branch).
@@ -928,6 +1389,22 @@ def _is_node_local_step(
             "conv_nd_transpose",
         ):
             return False
+        if nd.op == "reshape":
+            # In NodeLocal mode with a non-leading symbol `(B_static, node_sym, W)`,
+            # a reshape must keep the outer `B_static`, the `node_sym` axis itself,
+            # and the trailing `W` factor separated (never flattening `B_static`
+            # into `node_sym` or vice versa).
+            out_rs = sym_shapes[idx]
+            in_rs = sym_shapes[plan.steps[idx].inputs[0]]
+            nl_out = _nonlead_sym_layout(out_rs, node_sym)
+            nl_in = _nonlead_sym_layout(in_rs, node_sym)
+            if nl_out is not None or nl_in is not None:
+                if nl_out != nl_in:
+                    return False
+        if nd.op == "concat":
+            ax_cc = int(nd.attrs["axis"])
+            if not sym_shapes[idx][ax_cc].is_static:
+                return False
         if nd.op == "runtime_indexed_select":
             # Allowed when gathering from a static table OR a dynamic table (or virtual
             # view such as transpose/reshape/slice thereof) on another symbol (e.g.
@@ -970,10 +1447,10 @@ def _is_node_local_step(
             # matmuls up to e.g. 32x128 or 26x128.
             if int(_sym_product(sym_shapes[idx]).factor) > 4096:
                 return False
-            # Ensure node_sym appears at a leading axis of output and is NEVER contracted.
+            # Ensure node_sym appears as a single non-contracted axis of output.
             out_lbls = nd.attrs["output"]
             in_lbls_list = nd.attrs["labels"]
-            idx_ax = _leading_sym_axis(sym_shapes[idx], node_sym)
+            idx_ax = _single_sym_axis(sym_shapes[idx], node_sym)
             if not out_lbls or idx_ax is None:
                 return False
             out_lbl_set = set(out_lbls)
@@ -982,7 +1459,7 @@ def _is_node_local_step(
             for ch, lbls in zip(plan.steps[idx].inputs, in_lbls_list, strict=True):
                 cs = sym_shapes[ch]
                 if not all(d.is_static for d in cs) and (
-                    _leading_sym_axis(cs, node_sym) is None
+                    _single_sym_axis(cs, node_sym) is None
                 ):
                     return False
                 for lbl, dim in zip(lbls, cs, strict=True):
@@ -1006,7 +1483,7 @@ def _is_node_local_step(
                 and s1_sc[-1].is_static
             ):
                 return False
-        # Verify every non-virtual input is either static or leading node_sym
+        # Verify every non-virtual input is either static or single-axis node_sym
         # (except the indexed source table of runtime_indexed_select, validated above).
         for inp_pos, ch in enumerate(plan.steps[idx].inputs):
             if inp_pos == 0 and nd.op == "runtime_indexed_select":
@@ -1014,10 +1491,14 @@ def _is_node_local_step(
             if plan.steps[ch].virtual:
                 continue
             cs = sym_shapes[ch]
-            if not all(d.is_static for d in cs) and (
-                _leading_sym_axis(cs, node_sym) is None
-            ):
-                return False
+            if not all(d.is_static for d in cs):
+                if _single_sym_axis(cs, node_sym) is None:
+                    return False
+                nl_in_ch = _nonlead_sym_layout(cs, node_sym)
+                if nl_in_ch is not None and (
+                    nl_in_ch[1] < 32 or (nl_in_ch[1] % 32) != 0
+                ):
+                    return False
     return True
 
 
@@ -1049,6 +1530,7 @@ def _is_pure_vec_ew_step(
         "where",
         "broadcast",
         "reshape",
+        "transpose",
         "cast",
         "logical_and",
         "logical_or",
@@ -1065,32 +1547,53 @@ def _is_pure_vec_ew_step(
     )
     if plan.steps[i].node.spec.dtype not in ("float32", "bool"):
         return False
+    if _leading_sym_axis(sym_shapes[i], node_sym) is None:
+        return False
     if _sym_product(sym_shapes[i]) != SymDim(node_sym, width):
         return False
-    # Walk virtual deps without descending into `inputs[0]` (the cross-symbol
-    # source table) of `runtime_indexed_select`, which is validated separately.
-    vec_visit: list[int] = []
-    vec_seen: set[int] = set()
-    vec_stack = [i]
+    # Walk virtual deps carrying each node's expected local width so virtual
+    # subtrees under `concat`, `slice`, or `broadcast` validate against their
+    # own local width rather than the outer concatenated output width.
+    vec_visit: list[tuple[int, int]] = []
+    vec_seen: dict[int, int] = {}
+    vec_stack: list[tuple[int, int]] = [(i, width)]
     while vec_stack:
-        cur = vec_stack.pop()
-        if cur in vec_seen:
+        cur, cur_w = vec_stack.pop()
+        if cur in vec_seen and vec_seen[cur] == cur_w:
             continue
-        vec_seen.add(cur)
-        vec_visit.append(cur)
+        vec_seen[cur] = cur_w
+        vec_visit.append((cur, cur_w))
         cur_st = plan.steps[cur]
+        cur_op = cur_st.node.op
         for inp_pos, ch in enumerate(cur_st.inputs):
-            if inp_pos == 0 and cur_st.node.op == "runtime_indexed_select":
+            if inp_pos == 0 and cur_op == "runtime_indexed_select":
                 continue
             if plan.steps[ch].virtual:
-                vec_stack.append(ch)
-    for idx in vec_visit:
+                if cur_op in ("concat", "slice"):
+                    p_ch = _sym_product(sym_shapes[ch])
+                    ch_w = int(p_ch.factor) if p_ch.sym == node_sym else 0
+                    vec_stack.append((ch, ch_w))
+                else:
+                    vec_stack.append((ch, cur_w))
+    for idx, cur_w in vec_visit:
         st = plan.steps[idx]
         nd = st.node
         if nd.op not in allowed_ops:
             return False
         if nd.spec.dtype not in ("float32", "bool", "int32", "int64"):
             return False
+        if nd.op == "transpose":
+            if len(st.inputs) != 1:
+                return False
+            in_sh_t = sym_shapes[st.inputs[0]]
+            if not _is_order_preserving_transpose(in_sh_t, nd.attrs["axes"]):
+                return False
+            if cur_w > 0 and (
+                _leading_sym_axis(sym_shapes[idx], node_sym) is None
+                or _leading_sym_axis(in_sh_t, node_sym) is None
+            ):
+                return False
+            continue
         if nd.op == "runtime_indexed_select":
             if _leading_sym_axis(sym_shapes[idx], node_sym) is None:
                 return False
@@ -1158,9 +1661,102 @@ def _is_pure_vec_ew_step(
             p = _sym_product(cs)
             if p.is_static:
                 continue
-            if p not in (SymDim(node_sym, width), SymDim(node_sym, 1)):
+            if cur_w == 0 or _leading_sym_axis(cs, node_sym) is None:
+                return False
+            if p not in (SymDim(node_sym, cur_w), SymDim(node_sym, 1)):
                 return False
     return True
+
+
+def _canonical_attr_value(val: typing.Any) -> typing.Any:
+    """Convert TensorIR node attribute values into a hashable structural key."""
+    if isinstance(val, (int, float, str, bool, type(None), Fraction)):
+        return val
+    if isinstance(val, tuple):
+        return tuple(_canonical_attr_value(v) for v in val)
+    if isinstance(val, list):
+        return ("__list__", tuple(_canonical_attr_value(v) for v in val))
+    if isinstance(val, dict):
+        return (
+            "__dict__",
+            tuple(sorted((str(k), _canonical_attr_value(v)) for k, v in val.items())),
+        )
+    return None
+
+
+def _find_region_structural_cse(
+    steps: typing.Sequence[int],
+    plan: typing.Any,
+    sym_shapes: typing.Sequence[tuple[SymDim, ...]],
+    external_outputs: frozenset[int],
+    *,
+    no_inline_steps: frozenset[int] = frozenset(),
+) -> dict[int, int]:
+    """Identify duplicate non-external steps within a NodeLocal region that compute
+    the exact same ``(op, inputs, attrs, shape, dtype)`` expression (for example,
+    cloned rematerialized producers merged from sibling regions).
+
+    Returns a mapping ``dup_step -> canonical_step`` (both inside ``steps``) so
+    SMEM interval packing and codegen evaluate the producer once and alias all
+    duplicates to its SMEM slot with zero extra SMEM.
+    """
+    _NON_CSE_OPS = frozenset(
+        (
+            "input",
+            "constant",
+            "prng_uniform",
+            "prng_normal",
+            "runtime_indexed_scatter_add",
+            "runtime_indexed_max",
+            "runtime_cartesian_scatter_add",
+            "runtime_segment_sum",
+            "runtime_segment_broadcast",
+            "grouped_einsum",
+            "cholesky",
+            "triangular_solve",
+            "solve",
+            "eigh_values",
+            "eigh_vectors",
+            "conv_nd",
+            "conv_nd_transpose",
+        )
+    )
+    cse_map: dict[int, int] = {}
+    seen_sig: dict[typing.Any, int] = {}
+
+    def _sig_of(step_idx: int, depth: int = 0) -> typing.Any:
+        if depth > 10:
+            return None
+        st_c = plan.steps[step_idx]
+        nd_c = st_c.node
+        if nd_c.op in _NON_CSE_OPS:
+            return None
+        attrs_k = _canonical_attr_value(nd_c.attrs)
+        if attrs_k is None and nd_c.attrs:
+            return None
+        in_keys: list[typing.Any] = []
+        for ch_c in st_c.inputs:
+            if plan.steps[ch_c].virtual:
+                sub_k = _sig_of(ch_c, depth + 1)
+                if sub_k is None:
+                    return None
+                in_keys.append(("virt", sub_k))
+            else:
+                in_keys.append(("step", cse_map.get(ch_c, ch_c)))
+        return (nd_c.op, sym_shapes[step_idx], nd_c.spec.dtype, tuple(in_keys), attrs_k)
+
+    for s in steps:
+        if s in no_inline_steps:
+            continue
+        sig = _sig_of(s)
+        if sig is None:
+            continue
+        prev = seen_sig.get(sig)
+        if prev is not None and s not in external_outputs:
+            cse_map[s] = prev
+        elif prev is None:
+            seen_sig[sig] = s
+    return cse_map
 
 
 def _pack_smem_intervals(
@@ -1172,6 +1768,7 @@ def _pack_smem_intervals(
     align: int = 4,
     step_dep_overrides: typing.Mapping[int, tuple[int, ...]] | None = None,
     no_inline_steps: frozenset[int] = frozenset(),
+    cse_aliases: typing.Mapping[int, int] | None = None,
 ) -> tuple[dict[int, int], int, frozenset[int], frozenset[int]]:
     """Greedy first-fit interval packer for per-node SMEM float slots.
 
@@ -1284,6 +1881,11 @@ def _pack_smem_intervals(
     for s in steps:
         if s in external_outputs or s in no_inline_steps:
             continue
+        if cse_aliases and s in cse_aliases:
+            cse_tgt = cse_aliases[s]
+            if cse_tgt in last_pos and cse_tgt not in inline_steps:
+                alias_root[s] = alias_root.get(cse_tgt, cse_tgt)
+                continue
         st = plan.steps[s]
         op = st.node.op
         if op in ("reshape", "stop_gradient") and len(st.inputs) == 1:
@@ -1658,7 +2260,81 @@ def _plan_node_local_regions(
                     and len(sym_shapes[grp[0]]) == 2
                 )
             )
+            # Also promote single-step coalesced non-leading `(B_static, sym, W)`
+            # ops (or leading-sym ops consuming a non-leading `(B_static, sym, W)`
+            # tensor) when the inner trailing width is a multiple of 32, replacing
+            # scalar-modulo `step_gen` divisions by `sym` with 128-byte coalesced
+            # warp-per-node loads and stores.
+            is_coalesced_nonlead = False
             if len(grp) == 1 and not is_ew and not is_warp_matmul:
+                s_nl0 = grp[0]
+                # Preserve zero-copy interleaved-batch transpose elision for
+                # standalone (sym, B, K) <-> (B, sym, K) transposes adjacent to
+                # a static-B>1 batched GEMM (eliding the kernel completely beats
+                # launching a coalesced NodeLocal transpose).
+                _skip_interleaved_tr = False
+                if plan.steps[s_nl0].node.op == "transpose":
+                    _nl_cons = consumers[s_nl0]
+                    if _nl_cons and all(
+                        c in gemm_steps
+                        and _gemm_sym_dims(plan, c, sym_shapes)[0].is_static
+                        and _gemm_sym_dims(plan, c, sym_shapes)[0].factor > 1
+                        for c in _nl_cons
+                    ):
+                        _skip_interleaved_tr = True
+                    else:
+                        for d_tr in (s_nl0, *_collect_virtual_deps(plan, s_nl0)):
+                            for ch_tr in plan.steps[d_tr].inputs:
+                                if (
+                                    not plan.steps[ch_tr].virtual
+                                    and ch_tr in gemm_steps
+                                    and _gemm_sym_dims(plan, ch_tr, sym_shapes)[
+                                        0
+                                    ].is_static
+                                    and _gemm_sym_dims(plan, ch_tr, sym_shapes)[
+                                        0
+                                    ].factor
+                                    > 1
+                                ):
+                                    _skip_interleaved_tr = True
+                                    break
+                            if _skip_interleaved_tr:
+                                break
+                nl_out_info = _nonlead_sym_layout(sym_shapes[s_nl0], node_sym)
+                if _skip_interleaved_tr:
+                    is_coalesced_nonlead = False
+                elif (
+                    nl_out_info is not None
+                    and nl_out_info[1] >= 32
+                    and (nl_out_info[1] % 32 == 0)
+                ):
+                    is_coalesced_nonlead = True
+                elif (
+                    w0 >= 32
+                    and (w0 % 32 == 0)
+                    and _leading_sym_axis(sym_shapes[s_nl0], node_sym) is not None
+                ):
+                    for d_nl0 in (s_nl0, *_collect_virtual_deps(plan, s_nl0)):
+                        for ch_nl0 in plan.steps[d_nl0].inputs:
+                            if not plan.steps[ch_nl0].virtual:
+                                nl_in_info = _nonlead_sym_layout(
+                                    sym_shapes[ch_nl0], node_sym
+                                )
+                                if (
+                                    nl_in_info is not None
+                                    and nl_in_info[1] >= 32
+                                    and (nl_in_info[1] % 32 == 0)
+                                ):
+                                    is_coalesced_nonlead = True
+                                    break
+                        if is_coalesced_nonlead:
+                            break
+            if (
+                len(grp) == 1
+                and not is_ew
+                and not is_warp_matmul
+                and not is_coalesced_nonlead
+            ):
                 continue
             grp_set = set(grp)
             ext_out = frozenset(
@@ -1681,6 +2357,13 @@ def _plan_node_local_regions(
                     )
                 )
             else:
+                grp_cse = _find_region_structural_cse(
+                    grp,
+                    plan,
+                    sym_shapes,
+                    ext_out,
+                    no_inline_steps=no_inline_steps,
+                )
                 smem_offs, smem_floats, smem_aliases, smem_inlines = (
                     _pack_smem_intervals(
                         grp,
@@ -1689,6 +2372,7 @@ def _plan_node_local_regions(
                         ext_out,
                         step_dep_overrides=step_dep_overrides,
                         no_inline_steps=no_inline_steps,
+                        cse_aliases=grp_cse or None,
                     )
                 )
                 regions.append(
@@ -1703,6 +2387,13 @@ def _plan_node_local_regions(
                         sym_name=node_sym,
                         smem_aliases=smem_aliases,
                         smem_inlines=smem_inlines,
+                        smem_alias_targets=tuple(
+                            sorted(
+                                (s_d, grp_cse[s_d])
+                                for s_d in grp_cse
+                                if s_d in smem_aliases
+                            )
+                        ),
                     )
                 )
 
@@ -1726,10 +2417,12 @@ def _plan_node_local_regions(
         )
     )
     skipped_since_last = False
+    chain_dyn_inputs: set[int] = set()
     for i, st in enumerate(plan.steps):
         if i in barriers or (i in gemm_steps and i not in inline_mma_steps):
             _finalize(cur_chain)
             cur_chain = []
+            chain_dyn_inputs.clear()
             skipped_since_last = False
             continue
         if st.virtual or i in absorbed or i in uniform_constants:
@@ -1741,25 +2434,26 @@ def _plan_node_local_regions(
             # Never fuse step `i` into cur_chain if `i` depends on any non-virtual
             # step produced at or after cur_chain[0] that is NOT already in cur_chain
             # (e.g. an interleaved row_dot, GEMM, or absorbed kernel launch).
+            deps_causal = (
+                step_dep_overrides[i]
+                if (
+                    i in inline_mma_steps
+                    and step_dep_overrides
+                    and i in step_dep_overrides
+                )
+                else tuple(
+                    ch
+                    for d in (i, *_collect_virtual_deps(plan, i))
+                    for ch in plan.steps[d].inputs
+                    if not plan.steps[ch].virtual
+                )
+            )
             if cur_chain:
                 chain_start = cur_chain[0]
                 chain_set = set(cur_chain)
                 breaks_causal = False
                 reads_chain = False
-                deps_causal = (
-                    step_dep_overrides[i]
-                    if (
-                        i in inline_mma_steps
-                        and step_dep_overrides
-                        and i in step_dep_overrides
-                    )
-                    else tuple(
-                        ch
-                        for d in (i, *_collect_virtual_deps(plan, i))
-                        for ch in plan.steps[d].inputs
-                        if not plan.steps[ch].virtual
-                    )
-                )
+                shares_input = False
                 for ch in deps_causal:
                     if ch in chain_set:
                         reads_chain = True
@@ -1770,22 +2464,34 @@ def _plan_node_local_regions(
                     ):
                         breaks_causal = True
                         break
+                    elif ch in chain_dyn_inputs:
+                        shares_input = True
                 # When unrelated non-eligible steps (e.g. interleaved ops on another
-                # dynamic symbol) appeared since the previous chain step, fuse `i`
-                # across them only if `i` directly consumes `cur_chain` (eliminating
-                # the intermediate HBM round-trip without pulling unrelated future
-                # work ahead of its consumers).
-                if breaks_causal or (skipped_since_last and not reads_chain):
+                # dynamic symbol) appeared since the previous chain step, bridge
+                # across them when `i` directly consumes `cur_chain` OR shares a
+                # non-trivial dynamic input with `cur_chain` (sibling fusion), while
+                # preserving exact causal safety (`not breaks_causal`).
+                if breaks_causal or (
+                    skipped_since_last and not reads_chain and not shares_input
+                ):
                     _finalize(cur_chain)
                     cur_chain = []
+                    chain_dyn_inputs.clear()
             cur_chain.append(i)
+            for ch in deps_causal:
+                if (
+                    ch not in uniform_constants
+                    and _sym_product(sym_shapes[ch]).sym == node_sym
+                    and int(_sym_product(sym_shapes[ch]).factor) >= 16
+                ):
+                    chain_dyn_inputs.add(ch)
             skipped_since_last = False
         else:
             # Cross-symbol scatters/solvers or steps on the SAME symbol (e.g. fp64
             # casts or wide contractions) remain hard boundaries; unrelated steps on
             # other symbols / static metadata may be bridged for producer-consumer
-            # fusion within a bounded window.
-            is_same_sym = _leading_sym_axis(sym_shapes[i], node_sym) is not None
+            # or shared-input sibling fusion within a bounded window.
+            is_same_sym = _single_sym_axis(sym_shapes[i], node_sym) is not None
             if (
                 st.node.op in _HARD_CHAIN_BREAK_OPS
                 or is_same_sym
@@ -1793,6 +2499,7 @@ def _plan_node_local_regions(
             ):
                 _finalize(cur_chain)
                 cur_chain = []
+                chain_dyn_inputs.clear()
                 skipped_since_last = False
             elif cur_chain:
                 skipped_since_last = True

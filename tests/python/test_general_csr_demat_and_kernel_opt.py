@@ -929,13 +929,15 @@ def test_nodelocal_block_grouped_nt_8col_and_vec4_i32_step_gen() -> None:
     g_rows = gather(mm_nt, 1, (1, 3))
     g_cols = gather(g_rows, 2, (4, 5, 6, 7, 8))
 
-    # 2) Wide (4, N, 64) transposed BF16 view step_gen -> 32-bit uidx + uint2 vec4 + direct BF16 copy.
-    x_n = tr.register_input("x_n", (8, 4, 64), dtype="float32")
-    w_n = tr.register_input("w_n", (64, 64), dtype="float32")
-    h_n = einsum("nbk,kc->nbc", x_n.node, w_n.node)  # (N, 4, 64) BF16 GEMM output
-    h_t = transpose(h_n, (1, 0, 2))  # (4, N, 64) BF16 step_gen!
+    # 2) Wide (4, N, 40) transposed BF16 view step_gen (width%8==0, not %32==0 so it
+    #    stays in step_gen rather than coalesced non-leading NodeLocal) -> 32-bit uidx +
+    #    uint2 vec4 + direct BF16 copy.
+    x_n = tr.register_input("x_n", (8, 4, 40), dtype="float32")
+    w_n = tr.register_input("w_n", (40, 40), dtype="float32")
+    h_n = einsum("nbk,kc->nbc", x_n.node, w_n.node)  # (N, 4, 40) BF16 GEMM output
+    h_t = transpose(h_n, (1, 0, 2))  # (4, N, 40) BF16 step_gen!
     # Feed into a second BF16 GEMM so h_t is stored in BF16.
-    w_n2 = tr.register_input("w_n2", (64, 64), dtype="float32")
+    w_n2 = tr.register_input("w_n2", (40, 40), dtype="float32")
     out_n = einsum("bnk,kc->bnc", h_t, w_n2.node)
 
     prog = Program({"g_cols": g_cols, "out_n": out_n})
@@ -2049,7 +2051,7 @@ def test_multirow_lane_reg_promotion_2stage_dynk_pro_and_slice_concat_prune() ->
     import re as _re
 
     assert "[7] = {};" in src1
-    assert ">> 5u]" in src1
+    assert ("[_r]" in src1) or (">> 5u]" in src1)
     sm_tmr = [int(x) for x in _re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src1)]
     assert (not sm_tmr) or max(sm_tmr) <= 160
 
