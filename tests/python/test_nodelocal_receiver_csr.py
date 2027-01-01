@@ -224,6 +224,27 @@ def test_receiver_csr_codegen_structure_and_gather_hoisting() -> None:
     nl_end = cu.index("\n}\n", nl_start)
     nl_body = cu[nl_start:nl_end]
     assert "__syncthreads(" not in nl_body
+    # Pure scatter-only region guards kExactCsr only on band-gap d_row_counts,
+    # allowing compact tail-padded CSRs to stay on the atomics-free path.
+    prog_pure, da_p, so_p, it_p = _build_receiver_scatter_program(
+        n_blocks32=2,
+        dual_map=False,
+        with_side_output=False,
+        with_receiver_gather=False,
+        second_primary_scatter=False,
+    )
+    res_pure = compile_dynamic_program(
+        prog_pure,
+        dynamic_axes=da_p,
+        backend="cuda",
+        symbol_order=so_p,
+        index_target_symbols=it_p,
+        gemm_precision="fp32",
+        target="sm_120",
+        prefix="rc_pure_",
+    )
+    assert "ctx->csr.d_row_counts != nullptr" in res_pure.cuda_source
+    assert "ctx->csr.row_ptr_is_dynamic != 0" not in res_pure.cuda_source
 
     # Narrow dual-map scatter sinks (dst+src, <= 2 primary acc regs) and
     # single-map regions with external (E, W) side outputs lower to
@@ -253,6 +274,12 @@ def test_receiver_csr_codegen_structure_and_gather_hoisting() -> None:
     dn_start = cu_dn.index("template <bool kExactCsr, int kTileE, int kWarpsPerBlk>")
     dn_end = cu_dn.index("\n}\n", dn_start)
     assert "__syncthreads(" not in cu_dn[dn_start:dn_end]
+    # Regions with edge-axis side outputs must bypass kExactCsr when an
+    # external CSR skips padded trailing/gap edges, preventing stale arena
+    # bytes (e.g. NaN bit patterns from reused slots) on padded edges.
+    assert (
+        "ctx->csr.row_ptr_is_dynamic != 0 || ctx->csr.d_row_counts != nullptr" in cu_dn
+    )
 
     prog_side, da_s, so_s, it_s = _build_receiver_scatter_program(
         n_blocks32=3,

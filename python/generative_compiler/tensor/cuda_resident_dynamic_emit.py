@@ -15100,7 +15100,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 node_w = 32
                 nodes_per_blk = 4
         threads_per_blk = nodes_per_blk * node_w
-        has_non_scatter_edge_outputs = any(
+        has_non_scatter_edge_outputs = (fp16_step >= 0) or any(
             s in reg.external_outputs
             and s not in nl_scatter_elided_outputs
             and s in dyn_slot_id
