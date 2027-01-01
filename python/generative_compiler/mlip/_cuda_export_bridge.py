@@ -2422,6 +2422,93 @@ struct gqc_mlip_cuda_context_t {{
 
 static thread_local std::string g_{prefix}last_error;
 
+template <typename... Args>
+static void {prefix}append_prepare_fmt(
+    char* buf, size_t cap, size_t& off, const char* fmt, Args... args) {{
+  if (off + 1 >= cap) return;
+  const int n = std::snprintf(buf + off, cap - off, fmt, args...);
+  if (n > 0) {{
+    const size_t rem = cap - 1 - off;
+    off += (static_cast<size_t>(n) < rem) ? static_cast<size_t>(n) : rem;
+  }}
+}}
+
+// Format a self-contained diagnostic when `cuda_prepare` fails, preserving the
+// return code, peak/requested workspace bytes, CUDA error string, `(N, M, E[, P])`
+// topology extents, and live GPU free/total VRAM.
+static std::string {prefix}format_prepare_error(
+    const char* phase,
+    int rc,
+    const {prefix}CudaContext* core,
+    int32_t nlocal,
+    int32_t nall,
+    bool has_edges,
+    int32_t total_edges,
+    bool has_pairs,
+    int64_t total_pairs) {{
+  const char* reason = "unknown";
+  switch (rc) {{
+    case -1: reason = "invalid context or symbol count"; break;
+    case -2: reason = "negative symbolic extent"; break;
+    case -3: reason = "cudaMalloc dynamic workspace failed"; break;
+    case -4: reason = "cudaMemcpy dynamic offsets failed"; break;
+    case -5: reason = "workspace size overflow"; break;
+    case -6: reason = "workspace budget exceeded"; break;
+    default: break;
+  }}
+  char buf[512];
+  buf[0] = '\\0';
+  size_t off = 0;
+  if (phase && phase[0]) {{
+    {prefix}append_prepare_fmt(
+        buf, sizeof(buf), off, "cuda_prepare(%s) failed (rc=%d: %s", phase, rc, reason);
+  }} else {{
+    {prefix}append_prepare_fmt(
+        buf, sizeof(buf), off, "cuda_prepare failed (rc=%d: %s", rc, reason);
+  }}
+  if (core && (rc == -3 || rc == -4) && core->last_prepare_cuda_err != cudaSuccess) {{
+    {prefix}append_prepare_fmt(
+        buf, sizeof(buf), off, ": %s [%s]",
+        cudaGetErrorName(core->last_prepare_cuda_err),
+        cudaGetErrorString(core->last_prepare_cuda_err));
+  }}
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  if (core && (rc == -3 || rc == -4 || rc == -6) && core->last_prepare_peak_bytes > 0) {{
+    {prefix}append_prepare_fmt(
+        buf, sizeof(buf), off, ", peak=%.3f GiB",
+        static_cast<double>(core->last_prepare_peak_bytes) / kGiB);
+    if (core->last_prepare_alloc_bytes > 0 &&
+        core->last_prepare_alloc_bytes != core->last_prepare_peak_bytes) {{
+      {prefix}append_prepare_fmt(
+          buf, sizeof(buf), off, ", alloc=%.3f GiB",
+          static_cast<double>(core->last_prepare_alloc_bytes) / kGiB);
+    }}
+  }}
+  {prefix}append_prepare_fmt(
+      buf, sizeof(buf), off, ", nlocal=%d, nall=%d",
+      static_cast<int>(nlocal), static_cast<int>(nall));
+  if (has_edges) {{
+    {prefix}append_prepare_fmt(
+        buf, sizeof(buf), off, ", edges=%d", static_cast<int>(total_edges));
+  }}
+  if (has_pairs) {{
+    {prefix}append_prepare_fmt(
+        buf, sizeof(buf), off, ", pairs=%lld", static_cast<long long>(total_pairs));
+  }}
+  size_t free_b = 0, total_b = 0;
+  const cudaError_t mem_err = cudaMemGetInfo(&free_b, &total_b);
+  if (mem_err != cudaSuccess) {{
+    (void)cudaGetLastError();
+  }} else if (total_b > 0) {{
+    {prefix}append_prepare_fmt(
+        buf, sizeof(buf), off, ", gpu_mem_free=%.2f/%.2f GiB",
+        static_cast<double>(free_b) / kGiB,
+        static_cast<double>(total_b) / kGiB);
+  }}
+  {prefix}append_prepare_fmt(buf, sizeof(buf), off, "%s", ")");
+  return std::string(buf);
+}}
+
 extern "C" {{
 
 const gqc_mlip_cuda_info_t* gqc_mlip_cuda_get_info(void) {{
@@ -2891,9 +2978,11 @@ static int32_t {prefix}eval_device_core(
       if constexpr ({prefix}bridge::kESymId >= 0) {{
         sym_pre[{prefix}bridge::kESymId] = 0;
       }}
-      if ({prefix}cuda_prepare(h->core, sym_pre, {prefix}kNumSyms) != 0) {{
+      const int prep_rc = {prefix}cuda_prepare(h->core, sym_pre, {prefix}kNumSyms);
+      if (prep_rc != 0) {{
         h->invalidate_graph();
-        h->last_error = "cuda_prepare failed";
+        h->last_error = {prefix}format_prepare_error(
+            "", prep_rc, h->core, nlocal, nall, false, 0, false, 0LL);
         return -3;
       }}
       if (h->core->dynamic_arena != prev_arena || h->core->dyn_offsets_ver != prev_ver) {{
@@ -3158,9 +3247,12 @@ static int32_t {prefix}eval_device_core(
       if constexpr ({prefix}bridge::kPSymId >= 0) {{
         sym_full[{prefix}bridge::kPSymId] = total_pairs;
       }}
-      if ({prefix}cuda_prepare(h->core, sym_full, {prefix}kNumSyms) != 0) {{
+      const int prep_rc = {prefix}cuda_prepare(h->core, sym_full, {prefix}kNumSyms);
+      if (prep_rc != 0) {{
         h->invalidate_graph();
-        h->last_error = "cuda_prepare(full) failed";
+        h->last_error = {prefix}format_prepare_error(
+            "full", prep_rc, h->core, nlocal, nall, true, total_edges,
+            ({prefix}bridge::kPSymId >= 0), total_pairs);
         return -5;
       }}
       if (h->core->dynamic_arena != prev_arena) {{
@@ -3353,9 +3445,11 @@ static int32_t {prefix}eval_device_core(
       if constexpr ({prefix}bridge::kMSymId >= 0) {{
         sym_full[{prefix}bridge::kMSymId] = nall;
       }}
-      if ({prefix}cuda_prepare(h->core, sym_full, {prefix}kNumSyms) != 0) {{
+      const int prep_rc = {prefix}cuda_prepare(h->core, sym_full, {prefix}kNumSyms);
+      if (prep_rc != 0) {{
         h->invalidate_graph();
-        h->last_error = "cuda_prepare(compact) failed";
+        h->last_error = {prefix}format_prepare_error(
+            "compact", prep_rc, h->core, nlocal, nall, true, total_edges, false, 0LL);
         return -5;
       }}
       if (h->core->dynamic_arena != prev_arena) {{
@@ -3555,9 +3649,11 @@ static int32_t {prefix}eval_device_core(
         if constexpr ({prefix}bridge::kNSymId >= 0) sym_ov[{prefix}bridge::kNSymId] = nlocal;
         if constexpr ({prefix}bridge::kESymId >= 0) sym_ov[{prefix}bridge::kESymId] = new_cap;
         if constexpr ({prefix}bridge::kMSymId >= 0) sym_ov[{prefix}bridge::kMSymId] = nall;
-        if ({prefix}cuda_prepare(h->core, sym_ov, {prefix}kNumSyms) != 0) {{
+        const int prep_rc = {prefix}cuda_prepare(h->core, sym_ov, {prefix}kNumSyms);
+        if (prep_rc != 0) {{
           h->invalidate_graph();
-          h->last_error = "cuda_prepare(overflow) failed";
+          h->last_error = {prefix}format_prepare_error(
+              "overflow", prep_rc, h->core, nlocal, nall, true, new_cap, false, 0LL);
           return -5;
         }}
         if (h->core->dynamic_arena != prev_arena_ov) {{
