@@ -457,7 +457,7 @@ def _decode_const_ints(nd: tensor_ir.Node) -> list[int] | None:
 
 
 def _split_sym_shape(
-    sh: tuple[SymDim, ...], max_static_elems: int = 512
+    sh: tuple[SymDim, ...], max_static_elems: int = 4096
 ) -> tuple[str | None, int | None, tuple[int, ...]] | None:
     sym: str | None = None
     sym_ax: int | None = None
@@ -488,7 +488,7 @@ def _propagate_support_over_steps(
     depends_on_runtime_input: typing.Sequence[bool],
     weight_feeds: typing.Mapping[str, typing.Any] | None,
     *,
-    max_static_elems: int = 512,
+    max_static_elems: int = 4096,
     max_terms: int = 8,
 ) -> tuple[
     dict[int, StaticSupport],
@@ -980,7 +980,7 @@ def analyze_plan_static_support(
     weight_feeds: typing.Mapping[str, typing.Any] | None,
     output_step_set: typing.AbstractSet[int] = (),
     *,
-    max_static_elems: int = 512,
+    max_static_elems: int = 4096,
     max_terms: int = 8,
 ) -> tuple[
     dict[int, StaticSupport],
@@ -1345,7 +1345,7 @@ def compact_static_linear_chains(
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
-    max_static_elems: int = 512,
+    max_static_elems: int = 4096,
     max_terms: int = 8,
 ) -> typing.Any:
     """Collapse wide intermediate static scatter/add/transpose graphs into compact gathers.

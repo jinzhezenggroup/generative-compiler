@@ -2784,3 +2784,138 @@ def test_run_grouped_simt_fp32_and_wide_bcast_a_codegen() -> None:
     assert "run_grouped_simt_fp32<" in bun_sl.cuda_source
     assert ", 2><<<" in bun_sl.cuda_source
     assert "cublasGemmStridedBatchedEx(" not in bun_sl.cuda_source
+
+
+def test_wide_static_support_9col_nt_uniform_const_and_gcd_chunking() -> None:
+    """Verify PR #132 general CUDA dynamic optimizations:
+    1) StaticSupport propagation above 512 static elements (25x25 = 625) with
+       chunked >8-column block-grouped demand-masked NT contraction (9-col block)
+       and register-buffered coalesced HBM output up to 384 elements.
+    2) uniform_constants folding for add, multiply, and static-axis reduce.
+    3) run_grouped_simt_fp32 __launch_bounds__ reserves 3 CTAs/SM for kBM == 128.
+    """
+    from generative_compiler.tensor._cuda_dynamic.run_grouped_mma import (
+        emit_run_grouped_simt_fp32_helpers,
+    )
+    from generative_compiler.tensor.ir import (
+        add,
+        constant,
+        indexed_gather,
+        input_tensor,
+        multiply,
+        reduce_sum,
+        reshape,
+        scatter_add,
+        tanh,
+    )
+    from generative_compiler.tensor.static_support import analyze_plan_static_support
+    from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
+
+    # (1) 25x25 (625 > 512) block-diagonal StaticSupport with a 9x9 block (cols > 8)
+    #     feeds both Path-B direct sparse NN contraction and demand-masked NT VJP.
+    e_i = Index("e", IndexSpace("_e", "matrix", 16))
+    c_i = Index("c", IndexSpace("_c", "matrix", 32))
+    m25_i = Index("m25", IndexSpace("_m25", "matrix", 25))
+    k25_i = Index("k25", IndexSpace("_k25", "matrix", 25))
+    m13_i = Index("m13", IndexSpace("_m13", "matrix", 13))
+    flat625_i = Index("f625", IndexSpace("_f625", "matrix", 625))
+    flat325_i = Index("f325", IndexSpace("_f325", "matrix", 325))
+    # Build a block-diagonal (1, 3, 5, 7, 9) basis with 1+9+25+49+81 = 165 nonzeros.
+    nz_pos: list[int] = []
+    off = 0
+    for blk in (1, 3, 5, 7, 9):
+        for r in range(blk):
+            for col in range(blk):
+                nz_pos.append((off + r) * 25 + (off + col))
+        off += blk
+    nz_i = Index("nz165", IndexSpace("_nz165", "matrix", len(nz_pos)))
+    # Demand positions for 13x25 = 325 <= 384 with a 9-column live block (>8 cols)
+    # on rows 4..12 and a 4-column block on rows 0..3 -> 16 + 81 = 97 live outputs.
+    nt_pos: list[int] = []
+    for r in range(4):
+        for col in range(4):
+            nt_pos.append(r * 25 + col)
+    for r in range(4, 13):
+        for col in range(16, 25):
+            nt_pos.append(r * 25 + col)
+    nt_nz_i = Index("nt97", IndexSpace("_nt97", "matrix", len(nt_pos)))
+    vals_t = input_tensor(
+        "vals", TensorSpec((e_i, nz_i), dtype="float32", role="input")
+    )
+    x_t = input_tensor(
+        "x", TensorSpec((e_i, k25_i, c_i), dtype="float32", role="input")
+    )
+    dy_t = input_tensor(
+        "dy", TensorSpec((e_i, m13_i, c_i), dtype="float32", role="input")
+    )
+    mat_flat = scatter_add(vals_t, axis=1, positions=tuple(nz_pos), index=flat625_i)
+    mat_2d = reshape(mat_flat, (e_i, m25_i, k25_i))
+    y_fwd = einsum("emk,ekc->emc", mat_2d, x_t)
+    # Demand-masked NT contraction (13x25 = 325 <= 384) keeping a 9-col block
+    # -> exercises chunked >8-col butterfly & _reg_coal_hbm <= 384 (`nt_out_10`).
+    dmat_full = einsum("emc,ekc->emk", tanh(dy_t), x_t)
+    dmat_flat = reshape(dmat_full, (e_i, flat325_i))
+    dvals = indexed_gather(dmat_flat, axis=1, positions=tuple(nt_pos), index=nt_nz_i)
+
+    prog_sp = Program({"y_fwd": y_fwd, "dvals": dvals})
+    plan_sp = plan_cuda(prog_sp, TARGET_SM120, schedule=SCHED)
+    bun_sp = pack_cuda_resident_dynamic_bundle(
+        plan_sp,
+        dynamic_axes={"vals": {0: "E"}, "x": {0: "E"}, "dy": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="fp32",
+        prefix="tsp25_",
+    )
+    # Demand-masked 13x25 NT contraction with a 9-col block must emit chunked
+    # <=8-col butterfly loads (`bg_7`) and register-buffered coalesced HBM output
+    # (`nt_out_10` for 325 elements <= 384).
+    assert "bg_7" in bun_sp.cuda_source
+    assert "nt_out_10" in bun_sp.cuda_source
+
+    # Verify analyze_plan_static_support default max_static_elems covers 625 > 512.
+    from generative_compiler.tensor.dynamic_symbolic import (
+        propagate_symbolic_shapes,
+    )
+
+    sym_sh = propagate_symbolic_shapes(
+        plan_sp,
+        {"vals": {0: "E"}, "x": {0: "E"}, "dy": {0: "E"}},
+        {"E"},
+    )[0]
+    dep_rt = [True] * len(plan_sp.steps)
+    sup_map, _, dmasks = analyze_plan_static_support(
+        plan_sp,
+        sym_sh,
+        dep_rt,
+        {},
+        output_step_set={st for _, st in plan_sp.outputs},
+    )
+    assert any(len(s.entries) == 625 for s in sup_map.values())
+    assert any(len(dm[3]) == 325 and sum(dm[3]) == 97 for dm in dmasks.values())
+
+    # (2) uniform_constants folding on add, multiply, and static-axis reduce_sum.
+    r4_i = Index("r4", IndexSpace("_r4", "matrix", 4))
+    z_c = constant((0, 0, 0, 0), TensorSpec((r4_i,), dtype="float32", role="constant"))
+    o_c = constant((1, 1, 1, 1), TensorSpec((r4_i,), dtype="float32", role="constant"))
+    s_c = reduce_sum(multiply(add(z_c, o_c), o_c), axes=(0,))
+    x_v = input_tensor("xv", TensorSpec((e_i, c_i), dtype="float32", role="input"))
+    from generative_compiler.tensor.ir import broadcast
+
+    s_bc = broadcast(s_c, (e_i, c_i), ())
+    out_uc = add(x_v, s_bc)
+    bun_uc = compile_dynamic_program(
+        Program({"out": out_uc}),
+        backend="cuda",
+        dynamic_axes={"xv": {0: "E"}},
+        symbol_order=("E",),
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    # The constant reduce_sum(4 * 1.0) = 4.0 folds into a literal with no red_acc loop.
+    assert "red_acc" not in bun_uc.cuda_source
+    assert "0x1.0000000000000p+2f" in bun_uc.cuda_source
+
+    # (3) run_grouped_simt_fp32 launch bounds reserve 3 CTAs/SM for kBM == 128.
+    src_rgg = emit_run_grouped_simt_fp32_helpers(prefix="trgg_")
+    assert "(kBN == 128 ? 2 : (kBM == 128 ? 3 : 4))" in src_rgg
