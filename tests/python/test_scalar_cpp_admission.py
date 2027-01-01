@@ -67,6 +67,7 @@ def _compiled(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
+    assert compiler is not None
     x = input_tensor(name, TensorSpec((), role="input"))
     source = emit_scalar_cpp(
         Program({"a": x, "b": multiply(x, x)}),
@@ -118,7 +119,7 @@ def test_default_scalar_schedule_retains_generated_bytes() -> None:
     x, y = (input_tensor(name, spec) for name in ("x", "y"))
     shared = multiply(x, x)
     program = Program({"first": multiply(shared, x), "last": add(shared, y)})
-    options = {
+    options: dict[str, typing.Any] = {
         "function_name": "probe",
         "input_order": ("x", "y"),
         "output_order": ("last", "first"),
@@ -163,7 +164,7 @@ def test_output_dependency_schedule_preserves_root_order_and_shared_values(
     outputs = {"first": multiply(shared, x), "last": add(shared, y), "alias": shared}
     program = Program(outputs)
     original = program.dumps()
-    options = {
+    options: dict[str, typing.Any] = {
         "function_name": "probe",
         "input_order": ("x", "y"),
         "output_order": output_order,
@@ -240,6 +241,7 @@ def _compile_program(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
+    assert compiler is not None
     inputs = sorted(
         {node.attrs["name"] for node in program.live_nodes if node.op == "input"}
     )

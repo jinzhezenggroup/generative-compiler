@@ -1,7 +1,7 @@
 """Dependency proofs and numerical replay before CPU/CUDA lowering."""
 
 from dataclasses import replace as replace_spec
-from typing import Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import pytest
@@ -123,7 +123,9 @@ def test_strict_input_contract_and_deterministic_identity() -> None:
     with pytest.raises(TypeError):
         analyze_iteration_reuse(program, invariant_inputs="basis")
     with pytest.raises(TypeError):
-        analyze_iteration_reuse(program, invariant_inputs=(), effects={"add": "pure"})
+        analyze_iteration_reuse(
+            program, invariant_inputs=(), effects=cast("Any", {"add": "pure"})
+        )
     a = analyze_iteration_reuse(program, invariant_inputs=("basis", "geometry"))
     b = analyze_iteration_reuse(program, invariant_inputs=("geometry", "basis"))
     assert a.identity == b.identity

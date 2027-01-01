@@ -768,34 +768,68 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         dx, dw = operand_tangents
         if dx is None and dw is None:
             return None
-        kw = {
-            "strides": node.attrs["strides"],
-            "padding": node.attrs["padding"],
-            "dilations": node.attrs["dilations"],
-            "out_indices": node.spec.indices,
-        }
+        strides = node.attrs["strides"]
+        padding = node.attrs["padding"]
+        dilations = node.attrs["dilations"]
+        out_indices = node.spec.indices
         terms = []
         if dx is not None:
-            terms.append(conv_nd(dx, node.inputs[1], **kw))
+            terms.append(
+                conv_nd(
+                    dx,
+                    node.inputs[1],
+                    strides=strides,
+                    padding=padding,
+                    dilations=dilations,
+                    out_indices=out_indices,
+                )
+            )
         if dw is not None:
-            terms.append(conv_nd(node.inputs[0], dw, **kw))
+            terms.append(
+                conv_nd(
+                    node.inputs[0],
+                    dw,
+                    strides=strides,
+                    padding=padding,
+                    dilations=dilations,
+                    out_indices=out_indices,
+                )
+            )
         return terms[0] if len(terms) == 1 else add(*terms)
     if node.op == "conv_nd_transpose":
         dy, dw = operand_tangents
         if dy is None and dw is None:
             return None
-        kw = {
-            "output_spatial": node.attrs["output_spatial"],
-            "strides": node.attrs["strides"],
-            "padding": node.attrs["padding"],
-            "dilations": node.attrs["dilations"],
-            "out_indices": node.spec.indices,
-        }
+        output_spatial = node.attrs["output_spatial"]
+        strides = node.attrs["strides"]
+        padding = node.attrs["padding"]
+        dilations = node.attrs["dilations"]
+        out_indices = node.spec.indices
         terms = []
         if dy is not None:
-            terms.append(conv_nd_transpose(dy, node.inputs[1], **kw))
+            terms.append(
+                conv_nd_transpose(
+                    dy,
+                    node.inputs[1],
+                    output_spatial=output_spatial,
+                    strides=strides,
+                    padding=padding,
+                    dilations=dilations,
+                    out_indices=out_indices,
+                )
+            )
         if dw is not None:
-            terms.append(conv_nd_transpose(node.inputs[0], dw, **kw))
+            terms.append(
+                conv_nd_transpose(
+                    node.inputs[0],
+                    dw,
+                    output_spatial=output_spatial,
+                    strides=strides,
+                    padding=padding,
+                    dilations=dilations,
+                    out_indices=out_indices,
+                )
+            )
         return terms[0] if len(terms) == 1 else add(*terms)
     if node.op == "atan2":
         y, x = node.inputs

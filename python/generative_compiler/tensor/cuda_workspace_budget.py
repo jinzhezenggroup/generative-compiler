@@ -438,15 +438,16 @@ def _normalize_bound_extents(
 ) -> dict[str, int]:
     """Resolve and strictly validate non-negative int64 extents for every symbol."""
     if isinstance(bound_extents, Mapping):
+        extents_map = typing.cast("Mapping[str, int]", bound_extents)
         out: dict[str, int] = {}
-        missing = [s for s in symbol_order if s not in bound_extents]
+        missing = [s for s in symbol_order if s not in extents_map]
         if missing:
             raise ValueError(
                 f"Missing bound extents for dynamic symbols {missing}; "
                 f"expected all of {tuple(symbol_order)}"
             )
         for s in symbol_order:
-            val = bound_extents[s]
+            val = extents_map[s]
             if isinstance(val, bool) or not isinstance(val, numbers.Integral):
                 raise ValueError(
                     f"Bound extent for symbol {s!r} must be a non-negative integer, got {val!r}"

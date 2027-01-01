@@ -32,7 +32,9 @@ if TYPE_CHECKING:
     from generative_compiler.array_api.array import SymbolicArray
 
 
-def _const(name: str, arr: np.ndarray | list | float | int | bool) -> TfNodeDef:
+def _const(
+    name: str, arr: np.ndarray | np.generic | list | float | int | bool
+) -> TfNodeDef:
     np_arr = np.asarray(arr)
     return TfNodeDef(
         name=name,
@@ -106,7 +108,8 @@ def test_graphdef_protobuf_roundtrip_and_dce_zero_dep(tmp_path: Path) -> None:
     )
     s_arr = scalar_gd.node_map()["s"].attr_tensor("value")
     assert s_arr is not None and s_arr.shape == () and int(s_arr.item()) == 7
-    assert by_name["label"].attr_tensor("value").item() == b"O H"
+    label_arr = by_name["label"].attr_tensor("value")
+    assert label_arr is not None and label_arr.item() == b"O H"
     assert by_name["dead_op"].attr_list("sel") == (12, 24)
     assert by_name["dead_op"].attr_f("rcut") == pytest.approx(6.0)
     assert by_name["out"].control_inputs == ("dead_op",)
@@ -639,7 +642,6 @@ def test_import_has_no_tensorflow_or_protobuf_dependency(
     g = TfGraphDef(nodes=(_const("a", np.array([1.0, 2.0], dtype=np.float32)),))
     raw = encode_graph_def(g)
     decoded = parse_graph_def(raw)
-    np.testing.assert_allclose(
-        decoded.node_map()["a"].attr_tensor("value"),
-        np.array([1.0, 2.0], dtype=np.float32),
-    )
+    val = decoded.node_map()["a"].attr_tensor("value")
+    assert val is not None
+    np.testing.assert_allclose(val, np.array([1.0, 2.0], dtype=np.float32))

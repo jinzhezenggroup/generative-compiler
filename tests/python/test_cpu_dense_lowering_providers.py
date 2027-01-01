@@ -89,8 +89,9 @@ def test_cpu_scalar_and_openblas_are_candidates_for_the_same_request() -> None:
     }
     assert {candidate.status for candidate in offers} == {"ready"}
     by_provider = {candidate.providers[0].name: candidate for candidate in offers}
-    assert by_provider[CPU_SCALAR_PROVIDER.name].execution is not None
-    assert by_provider[CPU_SCALAR_PROVIDER.name].execution.determinism == "exact-order"
+    scalar_execution = by_provider[CPU_SCALAR_PROVIDER.name].execution
+    assert scalar_execution is not None
+    assert scalar_execution.determinism == "exact-order"
     assert by_provider[OPENBLAS_PROVIDER.name].execution is not None
     assert (
         dict(by_provider[OPENBLAS_PROVIDER.name].provenance)["thread_ownership"]

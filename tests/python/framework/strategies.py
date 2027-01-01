@@ -25,7 +25,7 @@ class GeneratedProgram:
 
 
 @st.composite
-def tensorir_dag_strategy(
+def _tensorir_dag_composite(
     draw: st.DrawFn,
     *,
     dtypes: tuple[str, ...] = ("float64",),
@@ -138,11 +138,29 @@ def tensorir_dag_strategy(
         final_arr = xp.sum(final_arr)
         ops_desc.append("out=sum")
 
-    prog = Program({"out": final_arr.node})  # type: ignore[union-attr]
+    prog = Program({"out": final_arr.node})
     return GeneratedProgram(
         program=prog,
         feeds=feeds,
         diff_inputs=("x", "y", "w"),
         dtype=dtype,
         description=f"{dtype}{shape}: " + "; ".join(ops_desc),
+    )
+
+
+def tensorir_dag_strategy(
+    *,
+    dtypes: tuple[str, ...] = ("float64",),
+    min_ops: int = 2,
+    max_ops: int = 6,
+    allow_where: bool = False,
+    scalar_output: bool = False,
+) -> st.SearchStrategy[GeneratedProgram]:
+    """Generate a random bounded, finite, differentiable TensorIR expression DAG."""
+    return typing.cast("typing.Any", _tensorir_dag_composite)(
+        dtypes=dtypes,
+        min_ops=min_ops,
+        max_ops=max_ops,
+        allow_where=allow_where,
+        scalar_output=scalar_output,
     )

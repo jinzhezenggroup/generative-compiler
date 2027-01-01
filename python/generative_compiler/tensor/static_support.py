@@ -978,7 +978,7 @@ def analyze_plan_static_support(
     sym_shapes: list[tuple[SymDim, ...]],
     depends_on_runtime_input: list[bool],
     weight_feeds: typing.Mapping[str, typing.Any] | None,
-    output_step_set: typing.AbstractSet[int] = (),
+    output_step_set: typing.AbstractSet[int] = frozenset(),
     *,
     max_static_elems: int = 4096,
     max_terms: int = 8,
@@ -1540,12 +1540,12 @@ def _compact_with_optional_sampled_contracts(
     program: typing.Any,
     *,
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
-    weights: dict[str, typing.Any],
+    weights: typing.Mapping[str, typing.Any],
     index_target_symbols: typing.Mapping[str, str] | None,
     max_static_elems: int,
     max_terms: int,
-    demand_masks: dict[
-        int, tuple[str | None, int | None, tuple[int, ...], tuple[int, ...]]
+    demand_masks: typing.Mapping[
+        int, tuple[str | None, int | None, tuple[int, ...], typing.Sequence[int]]
     ],
     excluded_sc_ids: frozenset[int],
 ) -> typing.Any:
@@ -1583,7 +1583,8 @@ def _compact_with_optional_sampled_contracts(
             lbls = nd.attrs["labels"]
             out_l = nd.attrs["output"]
             l0, l1 = lbls[0], lbls[1]
-            lhs_n, rhs_n = cur_in[0], cur_in[1]
+            lhs_n: tensor_ir.Node = cur_in[0]
+            rhs_n: tensor_ir.Node = cur_in[1]
             if (
                 len(l0) == len(out_l)
                 and len(l1) == len(out_l)
@@ -1593,13 +1594,14 @@ def _compact_with_optional_sampled_contracts(
                 and l0[-1] not in out_l
                 and lhs_n.spec.shape[-1] >= 4
             ):
+                matched_sc = True
                 if out_l[-2] == l0[-2] and out_l[-1] == l1[-2]:
                     pass
                 elif out_l[-2] == l1[-2] and out_l[-1] == l0[-2]:
                     lhs_n, rhs_n = rhs_n, lhs_n
                 else:
-                    lhs_n = None  # type: ignore[assignment]
-                if lhs_n is not None:
+                    matched_sc = False
+                if matched_sc:
                     _dsym, _dax, _dsh, _dvals = demand_masks[i]
                     m_sc = int(nd.spec.shape[-2])
                     n_sc = int(nd.spec.shape[-1])
@@ -1872,19 +1874,13 @@ def _compact_stage1_linear_chains(
                     and all(
                         not nodes[lid].spec.symmetries
                         and (
-                            _split_sym_shape(
+                            split := _split_sym_shape(
                                 sym_shapes[lid], max_static_elems=max_static_elems
                             )
-                            is not None
-                            and _split_sym_shape(
-                                sym_shapes[lid], max_static_elems=max_static_elems
-                            )[0]
-                            == sup.sym
-                            and _split_sym_shape(
-                                sym_shapes[lid], max_static_elems=max_static_elems
-                            )[1]
-                            == sup.sym_ax
                         )
+                        is not None
+                        and split[0] == sup.sym
+                        and split[1] == sup.sym_ax
                         for lid in leaf_ids
                     )
                 )
@@ -1943,7 +1939,7 @@ def _compact_stage1_linear_chains(
                         if len(contribs) == 1:
                             res_nd, cf0 = contribs[0]
                             if cf0 != _FRAC_ONE:
-                                res_nd = tensor_ir.scale(res_nd, cf0)
+                                res_nd = tensor_ir.add(res_nd, coefficients=(cf0,))
                                 new_nodes.append(res_nd)
                         else:
                             res_nd = tensor_ir.add(

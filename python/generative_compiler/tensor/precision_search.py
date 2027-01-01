@@ -1067,13 +1067,13 @@ def _round_bf16(arr: np.ndarray, out_dtype: str = "float32") -> np.ndarray:
     """Round an array to IEEE-754 bfloat16 (round-to-nearest-even)."""
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         f32 = np.ascontiguousarray(arr, dtype=np.float32)
-    u32 = f32.view(np.uint32)
+    u32 = f32.view(np.dtype(np.uint32))
     is_nan = np.isnan(f32)
     lsb = (u32 >> np.uint32(16)) & np.uint32(1)
     rounding_bias = np.uint32(0x7FFF) + lsb
     with np.errstate(over="ignore"):
         rounded = (u32 + rounding_bias) & np.uint32(0xFFFF0000)
-    out = rounded.view(np.float32).copy()
+    out = rounded.view(np.dtype(np.float32)).copy()
     if np.any(is_nan):
         out = np.where(is_nan, f32, out)
     if out_dtype != "float32":
@@ -1120,7 +1120,9 @@ def _normalize_feeds_sequence(
     label: str,
 ) -> tuple[dict[str, np.ndarray], ...]:
     if isinstance(feeds, Mapping):
-        samples: Sequence[Mapping[str, np.ndarray]] = (feeds,)
+        samples: Sequence[Mapping[str, np.ndarray]] = (
+            typing.cast("Mapping[str, np.ndarray]", feeds),
+        )
     elif isinstance(feeds, Sequence):
         samples = feeds
     else:

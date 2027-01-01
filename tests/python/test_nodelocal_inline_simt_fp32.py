@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -26,6 +26,9 @@ from generative_compiler.tensor.cuda_resident_dynamic_emit import (
 from generative_compiler.tensor.ir import add, multiply, reshape, tanh
 from generative_compiler.tensor.native_jit import _find_nvcc, compile_and_load
 from generative_compiler.tensor.types import Index, IndexSpace
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 TARGET_SM120 = cuda_target_info("sm_120")
 SCHED = TensorSchedule(views=True, fuse=True, direct_gemm=True)
@@ -331,6 +334,7 @@ def test_inline_simt_and_grouped_simt_gpu_strict_fp32_parity(tmp_path: Path) -> 
         "w_96_t": (rng.standard_normal((96, 96)) * 0.12).astype(np.float32),
     }
 
+    assert target is not None
     runner = compile_and_load(
         prog,
         backend="cuda",

@@ -40,7 +40,7 @@ def _initializer(candidate: LoweringCandidate, *, original: bool) -> str:
         + "},{"
         + ",".join(map(str, row.shape))
         + "},{"
-        + ",".join(map(str, row.strides or ()))
+        + ",".join(str(s) for s in (row.strides or ()))
         + "},"
         + dtype
         + "}"

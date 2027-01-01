@@ -335,6 +335,20 @@ if TYPE_CHECKING:
         jvp,
         vjp,
     )
+    from .control_flow import (
+        CompiledScan,
+        ScanExecutionResult,
+        ScanProgram,
+        ScanVJPResult,
+        WhileExecutionResult,
+        WhileLoopProgram,
+        compile_scan,
+        execute_scan,
+        execute_while,
+        jvp_scan,
+        vjp_scan,
+        vjp_while,
+    )
     from .cuda_workspace_budget import (
         BudgetedDynamicCudaBundle,
         DynamicCudaSlotLayout,
@@ -352,6 +366,8 @@ if TYPE_CHECKING:
         plan_cuda_remat_variants,
         select_dynamic_cuda_variant,
     )
+    from .dynamic_compile import compile_dynamic_program
+    from .fft_codegen import CompiledNativeFFT, compile_native_fft
     from .hessian_coloring import (
         CompressedHessianTrainingResult,
         HessianColoringCache,
@@ -367,6 +383,25 @@ if TYPE_CHECKING:
         verify_support_coloring,
     )
     from .interpreter import Execution, execute
+    from .md_kernels import (
+        CompiledPmeReciprocal,
+        PmeResult,
+        build_shake_while_loop,
+        build_verlet_skin_while_loop,
+        compile_pme_reciprocal,
+        compile_resident_shake,
+        compile_resident_verlet_md,
+        compile_respa_inner_scan,
+        pimd_normal_mode_step,
+        rattle_velocity_projection,
+    )
+    from .native_jit import CompiledDynamicProgram, compile_and_load
+    from .native_loop import (
+        CompiledResidentScan,
+        CompiledResidentWhile,
+        compile_resident_scan,
+        compile_resident_while,
+    )
     from .packing import PackedLayout
     from .precision_search import (
         EMPIRICAL_VALIDATION_DISCLAIMER,
@@ -393,6 +428,20 @@ if TYPE_CHECKING:
         compute_weight_digest,
         partition_precision_regions,
         search_per_region_precision,
+    )
+    from .qc_optimizations import (
+        ImplicitScfResponseResult,
+        ScreenedShellPairs,
+        XcKernelPrograms,
+        build_fused_xc_grid_program,
+        build_scf_licm_programs,
+        build_screened_df_coulomb_program,
+        build_sp2_purification_while_loop,
+        compile_sp2_purify,
+        derive_xc_kernels,
+        gershgorin_initial_sp2_guess,
+        screen_schwarz_shell_pairs,
+        solve_implicit_scf_response,
     )
     from .woodbury import (
         WoodburyProjectedSolver,

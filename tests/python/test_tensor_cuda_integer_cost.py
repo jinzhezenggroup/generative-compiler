@@ -49,24 +49,30 @@ def test_integer_skip_keeps_mixed_float_reduction_accounting() -> None:
     mapping = input_tensor("map", TensorSpec((index,), dtype="int64", role="input"))
     source = input_tensor("source", TensorSpec((index,), dtype="float32", role="input"))
     reduced = reduce_sum(source, (0,))
-    plan: typing.Any = SimpleNamespace(
-        steps=tuple(SimpleNamespace(node=node) for node in (mapping, source, reduced)),
-        precision_by_node={
-            source: SimpleNamespace(
-                compute_dtype="float32", accumulation_dtype="float32"
+    plan = typing.cast(
+        "typing.Any",
+        SimpleNamespace(
+            steps=tuple(
+                SimpleNamespace(node=node) for node in (mapping, source, reduced)
             ),
-            reduced: SimpleNamespace(
-                compute_dtype="float32", accumulation_dtype="float64"
-            ),
-        },
+            precision_by_node={
+                source: SimpleNamespace(
+                    compute_dtype="float32", accumulation_dtype="float32"
+                ),
+                reduced: SimpleNamespace(
+                    compute_dtype="float32", accumulation_dtype="float64"
+                ),
+            },
+        ),
     )
     assert _fp64_accumulation_terms(plan) == 7
 
 
 def test_missing_float_precision_still_fails_closed() -> None:
     source = input_tensor("source", TensorSpec((), role="input"))
-    plan: typing.Any = SimpleNamespace(
-        steps=(SimpleNamespace(node=source),), precision_by_node={}
+    plan = typing.cast(
+        "typing.Any",
+        SimpleNamespace(steps=(SimpleNamespace(node=source),), precision_by_node={}),
     )
     with pytest.raises(KeyError):
         _fp64_accumulation_terms(plan)

@@ -499,17 +499,17 @@ def test_ad_program_linalg_conv_rebuild_and_validation_branches() -> None:
 
     # Validation error branches in linearize / transpose_program / autodiff
     with pytest.raises(TypeError):
-        linearize("bad", ("a",))  # type: ignore[arg-type]
+        linearize(typing.cast("typing.Any", "bad"), ("a",))
     with pytest.raises(TypeError):
-        transpose_program("bad", ("sol_v",))  # type: ignore[arg-type]
+        transpose_program(typing.cast("typing.Any", "bad"), ("sol_v",))
     with pytest.raises(TypeError):
-        linearize(prog_la, "a")  # type: ignore[arg-type]
+        linearize(prog_la, "a")
     with pytest.raises(ValueError):
         linearize(prog_la, ())
     with pytest.raises(ValueError):
         linearize(prog_la, ("missing_in",))
     with pytest.raises(TypeError):
-        linearize(prog_la, ("a",), allow_comparison_where=1)  # type: ignore[arg-type]
+        linearize(prog_la, ("a",), allow_comparison_where=typing.cast("typing.Any", 1))
     with pytest.raises(ValueError):
         linearize(prog_la, ("a",), max_elements=-1)
     with pytest.raises(ValueError):
@@ -565,7 +565,7 @@ def test_domain_ir_ordered_history_gram_and_ao_adjoint_tile() -> None:
     with pytest.raises(ValueError):
         block_sparse_from_screened_pairs("dup", 4, ((0, 1), (1, 0)), symmetric=True)
     with pytest.raises(TypeError):
-        BlockSparseSpec("bad", 2, 2, 1, symmetric=1)  # type: ignore[arg-type]
+        BlockSparseSpec("bad", 2, 2, 1, symmetric=typing.cast("typing.Any", 1))
 
     # ordered_history_gram.py (CPU & CUDA schedules + visit counters + guards)
     oh_prog = ordered_history_program()
@@ -624,9 +624,7 @@ def test_domain_ir_ordered_history_gram_and_ao_adjoint_tile() -> None:
         emit_history_gram(
             oh_prog,
             cpu_sched,
-            GramBindings(
-                **{**vars(cpu_bindings), "coefficient_visit_counter": cu_visit}
-            ),
+            replace(cpu_bindings, coefficient_visit_counter=cu_visit),
         )
 
     # cuda_ao_adjoint_tile.py (ao_first=True & False, varying vs non-varying, error guard)
@@ -749,16 +747,16 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
         "column-scaled-cpu",
         "checked-pair-cuda",
     ):
-        cand = weighted_gram_candidate(plain_wg, sched_name)  # type: ignore[arg-type]
+        cand = weighted_gram_candidate(plain_wg, sched_name)
         assert isinstance(cand, LoweringCandidate)
     assert isinstance(
         weighted_gram_candidate(weighted_wg, "occupied-cuda"), LoweringCandidate
     )
     with pytest.raises(ValueError):
-        weighted_gram_candidate(weighted_wg, "occupied-scalar-cuda")  # type: ignore[arg-type]
+        weighted_gram_candidate(weighted_wg, "occupied-scalar-cuda")
     plain_nonsq, _ = canonical_regions("cuda", orbital_count=2)
     with pytest.raises(ValueError, match="square"):
-        weighted_gram_candidate(plain_nonsq, "occupied-cuda")  # type: ignore[arg-type]
+        weighted_gram_candidate(plain_nonsq, "occupied-cuda")
 
     # cuda_providers.py
     sp32 = IndexSpace("r32", "matrix", 32)
@@ -820,7 +818,7 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     bound_plan = bind_reduction_lowering(plan_r, red_idx, binding)
     validate_reduction_bindings(bound_plan)
     with pytest.raises(TypeError):
-        resolved_lowering_candidates("not_a_plan")  # type: ignore[arg-type]
+        resolved_lowering_candidates(typing.cast("typing.Any", "not_a_plan"))
     with pytest.raises(TypeError):
         bind_reduction_lowering(plan_r, red_idx, typing.cast("LoweringBinding", "bad"))
 
@@ -1096,7 +1094,7 @@ def test_common_array_graph_homogeneous_structure_special_mat_and_paths(
     assert sched.ordered((r1, r2)) == (r2, r1)
     assert len(sched.packets((r1, r2))) == 2 and len(sched.identity) == 64
     with pytest.raises(TypeError):
-        sched.ordered(("bad",))  # type: ignore[arg-type]
+        sched.ordered(typing.cast("typing.Any", ("bad",)))
 
     # 4. common/structure.py (synthetic package tree covering valid + invalid imports)
     pkg = tmp_path / "generative_compiler"
@@ -1159,7 +1157,7 @@ def test_common_array_graph_homogeneous_structure_special_mat_and_paths(
             origin="tensor",
             subject={"name": "eri"},
             dense_elements=100,
-            support_kind="bad_kind",  # type: ignore[arg-type]
+            support_kind=typing.cast("typing.Any", "bad_kind"),
             certificate_scope="unit",
         )
 

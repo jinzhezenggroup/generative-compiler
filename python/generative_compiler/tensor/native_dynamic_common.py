@@ -332,7 +332,9 @@ def add_cross_size_arena_argument(parser: argparse.ArgumentParser) -> None:
 
 
 @contextmanager
-def cross_size_arena_candidate(enabled: bool = True) -> typing.Iterator[None]:
+def cross_size_arena_candidate(
+    enabled: bool = True,
+) -> typing.Generator[None, None, None]:
     """Select a default-off storage candidate for a paired CPU/CUDA emission.
 
     Thread-local scope keeps imported emitters consistent with admission headers
@@ -438,7 +440,7 @@ def arena_plan(
         dimension_symbol=dim_expr,
         execution_nodes=execution_nodes(program),
         retained_nodes=retained_nodes,
-        **({"storage_dtype": "float32"} if dtypes == {"float32"} else {}),
+        storage_dtype="float32" if dtypes == {"float32"} else "float64",
         cross_size_reuse=cross_size_arena_selected(),
     )
 

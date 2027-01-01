@@ -223,7 +223,7 @@ def test_cell_auto_morton_z_order_and_bf16_bridge_codegen() -> None:
     w1 = np.ones((64, 64), dtype=np.float32) * 0.05
     w2 = np.ones((64, 1), dtype=np.float32) * 0.05
 
-    def _pot(graph: EdgeGraphInputs) -> tuple[object, object]:
+    def _pot(graph: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         xp = graph.xp
         r = xp.sqrt(
             xp.add(

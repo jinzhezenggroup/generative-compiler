@@ -148,24 +148,21 @@ def emit_fused_fp16_mlp_kernels(
         else ""
     )
 
-    has_eatom = (
-        match.atom_energy_step is not None and match.atom_energy_step in dyn_slot_id
-    )
+    eatom_step = match.atom_energy_step
+    has_eatom = eatom_step is not None and eatom_step in dyn_slot_id
     eatom_param = f", {ea_ctype}* __restrict__ out_eatom" if has_eatom else ""
     eatom_ptr = (
-        f", reinterpret_cast<{ea_ctype}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[match.atom_energy_step]}])"
-        if has_eatom
+        f", reinterpret_cast<{ea_ctype}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[eatom_step]}])"
+        if eatom_step is not None and eatom_step in dyn_slot_id
         else ""
     )
 
-    has_etot = (
-        match.total_energy_step is not None
-        and match.total_energy_step in static_offsets
-    )
+    etot_step = match.total_energy_step
+    has_etot = etot_step is not None and etot_step in static_offsets
     etot_param = f", {ea_ctype}* __restrict__ out_etotal" if has_etot else ""
     etot_ptr = (
-        f"reinterpret_cast<{ea_ctype}*>(ctx->static_arena + {static_offsets[match.total_energy_step]}ULL)"
-        if has_etot
+        f"reinterpret_cast<{ea_ctype}*>(ctx->static_arena + {static_offsets[etot_step]}ULL)"
+        if etot_step is not None and etot_step in static_offsets
         else ""
     )
 
@@ -1084,30 +1081,28 @@ def emit_fused_fp8_mlp_kernels(
         if match.b_out_step is not None
         else "0.0f"
     )
-    has_e_bias = match.e_bias_step is not None
-    has_eatom = (
-        match.atom_energy_step is not None and match.atom_energy_step in dyn_slot_id
-    )
-    has_etot = (
-        match.total_energy_step is not None
-        and match.total_energy_step in static_offsets
-    )
+    e_bias_step = match.e_bias_step
+    eatom_step = match.atom_energy_step
+    etot_step = match.total_energy_step
+    has_e_bias = e_bias_step is not None
+    has_eatom = eatom_step is not None and eatom_step in dyn_slot_id
+    has_etot = etot_step is not None and etot_step in static_offsets
     e_bias_param = f", const {ea_ctype}* __restrict__ e_bias" if has_e_bias else ""
     e_bias_ptr = (
-        f", reinterpret_cast<const {ea_ctype}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[match.e_bias_step]}])"
-        if has_e_bias
+        f", reinterpret_cast<const {ea_ctype}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[e_bias_step]}])"
+        if e_bias_step is not None
         else ""
     )
     eatom_param = f", {ea_ctype}* __restrict__ out_eatom" if has_eatom else ""
     eatom_ptr = (
-        f", reinterpret_cast<{ea_ctype}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[match.atom_energy_step]}])"
-        if has_eatom
+        f", reinterpret_cast<{ea_ctype}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[eatom_step]}])"
+        if eatom_step is not None and eatom_step in dyn_slot_id
         else ""
     )
     etot_param = f", {ea_ctype}* __restrict__ out_etot" if has_etot else ""
     etot_ptr = (
-        f"reinterpret_cast<{ea_ctype}*>(ctx->static_arena + {static_offsets[match.total_energy_step]}ULL)"
-        if has_etot
+        f"reinterpret_cast<{ea_ctype}*>(ctx->static_arena + {static_offsets[etot_step]}ULL)"
+        if etot_step is not None and etot_step in static_offsets
         else ""
     )
     w_out_off = static_offsets[match.w_out_step]

@@ -126,6 +126,7 @@ def _compile_shared(
             compiler = str(candidate)
     if compiler is None:
         pytest.skip("required compiler unavailable")
+    assert compiler is not None
     launcher = resolve_compiler_cache()
     obj_path = source_path.with_suffix(".o")
     flags = ["-arch=sm_89", "-Xcompiler=-fPIC"] if cuda else ["-fPIC"]
@@ -932,6 +933,7 @@ extern "C" int run_opt(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable")
+    assert compiler is not None
     launcher = resolve_compiler_cache()
     obj_path = tmp_path / "opt_driver.o"
     so_path = tmp_path / "opt_driver.so"
@@ -1189,6 +1191,7 @@ extern "C" int run_domain_case(int mode) {
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable")
+    assert compiler is not None
     launcher = resolve_compiler_cache()
     # Compile WITHOUT -fopenmp under -Wall -Wextra -Wpedantic -Werror.
     strict_obj = tmp_path / "edge_strict.o"

@@ -98,13 +98,13 @@ class SymbolicArray:
             "symbolic SymbolicArray values cannot drive Python control flow"
         )
 
-    def __eq__(self, other: object) -> SymbolicArray:  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    def __eq__(self, other: object) -> SymbolicArray:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         """Build a symbolic Boolean equality value."""
         from . import namespace
 
         return namespace.equal(self, other)
 
-    def __ne__(self, other: object) -> SymbolicArray:  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    def __ne__(self, other: object) -> SymbolicArray:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         """Build a symbolic Boolean inequality value."""
         from . import namespace
 

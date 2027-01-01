@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -1352,13 +1352,13 @@ def test_regression_strict_integer_dtype_and_opaque_op_and_fallback_validation()
     bad_float: object = 3.0
     with pytest.raises(TypeError, match="n_atoms must be an int"):
         validate_complete_unordered_pair_graph(
-            bad_bool,  # type: ignore[arg-type]
+            cast("Any", bad_bool),
             np.array([0]),
             np.array([1]),
         )
     with pytest.raises(TypeError, match="n_atoms must be an int"):
         validate_complete_unordered_pair_graph(
-            bad_float,  # type: ignore[arg-type]
+            cast("Any", bad_float),
             np.array([0, 0, 1]),
             np.array([1, 2, 2]),
         )

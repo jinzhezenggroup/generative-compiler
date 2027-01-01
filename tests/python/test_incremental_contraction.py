@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -1041,14 +1041,14 @@ def test_cpu_initialize_compiles_once_and_closes_handles_on_error(
     real_compile = native_jit_mod.compile_and_load
     calls: list[str] = []
 
-    def spy_compile(program: Program, *args: object, **kwargs: object) -> object:
+    def spy_compile(program: Program, *args: Any, **kwargs: Any) -> Any:
         label = (
             "initial"
             if program.logical_hash == plan.initial_program.logical_hash
             else "update"
         )
         calls.append(label)
-        return real_compile(program, *args, **kwargs)  # type: ignore[arg-type]
+        return real_compile(program, *args, **kwargs)
 
     monkeypatch.setattr(native_jit_mod, "compile_and_load", spy_compile)
     with IncrementalContractionSession(plan, backend="cpu", cache_dir=tmp_path) as sess:
@@ -1062,23 +1062,21 @@ def test_cpu_initialize_compiles_once_and_closes_handles_on_error(
     closed_handles: list[str] = []
 
     class _TrackedHandle:
-        def __init__(self, inner: object, tag: str) -> None:
+        def __init__(self, inner: Any, tag: str) -> None:
             self._inner = inner
             self._tag = tag
 
         def run(self, feeds: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-            return self._inner.run(feeds)  # type: ignore[attr-defined]
+            return self._inner.run(feeds)
 
         def close(self) -> None:
             closed_handles.append(self._tag)
-            self._inner.close()  # type: ignore[attr-defined]
+            self._inner.close()
 
-    def failing_update_compile(
-        program: Program, *args: object, **kwargs: object
-    ) -> object:
+    def failing_update_compile(program: Program, *args: Any, **kwargs: Any) -> Any:
         if program.logical_hash == plan.initial_program.logical_hash:
             return _TrackedHandle(
-                real_compile(program, *args, **kwargs),  # type: ignore[arg-type]
+                real_compile(program, *args, **kwargs),
                 "initial",
             )
         raise RuntimeError("simulated update compilation failure")
@@ -1113,7 +1111,7 @@ def test_make_sparse_patch_nan_detection_atol_and_old_array_shape() -> None:
                 base_version=0,
                 old_array=old,
                 new_array=old,
-                atol=bad_atol,  # type: ignore[arg-type]
+                atol=bad_atol,
             )
 
     # Introducing NaN must NOT be silently dropped as an empty patch!
@@ -1169,7 +1167,7 @@ def test_estimate_cost_validation_and_zero_zero_speedup() -> None:
         with pytest.raises(TypeError):
             plan.estimate_cost(True)
         with pytest.raises(TypeError):
-            plan.estimate_cost(1.5)  # type: ignore[arg-type]
+            plan.estimate_cost(cast("Any", 1.5))
         with pytest.raises(ValueError, match="unknown sparse inputs"):
             plan.estimate_cost({"bogus": 1})
         with pytest.raises(TypeError):

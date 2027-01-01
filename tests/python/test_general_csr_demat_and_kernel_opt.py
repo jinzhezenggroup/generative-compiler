@@ -2890,7 +2890,7 @@ def test_wide_static_support_9col_nt_uniform_const_and_gcd_chunking() -> None:
     sym_sh = propagate_symbolic_shapes(
         plan_sp,
         {"vals": {0: "E"}, "x": {0: "E"}, "dy": {0: "E"}},
-        {"E"},
+        ("E",),
     )[0]
     dep_rt = [True] * len(plan_sp.steps)
     sup_map, _, dmasks = analyze_plan_static_support(

@@ -219,7 +219,7 @@ def _find_entry_by_suffix(names: list[str], suffixes: tuple[str, ...]) -> str | 
     ]
     if not matches:
         return None
-    return min(matches, key=len)
+    return min(matches, key=lambda name: len(name))
 
 
 def _is_strict_int(val: typing.Any) -> bool:
@@ -288,7 +288,9 @@ def inspect_pt2_archive(path: str | Path) -> Pt2ArchiveInfo:
                 if "/data/aotinductor/" in f"/{n}" and n.endswith(".so")
             ]
         aoti_wrapper_so_entry = (
-            min(aoti_so_candidates, key=len) if aoti_so_candidates else None
+            min(aoti_so_candidates, key=lambda name: len(name))
+            if aoti_so_candidates
+            else None
         )
         aoti_device_key: str | None = None
         wmeta_candidates = [
@@ -297,7 +299,7 @@ def inspect_pt2_archive(path: str | Path) -> Pt2ArchiveInfo:
             if "/data/aotinductor/" in f"/{n}"
             and n.endswith(("wrapper_metadata.json", "metadata.json"))
         ]
-        for wmeta in sorted(wmeta_candidates, key=len):
+        for wmeta in sorted(wmeta_candidates, key=lambda name: len(name)):
             try:
                 wm = json.loads(zf.read(wmeta).decode("utf-8"))
                 if isinstance(wm, dict) and "AOTI_DEVICE_KEY" in wm:

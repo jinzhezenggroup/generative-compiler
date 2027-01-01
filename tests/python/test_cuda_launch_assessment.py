@@ -1,6 +1,7 @@
 """Independent arithmetic checks for launch-aware resource admission."""
 
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from generative_compiler.common.cuda_launch import (
@@ -73,12 +74,9 @@ def test_grid_bound_never_exceeds_sm_bound(
     if grid_blocks is None:
         assert record.whole_device_warp_occupancy_upper_bound is None
     else:
-        assert (
-            0
-            <= record.whole_device_warp_occupancy_upper_bound
-            <= record.per_sm_warp_occupancy_upper_bound
-            <= 1
-        )
+        whole_device = record.whole_device_warp_occupancy_upper_bound
+        assert whole_device is not None
+        assert 0 <= whole_device <= record.per_sm_warp_occupancy_upper_bound <= 1
 
 
 def test_unknown_sm_count_stays_unknown(limits: CudaLaunchLimits) -> None:
@@ -168,7 +166,7 @@ def test_kernel_thread_cap_and_partial_warp(limits: CudaLaunchLimits) -> None:
 def test_invalid_launch_counts_rejected(
     limits: CudaLaunchLimits, field: str, bad: float
 ) -> None:
-    args = {"block_threads": 128, "registers_per_thread": 32}
+    args: dict[str, Any] = {"block_threads": 128, "registers_per_thread": 32}
     args[field] = bad
     with pytest.raises(ValueError):
         assess_cuda_launch(limits, **args)

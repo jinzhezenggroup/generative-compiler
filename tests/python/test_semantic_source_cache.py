@@ -16,7 +16,8 @@ from generative_compiler.common.semantic_source_cache import cached_sources
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Self
+
+    from typing_extensions import Self
 
 
 def forbidden() -> tuple[str, ...]:

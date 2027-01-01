@@ -138,7 +138,7 @@ def test_order_and_provenance_do_not_change_equation_identity() -> None:
     p.provenance["versions"].append("also changed")
     assert p.provenance == {"versions": ["first"]}
     with pytest.raises(TypeError):
-        p.outputs["a"] = x
+        typing.cast("typing.Any", p.outputs)["a"] = x
 
 
 def test_hash_is_stable_across_python_hash_seeds() -> None:

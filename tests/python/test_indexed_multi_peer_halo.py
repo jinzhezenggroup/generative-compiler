@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -36,6 +36,7 @@ from generative_compiler.tensor.cuda_dag_schedule import DagOp, DagSchedule
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from concurrent.futures import Future
 
 
 def _motivating_three_rank_descriptor() -> IndexedHaloExchangeDescriptor:
@@ -1061,21 +1062,21 @@ def test_async_transport_exception_drains_futures_and_thread_safe_close() -> Non
 
     with AsyncIndexedHaloTransport(max_workers=2) as t_partial:
         orig_submit = t_partial._pool.submit
-        submitted_futs: list[object] = []
+        submitted_futs: list[Future[Any]] = []
 
-        def _flaky_submit(*args: object, **kwargs: object) -> object:
+        def _flaky_submit(*args: Any, **kwargs: Any) -> Future[Any]:
             if len(submitted_futs) == 1:
                 raise RuntimeError("submit boom")
-            fut = orig_submit(*args, **kwargs)  # type: ignore[arg-type]
+            fut = orig_submit(*args, **kwargs)
             submitted_futs.append(fut)
             return fut
 
-        t_partial._pool.submit = _flaky_submit  # type: ignore[method-assign]
+        cast("Any", t_partial._pool).submit = _flaky_submit
         packed = ih.pack_indexed_halo_sends(desc, owned)
         with pytest.raises(RuntimeError, match="submit boom"):
             t_partial.start_exchange(desc, packed)
         assert len(submitted_futs) == 1
-        assert submitted_futs[0].done()  # type: ignore[attr-defined]
+        assert submitted_futs[0].done()
 
 
 def test_verifier_cross_checks_stage_ops_comm_handle_and_arena_spaces() -> None:

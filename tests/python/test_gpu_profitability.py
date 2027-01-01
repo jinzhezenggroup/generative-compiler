@@ -1,5 +1,7 @@
 """Shared GPU profitability records and ordering contracts."""
 
+from typing import Any, cast
+
 import pytest
 from generative_compiler.common.gpu_profitability import (
     GpuProfitability,
@@ -28,9 +30,9 @@ def test_static_priority_rejects_pressure_growth_without_a_traffic_win() -> None
         rematerialized_value_count=4,
     )
 
-    assert rematerialized.static_compile_priority(
-        1
-    ) < retained_fusion.static_compile_priority(0)
+    assert cast("Any", rematerialized.static_compile_priority(1)) < cast(
+        "Any", retained_fusion.static_compile_priority(0)
+    )
 
 
 def test_precision_overheads_break_static_ties_without_hiding_total_traffic() -> None:
@@ -51,7 +53,9 @@ def test_precision_overheads_break_static_ties_without_hiding_total_traffic() ->
 
     assert strict.precision_cast_bytes == 0
     assert mixed.precision_cast_bytes == 384
-    assert strict.static_compile_priority(1) < mixed.static_compile_priority(0)
+    assert cast("Any", strict.static_compile_priority(1)) < cast(
+        "Any", mixed.static_compile_priority(0)
+    )
 
 
 def test_compiled_priority_never_rewards_spills_for_a_smaller_artifact() -> None:
@@ -80,7 +84,9 @@ def test_compiled_priority_never_rewards_spills_for_a_smaller_artifact() -> None
         endpoint_seconds=0.01000,
     )
 
-    assert healthy.compiled_resource_priority() < spilled.compiled_resource_priority()
+    assert cast("Any", healthy.compiled_resource_priority()) < cast(
+        "Any", spilled.compiled_resource_priority()
+    )
 
 
 def test_endpoint_profitability_rejects_a_slower_candidate() -> None:
@@ -151,10 +157,16 @@ def test_payload_preserves_unknown_evidence_instead_of_guessing() -> None:
     payload = cost.to_payload()
 
     assert payload["schema"] == "generativeqc.compiler.gpu-profitability.v1"
-    assert payload["static"]["peak_live_values"] == 5
-    assert payload["static"]["precision_cast_read_bytes"] is None
-    assert payload["static"]["precision_widened_accumulation_terms"] is None
-    assert payload["compiled"]["compiled_registers_per_thread"] is None
+    raw_static = payload["static"]
+    raw_compiled = payload["compiled"]
+    assert isinstance(raw_static, dict)
+    assert isinstance(raw_compiled, dict)
+    static = cast("dict[str, Any]", raw_static)
+    compiled = cast("dict[str, Any]", raw_compiled)
+    assert static["peak_live_values"] == 5
+    assert static["precision_cast_read_bytes"] is None
+    assert static["precision_widened_accumulation_terms"] is None
+    assert compiled["compiled_registers_per_thread"] is None
     assert payload["endpoint_seconds"] is None
 
 
@@ -170,7 +182,7 @@ def test_payload_preserves_unknown_evidence_instead_of_guessing() -> None:
     ],
 )
 def test_invalid_profitability_evidence_fails_closed(
-    options: dict[str, object],
+    options: dict[str, Any],
 ) -> None:
     with pytest.raises((TypeError, ValueError)):
         GpuProfitability(**options)

@@ -166,6 +166,7 @@ def required_native_cxx(tmp_path_factory: pytest.TempPathFactory) -> NativeCxx:
     compiler = shutil.which(os.environ.get("CXX", "c++"))
     if compiler is None:
         pytest.skip("native probe requires a host C++ compiler")
+    assert compiler is not None
     cache = shutil.which(os.environ.get("CCACHE", "ccache"))
     return NativeCxx(
         os.path.abspath(compiler),

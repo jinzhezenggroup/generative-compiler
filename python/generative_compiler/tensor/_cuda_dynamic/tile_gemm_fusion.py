@@ -1101,7 +1101,7 @@ def match_tile_cross_gemm_regions(
             op2.weight_step,
             *ext_ins,
         )
-        max_in_step = max(all_kernel_ins) if all_kernel_ins else -1
+        max_in_step = max(all_kernel_ins)
 
         absorbed_cand = ({g1, g2} | phi_steps) - h_virt_keep - shared_virt_keep
         min_ext_cons = min((c for c in all_ext_cons if c != -1), default=10**9)

@@ -839,7 +839,7 @@ def test_symbolic_mincut_remat_respects_roofline_ai_and_general_ops() -> None:
         ),
     )
     y = einsum("bek,bkm->bem", x, w)
-    sym_sh = [
+    sym_sh: list[tuple[SymDim, ...]] = [
         (SymDim(None, 1), SymDim("E", 1), SymDim(None, 32)),
         (SymDim(None, 1), SymDim(None, 32), SymDim(None, 16)),
         (SymDim(None, 1), SymDim("E", 1), SymDim(None, 16)),
@@ -854,7 +854,7 @@ def test_symbolic_mincut_remat_respects_roofline_ai_and_general_ops() -> None:
         TensorSpec((Index("e", e_sp), Index("c4", c4)), dtype="float32", role="input"),
     )
     sc = scatter_add(xs, 1, (0, 1, 2, 3), Index("c9", c9))
-    sc_sh = [
+    sc_sh: list[tuple[SymDim, ...]] = [
         (SymDim("E", 1), SymDim(None, 4)),
         (SymDim("E", 1), SymDim(None, 9)),
     ]

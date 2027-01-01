@@ -2155,8 +2155,8 @@ def lower_pt2_to_tensor_ir(
         spec_kind_by_name = {
             s.arg_name: s.arg_kind for s in user_specs if s.arg_name is not None
         }
-        bound: typing.Any = {
-            k: _bind_spec(str(k), v, spec_kind_by_name.get(str(k), "as_tensor"))
+        bound: typing.Sequence[typing.Any] | typing.Mapping[str, typing.Any] = {
+            str(k): _bind_spec(str(k), v, spec_kind_by_name.get(str(k), "as_tensor"))
             for k, v in input_specs.items()
         }
     else:
@@ -2223,8 +2223,9 @@ def compile_pt2_function(
     bound_inputs: dict[str, SymbolicArray] = {}
 
     if isinstance(example_inputs, typing.Mapping):
+        example_map = typing.cast("typing.Mapping[str, np.ndarray]", example_inputs)
         pairs = [
-            (spec.arg_name or f"in_{i}", example_inputs[spec.arg_name or f"in_{i}"])
+            (spec.arg_name or f"in_{i}", example_map[spec.arg_name or f"in_{i}"])
             for i, spec in enumerate(user_specs)
         ]
     else:
@@ -2342,8 +2343,9 @@ def compile_pt2_function(
         vals = tuple(None if slot is None else res[slot] for slot in out_slots)
         return vals[0] if single_out else vals
 
-    _call._generative_compiler_runner = runner  # type: ignore[attr-defined]
-    _call._generative_compiler_program = prog  # type: ignore[attr-defined]
+    _call_any: typing.Any = _call
+    _call_any._generative_compiler_runner = runner
+    _call_any._generative_compiler_program = prog
     return _call
 
 

@@ -33,7 +33,7 @@ import json
 import math
 import typing
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from generative_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
 from generative_compiler.common.cuda_target import cuda_target_info
@@ -323,15 +323,9 @@ class WebGPUBatchIndependenceProof:
     reason: str | None = None
     failing_step: int | None = None
     failing_op: str | None = None
-    input_batch_axes: dict[str, int] = None  # type: ignore[assignment]
-    output_batch_axes: dict[str, int] = None  # type: ignore[assignment]
+    input_batch_axes: dict[str, int] = field(default_factory=dict)
+    output_batch_axes: dict[str, int] = field(default_factory=dict)
     immutable_weight_names: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.input_batch_axes is None:
-            object.__setattr__(self, "input_batch_axes", {})
-        if self.output_batch_axes is None:
-            object.__setattr__(self, "output_batch_axes", {})
 
     def to_payload(self) -> dict[str, typing.Any]:
         return {

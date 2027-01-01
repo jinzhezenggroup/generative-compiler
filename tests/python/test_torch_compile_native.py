@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -186,7 +186,7 @@ def test_compile_jax_function_native_cpu(tmp_path: Path) -> None:
     h_ref, s_ref = jax_fn(jnp.asarray(x1), jnp.asarray(w1))
     np.testing.assert_allclose(h_nat, np.asarray(h_ref), atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(s_nat, np.asarray(s_ref), atol=1e-5, rtol=1e-5)
-    compiled._generative_compiler_runner.close()
+    cast("Any", compiled)._generative_compiler_runner.close()
     assert jax is not None
 
 

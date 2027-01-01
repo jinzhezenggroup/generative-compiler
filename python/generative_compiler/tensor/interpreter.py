@@ -163,7 +163,7 @@ def _evaluate(
             raise ValueError("tensor sqrt domain requires nonnegative input")
         if op == "power":
             return np.power(value, _coefficient(a["exponent"], node.spec.dtype))
-        return {
+        unary_ops: dict[str, typing.Callable[[np.ndarray], np.ndarray]] = {
             "exp": np.exp,
             "expm1": np.expm1,
             "log": np.log,
@@ -172,7 +172,8 @@ def _evaluate(
             "sin": np.sin,
             "cos": np.cos,
             "tanh": np.tanh,
-        }[op](value)
+        }
+        return unary_ops[op](value)
     if op == "atan2":
         return np.arctan2(operands[0], operands[1])
     if op == "cubic_spline_1d":
@@ -216,15 +217,19 @@ def _evaluate(
     if op == "fft":
         if operands[0].size == 0:
             return np.zeros(node.spec.shape, dtype=node.spec.dtype)
-        axes = tuple(a["axes"])
-        norm = str(a["norm"])
+        axes = tuple(int(ax) for ax in a["axes"])
+        norm = typing.cast(
+            "typing.Literal['backward', 'ortho', 'forward']", str(a["norm"])
+        )
         out = np.fft.fftn(operands[0], axes=axes, norm=norm)
         return np.asarray(out, dtype=node.spec.dtype)
     if op == "ifft":
         if operands[0].size == 0:
             return np.zeros(node.spec.shape, dtype=node.spec.dtype)
-        axes = tuple(a["axes"])
-        norm = str(a["norm"])
+        axes = tuple(int(ax) for ax in a["axes"])
+        norm = typing.cast(
+            "typing.Literal['backward', 'ortho', 'forward']", str(a["norm"])
+        )
         out = np.fft.ifftn(operands[0], axes=axes, norm=norm)
         return np.asarray(out, dtype=node.spec.dtype)
     if op == "cholesky":

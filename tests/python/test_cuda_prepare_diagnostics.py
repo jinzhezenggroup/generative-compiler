@@ -6,6 +6,7 @@ import ctypes
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -24,6 +25,11 @@ from generative_compiler.tensor.ir import add, input_tensor, multiply
 from generative_compiler.tensor.program import Program
 from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
 
+if TYPE_CHECKING:
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import EdgeGraphInputs, MlipModelSpec
+
 
 def _detect_cuda_arch() -> str | None:
     if shutil.which("nvcc") is None or shutil.which("nvidia-smi") is None:
@@ -38,7 +44,7 @@ def _detect_cuda_arch() -> str | None:
             return None
         major, minor = out.splitlines()[0].strip().split(".")
         return f"sm_{int(major)}{int(minor)}"
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -55,12 +61,12 @@ def _build_simple_dynamic_program() -> tuple[Program, dict[str, dict[int, str]]]
     return Program({"z": z}), {"x": {0: "E"}}
 
 
-def _build_simple_edge_mlip():
+def _build_simple_edge_mlip() -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Minimal non-CSR-fused edge MLIP suitable for testing the MLIP CUDA export bridge."""
     w1 = np.linspace(0.05, 0.25, 3 * 16, dtype=np.float32).reshape(3, 16)
     w2 = np.linspace(-0.1, 0.1, 16, dtype=np.float32).reshape(16, 1)
 
-    def energy_fn(g):
+    def energy_fn(g: EdgeGraphInputs) -> SymbolicArray:
         xp = g.xp
         h = xp.tanh(g.edge_vec @ xp.asarray(w1))
         e_edge = (h @ xp.asarray(w2))[:, 0]

@@ -66,9 +66,9 @@ def _idx(name: str, size: int) -> Index:
 
 
 def _spec(
-    indices: tuple[Index, ...], dtype: str = "float32", **kwargs: object
+    indices: tuple[Index, ...], dtype: str = "float32", **kwargs: typing.Any
 ) -> TensorSpec:
-    return TensorSpec(indices, dtype=dtype, role="input", **kwargs)  # type: ignore[arg-type]
+    return TensorSpec(indices, dtype=dtype, role="input", **kwargs)
 
 
 def _compile_resident_so(

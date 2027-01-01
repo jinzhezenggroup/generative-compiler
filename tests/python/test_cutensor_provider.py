@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from generative_compiler.common.cuda_target import cuda_target_info
@@ -104,6 +104,7 @@ def test_opportunity_and_incumbent_use_the_exact_same_request(
     assert candidate.request.semantic_identity == contract.semantic_identity
     assert "packing_bytes_avoided" not in dict(candidate.request.semantics)
     assert candidate.execution is not None
+    assert incumbent.execution is not None
     assert candidate.execution.precision == incumbent.execution.precision
     assert candidate.execution.layouts == candidate.request.operands
     assert (
@@ -161,10 +162,15 @@ def test_every_admitted_precision_survives_provider_rejection() -> None:
         joint, CAPABILITIES, (CutensorContractionProvider(version="2.3.0"),)
     )
     assert len(offers) == 3
-    by_precision = {row.execution.precision.identity: row for row in offers}
+    by_precision = {}
+    for row in offers:
+        assert row.execution is not None
+        by_precision[row.execution.precision.identity] = row
     assert by_precision[request.precisions[0].identity].status == "ready"
-    assert "mixed arithmetic" in by_precision[mixed.identity].reason
-    assert "cast/refinement/audit" in by_precision[casts.identity].reason
+    mixed_reason = by_precision[mixed.identity].reason
+    casts_reason = by_precision[casts.identity].reason
+    assert mixed_reason is not None and "mixed arithmetic" in mixed_reason
+    assert casts_reason is not None and "cast/refinement/audit" in casts_reason
     assert all(row.request == joint for row in offers)
 
 
@@ -192,11 +198,15 @@ def test_each_capability_and_resource_bound_is_required(missing: str) -> None:
 @pytest.mark.parametrize("value", [True, -1, "1024", 1.5])
 def test_resource_bound_requires_a_nonnegative_integer(value: object) -> None:
     plan, index = packed_plan()
-    features = dict(CAPABILITIES.features)
+    features: dict[str, Any] = dict(CAPABILITIES.features)
     features["cutensor-provider-bytes"] = value
     target = replace(CAPABILITIES, features=tuple(features.items()))
     row = cutensor_provider_candidates(plan, index, target_capabilities=target)[0]
-    assert row.status == "unsupported" and "provider byte bound" in row.reason
+    assert (
+        row.status == "unsupported"
+        and row.reason is not None
+        and "provider byte bound" in row.reason
+    )
 
 
 @pytest.mark.parametrize(
@@ -221,7 +231,9 @@ def test_shared_resource_capture_and_order_gates_apply(
     row = collect_lowering_candidates(
         request, CAPABILITIES, (CutensorContractionProvider(version="2.3.0"),)
     )[0]
-    assert row.status == "unsupported" and reason in row.reason
+    assert (
+        row.status == "unsupported" and row.reason is not None and reason in row.reason
+    )
 
 
 def test_virtual_overlapping_aliased_and_diagonal_views_are_rejected() -> None:
@@ -246,7 +258,11 @@ def test_virtual_overlapping_aliased_and_diagonal_views_are_rejected() -> None:
         ),
     ):
         row = provider.candidates(replace(request, operands=operands), CAPABILITIES)[0]
-        assert row.status == "unsupported" and reason in row.reason
+        assert (
+            row.status == "unsupported"
+            and row.reason is not None
+            and reason in row.reason
+        )
 
 
 def test_foreign_target_and_version_cannot_reuse_capabilities() -> None:
@@ -263,4 +279,8 @@ def test_foreign_target_and_version_cannot_reuse_capabilities() -> None:
     row = CutensorContractionProvider(version="2.4.0").candidates(
         request, CAPABILITIES
     )[0]
-    assert row.status == "unsupported" and "version does not match" in row.reason
+    assert (
+        row.status == "unsupported"
+        and row.reason is not None
+        and "version does not match" in row.reason
+    )

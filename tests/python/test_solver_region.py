@@ -3,6 +3,7 @@
 import copy
 import json
 from dataclasses import replace
+from typing import Any, cast
 
 import pytest
 from generative_compiler.common.program import PlanCall, ProgramBuffer, ProgramIR
@@ -192,7 +193,7 @@ def test_checkpoint_and_completion_boundaries_are_explicit() -> None:
     with pytest.raises(ValueError, match="active mask"):
         RegionCompletion("scalar", "mask")
     with pytest.raises(TypeError, match="bool"):
-        RegionCheckpoint("bad", "exit", ("next_state",), 1)
+        RegionCheckpoint("bad", "exit", ("next_state",), cast("Any", 1))
 
 
 @pytest.mark.parametrize("mode", ["per_item_mask", "unknown"])

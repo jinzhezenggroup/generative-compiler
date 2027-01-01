@@ -147,7 +147,9 @@ def test_device_and_provider_identity_changes_invalidate(
 
 def test_unbudgeted_graph_storage_and_oversized_regions_fall_back() -> None:
     plan, artifact, first = contract()
-    budgeted = tensor_capture_contract(plan, artifact, {}, resource_plan=object())
+    budgeted = tensor_capture_contract(
+        plan, artifact, {}, resource_plan=typing.cast("typing.Any", object())
+    )
     assert not budgeted.eligible
     assert "global resource plan" in budgeted.failures[0]
     facts = dict(first.workload.features)
@@ -201,6 +203,7 @@ def test_native_shared_lifecycle_recovers_capture_failure_and_never_retries_laun
     compiler = shutil.which("g++")
     if compiler is None:
         pytest.skip("requires a C++17 compiler")
+    assert compiler is not None
     (tmp_path / "cuda_runtime.h").write_text(r"""
 #pragma once
 #include <cstddef>
@@ -410,11 +413,13 @@ def test_capture_rejects_a_gemm_schedule_on_a_noncontraction_node() -> None:
 def test_resource_plan_requires_owner_before_loading_native_binary() -> None:
     plan, artifact, _ = contract()
     with pytest.raises(ValueError, match="requires a named owner"):
-        PreparedCuda(plan, artifact, resource_plan=object())
+        PreparedCuda(plan, artifact, resource_plan=typing.cast("typing.Any", object()))
 
 
 def test_closed_validation_scratch_fails_before_touching_inputs() -> None:
     prepared = object.__new__(PreparedCuda)
     prepared._mask = None
     with pytest.raises(RuntimeError, match="validation scratch is closed"):
-        prepared._validate(None, None)
+        prepared._validate(
+            typing.cast("typing.Any", None), typing.cast("typing.Any", None)
+        )

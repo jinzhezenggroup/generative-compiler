@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from generative_compiler.mlip import (
@@ -31,6 +32,9 @@ from generative_compiler.tensor import (
     reduce_sum,
     tanh,
 )
+
+if TYPE_CHECKING:
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 def test_tier3_radial_tabulation_and_derivative_accuracy() -> None:
@@ -199,7 +203,9 @@ def test_tier3_cuda_mlip_atom_virial_abi_and_dpa4c_codegen() -> None:
     w1 = np.ones((4, 8), dtype=np.float32) * 0.1
     w2 = np.ones((8, 1), dtype=np.float32) * 0.1
 
-    def _simple_pot(graph: EdgeGraphInputs) -> tuple[object, object]:
+    def _simple_pot(
+        graph: EdgeGraphInputs,
+    ) -> tuple[SymbolicArray, SymbolicArray]:
         xp = graph.xp
         r = xp.sqrt(
             xp.add(

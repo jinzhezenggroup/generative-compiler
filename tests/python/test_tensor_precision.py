@@ -125,7 +125,9 @@ def test_precision_schedule_and_cuda_cost_identity_include_casts() -> None:
     payload = plan.to_payload()
     assert payload["precision"] == "typed-fp32-fp64"
     assert payload["precision_schedule_identity"] == precision.identity
-    assert payload["arithmetic"].endswith("no TF32 or implicit casts")
+    arithmetic = payload["arithmetic"]
+    assert isinstance(arithmetic, str)
+    assert arithmetic.endswith("no TF32 or implicit casts")
     traffic = plan.semantic_traffic
     assert traffic["precision_cast_read_bytes"] == precision.cast_read_bytes
     assert traffic["precision_cast_write_bytes"] == precision.cast_write_bytes
@@ -243,7 +245,7 @@ def test_qualified_fp32_reduce_uses_fp64_accumulation_reference_oracle() -> None
     fp32_oracle = np.float32(0.0)
     for value in rounded:
         mixed_oracle = np.float64(mixed_oracle + np.float64(value))
-        fp32_oracle = np.float32(fp32_oracle + value)
+        fp32_oracle = np.float32(np.add(fp32_oracle, value))
     expected = np.float64(np.float32(mixed_oracle))
     assert expected == 2.0
     assert np.float64(fp32_oracle) != expected
@@ -380,7 +382,7 @@ def test_mixed_accumulation_einsum_uses_generated_kernel_not_sgemm() -> None:
 
     left_values = np.array([1.0e8, 1.0, -1.0e8, 1.0], dtype=np.float64)
     right_values = np.ones(4, dtype=np.float64)
-    expected = np.float64(np.float32(2.0) * np.float32(1.0 / 3.0))
+    expected = np.float64(np.multiply(np.float32(2.0), np.float32(1.0 / 3.0)))
     assert (
         execute(lowered, {"left": left_values, "right": right_values}).outputs["out"]
         == expected

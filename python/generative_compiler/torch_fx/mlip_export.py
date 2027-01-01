@@ -10,6 +10,7 @@ CUDA, CPU, WASM, and WebGPU AOT emitters — without writing any Array-API code.
 from __future__ import annotations
 
 import copy
+import importlib
 import typing
 
 import numpy as np
@@ -48,8 +49,9 @@ def unscript_e3nn_module(module: typing.Any, *, inplace: bool = False) -> typing
     ``jit_mode="eager"`` and ``jit_script_fx=False``.
     """
     try:
-        import e3nn
-        from e3nn.util.codegen import CodeGenMixin
+        e3nn = importlib.import_module("e3nn")
+        codegen_mod = importlib.import_module("e3nn.util.codegen")
+        CodeGenMixin = codegen_mod.CodeGenMixin
     except ImportError:
         return module
 

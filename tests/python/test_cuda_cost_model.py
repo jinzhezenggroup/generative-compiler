@@ -1,5 +1,7 @@
 """GPU-free CUDA cost model and global-parallelism screening."""
 
+from typing import Any, cast
+
 import pytest
 from generative_compiler.common.cuda_cost_model import static_cuda_cost
 from generative_compiler.common.cuda_target import cuda_target_info
@@ -91,7 +93,9 @@ def test_screening_priority_penalizes_underfill_before_equal_static_work() -> No
         profitability, target, 128, grid_blocks=40, sm_count=170
     )
 
-    assert saturated.screening_priority(1) < underfilled.screening_priority(0)
+    assert cast("Any", saturated.screening_priority(1)) < cast(
+        "Any", underfilled.screening_priority(0)
+    )
 
 
 @pytest.mark.parametrize("grid_blocks", [1, 40, 1360, 10000])
@@ -152,7 +156,9 @@ def test_impossible_launch_cannot_outrank_viable_launch_with_spills(
 
     assert impossible.resident_blocks_per_sm_upper_bound == 0
     assert impossible.device_occupancy_upper_bound == 0
-    assert viable.screening_priority(1) < impossible.screening_priority(0)
+    assert cast("Any", viable.screening_priority(1)) < cast(
+        "Any", impossible.screening_priority(0)
+    )
 
 
 def test_payload_states_that_screening_is_not_a_timing_prediction() -> None:
@@ -163,7 +169,9 @@ def test_payload_states_that_screening_is_not_a_timing_prediction() -> None:
     ).to_payload()
 
     assert payload["schema"] == "generativeqc.compiler.cuda-static-cost.v1"
-    assert "not a runtime or speedup prediction" in payload["scope"]
+    scope = payload["scope"]
+    assert isinstance(scope, str)
+    assert "not a runtime or speedup prediction" in scope
 
 
 @pytest.mark.parametrize(
@@ -176,9 +184,9 @@ def test_payload_states_that_screening_is_not_a_timing_prediction() -> None:
     ],
 )
 def test_invalid_static_cost_inputs_fail_closed(
-    kwargs: dict[str, object], match: str
+    kwargs: dict[str, Any], match: str
 ) -> None:
-    options = {"block_threads": 128, **kwargs}
+    options: dict[str, Any] = {"block_threads": 128, **kwargs}
     block_threads = options.pop("block_threads")
     with pytest.raises(ValueError, match=match):
         static_cuda_cost(

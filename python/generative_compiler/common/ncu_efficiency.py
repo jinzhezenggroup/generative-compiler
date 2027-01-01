@@ -10,6 +10,7 @@ endpoint speed.
 from __future__ import annotations
 
 import math
+import typing
 from dataclasses import asdict, dataclass
 
 
@@ -142,7 +143,7 @@ class NcuExecutionEvidence:
             raise ValueError(
                 f"unknown NCU execution evidence fields: {sorted(unknown)}"
             )
-        return cls(**fields)
+        return cls(**typing.cast("dict[str, typing.Any]", fields))
 
     def to_payload(self) -> dict[str, object]:
         """Serialize the measured inputs without deriving profiler claims."""

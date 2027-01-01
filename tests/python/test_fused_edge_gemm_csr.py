@@ -1164,6 +1164,7 @@ def test_gpu_issue78_widths_parity_empty_rows_tails_and_dynamic_edge_counts(
     dev = _detect_cuda_device()
     if dev is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    assert dev is not None
     cuda_arch, _, _ = dev
 
     traced, _, a_mat, b_mat = _build_issue78_reproducer(width, seed=100 + width)
@@ -1300,6 +1301,7 @@ def test_gpu_forward_only_and_high_degree_graph_parity(tmp_path: Path) -> None:
     dev = _detect_cuda_device()
     if dev is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    assert dev is not None
     cuda_arch, _, _ = dev
 
     # 1. Forward-only inference on GPU.
@@ -1420,6 +1422,7 @@ def test_gpu_realistic_anisotropic_2layer_direct_and_mlip_csr_bridge(
     dev = _detect_cuda_device()
     if dev is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    assert dev is not None
     cuda_arch, _, _ = dev
 
     rcut = 5.0
@@ -1640,6 +1643,7 @@ def test_gpu_cuda_graph_steady_state_latency_and_workspace_telemetry(
     dev = _detect_cuda_device()
     if dev is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    assert dev is not None
     cuda_arch, _, _ = dev
 
     cudart = ctypes.CDLL("libcudart.so")

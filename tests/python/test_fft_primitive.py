@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import pytest
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 @pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
 @pytest.mark.parametrize("is_complex", [False, True])
 def test_fft_ifft_2d_batched_value_ad_and_native_cpu(
-    tmp_path: Path, norm: str, is_complex: bool
+    tmp_path: Path, norm: Literal["backward", "ortho", "forward"], is_complex: bool
 ) -> None:
     """Verify batched 2D FFT/IFFT parity, dot_test, VJP/JVP, complex lowering, and native CPU execution."""
     b = Index("b", IndexSpace("batch", "batch", 2))
@@ -256,5 +256,5 @@ def test_fft_review_regressions(tmp_path: Path) -> None:
             out_j, np.asarray(jax_irfft2_fn(x_j)), atol=1e-4, rtol=1e-4
         )
     finally:
-        comp_jax._generative_compiler_runner.close()
+        cast("Any", comp_jax)._generative_compiler_runner.close()
     assert jax is not None

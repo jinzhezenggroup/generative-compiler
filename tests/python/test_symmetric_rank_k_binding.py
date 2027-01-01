@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -19,12 +20,15 @@ from generative_compiler.tensor.symmetric_rank_k import (
 )
 from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
 
+if TYPE_CHECKING:
+    from typing import Literal
+
 
 @pytest.mark.parametrize("order", ["C", "F"])
 @pytest.mark.parametrize("beta", [1.0, -2.0, 0.0, -0.0])
 @pytest.mark.parametrize("poison_lower", [False, True])
 def test_dense_bound_equation_matches_upper_authoritative_oracle(
-    order: str, beta: float, poison_lower: bool
+    order: Literal["C", "F"], beta: float, poison_lower: bool
 ) -> None:
     program = density_program(2, 2, spin_count=2, orbital_count=1)
     coefficients = np.arange(1.0, 9.0).reshape(2, 2, 2, 1)
@@ -74,6 +78,7 @@ def test_zero_beta_binding_does_not_inspect_old_output(beta: float) -> None:
 
     program = density_program(1, 2, orbital_count=1)
     bound = symmetric_rank_k_bind_old_output(program, "density", beta, Unreadable())
+    assert isinstance(bound, np.ndarray)
     np.testing.assert_array_equal(bound, np.zeros((1, 1, 2, 2)))
     assert not np.signbit(bound).any()
 

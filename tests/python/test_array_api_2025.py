@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import numpy as np
 import pytest
 from generative_compiler.array_api import namespace as xp
@@ -262,4 +264,7 @@ def test_capabilities_operation_matrix_matches_supported_functions() -> None:
 
     report = capabilities()
     matrix = report["operation_matrix"]
-    assert set(matrix) == SUPPORTED_FUNCTIONS == set(report["functions"])
+    functions = report["functions"]
+    assert isinstance(matrix, Iterable)
+    assert isinstance(functions, Iterable)
+    assert set(matrix) == SUPPORTED_FUNCTIONS == set(functions)

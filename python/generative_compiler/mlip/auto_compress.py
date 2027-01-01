@@ -414,7 +414,7 @@ def _round_to_bf16(arr: np.ndarray) -> np.ndarray:
     orig_shape = np.shape(arr)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         flat = np.array(arr, dtype=np.float32, copy=True, order="C").ravel()
-    u = flat.view(np.uint32)
+    u = flat.view(np.dtype(np.uint32))
     abs_u = u & np.uint32(0x7FFFFFFF)
     is_nan = abs_u > np.uint32(0x7F800000)
     is_inf = abs_u == np.uint32(0x7F800000)
@@ -426,7 +426,11 @@ def _round_to_bf16(arr: np.ndarray) -> np.ndarray:
     rounded = np.where(
         is_nan, (u & np.uint32(0xFFFF0000)) | np.uint32(0x00400000), rounded
     )
-    return np.asarray(rounded, dtype=np.uint32).view(np.float32).reshape(orig_shape)
+    return (
+        np.asarray(rounded, dtype=np.uint32)
+        .view(np.dtype(np.float32))
+        .reshape(orig_shape)
+    )
 
 
 def _round_to_precision(arr: np.ndarray, precision: str) -> np.ndarray:

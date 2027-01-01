@@ -187,6 +187,7 @@ def test_scalar_cpp_and_cuda_emit_rational_power_lowering_parity(
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable")
+    assert compiler is not None
 
     out_decls = ", ".join(f"o_{k}" for k in range(len(exponents)))
     exp_list = ", ".join(f"{float(e):.17g}" for e in exponents)
@@ -602,7 +603,7 @@ def test_unified_arena_packers_for_cpu_static_and_smem() -> None:
         SimpleNamespace(node=smem_c, virtual=False, inputs=(1,)),
     ]
     smem_plan = SimpleNamespace(steps=smem_steps)
-    sym_shapes = [
+    sym_shapes: list[tuple[SymDim, ...]] = [
         (SymDim("N", 1), SymDim(None, 16)),
         (SymDim("N", 1), SymDim(None, 8)),
         (SymDim("N", 1), SymDim(None, 32)),

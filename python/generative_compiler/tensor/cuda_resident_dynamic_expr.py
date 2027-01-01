@@ -175,7 +175,7 @@ def _cse_ldg_expr(
         dups = [s for s in order if counts[s] >= 2]
         if not dups:
             break
-        target = min(dups, key=len)
+        target = min(dups, key=lambda s: len(s))
         tid = tmp_counter[0]
         tmp_counter[0] += 1
         vname = f"_ld_{tid}"

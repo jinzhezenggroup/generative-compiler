@@ -489,6 +489,7 @@ def analyze_radial_singularity(
                 est = 2.0 * g1 - g2 if abs(g1 - g2) < 0.05 * max(1.0, abs(g1)) else g1
                 pole_coeff = 1.0 if abs(est - 1.0) < 1e-4 else float(est)
 
+    assert pole_order is not None and pole_coeff is not None
     p = int(pole_order)
     c0 = float(pole_coeff)
     s_min = float(r_min * r_min)

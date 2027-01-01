@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -233,7 +233,7 @@ def test_conv_frontends_torch_compile_jax_and_array_api(tmp_path: Path) -> None:
     y_nat = comp_jax(np.asarray(xj), np.asarray(wj))
     y_ref = np.asarray(jax_conv_fn(xj, wj))
     np.testing.assert_allclose(y_nat, y_ref, atol=1e-5, rtol=1e-5)
-    comp_jax._generative_compiler_runner.close()
+    cast("Any", comp_jax)._generative_compiler_runner.close()
 
     # 3. Array API xp.nn.conv_nd
     prog_xp = trace(

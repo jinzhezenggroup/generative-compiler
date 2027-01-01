@@ -538,7 +538,7 @@ class JaxprLowerer:
                 src = c
                 bdims = list(broadcast_dimensions)
                 if bdims != sorted(bdims):
-                    order = np.argsort(bdims)
+                    order = tuple(int(i) for i in np.argsort(bdims))
                     src = np.transpose(src, order)
                     bdims = [bdims[i] for i in order]
                 vshape = [1] * len(shape)
@@ -1306,13 +1306,13 @@ class JaxprLowerer:
             axes = tuple(int(a) for a in params["axes"])
             x = _ensure_sym(tr, invals[0])
             # Unroll static small product axes into multiplications.
-            cur = x
+            cur: typing.Any = x
             for ax in sorted(axes, reverse=True):
                 sz = cur.shape[ax]
                 if sz == 1:
-                    cur = tr.squeeze(cur, axis=ax)
+                    cur = typing.cast("typing.Any", tr.squeeze(cur, axis=ax))
                 else:
-                    parts = [
+                    parts: list[typing.Any] = [
                         tr.squeeze(
                             cur[
                                 tuple(
@@ -1791,6 +1791,7 @@ def compile_jax_function(
         vals = tuple(res[nm] for nm in out_names)
         return vals if is_tuple_out else vals[0]
 
-    _call._generative_compiler_runner = runner  # type: ignore[attr-defined]
-    _call._generative_compiler_program = prog  # type: ignore[attr-defined]
+    _call_any: typing.Any = _call
+    _call_any._generative_compiler_runner = runner
+    _call_any._generative_compiler_program = prog
     return _call

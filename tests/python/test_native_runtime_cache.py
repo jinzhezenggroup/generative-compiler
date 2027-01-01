@@ -173,6 +173,7 @@ def test_replay_runtime_artifact_verifies_without_probing_compiler_or_launcher(
         target=target,
         headers=(header,),
     )
+    assert replayed is not None
     assert replayed == built
     library = ctypes.CDLL(str(replayed.library))
     library.answer.restype = ctypes.c_int
@@ -366,6 +367,7 @@ def test_replay_cuda_object_and_link_verifies_without_nvcc_probes(
     replayed_obj = replay_cuda_object(
         cache, source, target=target, options=("--fmad=false",)
     )
+    assert replayed_obj is not None
     assert replayed_obj == obj
     replayed_link = replay_linked_cuda_runtime(
         cache, (replayed_obj,), target=target, libraries=("cublas",)

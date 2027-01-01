@@ -808,6 +808,7 @@ def _compile_standalone_cpp_driver(
     cxx = shutil.which("g++") or shutil.which("clang++")
     if cxx is None:
         pytest.skip("No C++17 compiler (g++/clang++) available")
+    assert cxx is not None
     cpp_path = out_dir / "active_learning_driver.cpp"
     exe_path = out_dir / "active_learning_driver"
     cpp_path.write_text(driver_src, encoding="utf-8")
@@ -1668,11 +1669,11 @@ def test_native_cpu_training_abi_edge_cases_and_custom_names(tmp_path: Path) -> 
     ]
     lib_nodh.gqc_mlip_train_create.restype = ctypes.c_int32
     nodh_raw = artifact_nodh.weights_path.read_bytes()
-    nodh_hdr = list(
+    nodh_hdr: list[Any] = list(
         struct.unpack(TRAIN_WEIGHTS_HEADER_FMT, nodh_raw[:TRAIN_WEIGHTS_HEADER_SIZE])
     )
     nodh_payload = nodh_raw[TRAIN_WEIGHTS_HEADER_SIZE:] + b"\x01\x02\x03\x04"
-    nodh_hdr[9] += 4  # dh_b_bytes
+    nodh_hdr[9] = int(nodh_hdr[9]) + 4  # dh_b_bytes
     nodh_hdr[10] = fnv1a64(nodh_payload)
     extra_dh_path = art_nodh_dir / "extra_dh.weights.bin"
     extra_dh_path.write_bytes(
@@ -1713,9 +1714,8 @@ def test_native_cpu_training_abi_edge_cases_and_custom_names(tmp_path: Path) -> 
             )
             == 0
         )
-        exp_e = float(
-            np.sum(ev_arr * init_vals["w_scale"])
-            + np.sum((ev_arr**2) * (init_vals["w_scale"] ** 2))
+        exp_e = float(np.sum(ev_arr * init_vals["w_scale"])) + float(
+            np.sum((ev_arr**2) * (init_vals["w_scale"] ** 2))
         )
         np.testing.assert_allclose(e_out.value, exp_e, rtol=1e-5, atol=1e-5)
 
@@ -2191,6 +2191,7 @@ def test_native_cuda_training_abi_standalone_driver(tmp_path: Path) -> None:
     arch = _detect_cuda_arch()
     if arch is None:
         pytest.skip("CUDA GPU or nvcc not available in this environment")
+    assert arch is not None
 
     dtype = "float32"
     fix = _build_extended_mlip_fixture(n_t=5, e_t=8, dtype=dtype, seed=80)

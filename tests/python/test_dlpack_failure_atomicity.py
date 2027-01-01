@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -33,7 +34,7 @@ def test_legacy_signature_is_selected_before_invocation() -> None:
     source = np.arange(4.0)
     calls = []
 
-    def consume(value: object) -> object:
+    def consume(value: Any) -> object:
         calls.append(value)
         return np.from_dlpack(value)
 

@@ -346,6 +346,141 @@ def _fold_static_map_runtime_index_ops(
     return optimize(Program(out_map, tuple(dict.fromkeys(new_nodes))))
 
 
+@typing.overload
+def compile_dynamic_program(
+    program: Program,
+    *,
+    backend: typing.Literal["cuda"] = "cuda",
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
+    | None = None,
+    symbol_order: typing.Sequence[str] = (),
+    weight_feeds: typing.Mapping[str, typing.Any] | None = None,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
+    target: str | CudaTargetInfo = "sm_80",
+    schedule: TensorSchedule = DEFAULT_DYNAMIC_SCHEDULE,
+    max_bytes: int = 64 * 1024**3,
+    gemm_precision: GemmPrecisionMode | str = "fp32",
+    weight_storage_dtype: WeightStorageDtype | str = "float32",
+    prefix: str = "gqc_",
+    extra_source: str = "",
+    enable_csr_edge_fusion: bool = True,
+    enable_node_local_fusion: bool = True,
+    out_dir: str | Path | None = None,
+    workspace_budget_remat: typing.Literal[False] = False,
+    min_cut_tier1_bpu: int = 512,
+    min_cut_tier2_bpu: int = 1024,
+) -> CudaResidentDynamicBundle: ...
+
+
+@typing.overload
+def compile_dynamic_program(
+    program: Program,
+    *,
+    backend: typing.Literal["cuda"] = "cuda",
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
+    | None = None,
+    symbol_order: typing.Sequence[str] = (),
+    weight_feeds: typing.Mapping[str, typing.Any] | None = None,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
+    target: str | CudaTargetInfo = "sm_80",
+    schedule: TensorSchedule = DEFAULT_DYNAMIC_SCHEDULE,
+    max_bytes: int = 64 * 1024**3,
+    gemm_precision: GemmPrecisionMode | str = "fp32",
+    weight_storage_dtype: WeightStorageDtype | str = "float32",
+    prefix: str = "gqc_",
+    extra_source: str = "",
+    enable_csr_edge_fusion: bool = True,
+    enable_node_local_fusion: bool = True,
+    out_dir: str | Path | None = None,
+    workspace_budget_remat: typing.Literal[True],
+    min_cut_tier1_bpu: int = 512,
+    min_cut_tier2_bpu: int = 1024,
+) -> BudgetedDynamicCudaBundle: ...
+
+
+@typing.overload
+def compile_dynamic_program(
+    program: Program,
+    *,
+    backend: typing.Literal["cpu"],
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
+    | None = None,
+    symbol_order: typing.Sequence[str] = (),
+    weight_feeds: typing.Mapping[str, typing.Any] | None = None,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
+    target: str | CudaTargetInfo = "sm_80",
+    schedule: TensorSchedule = DEFAULT_DYNAMIC_SCHEDULE,
+    max_bytes: int = 64 * 1024**3,
+    gemm_precision: GemmPrecisionMode | str = "fp32",
+    weight_storage_dtype: WeightStorageDtype | str = "float32",
+    prefix: str = "gqc_",
+    extra_source: str = "",
+    enable_csr_edge_fusion: bool = True,
+    enable_node_local_fusion: bool = True,
+    out_dir: str | Path | None = None,
+    workspace_budget_remat: typing.Literal[False] = False,
+    min_cut_tier1_bpu: int = 512,
+    min_cut_tier2_bpu: int = 1024,
+) -> CpuResidentBundle: ...
+
+
+@typing.overload
+def compile_dynamic_program(
+    program: Program,
+    *,
+    backend: typing.Literal["webgpu"],
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
+    | None = None,
+    symbol_order: typing.Sequence[str] = (),
+    weight_feeds: typing.Mapping[str, typing.Any] | None = None,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
+    target: str | CudaTargetInfo = "sm_80",
+    schedule: TensorSchedule = DEFAULT_DYNAMIC_SCHEDULE,
+    max_bytes: int = 64 * 1024**3,
+    gemm_precision: GemmPrecisionMode | str = "fp32",
+    weight_storage_dtype: WeightStorageDtype | str = "float32",
+    prefix: str = "gqc_",
+    extra_source: str = "",
+    enable_csr_edge_fusion: bool = True,
+    enable_node_local_fusion: bool = True,
+    out_dir: str | Path | None = None,
+    workspace_budget_remat: typing.Literal[False] = False,
+    min_cut_tier1_bpu: int = 512,
+    min_cut_tier2_bpu: int = 1024,
+) -> WebGpuDynamicBundle: ...
+
+
+@typing.overload
+def compile_dynamic_program(
+    program: Program,
+    *,
+    backend: DynamicBackendName = "cuda",
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
+    | None = None,
+    symbol_order: typing.Sequence[str] = (),
+    weight_feeds: typing.Mapping[str, typing.Any] | None = None,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
+    target: str | CudaTargetInfo = "sm_80",
+    schedule: TensorSchedule = DEFAULT_DYNAMIC_SCHEDULE,
+    max_bytes: int = 64 * 1024**3,
+    gemm_precision: GemmPrecisionMode | str = "fp32",
+    weight_storage_dtype: WeightStorageDtype | str = "float32",
+    prefix: str = "gqc_",
+    extra_source: str = "",
+    enable_csr_edge_fusion: bool = True,
+    enable_node_local_fusion: bool = True,
+    out_dir: str | Path | None = None,
+    workspace_budget_remat: bool = False,
+    min_cut_tier1_bpu: int = 512,
+    min_cut_tier2_bpu: int = 1024,
+) -> (
+    CudaResidentDynamicBundle
+    | BudgetedDynamicCudaBundle
+    | CpuResidentBundle
+    | WebGpuDynamicBundle
+): ...
+
+
 def compile_dynamic_program(
     program: Program,
     *,

@@ -157,7 +157,7 @@ def test_cubic_spline_1d_value_jvp_vjp_and_hvp() -> None:
 
 
 def test_cubic_spline_1d_dynamic_cpu_webgpu_and_cuda_emit(
-    tmp_path: Path, required_native_cxx: object
+    tmp_path: Path, required_native_cxx: typing.Any
 ) -> None:
     """Verify cubic_spline_1d compiles cleanly across dynamic CPU, WebGPU, and CUDA emitters."""
     coeffs_f64, lower, inv_step = _make_sin_spline(60)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -396,7 +396,7 @@ def test_issue_79_nonzero_force_loss_interpreter_and_native_cpu_jit(
         "frozen_bias": frozen_bias_arr,
     }
 
-    common_kwargs = {
+    common_kwargs: dict[str, Any] = {
         "trainable_param_names": ("w", "p_mat"),
         "dst_idx_node": dst_idx,
         "src_idx_node": src_idx,

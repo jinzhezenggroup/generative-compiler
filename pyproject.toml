@@ -56,6 +56,7 @@ dev = [
   "ruff>=0.15",
   "sccache>=0.16.0",
   "scipy>=1.10",
+  "ty>=1.5.0",
 ]
 docs = [
   "sphinx>=7.0",
@@ -219,3 +220,16 @@ include = [
   "python/generative_compiler/mlip/spec.py",
   "python/generative_compiler/mlip/spatial_cutoff_lowering.py",
 ]
+
+# Enforce 100% static type-checking (errors and warnings) across every Python
+# source, test, tool, docs extension, and benchmark module in the repository.
+[tool.ty.environment]
+root = ["python", "tests/python"]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["python", "tests", "tools", "docs", "benchmarks"]
+
+[tool.ty.terminal]
+error-on-warning = true
+output-format = "github"

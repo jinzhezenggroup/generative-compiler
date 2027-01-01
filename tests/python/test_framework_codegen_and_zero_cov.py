@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import typing
 from pathlib import Path
 
 import numpy as np
@@ -157,10 +158,15 @@ def test_host_affine_emit_policies_and_error_guards() -> None:
             {"k": prog},
             namespace="ns",
             extents=extents,
-            ordered_binary_contractions=1,  # type: ignore[arg-type]
+            ordered_binary_contractions=typing.cast("typing.Any", 1),
         )
     with pytest.raises(TypeError, match="AffineSchedulePolicy"):
-        emit_affine_host({"k": prog}, namespace="ns", extents=extents, schedule="bad")  # type: ignore[arg-type]
+        emit_affine_host(
+            {"k": prog},
+            namespace="ns",
+            extents=extents,
+            schedule=typing.cast("typing.Any", "bad"),
+        )
     with pytest.raises(ValueError, match="nonempty identifier"):
         emit_affine_host({}, namespace="ns", extents=extents)
     with pytest.raises(ValueError, match="nonempty identifier"):
@@ -272,9 +278,9 @@ def test_materialization_footprint_and_plan_materializations() -> None:
 
     # Validation errors
     with pytest.raises(TypeError, match="TensorIR Program"):
-        plan_materializations("not_a_prog")  # type: ignore[arg-type]
+        plan_materializations(typing.cast("typing.Any", "not_a_prog"))
     with pytest.raises(TypeError, match="Boolean"):
-        plan_materializations(prog, allow_reassociation=1)  # type: ignore[arg-type]
+        plan_materializations(prog, allow_reassociation=typing.cast("typing.Any", 1))
     with pytest.raises(ValueError, match="max_operands"):
         plan_materializations(prog, max_operands=2)
     with pytest.raises(ValueError, match="materialization rule"):

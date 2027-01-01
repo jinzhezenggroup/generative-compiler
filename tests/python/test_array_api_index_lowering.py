@@ -1,5 +1,7 @@
 """Issue #633 explicit scientific-index lowering and compiler-integration tests."""
 
+from collections.abc import Iterable
+
 import numpy as np
 import pytest
 from generative_compiler.array_api import capabilities, trace
@@ -195,7 +197,9 @@ def test_scf_density_builders_reuse_single_source_equations_through_frontend() -
 
 
 def test_capabilities_declare_explicit_index_surfaces() -> None:
-    functions = set(capabilities()["functions"])
+    raw_functions = capabilities()["functions"]
+    assert isinstance(raw_functions, Iterable)
+    functions = set(raw_functions)
     assert {
         "reshape_explicit_indices",
         "broadcast_to_explicit_indices",

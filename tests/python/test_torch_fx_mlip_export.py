@@ -121,11 +121,16 @@ def test_trace_torch_edge_mlip_custom_gnn_module_parity() -> None:
 def test_trace_torch_edge_mlip_real_mace_parity() -> None:
     """An unmodified mace-torch MACE model traces directly to dynamic (N, E) TensorIR."""
     e3nn = pytest.importorskip("e3nn")
+    e3nn_o3 = pytest.importorskip("e3nn.o3")
     mace_modules = pytest.importorskip("mace.modules")
     mace_blocks = pytest.importorskip("mace.modules.blocks")
 
     e3nn.set_optimization_defaults(jit_script_fx=False)
     torch.manual_seed(0)
+    hidden_irreps = e3nn_o3.Irreps("16x0e + 16x1o")
+    mlp_irreps = e3nn_o3.Irreps("16x0e")
+    assert isinstance(hidden_irreps, e3nn_o3.Irreps)
+    assert isinstance(mlp_irreps, e3nn_o3.Irreps)
     model = (
         mace_modules.MACE(
             r_max=5.0,
@@ -136,9 +141,9 @@ def test_trace_torch_edge_mlip_real_mace_parity() -> None:
             interaction_cls_first=mace_blocks.RealAgnosticInteractionBlock,
             num_interactions=2,
             num_elements=2,
-            hidden_irreps=e3nn.o3.Irreps("16x0e + 16x1o"),
-            MLP_irreps=e3nn.o3.Irreps("16x0e"),
-            atomic_energies=torch.tensor([-1.0, -2.0]),
+            hidden_irreps=hidden_irreps,
+            MLP_irreps=mlp_irreps,
+            atomic_energies=np.array([-1.0, -2.0], dtype=np.float32),
             avg_num_neighbors=4.0,
             atomic_numbers=[1, 8],
             correlation=3,

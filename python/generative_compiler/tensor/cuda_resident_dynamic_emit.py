@@ -237,7 +237,7 @@ def _compute_structural_sparsity_masks(
     sym_shapes: list[tuple[SymDim, ...]],
     depends_on_runtime_input: list[bool],
     weight_feeds: typing.Mapping[str, typing.Any] | None,
-    output_step_set: typing.AbstractSet[int] = (),
+    output_step_set: typing.AbstractSet[int] = frozenset(),
 ) -> tuple[
     dict[int, tuple[str | None, int | None, tuple[int, ...], list[int]]],
     dict[int, tuple[str | None, int | None, tuple[int, ...], list[int]]],
@@ -270,8 +270,8 @@ def _try_emit_warp_sampled_contract(
     lowp_ty: str,
     lowp_f_to_1: str,
     lowp_1_to_f: str,
-    nl_reg_promoted: typing.AbstractSet[int] = frozenset(),
-    nl_reg_var_names: typing.Mapping[int, str] = {},
+    nl_reg_promoted: typing.Mapping[int, int] | None = None,
+    nl_reg_var_names: typing.Mapping[int, str] | None = None,
 ) -> str | None:
     """Emit a zero-dense-buffer warp-cooperative (kNodeW=32) kernel for ``sampled_contract``.
 
@@ -328,7 +328,11 @@ def _try_emit_warp_sampled_contract(
     def _load_2d(src: int, r_idx: int, rows_dim: int) -> str | None:
         if nl_reg_promoted and src in nl_reg_promoted:
             if nl_reg_promoted[src] == rows_dim * 32:
-                v_reg = nl_reg_var_names.get(src, f"reg_s{src}")
+                v_reg = (
+                    nl_reg_var_names.get(src, f"reg_s{src}")
+                    if nl_reg_var_names
+                    else f"reg_s{src}"
+                )
                 return f"{v_reg}[{r_idx}]"
             return None
         if src in eff_smem_offsets:
@@ -588,9 +592,13 @@ def _try_emit_warp_2d_matmul(
     lowp_ty: str,
     lowp_f_to_1: str,
     lowp_1_to_f: str,
-    struct_masks: typing.Mapping[int, tuple[str | None, int | None, typing.Any]]
+    struct_masks: typing.Mapping[
+        int, tuple[str | None, int | None, tuple[int, ...], list[int]]
+    ]
     | None = None,
-    demand_masks: typing.Mapping[int, tuple[str | None, int | None, typing.Any]]
+    demand_masks: typing.Mapping[
+        int, tuple[str | None, int | None, tuple[int, ...], list[int]]
+    ]
     | None = None,
     is_small_region: bool = False,
     direct_sparse_a: tuple[int, bool, StaticSupport, tuple[int, ...]] | None = None,
@@ -1591,10 +1599,10 @@ def _try_emit_warp_2d_matmul(
                     for am_i in range(m_mm):
                         stores_am = _mm_stores("col", row_expr=f"{am_i}u")
                         nz_e = [
-                            (bk_i, grid_2d[am_i][bk_i])
+                            (bk_i, ent_cell)
                             for bk_i in range(k_nn)
-                            if grid_2d[am_i][bk_i] is not None
-                            and not grid_2d[am_i][bk_i].is_zero
+                            if (ent_cell := grid_2d[am_i][bk_i]) is not None
+                            and not ent_cell.is_zero
                         ]
                         if not nz_e:
                             body_chunks.append(
@@ -1649,10 +1657,10 @@ def _try_emit_warp_2d_matmul(
                     for am_i in rows_b:
                         stores_am = _mm_stores("col", row_expr=f"{am_i}u")
                         nz_e = [
-                            (bk_i, grid_2d[am_i][bk_i])
+                            (bk_i, ent_cell)
                             for bk_i in cols_b
-                            if grid_2d[am_i][bk_i] is not None
-                            and not grid_2d[am_i][bk_i].is_zero
+                            if (ent_cell := grid_2d[am_i][bk_i]) is not None
+                            and not ent_cell.is_zero
                         ]
                         row_stmts = []
                         for t_idx, (bk_i, ent) in enumerate(nz_e):
@@ -3285,9 +3293,9 @@ def emit_cuda_resident_dynamic_source(
                 sym_order=sym_order,
                 index_target_symbols=index_target_symbols,
             )
-        inline_gemm_candidates: dict[int, InlineMmaGemmSpec | InlineSimtGemmSpec] = (
-            inline_mma_candidates if inline_mma_candidates else inline_simt_candidates
-        )
+        inline_gemm_candidates: typing.Mapping[
+            int, InlineMmaGemmSpec | InlineSimtGemmSpec
+        ] = inline_mma_candidates if inline_mma_candidates else inline_simt_candidates
         nl_dep_overrides: dict[int, tuple[int, ...]] = dict(support_step_dep_overrides)
         nl_no_inline: set[int] = set(support_backing_sources)
         for _g_im, _sp_im in inline_gemm_candidates.items():
@@ -4175,9 +4183,11 @@ def emit_cuda_resident_dynamic_source(
                 # If an external dynamic input `ch` is only accessed through `slice`
                 # views inside `closure` (e.g. half-channel gated activations), threads
                 # only fetch the sliced sub-range from HBM rather than the full width.
+                reg_p_sym = reg_p.sym_name
+
                 def _eff_read_floats(ch_i: int) -> int:
                     full_w = int(_sym_product(sym_shapes[ch_i]).factor)
-                    if _sym_product(sym_shapes[ch_i]).sym != reg_p.sym_name:
+                    if _sym_product(sym_shapes[ch_i]).sym != reg_p_sym:
                         return max(1, full_w // 16)
                     only_sliced = True
                     sliced_w = 0
@@ -4339,9 +4349,10 @@ def emit_cuda_resident_dynamic_source(
                     )
                 )
                 n_cap_4blk = 760 if optin_smem >= 98304 else (max_static_smem // 64)
+                reg_p_sym_drop = reg_p.sym_name
                 eff_max_smem_f = (
                     max_remat_smem_floats
-                    if reg_p.sym_name == "E"
+                    if reg_p_sym_drop == "E"
                     else min(max_remat_smem_floats, n_cap_4blk)
                 )
 
@@ -4427,7 +4438,7 @@ def emit_cuda_resident_dynamic_source(
                         total_extra_in_floats += sum(
                             (
                                 int(_sym_product(sym_shapes[ch]).factor)
-                                if _sym_product(sym_shapes[ch]).sym == reg_p.sym_name
+                                if _sym_product(sym_shapes[ch]).sym == reg_p_sym_drop
                                 else max(
                                     1, int(_sym_product(sym_shapes[ch]).factor) // 16
                                 )
@@ -7249,7 +7260,7 @@ def emit_cuda_resident_dynamic_source(
     # attention Q/K/V, or twin projection weight gradients).
     shared_a_b2_partner: dict[int, int] = {}  # g0 -> g1
     shared_a_b2_elided: set[int] = set()  # {g1, ...}
-    _sb2_meta: dict[int, tuple[int, int, int, int, SymDim, int, int]] = {}
+    _sb2_meta: dict[int, tuple[int, int, int, int, SymDim, int, int, int]] = {}
     for _gi in sorted(gemm_steps):
         if (
             _gi in broadcast_batched_gemms
@@ -17293,7 +17304,7 @@ __global__ void __launch_bounds__(256) {kname}(
             batch_dim = _sym_product(a_sym[:-2])
             batch_expr = (
                 f"{batch_dim.factor}LL"
-                if batch_dim.is_static
+                if batch_dim.sym is None
                 else f"({batch_dim.factor}LL * ctx->sym_extents[{sym_ids[batch_dim.sym]}])"
             )
             a_ptr = (
@@ -17443,7 +17454,7 @@ __global__ void __launch_bounds__(256) {kname}(
             cnt_dim = _sym_product(sym_shapes[i])
             cnt_expr = (
                 f"{cnt_dim.factor}LL"
-                if cnt_dim.is_static
+                if cnt_dim.sym is None
                 else f"({cnt_dim.factor}LL * ctx->sym_extents[{sym_ids[cnt_dim.sym]}])"
             )
             ctr = int(node.attrs["counter"])
@@ -20374,8 +20385,8 @@ __global__ void __launch_bounds__(256) {kname}(
                 reads_scratch=eval_dag_ops[gi].reads_scratch,
                 writes_scratch=eval_dag_ops[gi].writes_scratch,
                 scratch_producer_op=(
-                    gi_to_local[eval_dag_ops[gi].scratch_producer_op]
-                    if eval_dag_ops[gi].scratch_producer_op in gi_to_local
+                    gi_to_local.get(prod_op)
+                    if (prod_op := eval_dag_ops[gi].scratch_producer_op) is not None
                     else None
                 ),
                 coalescing_barrier=eval_dag_ops[gi].coalescing_barrier,

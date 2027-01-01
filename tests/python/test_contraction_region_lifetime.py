@@ -30,6 +30,8 @@ def test_region_requires_context_lifetime_before_cutlass(
     compiler, cache = shutil.which("c++"), shutil.which("ccache")
     if not compiler or not cache:
         pytest.skip("host C++ compiler and ccache required")
+    assert compiler is not None
+    assert cache is not None
     subprocess.run([cache, "--version"], check=True, capture_output=True)
     tensor = tmp_path / "tensor"
     tensor.mkdir()

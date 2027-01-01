@@ -199,7 +199,7 @@ def resolved_lowering_candidates(plan: TensorPlan) -> tuple[LoweringCandidate, .
         contract = gemm_contract(node)
         cooperative_provider = cooperative_reduction_provider(plan, index)
         is_gemm = step.gemm != "none" and contract is not None
-        uses_cublas = is_gemm and contract.k > 0
+        uses_cublas = step.gemm != "none" and contract is not None and contract.k > 0
         request = plan_lowering_request(plan, index, adapter)
         if uses_cublas:
             providers = (CUBLAS_PROVIDER, GENERATED_CUDA_PROVIDER)

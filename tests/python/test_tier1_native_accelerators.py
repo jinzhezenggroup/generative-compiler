@@ -30,6 +30,7 @@ from generative_compiler.tensor.native_jit import _resolve_nvcc_arch_flags
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
 
 def test_tier1_cpu_large_n_linalg_lapack_and_openmp(tmp_path: Path) -> None:
@@ -95,7 +96,10 @@ def test_tier1_cpu_large_n_linalg_lapack_and_openmp(tmp_path: Path) -> None:
     [((2, 16, 16, 8), (-3, -2, -1)), ((3, 13, 11), (1, 2)), ((4, 15, 7), (1,))],
 )
 def test_tier1_native_cpu_fft_radix2_and_bluestein(
-    tmp_path: Path, norm: str, shape: tuple[int, ...], axes: tuple[int, ...]
+    tmp_path: Path,
+    norm: Literal["backward", "ortho", "forward"],
+    shape: tuple[int, ...],
+    axes: tuple[int, ...],
 ) -> None:
     """Verify native O(N log N) Cooley-Tukey & Bluestein CPU FFT across all norms and axes."""
     rng = np.random.default_rng(7)

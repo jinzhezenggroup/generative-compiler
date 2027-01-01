@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -653,18 +653,18 @@ def test_select_dynamic_cuda_variant_rejects_invalid_budget() -> None:
         select_dynamic_cuda_variant(
             {"baseline": bundle},
             {"N": 5, "E": 13},
-            workspace_budget_bytes=True,  # type: ignore[arg-type]
+            workspace_budget_bytes=True,
         )
     # 64-bit bounds and strict non-bool/non-float validation.
     with pytest.raises(ValueError, match="non-negative integer"):
         estimate_dynamic_cuda_workspace(
             bundle,
-            {"N": True, "E": 13},  # type: ignore[dict-item]
+            {"N": True, "E": 13},
         )
     with pytest.raises(ValueError, match="non-negative integer"):
         estimate_dynamic_cuda_workspace(
             bundle,
-            {"N": 5.5, "E": 13},  # type: ignore[dict-item]
+            cast("Any", {"N": 5.5, "E": 13}),
         )
     with pytest.raises(ValueError, match="Missing bound extents"):
         estimate_dynamic_cuda_workspace(bundle, {"N": 5})
@@ -914,7 +914,7 @@ def test_transactional_prepare_release_and_zero_budget_on_mock_program() -> None
 
     prog = CompiledDynamicProgram(
         backend="cuda",
-        lib=None,  # type: ignore[arg-type]
+        lib=cast("Any", None),
         so_path=rt_base.so_path,
         prefix="fake_",
         manifest=rt_base.manifest,
@@ -924,7 +924,7 @@ def test_transactional_prepare_release_and_zero_budget_on_mock_program() -> None
         output_specs={},
         dynamic_axes={},
         symbol_order=("N", "E"),
-        variant_runtimes={"baseline": rt_base, "min_cut": rt_mc},  # type: ignore[arg-type]
+        variant_runtimes=cast("Any", {"baseline": rt_base, "min_cut": rt_mc}),
         deduplicated=False,
     )
 
@@ -932,9 +932,9 @@ def test_transactional_prepare_release_and_zero_budget_on_mock_program() -> None
     with pytest.raises(ValueError, match="Missing bound extents"):
         prog.prepare({"N": 10})
     with pytest.raises(ValueError, match="non-negative integer"):
-        prog.prepare({"N": True, "E": 10})  # type: ignore[dict-item]
+        prog.prepare({"N": True, "E": 10})
     with pytest.raises(ValueError, match="non-negative integer"):
-        prog.prepare({"N": 10.5, "E": 10})  # type: ignore[dict-item]
+        prog.prepare(cast("Any", {"N": 10.5, "E": 10}))
     with pytest.raises(ValueError, match="must be in"):
         prog.prepare({"N": 1 << 63, "E": 10})
     with pytest.raises(ValueError, match=r"in \[0,"):
@@ -1035,6 +1035,7 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
     dev_info = _detect_cuda_device()
     if dev_info is None:
         pytest.skip("CUDA GPU or nvcc unavailable")
+    assert dev_info is not None
     cuda_arch, cc_major, cc_minor = dev_info
     if gemm_precision == "bf16" and (cc_major, cc_minor) < (8, 0):
         pytest.skip(
@@ -1102,8 +1103,10 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
             )
 
         # Also verify min_cut parity against CPU reference at small extent.
+        variant_runtimes = prog._variant_runtimes
+        assert variant_runtimes is not None
         mc_small_est = estimate_dynamic_cuda_workspace(
-            prog._variant_runtimes["min_cut"].manifest,  # type: ignore[index]
+            variant_runtimes["min_cut"].manifest,
             {"N": n_small, "E": e_small},
         )
         out_mc_small = prog.run(
@@ -1131,11 +1134,11 @@ def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
 
         # Probe predicted bytes for both variants at large extent.
         base_est = estimate_dynamic_cuda_workspace(
-            prog._variant_runtimes["baseline"].manifest,  # type: ignore[index]
+            variant_runtimes["baseline"].manifest,
             {"N": n_large, "E": e_large},
         )
         mc_est = estimate_dynamic_cuda_workspace(
-            prog._variant_runtimes["min_cut"].manifest,  # type: ignore[index]
+            variant_runtimes["min_cut"].manifest,
             {"N": n_large, "E": e_large},
         )
         assert mc_est.required_workspace_bytes < base_est.required_workspace_bytes

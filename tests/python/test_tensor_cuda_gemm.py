@@ -80,10 +80,12 @@ def test_non_gemm_einsums_explicitly_keep_the_general_path(
 
 def test_empty_groups_and_bounded_partial_panel_storage() -> None:
     empty = gemm_contract(node_for("ik,kj->ij", {"i": 3, "k": 0, "j": 5}))
+    assert empty is not None
     assert empty.panel_bytes(2, 3, 4) == 0
     with pytest.raises(ValueError, match="outside"):
         empty.matrix_coordinates(0, 0, 0, 0)
     ordinary = gemm_contract(node_for("bik,bkj->bij", {"b": 9, "i": 3, "k": 7, "j": 5}))
+    assert ordinary is not None
     assert ordinary.panel_bytes(2, 3, 4) == 8 * (2 * 4 + 4 * 3 + 2 * 3)
     assert ordinary.panel_bytes(128, 128, 128) == 8 * (3 * 7 + 7 * 5 + 3 * 5)
     with pytest.raises(ValueError, match="positive"):

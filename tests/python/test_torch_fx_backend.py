@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -268,12 +268,13 @@ def test_remat_3bii_protects_mutable_static_arena_lifetime() -> None:
 def test_torch_compile_backend_entry_point_and_options() -> None:
     """Verify the ``torch_dynamo_backends`` entry point and ``torch.compile`` integration."""
     import importlib.metadata
+    import sys
     from pathlib import Path
 
-    try:
+    if sys.version_info >= (3, 11):
         import tomllib
-    except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
-        import tomli as tomllib  # type: ignore[no-redef]
+    else:  # pragma: no cover - Python < 3.11
+        import tomli as tomllib
 
     pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
     cfg = tomllib.loads(pyproject.read_text(encoding="utf-8"))
@@ -768,7 +769,7 @@ def test_lower_fx_requires_grad_and_static_int_metadata() -> None:
             lambda x: x.sum(),
             (pos0,),
             input_names=("coord",),
-            tracing_mode="invalid",  # type: ignore[arg-type]
+            tracing_mode=cast("Any", "invalid"),
         )
     with pytest.raises(ValueError, match="disjoint"):
         lower_fx_to_tensor_ir(
@@ -976,10 +977,14 @@ def test_int64_views_edge_cases_dynamic_symdim_and_native_cpu_dtype(
     assert sym_shapes[out_steps["graph_agg"]][0].factor == 2
 
     # 4. NativeTensorProgram.execute() preserves exact int64 output dtype (> 2^53).
+    from generative_compiler.mlip._symbolic_int import _DeferredIntSlice
+
     tr3 = ArrayApiTracer()
     ei3 = tr3.register_input("ei", (2, 3), dtype="int64")
     with tr3.activate():
-        row1 = tr3._materialize_int64_slice(ei3[1])
+        sliced = ei3[1]
+        assert isinstance(sliced, _DeferredIntSlice)
+        row1 = tr3._materialize_int64_slice(sliced)
     assert row1 is not None
     prog3 = Program({"row1": row1.node})
     native3 = NativeTensorProgram(

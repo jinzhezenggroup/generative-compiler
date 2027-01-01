@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from typing import Any, cast
 
 import pytest
 from generative_compiler.common.cuda_cost_model import (
@@ -16,8 +17,8 @@ from generative_compiler.common.cuda_time_estimator import (
 from generative_compiler.common.gpu_profitability import GpuProfitability
 
 
-def _calibration(**overrides: object) -> CudaTimingCalibration:
-    values: dict[str, object] = {
+def _calibration(**overrides: Any) -> CudaTimingCalibration:
+    values: dict[str, Any] = {
         "device": "synthetic-device",
         "architecture": "sm_120",
         "sm_count": 170,
@@ -200,12 +201,14 @@ def test_work_counts_and_repeated_launches_scale_together() -> None:
         ),
         _calibration(),
     )
+    assert one.estimated_seconds is not None
+    assert one.upper_seconds is not None
     assert repeated.estimated_seconds == pytest.approx(3 * one.estimated_seconds)
     assert repeated.upper_seconds == pytest.approx(3 * one.upper_seconds)
 
 
 def test_underfill_is_monotone_until_saturation() -> None:
-    times = []
+    times: list[float] = []
     for grid in (1, 40, 680, 1020, 1360, 10000):
         cost = static_cuda_cost(
             GpuProfitability(
@@ -222,7 +225,9 @@ def test_underfill_is_monotone_until_saturation() -> None:
             grid_blocks=grid,
             sm_count=170,
         )
-        times.append(estimate_cuda_time(cost, _calibration()).estimated_seconds)
+        est = estimate_cuda_time(cost, _calibration()).estimated_seconds
+        assert est is not None
+        times.append(est)
     assert times == sorted(times, reverse=True)
     assert times[-3:] == pytest.approx([0.00102] * 3)
 
@@ -398,16 +403,16 @@ def test_overflow_stays_unknown_and_payload_is_strict_json(
         {"allow_per_sm_fallback": 1},
     ],
 )
-def test_invalid_estimation_options_fail_closed(kwargs: dict[str, object]) -> None:
+def test_invalid_estimation_options_fail_closed(kwargs: dict[str, Any]) -> None:
     with pytest.raises((TypeError, ValueError)):
         estimate_cuda_time(_cost(), _calibration(), **kwargs)
 
 
 def test_estimator_requires_typed_inputs() -> None:
     with pytest.raises(TypeError, match="StaticCudaCost"):
-        estimate_cuda_time({}, _calibration())
+        estimate_cuda_time(cast("Any", {}), _calibration())
     with pytest.raises(TypeError, match="CudaTimingCalibration"):
-        estimate_cuda_time(_cost(), {})
+        estimate_cuda_time(_cost(), cast("Any", {}))
 
 
 def test_refined_model_accounts_for_crossover_and_fixed_batch_time() -> None:
@@ -442,7 +447,10 @@ def test_refined_model_accounts_for_crossover_and_fixed_batch_time() -> None:
     assert estimate.batch_seconds == 0.03
     payload = estimate.to_payload()
     assert payload["model"] == "roofline-calibrated-overlap.v2"
-    assert payload["calibration"]["schema"].endswith(".v2")
+    calibration_payload = payload["calibration"]
+    assert isinstance(calibration_payload, dict)
+    schema = cast("dict[str, Any]", calibration_payload)["schema"]
+    assert isinstance(schema, str) and schema.endswith(".v2")
     json.dumps(payload, allow_nan=False)
 
 
