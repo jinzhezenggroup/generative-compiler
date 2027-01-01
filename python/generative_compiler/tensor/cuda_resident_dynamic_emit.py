@@ -23952,123 +23952,164 @@ __global__ void __launch_bounds__(256) {kname}(
         and _rb_node_sid >= 0
         and _rb_has_internal_barrier
     )
-    if coalesce_sym is not None and len(eval_dag_ops) > 2:
-        _coal_sym_str: str = coalesce_sym
-        _coal_sid = sym_ids[_coal_sym_str]
-        _coal_slot_bytes = {
-            sl_i: int(bpu_s)
-            for sl_i, (sid_s, bpu_s, _, _) in enumerate(dyn_slot_specs)
-            if sid_s == _coal_sid and int(bpu_s) > 0
-        }
-        if (
-            _rb_eligible
-            and _rb_node_sym is not None
-            and _coal_sym_str != _rb_node_sym
-            and coalesce_symbolic_dag_ops.__module__
-            == "generative_compiler.tensor.cuda_dag_schedule"
-        ):
-            perm = coalesce_for_receiver_bands(
-                eval_dag_ops,
-                coal_syms,
-                coal_kinds,
-                edge_sym=_coal_sym_str,
-                node_sym=_rb_node_sym,
-                is_dst_csr_red=[
-                    cinfo.is_dst_csr_reduction for cinfo in eval_chunk_info
-                ],
-                is_pointwise_node=[
-                    cinfo.is_pointwise_node_op for cinfo in eval_chunk_info
-                ],
-                reads_dst_only_node=[
-                    cinfo.reads_dst_only_node_slots for cinfo in eval_chunk_info
-                ],
-                reads_non_dst_node=[
-                    cinfo.reads_non_dst_node_slots for cinfo in eval_chunk_info
-                ],
-                slot_bytes=_coal_slot_bytes,
-                pinned_slots=pinned_full_slots,
-            )
-        else:
-            perm = coalesce_symbolic_dag_ops(
-                eval_dag_ops,
-                coal_syms,
-                coal_kinds,
-                target_sym=_coal_sym_str,
-                slot_bytes=_coal_slot_bytes,
-                pinned_slots=pinned_full_slots,
-            )
-        if perm != list(range(len(eval_dag_ops))):
-            eval_stmts = [eval_stmts[k] for k in perm]
-            eval_chunk_info = [eval_chunk_info[k] for k in perm]
-            eval_dag_ops = remap_reordered_dag_ops(eval_dag_ops, perm)
-
-    # 7a. Symbolic-axis chunked/tiled L2-resident streaming:
-    #     Automatically detects maximal contiguous runs of S-chunkable ops whose
-    #     strictly segment-local S-slots exceed L2 cache on large extents (S > S_CHUNK).
-    #     Caps those segment-local slots to min(S, S_CHUNK) in cuda_prepare and tiles
-    #     execution over [0, S) in S_CHUNK-sized chunks so transient intermediates stay
-    #     hot in L2 cache and peak VRAM drops sharply, with zero overhead when S <= S_CHUNK.
-
-    # Record the [first_op, last_op] span of every dynamic slot across eval_dag_ops
-    # and unconditionally normalize eval_step_ranges + dyn_slot_specs to op-index
-    # coordinates so cross-chunk liveness extension and 4-stream DAG lifetime
-    # extension always operate in the exact same coordinate system (even when
-    # coalesce_symbolic_dag_ops returns the identity permutation).
-    slot_op_first: dict[int, int] = {}
-    slot_op_last: dict[int, int] = {}
-    for op_i, op_item in enumerate(eval_dag_ops):
-        for sl in (*op_item.reads, *op_item.writes):
-            if isinstance(sl, int):
-                if sl not in slot_op_first:
-                    slot_op_first[sl] = op_i
-                slot_op_last[sl] = op_i
-    if eval_dag_ops:
-        n_ops_norm = len(eval_dag_ops)
-        eval_step_ranges = [(op_i, op_i) for op_i in range(n_ops_norm)]
-        for sl_i, (sid_s, bpu_s, _, _) in enumerate(dyn_slot_specs):
-            if sl_i in pinned_full_slots:
-                dyn_slot_specs[sl_i] = (sid_s, bpu_s, 0, n_ops_norm)
-            elif sl_i not in slot_op_first:
-                dyn_slot_specs[sl_i] = (sid_s, 0, 0, 0)
-            else:
-                nf = slot_op_first[sl_i]
-                nl = slot_op_last[sl_i]
-                dyn_slot_specs[sl_i] = (sid_s, bpu_s, nf, nl)
-
-    best_chunk_sym: str | None = None
-    best_chunk_segs: list[tuple[int, int, set[int], int]] = []
-    best_chunk_total_bpu = 0
+    _can_rb_coalesce = (
+        coalesce_sym is not None
+        and len(eval_dag_ops) > 2
+        and _rb_eligible
+        and _rb_node_sym is not None
+        and coalesce_sym != _rb_node_sym
+        and coalesce_symbolic_dag_ops.__module__
+        == "generative_compiler.tensor.cuda_dag_schedule"
+    )
+    _orig_eval_stmts = list(eval_stmts)
+    _orig_eval_chunk_info = list(eval_chunk_info)
+    _orig_eval_dag_ops = list(eval_dag_ops)
+    _orig_dyn_slot_specs = list(dyn_slot_specs)
     _min_seg_bpu = 256 if use_lowp_gemm else 512
-    post_chunk_syms = [cinfo.chunk_sym for cinfo in eval_chunk_info]
-    post_chunk_kinds = [cinfo.chunk_kind for cinfo in eval_chunk_info]
-    for cand_sym in sym_order:
-        cand_sid = sym_ids[cand_sym]
-        segs_c = select_chunked_segments(
-            eval_dag_ops,
-            post_chunk_syms,
-            post_chunk_kinds,
-            target_sym=cand_sym,
-            target_sid=cand_sid,
-            dyn_slot_specs=dyn_slot_specs,
-            pinned_full_slots=pinned_full_slots,
-            slot_op_first=slot_op_first,
-            slot_op_last=slot_op_last,
-            min_seg_bpu=_min_seg_bpu,
+
+    def _run_coalesce_and_chunk(
+        use_rb_coalesce: bool,
+    ) -> tuple[
+        list[str],
+        list[EvalChunkInfo],
+        list[DagOp],
+        list[tuple[int, int, int, int]],
+        list[tuple[int, int]],
+        dict[int, int],
+        dict[int, int],
+        str | None,
+        list[tuple[int, int, set[int], int]],
+        list[str | None],
+        list[str],
+    ]:
+        cur_stmts = list(_orig_eval_stmts)
+        cur_cinfo = list(_orig_eval_chunk_info)
+        cur_ops = list(_orig_eval_dag_ops)
+        cur_specs = list(_orig_dyn_slot_specs)
+        cur_ranges = list(eval_step_ranges)
+        if coalesce_sym is not None and len(cur_ops) > 2:
+            _coal_sym_str: str = coalesce_sym
+            _coal_sid = sym_ids[_coal_sym_str]
+            _coal_slot_bytes = {
+                sl_i: int(bpu_s)
+                for sl_i, (sid_s, bpu_s, _, _) in enumerate(cur_specs)
+                if sid_s == _coal_sid and int(bpu_s) > 0
+            }
+            if use_rb_coalesce and _rb_node_sym is not None:
+                perm = coalesce_for_receiver_bands(
+                    cur_ops,
+                    coal_syms,
+                    coal_kinds,
+                    edge_sym=_coal_sym_str,
+                    node_sym=_rb_node_sym,
+                    is_dst_csr_red=[cinfo.is_dst_csr_reduction for cinfo in cur_cinfo],
+                    is_pointwise_node=[
+                        cinfo.is_pointwise_node_op for cinfo in cur_cinfo
+                    ],
+                    reads_dst_only_node=[
+                        cinfo.reads_dst_only_node_slots for cinfo in cur_cinfo
+                    ],
+                    reads_non_dst_node=[
+                        cinfo.reads_non_dst_node_slots for cinfo in cur_cinfo
+                    ],
+                    slot_bytes=_coal_slot_bytes,
+                    pinned_slots=pinned_full_slots,
+                )
+            else:
+                perm = coalesce_symbolic_dag_ops(
+                    cur_ops,
+                    coal_syms,
+                    coal_kinds,
+                    target_sym=_coal_sym_str,
+                    slot_bytes=_coal_slot_bytes,
+                    pinned_slots=pinned_full_slots,
+                )
+            if perm != list(range(len(cur_ops))):
+                cur_stmts = [cur_stmts[k] for k in perm]
+                cur_cinfo = [cur_cinfo[k] for k in perm]
+                cur_ops = remap_reordered_dag_ops(cur_ops, perm)
+
+        # Record [first_op, last_op] span of every dynamic slot across cur_ops
+        # and normalize eval_step_ranges + dyn_slot_specs to op-index coordinates.
+        s_first: dict[int, int] = {}
+        s_last: dict[int, int] = {}
+        for op_i, op_item in enumerate(cur_ops):
+            for sl in (*op_item.reads, *op_item.writes):
+                if isinstance(sl, int):
+                    if sl not in s_first:
+                        s_first[sl] = op_i
+                    s_last[sl] = op_i
+        if cur_ops:
+            n_ops_norm = len(cur_ops)
+            cur_ranges = [(op_i, op_i) for op_i in range(n_ops_norm)]
+            for sl_i, (sid_s, bpu_s, _, _) in enumerate(cur_specs):
+                if sl_i in pinned_full_slots:
+                    cur_specs[sl_i] = (sid_s, bpu_s, 0, n_ops_norm)
+                elif sl_i not in s_first:
+                    cur_specs[sl_i] = (sid_s, 0, 0, 0)
+                else:
+                    cur_specs[sl_i] = (sid_s, bpu_s, s_first[sl_i], s_last[sl_i])
+
+        b_sym: str | None = None
+        b_segs: list[tuple[int, int, set[int], int]] = []
+        b_total_bpu = 0
+        p_syms = [cinfo.chunk_sym for cinfo in cur_cinfo]
+        p_kinds = [cinfo.chunk_kind for cinfo in cur_cinfo]
+        for cand_sym in sym_order:
+            cand_sid = sym_ids[cand_sym]
+            segs_c = select_chunked_segments(
+                cur_ops,
+                p_syms,
+                p_kinds,
+                target_sym=cand_sym,
+                target_sid=cand_sid,
+                dyn_slot_specs=cur_specs,
+                pinned_full_slots=pinned_full_slots,
+                slot_op_first=s_first,
+                slot_op_last=s_last,
+                min_seg_bpu=_min_seg_bpu,
+            )
+            sym_card_weight = max(1, int(trace_extents.get(cand_sym, 1))) * (
+                1 if cand_sym in _idx_target_syms else 64
+            )
+            tot_bpu_c = sum(x[3] for x in segs_c) * sym_card_weight
+            if tot_bpu_c > b_total_bpu:
+                b_total_bpu = tot_bpu_c
+                b_sym = cand_sym
+                b_segs = segs_c
+        return (
+            cur_stmts,
+            cur_cinfo,
+            cur_ops,
+            cur_specs,
+            cur_ranges,
+            s_first,
+            s_last,
+            b_sym,
+            b_segs,
+            p_syms,
+            p_kinds,
         )
-        # High-cardinality source symbols (not gather/scatter index targets) dominate
-        # memory traffic in graph/sparse/batched workloads; weight them accordingly.
-        sym_card_weight = max(1, int(trace_extents.get(cand_sym, 1))) * (
-            1 if cand_sym in _idx_target_syms else 64
-        )
-        tot_bpu_c = sum(x[3] for x in segs_c) * sym_card_weight
-        if tot_bpu_c > best_chunk_total_bpu:
-            best_chunk_total_bpu = tot_bpu_c
-            best_chunk_sym = cand_sym
-            best_chunk_segs = segs_c
+
+    (
+        eval_stmts,
+        eval_chunk_info,
+        eval_dag_ops,
+        dyn_slot_specs,
+        eval_step_ranges,
+        slot_op_first,
+        slot_op_last,
+        best_chunk_sym,
+        best_chunk_segs,
+        post_chunk_syms,
+        post_chunk_kinds,
+    ) = _run_coalesce_and_chunk(use_rb_coalesce=_can_rb_coalesce)
 
     # Upgrade to Receiver-Band L2-Resident segments whenever CSR-backed dst_idx
-    # reductions are present and macro-tile is enabled (collapsing intra-hop
-    # runtime_indexed_max / segmented-softmax barriers into unified band loops).
+    # reductions are present, macro-tile is enabled, and the target profitability
+    # gate accepts at least one receiver-band segment. If no receiver-band segment
+    # is selected after receiver-band coalescing, revert to standard symbolic DAG
+    # coalescing so standard E-chunking never pays a rejected reordering penalty.
     receiver_band_segs: list[ReceiverBandSegment] | None = None
     _rb_candidate_sym = (
         best_chunk_sym
@@ -24115,6 +24156,20 @@ __global__ void __launch_bounds__(256) {kname}(
             best_chunk_segs = [
                 (s.seg_lo, s.seg_hi, set(s.local_slots), s.local_bpu) for s in rb_cand
             ]
+    if _can_rb_coalesce and receiver_band_segs is None:
+        (
+            eval_stmts,
+            eval_chunk_info,
+            eval_dag_ops,
+            dyn_slot_specs,
+            eval_step_ranges,
+            slot_op_first,
+            slot_op_last,
+            best_chunk_sym,
+            best_chunk_segs,
+            post_chunk_syms,
+            post_chunk_kinds,
+        ) = _run_coalesce_and_chunk(use_rb_coalesce=False)
 
     chunk_slot_caps: dict[int, int] = {}
     chunk_size = 0

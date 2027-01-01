@@ -797,3 +797,43 @@ def test_receiver_band_gpu_execution_sorted_unsorted_and_fallback(
     finally:
         ref_mod.close()
         mt_mod.close()
+
+
+def test_rejected_receiver_bands_fallback_to_standard_coalescing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When select_receiver_band_segments rejects all segments, emitter reverts to standard coalescing."""
+    import generative_compiler.tensor.cuda_resident_dynamic_emit as dyn_emit
+
+    prog, dyn_axes, sym_order, idx_targets, weights = _build_multihop_softmax_graph()
+    # Baseline with macro_tile disabled (standard symbolic DAG coalescing).
+    b_off = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        weight_feeds=weights,
+        index_target_symbols=idx_targets,
+        gemm_precision="bf16",
+        target="sm_120",
+        enable_macro_tile=False,
+    )
+    # Macro-tile enabled, but profitability gate rejects all receiver bands.
+    monkeypatch.setattr(dyn_emit, "select_receiver_band_segments", lambda *a, **kw: [])
+    b_rej = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        weight_feeds=weights,
+        index_target_symbols=idx_targets,
+        gemm_precision="bf16",
+        target="sm_120",
+        enable_macro_tile=True,
+    )
+    assert b_rej.manifest["macro_tile_receiver_band_segments"] == 0
+    assert b_rej.manifest["chunked_segments"] == b_off.manifest["chunked_segments"]
+    assert (
+        b_rej.manifest["chunked_capped_slots"] == b_off.manifest["chunked_capped_slots"]
+    )
+    assert b_rej.manifest["chunk_size"] == b_off.manifest["chunk_size"]
