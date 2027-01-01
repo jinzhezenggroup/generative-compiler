@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
-from generative_compiler.array_api.array import SymbolicArray
 from generative_compiler.mlip import (
     ArrayApiTracer,
     TracedMlipProgram,
@@ -35,6 +34,11 @@ from generative_compiler.tensor.ir import (
     sqrt,
 )
 from generative_compiler.tensor.native_jit import compile_and_load
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 def _make_training_tracer(

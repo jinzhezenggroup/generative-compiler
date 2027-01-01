@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 from generative_compiler.tensor import execute
 from generative_compiler.torch_fx import trace_torch_edge_mlip
 
+if TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+
 torch = pytest.importorskip("torch")
 
 
-def _eval_traced(traced, ev_np, dst_np, src_np, typ_np):
+def _eval_traced(
+    traced: TracedMlipProgram,
+    ev_np: np.ndarray,
+    dst_np: np.ndarray,
+    src_np: np.ndarray,
+    typ_np: np.ndarray,
+) -> tuple[float, np.ndarray, np.ndarray]:
     feeds = dict(traced.weight_feeds)
     feeds.update(
         {
@@ -139,7 +150,12 @@ def test_trace_torch_edge_mlip_real_mace_parity() -> None:
 
     eye_sp = torch.eye(2, dtype=torch.float32)
 
-    def _mace_edge_fn(edge_vec, dst_idx, src_idx, dst_type):
+    def _mace_edge_fn(
+        edge_vec: torch.Tensor,
+        dst_idx: torch.Tensor,
+        src_idx: torch.Tensor,
+        dst_type: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         node_attrs = eye_sp[dst_type]
         edge_index = torch.stack([src_idx, dst_idx], dim=0)
         lengths = torch.linalg.vector_norm(edge_vec, dim=-1, keepdim=True)
@@ -197,7 +213,12 @@ def test_trace_torch_edge_mlip_real_mace_parity() -> None:
 
 
 def test_edge_gradient_respects_detach() -> None:
-    def model(edge_vec, dst_idx, src_idx, dst_type):
+    def model(
+        edge_vec: torch.Tensor,
+        dst_idx: torch.Tensor,
+        src_idx: torch.Tensor,
+        dst_type: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         term = (edge_vec * edge_vec.detach()).sum(dim=-1)
         atom = torch.zeros_like(dst_type, dtype=edge_vec.dtype).index_add(
             0, dst_idx, term

@@ -391,9 +391,9 @@ class JaxprLowerer:
         from jax.extend.core import Literal
 
         env: dict[typing.Any, typing.Any] = {}
-        for var, cval in zip(jaxpr.constvars, consts):
+        for var, cval in zip(jaxpr.constvars, consts, strict=True):
             env[var] = self._const_to_value(cval)
-        for var, aval in zip(jaxpr.invars, args):
+        for var, aval in zip(jaxpr.invars, args, strict=True):
             env[var] = aval
 
         def _read(atom: typing.Any) -> typing.Any:
@@ -406,7 +406,7 @@ class JaxprLowerer:
             outvals = self._eval_eqn(eqn, invals)
             if not eqn.primitive.multiple_results:
                 outvals = [outvals]
-            for var, val in zip(eqn.outvars, outvals):
+            for var, val in zip(eqn.outvars, outvals, strict=True):
                 env[var] = val
 
         return [_read(v) for v in jaxpr.outvars]
@@ -630,7 +630,7 @@ class JaxprLowerer:
                 # Map original operand axes to current axes as we collapse static slices.
                 axis_map = list(range(op_s.ndim))
                 dyn_axes: list[tuple[int, typing.Any]] = []
-                for orig_ax, col in zip(dnums.start_index_map, cols):
+                for orig_ax, col in zip(dnums.start_index_map, cols, strict=True):
                     c_col = self._get_const(col)
                     cur_ax = axis_map.index(orig_ax)
                     if id(col) in self._const_scalar_fill:
@@ -674,7 +674,7 @@ class JaxprLowerer:
         if c_idx is not None and c_idx.size == len(dnums.start_index_map):
             flat_starts = [int(v) for v in c_idx.reshape(-1)]
             starts = [0] * op_s.ndim
-            for dim, s_val in zip(dnums.start_index_map, flat_starts):
+            for dim, s_val in zip(dnums.start_index_map, flat_starts, strict=True):
                 starts[dim] = s_val
             slices = tuple(
                 slice(starts[d], starts[d] + slice_sizes[d]) for d in range(op_s.ndim)
@@ -1429,10 +1429,16 @@ class JaxprLowerer:
             )
             ca = self._get_const(invals[0])
             if ca is not None:
-                sl = tuple(slice(a, b, s) for a, b, s in zip(starts, limits, strides_t))
+                sl = tuple(
+                    slice(a, b, s)
+                    for a, b, s in zip(starts, limits, strides_t, strict=True)
+                )
                 return self._const_to_value(ca[sl].copy())
             x = _ensure_sym(tr, invals[0])
-            sl = tuple(slice(a, b, s) for a, b, s in zip(starts, limits, strides_t))
+            sl = tuple(
+                slice(a, b, s)
+                for a, b, s in zip(starts, limits, strides_t, strict=True)
+            )
             return x[sl]
 
         if name == "rev":

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from generative_compiler.mlip.amber_codegen import (
@@ -10,6 +10,9 @@ from generative_compiler.mlip.amber_codegen import (
     main,
     render_amber_cuda_headers,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_render_and_generate_amber_cuda_headers_roundtrip_and_drift(

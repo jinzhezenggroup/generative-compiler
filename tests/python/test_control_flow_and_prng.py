@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from generative_compiler.array_api import namespace as xp
@@ -37,6 +37,9 @@ from generative_compiler.tensor import (
     vjp_scan,
     vjp_while,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_philox_prng_cross_backend_parity_and_mc_aad(tmp_path: Path) -> None:

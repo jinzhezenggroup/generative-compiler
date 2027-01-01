@@ -10,6 +10,7 @@ multi-stream ``cuda_dag_schedule``) without introducing new IR primitives.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import typing
 from dataclasses import dataclass
@@ -1910,10 +1911,8 @@ class CompiledResidentMlipMd:
         self.compiled_while.close()
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 def compile_resident_mlip_md_graph(

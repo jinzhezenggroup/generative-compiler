@@ -22,6 +22,7 @@ and TensorIR automatic differentiation to deliver:
 
 from __future__ import annotations
 
+import contextlib
 import math
 import typing
 from dataclasses import dataclass
@@ -456,10 +457,8 @@ class CompiledPmeReciprocal:
         self._fft_inv.close()
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 def compile_pme_reciprocal(

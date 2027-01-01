@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import logging
 import math
 import os
 import time
@@ -60,7 +61,9 @@ from .precision import (
     lower_precision,
 )
 from .program import Program
-from .types import TensorSpec
+
+if typing.TYPE_CHECKING:
+    from .types import TensorSpec
 
 PRECISION_SEARCH_SCHEMA = "generativeqc.tensor.precision-search.v1"
 PRECISION_CACHE_SCHEMA = "generativeqc.tensor.precision-qualification-cache.v1"
@@ -1828,7 +1831,7 @@ def _evaluate_program_endpoints_simulated(
             try:
                 raw = np.asarray(
                     _evaluate(
-                        typing.cast(Node, proxy),
+                        typing.cast("Node", proxy),
                         rounded_ops,
                         feed,
                         accum_dtype,
@@ -2017,7 +2020,7 @@ def _simulate_vjp(
                 else:
                     contributions = list(
                         _vjp_node(
-                            typing.cast(Node, proxy),
+                            typing.cast("Node", proxy),
                             rounded_ops,
                             rounded_bar,
                             tuple(child in relevant for child in node.inputs),
@@ -2141,7 +2144,7 @@ def _simulate_jvp(
                     raw = np.where(rounded_ops[0], *rounded_tans)
                 else:
                     raw = np.asarray(
-                        _jvp_node(typing.cast(Node, proxy), rounded_ops, rounded_tans)
+                        _jvp_node(typing.cast("Node", proxy), rounded_ops, rounded_tans)
                     )
             except (FloatingPointError, OverflowError, ValueError) as exc:
                 raise _CandidateFailure(
@@ -2549,7 +2552,12 @@ def _analyze_regions_on_calibration(
                         {out_name: np.ones(out_spec.shape, dtype=np.float64)},
                         selected=None,
                     )
-                except Exception:
+                except Exception as exc:
+                    logging.getLogger(__name__).debug(
+                        "Skipping VJP sensitivity estimate for output %r: %s",
+                        out_name,
+                        exc,
+                    )
                     continue
                 for orig_n in orig_nodes:
                     n_name = names[orig_n]

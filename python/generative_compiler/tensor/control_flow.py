@@ -32,10 +32,11 @@ from .interpreter import execute
 from .ir import input_tensor
 from .native_jit import CompiledDynamicProgram, compile_and_load
 from .optimize import optimize
-from .program import Program
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from .program import Program
 
 
 def _enable_diff(program: Program, names: typing.AbstractSet[str]) -> Program:

@@ -492,7 +492,7 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
         assert (
             tr._materialize_int64_slice(
                 typing.cast(
-                    _DeferredIntSlice, tr._int_getitem(tr._int_getitem(i3d, 0), 0)
+                    "_DeferredIntSlice", tr._int_getitem(tr._int_getitem(i3d, 0), 0)
                 )
             )
             is not None
@@ -505,7 +505,7 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
         )
         assert (
             tr._materialize_int64_slice(
-                typing.cast(_DeferredIntSlice, tr._int_getitem(i2d, (Ellipsis, 0)))
+                typing.cast("_DeferredIntSlice", tr._int_getitem(i2d, (Ellipsis, 0)))
             )
             is not None
         )
@@ -517,7 +517,7 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
         )
         assert (
             tr._materialize_int64_slice(
-                typing.cast(_DeferredIntSlice, tr._int_getitem(i2d, -1))
+                typing.cast("_DeferredIntSlice", tr._int_getitem(i2d, -1))
             )
             is not None
         )
@@ -546,7 +546,7 @@ def test_array_api_tracer_asarray_astype_isdtype_where_and_take() -> None:
         assert (
             tr._materialize_int64_slice(
                 typing.cast(
-                    _DeferredIntSlice,
+                    "_DeferredIntSlice",
                     tr._int_getitem(i2d, (slice(None), slice(None, None, 2))),
                 )
             )

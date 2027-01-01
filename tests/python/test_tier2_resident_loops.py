@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from generative_compiler.tensor import (
@@ -26,6 +26,9 @@ from generative_compiler.tensor import (
     reduce_sum,
     sin,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_tier2_cpu_resident_scan_multi_carry_swap_and_xs_ys(tmp_path: Path) -> None:

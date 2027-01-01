@@ -6,6 +6,7 @@ import math
 import sys
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -50,8 +51,13 @@ from generative_compiler.tensor.cpu import (
     describe_cpu_compilation,
 )
 
+if TYPE_CHECKING:
+    from generative_compiler.tensor import Node
 
-def _scalar_input(name: str, *, dtype: str = "float64", differentiable: bool = True):
+
+def _scalar_input(
+    name: str, *, dtype: str = "float64", differentiable: bool = True
+) -> Node:
     return input_tensor(
         name, TensorSpec((), dtype=dtype, role="input", differentiable=differentiable)
     )

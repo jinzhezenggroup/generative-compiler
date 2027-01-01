@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import math
 import typing
 from dataclasses import dataclass
@@ -12,6 +11,8 @@ import numpy as np
 from generative_compiler.array_api.array import SymbolicArray
 
 if typing.TYPE_CHECKING:
+    import builtins
+
     from .array_api_trace import ArrayApiTracer
 
 

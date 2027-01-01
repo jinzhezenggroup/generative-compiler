@@ -19,10 +19,10 @@ tuple of axes, all three NumPy/PyTorch/Array-API normalization modes
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import math
-import os
 import shutil
 import threading
 import typing
@@ -42,6 +42,7 @@ from .native_jit import (
 )
 
 if typing.TYPE_CHECKING:
+    import os
     from collections.abc import Sequence
 
 
@@ -540,10 +541,8 @@ class CompiledNativeFFT:
                 self._ctx = None
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 def compile_native_fft(

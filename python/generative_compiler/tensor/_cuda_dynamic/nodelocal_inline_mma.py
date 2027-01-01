@@ -18,8 +18,10 @@ from __future__ import annotations
 import dataclasses
 import typing
 
-from ...common.cuda_target import CudaTargetInfo
 from ..dynamic_symbolic import SymDim, _sym_product
+
+if typing.TYPE_CHECKING:
+    from ...common.cuda_target import CudaTargetInfo
 
 
 @dataclasses.dataclass(frozen=True)

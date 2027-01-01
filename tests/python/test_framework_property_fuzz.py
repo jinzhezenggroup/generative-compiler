@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import importlib.util
 import typing
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -29,6 +28,9 @@ from framework import (
 from generative_compiler.tensor import Program, execute, optimize, transpose_program
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+
+if typing.TYPE_CHECKING:
+    from pathlib import Path
 
 _FUZZ_SETTINGS = settings(
     max_examples=20,

@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 import re
 import typing
-from pathlib import Path
 
 import numpy as np
 
@@ -26,13 +25,17 @@ from ..mlip.export_common import (
     pick_distinct_prime,
     validate_edge_mlip_config,
 )
-from ..mlip.spec import MlipModelSpec
 from .archive import (
     Pt2Archive,
     Pt2Node,
     load_pt2_archive,
     pt2_scalar_type_to_ir_str,
 )
+
+if typing.TYPE_CHECKING:
+    from pathlib import Path
+
+    from ..mlip.spec import MlipModelSpec
 
 CustomOpHandler = typing.Callable[
     ["Pt2Lowerer", Pt2Node, list[typing.Any], dict[str, typing.Any]],

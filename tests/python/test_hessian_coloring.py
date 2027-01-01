@@ -703,7 +703,14 @@ def test_multilayer_gnn_wider_four_hop_support_and_exact_gradients() -> None:
     w2_t = torch.randn(hidden, hidden, dtype=torch.float64) * 0.4
     w3_t = torch.randn(hidden, 1, dtype=torch.float64) * 0.4
 
-    def gnn2_softplus_energy(r, s_idx, d_idx, w1_, w2_, w3_):
+    def gnn2_softplus_energy(
+        r: torch.Tensor,
+        s_idx: torch.Tensor,
+        d_idx: torch.Tensor,
+        w1_: torch.Tensor,
+        w2_: torch.Tensor,
+        w3_: torch.Tensor,
+    ) -> torch.Tensor:
         dr = r[d_idx] - r[s_idx]
         r2 = (dr * dr).sum(dim=-1, keepdim=True)
         m1 = F.silu(r2 @ w1_)
@@ -713,7 +720,14 @@ def test_multilayer_gnn_wider_four_hop_support_and_exact_gradients() -> None:
         h2 = torch.zeros(n_atoms, hidden, dtype=r.dtype).index_add(0, d_idx, m2)
         return (torch.sigmoid(h2) @ w3_).sum()
 
-    def gnn2_energy(r, s_idx, d_idx, w1_, w2_, w3_):
+    def gnn2_energy(
+        r: torch.Tensor,
+        s_idx: torch.Tensor,
+        d_idx: torch.Tensor,
+        w1_: torch.Tensor,
+        w2_: torch.Tensor,
+        w3_: torch.Tensor,
+    ) -> torch.Tensor:
         dr = r[d_idx] - r[s_idx]
         r2 = (dr * dr).sum(dim=-1, keepdim=True)
         m1 = F.silu(r2 @ w1_)
@@ -1115,7 +1129,9 @@ def test_no_compression_saving_fallback_and_torch_fx_chain_parity() -> None:
     coord_t = torch.randn(n_atoms, 3, dtype=torch.float64, requires_grad=True)
     w_t = torch.randn(n_atoms, dtype=torch.float64, requires_grad=True)
 
-    def chain_energy(r, s_idx, d_idx, w_):
+    def chain_energy(
+        r: torch.Tensor, s_idx: torch.Tensor, d_idx: torch.Tensor, w_: torch.Tensor
+    ) -> torch.Tensor:
         dr = r[d_idx] - r[s_idx]
         r2 = (dr * dr).sum(dim=-1)
         s = torch.zeros(n_atoms, dtype=r.dtype).index_add(0, d_idx, r2)

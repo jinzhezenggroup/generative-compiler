@@ -14,6 +14,7 @@ This unlocks zero-host-overhead multi-step execution for:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import os
@@ -1066,10 +1067,8 @@ class CompiledResidentScan:
                 self._ctx = None
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 class CompiledResidentWhile:
@@ -1346,10 +1345,8 @@ class CompiledResidentWhile:
                 self._body_ctx = None
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 def compile_resident_scan(

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 from generative_compiler import rules
 from generative_compiler.array_api import namespace as xp
-from generative_compiler.array_api.array import SymbolicArray
 from generative_compiler.mlip import ArrayApiTracer
 from generative_compiler.mlip import (
     _prune_ad_zero_branches as mlip_prune_ad_zero_branches,
@@ -49,6 +49,11 @@ from generative_compiler.tensor.cuda_panel_adjoint_tile import (
     emit_panel_adjoint_tile_support,
 )
 from generative_compiler.tensor.native_jit import _find_nvcc, compile_and_load
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 def _has_real_cuda_gpu() -> bool:
@@ -329,7 +334,7 @@ def test_fus008_generalized_mlp_activations_cuda_codegen(
 def test_fus008_generalized_mlp_activations_gpu_parity(
     activations: tuple[str, ...],
     n_eval: int,
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     """Verify real-GPU numerical parity (forward + backward) for generalized FUS008 activations."""
     prog, weights, dyn_axes = _build_mlp_fwd_bwd_program(

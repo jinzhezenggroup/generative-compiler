@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import time
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -38,6 +39,13 @@ from generative_compiler.tensor.native_jit import _cuda_extern_c_shim, _find_nvc
 from generative_compiler.tensor.program import Program
 from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.tensor.cuda_workspace_budget import (
+        DynamicCudaVariantSelection,
+    )
+
 
 def _sp(name: str, size: int) -> IndexSpace:
     return IndexSpace(name, "batch", size)
@@ -50,7 +58,7 @@ def _build_five_layer_mincut_fixture(
     c_dim: int = 64,
     w_dim: int = 16,
     extra_weight_dim: int = 0,
-):
+) -> tuple[Program, dict[str, dict[int, str]], tuple[str, str], dict[str, str]]:
     """Build the 5-layer E->N->E min-cut AD fixture from test_dynamic_cuda_general_passes."""
     n_sp = _sp("n", n_trace)
     e_sp = _sp("e", e_trace)
@@ -1021,7 +1029,7 @@ def test_transactional_prepare_release_and_zero_budget_on_mock_program() -> None
 @pytest.mark.parametrize("gemm_precision", ["fp32", "bf16"])
 def test_gpu_dual_variant_workspace_budget_parity_allocation_and_latency(
     gemm_precision: str,
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     """End-to-end real GPU test: exact parity, exact device workspace match, switching & latency."""
     dev_info = _detect_cuda_device()
@@ -1245,7 +1253,7 @@ def test_variant_selector_fast_path_skips_reestimation_and_invalidates_cleanly(
     calls = 0
     orig_select = wb_mod.select_dynamic_cuda_variant
 
-    def _counting_select(*args, **kwargs):
+    def _counting_select(*args: Any, **kwargs: Any) -> DynamicCudaVariantSelection:
         nonlocal calls
         calls += 1
         return orig_select(*args, **kwargs)

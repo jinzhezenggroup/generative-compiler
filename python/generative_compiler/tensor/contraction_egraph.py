@@ -807,8 +807,8 @@ class ContractionEGraph:
         self._parents_map[cid] = []
         new_parents: dict[tuple[_ENode, tuple[typing.Any, ...]], int] = {}
 
-        for p_node, p_class in old_parents:
-            p_class = self.find(p_class)
+        for p_node, raw_p_class in old_parents:
+            p_class = self.find(raw_p_class)
             if p_class not in self._eclasses:
                 continue
             p_meta = self._meta[p_class]
@@ -2124,8 +2124,8 @@ def _root_reach_counts(
                 continue
             seen.add(cid)
             for en in _representative_enodes(egraph, cid):
-                for ch in en.children_ids():
-                    ch = egraph.find(ch)
+                for raw_ch in en.children_ids():
+                    ch = egraph.find(raw_ch)
                     if ch not in seen:
                         stack.append(ch)
         for cid in seen:
@@ -2233,8 +2233,8 @@ def _extract_joint_dags_bnb(
             seen.add(curr)
             en_c = chosen.get(curr)
             if en_c is not None:
-                for nxt in en_c.children_ids():
-                    nxt = egraph.find(nxt)
+                for raw_nxt in en_c.children_ids():
+                    nxt = egraph.find(raw_nxt)
                     if nxt == start_cid or nxt in chosen:
                         stack.append(nxt)
         return False
@@ -2586,7 +2586,8 @@ def _select_and_build_result(
     evaluated: list[
         tuple[int, str, Program, int, tuple[str, ...], CandidateCostBreakdown]
     ] = []
-    for idx, label, prog, dup_cnt, rules, cost in prelim:
+    for idx, label, prog, dup_cnt, rules, prelim_cost in prelim:
+        cost = prelim_cost
         if idx in shortlist_indices and policy.use_schedule_estimator:
             cost = _evaluate_candidate_cost(
                 prog,

@@ -16804,10 +16804,10 @@ __global__ void __launch_bounds__(256) {kname}(
                             gemm_pre_zero = f"  cudaMemsetAsync({c_ptr}, 0, {tot_c_chk}ULL * sizeof({g_cty}), stream);"
                     # Strip per-chunk zeroing and switch to accumulation (write_direct=0 / beta=1).
                     c_lines_dk: list[str] = []
-                    for ln_dk in gemm_stmt.splitlines():
-                        if f"cudaMemsetAsync({c_ptr}," in ln_dk:
+                    for raw_ln_dk in gemm_stmt.splitlines():
+                        if f"cudaMemsetAsync({c_ptr}," in raw_ln_dk:
                             continue
-                        ln_dk = ln_dk.replace("(split_k == 1 ? 1 : 0)", "0")
+                        ln_dk = raw_ln_dk.replace("(split_k == 1 ? 1 : 0)", "0")
                         ln_dk = ln_dk.replace("beta = 0.0f;", "beta = 1.0f;")
                         ln_dk = ln_dk.replace("beta = 0.0;", "beta = 1.0;")
                         c_lines_dk.append(ln_dk)

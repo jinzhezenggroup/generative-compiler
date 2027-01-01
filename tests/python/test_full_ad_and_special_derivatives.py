@@ -5,6 +5,7 @@ automatic special derivative recognition (SAD001--SAD013).
 from __future__ import annotations
 
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -45,8 +46,13 @@ from generative_compiler.tensor import (
     where,
 )
 
+if TYPE_CHECKING:
+    from generative_compiler.tensor import Node
 
-def _vec(name: str, n: int, *, dtype: str = "float64", differentiable: bool = True):
+
+def _vec(
+    name: str, n: int, *, dtype: str = "float64", differentiable: bool = True
+) -> Node:
     return input_tensor(
         name,
         TensorSpec(

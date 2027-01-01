@@ -28,8 +28,15 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip.spec import EdgeGraphInputs
 from generative_compiler.mlip.spec import trace_edge_mlip
 from generative_compiler.tensor import (
     Index,
@@ -43,7 +50,7 @@ from generative_compiler.tensor import (
 )
 
 
-def _time_iters(fn, n_warm: int, n_iters: int) -> dict[str, float]:
+def _time_iters(fn: Callable[[], Any], n_warm: int, n_iters: int) -> dict[str, float]:
     t0 = time.perf_counter()
     fn()
     first_ms = (time.perf_counter() - t0) * 1e3
@@ -140,7 +147,7 @@ def bench_dynamic_mlip(
     evec = rng.uniform(-2.0, 2.0, (n_edges, 3)).astype(np.float32)
     dst_idx = np.repeat(np.arange(n_atoms, dtype=np.int64), avg_deg)
 
-    def morse_graph(g):
+    def morse_graph(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(r2 + 1e-12)
@@ -329,7 +336,7 @@ def bench_jax_jaxpr_lowering(
     w2_np = rng.normal(0.0, 0.2, (width, width)).astype(np.float32)
     w1_j, w2_j = jnp.asarray(w1_np), jnp.asarray(w2_np)
 
-    def jax_fn(x):
+    def jax_fn(x: Any) -> Any:
         h = x @ w1_j
         h = h / (1.0 + jnp.exp(-h))
         return jnp.sum((h @ w2_j) ** 2)

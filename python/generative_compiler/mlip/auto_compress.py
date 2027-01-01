@@ -41,10 +41,13 @@ from generative_compiler.common.cuda_target import (
     normalize_cuda_architecture,
 )
 from generative_compiler.tensor.interpreter import execute
-from generative_compiler.tensor.program import Program
 
-from .array_api_trace import SymbolicArray, TracedMlipProgram
 from .spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.tensor.program import Program
+
+    from .array_api_trace import SymbolicArray, TracedMlipProgram
 
 PrecisionTier = typing.Literal["fp16_tc", "bf16_tc", "fp32", "fp64_accum"]
 

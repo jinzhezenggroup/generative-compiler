@@ -56,10 +56,10 @@ from .cuda_dynamic_bss_inline_edge import (
     _uniform_val_to_float,
     _unravel,
 )
-from .cuda_resident_dynamic_plan import SymDim
 
 if typing.TYPE_CHECKING:
     from .cuda_dynamic_edge_demat import GeneralEdgeDematMatch
+    from .cuda_resident_dynamic_plan import SymDim
 
 
 @dataclass(frozen=True)

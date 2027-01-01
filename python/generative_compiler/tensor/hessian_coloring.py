@@ -57,7 +57,9 @@ from .ir import (
     LOGICAL_OPS,
     Node,
 )
-from .program import Program
+
+if typing.TYPE_CHECKING:
+    from .program import Program
 
 # Sentinel marking a cell whose 2nd-order Hessian support covers every atom pair
 # (i.e. full N x N). Using a dedicated sentinel avoids allocating dense N x N dicts

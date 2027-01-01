@@ -741,7 +741,11 @@ def test_symbolic_mincut_remat_discovers_narrow_checkpoint_cut_and_exact_parity(
         gemm_precision="bf16",
     )
 
-    def _peak(nodes_l, ins_l, outs_l) -> int:
+    def _peak(
+        nodes_l: list[tuple[Node, tuple[int, ...]]],
+        ins_l: tuple[int, ...],
+        outs_l: tuple[tuple[str, int], ...],
+    ) -> int:
         ss = _infer_step_sym_shapes(nodes_l, ins_l, dyn_axes, sym_order, idx_targets)
         syms = [_sym_product(s).sym for s in ss]
         bpus = [

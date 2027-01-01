@@ -729,9 +729,9 @@ def compile_mlip_universal_bundle(
     primary_arch = (
         min(
             canonical_archs,
-            key=lambda a: int(a.removeprefix("sm_"))
-            if a.removeprefix("sm_").isdigit()
-            else 80,
+            key=lambda a: (
+                int(a.removeprefix("sm_")) if a.removeprefix("sm_").isdigit() else 80
+            ),
         )
         if canonical_archs
         else "sm_80"

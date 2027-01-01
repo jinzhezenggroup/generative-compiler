@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from generative_compiler.tensor import (
@@ -18,8 +18,13 @@ from generative_compiler.tensor import (
     rattle_velocity_projection,
 )
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def _harmonic_force(r):
+    from generative_compiler.tensor import Node
+
+
+def _harmonic_force(r: Node) -> Node:
     z = broadcast(
         constant(0, TensorSpec(dtype=r.spec.dtype, role="constant")), r.spec.indices, ()
     )
@@ -161,7 +166,7 @@ def test_tier4_shake_rattle_and_pimd_normal_modes(tmp_path: Path) -> None:
     p_b = rng.normal(size=(n_beads, n_atoms, 3))
     masses = np.array([1.0, 2.0, 1.5, 3.0])
 
-    def _ring_h(q, p):
+    def _ring_h(q: np.ndarray, p: np.ndarray) -> float:
         return 0.5 * np.sum((p**2) / masses[None, :, None]) + 0.5 * (
             n_beads**2
         ) * np.sum(masses[None, :, None] * (np.roll(q, -1, axis=0) - q) ** 2)

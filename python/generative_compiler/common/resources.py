@@ -645,7 +645,7 @@ class ResourceSession:
         for owner in reversed(tuple(owners.values())):
             try:
                 owner.close()
-            except Exception as error:  # noqa: BLE001 -- release other owners, then re-raise
+            except Exception as error:
                 if first_error is None:
                     first_error = error
         owners.clear()

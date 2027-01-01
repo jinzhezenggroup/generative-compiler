@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 from generative_compiler.mlip.array_api_trace import ArrayApiTracer
@@ -28,6 +30,9 @@ from generative_compiler.tensor import (
     transpose_program,
 )
 from generative_compiler.tensor.ir import concat
+
+if TYPE_CHECKING:
+    from generative_compiler.tensor.cuda_plan import TensorPlan
 
 
 def test_higher_order_ad_slice_scatter_axis_collision() -> None:
@@ -749,7 +754,7 @@ def test_selective_dynamic_rematerialization_reduces_peak_memory() -> None:
     idx_targets = {"src_idx": "N", "dst_idx": "N"}
     target = cuda_target_info("sm_120")
 
-    def _peak_e_bpu(plan) -> int:
+    def _peak_e_bpu(plan: TensorPlan) -> int:
         sym_shapes, _ = propagate_symbolic_shapes(
             plan, dyn_axes, sym_order, index_target_symbols=idx_targets
         )

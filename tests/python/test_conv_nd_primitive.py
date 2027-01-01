@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -24,6 +24,9 @@ from generative_compiler.tensor import (
     reduce_sum,
     transpose_program,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _idx(name: str, n: int) -> Index:
@@ -218,7 +221,7 @@ def test_conv_frontends_torch_compile_jax_and_array_api(tmp_path: Path) -> None:
     jnp = pytest.importorskip("jax.numpy")
     from generative_compiler.jax_jaxpr import compile_jax_function
 
-    def jax_conv_fn(x, w):
+    def jax_conv_fn(x: Any, w: Any) -> Any:
         return jax.lax.conv_general_dilated(x, w, window_strides=(1, 2), padding="SAME")
 
     rng = np.random.default_rng(19)

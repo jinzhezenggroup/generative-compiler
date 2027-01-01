@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import sys
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -24,6 +25,11 @@ from generative_compiler.tf_graphdef import (
     lower_graphdef_to_tensor_ir,
     parse_graph_def,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 def _const(name: str, arr: np.ndarray | list | float | int | bool) -> TfNodeDef:
@@ -48,7 +54,7 @@ def _placeholder(
     )
 
 
-def test_graphdef_protobuf_roundtrip_and_dce_zero_dep(tmp_path) -> None:
+def test_graphdef_protobuf_roundtrip_and_dce_zero_dep(tmp_path: Path) -> None:
     """Verify pure-Python protobuf round-trip and DCE without TF or google.protobuf."""
     graph = TfGraphDef(
         nodes=(
@@ -245,10 +251,12 @@ def test_custom_op_handler_dynamic_dense_nlist_with_ad() -> None:
         )
     )
 
-    def _energy_fn(d: DenseNlistInputs):
+    def _energy_fn(d: DenseNlistInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = d.tracer
 
-        def _pair_env_handler(lowerer: TfGraphDefLowerer, node, invals):
+        def _pair_env_handler(
+            lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[Any]
+        ) -> list[SymbolicArray]:
             del lowerer, invals
             rc = float(node.attr_f("rcut"))
             nloc, nnei = d.n_atoms, d.nsel
@@ -316,7 +324,7 @@ def test_custom_op_handler_dynamic_dense_nlist_with_ad() -> None:
         dtype=bool,
     )
 
-    def _eval(c: np.ndarray):
+    def _eval(c: np.ndarray) -> dict[str, np.ndarray]:
         feeds = {
             "extended_coord": c,
             "extended_atype": np.zeros(3, dtype=np.int64),
@@ -388,7 +396,7 @@ def test_live_tf2_concrete_function_parity() -> None:
     w2 = tf.constant(rng.normal(size=(8, 3)).astype(np.float64))
 
     @tf.function
-    def model(x, seg_ids):
+    def model(x: Any, seg_ids: Any) -> Any:
         h = tf.nn.tanh(tf.matmul(x, w1) + b1)
         p = tf.nn.softmax(tf.matmul(h, w2), axis=-1)
         return tf.math.unsorted_segment_sum(p, seg_ids, num_segments=3)
@@ -622,7 +630,9 @@ def test_review_regressions_ops_functiondef_einsum_and_scoped_names() -> None:
     assert len(pruned) == 1250
 
 
-def test_import_has_no_tensorflow_or_protobuf_dependency(monkeypatch) -> None:
+def test_import_has_no_tensorflow_or_protobuf_dependency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Importing and parsing via tf_graphdef succeeds with tensorflow & google blocked."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
     monkeypatch.setitem(sys.modules, "google", None)

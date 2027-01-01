@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -13,7 +20,7 @@ from generative_compiler.tensor import compile_dynamic_program, execute  # noqa:
 
 
 def _eval_traced_edge_program(
-    traced,
+    traced: TracedMlipProgram,
     edge_vec: np.ndarray,
     dst_idx: np.ndarray,
     src_idx: np.ndarray,
@@ -38,7 +45,7 @@ def _eval_traced_edge_program(
     )
 
 
-def _assert_dynamic_cuda_codegen(traced) -> None:
+def _assert_dynamic_cuda_codegen(traced: TracedMlipProgram) -> None:
     """Verify the traced program promotes cleanly to dynamic (N, E) CUDA source."""
     bundle = compile_dynamic_program(
         traced.program,
@@ -90,7 +97,7 @@ def test_trace_pure_jax_edge_gnn_dynamic_ne_parity() -> None:
     w_out = jnp.asarray(rng.normal(scale=0.2, size=(8, 1)).astype(np.float32))
     rcut = 5.0
 
-    def jax_gnn(ev, di, si, dt):
+    def jax_gnn(ev: Any, di: Any, si: Any, dt: Any) -> tuple[Any, Any]:
         r2 = jnp.sum(ev * ev, axis=-1)
         r = jnp.sqrt(r2 + 1e-12)
         u = jnp.clip(r / rcut, 0.0, 1.0)
@@ -156,7 +163,7 @@ def test_trace_flax_linen_mpnn_with_one_hot_layernorm_and_segment_sum() -> None:
         rcut: float = 5.0
 
         @nn.compact
-        def __call__(self, ev, di, si, dt):
+        def __call__(self, ev: Any, di: Any, si: Any, dt: Any) -> tuple[Any, Any]:
             r2 = jnp.sum(ev * ev, axis=-1)
             r = jnp.sqrt(r2 + 1e-12)
             u = jnp.clip(r / self.rcut, 0.0, 1.0)
@@ -230,14 +237,16 @@ def test_trace_jax_scan_multilayer_and_six_arg_signature() -> None:
     layer_ws = jnp.asarray(rng.normal(scale=0.2, size=(2, 6, 6)).astype(np.float32))
     w_head = jnp.asarray(rng.normal(scale=0.3, size=(6,)).astype(np.float32))
 
-    def scanned_mlip(ev, di, si, dt, dte, ste):
+    def scanned_mlip(
+        ev: Any, di: Any, si: Any, dt: Any, dte: Any, ste: Any
+    ) -> tuple[Any, Any]:
         r = jnp.sqrt(jnp.sum(ev * ev, axis=-1) + 1e-10)
         fc = jnp.exp(-0.4 * r)
         # Use 6-arg edge species directly (tests both static+dynamic and 2D pair gather).
         pair_w = w_pair[dte, ste] + w_pair[dte, 0]
         h0 = jax.ops.segment_sum(pair_w * fc[:, None], di, num_segments=dt.shape[0])
 
-        def step(h, w_layer):
+        def step(h: Any, w_layer: Any) -> tuple[Any, None]:
             msg = jnp.tanh(h[si] @ w_layer) * fc[:, None]
             upd = jax.ops.segment_sum(msg, di, num_segments=dt.shape[0])
             return h + 0.25 * upd, None
@@ -300,8 +309,8 @@ def test_jax_scan_captured_const_multi_carry_reverse_and_ft_layout() -> None:
 
     scale = jnp.asarray([1.5, -0.5], dtype=jnp.float32)
 
-    def scan_fn(x):
-        def body(carry, t):
+    def scan_fn(x: Any) -> tuple[Any, Any, Any]:
+        def body(carry: tuple[Any, Any], t: Any) -> tuple[tuple[Any, Any], Any]:
             c0, c1 = carry
             n0 = c0 + t * scale
             n1 = c1 + n0 * 0.5
@@ -330,10 +339,10 @@ def test_jax_scan_captured_const_multi_carry_reverse_and_ft_layout() -> None:
 
     # Explicitly exercise JAX 0.12+ FlatTree (ft_in / ft_out) parameter layout & error path.
     class _MockFlatTree:
-        def __init__(self, groups):
+        def __init__(self, groups: Iterable[Iterable[Any]]) -> None:
             self._groups = tuple(tuple(g) for g in groups)
 
-        def update(self, flat):
+        def update(self, flat: Sequence[Any]) -> _MockFlatTree:
             out = []
             pos = 0
             for g in self._groups:
@@ -342,7 +351,7 @@ def test_jax_scan_captured_const_multi_carry_reverse_and_ft_layout() -> None:
                 pos += n
             return _MockFlatTree(out)
 
-        def unpack(self):
+        def unpack(self) -> tuple[tuple[Any, ...], ...]:
             return self._groups
 
     ft_in = _MockFlatTree([(None,), (None, None), (None,)])

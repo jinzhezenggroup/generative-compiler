@@ -8,8 +8,7 @@ import os
 import shutil
 import struct
 import subprocess
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -37,6 +36,11 @@ from generative_compiler.tensor.cuda_resident_dynamic_emit import (
 )
 from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
 from generative_compiler.tensor.ir import input_tensor as ir_input
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 # ---------------------------------------------------------------------------
 # Shared extended active-learning fixture (p_0, p_1, tied p_shared, frozen branch)
@@ -1367,7 +1371,7 @@ def test_cuda_trainable_silu_residual_mlp_not_packed_into_mlp_wt_arena() -> None
 
     n_t, d_in, h_width, n_layers = 16, 128, 128, 3
 
-    def _trace(trainable: bool):
+    def _trace(trainable: bool) -> TracedMlipProgram:
         rng = np.random.default_rng(17)
         tr = ArrayApiTracer(weight_min_elements=1)
         x = tr.register_input("x", (n_t, d_in), dtype="float32", differentiable=True)
