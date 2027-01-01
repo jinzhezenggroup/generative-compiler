@@ -999,8 +999,10 @@ def test_nodelocal_scatter_epilogue_and_1step_fusion_codegen() -> None:
         target="sm_120",
     )
     cu = res.cuda_source
-    # Both the multi-step region and the 1-step producer fused their scatters into NodeLocal.
-    assert cu.count("sm_sc_red[kNodesPerBlk][33]") >= 2
+    # Both the multi-step dual-map region (edge-parallel sm_sc_red) and the
+    # 1-step single-map scatter sink (receiver-centric CSR) fuse without standalone rscatter.
+    assert "sm_sc_red[kNodesPerBlk][33]" in cu
+    assert "template <bool kExactCsr, int kTileE, int kWarpsPerBlk>" in cu
     assert "_rscatter(" not in cu
 
 
