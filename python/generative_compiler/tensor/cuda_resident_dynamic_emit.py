@@ -49,7 +49,9 @@ from ._cuda_dynamic.nodelocal_inline_mma import (
 )
 from ._cuda_dynamic.run_grouped_mma import (
     RunGroupedMmaBudget,
+    RunGroupedSimtFp32Budget,
     emit_run_grouped_mma_helpers,
+    emit_run_grouped_simt_fp32_helpers,
 )
 from ._cuda_dynamic.tile_gemm_fusion import (
     TileCrossGemmRegion,
@@ -8819,9 +8821,31 @@ __global__ void __launch_bounds__(256) {kname}(
             load_time_stmts.append(mlp_load_stmts)
 
     rgg_mma_budget = RunGroupedMmaBudget.from_target(plan.target)
+    rgg_simt_budget = RunGroupedSimtFp32Budget.from_target(plan.target)
     rgg_mma_configs: dict[int, tuple[int, int, int, bool]] = {}
+    rgg_simt_configs: dict[int, tuple[int, int, int, int, bool]] = {}
     single_mma_configs: dict[int, tuple[int, int, int, bool]] = {}
+    uses_simt_fp32_grouped_gemm = False
+    _bcast_a_max_elems = max(1024, min(4096, rgg_simt_budget.cta_smem_bytes // 4))
     _rgg_idx_targets = set((index_target_symbols or {}).values())
+    if (not use_lowp_gemm) and gemm_precision == "fp32" and rgg_simt_budget.supported:
+        for _rgg_i, _rgg_obj in run_grouped_gemms.items():
+            if plan.steps[_rgg_i].node.spec.dtype != "float32":
+                continue
+            _cfg_rs = rgg_simt_budget.select_config(
+                k_dim=int(_rgg_obj.k_dim.factor),
+                n_dim=int(_rgg_obj.n_dim.factor),
+                n_runs=len(_rgg_obj.runs),
+                lda_row=int(_rgg_obj.k_dim.factor),
+                ldc_row=int(_rgg_obj.n_dim.factor),
+                sub_b=1,
+                prefer_bm128=(
+                    int(_rgg_obj.k_dim.factor) >= 64
+                    or int(_rgg_obj.n_dim.factor) >= 128
+                ),
+            )
+            if _cfg_rs is not None:
+                rgg_simt_configs[_rgg_i] = _cfg_rs
     if use_lowp_gemm and rgg_mma_budget.supported:
         for _rgg_i, _rgg_obj in run_grouped_gemms.items():
             if plan.steps[_rgg_i].node.spec.dtype != "float32":
@@ -13800,6 +13824,52 @@ __global__ void __launch_bounds__(256) {kname}(
                     + "\n".join(run_calls)
                     + "\n    }\n  }"
                 )
+            elif (not use_lowp_rgg) and i in rgg_simt_configs:
+                # Fused multi-group strict IEEE FP32 SIMT kernel: dispatches to
+                # BM=64 on small M for CTA occupancy and 128x64 / 128x128 on
+                # larger M for peak FP32 FMA throughput, with uses_cublas=False.
+                rs_bms, rs_bns, rs_bml, rs_bnl, rs_aligned4 = rgg_simt_configs[i]
+                rgg_uses_cublas = False
+                uses_simt_fp32_grouped_gemm = True
+                n_runs_s = len(rgg.runs)
+                sb_init_s = ", ".join(str(sb) for sb, _, _ in rgg.runs)
+                rl_init_s = ", ".join(str(rl) for _, rl, _ in rgg.runs)
+                si_init_s = ", ".join(str(si) for _, _, si in rgg.runs)
+                rs_tb_s = "true" if rgg.trans_b else "false"
+                rs_alg_s = "true" if rs_aligned4 else "false"
+
+                def _rgg_launch(bm_v: int, bn_v: int, ind: str) -> str:
+                    tot_t = " + ".join(
+                        f"static_cast<int>((({rl}LL * M_g) + {bm_v - 1}LL) / {bm_v}LL)"
+                        for _, rl, _ in rgg.runs
+                    )
+                    nt_v = (n_g_val + bn_v - 1) // bn_v
+                    thr_v = 128 if bn_v == 32 else 256
+                    return (
+                        f"{ind}const int tot_m_tiles = {tot_t};\n"
+                        f"{ind}dim3 rgg_grid(tot_m_tiles, {nt_v});\n"
+                        f"{ind}{prefix}run_grouped_simt_fp32<{bm_v}, {bn_v}, {rs_tb_s}, {rs_alg_s}, 1><<<rgg_grid, {thr_v}, 0, stream>>>(\n"
+                        f"{ind}    {a_ptr_r}, {w_ptr_r}, {c_ptr_r}, M_g, {k_g_val}, {n_g_val}, {k_g_val}, {n_g_val}, {rgg.alpha:.9e}f, rgg_runs);"
+                    )
+
+                if (rs_bms, rs_bns) == (rs_bml, rs_bnl):
+                    rgg_body_s = _rgg_launch(rs_bml, rs_bnl, "      ")
+                else:
+                    rgg_body_s = (
+                        "      if (M_g <= 512LL) {\n"
+                        + _rgg_launch(rs_bms, rs_bns, "        ")
+                        + "\n      } else {\n"
+                        + _rgg_launch(rs_bml, rs_bnl, "        ")
+                        + "\n      }"
+                    )
+                rgg_stmt = (
+                    "  {\n"
+                    f"    const int64_t M_g = static_cast<int64_t>({m_host_expr});\n"
+                    "    if (M_g > 0) {\n"
+                    + f"      const {prefix}RggSimtRuns rgg_runs = {{{n_runs_s}, {{{sb_init_s}}}, {{{rl_init_s}}}, {{{si_init_s}}}}};\n"
+                    + rgg_body_s
+                    + "\n    }\n  }"
+                )
             else:
                 run_calls_f: list[str] = []
                 for start_b, run_len, src_idx in rgg.runs:
@@ -15245,7 +15315,68 @@ __global__ void __launch_bounds__(256) {kname}(
                     if a_step in slice_gemm_elided and int(m_dim.factor) > 1:
                         _r_sub = int(m_dim.factor)
                         _m_e_expr = f"ctx->sym_extents[{sym_ids[m_dim.sym]}]"
-                        gemm_stmt = f"""  {{
+                        _sl_base_s, _sl_col_off_s, _sl_src_w_s = slice_gemm_elided[
+                            a_step
+                        ]
+                        _sl_simt_cfg = (
+                            rgg_simt_budget.select_config(
+                                k_dim=k_g_val,
+                                n_dim=n_g_val,
+                                n_runs=1,
+                                lda_row=int(_sl_src_w_s),
+                                ldc_row=_r_sub * n_g_val,
+                                sub_b=_r_sub,
+                                a_col_offset=int(_sl_col_off_s),
+                                prefer_bm128=(k_g_val >= 64 or n_g_val >= 64),
+                            )
+                            if (
+                                gemm_precision == "fp32"
+                                and not step_is_f64
+                                and not trans_a
+                                and not is_beta1_gemm
+                                and b_step not in dyn_slot_id
+                                and b_step not in concat_gemm_elided
+                                and i in dyn_slot_id
+                            )
+                            else None
+                        )
+                        if _sl_simt_cfg is not None:
+                            _s_bms, _s_bns, _s_bml, _s_bnl, _s_alg4 = _sl_simt_cfg
+                            gemm_uses_cublas = False
+                            uses_simt_fp32_grouped_gemm = True
+                            _s_tb = "true" if trans_b else "false"
+                            _s_al = "true" if _s_alg4 else "false"
+
+                            def _sl_launch(bm_v: int, bn_v: int, ind: str) -> str:
+                                thr_v = 128 if bn_v == 32 else 256
+                                nt_v = (n_g_val + bn_v - 1) // bn_v
+                                return (
+                                    f"{ind}const int m_tiles = static_cast<int>((M_e * {_r_sub}LL + {bm_v - 1}LL) / {bm_v}LL);\n"
+                                    f"{ind}dim3 sl_grid(m_tiles, {nt_v});\n"
+                                    f"{ind}{prefix}run_grouped_simt_fp32<{bm_v}, {bn_v}, {_s_tb}, {_s_al}, {_r_sub}><<<sl_grid, {thr_v}, 0, stream>>>(\n"
+                                    f"{ind}    {a_ptr}, {b_ptr}, {c_ptr}, M_e, {k_g_val}, {n_g_val}, {int(_sl_src_w_s)}, {_r_sub * n_g_val}, {alpha_val:.9e}f, sl_runs);"
+                                )
+
+                            if (_s_bms, _s_bns) == (_s_bml, _s_bnl):
+                                _sl_body = _sl_launch(_s_bml, _s_bnl, "      ")
+                            else:
+                                _sl_body = (
+                                    f"      if (M_e * {_r_sub}LL <= 2048LL) {{\n"
+                                    + _sl_launch(_s_bms, _s_bns, "        ")
+                                    + "\n      } else {\n"
+                                    + _sl_launch(_s_bml, _s_bnl, "        ")
+                                    + "\n      }"
+                                )
+                            gemm_stmt = (
+                                "  {\n"
+                                f"    const int64_t M_e = static_cast<int64_t>({_m_e_expr});\n"
+                                "    if (M_e > 0) {\n"
+                                f"      const {prefix}RggSimtRuns sl_runs = {{1, {{0}}, {{1}}, {{0}}}};\n"
+                                + _sl_body
+                                + "\n    }\n  }"
+                            )
+                        else:
+                            gemm_stmt = f"""  {{
     const int M_e = static_cast<int>({_m_e_expr});
     if (M_e > 0) {{
       const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
@@ -15330,7 +15461,71 @@ __global__ void __launch_bounds__(256) {kname}(
     }}
   }}"""
                 else:
-                    gemm_stmt = f"""  {{
+                    _c2_simt_cfg = (
+                        rgg_simt_budget.select_config(
+                            k_dim=k_g_val,
+                            n_dim=n_g_val,
+                            n_runs=b_cnt,
+                            lda_row=k_g_val,
+                            ldc_row=n_g_val,
+                            sub_b=1,
+                            prefer_bm128=(k_g_val >= 64 and n_g_val >= 64),
+                        )
+                        if (
+                            gemm_precision == "fp32"
+                            and not step_is_f64
+                            and not trans_a
+                            and not is_beta1_gemm
+                            and not a_is_interleaved
+                            and not c_is_interleaved
+                            and a_step in dyn_slot_id
+                            and a_step not in slice_gemm_elided
+                            and a_step not in concat_gemm_elided
+                            and b_step not in dyn_slot_id
+                            and b_step not in concat_gemm_elided
+                            and i in dyn_slot_id
+                        )
+                        else None
+                    )
+                    if _c2_simt_cfg is not None:
+                        _c2_bms, _c2_bns, _c2_bml, _c2_bnl, _c2_alg4 = _c2_simt_cfg
+                        gemm_uses_cublas = False
+                        uses_simt_fp32_grouped_gemm = True
+                        _c2_tb = "true" if trans_b else "false"
+                        _c2_al = "true" if _c2_alg4 else "false"
+                        _c2_sb = ", ".join(str(bi) for bi in range(b_cnt))
+                        _c2_rl = ", ".join("1" for _ in range(b_cnt))
+
+                        def _c2_launch(bm_v: int, bn_v: int, ind: str) -> str:
+                            thr_v = 128 if bn_v == 32 else 256
+                            nt_v = (n_g_val + bn_v - 1) // bn_v
+                            return (
+                                f"{ind}const int m_tiles = {b_cnt} * static_cast<int>((M_g + {bm_v - 1}LL) / {bm_v}LL);\n"
+                                f"{ind}dim3 c2_grid(m_tiles, {nt_v});\n"
+                                f"{ind}{prefix}run_grouped_simt_fp32<{bm_v}, {bn_v}, {_c2_tb}, {_c2_al}, 1><<<c2_grid, {thr_v}, 0, stream>>>(\n"
+                                f"{ind}    {a_ptr}, {b_ptr}, {c_ptr}, M_g, {k_g_val}, {n_g_val}, {k_g_val}, {n_g_val}, {alpha_val:.9e}f, c2_runs);"
+                            )
+
+                        if (_c2_bms, _c2_bns) == (_c2_bml, _c2_bnl):
+                            _c2_body = _c2_launch(_c2_bml, _c2_bnl, "      ")
+                        else:
+                            _c2_body = (
+                                "      if (M_g <= 512LL) {\n"
+                                + _c2_launch(_c2_bms, _c2_bns, "        ")
+                                + "\n      } else {\n"
+                                + _c2_launch(_c2_bml, _c2_bnl, "        ")
+                                + "\n      }"
+                            )
+                        gemm_stmt = (
+                            "  {\n"
+                            f"    const int64_t M_g = static_cast<int64_t>({m_host_expr});\n"
+                            "    if (M_g > 0) {\n"
+                            f"      const {prefix}RggSimtRuns c2_runs = {{{b_cnt}, {{{_c2_sb}}}, {{{_c2_rl}}}, {{{_c2_sb}}}}};\n"
+                            + _c2_body
+                            + "\n    }\n  }"
+                        )
+                    else:
+                        gemm_stmt = f"""  {{
     const int M_g = static_cast<int>({m_host_expr});
     if (M_g > 0) {{
       const {g_cty} alpha = {g_alpha_lit}, beta = {beta_val};
@@ -15365,9 +15560,9 @@ __global__ void __launch_bounds__(256) {kname}(
                     and (not b_is_niw)
                     and b_step in dyn_slot_id
                     and (not trans_b)
-                    and 1 <= m_g_val <= 32
-                    and 1 <= k_g_val <= 32
-                    and m_g_val * k_g_val <= 1024
+                    and 1 <= m_g_val <= 128
+                    and 1 <= k_g_val <= 128
+                    and m_g_val * k_g_val <= _bcast_a_max_elems
                     and 32 <= n_g_val <= 512
                     and (n_g_val % 32) == 0
                 ):
@@ -18744,11 +18939,23 @@ __global__ void __launch_bounds__(256) {kname}(
                 if peak_bpu * 16384 <= _target_l2_bytes:
                     return 16384
                 return 8192
+            # In strict FP32 inference (no lowp Tensor Cores, no static-output
+            # accumulators), SIMT SGEMM loses ~35-55% throughput below 32K rows
+            # due to wave quantization and per-chunk launch overhead; allow a
+            # 1.5x L2 budget on wide targets so FP32 segments stay at 32K/64K
+            # instead of collapsing to 16K/8K chunks.
+            _seg_l2 = (
+                (_full_l2 * 3) // 2
+                if (
+                    not use_lowp_gemm and not any_static_accum and target_sm_major >= 10
+                )
+                else _full_l2
+            )
             if (
                 not any_static_accum
                 and target_sm_major >= 10
-                and total_chunk_ops >= (60 if use_lowp_gemm else 120)
-                and peak_bpu * 65536 <= _full_l2
+                and total_chunk_ops >= 60
+                and peak_bpu * 65536 <= _seg_l2
             ):
                 return 65536
             if (
@@ -18761,9 +18968,9 @@ __global__ void __launch_bounds__(256) {kname}(
                 _full_l2 if any_static_accum else _half_l2
             ):
                 return 65536
-            if peak_bpu * 32768 <= _full_l2:
+            if peak_bpu * 32768 <= _seg_l2:
                 return 32768
-            if peak_bpu * 16384 <= _full_l2:
+            if peak_bpu * 16384 <= _seg_l2:
                 return 16384
             return 8192
 
@@ -19236,7 +19443,7 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
   const int col2 = tid - sub_b * kCols2;
   const int64_t b = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kBPerBlk) + static_cast<int64_t>(sub_b);
   if (sub_b >= kBPerBlk || b >= static_cast<int64_t>(B)) return;
-  if constexpr (B_LOWP) {{
+  if constexpr (B_LOWP && K_DIM <= 32) {{
     // Vectorized 2-column lowp2 loads (1 reg/k) with compile-time unrolled K
     // indexing so b_reg16 stays 100% in hardware registers (zero local spill).
     {lowp_ty2} b_reg16[K_DIM];
@@ -19245,7 +19452,6 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
     for (int k = 0; k < K_DIM; ++k) {{
       b_reg16[k] = __ldg(b_lp2 + (b * K_DIM + k) * kCols2 + col2);
     }}
-#pragma unroll
     for (int m = 0; m < M_DIM; ++m) {{
       float acc0 = 0.0f;
       float acc1 = 0.0f;
@@ -19279,14 +19485,13 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
         c_f2[c_idx2] = make_float2(v0, v1);
       }}
     }}
-  }} else {{
+  }} else if constexpr (!B_LOWP && K_DIM <= 16) {{
     float2 b_reg[K_DIM];
     const float2* __restrict__ b_f2 = reinterpret_cast<const float2*>(B_in);
 #pragma unroll
     for (int k = 0; k < K_DIM; ++k) {{
       b_reg[k] = __ldg(b_f2 + (b * K_DIM + k) * kCols2 + col2);
     }}
-#pragma unroll
     for (int m = 0; m < M_DIM; ++m) {{
       float acc0 = 0.0f;
       float acc1 = 0.0f;
@@ -19319,9 +19524,82 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
         c_f2[c_idx2] = make_float2(v0, v1);
       }}
     }}
+  }} else {{
+    // Zero-spill M-tiled streaming-K path for wide/tall sparse broadcast-A
+    // contractions (e.g. K > 16 in FP32 or K > 32 in BF16/FP16). Warp-uniform
+    // non-zero checks skip dead B column loads completely.
+    constexpr int kMTile = 16;
+    for (int m0 = 0; m0 < M_DIM; m0 += kMTile) {{
+      const int m_lim = (M_DIM - m0 < kMTile) ? (M_DIM - m0) : kMTile;
+      float acc0[kMTile];
+      float acc1[kMTile];
+#pragma unroll
+      for (int mi = 0; mi < kMTile; ++mi) {{
+        acc0[mi] = 0.0f;
+        acc1[mi] = 0.0f;
+      }}
+      for (int k = 0; k < K_DIM; ++k) {{
+        bool any_nz = false;
+#pragma unroll
+        for (int mi = 0; mi < kMTile; ++mi) {{
+          if (mi < m_lim && a_sm[m0 + mi][k] != 0.0f) any_nz = true;
+        }}
+        if (any_nz) {{
+          float2 bv;
+          if constexpr (B_LOWP) {{
+            const {lowp_ty2}* __restrict__ b_lp2 = reinterpret_cast<const {lowp_ty2}*>(B_in);
+            bv = {lowp_2_to_f2}(__ldg(b_lp2 + (b * K_DIM + k) * kCols2 + col2));
+          }} else {{
+            const float2* __restrict__ b_f2 = reinterpret_cast<const float2*>(B_in);
+            bv = __ldg(b_f2 + (b * K_DIM + k) * kCols2 + col2);
+          }}
+#pragma unroll
+          for (int mi = 0; mi < kMTile; ++mi) {{
+            if (mi < m_lim) {{
+              const float av = a_sm[m0 + mi][k];
+              if (av != 0.0f) {{
+                acc0[mi] = fmaf(av, bv.x, acc0[mi]);
+                acc1[mi] = fmaf(av, bv.y, acc1[mi]);
+              }}
+            }}
+          }}
+        }}
+      }}
+      for (int mi = 0; mi < m_lim; ++mi) {{
+        float v0 = alpha * acc0[mi];
+        float v1 = alpha * acc1[mi];
+        const int64_t c_idx2 = (b * M_DIM + (m0 + mi)) * kCols2 + col2;
+        if constexpr (OUT_LOWP) {{
+          {lowp_ty2}* c_lp2 = reinterpret_cast<{lowp_ty2}*>(C_out);
+          if constexpr (BETA1) {{
+            const float2 prev = {lowp_2_to_f2}(c_lp2[c_idx2]);
+            v0 += prev.x;
+            v1 += prev.y;
+          }}
+          c_lp2[c_idx2] = {lowp_f2_to_2}(make_float2(v0, v1));
+        }} else {{
+          float2* c_f2 = reinterpret_cast<float2*>(C_out);
+          if constexpr (BETA1) {{
+            const float2 prev = c_f2[c_idx2];
+            v0 += prev.x;
+            v1 += prev.y;
+          }}
+          c_f2[c_idx2] = make_float2(v0, v1);
+        }}
+      }}
+    }}
   }}
 }}
 """,
+        )
+
+    if uses_simt_fp32_grouped_gemm:
+        kernel_defs.insert(
+            0,
+            emit_run_grouped_simt_fp32_helpers(
+                prefix=prefix,
+                min_ctas=rgg_simt_budget.min_ctas_per_sm,
+            ),
         )
 
     if uses_dynk_gemm_tn_wmma:

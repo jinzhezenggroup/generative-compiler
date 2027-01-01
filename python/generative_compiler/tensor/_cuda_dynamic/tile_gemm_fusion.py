@@ -1933,6 +1933,28 @@ def emit_tile_cross_gemm_simt_kernel(
             else (lambda idx_e: f"__ldg(w_ptr + ({idx_e}))")
         )
         if not transposed:
+            if (n_real % 4) == 0:
+                n4 = n_real // 4
+                ld_v4 = (
+                    (lambda idx_e: f"w_v4[{idx_e}]")
+                    if is_mut_w
+                    else (lambda idx_e: f"__ldg(w_v4 + ({idx_e}))")
+                )
+                return (
+                    f"    {{\n"
+                    f"      const float4* __restrict__ w_v4 = reinterpret_cast<const float4*>(static_arena + {w_off}ULL);\n"
+                    f"      const int w_tot4 = bk_cur * {n4};\n"
+                    f"      for (int idx = tid; idx < w_tot4; idx += 128) {{\n"
+                    f"        const int rk = idx / {n4};\n"
+                    f"        const int cn4 = idx - rk * {n4};\n"
+                    f"        const float4 fv = {ld_v4(f'(k0 + rk) * {n4} + cn4')};\n"
+                    f"        sm_w[rk * {w_str} + cn4 * 4 + 0] = fv.x;\n"
+                    f"        sm_w[rk * {w_str} + cn4 * 4 + 1] = fv.y;\n"
+                    f"        sm_w[rk * {w_str} + cn4 * 4 + 2] = fv.z;\n"
+                    f"        sm_w[rk * {w_str} + cn4 * 4 + 3] = fv.w;\n"
+                    f"      }}\n"
+                    f"    }}"
+                )
             return (
                 f"    {{\n"
                 f"      const float* __restrict__ w_ptr = reinterpret_cast<const float*>(static_arena + {w_off}ULL);\n"
@@ -1941,6 +1963,29 @@ def emit_tile_cross_gemm_simt_kernel(
                 f"        const int rk = idx / {n_real};\n"
                 f"        const int cn = idx - rk * {n_real};\n"
                 f"        sm_w[rk * {w_str} + cn] = {ld_fn(f'(k0 + rk) * {n_real} + cn')};\n"
+                f"      }}\n"
+                f"    }}"
+            )
+        if (k_real % 4) == 0 and (bk % 4) == 0:
+            k4 = k_real // 4
+            ld_v4 = (
+                (lambda idx_e: f"w_v4[{idx_e}]")
+                if is_mut_w
+                else (lambda idx_e: f"__ldg(w_v4 + ({idx_e}))")
+            )
+            return (
+                f"    {{\n"
+                f"      const float4* __restrict__ w_v4 = reinterpret_cast<const float4*>(static_arena + {w_off}ULL);\n"
+                f"      const int bk4 = bk_cur >> 2;\n"
+                f"      const int w_tot4 = {n_real} * bk4;\n"
+                f"      for (int idx = tid; idx < w_tot4; idx += 128) {{\n"
+                f"        const int cn = idx / bk4;\n"
+                f"        const int rk4 = idx - cn * bk4;\n"
+                f"        const float4 fv = {ld_v4(f'cn * {k4} + (k0 >> 2) + rk4')};\n"
+                f"        sm_w[(rk4 * 4 + 0) * {w_str} + cn] = fv.x;\n"
+                f"        sm_w[(rk4 * 4 + 1) * {w_str} + cn] = fv.y;\n"
+                f"        sm_w[(rk4 * 4 + 2) * {w_str} + cn] = fv.z;\n"
+                f"        sm_w[(rk4 * 4 + 3) * {w_str} + cn] = fv.w;\n"
                 f"      }}\n"
                 f"    }}"
             )
