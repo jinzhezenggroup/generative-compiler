@@ -22,7 +22,11 @@ def test_render_and_generate_amber_cuda_headers_roundtrip_and_drift(
     rendered = render_amber_cuda_headers()
     assert set(rendered.keys()) == {
         "gmd_gen_bonded.cuh",
+        "gmd_gen_cluster_nb.cuh",
+        "gmd_gen_constraints.cuh",
+        "gmd_gen_csr_nb.cuh",
         "gmd_gen_ewald_rat44.cuh",
+        "gmd_gen_pme.cuh",
         "gmd_gen_water_nb.cuh",
     }
 
@@ -50,9 +54,61 @@ def test_render_and_generate_amber_cuda_headers_roundtrip_and_drift(
     assert "decode_canon_pbc_shift_f32" in water
     assert "accum_virial6_cta" in water
 
+    pme = rendered["gmd_gen_pme.cuh"]
+    for sym in (
+        "bspline4_weights_and_derivs(",
+        "bspline4_weights_only_f32(",
+        "bspline4_weights_and_derivs_f32(",
+        "pme_spread_bspline4_spfp_kernel",
+        "pme_build_influence_cache_spfp_kernel",
+        "pme_reciprocal_convolution_cached_spfp_kernel",
+        "pme_reciprocal_convolution_spfp_kernel",
+        "pme_gather_forces_bspline4_spfp_kernel",
+        "pme_gather_forces_bspline4_spfp_f32_kernel",
+        "pme_spread_bspline4_kernel",
+        "pme_reciprocal_convolution_kernel",
+        "pme_gather_forces_bspline4_kernel",
+        "pme_eval_phi_and_efield_at_sites_kernel",
+        "pme_excluded_erf_correction_spfp_kernel",
+        "pme_excluded_erf_correction_spfp_f32_kernel",
+        "pme_excluded_erf_correction_kernel",
+    ):
+        assert sym in pme
+
+    constraints = rendered["gmd_gen_constraints.cuh"]
+    for sym in (
+        "settle_positions_kernel",
+        "settle_velocities_kernel",
+        "settle_positions_spfp_kernel",
+        "settle_velocities_spfp_kernel",
+        "rattle_positions_kernel",
+        "rattle_velocities_kernel",
+        "rattle_positions_spfp_kernel",
+        "rattle_velocities_spfp_kernel",
+    ):
+        assert sym in constraints
+
+    csr_nb = rendered["gmd_gen_csr_nb.cuh"]
+    for sym in (
+        "kNbErfcTabN",
+        "eval_erfc_gauss_fp64",
+        "eval_erfc_gauss_fp32",
+        "nonbonded_csr_dsf_kernel",
+        "nonbonded_csr_dsf_spfp_kernel",
+    ):
+        assert sym in csr_nb
+
+    cluster_nb = rendered["gmd_gen_cluster_nb.cuh"]
+    assert "eval_erfc_gauss_reg_fp32" in cluster_nb
+    assert "nonbonded_cluster8x8_spfp_kernel" in cluster_nb
+
+    # Every generated header must have balanced braces (catches f-string template errors).
+    for name, src in rendered.items():
+        assert src.count("{") == src.count("}"), f"Unbalanced braces in {name}"
+
     # Generate files and verify --check passes.
     written = generate_amber_cuda_headers(tmp_path)
-    assert len(written) == 3
+    assert len(written) == 7
     assert main(["--out-dir", str(tmp_path), "--check"]) == 0
 
     # Second write must be idempotent (does not touch unchanged files).
