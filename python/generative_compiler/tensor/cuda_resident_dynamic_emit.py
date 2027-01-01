@@ -20912,7 +20912,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                         zero_lit=_zero(dtype),
                         kname=kname,
                         seg_kname=seg_kname,
-                        can_seg_rscatter=can_seg_rscatter,
+                        can_seg_rscatter=bool(can_seg_rscatter),
                         seg_launch_code=seg_launch_code,
                         dst_ptr_dev=dst_ptr_dev,
                         dst_ptr_host=dst_ptr_host,
@@ -22635,7 +22635,9 @@ __global__ void __launch_bounds__(256) {kname}(
         )
         is_load_time = (not is_dynamic_step[i]) and (not depends_on_dyn_input[i])
         if can_trailing_sym_2d_gen:
-            _ts_sid_l = sym_ids[_sh_g[_g_sym_ax].sym]
+            _ts_sym_l = _sh_g[_g_sym_ax].sym
+            assert _ts_sym_l is not None
+            _ts_sid_l = sym_ids[_ts_sym_l]
             _gx_div = 1024 if can_2d_vec4_gen else 256
             _st_mul_expr = (
                 f"(ctx->sym_extents[{_ts_sid_l}] * {_trailing_sym_2d_t}LL)"
