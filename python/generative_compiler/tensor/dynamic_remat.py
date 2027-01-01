@@ -275,6 +275,7 @@ def _remat_op_flops(
     *,
     allow_einsum: bool,
     max_einsum_macs: int,
+    elementwise_only: bool = False,
 ) -> int | None:
     """Return per-unit FLOPs for a pure ``big_sym``-independent op, or None if ineligible."""
     op = nd.op
@@ -283,6 +284,12 @@ def _remat_op_flops(
     out_prod = _sym_product(sym_shapes[step_idx])
     inner_elems = max(1, int(out_prod.factor))
 
+    if op in _CHEAP_ALU_OPS:
+        return inner_elems
+    if op in _HIGH_COST_EW_OPS:
+        return 8 * inner_elems
+    if elementwise_only:
+        return None
     if op == "concat":
         return inner_elems // 4
     if op in ("runtime_indexed_select", "gather"):
@@ -315,10 +322,6 @@ def _remat_op_flops(
             if in_p.sym == big_sym:
                 return 2 * max(1, int(in_p.factor))
         return None
-    if op in _CHEAP_ALU_OPS:
-        return inner_elems
-    if op in _HIGH_COST_EW_OPS:
-        return 8 * inner_elems
     if op == "einsum" and allow_einsum:
         macs = _per_unit_einsum_macs(
             nd, ops, step_idx, sym_shapes, big_sym, max_macs=max_einsum_macs
@@ -614,6 +617,7 @@ def _run_mincut_remat(
     jit_emit_before_consumer: bool = False,
     gemm_barrier_macs: int = 0,
     pre_barrier_only: bool = False,
+    elementwise_only: bool = False,
 ) -> tuple[
     list[tuple[Node, tuple[int, ...]]],
     tuple[int, ...],
@@ -693,6 +697,7 @@ def _run_mincut_remat(
                 big_sym,
                 allow_einsum=allow_einsum,
                 max_einsum_macs=max_einsum_macs,
+                elementwise_only=elementwise_only,
             )
 
     # Group phase consumers: for each phase p >= 1, collect all steps with
@@ -991,6 +996,40 @@ def _run_mincut_remat(
     return new_nodes, new_inputs, new_outputs, True
 
 
+def _derive_tier0_remat_budgets(
+    target: typing.Any | None,
+    *,
+    lowp_mode: bool,
+    explicit_tier0_bpu: int | None,
+) -> tuple[int, float, int]:
+    """Derive peak-aware Tier-0 trigger, roofline AI, and per-node overhead from ``CudaTargetInfo``."""
+    hw_prof = getattr(target, "hardware_profile", None) if target is not None else None
+    l2_bytes = getattr(hw_prof, "l2_cache_bytes", None)
+    cc_major = (
+        int(getattr(target, "compute_capability_major", 8)) if target is not None else 8
+    )
+
+    # Roofline-calibrated FLOP/byte threshold for pure elementwise remat:
+    # sm_80+ low-precision paths enjoy a higher compute-to-HBM ratio, making
+    # cheap activation derivative recomputation strictly faster than HBM round-trips.
+    ai_ew = (24.0 if cc_major >= 8 else 16.0) if lowp_mode else 12.0
+    overhead_b = 6 if lowp_mode else 12
+
+    if explicit_tier0_bpu is not None:
+        return int(explicit_tier0_bpu), ai_ew, overhead_b
+
+    # Scale default Tier-0 trigger with L2 capacity so graphs whose working set
+    # crowds the L2 chunk budget (>= ~1 KiB/unit in lowp, >= ~1.5 KiB/unit in
+    # FP32 on <=96 MiB L2 targets) still engage peak-aware elementwise remat.
+    if isinstance(l2_bytes, int) and l2_bytes > 0:
+        # Target keeping a 64K-unit chunk comfortably inside L2: l2_bytes / 65536.
+        l2_per_64k = max(512, min(2048, l2_bytes // 65536))
+        default_t0 = max(512, (l2_per_64k * 2) // 3) if lowp_mode else l2_per_64k
+    else:
+        default_t0 = 1024 if lowp_mode else 1536
+    return default_t0, ai_ew, overhead_b
+
+
 def rematerialize_long_lived_dynamic_steps(
     nodes: list[tuple[Node, tuple[int, ...]]],
     inputs: tuple[int, ...],
@@ -999,10 +1038,11 @@ def rematerialize_long_lived_dynamic_steps(
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
     symbol_order: typing.Sequence[str],
     index_target_symbols: typing.Mapping[str, str] | None = None,
-    tier0_trigger_bpu: int = 2048,
+    tier0_trigger_bpu: int | None = None,
     tier1_trigger_bpu: int = 81920,
     tier2_trigger_bpu: int = 163840,
     gemm_precision: str = "fp32",
+    target: typing.Any | None = None,
 ) -> tuple[
     list[tuple[Node, tuple[int, ...]]],
     tuple[int, ...],
@@ -1032,6 +1072,11 @@ def rematerialize_long_lived_dynamic_steps(
     step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
     prec = str(gemm_precision).lower()
     lowp_mode = prec in ("bf16", "fp16")
+    eff_tier0_bpu, ai_ew_target, ew_overhead_b = _derive_tier0_remat_budgets(
+        target,
+        lowp_mode=lowp_mode,
+        explicit_tier0_bpu=tier0_trigger_bpu,
+    )
     step_bpu = [
         int(_sym_product(sym_shapes[i]).factor)
         * (
@@ -1058,7 +1103,7 @@ def rematerialize_long_lived_dynamic_steps(
         tuple[tuple[str, int], ...],
     ]:
         """Run bandwidth-driven Tier-0 elementwise JIT remat on secondary dynamic symbols."""
-        sec_trigger = max(512, tier0_trigger_bpu // 2)
+        sec_trigger = max(512, eff_tier0_bpu // 2)
         for other_sym in symbol_order:
             if other_sym == big_sym:
                 continue
@@ -1140,12 +1185,122 @@ def rematerialize_long_lived_dynamic_steps(
                 )
         return cur_nodes, cur_inputs, cur_outputs
 
+    def _run_intra_phase_gemm_barrier_remat(
+        cur_nodes: list[tuple[Node, tuple[int, ...]]],
+        cur_inputs: tuple[int, ...],
+        cur_outputs: tuple[tuple[str, int], ...],
+    ) -> tuple[
+        list[tuple[Node, tuple[int, ...]]],
+        tuple[int, ...],
+        tuple[tuple[str, int], ...],
+    ]:
+        """Peak-aware intra-phase consumer remat of pure elementwise ops across GEMM barriers.
+
+        In second-order reverse-over-reverse AD, cheap activation derivatives
+        (e.g., clamp masks, sigmoid/silu/gelu derivatives) computed before a
+        dynamic contraction frequently stay live across that contraction into a
+        post-GEMM pointwise consumer. Cloning only pure elementwise cones once
+        per post-GEMM phase (never splitting a G1 -> Phi -> G2 stage and never
+        duplicating across co-fusible sibling consumers) reduces peak bytes/unit,
+        improves L2 chunk size, and collapses multi-output producer regions.
+        """
+        cur_shapes = _infer_step_sym_shapes(
+            cur_nodes, cur_inputs, dynamic_axes, symbol_order, index_target_symbols
+        )
+        cur_sym = [_sym_product(cur_shapes[i]).sym for i in range(len(cur_nodes))]
+        cur_bpu = [
+            int(_sym_product(cur_shapes[i]).factor)
+            * (
+                2
+                if (
+                    lowp_mode
+                    and cur_nodes[i][0].spec.dtype == "float32"
+                    and int(_sym_product(cur_shapes[i]).factor) >= 8
+                )
+                else int(cur_nodes[i][0].spec.itemsize)
+            )
+            if cur_sym[i] == big_sym
+            else 0
+            for i in range(len(cur_nodes))
+        ]
+        pre_peak, _ = _compute_peak_bpu(
+            cur_nodes, cur_outputs, cur_sym, cur_bpu, big_sym
+        )
+        # Skip intra-phase GEMM-barrier cloning on single-symbol FP32 graphs
+        # (such as standalone residual MLPs that fuse into zero-scratch
+        # `fused_fp32_mlp` kernels downstream); engage on low-precision graphs
+        # and high-cardinality multi-symbol graphs where `big_sym` dominates
+        # scratch pressure.
+        is_high_card_sym = len(symbol_order) >= 2 and big_sym not in (
+            (index_target_symbols or {}).values()
+        )
+        if not lowp_mode and not is_high_card_sym:
+            return cur_nodes, cur_inputs, cur_outputs
+        hw_p = getattr(target, "hardware_profile", None) if target is not None else None
+        l2_b = getattr(hw_p, "l2_cache_bytes", None)
+        if tier0_trigger_bpu is None and isinstance(l2_b, int) and l2_b > 0:
+            # Engage intra-phase GEMM-barrier remat only when per-unit live
+            # footprint crowds an L2 chunk (~L2 / 24576, e.g. 4 KiB/unit on
+            # 96 MiB L2), avoiding marginal recomputation when L2 already fits.
+            intra_trigger = max(eff_tier0_bpu, l2_b // 24576)
+        else:
+            intra_trigger = eff_tier0_bpu
+        if pre_peak < intra_trigger:
+            return cur_nodes, cur_inputs, cur_outputs
+        cand_nodes, cand_inputs, cand_outputs, did_intra = _run_mincut_remat(
+            cur_nodes,
+            cur_inputs,
+            cur_outputs,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            index_target_symbols=index_target_symbols,
+            big_sym=big_sym,
+            ai_target=ai_ew_target,
+            lowp_mode=lowp_mode,
+            allow_einsum=False,
+            max_einsum_macs=0,
+            per_node_overhead_bytes=ew_overhead_b,
+            min_cross_bpu=256 if lowp_mode else 512,
+            reorder_by_phase=False,
+            jit_emit_before_consumer=True,
+            gemm_barrier_macs=256,
+            elementwise_only=True,
+        )
+        if not did_intra:
+            return cur_nodes, cur_inputs, cur_outputs
+        post_shapes = _infer_step_sym_shapes(
+            cand_nodes, cand_inputs, dynamic_axes, symbol_order, index_target_symbols
+        )
+        post_sym = [_sym_product(post_shapes[i]).sym for i in range(len(cand_nodes))]
+        post_bpu = [
+            int(_sym_product(post_shapes[i]).factor)
+            * (
+                2
+                if (
+                    lowp_mode
+                    and cand_nodes[i][0].spec.dtype == "float32"
+                    and int(_sym_product(post_shapes[i]).factor) >= 8
+                )
+                else int(cand_nodes[i][0].spec.itemsize)
+            )
+            if post_sym[i] == big_sym
+            else 0
+            for i in range(len(cand_nodes))
+        ]
+        post_peak, _ = _compute_peak_bpu(
+            cand_nodes, cand_outputs, post_sym, post_bpu, big_sym
+        )
+        # Keep the intra-phase remat strictly when peak live footprint drops.
+        if post_peak < pre_peak:
+            return cand_nodes, cand_inputs, cand_outputs
+        return cur_nodes, cur_inputs, cur_outputs
+
     init_peak, _ = _compute_peak_bpu(nodes, outputs, step_sym, step_bpu, big_sym)
-    if init_peak < tier0_trigger_bpu:
+    if init_peak < eff_tier0_bpu:
         return _run_secondary_tier0(nodes, inputs, outputs)
 
     # Tier 0 (bandwidth-driven cheap elementwise JIT remat): when cross-phase
-    # dynamic footprint exceeds L2 cache (>= tier0_trigger_bpu) but does not need
+    # dynamic footprint exceeds L2 cache (>= eff_tier0_bpu) but does not need
     # full GEMM block checkpointing (< tier1_trigger_bpu), run exact s-t min-cut
     # with allow_einsum=False and emit cloned cheap ops just-in-time before their
     # consumer without phase reordering. This eliminates saved sigmoid/SiLU/SwiGLU/
@@ -1160,14 +1315,17 @@ def rematerialize_long_lived_dynamic_steps(
             symbol_order=symbol_order,
             index_target_symbols=index_target_symbols,
             big_sym=big_sym,
-            ai_target=24.0 if lowp_mode else 12.0,
+            ai_target=ai_ew_target,
             lowp_mode=lowp_mode,
             allow_einsum=False,
             max_einsum_macs=0,
-            per_node_overhead_bytes=6 if lowp_mode else 12,
+            per_node_overhead_bytes=ew_overhead_b,
             min_cross_bpu=256 if lowp_mode else 512,
             reorder_by_phase=False,
             jit_emit_before_consumer=True,
+        )
+        nodes, inputs, outputs = _run_intra_phase_gemm_barrier_remat(
+            nodes, inputs, outputs
         )
         return _run_secondary_tier0(nodes, inputs, outputs)
 

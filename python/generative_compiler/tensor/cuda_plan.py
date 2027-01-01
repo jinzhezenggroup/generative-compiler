@@ -981,6 +981,7 @@ def plan_cuda(
                 "tier1_trigger_bpu": int(remat_tier1_bpu),
                 "tier2_trigger_bpu": int(remat_tier2_bpu),
                 "gemm_precision": str(remat_prec),
+                "target": target,
             }
             if remat_tier0_bpu is not None:
                 remat_kwargs["tier0_trigger_bpu"] = int(remat_tier0_bpu)

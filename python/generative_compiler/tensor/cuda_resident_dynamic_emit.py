@@ -42,6 +42,11 @@ import re
 import typing
 from fractions import Fraction
 
+from ._cuda_dynamic.dynk_dual_sum import (
+    emit_dynk_gemm_tn_64x64_sum2,
+    emit_dynk_gemm_tn_narrow_sum2,
+    emit_dynk_gemm_tn_wmma_sum2,
+)
 from ._cuda_dynamic.nodelocal_inline_mma import (
     InlineMmaBudget,
     InlineMmaGemmSpec,
@@ -188,6 +193,7 @@ from .cuda_resident_dynamic_plan import (
 from .cuda_resident_dynamic_plan import (
     _RunGroupedBatchedGemm as _RunGroupedBatchedGemm,
 )
+from .dynamic_remat import _compute_phases
 from .dynamic_symbolic import (
     DynamicAxisSpec,
     SymDim,
@@ -5669,11 +5675,7 @@ def emit_cuda_resident_dynamic_source(
                 if not kd_g.is_static:
                     m_gv, n_gv = int(md_g.factor), int(nd_g.factor)
                     can_lowp_dk = (is_dynamic_step[a_g] and is_dynamic_step[b_g]) or (
-                        ta_g
-                        and not tb_g
-                        and m_gv <= 128
-                        and n_gv <= 128
-                        and (m_gv * n_gv) <= 8192
+                        ta_g and not tb_g and m_gv <= 256 and n_gv <= 256
                     )
                     if can_lowp_dk:
                         if a_g in concat_gemm_elided:
@@ -5723,9 +5725,8 @@ def emit_cuda_resident_dynamic_source(
                     can_lowp_dk_b = (is_dynamic_step[a_g] and is_dynamic_step[b_g]) or (
                         ta_g
                         and not tb_g
-                        and m_gv <= 128
-                        and n_gv <= 128
-                        and (m_gv * n_gv) <= 8192
+                        and m_gv <= 256
+                        and n_gv <= 256
                         and b_gv * ((m_gv + 63) // 64) * ((n_gv + 63) // 64) <= 64
                     )
                     if can_lowp_dk_b:
@@ -7105,10 +7106,51 @@ def emit_cuda_resident_dynamic_source(
     uses_conv_gemm = False
     uses_dynk_gemm_tn_64 = False
     uses_dynk_gemm_tn_64_b2 = False
+    uses_dynk_gemm_tn_64_sum2 = False
     uses_dynk_gemm_tn_narrow = False
     uses_dynk_gemm_tn_narrow_b2 = False
+    uses_dynk_gemm_tn_narrow_sum2 = False
     uses_dynk_gemm_tn_wmma = False
     uses_dynk_gemm_tn_wmma_b2 = False
+    uses_dynk_gemm_tn_wmma_sum2 = False
+    _dynk_target_ctas_per_sm = min(
+        4, max(1, int(getattr(plan.target, "maximum_blocks_per_sm", 16)))
+    )
+
+    def _dynk_tn_size_ok(m_v: int, n_v: int) -> bool:
+        """Size gate for split-K dynamic-K TN GEMM kernels (tiled across grid_dk).
+
+        Lifts the legacy 8192-element cap to full `128x128` (<=2x2 64x64 WMMA
+        spatial tiles, <=2x operand reads) so `96x96` and `128x128` weight
+        gradients avoid cuBLAS serialization + `fp16_scratch` casts, while
+        letting `>128` matrices (where 3x3+ tiling amplifies HBM traffic) stay
+        on cuBLAS's large-tile Tensor Core kernels.
+        """
+        if use_lowp_gemm:
+            return m_v <= 128 and n_v <= 128
+        return m_v <= 128 and n_v <= 128 and (m_v * n_v) <= 16384
+
+    def _dynk_splitk_params(
+        el_v: int, *, gxy_v: int = 1, wmma_v: bool = True
+    ) -> tuple[int, str]:
+        """Hardware-parameterized (target_ctas_per_sm, k_per_cta_expr) for split-K TN GEMMs.
+
+        Balances single-kernel SM saturation against multi-stream concurrency
+        (preserving 4-stream overlap across lanes[0..3] on small/medium output
+        tiles while scaling `max_sk` up to `_dynk_target_ctas_per_sm` for wide
+        tiled outputs `M*N > 16384`).
+        """
+        sk_m = 1 if el_v <= 4096 else (2 if el_v <= 16384 else _dynk_target_ctas_per_sm)
+        if el_v <= 512:
+            kc = "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+        elif el_v <= 2048:
+            kc = "(K_g64 >= 16384LL ? 512LL : 256LL)"
+        elif wmma_v and gxy_v == 1:
+            kc = "(K_g64 >= 24576LL ? 512LL : 256LL)"
+        else:
+            kc = "256LL"
+        return sk_m, kc
+
     uses_lowp_bcast_a_gemm = False
     uses_lowp_bcast_a_tiled_gemm = False
     uses_auto_csr = False
@@ -7252,6 +7294,107 @@ def emit_cuda_resident_dynamic_source(
             static_gemm_add_target[_ch_a] = _add_s
             static_gemm_add_scale[_ch_a] = _cf_a
 
+    # Pass 3A-Dual (Dual-Sum Dynamic-K Weight-Gradient Fusion):
+    # Hook onto Pass 3A (`static_gemm_add_elided`) to fuse pairs of same-shape,
+    # same-K `TN` dynamic-K contractions `C += alpha0*(A0^T@B0) + alpha1*(A1^T@B1)`
+    # into ONE single split-K CTA kernel anchored at the later step `g1`,
+    # reusing 1x SMEM + 1x FP32 accumulator registers sequentially (or loading A
+    # once when A0 == A1). Chunk-safety guard: only pair across the same phase
+    # on high-cardinality chunked axes so no dynamic operand crosses a chunk
+    # segment boundary.
+    _beta1_aliased_dyn_slots: set[int] = {
+        dyn_slot_id[s_b1] for s_b1 in gemm_beta1_alias if s_b1 in dyn_slot_id
+    }
+    dual_sum_dynk_partner: dict[int, int] = {}  # g1 (anchor) -> g0 (elided)
+    dual_sum_dynk_elided: set[int] = set()  # {g0, ...}
+    _ds2_meta: dict[
+        int, tuple[int, int, int, int, SymDim]
+    ] = {}  # g -> (a, b, m, n, kd)
+    _ds2_nodes_proxy = [(st.node, st.inputs) for st in plan.steps]
+    _ds2_step_sym = [_sym_product(sym_shapes[k]).sym for k in range(len(plan.steps))]
+    _ds2_phase_cache: dict[str, list[int]] = {}
+    _ds2_idx_targets = frozenset((index_target_symbols or {}).values())
+    for _add_s in sorted(static_gemm_add_elided):
+        _a_ins_d = plan.steps[_add_s].inputs
+        _cands_by_sig: dict[tuple[int, int, SymDim], list[int]] = {}
+        for _cg in sorted(_a_ins_d):
+            if (
+                _cg in broadcast_batched_gemms
+                or _cg in run_grouped_gemms
+                or _cg in step_to_region
+                or _cg in dyn_slot_id
+                or _cg in csr_absorbed
+                or _cg in bss_absorbed
+                or _cg in mlp_absorbed
+                or _cg in interleaved_a_src
+                or _cg in interleaved_b_src
+                or plan.steps[_cg].virtual
+                or plan.steps[_cg].node.spec.dtype != "float32"
+            ):
+                continue
+            _bd_d, _md_d, _nd_d, _kd_d = _gemm_sym_dims(plan, _cg, sym_shapes)
+            if not (
+                _bd_d.is_static
+                and _bd_d.factor == 1
+                and not _kd_d.is_static
+                and _kd_d.sym is not None
+                and _md_d.is_static
+                and _nd_d.is_static
+            ):
+                continue
+            _kind_d = str(plan.steps[_cg].gemm)
+            _sw_d = _kind_d.startswith("direct-swap-")
+            _fl_d = _kind_d.removeprefix("direct-swap-").removeprefix("direct-")
+            if not (_fl_d[0] == "T" and _fl_d[1] == "N"):
+                continue
+            _as_d, _bs_d = (
+                (plan.steps[_cg].inputs[1], plan.steps[_cg].inputs[0])
+                if _sw_d
+                else (plan.steps[_cg].inputs[0], plan.steps[_cg].inputs[1])
+            )
+            if _sw_d:
+                _md_d, _nd_d = _nd_d, _md_d
+            _mv_d, _nv_d = int(_md_d.factor), int(_nd_d.factor)
+            if not _dynk_tn_size_ok(_mv_d, _nv_d):
+                continue
+            if (
+                _as_d in concat_gemm_elided
+                or _bs_d in concat_gemm_elided
+                or _as_d not in dyn_slot_id
+                or _bs_d not in dyn_slot_id
+                or dyn_slot_id[_as_d] in _beta1_aliased_dyn_slots
+                or dyn_slot_id[_bs_d] in _beta1_aliased_dyn_slots
+            ):
+                continue
+            _ds2_meta[_cg] = (_as_d, _bs_d, _mv_d, _nv_d, _kd_d)
+            _cands_by_sig.setdefault((_mv_d, _nv_d, _kd_d), []).append(_cg)
+        for (_mv_d, _nv_d, _kd_d), _cg_list in _cands_by_sig.items():
+            if len(_cg_list) < 2:
+                continue
+            _sym_d = _kd_d.sym
+            assert _sym_d is not None
+            _is_low_card = (len(sym_order) > 1) and (_sym_d in _ds2_idx_targets)
+            if not _is_low_card and _sym_d not in _ds2_phase_cache:
+                _ep_d, _, _ = _compute_phases(_ds2_nodes_proxy, _ds2_step_sym, _sym_d)
+                _ds2_phase_cache[_sym_d] = _ep_d
+            _used_d: set[int] = set()
+            for _i0, _g0_d in enumerate(_cg_list):
+                if _i0 in _used_d:
+                    continue
+                for _i1 in range(_i0 + 1, len(_cg_list)):
+                    if _i1 in _used_d:
+                        continue
+                    _g1_d = _cg_list[_i1]
+                    if not _is_low_card:
+                        _ep_s = _ds2_phase_cache[_sym_d]
+                        if _ep_s[_g0_d] != _ep_s[_g1_d]:
+                            continue
+                    dual_sum_dynk_partner[_g1_d] = _g0_d
+                    dual_sum_dynk_elided.add(_g0_d)
+                    _used_d.add(_i0)
+                    _used_d.add(_i1)
+                    break
+
     # Pass 3B (Generalized Shared-A Dual-Output Dynamic-K GEMM Fusion):
     # Pair two independent Case 1b dynamic-K weight-gradient GEMMs (A^T @ B0 -> C0,
     # A^T @ B1 -> C1) sharing the exact same activation matrix A and K extent when
@@ -7263,7 +7406,9 @@ def emit_cuda_resident_dynamic_source(
     _sb2_meta: dict[int, tuple[int, int, int, int, SymDim, int, int, int]] = {}
     for _gi in sorted(gemm_steps):
         if (
-            _gi in broadcast_batched_gemms
+            _gi in dual_sum_dynk_partner
+            or _gi in dual_sum_dynk_elided
+            or _gi in broadcast_batched_gemms
             or _gi in run_grouped_gemms
             or _gi in step_to_region
             or _gi in dyn_slot_id
@@ -7710,9 +7855,6 @@ def emit_cuda_resident_dynamic_source(
     dynk_single_prologue: dict[int, tuple[str, dict[str, typing.Any]]] = {}
     dynk_prologue_elided_regions: set[int] = set()
     dynk_prologue_elided_steps: set[int] = set()
-    _beta1_aliased_dyn_slots: set[int] = {
-        dyn_slot_id[s_b1] for s_b1 in gemm_beta1_alias if s_b1 in dyn_slot_id
-    }
 
     _PROLOGUE_EXPENSIVE_OPS = frozenset(
         {
@@ -8004,7 +8146,9 @@ def emit_cuda_resident_dynamic_source(
     # Scan standalone & 2-slice concat-split Case-1b dynamic-K GEMMs for prologues.
     for _gi_p in sorted(gemm_steps):
         if (
-            _gi_p in shared_a_b2_partner
+            _gi_p in dual_sum_dynk_partner
+            or _gi_p in dual_sum_dynk_elided
+            or _gi_p in shared_a_b2_partner
             or _gi_p in shared_a_b2_elided
             or _gi_p in broadcast_batched_gemms
             or _gi_p in run_grouped_gemms
@@ -8043,11 +8187,12 @@ def emit_cuda_resident_dynamic_source(
         _mv_p, _nv_p = int(_md_p.factor), int(_nd_p.factor)
         if _bs_p in concat_gemm_elided and _as_p not in concat_gemm_elided:
             _cb_slices = concat_gemm_elided[_bs_p]
+            _cb_max_n = 128 if (use_lowp_gemm and _mv_p <= 32) else 64
             if (
                 _as_p in dyn_slot_id
                 and len(_cb_slices) == 2
                 and 16 <= _mv_p <= 64
-                and 16 <= _nv_p <= 64
+                and 16 <= _nv_p <= _cb_max_n
                 and (_mv_p % 4) == 0
             ):
                 (_sb0_p, _off0_p, _sn0_p), (_sb1_p, _off1_p, _sn1_p) = _cb_slices
@@ -14317,14 +14462,16 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
         last_fp16_scratch_step = step_id
         last_fp16_scratch_op = producer_op if step_id is not None else None
 
+    emitted_tile_gemm_ids: set[int] = set()
     for i, step in enumerate(plan.steps):
-        if (
+        if i not in tile_gemm_by_anchor and (
             (step.virtual and i not in force_materialize_steps)
             or i in uniform_constants
             or i in fused_dot_absorbed
             or i in concat_gemm_elided
             or i in slice_gemm_elided
             or i in static_gemm_add_elided
+            or i in dual_sum_dynk_elided
             or i in interleaved_batched_elided
             or i in shared_a_b2_elided
             or i in nl_scatter_absorbed
@@ -14544,6 +14691,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                         prefix=prefix,
                     )
                 kernel_defs.append(_tg_ksrc)
+                emitted_tile_gemm_ids.add(_tgr.region_id)
                 _add_eval(
                     _tg_launch,
                     _tgr.first_step,
@@ -15246,12 +15394,13 @@ __global__ void __launch_bounds__(256) {kname}(
                     # Fuse 2-slice A^T @ concat(B0, B1) into a single dynamic-K
                     # launch that reads the shared A matrix once per tile.
                     fused_b2_done = False
+                    _max_nb2_c = 128 if (use_lowp_gemm and m_g_val <= 32) else 64
                     if (
                         b_step in concat_gemm_elided
                         and a_step not in concat_gemm_elided
                         and len(sub_specs_1b) == 2
                         and m_g_val <= 64
-                        and n_g_val <= 64
+                        and n_g_val <= _max_nb2_c
                         and m_g_val >= 16
                         and n_g_val >= 16
                     ):
@@ -15293,16 +15442,9 @@ __global__ void __launch_bounds__(256) {kname}(
                                 gxy_o: int = 1,
                                 wmma_o: bool = True,
                             ) -> str:
-                                el_o = m_o * n_o
-                                sm_o = 1 if el_o <= 4096 else 2
-                                if el_o <= 512:
-                                    kc_o = "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-                                elif el_o <= 2048:
-                                    kc_o = "(K_g64 >= 16384LL ? 512LL : 256LL)"
-                                elif wmma_o and gxy_o == 1:
-                                    kc_o = "(K_g64 >= 24576LL ? 512LL : 256LL)"
-                                else:
-                                    kc_o = "256LL"
+                                sm_o, kc_o = _dynk_splitk_params(
+                                    m_o * n_o, gxy_v=gxy_o, wmma_v=wmma_o
+                                )
                                 ms_rhs = (
                                     f"({sm_o} * ctx->sm_count)"
                                     if gxy_o == 1
@@ -15334,7 +15476,11 @@ __global__ void __launch_bounds__(256) {kname}(
                                     if m_g_val <= 16
                                     else (32 if m_g_val <= 32 else 64)
                                 )
-                                bn_2 = 32 if n_g_val <= 32 else 64
+                                bn_2 = (
+                                    32
+                                    if n_g_val <= 32
+                                    else (64 if n_g_val <= 64 else 128)
+                                )
                                 if use_lowp_gemm:
                                     uses_dynk_gemm_tn_wmma = True
                                 else:
@@ -15383,7 +15529,11 @@ __global__ void __launch_bounds__(256) {kname}(
                                     if m_g_val <= 16
                                     else (32 if m_g_val <= 32 else 64)
                                 )
-                                bn_2 = 32 if n_g_val <= 32 else 64
+                                bn_2 = (
+                                    32
+                                    if n_g_val <= 32
+                                    else (64 if n_g_val <= 64 else 128)
+                                )
                                 sk_s_2 = _dynk_splitk_setup_2(
                                     m_g_val, n_g_val, wmma_o=True
                                 )
@@ -15430,7 +15580,7 @@ __global__ void __launch_bounds__(256) {kname}(
                             else f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[sub_b_s]}ULL)"
                         )
                         sc_p = f"(({c_ptr}) + {c_off_el}LL)"
-                        if sm_v <= 128 and sn_v <= 128 and (sm_v * sn_v) <= 8192:
+                        if _dynk_tn_size_ok(sm_v, sn_v):
                             use_wmma_s = use_lowp_gemm and (
                                 (sm_v >= 16 and sn_v >= 16)
                                 or (sa_lowp and sb_lowp and sm_v >= 8 and sn_v >= 16)
@@ -15482,19 +15632,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                 gy_s = (sm_v + bm_s - 1) // bm_s
                                 gxy_s = max(1, gx_s * gy_s)
                                 el_s = sm_v * sn_v
-                                sk_mult_s = 1 if el_s <= 4096 else 2
-                                kc_s = (
-                                    "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-                                    if el_s <= 512
-                                    else (
-                                        "(K_g64 >= 16384LL ? 512LL : 256LL)"
-                                        if el_s <= 2048
-                                        else (
-                                            "(K_g64 >= 24576LL ? 512LL : 256LL)"
-                                            if gxy_s == 1
-                                            else "256LL"
-                                        )
-                                    )
+                                sk_mult_s, kc_s = _dynk_splitk_params(
+                                    el_s, gxy_v=gxy_s, wmma_v=True
                                 )
                                 split_calls.append(
                                     f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); const int64_t k_cta = {kc_s}; int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
@@ -15605,9 +15744,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         and trans_a
                         and not trans_b
                         and i not in fp16_dyn_steps
-                        and m_g_val <= 128
-                        and n_g_val <= 128
-                        and (m_g_val * n_g_val) <= 8192
+                        and _dynk_tn_size_ok(m_g_val, n_g_val)
                     )
                     a_is_lowp_dk = (not step_is_f64) and (a_step in fp16_dyn_steps)
                     b_is_lowp_dk = (not step_is_f64) and (b_step in fp16_dyn_steps)
@@ -15623,7 +15760,179 @@ __global__ void __launch_bounds__(256) {kname}(
                         if b_is_lowp_dk
                         else b_ptr
                     )
-                    if i in shared_a_b2_partner:
+                    if i in dual_sum_dynk_partner:
+                        # Pass 3A-Dual: Emit fused Dual-Sum dynamic-K GEMM for (g0, i):
+                        # C += alpha0 * (A0^T @ B0) + alpha1 * (A1^T @ B1) in one CTA launch.
+                        g0_ds = dual_sum_dynk_partner[i]
+                        a0_ds, b0_ds, _, _, _ = _ds2_meta[g0_ds]
+                        alpha0_ds = float(
+                            Fraction(*plan.steps[g0_ds].node.attrs["coefficient"])
+                        )
+                        if g0_ds in static_gemm_add_scale:
+                            alpha0_ds *= static_gemm_add_scale[g0_ds]
+                        a0_lp_ds = a0_ds in fp16_dyn_steps
+                        b0_lp_ds = b0_ds in fp16_dyn_steps
+                        ta0_ds = lowp_ty if a0_lp_ds else "float"
+                        tb0_ds = lowp_ty if b0_lp_ds else "float"
+                        a0_ptr_ds = f"reinterpret_cast<const {ta0_ds}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[a0_ds]}])"
+                        b0_ptr_ds = f"reinterpret_cast<const {tb0_ds}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[b0_ds]}])"
+                        gemm_dyn_reads.extend([dyn_slot_id[a0_ds], dyn_slot_id[b0_ds]])
+                        gemm_r_sl = tuple(
+                            {
+                                *gemm_r_sl,
+                                dyn_slot_id[a0_ds],
+                                dyn_slot_id[b0_ds],
+                            }
+                        )
+                        gemm_uses_cublas = False
+                        # Always accumulate via atomicAdd (`write_direct = 0`):
+                        # Pass 3A pre-zeros every `static_gemm_add_elided` target
+                        # in `batched_static_zero_ranges`, and chunked E-axis
+                        # loops may hit `split_k == 1` on a short tail chunk,
+                        # where `write_direct = 1` would overwrite prior chunks.
+                        wd_ds = "0"
+                        shared_a_ds = (a0_ds == a_step) and (alpha0_ds == alpha_val)
+                        shared_a_lit = "true" if shared_a_ds else "false"
+                        use_wmma_ds = use_lowp_gemm and (
+                            (m_g_val >= 16 and n_g_val >= 16)
+                            or (
+                                a0_lp_ds
+                                and b0_lp_ds
+                                and a_is_lowp_dk
+                                and b_is_lowp_dk
+                                and m_g_val >= 8
+                                and n_g_val >= 16
+                            )
+                            or (
+                                a0_lp_ds
+                                and b0_lp_ds
+                                and a_is_lowp_dk
+                                and b_is_lowp_dk
+                                and n_g_val >= 8
+                                and m_g_val >= 16
+                            )
+                        )
+                        use_narrow_ds = (not use_wmma_ds) and (
+                            (m_g_val <= 32 and n_g_val <= 16)
+                            or (n_g_val <= 32 and m_g_val <= 16)
+                            or (m_g_val <= 64 and (m_g_val % 4 == 0) and n_g_val <= 8)
+                            or (n_g_val <= 64 and (n_g_val % 4 == 0) and m_g_val <= 8)
+                        )
+                        if use_narrow_ds:
+                            uses_dynk_gemm_tn_narrow_sum2 = True
+                            swap_nr = (m_g_val < n_g_val) and (
+                                n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8)
+                            )
+                            nr_m, nr_n = (
+                                (n_g_val, m_g_val) if swap_nr else (m_g_val, n_g_val)
+                            )
+                            nr_a0, nr_b0 = (
+                                (b0_ptr_ds, a0_ptr_ds)
+                                if swap_nr
+                                else (a0_ptr_ds, b0_ptr_ds)
+                            )
+                            nr_a1, nr_b1 = (
+                                (b_ptr_dk, a_ptr_dk)
+                                if swap_nr
+                                else (a_ptr_dk, b_ptr_dk)
+                            )
+                            nr_ta0, nr_tb0 = (
+                                (tb0_ds, ta0_ds) if swap_nr else (ta0_ds, tb0_ds)
+                            )
+                            nr_ta1, nr_tb1 = (
+                                (tb_dk, ta_dk) if swap_nr else (ta_dk, tb_dk)
+                            )
+                            nr_shared_a = (
+                                (nr_m <= 32)
+                                and (
+                                    (b0_ds == b_step) if swap_nr else (a0_ds == a_step)
+                                )
+                                and (alpha0_ds == alpha_val)
+                            )
+                            nr_sh_lit = "true" if nr_shared_a else "false"
+                            nr_tr = 1 if swap_nr else 0
+                            max_m_nr = (
+                                4
+                                if nr_m <= 4
+                                else (
+                                    8
+                                    if nr_m <= 8
+                                    else (
+                                        16 if nr_m <= 16 else (32 if nr_m <= 32 else 64)
+                                    )
+                                )
+                            )
+                            max_n_nr = 4 if nr_n <= 4 else (8 if nr_n <= 8 else 16)
+                            sk_mult_nr = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            k_cta_nr = 1024 if (m_g_val * n_g_val <= 64) else 256
+                            gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_nr} * ctx->sm_count));
+      int split_k = static_cast<int>((K_g64 + {k_cta_nr - 1}LL) / {k_cta_nr}LL);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+      {prefix}dynk_gemm_tn_narrow_sum2<{nr_ta0}, {nr_tb0}, {nr_ta1}, {nr_tb1}, {max_m_nr}, {max_n_nr}, {nr_sh_lit}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(
+          {nr_m}, {nr_n}, K_g64, {alpha0_ds:.9e}f, {alpha_val:.9e}f, {nr_a0}, {nr_b0}, {nr_a1}, {nr_b1}, {c_ptr},
+          {n_g_val}, split_k, {wd_ds}, {nr_tr});
+    }}
+  }}"""
+                        elif use_wmma_ds:
+                            uses_dynk_gemm_tn_wmma_sum2 = True
+                            bm_ds = (
+                                16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                            )
+                            bn_ds = (
+                                16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64)
+                            )
+                            gx_ds = (n_g_val + bn_ds - 1) // bn_ds
+                            gy_ds = (m_g_val + bm_ds - 1) // bm_ds
+                            gxy_ds = max(1, gx_ds * gy_ds)
+                            el_ds = m_g_val * n_g_val
+                            sk_mult_ds, kc_ds = _dynk_splitk_params(
+                                el_ds, gxy_v=gxy_ds, wmma_v=True
+                            )
+                            gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_ds} * ctx->sm_count) / {gxy_ds});
+      const int64_t k_cta = {kc_ds};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+      dim3 grid_dk({gx_ds}u, {gy_ds}u, static_cast<unsigned int>(split_k));
+      {prefix}dynk_gemm_tn_wmma_sum2<{lowp_ty}, {ta0_ds}, {tb0_ds}, {ta_dk}, {tb_dk}, {bm_ds}, {bn_ds}, {shared_a_lit}><<<grid_dk, 256, 0, stream>>>(
+          {m_g_val}, {n_g_val}, K_g64, {alpha0_ds:.9e}f, {alpha_val:.9e}f, {a0_ptr_ds}, {b0_ptr_ds}, {a_ptr_dk}, {b_ptr_dk}, {c_ptr},
+          {n_g_val}, split_k, {wd_ds});
+    }}
+  }}"""
+                        else:
+                            uses_dynk_gemm_tn_64_sum2 = True
+                            bm_ds = (
+                                16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                            )
+                            gx_ds = (n_g_val + 63) // 64
+                            gy_ds = (m_g_val + bm_ds - 1) // bm_ds
+                            gxy_ds = max(1, gx_ds * gy_ds)
+                            el_ds = m_g_val * n_g_val
+                            sk_mult_ds, kc_ds = _dynk_splitk_params(
+                                el_ds, gxy_v=gxy_ds, wmma_v=False
+                            )
+                            gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_ds} * ctx->sm_count) / {gxy_ds});
+      const int64_t k_cta = {kc_ds};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+      dim3 grid_dk({gx_ds}u, {gy_ds}u, static_cast<unsigned int>(split_k));
+      {prefix}dynk_gemm_tn_64x64_sum2<{ta0_ds}, {tb0_ds}, {ta_dk}, {tb_dk}, {bm_ds}, {shared_a_lit}><<<grid_dk, 256, 0, stream>>>(
+          {m_g_val}, {n_g_val}, K_g64, {alpha0_ds:.9e}f, {alpha_val:.9e}f, {a0_ptr_ds}, {b0_ptr_ds}, {a_ptr_dk}, {b_ptr_dk}, {c_ptr},
+          {n_g_val}, split_k, {wd_ds});
+    }}
+  }}"""
+                    elif i in shared_a_b2_partner:
                         # Pass 3B: Emit fused shared-A dual-output dynamic-K GEMM for (i, g1).
                         g1_b2 = shared_a_b2_partner[i]
                         _, b1_s_b2, _, n1_b2, _, c1_out_s, _, _ = _sb2_meta[g1_b2]
@@ -15667,25 +15976,10 @@ __global__ void __launch_bounds__(256) {kname}(
                         )
                         n_tot_b2 = n_g_val + n1_b2
                         el_b2 = m_g_val * n_tot_b2
-                        sk_mult_p = 1 if el_b2 <= 4096 else 2
-                        kc_b2_wmma = (
-                            "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-                            if el_b2 <= 512
-                            else (
-                                "(K_g64 >= 16384LL ? 512LL : 256LL)"
-                                if el_b2 <= 2048
-                                else "(K_g64 >= 24576LL ? 512LL : 256LL)"
-                            )
+                        sk_mult_p, kc_b2_wmma = _dynk_splitk_params(
+                            el_b2, gxy_v=1, wmma_v=True
                         )
-                        kc_b2_f32 = (
-                            "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-                            if el_b2 <= 512
-                            else (
-                                "(K_g64 >= 16384LL ? 512LL : 256LL)"
-                                if el_b2 <= 2048
-                                else "256LL"
-                            )
-                        )
+                        _, kc_b2_f32 = _dynk_splitk_params(el_b2, gxy_v=1, wmma_v=False)
                         is_narrow_pair = bool(_sb2_meta[i][7])
                         if is_narrow_pair:
                             uses_dynk_gemm_tn_narrow_b2 = True
@@ -15921,19 +16215,8 @@ __global__ void __launch_bounds__(256) {kname}(
                                 for k in range(len(sym_order))
                             )
                             el_tk = m_g_val * n_g_val
-                            sk_mult_tk = 1 if el_tk <= 4096 else 2
-                            kc_tk = (
-                                "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-                                if el_tk <= 512
-                                else (
-                                    "(K_g64 >= 16384LL ? 512LL : 256LL)"
-                                    if el_tk <= 2048
-                                    else (
-                                        "(K_g64 >= 24576LL ? 512LL : 256LL)"
-                                        if use_wmma_dk
-                                        else "256LL"
-                                    )
-                                )
+                            sk_mult_tk, kc_tk = _dynk_splitk_params(
+                                el_tk, gxy_v=1, wmma_v=use_wmma_dk
                             )
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
@@ -16004,19 +16287,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             gy_tk = (m_g_val + bm_tk - 1) // bm_tk
                             gxy_tk = max(1, gx_tk * gy_tk)
                             el_tk = m_g_val * n_g_val
-                            sk_mult_tk = 1 if el_tk <= 4096 else 2
-                            kc_tk = (
-                                "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-                                if el_tk <= 512
-                                else (
-                                    "(K_g64 >= 16384LL ? 512LL : 256LL)"
-                                    if el_tk <= 2048
-                                    else (
-                                        "(K_g64 >= 24576LL ? 512LL : 256LL)"
-                                        if gxy_tk == 1
-                                        else "256LL"
-                                    )
-                                )
+                            sk_mult_tk, kc_tk = _dynk_splitk_params(
+                                el_tk, gxy_v=gxy_tk, wmma_v=True
                             )
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
@@ -16042,15 +16314,8 @@ __global__ void __launch_bounds__(256) {kname}(
                             gxy_tk = max(1, gx_tk * gy_tk)
                             uses_dynk_gemm_tn_64 = True
                             el_tk = m_g_val * n_g_val
-                            sk_mult_tk = 1 if el_tk <= 4096 else 2
-                            kc_tk = (
-                                "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-                                if el_tk <= 512
-                                else (
-                                    "(K_g64 >= 16384LL ? 512LL : 256LL)"
-                                    if el_tk <= 2048
-                                    else "256LL"
-                                )
+                            sk_mult_tk, kc_tk = _dynk_splitk_params(
+                                el_tk, gxy_v=gxy_tk, wmma_v=False
                             )
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
@@ -16181,9 +16446,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     and trans_a
                     and not trans_b
                     and i not in fp16_dyn_steps
-                    and m_g_val <= 128
-                    and n_g_val <= 128
-                    and (m_g_val * n_g_val) <= 8192
+                    and _dynk_tn_size_ok(m_g_val, n_g_val)
                     and b_cnt * ((m_g_val + 63) // 64) * ((n_g_val + 63) // 64) <= 64
                 )
                 a_is_lowp_dkb = (not step_is_f64) and (a_step in fp16_dyn_steps)
@@ -16276,10 +16539,11 @@ __global__ void __launch_bounds__(256) {kname}(
                         gx_tk = (n_g_val + bn_tkb - 1) // bn_tkb
                         gy_tk = (m_g_val + bm_tkb - 1) // bm_tkb
                         gxy_tk = max(1, gx_tk * gy_tk * b_cnt)
+                        sk_mult_b = _dynk_target_ctas_per_sm if gxy_tk >= 4 else 2
                         gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
-      const int max_sk = std::max(1, (2 * ctx->sm_count) / {gxy_tk});
+      const int max_sk = std::max(1, ({sk_mult_b} * ctx->sm_count) / {gxy_tk});
       int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
@@ -20087,6 +20351,16 @@ __global__ void __launch_bounds__(256) {kname}(
                     chunk_kind="normal" if gen_chunk_ok else "none",
                 )
 
+    if len(emitted_tile_gemm_ids) != len(tile_gemm_regions):
+        missing_tg = sorted(
+            r.region_id
+            for r in tile_gemm_regions
+            if r.region_id not in emitted_tile_gemm_ids
+        )
+        raise RuntimeError(
+            f"TileCrossGemm anchor emission mismatch: missing region_ids {missing_tg}"
+        )
+
     # 7a-0. Dependency-preserving symbolic-axis op coalescing:
     #       Reorders independent static or lower-cardinality ops out of the middle
     #       of high-cardinality symbolic-axis runs so Pass 7a can form maximal
@@ -21180,7 +21454,7 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
   constexpr int kN_T = BN / 16;
   constexpr int kMN_T = kM_T * kN_T;
   constexpr int kWKSplit = (kMN_T <= 8) ? (8 / kMN_T) : 1;
-  constexpr int kBK = (kMN_T == 1) ? 128 : ((kMN_T == 16) ? 32 : 64);
+  constexpr int kBK = (kMN_T == 1) ? 128 : ((kMN_T == 16 || BN == 128) ? 32 : 64);
   constexpr int kSA = BM + 8;
   constexpr int kSB = BN + 8;
   constexpr int kTileElems = BM * BN;
@@ -21231,8 +21505,9 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
         nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
       }}
     }} else {{
-      const int wm = (warp_id >> 1) * 16;
-      const int wn = (warp_id & 1) * 32;
+      constexpr int kNPairs = kN_T / 2;
+      const int wm = (warp_id / kNPairs) * 16;
+      const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
 #pragma unroll
       for (int ks = 0; ks < 32; ks += 16) {{
         nvcuda::wmma::load_matrix_sync(fa, sA_c + ks * kSA + wm, kSA);
@@ -21416,8 +21691,9 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
     const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
     nvcuda::wmma::store_matrix_sync(sm_c + kh * kTileElems + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
   }} else {{
-    const int wm = (warp_id >> 1) * 16;
-    const int wn = (warp_id & 1) * 32;
+    constexpr int kNPairs = kN_T / 2;
+    const int wm = (warp_id / kNPairs) * 16;
+    const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
     nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
     nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn + 16, fc1, BN, nvcuda::wmma::mem_row_major);
   }}
@@ -22127,7 +22403,19 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64_b2(
 """,
         )
 
-    if uses_dynk_gemm_tn_wmma or uses_dynk_gemm_tn_64:
+    if uses_dynk_gemm_tn_wmma_sum2:
+        kernel_defs.insert(0, emit_dynk_gemm_tn_wmma_sum2(prefix))
+    if uses_dynk_gemm_tn_64_sum2:
+        kernel_defs.insert(0, emit_dynk_gemm_tn_64x64_sum2(prefix))
+    if uses_dynk_gemm_tn_narrow_sum2:
+        kernel_defs.insert(0, emit_dynk_gemm_tn_narrow_sum2(prefix))
+
+    if (
+        uses_dynk_gemm_tn_wmma
+        or uses_dynk_gemm_tn_64
+        or uses_dynk_gemm_tn_wmma_sum2
+        or uses_dynk_gemm_tn_64_sum2
+    ):
         kernel_defs.insert(
             0,
             f"""
@@ -22519,9 +22807,12 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow_b2(
 
     if (
         uses_dynk_gemm_tn_64
+        or uses_dynk_gemm_tn_64_sum2
         or uses_dynk_gemm_tn_narrow
         or uses_dynk_gemm_tn_narrow_b2
+        or uses_dynk_gemm_tn_narrow_sum2
         or uses_dynk_gemm_tn_wmma
+        or uses_dynk_gemm_tn_wmma_sum2
     ):
         bf16_dynk_helpers = (
             f"""
@@ -22824,7 +23115,7 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         uses_cusolver=uses_cusolver,
         uses_conv_gemm=uses_conv_gemm,
         use_bf16_gemm=use_bf16_gemm,
-        use_wmma_dynk=uses_dynk_gemm_tn_wmma,
+        use_wmma_dynk=(uses_dynk_gemm_tn_wmma or uses_dynk_gemm_tn_wmma_sum2),
         use_fp8_fused_mlp=use_fp8_fused_mlp,
         scaled_bilinear_defs=scaled_bilinear_defs,
         static_arena_bytes=static_arena_bytes,

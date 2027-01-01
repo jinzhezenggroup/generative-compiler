@@ -97,7 +97,7 @@ class TileGemmBudget:
         target: typing.Any,
         *,
         target_ctas_per_sm: int = 3,
-        max_phi_steps: int = 40,
+        max_phi_steps: int | None = None,
     ) -> TileGemmBudget:
         """Derive SMEM, register, occupancy, and tile-M budgets from ``CudaTargetInfo``."""
         cc_major = int(getattr(target, "compute_capability_major", 8))
@@ -133,6 +133,14 @@ class TileGemmBudget:
         )
         raw_regs = regs_per_sm // (max(1, min_active_warps) * warp_size)
         max_regs = min(hw_max_regs, (raw_regs // 8) * 8)
+        # Second-order reverse-mode pointwise stages (e.g. gated-activation
+        # Hessian-vector products) have ~45-75 scalar lane-private ops with low
+        # live register pressure; scale the phi step limit with target registers.
+        resolved_max_phi = (
+            int(max_phi_steps)
+            if max_phi_steps is not None
+            else (80 if max_regs >= 64 else 40)
+        )
 
         return cls(
             supported=(cc_major >= 8 and warp_size == 32),
@@ -148,7 +156,7 @@ class TileGemmBudget:
             target_ctas_per_sm=eff_ctas,
             min_active_warps=min_active_warps,
             max_bm=max_bm,
-            max_phi_steps=max_phi_steps,
+            max_phi_steps=resolved_max_phi,
         )
 
     def select_tile_m(
@@ -1112,7 +1120,16 @@ def match_tile_cross_gemm_regions(
             # fused kernel at the latest absorbed step strictly between
             # max_in_step and min_ext_cons so both H and G2 are produced before
             # any consumer reads them while preserving topological order.
-            valid_anchors = [s for s in absorbed_cand if max_in_step < s < min_ext_cons]
+            # Never pick a virtual or excluded step as anchor_step: the main
+            # emission loop skips virtual/elided steps before dispatching
+            # tile_gemm_by_anchor, which would otherwise drop the fused kernel.
+            valid_anchors = [
+                s
+                for s in absorbed_cand
+                if max_in_step < s < min_ext_cons
+                and not plan.steps[s].virtual
+                and s not in excluded_steps
+            ]
             if not valid_anchors:
                 continue
             anchor_step = max(valid_anchors)
@@ -1131,16 +1148,28 @@ def match_tile_cross_gemm_regions(
             continue
         if max_in_step >= anchor_step:
             continue
-        if len(phi_steps) > hw_budget.max_phi_steps:
+        # Allow expanded register-budget phi chains only when there are zero
+        # dynamic external inputs; otherwise each dynamic external read inside
+        # the MMA register layout incurs 4x uncoalesced L2 sector amplification
+        # and amplifies register pressure across the 32x-unrolled pointwise loop.
+        eff_max_phi = (
+            hw_budget.max_phi_steps
+            if not dyn_ext_ins
+            else min(40, hw_budget.max_phi_steps)
+        )
+        if len(phi_steps) > eff_max_phi:
             continue
         save_z = bool(g1_ext_cons)
-        # Roofline cost model: fusing G1 -> Phi -> G2 must eliminate HBM
-        # materialization of at least one intermediate (Z or H). If BOTH Z and
-        # H escape to external consumers, fusing writes 3 full matrices from one
-        # kernel with zero HBM write reduction and can block downstream dynK
-        # operand prologues.
+        # Joint dual-save fusion: when BOTH pre-activation Z and post-activation
+        # H escape to external consumers (common in second-order E+F training),
+        # fusing G1 -> Phi -> G2 saves zero HBM writes (both Z and H must still
+        # be written) and only eliminates the HBM reads of Z and H plus 1-2
+        # launches. Restrict dual-save to pure `phi(Z)` stages with zero
+        # dynamic external reads (`not dyn_ext_ins`), so uncoalesced per-lane
+        # LDGs cannot outweigh the saved reads vs cuBLAS + coalesced NodeLocal.
         if save_z and save_h:
-            continue
+            if not phi_steps or h_save_step == g1 or dyn_ext_ins:
+                continue
         # Keep externally-referenced virtual wrappers / shared virtual ops out
         # of absorbed_steps so downstream consumers still alias/inline them cleanly.
         absorbed = frozenset(({g1, g2} | phi_steps) - h_virt_keep - shared_virt_keep)
