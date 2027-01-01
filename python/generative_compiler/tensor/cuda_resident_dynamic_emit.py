@@ -59,6 +59,12 @@ from ._cuda_dynamic.nodelocal_inline_simt import (
     emit_inline_simt_step_code,
     match_inline_simt_gemms,
 )
+from ._cuda_dynamic.nodelocal_receiver_csr import (
+    ReceiverCsrBudget,
+    emit_receiver_csr_kernel_and_launches,
+    emit_receiver_csr_scatter_stmt,
+    match_receiver_csr_region,
+)
 from ._cuda_dynamic.run_grouped_mma import (
     RunGroupedMmaBudget,
     RunGroupedSimtFp32Budget,
@@ -7519,6 +7525,8 @@ def emit_cuda_resident_dynamic_source(
                 _used_idx.add(_idx1)
                 break
     auto_csr_dst_idx_slot: int | None = None
+    nl_receiver_csr_budget = ReceiverCsrBudget.from_target(plan.target)
+    nl_receiver_csr_launches: dict[int, tuple[str, str, str]] = {}
     load_time_stmts: list[str] = []
     topo_eval_stmts: list[str] = []
     eval_stmts: list[str] = []
@@ -10011,6 +10019,7 @@ __global__ void __launch_bounds__(256) {kname}(
     region_emitted: set[int] = set()
 
     def _emit_region_kernel(reg: _NodeLocalRegion) -> tuple[str, str]:
+        nonlocal uses_auto_csr, auto_csr_dst_idx_slot
         reg_sym = reg.sym_name
         reg_sid = sym_ids[reg_sym]
         fused_fp16_info = fused_fp16_reg_step.get(reg.region_id)
@@ -12868,6 +12877,63 @@ __global__ void __launch_bounds__(256) {kname}(
             node_w = 32
             nodes_per_blk = 4
         threads_per_blk = nodes_per_blk * node_w
+        has_non_scatter_edge_outputs = any(
+            s in reg.external_outputs
+            and s not in nl_scatter_elided_outputs
+            and s in dyn_slot_id
+            and s not in dynk_prologue_detached_outputs
+            and not (s == fp16_step and fp16_skip_f32)
+            for s in live_reg_steps
+        )
+        rc_spec = match_receiver_csr_region(
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_order=sym_order,
+            reg_sym=reg_sym,
+            reg_scatters=reg_scatters,
+            active_eval_steps=active_eval_steps,
+            all_eval_set=all_eval_set,
+            smem_inlines=reg.smem_inlines,
+            smem_aliases=reg.smem_aliases,
+            dyn_slot_id=dyn_slot_id,
+            fp16_dyn_steps=fp16_dyn_steps,
+            zero_ins=zero_ins,
+            node_w=node_w,
+            smem_f=smem_f,
+            has_inline_mma=has_inline_gemm,
+            has_non_scatter_edge_outputs=has_non_scatter_edge_outputs,
+            auto_csr_dst_idx_slot=auto_csr_dst_idx_slot,
+            budget=nl_receiver_csr_budget,
+        )
+        rc_used_direct_atomic = [False]
+        if rc_spec is not None:
+            if rc_spec.enables_new_auto_csr:
+                uses_auto_csr = True
+                auto_csr_dst_idx_slot = rc_spec.primary_map_slot
+            # Reuse `cur_d` directly in registers instead of reloading primary map.
+            _pm_cty = (
+                "std::int64_t"
+                if rc_spec.primary_map_dtype == "int64"
+                else "std::int32_t"
+            )
+            _pm_vn = nl_local_vars.get(rc_spec.primary_map_step)
+            if _pm_vn is not None:
+                nl_reg_decls = [
+                    (
+                        f"  const {_pm_cty} {_pm_vn} = static_cast<{_pm_cty}>(cur_d);"
+                        if f"const {_pm_cty} {_pm_vn} =" in _d_ln
+                        else _d_ln
+                    )
+                    for _d_ln in nl_reg_decls
+                ]
+            else:
+                nl_local_vars[rc_spec.primary_map_step] = (
+                    "cur_d"
+                    if rc_spec.primary_map_dtype == "int64"
+                    else "static_cast<std::int32_t>(cur_d)"
+                )
+            for _hg in rc_spec.hoisted_gathers:
+                nl_local_vars[_hg.sel_step] = _hg.var_name
         # Hoist repeated lane-aligned external vector inputs (1 < W <= 32, both FP32
         # and BF16/FP16, plus contiguous virtual slices) into per-lane registers when
         # node_w == 32 (both <32, 1> and <32, nodes_per_blk> launch with kNodeW=32,
@@ -12986,6 +13052,23 @@ __global__ void __launch_bounds__(256) {kname}(
                 return []
             out_sc: list[str] = []
             for sc_step_u, map_u, dst_sid_u, w_sc_u in scs_u:
+                if rc_spec is not None:
+                    out_sc.append(
+                        emit_receiver_csr_scatter_stmt(
+                            rc_spec,
+                            sc_step=sc_step_u,
+                            map_step=map_u,
+                            dst_sid=dst_sid_u,
+                            w_sc=w_sc_u,
+                            elem_off_expr=elem_off_expr,
+                            can_blk_red=can_blk_red,
+                            dyn_slot_id=dyn_slot_id,
+                            eff_use_offs_ptr=eff_use_offs_ptr,
+                            map_dtype=plan.steps[map_u].node.spec.dtype,
+                            used_direct_atomic_flag=rc_used_direct_atomic,
+                        )
+                    )
+                    continue
                 mi_u = _sc_map_idx[(map_u, dst_sid_u)]
                 dst_sl_u = dyn_slot_id[sc_step_u]
                 dst_off_u = (
@@ -14207,6 +14290,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 and (
                     (s in nl_reg_promoted and nl_reg_promoted[s] >= 64)
                     or bool(re.search(r"reg_s\d+\[", inner_block))
+                    or bool(re.search(r"sc_acc_\d+\[", inner_block))
                 )
             ):
                 # Unroll lane-aligned multi-row register-array loops so `(j) >> 5u`
@@ -14344,6 +14428,35 @@ __global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
     }}
   }}"""
             return ksrc, launch
+        if rc_spec is not None:
+            rc_ksrc, rc_full, rc_pre_zero, rc_chunk = (
+                emit_receiver_csr_kernel_and_launches(
+                    rc_spec,
+                    kname=kname,
+                    prefix=prefix,
+                    reg_sid=reg_sid,
+                    smem_f=smem_f,
+                    smem_slot_params=smem_slot_params,
+                    smem_slot_args=smem_slot_args,
+                    sym_params=sym_params,
+                    sym_args=sym_args,
+                    hoisted_offs=hoisted_offs,
+                    nl_reg_decls=nl_reg_decls,
+                    body_lines=body_lines,
+                    dyn_slot_id=dyn_slot_id,
+                    eff_use_offs_ptr=eff_use_offs_ptr,
+                    lowp_ty=lowp_ty,
+                    lowp_1_to_f=lowp_1_to_f,
+                    budget=nl_receiver_csr_budget,
+                    used_direct_atomic_on_primary=rc_used_direct_atomic[0],
+                )
+            )
+            nl_receiver_csr_launches[reg.region_id] = (
+                rc_full,
+                rc_pre_zero,
+                rc_chunk,
+            )
+            return rc_ksrc, rc_full
         sc_smem_decl_nl = ""
         sc_init_nl = ""
         if reg_scatters:
@@ -14733,17 +14846,23 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                 )
                 reg_sc_list = nl_scatter_by_reg.get(reg.region_id)
                 if reg_sc_list:
-                    _sc_zero_parts = [
-                        f"  {{\n"
-                        f"    const int64_t dst_cnt = ({_w_z}LL * ctx->sym_extents[{_ds_z}]);\n"
-                        f"    if (dst_cnt > 0) {{\n"
-                        f"      cudaMemsetAsync(reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[_sc_z]}]), 0, static_cast<size_t>(dst_cnt) * sizeof(float), stream);\n"
-                        f"    }}\n"
-                        f"  }}"
-                        for _, _sc_z, _, _ds_z, _w_z in reg_sc_list
-                    ]
-                    nl_pre_zero = "\n".join(_sc_zero_parts)
-                    nl_full_stmt = f"{nl_pre_zero}\n{launch}"
+                    if reg.region_id in nl_receiver_csr_launches:
+                        nl_full_stmt, nl_pre_zero, nl_chunk_launch = (
+                            nl_receiver_csr_launches[reg.region_id]
+                        )
+                    else:
+                        _sc_zero_parts = [
+                            f"  {{\n"
+                            f"    const int64_t dst_cnt = ({_w_z}LL * ctx->sym_extents[{_ds_z}]);\n"
+                            f"    if (dst_cnt > 0) {{\n"
+                            f"      cudaMemsetAsync(reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[_sc_z]}]), 0, static_cast<size_t>(dst_cnt) * sizeof(float), stream);\n"
+                            f"    }}\n"
+                            f"  }}"
+                            for _, _sc_z, _, _ds_z, _w_z in reg_sc_list
+                        ]
+                        nl_pre_zero = "\n".join(_sc_zero_parts)
+                        nl_full_stmt = f"{nl_pre_zero}\n{launch}"
+                        nl_chunk_launch = launch
                     nl_chunk_kind = "accum" if nl_chunk_ok else "none"
                     nl_acc_writes = tuple(
                         dyn_slot_id[_sc_z]
@@ -14753,6 +14872,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                 else:
                     nl_pre_zero = ""
                     nl_full_stmt = launch
+                    nl_chunk_launch = ""
                     nl_chunk_kind = "normal" if nl_chunk_ok else "none"
                     nl_acc_writes = ()
                 reg_op_id = _add_eval(
@@ -14766,7 +14886,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                     chunk_sym=reg.sym_name if nl_chunk_ok else None,
                     chunk_kind=nl_chunk_kind,
                     pre_zero_stmt=nl_pre_zero if nl_chunk_ok else "",
-                    chunk_stmt=launch if (reg_sc_list and nl_chunk_ok) else "",
+                    chunk_stmt=nl_chunk_launch if (reg_sc_list and nl_chunk_ok) else "",
                     writes_scratch=uses_fp16_scr,
                     accum_writes=nl_acc_writes,
                 )
