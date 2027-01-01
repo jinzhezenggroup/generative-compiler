@@ -275,6 +275,7 @@ class EvalChunkInfo:
     chunk_kind: str = "none"
     pre_zero_stmt: str = ""
     chunk_stmt: str = ""
+    mode1_band_stmt: str = ""
     mode2_chunk_stmt: str = ""
     is_dst_csr_reduction: bool = False
     is_pointwise_node_op: bool = False
@@ -8565,6 +8566,7 @@ def emit_cuda_resident_dynamic_source(
         chunk_kind: str = "none",
         pre_zero_stmt: str = "",
         chunk_stmt: str = "",
+        mode1_band_stmt: str = "",
         mode2_chunk_stmt: str = "",
         reads_scratch: bool = False,
         writes_scratch: bool = False,
@@ -8596,6 +8598,8 @@ def emit_cuda_resident_dynamic_source(
                 stmt = stmt + _csuf
                 if chunk_stmt:
                     chunk_stmt = chunk_stmt + _csuf
+                if mode1_band_stmt:
+                    mode1_band_stmt = mode1_band_stmt + _csuf
                 if mode2_chunk_stmt:
                     mode2_chunk_stmt = mode2_chunk_stmt + _csuf
         eval_stmts.append(stmt)
@@ -8605,6 +8609,7 @@ def emit_cuda_resident_dynamic_source(
                 chunk_kind=chunk_kind,
                 pre_zero_stmt=pre_zero_stmt,
                 chunk_stmt=chunk_stmt or stmt,
+                mode1_band_stmt=mode1_band_stmt or chunk_stmt or stmt,
                 mode2_chunk_stmt=mode2_chunk_stmt or chunk_stmt or stmt,
                 is_dst_csr_reduction=is_dst_csr_reduction,
                 is_pointwise_node_op=is_pointwise_node_op,
@@ -10753,9 +10758,11 @@ __global__ void __launch_bounds__(256) {kname}(
             )
 
     rc_moment_fwd_launch: dict[
-        int, tuple[str, str, str, str, list[int], list[int]]
+        int, tuple[str, str, str, str, str, str, bool, list[int], list[int]]
     ] = {}
-    rc_moment_bwd_launch: dict[int, tuple[str, str, str, list[int], list[int]]] = {}
+    rc_moment_bwd_launch: dict[
+        int, tuple[str, str, str, str, str, frozenset[int], list[int], list[int]]
+    ] = {}
     if rc_moment_match.fwd_groups or rc_moment_match.bwd_groups:
         if (
             auto_csr_dst_idx_slot is None
@@ -10776,29 +10783,37 @@ __global__ void __launch_bounds__(256) {kname}(
             fg_r_slots = tuple(dyn_slot_id[it.r_step] for it in fg.items)
             fg_m_slots = tuple(dyn_slot_id[it.m_step] for it in fg.items)
             fg_u_slot = dyn_slot_id[fg.u_base_step]
-            fg_ksrc, fg_full, fg_chunk, fg_pre_zero = (
-                emit_receiver_moment_fwd_kernel_and_launch(
-                    fg,
-                    prefix=prefix,
-                    sym_e_id=sym_ids[fg.e_sym],
-                    sym_n_id=sym_ids[fg.n_sym],
-                    u_base_slot=fg_u_slot,
-                    dst_slot=fg_dst_slot,
-                    r_slots=fg_r_slots,
-                    m_slots=fg_m_slots,
-                    can_use_auto_csr=fg_can_auto,
-                    budget=rc_moment_budget,
-                    u_is_lowp=(fg.u_base_step in fp16_dyn_steps),
-                    lowp_ty=lowp_ty,
-                    lowp_1_to_f=lowp_1_to_f,
-                )
+            (
+                fg_ksrc,
+                fg_full,
+                fg_chunk,
+                fg_band_m1,
+                fg_band_m2,
+                fg_pre_zero,
+            ) = emit_receiver_moment_fwd_kernel_and_launch(
+                fg,
+                prefix=prefix,
+                sym_e_id=sym_ids[fg.e_sym],
+                sym_n_id=sym_ids[fg.n_sym],
+                u_base_slot=fg_u_slot,
+                dst_slot=fg_dst_slot,
+                r_slots=fg_r_slots,
+                m_slots=fg_m_slots,
+                can_use_auto_csr=fg_can_auto,
+                budget=rc_moment_budget,
+                u_is_lowp=(fg.u_base_step in fp16_dyn_steps),
+                lowp_ty=lowp_ty,
+                lowp_1_to_f=lowp_1_to_f,
             )
             kernel_defs.append(fg_ksrc)
             rc_moment_fwd_launch[fg.anchor_step] = (
                 fg_full,
                 fg_chunk,
+                fg_band_m1,
+                fg_band_m2,
                 fg_pre_zero,
                 fg.e_sym,
+                fg_can_auto,
                 list(fg_m_slots),
                 [fg_u_slot, fg_dst_slot, *fg_r_slots],
             )
@@ -10834,7 +10849,13 @@ __global__ void __launch_bounds__(256) {kname}(
                 dyn_slot_id[it.dr_step] if it.dr_step is not None else None
                 for it in bg.items
             )
-            bg_ksrc, bg_full, bg_chunk = emit_receiver_moment_bwd_kernel_and_launch(
+            (
+                bg_ksrc,
+                bg_full,
+                bg_chunk,
+                bg_band_m1,
+                bg_band_m2,
+            ) = emit_receiver_moment_bwd_kernel_and_launch(
                 bg,
                 prefix=prefix,
                 sym_e_id=sym_ids[bg.e_sym],
@@ -10881,7 +10902,10 @@ __global__ void __launch_bounds__(256) {kname}(
             rc_moment_bwd_launch[bg.anchor_step] = (
                 bg_full,
                 bg_chunk,
+                bg_band_m1,
+                bg_band_m2,
                 bg.e_sym,
+                frozenset(bg_dm_slots) if bg_can_auto else frozenset(),
                 bg_writes,
                 bg_reads,
             )
@@ -16014,7 +16038,17 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
             )
             continue
         if i in rc_moment_fwd_launch:
-            _rm_full, _rm_chunk, _rm_pz, _rm_sym, _rm_w, _rm_r = rc_moment_fwd_launch[i]
+            (
+                _rm_full,
+                _rm_chunk,
+                _rm_m1,
+                _rm_m2,
+                _rm_pz,
+                _rm_sym,
+                _rm_is_csr_red,
+                _rm_w,
+                _rm_r,
+            ) = rc_moment_fwd_launch[i]
             _add_eval(
                 _rm_full,
                 i,
@@ -16027,11 +16061,23 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                 chunk_kind="accum",
                 pre_zero_stmt=_rm_pz,
                 chunk_stmt=_rm_chunk,
+                mode1_band_stmt=_rm_m1,
+                mode2_chunk_stmt=_rm_m2,
                 accum_writes=tuple(_rm_w),
+                is_dst_csr_reduction=_rm_is_csr_red,
             )
             continue
         if i in rc_moment_bwd_launch:
-            _rm_full, _rm_chunk, _rm_sym, _rm_w, _rm_r = rc_moment_bwd_launch[i]
+            (
+                _rm_full,
+                _rm_chunk,
+                _rm_m1,
+                _rm_m2,
+                _rm_sym,
+                _rm_dst_n_slots,
+                _rm_w,
+                _rm_r,
+            ) = rc_moment_bwd_launch[i]
             _add_eval(
                 _rm_full,
                 i,
@@ -16043,6 +16089,9 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                 chunk_sym=_rm_sym,
                 chunk_kind="normal",
                 chunk_stmt=_rm_chunk,
+                mode1_band_stmt=_rm_m1,
+                mode2_chunk_stmt=_rm_m2,
+                reads_dst_only_node_slots=_rm_dst_n_slots,
             )
             continue
         if i in bss_bwd_skip_steps or i in bss_absorbed or i in rc_moment_absorbed:
@@ -22554,6 +22603,7 @@ __global__ void __launch_bounds__(256) {kname}(
             final_eval_stmts = blk_lines
     else:
         chunk_stmts_all = [info.chunk_stmt for info in eval_chunk_info]
+        mode1_band_stmts_all = [info.mode1_band_stmt for info in eval_chunk_info]
         mode2_stmts_all = [info.mode2_chunk_stmt for info in eval_chunk_info]
         # Precompute Mode 2 staging buffer offsets for all uses_receiver_bands segments
         # (d_offs tables at the front, followed by aliased per-segment staging slots).
@@ -22615,6 +22665,11 @@ __global__ void __launch_bounds__(256) {kname}(
                 band_staging_total_bytes = d_offs_table_total + max_stage_payload
 
         seg_body_stmts: list[str] = []
+        if macro_tile_rb_count > 0:
+            seg_body_stmts.append(
+                "  std::vector<int32_t> _eval_auto_rptr_cache;\n"
+                "  int32_t _eval_auto_rptr_state = -1;"
+            )
         cursor_op = 0
         for seg_idx, ((seg_lo, seg_hi, _, _), seg_cs) in enumerate(
             zip(best_chunk_segs, seg_chunk_sizes, strict=True)
@@ -22644,7 +22699,7 @@ __global__ void __launch_bounds__(256) {kname}(
             if rb_seg is not None and rb_seg.uses_receiver_bands:
                 # Wrap internal pointwise node_sym ops so they execute strictly
                 # over [_n0, _n1) inside every receiver band.
-                m1_src = list(chunk_stmts_all)
+                m1_src = list(mode1_band_stmts_all)
                 m2_src = list(mode2_stmts_all)
                 for n_op_i in rb_seg.internal_node_ops:
                     wrapped_n = _wrap_pointwise_node_op_for_band(
@@ -22688,6 +22743,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         mode1_band_lines=m1_lines,
                         mode2_staged_lines=m2_lines,
                         stage_slot_offsets=rb_seg_stage_offsets[seg_idx],
+                        has_eval_rptr_cache=True,
                     )
                 )
             else:

@@ -1116,26 +1116,119 @@ def _csr_ptr_setup_code(
     can_use_auto_csr: bool,
     e_sym: str,
     n_sym: str,
+    verified_csr: bool = False,
 ) -> list[str]:
     """Host snippet selecting external ``ctx->csr.d_row_ptr`` or GPU ``auto_csr``."""
     if can_use_auto_csr and e_sym == "E" and n_sym == "N":
+        d_rval_expr = (
+            "nullptr"
+            if verified_csr
+            else (
+                "use_ext_csr ? nullptr"
+                " : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset)"
+            )
+        )
         return [
             "    const bool use_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_nodes);",
             (
                 "    const int32_t* d_rptr = use_ext_csr ? ctx->csr.d_row_ptr"
                 " : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);"
             ),
-            (
-                "    const int32_t* d_rval = use_ext_csr ? nullptr"
-                " : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);"
-            ),
+            f"    const int32_t* d_rval = {d_rval_expr};",
+            "    const int32_t* d_rcnt = use_ext_csr ? ctx->csr.d_row_counts : nullptr;",
             "    const bool csr_ready = (use_ext_csr || ctx->auto_csr_offset != 0ULL);",
         ]
     return [
         "    const int32_t* d_rptr = nullptr;",
         "    const int32_t* d_rval = nullptr;",
+        "    const int32_t* d_rcnt = nullptr;",
         "    const bool csr_ready = false;",
     ]
+
+
+def _emit_warp_transpose_reduce_dr(
+    dr_vars: list[str],
+    *,
+    alpha_r: float,
+    store_fn: typing.Callable[[str, str], str],
+    tag: str,
+    ind: str,
+) -> list[str]:
+    """Emit warp-parallel transpose-reduce over ``dr_vars`` with coalesced stores.
+
+    Reduces ``M <= 32`` lane-distributed dot products across all 32 lanes into
+    lanes ``0..M-1`` using ``ceil(log2(P))`` pairwise lane-pack shuffles plus
+    ``5 - log2(P)`` butterfly shuffles (e.g. 16 shuffles for ``M=16`` instead
+    of 80 serialized shuffles) and stores all ``M`` results coalesced in one
+    transaction with zero shared memory and zero register spills.
+    """
+    m_cnt = len(dr_vars)
+    if m_cnt == 0:
+        return []
+    if m_cnt == 1:
+        dv = dr_vars[0]
+        val_dr = dv if alpha_r == 1.0 else f"({dv} * {_f32_lit(alpha_r)})"
+        return [
+            (
+                f"{ind}{dv} += __shfl_xor_sync(0xffffffffu, {dv}, 16);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 8);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 4);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 2);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 1);"
+            ),
+            f"{ind}if (lane == 0) {{ {store_fn('0', val_dr)} }}",
+        ]
+    lines: list[str] = []
+    # Process in slices of at most 32 outputs per coalesced warp store.
+    for base_off in range(0, m_cnt, 32):
+        chunk = dr_vars[base_off : base_off + 32]
+        c_len = len(chunk)
+        ctag = f"{tag}_{base_off}" if base_off > 0 else tag
+        if c_len == 1:
+            dv = chunk[0]
+            val_dr = dv if alpha_r == 1.0 else f"({dv} * {_f32_lit(alpha_r)})"
+            lines.append(
+                f"{ind}{dv} += __shfl_xor_sync(0xffffffffu, {dv}, 16);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 8);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 4);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 2);"
+                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 1);"
+            )
+            lines.append(f"{ind}if (lane == 0) {{ {store_fn(str(base_off), val_dr)} }}")
+            continue
+        p_pow = 1 << (c_len - 1).bit_length()
+        k_pack = p_pow.bit_length() - 1
+        cur: list[str | None] = list(chunk) + [None] * (p_pow - c_len)
+        for s_idx in range(k_pack):
+            mask = 1 << s_idx
+            nxt: list[str | None] = []
+            for j in range(0, len(cur), 2):
+                a_v, b_v = cur[j], cur[j + 1]
+                if a_v is None and b_v is None:
+                    nxt.append(None)
+                    continue
+                a_e = a_v if a_v is not None else "0.0f"
+                b_e = b_v if b_v is not None else "0.0f"
+                v_nm = f"_drp_{ctag}_{s_idx}_{j // 2}"
+                lines.append(
+                    f"{ind}const float {v_nm} = ((lane & {mask}) ? {b_e} : {a_e})"
+                    f" + __shfl_xor_sync(0xffffffffu, (lane & {mask}) ? {a_e} : {b_e}, {mask});"
+                )
+                nxt.append(v_nm)
+            cur = nxt
+        assert cur[0] is not None
+        w_nm = f"_drw_{ctag}"
+        lines.append(f"{ind}float {w_nm} = {cur[0]};")
+        d_xor = p_pow
+        while d_xor < 32:
+            lines.append(
+                f"{ind}{w_nm} += __shfl_xor_sync(0xffffffffu, {w_nm}, {d_xor});"
+            )
+            d_xor <<= 1
+        val_w = w_nm if alpha_r == 1.0 else f"({w_nm} * {_f32_lit(alpha_r)})"
+        idx_expr = "lane" if base_off == 0 else f"({base_off} + lane)"
+        lines.append(f"{ind}if (lane < {c_len}) {{ {store_fn(idx_expr, val_w)} }}")
+    return lines
 
 
 def emit_receiver_moment_fwd_kernel_and_launch(
@@ -1153,8 +1246,8 @@ def emit_receiver_moment_fwd_kernel_and_launch(
     u_is_lowp: bool = False,
     lowp_ty: str = "__nv_bfloat16",
     lowp_1_to_f: str = "__bfloat162float",
-) -> tuple[str, str, str, str]:
-    """Emit forward receiver-CSR bilinear moment kernel + (full, chunk, pre_zero) launches."""
+) -> tuple[str, str, str, str, str, str]:
+    """Emit forward receiver-CSR bilinear moment kernel + (full, chunk, band_m1, band_m2, pre_zero) launches."""
     kname = f"{prefix}rc_moment_fwd_g{grp.group_id}"
     n_items = len(grp.items)
     b_rep = grp.b_rep
@@ -1201,7 +1294,7 @@ def emit_receiver_moment_fwd_kernel_and_launch(
         lines_t.append(f"{ind}for (int _t = 0; _t < {t_len}; ++_t) acc[_t] = 0.0f;")
         lines_t.append(f"{ind}for (std::int32_t e = r_beg; e < r_end; ++e) {{")
         lines_t.append(
-            f"{ind}  const std::int64_t e_loc = static_cast<std::int64_t>(e - e_base);"
+            f"{ind}  const std::int64_t e_loc = static_cast<std::int64_t>(e - eff_e_base);"
         )
         lines_t.append(
             f"{ind}  const std::int64_t u_base_off = e_loc * {u_src_w}LL + {u_col_lo}LL + k_col;"
@@ -1239,17 +1332,19 @@ def emit_receiver_moment_fwd_kernel_and_launch(
         tile_cases.append("\n".join(lines_t))
 
     fb_lines: list[str] = [
-        f"    const std::int64_t e = warp_global / {k_chunks}LL;",
-        "    if (e >= n_edges) return;",
-        f"    const int kc = static_cast<int>(warp_global % {k_chunks}LL);",
-        "    const int k_col = kc * 32 + lane;",
-        "    const std::int64_t n = static_cast<std::int64_t>(dst_idx[e]);",
-        "    if (n < 0 || n >= n_nodes) return;",
-        f"    const std::int64_t u_base_off = e * {u_src_w}LL + {u_col_lo}LL + k_col;",
+        f"    const std::int64_t total_fb_warps = n_edges * {k_chunks}LL;",
+        f"    const std::int64_t warp_stride = static_cast<std::int64_t>(gridDim.x) * {warps_per_blk}LL;",
+        "    for (std::int64_t wg = warp_global; wg < total_fb_warps; wg += warp_stride) {",
+        f"      const std::int64_t e = wg / {k_chunks}LL;",
+        f"      const int kc = static_cast<int>(wg % {k_chunks}LL);",
+        "      const int k_col = kc * 32 + lane;",
+        "      const std::int64_t n = static_cast<std::int64_t>(dst_idx[e]);",
+        "      if (n < 0 || n >= n_nodes) continue;",
+        f"      const std::int64_t u_base_off = e * {u_src_w}LL + {u_col_lo}LL + k_col;",
     ]
     for b in range(b_rep):
         fb_lines.append(
-            f"    const float u_{b} = {_load_u(f'u_base_off + {b * k_dim}LL')};"
+            f"      const float u_{b} = {_load_u(f'u_base_off + {b * k_dim}LL')};"
         )
     for it_i, it in enumerate(grp.items):
         r_stride = it.m_rows * b_rep
@@ -1266,18 +1361,23 @@ def emit_receiver_moment_fwd_kernel_and_launch(
             if it.alpha != 1.0:
                 acc_expr = f"({acc_expr} * {_f32_lit(it.alpha)})"
             fb_lines.append(
-                f"    atomicAdd(M_{it_i} + n * {m_stride}LL + {r_loc * k_dim}LL + k_col, {acc_expr});"
+                f"      atomicAdd(M_{it_i} + n * {m_stride}LL + {r_loc * k_dim}LL + k_col, {acc_expr});"
             )
+    fb_lines.append("    }")
 
+    rtile_decl = f"    const int rtile = rem / {k_chunks};\n" if n_rtiles > 1 else ""
     ksrc = f"""template <bool kExactCsr, bool kChunked>
 __global__ __launch_bounds__({threads_per_blk}, {fwd_min_ctas})
 void {kname}(
     std::int64_t n_nodes,
     std::int64_t n_edges,
+    std::int64_t n_lo,
+    std::int64_t n_hi,
     std::int32_t e_base,
     std::int32_t e_lim,
     const std::int32_t* __restrict__ row_ptr,
     const std::int32_t* __restrict__ csr_valid,
+    const std::int32_t* __restrict__ d_row_counts,
     const {idx_cty}* __restrict__ dst_idx,
     const {u_cty}* __restrict__ U,
     {r_params},
@@ -1288,17 +1388,33 @@ void {kname}(
       static_cast<std::int64_t>(threadIdx.x >> 5);
   if constexpr (kExactCsr) {{
     if (csr_valid != nullptr && *csr_valid == 0) return;
-    const std::int64_t total_warps = n_nodes * {n_rtiles * k_chunks}LL;
+    const std::int64_t band_nodes = n_hi - n_lo;
+    if (band_nodes <= 0) return;
+    const std::int64_t total_warps = band_nodes * {n_rtiles * k_chunks}LL;
     if (warp_global >= total_warps) return;
-    const std::int64_t n = warp_global / {n_rtiles * k_chunks}LL;
+    const std::int64_t n = n_lo + warp_global / {n_rtiles * k_chunks}LL;
     const int rem = static_cast<int>(warp_global % {n_rtiles * k_chunks}LL);
-    const int rtile = rem / {k_chunks};
-    const int kc = rem % {k_chunks};
+{rtile_decl}    const int kc = rem % {k_chunks};
     const int k_col = kc * 32 + lane;
+    std::int32_t eff_e_base = e_base;
+    std::int32_t eff_e_lim = e_lim;
+    if constexpr (kChunked) {{
+      if (eff_e_base < 0) {{
+        const std::int32_t _bn0 = -1 - eff_e_base;
+        const std::int32_t _bn1 = eff_e_lim;
+        eff_e_base = __ldg(row_ptr + _bn0);
+        eff_e_lim = __ldg(row_ptr + _bn1);
+        if (eff_e_lim - eff_e_base > static_cast<std::int32_t>(n_edges)) {{
+          eff_e_lim = eff_e_base + static_cast<std::int32_t>(n_edges);
+        }}
+      }}
+    }}
     const std::int32_t orig_beg = __ldg(row_ptr + n);
-    const std::int32_t orig_end = __ldg(row_ptr + n + 1);
-    const std::int32_t r_beg = kChunked ? ((orig_beg > e_base) ? orig_beg : e_base) : orig_beg;
-    const std::int32_t r_end = kChunked ? ((orig_end < e_lim) ? orig_end : e_lim) : orig_end;
+    const std::int32_t orig_end = (d_row_counts != nullptr)
+        ? (orig_beg + __ldg(d_row_counts + n))
+        : __ldg(row_ptr + n + 1);
+    const std::int32_t r_beg = kChunked ? ((orig_beg > eff_e_base) ? orig_beg : eff_e_base) : orig_beg;
+    const std::int32_t r_end = kChunked ? ((orig_end < eff_e_lim) ? orig_end : eff_e_lim) : orig_end;
     if constexpr (kChunked) {{
       if (r_beg >= r_end) return;
     }}
@@ -1317,29 +1433,37 @@ void {kname}(
         f"reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{sl}])"
         for sl in m_slots
     )
-    zero_fallback_lines: list[str] = []
+    zero_if_invalid_lines: list[str] = []
+    zero_uncond_lines: list[str] = []
     pre_zero_lines: list[str] = []
     for it, sl in zip(grp.items, m_slots, strict=True):
         elems_expr = f"n_nodes * {it.m_rows * k_dim}LL"
+        memset_stmt = (
+            f"        cudaMemsetAsync(ctx->dynamic_arena + ctx->dyn_offsets[{sl}], 0, "
+            f"static_cast<size_t>({elems_expr}) * sizeof(float), stream);"
+        )
         pre_zero_lines.append(
             f"      cudaMemsetAsync(ctx->dynamic_arena + ctx->dyn_offsets[{sl}], 0, "
             f"static_cast<size_t>({elems_expr}) * sizeof(float), stream);"
         )
+        zero_uncond_lines.append(memset_stmt)
         if can_use_auto_csr and grp.e_sym == "E" and grp.n_sym == "N":
-            zero_fallback_lines.append(
-                f"        if (d_rval != nullptr) {{ "
-                f"const int zb = static_cast<int>((({elems_expr}) + 255LL) / 256LL); "
+            zero_if_invalid_lines.append(
+                f"          {{ const int zb = std::min<int>(static_cast<int>((({elems_expr}) + 255LL) / 256LL), std::max(256, ctx->sm_count * 4)); "
                 f"{prefix}auto_csr_zero_if_invalid_f32<<<zb, 256, 0, stream>>>("
                 f"reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{sl}]), "
                 f"{elems_expr}, d_rval); }}"
             )
         else:
-            zero_fallback_lines.append(
-                f"        cudaMemsetAsync(ctx->dynamic_arena + ctx->dyn_offsets[{sl}], 0, "
-                f"static_cast<size_t>({elems_expr}) * sizeof(float), stream);"
-            )
+            zero_if_invalid_lines.append(memset_stmt)
     csr_setup = _csr_ptr_setup_code(
         can_use_auto_csr=can_use_auto_csr, e_sym=grp.e_sym, n_sym=grp.n_sym
+    )
+    csr_setup_verified = _csr_ptr_setup_code(
+        can_use_auto_csr=can_use_auto_csr,
+        e_sym=grp.e_sym,
+        n_sym=grp.n_sym,
+        verified_csr=True,
     )
     launch_full = f"""  {{
     const std::int64_t n_nodes = ctx->sym_extents[{sym_n_id}];
@@ -1351,21 +1475,21 @@ void {kname}(
       if (csr_ready) {{
         const std::int64_t tw = n_nodes * {n_rtiles * k_chunks}LL;
         const int blks = static_cast<int>((tw + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
-        {kname}<true, false><<<blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, 0, 2147483647, d_rptr, d_rval, d_dst, d_u, {r_args}, {m_args});
+        {kname}<true, false><<<blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, 0, n_nodes, 0, 2147483647, d_rptr, d_rval, d_rcnt, d_dst, d_u, {r_args}, {m_args});
         if (d_rval != nullptr) {{
-{chr(10).join(zero_fallback_lines)}
+{chr(10).join(zero_if_invalid_lines)}
           if (n_edges > 0) {{
             const std::int64_t fb_w = n_edges * {k_chunks}LL;
-            const int fb_blks = static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
-            {kname}<false, false><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, 0, 2147483647, d_rptr, d_rval, d_dst, d_u, {r_args}, {m_args});
+            const int fb_blks = std::min<int>(static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL), std::max(256, ctx->sm_count * 4));
+            {kname}<false, false><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, 0, n_nodes, 0, 2147483647, d_rptr, d_rval, d_rcnt, d_dst, d_u, {r_args}, {m_args});
           }}
         }}
       }} else {{
-{chr(10).join(zero_fallback_lines)}
+{chr(10).join(zero_uncond_lines)}
         if (n_edges > 0) {{
           const std::int64_t fb_w = n_edges * {k_chunks}LL;
-          const int fb_blks = static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
-          {kname}<false, false><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, 0, 2147483647, nullptr, nullptr, d_dst, d_u, {r_args}, {m_args});
+          const int fb_blks = std::min<int>(static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL), std::max(256, ctx->sm_count * 4));
+          {kname}<false, false><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, 0, n_nodes, 0, 2147483647, nullptr, nullptr, nullptr, d_dst, d_u, {r_args}, {m_args});
         }}
       }}
     }}
@@ -1378,33 +1502,66 @@ void {kname}(
     }}
   }}"""
 
-    # Chunked launch: M_i already zeroed once by pre_zero_stmt before the chunk loop.
-    launch_chunk = f"""  {{
+    def _build_fwd_chunk(*, band_mode: bool, verified_csr: bool) -> str:
+        setup = csr_setup_verified if verified_csr else csr_setup
+        n_range_lines = (
+            [
+                "      const std::int64_t n_lo = static_cast<std::int64_t>(_n0);",
+                "      const std::int64_t n_hi = static_cast<std::int64_t>(_n1);",
+                "      const std::int64_t band_nodes = n_hi - n_lo;",
+            ]
+            if band_mode
+            else [
+                "      const std::int64_t n_lo = 0;",
+                "      const std::int64_t n_hi = n_nodes;",
+                "      const std::int64_t band_nodes = n_nodes;",
+            ]
+        )
+        fb_guard = (
+            ""
+            if verified_csr
+            else f"""
+        if (d_rval != nullptr) {{
+          const std::int64_t fb_w = n_edges * {k_chunks}LL;
+          const int fb_blks = std::min<int>(static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL), std::max(256, ctx->sm_count * 4));
+          {kname}<false, true><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, n_lo, n_hi, e_base, e_lim, d_rptr, d_rval, d_rcnt, d_dst, d_u, {r_args}, {m_args});
+        }}"""
+        )
+        return f"""  {{
     const std::int64_t n_nodes = ctx->sym_extents[{sym_n_id}];
     const std::int64_t n_edges = ctx->sym_extents[{sym_e_id}];
     if (n_nodes > 0 && n_edges > 0) {{
       const std::int32_t e_base = static_cast<std::int32_t>(_s0);
       const std::int32_t e_lim = static_cast<std::int32_t>(_s0 + _s_len);
+{chr(10).join(n_range_lines)}
       const {idx_cty}* d_dst = reinterpret_cast<const {idx_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dst_slot}]);
       const {u_cty}* d_u = reinterpret_cast<const {u_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{u_base_slot}]);
-{chr(10).join(csr_setup)}
+{chr(10).join(setup)}
       if (csr_ready) {{
-        const std::int64_t tw = n_nodes * {n_rtiles * k_chunks}LL;
-        const int blks = static_cast<int>((tw + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
-        {kname}<true, true><<<blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, e_base, e_lim, d_rptr, d_rval, d_dst, d_u, {r_args}, {m_args});
-        if (d_rval != nullptr) {{
-          const std::int64_t fb_w = n_edges * {k_chunks}LL;
-          const int fb_blks = static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
-          {kname}<false, true><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, e_base, e_lim, d_rptr, d_rval, d_dst, d_u, {r_args}, {m_args});
-        }}
+        if (band_nodes > 0) {{
+          const std::int64_t tw = band_nodes * {n_rtiles * k_chunks}LL;
+          const int blks = static_cast<int>((tw + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
+          {kname}<true, true><<<blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, n_lo, n_hi, e_base, e_lim, d_rptr, d_rval, d_rcnt, d_dst, d_u, {r_args}, {m_args});
+        }}{fb_guard}
       }} else {{
         const std::int64_t fb_w = n_edges * {k_chunks}LL;
-        const int fb_blks = static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
-        {kname}<false, true><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, e_base, e_lim, nullptr, nullptr, d_dst, d_u, {r_args}, {m_args});
+        const int fb_blks = std::min<int>(static_cast<int>((fb_w + {warps_per_blk - 1}LL) / {warps_per_blk}LL), std::max(256, ctx->sm_count * 4));
+        {kname}<false, true><<<fb_blks, {threads_per_blk}, 0, stream>>>(n_nodes, n_edges, n_lo, n_hi, e_base, e_lim, nullptr, nullptr, nullptr, d_dst, d_u, {r_args}, {m_args});
       }}
     }}
   }}"""
-    return ksrc, launch_full, launch_chunk, pre_zero_stmt
+
+    launch_chunk = _build_fwd_chunk(band_mode=False, verified_csr=False)
+    launch_band_m1 = _build_fwd_chunk(band_mode=True, verified_csr=True)
+    launch_band_m2 = _build_fwd_chunk(band_mode=True, verified_csr=False)
+    return (
+        ksrc,
+        launch_full,
+        launch_chunk,
+        launch_band_m1,
+        launch_band_m2,
+        pre_zero_stmt,
+    )
 
 
 def emit_receiver_moment_bwd_kernel_and_launch(
@@ -1428,8 +1585,8 @@ def emit_receiver_moment_bwd_kernel_and_launch(
     lowp_ty: str = "__nv_bfloat16",
     lowp_1_to_f: str = "__bfloat162float",
     lowp_f_to_1: str = "__float2bfloat16",
-) -> tuple[str, str, str]:
-    """Emit backward receiver-CSR bilinear moment kernel + (full, chunk) launches."""
+) -> tuple[str, str, str, str, str]:
+    """Emit backward receiver-CSR bilinear moment kernel + (full, chunk, band_m1, band_m2) launches."""
     kname = f"{prefix}rc_moment_bwd_g{grp.group_id}"
     n_items = len(grp.items)
     b_rep = grp.b_rep
@@ -1450,31 +1607,40 @@ def emit_receiver_moment_bwd_kernel_and_launch(
     param_decls: list[str] = [
         "std::int64_t n_nodes",
         "std::int64_t n_edges",
+        "std::int64_t n_lo",
+        "std::int64_t n_hi",
         "std::int32_t e_base",
         "std::int32_t e_lim",
         "int split_w",
         "const std::int32_t* __restrict__ row_ptr",
         "const std::int32_t* __restrict__ csr_valid",
+        "const std::int32_t* __restrict__ d_row_counts",
         f"const {idx_cty}* __restrict__ dst_idx",
     ]
     call_args_full: list[str] = [
         "n_nodes",
         "n_edges",
         "0",
+        "n_nodes",
+        "0",
         "2147483647",
         "split_w",
         "d_rptr",
         "d_rval",
+        "d_rcnt",
         "d_dst",
     ]
     call_args_chunk: list[str] = [
         "n_nodes",
         "n_edges",
+        "n_lo",
+        "n_hi",
         "e_base",
         "e_lim",
         "split_w",
         "d_rptr",
         "d_rval",
+        "d_rcnt",
         "d_dst",
     ]
     if u_base_slot is not None and any_dr:
@@ -1513,6 +1679,32 @@ def emit_receiver_moment_bwd_kernel_and_launch(
             call_args_full.append(dr_arg)
             call_args_chunk.append(dr_arg)
 
+    # Batch all dR reductions after FMAs when register pressure stays <= 16 extra regs.
+    can_batch_dr = (tot_rows * b_rep) <= 16
+    warps_per_blk = 8
+    threads_per_blk = 256
+    smem_elems = tot_rows * k_dim
+    # In SMEM row-loop mode (not can_batch_dr), stage per-row dR outputs in a tiny
+    # 8x32 warp SMEM strip (1024 B) so each item flushes dR in one coalesced burst.
+    max_dr_item_stride = max(
+        (
+            it.m_rows * b_rep
+            for it_i, it in enumerate(grp.items)
+            if dr_slots[it_i] is not None and u_base_slot is not None
+        ),
+        default=0,
+    )
+    use_smem_dr_strip = (
+        grp.use_smem
+        and (not can_batch_dr)
+        and any_dr
+        and (0 < max_dr_item_stride <= 32)
+        and (
+            (smem_elems * 4 + warps_per_blk * max_dr_item_stride * 4)
+            <= budget.smem_per_block
+        )
+    )
+
     def _emit_edge_body(
         dm_expr_fn: typing.Callable[[int, int, int, int], str],
         dm_dyn_expr_fn: typing.Callable[[int, str, int, int], str] | None,
@@ -1520,6 +1712,7 @@ def emit_receiver_moment_bwd_kernel_and_launch(
         ind: str,
         *,
         batch_dr_after_du: bool,
+        use_dr_smem: bool = False,
     ) -> list[str]:
         """Emit two-phase per-edge contraction (all FMAs first, then coalesced stores)."""
         lines: list[str] = [f"{ind}const std::int64_t e_loc = {e_loc_expr};"]
@@ -1540,9 +1733,9 @@ def emit_receiver_moment_bwd_kernel_and_launch(
 
         # Phase 1: Pure FMA compute (zero shuffles / zero global stores inside row loop
         # when batch_dr_after_du is True; when tot_rows * b_rep is large in SMEM mode,
-        # emit a #pragma unroll 1 row loop so ptxas cannot hoist all rows' loads into
+        # emit a #pragma unroll 2 row loop so ptxas cannot hoist all rows' loads into
         # registers and keeps STACK: 0 at high occupancy).
-        pending_dr_stores: list[tuple[int, int, int, int, float]] = []
+        pending_dr_by_item: dict[int, list[str]] = {}
         flat_row = 0
         for it_i, it in enumerate(grp.items):
             item_has_du = (
@@ -1557,8 +1750,9 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                         lines.append(f"{ind}float du_{it_i}_{b}_{kc} = 0.0f;")
             if dm_dyn_expr_fn is not None and not batch_dr_after_du and it.m_rows >= 3:
                 row_off_i = flat_row
-                # Unroll by 2 to pipeline SMEM/L1 loads across adjacent rows
-                # without hoisting all rows simultaneously (keeps STACK: 0).
+                stage_item_smem = (
+                    use_dr_smem and item_has_dr and (r_stride <= max_dr_item_stride)
+                )
                 lines.append(f"{ind}#pragma unroll 2")
                 lines.append(
                     f"{ind}for (int r_loc = 0; r_loc < {it.m_rows}; ++r_loc) {{"
@@ -1592,25 +1786,36 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                                 f"{li}dr_{b} = fmaf(dmv_{kc}, u_{b}_{kc}, dr_{b});"
                             )
                 if item_has_dr:
-                    for b in range(b_rep):
-                        dv = f"dr_{b}"
-                        lines.append(
-                            f"{li}{dv} += __shfl_xor_sync(0xffffffffu, {dv}, 16);"
-                            f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 8);"
-                            f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 4);"
-                            f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 2);"
-                            f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 1);"
+                    row_dr_vars = [f"dr_{b}" for b in range(b_rep)]
+                    if stage_item_smem:
+                        lines.extend(
+                            _emit_warp_transpose_reduce_dr(
+                                row_dr_vars,
+                                alpha_r=it.alpha_r,
+                                store_fn=lambda l_e, v_e: (
+                                    f"sm_dr[w_id][r_loc * {b_rep} + {l_e}] = {v_e};"
+                                ),
+                                tag=f"rl_{it_i}",
+                                ind=li,
+                            )
                         )
-                        val_dr = (
-                            dv
-                            if it.alpha_r == 1.0
-                            else f"({dv} * {_f32_lit(it.alpha_r)})"
-                        )
-                        lines.append(
-                            f"{li}if (lane == 0) dR_{it_i}[e_loc * {r_stride}LL"
-                            f" + static_cast<std::int64_t>(r_loc) * {b_rep}LL + {b}LL] = {val_dr};"
+                    else:
+                        lines.extend(
+                            _emit_warp_transpose_reduce_dr(
+                                row_dr_vars,
+                                alpha_r=it.alpha_r,
+                                store_fn=lambda l_e, v_e, _it=it_i, _rs=r_stride: (
+                                    f"dR_{_it}[e_loc * {_rs}LL + static_cast<std::int64_t>(r_loc) * {b_rep}LL + {l_e}] = {v_e};"
+                                ),
+                                tag=f"rl_{it_i}",
+                                ind=li,
+                            )
                         )
                 lines.append(f"{ind}}}")
+                if stage_item_smem:
+                    lines.append(
+                        f"{ind}if (lane < {r_stride}) dR_{it_i}[e_loc * {r_stride}LL + lane] = sm_dr[w_id][lane];"
+                    )
                 flat_row += it.m_rows
             else:
                 for r_loc in range(it.m_rows):
@@ -1644,28 +1849,21 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                                 )
                     if item_has_dr:
                         if batch_dr_after_du:
-                            for b in range(b_rep):
-                                pending_dr_stores.append(
-                                    (it_i, r_loc, flat_row, b, it.alpha_r)
-                                )
+                            pending_dr_by_item.setdefault(it_i, []).extend(
+                                f"dr_{flat_row}_{b}" for b in range(b_rep)
+                            )
                         else:
-                            for b in range(b_rep):
-                                dv = f"dr_{flat_row}_{b}"
-                                lines.append(
-                                    f"{ind}{dv} += __shfl_xor_sync(0xffffffffu, {dv}, 16);"
-                                    f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 8);"
-                                    f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 4);"
-                                    f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 2);"
-                                    f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 1);"
+                            lines.extend(
+                                _emit_warp_transpose_reduce_dr(
+                                    [f"dr_{flat_row}_{b}" for b in range(b_rep)],
+                                    alpha_r=it.alpha_r,
+                                    store_fn=lambda l_e, v_e, _it=it_i, _rs=r_stride, _ro=r_loc * b_rep: (
+                                        f"dR_{_it}[e_loc * {_rs}LL + {_ro}LL + {l_e}] = {v_e};"
+                                    ),
+                                    tag=f"u_{flat_row}",
+                                    ind=ind,
                                 )
-                                val_dr = (
-                                    dv
-                                    if it.alpha_r == 1.0
-                                    else f"({dv} * {_f32_lit(it.alpha_r)})"
-                                )
-                                lines.append(
-                                    f"{ind}if (lane == 0) dR_{it_i}[e_loc * {r_stride}LL + {r_loc * b_rep + b}LL] = {val_dr};"
-                                )
+                            )
                     flat_row += 1
             if not grp.du_merged and item_has_du:
                 lines.append(
@@ -1679,7 +1877,7 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                         lines.append(
                             f"{ind}dU_{it_i}[du_eb_{it_i} + {b * k_dim + kc * 32}LL + lane] = {v_du};"
                         )
-        # Phase 2: Coalesced dU stores first, then batched dR warp reductions + stores.
+        # Phase 2: Coalesced dU stores first, then coalesced warp transpose-reduce dR stores.
         if grp.du_merged and du_out_slot is not None:
             lines.append(f"{ind}const std::int64_t du_eb = e_loc * {b_rep * k_dim}LL;")
             for b in range(b_rep):
@@ -1690,30 +1888,23 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                     lines.append(
                         f"{ind}dU_out[du_eb + {b * k_dim + kc * 32}LL + lane] = {v_du};"
                     )
-        for it_i, r_loc, fr_i, b, a_r in pending_dr_stores:
+        for it_i, dr_list in pending_dr_by_item.items():
             it = grp.items[it_i]
             r_stride = it.m_rows * b_rep
-            dv = f"dr_{fr_i}_{b}"
-            lines.append(
-                f"{ind}{dv} += __shfl_xor_sync(0xffffffffu, {dv}, 16);"
-                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 8);"
-                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 4);"
-                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 2);"
-                f" {dv} += __shfl_xor_sync(0xffffffffu, {dv}, 1);"
-            )
-            val_dr = dv if a_r == 1.0 else f"({dv} * {_f32_lit(a_r)})"
-            lines.append(
-                f"{ind}if (lane == 0) dR_{it_i}[e_loc * {r_stride}LL + {r_loc * b_rep + b}LL] = {val_dr};"
+            lines.extend(
+                _emit_warp_transpose_reduce_dr(
+                    dr_list,
+                    alpha_r=it.alpha_r,
+                    store_fn=lambda l_e, v_e, _it=it_i, _rs=r_stride: (
+                        f"dR_{_it}[e_loc * {_rs}LL + {l_e}] = {v_e};"
+                    ),
+                    tag=f"b_{it_i}",
+                    ind=ind,
+                )
             )
         return lines
 
-    # Batch all dR reductions after FMAs when register pressure stays <= 16 extra regs.
-    can_batch_dr = (tot_rows * b_rep) <= 16
-    warps_per_blk = 8
-    threads_per_blk = 256
-
     if grp.use_smem:
-        smem_elems = tot_rows * k_dim
         smem_load_lines: list[str] = []
         row_off = 0
         for it_i, it in enumerate(grp.items):
@@ -1724,15 +1915,34 @@ def emit_receiver_moment_bwd_kernel_and_launch(
             )
             row_off += it.m_rows
 
+        sm_dr_decl = (
+            [f"    __shared__ float sm_dr[{warps_per_blk}][{max_dr_item_stride}];"]
+            if use_smem_dr_strip
+            else []
+        )
         csr_body_lines = [
             f"    __shared__ float sm_dm[{smem_elems}];",
+            *sm_dr_decl,
             "    if (csr_valid != nullptr && *csr_valid == 0) return;",
-            "    const std::int64_t n = static_cast<std::int64_t>(blockIdx.x);",
-            "    if (n >= n_nodes) return;",
+            "    const std::int64_t n = n_lo + static_cast<std::int64_t>(blockIdx.x);",
+            "    if (n >= n_hi) return;",
+            "    std::int32_t eff_e_base = e_base;",
+            "    std::int32_t eff_e_lim = e_lim;",
+            "    if constexpr (kChunked) {",
+            "      if (eff_e_base < 0) {",
+            "        const std::int32_t _bn0 = -1 - eff_e_base;",
+            "        const std::int32_t _bn1 = eff_e_lim;",
+            "        eff_e_base = __ldg(row_ptr + _bn0);",
+            "        eff_e_lim = __ldg(row_ptr + _bn1);",
+            "        if (eff_e_lim - eff_e_base > static_cast<std::int32_t>(n_edges)) {",
+            "          eff_e_lim = eff_e_base + static_cast<std::int32_t>(n_edges);",
+            "        }",
+            "      }",
+            "    }",
             "    const std::int32_t orig_beg = __ldg(row_ptr + n);",
-            "    const std::int32_t orig_end = __ldg(row_ptr + n + 1);",
-            "    const std::int32_t r_beg = kChunked ? ((orig_beg > e_base) ? orig_beg : e_base) : orig_beg;",
-            "    const std::int32_t r_end = kChunked ? ((orig_end < e_lim) ? orig_end : e_lim) : orig_end;",
+            "    const std::int32_t orig_end = (d_row_counts != nullptr) ? (orig_beg + __ldg(d_row_counts + n)) : __ldg(row_ptr + n + 1);",
+            "    const std::int32_t r_beg = kChunked ? ((orig_beg > eff_e_base) ? orig_beg : eff_e_base) : orig_beg;",
+            "    const std::int32_t r_end = kChunked ? ((orig_end < eff_e_lim) ? orig_end : eff_e_lim) : orig_end;",
             "    const std::int32_t deg = r_end - r_beg;",
             "    if (deg <= 0) return;",
             *smem_load_lines,
@@ -1747,9 +1957,10 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                 lambda _it, rv, ro, kc: (
                     f"sm_dm[({ro} + {rv}) * {k_dim} + {kc * 32} + lane]"
                 ),
-                "static_cast<std::int64_t>(e - e_base)",
+                "static_cast<std::int64_t>(e - eff_e_base)",
                 "      ",
                 batch_dr_after_du=can_batch_dr,
+                use_dr_smem=use_smem_dr_strip,
             ),
             "    }",
         ]
@@ -1766,15 +1977,30 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                 fr += 1
         csr_body_lines = [
             "    if (csr_valid != nullptr && *csr_valid == 0) return;",
+            "    const std::int64_t band_nodes = n_hi - n_lo;",
+            "    if (band_nodes <= 0) return;",
             f"    const std::int64_t warp_global = static_cast<std::int64_t>(blockIdx.x) * {warps_per_blk}LL + static_cast<std::int64_t>(threadIdx.x >> 5);",
-            "    const std::int64_t total_warps = n_nodes * static_cast<std::int64_t>(split_w);",
+            "    const std::int64_t total_warps = band_nodes * static_cast<std::int64_t>(split_w);",
             "    if (warp_global >= total_warps) return;",
-            "    const std::int64_t n = warp_global / static_cast<std::int64_t>(split_w);",
+            "    const std::int64_t n = n_lo + warp_global / static_cast<std::int64_t>(split_w);",
             "    const int s_id = static_cast<int>(warp_global % static_cast<std::int64_t>(split_w));",
+            "    std::int32_t eff_e_base = e_base;",
+            "    std::int32_t eff_e_lim = e_lim;",
+            "    if constexpr (kChunked) {",
+            "      if (eff_e_base < 0) {",
+            "        const std::int32_t _bn0 = -1 - eff_e_base;",
+            "        const std::int32_t _bn1 = eff_e_lim;",
+            "        eff_e_base = __ldg(row_ptr + _bn0);",
+            "        eff_e_lim = __ldg(row_ptr + _bn1);",
+            "        if (eff_e_lim - eff_e_base > static_cast<std::int32_t>(n_edges)) {",
+            "          eff_e_lim = eff_e_base + static_cast<std::int32_t>(n_edges);",
+            "        }",
+            "      }",
+            "    }",
             "    const std::int32_t orig_beg = __ldg(row_ptr + n);",
-            "    const std::int32_t orig_end = __ldg(row_ptr + n + 1);",
-            "    const std::int32_t r_beg = kChunked ? ((orig_beg > e_base) ? orig_beg : e_base) : orig_beg;",
-            "    const std::int32_t r_end = kChunked ? ((orig_end < e_lim) ? orig_end : e_lim) : orig_end;",
+            "    const std::int32_t orig_end = (d_row_counts != nullptr) ? (orig_beg + __ldg(d_row_counts + n)) : __ldg(row_ptr + n + 1);",
+            "    const std::int32_t r_beg = kChunked ? ((orig_beg > eff_e_base) ? orig_beg : eff_e_base) : orig_beg;",
+            "    const std::int32_t r_end = kChunked ? ((orig_end < eff_e_lim) ? orig_end : eff_e_lim) : orig_end;",
             "    const std::int32_t deg = r_end - r_beg;",
             "    if (deg <= 0) return;",
             "    const std::int32_t per_w = (deg + split_w - 1) / split_w;",
@@ -1786,19 +2012,21 @@ def emit_receiver_moment_bwd_kernel_and_launch(
             *_emit_edge_body(
                 lambda _it, _rl, flat_r, kc: f"dm_r_{flat_r}_{kc}",
                 None,
-                "static_cast<std::int64_t>(e - e_base)",
+                "static_cast<std::int64_t>(e - eff_e_base)",
                 "      ",
                 batch_dr_after_du=can_batch_dr,
+                use_dr_smem=False,
             ),
             "    }",
         ]
 
     fb_body_lines = [
         "    if (csr_valid != nullptr && *csr_valid != 0) return;",
-        f"    const std::int64_t e = static_cast<std::int64_t>(blockIdx.x) * {warps_per_blk}LL + static_cast<std::int64_t>(threadIdx.x >> 5);",
-        "    if (e >= n_edges) return;",
-        "    const std::int64_t n = static_cast<std::int64_t>(dst_idx[e]);",
-        "    if (n < 0 || n >= n_nodes) return;",
+        f"    const std::int64_t warp_start = static_cast<std::int64_t>(blockIdx.x) * {warps_per_blk}LL + static_cast<std::int64_t>(threadIdx.x >> 5);",
+        f"    const std::int64_t warp_stride = static_cast<std::int64_t>(gridDim.x) * {warps_per_blk}LL;",
+        "    for (std::int64_t e = warp_start; e < n_edges; e += warp_stride) {",
+        "      const std::int64_t n = static_cast<std::int64_t>(dst_idx[e]);",
+        "      if (n < 0 || n >= n_nodes) continue;",
         *_emit_edge_body(
             lambda it_i, r_loc, _fr, kc: (
                 f"__ldg(dM_{it_i} + n * {grp.items[it_i].m_rows * k_dim}LL + {r_loc * k_dim + kc * 32}LL + lane)"
@@ -1808,9 +2036,11 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                 f" + static_cast<std::int64_t>({rv}) * {k_dim}LL + {kc * 32}LL + lane)"
             ),
             "e",
-            "    ",
+            "      ",
             batch_dr_after_du=can_batch_dr,
+            use_dr_smem=False,
         ),
+        "    }",
     ]
 
     max_ctas_by_thr = max(1, budget.max_threads_per_sm // threads_per_blk)
@@ -1818,6 +2048,9 @@ def emit_receiver_moment_bwd_kernel_and_launch(
     # #pragma unroll 2 stays <= 64 regs/thread, and cap at 3 CTAs/SM for
     # wider K (>= 4 chunks) so ptxas retains ~80 regs/thread headroom (STACK: 0).
     smem_cta_cap = (3 if k_chunks >= 4 else 4) if grp.use_smem else 4
+    smem_bytes_total = tot_rows * k_dim * 4 + (
+        warps_per_blk * max_dr_item_stride * 4 if use_smem_dr_strip else 0
+    )
     min_ctas = (
         max(
             2,
@@ -1825,7 +2058,7 @@ def emit_receiver_moment_bwd_kernel_and_launch(
                 smem_cta_cap,
                 max_ctas_by_thr,
                 budget.max_blocks_per_sm,
-                budget.smem_per_sm // max(1, tot_rows * k_dim * 4),
+                budget.smem_per_sm // max(1, smem_bytes_total),
             ),
         )
         if grp.use_smem
@@ -1846,57 +2079,99 @@ void {kname}(
     csr_setup = _csr_ptr_setup_code(
         can_use_auto_csr=can_use_auto_csr, e_sym=grp.e_sym, n_sym=grp.n_sym
     )
+    csr_setup_verified = _csr_ptr_setup_code(
+        can_use_auto_csr=can_use_auto_csr,
+        e_sym=grp.e_sym,
+        n_sym=grp.n_sym,
+        verified_csr=True,
+    )
     args_f = ", ".join(call_args_full)
     args_c = ", ".join(call_args_chunk)
 
-    def _build_bwd_launch(*, chunked: bool) -> str:
+    def _build_bwd_launch(
+        *, chunked: bool, band_mode: bool = False, verified_csr: bool = False
+    ) -> str:
         kch = "true" if chunked else "false"
         args = args_c if chunked else args_f
-        eb_lines = (
-            [
-                "      const std::int32_t e_base = static_cast<std::int32_t>(_s0);",
-                "      const std::int32_t e_lim = static_cast<std::int32_t>(_s0 + _s_len);",
-            ]
-            if chunked
-            else []
-        )
+        setup = csr_setup_verified if verified_csr else csr_setup
+        eb_lines: list[str] = []
+        if chunked:
+            eb_lines.extend(
+                [
+                    "      const std::int32_t e_base = static_cast<std::int32_t>(_s0);",
+                    "      const std::int32_t e_lim = static_cast<std::int32_t>(_s0 + _s_len);",
+                ]
+            )
+            if band_mode:
+                eb_lines.extend(
+                    [
+                        "      const std::int64_t n_lo = static_cast<std::int64_t>(_n0);",
+                        "      const std::int64_t n_hi = static_cast<std::int64_t>(_n1);",
+                        "      const std::int64_t band_nodes = n_hi - n_lo;",
+                    ]
+                )
+            else:
+                eb_lines.extend(
+                    [
+                        "      const std::int64_t n_lo = 0;",
+                        "      const std::int64_t n_hi = n_nodes;",
+                        "      const std::int64_t band_nodes = n_nodes;",
+                    ]
+                )
+        else:
+            eb_lines.append("      const std::int64_t band_nodes = n_nodes;")
         if grp.use_smem:
             exact_lines = [
-                "        const int split_w = 1;",
-                f"        {kname}<true, {kch}><<<static_cast<int>(n_nodes), {threads_per_blk}, 0, stream>>>({args});",
+                "        if (band_nodes > 0) {",
+                "          const int split_w = 1;",
+                f"          {kname}<true, {kch}><<<static_cast<int>(band_nodes), {threads_per_blk}, 0, stream>>>({args});",
+                "        }",
             ]
         else:
             split_expr = (
-                "((n_nodes < static_cast<std::int64_t>(ctx->sm_count) * 16LL) ? 4 : 2)"
-                if chunked
-                else "((n_nodes < static_cast<std::int64_t>(ctx->sm_count) * 16LL) ? 8 : ((n_nodes < static_cast<std::int64_t>(ctx->sm_count) * 32LL) ? 4 : 2))"
+                "((band_nodes < static_cast<std::int64_t>(ctx->sm_count) * 16LL) ? 8 : ((band_nodes < static_cast<std::int64_t>(ctx->sm_count) * 32LL) ? 4 : 2))"
+                if (band_mode or not chunked)
+                else "((band_nodes < static_cast<std::int64_t>(ctx->sm_count) * 16LL) ? 4 : 2)"
             )
             exact_lines = [
-                f"        const int split_w = {split_expr};",
-                "        const std::int64_t tw = n_nodes * static_cast<std::int64_t>(split_w);",
-                f"        const int blks = static_cast<int>((tw + {warps_per_blk - 1}LL) / {warps_per_blk}LL);",
-                f"        {kname}<true, {kch}><<<blks, {threads_per_blk}, 0, stream>>>({args});",
+                "        if (band_nodes > 0) {",
+                f"          const int split_w = {split_expr};",
+                "          const std::int64_t tw = band_nodes * static_cast<std::int64_t>(split_w);",
+                f"          const int blks = static_cast<int>((tw + {warps_per_blk - 1}LL) / {warps_per_blk}LL);",
+                f"          {kname}<true, {kch}><<<blks, {threads_per_blk}, 0, stream>>>({args});",
+                "        }",
             ]
+        fb_guard = (
+            ""
+            if verified_csr
+            else f"""
+        if (d_rval != nullptr) {{
+          const int split_w = 1;
+          const int fb_blks = std::min<int>(static_cast<int>((n_edges + {warps_per_blk - 1}LL) / {warps_per_blk}LL), std::max(256, ctx->sm_count * 4));
+          {kname}<false, {kch}><<<fb_blks, {threads_per_blk}, 0, stream>>>({args});
+        }}"""
+        )
         return f"""  {{
     const std::int64_t n_nodes = ctx->sym_extents[{sym_n_id}];
     const std::int64_t n_edges = ctx->sym_extents[{sym_e_id}];
     if (n_nodes > 0 && n_edges > 0) {{
 {chr(10).join(eb_lines)}
       const {idx_cty}* d_dst = reinterpret_cast<const {idx_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{dst_slot}]);
-{chr(10).join(csr_setup)}
+{chr(10).join(setup)}
       if (csr_ready) {{
-{chr(10).join(exact_lines)}
-        if (d_rval != nullptr) {{
-          const int split_w = 1;
-          const int fb_blks = static_cast<int>((n_edges + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
-          {kname}<false, {kch}><<<fb_blks, {threads_per_blk}, 0, stream>>>({args});
-        }}
+{chr(10).join(exact_lines)}{fb_guard}
       }} else {{
         const int split_w = 1;
-        const int fb_blks = static_cast<int>((n_edges + {warps_per_blk - 1}LL) / {warps_per_blk}LL);
+        const int fb_blks = std::min<int>(static_cast<int>((n_edges + {warps_per_blk - 1}LL) / {warps_per_blk}LL), std::max(256, ctx->sm_count * 4));
         {kname}<false, {kch}><<<fb_blks, {threads_per_blk}, 0, stream>>>({args});
       }}
     }}
   }}"""
 
-    return ksrc, _build_bwd_launch(chunked=False), _build_bwd_launch(chunked=True)
+    return (
+        ksrc,
+        _build_bwd_launch(chunked=False, band_mode=False, verified_csr=False),
+        _build_bwd_launch(chunked=True, band_mode=False, verified_csr=False),
+        _build_bwd_launch(chunked=True, band_mode=True, verified_csr=True),
+        _build_bwd_launch(chunked=True, band_mode=True, verified_csr=False),
+    )

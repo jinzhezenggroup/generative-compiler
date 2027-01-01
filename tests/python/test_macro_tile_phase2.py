@@ -663,3 +663,47 @@ def test_receiver_moment_csr_native_bf16_u_du_and_zero_stack(tmp_path: Path) -> 
         np.testing.assert_allclose(
             opt_out[f"grad_{k}"], ref_out[f"grad_{k}"], atol=2e-1, rtol=5e-2
         )
+
+
+def test_receiver_moment_csr_mode2_sentinel_band_launch_and_coalesced_dr() -> None:
+    """Verify Mode 2 negative sentinel, d_row_counts, [n_lo, n_hi) band launch, and warp transpose-reduce dR."""
+    prog, weights, dyn_axes, sym_order, idx_targets = (
+        _build_block_sparse_grouped_linear_scatter(with_residual=True, seed=3)
+    )
+    opt_prog, new_weights, _ = push_post_aggregation_moment_contractions(
+        prog,
+        weights,
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        index_target_symbols=idx_targets,
+        allow_weight_folding=True,
+    )
+    comb, gmap = _build_primal_and_vjp(opt_prog, ("u_in", "r_dyn", "a_e"))
+    live = {nd.attrs["name"] for nd in comb.nodes if nd.op == "input"}
+    w_live = {k: v for k, v in new_weights.items() if k in live}
+    w_live[gmap["_seed"]] = np.array(1.0, dtype=np.float32)
+
+    bundle = compile_dynamic_program(
+        comb,
+        backend="cuda",
+        target="sm_120",
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        index_target_symbols=idx_targets,
+        weight_feeds=w_live,
+        gemm_precision="fp32",
+        prefix="rm_m2_",
+    )
+    assert bundle.manifest["receiver_moment_fwd_groups"] >= 2
+    assert bundle.manifest["receiver_moment_bwd_groups"] >= 2
+    src = bundle.cuda_source
+    # Mode 2 negative sentinel decoding in both fwd and bwd kernels.
+    assert src.count("if (eff_e_base < 0)") >= 2
+    assert "const std::int32_t _bn0 = -1 - eff_e_base;" in src
+    # Band-aligned d_row_counts support and [n_lo, n_hi) band launch.
+    assert "const std::int32_t* __restrict__ d_row_counts" in src
+    assert "const std::int64_t band_nodes = n_hi - n_lo;" in src
+    # Warp transpose-reduce coalesced dR store (replaces lane == 0 scalar stores).
+    assert "if (lane < " in src
+    # Capped grid-stride fallback avoids O(E) no-op fallback grids.
+    assert "std::max(256, ctx->sm_count * 4)" in src

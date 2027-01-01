@@ -225,7 +225,7 @@ def compute_target_band_edge_cap(
     use_lowp_gemm: bool = False,
     has_static_accum: bool = False,
     total_chunk_ops: int = 0,
-    l2_utilization: float = 0.75,
+    l2_utilization: float = 0.95,
     is_receiver_band: bool = True,
 ) -> int:
     """Select the largest L2-resident receiver-band edge capacity from ``CudaTargetInfo``.

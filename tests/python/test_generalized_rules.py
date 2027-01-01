@@ -569,3 +569,68 @@ def test_smart_default_alg010_and_mem004_with_opt_out(tmp_path: Path) -> None:
         entry["name"] for entry in art_comp.manifest["weights_bin"]["weights"]
     }
     assert "w_raw" in comp_entries
+
+
+def test_mem004_inplace_donation_isolates_macro_tile_phases() -> None:
+    """MEM004 keeps intra-phase donation intact while blocking cross-phase dynamic aliasing."""
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+    from generative_compiler.tensor.ir import (
+        runtime_indexed_scatter_add,
+        runtime_indexed_select,
+    )
+
+    n_sp = IndexSpace("n", "batch", 8)
+    e_sp = IndexSpace("e", "batch", 24)
+    c_sp = IndexSpace("c", "matrix", 16)
+    e_in = input_tensor(
+        "e_in",
+        TensorSpec((Index("e", e_sp), Index("c", c_sp)), dtype="float32", role="input"),
+    )
+    dst_idx = input_tensor(
+        "dst_idx", TensorSpec((Index("e", e_sp),), dtype="int64", role="input")
+    )
+    src_idx = input_tensor(
+        "src_idx", TensorSpec((Index("e", e_sp),), dtype="int64", role="input")
+    )
+
+    # Phase 0 (hop 0): two consecutive elementwise edge ops (intra-phase donation OK).
+    p0_a = add(e_in, e_in, coefficients=(2, 1))
+    p0_b = add(p0_a, p0_a, coefficients=(3, 1))
+    # Cross-hop barrier: scatter onto N via dst_idx, then gather via src_idx (hop 1!).
+    n_state = runtime_indexed_scatter_add(
+        p0_b,
+        ((0, dst_idx),),
+        (Index("n", n_sp), Index("c", c_sp)),
+    )
+    p1_g = runtime_indexed_select(n_state, ((0, src_idx),), Index("e", e_sp))
+    # Phase 1 (hop 1): consumes p0_b as its last use across the hop boundary!
+    # Cross-phase donation of p0_b into p1_out MUST be blocked.
+    p1_out = add(p1_g, p0_b, coefficients=(1, 1))
+    prog = Program({"y": p1_out})
+
+    dyn_axes = {
+        "e_in": {0: "E"},
+        "dst_idx": {0: "E"},
+        "src_idx": {0: "E"},
+    }
+    sym_order = ("N", "E")
+    idx_targets = {"dst_idx": "N", "src_idx": "N"}
+    remat_spec = (dyn_axes, sym_order, idx_targets, "fp32", True)
+
+    plan_iso = plan_cuda(
+        prog,
+        cuda_target_info("sm_120"),
+        schedule=TensorSchedule(
+            views=True, fuse=False, direct_gemm=True, inplace_donation=True
+        ),
+        dynamic_remat_spec=remat_spec,
+    )
+    step_by_node = {st.node: idx for idx, st in enumerate(plan_iso.steps)}
+    idx_p0_a = step_by_node[p0_a]
+    idx_p0_b = step_by_node[p0_b]
+    idx_p1_out = step_by_node[p1_out]
+    # Intra-phase donation within hop 0 remains active.
+    assert plan_iso.steps[idx_p0_b].donated_from == idx_p0_a
+    # Cross-phase donation from hop 0 (p0_b) into hop 1 (p1_out) is blocked.
+    assert plan_iso.steps[idx_p1_out].donated_from != idx_p0_b

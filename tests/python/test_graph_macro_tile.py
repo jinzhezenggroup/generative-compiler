@@ -599,6 +599,85 @@ def test_macro_tile_env_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
     assert is_macro_tile_enabled(False) is False
 
 
+def test_receiver_band_profitability_gate_rejects_excessive_staging() -> None:
+    """select_receiver_band_segments rejects RB merging when Mode 2 staging exceeds saved local bytes."""
+    # op 0: E normal reads 20 external pinned E-slots (total 3200 B/e), writes local E-slot 20 (1024 B/e)
+    # op 1: E dst_csr_red reads slot 20, writes N-slot 21
+    # op 2: E normal reads slot 20 and N-slot 21 (dst_idx only), writes external E-slot 22 (1024 B/e)
+    ext_in_slots = tuple(range(20))
+    ops = [
+        DagOp(op_id=0, writes=(20,), reads=ext_in_slots),
+        DagOp(op_id=1, writes=(21,), reads=(20,), accum_writes=(21,)),
+        DagOp(op_id=2, writes=(22,), reads=(20, 21)),
+    ]
+    op_syms = ["E", "E", "E"]
+    op_kinds = ["normal", "accum", "normal"]
+    dyn_slot_specs = [
+        *[(1, 160, 0, 2) for _ in ext_in_slots],  # 20 x 160 = 3200 B/e external staged
+        (1, 1024, 0, 2),  # slot 20: local E-slot (1024 B/e)
+        (0, 4, 1, 2),  # slot 21: N-slot
+        (1, 1024, 2, 2),  # slot 22: external output E-slot (1024 B/e)
+    ]
+    pinned = frozenset(ext_in_slots) | frozenset({22})
+    slot_first = {**{s: 0 for s in ext_in_slots}, 20: 0, 21: 1, 22: 2}
+    slot_last = {**{s: 2 for s in ext_in_slots}, 20: 2, 21: 2, 22: 2}
+
+    segs_heavy = select_receiver_band_segments(
+        ops,
+        op_syms,
+        op_kinds,
+        edge_sym="E",
+        edge_sid=1,
+        node_sym="N",
+        is_dst_csr_red=[False, True, False],
+        is_pointwise_node=[False, False, False],
+        reads_dst_only_node=[frozenset(), frozenset(), frozenset({21})],
+        reads_non_dst_node=[frozenset(), frozenset(), frozenset()],
+        dyn_slot_specs=dyn_slot_specs,
+        pinned_full_slots=pinned,
+        slot_op_first=slot_first,
+        slot_op_last=slot_last,
+        min_seg_bpu=256,
+        target="sm_120",
+        use_lowp_gemm=False,
+    )
+    # Stage traffic (4224 B/e) far exceeds local savings (1024 B/e) -> must reject RB!
+    assert all(not s.uses_receiver_bands for s in segs_heavy)
+
+    # Contrast: tiny external input (16 B/e) with wide local E-slot (2048 B/e) -> profitable RB!
+    ops_light = [
+        DagOp(op_id=0, writes=(1,), reads=(0,)),
+        DagOp(op_id=1, writes=(2,), reads=(1,), accum_writes=(2,)),
+        DagOp(op_id=2, writes=(3,), reads=(1, 2)),
+    ]
+    specs_light = [
+        (1, 16, 0, 2),
+        (1, 2048, 0, 2),
+        (0, 4, 1, 2),
+        (1, 16, 2, 2),
+    ]
+    segs_light = select_receiver_band_segments(
+        ops_light,
+        op_syms,
+        op_kinds,
+        edge_sym="E",
+        edge_sid=1,
+        node_sym="N",
+        is_dst_csr_red=[False, True, False],
+        is_pointwise_node=[False, False, False],
+        reads_dst_only_node=[frozenset(), frozenset(), frozenset({2})],
+        reads_non_dst_node=[frozenset(), frozenset(), frozenset()],
+        dyn_slot_specs=specs_light,
+        pinned_full_slots=frozenset({0, 3}),
+        slot_op_first={0: 0, 1: 0, 2: 1, 3: 2},
+        slot_op_last={0: 2, 1: 2, 2: 2, 3: 2},
+        min_seg_bpu=256,
+        target="sm_120",
+        use_lowp_gemm=False,
+    )
+    assert len(segs_light) == 1 and segs_light[0].uses_receiver_bands is True
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("gemm_precision", ["fp32", "bf16"])
 def test_receiver_band_gpu_execution_sorted_unsorted_and_fallback(
