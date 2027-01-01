@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <vector>
 
 #ifdef GENERATIVEQC_CPU_RESIDENT_THREADS
@@ -31,6 +32,10 @@
 
 #ifdef GENERATIVEQC_CPU_RESIDENT_USE_EIGEN
 #include <Eigen/Core>
+#endif
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
 #endif
 
 namespace generativeqc_tensor_cpu_resident {
@@ -304,14 +309,14 @@ struct ResidentContext {
                               ? (arena_bytes + pad)
                               : arena_bytes;
       arena_ptr =
-          static_cast<unsigned char*>(::operator new(arena_alloc_bytes, std::align_val_t{16}));
+          static_cast<unsigned char*>(::operator new(arena_alloc_bytes, std::align_val_t{64}));
       std::memset(arena_ptr, 0, arena_alloc_bytes);
     }
   }
 
   ~ResidentContext() {
     if (arena_ptr) {
-      ::operator delete(arena_ptr, std::align_val_t{16});
+      ::operator delete(arena_ptr, std::align_val_t{64});
     }
   }
 
@@ -447,46 +452,479 @@ inline T* start_typed_array(unsigned char* arena, std::size_t offset, std::size_
 }
 #endif
 
+#if defined(__AVX2__)
+// Strict-aliasing-safe unaligned vector loads from raw arena byte storage.
+// Copying directly into the vector value lets GCC/Clang emit a single vmovupd/vmovups.
+inline __m256d load_u256d(const unsigned char* ptr) noexcept {
+  __m256d v;
+  std::memcpy(&v, ptr, sizeof(v));
+  return v;
+}
+
+inline __m256 load_u256f(const unsigned char* ptr) noexcept {
+  __m256 v;
+  std::memcpy(&v, ptr, sizeof(v));
+  return v;
+}
+
+inline __m128 load_u128f(const unsigned char* ptr) noexcept {
+  __m128 v;
+  std::memcpy(&v, ptr, sizeof(v));
+  return v;
+}
+#endif
+
+#if defined(__AVX512F__)
+inline __m512d load_u512d(const unsigned char* ptr) noexcept {
+  __m512d v;
+  std::memcpy(&v, ptr, sizeof(v));
+  return v;
+}
+
+inline __m512 load_u512f(const unsigned char* ptr) noexcept {
+  __m512 v;
+  std::memcpy(&v, ptr, sizeof(v));
+  return v;
+}
+#endif
+
 // A single output column or row needs no panel packing. Compute independent
-// outputs together so each dot product still visits k in increasing order.
+// outputs together so each dot product still visits k in exact ascending order
+// with separate multiply-then-add semantics matching -ffp-contract=off.
 template <class T, bool Transposed>
 inline void gemv_rows(const unsigned char* matrix, const unsigned char* vector,
                       unsigned char* output, std::int64_t rows, std::int64_t k, std::int64_t begin,
                       std::int64_t end, T alpha, int* error, int step) noexcept {
+  if (begin >= end) return;
   const auto store = [&](std::int64_t row, T sum) {
-    store_elem<T>(output, 0, row, check_finite(alpha * sum, error, step));
+    store_elem<T>(output, 0, static_cast<std::size_t>(row), check_finite(alpha * sum, error, step));
   };
-  std::int64_t i = begin;
   if constexpr (Transposed) {
-    // The stored matrix is K x rows. Stream contiguous strips, keeping the
-    // partial sums local even when a worker owns only part of a row.
-    constexpr std::int64_t width = 128;
-    while (i < end) {
-      const std::int64_t count = std::min(width, end - i);
-      T sums[width];
-      std::fill_n(sums, count, T{});
-      for (std::int64_t p = 0; p < k; ++p) {
-        const T x = load_elem<T>(vector, 0, p);
-        for (std::int64_t j = 0; j < count; ++j) {
-          sums[j] += load_elem<T>(matrix, 0, p * rows + i + j) * x;
+    // Stored matrix is K x rows (unit stride along output columns). Stream
+    // contiguous L1-resident strips with 4-way p unrolling so the hardware
+    // prefetcher runs at peak bandwidth with zero cache-set thrashing.
+    constexpr std::int64_t JB = sizeof(T) == 8 ? 512 : 1024;
+    alignas(64) T sums[JB];
+    const std::int64_t k4 = k & ~std::int64_t{3};
+    for (std::int64_t i0 = begin; i0 < end; i0 += JB) {
+      const std::int64_t jb = std::min<std::int64_t>(JB, end - i0);
+      std::fill_n(sums, static_cast<std::size_t>(jb), T{});
+      for (std::int64_t p = 0; p < k4; p += 4) {
+        const T x0 = load_elem<T>(vector, 0, static_cast<std::size_t>(p + 0));
+        const T x1 = load_elem<T>(vector, 0, static_cast<std::size_t>(p + 1));
+        const T x2 = load_elem<T>(vector, 0, static_cast<std::size_t>(p + 2));
+        const T x3 = load_elem<T>(vector, 0, static_cast<std::size_t>(p + 3));
+        const unsigned char* m0 =
+            matrix + static_cast<std::size_t>((p + 0) * rows + i0) * sizeof(T);
+        const unsigned char* m1 =
+            matrix + static_cast<std::size_t>((p + 1) * rows + i0) * sizeof(T);
+        const unsigned char* m2 =
+            matrix + static_cast<std::size_t>((p + 2) * rows + i0) * sizeof(T);
+        const unsigned char* m3 =
+            matrix + static_cast<std::size_t>((p + 3) * rows + i0) * sizeof(T);
+        std::int64_t j = 0;
+#if defined(__AVX512F__)
+        if constexpr (std::is_same_v<T, double>) {
+          const __m512d vx0 = _mm512_set1_pd(x0);
+          const __m512d vx1 = _mm512_set1_pd(x1);
+          const __m512d vx2 = _mm512_set1_pd(x2);
+          const __m512d vx3 = _mm512_set1_pd(x3);
+          const std::int64_t j_bulk = jb & ~std::int64_t{31};
+          for (; j < j_bulk; j += 32) {
+            const std::size_t boff = static_cast<std::size_t>(j) * sizeof(double);
+            __m512d y0 = _mm512_load_pd(sums + j + 0);
+            __m512d y1 = _mm512_load_pd(sums + j + 8);
+            __m512d y2 = _mm512_load_pd(sums + j + 16);
+            __m512d y3 = _mm512_load_pd(sums + j + 24);
+            y0 = _mm512_add_pd(y0, _mm512_mul_pd(load_u512d(m0 + boff + 0), vx0));
+            y1 = _mm512_add_pd(y1, _mm512_mul_pd(load_u512d(m0 + boff + 64), vx0));
+            y2 = _mm512_add_pd(y2, _mm512_mul_pd(load_u512d(m0 + boff + 128), vx0));
+            y3 = _mm512_add_pd(y3, _mm512_mul_pd(load_u512d(m0 + boff + 192), vx0));
+            y0 = _mm512_add_pd(y0, _mm512_mul_pd(load_u512d(m1 + boff + 0), vx1));
+            y1 = _mm512_add_pd(y1, _mm512_mul_pd(load_u512d(m1 + boff + 64), vx1));
+            y2 = _mm512_add_pd(y2, _mm512_mul_pd(load_u512d(m1 + boff + 128), vx1));
+            y3 = _mm512_add_pd(y3, _mm512_mul_pd(load_u512d(m1 + boff + 192), vx1));
+            y0 = _mm512_add_pd(y0, _mm512_mul_pd(load_u512d(m2 + boff + 0), vx2));
+            y1 = _mm512_add_pd(y1, _mm512_mul_pd(load_u512d(m2 + boff + 64), vx2));
+            y2 = _mm512_add_pd(y2, _mm512_mul_pd(load_u512d(m2 + boff + 128), vx2));
+            y3 = _mm512_add_pd(y3, _mm512_mul_pd(load_u512d(m2 + boff + 192), vx2));
+            y0 = _mm512_add_pd(y0, _mm512_mul_pd(load_u512d(m3 + boff + 0), vx3));
+            y1 = _mm512_add_pd(y1, _mm512_mul_pd(load_u512d(m3 + boff + 64), vx3));
+            y2 = _mm512_add_pd(y2, _mm512_mul_pd(load_u512d(m3 + boff + 128), vx3));
+            y3 = _mm512_add_pd(y3, _mm512_mul_pd(load_u512d(m3 + boff + 192), vx3));
+            _mm512_store_pd(sums + j + 0, y0);
+            _mm512_store_pd(sums + j + 8, y1);
+            _mm512_store_pd(sums + j + 16, y2);
+            _mm512_store_pd(sums + j + 24, y3);
+          }
+        } else if constexpr (std::is_same_v<T, float>) {
+          const __m512 vx0 = _mm512_set1_ps(x0);
+          const __m512 vx1 = _mm512_set1_ps(x1);
+          const __m512 vx2 = _mm512_set1_ps(x2);
+          const __m512 vx3 = _mm512_set1_ps(x3);
+          const std::int64_t j_bulk = jb & ~std::int64_t{63};
+          for (; j < j_bulk; j += 64) {
+            const std::size_t boff = static_cast<std::size_t>(j) * sizeof(float);
+            __m512 y0 = _mm512_load_ps(sums + j + 0);
+            __m512 y1 = _mm512_load_ps(sums + j + 16);
+            __m512 y2 = _mm512_load_ps(sums + j + 32);
+            __m512 y3 = _mm512_load_ps(sums + j + 48);
+            y0 = _mm512_add_ps(y0, _mm512_mul_ps(load_u512f(m0 + boff + 0), vx0));
+            y1 = _mm512_add_ps(y1, _mm512_mul_ps(load_u512f(m0 + boff + 64), vx0));
+            y2 = _mm512_add_ps(y2, _mm512_mul_ps(load_u512f(m0 + boff + 128), vx0));
+            y3 = _mm512_add_ps(y3, _mm512_mul_ps(load_u512f(m0 + boff + 192), vx0));
+            y0 = _mm512_add_ps(y0, _mm512_mul_ps(load_u512f(m1 + boff + 0), vx1));
+            y1 = _mm512_add_ps(y1, _mm512_mul_ps(load_u512f(m1 + boff + 64), vx1));
+            y2 = _mm512_add_ps(y2, _mm512_mul_ps(load_u512f(m1 + boff + 128), vx1));
+            y3 = _mm512_add_ps(y3, _mm512_mul_ps(load_u512f(m1 + boff + 192), vx1));
+            y0 = _mm512_add_ps(y0, _mm512_mul_ps(load_u512f(m2 + boff + 0), vx2));
+            y1 = _mm512_add_ps(y1, _mm512_mul_ps(load_u512f(m2 + boff + 64), vx2));
+            y2 = _mm512_add_ps(y2, _mm512_mul_ps(load_u512f(m2 + boff + 128), vx2));
+            y3 = _mm512_add_ps(y3, _mm512_mul_ps(load_u512f(m2 + boff + 192), vx2));
+            y0 = _mm512_add_ps(y0, _mm512_mul_ps(load_u512f(m3 + boff + 0), vx3));
+            y1 = _mm512_add_ps(y1, _mm512_mul_ps(load_u512f(m3 + boff + 64), vx3));
+            y2 = _mm512_add_ps(y2, _mm512_mul_ps(load_u512f(m3 + boff + 128), vx3));
+            y3 = _mm512_add_ps(y3, _mm512_mul_ps(load_u512f(m3 + boff + 192), vx3));
+            _mm512_store_ps(sums + j + 0, y0);
+            _mm512_store_ps(sums + j + 16, y1);
+            _mm512_store_ps(sums + j + 32, y2);
+            _mm512_store_ps(sums + j + 48, y3);
+          }
+        }
+#elif defined(__AVX2__)
+        if constexpr (std::is_same_v<T, double>) {
+          const __m256d vx0 = _mm256_set1_pd(x0);
+          const __m256d vx1 = _mm256_set1_pd(x1);
+          const __m256d vx2 = _mm256_set1_pd(x2);
+          const __m256d vx3 = _mm256_set1_pd(x3);
+          const std::int64_t j_bulk = jb & ~std::int64_t{15};
+          for (; j < j_bulk; j += 16) {
+            const std::size_t boff = static_cast<std::size_t>(j) * sizeof(double);
+            __m256d y0 = _mm256_load_pd(sums + j + 0);
+            __m256d y1 = _mm256_load_pd(sums + j + 4);
+            __m256d y2 = _mm256_load_pd(sums + j + 8);
+            __m256d y3 = _mm256_load_pd(sums + j + 12);
+            y0 = _mm256_add_pd(y0, _mm256_mul_pd(load_u256d(m0 + boff + 0), vx0));
+            y1 = _mm256_add_pd(y1, _mm256_mul_pd(load_u256d(m0 + boff + 32), vx0));
+            y2 = _mm256_add_pd(y2, _mm256_mul_pd(load_u256d(m0 + boff + 64), vx0));
+            y3 = _mm256_add_pd(y3, _mm256_mul_pd(load_u256d(m0 + boff + 96), vx0));
+            y0 = _mm256_add_pd(y0, _mm256_mul_pd(load_u256d(m1 + boff + 0), vx1));
+            y1 = _mm256_add_pd(y1, _mm256_mul_pd(load_u256d(m1 + boff + 32), vx1));
+            y2 = _mm256_add_pd(y2, _mm256_mul_pd(load_u256d(m1 + boff + 64), vx1));
+            y3 = _mm256_add_pd(y3, _mm256_mul_pd(load_u256d(m1 + boff + 96), vx1));
+            y0 = _mm256_add_pd(y0, _mm256_mul_pd(load_u256d(m2 + boff + 0), vx2));
+            y1 = _mm256_add_pd(y1, _mm256_mul_pd(load_u256d(m2 + boff + 32), vx2));
+            y2 = _mm256_add_pd(y2, _mm256_mul_pd(load_u256d(m2 + boff + 64), vx2));
+            y3 = _mm256_add_pd(y3, _mm256_mul_pd(load_u256d(m2 + boff + 96), vx2));
+            y0 = _mm256_add_pd(y0, _mm256_mul_pd(load_u256d(m3 + boff + 0), vx3));
+            y1 = _mm256_add_pd(y1, _mm256_mul_pd(load_u256d(m3 + boff + 32), vx3));
+            y2 = _mm256_add_pd(y2, _mm256_mul_pd(load_u256d(m3 + boff + 64), vx3));
+            y3 = _mm256_add_pd(y3, _mm256_mul_pd(load_u256d(m3 + boff + 96), vx3));
+            _mm256_store_pd(sums + j + 0, y0);
+            _mm256_store_pd(sums + j + 4, y1);
+            _mm256_store_pd(sums + j + 8, y2);
+            _mm256_store_pd(sums + j + 12, y3);
+          }
+        } else if constexpr (std::is_same_v<T, float>) {
+          const __m256 vx0 = _mm256_set1_ps(x0);
+          const __m256 vx1 = _mm256_set1_ps(x1);
+          const __m256 vx2 = _mm256_set1_ps(x2);
+          const __m256 vx3 = _mm256_set1_ps(x3);
+          const std::int64_t j_bulk = jb & ~std::int64_t{31};
+          for (; j < j_bulk; j += 32) {
+            const std::size_t boff = static_cast<std::size_t>(j) * sizeof(float);
+            __m256 y0 = _mm256_load_ps(sums + j + 0);
+            __m256 y1 = _mm256_load_ps(sums + j + 8);
+            __m256 y2 = _mm256_load_ps(sums + j + 16);
+            __m256 y3 = _mm256_load_ps(sums + j + 24);
+            y0 = _mm256_add_ps(y0, _mm256_mul_ps(load_u256f(m0 + boff + 0), vx0));
+            y1 = _mm256_add_ps(y1, _mm256_mul_ps(load_u256f(m0 + boff + 32), vx0));
+            y2 = _mm256_add_ps(y2, _mm256_mul_ps(load_u256f(m0 + boff + 64), vx0));
+            y3 = _mm256_add_ps(y3, _mm256_mul_ps(load_u256f(m0 + boff + 96), vx0));
+            y0 = _mm256_add_ps(y0, _mm256_mul_ps(load_u256f(m1 + boff + 0), vx1));
+            y1 = _mm256_add_ps(y1, _mm256_mul_ps(load_u256f(m1 + boff + 32), vx1));
+            y2 = _mm256_add_ps(y2, _mm256_mul_ps(load_u256f(m1 + boff + 64), vx1));
+            y3 = _mm256_add_ps(y3, _mm256_mul_ps(load_u256f(m1 + boff + 96), vx1));
+            y0 = _mm256_add_ps(y0, _mm256_mul_ps(load_u256f(m2 + boff + 0), vx2));
+            y1 = _mm256_add_ps(y1, _mm256_mul_ps(load_u256f(m2 + boff + 32), vx2));
+            y2 = _mm256_add_ps(y2, _mm256_mul_ps(load_u256f(m2 + boff + 64), vx2));
+            y3 = _mm256_add_ps(y3, _mm256_mul_ps(load_u256f(m2 + boff + 96), vx2));
+            y0 = _mm256_add_ps(y0, _mm256_mul_ps(load_u256f(m3 + boff + 0), vx3));
+            y1 = _mm256_add_ps(y1, _mm256_mul_ps(load_u256f(m3 + boff + 32), vx3));
+            y2 = _mm256_add_ps(y2, _mm256_mul_ps(load_u256f(m3 + boff + 64), vx3));
+            y3 = _mm256_add_ps(y3, _mm256_mul_ps(load_u256f(m3 + boff + 96), vx3));
+            _mm256_store_ps(sums + j + 0, y0);
+            _mm256_store_ps(sums + j + 8, y1);
+            _mm256_store_ps(sums + j + 16, y2);
+            _mm256_store_ps(sums + j + 24, y3);
+          }
+        }
+#endif
+        for (; j < jb; ++j) {
+          const std::size_t uj = static_cast<std::size_t>(j);
+          T acc = sums[uj];
+          acc += load_elem<T>(m0, 0, uj) * x0;
+          acc += load_elem<T>(m1, 0, uj) * x1;
+          acc += load_elem<T>(m2, 0, uj) * x2;
+          acc += load_elem<T>(m3, 0, uj) * x3;
+          sums[uj] = acc;
         }
       }
-      for (std::int64_t j = 0; j < count; ++j) store(i + j, sums[j]);
-      i += count;
+      for (std::int64_t p = k4; p < k; ++p) {
+        const T xp = load_elem<T>(vector, 0, static_cast<std::size_t>(p));
+        const unsigned char* mp = matrix + static_cast<std::size_t>(p * rows + i0) * sizeof(T);
+        for (std::int64_t j = 0; j < jb; ++j) {
+          sums[j] += load_elem<T>(mp, 0, static_cast<std::size_t>(j)) * xp;
+        }
+      }
+      for (std::int64_t j = 0; j < jb; ++j) store(i0 + j, sums[j]);
     }
     return;
   }
-  // Reuse each input across four rows, with independent accumulator chains.
-  for (; end - i >= 4; i += 4) {
+
+  // Non-transposed GEMV (rows x K). On AVX2+, process 8 rows at a time (two
+  // independent 4-wide vector accumulators) to hide FP add latency while
+  // preserving exact ascending k summation order bit-for-bit.
+  std::int64_t i = begin;
+#if defined(__AVX2__)
+  const std::int64_t k4 = k & ~std::int64_t{3};
+  if constexpr (std::is_same_v<T, double>) {
+    const std::int64_t rows8 = begin + ((end - begin) & ~std::int64_t{7});
+    for (; i < rows8; i += 8) {
+      __m256d s0 = _mm256_setzero_pd();
+      __m256d s1 = _mm256_setzero_pd();
+      const unsigned char* r0 = matrix + static_cast<std::size_t>((i + 0) * k) * sizeof(double);
+      const unsigned char* r1 = matrix + static_cast<std::size_t>((i + 1) * k) * sizeof(double);
+      const unsigned char* r2 = matrix + static_cast<std::size_t>((i + 2) * k) * sizeof(double);
+      const unsigned char* r3 = matrix + static_cast<std::size_t>((i + 3) * k) * sizeof(double);
+      const unsigned char* r4 = matrix + static_cast<std::size_t>((i + 4) * k) * sizeof(double);
+      const unsigned char* r5 = matrix + static_cast<std::size_t>((i + 5) * k) * sizeof(double);
+      const unsigned char* r6 = matrix + static_cast<std::size_t>((i + 6) * k) * sizeof(double);
+      const unsigned char* r7 = matrix + static_cast<std::size_t>((i + 7) * k) * sizeof(double);
+      for (std::int64_t p = 0; p < k4; p += 4) {
+        const std::size_t boff = static_cast<std::size_t>(p) * sizeof(double);
+        const __m256d x0 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 0)));
+        const __m256d x1 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 1)));
+        const __m256d x2 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 2)));
+        const __m256d x3 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 3)));
+        {
+          const __m256d a0 = load_u256d(r0 + boff);
+          const __m256d a1 = load_u256d(r1 + boff);
+          const __m256d a2 = load_u256d(r2 + boff);
+          const __m256d a3 = load_u256d(r3 + boff);
+          const __m256d t0 = _mm256_unpacklo_pd(a0, a1);
+          const __m256d t1 = _mm256_unpackhi_pd(a0, a1);
+          const __m256d t2 = _mm256_unpacklo_pd(a2, a3);
+          const __m256d t3 = _mm256_unpackhi_pd(a2, a3);
+          const __m256d c0 = _mm256_permute2f128_pd(t0, t2, 0x20);
+          const __m256d c1 = _mm256_permute2f128_pd(t1, t3, 0x20);
+          const __m256d c2 = _mm256_permute2f128_pd(t0, t2, 0x31);
+          const __m256d c3 = _mm256_permute2f128_pd(t1, t3, 0x31);
+          s0 = _mm256_add_pd(s0, _mm256_mul_pd(c0, x0));
+          s0 = _mm256_add_pd(s0, _mm256_mul_pd(c1, x1));
+          s0 = _mm256_add_pd(s0, _mm256_mul_pd(c2, x2));
+          s0 = _mm256_add_pd(s0, _mm256_mul_pd(c3, x3));
+        }
+        {
+          const __m256d b0 = load_u256d(r4 + boff);
+          const __m256d b1 = load_u256d(r5 + boff);
+          const __m256d b2 = load_u256d(r6 + boff);
+          const __m256d b3 = load_u256d(r7 + boff);
+          const __m256d u0 = _mm256_unpacklo_pd(b0, b1);
+          const __m256d u1 = _mm256_unpackhi_pd(b0, b1);
+          const __m256d u2 = _mm256_unpacklo_pd(b2, b3);
+          const __m256d u3 = _mm256_unpackhi_pd(b2, b3);
+          const __m256d d0 = _mm256_permute2f128_pd(u0, u2, 0x20);
+          const __m256d d1 = _mm256_permute2f128_pd(u1, u3, 0x20);
+          const __m256d d2 = _mm256_permute2f128_pd(u0, u2, 0x31);
+          const __m256d d3 = _mm256_permute2f128_pd(u1, u3, 0x31);
+          s1 = _mm256_add_pd(s1, _mm256_mul_pd(d0, x0));
+          s1 = _mm256_add_pd(s1, _mm256_mul_pd(d1, x1));
+          s1 = _mm256_add_pd(s1, _mm256_mul_pd(d2, x2));
+          s1 = _mm256_add_pd(s1, _mm256_mul_pd(d3, x3));
+        }
+      }
+      alignas(32) double acc[8];
+      _mm256_store_pd(acc + 0, s0);
+      _mm256_store_pd(acc + 4, s1);
+      for (std::int64_t p = k4; p < k; ++p) {
+        const std::size_t up = static_cast<std::size_t>(p);
+        const double xp = load_elem<double>(vector, 0, up);
+        acc[0] += load_elem<double>(r0, 0, up) * xp;
+        acc[1] += load_elem<double>(r1, 0, up) * xp;
+        acc[2] += load_elem<double>(r2, 0, up) * xp;
+        acc[3] += load_elem<double>(r3, 0, up) * xp;
+        acc[4] += load_elem<double>(r4, 0, up) * xp;
+        acc[5] += load_elem<double>(r5, 0, up) * xp;
+        acc[6] += load_elem<double>(r6, 0, up) * xp;
+        acc[7] += load_elem<double>(r7, 0, up) * xp;
+      }
+      for (std::int64_t r = 0; r < 8; ++r) store(i + r, acc[r]);
+    }
+  } else if constexpr (std::is_same_v<T, float>) {
+    const std::int64_t rows8 = begin + ((end - begin) & ~std::int64_t{7});
+    for (; i < rows8; i += 8) {
+      __m128 s0 = _mm_setzero_ps();
+      __m128 s1 = _mm_setzero_ps();
+      const unsigned char* r0 = matrix + static_cast<std::size_t>((i + 0) * k) * sizeof(float);
+      const unsigned char* r1 = matrix + static_cast<std::size_t>((i + 1) * k) * sizeof(float);
+      const unsigned char* r2 = matrix + static_cast<std::size_t>((i + 2) * k) * sizeof(float);
+      const unsigned char* r3 = matrix + static_cast<std::size_t>((i + 3) * k) * sizeof(float);
+      const unsigned char* r4 = matrix + static_cast<std::size_t>((i + 4) * k) * sizeof(float);
+      const unsigned char* r5 = matrix + static_cast<std::size_t>((i + 5) * k) * sizeof(float);
+      const unsigned char* r6 = matrix + static_cast<std::size_t>((i + 6) * k) * sizeof(float);
+      const unsigned char* r7 = matrix + static_cast<std::size_t>((i + 7) * k) * sizeof(float);
+      for (std::int64_t p = 0; p < k4; p += 4) {
+        const std::size_t boff = static_cast<std::size_t>(p) * sizeof(float);
+        const __m128 x0 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 0)));
+        const __m128 x1 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 1)));
+        const __m128 x2 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 2)));
+        const __m128 x3 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 3)));
+        {
+          __m128 c0 = load_u128f(r0 + boff);
+          __m128 c1 = load_u128f(r1 + boff);
+          __m128 c2 = load_u128f(r2 + boff);
+          __m128 c3 = load_u128f(r3 + boff);
+          _MM_TRANSPOSE4_PS(c0, c1, c2, c3);
+          s0 = _mm_add_ps(s0, _mm_mul_ps(c0, x0));
+          s0 = _mm_add_ps(s0, _mm_mul_ps(c1, x1));
+          s0 = _mm_add_ps(s0, _mm_mul_ps(c2, x2));
+          s0 = _mm_add_ps(s0, _mm_mul_ps(c3, x3));
+        }
+        {
+          __m128 d0 = load_u128f(r4 + boff);
+          __m128 d1 = load_u128f(r5 + boff);
+          __m128 d2 = load_u128f(r6 + boff);
+          __m128 d3 = load_u128f(r7 + boff);
+          _MM_TRANSPOSE4_PS(d0, d1, d2, d3);
+          s1 = _mm_add_ps(s1, _mm_mul_ps(d0, x0));
+          s1 = _mm_add_ps(s1, _mm_mul_ps(d1, x1));
+          s1 = _mm_add_ps(s1, _mm_mul_ps(d2, x2));
+          s1 = _mm_add_ps(s1, _mm_mul_ps(d3, x3));
+        }
+      }
+      alignas(16) float acc[8];
+      _mm_store_ps(acc + 0, s0);
+      _mm_store_ps(acc + 4, s1);
+      for (std::int64_t p = k4; p < k; ++p) {
+        const std::size_t up = static_cast<std::size_t>(p);
+        const float xp = load_elem<float>(vector, 0, up);
+        acc[0] += load_elem<float>(r0, 0, up) * xp;
+        acc[1] += load_elem<float>(r1, 0, up) * xp;
+        acc[2] += load_elem<float>(r2, 0, up) * xp;
+        acc[3] += load_elem<float>(r3, 0, up) * xp;
+        acc[4] += load_elem<float>(r4, 0, up) * xp;
+        acc[5] += load_elem<float>(r5, 0, up) * xp;
+        acc[6] += load_elem<float>(r6, 0, up) * xp;
+        acc[7] += load_elem<float>(r7, 0, up) * xp;
+      }
+      for (std::int64_t r = 0; r < 8; ++r) store(i + r, acc[r]);
+    }
+  }
+#endif
+  const std::int64_t rows4 = begin + ((end - begin) & ~std::int64_t{3});
+  for (; i < rows4; i += 4) {
+#if defined(__AVX2__)
+    if constexpr (std::is_same_v<T, double>) {
+      __m256d s = _mm256_setzero_pd();
+      const unsigned char* r0 = matrix + static_cast<std::size_t>((i + 0) * k) * sizeof(double);
+      const unsigned char* r1 = matrix + static_cast<std::size_t>((i + 1) * k) * sizeof(double);
+      const unsigned char* r2 = matrix + static_cast<std::size_t>((i + 2) * k) * sizeof(double);
+      const unsigned char* r3 = matrix + static_cast<std::size_t>((i + 3) * k) * sizeof(double);
+      for (std::int64_t p = 0; p < k4; p += 4) {
+        const std::size_t boff = static_cast<std::size_t>(p) * sizeof(double);
+        const __m256d x0 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 0)));
+        const __m256d x1 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 1)));
+        const __m256d x2 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 2)));
+        const __m256d x3 =
+            _mm256_set1_pd(load_elem<double>(vector, 0, static_cast<std::size_t>(p + 3)));
+        const __m256d a0 = load_u256d(r0 + boff);
+        const __m256d a1 = load_u256d(r1 + boff);
+        const __m256d a2 = load_u256d(r2 + boff);
+        const __m256d a3 = load_u256d(r3 + boff);
+        const __m256d t0 = _mm256_unpacklo_pd(a0, a1);
+        const __m256d t1 = _mm256_unpackhi_pd(a0, a1);
+        const __m256d t2 = _mm256_unpacklo_pd(a2, a3);
+        const __m256d t3 = _mm256_unpackhi_pd(a2, a3);
+        const __m256d c0 = _mm256_permute2f128_pd(t0, t2, 0x20);
+        const __m256d c1 = _mm256_permute2f128_pd(t1, t3, 0x20);
+        const __m256d c2 = _mm256_permute2f128_pd(t0, t2, 0x31);
+        const __m256d c3 = _mm256_permute2f128_pd(t1, t3, 0x31);
+        s = _mm256_add_pd(s, _mm256_mul_pd(c0, x0));
+        s = _mm256_add_pd(s, _mm256_mul_pd(c1, x1));
+        s = _mm256_add_pd(s, _mm256_mul_pd(c2, x2));
+        s = _mm256_add_pd(s, _mm256_mul_pd(c3, x3));
+      }
+      alignas(32) double acc[4];
+      _mm256_store_pd(acc, s);
+      for (std::int64_t p = k4; p < k; ++p) {
+        const std::size_t up = static_cast<std::size_t>(p);
+        const double xp = load_elem<double>(vector, 0, up);
+        acc[0] += load_elem<double>(r0, 0, up) * xp;
+        acc[1] += load_elem<double>(r1, 0, up) * xp;
+        acc[2] += load_elem<double>(r2, 0, up) * xp;
+        acc[3] += load_elem<double>(r3, 0, up) * xp;
+      }
+      store(i + 0, acc[0]);
+      store(i + 1, acc[1]);
+      store(i + 2, acc[2]);
+      store(i + 3, acc[3]);
+      continue;
+    } else if constexpr (std::is_same_v<T, float>) {
+      __m128 s = _mm_setzero_ps();
+      const unsigned char* r0 = matrix + static_cast<std::size_t>((i + 0) * k) * sizeof(float);
+      const unsigned char* r1 = matrix + static_cast<std::size_t>((i + 1) * k) * sizeof(float);
+      const unsigned char* r2 = matrix + static_cast<std::size_t>((i + 2) * k) * sizeof(float);
+      const unsigned char* r3 = matrix + static_cast<std::size_t>((i + 3) * k) * sizeof(float);
+      for (std::int64_t p = 0; p < k4; p += 4) {
+        const std::size_t boff = static_cast<std::size_t>(p) * sizeof(float);
+        const __m128 x0 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 0)));
+        const __m128 x1 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 1)));
+        const __m128 x2 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 2)));
+        const __m128 x3 = _mm_set1_ps(load_elem<float>(vector, 0, static_cast<std::size_t>(p + 3)));
+        __m128 c0 = load_u128f(r0 + boff);
+        __m128 c1 = load_u128f(r1 + boff);
+        __m128 c2 = load_u128f(r2 + boff);
+        __m128 c3 = load_u128f(r3 + boff);
+        _MM_TRANSPOSE4_PS(c0, c1, c2, c3);
+        s = _mm_add_ps(s, _mm_mul_ps(c0, x0));
+        s = _mm_add_ps(s, _mm_mul_ps(c1, x1));
+        s = _mm_add_ps(s, _mm_mul_ps(c2, x2));
+        s = _mm_add_ps(s, _mm_mul_ps(c3, x3));
+      }
+      alignas(16) float acc[4];
+      _mm_store_ps(acc, s);
+      for (std::int64_t p = k4; p < k; ++p) {
+        const std::size_t up = static_cast<std::size_t>(p);
+        const float xp = load_elem<float>(vector, 0, up);
+        acc[0] += load_elem<float>(r0, 0, up) * xp;
+        acc[1] += load_elem<float>(r1, 0, up) * xp;
+        acc[2] += load_elem<float>(r2, 0, up) * xp;
+        acc[3] += load_elem<float>(r3, 0, up) * xp;
+      }
+      store(i + 0, acc[0]);
+      store(i + 1, acc[1]);
+      store(i + 2, acc[2]);
+      store(i + 3, acc[3]);
+      continue;
+    }
+#endif
     T s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     for (std::int64_t p = 0; p < k; ++p) {
-      const T x = load_elem<T>(vector, 0, p);
-      s0 += load_elem<T>(matrix, 0, i * k + p) * x;
-      s1 += load_elem<T>(matrix, 0, (i + 1) * k + p) * x;
-      s2 += load_elem<T>(matrix, 0, (i + 2) * k + p) * x;
-      s3 += load_elem<T>(matrix, 0, (i + 3) * k + p) * x;
+      const T x = load_elem<T>(vector, 0, static_cast<std::size_t>(p));
+      s0 += load_elem<T>(matrix, 0, static_cast<std::size_t>((i + 0) * k + p)) * x;
+      s1 += load_elem<T>(matrix, 0, static_cast<std::size_t>((i + 1) * k + p)) * x;
+      s2 += load_elem<T>(matrix, 0, static_cast<std::size_t>((i + 2) * k + p)) * x;
+      s3 += load_elem<T>(matrix, 0, static_cast<std::size_t>((i + 3) * k + p)) * x;
     }
-    store(i, s0);
+    store(i + 0, s0);
     store(i + 1, s1);
     store(i + 2, s2);
     store(i + 3, s3);
@@ -494,11 +932,289 @@ inline void gemv_rows(const unsigned char* matrix, const unsigned char* vector,
   for (; i < end; ++i) {
     T sum = 0;
     for (std::int64_t p = 0; p < k; ++p) {
-      sum += load_elem<T>(matrix, 0, i * k + p) * load_elem<T>(vector, 0, p);
+      sum += load_elem<T>(matrix, 0, static_cast<std::size_t>(i * k + p)) *
+             load_elem<T>(vector, 0, static_cast<std::size_t>(p));
     }
     store(i, sum);
   }
 }
+
+#ifndef GENERATIVEQC_CPU_RESIDENT_USE_EIGEN
+// Register-blocked BLIS microkernels preserving exact ascending k order and
+// separate multiply-then-add semantics (-ffp-contract=off).
+template <class T>
+struct GemmKernelTraits {
+#if defined(__AVX512F__)
+  static constexpr std::int64_t MR = 6;
+  static constexpr std::int64_t NR = (sizeof(T) == 8) ? 16 : 32;
+#elif defined(__AVX2__)
+  static constexpr std::int64_t MR = 6;
+  static constexpr std::int64_t NR = (sizeof(T) == 8) ? 8 : 16;
+#else
+  static constexpr std::int64_t MR = 4;
+  static constexpr std::int64_t NR = 8;
+#endif
+#if defined(__EMSCRIPTEN__)
+  static constexpr std::int64_t MC = 24;
+  static constexpr std::int64_t KC = 32;
+  static constexpr std::int64_t NC = 32;
+#else
+  static constexpr std::int64_t MC = 48;
+  static constexpr std::int64_t KC = 128;
+  static constexpr std::int64_t NC = (sizeof(T) == 8) ? 96 : 128;
+#endif
+};
+
+template <class T>
+inline void gemm_microkernel(std::int64_t kb, const T* __restrict ap, const T* __restrict bp,
+                             T* __restrict c_buf, bool init_zero) noexcept {
+  constexpr std::int64_t MR = GemmKernelTraits<T>::MR;
+  constexpr std::int64_t NR = GemmKernelTraits<T>::NR;
+#if defined(__AVX512F__)
+  if constexpr (std::is_same_v<T, double>) {
+    __m512d c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+    if (init_zero) {
+      c00 = c01 = c10 = c11 = c20 = c21 = _mm512_setzero_pd();
+      c30 = c31 = c40 = c41 = c50 = c51 = _mm512_setzero_pd();
+    } else {
+      c00 = _mm512_load_pd(c_buf + 0 * 16 + 0);
+      c01 = _mm512_load_pd(c_buf + 0 * 16 + 8);
+      c10 = _mm512_load_pd(c_buf + 1 * 16 + 0);
+      c11 = _mm512_load_pd(c_buf + 1 * 16 + 8);
+      c20 = _mm512_load_pd(c_buf + 2 * 16 + 0);
+      c21 = _mm512_load_pd(c_buf + 2 * 16 + 8);
+      c30 = _mm512_load_pd(c_buf + 3 * 16 + 0);
+      c31 = _mm512_load_pd(c_buf + 3 * 16 + 8);
+      c40 = _mm512_load_pd(c_buf + 4 * 16 + 0);
+      c41 = _mm512_load_pd(c_buf + 4 * 16 + 8);
+      c50 = _mm512_load_pd(c_buf + 5 * 16 + 0);
+      c51 = _mm512_load_pd(c_buf + 5 * 16 + 8);
+    }
+    for (std::int64_t p = 0; p < kb; ++p) {
+      const __m512d b0 = _mm512_load_pd(bp + 0);
+      const __m512d b1 = _mm512_load_pd(bp + 8);
+      __m512d av = _mm512_set1_pd(ap[0]);
+      c00 = _mm512_add_pd(c00, _mm512_mul_pd(av, b0));
+      c01 = _mm512_add_pd(c01, _mm512_mul_pd(av, b1));
+      av = _mm512_set1_pd(ap[1]);
+      c10 = _mm512_add_pd(c10, _mm512_mul_pd(av, b0));
+      c11 = _mm512_add_pd(c11, _mm512_mul_pd(av, b1));
+      av = _mm512_set1_pd(ap[2]);
+      c20 = _mm512_add_pd(c20, _mm512_mul_pd(av, b0));
+      c21 = _mm512_add_pd(c21, _mm512_mul_pd(av, b1));
+      av = _mm512_set1_pd(ap[3]);
+      c30 = _mm512_add_pd(c30, _mm512_mul_pd(av, b0));
+      c31 = _mm512_add_pd(c31, _mm512_mul_pd(av, b1));
+      av = _mm512_set1_pd(ap[4]);
+      c40 = _mm512_add_pd(c40, _mm512_mul_pd(av, b0));
+      c41 = _mm512_add_pd(c41, _mm512_mul_pd(av, b1));
+      av = _mm512_set1_pd(ap[5]);
+      c50 = _mm512_add_pd(c50, _mm512_mul_pd(av, b0));
+      c51 = _mm512_add_pd(c51, _mm512_mul_pd(av, b1));
+      ap += 6;
+      bp += 16;
+    }
+    _mm512_store_pd(c_buf + 0 * 16 + 0, c00);
+    _mm512_store_pd(c_buf + 0 * 16 + 8, c01);
+    _mm512_store_pd(c_buf + 1 * 16 + 0, c10);
+    _mm512_store_pd(c_buf + 1 * 16 + 8, c11);
+    _mm512_store_pd(c_buf + 2 * 16 + 0, c20);
+    _mm512_store_pd(c_buf + 2 * 16 + 8, c21);
+    _mm512_store_pd(c_buf + 3 * 16 + 0, c30);
+    _mm512_store_pd(c_buf + 3 * 16 + 8, c31);
+    _mm512_store_pd(c_buf + 4 * 16 + 0, c40);
+    _mm512_store_pd(c_buf + 4 * 16 + 8, c41);
+    _mm512_store_pd(c_buf + 5 * 16 + 0, c50);
+    _mm512_store_pd(c_buf + 5 * 16 + 8, c51);
+    return;
+  } else if constexpr (std::is_same_v<T, float>) {
+    __m512 c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+    if (init_zero) {
+      c00 = c01 = c10 = c11 = c20 = c21 = _mm512_setzero_ps();
+      c30 = c31 = c40 = c41 = c50 = c51 = _mm512_setzero_ps();
+    } else {
+      c00 = _mm512_load_ps(c_buf + 0 * 32 + 0);
+      c01 = _mm512_load_ps(c_buf + 0 * 32 + 16);
+      c10 = _mm512_load_ps(c_buf + 1 * 32 + 0);
+      c11 = _mm512_load_ps(c_buf + 1 * 32 + 16);
+      c20 = _mm512_load_ps(c_buf + 2 * 32 + 0);
+      c21 = _mm512_load_ps(c_buf + 2 * 32 + 16);
+      c30 = _mm512_load_ps(c_buf + 3 * 32 + 0);
+      c31 = _mm512_load_ps(c_buf + 3 * 32 + 16);
+      c40 = _mm512_load_ps(c_buf + 4 * 32 + 0);
+      c41 = _mm512_load_ps(c_buf + 4 * 32 + 16);
+      c50 = _mm512_load_ps(c_buf + 5 * 32 + 0);
+      c51 = _mm512_load_ps(c_buf + 5 * 32 + 16);
+    }
+    for (std::int64_t p = 0; p < kb; ++p) {
+      const __m512 b0 = _mm512_load_ps(bp + 0);
+      const __m512 b1 = _mm512_load_ps(bp + 16);
+      __m512 av = _mm512_set1_ps(ap[0]);
+      c00 = _mm512_add_ps(c00, _mm512_mul_ps(av, b0));
+      c01 = _mm512_add_ps(c01, _mm512_mul_ps(av, b1));
+      av = _mm512_set1_ps(ap[1]);
+      c10 = _mm512_add_ps(c10, _mm512_mul_ps(av, b0));
+      c11 = _mm512_add_ps(c11, _mm512_mul_ps(av, b1));
+      av = _mm512_set1_ps(ap[2]);
+      c20 = _mm512_add_ps(c20, _mm512_mul_ps(av, b0));
+      c21 = _mm512_add_ps(c21, _mm512_mul_ps(av, b1));
+      av = _mm512_set1_ps(ap[3]);
+      c30 = _mm512_add_ps(c30, _mm512_mul_ps(av, b0));
+      c31 = _mm512_add_ps(c31, _mm512_mul_ps(av, b1));
+      av = _mm512_set1_ps(ap[4]);
+      c40 = _mm512_add_ps(c40, _mm512_mul_ps(av, b0));
+      c41 = _mm512_add_ps(c41, _mm512_mul_ps(av, b1));
+      av = _mm512_set1_ps(ap[5]);
+      c50 = _mm512_add_ps(c50, _mm512_mul_ps(av, b0));
+      c51 = _mm512_add_ps(c51, _mm512_mul_ps(av, b1));
+      ap += 6;
+      bp += 32;
+    }
+    _mm512_store_ps(c_buf + 0 * 32 + 0, c00);
+    _mm512_store_ps(c_buf + 0 * 32 + 16, c01);
+    _mm512_store_ps(c_buf + 1 * 32 + 0, c10);
+    _mm512_store_ps(c_buf + 1 * 32 + 16, c11);
+    _mm512_store_ps(c_buf + 2 * 32 + 0, c20);
+    _mm512_store_ps(c_buf + 2 * 32 + 16, c21);
+    _mm512_store_ps(c_buf + 3 * 32 + 0, c30);
+    _mm512_store_ps(c_buf + 3 * 32 + 16, c31);
+    _mm512_store_ps(c_buf + 4 * 32 + 0, c40);
+    _mm512_store_ps(c_buf + 4 * 32 + 16, c41);
+    _mm512_store_ps(c_buf + 5 * 32 + 0, c50);
+    _mm512_store_ps(c_buf + 5 * 32 + 16, c51);
+    return;
+  }
+#elif defined(__AVX2__)
+  if constexpr (std::is_same_v<T, double>) {
+    __m256d c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+    if (init_zero) {
+      c00 = c01 = c10 = c11 = c20 = c21 = _mm256_setzero_pd();
+      c30 = c31 = c40 = c41 = c50 = c51 = _mm256_setzero_pd();
+    } else {
+      c00 = _mm256_load_pd(c_buf + 0 * 8 + 0);
+      c01 = _mm256_load_pd(c_buf + 0 * 8 + 4);
+      c10 = _mm256_load_pd(c_buf + 1 * 8 + 0);
+      c11 = _mm256_load_pd(c_buf + 1 * 8 + 4);
+      c20 = _mm256_load_pd(c_buf + 2 * 8 + 0);
+      c21 = _mm256_load_pd(c_buf + 2 * 8 + 4);
+      c30 = _mm256_load_pd(c_buf + 3 * 8 + 0);
+      c31 = _mm256_load_pd(c_buf + 3 * 8 + 4);
+      c40 = _mm256_load_pd(c_buf + 4 * 8 + 0);
+      c41 = _mm256_load_pd(c_buf + 4 * 8 + 4);
+      c50 = _mm256_load_pd(c_buf + 5 * 8 + 0);
+      c51 = _mm256_load_pd(c_buf + 5 * 8 + 4);
+    }
+    for (std::int64_t p = 0; p < kb; ++p) {
+      const __m256d b0 = _mm256_load_pd(bp + 0);
+      const __m256d b1 = _mm256_load_pd(bp + 4);
+      __m256d av0 = _mm256_broadcast_sd(ap + 0);
+      c00 = _mm256_add_pd(c00, _mm256_mul_pd(av0, b0));
+      c01 = _mm256_add_pd(c01, _mm256_mul_pd(av0, b1));
+      __m256d av1 = _mm256_broadcast_sd(ap + 1);
+      c10 = _mm256_add_pd(c10, _mm256_mul_pd(av1, b0));
+      c11 = _mm256_add_pd(c11, _mm256_mul_pd(av1, b1));
+      av0 = _mm256_broadcast_sd(ap + 2);
+      c20 = _mm256_add_pd(c20, _mm256_mul_pd(av0, b0));
+      c21 = _mm256_add_pd(c21, _mm256_mul_pd(av0, b1));
+      av1 = _mm256_broadcast_sd(ap + 3);
+      c30 = _mm256_add_pd(c30, _mm256_mul_pd(av1, b0));
+      c31 = _mm256_add_pd(c31, _mm256_mul_pd(av1, b1));
+      av0 = _mm256_broadcast_sd(ap + 4);
+      c40 = _mm256_add_pd(c40, _mm256_mul_pd(av0, b0));
+      c41 = _mm256_add_pd(c41, _mm256_mul_pd(av0, b1));
+      av1 = _mm256_broadcast_sd(ap + 5);
+      c50 = _mm256_add_pd(c50, _mm256_mul_pd(av1, b0));
+      c51 = _mm256_add_pd(c51, _mm256_mul_pd(av1, b1));
+      ap += 6;
+      bp += 8;
+    }
+    _mm256_store_pd(c_buf + 0 * 8 + 0, c00);
+    _mm256_store_pd(c_buf + 0 * 8 + 4, c01);
+    _mm256_store_pd(c_buf + 1 * 8 + 0, c10);
+    _mm256_store_pd(c_buf + 1 * 8 + 4, c11);
+    _mm256_store_pd(c_buf + 2 * 8 + 0, c20);
+    _mm256_store_pd(c_buf + 2 * 8 + 4, c21);
+    _mm256_store_pd(c_buf + 3 * 8 + 0, c30);
+    _mm256_store_pd(c_buf + 3 * 8 + 4, c31);
+    _mm256_store_pd(c_buf + 4 * 8 + 0, c40);
+    _mm256_store_pd(c_buf + 4 * 8 + 4, c41);
+    _mm256_store_pd(c_buf + 5 * 8 + 0, c50);
+    _mm256_store_pd(c_buf + 5 * 8 + 4, c51);
+    return;
+  } else if constexpr (std::is_same_v<T, float>) {
+    __m256 c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+    if (init_zero) {
+      c00 = c01 = c10 = c11 = c20 = c21 = _mm256_setzero_ps();
+      c30 = c31 = c40 = c41 = c50 = c51 = _mm256_setzero_ps();
+    } else {
+      c00 = _mm256_load_ps(c_buf + 0 * 16 + 0);
+      c01 = _mm256_load_ps(c_buf + 0 * 16 + 8);
+      c10 = _mm256_load_ps(c_buf + 1 * 16 + 0);
+      c11 = _mm256_load_ps(c_buf + 1 * 16 + 8);
+      c20 = _mm256_load_ps(c_buf + 2 * 16 + 0);
+      c21 = _mm256_load_ps(c_buf + 2 * 16 + 8);
+      c30 = _mm256_load_ps(c_buf + 3 * 16 + 0);
+      c31 = _mm256_load_ps(c_buf + 3 * 16 + 8);
+      c40 = _mm256_load_ps(c_buf + 4 * 16 + 0);
+      c41 = _mm256_load_ps(c_buf + 4 * 16 + 8);
+      c50 = _mm256_load_ps(c_buf + 5 * 16 + 0);
+      c51 = _mm256_load_ps(c_buf + 5 * 16 + 8);
+    }
+    for (std::int64_t p = 0; p < kb; ++p) {
+      const __m256 b0 = _mm256_load_ps(bp + 0);
+      const __m256 b1 = _mm256_load_ps(bp + 8);
+      __m256 av0 = _mm256_broadcast_ss(ap + 0);
+      c00 = _mm256_add_ps(c00, _mm256_mul_ps(av0, b0));
+      c01 = _mm256_add_ps(c01, _mm256_mul_ps(av0, b1));
+      __m256 av1 = _mm256_broadcast_ss(ap + 1);
+      c10 = _mm256_add_ps(c10, _mm256_mul_ps(av1, b0));
+      c11 = _mm256_add_ps(c11, _mm256_mul_ps(av1, b1));
+      av0 = _mm256_broadcast_ss(ap + 2);
+      c20 = _mm256_add_ps(c20, _mm256_mul_ps(av0, b0));
+      c21 = _mm256_add_ps(c21, _mm256_mul_ps(av0, b1));
+      av1 = _mm256_broadcast_ss(ap + 3);
+      c30 = _mm256_add_ps(c30, _mm256_mul_ps(av1, b0));
+      c31 = _mm256_add_ps(c31, _mm256_mul_ps(av1, b1));
+      av0 = _mm256_broadcast_ss(ap + 4);
+      c40 = _mm256_add_ps(c40, _mm256_mul_ps(av0, b0));
+      c41 = _mm256_add_ps(c41, _mm256_mul_ps(av0, b1));
+      av1 = _mm256_broadcast_ss(ap + 5);
+      c50 = _mm256_add_ps(c50, _mm256_mul_ps(av1, b0));
+      c51 = _mm256_add_ps(c51, _mm256_mul_ps(av1, b1));
+      ap += 6;
+      bp += 16;
+    }
+    _mm256_store_ps(c_buf + 0 * 16 + 0, c00);
+    _mm256_store_ps(c_buf + 0 * 16 + 8, c01);
+    _mm256_store_ps(c_buf + 1 * 16 + 0, c10);
+    _mm256_store_ps(c_buf + 1 * 16 + 8, c11);
+    _mm256_store_ps(c_buf + 2 * 16 + 0, c20);
+    _mm256_store_ps(c_buf + 2 * 16 + 8, c21);
+    _mm256_store_ps(c_buf + 3 * 16 + 0, c30);
+    _mm256_store_ps(c_buf + 3 * 16 + 8, c31);
+    _mm256_store_ps(c_buf + 4 * 16 + 0, c40);
+    _mm256_store_ps(c_buf + 4 * 16 + 8, c41);
+    _mm256_store_ps(c_buf + 5 * 16 + 0, c50);
+    _mm256_store_ps(c_buf + 5 * 16 + 8, c51);
+    return;
+  }
+#endif
+  if (init_zero) {
+    std::fill_n(c_buf, static_cast<std::size_t>(MR * NR), static_cast<T>(0));
+  }
+  for (std::int64_t p = 0; p < kb; ++p) {
+    const T* __restrict b_row = bp + p * NR;
+    const T* __restrict a_col = ap + p * MR;
+    for (std::int64_t r = 0; r < MR; ++r) {
+      const T av = a_col[r];
+      T* __restrict c_row = c_buf + r * NR;
+      for (std::int64_t c = 0; c < NR; ++c) {
+        c_row[c] += av * b_row[c];
+      }
+    }
+  }
+}
+#endif
 
 template <class T, bool TransA, bool TransB>
 inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsigned char* arena_b,
@@ -590,8 +1306,8 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
     check_finite(C[idx], error, step);
   }
 #else
-  const auto run_tile_batch = [&](std::int64_t b, std::int64_t m0, std::int64_t m1,
-                                  int* local_err) noexcept {
+  const auto run_tile_batch = [&](std::int64_t b, std::int64_t m0, std::int64_t m1, std::int64_t n0,
+                                  std::int64_t n1, int* local_err) noexcept {
     const std::size_t ab_base = static_cast<std::size_t>(b * stride_a);
     const std::size_t bb_base = static_cast<std::size_t>(b * stride_b);
     const std::size_t cb_base = static_cast<std::size_t>(b * stride_c);
@@ -600,7 +1316,7 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
       const int zbad = static_cast<int>(is_nonfinite_bits(zval));
       const T stored = zbad ? static_cast<T>(0) : zval;
       for (std::int64_t i = m0; i < m1; ++i) {
-        for (std::int64_t j = 0; j < n; ++j) {
+        for (std::int64_t j = n0; j < n1; ++j) {
           store_elem<T>(arena_c, off_c, cb_base + static_cast<std::size_t>(i * n + j), stored);
         }
       }
@@ -614,99 +1330,200 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
       if (n == 1) {
         gemv_rows<T, TransA>(lhs, rhs, c, m, k, m0, m1, alpha, local_err, step);
       } else {
-        // x^T B = (B^T x)^T. A single row is never split between workers.
-        gemv_rows<T, !TransB>(rhs, lhs, c, n, k, 0, n, alpha, local_err, step);
+        // x^T B = (B^T x)^T, allowing column-split parallel execution over [n0, n1).
+        gemv_rows<T, !TransB>(rhs, lhs, c, n, k, n0, n1, alpha, local_err, step);
       }
       return;
     }
-    constexpr std::int64_t TB = 32;
-    T a_panel[TB][TB];
-    T b_panel[TB][TB];
-    T c_tile[TB][TB];
+    constexpr std::int64_t MR = GemmKernelTraits<T>::MR;
+    constexpr std::int64_t NR = GemmKernelTraits<T>::NR;
+    constexpr std::int64_t MC = GemmKernelTraits<T>::MC;
+    constexpr std::int64_t KC = GemmKernelTraits<T>::KC;
+    constexpr std::int64_t NC = GemmKernelTraits<T>::NC;
+    alignas(64) T ap[MC * KC];
+    alignas(64) T bp[KC * NC];
+    alignas(64) T c_buf[MR * NR];
     int bad = 0;
-    for (std::int64_t i0 = m0; i0 < m1; i0 += TB) {
-      const std::int64_t ib = std::min<std::int64_t>(TB, m1 - i0);
-      for (std::int64_t j0 = 0; j0 < n; j0 += TB) {
-        const std::int64_t jb = std::min<std::int64_t>(TB, n - j0);
-        for (std::int64_t ii = 0; ii < ib; ++ii) {
-          std::fill_n(c_tile[ii], static_cast<std::size_t>(jb), static_cast<T>(0));
-        }
-        for (std::int64_t k0 = 0; k0 < k; k0 += TB) {
-          const std::int64_t kb = std::min<std::int64_t>(TB, k - k0);
-          if constexpr (!TransA) {
-            for (std::int64_t ii = 0; ii < ib; ++ii) {
-              const std::size_t a_off =
-                  off_a + (ab_base + static_cast<std::size_t>((i0 + ii) * k + k0)) * sizeof(T);
-              std::memcpy(a_panel[ii], arena_a + a_off, static_cast<std::size_t>(kb) * sizeof(T));
-            }
-          } else {
-            for (std::int64_t kk = 0; kk < kb; ++kk) {
-              const std::size_t a_row = ab_base + static_cast<std::size_t>((k0 + kk) * m + i0);
-              for (std::int64_t ii = 0; ii < ib; ++ii) {
-                a_panel[ii][kk] =
-                    load_elem<T>(arena_a, off_a, a_row + static_cast<std::size_t>(ii));
-              }
-            }
-          }
+    // BLIS-style JC -> PC (ascending k) -> IC -> JR -> IR loop nest:
+    // packs B once per (j0, k0) across all m rows and preserves exact ascending
+    // k summation order bit-for-bit with scalar -ffp-contract=off.
+    for (std::int64_t j0 = n0; j0 < n1; j0 += NC) {
+      const std::int64_t jb = std::min<std::int64_t>(NC, n1 - j0);
+      for (std::int64_t k0 = 0; k0 < k; k0 += KC) {
+        const std::int64_t kb = std::min<std::int64_t>(KC, k - k0);
+        const bool first_k = (k0 == 0);
+        const bool last_k = (k0 + kb == k);
+        // Pack B[k0..k0+kb, j0..j0+jb] into contiguous NR-wide micro-panels.
+        // Specialize full-width tiles so memcpy uses compile-time constant byte
+        // sizes (inlined to vector loads/stores rather than PLT calls), and keep
+        // source reads unit-stride sequential for both !TransB and TransB.
+        for (std::int64_t jr = 0; jr < jb; jr += NR) {
+          const std::int64_t jw = std::min<std::int64_t>(NR, jb - jr);
+          T* b_dst = bp + jr * kb;
           if constexpr (!TransB) {
-            for (std::int64_t kk = 0; kk < kb; ++kk) {
-              const std::size_t b_off =
-                  off_b + (bb_base + static_cast<std::size_t>((k0 + kk) * n + j0)) * sizeof(T);
-              std::memcpy(b_panel[kk], arena_b + b_off, static_cast<std::size_t>(jb) * sizeof(T));
+            if (jw == NR) {
+              for (std::int64_t p = 0; p < kb; ++p) {
+                const std::size_t b_off =
+                    off_b +
+                    (bb_base + static_cast<std::size_t>((k0 + p) * n + j0 + jr)) * sizeof(T);
+                std::memcpy(b_dst + p * NR, arena_b + b_off,
+                            static_cast<std::size_t>(NR) * sizeof(T));
+              }
+            } else {
+              for (std::int64_t p = 0; p < kb; ++p) {
+                const std::size_t b_off =
+                    off_b +
+                    (bb_base + static_cast<std::size_t>((k0 + p) * n + j0 + jr)) * sizeof(T);
+                std::memcpy(b_dst + p * NR, arena_b + b_off,
+                            static_cast<std::size_t>(jw) * sizeof(T));
+                std::fill_n(b_dst + p * NR + jw, static_cast<std::size_t>(NR - jw),
+                            static_cast<T>(0));
+              }
             }
           } else {
-            for (std::int64_t jj = 0; jj < jb; ++jj) {
-              const std::size_t b_row = bb_base + static_cast<std::size_t>((j0 + jj) * k + k0);
-              for (std::int64_t kk = 0; kk < kb; ++kk) {
-                b_panel[kk][jj] =
-                    load_elem<T>(arena_b, off_b, b_row + static_cast<std::size_t>(kk));
+            for (std::int64_t c = 0; c < jw; ++c) {
+              const std::size_t row_base =
+                  bb_base + static_cast<std::size_t>((j0 + jr + c) * k + k0);
+              for (std::int64_t p = 0; p < kb; ++p) {
+                b_dst[p * NR + c] =
+                    load_elem<T>(arena_b, off_b, row_base + static_cast<std::size_t>(p));
               }
             }
-          }
-          std::int64_t ii = 0;
-          for (; ii + 3 < ib; ii += 4) {
-            T* __restrict c0 = c_tile[ii + 0];
-            T* __restrict c1 = c_tile[ii + 1];
-            T* __restrict c2 = c_tile[ii + 2];
-            T* __restrict c3 = c_tile[ii + 3];
-            for (std::int64_t kk = 0; kk < kb; ++kk) {
-              const T a0 = a_panel[ii + 0][kk];
-              const T a1 = a_panel[ii + 1][kk];
-              const T a2 = a_panel[ii + 2][kk];
-              const T a3 = a_panel[ii + 3][kk];
-              const T* __restrict bp = b_panel[kk];
-              for (std::int64_t jj = 0; jj < jb; ++jj) {
-                const T bv = bp[jj];
-                c0[jj] += a0 * bv;
-                c1[jj] += a1 * bv;
-                c2[jj] += a2 * bv;
-                c3[jj] += a3 * bv;
+            if (jw < NR) {
+              for (std::int64_t p = 0; p < kb; ++p) {
+                std::fill_n(b_dst + p * NR + jw, static_cast<std::size_t>(NR - jw),
+                            static_cast<T>(0));
               }
-            }
-          }
-          for (; ii < ib; ++ii) {
-            T* __restrict ci = c_tile[ii];
-            for (std::int64_t kk = 0; kk < kb; ++kk) {
-              const T av = a_panel[ii][kk];
-              const T* __restrict bp = b_panel[kk];
-              for (std::int64_t jj = 0; jj < jb; ++jj) ci[jj] += av * bp[jj];
             }
           }
         }
-        for (std::int64_t ii = 0; ii < ib; ++ii) {
-          T* __restrict ci = c_tile[ii];
-          for (std::int64_t jj = 0; jj < jb; ++jj) {
-            const T out_val = alpha * ci[jj];
-            if (is_nonfinite_bits(out_val)) {
-              bad = 1;
-              ci[jj] = static_cast<T>(0);
+        for (std::int64_t i0 = m0; i0 < m1; i0 += MC) {
+          const std::int64_t ib = std::min<std::int64_t>(MC, m1 - i0);
+          // Pack A[i0..i0+ib, k0..k0+kb] into contiguous MR-tall micro-panels
+          // with unit-stride source reads for both !TransA and TransA.
+          for (std::int64_t ir = 0; ir < ib; ir += MR) {
+            const std::int64_t iw = std::min<std::int64_t>(MR, ib - ir);
+            T* a_dst = ap + ir * kb;
+            if constexpr (!TransA) {
+              for (std::int64_t r = 0; r < iw; ++r) {
+                const std::size_t row_base =
+                    ab_base + static_cast<std::size_t>((i0 + ir + r) * k + k0);
+                for (std::int64_t p = 0; p < kb; ++p) {
+                  a_dst[p * MR + r] =
+                      load_elem<T>(arena_a, off_a, row_base + static_cast<std::size_t>(p));
+                }
+              }
+              if (iw < MR) {
+                for (std::int64_t p = 0; p < kb; ++p) {
+                  std::fill_n(a_dst + p * MR + iw, static_cast<std::size_t>(MR - iw),
+                              static_cast<T>(0));
+                }
+              }
             } else {
-              ci[jj] = out_val;
+              if (iw == MR) {
+                for (std::int64_t p = 0; p < kb; ++p) {
+                  const std::size_t a_off =
+                      off_a +
+                      (ab_base + static_cast<std::size_t>((k0 + p) * m + i0 + ir)) * sizeof(T);
+                  std::memcpy(a_dst + p * MR, arena_a + a_off,
+                              static_cast<std::size_t>(MR) * sizeof(T));
+                }
+              } else {
+                for (std::int64_t p = 0; p < kb; ++p) {
+                  const std::size_t a_off =
+                      off_a +
+                      (ab_base + static_cast<std::size_t>((k0 + p) * m + i0 + ir)) * sizeof(T);
+                  std::memcpy(a_dst + p * MR, arena_a + a_off,
+                              static_cast<std::size_t>(iw) * sizeof(T));
+                  std::fill_n(a_dst + p * MR + iw, static_cast<std::size_t>(MR - iw),
+                              static_cast<T>(0));
+                }
+              }
             }
           }
-          const std::size_t c_off =
-              off_c + (cb_base + static_cast<std::size_t>((i0 + ii) * n + j0)) * sizeof(T);
-          std::memcpy(arena_c + c_off, ci, static_cast<std::size_t>(jb) * sizeof(T));
+          for (std::int64_t jr = 0; jr < jb; jr += NR) {
+            const std::int64_t jw = std::min<std::int64_t>(NR, jb - jr);
+            const T* b_panel = bp + jr * kb;
+            for (std::int64_t ir = 0; ir < ib; ir += MR) {
+              const std::int64_t iw = std::min<std::int64_t>(MR, ib - ir);
+              const T* a_panel = ap + ir * kb;
+              if (iw == MR && jw == NR) {
+                if (!first_k) {
+                  for (std::int64_t r = 0; r < MR; ++r) {
+                    const std::size_t c_off =
+                        off_c + (cb_base + static_cast<std::size_t>((i0 + ir + r) * n + j0 + jr)) *
+                                    sizeof(T);
+                    std::memcpy(c_buf + r * NR, arena_c + c_off,
+                                static_cast<std::size_t>(NR) * sizeof(T));
+                  }
+                }
+                gemm_microkernel<T>(kb, a_panel, b_panel, c_buf, first_k);
+                if (last_k) {
+                  for (std::int64_t r = 0; r < MR; ++r) {
+                    T* c_row = c_buf + r * NR;
+                    for (std::int64_t c = 0; c < NR; ++c) {
+                      const T out_val = alpha * c_row[c];
+                      if (is_nonfinite_bits(out_val)) {
+                        bad = 1;
+                        c_row[c] = static_cast<T>(0);
+                      } else {
+                        c_row[c] = out_val;
+                      }
+                    }
+                    const std::size_t c_off =
+                        off_c + (cb_base + static_cast<std::size_t>((i0 + ir + r) * n + j0 + jr)) *
+                                    sizeof(T);
+                    std::memcpy(arena_c + c_off, c_row, static_cast<std::size_t>(NR) * sizeof(T));
+                  }
+                } else {
+                  for (std::int64_t r = 0; r < MR; ++r) {
+                    const std::size_t c_off =
+                        off_c + (cb_base + static_cast<std::size_t>((i0 + ir + r) * n + j0 + jr)) *
+                                    sizeof(T);
+                    std::memcpy(arena_c + c_off, c_buf + r * NR,
+                                static_cast<std::size_t>(NR) * sizeof(T));
+                  }
+                }
+              } else {
+                if (!first_k) {
+                  for (std::int64_t r = 0; r < iw; ++r) {
+                    const std::size_t c_off =
+                        off_c + (cb_base + static_cast<std::size_t>((i0 + ir + r) * n + j0 + jr)) *
+                                    sizeof(T);
+                    std::memcpy(c_buf + r * NR, arena_c + c_off,
+                                static_cast<std::size_t>(jw) * sizeof(T));
+                  }
+                }
+                gemm_microkernel<T>(kb, a_panel, b_panel, c_buf, first_k);
+                if (last_k) {
+                  for (std::int64_t r = 0; r < iw; ++r) {
+                    T* c_row = c_buf + r * NR;
+                    for (std::int64_t c = 0; c < jw; ++c) {
+                      const T out_val = alpha * c_row[c];
+                      if (is_nonfinite_bits(out_val)) {
+                        bad = 1;
+                        c_row[c] = static_cast<T>(0);
+                      } else {
+                        c_row[c] = out_val;
+                      }
+                    }
+                    const std::size_t c_off =
+                        off_c + (cb_base + static_cast<std::size_t>((i0 + ir + r) * n + j0 + jr)) *
+                                    sizeof(T);
+                    std::memcpy(arena_c + c_off, c_row, static_cast<std::size_t>(jw) * sizeof(T));
+                  }
+                } else {
+                  for (std::int64_t r = 0; r < iw; ++r) {
+                    const std::size_t c_off =
+                        off_c + (cb_base + static_cast<std::size_t>((i0 + ir + r) * n + j0 + jr)) *
+                                    sizeof(T);
+                    std::memcpy(arena_c + c_off, c_buf + r * NR,
+                                static_cast<std::size_t>(jw) * sizeof(T));
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -717,17 +1534,29 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
   if (batch > 1 && macs >= 131072) {
     ResidentThreadPool::instance().parallel_for(batch, 1, [&](std::int64_t b0, std::int64_t b1) {
       int local_err = 0;
-      for (std::int64_t b = b0; b < b1; ++b) run_tile_batch(b, 0, m, &local_err);
+      for (std::int64_t b = b0; b < b1; ++b) run_tile_batch(b, 0, m, 0, n, &local_err);
       if (local_err) record_parallel_error(error, local_err);
     });
-  } else if (batch == 1 && m >= 32 && macs >= 524288) {
-    ResidentThreadPool::instance().parallel_for(m, 32, [&](std::int64_t m0, std::int64_t m1) {
+  } else if (batch == 1 && m == 1 && n >= 64 && macs >= 131072) {
+    ResidentThreadPool::instance().parallel_for(n, 64, [&](std::int64_t n0, std::int64_t n1) {
       int local_err = 0;
-      run_tile_batch(0, m0, m1, &local_err);
+      run_tile_batch(0, 0, 1, n0, n1, &local_err);
+      if (local_err) record_parallel_error(error, local_err);
+    });
+  } else if (batch == 1 && m >= 32 && macs >= 262144) {
+    ResidentThreadPool::instance().parallel_for(m, 24, [&](std::int64_t m0, std::int64_t m1) {
+      int local_err = 0;
+      run_tile_batch(0, m0, m1, 0, n, &local_err);
+      if (local_err) record_parallel_error(error, local_err);
+    });
+  } else if (batch == 1 && m > 1 && n >= 64 && macs >= 262144) {
+    ResidentThreadPool::instance().parallel_for(n, 32, [&](std::int64_t n0, std::int64_t n1) {
+      int local_err = 0;
+      run_tile_batch(0, 0, m, n0, n1, &local_err);
       if (local_err) record_parallel_error(error, local_err);
     });
   } else {
-    for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, error);
+    for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, 0, n, error);
   }
 #elif defined(_OPENMP)
   const std::int64_t macs = batch * m * n * k;
@@ -737,7 +1566,27 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
     {
       int local_err = 0;
 #pragma omp for schedule(static)
-      for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, &local_err);
+      for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, 0, n, &local_err);
+      if (local_err != 0) {
+        int expected = 0;
+        first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
+      }
+    }
+    const int err_val = first_err.load(std::memory_order_relaxed);
+    if (err_val != 0 && error && *error == 0) *error = err_val;
+  } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m == 1 && n >= 64 &&
+             macs >= 131072) {
+    const std::int64_t tiles = (n + 63) / 64;
+    std::atomic<int> first_err{0};
+#pragma omp parallel
+    {
+      int local_err = 0;
+#pragma omp for schedule(static)
+      for (std::int64_t t = 0; t < tiles; ++t) {
+        const std::int64_t n0 = t * 64;
+        const std::int64_t n1 = std::min<std::int64_t>(n, n0 + 64);
+        run_tile_batch(0, 0, 1, n0, n1, &local_err);
+      }
       if (local_err != 0) {
         int expected = 0;
         first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
@@ -747,16 +1596,36 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
     if (err_val != 0 && error && *error == 0) *error = err_val;
   } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m >= 32 &&
              macs >= 131072) {
-    const std::int64_t tiles = (m + 31) / 32;
+    const std::int64_t tiles = (m + 23) / 24;
     std::atomic<int> first_err{0};
 #pragma omp parallel
     {
       int local_err = 0;
 #pragma omp for schedule(static)
       for (std::int64_t t = 0; t < tiles; ++t) {
-        const std::int64_t m0 = t * 32;
-        const std::int64_t m1 = std::min<std::int64_t>(m, m0 + 32);
-        run_tile_batch(0, m0, m1, &local_err);
+        const std::int64_t m0 = t * 24;
+        const std::int64_t m1 = std::min<std::int64_t>(m, m0 + 24);
+        run_tile_batch(0, m0, m1, 0, n, &local_err);
+      }
+      if (local_err != 0) {
+        int expected = 0;
+        first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
+      }
+    }
+    const int err_val = first_err.load(std::memory_order_relaxed);
+    if (err_val != 0 && error && *error == 0) *error = err_val;
+  } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m > 1 && n >= 64 &&
+             macs >= 131072) {
+    const std::int64_t tiles = (n + 31) / 32;
+    std::atomic<int> first_err{0};
+#pragma omp parallel
+    {
+      int local_err = 0;
+#pragma omp for schedule(static)
+      for (std::int64_t t = 0; t < tiles; ++t) {
+        const std::int64_t n0 = t * 32;
+        const std::int64_t n1 = std::min<std::int64_t>(n, n0 + 32);
+        run_tile_batch(0, 0, m, n0, n1, &local_err);
       }
       if (local_err != 0) {
         int expected = 0;
@@ -766,10 +1635,10 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
     const int err_val = first_err.load(std::memory_order_relaxed);
     if (err_val != 0 && error && *error == 0) *error = err_val;
   } else {
-    for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, error);
+    for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, 0, n, error);
   }
 #else
-  for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, error);
+  for (std::int64_t b = 0; b < batch; ++b) run_tile_batch(b, 0, m, 0, n, error);
 #endif
 #endif
 }
@@ -839,109 +1708,175 @@ inline void tiled_perm_contraction(unsigned char* arena, std::size_t off_a, std:
                                    int step) noexcept {
   if (batch_tot <= 0 || m_tot <= 0 || n_tot <= 0) return;
   constexpr std::int64_t TB = 32;
-  std::int64_t ma_off[TB], mc_off[TB], nb_off[TB], nc_off[TB], ka_off[TB], kb_off[TB];
-  T a_tile[TB][TB];
-  T b_tile[TB][TB];
-  AccT c_tile[TB][TB];
-  int bad = 0;
-  for (std::int64_t bi = 0; bi < batch_tot; ++bi) {
-    std::int64_t ba = 0, bb_o = 0, bc = 0;
-    if (bg.rank > 0) {
-      std::int64_t rem = bi;
-      for (int d = bg.rank - 1; d > 0; --d) {
-        const std::int64_t dim = bg.dims[d];
-        const std::int64_t q = rem / dim;
-        const std::int64_t coord = rem - q * dim;
-        ba += coord * bg.sa[d];
-        bb_o += coord * bg.sb[d];
-        bc += coord * bg.sc[d];
-        rem = q;
+  const auto run_perm_range = [&](std::int64_t b_beg, std::int64_t b_end, std::int64_t m_beg,
+                                  std::int64_t m_end, int* local_err) noexcept {
+    std::int64_t ma_off[TB], mc_off[TB], nb_off[TB], nc_off[TB], ka_off[TB], kb_off[TB];
+    alignas(64) T a_tile[TB][TB];
+    alignas(64) T b_tile[TB][TB];
+    alignas(64) AccT c_tile[TB][TB];
+    int bad = 0;
+    for (std::int64_t bi = b_beg; bi < b_end; ++bi) {
+      std::int64_t ba = 0, bb_o = 0, bc = 0;
+      if (bg.rank > 0) {
+        std::int64_t rem = bi;
+        for (int d = bg.rank - 1; d > 0; --d) {
+          const std::int64_t dim = bg.dims[d];
+          const std::int64_t q = rem / dim;
+          const std::int64_t coord = rem - q * dim;
+          ba += coord * bg.sa[d];
+          bb_o += coord * bg.sb[d];
+          bc += coord * bg.sc[d];
+          rem = q;
+        }
+        ba += rem * bg.sa[0];
+        bb_o += rem * bg.sb[0];
+        bc += rem * bg.sc[0];
       }
-      ba += rem * bg.sa[0];
-      bb_o += rem * bg.sb[0];
-      bc += rem * bg.sc[0];
-    }
-    for (std::int64_t i0 = 0; i0 < m_tot; i0 += TB) {
-      const std::int64_t ib = std::min<std::int64_t>(TB, m_tot - i0);
-      resident_fill_offsets(mg, i0, ib, ma_off, mc_off);
-      for (std::int64_t j0 = 0; j0 < n_tot; j0 += TB) {
-        const std::int64_t jb = std::min<std::int64_t>(TB, n_tot - j0);
-        resident_fill_offsets(ng, j0, jb, nb_off, nc_off);
-        for (std::int64_t ii = 0; ii < ib; ++ii) {
-          std::fill_n(c_tile[ii], static_cast<std::size_t>(jb), static_cast<AccT>(0));
-        }
-        for (std::int64_t k0 = 0; k0 < k_tot; k0 += TB) {
-          const std::int64_t kb = std::min<std::int64_t>(TB, k_tot - k0);
-          resident_fill_offsets(kg, k0, kb, ka_off, kb_off);
+      for (std::int64_t i0 = m_beg; i0 < m_end; i0 += TB) {
+        const std::int64_t ib = std::min<std::int64_t>(TB, m_end - i0);
+        resident_fill_offsets(mg, i0, ib, ma_off, mc_off);
+        for (std::int64_t j0 = 0; j0 < n_tot; j0 += TB) {
+          const std::int64_t jb = std::min<std::int64_t>(TB, n_tot - j0);
+          resident_fill_offsets(ng, j0, jb, nb_off, nc_off);
           for (std::int64_t ii = 0; ii < ib; ++ii) {
-            const std::int64_t ma = ba + ma_off[ii];
+            std::fill_n(c_tile[ii], static_cast<std::size_t>(jb), static_cast<AccT>(0));
+          }
+          for (std::int64_t k0 = 0; k0 < k_tot; k0 += TB) {
+            const std::int64_t kb = std::min<std::int64_t>(TB, k_tot - k0);
+            resident_fill_offsets(kg, k0, kb, ka_off, kb_off);
+            for (std::int64_t ii = 0; ii < ib; ++ii) {
+              const std::int64_t ma = ba + ma_off[ii];
+              for (std::int64_t kk = 0; kk < kb; ++kk) {
+                a_tile[ii][kk] =
+                    load_elem<T>(arena, off_a, static_cast<std::size_t>(ma + ka_off[kk]));
+              }
+            }
             for (std::int64_t kk = 0; kk < kb; ++kk) {
-              a_tile[ii][kk] =
-                  load_elem<T>(arena, off_a, static_cast<std::size_t>(ma + ka_off[kk]));
+              const std::int64_t kbo = bb_o + kb_off[kk];
+              for (std::int64_t jj = 0; jj < jb; ++jj) {
+                b_tile[kk][jj] =
+                    load_elem<T>(arena, off_b, static_cast<std::size_t>(kbo + nb_off[jj]));
+              }
+            }
+            std::int64_t ii = 0;
+            for (; ii + 3 < ib; ii += 4) {
+              AccT* __restrict c0 = c_tile[ii + 0];
+              AccT* __restrict c1 = c_tile[ii + 1];
+              AccT* __restrict c2 = c_tile[ii + 2];
+              AccT* __restrict c3 = c_tile[ii + 3];
+              for (std::int64_t kk = 0; kk < kb; ++kk) {
+                const T a0 = a_tile[ii + 0][kk];
+                const T a1 = a_tile[ii + 1][kk];
+                const T a2 = a_tile[ii + 2][kk];
+                const T a3 = a_tile[ii + 3][kk];
+                const T* __restrict bp = b_tile[kk];
+                for (std::int64_t jj = 0; jj < jb; ++jj) {
+                  const T bv = bp[jj];
+                  c0[jj] += static_cast<AccT>(a0 * bv);
+                  c1[jj] += static_cast<AccT>(a1 * bv);
+                  c2[jj] += static_cast<AccT>(a2 * bv);
+                  c3[jj] += static_cast<AccT>(a3 * bv);
+                }
+              }
+            }
+            for (; ii < ib; ++ii) {
+              AccT* __restrict ci = c_tile[ii];
+              for (std::int64_t kk = 0; kk < kb; ++kk) {
+                const T av = a_tile[ii][kk];
+                const T* __restrict bp = b_tile[kk];
+                for (std::int64_t jj = 0; jj < jb; ++jj) {
+                  ci[jj] += static_cast<AccT>(av * bp[jj]);
+                }
+              }
             }
           }
-          for (std::int64_t kk = 0; kk < kb; ++kk) {
-            const std::int64_t kbo = bb_o + kb_off[kk];
+          for (std::int64_t ii = 0; ii < ib; ++ii) {
+            const std::int64_t mc = bc + mc_off[ii];
             for (std::int64_t jj = 0; jj < jb; ++jj) {
-              b_tile[kk][jj] =
-                  load_elem<T>(arena, off_b, static_cast<std::size_t>(kbo + nb_off[jj]));
-            }
-          }
-          std::int64_t ii = 0;
-          for (; ii + 3 < ib; ii += 4) {
-            AccT* __restrict c0 = c_tile[ii + 0];
-            AccT* __restrict c1 = c_tile[ii + 1];
-            AccT* __restrict c2 = c_tile[ii + 2];
-            AccT* __restrict c3 = c_tile[ii + 3];
-            for (std::int64_t kk = 0; kk < kb; ++kk) {
-              const T a0 = a_tile[ii + 0][kk];
-              const T a1 = a_tile[ii + 1][kk];
-              const T a2 = a_tile[ii + 2][kk];
-              const T a3 = a_tile[ii + 3][kk];
-              const T* __restrict bp = b_tile[kk];
-              for (std::int64_t jj = 0; jj < jb; ++jj) {
-                const T bv = bp[jj];
-                c0[jj] += static_cast<AccT>(a0 * bv);
-                c1[jj] += static_cast<AccT>(a1 * bv);
-                c2[jj] += static_cast<AccT>(a2 * bv);
-                c3[jj] += static_cast<AccT>(a3 * bv);
-              }
-            }
-          }
-          for (; ii < ib; ++ii) {
-            AccT* __restrict ci = c_tile[ii];
-            for (std::int64_t kk = 0; kk < kb; ++kk) {
-              const T av = a_tile[ii][kk];
-              const T* __restrict bp = b_tile[kk];
-              for (std::int64_t jj = 0; jj < jb; ++jj) {
-                ci[jj] += static_cast<AccT>(av * bp[jj]);
-              }
-            }
-          }
-        }
-        for (std::int64_t ii = 0; ii < ib; ++ii) {
-          const std::int64_t mc = bc + mc_off[ii];
-          for (std::int64_t jj = 0; jj < jb; ++jj) {
-            const AccT acc = c_tile[ii][jj];
-            T out_val = static_cast<T>(0);
-            if (is_nonfinite_bits(acc)) {
-              bad = 1;
-            } else {
-              const T narrowed = static_cast<T>(acc);
-              const T scaled = narrowed * alpha;
-              if (is_nonfinite_bits(scaled)) {
+              const AccT acc = c_tile[ii][jj];
+              T out_val = static_cast<T>(0);
+              if (is_nonfinite_bits(acc)) {
                 bad = 1;
               } else {
-                out_val = scaled;
+                const T narrowed = static_cast<T>(acc);
+                const T scaled = narrowed * alpha;
+                if (is_nonfinite_bits(scaled)) {
+                  bad = 1;
+                } else {
+                  out_val = scaled;
+                }
               }
+              store_elem<T>(arena, off_c, static_cast<std::size_t>(mc + nc_off[jj]), out_val);
             }
-            store_elem<T>(arena, off_c, static_cast<std::size_t>(mc + nc_off[jj]), out_val);
           }
         }
       }
     }
+    if (bad && *local_err == 0) *local_err = step + 1;
+  };
+#ifdef GENERATIVEQC_CPU_RESIDENT_THREADS
+  const std::int64_t perm_macs = batch_tot * m_tot * n_tot * k_tot;
+  if (batch_tot > 1 && perm_macs >= 131072) {
+    ResidentThreadPool::instance().parallel_for(batch_tot, 1,
+                                                [&](std::int64_t b0, std::int64_t b1) {
+                                                  int local_err = 0;
+                                                  run_perm_range(b0, b1, 0, m_tot, &local_err);
+                                                  if (local_err)
+                                                    record_parallel_error(error, local_err);
+                                                });
+  } else if (batch_tot == 1 && m_tot >= 32 && perm_macs >= 262144) {
+    ResidentThreadPool::instance().parallel_for(m_tot, 32, [&](std::int64_t m0, std::int64_t m1) {
+      int local_err = 0;
+      run_perm_range(0, 1, m0, m1, &local_err);
+      if (local_err) record_parallel_error(error, local_err);
+    });
+  } else {
+    run_perm_range(0, batch_tot, 0, m_tot, error);
   }
-  if (bad && *error == 0) *error = step + 1;
+#elif defined(_OPENMP)
+  const std::int64_t perm_macs = batch_tot * m_tot * n_tot * k_tot;
+  if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch_tot > 1 && perm_macs >= 32768) {
+    std::atomic<int> first_err{0};
+#pragma omp parallel
+    {
+      int local_err = 0;
+#pragma omp for schedule(static)
+      for (std::int64_t bi = 0; bi < batch_tot; ++bi) {
+        run_perm_range(bi, bi + 1, 0, m_tot, &local_err);
+      }
+      if (local_err != 0) {
+        int expected = 0;
+        first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
+      }
+    }
+    const int err_val = first_err.load(std::memory_order_relaxed);
+    if (err_val != 0 && error && *error == 0) *error = err_val;
+  } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch_tot == 1 && m_tot >= 32 &&
+             perm_macs >= 131072) {
+    const std::int64_t tiles = (m_tot + 31) / 32;
+    std::atomic<int> first_err{0};
+#pragma omp parallel
+    {
+      int local_err = 0;
+#pragma omp for schedule(static)
+      for (std::int64_t t = 0; t < tiles; ++t) {
+        const std::int64_t m0 = t * 32;
+        const std::int64_t m1 = std::min<std::int64_t>(m_tot, m0 + 32);
+        run_perm_range(0, 1, m0, m1, &local_err);
+      }
+      if (local_err != 0) {
+        int expected = 0;
+        first_err.compare_exchange_strong(expected, local_err, std::memory_order_relaxed);
+      }
+    }
+    const int err_val = first_err.load(std::memory_order_relaxed);
+    if (err_val != 0 && error && *error == 0) *error = err_val;
+  } else {
+    run_perm_range(0, batch_tot, 0, m_tot, error);
+  }
+#else
+  run_perm_range(0, batch_tot, 0, m_tot, error);
+#endif
 }
 
 // Zero-heap 32x32 cache-blocked 2D / batched-2D transpose on raw byte storage.
@@ -1062,17 +1997,17 @@ struct DynamicResidentContext {
       const std::size_t pad = rem == 0u ? 0u : (16u - rem);
       static_alloc_bytes = static_bytes + pad;
       static_arena =
-          static_cast<unsigned char*>(::operator new(static_alloc_bytes, std::align_val_t{16}));
+          static_cast<unsigned char*>(::operator new(static_alloc_bytes, std::align_val_t{64}));
       std::memset(static_arena, 0, static_alloc_bytes);
     }
   }
 
   ~DynamicResidentContext() {
     if (static_arena) {
-      ::operator delete(static_arena, std::align_val_t{16});
+      ::operator delete(static_arena, std::align_val_t{64});
     }
     if (dynamic_arena) {
-      ::operator delete(dynamic_arena, std::align_val_t{16});
+      ::operator delete(dynamic_arena, std::align_val_t{64});
     }
   }
 
@@ -1175,7 +2110,7 @@ inline int prepare_dynamic_arena(DynamicResidentContext* ctx, const std::int32_t
     // and triggers avoidable OOM (-4) on 32-bit WASM heaps when flexible
     // chains fold and neighbor edge counts grow mid-optimization.
     if (ctx->dynamic_arena) {
-      ::operator delete(ctx->dynamic_arena, std::align_val_t{16});
+      ::operator delete(ctx->dynamic_arena, std::align_val_t{64});
       ctx->dynamic_arena = nullptr;
       ctx->dynamic_cap_bytes = 0;
     }
@@ -1190,12 +2125,12 @@ inline int prepare_dynamic_arena(DynamicResidentContext* ctx, const std::int32_t
     unsigned char* next = nullptr;
     if (target > peak) {
       next =
-          static_cast<unsigned char*>(::operator new(target, std::align_val_t{16}, std::nothrow));
+          static_cast<unsigned char*>(::operator new(target, std::align_val_t{64}, std::nothrow));
     }
     if (!next) {
       target = peak;
       next =
-          static_cast<unsigned char*>(::operator new(target, std::align_val_t{16}, std::nothrow));
+          static_cast<unsigned char*>(::operator new(target, std::align_val_t{64}, std::nothrow));
     }
     if (!next) {
       // Old arena was freed; invalidate all prepared layout metadata cleanly.
