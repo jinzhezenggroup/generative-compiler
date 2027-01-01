@@ -165,9 +165,9 @@ def test_lookup_and_filter_helpers() -> None:
 
     general_rules = rules.list_rules(scope="general")
     domain_rules = rules.list_rules(scope="domain-pattern")
-    assert general_rules and domain_rules
-    assert len(general_rules) + len(domain_rules) == len(rules.OPTIMIZATION_RULES)
-    assert {r.code for r in domain_rules} == {"FUS005"}
+    assert len(general_rules) == len(rules.OPTIMIZATION_RULES)
+    assert domain_rules == ()
+    assert rules.get_rule("FUS005").scope == "general"
     assert rules.get_rule("ALG009").module_path == "generative_compiler.tensor.optimize"
     assert rules.get_rule("ALG010").module_path == "generative_compiler.tensor.optimize"
     assert rules.get_rule("FUS008").scope == "general"

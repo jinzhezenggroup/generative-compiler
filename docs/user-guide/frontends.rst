@@ -199,12 +199,13 @@ with the primitive factories in :mod:`generative_compiler.tensor.ir`:
    out = add(G, F, coefficients=(1, 1))
    prog = Program({"out": out})
 
-6. MLIP Graph Tracing & Static Weight Folding (``generative_compiler.mlip``)
-----------------------------------------------------------------------------
+6. Dynamic Symbolic Array Tracing & Static Weight Folding (``generative_compiler.array_api``)
+---------------------------------------------------------------------------------------------
 
-For atomistic machine-learning interatomic potentials (MLIPs) using the
-Array API protocol, :class:`~generative_compiler.mlip.ArrayApiTracer`
-externalizes model weights automatically and pairs with
-:func:`~generative_compiler.mlip.fold_static_weight_subgraphs` (:ref:`ALG010 <rule-ALG010>`)
-and :func:`~generative_compiler.mlip._prune_ad_zero_branches` (:ref:`ALG009 <rule-ALG009>`)
-before dynamic CUDA/WASM export.
+For dynamic-shape symbolic models written against the Array API protocol,
+:class:`~generative_compiler.array_api.ArrayApiTracer` externalizes static
+model weights automatically and pairs with
+:func:`~generative_compiler.tensor.fold_static_weight_subgraphs` (:ref:`ALG010 <rule-ALG010>`)
+and :func:`~generative_compiler.tensor.prune_ad_zero_branches` (:ref:`ALG009 <rule-ALG009>`)
+before dynamic CUDA/CPU/WASM/WebGPU export (backward-compatible aliases remain
+available under ``generative_compiler.mlip``).

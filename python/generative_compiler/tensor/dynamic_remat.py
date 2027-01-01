@@ -39,7 +39,6 @@ general, model-agnostic stages:
 from __future__ import annotations
 
 import math
-import os
 import typing
 from collections import deque
 from dataclasses import dataclass
@@ -274,11 +273,12 @@ AllowEinsumMode = bool | typing.Literal["fused_only"]
 
 
 def _is_fused_einsum_remat_enabled() -> bool:
-    """Return True unless ``GQC_FUSED_EINSUM_REMAT`` explicitly disables fused-only einsum remat."""
-    raw = os.environ.get("GQC_FUSED_EINSUM_REMAT")
-    if raw is None or not raw.strip():
-        return True
-    return raw.strip().lower() not in ("0", "false", "no", "off")
+    """Return True unless ``GC_FUSED_EINSUM_REMAT`` (or legacy ``GQC_FUSED_EINSUM_REMAT``) disables it."""
+    from generative_compiler.common.env import env_flag_enabled
+
+    return env_flag_enabled(
+        "GC_FUSED_EINSUM_REMAT", "GQC_FUSED_EINSUM_REMAT", default=True
+    )
 
 
 def _parse_static_weight_contraction_dims(

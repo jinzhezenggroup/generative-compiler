@@ -93,22 +93,23 @@ def _bool_flag(value: Any, label: str) -> bool:
     return value
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class AffineTargetConfig:
     """Hardware and resource budget limits for affine tiling and splitting passes.
 
-    Default limits match the established FP64 CUDA targets (16x16 shared-memory
-    matrix tiles, 32x16x2x2 AO adjoint tiles, 48 KiB static shared memory,
-    64 registers per thread, and at most 8 live FP64 accumulators per loop or
-    tile group). Lowering any budget deterministically tightens tile admission
-    and splits register-heavy loops or tile groups without changing mathematics.
+    Default limits match established FP64 CUDA targets (16x16 shared-memory
+    matrix tiles, 32x16x2x2 batched matrix-panel adjoint tiles, 48 KiB static
+    shared memory, 64 registers per thread, and at most 8 live FP64 accumulators
+    per loop or tile group). Lowering any budget deterministically tightens tile
+    admission and splits register-heavy loops or tile groups without changing
+    mathematics.
     """
 
     matrix_tile: int = 16
-    ao_tile_rows: int = 32
-    ao_tile_inner: int = 16
-    ao_tile_points: int = 2
-    ao_tile_rights: int = 2
+    panel_tile_rows: int = 32
+    panel_tile_inner: int = 16
+    panel_tile_points: int = 2
+    panel_tile_lanes: int = 2
     max_shared_bytes: int = 48 * 1024
     max_accumulators_per_loop: int = 8
     max_accumulators_per_tile_group: int = 8
@@ -119,13 +120,82 @@ class AffineTargetConfig:
     cuda_arch: str | None = None
     cuda_target: CudaTargetInfo | None = None
 
+    def __init__(
+        self,
+        matrix_tile: int = 16,
+        panel_tile_rows: int | None = None,
+        panel_tile_inner: int | None = None,
+        panel_tile_points: int | None = None,
+        panel_tile_lanes: int | None = None,
+        max_shared_bytes: int = 48 * 1024,
+        max_accumulators_per_loop: int = 8,
+        max_accumulators_per_tile_group: int = 8,
+        registers_per_accumulator: int = 4,
+        base_registers_per_thread: int = 24,
+        max_registers_per_thread: int = 64,
+        cooperative_threads: int = 128,
+        cuda_arch: str | None = None,
+        cuda_target: CudaTargetInfo | None = None,
+        *,
+        ao_tile_rows: int | None = None,
+        ao_tile_inner: int | None = None,
+        ao_tile_points: int | None = None,
+        ao_tile_rights: int | None = None,
+    ) -> None:
+        def _resolve_dim(
+            primary: int | None, legacy: int | None, default: int, label: str
+        ) -> int:
+            if primary is not None and legacy is not None and primary != legacy:
+                raise ValueError(
+                    f"conflicting values for {label}: {primary!r} vs {legacy!r}"
+                )
+            if primary is not None:
+                return primary
+            if legacy is not None:
+                return legacy
+            return default
+
+        object.__setattr__(self, "matrix_tile", matrix_tile)
+        object.__setattr__(
+            self,
+            "panel_tile_rows",
+            _resolve_dim(panel_tile_rows, ao_tile_rows, 32, "panel_tile_rows"),
+        )
+        object.__setattr__(
+            self,
+            "panel_tile_inner",
+            _resolve_dim(panel_tile_inner, ao_tile_inner, 16, "panel_tile_inner"),
+        )
+        object.__setattr__(
+            self,
+            "panel_tile_points",
+            _resolve_dim(panel_tile_points, ao_tile_points, 2, "panel_tile_points"),
+        )
+        object.__setattr__(
+            self,
+            "panel_tile_lanes",
+            _resolve_dim(panel_tile_lanes, ao_tile_rights, 2, "panel_tile_lanes"),
+        )
+        object.__setattr__(self, "max_shared_bytes", max_shared_bytes)
+        object.__setattr__(self, "max_accumulators_per_loop", max_accumulators_per_loop)
+        object.__setattr__(
+            self, "max_accumulators_per_tile_group", max_accumulators_per_tile_group
+        )
+        object.__setattr__(self, "registers_per_accumulator", registers_per_accumulator)
+        object.__setattr__(self, "base_registers_per_thread", base_registers_per_thread)
+        object.__setattr__(self, "max_registers_per_thread", max_registers_per_thread)
+        object.__setattr__(self, "cooperative_threads", cooperative_threads)
+        object.__setattr__(self, "cuda_arch", cuda_arch)
+        object.__setattr__(self, "cuda_target", cuda_target)
+        self.__post_init__()
+
     def __post_init__(self) -> None:
         for name in (
             "matrix_tile",
-            "ao_tile_rows",
-            "ao_tile_inner",
-            "ao_tile_points",
-            "ao_tile_rights",
+            "panel_tile_rows",
+            "panel_tile_inner",
+            "panel_tile_points",
+            "panel_tile_lanes",
             "max_shared_bytes",
             "max_accumulators_per_loop",
             "max_accumulators_per_tile_group",
@@ -182,39 +252,39 @@ class AffineTargetConfig:
         return 2 * self.matrix_tile * (self.matrix_tile + 1) * 8
 
     @property
-    def panel_tile_rows(self) -> int:
-        """Output columns per shared-memory batched matrix-panel adjoint tile."""
-        return self.ao_tile_rows
+    def ao_tile_rows(self) -> int:
+        """Backward-compatible alias for :attr:`panel_tile_rows`."""
+        return self.panel_tile_rows
 
     @property
-    def panel_tile_inner(self) -> int:
-        """Contraction depth K per shared-memory matrix-panel adjoint tile."""
-        return self.ao_tile_inner
+    def ao_tile_inner(self) -> int:
+        """Backward-compatible alias for :attr:`panel_tile_inner`."""
+        return self.panel_tile_inner
 
     @property
-    def panel_tile_points(self) -> int:
-        """Rows per shared-memory matrix-panel adjoint tile."""
-        return self.ao_tile_points
+    def ao_tile_points(self) -> int:
+        """Backward-compatible alias for :attr:`panel_tile_points`."""
+        return self.panel_tile_points
 
     @property
-    def panel_tile_lanes(self) -> int:
-        """Batched right-hand-side lanes per shared-memory matrix-panel adjoint tile."""
-        return self.ao_tile_rights
+    def ao_tile_rights(self) -> int:
+        """Backward-compatible alias for :attr:`panel_tile_lanes`."""
+        return self.panel_tile_lanes
 
     @property
     def panel_tile_threads(self) -> int:
         """Thread block size for one batched matrix-panel shared-memory adjoint tile."""
-        return self.ao_tile_rows * self.ao_tile_points * self.ao_tile_rights
+        return self.panel_tile_rows * self.panel_tile_points * self.panel_tile_lanes
 
     @property
     def panel_tile_matrix_words(self) -> int:
         """FP64 words per bank-conflict-padded square matrix tile."""
-        return self.ao_tile_inner * (self.ao_tile_rows + 1)
+        return self.panel_tile_inner * (self.panel_tile_rows + 1)
 
     @property
     def panel_tile_panel_words(self) -> int:
         """FP64 words per shared-memory row-by-inner panel tile."""
-        return self.ao_tile_inner * self.ao_tile_points
+        return self.panel_tile_inner * self.panel_tile_points
 
     def panel_tile_shared_words(self, matrices: int, panels: int) -> int:
         """Total FP64 shared-memory words for one matrix-panel adjoint tile kernel."""
@@ -255,7 +325,7 @@ class AffineTargetConfig:
 
     @property
     def effective_tile_group_accumulator_limit(self) -> int:
-        """Upper bound on accumulators per AO tile register-pressure bucket."""
+        """Upper bound on accumulators per panel tile register-pressure bucket."""
         return min(
             self.max_accumulators_per_tile_group, self.effective_accumulator_limit
         )
@@ -264,10 +334,10 @@ class AffineTargetConfig:
         """Serialize target configuration for deterministic provenance hashing."""
         payload: dict[str, Any] = {
             "matrix_tile": self.matrix_tile,
-            "ao_tile_rows": self.ao_tile_rows,
-            "ao_tile_inner": self.ao_tile_inner,
-            "ao_tile_points": self.ao_tile_points,
-            "ao_tile_rights": self.ao_tile_rights,
+            "ao_tile_rows": self.panel_tile_rows,
+            "ao_tile_inner": self.panel_tile_inner,
+            "ao_tile_points": self.panel_tile_points,
+            "ao_tile_rights": self.panel_tile_lanes,
             "max_shared_bytes": self.max_shared_bytes,
             "max_accumulators_per_loop": self.max_accumulators_per_loop,
             "max_accumulators_per_tile_group": self.max_accumulators_per_tile_group,
@@ -283,7 +353,7 @@ class AffineTargetConfig:
         return payload
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class AffineSchedulePolicy:
     """Declarative, composable middle-end optimization policy for affine lowering.
 
@@ -297,7 +367,7 @@ class AffineSchedulePolicy:
       operate over the post-fusion materialized DAG, with disjoint shared and
       per-lane partitions whenever multi-RHS batching is active.
     - Register-budget splitting bounds accumulator pressure in both interleaved
-      epilogue loops and shared-memory AO adjoint tile groups.
+      epilogue loops and shared-memory panel adjoint tile groups.
     """
 
     cse: bool = False
@@ -307,12 +377,73 @@ class AffineSchedulePolicy:
     parallel_scalar_reduction: bool = False
     parallel_output_reduction: bool = False
     tiled_matrix_products: bool = False
-    tiled_ao_adjoints: bool = False
+    tiled_panel_adjoints: bool = False
     reuse_intermediate_storage: bool = False
     cross_size_arena_reuse: bool = False
     inplace_add: bool = False
     interleave_epilogue_reductions: bool = False
     target: AffineTargetConfig = field(default_factory=AffineTargetConfig)
+
+    def __init__(
+        self,
+        cse: bool = False,
+        fuse_elementwise: bool = False,
+        fuse_contraction_epilogues: bool = False,
+        fuse_io: bool = False,
+        parallel_scalar_reduction: bool = False,
+        parallel_output_reduction: bool = False,
+        tiled_matrix_products: bool = False,
+        tiled_panel_adjoints: bool | None = None,
+        reuse_intermediate_storage: bool = False,
+        cross_size_arena_reuse: bool = False,
+        inplace_add: bool = False,
+        interleave_epilogue_reductions: bool = False,
+        target: AffineTargetConfig | None = None,
+        *,
+        tiled_ao_adjoints: bool | None = None,
+    ) -> None:
+        if (
+            tiled_panel_adjoints is not None
+            and tiled_ao_adjoints is not None
+            and tiled_panel_adjoints != tiled_ao_adjoints
+        ):
+            raise ValueError(
+                "conflicting values for tiled_panel_adjoints and tiled_ao_adjoints"
+            )
+        resolved_tiled = (
+            tiled_panel_adjoints
+            if tiled_panel_adjoints is not None
+            else (tiled_ao_adjoints if tiled_ao_adjoints is not None else False)
+        )
+        object.__setattr__(self, "cse", cse)
+        object.__setattr__(self, "fuse_elementwise", fuse_elementwise)
+        object.__setattr__(
+            self, "fuse_contraction_epilogues", fuse_contraction_epilogues
+        )
+        object.__setattr__(self, "fuse_io", fuse_io)
+        object.__setattr__(self, "parallel_scalar_reduction", parallel_scalar_reduction)
+        object.__setattr__(self, "parallel_output_reduction", parallel_output_reduction)
+        object.__setattr__(self, "tiled_matrix_products", tiled_matrix_products)
+        object.__setattr__(self, "tiled_panel_adjoints", resolved_tiled)
+        object.__setattr__(
+            self, "reuse_intermediate_storage", reuse_intermediate_storage
+        )
+        object.__setattr__(self, "cross_size_arena_reuse", cross_size_arena_reuse)
+        object.__setattr__(self, "inplace_add", inplace_add)
+        object.__setattr__(
+            self, "interleave_epilogue_reductions", interleave_epilogue_reductions
+        )
+        object.__setattr__(
+            self,
+            "target",
+            AffineTargetConfig() if target is None else target,
+        )
+        self.__post_init__()
+
+    @property
+    def tiled_ao_adjoints(self) -> bool:
+        """Backward-compatible alias for :attr:`tiled_panel_adjoints`."""
+        return self.tiled_panel_adjoints
 
     def __post_init__(self) -> None:
         for name in (
@@ -323,7 +454,7 @@ class AffineSchedulePolicy:
             "parallel_scalar_reduction",
             "parallel_output_reduction",
             "tiled_matrix_products",
-            "tiled_ao_adjoints",
+            "tiled_panel_adjoints",
             "reuse_intermediate_storage",
             "cross_size_arena_reuse",
             "inplace_add",
@@ -349,7 +480,7 @@ class AffineSchedulePolicy:
             "parallel_scalar_reduction": self.parallel_scalar_reduction,
             "parallel_output_reduction": self.parallel_output_reduction,
             "tiled_matrix_products": self.tiled_matrix_products,
-            "tiled_ao_adjoints": self.tiled_ao_adjoints,
+            "tiled_ao_adjoints": self.tiled_panel_adjoints,
             "reuse_intermediate_storage": self.reuse_intermediate_storage,
             "cross_size_arena_reuse": self.cross_size_arena_reuse,
             "inplace_add": self.inplace_add,
@@ -599,22 +730,22 @@ class AffineProgramSchedule:
     kernel_inputs: Mapping[Node, tuple[Node, ...]]
     materialized_nodes: tuple[Node, ...]
     epilogue_splits: Mapping[Node, EpilogueSplitSpec]
-    ao_tiles: Mapping[Node, AoAdjointTileSpec]
-    ao_tile_groups: tuple[AoAdjointTileGroup, ...]
+    panel_tiles: Mapping[Node, PanelAdjointTileSpec]
+    panel_tile_groups: tuple[PanelAdjointTileGroup, ...]
     arena: AffineArenaPlan
     cse_nodes_removed: int
     pass_pipeline_identity: str
     pass_records: tuple[PassRecord, ...]
 
     @property
-    def panel_tiles(self) -> Mapping[Node, PanelAdjointTileSpec]:
-        """Domain-neutral view of batched matrix-panel adjoint tile specs."""
-        return self.ao_tiles
+    def ao_tiles(self) -> Mapping[Node, PanelAdjointTileSpec]:
+        """Backward-compatible alias for :attr:`panel_tiles`."""
+        return self.panel_tiles
 
     @property
-    def panel_tile_groups(self) -> tuple[PanelAdjointTileGroup, ...]:
-        """Domain-neutral view of batched matrix-panel adjoint tile launch groups."""
-        return self.ao_tile_groups
+    def ao_tile_groups(self) -> tuple[PanelAdjointTileGroup, ...]:
+        """Backward-compatible alias for :attr:`panel_tile_groups`."""
+        return self.panel_tile_groups
 
     @property
     def identity(self) -> str:
@@ -1687,7 +1818,8 @@ def plan_affine_schedule(
     symmetric_outputs: Sequence[str] = (),
     authenticated_inputs: Sequence[str] = (),
     right_inputs: Sequence[str] = (),
-    strict_ao_tiles: bool = False,
+    strict_panel_tiles: bool | None = None,
+    strict_ao_tiles: bool | None = None,
     allow_symmetries: bool = True,
     disabled_passes: Sequence[str] = (),
     stop_after: str | None = None,
@@ -1699,6 +1831,19 @@ def plan_affine_schedule(
     cooperative reductions, fusion, register-budget splitting, and partitioned
     cross-size arena allocation) without emitting target source text.
     """
+    if (
+        strict_panel_tiles is not None
+        and strict_ao_tiles is not None
+        and strict_panel_tiles != strict_ao_tiles
+    ):
+        raise ValueError(
+            "conflicting values for strict_panel_tiles and strict_ao_tiles"
+        )
+    resolved_strict_tiles = (
+        strict_panel_tiles
+        if strict_panel_tiles is not None
+        else (strict_ao_tiles if strict_ao_tiles is not None else False)
+    )
     if not isinstance(program, Program):
         raise TypeError("plan_affine_schedule requires a TensorIR Program")
     if backend not in ("cuda", "host"):
@@ -1731,7 +1876,7 @@ def plan_affine_schedule(
         symmetric_outputs=frozenset(symmetric_outputs),
         authenticated_inputs=auth_set,
         right_inputs=right_set,
-        strict_ao_tiles=strict_ao_tiles,
+        strict_ao_tiles=resolved_strict_tiles,
         allow_symmetries=allow_symmetries,
     )
     run = _affine_pass_manager().run(
@@ -1776,8 +1921,8 @@ def plan_affine_schedule(
         kernel_inputs=final.kernel_inputs,
         materialized_nodes=final.materialized_nodes,
         epilogue_splits=final.epilogue_splits,
-        ao_tiles=final.ao_tiles,
-        ao_tile_groups=final.ao_tile_groups,
+        panel_tiles=final.ao_tiles,
+        panel_tile_groups=final.ao_tile_groups,
         arena=arena,
         cse_nodes_removed=final.cse_nodes_removed,
         pass_pipeline_identity=run.pipeline_identity,

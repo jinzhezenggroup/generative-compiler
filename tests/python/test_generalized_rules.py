@@ -414,11 +414,12 @@ def test_fus008_generalized_mlp_activations_gpu_parity(
 
 
 def test_rules_scope_classification_metadata() -> None:
-    """Confirm RuleScope metadata is exposed in public API and accurately partitions rules."""
+    """Confirm RuleScope metadata is exposed in public API and all active rules are general."""
     assert "RuleScope" in rules.__all__
     domain = {r.code for r in rules.list_rules(scope="domain-pattern")}
     general = {r.code for r in rules.list_rules(scope="general")}
-    assert domain == {"FUS005"}
+    assert domain == set()
+    assert "FUS005" in general
     assert rules.get_rule("FUS006") is rules.get_rule("FUS005")
     assert rules.get_rule("FUS007") is rules.get_rule("FUS005")
     assert "FUS008" in general
@@ -1016,3 +1017,94 @@ def test_fus008_pure_forward_mlp_respects_mutable_weights() -> None:
     )
     assert bundle.manifest["fused_fp32_mlp"] is False
     assert "fused_fwd_mlp_fp32" not in bundle.cuda_source
+
+
+def test_domain_agnostic_aliases_env_vars_and_array_api_tracer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify domain-agnostic ArrayApiTracer export, panel_tile_* fields, and GC/GENERATIVE_COMPILER env vars."""
+    from generative_compiler.array_api import ArrayApiTracer as CanonicalTracer
+    from generative_compiler.common.env import env_flag_enabled, env_get
+    from generative_compiler.tensor.cuda_dynamic_mlp_fusion import (
+        FusedFp32MlpMatch,
+        FusedMlpLayer,
+    )
+    from generative_compiler.tensor.dynamic_remat import _is_fused_einsum_remat_enabled
+    from generative_compiler.tensor.graph_macro_tile import is_macro_tile_enabled
+
+    # 1. Canonical ArrayApiTracer is exported directly from generative_compiler.array_api.
+    assert CanonicalTracer is ArrayApiTracer
+
+    # 2. Primary panel_tile_* and tiled_panel_adjoints work alongside legacy ao_tile_* aliases.
+    cfg_new = AffineTargetConfig(
+        panel_tile_rows=16, panel_tile_inner=8, panel_tile_points=4, panel_tile_lanes=4
+    )
+    cfg_old = AffineTargetConfig(
+        ao_tile_rows=16, ao_tile_inner=8, ao_tile_points=4, ao_tile_rights=4
+    )
+    assert cfg_new == cfg_old
+    assert cfg_new.panel_tile_rows == cfg_new.ao_tile_rows == 16
+    assert cfg_new.panel_tile_lanes == cfg_new.ao_tile_rights == 4
+    with pytest.raises(ValueError, match="conflicting"):
+        AffineTargetConfig(panel_tile_rows=16, ao_tile_rows=32)
+
+    pol_new = AffineSchedulePolicy(tiled_panel_adjoints=True)
+    pol_old = AffineSchedulePolicy(tiled_ao_adjoints=True)
+    assert pol_new == pol_old
+    assert pol_new.tiled_panel_adjoints is True
+    assert pol_new.tiled_ao_adjoints is True
+    with pytest.raises(ValueError, match="conflicting"):
+        AffineSchedulePolicy(tiled_panel_adjoints=True, tiled_ao_adjoints=False)
+
+    # 3. Canonical GC_* / GENERATIVE_COMPILER_* env vars take precedence over legacy fallbacks.
+    monkeypatch.setenv("GQC_MACRO_TILE", "0")
+    monkeypatch.delenv("GC_MACRO_TILE", raising=False)
+    assert is_macro_tile_enabled() is False
+    monkeypatch.setenv("GC_MACRO_TILE", "1")
+    assert is_macro_tile_enabled() is True
+
+    monkeypatch.setenv("GQC_FUSED_EINSUM_REMAT", "0")
+    monkeypatch.delenv("GC_FUSED_EINSUM_REMAT", raising=False)
+    assert _is_fused_einsum_remat_enabled() is False
+    monkeypatch.setenv("GC_FUSED_EINSUM_REMAT", "1")
+    assert _is_fused_einsum_remat_enabled() is True
+
+    monkeypatch.setenv("LEGACY_TEST_VAR", "old")
+    monkeypatch.setenv("CANONICAL_TEST_VAR", "new")
+    assert env_get("CANONICAL_TEST_VAR", "LEGACY_TEST_VAR") == "new"
+    assert env_flag_enabled("UNSET_CANONICAL", "UNSET_LEGACY", default=False) is False
+
+    # 4. Domain-neutral property aliases on FusedFp32MlpMatch.
+    m = FusedFp32MlpMatch(
+        x_step=0,
+        dx_step=1,
+        d_in=16,
+        hidden_width=64,
+        layers=(
+            FusedMlpLayer(
+                fwd_gemm_step=2,
+                bwd_gemm_step=3,
+                weight_step=4,
+                bias_step=5,
+                in_width=16,
+                out_width=64,
+                has_residual=False,
+            ),
+        ),
+        w_out_step=6,
+        w_out_bwd_step=7,
+        w_out_alpha=1.0,
+        b_out_step=None,
+        e_bias_step=8,
+        atom_energy_step=9,
+        atom_energy_dtype="float64",
+        total_energy_step=10,
+        first_step=2,
+        anchor_step=10,
+        absorbed_steps=frozenset(),
+        hbm_keep_steps=frozenset(),
+    )
+    assert m.row_bias_step == 8
+    assert m.row_scalar_step == 9
+    assert m.row_scalar_dtype == "float64"
+    assert m.total_scalar_step == 10

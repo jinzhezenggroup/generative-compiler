@@ -1402,7 +1402,6 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "toggle via ``enable_csr_edge_fusion=True/False``."
         ),
         related=("FUS004", "FUS008"),
-        scope="domain-pattern",
         legacy_names=("factorized-csr-edge-fusion",),
     ),
     OptimizationRule(
@@ -1864,7 +1863,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "# Independent branches overlap inside one captured CUDA Graph"
         ),
         controls=(
-            "Used automatically by static (DFT) and dynamic (MLIP) CUDA emitters; "
+            "Used automatically by static and dynamic CUDA emitters; "
             "directly callable via ``schedule_cuda_dag_lanes``."
         ),
         related=("FUS004", "LOW001"),

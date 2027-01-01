@@ -88,7 +88,11 @@ def find_nvcc() -> Path | None:
     """Find a requested toolkit without guessing a different compiler version."""
     # An explicit but unavailable compiler/root must not silently select a
     # different toolkit from PATH. Root aliases support non-system installs.
-    candidates = [os.environ.get("GENERATIVEQC_NVCC"), os.environ.get("CUDACXX")]
+    candidates = [
+        os.environ.get("GENERATIVE_COMPILER_NVCC"),
+        os.environ.get("GENERATIVEQC_NVCC"),
+        os.environ.get("CUDACXX"),
+    ]
     candidates.extend(
         str(Path(root).expanduser() / "bin/nvcc") if root else None
         for root in (

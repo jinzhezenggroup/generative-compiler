@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import platform
 import subprocess
 import sys
@@ -189,9 +188,11 @@ def select_cpu_target(
     names = tuple(target.name for target in candidates)
     if len(set(names)) != len(names):
         raise ValueError("CPU dispatch candidate target names must be unique")
+    from generative_compiler.common.env import env_get
+
     forced = forced_target
     if forced is None:
-        forced = os.environ.get("GENERATIVEQC_CPU_TARGET") or None
+        forced = env_get("GENERATIVE_COMPILER_CPU_TARGET", "GENERATIVEQC_CPU_TARGET")
     if forced is not None:
         matches = tuple(target for target in candidates if target.name == forced)
         if not matches:

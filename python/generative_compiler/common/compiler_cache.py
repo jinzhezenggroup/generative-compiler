@@ -240,7 +240,11 @@ def _sccache_slot(deadline: float) -> Generator[tuple[Path, int], None, None]:
     """Lease the lowest available persistent cache; sccache's disk LRU is single-owner."""
     import fcntl
 
-    configured = os.environ.get("GENERATIVEQC_JIT_SCCACHE_ROOT")
+    from generative_compiler.common.env import env_get
+
+    configured = env_get(
+        "GENERATIVE_COMPILER_JIT_SCCACHE_ROOT", "GENERATIVEQC_JIT_SCCACHE_ROOT"
+    )
     root = (
         Path(configured).expanduser()
         if configured
