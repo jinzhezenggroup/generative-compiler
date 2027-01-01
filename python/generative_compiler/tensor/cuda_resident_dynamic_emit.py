@@ -47,6 +47,14 @@ from ._cuda_dynamic.dynk_dual_sum import (
     emit_dynk_gemm_tn_narrow_sum2,
     emit_dynk_gemm_tn_wmma_sum2,
 )
+from ._cuda_dynamic.macro_tile_band import (
+    ReceiverBandSegment,
+    _wrap_pointwise_node_op_for_band,
+    coalesce_for_receiver_bands,
+    emit_receiver_band_runtime_helpers,
+    emit_receiver_band_segment_code,
+    select_receiver_band_segments,
+)
 from ._cuda_dynamic.nodelocal_inline_mma import (
     InlineMmaBudget,
     InlineMmaGemmSpec,
@@ -227,6 +235,7 @@ from .dynamic_symbolic import (
     pack_dynamic_weights_blob,
     propagate_symbolic_shapes,
 )
+from .graph_macro_tile import is_macro_tile_enabled
 from .scaled_arithmetic import emit_scaled_bilinear
 from .static_support import (
     SP_ONE as _SP_ONE,
@@ -260,6 +269,11 @@ class EvalChunkInfo:
     chunk_kind: str = "none"
     pre_zero_stmt: str = ""
     chunk_stmt: str = ""
+    mode2_chunk_stmt: str = ""
+    is_dst_csr_reduction: bool = False
+    is_pointwise_node_op: bool = False
+    reads_dst_only_node_slots: frozenset[int] = frozenset()
+    reads_non_dst_node_slots: frozenset[int] = frozenset()
 
 
 def _compute_structural_sparsity_masks(
@@ -1927,6 +1941,7 @@ def emit_cuda_resident_dynamic_source(
     extra_cuda: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
 ) -> tuple[str, dict[str, typing.Any]]:
     """Emit standalone zero-LibTorch dynamic-extent CUDA C++ source and layout manifest."""
     if not _PREFIX_RE.match(prefix):
@@ -8332,6 +8347,123 @@ def emit_cuda_resident_dynamic_source(
     eval_chunk_info: list[EvalChunkInfo] = []
     emitted_computed_fp16_casts: set[int] = set()
 
+    # Precompute canonical receiver index step (e.g. dst_idx) for receiver-band analysis.
+    _rb_dst_idx_step = next(
+        (
+            inp_i
+            for inp_i in plan.inputs
+            if plan.steps[inp_i].node.attrs.get("name") == "dst_idx"
+        ),
+        None,
+    )
+    _rb_node_sym = (index_target_symbols or {}).get("dst_idx") or (
+        "N" if "N" in sym_ids else None
+    )
+    _rb_node_sid = sym_ids.get(_rb_node_sym, -1) if _rb_node_sym is not None else -1
+
+    def _unwrap_idx_step(s_idx: int) -> int:
+        cur = s_idx
+        seen: set[int] = set()
+        while cur not in seen:
+            seen.add(cur)
+            st_c = plan.steps[cur]
+            if st_c.node.op in ("reshape", "stop_gradient") and len(st_c.inputs) == 1:
+                cur = st_c.inputs[0]
+                continue
+            break
+        return cur
+
+    def _classify_step_node_reads(
+        step_ids: typing.Iterable[int],
+    ) -> tuple[frozenset[int], frozenset[int]]:
+        """Classify materialized ``node_sym`` slot reads into dst_idx-only vs non-dst."""
+        if _rb_node_sid < 0 or _rb_dst_idx_step is None:
+            return frozenset(), frozenset()
+        dst_only_cands: set[int] = set()
+        non_dst_reads: set[int] = set()
+        all_s: set[int] = set()
+        for s_root in step_ids:
+            all_s.add(s_root)
+            all_s.update(_collect_virtual_deps(plan, s_root))
+        for s_cur in all_s:
+            st_c = plan.steps[s_cur]
+            nd_c = st_c.node
+            is_dst_sel = (
+                nd_c.op == "runtime_indexed_select"
+                and len(st_c.inputs) == 2
+                and tuple(nd_c.attrs.get("axes", ())) == (0,)
+                and _unwrap_idx_step(st_c.inputs[1]) == _rb_dst_idx_step
+            )
+            for inp_pos, ch in enumerate(st_c.inputs):
+                ch_b = ch
+                seen_v: set[int] = set()
+                while ch_b not in seen_v and plan.steps[ch_b].virtual:
+                    seen_v.add(ch_b)
+                    v_nd = plan.steps[ch_b].node
+                    if (
+                        v_nd.op
+                        in (
+                            "reshape",
+                            "broadcast",
+                            "slice",
+                            "transpose",
+                            "stop_gradient",
+                        )
+                        and len(plan.steps[ch_b].inputs) == 1
+                    ):
+                        ch_b = plan.steps[ch_b].inputs[0]
+                        continue
+                    break
+                if ch_b in dyn_slot_id:
+                    sl_b = dyn_slot_id[ch_b]
+                    if dyn_slot_specs[sl_b][0] == _rb_node_sid:
+                        if is_dst_sel and inp_pos == 0:
+                            dst_only_cands.add(sl_b)
+                        else:
+                            non_dst_reads.add(sl_b)
+        return frozenset(dst_only_cands - non_dst_reads), frozenset(non_dst_reads)
+
+    def _is_pure_pointwise_node_op(
+        step_ids: typing.Iterable[int],
+        writes_rw: typing.Iterable[typing.Any],
+        reads_rw: typing.Iterable[typing.Any],
+        *,
+        uses_offs_ptr: bool = False,
+    ) -> bool:
+        """Return True iff every step in ``step_ids`` is strictly pointwise on leading ``node_sym``."""
+        if _rb_node_sym is None or _rb_node_sid < 0 or uses_offs_ptr:
+            return False
+        for sl in (*writes_rw, *reads_rw):
+            if isinstance(sl, int):
+                if dyn_slot_specs[sl][0] != _rb_node_sid:
+                    return False
+                st_sl = dyn_slot_step[sl]
+                sh_sl = sym_shapes[st_sl]
+                if not (
+                    sh_sl
+                    and sh_sl[0] == SymDim(_rb_node_sym, 1)
+                    and all(d.is_static for d in sh_sl[1:])
+                ):
+                    return False
+        all_s: set[int] = set()
+        for s_root in step_ids:
+            all_s.add(s_root)
+            all_s.update(_collect_virtual_deps(plan, s_root))
+        for s_cur in all_s:
+            op_c = plan.steps[s_cur].node.op
+            if op_c in (
+                "runtime_indexed_select",
+                "runtime_indexed_scatter_add",
+                "runtime_indexed_max",
+                "gather",
+                "scatter_add",
+                "reduce",
+                "einsum",
+                "sampled_contract",
+            ):
+                return False
+        return True
+
     def _add_eval(
         stmt: str,
         step_start: int,
@@ -8346,11 +8478,16 @@ def emit_cuda_resident_dynamic_source(
         chunk_kind: str = "none",
         pre_zero_stmt: str = "",
         chunk_stmt: str = "",
+        mode2_chunk_stmt: str = "",
         reads_scratch: bool = False,
         writes_scratch: bool = False,
         scratch_producer_op: int | None = None,
         coalescing_barrier: bool = False,
         accum_writes: typing.Iterable[typing.Any] = (),
+        is_dst_csr_reduction: bool = False,
+        is_pointwise_node_op: bool = False,
+        reads_dst_only_node_slots: frozenset[int] = frozenset(),
+        reads_non_dst_node_slots: frozenset[int] = frozenset(),
     ) -> int:
         op_id = len(eval_stmts)
         if computed_fp16_weight_steps:
@@ -8372,6 +8509,8 @@ def emit_cuda_resident_dynamic_source(
                 stmt = stmt + _csuf
                 if chunk_stmt:
                     chunk_stmt = chunk_stmt + _csuf
+                if mode2_chunk_stmt:
+                    mode2_chunk_stmt = mode2_chunk_stmt + _csuf
         eval_stmts.append(stmt)
         eval_chunk_info.append(
             EvalChunkInfo(
@@ -8379,6 +8518,11 @@ def emit_cuda_resident_dynamic_source(
                 chunk_kind=chunk_kind,
                 pre_zero_stmt=pre_zero_stmt,
                 chunk_stmt=chunk_stmt or stmt,
+                mode2_chunk_stmt=mode2_chunk_stmt or chunk_stmt or stmt,
+                is_dst_csr_reduction=is_dst_csr_reduction,
+                is_pointwise_node_op=is_pointwise_node_op,
+                reads_dst_only_node_slots=reads_dst_only_node_slots,
+                reads_non_dst_node_slots=reads_non_dst_node_slots,
             )
         )
         eval_dag_ops.append(
@@ -15787,6 +15931,19 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                     nl_chunk_launch = ""
                     nl_chunk_kind = "normal" if nl_chunk_ok else "none"
                     nl_acc_writes = ()
+                nl_all_steps = (*reg.remat_steps, *reg.steps)
+                nl_dst_only_n, nl_non_dst_n = _classify_step_node_reads(nl_all_steps)
+                nl_uses_offs_ptr = "ctx->d_dyn_offsets" in launch
+                nl_is_pw_node = (
+                    nl_chunk_ok
+                    and nl_chunk_kind == "normal"
+                    and reg.sym_name == _rb_node_sym
+                    and (not uses_fp16_scr)
+                    and (not writes_static)
+                    and _is_pure_pointwise_node_op(
+                        nl_all_steps, w_r, r_r, uses_offs_ptr=nl_uses_offs_ptr
+                    )
+                )
                 reg_op_id = _add_eval(
                     nl_full_stmt,
                     reg.steps[0],
@@ -15801,6 +15958,9 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                     chunk_stmt=nl_chunk_launch if (reg_sc_list and nl_chunk_ok) else "",
                     writes_scratch=uses_fp16_scr,
                     accum_writes=nl_acc_writes,
+                    is_pointwise_node_op=nl_is_pw_node,
+                    reads_dst_only_node_slots=nl_dst_only_n,
+                    reads_non_dst_node_slots=nl_non_dst_n,
                 )
                 if uses_fp16_scr:
                     _set_fp16_scratch_cache(
@@ -19099,8 +19259,16 @@ __global__ void __launch_bounds__(256) {kname}(
     const int32_t* __restrict__ d_skip_flag,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_band_rptr = nullptr,
+    int32_t band_n0 = 0,
+    int32_t band_n1 = 0) {{
   if (d_skip_flag != nullptr && *d_skip_flag != 0) return;
+  if (d_band_rptr != nullptr) {{
+    const int64_t _be = static_cast<int64_t>(__ldg(d_band_rptr + band_n1) - __ldg(d_band_rptr + band_n0));
+    const int64_t _bsrc = (_be > 0LL ? _be : 0LL) * {int(src_total.factor)}LL;
+    if (_bsrc < src_count) src_count = _bsrc;
+  }}
   const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < src_count; idx += stride) {{
     {chr(10).join("    " + p for p in pre_sc)}
@@ -19243,8 +19411,15 @@ __global__ void __launch_bounds__(256) {seg_kname}(
     const int32_t* __restrict__ d_skip_flag,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_band_rptr = nullptr,
+    int32_t band_n0 = 0,
+    int32_t band_n1 = 0) {{
   if (d_skip_flag != nullptr && *d_skip_flag != 0) return;
+  if (d_band_rptr != nullptr) {{
+    const int64_t _be = static_cast<int64_t>(__ldg(d_band_rptr + band_n1) - __ldg(d_band_rptr + band_n0));
+    if (_be < n_edges) n_edges = (_be > 0LL ? _be : 0LL);
+  }}
   constexpr int64_t kW = {w_seg}LL;
   __shared__ int64_t sm_dst[32];
   __shared__ float sm_red[8][33];
@@ -19465,7 +19640,8 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
   const int warp_in_blk = threadIdx.x >> 5;
@@ -19476,8 +19652,14 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   const int eg = {eg_expr};
   const int64_t tid = static_cast<int64_t>(row) * kW + col;
   int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
+    if (edge_beg < 0) {{
+      const int32_t _bn0 = -1 - edge_beg;
+      const int32_t _bn1 = edge_end;
+      edge_beg = __ldg(d_row_ptr + _bn0);
+      edge_end = __ldg(d_row_ptr + _bn1);
+    }}
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
@@ -19600,7 +19782,8 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -19609,8 +19792,14 @@ __global__ void __launch_bounds__(256) {csr_kname}(
   const int32_t row = static_cast<int32_t>(tid / kW);
   const int64_t col = tid - static_cast<int64_t>(row) * kW;
   int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
+    if (edge_beg < 0) {{
+      const int32_t _bn0 = -1 - edge_beg;
+      const int32_t _bn1 = edge_end;
+      edge_beg = __ldg(d_row_ptr + _bn0);
+      edge_end = __ldg(d_row_ptr + _bn1);
+    }}
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
@@ -19687,15 +19876,22 @@ __global__ void __launch_bounds__({v4_threads}) {csr_v4_kname}(
     int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW4 = {kw4_sc}LL;
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int64_t col4 = static_cast<int64_t>(threadIdx.x);
   if (row >= n_nodes || col4 >= kW4) return;
   int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
+    if (edge_beg < 0) {{
+      const int32_t _bn0 = -1 - edge_beg;
+      const int32_t _bn1 = edge_end;
+      edge_beg = __ldg(d_row_ptr + _bn0);
+      edge_end = __ldg(d_row_ptr + _bn1);
+    }}
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
@@ -19721,8 +19917,8 @@ __global__ void __launch_bounds__({v4_threads}) {csr_v4_kname}(
   }}
 }}
 """)
-                            csr_wide_launch = f"""{csr_v4_kname}<<<n_csr_nodes, {v4_threads}, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
-                            csr_wide_chunk_launch = f"""{csr_v4_kname}<<<n_csr_nodes, {v4_threads}, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+                            csr_wide_launch = f"""{csr_v4_kname}<<<n_csr_nodes, {v4_threads}, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
+                            csr_wide_chunk_launch = f"""{csr_v4_kname}<<<n_csr_nodes, {v4_threads}, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                         else:
                             kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {csr_v4_kname}(
@@ -19734,7 +19930,8 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
     int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW4 = {kw4_sc}LL;
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -19743,8 +19940,14 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
   const int32_t row = static_cast<int32_t>(tid / kW4);
   const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
   int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
+    if (edge_beg < 0) {{
+      const int32_t _bn0 = -1 - edge_beg;
+      const int32_t _bn1 = edge_end;
+      edge_beg = __ldg(d_row_ptr + _bn0);
+      edge_end = __ldg(d_row_ptr + _bn1);
+    }}
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
@@ -19770,9 +19973,9 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
 }}
 """)
                             csr_wide_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
-        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                             csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
-        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     elif can_vec2_csr:
                         csr_v2_kname = f"{csr_kname}_v2"
                         kw2_sc = w_sc // 2
@@ -19787,7 +19990,8 @@ __global__ void __launch_bounds__(256) {csr_v2_kname}(
     int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW2 = {kw2_sc}LL;
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -19796,8 +20000,14 @@ __global__ void __launch_bounds__(256) {csr_v2_kname}(
   const int32_t row = static_cast<int32_t>(tid / kW2);
   const int64_t col2 = tid - static_cast<int64_t>(row) * kW2;
   int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
+    if (edge_beg < 0) {{
+      const int32_t _bn0 = -1 - edge_beg;
+      const int32_t _bn1 = edge_end;
+      edge_beg = __ldg(d_row_ptr + _bn0);
+      edge_end = __ldg(d_row_ptr + _bn1);
+    }}
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
@@ -19822,9 +20032,9 @@ __global__ void __launch_bounds__(256) {csr_v2_kname}(
 }}
 """)
                         csr_wide_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw2_sc}LL + 255LL) / 256LL);
-        {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                         csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw2_sc}LL + 255LL) / 256LL);
-        {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     elif can_f32_vec4_csr:
                         csr_f4_kname = f"{csr_kname}_f4"
                         kw4_sc = w_sc // 4
@@ -19839,7 +20049,8 @@ __global__ void __launch_bounds__(256) {csr_f4_kname}(
     int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW4 = {kw4_sc}LL;
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -19848,8 +20059,14 @@ __global__ void __launch_bounds__(256) {csr_f4_kname}(
   const int32_t row = static_cast<int32_t>(tid / kW4);
   const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
   int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
+    if (edge_beg < 0) {{
+      const int32_t _bn0 = -1 - edge_beg;
+      const int32_t _bn1 = edge_end;
+      edge_beg = __ldg(d_row_ptr + _bn0);
+      edge_end = __ldg(d_row_ptr + _bn1);
+    }}
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
@@ -19873,14 +20090,14 @@ __global__ void __launch_bounds__(256) {csr_f4_kname}(
 }}
 """)
                         csr_wide_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
-        {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                         csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
-        {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     else:
                         csr_wide_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                         csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
 
                     use_sm_row_csr = (not is_max) and (9 <= w_sc <= 128)
                     if use_sm_row_csr:
@@ -19897,7 +20114,8 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
     int accum_only,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
-    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
   constexpr int kSub = {k_sub_sm};
@@ -19905,8 +20123,14 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= n_nodes) return;
   int32_t beg = __ldg(d_row_ptr + row);
-  int32_t end = __ldg(d_row_ptr + row + 1);
+  int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
+    if (edge_beg < 0) {{
+      const int32_t _bn0 = -1 - edge_beg;
+      const int32_t _bn1 = edge_end;
+      edge_beg = __ldg(d_row_ptr + _bn0);
+      edge_end = __ldg(d_row_ptr + _bn1);
+    }}
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
@@ -19932,12 +20156,12 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
 }}
 """)
                         csr_launch_block = f"""if (n_csr_nodes <= 512) {{
-        {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);
       }} else {{
         {csr_wide_launch}
       }}"""
                         csr_chunk_launch_block = f"""if (n_csr_nodes <= 512) {{
-        {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+        {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);
       }} else {{
         {csr_wide_chunk_launch}
       }}"""
@@ -19946,9 +20170,9 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                         csr_chunk_launch_block = csr_wide_chunk_launch
                 if use_warp_csr_sc:
                     csr_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
-        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                 n_sid_csr = sym_ids["N"]
                 sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 sc_r = tuple(
@@ -19980,6 +20204,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
       const int32_t* d_rval_csr = has_ext_csr
           ? nullptr
           : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
+      const int32_t* d_rcnt_csr = has_ext_csr ? ctx->csr.d_row_counts : nullptr;
       {csr_launch_block}
       if (!has_ext_csr) {{
         {auto_zero_call}
@@ -19999,6 +20224,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
       if (dst_cnt > 0) {{
         const int32_t* d_rptr_csr = ctx->csr.d_row_ptr;
         const int32_t* d_rval_csr = nullptr;
+        const int32_t* d_rcnt_csr = ctx->csr.d_row_counts;
         {csr_launch_block}
       }}
     }} else {{
@@ -20044,6 +20270,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
       const int32_t* d_rval_csr = has_ext_csr
           ? nullptr
           : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
+      const int32_t* d_rcnt_csr = has_ext_csr ? ctx->csr.d_row_counts : nullptr;
       {csr_chunk_launch_block}
       if (!has_ext_csr) {{
 {seg_launch_skip_code}
@@ -20066,6 +20293,7 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
       const int32_t* d_rval_csr = has_ext_csr
           ? nullptr
           : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);
+      const int32_t* d_rcnt_csr = has_ext_csr ? ctx->csr.d_row_counts : nullptr;
       {csr_chunk_launch_block}
       if (!has_ext_csr) {{
         const int64_t src_cnt = {src_cnt_expr};
@@ -20087,6 +20315,18 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     )
                 else:
                     sc_chunk_body = ""
+                sc_dst_only_n, sc_non_dst_n = _classify_step_node_reads((i, *dep_roots))
+                sc_mode2_body = sc_chunk_body
+                if sc_chunk_ok and can_seg_rscatter:
+                    sc_mode2_body = sc_mode2_body.replace(
+                        f"{seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});",
+                        f"{seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, _d_rptr_rb, _n0, _n1);",
+                    )
+                if sc_chunk_ok and (not can_seg_rscatter):
+                    sc_mode2_body = sc_mode2_body.replace(
+                        f"{kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});",
+                        f"{kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, _d_rptr_rb, _n0, _n1);",
+                    )
                 _add_eval(
                     csr_fallback_stmt,
                     i,
@@ -20098,6 +20338,10 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     chunk_kind="accum" if sc_chunk_ok else "none",
                     pre_zero_stmt=sc_pre_zero,
                     chunk_stmt=sc_chunk_body,
+                    mode2_chunk_stmt=sc_mode2_body,
+                    is_dst_csr_reduction=bool(can_csr_seg and sc_chunk_ok),
+                    reads_dst_only_node_slots=sc_dst_only_n,
+                    reads_non_dst_node_slots=sc_non_dst_n,
                 )
             else:
                 sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
@@ -20132,6 +20376,20 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     if sc_chunk_ok2
                     else ""
                 )
+                sc2_dst_only_n, sc2_non_dst_n = _classify_step_node_reads(
+                    (i, *dep_roots)
+                )
+                sc_mode2_body2 = sc_chunk_body2
+                if sc_chunk_ok2 and can_seg_rscatter:
+                    sc_mode2_body2 = sc_mode2_body2.replace(
+                        f"{seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});",
+                        f"{seg_kname}<<<grid_seg, 256, 0, stream>>>(n_seg_e, n_seg_d, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, _d_rptr_rb, _n0, _n1);",
+                    )
+                elif sc_chunk_ok2 and (not use_smem_small_table_sc):
+                    sc_mode2_body2 = sc_mode2_body2.replace(
+                        f"{kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});",
+                        f"{kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, _d_rptr_rb, _n0, _n1);",
+                    )
                 _add_eval(
                     f"""  {{
     const int64_t dst_cnt = {dst_cnt_expr};
@@ -20152,6 +20410,9 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     chunk_kind="accum" if sc_chunk_ok2 else "none",
                     pre_zero_stmt=sc_pre_zero2,
                     chunk_stmt=sc_chunk_body2,
+                    mode2_chunk_stmt=sc_mode2_body2,
+                    reads_dst_only_node_slots=sc2_dst_only_n,
+                    reads_non_dst_node_slots=sc2_non_dst_n,
                 )
             continue
 
@@ -21425,6 +21686,13 @@ __global__ void __launch_bounds__(256) {kname}(
                                     break
                         if not gen_chunk_ok:
                             break
+                g_dst_only_n, g_non_dst_n = _classify_step_node_reads((i,))
+                g_is_pw_node = (
+                    gen_chunk_ok
+                    and lead_sym_g == _rb_node_sym
+                    and (i in dyn_slot_id)
+                    and _is_pure_pointwise_node_op((i,), g_w, g_r, uses_offs_ptr=False)
+                )
                 _add_eval(
                     gen_stmt,
                     i,
@@ -21434,6 +21702,9 @@ __global__ void __launch_bounds__(256) {kname}(
                     force_lane0=(i not in dyn_slot_id),
                     chunk_sym=lead_sym_g if gen_chunk_ok else None,
                     chunk_kind="normal" if gen_chunk_ok else "none",
+                    is_pointwise_node_op=g_is_pw_node,
+                    reads_dst_only_node_slots=g_dst_only_n,
+                    reads_non_dst_node_slots=g_non_dst_n,
                 )
 
     if len(emitted_tile_gemm_ids) != len(tile_gemm_regions):
@@ -21479,21 +21750,81 @@ __global__ void __launch_bounds__(256) {kname}(
             best_coal_score = score
             coalesce_sym = cand_sym
 
+    _macro_tile_on = is_macro_tile_enabled(enable_macro_tile)
+    _rb_dst_red_slots: set[int] = {
+        w
+        for op_i, cinfo in enumerate(eval_chunk_info)
+        if cinfo.is_dst_csr_reduction
+        for w in eval_dag_ops[op_i].writes
+        if isinstance(w, int)
+    }
+    _rb_has_internal_barrier = False
+    if _rb_dst_red_slots and _rb_node_sym is not None:
+        _rb_reach = set(_rb_dst_red_slots)
+        for op_i, cinfo in enumerate(eval_chunk_info):
+            if cinfo.is_pointwise_node_op and any(
+                isinstance(r, int) and r in _rb_reach for r in eval_dag_ops[op_i].reads
+            ):
+                for w in eval_dag_ops[op_i].writes:
+                    if isinstance(w, int):
+                        _rb_reach.add(w)
+        _rb_has_internal_barrier = any(
+            bool(cinfo.reads_dst_only_node_slots & _rb_reach)
+            for cinfo in eval_chunk_info
+        )
+    _rb_eligible = bool(
+        _macro_tile_on
+        and uses_auto_csr
+        and auto_csr_dst_idx_slot is not None
+        and _rb_node_sym is not None
+        and _rb_node_sid >= 0
+        and _rb_has_internal_barrier
+    )
     if coalesce_sym is not None and len(eval_dag_ops) > 2:
-        _coal_sid = sym_ids[coalesce_sym]
+        _coal_sym_str: str = coalesce_sym
+        _coal_sid = sym_ids[_coal_sym_str]
         _coal_slot_bytes = {
             sl_i: int(bpu_s)
             for sl_i, (sid_s, bpu_s, _, _) in enumerate(dyn_slot_specs)
             if sid_s == _coal_sid and int(bpu_s) > 0
         }
-        perm = coalesce_symbolic_dag_ops(
-            eval_dag_ops,
-            coal_syms,
-            coal_kinds,
-            target_sym=coalesce_sym,
-            slot_bytes=_coal_slot_bytes,
-            pinned_slots=pinned_full_slots,
-        )
+        if (
+            _rb_eligible
+            and _rb_node_sym is not None
+            and _coal_sym_str != _rb_node_sym
+            and coalesce_symbolic_dag_ops.__module__
+            == "generative_compiler.tensor.cuda_dag_schedule"
+        ):
+            perm = coalesce_for_receiver_bands(
+                eval_dag_ops,
+                coal_syms,
+                coal_kinds,
+                edge_sym=_coal_sym_str,
+                node_sym=_rb_node_sym,
+                is_dst_csr_red=[
+                    cinfo.is_dst_csr_reduction for cinfo in eval_chunk_info
+                ],
+                is_pointwise_node=[
+                    cinfo.is_pointwise_node_op for cinfo in eval_chunk_info
+                ],
+                reads_dst_only_node=[
+                    cinfo.reads_dst_only_node_slots for cinfo in eval_chunk_info
+                ],
+                reads_non_dst_node=[
+                    cinfo.reads_non_dst_node_slots for cinfo in eval_chunk_info
+                ],
+                slot_bytes=_coal_slot_bytes,
+                pinned_slots=pinned_full_slots,
+            )
+        else:
+            perm = coalesce_symbolic_dag_ops(
+                eval_dag_ops,
+                coal_syms,
+                coal_kinds,
+                target_sym=_coal_sym_str,
+                slot_bytes=_coal_slot_bytes,
+                pinned_slots=pinned_full_slots,
+            )
         if perm != list(range(len(eval_dag_ops))):
             eval_stmts = [eval_stmts[k] for k in perm]
             eval_chunk_info = [eval_chunk_info[k] for k in perm]
@@ -21562,6 +21893,56 @@ __global__ void __launch_bounds__(256) {kname}(
             best_chunk_total_bpu = tot_bpu_c
             best_chunk_sym = cand_sym
             best_chunk_segs = segs_c
+
+    # Upgrade to Receiver-Band L2-Resident segments whenever CSR-backed dst_idx
+    # reductions are present and macro-tile is enabled (collapsing intra-hop
+    # runtime_indexed_max / segmented-softmax barriers into unified band loops).
+    receiver_band_segs: list[ReceiverBandSegment] | None = None
+    _rb_candidate_sym = (
+        best_chunk_sym
+        if (best_chunk_sym is not None and best_chunk_sym != _rb_node_sym)
+        else (
+            coalesce_sym
+            if (
+                coalesce_sym is not None
+                and coalesce_sym != _rb_node_sym
+                and not best_chunk_segs
+                and select_chunked_segments.__module__
+                == "generative_compiler.tensor.cuda_dag_schedule"
+            )
+            else None
+        )
+    )
+    if _rb_eligible and _rb_candidate_sym is not None:
+        rb_cand = select_receiver_band_segments(
+            eval_dag_ops,
+            post_chunk_syms,
+            post_chunk_kinds,
+            edge_sym=_rb_candidate_sym,
+            edge_sid=sym_ids[_rb_candidate_sym],
+            node_sym=_rb_node_sym,
+            is_dst_csr_red=[cinfo.is_dst_csr_reduction for cinfo in eval_chunk_info],
+            is_pointwise_node=[cinfo.is_pointwise_node_op for cinfo in eval_chunk_info],
+            reads_dst_only_node=[
+                cinfo.reads_dst_only_node_slots for cinfo in eval_chunk_info
+            ],
+            reads_non_dst_node=[
+                cinfo.reads_non_dst_node_slots for cinfo in eval_chunk_info
+            ],
+            dyn_slot_specs=dyn_slot_specs,
+            pinned_full_slots=pinned_full_slots,
+            slot_op_first=slot_op_first,
+            slot_op_last=slot_op_last,
+            min_seg_bpu=_min_seg_bpu,
+            target=plan.target,
+            use_lowp_gemm=use_lowp_gemm,
+        )
+        if any(s.uses_receiver_bands for s in rb_cand):
+            receiver_band_segs = rb_cand
+            best_chunk_sym = _rb_candidate_sym
+            best_chunk_segs = [
+                (s.seg_lo, s.seg_hi, set(s.local_slots), s.local_bpu) for s in rb_cand
+            ]
 
     chunk_slot_caps: dict[int, int] = {}
     chunk_size = 0
@@ -21704,15 +22085,24 @@ __global__ void __launch_bounds__(256) {kname}(
                 return 12288
             return 8192
 
-        seg_chunk_sizes = [
-            _pick_seg_chunk_size(p, e)
-            for p, e in zip(seg_peak_bpus, seg_ext_bpus, strict=True)
-        ]
-        # Base chunk-offset table stride is the GCD of all segment chunk sizes
-        # so every segment with seg_stride = seg_cs // chunk_size indexes exact
-        # precomputed offset rows at `_c * seg_stride` (including 1.5x steps
-        # like 49152 / 24576 / 98304) with zero extra scratch tables.
-        chunk_size = math.gcd(*seg_chunk_sizes)
+        if receiver_band_segs is not None:
+            seg_chunk_sizes = [int(s.band_edge_cap) for s in receiver_band_segs]
+            std_caps = [
+                int(s.band_edge_cap)
+                for s in receiver_band_segs
+                if not s.uses_receiver_bands
+            ]
+            chunk_size = math.gcd(*std_caps) if std_caps else 0
+        else:
+            seg_chunk_sizes = [
+                _pick_seg_chunk_size(p, e)
+                for p, e in zip(seg_peak_bpus, seg_ext_bpus, strict=True)
+            ]
+            # Base chunk-offset table stride is the GCD of all segment chunk sizes
+            # so every segment with seg_stride = seg_cs // chunk_size indexes exact
+            # precomputed offset rows at `_c * seg_stride` (including 1.5x steps
+            # like 49152 / 24576 / 98304) with zero extra scratch tables.
+            chunk_size = math.gcd(*seg_chunk_sizes)
         for (_, _, local_sl, _), seg_cs in zip(
             best_chunk_segs, seg_chunk_sizes, strict=True
         ):
@@ -21809,6 +22199,12 @@ __global__ void __launch_bounds__(256) {kname}(
 
     has_dag_lanes = False
     max_dag_lanes = 1
+    band_staging_min_cap = 0
+    band_staging_total_bytes = 0
+    band_staging_slot_maps: list[tuple[int, dict[typing.Any, int]]] = []
+    macro_tile_rb_count = 0
+    macro_tile_collapsed_reds = 0
+    macro_tile_band_capped_slots = 0
     if not best_chunk_segs:
         blk_lines, used_dag, n_lanes_used = _emit_dag_block(
             list(range(len(eval_stmts))),
@@ -21827,16 +22223,72 @@ __global__ void __launch_bounds__(256) {kname}(
             final_eval_stmts = blk_lines
     else:
         chunk_stmts_all = [info.chunk_stmt for info in eval_chunk_info]
+        mode2_stmts_all = [info.mode2_chunk_stmt for info in eval_chunk_info]
+        # Precompute Mode 2 staging buffer offsets for all uses_receiver_bands segments
+        # (d_offs tables at the front, followed by aliased per-segment staging slots).
+        rb_seg_stage_offsets: dict[int, dict[typing.Any, int]] = {}
+        if receiver_band_segs is not None:
+            _rb_segs_list = receiver_band_segs
+            active_rb_indices = [
+                idx_rb
+                for idx_rb, s_rb in enumerate(_rb_segs_list)
+                if s_rb.uses_receiver_bands
+            ]
+            if active_rb_indices:
+                macro_tile_rb_count = len(active_rb_indices)
+                macro_tile_collapsed_reds = sum(
+                    len(_rb_segs_list[idx_rb].internal_dst_red_ops)
+                    for idx_rb in active_rb_indices
+                )
+                macro_tile_band_capped_slots = sum(
+                    len(_rb_segs_list[idx_rb].local_slots)
+                    for idx_rb in active_rb_indices
+                )
+                kernel_defs.append(
+                    emit_receiver_band_runtime_helpers(
+                        prefix=prefix,
+                        edge_sid=chunk_sym_id,
+                        node_sid=_rb_node_sid,
+                        dyn_slot_specs=dyn_slot_specs,
+                        chunk_slot_caps=chunk_slot_caps,
+                    )
+                )
+                d_offs_row_bytes = (
+                    max(1, len(dyn_slot_specs)) * 8 + (ALIGNMENT - 1)
+                ) & ~(ALIGNMENT - 1)
+                d_offs_table_total = len(active_rb_indices) * d_offs_row_bytes
+                max_stage_payload = 0
+                band_staging_min_cap = min(
+                    _rb_segs_list[idx_rb].band_edge_cap for idx_rb in active_rb_indices
+                )
+                for rb_ord, idx_rb in enumerate(active_rb_indices):
+                    s_rb = _rb_segs_list[idx_rb]
+                    smap: dict[typing.Any, int] = {
+                        "__d_offs__": rb_ord * d_offs_row_bytes
+                    }
+                    cur_rel = d_offs_table_total
+                    for sl_st in sorted(
+                        set(s_rb.ext_in_edge_slots) | set(s_rb.ext_out_edge_slots)
+                    ):
+                        smap[sl_st] = cur_rel
+                        bpu_st = int(dyn_slot_specs[sl_st][1])
+                        sz_st = (
+                            int(s_rb.band_edge_cap) * bpu_st + (ALIGNMENT - 1)
+                        ) & ~(ALIGNMENT - 1)
+                        cur_rel += sz_st
+                    if cur_rel - d_offs_table_total > max_stage_payload:
+                        max_stage_payload = cur_rel - d_offs_table_total
+                    rb_seg_stage_offsets[idx_rb] = smap
+                    band_staging_slot_maps.append((rb_ord, smap))
+                band_staging_total_bytes = d_offs_table_total + max_stage_payload
+
         seg_body_stmts: list[str] = []
         cursor_op = 0
-        for (seg_lo, seg_hi, _, _), seg_cs in zip(
-            best_chunk_segs, seg_chunk_sizes, strict=True
+        for seg_idx, ((seg_lo, seg_hi, _, _), seg_cs) in enumerate(
+            zip(best_chunk_segs, seg_chunk_sizes, strict=True)
         ):
-            seg_stride = seg_cs // chunk_size
-            row_idx_expr = (
-                "static_cast<size_t>(_c)"
-                if seg_stride == 1
-                else f"(static_cast<size_t>(_c) * {seg_stride}ULL)"
+            rb_seg = (
+                receiver_band_segs[seg_idx] if receiver_band_segs is not None else None
             )
             if cursor_op < seg_lo:
                 pre_idxs = list(range(cursor_op, seg_lo))
@@ -21857,43 +22309,99 @@ __global__ void __launch_bounds__(256) {kname}(
                 extend_lifetimes=True,
                 indent="  ",
             )
-            chunk_lines, u_dc, n_lc = _emit_dag_block(
-                seg_idxs,
-                chunk_stmts_all,
-                min_ops_dag=4,
-                extend_lifetimes=False,
-                indent="    ",
-            )
-            has_dag_lanes = has_dag_lanes or u_df or u_dc
-            max_dag_lanes = max(max_dag_lanes, n_lf, n_lc)
-            pre_zeros = [
-                f"    {eval_chunk_info[gi].pre_zero_stmt}"
-                for gi in seg_idxs
-                if eval_chunk_info[gi].pre_zero_stmt
-            ]
-            seg_body_stmts.append(
-                f"  if (ctx->sym_extents[{chunk_sym_id}] <= {seg_cs}LL) {{\n"
-                + "\n".join(fast_lines)
-                + "\n  } else {\n"
-                + ("\n".join(pre_zeros) + "\n" if pre_zeros else "")
-                + f"    const int64_t _orig_S = ctx->sym_extents[{chunk_sym_id}];\n"
-                + "    size_t* const _orig_d_offs = ctx->d_dyn_offsets;\n"
-                + f"    size_t _saved_offs[{max(1, len(dyn_slot_specs))}];\n"
-                + "    std::memcpy(_saved_offs, ctx->dyn_offsets, sizeof(_saved_offs));\n"
-                + f"    const int _n_chunks = static_cast<int>((_orig_S + {seg_cs - 1}LL) / {seg_cs}LL);\n"
-                + "    for (int _c = 0; _c < _n_chunks; ++_c) {\n"
-                + f"      const int64_t _s0 = static_cast<int64_t>(_c) * {seg_cs}LL;\n"
-                + f"      const int64_t _s_len = (_orig_S - _s0 < {seg_cs}LL) ? (_orig_S - _s0) : {seg_cs}LL;\n"
-                + f"      ctx->sym_extents[{chunk_sym_id}] = _s_len;\n"
-                + f"      std::memcpy(ctx->dyn_offsets, ctx->host_chunk_offsets.data() + {row_idx_expr} * {prefix}kNumDynSlots, sizeof(_saved_offs));\n"
-                + f"      ctx->d_dyn_offsets = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->chunk_offsets_arena_off) + {row_idx_expr} * {prefix}kNumDynSlots;\n"
-                + "\n".join(chunk_lines)
-                + "\n    }\n"
-                + f"    ctx->sym_extents[{chunk_sym_id}] = _orig_S;\n"
-                + "    ctx->d_dyn_offsets = _orig_d_offs;\n"
-                + "    std::memcpy(ctx->dyn_offsets, _saved_offs, sizeof(_saved_offs));\n"
-                + "  }"
-            )
+            if rb_seg is not None and rb_seg.uses_receiver_bands:
+                # Wrap internal pointwise node_sym ops so they execute strictly
+                # over [_n0, _n1) inside every receiver band.
+                m1_src = list(chunk_stmts_all)
+                m2_src = list(mode2_stmts_all)
+                for n_op_i in rb_seg.internal_node_ops:
+                    wrapped_n = _wrap_pointwise_node_op_for_band(
+                        eval_stmts[n_op_i],
+                        op=eval_dag_ops[n_op_i],
+                        node_sid=_rb_node_sid,
+                        dyn_slot_specs=dyn_slot_specs,
+                        indent="      ",
+                    )
+                    m1_src[n_op_i] = wrapped_n
+                    m2_src[n_op_i] = wrapped_n
+                m1_lines, u_dm1, n_lm1 = _emit_dag_block(
+                    seg_idxs,
+                    m1_src,
+                    min_ops_dag=4,
+                    extend_lifetimes=False,
+                    indent="        ",
+                )
+                m2_lines, u_dm2, n_lm2 = _emit_dag_block(
+                    seg_idxs,
+                    m2_src,
+                    min_ops_dag=4,
+                    extend_lifetimes=False,
+                    indent="      ",
+                )
+                has_dag_lanes = has_dag_lanes or u_df or u_dm1 or u_dm2
+                max_dag_lanes = max(max_dag_lanes, n_lf, n_lm1, n_lm2)
+                seg_body_stmts.append(
+                    emit_receiver_band_segment_code(
+                        seg_idx=seg_idx,
+                        seg=rb_seg,
+                        prefix=prefix,
+                        edge_sid=chunk_sym_id,
+                        node_sid=_rb_node_sid,
+                        num_dyn_slots=len(dyn_slot_specs),
+                        dyn_slot_specs=dyn_slot_specs,
+                        eval_dag_ops=eval_dag_ops,
+                        eval_stmts=eval_stmts,
+                        eval_chunk_info=eval_chunk_info,
+                        fast_lines=fast_lines,
+                        mode1_band_lines=m1_lines,
+                        mode2_staged_lines=m2_lines,
+                        stage_slot_offsets=rb_seg_stage_offsets[seg_idx],
+                    )
+                )
+            else:
+                seg_stride = seg_cs // chunk_size
+                row_idx_expr = (
+                    "static_cast<size_t>(_c)"
+                    if seg_stride == 1
+                    else f"(static_cast<size_t>(_c) * {seg_stride}ULL)"
+                )
+                chunk_lines, u_dc, n_lc = _emit_dag_block(
+                    seg_idxs,
+                    chunk_stmts_all,
+                    min_ops_dag=4,
+                    extend_lifetimes=False,
+                    indent="    ",
+                )
+                has_dag_lanes = has_dag_lanes or u_df or u_dc
+                max_dag_lanes = max(max_dag_lanes, n_lf, n_lc)
+                pre_zeros = [
+                    f"    {eval_chunk_info[gi].pre_zero_stmt}"
+                    for gi in seg_idxs
+                    if eval_chunk_info[gi].pre_zero_stmt
+                ]
+                seg_body_stmts.append(
+                    f"  if (ctx->sym_extents[{chunk_sym_id}] <= {seg_cs}LL) {{\n"
+                    + "\n".join(fast_lines)
+                    + "\n  } else {\n"
+                    + ("\n".join(pre_zeros) + "\n" if pre_zeros else "")
+                    + f"    const int64_t _orig_S = ctx->sym_extents[{chunk_sym_id}];\n"
+                    + "    size_t* const _orig_d_offs = ctx->d_dyn_offsets;\n"
+                    + f"    size_t _saved_offs[{max(1, len(dyn_slot_specs))}];\n"
+                    + "    std::memcpy(_saved_offs, ctx->dyn_offsets, sizeof(_saved_offs));\n"
+                    + f"    const int _n_chunks = static_cast<int>((_orig_S + {seg_cs - 1}LL) / {seg_cs}LL);\n"
+                    + "    for (int _c = 0; _c < _n_chunks; ++_c) {\n"
+                    + f"      const int64_t _s0 = static_cast<int64_t>(_c) * {seg_cs}LL;\n"
+                    + f"      const int64_t _s_len = (_orig_S - _s0 < {seg_cs}LL) ? (_orig_S - _s0) : {seg_cs}LL;\n"
+                    + f"      ctx->sym_extents[{chunk_sym_id}] = _s_len;\n"
+                    + f"      std::memcpy(ctx->dyn_offsets, ctx->host_chunk_offsets.data() + {row_idx_expr} * {prefix}kNumDynSlots, sizeof(_saved_offs));\n"
+                    + f"      ctx->d_dyn_offsets = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->chunk_offsets_arena_off) + {row_idx_expr} * {prefix}kNumDynSlots;\n"
+                    + "\n".join(chunk_lines)
+                    + "\n    }\n"
+                    + f"    ctx->sym_extents[{chunk_sym_id}] = _orig_S;\n"
+                    + "    ctx->d_dyn_offsets = _orig_d_offs;\n"
+                    + "    std::memcpy(ctx->dyn_offsets, _saved_offs, sizeof(_saved_offs));\n"
+                    + "  }"
+                )
             cursor_op = seg_hi + 1
         if cursor_op < len(eval_stmts):
             tail_idxs = list(range(cursor_op, len(eval_stmts)))
@@ -24195,6 +24703,48 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         chunk_scratch_code = ""
         chunk_upload_code = ""
 
+    if band_staging_total_bytes > 0 and chunk_sym_id >= 0:
+        d_offs_row_elems = (
+            (max(1, len(dyn_slot_specs)) * 8 + (ALIGNMENT - 1)) & ~(ALIGNMENT - 1)
+        ) // 8
+        fill_staged_lines: list[str] = []
+        for rb_ord, smap in band_staging_slot_maps:
+            row_base = rb_ord * d_offs_row_elems
+            fill_staged_lines.append(
+                f"    for (int _sl = 0; _sl < {prefix}kNumDynSlots; ++_sl) "
+                f"next_host_band_staged_offsets[{row_base}ULL + static_cast<size_t>(_sl)] = next_offs[_sl];"
+            )
+            for k_sl, rel_off in smap.items():
+                if isinstance(k_sl, int):
+                    fill_staged_lines.append(
+                        f"    next_host_band_staged_offsets[{row_base + k_sl}ULL] = _bs_off + {int(rel_off)}ULL;"
+                    )
+        tot_staged_elems = len(band_staging_slot_maps) * d_offs_row_elems
+        band_scratch_code = f"""  if (next_extents[{chunk_sym_id}] > {band_staging_min_cap}LL) {{
+    if (peak > std::numeric_limits<size_t>::max() - 255ULL) return -5;
+    const size_t _bs_off = (peak + 255ULL) & ~255ULL;
+    const size_t _bs_bytes = {band_staging_total_bytes}ULL;
+    if (_bs_bytes > std::numeric_limits<size_t>::max() - _bs_off) return -5;
+    if (enforce_budget && _bs_off + _bs_bytes > max_workspace_bytes) return -6;
+    next_host_band_staged_offsets.assign({tot_staged_elems}ULL, 0ULL);
+{chr(10).join(fill_staged_lines)}
+    next_band_staging_offset = _bs_off;
+    peak = _bs_off + _bs_bytes;
+  }} else {{
+    next_host_band_staged_offsets.clear();
+    next_band_staging_offset = 0ULL;
+  }}"""
+        band_upload_code = """  if (!ctx->host_band_staged_offsets.empty()) {
+    if (cudaMemcpy(ctx->dynamic_arena + ctx->band_staging_offset, ctx->host_band_staged_offsets.data(),
+                   ctx->host_band_staged_offsets.size() * sizeof(size_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+      ctx->prepared = false;
+      return -4;
+    }
+  }"""
+    else:
+        band_scratch_code = ""
+        band_upload_code = ""
+
     cuda_source = render_cuda_dynamic_source(
         prefix=prefix,
         uses_cusolver=uses_cusolver,
@@ -24228,6 +24778,8 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         auto_csr_eval_code=auto_csr_eval_code,
         chunk_scratch_code=chunk_scratch_code,
         chunk_upload_code=chunk_upload_code,
+        band_scratch_code=band_scratch_code,
+        band_upload_code=band_upload_code,
         topo_eval_stmts=topo_eval_stmts,
         final_eval_stmts=final_eval_stmts,
         extra_cuda=extra_cuda,
@@ -24314,6 +24866,16 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
             "num_dyn_slots": int(len(dyn_slot_specs)),
             "entry_bytes": 8,
         },
+        "band_staging_scratch": {
+            "enabled": bool(band_staging_total_bytes > 0 and chunk_sym_id >= 0),
+            "sym": (
+                sym_order[chunk_sym_id]
+                if (band_staging_total_bytes > 0 and chunk_sym_id >= 0)
+                else None
+            ),
+            "min_cap": int(band_staging_min_cap),
+            "bytes": int(band_staging_total_bytes),
+        },
         "persistent": {
             "static_arena_bytes": int(static_arena_bytes),
             "fp16_weights_bytes": int(fp16_weights_bytes),
@@ -24347,6 +24909,10 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         "chunked_segments": int(len(best_chunk_segs)),
         "chunked_capped_slots": int(len(chunk_slot_caps)),
         "chunk_size": int(chunk_size),
+        "macro_tile_enabled": bool(_macro_tile_on),
+        "macro_tile_receiver_band_segments": int(macro_tile_rb_count),
+        "macro_tile_collapsed_reductions": int(macro_tile_collapsed_reds),
+        "macro_tile_band_capped_slots": int(macro_tile_band_capped_slots),
         "csr_edge_fused": (
             (csr_match is not None)
             or (bss_inline_match is not None)
@@ -24440,6 +25006,7 @@ def pack_cuda_resident_dynamic_bundle(
     extra_cuda: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
 ) -> CudaResidentDynamicBundle:
     """Emit dynamic CUDA C++ source and pack the matching external ``weights.bin`` blob."""
     cuda_source, manifest = emit_cuda_resident_dynamic_source(
@@ -24455,6 +25022,7 @@ def pack_cuda_resident_dynamic_bundle(
         extra_cuda=extra_cuda,
         enable_csr_edge_fusion=enable_csr_edge_fusion,
         enable_node_local_fusion=enable_node_local_fusion,
+        enable_macro_tile=enable_macro_tile,
     )
     # Share the exact dynamic weights.bin binary serializer with CPU/WASM & WebGPU emitters.
     weights_blob = pack_dynamic_weights_blob(plan, manifest, weight_feeds)

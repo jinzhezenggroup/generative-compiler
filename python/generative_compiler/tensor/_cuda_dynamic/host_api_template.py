@@ -39,6 +39,8 @@ def render_cuda_dynamic_source(
     auto_csr_eval_code: str = "",
     chunk_scratch_code: str = "",
     chunk_upload_code: str = "",
+    band_scratch_code: str = "",
+    band_upload_code: str = "",
     topo_eval_stmts: typing.Sequence[str],
     final_eval_stmts: typing.Sequence[str],
     extra_cuda: str,
@@ -322,6 +324,14 @@ struct {prefix}CsrBinding {{
   int32_t act_types[4] = {{0, 0, 0, 0}};
   int32_t is_half_list = 0;
   float rcut_sq = 3.402823466e+38f;
+  const int32_t* h_row_ptr = nullptr;
+  int32_t row_ptr_is_dynamic = 0;
+  int32_t* d_band_overflow = nullptr;
+  const int32_t* d_row_counts = nullptr;
+  const int32_t* h_band_n0 = nullptr;
+  const int32_t* h_band_e0 = nullptr;
+  int32_t num_aligned_bands = 0;
+  int32_t aligned_band_cap = 0;
 }};
 
 struct {prefix}CudaContext {{
@@ -352,6 +362,11 @@ struct {prefix}CudaContext {{
   size_t chunk_offsets_arena_off = 0;
   int64_t chunk_prepared_extent = -1;
   std::vector<size_t> host_chunk_offsets;
+  size_t band_staging_offset = 0;
+  size_t* band_offsets_dev = nullptr;
+  size_t band_offsets_capacity = 0;
+  std::vector<size_t> host_band_offsets;
+  std::vector<size_t> host_band_staged_offsets;
   float mlp_b_out_host = 0.0f;
   float csr_rcut_sq_skip = 1.0e30f;
   {prefix}CsrBinding csr = {{}};
@@ -424,7 +439,8 @@ static {prefix}CudaContext* {prefix}cuda_create() {{
 
 static void {prefix}cuda_destroy({prefix}CudaContext* ctx) {{
   if (!ctx) return;
-{dag_destroy_code}{conv_gemm_destroy_code}{cusolver_destroy_code}  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
+{dag_destroy_code}{conv_gemm_destroy_code}{cusolver_destroy_code}  if (ctx->band_offsets_dev) cudaFree(ctx->band_offsets_dev);
+  if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
   if (ctx->d_dyn_offsets) cudaFree(ctx->d_dyn_offsets);
   if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
   if (ctx->csr_spline_arena) cudaFree(ctx->csr_spline_arena);
@@ -549,10 +565,13 @@ static int {prefix}cuda_prepare(
   size_t next_auto_csr_blk_offset = 0;
   size_t next_chunk_offsets_arena_off = 0;
   std::vector<size_t> next_host_chunk_offsets;
+  size_t next_band_staging_offset = 0;
+  std::vector<size_t> next_host_band_staged_offsets;
 {fp16_scratch_code}
 {mlp_scratch_code}
 {auto_csr_scratch_code}
 {chunk_scratch_code}
+{band_scratch_code}
   if (enforce_budget && peak > max_workspace_bytes) {{
     ctx->last_prepare_peak_bytes = peak;
     ctx->last_prepare_alloc_bytes = 0;
@@ -580,6 +599,8 @@ static int {prefix}cuda_prepare(
   ctx->auto_csr_blk_offset = next_auto_csr_blk_offset;
   ctx->chunk_offsets_arena_off = next_chunk_offsets_arena_off;
   ctx->host_chunk_offsets = std::move(next_host_chunk_offsets);
+  ctx->band_staging_offset = next_band_staging_offset;
+  ctx->host_band_staged_offsets = std::move(next_host_band_staged_offsets);
   ctx->dynamic_workspace_bytes = peak;
   ctx->last_prepare_peak_bytes = peak;
   ctx->last_prepare_alloc_bytes = need_realloc ? alloc_bytes : ctx->dynamic_capacity;
@@ -624,6 +645,7 @@ static int {prefix}cuda_prepare(
     ctx->dyn_offsets_ver++;
   }}
 {chunk_upload_code}
+{band_upload_code}
   ctx->prepared = true;
   return 0;
 }}
