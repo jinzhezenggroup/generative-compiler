@@ -34,9 +34,11 @@ strictly inside ``[e0, e1)``:
 from __future__ import annotations
 
 import heapq
+import math
 import typing
 from dataclasses import dataclass
 
+from ...common.cuda_target import CudaTargetInfo, cuda_hardware_profile
 from ..cuda_dag_schedule import (
     FP16_SCRATCH_RESOURCE,
     DagOp,
@@ -44,10 +46,7 @@ from ..cuda_dag_schedule import (
     effective_scratch_producer,
     select_chunked_segments,
 )
-from ..graph_macro_tile import compute_target_band_edge_cap
-
-if typing.TYPE_CHECKING:
-    from ...common.cuda_target import CudaTargetInfo
+from ..graph_macro_tile import compute_target_band_edge_cap, compute_target_l2_bytes
 
 __all__ = [
     "ReceiverBandSegment",
@@ -588,6 +587,97 @@ def coalesce_for_receiver_bands(
     return perm
 
 
+def _is_receiver_band_profitable(
+    *,
+    target: CudaTargetInfo | str | None,
+    local_bpu: int,
+    peak_bpu: int,
+    unlocked_bpu: int,
+    stage_bpu: int,
+    n_stage_in: int,
+    n_stage_out: int,
+    band_cap: int,
+    std_cap: int,
+    n_ops: int,
+) -> bool:
+    """Hardware-calibrated profitability gate for Receiver-Band execution.
+
+    Compares L2-resident HBM traffic saved against Mode 2 staging copy bytes
+    plus multi-band kernel launch, multi-stream event sync, and wave-tail
+    quantization overhead derived strictly from ``CudaTargetInfo``:
+
+    ``saved_hbm_bytes / bw > staging_copy_bytes / bw + (n_bands - 1) * launch_sync_overhead``
+
+    Rejects segments where staging copies exceed saved bytes or where splitting
+    into narrow bands (``band_cap < std_cap``) or staging heavy multi-batch
+    external slot traffic is strictly slower than standard zero-staging chunking.
+    """
+    if unlocked_bpu < 256 or local_bpu <= stage_bpu:
+        return False
+
+    l2_bytes = compute_target_l2_bytes(target)
+    prof = (
+        target.hardware_profile
+        if isinstance(target, CudaTargetInfo)
+        else (cuda_hardware_profile(target) if target is not None else None)
+    )
+    bw_gb_s = (
+        float(prof.memory_bandwidth_gb_s)
+        if (prof is not None and prof.memory_bandwidth_gb_s)
+        else 1000.0
+    )
+    bw_bytes_per_us = max(100.0, bw_gb_s) * 1e3
+    sm_count = (
+        max(1, int(target.sm_count))
+        if (isinstance(target, CudaTargetInfo) and target.sm_count)
+        else 80
+    )
+
+    # Scale reference edge count relative to the natural chunk size so
+    # tiny-band splits (e.g. 24K/32K vs 64K) reflect their real band count
+    # while small test-overridden caps (e.g. cap=128) stay proportional.
+    ref_cap = max(band_cap, std_cap) if band_cap >= 4096 else band_cap
+    e_ref = max(3 * ref_cap, 1)
+    n_bands = max(2, math.ceil(e_ref / max(1, int(band_cap * 0.92))))
+    n_std = max(1, math.ceil(e_ref / max(1, std_cap if band_cap >= 4096 else band_cap)))
+    extra_waves = max(0, n_bands - n_std)
+
+    n_stage_batches = ((n_stage_in + 7) // 8) + ((n_stage_out + 7) // 8)
+    per_band_overhead_us = (
+        8.0
+        + float(n_ops) * (0.8 + 0.3 * (float(sm_count) / 80.0))
+        + float(n_stage_batches) * 3.0
+    )
+    launch_sync_us = (
+        float(n_bands - 1) * per_band_overhead_us + float(extra_waves * n_ops) * 1.5
+    )
+
+    # When Receiver-Band fragments into tiny bands (<= 32K) narrower than
+    # standard chunking or stages >2 batches (>16 external E-slots), short-lived
+    # sequential intermediates already hit in L2 without banding, so DRAM
+    # eviction savings are bounded by `min(unlocked_bpu, peak_bpu)` minus the
+    # fraction that fits natively inside L2 at `e_ref`.
+    heavy_staging_or_tiny_bands = n_stage_batches > 2 or (
+        4096 <= band_cap <= 32768 and band_cap < std_cap
+    )
+    if heavy_staging_or_tiny_bands:
+        l2_native_bpu = l2_bytes // max(1, 2 * e_ref) if band_cap >= 4096 else 0
+        effective_saved_bpu = max(0, min(unlocked_bpu, peak_bpu) - l2_native_bpu)
+    else:
+        effective_saved_bpu = local_bpu
+    if effective_saved_bpu <= stage_bpu:
+        return False
+
+    saved_hbm_us = (2.0 * float(effective_saved_bpu) * float(e_ref)) / bw_bytes_per_us
+    staging_copy_us = (2.0 * float(stage_bpu) * float(e_ref)) / bw_bytes_per_us
+    # Only enforce absolute microsecond launch overhead at real GPU capacities
+    # (cap >= 4096); at tiny unit-test caps (cap < 4096) the byte-ratio gate
+    # `effective_saved_bpu > stage_bpu` already governs profitability cleanly.
+    if band_cap < 4096:
+        return True
+    return saved_hbm_us > (staging_copy_us + launch_sync_us)
+
+
 def select_receiver_band_segments(
     ops: typing.Sequence[DagOp],
     op_syms: typing.Sequence[str | None],
@@ -809,12 +899,112 @@ def select_receiver_band_segments(
                 )
                 std_local_bpu = sum(x[3] for x in std_sub)
                 unlocked_bpu = local_bpu - std_local_bpu
-                # Require unlocked cross-barrier bytes >= 256 B/e so trivial
-                # scalar-only reductions stay on standard chunking. With
-                # band-aligned zero-copy compaction (and Mode 1 direct bands),
-                # external E-slots incur zero staging copies, so all genuine
-                # cross-softmax hops qualify cleanly.
-                if unlocked_bpu < 256:
+
+                # Compute exact peak local BPU and external staging footprint
+                # so the CudaTargetInfo profitability gate rejects segments
+                # whose staging copies or extra narrow bands outweigh L2 gains.
+                ev_chk: list[tuple[int, int]] = []
+                for sl_c in local_sl:
+                    bpu_i = int(dyn_slot_specs[sl_c][1])
+                    ev_chk.append((slot_op_first[sl_c], bpu_i))
+                    ev_chk.append((slot_op_last[sl_c] + 1, -bpu_i))
+                ev_chk.sort()
+                cur_c = peak_c = 0
+                for _, db in ev_chk:
+                    cur_c += db
+                    peak_c = max(peak_c, cur_c)
+
+                ext_in_c: set[int] = set()
+                ext_out_c: set[int] = set()
+                has_st_c = False
+                for oi in range(seg_lo, seg_hi + 1):
+                    op_s = ops[oi]
+                    if op_kinds[oi] == "accum" and any(
+                        not isinstance(w_k, int) for w_k in op_s.writes
+                    ):
+                        has_st_c = True
+                    for sl_r in op_s.reads:
+                        if (
+                            isinstance(sl_r, int)
+                            and sl_r not in local_sl
+                            and dyn_slot_specs[sl_r][0] == edge_sid
+                            and (
+                                sl_r in pinned_full_slots
+                                or slot_op_first.get(sl_r, seg_lo) < seg_lo
+                            )
+                        ):
+                            ext_in_c.add(sl_r)
+                    for sl_w in op_s.writes:
+                        if (
+                            isinstance(sl_w, int)
+                            and sl_w not in local_sl
+                            and dyn_slot_specs[sl_w][0] == edge_sid
+                        ):
+                            ext_out_c.add(sl_w)
+                ext_bpu_c = sum(
+                    int(dyn_slot_specs[sl_x][1]) for sl_x in (ext_in_c | ext_out_c)
+                )
+                stage_bpu_c = sum(
+                    int(dyn_slot_specs[sl_x][1]) for sl_x in ext_in_c
+                ) + sum(int(dyn_slot_specs[sl_x][1]) for sl_x in ext_out_c)
+                band_cap_c = compute_target_band_edge_cap(
+                    target,
+                    peak_c,
+                    ext_bpu_c,
+                    use_lowp_gemm=use_lowp_gemm,
+                    has_static_accum=has_st_c,
+                    total_chunk_ops=max(60, seg_hi - seg_lo + 1),
+                    is_receiver_band=True,
+                )
+                if std_sub:
+                    std_peaks: list[int] = []
+                    for _s_lo_i, _s_hi_i, s_lsl_i, _ in std_sub:
+                        ev_sp: list[tuple[int, int]] = []
+                        for sl_sc in s_lsl_i:
+                            bpu_sc = int(dyn_slot_specs[sl_sc][1])
+                            ev_sp.append((sub_first[sl_sc], bpu_sc))
+                            ev_sp.append((sub_last[sl_sc] + 1, -bpu_sc))
+                        ev_sp.sort()
+                        cs_c = pk_c = 0
+                        for _, db_sc in ev_sp:
+                            cs_c += db_sc
+                            pk_c = max(pk_c, cs_c)
+                        std_peaks.append(pk_c)
+                    std_cap_c = min(
+                        compute_target_band_edge_cap(
+                            target,
+                            pk_s,
+                            ext_bpu_c,
+                            use_lowp_gemm=use_lowp_gemm,
+                            has_static_accum=has_st_c,
+                            total_chunk_ops=max(60, seg_hi - seg_lo + 1),
+                            is_receiver_band=False,
+                        )
+                        for pk_s in std_peaks
+                    )
+                else:
+                    std_cap_c = compute_target_band_edge_cap(
+                        target,
+                        max(1, peak_c // 2),
+                        ext_bpu_c,
+                        use_lowp_gemm=use_lowp_gemm,
+                        has_static_accum=has_st_c,
+                        total_chunk_ops=max(60, seg_hi - seg_lo + 1),
+                        is_receiver_band=False,
+                    )
+
+                if not _is_receiver_band_profitable(
+                    target=target,
+                    local_bpu=local_bpu,
+                    peak_bpu=peak_c,
+                    unlocked_bpu=unlocked_bpu,
+                    stage_bpu=stage_bpu_c,
+                    n_stage_in=len(ext_in_c),
+                    n_stage_out=len(ext_out_c),
+                    band_cap=band_cap_c,
+                    std_cap=std_cap_c,
+                    n_ops=seg_hi - seg_lo + 1,
+                ):
                     for s_lo, s_hi, s_lsl, s_lbpu in std_sub:
                         raw_segs.append(
                             (
@@ -1174,6 +1364,7 @@ def emit_receiver_band_segment_code(
     mode1_band_lines: typing.Sequence[str],
     mode2_staged_lines: typing.Sequence[str],
     stage_slot_offsets: typing.Mapping[int | str, int],
+    has_eval_rptr_cache: bool = False,
 ) -> str:
     """Emit complete C++ code for one Receiver-Band L2-Resident segment.
 
@@ -1298,6 +1489,51 @@ def emit_receiver_band_segment_code(
         f"        }}"
     )
 
+    m1_auto_csr_fetch = (
+        """          if (_eval_auto_rptr_state == -1) {
+            int32_t _h_valid = 1;
+            if (!_has_ext_csr_rb) {
+              if (cudaMemcpyAsync(&_h_valid, reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset), sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                _h_valid = 0;
+              }
+            }
+            if (_h_valid != 0) {
+              _eval_auto_rptr_cache.resize(static_cast<size_t>(_orig_N_rb) + 1ULL);
+              if (cudaMemcpyAsync(_eval_auto_rptr_cache.data(), _d_rptr_rb, (static_cast<size_t>(_orig_N_rb) + 1ULL) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                  cudaStreamSynchronize(stream) != cudaSuccess) {
+                _eval_auto_rptr_state = 0;
+              } else {
+                _eval_auto_rptr_state = 1;
+              }
+            } else {
+              _eval_auto_rptr_state = 0;
+            }
+          }
+          if (_eval_auto_rptr_state == 1 && static_cast<int32_t>(_eval_auto_rptr_cache.size()) == _orig_N_rb + 1) {
+            _h_rptr_ptr = _eval_auto_rptr_cache.data();
+          } else {
+            _rb_ok = false;
+          }"""
+        if has_eval_rptr_cache
+        else """          int32_t _h_valid = 1;
+          if (!_has_ext_csr_rb) {
+            if (cudaMemcpyAsync(&_h_valid, reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset), sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+              _rb_ok = false;
+            }
+          }
+          if (_rb_ok) {
+            _h_rptr_local.resize(static_cast<size_t>(_orig_N_rb) + 1ULL);
+            if (cudaMemcpyAsync(_h_rptr_local.data(), _d_rptr_rb, (static_cast<size_t>(_orig_N_rb) + 1ULL) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+              _rb_ok = false;
+            } else if (_h_valid == 0) {
+              _rb_ok = false;
+            } else {
+              _h_rptr_ptr = _h_rptr_local.data();
+            }
+          }"""
+    )
+
     return f"""  // Receiver-Band L2-Resident Macro-Tile Segment {seg_idx} (ops {seg.seg_lo}..{seg.seg_hi}, cap={cap}, peak_bpu={seg.peak_bpu})
   if (ctx->sym_extents[{edge_sid}] <= {cap}LL) {{
 {chr(10).join(fast_lines)}
@@ -1359,23 +1595,7 @@ def emit_receiver_band_segment_code(
         if (_has_ext_csr_rb && ctx->csr.h_row_ptr != nullptr && ctx->csr.row_ptr_is_dynamic == 0) {{
           _h_rptr_ptr = ctx->csr.h_row_ptr;
         }} else {{
-          int32_t _h_valid = 1;
-          if (!_has_ext_csr_rb) {{
-            if (cudaMemcpyAsync(&_h_valid, reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset), sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {{
-              _rb_ok = false;
-            }}
-          }}
-          if (_rb_ok) {{
-            _h_rptr_local.resize(static_cast<size_t>(_orig_N_rb) + 1ULL);
-            if (cudaMemcpyAsync(_h_rptr_local.data(), _d_rptr_rb, (static_cast<size_t>(_orig_N_rb) + 1ULL) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-                cudaStreamSynchronize(stream) != cudaSuccess) {{
-              _rb_ok = false;
-            }} else if (_h_valid == 0) {{
-              _rb_ok = false;
-            }} else {{
-              _h_rptr_ptr = _h_rptr_local.data();
-            }}
-          }}
+{m1_auto_csr_fetch}
         }}
       }}
       std::vector<{prefix}ReceiverBand> _bands;

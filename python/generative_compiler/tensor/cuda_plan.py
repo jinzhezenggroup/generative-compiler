@@ -1180,6 +1180,70 @@ def plan_cuda(
                     direct_gemm_view_groups.append((group_bytes, group))
         direct_gemm_view_groups.sort(key=lambda item: item[0], reverse=True)
 
+    # Isolate MEM004 in-place donation within macro-tile / dynamic phase
+    # boundaries so dynamic-axis buffers from earlier hops or chunk phases are
+    # never aliased onto later phases (preserving intra-phase and static-axis
+    # donations intact).
+    donation_phase_by_step: list[int] | None = None
+    step_is_dynamic: list[bool] | None = None
+    if schedule.inplace_donation and dynamic_remat_spec is not None and nodes:
+        from .dynamic_remat import _infer_step_sym_shapes
+        from .dynamic_symbolic import _sym_product
+        from .graph_macro_tile import (
+            _identify_message_passing_axes,
+            compute_macro_tile_phases,
+        )
+
+        if hasattr(dynamic_remat_spec, "dynamic_axes") and hasattr(
+            dynamic_remat_spec, "symbol_order"
+        ):
+            remat_dyn_axes_p = dynamic_remat_spec.dynamic_axes
+            remat_sym_order_p = dynamic_remat_spec.symbol_order
+            remat_idx_targets_p = getattr(
+                dynamic_remat_spec, "index_target_symbols", None
+            )
+        else:
+            remat_dyn_axes_p = dynamic_remat_spec[0]
+            remat_sym_order_p = dynamic_remat_spec[1]
+            remat_idx_targets_p = dynamic_remat_spec[2]
+        sym_shapes_p = _infer_step_sym_shapes(
+            nodes,
+            inputs,
+            remat_dyn_axes_p,
+            remat_sym_order_p,
+            remat_idx_targets_p,
+        )
+        step_syms_p = [_sym_product(sh).sym for sh in sym_shapes_p]
+        step_is_dynamic = [s is not None for s in step_syms_p]
+        e_sym_p, n_sym_p, dst_idx_p = _identify_message_passing_axes(
+            nodes, sym_shapes_p, remat_sym_order_p, remat_idx_targets_p
+        )
+        if e_sym_p is not None:
+            tile_phases_p, _, _, _, _ = compute_macro_tile_phases(
+                nodes, sym_shapes_p, e_sym_p, n_sym_p, dst_idx_p
+            )
+            donation_phase_by_step = tile_phases_p
+        else:
+            # Generic dynamic graph: advance phase across symbol changes or
+            # axis-collapsing reductions so chunk boundaries stay isolated.
+            gen_phases: list[int] = [0] * len(nodes)
+            for idx_p, (nd_p, ops_p) in enumerate(nodes):
+                sym_i = step_syms_p[idx_p]
+                ph = 0
+                for ch_p in ops_p:
+                    c_ph = gen_phases[ch_p]
+                    if step_syms_p[ch_p] is not None and step_syms_p[ch_p] != sym_i:
+                        c_ph += 1
+                    ph = max(ph, c_ph)
+                if nd_p.op in (
+                    "reduce",
+                    "runtime_indexed_scatter_add",
+                    "runtime_indexed_max",
+                ) and any(step_syms_p[ch_p] is not None for ch_p in ops_p):
+                    ph += 1
+                gen_phases[idx_p] = ph
+            donation_phase_by_step = gen_phases
+
     def _build_plan(direct_gemm_view_operands: frozenset[int]) -> TensorPlan:
         def _can_virtualize_view(step_index: int) -> bool:
             if (
@@ -1399,6 +1463,13 @@ def plan_cuda(
                         and child_node.spec.shape == node.spec.shape
                         and child_node.spec.dtype == node.spec.dtype
                         and available_donors[child] == size
+                        and (
+                            donation_phase_by_step is None
+                            or step_is_dynamic is None
+                            or (not step_is_dynamic[i])
+                            or donation_phase_by_step[child]
+                            == donation_phase_by_step[i]
+                        )
                     ):
                         donated_from_by_step[i] = child
                         donated_to[child] = i
