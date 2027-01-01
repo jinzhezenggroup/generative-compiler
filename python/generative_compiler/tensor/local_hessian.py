@@ -2164,10 +2164,18 @@ def execute_hessian_training(
     if active_runner is None and use_compiled:
         from .native_jit import compile_and_load
 
+        if backend == "cpu":
+            resolved_backend: typing.Literal["cpu", "cuda"] = "cpu"
+        elif backend == "cuda":
+            resolved_backend = "cuda"
+        else:
+            raise ValueError(
+                f"execute_hessian_training supports 'cpu' or 'cuda', got {backend!r}"
+            )
         t_c = perf_counter()
         owned_runner = compile_and_load(
             plan.program,
-            backend=backend,  # type: ignore[arg-type]
+            backend=resolved_backend,
             cache_dir=cache_dir,
         )
         compile_time_s = perf_counter() - t_c

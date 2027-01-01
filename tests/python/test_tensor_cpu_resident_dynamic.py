@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -31,6 +32,9 @@ from generative_compiler.tensor.cpu_resident_dynamic_emit import (
 )
 from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
 from generative_compiler.tensor.ir import atan2, concat
+
+if TYPE_CHECKING:
+    from conftest import NativeCxx
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = cuda_target_info("sm_80")
@@ -92,7 +96,7 @@ def _build_dynamic_program(n_atoms: int, n_edges: int) -> Program:
 
 @pytest.mark.parametrize("threaded", [False, True])
 def test_dynamic_resident_optimized_fast_paths_parity_and_errors(
-    tmp_path: Path, required_native_cxx: object, threaded: bool
+    tmp_path: Path, required_native_cxx: NativeCxx, threaded: bool
 ) -> None:
     """Verify scatter/gather/concat/transpose/hoisted einsum/reduce and OOB/empty handling."""
     prog_trace = _build_dynamic_program(7, 13)
@@ -134,7 +138,7 @@ def test_dynamic_resident_optimized_fast_paths_parity_and_errors(
     ]
     if threaded:
         flags += ["-DGENERATIVEQC_CPU_RESIDENT_THREADS", "-pthread"]
-    so = required_native_cxx.build_shared([src], sub / "dyn.so", compile_args=flags)  # type: ignore[attr-defined]
+    so = required_native_cxx.build_shared([src], sub / "dyn.so", compile_args=flags)
     lib = ctypes.CDLL(str(so))
     lib.dopt_model_create.restype = ctypes.c_void_p
     lib.dopt_model_destroy.argtypes = [ctypes.c_void_p]

@@ -1583,8 +1583,8 @@ def _compact_with_optional_sampled_contracts(
             lbls = nd.attrs["labels"]
             out_l = nd.attrs["output"]
             l0, l1 = lbls[0], lbls[1]
-            lhs_n: tensor_ir.Node | None = cur_in[0]
-            rhs_n = cur_in[1]
+            lhs_n: tensor_ir.Node = cur_in[0]
+            rhs_n: tensor_ir.Node = cur_in[1]
             if (
                 len(l0) == len(out_l)
                 and len(l1) == len(out_l)
@@ -1594,13 +1594,14 @@ def _compact_with_optional_sampled_contracts(
                 and l0[-1] not in out_l
                 and lhs_n.spec.shape[-1] >= 4
             ):
+                matched_sc = True
                 if out_l[-2] == l0[-2] and out_l[-1] == l1[-2]:
                     pass
                 elif out_l[-2] == l1[-2] and out_l[-1] == l0[-2]:
                     lhs_n, rhs_n = rhs_n, lhs_n
                 else:
-                    lhs_n = None
-                if lhs_n is not None:
+                    matched_sc = False
+                if matched_sc:
                     _dsym, _dax, _dsh, _dvals = demand_masks[i]
                     m_sc = int(nd.spec.shape[-2])
                     n_sc = int(nd.spec.shape[-1])

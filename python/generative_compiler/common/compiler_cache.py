@@ -21,7 +21,7 @@ from .compiler_lifetime import start_owned_process
 from .compiler_process import CompileResult, kill_compiler_group, run_compiler
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,7 +236,7 @@ def _shared_sccache_disk_roots() -> tuple[Path, ...]:
 
 
 @contextmanager
-def _sccache_slot(deadline: float) -> Iterator[tuple[Path, int]]:
+def _sccache_slot(deadline: float) -> Generator[tuple[Path, int], None, None]:
     """Lease the lowest available persistent cache; sccache's disk LRU is single-owner."""
     import fcntl
 

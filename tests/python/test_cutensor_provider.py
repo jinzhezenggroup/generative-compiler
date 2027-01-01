@@ -104,6 +104,7 @@ def test_opportunity_and_incumbent_use_the_exact_same_request(
     assert candidate.request.semantic_identity == contract.semantic_identity
     assert "packing_bytes_avoided" not in dict(candidate.request.semantics)
     assert candidate.execution is not None
+    assert incumbent.execution is not None
     assert candidate.execution.precision == incumbent.execution.precision
     assert candidate.execution.layouts == candidate.request.operands
     assert (

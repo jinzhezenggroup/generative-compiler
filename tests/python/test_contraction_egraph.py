@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -742,7 +742,7 @@ def test_input_validation_errors() -> None:
     """Reject invalid flags, policy types, budgets, and requested outputs cleanly."""
     prog = _build_two_root_chain(m=4, n=4, dtype="float32")
     with pytest.raises(TypeError, match="search_shared_contractions"):
-        optimize(prog, search_shared_contractions="yes")  # type: ignore[arg-type]
+        optimize(prog, search_shared_contractions=cast("Any", "yes"))
     with pytest.raises(TypeError, match="contraction_search_policy"):
         optimize(prog, search_shared_contractions=True, contraction_search_policy="bad")
     with pytest.raises(ValueError, match="positive int"):

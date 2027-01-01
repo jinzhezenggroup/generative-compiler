@@ -1669,11 +1669,11 @@ def test_native_cpu_training_abi_edge_cases_and_custom_names(tmp_path: Path) -> 
     ]
     lib_nodh.gqc_mlip_train_create.restype = ctypes.c_int32
     nodh_raw = artifact_nodh.weights_path.read_bytes()
-    nodh_hdr = list(
+    nodh_hdr: list[Any] = list(
         struct.unpack(TRAIN_WEIGHTS_HEADER_FMT, nodh_raw[:TRAIN_WEIGHTS_HEADER_SIZE])
     )
     nodh_payload = nodh_raw[TRAIN_WEIGHTS_HEADER_SIZE:] + b"\x01\x02\x03\x04"
-    nodh_hdr[9] += 4  # dh_b_bytes
+    nodh_hdr[9] = int(nodh_hdr[9]) + 4  # dh_b_bytes
     nodh_hdr[10] = fnv1a64(nodh_payload)
     extra_dh_path = art_nodh_dir / "extra_dh.weights.bin"
     extra_dh_path.write_bytes(

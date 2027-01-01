@@ -761,7 +761,7 @@ class PreparedCuda:
                 self.graph_status = f"{mode}: {message}"
                 graph_metrics = {
                     f"graph_{name}": getattr(graph, name)
-                    for name, _ in graph._fields_
+                    for name, *_ in graph._fields_
                     if name != "mode"
                 }
                 graph_metrics.update(
@@ -773,7 +773,7 @@ class PreparedCuda:
                 status = self._library.tensor_run(*args, error, len(error))
             if status:
                 raise RuntimeError(error.value.decode())
-            metrics = {name: getattr(native, name) for name, _ in native._fields_}
+            metrics = {name: getattr(native, name) for name, *_ in native._fields_}
             traffic = self.plan.semantic_traffic
             metrics.update(
                 endpoint_ms=(time.perf_counter() - started) * 1000,

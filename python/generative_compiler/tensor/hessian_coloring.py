@@ -703,7 +703,11 @@ def _hess_add_outer(
         return _DENSE_HESS
     if mask_a == full_mask and mask_b == full_mask:
         return _DENSE_HESS
-    out: dict[int, int] = {} if h is None else dict(h)  # type: ignore[arg-type]
+    if h is None:
+        out: dict[int, int] = {}
+    else:
+        assert isinstance(h, dict)
+        out = dict(h)
     m = mask_a
     while m:
         lsb = m & -m

@@ -1428,7 +1428,7 @@ def _fx_trace_compat_context(
     *,
     specialize_static_int_scalars: bool = True,
     disallowed_placeholder_indices: typing.AbstractSet[int] = frozenset(),
-) -> typing.Iterator[None]:
+) -> typing.Generator[None, None, None]:
     """Compatibility context for tracing unmodified PyTorch modules via ``make_fx(functionalize(fn))``.
 
     1. Intercepts in-place ``Tensor.requires_grad_()`` as a no-op returning ``self``.
@@ -2166,9 +2166,17 @@ def accumulate_directional_training_gradients(
     if active_runner is None and use_compiled:
         from ..tensor.native_jit import compile_and_load
 
+        if backend == "cpu":
+            resolved_backend: typing.Literal["cpu", "cuda"] = "cpu"
+        elif backend == "cuda":
+            resolved_backend = "cuda"
+        else:
+            raise ValueError(
+                f"accumulate_directional_training_gradients supports 'cpu' or 'cuda', got {backend!r}"
+            )
         owned_runner = compile_and_load(
             prog_block,
-            backend=backend,  # type: ignore[arg-type]
+            backend=resolved_backend,
             cache_dir=cache_dir,
         )
         active_runner = owned_runner
@@ -2420,8 +2428,8 @@ def _build_native_torch_callable(
         if execution == "interpreter":
             fwd_fallback_reason[dev_kind] = "requested_interpreter"
             return None
-        chosen = (
-            dev_kind
+        chosen: typing.Literal["cpu", "cuda"] = (
+            ("cuda" if dev_kind == "cuda" else "cpu")
             if execution == "auto"
             else ("cuda" if execution == "native_cuda" else "cpu")
         )
@@ -2430,7 +2438,7 @@ def _build_native_torch_callable(
         try:
             runner = compile_and_load(
                 opt_prog,
-                backend=chosen,  # type: ignore[arg-type]
+                backend=chosen,
                 dynamic_axes=dyn_axes_map or None,
                 symbol_order=sym_order_t,
                 weight_feeds=weights,
@@ -2688,15 +2696,15 @@ def _build_native_torch_callable(
             "requested_interpreter" if execution == "interpreter" else None
         )
         if execution != "interpreter":
-            chosen = (
-                dev_kind
+            chosen: typing.Literal["cpu", "cuda"] = (
+                ("cuda" if dev_kind == "cuda" else "cpu")
                 if execution == "auto"
                 else ("cuda" if execution == "native_cuda" else "cpu")
             )
             try:
                 bwd_runner = compile_and_load(
                     bwd_prog,
-                    backend=chosen,  # type: ignore[arg-type]
+                    backend=chosen,
                     dynamic_axes=bwd_dyn_axes or None,
                     symbol_order=sym_order_t,
                     weight_feeds=weights,
@@ -2927,9 +2935,10 @@ def _build_native_torch_callable(
             return tuple(outs)
         return outs[0] if len(outs) == 1 else tuple(outs)
 
-    _compiled._generative_compiler_program = opt_prog  # type: ignore[attr-defined]
-    _compiled._generative_compiler_fwd_cache = fwd_cache  # type: ignore[attr-defined]
-    _compiled._generative_compiler_last_execution = last_execution  # type: ignore[attr-defined]
+    _compiled_any: typing.Any = _compiled
+    _compiled_any._generative_compiler_program = opt_prog
+    _compiled_any._generative_compiler_fwd_cache = fwd_cache
+    _compiled_any._generative_compiler_last_execution = last_execution
     return _compiled
 
 

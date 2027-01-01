@@ -372,7 +372,7 @@ def test_compile_jax_function_at_scatter_add_and_gather() -> None:
     """Issue #52 (2): compile_jax_function handles JAX negative-index wrap guards in .at[idx].add and u[idx]."""
     from generative_compiler.jax_jaxpr import compile_jax_function
 
-    prev_x64 = jax.config.jax_enable_x64
+    prev_x64 = jax.config.read("jax_enable_x64")
     jax.config.update("jax_enable_x64", True)
     try:
 

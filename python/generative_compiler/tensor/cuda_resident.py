@@ -480,7 +480,7 @@ class PreparedResident(PreparedCuda):
                 self.graph_status = f"{mode}: {message}"
                 graph_metrics = {
                     f"graph_{name}": getattr(graph, name)
-                    for name, _ in graph._fields_
+                    for name, *_ in graph._fields_
                     if name != "mode"
                 }
                 graph_metrics.update(
@@ -498,7 +498,7 @@ class PreparedResident(PreparedCuda):
                 raise RuntimeError(error.value.decode())
             self._ready = True
             self.transfers["runs"] += 1
-            metrics = {name: getattr(native, name) for name, _ in native._fields_}
+            metrics = {name: getattr(native, name) for name, *_ in native._fields_}
             metrics.update(
                 precision=self.plan.precision,
                 host_seconds=time.perf_counter() - start,

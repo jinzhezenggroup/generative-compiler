@@ -57,7 +57,7 @@ jobs:
             python/generative_compiler/tf_graphdef \
             tools \
             docs
-          ty check --ignore unresolved-import
+          ty check --ignore import-not-found
 
       - name: Pyright static type check
         run: pyright

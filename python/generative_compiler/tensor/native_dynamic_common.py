@@ -332,7 +332,9 @@ def add_cross_size_arena_argument(parser: argparse.ArgumentParser) -> None:
 
 
 @contextmanager
-def cross_size_arena_candidate(enabled: bool = True) -> typing.Iterator[None]:
+def cross_size_arena_candidate(
+    enabled: bool = True,
+) -> typing.Generator[None, None, None]:
     """Select a default-off storage candidate for a paired CPU/CUDA emission.
 
     Thread-local scope keeps imported emitters consistent with admission headers

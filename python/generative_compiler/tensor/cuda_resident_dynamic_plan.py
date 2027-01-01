@@ -1166,7 +1166,7 @@ def _is_pure_vec_ew_step(
 def _pack_smem_intervals(
     steps: typing.Sequence[int],
     plan: typing.Any,
-    sym_shapes: list[tuple[SymDim, ...]],
+    sym_shapes: typing.Sequence[tuple[SymDim, ...]],
     external_outputs: frozenset[int],
     *,
     align: int = 4,

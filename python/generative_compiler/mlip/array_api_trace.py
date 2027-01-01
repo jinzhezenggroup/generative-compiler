@@ -2551,7 +2551,7 @@ class ArrayApiTracer:
         )
 
     @contextmanager
-    def activate(self) -> typing.Iterator[ArrayApiTracer]:
+    def activate(self) -> typing.Generator[ArrayApiTracer, None, None]:
         """Temporarily bind ``__array_namespace__`` and ``device`` on ``SymbolicArray`` during tracing."""
 
         def _array_namespace(

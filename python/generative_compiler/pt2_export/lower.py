@@ -2343,8 +2343,9 @@ def compile_pt2_function(
         vals = tuple(None if slot is None else res[slot] for slot in out_slots)
         return vals[0] if single_out else vals
 
-    _call._generative_compiler_runner = runner  # type: ignore[attr-defined]
-    _call._generative_compiler_program = prog  # type: ignore[attr-defined]
+    _call_any: typing.Any = _call
+    _call_any._generative_compiler_runner = runner
+    _call_any._generative_compiler_program = prog
     return _call
 
 

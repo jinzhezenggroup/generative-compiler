@@ -603,7 +603,7 @@ def test_unified_arena_packers_for_cpu_static_and_smem() -> None:
         SimpleNamespace(node=smem_c, virtual=False, inputs=(1,)),
     ]
     smem_plan = SimpleNamespace(steps=smem_steps)
-    sym_shapes = [
+    sym_shapes: list[tuple[SymDim, ...]] = [
         (SymDim("N", 1), SymDim(None, 16)),
         (SymDim("N", 1), SymDim(None, 8)),
         (SymDim("N", 1), SymDim(None, 32)),

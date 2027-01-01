@@ -420,4 +420,6 @@ def test_closed_validation_scratch_fails_before_touching_inputs() -> None:
     prepared = object.__new__(PreparedCuda)
     prepared._mask = None
     with pytest.raises(RuntimeError, match="validation scratch is closed"):
-        prepared._validate(None, None)
+        prepared._validate(
+            typing.cast("typing.Any", None), typing.cast("typing.Any", None)
+        )

@@ -5,7 +5,7 @@ It never imports a device array package, probes a device, or supplies a host
 fallback. Context variables keep simultaneous CPU and CUDA consumers isolated.
 """
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -21,7 +21,7 @@ def current_execution() -> Any:
 
 
 @contextmanager
-def array_execution(execution: Any) -> Iterator[Any]:
+def array_execution(execution: Any) -> Generator[Any, None, None]:
     """Bind one numerical owner for the lifetime of a derivative operation."""
     token = _execution.set(execution)
     try:

@@ -78,6 +78,7 @@ def test_zero_beta_binding_does_not_inspect_old_output(beta: float) -> None:
 
     program = density_program(1, 2, orbital_count=1)
     bound = symmetric_rank_k_bind_old_output(program, "density", beta, Unreadable())
+    assert isinstance(bound, np.ndarray)
     np.testing.assert_array_equal(bound, np.zeros((1, 1, 2, 2)))
     assert not np.signbit(bound).any()
 

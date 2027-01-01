@@ -326,6 +326,8 @@ def test_linalg_frontends_array_api_torch_and_jax(tmp_path: Path) -> None:
     out_pt.backward()
     out_ref.backward()
     # Compare symmetrized gradient wrt symmetric input A and exact gradient wrt y
+    assert a_t.grad is not None
+    assert a_ref.grad is not None
     g_pt_sym = 0.5 * (a_t.grad + a_t.grad.transpose(-1, -2))
     g_ref_sym = 0.5 * (a_ref.grad + a_ref.grad.transpose(-1, -2))
     torch.testing.assert_close(g_pt_sym, g_ref_sym, atol=1e-9, rtol=1e-9)

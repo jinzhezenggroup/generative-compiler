@@ -380,13 +380,13 @@ def bench_jax_jaxpr_lowering(
 
 
 def _check_against_baseline(
-    report: dict[str, object], baseline_path: Path, max_ratio: float
+    report: dict[str, Any], baseline_path: Path, max_ratio: float
 ) -> list[str]:
     """Compare benchmark report against a saved baseline JSON and report regressions."""
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     base_map = {b["name"]: b for b in baseline.get("benchmarks", [])}
     failures: list[str] = []
-    for cur in report.get("benchmarks", []):  # type: ignore[union-attr]
+    for cur in report.get("benchmarks", []):
         name = cur["name"]
         if cur.get("available") is False:
             continue
@@ -459,7 +459,7 @@ def main() -> None:
                 ),
             ]
 
-    report: dict[str, object] = {
+    report: dict[str, Any] = {
         "environment": {
             "python": sys.version.split()[0],
             "platform": platform.platform(),

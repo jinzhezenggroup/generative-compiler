@@ -208,7 +208,7 @@ def test_work_counts_and_repeated_launches_scale_together() -> None:
 
 
 def test_underfill_is_monotone_until_saturation() -> None:
-    times = []
+    times: list[float] = []
     for grid in (1, 40, 680, 1020, 1360, 10000):
         cost = static_cuda_cost(
             GpuProfitability(
@@ -225,7 +225,9 @@ def test_underfill_is_monotone_until_saturation() -> None:
             grid_blocks=grid,
             sm_count=170,
         )
-        times.append(estimate_cuda_time(cost, _calibration()).estimated_seconds)
+        est = estimate_cuda_time(cost, _calibration()).estimated_seconds
+        assert est is not None
+        times.append(est)
     assert times == sorted(times, reverse=True)
     assert times[-3:] == pytest.approx([0.00102] * 3)
 

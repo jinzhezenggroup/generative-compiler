@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -40,6 +40,8 @@ from generative_compiler.tensor.native_dynamic_common import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from generative_compiler.tensor import Node
     from generative_compiler.tensor.precision_search import PrecisionSearchResult
 
@@ -458,14 +460,12 @@ def test_derived_observable_assembled_atomic_forces_and_norms() -> None:
     program = Program({"energy": energy})
 
     def _assemble_atomic_forces(
-        observables: dict[str, np.ndarray] | object,
-        feeds: dict[str, np.ndarray] | object,
+        observables: Mapping[str, np.ndarray],
+        feeds: Mapping[str, np.ndarray],
     ) -> np.ndarray:
-        assert isinstance(observables, dict) or hasattr(observables, "__getitem__")
-        assert isinstance(feeds, dict) or hasattr(feeds, "__getitem__")
-        edge_grad = np.asarray(observables["edge_grad"], dtype=np.float64)  # type: ignore[index]
-        dst_idx = np.asarray(feeds["dst_idx"], dtype=np.int64)  # type: ignore[index]
-        src_idx = np.asarray(feeds["src_idx"], dtype=np.int64)  # type: ignore[index]
+        edge_grad = np.asarray(observables["edge_grad"], dtype=np.float64)
+        dst_idx = np.asarray(feeds["dst_idx"], dtype=np.int64)
+        src_idx = np.asarray(feeds["src_idx"], dtype=np.int64)
         forces = np.zeros((n_atoms, 3), dtype=np.float64)
         np.add.at(forces, dst_idx, edge_grad)
         np.add.at(forces, src_idx, -edge_grad)
@@ -1052,11 +1052,11 @@ def test_regression_multi_sample_failing_sample_not_overwritten_by_passing_sampl
     # Make DerivedObservable return `out` on sample 0 (scale=1, ref=1, err=2.44e-4 > 1e-4)
     # and `out * 1000` with extra offset on sample 1 so sample 1 passes with raw err > 2.44e-4!
     def _two_regime_obs(
-        observables: dict[str, np.ndarray] | object,
-        feeds: dict[str, np.ndarray] | object,
+        observables: Mapping[str, np.ndarray],
+        feeds: Mapping[str, np.ndarray],
     ) -> np.ndarray:
-        out_v = float(np.asarray(observables["out"]).reshape(-1)[0])  # type: ignore[index]
-        x_v = float(np.asarray(feeds["x"]).reshape(-1)[0])  # type: ignore[index]
+        out_v = float(np.asarray(observables["out"]).reshape(-1)[0])
+        x_v = float(np.asarray(feeds["x"]).reshape(-1)[0])
         if x_v < 10.0:
             # Small ref (~1.0): FP16 err = 2.44e-4 > rtol(1e-4)*1.0 -> FAILS!
             return np.array([out_v], dtype=np.float64)
@@ -1152,7 +1152,9 @@ def test_regression_derived_observable_closure_and_opaque_cache_invalidation() -
 
     # functools.partial binding difference also changes digest.
     def _scale_fn(
-        obs: dict[str, Any], feeds: dict[str, Any], factor: float = 1.0
+        obs: Mapping[str, np.ndarray],
+        feeds: Mapping[str, np.ndarray],
+        factor: float = 1.0,
     ) -> np.ndarray:
         return factor * np.asarray(obs["out"], dtype=np.float64)
 

@@ -1,6 +1,7 @@
 """Discrete input controls cannot bypass an execution owner's closed state."""
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from generative_compiler.tensor.cuda_execute import PreparedCuda
@@ -12,4 +13,4 @@ def test_closed_owner_rejects_before_inspecting_control_data(dtype: str) -> None
     prepared._mask = None
     node = SimpleNamespace(spec=SimpleNamespace(dtype=dtype))
     with pytest.raises(RuntimeError, match="validation scratch is closed"):
-        prepared._validate(None, node)
+        prepared._validate(cast("Any", None), cast("Any", node))

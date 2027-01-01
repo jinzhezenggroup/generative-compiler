@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import numpy as np
 import pytest
 from generative_compiler.tensor import (
@@ -1495,7 +1497,7 @@ def test_review_regressions_support_validation_tuples_cache_zero_axes_and_dtypes
         pack_hessian_targets(
             np.zeros((18, 18), dtype=np.float64),
             plan_a,
-            target_layout="bogus",  # type: ignore[arg-type]
+            target_layout=cast("Any", "bogus"),
         )
 
     # Non-integer float feed for int64 index input must raise ValueError (never silently truncate!).

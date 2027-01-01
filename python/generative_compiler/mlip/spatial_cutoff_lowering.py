@@ -924,7 +924,7 @@ def build_spatial_cell_list_csr(
         g = np.clip(np.floor((pos - p_min) / cell_size).astype(np.int32), 0, nc - 1)
         cid = (g[:, 0] * nc[1] + g[:, 1]) * nc[2] + g[:, 2]
         order = np.argsort(cid, kind="mergesort")
-        n_cells = int(nc[0] * nc[1] * nc[2])
+        n_cells = int(nc[0]) * int(nc[1]) * int(nc[2])
         counts = np.bincount(cid, minlength=n_cells)
         starts = np.zeros(n_cells + 1, dtype=np.int32)
         np.cumsum(counts, out=starts[1:])
@@ -1014,7 +1014,7 @@ def build_spatial_cell_list_csr(
     g = np.clip(np.floor((pos_ext - lo) / cell_size).astype(np.int32), 0, nc - 1)
     cid = (g[:, 0] * nc[1] + g[:, 1]) * nc[2] + g[:, 2]
     order = np.argsort(cid, kind="mergesort")
-    n_cells = int(nc[0] * nc[1] * nc[2])
+    n_cells = int(nc[0]) * int(nc[1]) * int(nc[2])
     counts = np.bincount(cid, minlength=n_cells)
     starts = np.zeros(n_cells + 1, dtype=np.int32)
     np.cumsum(counts, out=starts[1:])

@@ -1,6 +1,7 @@
 """Independent arithmetic checks for launch-aware resource admission."""
 
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from generative_compiler.common.cuda_launch import (
@@ -165,7 +166,7 @@ def test_kernel_thread_cap_and_partial_warp(limits: CudaLaunchLimits) -> None:
 def test_invalid_launch_counts_rejected(
     limits: CudaLaunchLimits, field: str, bad: float
 ) -> None:
-    args = {"block_threads": 128, "registers_per_thread": 32}
+    args: dict[str, Any] = {"block_threads": 128, "registers_per_thread": 32}
     args[field] = bad
     with pytest.raises(ValueError):
         assess_cuda_launch(limits, **args)

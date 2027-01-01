@@ -568,7 +568,7 @@ def _parse_tensor_proto(buf: memoryview, start: int, end: int) -> np.ndarray:
         return _broadcast_tf_values(np.asarray(bool_vals, dtype=np.bool_), dims)
     if dtype == TfDataType.DT_HALF:
         u16 = np.asarray(half_vals, dtype=np.uint16)
-        return _broadcast_tf_values(u16.view(np.float16).copy(), dims)
+        return _broadcast_tf_values(u16.view(np.dtype(np.float16)).copy(), dims)
     if dtype == TfDataType.DT_COMPLEX64:
         f = np.asarray(scomplex_vals, dtype=np.float32)
         c = f[0::2] + 1j * f[1::2] if f.size else np.empty(0, dtype=np.complex64)

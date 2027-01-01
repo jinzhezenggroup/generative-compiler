@@ -7260,7 +7260,7 @@ def emit_cuda_resident_dynamic_source(
     # attention Q/K/V, or twin projection weight gradients).
     shared_a_b2_partner: dict[int, int] = {}  # g0 -> g1
     shared_a_b2_elided: set[int] = set()  # {g1, ...}
-    _sb2_meta: dict[int, tuple[int, int, int, int, SymDim, int, int]] = {}
+    _sb2_meta: dict[int, tuple[int, int, int, int, SymDim, int, int, int]] = {}
     for _gi in sorted(gemm_steps):
         if (
             _gi in broadcast_batched_gemms
@@ -17304,7 +17304,7 @@ __global__ void __launch_bounds__(256) {kname}(
             batch_dim = _sym_product(a_sym[:-2])
             batch_expr = (
                 f"{batch_dim.factor}LL"
-                if batch_dim.is_static
+                if batch_dim.sym is None
                 else f"({batch_dim.factor}LL * ctx->sym_extents[{sym_ids[batch_dim.sym]}])"
             )
             a_ptr = (
@@ -17454,7 +17454,7 @@ __global__ void __launch_bounds__(256) {kname}(
             cnt_dim = _sym_product(sym_shapes[i])
             cnt_expr = (
                 f"{cnt_dim.factor}LL"
-                if cnt_dim.is_static
+                if cnt_dim.sym is None
                 else f"({cnt_dim.factor}LL * ctx->sym_extents[{sym_ids[cnt_dim.sym]}])"
             )
             ctr = int(node.attrs["counter"])
@@ -20385,8 +20385,8 @@ __global__ void __launch_bounds__(256) {kname}(
                 reads_scratch=eval_dag_ops[gi].reads_scratch,
                 writes_scratch=eval_dag_ops[gi].writes_scratch,
                 scratch_producer_op=(
-                    gi_to_local[eval_dag_ops[gi].scratch_producer_op]
-                    if eval_dag_ops[gi].scratch_producer_op in gi_to_local
+                    gi_to_local.get(prod_op)
+                    if (prod_op := eval_dag_ops[gi].scratch_producer_op) is not None
                     else None
                 ),
                 coalescing_barrier=eval_dag_ops[gi].coalescing_barrier,

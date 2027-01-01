@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -769,7 +769,7 @@ def test_lower_fx_requires_grad_and_static_int_metadata() -> None:
             lambda x: x.sum(),
             (pos0,),
             input_names=("coord",),
-            tracing_mode="invalid",  # type: ignore[arg-type]
+            tracing_mode=cast("Any", "invalid"),
         )
     with pytest.raises(ValueError, match="disjoint"):
         lower_fx_to_tensor_ir(

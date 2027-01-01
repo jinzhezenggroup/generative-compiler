@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 
 class CompilerWorkLimit(RuntimeError):
@@ -31,7 +31,9 @@ _active: ContextVar[tuple[CompilerWorkCounter, ...]] = ContextVar(
 
 
 @contextmanager
-def compiler_work_budget(limit: int | None) -> Iterator[CompilerWorkCounter | None]:
+def compiler_work_budget(
+    limit: int | None,
+) -> Generator[CompilerWorkCounter | None, None, None]:
     """Bound nested symbolic work; None does not disable an enclosing limit."""
     if limit is None:
         yield None

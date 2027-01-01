@@ -9,6 +9,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -106,7 +107,7 @@ def test_raw_tensor_decoding_and_validation() -> None:
     )
 
     f32_ref = np.array([1.5, -2.25, 0.0, 3.5], dtype=np.float32)
-    bf16_u16 = (f32_ref.view(np.uint32) >> np.uint32(16)).astype("<u2")
+    bf16_u16 = np.right_shift(f32_ref.view(np.uint32), np.uint32(16)).astype("<u2")
     bf_meta = Pt2TensorMeta(
         dtype_code=13, dtype_name="bfloat16", sizes=(4,), strides=(1,), storage_offset=0
     )
@@ -284,7 +285,7 @@ def test_compile_pt2_function_rich_ops_and_regression_fixes(tmp_path: Path) -> N
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5)
 
     # Verify float32 purity: atan and sign must NOT leak float64 nodes into float32 programs
-    prog = fn._generative_compiler_program  # type: ignore[attr-defined]
+    prog = cast("Any", fn)._generative_compiler_program
     f64_nodes = [nd for nd in prog.live_nodes if nd.spec.dtype == "float64"]
     assert f64_nodes == [], f"Unexpected float64 leak in float32 graph: {f64_nodes}"
 

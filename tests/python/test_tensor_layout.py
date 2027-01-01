@@ -117,7 +117,7 @@ def test_dense_layout_bijection_matches_independent_numpy(
             assert layout.logical_index(offset) == logical
         # An independent ndarray stride check, including singleton axes.
         logical = physical.reshape(tuple(shape[i] for i in order)).transpose(
-            np.argsort(order)
+            tuple(int(i) for i in np.argsort(order))
         )
         np.testing.assert_array_equal(logical, reference)
         for axes in permutations(range(len(shape))):
@@ -252,6 +252,7 @@ def test_producer_layout_removes_packing(kind: typing.Any) -> None:
     assert plan.steps[-1].gemm.startswith("direct-")
     assert baseline.panel_bytes > 0 and plan.panel_bytes == 0
     step = next(s for s in plan.steps if s.node is producer)
+    assert step.layout is not None
     assert step.layout.order == (1, 0, 2)
     assert not step.virtual
     assert program.logical_hash == logical_hash and program.dumps() == serialized
@@ -309,6 +310,7 @@ def test_conflicting_consumers_are_costed_together_without_duplicate_storage(
     )
     assert sum(s.node is value for s in plan.steps) == 1
     step = next(s for s in plan.steps if s.node is value)
+    assert step.layout is not None
     assert step.layout.is_c_contiguous is not large_first
     kinds = {s.node: s.gemm for s in plan.steps}
     assert kinds[one] == ("direct-NN" if large_first else "packed")
@@ -357,6 +359,7 @@ def test_gemm_output_layout_can_propagate_forward_and_backward(
     baseline = plan_cuda(program, TARGET)
     plan = plan_cuda(program, TARGET, schedule=TensorSchedule(layouts=True))
     step = next(s for s in plan.steps if s.node is producer)
+    assert step.layout is not None
     assert not step.layout.is_c_contiguous
     assert step.gemm == ("packed" if packed_producer else "direct-NN")
     assert plan.steps[-1].gemm == ("packed" if packed_consumer else "direct-NN")
@@ -376,6 +379,7 @@ def test_views_outputs_and_explicit_fallback_keep_their_contracts() -> None:
     pinned = Program({**program.outputs, "retained": value, "alias": value})
     plan = plan_cuda(pinned, TARGET, schedule=TensorSchedule(layouts=True))
     step = next(s for s in plan.steps if s.node is value)
+    assert step.layout is not None
     assert step.layout.is_c_contiguous
     assert plan.layout_decision.changed_steps == ()
     with pytest.raises(TypeError, match="boolean"):
@@ -513,6 +517,7 @@ def test_grouped_mnk_labels_preserve_physical_order() -> None:
     plan = plan_cuda(program, TARGET, schedule=TensorSchedule(layouts=True))
     step = next(s for s in plan.steps if s.node is value)
     assert step.gemm == "direct-NT"
+    assert step.layout is not None
     assert step.layout.order == (1, 3, 0, 2)
     assert plan.panel_bytes == 0
 
@@ -583,6 +588,7 @@ def test_permuted_k_group_layout_unlocks_direct_gemm_with_pinned_operand() -> No
     assert planned.steps[-1].gemm == "direct-NT"
     assert planned.panel_bytes == 0
     step_a = next(s for s in planned.steps if s.node is a_int)
+    assert step_a.layout is not None
     assert step_a.layout.order == (0, 2, 1)
 
 

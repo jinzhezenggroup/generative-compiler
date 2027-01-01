@@ -962,7 +962,7 @@ class TfGraphDefLowerer:
             num = node.attr_i("num", x.shape[axis])
             outs: list[typing.Any] = []
             for i in range(num):
-                idx = [slice(None)] * len(x.shape)
+                idx: list[slice | int] = [slice(None)] * len(x.shape)
                 idx[axis] = i
                 outs.append(x[tuple(idx)])
             return outs
@@ -2052,6 +2052,7 @@ def compile_graphdef_function(
         vals = tuple(res[k] for k in out_keys)
         return vals[0] if single_out else vals
 
-    _call._generative_compiler_runner = runner  # type: ignore[attr-defined]
-    _call._generative_compiler_program = prog  # type: ignore[attr-defined]
+    _call_any: typing.Any = _call
+    _call_any._generative_compiler_runner = runner
+    _call_any._generative_compiler_program = prog
     return _call
