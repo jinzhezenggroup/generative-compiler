@@ -18,7 +18,9 @@ from .cpu_resident_emit import (
 )
 from .cuda_resident_dynamic_plan import (
     _cuda_cast,
+    _cuda_div_nonneg,
     _cuda_lit,
+    _cuda_mod_nonneg,
     _cuda_sym_coord,
     _cuda_sym_expr,
     _cuda_sym_flat,
@@ -338,6 +340,154 @@ def _collapse_nodelocal_view_chain(
     return leaf, tuple(j_map)
 
 
+_SIMPLE_IDX_RE = re.compile(r"^[A-Za-z_]\w*$|^\d+[uUL]*$")
+
+
+def _is_simple_idx_expr(expr: str) -> bool:
+    """Return True if ``expr`` is a bare identifier or integer literal."""
+    return bool(_SIMPLE_IDX_RE.fullmatch(expr.strip()))
+
+
+def _hoist_coord_exprs(
+    coords: list[str],
+    *,
+    idx_ty: str,
+    preamble: list[str],
+    tmp_counter: list[int],
+    skip_axes: typing.AbstractSet[int] = frozenset(),
+) -> list[str]:
+    """Hoist non-trivial coordinate expressions into local ``const`` temporaries.
+
+    Prevents repeated runtime integer divisions/modulos inside ``scatter_add``,
+    ``reduce``, and multi-branch ``concat`` bodies.
+    """
+    out: list[str] = []
+    for ax, ce in enumerate(coords):
+        if ax in skip_axes or _is_simple_idx_expr(ce):
+            out.append(ce)
+            continue
+        if "/" in ce or "%" in ce or "*" in ce:
+            cid = tmp_counter[0]
+            tmp_counter[0] += 1
+            cv = f"hc_{cid}"
+            preamble.append(f"const {idx_ty} {cv} = static_cast<{idx_ty}>({ce});")
+            out.append(cv)
+        else:
+            out.append(ce)
+    return out
+
+
+def _decompose_linear_coords(
+    linear: str,
+    eff_shape: tuple[SymDim, ...],
+    sym_ids: typing.Mapping[str, int],
+    *,
+    use_i32: bool,
+    preamble: list[str],
+    tmp_counter: list[int],
+) -> list[str]:
+    """Decompose ``linear`` into per-axis coordinates with shared div/rem reuse.
+
+    When ``eff_shape`` contains a symbolic stride (e.g. ``(K, E)`` or ``(B, K, E)``),
+    emits a single ``q = rem / stride`` followed by ``rem = rem - q * stride`` so
+    runtime symbolic modulo never emits a second software integer division.
+    """
+    rank = len(eff_shape)
+    if rank == 0:
+        return []
+    has_sym_stride = any(
+        not _sym_product(eff_shape[ax + 1 :]).is_static for ax in range(rank - 1)
+    )
+    if not has_sym_stride:
+        return [
+            _cuda_sym_coord(linear, eff_shape, ax, sym_ids, use_i32=use_i32)
+            for ax in range(rank)
+        ]
+    idx_ty = "unsigned int" if use_i32 else "int64_t"
+    zero_lit = "0u" if use_i32 else "0LL"
+    coords: list[str] = [zero_lit] * rank
+    rem_var = linear
+    for ax in range(rank):
+        ext = eff_shape[ax]
+        if ext.is_static and ext.factor == 1:
+            coords[ax] = zero_lit
+            continue
+        stride = _sym_product(eff_shape[ax + 1 :])
+        if stride.is_static and stride.factor == 1:
+            coords[ax] = rem_var
+            break
+        q_expr = _cuda_div_nonneg(rem_var, stride, sym_ids, use_i32=use_i32)
+        qid = tmp_counter[0]
+        tmp_counter[0] += 1
+        q_var = f"dc_{qid}"
+        preamble.append(f"const {idx_ty} {q_var} = static_cast<{idx_ty}>({q_expr});")
+        coords[ax] = q_var
+        has_later_nonunit = any(
+            not (eff_shape[k].is_static and eff_shape[k].factor == 1)
+            for k in range(ax + 1, rank)
+        )
+        if has_later_nonunit:
+            rid = tmp_counter[0]
+            tmp_counter[0] += 1
+            r_var = f"dr_{rid}"
+            st_e = _cuda_sym_expr(stride, sym_ids, use_i32=use_i32)
+            preamble.append(
+                f"const {idx_ty} {r_var} = static_cast<{idx_ty}>(({rem_var}) - ({q_var}) * ({st_e}));"
+            )
+            rem_var = r_var
+    return coords
+
+
+def _reshape_coords_hint(
+    in_shape: tuple[SymDim, ...],
+    in_coords: tuple[str, ...],
+    out_shape: tuple[SymDim, ...],
+    sym_ids: typing.Mapping[str, int],
+    *,
+    use_i32: bool,
+) -> tuple[tuple[SymDim, ...], tuple[str, ...]] | None:
+    """Propagate unpacked coordinates across a ``reshape`` when symbolic axes match.
+
+    Strips identical leading and trailing dimensions (preserving symbolic
+    coordinates untouched) and re-factors only static middle dimensions using
+    compile-time constant arithmetic.
+    """
+    if in_shape == out_shape:
+        return out_shape, in_coords
+    n_in = len(in_shape)
+    n_out = len(out_shape)
+    pref = 0
+    while pref < n_in and pref < n_out and in_shape[pref] == out_shape[pref]:
+        pref += 1
+    suff = 0
+    while (
+        suff < (n_in - pref)
+        and suff < (n_out - pref)
+        and in_shape[n_in - 1 - suff] == out_shape[n_out - 1 - suff]
+    ):
+        suff += 1
+    in_mid_sh = in_shape[pref : n_in - suff]
+    out_mid_sh = out_shape[pref : n_out - suff]
+    if not all(d.is_static for d in in_mid_sh) or not all(
+        d.is_static for d in out_mid_sh
+    ):
+        return None
+    in_mid_c = list(in_coords[pref : n_in - suff])
+    if not out_mid_sh:
+        out_mid_c: list[str] = []
+    elif len(in_mid_sh) == 1 and len(out_mid_sh) == 1:
+        out_mid_c = in_mid_c
+    else:
+        mid_flat = _cuda_sym_flat(in_mid_c, in_mid_sh, sym_ids, use_i32=use_i32)
+        out_mid_c = [
+            _cuda_sym_coord(mid_flat, out_mid_sh, ax, sym_ids, use_i32=use_i32)
+            for ax in range(len(out_mid_sh))
+        ]
+    pref_c = list(in_coords[:pref])
+    suff_c = list(in_coords[n_in - suff :]) if suff > 0 else []
+    return out_shape, (*pref_c, *out_mid_c, *suff_c)
+
+
 def _emit_device_read_expr(
     step_idx: int,
     flat_expr: str,
@@ -361,6 +511,8 @@ def _emit_device_read_expr(
     allow_ldg: bool = True,
     mutable_static_steps: frozenset[int] = frozenset(),
     force_i32: bool = False,
+    coords_hint: tuple[tuple[SymDim, ...], tuple[str, ...]] | None = None,
+    transposed_ns_slots: typing.Mapping[int, tuple[int, SymDim]] | None = None,
     tmp_counter: list[int],
     preamble: list[str],
 ) -> str:
@@ -388,6 +540,44 @@ def _emit_device_read_expr(
             off_e = (
                 f"__ldg(dyn_offs + {slot})" if use_dyn_offs_ptr else f"dyn_off_{slot}"
             )
+            if transposed_ns_slots is not None and step_idx in transposed_ns_slots:
+                n_tr_ext, s_tr_dim = transposed_ns_slots[step_idx]
+                _, eff_tr = _local_eff_shape(
+                    sym_shapes[step_idx], node_sym if node_var is not None else None
+                )
+                tr_i32 = force_i32
+                s_tr_e = _cuda_sym_expr(s_tr_dim, sym_ids, use_i32=tr_i32)
+                if (
+                    node_var is not None
+                    and node_sym is not None
+                    and s_tr_dim.sym == node_sym
+                ):
+                    phys_off = f"(static_cast<size_t>({flat_expr}) * static_cast<size_t>({_cuda_sym_expr(s_tr_dim, sym_ids, use_i32=False)}) + static_cast<size_t>({node_var}))"
+                elif (
+                    coords_hint is not None
+                    and coords_hint[0] == eff_tr
+                    and len(eff_tr) == 2
+                ):
+                    s_c_tr, n_c_tr = coords_hint[1]
+                    phys_off = f"((({n_c_tr}) * ({s_tr_e})) + ({s_c_tr}))"
+                else:
+                    n_dim_tr = SymDim(None, n_tr_ext)
+                    n_c_tr = _cuda_mod_nonneg(
+                        flat_expr, n_dim_tr, sym_ids, use_i32=tr_i32
+                    )
+                    s_c_tr = _cuda_div_nonneg(
+                        flat_expr, n_dim_tr, sym_ids, use_i32=tr_i32
+                    )
+                    phys_off = f"((({n_c_tr}) * ({s_tr_e})) + ({s_c_tr}))"
+                if step_idx in fp16_dyn_steps and dtype == "float32":
+                    lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
+                    lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
+                    if allow_ldg:
+                        return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({phys_off})))"
+                    return f"{lp_fn}(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e})[{phys_off}])"
+                if allow_ldg and dtype in ("float32", "float64", "int64"):
+                    return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + ({phys_off}))"
+                return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[{phys_off}]"
             if (
                 node_var is not None
                 and node_sym is not None
@@ -487,10 +677,28 @@ def _emit_device_read_expr(
                     lowp_is_bf16=lowp_is_bf16,
                     allow_ldg=allow_ldg,
                     force_i32=force_i32,
+                    transposed_ns_slots=transposed_ns_slots,
                     tmp_counter=tmp_counter,
                     preamble=preamble,
                 )
     if node.op in ("reshape", "stop_gradient"):
+        ch_hint: tuple[tuple[SymDim, ...], tuple[str, ...]] | None = None
+        if coords_hint is not None:
+            loc_r, eff_r = _local_eff_shape(
+                sym_shapes[step_idx], node_sym if node_var is not None else None
+            )
+            if coords_hint[0] == eff_r:
+                if node.op == "stop_gradient":
+                    ch_hint = coords_hint
+                else:
+                    _, eff_cr = _local_eff_shape(
+                        sym_shapes[args[0]],
+                        node_sym if node_var is not None else None,
+                    )
+                    r_i32 = force_i32 or (loc_r and all(d.is_static for d in eff_r))
+                    ch_hint = _reshape_coords_hint(
+                        eff_r, coords_hint[1], eff_cr, sym_ids, use_i32=r_i32
+                    )
         return _emit_device_read_expr(
             args[0],
             flat_expr,
@@ -513,6 +721,8 @@ def _emit_device_read_expr(
             lowp_is_bf16=lowp_is_bf16,
             allow_ldg=allow_ldg,
             force_i32=force_i32,
+            coords_hint=ch_hint,
+            transposed_ns_slots=transposed_ns_slots,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -522,9 +732,26 @@ def _emit_device_read_expr(
     )
     use_i32 = force_i32 or (local_mode and all(d.is_static for d in eff_shape))
     idx_ty = "unsigned int" if use_i32 else "int64_t"
+    has_coords = coords_hint is not None and coords_hint[0] == eff_shape
 
     def _coord(ax: int, lin_var: str) -> str:
+        if has_coords:
+            assert coords_hint is not None
+            return coords_hint[1][ax]
         return _cuda_sym_coord(lin_var, eff_shape, ax, sym_ids, use_i32=use_i32)
+
+    def _all_coords(lin_var: str) -> list[str]:
+        if has_coords:
+            assert coords_hint is not None
+            return list(coords_hint[1])
+        return _decompose_linear_coords(
+            lin_var,
+            eff_shape,
+            sym_ids,
+            use_i32=use_i32,
+            preamble=preamble,
+            tmp_counter=tmp_counter,
+        )
 
     def _child_flat(coords: list[str], ch_idx: int) -> str:
         _, eff_ch = _local_eff_shape(
@@ -533,39 +760,69 @@ def _emit_device_read_expr(
         ch_i32 = force_i32 or (use_i32 and all(d.is_static for d in eff_ch))
         return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
 
-    # Pure elementwise virtual ops (and slice/broadcast/transpose with an already-simple
-    # index identifier of exact type ``idx_ty``) pass ``flat_expr`` straight through so
-    # ``_cse_ldg_expr`` can deduplicate repeated loads across branches.
-    if node.op in (
-        "cast",
-        "add",
-        "multiply",
-        "divide",
-        "scaled_bilinear",
-        "where",
-        "logical_and",
-        "logical_or",
-        "logical_not",
-        "floor",
-        "round",
-        *TRANSCENDENTALS,
-        *BINARY_TRANSCENDENTALS,
-        *COMPARISONS,
-    ) or (
-        node.op in ("slice", "broadcast", "transpose")
-        and (
-            (use_i32 and flat_expr in ("j", "uidx", "0u"))
-            or (not use_i32 and flat_expr in ("idx", "0LL"))
+    # Pure elementwise virtual ops (and ops already provided with unpacked
+    # `coords_hint`, or slice/broadcast/transpose with an already-simple index
+    # identifier of exact type `idx_ty`) bypass emitting `z_k = flat_expr`.
+    tid = tmp_counter[0]
+    if (
+        has_coords
+        or node.op
+        in (
+            "cast",
+            "add",
+            "multiply",
+            "divide",
+            "scaled_bilinear",
+            "where",
+            "logical_and",
+            "logical_or",
+            "logical_not",
+            "floor",
+            "round",
+            *TRANSCENDENTALS,
+            *BINARY_TRANSCENDENTALS,
+            *COMPARISONS,
+        )
+        or (
+            node.op in ("slice", "broadcast", "transpose")
+            and (
+                (use_i32 and flat_expr in ("j", "uidx", "0u"))
+                or (not use_i32 and flat_expr in ("idx", "0LL"))
+            )
         )
     ):
         z_var = flat_expr
+        if node.op in (
+            "gather",
+            "indexed_gather",
+            "concat",
+            "scatter_add",
+            "runtime_indexed_select",
+        ):
+            tmp_counter[0] += 1
     else:
-        tid = tmp_counter[0]
         tmp_counter[0] += 1
         z_var = f"z_{tid}"
         preamble.append(f"const {idx_ty} {z_var} = static_cast<{idx_ty}>({flat_expr});")
 
-    def _rd(ch: int, f_expr: str) -> str:
+    def _rd(
+        ch: int,
+        f_expr: str,
+        ch_coords: typing.Sequence[str] | None = None,
+    ) -> str:
+        eff_hint: tuple[tuple[SymDim, ...], tuple[str, ...]] | None = None
+        if ch_coords is not None:
+            _, eff_ch = _local_eff_shape(
+                sym_shapes[ch], node_sym if node_var is not None else None
+            )
+            if len(ch_coords) == len(eff_ch):
+                eff_hint = (eff_ch, tuple(ch_coords))
+        elif has_coords:
+            _, eff_ch = _local_eff_shape(
+                sym_shapes[ch], node_sym if node_var is not None else None
+            )
+            if eff_ch == eff_shape:
+                eff_hint = coords_hint
         return _emit_device_read_expr(
             ch,
             f_expr,
@@ -588,6 +845,8 @@ def _emit_device_read_expr(
             lowp_is_bf16=lowp_is_bf16,
             allow_ldg=allow_ldg,
             force_i32=force_i32,
+            coords_hint=eff_hint,
+            transposed_ns_slots=transposed_ns_slots,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -599,11 +858,12 @@ def _emit_device_read_expr(
             _rd(args[0], z_var), plan.steps[args[0]].node.spec.dtype, dtype
         )
     if node.op == "transpose":
-        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        c = _all_coords(z_var)
         inv = [0] * len(a["axes"])
         for out_ax, in_ax in enumerate(a["axes"]):
             inv[in_ax] = out_ax
-        return _rd(args[0], _child_flat([c[pos] for pos in inv], args[0]))
+        tr_c = [c[pos] for pos in inv]
+        return _rd(args[0], _child_flat(tr_c, args[0]), ch_coords=tr_c)
     if node.op == "slice":
         ranges_s = a["ranges"]
         src_nd_shape = plan.steps[args[0]].node.spec.shape
@@ -779,7 +1039,8 @@ def _emit_device_read_expr(
             and _leading_sym_axis(sym_shapes[args[0]], node_sym) == 0
         )
         if (
-            slice_fast_lead_ok
+            not has_coords
+            and slice_fast_lead_ok
             and len(ranges_s) > lead_ax
             and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
             and all(
@@ -795,22 +1056,26 @@ def _emit_device_read_expr(
             ch_suf = "u" if ch_i32 else "LL"
             tail_e = _cuda_sym_expr(tail_s, sym_ids, use_i32=ch_i32)
             return _rd(args[0], f"(({start_l}{ch_suf} * ({tail_e})) + ({z_var}))")
-        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        c = _all_coords(z_var)
         src_c = [
             (
-                f"{int(start)}{suf}"
-                if c[ax] in ("0", "0LL")
-                else f"(({c[ax]}) + {int(start)}{suf})"
+                c[ax]
+                if int(start) == 0
+                else (
+                    f"{int(start)}{suf}"
+                    if c[ax] in ("0", "0u", "0LL")
+                    else f"(({c[ax]}) + {int(start)}{suf})"
+                )
             )
             for ax, (start, _) in enumerate(ranges_s)
         ]
-        return _rd(args[0], _child_flat(src_c, args[0]))
+        return _rd(args[0], _child_flat(src_c, args[0]), ch_coords=src_c)
     if node.op == "broadcast":
-        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        c = _all_coords(z_var)
         src_c = [c[ax] for ax in a["axes"]]
-        return _rd(args[0], _child_flat(src_c, args[0]))
+        return _rd(args[0], _child_flat(src_c, args[0]), ch_coords=src_c)
     if node.op in ("gather", "indexed_gather"):
-        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        c = _all_coords(z_var)
         ax_g = a["axis"]
         positions = a.get("positions", ())
         src_c = list(c)
@@ -825,9 +1090,14 @@ def _emit_device_read_expr(
                 f"const {idx_ty} {pos_v} = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const int64_t*>(static_arena + {t_off}ULL) + ({c[ax_g]})));"
             )
             src_c[ax_g] = pos_v
-        return _rd(args[0], _child_flat(src_c, args[0]))
+        return _rd(args[0], _child_flat(src_c, args[0]), ch_coords=src_c)
     if node.op == "concat":
-        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        c = _hoist_coord_exprs(
+            _all_coords(z_var),
+            idx_ty=idx_ty,
+            preamble=preamble,
+            tmp_counter=tmp_counter,
+        )
         ax_c = a["axis"]
         out_v = f"cc_{tid}"
         preamble.append(f"{ty} {out_v} = {_zero(dtype)};")
@@ -845,6 +1115,9 @@ def _emit_device_read_expr(
                 src_c = list(c)
                 src_c[ax_c] = (
                     f"(({c[ax_c]}) - {cursor_c}{suf})" if cursor_c else c[ax_c]
+                )
+                _, eff_ch_cc = _local_eff_shape(
+                    sym_shapes[ch], node_sym if node_var is not None else None
                 )
                 val_e = _emit_device_read_expr(
                     ch,
@@ -868,6 +1141,8 @@ def _emit_device_read_expr(
                     lowp_is_bf16=lowp_is_bf16,
                     allow_ldg=False,
                     force_i32=force_i32,
+                    coords_hint=(eff_ch_cc, tuple(src_c)),
+                    transposed_ns_slots=transposed_ns_slots,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -889,6 +1164,9 @@ def _emit_device_read_expr(
                 sub_pre = []
                 src_c = list(c)
                 src_c[ax_c] = f"(({c[ax_c]}) - {cur_v})"
+                _, eff_ch_cc = _local_eff_shape(
+                    sym_shapes[ch], node_sym if node_var is not None else None
+                )
                 val_e = _emit_device_read_expr(
                     ch,
                     _child_flat(src_c, ch),
@@ -911,6 +1189,8 @@ def _emit_device_read_expr(
                     lowp_is_bf16=lowp_is_bf16,
                     allow_ldg=False,
                     force_i32=force_i32,
+                    coords_hint=(eff_ch_cc, tuple(src_c)),
+                    transposed_ns_slots=transposed_ns_slots,
                     tmp_counter=tmp_counter,
                     preamble=sub_pre,
                 )
@@ -928,13 +1208,16 @@ def _emit_device_read_expr(
         if not positions:
             return _zero(dtype)
         start, stop = int(positions[0]), int(positions[0] + len(positions))
-        c = [_coord(ax, z_var) for ax in range(len(eff_shape))]
+        c = _all_coords(z_var)
         suf = "" if use_i32 else "LL"
         sc_t_v = f"sct_{tid}"
         sc_v = f"scv_{tid}"
         src_c = list(c)
         src_c[ax_s] = f"({sc_t_v} - {start}{suf})" if start else sc_t_v
         sub_pre = []
+        _, eff_ch_sc = _local_eff_shape(
+            sym_shapes[args[0]], node_sym if node_var is not None else None
+        )
         val_e = _emit_device_read_expr(
             args[0],
             _child_flat(src_c, args[0]),
@@ -956,6 +1239,9 @@ def _emit_device_read_expr(
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
             allow_ldg=False,
+            force_i32=force_i32,
+            coords_hint=(eff_ch_sc, tuple(src_c)),
+            transposed_ns_slots=transposed_ns_slots,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )
@@ -1216,6 +1502,8 @@ def _emit_step_compute_stmt(
     lowp_is_bf16: bool = False,
     mutable_static_steps: frozenset[int] = frozenset(),
     force_i32: bool = False,
+    coords_hint: tuple[tuple[SymDim, ...], tuple[str, ...]] | None = None,
+    transposed_ns_slots: typing.Mapping[int, tuple[int, SymDim]] | None = None,
     tmp_counter: list[int] | None = None,
 ) -> tuple[list[str], str]:
     """Emit statements + value expression for a single materialized step at ``local_idx_var``."""
@@ -1235,8 +1523,26 @@ def _emit_step_compute_stmt(
     preamble: list[str] = []
     if tmp_counter is None:
         tmp_counter = [0]
+    has_root_coords = coords_hint is not None and coords_hint[0] == eff_shape
 
-    def _rd(ch: int, f_expr: str) -> str:
+    def _rd(
+        ch: int,
+        f_expr: str,
+        ch_coords: typing.Sequence[str] | None = None,
+    ) -> str:
+        eff_hint: tuple[tuple[SymDim, ...], tuple[str, ...]] | None = None
+        if ch_coords is not None:
+            _, eff_ch = _local_eff_shape(
+                sym_shapes[ch], node_sym if node_var is not None else None
+            )
+            if len(ch_coords) == len(eff_ch):
+                eff_hint = (eff_ch, tuple(ch_coords))
+        elif has_root_coords:
+            _, eff_ch = _local_eff_shape(
+                sym_shapes[ch], node_sym if node_var is not None else None
+            )
+            if eff_ch == eff_shape:
+                eff_hint = coords_hint
         return _emit_device_read_expr(
             ch,
             f_expr,
@@ -1258,6 +1564,8 @@ def _emit_step_compute_stmt(
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
             force_i32=force_i32,
+            coords_hint=eff_hint,
+            transposed_ns_slots=transposed_ns_slots,
             tmp_counter=tmp_counter,
             preamble=preamble,
         )
@@ -1268,6 +1576,19 @@ def _emit_step_compute_stmt(
         )
         ch_i32 = force_i32 or (use_i32 and all(d.is_static for d in eff_ch))
         return _cuda_sym_flat(coords, eff_ch, sym_ids, use_i32=ch_i32)
+
+    def _root_coords() -> list[str]:
+        if has_root_coords:
+            assert coords_hint is not None
+            return list(coords_hint[1])
+        return _decompose_linear_coords(
+            local_idx_var,
+            eff_shape,
+            sym_ids,
+            use_i32=use_i32,
+            preamble=preamble,
+            tmp_counter=tmp_counter,
+        )
 
     if node.op in (
         "reshape",
@@ -1294,21 +1615,31 @@ def _emit_step_compute_stmt(
     ):
         # Reuse the exact expression emitter by temporarily treating this step as inline.
         # Build expression directly for non-virtual root:
-        c = [
-            _cuda_sym_coord(local_idx_var, eff_shape, ax, sym_ids, use_i32=use_i32)
-            for ax in range(len(eff_shape))
-        ]
         if node.op in ("reshape", "stop_gradient"):
-            val = _rd(args[0], local_idx_var)
+            ch_c_rs: tuple[str, ...] | None = None
+            if has_root_coords and node.op == "reshape":
+                assert coords_hint is not None
+                _, eff_cr = _local_eff_shape(
+                    sym_shapes[args[0]],
+                    node_sym if node_var is not None else None,
+                )
+                rs_h = _reshape_coords_hint(
+                    eff_shape, coords_hint[1], eff_cr, sym_ids, use_i32=use_i32
+                )
+                if rs_h is not None:
+                    ch_c_rs = rs_h[1]
+            val = _rd(args[0], local_idx_var, ch_coords=ch_c_rs)
         elif node.op == "cast":
             val = _cuda_cast(
                 _rd(args[0], local_idx_var), plan.steps[args[0]].node.spec.dtype, dtype
             )
         elif node.op == "transpose":
+            c = _root_coords()
             inv = [0] * len(a["axes"])
             for out_ax, in_ax in enumerate(a["axes"]):
                 inv[in_ax] = out_ax
-            val = _rd(args[0], _child_flat([c[pos] for pos in inv], args[0]))
+            tr_c = [c[pos] for pos in inv]
+            val = _rd(args[0], _child_flat(tr_c, args[0]), ch_coords=tr_c)
         elif node.op == "slice":
             ranges_s = a["ranges"]
             src_nd_shape = plan.steps[args[0]].node.spec.shape
@@ -1322,7 +1653,8 @@ def _emit_step_compute_stmt(
                 and _leading_sym_axis(sym_shapes[args[0]], node_sym) == 0
             )
             if (
-                slice_fast_lead_ok
+                not has_root_coords
+                and slice_fast_lead_ok
                 and len(ranges_s) > lead_ax
                 and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
                 and all(
@@ -1345,18 +1677,26 @@ def _emit_step_compute_stmt(
                         f"(({start_l}{ch_suf} * ({tail_e})) + ({local_idx_var}))",
                     )
             else:
+                c = _root_coords()
                 src_c = [
                     (
-                        f"{int(start)}{suf}"
-                        if c[ax] in ("0", "0LL")
-                        else f"(({c[ax]}) + {int(start)}{suf})"
+                        c[ax]
+                        if int(start) == 0
+                        else (
+                            f"{int(start)}{suf}"
+                            if c[ax] in ("0", "0u", "0LL")
+                            else f"(({c[ax]}) + {int(start)}{suf})"
+                        )
                     )
                     for ax, (start, _) in enumerate(ranges_s)
                 ]
-                val = _rd(args[0], _child_flat(src_c, args[0]))
+                val = _rd(args[0], _child_flat(src_c, args[0]), ch_coords=src_c)
         elif node.op == "broadcast":
-            val = _rd(args[0], _child_flat([c[ax] for ax in a["axes"]], args[0]))
+            c = _root_coords()
+            bc_c = [c[ax] for ax in a["axes"]]
+            val = _rd(args[0], _child_flat(bc_c, args[0]), ch_coords=bc_c)
         elif node.op in ("gather", "indexed_gather"):
+            c = _root_coords()
             ax_g = a["axis"]
             positions = a.get("positions", ())
             src_c = list(c)
@@ -1370,8 +1710,14 @@ def _emit_step_compute_stmt(
                     f"const {idx_ty} gp_root = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const int64_t*>(static_arena + {t_off}ULL) + ({c[ax_g]})));"
                 )
                 src_c[ax_g] = "gp_root"
-            val = _rd(args[0], _child_flat(src_c, args[0]))
+            val = _rd(args[0], _child_flat(src_c, args[0]), ch_coords=src_c)
         elif node.op == "concat":
+            c = _hoist_coord_exprs(
+                _root_coords(),
+                idx_ty=idx_ty,
+                preamble=preamble,
+                tmp_counter=tmp_counter,
+            )
             ax_c = a["axis"]
             preamble.append(f"{ty} cc_root = {_zero(dtype)};")
             if all(sym_shapes[ch][ax_c].is_static for ch in args):
@@ -1387,6 +1733,9 @@ def _emit_step_compute_stmt(
                     src_c = list(c)
                     src_c[ax_c] = (
                         f"(({c[ax_c]}) - {cursor_c}{suf})" if cursor_c else c[ax_c]
+                    )
+                    _, eff_ch_cc = _local_eff_shape(
+                        sym_shapes[ch], node_sym if node_var is not None else None
                     )
                     ve = _emit_device_read_expr(
                         ch,
@@ -1409,6 +1758,8 @@ def _emit_step_compute_stmt(
                         fp16_dyn_steps=fp16_dyn_steps,
                         lowp_is_bf16=lowp_is_bf16,
                         force_i32=force_i32,
+                        coords_hint=(eff_ch_cc, tuple(src_c)),
+                        transposed_ns_slots=transposed_ns_slots,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -1429,6 +1780,9 @@ def _emit_step_compute_stmt(
                     sub_pre = []
                     src_c = list(c)
                     src_c[ax_c] = f"(({c[ax_c]}) - cc_root_cur)"
+                    _, eff_ch_cc = _local_eff_shape(
+                        sym_shapes[ch], node_sym if node_var is not None else None
+                    )
                     ve = _emit_device_read_expr(
                         ch,
                         _child_flat(src_c, ch),
@@ -1450,6 +1804,8 @@ def _emit_step_compute_stmt(
                         fp16_dyn_steps=fp16_dyn_steps,
                         lowp_is_bf16=lowp_is_bf16,
                         force_i32=force_i32,
+                        coords_hint=(eff_ch_cc, tuple(src_c)),
+                        transposed_ns_slots=transposed_ns_slots,
                         tmp_counter=tmp_counter,
                         preamble=sub_pre,
                     )
@@ -1560,6 +1916,7 @@ def _emit_step_compute_stmt(
         elif node.op == "where":
             val = f"(({_rd(args[0], local_idx_var)}) ? ({_rd(args[1], local_idx_var)}) : ({_rd(args[2], local_idx_var)}))"
         else:  # runtime_indexed_select
+            c = _root_coords()
             child, maps = args[0], args[1:]
             src_s = sym_shapes[child]
             selected: dict[int, str] = {}
@@ -1648,10 +2005,7 @@ def _emit_step_compute_stmt(
         val = _cse_ldg_expr(val, preamble, tmp_counter)
         return preamble, val
 
-    c = [
-        _cuda_sym_coord(local_idx_var, eff_shape, ax, sym_ids, use_i32=use_i32)
-        for ax in range(len(eff_shape))
-    ]
+    c = _root_coords()
 
     if node.op == "cubic_spline_1d":
         x_step, c_step = args[0], args[1]
@@ -1752,6 +2106,16 @@ def _emit_step_compute_stmt(
         positions = a["positions"]
         if not positions:
             return preamble, _zero(dtype)
+        c = _hoist_coord_exprs(
+            c,
+            idx_ty=idx_ty,
+            preamble=preamble,
+            tmp_counter=tmp_counter,
+            skip_axes=frozenset((ax_s,)),
+        )
+        _, eff_ch_sc = _local_eff_shape(
+            sym_shapes[child], node_sym if node_var is not None else None
+        )
         if positions == tuple(range(positions[0], positions[0] + len(positions))):
             start, stop = int(positions[0]), int(positions[0] + len(positions))
             src_c = list(c)
@@ -1778,6 +2142,8 @@ def _emit_step_compute_stmt(
                 fp16_dyn_steps=fp16_dyn_steps,
                 lowp_is_bf16=lowp_is_bf16,
                 force_i32=force_i32,
+                coords_hint=(eff_ch_sc, tuple(src_c)),
+                transposed_ns_slots=transposed_ns_slots,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1825,6 +2191,8 @@ def _emit_step_compute_stmt(
                 fp16_dyn_steps=fp16_dyn_steps,
                 lowp_is_bf16=lowp_is_bf16,
                 force_i32=force_i32,
+                coords_hint=(eff_ch_sc, tuple(src_c)),
+                transposed_ns_slots=transposed_ns_slots,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1877,6 +2245,8 @@ def _emit_step_compute_stmt(
                 fp16_dyn_steps=fp16_dyn_steps,
                 lowp_is_bf16=lowp_is_bf16,
                 force_i32=force_i32,
+                coords_hint=(eff_ch_sc, tuple(src_c)),
+                transposed_ns_slots=transposed_ns_slots,
                 tmp_counter=tmp_counter,
                 preamble=sub_pre,
             )
@@ -1931,6 +2301,8 @@ def _emit_step_compute_stmt(
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
             force_i32=force_i32,
+            coords_hint=(eff_ch_sc, tuple(src_c)),
+            transposed_ns_slots=transposed_ns_slots,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )
@@ -1962,6 +2334,9 @@ def _emit_step_compute_stmt(
         red_set = set(red_axes)
         red_shape = tuple(eff_src[ax] for ax in red_axes)
         red_dim = _sym_product(red_shape)
+        c = _hoist_coord_exprs(
+            c, idx_ty=idx_ty, preamble=preamble, tmp_counter=tmp_counter
+        )
         red_coords = [
             _cuda_sym_coord("red_r", red_shape, ax, sym_ids, use_i32=use_i32)
             for ax in range(len(red_shape))
@@ -1997,6 +2372,8 @@ def _emit_step_compute_stmt(
             fp16_dyn_steps=fp16_dyn_steps,
             lowp_is_bf16=lowp_is_bf16,
             force_i32=force_i32,
+            coords_hint=(eff_src, tuple(src_c)),
+            transposed_ns_slots=transposed_ns_slots,
             tmp_counter=tmp_counter,
             preamble=sub_pre,
         )

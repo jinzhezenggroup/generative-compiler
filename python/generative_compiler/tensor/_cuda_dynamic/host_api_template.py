@@ -37,6 +37,11 @@ def render_cuda_dynamic_source(
     mlp_scratch_code: str,
     auto_csr_scratch_code: str = "",
     auto_csr_eval_code: str = "",
+    tcsr_ctx_fields: str = "",
+    tcsr_prepare_decls: str = "",
+    tcsr_scratch_code: str = "",
+    tcsr_commit_code: str = "",
+    tcsr_eval_code: str = "",
     chunk_scratch_code: str = "",
     chunk_upload_code: str = "",
     band_scratch_code: str = "",
@@ -359,7 +364,7 @@ struct {prefix}CudaContext {{
   size_t mlp_scratch_offset = 0;
   size_t auto_csr_offset = 0;
   size_t auto_csr_blk_offset = 0;
-  size_t chunk_offsets_arena_off = 0;
+{tcsr_ctx_fields}  size_t chunk_offsets_arena_off = 0;
   int64_t chunk_prepared_extent = -1;
   std::vector<size_t> host_chunk_offsets;
   size_t band_staging_offset = 0;
@@ -563,13 +568,14 @@ static int {prefix}cuda_prepare(
   size_t next_mlp_scratch_offset = 0;
   size_t next_auto_csr_offset = 0;
   size_t next_auto_csr_blk_offset = 0;
-  size_t next_chunk_offsets_arena_off = 0;
+{tcsr_prepare_decls}  size_t next_chunk_offsets_arena_off = 0;
   std::vector<size_t> next_host_chunk_offsets;
   size_t next_band_staging_offset = 0;
   std::vector<size_t> next_host_band_staged_offsets;
 {fp16_scratch_code}
 {mlp_scratch_code}
 {auto_csr_scratch_code}
+{tcsr_scratch_code}
 {chunk_scratch_code}
 {band_scratch_code}
   if (enforce_budget && peak > max_workspace_bytes) {{
@@ -590,6 +596,7 @@ static int {prefix}cuda_prepare(
   }}
   size_t prev_offs[{max(1, len(dyn_slot_specs))}];
   std::memcpy(prev_offs, ctx->dyn_offsets, sizeof(prev_offs));
+{tcsr_commit_code}
   std::memcpy(ctx->sym_extents, next_extents, sizeof(next_extents));
   std::memcpy(ctx->dyn_offsets, next_offs, sizeof(next_offs));
   std::memcpy(ctx->dyn_nbytes, next_nbytes, sizeof(next_nbytes));
@@ -719,6 +726,7 @@ static int {prefix}cuda_eval({prefix}CudaContext* ctx, cudaStream_t stream, bool
     {prefix}cuda_topo_eval(ctx, stream);
   }}
 {auto_csr_eval_code}
+{tcsr_eval_code}
   cublasSetStream(ctx->cublas, stream);
 {chr(10).join(final_eval_stmts)}
   return 0;

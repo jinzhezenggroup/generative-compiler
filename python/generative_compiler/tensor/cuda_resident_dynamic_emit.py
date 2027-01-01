@@ -42,6 +42,11 @@ import re
 import typing
 from fractions import Fraction
 
+from ._cuda_dynamic.auto_transpose_csr import (
+    emit_auto_transpose_csr_infra,
+    emit_tcsr_rscatter_kernels_and_launch,
+    select_auto_transpose_csr_maps,
+)
 from ._cuda_dynamic.dynk_dual_sum import (
     emit_dynk_gemm_tn_64x64_sum2,
     emit_dynk_gemm_tn_narrow_sum2,
@@ -84,6 +89,11 @@ from ._cuda_dynamic.run_grouped_mma import (
     RunGroupedSimtFp32Budget,
     emit_run_grouped_mma_helpers,
     emit_run_grouped_simt_fp32_helpers,
+)
+from ._cuda_dynamic.sparse_static_gemm import (
+    SparseStaticGemmBudget,
+    emit_sparse_static_gemm_kernels_and_launch,
+    match_sparse_static_gemms,
 )
 from ._cuda_dynamic.tile_gemm_fusion import (
     TileCrossGemmRegion,
@@ -2613,13 +2623,51 @@ def emit_cuda_resident_dynamic_source(
         force_materialize_steps.update(rc_moment_match.force_materialize)
         csr_absorbed = csr_absorbed | rc_moment_absorbed
 
+    # 1e. Detect sparse static-weight 2D contractions (e.g. `(S, K) @ W(K, N)`
+    #     or `(K, S)^T @ W(K, N)` where immutable static weight `W` has low
+    #     nonzero density) BEFORE cuBLAS GEMM and NodeLocal planning, fusing
+    #     single-use transpose/multiply input producers and storing `(N, S)`
+    #     directly when all downstream consumers are transposed `step_gen`s.
+    _early_consumers: list[list[int]] = [[] for _ in range(len(plan.steps))]
+    for _ec_i, _ec_st in enumerate(plan.steps):
+        for _ec_ch in _ec_st.inputs:
+            _early_consumers[_ec_ch].append(_ec_i)
+    for _ec_o in output_step_set:
+        _early_consumers[_ec_o].append(-1)
+    sparse_gemm_budget = SparseStaticGemmBudget.from_target(plan.target)
+    sparse_gemm_specs, sparse_gemm_absorbed, transposed_ns_slots = (
+        match_sparse_static_gemms(
+            plan,
+            sym_shapes,
+            static_const_values=static_const_values,
+            weight_feeds=weight_feeds,
+            is_immutable_static=_is_immutable_load_time_static,
+            all_consumers=_early_consumers,
+            output_step_set=output_step_set,
+            csr_absorbed=csr_absorbed,
+            uniform_constants=uniform_constants,
+            node_invariant_widths=node_invariant_widths,
+            use_lowp_gemm=use_lowp_gemm,
+            budget=sparse_gemm_budget,
+        )
+    )
+    if sparse_gemm_absorbed:
+        csr_absorbed = csr_absorbed | sparse_gemm_absorbed
+    sparse_gemm_val_offsets: dict[int, int] = {}
+    for _sg_i, _sg_spec in sorted(sparse_gemm_specs.items()):
+        static_arena_bytes = (static_arena_bytes + 15) & ~15
+        sparse_gemm_val_offsets[_sg_i] = static_arena_bytes
+        static_arena_bytes += _sg_spec.packed_floats * 4
+    static_arena_bytes = (static_arena_bytes + 15) & ~15
+
     # 2. Identify large cuBLAS GEMMs and row-wise (N, W) @ (W,) -> (N,) dot-product
     #    einsums BEFORE node-local region planning so forward/backward vec_ew steps
     #    spanning a row_dot can fuse into ONE single warp-coalesced float4 kernel!
     gemm_steps = frozenset(
         i
         for i in range(len(plan.steps))
-        if _is_cublas_gemm_step(
+        if i not in sparse_gemm_specs
+        and _is_cublas_gemm_step(
             plan,
             i,
             sym_shapes,
@@ -2631,7 +2679,7 @@ def emit_cuda_resident_dynamic_source(
     broadcast_batched_gemms: dict[int, _BroadcastBatchedGemm] = {}
     run_grouped_gemms: dict[int, _RunGroupedBatchedGemm] = {}
     for i in range(len(plan.steps)):
-        if i in gemm_steps:
+        if i in gemm_steps or i in sparse_gemm_specs:
             continue
         bbg = _match_broadcast_batched_gemm(
             plan,
@@ -2655,7 +2703,10 @@ def emit_cuda_resident_dynamic_source(
         if rgg is not None:
             run_grouped_gemms[i] = rgg
     all_gemm_steps = (
-        gemm_steps | frozenset(broadcast_batched_gemms) | frozenset(run_grouped_gemms)
+        gemm_steps
+        | frozenset(sparse_gemm_specs)
+        | frozenset(broadcast_batched_gemms)
+        | frozenset(run_grouped_gemms)
     )
 
     row_dot_info: dict[int, tuple[int, int, int, float]] = {}
@@ -7372,6 +7423,12 @@ def emit_cuda_resident_dynamic_source(
         else:
             slot_first[i] = i
             slot_last[i] = int(step.last_use)
+
+    for _sg_i, _sg_spec in sparse_gemm_specs.items():
+        if _sg_spec.x_step in slot_last:
+            slot_last[_sg_spec.x_step] = max(slot_last[_sg_spec.x_step], _sg_i)
+        if _sg_spec.x_mul_step is not None and _sg_spec.x_mul_step in slot_last:
+            slot_last[_sg_spec.x_mul_step] = max(slot_last[_sg_spec.x_mul_step], _sg_i)
 
     # Resolve dynamic-to-dynamic and load-time-static identity copies.
     for i, step in enumerate(plan.steps):
@@ -15903,8 +15960,58 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
         last_fp16_scratch_step = step_id
         last_fp16_scratch_op = producer_op if step_id is not None else None
 
+    _sorted_dst_idx_steps = frozenset(
+        inp_i
+        for inp_i in plan.inputs
+        if plan.steps[inp_i].node.attrs.get("name") == "dst_idx"
+    )
+    tcsr_maps, tcsr_step_map = select_auto_transpose_csr_maps(
+        plan,
+        sym_shapes,
+        sym_ids,
+        dyn_slot_id,
+        excluded_steps=(
+            csr_absorbed
+            | nl_scatter_absorbed
+            | frozenset(step_to_region)
+            | mlp_absorbed
+            | tile_gemm_absorbed
+        ),
+        excluded_idx_steps=_sorted_dst_idx_steps,
+    )
+
     emitted_tile_gemm_ids: set[int] = set()
     for i, step in enumerate(plan.steps):
+        if i in sparse_gemm_specs:
+            _sg_spec = sparse_gemm_specs[i]
+            _sg_defs, _sg_load, _sg_eval = emit_sparse_static_gemm_kernels_and_launch(
+                _sg_spec,
+                prefix=prefix,
+                sym_ids=sym_ids,
+                dyn_slot_id=dyn_slot_id,
+                static_offsets=static_offsets,
+                fp16_dyn_steps=fp16_dyn_steps,
+                use_bf16_gemm=use_bf16_gemm,
+                sp_val_arena_off=sparse_gemm_val_offsets[i],
+            )
+            kernel_defs.append(_sg_defs)
+            load_time_stmts.append(_sg_load)
+            _sg_reads: list[typing.Any] = [dyn_slot_id[_sg_spec.x_step]]
+            if _sg_spec.x_mul_step is not None:
+                _sg_reads.append(dyn_slot_id[_sg_spec.x_mul_step])
+            _sg_chunk_ok = (not _sg_spec.x_is_ks) and (not _sg_spec.store_as_ns)
+            _add_eval(
+                _sg_eval,
+                i,
+                i,
+                (dyn_slot_id[i],),
+                tuple(_sg_reads),
+                force_lane0=False,
+                cost=2,
+                chunk_sym=_sg_spec.sym if _sg_chunk_ok else None,
+                chunk_kind="normal" if _sg_chunk_ok else "none",
+            )
+            continue
         if i not in tile_gemm_by_anchor and (
             (step.virtual and i not in force_materialize_steps)
             or i in uniform_constants
@@ -15916,6 +16023,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
             or i in interleaved_batched_elided
             or i in shared_a_b2_elided
             or i in nl_scatter_absorbed
+            or i in sparse_gemm_absorbed
             or i in identity_copy_alias
             or i in static_identity_alias
             or i in folded_stranded_steps
@@ -20691,6 +20799,159 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                         *_static_read_keys(dep_roots),
                     }
                 )
+                sc_chunk_ok2 = (
+                    src_total.sym is not None and dst_total.sym != src_total.sym
+                )
+                sc2_dst_only_n, sc2_non_dst_n = _classify_step_node_reads(
+                    (i, *dep_roots)
+                )
+                if (
+                    i in tcsr_step_map
+                    and (not is_max)
+                    and (not use_smem_small_table_sc)
+                ):
+                    tmap_i = tcsr_step_map[i]
+                    w_tc = int(src_total.factor)
+                    pre_tc_val: list[str] = []
+                    tmp_tc = [0]
+                    val_tc = _emit_device_read_expr(
+                        src_step,
+                        "idx",
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=None,
+                        node_var=None,
+                        node_sym=None,
+                        node_invariant_widths=node_invariant_widths,
+                        fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                        lowp_is_bf16=use_bf16_gemm,
+                        transposed_ns_slots=transposed_ns_slots,
+                        tmp_counter=tmp_tc,
+                        preamble=pre_tc_val,
+                    )
+                    src_tc_base = src_step
+                    while (
+                        plan.steps[src_tc_base].virtual
+                        and plan.steps[src_tc_base].node.op
+                        in ("reshape", "stop_gradient")
+                        and len(plan.steps[src_tc_base].inputs) == 1
+                    ):
+                        src_tc_base = plan.steps[src_tc_base].inputs[0]
+                    src_tc_flat_ok = (
+                        dtype == "float32"
+                        and (not plan.steps[src_tc_base].virtual)
+                        and (src_tc_base in dyn_slot_id)
+                        and (plan.steps[src_tc_base].node.spec.dtype == "float32")
+                        and (_sym_product(sym_shapes[src_tc_base]) == src_total)
+                    )
+                    hoisted_tc_concat: list[tuple[int, int, str, int, bool]] | None = (
+                        None
+                    )
+                    src_nd_tc = plan.steps[src_step].node
+                    if (
+                        src_nd_tc.op == "concat"
+                        and len(sym_shapes[src_step]) == 2
+                        and int(src_nd_tc.attrs.get("axis", -1)) in (1, -1)
+                    ):
+                        tc_branches: list[tuple[int, int, str, int, bool]] = []
+                        tc_off = 0
+                        tc_ok = True
+                        for ch_c in plan.steps[src_step].inputs:
+                            ch_b = ch_c
+                            while (
+                                plan.steps[ch_b].virtual
+                                and plan.steps[ch_b].node.op
+                                in ("reshape", "stop_gradient")
+                                and len(plan.steps[ch_b].inputs) == 1
+                            ):
+                                ch_b = plan.steps[ch_b].inputs[0]
+                            ch_s = sym_shapes[ch_c]
+                            if (
+                                ch_b not in dyn_slot_id
+                                or plan.steps[ch_b].virtual
+                                or len(ch_s) not in (1, 2)
+                                or plan.steps[ch_b].node.spec.dtype != dtype
+                                or _sym_product(sym_shapes[ch_b]) != _sym_product(ch_s)
+                            ):
+                                tc_ok = False
+                                break
+                            ch_w = 1 if len(ch_s) == 1 else int(ch_s[1].factor)
+                            if ch_w <= 0:
+                                tc_ok = False
+                                break
+                            tc_branches.append(
+                                (
+                                    tc_off,
+                                    tc_off + ch_w,
+                                    f"dyn_off_{dyn_slot_id[ch_b]}",
+                                    ch_w,
+                                    (ch_b in fp16_dyn_steps) and (dtype == "float32"),
+                                )
+                            )
+                            tc_off += ch_w
+                        if tc_ok and tc_off == w_tc and tc_branches:
+                            hoisted_tc_concat = tc_branches
+                    (
+                        tc_defs,
+                        tc_full_stmt,
+                        tc_pre_zero,
+                        tc_chunk_stmt,
+                        tc_mode2_stmt,
+                    ) = emit_tcsr_rscatter_kernels_and_launch(
+                        step_idx=i,
+                        tmap=tmap_i,
+                        w_sc=w_tc,
+                        dtype=dtype,
+                        ty=ty,
+                        zero_lit=_zero(dtype),
+                        kname=kname,
+                        seg_kname=seg_kname,
+                        can_seg_rscatter=can_seg_rscatter,
+                        seg_launch_code=seg_launch_code,
+                        dst_ptr_dev=dst_ptr_dev,
+                        dst_ptr_host=dst_ptr_host,
+                        dst_cnt_expr=dst_cnt_expr,
+                        src_cnt_expr=src_cnt_expr,
+                        sl_params=sl_params,
+                        sl_args=sl_args,
+                        sym_params=sym_params,
+                        sym_args=sym_args,
+                        pre_csr_val=pre_tc_val,
+                        val_csr=val_tc,
+                        src_csr_base=src_tc_base,
+                        src_csr_flat_ok=src_tc_flat_ok,
+                        hoisted_concat_branches=hoisted_tc_concat,
+                        dyn_slot_id=dyn_slot_id,
+                        fp16_dyn_steps=fp16_dyn_steps,
+                        use_bf16_gemm=use_bf16_gemm,
+                        prefix=prefix,
+                        sc_chunk_ok=sc_chunk_ok2,
+                        init_launch=init_launch,
+                        auto_zero_prefix=prefix,
+                    )
+                    kernel_defs.extend(tc_defs)
+                    _add_eval(
+                        tc_full_stmt,
+                        i,
+                        i,
+                        sc_w,
+                        sc_r,
+                        force_lane0=(i not in dyn_slot_id),
+                        chunk_sym=src_total.sym if sc_chunk_ok2 else None,
+                        chunk_kind="accum" if sc_chunk_ok2 else "none",
+                        pre_zero_stmt=tc_pre_zero,
+                        chunk_stmt=tc_chunk_stmt,
+                        mode2_chunk_stmt=tc_mode2_stmt,
+                        reads_dst_only_node_slots=sc2_dst_only_n,
+                        reads_non_dst_node_slots=sc2_non_dst_n,
+                    )
+                    continue
                 if use_smem_small_table_sc:
                     sc_launch_code = f"""      int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
       if (blks > 256) blks = 256;
@@ -20700,9 +20961,6 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                 else:
                     sc_launch_code = f"""      const int blks = static_cast<int>((src_cnt + 255LL) / 256LL);
       {kname}<<<blks, 256, 0, stream>>>(src_cnt, nullptr, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});"""
-                sc_chunk_ok2 = (
-                    src_total.sym is not None and dst_total.sym != src_total.sym
-                )
                 sc_pre_zero2 = (
                     f"  {{\n    const int64_t dst_cnt = {dst_cnt_expr};\n"
                     f"    if (dst_cnt > 0) {{\n      {init_launch}\n    }}\n  }}"
@@ -20715,9 +20973,6 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                     f"    if (src_cnt > 0 && dst_cnt > 0) {{\n{sc_launch_code}\n    }}\n  }}"
                     if sc_chunk_ok2
                     else ""
-                )
-                sc2_dst_only_n, sc2_non_dst_n = _classify_step_node_reads(
-                    (i, *dep_roots)
                 )
                 sc_mode2_body2 = sc_chunk_body2
                 if sc_chunk_ok2 and can_seg_rscatter:
@@ -21447,6 +21702,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
             node_invariant_widths=node_invariant_widths,
             fp16_dyn_steps=frozenset(fp16_dyn_steps),
             lowp_is_bf16=use_bf16_gemm,
+            transposed_ns_slots=transposed_ns_slots,
         )
         kname = f"{prefix}step_{i}_gen"
 
@@ -21594,12 +21850,57 @@ __global__ void __launch_bounds__(256) {kname_e}(
                             i32_guard_terms.append(term_c)
                 if not can_i32_gen:
                     break
+        # 2D prefix grid lowering for `(*static_prefix, SymDim(S, 1), *static_tail)`
+        # kernels (`2 <= P <= 65535`): maps `blockIdx.y` to the static prefix `P`
+        # and `blockIdx.x` to `S * T` (vectorized float4/uint2 when `T % 4 == 0`),
+        # eliminating every runtime integer division/modulo by `T * S` and giving
+        # warp-uniform static prefix coordinates with 100% coalesced stores.
+        _sh_g = sym_shapes[i]
+        _g_sym_axes = [ax for ax, d in enumerate(_sh_g) if d.sym is not None]
+        _g_sym_ax = (
+            _g_sym_axes[0]
+            if (
+                len(_g_sym_axes) == 1
+                and _g_sym_axes[0] >= 1
+                and int(_sh_g[_g_sym_axes[0]].factor) == 1
+            )
+            else -1
+        )
+        _trailing_sym_2d_p = (
+            math.prod(int(d.factor) for d in _sh_g[:_g_sym_ax]) if _g_sym_ax >= 1 else 0
+        )
+        _trailing_sym_2d_t = (
+            math.prod(int(d.factor) for d in _sh_g[_g_sym_ax + 1 :])
+            if _g_sym_ax >= 1
+            else 0
+        )
+        can_trailing_sym_2d_gen = (
+            not can_row_decomp
+            and not is_node_inv
+            and is_dynamic_step[i]
+            and _g_sym_ax >= 1
+            and 2 <= _trailing_sym_2d_p <= 65535
+            and step.node.op
+            not in (
+                "runtime_indexed_select",
+                "runtime_indexed_scatter_add",
+                "runtime_indexed_max",
+            )
+        )
+        can_2d_vec4_gen = (
+            can_trailing_sym_2d_gen
+            and _trailing_sym_2d_t >= 4
+            and (_trailing_sym_2d_t % 4) == 0
+            and i in dyn_slot_id
+            and dtype == "float32"
+        )
         # Vectorize wide dynamic float32 / lowp step_gen kernels (4 contiguous
         # elements per thread -> uint2 for BF16/FP16, float4 for FP32) whenever
         # the static factor is >= 32 and a multiple of 4, cutting thread count,
         # index arithmetic, and store instructions by 4x.
         can_vec4_gen = (
-            i in dyn_slot_id
+            not can_trailing_sym_2d_gen
+            and i in dyn_slot_id
             and dtype == "float32"
             and (can_row_decomp or can_i32_gen)
             and int(total_sym.factor) >= 32
@@ -21724,7 +22025,377 @@ __global__ void __launch_bounds__(256) {kname_e}(
                             _sc_col_off,
                             i in fp16_dyn_steps,
                         )
-        if _vec4_zpad_scatter is not None:
+        if can_trailing_sym_2d_gen:
+            _ts_sym = _sh_g[_g_sym_ax].sym
+            assert _ts_sym is not None
+            _ts_sid = sym_ids[_ts_sym]
+            _pref_sh = _sh_g[:_g_sym_ax]
+            _tail_sh = _sh_g[_g_sym_ax + 1 :]
+            _pref_decls_32: list[str] = []
+            _pref_coords_32: list[str] = []
+            _pref_decls_64: list[str] = []
+            _pref_coords_64: list[str] = []
+            if len(_pref_sh) == 1:
+                _pref_coords_32.append("p_idx")
+                _pref_coords_64.append("p_idx64")
+            else:
+                for _pax in range(len(_pref_sh)):
+                    _pc32 = _cuda_sym_coord(
+                        "p_idx", _pref_sh, _pax, sym_ids, use_i32=True
+                    )
+                    _pref_decls_32.append(
+                        f"    const unsigned int p_c{_pax} = static_cast<unsigned int>({_pc32});"
+                    )
+                    _pref_coords_32.append(f"p_c{_pax}")
+                    _pref_decls_64.append(
+                        f"    const int64_t p_c64_{_pax} = static_cast<int64_t>({_pc32});"
+                    )
+                    _pref_coords_64.append(f"p_c64_{_pax}")
+
+            if _trailing_sym_2d_t == 1:
+                # Trailing symbolic axis `(*P, S)`: 1D thread index along `S`.
+                pre_ts64, val_ts64 = _emit_step_compute_stmt(
+                    i,
+                    "idx",
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=None,
+                    node_var=None,
+                    node_sym=None,
+                    node_invariant_widths=node_invariant_widths,
+                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                    lowp_is_bf16=use_bf16_gemm,
+                    force_i32=False,
+                    coords_hint=(_sh_g, (*_pref_coords_64, "e_idx")),
+                    transposed_ns_slots=transposed_ns_slots,
+                )
+                out_store_ts64 = _format_gen_store(val_ts64)
+                if can_i32_gen:
+                    pre_ts32, val_ts32 = _emit_step_compute_stmt(
+                        i,
+                        "uidx",
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=None,
+                        node_var=None,
+                        node_sym=None,
+                        node_invariant_widths=node_invariant_widths,
+                        fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                        lowp_is_bf16=use_bf16_gemm,
+                        force_i32=True,
+                        coords_hint=(_sh_g, (*_pref_coords_32, "ue_idx")),
+                        transposed_ns_slots=transposed_ns_slots,
+                    )
+                    out_store_ts32 = _format_gen_store(val_ts32)
+                    guard_expr = " && ".join(i32_guard_terms)
+                    body_ts = (
+                        f"  const int64_t e_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                        f"  if (e_idx >= sym{_ts_sid}) return;\n"
+                        f"  const unsigned int p_idx = static_cast<unsigned int>(blockIdx.y);\n"
+                        f"  const int64_t p_idx64 = static_cast<int64_t>(p_idx);\n"
+                        f"  const int64_t idx = p_idx64 * sym{_ts_sid} + e_idx;\n"
+                        f"  if ({guard_expr}) {{\n"
+                        f"    const unsigned int ue_idx = static_cast<unsigned int>(e_idx);\n"
+                        f"    const unsigned int uidx = static_cast<unsigned int>(idx);\n"
+                        + ("\n".join(_pref_decls_32) + "\n" if _pref_decls_32 else "")
+                        + f"    {chr(10).join('    ' + p for p in pre_ts32)}\n"
+                        + f"    {out_store_ts32}\n"
+                        + "  } else {\n"
+                        + ("\n".join(_pref_decls_64) + "\n" if _pref_decls_64 else "")
+                        + f"    {chr(10).join('    ' + p for p in pre_ts64)}\n"
+                        + f"    {out_store_ts64}\n"
+                        + "  }"
+                    )
+                else:
+                    body_ts = (
+                        f"  const int64_t e_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                        f"  if (e_idx >= sym{_ts_sid}) return;\n"
+                        f"  const unsigned int p_idx = static_cast<unsigned int>(blockIdx.y);\n"
+                        f"  const int64_t p_idx64 = static_cast<int64_t>(p_idx);\n"
+                        f"  const int64_t idx = p_idx64 * sym{_ts_sid} + e_idx;\n"
+                        + ("\n".join(_pref_decls_64) + "\n" if _pref_decls_64 else "")
+                        + f"  {chr(10).join('  ' + p for p in pre_ts64)}\n"
+                        + f"  {out_store_ts64}"
+                    )
+            else:
+                # Middle symbolic axis `(*P, S, *T)` with static tail `T >= 2`:
+                # `blockIdx.y = p_idx`, `blockIdx.x` covers `S * T` (vectorized 4x
+                # when `T % 4 == 0`), so dividing by compile-time constant `T`
+                # recovers `s_coord` and `tail_coords` with ZERO divisions by `sym`.
+                _t2d = _trailing_sym_2d_t
+                _tail_decls_32: list[str] = []
+                _tail_coords_32: list[str] = []
+                _tail_decls_64: list[str] = []
+                _tail_coords_64: list[str] = []
+                if len(_tail_sh) == 1:
+                    _tail_coords_32.append("ut_lin")
+                    _tail_coords_64.append("t_lin64")
+                else:
+                    for _tax in range(len(_tail_sh)):
+                        _tc32 = _cuda_sym_coord(
+                            "ut_lin", _tail_sh, _tax, sym_ids, use_i32=True
+                        )
+                        _tail_decls_32.append(
+                            f"      const unsigned int t_c{_tax} = static_cast<unsigned int>({_tc32});"
+                        )
+                        _tail_coords_32.append(f"t_c{_tax}")
+                        _tc64 = _cuda_sym_coord(
+                            "t_lin64", _tail_sh, _tax, sym_ids, use_i32=False
+                        )
+                        _tail_decls_64.append(
+                            f"      const int64_t t_c64_{_tax} = static_cast<int64_t>({_tc64});"
+                        )
+                        _tail_coords_64.append(f"t_c64_{_tax}")
+                pre_mt64, val_mt64 = _emit_step_compute_stmt(
+                    i,
+                    "idx",
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    sym_ids=sym_ids,
+                    uniform_constants=uniform_constants,
+                    static_offsets=static_offsets,
+                    table_offsets=table_offsets,
+                    mutable_static_steps=mutable_static_steps,
+                    dyn_slot_id=dyn_slot_id,
+                    smem_offsets=None,
+                    node_var=None,
+                    node_sym=None,
+                    node_invariant_widths=node_invariant_widths,
+                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                    lowp_is_bf16=use_bf16_gemm,
+                    force_i32=False,
+                    coords_hint=(
+                        _sh_g,
+                        (*_pref_coords_64, "s_idx64", *_tail_coords_64),
+                    ),
+                    transposed_ns_slots=transposed_ns_slots,
+                )
+                pre_mt32, val_mt32 = (
+                    _emit_step_compute_stmt(
+                        i,
+                        "uidx",
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        smem_offsets=None,
+                        node_var=None,
+                        node_sym=None,
+                        node_invariant_widths=node_invariant_widths,
+                        fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                        lowp_is_bf16=use_bf16_gemm,
+                        force_i32=True,
+                        coords_hint=(
+                            _sh_g,
+                            (*_pref_coords_32, "us_idx", *_tail_coords_32),
+                        ),
+                        transposed_ns_slots=transposed_ns_slots,
+                    )
+                    if can_i32_gen
+                    else ([], "")
+                )
+                if can_2d_vec4_gen:
+                    _sl_2d = dyn_slot_id[i]
+                    if i in fp16_dyn_steps:
+                        _lp_p2 = (
+                            "__floats2bfloat162_rn"
+                            if use_bf16_gemm
+                            else "__floats2half2_rn"
+                        )
+                        _lp_t2 = "__nv_bfloat162" if use_bf16_gemm else "__half2"
+                        _v4_st_2d = (
+                            f"  {{\n"
+                            f"    const {_lp_t2} h01 = {_lp_p2}(out_v[0], out_v[1]);\n"
+                            f"    const {_lp_t2} h23 = {_lp_p2}(out_v[2], out_v[3]);\n"
+                            f"    *reinterpret_cast<uint2*>(reinterpret_cast<{lowp_ty}*>(dyn_arena + dyn_off_{_sl_2d}) + idx4) = "
+                            f"make_uint2(*reinterpret_cast<const unsigned int*>(&h01), *reinterpret_cast<const unsigned int*>(&h23));\n"
+                            f"  }}"
+                        )
+                    else:
+                        _v4_st_2d = (
+                            f"  *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{_sl_2d}) + idx4) = "
+                            f"make_float4(out_v[0], out_v[1], out_v[2], out_v[3]);"
+                        )
+                    _st_lim = f"(sym{_ts_sid} * {_t2d}LL)"
+                    if can_i32_gen:
+                        guard_expr = " && ".join(i32_guard_terms)
+                        body_ts = (
+                            f"  const int64_t st_idx4 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4LL;\n"
+                            f"  const int64_t st_lim = {_st_lim};\n"
+                            f"  if (st_idx4 >= st_lim) return;\n"
+                            f"  const unsigned int p_idx = static_cast<unsigned int>(blockIdx.y);\n"
+                            f"  const int64_t p_idx64 = static_cast<int64_t>(p_idx);\n"
+                            f"  const int64_t idx4 = p_idx64 * st_lim + st_idx4;\n"
+                            f"  const int64_t s_idx64 = st_idx4 / {_t2d}LL;\n"
+                            f"  const int64_t t_base64 = st_idx4 - s_idx64 * {_t2d}LL;\n"
+                            f"  float out_v[4];\n"
+                            f"  if ({guard_expr}) {{\n"
+                            f"    const unsigned int us_idx = static_cast<unsigned int>(s_idx64);\n"
+                            f"    const unsigned int ut_base = static_cast<unsigned int>(t_base64);\n"
+                            f"    const unsigned int uidx4 = static_cast<unsigned int>(idx4);\n"
+                            + (
+                                "\n".join(_pref_decls_32) + "\n"
+                                if _pref_decls_32
+                                else ""
+                            )
+                            + "#pragma unroll\n"
+                            + "    for (unsigned int _v = 0u; _v < 4u; ++_v) {\n"
+                            + "      const unsigned int ut_lin = ut_base + _v;\n"
+                            + "      const unsigned int uidx = uidx4 + _v;\n"
+                            + (
+                                "\n".join(_tail_decls_32) + "\n"
+                                if _tail_decls_32
+                                else ""
+                            )
+                            + f"      {chr(10).join('      ' + p for p in pre_mt32)}\n"
+                            + f"      out_v[_v] = ({val_mt32});\n"
+                            + "    }\n"
+                            + "  } else {\n"
+                            + (
+                                "\n".join(_pref_decls_64) + "\n"
+                                if _pref_decls_64
+                                else ""
+                            )
+                            + "#pragma unroll\n"
+                            + "    for (int64_t _v = 0; _v < 4LL; ++_v) {\n"
+                            + "      const int64_t t_lin64 = t_base64 + _v;\n"
+                            + "      const int64_t idx = idx4 + _v;\n"
+                            + (
+                                "\n".join(_tail_decls_64) + "\n"
+                                if _tail_decls_64
+                                else ""
+                            )
+                            + f"      {chr(10).join('      ' + p for p in pre_mt64)}\n"
+                            + f"      out_v[_v] = ({val_mt64});\n"
+                            + "    }\n"
+                            + "  }\n"
+                            + _v4_st_2d
+                        )
+                    else:
+                        body_ts = (
+                            f"  const int64_t st_idx4 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4LL;\n"
+                            f"  const int64_t st_lim = {_st_lim};\n"
+                            f"  if (st_idx4 >= st_lim) return;\n"
+                            f"  const unsigned int p_idx = static_cast<unsigned int>(blockIdx.y);\n"
+                            f"  const int64_t p_idx64 = static_cast<int64_t>(p_idx);\n"
+                            f"  const int64_t idx4 = p_idx64 * st_lim + st_idx4;\n"
+                            f"  const int64_t s_idx64 = st_idx4 / {_t2d}LL;\n"
+                            f"  const int64_t t_base64 = st_idx4 - s_idx64 * {_t2d}LL;\n"
+                            f"  float out_v[4];\n"
+                            + (
+                                "\n".join(_pref_decls_64) + "\n"
+                                if _pref_decls_64
+                                else ""
+                            )
+                            + "#pragma unroll\n"
+                            + "  for (int64_t _v = 0; _v < 4LL; ++_v) {\n"
+                            + "    const int64_t t_lin64 = t_base64 + _v;\n"
+                            + "    const int64_t idx = idx4 + _v;\n"
+                            + (
+                                "\n".join(_tail_decls_64) + "\n"
+                                if _tail_decls_64
+                                else ""
+                            )
+                            + f"    {chr(10).join('    ' + p for p in pre_mt64)}\n"
+                            + f"    out_v[_v] = ({val_mt64});\n"
+                            + "  }\n"
+                            + _v4_st_2d
+                        )
+                else:
+                    out_store_mt64 = _format_gen_store(val_mt64)
+                    _st_lim = f"(sym{_ts_sid} * {_t2d}LL)"
+                    if can_i32_gen:
+                        out_store_mt32 = _format_gen_store(val_mt32)
+                        guard_expr = " && ".join(i32_guard_terms)
+                        body_ts = (
+                            f"  const int64_t st_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                            f"  const int64_t st_lim = {_st_lim};\n"
+                            f"  if (st_idx >= st_lim) return;\n"
+                            f"  const unsigned int p_idx = static_cast<unsigned int>(blockIdx.y);\n"
+                            f"  const int64_t p_idx64 = static_cast<int64_t>(p_idx);\n"
+                            f"  const int64_t idx = p_idx64 * st_lim + st_idx;\n"
+                            f"  const int64_t s_idx64 = st_idx / {_t2d}LL;\n"
+                            f"  const int64_t t_lin64 = st_idx - s_idx64 * {_t2d}LL;\n"
+                            f"  if ({guard_expr}) {{\n"
+                            f"    const unsigned int us_idx = static_cast<unsigned int>(s_idx64);\n"
+                            f"    const unsigned int ut_lin = static_cast<unsigned int>(t_lin64);\n"
+                            f"    const unsigned int uidx = static_cast<unsigned int>(idx);\n"
+                            + (
+                                "\n".join(_pref_decls_32) + "\n"
+                                if _pref_decls_32
+                                else ""
+                            )
+                            + (
+                                "\n".join(_tail_decls_32) + "\n"
+                                if _tail_decls_32
+                                else ""
+                            )
+                            + f"    {chr(10).join('    ' + p for p in pre_mt32)}\n"
+                            + f"    {out_store_mt32}\n"
+                            + "  } else {\n"
+                            + (
+                                "\n".join(_pref_decls_64) + "\n"
+                                if _pref_decls_64
+                                else ""
+                            )
+                            + (
+                                "\n".join(_tail_decls_64) + "\n"
+                                if _tail_decls_64
+                                else ""
+                            )
+                            + f"    {chr(10).join('    ' + p for p in pre_mt64)}\n"
+                            + f"    {out_store_mt64}\n"
+                            + "  }"
+                        )
+                    else:
+                        body_ts = (
+                            f"  const int64_t st_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;\n"
+                            f"  const int64_t st_lim = {_st_lim};\n"
+                            f"  if (st_idx >= st_lim) return;\n"
+                            f"  const unsigned int p_idx = static_cast<unsigned int>(blockIdx.y);\n"
+                            f"  const int64_t p_idx64 = static_cast<int64_t>(p_idx);\n"
+                            f"  const int64_t idx = p_idx64 * st_lim + st_idx;\n"
+                            f"  const int64_t s_idx64 = st_idx / {_t2d}LL;\n"
+                            f"  const int64_t t_lin64 = st_idx - s_idx64 * {_t2d}LL;\n"
+                            + (
+                                "\n".join(_pref_decls_64) + "\n"
+                                if _pref_decls_64
+                                else ""
+                            )
+                            + (
+                                "\n".join(_tail_decls_64) + "\n"
+                                if _tail_decls_64
+                                else ""
+                            )
+                            + f"  {chr(10).join('  ' + p for p in pre_mt64)}\n"
+                            + f"  {out_store_mt64}"
+                        )
+            kernel_defs.append(f"""
+__global__ void __launch_bounds__(256) {kname}(
+    int64_t count,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ static_arena_mut,
+    uint8_t* __restrict__ dyn_arena{sl_params}{sym_params}) {{
+{body_ts}
+}}
+""")
+        elif _vec4_zpad_scatter is not None:
             (
                 _zs_src,
                 _zs_tail,
@@ -21834,6 +22505,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 fp16_dyn_steps=frozenset(fp16_dyn_steps),
                 lowp_is_bf16=use_bf16_gemm,
                 force_i32=True,
+                transposed_ns_slots=transposed_ns_slots,
             )
             is_lp_v, rhs_v32 = _format_gen_val(val_g32)
             _, rhs_v64 = _format_gen_val(val_g)
@@ -21924,6 +22596,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
                     lowp_is_bf16=use_bf16_gemm,
                     force_i32=True,
+                    transposed_ns_slots=transposed_ns_slots,
                 )
                 out_store32 = _format_gen_store(val_g32)
                 guard_expr = " && ".join(i32_guard_terms)
@@ -21961,7 +22634,23 @@ __global__ void __launch_bounds__(256) {kname}(
             )
         )
         is_load_time = (not is_dynamic_step[i]) and (not depends_on_dyn_input[i])
-        if is_load_time:
+        if can_trailing_sym_2d_gen:
+            _ts_sid_l = sym_ids[_sh_g[_g_sym_ax].sym]
+            _gx_div = 1024 if can_2d_vec4_gen else 256
+            _st_mul_expr = (
+                f"(ctx->sym_extents[{_ts_sid_l}] * {_trailing_sym_2d_t}LL)"
+                if _trailing_sym_2d_t > 1
+                else f"ctx->sym_extents[{_ts_sid_l}]"
+            )
+            gen_stmt = f"""  {{
+    const int64_t cnt = {cnt_expr};
+    const int64_t s_ext = {_st_mul_expr};
+    if (cnt > 0 && s_ext > 0) {{
+      dim3 grid_2d(static_cast<unsigned int>((s_ext + {_gx_div - 1}LL) / {_gx_div}LL), {_trailing_sym_2d_p}u);
+      {kname}<<<grid_2d, 256, 0, stream>>>(cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
+    }}
+  }}"""
+        elif is_load_time:
             zero_syms = "".join(", 0LL" for _ in range(len(sym_order)))
             load_time_stmts.append(f"""  {{
     const int64_t cnt = {cnt_expr};
@@ -21970,6 +22659,7 @@ __global__ void __launch_bounds__(256) {kname}(
       {kname}<<<blks, 256>>>(cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{zero_syms});
     }}
   }}""")
+            gen_stmt = ""
         else:
             gen_stmt = f"""  {{
     const int64_t cnt = {cnt_expr};
@@ -21978,6 +22668,7 @@ __global__ void __launch_bounds__(256) {kname}(
       {kname}<<<blks, 256, 0, stream>>>(cnt, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args});
     }}
   }}"""
+        if not is_load_time:
             if i in topo_invariant_steps:
                 topo_eval_stmts.append(gen_stmt)
             else:
@@ -25133,6 +25824,23 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         band_scratch_code = ""
         band_upload_code = ""
 
+    (
+        tcsr_builder_kernels,
+        tcsr_ctx_fields,
+        tcsr_prepare_decls,
+        tcsr_scratch_code,
+        tcsr_commit_code,
+        tcsr_eval_code,
+    ) = emit_auto_transpose_csr_infra(
+        tcsr_maps,
+        prefix=prefix,
+        alignment=ALIGNMENT,
+        chunk_sym_id=chunk_sym_id,
+        chunk_size=chunk_size,
+    )
+    if tcsr_builder_kernels:
+        kernel_defs.insert(0, tcsr_builder_kernels)
+
     cuda_source = render_cuda_dynamic_source(
         prefix=prefix,
         uses_cusolver=uses_cusolver,
@@ -25164,6 +25872,11 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         mlp_scratch_code=mlp_scratch_code,
         auto_csr_scratch_code=auto_csr_scratch_code,
         auto_csr_eval_code=auto_csr_eval_code,
+        tcsr_ctx_fields=tcsr_ctx_fields,
+        tcsr_prepare_decls=tcsr_prepare_decls,
+        tcsr_scratch_code=tcsr_scratch_code,
+        tcsr_commit_code=tcsr_commit_code,
+        tcsr_eval_code=tcsr_eval_code,
         chunk_scratch_code=chunk_scratch_code,
         chunk_upload_code=chunk_upload_code,
         band_scratch_code=band_scratch_code,
@@ -25243,6 +25956,12 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
             "enabled": auto_csr_active,
             "sym": "N" if auto_csr_active else None,
         },
+        "tcsr_scratch": {
+            "enabled": bool(tcsr_maps),
+            "maps": [
+                {"src_sym": tm.src_sym, "dst_sym": tm.dst_sym} for tm in tcsr_maps
+            ],
+        },
         "chunk_offsets_scratch": {
             "enabled": bool(chunk_size > 0 and chunk_sym_id >= 0),
             "sym": (
@@ -25292,6 +26011,8 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         "dyn_slot_count": len(dyn_slot_specs),
         "workspace_layout": workspace_layout,
         "cublas_gemm_count": len(gemm_steps),
+        "sparse_static_gemm_count": len(sparse_gemm_specs),
+        "auto_transpose_csr_maps": len(tcsr_maps),
         "node_local_region_count": len(node_regions),
         "dag_parallel_lanes": int(max_dag_lanes if has_dag_lanes else 1),
         "chunked_segments": len(best_chunk_segs),

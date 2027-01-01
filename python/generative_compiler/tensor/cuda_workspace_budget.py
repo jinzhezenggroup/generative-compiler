@@ -186,6 +186,7 @@ class DynamicCudaWorkspaceLayout:
     chunk_offsets_scratch_sym: str | None
     chunk_size: int
     chunk_offsets_entry_bytes: int
+    tcsr_scratch_maps: tuple[tuple[str, str], ...] = ()
     band_staging_scratch_enabled: bool = False
     band_staging_scratch_sym: str | None = None
     band_staging_min_cap: int = 0
@@ -236,9 +237,14 @@ class DynamicCudaWorkspaceLayout:
         fp16_sc = raw.get("fp16_scratch", {})
         mlp_sc = raw.get("mlp_scratch", {})
         acsr_sc = raw.get("auto_csr_scratch", {})
+        tcsr_sc = raw.get("tcsr_scratch", {})
         chk_sc = raw.get("chunk_offsets_scratch", {})
         band_sc = raw.get("band_staging_scratch", {})
         pers = raw.get("persistent", {})
+        tcsr_maps_parsed = tuple(
+            (str(m["src_sym"]), str(m["dst_sym"]))
+            for m in (tcsr_sc.get("maps", ()) if isinstance(tcsr_sc, Mapping) else ())
+        )
         fp16_by_sym_raw = fp16_sc.get("by_sym", {})
         fp16_by_sym = tuple(
             (str(k), int(v)) for k, v in sorted(fp16_by_sym_raw.items())
@@ -266,6 +272,7 @@ class DynamicCudaWorkspaceLayout:
             auto_csr_scratch_sym=(
                 None if acsr_sc.get("sym") is None else str(acsr_sc["sym"])
             ),
+            tcsr_scratch_maps=tcsr_maps_parsed,
             chunk_offsets_scratch_enabled=bool(chk_sc.get("enabled", False)),
             chunk_offsets_scratch_sym=(
                 None if chk_sc.get("sym") is None else str(chk_sc["sym"])
@@ -736,6 +743,21 @@ def estimate_dynamic_cuda_workspace(
         peak += 256 + rp_bytes + bm_bytes
         auto_csr_scratch_bytes = peak - peak_before
 
+    # Step 4b: Runtime-cached auto_transpose_csr scratch (per unsorted map).
+    tcsr_scratch_bytes = 0
+    for src_sym_tc, dst_sym_tc in layout.tcsr_scratch_maps:
+        if ext[dst_sym_tc] > 0:
+            n_tc = ext[dst_sym_tc]
+            e_tc = max(1, ext[src_sym_tc])
+            rp_tc = _align_up((n_tc + 1) * 4, align)
+            nb_tc = (n_tc + 1024) // 1024
+            bm_tc = _align_up(nb_tc * 4, align)
+            perm_tc = _align_up(e_tc * 4, align)
+            peak_before = peak
+            peak = _align_up(peak, align)
+            peak += 256 + rp_tc + rp_tc + rp_tc + bm_tc + perm_tc
+            tcsr_scratch_bytes += peak - peak_before
+
     # Step 5: L2-chunked per-chunk slot offset table scratch.
     chunk_offsets_scratch_bytes = 0
     if (
@@ -788,6 +810,7 @@ def estimate_dynamic_cuda_workspace(
         "fp16_scratch_bytes": fp16_scratch_bytes,
         "mlp_scratch_bytes": mlp_scratch_bytes,
         "auto_csr_scratch_bytes": auto_csr_scratch_bytes,
+        "tcsr_scratch_bytes": tcsr_scratch_bytes,
         "chunk_offsets_scratch_bytes": chunk_offsets_scratch_bytes,
         "persistent_weight_bytes": layout.persistent_weight_bytes,
         "persistent_non_workspace_bytes": layout.persistent_non_workspace_bytes,
