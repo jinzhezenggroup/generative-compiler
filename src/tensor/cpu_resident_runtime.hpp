@@ -409,7 +409,16 @@ template <class T>
 inline void validate_real_span(const unsigned char* arena, std::size_t offset, std::size_t count,
                                int* error, int step) noexcept {
   int bad = 0;
-  for (std::size_t z = 0; z < count; ++z) {
+  // Give the vectorizer a full group even for runtime-sized spans. Using a
+  // masked upper bound guarantees z += 16 cannot wrap and avoids GCC
+  // -Waggressive-loop-optimizations warnings on the scalar tail loop.
+  const std::size_t bulk = count & ~std::size_t{15};
+  for (std::size_t z = 0; z < bulk; z += 16) {
+    for (std::size_t j = 0; j < 16; ++j) {
+      bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(arena, offset, z + j)));
+    }
+  }
+  for (std::size_t z = bulk; z < count; ++z) {
     bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(arena, offset, z)));
   }
   if (bad && *error == 0) *error = step + 1;
@@ -437,6 +446,59 @@ inline T* start_typed_array(unsigned char* arena, std::size_t offset, std::size_
   return std::launder(static_cast<T*>(dst));
 }
 #endif
+
+// A single output column or row needs no panel packing. Compute independent
+// outputs together so each dot product still visits k in increasing order.
+template <class T, bool Transposed>
+inline void gemv_rows(const unsigned char* matrix, const unsigned char* vector,
+                      unsigned char* output, std::int64_t rows, std::int64_t k, std::int64_t begin,
+                      std::int64_t end, T alpha, int* error, int step) noexcept {
+  const auto store = [&](std::int64_t row, T sum) {
+    store_elem<T>(output, 0, row, check_finite(alpha * sum, error, step));
+  };
+  std::int64_t i = begin;
+  if constexpr (Transposed) {
+    // The stored matrix is K x rows. Stream contiguous strips, keeping the
+    // partial sums local even when a worker owns only part of a row.
+    constexpr std::int64_t width = 128;
+    while (i < end) {
+      const std::int64_t count = std::min(width, end - i);
+      T sums[width];
+      std::fill_n(sums, count, T{});
+      for (std::int64_t p = 0; p < k; ++p) {
+        const T x = load_elem<T>(vector, 0, p);
+        for (std::int64_t j = 0; j < count; ++j) {
+          sums[j] += load_elem<T>(matrix, 0, p * rows + i + j) * x;
+        }
+      }
+      for (std::int64_t j = 0; j < count; ++j) store(i + j, sums[j]);
+      i += count;
+    }
+    return;
+  }
+  // Reuse each input across four rows, with independent accumulator chains.
+  for (; end - i >= 4; i += 4) {
+    T s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (std::int64_t p = 0; p < k; ++p) {
+      const T x = load_elem<T>(vector, 0, p);
+      s0 += load_elem<T>(matrix, 0, i * k + p) * x;
+      s1 += load_elem<T>(matrix, 0, (i + 1) * k + p) * x;
+      s2 += load_elem<T>(matrix, 0, (i + 2) * k + p) * x;
+      s3 += load_elem<T>(matrix, 0, (i + 3) * k + p) * x;
+    }
+    store(i, s0);
+    store(i + 1, s1);
+    store(i + 2, s2);
+    store(i + 3, s3);
+  }
+  for (; i < end; ++i) {
+    T sum = 0;
+    for (std::int64_t p = 0; p < k; ++p) {
+      sum += load_elem<T>(matrix, 0, i * k + p) * load_elem<T>(vector, 0, p);
+    }
+    store(i, sum);
+  }
+}
 
 template <class T, bool TransA, bool TransB>
 inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsigned char* arena_b,
@@ -543,6 +605,18 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
         }
       }
       if (zbad && *local_err == 0) *local_err = step + 1;
+      return;
+    }
+    if (n == 1 || m == 1) {
+      const auto* lhs = arena_a + off_a + ab_base * sizeof(T);
+      const auto* rhs = arena_b + off_b + bb_base * sizeof(T);
+      auto* c = arena_c + off_c + cb_base * sizeof(T);
+      if (n == 1) {
+        gemv_rows<T, TransA>(lhs, rhs, c, m, k, m0, m1, alpha, local_err, step);
+      } else {
+        // x^T B = (B^T x)^T. A single row is never split between workers.
+        gemv_rows<T, !TransB>(rhs, lhs, c, n, k, 0, n, alpha, local_err, step);
+      }
       return;
     }
     constexpr std::int64_t TB = 32;

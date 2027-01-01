@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import statistics
 import time
+from concurrent.futures import ProcessPoolExecutor
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, cast
 
@@ -432,6 +435,47 @@ def test_patch_validation_and_atomic_state_preservation(packed: bool) -> None:
     np.testing.assert_allclose(ok_res.outputs["charge"], ref, atol=1e-13, rtol=1e-13)
 
 
+def test_single_axis_patch_validation_and_cost_across_widths() -> None:
+    """Short and general checks agree, and a width change re-evaluates cost."""
+    plan = analyze_incremental_contraction(
+        coulomb_program(2, 16, 32, packed=True),
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+    rng = np.random.default_rng(41)
+    factor = rng.normal(size=(2, 136, 32))
+    density = rng.normal(size=(2, 136))
+    config = IncrementalCostModelConfig(max_update_fraction=32 / 136)
+    with IncrementalContractionSession(plan, cost_config=config) as session:
+        session.initialize({"factor": factor, "density": density})
+        for step, k in enumerate((32, 32, 33, 33, 32)):
+            idx, vals, density = _random_packed_update(rng, density, k)
+            idx = idx.astype(np.int32)[:, None]
+            for bad, reason in ((idx[0, 0], "duplicate"), (-1, "out of bounds")):
+                invalid = idx.copy()
+                invalid[-1, 0] = bad
+                with pytest.raises(ValueError, match=reason):
+                    session.apply_patch(
+                        SparsePatch(base_version=step, indices=invalid, new_values=vals)
+                    )
+                assert session.version == step
+
+            result = session.apply_patch(
+                SparsePatch(base_version=step, indices=idx, new_values=vals)
+            )
+            assert result.diagnostics.changed_entries == k
+            assert result.diagnostics.mode == (
+                "incremental" if k == 32 else "full_replay"
+            )
+            np.testing.assert_allclose(
+                result.outputs["charge"],
+                np.einsum("bp,bpa->ba", density, factor),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+
 def test_invariant_change_ends_or_resets_epoch_and_respects_effects() -> None:
     """Changing any invariant input invalidates or resets the epoch; effects block reuse."""
     prog = coulomb_program(2, 8, 12, packed=True)
@@ -858,6 +902,20 @@ def test_multi_contraction_serialization_and_input_validation() -> None:
 
 def test_native_cpu_jit_charge_only_sparse_speedup(tmp_path: Path) -> None:
     """Verify native CPU JIT incremental charge-only updates outperform full dense replay."""
+    # Coverage tracing disproportionately times the Python patch validator
+    # while the dense C++ kernel runs untraced. Benchmark both in the same
+    # fresh interpreter, outside the pytest worker and its instrumentation.
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        inc_elapsed, full_elapsed = pool.submit(_time_charge_updates, tmp_path).result()
+    assert inc_elapsed < full_elapsed, (
+        f"Expected incremental CPU JIT ({inc_elapsed:.4f}s) to be faster than "
+        f"full dense replay ({full_elapsed:.4f}s)"
+    )
+
+
+def _time_charge_updates(tmp_path: Path) -> tuple[float, float]:
     batch, nbf, naux = 1, 64, 128
     npair = nbf * (nbf + 1) // 2  # 2080
     prog = coulomb_program(batch, nbf, naux, packed=True)
@@ -886,39 +944,40 @@ def test_native_cpu_jit_charge_only_sparse_speedup(tmp_path: Path) -> None:
     ) as inc_sess:
         try:
             inc_sess.initialize({"factor": factor, "density": density})
-            # Pre-generate 25 sparse k=2 patches.
-            patches: list[tuple[SparsePatch, np.ndarray]] = []
+            # Prepare both JIT paths in round zero, then alternate their order.
+            # Compare medians to reduce sensitivity to scheduling noise.
+            inc_times: list[float] = []
+            full_times: list[float] = []
             d_cur = density.copy()
-            for step in range(25):
-                idx, vals, d_cur = _random_packed_update(rng, d_cur, 2)
-                patches.append(
-                    (
-                        SparsePatch(base_version=step, indices=idx, new_values=vals),
-                        d_cur.copy(),
+            for trial in range(8):
+                patches: list[tuple[SparsePatch, np.ndarray]] = []
+                for step in range(25):
+                    idx, vals, d_cur = _random_packed_update(rng, d_cur, 2)
+                    patch = SparsePatch(
+                        base_version=inc_sess.version + step,
+                        indices=idx,
+                        new_values=vals,
                     )
-                )
+                    patches.append((patch, d_cur.copy()))
 
-            # Warmup both paths.
-            _ = full_exe.run({"density": density})
+                last_inc = last_full = None
+                order = ("inc", "full") if trial % 2 else ("full", "inc")
+                for path in order:
+                    if path == "inc":
+                        t0 = time.perf_counter()
+                        for patch, _ in patches:
+                            last_inc = inc_sess.apply_patch(patch).outputs["charge"]
+                        inc_times.append(time.perf_counter() - t0)
+                    else:
+                        t0 = time.perf_counter()
+                        for _, d_full in patches:
+                            last_full = full_exe.run({"density": d_full})["charge"]
+                        full_times.append(time.perf_counter() - t0)
 
-            t0 = time.perf_counter()
-            last_inc = None
-            for patch, _ in patches:
-                last_inc = inc_sess.apply_patch(patch).outputs["charge"]
-            inc_elapsed = time.perf_counter() - t0
+                assert last_inc is not None and last_full is not None
+                np.testing.assert_allclose(last_inc, last_full, atol=1e-12, rtol=1e-12)
 
-            t1 = time.perf_counter()
-            last_full = None
-            for _, d_full in patches:
-                last_full = full_exe.run({"density": d_full})["charge"]
-            full_elapsed = time.perf_counter() - t1
-
-            assert last_inc is not None and last_full is not None
-            np.testing.assert_allclose(last_inc, last_full, atol=1e-12, rtol=1e-12)
-            assert inc_elapsed < full_elapsed, (
-                f"Expected incremental CPU JIT ({inc_elapsed:.4f}s) to be faster than "
-                f"full dense replay ({full_elapsed:.4f}s)"
-            )
+            return statistics.median(inc_times[1:]), statistics.median(full_times[1:])
         finally:
             full_exe.close()
 
@@ -1354,3 +1413,115 @@ def test_native_cpu_jit_crossover_sweep_charge_vs_full(tmp_path: Path) -> None:
             np.testing.assert_allclose(
                 rqj.outputs["coulomb"], ref["coulomb"], atol=1e-12
             )
+
+
+def test_native_cpu_jit_fast_path_validation_and_aliasing(tmp_path: Path) -> None:
+    """Exercise cached CPU slot views, input validation, and caller output isolation."""
+    # Dynamic symbolic CPU program: y[2*N, 3] = x[2*N, 4] @ w[4, 3]
+    n_idx = Index("n", IndexSpace("dyn_n", "matrix", 4))
+    m_idx = Index("m", IndexSpace("stat_m", "matrix", 4))
+    k_idx = Index("k", IndexSpace("stat_k", "matrix", 3))
+    x = input_tensor("x", TensorSpec((n_idx, m_idx), "float64", role="input"))
+    w = input_tensor("w", TensorSpec((m_idx, k_idx), "float64", role="input"))
+    y = einsum("nm,mk->nk", x, w)
+    prog = Program({"y": y})
+
+    rng = np.random.default_rng(123)
+    w_val = rng.normal(size=(4, 3))
+    exe = compile_and_load(
+        prog,
+        backend="cpu",
+        dynamic_axes={"x": {0: ("N", 2)}},
+        symbol_order=("N",),
+        weight_feeds={"w": w_val},
+        weight_storage_dtype="float64",
+        cache_dir=tmp_path,
+    )
+    try:
+        x_val = rng.normal(size=(6, 4))
+        out1 = exe.run({"x": x_val})["y"]
+        np.testing.assert_allclose(out1, x_val @ w_val, atol=1e-12)
+        # Mutating caller output must not corrupt cached slot views.
+        out1[...] = -999.0
+        out2 = exe.run({"x": np.asfortranarray(x_val)}, sym_extents={"N": 3})["y"]
+        np.testing.assert_allclose(out2, x_val @ w_val, atol=1e-12)
+
+        # Zero-sized dynamic extent.
+        out_empty = exe.run({"x": np.empty((0, 4), dtype=np.float64)})["y"]
+        assert out_empty.shape == (0, 3)
+
+        # Validation error paths on the direct CPU fast path.
+        with pytest.raises(KeyError, match="Missing required runtime input"):
+            exe.run({})
+        with pytest.raises(ValueError, match="rank mismatch"):
+            exe.run({"x": np.zeros((6,), dtype=np.float64)})
+        with pytest.raises(ValueError, match="static axis 1 mismatch"):
+            exe.run({"x": np.zeros((6, 5), dtype=np.float64)})
+        with pytest.raises(ValueError, match="not divisible by symbolic factor"):
+            exe.run({"x": np.zeros((5, 4), dtype=np.float64)})
+        with pytest.raises(ValueError, match="Inconsistent runtime extent"):
+            exe.run({"x": np.zeros((6, 4), dtype=np.float64)}, sym_extents={"N": 2})
+        exe.prepare((1,))
+        with pytest.raises(ValueError, match="non-negative integer"):
+            exe.prepare((True,))
+    finally:
+        exe.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        exe.run({"x": np.zeros((2, 4), dtype=np.float64)})
+
+    # Single-contract CPU session fast path: caller mutation isolation + fallbacks.
+    c_prog = coulomb_program(1, 8, 12, packed=True)
+    plan = analyze_incremental_contraction(
+        c_prog,
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+    npair = 8 * 9 // 2
+    factor = rng.normal(size=(1, npair, 12))
+    d0 = rng.normal(size=(1, npair))
+    with IncrementalContractionSession(
+        plan, backend="cpu", rebuild_interval=2, cache_dir=tmp_path
+    ) as sess:
+        sess.initialize({"factor": factor, "density": d0})
+        idx1, vals1, d1 = _random_packed_update(rng, d0, 2)
+        res1 = sess.apply_patch(
+            SparsePatch(base_version=0, indices=idx1, new_values=vals1)
+        )
+        assert res1.diagnostics.mode == "incremental"
+        # Mutate returned output in place and verify retained state is unaffected.
+        res1.outputs["charge"][...] = 0.0
+        ref1 = execute(c_prog, {"factor": factor, "density": d1}).outputs["charge"]
+        np.testing.assert_allclose(sess.current_outputs()["charge"], ref1, atol=1e-12)
+
+        # Unknown input name must raise without mutating session version.
+        with pytest.raises(ValueError, match="unknown sparse input"):
+            sess.apply_patch(
+                SparsePatch(
+                    base_version=1,
+                    indices=idx1,
+                    new_values=vals1,
+                    input_name="wrong",
+                )
+            )
+        assert sess.version == 1
+
+        # Empty patch falls through cleanly to noop.
+        res_noop = sess.apply_patch(
+            SparsePatch(
+                base_version=1,
+                indices=np.empty((0,), dtype=np.int64),
+                new_values=np.empty((1, 0), dtype=np.float64),
+            )
+        )
+        assert res_noop.diagnostics.mode == "noop"
+
+        # Next non-empty step hits rebuild_interval=2 -> periodic_rebuild.
+        idx2, vals2, d2 = _random_packed_update(rng, d1, 2)
+        res2 = sess.apply_patch(
+            SparsePatch(base_version=2, indices=idx2, new_values=vals2)
+        )
+        assert res2.diagnostics.mode == "periodic_rebuild"
+        ref2 = execute(c_prog, {"factor": factor, "density": d2}).outputs["charge"]
+        np.testing.assert_allclose(res2.outputs["charge"], ref2, atol=1e-12)
