@@ -122,6 +122,8 @@ class TracedMlipProgram:
     seed_input_name: str
     index_target_symbols: dict[str, str] = field(default_factory=dict)
     spec: MlipModelSpec | None = None
+    pre_moment_push_variant: TracedMlipProgram | None = None
+    moment_push_max_k: int = 0
 
     def default_abi_bridge(
         self,

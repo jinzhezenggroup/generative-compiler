@@ -234,6 +234,10 @@ from .math_ir import (
     optimize_math_program,
     optimize_tensor_math,
 )
+from .moment_contraction_push import (
+    MomentContractionStats,
+    push_post_aggregation_moment_contractions,
+)
 from .optimize import (
     PASSES,
     canonicalize_rational_powers,
@@ -972,6 +976,8 @@ __all__ = [
     "prepare_for_backend",
     "prune_ad_zero_branches",
     "push_linear_maps",
+    "MomentContractionStats",
+    "push_post_aggregation_moment_contractions",
     "ragged_axis_from_segment_sizes",
     "real_part",
     "reassociate_einsums",
