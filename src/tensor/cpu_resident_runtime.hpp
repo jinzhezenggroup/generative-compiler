@@ -1264,14 +1264,16 @@ struct GemmKernelTraits {
   static constexpr std::int64_t NR = 8;
 #endif
 #if defined(__EMSCRIPTEN__)
-  static constexpr std::int64_t MC = 32;
+  static constexpr std::int64_t MC = ((32 + MR - 1) / MR) * MR;
   static constexpr std::int64_t KC = 64;
-  static constexpr std::int64_t NC = 64;
+  static constexpr std::int64_t NC = ((64 + NR - 1) / NR) * NR;
 #else
   static constexpr std::int64_t MC = 48;
   static constexpr std::int64_t KC = 128;
   static constexpr std::int64_t NC = (sizeof(T) == 8) ? 96 : 128;
 #endif
+  static_assert(MC % MR == 0, "MC must be a multiple of MR to keep packed ap[] in bounds");
+  static_assert(NC % NR == 0, "NC must be a multiple of NR to keep packed bp[] in bounds");
 };
 
 template <class T>

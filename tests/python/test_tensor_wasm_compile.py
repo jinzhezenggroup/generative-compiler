@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import platform
 import shutil
 import stat
 import subprocess
@@ -244,6 +245,9 @@ static inline v128_t wasm_i64x2_shuffle(v128_t a, v128_t b, int i0, int i1) noex
 """
 
 _WASM_KERNEL_HARNESS_CPP = r"""
+#if defined(__AVX2__) || defined(__AVX512F__)
+#error "WASM SIMD128 harness must compile with AVX2/AVX-512 disabled so __wasm_simd128__ kernels execute"
+#endif
 #include "cpu_resident_runtime.hpp"
 
 #include <cmath>
@@ -630,15 +634,24 @@ def test_wasm_simd128_runtime_kernels_compile_and_verify(
         "-Wshadow",
         "-D__EMSCRIPTEN__",
         "-D__wasm_simd128__",
-        "-I",
-        str(mock_inc),
-        "-I",
-        str(tensor_inc),
-        str(harness),
-        "-o",
-        str(exe),
-        "-lm",
     ]
+    # Disable host x86 AVX2/AVX-512 (enabled by default on x86-64-v3 toolchains
+    # such as Ubuntu 26.04) so the harness exercises the #elif defined(__wasm_simd128__)
+    # kernels rather than AVX2.
+    if platform.machine().lower() in ("x86_64", "amd64", "i386", "i686"):
+        cmd.extend(["-mno-avx2", "-mno-avx512f"])
+    cmd.extend(
+        [
+            "-I",
+            str(mock_inc),
+            "-I",
+            str(tensor_inc),
+            str(harness),
+            "-o",
+            str(exe),
+            "-lm",
+        ]
+    )
     if relaxed:
         cmd.extend(["-D__wasm_relaxed_simd__", "-DGENERATIVEQC_WASM_RELAXED_FMA"])
     else:
