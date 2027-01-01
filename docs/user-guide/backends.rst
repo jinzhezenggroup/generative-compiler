@@ -79,8 +79,8 @@ Target-Specific Highlights
        ``cuFFT`` N-D FFT (:func:`~generative_compiler.tensor.compile_native_fft`),
        Im2Col + ``cublasGemmEx`` convolutions, multi-stream DAG lane scheduling
        (:ref:`LOW003 <rule-LOW003>`), NodeLocal ``float4`` / warp-SMEM fusion
-       (:ref:`FUS004 <rule-FUS004>`), CSR / BSS / inline-edge fusion
-       (:ref:`FUS005 <rule-FUS005>`--:ref:`FUS007 <rule-FUS007>`), fused
+       (:ref:`FUS004 <rule-FUS004>`), unified CSR / BSS / inline-edge fusion
+       (:ref:`FUS005 <rule-FUS005>`), fused
        residual MLP chains (:ref:`FUS008 <rule-FUS008>`), and direct
        ``cublasGemmEx`` / ``cublasGemmStridedBatchedEx`` (:ref:`LOW001 <rule-LOW001>`).
    * - ``cpu``
@@ -153,7 +153,8 @@ policy (:data:`~generative_compiler.tensor.AFFINE_STANDARD_CUDA_POLICY`,
    )
 
 See the :ref:`Affine Middle-End Scheduling Passes <rules-category-affine-schedule>`
-category (:ref:`AFF001 <rule-AFF001>`--:ref:`AFF007 <rule-AFF007>`) for details
+category (:ref:`AFF002 <rule-AFF002>`--:ref:`AFF007 <rule-AFF007>`, with CSE
+delegating to :ref:`OPT007 <rule-OPT007>`) for details
 on every stage.
 
 Precision Control & Complex Lowering

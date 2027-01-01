@@ -2269,16 +2269,19 @@ def _canonicalize_view(node: Node) -> Node:
         and _same_value_type(node, value.inputs[0])
     ):
         return value.inputs[0]
-    if node.op == "transpose" and value.op == "transpose":
-        inner = value.attrs["axes"]
-        outer = node.attrs["axes"]
-        axes = tuple(inner[index] for index in outer)
-        source = value.inputs[0]
-        if axes == tuple(range(len(axes))):
-            return source
-        return _canonicalize_view(
-            Node("transpose", (source,), node.spec, (("axes", axes),))
-        )
+    if node.op == "transpose":
+        if node.attrs["axes"] == tuple(range(len(node.spec.indices))):
+            return value
+        if value.op == "transpose":
+            inner = value.attrs["axes"]
+            outer = node.attrs["axes"]
+            axes = tuple(inner[index] for index in outer)
+            source = value.inputs[0]
+            if axes == tuple(range(len(axes))):
+                return source
+            return _canonicalize_view(
+                Node("transpose", (source,), node.spec, (("axes", axes),))
+            )
     if (
         node.op == "transpose"
         and value.op in ("scatter_add", "indexed_gather")

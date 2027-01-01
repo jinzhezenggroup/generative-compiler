@@ -418,7 +418,9 @@ def test_rules_scope_classification_metadata() -> None:
     assert "RuleScope" in rules.__all__
     domain = {r.code for r in rules.list_rules(scope="domain-pattern")}
     general = {r.code for r in rules.list_rules(scope="general")}
-    assert domain == {"FUS005", "FUS006", "FUS007"}
+    assert domain == {"FUS005"}
+    assert rules.get_rule("FUS006") is rules.get_rule("FUS005")
+    assert rules.get_rule("FUS007") is rules.get_rule("FUS005")
     assert "FUS008" in general
     assert "ALG009" in general and "ALG010" in general
     assert "AFF004" in general and "AFF006" in general

@@ -19,7 +19,7 @@ Key Capabilities
   Pure IR-to-IR forward-mode ``linearize`` (JVP) and reverse-mode
   ``transpose_program`` (VJP) — supporting conservative forces
   (:math:`\mathbf{F} = -\nabla_{\mathbf{R}} E`), complex Wirtinger/R-linear AD,
-  and automatic special-derivative recognition (:ref:`SAD001 <rule-SAD001>`–:ref:`SAD013 <rule-SAD013>`).
+  and automatic special-derivative recognition (:ref:`SAD001 <rule-SAD001>`, :ref:`SAD005 <rule-SAD005>`, :ref:`SAD011 <rule-SAD011>`, :ref:`SAD012 <rule-SAD012>`).
 - **Zero-Rewrite Frontends**:
   Trace standard Array API 2025.12 functions (:mod:`generative_compiler.array_api`),
   use PyTorch ``torch.compile(..., backend="generative_compiler")`` or direct FX

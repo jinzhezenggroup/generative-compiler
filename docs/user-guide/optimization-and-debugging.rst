@@ -14,9 +14,9 @@ bit-exact :class:`~generative_compiler.common.pass_manager.PassManager`
 pipeline (``tensor.optimize``):
 
 1. ``dead_nodes`` (:ref:`OPT001 <rule-OPT001>`)
-2. ``identity_transposes`` (:ref:`OPT002 <rule-OPT002>`)
+2. ``identity_transposes`` (backwards-compatible alias of :ref:`OPT003 <rule-OPT003>`)
 3. ``view_canonicalization`` (:ref:`OPT003 <rule-OPT003>`)
-4. ``algebraic_canonicalization`` (:ref:`OPT004 <rule-OPT004>`, :ref:`OPT005 <rule-OPT005>`)
+4. ``algebraic_canonicalization`` (:ref:`OPT004 <rule-OPT004>`)
 5. ``contraction_canonicalization`` (exact mode: :ref:`OPT006 <rule-OPT006>`)
 6. ``exact_cse`` (:ref:`OPT007 <rule-OPT007>`)
 7. ``scalar_constants`` (:ref:`OPT008 <rule-OPT008>`)

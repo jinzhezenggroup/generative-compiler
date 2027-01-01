@@ -145,25 +145,26 @@ Automatic Special Derivative Recognition
 By default (``recognize_special_derivatives=True``), ``linearize`` and
 ``transpose_program`` automatically detect composite patterns on the TensorIR
 graph and emit numerically stable, simplified closed-form derivatives
-(:ref:`SAD001 <rule-SAD001>`--:ref:`SAD012 <rule-SAD012>`):
+(:ref:`SAD001 <rule-SAD001>`, :ref:`SAD005 <rule-SAD005>`, :ref:`SAD011 <rule-SAD011>`, :ref:`SAD012 <rule-SAD012>`):
 
 - **Overflow-free & primal-reusing derivatives** (branchless, infinite-order
-  smooth, enabled by default):
-  - ``log(sum(exp(x)))`` (LogSumExp) :math:`\to` ``exp(x - lse)`` (:ref:`SAD001 <rule-SAD001>`)
-  - ``log(1 + exp(x))`` (Softplus) :math:`\to` ``1 - exp(-y)`` (:ref:`SAD002 <rule-SAD002>`)
-  - ``1 / (1 + exp(-x))`` (Sigmoid) :math:`\to` ``y * (1 - y)`` (:ref:`SAD003 <rule-SAD003>`)
-  - ``x * sigmoid(x)`` (SiLU/Swish) :math:`\to` ``s * (1 + x * (1 - s))`` (:ref:`SAD004 <rule-SAD004>`)
-  - ``logaddexp(x, y)`` :math:`\to` ``exp(x - z)``, ``exp(y - z)`` (:ref:`SAD006 <rule-SAD006>`)
-  - ``x * log(x)`` (Entropy) :math:`\to` ``log(x) + 1`` (:ref:`SAD009 <rule-SAD009>`)
-  - Normalized weights / partition-of-unity ``p / sum(p)`` :math:`\to` ``(bar - sum(w * bar)) / sum(p)`` (:ref:`SAD013 <rule-SAD013>`)
-  - Symmetric quadratic form :math:`c\, x^T A x` :math:`\to` :math:`2c\, A x` (:ref:`SAD010 <rule-SAD010>`)
-  - Polynomial degree / affine vanishing 2nd-derivative short-circuit (:ref:`SAD011 <rule-SAD011>`)
+  smooth, enabled by default under :ref:`SAD001 <rule-SAD001>`):
+  - ``log(sum(exp(x)))`` (LogSumExp) :math:`\to` ``exp(x - lse)``
+  - ``log(1 + exp(x))`` (Softplus) :math:`\to` ``1 - exp(-y)``
+  - ``1 / (1 + exp(-x))`` (Sigmoid) :math:`\to` ``y * (1 - y)``
+  - ``x * sigmoid(x)`` (SiLU/Swish) :math:`\to` ``s * (1 + x * (1 - s))``
+  - ``logaddexp(x, y)`` :math:`\to` ``exp(x - z)``, ``exp(y - z)``
+  - ``x * log(x)`` (Entropy) :math:`\to` ``log(x) + 1``
+  - Normalized weights / partition-of-unity ``p / sum(p)`` :math:`\to` ``(bar - sum(w * bar)) / sum(p)``
+  - Symmetric quadratic form :math:`c\, x^T A x` :math:`\to` :math:`2c\, A x`
+- **Polynomial degree / affine zero-2nd-derivative short-circuit** (:ref:`SAD011 <rule-SAD011>`).
 - **Removable-singularity guards** (auto-enabled when
   ``allow_comparison_where=True`` or ``allow_higher_order_where=True``, or
-  explicitly controlled via ``guard_singularities=True`` / ``False``):
-  - Euclidean norm ``sqrt(sum(x^2))`` at ``x = 0`` (:ref:`SAD005 <rule-SAD005>`)
-  - ``sin(x) / x`` (sinc) through ``x = 0`` (:ref:`SAD007 <rule-SAD007>`)
-  - ``(exp(x) - 1) / x`` through ``x = 0`` (:ref:`SAD008 <rule-SAD008>`)
+  explicitly controlled via ``guard_singularities=True`` / ``False`` under
+  :ref:`SAD005 <rule-SAD005>`):
+  - Euclidean norm ``sqrt(sum(x^2))`` at ``x = 0``
+  - ``sin(x) / x`` (sinc) through ``x = 0``
+  - ``(exp(x) - 1) / x`` through ``x = 0``
 - **Variational stationarity (Hellmann--Feynman theorem)**:
   Use :func:`~generative_compiler.tensor.detect_variational_stationarity` and
   :func:`~generative_compiler.tensor.hellmann_feynman_derivative`
