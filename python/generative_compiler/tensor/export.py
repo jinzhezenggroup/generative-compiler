@@ -263,6 +263,19 @@ class AbiBridge(typing.Protocol):
     ) -> AbiBridgeOutput | None: ...
 
 
+@typing.runtime_checkable
+class AbiBridgeProvider(typing.Protocol):
+    """Optional structural protocol allowing domain traces to auto-supply an :class:`AbiBridge`."""
+
+    def default_abi_bridge(
+        self,
+        targets: tuple[ExportTarget, ...],
+        *,
+        name: str,
+        precision_mode: str = "fp32",
+    ) -> AbiBridge | None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class CompanionProgram:
     """Secondary TensorIR program (e.g. analytic HVP/JVP) sharing ``weights.bin`` with the primary export."""
@@ -843,7 +856,7 @@ def export_program(
     weight_storage_dtype: WeightStorageDtype | str = "float32",
     shard_bytes: int = 0,
     prefix: str = "gqc_",
-    bridge: AbiBridge | None = None,
+    bridge: AbiBridge | typing.Literal["auto"] | None = "auto",
     companions: Mapping[str, CompanionProgram] | None = None,
     manifest_metadata: Mapping[str, typing.Any] | None = None,
     emit_only: bool = False,
@@ -868,20 +881,38 @@ def export_program(
         index_target_symbols=index_target_symbols,
     )
     targets = _normalize_targets(target)
-    if bridge is not None:
-        for t in targets:
-            bridge.validate(dyn, t)
-
-    out_root = Path(out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name) or "model"
-
     has_cuda = "cuda" in targets
     has_universal = "universal" in targets
     has_cpu = "cpu" in targets
     has_wasm = "wasm" in targets
     has_wasm_mt = "wasm_mt" in targets
     has_webgpu = "webgpu" in targets
+
+    resolved_bridge: AbiBridge | None
+    if bridge == "auto":
+        inferred_prec = (
+            str(cuda.gemm_precision)
+            if (has_cuda or has_universal)
+            else ("fp64" if str(weight_storage_dtype) == "float64" else "fp32")
+        )
+        if isinstance(program, AbiBridgeProvider):
+            resolved_bridge = program.default_abi_bridge(
+                targets, name=name, precision_mode=inferred_prec
+            )
+        elif isinstance(dyn.metadata.get("abi_bridge"), AbiBridge):
+            resolved_bridge = typing.cast("AbiBridge", dyn.metadata["abi_bridge"])
+        else:
+            resolved_bridge = None
+    else:
+        resolved_bridge = bridge
+
+    if resolved_bridge is not None:
+        for t in targets:
+            resolved_bridge.validate(dyn, t)
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name) or "model"
 
     # Determine primary planning target (minimum SM for CUDA/Universal, sm_80 otherwise).
     canonical_archs: tuple[str, ...] = ()
@@ -964,8 +995,8 @@ def export_program(
 
     if has_universal:
         # Emit CUDA first to establish canonical weights.bin, then CPU sharing exact byte offsets.
-        cuda_prefix = f"{prefix}u_cuda_" if bridge is None else prefix
-        cpu_prefix = f"{prefix}u_cpu_" if bridge is None else f"{prefix}u_"
+        cuda_prefix = f"{prefix}u_cuda_" if resolved_bridge is None else prefix
+        cpu_prefix = f"{prefix}u_cpu_" if resolved_bridge is None else f"{prefix}u_"
         cuda_core = pack_cuda_resident_dynamic_bundle(
             plan,
             dynamic_axes=work_dyn_axes,
@@ -1002,22 +1033,22 @@ def export_program(
         _normalize_manifest_symbols(cpu_core_manifest)
         core_manifest = cpu_core_manifest
 
-        if bridge is not None:
-            cuda_bridge = bridge.emit(
+        if resolved_bridge is not None:
+            cuda_bridge = resolved_bridge.emit(
                 target="cuda",
                 core_manifest=cuda_core_manifest,
                 prefix=cuda_prefix,
                 weights_sha256=weights_sha256,
                 export_c_abi=True,
             )
-            cpu_bridge = bridge.emit(
+            cpu_bridge = resolved_bridge.emit(
                 target="cpu",
                 core_manifest=cpu_core_manifest,
                 prefix=cpu_prefix,
                 weights_sha256=weights_sha256,
                 export_c_abi=False,
             )
-            disp_bridge = bridge.emit_universal_dispatcher(
+            disp_bridge = resolved_bridge.emit_universal_dispatcher(
                 cpu_manifest=cpu_core_manifest,
                 cuda_manifest=cuda_core_manifest,
                 cpu_prefix=cpu_prefix,
@@ -1026,12 +1057,47 @@ def export_program(
             )
             if disp_bridge is None:
                 raise ValueError(
-                    f"AbiBridge {bridge.name!r} does not implement emit_universal_dispatcher for target='universal'"
+                    f"AbiBridge {resolved_bridge.name!r} does not implement emit_universal_dispatcher for target='universal'"
                 )
-            cuda_bundle_src = cuda_core.cuda_source + "\n" + cuda_bridge.source
-            cpu_bundle_src = (
-                cpu_cpp_core + "\n" + cpu_bridge.source + "\n" + disp_bridge.source
-            )
+            if disp_bridge.exclusive_exports:
+                cuda_bundle_src = cuda_core.cuda_source + "\n" + cuda_bridge.source
+                cpu_bundle_src = (
+                    cpu_cpp_core + "\n" + cpu_bridge.source + "\n" + disp_bridge.source
+                )
+                export_syms = disp_bridge.exported_symbols
+            else:
+                # Dual-ABI coexistence: expose BOTH canonical model.h (<prefix>model_*)
+                # and the domain bridge C ABI from the same universal .so.
+                cuda_shim = emit_cuda_model_abi_shim(
+                    prefix=cuda_prefix,
+                    manifest=cuda_core_manifest,
+                    default_weights_filename=f"{name}.weights.bin",
+                    include_jit_aliases=False,
+                )
+                disp_model_cpp = emit_universal_model_dispatcher_cpp(
+                    cpu_core_manifest,
+                    prefix=prefix,
+                    cpu_prefix=cpu_prefix,
+                    cuda_prefix=cuda_prefix,
+                    payload_sym_prefix=f"{prefix}u_",
+                    default_weights_filename=f"{name}.weights.bin",
+                )
+                cuda_bundle_src = (
+                    cuda_core.cuda_source + "\n" + cuda_shim + "\n" + cuda_bridge.source
+                )
+                cpu_bundle_src = (
+                    cpu_cpp_core
+                    + "\n"
+                    + disp_model_cpp
+                    + "\n"
+                    + cpu_bridge.source
+                    + "\n"
+                    + disp_bridge.source
+                )
+                export_syms = (
+                    *generic_model_exported_symbols(prefix, include_file_io=True),
+                    *disp_bridge.exported_symbols,
+                )
             extra_incs = tuple(
                 dict.fromkeys(
                     (
@@ -1041,7 +1107,6 @@ def export_program(
                     )
                 )
             )
-            export_syms = disp_bridge.exported_symbols
             if disp_bridge.manifest_extra:
                 manifest.update(disp_bridge.manifest_extra)
         else:
@@ -1177,15 +1242,26 @@ def export_program(
         )
         shared_weights_layout = dict(cuda_core_manifest["weights_bin"])
 
-        if bridge is not None:
-            b_out = bridge.emit(
+        if resolved_bridge is not None:
+            b_out = resolved_bridge.emit(
                 target="cuda",
                 core_manifest=cuda_core_manifest,
                 prefix=prefix,
                 weights_sha256=weights_sha256,
                 export_c_abi=True,
             )
-            cuda_bundle_src = cuda_core.cuda_source + "\n" + b_out.source
+            if b_out.exclusive_exports:
+                cuda_bundle_src = cuda_core.cuda_source + "\n" + b_out.source
+            else:
+                cuda_shim = emit_cuda_model_abi_shim(
+                    prefix=prefix,
+                    manifest=cuda_core_manifest,
+                    default_weights_filename=f"{name}.weights.bin",
+                    include_jit_aliases=False,
+                )
+                cuda_bundle_src = (
+                    cuda_core.cuda_source + "\n" + cuda_shim + "\n" + b_out.source
+                )
             extra_incs = b_out.include_dirs
             if b_out.manifest_extra:
                 manifest.update(b_out.manifest_extra)
@@ -1290,15 +1366,23 @@ def export_program(
             bridge_target: typing.Literal["cpu", "wasm"] = (
                 "wasm" if (has_wasm or has_wasm_mt) and not has_cpu else "cpu"
             )
-            if bridge is not None:
-                b_out = bridge.emit(
+            if resolved_bridge is not None:
+                b_out = resolved_bridge.emit(
                     target=bridge_target,
                     core_manifest=cpu_core_manifest,
                     prefix=prefix,
                     weights_sha256=weights_sha256,
                     export_c_abi=True,
                 )
-                extra_src = b_out.source
+                if has_cpu and not b_out.exclusive_exports:
+                    model_extras = emit_cpu_model_abi_extras(
+                        cpu_core_manifest,
+                        prefix=prefix,
+                        default_weights_filename=f"{name}.weights.bin",
+                    )
+                    extra_src = model_extras + "\n" + b_out.source
+                else:
+                    extra_src = b_out.source
                 extra_incs = b_out.include_dirs
                 if b_out.manifest_extra:
                     manifest.update(b_out.manifest_extra)
@@ -1570,8 +1654,14 @@ def export_program(
         manifest["weights_file"] = weights_path.name
         manifest["weights_bytes"] = len(weights_blob)
         manifest["weights_sha256"] = weights_sha256
+    if resolved_bridge is not None:
+        manifest["abi_bridge"] = resolved_bridge.name
     if dyn.metadata:
-        manifest.setdefault("metadata", {}).update(dyn.metadata)
+        serializable_meta = {
+            k: v for k, v in dyn.metadata.items() if not isinstance(v, AbiBridge)
+        }
+        if serializable_meta:
+            manifest.setdefault("metadata", {}).update(serializable_meta)
     if manifest_metadata:
         manifest.update(manifest_metadata)
 
@@ -1602,6 +1692,7 @@ def export_program(
 __all__ = [
     "AbiBridge",
     "AbiBridgeOutput",
+    "AbiBridgeProvider",
     "CompanionProgram",
     "CpuCompileOptions",
     "CudaCompileOptions",

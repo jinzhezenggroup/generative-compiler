@@ -27,6 +27,7 @@ if typing.TYPE_CHECKING:
     from .tensor.export import (
         AbiBridge,
         AbiBridgeOutput,
+        AbiBridgeProvider,
         CompanionProgram,
         CpuCompileOptions,
         CudaCompileOptions,
@@ -51,6 +52,7 @@ _LAZY_ROOT_EXPORTS: dict[str, tuple[str, str]] = {
     "ExportTarget": ("tensor.export", "ExportTarget"),
     "AbiBridge": ("tensor.export", "AbiBridge"),
     "AbiBridgeOutput": ("tensor.export", "AbiBridgeOutput"),
+    "AbiBridgeProvider": ("tensor.export", "AbiBridgeProvider"),
     "CompanionProgram": ("tensor.export", "CompanionProgram"),
     "CpuCompileOptions": ("tensor.export", "CpuCompileOptions"),
     "CudaCompileOptions": ("tensor.export", "CudaCompileOptions"),
@@ -77,6 +79,7 @@ def __getattr__(name: str) -> typing.Any:
 __all__ = [
     "AbiBridge",
     "AbiBridgeOutput",
+    "AbiBridgeProvider",
     "CompanionProgram",
     "CpuCompileOptions",
     "CudaCompileOptions",

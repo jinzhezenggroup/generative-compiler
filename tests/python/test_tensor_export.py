@@ -14,12 +14,15 @@ import generative_compiler as gc
 import numpy as np
 import pytest
 from generative_compiler.mlip import (
+    MlipModelSpec,
     lammps_abi_bridge,
     molecular_abi_bridge,
 )
+from generative_compiler.mlip.array_api_trace import ArrayApiTracer, TracedMlipProgram
 from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 from generative_compiler.tensor import (
     AbiBridgeOutput,
+    AbiBridgeProvider,
     CompanionProgram,
     CpuCompileOptions,
     CudaCompileOptions,
@@ -487,16 +490,24 @@ def test_custom_abi_bridge_and_mlip_direct_generic_export(tmp_path: Path) -> Non
         edge_dtype="float32",
     )
     assert isinstance(traced, DynamicProgramLike)
+    assert isinstance(traced, AbiBridgeProvider)
+    assert traced.spec == spec
 
-    # (a) Direct generic export -> standard model.h C ABI, zero MLIP wrapper needed!
-    generic_mlip = export_program(
+    # (a) Zero-config auto-detection (bridge="auto" default): NO bridge argument needed!
+    #     Produces ONE dual-ABI .so exposing BOTH canonical model.h AND mlip_cuda.h!
+    auto_mlip = export_program(
         traced,
-        tmp_path / "mlip_generic_cpu",
+        tmp_path / "mlip_auto_cpu",
         target="cpu",
-        name="toy_generic",
+        name="toy_auto",
         cpu=CpuCompileOptions(openmp=False, compiler_cache=None),
     )
-    runner = load_exported_program(generic_mlip)
+    assert auto_mlip.so_path is not None
+    assert auto_mlip.manifest["abi_bridge"] == "mlip_lammps_abi"
+    auto_lib = ctypes.CDLL(str(auto_mlip.so_path))
+    assert hasattr(auto_lib, "gqc_model_run_bound")
+    assert hasattr(auto_lib, "gqc_mlip_cuda_eval_host")
+    runner = load_exported_program(auto_mlip)
     try:
         ev = np.array([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=np.float32)
         out = runner.run({"edge_vec": ev})
@@ -505,7 +516,112 @@ def test_custom_abi_bridge_and_mlip_direct_generic_export(tmp_path: Path) -> Non
     finally:
         runner.close()
 
-    # (b) Same trace + composable lammps_abi_bridge -> exports mlip_cuda.h symbols!
+    # (b) Explicit opt-out (bridge=None): pure model.h only, zero MLIP symbols!
+    pure_mlip = export_program(
+        traced,
+        tmp_path / "mlip_pure_cpu",
+        target="cpu",
+        name="toy_pure",
+        bridge=None,
+        cpu=CpuCompileOptions(openmp=False, compiler_cache=None),
+    )
+    assert pure_mlip.so_path is not None
+    assert "abi_bridge" not in pure_mlip.manifest
+    pure_lib = ctypes.CDLL(str(pure_mlip.so_path))
+    assert hasattr(pure_lib, "gqc_model_run_bound")
+    assert not hasattr(pure_lib, "gqc_mlip_cuda_eval_host")
+
+    # (c) Auto-detected dual-ABI universal export emits AND compiles BOTH model.h AND mlip_cuda.h
+    #     into ONE zero-CUDA-DT_NEEDED .so!
+    auto_uni = export_program(
+        traced,
+        tmp_path / "mlip_auto_uni",
+        target="universal",
+        name="toy_auto_uni",
+        emit_only=True,
+    )
+    assert auto_uni.cpp_path is not None and auto_uni.cu_path is not None
+    assert auto_uni.manifest["abi_bridge"] == "mlip_lammps_abi"
+    uni_cpp = auto_uni.cpp_path.read_text(encoding="utf-8")
+    uni_cu = auto_uni.cu_path.read_text(encoding="utf-8")
+    assert "gqc_model_run_device" in uni_cpp and "gqc_mlip_cuda_eval_host" in uni_cpp
+    assert "gqc_model_run_device" in uni_cu and "gqc_mlip_cuda_eval_device" in uni_cu
+
+    dummy_payload = tmp_path / "dummy_dual_payload.bin"
+    dummy_payload.write_bytes(b"\x7fELFDUMMY")
+    dual_asm = tmp_path / "dual_payload.S"
+    dual_asm.write_text(
+        build_payload_incbin_asm(dummy_payload, sym_prefix="gqc_u_"),
+        encoding="utf-8",
+    )
+    dual_so = tmp_path / "mlip_auto_uni" / "toy_auto_uni.so"
+    compile_cpu_shared_library(
+        auto_uni.cpp_path,
+        dual_so,
+        options=CpuCompileOptions(openmp=False, compiler_cache=None),
+        extra_sources=(dual_asm,),
+    )
+    dual_lib = ctypes.CDLL(str(dual_so))
+    assert hasattr(dual_lib, "gqc_model_run_bound")
+    assert hasattr(dual_lib, "gqc_mlip_cuda_eval_host")
+    man_uni = json.loads(auto_uni.manifest_path.read_text(encoding="utf-8"))
+    man_uni["so_file"] = dual_so.name
+    auto_uni.manifest_path.write_text(json.dumps(man_uni), encoding="utf-8")
+    uni_runner = load_exported_program(auto_uni.manifest_path)
+    try:
+        ev = np.array([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=np.float32)
+        out_u = uni_runner.run({"edge_vec": ev})
+        np.testing.assert_allclose(out_u["energy"], 2.5, atol=1e-5)
+        np.testing.assert_allclose(out_u["edge_grad"], ev, atol=1e-5)
+    finally:
+        uni_runner.close()
+
+    # (d) Auto-detected coordinate-MLIP WASM export attaches molecular_abi_bridge automatically!
+    tr_coord = ArrayApiTracer()
+    coords = tr_coord.register_input("coords", (3, 3), dtype="float32")
+    atype = tr_coord.register_input("atype", (3,), dtype="int64")
+    src_idx = tr_coord.register_input("src_idx", (4,), dtype="int64")
+    dst_idx = tr_coord.register_input("dst_idx", (4,), dtype="int64")
+    e_bias = tr_coord.register_input("e_bias", (2,), dtype="float32")
+    with tr_coord.activate():
+        dvec = tr_coord.take(coords, dst_idx, axis=0) - tr_coord.take(
+            coords, src_idx, axis=0
+        )
+        energy = tr_coord.sum(dvec * dvec) + tr_coord.sum(
+            tr_coord.take(e_bias, atype, axis=0)
+        )
+        forces = coords * (-2.0)
+    coord_spec = MlipModelSpec(architecture="toy-coord", type_map=("H", "O"), rcut=4.0)
+    coord_traced = TracedMlipProgram(
+        program=Program({"energy": energy.node, "forces": forces.node}),
+        dynamic_axes={
+            "coords": {0: "N"},
+            "atype": {0: "N"},
+            "src_idx": {0: "E"},
+            "dst_idx": {0: "E"},
+        },
+        symbol_order=("N", "E"),
+        weight_feeds={"e_bias": np.array([0.1, -0.2], dtype=np.float32)},
+        seed_input_name="coords",
+        index_target_symbols={"src_idx": "N", "dst_idx": "N"},
+        spec=coord_spec,
+    )
+    fake_emxx, log_path = _make_fake_emxx(tmp_path)
+    auto_wasm = export_program(
+        coord_traced,
+        tmp_path / "mlip_auto_wasm",
+        target="wasm",
+        name="toy_coord_auto",
+        wasm=WasmCompileOptions(emxx=str(fake_emxx), compiler_cache=None),
+    )
+    assert auto_wasm.manifest["abi_bridge"] == "mlip_molecular_ef_abi"
+    wasm_argv = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+    exported_arg = next(a for a in wasm_argv if a.startswith("-sEXPORTED_FUNCTIONS="))
+    exported_syms = json.loads(exported_arg.split("=", 1)[1])
+    assert "_gqc_model_run_bound" in exported_syms
+    assert "_mlip_eval" in exported_syms
+
+    # (e) Explicit lammps_abi_bridge & molecular_abi_bridge validation still work cleanly.
     lammps_art = export_program(
         traced,
         tmp_path / "mlip_lammps_cpu",
@@ -517,8 +633,8 @@ def test_custom_abi_bridge_and_mlip_direct_generic_export(tmp_path: Path) -> Non
     assert lammps_art.so_path is not None
     lammps_lib = ctypes.CDLL(str(lammps_art.so_path))
     assert hasattr(lammps_lib, "gqc_mlip_cuda_eval_host")
+    assert hasattr(lammps_lib, "gqc_model_run_bound")
 
-    # (c) molecular_abi_bridge rejects edge-graph traces cleanly.
     with pytest.raises(ValueError, match="coordinate-based trace"):
         export_program(
             traced,

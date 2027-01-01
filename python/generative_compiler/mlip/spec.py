@@ -13,7 +13,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import typing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .array_api_trace import (
@@ -247,7 +247,7 @@ def trace_edge_mlip(
         rcut=float(rcut),
         training_level=str(training_level),
     )
-    return traced, spec
+    return replace(traced, spec=spec), spec
 
 
 @dataclass(frozen=True)
@@ -414,7 +414,7 @@ def trace_dense_nlist_mlip(
             "nlist_mixed_types": bool(mixed_types),
         },
     )
-    return traced, spec
+    return replace(traced, spec=spec), spec
 
 
 MlipFrontendLoader = typing.Callable[..., tuple[TracedMlipProgram, MlipModelSpec]]
@@ -494,7 +494,10 @@ def load_and_trace_mlip(
     src_str = str(source)
     key = frontend.strip().lower()
     if key == "python" or (key == "auto" and src_str.startswith("python:")):
-        return _load_python_callable_mlip(src_str, **kwargs)
+        traced_py, spec_py = _load_python_callable_mlip(src_str, **kwargs)
+        if traced_py.spec is None:
+            traced_py = replace(traced_py, spec=spec_py)
+        return traced_py, spec_py
 
     _ensure_builtin_frontends()
     if key == "auto":
@@ -510,4 +513,7 @@ def load_and_trace_mlip(
         raise ValueError(
             f"unknown MLIP frontend {frontend!r}; registered frontends: {avail} (or 'python:mod:fn')"
         )
-    return loader(source, **kwargs)
+    traced_out, spec_out = loader(source, **kwargs)
+    if traced_out.spec is None:
+        traced_out = replace(traced_out, spec=spec_out)
+    return traced_out, spec_out

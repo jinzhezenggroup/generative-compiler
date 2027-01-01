@@ -32,6 +32,11 @@ from generative_compiler.tensor import (
 )
 from generative_compiler.tensor import ir as tensor_ir
 
+if typing.TYPE_CHECKING:
+    from generative_compiler.tensor.export import AbiBridge, ExportTarget
+
+    from .spec import MlipModelSpec
+
 from ._symbolic_int import (
     _compute_sliced_shape as _compute_sliced_shape,
 )
@@ -116,6 +121,69 @@ class TracedMlipProgram:
     symbol_order: tuple[str, ...]
     seed_input_name: str
     index_target_symbols: dict[str, str] = field(default_factory=dict)
+    spec: MlipModelSpec | None = None
+
+    def default_abi_bridge(
+        self,
+        targets: tuple[ExportTarget, ...],
+        *,
+        name: str,
+        precision_mode: str = "fp32",
+    ) -> AbiBridge | None:
+        """Auto-select the matching MLIP C-ABI bridge from graph signature and attached ``spec``."""
+        if self.spec is None:
+            return None
+        from .bridges import lammps_abi_bridge, molecular_abi_bridge
+
+        input_names = {
+            nd.attrs["name"] for nd in self.program.nodes if nd.op == "input"
+        }
+        output_names = set(self.program.outputs)
+        is_coord_ef = (
+            "coords" in input_names
+            and "atype" in input_names
+            and "forces" in output_names
+        )
+        is_coord_hvp = (
+            "coords" in input_names and "atype" in input_names and "hvp" in output_names
+        )
+        if (is_coord_ef or is_coord_hvp) and all(
+            t in ("cpu", "wasm", "wasm_mt", "webgpu") for t in targets
+        ):
+            return molecular_abi_bridge(
+                self.spec,
+                kind="hvp" if (is_coord_hvp and not is_coord_ef) else "ef",
+                exclusive_exports=False,
+            )
+
+        is_dense_nlist = (
+            "extended_coord" in input_names
+            and "energy" in output_names
+            and "coord_grad" in output_names
+        )
+        is_edge_graph = (
+            "edge_vec" in input_names
+            and "energy" in output_names
+            and "edge_grad" in output_names
+        )
+        if (is_edge_graph or is_dense_nlist) and any(
+            t in ("cpu", "cuda", "universal") for t in targets
+        ):
+            supports_verlet = False
+            if "cuda" in targets and is_edge_graph and not is_dense_nlist:
+                from .cuda_export import _probe_smooth_cutoff_verlet_safe
+
+                supports_verlet = _probe_smooth_cutoff_verlet_safe(
+                    self, float(self.spec.rcut)
+                )
+            return lammps_abi_bridge(
+                self.spec,
+                model_id=name,
+                precision_mode=precision_mode,
+                supports_verlet_skin_reuse=supports_verlet,
+                exclusive_exports=False,
+            )
+        return None
 
 
 class _TracerLinalg:
