@@ -1846,3 +1846,27 @@ def match_fused_fp32_mlp_chain(
         )
 
     return None
+
+
+def emit_hidden_vec2_load(
+    ptr_name: str,
+    off: int,
+    out_var: str,
+    *,
+    h_real: int,
+    h_is_padded: bool,
+    indent: str = "      ",
+) -> tuple[str, str]:
+    """Emit safe ``float2`` load for hidden-width static vectors (bounds-checked when padded)."""
+    if not h_is_padded:
+        decl = f"    const float2* __restrict__ {ptr_name} = reinterpret_cast<const float2*>(static_arena + {off}ULL);\n"
+        load = f"{indent}const float2 {out_var} = __ldg({ptr_name} + ((wn0 + nt * 8) >> 1) + t);\n"
+    else:
+        decl = f"    const float* __restrict__ {ptr_name} = reinterpret_cast<const float*>(static_arena + {off}ULL);\n"
+        load = (
+            f"{indent}const int {out_var}_c = wn0 + nt * 8 + t * 2;\n"
+            f"{indent}const float2 {out_var} = make_float2("
+            f"({out_var}_c < {h_real}) ? __ldg({ptr_name} + {out_var}_c) : 0.0f, "
+            f"({out_var}_c + 1 < {h_real}) ? __ldg({ptr_name} + {out_var}_c + 1) : 0.0f);\n"
+        )
+    return decl, load

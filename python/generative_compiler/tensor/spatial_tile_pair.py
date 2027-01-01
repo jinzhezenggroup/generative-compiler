@@ -39,7 +39,7 @@ from generative_compiler.tensor.optimize import (
     prepare_for_backend,
     prune_ad_zero_branches,
 )
-from generative_compiler.tensor.program import Program
+from generative_compiler.tensor.program import Program, rebuild_program
 from generative_compiler.tensor.rational_surrogate import emit_rat44_cpp_prelude
 from generative_compiler.tensor.scalar_cpp import emit_scalar_cpp
 from generative_compiler.tensor.types import TensorSpec
@@ -69,26 +69,7 @@ def _is_zero_constant(node: Node) -> bool:
 def _rebuild_with_replacements(
     program: Program, replacements: dict[Node, Node]
 ) -> Program:
-    memo: dict[Node, Node] = {}
-
-    def clone(nd: Node) -> Node:
-        if nd in replacements:
-            return replacements[nd]
-        if nd in memo:
-            return memo[nd]
-        new_inputs = tuple(clone(a) for a in nd.inputs)
-        out = (
-            nd
-            if new_inputs == nd.inputs
-            else Node(nd.op, new_inputs, nd.spec, nd.attributes)
-        )
-        memo[nd] = out
-        return out
-
-    return Program(
-        {k: clone(v) for k, v in program.outputs.items()},
-        provenance=program.provenance,
-    )
+    return rebuild_program(program, replacements)
 
 
 def _canonicalize_non_diff(out_map: dict[str, Node], provenance: typing.Any) -> Program:

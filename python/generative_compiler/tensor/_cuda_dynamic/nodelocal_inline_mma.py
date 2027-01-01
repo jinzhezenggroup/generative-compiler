@@ -115,25 +115,34 @@ class InlineMmaGemmSpec:
         return ((self.n_dim + 15) // 16) * 16
 
 
-def _unwrap_inline_a_operand(
+def unwrap_inline_a_operand(
     plan: typing.Any,
     a_step: int,
     sym_shapes: list[tuple[SymDim, ...]],
     sym_name: str,
-    expected_w: int,
-) -> tuple[int, int, int] | None:
-    """Unwrap virtual pure views / contiguous inner slices to ``(base, col_lo, src_w)``.
+    *,
+    r_sub: int,
+    k_dim: int,
+    allow_strided_slice: bool = False,
+) -> tuple[int, int, int, int] | None:
+    """Unwrap virtual views / slices to ``(base, col_lo, src_w, sub_stride)``.
 
-    Returns ``None`` if ``a_step`` involves a non-contiguous view (e.g. non-unit
-    transpose, concat, gather, or broadcast) that cannot be addressed by a fixed
-    inner column offset inside a single per-node row.
+    When ``allow_strided_slice=False``, requires a single contiguous column span
+    of width ``k_dim`` (with ``r_sub == 1`` and ``sub_stride == k_dim``). When
+    ``allow_strided_slice=True``, also allows inner-axis slices across ``r_sub``
+    subrows addressable as ``col_lo + p * sub_stride + k``.
     """
     cur = a_step
     col_lo = 0
+    sub_stride = k_dim
+    strided_sliced = False
     while plan.steps[cur].virtual:
         st = plan.steps[cur]
         op = st.node.op
         if op in ("reshape", "stop_gradient") and len(st.inputs) == 1:
+            if strided_sliced and op == "reshape":
+                # Keep reshape-over-strided-slice conservative unless inner layout is preserved.
+                return None
             cur = st.inputs[0]
             continue
         if op == "transpose" and len(st.inputs) == 1:
@@ -155,6 +164,8 @@ def _unwrap_inline_a_operand(
                 continue
             return None
         if op == "slice" and len(st.inputs) == 1:
+            if strided_sliced:
+                return None
             src = st.inputs[0]
             src_sh = sym_shapes[src]
             ranges = tuple(st.node.attrs["ranges"])
@@ -171,7 +182,7 @@ def _unwrap_inline_a_operand(
             if dyn_ax < 0:
                 return None
             # Dynamic axis must not be sliced; after it, allow at most one
-            # contiguous outer slice axis whose trailing axes are full-extent.
+            # non-full slice axis.
             if ranges[dyn_ax][0] != 0 or ranges[dyn_ax][1] != int(
                 plan.steps[src].node.spec.shape[dyn_ax]
             ):
@@ -188,7 +199,27 @@ def _unwrap_inline_a_operand(
                 trailing_w = 1
                 for ax in range(sl_ax + 1, len(src_sh)):
                     trailing_w *= int(plan.steps[src].node.spec.shape[ax])
-                col_lo += int(ranges[sl_ax][0]) * trailing_w
+                lo_s, hi_s = int(ranges[sl_ax][0]), int(ranges[sl_ax][1])
+                if not allow_strided_slice:
+                    col_lo += lo_s * trailing_w
+                else:
+                    outer_prod = 1
+                    for ax in range(dyn_ax + 1, sl_ax):
+                        outer_prod *= int(plan.steps[src].node.spec.shape[ax])
+                    ext_s = int(plan.steps[src].node.spec.shape[sl_ax])
+                    if outer_prod == 1:
+                        col_lo += lo_s * trailing_w
+                    elif (
+                        r_sub > 1
+                        and outer_prod == r_sub
+                        and (hi_s - lo_s) * trailing_w == k_dim
+                        and col_lo == 0
+                    ):
+                        col_lo = lo_s * trailing_w
+                        sub_stride = ext_s * trailing_w
+                        strided_sliced = True
+                    else:
+                        return None
             cur = src
             continue
         return None
@@ -200,9 +231,31 @@ def _unwrap_inline_a_operand(
     if sp_base.sym != sym_name:
         return None
     src_w = int(sp_base.factor)
-    if col_lo < 0 or col_lo + expected_w > src_w:
+    if col_lo < 0 or col_lo + (r_sub - 1) * sub_stride + k_dim > src_w:
         return None
-    return cur, col_lo, src_w
+    return cur, col_lo, src_w, sub_stride
+
+
+def _unwrap_inline_a_operand(
+    plan: typing.Any,
+    a_step: int,
+    sym_shapes: list[tuple[SymDim, ...]],
+    sym_name: str,
+    expected_w: int,
+) -> tuple[int, int, int] | None:
+    """Unwrap virtual pure views / contiguous inner slices to ``(base, col_lo, src_w)``."""
+    res = unwrap_inline_a_operand(
+        plan,
+        a_step,
+        sym_shapes,
+        sym_name,
+        r_sub=1,
+        k_dim=expected_w,
+        allow_strided_slice=False,
+    )
+    if res is None:
+        return None
+    return res[0], res[1], res[2]
 
 
 def match_inline_mma_gemms(

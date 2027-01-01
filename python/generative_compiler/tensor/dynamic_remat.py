@@ -66,6 +66,39 @@ _TRIVIAL_VIEW_OPS = frozenset(
     ("reshape", "transpose", "broadcast", "slice", "stop_gradient")
 )
 
+
+def _emit_remat_cone_dfs(
+    root: int,
+    needed: set[int],
+    local_map: dict[int, int],
+    *,
+    nodes: typing.Sequence[tuple[Node, tuple[int, ...]]],
+    old_to_new: typing.Sequence[int],
+    new_nodes: list[tuple[Node, tuple[int, ...]]],
+) -> int:
+    """Emit a phase-local rematerialized subgraph cone in iterative DFS post-order."""
+    if root in local_map:
+        return local_map[root]
+    dfs_stack: list[tuple[int, bool]] = [(root, False)]
+    while dfs_stack:
+        u, expanded = dfs_stack.pop()
+        if u in local_map:
+            continue
+        if expanded:
+            c_nd, c_ops = nodes[u]
+            remapped_ops = tuple(
+                local_map[ch] if ch in local_map else old_to_new[ch] for ch in c_ops
+            )
+            local_map[u] = len(new_nodes)
+            new_nodes.append((c_nd, remapped_ops))
+        else:
+            dfs_stack.append((u, True))
+            for ch in reversed(nodes[u][1]):
+                if ch in needed and ch not in local_map:
+                    dfs_stack.append((ch, False))
+    return local_map[root]
+
+
 # Pure cheap ALU ops (~1 FLOP/element).
 _CHEAP_ALU_OPS = (
     frozenset(
@@ -1333,26 +1366,14 @@ def _run_mincut_remat(
     insert_phase_at: dict[int, int] = {phase_insert_pos[p]: p for p in phase_remat_plan}
 
     def _emit_cone_dfs(root: int, needed: set[int], local_map: dict[int, int]) -> int:
-        if root in local_map:
-            return local_map[root]
-        dfs_stack: list[tuple[int, bool]] = [(root, False)]
-        while dfs_stack:
-            u, expanded = dfs_stack.pop()
-            if u in local_map:
-                continue
-            if expanded:
-                c_nd, c_ops = nodes[u]
-                remapped_ops = tuple(
-                    local_map[ch] if ch in local_map else old_to_new[ch] for ch in c_ops
-                )
-                local_map[u] = len(new_nodes)
-                new_nodes.append((c_nd, remapped_ops))
-            else:
-                dfs_stack.append((u, True))
-                for ch in reversed(nodes[u][1]):
-                    if ch in needed and ch not in local_map:
-                        dfs_stack.append((ch, False))
-        return local_map[root]
+        return _emit_remat_cone_dfs(
+            root,
+            needed,
+            local_map,
+            nodes=nodes,
+            old_to_new=old_to_new,
+            new_nodes=new_nodes,
+        )
 
     for old_i in range(n_steps):
         if not jit_emit_before_consumer:

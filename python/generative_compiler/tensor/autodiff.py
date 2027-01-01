@@ -27,6 +27,7 @@ from types import MappingProxyType
 
 import numpy as np
 
+from .ad_program import _select_names
 from .interpreter import _evaluate, evaluate_nodes
 from .ir import (
     BOOLEAN_VIEWS,
@@ -397,24 +398,6 @@ def _validate_cotangents(
             )
         result[name] = _validate_vector(value, node.spec, f"cotangent {name}")
     return result
-
-
-def _select_names(mapping: Mapping, names: typing.Any, label: str) -> dict:
-    """Select requested names without silently accepting typos or duplicates."""
-    if names is None:
-        return dict(mapping)
-    if isinstance(names, str):
-        raise TypeError(f"{label} names must be an iterable, not a string")
-    selected = {}
-    for name in names:
-        if not isinstance(name, str) or name not in mapping:
-            raise ValueError(f"unknown {label} name: {name!r}")
-        if name in selected:
-            raise ValueError(f"duplicate {label} name: {name}")
-        selected[name] = mapping[name]
-    if not selected:
-        raise ValueError(f"at least one {label} name is required")
-    return selected
 
 
 def _require_general_inputs(program: Program, names: typing.Any) -> None:

@@ -16,9 +16,9 @@ import numpy as np
 
 from ..array_api import namespace as array_ns
 from ..array_api import standard_2025 as array_std
+from ..array_api._symbolic_int import _IntExprMixin
 from ..array_api.array import SymbolicArray
-from ..mlip._symbolic_int import _IntExprMixin
-from ..mlip.array_api_trace import ArrayApiTracer, TracedMlipProgram
+from ..array_api.tracer import ArrayApiTracer, normalize_axis, resolve_view_shape
 from ..mlip.export_common import (
     finalize_edge_mlip_program,
     init_edge_mlip_tracer,
@@ -37,6 +37,7 @@ if typing.TYPE_CHECKING:
 
     from typing_extensions import Self
 
+    from ..mlip.array_api_trace import TracedMlipProgram
     from ..mlip.spec import MlipModelSpec
 
 CustomOpHandler = typing.Callable[
@@ -310,22 +311,8 @@ def _is_sym(x: typing.Any) -> bool:
     return isinstance(x, (SymbolicArray, _IntExprMixin))
 
 
-def _normalize_axis(ax: int, ndim: int) -> int:
-    return ax + ndim if ax < 0 else ax
-
-
-def _resolve_view_shape(
-    in_shape: tuple[int, ...], target: typing.Sequence[int]
-) -> tuple[int, ...]:
-    total = math.prod(in_shape) if in_shape else 1
-    out = [int(d) for d in target]
-    neg_idx = [i for i, d in enumerate(out) if d == -1]
-    if neg_idx:
-        if len(neg_idx) != 1:
-            raise ValueError(f"Only one -1 dimension allowed in view target {target}")
-        known = math.prod(d for d in out if d != -1) if len(out) > 1 else 1
-        out[neg_idx[0]] = total // known
-    return tuple(out)
+_normalize_axis = normalize_axis
+_resolve_view_shape = resolve_view_shape
 
 
 def _sanitize_ir_name(raw: str, used: set[str]) -> str:

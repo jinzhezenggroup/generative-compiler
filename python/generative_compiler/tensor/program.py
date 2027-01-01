@@ -12,7 +12,7 @@ import json
 import typing
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from types import MappingProxyType
 
@@ -326,3 +326,55 @@ class Program:
             return result
 
         return cls.from_payload(json.loads(source, object_pairs_hook=reject_duplicates))
+
+
+def rebuild_program(
+    program: Program,
+    replacements: Mapping[Node, Node],
+    *,
+    recompute_differentiable: bool = False,
+    preserve_provenance: bool = True,
+) -> Program:
+    """Clone ``program`` substituting nodes present in ``replacements``.
+
+    When ``recompute_differentiable`` is ``True``, each non-input node's
+    ``spec.differentiable`` flag is recomputed bottom-up from its replaced
+    inputs (preserving non-differentiable ``bool`` / ``compare`` results and
+    ``where`` value branches).
+    """
+    memo: dict[Node, Node] = {}
+
+    def _clone(nd: Node) -> Node:
+        if nd in memo:
+            return memo[nd]
+        if nd in replacements:
+            out = replacements[nd]
+        elif recompute_differentiable and nd.op == "input":
+            out = Node(nd.op, (), nd.spec, nd.attributes)
+        else:
+            new_inputs = tuple(_clone(a) for a in nd.inputs)
+            if recompute_differentiable:
+                if nd.spec.dtype == "bool" or nd.op == "compare":
+                    diff = False
+                elif nd.op == "where":
+                    diff = (
+                        new_inputs[1].spec.differentiable
+                        or new_inputs[2].spec.differentiable
+                    )
+                else:
+                    diff = any(inp.spec.differentiable for inp in new_inputs)
+                new_spec = replace(nd.spec, differentiable=diff)
+                out = Node(nd.op, new_inputs, new_spec, nd.attributes)
+            else:
+                out = (
+                    nd
+                    if new_inputs == nd.inputs
+                    else Node(nd.op, new_inputs, nd.spec, nd.attributes)
+                )
+        memo[nd] = out
+        return out
+
+    return Program(
+        {k: _clone(v) for k, v in program.outputs.items()},
+        provenance=program.provenance if preserve_provenance else None,
+    )

@@ -49,6 +49,7 @@ from .dynamic_remat import (
     _compute_fused_remat_roofline_ai,
     _dce_steps,
     _dinic_min_cut,
+    _emit_remat_cone_dfs,
     _find_fusable_phase_remat_einsums,
     _infer_step_sym_shapes,
     _is_materialized_view,
@@ -1127,26 +1128,14 @@ def _run_macro_tile_mincut_remat(
     phase_local_maps: dict[int, dict[int, int]] = {}
 
     def _emit_cone_dfs(root: int, needed: set[int], local_map: dict[int, int]) -> int:
-        if root in local_map:
-            return local_map[root]
-        dfs_stack: list[tuple[int, bool]] = [(root, False)]
-        while dfs_stack:
-            u, expanded = dfs_stack.pop()
-            if u in local_map:
-                continue
-            if expanded:
-                c_nd, c_ops = nodes[u]
-                remapped_ops = tuple(
-                    local_map[ch] if ch in local_map else old_to_new[ch] for ch in c_ops
-                )
-                local_map[u] = len(new_nodes)
-                new_nodes.append((c_nd, remapped_ops))
-            else:
-                dfs_stack.append((u, True))
-                for ch in reversed(nodes[u][1]):
-                    if ch in needed and ch not in local_map:
-                        dfs_stack.append((ch, False))
-        return local_map[root]
+        return _emit_remat_cone_dfs(
+            root,
+            needed,
+            local_map,
+            nodes=nodes,
+            old_to_new=old_to_new,
+            new_nodes=new_nodes,
+        )
 
     for old_i in range(n_steps):
         nd, ops = nodes[old_i]

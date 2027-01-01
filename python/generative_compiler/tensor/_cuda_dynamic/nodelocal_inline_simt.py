@@ -22,6 +22,7 @@ import dataclasses
 import typing
 
 from ..dynamic_symbolic import SymDim, _sym_product
+from .nodelocal_inline_mma import unwrap_inline_a_operand
 
 if typing.TYPE_CHECKING:
     from ...common.cuda_target import CudaTargetInfo
@@ -171,108 +172,16 @@ def _unwrap_inline_simt_a_operand(
     r_sub: int,
     k_dim: int,
 ) -> tuple[int, int, int, int] | None:
-    """Unwrap virtual views / slices to ``(base, col_lo, src_w, sub_stride)``.
-
-    Supports both contiguous slices and inner-axis slices across ``r_sub``
-    subrows (e.g. ``(S, 2, 128)[:, :, 64:128]`` -> ``col_lo=64, sub_stride=128``).
-    Returns ``None`` if ``a_step`` involves a non-contiguous view that cannot be
-    addressed by ``col_lo + p * sub_stride + k``.
-    """
-    cur = a_step
-    col_lo = 0
-    sub_stride = k_dim
-    strided_sliced = False
-    while plan.steps[cur].virtual:
-        st = plan.steps[cur]
-        op = st.node.op
-        if op in ("reshape", "stop_gradient") and len(st.inputs) == 1:
-            if strided_sliced and op == "reshape":
-                # Keep reshape-over-strided-slice conservative unless inner layout is preserved.
-                return None
-            cur = st.inputs[0]
-            continue
-        if op == "transpose" and len(st.inputs) == 1:
-            src_sh = sym_shapes[st.inputs[0]]
-            axes = tuple(st.node.attrs["axes"])
-            non_unit_in = [
-                ax
-                for ax, d in enumerate(src_sh)
-                if not (d.is_static and int(d.factor) == 1)
-            ]
-            non_unit_out = [
-                ax
-                for ax in axes
-                if not (src_sh[ax].is_static and int(src_sh[ax].factor) == 1)
-            ]
-            if non_unit_in == non_unit_out:
-                cur = st.inputs[0]
-                continue
-            return None
-        if op == "slice" and len(st.inputs) == 1:
-            if strided_sliced:
-                return None
-            src = st.inputs[0]
-            src_sh = sym_shapes[src]
-            ranges = tuple(st.node.attrs["ranges"])
-            if len(ranges) != len(src_sh):
-                return None
-            dyn_ax = -1
-            for ax, d in enumerate(src_sh):
-                if d.sym == sym_name and int(d.factor) == 1:
-                    dyn_ax = ax
-                    break
-                if not (d.is_static and int(d.factor) == 1):
-                    return None
-            if dyn_ax < 0:
-                return None
-            if ranges[dyn_ax][0] != 0 or ranges[dyn_ax][1] != int(
-                plan.steps[src].node.spec.shape[dyn_ax]
-            ):
-                return None
-            sl_ax = -1
-            for ax in range(dyn_ax + 1, len(src_sh)):
-                lo, hi = int(ranges[ax][0]), int(ranges[ax][1])
-                ext = int(plan.steps[src].node.spec.shape[ax])
-                if lo != 0 or hi != ext:
-                    if sl_ax >= 0:
-                        return None
-                    sl_ax = ax
-            if sl_ax >= 0:
-                outer_prod = 1
-                for ax in range(dyn_ax + 1, sl_ax):
-                    outer_prod *= int(plan.steps[src].node.spec.shape[ax])
-                trailing_w = 1
-                for ax in range(sl_ax + 1, len(src_sh)):
-                    trailing_w *= int(plan.steps[src].node.spec.shape[ax])
-                lo_s, hi_s = int(ranges[sl_ax][0]), int(ranges[sl_ax][1])
-                ext_s = int(plan.steps[src].node.spec.shape[sl_ax])
-                if outer_prod == 1:
-                    col_lo += lo_s * trailing_w
-                elif (
-                    r_sub > 1
-                    and outer_prod == r_sub
-                    and (hi_s - lo_s) * trailing_w == k_dim
-                    and col_lo == 0
-                ):
-                    col_lo = lo_s * trailing_w
-                    sub_stride = ext_s * trailing_w
-                    strided_sliced = True
-                else:
-                    return None
-            cur = src
-            continue
-        return None
-
-    base_st = plan.steps[cur]
-    if base_st.node.spec.dtype != "float32":
-        return None
-    sp_base = _sym_product(sym_shapes[cur])
-    if sp_base.sym != sym_name:
-        return None
-    src_w = int(sp_base.factor)
-    if col_lo < 0 or col_lo + (r_sub - 1) * sub_stride + k_dim > src_w:
-        return None
-    return cur, col_lo, src_w, sub_stride
+    """Unwrap virtual views / slices to ``(base, col_lo, src_w, sub_stride)``."""
+    return unwrap_inline_a_operand(
+        plan,
+        a_step,
+        sym_shapes,
+        sym_name,
+        r_sub=r_sub,
+        k_dim=k_dim,
+        allow_strided_slice=True,
+    )
 
 
 def match_inline_simt_gemms(

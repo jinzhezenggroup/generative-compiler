@@ -50,6 +50,7 @@ from .cuda_dynamic_bss_inline_edge import (
     _is_static_step,
     _ravel,
     _resolve_static_offset,
+    _resolve_static_step_exprs,
     _resolve_static_view_root,
     _scalar_step_shape_1,
     _uniform_val_to_float,
@@ -1045,55 +1046,14 @@ def _emit_sharded_subgraph(
         return le if t == 0 else f"({le} + {t * ew})"
 
     def _get_exprs(s: int) -> list[str]:
-        if s in exprs:
-            return exprs[s]
-        sh = sym_shapes[s]
-        assert _is_static_step(sh), f"unresolved dynamic step {s}"
-        size = int(prod(d.factor for d in sh))
-        st = plan.steps[s]
-        dt = st.node.spec.dtype
-        if s in uniform_constants:
-            fv = _uniform_val_to_float(uniform_constants[s])
-            lit = (
-                f"{int(fv)}LL"
-                if dt == "int64"
-                else (
-                    ("1" if fv != 0.0 else "0")
-                    if dt == "bool"
-                    else (_f64_lit(fv) if dt == "float64" else _f32_lit(fv))
-                )
-            )
-            exprs[s] = [lit] * size
-            return exprs[s]
-        if st.node.op == "constant":
-            vals = st.node.attrs.get("values", ())
-            out_l: list[str] = []
-            for v in vals:
-                fv = float(Fraction(*v))
-                if dt == "int64":
-                    out_l.append(f"{int(fv)}LL")
-                elif dt == "float64":
-                    out_l.append(_f64_lit(fv))
-                else:
-                    out_l.append(_f32_lit(fv))
-            exprs[s] = out_l
-            return out_l
-        off = _resolve_static_offset(plan, static_offsets, s)
-        if off is None:
-            raise KeyError(f"missing static offset for step {s}")
-        ctype = (
-            "int64_t"
-            if dt == "int64"
-            else (
-                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
-            )
+        return _resolve_static_step_exprs(
+            s,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            static_offsets=static_offsets,
+            uniform_constants=uniform_constants,
+            exprs=exprs,
         )
-        out_s = [
-            f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {k})"
-            for k in range(size)
-        ]
-        exprs[s] = out_s
-        return out_s
 
     def _materialize_replicated(s: int) -> list[str]:
         """Materialize a PartialSum step to Replicated via subwarp_allsum."""
