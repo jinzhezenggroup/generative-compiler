@@ -43,6 +43,151 @@ SP_DYN = 2
 _FRAC_ZERO = Fraction(0, 1)
 _FRAC_ONE = Fraction(1, 1)
 _FRAC_NEG_ONE = Fraction(-1, 1)
+# Sub-ULP relative zero tolerance for immutable float32 weights: 1e-12 * max_abs
+# is five orders of magnitude below float32 machine epsilon (~1.19e-7), cleanly
+# filtering floating-point orthogonalization/trig round-off noise (~1e-16..1e-13)
+# without affecting any representable float32 contribution.
+_F32_ZERO_REL_TOL = 1e-12
+
+
+def _is_effectively_zero_float(value: float, max_abs: float, dtype: str) -> bool:
+    """Return True if ``value`` is exact zero or sub-ULP float32 round-off noise."""
+    if value == 0.0:
+        return True
+    if dtype == "float32" and max_abs > 0.0:
+        return abs(value) <= max_abs * _F32_ZERO_REL_TOL
+    return False
+
+
+@dataclass(frozen=True)
+class SparseStaticMatrix2D:
+    """Compact CSC/CSR and bipartite connected-block decomposition of a sparse 2D matrix."""
+
+    rows: int
+    cols: int
+    nnz: int
+    density: float
+    # CSC (column-major nonzero lists): for Y[e, c] = sum_{q} X[e, row_idx[q]] * col_vals[q]
+    col_ptr: tuple[int, ...]
+    row_idx: tuple[int, ...]
+    col_vals: tuple[float, ...]
+    # Flat source offsets (r * cols + c) for each CSC entry, used to pack weights at load time.
+    col_src_flat: tuple[int, ...]
+    active_rows: tuple[int, ...]
+    active_cols: tuple[int, ...]
+    connected_blocks: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]
+
+
+def analyze_sparse_static_matrix_2d(
+    values: typing.Any,
+    rows: int,
+    cols: int,
+    *,
+    dtype: str = "float32",
+    max_density: float = 0.60,
+    transpose: bool = False,
+) -> SparseStaticMatrix2D | None:
+    """Analyze a 2D static matrix for structural or sub-ULP-zero sparsity.
+
+    Pure Python (no NumPy import required) so it is safe across AOT compiler
+    boundaries. When ``transpose=True``, analyzes the transposed ``(cols, rows)``
+    view while keeping ``col_src_flat`` mapped to the original flat storage layout.
+    Returns ``None`` if the matrix is empty, all-zero, or denser than ``max_density``.
+    """
+    total = rows * cols
+    if rows <= 0 or cols <= 0 or total <= 0:
+        return None
+    flat_raw = _flatten_host_values(values)
+    if len(flat_raw) != total:
+        return None
+    fvals = [float(v) for v in flat_raw]
+    if not all(math.isfinite(v) for v in fvals):
+        return None
+    max_abs = max((abs(v) for v in fvals), default=0.0)
+    if max_abs == 0.0:
+        return None
+
+    out_rows = cols if transpose else rows
+    out_cols = rows if transpose else cols
+    col_entries: list[list[tuple[int, float, int]]] = [[] for _ in range(out_cols)]
+    row_adj: list[list[int]] = [[] for _ in range(out_rows)]
+    col_adj: list[list[int]] = [[] for _ in range(out_cols)]
+    nnz = 0
+    for r_orig in range(rows):
+        base_orig = r_orig * cols
+        for c_orig in range(cols):
+            src_flat = base_orig + c_orig
+            v = fvals[src_flat]
+            if _is_effectively_zero_float(v, max_abs, dtype):
+                continue
+            r_eff = c_orig if transpose else r_orig
+            c_eff = r_orig if transpose else c_orig
+            col_entries[c_eff].append((r_eff, v, src_flat))
+            row_adj[r_eff].append(c_eff)
+            col_adj[c_eff].append(r_eff)
+            nnz += 1
+
+    density = nnz / float(total)
+    if nnz == 0 or density > max_density:
+        return None
+
+    col_ptr: list[int] = [0]
+    row_idx: list[int] = []
+    col_vals: list[float] = []
+    col_src_flat: list[int] = []
+    for c_eff in range(out_cols):
+        entries_c = col_entries[c_eff]
+        if transpose:
+            entries_c.sort(key=lambda item: item[0])
+        for r_eff, v, sf in entries_c:
+            row_idx.append(r_eff)
+            col_vals.append(v)
+            col_src_flat.append(sf)
+        col_ptr.append(len(row_idx))
+
+    # Bipartite connected components of nonzero entries.
+    vis_r = [False] * out_rows
+    vis_c = [False] * out_cols
+    blocks: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    for r0 in range(out_rows):
+        if vis_r[r0] or not row_adj[r0]:
+            continue
+        rb: list[int] = []
+        cb: list[int] = []
+        stack: list[tuple[bool, int]] = [(True, r0)]
+        vis_r[r0] = True
+        while stack:
+            is_r, idx_v = stack.pop()
+            if is_r:
+                rb.append(idx_v)
+                for c_n in row_adj[idx_v]:
+                    if not vis_c[c_n]:
+                        vis_c[c_n] = True
+                        stack.append((False, c_n))
+            else:
+                cb.append(idx_v)
+                for r_n in col_adj[idx_v]:
+                    if not vis_r[r_n]:
+                        vis_r[r_n] = True
+                        stack.append((True, r_n))
+        blocks.append((tuple(sorted(rb)), tuple(sorted(cb))))
+
+    active_rows = tuple(r for r in range(out_rows) if row_adj[r])
+    active_cols = tuple(c for c in range(out_cols) if col_adj[c])
+    return SparseStaticMatrix2D(
+        rows=out_rows,
+        cols=out_cols,
+        nnz=nnz,
+        density=density,
+        col_ptr=tuple(col_ptr),
+        row_idx=tuple(row_idx),
+        col_vals=tuple(col_vals),
+        col_src_flat=tuple(col_src_flat),
+        active_rows=active_rows,
+        active_cols=active_cols,
+        connected_blocks=tuple(blocks),
+    )
+
 
 T = typing.TypeVar("T")
 
@@ -649,7 +794,16 @@ def _propagate_support_over_steps(
                     and math.isfinite(float(x))
                     for x in flat_w
                 ):
-                    _store([const_entry(Fraction(float(x))) for x in flat_w])
+                    f_w = [float(x) for x in flat_w]
+                    max_abs_w = max((abs(v) for v in f_w), default=0.0)
+                    _store(
+                        [
+                            ZERO_ENTRY
+                            if _is_effectively_zero_float(v, max_abs_w, dt_i)
+                            else const_entry(Fraction(v))
+                            for v in f_w
+                        ]
+                    )
             elif op_i == "stop_gradient" and len(ins) == 1:
                 ch = ins[0]
                 ch_info = _entries_of(ch, d_sym, d_sym_ax)
@@ -1526,13 +1680,21 @@ def compact_static_linear_chains(
         )
     if not support_map:
         return program
-    return _compact_stage1_linear_chains(
+    compacted = _compact_stage1_linear_chains(
         program,
         nodes=nodes,
         step_inputs=step_inputs,
         sym_shapes=sym_shapes,
         support_map=support_map,
         max_static_elems=max_static_elems,
+    )
+    return _compact_stage2_block_sparse_einsums(
+        compacted,
+        dynamic_axes=dynamic_axes,
+        weights=weights,
+        index_target_symbols=index_target_symbols,
+        max_static_elems=max_static_elems,
+        max_terms=max_terms,
     )
 
 
@@ -1719,7 +1881,14 @@ def _compact_with_optional_sampled_contracts(
                 demand_masks=demand_masks,
                 excluded_sc_ids=excluded_sc_ids | surviving,
             )
-    return compacted
+    return _compact_stage2_block_sparse_einsums(
+        compacted,
+        dynamic_axes=dynamic_axes,
+        weights=weights,
+        index_target_symbols=index_target_symbols,
+        max_static_elems=max_static_elems,
+        max_terms=max_terms,
+    )
 
 
 def _compact_stage1_linear_chains(
@@ -1950,6 +2119,342 @@ def _compact_stage1_linear_chains(
                             res_nd = tensor_ir.Node("reshape", (res_nd,), nd.spec)
                             new_nodes.append(res_nd)
                         rewritten = res_nd
+
+        if rewritten is not None:
+            repl[nd] = rewritten
+            changed = True
+        elif cur_in != nd.inputs:
+            rebuilt = tensor_ir.Node(nd.op, cur_in, nd.spec, nd.attributes)
+            repl[nd] = rebuilt
+            new_nodes.append(rebuilt)
+        else:
+            new_nodes.append(nd)
+
+    if not changed:
+        return program
+    out_map = {k: _get(v) for k, v in program.outputs.items()}
+    return optimize(Program(out_map, tuple(dict.fromkeys(new_nodes))))
+
+
+def _compact_stage2_block_sparse_einsums(
+    program: typing.Any,
+    *,
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
+    weights: typing.Mapping[str, typing.Any],
+    index_target_symbols: typing.Mapping[str, str] | None,
+    max_static_elems: int = 4096,
+    max_terms: int = 32,
+    max_density: float = 0.60,
+) -> typing.Any:
+    """Decompose dynamic-operand block-sparse ``einsum``s into compact sub-block GEMMs.
+
+    When a binary batched 2D ``einsum`` contracts a dynamically assembled sparse
+    operand ``A`` (via ``concat``/``scatter_add``/``gather``/``transpose``) whose
+    ``StaticSupport`` reveals ``<= 60%`` nonzero block area via bipartite connected
+    components (e.g. block-diagonal or zero-padded matrices with ``M * K >= 64``),
+    rewrites the single dense contraction into compact per-block ``einsum`` nodes
+    directly over leaf sources (dead-code-eliminating dense padded ``A`` buffers).
+    """
+    from .optimize import optimize
+    from .program import Program
+
+    nodes = program.nodes
+    if not nodes:
+        return program
+    node_to_id = {nd: i for i, nd in enumerate(nodes)}
+    step_inputs = [tuple(node_to_id[c] for c in nd.inputs) for nd in nodes]
+    sym_shapes = _program_sym_shapes(
+        program, dynamic_axes, index_target_symbols=index_target_symbols
+    )
+    dep_rt = [False] * len(nodes)
+    for idx, nd in enumerate(nodes):
+        if nd.op == "input":
+            nm = nd.attrs.get("name", "")
+            dep_rt[idx] = (nm in dynamic_axes) or (nm not in weights)
+        else:
+            dep_rt[idx] = any(dep_rt[c] for c in step_inputs[idx])
+    support_map, _, _ = _propagate_support_over_steps(
+        nodes,
+        step_inputs,
+        sym_shapes,
+        dep_rt,
+        weights,
+        max_static_elems=max_static_elems,
+        max_terms=max_terms,
+    )
+    if not support_map:
+        return program
+
+    def _fresh_idx(name: str, extent: int, used: set[str]) -> tensor_ir.Index:
+        cand = name
+        sfx = 0
+        while cand in used:
+            cand = f"{name}_{sfx}"
+            sfx += 1
+        used.add(cand)
+        return tensor_ir.Index(
+            cand, IndexSpace(f"_static_support_dim_{extent}", "auxiliary", extent)
+        )
+
+    repl: dict[tensor_ir.Node, tensor_ir.Node] = {}
+    new_nodes: list[tensor_ir.Node] = []
+    changed = False
+
+    def _get(nd: tensor_ir.Node) -> tensor_ir.Node:
+        return repl.get(nd, nd)
+
+    for i, nd in enumerate(nodes):
+        cur_in = tuple(_get(c) for c in nd.inputs)
+        rewritten: tensor_ir.Node | None = None
+        if (
+            nd.op == "einsum"
+            and len(cur_in) == 2
+            and nd.spec.dtype in ("float32", "float64")
+            and not nd.spec.symmetries
+            and len(nd.spec.shape) == 3
+        ):
+            lbls = nd.attrs["labels"]
+            out_l = nd.attrs["output"]
+            l0, l1 = lbls[0], lbls[1]
+            # Match batched 2D matrix contraction with leading dynamic batch axis:
+            # `(B, M, K) @ (B, K, N) -> (B, M, N)` (and transposed variants on A/B).
+            if (
+                len(l0) == 3
+                and len(l1) == 3
+                and len(out_l) == 3
+                and l0[0] == out_l[0]
+                and l1[0] == out_l[0]
+                and not sym_shapes[i][0].is_static
+                and all(d.is_static for d in sym_shapes[i][1:])
+            ):
+                m_lbl, n_lbl = out_l[1], out_l[2]
+                # Try both operand positions as the sparse dynamic operand.
+                for sp_pos in (0, 1):
+                    sp_orig_id = step_inputs[i][sp_pos]
+                    sup_sp = support_map.get(sp_orig_id)
+                    if (
+                        sup_sp is None
+                        or sup_sp.sym is None
+                        or sup_sp.sym_ax != 0
+                        or len(sup_sp.static_shape) != 2
+                    ):
+                        continue
+                    sp_lbls = lbls[sp_pos]
+                    dn_lbls = lbls[1 - sp_pos]
+                    sp_tail = sp_lbls[1:]
+                    dn_tail = dn_lbls[1:]
+                    # Find contracted label k_lbl shared by sp_tail and dn_tail (not in out_l).
+                    shared = [lb for lb in sp_tail if lb in dn_tail and lb not in out_l]
+                    if len(shared) != 1:
+                        continue
+                    k_lbl = shared[0]
+                    out_sp_lbls = [lb for lb in sp_tail if lb != k_lbl]
+                    out_dn_lbls = [lb for lb in dn_tail if lb != k_lbl]
+                    if len(out_sp_lbls) != 1 or len(out_dn_lbls) != 1:
+                        continue
+                    r_lbl = out_sp_lbls[0]
+                    c_out_lbl = out_dn_lbls[0]
+                    if {r_lbl, c_out_lbl} != {m_lbl, n_lbl}:
+                        continue
+                    # Logical view of sparse operand as (R_dim, K_dim)
+                    sp_trans = sp_tail[0] == k_lbl
+                    r_dim = (
+                        sup_sp.static_shape[1] if sp_trans else sup_sp.static_shape[0]
+                    )
+                    k_dim = (
+                        sup_sp.static_shape[0] if sp_trans else sup_sp.static_shape[1]
+                    )
+                    if r_dim * k_dim < 256:
+                        continue
+                    blocks = sup_sp.connected_blocks_2d(
+                        r_dim, k_dim, transpose=sp_trans
+                    )
+                    if not blocks:
+                        continue
+                    blk_area = sum(len(rb) * len(cb) for rb, cb in blocks)
+                    if blk_area > int(max_density * r_dim * k_dim):
+                        continue
+                    # Require meaningful structural reduction (multiple blocks or dead rows/cols).
+                    all_r_cov = sum(len(rb) for rb, _ in blocks)
+                    all_c_cov = sum(len(cb) for _, cb in blocks)
+                    if len(blocks) < 2 and all_r_cov == r_dim and all_c_cov == k_dim:
+                        continue
+                    # Pre-check whether every block comes directly from a leaf source
+                    # (eliminating the dense padded intermediate). Avoid exploding small
+                    # SMEM-resident batched einsums (< 1024 elems) into extra gather/add
+                    # steps when the dense operand cannot be dead-code-eliminated.
+                    grid = sup_sp.grid_2d(r_dim, k_dim, transpose=sp_trans)
+                    blk_leaf_info: list[tuple[int, list[int]] | None] = []
+                    for rb, cb in blocks:
+                        leaf_sid_p: int | None = None
+                        leaf_flats_p: list[int] = []
+                        direct_ok_p = True
+                        for r_i in rb:
+                            for c_i in cb:
+                                ent = grid[r_i][c_i]
+                                if ent is None or ent.single_term is None:
+                                    direct_ok_p = False
+                                    break
+                                sid_e, sflat_e, cf_e = ent.single_term
+                                if cf_e != _FRAC_ONE:
+                                    direct_ok_p = False
+                                    break
+                                if leaf_sid_p is None:
+                                    leaf_sid_p = sid_e
+                                elif leaf_sid_p != sid_e:
+                                    direct_ok_p = False
+                                    break
+                                leaf_flats_p.append(sflat_e)
+                            if not direct_ok_p:
+                                break
+                        if (
+                            direct_ok_p
+                            and leaf_sid_p is not None
+                            and not nodes[leaf_sid_p].spec.symmetries
+                            and len(sym_shapes[leaf_sid_p]) >= 2
+                            and sym_shapes[leaf_sid_p][0] == sym_shapes[i][0]
+                            and all(d.is_static for d in sym_shapes[leaf_sid_p][1:])
+                        ):
+                            blk_leaf_info.append((leaf_sid_p, leaf_flats_p))
+                        else:
+                            blk_leaf_info.append(None)
+                    all_direct_leaf = all(info is not None for info in blk_leaf_info)
+                    if not all_direct_leaf and r_dim * k_dim < 1024:
+                        continue
+                    # Build compact per-block contractions.
+                    sp_node = cur_in[sp_pos]
+                    dn_node = cur_in[1 - sp_pos]
+                    dn_k_ax = 1 if dn_tail[0] == k_lbl else 2
+                    sp_r_ax = 2 if sp_trans else 1
+                    sp_k_ax = 1 if sp_trans else 2
+                    out_r_ax = 1 if r_lbl == m_lbl else 2
+                    coeff_nd = Fraction(*nd.attrs["coefficient"])
+                    used_names = (
+                        {idx_o.name for idx_o in nd.spec.indices}
+                        | {idx_o.name for idx_o in sp_node.spec.indices}
+                        | {idx_o.name for idx_o in dn_node.spec.indices}
+                    )
+                    b_sp_idx = sp_node.spec.indices[0]
+                    blk_outputs: list[tuple[tuple[int, ...], tensor_ir.Node]] = []
+                    ok_blk = True
+                    for b_idx, (rb, cb) in enumerate(blocks):
+                        rb_idx = _fresh_idx(f"bsr_{i}_{b_idx}", len(rb), used_names)
+                        cb_idx = _fresh_idx(f"bsk_{i}_{b_idx}", len(cb), used_names)
+                        leaf_meta = blk_leaf_info[b_idx]
+                        if leaf_meta is not None:
+                            leaf_sid, leaf_flats = leaf_meta
+                            leaf_nd = _get(nodes[leaf_sid])
+                            used_names.update(
+                                idx_o.name for idx_o in leaf_nd.spec.indices
+                            )
+                            leaf_st_sz = math.prod(
+                                int(d.factor) for d in sym_shapes[leaf_sid][1:]
+                            )
+                            b_lead = leaf_nd.spec.indices[0]
+                            lflat_idx = _fresh_idx(
+                                f"bslf_{i}_{b_idx}", leaf_st_sz, used_names
+                            )
+                            if len(leaf_nd.spec.indices) != 2:
+                                leaf_2d = tensor_ir.reshape(
+                                    leaf_nd, (b_lead, lflat_idx)
+                                )
+                                new_nodes.append(leaf_2d)
+                            else:
+                                leaf_2d = leaf_nd
+                            blk_flat_idx = _fresh_idx(
+                                f"bsbf_{i}_{b_idx}", len(leaf_flats), used_names
+                            )
+                            a_g = tensor_ir.indexed_gather(
+                                leaf_2d, 1, tuple(leaf_flats), blk_flat_idx
+                            )
+                            new_nodes.append(a_g)
+                            a_blk = tensor_ir.reshape(a_g, (b_sp_idx, rb_idx, cb_idx))
+                            new_nodes.append(a_blk)
+                        else:
+                            # Gather compact (rb, cb) submatrix directly from `sp_node`.
+                            a_r = tensor_ir.indexed_gather(sp_node, sp_r_ax, rb, rb_idx)
+                            new_nodes.append(a_r)
+                            a_rk = tensor_ir.indexed_gather(a_r, sp_k_ax, cb, cb_idx)
+                            new_nodes.append(a_rk)
+                            if sp_trans:
+                                a_blk = tensor_ir.transpose(a_rk, (0, 2, 1))
+                                new_nodes.append(a_blk)
+                            else:
+                                a_blk = a_rk
+                        b_blk = tensor_ir.indexed_gather(dn_node, dn_k_ax, cb, cb_idx)
+                        new_nodes.append(b_blk)
+                        # Build einsum equation for the compact block contraction.
+                        dn_eq = "bkc" if dn_k_ax == 1 else "bck"
+                        out_eq = "brc" if out_r_ax == 1 else "bcr"
+                        y_blk = tensor_ir.einsum(
+                            f"brk,{dn_eq}->{out_eq}",
+                            a_blk,
+                            b_blk,
+                            coefficient=coeff_nd,
+                        )
+                        new_nodes.append(y_blk)
+                        blk_outputs.append((rb, y_blk))
+
+                    if not ok_blk or not blk_outputs:
+                        continue
+                    # Reassemble blocks along `out_r_ax` via `concat` (if contiguous
+                    # partition of 0..r_dim-1) or `scatter_add` + `add`.
+                    # Use a fresh axis name distinct from every input/output axis so
+                    # `scatter_add` / `concat` never collides with `yb`'s other axes;
+                    # the final reshape below restores `nd.spec` verbatim.
+                    out_r_fresh = _fresh_idx(f"bso_{i}", r_dim, used_names)
+                    sorted_blks = sorted(blk_outputs, key=lambda x: x[0][0])
+                    is_contig_part = (
+                        sum(len(rb) for rb, _ in sorted_blks) == r_dim
+                        and all(
+                            rb == tuple(range(rb[0], rb[0] + len(rb)))
+                            for rb, _ in sorted_blks
+                        )
+                        and [rb[0] for rb, _ in sorted_blks]
+                        == [
+                            sum(len(sorted_blks[k][0]) for k in range(m))
+                            for m in range(len(sorted_blks))
+                        ]
+                    )
+                    can_concat = (
+                        is_contig_part
+                        and len(sorted_blks) > 1
+                        and all(
+                            all(
+                                idx_x.space.kind == "generic"
+                                for idx_x in yb.spec.indices
+                            )
+                            for _, yb in sorted_blks
+                        )
+                    )
+                    if can_concat:
+                        res_nd = tensor_ir.concat(
+                            tuple(yb for _, yb in sorted_blks),
+                            axis=out_r_ax,
+                            index=out_r_fresh,
+                        )
+                        new_nodes.append(res_nd)
+                    elif is_contig_part and len(sorted_blks) == 1:
+                        res_nd = sorted_blks[0][1]
+                    else:
+                        sc_parts: list[tensor_ir.Node] = []
+                        for rb, yb in sorted_blks:
+                            sc_b = tensor_ir.scatter_add(yb, out_r_ax, rb, out_r_fresh)
+                            new_nodes.append(sc_b)
+                            sc_parts.append(sc_b)
+                        if len(sc_parts) == 1:
+                            res_nd = sc_parts[0]
+                        else:
+                            res_nd = tensor_ir.add(
+                                *sc_parts,
+                                coefficients=tuple(_FRAC_ONE for _ in sc_parts),
+                            )
+                            new_nodes.append(res_nd)
+                    if res_nd.spec != nd.spec:
+                        res_nd = tensor_ir.Node("reshape", (res_nd,), nd.spec)
+                        new_nodes.append(res_nd)
+                    rewritten = res_nd
+                    break
 
         if rewritten is not None:
             repl[nd] = rewritten

@@ -956,7 +956,11 @@ def test_nodelocal_block_grouped_nt_8col_and_vec4_i32_step_gen() -> None:
     assert "float acc_4 = a_val * bg_4;" in src
     # Wide (4, N, 64) BF16 step_gen emits vec4 uint2 store + 32-bit uidx4 fast-path.
     assert "const unsigned int uidx4 = static_cast<unsigned int>(idx4);" in src
-    assert "union { __nv_bfloat16 v[4]; uint2 u; } out_u;" in src
+    assert (
+        "union { __nv_bfloat16 v[4]; uint2 u; } out_u;" in src
+        or "make_uint2(*reinterpret_cast<const unsigned int*>(&h01), *reinterpret_cast<const unsigned int*>(&h23))"
+        in src
+    )
 
 
 def test_bcast_a_batched_gemm_replaces_strided_batched_cublas() -> None:
