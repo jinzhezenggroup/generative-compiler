@@ -288,6 +288,18 @@ def _analyze_subwarp_plan(
         sh1 = _scalar_step_shape_1(sym_shapes, s)
 
         if pl.kind == "replicated":
+            if op == "slice" and int(prod(sh1)) <= 8:
+                # A tiny replicated slice of a wider tensor (e.g. extracting
+                # scalar gates from a 32/40-channel radial spline) does not
+                # force its input to replicated; if wider consumers shard the
+                # input, the slice broadcasts via __shfl_sync, otherwise the
+                # input defaults to replicated.
+                ch = st.inputs[0]
+                if (
+                    ch in live_fwd
+                    and int(prod(_scalar_step_shape_1(sym_shapes, ch))) > 8
+                ):
+                    continue
             for ch in st.inputs:
                 if ch in live_fwd:
                     if not _request_fwd(ch, LanePlacement("replicated")):
@@ -330,9 +342,16 @@ def _analyze_subwarp_plan(
             ch = st.inputs[0]
             ranges = a["ranges"]
             start_ax = int(ranges[ax][0])
-            if start_ax % ew != 0:
+            # Aligned slices keep zero-shuffle direct lane indexing; unaligned
+            # slices (start_ax % ew != 0) keep ch at phase=0 and use 2-cycle
+            # convergent __shfl_sync in the emitter, avoiding phase conflicts
+            # when a shared spline/embedding is sliced at multiple offsets.
+            if start_ax % ew == 0:
+                src_ph = (ph - start_ax) % ew
+            elif ph == 0:
+                src_ph = 0
+            else:
                 return None
-            src_ph = (ph - start_ax) % ew
             if not _request_fwd(ch, LanePlacement("sharded", ax, src_ph)):
                 return None
         elif op == "concat":
@@ -359,7 +378,7 @@ def _analyze_subwarp_plan(
             if not _request_fwd(st.inputs[0], LanePlacement("replicated")):
                 return None
         elif op == "runtime_indexed_select":
-            if ax != len(sh1) - 1 or ph != 0:
+            if ax < 1 or ph != 0:
                 return None
             for ix in st.inputs[1:]:
                 if not _request_fwd(ix, LanePlacement("replicated")):
@@ -370,12 +389,23 @@ def _analyze_subwarp_plan(
             in0_s, in1_s = st.inputs
             e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
             k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
-            # Request sharded input when K >= ew and K <= 32, else replicated.
-            if k_dim >= ew and k_dim <= 32:
+            # Request sharded input when K >= ew and K <= 64, else replicated.
+            if k_dim >= ew and k_dim <= 64:
                 if not _request_fwd(e_in_s, LanePlacement("sharded", 1, 0)):
                     return None
             elif k_dim <= 32:
                 if not _request_fwd(e_in_s, LanePlacement("replicated")):
+                    return None
+            else:
+                return None
+        elif op == "reduce":
+            ch = st.inputs[0]
+            ch_sh1 = _scalar_step_shape_1(sym_shapes, ch)
+            red_axes = {int(x) for x in a["axes"]}
+            kept_axes = [i_ax for i_ax in range(len(ch_sh1)) if i_ax not in red_axes]
+            if ax < len(kept_axes):
+                src_ax = kept_axes[ax]
+                if not _request_fwd(ch, LanePlacement("sharded", src_ax, ph)):
                     return None
             else:
                 return None
@@ -487,21 +517,34 @@ def _analyze_subwarp_plan(
                     cpl = fwd_placements[ch]
                     if cpl.kind != "sharded":
                         return None
+            elif op == "reduce":
+                ch = st.inputs[0]
+                if ch in live_fwd:
+                    cpl = fwd_placements[ch]
+                    red_axes = {int(x) for x in st.node.attrs["axes"]}
+                    if cpl.kind != "sharded" or cpl.axis in red_axes:
+                        return None
             elif op == "einsum":
                 in0_s, in1_s = st.inputs
                 e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
                 k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
-                if k_dim > 32:
+                if k_dim > 64:
                     return None
         else:
             # Replicated op must not consume a sharded input unless op == reduce
-            # collapsing that axis (or small tensor <= 16).
+            # collapsing that axis or a small replicated slice (broadcast via __shfl_sync).
             for ch in st.inputs:
                 if ch in live_fwd and fwd_placements[ch].kind == "sharded":
                     if op == "reduce":
                         red_axes = {int(x) for x in st.node.attrs["axes"]}
                         if fwd_placements[ch].axis not in red_axes:
                             return None
+                    elif (
+                        op == "slice"
+                        and int(prod(sh1)) <= 8
+                        and fwd_placements[ch].phase == 0
+                    ):
+                        pass
                     else:
                         return None
         fwd_placements[s] = pl
@@ -815,11 +858,11 @@ def _analyze_subwarp_plan(
                 p_in.kind == "sharded"
                 and p_in.axis == 1
                 and m_dim >= ew
-                and m_dim <= 32
+                and m_dim <= 64
             ):
                 bwd_placements[s] = LanePlacement("sharded", 1, 0)
                 continue
-            if p_in.kind == "partial_sum" and m_dim <= 32:
+            if p_in.kind == "partial_sum" and m_dim <= 64:
                 bwd_placements[s] = LanePlacement("partial_sum")
                 continue
             return None
@@ -1177,26 +1220,91 @@ def _emit_sharded_subgraph(
         if op == "slice":
             ch = st.inputs[0]
             ch_e = _get_exprs(ch)
+            ch_pl = placements.get(ch, LanePlacement("replicated"))
             ch_lsh = _local_shape(ch)
             ranges = a["ranges"]
             res = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                cc: list[int] = []
-                for ax_i in range(len(ch_lsh)):
-                    start_i = int(ranges[ax_i][0])
-                    if pl.kind == "sharded" and ax_i == pl.axis:
-                        cc.append(oc[ax_i] + start_i // ew)
+            unaligned_sharded = (
+                pl.kind == "sharded"
+                and ch_pl.kind == "sharded"
+                and pl.phase == 0
+                and ch_pl.phase == 0
+                and (int(ranges[pl.axis][0]) % ew) != 0
+            )
+            if unaligned_sharded:
+                s_ax = pl.axis
+                start_s = int(ranges[s_ax][0])
+                rem = start_s % ew
+                c_ext = int(sh1[s_ax])
+                for k in range(local_w):
+                    oc = _unravel(k, lsh)
+                    base_t = oc[s_ax] + start_s // ew
+                    cc_lo: list[int] = []
+                    cc_hi: list[int] = []
+                    for ax_i in range(len(ch_lsh)):
+                        if ax_i == s_ax:
+                            cc_lo.append(base_t)
+                            cc_hi.append(base_t + 1)
+                        else:
+                            cc_lo.append(oc[ax_i] + int(ranges[ax_i][0]))
+                            cc_hi.append(oc[ax_i] + int(ranges[ax_i][0]))
+                    v_lo_v = f"{var_prefix}_{s}_{k}_lo"
+                    stmts.append(
+                        f"const {ctype} {v_lo_v} = __shfl_sync(ew_mask, ({ch_e[_ravel(cc_lo, ch_lsh)]}), (l_ch + {rem}) & {ew - 1}, {ew});"
+                    )
+                    if base_t + 1 < ch_lsh[s_ax]:
+                        v_hi_v = f"{var_prefix}_{s}_{k}_hi"
+                        stmts.append(
+                            f"const {ctype} {v_hi_v} = __shfl_sync(ew_mask, ({ch_e[_ravel(cc_hi, ch_lsh)]}), (l_ch + {rem}) & {ew - 1}, {ew});"
+                        )
                     else:
-                        cc.append(oc[ax_i] + start_i)
-                v_e = ch_e[_ravel(cc, ch_lsh)]
-                if pl.kind == "sharded":
-                    c_ext = int(sh1[pl.axis])
-                    t_i = oc[pl.axis]
+                        v_hi_v = zero_lit
+                    v_e = f"((l_ch < {ew - rem}) ? {v_lo_v} : {v_hi_v})"
+                    t_i = oc[s_ax]
                     if (t_i + 1) * ew > c_ext:
                         c_ex = _c_expr(pl.phase, t_i)
                         v_e = f"(({c_ex} < {c_ext}) ? ({v_e}) : {zero_lit})"
-                res.append(v_e)
+                    vn = f"{var_prefix}_{s}_{k}"
+                    stmts.append(f"const {ctype} {vn} = {v_e};")
+                    res.append(vn)
+            elif (
+                pl.kind == "replicated" and ch_pl.kind == "sharded" and ch_pl.phase == 0
+            ):
+                s_ax = ch_pl.axis
+                for k in range(local_w):
+                    oc = _unravel(k, lsh)
+                    g_c = oc[s_ax] + int(ranges[s_ax][0])
+                    src_l = g_c % ew
+                    src_t = g_c // ew
+                    cc_s: list[int] = []
+                    for ax_i in range(len(ch_lsh)):
+                        if ax_i == s_ax:
+                            cc_s.append(src_t)
+                        else:
+                            cc_s.append(oc[ax_i] + int(ranges[ax_i][0]))
+                    vn = f"{var_prefix}_{s}_{k}"
+                    stmts.append(
+                        f"const {ctype} {vn} = __shfl_sync(ew_mask, ({ch_e[_ravel(cc_s, ch_lsh)]}), {src_l}, {ew});"
+                    )
+                    res.append(vn)
+            else:
+                for k in range(local_w):
+                    oc = _unravel(k, lsh)
+                    cc: list[int] = []
+                    for ax_i in range(len(ch_lsh)):
+                        start_i = int(ranges[ax_i][0])
+                        if pl.kind == "sharded" and ax_i == pl.axis:
+                            cc.append(oc[ax_i] + start_i // ew)
+                        else:
+                            cc.append(oc[ax_i] + start_i)
+                    v_e = ch_e[_ravel(cc, ch_lsh)]
+                    if pl.kind == "sharded":
+                        c_ext = int(sh1[pl.axis])
+                        t_i = oc[pl.axis]
+                        if (t_i + 1) * ew > c_ext:
+                            c_ex = _c_expr(pl.phase, t_i)
+                            v_e = f"(({c_ex} < {c_ext}) ? ({v_e}) : {zero_lit})"
+                    res.append(v_e)
             exprs[s] = res
             continue
 
@@ -1317,13 +1425,24 @@ def _emit_sharded_subgraph(
                 stmts.append(f"const int64_t {row_var} = ({row_expr}) * {full_w}LL;")
                 res = []
                 if pl.kind == "sharded":
-                    c_ext = int(sh1[-1])
+                    s_ax = pl.axis
+                    c_ext = int(sh1[s_ax])
+                    tail_st = int(prod(sh1[s_ax + 1 :]))
                     for k in range(local_w):
                         oc = _unravel(k, lsh)
-                        outer_k = _ravel(oc[:-1], sh1[:-1]) if len(sh1) > 2 else 0
-                        t_i = oc[-1]
+                        pre_k = _ravel(oc[:s_ax], sh1[:s_ax]) if s_ax > 1 else 0
+                        t_i = oc[s_ax]
+                        post_k = (
+                            _ravel(oc[s_ax + 1 :], sh1[s_ax + 1 :])
+                            if s_ax + 1 < len(sh1)
+                            else 0
+                        )
                         c_ex = _c_expr(pl.phase, t_i)
-                        ld_e = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {row_var} + {outer_k * c_ext}LL + static_cast<int64_t>({c_ex}))"
+                        if tail_st == 1:
+                            off_e = f"{pre_k * c_ext}LL + static_cast<int64_t>({c_ex})"
+                        else:
+                            off_e = f"({pre_k * c_ext}LL + static_cast<int64_t>({c_ex})) * {tail_st}LL + {post_k}LL"
+                        ld_e = f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {row_var} + {off_e})"
                         if (t_i + 1) * ew > c_ext:
                             ld_e = f"(({c_ex} < {c_ext}) ? ({ld_e}) : {zero_lit})"
                         vn = f"{var_prefix}_{s}_{k}"
@@ -1348,13 +1467,17 @@ def _emit_sharded_subgraph(
             idx_e = [f"({_get_exprs(ix)[0]})" for ix in idx_steps]
             res = []
             if pl.kind == "sharded":
-                c_ext = int(sh1[-1])
+                s_ax = pl.axis
+                c_ext = int(sh1[s_ax])
                 for k in range(local_w):
                     oc = _unravel(k, lsh)
-                    t_i = oc[-1]
+                    t_i = oc[s_ax]
                     c_ex = _c_expr(pl.phase, t_i)
-                    tail_c = [str(c) for c in oc[1:-1]] + [
+                    tail_c = [
                         f"static_cast<int64_t>({c_ex})"
+                        if ax_i == s_ax
+                        else str(oc[ax_i])
+                        for ax_i in range(1, len(sh1))
                     ]
                     full_c = list(idx_e) + tail_c
                     r_off, fidx = _resolve_static_view_flat_index(
