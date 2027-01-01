@@ -499,7 +499,19 @@ def test_symbolic_axis_chunked_l2_streaming_codegen() -> None:
     )
     assert manifest["chunked_segments"] >= 1
     assert manifest["chunked_capped_slots"] >= 1
-    assert manifest["chunk_size"] in (8192, 16384, 32768, 65536, 131072, 262144, 524288)
+    assert manifest["chunk_size"] in (
+        8192,
+        12288,
+        16384,
+        24576,
+        32768,
+        49152,
+        65536,
+        98304,
+        131072,
+        262144,
+        524288,
+    )
     assert "host_chunk_offsets" in src
     assert "chunk_offsets_arena_off" in src
 

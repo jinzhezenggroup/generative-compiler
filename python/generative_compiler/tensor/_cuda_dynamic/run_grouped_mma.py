@@ -227,7 +227,7 @@ struct {prefix}RggSimtRuns {{
 }};
 
 template <int kBM, int kBN, bool kTransB, bool kAligned4, int kSubB>
-__global__ void __launch_bounds__((kBN == 32 ? 128 : 256), (kBN == 128 ? 2 : {lb_min})) {prefix}run_grouped_simt_fp32(
+__global__ void __launch_bounds__((kBN == 32 ? 128 : 256), (kBN == 128 ? 2 : (kBM == 128 ? 3 : {lb_min}))) {prefix}run_grouped_simt_fp32(
     const float* __restrict__ a_base,
     const float* __restrict__ w_base,
     float* __restrict__ y_base,

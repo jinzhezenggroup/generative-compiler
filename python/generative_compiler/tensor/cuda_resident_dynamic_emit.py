@@ -38,6 +38,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import re
 import typing
 from fractions import Fraction
 
@@ -506,15 +507,15 @@ def _try_emit_warp_2d_matmul(
                 )
                 if nt_dmask is not None and (
                     (_in_fast_local(b_ch_nt) and n_mm <= 32)
-                    or (_in_fast_local(a_ch_nt) and m_mm <= 32 and n_mm <= 32)
+                    or (_in_fast_local(a_ch_nt) and m_mm <= 48 and n_mm <= 32)
                 ):
                     # Block-grouped demand-masked NT contraction:
                     # Partition active rows by their identical live-column masks.
-                    # Whenever every group has <= 4 live columns, load each group's
-                    # B columns ONCE into registers, interleave the 5-stage warp
-                    # shuffle butterfly across all live columns for 2x-4x shuffle
-                    # ILP, and emit 100% coalesced row-major stores (eliminating
-                    # strided scattered stores and redundant SMEM/HBM reloads).
+                    # Chunk wide column groups (>8 live columns) into <=8-col slices
+                    # so each slice stays within the <=8-way butterfly shuffle budget.
+                    # Load each slice's B columns ONCE into registers, interleave the
+                    # warp shuffle butterfly across live columns, and emit coalesced
+                    # row-major stores.
                     _grp_rows: dict[tuple[int, ...], list[int]] = {}
                     _zero_rows: list[int] = []
                     for am_i in range(m_mm):
@@ -525,7 +526,7 @@ def _try_emit_warp_2d_matmul(
                             _zero_rows.append(am_i)
                         else:
                             _grp_rows.setdefault(cols_i, []).append(am_i)
-                    if _grp_rows and all(len(cols_g) <= 8 for cols_g in _grp_rows):
+                    if _grp_rows and all(len(cols_g) <= 16 for cols_g in _grp_rows):
                         _internal_only_nt = (
                             s not in reg.external_outputs and s in eff_smem_offsets
                         )
@@ -535,7 +536,7 @@ def _try_emit_warp_2d_matmul(
                             and (s in dyn_slot_id)
                             and (s not in eff_smem_offsets)
                             and (s != fp16_step)
-                            and (m_mm * n_mm <= 128)
+                            and (m_mm * n_mm <= 384)
                         )
                         blk_blocks: list[str] = []
                         if _reg_coal_hbm:
@@ -599,190 +600,224 @@ def _try_emit_warp_2d_matmul(
                                 sh_off <<= 1
                             return out_l, rs_v
 
-                        for cols_g, rows_g in _grp_rows.items():
-                            g_lines: list[str] = ["    {"]
-                            for ci_g, bn_g in enumerate(cols_g):
-                                b_ld_g = _mm_load_2d(
-                                    b_ch_nt,
-                                    f"{bn_g}u",
-                                    "static_cast<unsigned int>(l_lane)",
-                                    n_mm,
-                                    k_nt,
+                        for cols_g_full, rows_g in _grp_rows.items():
+                            cols_chunks = [
+                                cols_g_full[c0 : c0 + 8]
+                                for c0 in range(0, len(cols_g_full), 8)
+                            ]
+                            if (
+                                len(cols_chunks) > 1
+                                and not _reg_coal_hbm
+                                and not _internal_only_nt
+                                and len(cols_g_full) < n_mm
+                            ):
+                                live_all_cond = " || ".join(
+                                    f"(l_lane == {c_g})" for c_g in cols_g_full
                                 )
-                                assert b_ld_g is not None
-                                b_ld_ge = (
-                                    b_ld_g
-                                    if k_nt == 32
-                                    else f"((l_lane < {k_nt}) ? ({b_ld_g}) : 0.0f)"
-                                )
-                                g_lines.append(
-                                    f"      const float bg_{ci_g} = {b_ld_ge};"
-                                )
-                            live_col_cond = (
-                                " || ".join(f"(l_lane == {c_g})" for c_g in cols_g)
-                                if _internal_only_nt
-                                else f"l_lane < {n_mm}"
-                            )
-                            # Batch pairs of rows into a single <=8-way butterfly
-                            # warp reduce-scatter when writing register-buffered
-                            # outputs, cutting __shfl_xor_sync counts by ~3x.
-                            row_batches: list[list[int]] = []
-                            if _reg_coal_hbm and 2 <= len(cols_g) <= 4:
-                                r_pos = 0
-                                while r_pos < len(rows_g):
-                                    if r_pos + 1 < len(rows_g):
-                                        row_batches.append(
-                                            [rows_g[r_pos], rows_g[r_pos + 1]]
-                                        )
-                                        r_pos += 2
-                                    else:
-                                        row_batches.append([rows_g[r_pos]])
-                                        r_pos += 1
-                            else:
-                                row_batches = [[am_i] for am_i in rows_g]
-
-                            for r_batch in row_batches:
-                                g_lines.append("      {")
-                                acc_vars: list[str] = []
-                                batch_meta: list[tuple[int, int]] = []
-                                for rb_i, am_i in enumerate(r_batch):
-                                    a_ld_c = _mm_load_2d(
-                                        a_ch_nt,
-                                        f"{am_i}u",
+                                z_lines = [
+                                    f"    if (l_lane < {n_mm} && !({live_all_cond})) {{",
+                                    "      const float val_s = 0.0f;",
+                                ]
+                                for am_z in rows_g:
+                                    stores_z = _mm_stores(
                                         "static_cast<unsigned int>(l_lane)",
-                                        m_mm,
+                                        row_expr=f"{am_z}u",
+                                    )
+                                    z_lines.append(f"      {' '.join(stores_z)}")
+                                z_lines.append("    }")
+                                blk_blocks.append("\n".join(z_lines))
+                            for cols_g in cols_chunks:
+                                g_lines: list[str] = ["    {"]
+                                for ci_g, bn_g in enumerate(cols_g):
+                                    b_ld_g = _mm_load_2d(
+                                        b_ch_nt,
+                                        f"{bn_g}u",
+                                        "static_cast<unsigned int>(l_lane)",
+                                        n_mm,
                                         k_nt,
                                     )
-                                    assert a_ld_c is not None
-                                    a_ld_ce = (
-                                        a_ld_c
+                                    assert b_ld_g is not None
+                                    b_ld_ge = (
+                                        b_ld_g
                                         if k_nt == 32
-                                        else f"((l_lane < {k_nt}) ? ({a_ld_c}) : 0.0f)"
-                                    )
-                                    a_vn = (
-                                        "a_val"
-                                        if len(r_batch) == 1
-                                        else f"a_val_{rb_i}"
+                                        else f"((l_lane < {k_nt}) ? ({b_ld_g}) : 0.0f)"
                                     )
                                     g_lines.append(
-                                        f"        const float {a_vn} = {a_ld_ce};"
+                                        f"      const float bg_{ci_g} = {b_ld_ge};"
                                     )
-                                    for ci_g, bn_g in enumerate(cols_g):
-                                        av_name = f"acc_{len(acc_vars)}"
-                                        g_lines.append(
-                                            f"        float {av_name} = {a_vn} * bg_{ci_g};"
-                                        )
-                                        acc_vars.append(av_name)
-                                        batch_meta.append((am_i, bn_g))
+                                live_col_cond = (
+                                    " || ".join(f"(l_lane == {c_g})" for c_g in cols_g)
+                                    if (_internal_only_nt or len(cols_chunks) > 1)
+                                    else f"l_lane < {n_mm}"
+                                )
+                                # Batch pairs of rows into a single <=8-way butterfly
+                                # warp reduce-scatter when writing register-buffered
+                                # outputs, cutting __shfl_xor_sync counts by ~3x.
+                                row_batches: list[list[int]] = []
+                                if _reg_coal_hbm and 2 <= len(cols_g) <= 4:
+                                    r_pos = 0
+                                    while r_pos < len(rows_g):
+                                        if r_pos + 1 < len(rows_g):
+                                            row_batches.append(
+                                                [rows_g[r_pos], rows_g[r_pos + 1]]
+                                            )
+                                            r_pos += 2
+                                        else:
+                                            row_batches.append([rows_g[r_pos]])
+                                            r_pos += 1
+                                else:
+                                    row_batches = [[am_i] for am_i in rows_g]
 
-                                if len(acc_vars) >= 2:
-                                    bf_lines, rs_var = _emit_butterfly_reduce_lines(
-                                        acc_vars
-                                    )
-                                    g_lines.extend(bf_lines)
-                                    if _reg_coal_hbm:
-                                        sk_groups: dict[int, list[tuple[int, int]]] = {}
-                                        for m_idx, (am_i, bn_g) in enumerate(
-                                            batch_meta
-                                        ):
-                                            flat_i = am_i * n_mm + bn_g
-                                            sk_groups.setdefault(
-                                                flat_i // 32, []
-                                            ).append((flat_i % 32, m_idx))
-                                        for sk_i, items in sk_groups.items():
-                                            g_lines.append("        {")
-                                            g_lines.append("          int src_l = 0;")
-                                            for it_k, (ow_l, m_idx) in enumerate(items):
-                                                kw_s = "if" if it_k == 0 else "else if"
+                                for r_batch in row_batches:
+                                    g_lines.append("      {")
+                                    acc_vars: list[str] = []
+                                    batch_meta: list[tuple[int, int]] = []
+                                    for rb_i, am_i in enumerate(r_batch):
+                                        a_ld_c = _mm_load_2d(
+                                            a_ch_nt,
+                                            f"{am_i}u",
+                                            "static_cast<unsigned int>(l_lane)",
+                                            m_mm,
+                                            k_nt,
+                                        )
+                                        assert a_ld_c is not None
+                                        a_ld_ce = (
+                                            a_ld_c
+                                            if k_nt == 32
+                                            else f"((l_lane < {k_nt}) ? ({a_ld_c}) : 0.0f)"
+                                        )
+                                        a_vn = (
+                                            "a_val"
+                                            if len(r_batch) == 1
+                                            else f"a_val_{rb_i}"
+                                        )
+                                        g_lines.append(
+                                            f"        const float {a_vn} = {a_ld_ce};"
+                                        )
+                                        for ci_g, bn_g in enumerate(cols_g):
+                                            av_name = f"acc_{len(acc_vars)}"
+                                            g_lines.append(
+                                                f"        float {av_name} = {a_vn} * bg_{ci_g};"
+                                            )
+                                            acc_vars.append(av_name)
+                                            batch_meta.append((am_i, bn_g))
+
+                                    if len(acc_vars) >= 2:
+                                        bf_lines, rs_var = _emit_butterfly_reduce_lines(
+                                            acc_vars
+                                        )
+                                        g_lines.extend(bf_lines)
+                                        if _reg_coal_hbm:
+                                            sk_groups: dict[
+                                                int, list[tuple[int, int]]
+                                            ] = {}
+                                            for m_idx, (am_i, bn_g) in enumerate(
+                                                batch_meta
+                                            ):
+                                                flat_i = am_i * n_mm + bn_g
+                                                sk_groups.setdefault(
+                                                    flat_i // 32, []
+                                                ).append((flat_i % 32, m_idx))
+                                            for sk_i, items in sk_groups.items():
+                                                g_lines.append("        {")
                                                 g_lines.append(
-                                                    f"          {kw_s} (l_lane == {ow_l}) src_l = {m_idx};"
+                                                    "          int src_l = 0;"
+                                                )
+                                                for it_k, (ow_l, m_idx) in enumerate(
+                                                    items
+                                                ):
+                                                    kw_s = (
+                                                        "if" if it_k == 0 else "else if"
+                                                    )
+                                                    g_lines.append(
+                                                        f"          {kw_s} (l_lane == {ow_l}) src_l = {m_idx};"
+                                                    )
+                                                g_lines.append(
+                                                    f"          const float v_r = __shfl_sync(node_mask, {rs_var}, src_l, 32);"
+                                                )
+                                                v_out = (
+                                                    "v_r"
+                                                    if coeff == (1, 1)
+                                                    else f"({_cuda_lit('float32', coeff)} * v_r)"
+                                                )
+                                                ow_cond = " || ".join(
+                                                    f"(l_lane == {ow_l})"
+                                                    for ow_l, _ in items
+                                                )
+                                                g_lines.append(
+                                                    f"          if ({ow_cond}) nt_out_{sk_i} = {v_out};"
+                                                )
+                                                g_lines.append("        }")
+                                        else:
+                                            am_i = r_batch[0]
+                                            stores_am = _mm_stores(
+                                                "static_cast<unsigned int>(l_lane)",
+                                                row_expr=f"{am_i}u",
+                                            )
+                                            g_lines.append("        int src_l = 0;")
+                                            for ci_g, bn_g in enumerate(cols_g):
+                                                kw_s = "if" if ci_g == 0 else "else if"
+                                                g_lines.append(
+                                                    f"        {kw_s} (l_lane == {bn_g}) src_l = {ci_g};"
                                                 )
                                             g_lines.append(
-                                                f"          const float v_r = __shfl_sync(node_mask, {rs_var}, src_l, 32);"
+                                                f"        const float v_r = __shfl_sync(node_mask, {rs_var}, src_l, 32);"
                                             )
-                                            v_out = (
-                                                "v_r"
-                                                if coeff == (1, 1)
-                                                else f"({_cuda_lit('float32', coeff)} * v_r)"
-                                            )
-                                            ow_cond = " || ".join(
-                                                f"(l_lane == {ow_l})"
-                                                for ow_l, _ in items
+                                            col_hit = " || ".join(
+                                                f"(l_lane == {bn_g})" for bn_g in cols_g
                                             )
                                             g_lines.append(
-                                                f"          if ({ow_cond}) nt_out_{sk_i} = {v_out};"
+                                                f"        const float row_out = ({col_hit}) ? v_r : 0.0f;"
+                                            )
+                                            g_lines.append(
+                                                f"        if ({live_col_cond}) {{"
+                                            )
+                                            g_lines.append(
+                                                f"          const float val_s = {scaled_nt};"
+                                            )
+                                            g_lines.append(
+                                                f"          {' '.join(stores_am)}"
                                             )
                                             g_lines.append("        }")
                                     else:
-                                        am_i = r_batch[0]
-                                        stores_am = _mm_stores(
-                                            "static_cast<unsigned int>(l_lane)",
-                                            row_expr=f"{am_i}u",
-                                        )
-                                        g_lines.append("        int src_l = 0;")
-                                        for ci_g, bn_g in enumerate(cols_g):
-                                            kw_s = "if" if ci_g == 0 else "else if"
+                                        for sh_off in (16, 8, 4, 2, 1):
                                             g_lines.append(
-                                                f"        {kw_s} (l_lane == {bn_g}) src_l = {ci_g};"
+                                                f"        acc_0 += __shfl_xor_sync(node_mask, acc_0, {sh_off}, 32);"
                                             )
-                                        g_lines.append(
-                                            f"        const float v_r = __shfl_sync(node_mask, {rs_var}, src_l, 32);"
-                                        )
-                                        col_hit = " || ".join(
-                                            f"(l_lane == {bn_g})" for bn_g in cols_g
-                                        )
-                                        g_lines.append(
-                                            f"        const float row_out = ({col_hit}) ? v_r : 0.0f;"
-                                        )
-                                        g_lines.append(
-                                            f"        if ({live_col_cond}) {{"
-                                        )
-                                        g_lines.append(
-                                            f"          const float val_s = {scaled_nt};"
-                                        )
-                                        g_lines.append(
-                                            f"          {' '.join(stores_am)}"
-                                        )
-                                        g_lines.append("        }")
-                                else:
-                                    for sh_off in (16, 8, 4, 2, 1):
-                                        g_lines.append(
-                                            f"        acc_0 += __shfl_xor_sync(node_mask, acc_0, {sh_off}, 32);"
-                                        )
-                                    am_i, bn_g = batch_meta[0]
-                                    if _reg_coal_hbm:
-                                        flat_i = am_i * n_mm + bn_g
-                                        sk_i = flat_i // 32
-                                        ow_l = flat_i % 32
-                                        v_acc = (
-                                            "acc_0"
-                                            if coeff == (1, 1)
-                                            else f"({_cuda_lit('float32', coeff)} * acc_0)"
-                                        )
-                                        g_lines.append(
-                                            f"        if (l_lane == {ow_l}) nt_out_{sk_i} = {v_acc};"
-                                        )
-                                    else:
-                                        stores_am = _mm_stores(
-                                            "static_cast<unsigned int>(l_lane)",
-                                            row_expr=f"{am_i}u",
-                                        )
-                                        g_lines.append(
-                                            f"        const float row_out = (l_lane == {bn_g}) ? acc_0 : 0.0f;"
-                                        )
-                                        g_lines.append(
-                                            f"        if ({live_col_cond}) {{"
-                                        )
-                                        g_lines.append(
-                                            f"          const float val_s = {scaled_nt};"
-                                        )
-                                        g_lines.append(
-                                            f"          {' '.join(stores_am)}"
-                                        )
-                                        g_lines.append("        }")
-                                g_lines.append("      }")
-                            g_lines.append("    }")
-                            blk_blocks.append("\n".join(g_lines))
+                                        am_i, bn_g = batch_meta[0]
+                                        if _reg_coal_hbm:
+                                            flat_i = am_i * n_mm + bn_g
+                                            sk_i = flat_i // 32
+                                            ow_l = flat_i % 32
+                                            v_acc = (
+                                                "acc_0"
+                                                if coeff == (1, 1)
+                                                else f"({_cuda_lit('float32', coeff)} * acc_0)"
+                                            )
+                                            g_lines.append(
+                                                f"        if (l_lane == {ow_l}) nt_out_{sk_i} = {v_acc};"
+                                            )
+                                        else:
+                                            stores_am = _mm_stores(
+                                                "static_cast<unsigned int>(l_lane)",
+                                                row_expr=f"{am_i}u",
+                                            )
+                                            g_lines.append(
+                                                f"        const float row_out = (l_lane == {bn_g}) ? acc_0 : 0.0f;"
+                                            )
+                                            g_lines.append(
+                                                f"        if ({live_col_cond}) {{"
+                                            )
+                                            g_lines.append(
+                                                f"          const float val_s = {scaled_nt};"
+                                            )
+                                            g_lines.append(
+                                                f"          {' '.join(stores_am)}"
+                                            )
+                                            g_lines.append("        }")
+                                    g_lines.append("      }")
+                                g_lines.append("    }")
+                                blk_blocks.append("\n".join(g_lines))
                         if _reg_coal_hbm:
                             sl_nt = dyn_slot_id[s]
                             off_nt = (
@@ -1131,7 +1166,7 @@ def _try_emit_warp_2d_matmul(
             and a_ch_nn == -1
             and b_ch_nn is not None
             and b_ch_nn >= 0
-            and 4 <= k_nn <= 28
+            and 4 <= k_nn <= 48
         ):
             _, _sp_trans, sup_a, _ = direct_sparse_a
             scaled_nn = (
@@ -1608,6 +1643,30 @@ def emit_cuda_resident_dynamic_source(
         for ch in st.inputs
     }
 
+    def _unif_as_frac(ch: int) -> Fraction | None:
+        if ch not in uniform_constants:
+            return None
+        uv = uniform_constants[ch]
+        if isinstance(uv, tuple) and len(uv) == 2:
+            return Fraction(int(uv[0]), int(uv[1]))
+        if isinstance(uv, bool):
+            return None
+        if isinstance(uv, int):
+            return Fraction(uv, 1)
+        return None
+
+    def _store_unif_frac(step_idx: int, frac_val: Fraction, dtype_s: str) -> None:
+        if frac_val.denominator > 10**12:
+            return
+        if dtype_s == "int64":
+            if frac_val.denominator == 1:
+                uniform_constants[step_idx] = int(frac_val.numerator)
+        elif dtype_s in ("float32", "float64"):
+            uniform_constants[step_idx] = (
+                int(frac_val.numerator),
+                int(frac_val.denominator),
+            )
+
     for i, step in enumerate(plan.steps):
         if i in output_step_set or i in extra_ptr_inputs:
             continue
@@ -1628,23 +1687,66 @@ def emit_cuda_resident_dynamic_source(
             if step.inputs and step.inputs[0] in uniform_constants:
                 uniform_constants[i] = uniform_constants[step.inputs[0]]
         elif op_i == "add":
-            # Fold dead all-zero linear combinations (e.g. 0*x + 0*y emitted by AD) into scalar 0!
+            # Fold constant linear combinations (including dead all-zero AD
+            # sums and `0.0 + 1.0` masks) into exact uniform scalar literals.
             coeffs = step.node.attrs["coefficients"]
             if all(
                 cf == (0, 1) or _is_unif_zero(ch)
                 for ch, cf in zip(step.inputs, coeffs, strict=True)
             ):
                 uniform_constants[i] = (0, 1)
+            else:
+                acc_f = Fraction(0, 1)
+                all_f = True
+                for ch, cf in zip(step.inputs, coeffs, strict=True):
+                    if cf == (0, 1) or _is_unif_zero(ch):
+                        continue
+                    fv = _unif_as_frac(ch)
+                    if fv is None:
+                        all_f = False
+                        break
+                    acc_f += fv * Fraction(int(cf[0]), int(cf[1]))
+                if all_f:
+                    _store_unif_frac(i, acc_f, step.node.spec.dtype)
         elif op_i == "multiply":
             if any(_is_unif_zero(ch) for ch in step.inputs):
                 uniform_constants[i] = (0, 1)
+            else:
+                acc_m = Fraction(1, 1)
+                all_m = True
+                for ch in step.inputs:
+                    fv = _unif_as_frac(ch)
+                    if fv is None:
+                        all_m = False
+                        break
+                    acc_m *= fv
+                if all_m and step.inputs:
+                    _store_unif_frac(i, acc_m, step.node.spec.dtype)
         elif op_i == "einsum":
             if step.node.attrs.get("coefficient") == (0, 1) or any(
                 _is_unif_zero(ch) for ch in step.inputs
             ):
                 uniform_constants[i] = (0, 1)
+        elif op_i == "reduce" and step.inputs:
+            ch_r = step.inputs[0]
+            if _is_unif_zero(ch_r):
+                uniform_constants[i] = (0, 1)
+            elif ch_r in uniform_constants:
+                src_sh_r = sym_shapes[ch_r]
+                red_axes_r = tuple(step.node.attrs["axes"])
+                if all(src_sh_r[ax].is_static for ax in red_axes_r):
+                    red_prod_r = 1
+                    for ax in red_axes_r:
+                        red_prod_r *= int(src_sh_r[ax].factor)
+                    red_op_r = str(step.node.attrs.get("op", "sum"))
+                    if red_op_r == "sum":
+                        fv = _unif_as_frac(ch_r)
+                        if fv is not None:
+                            _store_unif_frac(i, fv * red_prod_r, step.node.spec.dtype)
+                    elif red_op_r in ("max", "min") and red_prod_r > 0:
+                        uniform_constants[i] = uniform_constants[ch_r]
         elif (
-            op_i in ("reduce", "runtime_indexed_scatter_add")
+            op_i == "runtime_indexed_scatter_add"
             and step.inputs
             and _is_unif_zero(step.inputs[0])
         ):
@@ -2622,7 +2724,7 @@ def emit_cuda_resident_dynamic_source(
             ):
                 continue
             m_ds, n_ds = int(sh_ds[1].factor), int(sh_ds[2].factor)
-            if not (4 <= m_ds <= 16 and 16 <= n_ds and m_ds * n_ds >= 64):
+            if not (4 <= m_ds <= 48 and 16 <= n_ds and m_ds * n_ds >= 64):
                 continue
             a_ds = st_ds.node.attrs
             out_lbls_ds = tuple(a_ds["output"])
@@ -2688,7 +2790,7 @@ def emit_cuda_resident_dynamic_source(
                         True,
                         int(sh0_ds[1].factor),
                     )
-            if a_pos_ds is None or not (4 <= k_ds <= 28):
+            if a_pos_ds is None or not (4 <= k_ds <= 48):
                 continue
             if _unwrap_b_candidate(b_raw_ds, reg_sym_ds, k_ds * n_ds) is None:
                 continue
@@ -2707,7 +2809,7 @@ def emit_cuda_resident_dynamic_source(
                 continue
             nnz_ds = sum(1 for e in sup_ds.entries if e is not None and not e.is_zero)
             srcs_ds = tuple(sorted(sup_ds.source_ids()))
-            if len(srcs_ds) > 4:
+            if len(srcs_ds) > 8:
                 continue
             if a_raw_ds in srcs_ds:
                 continue
@@ -10798,7 +10900,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         k_v = int(sh1[1].factor)
                         return (
                             k_v == m_rows
-                            and 4 <= k_v <= 28
+                            and 4 <= k_v <= 48
                             and (
                                 (l0[1] == m_l and l0[2] == k_l)
                                 or (l0[1] == k_l and l0[2] == m_l)
@@ -10814,7 +10916,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         k_v = int(sh0[1].factor)
                         return (
                             k_v == m_rows
-                            and 4 <= k_v <= 28
+                            and 4 <= k_v <= 48
                             and (
                                 (l1[1] == m_l and l1[2] == k_l)
                                 or (l1[1] == k_l and l1[2] == m_l)
@@ -11366,7 +11468,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     and _sh_ch[0].factor == 1
                     and _sh_ch[1].is_static
                     and _sh_ch[2].is_static
-                    and 4 <= int(_sh_ch[1].factor) <= 28
+                    and 4 <= int(_sh_ch[1].factor) <= 48
                     and int(_sh_ch[2].factor) == 32
                 ):
                     _a_o = _nd_only.attrs
@@ -11390,7 +11492,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     and _sh_only[0].factor == 1
                     and _sh_only[1].is_static
                     and _sh_only[2].is_static
-                    and 4 <= int(_sh_only[1].factor) <= 32
+                    and 4 <= int(_sh_only[1].factor) <= 48
                     and 4 <= int(_sh_only[2].factor) <= 32
                     and _sh_ch[0].sym == reg_sym
                     and _sh_ch[0].factor == 1
@@ -11434,7 +11536,7 @@ __global__ void __launch_bounds__(256) {kname}(
                                 sum(1 for c_i in range(_n_nt) if _dv[r_i * _n_nt + c_i])
                                 for r_i in range(_m_nt)
                             ]
-                            if max(_cols_per_row, default=0) <= 8:
+                            if max(_cols_per_row, default=0) <= 16:
                                 _single_pass_b_only.add(_ch_e)
         for s_st in active_eval_steps:
             nd_st = plan.steps[s_st].node
@@ -12968,14 +13070,33 @@ __global__ void __launch_bounds__(256) {kname}(
                 and (inner % 32) == 0
                 and (
                     (s in nl_reg_promoted and nl_reg_promoted[s] >= 64)
-                    or "reg_s" in inner_block
+                    or bool(re.search(r"reg_s\d+\[", inner_block))
                 )
             ):
                 # Unroll lane-aligned multi-row register-array loops so `(j) >> 5u`
                 # constant-folds to compile-time indices and avoids local-memory spill.
+                # For very wide consumer loops (>64 rows) that only read smaller
+                # register arrays, unroll by the LCM period of referenced arrays
+                # (when it divides `inner // 32`) so array indices still constant-fold
+                # without causing register-file blowup or stack spills.
+                _trips = inner // 32
+                if _trips <= 64 or s in nl_reg_promoted:
+                    _unroll_dir = "#pragma unroll"
+                else:
+                    _ref_periods = [
+                        nl_reg_promoted[int(m_id)] // 32
+                        for m_id in re.findall(r"reg_s(\d+)\[", inner_block)
+                        if int(m_id) in nl_reg_promoted
+                        and nl_reg_promoted[int(m_id)] >= 64
+                    ]
+                    _unroll_p = math.lcm(*_ref_periods) if _ref_periods else 8
+                    if 1 < _unroll_p <= 16 and (_trips % _unroll_p) == 0:
+                        _unroll_dir = f"#pragma unroll {_unroll_p}"
+                    else:
+                        _unroll_dir = "#pragma unroll"
                 body_lines.append(
-                    f"#pragma unroll\n"
-                    f"  for (unsigned int _r = 0u; _r < {inner // 32}u; ++_r) {{\n"
+                    f"{_unroll_dir}\n"
+                    f"  for (unsigned int _r = 0u; _r < {_trips}u; ++_r) {{\n"
                     f"    const unsigned int j = (_r << 5u) + static_cast<unsigned int>(l_lane);\n"
                     f"    {inner_block}\n"
                     f"  }}{sync_tail}"
@@ -18959,29 +19080,49 @@ __global__ void __launch_bounds__(256) {kname}(
             ):
                 return 65536
             if (
+                not any_static_accum
+                and target_sm_major >= 10
+                and total_chunk_ops >= 60
+                and peak_bpu * 49152 <= _seg_l2
+            ):
+                return 49152
+            if (
                 any_static_accum
                 and target_sm_major >= 10
                 and eff_bpu * 131072 <= _full_l2
             ):
                 return 131072
+            if (
+                any_static_accum
+                and target_sm_major >= 10
+                and eff_bpu * 98304 <= _full_l2
+            ):
+                return 98304
             if target_sm_major >= 10 and eff_bpu * 65536 <= (
                 _full_l2 if any_static_accum else _half_l2
             ):
                 return 65536
+            if peak_bpu * 49152 <= _seg_l2:
+                return 49152
             if peak_bpu * 32768 <= _seg_l2:
                 return 32768
+            if peak_bpu * 24576 <= _seg_l2:
+                return 24576
             if peak_bpu * 16384 <= _seg_l2:
                 return 16384
+            if peak_bpu * 12288 <= _seg_l2:
+                return 12288
             return 8192
 
         seg_chunk_sizes = [
             _pick_seg_chunk_size(p, e)
             for p, e in zip(seg_peak_bpus, seg_ext_bpus, strict=True)
         ]
-        # Base chunk-offset table stride is the minimum power-of-2 segment chunk
-        # size so every segment with seg_cs = stride * chunk_size indexes exact
-        # precomputed offset rows at `_c * stride` with zero extra scratch tables.
-        chunk_size = min(seg_chunk_sizes)
+        # Base chunk-offset table stride is the GCD of all segment chunk sizes
+        # so every segment with seg_stride = seg_cs // chunk_size indexes exact
+        # precomputed offset rows at `_c * seg_stride` (including 1.5x steps
+        # like 49152 / 24576 / 98304) with zero extra scratch tables.
+        chunk_size = math.gcd(*seg_chunk_sizes)
         for (_, _, local_sl, _), seg_cs in zip(
             best_chunk_segs, seg_chunk_sizes, strict=True
         ):
