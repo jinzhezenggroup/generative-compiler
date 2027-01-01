@@ -1808,6 +1808,72 @@ def _emit_step_compute_stmt(
                 f"if (sc_r_i >= 0) {{\n  const {idx_ty} sc_r = static_cast<{idx_ty}>(sc_r_i);\n  {body}\n}}"
             )
             return preamble, "sc_acc"
+        if target_ext <= 128 and len(positions) <= 256:
+            # Small multi-hit static scatter_add: emit compact constant-memory
+            # int16 CSR tables instead of 64-bit HBM table __ldg indirection.
+            buckets: list[list[int]] = [[] for _ in range(target_ext)]
+            for src_pos, tgt_pos in enumerate(positions):
+                t_i = int(tgt_pos)
+                if 0 <= t_i < target_ext:
+                    buckets[t_i].append(src_pos)
+            sc_ptr: list[int] = [0]
+            sc_idx: list[int] = []
+            for b in buckets:
+                sc_idx.extend(b)
+                sc_ptr.append(len(sc_idx))
+            src_c = list(c)
+            src_c[ax_s] = "sc_r"
+            sub_pre = []
+            contrib = _emit_device_read_expr(
+                child,
+                _child_flat(src_c, child),
+                plan=plan,
+                sym_shapes=sym_shapes,
+                sym_ids=sym_ids,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                table_offsets=table_offsets,
+                mutable_static_steps=mutable_static_steps,
+                dyn_slot_id=dyn_slot_id,
+                smem_offsets=smem_offsets,
+                node_var=node_var,
+                node_sym=node_sym,
+                local_vars=local_vars,
+                node_invariant_widths=node_invariant_widths,
+                use_dyn_offs_ptr=use_dyn_offs_ptr,
+                smem_inlines=smem_inlines,
+                fp16_dyn_steps=fp16_dyn_steps,
+                lowp_is_bf16=lowp_is_bf16,
+                force_i32=force_i32,
+                tmp_counter=tmp_counter,
+                preamble=sub_pre,
+            )
+            sc_uid = tmp_counter[0]
+            tmp_counter[0] += 1
+            ptr_init = ", ".join(str(v) for v in sc_ptr)
+            idx_init = ", ".join(str(v) for v in (sc_idx if sc_idx else [0]))
+            preamble.append(f"{ty} sc_acc = {_zero(dtype)};")
+            preamble.append(f"const {idx_ty} sc_t = {c[ax_s]};")
+            preamble.append(
+                f"static constexpr int16_t sc_ptr_{sc_uid}[{target_ext + 1}] = {{{ptr_init}}};"
+            )
+            preamble.append(
+                f"static constexpr int16_t sc_idx_{sc_uid}[{max(1, len(sc_idx))}] = {{{idx_init}}};"
+            )
+            preamble.append(
+                f"const int sc_beg_{sc_uid} = static_cast<int>(sc_ptr_{sc_uid}[sc_t]);"
+            )
+            preamble.append(
+                f"const int sc_end_{sc_uid} = static_cast<int>(sc_ptr_{sc_uid}[sc_t + 1]);"
+            )
+            body = "\n  ".join([*sub_pre, f"sc_acc += {contrib};"])
+            preamble.append(
+                f"for (int sc_q = sc_beg_{sc_uid}; sc_q < sc_end_{sc_uid}; ++sc_q) {{\n"
+                f"  const {idx_ty} sc_r = static_cast<{idx_ty}>(sc_idx_{sc_uid}[sc_q]);\n"
+                f"  {body}\n"
+                "}"
+            )
+            return preamble, "sc_acc"
         t_off = table_offsets[step_idx]
         src_c = list(c)
         src_c[ax_s] = "sc_r"

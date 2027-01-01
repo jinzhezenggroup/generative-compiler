@@ -129,6 +129,8 @@ def coalesce_symbolic_dag_ops(
     barriers: typing.AbstractSet[int] = frozenset(),
     extra_rw: typing.Sequence[tuple[tuple[typing.Any, ...], tuple[typing.Any, ...]]]
     | None = None,
+    slot_bytes: typing.Mapping[typing.Any, int] | None = None,
+    pinned_slots: typing.AbstractSet[typing.Any] = frozenset(),
 ) -> list[int]:
     """Dependency-preserving list scheduler that clusters ``target_sym`` ops.
 
@@ -297,6 +299,83 @@ def coalesce_symbolic_dag_ops(
                 al = min(need_phase[v] - _phase_step(u, v) for v in succs[u])
                 if al > need_phase[u]:
                     need_phase[u] = al
+
+        # Narrowing-consumer ALAP guard: ALAP shifting prevents hoisting late
+        # rematerialized producers into earlier clusters, but delaying a
+        # target_sym op whose strictly-same-phase inputs are wider than its own
+        # target_sym outputs (e.g. a sparse contraction or reduction feeding a
+        # distant phase) prevents those wide inputs from being L2-chunk-capped
+        # and forces them to spill to full-extent HBM. Pin such narrowing
+        # consumers back to asap_phase whenever doing so unlocks chunk-capping
+        # of strictly more bytes than the op writes, while keeping every
+        # predecessor phase consistent (`asap_phase <= need_phase <= alap`).
+        if slot_bytes:
+            preds_of: list[list[int]] = [[] for _ in range(m)]
+            for u in range(m):
+                for v in succs[u]:
+                    preds_of[v].append(u)
+            slot_writers: dict[typing.Any, list[int]] = {}
+            slot_readers: dict[typing.Any, list[int]] = {}
+            for loc_i in range(m):
+                op_i = ops[lo + loc_i]
+                for k in op_i.writes:
+                    if k in slot_bytes and k not in pinned_slots:
+                        slot_writers.setdefault(k, []).append(loc_i)
+                for k in op_i.reads:
+                    if k in slot_bytes and k not in pinned_slots:
+                        slot_readers.setdefault(k, []).append(loc_i)
+            # Iterate in topological order until convergence (typically 1-2 sweeps)
+            # so chaining narrowing consumers unlocks upstream wide intermediates too.
+            for _ in range(4):
+                pinned_any = False
+                for u in topo_ord:
+                    gu = lo + u
+                    if op_syms[gu] != target_sym:
+                        continue
+                    p0 = asap_phase[u]
+                    if need_phase[u] <= p0:
+                        continue
+                    op_u = ops[gu]
+                    acc_w_u = set(op_u.accum_writes)
+                    out_b = sum(
+                        slot_bytes.get(w, 0) for w in op_u.writes if w not in acc_w_u
+                    )
+                    # Sum bytes of non-pinned target_sym inputs written at <= p0
+                    # whose EVERY other reader already finishes at <= p0 (so
+                    # pinning u to p0 makes the slot local to phase p0).
+                    unlocked_in_b = 0
+                    seen_in: set[typing.Any] = set()
+                    for k in op_u.reads:
+                        if k in seen_in or k in pinned_slots:
+                            continue
+                        seen_in.add(k)
+                        bk = slot_bytes.get(k, 0)
+                        if bk <= 0:
+                            continue
+                        ws = slot_writers.get(k)
+                        if not ws or any(
+                            op_syms[lo + w_i] != target_sym or need_phase[w_i] > p0
+                            for w_i in ws
+                        ):
+                            continue
+                        rs = slot_readers.get(k, ())
+                        if all(r_i == u or need_phase[r_i] <= p0 for r_i in rs):
+                            unlocked_in_b += bk
+                    if unlocked_in_b > out_b:
+                        need_phase[u] = p0
+                        pinned_any = True
+                        # Propagate tightened phase bound to predecessors.
+                        q_stk = [u]
+                        while q_stk:
+                            cur = q_stk.pop()
+                            nc = need_phase[cur]
+                            for pr in preds_of[cur]:
+                                lim = nc - _phase_step(pr, cur)
+                                if lim < need_phase[pr]:
+                                    need_phase[pr] = max(asap_phase[pr], lim)
+                                    q_stk.append(pr)
+                if not pinned_any:
+                    break
 
         # Phase-aware Kahn topological sort: within each phase P, flush
         # non-target_sym ops needed at or before P, then greedily drain all

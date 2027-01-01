@@ -3329,6 +3329,7 @@ def emit_cuda_resident_dynamic_source(
                 "greater",
                 "greater_equal",
                 "slice",
+                "transpose",
                 "runtime_indexed_select",
             )
         )
@@ -8605,6 +8606,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 dyn_slot_id[g.d_out_step] if g.d_out_step is not None else None
                 for g in edge_demat_match.bwd_gathers
             ],
+            target=plan.target,
         )
         kernel_defs.append(ed_code)
         if ed_load:
@@ -12021,14 +12023,14 @@ __global__ void __launch_bounds__(256) {kname}(
             # Trailing __syncwarp is replaced by exact pre-step hazard barriers above.
             need_sync = False
             # Warp-parallel reduction for small-output reductions (inner == 1 on any
-            # warp width, 1 < inner <= 8 on kNodeW == 32 with red_end >= 16, or
-            # inner == 16 on kNodeW == 32 with red_end >= 8 via 2-way split-K),
-            # keeping all 32 warp lanes active with minimal shuffle overhead.
+            # warp width, or 2 <= inner <= 16 on kNodeW == 32 via power-of-two
+            # split-K lane sharding), keeping all 32 warp lanes active with
+            # O(log2(32 / out_pow2)) shuffle steps instead of 5*inner serial shuffles.
             if (
                 st_s.node.op == "reduce"
                 and st_s.node.spec.dtype == "float32"
                 and _accumulation_dtype(plan, s) == "float32"
-                and (inner == 1 or (node_w == 32 and (1 < inner <= 8 or inner == 16)))
+                and (inner == 1 or (node_w == 32 and 2 <= inner <= 16))
             ):
                 child = st_s.inputs[0]
                 src_s = sym_shapes[child]
@@ -12040,7 +12042,9 @@ __global__ void __launch_bounds__(256) {kname}(
                     eff_src[ax] for ax in range(len(eff_src)) if ax not in red_set
                 )
                 red_dim = _sym_product(red_shape)
-                min_red = 8 if inner in (1, 16) else 16
+                out_pow2 = 1 if inner == 1 else (1 << (inner - 1).bit_length())
+                n_parts = 32 // out_pow2
+                min_red = 8 if inner == 1 else max(4, n_parts)
                 if (
                     red_dim.is_static
                     and red_dim.factor >= min_red
@@ -12149,50 +12153,6 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"    }}\n"
                             f"  }}"
                         )
-                    elif inner == 16:
-                        if s in eff_smem_offsets and s not in staged_einsum_inputs:
-                            stores_r.append(
-                                f"sm_node[{eff_smem_offsets[s]} + l_lane] = val_s;"
-                            )
-                        if s in reg.external_outputs and s in dyn_slot_id:
-                            sl = dyn_slot_id[s]
-                            off_e = (
-                                f"__ldg(dyn_offs + {sl})"
-                                if eff_use_offs_ptr
-                                else f"dyn_off_{sl}"
-                            )
-                            if not (s == fp16_step and fp16_skip_f32):
-                                if s in fp16_dyn_steps:
-                                    stores_r.append(
-                                        f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * 16ULL + l_lane] = {lowp_f_to_1}(val_s);"
-                                    )
-                                else:
-                                    stores_r.append(
-                                        f"reinterpret_cast<float*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * 16ULL + l_lane] = val_s;"
-                                    )
-                            if s == fp16_step:
-                                stores_r.append(
-                                    f"fp16_out[static_cast<size_t>(node_i) * 16ULL + l_lane] = {lowp_f_to_1}(val_s);"
-                                )
-                        loop_body = "\n      ".join(
-                            [*sub_pre, f"red_acc += {contrib};"]
-                        )
-                        body_lines.append(
-                            f"  {{\n"
-                            f"    const unsigned int out_j = static_cast<unsigned int>(l_lane & 15);\n"
-                            f"    const int k_half = l_lane >> 4;\n"
-                            f"    float red_acc = 0.0f;\n"
-                            f"#pragma unroll\n"
-                            f"    for (int red_r = k_half; red_r < {red_end}; red_r += 2) {{\n"
-                            f"      {loop_body}\n"
-                            f"    }}\n"
-                            f"    red_acc += __shfl_down_sync(node_mask, red_acc, 16, 32);\n"
-                            f"    if (l_lane < 16) {{\n"
-                            f"      const float val_s = red_acc;\n"
-                            f"      {' '.join(stores_r)}\n"
-                            f"    }}\n"
-                            f"  }}"
-                        )
                     else:
                         if s in eff_smem_offsets and s not in staged_einsum_inputs:
                             stores_r.append(
@@ -12218,24 +12178,37 @@ __global__ void __launch_bounds__(256) {kname}(
                                 stores_r.append(
                                     f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
                                 )
-                        loop_body = "\n        ".join(
+                        out_shift = out_pow2.bit_length() - 1
+                        shfl_steps: list[str] = []
+                        shfl_off = 16
+                        while shfl_off >= out_pow2:
+                            shfl_steps.append(
+                                f"    red_acc += __shfl_down_sync(node_mask, red_acc, {shfl_off}, 32);"
+                            )
+                            shfl_off >>= 1
+                        shfl_code = "\n".join(shfl_steps)
+                        loop_body = "\n      ".join(
                             [*sub_pre, f"red_acc += {contrib};"]
                         )
+                        red_loop = (
+                            f"#pragma unroll\n"
+                            f"    for (int red_r = k_part; red_r < {red_end}; red_r += {n_parts}) {{\n"
+                            f"      {loop_body}\n"
+                            f"    }}"
+                        )
+                        if inner < out_pow2:
+                            red_loop = (
+                                f"    if (out_j < {inner}u) {{\n{red_loop}\n    }}"
+                            )
                         body_lines.append(
                             f"  {{\n"
-                            f"    float red_out_v = 0.0f;\n"
-                            f"#pragma unroll\n"
-                            f"    for (unsigned int out_j = 0; out_j < {inner}u; ++out_j) {{\n"
-                            f"      float red_acc = 0.0f;\n"
-                            f"      for (int red_r = l_lane; red_r < {red_end}; red_r += 32) {{\n"
-                            f"        {loop_body}\n"
-                            f"      }}\n"
-                            f"#pragma unroll\n"
-                            f"      for (int off = 16; off >= 1; off >>= 1) red_acc += __shfl_xor_sync(node_mask, red_acc, off, 32);\n"
-                            f"      if (l_lane == static_cast<int>(out_j)) red_out_v = red_acc;\n"
-                            f"    }}\n"
+                            f"    const unsigned int out_j = static_cast<unsigned int>(l_lane & {out_pow2 - 1});\n"
+                            f"    const int k_part = l_lane >> {out_shift};\n"
+                            f"    float red_acc = 0.0f;\n"
+                            f"{red_loop}\n"
+                            f"{shfl_code}\n"
                             f"    if (l_lane < {inner}) {{\n"
-                            f"      const float val_s = red_out_v;\n"
+                            f"      const float val_s = red_acc;\n"
                             f"      {' '.join(stores_r)}\n"
                             f"    }}\n"
                             f"  }}"
@@ -18498,11 +18471,19 @@ __global__ void __launch_bounds__(256) {kname}(
             coalesce_sym = cand_sym
 
     if coalesce_sym is not None and len(eval_dag_ops) > 2:
+        _coal_sid = sym_ids[coalesce_sym]
+        _coal_slot_bytes = {
+            sl_i: int(bpu_s)
+            for sl_i, (sid_s, bpu_s, _, _) in enumerate(dyn_slot_specs)
+            if sid_s == _coal_sid and int(bpu_s) > 0
+        }
         perm = coalesce_symbolic_dag_ops(
             eval_dag_ops,
             coal_syms,
             coal_kinds,
             target_sym=coalesce_sym,
+            slot_bytes=_coal_slot_bytes,
+            pinned_slots=pinned_full_slots,
         )
         if perm != list(range(len(eval_dag_ops))):
             eval_stmts = [eval_stmts[k] for k in perm]

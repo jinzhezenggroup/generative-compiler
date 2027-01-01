@@ -382,11 +382,15 @@ def _compute_phases(
     nodes: list[tuple[Node, tuple[int, ...]]],
     step_sym: list[str | None],
     big_sym: str,
+    *,
+    sym_shapes: list[tuple[SymDim, ...]] | None = None,
+    gemm_barrier_macs: int = 0,
 ) -> tuple[list[int], list[bool], list[int]]:
     """Compute monotonic ``(e_phase, has_e_anc, sub_key)`` for every step.
 
     - ``e_phase[i]`` counts the maximum number of ``big_sym -> non-big_sym -> big_sym``
-      synchronizing transitions on any path into step ``i``.
+      synchronizing transitions (and, when ``gemm_barrier_macs > 0``, large
+      ``big_sym`` library-GEMM contractions) on any path into step ``i``.
     - ``sub_key[i]`` partitions each phase ``p`` into:
         * ``-1``: pure non-``big_sym`` setup with ``has_e_anc == False`` (phase 0 only)
         * ``0``: ``big_sym`` compute ops of phase ``p``
@@ -402,6 +406,15 @@ def _compute_phases(
     has_e_anc = [False] * n_steps
     e_phase = [0] * n_steps
     sub_key = [0] * n_steps
+    is_gemm_barrier = [False] * n_steps
+    if gemm_barrier_macs > 0 and sym_shapes is not None:
+        for i, (nd, ops) in enumerate(nodes):
+            if step_sym[i] == big_sym and nd.op == "einsum":
+                macs = _per_unit_einsum_macs(
+                    nd, ops, i, sym_shapes, big_sym, max_macs=1 << 30
+                )
+                if macs is not None and macs >= gemm_barrier_macs:
+                    is_gemm_barrier[i] = True
 
     for i, (nd, ops) in enumerate(nodes):
         is_big = step_sym[i] == big_sym
@@ -422,7 +435,12 @@ def _compute_phases(
             p = 0
             for ch in ops:
                 cp = e_phase[ch] + (
-                    1 if (step_sym[ch] != big_sym and has_e_anc[ch]) else 0
+                    1
+                    if (
+                        (step_sym[ch] != big_sym and has_e_anc[ch])
+                        or (gemm_barrier_macs > 0 and is_gemm_barrier[ch])
+                    )
+                    else 0
                 )
                 if cp > p:
                     p = cp
@@ -594,6 +612,8 @@ def _run_mincut_remat(
     min_cross_bpu: int = 1024,
     reorder_by_phase: bool = True,
     jit_emit_before_consumer: bool = False,
+    gemm_barrier_macs: int = 0,
+    pre_barrier_only: bool = False,
 ) -> tuple[
     list[tuple[Node, tuple[int, ...]]],
     tuple[int, ...],
@@ -613,7 +633,13 @@ def _run_mincut_remat(
     # phase p occupies a clean contiguous interval [lo_p, hi_p] aligned with L2 chunks.
     # For bandwidth-driven cheap elementwise remat (reorder_by_phase=False), keep
     # the original tight DFS intra-phase order so L2 chunk sizes stay maximal.
-    e_phase, has_e_anc, sub_key = _compute_phases(nodes, step_sym, big_sym)
+    e_phase, has_e_anc, sub_key = _compute_phases(
+        nodes,
+        step_sym,
+        big_sym,
+        sym_shapes=sym_shapes,
+        gemm_barrier_macs=gemm_barrier_macs,
+    )
     max_phase = max(e_phase, default=0)
     if max_phase < 1:
         return nodes, inputs, outputs, False
@@ -626,7 +652,13 @@ def _run_mincut_remat(
             nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
         )
         step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
-        e_phase, has_e_anc, sub_key = _compute_phases(nodes, step_sym, big_sym)
+        e_phase, has_e_anc, sub_key = _compute_phases(
+            nodes,
+            step_sym,
+            big_sym,
+            sym_shapes=sym_shapes,
+            gemm_barrier_macs=gemm_barrier_macs,
+        )
 
     # Effective per-unit storage bytes (modeling 2-byte BF16/FP16 float32 activations).
     step_bpu: list[int] = []
@@ -647,7 +679,11 @@ def _run_mincut_remat(
     # Precompute remat FLOPs per big_sym step.
     op_flops: list[int | None] = [None] * n_steps
     for i, (nd, ops) in enumerate(nodes):
-        if step_sym[i] == big_sym and nd.op not in ("input", "constant"):
+        if (
+            step_sym[i] == big_sym
+            and nd.op not in ("input", "constant")
+            and (not pre_barrier_only or e_phase[i] == 0)
+        ):
             op_flops[i] = _remat_op_flops(
                 nd,
                 ops,
@@ -670,6 +706,18 @@ def _run_mincut_remat(
             if p not in phase_insert_pos:
                 phase_insert_pos[p] = i
 
+    # When pre_barrier_only=True, restrict rematerialization to true forward
+    # pre-barrier intermediates (steps in phase 0 that are also consumed inside
+    # phase 0, e.g. feeding the forward GEMM stack) so backward-only seeds that
+    # happen to have no forward GEMM ancestor (like constant dE @ w_out^T) are
+    # never duplicated across consumer phases.
+    used_in_phase0: set[int] = set()
+    if pre_barrier_only:
+        for i_u, (_, ops_u) in enumerate(nodes):
+            if e_phase[i_u] == 0:
+                for ch_u in ops_u:
+                    used_in_phase0.add(ch_u)
+
     # Track remaining cross-phase uses per step u: map u -> set of consumer phases
     # (plus a sentinel phase 10**9 if u is a graph output).
     cross_use_phases: dict[int, set[int]] = {}
@@ -683,6 +731,10 @@ def _run_mincut_remat(
                     step_sym[ch] == big_sym
                     and nodes[ch][0].op not in ("input", "constant")
                     and e_phase[ch] < p
+                    and (
+                        not pre_barrier_only
+                        or (e_phase[ch] == 0 and ch in used_in_phase0)
+                    )
                     and (jit_emit_before_consumer or ch < ins_pos)
                 ):
                     targets_p.add(ch)
@@ -995,9 +1047,102 @@ def rematerialize_long_lived_dynamic_steps(
         else 0
         for i in range(n_steps)
     ]
+
+    def _run_secondary_tier0(
+        cur_nodes: list[tuple[Node, tuple[int, ...]]],
+        cur_inputs: tuple[int, ...],
+        cur_outputs: tuple[tuple[str, int], ...],
+    ) -> tuple[
+        list[tuple[Node, tuple[int, ...]]],
+        tuple[int, ...],
+        tuple[tuple[str, int], ...],
+    ]:
+        """Run bandwidth-driven Tier-0 elementwise JIT remat on secondary dynamic symbols."""
+        sec_trigger = max(512, tier0_trigger_bpu // 2)
+        for other_sym in symbol_order:
+            if other_sym == big_sym:
+                continue
+            try:
+                sec_shapes = _infer_step_sym_shapes(
+                    cur_nodes,
+                    cur_inputs,
+                    dynamic_axes,
+                    symbol_order,
+                    index_target_symbols,
+                )
+            except ValueError:
+                continue
+            sec_n = len(cur_nodes)
+            sec_step_sym = [_sym_product(sec_shapes[i]).sym for i in range(sec_n)]
+            sec_bpu = [
+                int(_sym_product(sec_shapes[i]).factor)
+                * (
+                    2
+                    if (
+                        lowp_mode
+                        and cur_nodes[i][0].spec.dtype == "float32"
+                        and int(_sym_product(sec_shapes[i]).factor) >= 8
+                    )
+                    else int(cur_nodes[i][0].spec.itemsize)
+                )
+                if sec_step_sym[i] == other_sym
+                else 0
+                for i in range(sec_n)
+            ]
+            sec_peak, _ = _compute_peak_bpu(
+                cur_nodes, cur_outputs, sec_step_sym, sec_bpu, other_sym
+            )
+            if sec_peak < sec_trigger:
+                continue
+            cur_nodes, cur_inputs, cur_outputs, did_remat = _run_mincut_remat(
+                cur_nodes,
+                cur_inputs,
+                cur_outputs,
+                dynamic_axes=dynamic_axes,
+                symbol_order=symbol_order,
+                index_target_symbols=index_target_symbols,
+                big_sym=other_sym,
+                ai_target=24.0 if lowp_mode else 12.0,
+                lowp_mode=lowp_mode,
+                allow_einsum=False,
+                max_einsum_macs=0,
+                per_node_overhead_bytes=6 if lowp_mode else 12,
+                min_cross_bpu=256 if lowp_mode else 512,
+                reorder_by_phase=False,
+                jit_emit_before_consumer=True,
+            )
+            if not did_remat:
+                # When a secondary dynamic symbol (e.g. N) has no cross-symbol
+                # phase transitions, large library-GEMM stacks (such as MLP
+                # layers) still create forward->backward HBM checkpoints for
+                # pre-GEMM NodeLocal intermediates. Rematerialize strictly
+                # pre-GEMM (phase 0) cheap ops & tiny per-node contractions
+                # directly before their post-GEMM consumers while leaving
+                # internal GEMM-chain activations untouched for FusedMLP.
+                cur_nodes, cur_inputs, cur_outputs, _ = _run_mincut_remat(
+                    cur_nodes,
+                    cur_inputs,
+                    cur_outputs,
+                    dynamic_axes=dynamic_axes,
+                    symbol_order=symbol_order,
+                    index_target_symbols=index_target_symbols,
+                    big_sym=other_sym,
+                    ai_target=64.0 if lowp_mode else 32.0,
+                    lowp_mode=lowp_mode,
+                    allow_einsum=True,
+                    max_einsum_macs=2048,
+                    per_node_overhead_bytes=6 if lowp_mode else 12,
+                    min_cross_bpu=512 if lowp_mode else 1024,
+                    reorder_by_phase=False,
+                    jit_emit_before_consumer=True,
+                    gemm_barrier_macs=4096,
+                    pre_barrier_only=True,
+                )
+        return cur_nodes, cur_inputs, cur_outputs
+
     init_peak, _ = _compute_peak_bpu(nodes, outputs, step_sym, step_bpu, big_sym)
     if init_peak < tier0_trigger_bpu:
-        return nodes, inputs, outputs
+        return _run_secondary_tier0(nodes, inputs, outputs)
 
     # Tier 0 (bandwidth-driven cheap elementwise JIT remat): when cross-phase
     # dynamic footprint exceeds L2 cache (>= tier0_trigger_bpu) but does not need
@@ -1024,7 +1169,7 @@ def rematerialize_long_lived_dynamic_steps(
             reorder_by_phase=False,
             jit_emit_before_consumer=True,
         )
-        return nodes, inputs, outputs
+        return _run_secondary_tier0(nodes, inputs, outputs)
 
     # Roofline-calibrated remat arithmetic intensity (FLOPs per saved HBM byte):
     # Only engage multi-kernel block rematerialization once actual per-unit

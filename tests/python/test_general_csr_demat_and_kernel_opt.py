@@ -695,9 +695,10 @@ def test_nodelocal_warp_coop_small_reduce_and_inplace_smem_reuse() -> None:
         prefix="tm3_",
     )
     src = bundle.cuda_source
-    # Warp-cooperative small-output reduction uses 32-lane red_r loop + __shfl_xor_sync.
-    assert "for (unsigned int out_j = 0; out_j < 4u; ++out_j)" in src
-    assert "for (int red_r = l_lane; red_r < 32; red_r += 32)" in src
+    # Warp-cooperative small-output reduction uses power-of-two split-K sharding + __shfl_down_sync.
+    assert "const unsigned int out_j = static_cast<unsigned int>(l_lane & 3);" in src
+    assert "const int k_part = l_lane >> 2;" in src
+    assert "__shfl_down_sync(node_mask, red_acc, 4, 32);" in src
     # In-place SMEM reuse keeps SMEM peak <= 256 floats (2x128) instead of 384 (3x128).
     sm_sizes = [int(m) for m in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src)]
     assert sm_sizes and max(sm_sizes) <= 256
@@ -1949,7 +1950,7 @@ def test_i32_static_reduce_vec4_seg_rscatter_and_nl_splitk16_opt() -> None:
         gemm_precision="bf16",
         target="sm_120",
     )
-    assert "const int k_half = l_lane >> 4;" in b4.cuda_source
+    assert "const int k_part = l_lane >> 4;" in b4.cuda_source
     assert "__shfl_down_sync(node_mask, red_acc, 16, 32);" in b4.cuda_source
 
     # Keep a GEMM consumer on pad_t so pad_t is in fp16_dyn_steps and triggers backward lowp on pad_out.
@@ -2263,3 +2264,84 @@ def test_pr125_nodelocal_ext_reg_arrays_vec_preload_and_zpad_scatter() -> None:
     # (3) Hoisted-branch vectorized zero-pad scatter kernel in step_gen.
     assert "make_float4(0.0f, 0.0f, 0.0f, 0.0f)" in src
     assert "const int64_t src_idx4 =" in src
+
+
+def test_constexpr_multihit_scatter_and_gemm_barrier_secondary_remat() -> None:
+    """Verify small multi-hit static scatter_add emits constexpr int16 CSR LUTs
+    and secondary-symbol GEMM-barrier remat eliminates pre-MLP HBM checkpoints."""
+    from generative_compiler.tensor.ir import (
+        add,
+        einsum,
+        multiply,
+        scatter_add,
+        tanh,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    tr = ArrayApiTracer()
+    x_e = tr.register_input("x_e", (16, 8), dtype="float32")
+    ax5 = Index("sc_ax5", IndexSpace("_array_extent_5", "matrix", 5))
+    # Multi-hit static scatter_add (8 -> 5 with repeated targets) -> constexpr int16 CSR.
+    sc_mh = scatter_add(x_e.node, 1, (0, 1, 2, 3, 4, 1, 2, 4), ax5)
+    y_mh = add(sc_mh, sc_mh)
+    prog1 = Program({"y_mh": y_mh})
+    b1 = compile_dynamic_program(
+        prog1,
+        backend="cuda",
+        dynamic_axes={"x_e": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert "static constexpr int16_t sc_ptr_" in b1.cuda_source
+    assert "static constexpr int16_t sc_idx_" in b1.cuda_source
+
+    # Secondary-symbol GEMM-barrier remat: pre-GEMM cheap ops on N used again after
+    # large MLP GEMMs are rematerialized from the compact root tensor when E is big_sym.
+    from generative_compiler.tensor.cuda_plan import _occurrences
+    from generative_compiler.tensor.dynamic_remat import (
+        rematerialize_long_lived_dynamic_steps,
+    )
+    from generative_compiler.tensor.ir import runtime_indexed_scatter_add
+
+    tr2 = ArrayApiTracer()
+    e_in = tr2.register_input("e_in", (32, 16), dtype="float32")
+    dst_i = tr2.register_input("dst_i", (32,), dtype="int64")
+    x_n = tr2.register_input("x_n", (16, 128), dtype="float32")
+    w1 = tr2.register_input("w1", (128, 128), dtype="float32")
+    w2 = tr2.register_input("w2", (128, 128), dtype="float32")
+    n_ax = x_n.node.spec.indices[0]
+    e_sc = runtime_indexed_scatter_add(
+        e_in.node, ((0, dst_i.node),), (n_ax, e_in.node.spec.indices[1])
+    )
+    t1 = add(x_n.node, x_n.node)
+    t2 = multiply(t1, t1)
+    t3 = multiply(t2, t1)
+    t4 = add(t3, t2)
+    t5 = multiply(t4, t1)
+    cur = t5
+    saved_chain = [t1, t2, t3, t4, t5]
+    for _ in range(55):
+        cur = add(cur, t1)
+        if len(saved_chain) < 12:
+            saved_chain.append(cur)
+    h1 = tanh(einsum("nk,km->nm", cur, w1.node))
+    h2 = einsum("nk,km->nm", h1, w2.node)
+    # Post-GEMM consumer reuses pre-GEMM intermediates (triggers secondary-symbol GEMM-barrier remat).
+    out_n = h2
+    for sv in saved_chain:
+        out_n = add(out_n, sv)
+    prog2 = Program({"out_n": out_n, "e_sc": e_sc})
+    nodes2, inputs2, outputs2 = _occurrences(prog2, False)
+    rem_nodes, _, _ = rematerialize_long_lived_dynamic_steps(
+        nodes2,
+        inputs2,
+        outputs2,
+        dynamic_axes={"e_in": {0: "E"}, "dst_i": {0: "E"}, "x_n": {0: "N"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_i": "N"},
+        gemm_precision="bf16",
+    )
+    # Remat clones cheap pre-GEMM ops before the post-GEMM consumer (strictly more steps).
+    assert len(rem_nodes) > len(nodes2)
