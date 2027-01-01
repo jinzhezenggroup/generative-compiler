@@ -728,3 +728,291 @@ def test_dynamic_cuda_fusion_is_symbol_name_agnostic() -> None:
         target="sm_80",
     )
     assert "bss_0_fwd" in bundle_vk.cuda_source
+
+
+def _build_pure_forward_mlp_program(
+    layer_widths: tuple[int, ...],
+    activations: tuple[str, ...],
+    *,
+    d_in: int = 24,
+    d_out: int | None = 16,
+    scalar_row_dot: bool = False,
+    with_bias: bool = True,
+    residual: bool = False,
+    cast_f64: bool = False,
+    row_sym: str = "B",
+    n_rows: int = 16,
+    seed: int = 123,
+) -> tuple[Program, dict[str, np.ndarray], dict[str, dict[int, str]]]:
+    """Build a pure-forward (inference-only) dynamic-row MLP TensorIR program."""
+    assert len(layer_widths) == len(activations)
+    rng = np.random.default_rng(seed)
+    tr = ArrayApiTracer()
+    x_arr = tr.register_input("x", (n_rows, d_in), dtype="float32")
+    weights: dict[str, np.ndarray] = {}
+
+    def _apply_act(z_arr: SymbolicArray, kind: str) -> SymbolicArray:
+        if kind == "silu":
+            return z_arr * (1.0 / (1.0 + xp.exp(-z_arr)))
+        if kind == "tanh":
+            return xp.tanh(z_arr)
+        if kind == "sigmoid":
+            return 1.0 / (1.0 + xp.exp(-z_arr))
+        if kind == "relu":
+            zero = xp.zeros_like(z_arr)
+            return xp.where(z_arr > zero, z_arr, zero)
+        if kind == "relu_ge":
+            return xp.maximum(z_arr, 0.0)
+        if kind == "softplus":
+            return xp.where(z_arr > 20.0, z_arr, xp.log(1.0 + xp.exp(z_arr)))
+        if kind == "softplus_unclamped":
+            return xp.log(1.0 + xp.exp(z_arr))
+        raise ValueError(kind)
+
+    with tr.activate():
+        cur = x_arr
+        prev_w = d_in
+        for l_idx, (out_w, act_kind) in enumerate(
+            zip(layer_widths, activations, strict=True)
+        ):
+            w_val = rng.normal(
+                scale=1.0 / np.sqrt(prev_w), size=(prev_w, out_w)
+            ).astype(np.float32)
+            w_arr = tr.register_input(f"w{l_idx}", w_val.shape, dtype="float32")
+            weights[f"w{l_idx}"] = w_val
+            z = cur @ w_arr
+            if with_bias:
+                b_val = rng.normal(scale=0.1, size=(out_w,)).astype(np.float32)
+                b_arr = tr.register_input(f"b{l_idx}", b_val.shape, dtype="float32")
+                weights[f"b{l_idx}"] = b_val
+                z = z + b_arr
+            y = _apply_act(z, act_kind)
+            if residual and l_idx > 0 and prev_w == out_w:
+                y = cur + y
+            cur = y
+            prev_w = out_w
+
+        if scalar_row_dot:
+            w_out_val = rng.normal(scale=0.25, size=(prev_w,)).astype(np.float32)
+            w_out_arr = tr.register_input("w_out", w_out_val.shape, dtype="float32")
+            weights["w_out"] = w_out_val
+            out = cur @ w_out_arr
+            if with_bias:
+                b_out_val = np.array(0.125, dtype=np.float32)
+                b_out_arr = tr.register_input("b_out", (), dtype="float32")
+                weights["b_out"] = b_out_val
+                out = out + b_out_arr
+        elif d_out is not None:
+            w_out_val = rng.normal(
+                scale=1.0 / np.sqrt(prev_w), size=(prev_w, d_out)
+            ).astype(np.float32)
+            w_out_arr = tr.register_input("w_out", w_out_val.shape, dtype="float32")
+            weights["w_out"] = w_out_val
+            out = cur @ w_out_arr
+            if with_bias:
+                b_out_val = rng.normal(scale=0.1, size=(d_out,)).astype(np.float32)
+                b_out_arr = tr.register_input("b_out", b_out_val.shape, dtype="float32")
+                weights["b_out"] = b_out_val
+                out = out + b_out_arr
+        else:
+            out = cur
+
+        if cast_f64:
+            out = xp.astype(out, "float64")
+
+    prog = optimize(Program({"out": out.node}))
+    return prog, weights, {"x": {0: row_sym}}
+
+
+@pytest.mark.parametrize(
+    "case_name,layer_widths,activations,d_in,d_out,scalar_row_dot,with_bias,residual,cast_f64",
+    [
+        (
+            "multi_output_residual_mixed_softplus",
+            (64, 64, 64),
+            ("silu", "relu", "softplus"),
+            32,
+            16,
+            False,
+            True,
+            True,
+            False,
+        ),
+        (
+            "pyramid_biasfree_tanh_softplus",
+            (64, 32),
+            ("tanh", "softplus_unclamped"),
+            24,
+            10,
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
+            "scalar_row_dot_head_f64",
+            (48, 48),
+            ("silu", "sigmoid"),
+            20,
+            None,
+            True,
+            True,
+            True,
+            True,
+        ),
+        (
+            "activated_tail_no_head",
+            (32, 32),
+            ("relu_ge", "tanh"),
+            16,
+            None,
+            False,
+            True,
+            True,
+            False,
+        ),
+    ],
+)
+def test_fus008_pure_forward_multi_output_mlp_codegen_and_nvcc(
+    tmp_path: Path,
+    case_name: str,
+    layer_widths: tuple[int, ...],
+    activations: tuple[str, ...],
+    d_in: int,
+    d_out: int | None,
+    scalar_row_dot: bool,
+    with_bias: bool,
+    residual: bool,
+    cast_f64: bool,
+) -> None:
+    """Verify FUS008 fuses pure-forward MLPs with arbitrary d_out >= 1 on arbitrary row_sym."""
+    prog, weights, dyn_axes = _build_pure_forward_mlp_program(
+        layer_widths,
+        activations,
+        d_in=d_in,
+        d_out=d_out,
+        scalar_row_dot=scalar_row_dot,
+        with_bias=with_bias,
+        residual=residual,
+        cast_f64=cast_f64,
+        row_sym="B",
+    )
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=("B",),
+        weight_feeds=weights,
+        target="sm_80",
+        gemm_precision="fp32",
+        prefix=f"fwd_{case_name}_",
+    )
+    assert bundle.manifest["fused_fp32_mlp"] is True
+    assert bundle.manifest["fused_mlp_implementation"] == "fp32_forward_smem"
+    assert bundle.manifest["workspace_layout"]["persistent"]["mlp_wt_bytes"] == 0
+    assert f"fwd_{case_name}_fused_fwd_mlp_fp32" in bundle.cuda_source
+    assert "cublasGemmEx(" not in bundle.cuda_source
+
+    nvcc = _find_nvcc()
+    if nvcc is not None:
+        import subprocess
+
+        # Verify the generated pure-forward fused CUDA kernel compiles cleanly under nvcc.
+        cu_path = tmp_path / f"{case_name}.cu"
+        obj_path = tmp_path / f"{case_name}.o"
+        cu_path.write_text(bundle.cuda_source, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                nvcc,
+                "-O3",
+                "-std=c++17",
+                "-arch=sm_80",
+                "-c",
+                str(cu_path),
+                "-o",
+                str(obj_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"nvcc failed:\n{proc.stderr}"
+        assert obj_path.exists()
+
+    if _has_real_cuda_gpu():
+        exe = compile_and_load(
+            prog,
+            backend="cuda",
+            dynamic_axes=dyn_axes,
+            symbol_order=("B",),
+            weight_feeds=weights,
+            gemm_precision="fp32",
+            cache_dir=str(tmp_path),
+        )
+        try:
+            assert exe.manifest["fused_fp32_mlp"] is True
+            assert exe.manifest["fused_mlp_implementation"] == "fp32_forward_smem"
+            rng = np.random.default_rng(999)
+            for n_rows in (1, 13, 32, 75, 256):
+                x_in = rng.normal(size=(n_rows, d_in)).astype(np.float32)
+                cur_ref = x_in
+                for l_idx, act_kind in enumerate(activations):
+                    z_ref = cur_ref @ weights[f"w{l_idx}"]
+                    if with_bias:
+                        z_ref = z_ref + weights[f"b{l_idx}"]
+                    if act_kind == "silu":
+                        y_ref = z_ref / (1.0 + np.exp(-z_ref))
+                    elif act_kind == "tanh":
+                        y_ref = np.tanh(z_ref)
+                    elif act_kind == "sigmoid":
+                        y_ref = 1.0 / (1.0 + np.exp(-z_ref))
+                    elif act_kind == "relu":
+                        y_ref = np.where(z_ref > 0.0, z_ref, 0.0)
+                    elif act_kind == "relu_ge":
+                        y_ref = np.where(z_ref >= 0.0, z_ref, 0.0)
+                    elif act_kind in ("softplus", "softplus_unclamped"):
+                        y_ref = np.where(
+                            z_ref > 20.0,
+                            z_ref,
+                            np.log1p(np.exp(np.minimum(z_ref, 20.0))),
+                        )
+                    else:
+                        raise AssertionError(act_kind)
+                    if residual and l_idx > 0 and cur_ref.shape == y_ref.shape:
+                        y_ref = cur_ref + y_ref
+                    cur_ref = y_ref.astype(np.float32)
+                if scalar_row_dot or d_out is not None:
+                    ref = cur_ref @ weights["w_out"]
+                    if with_bias:
+                        ref = ref + weights["b_out"]
+                else:
+                    ref = cur_ref
+                ref = ref.astype(np.float64 if cast_f64 else np.float32)
+                got = exe.run({"x": x_in})["out"]
+                np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+        finally:
+            exe.close()
+
+
+def test_fus008_pure_forward_mlp_respects_mutable_weights() -> None:
+    """Verify mutable weights are never absorbed into immutable pure-forward fused MLP."""
+    prog, weights, dyn_axes = _build_pure_forward_mlp_program(
+        (32, 32),
+        ("silu", "tanh"),
+        d_in=16,
+        d_out=8,
+        row_sym="B",
+    )
+    # Omit w0 from weight_feeds so it remains a mutable runtime static input.
+    partial_weights = {k: v for k, v in weights.items() if k != "w0"}
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=("B",),
+        weight_feeds=partial_weights,
+        target="sm_80",
+        gemm_precision="fp32",
+    )
+    assert bundle.manifest["fused_fp32_mlp"] is False
+    assert "fused_fwd_mlp_fp32" not in bundle.cuda_source

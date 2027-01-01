@@ -842,16 +842,16 @@ _RULE_DIAGRAMS: dict[str, _BeforeAfterSpec] = {
     ),
     "FUS008": _BeforeAfterSpec(
         kind="fusion",
-        caption="Fuses multi-layer residual MLP forward + backward chains into 1 SMEM or fused-epilogue TC kernel.",
+        caption="Fuses multi-layer MLPs (forward-only d_out>=1 or fwd+bwd) into 1 SMEM or fused-epilogue TC kernel.",
         before_title="Before: Separate MLP Layer Kernels",
         after_title="After: Fused Multi-Layer MLP Kernel",
         before_items=(
             _Box("L x (GEMM + bias + act + res)", "2L HBM round-trips", "warn"),
-            _Box("L x (dAct + Bwd GEMM)", "2L more HBM round-trips", "warn"),
+            _Box("Optional head (d_out>=1) / Bwd AD", "extra launches + HBM", "warn"),
         ),
         after_items=(
-            _Box("Small-N: 1 cp.async SMEM Kernel", "zero intermediate HBM", "ok"),
-            _Box("Large-N: Fused TC/SIMT Epilogue", "FP32 / FP16 / BF16 / FP8", "ok"),
+            _Box("Forward-only: 1 Ping-Pong SMEM", "any d_out>=1, 0 HBM hops", "ok"),
+            _Box("Fwd+Bwd: SMEM / Fused TC MMA", "FP32 / FP16 / BF16 / FP8", "ok"),
         ),
         badge="MLP",
     ),

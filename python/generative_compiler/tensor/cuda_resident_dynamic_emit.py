@@ -169,12 +169,15 @@ from .cuda_dynamic_edge_gemm_csr import (
     match_edge_gemm_csr,
 )
 from .cuda_dynamic_mlp_fusion import (
+    FusedFp32ForwardMlpMatch,
     FusedFp32MlpMatch,
     FusedMlpSelectionDecision,
     emit_fused_fp8_mlp_kernels,
     emit_fused_fp16_mlp_kernels,
+    emit_fused_fp32_forward_mlp_kernels,
     emit_fused_fp32_mlp_kernels,
     emit_fused_fp32_tc_mlp_kernels,
+    match_fused_fp32_forward_mlp_chain,
     match_fused_fp32_mlp_chain,
     select_fused_mlp_implementation,
 )
@@ -2837,8 +2840,10 @@ def emit_cuda_resident_dynamic_source(
         )
     )
 
-    # 2b. Fully-fused residual-MLP forward+head+backward pass (separated match -> decision -> emit):
+    # 2b. Fully-fused residual-MLP forward+head+backward pass (separated match -> decision -> emit),
+    #     plus pure-forward multi-layer MLP fallback for arbitrary d_out >= 1:
     mlp_match: FusedFp32MlpMatch | None = None
+    fwd_mlp_match: FusedFp32ForwardMlpMatch | None = None
     mlp_decision: FusedMlpSelectionDecision | None = None
     target_sm_major = int(getattr(plan.target, "compute_capability_major", 8))
     target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
@@ -2887,9 +2892,42 @@ def emit_cuda_resident_dynamic_source(
                 use_fp32_tc_fused_mlp = (
                     mlp_decision.selected == "fp32_3xfp16_compensated_tc"
                 )
-    mlp_absorbed = mlp_match.absorbed_steps if mlp_match is not None else frozenset()
-    mlp_hbm_keep = mlp_match.hbm_keep_steps if mlp_match is not None else frozenset()
-    if mlp_match is not None:
+        if mlp_match is None:
+            cand_fwd_mlp = match_fused_fp32_forward_mlp_chain(
+                plan,
+                sym_shapes,
+                unbatched_gemm_steps,
+                row_dot_info,
+                static_offsets,
+                uniform_constants,
+                output_step_set,
+                csr_absorbed,
+                is_dynamic_step,
+                row_sym=row_sym,
+                max_layers=6,
+            )
+            if cand_fwd_mlp is not None:
+                fwd_weight_steps = [ly.weight_step for ly in cand_fwd_mlp.layers]
+                for ly in cand_fwd_mlp.layers:
+                    if ly.bias_step is not None:
+                        fwd_weight_steps.append(ly.bias_step)
+                if all(_is_immutable_load_time_static(s) for s in fwd_weight_steps):
+                    fwd_mlp_match = cand_fwd_mlp
+    mlp_absorbed = (
+        mlp_match.absorbed_steps
+        if mlp_match is not None
+        else (
+            fwd_mlp_match.absorbed_steps if fwd_mlp_match is not None else frozenset()
+        )
+    )
+    mlp_hbm_keep = (
+        mlp_match.hbm_keep_steps
+        if mlp_match is not None
+        else (
+            fwd_mlp_match.hbm_keep_steps if fwd_mlp_match is not None else frozenset()
+        )
+    )
+    if mlp_match is not None or fwd_mlp_match is not None:
         gemm_steps = gemm_steps - mlp_absorbed
         unbatched_gemm_steps = unbatched_gemm_steps - mlp_absorbed
         for k_rd in list(row_dot_info):
@@ -3024,6 +3062,8 @@ def emit_cuda_resident_dynamic_source(
     )
     if mlp_match is not None:
         csr_barriers = csr_barriers | frozenset((mlp_match.anchor_step,))
+    elif fwd_mlp_match is not None:
+        csr_barriers = csr_barriers | frozenset((fwd_mlp_match.anchor_step,))
     csr_hbm_keep: set[int] = set()
     if csr_match is not None:
         csr_hbm_keep.add(csr_match.fwd_scatter_step)
@@ -3081,6 +3121,8 @@ def emit_cuda_resident_dynamic_source(
         _virt_sel_protected.add(mlp_match.x_step)
         if mlp_match.e_bias_step is not None:
             _virt_sel_protected.add(mlp_match.e_bias_step)
+    elif fwd_mlp_match is not None:
+        _virt_sel_protected.add(fwd_mlp_match.x_step)
     if csr_match is not None:
         _virt_sel_protected.add(csr_match.bwd_select_step)
     for bm_p in bss_matches:
@@ -3257,6 +3299,8 @@ def emit_cuda_resident_dynamic_source(
             absorbed_boundary_ins.add(mlp_match.x_step)
             if mlp_match.e_bias_step is not None:
                 absorbed_boundary_ins.add(mlp_match.e_bias_step)
+        elif fwd_mlp_match is not None:
+            absorbed_boundary_ins.add(fwd_mlp_match.x_step)
         for _tgr in tile_gemm_regions:
             absorbed_boundary_ins.add(_tgr.gemm1.in_step)
             for _ei in _tgr.pointwise.ext_inputs:
@@ -3530,6 +3574,8 @@ def emit_cuda_resident_dynamic_source(
         region_barriers = set(csr_barriers) | set(row_dot_info)
         if mlp_match is not None:
             region_barriers.add(mlp_match.anchor_step)
+        elif fwd_mlp_match is not None:
+            region_barriers.add(fwd_mlp_match.anchor_step)
         for _tgr in tile_gemm_regions:
             region_barriers.add(_tgr.anchor_step)
         for _fscr in fsc_regions:
@@ -3969,6 +4015,8 @@ def emit_cuda_resident_dynamic_source(
         all_consumers[mlp_match.x_step].add(mlp_match.anchor_step)
         if mlp_match.e_bias_step is not None:
             all_consumers[mlp_match.e_bias_step].add(mlp_match.anchor_step)
+    elif fwd_mlp_match is not None:
+        all_consumers[fwd_mlp_match.x_step].add(fwd_mlp_match.anchor_step)
     for _tgr in tile_gemm_regions:
         all_consumers[_tgr.gemm1.in_step].add(_tgr.anchor_step)
         all_consumers[_tgr.gemm1.weight_step].add(_tgr.anchor_step)
@@ -6562,6 +6610,9 @@ def emit_cuda_resident_dynamic_source(
                     raw_f32_required.add(ms)
             if mlp_match.e_bias_step is not None:
                 raw_f32_required.add(mlp_match.e_bias_step)
+        elif fwd_mlp_match is not None:
+            raw_f32_required.add(fwd_mlp_match.x_step)
+            raw_f32_required.add(fwd_mlp_match.out_step)
         for st_ex in plan.steps:
             if st_ex.node.op in _STANDALONE_EXTRA_OPS:
                 raw_f32_required.update(st_ex.inputs)
@@ -7842,6 +7893,15 @@ def emit_cuda_resident_dynamic_source(
         ):
             slot_first[mlp_match.atom_energy_step] = min(
                 slot_first[mlp_match.atom_energy_step], mlp_match.first_step
+            )
+    elif fwd_mlp_match is not None:
+        if fwd_mlp_match.x_step in slot_last:
+            slot_last[fwd_mlp_match.x_step] = max(
+                slot_last[fwd_mlp_match.x_step], fwd_mlp_match.anchor_step
+            )
+        if fwd_mlp_match.out_step in slot_first:
+            slot_first[fwd_mlp_match.out_step] = min(
+                slot_first[fwd_mlp_match.out_step], fwd_mlp_match.first_step
             )
 
     for g_step, res_s in gemm_beta1_alias.items():
@@ -11284,6 +11344,18 @@ __global__ void __launch_bounds__(256) {kname}(
         kernel_defs.append(mlp_code)
         if mlp_load_stmts:
             load_time_stmts.append(mlp_load_stmts)
+    elif fwd_mlp_match is not None:
+        assert row_sym is not None
+        mlp_code, mlp_eval_launch = emit_fused_fp32_forward_mlp_kernels(
+            fwd_mlp_match,
+            prefix=prefix,
+            static_offsets=static_offsets,
+            dyn_slot_id=dyn_slot_id,
+            n_sym_id=sym_ids[row_sym],
+            x_is_lowp=(fwd_mlp_match.x_step in fp16_dyn_steps),
+            use_bf16=use_bf16_gemm,
+        )
+        kernel_defs.append(mlp_code)
 
     rgg_mma_budget = RunGroupedMmaBudget.from_target(plan.target)
     rgg_simt_budget = RunGroupedSimtFp32Budget.from_target(plan.target)
@@ -17335,6 +17407,32 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                     uses_cublas=True,
                     force_lane0=True,
                     cost=4,
+                    coalescing_barrier=True,
+                )
+                continue
+            if i in mlp_absorbed:
+                continue
+        elif fwd_mlp_match is not None:
+            if i == fwd_mlp_match.anchor_step:
+                r_mlp = (
+                    [dyn_slot_id[fwd_mlp_match.x_step]]
+                    if fwd_mlp_match.x_step in dyn_slot_id
+                    else []
+                )
+                w_mlp = (
+                    [dyn_slot_id[fwd_mlp_match.out_step]]
+                    if fwd_mlp_match.out_step in dyn_slot_id
+                    else []
+                )
+                _add_eval(
+                    mlp_eval_launch,
+                    fwd_mlp_match.first_step,
+                    i,
+                    w_mlp,
+                    r_mlp,
+                    uses_cublas=False,
+                    force_lane0=False,
+                    cost=3,
                     coalescing_barrier=True,
                 )
                 continue
@@ -27214,15 +27312,21 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
                 else None
             )
         ),
-        "fused_fp32_mlp": mlp_match is not None,
+        "fused_fp32_mlp": (mlp_match is not None or fwd_mlp_match is not None),
         "fused_mlp_implementation": (
-            mlp_decision.selected if mlp_decision is not None else None
+            mlp_decision.selected
+            if mlp_decision is not None
+            else ("fp32_forward_smem" if fwd_mlp_match is not None else None)
         ),
         "fused_mlp_operand_precision": (
-            mlp_decision.operand_precision if mlp_decision is not None else "none"
+            mlp_decision.operand_precision
+            if mlp_decision is not None
+            else ("fp32" if fwd_mlp_match is not None else "none")
         ),
         "fused_mlp_accum_precision": (
-            mlp_decision.accum_precision if mlp_decision is not None else "none"
+            mlp_decision.accum_precision
+            if mlp_decision is not None
+            else ("fp32" if fwd_mlp_match is not None else "none")
         ),
         "fused_mlp_declined_candidates": (
             [[k, v] for k, v in mlp_decision.declined_candidates]

@@ -23,6 +23,21 @@ with load-time pre-transposed ``W_l^T`` across small-N and large-N regimes.
 
 from __future__ import annotations
 
+from ._cuda_dynamic.mlp_forward import (
+    SUPPORTED_FORWARD_MLP_ACTIVATIONS as SUPPORTED_FORWARD_MLP_ACTIVATIONS,
+)
+from ._cuda_dynamic.mlp_forward import (
+    FusedForwardMlpLayer as FusedForwardMlpLayer,
+)
+from ._cuda_dynamic.mlp_forward import (
+    FusedFp32ForwardMlpMatch as FusedFp32ForwardMlpMatch,
+)
+from ._cuda_dynamic.mlp_forward import (
+    emit_fused_fp32_forward_mlp_kernels as emit_fused_fp32_forward_mlp_kernels,
+)
+from ._cuda_dynamic.mlp_forward import (
+    match_fused_fp32_forward_mlp_chain as match_fused_fp32_forward_mlp_chain,
+)
 from ._cuda_dynamic.mlp_match import (
     ACTIVATION_KIND_IDS as ACTIVATION_KIND_IDS,
 )
@@ -100,6 +115,9 @@ from ._cuda_dynamic.mlp_tc_lowp import (
 )
 
 __all__ = [
+    "SUPPORTED_FORWARD_MLP_ACTIVATIONS",
+    "FusedForwardMlpLayer",
+    "FusedFp32ForwardMlpMatch",
     "FusedFp32MlpMatch",
     "FusedMlpLayer",
     "FusedMlpSelectionDecision",
@@ -109,8 +127,10 @@ __all__ = [
     "can_emit_fused_fp32_tc_mlp",
     "emit_fused_fp8_mlp_kernels",
     "emit_fused_fp16_mlp_kernels",
+    "emit_fused_fp32_forward_mlp_kernels",
     "emit_fused_fp32_mlp_kernels",
     "emit_fused_fp32_tc_mlp_kernels",
+    "match_fused_fp32_forward_mlp_chain",
     "match_fused_fp32_mlp_chain",
     "required_smem_fused_fp32_tc_mlp",
     "select_fused_mlp_implementation",
