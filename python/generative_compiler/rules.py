@@ -1414,17 +1414,22 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         default_policy="backend-default",
         backends=("cuda",),
         source="generative_compiler.tensor.cuda_dynamic_mlp_fusion:match_fused_fp32_mlp_chain",
-        summary="Fuse multi-layer residual MLP forward + reverse-AD backward chains across SiLU/Tanh/Sigmoid/ReLU.",
+        summary="Fuse multi-layer (residual) MLP forward-only or forward+backward chains across SiLU/Tanh/Sigmoid/ReLU/Softplus.",
         what_it_does=(
-            "Detects per-node multi-layer residual MLP chains using pointwise "
-            "activations (``silu``, ``tanh``, ``sigmoid``, ``relu``, ``relu_ge``; "
-            "including mixed per-layer activations) followed by a scalar linear "
-            "head (and optional per-row FP64 bias/sum) paired with their exact "
-            "reverse-AD backward chain, emitting:\n\n"
-            "- **Small-N (``N <= 1536``)**: ONE fully fused ``cp.async`` "
-            "double-buffered SMEM kernel with zero intermediate HBM traffic.\n"
-            "- **Large-N (``N > 1536``)**: fused-epilogue warp-tiled / Tensor "
-            "Core MMA kernels across FP32, FP16, BF16, and FP8 regimes."
+            "Detects per-row multi-layer MLP chains on any dynamic row symbol "
+            "(``B``, ``N``, ``T``, ...) using pointwise activations (``silu``, "
+            "``tanh``, ``sigmoid``, ``relu``, ``relu_ge``, ``softplus``; "
+            "including mixed per-layer activations and optional residuals) in "
+            "two modes:\n\n"
+            "- **Forward + Reverse-AD backward** (scalar head + exact adjoint "
+            "chain): emits a single ``cp.async`` double-buffered SMEM kernel "
+            "(``N <= 1536``) or fused-epilogue warp-tiled / Tensor Core MMA "
+            "kernels (``N > 1536``) across FP32, FP16, BF16, and FP8.\n"
+            "- **Pure-forward inference** (no backward chain required, "
+            "arbitrary per-layer hidden widths ``<= 512``, optional biases, "
+            "and arbitrary output width ``d_out >= 1``): emits a single-launch "
+            "ping-pong SMEM kernel with coalesced weight loads and zero "
+            "intermediate HBM traffic."
         ),
         why_it_helps=(
             "Eliminates launch overhead and intermediate activation/gradient "
