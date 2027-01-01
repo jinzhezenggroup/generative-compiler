@@ -1,5 +1,12 @@
 """Dynamic graph tracing, static-weight folding, and AOT CUDA/WASM export utilities
 for atomistic MLIPs and graph-structured scientific potentials.
+
+.. note::
+   The model-agnostic :class:`ArrayApiTracer` now lives canonically in
+   :mod:`generative_compiler.array_api.tracer`, and the MLIP-specific compiler
+   domain layer has migrated to ``generativemd.compiler`` in ``generativemd``.
+   This package is retained in ``generative-compiler`` for backwards
+   compatibility during the transition period.
 """
 
 from __future__ import annotations

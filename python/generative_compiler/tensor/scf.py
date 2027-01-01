@@ -1,5 +1,11 @@
 """Backend-neutral SCF tensor algebra shared by generated CPU/CUDA lowering.
 
+.. note::
+   The canonical owner of this quantum-chemistry module has migrated to
+   ``generativeqc_compiler.tensor.scf`` in ``generativeqc``. This copy is
+   retained in ``generative-compiler`` for backwards compatibility during the
+   transition period.
+
 This module owns only stateless scientific arithmetic.  Solver state, warm-start
 repair, convergence decisions, DIIS history mutation, small linear solves,
 provider selection, and ERI recurrence remain runtime/custom-primitive concerns.

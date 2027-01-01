@@ -7,7 +7,7 @@ TensorFlow or ``google.protobuf`` at runtime.
 Pure-constant subgraphs (including shape expressions such as
 ``Shape -> StridedSlice -> Pack`` and static weight networks such as
 type-embedding MLPs) are folded eagerly in NumPy while dynamic symbolic tensors
-are lowered onto :class:`~generative_compiler.mlip.array_api_trace.ArrayApiTracer`
+are lowered onto :class:`~generative_compiler.array_api.tracer.ArrayApiTracer`
 with automatic externalization of model weights into ``weights.bin``.
 """
 
@@ -23,7 +23,7 @@ import numpy as np
 from ..array_api import namespace as array_ns
 from ..array_api import standard_2025 as array_std
 from ..array_api.array import SymbolicArray
-from ..mlip.array_api_trace import ArrayApiTracer, _is_int64_like
+from ..array_api.tracer import ArrayApiTracer, _is_int64_like
 from .proto import (
     TfAttrValue,
     TfDataType,

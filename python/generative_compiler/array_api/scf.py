@@ -1,5 +1,11 @@
 """First SCF tensor-algebra consumer of the bounded Array frontend.
 
+.. note::
+   The canonical owner of this quantum-chemistry module has migrated to
+   ``generativeqc_compiler.array_api.scf`` in ``generativeqc``. This copy is
+   retained in ``generative-compiler`` for backwards compatibility during the
+   transition period.
+
 TensorIR remains the scientific owner of the SCF equation/signature contract.
 This module only changes graph construction: ordinary symbolic array
 expressions are traced once and disappear into an ordinary TensorIR Program.

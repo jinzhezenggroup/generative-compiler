@@ -16,7 +16,7 @@ from fractions import Fraction
 import numpy as np
 
 from ..array_api.array import SymbolicArray
-from ..mlip.array_api_trace import ArrayApiTracer
+from ..array_api.tracer import ArrayApiTracer
 from ..tensor import (
     Program,
     TensorSpec,

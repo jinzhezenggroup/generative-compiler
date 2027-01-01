@@ -1,4 +1,11 @@
-"""Streamed DF Coulomb metric contractions in the existing immutable TensorIR."""
+"""Streamed DF Coulomb metric contractions in the existing immutable TensorIR.
+
+.. note::
+   The canonical owner of this quantum-chemistry module has migrated to
+   ``generativeqc_compiler.tensor.df_coulomb_metric`` in ``generativeqc``. This
+   copy is retained in ``generative-compiler`` for backwards compatibility
+   during the transition period.
+"""
 
 from __future__ import annotations
 

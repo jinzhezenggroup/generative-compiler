@@ -1,5 +1,11 @@
 """Direct PyTorch FX -> TensorIR -> dynamic ``(N, E)`` MLIP AOT tracing bridge.
 
+.. note::
+   The canonical owner of this MLIP edge-graph adapter has migrated to
+   ``generativemd.compiler.torch_export`` in ``generativemd``. This module is
+   retained in ``generative-compiler`` for backwards compatibility during the
+   transition period.
+
 Compiles unmodified PyTorch MLIP modules (e.g. MACE, NequIP, Allegro, ANI,
 PaiNN, MatterSim, Orb, FAIRChem, or custom ``torch.nn.Module`` edge potentials)
 into the exact same dynamic ``(N, E)`` :class:`~generative_compiler.mlip.array_api_trace.TracedMlipProgram`

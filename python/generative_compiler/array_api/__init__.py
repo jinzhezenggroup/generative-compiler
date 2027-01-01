@@ -25,12 +25,12 @@ from .interop import (
 from .trace import input_array, trace
 
 if typing.TYPE_CHECKING:
-    from generative_compiler.mlip.array_api_trace import ArrayApiTracer
+    from .tracer import ArrayApiTracer
 
 
 def __getattr__(name: str) -> typing.Any:
     if name == "ArrayApiTracer":
-        mod = importlib.import_module("generative_compiler.mlip.array_api_trace")
+        mod = importlib.import_module("generative_compiler.array_api.tracer")
         val = mod.ArrayApiTracer
         globals()[name] = val
         return val
