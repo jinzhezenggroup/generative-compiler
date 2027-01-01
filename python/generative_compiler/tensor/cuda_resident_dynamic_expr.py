@@ -1739,8 +1739,9 @@ def _emit_step_compute_stmt(
                 tmp_counter=tmp_counter,
             )
             ax_c = a["axis"]
-            cc_var = f"cc_root_{tmp_counter[0]}"
+            cc_tid = tmp_counter[0]
             tmp_counter[0] += 1
+            cc_var = f"cc_root_{cc_tid}"
             preamble.append(f"{ty} {cc_var} = {_zero(dtype)};")
             if all(sym_shapes[ch][ax_c].is_static for ch in args):
                 cursor_c = 0
@@ -1791,12 +1792,12 @@ def _emit_step_compute_stmt(
                     )
                     cursor_c += ext
             else:
-                cc_cur = f"{cc_var}_cur"
-                cc_done = f"{cc_var}_done"
+                cc_cur = f"cc_cur_{cc_tid}"
+                cc_done = f"cc_done_{cc_tid}"
                 preamble.append(f"{idx_ty} {cc_cur} = 0{suf};")
                 preamble.append(f"bool {cc_done} = false;")
                 for idx_ch, ch in enumerate(args):
-                    ext_v = f"{cc_var}_ext_{idx_ch}"
+                    ext_v = f"cc_ext_{cc_tid}_{idx_ch}"
                     ext_e = _cuda_sym_expr(
                         sym_shapes[ch][ax_c], sym_ids, use_i32=use_i32
                     )
