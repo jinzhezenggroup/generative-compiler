@@ -26,6 +26,11 @@ from pathlib import Path
 
 import numpy as np
 
+from generative_compiler.common.cpu_dispatch import (
+    detect_cpu_features,
+    select_cpu_target,
+)
+from generative_compiler.common.cpu_target import CPU_TARGETS, cpu_target
 from generative_compiler.common.cuda_target import normalize_cuda_architecture
 from generative_compiler.common.paths import asset_path
 
@@ -2638,14 +2643,22 @@ def compile_and_load(
         source_text = bundle.cpp_source
         manifest = bundle.manifest
         weights_blob = bundle.weights_blob
-        # Enable vectorization of runtime-sized contraction loops, as in the
-        # standalone CPU exporter. Keep the cheaper build for other graphs.
-        opt_level = "-O3" if manifest.get("gemm_steps", 0) else "-O2"
+        # Use portable host ISA detection (respecting GENERATIVEQC_CPU_TARGET)
+        # and -O3 so GEMM, GEMV, reduction, and elementwise kernels vectorize
+        # with AVX2/AVX-512 while preserving -ffp-contract=off bit-exactness.
+        cpu_decision = select_cpu_target(CPU_TARGETS, detect_cpu_features())
+        selected_cpu = cpu_target(cpu_decision.selected_target)
+        opt_level = "-O3"
         h = hashlib.sha256()
-        h.update(b"cpu_v3\0")
+        h.update(b"cpu_v4\0")
         h.update(cxx.encode("utf-8"))
         h.update(opt_level.encode("ascii"))
-        h.update(b"mt" if threaded_cpu else b"st")
+        h.update(b"\0isa:")
+        h.update(selected_cpu.name.encode("utf-8"))
+        for flag in selected_cpu.compiler_options:
+            h.update(b"\0")
+            h.update(flag.encode("ascii"))
+        h.update(b"\0mt" if threaded_cpu else b"\0st")
         runtime_hdr = Path(tensor_inc) / "cpu_resident_runtime.hpp"
         if runtime_hdr.is_file():
             h.update(runtime_hdr.read_bytes())
@@ -2667,6 +2680,7 @@ def compile_and_load(
                     cxx,
                     "-std=c++17",
                     opt_level,
+                    *selected_cpu.compiler_options,
                     "-shared",
                     "-fPIC",
                     "-ffp-contract=off",

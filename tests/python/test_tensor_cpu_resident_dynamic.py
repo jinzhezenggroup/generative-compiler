@@ -285,3 +285,115 @@ def test_dynamic_resident_optimized_fast_paths_parity_and_errors(
         assert lib.dopt_model_run(ctx) < 0
     finally:
         lib.dopt_model_destroy(ctx)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_blis_gemm_and_simd_gemv_bit_exact_across_isa_and_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype: str
+) -> None:
+    """Verify BLIS GEMM, SIMD GEMV, and MT splits match generic scalar bit-for-bit."""
+    from generative_compiler.common.cpu_dispatch import (
+        detect_cpu_features,
+        select_cpu_target,
+    )
+    from generative_compiler.common.cpu_target import CPU_TARGETS
+
+    # Exercise multi-KC (k=133 > KC=128) and partial MR/NR edge tiles for all
+    # four transpose layouts, plus multi-threaded m==1 GEMV and short-wide GEMM.
+    m, n, k = _idx("m", 53), _idx("n", 103), _idx("k", 133)
+    ms, ns, ks = _idx("ms", 8), _idx("ns", 128), _idx("ks", 256)
+    g1, gn, gk = _idx("g1", 1), _idx("gn", 512), _idx("gk", 512)
+
+    a = input_tensor("a", _spec((m, k), dtype))
+    at = input_tensor("at", _spec((k, m), dtype))
+    b = input_tensor("b", _spec((k, n), dtype))
+    bt = input_tensor("bt", _spec((n, k), dtype))
+    sa = input_tensor("sa", _spec((ms, ks), dtype))
+    sb = input_tensor("sb", _spec((ks, ns), dtype))
+    gx = input_tensor("gx", _spec((g1, gk), dtype))
+    gm = input_tensor("gm", _spec((gk, gn), dtype))
+    gv = input_tensor("gv", _spec((gk,), dtype))
+
+    prog = Program(
+        {
+            "nn": einsum("mk,kn->mn", a, b, coefficient="-5/8"),
+            "nt": einsum("mk,nk->mn", a, bt, coefficient="-5/8"),
+            "tn": einsum("km,kn->mn", at, b, coefficient="-5/8"),
+            "tt": einsum("km,nk->mn", at, bt, coefficient="-5/8"),
+            "short_wide": einsum("mk,kn->mn", sa, sb),
+            "mt_gemv_t": einsum("ik,kn->in", gx, gm),
+            "gemv_n": einsum("kn,n->k", gm, gv),
+        }
+    )
+
+    rng = np.random.default_rng(2028)
+    a_np = rng.normal(size=(53, 133)).astype(dtype)
+    b_np = rng.normal(size=(133, 103)).astype(dtype)
+    sa_np = rng.normal(size=(8, 256)).astype(dtype)
+    sb_np = rng.normal(size=(256, 128)).astype(dtype)
+    gx_np = rng.normal(size=(1, 512)).astype(dtype)
+    gm_np = rng.normal(size=(512, 512)).astype(dtype)
+    gv_np = rng.normal(size=(512,)).astype(dtype)
+    feeds = {
+        "a": a_np,
+        "at": np.ascontiguousarray(a_np.T),
+        "b": b_np,
+        "bt": np.ascontiguousarray(b_np.T),
+        "sa": sa_np,
+        "sb": sb_np,
+        "gx": gx_np,
+        "gm": gm_np,
+        "gv": gv_np,
+    }
+
+    monkeypatch.setenv("GENERATIVEQC_CPU_TARGET", "generic")
+    runner_generic = compile_and_load(
+        prog, backend="cpu", threaded_cpu=False, cache_dir=tmp_path
+    )
+    monkeypatch.delenv("GENERATIVEQC_CPU_TARGET", raising=False)
+    runner_native = compile_and_load(
+        prog, backend="cpu", threaded_cpu=False, cache_dir=tmp_path
+    )
+    runner_mt = compile_and_load(
+        prog, backend="cpu", threaded_cpu=True, cache_dir=tmp_path
+    )
+    try:
+        # Cache isolation: host SIMD target must not alias generic .so.
+        selected = select_cpu_target(CPU_TARGETS, detect_cpu_features()).selected_target
+        if selected != "generic":
+            assert runner_generic.so_path != runner_native.so_path
+
+        out_generic = runner_generic.run(feeds)
+        out_native = runner_native.run(feeds)
+        out_mt = runner_mt.run(feeds)
+
+        # Bit-for-bit identical across generic scalar, host AVX2/AVX-512, and MT.
+        for key in out_generic:
+            np.testing.assert_array_equal(out_native[key], out_generic[key])
+            np.testing.assert_array_equal(out_mt[key], out_generic[key])
+
+        # Exact ascending-k reference check for NN/NT/TN/TT (all 4 must match).
+        ref_mn = np.zeros((53, 103), dtype=dtype)
+        for p in range(133):
+            ref_mn += a_np[:, p : p + 1] * b_np[p : p + 1, :]
+        ref_mn = ref_mn * np.dtype(dtype).type(-0.625)
+        for key in ("nn", "nt", "tn", "tt"):
+            np.testing.assert_array_equal(out_native[key], ref_mn)
+
+        # Overflow inside the second KC slab (p=130) must fail closed.
+        bad_a = a_np.copy()
+        bad_a[0, 130] = np.finfo(dtype).max
+        bad_b = b_np.copy()
+        bad_b[130, 0] = np.dtype(dtype).type(4.0)
+        with pytest.raises(RuntimeError, match="Native CPU execution failed"):
+            runner_mt.run({**feeds, "a": bad_a, "b": bad_b})
+
+        # Non-finite error inside column-split threaded m==1 GEMV must fail closed.
+        bad_gm = gm_np.copy()
+        bad_gm[-1, -1] = np.nan
+        with pytest.raises(RuntimeError, match="Native CPU execution failed"):
+            runner_mt.run({**feeds, "gm": bad_gm})
+    finally:
+        runner_generic.close()
+        runner_native.close()
+        runner_mt.close()
