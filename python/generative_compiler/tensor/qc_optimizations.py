@@ -139,13 +139,15 @@ class _CompiledSp2While(CompiledResidentWhile):
 
     def __call__(
         self,
-        init_carry: Mapping[str, np.ndarray],
-        params: Mapping[str, np.ndarray] | None = None,
+        init_carry: Mapping[str, typing.Any],
+        params: Mapping[str, typing.Any] | None = None,
+        *,
+        max_steps: int | None = None,
     ) -> typing.Any:
         if "idem_err2" not in init_carry:
             x0 = np.asarray(init_carry["X"])
             init_carry = {**init_carry, "idem_err2": np.array(1.0, dtype=x0.dtype)}
-        return super().__call__(init_carry, params)
+        return super().__call__(init_carry, params, max_steps=max_steps)
 
 
 def gershgorin_initial_sp2_guess(fock: np.ndarray) -> np.ndarray:

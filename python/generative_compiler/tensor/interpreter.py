@@ -216,15 +216,19 @@ def _evaluate(
     if op == "fft":
         if operands[0].size == 0:
             return np.zeros(node.spec.shape, dtype=node.spec.dtype)
-        axes = tuple(a["axes"])
-        norm = str(a["norm"])
+        axes = tuple(int(ax) for ax in a["axes"])
+        norm = typing.cast(
+            "typing.Literal['backward', 'ortho', 'forward']", str(a["norm"])
+        )
         out = np.fft.fftn(operands[0], axes=axes, norm=norm)
         return np.asarray(out, dtype=node.spec.dtype)
     if op == "ifft":
         if operands[0].size == 0:
             return np.zeros(node.spec.shape, dtype=node.spec.dtype)
-        axes = tuple(a["axes"])
-        norm = str(a["norm"])
+        axes = tuple(int(ax) for ax in a["axes"])
+        norm = typing.cast(
+            "typing.Literal['backward', 'ortho', 'forward']", str(a["norm"])
+        )
         out = np.fft.ifftn(operands[0], axes=axes, norm=norm)
         return np.asarray(out, dtype=node.spec.dtype)
     if op == "cholesky":

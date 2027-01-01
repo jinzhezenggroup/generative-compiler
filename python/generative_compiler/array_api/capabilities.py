@@ -592,13 +592,14 @@ _NATIVE_CPU_OPERATIONS = frozenset(
     }
 )
 
-_NATIVE_CPU_BOOLEAN_OPERATIONS = (
-    frozenset(
-        _OPERATION_GROUPS["array-creation"]
-        + _OPERATION_GROUPS["shape-transform"]
-        + _OPERATION_GROUPS["static-indexing"]
+_NATIVE_CPU_BOOLEAN_OPERATIONS: frozenset[str] = frozenset(
+    op
+    for op in (
+        *_OPERATION_GROUPS["array-creation"],
+        *_OPERATION_GROUPS["shape-transform"],
+        *_OPERATION_GROUPS["static-indexing"],
     )
-    & _NATIVE_CPU_OPERATIONS
+    if op in _NATIVE_CPU_OPERATIONS
 )
 
 _NATIVE_CPU_NOTES: dict[str, str] = {

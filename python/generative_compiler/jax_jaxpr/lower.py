@@ -1312,7 +1312,7 @@ class JaxprLowerer:
                 if sz == 1:
                     cur = tr.squeeze(cur, axis=ax)
                 else:
-                    parts = [
+                    parts: list[typing.Any] = [
                         tr.squeeze(
                             cur[
                                 tuple(

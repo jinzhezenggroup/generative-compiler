@@ -1121,9 +1121,7 @@ class CoreAtenFxLowerer:
                     idx_1d.node if hasattr(idx_1d, "node") else idx_1d.source.node
                 )
                 out_node = tensor_ir.stop_gradient(
-                    tensor_ir.runtime_indexed_max(
-                        src.node, idx_node, dst.node.spec.indices[0], axis=0
-                    )
+                    tensor_ir.runtime_indexed_max(dst.node, src.node, [(0, idx_node)])
                 )
                 return SymbolicArray(out_node)
             raise NotImplementedError(f"scatter_reduce reduce={reduce}, dim={dim}")

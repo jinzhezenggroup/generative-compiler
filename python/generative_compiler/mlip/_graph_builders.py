@@ -1088,10 +1088,12 @@ def _fold_static_linear_into_cubic_splines(
             for k_idx, (spl_nd, src_c) in enumerate(ch_sources):
                 c_arr = _spline_coeffs_arr(spl_nd)
                 assert c_arr is not None
+                low_attr = spl_nd.attrs["lower"]
+                inv_attr = spl_nd.attrs["inv_step"]
                 g_key = (
                     spl_nd.inputs[0],
-                    tuple(int(v) for v in spl_nd.attrs["lower"]),
-                    tuple(int(v) for v in spl_nd.attrs["inv_step"]),
+                    (int(low_attr[0]), int(low_attr[1])),
+                    (int(inv_attr[0]), int(inv_attr[1])),
                     int(c_arr.shape[0]),
                 )
                 groups.setdefault(g_key, []).append((spl_nd, src_c, k_idx))

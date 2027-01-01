@@ -1424,9 +1424,10 @@ class TfGraphDefLowerer:
             cond = invals[0]
             if _is_int64_like(invals[1]) or _is_int64_like(invals[2]):
                 cond_s = self.as_symbolic(cond, dtype="bool")
-                ref_shape = getattr(invals[1], "shape", ()) or getattr(
+                raw_shape = getattr(invals[1], "shape", ()) or getattr(
                     invals[2], "shape", ()
                 )
+                ref_shape: tuple[int, ...] = tuple(int(d) for d in raw_shape)
                 if (
                     op == "Select"
                     and cond_s.ndim == 1
@@ -1947,7 +1948,9 @@ def compile_graphdef_function(
     from ..tensor.native_jit import compile_and_load
 
     single_out = isinstance(output_names, str)
-    outs_seq = [output_names] if single_out else list(output_names)
+    outs_seq: list[str] = (
+        [output_names] if isinstance(output_names, str) else list(output_names)
+    )
     tr = ArrayApiTracer()
     used_ir_names: set[str] = set()
     tf_to_ir: dict[str, str] = {}

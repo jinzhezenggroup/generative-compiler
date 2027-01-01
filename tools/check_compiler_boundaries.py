@@ -83,16 +83,19 @@ def _check_common_imports() -> list[str]:
         pkg_parts = rel_py.parent.parts
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
         for node in ast.walk(tree):
-            targets: list[str] = []
             if isinstance(node, ast.Import):
                 targets = [alias.name for alias in node.names]
+                lineno = node.lineno
             elif isinstance(node, ast.ImportFrom):
                 targets = _resolve_import_from_targets(pkg_parts, node)
+                lineno = node.lineno
+            else:
+                continue
             for target in targets:
                 for forbidden in FORBIDDEN_COMMON_IMPORTS:
                     if target == forbidden or target.startswith(f"{forbidden}."):
                         errors.append(
-                            f"{rel}:{node.lineno}: common must not import {target!r}"
+                            f"{rel}:{lineno}: common must not import {target!r}"
                         )
     return errors
 

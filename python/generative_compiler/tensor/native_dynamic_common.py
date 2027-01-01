@@ -438,7 +438,7 @@ def arena_plan(
         dimension_symbol=dim_expr,
         execution_nodes=execution_nodes(program),
         retained_nodes=retained_nodes,
-        **({"storage_dtype": "float32"} if dtypes == {"float32"} else {}),
+        storage_dtype="float32" if dtypes == {"float32"} else "float64",
         cross_size_reuse=cross_size_arena_selected(),
     )
 

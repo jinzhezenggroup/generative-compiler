@@ -239,7 +239,7 @@ class ArrayApiTracer:
                     in_ax < len(shp)
                     and k.start in (None, 0)
                     and k.step in (None, 1)
-                    and k.stop is not None
+                    and isinstance(k.stop, (int, np.integer))
                     and (int(shp[in_ax]), int(k.stop)) in self._prefix_slices
                 ):
                     takes.append(
@@ -1319,9 +1319,9 @@ class ArrayApiTracer:
         b: object,
         /,
         *,
-        lower: bool = True,
-        transpose_a: bool = False,
-        unit_diagonal: bool = False,
+        lower: builtins.bool = True,
+        transpose_a: builtins.bool = False,
+        unit_diagonal: builtins.bool = False,
     ) -> SymbolicArray:
         return SymbolicArray(
             tensor_ir.triangular_solve(
@@ -1552,7 +1552,7 @@ class ArrayApiTracer:
             return x2.base if isinstance(x2, _DeferredIntMasked) else x2
         return self._binary(ns.maximum, x1, x2)
 
-    def clip(self, x: object, /, min: object = None, max: object = None) -> object:
+    def clip(self, x: object, /, min: object = None, max: object = None) -> typing.Any:
         if (
             _is_int64_like(x)
             and min is not None

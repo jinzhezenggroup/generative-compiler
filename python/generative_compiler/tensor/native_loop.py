@@ -1360,26 +1360,28 @@ def compile_resident_scan(
     """Compile a :class:`ScanProgram` into a zero-host-overhead native C++/CUDA resident loop."""
     prefix = "gcscan_"
     extra_src = _cuda_extern_c_shim(prefix) if backend == "cuda" else ""
-    bundle = compile_dynamic_program(
-        scan.body,
-        backend=backend,
-        dynamic_axes={},
-        symbol_order=(),
-        target=target,
-        schedule=DEFAULT_DYNAMIC_SCHEDULE,
-        prefix=prefix,
-        extra_source=extra_src,
-    )
     cdir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
     cdir.mkdir(parents=True, exist_ok=True)
     tensor_inc = str(asset_path("src/tensor"))
     ccache = shutil.which("ccache")
 
     if backend == "cpu":
+        cpu_bundle = compile_dynamic_program(
+            scan.body,
+            backend="cpu",
+            dynamic_axes={},
+            symbol_order=(),
+            target=target,
+            schedule=DEFAULT_DYNAMIC_SCHEDULE,
+            prefix=prefix,
+            extra_source="",
+        )
+        manifest = cpu_bundle.manifest
+        weights_blob = cpu_bundle.weights_blob
         cxx = _find_cxx_compiler()
         if cxx is None:
             raise RuntimeError("No C++17 compiler found for resident CPU scan")
-        body_src = bundle.cpp_source  # type: ignore[union-attr]
+        body_src = cpu_bundle.cpp_source
         drv_src = _cpu_scan_driver_source(prefix)
         h = hashlib.sha256()
         h.update(b"res_scan_cpu_v1\0")
@@ -1419,14 +1421,26 @@ def compile_resident_scan(
             compile_cmd_fn=_cpu_cmd,
         )
     else:
+        cuda_bundle = compile_dynamic_program(
+            scan.body,
+            backend="cuda",
+            dynamic_axes={},
+            symbol_order=(),
+            target=target,
+            schedule=DEFAULT_DYNAMIC_SCHEDULE,
+            prefix=prefix,
+            extra_source=extra_src,
+        )
+        manifest = cuda_bundle.manifest
+        weights_blob = cuda_bundle.weights_blob
         nvcc = _find_nvcc()
         if nvcc is None:
             raise RuntimeError("No nvcc found for resident CUDA scan")
-        body_src = bundle.cuda_source  # type: ignore[union-attr]
+        body_src = cuda_bundle.cuda_source
         drv_src = _cuda_scan_driver_source(prefix)
         norm_arch = normalize_cuda_architecture(target)
         arch_flags = _resolve_nvcc_arch_flags(nvcc, norm_arch)
-        uses_cusolver = bool(bundle.manifest.get("uses_cusolver", False))
+        uses_cusolver = bool(manifest.get("uses_cusolver", False))
         h = hashlib.sha256()
         h.update(b"res_scan_cuda_v1\0")
         h.update(nvcc.encode("utf-8"))
@@ -1469,8 +1483,8 @@ def compile_resident_scan(
         backend=backend,
         lib=lib,
         prefix=prefix,
-        manifest=bundle.manifest,
-        weights_blob=bundle.weights_blob,
+        manifest=manifest,
+        weights_blob=weights_blob,
         use_cuda_graph=use_cuda_graph,
     )
 
@@ -1486,36 +1500,40 @@ def compile_resident_while(
     """Compile a :class:`WhileLoopProgram` into a single native C++17 or CUDA 12.4 Conditional-Graph loop."""
     cond_prefix = "gcwc_"
     body_prefix = "gcwb_"
-    cond_bundle = compile_dynamic_program(
-        loop.cond,
-        backend=backend,
-        dynamic_axes={},
-        symbol_order=(),
-        target=target,
-        schedule=DEFAULT_DYNAMIC_SCHEDULE,
-        prefix=cond_prefix,
-        extra_source=_cuda_extern_c_shim(cond_prefix) if backend == "cuda" else "",
-    )
-    body_bundle = compile_dynamic_program(
-        loop.body,
-        backend=backend,
-        dynamic_axes={},
-        symbol_order=(),
-        target=target,
-        schedule=DEFAULT_DYNAMIC_SCHEDULE,
-        prefix=body_prefix,
-        extra_source=_cuda_extern_c_shim(body_prefix) if backend == "cuda" else "",
-    )
     cdir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
     cdir.mkdir(parents=True, exist_ok=True)
     tensor_inc = str(asset_path("src/tensor"))
 
     if backend == "cpu":
+        cond_cpu = compile_dynamic_program(
+            loop.cond,
+            backend="cpu",
+            dynamic_axes={},
+            symbol_order=(),
+            target=target,
+            schedule=DEFAULT_DYNAMIC_SCHEDULE,
+            prefix=cond_prefix,
+            extra_source="",
+        )
+        body_cpu = compile_dynamic_program(
+            loop.body,
+            backend="cpu",
+            dynamic_axes={},
+            symbol_order=(),
+            target=target,
+            schedule=DEFAULT_DYNAMIC_SCHEDULE,
+            prefix=body_prefix,
+            extra_source="",
+        )
+        cond_manifest = cond_cpu.manifest
+        body_manifest = body_cpu.manifest
+        cond_weights = cond_cpu.weights_blob
+        body_weights = body_cpu.weights_blob
         cxx = _find_cxx_compiler()
         if cxx is None:
             raise RuntimeError("No C++17 compiler found for resident CPU while")
-        c_src = cond_bundle.cpp_source  # type: ignore[union-attr]
-        b_src = body_bundle.cpp_source  # type: ignore[union-attr]
+        c_src = cond_cpu.cpp_source
+        b_src = body_cpu.cpp_source
         d_src = _cpu_while_driver_source(cond_prefix, body_prefix)
         h = hashlib.sha256()
         h.update(b"res_while_cpu_v1\0")
@@ -1551,17 +1569,41 @@ def compile_resident_while(
             compile_cmd_fn=_cpu_cmd,
         )
     else:
+        cond_cuda = compile_dynamic_program(
+            loop.cond,
+            backend="cuda",
+            dynamic_axes={},
+            symbol_order=(),
+            target=target,
+            schedule=DEFAULT_DYNAMIC_SCHEDULE,
+            prefix=cond_prefix,
+            extra_source=_cuda_extern_c_shim(cond_prefix),
+        )
+        body_cuda = compile_dynamic_program(
+            loop.body,
+            backend="cuda",
+            dynamic_axes={},
+            symbol_order=(),
+            target=target,
+            schedule=DEFAULT_DYNAMIC_SCHEDULE,
+            prefix=body_prefix,
+            extra_source=_cuda_extern_c_shim(body_prefix),
+        )
+        cond_manifest = cond_cuda.manifest
+        body_manifest = body_cuda.manifest
+        cond_weights = cond_cuda.weights_blob
+        body_weights = body_cuda.weights_blob
         nvcc = _find_nvcc()
         if nvcc is None:
             raise RuntimeError("No nvcc found for resident CUDA while")
-        c_src = cond_bundle.cuda_source  # type: ignore[union-attr]
-        b_src = body_bundle.cuda_source  # type: ignore[union-attr]
+        c_src = cond_cuda.cuda_source
+        b_src = body_cuda.cuda_source
         d_src = _cuda_while_driver_source(cond_prefix, body_prefix)
         norm_arch = normalize_cuda_architecture(target)
         arch_flags = _resolve_nvcc_arch_flags(nvcc, norm_arch)
         uses_cusolver = bool(
-            cond_bundle.manifest.get("uses_cusolver", False)
-            or body_bundle.manifest.get("uses_cusolver", False)
+            cond_manifest.get("uses_cusolver", False)
+            or body_manifest.get("uses_cusolver", False)
         )
         h = hashlib.sha256()
         h.update(b"res_while_cuda_v1\0")
@@ -1607,10 +1649,10 @@ def compile_resident_while(
         lib=lib,
         cond_prefix=cond_prefix,
         body_prefix=body_prefix,
-        cond_manifest=cond_bundle.manifest,
-        body_manifest=body_bundle.manifest,
-        cond_weights=cond_bundle.weights_blob,
-        body_weights=body_bundle.weights_blob,
+        cond_manifest=cond_manifest,
+        body_manifest=body_manifest,
+        cond_weights=cond_weights,
+        body_weights=body_weights,
         use_conditional_graph=use_conditional_graph,
     )
 

@@ -49,21 +49,29 @@ def _binary_arrays(
 
 
 def _shape(value: object, name: str) -> tuple[int, ...]:
-    if not isinstance(value, tuple) or any(
-        type(extent) is not int or extent < 0 for extent in value
-    ):
+    if not isinstance(value, tuple):
         raise TypeError(f"{name} shape must be a tuple of nonnegative integers")
-    return value
+    extents: list[int] = []
+    for extent in value:
+        if type(extent) is not int or extent < 0:
+            raise TypeError(f"{name} shape must be a tuple of nonnegative integers")
+        extents.append(extent)
+    return tuple(extents)
 
 
 def _reshape_shape(value: object, size: int) -> tuple[int, ...]:
-    if not isinstance(value, tuple) or any(type(extent) is not int for extent in value):
+    if not isinstance(value, tuple):
         raise TypeError("reshape shape must be a tuple of integers")
-    missing = [position for position, extent in enumerate(value) if extent == -1]
-    if len(missing) > 1 or any(extent < -1 for extent in value):
+    extents: list[int] = []
+    for extent in value:
+        if type(extent) is not int:
+            raise TypeError("reshape shape must be a tuple of integers")
+        extents.append(extent)
+    missing = [position for position, extent in enumerate(extents) if extent == -1]
+    if len(missing) > 1 or any(extent < -1 for extent in extents):
         raise ValueError("reshape permits at most one inferred -1 dimension")
     if not missing:
-        shape = _shape(value, "reshape")
+        shape = _shape(tuple(extents), "reshape")
         product = 1
         for extent in shape:
             product *= extent
@@ -71,25 +79,29 @@ def _reshape_shape(value: object, size: int) -> tuple[int, ...]:
             raise ValueError("reshape must preserve element count")
         return shape
     known = 1
-    for extent in value:
+    for extent in extents:
         if extent != -1:
             known *= extent
     if known == 0 or size % known:
         raise ValueError("reshape inferred dimension is not integral")
-    shape = list(value)
-    shape[missing[0]] = size // known
-    return tuple(shape)
+    extents[missing[0]] = size // known
+    return tuple(extents)
 
 
 def _target_indices(shape: object, indices: object, name: str) -> tuple[Index, ...]:
     target_shape = _shape(shape, name)
-    if not isinstance(indices, tuple) or any(
-        not isinstance(index, Index) for index in indices
-    ):
+    if not isinstance(indices, tuple):
         raise TypeError(f"{name} requires an explicit tuple of TensorIR Index objects")
-    if tuple(index.extent for index in indices) != target_shape:
+    resolved: list[Index] = []
+    for index in indices:
+        if not isinstance(index, Index):
+            raise TypeError(
+                f"{name} requires an explicit tuple of TensorIR Index objects"
+            )
+        resolved.append(index)
+    if tuple(index.extent for index in resolved) != target_shape:
         raise ValueError(f"{name} shape must match the explicit target indices")
-    return indices
+    return tuple(resolved)
 
 
 def _generic_space(extent: int) -> IndexSpace:
@@ -1142,13 +1154,16 @@ def _take_axis(axis: object, rank: int) -> int:
 
 
 def _take_indices(indices: object, extent: int) -> tuple[int, ...]:
-    if not isinstance(indices, tuple) or any(
-        type(index) is not int for index in indices
-    ):
+    if not isinstance(indices, tuple):
         raise TypeError("take indices must be a static tuple of integers")
-    if any(not -extent <= index < extent for index in indices):
-        raise ValueError("gather position is outside its input axis")
-    return tuple(index + extent if index < 0 else index for index in indices)
+    resolved: list[int] = []
+    for index in indices:
+        if type(index) is not int:
+            raise TypeError("take indices must be a static tuple of integers")
+        if not -extent <= index < extent:
+            raise ValueError("gather position is outside its input axis")
+        resolved.append(index + extent if index < 0 else index)
+    return tuple(resolved)
 
 
 def take(
@@ -2014,8 +2029,71 @@ from . import standard_2025 as _standard_2025  # noqa: E402
 globals().update(_standard_2025.EXTENSION_EXPORTS)
 
 
-def __getattr__(name: str) -> object:
+def __getattr__(name: str) -> typing.Any:
     """Resolve builtin-shadowing Array API 2025.12 names (abs, all, any, bool)."""
     if name in _standard_2025.BUILTIN_SHADOWED_EXPORTS:
         return _standard_2025.BUILTIN_SHADOWED_EXPORTS[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if typing.TYPE_CHECKING:
+    from .standard_2025 import (  # noqa: F401
+        ArrayNamespaceInfo,
+        FInfo,
+        __array_api_version__,
+        __array_namespace_info__,
+        acos,
+        acosh,
+        angle,
+        asin,
+        asinh,
+        atan,
+        atanh,
+        can_cast,
+        cbrt,
+        complex64,
+        complex128,
+        conj,
+        copysign,
+        cosh,
+        count_nonzero,
+        cumulative_prod,
+        cumulative_sum,
+        diff,
+        e,
+        fft,
+        finfo,
+        float32,
+        float64,
+        hypot,
+        imag,
+        inf,
+        int64,
+        isdtype,
+        isfinite,
+        isinf,
+        isnan,
+        linalg,
+        linspace,
+        log2,
+        log10,
+        logaddexp,
+        logical_xor,
+        meshgrid,
+        nan,
+        newaxis,
+        nn,
+        pi,
+        random,
+        real,
+        result_type,
+        rsqrt,
+        sign,
+        signbit,
+        sinh,
+        std,
+        tan,
+        tril,
+        triu,
+        unstack,
+    )

@@ -107,7 +107,12 @@ def _normalize_axis_limits(
     items = limits.items() if isinstance(limits, typing.Mapping) else limits
     out: dict[str, int] = {}
     for kind, limit in items:
-        if kind not in SPACE_KINDS or type(limit) is not int or limit < 0:
+        if (
+            not isinstance(kind, str)
+            or kind not in SPACE_KINDS
+            or type(limit) is not int
+            or limit < 0
+        ):
             raise ValueError(
                 "max_intermediate_axes requires known space kinds and nonnegative ints"
             )

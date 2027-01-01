@@ -1120,7 +1120,9 @@ def _normalize_feeds_sequence(
     label: str,
 ) -> tuple[dict[str, np.ndarray], ...]:
     if isinstance(feeds, Mapping):
-        samples: Sequence[Mapping[str, np.ndarray]] = (feeds,)
+        samples: Sequence[Mapping[str, np.ndarray]] = (
+            typing.cast("Mapping[str, np.ndarray]", feeds),
+        )
     elif isinstance(feeds, Sequence):
         samples = feeds
     else:

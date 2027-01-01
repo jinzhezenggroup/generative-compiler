@@ -861,8 +861,10 @@ def _jvp_stop_gradient(
 
 
 def _jvp_fft(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
-    axes = tuple(node.attrs["axes"])
-    norm = str(node.attrs["norm"])
+    axes = tuple(int(ax) for ax in node.attrs["axes"])
+    norm = typing.cast(
+        "typing.Literal['backward', 'ortho', 'forward']", str(node.attrs["norm"])
+    )
     fn = np.fft.fftn if node.op == "fft" else np.fft.ifftn
     return np.asarray(fn(tangents[0], axes=axes, norm=norm), dtype=node.spec.dtype)
 
@@ -1472,11 +1474,15 @@ def _vjp_stop_gradient(
     return [_zeros(node.inputs[0].spec)]
 
 
-_FFT_DUAL_NORM = {"backward": "forward", "ortho": "ortho", "forward": "backward"}
+_FFT_DUAL_NORM: dict[str, typing.Literal["backward", "ortho", "forward"]] = {
+    "backward": "forward",
+    "ortho": "ortho",
+    "forward": "backward",
+}
 
 
 def _vjp_fft(node: Node, values: typing.Any, bar: typing.Any) -> list[np.ndarray]:
-    axes = tuple(node.attrs["axes"])
+    axes = tuple(int(ax) for ax in node.attrs["axes"])
     dual_norm = _FFT_DUAL_NORM[str(node.attrs["norm"])]
     adj_fn = np.fft.ifftn if node.op == "fft" else np.fft.fftn
     grad = adj_fn(bar, axes=axes, norm=dual_norm)
