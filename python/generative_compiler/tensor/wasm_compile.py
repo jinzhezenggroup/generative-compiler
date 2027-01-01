@@ -29,6 +29,7 @@ if typing.TYPE_CHECKING:
 
     from .cuda_plan import TensorSchedule
     from .dynamic_symbolic import DynamicAxisSpec
+    from .export import DynamicProgramLike
     from .program import Program
 
 
@@ -248,12 +249,12 @@ def compile_wasm_cpp(
 
 
 def export_wasm_program(
-    program: Program,
+    program: Program | DynamicProgramLike,
     out_dir: str | Path,
     *,
     name: str = "model",
     dynamic_axes: Mapping[str, Mapping[int, DynamicAxisSpec]] | None = None,
-    symbol_order: Sequence[str] = (),
+    symbol_order: Sequence[str] | None = None,
     weight_feeds: Mapping[str, typing.Any] | None = None,
     index_target_symbols: Mapping[str, str] | None = None,
     schedule: TensorSchedule | None = None,
@@ -270,20 +271,136 @@ def export_wasm_program(
     compiler_cache: str | None = "ccache",
     extra_exported_functions: Sequence[str] = (),
 ) -> WasmProgramArtifact:
-    """Emit any TensorIR :class:`Program` to dynamic C++17 + weights + optional WASM32 SIMD128.
+    """Thin convenience wrapper around :func:`~generative_compiler.tensor.export.export_program` for WASM32 SIMD128."""
+    from .dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE
+    from .export import (
+        AbiBridgeOutput,
+        DynamicProgram,
+        ExportTarget,
+        WasmCompileOptions,
+        export_program,
+    )
 
-    Exposes the model-agnostic ``<prefix>model_*`` resident C ABI (including
-    zero-copy ``<prefix>model_run_bound``) for quantum chemistry, MLIP, PyTorch FX,
-    JAX, or arbitrary TensorIR graphs.
-    """
-    from .cpu_resident_emit import CpuResidentBundle
-    from .dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE, compile_dynamic_program
+    targets: list[ExportTarget] = []
+    if compile_wasm:
+        targets.append("wasm")
+    if compile_wasm_mt:
+        targets.append("wasm_mt")
+    emit_only = not targets
+    if not targets:
+        targets.append("wasm")
 
-    out_root = Path(out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-    bundle = compile_dynamic_program(
+    bridge = None
+    if extra_cpp or extra_exported_functions:
+        extra_src = extra_cpp
+        extra_syms = tuple(extra_exported_functions)
+
+        class _InlineExtraCppBridge:
+            @property
+            def name(self) -> str:
+                return "inline_wasm_extra"
+
+            def validate(self, program: DynamicProgram, target: ExportTarget) -> None:
+                _ = (program, target)
+                return None
+
+            def emit(
+                self,
+                *,
+                target: typing.Literal["cpu", "cuda", "wasm"],
+                core_manifest: Mapping[str, typing.Any],
+                prefix: str,
+                weights_sha256: str,
+                export_c_abi: bool = True,
+            ) -> AbiBridgeOutput:
+                return AbiBridgeOutput(
+                    source=extra_src,
+                    exported_symbols=extra_syms,
+                    exclusive_exports=False,
+                )
+
+            def emit_universal_dispatcher(
+                self,
+                *,
+                cpu_manifest: Mapping[str, typing.Any],
+                cuda_manifest: Mapping[str, typing.Any],
+                cpu_prefix: str,
+                payload_prefix: str,
+                weights_sha256: str,
+            ) -> AbiBridgeOutput | None:
+                return None
+
+        bridge = _InlineExtraCppBridge()
+
+    # Preserve custom tensor_include_dir override if passed explicitly.
+    if tensor_include_dir is not None and not emit_only:
+        art = export_program(
+            program,
+            out_dir,
+            target=tuple(targets),
+            name=name,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            weight_feeds=weight_feeds,
+            index_target_symbols=index_target_symbols,
+            schedule=DEFAULT_DYNAMIC_SCHEDULE if schedule is None else schedule,
+            weight_storage_dtype=weight_storage_dtype,
+            prefix=prefix,
+            bridge=bridge,
+            emit_only=True,
+        )
+        assert art.cpp_path is not None and art.weights_path is not None
+        wasm_path: Path | None = None
+        js_glue_path: Path | None = None
+        wasm_mt_path: Path | None = None
+        js_mt_glue_path: Path | None = None
+        if compile_wasm:
+            wasm_path, js_glue_path = compile_wasm_cpp(
+                art.cpp_path,
+                art.out_dir,
+                stem=name,
+                prefix=prefix,
+                tensor_include_dir=tensor_include_dir,
+                eigen_include_dir=eigen_include_dir,
+                emxx=emxx,
+                compiler_cache=compiler_cache,
+                relaxed_simd=relaxed_simd,
+                threaded=False,
+                extra_exported_functions=extra_exported_functions,
+            )
+        if compile_wasm_mt:
+            wasm_mt_path, js_mt_glue_path = compile_wasm_cpp(
+                art.cpp_path,
+                art.out_dir,
+                stem=name,
+                prefix=prefix,
+                tensor_include_dir=tensor_include_dir,
+                eigen_include_dir=eigen_include_dir,
+                emxx=emxx,
+                compiler_cache=compiler_cache,
+                relaxed_simd=relaxed_simd,
+                threaded=True,
+                pthread_pool_size=pthread_pool_size,
+                extra_exported_functions=extra_exported_functions,
+            )
+        return WasmProgramArtifact(
+            name=art.name,
+            out_dir=art.out_dir,
+            cpp_path=art.cpp_path,
+            weights_path=art.weights_path,
+            manifest_path=art.manifest_path,
+            manifest=art.manifest,
+            wasm_path=wasm_path,
+            js_glue_path=js_glue_path,
+            wasm_mt_path=wasm_mt_path,
+            js_mt_glue_path=js_mt_glue_path,
+        )
+
+    art = export_program(
         program,
-        backend="cpu",
+        out_dir,
+        target=tuple(targets),
+        name=name,
         dynamic_axes=dynamic_axes,
         symbol_order=symbol_order,
         weight_feeds=weight_feeds,
@@ -291,61 +408,28 @@ def export_wasm_program(
         schedule=DEFAULT_DYNAMIC_SCHEDULE if schedule is None else schedule,
         weight_storage_dtype=weight_storage_dtype,
         prefix=prefix,
-        extra_source=extra_cpp,
-    )
-    assert isinstance(bundle, CpuResidentBundle)
-
-    cpp_path = out_root / f"{name}.cpp"
-    weights_path = out_root / f"{name}.weights.bin"
-    manifest_path = out_root / f"{name}.manifest.json"
-    cpp_path.write_text(bundle.cpp_source, encoding="utf-8")
-    weights_path.write_bytes(bundle.weights_blob)
-    manifest_path.write_text(json.dumps(bundle.manifest, indent=2), encoding="utf-8")
-
-    wasm_path: Path | None = None
-    js_glue_path: Path | None = None
-    wasm_mt_path: Path | None = None
-    js_mt_glue_path: Path | None = None
-    if compile_wasm:
-        wasm_path, js_glue_path = compile_wasm_cpp(
-            cpp_path,
-            out_root,
-            stem=name,
-            prefix=prefix,
-            tensor_include_dir=tensor_include_dir,
-            eigen_include_dir=eigen_include_dir,
+        bridge=bridge,
+        emit_only=emit_only,
+        wasm=WasmCompileOptions(
             emxx=emxx,
-            compiler_cache=compiler_cache,
             relaxed_simd=relaxed_simd,
-            threaded=False,
-            extra_exported_functions=extra_exported_functions,
-        )
-    if compile_wasm_mt:
-        wasm_mt_path, js_mt_glue_path = compile_wasm_cpp(
-            cpp_path,
-            out_root,
-            stem=name,
-            prefix=prefix,
-            tensor_include_dir=tensor_include_dir,
-            eigen_include_dir=eigen_include_dir,
-            emxx=emxx,
-            compiler_cache=compiler_cache,
-            relaxed_simd=relaxed_simd,
-            threaded=True,
             pthread_pool_size=pthread_pool_size,
-            extra_exported_functions=extra_exported_functions,
-        )
+            eigen_include_dir=eigen_include_dir,
+            compiler_cache=compiler_cache,
+        ),
+    )
+    assert art.cpp_path is not None and art.weights_path is not None
     return WasmProgramArtifact(
-        name=name,
-        out_dir=out_root,
-        cpp_path=cpp_path,
-        weights_path=weights_path,
-        manifest_path=manifest_path,
-        manifest=bundle.manifest,
-        wasm_path=wasm_path,
-        js_glue_path=js_glue_path,
-        wasm_mt_path=wasm_mt_path,
-        js_mt_glue_path=js_mt_glue_path,
+        name=art.name,
+        out_dir=art.out_dir,
+        cpp_path=art.cpp_path,
+        weights_path=art.weights_path,
+        manifest_path=art.manifest_path,
+        manifest=art.manifest,
+        wasm_path=art.wasm_path,
+        js_glue_path=art.js_glue_path,
+        wasm_mt_path=art.wasm_mt_path,
+        js_mt_glue_path=art.js_mt_glue_path,
     )
 
 

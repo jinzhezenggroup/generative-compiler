@@ -216,7 +216,11 @@ include = [
   "python/generative_compiler/tensor/cuda_plan.py",
   "python/generative_compiler/tensor/contracts.py",
   "python/generative_compiler/tensor/dynamic_compile.py",
+  "python/generative_compiler/tensor/_export_c_abi.py",
+  "python/generative_compiler/tensor/export.py",
+  "python/generative_compiler/tensor/wasm_compile.py",
   "python/generative_compiler/tensor/native_jit.py",
+  "python/generative_compiler/mlip/bridges.py",
   "python/generative_compiler/mlip/spec.py",
   "python/generative_compiler/mlip/spatial_cutoff_lowering.py",
 ]

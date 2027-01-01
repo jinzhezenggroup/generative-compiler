@@ -18,90 +18,39 @@ exporting the canonical ``mlip_cuda.h`` C ABI with **zero hard CUDA runtime depe
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
-import re
-import shutil
-import subprocess
-import sys
 import typing
 from dataclasses import dataclass
-from pathlib import Path
 
-from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
-from generative_compiler.common.cuda_target import (
-    cuda_target_info,
-    normalize_cuda_architecture,
-    normalize_cuda_compile_architecture,
+from generative_compiler.tensor._export_c_abi import (
+    build_linker_version_script,
+    build_payload_incbin_asm,
 )
-from generative_compiler.common.provenance import atomic_json, file_hash
-from generative_compiler.tensor.cpu_resident_dynamic_emit import (
-    emit_cpu_resident_dynamic_source,
-)
-from generative_compiler.tensor.cuda_plan import plan_cuda
 from generative_compiler.tensor.cuda_resident_dynamic_emit import (
     SUPPORTED_GEMM_PRECISIONS,
-    pack_cuda_resident_dynamic_bundle,
 )
-from generative_compiler.tensor.dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE
+from generative_compiler.tensor.export import (
+    CpuCompileOptions,
+    CudaCompileOptions,
+    export_program,
+)
 
-from ._cuda_export_bridge import _build_mlip_cuda_bridge, _escape_c_str
-from .cpu_export import (
-    _build_mlip_cpu_bridge,
-    _cxx_supports_openmp,
-    _find_cxx_compiler,
-    _resolve_cpu_runtime_include_dir,
-)
-from .cuda_export import _resolve_mlip_cuda_include_dir
+from ._cuda_export_bridge import _escape_c_str
+from .bridges import _LAMMPS_EXPORTED_SYMBOLS, lammps_abi_bridge
 from .spec import MlipModelSpec, load_and_trace_mlip
 
 if typing.TYPE_CHECKING:
+    from pathlib import Path
+
     from .array_api_trace import TracedMlipProgram
 
-_DEFAULT_UNIVERSAL_SCHEDULE = DEFAULT_DYNAMIC_SCHEDULE
-
-
-def _build_payload_incbin_asm(
-    payload_so_path: Path, *, sym_prefix: str = "gqc_u_"
-) -> str:
-    """Emit a tiny portable GNU/Clang `.S` file embedding ``payload_so_path`` in `.rodata`."""
-    # Escape backslashes and double quotes for the assembler .incbin string literal.
-    escaped = str(payload_so_path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
-    return (
-        '.section .rodata, "a", %progbits\n'
-        ".balign 16\n"
-        f".globl {sym_prefix}cuda_payload_begin\n"
-        f".hidden {sym_prefix}cuda_payload_begin\n"
-        f".type {sym_prefix}cuda_payload_begin, %object\n"
-        f"{sym_prefix}cuda_payload_begin:\n"
-        f'  .incbin "{escaped}"\n'
-        f".globl {sym_prefix}cuda_payload_end\n"
-        f".hidden {sym_prefix}cuda_payload_end\n"
-        f".type {sym_prefix}cuda_payload_end, %object\n"
-        f"{sym_prefix}cuda_payload_end:\n"
-        '.section .note.GNU-stack, "", %progbits\n'
-    )
+# Backwards-compatible internal helper alias used by tests.
+_build_payload_incbin_asm = build_payload_incbin_asm
 
 
 def _build_universal_version_script() -> str:
     """Linker version script exporting ONLY canonical `gqc_mlip_cuda_*` symbols."""
-    return (
-        "{\n"
-        "  global:\n"
-        "    gqc_mlip_cuda_get_info;\n"
-        "    gqc_mlip_cuda_create;\n"
-        "    gqc_mlip_cuda_destroy;\n"
-        "    gqc_mlip_cuda_eval_device;\n"
-        "    gqc_mlip_cuda_eval_device_ex;\n"
-        "    gqc_mlip_cuda_eval_device_async;\n"
-        "    gqc_mlip_cuda_eval_host;\n"
-        "    gqc_mlip_cuda_eval_host_ex;\n"
-        "    gqc_mlip_cuda_last_error;\n"
-        "  local:\n"
-        "    *;\n"
-        "};\n"
-    )
+    return build_linker_version_script(_LAMMPS_EXPORTED_SYMBOLS)
 
 
 def _build_universal_dispatcher_cpp(
@@ -651,7 +600,11 @@ def compile_mlip_universal_bundle(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
 ) -> MlipUniversalArtifact:
-    """Compile any traced MLIP into a single zero-CUDA-dependency universal ``.so`` + shared ``.weights.bin``."""
+    """Compile any traced MLIP into a single zero-CUDA-dependency universal ``.so`` + shared ``.weights.bin``.
+
+    Thin MLIP wrapper around :func:`generative_compiler.export_program` with
+    ``target='universal'`` and :func:`~generative_compiler.mlip.bridges.lammps_abi_bridge`.
+    """
     if precision_mode not in SUPPORTED_GEMM_PRECISIONS:
         raise ValueError(
             f"Unsupported precision_mode {precision_mode!r}; expected one of {SUPPORTED_GEMM_PRECISIONS}"
@@ -659,335 +612,54 @@ def compile_mlip_universal_bundle(
     if precision_mode == "fp64" and weight_storage_dtype == "float32":
         weight_storage_dtype = "float64"
     cpu_precision_mode = "fp64" if precision_mode == "fp64" else "fp32"
-
-    input_names = {nd.attrs["name"] for nd in traced.program.nodes if nd.op == "input"}
-    runtime_inputs = input_names - set(traced.weight_feeds.keys()) - {"bar_energy"}
-    output_names = set(traced.program.outputs)
-    supported_edge_inputs = {
-        "edge_vec",
-        "dst_idx",
-        "src_idx",
-        "dst_type",
-        "dst_type_e",
-        "src_type_e",
-        "edge_mask",
-        "pair_q",
-        "pair_k",
-        "pair_dst",
-    }
-    supported_dense_inputs = {
-        "extended_coord",
-        "extended_atype",
-        "local_atype",
-        "nlist",
-        "nlist_mask",
-        "mapping",
-        "local_idx",
-    }
-    is_dense_nlist = "extended_coord" in runtime_inputs and "coord_grad" in output_names
-    if is_dense_nlist:
-        unsupported = sorted(runtime_inputs - supported_dense_inputs)
-        if unsupported:
-            raise ValueError(
-                "compile_mlip_universal_bundle (dense-nlist mode) requires runtime inputs "
-                f"to be a subset of {sorted(supported_dense_inputs)}; got {unsupported}"
-            )
-        if "energy" not in output_names or "coord_grad" not in output_names:
-            raise ValueError(
-                "compile_mlip_universal_bundle (dense-nlist mode) requires 'energy' + "
-                f"'coord_grad' outputs; got {sorted(output_names)}"
-            )
-        if not spec.extra_metadata.get("nlist_sel"):
-            raise ValueError(
-                "compile_mlip_universal_bundle (dense-nlist mode) requires non-empty "
-                "spec.extra_metadata['nlist_sel']"
-            )
-    else:
-        unsupported = sorted(runtime_inputs - supported_edge_inputs)
-        if unsupported:
-            raise ValueError(
-                "compile_mlip_universal_bundle requires an edge-graph trace whose runtime "
-                f"inputs are a subset of {sorted(supported_edge_inputs)}; got {unsupported}"
-            )
-        if (
-            "edge_vec" not in runtime_inputs
-            or "energy" not in output_names
-            or "edge_grad" not in output_names
-        ):
-            raise ValueError(
-                "compile_mlip_universal_bundle requires an edge-graph trace with 'edge_vec' "
-                "input and 'energy' + 'edge_grad' outputs; got "
-                f"inputs={sorted(runtime_inputs)}, outputs={sorted(output_names)}"
-            )
-
-    target_dir = Path(out_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    active_species = tuple(species) if species is not None else tuple(spec.type_map)
-
-    canonical_archs = tuple(normalize_cuda_architecture(a) for a in cuda_archs)
-    compile_archs = tuple(normalize_cuda_compile_architecture(a) for a in cuda_archs)
-    primary_arch = (
-        min(
-            canonical_archs,
-            key=lambda a: (
-                int(a.removeprefix("sm_")) if a.removeprefix("sm_").isdigit() else 80
-            ),
-        )
-        if canonical_archs
-        else "sm_80"
+    bridge = lammps_abi_bridge(
+        spec,
+        model_id=model_id,
+        species=species,
+        precision_mode=precision_mode,
+        cpu_precision_mode=cpu_precision_mode,
     )
-    primary_target = cuda_target_info(primary_arch)
-
-    # 1. Plan once and emit CUDA bundle + canonical shared weights.bin layout.
-    plan = plan_cuda(
-        traced.program,
-        primary_target,
-        schedule=_DEFAULT_UNIVERSAL_SCHEDULE,
-    )
-    cuda_core_bundle = pack_cuda_resident_dynamic_bundle(
-        plan,
-        dynamic_axes=dict(traced.dynamic_axes),
-        symbol_order=traced.symbol_order,
-        weight_feeds=dict(traced.weight_feeds),
-        index_target_symbols=traced.index_target_symbols,
-        gemm_precision=precision_mode,
+    art = export_program(
+        traced,
+        out_dir,
+        target="universal",
+        name=model_id,
         weight_storage_dtype=weight_storage_dtype,
         prefix="gqc_",
-        enable_csr_edge_fusion=enable_csr_edge_fusion,
-        enable_node_local_fusion=enable_node_local_fusion,
+        bridge=bridge,
+        cpu=CpuCompileOptions(
+            cxx=cxx,
+            openmp=openmp,
+            strict_fp_contract=False,
+            compiler_cache=None,
+            strip_binary=strip_binary,
+            keep_source=keep_sources,
+        ),
+        cuda=CudaCompileOptions(
+            nvcc=nvcc,
+            archs=tuple(cuda_archs),
+            gemm_precision=precision_mode,
+            include_ptx=include_ptx,
+            compress_fatbin=compress_fatbin,
+            enable_csr_edge_fusion=enable_csr_edge_fusion,
+            enable_node_local_fusion=enable_node_local_fusion,
+            strip_binary=strip_binary,
+            keep_source=keep_sources,
+        ),
     )
-    weights_blob = cuda_core_bundle.weights_blob
-    weights_sha256 = str(
-        cuda_core_bundle.manifest["weights_bin"].get(
-            "sha256", hashlib.sha256(weights_blob).hexdigest()
-        )
-    )
-    bridge_cu = _build_mlip_cuda_bridge(
-        spec,
-        cuda_core_bundle.manifest,
-        model_id=model_id,
-        precision_mode=precision_mode,
-        species=active_species,
-        prefix="gqc_",
-    )
-    full_cu = cuda_core_bundle.cuda_source + "\n" + bridge_cu
-
-    # 2. Emit OpenMP CPU backend sharing the EXACT byte offsets of CUDA's weights.bin.
-    cpu_cpp_core, cpu_manifest = emit_cpu_resident_dynamic_source(
-        plan,
-        dynamic_axes=dict(traced.dynamic_axes),
-        symbol_order=traced.symbol_order,
-        static_input_names=traced.weight_feeds.keys(),
-        index_target_symbols=traced.index_target_symbols,
-        weight_storage_dtype=weight_storage_dtype,
-        prefix="gqc_u_",
-        shared_weights_layout=cuda_core_bundle.manifest["weights_bin"],
-    )
-    cpu_bridge_internal = _build_mlip_cpu_bridge(
-        spec,
-        cpu_manifest,
-        model_id=model_id,
-        precision_mode=cpu_precision_mode,
-        species=active_species,
-        weights_sha256=weights_sha256,
-        prefix="gqc_u_",
-        export_c_abi=False,
-    )
-    dispatcher_cpp = _build_universal_dispatcher_cpp(
-        spec,
-        cuda_core_bundle.manifest,
-        model_id=model_id,
-        precision_mode=precision_mode,
-        species=active_species,
-        weights_sha256=weights_sha256,
-        prefix="gqc_u_",
-    )
-    full_cpp = cpu_cpp_core + "\n" + cpu_bridge_internal + "\n" + dispatcher_cpp
-
-    cu_path = target_dir / f"{model_id}.cu"
-    cpp_path = target_dir / f"{model_id}.cpp"
-    weights_path = target_dir / f"{model_id}.weights.bin"
-    so_path = target_dir / f"{model_id}.so"
-    manifest_path = target_dir / f"{model_id}.manifest.json"
-
-    stage_tag = f".tmp.{os.getpid()}.{id(cuda_core_bundle)}"
-    tmp_cu = target_dir / f"{model_id}{stage_tag}.cu"
-    tmp_payload_so = target_dir / f"{model_id}{stage_tag}.cuda_payload.so"
-    tmp_payload_asm = target_dir / f"{model_id}{stage_tag}.payload.S"
-    tmp_ver_script = target_dir / f"{model_id}{stage_tag}.exports.map"
-    tmp_cpp = target_dir / f"{model_id}{stage_tag}.cpp"
-    tmp_weights = target_dir / f"{model_id}{stage_tag}.weights.bin"
-    tmp_so = target_dir / f"{model_id}{stage_tag}.so"
-
-    abi_include_dir = _resolve_mlip_cuda_include_dir()
-    runtime_include_dir = _resolve_cpu_runtime_include_dir()
-    nvcc_resolved = shutil.which(nvcc) or (nvcc if Path(nvcc).is_file() else None)
-    if not nvcc_resolved:
-        raise FileNotFoundError(
-            f"Universal CPU+CUDA compilation requires `nvcc` on PATH (got nvcc={nvcc!r}); "
-            "use target='cpu' on CPU-only machines without CUDA Toolkit."
-        )
-    nvcc_path = Path(nvcc_resolved).resolve()
-    cuda_lib64 = nvcc_path.parents[1] / "lib64"
-    cxx_bin = _find_cxx_compiler(cxx)
-    use_openmp = bool(openmp) and _cxx_supports_openmp(cxx_bin)
-
-    arch_opts: list[str] = []
-    for a in compile_archs:
-        num = a.removesuffix("-real").removesuffix("-virtual")
-        arch_opts.extend(["-gencode", f"arch=compute_{num},code=sm_{num}"])
-    if include_ptx and compile_archs:
-        last_num = compile_archs[-1].removesuffix("-real").removesuffix("-virtual")
-        arch_opts.extend(
-            ["-gencode", f"arch=compute_{last_num},code=compute_{last_num}"]
-        )
-
-    safe_model_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", model_id)
-    payload_soname = f"gqc_cuda_payload_{safe_model_id}_{weights_sha256[:12]}.so"
-    extra_nvcc_opts: list[str] = [
-        "-diag-suppress",
-        "177",
-        "-Xcompiler",
-        "-O3",
-        "-Xlinker",
-        f"-soname,{payload_soname}",
-        "-Xlinker",
-        "-Bsymbolic-functions",
-    ]
-    if compress_fatbin:
-        from ..tensor.native_jit import _probe_nvcc_version
-
-        if _probe_nvcc_version(str(nvcc_path)) >= (12, 8):
-            extra_nvcc_opts.append("--compress-mode=size")
-    if cuda_lib64.is_dir():
-        extra_nvcc_opts.extend(
-            ["-L", str(cuda_lib64), "-Xlinker", f"-rpath,{cuda_lib64}"]
-        )
-
-    try:
-        tmp_cu.write_text(full_cu, encoding="utf-8")
-        tmp_weights.write_bytes(weights_blob)
-
-        # 3. Compile embedded CUDA payload .so via nvcc.
-        adapter = CudaCompilerAdapter(nvcc=nvcc_path, target=primary_target)
-        cuda_libs = (
-            ("cublas", "cusolver", "dl")
-            if cuda_core_bundle.manifest.get("uses_cusolver")
-            else ("cublas", "dl")
-        )
-        nvcc_res = adapter.compile_shared(
-            tmp_cu,
-            tmp_payload_so,
-            includes=(abi_include_dir,),
-            libraries=cuda_libs,
-            options=tuple(extra_nvcc_opts),
-            architecture_options=tuple(arch_opts) if arch_opts else None,
-        )
-        if nvcc_res.returncode != 0:
-            raise RuntimeError(
-                f"nvcc compilation failed for universal CUDA payload {model_id} "
-                f"(rc={nvcc_res.returncode}):\n{nvcc_res.stderr or nvcc_res.stdout}"
-            )
-        if strip_binary and shutil.which("strip"):
-            subprocess.run(
-                ["strip", "--strip-unneeded", str(tmp_payload_so)], check=True
-            )
-        payload_bytes = tmp_payload_so.stat().st_size
-
-        # 4. Compile outer universal .so with pure C++17 + OpenMP (zero CUDA DT_NEEDED!).
-        tmp_cpp.write_text(full_cpp, encoding="utf-8")
-        tmp_payload_asm.write_text(
-            _build_payload_incbin_asm(tmp_payload_so, sym_prefix="gqc_u_"),
-            encoding="utf-8",
-        )
-        tmp_ver_script.write_text(_build_universal_version_script(), encoding="utf-8")
-        cxx_cmd = [
-            cxx_bin,
-            "-std=c++17",
-            "-O3",
-            "-fPIC",
-            "-shared",
-            "-Wno-unused-function",
-            f"-I{abi_include_dir}",
-            f"-I{runtime_include_dir}",
-        ]
-        if sys.platform.startswith("linux"):
-            cxx_cmd.extend(
-                [
-                    "-Wl,-Bsymbolic-functions",
-                    f"-Wl,--version-script,{tmp_ver_script}",
-                ]
-            )
-        if use_openmp:
-            cxx_cmd.append("-fopenmp")
-        cxx_cmd.extend([str(tmp_cpp), str(tmp_payload_asm), "-o", str(tmp_so), "-lm"])
-        if os.name == "posix":
-            cxx_cmd.append("-ldl")
-
-        cxx_proc = subprocess.run(cxx_cmd, capture_output=True, text=True, check=False)
-        if cxx_proc.returncode != 0:
-            raise RuntimeError(
-                f"C++ compilation failed for universal MLIP {model_id} "
-                f"(rc={cxx_proc.returncode}):\n{cxx_proc.stderr or cxx_proc.stdout}"
-            )
-        if strip_binary and shutil.which("strip"):
-            subprocess.run(["strip", "--strip-unneeded", str(tmp_so)], check=True)
-
-        manifest = {
-            "format": "gqc-mlip-universal-v1",
-            "target": "both",
-            "openmp": use_openmp,
-            "model_id": model_id,
-            "architecture": spec.architecture,
-            "precision_mode": precision_mode,
-            "cpu_precision_mode": cpu_precision_mode,
-            "rcut_angstrom": spec.rcut,
-            "species": list(active_species),
-            "cuda_archs": list(canonical_archs),
-            "so_file": so_path.name,
-            "so_bytes": tmp_so.stat().st_size,
-            "so_sha256": file_hash(tmp_so),
-            "cuda_payload_bytes": payload_bytes,
-            "weights_file": weights_path.name,
-            "weights_bytes": len(weights_blob),
-            "weights_sha256": weights_sha256,
-            "compiler_plan": {
-                "cuda_cublas_gemm_count": cuda_core_bundle.manifest.get(
-                    "cublas_gemm_count", 0
-                ),
-                "cpu_gemm_steps": cpu_manifest.get("gemm_steps", 0),
-                "cpu_emitted_steps": cpu_manifest.get("emitted_steps", 0),
-            },
-        }
-        tmp_weights.replace(weights_path)
-        tmp_so.replace(so_path)
-        atomic_json(manifest_path, manifest)
-        if keep_sources:
-            tmp_cpp.replace(cpp_path)
-            tmp_cu.replace(cu_path)
-        else:
-            tmp_cpp.unlink(missing_ok=True)
-            tmp_cu.unlink(missing_ok=True)
-    finally:
-        for p in (
-            tmp_cu,
-            tmp_payload_so,
-            tmp_payload_asm,
-            tmp_ver_script,
-            tmp_cpp,
-            tmp_weights,
-            tmp_so,
-        ):
-            p.unlink(missing_ok=True)
-
+    assert art.so_path is not None and art.weights_path is not None
     return MlipUniversalArtifact(
-        out_dir=target_dir,
-        so_path=so_path,
-        weights_path=weights_path,
-        cpp_path=cpp_path,
-        cu_path=cu_path,
-        manifest_path=manifest_path,
-        manifest=manifest,
+        out_dir=art.out_dir,
+        so_path=art.so_path,
+        weights_path=art.weights_path,
+        cpp_path=art.cpp_path
+        if art.cpp_path is not None
+        else art.out_dir / f"{model_id}.cpp",
+        cu_path=art.cu_path
+        if art.cu_path is not None
+        else art.out_dir / f"{model_id}.cu",
+        manifest_path=art.manifest_path,
+        manifest=art.manifest,
     )
 
 

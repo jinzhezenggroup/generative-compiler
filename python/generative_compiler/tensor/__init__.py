@@ -371,6 +371,21 @@ if TYPE_CHECKING:
         select_dynamic_cuda_variant,
     )
     from .dynamic_compile import compile_dynamic_program
+    from .export import (
+        AbiBridge,
+        AbiBridgeOutput,
+        CompanionProgram,
+        CpuCompileOptions,
+        CudaCompileOptions,
+        DynamicProgram,
+        DynamicProgramLike,
+        ExportArtifact,
+        ExportTarget,
+        WasmCompileOptions,
+        WebGpuCompileOptions,
+        WeightShardInfo,
+        export_program,
+    )
     from .fft_codegen import CompiledNativeFFT, compile_native_fft
     from .hessian_coloring import (
         CompressedHessianTrainingResult,
@@ -399,7 +414,11 @@ if TYPE_CHECKING:
         pimd_normal_mode_step,
         rattle_velocity_projection,
     )
-    from .native_jit import CompiledDynamicProgram, compile_and_load
+    from .native_jit import (
+        CompiledDynamicProgram,
+        compile_and_load,
+        load_exported_program,
+    )
     from .native_loop import (
         CompiledResidentScan,
         CompiledResidentWhile,
@@ -480,6 +499,19 @@ _LAZY_EXPORTS = {
     "execute": ("interpreter", "execute"),
     "PackedLayout": ("packing", "PackedLayout"),
     "compile_dynamic_program": ("dynamic_compile", "compile_dynamic_program"),
+    "AbiBridge": ("export", "AbiBridge"),
+    "AbiBridgeOutput": ("export", "AbiBridgeOutput"),
+    "CompanionProgram": ("export", "CompanionProgram"),
+    "CpuCompileOptions": ("export", "CpuCompileOptions"),
+    "CudaCompileOptions": ("export", "CudaCompileOptions"),
+    "DynamicProgram": ("export", "DynamicProgram"),
+    "DynamicProgramLike": ("export", "DynamicProgramLike"),
+    "ExportArtifact": ("export", "ExportArtifact"),
+    "ExportTarget": ("export", "ExportTarget"),
+    "WasmCompileOptions": ("export", "WasmCompileOptions"),
+    "WebGpuCompileOptions": ("export", "WebGpuCompileOptions"),
+    "WeightShardInfo": ("export", "WeightShardInfo"),
+    "export_program": ("export", "export_program"),
     "WasmProgramArtifact": ("wasm_compile", "WasmProgramArtifact"),
     "compile_wasm_cpp": ("wasm_compile", "compile_wasm_cpp"),
     "export_wasm_program": ("wasm_compile", "export_wasm_program"),
@@ -540,6 +572,7 @@ _LAZY_EXPORTS = {
     ),
     "CompiledDynamicProgram": ("native_jit", "CompiledDynamicProgram"),
     "compile_and_load": ("native_jit", "compile_and_load"),
+    "load_exported_program": ("native_jit", "load_exported_program"),
     "CompiledScan": ("control_flow", "CompiledScan"),
     "ScanExecutionResult": ("control_flow", "ScanExecutionResult"),
     "ScanProgram": ("control_flow", "ScanProgram"),
@@ -1058,4 +1091,18 @@ __all__ = [
     "webgpu_plan_cache_key",
     "weighted_density_program",
     "where",
+    "AbiBridge",
+    "AbiBridgeOutput",
+    "CompanionProgram",
+    "CpuCompileOptions",
+    "CudaCompileOptions",
+    "DynamicProgram",
+    "DynamicProgramLike",
+    "ExportArtifact",
+    "ExportTarget",
+    "WasmCompileOptions",
+    "WebGpuCompileOptions",
+    "WeightShardInfo",
+    "export_program",
+    "load_exported_program",
 ]
