@@ -301,9 +301,8 @@ def _analyze_subwarp_plan(
                 ):
                     continue
             for ch in st.inputs:
-                if ch in live_fwd:
-                    if not _request_fwd(ch, LanePlacement("replicated")):
-                        return None
+                if ch in live_fwd and not _request_fwd(ch, LanePlacement("replicated")):
+                    return None
             continue
 
         # pl.kind == "sharded"
@@ -801,11 +800,12 @@ def _analyze_subwarp_plan(
                     off_c = 0
                     ph0 = in_pls[0].phase
                     for ch in st.inputs:
-                        if ch in bwd_placements:
-                            if off_c % ew != 0 or bwd_placements[ch] != LanePlacement(
-                                "sharded", ax0, (ph0 + off_c) % ew
-                            ):
-                                return None
+                        if ch in bwd_placements and (
+                            off_c % ew != 0
+                            or bwd_placements[ch]
+                            != LanePlacement("sharded", ax0, (ph0 + off_c) % ew)
+                        ):
+                            return None
                         off_c += int(_scalar_step_shape_1(sym_shapes, ch)[ax_c])
                     bwd_placements[s] = LanePlacement("sharded", ax0, ph0)
                     continue
@@ -2252,8 +2252,10 @@ def try_emit_subwarp_edge_demat_kernels(
                     f"      acc_p{p_i}[{loc_k}] += ({p_exprs[loc_k]});"
                 )
             lines_s = [
-                f"  if (l_ch == 0) {{\n"
-                f"    {ct}* out_p = d_Out_{sp.scatter_idx} + static_cast<int64_t>(i) * {m.fwd_scatters[sp.scatter_idx].width}LL + {sp.offset}LL;"
+                (
+                    f"  if (l_ch == 0) {{\n"
+                    f"    {ct}* out_p = d_Out_{sp.scatter_idx} + static_cast<int64_t>(i) * {m.fwd_scatters[sp.scatter_idx].width}LL + {sp.offset}LL;"
+                )
             ]
             for loc_k in range(n_loc):
                 lines_s.append(

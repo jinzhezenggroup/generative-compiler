@@ -353,8 +353,7 @@ def _compute_peak_bpu(
     last_use = list(range(n_steps))
     for i, (_, ops) in enumerate(nodes):
         for ch in ops:
-            if i > last_use[ch]:
-                last_use[ch] = i
+            last_use[ch] = max(last_use[ch], i)
     for _, idx in outputs:
         last_use[idx] = n_steps
 
@@ -445,8 +444,7 @@ def _compute_phases(
                     )
                     else 0
                 )
-                if cp > p:
-                    p = cp
+                p = max(p, cp)
             e_phase[i] = p
             sub_key[i] = 0
         else:
@@ -536,7 +534,7 @@ def _dinic_min_cut(
             v = e[0]
             cap = e[1]
             if cap > 0 and level[v] == level[u] + 1:
-                tr = _dfs(v, pushed if pushed < cap else cap, it)
+                tr = _dfs(v, min(cap, pushed), it)
                 if tr > 0:
                     e[1] -= tr
                     adj[v][e[2]][1] += tr
@@ -637,7 +635,7 @@ def _run_mincut_remat(
     # phase p occupies a clean contiguous interval [lo_p, hi_p] aligned with L2 chunks.
     # For bandwidth-driven cheap elementwise remat (reorder_by_phase=False), keep
     # the original tight DFS intra-phase order so L2 chunk sizes stay maximal.
-    e_phase, has_e_anc, sub_key = _compute_phases(
+    e_phase, _has_e_anc, sub_key = _compute_phases(
         nodes,
         step_sym,
         big_sym,
@@ -656,7 +654,7 @@ def _run_mincut_remat(
             nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
         )
         step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
-        e_phase, has_e_anc, sub_key = _compute_phases(
+        e_phase, _has_e_anc, sub_key = _compute_phases(
             nodes,
             step_sym,
             big_sym,
@@ -821,7 +819,7 @@ def _run_mincut_remat(
             elif is_free_view:
                 pass  # 0 cost to rematerialize a view
             else:
-                remat_eq = int(math.ceil(flops_v / ai_target)) + per_node_overhead_bytes
+                remat_eq = math.ceil(flops_v / ai_target) + per_node_overhead_bytes
                 flow_edges.append((src_v, vin, max(1, remat_eq)))
 
             # 2. Checkpoint / save-in-HBM edge: vin -> vout

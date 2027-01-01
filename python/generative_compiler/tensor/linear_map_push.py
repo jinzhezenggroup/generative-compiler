@@ -100,7 +100,7 @@ class LinearMapPushStats:
 
 
 class _StepProxy:
-    __slots__ = ("node", "inputs")
+    __slots__ = ("inputs", "node")
 
     def __init__(self, node: Node, inputs: tuple[int, ...]) -> None:
         self.node = node
@@ -108,7 +108,7 @@ class _StepProxy:
 
 
 class _PlanProxy:
-    __slots__ = ("steps", "inputs")
+    __slots__ = ("inputs", "steps")
 
     def __init__(self, steps: list[_StepProxy]) -> None:
         self.steps = steps
@@ -308,7 +308,7 @@ def _make_batched_weight_node(
 
     np_dt = np.dtype(dtype)
     mat = np.ascontiguousarray(np.asarray(arr_bkc, dtype=np_dt))
-    b_ext, k_ext, c_ext = mat.shape
+    b_ext, _k_ext, _c_ext = mat.shape
     if b_ext > 1:
         unique_slices: list[typing.Any] = []
         positions: list[int] = []
@@ -2252,7 +2252,7 @@ def _pass_batched_linear_slice_shrink(
         x_sub = tensor_ir.gather(x1_can, 0, sorted_b)  # (B_sub, D, K)
         w1_bkc = _eval_weight_as_bkc(lin1, weight_feeds, eval_cache)
         w_sub_arr = w1_bkc[list(sorted_b)]
-        b_idx, d_idx, k_idx = x_sub.spec.indices
+        b_idx, _d_idx, k_idx = x_sub.spec.indices
         m_idx = _generic_index(lin1.c_ext, "m")
         w_sub_nd = _make_batched_weight_node(
             w_sub_arr,

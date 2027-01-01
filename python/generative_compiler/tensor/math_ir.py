@@ -171,10 +171,9 @@ class DomainAssumption:
             if lo is None or lo < 0 or (lo == 0 and not lo_strict):
                 lo = Fraction(0)
                 lo_strict = True
-        elif nonneg:
-            if lo is None or lo < 0:
-                lo = Fraction(0)
-                lo_strict = False
+        elif nonneg and (lo is None or lo < 0):
+            lo = Fraction(0)
+            lo_strict = False
 
         if lo is not None:
             if lo > 0 or (lo == 0 and lo_strict):
@@ -183,9 +182,8 @@ class DomainAssumption:
                 nz = True
             elif lo == 0:
                 nonneg = True
-        if hi is not None:
-            if hi < 0 or (hi == 0 and hi_strict):
-                nz = True
+        if hi is not None and (hi < 0 or (hi == 0 and hi_strict)):
+            nz = True
 
         if lo is not None and hi is not None:
             if lo > hi or (lo == hi and (lo_strict or hi_strict)):
@@ -1384,8 +1382,7 @@ class IntPoly:
         for m, _ in self.terms:
             for v, e in m:
                 if v == var:
-                    if e > deg:
-                        deg = e
+                    deg = max(deg, e)
                     break
                 if v > var:
                     break
@@ -2242,9 +2239,7 @@ def _signs_can_cancel(s1: str, s2: str) -> bool:
         return False
     if s1 in ("pos", "nonneg") and s2 in ("pos", "nonneg"):
         return False
-    if s1 in ("neg", "nonpos") and s2 in ("neg", "nonpos"):
-        return False
-    return True
+    return not (s1 in ("neg", "nonpos") and s2 in ("neg", "nonpos"))
 
 
 def _monomial_sign(
@@ -3449,9 +3444,7 @@ def _den_factor_interval_safe_for_reciprocal(
     lo, _, hi, _ = iv
     if lo is not None and lo >= floor:
         return True
-    if hi is not None and hi <= -floor:
-        return True
-    return False
+    return bool(hi is not None and hi <= -floor)
 
 
 class _RationalRegionEmitter:
@@ -3897,7 +3890,7 @@ def optimize_tensor_math(
             # introducing subnormal reciprocal overflow.
             den_total_uses: dict[IntPoly, int] = defaultdict(int)
             den_has_neg_scaling_higher_power: set[IntPoly] = set()
-            for _, (rat, den_facs) in accepted_rats.items():
+            for rat, den_facs in accepted_rats.values():
                 total_den_deg = sum(df.total_degree * mult for df, mult in den_facs)
                 num_deg = rat.num.total_degree
                 for df, mult in den_facs:

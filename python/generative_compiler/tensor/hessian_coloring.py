@@ -371,10 +371,9 @@ class HessianColoringCache:
                 plan.used_coloring
                 and plan.granularity == support.granularity
                 and plan.covers_support(support)
-            ):
-                if best_plan is None or plan.num_colors < best_plan.num_colors:
-                    best_key = key
-                    best_plan = plan
+            ) and (best_plan is None or plan.num_colors < best_plan.num_colors):
+                best_key = key
+                best_plan = plan
         if best_key is not None:
             self._entries.move_to_end(best_key)
         return best_plan
@@ -2334,8 +2333,7 @@ def _greedy_color_in_order(
         free_bit = (~forbidden) & (forbidden + 1)
         color = free_bit.bit_length() - 1
         colors[v] = color
-        if color > max_color:
-            max_color = color
+        max_color = max(max_color, color)
         color_bit = 1 << color
         nb = conflict[v]
         while nb:
@@ -2376,8 +2374,7 @@ def _smallest_last_order(conflict: list[int], active_cols: list[int]) -> list[in
                 new_d = deg[u] - 1
                 deg[u] = new_d
                 buckets[new_d].append(u)
-                if new_d < cur_min:
-                    cur_min = new_d
+                cur_min = min(cur_min, new_d)
     removal_order.reverse()
     return removal_order
 
@@ -2403,8 +2400,7 @@ def _dsatur_color(
         free_bit = (~forbidden) & (forbidden + 1)
         color = free_bit.bit_length() - 1
         colors[v] = color
-        if color > max_color:
-            max_color = color
+        max_color = max(max_color, color)
         color_bit = 1 << color
         nb = conflict[v]
         while nb:
@@ -2716,9 +2712,9 @@ def _normalize_target_matrix(
     if target_layout == "auto":
         if c_ndim >= 2 and arr.ndim == 1 + c_ndim and arr.shape == (d, *coord_shape):
             resolved = "columns"
-        elif arr.ndim == 2 * c_ndim and arr.shape == (*coord_shape, *coord_shape):
-            resolved = "matrix"
-        elif arr.ndim == 2 and arr.shape == (d, d):
+        elif (arr.ndim == 2 * c_ndim and arr.shape == (*coord_shape, *coord_shape)) or (
+            arr.ndim == 2 and arr.shape == (d, d)
+        ):
             resolved = "matrix"
         else:
             raise ValueError(

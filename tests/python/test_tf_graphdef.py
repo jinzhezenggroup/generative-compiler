@@ -32,9 +32,7 @@ if TYPE_CHECKING:
     from generative_compiler.array_api.array import SymbolicArray
 
 
-def _const(
-    name: str, arr: np.ndarray | np.generic | list | float | int | bool
-) -> TfNodeDef:
+def _const(name: str, arr: np.ndarray | np.generic | list | float | bool) -> TfNodeDef:
     np_arr = np.asarray(arr)
     return TfNodeDef(
         name=name,

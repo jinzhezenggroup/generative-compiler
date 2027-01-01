@@ -1167,9 +1167,8 @@ def match_tile_cross_gemm_regions(
         # launches. Restrict dual-save to pure `phi(Z)` stages with zero
         # dynamic external reads (`not dyn_ext_ins`), so uncoalesced per-lane
         # LDGs cannot outweigh the saved reads vs cuBLAS + coalesced NodeLocal.
-        if save_z and save_h:
-            if not phi_steps or h_save_step == g1 or dyn_ext_ins:
-                continue
+        if save_z and save_h and (not phi_steps or h_save_step == g1 or dyn_ext_ins):
+            continue
         # Keep externally-referenced virtual wrappers / shared virtual ops out
         # of absorbed_steps so downstream consumers still alias/inline them cleanly.
         absorbed = frozenset(({g1, g2} | phi_steps) - h_virt_keep - shared_virt_keep)

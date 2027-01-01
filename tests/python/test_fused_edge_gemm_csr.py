@@ -1222,7 +1222,7 @@ def test_gpu_issue78_widths_parity_empty_rows_tails_and_dynamic_edge_counts(
             out_f = fused.run(feeds, sym_extents=syms)
             out_u = unfused.run(feeds, sym_extents=syms)
 
-            e_ref, eg_ref, f_ref, vir_ref = _numpy_ref_issue78(
+            e_ref, _eg_ref, f_ref, vir_ref = _numpy_ref_issue78(
                 ev, dst_idx, src_idx, n_atoms, a_mat, b_mat
             )
             f_fused, vir_fused = _assemble_forces_and_virial(

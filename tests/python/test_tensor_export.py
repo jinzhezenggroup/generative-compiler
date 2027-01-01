@@ -426,7 +426,6 @@ def test_custom_abi_bridge_and_mlip_direct_generic_export(tmp_path: Path) -> Non
 
         def validate(self, program: DynamicProgram, target: ExportTarget) -> None:
             _ = (program, target)
-            return None
 
         def emit(
             self,

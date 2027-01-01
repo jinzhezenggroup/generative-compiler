@@ -302,7 +302,6 @@ def export_wasm_program(
 
             def validate(self, program: DynamicProgram, target: ExportTarget) -> None:
                 _ = (program, target)
-                return None
 
             def emit(
                 self,

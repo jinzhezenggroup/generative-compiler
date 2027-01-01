@@ -781,7 +781,7 @@ def _load_payload_config(
     cfg = json.loads(zf.read(cfg_entry).decode("utf-8"))
     payload_meta = cfg.get("config")
     if not isinstance(payload_meta, dict):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
             f"Malformed PT2 payload config {cfg_entry!r}: expected dict 'config'"
         )
 
@@ -789,7 +789,7 @@ def _load_payload_config(
     out: dict[str, np.ndarray] = {}
     for fqn, entry in payload_meta.items():
         if not isinstance(entry, dict):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
                 f"Malformed PT2 payload entry for {fqn!r} in {cfg_entry!r}"
             )
         if entry.get("use_pickle", False):
@@ -806,7 +806,7 @@ def _load_payload_config(
         path_name = _validate_relative_zip_subpath(raw_path, field_label="path_name")
         tensor_meta_raw = entry.get("tensor_meta")
         if not isinstance(tensor_meta_raw, dict):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
                 f"PT2 payload entry {fqn!r} in {cfg_entry!r} is missing 'tensor_meta'"
             )
         meta = _parse_tensor_meta(tensor_meta_raw)

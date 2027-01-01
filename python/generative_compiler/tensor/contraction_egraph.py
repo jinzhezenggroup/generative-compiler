@@ -314,9 +314,7 @@ def contraction_search_cache_identity(
                     "bound_extents must map strings to nonnegative integers"
                 )
             normalized_extents[key] = val
-    outputs_payload = (
-        None if requested_outputs is None else list(sorted(requested_outputs))
-    )
+    outputs_payload = None if requested_outputs is None else sorted(requested_outputs)
     return canonical_hash(
         {
             "schema": CONTRACTION_EGRAPH_SCHEMA,
@@ -1322,9 +1320,7 @@ def _is_pure_contraction(
     if node.spec.symmetries:
         return False
     # Exclude diagonal extractions (repeated labels within a single operand).
-    if any(len(grp) != len(set(grp)) for grp in node.attrs["labels"]):
-        return False
-    return True
+    return not any(len(grp) != len(set(grp)) for grp in node.attrs["labels"])
 
 
 def _is_pure_transpose(
@@ -1337,9 +1333,7 @@ def _is_pure_transpose(
         return False
     if node.spec.dtype not in ("float32", "float64", "complex64", "complex128"):
         return False
-    if node.spec.symmetries or node.inputs[0].spec.symmetries:
-        return False
-    return True
+    return not (node.spec.symmetries or node.inputs[0].spec.symmetries)
 
 
 def _node_macs_and_flops(
@@ -2253,9 +2247,9 @@ def _extract_joint_dags_bnb(
         )
         if policy.max_scratch_bytes is not None and peak_s > policy.max_scratch_bytes:
             return False
-        if policy.max_total_bytes is not None and total_live > policy.max_total_bytes:
-            return False
-        return True
+        return not (
+            policy.max_total_bytes is not None and total_live > policy.max_total_bytes
+        )
 
     def _collect_solution(
         total_macs: int, total_transposes: int, max_inter_b: int
@@ -2624,9 +2618,7 @@ def _select_and_build_result(
             policy.require_work_improvement
             and incumbent_cost.feasible
             and best_feasible[5].macs >= incumbent_cost.macs
-        ):
-            winner = evaluated[0]
-        elif (
+        ) or (
             incumbent_cost.feasible
             and best_feasible[5].ranking_key() >= incumbent_cost.ranking_key()
         ):
@@ -2661,8 +2653,10 @@ def _select_and_build_result(
                 )
             elif cost.peak_scratch_bytes > winner_cost.peak_scratch_bytes:
                 rej_reasons = (
-                    f"higher peak_scratch_bytes ({cost.peak_scratch_bytes}) "
-                    f"than selected ({winner_cost.peak_scratch_bytes})",
+                    (
+                        f"higher peak_scratch_bytes ({cost.peak_scratch_bytes}) "
+                        f"than selected ({winner_cost.peak_scratch_bytes})"
+                    ),
                 )
             else:
                 rej_reasons = ("dominated by selected candidate",)

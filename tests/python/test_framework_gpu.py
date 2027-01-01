@@ -69,7 +69,7 @@ def _detect_cuda_target() -> str | None:
         if len(parts) != 2 or not all(p.isdigit() for p in parts):
             return None
         major, minor = parts
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
         return None
     return f"sm_{major}{minor}"
 

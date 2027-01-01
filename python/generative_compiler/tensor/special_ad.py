@@ -122,9 +122,12 @@ def _broadcast_scalar(value: int | Fraction, target: Node) -> Node:
 
 def _match_negation(node: Node) -> Node | None:
     """Return ``x`` if ``node`` represents ``-x``, else ``None``."""
-    if node.op == "add" and len(node.inputs) == 1:
-        if Fraction(*node.attrs["coefficients"][0]) == -1:
-            return node.inputs[0]
+    if (
+        node.op == "add"
+        and len(node.inputs) == 1
+        and Fraction(*node.attrs["coefficients"][0]) == -1
+    ):
+        return node.inputs[0]
     if node.op == "multiply" and len(node.inputs) == 2:
         left, right = node.inputs
         if _uniform_constant_value(left) == -1:
@@ -569,7 +572,7 @@ def _match_node(
                     )
 
     if node.op == "multiply":
-        left, right = node.inputs
+        _left, _right = node.inputs
         # SAD004: x * sigmoid(x) or sigmoid(x) * x
         for side in (0, 1):
             x_cand = node.inputs[side]

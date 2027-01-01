@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
     import numpy as np  # noqa: TID251
+    from typing_extensions import Self
 
 INDEXED_HALO_SCHEMA = "generative_compiler.spmd.indexed_halo.v1"
 INDEXED_HALO_LOWERED_SCHEMA = "generative_compiler.spmd.indexed_halo_lowered.v1"
@@ -1780,8 +1781,7 @@ class BlockingIndexedHaloTransport:
                 self._peer_latencies,
                 self._layer_peer_latencies,
             )
-            if delay > max_delay:
-                max_delay = delay
+            max_delay = max(max_delay, delay)
         if max_delay > 0.0:
             time.sleep(max_delay)
 
@@ -1835,7 +1835,7 @@ class AsyncIndexedHaloTransport:
             self._closed = True
         self._pool.shutdown(wait=True)
 
-    def __enter__(self) -> AsyncIndexedHaloTransport:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object) -> None:

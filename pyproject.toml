@@ -53,7 +53,7 @@ dev = [
   "pytest>=8",
   "pytest-cov>=5.0",
   "pytest-xdist>=3.8",
-  "ruff>=0.15",
+  "ruff>=0.17.8",
   "sccache>=0.16.0",
   "scipy>=1.10",
   "ty>=1.5.0",
@@ -114,7 +114,7 @@ target-version = "py310"
 line-length = 88
 
 [tool.ruff.lint]
-select = [
+extend-select = [
   "E",
   "W",
   "F",
@@ -164,6 +164,17 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generative_compiler/tensor/optimize.py" = ["S105"]
 # Generated C++ CUDA training ABI bridge template is not SQL.
 "python/generative_compiler/mlip/_train_export_bridge.py" = ["S608"]
+# Explicit PEP 484 `from .submod import x as x` re-export facades split from
+# monolithic emitters/tracers for internal and test import stability.
+"python/generative_compiler/mlip/_graph_builders.py" = ["PLC0414"]
+"python/generative_compiler/mlip/array_api_trace.py" = ["PLC0414"]
+"python/generative_compiler/mlip/cuda_export.py" = ["PLC0414"]
+"python/generative_compiler/tensor/cpu_resident_dynamic_emit.py" = ["PLC0414"]
+"python/generative_compiler/tensor/cuda_ao_adjoint_tile.py" = ["PLC0414"]
+"python/generative_compiler/tensor/cuda_dag_schedule.py" = ["PLC0414"]
+"python/generative_compiler/tensor/cuda_dynamic_mlp_fusion.py" = ["PLC0414"]
+"python/generative_compiler/tensor/cuda_resident_dynamic_emit.py" = ["PLC0414"]
+"python/generative_compiler/tensor/runtime_aot.py" = ["PLC0414"]
 "python/generative_compiler/mlip/**" = ["TID251"]
 "python/generative_compiler/pt2_export/**" = ["TID251"]
 "python/generative_compiler/tf_graphdef/**" = ["TID251"]

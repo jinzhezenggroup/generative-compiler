@@ -464,7 +464,7 @@ def _normalize_bound_extents(
         for s in symbol_order:
             val = extents_map[s]
             if isinstance(val, bool) or not isinstance(val, numbers.Integral):
-                raise ValueError(
+                raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
                     f"Bound extent for symbol {s!r} must be a non-negative integer, got {val!r}"
                 )
             ival = int(val)
@@ -482,7 +482,7 @@ def _normalize_bound_extents(
     out = {}
     for s, val in zip(symbol_order, bound_extents, strict=True):
         if isinstance(val, bool) or not isinstance(val, numbers.Integral):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
                 f"Bound extent for symbol {s!r} must be a non-negative integer, got {val!r}"
             )
         ival = int(val)
@@ -500,7 +500,7 @@ def _validate_budget(workspace_budget_bytes: int | None) -> int | None:
     if isinstance(workspace_budget_bytes, bool) or not isinstance(
         workspace_budget_bytes, numbers.Integral
     ):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
             "workspace_budget_bytes must be a non-negative integer or None, "
             f"got {workspace_budget_bytes!r}"
         )
@@ -696,8 +696,7 @@ def estimate_dynamic_cuda_workspace(
             cand = (
                 ext[sym_name] * factor + layout.fp16_scratch_pad_elements
             ) * layout.fp16_scratch_element_bytes
-            if cand > fp16_need:
-                fp16_need = cand
+            fp16_need = max(fp16_need, cand)
         peak_before = peak
         peak = _align_up(peak, align)
         peak += fp16_need
@@ -1521,11 +1520,11 @@ def compile_dynamic_cuda_budgeted(
 
 
 __all__ = [
-    "BudgetedDynamicCudaBundle",
     "DEFAULT_BASELINE_TIER1_BPU",
     "DEFAULT_BASELINE_TIER2_BPU",
     "DEFAULT_MIN_CUT_TIER1_BPU",
     "DEFAULT_MIN_CUT_TIER2_BPU",
+    "BudgetedDynamicCudaBundle",
     "DynamicCudaSlotLayout",
     "DynamicCudaVariantSelection",
     "DynamicCudaVariantSelector",

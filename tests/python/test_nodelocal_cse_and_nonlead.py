@@ -265,7 +265,7 @@ def test_find_region_structural_cse_zero_smem_overhead() -> None:
 
     cse = _find_region_structural_cse(steps, plan, sym_shapes, ext_out)
     assert cse == {2: 1}
-    offs_no_cse, smf_no_cse, _, _ = _pack_smem_intervals(
+    _offs_no_cse, smf_no_cse, _, _ = _pack_smem_intervals(
         steps, plan, sym_shapes, ext_out
     )
     offs_cse, smf_cse, aliases_cse, _ = _pack_smem_intervals(

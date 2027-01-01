@@ -290,15 +290,13 @@ def coalesce_symbolic_dag_ops(
             pu = asap_phase[u]
             for v in succs[u]:
                 cand_p = pu + _phase_step(u, v)
-                if cand_p > asap_phase[v]:
-                    asap_phase[v] = cand_p
+                asap_phase[v] = max(asap_phase[v], cand_p)
 
         need_phase = list(asap_phase)
         for u in reversed(topo_ord):
             if succs[u]:
                 al = min(need_phase[v] - _phase_step(u, v) for v in succs[u])
-                if al > need_phase[u]:
-                    need_phase[u] = al
+                need_phase[u] = max(need_phase[u], al)
 
         # Narrowing-consumer ALAP guard: ALAP shifting prevents hoisting late
         # rematerialized producers into earlier clusters, but delaying a
@@ -569,9 +567,12 @@ def select_chunked_segments(
                 if not ops[c_idx].reads_scratch:
                     continue
                 prod_c = producers[c_idx]
-                if prod_c is not None and seg_lo <= prod_c <= seg_hi:
-                    if escaped_prod is None or prod_c < escaped_prod:
-                        escaped_prod = prod_c
+                if (
+                    prod_c is not None
+                    and seg_lo <= prod_c <= seg_hi
+                    and (escaped_prod is None or prod_c < escaped_prod)
+                ):
+                    escaped_prod = prod_c
             if escaped_prod is None:
                 break
             seg_hi = escaped_prod - 1

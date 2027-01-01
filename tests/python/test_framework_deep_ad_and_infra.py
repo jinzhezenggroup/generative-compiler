@@ -533,7 +533,7 @@ def test_domain_ir_ordered_history_gram_and_ao_adjoint_tile() -> None:
     with pytest.raises(ValueError):
         csr_offsets_from_sorted_groups((0, 3), 2)
 
-    r_spec, r_offs = ragged_axis_from_segment_sizes("pairs", (2, 0, 3))
+    r_spec, _r_offs = ragged_axis_from_segment_sizes("pairs", (2, 0, 3))
     assert (
         r_spec.offsets_length == 4
         and r_spec.average_segment_extent == pytest.approx(5.0 / 3.0)

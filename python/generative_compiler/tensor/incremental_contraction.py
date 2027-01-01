@@ -76,6 +76,7 @@ if typing.TYPE_CHECKING:
     from pathlib import Path
 
     import numpy as np  # noqa: TID251
+    from typing_extensions import Self
 
 INCREMENTAL_CONTRACTION_SCHEMA = "generativeqc.tensor.incremental-contraction.v1"
 
@@ -1731,15 +1732,17 @@ def _coerce_patch_values(
             raise TypeError(
                 f"patch {field} for {name!r} must be bool-typed, got {arr.dtype}"
             )
-    elif target_dtype in ("complex64", "complex128"):
-        if arr.dtype == np_mod.bool_ or not (
+    elif target_dtype in ("complex64", "complex128") and (
+        arr.dtype == np_mod.bool_
+        or not (
             np_mod.issubdtype(arr.dtype, np_mod.complexfloating)
             or np_mod.issubdtype(arr.dtype, np_mod.floating)
             or np_mod.issubdtype(arr.dtype, np_mod.integer)
-        ):
-            raise TypeError(
-                f"patch {field} for {name!r} must be numeric for dtype {target_dtype}, got {arr.dtype}"
-            )
+        )
+    ):
+        raise TypeError(
+            f"patch {field} for {name!r} must be numeric for dtype {target_dtype}, got {arr.dtype}"
+        )
     return np_mod.array(arr, dtype=target_dtype, copy=True, order="C")
 
 
@@ -2039,7 +2042,7 @@ class IncrementalContractionSession:
             self._cpu_update_exe = None
         self._cpu_single_input_roles = None
 
-    def __enter__(self) -> IncrementalContractionSession:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -2066,11 +2069,10 @@ class IncrementalContractionSession:
                 raise TypeError(
                     f"input {name!r} requires real numeric data for dtype {spec.dtype}, got {raw.dtype}"
                 )
-        elif spec.dtype == "int64":
-            if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
-                raise TypeError(
-                    f"input {name!r} requires integer data, got {raw.dtype}"
-                )
+        elif spec.dtype == "int64" and (
+            raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer)
+        ):
+            raise TypeError(f"input {name!r} requires integer data, got {raw.dtype}")
         arr = np.array(raw, dtype=spec.dtype, copy=True, order="C")
         if arr.shape != spec.shape:
             raise ValueError(

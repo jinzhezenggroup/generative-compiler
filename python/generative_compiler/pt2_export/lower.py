@@ -35,6 +35,8 @@ from .archive import (
 if typing.TYPE_CHECKING:
     from pathlib import Path
 
+    from typing_extensions import Self
+
     from ..mlip.spec import MlipModelSpec
 
 CustomOpHandler = typing.Callable[
@@ -257,7 +259,7 @@ class _SymIntDim(int):
 
     anchor: SymbolicArray | None
 
-    def __new__(cls, value: int, *, anchor: SymbolicArray | None = None) -> _SymIntDim:
+    def __new__(cls, value: int, *, anchor: SymbolicArray | None = None) -> Self:
         obj = super().__new__(cls, int(value))
         obj.anchor = anchor
         return obj
@@ -501,9 +503,10 @@ class Pt2Lowerer:
         """Return the PT2 graph tensor name for a node input argument, if any."""
         pos = 0
         for named in node.inputs:
-            if named.name == param_name or (named.kind != 2 and pos == pos_idx):
-                if "as_tensor" in named.arg:
-                    return str(named.arg["as_tensor"]["name"])
+            if (
+                named.name == param_name or (named.kind != 2 and pos == pos_idx)
+            ) and "as_tensor" in named.arg:
+                return str(named.arg["as_tensor"]["name"])
             if named.kind != 2:
                 pos += 1
         return None
@@ -1202,7 +1205,7 @@ class Pt2Lowerer:
             "aten.ceil": lambda x: -tr.floor(-x),
             "aten.round": tr.round,
             "aten.trunc": _trunc,
-            "aten.isnan": lambda x: x != x,
+            "aten.isnan": lambda x: array_ns.not_equal(x, x),
             "aten.isinf": tr.isinf,
             "aten.isfinite": tr.isfinite,
             "aten.relu": lambda x: tr.maximum(x, tr.asarray(0.0, dtype=str(x.dtype))),

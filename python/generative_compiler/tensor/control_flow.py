@@ -420,7 +420,7 @@ def vjp_scan(
     xs_d = {nm: np.asarray((xs or {})[nm]) for nm in scan.xs_inputs}
     T = _infer_scan_length(scan, xs_d, length)
     stride = (
-        max(1, int(math.isqrt(T)))
+        max(1, math.isqrt(T))
         if checkpoint_every is None
         else max(1, int(checkpoint_every))
     )
@@ -592,11 +592,9 @@ def vjp_scan(
                 for nm in scan.xs_inputs:
                     if nm in grad_for_in:
                         grad_xs[nm][t] = np.asarray(grads[grad_for_in[nm]])
-                for nm in grad_params:
+                for nm, cur_grad in grad_params.items():
                     if nm in grad_for_in:
-                        grad_params[nm] = grad_params[nm] + np.asarray(
-                            grads[grad_for_in[nm]]
-                        )
+                        grad_params[nm] = cur_grad + np.asarray(grads[grad_for_in[nm]])
 
         return ScanVJPResult(
             final_carry=carry,

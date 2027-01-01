@@ -457,7 +457,7 @@ def test_cross_symbol_gather_virtualization_and_concat_gemm_splitting() -> None:
     cat = tr.concat((edge_a, edge_b), axis=1)
     proj = cat @ w
     prog = Program({"ew": fused_ew.node, "proj": proj.node})
-    src, manifest = _emit_cuda(
+    src, _manifest = _emit_cuda(
         prog,
         dynamic_axes={
             "node_f": {0: "N"},
@@ -520,7 +520,7 @@ def test_symbolic_axis_chunked_l2_streaming_codegen() -> None:
     # alias and overwrite data from earlier/later chunks.
     import re
 
-    m_blk = re.search(r"kDynSpecs\[\d+\] = \{(.*?)\};", src, re.S)
+    m_blk = re.search(r"kDynSpecs\[\d+\] = \{(.*?)\};", src, re.DOTALL)
     assert m_blk is not None
     specs = [
         (int(a), int(b), int(c), int(d), int(e))
@@ -914,7 +914,7 @@ def test_identity_perm_chunked_cross_chunk_liveness_normalized_to_op_coords() ->
         gemm_precision="fp32",
     )
     assert manifest["chunked_segments"] >= 1
-    m = re.search(r"kDynSpecs\[[^\]]+\]\s*=\s*\{(.*?)\};", src, re.S)
+    m = re.search(r"kDynSpecs\[[^\]]+\]\s*=\s*\{(.*?)\};", src, re.DOTALL)
     assert m is not None
     specs = [
         (int(s[0]), int(s[1]), int(s[2]), int(s[3]), int(s[4]))

@@ -1286,7 +1286,7 @@ def test_variant_selector_fast_path_skips_reestimation_and_invalidates_cleanly(
 
     # Returning to (50, 500) with active incumbent="baseline" computes once for
     # incumbent="baseline", then alternating between shapes hits _selection_cache.
-    st3, need3 = selector.prepare((50, 500))
+    _st3, need3 = selector.prepare((50, 500))
     assert need3 is True
     assert calls == 3
     st3_alt, need3_alt = selector.prepare((100, 1000))

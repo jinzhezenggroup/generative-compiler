@@ -949,7 +949,7 @@ def _fold_static_linear_into_cubic_splines(
                 arr = np.asarray(
                     execute(anc_prog, feeds_sub).outputs["w"], dtype=np.float64
                 )
-            except Exception:
+            except (ValueError, TypeError, KeyError, RuntimeError, ArithmeticError):
                 return None
             return arr if arr.ndim == 2 and np.all(np.isfinite(arr)) else None
 

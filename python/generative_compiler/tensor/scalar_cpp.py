@@ -798,10 +798,7 @@ def emit_scalar_cpp(
                 num_n, den_n = resolve(nd.inputs[0]), resolve(nd.inputs[1])
                 if simplify_bounded and _scalar_constant(den_n) == 1:
                     _mark_ref(num_n)
-                elif const_recip_literal(den_n) is not None:
-                    if _scalar_constant(num_n) != 1:
-                        _mark_ref(num_n)
-                elif den_n in recip_targets:
+                elif const_recip_literal(den_n) is not None or den_n in recip_targets:
                     if _scalar_constant(num_n) != 1:
                         _mark_ref(num_n)
                 else:

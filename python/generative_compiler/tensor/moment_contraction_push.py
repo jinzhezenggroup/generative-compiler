@@ -939,19 +939,22 @@ def push_post_aggregation_moment_contractions(
                     consumers=consumers,
                     out_set=out_set,
                 )
-                if cand_groups is not None and cand_groups[0].u_base == cand_u:
-                    # Verify residual alignment: U_base slots map 1-to-1 to output slots.
-                    if all(
+                # Verify residual alignment: U_base slots map 1-to-1 to output slots.
+                if (
+                    cand_groups is not None
+                    and cand_groups[0].u_base == cand_u
+                    and all(
                         g.c_in == g.c_out
                         and g.r_in == g.r_out
                         and g.j_in_lo == g.j_out_lo
                         and g.j_in_hi == g.j_out_hi
                         for g in cand_groups
-                    ):
-                        groups = cand_groups
-                        c_u = coefs[idx_u]
-                        c_l = coefs[idx_l]
-                        break
+                    )
+                ):
+                    groups = cand_groups
+                    c_u = coefs[idx_u]
+                    c_l = coefs[idx_l]
+                    break
         else:
             groups = _match_grouped_linear_block(
                 y_root,

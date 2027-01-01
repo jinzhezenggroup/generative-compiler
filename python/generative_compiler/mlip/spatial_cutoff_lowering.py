@@ -157,11 +157,11 @@ def _is_pos_broadcast_axis(
                 and inner.inputs
             ):
                 inner = inner.inputs[0]
-            if inner == pos_node:
-                if (target_axis == 0 and src.spec.shape == (n_atoms, 1, 3)) or (
-                    target_axis == 1 and src.spec.shape == (1, n_atoms, 3)
-                ):
-                    return True
+            if inner == pos_node and (
+                (target_axis == 0 and src.spec.shape == (n_atoms, 1, 3))
+                or (target_axis == 1 and src.spec.shape == (1, n_atoms, 3))
+            ):
+                return True
     return False
 
 
@@ -236,8 +236,12 @@ def detect_all_pairs_spatial_cutoff(
     diff_node: Node | None = None
     ancestors_of_raw: set[Node] = {raw_diff}
     for nd in nodes:
-        if nd.inputs and any(ch in ancestors_of_raw for ch in nd.inputs):
-            if nd.spec.shape == (n_atoms, n_atoms, 3) and nd.op in (
+        if (
+            nd.inputs
+            and any(ch in ancestors_of_raw for ch in nd.inputs)
+            and nd.spec.shape == (n_atoms, n_atoms, 3)
+            and nd.op
+            in (
                 "add",
                 "multiply",
                 "divide",
@@ -255,8 +259,9 @@ def detect_all_pairs_spatial_cutoff(
                 "logical_and",
                 "logical_or",
                 "logical_not",
-            ):
-                ancestors_of_raw.add(nd)
+            )
+        ):
+            ancestors_of_raw.add(nd)
         if (
             nd.op == "reduce"
             and tuple(int(ax) for ax in nd.attrs.get("axes", ())) == (2,)
@@ -357,8 +362,7 @@ def detect_all_pairs_spatial_cutoff(
                 and cur.attrs.get("name") not in wfeeds
             ):
                 box_node = cur
-            for ch in cur.inputs:
-                stk.append(ch)
+            stk.extend(cur.inputs)
         if not has_periodic_wrap:
             return None
         is_periodic = True
@@ -505,10 +509,10 @@ def detect_all_pairs_spatial_cutoff(
     r2_family: set[Node] = {r2_node}
     r_family: set[Node] = set()
     for nd in pairwise_topo:
-        if nd.op in ("add", "where", "cast") and any(
-            ch in r2_family for ch in nd.inputs
-        ):
-            if all(
+        if (
+            nd.op in ("add", "where", "cast")
+            and any(ch in r2_family for ch in nd.inputs)
+            and all(
                 ch in r2_family
                 or ch in static_nodes
                 or (
@@ -516,8 +520,9 @@ def detect_all_pairs_spatial_cutoff(
                     and any(x in r2_family for x in ch.inputs)
                 )
                 for ch in nd.inputs
-            ):
-                r2_family.add(nd)
+            )
+        ):
+            r2_family.add(nd)
         if nd.op == "sqrt" and nd.inputs and nd.inputs[0] in r2_family:
             r_node = nd
             r_family.add(nd)

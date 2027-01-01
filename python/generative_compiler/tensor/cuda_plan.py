@@ -155,7 +155,7 @@ def _logical_node_flops(node: Node) -> int:
 
         axes = tuple(node.attrs["axes"])
         m = max(1, prod(node.spec.shape[ax] for ax in axes))
-        return int(5 * node.spec.size * max(1, int(round(log2(m)))))
+        return int(5 * node.spec.size * max(1, round(log2(m))))
     if node.op in ("cholesky", "eigh_values", "eigh_vectors"):
         n = node.inputs[0].spec.shape[-1]
         batch = max(1, node.inputs[0].spec.size // max(1, n * n))

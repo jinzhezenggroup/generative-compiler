@@ -7,6 +7,7 @@ Consumes planning/index helpers from
 
 from __future__ import annotations
 
+import math
 import re
 import typing
 
@@ -43,7 +44,7 @@ def _const_numeric_val(v: typing.Any) -> float | None:
         return float(num) / float(den)
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         f = float(v)
-        return f if (f == f and abs(f) != float("inf")) else None
+        return f if math.isfinite(f) else None
     return None
 
 
