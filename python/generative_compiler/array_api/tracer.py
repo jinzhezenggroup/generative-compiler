@@ -100,6 +100,46 @@ def _to_exact_scalar(value: object, dtype: str) -> Fraction | bool:
     return Fraction(str(value))
 
 
+def normalize_axis(ax: int, ndim: int) -> int:
+    """Normalize a possibly negative axis index against ``ndim``."""
+    return ax + ndim if ax < 0 else ax
+
+
+def resolve_view_shape(
+    in_shape: tuple[int, ...], target: typing.Sequence[int]
+) -> tuple[int, ...]:
+    """Resolve a reshape/view target shape containing at most one ``-1`` dimension."""
+    total = math.prod(in_shape) if in_shape else 1
+    out = [int(d) for d in target]
+    neg_idx = [i for i, d in enumerate(out) if d == -1]
+    if neg_idx:
+        if len(neg_idx) != 1:
+            raise ValueError(f"Only one -1 dimension allowed in view target {target}")
+        known = math.prod(d for d in out if d != -1) if len(out) > 1 else 1
+        out[neg_idx[0]] = total // known
+    return tuple(out)
+
+
+def anchor_filled_shape(
+    tr: ArrayApiTracer,
+    sym_zero_anchors: typing.Sequence[SymbolicArray],
+    shape: tuple[int, ...],
+    fill_val: typing.Any,
+    dtype: str,
+) -> SymbolicArray:
+    """Create a filled tensor anchoring any traced dynamic dimension to its SymDim."""
+    if dtype in ("float32", "float64"):
+        for sym_z in sym_zero_anchors:
+            dim_sz = sym_z.shape[0]
+            if dim_sz in shape:
+                ax = shape.index(dim_sz)
+                z = sym_z if str(sym_z.dtype) == dtype else tr.astype(sym_z, dtype)
+                view_shape = tuple(dim_sz if i == ax else 1 for i in range(len(shape)))
+                base = tr.broadcast_to(tr.reshape(z, view_shape), shape)
+                return base if float(fill_val) == 0.0 else (base + float(fill_val))
+    return tr.full(shape, fill_val, dtype=dtype)
+
+
 class _TracerLinalg:
     """Minimal Array API ``linalg`` namespace backed by :class:`ArrayApiTracer`."""
 

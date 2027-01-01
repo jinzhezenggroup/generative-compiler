@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from .mlp_match import FusedFp32MlpMatch, emit_mlp_act_cuda_expr
+from .mlp_match import (
+    FusedFp32MlpMatch,
+    emit_hidden_vec2_load,
+    emit_mlp_act_cuda_expr,
+)
 
 
 def can_emit_fused_fp16_mlp(
@@ -281,19 +285,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
     def _load_vec2_stmt(
         ptr_name: str, off: int, out_var: str, indent: str = "      "
     ) -> tuple[str, str]:
-        """Emit safe float2 load for hidden-width static vectors (bounds-checked when H < H_PAD)."""
-        if not H_IS_PADDED:
-            decl = f"    const float2* __restrict__ {ptr_name} = reinterpret_cast<const float2*>(static_arena + {off}ULL);\n"
-            load = f"{indent}const float2 {out_var} = __ldg({ptr_name} + ((wn0 + nt * 8) >> 1) + t);\n"
-        else:
-            decl = f"    const float* __restrict__ {ptr_name} = reinterpret_cast<const float*>(static_arena + {off}ULL);\n"
-            load = (
-                f"{indent}const int {out_var}_c = wn0 + nt * 8 + t * 2;\n"
-                f"{indent}const float2 {out_var} = make_float2("
-                f"({out_var}_c < {H}) ? __ldg({ptr_name} + {out_var}_c) : 0.0f, "
-                f"({out_var}_c + 1 < {H}) ? __ldg({ptr_name} + {out_var}_c + 1) : 0.0f);\n"
-            )
-        return decl, load
+        return emit_hidden_vec2_load(
+            ptr_name, off, out_var, h_real=H, h_is_padded=H_IS_PADDED, indent=indent
+        )
 
     fwd_blocks: list[str] = []
     for l_idx, ly in enumerate(match.layers):
@@ -1218,18 +1212,9 @@ __global__ void __launch_bounds__(256) {pack_wt_kname}(
     def _load_vec2_stmt(
         ptr_name: str, off: int, out_var: str, indent: str = "      "
     ) -> tuple[str, str]:
-        if not H_IS_PADDED:
-            decl = f"    const float2* __restrict__ {ptr_name} = reinterpret_cast<const float2*>(static_arena + {off}ULL);\n"
-            load = f"{indent}const float2 {out_var} = __ldg({ptr_name} + ((wn0 + nt * 8) >> 1) + t);\n"
-        else:
-            decl = f"    const float* __restrict__ {ptr_name} = reinterpret_cast<const float*>(static_arena + {off}ULL);\n"
-            load = (
-                f"{indent}const int {out_var}_c = wn0 + nt * 8 + t * 2;\n"
-                f"{indent}const float2 {out_var} = make_float2("
-                f"({out_var}_c < {H}) ? __ldg({ptr_name} + {out_var}_c) : 0.0f, "
-                f"({out_var}_c + 1 < {H}) ? __ldg({ptr_name} + {out_var}_c + 1) : 0.0f);\n"
-            )
-        return decl, load
+        return emit_hidden_vec2_load(
+            ptr_name, off, out_var, h_real=H, h_is_padded=H_IS_PADDED, indent=indent
+        )
 
     fwd_blocks: list[str] = []
     for l_idx, ly in enumerate(match.layers):

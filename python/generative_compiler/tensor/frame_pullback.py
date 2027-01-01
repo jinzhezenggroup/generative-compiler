@@ -24,7 +24,7 @@ from ._cuda_spatial_prelude import emit_spatial_prelude
 from .ad_program import COTANGENT_PREFIX, transpose_program
 from .ir import Node, add, constant, input_tensor, multiply
 from .optimize import optimize, prepare_for_backend, prune_ad_zero_branches
-from .program import Program
+from .program import Program, rebuild_program
 from .scalar_cpp import emit_scalar_cpp
 from .types import TensorSpec
 
@@ -43,32 +43,12 @@ def _validate_ident(name: str, label: str) -> None:
 def _rebuild_with_replacements(
     program: Program, replacements: dict[Node, Node]
 ) -> Program:
-    memo: dict[Node, Node] = {}
-
-    def clone(node: Node) -> Node:
-        if node in memo:
-            return memo[node]
-        if node in replacements:
-            out = replacements[node]
-        elif node.op == "input":
-            out = Node(node.op, (), node.spec, node.attributes)
-        else:
-            new_inputs = tuple(clone(inp) for inp in node.inputs)
-            if node.spec.dtype == "bool" or node.op == "compare":
-                diff = False
-            elif node.op == "where":
-                diff = (
-                    new_inputs[1].spec.differentiable
-                    or new_inputs[2].spec.differentiable
-                )
-            else:
-                diff = any(inp.spec.differentiable for inp in new_inputs)
-            new_spec = replace(node.spec, differentiable=diff)
-            out = Node(node.op, new_inputs, new_spec, node.attributes)
-        memo[node] = out
-        return out
-
-    return Program({k: clone(v) for k, v in program.outputs.items()})
+    return rebuild_program(
+        program,
+        replacements,
+        recompute_differentiable=True,
+        preserve_provenance=False,
+    )
 
 
 def _canon_nondiff(program: Program) -> Program:

@@ -202,6 +202,93 @@ def _resolve_static_offset(
     return None
 
 
+def _resolve_static_step_exprs(
+    s: int,
+    *,
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    static_offsets: typing.Mapping[int, int],
+    uniform_constants: typing.Mapping[int, typing.Any],
+    exprs: dict[int, list[str]],
+    bool_literals: tuple[str, str] = ("1", "0"),
+    unwrap_view: typing.Callable[[typing.Any, int], tuple[int, bool]] | None = None,
+    support_fp64: bool = True,
+) -> list[str]:
+    """Return cached scalar C++ literal/``__ldg`` expressions for a static step ``s``."""
+    if s in exprs:
+        return exprs[s]
+    sh = sym_shapes[s]
+    assert _is_static_step(sh), f"unexpected unresolved dynamic step {s}"
+    size = int(prod(d.factor for d in sh))
+    if unwrap_view is not None:
+        s_root, s_trans = unwrap_view(plan, s)
+    else:
+        s_root, s_trans = s, False
+    st = plan.steps[s_root]
+    dt = st.node.spec.dtype
+    true_lit, false_lit = bool_literals
+    if s_root in uniform_constants:
+        fv = _uniform_val_to_float(uniform_constants[s_root])
+        if dt == "int64":
+            lit = f"{int(fv)}LL"
+        elif dt == "bool":
+            lit = true_lit if fv != 0.0 else false_lit
+        elif support_fp64 and dt == "float64":
+            lit = _f64_lit(fv)
+        else:
+            lit = _f32_lit(fv)
+        exprs[s] = [lit] * size
+        return exprs[s]
+    if st.node.op == "constant":
+        vals = st.node.attrs.get("values", ())
+        out_l: list[str] = []
+        for v in vals:
+            if dt == "bool":
+                out_l.append(true_lit if bool(v) else false_lit)
+            elif dt == "int64":
+                iv = int(Fraction(*v)) if isinstance(v, tuple) else int(v)
+                out_l.append(f"{iv}LL")
+            else:
+                fv = float(Fraction(*v)) if isinstance(v, tuple) else float(v)
+                out_l.append(
+                    _f64_lit(fv) if (support_fp64 and dt == "float64") else _f32_lit(fv)
+                )
+        if s_trans and len(sh) == 2:
+            r_d, c_d = int(sh[0].factor), int(sh[1].factor)
+            out_l = [out_l[c * r_d + r] for r in range(r_d) for c in range(c_d)]
+        exprs[s] = out_l
+        return out_l
+    if unwrap_view is not None:
+        off = static_offsets[s_root]
+        ctype = "int64_t" if dt == "int64" else "float"
+    else:
+        off_opt = _resolve_static_offset(plan, static_offsets, s_root)
+        if off_opt is None:
+            raise KeyError(f"missing static offset for step {s}")
+        off = off_opt
+        ctype = (
+            "int64_t"
+            if dt == "int64"
+            else (
+                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
+            )
+        )
+    if s_trans and len(sh) == 2:
+        r_d, c_d = int(sh[0].factor), int(sh[1].factor)
+        out_s = [
+            f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {c * r_d + r})"
+            for r in range(r_d)
+            for c in range(c_d)
+        ]
+    else:
+        out_s = [
+            f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {k})"
+            for k in range(size)
+        ]
+    exprs[s] = out_s
+    return out_s
+
+
 def _resolve_static_view_flat_index(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
@@ -1329,56 +1416,14 @@ def _emit_scalar_edge_subgraph(
     emitted_inline_setup: set[int] = set()
 
     def _get_exprs(s: int) -> list[str]:
-        if s in exprs:
-            return exprs[s]
-        # Static constant / static input tensor.
-        sh = sym_shapes[s]
-        assert _is_static_step(sh), f"unexpected unresolved dynamic step {s}"
-        size = int(prod(d.factor for d in sh))
-        st = plan.steps[s]
-        dt = st.node.spec.dtype
-        if s in uniform_constants:
-            val = uniform_constants[s]
-            fv = _uniform_val_to_float(val)
-            if dt == "int64":
-                lit = f"{int(fv)}LL"
-            elif dt == "bool":
-                lit = "1" if fv != 0.0 else "0"
-            elif dt == "float64":
-                lit = _f64_lit(fv)
-            else:
-                lit = _f32_lit(fv)
-            exprs[s] = [lit] * size
-            return exprs[s]
-        if st.node.op == "constant":
-            vals = st.node.attrs.get("values", ())
-            out_l: list[str] = []
-            for v in vals:
-                fv = float(Fraction(*v))
-                if dt == "int64":
-                    out_l.append(f"{int(fv)}LL")
-                elif dt == "float64":
-                    out_l.append(_f64_lit(fv))
-                else:
-                    out_l.append(_f32_lit(fv))
-            exprs[s] = out_l
-            return out_l
-        off = _resolve_static_offset(plan, static_offsets, s)
-        if off is None:
-            raise KeyError(f"missing static offset for step {s}")
-        ctype = (
-            "int64_t"
-            if dt == "int64"
-            else (
-                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
-            )
+        return _resolve_static_step_exprs(
+            s,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            static_offsets=static_offsets,
+            uniform_constants=uniform_constants,
+            exprs=exprs,
         )
-        out_s = [
-            f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {k})"
-            for k in range(size)
-        ]
-        exprs[s] = out_s
-        return out_s
 
     def _full_shape_1(s: int) -> tuple[int, ...]:
         return _scalar_step_shape_1(sym_shapes, s)

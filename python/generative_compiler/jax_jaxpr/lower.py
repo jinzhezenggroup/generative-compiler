@@ -17,7 +17,7 @@ import typing
 import numpy as np
 
 from ..array_api.array import SymbolicArray
-from ..array_api.tracer import ArrayApiTracer
+from ..array_api.tracer import ArrayApiTracer, anchor_filled_shape
 from ..tensor import ir as tensor_ir
 
 
@@ -247,19 +247,9 @@ class JaxprLowerer:
         self, shape: tuple[int, ...], fill_val: typing.Any, dtype: str
     ) -> SymbolicArray:
         """Create a filled tensor anchoring any traced dynamic dimension to its SymDim."""
-        tr = self.tr
-        if dtype in ("float32", "float64"):
-            for sym_z in self.sym_zero_anchors:
-                dim_sz = sym_z.shape[0]
-                if dim_sz in shape:
-                    ax = shape.index(dim_sz)
-                    z = sym_z if str(sym_z.dtype) == dtype else tr.astype(sym_z, dtype)
-                    view_shape = tuple(
-                        dim_sz if i == ax else 1 for i in range(len(shape))
-                    )
-                    base = tr.broadcast_to(tr.reshape(z, view_shape), shape)
-                    return base if float(fill_val) == 0.0 else (base + float(fill_val))
-        return tr.full(shape, fill_val, dtype=dtype)
+        return anchor_filled_shape(
+            self.tr, self.sym_zero_anchors, shape, fill_val, dtype
+        )
 
     def _has_dynamic_anchor(self, dim_sz: int) -> bool:
         return any(sym_z.shape[0] == dim_sz for sym_z in self.sym_zero_anchors)

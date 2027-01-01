@@ -6,7 +6,6 @@ Compiler's symbolic TensorIR without requiring any manual Array-API model rewrit
 
 from __future__ import annotations
 
-import math
 import operator
 import typing
 from contextlib import contextmanager
@@ -16,7 +15,12 @@ from fractions import Fraction
 import numpy as np
 
 from ..array_api.array import SymbolicArray
-from ..array_api.tracer import ArrayApiTracer
+from ..array_api.tracer import (
+    ArrayApiTracer,
+    anchor_filled_shape,
+    normalize_axis,
+    resolve_view_shape,
+)
 from ..tensor import (
     Program,
     TensorSpec,
@@ -98,22 +102,8 @@ def _ensure_sym(
     return tr.asarray(x, dtype=dtype)
 
 
-def _normalize_axis(ax: int, ndim: int) -> int:
-    return ax + ndim if ax < 0 else ax
-
-
-def _resolve_view_shape(
-    in_shape: tuple[int, ...], target: typing.Sequence[int]
-) -> tuple[int, ...]:
-    total = math.prod(in_shape) if in_shape else 1
-    out = [int(d) for d in target]
-    neg_idx = [i for i, d in enumerate(out) if d == -1]
-    if neg_idx:
-        if len(neg_idx) != 1:
-            raise ValueError(f"Only one -1 dimension allowed in view target {target}")
-        known = math.prod(d for d in out if d != -1) if len(out) > 1 else 1
-        out[neg_idx[0]] = total // known
-    return tuple(out)
+_normalize_axis = normalize_axis
+_resolve_view_shape = resolve_view_shape
 
 
 class CoreAtenFxLowerer:
@@ -165,19 +155,9 @@ class CoreAtenFxLowerer:
         self, shape: tuple[int, ...], fill_val: typing.Any, dtype: str
     ) -> SymbolicArray:
         """Create a filled tensor anchoring any traced dynamic dimension to its SymDim."""
-        tr = self.tr
-        if dtype in ("float32", "float64"):
-            for sym_z in self.sym_zero_anchors:
-                dim_sz = sym_z.shape[0]
-                if dim_sz in shape:
-                    ax = shape.index(dim_sz)
-                    z = sym_z if sym_z.dtype == dtype else tr.astype(sym_z, dtype)
-                    view_shape = tuple(
-                        dim_sz if i == ax else 1 for i in range(len(shape))
-                    )
-                    base = tr.broadcast_to(tr.reshape(z, view_shape), shape)
-                    return base if float(fill_val) == 0.0 else (base + float(fill_val))
-        return tr.full(shape, fill_val, dtype=dtype)
+        return anchor_filled_shape(
+            self.tr, self.sym_zero_anchors, shape, fill_val, dtype
+        )
 
     def _cast_sym(self, x: typing.Any, target_dt: str) -> SymbolicArray:
         """Cast a SymbolicArray or constant integer tensor to ``target_dt``."""

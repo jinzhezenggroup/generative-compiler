@@ -72,6 +72,31 @@ _TILE_PHI_OPS: frozenset[str] = frozenset(
 )
 
 
+def _resolve_phi_expr_impl(
+    s_end: int,
+    fallback: str,
+    *,
+    plan: typing.Any,
+    lvars_phi: typing.Mapping[int, str],
+    pw_steps: typing.Container[int],
+    emit_phi_step: typing.Callable[[int], str],
+) -> str:
+    """Resolve a phi-stage output expression through virtual reshape/stop_gradient views."""
+    cur = s_end
+    while (
+        cur not in lvars_phi
+        and plan.steps[cur].virtual
+        and plan.steps[cur].node.op in ("reshape", "stop_gradient")
+        and len(plan.steps[cur].inputs) == 1
+    ):
+        cur = plan.steps[cur].inputs[0]
+    if cur in lvars_phi:
+        return lvars_phi[cur]
+    if cur in pw_steps:
+        return emit_phi_step(cur)
+    return fallback
+
+
 @dataclass(frozen=True)
 class TileGemmBudget:
     """Hardware resource budget for Tile-IR Cross-GEMM fusion derived from ``CudaTargetInfo``."""
@@ -1651,19 +1676,14 @@ def emit_tile_cross_gemm_kernel(
         _emit_phi_step(s_p)
 
     def _resolve_phi_expr(s_end: int, fallback: str) -> str:
-        cur = s_end
-        while (
-            cur not in lvars_phi
-            and plan.steps[cur].virtual
-            and plan.steps[cur].node.op in ("reshape", "stop_gradient")
-            and len(plan.steps[cur].inputs) == 1
-        ):
-            cur = plan.steps[cur].inputs[0]
-        if cur in lvars_phi:
-            return lvars_phi[cur]
-        if cur in pw.steps:
-            return _emit_phi_step(cur)
-        return fallback
+        return _resolve_phi_expr_impl(
+            s_end,
+            fallback,
+            plan=plan,
+            lvars_phi=lvars_phi,
+            pw_steps=pw.steps,
+            emit_phi_step=_emit_phi_step,
+        )
 
     if gate_mode == "concat_gate":
         phi_ret0 = _resolve_phi_expr(pw.concat_branches[0], "val_z")
@@ -2918,19 +2938,14 @@ def emit_tile_cross_gemm_simt_kernel(
         _emit_phi_step(s_p)
 
     def _resolve_phi_expr(s_end: int, fallback: str) -> str:
-        cur = s_end
-        while (
-            cur not in lvars_phi
-            and plan.steps[cur].virtual
-            and plan.steps[cur].node.op in ("reshape", "stop_gradient")
-            and len(plan.steps[cur].inputs) == 1
-        ):
-            cur = plan.steps[cur].inputs[0]
-        if cur in lvars_phi:
-            return lvars_phi[cur]
-        if cur in pw.steps:
-            return _emit_phi_step(cur)
-        return fallback
+        return _resolve_phi_expr_impl(
+            s_end,
+            fallback,
+            plan=plan,
+            lvars_phi=lvars_phi,
+            pw_steps=pw.steps,
+            emit_phi_step=_emit_phi_step,
+        )
 
     if gate_mode == "concat_gate":
         phi_ret0 = _resolve_phi_expr(pw.concat_branches[0], "val_z")

@@ -50,6 +50,7 @@ from .cuda_dynamic_bss_inline_edge import (
     _is_e_step,
     _is_static_step,
     _ravel,
+    _resolve_static_step_exprs,
     _tail_shape,
     _uniform_val_to_float,
     _unravel,
@@ -1493,57 +1494,17 @@ def _emit_edge_gemm_subgraph(
         return tuple(int(d.factor) for d in sh)
 
     def _get_exprs(s: int) -> list[str]:
-        if s in exprs:
-            return exprs[s]
-        sh = sym_shapes[s]
-        assert _is_static_step(sh), f"unexpected unresolved dynamic step {s}"
-        size = int(prod(d.factor for d in sh))
-        s_root, s_trans = _unwrap_static_view(plan, s)
-        st = plan.steps[s_root]
-        dt = st.node.spec.dtype
-        if s_root in uniform_constants:
-            fv = _uniform_val_to_float(uniform_constants[s_root])
-            if dt == "int64":
-                lit = f"{int(fv)}LL"
-            elif dt == "bool":
-                lit = "true" if fv != 0.0 else "false"
-            else:
-                lit = _f32_lit(fv)
-            exprs[s] = [lit] * size
-            return exprs[s]
-        if st.node.op == "constant":
-            vals = st.node.attrs.get("values", ())
-            raw_l: list[str] = []
-            for v in vals:
-                if dt == "bool":
-                    raw_l.append("true" if bool(v) else "false")
-                elif dt == "int64":
-                    iv = int(Fraction(*v)) if isinstance(v, tuple) else int(v)
-                    raw_l.append(f"{iv}LL")
-                else:
-                    fv = float(Fraction(*v)) if isinstance(v, tuple) else float(v)
-                    raw_l.append(_f32_lit(fv))
-            if s_trans and len(sh) == 2:
-                r_d, c_d = int(sh[0].factor), int(sh[1].factor)
-                raw_l = [raw_l[c * r_d + r] for r in range(r_d) for c in range(c_d)]
-            exprs[s] = raw_l
-            return raw_l
-        off = static_offsets[s_root]
-        ctype = "int64_t" if dt == "int64" else "float"
-        if s_trans and len(sh) == 2:
-            r_d, c_d = int(sh[0].factor), int(sh[1].factor)
-            out_s = [
-                f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {c * r_d + r})"
-                for r in range(r_d)
-                for c in range(c_d)
-            ]
-        else:
-            out_s = [
-                f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {k})"
-                for k in range(size)
-            ]
-        exprs[s] = out_s
-        return out_s
+        return _resolve_static_step_exprs(
+            s,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            static_offsets=static_offsets,
+            uniform_constants=uniform_constants,
+            exprs=exprs,
+            bool_literals=("true", "false"),
+            unwrap_view=_unwrap_static_view,
+            support_fp64=False,
+        )
 
     def _indexed_f32_expr(s: int, out_w: int, idx_var: str) -> str | None:
         """Return a loop-indexable C++ float expression ``expr(idx_var)`` if available."""

@@ -44,6 +44,40 @@ if typing.TYPE_CHECKING:
     from generative_compiler.array_api.array import SymbolicArray
 
 
+def _is_broadcast_or_const_only(nd: tensor_ir.Node) -> builtins.bool:
+    """Return True if ``nd`` is composed solely of constants, broadcasts, and trivial views."""
+    if nd.op in ("broadcast", "constant"):
+        return True
+    if nd.op in ("add", "cast", "stop_gradient", "transpose", "reshape", "slice"):
+        return bool(nd.inputs) and all(
+            _is_broadcast_or_const_only(ch) for ch in nd.inputs
+        )
+    return False
+
+
+def _anchor_dynamic_zero_output(
+    out_node: tensor_ir.Node,
+    probe_node: tensor_ir.Node,
+    anchor_node: tensor_ir.Node,
+) -> tensor_ir.Node:
+    """Anchor a constant/broadcast-only derivative output to ``anchor_node``'s dynamic shape."""
+    if not _is_broadcast_or_const_only(probe_node):
+        return out_node
+    zero_c = tensor_ir.broadcast(
+        tensor_ir.constant(
+            Fraction(0),
+            TensorSpec(dtype=anchor_node.spec.dtype, role="constant"),
+        ),
+        anchor_node.spec.indices,
+        (),
+    )
+    zero_anchor = tensor_ir.add(
+        tensor_ir.multiply(tensor_ir.stop_gradient(anchor_node), zero_c),
+        zero_c,
+    )
+    return tensor_ir.add(out_node, zero_anchor)
+
+
 def build_energy_and_forces_program(
     energy_node: SymbolicArray,
     *,
@@ -87,37 +121,7 @@ def build_energy_and_forces_program(
     # from trace extents.
     coords_node = rev_inputs.get(coords_name)
     if coords_node is not None and dynamic_axes.get(coords_name):
-
-        def _is_broadcast_or_const_only(nd: tensor_ir.Node) -> builtins.bool:
-            if nd.op in ("broadcast", "constant"):
-                return True
-            if nd.op in (
-                "add",
-                "cast",
-                "stop_gradient",
-                "transpose",
-                "reshape",
-                "slice",
-            ):
-                return bool(nd.inputs) and all(
-                    _is_broadcast_or_const_only(ch) for ch in nd.inputs
-                )
-            return False
-
-        if _is_broadcast_or_const_only(grad_coords):
-            zero_c = tensor_ir.broadcast(
-                tensor_ir.constant(
-                    Fraction(0),
-                    TensorSpec(dtype=coords_node.spec.dtype, role="constant"),
-                ),
-                coords_node.spec.indices,
-                (),
-            )
-            zero_anchor = tensor_ir.add(
-                tensor_ir.multiply(tensor_ir.stop_gradient(coords_node), zero_c),
-                zero_c,
-            )
-            forces = tensor_ir.add(forces, zero_anchor)
+        forces = _anchor_dynamic_zero_output(forces, grad_coords, coords_node)
     combined = optimize(
         Program(
             {"energy": rebuilt_primal.outputs["energy"], "forces": forces},
@@ -191,37 +195,7 @@ def build_hvp_program(
     jvp_inputs = {nd.attrs["name"]: nd for nd in jvp.program.nodes if nd.op == "input"}
     tangent_node = jvp_inputs.get(tangent_name)
     if tangent_node is not None and traced.dynamic_axes.get(coords_name):
-
-        def _is_broadcast_or_const_only(nd: tensor_ir.Node) -> builtins.bool:
-            if nd.op in ("broadcast", "constant"):
-                return True
-            if nd.op in (
-                "add",
-                "cast",
-                "stop_gradient",
-                "transpose",
-                "reshape",
-                "slice",
-            ):
-                return bool(nd.inputs) and all(
-                    _is_broadcast_or_const_only(ch) for ch in nd.inputs
-                )
-            return False
-
-        if _is_broadcast_or_const_only(hvp_node):
-            zero_c = tensor_ir.broadcast(
-                tensor_ir.constant(
-                    Fraction(0),
-                    TensorSpec(dtype=tangent_node.spec.dtype, role="constant"),
-                ),
-                tangent_node.spec.indices,
-                (),
-            )
-            zero_anchor = tensor_ir.add(
-                tensor_ir.multiply(tensor_ir.stop_gradient(tangent_node), zero_c),
-                zero_c,
-            )
-            hvp_node = tensor_ir.add(hvp_node, zero_anchor)
+        hvp_node = _anchor_dynamic_zero_output(hvp_node, hvp_node, tangent_node)
 
     opt_hvp = optimize(
         Program(
