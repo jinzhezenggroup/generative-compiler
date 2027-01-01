@@ -10,6 +10,7 @@ from generative_compiler.common.provenance import find_nvcc
 def isolated_toolkit_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep discovery tests independent of the developer's installed toolkits."""
     for name in (
+        "GENERATIVE_COMPILER_NVCC",
         "GENERATIVEQC_NVCC",
         "CUDACXX",
         "CUDAToolkit_ROOT",
@@ -31,7 +32,14 @@ def test_nonstandard_toolkit_root(
 
 @pytest.mark.parametrize(
     "variable",
-    ("GENERATIVEQC_NVCC", "CUDACXX", "CUDAToolkit_ROOT", "CUDA_PATH", "CUDA_HOME"),
+    (
+        "GENERATIVE_COMPILER_NVCC",
+        "GENERATIVEQC_NVCC",
+        "CUDACXX",
+        "CUDAToolkit_ROOT",
+        "CUDA_PATH",
+        "CUDA_HOME",
+    ),
 )
 def test_invalid_explicit_toolkit_never_falls_back_to_path(
     variable: str, monkeypatch: typing.Any, tmp_path: typing.Any
@@ -76,3 +84,16 @@ def test_project_override_precedes_cudacxx_and_toolkit_root(
     assert find_nvcc() == cudacxx
     monkeypatch.delenv("CUDACXX")
     assert find_nvcc() == toolkit
+
+
+def test_canonical_env_overrides_legacy_nvcc(
+    monkeypatch: typing.Any, tmp_path: typing.Any
+) -> None:
+    canonical = executable(tmp_path / "canonical-nvcc")
+    legacy = executable(tmp_path / "legacy-nvcc")
+    monkeypatch.setenv("GENERATIVE_COMPILER_NVCC", str(canonical))
+    monkeypatch.setenv("GENERATIVEQC_NVCC", str(legacy))
+    monkeypatch.setenv("PATH", "")
+    assert find_nvcc() == canonical
+    monkeypatch.delenv("GENERATIVE_COMPILER_NVCC")
+    assert find_nvcc() == legacy

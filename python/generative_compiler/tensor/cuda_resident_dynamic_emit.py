@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-import os
 import re
 import typing
 from fractions import Fraction
@@ -2849,7 +2848,13 @@ def emit_cuda_resident_dynamic_source(
     target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
     use_fp8_fused_mlp = False
     use_fp32_tc_fused_mlp = False
-    fp32_tc_env = (os.environ.get("GQC_FP32_TC_MLP") or "auto").strip().lower()
+    from generative_compiler.common.env import env_flag_enabled, env_get
+
+    fp32_tc_env = (
+        (env_get("GC_FP32_TC_MLP", "GQC_FP32_TC_MLP", default="auto") or "auto")
+        .strip()
+        .lower()
+    )
     max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
     if (
         gemm_precision in ("fp32", "fp32_native", "fp16", "fp16_fast", "bf16", "fp8")
@@ -2995,13 +3000,8 @@ def emit_cuda_resident_dynamic_source(
     #     (K, N <= 192, r in {1, 2}) in both strict IEEE FP32 SIMT and sm_80+
     #     BF16/FP16 Tensor Core MMA, absorbing wide E-axis projections and serialized
     #     cuBLAS WMMA launches into uses_cublas=False persistent kernels.
-    fsc_enabled = (
-        os.environ.get("GQC_FUSED_STATIC_CHAIN") or "1"
-    ).strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    fsc_enabled = env_flag_enabled(
+        "GC_FUSED_STATIC_CHAIN", "GQC_FUSED_STATIC_CHAIN", default=True
     )
     fsc_use_mma = (
         gemm_precision in ("bf16", "fp16", "fp16_fast") and target_sm_major >= 8
@@ -26849,8 +26849,10 @@ __device__ __forceinline__ void {prefix}dynk_load4(const __half* __restrict__ p,
     if (
         uses_auto_csr
         and auto_csr_dst_idx_slot is not None
-        and "N" in sym_ids
-        and "E" in sym_ids
+        and row_sym is not None
+        and edge_sym is not None
+        and row_sym in sym_ids
+        and edge_sym in sym_ids
     ):
         kernel_defs.insert(
             0,
@@ -27182,8 +27184,10 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
     auto_csr_active = bool(
         uses_auto_csr
         and auto_csr_dst_idx_slot is not None
-        and "N" in sym_ids
-        and "E" in sym_ids
+        and row_sym is not None
+        and edge_sym is not None
+        and row_sym in sym_ids
+        and edge_sym in sym_ids
     )
     lowp_dtype_name = (
         "bfloat16" if use_bf16_gemm else ("float16" if use_lowp_gemm else "none")
@@ -27247,7 +27251,7 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         },
         "auto_csr_scratch": {
             "enabled": auto_csr_active,
-            "sym": "N" if auto_csr_active else None,
+            "sym": row_sym if auto_csr_active else None,
         },
         "tcsr_scratch": {
             "enabled": bool(tcsr_maps),

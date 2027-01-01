@@ -129,6 +129,26 @@ class FusedFp32MlpMatch:
     absorbed_steps: frozenset[int]
     hbm_keep_steps: frozenset[int]
 
+    @property
+    def row_bias_step(self) -> int | None:
+        """Domain-neutral alias for optional per-row output bias step."""
+        return self.e_bias_step
+
+    @property
+    def row_scalar_step(self) -> int | None:
+        """Domain-neutral alias for optional per-row scalar head output step."""
+        return self.atom_energy_step
+
+    @property
+    def row_scalar_dtype(self) -> str | None:
+        """Domain-neutral alias for the per-row scalar head output dtype."""
+        return self.atom_energy_dtype
+
+    @property
+    def total_scalar_step(self) -> int | None:
+        """Domain-neutral alias for optional total scalar reduction output step."""
+        return self.total_energy_step
+
 
 def _unwrap_identity_add(plan: typing.Any, idx: int) -> int:
     """Follow single-input unit-coefficient ``add`` and rank-preserving ``reshape`` pass-throughs."""

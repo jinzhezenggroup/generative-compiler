@@ -37,7 +37,6 @@ checkpoint/remat planner that:
 from __future__ import annotations
 
 import math
-import os
 import typing
 from dataclasses import dataclass
 
@@ -129,18 +128,15 @@ class MacroTileRematPlan:
 def is_macro_tile_enabled(override: bool | None = None) -> bool:
     """Return whether macro-tile analysis and receiver-band execution are enabled.
 
-    Respects an explicit boolean ``override`` first, then the ``GQC_MACRO_TILE``
-    environment variable (``0``/``false``/``off``/``no`` disables), defaulting
-    to ``True``.
+    Respects an explicit boolean ``override`` first, then the ``GC_MACRO_TILE``
+    (or legacy ``GQC_MACRO_TILE``) environment variable (``0``/``false``/``off``/``no``
+    disables), defaulting to ``True``.
     """
     if override is not None:
         return bool(override)
-    raw = os.environ.get("GQC_MACRO_TILE", "").strip().lower()
-    if raw in ("0", "false", "off", "no"):
-        return False
-    if raw in ("1", "true", "on", "yes"):
-        return True
-    return True
+    from generative_compiler.common.env import env_flag_enabled
+
+    return env_flag_enabled("GC_MACRO_TILE", "GQC_MACRO_TILE", default=True)
 
 
 def compute_target_l2_bytes(target: CudaTargetInfo | str | None) -> int:

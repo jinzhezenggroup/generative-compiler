@@ -14,7 +14,7 @@ from .array import SymbolicArray
 from .capabilities import FRONTEND_VERSION
 
 _CAPTURE_ACTIVE: ContextVar[bool] = ContextVar(
-    "generativeqc_array_capture", default=False
+    "generative_compiler_array_capture", default=False
 )
 
 
@@ -41,13 +41,13 @@ def _outputs(result: object, *, output_name: str) -> dict[str, typing.Any]:
             if not isinstance(name, str) or not name.isidentifier():
                 raise ValueError("trace output names must be identifiers")
             if not isinstance(value, SymbolicArray):
-                raise TypeError("trace output values must be symbolic VibeArrays")
+                raise TypeError("trace output values must be SymbolicArray instances")
             outputs[name] = value.node
         if not outputs:
             raise ValueError("trace requires at least one output")
         return outputs
     raise TypeError(
-        "traced function must return a SymbolicArray or mapping of VibeArrays"
+        "traced function must return a SymbolicArray or mapping of SymbolicArray values"
     )
 
 
