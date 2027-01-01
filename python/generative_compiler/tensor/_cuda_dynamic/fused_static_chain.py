@@ -1934,18 +1934,13 @@ def match_fused_static_chains(
         #    - In BF16/FP16: fuse immutable static-weight contractions (`K, N >= 8`,
         #      `<= 192`) on ANY dynamic axis (`E` or `N`) so serialized cuBLAS WMMA
         #      launches are absorbed into `uses_cublas=False` persistent MMA kernels!
-        has_prologue_work = (
-            prologue.mode == "pointwise"
-            or (
-                prologue.mode == "inner_concat"
-                and stages[0].weight_step not in mutable_static_steps
-            )
-            or (prologue.col_lo != 0 and max(stages[0].k_dim, stages[0].n_dim) <= 64)
-            or any(
-                not plan.steps[s].virtual
-                and plan.steps[s].node.op not in ("reshape", "stop_gradient", "slice")
-                for s in pro_absorbed
-            )
+        has_structural_prologue = (
+            prologue.mode == "inner_concat"
+            and stages[0].weight_step not in mutable_static_steps
+        ) or (
+            prologue.col_lo != 0
+            and max(stages[0].k_dim, stages[0].n_dim) <= 64
+            and (g0.r_sub * stages[0].k_dim * stages[0].n_dim > 2048)
         )
         # Preserve algebraic `concat @ W` splitting when W is a mutable runtime input
         # and there is no epilogue or multi-stage chain to fuse.
@@ -1956,24 +1951,18 @@ def match_fused_static_chains(
             and stages[0].weight_step in mutable_static_steps
         ):
             continue
-        has_epilogue_work = any(
-            any(
-                not plan.steps[u].virtual
-                and plan.steps[u].node.op not in ("reshape", "stop_gradient")
-                for u in s.epilogue_steps
-            )
-            for s in stages
-        )
         is_multi = len(stages) >= 2
-        # 3. Require genuine fusion (multi-stage chain, prologue/epilogue absorption,
-        #    or narrow strided-slice fusion): bare single-stage GEMMs without
-        #    prologue/epilogue eliminate zero launches and zero HBM round-trips, so
-        #    leaving them on dedicated single-GEMM kernels preserves vendor/SIMT peak
-        #    throughput. On small-M target axes in strict FP32, keep single-stage
-        #    GEMMs on static_simt_fp32 / cuBLAS Split-K for full SM occupancy.
-        if not (is_multi or has_prologue_work or has_epilogue_work):
+        # 3. Require genuine structural fusion (multi-stage chain, immutable
+        #    inner_concat prologue, or narrow strided-slice col_lo != 0 prologue
+        #    strictly above inline-SIMT/small batched-slice r*K*N <= 2048):
+        #    single-stage GEMMs with plain pointwise prologues/epilogues are left
+        #    to dedicated inline_simt / inline_mma / static_simt_fp32 / cuBLAS
+        #    paths so we never steal register-resident or 128x128 tiled single-GEMM
+        #    workloads. In strict FP32, restrict BM>=64 chains to high-cardinality
+        #    axes so low-cardinality scatter-target axes keep Split-K occupancy.
+        if not (is_multi or has_structural_prologue):
             continue
-        if not use_mma and g0.sym_name not in high_card_syms and not is_multi:
+        if not use_mma and g0.sym_name not in high_card_syms:
             continue
 
         # Select final hardware tile config from CudaTargetInfo.
@@ -2028,29 +2017,36 @@ def match_fused_static_chains(
         if not hbm_outs_list:
             continue
 
+        # Keep externally-referenced virtual steps out of absorbed_steps (transitively,
+        # to a fixed point) BEFORE checking non-virtual escapes so a shared virtual view
+        # never retains an unmaterialized internal producer inside absorbed_final.
+        absorbed_mut = set(chain_absorbed)
+        changed_virt = True
+        while changed_virt:
+            changed_virt = False
+            for a_s in list(absorbed_mut):
+                if not plan.steps[a_s].virtual:
+                    continue
+                if a_s in output_step_set or any(
+                    c not in absorbed_mut for c in consumers[a_s]
+                ):
+                    absorbed_mut.remove(a_s)
+                    changed_virt = True
+        absorbed_final = frozenset(absorbed_mut)
+
         # Verify no absorbed non-virtual step outside hbm_outs_list escapes to external consumers.
         hbm_out_set = set(hbm_outs_list)
         bad_escape = False
-        for a_s in chain_absorbed:
+        for a_s in absorbed_final:
             if a_s in hbm_out_set or plan.steps[a_s].virtual:
                 continue
             if a_s in output_step_set or any(
-                c not in chain_absorbed for c in consumers[a_s]
+                c not in absorbed_final for c in consumers[a_s]
             ):
                 bad_escape = True
                 break
         if bad_escape:
             continue
-
-        # Keep externally-referenced virtual steps out of absorbed_steps so downstream
-        # steps still inline them cleanly.
-        virt_shared = {
-            a_s
-            for a_s in chain_absorbed
-            if plan.steps[a_s].virtual
-            and any(c not in chain_absorbed for c in consumers[a_s])
-        }
-        absorbed_final = frozenset(chain_absorbed - virt_shared)
         if absorbed_final & used_steps:
             continue
 

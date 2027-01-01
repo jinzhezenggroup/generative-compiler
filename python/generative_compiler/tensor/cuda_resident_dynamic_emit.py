@@ -2963,6 +2963,7 @@ def emit_cuda_resident_dynamic_source(
                 | frozenset(broadcast_batched_gemms)
                 | frozenset(run_grouped_gemms)
                 | frozenset(row_dot_info)
+                | frozenset(v[0] for v in row_dot_info.values())
                 | frozenset(sparse_gemm_specs)
                 | sparse_gemm_absorbed
                 | frozenset(node_invariant_widths)
