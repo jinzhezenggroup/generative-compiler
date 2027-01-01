@@ -711,7 +711,7 @@ extern "C" int run_csr_gpu(
             if r2 >= rcut * rcut:
                 continue
             r = math.sqrt(r2)
-            t = tab4[t_pts[i] * 2 + t_pts[j]]
+            t = tab4[int(t_pts[i]) * 2 + int(t_pts[j])]
             wp = w_scale * w_pts[i] * w_pts[j]
             u = (
                 float(t[1]) / (r**12)
