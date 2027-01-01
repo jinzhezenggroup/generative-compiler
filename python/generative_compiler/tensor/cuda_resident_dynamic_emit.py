@@ -3494,13 +3494,6 @@ def emit_cuda_resident_dynamic_source(
         # and repacked SMEM fits within the target-derived occupancy budget.
         _nl_vm_smem_sm = int(getattr(plan.target, "shared_memory_per_sm", 102400))
         _nl_vm_max_smem_f = min(640, max(256, _nl_vm_smem_sm // (4 * 8 * 4)))
-        _dynk_gemm_set: set[int] = set()
-        for _g_ck in all_gemm_steps:
-            _st_ck = plan.steps[_g_ck]
-            if _st_ck.node.op == "einsum" and len(_st_ck.inputs) == 2:
-                _sh_ck = sym_shapes[_g_ck]
-                if all(d.is_static for d in _sh_ck):
-                    _dynk_gemm_set.add(_g_ck)
         v_changed = True
         while v_changed:
             v_changed = False
@@ -3523,7 +3516,10 @@ def emit_cuda_resident_dynamic_source(
                             cand_c_indices.add(c_idx)
                 for c_idx in sorted(cand_c_indices):
                     reg_c = merged_regs[c_idx]
-                    if reg_c.sym_name != reg_p.sym_name:
+                    # Keep pure 128-bit float4/uint2 vec_ew consumers vectorized
+                    # and eligible for fused scratch-cast / remat / dynK prologue
+                    # passes; only vertically merge general non-vec_ew regions.
+                    if reg_c.is_vec_ew or reg_c.sym_name != reg_p.sym_name:
                         continue
                     if any(s in inline_mma_absorbed for s in reg_c.steps):
                         continue
@@ -3532,14 +3528,6 @@ def emit_cuda_resident_dynamic_source(
                     c_set = set(reg_c.steps)
                     union_set = p_set | c_set
                     if len(union_set) > 64:
-                        continue
-                    # Preserve pure vec_ew consumers that feed dynamic-K weight
-                    # gradient prologues so they remain eligible for dynK fusion.
-                    if reg_c.is_vec_ew and any(
-                        u in _dynk_gemm_set
-                        for s_o in reg_c.external_outputs
-                        for u in all_consumers[s_o]
-                    ):
                         continue
                     hoist_ok = True
                     for sc in reg_c.steps:
