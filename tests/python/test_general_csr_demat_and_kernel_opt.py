@@ -2589,3 +2589,86 @@ def test_nodelocal_lane_cycle_knodew_and_virtual_slice_zpad_scatter() -> None:
     src2 = b2.cuda_source
     assert "float4 v_out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);" in src2
     assert "blk_i * 192LL" in src2
+
+
+def test_subwarp_edge_demat_general_ops_and_unaligned_slice() -> None:
+    """Zero-SMEM subwarp forward CSR edge dematerialization supports wide
+    sharded einsums (32 < K <= 64), non-collapsing sharded reductions,
+    unaligned slices (start % EW != 0) via convergent __shfl_sync, tiny
+    replicated slices from wide sharded tensors, and non-trailing sharded
+    runtime_indexed_select.
+    """
+    rcut = 5.0
+    n_iv = 16
+    rng = np.random.default_rng(143)
+    spl_np = rng.standard_normal((n_iv, 40, 4)).astype(np.float32) * 0.1
+    w_proj = rng.standard_normal((40, 32)).astype(np.float32) * 0.05
+    pair_tbl = rng.standard_normal((2, 32, 2)).astype(np.float32) * 0.05
+    node_w = rng.standard_normal((256,)).astype(np.float32) * 0.1
+    node_w2 = rng.standard_normal((32,)).astype(np.float32) * 0.1
+
+    def energy_fn(g: EdgeGraphInputs):
+        tr = g.tracer
+        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+        r = tr.sqrt(tr.maximum(r2, 1e-12))
+        rad_e = tr.cubic_spline_1d(
+            r, tr.asarray(spl_np, dtype="float32"), lower=0, inv_step=Fraction(3)
+        )
+        # Tiny replicated slice (2 scalars) + unaligned sharded slice (start=3)
+        # + wide sharded einsum (K=40 -> 32).
+        gate_s = tr.sum(rad_e[:, 0:2], axis=-1, keepdims=True)
+        sl_unaligned = rad_e[:, 3:35]
+        proj = rad_e @ tr.asarray(w_proj, dtype="float32")
+        # Non-trailing sharded runtime_indexed_select: (E, 32, 2) reduced along axis 2.
+        sel = tr.asarray(pair_tbl, dtype="float32")[g.dst_type_e]
+        sel_red = tr.sum(sel, axis=-1)
+        base32 = (proj + sl_unaligned + sel_red) * (1.0 + 0.1 * gate_s)
+        # Outer product (E, 8) x (E, 32) -> (E, 256) so accumulator width > 224 triggers kEW = 8.
+        d = g.edge_vec / tr.maximum(r[:, None], 1e-6)
+        ang8 = tr.concat(
+            [tr.ones((g.n_edges, 1), dtype="float32"), d, d * d, d[:, 0:1]], axis=-1
+        )
+        edge_feat = tr.reshape(ang8[:, :, None] * base32[:, None, :], (g.n_edges, 256))
+        acc1 = tr.scatter_add(
+            tr.zeros((g.n_atoms, 256), dtype="float32"),
+            g.dst_idx,
+            edge_feat,
+            axis=0,
+        )
+        acc2 = tr.scatter_add(
+            tr.zeros((g.n_atoms, 32), dtype="float32"),
+            g.dst_idx,
+            base32,
+            axis=0,
+        )
+        atom_e = 0.5 * tr.sum(
+            acc1 * acc1 * tr.asarray(node_w, dtype="float32")[None, :], axis=-1
+        ) + 0.5 * tr.sum(
+            acc2 * acc2 * tr.asarray(node_w2, dtype="float32")[None, :], axis=-1
+        )
+        return tr.sum(atom_e), atom_e
+
+    traced, _ = trace_edge_mlip(
+        energy_fn,
+        rcut=rcut,
+        species=("O", "H"),
+        architecture="test-subwarp-general-ops",
+        edge_dtype="float32",
+        trace_n_atoms=4,
+        trace_n_edges=12,
+        include_src_idx=False,
+    )
+    bundle = compile_dynamic_program(
+        traced.program,
+        backend="cuda",
+        dynamic_axes=traced.dynamic_axes,
+        symbol_order=traced.symbol_order,
+        weight_feeds=traced.weight_feeds,
+        index_target_symbols=traced.index_target_symbols,
+        target="sm_120",
+        enable_csr_edge_fusion=True,
+    )
+    src = bundle.cuda_source
+    assert "kEW = 8" in src
+    assert "edge_demat_fwd_csr_dynsmem" not in src
+    assert "__shfl_sync(ew_mask," in src
