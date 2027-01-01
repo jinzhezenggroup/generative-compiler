@@ -983,7 +983,7 @@ def test_bcast_a_batched_gemm_replaces_strided_batched_cublas() -> None:
             prefix=pfx,
         )
         src = bundle.cuda_source
-        assert f"{pfx}lowp_bcast_a_batched_gemm<9, 192, 26," in src
+        assert f"{pfx}lowp_bcast_a_batched_gemm_tiled<9, 192, 26," in src
         assert "cublasGemmStridedBatchedEx(" not in src
 
 
@@ -2755,8 +2755,8 @@ def test_run_grouped_simt_fp32_and_wide_bcast_a_codegen() -> None:
         gemm_precision="fp32",
     )
     assert "lowp_bcast_a_batched_gemm<38, 192, 16," in bun_bc.cuda_source
-    assert "lowp_bcast_a_batched_gemm<16, 192, 38," in bun_bc.cuda_source
-    assert "constexpr int kMTile = 16;" in bun_bc.cuda_source
+    assert "lowp_bcast_a_batched_gemm_tiled<16, 192, 38," in bun_bc.cuda_source
+    assert "constexpr int kBK = 16;" in bun_bc.cuda_source
 
     # (3) Strided-slice (sub_b=2) FP32 GEMM emits run_grouped_simt_fp32<..., 2>
     #     instead of cublasGemmStridedBatchedEx.
@@ -3018,3 +3018,93 @@ def test_training_dag_splitk_prologue_prefetch_and_concat_merge() -> None:
     )
     assert bun_dag.manifest["chunked_segments"] >= 1
     assert "cudaStreamWaitEvent(lanes[" in bun_dag.cuda_source
+
+
+def test_tiled_bcast_a_and_cross_nodelocal_vertical_merge() -> None:
+    """Verify PR #134 general multi-hop CUDA emitter passes:
+    1) Dense 2D SMEM-tiled broadcast-A batched GEMM (`lowp_bcast_a_batched_gemm_tiled`)
+       emits for wide FP32 (K>16) and BF16 (K>32) contractions with both K<=32
+       (1x B SMEM staging) and K>32 (kBK=16 streaming) paths.
+    2) Cross-NodeLocal vertical region merger fuses producer->consumer general
+       NodeLocal regions on the same dynamic symbol separated by an unrelated
+       other-symbol op, eliminating the wide intermediate HBM round-trip.
+    """
+    from dataclasses import replace
+
+    from generative_compiler.tensor.ir import add, broadcast, reduce_sum, tanh
+
+    rng = np.random.default_rng(134)
+
+    # (1) Tiled broadcast-A batched GEMM on both K=25 (<=32) and K=48 (>32) in FP32
+    #     plus K=48 (>32) in BF16.
+    tr = ArrayApiTracer()
+    a1 = tr.register_input("a1", (74, 25), dtype="float32")
+    a2 = tr.register_input("a2", (25, 48), dtype="float32")
+    x1 = tr.register_input("x1", (8, 25, 128), dtype="float32")
+    x2 = tr.register_input("x2", (8, 48, 128), dtype="float32")
+    b_ax = replace(x1.node.spec.indices[0], name="batch_n")
+    a1_bc = tanh(broadcast(a1.node, (b_ax, *a1.node.spec.indices), (1, 2)))
+    a2_bc = tanh(broadcast(a2.node, (b_ax, *a2.node.spec.indices), (1, 2)))
+    y1 = einsum("emk,ekc->emc", a1_bc, x1.node)
+    y2 = einsum("emk,ekc->emc", a2_bc, x2.node)
+    plan_bc = plan_cuda(Program({"y1": y1, "y2": y2}), TARGET_SM120, schedule=SCHED)
+    w_bc = {
+        "a1": rng.standard_normal((74, 25)).astype(np.float32) * 0.1,
+        "a2": rng.standard_normal((25, 48)).astype(np.float32) * 0.1,
+    }
+    bun_f32 = pack_cuda_resident_dynamic_bundle(
+        plan_bc,
+        dynamic_axes={"x1": {0: "N"}, "x2": {0: "N"}},
+        symbol_order=("N",),
+        weight_feeds=w_bc,
+        gemm_precision="fp32",
+        prefix="t134f_",
+    )
+    assert "t134f_lowp_bcast_a_batched_gemm_tiled<74, 128, 25," in bun_f32.cuda_source
+    assert "t134f_lowp_bcast_a_batched_gemm_tiled<25, 128, 48," in bun_f32.cuda_source
+    assert "cublasGemmStridedBatchedEx(" not in bun_f32.cuda_source
+
+    bun_bf16 = pack_cuda_resident_dynamic_bundle(
+        plan_bc,
+        dynamic_axes={"x1": {0: "N"}, "x2": {0: "N"}},
+        symbol_order=("N",),
+        weight_feeds=w_bc,
+        gemm_precision="bf16",
+        prefix="t134b_",
+    )
+    assert "t134b_lowp_bcast_a_batched_gemm_tiled<74, 128, 25," in bun_bf16.cuda_source
+    assert "t134b_lowp_bcast_a_batched_gemm_tiled<25, 128, 48," in bun_bf16.cuda_source
+
+    # (2) Cross-NodeLocal vertical merge: two non-vec_ew E-axis NodeLocal regions
+    #     (each containing a per-edge static reduce) separated by an unrelated N-axis
+    #     op must merge into a single NodeLocal kernel eliminating the (E, 128) HBM
+    #     intermediate between them.
+    tr_v = ArrayApiTracer()
+    e_in = tr_v.register_input("e_in", (16, 4, 32), dtype="float32")
+    n_in = tr_v.register_input("n_in", (8, 32), dtype="float32")
+    w_n = tr_v.register_input("w_n", (32, 32), dtype="float32")
+    r_p = reduce_sum(tanh(e_in.node), axes=(1,))  # (E, 32)
+    mid_e = add(e_in.node, broadcast(r_p, e_in.node.spec.indices, (0, 2)))  # (E, 4, 32)
+    n_other = tr_v.tanh(n_in @ w_n)
+    r_c = reduce_sum(tanh(mid_e), axes=(1,))  # (E, 32)
+    out_e = add(mid_e, broadcast(r_c, e_in.node.spec.indices, (0, 2)))
+    bun_v = compile_dynamic_program(
+        Program({"out_e": out_e, "n_other": n_other.node}),
+        backend="cuda",
+        dynamic_axes={"e_in": {0: "E"}, "n_in": {0: "N"}},
+        symbol_order=("N", "E"),
+        weight_feeds={"w_n": rng.standard_normal((32, 32)).astype(np.float32) * 0.1},
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    import re
+
+    nl_e = [
+        m
+        for m in re.findall(
+            r"__global__ void [^\n]+nodelocal_r\d+\(", bun_v.cuda_source
+        )
+    ]
+    # Both E-axis reduction subgraphs fuse into a single E-axis NodeLocal region
+    # (plus at most 1 N-axis NodeLocal region for n_other).
+    assert len(nl_e) <= 2

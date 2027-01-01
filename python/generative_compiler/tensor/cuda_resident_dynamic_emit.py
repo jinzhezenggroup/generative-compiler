@@ -3484,6 +3484,123 @@ def emit_cuda_resident_dynamic_source(
                     break
                 if changed:
                     break
+
+        # 3a-merge-vertical: DAG-aware vertical fusion of producer->consumer
+        # general NodeLocal regions on the same dynamic symbol (e.g. back-to-back
+        # warp-cooperative regions split by unrelated other-symbol ops or an
+        # interleaved barrier). Hoisting reg_c into reg_p eliminates wide
+        # intermediate HBM round-trips (>=64 floats/unit) whenever all external
+        # inputs of reg_c precede reg_p.steps[0], neither region uses inline MMA,
+        # and repacked SMEM fits within the target-derived occupancy budget.
+        _nl_vm_smem_sm = int(getattr(plan.target, "shared_memory_per_sm", 102400))
+        _nl_vm_max_smem_f = min(640, max(256, _nl_vm_smem_sm // (4 * 8 * 4)))
+        _dynk_gemm_set: set[int] = set()
+        for _g_ck in all_gemm_steps:
+            _st_ck = plan.steps[_g_ck]
+            if _st_ck.node.op == "einsum" and len(_st_ck.inputs) == 2:
+                _sh_ck = sym_shapes[_g_ck]
+                if all(d.is_static for d in _sh_ck):
+                    _dynk_gemm_set.add(_g_ck)
+        v_changed = True
+        while v_changed:
+            v_changed = False
+            s2idx = {s: idx for idx, r in enumerate(merged_regs) for s in r.steps}
+            for p_idx in range(len(merged_regs)):
+                reg_p = merged_regs[p_idx]
+                if reg_p.is_vec_ew:
+                    continue
+                if any(s in inline_mma_absorbed for s in reg_p.steps):
+                    continue
+                if len(reg_p.steps) >= 56:
+                    continue
+                p_set = set(reg_p.steps)
+                p_first = reg_p.steps[0]
+                cand_c_indices = set()
+                for s_out in reg_p.external_outputs:
+                    for c_step in all_consumers[s_out]:
+                        c_idx = s2idx.get(c_step)
+                        if c_idx is not None and c_idx > p_idx:
+                            cand_c_indices.add(c_idx)
+                for c_idx in sorted(cand_c_indices):
+                    reg_c = merged_regs[c_idx]
+                    if reg_c.sym_name != reg_p.sym_name:
+                        continue
+                    if any(s in inline_mma_absorbed for s in reg_c.steps):
+                        continue
+                    if (reg_c.steps[0] - p_first) > 250:
+                        continue
+                    c_set = set(reg_c.steps)
+                    union_set = p_set | c_set
+                    if len(union_set) > 64:
+                        continue
+                    # Preserve pure vec_ew consumers that feed dynamic-K weight
+                    # gradient prologues so they remain eligible for dynK fusion.
+                    if reg_c.is_vec_ew and any(
+                        u in _dynk_gemm_set
+                        for s_o in reg_c.external_outputs
+                        for u in all_consumers[s_o]
+                    ):
+                        continue
+                    hoist_ok = True
+                    for sc in reg_c.steps:
+                        for d in (sc, *_collect_virtual_deps(plan, sc)):
+                            for ch in plan.steps[d].inputs:
+                                if plan.steps[ch].virtual or ch in union_set:
+                                    continue
+                                if (
+                                    is_dynamic_step[ch] or ch in mutable_static_steps
+                                ) and ch >= p_first:
+                                    hoist_ok = False
+                                    break
+                            if not hoist_ok:
+                                break
+                        if not hoist_ok:
+                            break
+                    if not hoist_ok:
+                        continue
+                    new_steps = tuple(sorted(union_set))
+                    new_ext = frozenset(
+                        s
+                        for s in new_steps
+                        if s in output_step_set
+                        or s in csr_hbm_keep
+                        or s in force_materialize_steps
+                        or any(u not in union_set for u in all_consumers[s])
+                    )
+                    # Require genuine HBM elimination of at least one >=64-float
+                    # intermediate produced by reg_p.
+                    elim_steps = [s for s in reg_p.external_outputs if s not in new_ext]
+                    elim_floats = sum(
+                        int(_sym_product(sym_shapes[s]).factor) for s in elim_steps
+                    )
+                    if elim_floats < 64:
+                        continue
+                    v_offs, v_smem_f, v_aliases, v_inlines = _pack_smem_intervals(
+                        new_steps,
+                        plan,
+                        sym_shapes,
+                        new_ext,
+                        step_dep_overrides=support_step_dep_overrides,
+                    )
+                    if v_smem_f > _nl_vm_max_smem_f:
+                        continue
+                    merged_regs[p_idx] = _NodeLocalRegion(
+                        region_id=reg_p.region_id,
+                        steps=new_steps,
+                        external_outputs=new_ext,
+                        smem_offsets=v_offs,
+                        smem_floats=v_smem_f,
+                        is_vec_ew=False,
+                        vec_width=0,
+                        sym_name=reg_p.sym_name,
+                        smem_aliases=v_aliases,
+                        smem_inlines=v_inlines,
+                    )
+                    merged_regs.pop(c_idx)
+                    v_changed = True
+                    break
+                if v_changed:
+                    break
         node_regions = [
             _NodeLocalRegion(
                 region_id=new_id,
@@ -6609,6 +6726,7 @@ def emit_cuda_resident_dynamic_source(
     uses_dynk_gemm_tn_wmma = False
     uses_dynk_gemm_tn_wmma_b2 = False
     uses_lowp_bcast_a_gemm = False
+    uses_lowp_bcast_a_tiled_gemm = False
     uses_auto_csr = False
     # Identify static_arena computed buffers whose byte intervals are strictly
     # disjoint from all other non-aliased static buffers so their initial
@@ -16035,7 +16153,6 @@ __global__ void __launch_bounds__(256) {kname}(
                     and 32 <= n_g_val <= 512
                     and (n_g_val % 32) == 0
                 ):
-                    uses_lowp_bcast_a_gemm = True
                     gemm_uses_cublas = False
                     a_is_f16_bc = a_step in fp16_dyn_steps
                     b_is_f16_bc = b_step in fp16_dyn_steps
@@ -16055,12 +16172,34 @@ __global__ void __launch_bounds__(256) {kname}(
                     bl_bc = "true" if b_is_f16_bc else "false"
                     ol_bc = "true" if c_is_f16 else "false"
                     b1_bc = "true" if is_beta1_gemm else "false"
-                    cols2_bc = n_g_val // 2
-                    b_per_blk_bc = (
-                        4 if cols2_bc <= 64 else (2 if cols2_bc <= 128 else 1)
+                    use_tiled_bc = (
+                        (
+                            (not b_is_f16_bc and k_g_val > 16)
+                            or (b_is_f16_bc and k_g_val > 32)
+                        )
+                        and m_g_val >= 8
+                        and n_g_val >= 64
+                        and (n_g_val % 64) == 0
                     )
-                    nthr_bc = b_per_blk_bc * cols2_bc
-                    gemm_stmt = f"""  {{
+                    if use_tiled_bc:
+                        uses_lowp_bcast_a_tiled_gemm = True
+                        n_tiles_bc = n_g_val // 64
+                        gemm_stmt = f"""  {{
+    const int B_g = static_cast<int>({b_host_expr});
+    if (B_g > 0) {{
+      dim3 grid_bc(static_cast<unsigned int>(B_g), {n_tiles_bc}u);
+      {prefix}lowp_bcast_a_batched_gemm_tiled<{m_g_val}, {n_g_val}, {k_g_val}, {ta_bc}, {al_bc}, {bl_bc}, {ol_bc}, {b1_bc}><<<grid_bc, 128, 0, stream>>>(
+          B_g, {alpha_val:.9e}f, {a_ptr_bc}, {b_ptr_bc}, {c_ptr_bc});
+    }}
+  }}"""
+                    else:
+                        uses_lowp_bcast_a_gemm = True
+                        cols2_bc = n_g_val // 2
+                        b_per_blk_bc = (
+                            4 if cols2_bc <= 64 else (2 if cols2_bc <= 128 else 1)
+                        )
+                        nthr_bc = b_per_blk_bc * cols2_bc
+                        gemm_stmt = f"""  {{
     const int B_g = static_cast<int>({b_host_expr});
     if (B_g > 0) {{
       const int blks_bc = (B_g + {b_per_blk_bc - 1}) / {b_per_blk_bc};
@@ -19894,6 +20033,196 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         if (mlp_match is not None and mlp_scratch_bufs > 0 and n_sym_id >= 0)
         else "  next_mlp_scratch_offset = 0ULL;"
     )
+
+    if uses_lowp_bcast_a_tiled_gemm:
+        kernel_defs.insert(
+            0,
+            f"""
+template <int M_DIM, int N_DIM, int K_DIM, bool TRANS_A, bool A_LOWP, bool B_LOWP, bool OUT_LOWP, bool BETA1>
+__global__ void __launch_bounds__(128, 4) {prefix}lowp_bcast_a_batched_gemm_tiled(
+    int B, float alpha,
+    const void* __restrict__ A_in,
+    const void* __restrict__ B_in,
+    void* __restrict__ C_out) {{
+  // 2D register-tiled (kBM=32, kBN=64, 4x4/thread, 128 threads/CTA) broadcast-A
+  // batched GEMM with coalesced float4/uint2 B loads and C stores and zero stack
+  // spills. When K_DIM <= 32, stages B once in SMEM across all M tiles (1x HBM
+  // read of B). When K_DIM > 32, streams K in kBK=16 panels through SMEM.
+  const int64_t b = static_cast<int64_t>(blockIdx.x);
+  if (b >= static_cast<int64_t>(B)) return;
+  const int n0 = static_cast<int>(blockIdx.y) * 64;
+  const int tid = threadIdx.x;
+  const int ty = tid >> 4;   // 0..7 -> 4 rows each = 32 rows
+  const int tx = tid & 15;   // 0..15 -> 4 cols each = 64 cols
+  auto load_a = [&](int mm, int kk) -> float {{
+    const int idx = TRANS_A ? (kk * M_DIM + mm) : (mm * K_DIM + kk);
+    if constexpr (A_LOWP) {{
+      return {lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(A_in) + idx));
+    }} else {{
+      return __ldg(reinterpret_cast<const float*>(A_in) + idx);
+    }}
+  }};
+  auto store_tile = [&](int m0, float acc[4][4]) {{
+    const int n_col4 = (n0 >> 2) + tx;
+    const int n_dim4 = N_DIM >> 2;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {{
+      const int mm = m0 + ty * 4 + i;
+      if (mm < M_DIM) {{
+        float v0 = alpha * acc[i][0];
+        float v1 = alpha * acc[i][1];
+        float v2 = alpha * acc[i][2];
+        float v3 = alpha * acc[i][3];
+        const int64_t c_idx4 = (b * M_DIM + mm) * n_dim4 + n_col4;
+        if constexpr (OUT_LOWP) {{
+          uint2* c_u2 = reinterpret_cast<uint2*>(C_out);
+          if constexpr (BETA1) {{
+            const uint2 prev = c_u2[c_idx4];
+            const float2 p0 = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&prev.x));
+            const float2 p1 = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&prev.y));
+            v0 += p0.x; v1 += p0.y; v2 += p1.x; v3 += p1.y;
+          }}
+          {lowp_ty2} h0 = {lowp_f2_to_2}(make_float2(v0, v1));
+          {lowp_ty2} h1 = {lowp_f2_to_2}(make_float2(v2, v3));
+          uint2 out_u;
+          out_u.x = *reinterpret_cast<const uint32_t*>(&h0);
+          out_u.y = *reinterpret_cast<const uint32_t*>(&h1);
+          c_u2[c_idx4] = out_u;
+        }} else {{
+          float4* c_f4 = reinterpret_cast<float4*>(C_out);
+          if constexpr (BETA1) {{
+            const float4 prev = c_f4[c_idx4];
+            v0 += prev.x; v1 += prev.y; v2 += prev.z; v3 += prev.w;
+          }}
+          c_f4[c_idx4] = make_float4(v0, v1, v2, v3);
+        }}
+      }}
+    }}
+  }};
+
+  if constexpr (K_DIM <= 32) {{
+    __shared__ float b_sm[K_DIM][65];
+    __shared__ float a_sm[32][K_DIM + 1];
+    const int n_dim4 = N_DIM >> 2;
+    const int n0_4 = n0 >> 2;
+    // Coalesced 128-bit load of B[b, 0..K_DIM-1, n0..n0+63] ONCE into SMEM.
+    for (int g = tid; g < K_DIM * 16; g += 128) {{
+      const int kk = g >> 4;
+      const int c4 = g & 15;
+      const int64_t b_idx4 = (b * K_DIM + kk) * n_dim4 + n0_4 + c4;
+      if constexpr (B_LOWP) {{
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(B_in) + b_idx4);
+        const float2 lo = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.x));
+        const float2 hi = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.y));
+        b_sm[kk][c4 * 4 + 0] = lo.x;
+        b_sm[kk][c4 * 4 + 1] = lo.y;
+        b_sm[kk][c4 * 4 + 2] = hi.x;
+        b_sm[kk][c4 * 4 + 3] = hi.y;
+      }} else {{
+        const float4 bv = __ldg(reinterpret_cast<const float4*>(B_in) + b_idx4);
+        b_sm[kk][c4 * 4 + 0] = bv.x;
+        b_sm[kk][c4 * 4 + 1] = bv.y;
+        b_sm[kk][c4 * 4 + 2] = bv.z;
+        b_sm[kk][c4 * 4 + 3] = bv.w;
+      }}
+    }}
+    for (int m0 = 0; m0 < M_DIM; m0 += 32) {{
+      for (int idx = tid; idx < 32 * K_DIM; idx += 128) {{
+        const int mr = idx / K_DIM;
+        const int kk = idx - mr * K_DIM;
+        const int mm = m0 + mr;
+        a_sm[mr][kk] = (mm < M_DIM) ? load_a(mm, kk) : 0.0f;
+      }}
+      __syncthreads();
+      float acc[4][4] = {{}};
+#pragma unroll
+      for (int kk = 0; kk < K_DIM; ++kk) {{
+        float ra[4], rb[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ra[i] = a_sm[ty * 4 + i][kk];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) rb[j] = b_sm[kk][tx * 4 + j];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {{
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {{
+            acc[i][j] = fmaf(ra[i], rb[j], acc[i][j]);
+          }}
+        }}
+      }}
+      store_tile(m0, acc);
+      __syncthreads();
+    }}
+  }} else {{
+    constexpr int kBK = 16;
+    __shared__ float b_sm[kBK][65];
+    __shared__ float a_sm[32][kBK + 1];
+    const int n_dim4 = N_DIM >> 2;
+    const int n0_4 = n0 >> 2;
+    for (int m0 = 0; m0 < M_DIM; m0 += 32) {{
+      float acc[4][4] = {{}};
+      for (int k0 = 0; k0 < K_DIM; k0 += kBK) {{
+#pragma unroll
+        for (int g = tid; g < kBK * 16; g += 128) {{
+          const int kr = g >> 4;
+          const int c4 = g & 15;
+          const int kk = k0 + kr;
+          if (kk < K_DIM) {{
+            const int64_t b_idx4 = (b * K_DIM + kk) * n_dim4 + n0_4 + c4;
+            if constexpr (B_LOWP) {{
+              const uint2 raw = __ldg(reinterpret_cast<const uint2*>(B_in) + b_idx4);
+              const float2 lo = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.x));
+              const float2 hi = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.y));
+              b_sm[kr][c4 * 4 + 0] = lo.x;
+              b_sm[kr][c4 * 4 + 1] = lo.y;
+              b_sm[kr][c4 * 4 + 2] = hi.x;
+              b_sm[kr][c4 * 4 + 3] = hi.y;
+            }} else {{
+              const float4 bv = __ldg(reinterpret_cast<const float4*>(B_in) + b_idx4);
+              b_sm[kr][c4 * 4 + 0] = bv.x;
+              b_sm[kr][c4 * 4 + 1] = bv.y;
+              b_sm[kr][c4 * 4 + 2] = bv.z;
+              b_sm[kr][c4 * 4 + 3] = bv.w;
+            }}
+          }} else {{
+            b_sm[kr][c4 * 4 + 0] = 0.0f;
+            b_sm[kr][c4 * 4 + 1] = 0.0f;
+            b_sm[kr][c4 * 4 + 2] = 0.0f;
+            b_sm[kr][c4 * 4 + 3] = 0.0f;
+          }}
+        }}
+#pragma unroll
+        for (int idx = tid; idx < 32 * kBK; idx += 128) {{
+          const int mr = idx >> 4;
+          const int kr = idx & 15;
+          const int mm = m0 + mr;
+          const int kk = k0 + kr;
+          a_sm[mr][kr] = (mm < M_DIM && kk < K_DIM) ? load_a(mm, kk) : 0.0f;
+        }}
+        __syncthreads();
+#pragma unroll
+        for (int kr = 0; kr < kBK; ++kr) {{
+          float ra[4], rb[4];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) ra[i] = a_sm[ty * 4 + i][kr];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) rb[j] = b_sm[kr][tx * 4 + j];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {{
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {{
+              acc[i][j] = fmaf(ra[i], rb[j], acc[i][j]);
+            }}
+          }}
+        }}
+        __syncthreads();
+      }}
+      store_tile(m0, acc);
+    }}
+  }}
+}}
+""",
+        )
 
     if uses_lowp_bcast_a_gemm:
         kernel_defs.insert(
