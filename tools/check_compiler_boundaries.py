@@ -192,9 +192,44 @@ def _check_markdown_policy() -> list[str]:
     return []
 
 
+def _check_core_no_mlip_imports() -> list[str]:
+    """Ensure core compiler packages and generic frontends never import ``mlip``."""
+    errors: list[str] = []
+    targets_to_scan: list[Path] = [
+        *sorted((PYTHON_ROOT / "generative_compiler" / "array_api").rglob("*.py")),
+        *sorted((PYTHON_ROOT / "generative_compiler" / "tensor").rglob("*.py")),
+        PYTHON_ROOT / "generative_compiler" / "torch_fx" / "backend.py",
+        PYTHON_ROOT / "generative_compiler" / "jax_jaxpr" / "lower.py",
+        PYTHON_ROOT / "generative_compiler" / "tf_graphdef" / "lower.py",
+    ]
+    for path in targets_to_scan:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        rel_py = path.relative_to(PYTHON_ROOT)
+        pkg_parts = rel_py.parent.parts
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                targets = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                targets = _resolve_import_from_targets(pkg_parts, node)
+            else:
+                continue
+            for target in targets:
+                if target == "generative_compiler.mlip" or target.startswith(
+                    "generative_compiler.mlip."
+                ):
+                    errors.append(
+                        f"{rel}:{node.lineno}: core compiler must not import {target!r}"
+                    )
+    return errors
+
+
 def main() -> int:
     errors = [
         *_check_common_imports(),
+        *_check_core_no_mlip_imports(),
         *_check_lightweight_import(),
         *_check_numpy_free_aot_codegen(),
         *_check_markdown_policy(),

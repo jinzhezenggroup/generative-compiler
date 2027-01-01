@@ -8,6 +8,9 @@ forces ``F = -dE/dR`` and derivative program construction.
 
 from __future__ import annotations
 
+import importlib
+import typing
+
 from .backend import (
     CoreAtenFxLowerer,
     accumulate_directional_training_gradients,
@@ -22,10 +25,24 @@ from .backend import (
     make_torch_compile_backend,
     torch_compile_backend,
 )
-from .mlip_export import (
-    trace_torch_edge_mlip,
-    unscript_e3nn_module,
-)
+
+if typing.TYPE_CHECKING:
+    from .mlip_export import (
+        trace_torch_edge_mlip,
+        unscript_e3nn_module,
+    )
+
+_LAZY_COMPAT_EXPORTS = frozenset({"trace_torch_edge_mlip", "unscript_e3nn_module"})
+
+
+def __getattr__(name: str) -> typing.Any:
+    if name in _LAZY_COMPAT_EXPORTS:
+        mod = importlib.import_module("generative_compiler.torch_fx.mlip_export")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "CoreAtenFxLowerer",

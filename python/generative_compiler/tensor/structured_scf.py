@@ -1,5 +1,11 @@
 """Bounded structured matrix regions using the existing scientific TensorIR.
 
+.. note::
+   The canonical owner of this quantum-chemistry module has migrated to
+   ``generativeqc_compiler.tensor.structured_scf`` in ``generativeqc``. This
+   copy is retained in ``generative-compiler`` for backwards compatibility
+   during the transition period.
+
 The AOT hashes identify templates; native bindings additionally retain resolved
 dimensions, context and scratch bounds. No method name selects a provider.
 """

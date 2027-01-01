@@ -1,4 +1,11 @@
-"""Gaussian occupied-count bindings for the shared weighted-Gram lowerer."""
+"""Gaussian occupied-count bindings for the shared weighted-Gram lowerer.
+
+.. note::
+   The canonical owner of this quantum-chemistry module has migrated to
+   ``generativeqc_compiler.tensor.scf_cuda`` in ``generativeqc``. This copy is
+   retained in ``generative-compiler`` for backwards compatibility during the
+   transition period.
+"""
 
 from .optimize import prepare_for_backend
 from .scf import density_program, weighted_density_program

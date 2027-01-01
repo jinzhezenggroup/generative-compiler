@@ -1,5 +1,11 @@
 """Resident density-fitting Coulomb algebra in the existing TensorIR.
 
+.. note::
+   The canonical owner of this quantum-chemistry module has migrated to
+   ``generativeqc_compiler.tensor.df_coulomb`` in ``generativeqc``. This copy
+   is retained in ``generative-compiler`` for backwards compatibility during
+   the transition period.
+
 The packed pair input is the caller's symmetric pair contraction: its density
 contains D(mu,nu)+D(nu,mu) off diagonal and D(mu,mu) on diagonal. Packing and
 scattering stay explicit in their existing owner; this program never changes

@@ -1,5 +1,11 @@
 """Direct JAX ``ClosedJaxpr`` -> TensorIR -> dynamic ``(N, E)`` MLIP AOT tracing bridge.
 
+.. note::
+   The canonical owner of this MLIP edge-graph adapter has migrated to
+   ``generativemd.compiler.jax_export`` in ``generativemd``. This module is
+   retained in ``generative-compiler`` for backwards compatibility during the
+   transition period.
+
 Compiles unmodified JAX / Flax / Haiku / Equinox / GRACE / JAX-MD edge-graph
 models into the exact same dynamic ``(N, E)``
 :class:`~generative_compiler.mlip.array_api_trace.TracedMlipProgram` and
