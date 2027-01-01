@@ -103,6 +103,7 @@ class OptimizationRule:
     controls: str
     related: tuple[str, ...] = ()
     scope: RuleScope = "general"
+    legacy_names: tuple[str, ...] = ()
 
     @property
     def module_path(self) -> str:
@@ -113,6 +114,23 @@ class OptimizationRule:
     def symbol_name(self) -> str:
         """Return the attribute/symbol name portion of :attr:`source`."""
         return self.source.split(":", 1)[1]
+
+
+@dataclass(frozen=True)
+class RuleRedirect:
+    """Ruff-style redirect from a consolidated/legacy rule code to its canonical rule.
+
+    Redirected codes and names remain permanently resolvable through
+    :func:`get_rule`, :func:`resolve_rule_code`, :func:`rules_for_pass`, and
+    generated Sphinx redirect pages so bookmarks, cross-references, and
+    provenance records never break when rules are consolidated.
+    """
+
+    code: str
+    name: str
+    target: str
+    reason: str
+    pass_name: str = ""
 
 
 RULE_CATEGORIES: tuple[RuleCategory, ...] = (
@@ -142,9 +160,10 @@ RULE_CATEGORIES: tuple[RuleCategory, ...] = (
         slug="affine-schedule",
         title="Affine Middle-End Scheduling Passes",
         description=(
-            "The seven composable PassManager stages in "
+            "Composable PassManager stages in "
             "``generative_compiler.tensor.affine_passes`` governing runtime-sized "
-            "FP64 affine TensorIR lowering across CUDA and CPU host emitters."
+            "FP64 affine TensorIR lowering across CUDA and CPU host emitters "
+            "(stage 1 CSE delegates directly to :ref:`OPT007 <rule-OPT007>`)."
         ),
     ),
     RuleCategory(
@@ -242,36 +261,6 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         related=("OPT007", "OPT010", "ALG009"),
     ),
     OptimizationRule(
-        code="OPT002",
-        name="identity-transpose-elimination",
-        category="OPT",
-        pass_name="identity_transposes",
-        semantics="bit-exact",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.optimize:rewrite",
-        summary="Remove trivial identity axis permutations ``transpose(x, (0, 1, ...))``.",
-        what_it_does=(
-            "Replaces any ``transpose`` node whose ``axes`` attribute equals "
-            "``(0, 1, ..., rank - 1)`` directly with its input operand."
-        ),
-        why_it_helps=(
-            "Avoids redundant view nodes and spurious copy steps, and exposes "
-            "underlying producers directly to downstream CSE and contraction rules."
-        ),
-        safety_and_invariants=(
-            "An identity permutation preserves shape, index domains, values, and "
-            "IEEE-754 bit patterns identically."
-        ),
-        example_before="y = transpose(x, (0, 1, 2))",
-        example_after="y = x",
-        controls=(
-            "Enabled by default in ``optimize()``. Disable for bisection with "
-            "``disabled_passes=('identity_transposes',)``."
-        ),
-        related=("OPT003", "ALG001"),
-    ),
-    OptimizationRule(
         code="OPT003",
         name="view-canonicalization",
         category="OPT",
@@ -280,14 +269,14 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         default_policy="default",
         backends=("all",),
         source="generative_compiler.tensor.optimize:_canonicalize_view",
-        summary="Collapse representation-only chains across views, casts, concats, and unary einsums.",
+        summary="Collapse representation-only chains across views, identity transposes, casts, concats, and unary einsums.",
         what_it_does=(
             "Simplifies pure data-movement and representation chains without "
             "changing any arithmetic evaluation order:\n\n"
+            "- Removes trivial identity ``transpose(x, (0, 1, ...))`` permutations (formerly ``OPT002``) and composes consecutive ``transpose`` nodes (cancelling inverses to identity).\n"
             "- Flattens nested ``concat`` nodes along the same axis (within ``MAX_CONCAT_INPUTS``).\n"
             "- Lowers unit-coefficient unary ``einsum`` with distinct input/output labels to identity or ``transpose``.\n"
             "- Removes no-op ``cast`` (same dtype), nested or identity ``reshape``, duplicate ``stop_gradient``, and double ``logical_not``.\n"
-            "- Composes consecutive ``transpose`` nodes (cancelling inverses to identity).\n"
             "- Folds ``transpose(broadcast(x))`` and un-sliced ``slice(broadcast(x))`` directly into a single ``broadcast``.\n"
             "- Composes nested ``slice``, ``gather`` (same axis), and ``broadcast`` chains, and removes full-range slices, identity gathers, and identity broadcasts."
         ),
@@ -302,16 +291,17 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "declared ``TensorSpec.symmetries`` and index domains before rewriting."
         ),
         example_before=(
-            "t1 = transpose(x, (1, 0))\n"
+            "t0 = transpose(x, (0, 1))\n"
+            "t1 = transpose(t0, (1, 0))\n"
             "t2 = transpose(t1, (1, 0))\n"
             "y = cast(reshape(t2, x.spec.indices), x.spec.dtype)"
         ),
         example_after="y = x",
         controls=(
             "Enabled by default in ``optimize()``. Disable for bisection with "
-            "``disabled_passes=('view_canonicalization',)``."
+            "``disabled_passes=('view_canonicalization', 'identity_transposes')``."
         ),
-        related=("OPT002", "OPT006", "FUS002"),
+        related=("OPT006", "ALG001", "FUS002"),
     ),
     OptimizationRule(
         code="OPT004",
@@ -322,66 +312,45 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         default_policy="default",
         backends=("all",),
         source="generative_compiler.tensor.optimize:_canonicalize_algebra",
-        summary="Eliminate IEEE-safe multiplicative and divisive unit identities.",
+        summary="Eliminate IEEE-safe unit identities and strength-reduce exact power-of-two divisions.",
         what_it_does=(
-            "Rewrites ``1 * x`` -> ``x``, ``x * 1`` -> ``x``, and ``x / 1`` -> ``x`` "
-            "when the constant operand is a uniform scalar constant (or broadcast "
-            "of a uniform constant) equal to exact rational ``1`` and the value "
-            "specification matches."
+            "Applies two bit-exact algebraic rewrites inside "
+            "``algebraic_canonicalization``:\n\n"
+            "1. **Unit-identity elimination**: rewrites ``1 * x`` -> ``x``, "
+            "``x * 1`` -> ``x``, and ``x / 1`` -> ``x`` when the constant "
+            "operand is a uniform scalar constant equal to exact rational ``1`` "
+            "with matching value specification.\n"
+            "2. **Exact power-of-two reciprocal** (formerly ``OPT005``): "
+            "strength-reduces ``divide(x, c)`` into ``multiply(x, 1 / c)`` "
+            "whenever ``c`` is a uniform exact rational constant ``+/- 2^k`` "
+            "where both ``c`` and ``1 / c`` are normal numbers in the node's "
+            "IEEE-754 dtype (``|k| <= 125`` for ``float32``, ``|k| <= 1021`` "
+            "for ``float64``)."
         ),
         why_it_helps=(
-            "Removes unit-scale multiplications and divisions frequently emitted "
-            "by generic AD rules and frontend broadcast helpers without losing "
-            "IEEE-754 signed-zero or NaN semantics."
+            "Removes unit-scale multiplications/divisions from AD and frontend "
+            "helpers and replaces high-latency hardware floating-point division "
+            "by powers of two with a single-cycle multiply while staying 100% "
+            "bit-identical."
         ),
         safety_and_invariants=(
-            "Only removes multiplicative/divisive ``1`` when ``_same_value_type`` "
-            "confirms matching dtype, shape, index domains, and symmetries. "
-            "Deliberately does NOT unwrap ``add(1 * x)`` -> ``x`` because "
-            "TensorIR seeded accumulation defines ``0.0 + 1.0 * (-0.0) == +0.0``."
+            "Unit removal requires ``_same_value_type`` and deliberately does "
+            "NOT unwrap ``add(1 * x)`` -> ``x`` (because seeded accumulation "
+            "defines ``0.0 + 1.0 * (-0.0) == +0.0``). Power-of-two reciprocals "
+            "shift only the binary exponent with zero mantissa rounding across "
+            "finite values, subnormals, signed zeros, infinities, and NaNs; "
+            "non-power-of-two divisors (such as ``3`` or ``10``) are never rewritten."
         ),
-        example_before="y = divide(multiply(x, const_one), const_one)",
-        example_after="y = x",
+        example_before=(
+            "a = divide(multiply(x, const_one), const_one)\n"
+            "b = divide(x, constant(4))   # x / 4.0"
+        ),
+        example_after=("a = x\nb = multiply(x, constant(Fraction(1, 4)))  # x * 0.25"),
         controls=(
             "Enabled by default in ``optimize()``. Disable for bisection with "
             "``disabled_passes=('algebraic_canonicalization',)``."
         ),
-        related=("OPT005", "OPT008"),
-    ),
-    OptimizationRule(
-        code="OPT005",
-        name="exact-pow2-reciprocal",
-        category="OPT",
-        pass_name="algebraic_canonicalization",
-        semantics="bit-exact",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.optimize:_exact_pow2_reciprocal",
-        summary="Strength-reduce division by an exact normal power of two into multiplication.",
-        what_it_does=(
-            "Rewrites ``divide(x, c)`` into ``multiply(x, 1 / c)`` whenever ``c`` "
-            "is a uniform exact rational constant of the form ``+/- 2^k`` such "
-            "that both ``c`` and ``1 / c`` are normal numbers in the node's "
-            "IEEE-754 dtype (``|k| <= 125`` for ``float32``, ``|k| <= 1021`` for ``float64``)."
-        ),
-        why_it_helps=(
-            "Replaces expensive hardware floating-point division (high latency, "
-            "low throughput on both CPU and GPU) with a single-cycle multiply "
-            "while remaining 100% bit-identical."
-        ),
-        safety_and_invariants=(
-            "Multiplying by ``+/- 2^-k`` only shifts the binary exponent with "
-            "zero mantissa rounding, so ``x / c == x * (1 / c)`` is bit-exact "
-            "across finite values, subnormals, signed zeros, infinities, and NaNs. "
-            "Non-power-of-two divisors (such as ``3`` or ``10``) are never rewritten."
-        ),
-        example_before="y = divide(x, constant(4))   # x / 4.0",
-        example_after="y = multiply(x, constant(Fraction(1, 4)))  # x * 0.25",
-        controls=(
-            "Enabled by default inside ``algebraic_canonicalization``. Disable "
-            "with ``disabled_passes=('algebraic_canonicalization',)``."
-        ),
-        related=("OPT004", "LOW002"),
+        related=("OPT008", "LOW002"),
     ),
     OptimizationRule(
         code="OPT006",
@@ -454,11 +423,13 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         example_before=("u = multiply(a, b)\nv = multiply(a, b)\nout = add(u, v)"),
         example_after=("u = multiply(a, b)\nout = add(u, u)"),
         controls=(
-            "Enabled by default in ``optimize()``. Inspect statistics in "
-            "``prog.provenance['optimizer_diagnostics']['value_numbering']``; "
+            "Enabled by default in ``optimize()`` (and delegated directly by "
+            "``plan_affine_schedule`` stage 1 ``cse_and_canonicalize``, formerly "
+            "``AFF001``, when ``AffineSchedulePolicy(cse=True)``). Inspect "
+            "statistics in ``prog.provenance['optimizer_diagnostics']['value_numbering']``; "
             "bisect with ``disabled_passes=('exact_cse', 'post_fold_exact_cse')``."
         ),
-        related=("OPT001", "OPT006", "OPT009", "AFF001"),
+        related=("OPT001", "OPT006", "OPT009", "AFF002"),
     ),
     OptimizationRule(
         code="OPT008",
@@ -609,7 +580,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "or ``reassociate_contractions=True``, and enabled by default in "
             "``prepare_for_backend`` unless ``preserve_reduction_order=True``."
         ),
-        related=("OPT002", "OPT006", "ALG002"),
+        related=("OPT003", "OPT006", "ALG002"),
     ),
     OptimizationRule(
         code="ALG002",
@@ -978,43 +949,6 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
     # AFF: Affine Middle-End Scheduling Passes
     # ------------------------------------------------------------------
     OptimizationRule(
-        code="AFF001",
-        name="affine-cse-and-canonicalize",
-        category="AFF",
-        pass_name="cse_and_canonicalize",
-        semantics="bit-exact",
-        default_policy="opt-in",
-        backends=("cpu", "cuda"),
-        source="generative_compiler.tensor.affine_passes:_pass_cse_and_canonicalize",
-        summary="Exact value-numbering CSE on affine TensorIR preserving AD primal definitions.",
-        what_it_does=(
-            "Stage 1 of ``plan_affine_schedule``: when ``policy.cse=True``, runs "
-            "exact CSE on the affine program before ordering, tiling, fusion, "
-            "and arena planning while keeping AD primal ``Program.definitions`` "
-            "and FP64 summation order intact."
-        ),
-        why_it_helps=(
-            "Eliminates duplicated affine intermediates before downstream fusion "
-            "and arena allocation, reducing both arithmetic and memory slots."
-        ),
-        safety_and_invariants=(
-            "Preserves exact FP64 summation order and never drops retained primal "
-            "definitions needed for AD replay."
-        ),
-        example_before="policy = AffineSchedulePolicy(cse=False)",
-        example_after=(
-            "schedule = plan_affine_schedule(\n"
-            "    prog, name='fock', extents=extents, policy=AFFINE_STANDARD_CUDA_POLICY\n"
-            ")"
-        ),
-        controls=(
-            "Enabled by ``AffineSchedulePolicy(cse=True)`` (included in "
-            "``AFFINE_STANDARD_CUDA_POLICY`` and ``AFFINE_STANDARD_HOST_POLICY``). "
-            "Bisect via ``disabled_passes=('cse_and_canonicalize',)``."
-        ),
-        related=("OPT007", "AFF002"),
-    ),
-    OptimizationRule(
         code="AFF002",
         name="affine-order-and-validate",
         category="AFF",
@@ -1046,7 +980,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "Mandatory stage in ``plan_affine_schedule``; configure priority "
             "roots with ``first_outputs=(...)``."
         ),
-        related=("AFF001", "AFF003", "AFF007"),
+        related=("OPT007", "AFF003", "AFF007"),
     ),
     OptimizationRule(
         code="AFF003",
@@ -1415,34 +1349,49 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
     ),
     OptimizationRule(
         code="FUS005",
-        name="factorized-csr-edge-fusion",
+        name="csr-edge-scatter-fusion",
         category="FUS",
         pass_name="factorized_csr_edge_fusion",
         semantics="schedule",
         default_policy="backend-default",
         backends=("cuda",),
         source="generative_compiler.tensor.cuda_dynamic_edge_fusion:match_factorized_csr_edge_regions",
-        summary="Fuse factorized CSR spline-affine-directional edge forward/backward regions into warp kernels.",
+        summary="Fuse CSR edge-scatter forward/backward subgraphs (factorized, bilinear-spline, inline-edge, and E-axis demat) into zero/low-HBM CUDA kernels.",
         what_it_does=(
-            "Detects dynamic ``E -> N`` ``runtime_indexed_scatter_add`` forward "
-            "regions (``cubic_spline_1d`` on edge distance + 2D pair-table "
-            "``runtime_indexed_select`` + directional basis) and their reverse-mode "
-            "AD ``N -> E`` backward regions, lowering them to warp-cooperative "
-            "``EdgeWidth=8`` kernels with coalesced ``float4`` spline loads, "
-            "distributive per-source-type register slotting, and 64-bit "
-            "fixed-point atomic force scatter."
+            "Unifies the dynamic CUDA ``E -> N`` / ``N -> E`` CSR edge-fusion "
+            "ladder controlled by ``enable_csr_edge_fusion=True``:\n\n"
+            "1. **Factorized CSR edge fusion**: detects ``cubic_spline_1d`` + "
+            "2D pair-table ``runtime_indexed_select`` + directional basis "
+            "scatter/gather regions and lowers them to warp-cooperative "
+            "``EdgeWidth=8`` kernels with coalesced ``float4`` spline loads and "
+            "64-bit fixed-point atomic force scatter.\n"
+            "2. **Bilinear-spline scatter fusion** (formerly ``FUS006``): "
+            "matches general ``R_spline(x[e], l_map[m], c) * H_table[h_idx[e], c] * B[e, m]`` "
+            "forward/backward scatter regions across equivariant and descriptor "
+            "message-passing topologies, with automatic unsorted fallback.\n"
+            "3. **BSS inline zero-HBM edge CSR** (formerly ``FUS007``): when a "
+            "single pure ``E``-axis BSS region matches, inlines the entire edge "
+            "forward/backward DAG directly into two sub-warp CSR kernels with "
+            "zero ``E``-axis dynamic HBM buffers and compile-time per-degree "
+            "cutoff skipping.\n"
+            "4. **General E-axis dematerialization & edge-GEMM CSR**: handles "
+            "remaining non-BSS edge-update + scatter graphs and fused small "
+            "static-weight per-edge GEMM + CSR reductions."
         ),
         why_it_helps=(
-            "Eliminates multi-gigabyte ``[E, C]`` edge-feature and edge-gradient "
-            "HBM materializations in graph-structured MLIPs and cuts kernel launch "
-            "overhead dramatically."
+            "Eliminates multi-gigabyte ``[E, M, C]`` edge-feature and "
+            "edge-gradient HBM materializations in graph-structured workloads, "
+            "unlocking persistent CUDA Graph replay and dramatically cutting "
+            "kernel launch overhead."
         ),
         safety_and_invariants=(
-            "Validates structural equivalence of the matched ``E``-axis sub-DAG "
-            "before absorbing steps; uses deterministic 64-bit fixed-point atomic "
-            "accumulation for source forces and FP64 accumulation for virials."
+            "Each matcher validates exact structural equivalence and fails "
+            "closed onto standard TensorIR lowering on unrelated graphs. Uses "
+            "deterministic 64-bit fixed-point atomic accumulation for source "
+            "forces, FP64 accumulation for virials, and verified static spline "
+            "coefficients for cutoff shortcuts."
         ),
-        example_before="# Materialize [E, M, C] messages and [E, M, C] cotangents in HBM",
+        example_before="# Materialize [E, M, C] edge messages and [E, M, C] cotangents in HBM",
         example_after=(
             "compile_dynamic_program(\n"
             "    prog, backend='cuda', enable_csr_edge_fusion=True\n"
@@ -1452,83 +1401,9 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "Enabled by default in ``compile_dynamic_program(..., backend='cuda')``; "
             "toggle via ``enable_csr_edge_fusion=True/False``."
         ),
-        related=("FUS004", "FUS006", "FUS007"),
+        related=("FUS004", "FUS008"),
         scope="domain-pattern",
-    ),
-    OptimizationRule(
-        code="FUS006",
-        name="bilinear-spline-scatter-fusion",
-        category="FUS",
-        pass_name="bilinear_spline_scatter_fusion",
-        semantics="schedule",
-        default_policy="backend-default",
-        backends=("cuda",),
-        source="generative_compiler.tensor.cuda_dynamic_bilinear_scatter:match_bilinear_spline_scatter_regions",
-        summary="Fuse general ``R_spline * H_table * B`` bilinear-spline edge scatter/gather regions.",
-        what_it_does=(
-            "Detects forward ``runtime_indexed_scatter_add`` regions of the "
-            "general factorized form "
-            "``Acc[dst[e], m, c] += R_spline(x[e], l_map[m], c) * H_table[h_idx[e], c] * B[e, m]`` "
-            "together with their reverse-mode AD backward sub-DAG producing "
-            "``(dx, dB, dH_table)``, lowering both to register-resident CSR "
-            "(or unsorted edge-parallel fallback) CUDA kernels."
-        ),
-        why_it_helps=(
-            "Applies generically across equivariant and descriptor MLIPs "
-            "(MACE, NequIP, SevenNet, Allegro, DeePMD SeA, PaiNN) without "
-            "materializing ``(E, L, C)`` spline outputs or ``(E, M, C)`` messages."
-        ),
-        safety_and_invariants=(
-            "Supports optional ``H_table`` and ``l_map`` factors and cleanly "
-            "falls back to zero-HBM edge-parallel kernels when CSR ``row_ptr`` "
-            "is unavailable."
-        ),
-        example_before="# Separate cubic_spline_1d -> mul -> mul -> runtime_indexed_scatter_add",
-        example_after="# Single register-resident forward CSR kernel + fused backward kernel",
-        controls=(
-            "Enabled automatically under ``enable_csr_edge_fusion=True`` in the "
-            "dynamic CUDA emitter."
-        ),
-        related=("FUS005", "FUS007"),
-        scope="domain-pattern",
-    ),
-    OptimizationRule(
-        code="FUS007",
-        name="bss-inline-edge-csr-fusion",
-        category="FUS",
-        pass_name="bss_inline_edge_csr_fusion",
-        semantics="schedule",
-        default_policy="backend-default",
-        backends=("cuda",),
-        source="generative_compiler.tensor.cuda_dynamic_bss_inline_edge:match_bss_inline_edge_csr",
-        summary="Absorb entire pure ``E``-axis forward/backward subgraphs into two zero-edge-HBM CSR kernels.",
-        what_it_does=(
-            "When a single ``BilinearSplineScatter`` region has pure per-edge "
-            "scalar inputs ``(x[e], B[e, M])`` and reverse-AD consumer "
-            "``(dx[e], dB[e, M]) -> edge_grad[e, 3]``, inlines the entire "
-            "``E``-axis forward and backward DAG into ``bss_0_inline_fwd_csr`` "
-            "and ``bss_0_inline_bwd_csr`` with compile-time spline-table "
-            "inspection for per-degree cutoff skipping."
-        ),
-        why_it_helps=(
-            "Eliminates ALL ``E``-axis dynamic HBM buffers (zero edge allocation, "
-            "zero ``fill_generic_edges``, zero ``scatter_edge_grad``), enabling "
-            "persistent whole-step CUDA Graph replay and automatic radial-only "
-            "edge skipping when angular cutoff < radial cutoff."
-        ),
-        safety_and_invariants=(
-            "Admits only verified ``_PURE_EDGE_OPS`` inside the absorbed edge "
-            "DAG and verifies every spline-table cutoff/zero-channel shortcut "
-            "from the exact static spline coefficients."
-        ),
-        example_before="# Materialize edge_vec, r, x, B, dx, dB, edge_grad in HBM",
-        example_after="# Zero E-axis buffers; 2 sub-warp CSR kernels read positions directly",
-        controls=(
-            "Activated automatically when ``enable_csr_edge_fusion=True`` and a "
-            "single pure-edge BSS region matches."
-        ),
-        related=("FUS005", "FUS006"),
-        scope="domain-pattern",
+        legacy_names=("factorized-csr-edge-fusion",),
     ),
     OptimizationRule(
         code="FUS008",
@@ -1905,7 +1780,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "Applied automatically by C++, CUDA, and WebGPU emitters via "
             "``emit_rational_power_statements``."
         ),
-        related=("OPT005",),
+        related=("OPT004",),
     ),
     OptimizationRule(
         code="LOW003",
@@ -2107,158 +1982,99 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
     # ------------------------------------------------------------------
     OptimizationRule(
         code="SAD001",
-        name="logsumexp-softmax-derivative",
+        name="composite-special-derivatives",
         category="SAD",
         pass_name="recognize_special_derivatives",
         semantics="algebraic",
         default_policy="default",
         backends=("all",),
         source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize LogSumExp and emit overflow-free ``exp(x - lse)`` softmax derivatives.",
+        summary="Recognize smooth composite patterns (LogSumExp, Softplus, Sigmoid, SiLU, LogAddExp, x*log(x), x^T A x, p/sum(p)) and emit overflow-free primal-reusing derivatives.",
         what_it_does=(
-            "Detects unshifted ``log(reduce_sum(exp(x), axes))`` and max-shifted "
-            "``m + log(reduce_sum(exp(x - m), axes))`` subgraphs and replaces "
-            "naive chain-rule differentiation with the exact primal-reusing "
-            "softmax factor ``exp(x - broadcast(lse))``."
+            "Scans the TensorIR DAG in reverse topological order and replaces "
+            "naive chain-rule differentiation on eight branchless, infinite-"
+            "order smooth composite families with overflow-free, primal-reusing "
+            "closed-form JVP/VJP graphs:\n\n"
+            "- **LogSumExp** (``SAD001``): ``log(sum(exp(x)))`` (shifted or unshifted) -> ``exp(x - lse)``.\n"
+            "- **Softplus** (formerly ``SAD002``): ``log(1 + exp(x))`` -> ``1 - exp(-y)``.\n"
+            "- **Sigmoid** (formerly ``SAD003``): ``1 / (1 + exp(-x))`` -> ``y * (1 - y)``.\n"
+            "- **SiLU / Swish** (formerly ``SAD004``): ``x * sigmoid(x)`` or ``x / (1 + exp(-x))`` -> ``s * (1 + x * (1 - s))``.\n"
+            "- **LogAddExp** (formerly ``SAD006``): ``log(exp(x) + exp(y))`` (shifted or unshifted) -> ``exp(x - z)``, ``exp(y - z)``.\n"
+            "- **Entropy** (formerly ``SAD009``): ``x * log(x)`` -> ``log(x) + 1``.\n"
+            "- **Symmetric quadratic form** (formerly ``SAD010``): ``c * x^T A x`` with declared ``Symmetry((1, 0), +1)`` -> ``2 * c * (A @ x)``.\n"
+            "- **Normalized weights / partition of unity** (formerly ``SAD013``): ``w = p / sum(p)`` -> ``(bar - sum(w * bar)) / sum(p)``."
         ),
         why_it_helps=(
-            "Eliminates overflow in ``exp(x) / sum(exp(x))``, removes redundant "
-            "divisions, avoids differentiating through the cancelled ``max`` "
-            "shift ``m``, and composes smoothly to higher-order derivatives."
+            "Eliminates ``inf / inf = NaN`` overflows (LogSumExp, Softplus, "
+            "LogAddExp, Sigmoid) and ``S^2`` denominator overflows (normalized "
+            "weights), halves matrix-vector contractions on symmetric quadratic "
+            "forms, avoids differentiating through cancelled ``max`` shifts, and "
+            "reuses primal outputs directly in higher-order AD."
         ),
         safety_and_invariants=(
-            "100% branchless (zero ``where`` nodes) and exact across all finite "
-            "inputs; preserves keepdims reshapes."
+            "Every pattern in this family is 100% branchless (zero ``where`` "
+            "nodes), exact across all finite inputs in its domain, and "
+            "composable to arbitrary higher order. Outer composite patterns "
+            "(such as ``silu``) take priority over inner sub-patterns "
+            "(``sigmoid``) without double counting external consumers; "
+            "symmetric quadratic forms use only declared ``TensorSpec.symmetries``."
         ),
-        example_before="y = log(reduce_sum(exp(x), (0,)))   # naive AD computes exp(x) / sum(exp(x))",
-        example_after="dy = reduce_sum(exp(x - y) * dx, (0,))   # overflow-free, division-free",
+        example_before=(
+            "y = log(reduce_sum(exp(x), (0,)))   # naive AD computes exp(x) / sum(exp(x))\n"
+            "w = p / broadcast(reduce_sum(p, (0,)), p.spec.indices, ())"
+        ),
+        example_after=(
+            "dy = reduce_sum(exp(x - y) * dx, (0,))   # overflow-free, division-free\n"
+            "bar_p = (bar_w - sum(w * bar_w)) / sum(p)"
+        ),
         controls=(
             "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
+            "(``recognize_special_derivatives=True``). Individual sub-pattern "
+            "codes (``SAD001``–``SAD013``) are still recorded in AD provenance."
         ),
-        related=("SAD002", "SAD006"),
-    ),
-    OptimizationRule(
-        code="SAD002",
-        name="softplus-sigmoid-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize Softplus ``log(1 + exp(x))`` and emit overflow-free ``1 - exp(-y)`` sigmoid derivative.",
-        what_it_does=(
-            "Detects ``log(1 + exp(x))`` (either operand order) and replaces "
-            "naive ``exp(x) / (1 + exp(x))`` differentiation with the "
-            "primal-reusing, overflow-free formula ``1 - exp(-y)``."
-        ),
-        why_it_helps=(
-            "Prevents ``inf / inf = NaN`` overflow for large positive ``x`` "
-            "while remaining branchless and infinitely differentiable."
-        ),
-        safety_and_invariants=(
-            "Because ``y = log(1 + exp(x)) >= 0``, ``-y <= 0`` so ``exp(-y)`` "
-            "always lies in ``(0, 1]`` with zero overflow."
-        ),
-        example_before="y = log(1 + exp(x))   # naive AD overflows for large x",
-        example_after="dy = (1 - exp(-y)) * dx   # exact sigmoid without overflow or divide",
-        controls=(
-            "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
-        ),
-        related=("SAD001", "SAD003"),
-    ),
-    OptimizationRule(
-        code="SAD003",
-        name="sigmoid-primal-reuse-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize Sigmoid ``1 / (1 + exp(-x))`` and reuse primal ``y * (1 - y)``.",
-        what_it_does=(
-            "Detects ``1 / (1 + exp(-x))`` and emits the closed-form derivative "
-            "``y * (1 - y)`` directly from the primal output ``y``."
-        ),
-        why_it_helps=(
-            "Eliminates redundant ``exp(-x)`` and squared division in backward "
-            "and prevents overflow for large negative ``x``."
-        ),
-        safety_and_invariants=(
-            "Branchless, exact, and directly composable to arbitrary higher order."
-        ),
-        example_before="y = 1 / (1 + exp(-x))   # naive AD re-evaluates exp(-x) / (1 + exp(-x))^2",
-        example_after="dy = y * (1 - y) * dx",
-        controls=(
-            "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
-        ),
-        related=("SAD002", "SAD004"),
-    ),
-    OptimizationRule(
-        code="SAD004",
-        name="silu-primal-reuse-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize SiLU / Swish ``x * sigmoid(x)`` and emit ``s * (1 + x * (1 - s))``.",
-        what_it_does=(
-            "Detects both ``x / (1 + exp(-x))`` and ``x * sigmoid(x)`` and "
-            "emits the simplified derivative ``s * (1 + x * (1 - s))`` reusing "
-            "``s = sigmoid(x)``."
-        ),
-        why_it_helps=(
-            "Avoids duplicate exponentials and squared divisions in neural "
-            "network activations (such as MLIP SiLU MLPs) while staying smooth "
-            "for higher-order differentiable training."
-        ),
-        safety_and_invariants=(
-            "Branchless and exact across all finite inputs; respects external "
-            "consumers of intermediate ``sigmoid(x)`` nodes without double counting."
-        ),
-        example_before="y = x / (1 + exp(-x))",
-        example_after="dy = s * (1 + x * (1 - s)) * dx   # where s = sigmoid(x)",
-        controls=(
-            "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
-        ),
-        related=("SAD003", "FUS008"),
+        related=("SAD005", "SAD011", "ALG001", "FUS008"),
+        legacy_names=("logsumexp-softmax-derivative",),
     ),
     OptimizationRule(
         code="SAD005",
-        name="safe-euclidean-norm-derivative",
+        name="singularity-guarded-derivatives",
         category="SAD",
         pass_name="recognize_special_derivatives",
         semantics="algebraic",
         default_policy="opt-in",
         backends=("all",),
         source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Guard ``sqrt(sum(x^2))`` and ``sqrt(x^2)`` derivatives against ``0 / 0`` at zero.",
+        summary="Emit zero-safe guarded derivatives for removable singularities (Euclidean norm, ``sin(x)/x``, ``(exp(x)-1)/x``).",
         what_it_does=(
-            "Detects Euclidean norm subgraphs ``sqrt(reduce_sum(x * x, axes))`` "
-            "and ``sqrt(x * x)`` and emits a zero-safe guarded derivative "
-            "``where(norm > 0, x / safe_norm, 0)`` with a guaranteed nonzero "
-            "denominator inside the division branch."
+            "Detects three classic removable-singularity subgraphs and replaces "
+            "singular ``0 / 0`` quotient derivatives near zero with safe "
+            "``where``-guarded formulas using guaranteed nonzero denominators:\n\n"
+            "- **Euclidean norm** (``SAD005``): ``sqrt(sum(x^2))`` and ``sqrt(x^2)`` "
+            "-> ``where(r > 0, x / where(r > 0, r, 1), 0)``.\n"
+            "- **Sinc** (formerly ``SAD007``): ``sin(x) / x`` -> Taylor "
+            "``-x / 3 + x^3 / 30`` for ``|x| < eps``, exact "
+            "``(x * cos(x) - sin(x)) / x^2`` elsewhere.\n"
+            "- **expm1 / x** (formerly ``SAD008``): ``(exp(x) - 1) / x`` -> "
+            "Taylor ``1/2 + x/3 + x^2/8 + x^3/30`` for ``|x| < eps``, exact "
+            "``((x - 1) * exp(x) + 1) / x^2`` elsewhere."
         ),
         why_it_helps=(
-            "Prevents ``ZeroDivisionError`` / ``0 / 0 = NaN`` when differentiating "
-            "norms or distances at zero vectors while remaining exact for all "
-            "nonzero vectors."
+            "Prevents ``ZeroDivisionError`` and ``0 / 0 = NaN`` at zero vectors "
+            "or zero coordinates while delivering machine-accurate 1st- and "
+            "2nd-order derivatives through ``x = 0``."
         ),
         safety_and_invariants=(
             "Automatically enabled when ``allow_comparison_where=True`` or "
             "``allow_higher_order_where=True`` (``guard_singularities=None``); "
             "stays off under strict smooth AD (``allow_comparison_where=False``) "
-            "so higher-order differentiation never unexpectedly encounters "
-            "comparison-derived ``where`` nodes."
+            "so higher-order smooth differentiation never unexpectedly "
+            "encounters comparison-derived ``where`` nodes. Every outer division "
+            "uses a safe nonzero denominator so eager evaluation never traps."
         ),
-        example_before="r = sqrt(reduce_sum(x * x, (0,)))   # naive AD divides by 0 at x == 0",
+        example_before=(
+            "r = sqrt(reduce_sum(x * x, (0,)))   # naive AD divides by 0 at x == 0\n"
+            "s = divide(sin(x), x)                # naive AD fails with 0 / 0 at x == 0"
+        ),
         example_after=(
             "linearize(prog, ('x',), guard_singularities=True)\n"
             "# Or automatically active when allow_comparison_where=True"
@@ -2269,176 +2085,8 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "``guard_singularities=True`` / ``False`` in ``linearize`` or "
             "``transpose_program``."
         ),
-        related=("SAD007", "SAD008"),
-    ),
-    OptimizationRule(
-        code="SAD006",
-        name="logaddexp-softmax-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize ``logaddexp(x, y)`` and emit overflow-free ``exp(x - z)`` / ``exp(y - z)``.",
-        what_it_does=(
-            "Detects both unshifted ``log(exp(x) + exp(y))`` and max-shifted "
-            "``m + log(exp(x - m) + exp(y - m))`` (as emitted by Array API "
-            "``logaddexp``) and emits exact derivatives ``exp(x - z)`` and "
-            "``exp(y - z)`` reusing primal ``z``."
-        ),
-        why_it_helps=(
-            "Avoids differentiating through the cancelled ``maximum`` shift ``m``, "
-            "eliminates overflow and division, and enables smooth higher-order "
-            "AD on ``xp.logaddexp`` without requiring comparison-where opt-in."
-        ),
-        safety_and_invariants=("100% branchless and exact for all finite inputs."),
-        example_before="z = xp.logaddexp(x, y)",
-        example_after="dz = exp(x - z) * dx + exp(y - z) * dy",
-        controls=(
-            "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
-        ),
-        related=("SAD001", "SAD002"),
-    ),
-    OptimizationRule(
-        code="SAD007",
-        name="sinc-removable-singularity-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="opt-in",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize ``sin(x) / x`` and emit a smooth Taylor-guarded derivative through ``x = 0``.",
-        what_it_does=(
-            "Detects ``divide(sin(x), x)`` and replaces the singular ``0 / 0`` "
-            "quotient derivative near ``x = 0`` with the smooth Taylor expansion "
-            "``-x / 3 + x^3 / 30`` inside ``|x| < eps`` and "
-            "``(x * cos(x) - sin(x)) / x^2`` elsewhere."
-        ),
-        why_it_helps=(
-            "Yields finite, machine-accurate 1st- and 2nd-order derivatives "
-            "through ``x = 0`` (``f'(0) = 0``, ``f''(0) = -1/3``) instead of NaN."
-        ),
-        safety_and_invariants=(
-            "Auto-enabled when ``allow_comparison_where=True`` or "
-            "``allow_higher_order_where=True`` (``guard_singularities=None``); "
-            "uses a safe nonzero denominator in the outer branch so eager "
-            "evaluation never divides by zero."
-        ),
-        example_before="y = divide(sin(x), x)   # naive AD fails with 0 / 0 at x == 0",
-        example_after=(
-            "linearize(prog, ('x',), guard_singularities=True)\n"
-            "# Smooth Taylor branch near 0 -> f'(0) = 0, f''(0) = -1/3"
-        ),
-        controls=(
-            "Auto-enabled when ``allow_comparison_where=True`` or "
-            "``allow_higher_order_where=True``; explicitly force on/off via "
-            "``guard_singularities=True`` / ``False`` in ``linearize`` or "
-            "``transpose_program``."
-        ),
-        related=("SAD005", "SAD008"),
-    ),
-    OptimizationRule(
-        code="SAD008",
-        name="expm1-over-x-removable-singularity-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="opt-in",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize ``(exp(x) - 1) / x`` and emit a smooth Taylor-guarded derivative through ``x = 0``.",
-        what_it_does=(
-            "Detects ``divide(exp(x) - 1, x)`` and replaces the singular quotient "
-            "derivative near ``x = 0`` with ``1/2 + x/3 + x^2/8 + x^3/30`` inside "
-            "``|x| < eps`` and ``((x - 1) * exp(x) + 1) / x^2`` elsewhere."
-        ),
-        why_it_helps=(
-            "Produces finite, machine-accurate 1st- and 2nd-order derivatives "
-            "through ``x = 0`` (``f'(0) = 1/2``, ``f''(0) = 1/3``) without cancellation."
-        ),
-        safety_and_invariants=(
-            "Auto-enabled when ``allow_comparison_where=True`` or "
-            "``allow_higher_order_where=True`` (``guard_singularities=None``); "
-            "safe nonzero denominator prevents eager division-by-zero traps."
-        ),
-        example_before="y = divide(add(exp(x), -1), x)   # naive AD fails at x == 0",
-        example_after=(
-            "linearize(prog, ('x',), guard_singularities=True)\n"
-            "# Smooth Taylor branch near 0 -> f'(0) = 1/2, f''(0) = 1/3"
-        ),
-        controls=(
-            "Auto-enabled when ``allow_comparison_where=True`` or "
-            "``allow_higher_order_where=True``; explicitly force on/off via "
-            "``guard_singularities=True`` / ``False`` in ``linearize`` or "
-            "``transpose_program``."
-        ),
-        related=("SAD005", "SAD007"),
-    ),
-    OptimizationRule(
-        code="SAD009",
-        name="entropy-xlogx-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize ``x * log(x)`` and emit division-free ``log(x) + 1``.",
-        what_it_does=(
-            "Detects ``multiply(x, log(x))`` (either operand order) and reuses "
-            "the primal ``log(x)`` node to emit ``log(x) + 1`` directly."
-        ),
-        why_it_helps=(
-            "Eliminates the redundant ``x * (1 / x)`` division and extra "
-            "multiply in entropy and free-energy gradients."
-        ),
-        safety_and_invariants=(
-            "Branchless and algebraically exact on the positive domain of ``log``."
-        ),
-        example_before="y = multiply(x, log(x))   # naive AD computes log(x) + x / x",
-        example_after="dy = (log(x) + 1) * dx",
-        controls=(
-            "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
-        ),
-        related=("SAD001", "SAD002"),
-    ),
-    OptimizationRule(
-        code="SAD010",
-        name="symmetric-quadratic-form-derivative",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize symmetric quadratic forms ``c * x^T A x`` and emit ``2 * c * (A @ x)``.",
-        what_it_does=(
-            "Detects 3-operand ``einsum('i,ij,j->', x, A, x)`` and 2-step "
-            "``einsum('i,i->', x, einsum('ij,j->i', A, x))`` whenever ``A`` "
-            "carries declared transpose symmetry ``Symmetry((1, 0), +1)``, "
-            "emitting one ``2 * c * (A @ x)`` contraction (or reusing ``A @ x``) "
-            "instead of ``A @ x + A^T @ x``."
-        ),
-        why_it_helps=(
-            "Cuts matrix-vector contractions in half for Rayleigh quotients, "
-            "harmonic potentials, and quadratic energy functionals, while still "
-            "handling joint differentiation with respect to ``A``."
-        ),
-        safety_and_invariants=(
-            "Uses only explicitly declared ``TensorSpec.symmetries``—never "
-            "guesses matrix symmetry from shape."
-        ),
-        example_before="E = einsum('i,ij,j->', x, A_sym, x)   # naive AD emits A@x + A^T@x",
-        example_after="bar_x = 2 * (A_sym @ x) * bar_E",
-        controls=(
-            "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
-        ),
-        related=("ALG001", "OPT006"),
+        related=("SAD001", "SAD011"),
+        legacy_names=("safe-euclidean-norm-derivative",),
     ),
     OptimizationRule(
         code="SAD011",
@@ -2513,42 +2161,142 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "Invoked via ``hellmann_feynman_derivative`` and "
             "``detect_variational_stationarity``."
         ),
-        related=("SAD010", "SAD011"),
+        related=("SAD001", "SAD011"),
     ),
-    OptimizationRule(
+)
+
+
+RULE_REDIRECTS: tuple[RuleRedirect, ...] = (
+    RuleRedirect(
+        code="OPT002",
+        name="identity-transpose-elimination",
+        target="OPT003",
+        pass_name="identity_transposes",
+        reason=(
+            "Single identity transpose elimination is now folded directly into "
+            "``view_canonicalization`` (``OPT003``); ``identity_transposes`` "
+            "remains available as a backwards-compatible pass name."
+        ),
+    ),
+    RuleRedirect(
+        code="OPT005",
+        name="exact-pow2-reciprocal",
+        target="OPT004",
+        reason=(
+            "Consolidated with unit-identity elimination inside the single "
+            "``algebraic_canonicalization`` pass (``OPT004``)."
+        ),
+    ),
+    RuleRedirect(
+        code="AFF001",
+        name="affine-cse-and-canonicalize",
+        target="OPT007",
+        pass_name="cse_and_canonicalize",
+        reason=(
+            "Stage 1 of ``plan_affine_schedule`` delegates directly to "
+            "``rewrite(program, 'exact_cse')`` (``OPT007``)."
+        ),
+    ),
+    RuleRedirect(
+        code="FUS006",
+        name="bilinear-spline-scatter-fusion",
+        target="FUS005",
+        pass_name="bilinear_spline_scatter_fusion",
+        reason=(
+            "Consolidated into the unified ``enable_csr_edge_fusion`` CSR "
+            "edge-scatter fusion ladder (``FUS005``)."
+        ),
+    ),
+    RuleRedirect(
+        code="FUS007",
+        name="bss-inline-edge-csr-fusion",
+        target="FUS005",
+        pass_name="bss_inline_edge_csr_fusion",
+        reason=(
+            "Consolidated into the unified ``enable_csr_edge_fusion`` CSR "
+            "edge-scatter fusion ladder (``FUS005``)."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD002",
+        name="softplus-sigmoid-derivative",
+        target="SAD001",
+        reason=(
+            "Consolidated into the smooth composite special-derivative family "
+            "(``SAD001``) under ``recognize_special_derivatives=True``."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD003",
+        name="sigmoid-primal-reuse-derivative",
+        target="SAD001",
+        reason=(
+            "Consolidated into the smooth composite special-derivative family "
+            "(``SAD001``) under ``recognize_special_derivatives=True``."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD004",
+        name="silu-primal-reuse-derivative",
+        target="SAD001",
+        reason=(
+            "Consolidated into the smooth composite special-derivative family "
+            "(``SAD001``) under ``recognize_special_derivatives=True``."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD006",
+        name="logaddexp-softmax-derivative",
+        target="SAD001",
+        reason=(
+            "Consolidated into the smooth composite special-derivative family "
+            "(``SAD001``) under ``recognize_special_derivatives=True``."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD007",
+        name="sinc-removable-singularity-derivative",
+        target="SAD005",
+        reason=(
+            "Consolidated into the removable-singularity guard family "
+            "(``SAD005``) controlled by ``guard_singularities``."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD008",
+        name="expm1-over-x-removable-singularity-derivative",
+        target="SAD005",
+        reason=(
+            "Consolidated into the removable-singularity guard family "
+            "(``SAD005``) controlled by ``guard_singularities``."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD009",
+        name="entropy-xlogx-derivative",
+        target="SAD001",
+        reason=(
+            "Consolidated into the smooth composite special-derivative family "
+            "(``SAD001``) under ``recognize_special_derivatives=True``."
+        ),
+    ),
+    RuleRedirect(
+        code="SAD010",
+        name="symmetric-quadratic-form-derivative",
+        target="SAD001",
+        reason=(
+            "Consolidated into the smooth composite special-derivative family "
+            "(``SAD001``) under ``recognize_special_derivatives=True``."
+        ),
+    ),
+    RuleRedirect(
         code="SAD013",
         name="normalized-weights-adjoint",
-        category="SAD",
-        pass_name="recognize_special_derivatives",
-        semantics="algebraic",
-        default_policy="default",
-        backends=("all",),
-        source="generative_compiler.tensor.special_ad:recognize_special_derivatives",
-        summary="Recognize normalized weights ``p / sum(p)`` and emit ``(bar - sum(w * bar)) / sum(p)``.",
-        what_it_does=(
-            "Detects partition-of-unity / normalization ratios "
-            "``w = divide(p, broadcast(reduce_sum(p, axes)))`` (including "
-            "Becke quadrature weights, probability normalizations, and softmax "
-            "outputs) and replaces the naive quotient rule (which squares the "
-            "denominator ``S^2``) with the primal-reusing forms "
-            "``dw = (dp - w * sum(dp)) / S`` and ``bar_p = (bar_w - sum(w * bar_w)) / S``."
+        target="SAD001",
+        reason=(
+            "Consolidated into the smooth composite special-derivative family "
+            "(``SAD001``) under ``recognize_special_derivatives=True``."
         ),
-        why_it_helps=(
-            "Avoids ``S^2`` overflow/underflow for extreme unnormalized sums "
-            "(for example ``S = 1e200`` or ``S = 1e-200``), eliminates redundant "
-            "divisions, and recovers the canonical softmax Jacobian when ``p = exp(x)``."
-        ),
-        safety_and_invariants=(
-            "100% branchless, exact under the Euclidean inner product, and "
-            "infinitely differentiable."
-        ),
-        example_before="w = p / sum(p)   # naive AD divides by sum(p)^2 (overflows for large S)",
-        example_after="bar_p = (bar_w - sum(w * bar_w)) / sum(p)   # single divide by S, zero S^2",
-        controls=(
-            "Enabled by default in ``linearize`` and ``transpose_program`` "
-            "(``recognize_special_derivatives=True``)."
-        ),
-        related=("SAD001", "SAD006"),
     ),
 )
 
@@ -2559,8 +2307,17 @@ _CATEGORIES_BY_PREFIX: dict[str, RuleCategory] = {
 _RULES_BY_CODE: dict[str, OptimizationRule] = {
     rule.code: rule for rule in OPTIMIZATION_RULES
 }
-_RULES_BY_NAME: dict[str, OptimizationRule] = {
-    rule.name: rule for rule in OPTIMIZATION_RULES
+_RULES_BY_NAME: dict[str, OptimizationRule] = {}
+for _rule in OPTIMIZATION_RULES:
+    _RULES_BY_NAME[_rule.name] = _rule
+    for _legacy_name in _rule.legacy_names:
+        _RULES_BY_NAME[_legacy_name] = _rule
+
+_REDIRECTS_BY_CODE: dict[str, RuleRedirect] = {
+    redirect.code: redirect for redirect in RULE_REDIRECTS
+}
+_REDIRECTS_BY_NAME: dict[str, RuleRedirect] = {
+    redirect.name: redirect for redirect in RULE_REDIRECTS
 }
 
 
@@ -2572,19 +2329,44 @@ def get_category(prefix: str) -> RuleCategory:
     return _CATEGORIES_BY_PREFIX[key]
 
 
+def get_redirect(identifier: str) -> RuleRedirect | None:
+    """Return the :class:`RuleRedirect` if ``identifier`` is a redirected code or name."""
+    upper = identifier.upper()
+    if upper in _REDIRECTS_BY_CODE:
+        return _REDIRECTS_BY_CODE[upper]
+    lower = identifier.lower()
+    if lower in _REDIRECTS_BY_NAME:
+        return _REDIRECTS_BY_NAME[lower]
+    return None
+
+
+def resolve_rule_code(identifier: str) -> str:
+    """Resolve an active or redirected rule code/name to its canonical code."""
+    return get_rule(identifier).code
+
+
+def redirects_for_rule(code: str) -> tuple[RuleRedirect, ...]:
+    """Return all :class:`RuleRedirect` entries targeting canonical rule ``code``."""
+    canonical = resolve_rule_code(code)
+    return tuple(r for r in RULE_REDIRECTS if r.target == canonical)
+
+
 def get_rule(identifier: str) -> OptimizationRule:
-    """Look up one :class:`OptimizationRule` by code (``'OPT005'``) or kebab-case name."""
+    """Look up one :class:`OptimizationRule` by code, name, or redirected alias."""
     upper = identifier.upper()
     if upper in _RULES_BY_CODE:
         return _RULES_BY_CODE[upper]
     lower = identifier.lower()
     if lower in _RULES_BY_NAME:
         return _RULES_BY_NAME[lower]
+    redirect = get_redirect(identifier)
+    if redirect is not None:
+        return _RULES_BY_CODE[redirect.target]
     raise KeyError(f"unknown optimization rule: {identifier!r}")
 
 
 def rules_by_category(prefix: str | None = None) -> tuple[OptimizationRule, ...]:
-    """Return all optimization rules, optionally filtered to one category prefix."""
+    """Return all active optimization rules, optionally filtered to one category prefix."""
     if prefix is None:
         return OPTIMIZATION_RULES
     key = prefix.upper()
@@ -2594,8 +2376,16 @@ def rules_by_category(prefix: str | None = None) -> tuple[OptimizationRule, ...]
 
 
 def rules_for_pass(pass_name: str) -> tuple[OptimizationRule, ...]:
-    """Return every optimization rule associated with a compiler pass name."""
-    return tuple(rule for rule in OPTIMIZATION_RULES if rule.pass_name == pass_name)
+    """Return every canonical optimization rule associated with a compiler pass name."""
+    matched: list[OptimizationRule] = [
+        rule for rule in OPTIMIZATION_RULES if rule.pass_name == pass_name
+    ]
+    seen = {rule.code for rule in matched}
+    for redirect in RULE_REDIRECTS:
+        if redirect.pass_name == pass_name and redirect.target not in seen:
+            matched.append(_RULES_BY_CODE[redirect.target])
+            seen.add(redirect.target)
+    return tuple(matched)
 
 
 def list_rules(
@@ -2605,7 +2395,7 @@ def list_rules(
     backend: str | None = None,
     scope: RuleScope | None = None,
 ) -> tuple[OptimizationRule, ...]:
-    """Filter optimization rules by category, semantics, backend, and/or scope."""
+    """Filter active optimization rules by category, semantics, backend, and/or scope."""
     selected = rules_by_category(category)
     if semantics is not None:
         selected = tuple(rule for rule in selected if rule.semantics == semantics)
@@ -2623,14 +2413,19 @@ def list_rules(
 __all__ = [
     "OPTIMIZATION_RULES",
     "RULE_CATEGORIES",
+    "RULE_REDIRECTS",
     "DefaultPolicy",
     "OptimizationRule",
     "RuleCategory",
+    "RuleRedirect",
     "RuleScope",
     "SemanticsKind",
     "get_category",
+    "get_redirect",
     "get_rule",
     "list_rules",
+    "redirects_for_rule",
+    "resolve_rule_code",
     "rules_by_category",
     "rules_for_pass",
 ]

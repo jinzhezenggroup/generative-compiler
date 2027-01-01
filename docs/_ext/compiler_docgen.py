@@ -26,7 +26,7 @@ from docutils import nodes
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from generative_compiler.rules import OptimizationRule
+    from generative_compiler.rules import OptimizationRule, RuleRedirect
     from sphinx.application import Sphinx
 
 _SEMANTICS_ROLE = {
@@ -100,15 +100,19 @@ def _code_block(snippet: str, language: str = "python") -> str:
 
 def _render_rule_page(rule: OptimizationRule, category_title: str) -> str:
     """Render one dedicated reStructuredText page for a single OptimizationRule."""
+    from generative_compiler.rules import redirects_for_rule
+
     page_title = f"{rule.name} (``{rule.code}``)"
     backends_text = ", ".join(f"``{b}``" for b in rule.backends)
     source_mod, source_sym = rule.module_path, rule.symbol_name
     source_display = f"``{source_mod}.{source_sym}``"
+    redirects = redirects_for_rule(rule.code)
 
     lines: list[str] = [
         _GENERATED_HEADER,
         f".. _rule-{rule.code}:",
         f".. _rule-{rule.name}:",
+        *(f".. _rule-{legacy}:" for legacy in rule.legacy_names),
         "",
         _heading(page_title, "="),
         f"{rule.summary}",
@@ -121,27 +125,34 @@ def _render_rule_page(rule: OptimizationRule, category_title: str) -> str:
         f":Scope: {_SCOPE_ROLE[rule.scope]}",
         f":Backends: {backends_text}",
         f":Implementation: {source_display}",
-        "",
-        _heading("What it does", "-"),
-        rule.what_it_does,
-        "",
-        _heading("Why it helps", "-"),
-        rule.why_it_helps,
-        "",
-        _heading("Safety and invariants", "-"),
-        rule.safety_and_invariants,
-        "",
-        _heading("Example", "-"),
-        "**Before**",
-        "",
-        _code_block(rule.example_before),
-        "**After**",
-        "",
-        _code_block(rule.example_after),
-        _heading("Configuration and bisection", "-"),
-        rule.controls,
-        "",
     ]
+    if redirects:
+        alias_list = ", ".join(f"``{r.code}`` (``{r.name}``)" for r in redirects)
+        lines.append(f":Consolidated codes: {alias_list}")
+    lines.extend(
+        [
+            "",
+            _heading("What it does", "-"),
+            rule.what_it_does,
+            "",
+            _heading("Why it helps", "-"),
+            rule.why_it_helps,
+            "",
+            _heading("Safety and invariants", "-"),
+            rule.safety_and_invariants,
+            "",
+            _heading("Example", "-"),
+            "**Before**",
+            "",
+            _code_block(rule.example_before),
+            "**After**",
+            "",
+            _code_block(rule.example_after),
+            _heading("Configuration and bisection", "-"),
+            rule.controls,
+            "",
+        ]
+    )
 
     if rule.related:
         lines.append(_heading("Related rules", "-"))
@@ -152,15 +163,51 @@ def _render_rule_page(rule: OptimizationRule, category_title: str) -> str:
     return "\n".join(lines)
 
 
+def _render_redirect_page(redirect: RuleRedirect, target_rule: OptimizationRule) -> str:
+    """Render a Ruff-style HTML redirect stub page for a consolidated rule code."""
+    target_slug = target_rule.code.lower()
+    page_title = f"{redirect.name} (``{redirect.code}``)"
+    lines: list[str] = [
+        _GENERATED_HEADER,
+        f".. _rule-{redirect.code}:",
+        f".. _rule-{redirect.name}:",
+        "",
+        _heading(page_title, "="),
+        ".. raw:: html",
+        "",
+        f'   <meta http-equiv="refresh" content="0; url={target_slug}.html">',
+        f'   <link rel="canonical" href="{target_slug}.html">',
+        "",
+        ".. note::",
+        "",
+        (
+            f"   Rule ``{redirect.code}`` (``{redirect.name}``) has been consolidated "
+            f"into :doc:`{target_rule.code} <{target_slug}>` (``{target_rule.name}``)."
+        ),
+        "",
+        f"   {redirect.reason}",
+        "",
+        (
+            f"If you are not redirected automatically, continue to "
+            f":doc:`{target_rule.code} ({target_rule.name}) <{target_slug}>`."
+        ),
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def _render_rules_index() -> str:
     """Render the master Ruff-style optimization rules overview page."""
     from generative_compiler.rules import (
         OPTIMIZATION_RULES,
         RULE_CATEGORIES,
+        RULE_REDIRECTS,
+        get_rule,
         rules_by_category,
     )
 
     total = len(OPTIMIZATION_RULES)
+    n_redirects = len(RULE_REDIRECTS)
     n_exact = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "bit-exact")
     n_alg = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "algebraic")
     n_sched = sum(1 for r in OPTIMIZATION_RULES if r.semantics == "schedule")
@@ -173,10 +220,11 @@ def _render_rules_index() -> str:
         "",
         _heading("Optimization Rules", "="),
         (
-            f"Generative Compiler currently documents **{total} compiler optimization "
-            f"and lowering rules** across **{len(RULE_CATEGORIES)} categories**, "
-            "automatically generated from :mod:`generative_compiler.rules` on every "
-            "documentation build."
+            f"Generative Compiler currently documents **{total} active compiler "
+            f"optimization and lowering rules** across **{len(RULE_CATEGORIES)} "
+            f"categories** (plus **{n_redirects} Ruff-style redirected aliases** "
+            "for backwards compatibility), automatically generated from "
+            ":mod:`generative_compiler.rules` on every documentation build."
         ),
         "",
         (
@@ -210,8 +258,8 @@ def _render_rules_index() -> str:
         "   .. code-block:: python",
         "",
         "      from generative_compiler import rules",
-        "      rule = rules.get_rule('OPT005')",
-        "      print(rule.code, rule.name, rule.pass_name)",
+        "      rule = rules.get_rule('OPT004')          # canonical rule",
+        "      same = rules.get_rule('OPT005')          # redirects transparently to OPT004",
         "      cuda_fusion = rules.list_rules(category='FUS', backend='cuda')",
         "",
     ]
@@ -246,6 +294,37 @@ def _render_rules_index() -> str:
             lines.append(f"     - {_POLICY_ROLE[rule.default_policy]}")
             lines.append(f"     - {_SCOPE_ROLE[rule.scope]}")
             lines.append(f"     - {rule.summary}")
+
+        lines.append("")
+
+    if RULE_REDIRECTS:
+        lines.append(".. _rules-redirects:")
+        lines.append("")
+        lines.append(_heading("Redirected & Consolidated Rules", "-"))
+        lines.append(
+            "Consolidated legacy rule codes automatically redirect to their "
+            "canonical rule in both Python (:func:`generative_compiler.rules.get_rule`) "
+            "and HTML documentation:"
+        )
+        lines.append("")
+        lines.append(".. list-table::")
+        lines.append("   :header-rows: 1")
+        lines.append("   :widths: 12 28 18 42")
+        lines.append("   :class: gc-rules-table")
+        lines.append("")
+        lines.append("   * - Legacy Code")
+        lines.append("     - Legacy Name")
+        lines.append("     - Canonical Rule")
+        lines.append("     - Reason")
+
+        for redirect in RULE_REDIRECTS:
+            target = get_rule(redirect.target)
+            target_slug = target.code.lower()
+            all_doc_paths.append(redirect.code.lower())
+            lines.append(f"   * - ``{redirect.code}``")
+            lines.append(f"     - ``{redirect.name}``")
+            lines.append(f"     - :doc:`{target.code} <{target_slug}>`")
+            lines.append(f"     - {redirect.reason}")
 
         lines.append("")
 
@@ -404,8 +483,13 @@ def _render_primitives_reference() -> str:
 
 
 def generate_docs(app: Sphinx) -> None:
-    """Generate rule reference pages and live primitive/capability tables."""
-    from generative_compiler.rules import OPTIMIZATION_RULES, get_category
+    """Generate rule reference pages, Ruff-style redirects, and live primitive tables."""
+    from generative_compiler.rules import (
+        OPTIMIZATION_RULES,
+        RULE_REDIRECTS,
+        get_category,
+        get_rule,
+    )
 
     srcdir = Path(app.srcdir)
     rules_dir = srcdir / "rules"
@@ -422,6 +506,12 @@ def generate_docs(app: Sphinx) -> None:
         rule_path = rules_dir / f"{rule.code.lower()}.rst"
         _write_if_changed(rule_path, _render_rule_page(rule, category.title))
         expected_files.add(rule_path)
+
+    for redirect in RULE_REDIRECTS:
+        target_rule = get_rule(redirect.target)
+        redirect_path = rules_dir / f"{redirect.code.lower()}.rst"
+        _write_if_changed(redirect_path, _render_redirect_page(redirect, target_rule))
+        expected_files.add(redirect_path)
 
     # Remove stale rule pages if any rule code was removed or renamed.
     for existing in rules_dir.glob("*.rst"):

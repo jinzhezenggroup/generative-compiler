@@ -55,10 +55,36 @@ def test_rule_codes_names_and_categories_are_valid_and_unique() -> None:
             f"{rule.code}.scope must be 'general' or 'domain-pattern', got {rule.scope!r}"
         )
 
-    # Related rule codes must resolve to real rules.
+    # Related rule codes must resolve to real active rules.
     for rule in rules.OPTIMIZATION_RULES:
         for rel in rule.related:
             assert rel in codes, f"{rule.code} references unknown related rule {rel}"
+
+    # Ruff-style rule redirects must be valid, unique, non-colliding, and non-chaining.
+    redirect_codes: set[str] = set()
+    redirect_names: set[str] = set()
+    legacy_names = {
+        legacy for rule in rules.OPTIMIZATION_RULES for legacy in rule.legacy_names
+    }
+    for redir in rules.RULE_REDIRECTS:
+        assert _CODE_RE.match(redir.code), f"invalid redirect code: {redir.code}"
+        assert _KEBAB_RE.match(redir.name), f"invalid redirect name: {redir.name}"
+        assert redir.code not in codes, (
+            f"redirect {redir.code} collides with active rule"
+        )
+        assert redir.name not in names and redir.name not in legacy_names, (
+            f"redirect name {redir.name} collides with active rule"
+        )
+        assert redir.code not in redirect_codes, f"duplicate redirect {redir.code}"
+        assert redir.name not in redirect_names, f"duplicate redirect name {redir.name}"
+        assert redir.target in codes, (
+            f"redirect {redir.code} targets unknown or non-canonical rule {redir.target}"
+        )
+        assert redir.reason.strip(), (
+            f"redirect {redir.code} must have a non-empty reason"
+        )
+        redirect_codes.add(redir.code)
+        redirect_names.add(redir.name)
 
 
 def test_every_rule_source_resolves_to_live_symbol() -> None:
@@ -92,10 +118,34 @@ def test_core_and_affine_passes_have_documented_rules() -> None:
 
 
 def test_lookup_and_filter_helpers() -> None:
-    r = rules.get_rule("OPT005")
-    assert r.name == "exact-pow2-reciprocal"
+    r = rules.get_rule("OPT004")
+    assert r.name == "algebraic-identity-canonicalization"
+    assert rules.get_rule("opt004") is r
+    assert rules.get_rule("algebraic-identity-canonicalization") is r
+
+    # Ruff-style transparent redirects resolve legacy codes and names to canonical rules.
+    assert rules.get_rule("OPT005") is r
     assert rules.get_rule("opt005") is r
     assert rules.get_rule("exact-pow2-reciprocal") is r
+    assert rules.resolve_rule_code("OPT005") == "OPT004"
+    redir = rules.get_redirect("OPT005")
+    assert redir is not None and redir.target == "OPT004"
+    assert rules.get_redirect("exact-pow2-reciprocal") is redir
+    assert rules.get_redirect("OPT004") is None
+    assert any(item.code == "OPT005" for item in rules.redirects_for_rule("OPT004"))
+
+    # Legacy canonical names & cross-category redirects resolve seamlessly.
+    assert rules.get_rule("OPT002") is rules.get_rule("OPT003")
+    assert rules.get_rule("AFF001") is rules.get_rule("OPT007")
+    assert rules.get_rule("FUS006") is rules.get_rule("FUS005")
+    assert rules.get_rule("FUS007") is rules.get_rule("FUS005")
+    assert rules.get_rule("factorized-csr-edge-fusion") is rules.get_rule("FUS005")
+    assert rules.get_rule("SAD003") is rules.get_rule("SAD001")
+    assert rules.get_rule("SAD013") is rules.get_rule("SAD001")
+    assert rules.get_rule("logsumexp-softmax-derivative") is rules.get_rule("SAD001")
+    assert rules.get_rule("SAD007") is rules.get_rule("SAD005")
+    assert rules.get_rule("SAD008") is rules.get_rule("SAD005")
+    assert rules.get_rule("safe-euclidean-norm-derivative") is rules.get_rule("SAD005")
 
     with pytest.raises(KeyError):
         rules.get_rule("NOPE999")
@@ -117,10 +167,33 @@ def test_lookup_and_filter_helpers() -> None:
     domain_rules = rules.list_rules(scope="domain-pattern")
     assert general_rules and domain_rules
     assert len(general_rules) + len(domain_rules) == len(rules.OPTIMIZATION_RULES)
-    assert {r.code for r in domain_rules} == {"FUS005", "FUS006", "FUS007"}
+    assert {r.code for r in domain_rules} == {"FUS005"}
     assert rules.get_rule("ALG009").module_path == "generative_compiler.tensor.optimize"
     assert rules.get_rule("ALG010").module_path == "generative_compiler.tensor.optimize"
     assert rules.get_rule("FUS008").scope == "general"
+
+
+def test_view_canonicalization_eliminates_identity_transpose() -> None:
+    """OPT002 folded into OPT003: view_canonicalization alone removes identity transposes."""
+    from generative_compiler.tensor import (
+        Index,
+        IndexSpace,
+        Program,
+        TensorSpec,
+        input_tensor,
+        transpose,
+    )
+    from generative_compiler.tensor.optimize import rewrite
+
+    i = Index("i", IndexSpace("n", "batch", 4))
+    j = Index("j", IndexSpace("d", "matrix", 3))
+    x = input_tensor("x", TensorSpec((i, j), dtype="float32", role="input"))
+    id_tr = transpose(x, (0, 1))
+    prog = Program({"y": id_tr})
+    rewritten = rewrite(prog, "view_canonicalization")
+    assert rewritten.outputs["y"] is x
+    # Legacy standalone pass name remains backwards-compatible.
+    assert rewrite(prog, "identity_transposes").outputs["y"] is x
 
 
 def test_rules_module_import_is_dependency_light() -> None:
