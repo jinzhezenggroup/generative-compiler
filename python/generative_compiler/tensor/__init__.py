@@ -173,6 +173,10 @@ from .ir import (
     triangular_solve,
     where,
 )
+from .linear_map_push import (
+    LinearMapPushStats,
+    push_linear_maps,
+)
 from .local_hessian import (
     DisplacementBlockAnalysis,
     DisplacementGatherSpec,
@@ -851,6 +855,7 @@ __all__ = [
     "input_tensor",
     "jvp",
     "jvp_scan",
+    "LinearMapPushStats",
     "linearize",
     "log",
     "log1p",
@@ -914,6 +919,7 @@ __all__ = [
     "prng_uniform",
     "prepare_for_backend",
     "prune_ad_zero_branches",
+    "push_linear_maps",
     "ragged_axis_from_segment_sizes",
     "real_part",
     "reassociate_einsums",

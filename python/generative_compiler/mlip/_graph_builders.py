@@ -20,6 +20,9 @@ from generative_compiler.tensor import (
     transpose_program,
 )
 from generative_compiler.tensor import ir as tensor_ir
+from generative_compiler.tensor.linear_map_push import (
+    push_linear_maps as push_linear_maps,
+)
 from generative_compiler.tensor.optimize import (
     _prune_ad_zero_branches as _prune_ad_zero_branches,
 )
@@ -1337,6 +1340,7 @@ def build_edge_energy_and_grad_program(
     allow_external_mask_where: builtins.bool = True,
     allow_comparison_where: builtins.bool = True,
     fold_static_weights: builtins.bool = True,
+    enable_linear_map_push: builtins.bool = True,
     auto_tabulate_radial_rcut: float | None = None,
     auto_tabulate_spline_step: float = 0.01,
 ) -> TracedMlipProgram:
@@ -1361,6 +1365,16 @@ def build_edge_energy_and_grad_program(
             rcut=float(auto_tabulate_radial_rcut),
             spline_step=float(auto_tabulate_spline_step),
             edge_vec_name=edge_vec_name,
+        )
+    if enable_linear_map_push:
+        primal, cur_weights, _ = push_linear_maps(
+            primal,
+            cur_weights,
+            dynamic_axes=dynamic_axes,
+            symbol_order=symbol_order,
+            index_target_symbols=index_target_symbols,
+            allow_weight_folding=bool(fold_static_weights),
+            allow_fp_reassociation=False,
         )
     reverse = transpose_program(
         primal,
@@ -1614,6 +1628,16 @@ def build_edge_training_program(
         primal, cur_weights = fold_static_weight_subgraphs(
             primal, cur_weights, exclude_names=trainable_set
         )
+    primal, cur_weights, _ = push_linear_maps(
+        primal,
+        cur_weights,
+        dynamic_axes=dynamic_axes,
+        symbol_order=symbol_order,
+        index_target_symbols=index_target_symbols,
+        exclude_names=trainable_set,
+        allow_weight_folding=bool(fold_static_weights),
+        allow_fp_reassociation=False,
+    )
 
     vjp1 = transpose_program(
         primal,

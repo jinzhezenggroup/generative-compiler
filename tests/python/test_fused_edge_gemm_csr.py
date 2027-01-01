@@ -652,6 +652,7 @@ def test_rejection_reasons_preserve_unfused_path() -> None:
         trace_n_atoms=6,
         trace_n_edges=24,
         include_src_idx=False,
+        enable_linear_map_push=False,
     )
     b_lin = _compile_cuda_bundle(
         tr_lin.program,
