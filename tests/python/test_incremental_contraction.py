@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import statistics
 import time
+from concurrent.futures import ProcessPoolExecutor
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
@@ -899,6 +902,20 @@ def test_multi_contraction_serialization_and_input_validation() -> None:
 
 def test_native_cpu_jit_charge_only_sparse_speedup(tmp_path: Path) -> None:
     """Verify native CPU JIT incremental charge-only updates outperform full dense replay."""
+    # Coverage tracing disproportionately times the Python patch validator
+    # while the dense C++ kernel runs untraced. Benchmark both in the same
+    # fresh interpreter, outside the pytest worker and its instrumentation.
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        inc_elapsed, full_elapsed = pool.submit(_time_charge_updates, tmp_path).result()
+    assert inc_elapsed < full_elapsed, (
+        f"Expected incremental CPU JIT ({inc_elapsed:.4f}s) to be faster than "
+        f"full dense replay ({full_elapsed:.4f}s)"
+    )
+
+
+def _time_charge_updates(tmp_path: Path) -> tuple[float, float]:
     batch, nbf, naux = 1, 64, 128
     npair = nbf * (nbf + 1) // 2  # 2080
     prog = coulomb_program(batch, nbf, naux, packed=True)
@@ -927,39 +944,40 @@ def test_native_cpu_jit_charge_only_sparse_speedup(tmp_path: Path) -> None:
     ) as inc_sess:
         try:
             inc_sess.initialize({"factor": factor, "density": density})
-            # Pre-generate 25 sparse k=2 patches.
-            patches: list[tuple[SparsePatch, np.ndarray]] = []
+            # Prepare both JIT paths in round zero, then alternate their order.
+            # Compare medians to reduce sensitivity to scheduling noise.
+            inc_times: list[float] = []
+            full_times: list[float] = []
             d_cur = density.copy()
-            for step in range(25):
-                idx, vals, d_cur = _random_packed_update(rng, d_cur, 2)
-                patches.append(
-                    (
-                        SparsePatch(base_version=step, indices=idx, new_values=vals),
-                        d_cur.copy(),
+            for trial in range(8):
+                patches: list[tuple[SparsePatch, np.ndarray]] = []
+                for step in range(25):
+                    idx, vals, d_cur = _random_packed_update(rng, d_cur, 2)
+                    patch = SparsePatch(
+                        base_version=inc_sess.version + step,
+                        indices=idx,
+                        new_values=vals,
                     )
-                )
+                    patches.append((patch, d_cur.copy()))
 
-            # Warmup both paths.
-            _ = full_exe.run({"density": density})
+                last_inc = last_full = None
+                order = ("inc", "full") if trial % 2 else ("full", "inc")
+                for path in order:
+                    if path == "inc":
+                        t0 = time.perf_counter()
+                        for patch, _ in patches:
+                            last_inc = inc_sess.apply_patch(patch).outputs["charge"]
+                        inc_times.append(time.perf_counter() - t0)
+                    else:
+                        t0 = time.perf_counter()
+                        for _, d_full in patches:
+                            last_full = full_exe.run({"density": d_full})["charge"]
+                        full_times.append(time.perf_counter() - t0)
 
-            t0 = time.perf_counter()
-            last_inc = None
-            for patch, _ in patches:
-                last_inc = inc_sess.apply_patch(patch).outputs["charge"]
-            inc_elapsed = time.perf_counter() - t0
+                assert last_inc is not None and last_full is not None
+                np.testing.assert_allclose(last_inc, last_full, atol=1e-12, rtol=1e-12)
 
-            t1 = time.perf_counter()
-            last_full = None
-            for _, d_full in patches:
-                last_full = full_exe.run({"density": d_full})["charge"]
-            full_elapsed = time.perf_counter() - t1
-
-            assert last_inc is not None and last_full is not None
-            np.testing.assert_allclose(last_inc, last_full, atol=1e-12, rtol=1e-12)
-            assert inc_elapsed < full_elapsed, (
-                f"Expected incremental CPU JIT ({inc_elapsed:.4f}s) to be faster than "
-                f"full dense replay ({full_elapsed:.4f}s)"
-            )
+            return statistics.median(inc_times[1:]), statistics.median(full_times[1:])
         finally:
             full_exe.close()
 
