@@ -614,6 +614,53 @@ int main() {
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
     assert run.returncode == 0, f"driver exited {run.returncode}"
 
+    # Verify exact Euclidean Voronoi MIC on a 60-degree skewed hexagonal lattice
+    # where naive fractional rounding gives |dr| ~= 7.794 instead of true 5.074.
+    hex_driver = tmp_path / "hex_driver.cpp"
+    hex_driver.write_text(
+        """#include "stencils.hpp"
+#include <cmath>
+
+int main() {
+  const double ly = 10.0 * std::sqrt(3.0) * 0.5;
+  const double h6[6] = {10.0, ly, 10.0, 5.0, 0.0, 0.0};
+  const double hinv6[6] = {0.1, 1.0 / ly, 0.1, -5.0 / (10.0 * ly), 0.0, 0.0};
+  const int32_t idx[2] = {0, 1};
+  const double params[2] = {10.0, 4.5};
+  // ds = (0.45, 0.45, 0.0) -> cart = (4.5 + 2.25, 0.45*ly, 0) = (6.75, 0.45*ly, 0)
+  // True Voronoi shift (-1, 0, 0) -> dr = (-3.25, 0.45*ly, 0), r = sqrt(3.25^2 + (0.45*ly)^2)
+  const double coords[6] = {0.0, 0.0, 0.0, 6.75, 0.45 * ly, 0.0};
+  double g[6] = {}, val = 0.0, sym6[6] = {};
+  int rc = demo::stencils::eval_pair_quad_fp64(
+      1, h6, hinv6, 7, nullptr, idx, params, coords, g, &val, sym6);
+  const double r_ref = std::sqrt(3.25 * 3.25 + (0.45 * ly) * (0.45 * ly));
+  const double val_ref = 0.5 * 10.0 * (r_ref - 4.5) * (r_ref - 4.5);
+  if (rc != 0 || std::fabs(val - val_ref) > 1e-12) return 1;
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    hex_exe = tmp_path / "hex_driver"
+    comp2 = subprocess.run(
+        [
+            "g++",
+            "-O3",
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            str(hex_driver),
+            "-o",
+            str(hex_exe),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert comp2.returncode == 0, comp2.stderr
+    run2 = subprocess.run([str(hex_exe)], capture_output=True, text=True, check=False)
+    assert run2.returncode == 0, f"hex_driver exited {run2.returncode}"
+
 
 def _load_cudart() -> ctypes.CDLL | None:
     candidates: list[str] = []

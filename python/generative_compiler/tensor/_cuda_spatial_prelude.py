@@ -53,16 +53,32 @@ def emit_spatial_prelude(
     else:
         hd_qual = "GC_SPATIAL_HD"
 
+    sqrt_fn = (
+        "sqrt"
+        if target == "cuda"
+        else ("std::sqrt" if target == "cpp" else "GC_SPATIAL_SQRT")
+    )
+    sqrt_macro = (
+        "#ifdef __CUDA_ARCH__\n"
+        "#define GC_SPATIAL_SQRT sqrt\n"
+        "#else\n"
+        "#define GC_SPATIAL_SQRT std::sqrt\n"
+        "#endif\n"
+        if target == "dual"
+        else ""
+    )
     hd_macro = (
         "#ifdef __CUDACC__\n"
         "#define GC_SPATIAL_HD __host__ __device__ __forceinline__\n"
         "#else\n"
         "#define GC_SPATIAL_HD inline\n"
-        "#endif\n\n"
+        "#endif\n" + sqrt_macro + "\n"
         if target == "dual"
         else ""
     )
-    hd_undef = "\n#undef GC_SPATIAL_HD\n" if target == "dual" else ""
+    hd_undef = (
+        "\n#undef GC_SPATIAL_HD\n#undef GC_SPATIAL_SQRT\n" if target == "dual" else ""
+    )
 
     rint_body = (
         """#ifdef __CUDA_ARCH__
@@ -104,6 +120,7 @@ def emit_spatial_prelude(
     lat.inv_lx = d_lattice_h12[6]; lat.inv_ly = d_lattice_h12[7]; lat.inv_lz = d_lattice_h12[8];
     lat.hinv_xy = d_lattice_h12[9]; lat.hinv_xz = d_lattice_h12[10]; lat.hinv_yz = d_lattice_h12[11];
     lat.is_skewed = (lat.xy != 0.0 || lat.xz != 0.0 || lat.yz != 0.0) ? 1 : 0;
+    refresh_voronoi_radius(lat);
   }
 }
 
@@ -200,9 +217,30 @@ __device__ __forceinline__ void reduce_sym_tensor6_cta(
 struct Lattice3D {{
   double lx, ly, lz, xy, xz, yz;
   double inv_lx, inv_ly, inv_lz, hinv_xy, hinv_xz, hinv_yz;
+  double r_voronoi_sq;
   int32_t periodic_mask;
   int32_t is_skewed;
 }};
+
+{hd_qual} void refresh_voronoi_radius(Lattice3D& lat) noexcept {{
+  if (lat.periodic_mask == 0) {{
+    lat.r_voronoi_sq = 1e300;
+    return;
+  }}
+  double h0 = lat.lx, h1 = lat.ly, h2 = lat.lz;
+  if (lat.is_skewed) {{
+    const double g0 = {sqrt_fn}(
+        lat.inv_lx * lat.inv_lx + lat.hinv_xy * lat.hinv_xy + lat.hinv_xz * lat.hinv_xz);
+    const double g1 = {sqrt_fn}(lat.inv_ly * lat.inv_ly + lat.hinv_yz * lat.hinv_yz);
+    h0 = (g0 > 0.0) ? (1.0 / g0) : lat.lx;
+    h1 = (g1 > 0.0) ? (1.0 / g1) : lat.ly;
+  }}
+  double h_min = 1e30;
+  if ((lat.periodic_mask & 1) && h0 < h_min) h_min = h0;
+  if ((lat.periodic_mask & 2) && h1 < h_min) h_min = h1;
+  if ((lat.periodic_mask & 4) && h2 < h_min) h_min = h2;
+  lat.r_voronoi_sq = (h_min < 1e29) ? (0.25 * h_min * h_min - 1e-12) : 1e300;
+}}
 
 {hd_qual} Lattice3D make_lattice(
     const double* h6,
@@ -212,12 +250,14 @@ struct Lattice3D {{
   Lattice3D lat{{}};
   const bool has_host = (h6 != nullptr && hinv6 != nullptr);
   lat.periodic_mask = (has_host || has_dev_lattice) ? periodic_mask : 0;
+  lat.r_voronoi_sq = 1e300;
   if (has_host && lat.periodic_mask != 0) {{
     lat.lx = h6[0]; lat.ly = h6[1]; lat.lz = h6[2];
     lat.xy = h6[3]; lat.xz = h6[4]; lat.yz = h6[5];
     lat.inv_lx = hinv6[0]; lat.inv_ly = hinv6[1]; lat.inv_lz = hinv6[2];
     lat.hinv_xy = hinv6[3]; lat.hinv_xz = hinv6[4]; lat.hinv_yz = hinv6[5];
     lat.is_skewed = (lat.xy != 0.0 || lat.xz != 0.0 || lat.yz != 0.0) ? 1 : 0;
+    refresh_voronoi_radius(lat);
   }}
   return lat;
 }}
@@ -248,6 +288,41 @@ template <typename Real>
       ddx = lat.lx * s0 + lat.xy * s1 + lat.xz * s2;
       ddy = lat.ly * s1 + lat.yz * s2;
       ddz = lat.lz * s2;
+      // Exact Euclidean Voronoi reduction when outside the inscribed sphere
+      // (ensures true shortest image on 60/120 deg hexagonal & sheared lattices).
+      double best_r2 = ddx * ddx + ddy * ddy + ddz * ddz;
+      if (best_r2 >= lat.r_voronoi_sq) {{
+        const int ix_lim = (lat.periodic_mask & 1) ? 1 : 0;
+        const int iy_lim = (lat.periodic_mask & 2) ? 1 : 0;
+        const int iz_lim = (lat.periodic_mask & 4) ? 1 : 0;
+        for (int pass = 0; pass < 2; ++pass) {{
+          bool improved = false;
+          const double cx = ddx, cy = ddy, cz = ddz;
+          for (int iz = -iz_lim; iz <= iz_lim; ++iz) {{
+            const double tz = static_cast<double>(iz);
+            for (int iy = -iy_lim; iy <= iy_lim; ++iy) {{
+              const double ty = static_cast<double>(iy);
+              const double cand_y = cy + ty * lat.ly + tz * lat.yz;
+              const double cand_z = cz + tz * lat.lz;
+              const double yz2 = cand_y * cand_y + cand_z * cand_z;
+              if (yz2 >= best_r2) continue;
+              for (int ix = -ix_lim; ix <= ix_lim; ++ix) {{
+                if (ix == 0 && iy == 0 && iz == 0) continue;
+                const double cand_x = cx + static_cast<double>(ix) * lat.lx + ty * lat.xy + tz * lat.xz;
+                const double r2 = cand_x * cand_x + yz2;
+                if (r2 < best_r2 - 1e-14) {{
+                  best_r2 = r2;
+                  ddx = cand_x;
+                  ddy = cand_y;
+                  ddz = cand_z;
+                  improved = true;
+                }}
+              }}
+            }}
+          }}
+          if (!improved) break;
+        }}
+      }}
     }}
   }}
   dx = static_cast<Real>(ddx);
