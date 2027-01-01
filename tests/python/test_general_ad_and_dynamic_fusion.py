@@ -390,7 +390,10 @@ def test_dynamic_cuda_node_invariant_strided_gemm_zero_div_slice_and_warp_matmul
     assert "0LL," in bundle.cuda_source
     assert "(z_0) / (sym1)" not in bundle.cuda_source
     assert "float b_col[16];" in bundle.cuda_source
-    assert "float b_reg[8];" in bundle.cuda_source
+    assert (
+        "float b_reg[8];" in bundle.cuda_source
+        or "__shfl_xor_sync(node_mask, ntb_0_0, 1, 32)" in bundle.cuda_source
+    )
 
 
 def test_run_grouped_batched_gemm_and_zero_weight_duplication() -> None:

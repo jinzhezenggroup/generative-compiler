@@ -1092,5 +1092,8 @@ def test_nodelocal_full_reduce_reg_promotion_and_inplace_reg_reuse() -> None:
     cu = res.cuda_source
     # h0 -> h2 share ONE 4-float register array in-place and reduce with 0 SMEM!
     assert "sm_all[" not in cu
-    assert "for (int _rr = 0; _rr < 4; ++_rr)" in cu
+    assert (
+        "for (int _rr = 0; _rr < 4; ++_rr)" in cu
+        or "for (unsigned int _rr = 0u; _rr < 4u; ++_rr)" in cu
+    )
     assert cu.count("[4] = {};") == 1

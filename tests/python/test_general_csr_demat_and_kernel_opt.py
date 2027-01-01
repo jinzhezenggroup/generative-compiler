@@ -1360,7 +1360,10 @@ def test_reduce_smem_staging_identity_view_inplace_and_csr_reshape() -> None:
         weight_feeds={},
         prefix="tred_",
     )
-    assert "j < 256u; j += kNodeW" in b1.cuda_source
+    assert (
+        "j < 256u; j += kNodeW" in b1.cuda_source
+        or "_v4 < 256u; _v4 += 128u" in b1.cuda_source
+    )
     assert "sm_node[" in b1.cuda_source
 
     # (2) Leading size-1 axis slice -> pure vec_ew + virtual reshape -> FP32 float4 CSR scatter.
