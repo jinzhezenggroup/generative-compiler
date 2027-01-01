@@ -1424,11 +1424,11 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "chain): emits a single ``cp.async`` double-buffered SMEM kernel "
             "(``N <= 1536``) or fused-epilogue warp-tiled / Tensor Core MMA "
             "kernels (``N > 1536``) across FP32, FP16, BF16, and FP8.\n"
-            "- **Pure-forward inference** (no backward chain required, "
-            "arbitrary per-layer hidden widths ``<= 512``, optional biases, "
-            "and arbitrary output width ``d_out >= 1``): emits a single-launch "
-            "ping-pong SMEM kernel with coalesced weight loads and zero "
-            "intermediate HBM traffic."
+            "- **Pure-forward inference** (FP32 and FP64, no backward chain "
+            "required, arbitrary per-layer hidden widths ``<= 512`` in FP32 or "
+            "``<= 256`` in FP64, optional biases, and arbitrary output width "
+            "``d_out >= 1``): emits a single-launch ping-pong SMEM kernel with "
+            "coalesced weight loads and zero intermediate HBM traffic."
         ),
         why_it_helps=(
             "Eliminates launch overhead and intermediate activation/gradient "

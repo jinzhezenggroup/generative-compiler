@@ -160,6 +160,8 @@ class GeneralEdgeDematMatch:
     all_absorbed_e_steps: frozenset[int]
     cost: EdgeDematCostDecision
     mutable_static_deps: tuple[int, ...] = ()
+    row_sym: str = "N"
+    edge_sym: str = "E"
 
     @property
     def fwd_scatter_step(self) -> int:
@@ -195,8 +197,10 @@ class GeneralEdgeDematMatch:
         return self.bwd_gathers[0].gather_step if self.bwd_gathers else None
 
 
-def _is_n_step(sh: tuple[SymDim, ...]) -> bool:
-    return bool(sh) and sh[0] == SymDim("N", 1) and all(d.sym is None for d in sh[1:])
+def _is_n_step(sh: tuple[SymDim, ...], row_sym: str = "N") -> bool:
+    return (
+        bool(sh) and sh[0] == SymDim(row_sym, 1) and all(d.sym is None for d in sh[1:])
+    )
 
 
 def _validate_demat_edge_step(
@@ -209,10 +213,11 @@ def _validate_demat_edge_step(
     src_type_e_step: int | None,
     static_offsets: typing.Mapping[int, int],
     uniform_constants: typing.Mapping[int, typing.Any],
+    edge_sym: str = "E",
 ) -> bool:
     """Verify a per-edge step is supported by the SSA scalar/vector edge emitter."""
     sh = sym_shapes[s]
-    if not sh or sh[0] != SymDim("E", 1) or any(d.sym is not None for d in sh[1:]):
+    if not sh or sh[0] != SymDim(edge_sym, 1) or any(d.sym is not None for d in sh[1:]):
         return False
     width = int(prod(int(d.factor) for d in sh[1:])) if len(sh) > 1 else 1
     if width > max_width:
@@ -285,7 +290,7 @@ def _validate_demat_edge_step(
             return False
         x_s, c_s = st.inputs
         if (
-            sym_shapes[x_s] != (SymDim("E", 1),)
+            sym_shapes[x_s] != (SymDim(edge_sym, 1),)
             or plan.steps[x_s].node.spec.dtype != "float32"
         ):
             return False
@@ -310,10 +315,14 @@ def _validate_demat_edge_step(
         if len(labels) != 2 or len(out_lbl) != 2:
             return False
         in0_s, in1_s = st.inputs
-        if _is_e_step(sym_shapes[in0_s]) and _is_static_step(sym_shapes[in1_s]):
+        if _is_e_step(sym_shapes[in0_s], edge_sym) and _is_static_step(
+            sym_shapes[in1_s]
+        ):
             e_s, w_s = in0_s, in1_s
             e_lbl, w_lbl = labels[0], labels[1]
-        elif _is_e_step(sym_shapes[in1_s]) and _is_static_step(sym_shapes[in0_s]):
+        elif _is_e_step(sym_shapes[in1_s], edge_sym) and _is_static_step(
+            sym_shapes[in0_s]
+        ):
             e_s, w_s = in1_s, in0_s
             e_lbl, w_lbl = labels[1], labels[0]
         else:
@@ -384,6 +393,7 @@ def evaluate_edge_demat_cost(
     linear_final_projection: bool = False,
     linear_final_in_width: int = 0,
     ridge_flops_per_byte: float = 24.0,
+    edge_sym: str = "E",
 ) -> EdgeDematCostDecision:
     """Evaluate whether dematerializing forward + backward E-axis slots is profitable.
 
@@ -407,7 +417,7 @@ def evaluate_edge_demat_cost(
     max_hidden_width = out_width
     for s in non_virt:
         sh = sym_shapes[s]
-        if _is_e_step(sh):
+        if _is_e_step(sh, edge_sym):
             elems_per_edge = int(prod(_tail_shape(sh))) if len(sh) > 1 else 1
             max_hidden_width = max(max_hidden_width, elems_per_edge)
             # Each materialized E-axis buffer incurs at least 1 write + 1 read per edge.
@@ -638,32 +648,37 @@ def match_general_edge_demat_csr(
     pinned_static_steps: frozenset[int] = frozenset(),
     max_width: int = 512,
     max_edge_ops: int = 800,
+    row_sym: str = "N",
+    edge_sym: str = "E",
+    canonical_dst_idx_step: int | None = None,
 ) -> GeneralEdgeDematMatch | None:
-    """Match an arbitrary non-BSS ``E->N`` multi-scatter + ``N->E`` reverse-AD region for full E-demat."""
+    """Match an arbitrary non-BSS ``edge_sym->row_sym`` multi-scatter + reverse-AD region for full demat."""
     u_consts = uniform_constants or {}
     s_offs = static_offsets or {}
 
-    # 1. Identify E-axis runtime inputs (must only use edge_vec, dst_idx, optional dst/src types).
+    # 1. Identify edge-axis runtime inputs (edge_vec, dst_idx, optional dst/src types).
     edge_vec_step: int | None = None
     dst_idx_step: int | None = None
     dst_type_e_step: int | None = None
     src_type_e_step: int | None = None
     allowed_e_inputs: set[int] = set()
     for inp_i in plan.inputs:
-        if not _is_e_step(sym_shapes[inp_i]):
+        if not _is_e_step(sym_shapes[inp_i], edge_sym):
             continue
         name = plan.steps[inp_i].node.attrs.get("name")
         if name == "edge_vec":
             if (
-                sym_shapes[inp_i] != (SymDim("E", 1), SymDim(None, 3))
+                sym_shapes[inp_i] != (SymDim(edge_sym, 1), SymDim(None, 3))
                 or plan.steps[inp_i].node.spec.dtype != "float32"
             ):
                 return None
             edge_vec_step = inp_i
             allowed_e_inputs.add(inp_i)
-        elif name == "dst_idx":
+        elif (
+            canonical_dst_idx_step is not None and inp_i == canonical_dst_idx_step
+        ) or (canonical_dst_idx_step is None and name == "dst_idx"):
             if (
-                sym_shapes[inp_i] != (SymDim("E", 1),)
+                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
                 or plan.steps[inp_i].node.spec.dtype != "int64"
             ):
                 return None
@@ -671,7 +686,7 @@ def match_general_edge_demat_csr(
             allowed_e_inputs.add(inp_i)
         elif name == "dst_type_e":
             if (
-                sym_shapes[inp_i] != (SymDim("E", 1),)
+                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
                 or plan.steps[inp_i].node.spec.dtype != "int64"
             ):
                 return None
@@ -679,7 +694,7 @@ def match_general_edge_demat_csr(
             allowed_e_inputs.add(inp_i)
         elif name == "src_type_e":
             if (
-                sym_shapes[inp_i] != (SymDim("E", 1),)
+                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
                 or plan.steps[inp_i].node.spec.dtype != "int64"
             ):
                 return None
@@ -692,7 +707,7 @@ def match_general_edge_demat_csr(
     if edge_vec_step is None or dst_idx_step is None:
         return None
 
-    # 2. Verify edge_grad output exists and is the ONLY E-axis program output.
+    # 2. Verify edge_grad output exists and is the ONLY edge-axis program output.
     outputs_map = dict(plan.outputs)
     edge_grad_step = outputs_map.get("edge_grad")
     if (
@@ -702,12 +717,12 @@ def match_general_edge_demat_csr(
     ):
         return None
     if (
-        sym_shapes[edge_grad_step] != (SymDim("E", 1), SymDim(None, 3))
+        sym_shapes[edge_grad_step] != (SymDim(edge_sym, 1), SymDim(None, 3))
         or plan.steps[edge_grad_step].node.spec.dtype != "float32"
     ):
         return None
     for out_name, out_s in outputs_map.items():
-        if out_name != "edge_grad" and _is_e_step(sym_shapes[out_s]):
+        if out_name != "edge_grad" and _is_e_step(sym_shapes[out_s], edge_sym):
             return None
 
     # 3. Locate all forward runtime_indexed_scatter_add(payload_e, dst_idx) with axes == (0,).
@@ -724,7 +739,9 @@ def match_general_edge_demat_csr(
         pay_s, idx_s = st.inputs
         if idx_s != dst_idx_step:
             continue
-        if not _is_n_step(sym_shapes[i]) or not _is_e_step(sym_shapes[pay_s]):
+        if not _is_n_step(sym_shapes[i], row_sym) or not _is_e_step(
+            sym_shapes[pay_s], edge_sym
+        ):
             continue
         dt = st.node.spec.dtype
         if dt not in ("float32", "float64") or plan.steps[pay_s].node.spec.dtype != dt:
@@ -763,7 +780,7 @@ def match_general_edge_demat_csr(
             continue
         if _is_static_step(sym_shapes[s]):
             continue
-        if not _is_e_step(sym_shapes[s]) or s in excluded_steps:
+        if not _is_e_step(sym_shapes[s], edge_sym) or s in excluded_steps:
             return None
         if not _validate_demat_edge_step(
             plan,
@@ -774,14 +791,15 @@ def match_general_edge_demat_csr(
             src_type_e_step=src_type_e_step,
             static_offsets=s_offs,
             uniform_constants=u_consts,
+            edge_sym=edge_sym,
         ):
             return None
         fwd_set.add(s)
         stack.extend(plan.steps[s].inputs)
 
-    # 5. Collect and validate all backward E-axis ancestors of edge_grad_step.
-    #    May cross from N-axis into E-axis via any runtime_indexed_select(d_out, dst_idx)
-    #    where d_out has shape (N, *tail) in float32/float64 (or uniform constant).
+    # 5. Collect and validate all backward edge-axis ancestors of edge_grad_step.
+    #    May cross from row-axis into edge-axis via any runtime_indexed_select(d_out, dst_idx)
+    #    where d_out has shape (row_sym, *tail) in float32/float64 (or uniform constant).
     bwd_set: set[int] = set()
     bwd_gathers_by_step: dict[int, EdgeDematBwdGatherSpec] = {}
     stack = [edge_grad_step]
@@ -791,7 +809,7 @@ def match_general_edge_demat_csr(
             continue
         if _is_static_step(sym_shapes[s]):
             continue
-        if not _is_e_step(sym_shapes[s]) or s in excluded_steps:
+        if not _is_e_step(sym_shapes[s], edge_sym) or s in excluded_steps:
             return None
         st = plan.steps[s]
         if (
@@ -799,7 +817,7 @@ def match_general_edge_demat_csr(
             and len(st.inputs) == 2
             and tuple(st.node.attrs.get("axes", ())) == (0,)
             and st.inputs[1] == dst_idx_step
-            and _is_n_step(sym_shapes[st.inputs[0]])
+            and _is_n_step(sym_shapes[st.inputs[0]], row_sym)
         ):
             cand_dout = st.inputs[0]
             dout_dt = plan.steps[cand_dout].node.spec.dtype
@@ -840,6 +858,7 @@ def match_general_edge_demat_csr(
             src_type_e_step=src_type_e_step,
             static_offsets=s_offs,
             uniform_constants=u_consts,
+            edge_sym=edge_sym,
         ):
             return None
         bwd_set.add(s)
@@ -855,13 +874,13 @@ def match_general_edge_demat_csr(
     if total_bwd_w > max_width:
         return None
 
-    # 6. Verify NO non-absorbed E-axis steps remain in the entire program!
+    # 6. Verify NO non-absorbed edge-axis steps remain in the entire program!
     absorbed_all = fwd_set | bwd_set
     extra_virt_e: set[int] = set()
     for i, st in enumerate(plan.steps):
         if i in allowed_e_inputs or i in absorbed_all or i in excluded_steps:
             continue
-        if _is_e_step(sym_shapes[i]):
+        if _is_e_step(sym_shapes[i], edge_sym):
             if st.virtual and all(
                 (
                     ch in allowed_e_inputs
@@ -961,6 +980,7 @@ def match_general_edge_demat_csr(
         out_width=out_width,
         max_edge_ops=max_edge_ops,
         max_width=max_width,
+        edge_sym=edge_sym,
     )
     if not cost.profitable:
         return None
@@ -986,6 +1006,8 @@ def match_general_edge_demat_csr(
         all_absorbed_e_steps=all_absorbed,
         cost=cost,
         mutable_static_deps=tuple(sorted(mut_static_deps)),
+        row_sym=row_sym,
+        edge_sym=edge_sym,
     )
 
 
@@ -1031,7 +1053,7 @@ def emit_general_edge_demat_kernels(
         sh = sym_shapes[s]
         return (
             int(prod(_tail_shape(sh)))
-            if _is_e_step(sh)
+            if _is_e_step(sh, m.edge_sym)
             else int(prod(d.factor for d in sh))
         )
 
@@ -1241,7 +1263,7 @@ def emit_general_edge_demat_kernels(
             if op == "einsum" and allow_inline_einsum:
                 st = plan.steps[s]
                 in0_s, in1_s = st.inputs
-                e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+                e_in_s = in0_s if _is_e_step(sym_shapes[in0_s], m.edge_sym) else in1_s
                 k_dim = _w(e_in_s)
                 # Only inline expanding einsums (m_dim > 16 >= k_dim) to eliminate
                 # wide output arrays/stack frames; shrinking einsums (m_dim <= 16 < k_dim)

@@ -1108,3 +1108,152 @@ def test_domain_agnostic_aliases_env_vars_and_array_api_tracer(
     assert m.row_scalar_step == 9
     assert m.row_scalar_dtype == "float64"
     assert m.total_scalar_step == 10
+
+
+def test_edge_gemm_csr_and_hessian_block_granularity_symbol_agnostic() -> None:
+    """Verify edge_gemm_csr fires on non-N/E symbols and hessian_coloring supports block granularity."""
+    from generative_compiler.tensor.hessian_coloring import (
+        plan_hessian_coloring,
+        validate_explicit_hessian_support,
+    )
+
+    # 1. Fused edge-GEMM + CSR scatter on arbitrary dynamic symbols ("V", "K") + "target_idx".
+    rng = np.random.default_rng(77)
+    tr = ArrayApiTracer()
+    feat_k = tr.register_input("feat_k", (24, 4), dtype="float32")
+    tgt_idx = tr.register_input("target_idx", (24,), dtype="int64")
+    w1_val = rng.normal(scale=0.3, size=(4, 16)).astype(np.float32)
+    b1_val = rng.normal(scale=0.1, size=(16,)).astype(np.float32)
+    w2_val = rng.normal(scale=0.3, size=(16, 8)).astype(np.float32)
+    w1 = tr.register_input("w1", w1_val.shape, dtype="float32")
+    b1 = tr.register_input("b1", b1_val.shape, dtype="float32")
+    w2 = tr.register_input("w2", w2_val.shape, dtype="float32")
+    with tr.activate():
+        h = xp.tanh((feat_k @ w1) + b1)
+        msg = xp.tanh(h @ w2)
+        agg = tr.scatter_add(tr.zeros((6, 8), dtype="float32"), tgt_idx, msg, axis=0)
+    prog = optimize(Program({"agg": agg.node}))
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes={"feat_k": {0: "K"}, "target_idx": {0: "K"}},
+        symbol_order=("V", "K"),
+        index_target_symbols={"target_idx": "V"},
+        weight_feeds={"w1": w1_val, "b1": b1_val, "w2": w2_val},
+        target="sm_80",
+        gemm_precision="fp32",
+    )
+    assert bundle.manifest["edge_gemm_csr_fused"] is True
+    assert bundle.manifest["edge_gemm_csr_rejection_reason"] is None
+
+    # 2. Domain-neutral granularity="block" on arbitrary trailing block_size=4 (coord_shape=(8, 4)).
+    adj = np.eye(8, dtype=bool)
+    for i in range(7):
+        adj[i, i + 1] = adj[i + 1, i] = True
+    sup_block = validate_explicit_hessian_support(adj, (8, 4), granularity="block")
+    sup_atom = validate_explicit_hessian_support(adj, (8, 4), granularity="atom")
+    assert sup_block.granularity == "block"
+    assert sup_block.n_blocks == sup_block.n_atoms == 8
+    assert sup_block.block_size == sup_block.coord_axis_size == 4
+    assert np.array_equal(sup_block.to_coord_mask(), sup_atom.to_coord_mask())
+
+    plan_block = plan_hessian_coloring(
+        explicit_support=adj, coord_shape=(8, 4), granularity="block", use_cache=False
+    )
+    plan_atom = plan_hessian_coloring(
+        explicit_support=adj, coord_shape=(8, 4), granularity="atom", use_cache=False
+    )
+    assert plan_block.granularity == "block"
+    assert plan_block.used_coloring is True
+    assert plan_block.num_block_colors == plan_atom.num_atom_colors == 3
+    assert plan_block.num_colors == 12
+    assert plan_block.full_directions == 32
+    assert np.array_equal(plan_block.build_directions(), plan_atom.build_directions())
+
+
+def test_fus008_pure_forward_fp64_multi_output_mlp(tmp_path: Path) -> None:
+    """Verify FUS008 pure-forward SMEM fusion also supports uniform float64 MLPs."""
+    rng = np.random.default_rng(2027)
+    tr = ArrayApiTracer()
+    x_arr = tr.register_input("x", (16, 20), dtype="float64")
+    weights: dict[str, np.ndarray] = {}
+    with tr.activate():
+        w0 = rng.normal(scale=0.25, size=(20, 32)).astype(np.float64)
+        b0 = rng.normal(scale=0.1, size=(32,)).astype(np.float64)
+        w1 = rng.normal(scale=0.25, size=(32, 32)).astype(np.float64)
+        b1 = rng.normal(scale=0.1, size=(32,)).astype(np.float64)
+        wo = rng.normal(scale=0.25, size=(32, 6)).astype(np.float64)
+        bo = rng.normal(scale=0.1, size=(6,)).astype(np.float64)
+        weights.update({"w0": w0, "b0": b0, "w1": w1, "b1": b1, "wo": wo, "bo": bo})
+        w0_a = tr.register_input("w0", w0.shape, dtype="float64")
+        b0_a = tr.register_input("b0", b0.shape, dtype="float64")
+        w1_a = tr.register_input("w1", w1.shape, dtype="float64")
+        b1_a = tr.register_input("b1", b1.shape, dtype="float64")
+        wo_a = tr.register_input("wo", wo.shape, dtype="float64")
+        bo_a = tr.register_input("bo", bo.shape, dtype="float64")
+        h0 = xp.tanh((x_arr @ w0_a) + b0_a)
+        z1 = (h0 @ w1_a) + b1_a
+        h1 = h0 + xp.log(1.0 + xp.exp(z1))
+        out = (h1 @ wo_a) + bo_a
+
+    prog = optimize(Program({"out": out.node}))
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes={"x": {0: "B"}},
+        symbol_order=("B",),
+        weight_feeds=weights,
+        target="sm_80",
+        prefix="fwd64_",
+    )
+    assert bundle.manifest["fused_fp32_mlp"] is True
+    assert bundle.manifest["fused_mlp_implementation"] == "fp64_forward_smem"
+    assert bundle.manifest["fused_mlp_operand_precision"] == "fp64"
+    assert "fwd64_fused_fwd_mlp_fp64" in bundle.cuda_source
+    assert "cublasGemmEx(" not in bundle.cuda_source
+
+    nvcc = _find_nvcc()
+    if nvcc is not None:
+        import subprocess
+
+        cu_path = tmp_path / "fwd64.cu"
+        obj_path = tmp_path / "fwd64.o"
+        cu_path.write_text(bundle.cuda_source, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                nvcc,
+                "-O3",
+                "-std=c++17",
+                "-arch=sm_80",
+                "-c",
+                str(cu_path),
+                "-o",
+                str(obj_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"nvcc failed:\n{proc.stderr}"
+
+    if _has_real_cuda_gpu():
+        exe = compile_and_load(
+            prog,
+            backend="cuda",
+            dynamic_axes={"x": {0: "B"}},
+            symbol_order=("B",),
+            weight_feeds=weights,
+            cache_dir=str(tmp_path),
+        )
+        try:
+            assert exe.manifest["fused_mlp_implementation"] == "fp64_forward_smem"
+            for n_rows in (1, 17, 64):
+                x_in = rng.normal(size=(n_rows, 20)).astype(np.float64)
+                h0_r = np.tanh(x_in @ w0 + b0)
+                z1_r = h0_r @ w1 + b1
+                h1_r = h0_r + np.log1p(np.exp(z1_r))
+                ref = h1_r @ wo + bo
+                got = exe.run({"x": x_in})["out"]
+                np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+        finally:
+            exe.close()
