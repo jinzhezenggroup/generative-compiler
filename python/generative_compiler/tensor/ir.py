@@ -108,7 +108,19 @@ class PrimitiveContract:
 
 
 TRANSCENDENTALS = frozenset(
-    ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh", "erf", "erfc")
+    (
+        "exp",
+        "expm1",
+        "log",
+        "log1p",
+        "sqrt",
+        "power",
+        "sin",
+        "cos",
+        "tanh",
+        "erf",
+        "erfc",
+    )
 )
 BINARY_TRANSCENDENTALS = frozenset(("atan2",))
 COMPARISONS = frozenset(

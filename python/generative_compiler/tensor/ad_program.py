@@ -2047,7 +2047,18 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
         return multiply(*inputs)
     if node.op == "divide":
         return divide(*inputs)
-    if node.op in ("exp", "expm1", "log", "log1p", "sqrt", "sin", "cos", "tanh", "erf", "erfc"):
+    if node.op in (
+        "exp",
+        "expm1",
+        "log",
+        "log1p",
+        "sqrt",
+        "sin",
+        "cos",
+        "tanh",
+        "erf",
+        "erfc",
+    ):
         return {
             "exp": exp,
             "expm1": expm1,

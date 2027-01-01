@@ -151,7 +151,19 @@ def _evaluate(
         return operands[0] / operands[1]
     if op == "scaled_bilinear":
         return scaled_bilinear_value(*operands)
-    if op in ("exp", "expm1", "log", "log1p", "sqrt", "power", "sin", "cos", "tanh", "erf", "erfc"):
+    if op in (
+        "exp",
+        "expm1",
+        "log",
+        "log1p",
+        "sqrt",
+        "power",
+        "sin",
+        "cos",
+        "tanh",
+        "erf",
+        "erfc",
+    ):
         value = operands[0]
         if op in ("log", "power") and np.any(value <= 0):
             raise ValueError(f"tensor {op} domain requires strictly positive input")

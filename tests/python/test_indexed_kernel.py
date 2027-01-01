@@ -964,8 +964,12 @@ def test_erf_and_erfc_symbolic_ad_and_interpreter() -> None:
     prog = Program({"y_erf": erf(x), "y_erfc": erfc(x)})
     xs = np.array([-1.7, -0.25, 0.0, 1.35], dtype=np.float64)
     vals = execute(prog, {"x": xs}).outputs
-    np.testing.assert_allclose(vals["y_erf"], np.array([math.erf(v) for v in xs]), atol=1e-14)
-    np.testing.assert_allclose(vals["y_erfc"], np.array([math.erfc(v) for v in xs]), atol=1e-14)
+    np.testing.assert_allclose(
+        vals["y_erf"], np.array([math.erf(v) for v in xs]), atol=1e-14
+    )
+    np.testing.assert_allclose(
+        vals["y_erfc"], np.array([math.erfc(v) for v in xs]), atol=1e-14
+    )
 
     # Check VJP + JVP against exact analytical derivative +/- (2/sqrt(pi)) * exp(-x^2)
     cot = np.array([0.7, -1.2, 0.5, 1.9], dtype=np.float64)
@@ -982,9 +986,7 @@ def test_erf_and_erfc_symbolic_ad_and_interpreter() -> None:
     np.testing.assert_allclose(g_erfc, -cot * exact_d, rtol=1e-13, atol=1e-13)
 
     jvp_prog = linearize(prog, ("x",))
-    jvp_out = execute(
-        jvp_prog.program, {"x": xs, f"{TANGENT_PREFIX}x": cot}
-    ).outputs
+    jvp_out = execute(jvp_prog.program, {"x": xs, f"{TANGENT_PREFIX}x": cot}).outputs
     np.testing.assert_allclose(
         jvp_out[f"{TANGENT_PREFIX}y_erf"], cot * exact_d, rtol=1e-13, atol=1e-13
     )
@@ -995,7 +997,9 @@ def test_erf_and_erfc_symbolic_ad_and_interpreter() -> None:
 
 def _screened_erf_pair_spec() -> IndexedStencilSpec:
     """Domain-agnostic screened pair potential using erf + vertex_attr_names + uniform_names."""
-    r = input_tensor("r", TensorSpec((), dtype="float64", role="input", differentiable=True))
+    r = input_tensor(
+        "r", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
     w_0 = input_tensor("w_0", TensorSpec((), dtype="float64", role="input"))
     w_1 = input_tensor("w_1", TensorSpec((), dtype="float64", role="input"))
     alpha = input_tensor("alpha", TensorSpec((), dtype="float64", role="input"))
@@ -1045,12 +1049,24 @@ def _screened_erf_pair_spec() -> IndexedStencilSpec:
 
 def _coord_graph_anisotropic_triplet_spec() -> IndexedStencilSpec:
     """Arbitrary 3-vertex coordinate-graph stencil (pure AD over dx_1..dz_2, zero preset templates)."""
-    dx1 = input_tensor("dx_1", TensorSpec((), dtype="float64", role="input", differentiable=True))
-    dy1 = input_tensor("dy_1", TensorSpec((), dtype="float64", role="input", differentiable=True))
-    dz1 = input_tensor("dz_1", TensorSpec((), dtype="float64", role="input", differentiable=True))
-    dx2 = input_tensor("dx_2", TensorSpec((), dtype="float64", role="input", differentiable=True))
-    dy2 = input_tensor("dy_2", TensorSpec((), dtype="float64", role="input", differentiable=True))
-    dz2 = input_tensor("dz_2", TensorSpec((), dtype="float64", role="input", differentiable=True))
+    dx1 = input_tensor(
+        "dx_1", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dy1 = input_tensor(
+        "dy_1", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dz1 = input_tensor(
+        "dz_1", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dx2 = input_tensor(
+        "dx_2", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dy2 = input_tensor(
+        "dy_2", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dz2 = input_tensor(
+        "dz_2", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
     k = input_tensor("k", TensorSpec((), dtype="float64", role="input"))
     c0 = input_tensor("c0", TensorSpec((), dtype="float64", role="input"))
     dot12 = add(add(multiply(dx1, dx2), multiply(dy1, dy2)), multiply(dz1, dz2))
@@ -1096,7 +1112,9 @@ def test_coord_graph_vertex_attrs_uniforms_and_fp32_to_fp64_cpu(
     alpha = 0.32
     scale = 14.3996
 
-    def eval_screened(prec: str, x_arr: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+    def eval_screened(
+        prec: str, x_arr: np.ndarray
+    ) -> tuple[float, np.ndarray, np.ndarray]:
         fn = getattr(lib, f"cg_screened_erf_pair_{prec}")
         is_f32_grad = prec == "fp32_accum_fp64"
         g_dt = np.float32 if is_f32_grad else np.float64
@@ -1161,7 +1179,9 @@ def test_coord_graph_vertex_attrs_uniforms_and_fp32_to_fp64_cpu(
             xm = coords.copy()
             xp[a, c] += eps
             xm[a, c] -= eps
-            fd_g[a, c] = -(eval_screened("fp64", xp)[0] - eval_screened("fp64", xm)[0]) / (2.0 * eps)
+            fd_g[a, c] = -(
+                eval_screened("fp64", xp)[0] - eval_screened("fp64", xm)[0]
+            ) / (2.0 * eps)
     np.testing.assert_allclose(g64, fd_g, rtol=1e-7, atol=1e-7)
 
     # Verify coord_graph 3-vertex anisotropic stencil against FD + translation invariance + affine strain
@@ -1187,12 +1207,24 @@ def test_coord_graph_vertex_attrs_uniforms_and_fp32_to_fp64_cpu(
             xp[a, c] += eps
             xm[a, c] -= eps
             vp, _, _ = _call_cpu_stencil(
-                lib, "cg_coord_triplet_dot_fp64", indices=tri_idx, params=tri_params,
-                coords=xp, h6=h6, hinv6=hinv6, periodic_mask=7
+                lib,
+                "cg_coord_triplet_dot_fp64",
+                indices=tri_idx,
+                params=tri_params,
+                coords=xp,
+                h6=h6,
+                hinv6=hinv6,
+                periodic_mask=7,
             )
             vm, _, _ = _call_cpu_stencil(
-                lib, "cg_coord_triplet_dot_fp64", indices=tri_idx, params=tri_params,
-                coords=xm, h6=h6, hinv6=hinv6, periodic_mask=7
+                lib,
+                "cg_coord_triplet_dot_fp64",
+                indices=tri_idx,
+                params=tri_params,
+                coords=xm,
+                h6=h6,
+                hinv6=hinv6,
+                periodic_mask=7,
             )
             fd_cg[a, c] = -(vp - vm) / (2.0 * eps)
     np.testing.assert_allclose(g_cg, fd_cg, rtol=1e-7, atol=1e-7)
@@ -1209,11 +1241,25 @@ def test_coord_graph_vertex_attrs_uniforms_and_fp32_to_fp64_cpu(
         e_p = np.eye(3) + eps * d_mat
         e_m = np.eye(3) - eps * d_mat
         vp, _, _ = _call_cpu_stencil(
-            lib, "cg_coord_triplet_dot_fp64", indices=tri_idx, params=tri_params,
-            coords=coords @ e_p.T, h6=None, hinv6=None, periodic_mask=0
+            lib,
+            "cg_coord_triplet_dot_fp64",
+            indices=tri_idx,
+            params=tri_params,
+            coords=coords @ e_p.T,
+            h6=None,
+            hinv6=None,
+            periodic_mask=0,
         )
         vm, _, _ = _call_cpu_stencil(
-            lib, "cg_coord_triplet_dot_fp64", indices=tri_idx, params=tri_params,
-            coords=coords @ e_m.T, h6=None, hinv6=None, periodic_mask=0
+            lib,
+            "cg_coord_triplet_dot_fp64",
+            indices=tri_idx,
+            params=tri_params,
+            coords=coords @ e_m.T,
+            h6=None,
+            hinv6=None,
+            periodic_mask=0,
         )
-        np.testing.assert_allclose(s_cg[comp], -(vp - vm) / (2.0 * eps), rtol=1e-7, atol=1e-7)
+        np.testing.assert_allclose(
+            s_cg[comp], -(vp - vm) / (2.0 * eps), rtol=1e-7, atol=1e-7
+        )

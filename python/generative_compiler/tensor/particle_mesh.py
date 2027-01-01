@@ -696,9 +696,7 @@ def emit_particle_mesh_header(
         f"{ns_open}\n\n"
         f"{prelude}\n"
         "#ifdef __CUDACC__\n"
-        f"{bsp_helpers}\n"
-        + "\n".join(cuda_parts)
-        + "\n#endif\n\n"
+        f"{bsp_helpers}\n" + "\n".join(cuda_parts) + "\n#endif\n\n"
         f"{ns_close}\n"
     )
 

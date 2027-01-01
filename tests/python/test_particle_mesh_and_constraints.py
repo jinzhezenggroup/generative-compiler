@@ -204,16 +204,19 @@ extern "C" int run_cons_cpu(
     x = x_prev + rng.uniform(-0.025, 0.025, size=x_prev.shape)
     v = rng.uniform(-0.5, 0.5, size=x_prev.shape)
     inv_m = np.array(
-        [1.0 / 16.0, 1.0, 1.0] + [1.0 / 12.0 if i in (3, 5, 8, 12, 14, 16) else 1.0 for i in range(3, 17)],
+        [1.0 / 16.0, 1.0, 1.0]
+        + [1.0 / 12.0 if i in (3, 5, 8, 12, 14, 16) else 1.0 for i in range(3, 17)],
         dtype=np.float64,
     )
     masses = 1.0 / inv_m
-    com_tri_before = (
-        masses[0] * x[0] + masses[1] * x[1] + masses[2] * x[2]
-    ) / np.sum(masses[:3])
+    com_tri_before = (masses[0] * x[0] + masses[1] * x[1] + masses[2] * x[2]) / np.sum(
+        masses[:3]
+    )
 
     h6 = np.array([25.0, 25.0, 25.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    hinv6 = np.array([1.0 / 25.0, 1.0 / 25.0, 1.0 / 25.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    hinv6 = np.array(
+        [1.0 / 25.0, 1.0 / 25.0, 1.0 / 25.0, 0.0, 0.0, 0.0], dtype=np.float64
+    )
     stress6 = np.zeros(6, dtype=np.float64)
     x_ref = x_prev.copy()
     x_ref[0] += np.array([0.5, 0.0, 0.0])  # trigger drift flag on vertex 0
@@ -246,9 +249,9 @@ extern "C" int run_cons_cpu(
     np.testing.assert_allclose(np.linalg.norm(x[1] - x[0]), d01, atol=1e-11)
     np.testing.assert_allclose(np.linalg.norm(x[2] - x[0]), d01, atol=1e-11)
     np.testing.assert_allclose(np.linalg.norm(x[2] - x[1]), d12, atol=1e-11)
-    com_tri_after = (
-        masses[0] * x[0] + masses[1] * x[1] + masses[2] * x[2]
-    ) / np.sum(masses[:3])
+    com_tri_after = (masses[0] * x[0] + masses[1] * x[1] + masses[2] * x[2]) / np.sum(
+        masses[:3]
+    )
     np.testing.assert_allclose(com_tri_after, com_tri_before, atol=1e-12)
     for a, b in ((0, 1), (0, 2), (1, 2)):
         assert abs(float(np.dot(x[b] - x[a], v[b] - v[a]))) < 1e-11
@@ -494,15 +497,21 @@ extern "C" int test_cons_gpu_spfp(
     fn_pm.restype = ctypes.c_int
 
     h6 = np.array([12.0, 12.0, 12.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    hinv6 = np.array([1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    hinv6 = np.array(
+        [1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0, 0.0, 0.0, 0.0], dtype=np.float64
+    )
     orig3 = np.zeros(3, dtype=np.float64)
     coords = np.array(
         [[1.3, 2.7, 4.1], [5.8, 3.2, 7.9], [9.1, 8.4, 2.2], [4.4, 9.7, 6.5]],
         dtype=np.float64,
     )
-    weights = np.array([0.8, -0.5, 0.0, -0.3], dtype=np.float64)  # includes 0.0 to test zeroing!
+    weights = np.array(
+        [0.8, -0.5, 0.0, -0.3], dtype=np.float64
+    )  # includes 0.0 to test zeroing!
 
-    def eval_pm(x_arr: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def eval_pm(
+        x_arr: np.ndarray,
+    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         e_out = np.zeros(1, dtype=np.float64)
         g64 = np.zeros_like(x_arr, dtype=np.float64)
         g32 = np.zeros_like(x_arr, dtype=np.float32)
@@ -609,12 +618,27 @@ extern "C" int test_cons_gpu_spfp(
     x = x_prev + rng.uniform(-0.02, 0.02, size=x_prev.shape)
     v = rng.uniform(-0.4, 0.4, size=x_prev.shape)
     inv_m = np.array(
-        [1.0 / 16.0, 1.0, 1.0, 1.0 / 12.0, 1.0, 1.0 / 12.0, 1.0, 1.0, 1.0 / 12.0, 1.0, 1.0, 1.0],
+        [
+            1.0 / 16.0,
+            1.0,
+            1.0,
+            1.0 / 12.0,
+            1.0,
+            1.0 / 12.0,
+            1.0,
+            1.0,
+            1.0 / 12.0,
+            1.0,
+            1.0,
+            1.0,
+        ],
         dtype=np.float64,
     )
     masses_g = 1.0 / inv_m
     h6_c = np.array([25.0, 25.0, 25.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    hinv6_c = np.array([1.0 / 25.0, 1.0 / 25.0, 1.0 / 25.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    hinv6_c = np.array(
+        [1.0 / 25.0, 1.0 / 25.0, 1.0 / 25.0, 0.0, 0.0, 0.0], dtype=np.float64
+    )
     flag = np.zeros(1, dtype=np.int32)
 
     assert (

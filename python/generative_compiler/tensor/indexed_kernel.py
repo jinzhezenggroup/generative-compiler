@@ -149,9 +149,7 @@ class IndexedStencilSpec:
             raise ValueError(f"Unsupported geometry: {self.geometry!r}")
         if self.geometry == "coord_graph":
             if self.coord_arity is None or self.coord_arity < 2:
-                raise ValueError(
-                    "coord_graph geometry requires coord_arity >= 2"
-                )
+                raise ValueError("coord_graph geometry requires coord_arity >= 2")
         elif self.coord_arity is not None and self.coord_arity != _ARITY[self.geometry]:
             raise ValueError(
                 f"coord_arity={self.coord_arity} disagrees with {self.geometry} arity {_ARITY[self.geometry]}"
@@ -413,32 +411,20 @@ def _emit_stencil_body(
     neg_sign_prefix = "" if spec.grad_sign == -1 else "-"
 
     def ldg_i(ptr: str, idx: str) -> str:
-        return (
-            f"__ldg({ptr} + {idx})"
-            if (is_cuda and is_f32_eval)
-            else f"{ptr}[{idx}]"
-        )
+        return f"__ldg({ptr} + {idx})" if (is_cuda and is_f32_eval) else f"{ptr}[{idx}]"
 
     def ldg_x(idx: str) -> str:
         return (
-            f"__ldg(coords + {idx})"
-            if (is_cuda and is_f32_eval)
-            else f"coords[{idx}]"
+            f"__ldg(coords + {idx})" if (is_cuda and is_f32_eval) else f"coords[{idx}]"
         )
 
     def ldg_real(ptr: str, idx: str) -> str:
-        raw = (
-            f"__ldg({ptr} + {idx})"
-            if (is_cuda and is_f32_eval)
-            else f"{ptr}[{idx}]"
-        )
+        raw = f"__ldg({ptr} + {idx})" if (is_cuda and is_f32_eval) else f"{ptr}[{idx}]"
         return f"static_cast<float>({raw})" if is_f32_eval else raw
 
     def add_g(vertex_var: str, comp: int, val: str) -> str:
         cast_val = (
-            f"static_cast<double>({val})"
-            if (is_f32_eval and not grad_is_f32)
-            else val
+            f"static_cast<double>({val})" if (is_f32_eval and not grad_is_f32) else val
         )
         if atomic_scatter:
             return f"{detail_ns}::atomic_add_real(out_grad + 3 * {vertex_var} + {comp}, {cast_val});"
@@ -522,9 +508,7 @@ def _emit_stencil_body(
             )
             lines.append(f"    (void)dx_{slot}; (void)dy_{slot}; (void)dz_{slot};")
         lines.append(ir_call)
-        lines.append(
-            f"    {scalar_t} g0x = 0.0{sfx}, g0y = 0.0{sfx}, g0z = 0.0{sfx};"
-        )
+        lines.append(f"    {scalar_t} g0x = 0.0{sfx}, g0y = 0.0{sfx}, g0z = 0.0{sfx};")
         for slot in range(1, arity):
             gx_e = (
                 f"{sign_prefix}dval_ddx_{slot}"
@@ -549,9 +533,7 @@ def _emit_stencil_body(
                 f"{add_g(f'v_{slot}', 1, f'gy_{slot}')} "
                 f"{add_g(f'v_{slot}', 2, f'gz_{slot}')}"
             )
-            lines.append(
-                f"    g0x -= gx_{slot}; g0y -= gy_{slot}; g0z -= gz_{slot};"
-            )
+            lines.append(f"    g0x -= gx_{slot}; g0y -= gy_{slot}; g0z -= gz_{slot};")
         lines.append(
             f"    {add_g('v_0', 0, 'g0x')} {add_g('v_0', 1, 'g0y')} {add_g('v_0', 2, 'g0z')}"
         )
@@ -788,7 +770,9 @@ def _emit_stencil_kernel(
     c_sym = f"{symbol_prefix}_{spec.name}_{precision}"
     if is_cuda:
         k_sym = f"{c_sym}_kernel"
-        cast_d = (lambda x: f"static_cast<double>({x})") if is_f32_eval else (lambda x: x)
+        cast_d = (
+            (lambda x: f"static_cast<double>({x})") if is_f32_eval else (lambda x: x)
+        )
         k_qual = "static __global__" if header_mode else "__global__"
         wrapper = (
             f"""inline cudaError_t launch_{spec.name}_{precision}(

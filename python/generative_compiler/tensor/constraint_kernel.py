@@ -47,7 +47,11 @@ class ConstraintSuiteSpec:
 
 
 def _emit_rigid_triangle_pos(
-    *, prec: ConstraintPrecision, target: typing.Literal["cuda", "cpp"], prefix: str, block_threads: int
+    *,
+    prec: ConstraintPrecision,
+    target: typing.Literal["cuda", "cpp"],
+    prefix: str,
+    block_threads: int,
 ) -> str:
     is_cuda = target == "cuda"
     is_f32 = prec == "fp32_local_frame"
@@ -74,8 +78,7 @@ def _emit_rigid_triangle_pos(
         raw = ldg(ptr, idx)
         return f"static_cast<float>({raw})" if is_f32 else raw
 
-    drift_block = (
-        f"""    if (drift_flag_out != nullptr && coords_ref != nullptr) {{
+    drift_block = f"""    if (drift_flag_out != nullptr && coords_ref != nullptr) {{
       const double d0x = (ox0 + {cast_d("dox + dxo")}) - {ldg("coords_ref", "3 * i0 + 0")};
       const double d0y = (oy0 + {cast_d("doy + dyo")}) - {ldg("coords_ref", "3 * i0 + 1")};
       const double d0z = (oz0 + {cast_d("doz + dzo")}) - {ldg("coords_ref", "3 * i0 + 2")};
@@ -83,7 +86,6 @@ def _emit_rigid_triangle_pos(
         {"atomicOr(drift_flag_out, drift_flag_bit);" if is_cuda else "*drift_flag_out |= drift_flag_bit;"}
       }}
     }}"""
-    )
 
     core = f"""    const int32_t i0 = {ldg("tri_indices", "3 * s + 0")};
     const int32_t i1 = {ldg("tri_indices", "3 * s + 1")};
@@ -309,7 +311,11 @@ inline cudaError_t launch_rigid_triangle_pos_{prec}(
 
 
 def _emit_rigid_triangle_vel(
-    *, prec: ConstraintPrecision, target: typing.Literal["cuda", "cpp"], prefix: str, block_threads: int
+    *,
+    prec: ConstraintPrecision,
+    target: typing.Literal["cuda", "cpp"],
+    prefix: str,
+    block_threads: int,
 ) -> str:
     is_cuda = target == "cuda"
     is_f32 = prec == "fp32_local_frame"
@@ -441,7 +447,11 @@ inline cudaError_t launch_rigid_triangle_vel_{prec}(
 
 
 def _emit_distance_graph_pos(
-    *, prec: ConstraintPrecision, target: typing.Literal["cuda", "cpp"], prefix: str, block_threads: int
+    *,
+    prec: ConstraintPrecision,
+    target: typing.Literal["cuda", "cpp"],
+    prefix: str,
+    block_threads: int,
 ) -> str:
     is_cuda = target == "cuda"
     is_f32 = prec == "fp32_local_frame"
@@ -813,7 +823,11 @@ inline cudaError_t launch_distance_graph_pos_{prec}(
 
 
 def _emit_distance_graph_vel(
-    *, prec: ConstraintPrecision, target: typing.Literal["cuda", "cpp"], prefix: str, block_threads: int
+    *,
+    prec: ConstraintPrecision,
+    target: typing.Literal["cuda", "cpp"],
+    prefix: str,
+    block_threads: int,
 ) -> str:
     is_cuda = target == "cuda"
     is_f32 = prec == "fp32_local_frame"
@@ -1059,42 +1073,66 @@ def emit_constraint_header(
     for prec in dict.fromkeys(cfg.precisions):
         cuda_blocks.append(
             _emit_rigid_triangle_pos(
-                prec=prec, target="cuda", prefix=f"{symbol_prefix}_cu", block_threads=cfg.block_threads
+                prec=prec,
+                target="cuda",
+                prefix=f"{symbol_prefix}_cu",
+                block_threads=cfg.block_threads,
             )
         )
         cuda_blocks.append(
             _emit_rigid_triangle_vel(
-                prec=prec, target="cuda", prefix=f"{symbol_prefix}_cu", block_threads=cfg.block_threads
+                prec=prec,
+                target="cuda",
+                prefix=f"{symbol_prefix}_cu",
+                block_threads=cfg.block_threads,
             )
         )
         cuda_blocks.append(
             _emit_distance_graph_pos(
-                prec=prec, target="cuda", prefix=f"{symbol_prefix}_cu", block_threads=cfg.block_threads
+                prec=prec,
+                target="cuda",
+                prefix=f"{symbol_prefix}_cu",
+                block_threads=cfg.block_threads,
             )
         )
         cuda_blocks.append(
             _emit_distance_graph_vel(
-                prec=prec, target="cuda", prefix=f"{symbol_prefix}_cu", block_threads=cfg.block_threads
+                prec=prec,
+                target="cuda",
+                prefix=f"{symbol_prefix}_cu",
+                block_threads=cfg.block_threads,
             )
         )
     cpu_blocks.append(
         _emit_rigid_triangle_pos(
-            prec="fp64", target="cpp", prefix=f"{symbol_prefix}_cpu", block_threads=cfg.block_threads
+            prec="fp64",
+            target="cpp",
+            prefix=f"{symbol_prefix}_cpu",
+            block_threads=cfg.block_threads,
         )
     )
     cpu_blocks.append(
         _emit_rigid_triangle_vel(
-            prec="fp64", target="cpp", prefix=f"{symbol_prefix}_cpu", block_threads=cfg.block_threads
+            prec="fp64",
+            target="cpp",
+            prefix=f"{symbol_prefix}_cpu",
+            block_threads=cfg.block_threads,
         )
     )
     cpu_blocks.append(
         _emit_distance_graph_pos(
-            prec="fp64", target="cpp", prefix=f"{symbol_prefix}_cpu", block_threads=cfg.block_threads
+            prec="fp64",
+            target="cpp",
+            prefix=f"{symbol_prefix}_cpu",
+            block_threads=cfg.block_threads,
         )
     )
     cpu_blocks.append(
         _emit_distance_graph_vel(
-            prec="fp64", target="cpp", prefix=f"{symbol_prefix}_cpu", block_threads=cfg.block_threads
+            prec="fp64",
+            target="cpp",
+            prefix=f"{symbol_prefix}_cpu",
+            block_threads=cfg.block_threads,
         )
     )
 
