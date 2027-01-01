@@ -790,18 +790,20 @@ int {prefix}jit_sync(void* ptr, void* stream_ptr) {{
 """
 
 
+_NUMPY_DTYPES: dict[str, np.dtype[typing.Any]] = {
+    "float32": np.dtype(np.float32),
+    "float64": np.dtype(np.float64),
+    "int64": np.dtype(np.int64),
+    "bool": np.dtype(np.bool_),
+    "complex64": np.dtype(np.complex64),
+    "complex128": np.dtype(np.complex128),
+}
+
+
 def _dtype_to_numpy(dtype: str) -> np.dtype[typing.Any]:
-    mapping = {
-        "float32": np.dtype(np.float32),
-        "float64": np.dtype(np.float64),
-        "int64": np.dtype(np.int64),
-        "bool": np.dtype(np.bool_),
-        "complex64": np.dtype(np.complex64),
-        "complex128": np.dtype(np.complex128),
-    }
-    if dtype not in mapping:
+    if dtype not in _NUMPY_DTYPES:
         raise ValueError(f"Unsupported native JIT dtype: {dtype!r}")
-    return mapping[dtype]
+    return _NUMPY_DTYPES[dtype]
 
 
 def _atomic_build_shared(

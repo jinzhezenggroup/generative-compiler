@@ -141,12 +141,8 @@ class SparseInputContract:
         """Return the expected ``new_values``/``delta`` shape for ``patch_size`` entries."""
         if type(patch_size) is not int or patch_size < 0:
             raise ValueError("patch_size must be a nonnegative integer")
-        if _is_contiguous(self.contracted_axes):
-            c0 = self.contracted_axes[0]
-            before = self.full_shape[:c0]
-            after = self.full_shape[c0 + len(self.contracted_axes) :]
-            return (*before, patch_size, *after)
-        return (patch_size, *self.free_shape)
+        pos = self.patch_axis_position
+        return (*self.free_shape[:pos], patch_size, *self.free_shape[pos:])
 
 
 @dataclass(frozen=True)
@@ -1629,6 +1625,10 @@ def _selector_for_coords(
     coords_2d: np.ndarray,
 ) -> tuple[typing.Any, ...]:
     """Build a NumPy fancy-indexing tuple mapping ``coords_2d`` onto ``contracted_axes``."""
+    if len(contracted_axes) == 1:
+        selector: list[typing.Any] = [slice(None)] * full_ndim
+        selector[contracted_axes[0]] = coords_2d[:, 0]
+        return tuple(selector)
     axis_to_col = {ax: col for col, ax in enumerate(contracted_axes)}
     return tuple(
         coords_2d[:, axis_to_col[ax]] if ax in axis_to_col else slice(None)
@@ -1677,6 +1677,8 @@ def _coerce_patch_values(
     import numpy as np  # noqa: TID251
 
     arr = np.asarray(raw)
+    if arr.dtype == target_dtype:
+        return arr.copy(order="C")
     if target_dtype in ("float32", "float64"):
         if (
             arr.dtype == np.bool_
@@ -1893,6 +1895,9 @@ class IncrementalContractionSession:
 
         # Cache statically sized interpreter update programs by patch-size tuple.
         self._static_update_programs: dict[tuple[tuple[str, int], ...], Program] = {}
+        # The plan and cost configuration are immutable for the session. Keep
+        # only the last estimate so varying patch sizes cannot grow the cache.
+        self._last_cost: tuple[dict[str, int], IncrementalCostEstimate] | None = None
 
         # Native CPU JIT handles (compiled lazily / rebound per epoch for weights).
         self._cpu_init_exe: typing.Any = None
@@ -2302,7 +2307,7 @@ class IncrementalContractionSession:
 
         m = len(contracted_axes)
         raw_idx = np.asarray(patch.indices)
-        if raw_idx.dtype == np.bool_ or not np.issubdtype(raw_idx.dtype, np.integer):
+        if raw_idx.dtype != np.int64 and not np.issubdtype(raw_idx.dtype, np.integer):
             raise TypeError(
                 f"patch indices for {name!r} must be integer-typed, got {raw_idx.dtype}"
             )
@@ -2333,29 +2338,39 @@ class IncrementalContractionSession:
             coords_2d = raw_idx.astype(np.int64, copy=True)
 
         k = int(coords_2d.shape[0])
-        for col, extent in enumerate(contracted_extents):
-            if k > 0:
+        # For short one-axis updates the coordinates are already linear keys.
+        # Avoid allocating NumPy masks, computing strides and sorting them.
+        if m == 1 and 0 < k <= 32:
+            keys = coords_2d[:, 0].tolist()
+            if min(keys) < 0 or max(keys) >= contracted_extents[0]:
+                raise ValueError(
+                    f"patch index out of bounds on axis {contracted_axes[0]} "
+                    f"of {name!r} (extent {contracted_extents[0]})"
+                )
+            duplicate = k > 1 and len(set(keys)) != k
+        else:
+            for col, extent in enumerate(contracted_extents):
                 col_vals = coords_2d[:, col]
-                if bool(np.any(col_vals < 0)) or bool(np.any(col_vals >= extent)):
+                if (col_vals < 0).any() or (col_vals >= extent).any():
                     raise ValueError(
                         f"patch index out of bounds on axis {contracted_axes[col]} "
                         f"of {name!r} (extent {extent})"
                     )
-
-        # Reject duplicate coordinate tuples (including k > 1 on a rank-0 scalar).
-        if k > 1:
-            if m == 0:
-                raise ValueError(
-                    f"sparse patch for rank-0 input {name!r} contains duplicate coordinates"
+            duplicate = False
+            if k > 1:
+                if m == 0:
+                    raise ValueError(
+                        f"sparse patch for rank-0 input {name!r} contains duplicate coordinates"
+                    )
+                flat_keys = np.ravel_multi_index(
+                    tuple(coords_2d[:, col] for col in range(m)),
+                    contracted_extents,
                 )
-            flat_keys = np.ravel_multi_index(
-                tuple(coords_2d[:, col] for col in range(m)),
-                contracted_extents,
+                duplicate = np.unique(flat_keys).size != k
+        if duplicate:
+            raise ValueError(
+                f"sparse patch for {name!r} contains duplicate coordinates"
             )
-            if np.unique(flat_keys).size != k:
-                raise ValueError(
-                    f"sparse patch for {name!r} contains duplicate coordinates"
-                )
 
         expected_val_shape = expected_shape_fn(k)
         new_vals = _coerce_patch_values(
@@ -2373,7 +2388,7 @@ class IncrementalContractionSession:
             self._check_finite
             and target_dtype in ("float32", "float64", "complex64", "complex128")
             and k > 0
-            and not np.all(np.isfinite(new_vals))
+            and not np.isfinite(new_vals).all()
         ):
             raise ValueError(f"patch new_values for {name!r} contain non-finite values")
 
@@ -2407,7 +2422,7 @@ class IncrementalContractionSession:
             self._check_finite
             and target_dtype in ("float32", "float64", "complex64", "complex128")
             and k > 0
-            and not np.all(np.isfinite(delta))
+            and not np.isfinite(delta).all()
         ):
             raise ValueError(f"patch delta for {name!r} contains non-finite values")
 
@@ -2511,12 +2526,11 @@ class IncrementalContractionSession:
             for name in count_keys
         }
         total_changed_all = sum(int(v[0].shape[0]) for v in validated_patches.values())
-        total_entries = sum(
-            c.total_contracted_entries for c in self._plan.sparse_contracts.values()
-        )
-
         # 3. Fast O(1) no-op when patch is completely empty and no other dynamic input changed.
         if total_changed_all == 0 and not other_changed:
+            total_entries = sum(
+                c.total_contracted_entries for c in self._plan.sparse_contracts.values()
+            )
             self._version += 1
             diag = IncrementalStepDiagnostics(
                 mode="noop",
@@ -2544,7 +2558,12 @@ class IncrementalContractionSession:
             )
 
         # 4. Select execution mode using strict_bitwise, rebuild_interval, and cost model.
-        cost = self._plan.estimate_cost(changed_counts, config=self._cost_config)
+        if self._last_cost is None or self._last_cost[0] != changed_counts:
+            self._last_cost = (
+                changed_counts,
+                self._plan.estimate_cost(changed_counts, config=self._cost_config),
+            )
+        cost = self._last_cost[1]
         # Also force full replay if a non-incrementalized sparse input was patched
         # without touching an incrementalized contraction.
         has_zero_contract_patch = (

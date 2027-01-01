@@ -432,6 +432,47 @@ def test_patch_validation_and_atomic_state_preservation(packed: bool) -> None:
     np.testing.assert_allclose(ok_res.outputs["charge"], ref, atol=1e-13, rtol=1e-13)
 
 
+def test_single_axis_patch_validation_and_cost_across_widths() -> None:
+    """Short and general checks agree, and a width change re-evaluates cost."""
+    plan = analyze_incremental_contraction(
+        coulomb_program(2, 16, 32, packed=True),
+        invariant_inputs=("factor",),
+        sparse_inputs=("density",),
+        requested_outputs=("charge",),
+    )
+    rng = np.random.default_rng(41)
+    factor = rng.normal(size=(2, 136, 32))
+    density = rng.normal(size=(2, 136))
+    config = IncrementalCostModelConfig(max_update_fraction=32 / 136)
+    with IncrementalContractionSession(plan, cost_config=config) as session:
+        session.initialize({"factor": factor, "density": density})
+        for step, k in enumerate((32, 32, 33, 33, 32)):
+            idx, vals, density = _random_packed_update(rng, density, k)
+            idx = idx.astype(np.int32)[:, None]
+            for bad, reason in ((idx[0, 0], "duplicate"), (-1, "out of bounds")):
+                invalid = idx.copy()
+                invalid[-1, 0] = bad
+                with pytest.raises(ValueError, match=reason):
+                    session.apply_patch(
+                        SparsePatch(base_version=step, indices=invalid, new_values=vals)
+                    )
+                assert session.version == step
+
+            result = session.apply_patch(
+                SparsePatch(base_version=step, indices=idx, new_values=vals)
+            )
+            assert result.diagnostics.changed_entries == k
+            assert result.diagnostics.mode == (
+                "incremental" if k == 32 else "full_replay"
+            )
+            np.testing.assert_allclose(
+                result.outputs["charge"],
+                np.einsum("bp,bpa->ba", density, factor),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+
 def test_invariant_change_ends_or_resets_epoch_and_respects_effects() -> None:
     """Changing any invariant input invalidates or resets the epoch; effects block reuse."""
     prog = coulomb_program(2, 8, 12, packed=True)
