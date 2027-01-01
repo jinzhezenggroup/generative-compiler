@@ -1719,7 +1719,7 @@ def match_fused_static_chains(
     n_steps = len(plan.steps)
     consumers: dict[int, set[int]] = {i: set() for i in range(n_steps)}
     for i, st in enumerate(plan.steps):
-        if i in excluded_steps or i in uniform_constants:
+        if i in uniform_constants:
             continue
         for ch in st.inputs:
             consumers[ch].add(i)
