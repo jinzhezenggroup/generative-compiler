@@ -2919,3 +2919,102 @@ def test_wide_static_support_9col_nt_uniform_const_and_gcd_chunking() -> None:
     # (3) run_grouped_simt_fp32 launch bounds reserve 3 CTAs/SM for kBM == 128.
     src_rgg = emit_run_grouped_simt_fp32_helpers(prefix="trgg_")
     assert "(kBN == 128 ? 2 : (kBM == 128 ? 3 : 4))" in src_rgg
+
+
+def test_training_dag_splitk_prologue_prefetch_and_concat_merge() -> None:
+    """Verify PR #133 general 2nd-order training CUDA emitter passes:
+    1) TileCrossGemm generalizes anchor_step before sibling external consumers of H
+       (e.g. a weight-gradient GEMM ordered between H and G2).
+    2) 3a-merge hoists width-W vec_ew producers into lane-private trailing-axis
+       concat consumers (width 2*W), feeding Mode-2 dynK operand prologues with
+       register-capped 2-stage __ldg prefetch (`pf_0_s*`) and tile-scaled `k_cta`.
+    3) Chunked segments with 4..15 ops enable 4-stream CUDA DAG lanes (`min_ops_dag=4`).
+    """
+    from generative_compiler.tensor.ir import (
+        add,
+        concat,
+        multiply,
+        tanh,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace
+
+    rng = np.random.default_rng(133)
+    tr0 = ArrayApiTracer()
+    x_t = tr0.register_input("x", (16, 32), dtype="float32")
+    a_t = tr0.register_input("a", (16, 32), dtype="float32")
+    b_t = tr0.register_input("b", (16, 32), dtype="float32")
+    w1_t = tr0.register_input("w1", (32, 64), dtype="float32")
+    w2_t = tr0.register_input("w2", (64, 64), dtype="float32")
+    dst_t = tr0.register_input("dst", (16,), dtype="int64")
+
+    # (1) G1 -> Phi(H) -> sibling dW (ordered BEFORE G2 via program outputs) + G2:
+    #     TileCrossGemm must still fuse G1 -> Phi -> G2 with anchor_step < g2.
+    z1 = x_t @ w1_t
+    h1 = z1 * tr0.tanh(z1)
+    dw_sib = tr0.matmul(tr0.matrix_transpose(h1), x_t)
+    y2 = h1 @ w2_t
+    sc_out = tr0.scatter_add(tr0.zeros((8, 64), dtype="float32"), dst_t, y2, axis=0)
+
+    # (2) Two width-32 vec_ew branches concatenated to width-64 plus width-64
+    #     vec_ew feeding a dynamic-K dW: exercises 3a-merge vec_ew -> concat,
+    #     dynK operand prologue with register-capped 2-stage __ldg prefetch
+    #     (`pf_0_s*`), and tile-scaled `const int64_t k_cta =`.
+    p0 = add(tanh(a_t.node), multiply(a_t.node, b_t.node))
+    p1 = add(tanh(b_t.node), multiply(b_t.node, a_t.node))
+    c64_i = Index("c64", IndexSpace("_array_extent_64", "matrix", 64))
+    cat64 = concat((p0, p1), axis=1, index=c64_i)
+    dw_cat = einsum("ek,eh->kh", cat64, y2.node)
+    q64 = multiply(y2.node, tanh(y2.node))
+    dw_q = einsum("eh,ek->hk", q64, y2.node)
+
+    prog = Program(
+        {"dw_sib": dw_sib.node, "sc_out": sc_out.node, "dw_cat": dw_cat, "dw_q": dw_q}
+    )
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bun = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x": {0: "E"}, "a": {0: "E"}, "b": {0: "E"}, "dst": {0: "E"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst": "N"},
+        weight_feeds={},
+        gemm_precision="bf16",
+        prefix="t133_",
+    )
+    src = bun.cuda_source
+    assert "t133_tile_gemm2_r0<" in src
+    assert "const int64_t k_cta =" in src
+    assert "t133_dynk_gemm_tn_pro_" in src
+    assert "pf_0_s" in src
+
+    # (3) Small chunked segment (between 4 and 15 ops) unlocks 4-stream DAG lanes.
+    tr = ArrayApiTracer()
+    x1 = tr.register_input("x1", (19, 64), dtype="float32")
+    x2 = tr.register_input("x2", (19, 64), dtype="float32")
+    wa = tr.register_input("wa", (64, 64), dtype="float32")
+    wb = tr.register_input("wb", (64, 64), dtype="float32")
+    wc = tr.register_input("wc", (64, 64), dtype="float32")
+    wd = tr.register_input("wd", (64, 64), dtype="float32")
+    di = tr.register_input("di", (19,), dtype="int64")
+    u1 = (x1 @ wa) @ wb
+    u2 = (x2 @ wc) @ wd
+    o1 = tr.scatter_add(tr.zeros((7, 64), dtype="float32"), di, u1, axis=0)
+    o2 = tr.scatter_add(tr.zeros((7, 64), dtype="float32"), di, u2, axis=0)
+    du1 = tr.matmul(tr.matrix_transpose(x1), u1)
+    du2 = tr.matmul(tr.matrix_transpose(x2), u2)
+    bun_dag = compile_dynamic_program(
+        Program({"o1": o1.node, "o2": o2.node, "du1": du1.node, "du2": du2.node}),
+        backend="cuda",
+        dynamic_axes={"x1": {0: "E"}, "x2": {0: "E"}, "di": {0: "E"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"di": "N"},
+        weight_feeds={
+            "wa": rng.standard_normal((64, 64)).astype(np.float32) * 0.1,
+            "wb": rng.standard_normal((64, 64)).astype(np.float32) * 0.1,
+            "wc": rng.standard_normal((64, 64)).astype(np.float32) * 0.1,
+            "wd": rng.standard_normal((64, 64)).astype(np.float32) * 0.1,
+        },
+        gemm_precision="bf16",
+        target="sm_120",
+    )
+    assert bun_dag.manifest["chunked_segments"] >= 1
+    assert "cudaStreamWaitEvent(lanes[" in bun_dag.cuda_source

@@ -82,8 +82,15 @@ def _build_chunked_scratch_chain_program() -> tuple[
     h2a = h1_act @ w2
     h2b = h1_act @ w3
     h3 = tr.tanh(h2a + h2b)
-    out_n = tr.scatter_add(tr.zeros((7, 64), dtype="float32"), dst_idx, h3, axis=0)
-    dw = tr.matmul(tr.matrix_transpose(h1_act), h3)
+    # Two-input NodeLocal `h3` cannot be absorbed into a single-input TileCrossGemm,
+    # keeping genuine fp16/bf16 scratch producer -> consumer reuse across `h4a` / `h4b`.
+    w4 = tr.register_input("w4", (64, 64), dtype="float32")
+    w5 = tr.register_input("w5", (64, 64), dtype="float32")
+    h4a = h3 @ w4
+    h4b = h3 @ w5
+    h4 = tr.tanh(h4a + h4b)
+    out_n = tr.scatter_add(tr.zeros((7, 64), dtype="float32"), dst_idx, h4, axis=0)
+    dw = tr.matmul(tr.matrix_transpose(h1_act), h4)
     prog = Program({"out_n": out_n.node, "dw": dw.node, "n_mid": n_mid.node})
     return (
         prog,

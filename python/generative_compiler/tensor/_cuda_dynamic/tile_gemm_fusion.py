@@ -958,9 +958,20 @@ def match_tile_cross_gemm_regions(
         )
         max_in_step = max(all_kernel_ins) if all_kernel_ins else -1
 
-        anchor_step = g2
-        if any(c != -1 and c < g2 for c in all_ext_cons):
-            continue
+        absorbed_cand = ({g1, g2} | phi_steps) - h_virt_keep - shared_virt_keep
+        min_ext_cons = min((c for c in all_ext_cons if c != -1), default=10**9)
+        if g2 < min_ext_cons:
+            anchor_step = g2
+        else:
+            # When an external consumer (e.g. a sibling weight-gradient GEMM)
+            # reads H before G2 in the original topological order, anchor the
+            # fused kernel at the latest absorbed step strictly between
+            # max_in_step and min_ext_cons so both H and G2 are produced before
+            # any consumer reads them while preserving topological order.
+            valid_anchors = [s for s in absorbed_cand if max_in_step < s < min_ext_cons]
+            if not valid_anchors:
+                continue
+            anchor_step = max(valid_anchors)
 
         # Every external input to phi must be produced strictly before anchor_step.
         if len(dyn_ext_ins) > 6:
