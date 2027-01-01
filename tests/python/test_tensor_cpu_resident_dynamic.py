@@ -397,3 +397,115 @@ def test_blis_gemm_and_simd_gemv_bit_exact_across_isa_and_threads(
         runner_generic.close()
         runner_native.close()
         runner_mt.close()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_cpu_model_run_bound_zerocopy_aliasing_and_simd_validate(
+    tmp_path: Path, dtype: str
+) -> None:
+    """Exercise zero-copy CPU model_run_bound, aliasing fallback, and SIMD validate_real_span."""
+    from generative_compiler.tensor import broadcast
+
+    # Large dynamic shape (> 4 KiB) hits the zero-copy model_run_bound path in run()
+    # as well as run_raw_ptrs(). Include identity pass-through, aliased outputs,
+    # and a constant output to exercise bindable=false arena fallback.
+    n = _idx("n", 64)
+    c = _idx("c", 16)
+    x = input_tensor("x", _spec((n, c), dtype))
+    k_const = constant(("5/2",) * 16, TensorSpec((c,), dtype=dtype, role="constant"))
+    k_bcast = broadcast(k_const, (n, c), (1,))
+    scaled = add(
+        add(x, x, coefficients=("3/2", "3/2")),
+        k_bcast,
+    )
+    prog = Program(
+        {
+            "y": scaled,
+            "y_alias": scaled,
+            "x_id": x,
+            "const_out": k_const,
+        }
+    )
+
+    runner = compile_and_load(
+        prog,
+        backend="cpu",
+        dynamic_axes={"x": {0: "N"}},
+        symbol_order=("N",),
+        cache_dir=tmp_path,
+    )
+    rng = np.random.default_rng(31415)
+    try:
+        # 1. Read-only large input via run() (zero-copy > 4 KiB path).
+        x_np = rng.normal(size=(71, 16)).astype(dtype)
+        x_ro = x_np.copy()
+        x_ro.setflags(write=False)
+        out = runner.run({"x": x_ro})
+        exp_y = x_np * np.dtype(dtype).type(3.0) + np.dtype(dtype).type(2.5)
+        np.testing.assert_allclose(out["y"], exp_y, rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(out["y_alias"], out["y"])
+        np.testing.assert_array_equal(out["x_id"], x_np)
+        np.testing.assert_array_equal(
+            out["const_out"], np.full((16,), 2.5, dtype=dtype)
+        )
+
+        # 2. Zero-sized dynamic extent via run() and run_raw_ptrs().
+        x_empty = np.empty((0, 16), dtype=dtype)
+        out_empty = runner.run({"x": x_empty})
+        assert out_empty["y"].shape == (0, 16)
+        assert out_empty["const_out"].shape == (16,)
+
+        # 3. SIMD validate_real_span catches NaN/Inf in both bulk and tail lanes.
+        for bad_idx in (0, 15, 31, 63, -1):
+            bad_x = x_np.copy()
+            bad_x.flat[bad_idx] = np.nan if bad_idx % 2 == 0 else np.inf
+            with pytest.raises(RuntimeError, match="Native CPU execution failed"):
+                runner.run({"x": bad_x})
+
+        # 4. In-place aliasing in run_raw_ptrs() (out_buf IS in_buf) must stay safe.
+        y_inplace = x_np.copy()
+        y_alias_buf = np.empty_like(x_np)
+        x_id_buf = np.empty_like(x_np)
+        c_buf = np.empty((16,), dtype=dtype)
+        runner.run_raw_ptrs(
+            {"x": (y_inplace.ctypes.data, y_inplace.nbytes, False)},
+            {
+                "y": (y_inplace.ctypes.data, y_inplace.nbytes, False),
+                "y_alias": (y_alias_buf.ctypes.data, y_alias_buf.nbytes, False),
+                "x_id": (x_id_buf.ctypes.data, x_id_buf.nbytes, False),
+                "const_out": (c_buf.ctypes.data, c_buf.nbytes, False),
+            },
+            sym_extents=(71,),
+        )
+        np.testing.assert_allclose(y_inplace, exp_y, rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(y_alias_buf, y_inplace)
+        np.testing.assert_array_equal(x_id_buf, x_np)
+        np.testing.assert_array_equal(c_buf, np.full((16,), 2.5, dtype=dtype))
+
+        # 5. Error handling in run_raw_ptrs() bound path.
+        with pytest.raises(ValueError, match="device pointer"):
+            runner.run_raw_ptrs(
+                {"x": (x_np.ctypes.data, x_np.nbytes, True)},
+                {"y": (y_alias_buf.ctypes.data, y_alias_buf.nbytes, False)},
+                sym_extents=(71,),
+            )
+        with pytest.raises(ValueError, match="Input 'x' byte size mismatch"):
+            runner.run_raw_ptrs(
+                {"x": (x_np.ctypes.data, x_np.nbytes - 8, False)},
+                {"y": (y_alias_buf.ctypes.data, y_alias_buf.nbytes, False)},
+                sym_extents=(71,),
+            )
+        with pytest.raises(ValueError, match="Output 'y' byte size mismatch"):
+            runner.run_raw_ptrs(
+                {"x": (x_np.ctypes.data, x_np.nbytes, False)},
+                {"y": (y_alias_buf.ctypes.data, y_alias_buf.nbytes - 8, False)},
+                sym_extents=(71,),
+            )
+        with pytest.raises(RuntimeError, match="Null buffer pointer"):
+            runner.run_raw_ptrs(
+                {"x": (0, x_np.nbytes, False)},
+                {"y": (y_alias_buf.ctypes.data, y_alias_buf.nbytes, False)},
+                sym_extents=(71,),
+            )
+    finally:
+        runner.close()

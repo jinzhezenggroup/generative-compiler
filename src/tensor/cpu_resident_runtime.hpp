@@ -414,17 +414,109 @@ template <class T>
 inline void validate_real_span(const unsigned char* arena, std::size_t offset, std::size_t count,
                                int* error, int step) noexcept {
   int bad = 0;
+  const unsigned char* base = arena + offset;
+  std::size_t z = 0;
+#if defined(__AVX512F__)
+  if constexpr (std::is_same_v<T, double>) {
+    const __m512i exp_mask = _mm512_set1_epi64(static_cast<long long>(0x7ff0000000000000ULL));
+    const std::size_t bulk32 = count & ~std::size_t{31};
+    unsigned int bad_mask = 0u;
+    for (; z < bulk32; z += 32) {
+      const unsigned char* p = base + z * sizeof(double);
+      __m512i v0, v1, v2, v3;
+      std::memcpy(&v0, p + 0, 64);
+      std::memcpy(&v1, p + 64, 64);
+      std::memcpy(&v2, p + 128, 64);
+      std::memcpy(&v3, p + 192, 64);
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi64_mask(_mm512_and_si512(v0, exp_mask), exp_mask));
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi64_mask(_mm512_and_si512(v1, exp_mask), exp_mask));
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi64_mask(_mm512_and_si512(v2, exp_mask), exp_mask));
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi64_mask(_mm512_and_si512(v3, exp_mask), exp_mask));
+    }
+    if (bad_mask != 0u) bad = 1;
+  } else if constexpr (std::is_same_v<T, float>) {
+    const __m512i exp_mask = _mm512_set1_epi32(static_cast<int>(0x7f800000u));
+    const std::size_t bulk64 = count & ~std::size_t{63};
+    unsigned int bad_mask = 0u;
+    for (; z < bulk64; z += 64) {
+      const unsigned char* p = base + z * sizeof(float);
+      __m512i v0, v1, v2, v3;
+      std::memcpy(&v0, p + 0, 64);
+      std::memcpy(&v1, p + 64, 64);
+      std::memcpy(&v2, p + 128, 64);
+      std::memcpy(&v3, p + 192, 64);
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi32_mask(_mm512_and_si512(v0, exp_mask), exp_mask));
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi32_mask(_mm512_and_si512(v1, exp_mask), exp_mask));
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi32_mask(_mm512_and_si512(v2, exp_mask), exp_mask));
+      bad_mask |= static_cast<unsigned int>(
+          _mm512_cmpeq_epi32_mask(_mm512_and_si512(v3, exp_mask), exp_mask));
+    }
+    if (bad_mask != 0u) bad = 1;
+  }
+#elif defined(__AVX2__)
+  if constexpr (std::is_same_v<T, double>) {
+    const __m256i exp_mask = _mm256_set1_epi64x(static_cast<long long>(0x7ff0000000000000ULL));
+    __m256i acc_bad = _mm256_setzero_si256();
+    const std::size_t bulk16 = count & ~std::size_t{15};
+    for (; z < bulk16; z += 16) {
+      const unsigned char* p = base + z * sizeof(double);
+      __m256i v0, v1, v2, v3;
+      std::memcpy(&v0, p + 0, 32);
+      std::memcpy(&v1, p + 32, 32);
+      std::memcpy(&v2, p + 64, 32);
+      std::memcpy(&v3, p + 96, 32);
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi64(_mm256_and_si256(v0, exp_mask), exp_mask));
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi64(_mm256_and_si256(v1, exp_mask), exp_mask));
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi64(_mm256_and_si256(v2, exp_mask), exp_mask));
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi64(_mm256_and_si256(v3, exp_mask), exp_mask));
+    }
+    if (!_mm256_testz_si256(acc_bad, acc_bad)) bad = 1;
+  } else if constexpr (std::is_same_v<T, float>) {
+    const __m256i exp_mask = _mm256_set1_epi32(static_cast<int>(0x7f800000u));
+    __m256i acc_bad = _mm256_setzero_si256();
+    const std::size_t bulk32 = count & ~std::size_t{31};
+    for (; z < bulk32; z += 32) {
+      const unsigned char* p = base + z * sizeof(float);
+      __m256i v0, v1, v2, v3;
+      std::memcpy(&v0, p + 0, 32);
+      std::memcpy(&v1, p + 32, 32);
+      std::memcpy(&v2, p + 64, 32);
+      std::memcpy(&v3, p + 96, 32);
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi32(_mm256_and_si256(v0, exp_mask), exp_mask));
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi32(_mm256_and_si256(v1, exp_mask), exp_mask));
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi32(_mm256_and_si256(v2, exp_mask), exp_mask));
+      acc_bad =
+          _mm256_or_si256(acc_bad, _mm256_cmpeq_epi32(_mm256_and_si256(v3, exp_mask), exp_mask));
+    }
+    if (!_mm256_testz_si256(acc_bad, acc_bad)) bad = 1;
+  }
+#else
   // Give the vectorizer a full group even for runtime-sized spans. Using a
   // masked upper bound guarantees z += 16 cannot wrap and avoids GCC
   // -Waggressive-loop-optimizations warnings on the scalar tail loop.
   const std::size_t bulk = count & ~std::size_t{15};
-  for (std::size_t z = 0; z < bulk; z += 16) {
+  for (; z < bulk; z += 16) {
     for (std::size_t j = 0; j < 16; ++j) {
-      bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(arena, offset, z + j)));
+      bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(base, 0, z + j)));
     }
   }
-  for (std::size_t z = bulk; z < count; ++z) {
-    bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(arena, offset, z)));
+#endif
+  for (; z < count; ++z) {
+    bad |= static_cast<int>(is_nonfinite_bits(load_elem<T>(base, 0, z)));
   }
   if (bad && *error == 0) *error = step + 1;
 }
@@ -1885,7 +1977,8 @@ template <class T>
 inline void tiled_transpose_2d(unsigned char* arena, std::size_t off_src, std::size_t off_dst,
                                std::int64_t batch, std::int64_t m, std::int64_t n) noexcept {
   constexpr std::int64_t TB = 32;
-  T tile[TB][TB];
+  alignas(64) T tile[TB][TB];
+  alignas(64) T out_row[TB];
   const std::int64_t mat_elems = m * n;
   for (std::int64_t bi = 0; bi < batch; ++bi) {
     const std::size_t b_off = static_cast<std::size_t>(bi * mat_elems);
@@ -1893,17 +1986,30 @@ inline void tiled_transpose_2d(unsigned char* arena, std::size_t off_src, std::s
       const std::int64_t ib = std::min<std::int64_t>(TB, m - i0);
       for (std::int64_t j0 = 0; j0 < n; j0 += TB) {
         const std::int64_t jb = std::min<std::int64_t>(TB, n - j0);
-        for (std::int64_t jj = 0; jj < jb; ++jj) {
-          const std::size_t s_off =
-              off_src + (b_off + static_cast<std::size_t>((j0 + jj) * m + i0)) * sizeof(T);
-          std::memcpy(tile[jj], arena + s_off, static_cast<std::size_t>(ib) * sizeof(T));
-        }
-        T out_row[TB];
-        for (std::int64_t ii = 0; ii < ib; ++ii) {
-          for (std::int64_t jj = 0; jj < jb; ++jj) out_row[jj] = tile[jj][ii];
-          const std::size_t d_off =
-              off_dst + (b_off + static_cast<std::size_t>((i0 + ii) * n + j0)) * sizeof(T);
-          std::memcpy(arena + d_off, out_row, static_cast<std::size_t>(jb) * sizeof(T));
+        if (ib == TB && jb == TB) {
+          for (std::int64_t jj = 0; jj < TB; ++jj) {
+            const std::size_t s_off =
+                off_src + (b_off + static_cast<std::size_t>((j0 + jj) * m + i0)) * sizeof(T);
+            std::memcpy(tile[jj], arena + s_off, static_cast<std::size_t>(TB) * sizeof(T));
+          }
+          for (std::int64_t ii = 0; ii < TB; ++ii) {
+            for (std::int64_t jj = 0; jj < TB; ++jj) out_row[jj] = tile[jj][ii];
+            const std::size_t d_off =
+                off_dst + (b_off + static_cast<std::size_t>((i0 + ii) * n + j0)) * sizeof(T);
+            std::memcpy(arena + d_off, out_row, static_cast<std::size_t>(TB) * sizeof(T));
+          }
+        } else {
+          for (std::int64_t jj = 0; jj < jb; ++jj) {
+            const std::size_t s_off =
+                off_src + (b_off + static_cast<std::size_t>((j0 + jj) * m + i0)) * sizeof(T);
+            std::memcpy(tile[jj], arena + s_off, static_cast<std::size_t>(ib) * sizeof(T));
+          }
+          for (std::int64_t ii = 0; ii < ib; ++ii) {
+            for (std::int64_t jj = 0; jj < jb; ++jj) out_row[jj] = tile[jj][ii];
+            const std::size_t d_off =
+                off_dst + (b_off + static_cast<std::size_t>((i0 + ii) * n + j0)) * sizeof(T);
+            std::memcpy(arena + d_off, out_row, static_cast<std::size_t>(jb) * sizeof(T));
+          }
         }
       }
     }
@@ -1974,9 +2080,19 @@ struct DynSlotSpec {
   std::int32_t last_step;
 };
 
+// Overflow-safe byte-range overlap check for zero-copy external buffer binding.
+inline bool ptr_ranges_overlap(const void* a, std::size_t na, const void* b,
+                               std::size_t nb) noexcept {
+  if (na == 0u || nb == 0u || !a || !b) return false;
+  const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(a);
+  const std::uintptr_t ub = reinterpret_cast<std::uintptr_t>(b);
+  return ua >= ub ? ((ua - ub) < nb) : ((ub - ua) < na);
+}
+
 // Two-slab resident context for symbolic-extent TensorIR AOT plans:
 // - static_arena holds weights, constants, and static-shape intermediates (allocated once);
-// - dynamic_arena holds runtime-sized tensors (lazily grown, never shrinks, zero malloc on reuse).
+// - dynamic_arena holds runtime-sized tensors (lazily grown, never shrinks, zero malloc on reuse);
+// - ext_ptrs holds transient zero-copy external I/O bindings during model_run_bound().
 struct DynamicResidentContext {
   unsigned char* static_arena = nullptr;
   std::size_t static_alloc_bytes = 0;
@@ -1986,12 +2102,17 @@ struct DynamicResidentContext {
   std::vector<std::size_t> dyn_offsets;
   std::vector<std::size_t> dyn_nbytes;
   std::vector<std::int32_t> sym_extents;
+  std::vector<unsigned char*> ext_ptrs;
   bool weights_loaded = false;
   bool prepared = false;
   int last_error = 0;
 
-  DynamicResidentContext(std::size_t static_bytes, std::size_t num_dyn_slots, std::size_t num_syms)
-      : dyn_offsets(num_dyn_slots, 0), dyn_nbytes(num_dyn_slots, 0), sym_extents(num_syms, 0) {
+  DynamicResidentContext(std::size_t static_bytes, std::size_t num_dyn_slots, std::size_t num_syms,
+                         std::size_t num_pub_slots = 0)
+      : dyn_offsets(num_dyn_slots, 0),
+        dyn_nbytes(num_dyn_slots, 0),
+        sym_extents(num_syms, 0),
+        ext_ptrs(num_pub_slots, nullptr) {
     if (static_bytes > 0) {
       const std::size_t rem = static_bytes % 16u;
       const std::size_t pad = rem == 0u ? 0u : (16u - rem);
@@ -2000,6 +2121,15 @@ struct DynamicResidentContext {
           static_cast<unsigned char*>(::operator new(static_alloc_bytes, std::align_val_t{64}));
       std::memset(static_arena, 0, static_alloc_bytes);
     }
+  }
+
+  inline unsigned char* slot_base(std::size_t pub_id, unsigned char* fallback) const noexcept {
+    unsigned char* p = ext_ptrs[pub_id];
+    return p ? p : fallback;
+  }
+
+  inline std::size_t slot_off(std::size_t pub_id, std::size_t fallback) const noexcept {
+    return ext_ptrs[pub_id] ? 0u : fallback;
   }
 
   ~DynamicResidentContext() {

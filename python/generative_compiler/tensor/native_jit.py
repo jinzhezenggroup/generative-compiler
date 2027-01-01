@@ -1390,6 +1390,27 @@ class CompiledDynamicProgram:
             | None
         ) = None
         self._cpu_slot_cache_syms: tuple[int, ...] | None = None
+        # Preallocated ctypes argument buffers for zero-copy CPU model_run_bound().
+        n_cpu_in = max(1, len(self._dyn_in_plan))
+        n_cpu_out = max(1, len(self._out_plan))
+        self._cpu_plan_in_slots = (ctypes.c_size_t * n_cpu_in)(
+            *(entry[1] for entry in self._dyn_in_plan)
+        )
+        self._cpu_plan_in_ptrs = (ctypes.c_void_p * n_cpu_in)()
+        self._cpu_plan_in_bytes = (ctypes.c_size_t * n_cpu_in)()
+        self._cpu_plan_out_slots = (ctypes.c_size_t * n_cpu_out)(
+            *(entry[1] for entry in self._out_plan)
+        )
+        self._cpu_plan_out_ptrs = (ctypes.c_void_p * n_cpu_out)()
+        self._cpu_plan_out_bytes = (ctypes.c_size_t * n_cpu_out)()
+        self._cpu_raw_in_names: tuple[str, ...] = ()
+        self._cpu_raw_in_slots: typing.Any = None
+        self._cpu_raw_in_ptrs: typing.Any = None
+        self._cpu_raw_in_bytes: typing.Any = None
+        self._cpu_raw_out_names: tuple[str, ...] = ()
+        self._cpu_raw_out_slots: typing.Any = None
+        self._cpu_raw_out_ptrs: typing.Any = None
+        self._cpu_raw_out_bytes: typing.Any = None
 
         if self._variant_runtimes is not None:
             self.variants_available: tuple[str, ...] = tuple(
@@ -1447,6 +1468,20 @@ class CompiledDynamicProgram:
                 self._fn_run = getattr(lib, f"{p}model_run")
                 self._fn_run.argtypes = [ctypes.c_void_p]
                 self._fn_run.restype = ctypes.c_int
+                self._fn_run_bound = getattr(lib, f"{p}model_run_bound", None)
+                if self._fn_run_bound is not None:
+                    self._fn_run_bound.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                    ]
+                    self._fn_run_bound.restype = ctypes.c_int
             else:
                 self._fn_create = getattr(lib, f"{p}jit_create")
                 self._fn_create.argtypes = []
@@ -1963,6 +1998,87 @@ class CompiledDynamicProgram:
             out_meta = self.manifest["outputs"]
 
             if self.backend == "cpu":
+                if self._fn_run_bound is not None:
+                    for name, (_ptr, _nbytes, is_dev) in inputs.items():
+                        if is_dev:
+                            raise ValueError(
+                                f"CPU native runner received device pointer for input {name!r}"
+                            )
+                    for name, (_ptr, _nbytes, is_dev) in outputs.items():
+                        if is_dev:
+                            raise ValueError(
+                                f"CPU native runner received device pointer for output {name!r}"
+                            )
+                    in_names = tuple(name for name in inputs if name in dyn_in)
+                    out_names = tuple(outputs.keys())
+                    if in_names != self._cpu_raw_in_names:
+                        n_in = len(in_names)
+                        self._cpu_raw_in_names = in_names
+                        self._cpu_raw_in_slots = (ctypes.c_size_t * max(1, n_in))(
+                            *(int(dyn_in[n]["slot"]) for n in in_names)
+                        )
+                        self._cpu_raw_in_ptrs = (ctypes.c_void_p * max(1, n_in))()
+                        self._cpu_raw_in_bytes = (ctypes.c_size_t * max(1, n_in))()
+                    if out_names != self._cpu_raw_out_names:
+                        n_out = len(out_names)
+                        self._cpu_raw_out_names = out_names
+                        self._cpu_raw_out_slots = (ctypes.c_size_t * max(1, n_out))(
+                            *(int(out_meta[n]["slot"]) for n in out_names)
+                        )
+                        self._cpu_raw_out_ptrs = (ctypes.c_void_p * max(1, n_out))()
+                        self._cpu_raw_out_bytes = (ctypes.c_size_t * max(1, n_out))()
+                    in_ptrs_buf = self._cpu_raw_in_ptrs
+                    in_bytes_buf = self._cpu_raw_in_bytes
+                    for idx, name in enumerate(in_names):
+                        ptr, nbytes, _ = inputs[name]
+                        in_ptrs_buf[idx] = ptr
+                        in_bytes_buf[idx] = nbytes
+                    out_ptrs_buf = self._cpu_raw_out_ptrs
+                    out_bytes_buf = self._cpu_raw_out_bytes
+                    for idx, name in enumerate(out_names):
+                        ptr, nbytes, _ = outputs[name]
+                        out_ptrs_buf[idx] = ptr
+                        out_bytes_buf[idx] = nbytes
+                    rc = self._fn_run_bound(
+                        self._ctx,
+                        len(in_names),
+                        self._cpu_raw_in_slots,
+                        in_ptrs_buf,
+                        in_bytes_buf,
+                        len(out_names),
+                        self._cpu_raw_out_slots,
+                        out_ptrs_buf,
+                        out_bytes_buf,
+                    )
+                    if rc == -21:
+                        for name in in_names:
+                            _, nbytes, _ = inputs[name]
+                            expected = int(
+                                self._fn_slot_bytes(
+                                    self._ctx, int(dyn_in[name]["slot"])
+                                )
+                            )
+                            if nbytes != expected:
+                                raise ValueError(
+                                    f"Input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                                )
+                    elif rc == -22:
+                        for name in out_names:
+                            _, nbytes, _ = outputs[name]
+                            expected = int(
+                                self._fn_slot_bytes(
+                                    self._ctx, int(out_meta[name]["slot"])
+                                )
+                            )
+                            if nbytes != expected:
+                                raise ValueError(
+                                    f"Output {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                                )
+                    elif rc == -23:
+                        raise RuntimeError("Null buffer pointer in CPU bound execution")
+                    if rc != 0:
+                        raise RuntimeError(f"Native CPU execution failed (rc={rc})")
+                    return
                 for name, (ptr, nbytes, is_dev) in inputs.items():
                     if is_dev:
                         raise ValueError(
@@ -2230,6 +2346,59 @@ class CompiledDynamicProgram:
                     self._cpu_slot_cache_syms = syms
 
             in_views, out_views = slot_cache
+            # For larger I/O payloads (> 4 KiB), bind external NumPy buffers
+            # directly via model_run_bound() to eliminate full-tensor arena copies;
+            # for tiny sparse updates (<= 4 KiB), keep cached slot views to avoid
+            # ctypes pointer-array setup overhead.
+            if self._fn_run_bound is not None:
+                total_io_bytes = 0
+                for arr in in_arrs:
+                    total_io_bytes += arr.nbytes
+                for _, expected, _, _, _ in out_views:
+                    total_io_bytes += expected
+                if total_io_bytes > 4096:
+                    in_ptrs_buf = self._cpu_plan_in_ptrs
+                    in_bytes_buf = self._cpu_plan_in_bytes
+                    for idx, (arr, (name, expected, _)) in enumerate(
+                        zip(in_arrs, in_views, strict=True)
+                    ):
+                        nbytes = arr.nbytes
+                        if nbytes != expected:
+                            raise ValueError(
+                                f"Input {name!r} byte size mismatch: got {nbytes}, expected {expected}"
+                            )
+                        in_ptrs_buf[idx] = arr.ctypes.data if nbytes > 0 else 0
+                        in_bytes_buf[idx] = nbytes
+                    out_arrays_zc: dict[str, np.ndarray] = {}
+                    out_ptrs_buf = self._cpu_plan_out_ptrs
+                    out_bytes_buf = self._cpu_plan_out_bytes
+                    for idx, (name, expected, out_shape, np_dtype, _) in enumerate(
+                        out_views
+                    ):
+                        out_arr = np.empty(out_shape, dtype=np_dtype)
+                        out_nbytes = out_arr.nbytes
+                        if out_nbytes != expected:
+                            raise ValueError(
+                                f"Output {name!r} byte size mismatch: got {out_nbytes}, expected {expected}"
+                            )
+                        out_arrays_zc[name] = out_arr
+                        out_ptrs_buf[idx] = out_arr.ctypes.data if out_nbytes > 0 else 0
+                        out_bytes_buf[idx] = out_nbytes
+                    rc = self._fn_run_bound(
+                        self._ctx,
+                        len(in_arrs),
+                        self._cpu_plan_in_slots,
+                        in_ptrs_buf,
+                        in_bytes_buf,
+                        len(out_views),
+                        self._cpu_plan_out_slots,
+                        out_ptrs_buf,
+                        out_bytes_buf,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"Native CPU execution failed (rc={rc})")
+                    return out_arrays_zc
+
             for arr, (name, expected, view) in zip(in_arrs, in_views, strict=True):
                 nbytes = arr.nbytes
                 if nbytes != expected:
@@ -2650,7 +2819,7 @@ def compile_and_load(
         selected_cpu = cpu_target(cpu_decision.selected_target)
         opt_level = "-O3"
         h = hashlib.sha256()
-        h.update(b"cpu_v4\0")
+        h.update(b"cpu_v5\0")
         h.update(cxx.encode("utf-8"))
         h.update(opt_level.encode("ascii"))
         h.update(b"\0isa:")
