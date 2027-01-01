@@ -514,6 +514,7 @@ def compile_cuda_shared_library(
     uses_cusolver: bool = False,
     soname: str | None = None,
     bsymbolic: bool = False,
+    require_nvcc_on_path: bool = False,
 ) -> tuple[Path, tuple[str, ...]]:
     """Compile a CUDA ``.cu`` source into a standalone shared library via ``nvcc``.
 
@@ -522,12 +523,12 @@ def compile_cuda_shared_library(
     nvcc_resolved = shutil.which(options.nvcc) or (
         options.nvcc if Path(options.nvcc).is_file() else None
     )
-    if not nvcc_resolved:
+    if require_nvcc_on_path and not nvcc_resolved:
         raise FileNotFoundError(
-            f"CUDA compilation requires `nvcc` on PATH (got nvcc={options.nvcc!r}); "
+            f"Universal CPU+CUDA compilation requires `nvcc` on PATH (got nvcc={options.nvcc!r}); "
             "use target='cpu' on CPU-only machines without CUDA Toolkit."
         )
-    nvcc_path = Path(nvcc_resolved).resolve()
+    nvcc_path = Path(nvcc_resolved or options.nvcc).resolve()
     cuda_lib64 = nvcc_path.parents[1] / "lib64"
 
     canonical_archs = tuple(normalize_cuda_architecture(a) for a in options.archs)
@@ -1097,6 +1098,7 @@ def export_program(
                     uses_cusolver=bool(cuda_core_manifest.get("uses_cusolver")),
                     soname=payload_soname,
                     bsymbolic=True,
+                    require_nvcc_on_path=True,
                 )
                 payload_bytes = tmp_payload_so.stat().st_size
                 tmp_payload_asm.write_text(

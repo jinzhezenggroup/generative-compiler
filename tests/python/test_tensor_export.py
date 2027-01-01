@@ -8,7 +8,7 @@ import shutil
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import generative_compiler as gc
 import numpy as np
@@ -534,7 +534,9 @@ def test_export_program_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="cannot be combined"):
         export_program(dyn, tmp_path / "bad", target=("cpu", "cuda"), emit_only=True)
     with pytest.raises(ValueError, match="Unsupported export target"):
-        export_program(dyn, tmp_path / "bad2", target="metal", emit_only=True)  # type: ignore[arg-type]
+        export_program(
+            dyn, tmp_path / "bad2", target=cast("ExportTarget", "metal"), emit_only=True
+        )
 
     # Verify dispatcher emitter helper smoke test.
     disp = emit_universal_model_dispatcher_cpp({"symbols": ["B"]})
