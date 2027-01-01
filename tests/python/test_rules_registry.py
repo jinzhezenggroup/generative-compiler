@@ -227,13 +227,16 @@ def test_no_extra_markdown_docs_outside_readme() -> None:
 
 def test_all_rule_diagrams_render_valid_svg() -> None:
     """Verify every active optimization rule and the pipeline map render valid SVG XML."""
+    import importlib.util
     import xml.etree.ElementTree as ET
 
     root = Path(__file__).resolve().parents[2]
-    ext_dir = str(root / "docs" / "_ext")
-    if ext_dir not in sys.path:
-        sys.path.insert(0, ext_dir)
-    import rule_diagrams  # type: ignore[import-not-found]
+    mod_path = root / "docs" / "_ext" / "rule_diagrams.py"
+    spec = importlib.util.spec_from_file_location("_test_rule_diagrams", mod_path)
+    assert spec is not None and spec.loader is not None
+    rule_diagrams = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = rule_diagrams
+    spec.loader.exec_module(rule_diagrams)
 
     counts = {
         cat.prefix: len(rules.rules_by_category(cat.prefix))
