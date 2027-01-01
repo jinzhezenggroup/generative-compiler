@@ -114,6 +114,7 @@ def remap_reordered_dag_ops(
                 scratch_producer_op=new_prod,
                 coalescing_barrier=op.coalescing_barrier,
                 preferred_lane=op.preferred_lane,
+                accum_writes=op.accum_writes,
             )
         )
     return reordered
@@ -273,12 +274,13 @@ def coalesce_symbolic_dag_ops(
 
         def _phase_step(u: int, v: int) -> int:
             gu, gv = lo + u, lo + v
-            if (
-                op_syms[gv] == target_sym
-                and has_sym_anc[u]
-                and (op_syms[gu] != target_sym or op_kinds[gu] == "accum")
-            ):
-                return 1
+            if op_syms[gv] == target_sym and has_sym_anc[u]:
+                if op_syms[gu] != target_sym:
+                    return 1
+                if op_kinds[gu] == "accum":
+                    acc_u = ops[gu].accum_writes
+                    if not acc_u or _resource_conflict(ops[gv].reads, acc_u):
+                        return 1
             return 0
 
         asap_phase = [0] * m
@@ -324,9 +326,12 @@ def coalesce_symbolic_dag_ops(
             if acc_t and _resource_conflict(op_k.reads, acc_t):
                 return False
             if ck == "accum":
+                acc_w = op_k.accum_writes or op_k.writes
                 if _resource_conflict(
-                    op_k.writes, tuple(accum_targets) + tuple(written_targets)
+                    acc_w, tuple(accum_targets) + tuple(written_targets)
                 ):
+                    return False
+                if acc_t and _resource_conflict(op_k.writes, acc_t):
                     return False
             elif acc_t and _resource_conflict(op_k.writes, acc_t):
                 return False
@@ -359,7 +364,7 @@ def coalesce_symbolic_dag_ops(
                 if chosen is not None:
                     gi = lo + chosen
                     if op_kinds[gi] == "accum":
-                        accum_targets.extend(ops[gi].writes)
+                        accum_targets.extend(ops[gi].accum_writes or ops[gi].writes)
                     written_targets.extend(ops[gi].writes)
                     _emit(chosen)
                     continue
@@ -371,7 +376,7 @@ def coalesce_symbolic_dag_ops(
                     _, nxt = heapq.heappop(ready_sym)
                     gi = lo + nxt
                     if op_kinds[gi] == "accum":
-                        accum_targets.extend(ops[gi].writes)
+                        accum_targets.extend(ops[gi].accum_writes or ops[gi].writes)
                     written_targets.extend(ops[gi].writes)
                     _emit(nxt)
                 elif ready_other and (
@@ -390,7 +395,7 @@ def coalesce_symbolic_dag_ops(
                     _, nxt = heapq.heappop(ready_sym)
                     gi = lo + nxt
                     if op_kinds[gi] == "accum":
-                        accum_targets.extend(ops[gi].writes)
+                        accum_targets.extend(ops[gi].accum_writes or ops[gi].writes)
                     written_targets.extend(ops[gi].writes)
                     _emit(nxt)
             else:
@@ -407,7 +412,7 @@ def coalesce_symbolic_dag_ops(
                     _, nxt = heapq.heappop(ready_sym)
                     gi = lo + nxt
                     if op_kinds[gi] == "accum":
-                        accum_targets.extend(ops[gi].writes)
+                        accum_targets.extend(ops[gi].accum_writes or ops[gi].writes)
                     written_targets.extend(ops[gi].writes)
                     _emit(nxt)
 
@@ -464,14 +469,15 @@ def select_chunked_segments(
             # and never write the same accumulating target twice in one segment.
             if acc_t and _resource_conflict(op_k.reads, acc_t):
                 break
-            if ck_k == "accum" and _resource_conflict(
-                op_k.writes, acc_t + tuple(written_targets)
-            ):
-                break
-            if ck_k != "accum" and acc_t and _resource_conflict(op_k.writes, acc_t):
-                break
             if ck_k == "accum":
-                accum_targets.extend(op_k.writes)
+                acc_w = op_k.accum_writes or op_k.writes
+                if _resource_conflict(acc_w, acc_t + tuple(written_targets)):
+                    break
+                if acc_t and _resource_conflict(op_k.writes, acc_t):
+                    break
+                accum_targets.extend(acc_w)
+            elif acc_t and _resource_conflict(op_k.writes, acc_t):
+                break
             written_targets.extend(op_k.writes)
             idx_op += 1
 

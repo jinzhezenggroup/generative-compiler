@@ -61,6 +61,7 @@ class DagOp:
     scratch_producer_op: int | None = None
     coalescing_barrier: bool = False
     preferred_lane: int | None = None
+    accum_writes: tuple[typing.Any, ...] = ()
 
 
 @dataclass(frozen=True)

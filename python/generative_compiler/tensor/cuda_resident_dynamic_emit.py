@@ -269,6 +269,8 @@ def _try_emit_warp_2d_matmul(
     static_offsets: typing.Mapping[int, int] | None = None,
     uniform_constants: typing.Mapping[int, typing.Any] | None = None,
     nl_reg_promoted: typing.Mapping[int, int] | None = None,
+    nl_reg_var_names: typing.Mapping[int, str] | None = None,
+    nl_scatter_store_fn: typing.Callable[[int, str, bool], list[str]] | None = None,
 ) -> str | None:
     """Emit a warp-cooperative register-tiled 2D batched matmul (NT / NN / TN) inside NodeLocal.
 
@@ -370,7 +372,12 @@ def _try_emit_warp_2d_matmul(
                 and nl_reg_promoted[ch_x] == n_rows_x * 32
                 and c_expr in ("col", "l_lane", "static_cast<unsigned int>(l_lane)")
             ):
-                return f"reg_s{ch_x}[{r_expr}]"
+                _rv_x = (
+                    nl_reg_var_names.get(ch_x, f"reg_s{ch_x}")
+                    if nl_reg_var_names
+                    else f"reg_s{ch_x}"
+                )
+                return f"{_rv_x}[{r_expr}]"
             return None
         flat_x = f"{r_expr} * {n_cols_x}u + {c_expr}"
         if ch_x in eff_smem_offsets:
@@ -400,11 +407,26 @@ def _try_emit_warp_2d_matmul(
             and nl_reg_promoted[s] == m_mm * 32
             and col_expr in ("col", "l_lane", "static_cast<unsigned int>(l_lane)")
         ):
-            stores.append(f"reg_s{s}[{row_expr}] = val_s;")
+            _rv_s = (
+                nl_reg_var_names.get(s, f"reg_s{s}")
+                if nl_reg_var_names
+                else f"reg_s{s}"
+            )
+            stores.append(f"{_rv_s}[{row_expr}] = val_s;")
         elif s in eff_smem_offsets and s in reg.smem_offsets:
             stores.append(
                 f"sm_node[{eff_smem_offsets[s]} + {row_expr} * {n_mm}u + {col_expr}] = val_s;"
             )
+        if nl_scatter_store_fn is not None:
+            _sc_blk_ok = bool(
+                n_mm == 32
+                and col_expr in ("col", "l_lane", "static_cast<unsigned int>(l_lane)")
+            )
+            _sc_ep = nl_scatter_store_fn(
+                s, f"{row_expr} * {n_mm}u + {col_expr}", _sc_blk_ok
+            )
+            if _sc_ep:
+                stores.extend(_sc_ep)
         if s in reg.external_outputs and s in dyn_slot_id:
             sl_o = dyn_slot_id[s]
             off_o = (
@@ -5537,6 +5559,255 @@ def emit_cuda_resident_dynamic_source(
                 interleaved_batched_elided.add(_es)
                 _changed_il = True
 
+    # 3g. NodeLocal -> ScatterAdd epilogue fusion:
+    #     When a non-vec_ew NodeLocal output u (float32, shape (sym, W) with
+    #     W >= 32 and W % 32 == 0) is consumed exclusively by one or more
+    #     runtime_indexed_scatter_add(axes=(0,), reduce="sum") ops along the
+    #     same symbol whose index maps are causally available before the region,
+    #     accumulate directly into the scatter destination(s) inside the
+    #     NodeLocal kernel (using 8-warp block reduction when sorted and
+    #     coalesced warp atomicAdd when unsorted). Eliminates both the (sym, W)
+    #     HBM intermediate buffer and 1-2 standalone scatter kernel launches.
+    nl_scatter_epilogue: dict[int, list[tuple[int, int, int, int]]] = {}
+    nl_scatter_by_reg: dict[int, list[tuple[int, int, int, int, int]]] = {}
+    nl_scatter_absorbed: set[int] = set()
+    nl_scatter_elided_outputs: set[int] = set()
+    if enable_node_local_fusion:
+        # Promote standalone 1-step wide pointwise producers (W >= 64, W % 32 == 0)
+        # whose sole external consumers are runtime_indexed_scatter_add(axes=(0,),
+        # reduce="sum") ops on the same symbol into single-step NodeLocal regions
+        # so pass 3g fuses them directly with their scatter(s) and eliminates the
+        # entire (sym, W) HBM intermediate buffer.
+        _existing_nl_steps = {s for r in node_regions for s in r.steps}
+        _next_nl_rid = max((r.region_id for r in node_regions), default=-1) + 1
+        _PROMOTE_1STEP_OPS = frozenset(
+            {
+                "add",
+                "subtract",
+                "multiply",
+                "divide",
+                "safe_divide",
+                "neg",
+                "abs",
+                "square",
+                "sqrt",
+                "rsqrt",
+                "exp",
+                "log",
+                "tanh",
+                "sigmoid",
+                "silu",
+                "where",
+                "maximum",
+                "minimum",
+                "concat",
+                "slice",
+            }
+        )
+        for _p1_i, _p1_st in enumerate(plan.steps):
+            if (
+                _p1_st.virtual
+                or _p1_i in _existing_nl_steps
+                or _p1_i in uniform_constants
+                or _p1_i in gemm_steps
+                or _p1_i in all_gemm_steps
+                or _p1_i in csr_absorbed
+                or _p1_i in bss_absorbed
+                or _p1_i in mlp_absorbed
+                or _p1_i in tile_gemm_absorbed
+                or _p1_i in support_elided_steps
+                or _p1_i in output_step_set
+                or _p1_i in force_materialize_steps
+                or _p1_i in csr_hbm_keep
+                or _p1_i in topo_invariant_steps
+                or _p1_i in gemm_beta1_alias
+                or _p1_i in zero_add_alias
+                or _p1_i in concat_gemm_elided
+                or _p1_i in slice_gemm_elided
+                or _p1_i in interleaved_batched_elided
+                or not is_dynamic_step[_p1_i]
+                or _p1_st.node.op not in _PROMOTE_1STEP_OPS
+                or _p1_st.node.spec.dtype != "float32"
+            ):
+                continue
+            _p1_sh = sym_shapes[_p1_i]
+            if not (
+                _p1_sh
+                and _p1_sh[0].sym is not None
+                and int(_p1_sh[0].factor) == 1
+                and all(d.is_static for d in _p1_sh[1:])
+            ):
+                continue
+            _p1_w = int(_sym_product(_p1_sh).factor)
+            if _p1_w < 64 or (_p1_w % 32) != 0:
+                continue
+            _p1_cons = all_consumers[_p1_i]
+            if not _p1_cons or not all(
+                c >= 0
+                and plan.steps[c].node.op == "runtime_indexed_scatter_add"
+                and plan.steps[c].node.attrs.get("reduce", "sum") == "sum"
+                and tuple(plan.steps[c].node.attrs.get("axes", ())) == (0,)
+                for c in _p1_cons
+            ):
+                continue
+            _new_reg_p1 = _NodeLocalRegion(
+                region_id=_next_nl_rid,
+                steps=(_p1_i,),
+                external_outputs=frozenset((_p1_i,)),
+                smem_offsets={},
+                smem_floats=0,
+                is_vec_ew=False,
+                vec_width=0,
+                sym_name=_p1_sh[0].sym,
+            )
+            node_regions.append(_new_reg_p1)
+            step_to_region[_p1_i] = _new_reg_p1
+            _existing_nl_steps.add(_p1_i)
+            _next_nl_rid += 1
+        node_regions.sort(key=lambda r: r.steps[0])
+
+    if enable_node_local_fusion and node_regions:
+        _nl_step_to_reg_sc = {s: r for r in node_regions for s in r.steps}
+        for _reg_sc in node_regions:
+            if (
+                _reg_sc.is_vec_ew
+                or _reg_sc.region_id in fused_dot_by_reg
+                or _reg_sc.region_id in fused_dot_epilogue
+                or any(s in inline_mma_absorbed for s in _reg_sc.steps)
+            ):
+                continue
+            _r_set_sc = set(_reg_sc.steps)
+            _r_first_sc = _reg_sc.steps[0]
+            _reg_fused_list: list[tuple[int, int, int, int, int]] = []
+            for _u_sc in sorted(_reg_sc.external_outputs):
+                if (
+                    _u_sc in output_step_set
+                    or _u_sc in force_materialize_steps
+                    or _u_sc in csr_hbm_keep
+                    or _u_sc in internal_smem_only
+                    or _u_sc in gemm_beta1_alias
+                    or _u_sc in zero_add_alias
+                    or _u_sc in concat_gemm_elided
+                    or _u_sc in slice_gemm_elided
+                    or _u_sc in interleaved_batched_elided
+                    or _u_sc in support_elided_steps
+                    or _u_sc in topo_invariant_steps
+                ):
+                    continue
+                _u_st = plan.steps[_u_sc]
+                if _u_st.node.spec.dtype != "float32" or not is_dynamic_step[_u_sc]:
+                    continue
+                _u_sh = sym_shapes[_u_sc]
+                if not (
+                    _u_sh
+                    and _u_sh[0] == SymDim(_reg_sc.sym_name, 1)
+                    and all(d.is_static for d in _u_sh[1:])
+                ):
+                    continue
+                _u_w = int(_sym_product(_u_sh).factor)
+                if _u_w < 32 or (_u_w % 32) != 0:
+                    continue
+                _ext_cons_u = [c for c in all_consumers[_u_sc] if c not in _r_set_sc]
+                if not _ext_cons_u:
+                    continue
+                _matched_scs: list[tuple[int, int, int, int]] = []
+                _all_sc_ok = True
+                for _sc_i in sorted(_ext_cons_u):
+                    if (
+                        _sc_i < 0
+                        or _sc_i in nl_scatter_absorbed
+                        or _sc_i in csr_absorbed
+                        or _sc_i in bss_absorbed
+                        or _sc_i in mlp_absorbed
+                        or _sc_i in tile_gemm_absorbed
+                        or _sc_i in support_elided_steps
+                        or not is_dynamic_step[_sc_i]
+                    ):
+                        _all_sc_ok = False
+                        break
+                    _sc_st = plan.steps[_sc_i]
+                    _sc_nd = _sc_st.node
+                    if (
+                        _sc_nd.op != "runtime_indexed_scatter_add"
+                        or _sc_nd.attrs.get("reduce", "sum") != "sum"
+                        or tuple(_sc_nd.attrs.get("axes", ())) != (0,)
+                        or _sc_nd.spec.dtype != "float32"
+                        or len(_sc_st.inputs) != 2
+                    ):
+                        _all_sc_ok = False
+                        break
+                    _src_sc, _map_sc = _sc_st.inputs
+                    # Unwrap virtual reshape/stop_gradient views preserving flat layout.
+                    _cur_src = _src_sc
+                    while (
+                        plan.steps[_cur_src].virtual
+                        and plan.steps[_cur_src].node.op in ("reshape", "stop_gradient")
+                        and len(plan.steps[_cur_src].inputs) == 1
+                    ):
+                        _cur_src = plan.steps[_cur_src].inputs[0]
+                    if _cur_src != _u_sc:
+                        _all_sc_ok = False
+                        break
+                    _src_sh = sym_shapes[_src_sc]
+                    _dst_sh = sym_shapes[_sc_i]
+                    if not (
+                        _src_sh
+                        and _src_sh[0] == SymDim(_reg_sc.sym_name, 1)
+                        and all(d.is_static for d in _src_sh[1:])
+                        and int(_sym_product(_src_sh).factor) == _u_w
+                        and _dst_sh
+                        and _dst_sh[0].sym is not None
+                        and int(_dst_sh[0].factor) == 1
+                        and _dst_sh[0].sym != _reg_sc.sym_name
+                        and all(d.is_static for d in _dst_sh[1:])
+                        and int(_sym_product(_dst_sh).factor) == _u_w
+                    ):
+                        _all_sc_ok = False
+                        break
+                    _cur_map = _map_sc
+                    while (
+                        plan.steps[_cur_map].virtual
+                        and plan.steps[_cur_map].node.op in ("reshape", "stop_gradient")
+                        and len(plan.steps[_cur_map].inputs) == 1
+                    ):
+                        _cur_map = plan.steps[_cur_map].inputs[0]
+                    _m_st = plan.steps[_cur_map]
+                    if (
+                        _m_st.virtual
+                        or not is_dynamic_step[_cur_map]
+                        or _m_st.node.spec.dtype not in ("int64", "int32")
+                        or sym_shapes[_cur_map] != (SymDim(_reg_sc.sym_name, 1),)
+                    ):
+                        _all_sc_ok = False
+                        break
+                    # Causal availability check: index map must already exist before reg launches.
+                    if _m_st.node.op != "input":
+                        if (
+                            _cur_map >= _r_first_sc
+                            or _cur_map in csr_absorbed
+                            or _cur_map in bss_absorbed
+                            or _cur_map in mlp_absorbed
+                            or _cur_map in tile_gemm_absorbed
+                            or (
+                                _cur_map in _nl_step_to_reg_sc
+                                and _nl_step_to_reg_sc[_cur_map].steps[0] >= _r_first_sc
+                            )
+                        ):
+                            _all_sc_ok = False
+                            break
+                    _dst_sid_sc = sym_ids[_dst_sh[0].sym]
+                    _matched_scs.append((_sc_i, _cur_map, _dst_sid_sc, _u_w))
+                if _all_sc_ok and _matched_scs:
+                    nl_scatter_epilogue[_u_sc] = _matched_scs
+                    nl_scatter_elided_outputs.add(_u_sc)
+                    for _sc_i, _cur_map, _dst_sid_sc, _u_w in _matched_scs:
+                        nl_scatter_absorbed.add(_sc_i)
+                        _reg_fused_list.append(
+                            (_u_sc, _sc_i, _cur_map, _dst_sid_sc, _u_w)
+                        )
+            if _reg_fused_list:
+                nl_scatter_by_reg[_reg_sc.region_id] = _reg_fused_list
+
     # 4. Assign dynamic_arena slots ONLY for materialized dynamic tensors that live in HBM.
     #    Extend lifetimes across fused NodeLocalRegions and CSR kernels and sort by
     #    first_step so first-fit lifetime packing never aliases a kernel's input/output.
@@ -5572,7 +5843,7 @@ def emit_cuda_resident_dynamic_source(
             continue
         if i in tile_gemm_absorbed and i not in tile_gemm_hbm_keep:
             continue
-        if i in support_elided_steps:
+        if i in support_elided_steps or i in nl_scatter_elided_outputs:
             continue
         if step.node.op == "input" or i in topo_invariant_steps:
             slot_first[i] = 0
@@ -5607,6 +5878,11 @@ def emit_cuda_resident_dynamic_source(
                 ch_eff = zero_add_alias.get(ch, gemm_beta1_alias.get(ch, ch))
                 if ch_eff in slot_last:
                     slot_last[ch_eff] = max(slot_last[ch_eff], r_last)
+        for _, sc_s, map_s, _, _ in nl_scatter_by_reg.get(reg.region_id, ()):
+            if sc_s in slot_first:
+                slot_first[sc_s] = min(slot_first[sc_s], r_first)
+            if map_s in slot_last:
+                slot_last[map_s] = max(slot_last[map_s], r_last)
     for c_el, slices_el in concat_gemm_elided.items():
         max_g_el = max(all_consumers[c_el], default=c_el)
         for sub_ch, _, _ in slices_el:
@@ -6409,6 +6685,7 @@ def emit_cuda_resident_dynamic_source(
         writes_scratch: bool = False,
         scratch_producer_op: int | None = None,
         coalescing_barrier: bool = False,
+        accum_writes: typing.Iterable[typing.Any] = (),
     ) -> int:
         op_id = len(eval_stmts)
         if computed_fp16_weight_steps:
@@ -6451,6 +6728,7 @@ def emit_cuda_resident_dynamic_source(
                 writes_scratch=writes_scratch,
                 scratch_producer_op=scratch_producer_op if reads_scratch else None,
                 coalescing_barrier=coalescing_barrier,
+                accum_writes=tuple(accum_writes),
             )
         )
         eval_step_ranges.append((step_start, step_end))
@@ -6501,6 +6779,8 @@ def emit_cuda_resident_dynamic_source(
             roots.append(fd_r[1])
         if fe_r is not None:
             roots.append(fe_r[0])
+        for u_sc_r, _, _, _, _ in nl_scatter_by_reg.get(reg.region_id, ()):
+            roots.append(u_sc_r)
         if not roots:
             return (), ()
         live: set[int] = set()
@@ -6574,6 +6854,11 @@ def emit_cuda_resident_dynamic_source(
                     r_slots.add(dyn_slot_id[ch])
                 elif ch in mutable_static_steps:
                     r_slots.add(_static_key(ch))
+        for _u_sc_r, sc_s_r, map_s_r, _, _ in nl_scatter_by_reg.get(reg.region_id, ()):
+            if sc_s_r in dyn_slot_id:
+                w_slots.add(dyn_slot_id[sc_s_r])
+            if map_s_r in dyn_slot_id:
+                r_slots.add(dyn_slot_id[map_s_r])
         return tuple(w_slots), tuple(r_slots)
 
     _PROLOGUE_POINTWISE_OPS = frozenset(
@@ -8671,6 +8956,12 @@ __global__ void __launch_bounds__(256) {kname}(
                 for ch in plan.steps[dd].inputs:
                     if not plan.steps[ch].virtual and ch in dyn_slot_id:
                         ext_slots.add(dyn_slot_id[ch])
+        reg_scatters = nl_scatter_by_reg.get(reg.region_id, ())
+        for _, sc_s_e, map_s_e, _, _ in reg_scatters:
+            if sc_s_e in dyn_slot_id:
+                ext_slots.add(dyn_slot_id[sc_s_e])
+            if map_s_e in dyn_slot_id:
+                ext_slots.add(dyn_slot_id[map_s_e])
         for s in all_eval_steps:
             for ch in _eff_nonvirt_deps(s):
                 if ch in zero_ins:
@@ -9108,6 +9399,8 @@ __global__ void __launch_bounds__(256) {kname}(
             _nl_live_roots.append(fused_dot_epilogue[reg.region_id][0])
         if fused_fp16_info is not None:
             _nl_live_roots.append(fused_fp16_info[0])
+        for _u_sc_lr, _, _, _, _ in reg_scatters:
+            _nl_live_roots.append(_u_sc_lr)
         if _nl_live_roots:
             _nl_live: set[int] = set()
             _nl_stk = list(_nl_live_roots)
@@ -9133,12 +9426,13 @@ __global__ void __launch_bounds__(256) {kname}(
         # Pack live intermediates (including rematerialized steps) with 1-float alignment
         # and unroll inner<=64 loops so NVCC constant-folds concat branches and promotes
         # sm_node[] into coalesced per-thread registers with 0 shared memory and 0 barriers.
+        remat_step_set = frozenset(reg.remat_steps)
         if (
             active_eval_steps
             and not zero_ins
             and reg.region_id not in fused_dot_epilogue
+            and not reg_scatters
         ):
-            remat_step_set = frozenset(reg.remat_steps)
             s_offs, s_floats, s_aliases, s_inlines = _pack_smem_intervals(
                 list(all_eval_steps),
                 plan,
@@ -9441,6 +9735,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
             active_eval_steps
             and not zero_ins
             and reg.region_id not in fused_dot_epilogue
+            and not reg_scatters
             and fused_fp16_info is None
             and all(plan.steps[s].node.spec.dtype == "float32" for s in all_eval_steps)
         ):
@@ -10037,8 +10332,10 @@ __global__ void __launch_bounds__(256) {kname}(
         max_inner = max(step_ws, default=0)
         wide_work = sum(w for w in step_ws if w >= 16)
         narrow_work = sum(w for w in step_ws if w < 16)
-        prefer_w32 = has_inline_mma or (
-            max_inner >= 32 and (max_inner >= 64 or wide_work >= narrow_work)
+        prefer_w32 = (
+            has_inline_mma
+            or bool(reg_scatters)
+            or (max_inner >= 32 and (max_inner >= 64 or wide_work >= narrow_work))
         )
 
         # Per-step lane-register promotion for kNodeW=32 regions (runs BEFORE
@@ -10046,6 +10343,7 @@ __global__ void __launch_bounds__(256) {kname}(
         # extra headroom for staging contraction operands without dropping
         # block occupancy).
         nl_reg_promoted: dict[int, int] = {}
+        nl_reg_var_names: dict[int, str] = {}
         nl_local_vars: dict[int, str] = {}
         nl_reg_decls: list[str] = []
         eff_smem_offsets: dict[int, int] = dict(reg.smem_offsets)
@@ -10472,6 +10770,88 @@ __global__ void __launch_bounds__(256) {kname}(
                         )
                 return False
 
+            def _is_lane_aligned_full_reduce_consumer(
+                u_c: int, src_step: int, w_src: int
+            ) -> bool:
+                """True if ``u_c`` is an inner-1 full reduction accessing ``src_step``
+                strictly at lane-aligned ``red_r = (_rr << 5) + l_lane``."""
+                st_r = plan.steps[u_c]
+                if (
+                    st_r.node.op != "reduce"
+                    or st_r.node.spec.dtype != "float32"
+                    or _accumulation_dtype(plan, u_c) != "float32"
+                    or int(_sym_product(sym_shapes[u_c]).factor) != 1
+                    or not st_r.inputs
+                ):
+                    return False
+                ch_r = st_r.inputs[0]
+                sh_ch = sym_shapes[ch_r]
+                _, eff_ch = _local_eff_shape(sh_ch, reg_sym)
+                if not (
+                    all(d.is_static for d in eff_ch)
+                    and int(_sym_product(eff_ch).factor) == w_src
+                ):
+                    return False
+                # Verify every path from ch_r down to src_step preserves flat
+                # element index (mod 32 == l_lane); ignore sibling branches
+                # (such as a gathered weight/grad operand) that never reach src_step.
+                _R_PRES = _LANE_PRES_OPS | {
+                    "reshape",
+                    "cast",
+                    "stop_gradient",
+                    "broadcast",
+                }
+                _reach_cache: dict[int, bool] = {}
+
+                def _reaches_src(st_k: int) -> bool:
+                    if st_k == src_step:
+                        return True
+                    if st_k in _reach_cache:
+                        return _reach_cache[st_k]
+                    _reach_cache[st_k] = False
+                    if not (
+                        plan.steps[st_k].virtual
+                        or st_k in reg.smem_inlines
+                        or st_k in reg.smem_aliases
+                        or st_k == ch_r
+                    ):
+                        return False
+                    hit = any(_reaches_src(c_k) for c_k in plan.steps[st_k].inputs)
+                    _reach_cache[st_k] = hit
+                    return hit
+
+                if not _reaches_src(ch_r):
+                    return False
+                _stk_r = [ch_r]
+                _vis_r: set[int] = set()
+                while _stk_r:
+                    _cur_r = _stk_r.pop()
+                    if _cur_r == src_step or _cur_r in _vis_r:
+                        continue
+                    _vis_r.add(_cur_r)
+                    _cnd = plan.steps[_cur_r].node
+                    if _cnd.op not in _R_PRES:
+                        return False
+                    if _cnd.op == "broadcast":
+                        _b_in = plan.steps[_cur_r].inputs[0]
+                        _b_sh = sym_shapes[_b_in]
+                        if (
+                            _b_in == src_step
+                            and int(_sym_product(_b_sh).factor) != w_src
+                        ):
+                            return False
+                    for _sub_r in plan.steps[_cur_r].inputs:
+                        if _sub_r != src_step and _reaches_src(_sub_r):
+                            _stk_r.append(_sub_r)
+                return True
+
+            # Map each promoted multi-row register array's last-use position and
+            # interval index so dying same-width register arrays can be reused
+            # in-place by lane-preserving consumers (0 extra registers, 0 SMEM).
+            _reg_arr_last_pos: dict[int, int] = {}
+            _reg_arr_iv_idx: dict[str, tuple[int, int]] = {}
+            _reg_arr_dead_step: dict[str, int] = {}
+
             for s_p in active_eval_steps:
                 if (
                     s_p not in reg.smem_offsets
@@ -10553,12 +10933,6 @@ __global__ void __launch_bounds__(256) {kname}(
                     # eliminates large per-row SMEM buffers, STS/LDS traffic, and
                     # __syncwarp barriers when producer and every consumer access
                     # strictly at `(row, l_lane)`.
-                    if (
-                        _peak_with(_live_reg_iv, b_p, d_p, need_rf) > reg_budget_floats
-                        or _peak_with(_live_mr_iv, b_p, d_p, need_rf)
-                        > multi_row_reg_budget
-                    ):
-                        continue
                     prod_ok = (
                         (op_p in _LANE_PRES_OPS)
                         or _is_lane32_view_step(s_p)
@@ -10569,17 +10943,63 @@ __global__ void __launch_bounds__(256) {kname}(
                     )
                     if not prod_ok:
                         continue
-                    if all(
+                    if not all(
                         (pres_ok and int(_sym_product(sym_shapes[u_c]).factor) == w_p)
                         or l32_ok
                         or _is_lane_aligned_mm_consumer(u_c, s_p, need_rf)
+                        or _is_lane_aligned_full_reduce_consumer(u_c, s_p, w_p)
                         for u_c, pres_ok, l32_ok in cons_list
                     ):
+                        continue
+                    # Check if a dying same-width register array can be reused
+                    # in-place by this lane-preserving step (0 extra registers!).
+                    _reuse_var: str | None = None
+                    if op_p in _LANE_PRES_OPS or is_unit_red_p:
+                        for _cand_v, _cand_s in list(_reg_arr_dead_step.items()):
+                            if (
+                                nl_reg_promoted.get(_cand_s) == w_p
+                                and _reg_arr_last_pos.get(_cand_s) == b_p
+                            ):
+                                _c_recs_r = [
+                                    p_ok
+                                    for u_c, p_ok, _ in step_direct_or_virt_consumers.get(
+                                        _cand_s, []
+                                    )
+                                    if u_c == s_p
+                                ]
+                                if _c_recs_r and all(_c_recs_r):
+                                    _reuse_var = _cand_v
+                                    break
+                    if _reuse_var is not None:
+                        _r_i, _m_i = _reg_arr_iv_idx[_reuse_var]
+                        _ob, _od, _onf = _live_reg_iv[_r_i]
+                        _live_reg_iv[_r_i] = (_ob, max(_od, d_p), _onf)
+                        _mb, _md, _mnf = _live_mr_iv[_m_i]
+                        _live_mr_iv[_m_i] = (_mb, max(_md, d_p), _mnf)
                         nl_reg_promoted[s_p] = w_p
-                        _live_reg_iv.append((b_p, d_p, need_rf))
-                        _live_mr_iv.append((b_p, d_p, need_rf))
-                        nl_reg_decls.append(f"  float reg_s{s_p}[{need_rf}] = {{}};")
-                        nl_local_vars[s_p] = f"reg_s{s_p}[({{z}}) >> 5u]"
+                        nl_reg_var_names[s_p] = _reuse_var
+                        nl_local_vars[s_p] = f"{_reuse_var}[({{z}}) >> 5u]"
+                        _reg_arr_last_pos[s_p] = d_p
+                        _reg_arr_dead_step[_reuse_var] = s_p
+                        continue
+                    if (
+                        _peak_with(_live_reg_iv, b_p, d_p, need_rf) > reg_budget_floats
+                        or _peak_with(_live_mr_iv, b_p, d_p, need_rf)
+                        > multi_row_reg_budget
+                    ):
+                        continue
+                    _vname_p = f"reg_s{s_p}"
+                    nl_reg_promoted[s_p] = w_p
+                    nl_reg_var_names[s_p] = _vname_p
+                    _r_idx_p = len(_live_reg_iv)
+                    _m_idx_p = len(_live_mr_iv)
+                    _live_reg_iv.append((b_p, d_p, need_rf))
+                    _live_mr_iv.append((b_p, d_p, need_rf))
+                    _reg_arr_iv_idx[_vname_p] = (_r_idx_p, _m_idx_p)
+                    _reg_arr_last_pos[s_p] = d_p
+                    _reg_arr_dead_step[_vname_p] = s_p
+                    nl_reg_decls.append(f"  float {_vname_p}[{need_rf}] = {{}};")
+                    nl_local_vars[s_p] = f"{_vname_p}[({{z}}) >> 5u]"
             if any(s_r in reg.smem_offsets for s_r in active_eval_steps):
                 rem_smem_steps = [
                     s_r
@@ -11190,11 +11610,27 @@ __global__ void __launch_bounds__(256) {kname}(
             nl_local_vars[_ch_h] = _vn_h
             _hoisted_in1_cnt += 1
 
+        _sc_unique_maps: list[tuple[int, int]] = []
+        _sc_map_idx: dict[tuple[int, int], int] = {}
+        for _, _, _ms_u, _ds_u, _ in reg_scatters:
+            _mk = (_ms_u, _ds_u)
+            if _mk not in _sc_map_idx:
+                _sc_map_idx[_mk] = len(_sc_unique_maps)
+                _sc_unique_maps.append(_mk)
+        _sc_extra_smem_per_node = (
+            (33 * 4 + len(_sc_unique_maps) * 8) if reg_scatters else 0
+        )
+        _sc_extra_smem_fixed = (len(_sc_unique_maps) * 4) if reg_scatters else 0
+
         if prefer_w32:
             node_w = 32
-            if smem_f == 0 or smem_f * 8 * 4 <= target_smem_blk:
+            if (
+                smem_f * 4 + _sc_extra_smem_per_node
+            ) * 8 + _sc_extra_smem_fixed <= target_smem_blk:
                 nodes_per_blk = 8
-            elif smem_f * 4 * 4 <= max_static_smem:
+            elif (
+                smem_f * 4 + _sc_extra_smem_per_node
+            ) * 4 + _sc_extra_smem_fixed <= max_static_smem:
                 nodes_per_blk = 4
             else:
                 nodes_per_blk = 2
@@ -11317,6 +11753,45 @@ __global__ void __launch_bounds__(256) {kname}(
                     )
                 for _sid_vh in _vec_ext_steps[(_ms_h, _ws_h, _co_h, _wh)]:
                     nl_local_vars[_sid_vh] = _vn_vh
+
+        def _emit_nl_scatter_epilogue(
+            step_u: int, elem_off_expr: str, can_blk_red: bool
+        ) -> list[str]:
+            scs_u = nl_scatter_epilogue.get(step_u)
+            if not scs_u:
+                return []
+            out_sc: list[str] = []
+            for sc_step_u, map_u, dst_sid_u, w_sc_u in scs_u:
+                mi_u = _sc_map_idx[(map_u, dst_sid_u)]
+                dst_sl_u = dyn_slot_id[sc_step_u]
+                dst_off_u = (
+                    f"__ldg(dyn_offs + {dst_sl_u})"
+                    if eff_use_offs_ptr
+                    else f"dyn_off_{dst_sl_u}"
+                )
+                if can_blk_red:
+                    out_sc.append(
+                        f"if constexpr (kNodesPerBlk > 1) {{ "
+                        f"if (blk_single_{mi_u}) {{ "
+                        f"sm_sc_red[node_in_blk][l_lane] = val_s; __syncthreads(); "
+                        f"if (node_in_blk == 0) {{ float _sc_sum = 0.0f; "
+                        f"for (int _k = 0; _k < kNodesPerBlk; ++_k) _sc_sum += sm_sc_red[_k][l_lane]; "
+                        f"atomicAdd(reinterpret_cast<float*>(dyn_arena + {dst_off_u}) + static_cast<size_t>(sm_sc_d_{mi_u}[0]) * {w_sc_u}ULL + ({elem_off_expr}), _sc_sum); }} "
+                        f"__syncthreads(); "
+                        f"}} else if (sc_d_{mi_u} >= 0LL && sc_d_{mi_u} < sym{dst_sid_u}) {{ "
+                        f"atomicAdd(reinterpret_cast<float*>(dyn_arena + {dst_off_u}) + static_cast<size_t>(sc_d_{mi_u}) * {w_sc_u}ULL + ({elem_off_expr}), val_s); }} "
+                        f"}} else {{ "
+                        f"if (sc_d_{mi_u} >= 0LL && sc_d_{mi_u} < sym{dst_sid_u}) {{ "
+                        f"atomicAdd(reinterpret_cast<float*>(dyn_arena + {dst_off_u}) + static_cast<size_t>(sc_d_{mi_u}) * {w_sc_u}ULL + ({elem_off_expr}), val_s); }} "
+                        f"}}"
+                    )
+                else:
+                    out_sc.append(
+                        f"if (sc_d_{mi_u} >= 0LL && sc_d_{mi_u} < sym{dst_sid_u}) {{ "
+                        f"atomicAdd(reinterpret_cast<float*>(dyn_arena + {dst_off_u}) + static_cast<size_t>(sc_d_{mi_u}) * {w_sc_u}ULL + ({elem_off_expr}), val_s); }}"
+                    )
+            return out_sc
+
         body_lines: list[str] = []
         if staged_reg_inputs:
             for ch_sr, n_sr in staged_reg_inputs:
@@ -11643,12 +12118,29 @@ __global__ void __launch_bounds__(256) {kname}(
                         loop_body = "\n      ".join(
                             [*sub_pre, f"red_acc += {contrib};"]
                         )
+                        if (
+                            node_w == 32
+                            and red_end >= 64
+                            and (red_end % 32) == 0
+                            and "reg_s" in loop_body
+                        ):
+                            _red_for = (
+                                f"#pragma unroll\n"
+                                f"    for (int _rr = 0; _rr < {red_end // 32}; ++_rr) {{\n"
+                                f"      const int red_r = (_rr << 5) + l_lane;\n"
+                                f"      {loop_body}\n"
+                                f"    }}"
+                            )
+                        else:
+                            _red_for = (
+                                f"    for (int red_r = l_lane; red_r < {red_end}; red_r += kNodeW) {{\n"
+                                f"      {loop_body}\n"
+                                f"    }}"
+                            )
                         body_lines.append(
                             f"  {{\n"
                             f"    float red_acc = 0.0f;\n"
-                            f"    for (int red_r = l_lane; red_r < {red_end}; red_r += kNodeW) {{\n"
-                            f"      {loop_body}\n"
-                            f"    }}\n"
+                            f"{_red_for}\n"
                             f"#pragma unroll\n"
                             f"    for (int off = kNodeW / 2; off >= 1; off >>= 1) red_acc += __shfl_down_sync(node_mask, red_acc, off, kNodeW);\n"
                             f"    if (l_lane == 0) {{\n"
@@ -11913,6 +12405,11 @@ __global__ void __launch_bounds__(256) {kname}(
                             stores_sp.append(
                                 f"sm_node[{eff_smem_offsets[s]} + j] = val_s;"
                             )
+                        stores_sp.extend(
+                            _emit_nl_scatter_epilogue(
+                                s, "j", node_w == 32 and (inner % 32) == 0
+                            )
+                        )
                         if s in reg.external_outputs and s in dyn_slot_id:
                             sl_sp = dyn_slot_id[s]
                             off_sp = (
@@ -12020,6 +12517,10 @@ __global__ void __launch_bounds__(256) {kname}(
                     static_offsets=static_offsets,
                     uniform_constants=uniform_constants,
                     nl_reg_promoted=nl_reg_promoted,
+                    nl_reg_var_names=nl_reg_var_names,
+                    nl_scatter_store_fn=(
+                        _emit_nl_scatter_epilogue if reg_scatters else None
+                    ),
                 )
                 if mm_code is not None:
                     body_lines.append(mm_code)
@@ -12381,13 +12882,20 @@ __global__ void __launch_bounds__(256) {kname}(
             stores: list[str] = []
             s_is_b_nl = plan.steps[s].node.spec.dtype == "bool"
             if s in nl_reg_promoted:
+                _rv_nl = nl_reg_var_names.get(s, f"reg_s{s}")
                 if nl_reg_promoted[s] in (1, 32):
-                    stores.append(f"reg_s{s} = val_s;")
+                    stores.append(f"{_rv_nl} = val_s;")
                 else:
-                    stores.append(f"reg_s{s}[(j) >> 5u] = val_s;")
+                    stores.append(f"{_rv_nl}[(j) >> 5u] = val_s;")
             elif s in eff_smem_offsets and s not in staged_einsum_inputs:
                 stores.append(
                     f"sm_node[{eff_smem_offsets[s]} + j] = ({'val_s ? 1.0f : 0.0f' if s_is_b_nl else 'val_s'});"
+                )
+            if not s_is_b_nl and reg_scatters:
+                stores.extend(
+                    _emit_nl_scatter_epilogue(
+                        s, "j", node_w == 32 and inner >= 32 and (inner % 32) == 0
+                    )
                 )
             if s in reg.external_outputs and s in dyn_slot_id:
                 sl = dyn_slot_id[s]
@@ -12498,11 +13006,63 @@ __global__ void __launch_bounds__(256, {_im_min_ctas}) {kname}(
     }}
   }}"""
             return ksrc, launch
+        sc_smem_decl_nl = ""
+        sc_init_nl = ""
+        if reg_scatters:
+            _sc_sm_lines = ["  __shared__ float sm_sc_red[kNodesPerBlk][33];"]
+            _sc_d_loads: list[str] = []
+            _sc_sm_stores: list[str] = []
+            _sc_chk_lines: list[str] = []
+            _sc_blk_reads: list[str] = []
+            for _mi_s, (_ms_s, _ds_s) in enumerate(_sc_unique_maps):
+                _sc_sm_lines.append(
+                    f"  __shared__ int64_t sm_sc_d_{_mi_s}[kNodesPerBlk];"
+                )
+                _sc_sm_lines.append(f"  __shared__ int sm_sc_single_{_mi_s};")
+                _m_sl_s = dyn_slot_id[_ms_s]
+                _m_off_s = (
+                    f"__ldg(dyn_offs + {_m_sl_s})"
+                    if eff_use_offs_ptr
+                    else f"dyn_off_{_m_sl_s}"
+                )
+                _m_cty_s = (
+                    "std::int64_t"
+                    if plan.steps[_ms_s].node.spec.dtype == "int64"
+                    else "std::int32_t"
+                )
+                _sc_d_loads.append(
+                    f"  const int64_t sc_d_{_mi_s} = static_cast<int64_t>(__ldg(reinterpret_cast<const {_m_cty_s}*>(dyn_arena + {_m_off_s}) + static_cast<size_t>(node_i)));\n"
+                    f"  bool blk_single_{_mi_s} = false;"
+                )
+                _sc_sm_stores.append(
+                    f"      if (l_lane == 0) sm_sc_d_{_mi_s}[node_in_blk] = sc_d_{_mi_s};"
+                )
+                _sc_chk_lines.append(
+                    f"        {{ const int64_t _d0 = sm_sc_d_{_mi_s}[0]; int _ok = (_d0 >= 0LL && _d0 < sym{_ds_s}) ? 1 : 0;\n"
+                    f"        for (int _k = 1; _k < kNodesPerBlk; ++_k) {{ if (sm_sc_d_{_mi_s}[_k] != _d0) _ok = 0; }}\n"
+                    f"        sm_sc_single_{_mi_s} = _ok; }}"
+                )
+                _sc_blk_reads.append(
+                    f"      blk_single_{_mi_s} = (sm_sc_single_{_mi_s} != 0);"
+                )
+            sc_smem_decl_nl = "\n".join(_sc_sm_lines) + "\n"
+            sc_init_nl = (
+                "  const bool full_blk = (static_cast<int64_t>(blockIdx.x) * kNodesPerBlk + kNodesPerBlk <= n_nodes);\n"
+                + "\n".join(_sc_d_loads)
+                + "\n  if constexpr (kNodesPerBlk > 1) {\n"
+                "    if (full_blk) {\n"
+                + "\n".join(_sc_sm_stores)
+                + "\n      __syncthreads();\n"
+                "      if (threadIdx.x == 0) {\n"
+                + "\n".join(_sc_chk_lines)
+                + "\n      }\n"
+                "      __syncthreads();\n" + "\n".join(_sc_blk_reads) + "\n    }\n  }\n"
+            )
         smem_decl_nl = (
             f"  __shared__ float sm_all[kNodesPerBlk][{smem_f}];\n"
             if smem_f > 0
             else ""
-        )
+        ) + sc_smem_decl_nl
         smem_ptr_nl = (
             "  float* __restrict__ sm_node = sm_all[node_in_blk];\n"
             if smem_f > 0
@@ -12514,7 +13074,11 @@ __global__ void __launch_bounds__(256, {_im_min_ctas}) {kname}(
         # not drop a full CTA/SM occupancy wave.
         _regs_sm_lb = int(getattr(plan.target, "registers_per_sm", 65536))
         _max_blk_lb = max(1, int(getattr(plan.target, "maximum_blocks_per_sm", 16)))
-        _smem_blk_lb = max(1, nodes_per_blk * smem_f * 4)
+        _smem_blk_lb = max(
+            1,
+            nodes_per_blk * (smem_f * 4 + _sc_extra_smem_per_node)
+            + _sc_extra_smem_fixed,
+        )
         _ctas_smem_lb = smem_per_sm_nl // _smem_blk_lb
         _ctas_64r_lb = _regs_sm_lb // (64 * threads_per_blk)
         nl_min_ctas_main = max(2, min(_max_blk_lb, _ctas_smem_lb, _ctas_64r_lb))
@@ -12532,7 +13096,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
       : ((kNodeW == 16) ? ((node_in_blk & 1) ? 0xffff0000u : 0x0000ffffu) : 0xffffffffu);
   const int64_t node_i = static_cast<int64_t>(blockIdx.x) * kNodesPerBlk + node_in_blk;
   if (node_i >= n_nodes) return;
-{hoisted_offs}{smem_ptr_nl}{reg_decls_nl}{chr(10).join(body_lines)}
+{hoisted_offs}{sc_init_nl}{smem_ptr_nl}{reg_decls_nl}{chr(10).join(body_lines)}
 }}
 """
         launch = f"""  {{
@@ -12570,6 +13134,7 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
             or i in static_gemm_add_elided
             or i in interleaved_batched_elided
             or i in shared_a_b2_elided
+            or i in nl_scatter_absorbed
         ):
             continue
         if step.node.op in ("input", "constant"):
@@ -12808,8 +13373,32 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                     reg.region_id not in fused_dot_by_reg
                     and reg.region_id not in fused_dot_epilogue
                 )
+                reg_sc_list = nl_scatter_by_reg.get(reg.region_id)
+                if reg_sc_list:
+                    _sc_zero_parts = [
+                        f"  {{\n"
+                        f"    const int64_t dst_cnt = ({_w_z}LL * ctx->sym_extents[{_ds_z}]);\n"
+                        f"    if (dst_cnt > 0) {{\n"
+                        f"      cudaMemsetAsync(reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[_sc_z]}]), 0, static_cast<size_t>(dst_cnt) * sizeof(float), stream);\n"
+                        f"    }}\n"
+                        f"  }}"
+                        for _, _sc_z, _, _ds_z, _w_z in reg_sc_list
+                    ]
+                    nl_pre_zero = "\n".join(_sc_zero_parts)
+                    nl_full_stmt = f"{nl_pre_zero}\n{launch}"
+                    nl_chunk_kind = "accum" if nl_chunk_ok else "none"
+                    nl_acc_writes = tuple(
+                        dyn_slot_id[_sc_z]
+                        for _, _sc_z, _, _, _ in reg_sc_list
+                        if _sc_z in dyn_slot_id
+                    )
+                else:
+                    nl_pre_zero = ""
+                    nl_full_stmt = launch
+                    nl_chunk_kind = "normal" if nl_chunk_ok else "none"
+                    nl_acc_writes = ()
                 reg_op_id = _add_eval(
-                    launch,
+                    nl_full_stmt,
                     reg.steps[0],
                     reg.steps[-1],
                     w_r,
@@ -12817,8 +13406,11 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                     uses_cublas=uses_fp16_scr,
                     force_lane0=uses_fp16_scr or writes_static,
                     chunk_sym=reg.sym_name if nl_chunk_ok else None,
-                    chunk_kind="normal" if nl_chunk_ok else "none",
+                    chunk_kind=nl_chunk_kind,
+                    pre_zero_stmt=nl_pre_zero if nl_chunk_ok else "",
+                    chunk_stmt=launch if (reg_sc_list and nl_chunk_ok) else "",
                     writes_scratch=uses_fp16_scr,
+                    accum_writes=nl_acc_writes,
                 )
                 if uses_fp16_scr:
                     _set_fp16_scratch_cache(
