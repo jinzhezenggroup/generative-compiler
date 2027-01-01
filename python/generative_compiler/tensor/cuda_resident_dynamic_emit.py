@@ -67,6 +67,22 @@ from ._cuda_dynamic.nodelocal_inline_simt import (
     emit_inline_simt_step_code,
     match_inline_simt_gemms,
 )
+from ._cuda_dynamic.nodelocal_opt import (
+    BroadcastScaleVirtual,
+    GatherAddVirtual,
+    NodeLocalOccupancyBudget,
+    WeightedFoldConsumer,
+    _match_broadcast_scale_mapping,
+    emit_batched_nt_matmul_k32,
+    emit_batched_scatter_epilogue_chunk,
+    emit_opt_warp_sampled_contract,
+    emit_warp_coalesced_inner32_reduce,
+    make_broadcast_scale_row_loader,
+    make_gather_add_row_loader,
+    match_weighted_fold_consumer,
+    match_wide_gather_add_step,
+    schedule_nodelocal_steps,
+)
 from ._cuda_dynamic.nodelocal_receiver_csr import (
     ReceiverCsrBudget,
     emit_receiver_csr_kernel_and_launches,
@@ -323,307 +339,38 @@ def _try_emit_warp_sampled_contract(
     lowp_1_to_f: str,
     nl_reg_promoted: typing.Mapping[int, int] | None = None,
     nl_reg_var_names: typing.Mapping[int, str] | None = None,
+    nl_virtual_row_loads: typing.Mapping[int, typing.Callable[[str, str], str]]
+    | None = None,
+    smem_stage_off: int | None = None,
 ) -> str | None:
     """Emit a zero-dense-buffer warp-cooperative (kNodeW=32) kernel for ``sampled_contract``.
 
-    Computes ``out[node_i, q] = coeff * sum_{k=0}^{K-1} lhs[node_i, r_q, k] * rhs[node_i, c_q, k]``
-    using lane-parallel inner-K products, register-reused operand rows grouped by
-    identical column masks, and <=8-way butterfly ``__shfl_xor_sync`` reductions.
-    Writes ONLY the ``Q`` live outputs (never allocating or writing a dense M x N buffer).
+    Delegates to :func:`emit_opt_warp_sampled_contract` for 16-way warp
+    butterfly reductions, virtualized row-operand loading, and coalesced
+    register/SMEM-staged HBM stores.
     """
-    sh_o = sym_shapes[s]
-    if len(sh_o) != 2 or sh_o[0] != SymDim(reg_sym, 1) or not sh_o[1].is_static:
-        return None
-    q_len = int(sh_o[1].factor)
-    if q_len <= 0 or q_len > 1024:
-        return None
-    in0, in1 = st_s.inputs[0], st_s.inputs[1]
-    sh0, sh1 = sym_shapes[in0], sym_shapes[in1]
-    if (
-        len(sh0) != 3
-        or len(sh1) != 3
-        or sh0[0] != SymDim(reg_sym, 1)
-        or sh1[0] != SymDim(reg_sym, 1)
-        or not (
-            sh0[1].is_static
-            and sh0[2].is_static
-            and sh1[1].is_static
-            and sh1[2].is_static
-        )
-    ):
-        return None
-    k_sc = int(sh0[2].factor)
-    if k_sc > 32 or k_sc != int(sh1[2].factor):
-        return None
-    m_sc = int(sh0[1].factor)
-    n_sc = int(sh1[1].factor)
-
-    def _unwrap_mat(src: int) -> int | None:
-        cur = src
-        while plan.steps[cur].virtual:
-            nd_c = plan.steps[cur].node
-            if (
-                nd_c.op in ("reshape", "stop_gradient")
-                and len(plan.steps[cur].inputs) == 1
-            ):
-                cur = plan.steps[cur].inputs[0]
-                continue
-            return None
-        return cur if plan.steps[cur].node.spec.dtype == "float32" else None
-
-    a_src = _unwrap_mat(in0)
-    b_src = _unwrap_mat(in1)
-    if a_src is None or b_src is None:
-        return None
-
-    def _load_2d(src: int, r_idx: int, rows_dim: int) -> str | None:
-        if nl_reg_promoted and src in nl_reg_promoted:
-            if nl_reg_promoted[src] == rows_dim * 32:
-                v_reg = (
-                    nl_reg_var_names.get(src, f"reg_s{src}")
-                    if nl_reg_var_names
-                    else f"reg_s{src}"
-                )
-                return f"{v_reg}[{r_idx}]"
-            return None
-        if src in eff_smem_offsets:
-            return f"sm_node[{eff_smem_offsets[src]}u + {r_idx * k_sc}u + static_cast<unsigned int>(l_lane)]"
-        if src in dyn_slot_id:
-            sl = dyn_slot_id[src]
-            off_e = f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
-            flat_e = f"static_cast<size_t>(node_i) * {rows_dim * k_sc}ULL + {r_idx * k_sc}u + static_cast<unsigned int>(l_lane)"
-            if src in fp16_dyn_steps:
-                return f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_e}) + ({flat_e})))"
-            return f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_e}) + ({flat_e}))"
-        return None
-
-    if _load_2d(a_src, 0, m_sc) is None or _load_2d(b_src, 0, n_sc) is None:
-        return None
-
-    rows = tuple(int(r) for r in st_s.node.attrs["row_indices"])
-    cols = tuple(int(c) for c in st_s.node.attrs["col_indices"])
-    coeff = tuple(int(x) for x in st_s.node.attrs["coefficient"])
-
-    # Orient so the outer row grouping has fewer distinct RHS columns loaded per group
-    # (swapping lhs <-> rhs is exact because dot(a_r, b_c) == dot(b_c, a_r)).
-    if len(set(cols)) > len(set(rows)):
-        a_src, b_src = b_src, a_src
-        m_sc, n_sc = n_sc, m_sc
-        rows, cols = cols, rows
-
-    # Group by (row -> list of (col, q_idx)), then group rows with identical col tuples
-    # so RHS column vectors are loaded ONCE into registers per group!
-    by_row: dict[int, list[tuple[int, int]]] = {}
-    for q_i, (r_i, c_i) in enumerate(zip(rows, cols, strict=True)):
-        by_row.setdefault(r_i, []).append((c_i, q_i))
-    by_col_sig: dict[tuple[int, ...], list[tuple[int, tuple[int, ...]]]] = {}
-    for r_i, pairs_r in sorted(by_row.items()):
-        pairs_sorted = sorted(pairs_r, key=lambda x: x[0])
-        c_sig = tuple(c_i for c_i, _ in pairs_sorted)
-        q_sig = tuple(q_i for _, q_i in pairs_sorted)
-        by_col_sig.setdefault(c_sig, []).append((r_i, q_sig))
-
-    internal_smem = s not in reg.external_outputs and s in eff_smem_offsets
-    reg_coal_hbm = (
-        (not internal_smem)
-        and (s in reg.external_outputs)
-        and (s in dyn_slot_id)
-        and (s not in eff_smem_offsets)
-        and (s != fp16_step)
-        and (q_len <= 64)
+    return emit_opt_warp_sampled_contract(
+        s=s,
+        st_s=st_s,
+        plan=plan,
+        sym_shapes=sym_shapes,
+        reg=reg,
+        reg_sym=reg_sym,
+        eff_smem_offsets=eff_smem_offsets,
+        dyn_slot_id=dyn_slot_id,
+        fp16_dyn_steps=fp16_dyn_steps,
+        eff_use_offs_ptr=eff_use_offs_ptr,
+        fp16_step=fp16_step,
+        fp16_skip_f32=fp16_skip_f32,
+        lowp_ty=lowp_ty,
+        lowp_f_to_1=lowp_f_to_1,
+        lowp_1_to_f=lowp_1_to_f,
+        cuda_lit_fn=_cuda_lit,
+        nl_reg_promoted=nl_reg_promoted,
+        nl_reg_var_names=nl_reg_var_names,
+        nl_virtual_row_loads=nl_virtual_row_loads,
+        smem_stage_off=smem_stage_off,
     )
-    need_smem_w = s in eff_smem_offsets
-    need_hbm_w = (
-        (s in reg.external_outputs)
-        and (s in dyn_slot_id)
-        and (not (fp16_skip_f32 and s == fp16_step))
-    )
-    need_fp16_w = (s == fp16_step) and (s in dyn_slot_id)
-
-    def _emit_bfly(acc_vars: list[str]) -> tuple[list[str], str]:
-        n_a = len(acc_vars)
-        if n_a == 1:
-            v0 = acc_vars[0]
-            return (
-                [
-                    f"        {v0} += __shfl_xor_sync(node_mask, {v0}, {sh}, 32);"
-                    for sh in (16, 8, 4, 2, 1)
-                ],
-                v0,
-            )
-        p2 = 1 << (n_a - 1).bit_length()
-        cur: list[str | None] = list(acc_vars) + [None] * (p2 - n_a)
-        out_l: list[str] = []
-        st_i = 0
-        bit = 1
-        while len(cur) > 1:
-            nxt: list[str | None] = []
-            for k_i in range(0, len(cur), 2):
-                lo_v, hi_v = cur[k_i], cur[k_i + 1]
-                if lo_v is None and hi_v is None:
-                    nxt.append(None)
-                    continue
-                lo_e = lo_v if lo_v is not None else "0.0f"
-                hi_e = hi_v if hi_v is not None else "0.0f"
-                vn = f"scb_{st_i}_{k_i // 2}"
-                out_l.append(
-                    f"        float {vn} = ((l_lane & {bit}) ? ({lo_e}) : ({hi_e}));"
-                )
-                out_l.append(
-                    f"        {vn} = ((l_lane & {bit}) ? ({hi_e}) : ({lo_e})) + __shfl_xor_sync(node_mask, {vn}, {bit}, 32);"
-                )
-                nxt.append(vn)
-            cur = nxt
-            bit <<= 1
-            st_i += 1
-        rs_v = cur[0]
-        assert rs_v is not None
-        sh_off = p2
-        while sh_off <= 16:
-            out_l.append(
-                f"        {rs_v} += __shfl_xor_sync(node_mask, {rs_v}, {sh_off}, 32);"
-            )
-            sh_off <<= 1
-        return out_l, rs_v
-
-    lines: list[str] = ["  {"]
-    if reg_coal_hbm:
-        n_slots = (q_len + 31) // 32
-        for sk_i in range(n_slots):
-            lines.append(f"    float sc_out_{sk_i} = 0.0f;")
-
-    def _emit_direct_store(q_expr: str, val_expr: str) -> list[str]:
-        st_l: list[str] = []
-        if need_smem_w:
-            st_l.append(f"sm_node[{eff_smem_offsets[s]}u + ({q_expr})] = {val_expr};")
-        if need_hbm_w:
-            sl_h = dyn_slot_id[s]
-            off_h = (
-                f"__ldg(dyn_offs + {sl_h})" if eff_use_offs_ptr else f"dyn_off_{sl_h}"
-            )
-            if s in fp16_dyn_steps:
-                st_l.append(
-                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_h})[static_cast<size_t>(node_i) * {q_len}ULL + ({q_expr})] = {lowp_f_to_1}({val_expr});"
-                )
-            else:
-                st_l.append(
-                    f"reinterpret_cast<float*>(dyn_arena + {off_h})[static_cast<size_t>(node_i) * {q_len}ULL + ({q_expr})] = {val_expr};"
-                )
-        if need_fp16_w:
-            st_l.append(
-                f"fp16_out[static_cast<size_t>(node_i) * {q_len}ULL + ({q_expr})] = {lowp_f_to_1}({val_expr});"
-            )
-        return st_l
-
-    for c_sig_full, r_entries in by_col_sig.items():
-        # Slice wide column sets into <=8-col chunks so butterfly reduction stays <=8-way.
-        for c0 in range(0, len(c_sig_full), 8):
-            c_chunk = c_sig_full[c0 : c0 + 8]
-            lines.append("    {")
-            for ci, c_val in enumerate(c_chunk):
-                b_rd = _load_2d(b_src, c_val, n_sc)
-                assert b_rd is not None
-                b_expr = (
-                    b_rd if k_sc == 32 else f"((l_lane < {k_sc}) ? ({b_rd}) : 0.0f)"
-                )
-                lines.append(f"      const float bv_{ci} = {b_expr};")
-            # Batch up to 4 small rows (when len(c_chunk) <= 4) into one 8-way butterfly!
-            max_rb = min(len(r_entries), 8 // max(1, len(c_chunk)))
-            for rb0 in range(0, len(r_entries), max_rb):
-                r_batch = r_entries[rb0 : rb0 + max_rb]
-                lines.append("      {")
-                acc_vars: list[str] = []
-                q_metas: list[int] = []
-                for bi, (r_val, q_sig_full) in enumerate(r_batch):
-                    q_chunk = q_sig_full[c0 : c0 + 8]
-                    a_rd = _load_2d(a_src, r_val, m_sc)
-                    assert a_rd is not None
-                    a_expr = (
-                        a_rd if k_sc == 32 else f"((l_lane < {k_sc}) ? ({a_rd}) : 0.0f)"
-                    )
-                    lines.append(f"        const float av_{bi} = {a_expr};")
-                    for ci, q_out in enumerate(q_chunk):
-                        vn = f"p_{len(acc_vars)}"
-                        lines.append(f"        float {vn} = av_{bi} * bv_{ci};")
-                        acc_vars.append(vn)
-                        q_metas.append(q_out)
-                bfly_lines, rs_v = _emit_bfly(acc_vars)
-                lines.extend(bfly_lines)
-                v_scaled = (
-                    rs_v
-                    if coeff == (1, 1)
-                    else f"({_cuda_lit('float32', coeff)} * {rs_v})"
-                )
-                if reg_coal_hbm:
-                    if len(q_metas) == 1:
-                        q0 = q_metas[0]
-                        lines.append(
-                            f"        if (l_lane == {q0 % 32}) sc_out_{q0 // 32} = {v_scaled};"
-                        )
-                    else:
-                        by_sk: dict[int, list[tuple[int, int]]] = {}
-                        for m_i, q_out in enumerate(q_metas):
-                            by_sk.setdefault(q_out // 32, []).append((q_out % 32, m_i))
-                        for sk_i, items in sorted(by_sk.items()):
-                            lines.append("        {")
-                            lines.append("          int src_l = 0;")
-                            for it_k, (ow_l, m_i) in enumerate(items):
-                                kw = "if" if it_k == 0 else "else if"
-                                lines.append(
-                                    f"          {kw} (l_lane == {ow_l}) src_l = {m_i};"
-                                )
-                            lines.append(
-                                f"          const float vr = __shfl_sync(node_mask, {rs_v}, src_l, 32);"
-                            )
-                            vr_s = (
-                                "vr"
-                                if coeff == (1, 1)
-                                else f"({_cuda_lit('float32', coeff)} * vr)"
-                            )
-                            cond = " || ".join(
-                                f"(l_lane == {ow_l})" for ow_l, _ in items
-                            )
-                            lines.append(
-                                f"          if ({cond}) sc_out_{sk_i} = {vr_s};"
-                            )
-                            lines.append("        }")
-                else:
-                    # Direct lane-matched write: lane m_i ALREADY holds q_metas[m_i]!
-                    for m_i, q_out in enumerate(q_metas):
-                        sts = _emit_direct_store(f"{q_out}u", v_scaled)
-                        lines.append(
-                            f"        if (l_lane == {m_i}) {{ {' '.join(sts)} }}"
-                        )
-                lines.append("      }")
-            lines.append("    }")
-
-    if reg_coal_hbm:
-        sl_sc = dyn_slot_id[s]
-        off_sc = (
-            f"__ldg(dyn_offs + {sl_sc})" if eff_use_offs_ptr else f"dyn_off_{sl_sc}"
-        )
-        n_slots = (q_len + 31) // 32
-        for sk_i in range(n_slots):
-            base_q = sk_i * 32
-            rem_q = q_len - base_q
-            if s in fp16_dyn_steps:
-                st_q = (
-                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_sc})"
-                    f"[static_cast<size_t>(node_i) * {q_len}ULL + {base_q}u + static_cast<unsigned int>(l_lane)]"
-                    f" = {lowp_f_to_1}(sc_out_{sk_i});"
-                )
-            else:
-                st_q = (
-                    f"reinterpret_cast<float*>(dyn_arena + {off_sc})"
-                    f"[static_cast<size_t>(node_i) * {q_len}ULL + {base_q}u + static_cast<unsigned int>(l_lane)]"
-                    f" = sc_out_{sk_i};"
-                )
-            if rem_q >= 32:
-                lines.append(f"    {st_q}")
-            else:
-                lines.append(f"    if (l_lane < {rem_q}) {{ {st_q} }}")
-    lines.append("  }")
-    return "\n".join(lines)
 
 
 def _try_emit_warp_2d_matmul(
@@ -658,6 +405,18 @@ def _try_emit_warp_2d_matmul(
     nl_reg_promoted: typing.Mapping[int, int] | None = None,
     nl_reg_var_names: typing.Mapping[int, str] | None = None,
     nl_scatter_store_fn: typing.Callable[[int, str, bool], list[str]] | None = None,
+    nl_virtual_row_loads: typing.Mapping[int, typing.Callable[[str, str], str]]
+    | None = None,
+    nl_scatter_batch_ctx: tuple[
+        typing.Sequence[tuple[int, int, int, int]],
+        typing.Mapping[tuple[int, int], int],
+        int | None,
+        int,
+        bool,
+        typing.AbstractSet[int],
+    ]
+    | None = None,
+    nl_weighted_fold: WeightedFoldConsumer | None = None,
 ) -> str | None:
     """Emit a warp-cooperative register-tiled 2D batched matmul (NT / NN / TN) inside NodeLocal.
 
@@ -711,6 +470,7 @@ def _try_emit_warp_2d_matmul(
             cur not in eff_smem_offsets
             and cur not in dyn_slot_id
             and (nl_reg_promoted is None or cur not in nl_reg_promoted)
+            and (nl_virtual_row_loads is None or cur not in nl_virtual_row_loads)
         ):
             return None
         return cur
@@ -753,6 +513,14 @@ def _try_emit_warp_2d_matmul(
     def _mm_load_2d(
         ch_x: int, r_expr: str, c_expr: str, n_rows_x: int, n_cols_x: int
     ) -> str | None:
+        if nl_virtual_row_loads and ch_x in nl_virtual_row_loads:
+            if n_cols_x == 32 and c_expr in (
+                "col",
+                "l_lane",
+                "static_cast<unsigned int>(l_lane)",
+            ):
+                return nl_virtual_row_loads[ch_x](r_expr, c_expr)
+            return None
         if nl_reg_promoted and ch_x in nl_reg_promoted:
             if (
                 n_cols_x == 32
@@ -786,23 +554,25 @@ def _try_emit_warp_2d_matmul(
         return None
 
     def _mm_stores(col_expr: str, row_expr: str = "am") -> list[str]:
+        out_s = nl_weighted_fold.fold_step if nl_weighted_fold is not None else s
+        out_m = nl_weighted_fold.r_out if nl_weighted_fold is not None else m_mm
         stores: list[str] = []
         if (
             nl_reg_promoted
-            and s in nl_reg_promoted
+            and out_s in nl_reg_promoted
             and n_mm == 32
-            and nl_reg_promoted[s] == m_mm * 32
+            and nl_reg_promoted[out_s] == out_m * 32
             and col_expr in ("col", "l_lane", "static_cast<unsigned int>(l_lane)")
         ):
             _rv_s = (
-                nl_reg_var_names.get(s, f"reg_s{s}")
+                nl_reg_var_names.get(out_s, f"reg_s{out_s}")
                 if nl_reg_var_names
-                else f"reg_s{s}"
+                else f"reg_s{out_s}"
             )
             stores.append(f"{_rv_s}[{row_expr}] = val_s;")
-        elif s in eff_smem_offsets and s in reg.smem_offsets:
+        elif out_s in eff_smem_offsets and out_s in reg.smem_offsets:
             stores.append(
-                f"sm_node[{eff_smem_offsets[s]} + {row_expr} * {n_mm}u + {col_expr}] = val_s;"
+                f"sm_node[{eff_smem_offsets[out_s]} + {row_expr} * {n_mm}u + {col_expr}] = val_s;"
             )
         if nl_scatter_store_fn is not None:
             _sc_blk_ok = bool(
@@ -810,29 +580,29 @@ def _try_emit_warp_2d_matmul(
                 and col_expr in ("col", "l_lane", "static_cast<unsigned int>(l_lane)")
             )
             _sc_ep = nl_scatter_store_fn(
-                s, f"{row_expr} * {n_mm}u + {col_expr}", _sc_blk_ok
+                out_s, f"{row_expr} * {n_mm}u + {col_expr}", _sc_blk_ok
             )
             if _sc_ep:
                 stores.extend(_sc_ep)
-        if s in reg.external_outputs and s in dyn_slot_id:
-            sl_o = dyn_slot_id[s]
+        if out_s in reg.external_outputs and out_s in dyn_slot_id:
+            sl_o = dyn_slot_id[out_s]
             off_o = (
                 f"__ldg(dyn_offs + {sl_o})" if eff_use_offs_ptr else f"dyn_off_{sl_o}"
             )
-            if not (s == fp16_step and fp16_skip_f32):
-                if s in fp16_dyn_steps:
+            if not (out_s == fp16_step and fp16_skip_f32):
+                if out_s in fp16_dyn_steps:
                     stores.append(
                         f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_o})"
-                        f"[static_cast<size_t>(node_i) * {m_mm * n_mm}ULL + {row_expr} * {n_mm}u + {col_expr}] = {lowp_f_to_1}(val_s);"
+                        f"[static_cast<size_t>(node_i) * {out_m * n_mm}ULL + {row_expr} * {n_mm}u + {col_expr}] = {lowp_f_to_1}(val_s);"
                     )
                 else:
                     stores.append(
                         f"reinterpret_cast<float*>(dyn_arena + {off_o})"
-                        f"[static_cast<size_t>(node_i) * {m_mm * n_mm}ULL + {row_expr} * {n_mm}u + {col_expr}] = val_s;"
+                        f"[static_cast<size_t>(node_i) * {out_m * n_mm}ULL + {row_expr} * {n_mm}u + {col_expr}] = val_s;"
                     )
-            if s == fp16_step:
+            if out_s == fp16_step:
                 stores.append(
-                    f"fp16_out[static_cast<size_t>(node_i) * {m_mm * n_mm}ULL + {row_expr} * {n_mm}u + {col_expr}] = {lowp_f_to_1}(val_s);"
+                    f"fp16_out[static_cast<size_t>(node_i) * {out_m * n_mm}ULL + {row_expr} * {n_mm}u + {col_expr}] = {lowp_f_to_1}(val_s);"
                 )
         return stores
 
@@ -1342,6 +1112,43 @@ def _try_emit_warp_2d_matmul(
                             f"    }}"
                         )
                     return "  {\n" + "\n".join(col_blocks) + "\n  }"
+                if (
+                    nt_dmask is None
+                    and k_nt == 32
+                    and 4 <= m_mm <= 32
+                    and 4 <= n_mm <= 32
+                    and nl_scatter_store_fn is None
+                    and (
+                        _in_fast_local(b_ch_nt)
+                        or _in_fast_local(a_ch_nt)
+                        or is_small_region
+                    )
+                ):
+
+                    def _a_row_ld(am_s: str) -> str:
+                        res = _mm_load_2d(
+                            a_ch_nt, am_s, "static_cast<unsigned int>(l_lane)", m_mm, 32
+                        )
+                        assert res is not None
+                        return res
+
+                    def _b_row_ld(bn_s: str) -> str:
+                        res = _mm_load_2d(
+                            b_ch_nt, bn_s, "static_cast<unsigned int>(l_lane)", n_mm, 32
+                        )
+                        assert res is not None
+                        return res
+
+                    return emit_batched_nt_matmul_k32(
+                        m_mm=m_mm,
+                        n_mm=n_mm,
+                        a_load_fn=_a_row_ld,
+                        b_load_fn=_b_row_ld,
+                        stores_fn=lambda am_s, col_s: _mm_stores(col_s, row_expr=am_s),
+                        coeff=coeff,
+                        cuda_lit_fn=_cuda_lit,
+                        b_is_fast=_in_fast_local(b_ch_nt),
+                    )
                 if (is_small_region and n_mm <= 16) or (
                     _in_fast_local(b_ch_nt) and n_mm <= 4
                 ):
@@ -1687,60 +1494,263 @@ def _try_emit_warp_2d_matmul(
             else:
                 # Disjoint connected blocks: load only one block's B columns at a time
                 # to minimize live register footprint (e.g. max 3-5 floats instead of K).
-                for am_z in zero_rows_sp:
-                    stores_z = _mm_stores("col", row_expr=f"{am_z}u")
-                    body_chunks.append(
-                        f"        {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
-                    )
-                for rows_b, cols_b in blocks_2d:
-                    blk_lines: list[str] = ["        {"]
-                    blk_lines.append(f"          float b_blk[{len(cols_b)}];")
-                    col_to_slot = {c: idx_c for idx_c, c in enumerate(cols_b)}
-                    for idx_c, bk_i in enumerate(cols_b):
-                        b_ld_i = _mm_load_2d(b_ch_nn, f"{bk_i}u", "col", k_nn, n_mm)
-                        if b_ld_i is None:
-                            ok_ds = False
-                            break
-                        blk_lines.append(f"          b_blk[{idx_c}] = {b_ld_i};")
-                    if not ok_ds:
-                        break
-                    for am_i in rows_b:
-                        stores_am = _mm_stores("col", row_expr=f"{am_i}u")
-                        nz_e = [
-                            (bk_i, ent_cell)
-                            for bk_i in cols_b
-                            if (ent_cell := grid_2d[am_i][bk_i]) is not None
-                            and not ent_cell.is_zero
-                        ]
-                        row_stmts = []
-                        for t_idx, (bk_i, ent) in enumerate(nz_e):
-                            assert ent is not None
-                            bv = f"b_blk[{col_to_slot[bk_i]}]"
-                            if ent.is_one:
-                                row_stmts.append(
-                                    f"float ein_acc = {bv};"
-                                    if t_idx == 0
-                                    else f"ein_acc += {bv};"
-                                )
-                            else:
-                                a_ex = _emit_affine_expr(ent)
-                                if a_ex is None:
-                                    ok_ds = False
-                                    break
-                                row_stmts.append(
-                                    f"float ein_acc = ({a_ex}) * {bv};"
-                                    if t_idx == 0
-                                    else f"ein_acc = fmaf({a_ex}, {bv}, ein_acc);"
-                                )
+                _use_batched_sc = (
+                    nl_scatter_batch_ctx is not None
+                    and nl_weighted_fold is None
+                    and n_mm == 32
+                    and not (s in eff_smem_offsets and s in reg.smem_offsets)
+                    and not (nl_reg_promoted and s in nl_reg_promoted)
+                )
+                if nl_weighted_fold is not None:
+                    # Fused in-register weighted K-fold epilogue: each folded output
+                    # row `r_o` combines `k_fold` source rows within its single
+                    # connected block with hoisted static weights, eliminating the
+                    # entire `(R_out * k_fold, 32)` intermediate SMEM buffer.
+                    _wf_k = nl_weighted_fold.k_fold
+                    _wf_r = nl_weighted_fold.r_out
+                    _wf_seen_ro: set[int] = set()
+                    for rows_b, cols_b in blocks_2d:
+                        blk_lines: list[str] = ["        {"]
+                        blk_lines.append(f"          float b_blk[{len(cols_b)}];")
+                        col_to_slot = {c: idx_c for idx_c, c in enumerate(cols_b)}
+                        for idx_c, bk_i in enumerate(cols_b):
+                            b_ld_i = _mm_load_2d(b_ch_nn, f"{bk_i}u", "col", k_nn, n_mm)
+                            if b_ld_i is None:
+                                ok_ds = False
+                                break
+                            blk_lines.append(f"          b_blk[{idx_c}] = {b_ld_i};")
                         if not ok_ds:
                             break
-                        row_stmts.append(f"const float val_s = {scaled_nn};")
-                        row_stmts.append(" ".join(stores_am))
-                        blk_lines.append("          { " + " ".join(row_stmts) + " }")
-                    if not ok_ds:
-                        break
-                    blk_lines.append("        }")
-                    body_chunks.append("\n".join(blk_lines))
+                        _by_ro: dict[int, list[int]] = {}
+                        for am_i in rows_b:
+                            _by_ro.setdefault(am_i // _wf_k, []).append(am_i)
+                        for r_o, sub_rows in sorted(_by_ro.items()):
+                            _wf_seen_ro.add(r_o)
+                            stores_ro = _mm_stores("col", row_expr=f"{r_o}u")
+                            fold_stmts: list[str] = ["float fold_acc = 0.0f;"]
+                            for sub_i, am_i in enumerate(sorted(sub_rows)):
+                                kw_i = (
+                                    0
+                                    if nl_weighted_fold.w_single_row
+                                    else (am_i % _wf_k)
+                                )
+                                w_var = f"{nl_weighted_fold.var_prefix}_{kw_i}"
+                                nz_e = [
+                                    (bk_i, ent_cell)
+                                    for bk_i in cols_b
+                                    if (ent_cell := grid_2d[am_i][bk_i]) is not None
+                                    and not ent_cell.is_zero
+                                ]
+                                row_stmts = []
+                                for t_idx, (bk_i, ent) in enumerate(nz_e):
+                                    assert ent is not None
+                                    bv = f"b_blk[{col_to_slot[bk_i]}]"
+                                    if ent.is_one:
+                                        row_stmts.append(
+                                            f"float ein_acc = {bv};"
+                                            if t_idx == 0
+                                            else f"ein_acc += {bv};"
+                                        )
+                                    else:
+                                        a_ex = _emit_affine_expr(ent)
+                                        if a_ex is None:
+                                            ok_ds = False
+                                            break
+                                        row_stmts.append(
+                                            f"float ein_acc = ({a_ex}) * {bv};"
+                                            if t_idx == 0
+                                            else f"ein_acc = fmaf({a_ex}, {bv}, ein_acc);"
+                                        )
+                                if not ok_ds:
+                                    break
+                                if sub_i == 0:
+                                    row_stmts.append(
+                                        f"fold_acc = ({scaled_nn}) * {w_var};"
+                                    )
+                                else:
+                                    row_stmts.append(
+                                        f"fold_acc = fmaf(({scaled_nn}), {w_var}, fold_acc);"
+                                    )
+                                fold_stmts.append("{ " + " ".join(row_stmts) + " }")
+                            if not ok_ds:
+                                break
+                            fold_stmts.append("const float val_s = fold_acc;")
+                            fold_stmts.append(" ".join(stores_ro))
+                            blk_lines.append(
+                                "          { " + " ".join(fold_stmts) + " }"
+                            )
+                        if not ok_ds:
+                            break
+                        blk_lines.append("        }")
+                        body_chunks.append("\n".join(blk_lines))
+                    if ok_ds:
+                        for r_o in range(_wf_r):
+                            if r_o not in _wf_seen_ro:
+                                stores_z = _mm_stores("col", row_expr=f"{r_o}u")
+                                body_chunks.append(
+                                    f"        {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
+                                )
+                elif _use_batched_sc:
+                    assert nl_scatter_batch_ctx is not None
+                    (
+                        _scs_b,
+                        _sc_map_b,
+                        _sm_tile_b,
+                        _sc_red_rows_b,
+                        _is_last_step_b,
+                        _sc_blk_red_b,
+                    ) = nl_scatter_batch_ctx
+                    _chunk_lim = max(1, min(8, _sc_red_rows_b))
+                    # Coalesce consecutive small disjoint blocks into a single
+                    # super-block up to `_chunk_lim` rows (and <= 8 B-columns) so
+                    # tiny blocks (e.g. 1+3=4 rows) share ONE __syncthreads()!
+                    merged_blocks: list[tuple[list[int], list[int]]] = []
+                    for rows_b, cols_b in blocks_2d:
+                        if (
+                            merged_blocks
+                            and len(merged_blocks[-1][0]) + len(rows_b) <= _chunk_lim
+                            and len(merged_blocks[-1][1]) + len(cols_b) <= 8
+                        ):
+                            merged_blocks[-1] = (
+                                merged_blocks[-1][0] + list(rows_b),
+                                sorted(set(merged_blocks[-1][1]) | set(cols_b)),
+                            )
+                        else:
+                            merged_blocks.append((list(rows_b), list(cols_b)))
+                    for _blk_idx, (rows_b, cols_b) in enumerate(merged_blocks):
+                        blk_lines = ["        {"]
+                        blk_lines.append(f"          float b_blk[{len(cols_b)}];")
+                        col_to_slot = {c: idx_c for idx_c, c in enumerate(cols_b)}
+                        for idx_c, bk_i in enumerate(cols_b):
+                            b_ld_i = _mm_load_2d(b_ch_nn, f"{bk_i}u", "col", k_nn, n_mm)
+                            if b_ld_i is None:
+                                ok_ds = False
+                                break
+                            blk_lines.append(f"          b_blk[{idx_c}] = {b_ld_i};")
+                        if not ok_ds:
+                            break
+                        _n_rows_b = len(rows_b)
+                        for _c0 in range(0, _n_rows_b, _chunk_lim):
+                            _rows_c = rows_b[_c0 : _c0 + _chunk_lim]
+                            blk_lines.append("          {")
+                            _val_vars: list[str] = []
+                            for _ci_r, am_i in enumerate(_rows_c):
+                                nz_e = [
+                                    (bk_i, ent_cell)
+                                    for bk_i in cols_b
+                                    if (ent_cell := grid_2d[am_i][bk_i]) is not None
+                                    and not ent_cell.is_zero
+                                ]
+                                row_stmts = []
+                                for t_idx, (bk_i, ent) in enumerate(nz_e):
+                                    assert ent is not None
+                                    bv = f"b_blk[{col_to_slot[bk_i]}]"
+                                    if ent.is_one:
+                                        row_stmts.append(
+                                            f"float ein_acc = {bv};"
+                                            if t_idx == 0
+                                            else f"ein_acc += {bv};"
+                                        )
+                                    else:
+                                        a_ex = _emit_affine_expr(ent)
+                                        if a_ex is None:
+                                            ok_ds = False
+                                            break
+                                        row_stmts.append(
+                                            f"float ein_acc = ({a_ex}) * {bv};"
+                                            if t_idx == 0
+                                            else f"ein_acc = fmaf({a_ex}, {bv}, ein_acc);"
+                                        )
+                                if not ok_ds:
+                                    break
+                                _vn_c = f"sc_v_{_ci_r}"
+                                _val_vars.append(_vn_c)
+                                blk_lines.append(
+                                    f"            float {_vn_c}; {{ {' '.join(row_stmts)} {_vn_c} = {scaled_nn}; }}"
+                                )
+                            if not ok_ds:
+                                break
+                            _is_final_blk_chunk = (
+                                _is_last_step_b
+                                and (_blk_idx == len(merged_blocks) - 1)
+                                and (_c0 + _chunk_lim >= _n_rows_b)
+                            )
+                            blk_lines.extend(
+                                emit_batched_scatter_epilogue_chunk(
+                                    row_ids=_rows_c,
+                                    val_vars=_val_vars,
+                                    scs_u=_scs_b,
+                                    sc_map_idx=_sc_map_b,
+                                    dyn_slot_id=dyn_slot_id,
+                                    eff_use_offs_ptr=eff_use_offs_ptr,
+                                    smem_tile_base=_sm_tile_b,
+                                    sm_sc_red_rows=_sc_red_rows_b,
+                                    is_final_chunk_of_kernel=_is_final_blk_chunk,
+                                    blk_red_maps=_sc_blk_red_b,
+                                )
+                            )
+                            blk_lines.append("          }")
+                        if not ok_ds:
+                            break
+                        blk_lines.append("        }")
+                        body_chunks.append("\n".join(blk_lines))
+                else:
+                    for am_z in zero_rows_sp:
+                        stores_z = _mm_stores("col", row_expr=f"{am_z}u")
+                        body_chunks.append(
+                            f"        {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
+                        )
+                    for rows_b, cols_b in blocks_2d:
+                        blk_lines = ["        {"]
+                        blk_lines.append(f"          float b_blk[{len(cols_b)}];")
+                        col_to_slot = {c: idx_c for idx_c, c in enumerate(cols_b)}
+                        for idx_c, bk_i in enumerate(cols_b):
+                            b_ld_i = _mm_load_2d(b_ch_nn, f"{bk_i}u", "col", k_nn, n_mm)
+                            if b_ld_i is None:
+                                ok_ds = False
+                                break
+                            blk_lines.append(f"          b_blk[{idx_c}] = {b_ld_i};")
+                        if not ok_ds:
+                            break
+                        for am_i in rows_b:
+                            stores_am = _mm_stores("col", row_expr=f"{am_i}u")
+                            nz_e = [
+                                (bk_i, ent_cell)
+                                for bk_i in cols_b
+                                if (ent_cell := grid_2d[am_i][bk_i]) is not None
+                                and not ent_cell.is_zero
+                            ]
+                            row_stmts = []
+                            for t_idx, (bk_i, ent) in enumerate(nz_e):
+                                assert ent is not None
+                                bv = f"b_blk[{col_to_slot[bk_i]}]"
+                                if ent.is_one:
+                                    row_stmts.append(
+                                        f"float ein_acc = {bv};"
+                                        if t_idx == 0
+                                        else f"ein_acc += {bv};"
+                                    )
+                                else:
+                                    a_ex = _emit_affine_expr(ent)
+                                    if a_ex is None:
+                                        ok_ds = False
+                                        break
+                                    row_stmts.append(
+                                        f"float ein_acc = ({a_ex}) * {bv};"
+                                        if t_idx == 0
+                                        else f"ein_acc = fmaf({a_ex}, {bv}, ein_acc);"
+                                    )
+                            if not ok_ds:
+                                break
+                            row_stmts.append(f"const float val_s = {scaled_nn};")
+                            row_stmts.append(" ".join(stores_am))
+                            blk_lines.append(
+                                "          { " + " ".join(row_stmts) + " }"
+                            )
+                        if not ok_ds:
+                            break
+                        blk_lines.append("        }")
+                        body_chunks.append("\n".join(blk_lines))
             if ok_ds:
                 return (
                     f"  {{\n"
@@ -12659,13 +12669,13 @@ __global__ void __launch_bounds__(256) {kname}(
         max_static_smem = min(
             48128, int(getattr(plan.target, "shared_memory_per_block", 49152))
         )
+        nl_occ_budget = NodeLocalOccupancyBudget.from_target(plan.target)
         nl_target_ctas = min(
             5, max(1, int(getattr(plan.target, "maximum_blocks_per_sm", 16)))
         )
         # Keep per-block static SMEM within `shared_memory_per_sm // nl_target_ctas`
         # so multi-CTA residency is sustained across SM generations.
         target_smem_blk = min(smem_per_sm_nl // nl_target_ctas, max_static_smem)
-        opt_stage_smem_blk = target_smem_blk
         smem_f = max(4, reg.smem_floats)
         reg_mma_specs = [
             inline_mma_absorbed[s]
@@ -12680,6 +12690,21 @@ __global__ void __launch_bounds__(256) {kname}(
         has_inline_mma = bool(reg_mma_specs)
         has_inline_simt = bool(reg_simt_specs)
         has_inline_gemm = has_inline_mma or has_inline_simt
+        if not has_inline_gemm and len(active_eval_steps) >= 3:
+            _sched_barriers = {
+                s_b for s_b in active_eval_steps if s_b in nl_scatter_epilogue
+            }
+            active_eval_steps = schedule_nodelocal_steps(
+                active_eval_steps,
+                plan=plan,
+                sym_shapes=sym_shapes,
+                smem_offsets=reg.smem_offsets,
+                smem_inlines=reg.smem_inlines,
+                smem_aliases=reg.smem_aliases,
+                alias_target_map=_al_target_map,
+                step_dep_overrides=support_step_dep_overrides,
+                barrier_steps=_sched_barriers,
+            )
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
         max_inner = max(step_ws, default=0)
         has_warp_mm = any(
@@ -12702,11 +12727,35 @@ __global__ void __launch_bounds__(256) {kname}(
         # ops) to kNodeW=32 where 75-87% of warp lanes sit idle.
         cost_w8 = sum(((w + 7) // 8) * 8 for w in step_ws if w > 0)
         cost_w32 = sum(((w + 31) // 32) * 32 for w in step_ws if w > 0)
+        # External wide-HBM coalescing guard: when a region streams wide (>= 64)
+        # dynamic inputs or >= 4 distinct 32-wide dynamic HBM tensors on `reg_sym`,
+        # kNodeW=8 amplifies every warp memory load into 4 uncoalesced cache lines
+        # and doubles SMEM/CTA. Promoting to kNodeW=32 restores 128B coalescing.
+        _ext_dyn_ws_on_sym = [
+            int(_sym_product(sym_shapes[e_c]).factor)
+            for e_c in ext_in_steps
+            if not plan.steps[e_c].virtual
+            and e_c in dyn_slot_id
+            and _leading_sym_axis(sym_shapes[e_c], reg_sym) == 0
+            and all(d.is_static for d in sym_shapes[e_c][1:])
+        ]
+        _max_ext_in_w = max(_ext_dyn_ws_on_sym, default=0)
+        _n_w32_hbm = sum(
+            1 for w_e in _ext_dyn_ws_on_sym if w_e >= 32 and (w_e % 32) == 0
+        ) + sum(
+            1
+            for s_o in reg.external_outputs
+            if s_o in dyn_slot_id
+            and (w_o := int(_sym_product(sym_shapes[s_o]).factor)) >= 32
+            and (w_o % 32) == 0
+        )
         prefer_w32 = (
             has_inline_gemm
             or bool(reg_scatters)
             or has_warp_mm
             or max_inner >= 64
+            or _max_ext_in_w >= 64
+            or _n_w32_hbm >= 4
             or (max_inner >= 32 and cost_w32 * 2 <= cost_w8 * 3)
         )
 
@@ -12718,6 +12767,11 @@ __global__ void __launch_bounds__(256) {kname}(
         nl_reg_var_names: dict[int, str] = {}
         nl_local_vars: dict[int, str] = {}
         nl_reg_decls: list[str] = []
+        virtual_bs_specs: dict[int, BroadcastScaleVirtual] = {}
+        virtual_bs_aliases: dict[int, int] = {}
+        virtual_ga_specs: dict[int, GatherAddVirtual] = {}
+        virtual_ga_aliases: dict[int, int] = {}
+        weighted_fold_specs: dict[int, WeightedFoldConsumer] = {}
         eff_smem_offsets: dict[int, int] = dict(reg.smem_offsets)
         for _s_al_init in all_eval_steps:
             if _s_al_init in reg.smem_aliases:
@@ -12727,6 +12781,11 @@ __global__ void __launch_bounds__(256) {kname}(
         smem_alias_targets_nl = {
             tgt for al in reg.smem_aliases if (tgt := _nl_alias_target(al)) is not None
         }
+        _epilogue_pinned_steps: set[int] = set()
+        if reg.region_id in fused_dot_epilogue:
+            _epilogue_pinned_steps.add(fused_dot_epilogue[reg.region_id][0])
+        if fused_fp16_info is not None:
+            _epilogue_pinned_steps.add(fused_fp16_info[0])
         if not has_inline_gemm:
             step_direct_or_virt_consumers: dict[int, list[tuple[int, bool, bool]]] = {
                 s_c: [] for s_c in active_eval_steps if s_c in reg.smem_offsets
@@ -13280,6 +13339,208 @@ __global__ void __launch_bounds__(256) {kname}(
                             _stk_r.append(_sub_r)
                 return True
 
+            # Pass 1: Zero-SMEM broadcast-scale virtualization (`multiply(broadcast(Y), W_static)`).
+            # Eliminating wide `(R_y * k_rep, 32)` expansions before register promotion
+            # and SMEM interval packing slashes peak SMEM and lets `Y` retain exact
+            # liveness through all downstream consumers of `Z`.
+            if prefer_w32:
+                _act_set_bs = set(active_eval_steps)
+                _bs_to_drop: set[int] = set()
+                for _s_bs in list(active_eval_steps):
+                    if (
+                        _s_bs not in reg.smem_offsets
+                        or _s_bs in reg.external_outputs
+                        or _s_bs in nl_scatter_epilogue
+                        or _s_bs in _epilogue_pinned_steps
+                    ):
+                        continue
+                    _mul_bs = _s_bs
+                    while (
+                        plan.steps[_mul_bs].node.op in ("reshape", "stop_gradient")
+                        and len(plan.steps[_mul_bs].inputs) == 1
+                        and plan.steps[plan.steps[_mul_bs].inputs[0]].virtual
+                    ):
+                        _mul_bs = plan.steps[_mul_bs].inputs[0]
+                    _st_bs = plan.steps[_mul_bs]
+                    if _st_bs.node.op != "multiply" or len(_st_bs.inputs) != 2:
+                        continue
+                    _bs_cand = _match_broadcast_scale_mapping(
+                        plan,
+                        sym_shapes,
+                        reg_sym,
+                        _st_bs.inputs[0],
+                        _st_bs.inputs[1],
+                        _s_bs,
+                        _act_set_bs,
+                        static_offsets,
+                        mutable_static_steps,
+                    )
+                    if _bs_cand is None:
+                        _bs_cand = _match_broadcast_scale_mapping(
+                            plan,
+                            sym_shapes,
+                            reg_sym,
+                            _st_bs.inputs[1],
+                            _st_bs.inputs[0],
+                            _s_bs,
+                            _act_set_bs,
+                            static_offsets,
+                            mutable_static_steps,
+                        )
+                    if _bs_cand is None or _bs_cand.src_y_step in _bs_to_drop:
+                        continue
+                    _bs_cons = step_direct_or_virt_consumers.get(_s_bs, [])
+                    if not _bs_cons:
+                        continue
+                    _bs_aids = [_s_bs] + [
+                        al_b
+                        for al_b in reg.smem_aliases
+                        if _nl_alias_target(al_b) == _s_bs
+                    ]
+                    if all(
+                        any(
+                            _is_lane_aligned_mm_consumer(u_c, aid, _bs_cand.r_out)
+                            for aid in _bs_aids
+                        )
+                        for u_c, _, _ in _bs_cons
+                    ):
+                        virtual_bs_specs[_s_bs] = _bs_cand
+                        for aid in _bs_aids:
+                            virtual_bs_aliases[aid] = _s_bs
+                        _bs_to_drop.add(_s_bs)
+                if _bs_to_drop:
+                    active_eval_steps = [
+                        s_k for s_k in active_eval_steps if s_k not in _bs_to_drop
+                    ]
+                    _pos_of_reg = {
+                        s_r: idx_r for idx_r, s_r in enumerate(active_eval_steps)
+                    }
+                    # Transfer consumers of virtualized broadcast-scale steps onto
+                    # their backing `src_y_step` (removing the dropped `_s_bs` consumer)
+                    # so `Y` stays alive until the final downstream consumer of `Z`.
+                    for _s_bs, _bs_sp in virtual_bs_specs.items():
+                        _y_s = _bs_sp.src_y_step
+                        if _y_s in step_direct_or_virt_consumers:
+                            step_direct_or_virt_consumers[_y_s] = [
+                                rec
+                                for rec in step_direct_or_virt_consumers[_y_s]
+                                if rec[0] != _s_bs
+                            ]
+                            for _uc_b, _, _ in step_direct_or_virt_consumers.get(
+                                _s_bs, []
+                            ):
+                                if _uc_b in _pos_of_reg:
+                                    # Mark pres_ok=False, l32_ok=False so Y is only
+                                    # promoted/overwritten when valid for all consumers.
+                                    step_direct_or_virt_consumers[_y_s].append(
+                                        (_uc_b, False, False)
+                                    )
+                        step_direct_or_virt_consumers.pop(_s_bs, None)
+
+                # Pass 1b: Fused weighted K-fold epilogue (`einsum -> reduce_sum(X * W_static)`).
+                # Eliminates intermediate `(R_out * K, 32)` SMEM buffers produced by a
+                # single-use direct-sparse einsum when every folded group fits within one
+                # connected block of `blocks_2d`.
+                _wf_dropped: set[int] = set()
+                _act_set_wf = set(active_eval_steps)
+                for _s_wf in list(active_eval_steps):
+                    if (
+                        _s_wf in nl_scatter_epilogue
+                        or _s_wf in _epilogue_pinned_steps
+                        or _s_wf in smem_alias_targets_nl
+                    ):
+                        continue
+                    _wf_cand = match_weighted_fold_consumer(
+                        fold_step=_s_wf,
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        reg_sym=reg_sym,
+                        active_set=_act_set_wf,
+                        static_offsets=static_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        smem_inlines=reg.smem_inlines,
+                    )
+                    if _wf_cand is None:
+                        continue
+                    _src_e = _wf_cand.src_einsum_step
+                    if (
+                        _src_e in _wf_dropped
+                        or _src_e not in direct_sparse_a_info
+                        or _src_e in reg.external_outputs
+                        or _src_e in nl_scatter_epilogue
+                        or _src_e in _epilogue_pinned_steps
+                        or _src_e in smem_alias_targets_nl
+                    ):
+                        continue
+                    _e_cons = [
+                        u_c
+                        for u_c, _, _ in step_direct_or_virt_consumers.get(_src_e, [])
+                    ]
+                    if not _e_cons or any(u_c != _s_wf for u_c in _e_cons):
+                        continue
+                    # Verify every folded output row's non-zero source rows stay
+                    # inside a single connected block of `direct_sparse_a_info[_src_e]`.
+                    _ds_idx_e, _ds_tr_e, _ds_sup_e, _ = direct_sparse_a_info[_src_e]
+                    _sh_e_src = sym_shapes[_src_e]
+                    _b_in_e = plan.steps[_src_e].inputs[1 - _ds_idx_e]
+                    _sh_b_e = sym_shapes[_b_in_e]
+                    if not (
+                        len(_sh_b_e) == 3
+                        and _sh_b_e[1].is_static
+                        and _sh_b_e[2].is_static
+                        and int(_sh_b_e[2].factor) == 32
+                    ):
+                        continue
+                    _m_e = int(_sh_e_src[1].factor)
+                    _k_e = int(_sh_b_e[1].factor)
+                    _blks_e = _ds_sup_e.connected_blocks_2d(
+                        _m_e, _k_e, transpose=_ds_tr_e
+                    )
+                    if len(_blks_e) <= 1:
+                        continue
+                    _ro_to_blk: dict[int, int] = {}
+                    _blk_ok_wf = True
+                    for _bi_e, (_rb_e, _) in enumerate(_blks_e):
+                        for _am_e in _rb_e:
+                            _ro_e = _am_e // _wf_cand.k_fold
+                            if _ro_e in _ro_to_blk and _ro_to_blk[_ro_e] != _bi_e:
+                                _blk_ok_wf = False
+                                break
+                            _ro_to_blk[_ro_e] = _bi_e
+                        if not _blk_ok_wf:
+                            break
+                    if not _blk_ok_wf:
+                        continue
+                    weighted_fold_specs[_s_wf] = _wf_cand
+                    _wf_dropped.add(_src_e)
+                if _wf_dropped:
+                    active_eval_steps = [
+                        s_k for s_k in active_eval_steps if s_k not in _wf_dropped
+                    ]
+                    _pos_of_reg = {
+                        s_r: idx_r for idx_r, s_r in enumerate(active_eval_steps)
+                    }
+                    # Redirect consumers of all inputs of fused `_src_e` to `_s_wf`
+                    # and carry over `support_step_dep_overrides` so SMEM liveness,
+                    # hazard barriers, and scheduling remain exact.
+                    _src_to_fold = {
+                        sp.src_einsum_step: sf for sf, sp in weighted_fold_specs.items()
+                    }
+                    for _s_k, _c_list in step_direct_or_virt_consumers.items():
+                        step_direct_or_virt_consumers[_s_k] = [
+                            (_src_to_fold[u_c], False, False)
+                            if u_c in _src_to_fold
+                            else (u_c, p_ok, l_ok)
+                            for u_c, p_ok, l_ok in _c_list
+                        ]
+                    for _sf, _sp_wf in weighted_fold_specs.items():
+                        _src_e = _sp_wf.src_einsum_step
+                        step_direct_or_virt_consumers.pop(_src_e, None)
+                        _e_deps = support_step_dep_overrides.get(
+                            _src_e, plan.steps[_src_e].inputs
+                        )
+                        support_step_dep_overrides[_sf] = tuple(_e_deps)
+
             # Map each promoted multi-row register array's last-use position and
             # interval index so dying same-width register arrays can be reused
             # in-place by lane-preserving consumers (0 extra registers, 0 SMEM).
@@ -13437,231 +13698,329 @@ __global__ void __launch_bounds__(256) {kname}(
                     nl_reg_decls.append(f"  float {_vname_p}[{need_rf}] = {{}};")
                     nl_local_vars[s_p] = f"{_vname_p}[({{z}}) >> 5u]"
             if any(s_r in reg.smem_offsets for s_r in active_eval_steps):
-                rem_smem_steps = [
-                    s_r
-                    for s_r in active_eval_steps
-                    if s_r in reg.smem_offsets and s_r not in nl_reg_promoted
-                ]
-                pos_of_nl = {s_r: idx_r for idx_r, s_r in enumerate(active_eval_steps)}
-                last_use_nl: dict[int, int] = {
-                    s_r: pos_of_nl[s_r] for s_r in rem_smem_steps
-                }
-                for s_r in rem_smem_steps:
-                    for u_c, _, _ in step_direct_or_virt_consumers.get(s_r, []):
-                        last_use_nl[s_r] = max(last_use_nl[s_r], pos_of_nl[u_c])
-                    if s_r in smem_alias_targets_nl:
-                        last_use_nl[s_r] = len(active_eval_steps) - 1
-                new_smem_offs: dict[int, int] = {}
-                live_iv: list[tuple[int, int, int, int]] = []
-                new_smem_peak = 0
-                # Also record coalesced in-place chains so if online first-fit
-                # fragments SMEM above the 8-node/CTA occupancy threshold, an
-                # offline descending-size allocator can eliminate fragmentation.
-                _chain_of: dict[int, int] = {}
-                _chains: list[list[typing.Any]] = []
-                for s_r in rem_smem_steps:
-                    cur_pos = pos_of_nl[s_r]
-                    live_iv = [iv for iv in live_iv if iv[2] >= cur_pos]
-                    w_sr_raw = int(_sym_product(sym_shapes[s_r]).factor)
-                    sz_r = (w_sr_raw + 3) & ~3
-                    # Lane-preserving pointwise steps (and provably static extent-1
-                    # reductions) can safely overwrite a same-width SMEM operand
-                    # in-place when this step is its final consumer. Similarly,
-                    # single-pass Path-B 2D matmuls (N == 32, 4 <= K <= 28) preload
-                    # all K elements of each lane's column `b_col[0..K-1]` into
-                    # registers before any store, so they can safely overwrite a
-                    # dying B operand (`iv1 - iv0 >= sz_r`) in-place.
-                    inplace_idx: int | None = None
-                    if (
-                        plan.steps[s_r].node.op in _LANE_PRES_OPS
-                        or _is_unit_extent_reduce(s_r)
-                    ) and s_r not in smem_alias_targets_nl:
-                        for iv_i, (iv0, iv1, iv_last, iv_step) in enumerate(live_iv):
-                            if (
-                                iv_last == cur_pos
-                                and (iv1 - iv0) == sz_r
-                                and int(_sym_product(sym_shapes[iv_step]).factor)
-                                == w_sr_raw
-                                and iv_step not in smem_alias_targets_nl
-                            ):
-                                c_recs = [
-                                    p_ok
-                                    for u_c, p_ok, _ in step_direct_or_virt_consumers.get(
-                                        iv_step, []
-                                    )
-                                    if u_c == s_r
-                                ]
-                                if c_recs and all(c_recs):
-                                    inplace_idx = iv_i
-                                    break
-                    if (
-                        inplace_idx is None
-                        and plan.steps[s_r].node.op == "einsum"
-                        and len(plan.steps[s_r].inputs) == 2
-                        and plan.steps[s_r].node.spec.dtype == "float32"
-                        and _accumulation_dtype(plan, s_r) == "float32"
-                        and s_r not in smem_alias_targets_nl
-                    ):
-                        st_mm = plan.steps[s_r]
-                        a_mm = st_mm.node.attrs
-                        out_lbls_mm = tuple(a_mm["output"])
-                        sh_mm = sym_shapes[s_r]
-                        if (
-                            len(out_lbls_mm) == 3
-                            and sh_mm
-                            and sh_mm[0].sym == reg_sym
-                            and sh_mm[0].factor == 1
-                            and sh_mm[1].is_static
-                            and sh_mm[2].is_static
-                            and int(sh_mm[1].factor) >= 4
-                            and int(sh_mm[2].factor) == 32
-                        ):
-                            m_mm_i = int(sh_mm[1].factor)
-                            m_lbl_i, n_lbl_i = out_lbls_mm[1], out_lbls_mm[2]
-                            in0_i, in1_i = st_mm.inputs
-                            l0_i, l1_i = (
-                                tuple(a_mm["labels"][0]),
-                                tuple(a_mm["labels"][1]),
-                            )
-                            sh0_i, sh1_i = sym_shapes[in0_i], sym_shapes[in1_i]
-                            if (
-                                len(l0_i) == 3
-                                and len(l1_i) == 3
-                                and l0_i[0] == out_lbls_mm[0]
-                                and l1_i[0] == out_lbls_mm[0]
-                                and sh0_i[0].sym == reg_sym
-                                and sh0_i[0].factor == 1
-                                and sh1_i[0].sym == reg_sym
-                                and sh1_i[0].factor == 1
-                                and all(d.is_static for d in sh0_i[1:])
-                                and all(d.is_static for d in sh1_i[1:])
-                                and plan.steps[in0_i].node.spec.dtype == "float32"
-                                and plan.steps[in1_i].node.spec.dtype == "float32"
-                            ):
 
-                                def _unwrap_mm_in(ch_raw: int) -> int | None:
-                                    cur = ch_raw
-                                    while plan.steps[cur].virtual:
-                                        nd_c = plan.steps[cur].node
-                                        if (
-                                            nd_c.op in ("reshape", "stop_gradient")
-                                            and len(plan.steps[cur].inputs) == 1
-                                        ):
-                                            cur = plan.steps[cur].inputs[0]
-                                        else:
-                                            return None
-                                    return cur
-
-                                u0_i = _unwrap_mm_in(in0_i)
-                                u1_i = _unwrap_mm_in(in1_i)
-                                a_cand_i: int | None = None
-                                b_cand_i: int | None = None
-                                k_cand_i = 0
-                                if (
-                                    u0_i is not None
-                                    and u1_i is not None
-                                    and u0_i != u1_i
-                                ):
-                                    if (
-                                        l1_i[2] == n_lbl_i
-                                        and l1_i[1] not in out_lbls_mm
-                                    ):
-                                        k_lbl_i = l1_i[1]
-                                        if (
-                                            l0_i[1] == m_lbl_i and l0_i[2] == k_lbl_i
-                                        ) or (
-                                            l0_i[1] == k_lbl_i and l0_i[2] == m_lbl_i
-                                        ):
-                                            a_cand_i, b_cand_i, k_cand_i = (
-                                                u0_i,
-                                                u1_i,
-                                                int(sh1_i[1].factor),
-                                            )
-                                    elif (
-                                        l0_i[2] == n_lbl_i
-                                        and l0_i[1] not in out_lbls_mm
-                                    ):
-                                        k_lbl_i = l0_i[1]
-                                        if (
-                                            l1_i[1] == m_lbl_i and l1_i[2] == k_lbl_i
-                                        ) or (
-                                            l1_i[1] == k_lbl_i and l1_i[2] == m_lbl_i
-                                        ):
-                                            a_cand_i, b_cand_i, k_cand_i = (
-                                                u1_i,
-                                                u0_i,
-                                                int(sh0_i[1].factor),
-                                            )
-                                if (
-                                    a_cand_i is not None
-                                    and b_cand_i is not None
-                                    and 4 <= k_cand_i <= 28
-                                    and (
-                                        a_cand_i in new_smem_offs
-                                        or s_r in direct_sparse_a_info
-                                        or len(active_eval_steps) <= 8
-                                        or (k_cand_i <= 16 and m_mm_i * k_cand_i <= 64)
-                                    )
-                                ):
-                                    for iv_i, (iv0, iv1, iv_last, iv_step) in enumerate(
-                                        live_iv
-                                    ):
-                                        if (
-                                            iv_step == b_cand_i
-                                            and iv_last == cur_pos
-                                            and (iv1 - iv0) >= sz_r
-                                            and iv_step not in smem_alias_targets_nl
-                                        ):
-                                            inplace_idx = iv_i
-                                            break
-                    if inplace_idx is not None:
-                        iv0, iv1, _, iv_prev_step = live_iv.pop(inplace_idx)
-                        cand_off = iv0
-                        _cid = _chain_of[iv_prev_step]
-                        _chain_of[s_r] = _cid
-                        _chains[_cid][1] = max(_chains[_cid][1], last_use_nl[s_r])
-                        _chains[_cid][2] = max(_chains[_cid][2], sz_r)
-                        _chains[_cid][3].append(s_r)
-                    else:
-                        live_sorted = sorted(live_iv, key=lambda x: x[0])
-                        cand_off = 0
-                        for iv0, iv1, _, _ in live_sorted:
-                            if cand_off + sz_r <= iv0:
-                                break
-                            cand_off = max(cand_off, iv1)
-                        _cid = len(_chains)
-                        _chain_of[s_r] = _cid
-                        _chains.append([cur_pos, last_use_nl[s_r], sz_r, [s_r]])
-                    new_smem_offs[s_r] = cand_off
-                    live_iv.append((cand_off, cand_off + sz_r, last_use_nl[s_r], s_r))
-                    new_smem_peak = max(new_smem_peak, cand_off + sz_r)
-                # Offline descending-size coalesced-chain repacking fallback:
-                # prevents in-place shrink-then-reallocate holes from pushing a
-                # region over the multi-CTA occupancy threshold (target_smem_blk).
-                if new_smem_peak * 8 * 4 > target_smem_blk and len(_chains) >= 2:
-                    _placed_ch: list[tuple[int, int, int, int]] = []
-                    _off_smem_offs: dict[int, int] = {}
-                    _off_peak = 0
-                    for _cb, _cd, _csz, _cmem in sorted(
-                        _chains, key=lambda c: (-c[2], c[0])
-                    ):
-                        _conf = sorted(
-                            (p0, p1)
-                            for p0, p1, pb, pd in _placed_ch
-                            if not (pd < _cb or _cd < pb)
+                def _repack_smem_for(
+                    cur_active: list[int],
+                ) -> tuple[dict[int, int], int, dict[int, int]]:
+                    rem_sm = [
+                        s_r
+                        for s_r in cur_active
+                        if s_r in reg.smem_offsets
+                        and s_r not in nl_reg_promoted
+                        and (
+                            bool(step_direct_or_virt_consumers.get(s_r))
+                            or s_r in _epilogue_pinned_steps
+                            or s_r in smem_alias_targets_nl
                         )
-                        _coff = 0
-                        for p0, p1 in _conf:
-                            if _coff + _csz <= p0:
-                                break
-                            _coff = max(_coff, p1)
-                        _placed_ch.append((_coff, _coff + _csz, _cb, _cd))
-                        for _ms in _cmem:
-                            _off_smem_offs[_ms] = _coff
-                        _off_peak = max(_off_peak, _coff + _csz)
-                    if _off_peak < new_smem_peak:
-                        new_smem_offs = _off_smem_offs
-                        new_smem_peak = _off_peak
+                    ]
+                    pos_of_nl = {s_r: idx_r for idx_r, s_r in enumerate(cur_active)}
+                    last_use_nl: dict[int, int] = {
+                        s_r: pos_of_nl[s_r] for s_r in rem_sm
+                    }
+                    for s_r in rem_sm:
+                        for u_c, _, _ in step_direct_or_virt_consumers.get(s_r, []):
+                            if u_c in pos_of_nl:
+                                last_use_nl[s_r] = max(last_use_nl[s_r], pos_of_nl[u_c])
+                        if s_r in _epilogue_pinned_steps:
+                            last_use_nl[s_r] = len(cur_active) - 1
+                    new_offs: dict[int, int] = {}
+                    live_iv: list[tuple[int, int, int, int]] = []
+                    new_peak = 0
+                    _chain_of: dict[int, int] = {}
+                    _chains: list[list[typing.Any]] = []
+                    for s_r in rem_sm:
+                        cur_pos = pos_of_nl[s_r]
+                        live_iv = [iv for iv in live_iv if iv[2] >= cur_pos]
+                        w_sr_raw = int(_sym_product(sym_shapes[s_r]).factor)
+                        sz_r = (w_sr_raw + 3) & ~3
+                        inplace_idx: int | None = None
+                        if (
+                            plan.steps[s_r].node.op in _LANE_PRES_OPS
+                            or _is_unit_extent_reduce(s_r)
+                        ) and s_r not in smem_alias_targets_nl:
+                            for iv_i, (iv0, iv1, iv_last, iv_step) in enumerate(
+                                live_iv
+                            ):
+                                if (
+                                    iv_last == cur_pos
+                                    and (iv1 - iv0) == sz_r
+                                    and int(_sym_product(sym_shapes[iv_step]).factor)
+                                    == w_sr_raw
+                                    and iv_step not in smem_alias_targets_nl
+                                ):
+                                    c_recs = [
+                                        p_ok
+                                        for u_c, p_ok, _ in step_direct_or_virt_consumers.get(
+                                            iv_step, []
+                                        )
+                                        if u_c == s_r
+                                    ]
+                                    if c_recs and all(c_recs):
+                                        inplace_idx = iv_i
+                                        break
+                        if (
+                            inplace_idx is None
+                            and plan.steps[s_r].node.op == "einsum"
+                            and len(plan.steps[s_r].inputs) == 2
+                            and plan.steps[s_r].node.spec.dtype == "float32"
+                            and _accumulation_dtype(plan, s_r) == "float32"
+                            and s_r not in smem_alias_targets_nl
+                        ):
+                            st_mm = plan.steps[s_r]
+                            a_mm = st_mm.node.attrs
+                            out_lbls_mm = tuple(a_mm["output"])
+                            sh_mm = sym_shapes[s_r]
+                            if (
+                                len(out_lbls_mm) == 3
+                                and sh_mm
+                                and sh_mm[0].sym == reg_sym
+                                and sh_mm[0].factor == 1
+                                and sh_mm[1].is_static
+                                and sh_mm[2].is_static
+                                and int(sh_mm[1].factor) >= 4
+                                and int(sh_mm[2].factor) == 32
+                            ):
+                                m_mm_i = int(sh_mm[1].factor)
+                                m_lbl_i, n_lbl_i = out_lbls_mm[1], out_lbls_mm[2]
+                                in0_i, in1_i = st_mm.inputs
+                                l0_i, l1_i = (
+                                    tuple(a_mm["labels"][0]),
+                                    tuple(a_mm["labels"][1]),
+                                )
+                                sh0_i, sh1_i = sym_shapes[in0_i], sym_shapes[in1_i]
+                                if (
+                                    len(l0_i) == 3
+                                    and len(l1_i) == 3
+                                    and l0_i[0] == out_lbls_mm[0]
+                                    and l1_i[0] == out_lbls_mm[0]
+                                    and sh0_i[0].sym == reg_sym
+                                    and sh0_i[0].factor == 1
+                                    and sh1_i[0].sym == reg_sym
+                                    and sh1_i[0].factor == 1
+                                    and all(d.is_static for d in sh0_i[1:])
+                                    and all(d.is_static for d in sh1_i[1:])
+                                    and plan.steps[in0_i].node.spec.dtype == "float32"
+                                    and plan.steps[in1_i].node.spec.dtype == "float32"
+                                ):
+
+                                    def _unwrap_mm_in(ch_raw: int) -> int | None:
+                                        cur = ch_raw
+                                        while plan.steps[cur].virtual:
+                                            nd_c = plan.steps[cur].node
+                                            if (
+                                                nd_c.op in ("reshape", "stop_gradient")
+                                                and len(plan.steps[cur].inputs) == 1
+                                            ):
+                                                cur = plan.steps[cur].inputs[0]
+                                            else:
+                                                return None
+                                        return cur
+
+                                    u0_i = _unwrap_mm_in(in0_i)
+                                    u1_i = _unwrap_mm_in(in1_i)
+                                    a_cand_i: int | None = None
+                                    b_cand_i: int | None = None
+                                    k_cand_i = 0
+                                    if (
+                                        u0_i is not None
+                                        and u1_i is not None
+                                        and u0_i != u1_i
+                                    ):
+                                        if (
+                                            l1_i[2] == n_lbl_i
+                                            and l1_i[1] not in out_lbls_mm
+                                        ):
+                                            k_lbl_i = l1_i[1]
+                                            if (
+                                                l0_i[1] == m_lbl_i
+                                                and l0_i[2] == k_lbl_i
+                                            ) or (
+                                                l0_i[1] == k_lbl_i
+                                                and l0_i[2] == m_lbl_i
+                                            ):
+                                                a_cand_i, b_cand_i, k_cand_i = (
+                                                    u0_i,
+                                                    u1_i,
+                                                    int(sh1_i[1].factor),
+                                                )
+                                        elif (
+                                            l0_i[2] == n_lbl_i
+                                            and l0_i[1] not in out_lbls_mm
+                                        ):
+                                            k_lbl_i = l0_i[1]
+                                            if (
+                                                l1_i[1] == m_lbl_i
+                                                and l1_i[2] == k_lbl_i
+                                            ) or (
+                                                l1_i[1] == k_lbl_i
+                                                and l1_i[2] == m_lbl_i
+                                            ):
+                                                a_cand_i, b_cand_i, k_cand_i = (
+                                                    u1_i,
+                                                    u0_i,
+                                                    int(sh0_i[1].factor),
+                                                )
+                                    if (
+                                        a_cand_i is not None
+                                        and b_cand_i is not None
+                                        and 4 <= k_cand_i <= 28
+                                        and (
+                                            a_cand_i in new_offs
+                                            or s_r in direct_sparse_a_info
+                                            or len(cur_active) <= 8
+                                            or (
+                                                k_cand_i <= 16
+                                                and m_mm_i * k_cand_i <= 64
+                                            )
+                                        )
+                                    ):
+                                        for iv_i, (
+                                            iv0,
+                                            iv1,
+                                            iv_last,
+                                            iv_step,
+                                        ) in enumerate(live_iv):
+                                            if (
+                                                iv_step == b_cand_i
+                                                and iv_last == cur_pos
+                                                and (iv1 - iv0) >= sz_r
+                                                and iv_step not in smem_alias_targets_nl
+                                            ):
+                                                inplace_idx = iv_i
+                                                break
+                        if inplace_idx is not None:
+                            iv0, iv1, _, iv_prev_step = live_iv.pop(inplace_idx)
+                            cand_off = iv0
+                            _cid = _chain_of[iv_prev_step]
+                            _chain_of[s_r] = _cid
+                            _chains[_cid][1] = max(_chains[_cid][1], last_use_nl[s_r])
+                            _chains[_cid][2] = max(_chains[_cid][2], sz_r)
+                            _chains[_cid][3].append(s_r)
+                        else:
+                            live_sorted = sorted(live_iv, key=lambda x: x[0])
+                            cand_off = 0
+                            for iv0, iv1, _, _ in live_sorted:
+                                if cand_off + sz_r <= iv0:
+                                    break
+                                cand_off = max(cand_off, iv1)
+                            _cid = len(_chains)
+                            _chain_of[s_r] = _cid
+                            _chains.append([cur_pos, last_use_nl[s_r], sz_r, [s_r]])
+                        new_offs[s_r] = cand_off
+                        live_iv.append(
+                            (cand_off, cand_off + sz_r, last_use_nl[s_r], s_r)
+                        )
+                        new_peak = max(new_peak, cand_off + sz_r)
+                    # Offline descending-size coalesced-chain repacking fallback:
+                    # prevents in-place shrink-then-reallocate holes from pushing a
+                    # region over the multi-CTA occupancy threshold (target_smem_blk).
+                    if new_peak * 8 * 4 > target_smem_blk and len(_chains) >= 2:
+                        _placed_ch: list[tuple[int, int, int, int]] = []
+                        _off_smem_offs: dict[int, int] = {}
+                        _off_peak = 0
+                        for _cb, _cd, _csz, _cmem in sorted(
+                            _chains, key=lambda c: (-c[2], c[0])
+                        ):
+                            _conf = sorted(
+                                (p0, p1)
+                                for p0, p1, pb, pd in _placed_ch
+                                if not (pd < _cb or _cd < pb)
+                            )
+                            _coff = 0
+                            for p0, p1 in _conf:
+                                if _coff + _csz <= p0:
+                                    break
+                                _coff = max(_coff, p1)
+                            _placed_ch.append((_coff, _coff + _csz, _cb, _cd))
+                            for _ms in _cmem:
+                                _off_smem_offs[_ms] = _coff
+                            _off_peak = max(_off_peak, _coff + _csz)
+                        if _off_peak < new_peak:
+                            new_offs = _off_smem_offs
+                            new_peak = _off_peak
+                    return new_offs, new_peak, last_use_nl
+
+                new_smem_offs, new_smem_peak, _nl_smem_last_use = _repack_smem_for(
+                    active_eval_steps
+                )
+
+                # Pass 2: Occupancy-driven wide gather-add rematerialization.
+                # Drops wide `(R >= 12, 32)` gather/gather-add SMEM buffers (including
+                # aliased ones via `virtual_ga_aliases`) when they have zero SMEM reuse
+                # (single consumer) OR when dropping them strictly increases achievable
+                # SM warp occupancy under CudaTargetInfo.
+                if prefer_w32 and new_smem_peak > 0:
+                    _ga_dropped = False
+                    for _s_ga in list(active_eval_steps):
+                        if (
+                            _s_ga not in new_smem_offs
+                            or _s_ga in reg.external_outputs
+                            or _s_ga in nl_scatter_epilogue
+                            or _s_ga in _epilogue_pinned_steps
+                        ):
+                            continue
+                        _ga_aids = [_s_ga] + [
+                            al_g
+                            for al_g in reg.smem_aliases
+                            if _nl_alias_target(al_g) == _s_ga
+                        ]
+                        if any(
+                            aid in reg.external_outputs
+                            or aid in nl_scatter_epilogue
+                            or aid in _epilogue_pinned_steps
+                            for aid in _ga_aids
+                        ):
+                            continue
+                        _ga_spec = match_wide_gather_add_step(
+                            step_i=_s_ga,
+                            plan=plan,
+                            sym_shapes=sym_shapes,
+                            sym_ids=sym_ids,
+                            reg_sym=reg_sym,
+                            dyn_slot_id=dyn_slot_id,
+                            min_rows=12,
+                        )
+                        if _ga_spec is None:
+                            continue
+                        _ga_cons = [
+                            u_c
+                            for u_c, _, _ in step_direct_or_virt_consumers.get(
+                                _s_ga, []
+                            )
+                        ]
+                        _ga_ucons = sorted(set(_ga_cons))
+                        if not _ga_ucons or len(_ga_ucons) > 2:
+                            continue
+                        if not all(
+                            any(
+                                _is_lane_aligned_mm_consumer(u_c, aid, _ga_spec.r_rows)
+                                for aid in _ga_aids
+                            )
+                            for u_c in _ga_ucons
+                        ):
+                            continue
+                        _cand_act = [x for x in active_eval_steps if x != _s_ga]
+                        _cand_offs, _cand_peak, _cand_lu = _repack_smem_for(_cand_act)
+                        _warps_before = nl_occ_budget.best_w32_nodes_per_blk(
+                            new_smem_peak
+                        )[1]
+                        _warps_after = nl_occ_budget.best_w32_nodes_per_blk(_cand_peak)[
+                            1
+                        ]
+                        if (len(_ga_ucons) == 1) or (_warps_after > _warps_before):
+                            virtual_ga_specs[_s_ga] = _ga_spec
+                            for aid in _ga_aids:
+                                virtual_ga_aliases[aid] = _s_ga
+                            active_eval_steps = _cand_act
+                            new_smem_offs = _cand_offs
+                            new_smem_peak = _cand_peak
+                            _nl_smem_last_use = _cand_lu
+                            _ga_dropped = True
+                    if _ga_dropped:
+                        _pos_of_reg = {
+                            s_r: idx_r for idx_r, s_r in enumerate(active_eval_steps)
+                        }
+
                 # Preserve SMEM alias offsets (e.g. reshape & CSE aliases of SMEM steps).
                 for s_al in all_eval_steps:
                     if s_al in reg.smem_aliases:
@@ -13703,15 +14062,10 @@ __global__ void __launch_bounds__(256) {kname}(
                 - 256
             )
         elif prefer_w32:
-            if smem_f == 0 or smem_f * 8 * 4 <= target_smem_blk:
-                est_nodes_per_blk = 8
-                stage_smem_limit = opt_stage_smem_blk
-            elif smem_f * 4 * 4 <= max_static_smem:
-                est_nodes_per_blk = 4
-                stage_smem_limit = max_static_smem
-            else:
-                est_nodes_per_blk = 2
-                stage_smem_limit = max_static_smem
+            est_nodes_per_blk, _ = nl_occ_budget.best_w32_nodes_per_blk(smem_f)
+            stage_smem_limit = nl_occ_budget.occupancy_preserving_stage_limit(
+                smem_f, est_nodes_per_blk, node_w=32
+            )
         elif smem_f * 16 * 4 <= min(32768, max_static_smem):
             est_nodes_per_blk = 16
             stage_smem_limit = min(32768, max_static_smem)
@@ -13902,6 +14256,39 @@ __global__ void __launch_bounds__(256) {kname}(
                     continue
                 if out_inner_st * red_prod_st <= ch_w:
                     continue
+                # For direct-sparse einsum steps, check actual sparse affine
+                # reference count rather than dense `out_inner * red_prod`:
+                # staging a 130-float backing table when only 21–48 elements are
+                # read once each wastes HBM bandwidth and SMEM occupancy vs __ldg.
+                if s_st in direct_sparse_a_info:
+                    _ds_i_st, _ds_tr_st, _ds_sup_st, _ds_srcs_st = direct_sparse_a_info[
+                        s_st
+                    ]
+                    if ch_st in _ds_srcs_st:
+                        _sh_o_st = sym_shapes[s_st]
+                        _b_i_st = plan.steps[s_st].inputs[1 - _ds_i_st]
+                        _sh_b_st = sym_shapes[_b_i_st]
+                        if (
+                            len(_sh_o_st) == 3
+                            and len(_sh_b_st) == 3
+                            and _sh_o_st[1].is_static
+                            and _sh_b_st[1].is_static
+                        ):
+                            _g2_st = _ds_sup_st.grid_2d(
+                                int(_sh_o_st[1].factor),
+                                int(_sh_b_st[1].factor),
+                                transpose=_ds_tr_st,
+                            )
+                            _actual_refs = sum(
+                                1
+                                for _row_g in _g2_st
+                                for _ent_g in _row_g
+                                if _ent_g is not None and not _ent_g.is_zero
+                                for _sid_g, _, _ in _ent_g.terms
+                                if _sid_g == ch_st
+                            )
+                            if _actual_refs <= ch_w:
+                                continue
                 # Promote lane-aligned (M, 32) external contraction inputs directly
                 # into per-lane register arrays instead of SMEM + __syncwarp().
                 if (
@@ -14052,6 +14439,11 @@ __global__ void __launch_bounds__(256) {kname}(
                     ):
                         _u_stk.append(_ch)
         _hoisted_in1_cnt = 0
+        for _ga_sp in virtual_ga_specs.values():
+            for _t_tbl, _t_idx, _, _, _ in _ga_sp.terms:
+                _nl_gather_srcs.add(_t_tbl)
+                _nl_ext_use_cnt[_t_idx] = _nl_ext_use_cnt.get(_t_idx, 0) + 2
+                _nl_ext_in_wide.add(_t_idx)
         for _ch_h in sorted(_nl_ext_use_cnt):
             if _hoisted_in1_cnt >= 12:
                 break
@@ -14087,6 +14479,114 @@ __global__ void __launch_bounds__(256) {kname}(
             nl_local_vars[_ch_h] = _vn_h
             _hoisted_in1_cnt += 1
 
+        # Build virtual row loaders for zero-SMEM broadcast-scale and rematerialized
+        # gather-add operands (must run after scalar index hoisting so `nl_local_vars`
+        # provides hoisted index registers cleanly).
+        nl_virtual_row_loads: dict[int, typing.Callable[[str, str], str]] = {}
+        for _s_bs, _bs_sp in virtual_bs_specs.items():
+            _w_off_bs = static_offsets[_bs_sp.w_static_step]
+            _n_w_rows = 1 if _bs_sp.w_single_row else _bs_sp.k_rep
+            for _kw_i in range(_n_w_rows):
+                nl_reg_decls.append(
+                    f"  const float {_bs_sp.var_prefix}_{_kw_i} = "
+                    f"__ldg(reinterpret_cast<const float*>(static_arena + {_w_off_bs}ULL) "
+                    f"+ {_kw_i * 32}u + static_cast<unsigned int>(l_lane));"
+                )
+            if _n_w_rows > 2:
+                _arr_init = ", ".join(
+                    f"{_bs_sp.var_prefix}_{_kw_i}" for _kw_i in range(_n_w_rows)
+                )
+                nl_reg_decls.append(
+                    f"  const float {_bs_sp.var_prefix}_arr[{_n_w_rows}] = {{{_arr_init}}};"
+                )
+            _y_sm_bs = eff_smem_offsets.get(_bs_sp.src_y_step)
+            _y_rv_bs = (
+                nl_reg_var_names.get(_bs_sp.src_y_step, f"reg_s{_bs_sp.src_y_step}")
+                if _bs_sp.src_y_step in nl_reg_promoted
+                else None
+            )
+            _bs_ldr = make_broadcast_scale_row_loader(
+                _bs_sp, y_smem_off=_y_sm_bs, y_reg_var=_y_rv_bs
+            )
+            assert _bs_ldr is not None
+            nl_virtual_row_loads[_s_bs] = _bs_ldr
+            for _al_id, _root_bs in virtual_bs_aliases.items():
+                if _root_bs == _s_bs:
+                    nl_virtual_row_loads[_al_id] = _bs_ldr
+        for _s_ga, _ga_sp in virtual_ga_specs.items():
+            _ga_ldr = make_gather_add_row_loader(
+                _ga_sp,
+                plan=plan,
+                dyn_slot_id=dyn_slot_id,
+                fp16_dyn_steps=fp16_dyn_steps,
+                eff_use_offs_ptr=eff_use_offs_ptr,
+                lowp_ty=lowp_ty,
+                lowp_1_to_f=lowp_1_to_f,
+                nl_local_vars=nl_local_vars,
+            )
+            nl_virtual_row_loads[_s_ga] = _ga_ldr
+            for _al_id, _root_ga in virtual_ga_aliases.items():
+                if _root_ga == _s_ga:
+                    nl_virtual_row_loads[_al_id] = _ga_ldr
+        for _s_wf, _wf_sp in weighted_fold_specs.items():
+            _w_off_wf = static_offsets[_wf_sp.w_static_step]
+            _n_wf_rows = 1 if _wf_sp.w_single_row else _wf_sp.k_fold
+            for _kw_i in range(_n_wf_rows):
+                nl_reg_decls.append(
+                    f"  const float {_wf_sp.var_prefix}_{_kw_i} = "
+                    f"__ldg(reinterpret_cast<const float*>(static_arena + {_w_off_wf}ULL) "
+                    f"+ {_kw_i * 32}u + static_cast<unsigned int>(l_lane));"
+                )
+
+        # Precompute exact SMEM liveness intervals across `active_eval_steps` so
+        # dead `sm_all` holes can be reused (0 extra SMEM!) for coalesced
+        # `sampled_contract` staging and batched multi-row CTA scatter reductions.
+        _pos_act = {s_k: idx_k for idx_k, s_k in enumerate(active_eval_steps)}
+        _sm_live_spans: list[tuple[int, int, int, int]] = []  # (p0, p1, sm0, sm1)
+        for _ch_st, _st_off in staged_einsum_inputs.items():
+            _st_w = (int(_sym_product(sym_shapes[_ch_st]).factor) + 3) & ~3
+            _sm_live_spans.append(
+                (0, max(0, len(active_eval_steps) - 1), _st_off, _st_off + _st_w)
+            )
+        if not has_inline_gemm:
+            _last_u_map: dict[int, int] = {}
+            for _s_m in active_eval_steps:
+                if _s_m in eff_smem_offsets and _s_m not in staged_einsum_inputs:
+                    _lu = _pos_act[_s_m]
+                    for _uc_m, _, _ in step_direct_or_virt_consumers.get(_s_m, []):
+                        if _uc_m in _pos_act:
+                            _lu = max(_lu, _pos_act[_uc_m])
+                    if _s_m in _epilogue_pinned_steps:
+                        _lu = len(active_eval_steps) - 1
+                    _last_u_map[_s_m] = _lu
+                    _sm0 = eff_smem_offsets[_s_m]
+                    _sm_w = (int(_sym_product(sym_shapes[_s_m]).factor) + 3) & ~3
+                    _sm_live_spans.append((_pos_act[_s_m], _lu, _sm0, _sm0 + _sm_w))
+
+        def _find_dead_smem_gap(
+            step_pos: int, need_floats: int
+        ) -> tuple[int, int] | None:
+            if smem_f < need_floats or has_inline_gemm:
+                return None
+            busy = sorted(
+                (sm0, sm1)
+                for p0, p1, sm0, sm1 in _sm_live_spans
+                if p0 <= step_pos <= p1
+            )
+            cur = 0
+            best_gap: tuple[int, int] | None = None
+            for b0, b1 in busy:
+                if b0 > cur and (b0 - cur) >= need_floats:
+                    cand = (cur, b0 - cur)
+                    if best_gap is None or cand[1] > best_gap[1]:
+                        best_gap = cand
+                cur = max(cur, b1)
+            if smem_f > cur and (smem_f - cur) >= need_floats:
+                cand = (cur, smem_f - cur)
+                if best_gap is None or cand[1] > best_gap[1]:
+                    best_gap = cand
+            return best_gap
+
         _sc_unique_maps: list[tuple[int, int]] = []
         _sc_map_idx: dict[tuple[int, int], int] = {}
         for _, _, _ms_u, _ds_u, _ in reg_scatters:
@@ -14113,32 +14613,127 @@ __global__ void __launch_bounds__(256) {kname}(
                     _sc_blk_red_maps.add(_mi_br)
             elif len(_sc_unique_maps) == 1:
                 _sc_blk_red_maps.add(_mi_br)
-        _sc_extra_smem_per_node = (
-            (33 * 4 + len(_sc_blk_red_maps) * 8) if _sc_blk_red_maps else 0
+
+        # Identify direct-sparse scatter-epilogue steps that can reuse dead `sm_all`
+        # gaps for batched multi-row CTA reduction (0 extra SMEM!).
+        _sc_dead_tile: dict[int, tuple[int, int]] = {}
+        _sc_direct_sparse_steps: set[int] = set()
+        if _sc_blk_red_maps and prefer_w32 and not has_inline_gemm:
+            for _s_sc in active_eval_steps:
+                if (
+                    _s_sc in nl_scatter_epilogue
+                    and _s_sc in direct_sparse_a_info
+                    and (
+                        _s_sc not in reg.external_outputs
+                        or _s_sc in nl_scatter_elided_outputs
+                    )
+                    and not (_s_sc in eff_smem_offsets and _s_sc in reg.smem_offsets)
+                    and _s_sc not in nl_reg_promoted
+                ):
+                    _sc_direct_sparse_steps.add(_s_sc)
+                    _g_sc = _find_dead_smem_gap(_pos_act[_s_sc], 64)
+                    if _g_sc is not None:
+                        _sc_dead_tile[_s_sc] = (_g_sc[0], min(8, _g_sc[1] // 32))
+
+        _sc_needs_dedicated_red = bool(_sc_blk_red_maps) and any(
+            _s_u not in _sc_dead_tile
+            for _s_u in nl_scatter_epilogue
+            if _s_u in _pos_act
         )
-        _sc_extra_smem_fixed = (len(_sc_blk_red_maps) * 4) if _sc_blk_red_maps else 0
+        _sc_sm_red_rows = 1 if _sc_needs_dedicated_red else 0
+        _sc_extra_smem_fixed = len(_sc_blk_red_maps) * 4 if _sc_blk_red_maps else 0
+        _sc_extra_smem_per_node = (
+            (_sc_sm_red_rows * 33 * 4 + len(_sc_blk_red_maps) * 8)
+            if _sc_blk_red_maps
+            else 0
+        )
 
         if prefer_w32:
             node_w = 32
-            if (
-                smem_f * 4 + _sc_extra_smem_per_node
-            ) * 8 + _sc_extra_smem_fixed <= target_smem_blk:
-                nodes_per_blk = 8
-            elif (
-                smem_f * 4 + _sc_extra_smem_per_node
-            ) * 4 + _sc_extra_smem_fixed <= max_static_smem:
-                nodes_per_blk = 4
-            else:
-                nodes_per_blk = 2
-        elif smem_f * 16 * 4 <= min(32768, max_static_smem):
-            node_w = 8
-            nodes_per_blk = 16
-        elif smem_f * 8 * 4 <= min(32768, max_static_smem):
-            node_w = 16
-            nodes_per_blk = 8
+            nodes_per_blk, _ = nl_occ_budget.best_w32_nodes_per_blk(
+                smem_f,
+                extra_smem_per_node=_sc_extra_smem_per_node,
+                extra_smem_fixed=_sc_extra_smem_fixed,
+            )
+            # If any wide external `sampled_contract` (`q_len > 64`) lacks a dead
+            # SMEM hole, allocate a shared staging tail at `smem_f` when doing so
+            # preserves the exact same CTA occupancy tier (turns scattered stride-24
+            # HBM writes into 100% coalesced 32-lane stores at zero occupancy cost).
+            _sc_tail_stage_off: int | None = None
+            if not has_inline_gemm:
+                _need_tail_q = 0
+                for _s_idx_q, _s_q in enumerate(active_eval_steps):
+                    _st_q = plan.steps[_s_q]
+                    if (
+                        _st_q.node.op == "sampled_contract"
+                        and _st_q.node.spec.dtype == "float32"
+                        and _s_q in reg.external_outputs
+                        and _s_q not in eff_smem_offsets
+                    ):
+                        _q_w = int(_sym_product(sym_shapes[_s_q]).factor)
+                        if _q_w > 64 and _q_w <= 256:
+                            _q_al = (_q_w + 3) & ~3
+                            if _find_dead_smem_gap(_s_idx_q, _q_al) is None:
+                                _need_tail_q = max(_need_tail_q, _q_al)
+                if _need_tail_q > 0:
+                    _base_sm_tail = (smem_f + 3) & ~3
+                    _w_before_q = nl_occ_budget.warps_per_sm(
+                        smem_f,
+                        nodes_per_blk,
+                        node_w=32,
+                        extra_smem_per_node=_sc_extra_smem_per_node,
+                        extra_smem_fixed=_sc_extra_smem_fixed,
+                    )
+                    _w_after_q = nl_occ_budget.warps_per_sm(
+                        _base_sm_tail + _need_tail_q,
+                        nodes_per_blk,
+                        node_w=32,
+                        extra_smem_per_node=_sc_extra_smem_per_node,
+                        extra_smem_fixed=_sc_extra_smem_fixed,
+                    )
+                    if _w_after_q >= _w_before_q and _w_after_q > 0:
+                        _sc_tail_stage_off = _base_sm_tail
+                        smem_f = _base_sm_tail + _need_tail_q
+            # If any direct-sparse scatter step needs dedicated `sm_sc_red`, upgrade
+            # to 8-row (or 4-row) batched `sm_sc_red[kNodesPerBlk][R][33]` when it
+            # preserves the exact same CTA occupancy tier!
+            if _sc_needs_dedicated_red and any(
+                _s_d not in _sc_dead_tile for _s_d in _sc_direct_sparse_steps
+            ):
+                _w1 = nl_occ_budget.warps_per_sm(
+                    smem_f,
+                    nodes_per_blk,
+                    node_w=32,
+                    extra_smem_per_node=_sc_extra_smem_per_node,
+                    extra_smem_fixed=_sc_extra_smem_fixed,
+                )
+                for _cand_rows in (8, 4):
+                    if _cand_rows > nodes_per_blk:
+                        continue
+                    _extra_cr = _cand_rows * 33 * 4 + len(_sc_unique_maps) * 8
+                    _w_cr = nl_occ_budget.warps_per_sm(
+                        smem_f,
+                        nodes_per_blk,
+                        node_w=32,
+                        extra_smem_per_node=_extra_cr,
+                        extra_smem_fixed=_sc_extra_smem_fixed,
+                    )
+                    if _w_cr >= _w1 and _w_cr > 0:
+                        _sc_sm_red_rows = _cand_rows
+                        _sc_extra_smem_per_node = _extra_cr
+                        break
         else:
-            node_w = 32
-            nodes_per_blk = 4
+            _sc_tail_stage_off = None
+        if not prefer_w32:
+            if smem_f * 16 * 4 <= min(32768, max_static_smem):
+                node_w = 8
+                nodes_per_blk = 16
+            elif smem_f * 8 * 4 <= min(32768, max_static_smem):
+                node_w = 16
+                nodes_per_blk = 8
+            else:
+                node_w = 32
+                nodes_per_blk = 4
         threads_per_blk = nodes_per_blk * node_w
         has_non_scatter_edge_outputs = any(
             s in reg.external_outputs
@@ -14349,12 +14944,22 @@ __global__ void __launch_bounds__(256) {kname}(
                     else f"dyn_off_{dst_sl_u}"
                 )
                 if can_blk_red and mi_u in _sc_blk_red_maps:
+                    _sm_sc_w = (
+                        "sm_sc_red[node_in_blk][0][l_lane]"
+                        if _sc_sm_red_rows > 1
+                        else "sm_sc_red[node_in_blk][l_lane]"
+                    )
+                    _sm_sc_r = (
+                        "sm_sc_red[_k][0][l_lane]"
+                        if _sc_sm_red_rows > 1
+                        else "sm_sc_red[_k][l_lane]"
+                    )
                     out_sc.append(
                         f"if constexpr (kNodesPerBlk > 1) {{ "
                         f"if (blk_single_{mi_u}) {{ "
-                        f"sm_sc_red[node_in_blk][l_lane] = val_s; __syncthreads(); "
+                        f"{_sm_sc_w} = val_s; __syncthreads(); "
                         f"if (node_in_blk == 0) {{ float _sc_sum = 0.0f; "
-                        f"for (int _k = 0; _k < kNodesPerBlk; ++_k) _sc_sum += sm_sc_red[_k][l_lane]; "
+                        f"for (int _k = 0; _k < kNodesPerBlk; ++_k) _sc_sum += {_sm_sc_r}; "
                         f"atomicAdd(reinterpret_cast<float*>(dyn_arena + {dst_off_u}) + static_cast<size_t>(sm_sc_d_{mi_u}[0]) * {w_sc_u}ULL + ({elem_off_expr}), _sc_sum); }} "
                         f"__syncthreads(); "
                         f"}} else if (sc_d_{mi_u} >= 0LL && sc_d_{mi_u} < sym{dst_sid_u}) {{ "
@@ -14505,7 +15110,14 @@ __global__ void __launch_bounds__(256) {kname}(
                     else support_step_dep_overrides.get(cur_r, plan.steps[cur_r].inputs)
                 )
                 for ch_r in _r_chs:
-                    if (
+                    if ch_r in virtual_bs_aliases:
+                        _y_bs = virtual_bs_specs[virtual_bs_aliases[ch_r]].src_y_step
+                        if (
+                            _y_bs in eff_smem_offsets
+                            and _y_bs not in staged_einsum_inputs
+                        ):
+                            out_iv.append(_smem_interval_of(_y_bs))
+                    elif (
                         plan.steps[ch_r].virtual
                         or ch_r in reg.smem_inlines
                         or ch_r in reg.smem_aliases
@@ -14626,6 +15238,31 @@ __global__ void __launch_bounds__(256) {kname}(
                 if (s in eff_smem_offsets and s not in staged_einsum_inputs)
                 else []
             )
+            # Reserve dead-SMEM scratch intervals (if used by sampled_contract
+            # coalesced staging or batched scatter reduction) in hazard tracking!
+            _sc_stage_off_s: int | None = None
+            if (
+                node_w == 32
+                and st_s.node.op == "sampled_contract"
+                and st_s.node.spec.dtype == "float32"
+                and inner > 64
+                and s in reg.external_outputs
+                and s not in eff_smem_offsets
+            ):
+                _g_sc_o = _find_dead_smem_gap(_s_idx, (inner + 3) & ~3)
+                if _g_sc_o is not None:
+                    _sc_stage_off_s = _g_sc_o[0]
+                elif _sc_tail_stage_off is not None and inner <= 256:
+                    _sc_stage_off_s = _sc_tail_stage_off
+                if _sc_stage_off_s is not None:
+                    _iv_sc_o = (_sc_stage_off_s, _sc_stage_off_s + ((inner + 3) & ~3))
+                    step_writes.append(_iv_sc_o)
+                    step_reads.append(_iv_sc_o)
+            if s in _sc_dead_tile and rc_spec is None:
+                _dt_off, _dt_rows = _sc_dead_tile[s]
+                _iv_dt = (_dt_off, _dt_off + _dt_rows * 32)
+                step_writes.append(_iv_dt)
+                step_reads.append(_iv_dt)
             need_pre_sync = (
                 _intervals_overlap(step_reads, dirty_writes)
                 or _intervals_overlap(step_writes, dirty_reads)
@@ -14639,6 +15276,43 @@ __global__ void __launch_bounds__(256) {kname}(
             dirty_writes.extend(step_writes)
             # Trailing __syncwarp is replaced by exact pre-step hazard barriers above.
             need_sync = False
+            # Fused direct-sparse einsum + weighted K-fold consumer (zero SMEM).
+            if node_w == 32 and s in weighted_fold_specs:
+                _wf_sp_cur = weighted_fold_specs[s]
+                _src_e_cur = _wf_sp_cur.src_einsum_step
+                mm_wf_code = _try_emit_warp_2d_matmul(
+                    s=_src_e_cur,
+                    st_s=plan.steps[_src_e_cur],
+                    plan=plan,
+                    sym_shapes=sym_shapes,
+                    reg=reg,
+                    reg_sym=reg_sym,
+                    eff_smem_offsets=eff_smem_offsets,
+                    dyn_slot_id=dyn_slot_id,
+                    fp16_dyn_steps=fp16_dyn_steps,
+                    eff_use_offs_ptr=eff_use_offs_ptr,
+                    fp16_step=fp16_step,
+                    fp16_skip_f32=fp16_skip_f32,
+                    lowp_ty=lowp_ty,
+                    lowp_f_to_1=lowp_f_to_1,
+                    lowp_1_to_f=lowp_1_to_f,
+                    struct_masks=struct_sparsity_masks,
+                    demand_masks=demand_sparsity_masks,
+                    is_small_region=(len(active_eval_steps) <= 8),
+                    direct_sparse_a=direct_sparse_a_info.get(_src_e_cur),
+                    static_offsets=static_offsets,
+                    uniform_constants=uniform_constants,
+                    nl_reg_promoted=nl_reg_promoted,
+                    nl_reg_var_names=nl_reg_var_names,
+                    nl_scatter_store_fn=(
+                        _emit_nl_scatter_epilogue if reg_scatters else None
+                    ),
+                    nl_virtual_row_loads=nl_virtual_row_loads or None,
+                    nl_weighted_fold=_wf_sp_cur,
+                )
+                if mm_wf_code is not None:
+                    body_lines.append(mm_wf_code)
+                    continue
             # Warp-parallel reduction for small-output reductions (inner == 1 on any
             # warp width, or 2 <= inner <= 16 on kNodeW == 32 via power-of-two
             # split-K lane sharding), keeping all 32 warp lanes active with
@@ -14745,11 +15419,29 @@ __global__ void __launch_bounds__(256) {kname}(
                             and (red_end % 32) == 0
                             and "reg_s" in loop_body
                         ):
+                            # Replace `reg_sN[(((red_r))) >> 5u]` with compile-time
+                            # constant `reg_sN[_rr]` and use unsigned `red_r` so
+                            # nvcc keeps promoted register arrays in registers (STACK: 0).
+                            _rr_body = re.sub(
+                                r"(reg_s\d+)\[\(\(\(red_r\)\)\)\s*>>\s*5u\]",
+                                r"\1[_rr]",
+                                loop_body,
+                            )
+                            _rr_body = re.sub(
+                                r"(reg_s\d+)\[\(\(red_r\)\)\s*>>\s*5u\]",
+                                r"\1[_rr]",
+                                _rr_body,
+                            )
+                            _rr_body = re.sub(
+                                r"(reg_s\d+)\[\(red_r\)\s*>>\s*5u\]",
+                                r"\1[_rr]",
+                                _rr_body,
+                            )
                             _red_for = (
                                 f"#pragma unroll\n"
-                                f"    for (int _rr = 0; _rr < {red_end // 32}; ++_rr) {{\n"
-                                f"      const int red_r = (_rr << 5) + l_lane;\n"
-                                f"      {loop_body}\n"
+                                f"    for (unsigned int _rr = 0u; _rr < {red_end // 32}u; ++_rr) {{\n"
+                                f"      const unsigned int red_r = (_rr << 5u) + static_cast<unsigned int>(l_lane);\n"
+                                f"      {_rr_body}\n"
                                 f"    }}"
                             )
                         else:
@@ -14833,6 +15525,129 @@ __global__ void __launch_bounds__(256) {kname}(
                             f"    }}\n"
                             f"  }}"
                         )
+                    continue
+
+            # Warp-coalesced butterfly reduction for medium-output reductions
+            # (`17 <= inner <= 64`) over a trailing 32-aligned reduction axis:
+            # runs warp lanes contiguously along `red_r` (128B coalesced HBM loads)
+            # instead of strided per-lane serial loops.
+            if (
+                node_w == 32
+                and st_s.node.op == "reduce"
+                and st_s.node.attrs.get("kind", "sum") == "sum"
+                and st_s.node.spec.dtype == "float32"
+                and _accumulation_dtype(plan, s) == "float32"
+                and 17 <= inner <= 64
+            ):
+                child_c = st_s.inputs[0]
+                src_sc = sym_shapes[child_c]
+                _, eff_src_c = _local_eff_shape(src_sc, reg_sym)
+                red_axes_c = tuple(int(a) for a in st_s.node.attrs["axes"])
+                red_set_c = set(red_axes_c)
+                red_shape_c = tuple(eff_src_c[ax] for ax in red_axes_c)
+                out_shape_c = tuple(
+                    eff_src_c[ax] for ax in range(len(eff_src_c)) if ax not in red_set_c
+                )
+                red_dim_c = _sym_product(red_shape_c)
+                if (
+                    red_dim_c.is_static
+                    and int(red_dim_c.factor) >= 32
+                    and (int(red_dim_c.factor) % 32) == 0
+                    and int(red_dim_c.factor) <= 128
+                    and (len(eff_src_c) - 1) in red_set_c
+                    and all(d.is_static for d in out_shape_c)
+                    and int(_sym_product(out_shape_c).factor) == inner
+                ):
+                    red_end_c = int(red_dim_c.factor)
+
+                    def _eval_c32(j_expr: str, r_expr: str) -> tuple[list[str], str]:
+                        rc_l = [
+                            _cuda_sym_coord(
+                                r_expr, red_shape_c, ax, sym_ids, use_i32=True
+                            )
+                            for ax in range(len(red_shape_c))
+                        ]
+                        oc_l = [
+                            _cuda_sym_coord(
+                                j_expr, out_shape_c, ax, sym_ids, use_i32=True
+                            )
+                            for ax in range(len(out_shape_c))
+                        ]
+                        sc_l: list[str] = []
+                        rp_c = 0
+                        op_c = 0
+                        for ax in range(len(eff_src_c)):
+                            if ax in red_set_c:
+                                sc_l.append(rc_l[rp_c])
+                                rp_c += 1
+                            else:
+                                sc_l.append(oc_l[op_c])
+                                op_c += 1
+                        pre_c: list[str] = []
+                        val_c = _emit_device_read_expr(
+                            child_c,
+                            _cuda_sym_flat(sc_l, eff_src_c, sym_ids, use_i32=True),
+                            plan=plan,
+                            sym_shapes=sym_shapes,
+                            sym_ids=sym_ids,
+                            uniform_constants=uniform_constants,
+                            static_offsets=static_offsets,
+                            table_offsets=table_offsets,
+                            mutable_static_steps=mutable_static_steps,
+                            dyn_slot_id=dyn_slot_id,
+                            smem_offsets=eff_smem_offsets,
+                            node_var="node_i",
+                            node_sym=reg_sym,
+                            local_vars=nl_local_vars or None,
+                            node_invariant_widths=node_invariant_widths,
+                            use_dyn_offs_ptr=eff_use_offs_ptr,
+                            smem_inlines=reg.smem_inlines,
+                            fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                            lowp_is_bf16=use_bf16_gemm,
+                            tmp_counter=[0],
+                            preamble=pre_c,
+                        )
+                        return pre_c, val_c
+
+                    def _stores_c32(out_j_e: str, _val_e: str) -> list[str]:
+                        st_l: list[str] = []
+                        if s in eff_smem_offsets and s not in staged_einsum_inputs:
+                            st_l.append(
+                                f"sm_node[{eff_smem_offsets[s]}u + {out_j_e}] = val_s;"
+                            )
+                        if s in reg.external_outputs and s in dyn_slot_id:
+                            sl_c = dyn_slot_id[s]
+                            off_c = (
+                                f"__ldg(dyn_offs + {sl_c})"
+                                if eff_use_offs_ptr
+                                else f"dyn_off_{sl_c}"
+                            )
+                            _h_off_c = _hbm_node_offset_expr(
+                                "node_i", out_j_e, sym_shapes[s], reg_sym, sym_ids
+                            )
+                            if not (s == fp16_step and fp16_skip_f32):
+                                if s in fp16_dyn_steps:
+                                    st_l.append(
+                                        f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_c})[{_h_off_c}] = {lowp_f_to_1}(val_s);"
+                                    )
+                                else:
+                                    st_l.append(
+                                        f"reinterpret_cast<float*>(dyn_arena + {off_c})[{_h_off_c}] = val_s;"
+                                    )
+                            if s == fp16_step:
+                                st_l.append(
+                                    f"fp16_out[static_cast<size_t>(node_i) * {inner}ULL + {out_j_e}] = {lowp_f_to_1}(val_s);"
+                                )
+                        return st_l
+
+                    body_lines.append(
+                        emit_warp_coalesced_inner32_reduce(
+                            inner=inner,
+                            red_end=red_end_c,
+                            eval_contrib_fn=_eval_c32,
+                            stores_fn=_stores_c32,
+                        )
+                    )
                     continue
 
             # Compile-time sparse static matrix contraction: when a 2-operand float32
@@ -15114,6 +15929,25 @@ __global__ void __launch_bounds__(256) {kname}(
                     nl_scatter_store_fn=(
                         _emit_nl_scatter_epilogue if reg_scatters else None
                     ),
+                    nl_virtual_row_loads=nl_virtual_row_loads or None,
+                    nl_scatter_batch_ctx=(
+                        (
+                            nl_scatter_epilogue[s],
+                            _sc_map_idx,
+                            _sc_dead_tile[s][0] if s in _sc_dead_tile else None,
+                            _sc_dead_tile[s][1]
+                            if s in _sc_dead_tile
+                            else max(1, _sc_sm_red_rows),
+                            (_s_idx == len(active_eval_steps) - 1),
+                            _sc_blk_red_maps,
+                        )
+                        if (
+                            rc_spec is None
+                            and s in _sc_direct_sparse_steps
+                            and s in nl_scatter_epilogue
+                        )
+                        else None
+                    ),
                 )
                 if mm_code is not None:
                     body_lines.append(mm_code)
@@ -15143,6 +15977,8 @@ __global__ void __launch_bounds__(256) {kname}(
                     lowp_1_to_f=lowp_1_to_f,
                     nl_reg_promoted=nl_reg_promoted,
                     nl_reg_var_names=nl_reg_var_names,
+                    nl_virtual_row_loads=nl_virtual_row_loads or None,
+                    smem_stage_off=_sc_stage_off_s,
                 )
                 if sc_code is not None:
                     body_lines.append(sc_code)
@@ -15774,11 +16610,16 @@ __global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
         sc_smem_decl_nl = ""
         sc_init_nl = ""
         if reg_scatters:
-            _sc_sm_lines: list[str] = (
-                ["  __shared__ float sm_sc_red[kNodesPerBlk][33];"]
-                if _sc_blk_red_maps
-                else []
-            )
+            _sc_sm_lines: list[str] = []
+            if _sc_blk_red_maps:
+                if _sc_sm_red_rows > 1:
+                    _sc_sm_lines.append(
+                        f"  __shared__ float sm_sc_red[kNodesPerBlk][{_sc_sm_red_rows}][33];"
+                    )
+                elif _sc_sm_red_rows == 1:
+                    _sc_sm_lines.append(
+                        "  __shared__ float sm_sc_red[kNodesPerBlk][33];"
+                    )
             _sc_d_loads: list[str] = []
             _sc_sm_stores: list[str] = []
             _sc_chk_lines: list[str] = []

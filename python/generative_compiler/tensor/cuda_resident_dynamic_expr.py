@@ -1167,6 +1167,24 @@ def _emit_device_read_expr(
                     cur_ch = parent_ch
                     cur_c = inv_c
                     continue
+            if c_op == "slice":
+                ranges_sl = c_st.node.attrs["ranges"]
+                if len(ranges_sl) == len(cur_c):
+                    next_c = [
+                        (
+                            f"{int(start)}LL"
+                            if cur_c[ax] in ("0", "0LL")
+                            else (
+                                cur_c[ax]
+                                if int(start) == 0
+                                else f"(({cur_c[ax]}) + {int(start)}LL)"
+                            )
+                        )
+                        for ax, (start, _) in enumerate(ranges_sl)
+                    ]
+                    cur_ch = parent_ch
+                    cur_c = next_c
+                    continue
             if c_op == "reshape":
                 out_sh = sym_shapes[cur_ch]
                 in_sh = sym_shapes[parent_ch]
