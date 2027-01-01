@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import typing
+from dataclasses import replace
 
 import numpy as np
 
@@ -254,7 +255,7 @@ def finalize_edge_mlip_program(
         training_level=str(training_level),
         extra_metadata=dict(extra_metadata or {}),
     )
-    return traced, spec
+    return replace(traced, spec=spec), spec
 
 
 __all__ = [

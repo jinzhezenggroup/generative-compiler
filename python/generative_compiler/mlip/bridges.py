@@ -102,6 +102,7 @@ class MlipLammpsAbiBridge:
     precision_mode: str = "fp32"
     cpu_precision_mode: str = "fp32"
     supports_verlet_skin_reuse: bool = False
+    exclusive_exports: bool = False
 
     @property
     def name(self) -> str:
@@ -265,7 +266,7 @@ class MlipLammpsAbiBridge:
                 "rcut_angstrom": self.spec.rcut,
                 "species": list(self.species),
             },
-            exclusive_exports=True,
+            exclusive_exports=self.exclusive_exports,
         )
 
 
@@ -277,6 +278,7 @@ def lammps_abi_bridge(
     precision_mode: str = "fp32",
     cpu_precision_mode: str | None = None,
     supports_verlet_skin_reuse: bool = False,
+    exclusive_exports: bool = False,
 ) -> MlipLammpsAbiBridge:
     """Create a composable ``mlip_cuda.h`` :class:`AbiBridge` for :func:`generative_compiler.export_program`."""
     active_species = tuple(species) if species is not None else tuple(spec.type_map)
@@ -292,6 +294,7 @@ def lammps_abi_bridge(
         precision_mode=precision_mode,
         cpu_precision_mode=resolved_cpu_prec,
         supports_verlet_skin_reuse=supports_verlet_skin_reuse,
+        exclusive_exports=exclusive_exports,
     )
 
 
@@ -301,6 +304,7 @@ class MlipMolecularAbiBridge:
 
     spec: MlipModelSpec
     kind: typing.Literal["ef", "hvp"] = "ef"
+    exclusive_exports: bool = True
 
     @property
     def name(self) -> str:
@@ -353,7 +357,7 @@ class MlipMolecularAbiBridge:
         return AbiBridgeOutput(
             source=src,
             exported_symbols=syms,
-            exclusive_exports=True,
+            exclusive_exports=self.exclusive_exports,
         )
 
     def emit_universal_dispatcher(
@@ -372,9 +376,12 @@ def molecular_abi_bridge(
     spec: MlipModelSpec,
     *,
     kind: typing.Literal["ef", "hvp"] = "ef",
+    exclusive_exports: bool = True,
 ) -> MlipMolecularAbiBridge:
     """Create a composable coordinate ``mlip_*`` :class:`AbiBridge` for :func:`generative_compiler.export_program`."""
-    return MlipMolecularAbiBridge(spec=spec, kind=kind)
+    return MlipMolecularAbiBridge(
+        spec=spec, kind=kind, exclusive_exports=exclusive_exports
+    )
 
 
 __all__ = [

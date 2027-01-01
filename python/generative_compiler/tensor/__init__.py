@@ -374,6 +374,7 @@ if TYPE_CHECKING:
     from .export import (
         AbiBridge,
         AbiBridgeOutput,
+        AbiBridgeProvider,
         CompanionProgram,
         CpuCompileOptions,
         CudaCompileOptions,
@@ -501,6 +502,7 @@ _LAZY_EXPORTS = {
     "compile_dynamic_program": ("dynamic_compile", "compile_dynamic_program"),
     "AbiBridge": ("export", "AbiBridge"),
     "AbiBridgeOutput": ("export", "AbiBridgeOutput"),
+    "AbiBridgeProvider": ("export", "AbiBridgeProvider"),
     "CompanionProgram": ("export", "CompanionProgram"),
     "CpuCompileOptions": ("export", "CpuCompileOptions"),
     "CudaCompileOptions": ("export", "CudaCompileOptions"),
@@ -1093,6 +1095,7 @@ __all__ = [
     "where",
     "AbiBridge",
     "AbiBridgeOutput",
+    "AbiBridgeProvider",
     "CompanionProgram",
     "CpuCompileOptions",
     "CudaCompileOptions",

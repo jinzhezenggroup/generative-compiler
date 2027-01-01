@@ -237,6 +237,7 @@ def build_hvp_program(
         dynamic_axes=hvp_dyn,
         symbol_order=traced.symbol_order,
         seed_input_name=traced.seed_input_name,
+        spec=traced.spec,
     )
 
 
