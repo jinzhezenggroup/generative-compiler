@@ -2672,3 +2672,115 @@ def test_subwarp_edge_demat_general_ops_and_unaligned_slice() -> None:
     assert "kEW = 8" in src
     assert "edge_demat_fwd_csr_dynsmem" not in src
     assert "__shfl_sync(ew_mask," in src
+
+
+def test_run_grouped_simt_fp32_and_wide_bcast_a_codegen() -> None:
+    """Strict IEEE FP32 grouped/batched/strided-slice SIMT GEMM and wide
+    broadcast-A sparse batched GEMM derive budgets from CudaTargetInfo and emit
+    fused multi-stream kernels without cuBLAS strided-batched fallbacks.
+    """
+    from generative_compiler.tensor._cuda_dynamic.run_grouped_mma import (
+        RunGroupedSimtFp32Budget,
+    )
+    from generative_compiler.tensor.ir import (
+        input_tensor,
+        reshape,
+        slice_tensor,
+    )
+    from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
+
+    tgt = cuda_target_info("sm_120")
+    budget = RunGroupedSimtFp32Budget.from_target(tgt)
+    assert budget.supported
+    # N <= 32 -> (64, 32)
+    assert budget.select_config(
+        k_dim=64, n_dim=32, n_runs=3, lda_row=64, ldc_row=32
+    ) == (64, 32, 64, 32, True)
+    # N = 64 -> small (64, 64), large (128, 64)
+    assert budget.select_config(
+        k_dim=64, n_dim=64, n_runs=3, lda_row=64, ldc_row=64
+    ) == (64, 64, 128, 64, True)
+    # N = 256 aligned -> small (64, 64), large (128, 128)
+    assert budget.select_config(
+        k_dim=96, n_dim=256, n_runs=4, lda_row=96, ldc_row=256
+    ) == (64, 64, 128, 128, True)
+    # Unaligned col offset sets aligned4=False cleanly
+    cfg_unalg = budget.select_config(
+        k_dim=64, n_dim=64, n_runs=1, lda_row=128, ldc_row=128, sub_b=2, a_col_offset=2
+    )
+    assert cfg_unalg is not None and cfg_unalg[-1] is False
+
+    # (1) Case 2 static batch B=4 FP32 GEMM -> run_grouped_simt_fp32
+    b_i = Index("b", IndexSpace("_b4", "matrix", 4))
+    n_i = Index("n", IndexSpace("_n", "matrix", 16))
+    k_i = Index("k", IndexSpace("_k", "matrix", 64))
+    m_i = Index("m", IndexSpace("_m", "matrix", 32))
+    a_t = input_tensor("a", TensorSpec((b_i, n_i, k_i), dtype="float32", role="input"))
+    w_t = input_tensor("w", TensorSpec((b_i, k_i, m_i), dtype="float32", role="input"))
+    y_t = einsum("bnk,bkm->bnm", a_t, w_t)
+    rng = np.random.default_rng(144)
+    w_np = rng.standard_normal((4, 64, 32)).astype(np.float32) * 0.1
+    bun_c2 = compile_dynamic_program(
+        Program({"y": y_t}),
+        backend="cuda",
+        dynamic_axes={"a": {1: "N"}},
+        symbol_order=("N",),
+        weight_feeds={"w": w_np},
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert "run_grouped_simt_fp32<" in bun_c2.cuda_source
+    assert "cublasGemmStridedBatchedEx(" not in bun_c2.cuda_source
+
+    # (2) Wide/tall broadcast-A contractions (M=38, K=16 and M=16, K=38, N=64)
+    #     route to lowp_bcast_a_batched_gemm (both FP32 and BF16) with zero-spill
+    #     M-tiled streaming-K path for K=38 > 16.
+    from dataclasses import replace
+
+    from generative_compiler.tensor.ir import broadcast, tanh
+
+    tr_bc = ArrayApiTracer()
+    a_st = tr_bc.register_input("a_w", (38, 16), dtype="float32")
+    x_ed = tr_bc.register_input("x_e", (8, 16, 192), dtype="float32")
+    e_ax = replace(x_ed.node.spec.indices[0], name="batch_n")
+    a_bc = tanh(broadcast(a_st.node, (e_ax, *a_st.node.spec.indices), (1, 2)))
+    y1 = einsum("emk,ekc->emc", a_bc, x_ed.node)
+    y2 = einsum("emk,emc->ekc", a_bc, tanh(y1))
+    plan_bc = plan_cuda(Program({"y2": y2}), TARGET_SM120, schedule=SCHED)
+    bun_bc = pack_cuda_resident_dynamic_bundle(
+        plan_bc,
+        dynamic_axes={"x_e": {0: "N"}},
+        symbol_order=("N",),
+        weight_feeds={"a_w": rng.standard_normal((38, 16)).astype(np.float32) * 0.1},
+        gemm_precision="fp32",
+    )
+    assert "lowp_bcast_a_batched_gemm<38, 192, 16," in bun_bc.cuda_source
+    assert "lowp_bcast_a_batched_gemm<16, 192, 38," in bun_bc.cuda_source
+    assert "constexpr int kMTile = 16;" in bun_bc.cuda_source
+
+    # (3) Strided-slice (sub_b=2) FP32 GEMM emits run_grouped_simt_fp32<..., 2>
+    #     instead of cublasGemmStridedBatchedEx.
+    e_i = Index("e", IndexSpace("_e", "matrix", 16))
+    w128_i = Index("w128", IndexSpace("_w128", "matrix", 128))
+    s2_i = Index("s2", IndexSpace("_s2", "matrix", 2))
+    c32_i = Index("c32", IndexSpace("_c32", "matrix", 32))
+    d32_i = Index("d32", IndexSpace("_d32", "matrix", 32))
+    x_wide = input_tensor(
+        "x_wide", TensorSpec((e_i, w128_i), dtype="float32", role="input")
+    )
+    w_s = input_tensor("w_s", TensorSpec((c32_i, d32_i), dtype="float32", role="input"))
+    x_sl = slice_tensor(x_wide, ((0, 16), (32, 96)))
+    x_r = reshape(x_sl, (e_i, s2_i, c32_i))
+    y_sl = einsum("esc,cd->esd", x_r, w_s)
+    bun_sl = compile_dynamic_program(
+        Program({"y": y_sl}),
+        backend="cuda",
+        dynamic_axes={"x_wide": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={"w_s": rng.standard_normal((32, 32)).astype(np.float32) * 0.1},
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    assert "run_grouped_simt_fp32<" in bun_sl.cuda_source
+    assert ", 2><<<" in bun_sl.cuda_source
+    assert "cublasGemmStridedBatchedEx(" not in bun_sl.cuda_source
