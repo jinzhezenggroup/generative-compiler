@@ -90,6 +90,13 @@ from .domain_ir import (
     csr_offsets_from_sorted_groups,
     ragged_axis_from_segment_sizes,
 )
+from .frame_pullback import (
+    DifferentiatedFrameMode,
+    FrameModeSpec,
+    FramePullbackSpec,
+    differentiate_frame_mode,
+    emit_frame_pullback_header,
+)
 from .fused_loop import (
     BufferAccess,
     BufferBinding,
@@ -301,6 +308,10 @@ from .particle_mesh import (
     MeshPrecision,
     ParticleMeshSpec,
     emit_particle_mesh_header,
+)
+from .periodic_spline_2d import (
+    TwistSpline2DSpec,
+    emit_periodic_spline_2d_header,
 )
 from .precision import (
     CastBoundary,
@@ -793,6 +804,7 @@ __all__ = [
     "DerivativeEndpoint",
     "DerivativeKind",
     "DerivedObservable",
+    "DifferentiatedFrameMode",
     "DifferentiatedRadialLaw",
     "DifferentiatedStencilIR",
     "DisplacementBlockAnalysis",
@@ -814,6 +826,8 @@ __all__ = [
     "Execution",
     "ExportArtifact",
     "ExportTarget",
+    "FrameModeSpec",
+    "FramePullbackSpec",
     "FusedElementwiseGroup",
     "FusedLoopArtifact",
     "FusedLoopSpec",
@@ -910,6 +924,7 @@ __all__ = [
     "Tile8x8Block1x3Spec",
     "Tile8x8Block3x3Spec",
     "Tile8x8PairSpec",
+    "TwistSpline2DSpec",
     "VJPProgram",
     "VJPResult",
     "ValuePrecision",
@@ -984,6 +999,7 @@ __all__ = [
     "density_program",
     "describe_precision",
     "detect_variational_stationarity",
+    "differentiate_frame_mode",
     "differentiate_radial_law",
     "differentiate_stencil_ir",
     "differentiate_with_math_opt",
@@ -997,12 +1013,14 @@ __all__ = [
     "eigh_vectors",
     "einsum",
     "emit_constraint_header",
+    "emit_frame_pullback_header",
     "emit_fused_loop_header",
     "emit_fused_loop_source",
     "emit_indexed_stencil_header",
     "emit_indexed_stencil_source",
     "emit_packed_symmetric_cuda_helpers",
     "emit_particle_mesh_header",
+    "emit_periodic_spline_2d_header",
     "emit_rat44_cpp_prelude",
     "emit_scalar_cpp",
     "emit_scalar_pointwise_kernel",
