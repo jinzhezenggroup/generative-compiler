@@ -257,6 +257,9 @@ from .cuda_resident_dynamic_plan import (
 from .cuda_resident_dynamic_plan import (
     _single_sym_axis as _single_sym_axis,
 )
+from .cuda_resident_dynamic_plan import (
+    infer_dynamic_symbol_roles as infer_dynamic_symbol_roles,
+)
 from .dynamic_remat import _compute_phases
 from .dynamic_symbolic import (
     DynamicAxisSpec,
@@ -2014,6 +2017,10 @@ def emit_cuda_resident_dynamic_source(
         sym_order,
         index_target_symbols=index_target_symbols,
     )
+    sym_roles = infer_dynamic_symbol_roles(plan, sym_shapes, sym_order)
+    row_sym = sym_roles.primary_row_sym
+    edge_sym = sym_roles.scatter_src_sym
+    has_row_edge = row_sym is not None and edge_sym is not None
 
     output_step_set = {idx for _, idx in plan.outputs}
     # Keep public output steps materialized in static/dynamic arenas rather than
@@ -2298,7 +2305,8 @@ def emit_cuda_resident_dynamic_source(
             and step.node.op not in ("input", "constant")
             and not depends_on_dyn_input[i]
             and sym_shapes[i]
-            and sym_shapes[i][0].sym == "N"
+            and row_sym is not None
+            and sym_shapes[i][0].sym == row_sym
             and sym_shapes[i][0].factor == 1
             and all(d.is_static for d in sym_shapes[i][1:])
         ):
@@ -2454,10 +2462,13 @@ def emit_cuda_resident_dynamic_source(
             and not plan.steps[step_idx].node.spec.differentiable
         )
 
-    # 1. Detect factorized CSR edge fusion (E->N forward + N->E backward).
+    # 1. Detect factorized CSR edge fusion (edge_sym->row_sym forward + reverse).
     csr_match: FactorizedCsrEdgeMatch | None = None
-    if enable_csr_edge_fusion and "N" in sym_ids and "E" in sym_ids:
-        cand_csr = match_factorized_csr_edge_regions(plan, sym_shapes)
+    if enable_csr_edge_fusion and has_row_edge:
+        assert row_sym is not None and edge_sym is not None
+        cand_csr = match_factorized_csr_edge_regions(
+            plan, sym_shapes, row_sym=row_sym, edge_sym=edge_sym
+        )
         if cand_csr is not None:
             csr_table_steps = [
                 cand_csr.spline_coeffs_step,
@@ -2473,15 +2484,19 @@ def emit_cuda_resident_dynamic_source(
     # 1b. Detect generic bilinear-spline edge scatter/gather regions (MACE, SeA,
     #     NequIP, SevenNet, etc.) whenever full DPA4-style CSR fusion did not absorb them.
     bss_matches: list[BilinearSplineScatterMatch] = []
-    if enable_csr_edge_fusion and "N" in sym_ids and "E" in sym_ids:
+    if enable_csr_edge_fusion and has_row_edge:
+        assert row_sym is not None and edge_sym is not None
         bss_matches = match_bilinear_spline_scatter_regions(
             plan,
             sym_shapes,
             excluded_steps=csr_absorbed,
             uniform_constants=uniform_constants,
+            row_sym=row_sym,
+            edge_sym=edge_sym,
         )
     bss_inline_match: BssInlineEdgeMatch | None = None
     if csr_match is None and len(bss_matches) == 1:
+        assert edge_sym is not None
         bss_inline_match = match_bss_inline_edge_csr(
             plan,
             sym_shapes,
@@ -2489,6 +2504,7 @@ def emit_cuda_resident_dynamic_source(
             weight_feeds=weight_feeds or {},
             uniform_constants=uniform_constants,
             static_offsets=static_offsets,
+            edge_sym=edge_sym,
         )
     if bss_inline_match is None:
         # Standalone BSS keeps M accumulators in per-thread registers and smem_b[M]
@@ -2506,8 +2522,9 @@ def emit_cuda_resident_dynamic_source(
         and csr_match is None
         and bss_inline_match is None
         and not bss_matches
-        and "N" in sym_ids
-        and "E" in sym_ids
+        and has_row_edge
+        and row_sym == "N"
+        and edge_sym == "E"
     ):
         edge_gemm_csr_match, edge_gemm_csr_diag = match_edge_gemm_csr(
             plan,
@@ -2539,7 +2556,7 @@ def emit_cuda_resident_dynamic_source(
                 mutable_static_steps=mutable_static_steps,
                 pinned_static_steps=pinned_load_time_static,
             )
-    elif not enable_csr_edge_fusion and "N" in sym_ids and "E" in sym_ids:
+    elif not enable_csr_edge_fusion and has_row_edge:
         edge_gemm_csr_diag = EdgeGemmCsrDiagnostic(
             matched=False,
             candidate_seen=False,
@@ -2626,6 +2643,8 @@ def emit_cuda_resident_dynamic_source(
         output_step_set,
         csr_absorbed,
         rc_moment_budget,
+        row_sym=row_sym or "N",
+        edge_sym=edge_sym or "E",
     )
     rc_moment_absorbed = rc_moment_match.absorbed_steps
     if rc_moment_match.fwd_groups or rc_moment_match.bwd_groups:
@@ -2684,6 +2703,7 @@ def emit_cuda_resident_dynamic_source(
             csr_absorbed,
             uniform_constants=uniform_constants,
             node_invariant_widths=node_invariant_widths,
+            scatter_src_sym=edge_sym,
         )
     )
     broadcast_batched_gemms: dict[int, _BroadcastBatchedGemm] = {}
@@ -2698,6 +2718,7 @@ def emit_cuda_resident_dynamic_source(
             csr_absorbed,
             uniform_constants=uniform_constants,
             node_invariant_widths=node_invariant_widths,
+            scatter_src_sym=edge_sym,
         )
         if bbg is not None:
             broadcast_batched_gemms[i] = bbg
@@ -2732,7 +2753,7 @@ def emit_cuda_resident_dynamic_source(
             or len(st.inputs) != 2
         ):
             continue
-        if _sym_product(sym_shapes[i]) != SymDim("N", 1):
+        if row_sym is None or _sym_product(sym_shapes[i]) != SymDim(row_sym, 1):
             continue
         in0, in1 = st.inputs
         if (
@@ -2749,7 +2770,7 @@ def emit_cuda_resident_dynamic_source(
             continue
         p0, p1 = _sym_product(sym_shapes[in0]), _sym_product(sym_shapes[in1])
         if (
-            p0.sym == "N"
+            p0.sym == row_sym
             and p1.is_static
             and p0.factor == p1.factor
             and p0.factor >= 32
@@ -2758,7 +2779,7 @@ def emit_cuda_resident_dynamic_source(
             x_s, w_s, w_len = in0, in1, int(p0.factor)
             x_pos, w_pos = 0, 1
         elif (
-            p1.sym == "N"
+            p1.sym == row_sym
             and p0.is_static
             and p1.factor == p0.factor
             and p1.factor >= 32
@@ -2772,7 +2793,9 @@ def emit_cuda_resident_dynamic_source(
         out_lbls = set(st.node.attrs["output"])
         x_sh = sym_shapes[x_s]
         w_sh = sym_shapes[w_s]
-        n_lbls = [l for l, d in zip(in_lbls[x_pos], x_sh, strict=True) if d.sym == "N"]
+        n_lbls = [
+            l for l, d in zip(in_lbls[x_pos], x_sh, strict=True) if d.sym == row_sym
+        ]
         k_lbls_x = [
             l
             for l, d in zip(in_lbls[x_pos], x_sh, strict=True)
@@ -2819,7 +2842,7 @@ def emit_cuda_resident_dynamic_source(
     if (
         gemm_precision in ("fp32", "fp32_native", "fp16", "fp16_fast", "bf16", "fp8")
         and enable_node_local_fusion
-        and "N" in sym_ids
+        and row_sym is not None
     ):
         cand_mlp = match_fused_fp32_mlp_chain(
             plan,
@@ -2830,6 +2853,7 @@ def emit_cuda_resident_dynamic_source(
             uniform_constants,
             output_step_set,
             csr_absorbed,
+            row_sym=row_sym,
             max_layers=6,
         )
         if cand_mlp is not None:
@@ -4492,7 +4516,9 @@ def emit_cuda_resident_dynamic_source(
                         ok = False
                         break
                     target_c_ids.add(rc.region_id)
-                max_consumers = 6 if reg_p.sym_name == "E" else 2
+                max_consumers = (
+                    6 if (edge_sym is not None and reg_p.sym_name == edge_sym) else 2
+                )
                 if ok and 1 <= len(target_c_ids) <= max_consumers:
                     c_key = tuple(sorted(target_c_ids))
                     droppable_by_group.setdefault((reg_p.region_id, c_key), set()).add(
@@ -4537,7 +4563,7 @@ def emit_cuda_resident_dynamic_source(
                 reg_p_sym_drop = reg_p.sym_name
                 eff_max_smem_f = (
                     max_remat_smem_floats
-                    if reg_p_sym_drop == "E"
+                    if (edge_sym is not None and reg_p_sym_drop == edge_sym)
                     else min(max_remat_smem_floats, n_cap_4blk)
                 )
 
@@ -4963,7 +4989,9 @@ def emit_cuda_resident_dynamic_source(
                                     )
                                     f_cap = (
                                         max(reg_t.smem_floats, _fold_e_max_smf)
-                                        if str_sym == "E"
+                                        if (
+                                            edge_sym is not None and str_sym == edge_sym
+                                        )
                                         else max(reg_t.smem_floats, _fold_n_cap_4blk)
                                     )
                                     if f_smf <= min(
@@ -5162,7 +5190,11 @@ def emit_cuda_resident_dynamic_source(
                         _nonlead_sym_layout(sym_shapes[ch], reg_b.sym_name) is not None
                         for ch in b_ext_in
                     )
-                    if reg_a.sym_name == "E" and a_has_nl != b_has_nl:
+                    if (
+                        edge_sym is not None
+                        and reg_a.sym_name == edge_sym
+                        and a_has_nl != b_has_nl
+                    ):
                         continue
                     # Quick pre-filter: require shared remat steps, producer->consumer
                     # link, or shared same-symbol external dynamic inputs.
@@ -5270,7 +5302,7 @@ def emit_cuda_resident_dynamic_source(
                     )
                     eff_cap_ab = (
                         _fold_e_max_smf
-                        if reg_a.sym_name == "E"
+                        if (edge_sym is not None and reg_a.sym_name == edge_sym)
                         else min(_fold_e_max_smf, _fold_n_cap_4blk)
                     )
                     max_orig_smf = max(reg_a.smem_floats, reg_b.smem_floats)
@@ -5477,7 +5509,8 @@ def emit_cuda_resident_dynamic_source(
         if (
             st_ea.virtual
             or st_ea.node.op not in ELEMENTWISE
-            or _sym_product(sym_shapes[ea_step]) != SymDim("N", 1)
+            or row_sym is None
+            or _sym_product(sym_shapes[ea_step]) != SymDim(row_sym, 1)
         ):
             continue
         reg_d = node_regions[reg_id]
@@ -6677,7 +6710,12 @@ def emit_cuda_resident_dynamic_source(
             is_gemm_out = (
                 s_cand in fp16_gemm_outputs_elig and w_c >= 16 and (w_c % 4 == 0)
             )
-            is_wide_edge_act = sp_c.sym == "E" and w_c >= 16 and (w_c % 4 == 0)
+            is_wide_edge_act = (
+                edge_sym is not None
+                and sp_c.sym == edge_sym
+                and w_c >= 16
+                and (w_c % 4 == 0)
+            )
             is_wide_cross_gather = s_cand in wide_cross_gather_srcs
             if is_gemm_in or is_gemm_out or is_wide_edge_act or is_wide_cross_gather:
                 fp16_dyn_steps.add(s_cand)
@@ -8480,17 +8518,12 @@ def emit_cuda_resident_dynamic_source(
                 break
     auto_csr_dst_idx_slot: int | None = None
     canonical_csr_map_slot: int | None = None
-    if "N" in sym_ids and "E" in sym_ids:
-        for _inp_ac in plan.inputs:
-            _st_ac = plan.steps[_inp_ac]
-            if (
-                _st_ac.node.attrs.get("name") == "dst_idx"
-                and _st_ac.node.spec.dtype == "int64"
-                and _inp_ac in dyn_slot_id
-                and sym_shapes[_inp_ac] == (SymDim("E", 1),)
-            ):
-                canonical_csr_map_slot = dyn_slot_id[_inp_ac]
-                break
+    if (
+        has_row_edge
+        and sym_roles.canonical_dst_idx_step is not None
+        and sym_roles.canonical_dst_idx_step in dyn_slot_id
+    ):
+        canonical_csr_map_slot = dyn_slot_id[sym_roles.canonical_dst_idx_step]
     nl_receiver_csr_budget = ReceiverCsrBudget.from_target(plan.target)
     nl_receiver_csr_launches: dict[int, tuple[str, str, str]] = {}
     load_time_stmts: list[str] = []
@@ -8503,17 +8536,17 @@ def emit_cuda_resident_dynamic_source(
     emitted_computed_fp16_casts: set[int] = set()
 
     # Precompute canonical receiver index step (e.g. dst_idx) for receiver-band analysis.
-    _rb_dst_idx_step = next(
-        (
-            inp_i
-            for inp_i in plan.inputs
-            if plan.steps[inp_i].node.attrs.get("name") == "dst_idx"
-        ),
-        None,
+    _rb_dst_idx_step = sym_roles.canonical_dst_idx_step
+    _rb_dst_idx_name = (
+        plan.steps[_rb_dst_idx_step].node.attrs.get("name")
+        if _rb_dst_idx_step is not None
+        else None
     )
-    _rb_node_sym = (index_target_symbols or {}).get("dst_idx") or (
-        "N" if "N" in sym_ids else None
-    )
+    _rb_node_sym = (
+        (index_target_symbols or {}).get(_rb_dst_idx_name)
+        if _rb_dst_idx_name is not None
+        else None
+    ) or row_sym
     _rb_node_sid = sym_ids.get(_rb_node_sym, -1) if _rb_node_sym is not None else -1
 
     def _unwrap_idx_step(s_idx: int) -> int:
@@ -10715,13 +10748,14 @@ __global__ void __launch_bounds__(256) {kname}(
         bss_fwd_launch_by_step[edge_demat_match.fwd_anchor_step] = ed_fwd
         bss_bwd_launch_by_step[edge_demat_match.edge_grad_step] = ed_bwd
     elif edge_gemm_csr_match is not None:
+        assert row_sym is not None and edge_sym is not None
         eg_code, eg_fwd, eg_bwd = emit_edge_gemm_csr_kernels(
             edge_gemm_csr_match,
             plan=plan,
             sym_shapes=sym_shapes,
             prefix=prefix,
-            sym_n_id=sym_ids["N"],
-            sym_e_id=sym_ids["E"],
+            sym_n_id=sym_ids[row_sym],
+            sym_e_id=sym_ids[edge_sym],
             uniform_constants=uniform_constants,
             static_offsets=static_offsets,
             edge_vec_dyn_slot=dyn_slot_id[edge_gemm_csr_match.edge_vec_step],
@@ -10761,6 +10795,7 @@ __global__ void __launch_bounds__(256) {kname}(
         auto_csr_dst_idx_slot = dyn_slot_id[edge_gemm_csr_match.dst_idx_step]
     else:
         for bm in bss_matches:
+            assert row_sym is not None and edge_sym is not None
             h_tab_dyn = (
                 dyn_slot_id[bm.h_table_step]
                 if bm.h_table_step is not None and bm.h_table_step in dyn_slot_id
@@ -10786,8 +10821,8 @@ __global__ void __launch_bounds__(256) {kname}(
                 emit_bilinear_spline_scatter_fwd_call(
                     bm,
                     prefix=prefix,
-                    sym_n_id=sym_ids["N"],
-                    sym_e_id=sym_ids["E"],
+                    sym_n_id=sym_ids[row_sym],
+                    sym_e_id=sym_ids[edge_sym],
                     x_dyn_slot=dyn_slot_id[bm.x_step],
                     b_dyn_slot=dyn_slot_id[bm.b_step],
                     dst_idx_dyn_slot=dyn_slot_id[bm.dst_idx_step],
@@ -10801,8 +10836,8 @@ __global__ void __launch_bounds__(256) {kname}(
                 emit_bilinear_spline_scatter_bwd_call(
                     bm,
                     prefix=prefix,
-                    sym_n_id=sym_ids["N"],
-                    sym_e_id=sym_ids["E"],
+                    sym_n_id=sym_ids[row_sym],
+                    sym_e_id=sym_ids[edge_sym],
                     dacc_dyn_slot=dyn_slot_id[bm.dacc_step],
                     x_dyn_slot=dyn_slot_id[bm.x_step],
                     b_dyn_slot=dyn_slot_id[bm.b_step],
@@ -10841,8 +10876,8 @@ __global__ void __launch_bounds__(256) {kname}(
         for fg in rc_moment_match.fwd_groups:
             fg_dst_slot = dyn_slot_id[fg.dst_idx_step]
             fg_can_auto = (
-                fg.e_sym == "E"
-                and fg.n_sym == "N"
+                fg.e_sym == edge_sym
+                and fg.n_sym == row_sym
                 and fg.dst_idx_dtype == "int64"
                 and auto_csr_dst_idx_slot is not None
                 and fg_dst_slot == auto_csr_dst_idx_slot
@@ -10887,8 +10922,8 @@ __global__ void __launch_bounds__(256) {kname}(
         for bg in rc_moment_match.bwd_groups:
             bg_dst_slot = dyn_slot_id[bg.dst_idx_step]
             bg_can_auto = (
-                bg.e_sym == "E"
-                and bg.n_sym == "N"
+                bg.e_sym == edge_sym
+                and bg.n_sym == row_sym
                 and bg.dst_idx_dtype == "int64"
                 and auto_csr_dst_idx_slot is not None
                 and bg_dst_slot == auto_csr_dst_idx_slot
@@ -10983,6 +11018,7 @@ __global__ void __launch_bounds__(256) {kname}(
     mlp_scratch_bufs = 0
     mlp_scratch_width = 0
     if mlp_match is not None:
+        assert row_sym is not None
         if use_fp8_fused_mlp:
             (
                 mlp_code,
@@ -10997,7 +11033,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 prefix=prefix,
                 static_offsets=static_offsets,
                 dyn_slot_id=dyn_slot_id,
-                n_sym_id=sym_ids["N"],
+                n_sym_id=sym_ids[row_sym],
                 max_smem_per_block=max_smem_optin,
                 x_is_bf16=(mlp_match.x_step in fp16_dyn_steps),
             )
@@ -11015,7 +11051,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 prefix=prefix,
                 static_offsets=static_offsets,
                 dyn_slot_id=dyn_slot_id,
-                n_sym_id=sym_ids["N"],
+                n_sym_id=sym_ids[row_sym],
                 max_smem_per_block=max_smem_optin,
                 x_is_fp16=(mlp_match.x_step in fp16_dyn_steps),
                 fp16_acc=(gemm_precision == "fp16_fast"),
@@ -11035,7 +11071,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 prefix=prefix,
                 static_offsets=static_offsets,
                 dyn_slot_id=dyn_slot_id,
-                n_sym_id=sym_ids["N"],
+                n_sym_id=sym_ids[row_sym],
                 max_smem_per_block=max_smem_optin,
             )
         else:
@@ -11052,7 +11088,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 prefix=prefix,
                 static_offsets=static_offsets,
                 dyn_slot_id=dyn_slot_id,
-                n_sym_id=sym_ids["N"],
+                n_sym_id=sym_ids[row_sym],
                 max_smem_per_block=max_smem_optin,
             )
         kernel_defs.append(mlp_code)
@@ -14828,6 +14864,8 @@ __global__ void __launch_bounds__(256) {kname}(
             preferred_csr_map_slot=canonical_csr_map_slot,
             existing_reg_floats=_rc_existing_reg_floats,
             budget=nl_receiver_csr_budget,
+            row_sym=row_sym or "N",
+            edge_sym=edge_sym or "E",
         )
         rc_used_direct_atomic = [False]
         if rc_spec is not None:
@@ -17288,7 +17326,8 @@ __global__ void __launch_bounds__(256) {kname}(
   if (lane == 0) reinterpret_cast<float*>(dyn_arena + dyn_off_out)[node_i] = {scale_expr};
 }}
 """)
-            n_sid = sym_ids["N"]
+            assert row_sym is not None
+            n_sid = sym_ids[row_sym]
             _add_eval(
                 f"""  {{
     const int64_t n_nodes = ctx->sym_extents[{n_sid}];
@@ -20362,26 +20401,18 @@ __global__ void __launch_bounds__(256) {kname}(
             dst_sym = sym_shapes[i]
             src_total = _sym_product(src_sym)
             dst_total = _sym_product(dst_sym)
-            dst_idx_in_step = next(
-                (
-                    inp_i
-                    for inp_i in plan.inputs
-                    if plan.steps[inp_i].node.attrs.get("name") == "dst_idx"
-                ),
-                None,
-            )
+            dst_idx_in_step = sym_roles.canonical_dst_idx_step
             can_csr_seg = False
             if (
-                "N" in sym_ids
-                and "E" in sym_ids
+                has_row_edge
                 and len(maps) == 1
                 and tuple(node.attrs["axes"]) == (0,)
                 and dtype in ("float32", "float64")
                 and src_sym
-                and src_sym[0] == SymDim("E", 1)
+                and src_sym[0] == SymDim(edge_sym, 1)
                 and all(d.is_static for d in src_sym[1:])
                 and dst_sym
-                and dst_sym[0] == SymDim("N", 1)
+                and dst_sym[0] == SymDim(row_sym, 1)
                 and all(d.is_static for d in dst_sym[1:])
                 and int(src_total.factor) == int(dst_total.factor)
                 and int(src_total.factor) >= 1
@@ -21462,7 +21493,8 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
-                n_sid_csr = sym_ids["N"]
+                assert row_sym is not None
+                n_sid_csr = sym_ids[row_sym]
                 sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
                 sc_r = tuple(
                     {
@@ -23873,7 +23905,11 @@ __global__ void __launch_bounds__(256) {kname}(
             seg_has_static_accum.append(has_st_acc)
         # Derive L2 chunking budgets from CudaTargetInfo's hardware profile
         # instead of hardcoded SM-major constants.
-        _n_only_demat = edge_demat_match is not None and best_chunk_sym == "N"
+        _n_only_demat = (
+            edge_demat_match is not None
+            and row_sym is not None
+            and best_chunk_sym == row_sym
+        )
         _hw_prof = getattr(plan.target, "hardware_profile", None)
         _prof_l2 = getattr(_hw_prof, "l2_cache_bytes", None)
         if isinstance(_prof_l2, int) and _prof_l2 > 0:
@@ -26510,8 +26546,9 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
 }}
 """,
         )
-        n_sid_ac = sym_ids["N"]
-        e_sid_ac = sym_ids["E"]
+        assert row_sym is not None and edge_sym is not None
+        n_sid_ac = sym_ids[row_sym]
+        e_sid_ac = sym_ids[edge_sym]
         auto_csr_scratch_code = f"""  if (next_extents[{n_sid_ac}] > 0) {{
     const size_t n_ac = static_cast<size_t>(next_extents[{n_sid_ac}]);
     if (n_ac > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(int32_t) - 1ULL) return -5;

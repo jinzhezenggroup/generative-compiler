@@ -684,6 +684,189 @@ def _cuda_sym_flat(
     return " + ".join(terms) or ("0" if use_i32 else "0LL")
 
 
+@dataclass(frozen=True)
+class DynamicSymbolRoles:
+    """Topology-inferred dynamic symbol roles (name-agnostic).
+
+    - ``primary_row_sym``: target symbol of cross-symbol scatter ops when
+      present, otherwise the dominant leading dynamic symbol (falling back
+      to ``sym_order[0]``). Replaces literal ``"N"`` checks.
+    - ``scatter_src_sym``: source leading symbol of cross-symbol
+      ``runtime_indexed_scatter_add`` / ``runtime_indexed_max`` ops (when
+      ``src_sym != dst_sym``), or ``None`` for dense/single-symbol graphs.
+      Replaces literal ``"E"`` checks.
+    - ``canonical_dst_idx_step``: input step index of the canonical ``int64``
+      scatter target-index array (preferring ``"dst_idx"`` when present, else
+      the most frequent ``int64`` map input of cross-symbol scatters).
+    """
+
+    primary_row_sym: str | None
+    scatter_src_sym: str | None
+    canonical_dst_idx_step: int | None
+
+
+def infer_dynamic_symbol_roles(
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    sym_order: typing.Sequence[str],
+) -> DynamicSymbolRoles:
+    """Infer ``(primary_row_sym, scatter_src_sym, canonical_dst_idx_step)`` from IR topology."""
+    if not sym_order:
+        return DynamicSymbolRoles(None, None, None)
+
+    sym_rank = {s: idx for idx, s in enumerate(sym_order)}
+
+    def _unwrap_idx_input(step_idx: int) -> int:
+        cur = step_idx
+        seen: set[int] = set()
+        while cur not in seen:
+            seen.add(cur)
+            st_c = plan.steps[cur]
+            if st_c.node.op in ("reshape", "stop_gradient") and len(st_c.inputs) == 1:
+                cur = st_c.inputs[0]
+                continue
+            break
+        return cur
+
+    # 1. Inspect cross-symbol scatter_add / indexed_max edges (src_sym -> dst_sym).
+    pair_votes: dict[tuple[str, str], int] = {}
+    map_votes: dict[tuple[str, str, int], int] = {}
+    for i, st in enumerate(plan.steps):
+        if st.virtual:
+            continue
+        op = st.node.op
+        if op not in ("runtime_indexed_scatter_add", "runtime_indexed_max"):
+            continue
+        if tuple(st.node.attrs.get("axes", ())) != (0,):
+            continue
+        if op == "runtime_indexed_scatter_add" and len(st.inputs) == 2:
+            src_idx, map_idx = st.inputs
+        elif op == "runtime_indexed_max" and len(st.inputs) == 3:
+            _init_idx, src_idx, map_idx = st.inputs
+        else:
+            continue
+        src_sh = sym_shapes[src_idx]
+        dst_sh = sym_shapes[i]
+        if not src_sh or not dst_sh:
+            continue
+        s_sym = src_sh[0].sym
+        d_sym = dst_sh[0].sym
+        if (
+            s_sym is not None
+            and d_sym is not None
+            and s_sym != d_sym
+            and src_sh[0].factor == 1
+            and dst_sh[0].factor == 1
+            and s_sym in sym_rank
+            and d_sym in sym_rank
+        ):
+            pair_votes[(s_sym, d_sym)] = pair_votes.get((s_sym, d_sym), 0) + 1
+            root_map = _unwrap_idx_input(map_idx)
+            if (
+                plan.steps[root_map].node.op == "input"
+                and plan.steps[root_map].node.spec.dtype == "int64"
+                and sym_shapes[root_map] == (SymDim(s_sym, 1),)
+            ):
+                key_m = (s_sym, d_sym, root_map)
+                map_votes[key_m] = map_votes.get(key_m, 0) + 1
+
+    # Also check cross-symbol runtime_indexed_select if no scatter was found (e.g.
+    # pure gather graphs with two dynamic symbols).
+    if not pair_votes:
+        for i, st in enumerate(plan.steps):
+            if st.virtual or st.node.op != "runtime_indexed_select":
+                continue
+            if tuple(st.node.attrs.get("axes", ())) != (0,) or len(st.inputs) != 2:
+                continue
+            tbl_idx, map_idx = st.inputs
+            tbl_sh = sym_shapes[tbl_idx]
+            out_sh = sym_shapes[i]
+            if not tbl_sh or not out_sh:
+                continue
+            d_sym = tbl_sh[0].sym
+            s_sym = out_sh[0].sym
+            if (
+                s_sym is not None
+                and d_sym is not None
+                and s_sym != d_sym
+                and tbl_sh[0].factor == 1
+                and out_sh[0].factor == 1
+                and s_sym in sym_rank
+                and d_sym in sym_rank
+            ):
+                pair_votes[(s_sym, d_sym)] = pair_votes.get((s_sym, d_sym), 0) + 1
+                root_map = _unwrap_idx_input(map_idx)
+                if (
+                    plan.steps[root_map].node.op == "input"
+                    and plan.steps[root_map].node.spec.dtype == "int64"
+                    and sym_shapes[root_map] == (SymDim(s_sym, 1),)
+                ):
+                    key_m = (s_sym, d_sym, root_map)
+                    map_votes[key_m] = map_votes.get(key_m, 0) + 1
+
+    if pair_votes:
+        # Prefer highest vote count; tie-break by ("E", "N") then sym_order.
+        best_src, best_dst = max(
+            pair_votes,
+            key=lambda pair: (
+                pair_votes[pair],
+                1 if pair == ("E", "N") else 0,
+                -sym_rank[pair[1]],
+                -sym_rank[pair[0]],
+            ),
+        )
+        # Prefer literal "dst_idx" if it matches (best_src, int64); otherwise pick
+        # the highest-voted int64 index input for (best_src, best_dst), excluding
+        # "src_idx" which denotes an unsorted reverse/source scatter index.
+        cand_maps = [
+            (
+                cnt,
+                1 if plan.steps[m_s].node.attrs.get("name") == "dst_idx" else 0,
+                -m_s,
+                m_s,
+            )
+            for (s_s, d_s, m_s), cnt in map_votes.items()
+            if s_s == best_src
+            and d_s == best_dst
+            and plan.steps[m_s].node.attrs.get("name") != "src_idx"
+        ]
+        dst_idx_step = max(cand_maps)[3] if cand_maps else None
+        if dst_idx_step is None:
+            for inp_i in plan.inputs:
+                st_in = plan.steps[inp_i]
+                if (
+                    st_in.node.attrs.get("name") == "dst_idx"
+                    and st_in.node.spec.dtype == "int64"
+                    and sym_shapes[inp_i] == (SymDim(best_src, 1),)
+                ):
+                    dst_idx_step = inp_i
+                    break
+        return DynamicSymbolRoles(
+            primary_row_sym=best_dst,
+            scatter_src_sym=best_src,
+            canonical_dst_idx_step=dst_idx_step,
+        )
+
+    # 2. No cross-symbol scatter/select: pick the dominant leading dynamic symbol
+    #    (preferring "N" only as a tie-breaker, then sym_order[0]).
+    lead_votes: dict[str, int] = {s: 0 for s in sym_order}
+    for i, st in enumerate(plan.steps):
+        if st.virtual or not sym_shapes[i]:
+            continue
+        lead = sym_shapes[i][0]
+        if lead.sym in lead_votes and lead.factor == 1:
+            lead_votes[lead.sym] += 1
+    best_row = max(
+        sym_order,
+        key=lambda s: (lead_votes[s], 1 if s == "N" else 0, -sym_rank[s]),
+    )
+    return DynamicSymbolRoles(
+        primary_row_sym=best_row,
+        scatter_src_sym="E" if "E" in sym_rank else None,
+        canonical_dst_idx_step=None,
+    )
+
+
 def _is_cublas_gemm_step(
     plan: typing.Any,
     i: int,
@@ -693,6 +876,7 @@ def _is_cublas_gemm_step(
     uniform_constants: typing.Mapping[int, typing.Any]
     | typing.AbstractSet[int] = frozenset(),
     node_invariant_widths: typing.Mapping[int, int] | None = None,
+    scatter_src_sym: str | None = "E",
 ) -> bool:
     step = plan.steps[i]
     if step.virtual or i in absorbed or step.node.op != "einsum":
@@ -757,7 +941,7 @@ def _is_cublas_gemm_step(
             None, k_dim.factor * n_dim.factor
         ):
             return False
-        if m_dim.sym == "E":
+        if scatter_src_sym is not None and m_dim.sym == scatter_src_sym:
             return (
                 min(n_dim.factor, k_dim.factor) >= 4
                 and (m_dim.factor * n_dim.factor * k_dim.factor) >= 256
@@ -786,7 +970,7 @@ def _is_cublas_gemm_step(
             None, b_dim.factor * k_dim.factor * n_dim.factor
         ):
             return False
-        if m_dim.sym == "E":
+        if scatter_src_sym is not None and m_dim.sym == scatter_src_sym:
             return (
                 min(n_dim.factor, k_dim.factor) >= 4
                 and (b_dim.factor * m_dim.factor * n_dim.factor * k_dim.factor) >= 512
@@ -857,6 +1041,7 @@ def _match_broadcast_batched_gemm(
     uniform_constants: typing.Mapping[int, typing.Any]
     | typing.AbstractSet[int] = frozenset(),
     node_invariant_widths: typing.Mapping[int, int] | None = None,
+    scatter_src_sym: str | None = "E",
 ) -> _BroadcastBatchedGemm | None:
     """Match a binary einsum with a leading dynamic batch on one operand to cuBLAS."""
     step = plan.steps[i]
@@ -951,7 +1136,9 @@ def _match_broadcast_batched_gemm(
     k_val = 1
     for l in k_ord:
         k_val *= dim_map[l]
-    min_macs_bbg = 1024 if b_dim.sym == "E" else 4096
+    min_macs_bbg = (
+        1024 if (scatter_src_sym is not None and b_dim.sym == scatter_src_sym) else 4096
+    )
     if min(m_val, n_val, k_val) < 4 or (m_val * n_val * k_val) < min_macs_bbg:
         return None
 
