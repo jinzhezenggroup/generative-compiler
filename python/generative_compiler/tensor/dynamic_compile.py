@@ -48,6 +48,7 @@ if typing.TYPE_CHECKING:
     from .cpu_resident_emit import CpuResidentBundle
     from .cuda_workspace_budget import BudgetedDynamicCudaBundle
     from .dynamic_symbolic import DynamicAxisSpec
+    from .export import DynamicProgramLike
     from .webgpu_emit import WebGpuDynamicBundle
 
 DEFAULT_DYNAMIC_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=True)
@@ -348,12 +349,12 @@ def _fold_static_map_runtime_index_ops(
 
 @typing.overload
 def compile_dynamic_program(
-    program: Program,
+    program: Program | DynamicProgramLike,
     *,
     backend: typing.Literal["cuda"] = "cuda",
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
     | None = None,
-    symbol_order: typing.Sequence[str] = (),
+    symbol_order: typing.Sequence[str] | None = None,
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo = "sm_80",
@@ -374,12 +375,12 @@ def compile_dynamic_program(
 
 @typing.overload
 def compile_dynamic_program(
-    program: Program,
+    program: Program | DynamicProgramLike,
     *,
     backend: typing.Literal["cuda"] = "cuda",
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
     | None = None,
-    symbol_order: typing.Sequence[str] = (),
+    symbol_order: typing.Sequence[str] | None = None,
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo = "sm_80",
@@ -400,12 +401,12 @@ def compile_dynamic_program(
 
 @typing.overload
 def compile_dynamic_program(
-    program: Program,
+    program: Program | DynamicProgramLike,
     *,
     backend: typing.Literal["cpu"],
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
     | None = None,
-    symbol_order: typing.Sequence[str] = (),
+    symbol_order: typing.Sequence[str] | None = None,
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo = "sm_80",
@@ -426,12 +427,12 @@ def compile_dynamic_program(
 
 @typing.overload
 def compile_dynamic_program(
-    program: Program,
+    program: Program | DynamicProgramLike,
     *,
     backend: typing.Literal["webgpu"],
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
     | None = None,
-    symbol_order: typing.Sequence[str] = (),
+    symbol_order: typing.Sequence[str] | None = None,
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo = "sm_80",
@@ -452,12 +453,12 @@ def compile_dynamic_program(
 
 @typing.overload
 def compile_dynamic_program(
-    program: Program,
+    program: Program | DynamicProgramLike,
     *,
     backend: DynamicBackendName = "cuda",
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
     | None = None,
-    symbol_order: typing.Sequence[str] = (),
+    symbol_order: typing.Sequence[str] | None = None,
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo = "sm_80",
@@ -482,12 +483,12 @@ def compile_dynamic_program(
 
 
 def compile_dynamic_program(
-    program: Program,
+    program: Program | DynamicProgramLike,
     *,
     backend: DynamicBackendName = "cuda",
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]]
     | None = None,
-    symbol_order: typing.Sequence[str] = (),
+    symbol_order: typing.Sequence[str] | None = None,
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo = "sm_80",
@@ -509,7 +510,7 @@ def compile_dynamic_program(
     | CpuResidentBundle
     | WebGpuDynamicBundle
 ):
-    """Plan and emit any TensorIR ``Program`` for CUDA, CPU/WASM, or WebGPU.
+    """Plan and emit any TensorIR ``Program`` or ``DynamicProgramLike`` for CUDA, CPU/WASM, or WebGPU.
 
     Every domain (DFT SCF/XC, post-HF, geometry, MLIP) enters through the same
     TensorIR + :func:`plan_cuda` + backend emitter stack, sharing identical
@@ -520,6 +521,20 @@ def compile_dynamic_program(
     deduplicated variants (``"baseline"`` and ``"min_cut"``) for runtime
     workspace-budget-driven selection.
     """
+    resolved_program: Program
+    if isinstance(program, Program):
+        resolved_program = program
+    else:
+        if dynamic_axes is None:
+            dynamic_axes = program.dynamic_axes
+        if symbol_order is None:
+            symbol_order = program.symbol_order
+        if weight_feeds is None:
+            weight_feeds = program.weight_feeds
+        if index_target_symbols is None:
+            index_target_symbols = program.index_target_symbols
+        resolved_program = program.program
+    resolved_sym_order = tuple(symbol_order or ())
     if workspace_budget_remat:
         if backend != "cuda":
             raise ValueError(
@@ -528,9 +543,9 @@ def compile_dynamic_program(
         from .cuda_workspace_budget import compile_dynamic_cuda_budgeted
 
         return compile_dynamic_cuda_budgeted(
-            program,
+            resolved_program,
             dynamic_axes=dynamic_axes,
-            symbol_order=symbol_order,
+            symbol_order=resolved_sym_order,
             weight_feeds=weight_feeds,
             index_target_symbols=index_target_symbols,
             target=target,
@@ -553,24 +568,26 @@ def compile_dynamic_program(
     dyn_axes = dict(dynamic_axes or {})
     weights = dict(weight_feeds or {})
     if dyn_axes:
-        program = _fold_static_map_runtime_index_ops(
-            program, weight_feeds=weights, dynamic_axes=dyn_axes
+        resolved_program = _fold_static_map_runtime_index_ops(
+            resolved_program, weight_feeds=weights, dynamic_axes=dyn_axes
         )
-        program = compact_static_linear_chains(
-            program,
+        resolved_program = compact_static_linear_chains(
+            resolved_program,
             dynamic_axes=dyn_axes,
             weight_feeds=weights,
             index_target_symbols=index_target_symbols,
         )
     if backend == "cuda" and dyn_axes and enable_node_local_fusion:
-        program = _canonicalize_transposed_batched_einsums(program, max_inner=256)
+        resolved_program = _canonicalize_transposed_batched_einsums(
+            resolved_program, max_inner=256
+        )
     remat_spec = (
-        (dyn_axes, tuple(symbol_order), index_target_symbols, str(gemm_precision))
-        if backend == "cuda" and dyn_axes and symbol_order
+        (dyn_axes, resolved_sym_order, index_target_symbols, str(gemm_precision))
+        if backend == "cuda" and dyn_axes and resolved_sym_order
         else None
     )
     plan = plan_cuda(
-        program,
+        resolved_program,
         resolved_target,
         max_bytes=max_bytes,
         schedule=schedule,
@@ -581,7 +598,7 @@ def compile_dynamic_program(
         return pack_cuda_resident_dynamic_bundle(
             plan,
             dynamic_axes=dyn_axes,
-            symbol_order=symbol_order,
+            symbol_order=resolved_sym_order,
             weight_feeds=weights,
             index_target_symbols=index_target_symbols,
             gemm_precision=gemm_precision,
@@ -595,7 +612,7 @@ def compile_dynamic_program(
         return pack_cpu_resident_dynamic_bundle(
             plan,
             dynamic_axes=dyn_axes,
-            symbol_order=symbol_order,
+            symbol_order=resolved_sym_order,
             weight_feeds=weights,
             index_target_symbols=index_target_symbols,
             weight_storage_dtype=weight_storage_dtype,
@@ -607,7 +624,7 @@ def compile_dynamic_program(
         return pack_webgpu_dynamic_bundle(
             plan,
             dynamic_axes=dyn_axes,
-            symbol_order=symbol_order,
+            symbol_order=resolved_sym_order,
             weight_feeds=weights,
             index_target_symbols=index_target_symbols,
             weight_storage_dtype=weight_storage_dtype,

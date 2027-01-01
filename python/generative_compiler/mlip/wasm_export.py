@@ -7,24 +7,26 @@ WASM (single- and multi-threaded), WebGPU WGSL, and shared external weight shard
 
 from __future__ import annotations
 
-import hashlib
 import json
 import typing
 from dataclasses import dataclass
-from pathlib import Path
 
-from generative_compiler.common.cuda_target import cuda_target_info
-from generative_compiler.tensor.cpu_resident_dynamic_emit import (
-    emit_cpu_resident_dynamic_source,
-    pack_cpu_resident_dynamic_bundle,
+from generative_compiler.tensor.export import (
+    CompanionProgram,
+    ExportTarget,
+    WasmCompileOptions,
+    WebGpuCompileOptions,
+    export_program,
+    write_weight_shards,
 )
-from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
 from generative_compiler.tensor.wasm_compile import compile_wasm_cpp
-from generative_compiler.tensor.webgpu_emit import pack_webgpu_dynamic_bundle
 
 from .array_api_trace import TracedMlipProgram, build_hvp_program
+from .bridges import molecular_abi_bridge
 
 if typing.TYPE_CHECKING:
+    from pathlib import Path
+
     from .spec import MlipModelSpec
 
 # Periodic table symbols Z=1..118 matching standard IUPAC ordering.
@@ -149,8 +151,6 @@ _PERIODIC_SYMBOLS: tuple[str, ...] = (
     "Ts",
     "Og",
 )
-
-_DEFAULT_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=True)
 
 
 @dataclass(frozen=True)
@@ -1377,36 +1377,15 @@ def _write_weight_shards(
     shard_bytes: int,
 ) -> tuple[list[dict[str, typing.Any]], list[Path]]:
     """Split ``weights_blob`` into 1 or more SHA-256-verified binary shard files."""
-    if shard_bytes <= 0 or len(weights_blob) <= shard_bytes:
-        p = out_dir / "weights.bin"
-        p.write_bytes(weights_blob)
-        return (
-            [
-                {
-                    "file": "weights.bin",
-                    "bytes": len(weights_blob),
-                    "sha256": hashlib.sha256(weights_blob).hexdigest(),
-                }
-            ],
-            [p],
-        )
-
-    shards_meta: list[dict[str, typing.Any]] = []
-    paths: list[Path] = []
-    for idx, off in enumerate(range(0, len(weights_blob), shard_bytes)):
-        chunk = weights_blob[off : off + shard_bytes]
-        fname = f"weights-{idx:03d}.bin"
-        p = out_dir / fname
-        p.write_bytes(chunk)
-        shards_meta.append(
-            {
-                "file": fname,
-                "bytes": len(chunk),
-                "sha256": hashlib.sha256(chunk).hexdigest(),
-            }
-        )
-        paths.append(p)
-    return shards_meta, paths
+    _, shards = write_weight_shards(
+        out_dir,
+        weights_blob,
+        shard_bytes=shard_bytes,
+        single_filename="weights.bin",
+    )
+    meta = [{"file": s.file, "bytes": s.nbytes, "sha256": s.sha256} for s in shards]
+    paths = [s.path for s in shards]
+    return meta, paths
 
 
 def compile_mlip_wasm_bundle(
@@ -1491,294 +1470,89 @@ def export_traced_mlip_bundle(
     source_repo: str = "deepmodelingcommunity/DPA4-OMol",
     license_id: str = "CC-BY-NC-4.0",
 ) -> MlipWasmArtifact:
-    """Export a coordinate-traced Array-API MLIP (``coords``/``atype`` -> ``energy``/``forces``) to dynamic C++17, WASM (ST/MT), and WebGPU WGSL.
+    """Export a coordinate-traced MLIP (``coords``/``atype`` -> ``energy``/``forces``) to dynamic C++17, WASM (ST/MT), and WebGPU WGSL.
 
-    Edge-graph traces produced by :func:`generative_compiler.mlip.spec.trace_edge_mlip`
-    (``edge_vec`` -> ``energy``/``edge_grad``) target the CUDA bridge
-    (:func:`generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle`) and are
-    explicitly rejected here.
+    Thin MLIP web-bundle wrapper around :func:`generative_compiler.export_program`
+    with :func:`~generative_compiler.mlip.bridges.molecular_abi_bridge`.
     """
-    input_names = {nd.attrs["name"] for nd in traced.program.nodes if nd.op == "input"}
-    output_names = set(traced.program.outputs)
-    if (
-        "coords" not in input_names
-        or "atype" not in input_names
-        or "forces" not in output_names
-    ):
-        raise ValueError(
-            "export_traced_mlip_bundle requires a coordinate-based trace with inputs "
-            "'coords' and 'atype' and output 'forces' (use compile_mlip_cuda_bundle "
-            "for edge_vec/edge_grad traces from trace_edge_mlip)"
-        )
-    target_dir = Path(out_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    # Dynamic MLIPs compute per-molecule arena sizes at runtime; use a generous
-    # planner ceiling so large models (e.g. 19M-param DPA3/HARP) do not hit the
-    # 256 MiB static CUDA default and iteratively strip direct-GEMM views.
-    plan = plan_cuda(
-        traced.program,
-        cuda_target_info("sm_80"),
-        max_bytes=4 * 1024**3,
-        schedule=_DEFAULT_SCHEDULE,
-    )
-
-    core_bundle = pack_cpu_resident_dynamic_bundle(
-        plan,
-        dynamic_axes=traced.dynamic_axes,
-        symbol_order=traced.symbol_order,
-        weight_feeds=traced.weight_feeds,
-        weight_storage_dtype=weight_storage_dtype,
-        prefix="gqc_",
-    )
-    bridge_cpp = _build_molecular_bridge_cpp(
-        loaded, core_bundle.manifest, prefix="gqc_"
-    )
-    full_cpp = core_bundle.cpp_source + "\n" + bridge_cpp
-    cpp_path = target_dir / f"{model_id}.cpp"
-    cpp_path.write_text(full_cpp, encoding="utf-8")
-
-    shards_meta, shard_paths = _write_weight_shards(
-        target_dir,
-        core_bundle.weights_blob,
-        shard_bytes=int(shard_mb) * 1024 * 1024 if shard_mb > 0 else 0,
-    )
-
-    resolved_tensor_inc = (
-        tensor_include_dir
-        if tensor_include_dir is not None
-        else Path(__file__).resolve().parents[3] / "src" / "tensor"
-    )
-
-    wasm_path: Path | None = None
-    js_glue_path: Path | None = None
-    wasm_meta: dict[str, typing.Any] | None = None
+    _ = tensor_include_dir  # Resolved automatically via asset_path("src/tensor").
+    targets: list[ExportTarget] = []
     if compile_wasm:
-        wasm_path, js_glue_path = compile_mlip_wasm_bundle(
-            cpp_path,
-            target_dir,
-            model_id=model_id,
-            tensor_include_dir=resolved_tensor_inc,
-            eigen_include_dir=eigen_include_dir,
-            emxx=emxx,
-            compiler_cache=compiler_cache,
-            relaxed_simd=relaxed_simd,
-            threaded=False,
-        )
-        wasm_bytes = wasm_path.read_bytes()
-        js_bytes = js_glue_path.read_bytes()
-        wasm_meta = {
-            "file": wasm_path.name,
-            "bytes": len(wasm_bytes),
-            "sha256": hashlib.sha256(wasm_bytes).hexdigest(),
-            "js_glue": js_glue_path.name,
-            "js_bytes": len(js_bytes),
-            "js_sha256": hashlib.sha256(js_bytes).hexdigest(),
-        }
-
-    wasm_mt_path: Path | None = None
-    js_mt_glue_path: Path | None = None
-    wasm_mt_meta: dict[str, typing.Any] | None = None
+        targets.append("wasm")
     if compile_wasm_mt:
-        wasm_mt_path, js_mt_glue_path = compile_mlip_wasm_bundle(
-            cpp_path,
-            target_dir,
-            model_id=model_id,
-            tensor_include_dir=resolved_tensor_inc,
-            eigen_include_dir=eigen_include_dir,
-            emxx=emxx,
-            compiler_cache=compiler_cache,
-            relaxed_simd=relaxed_simd,
-            threaded=True,
-            pthread_pool_size=pthread_pool_size,
-        )
-        mt_bytes = wasm_mt_path.read_bytes()
-        mt_js_bytes = js_mt_glue_path.read_bytes()
-        wasm_mt_meta = {
-            "file": wasm_mt_path.name,
-            "bytes": len(mt_bytes),
-            "sha256": hashlib.sha256(mt_bytes).hexdigest(),
-            "js_glue": js_mt_glue_path.name,
-            "js_bytes": len(mt_js_bytes),
-            "js_sha256": hashlib.sha256(mt_js_bytes).hexdigest(),
-            "max_threads": max(1, min(16, int(pthread_pool_size))),
-        }
-
-    webgpu_plan_path: Path | None = None
-    webgpu_wgsl_path: Path | None = None
-    webgpu_meta: dict[str, typing.Any] | None = None
+        targets.append("wasm_mt")
+    emit_only = not targets
+    if not targets:
+        targets.append("wasm")
     if export_webgpu:
-        gpu_bundle = pack_webgpu_dynamic_bundle(
-            plan,
-            dynamic_axes=traced.dynamic_axes,
-            symbol_order=traced.symbol_order,
-            weight_feeds=traced.weight_feeds,
-            weight_storage_dtype=weight_storage_dtype,
-            out_dir=target_dir,
-        )
-        webgpu_plan_path = target_dir / "webgpu_plan.json"
-        webgpu_wgsl_path = target_dir / "kernels.wgsl"
-        plan_bytes = webgpu_plan_path.read_bytes()
-        wgsl_bytes = webgpu_wgsl_path.read_bytes()
-        webgpu_meta = {
-            "format": gpu_bundle.plan_json["format"],
-            "plan_file": webgpu_plan_path.name,
-            "plan_bytes": len(plan_bytes),
-            "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
-            "wgsl_file": webgpu_wgsl_path.name,
-            "wgsl_bytes": len(wgsl_bytes),
-            "wgsl_sha256": hashlib.sha256(wgsl_bytes).hexdigest(),
-            "shader_count": int(gpu_bundle.plan_json["shader_count"]),
-            "gemm_dispatches": int(gpu_bundle.plan_json["gemm_dispatches"]),
-            "scatter_dispatches": int(gpu_bundle.plan_json["scatter_dispatches"]),
-            "max_storage_buffers": int(gpu_bundle.plan_json["max_storage_buffers"]),
-            "max_workgroup_bytes": int(gpu_bundle.plan_json["max_workgroup_bytes"]),
+        targets.append("webgpu")
+
+    companions: dict[str, CompanionProgram] | None = None
+    if export_hvp:
+        companions = {
+            "hvp": CompanionProgram(
+                program=build_hvp_program(traced),
+                prefix="gqc_hvp_",
+                bridge=molecular_abi_bridge(loaded, kind="hvp"),
+            )
         }
 
-    hvp_cpp_path: Path | None = None
-    hvp_wasm_path: Path | None = None
-    hvp_js_glue_path: Path | None = None
-    hvp_wasm_mt_path: Path | None = None
-    hvp_js_mt_glue_path: Path | None = None
-    hvp_webgpu_plan_path: Path | None = None
-    hvp_webgpu_wgsl_path: Path | None = None
+    shard_bytes = int(shard_mb) * 1024 * 1024 if shard_mb > 0 else 0
+    art = export_program(
+        traced,
+        out_dir,
+        target=tuple(targets),
+        name=model_id,
+        max_plan_bytes=4 * 1024**3,
+        weight_storage_dtype=weight_storage_dtype,
+        shard_bytes=shard_bytes,
+        prefix="gqc_",
+        bridge=molecular_abi_bridge(loaded, kind="ef"),
+        companions=companions,
+        emit_only=emit_only,
+        wasm=WasmCompileOptions(
+            emxx=emxx,
+            relaxed_simd=relaxed_simd,
+            pthread_pool_size=pthread_pool_size,
+            eigen_include_dir=eigen_include_dir,
+            compiler_cache=compiler_cache,
+        ),
+        webgpu=WebGpuCompileOptions(
+            wgsl_filename="kernels.wgsl",
+            plan_filename="webgpu_plan.json",
+        ),
+    )
+    assert art.cpp_path is not None
+
+    target_dir = art.out_dir
+    shards_meta = [
+        {"file": s.file, "bytes": s.nbytes, "sha256": s.sha256}
+        for s in art.weight_shards
+    ]
+    shard_paths = tuple(s.path for s in art.weight_shards)
+    wasm_meta = art.manifest.get("wasm")
+    wasm_mt_meta = art.manifest.get("wasm_mt")
+    webgpu_meta = art.manifest.get("webgpu")
+
+    hvp_art = art.companions.get("hvp")
     hvp_meta: dict[str, typing.Any] | None = None
-    if export_hvp:
-        hvp_traced = build_hvp_program(traced)
-        hvp_plan = plan_cuda(
-            hvp_traced.program,
-            cuda_target_info("sm_80"),
-            max_bytes=4 * 1024**3,
-            schedule=_DEFAULT_SCHEDULE,
-        )
-        shared_weights_layout = core_bundle.manifest["weights_bin"]
-        hvp_cpp_core, hvp_core_manifest = emit_cpu_resident_dynamic_source(
-            hvp_plan,
-            dynamic_axes=hvp_traced.dynamic_axes,
-            symbol_order=hvp_traced.symbol_order,
-            static_input_names=hvp_traced.weight_feeds.keys(),
-            weight_storage_dtype=weight_storage_dtype,
-            prefix="gqc_hvp_",
-            shared_weights_layout=shared_weights_layout,
-        )
-        hvp_bridge_cpp = _build_molecular_hvp_bridge_cpp(
-            loaded, hvp_core_manifest, prefix="gqc_hvp_"
-        )
-        hvp_cpp_path = target_dir / f"{model_id}_hvp.cpp"
-        hvp_cpp_path.write_text(hvp_cpp_core + "\n" + hvp_bridge_cpp, encoding="utf-8")
-
-        hvp_exported_fns = [
-            "_malloc",
-            "_free",
-            "_mlip_hvp_create",
-            "_mlip_hvp_destroy",
-            "_mlip_hvp_weights_bytes",
-            "_mlip_hvp_load_weights",
-            "_mlip_hvp_rcut_angstrom",
-            "_mlip_hvp_supports_atomic_number",
-            "_mlip_hvp_thread_count",
-            "_mlip_hvp_eval",
-        ]
-        hvp_wasm_meta: dict[str, typing.Any] | None = None
-        if compile_wasm:
-            hvp_wasm_path, hvp_js_glue_path = compile_mlip_wasm_bundle(
-                hvp_cpp_path,
-                target_dir,
-                model_id=model_id,
-                stem_override=f"{model_id}_hvp",
-                exported_functions=hvp_exported_fns,
-                tensor_include_dir=resolved_tensor_inc,
-                eigen_include_dir=eigen_include_dir,
-                emxx=emxx,
-                compiler_cache=compiler_cache,
-                relaxed_simd=relaxed_simd,
-                threaded=False,
-            )
-            hw_bytes = hvp_wasm_path.read_bytes()
-            hjs_bytes = hvp_js_glue_path.read_bytes()
-            hvp_wasm_meta = {
-                "file": hvp_wasm_path.name,
-                "bytes": len(hw_bytes),
-                "sha256": hashlib.sha256(hw_bytes).hexdigest(),
-                "js_glue": hvp_js_glue_path.name,
-                "js_bytes": len(hjs_bytes),
-                "js_sha256": hashlib.sha256(hjs_bytes).hexdigest(),
-            }
-
-        hvp_wasm_mt_meta: dict[str, typing.Any] | None = None
-        if compile_wasm_mt:
-            hvp_wasm_mt_path, hvp_js_mt_glue_path = compile_mlip_wasm_bundle(
-                hvp_cpp_path,
-                target_dir,
-                model_id=model_id,
-                stem_override=f"{model_id}_hvp",
-                exported_functions=hvp_exported_fns,
-                tensor_include_dir=resolved_tensor_inc,
-                eigen_include_dir=eigen_include_dir,
-                emxx=emxx,
-                compiler_cache=compiler_cache,
-                relaxed_simd=relaxed_simd,
-                threaded=True,
-                pthread_pool_size=pthread_pool_size,
-            )
-            hmt_bytes = hvp_wasm_mt_path.read_bytes()
-            hmt_js_bytes = hvp_js_mt_glue_path.read_bytes()
-            hvp_wasm_mt_meta = {
-                "file": hvp_wasm_mt_path.name,
-                "bytes": len(hmt_bytes),
-                "sha256": hashlib.sha256(hmt_bytes).hexdigest(),
-                "js_glue": hvp_js_mt_glue_path.name,
-                "js_bytes": len(hmt_js_bytes),
-                "js_sha256": hashlib.sha256(hmt_js_bytes).hexdigest(),
-                "max_threads": max(1, min(16, int(pthread_pool_size))),
-            }
-
-        hvp_webgpu_meta: dict[str, typing.Any] | None = None
-        if export_webgpu:
-            hvp_gpu_bundle = pack_webgpu_dynamic_bundle(
-                hvp_plan,
-                dynamic_axes=hvp_traced.dynamic_axes,
-                symbol_order=hvp_traced.symbol_order,
-                weight_feeds=hvp_traced.weight_feeds,
-                weight_storage_dtype=weight_storage_dtype,
-                shared_weights_layout=shared_weights_layout,
-                out_dir=target_dir,
-                wgsl_filename="hvp_kernels.wgsl",
-                plan_filename="hvp_webgpu_plan.json",
-            )
-            hvp_webgpu_plan_path = target_dir / "hvp_webgpu_plan.json"
-            hvp_webgpu_wgsl_path = target_dir / "hvp_kernels.wgsl"
-            hp_bytes = hvp_webgpu_plan_path.read_bytes()
-            hwgsl_bytes = hvp_webgpu_wgsl_path.read_bytes()
-            hvp_webgpu_meta = {
-                "format": hvp_gpu_bundle.plan_json["format"],
-                "plan_file": hvp_webgpu_plan_path.name,
-                "plan_bytes": len(hp_bytes),
-                "plan_sha256": hashlib.sha256(hp_bytes).hexdigest(),
-                "wgsl_file": hvp_webgpu_wgsl_path.name,
-                "wgsl_bytes": len(hwgsl_bytes),
-                "wgsl_sha256": hashlib.sha256(hwgsl_bytes).hexdigest(),
-                "shader_count": int(hvp_gpu_bundle.plan_json["shader_count"]),
-                "gemm_dispatches": int(hvp_gpu_bundle.plan_json["gemm_dispatches"]),
-                "scatter_dispatches": int(
-                    hvp_gpu_bundle.plan_json["scatter_dispatches"]
-                ),
-                "max_storage_buffers": int(
-                    hvp_gpu_bundle.plan_json["max_storage_buffers"]
-                ),
-                "max_workgroup_bytes": int(
-                    hvp_gpu_bundle.plan_json["max_workgroup_bytes"]
-                ),
-            }
-
+    if hvp_art is not None:
         hvp_meta = {
             "format": "gqc-mlip-hvp-v1",
-            "emitted_steps": int(hvp_core_manifest["emitted_steps"]),
-            "gemm_steps": int(hvp_core_manifest["gemm_steps"]),
-            "static_arena_bytes": int(hvp_core_manifest["static_arena_bytes"]),
-            "wasm": hvp_wasm_meta,
-            **({"wasm_mt": hvp_wasm_mt_meta} if hvp_wasm_mt_meta is not None else {}),
-            **({"webgpu": hvp_webgpu_meta} if hvp_webgpu_meta is not None else {}),
+            "emitted_steps": int(hvp_art.manifest["emitted_steps"]),
+            "gemm_steps": int(hvp_art.manifest["gemm_steps"]),
+            "static_arena_bytes": int(hvp_art.manifest["static_arena_bytes"]),
+            "wasm": hvp_art.manifest.get("wasm"),
+            **(
+                {"wasm_mt": hvp_art.manifest["wasm_mt"]}
+                if "wasm_mt" in hvp_art.manifest
+                else {}
+            ),
+            **(
+                {"webgpu": hvp_art.manifest["webgpu"]}
+                if "webgpu" in hvp_art.manifest
+                else {}
+            ),
         }
 
     mirrors: dict[str, str] = {}
@@ -1787,6 +1561,8 @@ def export_traced_mlip_bundle(
     if modelscope_base_url:
         mirrors["modelscope"] = modelscope_base_url.rstrip("/")
 
+    weights_bin_meta = art.manifest.get("weights_bin", {})
+    weights_meta = art.manifest.get("weights", {})
     manifest: dict[str, typing.Any] = {
         "format": "gqc-mlip-wasm-v1",
         "model_id": model_id,
@@ -1799,15 +1575,15 @@ def export_traced_mlip_bundle(
         "charge_offset": loaded.charge_offset,
         "max_charge_bin": loaded.max_charge_bin,
         "max_spin_bin": loaded.max_spin_bin,
-        "n_parameters": int(core_bundle.manifest["weights_bin"]["n_parameters"]),
+        "n_parameters": int(weights_bin_meta.get("n_parameters", 0)),
         "weight_storage_dtype": weight_storage_dtype,
-        "emitted_steps": int(core_bundle.manifest["emitted_steps"]),
-        "gemm_steps": int(core_bundle.manifest["gemm_steps"]),
-        "static_arena_bytes": int(core_bundle.manifest["static_arena_bytes"]),
+        "emitted_steps": int(art.manifest.get("emitted_steps", 0)),
+        "gemm_steps": int(art.manifest.get("gemm_steps", 0)),
+        "static_arena_bytes": int(art.manifest.get("static_arena_bytes", 0)),
         "elements": list(loaded.type_map),
         "weights": {
-            "total_bytes": len(core_bundle.weights_blob),
-            "sha256": core_bundle.manifest["weights_bin"]["sha256"],
+            "total_bytes": int(weights_meta.get("total_bytes", 0)),
+            "sha256": str(weights_meta.get("sha256", "")),
             "shards": shards_meta,
         },
         "wasm": wasm_meta,
@@ -1836,22 +1612,26 @@ def export_traced_mlip_bundle(
     return MlipWasmArtifact(
         out_dir=target_dir,
         manifest_path=manifest_path,
-        cpp_path=cpp_path,
-        wasm_path=wasm_path,
-        js_glue_path=js_glue_path,
-        weight_shard_paths=tuple(shard_paths),
+        cpp_path=art.cpp_path,
+        wasm_path=art.wasm_path,
+        js_glue_path=art.js_glue_path,
+        weight_shard_paths=shard_paths,
         manifest=manifest,
-        wasm_mt_path=wasm_mt_path,
-        js_mt_glue_path=js_mt_glue_path,
-        webgpu_plan_path=webgpu_plan_path,
-        webgpu_wgsl_path=webgpu_wgsl_path,
-        hvp_cpp_path=hvp_cpp_path,
-        hvp_wasm_path=hvp_wasm_path,
-        hvp_js_glue_path=hvp_js_glue_path,
-        hvp_wasm_mt_path=hvp_wasm_mt_path,
-        hvp_js_mt_glue_path=hvp_js_mt_glue_path,
-        hvp_webgpu_plan_path=hvp_webgpu_plan_path,
-        hvp_webgpu_wgsl_path=hvp_webgpu_wgsl_path,
+        wasm_mt_path=art.wasm_mt_path,
+        js_mt_glue_path=art.js_mt_glue_path,
+        webgpu_plan_path=art.webgpu_plan_path,
+        webgpu_wgsl_path=art.webgpu_wgsl_path,
+        hvp_cpp_path=hvp_art.cpp_path if hvp_art is not None else None,
+        hvp_wasm_path=hvp_art.wasm_path if hvp_art is not None else None,
+        hvp_js_glue_path=hvp_art.js_glue_path if hvp_art is not None else None,
+        hvp_wasm_mt_path=hvp_art.wasm_mt_path if hvp_art is not None else None,
+        hvp_js_mt_glue_path=hvp_art.js_mt_glue_path if hvp_art is not None else None,
+        hvp_webgpu_plan_path=(
+            hvp_art.webgpu_plan_path if hvp_art is not None else None
+        ),
+        hvp_webgpu_wgsl_path=(
+            hvp_art.webgpu_wgsl_path if hvp_art is not None else None
+        ),
     )
 
 

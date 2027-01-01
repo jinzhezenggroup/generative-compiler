@@ -16,32 +16,29 @@ toolkit, zero ``nvcc``, and zero Python/PyTorch/JAX runtime dependencies.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.resources
 import json
-import os
-import shutil
-import subprocess
-import sys
 import typing
 from dataclasses import dataclass
 from pathlib import Path
 
-from generative_compiler.common.provenance import atomic_json, file_hash
-from generative_compiler.tensor.cpu_resident_emit import CpuResidentBundle
-from generative_compiler.tensor.dynamic_compile import (
-    DEFAULT_DYNAMIC_SCHEDULE,
-    compile_dynamic_program,
+from generative_compiler.tensor.export import (
+    CpuCompileOptions,
+    cxx_supports_openmp,
+    export_program,
+    find_cxx_compiler,
 )
 
 from ._cuda_export_bridge import _escape_c_str
-from .cuda_export import _resolve_mlip_cuda_include_dir
+from .bridges import lammps_abi_bridge
 from .spec import MlipModelSpec, load_and_trace_mlip
 
 if typing.TYPE_CHECKING:
     from .array_api_trace import TracedMlipProgram
 
-_DEFAULT_CPU_SCHEDULE = DEFAULT_DYNAMIC_SCHEDULE
+# Backwards-compatible internal helper aliases used by tests.
+_find_cxx_compiler = find_cxx_compiler
+_cxx_supports_openmp = cxx_supports_openmp
 
 
 def _resolve_cpu_runtime_include_dir() -> Path:
@@ -69,39 +66,6 @@ def _resolve_cpu_runtime_include_dir() -> Path:
         "Could not locate cpu_resident_runtime.hpp in installed package assets "
         f"or repository checkout (searched: {[str(c) for c in candidates]})"
     )
-
-
-def _find_cxx_compiler(cxx: str | None = None) -> str:
-    """Resolve a C++17 compiler executable on PATH."""
-    if cxx:
-        resolved = shutil.which(cxx) or (cxx if Path(cxx).is_file() else None)
-        if resolved:
-            return resolved
-        raise FileNotFoundError(f"Requested C++ compiler not found: {cxx!r}")
-    for cand in (os.environ.get("CXX"), "g++", "clang++", "c++"):
-        if cand:
-            resolved = shutil.which(cand)
-            if resolved:
-                return resolved
-    raise FileNotFoundError(
-        "No C++17 compiler (g++, clang++, or c++) found on PATH for CPU MLIP compilation."
-    )
-
-
-def _cxx_supports_openmp(cxx: str) -> bool:
-    """Probe whether ``cxx`` accepts ``-fopenmp``."""
-    try:
-        proc = subprocess.run(
-            [cxx, "-x", "c++", "-fopenmp", "-fsyntax-only", "-"],
-            input="#include <omp.h>\nint f() { return omp_get_max_threads(); }\n",
-            text=True,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        return proc.returncode == 0
-    except OSError:
-        return False
 
 
 def _mask_ctype_and_one(dtype: str) -> tuple[str, str]:
@@ -908,188 +872,50 @@ def compile_mlip_cpu_bundle(
     strip_binary: bool = True,
     keep_cpp: bool = True,
 ) -> MlipCpuArtifact:
-    """Compile any Array-API traced edge-graph or dense-nlist MLIP into a standalone CPU ``.so`` + ``.weights.bin``."""
+    """Compile any traced edge-graph or dense-nlist MLIP into a standalone CPU ``.so`` + ``.weights.bin``.
+
+    Thin MLIP wrapper around :func:`generative_compiler.export_program` with
+    :func:`~generative_compiler.mlip.bridges.lammps_abi_bridge`.
+    """
     if precision_mode not in ("fp64", "fp32"):
         raise ValueError(
             f"CPU MLIP precision_mode must be 'fp64' or 'fp32', got {precision_mode!r}"
         )
     if precision_mode == "fp64" and weight_storage_dtype == "float32":
         weight_storage_dtype = "float64"
-    input_names = {nd.attrs["name"] for nd in traced.program.nodes if nd.op == "input"}
-    runtime_inputs = input_names - set(traced.weight_feeds.keys()) - {"bar_energy"}
-    output_names = set(traced.program.outputs)
-    supported_edge_inputs = {
-        "edge_vec",
-        "dst_idx",
-        "src_idx",
-        "dst_type",
-        "dst_type_e",
-        "src_type_e",
-        "edge_mask",
-        "pair_q",
-        "pair_k",
-        "pair_dst",
-    }
-    supported_dense_inputs = {
-        "extended_coord",
-        "extended_atype",
-        "local_atype",
-        "nlist",
-        "nlist_mask",
-        "mapping",
-        "local_idx",
-    }
-    is_dense_nlist = "extended_coord" in runtime_inputs and "coord_grad" in output_names
-    if is_dense_nlist:
-        unsupported = sorted(runtime_inputs - supported_dense_inputs)
-        if unsupported:
-            raise ValueError(
-                "compile_mlip_cpu_bundle (dense-nlist mode) requires runtime inputs "
-                f"to be a subset of {sorted(supported_dense_inputs)}; got {unsupported}"
-            )
-        if "energy" not in output_names or "coord_grad" not in output_names:
-            raise ValueError(
-                "compile_mlip_cpu_bundle (dense-nlist mode) requires 'energy' + "
-                f"'coord_grad' outputs; got {sorted(output_names)}"
-            )
-        if not spec.extra_metadata.get("nlist_sel"):
-            raise ValueError(
-                "compile_mlip_cpu_bundle (dense-nlist mode) requires non-empty "
-                "spec.extra_metadata['nlist_sel']"
-            )
-    else:
-        unsupported = sorted(runtime_inputs - supported_edge_inputs)
-        if unsupported:
-            raise ValueError(
-                "compile_mlip_cpu_bundle requires an edge-graph trace whose runtime "
-                f"inputs are a subset of {sorted(supported_edge_inputs)}; got {unsupported}"
-            )
-        if (
-            "edge_vec" not in runtime_inputs
-            or "energy" not in output_names
-            or "edge_grad" not in output_names
-        ):
-            raise ValueError(
-                "compile_mlip_cpu_bundle requires an edge-graph trace with 'edge_vec' "
-                "input and 'energy' + 'edge_grad' outputs; got "
-                f"inputs={sorted(runtime_inputs)}, outputs={sorted(output_names)}"
-            )
-
-    target_dir = Path(out_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    active_species = tuple(species) if species is not None else tuple(spec.type_map)
-
-    core_bundle = compile_dynamic_program(
-        traced.program,
-        backend="cpu",
-        dynamic_axes=traced.dynamic_axes,
-        symbol_order=traced.symbol_order,
-        weight_feeds=traced.weight_feeds,
-        index_target_symbols=traced.index_target_symbols,
-        schedule=_DEFAULT_CPU_SCHEDULE,
+    bridge = lammps_abi_bridge(
+        spec,
+        model_id=model_id,
+        species=species,
+        precision_mode=precision_mode,
+    )
+    art = export_program(
+        traced,
+        out_dir,
+        target="cpu",
+        name=model_id,
         weight_storage_dtype=weight_storage_dtype,
         prefix="gqc_",
+        bridge=bridge,
+        cpu=CpuCompileOptions(
+            cxx=cxx,
+            openmp=openmp,
+            strict_fp_contract=False,
+            compiler_cache=None,
+            strip_binary=strip_binary,
+            keep_source=keep_cpp,
+        ),
     )
-    assert isinstance(core_bundle, CpuResidentBundle)
-    weights_sha256 = hashlib.sha256(core_bundle.weights_blob).hexdigest()
-    bridge_cpp = _build_mlip_cpu_bridge(
-        spec,
-        core_bundle.manifest,
-        model_id=model_id,
-        precision_mode=precision_mode,
-        species=active_species,
-        weights_sha256=weights_sha256,
-        prefix="gqc_",
-    )
-    full_cpp = core_bundle.cpp_source + "\n" + bridge_cpp
-
-    cpp_path = target_dir / f"{model_id}.cpp"
-    weights_path = target_dir / f"{model_id}.weights.bin"
-    so_path = target_dir / f"{model_id}.so"
-    manifest_path = target_dir / f"{model_id}.manifest.json"
-
-    stage_tag = f".tmp.{id(core_bundle)}"
-    tmp_cpp = target_dir / f"{model_id}{stage_tag}.cpp"
-    tmp_weights = target_dir / f"{model_id}{stage_tag}.weights.bin"
-    tmp_so = target_dir / f"{model_id}{stage_tag}.so"
-
-    cxx_bin = _find_cxx_compiler(cxx)
-    use_openmp = bool(openmp) and _cxx_supports_openmp(cxx_bin)
-    abi_include_dir = _resolve_mlip_cuda_include_dir()
-    runtime_include_dir = _resolve_cpu_runtime_include_dir()
-
-    cmd = [
-        cxx_bin,
-        "-std=c++17",
-        "-O3",
-        "-fPIC",
-        "-shared",
-        "-Wno-unused-function",
-        f"-I{abi_include_dir}",
-        f"-I{runtime_include_dir}",
-    ]
-    if use_openmp:
-        cmd.append("-fopenmp")
-    if sys.platform.startswith("linux"):
-        cmd.append("-Wl,-Bsymbolic-functions")
-    cmd.extend([str(tmp_cpp), "-o", str(tmp_so), "-lm"])
-    if os.name == "posix":
-        cmd.append("-ldl")
-
-    try:
-        tmp_cpp.write_text(full_cpp, encoding="utf-8")
-        tmp_weights.write_bytes(core_bundle.weights_blob)
-
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"C++ compilation failed for {model_id} (rc={proc.returncode}):\n"
-                f"{proc.stderr or proc.stdout}"
-            )
-        if strip_binary and shutil.which("strip"):
-            subprocess.run(["strip", "--strip-unneeded", str(tmp_so)], check=True)
-
-        manifest = {
-            "format": "gqc-mlip-cpu-v1",
-            "target": "cpu",
-            "openmp": use_openmp,
-            "model_id": model_id,
-            "architecture": spec.architecture,
-            "precision_mode": precision_mode,
-            "rcut_angstrom": spec.rcut,
-            "species": list(active_species),
-            "so_file": so_path.name,
-            "so_bytes": tmp_so.stat().st_size,
-            "so_sha256": file_hash(tmp_so),
-            "weights_file": weights_path.name,
-            "weights_bytes": len(core_bundle.weights_blob),
-            "weights_sha256": weights_sha256,
-            "compiler_plan": {
-                "gemm_steps": core_bundle.manifest.get("gemm_steps", 0),
-                "emitted_steps": core_bundle.manifest.get("emitted_steps", 0),
-                "num_dynamic_slots": core_bundle.manifest.get("num_dynamic_slots", 0),
-                "static_arena_bytes": core_bundle.manifest.get("static_arena_bytes", 0),
-            },
-        }
-        tmp_weights.replace(weights_path)
-        tmp_so.replace(so_path)
-        atomic_json(manifest_path, manifest)
-        if keep_cpp:
-            tmp_cpp.replace(cpp_path)
-        else:
-            tmp_cpp.unlink(missing_ok=True)
-    finally:
-        tmp_cpp.unlink(missing_ok=True)
-        tmp_weights.unlink(missing_ok=True)
-        tmp_so.unlink(missing_ok=True)
-
+    assert art.so_path is not None and art.weights_path is not None
     return MlipCpuArtifact(
-        out_dir=target_dir,
-        so_path=so_path,
-        weights_path=weights_path,
-        cpp_path=cpp_path,
-        manifest_path=manifest_path,
-        manifest=manifest,
+        out_dir=art.out_dir,
+        so_path=art.so_path,
+        weights_path=art.weights_path,
+        cpp_path=art.cpp_path
+        if art.cpp_path is not None
+        else art.out_dir / f"{model_id}.cpp",
+        manifest_path=art.manifest_path,
+        manifest=art.manifest,
     )
 
 

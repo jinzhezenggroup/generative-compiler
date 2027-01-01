@@ -31,6 +31,12 @@ from .auto_compress import (
     auto_compress_edge_mlip,
     synthesize_mixed_precision_plan,
 )
+from .bridges import (
+    MlipLammpsAbiBridge,
+    MlipMolecularAbiBridge,
+    lammps_abi_bridge,
+    molecular_abi_bridge,
+)
 from .cluster_nonbonded import (
     ClusterNonbondedArtifact,
     ClusterNonbondedPlan,
@@ -121,7 +127,9 @@ __all__ = [
     "DualCutoffSplitPlan",
     "MixedPrecisionPlan",
     "MlipCpuArtifact",
+    "MlipLammpsAbiBridge",
     "MlipModelSpec",
+    "MlipMolecularAbiBridge",
     "MlipTrainingArtifact",
     "MlipUniversalArtifact",
     "OpPrecisionAssignment",
@@ -170,8 +178,10 @@ __all__ = [
     "fit_hermite_cubic_table",
     "fold_static_weight_subgraphs",
     "generate_amber_cuda_headers",
+    "lammps_abi_bridge",
     "lower_all_pairs_o_n2_to_o_n",
     "lower_singularity_surrogate",
+    "molecular_abi_bridge",
     "morton_reorder_atoms",
     "pack_csr_neighbors",
     "plan_cluster_nonbonded",

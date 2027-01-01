@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import hashlib
+import json
 import math
 import os
 import shutil
@@ -34,6 +35,7 @@ from generative_compiler.common.cpu_target import CPU_TARGETS, cpu_target
 from generative_compiler.common.cuda_target import normalize_cuda_architecture
 from generative_compiler.common.paths import asset_path
 
+from ._export_c_abi import emit_cuda_model_abi_shim
 from .cuda_workspace_budget import (
     DEFAULT_MIN_CUT_TIER1_BPU,
     DEFAULT_MIN_CUT_TIER2_BPU,
@@ -46,13 +48,14 @@ from .cuda_workspace_budget import (
 )
 from .dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE, compile_dynamic_program
 from .dynamic_symbolic import _parse_dynamic_axis_spec
+from .program import Program
 
 if typing.TYPE_CHECKING:
     from collections.abc import Sequence
 
     from .cuda_plan import TensorSchedule
     from .dynamic_symbolic import DynamicAxisSpec
-    from .program import Program
+    from .export import DynamicProgramLike, ExportArtifact
 
 
 _MEM_CACHE_LOCK = threading.RLock()
@@ -124,675 +127,8 @@ def _find_nvcc() -> str | None:
 
 
 def _cuda_extern_c_shim(prefix: str) -> str:
-    """Append an extern \"C\" ABI wrapper around the static CUDA bundle helpers.
-
-    Includes a persistent two-tier CUDA Graph LRU cache (Tier 1: full bound
-    copy-in + eval + copy-out graph; Tier 2: core eval graph with batched C++
-    D2D copy-in/copy-out) so small dynamic graphs eliminate per-kernel host
-    launch and per-tensor ctypes overhead while remaining 100% general.
-    """
-    return f"""
-namespace {{
-
-struct {prefix}JitCopyDesc {{
-  void* dst;
-  const void* src;
-  std::size_t nbytes;
-}};
-
-__global__ void {prefix}jit_batch_copy_d2d(
-    const {prefix}JitCopyDesc* __restrict__ descs, int n_items) {{
-  const int item = static_cast<int>(blockIdx.x);
-  if (item >= n_items) return;
-  const {prefix}JitCopyDesc d = descs[item];
-  const std::size_t nb = d.nbytes;
-  const int tid = static_cast<int>(threadIdx.x);
-  uint8_t* __restrict__ dst = static_cast<uint8_t*>(d.dst);
-  const uint8_t* __restrict__ src = static_cast<const uint8_t*>(d.src);
-  if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {{
-    const std::size_t n16 = nb >> 4;
-    uint4* dst16 = reinterpret_cast<uint4*>(dst);
-    const uint4* src16 = reinterpret_cast<const uint4*>(src);
-    for (std::size_t i = static_cast<std::size_t>(tid); i < n16; i += 256) {{
-      dst16[i] = src16[i];
-    }}
-    for (std::size_t i = (n16 << 4) + static_cast<std::size_t>(tid); i < nb; i += 256) {{
-      dst[i] = src[i];
-    }}
-  }} else if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3u) == 0u) {{
-    const std::size_t n4 = nb >> 2;
-    uint32_t* dst4 = reinterpret_cast<uint32_t*>(dst);
-    const uint32_t* src4 = reinterpret_cast<const uint32_t*>(src);
-    for (std::size_t i = static_cast<std::size_t>(tid); i < n4; i += 256) {{
-      dst4[i] = src4[i];
-    }}
-    for (std::size_t i = (n4 << 2) + static_cast<std::size_t>(tid); i < nb; i += 256) {{
-      dst[i] = src[i];
-    }}
-  }} else {{
-    for (std::size_t i = static_cast<std::size_t>(tid); i < nb; i += 256) {{
-      dst[i] = src[i];
-    }}
-  }}
-}}
-
-struct {prefix}JitHandle {{
-  {prefix}CudaContext* ctx = nullptr;
-  cudaStream_t graph_stream = nullptr;
-  cudaEvent_t sync_ev_in = nullptr;
-  cudaEvent_t sync_ev_out = nullptr;
-  bool graph_disabled = false;
-  uint64_t variant_id = 0;
-  uint64_t shape_bucket_hash = 0;
-  uint64_t graph_hits = 0;
-  uint64_t graph_captures = 0;
-
-  static constexpr int kMaxFullGraphs = 8;
-  static constexpr int kMaxCoreGraphs = 8;
-
-  struct FullGraphEntry {{
-    cudaGraphExec_t exec = nullptr;
-    uint64_t lru_tick = 0;
-    const void* dyn_arena = nullptr;
-    uint64_t dyn_ver = 0;
-    uint64_t variant_id = 0;
-    uint64_t shape_bucket_hash = 0;
-    std::int64_t syms[{prefix}kNumSyms > 0 ? {prefix}kNumSyms : 1] = {{}};
-    std::vector<int> in_slots;
-    std::vector<const void*> in_ptrs;
-    std::vector<std::size_t> in_bytes;
-    std::vector<int> out_slots;
-    std::vector<void*> out_ptrs;
-    std::vector<std::size_t> out_bytes;
-    {prefix}JitCopyDesc* d_in_descs = nullptr;
-    {prefix}JitCopyDesc* d_out_descs = nullptr;
-  }};
-  struct CoreGraphEntry {{
-    cudaGraphExec_t exec = nullptr;
-    uint64_t lru_tick = 0;
-    const void* dyn_arena = nullptr;
-    uint64_t dyn_ver = 0;
-    uint64_t variant_id = 0;
-    uint64_t shape_bucket_hash = 0;
-    std::int64_t syms[{prefix}kNumSyms > 0 ? {prefix}kNumSyms : 1] = {{}};
-  }};
-
-  FullGraphEntry full_graphs[kMaxFullGraphs];
-  CoreGraphEntry core_graphs[kMaxCoreGraphs];
-  uint64_t lru_clock = 0;
-
-  void invalidate_graphs() {{
-    for (int k = 0; k < kMaxFullGraphs; ++k) {{
-      if (full_graphs[k].exec) {{
-        cudaGraphExecDestroy(full_graphs[k].exec);
-        full_graphs[k].exec = nullptr;
-      }}
-      if (full_graphs[k].d_in_descs) {{
-        cudaFree(full_graphs[k].d_in_descs);
-        full_graphs[k].d_in_descs = nullptr;
-      }}
-      if (full_graphs[k].d_out_descs) {{
-        cudaFree(full_graphs[k].d_out_descs);
-        full_graphs[k].d_out_descs = nullptr;
-      }}
-    }}
-    for (int k = 0; k < kMaxCoreGraphs; ++k) {{
-      if (core_graphs[k].exec) {{
-        cudaGraphExecDestroy(core_graphs[k].exec);
-        core_graphs[k].exec = nullptr;
-      }}
-    }}
-  }}
-
-  bool ensure_graph_stream() {{
-    if (graph_stream) return true;
-    if (cudaStreamCreateWithFlags(&graph_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
-    if (cudaEventCreateWithFlags(&sync_ev_in, cudaEventDisableTiming) != cudaSuccess) return false;
-    if (cudaEventCreateWithFlags(&sync_ev_out, cudaEventDisableTiming) != cudaSuccess) return false;
-    return true;
-  }}
-
-  ~{prefix}JitHandle() {{
-    invalidate_graphs();
-    if (sync_ev_out) cudaEventDestroy(sync_ev_out);
-    if (sync_ev_in) cudaEventDestroy(sync_ev_in);
-    if (graph_stream) cudaStreamDestroy(graph_stream);
-    if (ctx) {prefix}cuda_destroy(ctx);
-  }}
-}};
-
-static bool {prefix}syms_match(const {prefix}CudaContext* ctx, const std::int64_t* cached) {{
-  for (int k = 0; k < {prefix}kNumSyms; ++k) {{
-    if (ctx->sym_extents[k] != cached[k]) return false;
-  }}
-  return true;
-}}
-
-static void {prefix}syms_copy(const {prefix}CudaContext* ctx, std::int64_t* dst) {{
-  for (int k = 0; k < {prefix}kNumSyms; ++k) dst[k] = ctx->sym_extents[k];
-}}
-
-static int {prefix}copy_in_batch(
-    {prefix}CudaContext* ctx, int n_in, const int* in_slots,
-    const void* const* in_ptrs, const std::size_t* in_bytes,
-    const int* in_is_dev, cudaStream_t stream) {{
-  for (int i = 0; i < n_in; ++i) {{
-    const std::size_t nb = in_bytes[i];
-    if (nb == 0) continue;
-    void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[i]);
-    if (!dst || !in_ptrs[i]) return -11;
-    const cudaMemcpyKind kind = in_is_dev[i] ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-    if (cudaMemcpyAsync(dst, in_ptrs[i], nb, kind, stream) != cudaSuccess) return -12;
-  }}
-  return 0;
-}}
-
-static int {prefix}copy_out_batch(
-    {prefix}CudaContext* ctx, int n_out, const int* out_slots,
-    void* const* out_ptrs, const std::size_t* out_bytes,
-    const int* out_is_dev, cudaStream_t stream) {{
-  for (int i = 0; i < n_out; ++i) {{
-    const std::size_t nb = out_bytes[i];
-    if (nb == 0) continue;
-    void* src = {prefix}cuda_slot_ptr(ctx, out_slots[i]);
-    if (!src || !out_ptrs[i]) return -13;
-    const cudaMemcpyKind kind = out_is_dev[i] ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
-    if (cudaMemcpyAsync(out_ptrs[i], src, nb, kind, stream) != cudaSuccess) return -14;
-  }}
-  return 0;
-}}
-
-}}  // namespace
-
-extern "C" {{
-
-void* {prefix}jit_create() {{
-  auto* ctx = {prefix}cuda_create();
-  if (!ctx) return nullptr;
-  auto* h = new {prefix}JitHandle();
-  h->ctx = ctx;
-  const char* env_dis = std::getenv("GQC_DISABLE_JIT_CUDA_GRAPH");
-  h->graph_disabled = (env_dis != nullptr && env_dis[0] == '1');
-  return static_cast<void*>(h);
-}}
-
-void {prefix}jit_destroy(void* ptr) {{
-  delete static_cast<{prefix}JitHandle*>(ptr);
-}}
-
-int {prefix}jit_load_weights(void* ptr, const void* blob, std::size_t nbytes) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  if (!h || !h->ctx) return -1;
-  h->invalidate_graphs();
-  return {prefix}cuda_load_weights(h->ctx, blob, nbytes);
-}}
-
-int {prefix}jit_prepare(void* ptr, const std::int64_t* sym_extents, int n_syms) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  if (!h || !h->ctx) return -1;
-  const void* prev_arena = h->ctx->dynamic_arena;
-  std::int64_t dummy = 0;
-  const std::int64_t* syms =
-      (sym_extents != nullptr) ? sym_extents : ((n_syms == 0) ? &dummy : nullptr);
-  int rc = {prefix}cuda_prepare(h->ctx, syms, n_syms);
-  if (rc != 0 || h->ctx->dynamic_arena != prev_arena) {{
-    h->invalidate_graphs();
-  }}
-  return rc;
-}}
-
-int {prefix}jit_prepare_budgeted(
-    void* ptr,
-    const std::int64_t* sym_extents,
-    int n_syms,
-    std::size_t max_workspace_bytes,
-    int enforce_budget,
-    std::uint64_t variant_id,
-    std::uint64_t shape_bucket_hash) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  if (!h || !h->ctx) return -1;
-  const void* prev_arena = h->ctx->dynamic_arena;
-  std::int64_t dummy = 0;
-  const std::int64_t* syms =
-      (sym_extents != nullptr) ? sym_extents : ((n_syms == 0) ? &dummy : nullptr);
-  int rc = {prefix}cuda_prepare(
-      h->ctx, syms, n_syms, max_workspace_bytes, enforce_budget != 0);
-  if (rc == 0) {{
-    h->variant_id = variant_id;
-    h->shape_bucket_hash = shape_bucket_hash;
-  }}
-  // Preserve valid cached graphs on pre-mutation rejections (-1, -2, -5, -6)
-  // whenever dynamic_arena remained untouched.
-  if ((rc != 0 && rc != -1 && rc != -2 && rc != -5 && rc != -6) ||
-      h->ctx->dynamic_arena != prev_arena) {{
-    h->invalidate_graphs();
-  }}
-  return rc;
-}}
-
-void {prefix}jit_release_workspace(void* ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  if (!h || !h->ctx) return;
-  h->invalidate_graphs();
-  if (h->ctx->dynamic_arena) {{
-    cudaFree(h->ctx->dynamic_arena);
-    h->ctx->dynamic_arena = nullptr;
-  }}
-  h->ctx->dynamic_capacity = 0;
-  h->ctx->dynamic_workspace_bytes = 0;
-  h->ctx->prepared = false;
-  h->ctx->dyn_offsets_synced = false;
-  h->ctx->chunk_prepared_extent = -1;
-  h->ctx->host_chunk_offsets.clear();
-}}
-
-std::size_t {prefix}jit_dynamic_workspace_bytes(void* ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  return (h && h->ctx) ? h->ctx->dynamic_workspace_bytes : 0;
-}}
-
-std::size_t {prefix}jit_dynamic_capacity(void* ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  return (h && h->ctx) ? h->ctx->dynamic_capacity : 0;
-}}
-
-std::uint64_t {prefix}jit_graph_cache_hits(void* ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  return h ? h->graph_hits : 0;
-}}
-
-std::uint64_t {prefix}jit_graph_cache_captures(void* ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  return h ? h->graph_captures : 0;
-}}
-
-void* {prefix}jit_slot_ptr(void* ptr, int slot_id) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  return (h && h->ctx) ? {prefix}cuda_slot_ptr(h->ctx, slot_id) : nullptr;
-}}
-
-std::size_t {prefix}jit_slot_bytes(void* ptr, int slot_id) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  return (h && h->ctx) ? {prefix}cuda_slot_bytes(h->ctx, slot_id) : 0;
-}}
-
-int {prefix}jit_copy_in(void* ptr, int slot_id, const void* src, std::size_t nbytes,
-                        int is_device, void* stream_ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  if (!h || !h->ctx) return -1;
-  if (nbytes == 0) return 0;
-  void* dst = {prefix}cuda_slot_ptr(h->ctx, slot_id);
-  if (!dst || !src) return -1;
-  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  cudaMemcpyKind kind = is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-  return (cudaMemcpyAsync(dst, src, nbytes, kind, stream) == cudaSuccess) ? 0 : -2;
-}}
-
-int {prefix}jit_copy_out(void* ptr, int slot_id, void* dst, std::size_t nbytes,
-                         int is_device, void* stream_ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  if (!h || !h->ctx) return -1;
-  if (nbytes == 0) return 0;
-  void* src = {prefix}cuda_slot_ptr(h->ctx, slot_id);
-  if (!dst || !src) return -1;
-  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  cudaMemcpyKind kind = is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
-  return (cudaMemcpyAsync(dst, src, nbytes, kind, stream) == cudaSuccess) ? 0 : -2;
-}}
-
-int {prefix}jit_reset_err(void* ptr, void* stream_ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  auto* ctx = h ? h->ctx : nullptr;
-  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  if (ctx && ctx->d_linalg_err) {{
-    if (cudaMemsetAsync(ctx->d_linalg_err, 0, sizeof(int), stream) != cudaSuccess) return -1;
-  }}
-  return 0;
-}}
-
-int {prefix}jit_run(void* ptr, void* stream_ptr, int sync) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  auto* ctx = h ? h->ctx : nullptr;
-  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  const bool reset_err = (sync >= 0);
-  int rc = {prefix}cuda_eval(ctx, stream, true, reset_err);
-  if (rc != 0) return rc;
-  if (cudaGetLastError() != cudaSuccess) return -97;
-  if (sync > 0) {{
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return -99;
-    int lerr = {prefix}cuda_last_error(ctx);
-    if (lerr != 0) return lerr;
-  }}
-  return 0;
-}}
-
-int {prefix}jit_run_bound(
-    void* ptr,
-    int n_in,
-    const int* in_slots,
-    const void* const* in_ptrs,
-    const std::size_t* in_bytes,
-    const int* in_is_dev,
-    int n_out,
-    const int* out_slots,
-    void* const* out_ptrs,
-    const std::size_t* out_bytes,
-    const int* out_is_dev,
-    void* stream_ptr,
-    int sync) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  if (!h || !h->ctx) return -1;
-  auto* ctx = h->ctx;
-  for (int i = 0; i < n_in; ++i) {{
-    if (in_bytes[i] != {prefix}cuda_slot_bytes(ctx, in_slots[i])) return -21;
-  }}
-  for (int i = 0; i < n_out; ++i) {{
-    if (out_bytes[i] != {prefix}cuda_slot_bytes(ctx, out_slots[i])) return -22;
-  }}
-  cudaStream_t caller_stream = static_cast<cudaStream_t>(stream_ptr);
-  bool all_dev = true;
-  for (int i = 0; i < n_in && all_dev; ++i) {{
-    if (in_bytes[i] > 0 && !in_is_dev[i]) all_dev = false;
-  }}
-  for (int i = 0; i < n_out && all_dev; ++i) {{
-    if (out_bytes[i] > 0 && !out_is_dev[i]) all_dev = false;
-  }}
-  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-  const bool ext_capturing =
-      (cudaStreamIsCapturing(caller_stream, &cap_status) == cudaSuccess &&
-       cap_status != cudaStreamCaptureStatusNone);
-  const bool can_graph = !h->graph_disabled && !ext_capturing && (sync >= 0);
-
-  if (can_graph) {{
-    const bool use_internal = (caller_stream == nullptr);
-    cudaStream_t run_stream = caller_stream;
-    if (use_internal) {{
-      if (!h->ensure_graph_stream()) return -30;
-      run_stream = h->graph_stream;
-      cudaEventRecord(h->sync_ev_in, nullptr);
-      cudaStreamWaitEvent(run_stream, h->sync_ev_in, 0);
-    }}
-
-    if (all_dev) {{
-      int hit = -1;
-      for (int k = 0; k < {prefix}JitHandle::kMaxFullGraphs; ++k) {{
-        const auto& ge = h->full_graphs[k];
-        if (ge.exec != nullptr &&
-            ge.dyn_arena == ctx->dynamic_arena &&
-            ge.dyn_ver == ctx->dyn_offsets_ver &&
-            ge.variant_id == h->variant_id &&
-            ge.shape_bucket_hash == h->shape_bucket_hash &&
-            {prefix}syms_match(ctx, ge.syms) &&
-            static_cast<int>(ge.in_slots.size()) == n_in &&
-            static_cast<int>(ge.out_slots.size()) == n_out &&
-            std::memcmp(ge.in_slots.data(), in_slots, static_cast<size_t>(n_in) * sizeof(int)) == 0 &&
-            std::memcmp(ge.in_ptrs.data(), in_ptrs, static_cast<size_t>(n_in) * sizeof(const void*)) == 0 &&
-            std::memcmp(ge.in_bytes.data(), in_bytes, static_cast<size_t>(n_in) * sizeof(std::size_t)) == 0 &&
-            std::memcmp(ge.out_slots.data(), out_slots, static_cast<size_t>(n_out) * sizeof(int)) == 0 &&
-            std::memcmp(ge.out_ptrs.data(), out_ptrs, static_cast<size_t>(n_out) * sizeof(void*)) == 0 &&
-            std::memcmp(ge.out_bytes.data(), out_bytes, static_cast<size_t>(n_out) * sizeof(std::size_t)) == 0) {{
-          hit = k;
-          break;
-        }}
-      }}
-      if (hit >= 0) {{
-        h->full_graphs[hit].lru_tick = ++h->lru_clock;
-        ++h->graph_hits;
-        if (cudaGraphLaunch(h->full_graphs[hit].exec, run_stream) != cudaSuccess) {{
-          h->invalidate_graphs();
-          return -31;
-        }}
-        if (use_internal) {{
-          cudaEventRecord(h->sync_ev_out, run_stream);
-          cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
-        }}
-        if (sync > 0) {{
-          if (cudaStreamSynchronize(use_internal ? run_stream : caller_stream) != cudaSuccess) return -99;
-          int lerr = {prefix}cuda_last_error(ctx);
-          if (lerr != 0) return lerr;
-        }}
-        return 0;
-      }}
-      int slot = 0;
-      uint64_t best_tick = UINT64_MAX;
-      for (int k = 0; k < {prefix}JitHandle::kMaxFullGraphs; ++k) {{
-        if (h->full_graphs[k].exec == nullptr) {{ slot = k; break; }}
-        if (h->full_graphs[k].lru_tick < best_tick) {{ best_tick = h->full_graphs[k].lru_tick; slot = k; }}
-      }}
-      if (h->full_graphs[slot].exec) {{
-        cudaGraphExecDestroy(h->full_graphs[slot].exec);
-        h->full_graphs[slot].exec = nullptr;
-      }}
-      if (h->full_graphs[slot].d_in_descs) {{
-        cudaFree(h->full_graphs[slot].d_in_descs);
-        h->full_graphs[slot].d_in_descs = nullptr;
-      }}
-      if (h->full_graphs[slot].d_out_descs) {{
-        cudaFree(h->full_graphs[slot].d_out_descs);
-        h->full_graphs[slot].d_out_descs = nullptr;
-      }}
-      // Batch small (<= 256 KiB) device-to-device parameter/gradient copies into
-      // one single-launch kernel node per direction instead of 100+ Memcpy nodes.
-      constexpr std::size_t kBatchCopyMaxBytes = 262144ULL;
-      std::vector<{prefix}JitCopyDesc> small_in, small_out;
-      std::vector<int> large_in_idx, large_out_idx;
-      bool desc_ok = true;
-      for (int i = 0; i < n_in; ++i) {{
-        const std::size_t nb = in_bytes[i];
-        if (nb == 0) continue;
-        void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[i]);
-        if (!dst || !in_ptrs[i]) {{ desc_ok = false; break; }}
-        if (nb <= kBatchCopyMaxBytes) small_in.push_back({{dst, in_ptrs[i], nb}});
-        else large_in_idx.push_back(i);
-      }}
-      for (int i = 0; i < n_out && desc_ok; ++i) {{
-        const std::size_t nb = out_bytes[i];
-        if (nb == 0) continue;
-        void* src = {prefix}cuda_slot_ptr(ctx, out_slots[i]);
-        if (!src || !out_ptrs[i]) {{ desc_ok = false; break; }}
-        if (nb <= kBatchCopyMaxBytes) small_out.push_back({{out_ptrs[i], src, nb}});
-        else large_out_idx.push_back(i);
-      }}
-      {prefix}JitCopyDesc* cap_d_in = nullptr;
-      {prefix}JitCopyDesc* cap_d_out = nullptr;
-      if (desc_ok && small_in.size() >= 4) {{
-        const std::size_t db = small_in.size() * sizeof({prefix}JitCopyDesc);
-        if (cudaMalloc(&cap_d_in, db) == cudaSuccess) {{
-          if (cudaMemcpy(cap_d_in, small_in.data(), db, cudaMemcpyHostToDevice) != cudaSuccess) {{
-            cudaFree(cap_d_in);
-            cap_d_in = nullptr;
-          }}
-        }}
-      }}
-      if (desc_ok && small_out.size() >= 4) {{
-        const std::size_t db = small_out.size() * sizeof({prefix}JitCopyDesc);
-        if (cudaMalloc(&cap_d_out, db) == cudaSuccess) {{
-          if (cudaMemcpy(cap_d_out, small_out.data(), db, cudaMemcpyHostToDevice) != cudaSuccess) {{
-            cudaFree(cap_d_out);
-            cap_d_out = nullptr;
-          }}
-        }}
-      }}
-      cudaGraph_t graph = nullptr;
-      if (cudaStreamBeginCapture(run_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {{
-        int rc_cap = 0;
-        if (cap_d_in != nullptr) {{
-          {prefix}jit_batch_copy_d2d<<<static_cast<unsigned int>(small_in.size()), 256, 0, run_stream>>>(
-              cap_d_in, static_cast<int>(small_in.size()));
-          for (int idx_l : large_in_idx) {{
-            void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[idx_l]);
-            if (cudaMemcpyAsync(dst, in_ptrs[idx_l], in_bytes[idx_l], cudaMemcpyDeviceToDevice, run_stream) != cudaSuccess) {{
-              rc_cap = -12;
-              break;
-            }}
-          }}
-        }} else {{
-          rc_cap = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
-        }}
-        if (rc_cap == 0) rc_cap = {prefix}cuda_eval(ctx, run_stream, true, true);
-        if (rc_cap == 0) {{
-          if (cap_d_out != nullptr) {{
-            {prefix}jit_batch_copy_d2d<<<static_cast<unsigned int>(small_out.size()), 256, 0, run_stream>>>(
-                cap_d_out, static_cast<int>(small_out.size()));
-            for (int idx_l : large_out_idx) {{
-              void* src = {prefix}cuda_slot_ptr(ctx, out_slots[idx_l]);
-              if (cudaMemcpyAsync(out_ptrs[idx_l], src, out_bytes[idx_l], cudaMemcpyDeviceToDevice, run_stream) != cudaSuccess) {{
-                rc_cap = -14;
-                break;
-              }}
-            }}
-          }} else {{
-            rc_cap = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, run_stream);
-          }}
-        }}
-        if (cudaStreamEndCapture(run_stream, &graph) == cudaSuccess && graph != nullptr && rc_cap == 0) {{
-          cudaGraphExec_t exec = nullptr;
-          if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {{
-            auto& ge = h->full_graphs[slot];
-            ge.exec = exec;
-            ge.d_in_descs = cap_d_in;
-            ge.d_out_descs = cap_d_out;
-            cap_d_in = nullptr;
-            cap_d_out = nullptr;
-            ge.lru_tick = ++h->lru_clock;
-            ge.dyn_arena = ctx->dynamic_arena;
-            ge.dyn_ver = ctx->dyn_offsets_ver;
-            ge.variant_id = h->variant_id;
-            ge.shape_bucket_hash = h->shape_bucket_hash;
-            ++h->graph_captures;
-            {prefix}syms_copy(ctx, ge.syms);
-            ge.in_slots.assign(in_slots, in_slots + n_in);
-            ge.in_ptrs.assign(in_ptrs, in_ptrs + n_in);
-            ge.in_bytes.assign(in_bytes, in_bytes + n_in);
-            ge.out_slots.assign(out_slots, out_slots + n_out);
-            ge.out_ptrs.assign(out_ptrs, out_ptrs + n_out);
-            ge.out_bytes.assign(out_bytes, out_bytes + n_out);
-            cudaGraphDestroy(graph);
-            if (cudaGraphLaunch(exec, run_stream) != cudaSuccess) {{
-              h->invalidate_graphs();
-              return -32;
-            }}
-            if (use_internal) {{
-              cudaEventRecord(h->sync_ev_out, run_stream);
-              cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
-            }}
-            if (sync > 0) {{
-              if (cudaStreamSynchronize(use_internal ? run_stream : caller_stream) != cudaSuccess) return -99;
-              int lerr = {prefix}cuda_last_error(ctx);
-              if (lerr != 0) return lerr;
-            }}
-            return 0;
-          }}
-        }}
-        if (graph) cudaGraphDestroy(graph);
-        cudaGetLastError();
-      }}
-      if (cap_d_in) cudaFree(cap_d_in);
-      if (cap_d_out) cudaFree(cap_d_out);
-    }}
-
-    int rc = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
-    if (rc != 0) return rc;
-    int core_hit = -1;
-    for (int k = 0; k < {prefix}JitHandle::kMaxCoreGraphs; ++k) {{
-      const auto& ge = h->core_graphs[k];
-      if (ge.exec != nullptr &&
-          ge.dyn_arena == ctx->dynamic_arena &&
-          ge.dyn_ver == ctx->dyn_offsets_ver &&
-          ge.variant_id == h->variant_id &&
-          ge.shape_bucket_hash == h->shape_bucket_hash &&
-          {prefix}syms_match(ctx, ge.syms)) {{
-        core_hit = k;
-        break;
-      }}
-    }}
-    bool ran_core = false;
-    if (core_hit >= 0) {{
-      h->core_graphs[core_hit].lru_tick = ++h->lru_clock;
-      ++h->graph_hits;
-      if (cudaGraphLaunch(h->core_graphs[core_hit].exec, run_stream) == cudaSuccess) {{
-        ran_core = true;
-      }} else {{
-        h->invalidate_graphs();
-      }}
-    }} else {{
-      int slot = 0;
-      uint64_t best_tick = UINT64_MAX;
-      for (int k = 0; k < {prefix}JitHandle::kMaxCoreGraphs; ++k) {{
-        if (h->core_graphs[k].exec == nullptr) {{ slot = k; break; }}
-        if (h->core_graphs[k].lru_tick < best_tick) {{ best_tick = h->core_graphs[k].lru_tick; slot = k; }}
-      }}
-      if (h->core_graphs[slot].exec) {{
-        cudaGraphExecDestroy(h->core_graphs[slot].exec);
-        h->core_graphs[slot].exec = nullptr;
-      }}
-      cudaGraph_t graph = nullptr;
-      if (cudaStreamBeginCapture(run_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {{
-        int rc_cap = {prefix}cuda_eval(ctx, run_stream, true, true);
-        if (cudaStreamEndCapture(run_stream, &graph) == cudaSuccess && graph != nullptr && rc_cap == 0) {{
-          cudaGraphExec_t exec = nullptr;
-          if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {{
-            auto& ge = h->core_graphs[slot];
-            ge.exec = exec;
-            ge.lru_tick = ++h->lru_clock;
-            ge.dyn_arena = ctx->dynamic_arena;
-            ge.dyn_ver = ctx->dyn_offsets_ver;
-            ge.variant_id = h->variant_id;
-            ge.shape_bucket_hash = h->shape_bucket_hash;
-            ++h->graph_captures;
-            {prefix}syms_copy(ctx, ge.syms);
-            cudaGraphDestroy(graph);
-            if (cudaGraphLaunch(exec, run_stream) == cudaSuccess) ran_core = true;
-          }}
-        }}
-        if (!ran_core && graph) cudaGraphDestroy(graph);
-        if (!ran_core) cudaGetLastError();
-      }}
-    }}
-    if (!ran_core) {{
-      rc = {prefix}cuda_eval(ctx, run_stream, true, true);
-      if (rc != 0) return rc;
-    }}
-    rc = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, run_stream);
-    if (rc != 0) return rc;
-    if (use_internal) {{
-      cudaEventRecord(h->sync_ev_out, run_stream);
-      cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
-    }}
-    if (sync > 0) {{
-      if (cudaStreamSynchronize(use_internal ? run_stream : caller_stream) != cudaSuccess) return -99;
-      int lerr = {prefix}cuda_last_error(ctx);
-      if (lerr != 0) return lerr;
-    }}
-    return 0;
-  }}
-
-  int rc = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, caller_stream);
-  if (rc != 0) return rc;
-  rc = {prefix}cuda_eval(ctx, caller_stream, true, sync >= 0);
-  if (rc != 0) return rc;
-  rc = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, caller_stream);
-  if (rc != 0) return rc;
-  if (cudaGetLastError() != cudaSuccess) return -97;
-  if (sync > 0) {{
-    if (cudaStreamSynchronize(caller_stream) != cudaSuccess) return -99;
-    int lerr = {prefix}cuda_last_error(ctx);
-    if (lerr != 0) return lerr;
-  }}
-  return 0;
-}}
-
-int {prefix}jit_sync(void* ptr, void* stream_ptr) {{
-  auto* h = static_cast<{prefix}JitHandle*>(ptr);
-  auto* ctx = h ? h->ctx : nullptr;
-  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  if (cudaStreamSynchronize(stream) != cudaSuccess) return -1;
-  int lerr = {prefix}cuda_last_error(ctx);
-  return lerr;
-}}
-
-}}  // extern "C"
-"""
+    """Append the shared canonical CUDA model.h + in-process JIT C ABI shim."""
+    return emit_cuda_model_abi_shim(prefix, include_jit_aliases=True)
 
 
 _NUMPY_DTYPES: dict[str, np.dtype[typing.Any]] = {
@@ -2655,11 +1991,11 @@ def _compile_cuda_so(
 
 
 def compile_and_load(
-    program: Program,
+    program: Program | DynamicProgramLike,
     *,
     backend: typing.Literal["cpu", "cuda"] = "cpu",
     dynamic_axes: Mapping[str, Mapping[int, DynamicAxisSpec]] | None = None,
-    symbol_order: Sequence[str] = (),
+    symbol_order: Sequence[str] | None = None,
     weight_feeds: Mapping[str, typing.Any] | None = None,
     index_target_symbols: Mapping[str, str] | None = None,
     target: str = "sm_80",
@@ -2675,7 +2011,18 @@ def compile_and_load(
     min_cut_tier2_bpu: int = DEFAULT_MIN_CUT_TIER2_BPU,
     enable_csr_edge_fusion: bool = True,
 ) -> CompiledDynamicProgram:
-    """Compile a TensorIR ``Program`` to a cached native CPU or CUDA library and load it."""
+    """Compile a TensorIR ``Program`` or ``DynamicProgramLike`` to a cached native CPU or CUDA library and load it."""
+    if not isinstance(program, Program):
+        if dynamic_axes is None:
+            dynamic_axes = program.dynamic_axes
+        if symbol_order is None:
+            symbol_order = program.symbol_order
+        if weight_feeds is None:
+            weight_feeds = program.weight_feeds
+        if index_target_symbols is None:
+            index_target_symbols = program.index_target_symbols
+        program = program.program
+    resolved_sym_order = tuple(symbol_order or ())
     if backend not in ("cpu", "cuda"):
         raise ValueError(f"compile_and_load supports 'cpu' or 'cuda', got {backend!r}")
     if workspace_budget_remat and backend != "cuda":
@@ -2729,7 +2076,7 @@ def compile_and_load(
         budgeted = compile_dynamic_cuda_budgeted(
             program,
             dynamic_axes=dynamic_axes,
-            symbol_order=symbol_order,
+            symbol_order=resolved_sym_order,
             weight_feeds=filtered_weights,
             index_target_symbols=index_target_symbols,
             target=target,
@@ -2764,7 +2111,7 @@ def compile_and_load(
                 prefix=prefix,
                 manifest=v_bundle.manifest,
                 weights_blob=v_bundle.weights_blob,
-                symbol_order=tuple(symbol_order),
+                symbol_order=resolved_sym_order,
             )
         base_rt = variant_runtimes["baseline"]
         return CompiledDynamicProgram(
@@ -2778,7 +2125,7 @@ def compile_and_load(
             input_specs=input_specs,
             output_specs=output_specs,
             dynamic_axes=norm_dyn_axes,
-            symbol_order=tuple(symbol_order),
+            symbol_order=resolved_sym_order,
             variant_runtimes=variant_runtimes,
             deduplicated=budgeted.deduplicated,
             dedup_reason=budgeted.dedup_reason,
@@ -2790,7 +2137,7 @@ def compile_and_load(
         program,
         backend=backend,
         dynamic_axes=dynamic_axes,
-        symbol_order=symbol_order,
+        symbol_order=resolved_sym_order,
         weight_feeds=filtered_weights,
         index_target_symbols=index_target_symbols,
         target=target,
@@ -2905,12 +2252,176 @@ def compile_and_load(
         input_specs=input_specs,
         output_specs=output_specs,
         dynamic_axes=norm_dyn_axes,
-        symbol_order=tuple(symbol_order),
+        symbol_order=resolved_sym_order,
         default_workspace_budget_bytes=workspace_budget_bytes,
+    )
+
+
+def _reconstruct_specs_from_manifest(
+    manifest: Mapping[str, typing.Any],
+) -> tuple[
+    dict[str, tuple[tuple[int, ...], str]],
+    dict[str, tuple[tuple[int, ...], str]],
+    dict[str, dict[int, tuple[str, int]]],
+    tuple[str, ...],
+]:
+    """Reconstruct runtime input/output specs and dynamic axis maps from an export manifest."""
+    sym_order = tuple(
+        str(s) for s in (manifest.get("symbol_order") or manifest.get("symbols") or ())
+    )
+    trace_extents: dict[str, int] = {
+        str(k): int(v) for k, v in (manifest.get("trace_extents") or {}).items()
+    }
+
+    def _parse_sym_shape(
+        sym_shape: Sequence[typing.Any],
+    ) -> tuple[tuple[int, ...], dict[int, tuple[str, int]]]:
+        shape: list[int] = []
+        dyn_map: dict[int, tuple[str, int]] = {}
+        for ax, dim in enumerate(sym_shape):
+            if isinstance(dim, int):
+                shape.append(int(dim))
+            elif isinstance(dim, str):
+                sym, factor = _parse_dynamic_axis_spec(dim)
+                dyn_map[ax] = (sym, factor)
+                shape.append(max(1, trace_extents.get(sym, 1) * factor))
+            elif isinstance(dim, Mapping):
+                sym_val = dim.get("symbol")
+                factor_val = int(dim.get("factor", 1))
+                if sym_val is None:
+                    shape.append(factor_val)
+                else:
+                    sym_s = str(sym_val)
+                    dyn_map[ax] = (sym_s, factor_val)
+                    shape.append(max(1, trace_extents.get(sym_s, 1) * factor_val))
+            else:
+                raise ValueError(f"Unsupported manifest sym_shape entry: {dim!r}")
+        return tuple(shape), dyn_map
+
+    input_specs: dict[str, tuple[tuple[int, ...], str]] = {}
+    dyn_axes: dict[str, dict[int, tuple[str, int]]] = {}
+    for name, meta in (manifest.get("dynamic_inputs") or {}).items():
+        shp, dmap = _parse_sym_shape(meta.get("sym_shape", ()))
+        input_specs[str(name)] = (shp, str(meta["dtype"]))
+        if dmap:
+            dyn_axes[str(name)] = dmap
+
+    output_specs: dict[str, tuple[tuple[int, ...], str]] = {}
+    for name, meta in (manifest.get("outputs") or {}).items():
+        shp, _ = _parse_sym_shape(meta.get("sym_shape", ()))
+        output_specs[str(name)] = (shp, str(meta["dtype"]))
+
+    return input_specs, output_specs, dyn_axes, sym_order
+
+
+def load_exported_program(
+    artifact_or_path: ExportArtifact | str | Path,
+    *,
+    device: typing.Literal["auto", "cpu", "cuda"] = "auto",
+) -> CompiledDynamicProgram:
+    """Reload a standalone exported ``cpu``, ``cuda``, or ``universal`` bundle with zero compiler.
+
+    Accepts an :class:`~generative_compiler.tensor.export.ExportArtifact`, a
+    ``<name>.manifest.json`` file, a ``<name>.so`` file, or an export directory
+    containing a single ``*.manifest.json``.
+    """
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError(
+            f"load_exported_program device must be 'auto', 'cpu', or 'cuda', got {device!r}"
+        )
+
+    manifest_path: Path
+    out_dir: Path
+    manifest: dict[str, typing.Any]
+    if isinstance(artifact_or_path, (str, Path)):
+        p = Path(artifact_or_path)
+        if p.is_dir():
+            candidates = sorted(p.glob("*.manifest.json"))
+            if len(candidates) != 1:
+                raise FileNotFoundError(
+                    f"Expected exactly one '*.manifest.json' in {p}, found {len(candidates)}"
+                )
+            manifest_path = candidates[0]
+            out_dir = p
+        elif p.suffix == ".so":
+            manifest_path = p.with_suffix(".manifest.json")
+            out_dir = p.parent
+        else:
+            manifest_path = p
+            out_dir = p.parent
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Export manifest not found: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    else:
+        manifest_path = Path(artifact_or_path.manifest_path)
+        out_dir = Path(artifact_or_path.out_dir)
+        manifest = dict(artifact_or_path.manifest)
+
+    targets = [str(t) for t in manifest.get("targets", ())]
+    if not any(t in ("cpu", "cuda", "universal") for t in targets):
+        raise ValueError(
+            f"Export artifact targets {targets!r} do not include a loadable native shared library"
+        )
+    if device == "cpu" and "cuda" in targets and "universal" not in targets:
+        raise ValueError(
+            "Cannot load a CUDA-only export artifact with device='cpu'; export with target='cpu' or 'universal'."
+        )
+    if device == "cuda" and "cpu" in targets and "universal" not in targets:
+        raise ValueError(
+            "Cannot load a CPU-only export artifact with device='cuda'; export with target='cuda' or 'universal'."
+        )
+
+    so_name = manifest.get("so_file")
+    if not so_name:
+        raise FileNotFoundError(
+            f"Export manifest {manifest_path} has no compiled shared library ('so_file'); "
+            "was it exported with emit_only=True?"
+        )
+    so_path = out_dir / str(so_name)
+    if not so_path.is_file():
+        raise FileNotFoundError(f"Exported shared library not found: {so_path}")
+
+    # Load serialized weights (single file or sharded weights-*.bin).
+    weights_blob = b""
+    weights_meta = manifest.get("weights")
+    if isinstance(weights_meta, Mapping) and weights_meta.get("shards"):
+        chunks = [
+            (out_dir / str(sh["file"])).read_bytes() for sh in weights_meta["shards"]
+        ]
+        weights_blob = b"".join(chunks)
+    elif manifest.get("weights_file"):
+        weights_blob = (out_dir / str(manifest["weights_file"])).read_bytes()
+
+    prefix = str(manifest.get("prefix", "gqc_"))
+    input_specs, output_specs, dyn_axes, sym_order = _reconstruct_specs_from_manifest(
+        manifest
+    )
+    lib = _load_cdll(so_path)
+    if not hasattr(lib, f"{prefix}model_create"):
+        raise RuntimeError(
+            f"Shared library {so_path} does not export canonical '{prefix}model_create' ABI "
+            "(was it exported with a bridge using exclusive_exports=True?)."
+        )
+    # Canonical model.h exports identical `<prefix>model_*` symbols across CPU,
+    # CUDA, and Universal targets so host execution binds cleanly through one path.
+    prog_hash = str(manifest.get("so_sha256") or manifest.get("name") or so_path.name)
+    return CompiledDynamicProgram(
+        backend="cpu",
+        lib=lib,
+        so_path=so_path,
+        prefix=prefix,
+        manifest=manifest,
+        weights_blob=weights_blob,
+        program_hash=prog_hash,
+        input_specs=input_specs,
+        output_specs=output_specs,
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
     )
 
 
 __all__ = [
     "CompiledDynamicProgram",
     "compile_and_load",
+    "load_exported_program",
 ]
