@@ -4806,7 +4806,7 @@ def emit_cuda_resident_dynamic_source(
                             and reg_t.sym_name == str_sym
                             and s_str < reg_t.steps[0]
                             and s_str not in reg_t.remat_steps
-                            and not any(x in inline_mma_absorbed for x in reg_t.steps)
+                            and not any(x in inline_gemm_absorbed for x in reg_t.steps)
                         ):
                             # Keep L2-chunkable leading-sym regions leading-sym.
                             str_nonlead = _nonlead_sym_layout(
@@ -4910,7 +4910,7 @@ def emit_cuda_resident_dynamic_source(
                     if (
                         reg_a.is_vec_ew
                         or reg_a.sym_name != str_sym
-                        or any(x in inline_mma_absorbed for x in reg_a.steps)
+                        or any(x in inline_gemm_absorbed for x in reg_a.steps)
                     ):
                         continue
                     if reg_a.steps[-1] < s_str <= reg_a.steps[-1] + 24:
@@ -5014,7 +5014,7 @@ def emit_cuda_resident_dynamic_source(
                 if (
                     reg_a.is_vec_ew
                     or not reg_a.external_outputs
-                    or any(x in inline_mma_absorbed for x in reg_a.steps)
+                    or any(x in inline_gemm_absorbed for x in reg_a.steps)
                 ):
                     continue
                 a_first = reg_a.steps[0]
@@ -5035,7 +5035,7 @@ def emit_cuda_resident_dynamic_source(
                         reg_b.is_vec_ew
                         or not reg_b.external_outputs
                         or reg_b.sym_name != reg_a.sym_name
-                        or any(x in inline_mma_absorbed for x in reg_b.steps)
+                        or any(x in inline_gemm_absorbed for x in reg_b.steps)
                     ):
                         continue
                     gap_ab = reg_b.steps[0] - a_last
