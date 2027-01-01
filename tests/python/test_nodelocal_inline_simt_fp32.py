@@ -258,6 +258,58 @@ def test_inline_simt_codegen_fusion_and_high_intensity_simt_sgemm_routing() -> N
     assert "cublasGemmEx(" in src
 
 
+def test_inline_simt_guarded_from_wide_sibling_merge_smem_overflow() -> None:
+    """Verify sibling/stranded NodeLocal merges never fold wide regions into an
+    inline-SIMT (BM=16) region and overflow ``shared_memory_per_block``.
+    """
+    import re
+
+    rng = np.random.default_rng(77)
+    tr = ArrayApiTracer()
+    x_shared = tr.register_input("x_shared", (16, 32), dtype="float32")
+    x_wide = tr.register_input("x_wide", (16, 512), dtype="float32")
+    w_small = tr.register_input("w_small", (32, 32), dtype="float32")
+
+    # Region A: small FP32 GEMM (32x32, rKN=1024) fused into BM=16 inline SIMT.
+    h_shared = tanh(add(x_shared.node, x_shared.node))
+    y_simt = tanh(einsum("ek,kn->en", h_shared, w_small.node))
+
+    # Region B: sibling wide NodeLocal region sharing x_shared + a 512-wide
+    # tensor so sibling merge would attempt to merge A and B if unguarded.
+    x_wide_h = tanh(add(x_wide.node, x_wide.node))
+    x_wide_r = tr.concat([x_shared] * 16, axis=1)
+    y_wide = multiply(x_wide_h, tanh(x_wide_r.node))
+
+    prog = Program({"y_simt": y_simt, "y_wide": y_wide})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x_shared": {0: "E"}, "x_wide": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={"w_small": rng.standard_normal((32, 32)).astype(np.float32)},
+        gemm_precision="fp32",
+        prefix="tism_",
+    )
+    src = bundle.cuda_source
+    assert "// inline SIMT FP32 step" in src
+
+    # Inspect every kernel that uses inline SIMT shared memory and verify total
+    # static SMEM stays strictly within ``TARGET_SM120.shared_memory_per_block``.
+    kernels = src.split("__global__ void ")
+    simt_kernels = [k for k in kernels[1:] if "sm_simt_w[" in k]
+    assert simt_kernels
+    for k_src in simt_kernels:
+        sm_bytes = 0
+        for m in re.finditer(r"__shared__\s+float\s+sm_all\[(\d+)\]\[(\d+)\]", k_src):
+            sm_bytes += int(m.group(1)) * int(m.group(2)) * 4
+        for m in re.finditer(r"__shared__\s+float\s+sm_simt_[wa]\[(\d+)\]", k_src):
+            sm_bytes += int(m.group(1)) * 4
+        assert sm_bytes <= TARGET_SM120.shared_memory_per_block, (
+            f"inline SIMT kernel exceeded static SMEM limit: {sm_bytes} > "
+            f"{TARGET_SM120.shared_memory_per_block}"
+        )
+
+
 @pytest.mark.gpu
 def test_inline_simt_and_grouped_simt_gpu_strict_fp32_parity(tmp_path: Path) -> None:
     """Compile and execute strict IEEE FP32 inline SIMT + cp.async SIMT SGEMM on real GPU."""
