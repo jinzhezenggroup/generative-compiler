@@ -205,6 +205,7 @@ class ReceiverCsrSpec:
     tile_e: int
     warps_per_blk: int
     min_ctas: int
+    has_non_scatter_edge_outputs: bool = False
 
     @property
     def primary_by_sc_step(self) -> dict[int, ReceiverScatterAccum]:
@@ -362,7 +363,6 @@ def match_receiver_csr_region(
     inline-MMA, no CSR-eligible primary map, or primary accumulator count
     exceeding ``budget.max_acc_regs``).
     """
-    _ = has_non_scatter_edge_outputs
     if has_inline_mma or node_w != 32 or not reg_scatters:
         return None
 
@@ -508,6 +508,7 @@ def match_receiver_csr_region(
         tile_e=budget.tile_e,
         warps_per_blk=warps_per_blk,
         min_ctas=min_ctas,
+        has_non_scatter_edge_outputs=bool(has_non_scatter_edge_outputs),
     )
 
 
@@ -880,15 +881,29 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
             else f"std::max<int64_t>({budget.min_exact_csr_nodes}LL, "
             f"static_cast<int64_t>(ctx->sm_count) * 2LL)"
         )
+        # External CSR bindings with dynamic active-edge filtering or aligned
+        # band gaps do not cover padded trailing/gap edges in ``[0, n_nodes)``.
+        # When the region also writes edge-axis outputs, skipping those padded
+        # indices leaves stale/aliased dynamic_arena bytes (including NaN bit
+        # patterns from prior evaluations) for downstream edge consumers.
+        # Scatter-only regions still fall back when ``d_row_counts != nullptr``
+        # because ``kExactCsr`` scans ``[row_ptr[r], row_ptr[r+1])`` without
+        # per-row counts.
+        ext_csr_incomplete_cond = (
+            "(ctx->csr.row_ptr_is_dynamic != 0 || ctx->csr.d_row_counts != nullptr)"
+            if spec.has_non_scatter_edge_outputs
+            else "(ctx->csr.d_row_counts != nullptr)"
+        )
         full_launch_stmt = f"""  {{
     const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
     const int64_t n_dst = ctx->sym_extents[{spec.primary_dst_sid}];
+    const int32_t n_csr_nodes = static_cast<int32_t>(n_dst);
+    const bool has_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_csr_nodes);
+    const bool ext_csr_incomplete = has_ext_csr && {ext_csr_incomplete_cond};
     if (n_nodes <= 0) {{
 {all_zero_stmt}
-    }} else if (n_dst >= {min_exact_nodes_cond} && n_nodes <= n_dst * {budget.max_exact_csr_avg_deg}LL) {{
+    }} else if (n_dst >= {min_exact_nodes_cond} && n_nodes <= n_dst * {budget.max_exact_csr_avg_deg}LL && !ext_csr_incomplete) {{
 {sec_zero_stmt}
-      const int32_t n_csr_nodes = static_cast<int32_t>(n_dst);
-      const bool has_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_csr_nodes);
       const int32_t* d_rptr_csr = has_ext_csr
           ? ctx->csr.d_row_ptr
           : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);
