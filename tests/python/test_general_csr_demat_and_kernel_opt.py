@@ -2476,9 +2476,14 @@ def test_tile_cross_gemm_simt_strict_fp32_and_allowed_syms() -> None:
     # E-axis split-gate MLP uses strict FP32 TileCrossGemmSIMT (1 kernel).
     assert "tile_gemm2_simt_r0" in src
     assert "fmaf(" in src
-    # N-axis MLP is excluded by allowed_syms and stays on cuBLAS SGEMM.
+    # N-axis MLP is excluded by allowed_syms and routes to standalone SIMT SGEMM / cuBLAS.
     assert "tile_gemm2_simt_r1" not in src
-    assert "cublasSgemm" in src or "cublasGemmEx" in src
+    assert (
+        "static_simt_fp32<" in src
+        or "run_grouped_simt_fp32<" in src
+        or "cublasSgemm" in src
+        or "cublasGemmEx" in src
+    )
 
 
 def test_tile_cross_gemm_external_load_cse_bf16_and_fp32() -> None:
@@ -2700,10 +2705,10 @@ def test_run_grouped_simt_fp32_and_wide_bcast_a_codegen() -> None:
     assert budget.select_config(
         k_dim=64, n_dim=64, n_runs=3, lda_row=64, ldc_row=64
     ) == (64, 64, 128, 64, True)
-    # N = 256 aligned -> small (64, 64), large (128, 128)
+    # N = 256 aligned -> small (64, 64), large zero-spill (128, 64)
     assert budget.select_config(
         k_dim=96, n_dim=256, n_runs=4, lda_row=96, ldc_row=256
-    ) == (64, 64, 128, 128, True)
+    ) == (64, 64, 128, 64, True)
     # Unaligned col offset sets aligned4=False cleanly
     cfg_unalg = budget.select_config(
         k_dim=64, n_dim=64, n_runs=1, lda_row=128, ldc_row=128, sub_b=2, a_col_offset=2
@@ -2781,7 +2786,7 @@ def test_run_grouped_simt_fp32_and_wide_bcast_a_codegen() -> None:
         gemm_precision="fp32",
         target="sm_120",
     )
-    assert "run_grouped_simt_fp32<" in bun_sl.cuda_source
+    assert "static_simt_fp32<" in bun_sl.cuda_source
     assert ", 2><<<" in bun_sl.cuda_source
     assert "cublasGemmStridedBatchedEx(" not in bun_sl.cuda_source
 
@@ -2916,9 +2921,10 @@ def test_wide_static_support_9col_nt_uniform_const_and_gcd_chunking() -> None:
     assert "red_acc" not in bun_uc.cuda_source
     assert "0x1.0000000000000p+2f" in bun_uc.cuda_source
 
-    # (3) run_grouped_simt_fp32 launch bounds reserve 3 CTAs/SM for kBM == 128.
+    # (3) run_grouped_simt_fp32 / static_simt_fp32 launch bounds reserve zero-spill
+    #     2 CTAs/SM for kBM == 128 and 3 CTAs/SM for 64x64.
     src_rgg = emit_run_grouped_simt_fp32_helpers(prefix="trgg_")
-    assert "(kBN == 128 ? 2 : (kBM == 128 ? 3 : 4))" in src_rgg
+    assert "(kBM == 128 ? 2 : (kBN == 64 ? 3 : 4))" in src_rgg
 
 
 def test_training_dag_splitk_prologue_prefetch_and_concat_merge() -> None:
