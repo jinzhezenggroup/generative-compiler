@@ -1041,15 +1041,6 @@ def plan_cuda(
             and precision_values[program_names[node]].compute_dtype
             != precision_values[program_names[node]].accumulation_dtype
         )
-    if schedule.layouts and any(
-        n.spec.dtype in ("float32", "float64") and n.spec.dtype != "float64"
-        for n, _ in nodes
-    ):
-        raise ValueError("producer layout optimization is qualified only for float64")
-    if schedule.inplace_donation and schedule.layouts:
-        raise ValueError(
-            "in-place donation is not yet qualified with producer layout optimization"
-        )
     if any(n.op in TRANSCENDENTALS for n, _ in nodes) and len(nodes) > INT_MAX // 2:
         raise ValueError("too many steps for transcendental domain diagnostics")
     for node, _ in nodes:
@@ -1435,89 +1426,111 @@ def plan_cuda(
 
         # Pass 1: resolve legal in-place donations and build lifetime intervals
         # for every materialized step (merging donation chains into one span).
-        donated_from_by_step: list[int | None] = [None] * len(nodes)
-        donated_to: dict[int, int] = {}
-        available_donors: dict[int, int] = {}
-        aligned_sizes: list[int] = [0] * len(nodes)
-        for i, (node, _operands) in enumerate(nodes):
-            if virtual[i]:
-                continue
-            size = aligned(node.spec.size * node.spec.itemsize)
-            aligned_sizes[i] = size
-            if schedule.inplace_donation and size and node.op in ELEMENTWISE:
-                # A materialized leaf is alias-safe for in-place donation
-                # when every path from step i to that leaf stays inside
-                # flat-index ELEMENTWISE ops (never crossing transpose,
-                # slice, broadcast, reshape, gather, concat, or reductions).
-                # Because ELEMENTWISE virtual nodes are not in storage_views,
-                # every such leaf is also directly in op.reads for
-                # storage_analysis().
-                for child in flat_reads[i]:
-                    if child in nonflat_reads[i]:
-                        continue
-                    child_node = nodes[child][0]
-                    if (
-                        child in available_donors
-                        and child not in pinned
-                        and last[child] == i
-                        and child_node.spec.shape == node.spec.shape
-                        and child_node.spec.dtype == node.spec.dtype
-                        and available_donors[child] == size
-                        and (
-                            donation_phase_by_step is None
-                            or step_is_dynamic is None
-                            or (not step_is_dynamic[i])
-                            or donation_phase_by_step[child]
-                            == donation_phase_by_step[i]
+        def _pack_arena_for_layouts(
+            step_layouts: tuple[DenseLayout | None, ...] | None,
+        ) -> tuple[
+            list[int | None],
+            dict[int, int],
+            int,
+            list[ArenaInterval[int]],
+            dict[int, list[int]],
+        ]:
+            donated_from_local: list[int | None] = [None] * len(nodes)
+            donated_to_local: dict[int, int] = {}
+            available_donors_local: dict[int, int] = {}
+            aligned_sizes_local: list[int] = [0] * len(nodes)
+            for idx_s, (nd_s, _ops_s) in enumerate(nodes):
+                if virtual[idx_s]:
+                    continue
+                sz_s = aligned(nd_s.spec.size * nd_s.spec.itemsize)
+                aligned_sizes_local[idx_s] = sz_s
+                if schedule.inplace_donation and sz_s and nd_s.op in ELEMENTWISE:
+                    # A materialized leaf is alias-safe for in-place donation
+                    # when every path from step idx_s to that leaf stays inside
+                    # flat-index ELEMENTWISE ops, preserves identical physical
+                    # layout (when producer layout selection is active), and
+                    # never crosses macro-tile phases.
+                    for ch_s in flat_reads[idx_s]:
+                        if ch_s in nonflat_reads[idx_s]:
+                            continue
+                        ch_node = nodes[ch_s][0]
+                        layouts_match = (
+                            step_layouts is None
+                            or step_layouts[ch_s] == step_layouts[idx_s]
                         )
-                    ):
-                        donated_from_by_step[i] = child
-                        donated_to[child] = i
-                        available_donors.pop(child)
-                        break
-            if size:
-                available_donors[i] = size
+                        if (
+                            ch_s in available_donors_local
+                            and ch_s not in pinned
+                            and last[ch_s] == idx_s
+                            and ch_node.spec.shape == nd_s.spec.shape
+                            and ch_node.spec.dtype == nd_s.spec.dtype
+                            and available_donors_local[ch_s] == sz_s
+                            and layouts_match
+                            and (
+                                donation_phase_by_step is None
+                                or step_is_dynamic is None
+                                or (not step_is_dynamic[idx_s])
+                                or donation_phase_by_step[ch_s]
+                                == donation_phase_by_step[idx_s]
+                            )
+                        ):
+                            donated_from_local[idx_s] = ch_s
+                            donated_to_local[ch_s] = idx_s
+                            available_donors_local.pop(ch_s)
+                            break
+                if sz_s:
+                    available_donors_local[idx_s] = sz_s
 
-        non_roots = set(donated_to.values())
-        chain_members: dict[int, list[int]] = {}
-        intervals: list[ArenaInterval[int]] = []
-        for i in range(len(nodes)):
-            if virtual[i] or i in non_roots:
-                continue
-            size = aligned_sizes[i]
-            if size == 0:
-                continue
-            members = [i]
-            cur = i
-            chain_last = last[i]
-            while cur in donated_to:
-                cur = donated_to[cur]
-                members.append(cur)
-                chain_last = max(chain_last, last[cur])
-            chain_members[i] = members
-            intervals.append(
-                ArenaInterval(
-                    key=i,
-                    aligned_bytes=size,
-                    first_phase=i,
-                    last_phase=chain_last,
+            non_roots_local = set(donated_to_local.values())
+            chain_members_local: dict[int, list[int]] = {}
+            intervals_local: list[ArenaInterval[int]] = []
+            for idx_s in range(len(nodes)):
+                if virtual[idx_s] or idx_s in non_roots_local:
+                    continue
+                sz_s = aligned_sizes_local[idx_s]
+                if sz_s == 0:
+                    continue
+                members_s = [idx_s]
+                cur_s = idx_s
+                chain_last_s = last[idx_s]
+                while cur_s in donated_to_local:
+                    cur_s = donated_to_local[cur_s]
+                    members_s.append(cur_s)
+                    chain_last_s = max(chain_last_s, last[cur_s])
+                chain_members_local[idx_s] = members_s
+                intervals_local.append(
+                    ArenaInterval(
+                        key=idx_s,
+                        aligned_bytes=sz_s,
+                        first_phase=idx_s,
+                        last_phase=chain_last_s,
+                    )
                 )
+
+            packed_local = pack_arena_intervals(
+                intervals_local, alignment=ALIGNMENT, base_offset=table_capacity
+            )
+            offsets_local: dict[int, int] = {}
+            for idx_s in range(len(nodes)):
+                if virtual[idx_s]:
+                    offsets_local[idx_s] = -1
+                elif aligned_sizes_local[idx_s] == 0:
+                    offsets_local[idx_s] = table_capacity
+            for root_s, members_s in chain_members_local.items():
+                chosen_s = packed_local.offsets[root_s]
+                for member_s in members_s:
+                    offsets_local[member_s] = chosen_s
+            return (
+                donated_from_local,
+                offsets_local,
+                packed_local.total_bytes,
+                intervals_local,
+                chain_members_local,
             )
 
-        packed = pack_arena_intervals(
-            intervals, alignment=ALIGNMENT, base_offset=table_capacity
+        donated_from_by_step, offsets, capacity, intervals, chain_members = (
+            _pack_arena_for_layouts(None)
         )
-        capacity = packed.total_bytes
-        offsets: dict[int, int] = {}
-        for i in range(len(nodes)):
-            if virtual[i]:
-                offsets[i] = -1
-            elif aligned_sizes[i] == 0:
-                offsets[i] = table_capacity
-        for root, members in chain_members.items():
-            chosen = packed.offsets[root]
-            for member in members:
-                offsets[member] = chosen
 
         steps, flops, traffic = [], 0, 0
         for i, (node, operands) in enumerate(nodes):
@@ -1608,10 +1621,40 @@ def plan_cuda(
                 alignment=ALIGNMENT,
                 disabled_gemm=disabled_gemm_steps,
             )
-            steps = [
-                replace(s, layout=layouts[i], gemm=kinds[i])
-                for i, s in enumerate(steps)
-            ]
+            if selected.inplace_donation and layout_decision.changed_steps:
+                # Re-verify in-place donations against final physical layouts so
+                # elementwise steps never alias across mismatched permutations.
+                (
+                    donated_from_by_step,
+                    offsets,
+                    capacity,
+                    intervals,
+                    chain_members,
+                ) = _pack_arena_for_layouts(layouts)
+                fixed = checked_size(
+                    capacity
+                    + host
+                    + active_library_bytes
+                    + active_provider_bytes
+                    + aligned(reservations.total)
+                    + ALIGNMENT,
+                    "fixed tensor bytes",
+                )
+                steps = [
+                    replace(
+                        s,
+                        offset=offsets[i],
+                        layout=layouts[i],
+                        gemm=kinds[i],
+                        donated_from=donated_from_by_step[i],
+                    )
+                    for i, s in enumerate(steps)
+                ]
+            else:
+                steps = [
+                    replace(s, layout=layouts[i], gemm=kinds[i])
+                    for i, s in enumerate(steps)
+                ]
             panel = aligned(
                 max(
                     (

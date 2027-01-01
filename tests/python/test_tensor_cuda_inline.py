@@ -261,3 +261,20 @@ def test_inline_cuda_preserves_bound_expression_precedence(
         [str(executable)], text=True, capture_output=True, check=True
     )
     assert float(result.stdout) == expected
+
+
+def test_lower_inline_cuda_output_supports_float32() -> None:
+    """LOW004 lowers uniform FP32 scalar graphs with strict float literals."""
+    from fractions import Fraction
+
+    from generative_compiler.tensor import add, constant
+
+    spec_f32 = TensorSpec((), dtype="float32", role="input")
+    x = input_tensor("x", spec_f32)
+    half = constant(Fraction(1, 2), TensorSpec((), dtype="float32", role="constant"))
+    program = Program({"val": add(x, half, coefficients=(2, 1))})
+    lowered = lower_inline_cuda_output(program, output="val", bindings={"x": "rx"})
+    assert lowered.required_inputs == ("x",)
+    assert "0.0f" in lowered.expression
+    assert "2.0f" in lowered.expression
+    assert "(1.0f/2.0f)" in lowered.expression
