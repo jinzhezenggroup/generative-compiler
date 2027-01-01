@@ -26846,13 +26846,13 @@ __device__ __forceinline__ void {prefix}dynk_load4(const __half* __restrict__ p,
 {bf16_dynk_helpers}""",
         )
 
+    n_sid_ac = sym_ids.get(row_sym) if isinstance(row_sym, str) else None
+    e_sid_ac = sym_ids.get(edge_sym) if isinstance(edge_sym, str) else None
     if (
         uses_auto_csr
         and auto_csr_dst_idx_slot is not None
-        and row_sym is not None
-        and edge_sym is not None
-        and row_sym in sym_ids
-        and edge_sym in sym_ids
+        and n_sid_ac is not None
+        and e_sid_ac is not None
     ):
         kernel_defs.insert(
             0,
@@ -26961,9 +26961,6 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
 }}
 """,
         )
-        assert row_sym is not None and edge_sym is not None
-        n_sid_ac = sym_ids[row_sym]
-        e_sid_ac = sym_ids[edge_sym]
         auto_csr_scratch_code = f"""  if (next_extents[{n_sid_ac}] > 0) {{
     const size_t n_ac = static_cast<size_t>(next_extents[{n_sid_ac}]);
     if (n_ac > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(int32_t) - 1ULL) return -5;
