@@ -14,7 +14,13 @@ import typing
 from fractions import Fraction
 from math import isfinite
 
-from .ir import BINARY_TRANSCENDENTALS, TRANSCENDENTALS, Node
+from .ir import (
+    BINARY_TRANSCENDENTALS,
+    COMPARISONS,
+    LOGICAL_OPS,
+    TRANSCENDENTALS,
+    Node,
+)
 from .optimize import prepare_for_backend
 from .program import Program, _topological
 from .rational_power import emit_rational_power_statements
@@ -32,6 +38,17 @@ SCALAR_CPP_PRIMITIVES = frozenset(
         *BINARY_TRANSCENDENTALS,
     }
 )
+SCALAR_CPP_WHERE_PRIMITIVES = frozenset(
+    {*SCALAR_CPP_PRIMITIVES, *COMPARISONS, *LOGICAL_OPS, "where"}
+)
+_CPP_COMPARISON_OPS: dict[str, str] = {
+    "equal": "==",
+    "not_equal": "!=",
+    "greater": ">",
+    "greater_equal": ">=",
+    "less": "<",
+    "less_equal": "<=",
+}
 
 
 def _literal(pair: typing.Any) -> str:
@@ -414,6 +431,7 @@ def emit_scalar_cpp(
     prune_dead_locals: bool = False,
     rational_power_lowering: bool | None = None,
     fuse_sincos: bool = False,
+    allow_where: bool = False,
 ) -> str:
     """Lower a scalar Program to one inline C++ or CUDA device function.
 
@@ -489,12 +507,26 @@ def emit_scalar_cpp(
         else ("output_dependency" if output_dependency_order else "canonical")
     )
 
-    program = prepare_for_backend(program, "scalar")
+    program = prepare_for_backend(
+        program,
+        "scalar",
+        allow_scalar_boolean=allow_where,
+        allow_scalar_where=allow_where,
+    )
     function_name = _identifier(function_name, "function_name")
     nodes = program.live_nodes
-    if any(node.spec.shape != () or node.spec.dtype != "float64" for node in nodes):
+    allowed_dtypes = ("float64", "bool") if allow_where else ("float64",)
+    if any(
+        node.spec.shape != () or node.spec.dtype not in allowed_dtypes for node in nodes
+    ):
         raise ValueError("scalar C++ lowering requires scalar float64 values")
-    unsupported = sorted({node.op for node in nodes} - SCALAR_CPP_PRIMITIVES)
+    if any(
+        node.spec.dtype != "float64"
+        for node in (*program.outputs.values(), *(n for n in nodes if n.op == "input"))
+    ):
+        raise ValueError("scalar C++ inputs and outputs must be scalar float64 values")
+    allowed_ops = SCALAR_CPP_WHERE_PRIMITIVES if allow_where else SCALAR_CPP_PRIMITIVES
+    unsupported = sorted({node.op for node in nodes} - allowed_ops)
     if unsupported:
         raise ValueError(f"unsupported scalar C++ primitives: {unsupported}")
     if (
@@ -864,7 +896,7 @@ def emit_scalar_cpp(
     inlined_const_nodes: set[Node] = set()
     if inline_constants:
         for nd in nodes:
-            if nd.op == "constant":
+            if nd.op == "constant" and nd.spec.dtype == "float64":
                 inlined_const_nodes.add(nd)
 
     def ref(node: Node) -> str:
@@ -993,7 +1025,11 @@ def emit_scalar_cpp(
             values = attrs["values"]
             if len(values) != 1:
                 raise ValueError("scalar constant must contain exactly one value")
-            lines.append(f"  const {scalar_type} {name} = {literal(values[0])};")
+            if node.spec.dtype == "bool":
+                b_lit = "true" if bool(values[0]) else "false"
+                lines.append(f"  const bool {name} = {b_lit};")
+            else:
+                lines.append(f"  const {scalar_type} {name} = {literal(values[0])};")
             continue
         if node.op == "stop_gradient":
             lines.append(f"  const {scalar_type} {name} = {ref(node.inputs[0])};")
@@ -1291,6 +1327,32 @@ def emit_scalar_cpp(
                 f"{math_fn('atan2')}({ref(node.inputs[0])}, {ref(node.inputs[1])})"
             )
             lines.append(f"  const {scalar_type} {name} = {expression};")
+        elif node.op in _CPP_COMPARISON_OPS:
+            cmp_op = _CPP_COMPARISON_OPS[node.op]
+            lines.append(
+                f"  const bool {name} = ({ref(node.inputs[0])} {cmp_op} {ref(node.inputs[1])});"
+            )
+            continue
+        elif node.op == "logical_and":
+            lines.append(
+                f"  const bool {name} = ({ref(node.inputs[0])} && {ref(node.inputs[1])});"
+            )
+            continue
+        elif node.op == "logical_or":
+            lines.append(
+                f"  const bool {name} = ({ref(node.inputs[0])} || {ref(node.inputs[1])});"
+            )
+            continue
+        elif node.op == "logical_not":
+            lines.append(f"  const bool {name} = (!{ref(node.inputs[0])});")
+            continue
+        elif node.op == "where":
+            res_t = "bool" if node.spec.dtype == "bool" else scalar_type
+            lines.append(
+                f"  const {res_t} {name} = ({ref(node.inputs[0])} ? {ref(node.inputs[1])} : {ref(node.inputs[2])});"
+            )
+            if res_t == "bool":
+                continue
         else:
             raise AssertionError(node.op)
         if check_values:

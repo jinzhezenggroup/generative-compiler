@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import math
 import re
 import shutil
 import subprocess
@@ -12,6 +13,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from generative_compiler.tensor.ad_program import (
+    COTANGENT_PREFIX,
+    TANGENT_PREFIX,
+    linearize,
+    transpose_program,
+)
 from generative_compiler.tensor.indexed_kernel import (
     IndexedStencilSpec,
     compile_indexed_stencil_bundle,
@@ -19,23 +26,30 @@ from generative_compiler.tensor.indexed_kernel import (
     emit_indexed_stencil_header,
     emit_indexed_stencil_source,
 )
+from generative_compiler.tensor.interpreter import execute
 from generative_compiler.tensor.ir import (
     Node,
     add,
     atan2,
+    compare,
     constant,
     cos,
+    divide,
+    erf,
+    erfc,
     exp,
     input_tensor,
     multiply,
     sin,
+    where,
 )
 from generative_compiler.tensor.program import Program
-from generative_compiler.tensor.types import TensorSpec
+from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec
 
 
 def _c_f64(val: float | Fraction) -> Node:
-    return constant(val, TensorSpec((), dtype="float64", role="constant"))
+    exact = val if isinstance(val, (int, Fraction)) else Fraction.from_float(val)
+    return constant(exact, TensorSpec((), dtype="float64", role="constant"))
 
 
 def _pair_quadratic_spec(*, grad_sign: int = -1) -> IndexedStencilSpec:
@@ -934,3 +948,318 @@ def test_compiled_cuda_stencils_match_cpu_oracle_on_gpu(tmp_path: Path) -> None:
         cudart.cudaFree(d_h12)
         cudart.cudaFree(d_val)
         cudart.cudaFree(d_sym6)
+
+
+def test_erf_and_erfc_symbolic_ad_and_interpreter() -> None:
+    """Verify erf/erfc TensorIR interpreter, JVP, and VJP match central finite differences."""
+    x = input_tensor(
+        "x",
+        TensorSpec(
+            (Index("n", IndexSpace("N", "batch", 4)),),
+            dtype="float64",
+            role="input",
+            differentiable=True,
+        ),
+    )
+    prog = Program({"y_erf": erf(x), "y_erfc": erfc(x)})
+    xs = np.array([-1.7, -0.25, 0.0, 1.35], dtype=np.float64)
+    vals = execute(prog, {"x": xs}).outputs
+    np.testing.assert_allclose(
+        vals["y_erf"], np.array([math.erf(v) for v in xs]), atol=1e-14
+    )
+    np.testing.assert_allclose(
+        vals["y_erfc"], np.array([math.erfc(v) for v in xs]), atol=1e-14
+    )
+
+    # Check VJP + JVP against exact analytical derivative +/- (2/sqrt(pi)) * exp(-x^2)
+    cot = np.array([0.7, -1.2, 0.5, 1.9], dtype=np.float64)
+    exact_d = (2.0 / np.sqrt(np.pi)) * np.exp(-(xs * xs))
+    vjp_erf = transpose_program(prog, ("y_erf",), inputs=("x",))
+    vjp_erfc = transpose_program(prog, ("y_erfc",), inputs=("x",))
+    g_erf = execute(
+        vjp_erf.program, {"x": xs, f"{COTANGENT_PREFIX}y_erf": cot}
+    ).outputs[f"{COTANGENT_PREFIX}x"]
+    g_erfc = execute(
+        vjp_erfc.program, {"x": xs, f"{COTANGENT_PREFIX}y_erfc": cot}
+    ).outputs[f"{COTANGENT_PREFIX}x"]
+    np.testing.assert_allclose(g_erf, cot * exact_d, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(g_erfc, -cot * exact_d, rtol=1e-13, atol=1e-13)
+
+    jvp_prog = linearize(prog, ("x",))
+    jvp_out = execute(jvp_prog.program, {"x": xs, f"{TANGENT_PREFIX}x": cot}).outputs
+    np.testing.assert_allclose(
+        jvp_out[f"{TANGENT_PREFIX}y_erf"], cot * exact_d, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        jvp_out[f"{TANGENT_PREFIX}y_erfc"], -cot * exact_d, rtol=1e-13, atol=1e-13
+    )
+
+
+def _screened_erf_pair_spec() -> IndexedStencilSpec:
+    """Domain-agnostic screened pair potential using erf + vertex_attr_names + uniform_names."""
+    r = input_tensor(
+        "r", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    w_0 = input_tensor("w_0", TensorSpec((), dtype="float64", role="input"))
+    w_1 = input_tensor("w_1", TensorSpec((), dtype="float64", role="input"))
+    alpha = input_tensor("alpha", TensorSpec((), dtype="float64", role="input"))
+    scale = input_tensor("scale", TensorSpec((), dtype="float64", role="input"))
+
+    ww = multiply(scale, multiply(w_0, w_1))
+    ar = multiply(alpha, r)
+    ar2 = multiply(ar, ar)
+    # Cancellation-free small-argument polynomial for ar < 0.15; exact -ww * erf(ar) / r otherwise.
+    two_over_sqrt_pi = _c_f64(2.0 / math.sqrt(math.pi))
+    poly_e = add(
+        _c_f64(1.0),
+        multiply(
+            ar2,
+            add(
+                _c_f64(Fraction(-1, 3)),
+                multiply(
+                    ar2,
+                    add(
+                        _c_f64(Fraction(1, 10)),
+                        multiply(
+                            ar2,
+                            add(
+                                _c_f64(Fraction(-1, 42)),
+                                multiply(ar2, _c_f64(Fraction(1, 216))),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    val_small = multiply(
+        _c_f64(-1.0), multiply(ww, multiply(two_over_sqrt_pi, multiply(alpha, poly_e)))
+    )
+    val_large = multiply(_c_f64(-1.0), divide(multiply(ww, erf(ar)), r))
+    val = where(compare("less", ar, _c_f64(0.15)), val_small, val_large)
+    return IndexedStencilSpec(
+        name="screened_erf_pair",
+        geometry="pair_distance",
+        param_names=(),
+        vertex_attr_names=("w",),
+        uniform_names=("alpha", "scale"),
+        objective_program=Program({"value": val}),
+    )
+
+
+def _coord_graph_anisotropic_triplet_spec() -> IndexedStencilSpec:
+    """Arbitrary 3-vertex coordinate-graph stencil (pure AD over dx_1..dz_2, zero preset templates)."""
+    dx1 = input_tensor(
+        "dx_1", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dy1 = input_tensor(
+        "dy_1", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dz1 = input_tensor(
+        "dz_1", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dx2 = input_tensor(
+        "dx_2", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dy2 = input_tensor(
+        "dy_2", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    dz2 = input_tensor(
+        "dz_2", TensorSpec((), dtype="float64", role="input", differentiable=True)
+    )
+    k = input_tensor("k", TensorSpec((), dtype="float64", role="input"))
+    c0 = input_tensor("c0", TensorSpec((), dtype="float64", role="input"))
+    dot12 = add(add(multiply(dx1, dx2), multiply(dy1, dy2)), multiply(dz1, dz2))
+    diff = add(dot12, c0, coefficients=(1, -1))
+    val = multiply(_c_f64(Fraction(1, 2)), multiply(k, multiply(diff, diff)))
+    return IndexedStencilSpec(
+        name="coord_triplet_dot",
+        geometry="coord_graph",
+        coord_arity=3,
+        param_names=("k", "c0"),
+        objective_program=Program({"value": val}),
+    )
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="Requires g++")
+def test_coord_graph_vertex_attrs_uniforms_and_fp32_to_fp64_cpu(
+    tmp_path: Path,
+) -> None:
+    """Verify coord_graph AD, vertex_attr_names, uniform_names, and fp32_to_fp64 on CPU."""
+    specs = (_screened_erf_pair_spec(), _coord_graph_anisotropic_triplet_spec())
+    art = compile_indexed_stencil_bundle(
+        specs,
+        tmp_path,
+        target="cpp",
+        precisions=("fp64", "fp32_to_fp64", "fp32_accum_fp64"),
+        symbol_prefix="cg",
+    )
+    lib = ctypes.CDLL(str(art.so_path))
+
+    h6 = np.array([12.0, 12.0, 12.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    _, _, hinv6 = _lattice_h_and_inv(h6)
+    coords = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [1.04, 1.02, 1.01],  # small r -> tests small-ar polynomial branch!
+            [3.2, 2.1, 1.8],  # large r -> tests erf(ar)/r branch!
+            [4.1, 3.5, 2.4],
+        ],
+        dtype=np.float64,
+    )
+    weights = np.array([0.85, -0.42, -0.60, 0.35], dtype=np.float64)
+    pair_idx = np.array([[0, 1], [0, 2], [2, 3]], dtype=np.int32)
+    alpha = 0.32
+    scale = 14.3996
+
+    def eval_screened(
+        prec: str, x_arr: np.ndarray
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        fn = getattr(lib, f"cg_screened_erf_pair_{prec}")
+        is_f32_grad = prec == "fp32_accum_fp64"
+        g_dt = np.float32 if is_f32_grad else np.float64
+        g_ptr_t = ctypes.POINTER(ctypes.c_float if is_f32_grad else ctypes.c_double)
+        fn.argtypes = [
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_double,
+            ctypes.c_double,
+            g_ptr_t,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_void_p,
+        ]
+        fn.restype = ctypes.c_int
+        out_g = np.zeros_like(x_arr, dtype=g_dt)
+        out_v = np.zeros(1, dtype=np.float64)
+        out_s = np.zeros(6, dtype=np.float64)
+        rc = fn(
+            int(pair_idx.shape[0]),
+            h6.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            hinv6.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            7,
+            None,
+            pair_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            None,
+            x_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            weights.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            alpha,
+            scale,
+            out_g.ctypes.data_as(g_ptr_t),
+            out_v.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            out_s.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            None,
+        )
+        assert rc == 0
+        return float(out_v[0]), out_g.astype(np.float64), out_s
+
+    v64, g64, s64 = eval_screened("fp64", coords)
+    v32_64, g32_64, s32_64 = eval_screened("fp32_to_fp64", coords)
+    v32_32, g32_32, s32_32 = eval_screened("fp32_accum_fp64", coords)
+    np.testing.assert_allclose(v32_64, v64, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(g32_64, g64, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(s32_64, s64, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(v32_32, v64, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(g32_32, g64, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(s32_32, s64, rtol=1e-4, atol=1e-4)
+
+    # Central FD check on both small-ar (vertex 0,1) and large-ar (vertex 2,3)
+    eps = 1e-6
+    fd_g = np.zeros_like(coords)
+    for a in range(coords.shape[0]):
+        for c in range(3):
+            xp = coords.copy()
+            xm = coords.copy()
+            xp[a, c] += eps
+            xm[a, c] -= eps
+            fd_g[a, c] = -(
+                eval_screened("fp64", xp)[0] - eval_screened("fp64", xm)[0]
+            ) / (2.0 * eps)
+    np.testing.assert_allclose(g64, fd_g, rtol=1e-7, atol=1e-7)
+
+    # Verify coord_graph 3-vertex anisotropic stencil against FD + translation invariance + affine strain
+    tri_idx = np.array([[0, 1, 2], [1, 2, 3]], dtype=np.int32)
+    tri_params = np.array([[3.5, 0.4], [2.1, -0.3]], dtype=np.float64)
+    v_cg, g_cg, s_cg = _call_cpu_stencil(
+        lib,
+        "cg_coord_triplet_dot_fp64",
+        indices=tri_idx,
+        params=tri_params,
+        coords=coords,
+        h6=h6,
+        hinv6=hinv6,
+        periodic_mask=7,
+    )
+    assert np.isfinite(v_cg)
+    np.testing.assert_allclose(np.sum(g_cg, axis=0), 0.0, atol=1e-12)
+    fd_cg = np.zeros_like(coords)
+    for a in range(coords.shape[0]):
+        for c in range(3):
+            xp = coords.copy()
+            xm = coords.copy()
+            xp[a, c] += eps
+            xm[a, c] -= eps
+            vp, _, _ = _call_cpu_stencil(
+                lib,
+                "cg_coord_triplet_dot_fp64",
+                indices=tri_idx,
+                params=tri_params,
+                coords=xp,
+                h6=h6,
+                hinv6=hinv6,
+                periodic_mask=7,
+            )
+            vm, _, _ = _call_cpu_stencil(
+                lib,
+                "cg_coord_triplet_dot_fp64",
+                indices=tri_idx,
+                params=tri_params,
+                coords=xm,
+                h6=h6,
+                hinv6=hinv6,
+                periodic_mask=7,
+            )
+            fd_cg[a, c] = -(vp - vm) / (2.0 * eps)
+    np.testing.assert_allclose(g_cg, fd_cg, rtol=1e-7, atol=1e-7)
+
+    # Affine strain check for coord_graph stress tensor
+    strain_pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+    for comp, (i_ax, j_ax) in enumerate(strain_pairs):
+        d_mat = np.zeros((3, 3), dtype=np.float64)
+        if i_ax == j_ax:
+            d_mat[i_ax, i_ax] = 1.0
+        else:
+            d_mat[i_ax, j_ax] = 0.5
+            d_mat[j_ax, i_ax] = 0.5
+        e_p = np.eye(3) + eps * d_mat
+        e_m = np.eye(3) - eps * d_mat
+        vp, _, _ = _call_cpu_stencil(
+            lib,
+            "cg_coord_triplet_dot_fp64",
+            indices=tri_idx,
+            params=tri_params,
+            coords=coords @ e_p.T,
+            h6=None,
+            hinv6=None,
+            periodic_mask=0,
+        )
+        vm, _, _ = _call_cpu_stencil(
+            lib,
+            "cg_coord_triplet_dot_fp64",
+            indices=tri_idx,
+            params=tri_params,
+            coords=coords @ e_m.T,
+            h6=None,
+            hinv6=None,
+            periodic_mask=0,
+        )
+        np.testing.assert_allclose(
+            s_cg[comp], -(vp - vm) / (2.0 * eps), rtol=1e-7, atol=1e-7
+        )

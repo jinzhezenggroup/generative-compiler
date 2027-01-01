@@ -59,6 +59,8 @@ from .ir import (
     eigh_values,
     eigh_vectors,
     einsum,
+    erf,
+    erfc,
     exp,
     expm1,
     fft,
@@ -422,6 +424,22 @@ def _transcendental_partial(node: Node, weight: Node) -> Node:
         )
         slope = add(one, multiply(node, node), coefficients=(1, -1))
         return multiply(slope, weight)
+    if node.op in ("erf", "erfc"):
+        # d/dx erf(x) = (2/sqrt(pi)) * exp(-x^2); d/dx erfc(x) = -(2/sqrt(pi)) * exp(-x^2)
+        c_val = Fraction("1.12837916709551257390")
+        if node.op == "erfc":
+            c_val = -c_val
+        scalar_c = constant(
+            (c_val,),
+            TensorSpec((), dtype=node.spec.dtype, role="constant"),
+        )
+        pref = (
+            scalar_c
+            if not node.spec.indices
+            else broadcast(scalar_c, node.spec.indices, ())
+        )
+        neg_x2 = add(multiply(x, x), coefficients=(-1,))
+        return multiply(multiply(pref, exp(neg_x2)), weight)
     if node.op == "sqrt":
         # Keeps sqrt's primal check and rejects the singular derivative at zero.
         return divide(weight, add(node, coefficients=(2,)))
@@ -2029,7 +2047,18 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
         return multiply(*inputs)
     if node.op == "divide":
         return divide(*inputs)
-    if node.op in ("exp", "expm1", "log", "log1p", "sqrt", "sin", "cos", "tanh"):
+    if node.op in (
+        "exp",
+        "expm1",
+        "log",
+        "log1p",
+        "sqrt",
+        "sin",
+        "cos",
+        "tanh",
+        "erf",
+        "erfc",
+    ):
         return {
             "exp": exp,
             "expm1": expm1,
@@ -2039,6 +2068,8 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
             "sin": sin,
             "cos": cos,
             "tanh": tanh,
+            "erf": erf,
+            "erfc": erfc,
         }[node.op](*inputs)
     if node.op == "atan2":
         return atan2(*inputs)
