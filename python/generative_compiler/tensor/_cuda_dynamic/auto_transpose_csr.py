@@ -366,20 +366,11 @@ __global__ void __launch_bounds__(256) {prefix}tcsr_scatter_perm(
     for tm in tcsr_maps:
         k = tm.map_id
         idx_cty = "int64_t" if tm.idx_dtype == "int64" else "int32_t"
-        # When all sinks of this map have width < TCSR_CHUNKED_MIN_WIDTH, the
-        # E-chunked execution path stays on O(E) segmented/atomic scatter, so
-        # skip rebuilding transpose-CSR when `E > chunk_size` (0.000 ms overhead).
-        if (
-            chunk_size > 0
-            and tm.src_sid == chunk_sym_id
-            and tm.max_width < TCSR_CHUNKED_MIN_WIDTH
-        ):
-            build_cond = (
-                f"ctx->sym_extents[{tm.dst_sid}] > 0 && "
-                f"ctx->sym_extents[{tm.src_sid}] <= {chunk_size}LL"
-            )
-        else:
-            build_cond = f"ctx->sym_extents[{tm.dst_sid}] > 0"
+        # Always build transpose-CSR whenever the target axis is non-empty:
+        # unchunked scatter sinks of this map still execute `rscatter_tcsr`
+        # even when `E > chunk_size`, so skipping the build would leave
+        # `d_valid`/`d_row_ptr`/`d_perm` uninitialized in dynamic_arena.
+        build_cond = f"ctx->sym_extents[{tm.dst_sid}] > 0"
         eval_blocks.append(f"""    if ({build_cond}) {{
       const int32_t n_tc = static_cast<int32_t>(ctx->sym_extents[{tm.dst_sid}]);
       const int64_t e_tc = ctx->sym_extents[{tm.src_sid}];

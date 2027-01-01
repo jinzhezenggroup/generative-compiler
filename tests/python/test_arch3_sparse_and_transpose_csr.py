@@ -464,3 +464,54 @@ def test_component3_auto_transpose_csr_cuda_parity_and_invalidation(
         _ = typing.cast("object", est)
     finally:
         runner.close()
+
+
+def test_tcsr_builds_unconditionally_when_chunked_and_concat_cc_root_unique() -> None:
+    """Verify (1) tcsr build is never skipped for E > chunk_size and (2) unrolled concat uses unique cc_root names."""
+    from generative_compiler.tensor._cuda_dynamic.auto_transpose_csr import (
+        AutoTransposeCsrMap,
+        emit_auto_transpose_csr_infra,
+    )
+
+    tmap = AutoTransposeCsrMap(
+        map_id=0,
+        idx_step=0,
+        idx_slot=0,
+        idx_dtype="int64",
+        src_sym="E",
+        dst_sym="N",
+        src_sid=1,
+        dst_sid=0,
+        scatter_steps=frozenset({1, 2, 3}),
+        total_width=96,
+        max_width=32,
+    )
+    _, _, _, _, _, eval_build = emit_auto_transpose_csr_infra(
+        [tmap], prefix="t_", chunk_sym_id=1, chunk_size=4096
+    )
+    assert "<= 4096LL" not in eval_build
+    assert "if (ctx->sym_extents[0] > 0)" in eval_build
+
+    # Unrolled float4 vector step_gen over a concat must emit unique cc_root_<id> locals.
+    e_sp = IndexSpace("_array_extent_16", "matrix", 16)
+    c4 = IndexSpace("_array_extent_4", "matrix", 4)
+    a = tensor_ir.input_tensor(
+        "a",
+        TensorSpec((Index("e", e_sp), Index("c0", c4)), dtype="float32", role="input"),
+    )
+    b = tensor_ir.input_tensor(
+        "b",
+        TensorSpec((Index("e", e_sp), Index("c1", c4)), dtype="float32", role="input"),
+    )
+    cat = tensor_ir.concat(
+        (a, b), 1, Index("c8", IndexSpace("_array_extent_8", "matrix", 8))
+    )
+    prog = Program({"y": cat})
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes={"a": {0: "E"}, "b": {0: "E"}},
+        symbol_order=("E",),
+        target="sm_120",
+    )
+    assert "float cc_root =" not in bundle.cuda_source
