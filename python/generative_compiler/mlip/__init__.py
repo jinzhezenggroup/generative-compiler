@@ -4,17 +4,6 @@ for atomistic MLIPs and graph-structured scientific potentials.
 
 from __future__ import annotations
 
-from .amber_codegen import (
-    emit_gmd_bonded_header,
-    emit_gmd_cluster_nb_header,
-    emit_gmd_constraints_header,
-    emit_gmd_csr_nb_header,
-    emit_gmd_ewald_rat44_header,
-    emit_gmd_pme_header,
-    emit_gmd_water_nb_header,
-    generate_amber_cuda_headers,
-    render_amber_cuda_headers,
-)
 from .angular_factorization import (
     AngularFactorizationResult,
     TripletAngularMatch,
@@ -170,13 +159,6 @@ __all__ = [
     "detect_all_pairs_spatial_cutoff",
     "detect_o_nd2_triplet_angular",
     "emit_cluster_nonbonded_cuda",
-    "emit_gmd_bonded_header",
-    "emit_gmd_cluster_nb_header",
-    "emit_gmd_constraints_header",
-    "emit_gmd_csr_nb_header",
-    "emit_gmd_ewald_rat44_header",
-    "emit_gmd_pme_header",
-    "emit_gmd_water_nb_header",
     "export_mlip_cpu",
     "export_mlip_universal",
     "export_native_mlip_training_artifact",
@@ -185,7 +167,6 @@ __all__ = [
     "fit_certified_rational_1d",
     "fit_hermite_cubic_table",
     "fold_static_weight_subgraphs",
-    "generate_amber_cuda_headers",
     "lammps_abi_bridge",
     "lower_all_pairs_o_n2_to_o_n",
     "lower_singularity_surrogate",
@@ -194,7 +175,6 @@ __all__ = [
     "pack_csr_neighbors",
     "plan_cluster_nonbonded",
     "plan_dual_cutoff_programs",
-    "render_amber_cuda_headers",
     "select_surrogate_strategy",
     "synthesize_mixed_precision_plan",
     "tabulate_radial_mlp_program",
