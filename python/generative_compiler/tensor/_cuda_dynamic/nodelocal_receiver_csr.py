@@ -82,6 +82,7 @@ class ReceiverCsrBudget:
     max_hoist_regs: int
     tile_e: int
     min_exact_csr_nodes: int
+    min_exact_csr_nodes_mixed: int
     max_exact_csr_avg_deg: int
     smem_per_sm: int
     smem_per_block: int
@@ -103,15 +104,19 @@ class ReceiverCsrBudget:
         regs_per_thread_at_32w = regs_sm // (32 * 32)
         max_acc_regs = min(12, max(4, regs_per_thread_at_32w - 52))
         max_hoist_regs = min(4, max(2, max_acc_regs // 3))
-        # Exact 1-warp-per-row CSR needs >= 2 warps/SM to avoid under-occupancy
-        # and bounded average degree to avoid tail imbalance on skewed rows.
+        # Exact 1-warp-per-row CSR needs >= 2 warps/SM for pure primary-map
+        # sinks, and >= 16 warps/SM for mixed-map sinks whose secondary maps
+        # issue unsorted global atomicAdd calls needing high warp concurrency
+        # to hide L2/HBM atomic latency.
         min_exact_csr_nodes = max(128, 2 * sm_count)
+        min_exact_csr_nodes_mixed = max(min_exact_csr_nodes, 16 * sm_count)
         return cls(
             sm_count=sm_count,
             max_acc_regs=max_acc_regs,
             max_hoist_regs=max_hoist_regs,
             tile_e=16,
             min_exact_csr_nodes=min_exact_csr_nodes,
+            min_exact_csr_nodes_mixed=min_exact_csr_nodes_mixed,
             max_exact_csr_avg_deg=128,
             smem_per_sm=smem_sm,
             smem_per_block=smem_blk,
@@ -128,13 +133,32 @@ class ReceiverCsrBudget:
             return 4
         return 2
 
-    def min_ctas_per_sm(self, smem_f: int, warps_per_blk: int) -> int:
-        """Derive ``__launch_bounds__`` minBlocksPerMultiprocessor from target limits."""
+    def min_ctas_per_sm(
+        self,
+        smem_f: int,
+        warps_per_blk: int,
+        *,
+        reg_pressure_floats: int = 0,
+    ) -> int:
+        """Derive ``__launch_bounds__`` minBlocksPerMultiprocessor from target limits.
+
+        When promoted per-lane arrays plus scatter accumulators exceed the
+        16-float baseline register headroom, relax the per-thread register
+        ceiling proportionally (up to 96 regs/thread) so ``ptxas`` avoids
+        local-memory stack spills.
+        """
         threads = warps_per_blk * 32
         smem_blk_b = max(1, warps_per_blk * smem_f * 4)
         ctas_smem = self.smem_per_sm // smem_blk_b
-        ctas_64r = self.registers_per_sm // (64 * threads)
-        return max(2, min(self.max_blocks_per_sm, ctas_smem, ctas_64r))
+        extra_regs = (
+            0
+            if reg_pressure_floats <= 16
+            else min(32, ((reg_pressure_floats - 16 + 7) // 8) * 8)
+        )
+        target_regs = 64 + extra_regs
+        ctas_reg = self.registers_per_sm // (target_regs * threads)
+        min_floor = 2 if extra_regs == 0 else 1
+        return max(min_floor, min(self.max_blocks_per_sm, ctas_smem, ctas_reg))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -320,20 +344,24 @@ def match_receiver_csr_region(
     has_inline_mma: bool,
     has_non_scatter_edge_outputs: bool = False,
     auto_csr_dst_idx_slot: int | None,
+    preferred_csr_map_slot: int | None = None,
+    existing_reg_floats: int = 0,
     budget: ReceiverCsrBudget,
 ) -> ReceiverCsrSpec | None:
     """Match a scatter-epilogue ``NodeLocal`` region for receiver-centric lowering.
 
+    Supports single-map and mixed-map scatter epilogues (selecting the
+    CSR-eligible receiver map as ``primary_map`` while emitting direct
+    zero-sync ``atomicAdd`` on secondary maps) as well as regions that also
+    emit edge-local external outputs (written directly at ``node_i`` inside the
+    unified edge loop, which visits every edge in ``[0, E)`` exactly once).
+
     Returns ``None`` if the region does not qualify (e.g. non-warp-wide,
-    inline-MMA, writes external ``(E, W)`` HBM side outputs, or register
-    accumulator count exceeding ``budget.max_acc_regs``).
+    inline-MMA, no CSR-eligible primary map, or primary accumulator count
+    exceeding ``budget.max_acc_regs``).
     """
-    if (
-        has_inline_mma
-        or has_non_scatter_edge_outputs
-        or node_w != 32
-        or not reg_scatters
-    ):
+    _ = has_non_scatter_edge_outputs
+    if has_inline_mma or node_w != 32 or not reg_scatters:
         return None
 
     # Group scatter entries by (map_step, dst_sid).
@@ -348,14 +376,30 @@ def match_receiver_csr_region(
     if not by_map:
         return None
 
-    # Require a pure single-map receiver scatter sink: dual-map scatters
-    # (e.g. simultaneous sorted dst_idx + unsorted src_idx) must still issue
-    # per-edge unsorted atomics on the secondary map, so serializing kTileE
-    # edges per warp reduces atomic latency hiding without eliminating atomics.
-    if len(by_map) != 1:
-        return None
+    # Select the CSR-eligible primary receiver map. Prefer the active
+    # auto_csr_dst_idx_slot (or canonical receiver map slot) so mixed-map
+    # regions (e.g. sorted dst_idx + unsorted src_idx) accumulate the sorted
+    # primary map in warp registers with zero __syncthreads() while secondary
+    # maps emit direct atomicAdd. Never misclassify a single-map scatter
+    # targeting a known non-CSR secondary map as a receiver-CSR sink.
+    eff_csr_slot = (
+        auto_csr_dst_idx_slot
+        if auto_csr_dst_idx_slot is not None
+        else preferred_csr_map_slot
+    )
+    if len(by_map) == 1:
+        cand_key = next(iter(by_map))
+        if eff_csr_slot is not None and dyn_slot_id[cand_key[0]] != eff_csr_slot:
+            return None
+        primary_key = cand_key
+    else:
+        if eff_csr_slot is None:
+            return None
+        matched_keys = [k for k in by_map if dyn_slot_id[k[0]] == eff_csr_slot]
+        if len(matched_keys) != 1:
+            return None
+        primary_key = matched_keys[0]
 
-    primary_key = next(iter(by_map))
     primary_map_step, primary_dst_sid = primary_key
     primary_map_slot = dyn_slot_id[primary_map_step]
     primary_dst_sym = sym_order[primary_dst_sid]
@@ -380,6 +424,24 @@ def match_receiver_csr_region(
     )
     primary_sc_set = {p.sc_step for p in primary_scatters}
     secondary_scatters = tuple(e for e in reg_scatters if e[1] not in primary_sc_set)
+    # Mixed-map regions (unsorted secondary atomics) only win in receiver-centric
+    # edge-tile mode when primary accumulators + existing promoted registers fit
+    # comfortably within the 64-reg/thread full-occupancy budget (<= 2 acc regs,
+    # <= 12 total floats); wider mixed-map regions stay edge-parallel to preserve
+    # 4-CTA/SM occupancy and high warp concurrency for unsorted secondary atomics.
+    if secondary_scatters and (
+        total_acc_regs > 2 or (existing_reg_floats + total_acc_regs) > 12
+    ):
+        return None
+    # Pure primary-map regions with edge-local side outputs avoid unsorted
+    # secondary atomics, so they qualify whenever total register pressure stays
+    # within the 3-CTA/SM no-spill headroom (<= 28 floats).
+    if (
+        not secondary_scatters
+        and has_non_scatter_edge_outputs
+        and (existing_reg_floats + total_acc_regs) > 28
+    ):
+        return None
 
     # Reserve register headroom so hoisted gathers + scatter accumulators stay
     # comfortably within budget.max_acc_regs + budget.max_hoist_regs.
@@ -423,7 +485,13 @@ def match_receiver_csr_region(
         )
     )
     warps_per_blk = budget.choose_warps_per_blk(smem_f)
-    min_ctas = budget.min_ctas_per_sm(smem_f, warps_per_blk)
+    min_ctas = budget.min_ctas_per_sm(
+        smem_f,
+        warps_per_blk,
+        reg_pressure_floats=(
+            existing_reg_floats + total_acc_regs + len(hoisted_gathers)
+        ),
+    )
     return ReceiverCsrSpec(
         primary_map_step=primary_map_step,
         primary_map_slot=primary_map_slot,
@@ -746,10 +814,23 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
     threads = wpb * 32
 
     def _tile_dispatch_code(csr_valid_expr: str, ind: str) -> str:
-        """Emit saturation-aware kTileE in {4, 8, 16} dispatch for wide GPUs."""
+        """Emit saturation-aware kTileE dispatch for wide GPUs.
+
+        When ``secondary_scatters`` is non-empty, each edge still issues
+        unsorted global ``atomicAdd`` calls on secondary maps, so cap ``kTileE``
+        at 4 to preserve 4x higher warp concurrency for atomic latency hiding
+        while still achieving 4x register-accumulated atomic reduction on the
+        primary map with zero ``__syncthreads()``.
+        """
         tpb16 = 16 * wpb
         tpb8 = 8 * wpb
         tpb4 = 4 * wpb
+        if spec.secondary_scatters:
+            return (
+                f"{ind}const int blocks = static_cast<int>((n_nodes + {tpb4 - 1}LL) / {tpb4}LL);\n"
+                f"{ind}{kname}<false, 4, {wpb}><<<blocks, {threads}, 0, stream>>>("
+                f"n_nodes, nullptr, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});"
+            )
         return (
             f"{ind}const int64_t _rc_tw = static_cast<int64_t>(ctx->sm_count) * 16LL;\n"
             f"{ind}if (n_nodes >= _rc_tw * 16LL) {{\n"
@@ -790,12 +871,19 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
         ]
         auto_zero_prim_code = "\n".join(auto_zero_prim_lines)
         fb_dispatch = _tile_dispatch_code("d_rval_csr", "        ")
+        min_exact_nodes_cond = (
+            f"std::max<int64_t>({budget.min_exact_csr_nodes_mixed}LL, "
+            f"static_cast<int64_t>(ctx->sm_count) * 16LL)"
+            if spec.secondary_scatters
+            else f"std::max<int64_t>({budget.min_exact_csr_nodes}LL, "
+            f"static_cast<int64_t>(ctx->sm_count) * 2LL)"
+        )
         full_launch_stmt = f"""  {{
     const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
     const int64_t n_dst = ctx->sym_extents[{spec.primary_dst_sid}];
     if (n_nodes <= 0) {{
 {all_zero_stmt}
-    }} else if (n_dst >= std::max<int64_t>({budget.min_exact_csr_nodes}LL, static_cast<int64_t>(ctx->sm_count) * 2LL) && n_nodes <= n_dst * {budget.max_exact_csr_avg_deg}LL) {{
+    }} else if (n_dst >= {min_exact_nodes_cond} && n_nodes <= n_dst * {budget.max_exact_csr_avg_deg}LL) {{
 {sec_zero_stmt}
       const int32_t n_csr_nodes = static_cast<int32_t>(n_dst);
       const bool has_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_csr_nodes);
