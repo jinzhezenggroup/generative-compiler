@@ -333,6 +333,9 @@ struct {prefix}CudaContext {{
   uint8_t* dynamic_arena = nullptr;
   size_t dynamic_capacity = 0;
   size_t dynamic_workspace_bytes = 0;
+  size_t last_prepare_peak_bytes = 0;
+  size_t last_prepare_alloc_bytes = 0;
+  cudaError_t last_prepare_cuda_err = cudaSuccess;
   int64_t sym_extents[{max(1, len(sym_order))}] = {{}};
   size_t dyn_offsets[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
@@ -551,6 +554,9 @@ static int {prefix}cuda_prepare(
 {auto_csr_scratch_code}
 {chunk_scratch_code}
   if (enforce_budget && peak > max_workspace_bytes) {{
+    ctx->last_prepare_peak_bytes = peak;
+    ctx->last_prepare_alloc_bytes = 0;
+    ctx->last_prepare_cuda_err = cudaSuccess;
     return -6;
   }}
   const bool must_shrink = (enforce_budget && ctx->dynamic_capacity > max_workspace_bytes);
@@ -558,8 +564,7 @@ static int {prefix}cuda_prepare(
   size_t alloc_bytes = 0;
   if (need_realloc && peak > 0) {{
     const size_t extra = (peak >> 3) + 4096ULL;
-    if (extra > std::numeric_limits<size_t>::max() - peak) return -5;
-    alloc_bytes = peak + extra;
+    alloc_bytes = (extra > std::numeric_limits<size_t>::max() - peak) ? peak : (peak + extra);
     if (enforce_budget && alloc_bytes > max_workspace_bytes) {{
       alloc_bytes = max_workspace_bytes;
     }}
@@ -576,6 +581,9 @@ static int {prefix}cuda_prepare(
   ctx->chunk_offsets_arena_off = next_chunk_offsets_arena_off;
   ctx->host_chunk_offsets = std::move(next_host_chunk_offsets);
   ctx->dynamic_workspace_bytes = peak;
+  ctx->last_prepare_peak_bytes = peak;
+  ctx->last_prepare_alloc_bytes = need_realloc ? alloc_bytes : ctx->dynamic_capacity;
+  ctx->last_prepare_cuda_err = cudaSuccess;
   if (need_realloc) {{
     if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
     ctx->dynamic_arena = nullptr;
@@ -584,7 +592,18 @@ static int {prefix}cuda_prepare(
     ctx->dyn_offsets_synced = false;
     ctx->chunk_prepared_extent = -1;
     if (peak > 0) {{
-      if (cudaMalloc(&ctx->dynamic_arena, alloc_bytes) != cudaSuccess) {{
+      cudaError_t m_err = cudaMalloc(&ctx->dynamic_arena, alloc_bytes);
+      if (m_err == cudaErrorMemoryAllocation && alloc_bytes > peak) {{
+        // The +12.5% growth headroom exceeded free VRAM; clear the sticky CUDA error
+        // and fall back to an exact-fit `peak`-byte allocation before reporting OOM.
+        (void)cudaGetLastError();
+        alloc_bytes = peak;
+        ctx->last_prepare_alloc_bytes = alloc_bytes;
+        m_err = cudaMalloc(&ctx->dynamic_arena, alloc_bytes);
+      }}
+      if (m_err != cudaSuccess) {{
+        (void)cudaGetLastError();
+        ctx->last_prepare_cuda_err = m_err;
         ctx->dynamic_workspace_bytes = 0;
         return -3;
       }}
@@ -593,7 +612,10 @@ static int {prefix}cuda_prepare(
   }}
   const bool offs_changed = (!ctx->dyn_offsets_synced || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0);
   if (offs_changed) {{
-    if (cudaMemcpy(ctx->d_dyn_offsets, ctx->dyn_offsets, sizeof(prev_offs), cudaMemcpyHostToDevice) != cudaSuccess) {{
+    cudaError_t c_err = cudaMemcpy(ctx->d_dyn_offsets, ctx->dyn_offsets, sizeof(prev_offs), cudaMemcpyHostToDevice);
+    if (c_err != cudaSuccess) {{
+      (void)cudaGetLastError();
+      ctx->last_prepare_cuda_err = c_err;
       ctx->prepared = false;
       ctx->dyn_offsets_synced = false;
       return -4;
