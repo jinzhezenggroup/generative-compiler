@@ -127,6 +127,8 @@ def index_table_length(node: typing.Any) -> int | None:
     if node.op == "scatter_add":
         count = len(node.attrs["positions"])
         return node.spec.shape[node.attrs["axis"]] + 1 + count if count else 0
+    if node.op == "sampled_contract":
+        return 2 * len(node.attrs["row_indices"])
     return None
 
 
@@ -139,6 +141,8 @@ def index_table_values(node: typing.Any) -> tuple[int, ...]:
         return scatter_add_inverted_table(node)
     if node.op == "segment_sum":
         return tuple(node.attrs["offsets"])
+    if node.op == "sampled_contract":
+        return tuple(node.attrs["row_indices"]) + tuple(node.attrs["col_indices"])
     raise ValueError(f"primitive has no static index table: {node.op}")
 
 

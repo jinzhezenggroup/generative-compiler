@@ -465,6 +465,19 @@ def _evaluate(
         ):
             target[segment] = np.sum(source[start:stop], axis=0, dtype=node.spec.dtype)
         return result
+    if op == "sampled_contract":
+        lhs_arr, rhs_arr = operands
+        rows_idx = np.asarray(a["row_indices"], dtype=np.intp)
+        cols_idx = np.asarray(a["col_indices"], dtype=np.intp)
+        coeff_val = float(Fraction(*a["coefficient"]))
+        a_sel = np.take(lhs_arr, rows_idx, axis=-2)
+        b_sel = np.take(rhs_arr, cols_idx, axis=-2)
+        out = np.sum(a_sel * b_sel, axis=-1, dtype=node.spec.dtype)
+        if coeff_val != 1.0:
+            out = (out * np.asarray(coeff_val, dtype=node.spec.dtype)).astype(
+                node.spec.dtype, copy=False
+            )
+        return out
     if op == "runtime_segment_sum":
         value, offsets = operands
         axis = a["axis"]

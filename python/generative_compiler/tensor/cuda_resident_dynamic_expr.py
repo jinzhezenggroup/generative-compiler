@@ -1985,6 +1985,89 @@ def _emit_step_compute_stmt(
         )
         return preamble, _cuda_cast("red_acc", acc_dt, dtype)
 
+    if node.op == "sampled_contract":
+        lhs_s, rhs_s = args[0], args[1]
+        lhs_sym = sym_shapes[lhs_s]
+        q_cnt = int(sym_shapes[step_idx][-1].factor)
+        k_ext = int(lhs_sym[-1].factor)
+        table = table_offsets[step_idx]
+        acc_dt = _accumulation_dtype(plan, step_idx)
+        q_coord = c[-1]
+        batch_coords = c[:-1]
+        lhs_flat = _child_flat([*batch_coords, "sc_r", "sc_k"], lhs_s)
+        rhs_flat = _child_flat([*batch_coords, "sc_c", "sc_k"], rhs_s)
+        sub_pre_sc: list[str] = []
+        lhs_rd = _emit_device_read_expr(
+            lhs_s,
+            lhs_flat,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
+            force_i32=force_i32,
+            tmp_counter=tmp_counter,
+            preamble=sub_pre_sc,
+        )
+        rhs_rd = _emit_device_read_expr(
+            rhs_s,
+            rhs_flat,
+            plan=plan,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            static_offsets=static_offsets,
+            table_offsets=table_offsets,
+            mutable_static_steps=mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            smem_offsets=smem_offsets,
+            node_var=node_var,
+            node_sym=node_sym,
+            local_vars=local_vars,
+            node_invariant_widths=node_invariant_widths,
+            use_dyn_offs_ptr=use_dyn_offs_ptr,
+            smem_inlines=smem_inlines,
+            fp16_dyn_steps=fp16_dyn_steps,
+            lowp_is_bf16=lowp_is_bf16,
+            force_i32=force_i32,
+            tmp_counter=tmp_counter,
+            preamble=sub_pre_sc,
+        )
+        acc_ty_sc = "double" if acc_dt == "float64" else "float"
+        preamble.append(f"const {idx_ty} sc_q = static_cast<{idx_ty}>({q_coord});")
+        preamble.append(
+            f"const {idx_ty} sc_r = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const std::int64_t*>(static_arena + {table}ULL) + static_cast<size_t>(sc_q)));"
+        )
+        preamble.append(
+            f"const {idx_ty} sc_c = static_cast<{idx_ty}>(__ldg(reinterpret_cast<const std::int64_t*>(static_arena + {table}ULL) + static_cast<size_t>(sc_q + {q_cnt})));"
+        )
+        preamble.append(f"{acc_ty_sc} sc_acc = static_cast<{acc_ty_sc}>(0);")
+        preamble.append(
+            f"for ({idx_ty} sc_k = 0; sc_k < static_cast<{idx_ty}>({k_ext}); ++sc_k) {{"
+        )
+        for sp_ln in sub_pre_sc:
+            preamble.append(f"  {sp_ln}")
+        preamble.append(
+            f"  sc_acc += {_cuda_cast(lhs_rd, plan.steps[lhs_s].node.spec.dtype, acc_dt)} * {_cuda_cast(rhs_rd, plan.steps[rhs_s].node.spec.dtype, acc_dt)};"
+        )
+        preamble.append("}")
+        coeff_pair = a["coefficient"]
+        if coeff_pair != (1, 1):
+            preamble.append(f"sc_acc *= {_cuda_lit(acc_dt, coeff_pair)};")
+        return preamble, _cuda_cast("sc_acc", acc_dt, dtype)
+
     if node.op == "einsum":
         # Map every label to its domain SymDim (using local factor on leading node_sym in local_mode).
         domains: dict[int, SymDim] = {}

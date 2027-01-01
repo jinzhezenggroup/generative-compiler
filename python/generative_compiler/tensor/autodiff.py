@@ -1044,6 +1044,29 @@ def _jvp_conv_nd_transpose(
     return np.asarray(t0 + t1, dtype=node.spec.dtype)
 
 
+def _jvp_sampled_contract(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    a, b = values
+    da, db = tangents
+    rows = np.asarray(node.attrs["row_indices"], dtype=np.intp)
+    cols = np.asarray(node.attrs["col_indices"], dtype=np.intp)
+    num, den = node.attrs["coefficient"]
+    coeff = float(num) / float(den)
+    out = np.zeros(node.spec.shape, dtype=a.dtype)
+    if da is not None:
+        out = out + np.sum(
+            np.take(da, rows, axis=-2) * np.take(b, cols, axis=-2), axis=-1
+        )
+    if db is not None:
+        out = out + np.sum(
+            np.take(a, rows, axis=-2) * np.take(db, cols, axis=-2), axis=-1
+        )
+    if coeff != 1.0:
+        out = out * coeff
+    return np.asarray(out, dtype=a.dtype)
+
+
 _JVP_RULES = {
     "cast": _jvp_cast,
     "stop_gradient": _jvp_stop_gradient,
@@ -1071,6 +1094,7 @@ _JVP_RULES = {
     "atan2": _jvp_atan2,
     "cubic_spline_1d": _jvp_cubic_spline_1d,
     "einsum": _jvp_einsum,
+    "sampled_contract": _jvp_sampled_contract,
     "transpose": _jvp_transpose,
     "reshape": _jvp_reshape,
     "slice": _jvp_slice,
@@ -1684,6 +1708,26 @@ def _vjp_conv_nd_transpose(
     ]
 
 
+def _vjp_sampled_contract(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[np.ndarray]:
+    a, b = values
+    rows = np.asarray(node.attrs["row_indices"], dtype=np.intp)
+    cols = np.asarray(node.attrs["col_indices"], dtype=np.intp)
+    num, den = node.attrs["coefficient"]
+    coeff = float(num) / float(den)
+    bar_s = bar if coeff == 1.0 else (bar * coeff)
+    bar_a = np.zeros_like(a)
+    bar_b = np.zeros_like(b)
+    # Accumulate sparse cotangent contributions for each live (row_q, col_q) pair.
+    b_sel = np.take(b, cols, axis=-2) * bar_s[..., :, None]
+    a_sel = np.take(a, rows, axis=-2) * bar_s[..., :, None]
+    for q_i, (r_i, c_i) in enumerate(zip(rows, cols, strict=True)):
+        bar_a[..., r_i, :] += b_sel[..., q_i, :]
+        bar_b[..., c_i, :] += a_sel[..., q_i, :]
+    return [np.asarray(bar_a, dtype=a.dtype), np.asarray(bar_b, dtype=b.dtype)]
+
+
 _VJP_RULES = {
     "cast": _vjp_cast,
     "stop_gradient": _vjp_stop_gradient,
@@ -1711,6 +1755,7 @@ _VJP_RULES = {
     "atan2": _vjp_atan2,
     "cubic_spline_1d": _vjp_cubic_spline_1d,
     "einsum": _vjp_einsum,
+    "sampled_contract": _vjp_sampled_contract,
     "transpose": _vjp_transpose,
     "reshape": _vjp_reshape,
     "slice": _vjp_slice,

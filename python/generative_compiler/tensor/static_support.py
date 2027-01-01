@@ -510,7 +510,7 @@ def _propagate_support_over_steps(
             if sup.sym == expected_sym and sup.sym_ax == expected_ax:
                 return sup.static_shape, list(sup.entries)
             return None
-        if nodes[ch].spec.dtype != "float32":
+        if nodes[ch].spec.dtype not in ("float32", "float64"):
             return None
         sp = _split_sym_shape(sym_shapes[ch], max_static_elems=max_static_elems)
         if sp is None or sp[0] != expected_sym or sp[1] != expected_ax:
@@ -603,7 +603,7 @@ def _propagate_support_over_steps(
                 pass
             continue
 
-        if dt_i != "float32":
+        if dt_i not in ("float32", "float64"):
             continue
 
         sp_i = _split_sym_shape(sh_i, max_static_elems=max_static_elems)
@@ -663,7 +663,7 @@ def _propagate_support_over_steps(
                 if (
                     sp_c is not None
                     and sp_c[0] == d_sym
-                    and nodes[ch].spec.dtype == "float32"
+                    and nodes[ch].spec.dtype in ("float32", "float64")
                 ):
                     s_sym, s_ax, s_sh = sp_c
                     s_sz = math.prod(s_sh) if s_sh else 1
@@ -691,7 +691,7 @@ def _propagate_support_over_steps(
                 if (
                     sp_c is not None
                     and sp_c[0] == d_sym
-                    and nodes[ch].spec.dtype == "float32"
+                    and nodes[ch].spec.dtype in ("float32", "float64")
                 ):
                     s_sym, s_ax, s_sh = sp_c
                     ch_info = _entries_of(ch, s_sym, s_ax)
@@ -1339,6 +1339,100 @@ def _program_sym_shapes(
     return sym_shapes
 
 
+def analyze_primal_sparse_matrix_pairs(
+    program: typing.Any,
+    relevant: typing.AbstractSet[typing.Any],
+    *,
+    max_static_elems: int = 4096,
+    max_density: float = 0.75,
+) -> dict[typing.Any, tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Identify primal 2D/batched-2D matrix operands of active einsums with sparse non-constant support.
+
+    Uses ``_propagate_support_over_steps`` directly on the primal ``Program``
+    before reverse-mode AD expands dense matrix cotangents. Any entry whose
+    ``AffineEntry`` is compile-time constant (including structural zeros and
+    constant ones) carries zero derivative w.r.t. every differentiable input
+    and is excluded from the returned ``(row_indices, col_indices)`` pairs.
+    """
+    nodes = program.nodes
+    if not nodes:
+        return {}
+    node_to_id = {nd: i for i, nd in enumerate(nodes)}
+    step_inputs = [tuple(node_to_id[c] for c in nd.inputs) for nd in nodes]
+
+    # Collect candidate matrix operands of binary relevant einsums.
+    cand_ids: set[int] = set()
+    batch_extents: set[int] = set()
+    for nd in relevant:
+        if nd.op != "einsum" or len(nd.inputs) != 2:
+            continue
+        for op_nd in nd.inputs:
+            if (
+                op_nd in relevant
+                and len(op_nd.spec.shape) >= 2
+                and op_nd.spec.dtype in ("float32", "float64")
+                and not op_nd.spec.symmetries
+            ):
+                m_e, n_e = op_nd.spec.shape[-2], op_nd.spec.shape[-1]
+                if m_e * n_e >= 8 and m_e * n_e <= max_static_elems:
+                    cand_ids.add(node_to_id[op_nd])
+                    if len(op_nd.spec.shape) == 3 and op_nd.spec.shape[0] > 1:
+                        batch_extents.add(int(op_nd.spec.shape[0]))
+    if not cand_ids:
+        return {}
+
+    # Build symbolic shapes: treat leading axis 0 as a symbolic batch axis `_B`
+    # when inputs share a candidate batch extent so trailing (M, N) matrices up
+    # to `max_static_elems` stay compact regardless of trace batch size.
+    dyn_axes: dict[str, dict[int, str]] = {}
+    if len(batch_extents) == 1:
+        b_ext = next(iter(batch_extents))
+        for nd in nodes:
+            if nd.op == "input" and nd.spec.shape and int(nd.spec.shape[0]) == b_ext:
+                dyn_axes[nd.attrs["name"]] = {0: "_B"}
+    try:
+        sym_shapes = _program_sym_shapes(program, dyn_axes)
+    except Exception:
+        sym_shapes = [
+            tuple(SymDim(None, int(d)) for d in nd.spec.shape) for nd in nodes
+        ]
+    dep_rt = [False] * len(nodes)
+    for i, nd in enumerate(nodes):
+        if nd.op == "input":
+            dep_rt[i] = True
+        else:
+            dep_rt[i] = any(dep_rt[c] for c in step_inputs[i])
+
+    support_map, _, _ = _propagate_support_over_steps(
+        nodes,
+        step_inputs,
+        sym_shapes,
+        dep_rt,
+        {},
+        max_static_elems=max_static_elems,
+    )
+    out: dict[typing.Any, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+    for cid in cand_ids:
+        sup = support_map.get(cid)
+        if sup is None:
+            continue
+        nd = nodes[cid]
+        m_e, n_e = int(nd.spec.shape[-2]), int(nd.spec.shape[-1])
+        total = m_e * n_e
+        if len(sup.entries) != total:
+            continue
+        # Only entries that are NOT compile-time constants can carry gradients.
+        rows_l: list[int] = []
+        cols_l: list[int] = []
+        for flat_i, entry in enumerate(sup.entries):
+            if entry is None or not entry.is_const:
+                rows_l.append(flat_i // n_e)
+                cols_l.append(flat_i % n_e)
+        if 0 < len(rows_l) <= int(max_density * total):
+            out[nd] = (tuple(rows_l), tuple(cols_l))
+    return out
+
+
 def compact_static_linear_chains(
     program: typing.Any,
     *,
@@ -1346,7 +1440,7 @@ def compact_static_linear_chains(
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
     index_target_symbols: typing.Mapping[str, str] | None = None,
     max_static_elems: int = 4096,
-    max_terms: int = 8,
+    max_terms: int = 32,
 ) -> typing.Any:
     """Collapse wide intermediate static scatter/add/transpose graphs into compact gathers.
 
@@ -1360,9 +1454,6 @@ def compact_static_linear_chains(
     lets the scheduler compact sparse NT contraction outputs immediately at
     their producer site.
     """
-    from .optimize import optimize
-    from .program import Program
-
     nodes = program.nodes
     if not nodes:
         return program
@@ -1389,8 +1480,257 @@ def compact_static_linear_chains(
         max_static_elems=max_static_elems,
         max_terms=max_terms,
     )
+
+    # Stage 0: Demand-driven sparse contraction compaction.
+    # When a dense binary batched-NT einsum `(*batch, M, K) @ (*batch, N, K) -> (*batch, M, N)`
+    # has a backward StaticSupport demand mask with <= 75% live entries, rewrite it
+    # directly into a compact `sampled_contract` + `scatter_add` -> `reshape`.
+    # The linear-chain compaction loop immediately below then collapses the
+    # `scatter_add` and downstream gather/add chains directly onto the compact Q-wide output.
+    class _StepProxyC:
+        __slots__ = ("node", "inputs")
+
+        def __init__(self, nd: tensor_ir.Node, ins: tuple[int, ...]) -> None:
+            self.node = nd
+            self.inputs = ins
+
+    class _PlanProxyC:
+        __slots__ = ("steps", "inputs")
+
+        def __init__(self, st_list: list[_StepProxyC]) -> None:
+            self.steps = st_list
+            self.inputs = tuple(
+                idx for idx, st in enumerate(st_list) if st.node.op == "input"
+            )
+
+    _plan_p = _PlanProxyC(
+        [_StepProxyC(nd, step_inputs[idx]) for idx, nd in enumerate(nodes)]
+    )
+    _, _, demand_masks = analyze_plan_static_support(
+        _plan_p,
+        sym_shapes,
+        dep_rt,
+        weight_feeds=weights,
+        max_static_elems=max_static_elems,
+    )
+    if demand_masks:
+        return _compact_with_optional_sampled_contracts(
+            program,
+            dynamic_axes=dynamic_axes,
+            weights=weights,
+            index_target_symbols=index_target_symbols,
+            max_static_elems=max_static_elems,
+            max_terms=max_terms,
+            demand_masks=demand_masks,
+            excluded_sc_ids=frozenset(),
+        )
     if not support_map:
         return program
+    return _compact_stage1_linear_chains(
+        program,
+        nodes=nodes,
+        step_inputs=step_inputs,
+        sym_shapes=sym_shapes,
+        support_map=support_map,
+        max_static_elems=max_static_elems,
+    )
+
+
+def _compact_with_optional_sampled_contracts(
+    program: typing.Any,
+    *,
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
+    weights: dict[str, typing.Any],
+    index_target_symbols: typing.Mapping[str, str] | None,
+    max_static_elems: int,
+    max_terms: int,
+    demand_masks: dict[
+        int, tuple[str | None, int | None, tuple[int, ...], tuple[int, ...]]
+    ],
+    excluded_sc_ids: frozenset[int],
+) -> typing.Any:
+    """Stage 0 + Stage 1 compaction with zero-surviving-wrapper guarantee.
+
+    Rewrites demand-masked dense NT ``einsum`` nodes into compact
+    ``sampled_contract`` + temporary ``scatter_add``/``reshape`` bridges, then
+    runs Stage 1 linear-chain compaction. Any Stage-0 rewrite whose temporary
+    ``scatter_add`` bridge was NOT completely eliminated by Stage 1 is rolled
+    back so ``sampled_contract`` never leaves extra dense scatter kernels.
+    """
+    from .optimize import optimize
+    from .program import Program
+
+    orig_nodes = program.nodes
+    orig_sym_shapes = _program_sym_shapes(
+        program, dynamic_axes, index_target_symbols=index_target_symbols
+    )
+    sc_repl: dict[tensor_ir.Node, tensor_ir.Node] = {}
+    sc_new_nodes: list[tensor_ir.Node] = []
+    sc_wrapper_to_orig: dict[tensor_ir.Node, int] = {}
+    sc_changed = False
+    for i, nd in enumerate(orig_nodes):
+        cur_in = tuple(sc_repl.get(c, c) for c in nd.inputs)
+        rewritten_sc: tensor_ir.Node | None = None
+        if (
+            i not in excluded_sc_ids
+            and nd.op == "einsum"
+            and i in demand_masks
+            and len(cur_in) == 2
+            and nd.spec.dtype in ("float32", "float64")
+            and not nd.spec.symmetries
+            and len(nd.spec.shape) >= 2
+        ):
+            lbls = nd.attrs["labels"]
+            out_l = nd.attrs["output"]
+            l0, l1 = lbls[0], lbls[1]
+            lhs_n, rhs_n = cur_in[0], cur_in[1]
+            if (
+                len(l0) == len(out_l)
+                and len(l1) == len(out_l)
+                and l0[:-2] == out_l[:-2]
+                and l1[:-2] == out_l[:-2]
+                and l0[-1] == l1[-1]
+                and l0[-1] not in out_l
+                and lhs_n.spec.shape[-1] >= 4
+            ):
+                if out_l[-2] == l0[-2] and out_l[-1] == l1[-2]:
+                    pass
+                elif out_l[-2] == l1[-2] and out_l[-1] == l0[-2]:
+                    lhs_n, rhs_n = rhs_n, lhs_n
+                else:
+                    lhs_n = None  # type: ignore[assignment]
+                if lhs_n is not None:
+                    _dsym, _dax, _dsh, _dvals = demand_masks[i]
+                    m_sc = int(nd.spec.shape[-2])
+                    n_sc = int(nd.spec.shape[-1])
+                    if len(_dvals) == m_sc * n_sc and m_sc * n_sc <= max_static_elems:
+                        live_flat = [q for q, v in enumerate(_dvals) if bool(v)]
+                        if 0 < len(live_flat) <= int(0.75 * m_sc * n_sc):
+                            r_idx = tuple(q // n_sc for q in live_flat)
+                            c_idx = tuple(q % n_sc for q in live_flat)
+                            q_len = len(live_flat)
+                            q_ind = tensor_ir.Index(
+                                f"sc_q_{i}",
+                                IndexSpace(
+                                    f"_static_support_dim_{q_len}",
+                                    "auxiliary",
+                                    q_len,
+                                ),
+                            )
+                            flat_ind = tensor_ir.Index(
+                                f"sc_flat_{i}",
+                                IndexSpace(
+                                    f"_static_support_dim_{m_sc * n_sc}",
+                                    "auxiliary",
+                                    m_sc * n_sc,
+                                ),
+                            )
+                            sc_nd = tensor_ir.sampled_contract(
+                                lhs_n,
+                                rhs_n,
+                                r_idx,
+                                c_idx,
+                                q_ind,
+                                coefficient=Fraction(*nd.attrs["coefficient"]),
+                            )
+                            sc_new_nodes.append(sc_nd)
+                            sc_ax = len(sc_nd.spec.indices) - 1
+                            sc_sc = tensor_ir.scatter_add(
+                                sc_nd, sc_ax, tuple(live_flat), flat_ind
+                            )
+                            sc_new_nodes.append(sc_sc)
+                            sc_rs = tensor_ir.reshape(sc_sc, nd.spec.indices)
+                            sc_new_nodes.append(sc_rs)
+                            sc_wrapper_to_orig[sc_sc] = i
+                            rewritten_sc = sc_rs
+        if rewritten_sc is not None:
+            sc_repl[nd] = rewritten_sc
+            sc_changed = True
+        elif cur_in != nd.inputs:
+            rebuilt_sc = tensor_ir.Node(nd.op, cur_in, nd.spec, nd.attributes)
+            sc_repl[nd] = rebuilt_sc
+            sc_new_nodes.append(rebuilt_sc)
+        else:
+            sc_new_nodes.append(nd)
+
+    work_prog = (
+        optimize(
+            Program(
+                {k: sc_repl.get(v, v) for k, v in program.outputs.items()},
+                tuple(dict.fromkeys(sc_new_nodes)),
+            )
+        )
+        if sc_changed
+        else program
+    )
+    nodes = work_prog.nodes
+    node_to_id = {nd: idx for idx, nd in enumerate(nodes)}
+    step_inputs = [tuple(node_to_id[c] for c in nd.inputs) for nd in nodes]
+    sym_shapes = (
+        _program_sym_shapes(
+            work_prog, dynamic_axes, index_target_symbols=index_target_symbols
+        )
+        if sc_changed
+        else orig_sym_shapes
+    )
+    dep_rt = [False] * len(nodes)
+    for idx, nd in enumerate(nodes):
+        if nd.op == "input":
+            nm = nd.attrs.get("name", "")
+            dep_rt[idx] = (nm in dynamic_axes) or (nm not in weights)
+        else:
+            dep_rt[idx] = any(dep_rt[c] for c in step_inputs[idx])
+    support_map, _, _ = _propagate_support_over_steps(
+        nodes,
+        step_inputs,
+        sym_shapes,
+        dep_rt,
+        weights,
+        max_static_elems=max_static_elems,
+        max_terms=max_terms,
+    )
+    if not support_map:
+        return program if sc_changed else work_prog
+    compacted = _compact_stage1_linear_chains(
+        work_prog,
+        nodes=nodes,
+        step_inputs=step_inputs,
+        sym_shapes=sym_shapes,
+        support_map=support_map,
+        max_static_elems=max_static_elems,
+    )
+    if sc_changed:
+        final_set = set(compacted.nodes)
+        surviving = {
+            orig_id
+            for sc_wrap, orig_id in sc_wrapper_to_orig.items()
+            if sc_wrap in final_set
+        }
+        if surviving:
+            return _compact_with_optional_sampled_contracts(
+                program,
+                dynamic_axes=dynamic_axes,
+                weights=weights,
+                index_target_symbols=index_target_symbols,
+                max_static_elems=max_static_elems,
+                max_terms=max_terms,
+                demand_masks=demand_masks,
+                excluded_sc_ids=excluded_sc_ids | surviving,
+            )
+    return compacted
+
+
+def _compact_stage1_linear_chains(
+    program: typing.Any,
+    *,
+    nodes: tuple[tensor_ir.Node, ...],
+    step_inputs: list[tuple[int, ...]],
+    sym_shapes: list[tuple[SymDim, ...]],
+    support_map: dict[int, StaticSupport],
+    max_static_elems: int,
+) -> typing.Any:
+    from .optimize import optimize
+    from .program import Program
 
     consumers_of: dict[int, list[int]] = {}
     for i, ins in enumerate(step_inputs):
@@ -1528,7 +1868,7 @@ def compact_static_linear_chains(
                 has_non_leaf_in = bool(direct_ins - leaf_ids)
                 leaves_ok = (
                     bool(leaf_ids)
-                    and len(leaf_ids) <= 8
+                    and len(leaf_ids) <= 32
                     and all(
                         not nodes[lid].spec.symmetries
                         and (
@@ -1571,11 +1911,16 @@ def compact_static_linear_chains(
                             range(out_sz)
                         ):
                             pos_g = tuple(sp for _, sp in pairs)
-                            g_nd = tensor_ir.indexed_gather(
-                                src_flat, compact_axis, pos_g, out_flat_idx
-                            )
-                            new_nodes.append(g_nd)
-                            contribs.append((g_nd, cf))
+                            if src_flat.spec.shape[
+                                compact_axis
+                            ] == out_sz and pos_g == tuple(range(out_sz)):
+                                contribs.append((src_flat, cf))
+                            else:
+                                g_nd = tensor_ir.indexed_gather(
+                                    src_flat, compact_axis, pos_g, out_flat_idx
+                                )
+                                new_nodes.append(g_nd)
+                                contribs.append((g_nd, cf))
                         else:
                             # Compact gather of ONLY the live source elements, then
                             # scatter_add directly into out_sz (keeping cross-region

@@ -148,6 +148,7 @@ PRIMITIVES = {
         "indexed_gather",
         "scatter_add",
         "segment_sum",
+        "sampled_contract",
         "reduce",
         "broadcast",
         "cast",
@@ -1224,7 +1225,7 @@ def _infer(
             raise ValueError(f"elementwise {op} requires two operands")
         # Products of antisymmetric tensors need not remain antisymmetric.
         return _result(inputs)
-    if len(inputs) != 1 and op != "einsum":
+    if len(inputs) != 1 and op not in ("einsum", "sampled_contract"):
         raise ValueError(f"{op} requires exactly one operand")
     if op == "einsum":
         domains = _einsum_domains(inputs, a["labels"], a["output"])
@@ -1320,6 +1321,49 @@ def _infer(
                     "with one boundary per output segment"
                 )
         return _result(inputs, indices=declared.indices)
+    if op == "sampled_contract":
+        if len(inputs) != 2:
+            raise ValueError("sampled_contract requires exactly two operands")
+        lhs_spec, rhs_spec = inputs[0].spec, inputs[1].spec
+        if len(lhs_spec.indices) < 2 or len(lhs_spec.indices) != len(rhs_spec.indices):
+            raise ValueError(
+                "sampled_contract operands must have matching rank >= 2: (*batch, M, K) and (*batch, N, K)"
+            )
+        if lhs_spec.dtype != rhs_spec.dtype or lhs_spec.dtype not in (
+            "float32",
+            "float64",
+        ):
+            raise ValueError(
+                "sampled_contract requires matching real floating-point operands"
+            )
+        batch_rank = len(lhs_spec.indices) - 2
+        if len(declared.indices) != batch_rank + 1:
+            raise ValueError("sampled_contract output must have rank len(batch) + 1")
+        for ax in range(batch_rank):
+            if lhs_spec.indices[ax].domain != rhs_spec.indices[ax].domain:
+                raise ValueError("sampled_contract batch domains must match")
+            if declared.indices[ax].domain != lhs_spec.indices[ax].domain:
+                raise ValueError("sampled_contract output batch domains must match")
+        if lhs_spec.indices[-1].domain != rhs_spec.indices[-1].domain:
+            raise ValueError("sampled_contract contraction axis domains must match")
+        rows = a["row_indices"]
+        cols = a["col_indices"]
+        if not rows or len(rows) != len(cols):
+            raise ValueError(
+                "sampled_contract row_indices and col_indices must be non-empty and equal length"
+            )
+        if len(rows) != declared.indices[-1].extent:
+            raise ValueError(
+                "sampled_contract output axis extent must match number of sampled pairs"
+            )
+        m_ext = lhs_spec.indices[-2].extent
+        n_ext = rhs_spec.indices[-2].extent
+        if any(type(r) is not int or not 0 <= r < m_ext for r in rows):
+            raise ValueError("sampled_contract row index is outside lhs row axis")
+        if any(type(c) is not int or not 0 <= c < n_ext for c in cols):
+            raise ValueError("sampled_contract col index is outside rhs row axis")
+        _fraction(a["coefficient"])
+        return _result(inputs, indices=declared.indices)
     if op == "reduce":
         axes = _axes(a["axes"], len(base.indices))
         if axes != tuple(sorted(axes)):
@@ -1370,6 +1414,7 @@ _ATTRS = {
     "indexed_gather": {"axis", "positions"},
     "scatter_add": {"axis", "positions"},
     "segment_sum": {"axis", "offsets"},
+    "sampled_contract": {"row_indices", "col_indices", "coefficient"},
     "runtime_segment_sum": {"axis"},
     "runtime_segment_broadcast": {"axis"},
     "grouped_einsum": {"labels", "output", "coefficient"},
@@ -2000,6 +2045,45 @@ def segment_sum(
         (value,),
         {"axis": axis, "offsets": tuple(offsets)},
         indices=_mapped_axis(value, axis, index),
+    )
+
+
+def sampled_contract(
+    lhs: Node,
+    rhs: Node,
+    row_indices: typing.Iterable[int],
+    col_indices: typing.Iterable[int],
+    index: Index,
+    *,
+    coefficient: Fraction | int | str = Fraction(1, 1),
+) -> Node:
+    """Compute sampled inner products ``coeff * sum_k lhs[..., r_q, k] * rhs[..., c_q, k]``.
+
+    First-class structured sparse contraction primitive: avoids materializing a
+    dense ``(*batch, M, N)`` intermediate when only ``Q << M * N`` output pairs
+    are structurally live (e.g., VJP cotangents of sparse/block-diagonal
+    matrices assembled from compact backing scalars).
+    """
+    rows = tuple(int(r) for r in row_indices)
+    cols = tuple(int(c) for c in col_indices)
+    coeff = Fraction(coefficient)
+    batch_indices = lhs.spec.indices[:-2]
+    used_names = {idx.name for idx in batch_indices}
+    out_idx = index
+    if out_idx.name in used_names:
+        suffix = 0
+        while f"{out_idx.name}_sc{suffix}" in used_names:
+            suffix += 1
+        out_idx = replace(out_idx, name=f"{out_idx.name}_sc{suffix}")
+    return _make(
+        "sampled_contract",
+        (lhs, rhs),
+        {
+            "row_indices": rows,
+            "col_indices": cols,
+            "coefficient": (coeff.numerator, coeff.denominator),
+        },
+        indices=(*batch_indices, out_idx),
     )
 
 

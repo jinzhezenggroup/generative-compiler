@@ -727,6 +727,34 @@ def _dyn_eval_body(
         )
     if node.op == "einsum":
         return _hoisted_sym_einsum_body(plan, i, sym_shapes, sym_ids)
+    if node.op == "sampled_contract":
+        lhs_s, rhs_s = args[0], args[1]
+        lhs_sym = sym_shapes[lhs_s]
+        rhs_sym = sym_shapes[rhs_s]
+        q_cnt = int(sym_shapes[i][-1].factor)
+        k_ext = int(lhs_sym[-1].factor)
+        table = table_offsets[i]
+        q_coord = c[-1]
+        batch_coords = c[:-1]
+        lhs_flat = _sym_flat([*batch_coords, "sc_r", "sc_k"], lhs_sym, sym_ids)
+        rhs_flat = _sym_flat([*batch_coords, "sc_c", "sc_k"], rhs_sym, sym_ids)
+        coeff_pair = a["coefficient"]
+        acc_ty = "double" if dtype == "float64" else "float"
+        lines = [
+            f"const std::int64_t sc_q = {q_coord};",
+            f"const std::int64_t sc_r = load_elem<std::int64_t>(ctx->static_arena, {table}ULL, static_cast<std::size_t>(sc_q));",
+            f"const std::int64_t sc_c = load_elem<std::int64_t>(ctx->static_arena, {table}ULL, static_cast<std::size_t>(sc_q + {q_cnt}LL));",
+            f"{acc_ty} sc_acc = static_cast<{acc_ty}>(0);",
+            f"for (std::int64_t sc_k = 0; sc_k < {k_ext}LL; ++sc_k) {{",
+            f"  sc_acc += static_cast<{acc_ty}>({_dyn_read(lhs_s, lhs_flat)}) * static_cast<{acc_ty}>({_dyn_read(rhs_s, rhs_flat)});",
+            "}",
+        ]
+        if coeff_pair != (1, 1):
+            lines.append(
+                f"sc_acc *= static_cast<{acc_ty}>({_literal(dtype, coeff_pair)});"
+            )
+        lines.append(f"return check_finite(static_cast<{ty}>(sc_acc), error, {i});")
+        return "\n".join(lines)
     if node.op == "cubic_spline_1d":
         x_step, c_step = args[0], args[1]
         x_sym = sym_shapes[x_step]

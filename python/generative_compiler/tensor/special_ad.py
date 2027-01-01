@@ -1044,7 +1044,7 @@ _LINEAR_PRESERVING_OPS = frozenset(
     )
 )
 
-_BILINEAR_OPS = frozenset(("multiply", "einsum", "grouped_einsum"))
+_BILINEAR_OPS = frozenset(("multiply", "einsum", "grouped_einsum", "sampled_contract"))
 
 
 def analyze_polynomial_degrees(
