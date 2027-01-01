@@ -959,8 +959,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
         const float dx00 = p0jx - p0i.x, dy00 = p0jy - p0i.y, dz00 = p0jz - p0i.z;
         const float r2_00 = fmaf(dx00, dx00, fmaf(dy00, dy00, dz00 * dz00));
         const bool act = (b_i >= 0 && b_j >= 0 && r2_00 < r2_cull && r2_00 > 1e-12f);
-        const unsigned m = __ballot_sync(0xffffffffu, act);
-        const unsigned gm = (m >> (g * 8)) & 0xFFu;
+        const unsigned gm = __ballot_sync(submask, act);
         if (gm == 0u) continue;
 
         {{
@@ -1329,8 +1328,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
         const float dx = p0j.x - xi_s, dy = p0j.y - yi_s, dz = p0j.z - zi_s;
         const float r2_s0 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
         const bool act = (ai >= 0 && b_j >= 0 && r2_s0 < r2_cull);
-        const unsigned m = __ballot_sync(0xffffffffu, act);
-        const unsigned gm = (m >> (g * 8)) & 0xFFu;
+        const unsigned gm = __ballot_sync(submask, act);
         if (gm == 0u) continue;
 
         {{
@@ -1596,11 +1594,15 @@ static __global__ __launch_bounds__(128) void {k_sym}(
     }}
 
     if constexpr ({sw} > 1) {{
+      // Mask strictly to this sub-warp's active lanes so tail warps with
+      // (n_local * sw) % 32 != 0 never deadlock waiting on inactive sibling sub-warps.
+      const unsigned submask =
+          ({sw} == 32) ? 0xFFFFFFFFu : (((1u << {sw}) - 1u) << ((threadIdx.x & 31) & ~({sw} - 1)));
 #pragma unroll
       for (int off = {sw} >> 1; off > 0; off >>= 1) {{
-        gx += __shfl_down_sync(0xFFFFFFFFu, gx, off, {sw});
-        gy += __shfl_down_sync(0xFFFFFFFFu, gy, off, {sw});
-        gz += __shfl_down_sync(0xFFFFFFFFu, gz, off, {sw});
+        gx += __shfl_down_sync(submask, gx, off, {sw});
+        gy += __shfl_down_sync(submask, gy, off, {sw});
+        gz += __shfl_down_sync(submask, gz, off, {sw});
       }}
     }}
     if (sublane == 0) {{

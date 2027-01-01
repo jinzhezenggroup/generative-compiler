@@ -997,3 +997,41 @@ extern "C" int run_csr_gpu(
         np.testing.assert_allclose(g_c, g_ref, rtol=tol, atol=tol)
         np.testing.assert_allclose(float(v_c[0]), e_ref, rtol=tol, atol=tol)
         np.testing.assert_allclose(s_c, s_ref, rtol=tol, atol=tol)
+
+    # 5. Regression: partial tail warp (n_pts = 13 -> 13 % 4 == 1) must not deadlock!
+    n_odd = 13
+    coords_odd = np.vstack([coords, np.array([[2.5, -1.7, 3.1]], dtype=np.float64)])
+    w_odd = np.append(w_pts, 0.35)
+    t_odd = np.append(t_pts, np.int32(0))
+    odd_rp = [0]
+    odd_ci = []
+    for i in range(n_odd):
+        for j in range(n_odd):
+            if i != j:
+                odd_ci.append(j)
+        odd_rp.append(len(odd_ci))
+    g_odd = np.zeros((n_odd, 3), dtype=np.float64)
+    v_odd = np.zeros(1, dtype=np.float64)
+    s_odd = np.zeros(6, dtype=np.float64)
+    assert (
+        fn_csr(
+            n_odd,
+            0,
+            float(rcut),
+            float(w_scale),
+            float(alpha),
+            tab4_f64.ctypes.data,
+            t_odd.ctypes.data,
+            w_odd.ctypes.data,
+            coords_odd.ctypes.data,
+            np.asarray(odd_rp, dtype=np.int32).ctypes.data,
+            np.asarray(odd_ci, dtype=np.int32).ctypes.data,
+            len(odd_ci),
+            g_odd.ctypes.data,
+            v_odd.ctypes.data,
+            s_odd.ctypes.data,
+        )
+        == 0
+    )
+    np.testing.assert_allclose(np.sum(g_odd, axis=0), 0.0, atol=1e-10)
+    assert np.isfinite(float(v_odd[0]))
