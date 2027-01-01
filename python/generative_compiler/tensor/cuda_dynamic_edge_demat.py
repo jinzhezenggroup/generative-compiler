@@ -409,8 +409,7 @@ def evaluate_edge_demat_cost(
         sh = sym_shapes[s]
         if _is_e_step(sh):
             elems_per_edge = int(prod(_tail_shape(sh))) if len(sh) > 1 else 1
-            if elems_per_edge > max_hidden_width:
-                max_hidden_width = elems_per_edge
+            max_hidden_width = max(max_hidden_width, elems_per_edge)
             # Each materialized E-axis buffer incurs at least 1 write + 1 read per edge.
             saved_bytes += 2 * elems_per_edge * int(plan.steps[s].node.spec.itemsize)
 
@@ -778,8 +777,7 @@ def match_general_edge_demat_csr(
         ):
             return None
         fwd_set.add(s)
-        for ch in plan.steps[s].inputs:
-            stack.append(ch)
+        stack.extend(plan.steps[s].inputs)
 
     # 5. Collect and validate all backward E-axis ancestors of edge_grad_step.
     #    May cross from N-axis into E-axis via any runtime_indexed_select(d_out, dst_idx)
@@ -1329,11 +1327,13 @@ def emit_general_edge_demat_kernels(
                         (
                             sc.payload_step,
                             k,
-                            f"{{{{ float vk = active ? ({{expr}}) : 0.0f; "
-                            f"vk += __shfl_down_sync(sub_mask, vk, 4, kSubW); "
-                            f"vk += __shfl_down_sync(sub_mask, vk, 2, kSubW); "
-                            f"vk += __shfl_down_sync(sub_mask, vk, 1, kSubW); "
-                            f"if (l_sub == 0) smem_acc[{off_s + k}][sw_id] += vk; }}}}",
+                            (
+                                f"{{{{ float vk = active ? ({{expr}}) : 0.0f; "
+                                f"vk += __shfl_down_sync(sub_mask, vk, 4, kSubW); "
+                                f"vk += __shfl_down_sync(sub_mask, vk, 2, kSubW); "
+                                f"vk += __shfl_down_sync(sub_mask, vk, 1, kSubW); "
+                                f"if (l_sub == 0) smem_acc[{off_s + k}][sw_id] += vk; }}}}"
+                            ),
                         )
                     )
             else:
@@ -1399,8 +1399,7 @@ def emit_general_edge_demat_kernels(
         if cur in live_bwd or cur in bwd_gather_step_set or cur not in pool:
             continue
         live_bwd.add(cur)
-        for ch in plan.steps[cur].inputs:
-            stk.append(ch)
+        stk.extend(plan.steps[cur].inputs)
     bwd_topo = tuple(sorted(live_bwd))
     bwd_ext_init = frozenset(
         x

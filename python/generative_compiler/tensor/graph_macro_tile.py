@@ -456,8 +456,7 @@ def compute_macro_tile_phases(
                         cp = tile_phase[ch] + 1
                 else:
                     cp = tile_phase[ch]
-                if cp > p:
-                    p = cp
+                p = max(p, cp)
             tile_phase[i] = p
             sub_key[i] = 0
         else:
@@ -498,10 +497,13 @@ def compute_macro_tile_phases(
                     if step_sym[ch] != node_sym or not _is_leading_node_tensor(ch):
                         all_local_ok = False
                         break
-                    if has_e_anc[ch] and tile_phase[ch] == p:
-                        if node_recv_local_phase.get(ch) != p:
-                            all_local_ok = False
-                            break
+                    if (
+                        has_e_anc[ch]
+                        and tile_phase[ch] == p
+                        and node_recv_local_phase.get(ch) != p
+                    ):
+                        all_local_ok = False
+                        break
                 if all_local_ok:
                     node_recv_local_phase[i] = p
 
@@ -732,9 +734,10 @@ def analyze_graph_message_macro_tiles(
                 elif step_sym[ch] == edge_sym:
                     edge_in_set.add(ch)
 
-            if step_sym[i] == edge_sym:
-                if i in output_steps or any(c not in st_set for c in consumers_of[i]):
-                    edge_out_set.add(i)
+            if step_sym[i] == edge_sym and (
+                i in output_steps or any(c not in st_set for c in consumers_of[i])
+            ):
+                edge_out_set.add(i)
 
         # A tile is structurally a backward message-passing block if it scatters
         # to multiple distinct node index maps (e.g. both src_idx and dst_idx),
@@ -770,8 +773,7 @@ def analyze_graph_message_macro_tiles(
         cur_b = peak_b = 0
         for d in diff:
             cur_b += d
-            if cur_b > peak_b:
-                peak_b = cur_b
+            peak_b = max(peak_b, cur_b)
 
         esc_bpu = sum(
             step_bpu[st]
@@ -842,7 +844,7 @@ def _run_macro_tile_mincut_remat(
         nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
     )
     step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
-    tile_phase, _, sub_key, band_local_node_steps, _ = compute_macro_tile_phases(
+    tile_phase, _, sub_key, _, _ = compute_macro_tile_phases(
         nodes, sym_shapes, edge_sym, node_sym, dst_idx_step
     )
     max_phase = max(tile_phase, default=0)
@@ -979,7 +981,7 @@ def _run_macro_tile_mincut_remat(
             elif is_free_view:
                 pass
             else:
-                remat_eq = int(math.ceil(flops_v / ai_target)) + per_node_overhead_bytes
+                remat_eq = math.ceil(flops_v / ai_target) + per_node_overhead_bytes
                 flow_edges.append((src_v, vin, max(1, remat_eq)))
 
             if is_free_view:

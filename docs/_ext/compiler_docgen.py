@@ -179,12 +179,18 @@ def _render_rules_index() -> str:
             "documentation build."
         ),
         "",
-        f"- {_SEMANTICS_ROLE['bit-exact']} (**{n_exact} rules**): "
-        "Strict IEEE-754 bitwise preservation; never reassociates floating-point reductions.",
-        f"- {_SEMANTICS_ROLE['algebraic']} (**{n_alg} rules**): "
-        "Mathematically exact rewrites that may alter floating-point summation/contraction order or fold static graphs.",
-        f"- {_SEMANTICS_ROLE['schedule']} (**{n_sched} rules**): "
-        "Execution, kernel-fusion, memory-packing, or lowering schedules preserving node arithmetic semantics.",
+        (
+            f"- {_SEMANTICS_ROLE['bit-exact']} (**{n_exact} rules**): "
+            "Strict IEEE-754 bitwise preservation; never reassociates floating-point reductions."
+        ),
+        (
+            f"- {_SEMANTICS_ROLE['algebraic']} (**{n_alg} rules**): "
+            "Mathematically exact rewrites that may alter floating-point summation/contraction order or fold static graphs."
+        ),
+        (
+            f"- {_SEMANTICS_ROLE['schedule']} (**{n_sched} rules**): "
+            "Execution, kernel-fusion, memory-packing, or lowering schedules preserving node arithmetic semantics."
+        ),
         "",
         "**Activation legend:**",
         "",

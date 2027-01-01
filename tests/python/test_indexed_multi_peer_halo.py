@@ -771,7 +771,7 @@ def test_async_vs_blocking_transport_parity_delayed_peers_consecutive_layers_and
     # 3 ranks with 20 rows each (60 rows total), feature_shape=(16,) -> 128 B/row.
     # Only 2 boundary rows per rank request remote ghosts (tiny indexed payload vs whole-shard ring shift!).
     owner_rows = (
-        tuple(range(0, 20)),
+        tuple(range(20)),
         tuple(range(20, 40)),
         tuple(range(40, 60)),
     )

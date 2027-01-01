@@ -172,12 +172,14 @@ def _probe_smooth_cutoff_verlet_safe(
             return False
         if float(np.max(np.abs(g2[:4] - g1[:4]))) > 1e-6:
             return False
-        if e_tr > 4 and (
-            float(np.max(np.abs(g1[4:]))) > 1e-6 or float(np.max(np.abs(g2[4:]))) > 1e-6
-        ):
-            return False
-        return True
-    except Exception:
+        return not (
+            e_tr > 4
+            and (
+                float(np.max(np.abs(g1[4:]))) > 1e-06
+                or float(np.max(np.abs(g2[4:]))) > 1e-06
+            )
+        )
+    except (KeyError, ValueError, TypeError, RuntimeError, ArithmeticError, IndexError):
         return False
 
 

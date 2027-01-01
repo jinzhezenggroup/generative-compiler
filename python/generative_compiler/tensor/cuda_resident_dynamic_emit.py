@@ -863,13 +863,12 @@ def _try_emit_warp_2d_matmul(
             nt_dmask: list[list[int]] | None = None
             if demand_masks and s in demand_masks and m_mm <= 32 and n_mm <= 32:
                 _dsym, _dax, _dsh, _dvals = demand_masks[s]
-                if (_dsym is None or (_dsym == reg_sym and _dax == 0)) and len(
-                    _dvals
-                ) == m_mm * n_mm:
-                    if sum(_dvals) <= int(0.75 * m_mm * n_mm):
-                        nt_dmask = [
-                            _dvals[r * n_mm : (r + 1) * n_mm] for r in range(m_mm)
-                        ]
+                if (
+                    (_dsym is None or (_dsym == reg_sym and _dax == 0))
+                    and len(_dvals) == m_mm * n_mm
+                    and sum(_dvals) <= int(0.75 * m_mm * n_mm)
+                ):
+                    nt_dmask = [_dvals[r * n_mm : (r + 1) * n_mm] for r in range(m_mm)]
             a_ld_raw = _mm_load_2d(
                 a_ch_nt, "am", "static_cast<unsigned int>(l_lane)", m_mm, k_nt
             )
@@ -3279,11 +3278,14 @@ def emit_cuda_resident_dynamic_source(
                 ):
                     srcs_ok = False
                     break
-                if src_id in uniform_constants or src_id in static_offsets:
-                    total_src_w += int(_sym_product(sym_shapes[src_id]).factor)
-                elif (
-                    is_dynamic_step[src_id]
-                    and _leading_sym_axis(sym_shapes[src_id], reg_sym_ds) is not None
+                if (
+                    src_id in uniform_constants
+                    or src_id in static_offsets
+                    or (
+                        is_dynamic_step[src_id]
+                        and _leading_sym_axis(sym_shapes[src_id], reg_sym_ds)
+                        is not None
+                    )
                 ):
                     total_src_w += int(_sym_product(sym_shapes[src_id]).factor)
                 else:
@@ -4963,11 +4965,12 @@ def emit_cuda_resident_dynamic_source(
                         if ch_s in ra_set:
                             continue
                         if (
-                            is_dynamic_step[ch_s] or ch_s in mutable_static_steps
-                        ) and plan.steps[ch_s].node.op not in ("input", "constant"):
-                            if ch_s >= reg_a.steps[0]:
-                                hoist_str_ok = False
-                                break
+                            (is_dynamic_step[ch_s] or ch_s in mutable_static_steps)
+                            and plan.steps[ch_s].node.op not in ("input", "constant")
+                            and ch_s >= reg_a.steps[0]
+                        ):
+                            hoist_str_ok = False
+                            break
                     if hoist_str_ok:
                         new_a_steps = tuple(sorted((*reg_a.steps, s_str)))
                         new_a_ext = reg_a.external_outputs | {s_str}
@@ -5163,11 +5166,13 @@ def emit_cuda_resident_dynamic_source(
                             if ch_b in comb_all_set:
                                 continue
                             if (
-                                is_dynamic_step[ch_b] or ch_b in mutable_static_steps
-                            ) and plan.steps[ch_b].node.op not in ("input", "constant"):
-                                if ch_b >= a_first:
-                                    hoist_ok_ab = False
-                                    break
+                                (is_dynamic_step[ch_b] or ch_b in mutable_static_steps)
+                                and plan.steps[ch_b].node.op
+                                not in ("input", "constant")
+                                and ch_b >= a_first
+                            ):
+                                hoist_ok_ab = False
+                                break
                         if not hoist_ok_ab:
                             break
                     if not hoist_ok_ab:
@@ -5682,9 +5687,7 @@ def emit_cuda_resident_dynamic_source(
         while plan.steps[base_sl].virtual:
             st_bv = plan.steps[base_sl]
             op_bv = st_bv.node.op
-            if op_bv in ("reshape", "stop_gradient") and len(st_bv.inputs) == 1:
-                base_sl = st_bv.inputs[0]
-            elif (
+            if (op_bv in ("reshape", "stop_gradient") and len(st_bv.inputs) == 1) or (
                 op_bv == "broadcast"
                 and len(st_bv.inputs) == 1
                 and _sym_product(sym_shapes[base_sl])
@@ -6971,10 +6974,9 @@ def emit_cuda_resident_dynamic_source(
             if _es in interleaved_batched_elided:
                 continue
             _cons_es = all_consumers[_es]
-            if not _cons_es and plan.steps[_es].virtual:
-                interleaved_batched_elided.add(_es)
-                _changed_il = True
-            elif _cons_es and _cons_es.issubset(_gs | interleaved_batched_elided):
+            if (not _cons_es and plan.steps[_es].virtual) or (
+                _cons_es and _cons_es.issubset(_gs | interleaved_batched_elided)
+            ):
                 interleaved_batched_elided.add(_es)
                 _changed_il = True
 
@@ -7200,20 +7202,19 @@ def emit_cuda_resident_dynamic_source(
                         _all_sc_ok = False
                         break
                     # Causal availability check: index map must already exist before reg launches.
-                    if _m_st.node.op != "input":
-                        if (
-                            _cur_map >= _r_first_sc
-                            or _cur_map in csr_absorbed
-                            or _cur_map in bss_absorbed
-                            or _cur_map in mlp_absorbed
-                            or _cur_map in tile_gemm_absorbed
-                            or (
-                                _cur_map in _nl_step_to_reg_sc
-                                and _nl_step_to_reg_sc[_cur_map].steps[0] >= _r_first_sc
-                            )
-                        ):
-                            _all_sc_ok = False
-                            break
+                    if _m_st.node.op != "input" and (
+                        _cur_map >= _r_first_sc
+                        or _cur_map in csr_absorbed
+                        or _cur_map in bss_absorbed
+                        or _cur_map in mlp_absorbed
+                        or _cur_map in tile_gemm_absorbed
+                        or (
+                            _cur_map in _nl_step_to_reg_sc
+                            and _nl_step_to_reg_sc[_cur_map].steps[0] >= _r_first_sc
+                        )
+                    ):
+                        _all_sc_ok = False
+                        break
                     _dst_sid_sc = sym_ids[_dst_sh[0].sym]
                     _matched_scs.append((_sc_i, _cur_map, _dst_sid_sc, _u_w))
                 if _all_sc_ok and _matched_scs:
@@ -8363,7 +8364,7 @@ def emit_cuda_resident_dynamic_source(
     _sb2_by_a: dict[tuple[int, SymDim, int, int, int], list[int]] = {}
     for _gi, (_as, _bs, _mv, _nv, _kd, _cout, _blp, _is_nr_b2) in _sb2_meta.items():
         _sb2_by_a.setdefault((_as, _kd, _mv, _blp, _is_nr_b2), []).append(_gi)
-    for _key_a, _glist in _sb2_by_a.items():
+    for _glist in _sb2_by_a.values():
         if len(_glist) < 2:
             continue
         _used_idx: set[int] = set()
@@ -12779,9 +12780,10 @@ __global__ void __launch_bounds__(256) {kname}(
                     stride = 1
                     for ax in range(len(in_sh) - 1, -1, -1):
                         lo_v, hi_v = int(ranges_v[ax][0]), int(ranges_v[ax][1])
-                        if lo_v != 0 or hi_v != int(nd_in_sh[ax]):
-                            if (stride % 32) != 0:
-                                return False
+                        if (lo_v != 0 or hi_v != int(nd_in_sh[ax])) and (
+                            stride % 32
+                        ) != 0:
+                            return False
                         if not in_sh[ax].is_static:
                             break
                         stride *= int(in_sh[ax].factor)
@@ -13408,8 +13410,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 }
                 for s_r in rem_smem_steps:
                     for u_c, _, _ in step_direct_or_virt_consumers.get(s_r, []):
-                        if pos_of_nl[u_c] > last_use_nl[s_r]:
-                            last_use_nl[s_r] = pos_of_nl[u_c]
+                        last_use_nl[s_r] = max(last_use_nl[s_r], pos_of_nl[u_c])
                     if s_r in smem_alias_targets_nl:
                         last_use_nl[s_r] = len(active_eval_steps) - 1
                 new_smem_offs: dict[int, int] = {}
@@ -13589,15 +13590,13 @@ __global__ void __launch_bounds__(256) {kname}(
                         for iv0, iv1, _, _ in live_sorted:
                             if cand_off + sz_r <= iv0:
                                 break
-                            if iv1 > cand_off:
-                                cand_off = iv1
+                            cand_off = max(cand_off, iv1)
                         _cid = len(_chains)
                         _chain_of[s_r] = _cid
                         _chains.append([cur_pos, last_use_nl[s_r], sz_r, [s_r]])
                     new_smem_offs[s_r] = cand_off
                     live_iv.append((cand_off, cand_off + sz_r, last_use_nl[s_r], s_r))
-                    if cand_off + sz_r > new_smem_peak:
-                        new_smem_peak = cand_off + sz_r
+                    new_smem_peak = max(new_smem_peak, cand_off + sz_r)
                 # Offline descending-size coalesced-chain repacking fallback:
                 # prevents in-place shrink-then-reallocate holes from pushing a
                 # region over the multi-CTA occupancy threshold (target_smem_blk).
@@ -13617,13 +13616,11 @@ __global__ void __launch_bounds__(256) {kname}(
                         for p0, p1 in _conf:
                             if _coff + _csz <= p0:
                                 break
-                            if p1 > _coff:
-                                _coff = p1
+                            _coff = max(_coff, p1)
                         _placed_ch.append((_coff, _coff + _csz, _cb, _cd))
                         for _ms in _cmem:
                             _off_smem_offs[_ms] = _coff
-                        if _coff + _csz > _off_peak:
-                            _off_peak = _coff + _csz
+                        _off_peak = max(_off_peak, _coff + _csz)
                     if _off_peak < new_smem_peak:
                         new_smem_offs = _off_smem_offs
                         new_smem_peak = _off_peak
@@ -21320,10 +21317,12 @@ __global__ void __launch_bounds__(256) {kname_e}(
                     if plan.steps[ch_chk].virtual:
                         continue
                     cs_chk = sym_shapes[ch_chk]
-                    if any(dim.sym == lead_sym_g for dim in cs_chk):
-                        if _leading_sym_axis(cs_chk, lead_sym_g) is None:
-                            can_row_decomp = False
-                            break
+                    if (
+                        any(dim.sym == lead_sym_g for dim in cs_chk)
+                        and _leading_sym_axis(cs_chk, lead_sym_g) is None
+                    ):
+                        can_row_decomp = False
+                        break
                 if not can_row_decomp:
                     break
         pre_g, val_g = _emit_step_compute_stmt(
@@ -21900,10 +21899,12 @@ __global__ void __launch_bounds__(256) {kname}(
                             ):
                                 gen_chunk_ok = False
                                 break
-                        elif st_chk.node.op == "einsum":
-                            if _leading_sym_axis(sym_shapes[d_chk], lead_sym_g) is None:
-                                gen_chunk_ok = False
-                                break
+                        elif (
+                            st_chk.node.op == "einsum"
+                            and _leading_sym_axis(sym_shapes[d_chk], lead_sym_g) is None
+                        ):
+                            gen_chunk_ok = False
+                            break
                         for inp_p, ch_chk in enumerate(st_chk.inputs):
                             if (
                                 inp_p == 0
@@ -21918,10 +21919,12 @@ __global__ void __launch_bounds__(256) {kname}(
                             if plan.steps[ch_chk].virtual:
                                 continue
                             cs_chk = sym_shapes[ch_chk]
-                            if any(dim.sym == lead_sym_g for dim in cs_chk):
-                                if _leading_sym_axis(cs_chk, lead_sym_g) is None:
-                                    gen_chunk_ok = False
-                                    break
+                            if (
+                                any(dim.sym == lead_sym_g for dim in cs_chk)
+                                and _leading_sym_axis(cs_chk, lead_sym_g) is None
+                            ):
+                                gen_chunk_ok = False
+                                break
                         if not gen_chunk_ok:
                             break
                 g_dst_only_n, g_non_dst_n = _classify_step_node_reads((i,))
@@ -22210,8 +22213,7 @@ __global__ void __launch_bounds__(256) {kname}(
             seg_peak_bpu = 0
             for _, db in ev_bpu:
                 cur_bpu += db
-                if cur_bpu > seg_peak_bpu:
-                    seg_peak_bpu = cur_bpu
+                seg_peak_bpu = max(seg_peak_bpu, cur_bpu)
             seg_peak_bpus.append(seg_peak_bpu)
             ext_sl: set[int] = set()
             has_st_acc = False
@@ -22514,8 +22516,9 @@ __global__ void __launch_bounds__(256) {kname}(
                             int(s_rb.band_edge_cap) * bpu_st + (ALIGNMENT - 1)
                         ) & ~(ALIGNMENT - 1)
                         cur_rel += sz_st
-                    if cur_rel - d_offs_table_total > max_stage_payload:
-                        max_stage_payload = cur_rel - d_offs_table_total
+                    max_stage_payload = max(
+                        max_stage_payload, cur_rel - d_offs_table_total
+                    )
                     rb_seg_stage_offsets[idx_rb] = smap
                     band_staging_slot_maps.append((rb_ord, smap))
                 band_staging_total_bytes = d_offs_table_total + max_stage_payload
@@ -25101,7 +25104,7 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
                 else None
             ),
             "chunk_size": int(chunk_size),
-            "num_dyn_slots": int(len(dyn_slot_specs)),
+            "num_dyn_slots": len(dyn_slot_specs),
             "entry_bytes": 8,
         },
         "band_staging_scratch": {
@@ -25144,8 +25147,8 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         "cublas_gemm_count": len(gemm_steps),
         "node_local_region_count": len(node_regions),
         "dag_parallel_lanes": int(max_dag_lanes if has_dag_lanes else 1),
-        "chunked_segments": int(len(best_chunk_segs)),
-        "chunked_capped_slots": int(len(chunk_slot_caps)),
+        "chunked_segments": len(best_chunk_segs),
+        "chunked_capped_slots": len(chunk_slot_caps),
         "chunk_size": int(chunk_size),
         "macro_tile_enabled": bool(_macro_tile_on),
         "macro_tile_receiver_band_segments": int(macro_tile_rb_count),

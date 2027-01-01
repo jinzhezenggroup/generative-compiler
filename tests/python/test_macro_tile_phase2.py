@@ -50,7 +50,7 @@ def _detect_cuda_arch() -> str | None:
         if libcudart.cudaDeviceGetAttribute(ctypes.byref(minor), 76, 0) != 0:
             return None
         return f"sm_{major.value}{minor.value}"
-    except Exception:
+    except (OSError, AttributeError, RuntimeError):
         return None
 
 

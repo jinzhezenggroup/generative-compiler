@@ -2245,13 +2245,17 @@ def can_emit_fused_fp32_mlp(
     # Legacy aligned fast-path (H%64==0, D_IN_PAD<=H, L<=4) uses split-K for H<=192
     # and falls back to 6xV6 for large N; for H==256, verify small_kernel_tpl fits
     # at least (BM=4, BK=16) within max_smem_per_block (e.g. 48 KB on sm_75).
-    if H % 64 == 0 and D_IN_PAD <= H and 2 <= L <= 4:
-        if (
+    if (
+        H % 64 == 0
+        and D_IN_PAD <= H
+        and 2 <= L <= 4
+        and (
             H <= 192
             or (L * max(H, D_IN_PAD) * 4 + 2 * 16 * (H + 4)) * 4 + 256
             <= max_smem_per_block
-        ):
-            return True
+        )
+    ):
+        return True
     kmax = max(H_PAD, D_IN_PAD)
     req_smem_32_8 = (kmax * 32 + 2 * 8 * H_PAD) * 4 + 1024
     return req_smem_32_8 <= max_smem_per_block

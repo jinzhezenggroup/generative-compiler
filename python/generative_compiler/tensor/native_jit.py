@@ -2295,7 +2295,9 @@ def _reconstruct_specs_from_manifest(
                     dyn_map[ax] = (sym_s, factor_val)
                     shape.append(max(1, trace_extents.get(sym_s, 1) * factor_val))
             else:
-                raise ValueError(f"Unsupported manifest sym_shape entry: {dim!r}")
+                raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
+                    f"Unsupported manifest sym_shape entry: {dim!r}"
+                )
         return tuple(shape), dyn_map
 
     input_specs: dict[str, tuple[tuple[int, ...], str]] = {}

@@ -776,7 +776,7 @@ def _detect_cuda_target_and_cc() -> tuple[str, tuple[int, int]] | None:
         if len(parts) != 2 or not all(p.isdigit() for p in parts):
             return None
         major, minor = int(parts[0]), int(parts[1])
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
         return None
     return f"sm_{major}{minor}", (major, minor)
 

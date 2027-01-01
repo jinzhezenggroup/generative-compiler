@@ -619,8 +619,7 @@ def _estimate_peak_live_floats(
         if widths[s] > 0:
             live.add(s)
         cur_live = sum(widths[u] for u in live)
-        if cur_live > peak:
-            peak = cur_live
+        peak = max(peak, cur_live)
         # Retire tensors whose last consumer was this step.
         live = {u for u in live if last_use[u] > idx}
     return peak
@@ -963,8 +962,7 @@ def match_edge_gemm_csr(
                     f"Forward step {s} ({st.node.op}) failed scalar/vector validation.",
                 )
         fwd_set.add(s)
-        for ch in st.inputs:
-            stack.append(ch)
+        stack.extend(st.inputs)
 
     if not fwd_proj_by_step:
         return None, EdgeGemmCsrDiagnostic(
@@ -1107,16 +1105,19 @@ def match_edge_gemm_csr(
     for i, st in enumerate(plan.steps):
         if i in allowed_e_inputs or i in absorbed_all or i in excluded_steps:
             continue
-        if _is_e_step(sym_shapes[i]):
-            if st.virtual and all(
+        if (
+            _is_e_step(sym_shapes[i])
+            and st.virtual
+            and all(
                 (
                     ch in allowed_e_inputs
                     or ch in absorbed_all
                     or _is_static_step(sym_shapes[ch])
                 )
                 for ch in st.inputs
-            ):
-                extra_virt_e.add(i)
+            )
+        ):
+            extra_virt_e.add(i)
 
     # Collect names of static weights used in matched projections so parameter-VJP
     # outputs (e.g. ``bar_w_A`` / ``grad_w_A``) are diagnosed explicitly.
@@ -1238,8 +1239,7 @@ def match_edge_gemm_csr(
             if cur in live_bwd or cur == bwd_gather_step or cur not in pool:
                 continue
             live_bwd.add(cur)
-            for ch in plan.steps[cur].inputs:
-                stk.append(ch)
+            stk.extend(plan.steps[cur].inputs)
         bwd_live_topo = _schedule_min_live_topo(
             plan,
             sym_shapes,

@@ -167,26 +167,29 @@ def coalesce_for_receiver_bands(
     recv_local_node_ops: set[int] = set()
     recv_local_slots: set[int] = set(dst_red_written_slots)
     for idx, op in enumerate(ops):
-        if op_syms[idx] == node_sym and is_pointwise_node[idx]:
-            if any(isinstance(r, int) and r in recv_local_slots for r in op.reads):
-                # Ensure no operand comes from a non-dst-csr E->N accum op.
-                bad_pred = False
-                for r in op.reads:
-                    if isinstance(r, int):
-                        wp = slot_writer_op.get(r)
-                        if (
-                            wp is not None
-                            and op_syms[wp] == edge_sym
-                            and op_kinds[wp] == "accum"
-                            and not is_dst_csr_red[wp]
-                        ):
-                            bad_pred = True
-                            break
-                if not bad_pred:
-                    recv_local_node_ops.add(idx)
-                    for w in op.writes:
-                        if isinstance(w, int):
-                            recv_local_slots.add(w)
+        if (
+            op_syms[idx] == node_sym
+            and is_pointwise_node[idx]
+            and any(isinstance(r, int) and r in recv_local_slots for r in op.reads)
+        ):
+            # Ensure no operand comes from a non-dst-csr E->N accum op.
+            bad_pred = False
+            for r in op.reads:
+                if isinstance(r, int):
+                    wp = slot_writer_op.get(r)
+                    if (
+                        wp is not None
+                        and op_syms[wp] == edge_sym
+                        and op_kinds[wp] == "accum"
+                        and not is_dst_csr_red[wp]
+                    ):
+                        bad_pred = True
+                        break
+            if not bad_pred:
+                recv_local_node_ops.add(idx)
+                for w in op.writes:
+                    if isinstance(w, int):
+                        recv_local_slots.add(w)
 
     # Backward prune recv_local_node_ops to those actually consumed by an
     # edge_sym op via dst_idx (never pull post-hop node MLPs into a band).
@@ -385,15 +388,13 @@ def coalesce_for_receiver_bands(
             pu = asap_phase[u]
             for v in succs[u]:
                 cand_p = pu + _phase_step(u, v)
-                if cand_p > asap_phase[v]:
-                    asap_phase[v] = cand_p
+                asap_phase[v] = max(asap_phase[v], cand_p)
 
         need_phase = list(asap_phase)
         for u in reversed(topo_ord):
             if succs[u]:
                 al = min(need_phase[v] - _phase_step(u, v) for v in succs[u])
-                if al > need_phase[u]:
-                    need_phase[u] = al
+                need_phase[u] = max(need_phase[u], al)
 
         # Narrowing-consumer ALAP guard (identical to coalesce_symbolic_dag_ops).
         if slot_bytes:
@@ -485,9 +486,7 @@ def coalesce_for_receiver_bands(
             if nb_acc and _resource_conflict(op_k.writes, nb_acc):
                 return False
             if gi in bridge_node_ops:
-                if _resource_conflict(op_k.writes, tuple(written_targets)):
-                    return False
-                return True
+                return not _resource_conflict(op_k.writes, tuple(written_targets))
             if ck == "accum":
                 acc_w = op_k.accum_writes or op_k.writes
                 if _resource_conflict(
@@ -497,12 +496,15 @@ def coalesce_for_receiver_bands(
             # Any edge_sym op reading a band_node_target must read it via dst_idx only.
             if band_node_targets:
                 for r in op_k.reads:
-                    if isinstance(r, int) and r in band_node_targets:
-                        if (
+                    if (
+                        isinstance(r, int)
+                        and r in band_node_targets
+                        and (
                             r not in reads_dst_only_node[gi]
                             or r in reads_non_dst_node[gi]
-                        ):
-                            return False
+                        )
+                    ):
+                        return False
             return True
 
         def _record_in_cluster(gi: int) -> None:
@@ -653,13 +655,16 @@ def select_receiver_band_segments(
                 bad_node_read = False
                 if band_node_slots:
                     for r in op_k.reads:
-                        if isinstance(r, int) and r in band_node_slots:
-                            if (
+                        if (
+                            isinstance(r, int)
+                            and r in band_node_slots
+                            and (
                                 r not in reads_dst_only_node[idx_op]
                                 or r in reads_non_dst_node[idx_op]
-                            ):
-                                bad_node_read = True
-                                break
+                            )
+                        ):
+                            bad_node_read = True
+                            break
                 if bad_node_read:
                     break
 
@@ -717,9 +722,12 @@ def select_receiver_band_segments(
                 if not ops[c_idx].reads_scratch:
                     continue
                 prod_c = producers[c_idx]
-                if prod_c is not None and seg_lo <= prod_c <= seg_hi:
-                    if escaped_prod is None or prod_c < escaped_prod:
-                        escaped_prod = prod_c
+                if (
+                    prod_c is not None
+                    and seg_lo <= prod_c <= seg_hi
+                    and (escaped_prod is None or prod_c < escaped_prod)
+                ):
+                    escaped_prod = prod_c
             if escaped_prod is None:
                 break
             seg_hi = escaped_prod - 1
@@ -745,12 +753,15 @@ def select_receiver_band_segments(
                     for w in ops[oi].writes:
                         if isinstance(w, int):
                             produced_n_slots.add(w)
-                elif op_syms[oi] == edge_sym and produced_n_slots:
-                    if any(
+                elif (
+                    op_syms[oi] == edge_sym
+                    and produced_n_slots
+                    and any(
                         isinstance(r, int) and r in produced_n_slots
                         for r in ops[oi].reads
-                    ):
-                        uses_rb = True
+                    )
+                ):
+                    uses_rb = True
             if not uses_rb:
                 eff_node_ops = frozenset()
 
@@ -844,8 +855,7 @@ def select_receiver_band_segments(
         cur_bpu = peak_bpu = 0
         for _, db in ev_bpu:
             cur_bpu += db
-            if cur_bpu > peak_bpu:
-                peak_bpu = cur_bpu
+            peak_bpu = max(peak_bpu, cur_bpu)
 
         ext_in_e: set[int] = set()
         ext_out_e: set[int] = set()

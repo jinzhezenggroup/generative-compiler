@@ -250,9 +250,9 @@ def _unwrap_u_slice(
             for ax, d in enumerate(src_sh):
                 if d.sym == e_sym and int(d.factor) == 1 and dyn_ax < 0:
                     dyn_ax = ax
-                elif dyn_ax < 0 and d.is_static and int(d.factor) == 1:
-                    continue
-                elif dyn_ax >= 0 and d.is_static:
+                elif (dyn_ax < 0 and d.is_static and int(d.factor) == 1) or (
+                    dyn_ax >= 0 and d.is_static
+                ):
                     continue
                 else:
                     ok = False
@@ -282,9 +282,9 @@ def _unwrap_u_slice(
             for ax, d in enumerate(src_sh):
                 if d.sym == e_sym and int(d.factor) == 1 and dyn_ax < 0:
                     dyn_ax = ax
-                elif dyn_ax < 0 and d.is_static and int(d.factor) == 1:
-                    continue
-                elif dyn_ax >= 0 and d.is_static:
+                elif (dyn_ax < 0 and d.is_static and int(d.factor) == 1) or (
+                    dyn_ax >= 0 and d.is_static
+                ):
                     continue
                 else:
                     ok = False
@@ -1121,10 +1121,14 @@ def _csr_ptr_setup_code(
     if can_use_auto_csr and e_sym == "E" and n_sym == "N":
         return [
             "    const bool use_ext_csr = (ctx->csr.d_row_ptr != nullptr && ctx->csr.n_nodes == n_nodes);",
-            "    const int32_t* d_rptr = use_ext_csr ? ctx->csr.d_row_ptr"
-            " : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);",
-            "    const int32_t* d_rval = use_ext_csr ? nullptr"
-            " : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);",
+            (
+                "    const int32_t* d_rptr = use_ext_csr ? ctx->csr.d_row_ptr"
+                " : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset + 256ULL);"
+            ),
+            (
+                "    const int32_t* d_rval = use_ext_csr ? nullptr"
+                " : reinterpret_cast<const int32_t*>(ctx->dynamic_arena + ctx->auto_csr_offset);"
+            ),
             "    const bool csr_ready = (use_ext_csr || ctx->auto_csr_offset != 0ULL);",
         ]
     return [

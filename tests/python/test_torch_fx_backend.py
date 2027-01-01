@@ -243,7 +243,7 @@ def test_remat_3bii_protects_mutable_static_arena_lifetime() -> None:
         reads = {int(v) for v in re.findall(r"static_arena\s*\+\s*(\d+)ULL", body)}
         kernels[kname] = (reads, writes)
 
-    m_ev = re.search(r"int gqc_cuda_eval\(.*?^\}", src, re.S | re.M)
+    m_ev = re.search(r"int gqc_cuda_eval\(.*?^\}", src, re.DOTALL | re.MULTILINE)
     assert m_ev is not None
     first_writer: dict[int, str] = {}
     last_writer: dict[int, str] = {}

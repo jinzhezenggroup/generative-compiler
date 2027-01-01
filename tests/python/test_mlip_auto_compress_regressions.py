@@ -85,7 +85,7 @@ def _detect_cuda_target() -> str | None:
         if len(parts) != 2 or not all(p.isdigit() for p in parts):
             return None
         return f"sm_{parts[0]}{parts[1]}"
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
         return None
 
 

@@ -100,8 +100,7 @@ def _peak_bpu_for_sym(
     peak = 0
     for delta in diff:
         cur += delta
-        if cur > peak:
-            peak = cur
+        peak = max(peak, cur)
     return peak
 
 

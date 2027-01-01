@@ -1258,9 +1258,9 @@ def _compute_input_regime_signature(
                         min_pos = min(min_pos, float(np.min(nz)))
         # Bucket magnitudes by power-of-2 exponent so nearby samples in the
         # same physical regime share a signature while distinct regimes diverge.
-        max_bucket = -999 if max_abs == 0.0 else int(math.floor(math.log2(max_abs)))
+        max_bucket = -999 if max_abs == 0.0 else math.floor(math.log2(max_abs))
         min_bucket = (
-            -999 if not math.isfinite(min_pos) else int(math.floor(math.log2(min_pos)))
+            -999 if not math.isfinite(min_pos) else math.floor(math.log2(min_pos))
         )
         summary[name] = {
             "shape": list(node.spec.shape),
@@ -1694,7 +1694,7 @@ class _RetypedSpecHolder:
 class _ProxyNode:
     """Lightweight node view with retyped floating dtype and quantized coeffs."""
 
-    __slots__ = ("op", "inputs", "spec", "attrs", "attributes")
+    __slots__ = ("attributes", "attrs", "inputs", "op", "spec")
 
     def __init__(
         self,
@@ -2319,8 +2319,10 @@ def _backend_supports_tier(
     ):
         return (
             False,
-            f"CUDA target {cuda_info.architecture} (sm_{cuda_info.compute_capability_major}x) "
-            f"does not support BF16 Tensor Cores",
+            (
+                f"CUDA target {cuda_info.architecture} (sm_{cuda_info.compute_capability_major}x) "
+                f"does not support BF16 Tensor Cores"
+            ),
         )
     return True, ""
 
@@ -2554,7 +2556,7 @@ def _analyze_regions_on_calibration(
                         {out_name: np.ones(out_spec.shape, dtype=np.float64)},
                         selected=None,
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - best-effort VJP sensitivity probe
                     logging.getLogger(__name__).debug(
                         "Skipping VJP sensitivity estimate for output %r: %s",
                         out_name,
@@ -3398,12 +3400,13 @@ def search_per_region_precision(
                     cost_score=baseline_eval.cost_score,
                 )
                 effective_tiers = dict(baseline_tiers)
-    elif norm_backend == "webgpu":
-        if any(_TIER_SPECS[t][3] == "float64" for t in effective_tiers.values()):
-            fallback_reasons.append(
-                "backend 'webgpu' lacks native f64 buffers; float64 regions lower "
-                "via Dekker double-single vec2<f32> (~48-bit significand)"
-            )
+    elif norm_backend == "webgpu" and any(
+        _TIER_SPECS[t][3] == "float64" for t in effective_tiers.values()
+    ):
+        fallback_reasons.append(
+            "backend 'webgpu' lacks native f64 buffers; float64 regions lower "
+            "via Dekker double-single vec2<f32> (~48-bit significand)"
+        )
 
     # Measure steady-state execution time for selected candidate and baseline.
     steady_state_time_s = _measure_steady_state(

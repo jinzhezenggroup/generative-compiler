@@ -607,9 +607,12 @@ class TfGraphDefLowerer:
     # ------------------------------------------------------------------
     def resolve_float_dtype(self, dtype: str | None = None) -> str:
         """Apply ``float_dtype_override`` if configured."""
-        if self.float_dtype_override is not None:
-            if dtype in (None, "float32", "float64"):
-                return self.float_dtype_override
+        if self.float_dtype_override is not None and dtype in (
+            None,
+            "float32",
+            "float64",
+        ):
+            return self.float_dtype_override
         return dtype if dtype is not None else self.default_float_dtype
 
     def coerce_np_array(self, arr: np.ndarray) -> np.ndarray:
@@ -1521,12 +1524,11 @@ class TfGraphDefLowerer:
             sa = self.as_symbolic(a)
             sb = self.as_symbolic(b, dtype=sa.dtype)
         assert sa is not None and sb is not None
-        if sa.dtype != sb.dtype:
-            # Promote float32 + float64 -> float64 unless float_dtype_override applies.
-            if "float64" in (sa.dtype, sb.dtype):
-                dt = self.resolve_float_dtype("float64")
-                sa = self.as_symbolic(sa, dtype=dt)
-                sb = self.as_symbolic(sb, dtype=dt)
+        # Promote float32 + float64 -> float64 unless float_dtype_override applies.
+        if sa.dtype != sb.dtype and "float64" in (sa.dtype, sb.dtype):
+            dt = self.resolve_float_dtype("float64")
+            sa = self.as_symbolic(sa, dtype=dt)
+            sb = self.as_symbolic(sb, dtype=dt)
         return sa, sb
 
     def _binary_arith(

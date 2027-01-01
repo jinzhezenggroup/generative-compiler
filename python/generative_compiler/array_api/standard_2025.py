@@ -222,12 +222,12 @@ def __array_namespace_info__() -> ArrayNamespaceInfo:
     return ArrayNamespaceInfo()
 
 
-def _const_like(x: SymbolicArray, value: Fraction | int | float) -> SymbolicArray:
+def _const_like(x: SymbolicArray, value: Fraction | float) -> SymbolicArray:
     """Build a scalar constant matching ``x``'s real floating dtype."""
     return _ns._generic_exact_scalar(value, dtype=x.dtype, name="constant")
 
 
-def _broadcast_const(x: SymbolicArray, value: Fraction | int | float) -> SymbolicArray:
+def _broadcast_const(x: SymbolicArray, value: Fraction | float) -> SymbolicArray:
     return _ns._broadcast_generic(_const_like(x, value), x.shape)
 
 
@@ -769,8 +769,8 @@ def diff(
 
 
 def linspace(
-    start: int | float | Fraction,
-    stop: int | float | Fraction,
+    start: float | Fraction,
+    stop: float | Fraction,
     num: int,
     /,
     *,
@@ -904,7 +904,7 @@ def vector_norm(
     *,
     axis: int | tuple[int, ...] | None = None,
     keepdims: builtins.bool = False,
-    ord: int | float | Fraction = 2,
+    ord: float | Fraction = 2,
 ) -> SymbolicArray:
     """Compute vector norm along ``axis`` for ``ord`` in {2, 1, inf, -inf, 0, p > 0}."""
     value = _ns._array(x, "linalg.vector_norm")
@@ -937,7 +937,7 @@ def matrix_norm(
     /,
     *,
     keepdims: builtins.bool = False,
-    ord: str | int | float = "fro",
+    ord: str | float = "fro",
 ) -> SymbolicArray:
     """Compute matrix norm over the last two axes (``'fro'``, ``1``, ``-1``, ``inf``, ``-inf``)."""
     value = _ns._array(x, "linalg.matrix_norm")

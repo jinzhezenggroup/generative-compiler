@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pytest
 from generative_compiler.common.cuda_target import cuda_target_info
@@ -239,7 +241,7 @@ def test_receiver_band_partitioning_complete_rows_empty_and_high_degree() -> Non
     # Verify exact full partition of [0, N) and [0, E) with zero gaps or overlaps.
     assert bands[0][0] == 0
     assert bands[-1][1] == len(row_ptr) - 1
-    for prev, nxt in zip(bands, bands[1:], strict=False):
+    for prev, nxt in itertools.pairwise(bands):
         assert prev[1] == nxt[0]
         assert prev[3] == nxt[2]
     for n0, n1, e0, e1 in bands:

@@ -1302,14 +1302,14 @@ def _program_sym_shapes(
     )
 
     class _StepProxy:
-        __slots__ = ("node", "inputs")
+        __slots__ = ("inputs", "node")
 
         def __init__(self, nd: tensor_ir.Node, ins: tuple[int, ...]) -> None:
             self.node = nd
             self.inputs = ins
 
     class _PlanProxy:
-        __slots__ = ("steps", "inputs")
+        __slots__ = ("inputs", "steps")
 
         def __init__(self, steps: list[_StepProxy]) -> None:
             self.steps = steps
@@ -1392,7 +1392,7 @@ def analyze_primal_sparse_matrix_pairs(
                 dyn_axes[nd.attrs["name"]] = {0: "_B"}
     try:
         sym_shapes = _program_sym_shapes(program, dyn_axes)
-    except Exception:
+    except (ValueError, TypeError, KeyError, IndexError, RuntimeError):
         sym_shapes = [
             tuple(SymDim(None, int(d)) for d in nd.spec.shape) for nd in nodes
         ]
@@ -1488,14 +1488,14 @@ def compact_static_linear_chains(
     # The linear-chain compaction loop immediately below then collapses the
     # `scatter_add` and downstream gather/add chains directly onto the compact Q-wide output.
     class _StepProxyC:
-        __slots__ = ("node", "inputs")
+        __slots__ = ("inputs", "node")
 
         def __init__(self, nd: tensor_ir.Node, ins: tuple[int, ...]) -> None:
             self.node = nd
             self.inputs = ins
 
     class _PlanProxyC:
-        __slots__ = ("steps", "inputs")
+        __slots__ = ("inputs", "steps")
 
         def __init__(self, st_list: list[_StepProxyC]) -> None:
             self.steps = st_list
@@ -1781,8 +1781,7 @@ def _compact_stage1_linear_chains(
                 continue
             if nodes[c].op in nonview_wide_ops:
                 wc = _static_size(c)
-                if wc > best_w:
-                    best_w = wc
+                best_w = max(best_w, wc)
             if c in max_nonview_anc_width and max_nonview_anc_width[c] > best_w:
                 best_w = max_nonview_anc_width[c]
         max_nonview_anc_width[i] = best_w

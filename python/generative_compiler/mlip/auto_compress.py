@@ -676,8 +676,10 @@ def _screen_gemm_format(
                 if op_rel_err > tol_budget:
                     return (
                         False,
-                        f"operand {m} loses precision in {fmt.upper()} subnormal/underflow range "
-                        f"(rel_err={op_rel_err:.2e} > {tol_budget:.2e})",
+                        (
+                            f"operand {m} loses precision in {fmt.upper()} subnormal/underflow range "
+                            f"(rel_err={op_rel_err:.2e} > {tol_budget:.2e})"
+                        ),
                         op_rel_err,
                     )
 
@@ -699,21 +701,27 @@ def _screen_gemm_format(
     if not math.isfinite(local_rel_err) or local_rel_err > tol_budget:
         return (
             False,
-            f"{fmt.upper()} rounded-operand contraction error {local_rel_err:.2e} "
-            f"exceeds budget {tol_budget:.2e} (cancel_cond={cancel_cond:.1f})",
+            (
+                f"{fmt.upper()} rounded-operand contraction error {local_rel_err:.2e} "
+                f"exceeds budget {tol_budget:.2e} (cancel_cond={cancel_cond:.1f})"
+            ),
             local_rel_err,
         )
     if cancel_cond * fmt_eps > tol_budget:
         return (
             False,
-            f"{fmt.upper()} cancellation risk (cancel_cond={cancel_cond:.1f}, "
-            f"cancel_cond*eps={cancel_cond * fmt_eps:.2e} > {tol_budget:.2e})",
+            (
+                f"{fmt.upper()} cancellation risk (cancel_cond={cancel_cond:.1f}, "
+                f"cancel_cond*eps={cancel_cond * fmt_eps:.2e} > {tol_budget:.2e})"
+            ),
             local_rel_err,
         )
     return (
         True,
-        f"GEMM operands and contraction safe in {fmt.upper()} "
-        f"(local_rel_err={local_rel_err:.2e}, cancel_cond={cancel_cond:.1f})",
+        (
+            f"GEMM operands and contraction safe in {fmt.upper()} "
+            f"(local_rel_err={local_rel_err:.2e}, cancel_cond={cancel_cond:.1f})"
+        ),
         local_rel_err,
     )
 
@@ -808,7 +816,7 @@ def _eval_program_precision(
                     f"evaluation error at {names[node]} ({node.op}): {exc}",
                     "eval_error",
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - report arbitrary interpreter evaluation failure as eval_error
                 return (
                     None,
                     f"evaluation error at {names[node]} ({node.op}): {exc}",
@@ -1172,9 +1180,12 @@ def synthesize_mixed_precision_plan(
                         f"(FP32 rejected: {fp32_msg}; cancel_cond={cancel_cond:.1f})."
                     )
             gemm_tiers.append(tier)
-            if is_global_reduction and tier != "fp64_accum":
-                if cond * _EPS_FP32 > eff_tol * 0.25 or nd.spec.dtype == "float64":
-                    needs_fp64_accum = True
+            if (
+                is_global_reduction
+                and tier != "fp64_accum"
+                and (cond * _EPS_FP32 > eff_tol * 0.25 or nd.spec.dtype == "float64")
+            ):
+                needs_fp64_accum = True
         elif is_global_reduction:
             if cond * _EPS_FP32 > eff_tol * 0.25 or nd.spec.dtype == "float64":
                 tier = "fp64_accum"
@@ -1495,7 +1506,7 @@ def auto_compress_edge_mlip(
         raise ValueError(f"trace_n_atoms must be >= 1, got {trace_n_atoms}")
     if int(trace_n_edges) < 1:
         raise ValueError(f"trace_n_edges must be >= 1, got {trace_n_edges}")
-    valid_intervals = sorted(set(int(k) for k in candidate_intervals if int(k) >= 8))
+    valid_intervals = sorted({int(k) for k in candidate_intervals if int(k) >= 8})
     if not valid_intervals:
         raise ValueError("candidate_intervals must include at least one integer >= 8")
 

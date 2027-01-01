@@ -1343,13 +1343,12 @@ def _is_node_local_step(
     if out_sym_ax is None:
         return False
     nl_out_top = _nonlead_sym_layout(ss, node_sym)
-    if nl_out_top is not None:
-        # Non-leading `(B_static, node_sym, w_tail)` in 1-warp-per-node
-        # NodeLocal requires warp-coalesced trailing width (`w_tail % 32 == 0`)
-        # so it never emits stride-`sym` uncoalesced accesses or breaks E-axis
-        # L2 chunking on narrow `(B, E, 1)` shapes.
-        if nl_out_top[1] < 32 or (nl_out_top[1] % 32) != 0:
-            return False
+    # Non-leading `(B_static, node_sym, w_tail)` in 1-warp-per-node
+    # NodeLocal requires warp-coalesced trailing width (`w_tail % 32 == 0`)
+    # so it never emits stride-`sym` uncoalesced accesses or breaks E-axis
+    # L2 chunking on narrow `(B, E, 1)` shapes.
+    if nl_out_top is not None and (nl_out_top[1] < 32 or (nl_out_top[1] % 32) != 0):
+        return False
     # Check transitive virtual inputs & materialized operands, stopping before
     # `inputs[0]` of `runtime_indexed_select` (the indexed table on another
     # symbol, which is validated explicitly in the `runtime_indexed_select` branch).
@@ -1398,9 +1397,8 @@ def _is_node_local_step(
             in_rs = sym_shapes[plan.steps[idx].inputs[0]]
             nl_out = _nonlead_sym_layout(out_rs, node_sym)
             nl_in = _nonlead_sym_layout(in_rs, node_sym)
-            if nl_out is not None or nl_in is not None:
-                if nl_out != nl_in:
-                    return False
+            if (nl_out is not None or nl_in is not None) and nl_out != nl_in:
+                return False
         if nd.op == "concat":
             ax_cc = int(nd.attrs["axis"])
             if not sym_shapes[idx][ax_cc].is_static:

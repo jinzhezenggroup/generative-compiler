@@ -187,8 +187,7 @@ def test_scan_spin_fraction_257_point_cpu_regression_four_configs(
                 },
             ).outputs
             point_err = max(_relative_or_abs_error(float(out[k]), ref[k]) for k in ref)
-            if point_err > max_err:
-                max_err = point_err
+            max_err = max(max_err, point_err)
             if point_err > 1e-12:
                 fail_points += 1
         div_count = sum(1 for n in joint_prog.live_nodes if n.op == "divide")
@@ -439,7 +438,7 @@ def test_unproven_domain_assumptions_and_zero_denominators() -> None:
     x = _scalar_input("x")
     zero_prog = Program({"z": add(x, x, coefficients=(1, -1))})
     unbounded = MathDomain((DomainAssumption("x", finite=False),))
-    opt_ub, rep_ub = optimize_tensor_math(zero_prog, domain=unbounded, policy=policy)
+    _opt_ub, rep_ub = optimize_tensor_math(zero_prog, domain=unbounded, policy=policy)
     assert rep_ub.changed is False
     assert any("unproven_finite_operand" in r for r in rep_ub.rejected_reasons)
 
@@ -815,7 +814,7 @@ def test_adversarial_positive_sums_unequal_coefficients_soundness() -> None:
 
     # With a >= 0, b >= 0 AND a + b > 0, 2*a + b = (a + b) + a > 0 IS sound!
     dom_nonneg_pos_sum = MathDomain.nonnegative("a", "b", positive_sums=(("a", "b"),))
-    opt_nn, rep_nn = optimize_tensor_math(
+    _opt_nn, rep_nn = optimize_tensor_math(
         prog_unequal, domain=dom_nonneg_pos_sum, policy=policy
     )
     assert rep_nn.changed is True
@@ -874,7 +873,9 @@ def test_adversarial_interval_mul_zero_endpoint_strictness() -> None:
             ),
         )
     )
-    opt_open, rep_open = optimize_tensor_math(prog, domain=dom_open_zero, policy=policy)
+    _opt_open, rep_open = optimize_tensor_math(
+        prog, domain=dom_open_zero, policy=policy
+    )
     assert rep_open.changed is True
 
 
@@ -919,7 +920,7 @@ def test_adversarial_finiteness_and_boundary_cancellation_guards() -> None:
 
     # 5. a - a under empty MathDomain() must NOT assume a is finite!
     prog_aa = Program({"y": add(a, a, coefficients=(1, -1))})
-    opt_aa, rep_aa = optimize_tensor_math(prog_aa, domain=MathDomain(), policy=policy)
+    _opt_aa, rep_aa = optimize_tensor_math(prog_aa, domain=MathDomain(), policy=policy)
     assert rep_aa.changed is False
     assert any("unproven_finite_operand" in r for r in rep_aa.rejected_reasons)
 
@@ -931,7 +932,7 @@ def test_adversarial_finiteness_and_boundary_cancellation_guards() -> None:
             DomainAssumption("b", finite=True),
         )
     )
-    opt_infa, rep_infa = optimize_tensor_math(
+    _opt_infa, rep_infa = optimize_tensor_math(
         prog_ab_over_a, domain=dom_inf_a, policy=policy
     )
     assert rep_infa.changed is False
@@ -939,7 +940,7 @@ def test_adversarial_finiteness_and_boundary_cancellation_guards() -> None:
 
     # 7. 2*a - a with finite=False must NOT simplify (2*inf - inf = NaN)!
     prog_2a_minus_a = Program({"y": add(a, a, coefficients=(2, -1))})
-    opt_2a, rep_2a = optimize_tensor_math(
+    _opt_2a, rep_2a = optimize_tensor_math(
         prog_2a_minus_a, domain=dom_inf_a, policy=policy
     )
     assert rep_2a.changed is False
@@ -948,7 +949,7 @@ def test_adversarial_finiteness_and_boundary_cancellation_guards() -> None:
     #    (at a = +inf, 1 / (1 / +inf) = 1 / 0 raises, whereas a = +inf).
     one_c = constant(1, TensorSpec(dtype="float64", role="constant"))
     prog_double_inv = Program({"y": divide(one_c, divide(one_c, a))})
-    opt_dinv, rep_dinv = optimize_tensor_math(
+    _opt_dinv, rep_dinv = optimize_tensor_math(
         prog_double_inv, domain=dom_inf_a, policy=policy
     )
     assert rep_dinv.changed is False

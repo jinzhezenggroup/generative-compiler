@@ -293,9 +293,12 @@ class CoreAtenFxLowerer:
             "aten.detach.default",
             "aten.lift_fresh_copy.default",
         ):
-            if name == "aten.detach.default" and _is_sym(args[0]):
-                if args[0].dtype in ("float32", "float64", "complex64", "complex128"):
-                    return tr.stop_gradient(args[0])
+            if (
+                name == "aten.detach.default"
+                and _is_sym(args[0])
+                and args[0].dtype in ("float32", "float64", "complex64", "complex128")
+            ):
+                return tr.stop_gradient(args[0])
             if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
                 return args[0]
             if id(args[0]) in self._const_int_vals:
@@ -882,9 +885,12 @@ class CoreAtenFxLowerer:
             return tr.concat(tensors, axis=ax)
 
         if name == "aten.select.int":
-            if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
-                if int(args[1]) == 0:
-                    return args[0][1][int(args[2])]
+            if (
+                isinstance(args[0], tuple)
+                and args[0][0] == "_int_stack"
+                and int(args[1]) == 0
+            ):
+                return args[0][1][int(args[2])]
             x = _ensure_sym(tr, args[0])
             ax = _normalize_axis(int(args[1]), x.ndim)
             idx = int(args[2])

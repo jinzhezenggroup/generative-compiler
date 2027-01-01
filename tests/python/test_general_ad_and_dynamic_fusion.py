@@ -771,8 +771,7 @@ def test_selective_dynamic_rematerialization_reduces_peak_memory() -> None:
         peak = 0
         for d in diff:
             cur += d
-            if cur > peak:
-                peak = cur
+            peak = max(peak, cur)
         return peak
 
     plan_base = plan_cuda(grad_prog, target, max_bytes=2 * 1024**3)

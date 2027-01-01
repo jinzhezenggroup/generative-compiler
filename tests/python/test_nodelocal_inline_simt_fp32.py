@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import subprocess
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -49,8 +50,6 @@ def _detect_gpu_target() -> str | None:
     if _find_nvcc() is None:
         return None
     try:
-        import subprocess
-
         out = subprocess.check_output(
             [
                 "nvidia-smi",
@@ -64,7 +63,7 @@ def _detect_gpu_target() -> str | None:
             return None
         cc = out.splitlines()[0].strip().replace(".", "")
         return f"sm_{cc}"
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
         return None
 
 

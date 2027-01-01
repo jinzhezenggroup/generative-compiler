@@ -465,7 +465,7 @@ def _build_param_schema(
     explicit_group_id: dict[str, int] = {}
     next_gid = 0
     if tied_param_groups:
-        for _gname, members in tied_param_groups.items():
+        for members in tied_param_groups.values():
             gid = next_gid
             next_gid += 1
             for member in members:

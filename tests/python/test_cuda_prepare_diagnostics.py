@@ -44,7 +44,7 @@ def _detect_cuda_arch() -> str | None:
             return None
         major, minor = out.splitlines()[0].strip().split(".")
         return f"sm_{int(major)}{int(minor)}"
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
         return None
 
 

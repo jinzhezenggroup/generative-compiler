@@ -2123,9 +2123,7 @@ def _emit_scalar_edge_subgraph(
                     )
             res = []
             for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                elif e0[k] in ("0.0f", "0.0"):
+                if (needed is not None and k not in needed) or e0[k] in ("0.0f", "0.0"):
                     res.append(zero_lit)
                 elif denom_const_f is not None:
                     vn = f"{var_prefix}_{s}_{k}"

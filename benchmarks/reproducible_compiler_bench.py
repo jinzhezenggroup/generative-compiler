@@ -227,7 +227,7 @@ def bench_dynamic_mlip(
             "torch_version": torch.__version__,
             "execution_path": get_last_torch_compile_execution(),
         }
-    except Exception as exc:
+    except (ImportError, RuntimeError, OSError) as exc:
         torch_info = {"available": False, "reason": str(exc)}
 
     return {
@@ -253,7 +253,7 @@ def bench_torch_compile_mlp(
     try:
         import torch
         from generative_compiler.torch_fx import get_last_torch_compile_execution
-    except Exception as exc:
+    except (ImportError, RuntimeError, OSError) as exc:
         return {
             "name": f"torch_compile_mlp_B{batch}_W{width}",
             "domain": "pytorch_fx",
@@ -322,7 +322,7 @@ def bench_jax_jaxpr_lowering(
         import jax
         import jax.numpy as jnp
         from generative_compiler.jax_jaxpr.lower import lower_jaxpr_to_tensor_ir
-    except Exception as exc:
+    except (ImportError, RuntimeError, OSError) as exc:
         return {
             "name": f"jax_jaxpr_mlp_B{batch}_W{width}",
             "domain": "jax_jaxpr",
