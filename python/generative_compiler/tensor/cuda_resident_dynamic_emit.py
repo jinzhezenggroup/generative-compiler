@@ -55,6 +55,7 @@ from ._cuda_dynamic.tile_gemm_fusion import (
     TileCrossGemmRegion,
     emit_tile_cross_gemm_helpers,
     emit_tile_cross_gemm_kernel,
+    emit_tile_cross_gemm_simt_kernel,
     match_tile_cross_gemm_regions,
 )
 from .cpu_resident_dynamic_emit import _uniform_constant_value
@@ -2251,15 +2252,25 @@ def emit_cuda_resident_dynamic_source(
             if k_rd in mlp_absorbed:
                 row_dot_info.pop(k_rd, None)
 
-    # 2c. General Tile-IR Cross-GEMM 2-Layer BF16/FP16 Tensor Core fusion:
+    # 2c. General Tile-IR Cross-GEMM 2-Layer fusion:
     #     Matches arbitrary 2-GEMM chains (G1 -> lane-private pointwise DAG -> G2)
-    #     on any dynamic leading axis (E or N) and fuses them into a single sm_80+
-    #     MMA kernel keeping the intermediate activation tile in shared memory.
+    #     on any dynamic leading axis (E or N) and fuses them into either a single
+    #     sm_80+ BF16/FP16 MMA kernel or a strict IEEE FP32 SIMT register-tiled
+    #     kernel keeping the intermediate activation tile in shared memory.
+    #     For strict FP32 SIMT, restrict to high-cardinality non-target dynamic
+    #     axes (e.g. edge axis E) where grid parallelism saturates all SMs without
+    #     Split-K, keeping small target-axis (N) projections on cuBLAS Split-K.
+    tile_gemm_simt_fp32 = gemm_precision == "fp32"
+    _idx_tgt_syms = frozenset((index_target_symbols or {}).values())
+    _simt_allowed_syms = (
+        frozenset(s for s in sym_order if s not in _idx_tgt_syms)
+        if (tile_gemm_simt_fp32 and len(sym_order) > 1 and _idx_tgt_syms)
+        else None
+    )
     tile_gemm_regions: list[TileCrossGemmRegion] = []
-    if (
-        gemm_precision in ("bf16", "fp16", "fp16_fast")
-        and enable_node_local_fusion
-        and target_sm_major >= 8
+    if enable_node_local_fusion and (
+        (gemm_precision in ("bf16", "fp16", "fp16_fast") and target_sm_major >= 8)
+        or tile_gemm_simt_fp32
     ):
         tile_gemm_regions = match_tile_cross_gemm_regions(
             plan,
@@ -2278,6 +2289,8 @@ def emit_cuda_resident_dynamic_source(
             uniform_constants=uniform_constants,
             static_offsets=static_offsets,
             output_step_set=output_step_set,
+            simt_fp32=tile_gemm_simt_fp32,
+            allowed_syms=_simt_allowed_syms,
         )
     tile_gemm_by_anchor: dict[int, TileCrossGemmRegion] = {
         r.anchor_step: r for r in tile_gemm_regions
@@ -8895,7 +8908,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 single_mma_configs[_sg_i] = _cfg_sg
 
     if (
-        tile_gemm_regions
+        (tile_gemm_regions and not tile_gemm_simt_fp32)
         or inline_mma_absorbed
         or rgg_mma_configs
         or single_mma_configs
@@ -13290,22 +13303,39 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
         if i in tile_gemm_absorbed:
             if i in tile_gemm_by_anchor:
                 _tgr = tile_gemm_by_anchor[i]
-                _tg_ksrc, _tg_launch, _tg_w, _tg_r = emit_tile_cross_gemm_kernel(
-                    _tgr,
-                    plan=plan,
-                    sym_shapes=sym_shapes,
-                    sym_ids=sym_ids,
-                    uniform_constants=uniform_constants,
-                    static_offsets=static_offsets,
-                    table_offsets=table_offsets,
-                    mutable_static_steps=mutable_static_steps,
-                    dyn_slot_id=dyn_slot_id,
-                    fp16_dyn_steps=frozenset(fp16_dyn_steps),
-                    fp16_weight_map=fp16_weight_map,
-                    node_invariant_widths=node_invariant_widths,
-                    use_bf16=use_bf16_gemm,
-                    prefix=prefix,
-                )
+                if tile_gemm_simt_fp32:
+                    _tg_ksrc, _tg_launch, _tg_w, _tg_r = (
+                        emit_tile_cross_gemm_simt_kernel(
+                            _tgr,
+                            plan=plan,
+                            sym_shapes=sym_shapes,
+                            sym_ids=sym_ids,
+                            uniform_constants=uniform_constants,
+                            static_offsets=static_offsets,
+                            table_offsets=table_offsets,
+                            mutable_static_steps=mutable_static_steps,
+                            dyn_slot_id=dyn_slot_id,
+                            node_invariant_widths=node_invariant_widths,
+                            prefix=prefix,
+                        )
+                    )
+                else:
+                    _tg_ksrc, _tg_launch, _tg_w, _tg_r = emit_tile_cross_gemm_kernel(
+                        _tgr,
+                        plan=plan,
+                        sym_shapes=sym_shapes,
+                        sym_ids=sym_ids,
+                        uniform_constants=uniform_constants,
+                        static_offsets=static_offsets,
+                        table_offsets=table_offsets,
+                        mutable_static_steps=mutable_static_steps,
+                        dyn_slot_id=dyn_slot_id,
+                        fp16_dyn_steps=frozenset(fp16_dyn_steps),
+                        fp16_weight_map=fp16_weight_map,
+                        node_invariant_widths=node_invariant_widths,
+                        use_bf16=use_bf16_gemm,
+                        prefix=prefix,
+                    )
                 kernel_defs.append(_tg_ksrc)
                 _add_eval(
                     _tg_launch,

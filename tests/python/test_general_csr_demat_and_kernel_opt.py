@@ -78,8 +78,8 @@ def test_fold_static_linear_into_cubic_splines_contracting_and_guard() -> None:
 
 
 def test_edge_demat_wide_dynsmem_kernel_and_node_guard() -> None:
-    """Wide edge_demat accumulators (192 < W <= 384) emit opt-in dynamic SMEM
-    per-lane forward kernel guarded to n_nodes <= 4096.
+    """Wide edge_demat accumulators (192 < W <= 384) that fall back from subwarp
+    emit opt-in dynamic SMEM per-lane forward kernel guarded to n_nodes <= 4096.
     """
     rcut = 5.0
     n_iv = 16
@@ -92,9 +92,12 @@ def test_edge_demat_wide_dynsmem_kernel_and_node_guard() -> None:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-12))
-        rad_e = tr.cubic_spline_1d(
+        rad_raw = tr.cubic_spline_1d(
             r, tr.asarray(spl_np, dtype="float32"), lower=0, inv_step=Fraction(3)
         )
+        # Unaligned concat offset (1 % EW != 0) followed by tanh declines subwarp
+        # cleanly and exercises the opt-in dynamic SMEM fallback path.
+        rad_e = tr.tanh(tr.concat((rad_raw[:, 1:], rad_raw[:, :1]), axis=1))
         acc = tr.scatter_add(
             tr.zeros((g.n_atoms, w_ch), dtype="float32"), g.dst_idx, rad_e, axis=0
         )
@@ -2345,3 +2348,134 @@ def test_constexpr_multihit_scatter_and_gemm_barrier_secondary_remat() -> None:
     )
     # Remat clones cheap pre-GEMM ops before the post-GEMM consumer (strictly more steps).
     assert len(rem_nodes) > len(nodes2)
+
+
+def test_subwarp_channel_parallel_edge_demat_fwd_and_target_gate() -> None:
+    """Wide CSR edge dematerialization exceeding per-lane static SMEM (128 * W * 4 > smem_per_block)
+    emits a zero-SMEM channel-parallel subwarp forward CSR kernel while keeping per-edge backward.
+    Narrow widths stay on the per-lane SMEM path.
+    """
+    rcut = 5.0
+    n_iv = 16
+    rng = np.random.default_rng(131)
+
+    def _build_and_compile(w_ch: int) -> str:
+        spl_np = rng.standard_normal((n_iv, w_ch, 4)).astype(np.float32) * 0.1
+        node_w = rng.standard_normal((w_ch,)).astype(np.float32) * 0.1
+
+        def energy_fn(g: EdgeGraphInputs):
+            tr = g.tracer
+            r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+            r = tr.sqrt(tr.maximum(r2, 1e-12))
+            rad_e = tr.cubic_spline_1d(
+                r, tr.asarray(spl_np, dtype="float32"), lower=0, inv_step=Fraction(3)
+            )
+            acc = tr.scatter_add(
+                tr.zeros((g.n_atoms, w_ch), dtype="float32"),
+                g.dst_idx,
+                rad_e,
+                axis=0,
+            )
+            w_t = tr.asarray(node_w, dtype="float32")
+            atom_e = 0.5 * tr.sum(acc * acc * w_t[None, :], axis=-1)
+            return tr.sum(atom_e), atom_e
+
+        traced, _ = trace_edge_mlip(
+            energy_fn,
+            rcut=rcut,
+            species=("Si",),
+            architecture=f"test-subwarp-edge-demat-w{w_ch}",
+            edge_dtype="float32",
+            trace_n_atoms=4,
+            trace_n_edges=12,
+            include_src_idx=False,
+        )
+        bundle = compile_dynamic_program(
+            traced.program,
+            backend="cuda",
+            dynamic_axes=traced.dynamic_axes,
+            symbol_order=traced.symbol_order,
+            weight_feeds=traced.weight_feeds,
+            index_target_symbols=traced.index_target_symbols,
+            target="sm_120",
+            enable_csr_edge_fusion=True,
+        )
+        return bundle.cuda_source
+
+    # W=160 -> 160 * 128 * 4 = 81920 > 49152 -> subwarp EW=4 forward (0 B SMEM) + per-edge backward.
+    src_wide = _build_and_compile(160)
+    assert "kEW = 4" in src_wide
+    assert "const int l_ch = tid & (kEW - 1);" in src_wide
+    assert "edge_demat_fwd_csr_dynsmem" not in src_wide
+    # W=256 -> >224 selects subwarp EW=8 forward (0 B SMEM).
+    src_ultra = _build_and_compile(256)
+    assert "kEW = 8" in src_ultra
+    assert "edge_demat_fwd_csr_dynsmem" not in src_ultra
+    # W=64 -> 64 * 128 * 4 = 32768 <= 49152 -> stays on per-lane SMEM path.
+    src_narrow = _build_and_compile(64)
+    assert "kEW = 4" not in src_narrow
+    assert "kEW = 8" not in src_narrow
+
+
+def test_tile_cross_gemm_simt_strict_fp32_and_allowed_syms() -> None:
+    """Strict IEEE FP32 TileCrossGemmSIMT fuses 2-layer standard and split-gate
+    MLP chains on high-cardinality non-target dynamic axes while leaving small
+    target-axis projections on cuBLAS.
+    """
+    from generative_compiler.tensor.ir import (
+        add,
+        einsum,
+        runtime_indexed_scatter_add,
+        tanh,
+    )
+
+    rng = np.random.default_rng(137)
+    w1_e = rng.standard_normal((32, 64)).astype(np.float32) * 0.1
+    w2_e = rng.standard_normal((32, 32)).astype(np.float32) * 0.1
+    w1_n = rng.standard_normal((64, 64)).astype(np.float32) * 0.1
+    w2_n = rng.standard_normal((64, 32)).astype(np.float32) * 0.1
+
+    tr = ArrayApiTracer()
+    x_e = tr.register_input("x_e", (16, 32), dtype="float32")
+    dst_i = tr.register_input("dst_i", (16,), dtype="int64")
+    x_n = tr.register_input("x_n", (8, 64), dtype="float32")
+    w1e_n = tr.register_input("w1_e", (32, 64), dtype="float32")
+    w2e_n = tr.register_input("w2_e", (32, 32), dtype="float32")
+    w1n_n = tr.register_input("w1_n", (64, 64), dtype="float32")
+    w2n_n = tr.register_input("w2_n", (64, 32), dtype="float32")
+
+    # E-axis split-gate 2-layer chain (SwiGLU-style) -> fused into TileCrossGemmSIMT.
+    z_e = tr.matmul(x_e, w1e_n)
+    z_gate = z_e[:, :32]
+    z_val = z_e[:, 32:]
+    h_e = (z_gate / (1.0 + tr.exp(-z_gate))) * z_val
+    y_e = tr.matmul(h_e, w2e_n).node
+    n_ax = x_n.node.spec.indices[0]
+    e_to_n = runtime_indexed_scatter_add(
+        y_e, ((0, dst_i.node),), (n_ax, y_e.spec.indices[1])
+    )
+
+    # N-axis 2-layer chain (N is scatter target symbol) -> stays on cuBLAS SGEMM.
+    z_n = einsum("nk,km->nm", x_n.node, w1n_n.node)
+    h_n = tanh(z_n)
+    y_n = einsum("nm,md->nd", h_n, w2n_n.node)
+    out = add(e_to_n, y_n)
+
+    prog = Program({"out": out})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    bundle = pack_cuda_resident_dynamic_bundle(
+        plan,
+        dynamic_axes={"x_e": {0: "E"}, "dst_i": {0: "E"}, "x_n": {0: "N"}},
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_i": "N"},
+        weight_feeds={"w1_e": w1_e, "w2_e": w2_e, "w1_n": w1_n, "w2_n": w2_n},
+        gemm_precision="fp32",
+        prefix="tp128_",
+    )
+    src = bundle.cuda_source
+    # E-axis split-gate MLP uses strict FP32 TileCrossGemmSIMT (1 kernel).
+    assert "tile_gemm2_simt_r0" in src
+    assert "fmaf(" in src
+    # N-axis MLP is excluded by allowed_syms and stays on cuBLAS SGEMM.
+    assert "tile_gemm2_simt_r1" not in src
+    assert "cublasSgemm" in src or "cublasGemmEx" in src
