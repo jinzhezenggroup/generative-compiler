@@ -552,12 +552,53 @@ def test_region_search_has_an_explicit_trial_limit() -> None:
     )
 
 
-def test_fp32_layout_admission_does_not_change_ordinary_fp32() -> None:
-    x = input_tensor("x", TensorSpec(dtype="float32", role="input"))
-    program = Program({"out": add(x, x)})
-    assert plan_cuda(program, TARGET).precision == "fp32"
-    with pytest.raises(ValueError, match="layout.*float64"):
-        plan_cuda(program, TARGET, schedule=TensorSchedule(layouts=True))
+def test_fp32_layout_and_inplace_donation_coexistence() -> None:
+    """MEM006 supports float32 and composes safely with MEM004 inplace_donation."""
+    dims = {"i": 4, "j": 5, "a": 6, "b": 7}
+    x = input_tensor(
+        "x",
+        TensorSpec(
+            (
+                Index("i", IndexSpace("i", "batch", dims["i"])),
+                Index("a", IndexSpace("a", "matrix", dims["a"])),
+                Index("b", IndexSpace("b", "matrix", dims["b"])),
+            ),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    y = input_tensor(
+        "y",
+        TensorSpec(
+            (
+                Index("j", IndexSpace("j", "batch", dims["j"])),
+                Index("b", IndexSpace("b", "matrix", dims["b"])),
+                Index("a", IndexSpace("a", "matrix", dims["a"])),
+            ),
+            dtype="float32",
+            role="input",
+        ),
+    )
+    t1 = add(x, x, coefficients=(1, 1))
+    t2 = multiply(t1, t1)
+    out = einsum("iab,jba->ij", t2, y)
+    program = Program({"out": out})
+
+    baseline = plan_cuda(program, TARGET)
+    assert baseline.precision == "fp32"
+    assert baseline.steps[-1].gemm == "packed"
+
+    plan_lay = plan_cuda(
+        program, TARGET, schedule=TensorSchedule(layouts=True, inplace_donation=True)
+    )
+    assert plan_lay.precision == "fp32"
+    assert plan_lay.layout_decision.changed_steps
+    assert plan_lay.steps[-1].gemm.startswith("direct-")
+    # Any surviving in-place donation MUST have identical physical layout with its donor.
+    for step in plan_lay.steps:
+        if step.donated_from is not None:
+            assert step.layout == plan_lay.steps[step.donated_from].layout
+    assert emit_cuda(plan_lay)
 
 
 @pytest.mark.parametrize("other", [None, object(), (2, 3), 1, "layout"])

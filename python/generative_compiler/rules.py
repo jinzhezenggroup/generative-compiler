@@ -1450,6 +1450,47 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         ),
         related=("FUS004", "LOW001"),
     ),
+    OptimizationRule(
+        code="FUS009",
+        name="composable-map-reduce-fused-loop",
+        category="FUS",
+        pass_name="emit_fused_loop_source",
+        semantics="schedule",
+        default_policy="opt-in",
+        backends=("cpu", "cuda"),
+        source="generative_compiler.tensor.fused_loop:emit_fused_loop_source",
+        summary="Fuse multi-stage per-element scalar TensorIR pipelines with optional counter PRNG and tail reductions into one CPU/CUDA kernel.",
+        what_it_does=(
+            "Composes ordered per-element scalar TensorIR stages via cross-stage "
+            "IR substitution (register forwarding), runs whole-pipeline scalar "
+            "optimization (Sethi-Ullman register scheduling, FMA contraction, "
+            "reciprocal CSE, hardware ``sincos`` pairing), and lowers the fused "
+            "map-reduce loop (including optional SplitMix64/Box-Muller counter "
+            "PRNG and warp/CTA ``sum``/``max_pos``/``flag_nonzero`` reductions) "
+            "to a single CUDA kernel or OpenMP C++17 loop."
+        ),
+        why_it_helps=(
+            "Eliminates intermediate global-memory round-trips and multi-kernel "
+            "launch overhead across multi-stage elementwise/integrator/stencil "
+            "pipelines on both CPU and CUDA with zero-recapture CUDA Graph safety."
+        ),
+        safety_and_invariants=(
+            "Validates buffer binding identifiers, dtypes (``float64``/``float32``/"
+            "``int32``), and component widths fail-closed; preserves exact scalar "
+            "TensorIR semantics across stage substitution."
+        ),
+        example_before="# Launch 3 separate elementwise + reduction kernels with HBM buffers between stages",
+        example_after=(
+            "src = emit_fused_loop_source(\n"
+            "    spec, target='cuda'\n"
+            ")  # Single register-forwarded map-reduce kernel"
+        ),
+        controls=(
+            "Invoked via ``emit_fused_loop_source`` / ``compile_fused_loop_bundle`` "
+            "in ``generative_compiler.tensor.fused_loop``."
+        ),
+        related=("FUS001", "FUS004", "LOW002"),
+    ),
     # ------------------------------------------------------------------
     # MEM: Memory, Arena Packing, Layout & Reuse
     # ------------------------------------------------------------------
@@ -1583,10 +1624,10 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         ),
         safety_and_invariants=(
             "Only donates compiler-owned internal buffers at their final flat-"
-            "indexed read; caller inputs, constants, live multi-use buffers, "
-            "and non-flat view aliases (such as ``add(x, transpose(x))``) are "
-            "never overwritten. Incompatible with ``layouts=True`` (``MEM006``), "
-            "so raw ``BASELINE_SCHEDULE = TensorSchedule()`` leaves it off."
+            "indexed read with matching physical ``DenseLayout``; caller inputs, "
+            "constants, live multi-use buffers, mismatched layout permutations "
+            "(under ``MEM006``), and non-flat view aliases (such as "
+            "``add(x, transpose(x))``) are never overwritten."
         ),
         example_before="schedule = TensorSchedule(views=True, fuse=True, inplace_donation=False)",
         example_after="schedule = DEFAULT_DYNAMIC_SCHEDULE  # views=True, fuse=True, direct_gemm=True, inplace_donation=True",
@@ -1651,9 +1692,12 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "GEMM-friendly physical order."
         ),
         safety_and_invariants=(
-            "Qualified for FP64 internal materialized values only. Inputs, "
-            "constants, named outputs, and virtual expressions keep their exact "
-            "external ABI layouts. Conflicting consumers never trigger hidden copies."
+            "Qualified for both ``float32`` and ``float64`` internal materialized "
+            "values, and composes safely with ``inplace_donation=True`` "
+            "(``MEM004`` restricts donation to identical physical layouts). "
+            "Inputs, constants, named outputs, and virtual expressions keep "
+            "their exact external ABI layouts. Conflicting consumers never "
+            "trigger hidden copies."
         ),
         example_before="schedule = TensorSchedule(layouts=False)",
         example_after="schedule = TensorSchedule(views=True, fuse=True, layouts=True)",
@@ -1829,12 +1873,12 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         default_policy="opt-in",
         backends=("cuda",),
         source="generative_compiler.tensor.cuda_inline:lower_inline_cuda_output",
-        summary="Demand-specialize a scalar FP64 TensorIR output and inline it into a CUDA expression.",
+        summary="Demand-specialize a scalar FP32 or FP64 TensorIR output and inline it into a CUDA expression.",
         what_it_does=(
             "Runs ``prepare_for_backend(program, 'cuda', requested_outputs=(output,))`` "
             "to prune all unrelated branches before checking input bindings, then "
-            "lowers the specialized scalar FP64 DAG directly into an exact parenthesized "
-            "CUDA C++ expression string with exact rational literals."
+            "lowers the specialized scalar FP32/FP64 DAG directly into an exact "
+            "parenthesized CUDA C++ expression string with exact rational literals."
         ),
         why_it_helps=(
             "Embeds small scalar TensorIR formulas directly inside an enclosing "
@@ -1843,8 +1887,8 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         ),
         safety_and_invariants=(
             "Resolves output demand before inspecting bindings so unrequested "
-            "diagnostic branches disappear cleanly; rejects non-scalar or "
-            "non-FP64 roots fail-closed."
+            "diagnostic branches disappear cleanly; rejects non-scalar, mixed-"
+            "dtype, or non-floating roots fail-closed."
         ),
         example_before="# Launch a separate TensorIR kernel to compute one scalar factor",
         example_after=(

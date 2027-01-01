@@ -44,13 +44,14 @@ def _fraction(value: typing.Any) -> Fraction:
     raise TypeError("inline CUDA lowering requires exact rational constants")
 
 
-def exact_cuda_literal(value: typing.Any) -> str:
-    """Spell one exact rational using the strict FP64 CUDA source convention."""
+def exact_cuda_literal(value: typing.Any, *, dtype: str = "float64") -> str:
+    """Spell one exact rational using strict FP32 or FP64 CUDA source convention."""
 
     value = _fraction(value)
+    suffix = "f" if dtype == "float32" else ""
     if value.denominator == 1:
-        return f"{value.numerator}.0"
-    return f"({value.numerator}.0/{value.denominator}.0)"
+        return f"{value.numerator}.0{suffix}"
+    return f"({value.numerator}.0{suffix}/{value.denominator}.0{suffix})"
 
 
 def _coordinates(linear: int, shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -137,14 +138,18 @@ def lower_inline_cuda_output(
         requested_outputs=(output,),
     )
     root = specialized.outputs[output]
-    if root.spec.dtype != "float64" or root.spec.size != 1:
-        raise ValueError("inline CUDA lowering requires one FP64 scalar output")
+    if root.spec.dtype not in ("float32", "float64") or root.spec.size != 1:
+        raise ValueError("inline CUDA lowering requires one FP32 or FP64 scalar output")
+    root_dtype = root.spec.dtype
+    zero_literal = "0.0f" if root_dtype == "float32" else "0.0"
 
     values: dict[typing.Any, tuple[str, ...]] = {}
     required_inputs: list[str] = []
     for node in specialized.live_nodes:
-        if node.spec.dtype != "float64":
-            raise ValueError("inline CUDA lowering currently supports FP64 values only")
+        if node.spec.dtype != root_dtype:
+            raise ValueError(
+                f"inline CUDA lowering requires uniform {root_dtype} values"
+            )
         if node.op == "input":
             name = node.attrs["name"]
             if name not in bindings:
@@ -157,7 +162,9 @@ def lower_inline_cuda_output(
                 raise ValueError(
                     "inline CUDA constant size does not match TensorIR spec"
                 )
-            values[node] = tuple(exact_cuda_literal(item) for item in raw)
+            values[node] = tuple(
+                exact_cuda_literal(item, dtype=root_dtype) for item in raw
+            )
         elif node.op == "reduce":
             values[node] = _reduce(
                 values[node.inputs[0]],
@@ -169,11 +176,11 @@ def lower_inline_cuda_output(
             # TensorIR add accumulates from positive zero, including when its
             # first scaled operand is negative zero or underflows to it.
             values[node] = tuple(
-                "(0.0 + "
+                f"({zero_literal} + "
                 + " + ".join(
                     value
                     if coefficient == 1
-                    else f"({exact_cuda_literal(coefficient)} * {value})"
+                    else f"({exact_cuda_literal(coefficient, dtype=root_dtype)} * {value})"
                     for value, coefficient in zip(operands, coefficients, strict=True)
                 )
                 + ")"
@@ -246,7 +253,9 @@ def lower_inline_cuda_output(
                         )
                     ]
                     if coefficient != 1:
-                        factors.insert(0, exact_cuda_literal(coefficient))
+                        factors.insert(
+                            0, exact_cuda_literal(coefficient, dtype=root_dtype)
+                        )
                     terms.append("(" + " * ".join(factors) + ")")
                 outputs.append(
                     terms[0] if len(terms) == 1 else "(" + " + ".join(terms) + ")"
