@@ -1014,6 +1014,19 @@ def emit_general_edge_demat_kernels(
     assert len(fwd_out_dyn_slots) == len(m.fwd_scatters)
     assert len(bwd_in_dyn_slots) == len(m.bwd_gathers)
 
+    from .cuda_dynamic_edge_demat_subwarp import try_emit_subwarp_edge_demat_fwd
+
+    subwarp_fwd_res = try_emit_subwarp_edge_demat_fwd(
+        m,
+        plan=plan,
+        sym_shapes=sym_shapes,
+        prefix=prefix,
+        uniform_constants=uniform_constants,
+        static_offsets=static_offsets,
+        fwd_out_dyn_slots=fwd_out_dyn_slots,
+        target=target,
+    )
+
     _view_ops = ("reshape", "transpose", "slice", "concat", "stop_gradient")
 
     def _w(s: int) -> int:
@@ -2030,7 +2043,20 @@ __global__ void __launch_bounds__({bwd_lb_arg}) {prefix}edge_demat_bwd_csr(
   }}
 }}"""
 
-    code = f"""
+    if subwarp_fwd_res is not None:
+        sw_fwd_kernel, sw_fwd_launch = subwarp_fwd_res
+        code = f"""
+namespace {prefix}edge_demat {{
+
+{sw_fwd_kernel}
+{bwd_kernel}
+
+}} // namespace {prefix}edge_demat
+"""
+        fwd_launch = sw_fwd_launch
+        load_stmts = ""
+    else:
+        code = f"""
 namespace {prefix}edge_demat {{
 
 {fwd_kernel}
@@ -2073,7 +2099,8 @@ namespace {prefix}edge_demat {{
             f"        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{split_k}><<<blocks, {fwd_block_threads}, 0, stream>>>({args});"
         )
 
-    fwd_launch = f"""  {{
+    if subwarp_fwd_res is None:
+        fwd_launch = f"""  {{
     const int32_t n_nodes = ctx->csr.n_nodes;
 {fwd_buf_decls}
     if (n_nodes > 0) {{
@@ -2139,11 +2166,12 @@ namespace {prefix}edge_demat {{
     }}
   }}"""
 
-    load_stmts = (
-        f"  {prefix}edge_demat::{prefix}edge_demat_init_dynsmem();"
-        if use_dyn_per_lane_smem_fwd
-        else ""
-    )
+    if subwarp_fwd_res is None:
+        load_stmts = (
+            f"  {prefix}edge_demat::{prefix}edge_demat_init_dynsmem();"
+            if use_dyn_per_lane_smem_fwd
+            else ""
+        )
     return code, fwd_launch, bwd_launch, load_stmts
 
 
