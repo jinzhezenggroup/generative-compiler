@@ -7,6 +7,7 @@ Consumes planning/index helpers from
 
 from __future__ import annotations
 
+import re
 import typing
 
 from .cpu_resident_emit import (
@@ -21,7 +22,10 @@ from .cuda_resident_dynamic_plan import (
     _cuda_sym_expr,
     _cuda_sym_flat,
     _emit_cuda_rational_power,
+    _hbm_node_offset_expr,
+    _leading_sym_axis,
     _local_eff_shape,
+    _nonlead_sym_layout,
 )
 from .dynamic_symbolic import (
     SymDim,
@@ -388,16 +392,31 @@ def _emit_device_read_expr(
                 and node_sym is not None
                 and _sym_product(sym_shapes[step_idx]).sym == node_sym
             ):
-                inner = int(_sym_product(sym_shapes[step_idx]).factor)
+                nl_lay = _nonlead_sym_layout(sym_shapes[step_idx], node_sym)
+                eff_flat = flat_expr
+                if (
+                    nl_lay is not None
+                    and nl_lay[1] > 1
+                    and not re.fullmatch(r"[A-Za-z_]\w*|\d+[uUL]*", flat_expr.strip())
+                ):
+                    nl_tid = tmp_counter[0]
+                    tmp_counter[0] += 1
+                    eff_flat = f"nl_f_{nl_tid}"
+                    preamble.append(
+                        f"const size_t {eff_flat} = static_cast<size_t>({flat_expr});"
+                    )
+                hbm_off = _hbm_node_offset_expr(
+                    node_var, eff_flat, sym_shapes[step_idx], node_sym, sym_ids
+                )
                 if step_idx in fp16_dyn_steps and dtype == "float32":
                     lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
                     lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
                     if allow_ldg:
-                        return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})))"
-                    return f"{lp_fn}(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})])"
+                        return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({hbm_off})))"
+                    return f"{lp_fn}(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e})[{hbm_off}])"
                 if allow_ldg and dtype in ("float32", "float64", "int64"):
-                    return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr}))"
-                return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[static_cast<size_t>({node_var}) * {inner}ULL + ({flat_expr})]"
+                    return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + ({hbm_off}))"
+                return f"reinterpret_cast<const {ty}*>(dyn_arena + {off_e})[{hbm_off}]"
             if step_idx in fp16_dyn_steps and dtype == "float32":
                 lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
                 lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
@@ -753,8 +772,14 @@ def _emit_device_read_expr(
                             )
                         return out_v
         lead_ax = 1 if local_mode else 0
+        slice_fast_lead_ok = (not local_mode) or (
+            node_sym is not None
+            and _leading_sym_axis(shape, node_sym) == 0
+            and _leading_sym_axis(sym_shapes[args[0]], node_sym) == 0
+        )
         if (
-            len(ranges_s) > lead_ax
+            slice_fast_lead_ok
+            and len(ranges_s) > lead_ax
             and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
             and all(
                 ranges_s[k] == (0, src_nd_shape[k]) and eff_shape[k] == eff_src_s[k]
@@ -1290,8 +1315,14 @@ def _emit_step_compute_stmt(
                 sym_shapes[args[0]], node_sym if node_var is not None else None
             )
             lead_ax = 1 if local_mode else 0
+            slice_fast_lead_ok = (not local_mode) or (
+                node_sym is not None
+                and _leading_sym_axis(shape, node_sym) == 0
+                and _leading_sym_axis(sym_shapes[args[0]], node_sym) == 0
+            )
             if (
-                len(ranges_s) > lead_ax
+                slice_fast_lead_ok
+                and len(ranges_s) > lead_ax
                 and (not local_mode or ranges_s[0] == (0, src_nd_shape[0]))
                 and all(
                     ranges_s[k] == (0, src_nd_shape[k]) and eff_shape[k] == eff_src_s[k]

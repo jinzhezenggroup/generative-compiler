@@ -167,10 +167,19 @@ from .cuda_resident_dynamic_plan import (
     _emit_cuda_rational_power as _emit_cuda_rational_power,
 )
 from .cuda_resident_dynamic_plan import (
+    _find_region_structural_cse as _find_region_structural_cse,
+)
+from .cuda_resident_dynamic_plan import (
+    _hbm_node_offset_expr as _hbm_node_offset_expr,
+)
+from .cuda_resident_dynamic_plan import (
     _is_cublas_gemm_step as _is_cublas_gemm_step,
 )
 from .cuda_resident_dynamic_plan import (
     _is_node_local_step as _is_node_local_step,
+)
+from .cuda_resident_dynamic_plan import (
+    _is_order_preserving_transpose as _is_order_preserving_transpose,
 )
 from .cuda_resident_dynamic_plan import (
     _is_pure_vec_ew_step as _is_pure_vec_ew_step,
@@ -191,6 +200,9 @@ from .cuda_resident_dynamic_plan import (
     _NodeLocalRegion as _NodeLocalRegion,
 )
 from .cuda_resident_dynamic_plan import (
+    _nonlead_sym_layout as _nonlead_sym_layout,
+)
+from .cuda_resident_dynamic_plan import (
     _pack_smem_intervals as _pack_smem_intervals,
 )
 from .cuda_resident_dynamic_plan import (
@@ -198,6 +210,12 @@ from .cuda_resident_dynamic_plan import (
 )
 from .cuda_resident_dynamic_plan import (
     _RunGroupedBatchedGemm as _RunGroupedBatchedGemm,
+)
+from .cuda_resident_dynamic_plan import (
+    _simplify_reg_array_subscripts as _simplify_reg_array_subscripts,
+)
+from .cuda_resident_dynamic_plan import (
+    _single_sym_axis as _single_sym_axis,
 )
 from .dynamic_remat import _compute_phases
 from .dynamic_symbolic import (
@@ -2095,6 +2113,54 @@ def emit_cuda_resident_dynamic_source(
             and _is_unif_zero(step.inputs[0])
         ):
             uniform_constants[i] = (0, 1)
+        elif op_i == "scatter_add":
+            positions_sa = step.node.attrs.get("positions", ())
+            if not positions_sa or (step.inputs and _is_unif_zero(step.inputs[0])):
+                uniform_constants[i] = (0, 1)
+        elif op_i == "concat" and step.inputs:
+            if all(_is_unif_zero(ch) for ch in step.inputs):
+                uniform_constants[i] = (0, 1)
+            elif all(ch in uniform_constants for ch in step.inputs):
+                u0_c = uniform_constants[step.inputs[0]]
+                if all(uniform_constants[ch] == u0_c for ch in step.inputs[1:]):
+                    uniform_constants[i] = u0_c
+        elif op_i == "where" and len(step.inputs) == 3:
+            c_w, t_w, f_w = step.inputs
+            if _is_unif_zero(t_w) and _is_unif_zero(f_w):
+                uniform_constants[i] = (0, 1)
+            elif (
+                t_w in uniform_constants
+                and f_w in uniform_constants
+                and uniform_constants[t_w] == uniform_constants[f_w]
+            ):
+                uniform_constants[i] = uniform_constants[t_w]
+            elif c_w in uniform_constants and isinstance(uniform_constants[c_w], bool):
+                chosen_w = t_w if uniform_constants[c_w] else f_w
+                if chosen_w in uniform_constants:
+                    uniform_constants[i] = uniform_constants[chosen_w]
+        elif op_i == "scaled_bilinear" and len(step.inputs) == 6:
+            z01_sb = _is_unif_zero(step.inputs[0]) or _is_unif_zero(step.inputs[1])
+            z23_sb = _is_unif_zero(step.inputs[2]) or _is_unif_zero(step.inputs[3])
+            if z01_sb and z23_sb:
+                uniform_constants[i] = (0, 1)
+        elif op_i == "cast" and step.inputs and step.inputs[0] in uniform_constants:
+            src_u = uniform_constants[step.inputs[0]]
+            dst_dt = step.node.spec.dtype
+            if dst_dt == "bool":
+                if isinstance(src_u, bool):
+                    uniform_constants[i] = src_u
+                elif _is_unif_zero(step.inputs[0]):
+                    uniform_constants[i] = False
+            elif dst_dt in ("float32", "float64", "int64"):
+                fv_c = _unif_as_frac(step.inputs[0])
+                if fv_c is not None:
+                    _store_unif_frac(i, fv_c, dst_dt)
+        elif (
+            op_i == "runtime_indexed_select"
+            and step.inputs
+            and step.inputs[0] in uniform_constants
+        ):
+            uniform_constants[i] = uniform_constants[step.inputs[0]]
 
     # Identify dynamic N-axis steps that do NOT depend on any dynamic input
     # (e.g. broadcast(1.0) @ W_out = identical [W] vector for every atom) and hoist
@@ -4012,9 +4078,10 @@ def emit_cuda_resident_dynamic_source(
         ]
         step_to_region = {s: r for r in node_regions for s in r.steps}
 
+    folded_stranded_steps: set[int] = set()
+    reg_ext_dyn_in: dict[int, set[int]] = {}
     if node_regions:
         tmp_s2r = {s: reg for reg in node_regions for s in reg.steps}
-        reg_ext_dyn_in: dict[int, set[int]] = {}
         for reg in node_regions:
             rset = set(reg.steps)
             ins: set[int] = set()
@@ -4619,6 +4686,573 @@ def emit_cuda_resident_dynamic_source(
                         all_consumers[ch].add(reg_c.steps[0])
             node_regions = [reg_by_id[reg.region_id] for reg in node_regions]
 
+        # 3b-iii. Stranded 1-step producer/sibling folding + Sibling NodeLocal
+        #         Merge with Intra-Region Structural CSE:
+        #         (a) Fold single-region-consumer stranded eligible steps (e.g.
+        #             contiguous zero-pad scatter_add or cheap EW steps <= 512
+        #             floats) directly into their consumer NodeLocal region
+        #             (contiguous scatter_add inlines with 0 SMEM!), and fold
+        #             tiny (<= 16 float) stranded 1-step siblings into an
+        #             adjacent same-symbol NodeLocal region when causally safe.
+        #         (b) Merge sibling / post-remat NodeLocal regions on the same
+        #             symbol that share rematerialized producers, duplicate
+        #             structural subexpressions, or wide external inputs. Run
+        #             intra-region structural CSE BEFORE SMEM interval packing
+        #             so shared/cloned producers are evaluated once with zero
+        #             SMEM double-counting.
+        folded_stranded_steps.clear()
+        _fold_max_static_smem = min(
+            48128, int(getattr(plan.target, "shared_memory_per_block", 49152))
+        )
+        _fold_optin_smem = int(
+            getattr(plan.target, "shared_memory_per_block_optin", _fold_max_static_smem)
+        )
+        _fold_e_max_smf = min(2560, _fold_max_static_smem // 16)
+        _fold_n_cap_4blk = (
+            760 if _fold_optin_smem >= 98304 else (_fold_max_static_smem // 64)
+        )
+        _fold_cheap_ops = frozenset(
+            (
+                "scatter_add",
+                "add",
+                "multiply",
+                "divide",
+                "scaled_bilinear",
+                "exp",
+                "expm1",
+                "tanh",
+                "sqrt",
+                "sin",
+                "cos",
+                "log",
+                "log1p",
+                "power",
+                "where",
+                "broadcast",
+                "reshape",
+                "transpose",
+                "slice",
+                "concat",
+                "cast",
+                "stop_gradient",
+                "floor",
+                "round",
+                "logical_and",
+                "logical_or",
+                "logical_not",
+                "equal",
+                "not_equal",
+                "less",
+                "less_equal",
+                "greater",
+                "greater_equal",
+                "runtime_indexed_select",
+            )
+        )
+        _nl_owned_steps = {s for r in node_regions for s in r.steps}
+        _nl_s2r_idx = {s: r_i for r_i, r in enumerate(node_regions) for s in r.steps}
+        _fold_excluded = (
+            _nl_owned_steps
+            | set(uniform_constants)
+            | set(gemm_steps)
+            | set(all_gemm_steps)
+            | set(csr_absorbed)
+            | set(bss_absorbed)
+            | set(mlp_absorbed)
+            | set(tile_gemm_absorbed)
+            | set(support_elided_steps)
+            | set(output_step_set)
+            | set(force_materialize_steps)
+            | set(csr_hbm_keep)
+            | set(extra_ptr_inputs)
+            | set(region_barriers)
+        )
+        for s_str in range(len(plan.steps)):
+            if s_str in _fold_excluded:
+                continue
+            st_str = plan.steps[s_str]
+            if (
+                st_str.virtual
+                or not is_dynamic_step[s_str]
+                or st_str.node.op not in _fold_cheap_ops
+            ):
+                continue
+            tot_str = _sym_product(sym_shapes[s_str])
+            if tot_str.sym is None:
+                continue
+            str_sym = tot_str.sym
+            str_w = int(tot_str.factor)
+            if not _is_node_local_step(
+                plan,
+                s_str,
+                sym_shapes,
+                uniform_constants,
+                region_absorbed,
+                all_gemm_steps,
+                str_sym,
+            ):
+                continue
+            cons_str = all_consumers[s_str]
+            # (a1) Single-region consumer sink (e.g. static zero-pad scatter_add
+            #      feeding one NodeLocal region -> 0 SMEM when contiguous!).
+            if cons_str and str_w <= 512:
+                cons_r_idxs = {_nl_s2r_idx.get(c, -1) for c in cons_str}
+                if len(cons_r_idxs) == 1:
+                    tgt_ri = next(iter(cons_r_idxs))
+                    if tgt_ri >= 0:
+                        reg_t = node_regions[tgt_ri]
+                        if (
+                            not reg_t.is_vec_ew
+                            and reg_t.sym_name == str_sym
+                            and s_str < reg_t.steps[0]
+                            and s_str not in reg_t.remat_steps
+                            and not any(x in inline_mma_absorbed for x in reg_t.steps)
+                        ):
+                            # Keep L2-chunkable leading-sym regions leading-sym.
+                            str_nonlead = _nonlead_sym_layout(
+                                sym_shapes[s_str], str_sym
+                            ) is not None or any(
+                                _nonlead_sym_layout(sym_shapes[ch_s], str_sym)
+                                is not None
+                                for ch_s in _eff_nonvirt_deps(s_str)
+                            )
+                            reg_has_nonlead = any(
+                                _nonlead_sym_layout(sym_shapes[rs], str_sym) is not None
+                                for rs in (*reg_t.remat_steps, *reg_t.steps)
+                            )
+                            if not (str_nonlead and not reg_has_nonlead):
+                                # Check mutable static deps are not clobbered.
+                                mut_ok = True
+                                for ch_s in _eff_nonvirt_deps(s_str):
+                                    if (
+                                        not is_dynamic_step[ch_s]
+                                        and ch_s in mutable_static_steps
+                                        and plan.steps[ch_s].node.op
+                                        not in ("input", "constant")
+                                        and int(plan.steps[ch_s].last_use)
+                                        < reg_t.steps[-1]
+                                    ):
+                                        mut_ok = False
+                                        break
+                                if mut_ok:
+                                    cand_rem = tuple(
+                                        sorted((*reg_t.remat_steps, s_str))
+                                    )
+                                    cand_all = (*cand_rem, *reg_t.steps)
+                                    cand_cse = _find_region_structural_cse(
+                                        cand_all,
+                                        plan,
+                                        sym_shapes,
+                                        reg_t.external_outputs,
+                                        no_inline_steps=frozenset(nl_no_inline),
+                                    )
+                                    f_offs, f_smf, f_al, f_inl = _pack_smem_intervals(
+                                        cand_all,
+                                        plan,
+                                        sym_shapes,
+                                        reg_t.external_outputs,
+                                        step_dep_overrides=nl_dep_overrides or None,
+                                        no_inline_steps=frozenset(nl_no_inline),
+                                        cse_aliases=cand_cse or None,
+                                    )
+                                    f_cap = (
+                                        max(reg_t.smem_floats, _fold_e_max_smf)
+                                        if str_sym == "E"
+                                        else max(reg_t.smem_floats, _fold_n_cap_4blk)
+                                    )
+                                    if f_smf <= min(
+                                        f_cap, max(reg_t.smem_floats + 64, 760)
+                                    ):
+                                        node_regions[tgt_ri] = _NodeLocalRegion(
+                                            region_id=reg_t.region_id,
+                                            steps=reg_t.steps,
+                                            external_outputs=reg_t.external_outputs,
+                                            smem_offsets=f_offs,
+                                            smem_floats=f_smf,
+                                            is_vec_ew=False,
+                                            vec_width=0,
+                                            sym_name=reg_t.sym_name,
+                                            remat_steps=cand_rem,
+                                            smem_aliases=f_al,
+                                            smem_inlines=f_inl,
+                                            smem_alias_targets=tuple(
+                                                sorted(
+                                                    (sd, cand_cse[sd])
+                                                    for sd in cand_cse
+                                                    if sd in f_al
+                                                )
+                                            ),
+                                        )
+                                        folded_stranded_steps.add(s_str)
+                                        internal_smem_only.add(s_str)
+                                        for ch_s in _eff_nonvirt_deps(s_str):
+                                            if is_dynamic_step[ch_s]:
+                                                all_consumers[ch_s].add(reg_t.steps[0])
+                                                reg_ext_dyn_in.setdefault(
+                                                    reg_t.region_id, set()
+                                                ).add(ch_s)
+                                        continue
+            # (a2) Tiny (<= 16 float) stranded 1-step sibling fold into an
+            #      immediately preceding same-symbol NodeLocal region when
+            #      causally safe (0 extra SMEM since it is external-only).
+            if (
+                str_w <= 16
+                and _leading_sym_axis(sym_shapes[s_str], str_sym) is not None
+                and all(
+                    _leading_sym_axis(sym_shapes[ch_s], str_sym) is not None
+                    for ch_s in _eff_nonvirt_deps(s_str)
+                    if is_dynamic_step[ch_s]
+                    and _sym_product(sym_shapes[ch_s]).sym == str_sym
+                )
+            ):
+                best_ri: int | None = None
+                for r_i, reg_a in enumerate(node_regions):
+                    if (
+                        reg_a.is_vec_ew
+                        or reg_a.sym_name != str_sym
+                        or any(x in inline_mma_absorbed for x in reg_a.steps)
+                    ):
+                        continue
+                    if reg_a.steps[-1] < s_str <= reg_a.steps[-1] + 24:
+                        best_ri = r_i
+                if best_ri is not None:
+                    reg_a = node_regions[best_ri]
+                    ra_set = set(reg_a.steps) | set(reg_a.remat_steps)
+                    hoist_str_ok = True
+                    for ch_s in _eff_nonvirt_deps(s_str):
+                        if ch_s in ra_set:
+                            continue
+                        if (
+                            is_dynamic_step[ch_s] or ch_s in mutable_static_steps
+                        ) and plan.steps[ch_s].node.op not in ("input", "constant"):
+                            if ch_s >= reg_a.steps[0]:
+                                hoist_str_ok = False
+                                break
+                    if hoist_str_ok:
+                        new_a_steps = tuple(sorted((*reg_a.steps, s_str)))
+                        new_a_ext = reg_a.external_outputs | {s_str}
+                        cand_all_a = (*reg_a.remat_steps, *new_a_steps)
+                        cand_cse_a = _find_region_structural_cse(
+                            cand_all_a,
+                            plan,
+                            sym_shapes,
+                            new_a_ext,
+                            no_inline_steps=frozenset(nl_no_inline),
+                        )
+                        fa_offs, fa_smf, fa_al, fa_inl = _pack_smem_intervals(
+                            cand_all_a,
+                            plan,
+                            sym_shapes,
+                            new_a_ext,
+                            step_dep_overrides=nl_dep_overrides or None,
+                            no_inline_steps=frozenset(nl_no_inline),
+                            cse_aliases=cand_cse_a or None,
+                        )
+                        if fa_smf <= max(reg_a.smem_floats, 760):
+                            node_regions[best_ri] = _NodeLocalRegion(
+                                region_id=reg_a.region_id,
+                                steps=new_a_steps,
+                                external_outputs=new_a_ext,
+                                smem_offsets=fa_offs,
+                                smem_floats=fa_smf,
+                                is_vec_ew=False,
+                                vec_width=0,
+                                sym_name=reg_a.sym_name,
+                                remat_steps=reg_a.remat_steps,
+                                smem_aliases=fa_al,
+                                smem_inlines=fa_inl,
+                                smem_alias_targets=tuple(
+                                    sorted(
+                                        (sd, cand_cse_a[sd])
+                                        for sd in cand_cse_a
+                                        if sd in fa_al
+                                    )
+                                ),
+                            )
+                            _nl_s2r_idx[s_str] = best_ri
+                            for ch_s in _eff_nonvirt_deps(s_str):
+                                if is_dynamic_step[ch_s] and ch_s not in ra_set:
+                                    reg_ext_dyn_in.setdefault(
+                                        reg_a.region_id, set()
+                                    ).add(ch_s)
+
+        # (b) Sibling & Post-Remat NodeLocal Merge + Intra-Region Structural CSE.
+        def _reg_has_scatter_epilogue_cand(r_obj: _NodeLocalRegion) -> bool:
+            r_own = set(r_obj.steps)
+            for s_o in r_obj.external_outputs:
+                for c_o in all_consumers[s_o]:
+                    if (
+                        c_o >= 0
+                        and c_o not in r_own
+                        and plan.steps[c_o].node.op == "runtime_indexed_scatter_add"
+                    ):
+                        return True
+            return False
+
+        def _reg_has_heavy_contraction(r_obj: _NodeLocalRegion) -> bool:
+            return any(
+                plan.steps[s_h].node.op in ("einsum", "sampled_contract")
+                and int(_sym_product(sym_shapes[s_h]).factor) >= 64
+                for s_h in r_obj.steps
+            )
+
+        sib_regs = list(node_regions)
+        sib_ext_in: dict[int, set[int]] = {}
+        for _sr in sib_regs:
+            _sr_set = set(_sr.steps) | set(_sr.remat_steps)
+            sib_ext_in[_sr.region_id] = {
+                ch
+                for s in (*_sr.remat_steps, *_sr.steps)
+                for ch in _eff_nonvirt_deps(s)
+                if is_dynamic_step[ch] and ch not in _sr_set
+            }
+        sib_changed = True
+        while sib_changed:
+            sib_changed = False
+            for a_idx in range(len(sib_regs)):
+                reg_a = sib_regs[a_idx]
+                if (
+                    reg_a.is_vec_ew
+                    or not reg_a.external_outputs
+                    or any(x in inline_mma_absorbed for x in reg_a.steps)
+                ):
+                    continue
+                a_first = reg_a.steps[0]
+                a_last = reg_a.steps[-1]
+                a_steps_set = set(reg_a.steps)
+                a_remat_set = set(reg_a.remat_steps)
+                a_ext_in = sib_ext_in.get(reg_a.region_id, set())
+                a_has_nl = any(
+                    _nonlead_sym_layout(sym_shapes[s], reg_a.sym_name) is not None
+                    for s in (*reg_a.remat_steps, *reg_a.steps)
+                ) or any(
+                    _nonlead_sym_layout(sym_shapes[ch], reg_a.sym_name) is not None
+                    for ch in a_ext_in
+                )
+                for b_idx in range(a_idx + 1, len(sib_regs)):
+                    reg_b = sib_regs[b_idx]
+                    if (
+                        reg_b.is_vec_ew
+                        or not reg_b.external_outputs
+                        or reg_b.sym_name != reg_a.sym_name
+                        or any(x in inline_mma_absorbed for x in reg_b.steps)
+                    ):
+                        continue
+                    gap_ab = reg_b.steps[0] - a_last
+                    if gap_ab > 200:
+                        break
+                    b_steps_set = set(reg_b.steps)
+                    b_remat_set = set(reg_b.remat_steps)
+                    union_steps = a_steps_set | b_steps_set
+                    if len(union_steps) > 80:
+                        continue
+                    # Don't mix leading-only E-chunkable regions with non-leading E regions.
+                    b_ext_in = sib_ext_in.get(reg_b.region_id, set())
+                    b_has_nl = any(
+                        _nonlead_sym_layout(sym_shapes[s], reg_b.sym_name) is not None
+                        for s in (*reg_b.remat_steps, *reg_b.steps)
+                    ) or any(
+                        _nonlead_sym_layout(sym_shapes[ch], reg_b.sym_name) is not None
+                        for ch in b_ext_in
+                    )
+                    if reg_a.sym_name == "E" and a_has_nl != b_has_nl:
+                        continue
+                    # Quick pre-filter: require shared remat steps, producer->consumer
+                    # link, or shared same-symbol external dynamic inputs.
+                    shared_remat = a_remat_set & b_remat_set
+                    shared_remat_fl = sum(
+                        int(_sym_product(sym_shapes[s]).factor) for s in shared_remat
+                    )
+                    shared_in = {
+                        ch
+                        for ch in (a_ext_in & b_ext_in)
+                        if _sym_product(sym_shapes[ch]).sym == reg_a.sym_name
+                    }
+                    shared_in_fl = sum(
+                        int(_sym_product(sym_shapes[ch]).factor) for ch in shared_in
+                    )
+                    new_ext = frozenset(
+                        s
+                        for s in (reg_a.external_outputs | reg_b.external_outputs)
+                        if s in output_step_set
+                        or s in csr_hbm_keep
+                        or s in force_materialize_steps
+                        or any(u not in union_steps for u in all_consumers[s])
+                    )
+                    elim_inter_fl = sum(
+                        int(_sym_product(sym_shapes[s]).factor)
+                        for s in reg_a.external_outputs
+                        if s not in new_ext
+                    )
+                    # Also check if structural CSE finds cloned producers across a & b.
+                    comb_remat = tuple(
+                        sorted((a_remat_set | b_remat_set) - union_steps)
+                    )
+                    comb_steps = tuple(sorted(union_steps))
+                    comb_all = (*comb_remat, *comb_steps)
+                    cand_cse_ab = _find_region_structural_cse(
+                        comb_all,
+                        plan,
+                        sym_shapes,
+                        new_ext,
+                        no_inline_steps=frozenset(nl_no_inline),
+                    )
+                    cse_saved_fl = sum(
+                        int(_sym_product(sym_shapes[sd]).factor) for sd in cand_cse_ab
+                    )
+                    if not (
+                        shared_remat_fl >= 32
+                        or cse_saved_fl >= 32
+                        or elim_inter_fl >= 64
+                        or (shared_in_fl >= 128 and gap_ab <= 40)
+                    ):
+                        continue
+                    # Keep merged kernel parameter footprint within fast
+                    # constant-bank / register pressure bounds (<= 36 external
+                    # dynamic slots).
+                    merged_ext_in_cnt = len((a_ext_in | b_ext_in) - set(comb_all))
+                    if (merged_ext_in_cnt + len(new_ext)) > 36:
+                        continue
+                    # Causal hoist check: every external non-virtual input of reg_b
+                    # outside `union_steps | set(comb_remat)` must be available before
+                    # `a_first` (the launch anchor of the merged region).
+                    comb_all_set = set(comb_all)
+                    hoist_ok_ab = True
+                    for sb in (*reg_b.remat_steps, *reg_b.steps):
+                        for ch_b in _eff_nonvirt_deps(sb):
+                            if ch_b in comb_all_set:
+                                continue
+                            if (
+                                is_dynamic_step[ch_b] or ch_b in mutable_static_steps
+                            ) and plan.steps[ch_b].node.op not in ("input", "constant"):
+                                if ch_b >= a_first:
+                                    hoist_ok_ab = False
+                                    break
+                        if not hoist_ok_ab:
+                            break
+                    if not hoist_ok_ab:
+                        continue
+                    # L2-chunking safety guard for wide-gap sibling hoists.
+                    if gap_ab > 16:
+                        hoisted_out_fl = sum(
+                            int(_sym_product(sym_shapes[s]).factor)
+                            for s in reg_b.external_outputs
+                            if s in new_ext
+                        )
+                        if (
+                            hoisted_out_fl
+                            > shared_remat_fl
+                            + shared_in_fl
+                            + elim_inter_fl
+                            + cse_saved_fl
+                            + 256
+                        ):
+                            continue
+                    # Pack SMEM AFTER structural CSE deduplication so shared/cloned
+                    # producers are never double-counted.
+                    ab_offs, ab_smf, ab_al, ab_inl = _pack_smem_intervals(
+                        comb_all,
+                        plan,
+                        sym_shapes,
+                        new_ext,
+                        step_dep_overrides=nl_dep_overrides or None,
+                        no_inline_steps=frozenset(nl_no_inline),
+                        cse_aliases=cand_cse_ab or None,
+                    )
+                    eff_cap_ab = (
+                        _fold_e_max_smf
+                        if reg_a.sym_name == "E"
+                        else min(_fold_e_max_smf, _fold_n_cap_4blk)
+                    )
+                    max_orig_smf = max(reg_a.smem_floats, reg_b.smem_floats)
+                    if ab_smf > eff_cap_ab:
+                        continue
+                    if ab_smf > 760 and ab_smf > max_orig_smf + 128:
+                        continue
+                    # Protect high-occupancy atomic scatter epilogue regions
+                    # (kNodesPerBlk=8, 32 warps/SM) from being dragged into
+                    # high-SMEM (>760 floats, kNodesPerBlk=4) contraction
+                    # kernels where atomic coalescing halves and latency-hiding
+                    # occupancy drops from 32 to 12 warps/SM.
+                    if ab_smf > 760 and (
+                        _reg_has_scatter_epilogue_cand(reg_a)
+                        != _reg_has_scatter_epilogue_cand(reg_b)
+                    ):
+                        continue
+                    # Do not serialize two independent heavy compute-bound
+                    # contraction regions (`smem > 400`) into one kernel: on
+                    # wide multi-SM GPUs they overlap across DAG streams and
+                    # fusing them forces the lower-register sibling to run at
+                    # the heavier sibling's reduced occupancy.
+                    if (
+                        reg_a.smem_floats > 400
+                        and reg_b.smem_floats > 400
+                        and _reg_has_heavy_contraction(reg_a)
+                        and _reg_has_heavy_contraction(reg_b)
+                    ):
+                        continue
+                    sib_regs[a_idx] = _NodeLocalRegion(
+                        region_id=reg_a.region_id,
+                        steps=comb_steps,
+                        external_outputs=new_ext,
+                        smem_offsets=ab_offs,
+                        smem_floats=ab_smf,
+                        is_vec_ew=False,
+                        vec_width=0,
+                        sym_name=reg_a.sym_name,
+                        remat_steps=comb_remat,
+                        smem_aliases=ab_al,
+                        smem_inlines=ab_inl,
+                        smem_alias_targets=tuple(
+                            sorted(
+                                (sd, cand_cse_ab[sd])
+                                for sd in cand_cse_ab
+                                if sd in ab_al
+                            )
+                        ),
+                    )
+                    for s_drop in (
+                        reg_a.external_outputs | reg_b.external_outputs
+                    ) - new_ext:
+                        internal_smem_only.add(s_drop)
+                    new_ext_in_a = (a_ext_in | b_ext_in) - comb_all_set
+                    sib_ext_in[reg_a.region_id] = new_ext_in_a
+                    for ch_b in b_ext_in - comb_all_set:
+                        all_consumers[ch_b].add(comb_steps[0])
+                    sib_regs.pop(b_idx)
+                    sib_changed = True
+                    break
+                if sib_changed:
+                    break
+        node_regions = [
+            _NodeLocalRegion(
+                region_id=new_id,
+                steps=r.steps,
+                external_outputs=r.external_outputs,
+                smem_offsets=r.smem_offsets,
+                smem_floats=r.smem_floats,
+                is_vec_ew=r.is_vec_ew,
+                vec_width=r.vec_width,
+                sym_name=r.sym_name,
+                remat_steps=r.remat_steps,
+                smem_aliases=r.smem_aliases,
+                smem_inlines=r.smem_inlines,
+                smem_alias_targets=r.smem_alias_targets,
+            )
+            for new_id, r in enumerate(sib_regs)
+        ]
+        reg_ext_dyn_in = {
+            r.region_id: {
+                ch
+                for s in (*r.remat_steps, *r.steps)
+                for ch in _eff_nonvirt_deps(s)
+                if is_dynamic_step[ch]
+                and ch not in set(r.steps)
+                and ch not in set(r.remat_steps)
+            }
+            for r in node_regions
+        }
+
         # Relocate any reusable mutable static-arena step whose read lifetime was
         # extended past its original plan.steps[ch].last_use by cross-region
         # rematerialization (Pass 3b-i or 3b-ii) to a dedicated tail slot in
@@ -4700,6 +5334,7 @@ def emit_cuda_resident_dynamic_source(
                     remat_steps=reg.remat_steps,
                     smem_aliases=reg.smem_aliases,
                     smem_inlines=reg.smem_inlines,
+                    smem_alias_targets=reg.smem_alias_targets,
                 )
                 if dropped
                 else reg
@@ -5125,6 +5760,7 @@ def emit_cuda_resident_dynamic_source(
                     remat_steps=reg.remat_steps,
                     smem_aliases=reg.smem_aliases,
                     smem_inlines=reg.smem_inlines,
+                    smem_alias_targets=reg.smem_alias_targets,
                 )
                 if dropped
                 else reg
@@ -5438,6 +6074,7 @@ def emit_cuda_resident_dynamic_source(
                     remat_steps=reg_z.remat_steps,
                     smem_aliases=reg_z.smem_aliases,
                     smem_inlines=reg_z.smem_inlines,
+                    smem_alias_targets=reg_z.smem_alias_targets,
                 )
                 node_regions[r_idx_z] = new_reg_z
                 for s_m in reg_z.steps:
@@ -6535,6 +7172,104 @@ def emit_cuda_resident_dynamic_source(
     #    first_step so first-fit lifetime packing never aliases a kernel's input/output.
     dyn_slot_id: dict[int, int] = {}
     dyn_slot_specs: list[tuple[int, int, int, int]] = []
+    # 4a. Dead identity-copy `step_gen` elision via zero-copy slot aliasing:
+    #     When a standalone materialized step (outside NodeLocal / GEMM / fused
+    #     kernels and not a public output) is a pure flat-memory identity view
+    #     (`reshape`, `stop_gradient`, order-preserving `transpose`, unit-axis
+    #     `broadcast`, full-extent `slice`, or unit-coeff `add(x, 0)`) of an
+    #     already-materialized tensor with matching dtype, total symbolic size,
+    #     and storage precision (`fp16_dyn_steps`), alias its slot directly and
+    #     elide the copy kernel completely.
+    identity_copy_alias: dict[int, int] = {}
+    static_identity_alias: dict[int, int] = {}
+    _nl_scatter_dst_steps = {
+        sc_s for lst in nl_scatter_by_reg.values() for _, sc_s, _, _, _ in lst
+    }
+    _id_copy_excluded = (
+        set(output_step_set)
+        | set(internal_smem_only)
+        | set(step_to_region)
+        | set(gemm_steps)
+        | set(all_gemm_steps)
+        | set(gemm_beta1_alias)
+        | set(used_beta1_res)
+        | set(zero_add_alias)
+        | set(concat_gemm_elided)
+        | set(slice_gemm_elided)
+        | set(interleaved_c_alias)
+        | set(interleaved_batched_elided)
+        | set(csr_absorbed)
+        | set(bss_absorbed)
+        | set(mlp_absorbed)
+        | set(tile_gemm_absorbed)
+        | set(support_elided_steps)
+        | set(nl_scatter_absorbed)
+        | set(nl_scatter_elided_outputs)
+        | set(_nl_scatter_dst_steps)
+        | set(fused_dot_absorbed)
+        | set(extra_ptr_inputs)
+        | set(uniform_constants)
+        | set(folded_stranded_steps)
+    )
+
+    def _resolve_identity_view_source(step_idx: int) -> int | None:
+        cur = step_idx
+        visited_iv: set[int] = set()
+        while cur == step_idx or plan.steps[cur].virtual:
+            if cur in visited_iv:
+                return None
+            visited_iv.add(cur)
+            st_v = plan.steps[cur]
+            op_v = st_v.node.op
+            if op_v in ("reshape", "stop_gradient") and len(st_v.inputs) == 1:
+                cur = st_v.inputs[0]
+                continue
+            if op_v == "transpose" and len(st_v.inputs) == 1:
+                in_sh_v = sym_shapes[st_v.inputs[0]]
+                if _is_order_preserving_transpose(in_sh_v, st_v.node.attrs["axes"]):
+                    cur = st_v.inputs[0]
+                    continue
+                return None
+            if op_v == "broadcast" and len(st_v.inputs) == 1:
+                if _sym_product(sym_shapes[cur]) == _sym_product(
+                    sym_shapes[st_v.inputs[0]]
+                ):
+                    cur = st_v.inputs[0]
+                    continue
+                return None
+            if op_v == "slice" and len(st_v.inputs) == 1:
+                src_nd_sh = plan.steps[st_v.inputs[0]].node.spec.shape
+                rngs_v = st_v.node.attrs["ranges"]
+                if all(rngs_v[k] == (0, src_nd_sh[k]) for k in range(len(rngs_v))):
+                    cur = st_v.inputs[0]
+                    continue
+                return None
+            if op_v == "add":
+                coeffs_v = tuple(st_v.node.attrs["coefficients"])
+                live_terms = [
+                    (ch_v, cf_v)
+                    for ch_v, cf_v in zip(st_v.inputs, coeffs_v, strict=True)
+                    if cf_v != (0, 1) and not _is_unif_zero(ch_v)
+                ]
+                if (
+                    len(live_terms) == 1
+                    and live_terms[0][1] == (1, 1)
+                    and sym_shapes[live_terms[0][0]] == sym_shapes[cur]
+                ):
+                    cur = live_terms[0][0]
+                    continue
+                return None
+            return None
+        if cur == step_idx or plan.steps[cur].virtual:
+            return None
+        if plan.steps[cur].node.spec.dtype != plan.steps[step_idx].node.spec.dtype:
+            return None
+        if _sym_product(sym_shapes[cur]) != _sym_product(sym_shapes[step_idx]):
+            return None
+        if is_dynamic_step[cur] != is_dynamic_step[step_idx]:
+            return None
+        return cur
+
     dyn_slot_step: list[int] = []
     full_life = len(plan.steps)
 
@@ -6573,6 +7308,53 @@ def emit_cuda_resident_dynamic_source(
         else:
             slot_first[i] = i
             slot_last[i] = int(step.last_use)
+
+    # Resolve dynamic-to-dynamic and load-time-static identity copies.
+    for i, step in enumerate(plan.steps):
+        if (
+            (step.virtual and i not in force_materialize_steps)
+            or i in _id_copy_excluded
+            or step.node.op in ("input", "constant")
+        ):
+            continue
+        src_iv = _resolve_identity_view_source(i)
+        if src_iv is None:
+            continue
+        if is_dynamic_step[i]:
+            src_eff = identity_copy_alias.get(
+                src_iv, zero_add_alias.get(src_iv, gemm_beta1_alias.get(src_iv, src_iv))
+            )
+            if (
+                i in slot_first
+                and src_eff in slot_first
+                and src_eff != i
+                and src_eff not in used_beta1_res
+                and src_eff not in _nl_scatter_dst_steps
+                and (i in fp16_dyn_steps) == (src_eff in fp16_dyn_steps)
+                and not (
+                    i in topo_invariant_steps and src_eff not in topo_invariant_steps
+                )
+            ):
+                identity_copy_alias[i] = src_eff
+                slot_first.pop(i, None)
+                i_last = slot_last.pop(i, int(step.last_use))
+                slot_last[src_eff] = max(slot_last[src_eff], i_last)
+        elif (
+            i in static_offsets
+            and src_iv in static_offsets
+            and src_iv in pinned_load_time_static
+            and i not in node_invariant_widths
+            and src_iv not in node_invariant_widths
+            and not depends_on_dyn_input[i]
+        ):
+            src_st_eff = static_identity_alias.get(src_iv, src_iv)
+            static_identity_alias[i] = src_st_eff
+            static_offsets[i] = static_offsets[src_st_eff]
+
+    if static_identity_alias:
+        mutable_static_steps = frozenset(
+            s for s in mutable_static_steps if s not in static_identity_alias
+        )
 
     for reg in node_regions:
         r_first = reg.steps[0]
@@ -6699,6 +7481,13 @@ def emit_cuda_resident_dynamic_source(
     for z_step, x_src in zero_add_alias.items():
         if x_src in slot_last:
             slot_last[x_src] = max(slot_last[x_src], int(plan.steps[z_step].last_use))
+    for id_step, id_src in identity_copy_alias.items():
+        if id_src in slot_last:
+            slot_last[id_src] = max(
+                slot_last[id_src],
+                int(plan.steps[id_step].last_use),
+                max(all_consumers[id_step], default=id_step),
+            )
     for g_step, tr_out in interleaved_c_alias.items():
         if tr_out in slot_first:
             slot_first[tr_out] = min(slot_first[tr_out], g_step)
@@ -6725,6 +7514,8 @@ def emit_cuda_resident_dynamic_source(
         dyn_slot_id[g_step] = dyn_slot_id[res_s]
     for z_step, x_src in zero_add_alias.items():
         dyn_slot_id[z_step] = dyn_slot_id[x_src]
+    for id_step, id_src in identity_copy_alias.items():
+        dyn_slot_id[id_step] = dyn_slot_id[id_src]
     for g_step, tr_out in interleaved_c_alias.items():
         dyn_slot_id[g_step] = dyn_slot_id[tr_out]
 
@@ -7095,6 +7886,7 @@ def emit_cuda_resident_dynamic_source(
                 reg is None
                 or reg.region_id in fused_fp16_reg_step
                 or any(s in inline_gemm_absorbed for s in reg.steps)
+                or _leading_sym_axis(sym_shapes[a_step], reg.sym_name) is None
             ):
                 continue
             prev_gemm = sorted_gemms[g_idx_pos - 1] if g_idx_pos > 0 else -1
@@ -7167,7 +7959,11 @@ def emit_cuda_resident_dynamic_source(
     # hundreds of per-GEMM cudaMemsetAsync calls.
     _static_intervals: list[tuple[int, int, int]] = []
     for _si, _soff in static_offsets.items():
-        if _si in gemm_beta1_alias or _si in zero_add_alias:
+        if (
+            _si in gemm_beta1_alias
+            or _si in zero_add_alias
+            or _si in static_identity_alias
+        ):
             continue
         _snd = plan.steps[_si].node
         _snb = int(math.prod(d.factor for d in sym_shapes[_si])) * int(
@@ -7653,12 +8449,18 @@ def emit_cuda_resident_dynamic_source(
         if not roots:
             return (), ()
         live: set[int] = set()
+        al_target_map_lr = dict(reg.smem_alias_targets)
         stk = list(roots)
         while stk:
             u = stk.pop()
             if u in live:
                 continue
             live.add(u)
+            if u in al_target_map_lr:
+                tgt_u = al_target_map_lr[u]
+                if tgt_u not in live:
+                    stk.append(tgt_u)
+                continue
             for ch in support_step_dep_overrides.get(u, plan.steps[u].inputs):
                 if ch not in live and (
                     ch in all_set
@@ -10192,16 +10994,50 @@ __global__ void __launch_bounds__(256) {kname}(
                             )
             return decls, stores
 
+        def _collect_nonlinear_in4_excluded() -> set[int]:
+            """Return external materialized steps reached beneath an index-remapping
+            virtual op (``slice``/``concat``/``broadcast``/non-identity ``transpose``)
+            so ``in4_steps`` never preloads them at the unshifted ``loc`` coordinate."""
+            excl: set[int] = set()
+            seen_nl: set[tuple[int, bool]] = set()
+            stk_nl: list[tuple[int, bool]] = [(s, False) for s in all_eval_steps]
+            while stk_nl:
+                cur_n, remapped = stk_nl.pop()
+                if (cur_n, remapped) in seen_nl:
+                    continue
+                seen_nl.add((cur_n, remapped))
+                st_n = plan.steps[cur_n]
+                op_n = st_n.node.op
+                child_remapped = remapped or (
+                    op_n in ("slice", "concat", "broadcast", "gather", "indexed_gather")
+                )
+                if op_n == "transpose" and st_n.inputs:
+                    child_remapped = child_remapped or (
+                        not _is_order_preserving_transpose(
+                            sym_shapes[st_n.inputs[0]], st_n.node.attrs["axes"]
+                        )
+                    )
+                for inp_p, ch_n in enumerate(st_n.inputs):
+                    if inp_p == 0 and op_n == "runtime_indexed_select":
+                        continue
+                    if plan.steps[ch_n].virtual:
+                        stk_nl.append((ch_n, child_remapped))
+                    elif child_remapped:
+                        excl.add(ch_n)
+            return excl
+
         if reg.is_vec_ew and fused_dot_info is not None:
             # 1-warp-per-atom (32 threads/atom, 8 atoms/blk = 256 threads) coalesced float4
             # vec_ew + trailing row dot-product + fused backward + optional scalar epilogue/reduce!
             d_step, x_step, w_step, alpha_f = fused_dot_info
             w = reg.vec_width
             w_off = static_offsets[w_step]
+            _nl_in4_excl = _collect_nonlinear_in4_excluded()
             in4_steps = sorted(
                 ch
                 for ch in ext_in_steps
-                if plan.steps[ch].node.spec.dtype == "float32"
+                if ch not in _nl_in4_excl
+                and plan.steps[ch].node.spec.dtype == "float32"
                 and _sym_product(sym_shapes[ch]) == SymDim(reg_sym, w)
             )
             in4_loads = [_vec_in4_load(ch, "      ") for ch in in4_steps]
@@ -10370,10 +11206,12 @@ __global__ void __launch_bounds__(256) {kname}(
             # loads (including contiguous inner slices such as SwiGLU/gated-activation
             # splits), optional register rematerialization, and optional fused FP16 output!
             w = reg.vec_width
+            _nl_in4_excl = _collect_nonlinear_in4_excluded()
             in4_steps = sorted(
                 ch
                 for ch in ext_in_steps
-                if plan.steps[ch].node.spec.dtype == "float32"
+                if ch not in _nl_in4_excl
+                and plan.steps[ch].node.spec.dtype == "float32"
                 and _sym_product(sym_shapes[ch]) == SymDim(reg_sym, w)
             )
             vec_slice_map = _collect_vec_slice_inputs(w)
@@ -10507,6 +11345,13 @@ __global__ void __launch_bounds__(256) {kname}(
             _nl_live_roots.append(fused_fp16_info[0])
         for _u_sc_lr, _, _, _, _ in reg_scatters:
             _nl_live_roots.append(_u_sc_lr)
+        _al_target_map = dict(reg.smem_alias_targets)
+
+        def _nl_alias_target(al_s: int) -> int | None:
+            if al_s in _al_target_map:
+                return _al_target_map[al_s]
+            return plan.steps[al_s].inputs[0] if plan.steps[al_s].inputs else None
+
         if _nl_live_roots:
             _nl_live: set[int] = set()
             _nl_stk = list(_nl_live_roots)
@@ -10515,6 +11360,11 @@ __global__ void __launch_bounds__(256) {kname}(
                 if _u in _nl_live:
                     continue
                 _nl_live.add(_u)
+                if _u in _al_target_map:
+                    _tgt_u = _al_target_map[_u]
+                    if _tgt_u not in _nl_live:
+                        _nl_stk.append(_tgt_u)
+                    continue
                 for _ch in support_step_dep_overrides.get(_u, plan.steps[_u].inputs):
                     if _ch not in _nl_live and (
                         _ch in _nl_eval_set
@@ -11481,12 +12331,12 @@ __global__ void __launch_bounds__(256) {kname}(
         nl_reg_decls: list[str] = []
         eff_smem_offsets: dict[int, int] = dict(reg.smem_offsets)
         for _s_al_init in all_eval_steps:
-            if _s_al_init in reg.smem_aliases and plan.steps[_s_al_init].inputs:
-                _al_src_init = plan.steps[_s_al_init].inputs[0]
-                if _al_src_init in eff_smem_offsets:
+            if _s_al_init in reg.smem_aliases:
+                _al_src_init = _nl_alias_target(_s_al_init)
+                if _al_src_init is not None and _al_src_init in eff_smem_offsets:
                     eff_smem_offsets[_s_al_init] = eff_smem_offsets[_al_src_init]
         smem_alias_targets_nl = {
-            plan.steps[al].inputs[0] for al in reg.smem_aliases if plan.steps[al].inputs
+            tgt for al in reg.smem_aliases if (tgt := _nl_alias_target(al)) is not None
         }
         if not has_inline_gemm:
             step_direct_or_virt_consumers: dict[int, list[tuple[int, bool, bool]]] = {
@@ -11628,9 +12478,14 @@ __global__ void __launch_bounds__(256) {kname}(
                     if (cur_u, pres_ok, l32_ok) in seen_u:
                         continue
                     seen_u.add((cur_u, pres_ok, l32_ok))
-                    for ch_u in support_step_dep_overrides.get(
-                        cur_u, plan.steps[cur_u].inputs
-                    ):
+                    _next_chs = (
+                        (_al_target_map[cur_u],)
+                        if cur_u in _al_target_map
+                        else support_step_dep_overrides.get(
+                            cur_u, plan.steps[cur_u].inputs
+                        )
+                    )
+                    for ch_u in _next_chs:
                         if ch_u in step_direct_or_virt_consumers:
                             step_direct_or_virt_consumers[ch_u].append(
                                 (u_c, pres_ok, l32_ok)
@@ -11644,8 +12499,12 @@ __global__ void __launch_bounds__(256) {kname}(
                             or ch_u in reg.smem_inlines
                             or ch_u in reg.smem_aliases
                         ):
-                            ch_pres = pres_ok and _is_identity_view_step(ch_u)
-                            ch_l32 = l32_ok and _is_lane32_view_step(ch_u)
+                            ch_pres = pres_ok and (
+                                ch_u in _al_target_map or _is_identity_view_step(ch_u)
+                            )
+                            ch_l32 = l32_ok and (
+                                ch_u in _al_target_map or _is_lane32_view_step(ch_u)
+                            )
                             stack_u.append((ch_u, ch_pres, ch_l32))
             # Derive per-lane promoted register budget from CudaTargetInfo
             # registers/SM and track PEAK-LIVE overlapping register intervals
@@ -12418,11 +13277,11 @@ __global__ void __launch_bounds__(256) {kname}(
                     if _off_peak < new_smem_peak:
                         new_smem_offs = _off_smem_offs
                         new_smem_peak = _off_peak
-                # Preserve SMEM alias offsets (e.g. reshape aliases of SMEM steps).
+                # Preserve SMEM alias offsets (e.g. reshape & CSE aliases of SMEM steps).
                 for s_al in all_eval_steps:
-                    if s_al in reg.smem_aliases and plan.steps[s_al].inputs:
-                        al_src = plan.steps[s_al].inputs[0]
-                        if al_src in new_smem_offs:
+                    if s_al in reg.smem_aliases:
+                        al_src = _nl_alias_target(s_al)
+                        if al_src is not None and al_src in new_smem_offs:
                             new_smem_offs[s_al] = new_smem_offs[al_src]
                 eff_smem_offsets = new_smem_offs
                 smem_f = new_smem_peak
@@ -13227,9 +14086,12 @@ __global__ void __launch_bounds__(256) {kname}(
                 if cur_r in seen_r:
                     continue
                 seen_r.add(cur_r)
-                for ch_r in support_step_dep_overrides.get(
-                    cur_r, plan.steps[cur_r].inputs
-                ):
+                _r_chs = (
+                    (_al_target_map[cur_r],)
+                    if cur_r in _al_target_map
+                    else support_step_dep_overrides.get(cur_r, plan.steps[cur_r].inputs)
+                )
+                for ch_r in _r_chs:
                     if (
                         plan.steps[ch_r].virtual
                         or ch_r in reg.smem_inlines
@@ -13507,14 +14369,17 @@ __global__ void __launch_bounds__(256) {kname}(
                                 if eff_use_offs_ptr
                                 else f"dyn_off_{sl}"
                             )
+                            _st_off_r = _hbm_node_offset_expr(
+                                "node_i", "l_lane", sym_shapes[s], reg_sym, sym_ids
+                            )
                             if not (s == fp16_step and fp16_skip_f32):
                                 if s in fp16_dyn_steps:
                                     stores_r.append(
-                                        f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
+                                        f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[{_st_off_r}] = {lowp_f_to_1}(val_s);"
                                     )
                                 else:
                                     stores_r.append(
-                                        f"reinterpret_cast<float*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
+                                        f"reinterpret_cast<float*>(dyn_arena + {off_e})[{_st_off_r}] = val_s;"
                                     )
                             if s == fp16_step:
                                 stores_r.append(
@@ -13982,14 +14847,17 @@ __global__ void __launch_bounds__(256) {kname}(
                             if eff_use_offs_ptr
                             else f"dyn_off_{sl_e}"
                         )
+                        _st_off_e = _hbm_node_offset_expr(
+                            "node_i", "l_lane", sym_shapes[s], reg_sym, sym_ids
+                        )
                         if not (s == fp16_step and fp16_skip_f32):
                             if s in fp16_dyn_steps:
                                 stores_e.append(
-                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
+                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_ee})[{_st_off_e}] = {lowp_f_to_1}(val_s);"
                                 )
                             else:
                                 stores_e.append(
-                                    f"reinterpret_cast<float*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
+                                    f"reinterpret_cast<float*>(dyn_arena + {off_ee})[{_st_off_e}] = val_s;"
                                 )
                         if s == fp16_step:
                             stores_e.append(
@@ -14149,14 +15017,17 @@ __global__ void __launch_bounds__(256) {kname}(
                             if eff_use_offs_ptr
                             else f"dyn_off_{sl_e}"
                         )
+                        _st_off_e = _hbm_node_offset_expr(
+                            "node_i", "l_lane", sym_shapes[s], reg_sym, sym_ids
+                        )
                         if not (s == fp16_step and fp16_skip_f32):
                             if s in fp16_dyn_steps:
                                 stores_e.append(
-                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = {lowp_f_to_1}(val_s);"
+                                    f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_ee})[{_st_off_e}] = {lowp_f_to_1}(val_s);"
                                 )
                             else:
                                 stores_e.append(
-                                    f"reinterpret_cast<float*>(dyn_arena + {off_ee})[static_cast<size_t>(node_i) * {inner}ULL + l_lane] = val_s;"
+                                    f"reinterpret_cast<float*>(dyn_arena + {off_ee})[{_st_off_e}] = val_s;"
                                 )
                         if s == fp16_step:
                             stores_e.append(
@@ -14246,19 +15117,22 @@ __global__ void __launch_bounds__(256) {kname}(
                 off_e = (
                     f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
                 )
+                _st_off_nl = _hbm_node_offset_expr(
+                    "node_i", "j", sym_shapes[s], reg_sym, sym_ids
+                )
                 if s_is_b_nl:
                     stores.append(
-                        f"reinterpret_cast<uint8_t*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * {inner}ULL + j] = static_cast<uint8_t>(val_s ? 1 : 0);"
+                        f"reinterpret_cast<uint8_t*>(dyn_arena + {off_e})[{_st_off_nl}] = static_cast<uint8_t>(val_s ? 1 : 0);"
                     )
                 else:
                     if not (s == fp16_step and fp16_skip_f32):
                         if s in fp16_dyn_steps:
                             stores.append(
-                                f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * {inner}ULL + j] = {lowp_f_to_1}(val_s);"
+                                f"reinterpret_cast<{lowp_ty}*>(dyn_arena + {off_e})[{_st_off_nl}] = {lowp_f_to_1}(val_s);"
                             )
                         else:
                             stores.append(
-                                f"reinterpret_cast<float*>(dyn_arena + {off_e})[static_cast<size_t>(node_i) * {inner}ULL + j] = val_s;"
+                                f"reinterpret_cast<float*>(dyn_arena + {off_e})[{_st_off_nl}] = val_s;"
                             )
                     if s == fp16_step:
                         stores.append(
@@ -14277,35 +15151,51 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"  }}{sync_tail}"
                 )
             elif inner <= 8:
+                _ib_s8 = _simplify_reg_array_subscripts(
+                    inner_block, row_var=None, lane_var="j", shift=5
+                )
                 body_lines.append(
                     f"  if (l_lane < {inner}) {{\n"
                     f"    const unsigned int j = static_cast<unsigned int>(l_lane);\n"
-                    f"    {inner_block}\n"
+                    f"    {_ib_s8}\n"
                     f"  }}{sync_tail}"
                 )
             elif (
                 node_w == 32
-                and inner >= 64
-                and (inner % 32) == 0
+                and inner == 32
+                and bool(re.search(r"reg_s\d+\[", inner_block))
+            ):
+                _ib_s32 = _simplify_reg_array_subscripts(
+                    inner_block, row_var=None, lane_var="j", shift=5
+                )
+                body_lines.append(
+                    f"  {{\n"
+                    f"    const unsigned int j = static_cast<unsigned int>(l_lane);\n"
+                    f"    {_ib_s32}\n"
+                    f"  }}{sync_tail}"
+                )
+            elif (
+                node_w == 32
+                and inner > 32
                 and (
                     (s in nl_reg_promoted and nl_reg_promoted[s] >= 64)
                     or bool(re.search(r"reg_s\d+\[", inner_block))
                     or bool(re.search(r"sc_acc_\d+\[", inner_block))
                 )
             ):
-                # Unroll lane-aligned multi-row register-array loops so `(j) >> 5u`
-                # constant-folds to compile-time indices and avoids local-memory spill.
-                # For very wide consumer loops (>64 rows) that only read smaller
-                # register arrays, unroll by the LCM period of referenced arrays
-                # (when it divides `inner // 32`) so array indices still constant-fold
-                # without causing register-file blowup or stack spills.
-                _trips = inner // 32
+                # Unroll lane-aligned multi-row register-array loops and algebraically
+                # simplify `(((_r << 5) + l_lane) % M) >> 5` -> `(_r % (M >> 5))` so
+                # every unrolled register-array subscript constant-folds with 0 B spill.
+                _trips = (inner + 31) // 32
+                _ib_unroll = _simplify_reg_array_subscripts(
+                    inner_block, row_var="_r", lane_var="j", shift=5
+                )
                 if _trips <= 64 or s in nl_reg_promoted:
                     _unroll_dir = "#pragma unroll"
                 else:
                     _ref_periods = [
                         nl_reg_promoted[int(m_id)] // 32
-                        for m_id in re.findall(r"reg_s(\d+)\[", inner_block)
+                        for m_id in re.findall(r"reg_s(\d+)\[", _ib_unroll)
                         if int(m_id) in nl_reg_promoted
                         and nl_reg_promoted[int(m_id)] >= 64
                     ]
@@ -14314,13 +15204,24 @@ __global__ void __launch_bounds__(256) {kname}(
                         _unroll_dir = f"#pragma unroll {_unroll_p}"
                     else:
                         _unroll_dir = "#pragma unroll"
-                body_lines.append(
-                    f"{_unroll_dir}\n"
-                    f"  for (unsigned int _r = 0u; _r < {_trips}u; ++_r) {{\n"
-                    f"    const unsigned int j = (_r << 5u) + static_cast<unsigned int>(l_lane);\n"
-                    f"    {inner_block}\n"
-                    f"  }}{sync_tail}"
-                )
+                if (inner % 32) == 0:
+                    body_lines.append(
+                        f"{_unroll_dir}\n"
+                        f"  for (unsigned int _r = 0u; _r < {_trips}u; ++_r) {{\n"
+                        f"    const unsigned int j = (_r << 5u) + static_cast<unsigned int>(l_lane);\n"
+                        f"    {_ib_unroll}\n"
+                        f"  }}{sync_tail}"
+                    )
+                else:
+                    body_lines.append(
+                        f"{_unroll_dir}\n"
+                        f"  for (unsigned int _r = 0u; _r < {_trips}u; ++_r) {{\n"
+                        f"    const unsigned int j = (_r << 5u) + static_cast<unsigned int>(l_lane);\n"
+                        f"    if (j < {inner}u) {{\n"
+                        f"      {_ib_unroll}\n"
+                        f"    }}\n"
+                        f"  }}{sync_tail}"
+                    )
             else:
                 body_lines.append(
                     f"  for (unsigned int j = static_cast<unsigned int>(l_lane); j < {inner}u; j += kNodeW) {{\n"
@@ -14588,6 +15489,9 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
             or i in interleaved_batched_elided
             or i in shared_a_b2_elided
             or i in nl_scatter_absorbed
+            or i in identity_copy_alias
+            or i in static_identity_alias
+            or i in folded_stranded_steps
         ):
             continue
         if step.node.op in ("input", "constant"):
@@ -14840,9 +15744,17 @@ __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 
                     and fe_r[1] is not None
                     and fe_r[1] not in dyn_slot_id
                 )
+                _reg_has_nonlead_io = any(
+                    _nonlead_sym_layout(sym_shapes[s_io], reg.sym_name) is not None
+                    for s_io in reg.external_outputs
+                ) or any(
+                    _nonlead_sym_layout(sym_shapes[ch_io], reg.sym_name) is not None
+                    for ch_io in reg_ext_dyn_in.get(reg.region_id, ())
+                )
                 nl_chunk_ok = (
                     reg.region_id not in fused_dot_by_reg
                     and reg.region_id not in fused_dot_epilogue
+                    and not _reg_has_nonlead_io
                 )
                 reg_sc_list = nl_scatter_by_reg.get(reg.region_id)
                 if reg_sc_list:
@@ -19894,8 +20806,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
         can_row_decomp = (
             lead_sym_g is not None
             and inner_w_g >= 1
-            and _leading_sym_axis(sym_shapes[i], lead_sym_g) == 0
-            and all(d.is_static for d in sym_shapes[i][1:])
+            and _leading_sym_axis(sym_shapes[i], lead_sym_g) is not None
             and step.node.op != "reduce"
         )
         if can_row_decomp:
@@ -19911,9 +20822,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
                         continue
                     cs_chk = sym_shapes[ch_chk]
                     if any(dim.sym == lead_sym_g for dim in cs_chk):
-                        if _leading_sym_axis(cs_chk, lead_sym_g) != 0 or not all(
-                            dim.is_static for dim in cs_chk[1:]
-                        ):
+                        if _leading_sym_axis(cs_chk, lead_sym_g) is None:
                             can_row_decomp = False
                             break
                 if not can_row_decomp:
@@ -19937,6 +20846,62 @@ __global__ void __launch_bounds__(256) {kname_e}(
             lowp_is_bf16=use_bf16_gemm,
         )
         kname = f"{prefix}step_{i}_gen"
+
+        # Fast-path elision for standalone constant zero-fill kernels (e.g.
+        # public all-zero outputs excluded from `uniform_constants`): replace
+        # the custom kernel with a single `cudaMemsetAsync`.
+        _is_zero_fill_gen = (
+            not pre_g
+            and val_g.strip()
+            in (
+                "0.0f",
+                "0.0",
+                "0x0.0p+0f",
+                "0x0.0p+0",
+                "0LL",
+                "0",
+                "false",
+            )
+            and i in dyn_slot_id
+            and not is_node_inv
+        )
+        if _is_zero_fill_gen:
+            cnt_z = (
+                f"{total_sym.factor}LL"
+                if total_sym.sym is None
+                else f"({total_sym.factor}LL * ctx->sym_extents[{sym_ids[total_sym.sym]}])"
+            )
+            el_sz_z = (
+                f"sizeof({lowp_ty})"
+                if (i in fp16_dyn_steps and dtype == "float32")
+                else f"sizeof({ty})"
+            )
+            z_stmt = (
+                f"  {{\n"
+                f"    const int64_t cnt = {cnt_z};\n"
+                f"    if (cnt > 0) {{\n"
+                f"      cudaMemsetAsync(ctx->dynamic_arena + ctx->dyn_offsets[{dyn_slot_id[i]}], 0, static_cast<size_t>(cnt) * {el_sz_z}, stream);\n"
+                f"    }}\n"
+                f"  }}"
+            )
+            if i in topo_invariant_steps:
+                topo_eval_stmts.append(z_stmt)
+            else:
+                z_chunk_ok = (
+                    lead_sym_g is not None
+                    and _leading_sym_axis(sym_shapes[i], lead_sym_g) is not None
+                )
+                _add_eval(
+                    z_stmt,
+                    i,
+                    i,
+                    (dyn_slot_id[i],),
+                    (),
+                    force_lane0=False,
+                    chunk_sym=lead_sym_g if z_chunk_ok else None,
+                    chunk_kind="normal" if z_chunk_ok else "none",
+                )
+            continue
 
         def _format_gen_val(val_expr: str) -> tuple[bool, str]:
             """Return (is_lowp_direct, rhs_expr) for a step_gen output value."""
