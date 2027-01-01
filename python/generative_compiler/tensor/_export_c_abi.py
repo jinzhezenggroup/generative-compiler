@@ -685,7 +685,13 @@ static int {prefix}run_bound_impl(
   const bool ext_capturing =
       (cudaStreamIsCapturing(caller_stream, &cap_status) == cudaSuccess &&
        cap_status != cudaStreamCaptureStatusNone);
-  const bool can_graph = !h->graph_disabled && !ext_capturing && (sync >= 0);
+  // When Receiver-Band partitioning is active at E > band_edge_cap without an
+  // external CSR binding (auto_csr mode), run direct Mode 1 so arbitrary
+  // sorted/unsorted/high-degree dst_idx inputs partition or fall back cleanly.
+  const bool rb_needs_host_auto_csr =
+      (ctx->band_staging_offset > 0ULL && ctx->csr.d_row_ptr == nullptr);
+  const bool can_graph =
+      !h->graph_disabled && !ext_capturing && !rb_needs_host_auto_csr && (sync >= 0);
 
   if (can_graph) {{
     const bool use_internal = (caller_stream == nullptr);

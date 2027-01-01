@@ -366,6 +366,7 @@ def compile_dynamic_program(
     extra_source: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
@@ -392,6 +393,7 @@ def compile_dynamic_program(
     extra_source: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[True],
     min_cut_tier1_bpu: int = 512,
@@ -418,6 +420,7 @@ def compile_dynamic_program(
     extra_source: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
@@ -444,6 +447,7 @@ def compile_dynamic_program(
     extra_source: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
     out_dir: str | Path | None = None,
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
@@ -470,6 +474,7 @@ def compile_dynamic_program(
     extra_source: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
     out_dir: str | Path | None = None,
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
@@ -500,6 +505,7 @@ def compile_dynamic_program(
     extra_source: str = "",
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
+    enable_macro_tile: bool | None = None,
     out_dir: str | Path | None = None,
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
@@ -582,7 +588,13 @@ def compile_dynamic_program(
             resolved_program, max_inner=256
         )
     remat_spec = (
-        (dyn_axes, resolved_sym_order, index_target_symbols, str(gemm_precision))
+        (
+            dyn_axes,
+            resolved_sym_order,
+            index_target_symbols,
+            str(gemm_precision),
+            enable_macro_tile,
+        )
         if backend == "cuda" and dyn_axes and resolved_sym_order
         else None
     )
@@ -607,6 +619,7 @@ def compile_dynamic_program(
             extra_cuda=extra_source,
             enable_csr_edge_fusion=enable_csr_edge_fusion,
             enable_node_local_fusion=enable_node_local_fusion,
+            enable_macro_tile=enable_macro_tile,
         )
     if backend == "cpu":
         return pack_cpu_resident_dynamic_bundle(

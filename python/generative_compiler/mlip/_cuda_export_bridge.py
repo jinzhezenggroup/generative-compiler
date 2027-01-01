@@ -125,6 +125,15 @@ def _build_mlip_cuda_bridge(
         + (" | GQC_MLIP_CUDA_CAP_ATOM_ENERGY" if atom_energy_slot >= 0 else "")
         + ")"
     )
+    _rb_aligned_cap = (
+        int(
+            core_manifest.get("workspace_layout", {})
+            .get("band_staging_scratch", {})
+            .get("min_cap", 0)
+        )
+        if int(core_manifest.get("macro_tile_receiver_band_segments", 0)) > 0
+        else 0
+    )
 
     return f"""
 // === GenerativeQC Model-Agnostic MLIP CUDA C ABI Bridge ===
@@ -176,6 +185,7 @@ static constexpr int kSupportsVerletSkinReuse = {1 if supports_verlet_skin_reuse
 static constexpr int kIncludeSkinEdges = (kCsrFused != 0 || kSupportsVerletSkinReuse != 0) ? 1 : 0;
 static constexpr int kCompactVerletFilter =
     (!kCsrFused && !kIsDenseNlist && kSupportsVerletSkinReuse != 0 && kPSymId < 0) ? 1 : 0;
+static constexpr int32_t kAlignedBandCap = {_rb_aligned_cap};
 static constexpr int kCsrSupportsHalfList = {1 if (core_manifest.get("csr_edge_fused") and not core_manifest.get("bss_inline_edge_fused") and not core_manifest.get("edge_demat_fused")) else 0};
 static inline int half_list_bridge_env_mode() {{
   const char* env = std::getenv("GQC_CSR_HALF_LIST");
@@ -1378,6 +1388,82 @@ __global__ void __launch_bounds__(256) clamp_active_row_ptr_kernel(
   }}
 }}
 
+// Band-aligned Verlet compaction: maps packed active prefix sums into fixed
+// host-known receiver-band edge ranges [d_band_e0[b], d_band_e0[b + 1]) so
+// Receiver-Band segments execute directly in-place inside CUDA Graphs with
+// zero staging copies and exact per-band overflow detection.
+__global__ void __launch_bounds__(256) shift_band_aligned_row_ptr_kernel(
+    int32_t nlocal,
+    int32_t total_edges,
+    const int32_t* __restrict__ d_packed_row_ptr,
+    int32_t* __restrict__ d_counts,
+    const int32_t* __restrict__ d_node_band_id,
+    const int32_t* __restrict__ d_band_n0,
+    const int32_t* __restrict__ d_band_e0,
+    int32_t* __restrict__ d_out_row_ptr,
+    int32_t* __restrict__ d_overflow) {{
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (i == 0) {{
+    d_out_row_ptr[nlocal] = total_edges;
+  }}
+  if (i >= nlocal) return;
+  const int32_t b = __ldg(d_node_band_id + i);
+  const int32_t n0 = __ldg(d_band_n0 + b);
+  const int32_t b_e0 = __ldg(d_band_e0 + b);
+  const int32_t b_cap = __ldg(d_band_e0 + b + 1) - b_e0;
+  const int32_t act_base = __ldg(d_packed_row_ptr + n0);
+  int32_t loc_beg = __ldg(d_packed_row_ptr + i) - act_base;
+  int32_t cnt = d_counts[i];
+  int32_t loc_end = loc_beg + cnt;
+  if (loc_end > b_cap) {{
+    if (d_overflow) *d_overflow = 1;
+    if (loc_beg > b_cap) loc_beg = b_cap;
+    if (loc_end > b_cap) loc_end = b_cap;
+    d_counts[i] = (loc_end > loc_beg) ? (loc_end - loc_beg) : 0;
+  }}
+  d_out_row_ptr[i] = b_e0 + loc_beg;
+}}
+
+template <typename TEdge>
+__global__ void __launch_bounds__(256) pad_band_gaps_kernel(
+    int32_t num_bands,
+    const int32_t* __restrict__ d_band_n0,
+    const int32_t* __restrict__ d_band_e0,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_counts,
+    const float4* __restrict__ d_x4,
+    int32_t* __restrict__ d_col_idx,
+    TEdge* __restrict__ d_edge_vec,
+    int64_t* __restrict__ d_dst_idx,
+    int64_t* __restrict__ d_src_idx,
+    int64_t* __restrict__ d_dst_type_e,
+    int64_t* __restrict__ d_src_type_e,
+    uint8_t* __restrict__ d_edge_mask) {{
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  if (b >= num_bands) return;
+  const int32_t n1 = __ldg(d_band_n0 + b + 1);
+  if (n1 <= 0) return;
+  const int32_t last_atom = n1 - 1;
+  const int32_t gap_beg = __ldg(d_row_ptr + last_atom) + __ldg(d_counts + last_atom);
+  const int32_t gap_end = __ldg(d_band_e0 + b + 1);
+  if (gap_beg >= gap_end) return;
+  const int64_t last_type = static_cast<int64_t>(__float_as_int(__ldg(d_x4 + last_atom).w));
+  const TEdge r_pad = static_cast<TEdge>(kRcutF + 1.0f);
+  for (int32_t e = gap_beg + static_cast<int32_t>(threadIdx.x); e < gap_end; e += 256) {{
+    d_col_idx[e] = last_atom;
+    if (d_edge_vec) {{
+      d_edge_vec[static_cast<size_t>(e) * 3ULL + 0ULL] = r_pad;
+      d_edge_vec[static_cast<size_t>(e) * 3ULL + 1ULL] = static_cast<TEdge>(0);
+      d_edge_vec[static_cast<size_t>(e) * 3ULL + 2ULL] = static_cast<TEdge>(0);
+    }}
+    if (d_dst_idx) d_dst_idx[e] = static_cast<int64_t>(last_atom);
+    if (d_src_idx) d_src_idx[e] = static_cast<int64_t>(last_atom);
+    if (d_dst_type_e) d_dst_type_e[e] = last_type;
+    if (d_src_type_e) d_src_type_e[e] = last_type;
+    if (d_edge_mask) d_edge_mask[e] = 0u;
+  }}
+}}
+
 template <typename TEdge, int kWarpsPerBlk>
 __global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_compact_verlet_edges_warp_kernel(
     int32_t nlocal,
@@ -1398,15 +1484,16 @@ __global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_compact_verlet_edges_w
     int64_t* __restrict__ d_src_idx,
     int64_t* __restrict__ d_dst_type_e,
     int64_t* __restrict__ d_src_type_e,
-    uint8_t* __restrict__ d_edge_mask) {{
+    uint8_t* __restrict__ d_edge_mask,
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   const int lane = threadIdx.x & 31;
   const int warp_in_blk = (kWarpsPerBlk == 1) ? 0 : (threadIdx.x >> 5);
   const int32_t i = static_cast<int32_t>(blockIdx.x) * kWarpsPerBlk + warp_in_blk;
   if (i >= nlocal) return;
   const int32_t v_beg = d_vrow_ptr[i];
   const int32_t v_end = d_vrow_ptr[i + 1];
-  const int32_t out_end = d_row_ptr[i + 1];
   int32_t cur = d_row_ptr[i];
+  const int32_t out_end = (d_row_counts != nullptr) ? (cur + d_row_counts[i]) : d_row_ptr[i + 1];
   const float4 xi4 = __ldg(d_x4 + i);
   const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
   double xi_d = 0.0, yi_d = 0.0, zi_d = 0.0;
@@ -1842,13 +1929,14 @@ __global__ void __launch_bounds__(kWarpsPerBlk * 32) scatter_edge_grad_warp_kern
     double* __restrict__ d_virial6,
     int32_t compute_virial,
     double* __restrict__ d_atom_virial6,
-    int32_t compute_atom_virial) {{
+    int32_t compute_atom_virial,
+    const int32_t* __restrict__ d_row_counts = nullptr) {{
   const int lane = threadIdx.x & 31;
   const int warp_in_blk = (kWarpsPerBlk == 1) ? 0 : (threadIdx.x >> 5);
   const int32_t i = static_cast<int32_t>(blockIdx.x) * kWarpsPerBlk + warp_in_blk;
   if (i >= nlocal) return;
   const int32_t e_beg = d_row_ptr[i];
-  const int32_t e_end = d_row_ptr[i + 1];
+  const int32_t e_end = (d_row_counts != nullptr) ? (e_beg + d_row_counts[i]) : d_row_ptr[i + 1];
   if (e_end <= e_beg) return;
   const float4 xi4 = __ldg(d_x4 + i);
   double xi_d = 0.0, yi_d = 0.0, zi_d = 0.0;
@@ -2085,6 +2173,15 @@ struct gqc_mlip_cuda_context_t {{
   int32_t* d_counts = nullptr;
   int32_t* d_bcounts = nullptr;
   int32_t* d_row_ptr = nullptr;
+  int32_t* d_packed_row_ptr = nullptr;
+  int32_t* d_node_band_id = nullptr;
+  int32_t* d_band_n0 = nullptr;
+  int32_t* d_band_e0 = nullptr;
+  int32_t cap_aligned_bands = 0;
+  int32_t num_aligned_bands = 0;
+  std::vector<int32_t> h_row_ptr;
+  std::vector<int32_t> h_band_n0;
+  std::vector<int32_t> h_band_e0;
   int32_t* d_verlet_row_ptr = nullptr;
   int32_t* d_verlet_col_idx = nullptr;
   int32_t cap_verlet_edges = 0;
@@ -2203,6 +2300,8 @@ struct gqc_mlip_cuda_context_t {{
       int32_t* new_counts = nullptr;
       int32_t* new_bcounts = nullptr;
       int32_t* new_row_ptr = nullptr;
+      int32_t* new_packed_rptr = nullptr;
+      int32_t* new_node_bid = nullptr;
       int32_t* new_vrow_ptr = nullptr;
       int64_t* new_pair_counts = nullptr;
       int64_t* new_pair_ptr = nullptr;
@@ -2216,6 +2315,10 @@ struct gqc_mlip_cuda_context_t {{
           cudaMalloc(&new_dst_type, static_cast<size_t>(cap) * sizeof(int32_t)) == cudaSuccess;
       if (ok && {prefix}bridge::kCompactVerletFilter != 0) {{
         ok = (cudaMalloc(&new_vrow_ptr, static_cast<size_t>(cap + 1) * sizeof(int32_t)) == cudaSuccess);
+        if (ok && {prefix}bridge::kAlignedBandCap > 0) {{
+          ok = (cudaMalloc(&new_packed_rptr, static_cast<size_t>(cap + 1) * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&new_node_bid, static_cast<size_t>(cap) * sizeof(int32_t)) == cudaSuccess);
+        }}
       }}
       if (ok && {prefix}bridge::kPSymId >= 0) {{
         ok =
@@ -2242,6 +2345,8 @@ struct gqc_mlip_cuda_context_t {{
         if (new_pair_ptr) cudaFree(new_pair_ptr);
         if (new_pair_counts) cudaFree(new_pair_counts);
         if (new_vrow_ptr) cudaFree(new_vrow_ptr);
+        if (new_node_bid) cudaFree(new_node_bid);
+        if (new_packed_rptr) cudaFree(new_packed_rptr);
         if (new_row_ptr) cudaFree(new_row_ptr);
         if (new_bcounts) cudaFree(new_bcounts);
         if (new_counts) cudaFree(new_counts);
@@ -2251,6 +2356,8 @@ struct gqc_mlip_cuda_context_t {{
       if (d_counts) cudaFree(d_counts);
       if (d_bcounts) cudaFree(d_bcounts);
       if (d_row_ptr) cudaFree(d_row_ptr);
+      if (d_packed_row_ptr) cudaFree(d_packed_row_ptr);
+      if (d_node_band_id) cudaFree(d_node_band_id);
       if (d_verlet_row_ptr) cudaFree(d_verlet_row_ptr);
       if (d_pair_counts) cudaFree(d_pair_counts);
       if (d_pair_ptr) cudaFree(d_pair_ptr);
@@ -2258,6 +2365,8 @@ struct gqc_mlip_cuda_context_t {{
       d_counts = new_counts;
       d_bcounts = new_bcounts;
       d_row_ptr = new_row_ptr;
+      d_packed_row_ptr = new_packed_rptr;
+      d_node_band_id = new_node_bid;
       d_verlet_row_ptr = new_vrow_ptr;
       d_pair_counts = new_pair_counts;
       d_pair_ptr = new_pair_ptr;
@@ -2401,6 +2510,120 @@ struct gqc_mlip_cuda_context_t {{
       d_verlet_col_idx = new_vcol;
       cap_verlet_edges = cap;
     }}
+    return true;
+  }}
+
+  bool build_aligned_bands(
+      int32_t nlocal,
+      int32_t active_edges,
+      int32_t headroom_shift,
+      int32_t& out_total_edges,
+      cudaStream_t stream) {{
+    if constexpr ({prefix}bridge::kCompactVerletFilter == 0 || {prefix}bridge::kAlignedBandCap <= 0) {{
+      num_aligned_bands = 0;
+      h_band_n0.clear();
+      h_band_e0.clear();
+      return false;
+    }}
+    const int32_t kCap = {prefix}bridge::kAlignedBandCap;
+    if (nlocal <= 0 || active_edges <= kCap || static_cast<int32_t>(h_row_ptr.size()) != nlocal + 1) {{
+      if (num_aligned_bands != 0) {{
+        invalidate_graph();
+        num_aligned_bands = 0;
+        h_band_n0.clear();
+        h_band_e0.clear();
+      }}
+      return false;
+    }}
+    // Fast reuse: if existing aligned bands cover the exact same nlocal and
+    // every band's active edge count fits inside its existing slot capacity
+    // (with headroom <= 25%), keep the bands AND cached CUDA Graph untouched!
+    if (num_aligned_bands > 0 &&
+        static_cast<int32_t>(h_band_n0.size()) == num_aligned_bands + 1 &&
+        h_band_n0.back() == nlocal &&
+        headroom_shift >= 4) {{
+      bool fits_all = true;
+      for (int32_t b = 0; b < num_aligned_bands; ++b) {{
+        const int32_t act_b = h_row_ptr[static_cast<size_t>(h_band_n0[static_cast<size_t>(b + 1)])] -
+                              h_row_ptr[static_cast<size_t>(h_band_n0[static_cast<size_t>(b)])];
+        const int32_t cap_b = h_band_e0[static_cast<size_t>(b + 1)] - h_band_e0[static_cast<size_t>(b)];
+        if (act_b > cap_b || cap_b > act_b + std::max<int32_t>(512, act_b >> 2)) {{
+          fits_all = false;
+          break;
+        }}
+      }}
+      if (fits_all) {{
+        out_total_edges = h_band_e0.back();
+        return true;
+      }}
+    }}
+    num_aligned_bands = 0;
+    const int32_t target_pct = (headroom_shift <= 3) ? 85 : 92;
+    const int32_t target_b = std::max<int32_t>(1, (kCap * target_pct) / 100);
+    std::vector<int32_t> bn0;
+    std::vector<int32_t> be0;
+    std::vector<int32_t> node_bid(static_cast<size_t>(nlocal), 0);
+    bn0.push_back(0);
+    be0.push_back(0);
+    int32_t n0 = 0;
+    int32_t cur_e0 = 0;
+    int32_t b_idx = 0;
+    while (n0 < nlocal) {{
+      const int32_t e_base = h_row_ptr[static_cast<size_t>(n0)];
+      int32_t n1 = n0;
+      while (n1 < nlocal && (h_row_ptr[static_cast<size_t>(n1 + 1)] - e_base) <= target_b) {{
+        ++n1;
+      }}
+      if (n1 == n0) {{
+        if ((h_row_ptr[static_cast<size_t>(n0 + 1)] - e_base) <= kCap) {{
+          n1 = n0 + 1;
+        }} else {{
+          h_band_n0.clear();
+          h_band_e0.clear();
+          return false;
+        }}
+      }}
+      const int32_t act_b = h_row_ptr[static_cast<size_t>(n1)] - e_base;
+      const int32_t hr_b = std::max<int32_t>(64, act_b >> headroom_shift);
+      const int32_t rounded_b = (act_b + hr_b + 127) & ~127;
+      const int32_t slot_len_b = std::min<int32_t>(kCap, std::max<int32_t>(act_b, rounded_b));
+      for (int32_t k = n0; k < n1; ++k) node_bid[static_cast<size_t>(k)] = b_idx;
+      cur_e0 += slot_len_b;
+      bn0.push_back(n1);
+      be0.push_back(cur_e0);
+      n0 = n1;
+      ++b_idx;
+    }}
+    if (b_idx <= 0) return false;
+    if (b_idx + 1 > cap_aligned_bands) {{
+      const int32_t new_bcap = std::max<int32_t>(b_idx + 16, cap_aligned_bands * 2);
+      int32_t* nb_n0 = nullptr;
+      int32_t* nb_e0 = nullptr;
+      if (cudaMalloc(&nb_n0, static_cast<size_t>(new_bcap) * sizeof(int32_t)) != cudaSuccess ||
+          cudaMalloc(&nb_e0, static_cast<size_t>(new_bcap) * sizeof(int32_t)) != cudaSuccess) {{
+        if (nb_n0) cudaFree(nb_n0);
+        if (nb_e0) cudaFree(nb_e0);
+        return false;
+      }}
+      if (d_band_n0) cudaFree(d_band_n0);
+      if (d_band_e0) cudaFree(d_band_e0);
+      d_band_n0 = nb_n0;
+      d_band_e0 = nb_e0;
+      cap_aligned_bands = new_bcap;
+    }}
+    if (cudaMemcpyAsync(d_node_band_id, node_bid.data(), static_cast<size_t>(nlocal) * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_band_n0, bn0.data(), bn0.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_band_e0, be0.data(), be0.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {{
+      return false;
+    }}
+    if (bn0 != h_band_n0 || be0 != h_band_e0) {{
+      invalidate_graph();
+    }}
+    h_band_n0 = std::move(bn0);
+    h_band_e0 = std::move(be0);
+    num_aligned_bands = b_idx;
+    out_total_edges = cur_e0;
     return true;
   }}
 
@@ -2588,6 +2811,10 @@ void gqc_mlip_cuda_destroy(gqc_mlip_cuda_handle_t h) {{
   if (h->d_counts) cudaFree(h->d_counts);
   if (h->d_bcounts) cudaFree(h->d_bcounts);
   if (h->d_row_ptr) cudaFree(h->d_row_ptr);
+  if (h->d_packed_row_ptr) cudaFree(h->d_packed_row_ptr);
+  if (h->d_node_band_id) cudaFree(h->d_node_band_id);
+  if (h->d_band_n0) cudaFree(h->d_band_n0);
+  if (h->d_band_e0) cudaFree(h->d_band_e0);
   if (h->d_verlet_row_ptr) cudaFree(h->d_verlet_row_ptr);
   if (h->d_verlet_col_idx) cudaFree(h->d_verlet_col_idx);
   if (h->d_active_overflow) cudaFree(h->d_active_overflow);
@@ -2776,18 +3003,30 @@ static void {prefix}run_core_pipeline(
               h->d_counts, h->d_active_overflow);
         }}
         size_t cub_act_bytes = h->cub_tmp_bytes;
+        const bool _use_aligned = (h->num_aligned_bands > 0 && h->d_packed_row_ptr != nullptr);
         cub::DeviceScan::ExclusiveSum(
-            h->d_cub_tmp, cub_act_bytes, h->d_counts, h->d_row_ptr, nlocal + 1, stream);
-        const int blk_cl = (nlocal + 1 + 255) / 256;
-        {prefix}bridge::clamp_active_row_ptr_kernel<<<blk_cl, 256, 0, stream>>>(
-            nlocal, h->cached_edges, h->d_row_ptr, h->d_active_overflow);
+            h->d_cub_tmp, cub_act_bytes, h->d_counts,
+            _use_aligned ? h->d_packed_row_ptr : h->d_row_ptr,
+            nlocal + 1, stream);
+        if (_use_aligned) {{
+          const int blk_sh = (nlocal + 255) / 256;
+          {prefix}bridge::shift_band_aligned_row_ptr_kernel<<<blk_sh, 256, 0, stream>>>(
+              nlocal, h->cached_edges, h->d_packed_row_ptr, h->d_counts,
+              h->d_node_band_id, h->d_band_n0, h->d_band_e0,
+              h->d_row_ptr, h->d_active_overflow);
+        }} else {{
+          const int blk_cl = (nlocal + 1 + 255) / 256;
+          {prefix}bridge::clamp_active_row_ptr_kernel<<<blk_cl, 256, 0, stream>>>(
+              nlocal, h->cached_edges, h->d_row_ptr, h->d_active_overflow);
+        }}
+        const int32_t* _d_rcnt_verlet = _use_aligned ? h->d_counts : nullptr;
         if (nlocal <= 1024) {{
           {prefix}bridge::fill_compact_verlet_edges_warp_kernel<{edge_vec_ctype}, 1><<<nlocal, 32, 0, stream>>>(
               nlocal, h->d_verlet_row_ptr, h->d_verlet_col_idx,
               h->d_row_ptr, h->d_col_idx,
               view->d_x, view->x_is_f32, coord_scale, h->d_x4,
               view->d_tag, view->d_map_array, view->tag_size, view->map_tag_max,
-              p_evec, p_dst, p_src, p_dte, p_ste, p_msk);
+              p_evec, p_dst, p_src, p_dte, p_ste, p_msk, _d_rcnt_verlet);
         }} else {{
           const int blk_w = (nlocal + 3) / 4;
           {prefix}bridge::fill_compact_verlet_edges_warp_kernel<{edge_vec_ctype}, 4><<<blk_w, 128, 0, stream>>>(
@@ -2795,12 +3034,19 @@ static void {prefix}run_core_pipeline(
               h->d_row_ptr, h->d_col_idx,
               view->d_x, view->x_is_f32, coord_scale, h->d_x4,
               view->d_tag, view->d_map_array, view->tag_size, view->map_tag_max,
+              p_evec, p_dst, p_src, p_dte, p_ste, p_msk, _d_rcnt_verlet);
+        }}
+        if (_use_aligned) {{
+          {prefix}bridge::pad_band_gaps_kernel<{edge_vec_ctype}><<<h->num_aligned_bands, 256, 0, stream>>>(
+              h->num_aligned_bands, h->d_band_n0, h->d_band_e0,
+              h->d_row_ptr, h->d_counts, h->d_x4, h->d_col_idx,
+              p_evec, p_dst, p_src, p_dte, p_ste, p_msk);
+        }} else {{
+          const int blk_pad = (h->cached_edges < 8192) ? ((h->cached_edges + 255) / 256) : 32;
+          {prefix}bridge::pad_dummy_edges_kernel<{edge_vec_ctype}><<<blk_pad, 256, 0, stream>>>(
+              nlocal, h->cached_edges, h->d_row_ptr, h->d_x4, h->d_col_idx,
               p_evec, p_dst, p_src, p_dte, p_ste, p_msk);
         }}
-        const int blk_pad = (h->cached_edges < 8192) ? ((h->cached_edges + 255) / 256) : 32;
-        {prefix}bridge::pad_dummy_edges_kernel<{edge_vec_ctype}><<<blk_pad, 256, 0, stream>>>(
-            nlocal, h->cached_edges, h->d_row_ptr, h->d_x4, h->d_col_idx,
-            p_evec, p_dst, p_src, p_dte, p_ste, p_msk);
       }} else {{
         if (nlocal <= 1024) {{
           {prefix}bridge::fill_generic_edges_warp_kernel<{edge_vec_ctype}, 1><<<nlocal, 32, 0, stream>>>(
@@ -2824,26 +3070,38 @@ static void {prefix}run_core_pipeline(
       bind.d_col_idx = h->d_col_idx;
       bind.n_nodes = nlocal;
       bind.n_edges = h->cached_edges;
+      bind.h_row_ptr =
+          (static_cast<int32_t>(h->h_row_ptr.size()) == nlocal + 1) ? h->h_row_ptr.data() : nullptr;
+      bind.row_ptr_is_dynamic = ({prefix}bridge::kCompactVerletFilter != 0) ? 1 : 0;
+      bind.d_band_overflow = ({prefix}bridge::kCompactVerletFilter != 0) ? h->d_active_overflow : nullptr;
+      if (h->num_aligned_bands > 0) {{
+        bind.d_row_counts = h->d_counts;
+        bind.h_band_n0 = h->h_band_n0.data();
+        bind.h_band_e0 = h->h_band_e0.data();
+        bind.num_aligned_bands = h->num_aligned_bands;
+        bind.aligned_band_cap = {prefix}bridge::kAlignedBandCap;
+      }}
       {prefix}cuda_set_csr_binding(h->core, bind);
     }}
     {prefix}cuda_eval(h->core, stream, pack_x4_now);
     if (nlocal > 0 && h->cached_edges > 0 && {prefix}bridge::kEdgeGradSlot >= 0) {{
       const {edge_grad_ctype}* p_egrad = reinterpret_cast<const {edge_grad_ctype}*>(
           {prefix}cuda_slot_ptr(h->core, {prefix}bridge::kEdgeGradSlot));
+      const int32_t* _d_rcnt_grad = (h->num_aligned_bands > 0) ? h->d_counts : nullptr;
       if constexpr (kUseF64Force) {{
         if (nlocal <= 1024) {{
           {prefix}bridge::scatter_edge_grad_warp_kernel<double, 1><<<nlocal, 32, 0, stream>>>(
               nlocal, h->d_row_ptr, h->d_col_idx,
               view->d_x, view->x_is_f32, coord_scale, h->d_x4,
               reinterpret_cast<const double*>(p_egrad), h->d_f_f64, h->d_virial6, view->compute_virial,
-              h->d_atom_virial6, compute_av);
+              h->d_atom_virial6, compute_av, _d_rcnt_grad);
         }} else {{
           const int blk_w = (nlocal + 3) / 4;
           {prefix}bridge::scatter_edge_grad_warp_kernel<double, 4><<<blk_w, 128, 0, stream>>>(
               nlocal, h->d_row_ptr, h->d_col_idx,
               view->d_x, view->x_is_f32, coord_scale, h->d_x4,
               reinterpret_cast<const double*>(p_egrad), h->d_f_f64, h->d_virial6, view->compute_virial,
-              h->d_atom_virial6, compute_av);
+              h->d_atom_virial6, compute_av, _d_rcnt_grad);
         }}
       }} else {{
         if (nlocal <= 1024) {{
@@ -2851,14 +3109,14 @@ static void {prefix}run_core_pipeline(
               nlocal, h->d_row_ptr, h->d_col_idx,
               view->d_x, view->x_is_f32, coord_scale, h->d_x4,
               reinterpret_cast<const float*>(p_egrad), h->d_f_f32, h->d_virial6, view->compute_virial,
-              h->d_atom_virial6, compute_av);
+              h->d_atom_virial6, compute_av, _d_rcnt_grad);
         }} else {{
           const int blk_w = (nlocal + 3) / 4;
           {prefix}bridge::scatter_edge_grad_warp_kernel<float, 4><<<blk_w, 128, 0, stream>>>(
               nlocal, h->d_row_ptr, h->d_col_idx,
               view->d_x, view->x_is_f32, coord_scale, h->d_x4,
               reinterpret_cast<const float*>(p_egrad), h->d_f_f32, h->d_virial6, view->compute_virial,
-              h->d_atom_virial6, compute_av);
+              h->d_atom_virial6, compute_av, _d_rcnt_grad);
         }}
       }}
     }}
@@ -3415,18 +3673,33 @@ static int32_t {prefix}eval_device_core(
           return -10;
         }}
       }}
+      h->h_row_ptr.clear();
+      if (nlocal > 0 && h->d_row_ptr != nullptr) {{
+        h->h_row_ptr.resize(static_cast<size_t>(nlocal) + 1ULL);
+        if (cudaMemcpyAsync(
+                h->h_row_ptr.data(),
+                h->d_row_ptr,
+                (static_cast<size_t>(nlocal) + 1ULL) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost,
+                stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {{
+          h->h_row_ptr.clear();
+        }}
+      }}
       int32_t e_cap = active_edges;
-      if (verlet_edges > active_edges) {{
-        const int32_t reuse_hi = active_edges + std::max<int32_t>(256, active_edges >> 3);
-        if (prev_cached_nlocal == nlocal &&
-            prev_cached_edges >= active_edges &&
-            prev_cached_edges <= reuse_hi &&
-            prev_cached_edges <= verlet_edges) {{
-          e_cap = prev_cached_edges;
-        }} else {{
-          const int32_t headroom = std::max<int32_t>(64, active_edges >> 4);
-          const int32_t rounded = (active_edges + headroom + 255) & ~255;
-          e_cap = (rounded < verlet_edges) ? rounded : verlet_edges;
+      if (!h->build_aligned_bands(nlocal, active_edges, 4, e_cap, stream)) {{
+        if (verlet_edges > active_edges) {{
+          const int32_t reuse_hi = active_edges + std::max<int32_t>(256, active_edges >> 3);
+          if (prev_cached_nlocal == nlocal &&
+              prev_cached_edges >= active_edges &&
+              prev_cached_edges <= reuse_hi &&
+              prev_cached_edges <= verlet_edges) {{
+            e_cap = prev_cached_edges;
+          }} else {{
+            const int32_t headroom = std::max<int32_t>(64, active_edges >> 4);
+            const int32_t rounded = (active_edges + headroom + 255) & ~255;
+            e_cap = (rounded < verlet_edges) ? rounded : verlet_edges;
+          }}
         }}
       }}
       total_edges = e_cap;
@@ -3466,6 +3739,22 @@ static int32_t {prefix}eval_device_core(
       h->invalidate_graph();
       h->last_error = "cuda_topo_eval failed";
       return -9;
+    }}
+    if constexpr (!{prefix}bridge::kCsrFused && !{prefix}bridge::kIsDenseNlist && {prefix}bridge::kCompactVerletFilter == 0) {{
+      if (nlocal > 0 && h->d_row_ptr != nullptr) {{
+        h->h_row_ptr.resize(static_cast<size_t>(nlocal) + 1ULL);
+        if (cudaMemcpyAsync(
+                h->h_row_ptr.data(),
+                h->d_row_ptr,
+                (static_cast<size_t>(nlocal) + 1ULL) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost,
+                stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {{
+          h->h_row_ptr.clear();
+        }}
+      }} else {{
+        h->h_row_ptr.clear();
+      }}
     }}
     h->cached_nlocal = nlocal;
     h->cached_edges = total_edges;
@@ -3606,7 +3895,7 @@ static int32_t {prefix}eval_device_core(
   // skipped writing d_f/d_atom_virial6, so expand E_cap from the cached Verlet
   // list (no cell-list rebuild needed) and re-execute exactly.
   if constexpr ({prefix}bridge::kCompactVerletFilter != 0) {{
-    if (can_reuse_topo && h->cached_edges < h->cached_verlet_edges) {{
+    if (can_reuse_topo && (h->cached_edges < h->cached_verlet_edges || h->num_aligned_bands > 0)) {{
       if (cudaMemcpyAsync(h->h_active_overflow_pinned, h->d_active_overflow, sizeof(int32_t),
                           cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
           cudaStreamSynchronize(stream) != cudaSuccess) {{
@@ -3636,9 +3925,25 @@ static int32_t {prefix}eval_device_core(
           h->last_error = "CUDA compact Verlet overflow recount failed";
           return -10;
         }}
-        const int32_t headroom = std::max<int32_t>(128, active_edges >> 3);
-        const int32_t rounded = (active_edges + headroom + 255) & ~255;
-        const int32_t new_cap = (rounded < h->cached_verlet_edges) ? rounded : h->cached_verlet_edges;
+        h->h_row_ptr.clear();
+        if (nlocal > 0 && h->d_row_ptr != nullptr) {{
+          h->h_row_ptr.resize(static_cast<size_t>(nlocal) + 1ULL);
+          if (cudaMemcpyAsync(
+                  h->h_row_ptr.data(),
+                  h->d_row_ptr,
+                  (static_cast<size_t>(nlocal) + 1ULL) * sizeof(int32_t),
+                  cudaMemcpyDeviceToHost,
+                  stream) != cudaSuccess ||
+              cudaStreamSynchronize(stream) != cudaSuccess) {{
+            h->h_row_ptr.clear();
+          }}
+        }}
+        int32_t new_cap = active_edges;
+        if (!h->build_aligned_bands(nlocal, active_edges, 3, new_cap, stream)) {{
+          const int32_t headroom = std::max<int32_t>(128, active_edges >> 3);
+          const int32_t rounded = (active_edges + headroom + 255) & ~255;
+          new_cap = (rounded < h->cached_verlet_edges) ? rounded : h->cached_verlet_edges;
+        }}
         if (!h->ensure_edge_caps(new_cap)) {{
           h->invalidate_graph();
           h->last_error = "failed to expand GPU compact edge buffers";

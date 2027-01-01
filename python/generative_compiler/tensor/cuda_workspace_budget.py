@@ -182,13 +182,17 @@ class DynamicCudaWorkspaceLayout:
     chunk_offsets_scratch_sym: str | None
     chunk_size: int
     chunk_offsets_entry_bytes: int
-    static_arena_bytes: int
-    fp16_weights_bytes: int
-    mlp_wt_bytes: int
-    csr_spline_bytes: int
-    weight_entries_arena_bytes: int
-    static_constants_and_tables_bytes: int
-    static_io_bytes: int
+    band_staging_scratch_enabled: bool = False
+    band_staging_scratch_sym: str | None = None
+    band_staging_min_cap: int = 0
+    band_staging_bytes: int = 0
+    static_arena_bytes: int = 0
+    fp16_weights_bytes: int = 0
+    mlp_wt_bytes: int = 0
+    csr_spline_bytes: int = 0
+    weight_entries_arena_bytes: int = 0
+    static_constants_and_tables_bytes: int = 0
+    static_io_bytes: int = 0
 
     @property
     def persistent_weight_bytes(self) -> int:
@@ -229,6 +233,7 @@ class DynamicCudaWorkspaceLayout:
         mlp_sc = raw.get("mlp_scratch", {})
         acsr_sc = raw.get("auto_csr_scratch", {})
         chk_sc = raw.get("chunk_offsets_scratch", {})
+        band_sc = raw.get("band_staging_scratch", {})
         pers = raw.get("persistent", {})
         fp16_by_sym_raw = fp16_sc.get("by_sym", {})
         fp16_by_sym = tuple(
@@ -263,6 +268,12 @@ class DynamicCudaWorkspaceLayout:
             ),
             chunk_size=int(chk_sc.get("chunk_size", 0)),
             chunk_offsets_entry_bytes=int(chk_sc.get("entry_bytes", 8)),
+            band_staging_scratch_enabled=bool(band_sc.get("enabled", False)),
+            band_staging_scratch_sym=(
+                None if band_sc.get("sym") is None else str(band_sc["sym"])
+            ),
+            band_staging_min_cap=int(band_sc.get("min_cap", 0)),
+            band_staging_bytes=int(band_sc.get("bytes", 0)),
             static_arena_bytes=int(pers.get("static_arena_bytes", 0)),
             fp16_weights_bytes=int(pers.get("fp16_weights_bytes", 0)),
             mlp_wt_bytes=int(pers.get("mlp_wt_bytes", 0)),
@@ -740,6 +751,16 @@ def estimate_dynamic_cuda_workspace(
         peak = _align_up(peak, align)
         peak += c_bytes
         chunk_offsets_scratch_bytes = peak - peak_before
+
+    # Step 6: Optional CUDA-Graph staged receiver-band scratch (0 when unused).
+    if (
+        layout.band_staging_scratch_enabled
+        and layout.band_staging_scratch_sym is not None
+        and layout.band_staging_bytes > 0
+        and ext[layout.band_staging_scratch_sym] > layout.band_staging_min_cap
+    ):
+        peak = _align_up(peak, align)
+        peak += layout.band_staging_bytes
 
     required_workspace_bytes = peak
     scratch_bytes = required_workspace_bytes - peak_arena_bytes

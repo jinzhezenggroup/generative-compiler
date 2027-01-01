@@ -934,11 +934,16 @@ def plan_cuda(
     nodes, inputs, outputs = _occurrences(program, schedule.recompute)
     if dynamic_remat_spec is not None and not schedule.recompute:
         from .dynamic_remat import rematerialize_long_lived_dynamic_steps
+        from .graph_macro_tile import (
+            is_macro_tile_enabled,
+            plan_and_apply_macro_tile_remat,
+        )
 
         remat_enabled = True
         remat_tier0_bpu: int | None = None
         remat_tier1_bpu = 81920
         remat_tier2_bpu = 163840
+        macro_tile_override: bool | None = None
         if hasattr(dynamic_remat_spec, "dynamic_axes") and hasattr(
             dynamic_remat_spec, "symbol_order"
         ):
@@ -957,6 +962,7 @@ def plan_cuda(
                 getattr(dynamic_remat_spec, "tier2_trigger_bpu", 163840)
             )
             remat_enabled = bool(getattr(dynamic_remat_spec, "enabled", True))
+            macro_tile_override = getattr(dynamic_remat_spec, "enable_macro_tile", None)
         elif len(dynamic_remat_spec) == 6:
             (
                 remat_dyn_axes,
@@ -966,6 +972,14 @@ def plan_cuda(
                 remat_tier1_bpu,
                 remat_tier2_bpu,
             ) = dynamic_remat_spec
+        elif len(dynamic_remat_spec) == 5:
+            (
+                remat_dyn_axes,
+                remat_sym_order,
+                remat_idx_targets,
+                remat_prec,
+                macro_tile_override,
+            ) = dynamic_remat_spec
         elif len(dynamic_remat_spec) == 4:
             remat_dyn_axes, remat_sym_order, remat_idx_targets, remat_prec = (
                 dynamic_remat_spec
@@ -974,6 +988,26 @@ def plan_cuda(
             remat_dyn_axes, remat_sym_order, remat_idx_targets = dynamic_remat_spec
             remat_prec = "fp32"
         if remat_enabled:
+            # First-class GraphMessageMacroTile band-local backward recomputation
+            # runs ahead of generic dynamic_remat so wide cross-hop (E, W) forward
+            # activations below the target's roofline knee are recomputed inside
+            # the consuming backward receiver band rather than saved in full-E HBM.
+            if (
+                is_macro_tile_enabled(macro_tile_override)
+                and remat_tier1_bpu > 8192
+                and (remat_tier0_bpu is None or remat_tier0_bpu < 8192)
+            ):
+                nodes, inputs, outputs, _ = plan_and_apply_macro_tile_remat(
+                    nodes,
+                    inputs,
+                    outputs,
+                    dynamic_axes=remat_dyn_axes,
+                    symbol_order=remat_sym_order,
+                    index_target_symbols=remat_idx_targets,
+                    target=target,
+                    gemm_precision=str(remat_prec),
+                    enabled=macro_tile_override,
+                )
             remat_kwargs: dict[str, typing.Any] = {
                 "dynamic_axes": remat_dyn_axes,
                 "symbol_order": remat_sym_order,
