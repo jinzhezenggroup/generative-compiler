@@ -478,8 +478,9 @@ def _parse_unbatched_2d_gemm(
     else:
         return None
     lead_a = sh_a[:-1]
-    # Find the unique leading dynamic symbol (preceded only by static size-1 axes,
-    # followed by static inner batch factors).
+    # Find the unique dynamic symbol across the leading batch axes. Any static
+    # batch factors before or after the dynamic symbol flatten contiguously in
+    # row-major layout whenever the weight is shared (2D, unbatched).
     sym_nm: str | None = None
     for ax_l, d_l in enumerate(lead_a):
         if not d_l.is_static:
@@ -487,8 +488,6 @@ def _parse_unbatched_2d_gemm(
                 return None
             sym_nm = d_l.sym
             break
-        if d_l.factor != 1:
-            return None
     if sym_nm is None:
         return None
     if not (

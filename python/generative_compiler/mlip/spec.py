@@ -97,6 +97,7 @@ def trace_edge_mlip(
     trace_n_pairs: int = 37,
     weight_min_elements: int = 1,
     training_level: str = "",
+    enable_linear_map_push: bool = True,
     auto_tabulate_radial_rcut: float | None = None,
     auto_tabulate_spline_step: float = 0.01,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
@@ -236,6 +237,7 @@ def trace_edge_mlip(
         dynamic_axes=dyn_axes,
         symbol_order=sym_order,
         index_target_symbols=index_targets,
+        enable_linear_map_push=enable_linear_map_push,
         auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
         auto_tabulate_spline_step=auto_tabulate_spline_step,
     )
