@@ -909,3 +909,122 @@ def test_gpu_chunked_vs_unchunked_scratch_boundary_tail_and_cuda_graph_replay(
             unchunked.close()
     finally:
         chunked.close()
+
+
+def test_mixed_normal_and_accum_writes_chunk_scheduling() -> None:
+    """Ops writing both normal E-axis outputs and N-axis accum_writes stay chunked with normal consumers."""
+    # Op 0 writes normal E-slot 10 AND N-axis accum slot 11.
+    # Op 1 reads normal E-slot 10 and writes normal E-slot 12 -> MUST stay in same E chunk!
+    # Op 2 reads accum N-slot 11 -> MUST split out after the E chunk completes!
+    ops = [
+        DagOp(op_id=0, writes=(10, 11), reads=(1,), accum_writes=(11,)),
+        DagOp(op_id=1, writes=(12,), reads=(10,)),
+        DagOp(op_id=2, writes=(13,), reads=(11, 12)),
+    ]
+    syms: list[str | None] = ["E", "E", "E"]
+    kinds = ["accum", "normal", "normal"]
+    coal_syms, coal_kinds = prepare_coalesce_targets(ops, syms, kinds)
+    perm = coalesce_symbolic_dag_ops(ops, coal_syms, coal_kinds, target_sym="E")
+    re_ops = remap_reordered_dag_ops(ops, perm)
+    assert re_ops[0].accum_writes == (11,)
+    first = {1: 0, 10: 0, 11: 0, 12: 1, 13: 2}
+    last = {1: 2, 10: 1, 11: 2, 12: 2, 13: 2}
+    # Slot 10 is E-axis (sid=0) and segment-local to [0, 1]; slot 11 is N-axis (sid=1).
+    dyn_specs = [
+        (0, 64, 0, 2)
+        if sl not in (10, 11)
+        else ((0, 512, 0, 1) if sl == 10 else (1, 512, 0, 2))
+        for sl in range(14)
+    ]
+    segs = select_chunked_segments(
+        re_ops,
+        [syms[k] for k in perm],
+        [kinds[k] for k in perm],
+        target_sym="E",
+        target_sid=0,
+        dyn_slot_specs=dyn_specs,
+        pinned_full_slots={1, 13},
+        slot_op_first=first,
+        slot_op_last=last,
+        min_seg_bpu=256,
+    )
+    assert len(segs) == 1
+    assert segs[0][0] == 0 and segs[0][1] == 1
+    assert 10 in segs[0][2]
+
+
+def test_nodelocal_scatter_epilogue_and_1step_fusion_codegen() -> None:
+    """Verify NodeLocal->ScatterAdd fusion absorbs both multi-step and 1-step wide scatter producers."""
+    from generative_compiler.tensor.native_jit import compile_dynamic_program
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (19, 4, 32), dtype="float32")
+    s = tr.register_input("s", (19, 4, 1), dtype="float32")
+    y = tr.register_input("y", (19, 4, 32), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (19,), dtype="int64")
+    src_idx = tr.register_input("src_idx", (19,), dtype="int64")
+
+    # 1. Multi-step NodeLocal chain feeding dual-index scatter_add (dst + src).
+    h = tr.tanh(x * 0.5 + 0.1) * s
+    out_dst = tr.scatter_add(tr.zeros((7, 4, 32), dtype="float32"), dst_idx, h, axis=0)
+    out_src = tr.scatter_add(tr.zeros((7, 4, 32), dtype="float32"), src_idx, h, axis=0)
+    # 2. Standalone 1-step wide (128-wide) pointwise producer feeding scatter_add.
+    m1 = y * s
+    out_1s = tr.scatter_add(tr.zeros((7, 4, 32), dtype="float32"), dst_idx, m1, axis=0)
+
+    prog = Program(
+        {"out_dst": out_dst.node, "out_src": out_src.node, "out_1s": out_1s.node}
+    )
+    res = compile_dynamic_program(
+        prog,
+        dynamic_axes={
+            "x": {0: "E"},
+            "s": {0: "E"},
+            "y": {0: "E"},
+            "dst_idx": {0: "E"},
+            "src_idx": {0: "E"},
+        },
+        backend="cuda",
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N", "src_idx": "N"},
+        gemm_precision="bf16",
+        target="sm_120",
+    )
+    cu = res.cuda_source
+    # Both the multi-step region and the 1-step producer fused their scatters into NodeLocal.
+    assert cu.count("sm_sc_red[kNodesPerBlk][33]") >= 2
+    assert "_rscatter(" not in cu
+
+
+def test_nodelocal_full_reduce_reg_promotion_and_inplace_reg_reuse() -> None:
+    """Verify full-inner reduce consumer promotion (with sibling gather) and in-place reg-array reuse."""
+    from generative_compiler.tensor.native_jit import compile_dynamic_program
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (19, 4, 32), dtype="float32")
+    node_g = tr.register_input("node_g", (7, 4, 32), dtype="float32")
+    dst_idx = tr.register_input("dst_idx", (19,), dtype="int64")
+    w = tr.asarray(np.ones((4, 1), dtype=np.float32))
+
+    # Multi-row (4, 32) intermediate chain -> in-place reg-array reuse (h0 -> h2) ->
+    # unrolled full-inner reduction against gathered node_g (with sibling take op).
+    h0 = tr.tanh(x * 0.5 + 0.1)
+    h1 = h0 * w + h0
+    h2 = tr.tanh(h1) + h1 * 0.25
+    g_e = tr.take(node_g, dst_idx, axis=0)
+    dot_e = tr.sum(h2 * g_e, axis=(1, 2))
+    prog = Program({"dot_e": dot_e.node, "h2_out": (h2 * 0.5).node})
+    res = compile_dynamic_program(
+        prog,
+        dynamic_axes={"x": {0: "E"}, "node_g": {0: "N"}, "dst_idx": {0: "E"}},
+        backend="cuda",
+        symbol_order=("N", "E"),
+        index_target_symbols={"dst_idx": "N"},
+        gemm_precision="fp32",
+        target="sm_120",
+    )
+    cu = res.cuda_source
+    # h0 -> h2 share ONE 4-float register array in-place and reduce with 0 SMEM!
+    assert "sm_all[" not in cu
+    assert "for (int _rr = 0; _rr < 4; ++_rr)" in cu
+    assert cu.count("[4] = {};") == 1
