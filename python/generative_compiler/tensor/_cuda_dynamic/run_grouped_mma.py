@@ -135,9 +135,10 @@ class RunGroupedSimtFp32Budget:
         max_blk_sm = max(1, int(getattr(target, "maximum_blocks_per_sm", 16)))
         min_ctas = min(4, max_blk_sm)
         cta_smem = min(smem_blk, smem_sm // min_ctas)
-        # Smallest tile (64x32, BK=16, 2 stages) needs 2*16*(65+33)*4 = 12,544 B.
+        # Smallest tile (64x32, BK=16, 2 stages, +4 16B-aligned stride) needs
+        # 2 * 16 * ((64+4) + (32+4)) * 4 = 13,312 B.
         return cls(
-            supported=cta_smem >= 12544,
+            supported=cta_smem >= 13312,
             cta_smem_bytes=cta_smem,
             min_ctas_per_sm=min_ctas,
             max_runs=32,
@@ -145,7 +146,7 @@ class RunGroupedSimtFp32Budget:
 
     @staticmethod
     def _smem_bytes(bm: int, bn: int, bk: int = 16, stages: int = 2) -> int:
-        return stages * bk * ((bm + 1) + (bn + 1)) * 4
+        return stages * bk * ((bm + 4) + (bn + 4)) * 4
 
     def select_config(
         self,
@@ -161,18 +162,19 @@ class RunGroupedSimtFp32Budget:
     ) -> tuple[int, int, int, int, bool] | None:
         """Select ``(bm_small, bn_small, bm_large, bn_large, aligned4)`` if eligible.
 
-        Tile sizes are drawn from ``{(64, 32), (64, 64), (128, 64), (128, 128)}``
-        (with ``bk = 8`` for ``128x128`` and ``bk = 16`` otherwise, 2-stage SMEM
-        double-buffering) and validated strictly against ``cta_smem_bytes`` derived
-        from ``CudaTargetInfo``.  Small-M batches dispatch to ``(bm_small, bn_small)``
-        for higher CTA occupancy, while large-M batches dispatch to ``(bm_large, bn_large)``
-        for peak strict-FP32 arithmetic intensity.
+        Tile sizes are drawn from ``{(64, 32), (64, 64), (128, 64)}`` with
+        ``bk = 16`` and 2-stage SMEM double-buffering (zero register spills,
+        ``float4`` ``LDS.128`` inner loop, ``cp.async.cg`` weight prefetch),
+        validated strictly against ``cta_smem_bytes`` derived from
+        ``CudaTargetInfo``.  Small-wave dispatches use ``(bm_small, bn_small)``
+        for higher SM utilization, while saturated dispatches use
+        ``(bm_large, bn_large)`` for peak strict-FP32 arithmetic intensity.
         """
         if not self.supported:
             return None
         if n_runs < 1 or n_runs > self.max_runs:
             return None
-        if k_dim < 8 or n_dim < 8 or k_dim > 1024 or n_dim > 1024:
+        if k_dim < 8 or n_dim < 8 or k_dim > 2048 or n_dim > 2048:
             return None
         if sub_b < 1 or sub_b > 8:
             return None
@@ -190,17 +192,7 @@ class RunGroupedSimtFp32Budget:
             bm_s, bn_s = 64, 64
             if self._smem_bytes(bm_s, bn_s, 16) > self.cta_smem_bytes:
                 return None
-            # 128x128 with BK=8 (16.5 KiB SMEM, 8x8=64 outputs/thread) achieves
-            # peak strict IEEE FP32 throughput when N >= 128 and aligned.
-            use_128x128 = (
-                aligned4
-                and n_dim >= 128
-                and (n_dim % 128 == 0 or n_dim >= 256)
-                and self._smem_bytes(128, 128, 8) <= self.cta_smem_bytes
-            )
-            if use_128x128:
-                bm_l, bn_l = 128, 128
-            elif (prefer_bm128 or k_dim >= 64 or n_dim >= 128) and self._smem_bytes(
+            if (prefer_bm128 or k_dim >= 64 or n_dim >= 64) and self._smem_bytes(
                 128, 64, 16
             ) <= self.cta_smem_bytes:
                 bm_l, bn_l = 128, 64
@@ -216,7 +208,14 @@ def emit_run_grouped_simt_fp32_helpers(
     prefix: str,
     min_ctas: int = 4,
 ) -> str:
-    """Emit the shared strict IEEE FP32 SIMT grouped/batched GEMM kernel."""
+    """Emit the shared strict IEEE FP32 SIMT grouped/static GEMM kernel.
+
+    Uses 16B-aligned ``kBM + 4`` / ``kBN + 4`` bank-conflict-free SMEM tiles,
+    ``cp.async.cg`` (for row-major ``W``) and register-staged ``LDG.128``
+    pipelining overlapped with ``float4`` ``LDS.128`` outer-product FMAs
+    (``10.67 FMA/LDS`` on ``128x64``, zero register spills), unsigned ``kSubB``
+    indexing, and coalesced ``float4`` ``STG.128`` epilogue stores.
+    """
     lb_min = max(2, min(4, min_ctas))
     return f"""
 struct {prefix}RggSimtRuns {{
@@ -226,8 +225,324 @@ struct {prefix}RggSimtRuns {{
   int src_idx[32];
 }};
 
-template <int kBM, int kBN, bool kTransB, bool kAligned4, int kSubB>
-__global__ void __launch_bounds__((kBN == 32 ? 128 : 256), (kBN == 128 ? 2 : (kBM == 128 ? 3 : {lb_min}))) {prefix}run_grouped_simt_fp32(
+__device__ __forceinline__ void {prefix}rgg_simt_cp_async_16(void* smem_ptr, const void* gmem_ptr) {{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\\n" :: "r"(addr), "l"(gmem_ptr));
+#else
+  *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}}
+
+__device__ __forceinline__ void {prefix}rgg_simt_cp_async_commit() {{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\\n" ::);
+#endif
+}}
+
+__device__ __forceinline__ void {prefix}rgg_simt_cp_async_wait0() {{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group 0;\\n" ::);
+#endif
+}}
+
+template <int kBM, int kBN, bool kTransB, bool kAligned4, int kSubB, bool kBeta1 = false>
+__device__ __forceinline__ void {prefix}simt_fp32_tile_core(
+    const float* __restrict__ a_run,
+    const float* __restrict__ w_g,
+    float* __restrict__ y_run,
+    int64_t row0,
+    int valid_m,
+    int n0,
+    int K,
+    int N,
+    int lda_row,
+    int ldc_row,
+    float alpha) {{
+  constexpr int kBK = 16;
+  constexpr int kThreads = (kBN == 32) ? 128 : 256;
+  constexpr int kTM = kBM / 16;  // 4 (BM=64) or 8 (BM=128)
+  constexpr int kTN = 4;
+  constexpr int kNThreadsX = (kBN == 32) ? 8 : 16;
+  constexpr int kXShift = (kBN == 32) ? 3 : 4;
+  constexpr int kXMask = kNThreadsX - 1;
+  constexpr int kHalfM = kBM >> 1;
+  constexpr int kAStride = kBM + 4;
+  constexpr int kBStride = kBN + 4;
+  constexpr int kAPerThr = (kBM * kBK) / (4 * kThreads);  // 1 (64x64) or 2 (128x64, 64x32)
+  alignas(16) __shared__ float sm_a[2][kBK][kAStride];
+  alignas(16) __shared__ float sm_b[2][kBK][kBStride];
+
+  const int tid = threadIdx.x;
+  const int ty = tid >> kXShift;
+  const int tx = tid & kXMask;
+
+  float acc[kTM][kTN];
+#pragma unroll
+  for (int i = 0; i < kTM; ++i)
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) acc[i][j] = 0.0f;
+
+  auto prefetch_a_aligned = [&](float4 (&va)[kAPerThr], int k0) {{
+#pragma unroll
+    for (int it = 0; it < kAPerThr; ++it) {{
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2;
+      const int c4 = (idx & 3) << 2;
+      float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (r < valid_m && (k0 + c4) < K) {{
+        const int64_t gr = row0 + r;
+        const float* ptr;
+        if constexpr (kSubB == 1) {{
+          ptr = a_run + gr * static_cast<int64_t>(lda_row) + k0 + c4;
+        }} else {{
+          const uint64_t ugr = static_cast<uint64_t>(gr);
+          const int64_t e_idx = static_cast<int64_t>(ugr / static_cast<uint32_t>(kSubB));
+          const int sb_idx = static_cast<int>(ugr % static_cast<uint32_t>(kSubB));
+          ptr = a_run + e_idx * static_cast<int64_t>(lda_row) +
+                static_cast<int64_t>(sb_idx) * static_cast<int64_t>(K) + k0 + c4;
+        }}
+        v = __ldg(reinterpret_cast<const float4*>(ptr));
+      }}
+      va[it] = v;
+    }}
+  }};
+
+  auto store_a_aligned = [&](int st, const float4 (&va)[kAPerThr]) {{
+#pragma unroll
+    for (int it = 0; it < kAPerThr; ++it) {{
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2;
+      const int c4 = (idx & 3) << 2;
+      sm_a[st][c4 + 0][r] = va[it].x;
+      sm_a[st][c4 + 1][r] = va[it].y;
+      sm_a[st][c4 + 2][r] = va[it].z;
+      sm_a[st][c4 + 3][r] = va[it].w;
+    }}
+  }};
+
+  auto cp_async_b_nt = [&](int st, int k0) {{
+    constexpr int kN4Shift = (kBN == 32) ? 3 : 4;
+    constexpr int kN4Mask = (1 << kN4Shift) - 1;
+    const int rk = tid >> kN4Shift;
+    const int cn = (tid & kN4Mask) << 2;
+    if ((k0 + rk) < K && (n0 + cn) < N) {{
+      {prefix}rgg_simt_cp_async_16(
+          &sm_b[st][rk][cn],
+          w_g + static_cast<int64_t>(k0 + rk) * static_cast<int64_t>(N) + n0 + cn);
+    }} else {{
+      *reinterpret_cast<float4*>(&sm_b[st][rk][cn]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }}
+  }};
+
+  auto prefetch_b_t = [&](float4& vb, int k0) {{
+    const int rn = tid >> 2;
+    const int ck = (tid & 3) << 2;
+    vb = ((n0 + rn) < N && (k0 + ck) < K)
+        ? __ldg(reinterpret_cast<const float4*>(
+              w_g + static_cast<int64_t>(n0 + rn) * static_cast<int64_t>(K) + k0 + ck))
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }};
+
+  auto store_b_t = [&](int st, const float4& vb) {{
+    const int rn = tid >> 2;
+    const int ck = (tid & 3) << 2;
+    sm_b[st][ck + 0][rn] = vb.x;
+    sm_b[st][ck + 1][rn] = vb.y;
+    sm_b[st][ck + 2][rn] = vb.z;
+    sm_b[st][ck + 3][rn] = vb.w;
+  }};
+
+  auto load_a_unaligned = [&](int st, int k0) {{
+    constexpr int kTotA = kBM * kBK;
+    for (int idx = tid; idx < kTotA; idx += kThreads) {{
+      const int r = idx >> 4;
+      const int c = idx & 15;
+      float v = 0.0f;
+      if (r < valid_m && (k0 + c) < K) {{
+        const int64_t gr = row0 + r;
+        if constexpr (kSubB == 1) {{
+          v = __ldg(a_run + gr * static_cast<int64_t>(lda_row) + k0 + c);
+        }} else {{
+          const uint64_t ugr = static_cast<uint64_t>(gr);
+          const int64_t e_idx = static_cast<int64_t>(ugr / static_cast<uint32_t>(kSubB));
+          const int sb_idx = static_cast<int>(ugr % static_cast<uint32_t>(kSubB));
+          v = __ldg(a_run + e_idx * static_cast<int64_t>(lda_row) +
+                    static_cast<int64_t>(sb_idx) * static_cast<int64_t>(K) + k0 + c);
+        }}
+      }}
+      sm_a[st][c][r] = v;
+    }}
+  }};
+
+  auto load_b_unaligned = [&](int st, int k0) {{
+    if constexpr (!kTransB) {{
+      constexpr int kTotB = kBK * kBN;
+      constexpr int kBNShift = (kBN == 32) ? 5 : 6;
+      constexpr int kBNMask = kBN - 1;
+      for (int idx = tid; idx < kTotB; idx += kThreads) {{
+        const int rk = idx >> kBNShift;
+        const int cn = idx & kBNMask;
+        sm_b[st][rk][cn] = ((k0 + rk) < K && (n0 + cn) < N)
+            ? __ldg(w_g + static_cast<int64_t>(k0 + rk) * static_cast<int64_t>(N) + n0 + cn)
+            : 0.0f;
+      }}
+    }} else {{
+      constexpr int kTotB = kBN * kBK;
+      for (int idx = tid; idx < kTotB; idx += kThreads) {{
+        const int rn = idx >> 4;
+        const int ck = idx & 15;
+        sm_b[st][ck][rn] = ((n0 + rn) < N && (k0 + ck) < K)
+            ? __ldg(w_g + static_cast<int64_t>(n0 + rn) * static_cast<int64_t>(K) + k0 + ck)
+            : 0.0f;
+      }}
+    }}
+  }};
+
+  // Prologue: load first K-tile into stage 0.
+  if constexpr (kAligned4) {{
+    float4 va0[kAPerThr];
+    prefetch_a_aligned(va0, 0);
+    if constexpr (!kTransB) {{
+      cp_async_b_nt(0, 0);
+      {prefix}rgg_simt_cp_async_commit();
+      store_a_aligned(0, va0);
+      {prefix}rgg_simt_cp_async_wait0();
+    }} else {{
+      float4 vb0;
+      prefetch_b_t(vb0, 0);
+      store_a_aligned(0, va0);
+      store_b_t(0, vb0);
+    }}
+  }} else {{
+    load_a_unaligned(0, 0);
+    load_b_unaligned(0, 0);
+  }}
+  __syncthreads();
+
+  int st = 0;
+  for (int k0 = 0; k0 < K; k0 += kBK) {{
+    const int nxt = st ^ 1;
+    const bool has_next = (k0 + kBK < K);
+    float4 next_a[kAPerThr];
+    float4 next_b;
+    if (has_next) {{
+      if constexpr (kAligned4) {{
+        prefetch_a_aligned(next_a, k0 + kBK);
+        if constexpr (!kTransB) {{
+          cp_async_b_nt(nxt, k0 + kBK);
+          {prefix}rgg_simt_cp_async_commit();
+        }} else {{
+          prefetch_b_t(next_b, k0 + kBK);
+        }}
+      }}
+    }}
+#pragma unroll
+    for (int kk = 0; kk < kBK; ++kk) {{
+      const float4 ra0 = *reinterpret_cast<const float4*>(&sm_a[st][kk][ty * 4]);
+      const float4 rb0 = *reinterpret_cast<const float4*>(&sm_b[st][kk][tx * 4]);
+      acc[0][0] = fmaf(ra0.x, rb0.x, acc[0][0]);
+      acc[0][1] = fmaf(ra0.x, rb0.y, acc[0][1]);
+      acc[0][2] = fmaf(ra0.x, rb0.z, acc[0][2]);
+      acc[0][3] = fmaf(ra0.x, rb0.w, acc[0][3]);
+      acc[1][0] = fmaf(ra0.y, rb0.x, acc[1][0]);
+      acc[1][1] = fmaf(ra0.y, rb0.y, acc[1][1]);
+      acc[1][2] = fmaf(ra0.y, rb0.z, acc[1][2]);
+      acc[1][3] = fmaf(ra0.y, rb0.w, acc[1][3]);
+      acc[2][0] = fmaf(ra0.z, rb0.x, acc[2][0]);
+      acc[2][1] = fmaf(ra0.z, rb0.y, acc[2][1]);
+      acc[2][2] = fmaf(ra0.z, rb0.z, acc[2][2]);
+      acc[2][3] = fmaf(ra0.z, rb0.w, acc[2][3]);
+      acc[3][0] = fmaf(ra0.w, rb0.x, acc[3][0]);
+      acc[3][1] = fmaf(ra0.w, rb0.y, acc[3][1]);
+      acc[3][2] = fmaf(ra0.w, rb0.z, acc[3][2]);
+      acc[3][3] = fmaf(ra0.w, rb0.w, acc[3][3]);
+      if constexpr (kTM == 8) {{
+        const float4 ra1 = *reinterpret_cast<const float4*>(&sm_a[st][kk][ty * 4 + kHalfM]);
+        acc[4][0] = fmaf(ra1.x, rb0.x, acc[4][0]);
+        acc[4][1] = fmaf(ra1.x, rb0.y, acc[4][1]);
+        acc[4][2] = fmaf(ra1.x, rb0.z, acc[4][2]);
+        acc[4][3] = fmaf(ra1.x, rb0.w, acc[4][3]);
+        acc[5][0] = fmaf(ra1.y, rb0.x, acc[5][0]);
+        acc[5][1] = fmaf(ra1.y, rb0.y, acc[5][1]);
+        acc[5][2] = fmaf(ra1.y, rb0.z, acc[5][2]);
+        acc[5][3] = fmaf(ra1.y, rb0.w, acc[5][3]);
+        acc[6][0] = fmaf(ra1.z, rb0.x, acc[6][0]);
+        acc[6][1] = fmaf(ra1.z, rb0.y, acc[6][1]);
+        acc[6][2] = fmaf(ra1.z, rb0.z, acc[6][2]);
+        acc[6][3] = fmaf(ra1.z, rb0.w, acc[6][3]);
+        acc[7][0] = fmaf(ra1.w, rb0.x, acc[7][0]);
+        acc[7][1] = fmaf(ra1.w, rb0.y, acc[7][1]);
+        acc[7][2] = fmaf(ra1.w, rb0.z, acc[7][2]);
+        acc[7][3] = fmaf(ra1.w, rb0.w, acc[7][3]);
+      }}
+    }}
+    if (has_next) {{
+      if constexpr (kAligned4) {{
+        store_a_aligned(nxt, next_a);
+        if constexpr (!kTransB) {{
+          {prefix}rgg_simt_cp_async_wait0();
+        }} else {{
+          store_b_t(nxt, next_b);
+        }}
+      }} else {{
+        load_a_unaligned(nxt, k0 + kBK);
+        load_b_unaligned(nxt, k0 + kBK);
+      }}
+      __syncthreads();
+    }}
+    st = nxt;
+  }}
+
+  const int col0 = n0 + tx * 4;
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {{
+    const int r = (i < 4) ? (ty * 4 + i) : (ty * 4 + kHalfM + (i - 4));
+    if (r < valid_m) {{
+      const int64_t gr = row0 + r;
+      float* y_ptr;
+      if constexpr (kSubB == 1) {{
+        y_ptr = y_run + gr * static_cast<int64_t>(ldc_row);
+      }} else {{
+        const uint64_t ugr = static_cast<uint64_t>(gr);
+        const int64_t e_idx = static_cast<int64_t>(ugr / static_cast<uint32_t>(kSubB));
+        const int sb_idx = static_cast<int>(ugr % static_cast<uint32_t>(kSubB));
+        y_ptr = y_run + e_idx * static_cast<int64_t>(ldc_row) +
+                static_cast<int64_t>(sb_idx) * static_cast<int64_t>(N);
+      }}
+      if constexpr (kAligned4) {{
+        if (col0 < N) {{
+          if constexpr (kBeta1) {{
+            const float4 y_old = *reinterpret_cast<const float4*>(y_ptr + col0);
+            *reinterpret_cast<float4*>(y_ptr + col0) = make_float4(
+                fmaf(acc[i][0], alpha, y_old.x),
+                fmaf(acc[i][1], alpha, y_old.y),
+                fmaf(acc[i][2], alpha, y_old.z),
+                fmaf(acc[i][3], alpha, y_old.w));
+          }} else {{
+            *reinterpret_cast<float4*>(y_ptr + col0) = make_float4(
+                acc[i][0] * alpha, acc[i][1] * alpha, acc[i][2] * alpha, acc[i][3] * alpha);
+          }}
+        }}
+      }} else {{
+        if constexpr (kBeta1) {{
+          if (col0 + 0 < N) y_ptr[col0 + 0] = fmaf(acc[i][0], alpha, y_ptr[col0 + 0]);
+          if (col0 + 1 < N) y_ptr[col0 + 1] = fmaf(acc[i][1], alpha, y_ptr[col0 + 1]);
+          if (col0 + 2 < N) y_ptr[col0 + 2] = fmaf(acc[i][2], alpha, y_ptr[col0 + 2]);
+          if (col0 + 3 < N) y_ptr[col0 + 3] = fmaf(acc[i][3], alpha, y_ptr[col0 + 3]);
+        }} else {{
+          if (col0 + 0 < N) y_ptr[col0 + 0] = acc[i][0] * alpha;
+          if (col0 + 1 < N) y_ptr[col0 + 1] = acc[i][1] * alpha;
+          if (col0 + 2 < N) y_ptr[col0 + 2] = acc[i][2] * alpha;
+          if (col0 + 3 < N) y_ptr[col0 + 3] = acc[i][3] * alpha;
+        }}
+      }}
+    }}
+  }}
+}}
+
+template <int kBM, int kBN, bool kTransB, bool kAligned4, int kSubB, bool kBeta1 = false>
+__global__ void __launch_bounds__((kBN == 32 ? 128 : 256), (kBM == 128 ? 2 : (kBN == 64 ? 3 : {lb_min}))) {prefix}run_grouped_simt_fp32(
     const float* __restrict__ a_base,
     const float* __restrict__ w_base,
     float* __restrict__ y_base,
@@ -238,18 +553,6 @@ __global__ void __launch_bounds__((kBN == 32 ? 128 : 256), (kBN == 128 ? 2 : (kB
     int ldc_row,
     float alpha,
     {prefix}RggSimtRuns runs) {{
-  constexpr int kBK = (kBN == 128) ? 8 : 16;
-  constexpr int kThreads = (kBN == 32) ? 128 : 256;
-  constexpr int kTM = kBM / 16;  // 4 (BM=64) or 8 (BM=128)
-  constexpr int kTN = (kBN == 128) ? 8 : 4;
-  constexpr int kNThreadsX = (kBN == 32) ? 8 : 16;
-  constexpr int kXShift = (kBN == 32) ? 3 : 4;
-  constexpr int kXMask = kNThreadsX - 1;
-  constexpr int kHalfM = kBM >> 1;
-  constexpr int kHalfN = kBN >> 1;
-  __shared__ float sm_a[2][kBK][kBM + 1];
-  __shared__ float sm_b[2][kBK][kBN + 1];
-
   int tile_m = static_cast<int>(blockIdx.x);
   int run_g = 0;
   if (runs.n_runs > 1) {{
@@ -278,228 +581,28 @@ __global__ void __launch_bounds__((kBN == 32 ? 128 : 256), (kBN == 128 ? 2 : (kB
       y_base + static_cast<int64_t>(runs.start_b[run_g]) * M_g * static_cast<int64_t>(ldc_row);
   const float* __restrict__ w_g =
       w_base + static_cast<int64_t>(runs.src_idx[run_g]) * static_cast<int64_t>(K) * static_cast<int64_t>(N);
+  {prefix}simt_fp32_tile_core<kBM, kBN, kTransB, kAligned4, kSubB, kBeta1>(
+      a_run, w_g, y_run, row0, valid_m, n0, K, N, lda_row, ldc_row, alpha);
+}}
 
-  const int tid = threadIdx.x;
-  const int ty = tid >> kXShift;
-  const int tx = tid & kXMask;
-
-  float acc[kTM][kTN];
-#pragma unroll
-  for (int i = 0; i < kTM; ++i)
-#pragma unroll
-    for (int j = 0; j < kTN; ++j) acc[i][j] = 0.0f;
-
-  auto load_a = [&](int st, int k0) {{
-    if constexpr (kAligned4) {{
-      constexpr int kVecA = (kBM * kBK) >> 2;
-      constexpr int kK4Shift = (kBK == 8) ? 1 : 2;
-      constexpr int kK4Mask = (kBK == 8) ? 1 : 3;
-      for (int idx = tid; idx < kVecA; idx += kThreads) {{
-        const int r = idx >> kK4Shift;
-        const int c4 = (idx & kK4Mask) << 2;
-        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (r < valid_m && (k0 + c4) < K) {{
-          const int64_t gr = row0 + r;
-          const float* ptr;
-          if constexpr (kSubB == 1) {{
-            ptr = a_run + gr * static_cast<int64_t>(lda_row) + k0 + c4;
-          }} else {{
-            const int64_t e_idx = gr / kSubB;
-            const int sb_idx = static_cast<int>(gr - e_idx * kSubB);
-            ptr = a_run + e_idx * static_cast<int64_t>(lda_row) +
-                  static_cast<int64_t>(sb_idx) * static_cast<int64_t>(K) + k0 + c4;
-          }}
-          v = __ldg(reinterpret_cast<const float4*>(ptr));
-        }}
-        sm_a[st][c4 + 0][r] = v.x;
-        sm_a[st][c4 + 1][r] = v.y;
-        sm_a[st][c4 + 2][r] = v.z;
-        sm_a[st][c4 + 3][r] = v.w;
-      }}
-    }} else {{
-      constexpr int kTotA = kBM * kBK;
-      constexpr int kKShift = (kBK == 8) ? 3 : 4;
-      constexpr int kKMask = kBK - 1;
-      for (int idx = tid; idx < kTotA; idx += kThreads) {{
-        const int r = idx >> kKShift;
-        const int c = idx & kKMask;
-        float v = 0.0f;
-        if (r < valid_m && (k0 + c) < K) {{
-          const int64_t gr = row0 + r;
-          if constexpr (kSubB == 1) {{
-            v = __ldg(a_run + gr * static_cast<int64_t>(lda_row) + k0 + c);
-          }} else {{
-            const int64_t e_idx = gr / kSubB;
-            const int sb_idx = static_cast<int>(gr - e_idx * kSubB);
-            v = __ldg(a_run + e_idx * static_cast<int64_t>(lda_row) +
-                      static_cast<int64_t>(sb_idx) * static_cast<int64_t>(K) + k0 + c);
-          }}
-        }}
-        sm_a[st][c][r] = v;
-      }}
-    }}
-  }};
-
-  auto load_b = [&](int st, int k0) {{
-    if constexpr (kAligned4) {{
-      if constexpr (!kTransB) {{
-        constexpr int kVecB = (kBK * kBN) >> 2;
-        constexpr int kN4Shift = (kBN == 32) ? 3 : ((kBN == 64) ? 4 : 5);
-        constexpr int kN4Mask = (1 << kN4Shift) - 1;
-        for (int idx = tid; idx < kVecB; idx += kThreads) {{
-          const int rk = idx >> kN4Shift;
-          const int cn = (idx & kN4Mask) << 2;
-          float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-          if ((k0 + rk) < K && (n0 + cn) < N) {{
-            v = __ldg(reinterpret_cast<const float4*>(
-                w_g + static_cast<int64_t>(k0 + rk) * static_cast<int64_t>(N) + n0 + cn));
-          }}
-          sm_b[st][rk][cn + 0] = v.x;
-          sm_b[st][rk][cn + 1] = v.y;
-          sm_b[st][rk][cn + 2] = v.z;
-          sm_b[st][rk][cn + 3] = v.w;
-        }}
-      }} else {{
-        constexpr int kVecB = (kBN * kBK) >> 2;
-        constexpr int kK4Shift = (kBK == 8) ? 1 : 2;
-        constexpr int kK4Mask = (kBK == 8) ? 1 : 3;
-        for (int idx = tid; idx < kVecB; idx += kThreads) {{
-          const int rn = idx >> kK4Shift;
-          const int ck = (idx & kK4Mask) << 2;
-          float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-          if ((n0 + rn) < N && (k0 + ck) < K) {{
-            v = __ldg(reinterpret_cast<const float4*>(
-                w_g + static_cast<int64_t>(n0 + rn) * static_cast<int64_t>(K) + k0 + ck));
-          }}
-          sm_b[st][ck + 0][rn] = v.x;
-          sm_b[st][ck + 1][rn] = v.y;
-          sm_b[st][ck + 2][rn] = v.z;
-          sm_b[st][ck + 3][rn] = v.w;
-        }}
-      }}
-    }} else {{
-      if constexpr (!kTransB) {{
-        constexpr int kTotB = kBK * kBN;
-        constexpr int kBNShift = (kBN == 32) ? 5 : ((kBN == 64) ? 6 : 7);
-        constexpr int kBNMask = kBN - 1;
-        for (int idx = tid; idx < kTotB; idx += kThreads) {{
-          const int rk = idx >> kBNShift;
-          const int cn = idx & kBNMask;
-          sm_b[st][rk][cn] = ((k0 + rk) < K && (n0 + cn) < N)
-              ? __ldg(w_g + static_cast<int64_t>(k0 + rk) * static_cast<int64_t>(N) + n0 + cn)
-              : 0.0f;
-        }}
-      }} else {{
-        constexpr int kTotB = kBN * kBK;
-        constexpr int kKShift = (kBK == 8) ? 3 : 4;
-        constexpr int kKMask = kBK - 1;
-        for (int idx = tid; idx < kTotB; idx += kThreads) {{
-          const int rn = idx >> kKShift;
-          const int ck = idx & kKMask;
-          sm_b[st][ck][rn] = ((n0 + rn) < N && (k0 + ck) < K)
-              ? __ldg(w_g + static_cast<int64_t>(n0 + rn) * static_cast<int64_t>(K) + k0 + ck)
-              : 0.0f;
-        }}
-      }}
-    }}
-  }};
-
-  load_a(0, 0);
-  load_b(0, 0);
-  __syncthreads();
-
-  int st = 0;
-  for (int k0 = 0; k0 < K; k0 += kBK) {{
-    const int nxt = st ^ 1;
-    if (k0 + kBK < K) {{
-      load_a(nxt, k0 + kBK);
-      load_b(nxt, k0 + kBK);
-    }}
-#pragma unroll
-    for (int kk = 0; kk < kBK; ++kk) {{
-      float ra[kTM];
-      float rb[kTN];
-      if constexpr (kTM == 4) {{
-        ra[0] = sm_a[st][kk][ty * 2 + 0];
-        ra[1] = sm_a[st][kk][ty * 2 + 1];
-        ra[2] = sm_a[st][kk][ty * 2 + kHalfM + 0];
-        ra[3] = sm_a[st][kk][ty * 2 + kHalfM + 1];
-      }} else {{
-        ra[0] = sm_a[st][kk][ty * 4 + 0];
-        ra[1] = sm_a[st][kk][ty * 4 + 1];
-        ra[2] = sm_a[st][kk][ty * 4 + 2];
-        ra[3] = sm_a[st][kk][ty * 4 + 3];
-        ra[4] = sm_a[st][kk][ty * 4 + kHalfM + 0];
-        ra[5] = sm_a[st][kk][ty * 4 + kHalfM + 1];
-        ra[6] = sm_a[st][kk][ty * 4 + kHalfM + 2];
-        ra[7] = sm_a[st][kk][ty * 4 + kHalfM + 3];
-      }}
-      if constexpr (kTN == 4) {{
-        rb[0] = sm_b[st][kk][tx * 2 + 0];
-        rb[1] = sm_b[st][kk][tx * 2 + 1];
-        rb[2] = sm_b[st][kk][tx * 2 + kHalfN + 0];
-        rb[3] = sm_b[st][kk][tx * 2 + kHalfN + 1];
-      }} else {{
-        rb[0] = sm_b[st][kk][tx * 4 + 0];
-        rb[1] = sm_b[st][kk][tx * 4 + 1];
-        rb[2] = sm_b[st][kk][tx * 4 + 2];
-        rb[3] = sm_b[st][kk][tx * 4 + 3];
-        rb[4] = sm_b[st][kk][tx * 4 + kHalfN + 0];
-        rb[5] = sm_b[st][kk][tx * 4 + kHalfN + 1];
-        rb[6] = sm_b[st][kk][tx * 4 + kHalfN + 2];
-        rb[7] = sm_b[st][kk][tx * 4 + kHalfN + 3];
-      }}
-#pragma unroll
-      for (int i = 0; i < kTM; ++i)
-#pragma unroll
-        for (int j = 0; j < kTN; ++j) acc[i][j] = fmaf(ra[i], rb[j], acc[i][j]);
-    }}
-    if (k0 + kBK < K) __syncthreads();
-    st = nxt;
-  }}
-
-  const int col0 = n0 + tx * (kTN >> 1);
-  const int col1 = col0 + kHalfN;
-#pragma unroll
-  for (int i = 0; i < kTM; ++i) {{
-    const int r = (kTM == 4)
-        ? ((i < 2) ? (ty * 2 + i) : (ty * 2 + kHalfM + (i - 2)))
-        : ((i < 4) ? (ty * 4 + i) : (ty * 4 + kHalfM + (i - 4)));
-    if (r < valid_m) {{
-      const int64_t gr = row0 + r;
-      float* y_ptr;
-      if constexpr (kSubB == 1) {{
-        y_ptr = y_run + gr * static_cast<int64_t>(ldc_row);
-      }} else {{
-        const int64_t e_idx = gr / kSubB;
-        const int sb_idx = static_cast<int>(gr - e_idx * kSubB);
-        y_ptr = y_run + e_idx * static_cast<int64_t>(ldc_row) +
-                static_cast<int64_t>(sb_idx) * static_cast<int64_t>(N);
-      }}
-      if constexpr (kTN == 8) {{
-        if (col0 < N) {{
-          *reinterpret_cast<float4*>(y_ptr + col0) =
-              make_float4(acc[i][0] * alpha, acc[i][1] * alpha, acc[i][2] * alpha, acc[i][3] * alpha);
-        }}
-        if (col1 < N) {{
-          *reinterpret_cast<float4*>(y_ptr + col1) =
-              make_float4(acc[i][4] * alpha, acc[i][5] * alpha, acc[i][6] * alpha, acc[i][7] * alpha);
-        }}
-      }} else if constexpr (kAligned4) {{
-        if (col0 < N) {{
-          *reinterpret_cast<float2*>(y_ptr + col0) = make_float2(acc[i][0] * alpha, acc[i][1] * alpha);
-        }}
-        if (col1 < N) {{
-          *reinterpret_cast<float2*>(y_ptr + col1) = make_float2(acc[i][2] * alpha, acc[i][3] * alpha);
-        }}
-      }} else {{
-        if (col0 < N) y_ptr[col0] = acc[i][0] * alpha;
-        if (col0 + 1 < N) y_ptr[col0 + 1] = acc[i][1] * alpha;
-        if (col1 < N) y_ptr[col1] = acc[i][2] * alpha;
-        if (col1 + 1 < N) y_ptr[col1 + 1] = acc[i][3] * alpha;
-      }}
-    }}
-  }}
+template <int kBM, int kBN, bool kTransB, bool kAligned4, int kSubB, bool kBeta1 = false>
+__global__ void __launch_bounds__((kBN == 32 ? 128 : 256), (kBM == 128 ? 2 : (kBN == 64 ? 3 : {lb_min}))) {prefix}static_simt_fp32(
+    const float* __restrict__ a_base,
+    const float* __restrict__ w_base,
+    float* __restrict__ y_base,
+    int64_t M_g,
+    int K,
+    int N,
+    int lda_row,
+    int ldc_row,
+    float alpha) {{
+  const int64_t run_rows = M_g * kSubB;
+  const int64_t row0 = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kBM);
+  const int valid_m = static_cast<int>(min(static_cast<int64_t>(kBM), run_rows - row0));
+  if (valid_m <= 0) return;
+  const int n0 = static_cast<int>(blockIdx.y) * kBN;
+  {prefix}simt_fp32_tile_core<kBM, kBN, kTransB, kAligned4, kSubB, kBeta1>(
+      a_base, w_base, y_base, row0, valid_m, n0, K, N, lda_row, ldc_row, alpha);
 }}
 """
 

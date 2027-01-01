@@ -48,6 +48,12 @@ from ._cuda_dynamic.nodelocal_inline_mma import (
     emit_inline_mma_step_code,
     match_inline_mma_gemms,
 )
+from ._cuda_dynamic.nodelocal_inline_simt import (
+    InlineSimtBudget,
+    InlineSimtGemmSpec,
+    emit_inline_simt_step_code,
+    match_inline_simt_gemms,
+)
 from ._cuda_dynamic.run_grouped_mma import (
     RunGroupedMmaBudget,
     RunGroupedSimtFp32Budget,
@@ -3235,7 +3241,16 @@ def emit_cuda_resident_dynamic_source(
         for _tgr in tile_gemm_regions:
             region_barriers.add(_tgr.anchor_step)
         inline_mma_budget = InlineMmaBudget.from_target(plan.target)
+        inline_simt_budget = InlineSimtBudget.from_target(plan.target)
         inline_mma_candidates: dict[int, InlineMmaGemmSpec] = {}
+        inline_simt_candidates: dict[int, InlineSimtGemmSpec] = {}
+        _inline_gemm_excl = (
+            region_absorbed
+            | frozenset(region_barriers)
+            | frozenset(broadcast_batched_gemms)
+            | frozenset(run_grouped_gemms)
+            | frozenset(node_invariant_widths)
+        )
         if (
             gemm_precision in ("bf16", "fp16", "fp16_fast")
             and enable_node_local_fusion
@@ -3247,43 +3262,64 @@ def emit_cuda_resident_dynamic_source(
                 is_dynamic_step,
                 unbatched_gemm_steps,
                 budget=inline_mma_budget,
-                excluded_steps=(
-                    region_absorbed
-                    | frozenset(region_barriers)
-                    | frozenset(broadcast_batched_gemms)
-                    | frozenset(run_grouped_gemms)
-                    | frozenset(node_invariant_widths)
-                ),
+                excluded_steps=_inline_gemm_excl,
                 static_offsets=static_offsets,
                 mutable_static_steps=mutable_static_steps,
                 sym_order=sym_order,
                 index_target_symbols=index_target_symbols,
             )
+        elif (
+            gemm_precision == "fp32"
+            and enable_node_local_fusion
+            and inline_simt_budget.supported
+        ):
+            inline_simt_candidates = match_inline_simt_gemms(
+                plan,
+                sym_shapes,
+                is_dynamic_step,
+                unbatched_gemm_steps,
+                budget=inline_simt_budget,
+                excluded_steps=_inline_gemm_excl,
+                static_offsets=static_offsets,
+                mutable_static_steps=mutable_static_steps,
+                sym_order=sym_order,
+                index_target_symbols=index_target_symbols,
+            )
+        inline_gemm_candidates: dict[int, InlineMmaGemmSpec | InlineSimtGemmSpec] = (
+            inline_mma_candidates if inline_mma_candidates else inline_simt_candidates
+        )
         nl_dep_overrides: dict[int, tuple[int, ...]] = dict(support_step_dep_overrides)
         nl_no_inline: set[int] = set(support_backing_sources)
-        for _g_im, _sp_im in inline_mma_candidates.items():
+        for _g_im, _sp_im in inline_gemm_candidates.items():
             nl_dep_overrides[_g_im] = (_sp_im.a_base_step,)
             nl_no_inline.add(_g_im)
             nl_no_inline.add(_sp_im.a_base_step)
-        _inline_mma_max_smf = (
-            inline_mma_budget.max_smem_floats_for(
+        if inline_mma_candidates:
+            _inline_gemm_max_smf = inline_mma_budget.max_smem_floats_for(
                 inline_mma_budget.max_r, inline_mma_budget.max_n
             )
-            if inline_mma_candidates
-            else 0
-        )
-        _inline_mma_single_smf = (
-            inline_mma_budget.max_smem_floats_for(
+            _inline_gemm_single_smf = inline_mma_budget.max_smem_floats_for(
                 inline_mma_budget.max_r,
                 inline_mma_budget.max_n,
                 single_gemm=True,
             )
-            if inline_mma_candidates
-            else 0
-        )
+        elif inline_simt_candidates:
+            _simt_max_r_cand = max(sp.r_sub for sp in inline_simt_candidates.values())
+            _simt_max_n_cand = max(sp.n_dim for sp in inline_simt_candidates.values())
+            _inline_gemm_max_smf = inline_simt_budget.max_smem_floats_for(
+                _simt_max_r_cand, _simt_max_n_cand
+            )
+            _inline_gemm_single_smf = inline_simt_budget.max_smem_floats_for(
+                _simt_max_r_cand,
+                _simt_max_n_cand,
+                single_gemm=True,
+            )
+        else:
+            _inline_gemm_max_smf = 0
+            _inline_gemm_single_smf = 0
         for axis_sym in sym_order:
-            axis_mma_steps = frozenset(
-                g for g, sp in inline_mma_candidates.items() if sp.sym_name == axis_sym
+            axis_inline_steps = frozenset(
+                g for g, sp in inline_gemm_candidates.items() if sp.sym_name == axis_sym
             )
             raw_regions.extend(
                 _plan_node_local_regions(
@@ -3298,9 +3334,9 @@ def emit_cuda_resident_dynamic_source(
                     absorbed_boundary_inputs=frozenset(absorbed_boundary_ins),
                     step_dep_overrides=nl_dep_overrides or None,
                     no_inline_steps=frozenset(nl_no_inline),
-                    inline_mma_steps=axis_mma_steps,
-                    inline_mma_max_smem_floats=_inline_mma_max_smf,
-                    inline_mma_single_max_smem_floats=_inline_mma_single_smf,
+                    inline_mma_steps=axis_inline_steps,
+                    inline_mma_max_smem_floats=_inline_gemm_max_smf,
+                    inline_mma_single_max_smem_floats=_inline_gemm_single_smf,
                 )
             )
         # Barrier-aware NodeLocal output partitioning:
@@ -3361,7 +3397,7 @@ def emit_cuda_resident_dynamic_source(
                     r.is_vec_ew
                     or len(r.external_outputs) < 2
                     or len(r.steps) < 3
-                    or any(s in inline_mma_candidates for s in r.steps)
+                    or any(s in inline_gemm_candidates for s in r.steps)
                 ):
                     _partitioned_regions.append(r)
                     continue
@@ -3563,23 +3599,37 @@ def emit_cuda_resident_dynamic_source(
         if enable_node_local_fusion
         else {}
     )
-    if inline_mma_absorbed:
-        _mma_abs_set = frozenset(inline_mma_absorbed)
-        gemm_steps = gemm_steps - _mma_abs_set
-        unbatched_gemm_steps = unbatched_gemm_steps - _mma_abs_set
-    # Restrict inline-MMA dependency/no-inline overrides strictly to absorbed
-    # GEMMs so unabsorbed candidates never suppress inlining in non-MMA regions.
+    inline_simt_absorbed: dict[int, InlineSimtGemmSpec] = (
+        {
+            s: inline_simt_candidates[s]
+            for r in node_regions
+            for s in r.steps
+            if s in inline_simt_candidates
+        }
+        if enable_node_local_fusion
+        else {}
+    )
+    inline_gemm_absorbed: dict[int, InlineMmaGemmSpec | InlineSimtGemmSpec] = {
+        **inline_mma_absorbed,
+        **inline_simt_absorbed,
+    }
+    if inline_gemm_absorbed:
+        _ig_abs_set = frozenset(inline_gemm_absorbed)
+        gemm_steps = gemm_steps - _ig_abs_set
+        unbatched_gemm_steps = unbatched_gemm_steps - _ig_abs_set
+    # Restrict inline-GEMM dependency/no-inline overrides strictly to absorbed
+    # GEMMs so unabsorbed candidates never suppress inlining in non-inline regions.
     if enable_node_local_fusion:
         nl_dep_overrides = dict(support_step_dep_overrides)
         nl_no_inline = set(support_backing_sources)
-        for _g_im, _sp_im in inline_mma_absorbed.items():
+        for _g_im, _sp_im in inline_gemm_absorbed.items():
             nl_dep_overrides[_g_im] = (_sp_im.a_base_step,)
             nl_no_inline.add(_g_im)
             nl_no_inline.add(_sp_im.a_base_step)
 
     def _eff_nonvirt_deps(step_i: int) -> tuple[int, ...]:
-        if step_i in inline_mma_absorbed:
-            return (inline_mma_absorbed[step_i].a_base_step,)
+        if step_i in inline_gemm_absorbed:
+            return (inline_gemm_absorbed[step_i].a_base_step,)
         if step_i in support_step_dep_overrides:
             out_d: list[int] = []
             for ch in support_step_dep_overrides[step_i]:
@@ -3822,7 +3872,7 @@ def emit_cuda_resident_dynamic_source(
                 reg_p = merged_regs[p_idx]
                 if reg_p.is_vec_ew:
                     continue
-                if any(s in inline_mma_absorbed for s in reg_p.steps):
+                if any(s in inline_gemm_absorbed for s in reg_p.steps):
                     continue
                 if len(reg_p.steps) >= 56:
                     continue
@@ -3841,7 +3891,7 @@ def emit_cuda_resident_dynamic_source(
                     # passes; only vertically merge general non-vec_ew regions.
                     if reg_c.is_vec_ew or reg_c.sym_name != reg_p.sym_name:
                         continue
-                    if any(s in inline_mma_absorbed for s in reg_c.steps):
+                    if any(s in inline_gemm_absorbed for s in reg_c.steps):
                         continue
                     if (reg_c.steps[0] - p_first) > 250:
                         continue
@@ -4101,19 +4151,19 @@ def emit_cuda_resident_dynamic_source(
                             // 32
                         )
                         _n_mma_rc = sum(
-                            1 for _x in rc_obj.steps if _x in inline_mma_absorbed
+                            1 for _x in rc_obj.steps if _x in inline_gemm_absorbed
                         )
                         _rc_sm_lim = (
                             (
-                                _inline_mma_single_smf
-                                if (_n_mma_rc == 1 and _inline_mma_single_smf > 0)
-                                else _inline_mma_max_smf
+                                _inline_gemm_single_smf
+                                if (_n_mma_rc == 1 and _inline_gemm_single_smf > 0)
+                                else _inline_gemm_max_smf
                             )
-                            if (_inline_mma_max_smf > 0 and _n_mma_rc > 0)
+                            if (_inline_gemm_max_smf > 0 and _n_mma_rc > 0)
                             else _nl_remat_smf
                         )
                         if cand_smem_f > _rc_sm_lim or any(
-                            _x in inline_mma_absorbed for _x in closure
+                            _x in inline_gemm_absorbed for _x in closure
                         ):
                             ok = False
                             break
@@ -4408,7 +4458,7 @@ def emit_cuda_resident_dynamic_source(
                                 frozenset(),
                             )
                         else:
-                            if any(_x in inline_mma_absorbed for _x in remat_from_p):
+                            if any(_x in inline_gemm_absorbed for _x in remat_from_p):
                                 return None
                             c_offs, c_smem_f, c_aliases, c_inlines = (
                                 _pack_smem_intervals(
@@ -4421,12 +4471,12 @@ def emit_cuda_resident_dynamic_source(
                                 )
                             )
                             _n_mma_c = sum(
-                                1 for _x in reg_c.steps if _x in inline_mma_absorbed
+                                1 for _x in reg_c.steps if _x in inline_gemm_absorbed
                             )
                             _c_im_lim = (
-                                _inline_mma_single_smf
-                                if (_n_mma_c == 1 and _inline_mma_single_smf > 0)
-                                else _inline_mma_max_smf
+                                _inline_gemm_single_smf
+                                if (_n_mma_c == 1 and _inline_gemm_single_smf > 0)
+                                else _inline_gemm_max_smf
                             )
                             _c_sm_lim = (
                                 min(eff_max_smem_f, _c_im_lim)
@@ -6327,7 +6377,7 @@ def emit_cuda_resident_dynamic_source(
                 _reg_sc.is_vec_ew
                 or _reg_sc.region_id in fused_dot_by_reg
                 or _reg_sc.region_id in fused_dot_epilogue
-                or any(s in inline_mma_absorbed for s in _reg_sc.steps)
+                or any(s in inline_gemm_absorbed for s in _reg_sc.steps)
             ):
                 continue
             _r_set_sc = set(_reg_sc.steps)
@@ -7026,7 +7076,7 @@ def emit_cuda_resident_dynamic_source(
             if (
                 reg is None
                 or reg.region_id in fused_fp16_reg_step
-                or any(s in inline_mma_absorbed for s in reg.steps)
+                or any(s in inline_gemm_absorbed for s in reg.steps)
             ):
                 continue
             prev_gemm = sorted_gemms[g_idx_pos - 1] if g_idx_pos > 0 else -1
@@ -9592,6 +9642,9 @@ __global__ void __launch_bounds__(256) {kname}(
     rgg_mma_configs: dict[int, tuple[int, int, int, bool]] = {}
     rgg_simt_configs: dict[int, tuple[int, int, int, int, bool]] = {}
     single_mma_configs: dict[int, tuple[int, int, int, bool]] = {}
+    single_simt_configs: dict[
+        int, tuple[tuple[int, int, int, int, bool], int, bool]
+    ] = {}
     uses_simt_fp32_grouped_gemm = False
     _bcast_a_max_elems = max(1024, min(4096, rgg_simt_budget.cta_smem_bytes // 4))
     _rgg_idx_targets = set((index_target_symbols or {}).values())
@@ -9607,12 +9660,94 @@ __global__ void __launch_bounds__(256) {kname}(
                 ldc_row=int(_rgg_obj.n_dim.factor),
                 sub_b=1,
                 prefer_bm128=(
-                    int(_rgg_obj.k_dim.factor) >= 64
-                    or int(_rgg_obj.n_dim.factor) >= 128
+                    int(_rgg_obj.k_dim.factor) >= 64 or int(_rgg_obj.n_dim.factor) >= 64
                 ),
             )
             if _cfg_rs is not None:
                 rgg_simt_configs[_rgg_i] = _cfg_rs
+        # Route 16B-aligned static-weight unbatched strict-FP32 GEMMs to the
+        # custom cp.async.cg + float4 LDS.128 SIMT SGEMM kernel (uses_cublas=False
+        # for 4-stream concurrency and avoids cuBLAS 13 scalar align1 dispatch).
+        for _sg_i in gemm_steps:
+            _sg_st = plan.steps[_sg_i]
+            if (
+                _sg_st.node.spec.dtype != "float32"
+                or _sg_i not in dyn_slot_id
+                or _sg_i in static_gemm_add_scale
+                or _sg_i in interleaved_a_src
+                or _sg_i in interleaved_b_src
+                or _sg_i in interleaved_c_alias
+            ):
+                continue
+            _sb_d, _sm_d, _sn_d, _sk_d = _gemm_sym_dims(plan, _sg_i, sym_shapes)
+            _skind = str(_sg_st.gemm)
+            _sswap = _skind.startswith("direct-swap-")
+            _sflags = _skind.removeprefix("direct-swap-").removeprefix("direct-")
+            _str_a = _sflags[0] == "T"
+            _sa_s, _sb_s = (
+                (_sg_st.inputs[1], _sg_st.inputs[0])
+                if _sswap
+                else (_sg_st.inputs[0], _sg_st.inputs[1])
+            )
+            if _sswap:
+                _sm_d, _sn_d = _sn_d, _sm_d
+            if (
+                _str_a
+                or not (_sb_d.is_static and int(_sb_d.factor) == 1)
+                or _sm_d.sym is None
+                or not (_sk_d.is_static and _sn_d.is_static)
+                or _sb_s in dyn_slot_id
+                or _sb_s not in static_offsets
+                or _sb_s in mutable_static_steps
+                or _sb_s in concat_gemm_elided
+                or _sa_s in concat_gemm_elided
+            ):
+                continue
+            _sk_v = int(_sk_d.factor)
+            _sn_v = int(_sn_d.factor)
+            # On high-cardinality axes (e.g. edge axis where A exceeds L2 when
+            # re-read across multiple BN=64 tiles), restrict to single-N-tile
+            # (N <= 64) where reading A once beats cuBLAS by 1.7-1.9x; on smaller
+            # target axes or single-symbol graphs, route all 16B-aligned shapes.
+            _is_high_card_sym = (
+                len(sym_order) > 1
+                and bool(_rgg_idx_targets)
+                and _sm_d.sym not in _rgg_idx_targets
+            )
+            if _is_high_card_sym and _sn_v > 64:
+                continue
+            if _sa_s in dyn_slot_id:
+                _s_lda = _sk_v
+                _s_aoff = 0
+            elif _sa_s in slice_gemm_elided and int(_sm_d.factor) == 1:
+                _, _s_aoff, _s_lda = slice_gemm_elided[_sa_s]
+                _s_aoff = int(_s_aoff)
+                _s_lda = int(_s_lda)
+            else:
+                continue
+            if (
+                (_sk_v % 4) != 0
+                or (_sn_v % 4) != 0
+                or (_s_lda % 4) != 0
+                or (_s_aoff % 4) != 0
+            ):
+                continue
+            _cfg_sf = rgg_simt_budget.select_config(
+                k_dim=_sk_v,
+                n_dim=_sn_v,
+                n_runs=1,
+                lda_row=_s_lda,
+                ldc_row=_sn_v,
+                sub_b=1,
+                a_col_offset=_s_aoff,
+                prefer_bm128=True,
+            )
+            if _cfg_sf is not None and _cfg_sf[4]:
+                single_simt_configs[_sg_i] = (
+                    _cfg_sf,
+                    _s_lda,
+                    _sg_i in gemm_beta1_alias,
+                )
     if use_lowp_gemm and rgg_mma_budget.supported:
         for _rgg_i, _rgg_obj in run_grouped_gemms.items():
             if plan.steps[_rgg_i].node.spec.dtype != "float32":
@@ -11133,7 +11268,14 @@ __global__ void __launch_bounds__(256) {kname}(
             for s in active_eval_steps
             if s in inline_mma_absorbed
         ]
+        reg_simt_specs = [
+            inline_simt_absorbed[s]
+            for s in active_eval_steps
+            if s in inline_simt_absorbed
+        ]
         has_inline_mma = bool(reg_mma_specs)
+        has_inline_simt = bool(reg_simt_specs)
+        has_inline_gemm = has_inline_mma or has_inline_simt
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
         max_inner = max(step_ws, default=0)
         has_warp_mm = any(
@@ -11157,7 +11299,7 @@ __global__ void __launch_bounds__(256) {kname}(
         cost_w8 = sum(((w + 7) // 8) * 8 for w in step_ws if w > 0)
         cost_w32 = sum(((w + 31) // 32) * 32 for w in step_ws if w > 0)
         prefer_w32 = (
-            has_inline_mma
+            has_inline_gemm
             or bool(reg_scatters)
             or has_warp_mm
             or max_inner >= 64
@@ -11181,7 +11323,7 @@ __global__ void __launch_bounds__(256) {kname}(
         smem_alias_targets_nl = {
             plan.steps[al].inputs[0] for al in reg.smem_aliases if plan.steps[al].inputs
         }
-        if not has_inline_mma:
+        if not has_inline_gemm:
             step_direct_or_virt_consumers: dict[int, list[tuple[int, bool, bool]]] = {
                 s_c: [] for s_c in active_eval_steps if s_c in reg.smem_offsets
             }
@@ -12137,6 +12279,20 @@ __global__ void __launch_bounds__(256) {kname}(
                 - inline_mma_budget.mma_scratch_bytes(_max_r_st, _max_np_st)
                 - 256
             )
+        elif has_inline_simt:
+            est_nodes_per_blk = inline_simt_budget.bm
+            _max_r_st = max(sp.r_sub for sp in reg_simt_specs)
+            _max_n_st = max(sp.n_dim for sp in reg_simt_specs)
+            _needs_a_st = any(
+                eff_smem_offsets.get(sp.a_base_step) is None for sp in reg_simt_specs
+            )
+            stage_smem_limit = (
+                inline_simt_budget.cta_smem_bytes
+                - inline_simt_budget.simt_scratch_bytes(
+                    _max_r_st, _max_n_st, needs_a_smem=_needs_a_st
+                )
+                - 256
+            )
         elif prefer_w32:
             if smem_f == 0 or smem_f * 8 * 4 <= target_smem_blk:
                 est_nodes_per_blk = 8
@@ -12340,7 +12496,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 # Promote lane-aligned (M, 32) external contraction inputs directly
                 # into per-lane register arrays instead of SMEM + __syncwarp().
                 if (
-                    not has_inline_mma
+                    not has_inline_gemm
                     and prefer_w32
                     and (ch_w % 32) == 0
                     and 2 <= (ch_w // 32) <= 9
@@ -12426,7 +12582,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 if is_strided_red:
                     _red_ext_strided.add(_rch)
         for ch_st in sorted(_red_ext_uses):
-            if has_inline_mma:
+            if has_inline_gemm:
                 break
             if (
                 ch_st in staged_einsum_inputs
@@ -12560,7 +12716,7 @@ __global__ void __launch_bounds__(256) {kname}(
         # and BF16/FP16, plus contiguous virtual slices) into per-lane registers when
         # node_w == 32 (both <32, 1> and <32, nodes_per_blk> launch with kNodeW=32,
         # so j == l_lane identically), eliminating 3x-7x redundant global __ldg loads.
-        if node_w == 32 and not has_inline_mma:
+        if node_w == 32 and not has_inline_gemm:
             _LANE_VEC_PRES = _LANE_REG_POINTWISE_OPS | {
                 "reshape",
                 "cast",
@@ -12725,7 +12881,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     f"  }}"
                 )
         if staged_einsum_inputs:
-            if has_inline_mma:
+            if has_inline_gemm:
                 body_lines.append(
                     "  for (int _ep = 0; _ep < 2; ++_ep) {\n"
                     "    const int node_in_blk = warp_id * 2 + _ep;\n"
@@ -12742,7 +12898,7 @@ __global__ void __launch_bounds__(256) {kname}(
                     else f"dyn_off_{sl_st}"
                 )
                 if (
-                    not has_inline_mma
+                    not has_inline_gemm
                     and node_w == 32
                     and ch_st in fp16_dyn_steps
                     and ch_w >= 256
@@ -12766,7 +12922,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         f"  }}"
                     )
                 elif (
-                    not has_inline_mma
+                    not has_inline_gemm
                     and node_w == 32
                     and ch_st in fp16_dyn_steps
                     and ch_w >= 128
@@ -12786,7 +12942,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         f"  }}"
                     )
                 elif (
-                    not has_inline_mma
+                    not has_inline_gemm
                     and node_w == 32
                     and ch_st not in fp16_dyn_steps
                     and ch_w >= 128
@@ -12809,7 +12965,7 @@ __global__ void __launch_bounds__(256) {kname}(
                         f"    sm_node[{st_off} + j] = {ld_st};\n"
                         f"  }}"
                     )
-            if has_inline_mma:
+            if has_inline_gemm:
                 body_lines.append("      __syncwarp(node_mask);\n    }\n  }")
             else:
                 body_lines.append("  __syncwarp(node_mask);")
@@ -12856,6 +13012,9 @@ __global__ void __launch_bounds__(256) {kname}(
 
         dirty_writes: list[tuple[int, int]] = []
         dirty_reads: list[tuple[int, int]] = []
+        simt_smem_f_pad = (
+            InlineSimtBudget.sm_all_stride_for(smem_f) if has_inline_simt else smem_f
+        )
         in_nl_ep_loop = False
         for _s_idx, s in enumerate(active_eval_steps):
             if s in inline_mma_absorbed:
@@ -12895,7 +13054,41 @@ __global__ void __launch_bounds__(256) {kname}(
                     )
                 )
                 continue
-            if has_inline_mma and not in_nl_ep_loop:
+            if s in inline_simt_absorbed:
+                if in_nl_ep_loop:
+                    body_lines.append("    }\n  }\n  __syncthreads();")
+                    in_nl_ep_loop = False
+                dirty_writes.clear()
+                dirty_reads.clear()
+                _sp_is = inline_simt_absorbed[s]
+                _w_off_is = static_offsets[_sp_is.b_step]
+                _a_sm_is = eff_smem_offsets.get(_sp_is.a_base_step)
+                _a_sl_is = (
+                    None
+                    if _a_sm_is is not None
+                    else dyn_slot_id.get(_sp_is.a_base_step)
+                )
+                _y_sm_is = eff_smem_offsets.get(s)
+                _y_sl_is = (
+                    dyn_slot_id[s]
+                    if (s in reg.external_outputs and s in dyn_slot_id)
+                    else None
+                )
+                body_lines.append(
+                    emit_inline_simt_step_code(
+                        _sp_is,
+                        w_static_off=_w_off_is,
+                        a_smem_off=_a_sm_is,
+                        a_dyn_slot=_a_sl_is,
+                        y_smem_off=_y_sm_is,
+                        y_dyn_slot=_y_sl_is,
+                        use_dyn_offs_ptr=eff_use_offs_ptr,
+                        smem_f_pad=simt_smem_f_pad,
+                        bk=inline_simt_budget.bk,
+                    )
+                )
+                continue
+            if has_inline_gemm and not in_nl_ep_loop:
                 _ep_in1 = (
                     ("\n" + "\n".join("    " + d for d in nl_reg_decls))
                     if nl_reg_decls
@@ -13937,6 +14130,64 @@ __global__ void __launch_bounds__(256, {_im_min_ctas}) {kname}(
     }}
   }}"""
             return ksrc, launch
+        if has_inline_simt:
+            _is_bm = inline_simt_budget.bm
+            _is_bk = inline_simt_budget.bk
+            _is_max_w_stride = max(
+                InlineSimtBudget.w_stride_for(sp.n_dim) for sp in reg_simt_specs
+            )
+            _is_ext_a_specs = [
+                sp
+                for sp in reg_simt_specs
+                if eff_smem_offsets.get(sp.a_base_step) is None
+            ]
+            _is_w_elems = _is_bk * _is_max_w_stride
+            _is_a_elems = (
+                max(sp.r_sub for sp in _is_ext_a_specs) * _is_bm * (_is_bk + 4)
+                if _is_ext_a_specs
+                else 0
+            )
+            _is_total_smem_b = (
+                _is_bm * simt_smem_f_pad + _is_w_elems + _is_a_elems
+            ) * 4
+            _is_min_ctas = max(
+                2,
+                min(
+                    inline_simt_budget.target_ctas,
+                    smem_per_sm_nl // max(1, _is_total_smem_b),
+                ),
+            )
+            _is_a_decl = (
+                f"  alignas(16) __shared__ float sm_simt_a[{_is_a_elems}];\n"
+                if _is_a_elems > 0
+                else ""
+            )
+            ksrc = f"""
+__global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
+    int64_t n_nodes,
+    const uint8_t* __restrict__ static_arena,
+    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
+  constexpr int kNodeW = 32;
+  alignas(16) __shared__ float sm_all[{_is_bm}][{simt_smem_f_pad}];
+  alignas(16) __shared__ float sm_simt_w[{_is_w_elems}];
+{_is_a_decl}  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int l_lane = tid & 31;
+  const unsigned node_mask = 0xffffffffu;
+  const int64_t blk_m0 = static_cast<int64_t>(blockIdx.x) * {_is_bm}LL;
+  const int valid_m = static_cast<int>(min(static_cast<int64_t>({_is_bm}), n_nodes - blk_m0));
+  if (valid_m <= 0) return;
+{hoisted_offs}{chr(10).join(body_lines)}
+}}
+"""
+            launch = f"""  {{
+    const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
+    if (n_nodes > 0) {{
+      const int blocks = static_cast<int>((n_nodes + {_is_bm - 1}LL) / {_is_bm}LL);
+      {kname}<<<blocks, 256, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});
+    }}
+  }}"""
+            return ksrc, launch
         sc_smem_decl_nl = ""
         sc_init_nl = ""
         if reg_scatters:
@@ -14763,8 +15014,10 @@ __global__ void __launch_bounds__(256) {kname}(
                 if (rs_bms, rs_bns) == (rs_bml, rs_bnl):
                     rgg_body_s = _rgg_launch(rs_bml, rs_bnl, "      ")
                 else:
+                    _rgg_tot_rl = sum(rl for _, rl, _ in rgg.runs)
+                    _rgg_ntl = (n_g_val + rs_bnl - 1) // rs_bnl
                     rgg_body_s = (
-                        "      if (M_g <= 512LL) {\n"
+                        f"      if ({_rgg_tot_rl}LL * M_g * {_rgg_ntl}LL < static_cast<int64_t>(ctx->sm_count) * {rs_bml * 2}LL) {{\n"
                         + _rgg_launch(rs_bms, rs_bns, "        ")
                         + "\n      } else {\n"
                         + _rgg_launch(rs_bml, rs_bnl, "        ")
@@ -16232,6 +16485,42 @@ __global__ void __launch_bounds__(256) {kname}(
                         + "\n".join(c1_lines)
                         + "\n    }\n  }"
                     )
+                elif i in single_simt_configs:
+                    (_sf_bms, _sf_bns, _sf_bml, _sf_bnl, _sf_alg4), _sf_lda, _sf_b1 = (
+                        single_simt_configs[i]
+                    )
+                    gemm_uses_cublas = False
+                    uses_simt_fp32_grouped_gemm = True
+                    _sf_tb = "true" if trans_b else "false"
+                    _sf_al = "true" if _sf_alg4 else "false"
+                    _sf_b1_s = "true" if _sf_b1 else "false"
+
+                    def _sf_launch(bm_v: int, bn_v: int, ind: str) -> str:
+                        thr_v = 128 if bn_v == 32 else 256
+                        nt_v = (n_g_val + bn_v - 1) // bn_v
+                        return (
+                            f"{ind}const int m_tiles = static_cast<int>((M_g + {bm_v - 1}LL) / {bm_v}LL);\n"
+                            f"{ind}dim3 sf_grid(m_tiles, {nt_v});\n"
+                            f"{ind}{prefix}static_simt_fp32<{bm_v}, {bn_v}, {_sf_tb}, {_sf_al}, 1, {_sf_b1_s}><<<sf_grid, {thr_v}, 0, stream>>>(\n"
+                            f"{ind}    {a_ptr}, {b_ptr}, {c_ptr}, M_g, {k_g_val}, {n_g_val}, {_sf_lda}, {n_g_val}, {alpha_val:.9e}f);"
+                        )
+
+                    if (_sf_bms, _sf_bns) == (_sf_bml, _sf_bnl):
+                        _sf_body = _sf_launch(_sf_bml, _sf_bnl, "      ")
+                    else:
+                        _sf_ntl = (n_g_val + _sf_bnl - 1) // _sf_bnl
+                        _sf_body = (
+                            f"      if (M_g * {_sf_ntl}LL < static_cast<int64_t>(ctx->sm_count) * {_sf_bml * 2}LL) {{\n"
+                            + _sf_launch(_sf_bms, _sf_bns, "        ")
+                            + "\n      } else {\n"
+                            + _sf_launch(_sf_bml, _sf_bnl, "        ")
+                            + "\n      }"
+                        )
+                    gemm_stmt = (
+                        "  {\n"
+                        f"    const int64_t M_g = static_cast<int64_t>({m_host_expr});\n"
+                        "    if (M_g > 0) {\n" + _sf_body + "\n    }\n  }"
+                    )
                 elif i in single_mma_configs:
                     sg_bm, sg_bn, sg_stages, sg_aligned = single_mma_configs[i]
                     b16_off_s, _ = fp16_weight_map[b_step]
@@ -16385,15 +16674,16 @@ __global__ void __launch_bounds__(256) {kname}(
                                 return (
                                     f"{ind}const int m_tiles = static_cast<int>((M_e * {_r_sub}LL + {bm_v - 1}LL) / {bm_v}LL);\n"
                                     f"{ind}dim3 sl_grid(m_tiles, {nt_v});\n"
-                                    f"{ind}{prefix}run_grouped_simt_fp32<{bm_v}, {bn_v}, {_s_tb}, {_s_al}, {_r_sub}><<<sl_grid, {thr_v}, 0, stream>>>(\n"
-                                    f"{ind}    {a_ptr}, {b_ptr}, {c_ptr}, M_e, {k_g_val}, {n_g_val}, {int(_sl_src_w_s)}, {_r_sub * n_g_val}, {alpha_val:.9e}f, sl_runs);"
+                                    f"{ind}{prefix}static_simt_fp32<{bm_v}, {bn_v}, {_s_tb}, {_s_al}, {_r_sub}><<<sl_grid, {thr_v}, 0, stream>>>(\n"
+                                    f"{ind}    {a_ptr}, {b_ptr}, {c_ptr}, M_e, {k_g_val}, {n_g_val}, {int(_sl_src_w_s)}, {_r_sub * n_g_val}, {alpha_val:.9e}f);"
                                 )
 
                             if (_s_bms, _s_bns) == (_s_bml, _s_bnl):
                                 _sl_body = _sl_launch(_s_bml, _s_bnl, "      ")
                             else:
+                                _sl_ntl = (n_g_val + _s_bnl - 1) // _s_bnl
                                 _sl_body = (
-                                    f"      if (M_e * {_r_sub}LL <= 2048LL) {{\n"
+                                    f"      if (M_e * {_r_sub * _sl_ntl}LL < static_cast<int64_t>(ctx->sm_count) * {_s_bml * 2}LL) {{\n"
                                     + _sl_launch(_s_bms, _s_bns, "        ")
                                     + "\n      } else {\n"
                                     + _sl_launch(_s_bml, _s_bnl, "        ")
@@ -16402,10 +16692,7 @@ __global__ void __launch_bounds__(256) {kname}(
                             gemm_stmt = (
                                 "  {\n"
                                 f"    const int64_t M_e = static_cast<int64_t>({_m_e_expr});\n"
-                                "    if (M_e > 0) {\n"
-                                f"      const {prefix}RggSimtRuns sl_runs = {{1, {{0}}, {{1}}, {{0}}}};\n"
-                                + _sl_body
-                                + "\n    }\n  }"
+                                "    if (M_e > 0) {\n" + _sl_body + "\n    }\n  }"
                             )
                         else:
                             gemm_stmt = f"""  {{
@@ -16541,8 +16828,9 @@ __global__ void __launch_bounds__(256) {kname}(
                         if (_c2_bms, _c2_bns) == (_c2_bml, _c2_bnl):
                             _c2_body = _c2_launch(_c2_bml, _c2_bnl, "      ")
                         else:
+                            _c2_ntl = (n_g_val + _c2_bnl - 1) // _c2_bnl
                             _c2_body = (
-                                "      if (M_g <= 512LL) {\n"
+                                f"      if ({b_cnt}LL * M_g * {_c2_ntl}LL < static_cast<int64_t>(ctx->sm_count) * {_c2_bml * 2}LL) {{\n"
                                 + _c2_launch(_c2_bms, _c2_bns, "        ")
                                 + "\n      } else {\n"
                                 + _c2_launch(_c2_bml, _c2_bnl, "        ")
