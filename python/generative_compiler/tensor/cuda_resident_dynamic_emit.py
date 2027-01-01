@@ -3313,10 +3313,75 @@ def emit_cuda_resident_dynamic_source(
 
     # 3a-merge. Dependency-safe hoist-merge of pure vec_ew regions on the same
     #           (sym_name, vec_width) separated by unrelated steps on other branches
-    #           (e.g. z = X@W + b and SiLU(z) split by an interleaved reduction/gather).
+    #           (e.g. z = X@W + b and SiLU(z) split by an interleaved reduction/gather),
+    #           AND merging width-W vec_ew producers into lane-private trailing-axis
+    #           concat consumers (e.g. gated-MLP backward combining two width-W
+    #           branches into width 2*W) so they fuse into a single float4/uint2
+    #           kernel or dynK Mode-2 operand prologue.
     #           Hoisting reg_c into reg_p is sound whenever every non-virtual input of
     #           reg_c outside (reg_p | reg_c) is already produced before reg_p.steps[0].
     if node_regions:
+        _MERGE_CONCAT_EW_DISALLOWED = frozenset(
+            (
+                "reduce",
+                "einsum",
+                "gather",
+                "indexed_gather",
+                "scatter_add",
+                "transpose",
+                "runtime_indexed_scatter_add",
+                "runtime_indexed_max",
+                "runtime_cartesian_scatter_add",
+                "runtime_segment_sum",
+                "runtime_segment_broadcast",
+                "grouped_einsum",
+                "cholesky",
+                "triangular_solve",
+                "solve",
+                "eigh_values",
+                "eigh_vectors",
+                "conv_nd",
+                "conv_nd_transpose",
+            )
+        )
+
+        def _is_lane_private_concat_consumer(
+            reg_cand: _NodeLocalRegion, target_w: int, sym_n: str
+        ) -> bool:
+            if reg_cand.is_vec_ew or reg_cand.sym_name != sym_n:
+                return False
+            if len(reg_cand.steps) > 48:
+                return False
+            has_concat = False
+            for sc_i in reg_cand.steps:
+                st_sc = plan.steps[sc_i]
+                op_sc = st_sc.node.op
+                if op_sc == "concat":
+                    if len(st_sc.inputs) < 2:
+                        return False
+                    ax_c = int(st_sc.node.attrs.get("axis", -1))
+                    ndim_c = len(sym_shapes[sc_i])
+                    if ax_c < 0:
+                        ax_c += ndim_c
+                    if ax_c < 1 or any(
+                        int(sym_shapes[sc_i][a].factor) != 1 for a in range(1, ax_c)
+                    ):
+                        return False
+                    seg_ws = {
+                        int(_sym_product(sym_shapes[ch_c]).factor)
+                        for ch_c in st_sc.inputs
+                    }
+                    if seg_ws != {target_w}:
+                        return False
+                    has_concat = True
+                    continue
+                if op_sc in _MERGE_CONCAT_EW_DISALLOWED:
+                    return False
+                w_sc = int(_sym_product(sym_shapes[sc_i]).factor)
+                if w_sc not in (1, target_w):
+                    return False
+            return has_concat
+
         merged_regs: list[_NodeLocalRegion] = list(node_regions)
         changed = True
         while changed:
@@ -3336,11 +3401,19 @@ def emit_cuda_resident_dynamic_source(
                             cand_c_indices.add(c_idx)
                 for c_idx in sorted(cand_c_indices):
                     reg_c = merged_regs[c_idx]
-                    if (
-                        not reg_c.is_vec_ew
-                        or reg_c.sym_name != reg_p.sym_name
-                        or reg_c.vec_width != reg_p.vec_width
-                    ):
+                    same_vec_ew = (
+                        reg_c.is_vec_ew
+                        and reg_c.sym_name == reg_p.sym_name
+                        and reg_c.vec_width == reg_p.vec_width
+                    )
+                    concat_merge = (
+                        not same_vec_ew
+                        and (reg_p.vec_width % 4 == 0)
+                        and _is_lane_private_concat_consumer(
+                            reg_c, reg_p.vec_width, reg_p.sym_name
+                        )
+                    )
+                    if not (same_vec_ew or concat_merge):
                         continue
                     c_first = reg_c.steps[0]
                     if (c_first - p_first) > 250:
@@ -3373,16 +3446,39 @@ def emit_cuda_resident_dynamic_source(
                         or s in force_materialize_steps
                         or any(u not in union_set for u in all_consumers[s])
                     )
-                    merged_regs[p_idx] = _NodeLocalRegion(
-                        region_id=reg_p.region_id,
-                        steps=new_steps,
-                        external_outputs=new_ext,
-                        smem_offsets={},
-                        smem_floats=0,
-                        is_vec_ew=True,
-                        vec_width=reg_p.vec_width,
-                        sym_name=reg_p.sym_name,
-                    )
+                    if same_vec_ew:
+                        merged_regs[p_idx] = _NodeLocalRegion(
+                            region_id=reg_p.region_id,
+                            steps=new_steps,
+                            external_outputs=new_ext,
+                            smem_offsets={},
+                            smem_floats=0,
+                            is_vec_ew=True,
+                            vec_width=reg_p.vec_width,
+                            sym_name=reg_p.sym_name,
+                        )
+                    else:
+                        c_offs, c_smem_f, c_aliases, c_inlines = _pack_smem_intervals(
+                            new_steps,
+                            plan,
+                            sym_shapes,
+                            new_ext,
+                            step_dep_overrides=support_step_dep_overrides,
+                        )
+                        if c_smem_f > 640:
+                            continue
+                        merged_regs[p_idx] = _NodeLocalRegion(
+                            region_id=reg_p.region_id,
+                            steps=new_steps,
+                            external_outputs=new_ext,
+                            smem_offsets=c_offs,
+                            smem_floats=c_smem_f,
+                            is_vec_ew=False,
+                            vec_width=0,
+                            sym_name=reg_p.sym_name,
+                            smem_aliases=c_aliases,
+                            smem_inlines=c_inlines,
+                        )
                     merged_regs.pop(c_idx)
                     changed = True
                     break
@@ -7521,9 +7617,16 @@ def emit_cuda_resident_dynamic_source(
         k_bk: int,
         store_lowp: bool,
         kk_var: str = "kk",
-    ) -> str:
+        split_prefetch: bool = False,
+    ) -> str | tuple[str, str, str]:
         """Emit the 4-lane vectorized SMEM tile filler for a fused dynK operand
-        prologue (either ``vec_ew`` or lane-private ``concat``)."""
+        prologue (either ``vec_ew`` or lane-private ``concat``).
+
+        When ``split_prefetch=True`` and the raw HBM loads fit within a 16-register
+        prefetch budget, returns ``(full_fill, prefetch_code, commit_code)`` so
+        2-stage WMMA loops can issue prologue ``__ldg`` reads BEFORE
+        ``compute_stage(cur)`` and overlap HBM latency with Tensor Core MMA.
+        """
         reg_p = pro["reg"]
         reg_sym = reg_p.sym_name
         mode_p = pro["mode"]
@@ -7556,18 +7659,33 @@ def emit_cuda_resident_dynamic_source(
                     stk_sl.append(ch_s)
 
         loads_p: list[str] = []
+        raw_specs_p: list[tuple[str, bool, str]] = []
         for ch in in4_steps_p:
             sl_ch = dyn_slot_id[ch]
             if ch in fp16_dyn_steps:
                 loads_p.append(
-                    f"      const uint2 raw16_s{ch} = reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{sl_ch})[idx4]; "
+                    f"      const uint2 raw16_s{ch} = __ldg(reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{sl_ch}) + idx4); "
                     f"const float2 f16lo_s{ch} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw16_s{ch}.x)); "
                     f"const float2 f16hi_s{ch} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw16_s{ch}.y)); "
                     f"const float4 in4_s{ch} = make_float4(f16lo_s{ch}.x, f16lo_s{ch}.y, f16hi_s{ch}.x, f16hi_s{ch}.y);"
                 )
+                raw_specs_p.append(
+                    (
+                        f"s{ch}",
+                        True,
+                        f"__ldg(reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{sl_ch}) + idx4)",
+                    )
+                )
             else:
                 loads_p.append(
-                    f"      const float4 in4_s{ch} = reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl_ch})[idx4];"
+                    f"      const float4 in4_s{ch} = __ldg(reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl_ch}) + idx4);"
+                )
+                raw_specs_p.append(
+                    (
+                        f"s{ch}",
+                        False,
+                        f"__ldg(reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl_ch}) + idx4)",
+                    )
                 )
         for vs_k in sorted(slice_map_p):
             ms_v, ws_v, co_v = slice_map_p[vs_k]
@@ -7575,14 +7693,28 @@ def emit_cuda_resident_dynamic_source(
             sidx4 = f"(node_i * ({ws_v // 4}LL) + ({co_v // 4}LL) + c4)"
             if ms_v in fp16_dyn_steps:
                 loads_p.append(
-                    f"      const uint2 raw16_s{vs_k} = reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{sl_ms})[{sidx4}]; "
+                    f"      const uint2 raw16_s{vs_k} = __ldg(reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{sl_ms}) + ({sidx4})); "
                     f"const float2 f16lo_s{vs_k} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw16_s{vs_k}.x)); "
                     f"const float2 f16hi_s{vs_k} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw16_s{vs_k}.y)); "
                     f"const float4 in4_s{vs_k} = make_float4(f16lo_s{vs_k}.x, f16lo_s{vs_k}.y, f16hi_s{vs_k}.x, f16hi_s{vs_k}.y);"
                 )
+                raw_specs_p.append(
+                    (
+                        f"s{vs_k}",
+                        True,
+                        f"__ldg(reinterpret_cast<const uint2*>(dyn_arena + dyn_off_{sl_ms}) + ({sidx4}))",
+                    )
+                )
             else:
                 loads_p.append(
-                    f"      const float4 in4_s{vs_k} = reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl_ms})[{sidx4}];"
+                    f"      const float4 in4_s{vs_k} = __ldg(reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl_ms}) + ({sidx4}));"
+                )
+                raw_specs_p.append(
+                    (
+                        f"s{vs_k}",
+                        False,
+                        f"__ldg(reinterpret_cast<const float4*>(dyn_arena + dyn_off_{sl_ms}) + ({sidx4}))",
+                    )
                 )
 
         comps = ("x", "y", "z", "w")
@@ -7707,7 +7839,7 @@ def emit_cuda_resident_dynamic_source(
       const int c4 = g - r * {pad_w4};
       *reinterpret_cast<{z_cast}*>({smem_ptr} + r * {smem_stride} + {op_w} + (c4 << 2)) = {z_expr};
     }}"""
-        return f"""    for (int g = tid; g < {n_groups}; g += 256) {{
+        full_fill = f"""    for (int g = tid; g < {n_groups}; g += 256) {{
       const int r = g / {w4};
       const int c4 = g - r * {w4};
       const int64_t node_i = {kk_var} + r;
@@ -7722,6 +7854,89 @@ def emit_cuda_resident_dynamic_source(
 {chr(10).join(zeros_p)}
       }}
     }}{pad_code}"""
+        if not split_prefetch:
+            return full_fill
+        regs_per_g = sum(2 if is_lp else 4 for _, is_lp, _ in raw_specs_p)
+        n_pf = (
+            min(n_groups // 256, 16 // regs_per_g)
+            if (raw_specs_p and regs_per_g > 0 and n_groups >= 256)
+            else 0
+        )
+        if n_pf <= 0:
+            return full_fill, "", ""
+        pf_lines: list[str] = []
+        cm_lines: list[str] = []
+        for p_it in range(n_pf):
+            g_expr = "tid" if p_it == 0 else f"(tid + {p_it * 256})"
+            for tag_r, is_lp_r, _ in raw_specs_p:
+                if is_lp_r:
+                    pf_lines.append(
+                        f"    uint2 pf_{p_it}_{tag_r} = make_uint2(0u, 0u);"
+                    )
+                else:
+                    pf_lines.append(
+                        f"    float4 pf_{p_it}_{tag_r} = make_float4(0.0f, 0.0f, 0.0f, 0.0f);"
+                    )
+            pf_lines.append("    if (it + 1 < n_iters) {")
+            pf_lines.append(f"      const int g = {g_expr};")
+            pf_lines.append(f"      const int r = g / {w4};")
+            pf_lines.append(f"      const int c4 = g - r * {w4};")
+            pf_lines.append("      const int64_t node_i = kk_nxt + r;")
+            pf_lines.append("      if (node_i < k_end) {")
+            pf_lines.append(f"        const int64_t idx4 = node_i * ({w4}LL) + c4;")
+            for tag_r, _, ld_expr_r in raw_specs_p:
+                pf_lines.append(f"        pf_{p_it}_{tag_r} = {ld_expr_r};")
+            pf_lines.append("      }")
+            pf_lines.append("    }")
+
+            unpack_l: list[str] = []
+            for tag_r, is_lp_r, _ in raw_specs_p:
+                if is_lp_r:
+                    unpack_l.append(
+                        f"        const float2 f16lo_{tag_r} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&pf_{p_it}_{tag_r}.x)); "
+                        f"const float2 f16hi_{tag_r} = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&pf_{p_it}_{tag_r}.y)); "
+                        f"const float4 in4_{tag_r} = make_float4(f16lo_{tag_r}.x, f16lo_{tag_r}.y, f16hi_{tag_r}.x, f16hi_{tag_r}.y);"
+                    )
+                else:
+                    unpack_l.append(
+                        f"        const float4 in4_{tag_r} = pf_{p_it}_{tag_r};"
+                    )
+            cm_lines.append("      {")
+            cm_lines.append(f"        const int g = {g_expr};")
+            cm_lines.append(f"        const int r = g / {w4};")
+            cm_lines.append(f"        const int c4 = g - r * {w4};")
+            cm_lines.append("        const int64_t node_i = kk_nxt + r;")
+            cm_lines.append("        const int base_c = c4 << 2;")
+            cm_lines.append("        if (node_i < k_end) {")
+            cm_lines.extend(unpack_l)
+            cm_lines.extend(out_decls_p)
+            cm_lines.extend(lanes_p)
+            cm_lines.extend(stores_p)
+            cm_lines.append("        } else {")
+            cm_lines.extend(zeros_p)
+            cm_lines.append("        }")
+            cm_lines.append("      }")
+        if n_pf * 256 < n_groups:
+            cm_lines.append(
+                f"""      for (int g = tid + {n_pf * 256}; g < {n_groups}; g += 256) {{
+        const int r = g / {w4};
+        const int c4 = g - r * {w4};
+        const int64_t node_i = kk_nxt + r;
+        const int base_c = c4 << 2;
+        if (node_i < k_end) {{
+          const int64_t idx4 = node_i * ({w4}LL) + c4;
+{chr(10).join(loads_p)}
+{chr(10).join(out_decls_p)}
+{chr(10).join(lanes_p)}
+{chr(10).join(stores_p)}
+        }} else {{
+{chr(10).join(zeros_p)}
+        }}
+      }}"""
+            )
+        if pad_code:
+            cm_lines.append(pad_code)
+        return full_fill, "\n".join(pf_lines), "\n".join(cm_lines)
 
     def _emit_dynk_prologue_kernel(
         kname: str,
@@ -7769,7 +7984,7 @@ def emit_cuda_resident_dynamic_source(
             _pro_smem_budget = min(_pro_smem_blk, _pro_smem_sm // min(3, _pro_max_blk))
             _pro_stage_bytes = k_bk * ((bm + 8) + (bn + 8)) * 2
             use_2stage = other_is_lowp and (2 * _pro_stage_bytes <= _pro_smem_budget)
-            pro_fill = _emit_dynk_prologue_fill(
+            pro_fill_res = _emit_dynk_prologue_fill(
                 pro,
                 smem_ptr=smem_ptr,
                 smem_stride=smem_stride,
@@ -7778,7 +7993,14 @@ def emit_cuda_resident_dynamic_source(
                 k_bk=k_bk,
                 store_lowp=True,
                 kk_var="kk_s" if use_2stage else "kk",
+                split_prefetch=use_2stage,
             )
+            if use_2stage:
+                assert isinstance(pro_fill_res, tuple)
+                pro_fill, pro_pf_code, pro_cm_code = pro_fill_res
+            else:
+                assert isinstance(pro_fill_res, str)
+                pro_fill, pro_pf_code, pro_cm_code = pro_fill_res, "", ""
             if is_b2:
                 # Dual-output `_b2` with A-prologue, loading B0 and B1 from HBM.
                 if use_2stage:
@@ -7901,11 +8123,12 @@ __global__ void __launch_bounds__(256) {kname}(
     if (it + 1 < n_iters) {{
       issue_b(nxt, kk_nxt);
     }}
+{pro_pf_code}
     const {lowp_ty}* sA_c = sm_base + cur * kStageElems;
     const {lowp_ty}* sB_c = sA_c + kBK * kSA;
     compute_stage(sA_c, sB_c);
     if (it + 1 < n_iters) {{
-      fill_pro(nxt, kk_nxt);
+{f"      {{{chr(10)}        {lowp_ty}* sA = sm_base + nxt * kStageElems;{chr(10)}        {lowp_ty}* sB = sA + kBK * kSA;{chr(10)}        (void)sA; (void)sB;{chr(10)}{pro_cm_code}{chr(10)}      }}" if pro_cm_code else "      fill_pro(nxt, kk_nxt);"}
       if (b0_vec8 && b1_vec8) asm volatile("cp.async.wait_group 0;\\n");
       __syncthreads();
     }}
@@ -8210,11 +8433,12 @@ __global__ void __launch_bounds__(256) {kname}(
     if (it + 1 < n_iters) {{
       issue_other(nxt, kk_nxt);
     }}
+{pro_pf_code}
     const {lowp_ty}* sA_c = sm_base + cur * kStageElems;
     const {lowp_ty}* sB_c = sA_c + kBK * kSA;
     compute_stage(sA_c, sB_c);
     if (it + 1 < n_iters) {{
-      fill_pro(nxt, kk_nxt);
+{f"      {{{chr(10)}        {lowp_ty}* sA = sm_base + nxt * kStageElems;{chr(10)}        {lowp_ty}* sB = sA + kBK * kSA;{chr(10)}        (void)sA; (void)sB;{chr(10)}{pro_cm_code}{chr(10)}      }}" if pro_cm_code else "      fill_pro(nxt, kk_nxt);"}
       if (other_vec8) asm volatile("cp.async.wait_group 0;\\n");
       __syncthreads();
     }}
@@ -14234,7 +14458,36 @@ __global__ void __launch_bounds__(256) {kname}(
                                 if sb1 in dyn_slot_id
                                 else f"reinterpret_cast<const float*>(ctx->static_arena + {static_offsets[sb1]}ULL)"
                             )
-                            sk_mult_2 = 1 if (m_g_val * n_g_val <= 1024) else 2
+
+                            def _dynk_splitk_setup_2(
+                                m_o: int,
+                                n_o: int,
+                                *,
+                                gxy_o: int = 1,
+                                wmma_o: bool = True,
+                            ) -> str:
+                                el_o = m_o * n_o
+                                sm_o = 1 if el_o <= 4096 else 2
+                                if el_o <= 512:
+                                    kc_o = "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                                elif el_o <= 2048:
+                                    kc_o = "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                elif wmma_o and gxy_o == 1:
+                                    kc_o = "(K_g64 >= 24576LL ? 512LL : 256LL)"
+                                else:
+                                    kc_o = "256LL"
+                                ms_rhs = (
+                                    f"({sm_o} * ctx->sm_count)"
+                                    if gxy_o == 1
+                                    else f"({sm_o} * ctx->sm_count) / {gxy_o}"
+                                )
+                                return (
+                                    f"const int max_sk = std::max(1, {ms_rhs}); "
+                                    f"const int64_t k_cta = {kc_o}; "
+                                    "int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta); "
+                                    "if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;"
+                                )
+
                             if i in dynk_concat_b2_a_prologue:
                                 pro_cb2 = dynk_concat_b2_a_prologue[i]
                                 a_sl_el2 = dyn_slot_id[a_step]
@@ -14285,8 +14538,11 @@ __global__ void __launch_bounds__(256) {kname}(
                                     f", ctx->sym_extents[{k}]"
                                     for k in range(len(sym_order))
                                 )
+                                sk_s_2 = _dynk_splitk_setup_2(
+                                    m_g_val, n_g_val, wmma_o=use_lowp_gemm
+                                )
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_2} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ {sk_s_2}\n"
                                     f"        dim3 grid_dk(1u, 1u, static_cast<unsigned int>(split_k));\n"
                                     f"        {pro_kname2}<<<grid_dk, 256, 0, stream>>>(\n"
                                     f"            K_g64, {alpha_val:.9e}f, {alpha_val:.9e}f, {sb0_p2}, {sb1_p2}, {c_ptr}, (({c_ptr}) + {sn0}LL), split_k, ctx->static_arena, ctx->dynamic_arena{pro_sl_args2}{pro_sym_args2}); }}"
@@ -14301,8 +14557,11 @@ __global__ void __launch_bounds__(256) {kname}(
                                     else (32 if m_g_val <= 32 else 64)
                                 )
                                 bn_2 = 32 if n_g_val <= 32 else 64
+                                sk_s_2 = _dynk_splitk_setup_2(
+                                    m_g_val, n_g_val, wmma_o=True
+                                )
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_2} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ {sk_s_2}\n"
                                     f"        dim3 grid_dk(1u, 1u, static_cast<unsigned int>(split_k));\n"
                                     f"        {prefix}dynk_gemm_tn_wmma_b2<{lowp_ty}, {sa_ty2}, {sb_ty2}, {bm_2}, {bn_2}><<<grid_dk, 256, 0, stream>>>(\n"
                                     f"            {m_g_val}, {sn0}, {sn1}, K_g64, {alpha_val:.9e}f, {alpha_val:.9e}f, {sa_p2}, {sb0_p2}, {sb1_p2}, {c_ptr}, {n_g_val}, (({c_ptr}) + {sn0}LL), {n_g_val}, split_k, 0, 0); }}"
@@ -14316,8 +14575,11 @@ __global__ void __launch_bounds__(256) {kname}(
                                     if m_g_val <= 16
                                     else (32 if m_g_val <= 32 else 64)
                                 )
+                                sk_s_2 = _dynk_splitk_setup_2(
+                                    m_g_val, n_g_val, wmma_o=False
+                                )
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_2} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ {sk_s_2}\n"
                                     f"        dim3 grid_dk(1u, 1u, static_cast<unsigned int>(split_k));\n"
                                     f"        {prefix}dynk_gemm_tn_64x64_b2<{sa_ty2}, {sb_ty2}, {bm_2}><<<grid_dk, 256, 0, stream>>>(\n"
                                     f"            {m_g_val}, {sn0}, {sn1}, K_g64, {alpha_val:.9e}f, {alpha_val:.9e}f, {sa_p2}, {sb0_p2}, {sb1_p2}, {c_ptr}, {n_g_val}, (({c_ptr}) + {sn0}LL), {n_g_val}, split_k, 0, 0); }}"
@@ -14392,11 +14654,23 @@ __global__ void __launch_bounds__(256) {kname}(
                                 gx_s = (sn_v + bn_s - 1) // bn_s
                                 gy_s = (sm_v + bm_s - 1) // bm_s
                                 gxy_s = max(1, gx_s * gy_s)
-                                # Small output tiles (<= 1024 floats = 4 KB) contend on L2
-                                # atomicAdd at 2*sm_count CTAs; cap split-K to 1*sm_count.
-                                sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
+                                el_s = sm_v * sn_v
+                                sk_mult_s = 1 if el_s <= 4096 else 2
+                                kc_s = (
+                                    "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                                    if el_s <= 512
+                                    else (
+                                        "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                        if el_s <= 2048
+                                        else (
+                                            "(K_g64 >= 24576LL ? 512LL : 256LL)"
+                                            if gxy_s == 1
+                                            else "256LL"
+                                        )
+                                    )
+                                )
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); const int64_t k_cta = {kc_s}; int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
                                     f"        dim3 grid_dk({gx_s}u, {gy_s}u, static_cast<unsigned int>(split_k));\n"
                                     f"        {prefix}dynk_gemm_tn_wmma<{lowp_ty}, {sa_ty}, {sb_ty}, {bm_s}, {bn_s}><<<grid_dk, 256, 0, stream>>>(\n"
                                     f"            {sm_v}, {sn_v}, K_g64, {alpha_val:.9e}f, {sa_p}, {sb_p}, {sc_p}, {n_g_val}, split_k, 0); }}"
@@ -14407,9 +14681,19 @@ __global__ void __launch_bounds__(256) {kname}(
                                 gy_s = (sm_v + bm_s - 1) // bm_s
                                 gxy_s = max(1, gx_s * gy_s)
                                 uses_dynk_gemm_tn_64 = True
-                                sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
+                                el_s = sm_v * sn_v
+                                sk_mult_s = 1 if el_s <= 4096 else 2
+                                kc_s = (
+                                    "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                                    if el_s <= 512
+                                    else (
+                                        "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                        if el_s <= 2048
+                                        else "256LL"
+                                    )
+                                )
                                 split_calls.append(
-                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); int split_k = static_cast<int>((K_g64 + 127LL) / 128LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
+                                    f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count) / {gxy_s}); const int64_t k_cta = {kc_s}; int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
                                     f"        dim3 grid_dk({gx_s}u, {gy_s}u, static_cast<unsigned int>(split_k));\n"
                                     f"        {prefix}dynk_gemm_tn_64x64<{sa_ty}, {sb_ty}, {bm_s}><<<grid_dk, 256, 0, stream>>>(\n"
                                     f"            {sm_v}, {sn_v}, K_g64, {alpha_val:.9e}f, {sa_p}, {sb_p}, {sc_p}, {n_g_val}, split_k, 0); }}"
@@ -14555,7 +14839,26 @@ __global__ void __launch_bounds__(256) {kname}(
                             else f"      cudaMemsetAsync({c_ptr}, 0, {m_g_val * n_g_val}ULL * sizeof(float), stream);\n"
                         )
                         n_tot_b2 = n_g_val + n1_b2
-                        sk_mult_p = 1 if (m_g_val * n_tot_b2 <= 1024) else 2
+                        el_b2 = m_g_val * n_tot_b2
+                        sk_mult_p = 1 if el_b2 <= 4096 else 2
+                        kc_b2_wmma = (
+                            "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                            if el_b2 <= 512
+                            else (
+                                "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                if el_b2 <= 2048
+                                else "(K_g64 >= 24576LL ? 512LL : 256LL)"
+                            )
+                        )
+                        kc_b2_f32 = (
+                            "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                            if el_b2 <= 512
+                            else (
+                                "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                if el_b2 <= 2048
+                                else "256LL"
+                            )
+                        )
                         is_narrow_pair = bool(_sb2_meta[i][7])
                         if is_narrow_pair:
                             uses_dynk_gemm_tn_narrow_b2 = True
@@ -14631,11 +14934,13 @@ __global__ void __launch_bounds__(256) {kname}(
                                 f", ctx->sym_extents[{k}]"
                                 for k in range(len(sym_order))
                             )
+                            kc_pro_b2 = kc_b2_wmma if use_lowp_gemm else kc_b2_f32
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
 {z0_pre}    if (K_g64 > 0) {{
       const int max_sk = std::max(1, ({sk_mult_p} * ctx->sm_count));
-      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      const int64_t k_cta = {kc_pro_b2};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
       dim3 grid_dk(1u, 1u, static_cast<unsigned int>(split_k));
@@ -14659,7 +14964,8 @@ __global__ void __launch_bounds__(256) {kname}(
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
 {z0_pre}    if (K_g64 > 0) {{
       const int max_sk = std::max(1, ({sk_mult_p} * ctx->sm_count));
-      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      const int64_t k_cta = {kc_b2_wmma};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
       dim3 grid_dk(1u, 1u, static_cast<unsigned int>(split_k));
@@ -14679,7 +14985,8 @@ __global__ void __launch_bounds__(256) {kname}(
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
 {z0_pre}    if (K_g64 > 0) {{
       const int max_sk = std::max(1, ({sk_mult_p} * ctx->sm_count) / {gx_p});
-      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      const int64_t k_cta = {kc_b2_f32};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
       dim3 grid_dk({gx_p}u, 1u, static_cast<unsigned int>(split_k));
@@ -14786,12 +15093,27 @@ __global__ void __launch_bounds__(256) {kname}(
                                 f", ctx->sym_extents[{k}]"
                                 for k in range(len(sym_order))
                             )
-                            sk_mult_tk = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            el_tk = m_g_val * n_g_val
+                            sk_mult_tk = 1 if el_tk <= 4096 else 2
+                            kc_tk = (
+                                "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                                if el_tk <= 512
+                                else (
+                                    "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                    if el_tk <= 2048
+                                    else (
+                                        "(K_g64 >= 24576LL ? 512LL : 256LL)"
+                                        if use_wmma_dk
+                                        else "256LL"
+                                    )
+                                )
+                            )
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
       const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count));
-      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      const int64_t k_cta = {kc_tk};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
 {zero_before_split}      dim3 grid_dk(1u, 1u, static_cast<unsigned int>(split_k));
@@ -14854,12 +15176,27 @@ __global__ void __launch_bounds__(256) {kname}(
                             gx_tk = (n_g_val + bn_tk - 1) // bn_tk
                             gy_tk = (m_g_val + bm_tk - 1) // bm_tk
                             gxy_tk = max(1, gx_tk * gy_tk)
-                            sk_mult_tk = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            el_tk = m_g_val * n_g_val
+                            sk_mult_tk = 1 if el_tk <= 4096 else 2
+                            kc_tk = (
+                                "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                                if el_tk <= 512
+                                else (
+                                    "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                    if el_tk <= 2048
+                                    else (
+                                        "(K_g64 >= 24576LL ? 512LL : 256LL)"
+                                        if gxy_tk == 1
+                                        else "256LL"
+                                    )
+                                )
+                            )
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
       const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count) / {gxy_tk});
-      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      const int64_t k_cta = {kc_tk};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
 {zero_before_split}      dim3 grid_dk({gx_tk}u, {gy_tk}u, static_cast<unsigned int>(split_k));
@@ -14877,12 +15214,23 @@ __global__ void __launch_bounds__(256) {kname}(
                             gy_tk = (m_g_val + bm_tk - 1) // bm_tk
                             gxy_tk = max(1, gx_tk * gy_tk)
                             uses_dynk_gemm_tn_64 = True
-                            sk_mult_tk = 1 if (m_g_val * n_g_val <= 1024) else 2
+                            el_tk = m_g_val * n_g_val
+                            sk_mult_tk = 1 if el_tk <= 4096 else 2
+                            kc_tk = (
+                                "(K_g64 >= 16384LL ? 1024LL : 512LL)"
+                                if el_tk <= 512
+                                else (
+                                    "(K_g64 >= 16384LL ? 512LL : 256LL)"
+                                    if el_tk <= 2048
+                                    else "256LL"
+                                )
+                            )
                             gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
       const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count) / {gxy_tk});
-      int split_k = static_cast<int>((K_g64 + 127LL) / 128LL);
+      const int64_t k_cta = {kc_tk};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
 {zero_before_split}      dim3 grid_dk({gx_tk}u, {gy_tk}u, static_cast<unsigned int>(split_k));
@@ -19102,7 +19450,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 _full_l2 if any_static_accum else _half_l2
             ):
                 return 65536
-            if peak_bpu * 49152 <= _seg_l2:
+            if (eff_bpu if any_static_accum else peak_bpu) * 49152 <= _seg_l2:
                 return 49152
             if peak_bpu * 32768 <= _seg_l2:
                 return 32768
@@ -19253,7 +19601,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 pre_lines, u_d, n_l = _emit_dag_block(
                     pre_idxs,
                     eval_stmts,
-                    min_ops_dag=16,
+                    min_ops_dag=4,
                     extend_lifetimes=True,
                 )
                 has_dag_lanes = has_dag_lanes or u_d
@@ -19263,14 +19611,14 @@ __global__ void __launch_bounds__(256) {kname}(
             fast_lines, u_df, n_lf = _emit_dag_block(
                 seg_idxs,
                 eval_stmts,
-                min_ops_dag=16,
+                min_ops_dag=4,
                 extend_lifetimes=True,
                 indent="  ",
             )
             chunk_lines, u_dc, n_lc = _emit_dag_block(
                 seg_idxs,
                 chunk_stmts_all,
-                min_ops_dag=16,
+                min_ops_dag=4,
                 extend_lifetimes=False,
                 indent="    ",
             )
@@ -19310,7 +19658,7 @@ __global__ void __launch_bounds__(256) {kname}(
             tail_lines, u_dt, n_lt = _emit_dag_block(
                 tail_idxs,
                 eval_stmts,
-                min_ops_dag=16,
+                min_ops_dag=4,
                 extend_lifetimes=True,
             )
             has_dag_lanes = has_dag_lanes or u_dt
