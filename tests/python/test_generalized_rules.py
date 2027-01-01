@@ -423,3 +423,149 @@ def test_rules_scope_classification_metadata() -> None:
     assert "ALG009" in general and "ALG010" in general
     assert "AFF004" in general and "AFF006" in general
     assert domain.isdisjoint(general)
+
+
+def test_smart_default_alg010_and_mem004_with_opt_out(tmp_path: Path) -> None:
+    """Verify ALG010 and MEM004 smart defaults, companion weight preservation, and opt-outs."""
+    from generative_compiler.common.cuda_target import cuda_target_info
+    from generative_compiler.tensor.cuda_plan import (
+        BASELINE_SCHEDULE,
+        DEFAULT_DYNAMIC_SCHEDULE,
+        TensorSchedule,
+        plan_cuda,
+    )
+    from generative_compiler.tensor.cuda_workspace_budget import (
+        DEFAULT_DYNAMIC_SCHEDULE as BUDGET_DEFAULT_SCHEDULE,
+    )
+    from generative_compiler.tensor.dynamic_compile import (
+        DEFAULT_DYNAMIC_SCHEDULE as DYNAMIC_DEFAULT_SCHEDULE,
+    )
+    from generative_compiler.tensor.export import (
+        CompanionProgram,
+        DynamicProgram,
+        export_program,
+    )
+
+    assert DEFAULT_DYNAMIC_SCHEDULE is DYNAMIC_DEFAULT_SCHEDULE
+    assert DEFAULT_DYNAMIC_SCHEDULE is BUDGET_DEFAULT_SCHEDULE
+    assert DEFAULT_DYNAMIC_SCHEDULE.inplace_donation is True
+    assert BASELINE_SCHEDULE.inplace_donation is False
+    assert rules.get_rule("ALG010").default_policy == "backend-default"
+    assert rules.get_rule("MEM004").default_policy == "backend-default"
+    assert rules.get_rule("FUS003").default_policy == "opt-in"
+
+    # MEM004: DEFAULT_DYNAMIC_SCHEDULE donates an expired elementwise buffer in place.
+    n_sp = IndexSpace("n", "batch", 16)
+    d_sp = IndexSpace("d", "matrix", 8)
+    i = Index("i", n_sp)
+    j = Index("j", d_sp)
+    j2 = Index("j2", d_sp)
+    x = input_tensor("x", TensorSpec((i, j), dtype="float32", role="input"))
+    w = input_tensor("w", TensorSpec((j, j2), dtype="float32", role="input"))
+    h = einsum("ij,jk->ik", x, w)
+    # Two materialized elementwise steps (with fuse=False) verify that in-place
+    # donation reuses the expired buffer and shrinks peak arena_bytes.
+    t1 = add(h, h, coefficients=(1, 1))
+    t2 = add(t1, t1, coefficients=(2, 1))
+    mem_prog = Program({"y": t2})
+    plan_donated = plan_cuda(
+        mem_prog,
+        cuda_target_info("sm_80"),
+        schedule=TensorSchedule(
+            views=True, fuse=False, direct_gemm=True, inplace_donation=True
+        ),
+    )
+    plan_no_donate = plan_cuda(
+        mem_prog,
+        cuda_target_info("sm_80"),
+        schedule=TensorSchedule(
+            views=True, fuse=False, direct_gemm=True, inplace_donation=False
+        ),
+    )
+    assert any(step.donated_from is not None for step in plan_donated.steps)
+    assert plan_donated.arena_bytes < plan_no_donate.arena_bytes
+    plan_default = plan_cuda(
+        mem_prog, cuda_target_info("sm_80"), schedule=DEFAULT_DYNAMIC_SCHEDULE
+    )
+    assert plan_default.schedule.inplace_donation is True
+
+    # ALG010: compile_dynamic_program and export_program automatically fold pure
+    # static weight subgraphs while respecting fold_static_weights=False and
+    # companion-shared weights.
+    k = Index("k", IndexSpace("k", "matrix", 5))
+    w_raw = input_tensor("w_raw", TensorSpec((j, k), dtype="float32", role="input"))
+    w_proj = input_tensor("w_proj", TensorSpec((k, j2), dtype="float32", role="input"))
+    w_eff = einsum("jk,kl->jl", w_raw, w_proj)
+    y_dyn = einsum("ij,jl->il", x, w_eff)
+    prog = Program({"y": y_dyn})
+    rng = np.random.default_rng(13)
+    wr_val = rng.normal(size=(8, 5)).astype(np.float32)
+    wp_val = rng.normal(size=(5, 8)).astype(np.float32)
+    weights = {"w_raw": wr_val, "w_proj": wp_val}
+    dyn_axes = {"x": {0: "N"}}
+
+    bundle_auto = compile_dynamic_program(
+        prog,
+        backend="cpu",
+        dynamic_axes=dyn_axes,
+        symbol_order=("N",),
+        weight_feeds=weights,
+    )
+    auto_weight_names = {
+        entry["name"] for entry in bundle_auto.manifest["weights_bin"]["weights"]
+    }
+    assert "w_raw" not in auto_weight_names and "w_proj" not in auto_weight_names
+    assert any(name.startswith("w_folded_") for name in auto_weight_names)
+
+    bundle_optout = compile_dynamic_program(
+        prog,
+        backend="cpu",
+        dynamic_axes=dyn_axes,
+        symbol_order=("N",),
+        weight_feeds=weights,
+        fold_static_weights=False,
+    )
+    optout_weight_names = {
+        entry["name"] for entry in bundle_optout.manifest["weights_bin"]["weights"]
+    }
+    assert {"w_raw", "w_proj"} <= optout_weight_names
+
+    # export_program folds by default...
+    art_folded = export_program(
+        DynamicProgram(
+            prog, dynamic_axes=dyn_axes, symbol_order=("N",), weight_feeds=weights
+        ),
+        tmp_path / "exp_folded",
+        target="cpu",
+        emit_only=True,
+    )
+    folded_entries = {
+        entry["name"] for entry in art_folded.manifest["weights_bin"]["weights"]
+    }
+    assert "w_raw" not in folded_entries and "w_proj" not in folded_entries
+
+    # ...and preserves weights referenced by a companion sharing weights.bin.
+    comp_prog = Program({"c": einsum("ij,jk->ik", x, w_raw)})
+    art_comp = export_program(
+        DynamicProgram(
+            prog, dynamic_axes=dyn_axes, symbol_order=("N",), weight_feeds=weights
+        ),
+        tmp_path / "exp_comp",
+        target="cpu",
+        emit_only=True,
+        companions={
+            "aux": CompanionProgram(
+                DynamicProgram(
+                    comp_prog,
+                    dynamic_axes=dyn_axes,
+                    symbol_order=("N",),
+                    weight_feeds={"w_raw": wr_val},
+                ),
+                prefix="aux_",
+            )
+        },
+    )
+    comp_entries = {
+        entry["name"] for entry in art_comp.manifest["weights_bin"]["weights"]
+    }
+    assert "w_raw" in comp_entries

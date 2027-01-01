@@ -2735,7 +2735,7 @@ def linearize(
     allow_comparison_where: bool = False,
     allow_higher_order_where: bool = False,
     recognize_special_derivatives: bool = True,
-    guard_singularities: bool = False,
+    guard_singularities: bool | None = None,
     math_policy: typing.Any = None,
     math_domain: typing.Any = None,
 ) -> JVPProgram:
@@ -2753,8 +2753,12 @@ def linearize(
     composite special derivatives (such as LogSumExp, Softplus, Sigmoid, SiLU,
     LogAddExp, ``x * log(x)``, symmetric quadratic forms, and affine
     zero-second-derivative subgraphs) and emits overflow-free / simplified derivatives.
-    ``guard_singularities=True`` additionally activates removable-singularity
-    guards for ``sqrt(sum(x^2))``, ``sin(x) / x``, and ``(exp(x) - 1) / x``.
+    ``guard_singularities`` controls removable-singularity guards for
+    ``sqrt(sum(x^2))``, ``sin(x) / x``, and ``(exp(x) - 1) / x``; ``None``
+    (default) enables them automatically whenever ``allow_comparison_where`` or
+    ``allow_higher_order_where`` is ``True`` and leaves them off otherwise so
+    higher-order smooth AD never unexpectedly encounters comparison-derived
+    ``where`` nodes.
     ``allow_higher_order_where=True`` permits arbitrary-order differentiation
     through ``where`` selectors.
     """
@@ -2778,8 +2782,8 @@ def linearize(
         raise TypeError("allow_higher_order_where must be Boolean")
     if type(recognize_special_derivatives) is not bool:
         raise TypeError("recognize_special_derivatives must be Boolean")
-    if type(guard_singularities) is not bool:
-        raise TypeError("guard_singularities must be Boolean")
+    if guard_singularities is not None and type(guard_singularities) is not bool:
+        raise TypeError("guard_singularities must be Boolean or None")
     pre_math_report = None
     if math_policy is not None:
         from .math_ir import (
@@ -2802,6 +2806,9 @@ def linearize(
     if allow_higher_order_where:
         allow_external_mask_where = True
         allow_comparison_where = True
+    effective_guard_singularities = (
+        allow_comparison_where if guard_singularities is None else guard_singularities
+    )
     if any(node.spec.is_complex for node in program.live_nodes):
         jvp_complex = _linearize_complex(
             program,
@@ -2813,7 +2820,7 @@ def linearize(
             allow_comparison_where=allow_comparison_where,
             allow_higher_order_where=allow_higher_order_where,
             recognize_special_derivatives=recognize_special_derivatives,
-            guard_singularities=guard_singularities,
+            guard_singularities=effective_guard_singularities,
         )
         if math_policy is not None:
             from .math_ir import (
@@ -2859,7 +2866,9 @@ def linearize(
     selected_outputs = _select_names(program.outputs, outputs, "output")
     needed = _ancestors(selected_outputs.values())
     special_matches = (
-        _recognize_special(program, include_singularity_guards=guard_singularities)
+        _recognize_special(
+            program, include_singularity_guards=effective_guard_singularities
+        )
         if recognize_special_derivatives
         else {}
     )
@@ -3163,7 +3172,7 @@ def transpose_program(
     allow_comparison_where: bool = False,
     allow_higher_order_where: bool = False,
     recognize_special_derivatives: bool = True,
-    guard_singularities: bool = False,
+    guard_singularities: bool | None = None,
     math_policy: typing.Any = None,
     math_domain: typing.Any = None,
 ) -> VJPProgram:
@@ -3181,9 +3190,11 @@ def transpose_program(
     ``recognize_special_derivatives`` (default ``True``) automatically detects
     composite special derivatives (LogSumExp, Softplus, Sigmoid, SiLU,
     LogAddExp, ``x * log(x)``, symmetric quadratic forms, and affine
-    zero-second-derivative subgraphs). ``guard_singularities=True`` additionally
-    activates removable-singularity guards for ``sqrt(sum(x^2))``,
-    ``sin(x) / x``, and ``(exp(x) - 1) / x``. ``allow_higher_order_where=True``
+    zero-second-derivative subgraphs). ``guard_singularities`` controls
+    removable-singularity guards for ``sqrt(sum(x^2))``, ``sin(x) / x``, and
+    ``(exp(x) - 1) / x``; ``None`` (default) enables them automatically
+    whenever ``allow_comparison_where`` or ``allow_higher_order_where`` is
+    ``True`` and leaves them off otherwise. ``allow_higher_order_where=True``
     permits arbitrary-order differentiation through ``where`` selectors.
     """
     from .special_ad import (
@@ -3205,8 +3216,8 @@ def transpose_program(
         raise TypeError("allow_higher_order_where must be Boolean")
     if type(recognize_special_derivatives) is not bool:
         raise TypeError("recognize_special_derivatives must be Boolean")
-    if type(guard_singularities) is not bool:
-        raise TypeError("guard_singularities must be Boolean")
+    if guard_singularities is not None and type(guard_singularities) is not bool:
+        raise TypeError("guard_singularities must be Boolean or None")
     pre_math_report = None
     if math_policy is not None:
         from .math_ir import (
@@ -3229,6 +3240,9 @@ def transpose_program(
     if allow_higher_order_where:
         allow_external_mask_where = True
         allow_comparison_where = True
+    effective_guard_singularities = (
+        allow_comparison_where if guard_singularities is None else guard_singularities
+    )
     if any(node.spec.is_complex for node in program.live_nodes):
         vjp_complex = _transpose_complex(
             program,
@@ -3240,7 +3254,7 @@ def transpose_program(
             allow_comparison_where=allow_comparison_where,
             allow_higher_order_where=allow_higher_order_where,
             recognize_special_derivatives=recognize_special_derivatives,
-            guard_singularities=guard_singularities,
+            guard_singularities=effective_guard_singularities,
         )
         if math_policy is not None:
             from .math_ir import (
@@ -3288,7 +3302,9 @@ def transpose_program(
     )
     needed = _ancestors(selected_outputs.values())
     special_matches = (
-        _recognize_special(program, include_singularity_guards=guard_singularities)
+        _recognize_special(
+            program, include_singularity_guards=effective_guard_singularities
+        )
         if recognize_special_derivatives
         else {}
     )

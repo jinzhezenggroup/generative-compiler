@@ -158,7 +158,9 @@ graph and emit numerically stable, simplified closed-form derivatives
   - Normalized weights / partition-of-unity ``p / sum(p)`` :math:`\to` ``(bar - sum(w * bar)) / sum(p)`` (:ref:`SAD013 <rule-SAD013>`)
   - Symmetric quadratic form :math:`c\, x^T A x` :math:`\to` :math:`2c\, A x` (:ref:`SAD010 <rule-SAD010>`)
   - Polynomial degree / affine vanishing 2nd-derivative short-circuit (:ref:`SAD011 <rule-SAD011>`)
-- **Removable-singularity guards** (opt in via ``guard_singularities=True``):
+- **Removable-singularity guards** (auto-enabled when
+  ``allow_comparison_where=True`` or ``allow_higher_order_where=True``, or
+  explicitly controlled via ``guard_singularities=True`` / ``False``):
   - Euclidean norm ``sqrt(sum(x^2))`` at ``x = 0`` (:ref:`SAD005 <rule-SAD005>`)
   - ``sin(x) / x`` (sinc) through ``x = 0`` (:ref:`SAD007 <rule-SAD007>`)
   - ``(exp(x) - 1) / x`` through ``x = 0`` (:ref:`SAD008 <rule-SAD008>`)

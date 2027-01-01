@@ -325,6 +325,68 @@ def test_sad005_euclidean_norm_safe_at_zero() -> None:
     np.testing.assert_allclose(gx, xv / 5.0, rtol=1e-12)
 
 
+def test_guard_singularities_auto_policy_with_comparison_where() -> None:
+    """Default guard_singularities=None auto-enables with allow_comparison_where=True."""
+    x = _vec("x", 3)
+    norm = sqrt(reduce_sum(multiply(x, x), (0,)))
+    prog = Program({"norm": norm})
+
+    # 1. With allow_comparison_where=True and default guard_singularities=None,
+    #    SAD005 activates automatically for both reverse and forward AD.
+    vjp_auto = transpose_program(
+        prog, ("norm",), inputs=("x",), allow_comparison_where=True
+    ).program
+    jvp_auto = linearize(
+        prog, ("x",), outputs=("norm",), allow_comparison_where=True
+    ).program
+    assert any(nd.op == "where" for nd in vjp_auto.live_nodes)
+    assert any(nd.op == "where" for nd in jvp_auto.live_nodes)
+    z = np.zeros(3)
+    np.testing.assert_array_equal(
+        execute(vjp_auto, {"x": z, "bar_norm": np.array(1.0)}).outputs["bar_x"],
+        np.zeros(3),
+    )
+    assert (
+        float(
+            execute(jvp_auto, {"x": z, "d_x": np.array([1.0, 2.0, 3.0])}).outputs[
+                "d_norm"
+            ]
+        )
+        == 0.0
+    )
+
+    # 2. Explicit guard_singularities=False opts out even when allow_comparison_where=True.
+    vjp_optout = transpose_program(
+        prog,
+        ("norm",),
+        inputs=("x",),
+        allow_comparison_where=True,
+        guard_singularities=False,
+    ).program
+    assert not any(nd.op == "where" for nd in vjp_optout.live_nodes)
+
+    # 3. Under strict smooth AD (allow_comparison_where=False, default),
+    #    guard_singularities stays off so 2nd-order AD composes without
+    #    requiring allow_comparison_where=True.
+    vjp_smooth = transpose_program(prog, ("norm",), inputs=("x",)).program
+    assert not any(nd.op == "where" for nd in vjp_smooth.live_nodes)
+    hvp_smooth = linearize(vjp_smooth, ("x",), outputs=("bar_x",)).program
+    xv = np.array([3.0, 4.0, 0.0])
+    d2 = execute(
+        hvp_smooth,
+        {"x": xv, "bar_norm": np.array(1.0), "d_x": np.array([1.0, 0.0, 0.0])},
+    ).outputs["d_bar_x"]
+    # Hessian of ||x|| at (3, 4, 0) applied to (1, 0, 0): (I - uu^T)/5 @ e0 = (1 - 9/25, -12/25, 0)/5
+    np.testing.assert_allclose(d2, np.array([0.128, -0.096, 0.0]), rtol=1e-12)
+
+    from typing import Any, cast
+
+    with pytest.raises(TypeError, match="guard_singularities"):
+        linearize(prog, ("x",), guard_singularities=cast("Any", "yes"))
+    with pytest.raises(TypeError, match="guard_singularities"):
+        transpose_program(prog, ("norm",), guard_singularities=cast("Any", 1))
+
+
 def test_sad006_logaddexp_smooth_and_overflow_free() -> None:
     spec = TensorSpec(
         xp._generic_indices((3,)),

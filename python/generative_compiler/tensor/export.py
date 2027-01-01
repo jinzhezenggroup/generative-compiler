@@ -859,6 +859,7 @@ def export_program(
     bridge: AbiBridge | typing.Literal["auto"] | None = "auto",
     companions: Mapping[str, CompanionProgram] | None = None,
     manifest_metadata: Mapping[str, typing.Any] | None = None,
+    fold_static_weights: bool = True,
     emit_only: bool = False,
     cpu: CpuCompileOptions = _DEFAULT_CPU_OPTIONS,
     cuda: CudaCompileOptions = _DEFAULT_CUDA_OPTIONS,
@@ -940,6 +941,7 @@ def export_program(
         _canonicalize_transposed_batched_einsums,
         _fold_static_map_runtime_index_ops,
     )
+    from .optimize import fold_static_weight_subgraphs
     from .static_support import compact_static_linear_chains
 
     work_prog = dyn.program
@@ -949,6 +951,22 @@ def export_program(
         work_prog = _fold_static_map_runtime_index_ops(
             work_prog, weight_feeds=work_weights, dynamic_axes=work_dyn_axes
         )
+    if work_weights and fold_static_weights:
+        # Preserve any weight inputs referenced by companion programs that share
+        # weights.bin, as well as any dynamic-axis inputs.
+        companion_inputs: set[str] = set()
+        if companions:
+            for comp_spec in companions.values():
+                comp_dyn = coerce_dynamic_program(comp_spec.program)
+                for nd in comp_dyn.program.nodes:
+                    if nd.op == "input":
+                        companion_inputs.add(str(nd.attrs["name"]))
+        work_prog, work_weights = fold_static_weight_subgraphs(
+            work_prog,
+            work_weights,
+            exclude_names=frozenset(work_dyn_axes) | companion_inputs,
+        )
+    if work_dyn_axes:
         work_prog = compact_static_linear_chains(
             work_prog,
             dynamic_axes=work_dyn_axes,

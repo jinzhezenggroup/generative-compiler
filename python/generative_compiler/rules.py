@@ -935,7 +935,7 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         category="ALG",
         pass_name="fold_static_weight_subgraphs",
         semantics="algebraic",
-        default_policy="opt-in",
+        default_policy="backend-default",
         backends=("cpu", "cuda", "webgpu"),
         source="generative_compiler.tensor.optimize:fold_static_weight_subgraphs",
         summary="Precompute maximal subgraphs depending solely on static constants and model weights.",
@@ -967,8 +967,10 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "proj_table = input_tensor('w_folded_0', ...)"
         ),
         controls=(
-            "Invoked via ``generative_compiler.tensor.optimize.fold_static_weight_subgraphs(program, weight_feeds)`` "
-            "and automatically enabled during AOT bundle export."
+            "Enabled by default in ``compile_dynamic_program`` and "
+            "``export_program`` whenever ``weight_feeds`` is provided "
+            "(opt out via ``fold_static_weights=False``); also directly "
+            "callable via ``generative_compiler.tensor.optimize.fold_static_weight_subgraphs``."
         ),
         related=("OPT008", "MEM007"),
     ),
@@ -1356,7 +1358,10 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         safety_and_invariants=(
             "Opt-in memory schedule requiring ``stream_reductions=True`` before "
             "enabling ``streamed_gemm_reduction`` or ``shared_streamed_reductions``. "
-            "Exact arithmetic and finite checks are preserved."
+            "Because streaming virtualizes reduction-feeding contraction chains "
+            "(bypassing direct BLAS/cuBLAS GEMM dispatch on MLP-like graphs), "
+            "it stays opt-in for high-rank memory-bound workloads. Exact "
+            "arithmetic and finite checks are preserved."
         ),
         example_before="# Materialize full (B, M, N, K) tensor before reducing over K",
         example_after=(
@@ -1688,8 +1693,8 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
         category="MEM",
         pass_name="plan_cuda:inplace_donation",
         semantics="schedule",
-        default_policy="opt-in",
-        backends=("cuda",),
+        default_policy="backend-default",
+        backends=("cpu", "cuda"),
         source="generative_compiler.tensor.cuda_plan:plan_cuda",
         summary="Donate expired operand buffers in place to elementwise consumers in ``plan_cuda``.",
         what_it_does=(
@@ -1702,13 +1707,19 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "large tensors."
         ),
         safety_and_invariants=(
-            "Only donates compiler-owned internal buffers at their final read; "
-            "caller inputs, constants, and live multi-use buffers are never "
-            "overwritten."
+            "Only donates compiler-owned internal buffers at their final flat-"
+            "indexed read; caller inputs, constants, live multi-use buffers, "
+            "and non-flat view aliases (such as ``add(x, transpose(x))``) are "
+            "never overwritten. Incompatible with ``layouts=True`` (``MEM006``), "
+            "so raw ``BASELINE_SCHEDULE = TensorSchedule()`` leaves it off."
         ),
-        example_before="schedule = TensorSchedule(inplace_donation=False)",
-        example_after="schedule = TensorSchedule(views=True, fuse=True, inplace_donation=True)",
-        controls=("Opt in via ``TensorSchedule(inplace_donation=True)``."),
+        example_before="schedule = TensorSchedule(views=True, fuse=True, inplace_donation=False)",
+        example_after="schedule = DEFAULT_DYNAMIC_SCHEDULE  # views=True, fuse=True, direct_gemm=True, inplace_donation=True",
+        controls=(
+            "Enabled by default in ``DEFAULT_DYNAMIC_SCHEDULE`` (used by "
+            "``compile_dynamic_program``, ``export_program``, and native JIT); "
+            "explicitly toggle via ``TensorSchedule(inplace_donation=...)``."
+        ),
         related=("MEM001", "AFF007"),
     ),
     OptimizationRule(
@@ -2241,16 +2252,21 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "nonzero vectors."
         ),
         safety_and_invariants=(
-            "Opt-in via ``guard_singularities=True`` because it introduces "
-            "``where`` / comparison guards."
+            "Automatically enabled when ``allow_comparison_where=True`` or "
+            "``allow_higher_order_where=True`` (``guard_singularities=None``); "
+            "stays off under strict smooth AD (``allow_comparison_where=False``) "
+            "so higher-order differentiation never unexpectedly encounters "
+            "comparison-derived ``where`` nodes."
         ),
         example_before="r = sqrt(reduce_sum(x * x, (0,)))   # naive AD divides by 0 at x == 0",
         example_after=(
             "linearize(prog, ('x',), guard_singularities=True)\n"
-            "# Emits where(r > 0, x / where(r > 0, r, 1), 0)"
+            "# Or automatically active when allow_comparison_where=True"
         ),
         controls=(
-            "Enable with ``guard_singularities=True`` in ``linearize`` or "
+            "Auto-enabled when ``allow_comparison_where=True`` or "
+            "``allow_higher_order_where=True``; explicitly force on/off via "
+            "``guard_singularities=True`` / ``False`` in ``linearize`` or "
             "``transpose_program``."
         ),
         related=("SAD007", "SAD008"),
@@ -2306,8 +2322,10 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "through ``x = 0`` (``f'(0) = 0``, ``f''(0) = -1/3``) instead of NaN."
         ),
         safety_and_invariants=(
-            "Opt-in via ``guard_singularities=True``; uses a safe nonzero "
-            "denominator in the outer branch so eager evaluation never divides by zero."
+            "Auto-enabled when ``allow_comparison_where=True`` or "
+            "``allow_higher_order_where=True`` (``guard_singularities=None``); "
+            "uses a safe nonzero denominator in the outer branch so eager "
+            "evaluation never divides by zero."
         ),
         example_before="y = divide(sin(x), x)   # naive AD fails with 0 / 0 at x == 0",
         example_after=(
@@ -2315,7 +2333,9 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "# Smooth Taylor branch near 0 -> f'(0) = 0, f''(0) = -1/3"
         ),
         controls=(
-            "Enable with ``guard_singularities=True`` in ``linearize`` or "
+            "Auto-enabled when ``allow_comparison_where=True`` or "
+            "``allow_higher_order_where=True``; explicitly force on/off via "
+            "``guard_singularities=True`` / ``False`` in ``linearize`` or "
             "``transpose_program``."
         ),
         related=("SAD005", "SAD008"),
@@ -2340,8 +2360,9 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "through ``x = 0`` (``f'(0) = 1/2``, ``f''(0) = 1/3``) without cancellation."
         ),
         safety_and_invariants=(
-            "Opt-in via ``guard_singularities=True``; safe nonzero denominator "
-            "prevents eager division-by-zero traps."
+            "Auto-enabled when ``allow_comparison_where=True`` or "
+            "``allow_higher_order_where=True`` (``guard_singularities=None``); "
+            "safe nonzero denominator prevents eager division-by-zero traps."
         ),
         example_before="y = divide(add(exp(x), -1), x)   # naive AD fails at x == 0",
         example_after=(
@@ -2349,7 +2370,9 @@ OPTIMIZATION_RULES: tuple[OptimizationRule, ...] = (
             "# Smooth Taylor branch near 0 -> f'(0) = 1/2, f''(0) = 1/3"
         ),
         controls=(
-            "Enable with ``guard_singularities=True`` in ``linearize`` or "
+            "Auto-enabled when ``allow_comparison_where=True`` or "
+            "``allow_higher_order_where=True``; explicitly force on/off via "
+            "``guard_singularities=True`` / ``False`` in ``linearize`` or "
             "``transpose_program``."
         ),
         related=("SAD005", "SAD007"),

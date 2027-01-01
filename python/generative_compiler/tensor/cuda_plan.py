@@ -872,6 +872,9 @@ def _streaming_reduction_virtuals(
 
 
 BASELINE_SCHEDULE = TensorSchedule()
+DEFAULT_DYNAMIC_SCHEDULE = TensorSchedule(
+    views=True, fuse=True, direct_gemm=True, inplace_donation=True
+)
 NO_RESERVATIONS = Reservations()
 
 
