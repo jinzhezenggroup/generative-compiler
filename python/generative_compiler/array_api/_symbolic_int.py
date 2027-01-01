@@ -80,24 +80,15 @@ def _compute_sliced_shape(shape: tuple[int, ...], key: object) -> tuple[int, ...
 class _IntExprMixin:
     """Array-API dunder forwarding for lazy ``int64`` control-array views."""
 
-    if typing.TYPE_CHECKING:
-
-        @property
-        def dtype(self) -> str: ...
-
-        @property
-        def device(self) -> str: ...
-
-        @property
-        def shape(self) -> tuple[int, ...]: ...
-
     @property
     def ndim(self) -> int:
-        return len(self.shape)
+        shape = typing.cast("tuple[int, ...]", typing.cast("typing.Any", self).shape)
+        return len(shape)
 
     @property
     def size(self) -> int:
-        return math.prod(self.shape)
+        shape = typing.cast("tuple[int, ...]", typing.cast("typing.Any", self).shape)
+        return math.prod(shape)
 
     def _ns(self) -> ArrayApiTracer:
         return typing.cast(
