@@ -9,9 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import shutil
-import subprocess
 import typing
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +19,7 @@ from generative_compiler.tensor.cpu_resident_dynamic_emit import (
     pack_cpu_resident_dynamic_bundle,
 )
 from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
+from generative_compiler.tensor.wasm_compile import compile_wasm_cpp
 from generative_compiler.tensor.webgpu_emit import pack_webgpu_dynamic_bundle
 
 from .array_api_trace import TracedMlipProgram, build_hvp_program
@@ -1416,11 +1414,12 @@ def compile_mlip_wasm_bundle(
     out_dir: Path,
     *,
     model_id: str,
-    tensor_include_dir: Path,
+    tensor_include_dir: Path | None = None,
     eigen_include_dir: Path | None = None,
     emxx: str = "em++",
     compiler_cache: str | None = "ccache",
     opt_level: str = "-O3",
+    relaxed_simd: bool = False,
     threaded: bool = False,
     pthread_pool_size: int = 4,
     exported_functions: typing.Sequence[str] | None = None,
@@ -1428,126 +1427,44 @@ def compile_mlip_wasm_bundle(
 ) -> tuple[Path, Path]:
     """Compile generated dynamic MLIP C++17 source into an ES-module WASM32 SIMD bundle.
 
+    Thin MLIP wrapper around :func:`generative_compiler.tensor.wasm_compile.compile_wasm_cpp`.
     When ``threaded=True``, emits ``<model_id>_mt.mjs`` + ``<model_id>_mt.wasm``
     with Emscripten pthreads (``-pthread -sUSE_PTHREADS=1 -sSHARED_MEMORY=1``)
-    and ``GENERATIVEQC_CPU_RESIDENT_THREADS`` enabled so Eigen GEMMs and large
-    materialized TensorIR loops execute across the persistent worker thread pool.
+    and ``GENERATIVEQC_CPU_RESIDENT_THREADS`` enabled so Eigen/SIMD128 GEMMs and
+    large materialized TensorIR loops execute across the persistent worker pool.
     """
     base_stem = stem_override if stem_override is not None else model_id
-    stem = f"{base_stem}_mt" if threaded else base_stem
-    js_path = out_dir / f"{stem}.mjs"
-    wasm_path = out_dir / f"{stem}.wasm"
-
-    exported_fns = json.dumps(
-        list(exported_functions)
-        if exported_functions is not None
-        else [
-            "_malloc",
-            "_free",
-            "_mlip_create",
-            "_mlip_destroy",
-            "_mlip_weights_bytes",
-            "_mlip_load_weights",
-            "_mlip_rcut_angstrom",
-            "_mlip_supports_atomic_number",
-            "_mlip_thread_count",
-            "_mlip_eval",
-        ]
+    default_mlip_exports = (
+        "_malloc",
+        "_free",
+        "_mlip_create",
+        "_mlip_destroy",
+        "_mlip_weights_bytes",
+        "_mlip_load_weights",
+        "_mlip_rcut_angstrom",
+        "_mlip_supports_atomic_number",
+        "_mlip_thread_count",
+        "_mlip_eval",
     )
-    base_flags: list[str] = [
-        "-std=c++17",
-        opt_level,
-        "-msimd128",
-        "-fno-exceptions",
-        "-I",
-        str(tensor_include_dir),
-    ]
-    pool_n = max(1, min(16, int(pthread_pool_size))) if threaded else 1
-    if threaded:
-        base_flags.extend(
-            [
-                "-pthread",
-                "-DGENERATIVEQC_CPU_RESIDENT_THREADS",
-                # Spawn at most pool_n worker threads (+1 calling thread) so
-                # synchronous calls never oversubscribe Emscripten's pthread pool.
-                f"-DGENERATIVEQC_CPU_RESIDENT_MAX_THREADS={pool_n + 1}u",
-            ]
-        )
-    if eigen_include_dir is not None:
-        base_flags.extend(
-            [
-                "-DGENERATIVEQC_CPU_RESIDENT_USE_EIGEN",
-                "-DEIGEN_NO_DEBUG",
-                # Bound Eigen's alloca scratch so GEMM panels never overflow the
-                # WASM linear stack (explicitly sized to 1 MiB below).
-                "-DEIGEN_STACK_ALLOCATION_LIMIT=32768",
-                "-I",
-                str(eigen_include_dir),
-            ]
-        )
-    initial_mem = 67108864 if threaded else 33554432
-    # Keep WASM-MT at 2 GiB (cross-browser SharedArrayBuffer safety, including Safari)
-    # while allowing WASM-ST to grow up to 4 GiB wasm32 linear memory so very large
-    # molecules (200-400+ atoms) fall back seamlessly from WebGPU / WASM-MT to WASM-ST.
-    max_mem = 2147483648 if threaded else 4294967296
-    link_flags: list[str] = [
-        "-sMODULARIZE=1",
-        "-sEXPORT_ES6=1",
-        "-sALLOW_MEMORY_GROWTH=1",
-        f"-sINITIAL_MEMORY={initial_mem}",
-        f"-sMAXIMUM_MEMORY={max_mem}",
-        "-sSTACK_SIZE=1048576",
-        "-sENVIRONMENT=web,worker,node",
-        f"-sEXPORTED_FUNCTIONS={exported_fns}",
-        '-sEXPORTED_RUNTIME_METHODS=["HEAPU8","HEAP32","HEAPF64"]',
-    ]
-    if threaded:
-        link_flags.extend(
-            [
-                "-pthread",
-                "-sUSE_PTHREADS=1",
-                "-sSHARED_MEMORY=1",
-                f"-sPTHREAD_POOL_SIZE={pool_n}",
-            ]
-        )
-
-    env = dict(os.environ)
-    use_ccache = bool(compiler_cache and shutil.which(compiler_cache))
-    # Binaryen's wasm-opt -O2/-O3 exhibits superlinear compile time on very large
-    # single-function AOT graphs (e.g. 12-layer HARP E/F or analytic HVP > 2 MB C++).
-    # Splitting compilation (-c at full Clang -O3 -msimd128, cacheable by ccache) from
-    # linking (-O1, skipping quadratic wasm-opt while keeping full LLVM SIMD128 codegen)
-    # preserves Eigen GEMM throughput while cutting link time from tens of minutes to seconds.
-    large_aot = cpp_path.stat().st_size > 2_000_000
-    if large_aot:
-        obj_path = out_dir / f"{stem}.o"
-        compile_cmd: list[str] = (
-            [compiler_cache] if use_ccache and compiler_cache else []
-        )
-        compile_cmd.extend(
-            [emxx, *base_flags, "-c", str(cpp_path), "-o", str(obj_path)]
-        )
-        link_cmd = [
-            emxx,
-            "-O1",
-            "-msimd128",
-            str(obj_path),
-            "-o",
-            str(js_path),
-            *link_flags,
-        ]
-        try:
-            subprocess.run(compile_cmd, check=True, env=env)
-            subprocess.run(link_cmd, check=True, env=env)
-        finally:
-            obj_path.unlink(missing_ok=True)
-    else:
-        cmd: list[str] = [compiler_cache] if use_ccache and compiler_cache else []
-        cmd.extend([emxx, *base_flags, str(cpp_path), "-o", str(js_path), *link_flags])
-        subprocess.run(cmd, check=True, env=env)
-    if not wasm_path.is_file():
-        raise RuntimeError(f"Emscripten did not emit expected WASM binary {wasm_path}")
-    return wasm_path, js_path
+    return compile_wasm_cpp(
+        cpp_path,
+        out_dir,
+        stem=base_stem,
+        tensor_include_dir=tensor_include_dir,
+        eigen_include_dir=eigen_include_dir,
+        emxx=emxx,
+        compiler_cache=compiler_cache,
+        opt_level=opt_level,
+        simd=True,
+        relaxed_simd=relaxed_simd,
+        threaded=threaded,
+        pthread_pool_size=pthread_pool_size,
+        exported_functions=(
+            list(exported_functions)
+            if exported_functions is not None
+            else list(default_mlip_exports)
+        ),
+    )
 
 
 def export_traced_mlip_bundle(
@@ -1561,6 +1478,7 @@ def export_traced_mlip_bundle(
     shard_mb: int = 16,
     compile_wasm: bool = False,
     compile_wasm_mt: bool = False,
+    relaxed_simd: bool = False,
     pthread_pool_size: int = 4,
     export_webgpu: bool = False,
     export_hvp: bool = False,
@@ -1644,6 +1562,7 @@ def export_traced_mlip_bundle(
             eigen_include_dir=eigen_include_dir,
             emxx=emxx,
             compiler_cache=compiler_cache,
+            relaxed_simd=relaxed_simd,
             threaded=False,
         )
         wasm_bytes = wasm_path.read_bytes()
@@ -1669,6 +1588,7 @@ def export_traced_mlip_bundle(
             eigen_include_dir=eigen_include_dir,
             emxx=emxx,
             compiler_cache=compiler_cache,
+            relaxed_simd=relaxed_simd,
             threaded=True,
             pthread_pool_size=pthread_pool_size,
         )
@@ -1771,6 +1691,7 @@ def export_traced_mlip_bundle(
                 eigen_include_dir=eigen_include_dir,
                 emxx=emxx,
                 compiler_cache=compiler_cache,
+                relaxed_simd=relaxed_simd,
                 threaded=False,
             )
             hw_bytes = hvp_wasm_path.read_bytes()
@@ -1796,6 +1717,7 @@ def export_traced_mlip_bundle(
                 eigen_include_dir=eigen_include_dir,
                 emxx=emxx,
                 compiler_cache=compiler_cache,
+                relaxed_simd=relaxed_simd,
                 threaded=True,
                 pthread_pool_size=pthread_pool_size,
             )
