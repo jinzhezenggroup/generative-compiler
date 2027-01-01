@@ -816,7 +816,8 @@ def infer_dynamic_symbol_roles(
             ),
         )
         # Prefer literal "dst_idx" if it matches (best_src, int64); otherwise pick
-        # the highest-voted int64 index input for (best_src, best_dst).
+        # the highest-voted int64 index input for (best_src, best_dst), excluding
+        # "src_idx" which denotes an unsorted reverse/source scatter index.
         cand_maps = [
             (
                 cnt,
@@ -825,7 +826,9 @@ def infer_dynamic_symbol_roles(
                 m_s,
             )
             for (s_s, d_s, m_s), cnt in map_votes.items()
-            if s_s == best_src and d_s == best_dst
+            if s_s == best_src
+            and d_s == best_dst
+            and plan.steps[m_s].node.attrs.get("name") != "src_idx"
         ]
         dst_idx_step = max(cand_maps)[3] if cand_maps else None
         if dst_idx_step is None:
