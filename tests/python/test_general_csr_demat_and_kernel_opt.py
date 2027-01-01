@@ -2479,3 +2479,113 @@ def test_tile_cross_gemm_simt_strict_fp32_and_allowed_syms() -> None:
     # N-axis MLP is excluded by allowed_syms and stays on cuBLAS SGEMM.
     assert "tile_gemm2_simt_r1" not in src
     assert "cublasSgemm" in src or "cublasGemmEx" in src
+
+
+def test_tile_cross_gemm_external_load_cse_bf16_and_fp32() -> None:
+    """External dynamic tensor loads and virtual slices referenced multiple
+    times inside TileCrossGemm Phi are hoisted once per element in both
+    BF16 Tensor Core and strict FP32 SIMT kernels.
+    """
+    import re
+
+    rng = np.random.default_rng(129)
+    w1 = rng.standard_normal((32, 32)).astype(np.float32) * 0.1
+    w2 = rng.standard_normal((32, 32)).astype(np.float32) * 0.1
+
+    tr = ArrayApiTracer()
+    x = tr.register_input("x", (16, 32), dtype="float32")
+    aux = tr.register_input("aux", (16, 32), dtype="float32")
+    aux_wide = tr.register_input("aux_wide", (16, 64), dtype="float32")
+    w1_n = tr.register_input("w1", (32, 32), dtype="float32")
+    w2_n = tr.register_input("w2", (32, 32), dtype="float32")
+
+    z = tr.matmul(x, w1_n)
+    # Reference both `aux` and virtual slice `aux_wide[:, :32]` 3 times each in Phi.
+    s_lo = aux_wide[:, :32]
+    h = z * aux + aux * s_lo + (z + aux) * (s_lo * s_lo)
+    y = tr.matmul(h, w2_n).node
+
+    prog = Program({"y": y})
+    plan = plan_cuda(prog, TARGET_SM120, schedule=SCHED)
+    for prec, kpat in (
+        ("bf16", r"tp129_tile_gemm2_r0\("),
+        ("fp32", r"tp129_tile_gemm2_simt_r0\("),
+    ):
+        bundle = pack_cuda_resident_dynamic_bundle(
+            plan,
+            dynamic_axes={"x": {0: "E"}, "aux": {0: "E"}, "aux_wide": {0: "E"}},
+            symbol_order=("E",),
+            weight_feeds={"w1": w1, "w2": w2},
+            gemm_precision=prec,
+            prefix="tp129_",
+        )
+        src = bundle.cuda_source
+        m = re.search(kpat, src)
+        assert m is not None, f"missing fused kernel for {prec}"
+        end = src.find("\n}\n", m.start())
+        body = src[m.start() : end]
+        # `aux` must be hoisted into a single `ext_s*` register load, and
+        # `aux_wide[:, :32]` into a single `reg_s*` load (<=2 Phi __ldg total,
+        # not 6 repeated loads).
+        assert "const float ext_s" in body, f"missing hoisted ext_s load for {prec}"
+        # Exclude the X and W cooperative loads before GEMM 1.
+        stage2 = body[body.find("Stage 2:") :]
+        assert stage2.count("dyn_off_") <= 6
+        # Only 2 external dynamic inputs are read inside Phi (aux + aux_wide[:, :32]).
+        phi_loads = re.findall(r"__ldg\([^\n]*dyn_arena", stage2)
+        assert len(phi_loads) == 2, f"{prec} expected 2 CSE loads, got {len(phi_loads)}"
+
+
+def test_nodelocal_lane_cycle_knodew_and_virtual_slice_zpad_scatter() -> None:
+    """Exact warp lane-cycle cost model keeps narrow-dominated NodeLocal
+    regions at kNodeW=8, and virtual-slice-aware zero-pad scatter emits
+    vectorized float4 copies with zero div/mod.
+    """
+    from generative_compiler.tensor.ir import Index, scatter_add
+    from generative_compiler.tensor.types import IndexSpace
+
+    # 1) Narrow-dominated SMEM NodeLocal region (reduction + 10 width-4 ops + 1 width-32 op) -> kNodeW=8.
+    tr1 = ArrayApiTracer()
+    a4 = tr1.register_input("a4", (16, 4), dtype="float32")
+    v32 = tr1.register_input("v32", (16, 32), dtype="float32")
+    s = a4
+    for k in range(10):
+        s = tr1.sin(s + float(k + 1) * 0.1) + s * 0.5
+    r1 = tr1.sum(s * s, axis=-1, keepdims=True)
+    out_nl = (v32 * r1 + v32).node
+    plan1 = plan_cuda(Program({"out": out_nl}), TARGET_SM120, schedule=SCHED)
+    b1 = pack_cuda_resident_dynamic_bundle(
+        plan1,
+        dynamic_axes={"a4": {0: "E"}, "v32": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="fp32",
+        prefix="nlw8_",
+    )
+    assert "<8, 16>" in b1.cuda_source
+
+    # 2) Virtual slice -> zero-pad scatter ((E, 6, 32)[:, :2, :] -> (E, 3, 32)[:, 1:3, :]).
+    tr2 = ArrayApiTracer()
+    x_big = tr2.register_input("x_big", (16, 6, 32), dtype="float32")
+    x_sl = x_big[:, :2, :]
+    out_sc = scatter_add(
+        x_sl.node,
+        axis=1,
+        positions=(1, 2),
+        index=Index(
+            "c_out",
+            IndexSpace("c_out", x_big.node.spec.indices[1].space.kind, 3),
+        ),
+    )
+    plan2 = plan_cuda(Program({"out": out_sc}), TARGET_SM120, schedule=SCHED)
+    b2 = pack_cuda_resident_dynamic_bundle(
+        plan2,
+        dynamic_axes={"x_big": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="fp32",
+        prefix="vsz_",
+    )
+    src2 = b2.cuda_source
+    assert "float4 v_out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);" in src2
+    assert "blk_i * 192LL" in src2

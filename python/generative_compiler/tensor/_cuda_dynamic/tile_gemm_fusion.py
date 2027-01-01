@@ -1332,6 +1332,7 @@ def emit_tile_cross_gemm_kernel(
         skip_phi.add(cur_c)
 
     phi_tmp = [0]
+    pw_step_set = set(pw.steps)
 
     def _emit_phi_step(s_p: int) -> str:
         if s_p in lvars_phi:
@@ -1366,6 +1367,95 @@ def emit_tile_cross_gemm_kernel(
         phi_lines.append(f"    const {v_ty} {v_nm} = {val_p};")
         lvars_phi[s_p] = v_nm
         return v_nm
+
+    # CSE / hoist external dynamic tensor loads (and virtual slice views of
+    # external dynamic tensors) across ALL steps in pw.steps (including virtual
+    # fused arithmetic steps) so each unique (slot, col_expr) is loaded once
+    # per element instead of repeatedly inside compound AD expressions.
+    _seen_ext_loads: dict[tuple[typing.Any, ...], str] = {}
+    for s_p in pw.steps:
+        if s_p in skip_phi:
+            continue
+        for inp_s in plan.steps[s_p].inputs:
+            if inp_s in lvars_phi:
+                continue
+            if inp_s in pw_step_set:
+                if not plan.steps[inp_s].virtual:
+                    continue
+                cur_v = inp_s
+                slice_sig: list[typing.Any] = []
+                peel_ok = True
+                while plan.steps[cur_v].virtual:
+                    st_v = plan.steps[cur_v]
+                    if st_v.node.op == "slice" and len(st_v.inputs) == 1:
+                        slice_sig.append(("slice", tuple(st_v.node.attrs["ranges"])))
+                        cur_v = st_v.inputs[0]
+                    elif (
+                        st_v.node.op in ("reshape", "stop_gradient")
+                        and len(st_v.inputs) == 1
+                    ):
+                        cur_v = st_v.inputs[0]
+                    else:
+                        peel_ok = False
+                        break
+                if (
+                    peel_ok
+                    and cur_v not in pw_step_set
+                    and cur_v not in lvars_phi
+                    and cur_v in dyn_slot_id
+                    and plan.steps[inp_s].node.spec.dtype in ("float32", "bool")
+                ):
+                    w_iv = int(_sym_product(sym_shapes[inp_s]).factor)
+                    if w_iv in (1, phi_w):
+                        sig_k = ("v", cur_v, w_iv, tuple(slice_sig))
+                        if sig_k in _seen_ext_loads:
+                            lvars_phi[inp_s] = _seen_ext_loads[sig_k]
+                        else:
+                            v_nm = _emit_phi_step(inp_s)
+                            _seen_ext_loads[sig_k] = v_nm
+            elif inp_s in dyn_slot_id and plan.steps[inp_s].node.spec.dtype in (
+                "float32",
+                "bool",
+            ):
+                sh_e = sym_shapes[inp_s]
+                if (
+                    len(sh_e) >= 1
+                    and sh_e[0].sym == reg.sym_name
+                    and sh_e[0].factor == 1
+                    and all(d.is_static for d in sh_e[1:])
+                ):
+                    w_e = int(_sym_product(sh_e).factor)
+                    if w_e in (1, phi_w):
+                        sig_k = ("d", inp_s, w_e)
+                        if sig_k in _seen_ext_loads:
+                            lvars_phi[inp_s] = _seen_ext_loads[sig_k]
+                        else:
+                            sl_e = dyn_slot_id[inp_s]
+                            loc_e = "0u" if w_e == 1 else "col_c"
+                            v_ty = (
+                                "bool"
+                                if plan.steps[inp_s].node.spec.dtype == "bool"
+                                else "float"
+                            )
+                            if inp_s in fp16_dyn_steps:
+                                ld_e = (
+                                    f"{el_to_f}(__ldg(reinterpret_cast<const {el_ty}*>(dyn_arena + dyn_off_{sl_e})"
+                                    f" + static_cast<size_t>(node_i) * {w_e}ULL + ({loc_e})))"
+                                )
+                            elif v_ty == "bool":
+                                ld_e = (
+                                    f"(__ldg(reinterpret_cast<const uint8_t*>(dyn_arena + dyn_off_{sl_e})"
+                                    f" + static_cast<size_t>(node_i) * {w_e}ULL + ({loc_e})) != 0u)"
+                                )
+                            else:
+                                ld_e = (
+                                    f"__ldg(reinterpret_cast<const float*>(dyn_arena + dyn_off_{sl_e})"
+                                    f" + static_cast<size_t>(node_i) * {w_e}ULL + ({loc_e}))"
+                                )
+                            v_nm = f"ext_s{inp_s}"
+                            phi_lines.append(f"    const {v_ty} {v_nm} = {ld_e};")
+                            lvars_phi[inp_s] = v_nm
+                            _seen_ext_loads[sig_k] = v_nm
 
     for s_p in pw.steps:
         if s_p in skip_phi or plan.steps[s_p].virtual:
@@ -1920,6 +2010,7 @@ def emit_tile_cross_gemm_simt_kernel(
         skip_phi.add(cur_c)
 
     phi_tmp = [0]
+    pw_step_set_s = set(pw.steps)
 
     def _emit_phi_step(s_p: int) -> str:
         if s_p in lvars_phi:
@@ -1954,6 +2045,88 @@ def emit_tile_cross_gemm_simt_kernel(
         phi_lines.append(f"          const {v_ty} {v_nm} = {val_p};")
         lvars_phi[s_p] = v_nm
         return v_nm
+
+    # CSE / hoist external dynamic loads in strict FP32 SIMT Phi (including
+    # inputs of virtual fused arithmetic steps).
+    _seen_ext_loads_s: dict[tuple[typing.Any, ...], str] = {}
+    for s_p in pw.steps:
+        if s_p in skip_phi:
+            continue
+        for inp_s in plan.steps[s_p].inputs:
+            if inp_s in lvars_phi:
+                continue
+            if inp_s in pw_step_set_s:
+                if not plan.steps[inp_s].virtual:
+                    continue
+                cur_v = inp_s
+                slice_sig: list[typing.Any] = []
+                peel_ok = True
+                while plan.steps[cur_v].virtual:
+                    st_v = plan.steps[cur_v]
+                    if st_v.node.op == "slice" and len(st_v.inputs) == 1:
+                        slice_sig.append(("slice", tuple(st_v.node.attrs["ranges"])))
+                        cur_v = st_v.inputs[0]
+                    elif (
+                        st_v.node.op in ("reshape", "stop_gradient")
+                        and len(st_v.inputs) == 1
+                    ):
+                        cur_v = st_v.inputs[0]
+                    else:
+                        peel_ok = False
+                        break
+                if (
+                    peel_ok
+                    and cur_v not in pw_step_set_s
+                    and cur_v not in lvars_phi
+                    and cur_v in dyn_slot_id
+                    and plan.steps[inp_s].node.spec.dtype in ("float32", "bool")
+                ):
+                    w_iv = int(_sym_product(sym_shapes[inp_s]).factor)
+                    if w_iv in (1, phi_w):
+                        sig_k = ("v", cur_v, w_iv, tuple(slice_sig))
+                        if sig_k in _seen_ext_loads_s:
+                            lvars_phi[inp_s] = _seen_ext_loads_s[sig_k]
+                        else:
+                            v_nm = _emit_phi_step(inp_s)
+                            _seen_ext_loads_s[sig_k] = v_nm
+            elif inp_s in dyn_slot_id and plan.steps[inp_s].node.spec.dtype in (
+                "float32",
+                "bool",
+            ):
+                sh_e = sym_shapes[inp_s]
+                if (
+                    len(sh_e) >= 1
+                    and sh_e[0].sym == reg.sym_name
+                    and sh_e[0].factor == 1
+                    and all(d.is_static for d in sh_e[1:])
+                ):
+                    w_e = int(_sym_product(sh_e).factor)
+                    if w_e in (1, phi_w):
+                        sig_k = ("d", inp_s, w_e)
+                        if sig_k in _seen_ext_loads_s:
+                            lvars_phi[inp_s] = _seen_ext_loads_s[sig_k]
+                        else:
+                            sl_e = dyn_slot_id[inp_s]
+                            loc_e = "0u" if w_e == 1 else "col_c"
+                            v_ty = (
+                                "bool"
+                                if plan.steps[inp_s].node.spec.dtype == "bool"
+                                else "float"
+                            )
+                            if v_ty == "bool":
+                                ld_e = (
+                                    f"(__ldg(reinterpret_cast<const uint8_t*>(dyn_arena + dyn_off_{sl_e})"
+                                    f" + static_cast<size_t>(node_i) * {w_e}ULL + ({loc_e})) != 0u)"
+                                )
+                            else:
+                                ld_e = (
+                                    f"__ldg(reinterpret_cast<const float*>(dyn_arena + dyn_off_{sl_e})"
+                                    f" + static_cast<size_t>(node_i) * {w_e}ULL + ({loc_e}))"
+                                )
+                            v_nm = f"ext_s{inp_s}"
+                            phi_lines.append(f"          const {v_ty} {v_nm} = {ld_e};")
+                            lvars_phi[inp_s] = v_nm
+                            _seen_ext_loads_s[sig_k] = v_nm
 
     for s_p in pw.steps:
         if s_p in skip_phi or plan.steps[s_p].virtual:
