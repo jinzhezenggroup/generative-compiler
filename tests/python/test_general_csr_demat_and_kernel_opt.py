@@ -1247,8 +1247,10 @@ def test_tile_cross_gemm_fusion_fwd_bwd_and_mutable_weights() -> None:
     # Zero cuBLAS GEMM calls left (forward + backward 2-layer MLPs fused; dw2 uses dynk_gemm_tn_wmma).
     assert "cublasGemmEx(" not in src
 
-    # Roofline guard: when BOTH Z and H escape to external consumers, forward fusion
-    # saves zero HBM writes and is rejected (backward r0 still fuses cleanly).
+    # Dual-save TileCrossGemm: when BOTH Z and H escape to external consumers
+    # (common in 2nd-order training) with pure unary activation (`not dyn_ext_ins`),
+    # forward fusion still eliminates the separate activation kernel and the HBM
+    # read of H into GEMM2 (both r0 and r1 fuse cleanly).
     prog_both = Program({"y": y.node, "z_out": z.node, "dx": dx, "dw2": dw2.node})
     plan_both = plan_cuda(prog_both, TARGET_SM120, schedule=SCHED)
     bundle_both = pack_cuda_resident_dynamic_bundle(
@@ -1260,7 +1262,7 @@ def test_tile_cross_gemm_fusion_fwd_bwd_and_mutable_weights() -> None:
         prefix="ttgb_",
     )
     assert "ttgb_tile_gemm2_r0<" in bundle_both.cuda_source
-    assert "ttgb_tile_gemm2_r1<" not in bundle_both.cuda_source
+    assert "ttgb_tile_gemm2_r1<" in bundle_both.cuda_source
 
 
 def test_tile_cross_gemm_gated_split_and_concat_coalesced_stores() -> None:
