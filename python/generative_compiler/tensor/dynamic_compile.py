@@ -26,18 +26,12 @@ from generative_compiler.common.cuda_target import (
 )
 
 from . import ir as tensor_ir
-from .contracts import (
-    DynamicBackendName,
-    GemmPrecisionMode,
-    WeightStorageDtype,
-)
 from .cpu_resident_dynamic_emit import pack_cpu_resident_dynamic_bundle
 from .cuda_plan import TensorSchedule, plan_cuda
 from .cuda_resident_dynamic_emit import (
     CudaResidentDynamicBundle,
     pack_cuda_resident_dynamic_bundle,
 )
-from .dynamic_symbolic import DynamicAxisSpec
 from .optimize import optimize
 from .program import Program
 from .static_support import compact_static_linear_chains
@@ -46,8 +40,14 @@ from .webgpu_emit import pack_webgpu_dynamic_bundle
 if typing.TYPE_CHECKING:
     from pathlib import Path
 
+    from .contracts import (
+        DynamicBackendName,
+        GemmPrecisionMode,
+        WeightStorageDtype,
+    )
     from .cpu_resident_emit import CpuResidentBundle
     from .cuda_workspace_budget import BudgetedDynamicCudaBundle
+    from .dynamic_symbolic import DynamicAxisSpec
     from .webgpu_emit import WebGpuDynamicBundle
 
 DEFAULT_DYNAMIC_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=True)

@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 from fractions import Fraction
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -36,6 +36,9 @@ from generative_compiler.tensor import (
     vjp,
 )
 from generative_compiler.tensor.scalar_cpp import measure_peak_live_vars
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _compile_so(

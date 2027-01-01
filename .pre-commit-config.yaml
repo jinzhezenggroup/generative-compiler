@@ -9,6 +9,8 @@ repos:
       - id: check-json
       - id: check-added-large-files
         args: ["--maxkb=1024", "--enforce-all"]
+        # Pre-existing monolithic CUDA emitter exceeds 1024 KB; keep the cap for all other files.
+        exclude: ^python/generative_compiler/tensor/cuda_resident_dynamic_emit\.py$
       - id: check-merge-conflict
       - id: check-symlinks
       - id: check-toml
@@ -32,9 +34,9 @@ repos:
         pass_filenames: false
         always_run: true
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.11.8
+    rev: v0.17.8
     hooks:
-      - id: ruff
+      - id: ruff-check
         args: ["--fix"]
         types_or: [python, pyi]
       - id: ruff-format

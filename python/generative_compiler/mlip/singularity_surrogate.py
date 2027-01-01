@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import math
 import typing
-from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -65,6 +64,11 @@ from .optimizations import (
     fit_certified_hermite_1d_table,
     fit_certified_rational_1d,
 )
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from generative_compiler.tensor.ir import Node
 
 SurrogateStrategy = typing.Literal[
     "r2_smem_hermite", "r2_rational_reg", "r_smem_hermite"
@@ -360,7 +364,7 @@ class CertifiedSingularitySurrogate:
             ),
         )
 
-        def _const_e(val: float):
+        def _const_e(val: float) -> Node:
             # Use exact binary Fraction(float(val)) so tiny rational coefficients
             # (e.g. ~1e-13) and guard epsilons (1e-24) are never truncated to 0.
             c0 = constant(
@@ -369,7 +373,7 @@ class CertifiedSingularitySurrogate:
             )
             return broadcast(c0, (e_idx,), axes=())
 
-        def _inv_r_pow(inv_r_node, order: int):
+        def _inv_r_pow(inv_r_node: Node, order: int) -> Node:
             acc = inv_r_node
             for _ in range(order - 1):
                 acc = multiply(acc, inv_r_node)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from time import perf_counter
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -20,6 +21,10 @@ from generative_compiler.tensor import (
 )
 from generative_compiler.tensor import ir as tensor_ir
 from generative_compiler.tensor.native_jit import compile_and_load
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
 
 def _inp(
@@ -858,7 +863,14 @@ def test_torch_fx_lowered_separable_program_parity() -> None:
     b1_t = torch.randn(hidden, dtype=torch.float64) * 0.1
     w2_t = torch.randn(hidden, 1, dtype=torch.float64) * 0.3
 
-    def pot(r, i_idx, j_idx, p_w1, p_b1, p_w2):
+    def pot(
+        r: torch.Tensor,
+        i_idx: torch.Tensor,
+        j_idx: torch.Tensor,
+        p_w1: torch.Tensor,
+        p_b1: torch.Tensor,
+        p_w2: torch.Tensor,
+    ) -> torch.Tensor:
         dr = r[j_idx] - r[i_idx]
         h = torch.tanh(dr @ p_w1 + p_b1)
         return (h @ p_w2).sum()
@@ -922,7 +934,9 @@ def test_torch_fx_lowered_separable_program_parity() -> None:
     )
 
 
-def test_native_cpu_jit_comparison_against_tuned_coordinate_blocking(tmp_path) -> None:
+def test_native_cpu_jit_comparison_against_tuned_coordinate_blocking(
+    tmp_path: Path,
+) -> None:
     """Compare native CPU JIT displacement blocks vs tuned coordinate blocking at equal
     FP64 precision, checking parity, diagnostics, memory accounting, and latency."""
     rng = np.random.default_rng(2026)
@@ -1063,7 +1077,9 @@ def test_native_cpu_jit_comparison_against_tuned_coordinate_blocking(tmp_path) -
         assert compile_local_s > 0 and compile_coord_s > 0
         assert pack_local_s >= 0 and pack_coord_s >= 0
 
-        def _eval_calls(runner, calls):
+        def _eval_calls(
+            runner: Any, calls: Sequence[Mapping[str, np.ndarray]]
+        ) -> float:
             total = 0.0
             for fd in calls:
                 out = runner.run(fd)

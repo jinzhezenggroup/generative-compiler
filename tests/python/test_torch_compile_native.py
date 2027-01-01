@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -20,6 +20,9 @@ from generative_compiler.tensor import (
     reduce_sum,
     sin,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 torch = pytest.importorskip("torch")
 
@@ -166,7 +169,7 @@ def test_compile_jax_function_native_cpu(tmp_path: Path) -> None:
     jnp = pytest.importorskip("jax.numpy")
     from generative_compiler.jax_jaxpr import compile_jax_function
 
-    def jax_fn(x, w):
+    def jax_fn(x: Any, w: Any) -> tuple[Any, Any]:
         h = jnp.tanh(x @ w)
         return h, jnp.sum(h * h, axis=-1)
 
@@ -324,7 +327,7 @@ def test_torch_compile_symint_dynamic_shapes_and_grad(
         cache_dir=str(tmp_path),
     )
 
-    def counting_backend(gm, example_inputs):
+    def counting_backend(gm: Any, example_inputs: Any) -> Any:
         compile_calls[0] += 1
         return inner_backend(gm, example_inputs)
 

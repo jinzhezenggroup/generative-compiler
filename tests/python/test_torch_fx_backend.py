@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 from generative_compiler.mlip.array_api_trace import ArrayApiTracer
 from generative_compiler.tensor import Program, execute, optimize
 from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_dynamic_k_gemm_and_dynamic_reduce_cuda_codegen() -> None:
@@ -101,7 +106,14 @@ def test_torch_fx_higher_order_ad_parity() -> None:
     b1 = torch.randn(8, dtype=torch.float64) * 0.1
     w2 = torch.randn(8, 1, dtype=torch.float64) * 0.3
 
-    def toy_pot(coord, dst_idx, src_idx, p_w1, p_b1, p_w2):
+    def toy_pot(
+        coord: torch.Tensor,
+        dst_idx: torch.Tensor,
+        src_idx: torch.Tensor,
+        p_w1: torch.Tensor,
+        p_b1: torch.Tensor,
+        p_w2: torch.Tensor,
+    ) -> torch.Tensor:
         diff = coord[src_idx] - coord[dst_idx]
         h = torch.tanh(diff @ p_w1 + p_b1)
         return (h @ p_w2).sum()
@@ -274,7 +286,7 @@ def test_torch_compile_backend_entry_point_and_options() -> None:
     torch = pytest.importorskip("torch")
     from generative_compiler.torch_fx import torch_compile_backend
 
-    def fn(x, y):
+    def fn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         return torch.sin(x) + x * y
 
     x = torch.randn(4, 3, dtype=torch.float64)
@@ -349,7 +361,9 @@ def test_batched_directional_training_accumulation_and_execution_path() -> None:
     b1 = torch.randn(hidden, dtype=torch.float64, requires_grad=True)
     w2 = torch.randn(hidden, 1, dtype=torch.float64, requires_grad=True)
 
-    def energy_fn(r, w1_, b1_, w2_):
+    def energy_fn(
+        r: torch.Tensor, w1_: torch.Tensor, b1_: torch.Tensor, w2_: torch.Tensor
+    ) -> torch.Tensor:
         dr = r[dst_idx] - r[src_idx]
         r2 = (dr * dr).sum(dim=-1, keepdim=True)
         h = torch.tanh(r2 @ w1_ + b1_)
@@ -769,7 +783,7 @@ def test_lower_fx_requires_grad_and_static_int_metadata() -> None:
     # with exact energy/force parity, while rejecting .item() on dynamic graph inputs.
     def mace_like_edge(
         ev: torch.Tensor, di: torch.Tensor, si: torch.Tensor, dt: torch.Tensor
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         ev.requires_grad_(True)
         r2 = (ev * ev).sum(dim=-1)
         ea = torch.zeros(dt.shape[0], dtype=ev.dtype).index_add(0, di, r2)
@@ -810,7 +824,7 @@ def test_lower_fx_requires_grad_and_static_int_metadata() -> None:
 
     def bad_dynamic_dt_item(
         ev: torch.Tensor, di: torch.Tensor, si: torch.Tensor, dt: torch.Tensor
-    ):
+    ) -> torch.Tensor:
         n_h = (dt == 0).sum().item()
         return (ev * ev).sum() + float(n_h)
 
@@ -901,7 +915,7 @@ def test_lower_fx_requires_grad_and_static_int_metadata() -> None:
 
 
 def test_int64_views_edge_cases_dynamic_symdim_and_native_cpu_dtype(
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     """Verify INT64_VIEWS edge cases: empty start>stop slice, chained reshaped gather,
     dynamic SymDim propagation through edge_index views & composed scatter_add, and

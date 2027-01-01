@@ -12,7 +12,7 @@ Covers:
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from generative_compiler.mlip import (
@@ -52,6 +52,15 @@ from generative_compiler.tensor import (
     transpose_program,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    import pytest
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.tensor import Node
+
 
 def _trace_silu_residual_mlp(
     d_in: int,
@@ -60,7 +69,7 @@ def _trace_silu_residual_mlp(
     n_trace: int = 16,
     seed: int = 17,
     clip_bound: float | None = None,
-):
+) -> TracedMlipProgram:
     """Build a multi-layer SiLU residual MLP + scalar head for dynamic CUDA lowering."""
     rng = np.random.default_rng(seed)
     tr = ArrayApiTracer(weight_min_elements=1)
@@ -290,8 +299,8 @@ def test_shared_edge_geometry_program_reuse_and_grad_parity() -> None:
     u_layers = [rng.normal(size=(3, d_dim)) * 0.2 for _ in range(n_layers)]
     w_out_np = rng.normal(size=(d_dim,)) * 0.3
 
-    def _make_layer(l_idx: int):
-        def _layer(h, geom: SharedEdgeGeometry, _idx: int):
+    def _make_layer(l_idx: int) -> Callable[[Node, SharedEdgeGeometry, int], Node]:
+        def _layer(h: Node, geom: SharedEdgeGeometry, _idx: int) -> Node:
             n_i, d_i = h.spec.indices
             f_i = Index("f", d_i.space)
             e_i = geom.r.spec.indices[0]
@@ -317,7 +326,7 @@ def test_shared_edge_geometry_program_reuse_and_grad_parity() -> None:
 
         return _layer
 
-    def _readout(h, _geom: SharedEdgeGeometry):
+    def _readout(h: Node, _geom: SharedEdgeGeometry) -> Node:
         _, d_i = h.spec.indices
         wo = input_tensor("W_out", TensorSpec((d_i,), dtype="float64", role="input"))
         return reduce_sum(einsum("nd,d->n", h, wo), (0,))
@@ -720,7 +729,7 @@ def test_dpa4c_half_list_symmetry_codegen() -> None:
 
     c0 = 8
 
-    def _rad_fn(tr: ArrayApiTracer, r_1d):
+    def _rad_fn(tr: ArrayApiTracer, r_1d: SymbolicArray) -> SymbolicArray:
         n = int(r_1d.shape[0])
         s = tr.maximum(tr.subtract(1.0, tr.divide(r_1d, 3.5)), 0.0)
         env = tr.multiply(tr.multiply(s, s), s)
@@ -744,7 +753,7 @@ def test_dpa4c_half_list_symmetry_codegen() -> None:
     w1 = rng.normal(0.0, 0.1, size=(out_w, 32)).astype(np.float32)
     w2 = rng.normal(0.0, 0.1, size=(32, 1)).astype(np.float32)
 
-    def _dpa4c_fn(graph: EdgeGraphInputs):
+    def _dpa4c_fn(graph: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         xp = graph.xp
         ev = graph.edge_vec
         e_len = graph.n_edges
@@ -840,7 +849,9 @@ def test_dpa4c_half_list_symmetry_codegen() -> None:
     assert "csr_edge_bwd_half_kernel<1, false, false, true>" in bundle.cuda_source
 
 
-def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(monkeypatch) -> None:
+def test_strict_fp32_generalized_simt_and_3xfp16_tc_mlp_codegen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify strict-FP32 fused MLP supports H=240, D_IN=288>H, L<=6, and arch-aware 3xFP16 TC."""
     # 1. Classic DeePMD/DPA-4c shape (288 -> 240, L=3) with GQC_FP32_TC_MLP=0 (or sm_86):
     #    must emit generalized strict-FP32 SIMT fused MLP with zero cuBLAS GEMMs.
@@ -966,7 +977,7 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
 
     c0 = 8
 
-    def _rad_fn(tr: ArrayApiTracer, r_1d):
+    def _rad_fn(tr: ArrayApiTracer, r_1d: SymbolicArray) -> SymbolicArray:
         n = int(r_1d.shape[0])
         s = tr.maximum(tr.subtract(1.0, tr.divide(r_1d, 3.5)), 0.0)
         env = tr.multiply(tr.multiply(s, s), s)
@@ -986,7 +997,7 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
     w1 = rng.normal(0.0, 0.1, size=(out_w, 64)).astype(np.float32)
     w2 = rng.normal(0.0, 0.1, size=(64, 1)).astype(np.float32)
 
-    def _dpa4c_fn(graph: EdgeGraphInputs):
+    def _dpa4c_fn(graph: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         xp = graph.xp
         ev = graph.edge_vec
         e_len = graph.n_edges
@@ -1095,7 +1106,7 @@ def test_cell_auto_native_half_csr_bridge_codegen() -> None:
     assert "ge.is_half_list == eff_half_list" in bridge
 
 
-def test_clipped_silu_fused_mlp_matching(monkeypatch) -> None:
+def test_clipped_silu_fused_mlp_matching(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify overflow-clamped SiLU (clip(z, -80, 80)) fuses while tight clamps stay unfused."""
     monkeypatch.delenv("GQC_FP32_TC_MLP", raising=False)
 
@@ -1139,7 +1150,9 @@ def test_clipped_silu_fused_mlp_matching(monkeypatch) -> None:
     assert bundle_tight.manifest["cublas_gemm_count"] > 0
 
 
-def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
+def test_dpa4c_fp32_hardware_ceiling_optimizations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify DPA-4c strict-FP32 ceiling optimizations across MLP, Edge, and NodeLocal."""
     import math
     import re
@@ -1207,7 +1220,9 @@ def test_dpa4c_fp32_hardware_ceiling_optimizations(monkeypatch) -> None:
     w_b = rng.normal(0.0, 0.1, size=(3 * c0, 8)).astype(np.float32)
     w_out = rng.normal(0.0, 0.1, size=(10, 1)).astype(np.float32)
 
-    def _dpa4c_sliced_fn(graph: EdgeGraphInputs):
+    def _dpa4c_sliced_fn(
+        graph: EdgeGraphInputs,
+    ) -> tuple[SymbolicArray, SymbolicArray]:
         xp = graph.xp
         ev = graph.edge_vec
         e_len = graph.n_edges

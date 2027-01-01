@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -49,6 +50,9 @@ from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
 from generative_compiler.tensor.dynamic_symbolic import propagate_symbolic_shapes
 from generative_compiler.tensor.webgpu_emit import emit_webgpu_dynamic_bundle
 
+if TYPE_CHECKING:
+    from generative_compiler.tensor import WebGPUBatchChunkPlan
+
 TARGET = cuda_target_info("sm_80")
 NO_FUSE_SCHED = TensorSchedule(views=False, fuse=False, direct_gemm=False)
 GEMM_SCHED = TensorSchedule(views=True, fuse=True, direct_gemm=True)
@@ -82,7 +86,7 @@ def _mlp_reduce_program(in_f: int = 16, out_f: int = 8, trace_rows: int = 4) -> 
     return Program({"act": act, "row_sum": row_sum})
 
 
-def _assert_all_chunk_limits(plan) -> None:
+def _assert_all_chunk_limits(plan: WebGPUBatchChunkPlan) -> None:
     lim = plan.limits
     for ch in plan.chunks:
         assert ch.work_arena_bytes <= lim.max_storage_buffer_binding_size

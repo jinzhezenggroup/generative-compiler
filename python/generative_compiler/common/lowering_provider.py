@@ -27,6 +27,9 @@ from .provenance import canonical_hash
 from .resources import checked_bytes
 from .specialization import TargetCapabilities
 
+if typing.TYPE_CHECKING:
+    from collections.abc import Sequence
+
 LOWERING_REQUEST_SCHEMA = "generativeqc.compiler.lowering-request.v1"
 LOWERING_PROVIDER_SCHEMA = "generativeqc.compiler.lowering-provider.v1"
 LOWERING_CANDIDATE_SCHEMA = "generativeqc.compiler.lowering-candidate.v1"
@@ -363,7 +366,9 @@ class LoweringCandidate(_TypedRecord):
             original = self.request.operands
             layouts = self.execution.layouts
 
-            def logical(rows):
+            def logical(
+                rows: Sequence[OperandLayout],
+            ) -> list[tuple[object, ...]]:
                 return [
                     (
                         row.operand,

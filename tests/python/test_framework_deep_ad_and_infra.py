@@ -20,7 +20,6 @@ import math
 import typing
 from dataclasses import replace
 from fractions import Fraction
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -146,6 +145,9 @@ from generative_compiler.tensor.ordered_history_gram import (
     emit_history_window,
 )
 from generative_compiler.tensor.weighted_gram import canonical_regions
+
+if typing.TYPE_CHECKING:
+    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # 1. autodiff.py & ad_program.py deep AD rules (reference + symbolic)
@@ -820,7 +822,7 @@ def test_checked_contraction_native_lowering_and_cuda_providers() -> None:
     with pytest.raises(TypeError):
         resolved_lowering_candidates("not_a_plan")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        bind_reduction_lowering(plan_r, red_idx, typing.cast(LoweringBinding, "bad"))
+        bind_reduction_lowering(plan_r, red_idx, typing.cast("LoweringBinding", "bad"))
 
 
 # ---------------------------------------------------------------------------

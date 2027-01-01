@@ -47,7 +47,6 @@ cleanly to block-batched coordinate-space directional second-order AD.
 from __future__ import annotations
 
 import typing
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from math import prod
@@ -62,6 +61,9 @@ from .materialization import materialization_footprint
 from .optimize import optimize
 from .program import Program
 from .types import Index, TensorSpec
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 # Pure elementwise floating-point unary primitives that preserve edge-axis
 # locality.  Non-linear primitives in this set are rejected once the edge axis

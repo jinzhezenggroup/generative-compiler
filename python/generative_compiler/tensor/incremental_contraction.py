@@ -41,6 +41,7 @@ are NumPy-free; NumPy is imported lazily only inside runtime execution helpers.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import string
 import typing
@@ -1989,10 +1990,8 @@ class IncrementalContractionSession:
         self.close()
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
     def _validate_dense_input(self, name: str, value: typing.Any) -> np.ndarray:
         import numpy as np  # noqa: TID251

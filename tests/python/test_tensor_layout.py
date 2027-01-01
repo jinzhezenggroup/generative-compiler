@@ -1,5 +1,7 @@
 """Dense layout proofs and producer/consumer planning without a CUDA runtime."""
 
+from __future__ import annotations
+
 import typing
 from dataclasses import replace
 from itertools import permutations
@@ -30,6 +32,9 @@ from generative_compiler.tensor.cuda_emit import emit_cuda
 from generative_compiler.tensor.cuda_gemm import gemm_contract
 from generative_compiler.tensor.cuda_layout import MAX_LAYOUT_TRIALS, conversion_bytes
 from generative_compiler.tensor.cuda_plan import ALIGNMENT, TensorSchedule, plan_cuda
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.tensor.cuda_plan import TensorPlan
 
 TARGET = cuda_target_info("sm_80")
 
@@ -373,7 +378,7 @@ def test_views_outputs_and_explicit_fallback_keep_their_contracts() -> None:
         TensorSchedule(layouts=1)
 
 
-def _assert_disjoint_live_allocations(plan) -> None:
+def _assert_disjoint_live_allocations(plan: TensorPlan) -> None:
     """Independently intersect lifetimes and byte ranges for every buffer pair."""
     for i, a in enumerate(plan.steps):
         if a.virtual or not a.node.spec.size:

@@ -11,6 +11,7 @@ loops.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import os
@@ -60,7 +61,7 @@ def _probe_nvcc_version(nvcc: str) -> tuple[int, int]:
         if cached is not None:
             return cached
     ver = (12, 0)
-    try:
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
         proc = subprocess.run(
             [nvcc, "--version"], capture_output=True, text=True, check=False, timeout=15
         )
@@ -69,8 +70,6 @@ def _probe_nvcc_version(nvcc: str) -> tuple[int, int]:
         m = re.search(r"release\s+(\d+)\.(\d+)", proc.stdout + proc.stderr)
         if m:
             ver = (int(m.group(1)), int(m.group(2)))
-    except Exception:
-        pass
     with _MEM_CACHE_LOCK:
         _NVCC_VER_CACHE[nvcc] = ver
     return ver
@@ -1844,7 +1843,7 @@ class CompiledDynamicProgram:
                     sym, fac = entry
                     dims.append(int(fac) if sym is None else int(fac) * sym_map[sym])
                 else:
-                    dims.append(int(typing.cast(typing.Any, entry)))
+                    dims.append(int(typing.cast("typing.Any", entry)))
             return tuple(dims)
         return self.output_specs[name][0]
 
@@ -2119,10 +2118,8 @@ class CompiledDynamicProgram:
                 self._ctx = None
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 def _compile_cuda_so(

@@ -20,8 +20,10 @@ concurrency.
 from __future__ import annotations
 
 import dataclasses
+from typing import TYPE_CHECKING
 
-from ...common.cuda_target import CudaTargetInfo
+if TYPE_CHECKING:
+    from ...common.cuda_target import CudaTargetInfo
 
 
 @dataclasses.dataclass(frozen=True)

@@ -86,7 +86,7 @@ def recognize_weighted_gram(program: Program, output: str) -> WeightedGram:
         raise ValueError("weighted Gram retained schedules require float64 IR")
     root = program.outputs[output]
 
-    def kinds(node):
+    def kinds(node: Node) -> tuple[str, ...]:
         return tuple(i.space.kind for i in node.spec.indices)
 
     if (

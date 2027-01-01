@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+from typing import TYPE_CHECKING
 
 import numpy as np
-import pytest
 from generative_compiler.tensor.cuda_dynamic_mlp_fusion import (
     FusedFp32MlpMatch,
     FusedMlpLayer,
@@ -13,6 +13,9 @@ from generative_compiler.tensor.cuda_dynamic_mlp_fusion import (
     select_fused_mlp_implementation,
 )
 from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def _dummy_mlp_match(

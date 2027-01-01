@@ -2876,10 +2876,13 @@ def _build_native_torch_callable(
                 )
 
             out_grads_orig: list[typing.Any] = [None] * ctx.n_orig_args
-            for idx, g in zip(diff_indices, grads, strict=True):
+            for idx, raw_g in zip(diff_indices, grads, strict=True):
                 orig = reconstructed[idx]
-                if isinstance(orig, torch.Tensor) and g.dtype != orig.dtype:
-                    g = g.to(dtype=orig.dtype)
+                g = (
+                    raw_g.to(dtype=orig.dtype)
+                    if isinstance(orig, torch.Tensor) and raw_g.dtype != orig.dtype
+                    else raw_g
+                )
                 out_grads_orig[t_positions[idx]] = g
             return tuple(out_grads_orig)
 

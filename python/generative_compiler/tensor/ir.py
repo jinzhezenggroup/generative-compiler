@@ -1895,7 +1895,7 @@ def conv_nd(
         if out_indices is not None
         else None
     )
-    spec = _infer("conv_nd", (x, w), attrs, typing.cast(TensorSpec, declared))
+    spec = _infer("conv_nd", (x, w), attrs, typing.cast("TensorSpec", declared))
     return Node("conv_nd", (x, w), spec, tuple(attrs.items()))
 
 
@@ -1928,7 +1928,9 @@ def conv_nd_transpose(
         if out_indices is not None
         else None
     )
-    spec = _infer("conv_nd_transpose", (y, w), attrs, typing.cast(TensorSpec, declared))
+    spec = _infer(
+        "conv_nd_transpose", (y, w), attrs, typing.cast("TensorSpec", declared)
+    )
     return Node("conv_nd_transpose", (y, w), spec, tuple(attrs.items()))
 
 

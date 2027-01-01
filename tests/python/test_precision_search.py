@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -38,6 +39,10 @@ from generative_compiler.tensor.native_dynamic_common import (
     validate_dynamic_precision_schedule,
 )
 
+if TYPE_CHECKING:
+    from generative_compiler.tensor import Node
+    from generative_compiler.tensor.precision_search import PrecisionSearchResult
+
 
 def _vec_input(
     name: str,
@@ -47,7 +52,7 @@ def _vec_input(
     role: str = "input",
     differentiable: bool = True,
     space_name: str | None = None,
-):
+) -> Node:
     sp = IndexSpace(space_name or f"sp_{name}", "batch", size)
     return input_tensor(
         name,
@@ -60,7 +65,9 @@ def _vec_input(
     )
 
 
-def _find_region_for_node(result, program: Program, node) -> str:
+def _find_region_for_node(
+    result: PrecisionSearchResult, program: Program, node: Node
+) -> str:
     node_name = program.debug_names[node]
     for reg in result.regions:
         if node_name in reg.node_names:
@@ -1144,7 +1151,9 @@ def test_regression_derived_observable_closure_and_opaque_cache_invalidation() -
     assert r2.region_tiers[mul_rid] in ("fp32", "fp64")
 
     # functools.partial binding difference also changes digest.
-    def _scale_fn(obs, feeds, factor: float = 1.0):
+    def _scale_fn(
+        obs: dict[str, Any], feeds: dict[str, Any], factor: float = 1.0
+    ) -> np.ndarray:
         return factor * np.asarray(obs["out"], dtype=np.float64)
 
     p1 = DerivedObservable("p", functools.partial(_scale_fn, factor=1.0))

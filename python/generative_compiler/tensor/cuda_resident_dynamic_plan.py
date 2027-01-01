@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import typing
 from dataclasses import dataclass
-from fractions import Fraction
 
 from generative_compiler.common.arena_pack import ArenaInterval, pack_arena_intervals
 
@@ -26,6 +25,9 @@ from .dynamic_symbolic import (
 )
 from .gemm_lowering import match_direct_gemm_axes
 from .rational_power import emit_rational_power_statements
+
+if typing.TYPE_CHECKING:
+    from fractions import Fraction
 
 
 @dataclass(frozen=True)

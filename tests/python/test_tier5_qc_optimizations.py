@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from generative_compiler.tensor import (
@@ -24,6 +24,9 @@ from generative_compiler.tensor import (
     screen_schwarz_shell_pairs,
     solve_implicit_scf_response,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_tier5_sp2_purification_and_scf_licm(tmp_path: Path) -> None:
@@ -205,7 +208,7 @@ def test_tier5_schwarz_df_fused_xc_and_implicit_scf_response(tmp_path: Path) -> 
     )
     assert imp.residual_norm < 1e-12
 
-    def _tot_e(th, av):
+    def _tot_e(th: np.ndarray, av: np.ndarray) -> float:
         ps = np.linalg.solve(np.eye(4) - av, th)
         return float(np.dot(ps, ps) + np.dot(th, ps))
 

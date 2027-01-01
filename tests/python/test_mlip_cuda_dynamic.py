@@ -10,6 +10,8 @@ from pathlib import Path
 if typing.TYPE_CHECKING:
     from fractions import Fraction
 
+    from generative_compiler.array_api.array import SymbolicArray
+
 import numpy as np
 from generative_compiler.common.cuda_target import cuda_target_info
 from generative_compiler.mlip.array_api_trace import (
@@ -1320,7 +1322,7 @@ def test_cuda_dynamic_e_axis_scalar_row_warp_tiled_store_and_remat() -> None:
     from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
     from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         assert g.src_idx is not None
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
@@ -1451,7 +1453,7 @@ def test_bss_single_channel_inline_edge_csr_fusion() -> None:
     a3 = 2.0 * (y0 - y1) + (d0 + d1)
     spl_np = np.ascontiguousarray(np.stack([a0, a1, a2, a3], axis=-1), dtype=np.float32)
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-24)
         inv_r = 1.0 / r
@@ -1533,7 +1535,7 @@ def test_bss_wide_m_inline_edge_csr_fusion() -> None:
     n_m = 64
     weights_np = np.linspace(0.1, 1.0, n_m, dtype=np.float32)
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-24)
         inv_r = 1.0 / r
@@ -1595,7 +1597,9 @@ def test_bss_wide_m_inline_edge_csr_fusion() -> None:
 
     # Regression guard: broadcast_m dacc_layout (from reducing acc over M) must NOT be
     # accepted by bss_inline_edge_csr (prevents OOB reads in bss_inline_bwd_csr).
-    def energy_fn_broadcast_m(g: EdgeGraphInputs):
+    def energy_fn_broadcast_m(
+        g: EdgeGraphInputs,
+    ) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-12))

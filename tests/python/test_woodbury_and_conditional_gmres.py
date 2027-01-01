@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -34,6 +34,10 @@ from generative_compiler.tensor.woodbury import (
     build_woodbury_solve_program,
     factor_woodbury_operator,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 
 def test_woodbury_spd_solve_and_factor_apply_parity() -> None:
@@ -187,10 +191,12 @@ def test_woodbury_solver_integrates_with_implicit_ad_zero_matvecs() -> None:
     wb = factor_woodbury_operator(d_val, u_val)
     matvec_calls = 0
 
-    def _counting_solver(matvec, rhs):
+    def _counting_solver(
+        matvec: Callable[[np.ndarray], np.ndarray], rhs: np.ndarray
+    ) -> np.ndarray:
         nonlocal matvec_calls
 
-        def _counted(v):
+        def _counted(v: np.ndarray) -> np.ndarray:
             nonlocal matvec_calls
             matvec_calls += 1
             return matvec(v)

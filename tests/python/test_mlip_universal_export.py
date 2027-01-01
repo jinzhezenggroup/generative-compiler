@@ -22,7 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -52,6 +52,13 @@ from generative_compiler.tensor.cuda_resident_dynamic_emit import (
     pack_cuda_resident_dynamic_bundle,
 )
 from generative_compiler.tensor.dynamic_compile import DEFAULT_DYNAMIC_SCHEDULE
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 CAP_DEVICE_EVAL = 1 << 0
 CAP_HOST_EVAL = 1 << 1
@@ -148,7 +155,9 @@ def _elf_needed_libs(so_path: Path) -> list[str]:
     return [line.strip().split()[0] for line in out.splitlines() if line.strip()]
 
 
-def _trace_weighted_mlp_mlip(edge_dtype: str = "float64"):
+def _trace_weighted_mlp_mlip(
+    edge_dtype: str = "float64",
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace a small edge-graph MLP with real external weights (exercises weights.bin sharing)."""
     rng = np.random.default_rng(123)
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
@@ -158,7 +167,7 @@ def _trace_weighted_mlp_mlip(edge_dtype: str = "float64"):
     b2 = np.array([0.02], dtype=np_dt)
     rcut = 5.0
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-12))

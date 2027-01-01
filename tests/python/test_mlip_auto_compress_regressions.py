@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -42,6 +43,12 @@ from generative_compiler.tensor import (
     reduce_sum,
 )
 from generative_compiler.tensor.native_jit import _find_nvcc, compile_and_load
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.tensor import Node
 
 
 def _detect_cuda_target() -> str | None:
@@ -526,7 +533,9 @@ def test_issue70_cuda_backend_verifies_recommended_precision(tmp_path: Path) -> 
             runner.close()
 
 
-def _make_issue71_radial_mlp(scale: float = 2.3, *, use_src_idx: bool = False):
+def _make_issue71_radial_mlp(
+    scale: float = 2.3, *, use_src_idx: bool = False
+) -> tuple[Callable[[EdgeGraphInputs], tuple[SymbolicArray, SymbolicArray]], float]:
     """Build a smooth 1D radial MLP MLIP that intentionally ignores ``dst_type``."""
     rcut = 5.0
     w1 = np.array([[0.8, -0.6, 0.5, -0.4]], dtype=np.float32)
@@ -534,7 +543,7 @@ def _make_issue71_radial_mlp(scale: float = 2.3, *, use_src_idx: bool = False):
         scale
     )
 
-    def _energy_fn(g: EdgeGraphInputs):
+    def _energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-12)
         x = r / rcut
@@ -954,7 +963,12 @@ def test_issue70_unvalidated_when_eval_fails_or_no_fp_outputs(
 
     orig_eval = interp_mod._evaluate
 
-    def _boom_unsupported(node, operands, feeds, accumulation_dtype=None):
+    def _boom_unsupported(
+        node: Node,
+        operands: Any,
+        feeds: dict[str, np.ndarray],
+        accumulation_dtype: Any = None,
+    ) -> Any:
         if node.op == "multiply":
             raise ValueError("unsupported interpreter primitive: mock_op")
         return orig_eval(node, operands, feeds, accumulation_dtype)
@@ -972,7 +986,13 @@ def test_issue70_unvalidated_when_eval_fails_or_no_fp_outputs(
     monkeypatch.setattr(interp_mod, "_evaluate", orig_eval)
     import generative_compiler.mlip.auto_compress as ac_mod
 
-    def _eval_ref_only(program, feeds, *, gemm_precision, accum_dtype):
+    def _eval_ref_only(
+        program: Program,
+        feeds: dict[str, np.ndarray],
+        *,
+        gemm_precision: str,
+        accum_dtype: str,
+    ) -> tuple[dict[str, np.ndarray] | None, str | None, str]:
         if gemm_precision == "fp64":
             return {"energy": np.array(1.0, dtype=np.float32)}, None, "ok"
         return None, "evaluation error: unsupported op", "eval_error"
@@ -1026,7 +1046,9 @@ def test_issue71_self_edge_periodic_images_do_not_cancel_force_certification() -
     w1 = np.array([[0.8, -0.6, 0.5, -0.4]], dtype=np.float32)
     w2 = np.array([[0.6], [-0.5], [0.4], [-0.3]], dtype=np.float32)
 
-    def _same_species_only_mlip(g: EdgeGraphInputs):
+    def _same_species_only_mlip(
+        g: EdgeGraphInputs,
+    ) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-12)
         x = r / rcut

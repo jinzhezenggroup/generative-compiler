@@ -6,6 +6,7 @@ interleaved-batch strided-batched GEMM elision, and NodeLocal bool masks.
 from __future__ import annotations
 
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 import numpy as np
 from generative_compiler.common.cuda_target import cuda_target_info
@@ -20,6 +21,9 @@ from generative_compiler.tensor.cuda_resident_dynamic_emit import (
     pack_cuda_resident_dynamic_bundle,
 )
 from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
+
+if TYPE_CHECKING:
+    from generative_compiler.array_api.array import SymbolicArray
 
 TARGET_SM120 = cuda_target_info("sm_120")
 SCHED = TensorSchedule(views=True, fuse=True, direct_gemm=True)
@@ -88,7 +92,7 @@ def test_edge_demat_wide_dynsmem_kernel_and_node_guard() -> None:
     spl_np = rng.standard_normal((n_iv, w_ch, 4)).astype(np.float32) * 0.1
     node_w = rng.standard_normal((w_ch,)).astype(np.float32) * 0.1
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-12))
@@ -2363,7 +2367,7 @@ def test_subwarp_channel_parallel_edge_demat_fwd_and_target_gate() -> None:
         spl_np = rng.standard_normal((n_iv, w_ch, 4)).astype(np.float32) * 0.1
         node_w = rng.standard_normal((w_ch,)).astype(np.float32) * 0.1
 
-        def energy_fn(g: EdgeGraphInputs):
+        def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
             tr = g.tracer
             r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
             r = tr.sqrt(tr.maximum(r2, 1e-12))
@@ -2612,7 +2616,7 @@ def test_subwarp_edge_demat_general_ops_and_unaligned_slice() -> None:
     node_w = rng.standard_normal((256,)).astype(np.float32) * 0.1
     node_w2 = rng.standard_normal((32,)).astype(np.float32) * 0.1
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-12))

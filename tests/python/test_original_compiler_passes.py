@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -22,6 +23,10 @@ from generative_compiler.mlip import (
 from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
 from generative_compiler.tensor.interpreter import execute
+
+if TYPE_CHECKING:
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 
 def test_pass1_singularity_cancelling_surrogate_ewald_and_yukawa() -> None:
@@ -147,7 +152,9 @@ def test_pass2_auto_compress_mlip_and_mixed_precision_unlocks_bss_inline() -> No
     b2 = np.zeros((n_out,), dtype=np.float32)
     w_node = (rng.normal(scale=0.2, size=(4, n_out))).astype(np.float32)
 
-    def uncompressed_radial_mlp_mlip(g: EdgeGraphInputs):
+    def uncompressed_radial_mlp_mlip(
+        g: EdgeGraphInputs,
+    ) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(r2 + 1e-12)
@@ -241,7 +248,7 @@ def test_pass3_general_edge_demat_analytical_and_feature_scatter() -> None:
     rcut = 5.5
 
     # Case A: Direct analytical Morse pairwise potential (no spline, W=1, scalar bar_energy).
-    def morse_fn(g: EdgeGraphInputs):
+    def morse_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(r2 + 1e-12)
@@ -287,7 +294,9 @@ def test_pass3_general_edge_demat_analytical_and_feature_scatter() -> None:
     centers = np.linspace(1.0, 5.0, 8, dtype=np.float32)
     w_out = rng.normal(scale=0.15, size=(24,)).astype(np.float32)
 
-    def cont_filter_scatter_fn(g: EdgeGraphInputs):
+    def cont_filter_scatter_fn(
+        g: EdgeGraphInputs,
+    ) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(r2 + 1e-12)
@@ -368,7 +377,7 @@ def test_pass1_and_pass2_input_validation() -> None:
         )
 
 
-def tr_zero(g: EdgeGraphInputs):
+def tr_zero(g: EdgeGraphInputs) -> SymbolicArray:
     return g.tracer.sum(g.edge_vec * 0.0)
 
 
@@ -521,7 +530,7 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
     rcut = 5.0
     box_l = 12.0
 
-    def naive_torch_morse(pos):
+    def naive_torch_morse(pos: Any) -> Any:
         diff = pos[:, None, :] - pos[None, :, :]
         diff = diff - box_l * torch.floor(diff / box_l + 0.5)
         r2 = torch.sum(diff * diff, dim=-1)
@@ -535,7 +544,7 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
         )
         return 0.5 * torch.sum(e_ij)
 
-    def naive_jax_morse(pos):
+    def naive_jax_morse(pos: Any) -> Any:
         diff = pos[:, None, :] - pos[None, :, :]
         diff = diff - box_l * jnp.floor(diff / box_l + 0.5)
         r2 = jnp.sum(diff * diff, axis=-1)
@@ -558,7 +567,9 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
     e_ref = float(naive_torch_morse(p_ref).detach())
     g_ref = torch.autograd.grad(naive_torch_morse(p_ref), p_ref)[0].detach().numpy()
 
-    def _eval_traced_ir(traced, pos_np: np.ndarray) -> tuple[float, np.ndarray]:
+    def _eval_traced_ir(
+        traced: TracedMlipProgram, pos_np: np.ndarray
+    ) -> tuple[float, np.ndarray]:
         runner = compile_and_load(
             traced.program,
             backend="cpu",
@@ -635,7 +646,7 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
     )
     inv_tri = jnp.linalg.inv(triclinic_box)
 
-    def manual_triclinic_morse(pos):
+    def manual_triclinic_morse(pos: Any) -> Any:
         raw = pos[:, None, :] - pos[None, :, :]
         diff = raw - jnp.round(raw @ inv_tri) @ triclinic_box
         r2 = jnp.sum(diff * diff, axis=-1)
@@ -655,7 +666,7 @@ def test_pass4_spatial_cutoff_lowering_torch_and_jax_ir() -> None:
         is None
     )
 
-    def long_range_coulomb(pos):
+    def long_range_coulomb(pos: Any) -> Any:
         diff = pos[:, None, :] - pos[None, :, :]
         r2 = jnp.sum(diff * diff, axis=-1)
         r = jnp.sqrt(r2 + 1e-8)
@@ -754,10 +765,10 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     b2 = np.zeros(4, dtype=np.float32)
 
     class _TrainableRadialMlip:
-        def __init__(self, training: bool = False):
+        def __init__(self, training: bool = False) -> None:
             self.training = training
 
-        def __call__(self, g):
+        def __call__(self, g: EdgeGraphInputs) -> SymbolicArray:
             tr = g.tracer
             r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-12)
             x = r / 5.0
@@ -810,7 +821,7 @@ def test_reviewer_regressions_and_training_mode_bypass() -> None:
     assert mp_huge.recommended_gemm_precision != "fp16"
 
     # 3. Pass 3: constant-seed AD (no bar_energy input) compiles without KeyError AND emits rcut_sq guard!
-    def simple_pair_fn(g):
+    def simple_pair_fn(g: EdgeGraphInputs) -> SymbolicArray:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         u = tr.exp(-0.5 * r2)

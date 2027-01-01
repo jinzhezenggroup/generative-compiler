@@ -33,7 +33,7 @@ from __future__ import annotations
 import ctypes
 import statistics
 import time
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -55,10 +55,18 @@ from generative_compiler.tensor.native_jit import (
     compile_dynamic_program,
 )
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.cuda_export import MlipCudaArtifact
+    from generative_compiler.mlip.spec import MlipModelSpec
+
 
 def _compile_cuda_bundle(
     program: Program,
-    **kwargs,
+    **kwargs: Any,
 ) -> CudaResidentDynamicBundle:
     """Typed helper wrapping ``compile_dynamic_program(..., backend='cuda')``."""
     res = compile_dynamic_program(program, backend="cuda", **kwargs)
@@ -123,7 +131,7 @@ def _build_issue78_reproducer(
     trace_n_edges: int = 24,
     edge_dtype: str = "float32",
     transpose_b: bool = False,
-):
+) -> tuple[TracedMlipProgram, MlipModelSpec, np.ndarray, np.ndarray]:
     """Build the motivating Issue #78 two-layer tanh edge-MLP + CSR scatter model."""
     rng = np.random.default_rng(seed)
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
@@ -131,7 +139,7 @@ def _build_issue78_reproducer(
     b_shape = (width, width)
     b_mat = (rng.standard_normal(b_shape) * 0.25).astype(np_dt)
 
-    def model(g: EdgeGraphInputs):
+    def model(g: EdgeGraphInputs) -> SymbolicArray:
         tr = g.tracer
         h1 = tr.tanh(g.edge_vec @ tr.asarray(a_mat, dtype=edge_dtype))
         if transpose_b:
@@ -227,7 +235,11 @@ def _build_realistic_anisotropic_2layer(
     seed: int = 19,
     trace_n_atoms: int = 6,
     trace_n_edges: int = 24,
-):
+) -> tuple[
+    TracedMlipProgram,
+    MlipModelSpec,
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+]:
     """Build a realistic non-tabulated 2-layer anisotropic edge network (4 -> 24 -> 16)."""
     rng = np.random.default_rng(seed)
     w1 = (rng.standard_normal((4, 24)) * 0.2).astype(np.float32)
@@ -236,7 +248,7 @@ def _build_realistic_anisotropic_2layer(
     b2 = (rng.standard_normal((16,)) * 0.05).astype(np.float32)
     w_read = (rng.standard_normal((16,)) * 0.1).astype(np.float32)
 
-    def aniso_net(g: EdgeGraphInputs):
+    def aniso_net(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(r2 + 1e-12)
@@ -623,7 +635,7 @@ def test_rejection_reasons_preserve_unfused_path() -> None:
     assert b_f64.manifest["edge_gemm_csr_rejection_reason"] == "unsupported_dtype"
 
     # 6. Linear final projection without outer nonlinearity -> hoist preferred.
-    def linear_final_model(g: EdgeGraphInputs):
+    def linear_final_model(g: EdgeGraphInputs) -> SymbolicArray:
         tr_l = g.tracer
         y_l = tr_l.tanh(g.edge_vec @ tr_l.asarray(a_mat)) @ tr_l.asarray(b_mat)
         acc_l = tr_l.scatter_add(
@@ -928,7 +940,7 @@ def test_regression_uniform_constant_scatter_and_edge_grad_rejected_cleanly() ->
     rng = np.random.default_rng(704)
     w_a = (rng.standard_normal((3, 16)) * 0.2).astype(np.float32)
 
-    def zero_masked_model(g: EdgeGraphInputs):
+    def zero_masked_model(g: EdgeGraphInputs) -> SymbolicArray:
         tr = g.tracer
         h = tr.tanh(g.edge_vec @ tr.asarray(w_a))
         y = h * tr.zeros((g.n_edges, 16), dtype="float32")
@@ -1078,7 +1090,9 @@ def test_regression_non_f32_constants_and_uniform_indexed_select() -> None:
 
     # Directly verify non-f32 (int64/bool) constant and uniform_constants literal
     # formatting in _emit_edge_gemm_subgraph without triggering Fraction(*bool).
-    def _mk_step(op: str, inputs: tuple[int, ...], dtype: str, attrs: dict):
+    def _mk_step(
+        op: str, inputs: tuple[int, ...], dtype: str, attrs: dict[str, Any]
+    ) -> SimpleNamespace:
         return SimpleNamespace(
             inputs=inputs,
             node=SimpleNamespace(
@@ -1497,7 +1511,7 @@ def test_gpu_realistic_anisotropic_2layer_direct_and_mlip_csr_bridge(
     pos_isolated = np.array([[50.0, 50.0, 50.0], [80.0, 80.0, 80.0]])
     pos = np.ascontiguousarray(np.vstack([pos_cluster, pos_isolated]), dtype=np.float64)
 
-    def _run_mlip_so(art) -> tuple[float, np.ndarray, np.ndarray]:
+    def _run_mlip_so(art: MlipCudaArtifact) -> tuple[float, np.ndarray, np.ndarray]:
         lib = ctypes.CDLL(str(art.so_path))
         lib.gqc_mlip_cuda_create.argtypes = [
             ctypes.c_char_p,

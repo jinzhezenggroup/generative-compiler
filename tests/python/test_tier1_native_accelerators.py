@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -27,6 +27,9 @@ from generative_compiler.tensor.conv_codegen import (
     conv_nd_transpose_numpy,
 )
 from generative_compiler.tensor.native_jit import _resolve_nvcc_arch_flags
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_tier1_cpu_large_n_linalg_lapack_and_openmp(tmp_path: Path) -> None:

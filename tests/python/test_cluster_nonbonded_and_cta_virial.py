@@ -7,7 +7,7 @@ from __future__ import annotations
 import ctypes
 import math
 import shutil
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -22,6 +22,11 @@ from generative_compiler.mlip import (
 from generative_compiler.mlip.cluster_nonbonded import COULOMB_EV_ANG
 from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
 from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 def _has_nvcc_and_gpu() -> bool:
@@ -344,7 +349,7 @@ def test_cta_virial_reduction_parity_non_multiple_atom_counts(tmp_path: Path) ->
     eps = 0.015
     sig = 2.8
 
-    def lj_edge_model(g: EdgeGraphInputs):
+    def lj_edge_model(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         inv_r2 = (sig * sig) / (r2 + 1e-12)

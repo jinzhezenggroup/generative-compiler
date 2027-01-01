@@ -8,16 +8,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .fusion import (
-    FusedElementwiseGroup,
-)
-from .ir import Node
-from .native_arena import SymbolicArenaPlan
-from .program import Program
 from .scaled_arithmetic import emit_scaled_bilinear
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
+
+    from .fusion import (
+        FusedElementwiseGroup,
+    )
+    from .ir import Node
+    from .native_arena import SymbolicArenaPlan
+    from .program import Program
 
 
 from .runtime_aot_plan import (

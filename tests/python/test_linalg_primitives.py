@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -30,6 +30,11 @@ from generative_compiler.tensor import (
     transpose_program,
     triangular_solve,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 def _spd_batch(rng: np.random.Generator, batch: int, n: int) -> np.ndarray:
@@ -271,7 +276,7 @@ def test_linalg_frontends_array_api_torch_and_jax(tmp_path: Path) -> None:
     c_i = Index("c", IndexSpace("n", "matrix", 4))
     k_i = Index("k", IndexSpace("k", "matrix", 2))
 
-    def xp_fn(a, b):
+    def xp_fn(a: SymbolicArray, b: SymbolicArray) -> dict[str, SymbolicArray]:
         L = xp.linalg.cholesky(a)
         x = xp.linalg.solve(a, b)
         w, v = xp.linalg.eigh(a)
@@ -331,7 +336,7 @@ def test_linalg_frontends_array_api_torch_and_jax(tmp_path: Path) -> None:
     jnp = pytest.importorskip("jax.numpy")
     from generative_compiler.jax_jaxpr import compile_jax_function
 
-    def jax_linalg_fn(a, b):
+    def jax_linalg_fn(a: Any, b: Any) -> tuple[Any, Any, Any]:
         L = jnp.linalg.cholesky(a)
         x = jnp.linalg.solve(a, b)
         w, _ = jnp.linalg.eigh(a)
@@ -443,7 +448,7 @@ def test_linalg_review_regressions(tmp_path: Path) -> None:
     )
 
     @jax.jit
-    def solve(a, b):
+    def solve(a: Any, b: Any) -> Any:
         return a + b
 
     a32 = np.eye(3, dtype=np.float32)

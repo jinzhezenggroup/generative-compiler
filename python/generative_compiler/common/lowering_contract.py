@@ -117,7 +117,7 @@ class LayoutTransfer:
             raise ValueError("layout transfer stage must be before or after")
         source, destination = self.source, self.destination
 
-        def logical(row):
+        def logical(row: OperandLayout) -> tuple[object, ...]:
             return (
                 row.operand,
                 row.modes,

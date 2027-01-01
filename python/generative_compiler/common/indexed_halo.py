@@ -32,6 +32,7 @@ or communication library (MPI/NCCL/NVSHMEM):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import threading
@@ -2300,10 +2301,8 @@ def execute_indexed_halo_layers(
             finally:
                 if not waited:
                     # Drain in-flight transfers before propagating interior_fn exceptions.
-                    try:
+                    with contextlib.suppress(Exception):
                         req.wait()
-                    except Exception:
-                        pass
         else:
             # Blocking schedule: full start + wait is exposed before interior work!
             t0 = time.perf_counter()

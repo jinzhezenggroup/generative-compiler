@@ -92,12 +92,16 @@ ARRAY_API_CASES: tuple[OpCase, ...] = (
     OpCase(
         name="eye_and_arange",
         inputs=(InputSpec("x", (3, 4)),),
-        np_ref=lambda x: x
-        + np.eye(3, 4, k=1, dtype=x.dtype)
-        + np.arange(0.0, 4.0, 1.0, dtype=x.dtype),
-        array_api_fn=lambda ns, x: x
-        + ns.eye(3, 4, k=1, dtype=x.dtype)
-        + ns.arange(0.0, 4.0, 1.0, dtype=x.dtype),
+        np_ref=lambda x: (
+            x
+            + np.eye(3, 4, k=1, dtype=x.dtype)
+            + np.arange(0.0, 4.0, 1.0, dtype=x.dtype)
+        ),
+        array_api_fn=lambda ns, x: (
+            x
+            + ns.eye(3, 4, k=1, dtype=x.dtype)
+            + ns.arange(0.0, 4.0, 1.0, dtype=x.dtype)
+        ),
     ),
     OpCase(
         name="vecdot_and_outer",
@@ -478,13 +482,15 @@ def _torch_cases() -> tuple[OpCase, ...]:
             ),
             np_ref=lambda *args: args[0],
             torch_fn=lambda w, x, idx: (
-                F.embedding(idx, w)
-                + torch.index_select(w, 0, idx)
-                + torch.gather(
-                    w.unsqueeze(0), 1, idx.view(1, 6, 1).expand(1, 6, 3)
-                ).squeeze(0)
-            ).sum()
-            + torch.zeros(5, 3, dtype=x.dtype).index_add(0, idx, x).sum(),
+                (
+                    F.embedding(idx, w)
+                    + torch.index_select(w, 0, idx)
+                    + torch.gather(
+                        w.unsqueeze(0), 1, idx.view(1, 6, 1).expand(1, 6, 3)
+                    ).squeeze(0)
+                ).sum()
+                + torch.zeros(5, 3, dtype=x.dtype).index_add(0, idx, x).sum()
+            ),
             check_grad=True,
         ),
         OpCase(
@@ -669,7 +675,9 @@ def test_jax_int_array_compare_one_hot_and_multiway_select_n() -> None:
     jnp = pytest.importorskip("jax.numpy")
     from generative_compiler.jax_jaxpr import lower_jaxpr_to_tensor_ir
 
-    def fn(a, b, c, k):
+    def fn(
+        a: typing.Any, b: typing.Any, c: typing.Any, k: typing.Any
+    ) -> tuple[typing.Any, typing.Any]:
         oh = jax.nn.one_hot(k, 3, dtype=a.dtype)
         sel = jax.lax.select_n(k, a, b, c)
         return oh, sel

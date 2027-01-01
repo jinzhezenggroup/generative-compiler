@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -29,6 +29,11 @@ from generative_compiler.tensor import (
     split_complex_feeds,
     transpose_program,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 @pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
@@ -123,7 +128,7 @@ def test_array_api_fft_extension() -> None:
     b = Index("b", IndexSpace("b", "batch", 2))
     spec = TensorSpec((b, n), dtype="float64", role="input")
 
-    def fn(x):
+    def fn(x: SymbolicArray) -> dict[str, SymbolicArray]:
         f1 = xp.fft.fft(x, axis=-1)
         b1 = xp.real(xp.fft.ifft(f1, axis=-1))
         rf = xp.fft.rfft(x, axis=-1)
@@ -169,7 +174,7 @@ def test_torch_fx_and_jax_fft_lowering() -> None:
     jnp = pytest.importorskip("jax.numpy")
     from generative_compiler.jax_jaxpr import lower_jaxpr_to_tensor_ir
 
-    def jax_spectral(x):
+    def jax_spectral(x: Any) -> Any:
         return jnp.real(jnp.fft.ifft(jnp.fft.fft(x, axis=-1) * 2.0, axis=-1))
 
     x_j = jnp.asarray(np.random.default_rng(11).normal(size=(2, 6)).astype(np.float32))
@@ -238,7 +243,7 @@ def test_fft_review_regressions(tmp_path: Path) -> None:
     jnp = pytest.importorskip("jax.numpy")
     from generative_compiler.jax_jaxpr import compile_jax_function
 
-    def jax_irfft2_fn(x):
+    def jax_irfft2_fn(x: Any) -> Any:
         return jnp.fft.irfft2(jnp.fft.rfft2(x) * 1.5, s=(4, 6))
 
     x_j = jnp.asarray(rng.normal(size=(2, 4, 6)).astype(np.float32))

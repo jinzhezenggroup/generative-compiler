@@ -816,7 +816,7 @@ def match_general_edge_demat_csr(
                 cand_uconst: float | None = (
                     float(uval[0]) / float(uval[1])
                     if isinstance(uval, tuple) and len(uval) == 2
-                    else float(typing.cast(float, uval))
+                    else float(typing.cast("float", uval))
                 )
                 cand_dout_slot: int | None = None
             else:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -23,6 +23,9 @@ from generative_compiler.tensor.packed_symmetric import (
     packed_symmetric_bytes,
     packed_symmetric_size,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_packed_symmetric_spec_and_tables() -> None:

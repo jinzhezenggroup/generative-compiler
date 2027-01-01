@@ -38,17 +38,17 @@ from generative_compiler.common.cuda_target import (
     normalize_cuda_architecture,
 )
 
-from .contracts import GemmPrecisionMode, WeightStorageDtype
 from .cuda_plan import TensorPlan, TensorSchedule, plan_cuda
 from .cuda_resident_dynamic_emit import (
     CudaResidentDynamicBundle,
     pack_cuda_resident_dynamic_bundle,
 )
-from .dynamic_symbolic import DynamicAxisSpec
 
 if typing.TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from .contracts import GemmPrecisionMode, WeightStorageDtype
+    from .dynamic_symbolic import DynamicAxisSpec
     from .program import Program
 
 ALIGNMENT = 256

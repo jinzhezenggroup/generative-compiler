@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import shutil
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -24,6 +24,13 @@ from generative_compiler.tensor.dynamic_compile import (
     DEFAULT_DYNAMIC_SCHEDULE,
     compile_dynamic_program,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.array_api.array import SymbolicArray
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 GQC_MLIP_CUDA_CAP_DEVICE_EVAL = 1 << 0
 GQC_MLIP_CUDA_CAP_HOST_EVAL = 1 << 1
@@ -71,7 +78,13 @@ class _CHostView(ctypes.Structure):
     ]
 
 
-def _make_edge_mlp_program(edge_dtype: str = "float64"):
+def _make_edge_mlp_program(
+    edge_dtype: str = "float64",
+) -> tuple[
+    TracedMlipProgram,
+    MlipModelSpec,
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float],
+]:
     """Small many-body MLP edge potential with GEMMs + scatter_add for FP64 & CPU testing."""
     rng = np.random.default_rng(123)
     dt = np.float64 if edge_dtype == "float64" else np.float32
@@ -82,7 +95,7 @@ def _make_edge_mlp_program(edge_dtype: str = "float64"):
     w3 = (rng.standard_normal((64, 1)) * 0.15).astype(dt)
     rcut = 4.0
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(r2 + 1e-12)
@@ -119,7 +132,9 @@ def _make_edge_mlp_program(edge_dtype: str = "float64"):
     return traced, spec, (w1, b1, w2, b2, w3, rcut)
 
 
-def _eval_edge_mlp_numpy(coords: np.ndarray, weights: tuple[np.ndarray, ...]):
+def _eval_edge_mlp_numpy(
+    coords: np.ndarray, weights: tuple[np.ndarray, ...]
+) -> tuple[float, np.ndarray]:
     w1, b1, w2, b2, w3, rcut = weights
     n = coords.shape[0]
     node_feat = np.zeros((n, 8), dtype=np.float64)
@@ -149,7 +164,7 @@ def _eval_host_so(
     nlocal: int | None = None,
     ghost_owner: np.ndarray | None = None,
     compute_virial: bool = True,
-):
+) -> tuple[_CMlipInfo, float, np.ndarray, np.ndarray, np.ndarray]:
     lib = ctypes.CDLL(str(so_path))
     lib.gqc_mlip_cuda_get_info.restype = ctypes.POINTER(_CMlipInfo)
     lib.gqc_mlip_cuda_create.argtypes = [
@@ -366,7 +381,7 @@ def test_compile_mlip_cpu_bundle_dense_nlist_fp64(tmp_path: Path) -> None:
     rcut = 3.5
     sel = (4, 4)
 
-    def dense_energy_fn(g: DenseNlistInputs):
+    def dense_energy_fn(g: DenseNlistInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         ext_c = tr.reshape(g.extended_coord, (g.n_all, 3))
         r_i = ext_c[: g.n_atoms, :]  # (N, 3) lowered via prefix_slice(local_idx)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import math
 import typing
 from dataclasses import replace
@@ -11,7 +10,6 @@ from fractions import Fraction
 import numpy as np
 
 from generative_compiler.array_api import namespace as ns
-from generative_compiler.array_api.array import SymbolicArray
 from generative_compiler.tensor import (
     Index,
     Program,
@@ -33,6 +31,11 @@ from generative_compiler.tensor.optimize import (
 )
 
 from .array_api_trace import ArrayApiTracer, TracedMlipProgram
+
+if typing.TYPE_CHECKING:
+    import builtins
+
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 def build_energy_and_forces_program(

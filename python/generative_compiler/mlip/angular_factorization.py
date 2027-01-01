@@ -24,17 +24,20 @@ from __future__ import annotations
 
 import math
 import typing
-from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
 
-from generative_compiler.tensor import Node, Program
-
-from .array_api_trace import SymbolicArray, TracedMlipProgram
 from .optimizations import fit_certified_hermite_1d_table
 from .spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from generative_compiler.tensor import Node, Program
+
+    from .array_api_trace import SymbolicArray, TracedMlipProgram
 
 
 @dataclass(frozen=True)
@@ -352,7 +355,7 @@ def factorize_triplet_angular_to_o_e(
     half_pref = 0.5 * float(prefactor)
     l_map_np = np.array([0] + [1] * c_sh, dtype=np.int64)
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[SymbolicArray, SymbolicArray]:
         tr = g.tracer
         dt = edge_dtype
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)

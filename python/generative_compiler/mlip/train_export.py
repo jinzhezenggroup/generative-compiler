@@ -19,7 +19,6 @@ from pathlib import Path
 
 import numpy as np
 
-from generative_compiler.array_api.array import SymbolicArray
 from generative_compiler.common.compiler_cache import run_cached_compiler
 from generative_compiler.common.cuda_adapter import CudaCompilerAdapter
 from generative_compiler.common.cuda_target import (
@@ -62,6 +61,9 @@ from .cpu_export import (
     _resolve_cpu_runtime_include_dir,
 )
 from .cuda_export import _resolve_mlip_cuda_include_dir
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.array_api.array import SymbolicArray
 
 _DEFAULT_SCHEDULE = TensorSchedule(views=True, fuse=True, direct_gemm=True)
 

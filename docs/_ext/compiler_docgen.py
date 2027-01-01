@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any
 from docutils import nodes
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from generative_compiler.rules import OptimizationRule
     from sphinx.application import Sphinx
 
@@ -61,7 +63,7 @@ _GENERATED_HEADER = (
 )
 
 
-def _make_badge_role(css_class: str):
+def _make_badge_role(css_class: str) -> Callable[..., Any]:
     """Build a docutils inline role that renders a styled pill badge in HTML."""
 
     def _role(

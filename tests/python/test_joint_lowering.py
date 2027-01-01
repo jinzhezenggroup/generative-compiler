@@ -1,5 +1,7 @@
 """Joint precision/provider binding gates, independent of any installed runtime."""
 
+from __future__ import annotations
+
 import typing
 from dataclasses import replace
 
@@ -43,6 +45,9 @@ from generative_compiler.tensor import (
 )
 from generative_compiler.tensor.cuda_plan import TensorSchedule, plan_cuda
 from generative_compiler.tensor.cuda_providers import resolved_lowering_candidates
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.common.lowering_selection import LoweringBinding
 from generative_compiler.tensor.lowering import tensor_lowering_request
 
 SCIENCE = "a" * 64
@@ -327,7 +332,12 @@ def test_binding_identity_covers_context_but_not_measured_latency() -> None:
     request = _request()
     strict = _offer(request)
 
-    def bind(req, target, compilation, offer):
+    def bind(
+        req: LoweringRequest,
+        target: TargetCapabilities,
+        compilation: CompilationIdentity,
+        offer: LoweringCandidate,
+    ) -> LoweringBinding:
         return select_lowering_binding(req, target, compilation, (offer,))
 
     binding = bind(request, TARGET, COMPILATION, strict)
