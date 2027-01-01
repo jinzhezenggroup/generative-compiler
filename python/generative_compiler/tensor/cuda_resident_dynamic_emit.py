@@ -3293,9 +3293,9 @@ def emit_cuda_resident_dynamic_source(
                 sym_order=sym_order,
                 index_target_symbols=index_target_symbols,
             )
-        inline_gemm_candidates: dict[int, InlineMmaGemmSpec | InlineSimtGemmSpec] = (
-            inline_mma_candidates if inline_mma_candidates else inline_simt_candidates
-        )
+        inline_gemm_candidates: typing.Mapping[
+            int, InlineMmaGemmSpec | InlineSimtGemmSpec
+        ] = inline_mma_candidates if inline_mma_candidates else inline_simt_candidates
         nl_dep_overrides: dict[int, tuple[int, ...]] = dict(support_step_dep_overrides)
         nl_no_inline: set[int] = set(support_backing_sources)
         for _g_im, _sp_im in inline_gemm_candidates.items():
