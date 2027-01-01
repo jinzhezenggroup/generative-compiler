@@ -218,7 +218,11 @@ def differentiate_radial_law(spec: RadialLawSpec) -> DifferentiatedRadialLaw:
     if "r" in in_map and not in_map["r"].spec.differentiable:
         primal = _rebuild_with_replacements(
             primal,
-            {in_map["r"]: input_tensor("r", replace(in_map["r"].spec, differentiable=True))},
+            {
+                in_map["r"]: input_tensor(
+                    "r", replace(in_map["r"].spec, differentiable=True)
+                )
+            },
         )
     scalar_f64 = TensorSpec((), dtype="float64", role="constant")
     out_map: dict[str, Node] = {"value": primal.outputs["value"]}
@@ -260,7 +264,15 @@ def differentiate_radial_law(spec: RadialLawSpec) -> DifferentiatedRadialLaw:
     full_in_set = {
         str(nd.attrs["name"]) for nd in full_prog.live_nodes if nd.op == "input"
     }
-    ordered_full_pool = ("r", "tab0", "tab1", "tab2", "tab3", "w_prod", *spec.uniform_names)
+    ordered_full_pool = (
+        "r",
+        "tab0",
+        "tab1",
+        "tab2",
+        "tab3",
+        "w_prod",
+        *spec.uniform_names,
+    )
     full_inputs = tuple(nm for nm in ordered_full_pool if nm in full_in_set)
 
     fast_prog: Program | None = None
@@ -388,10 +400,7 @@ class CsrPairSpec:
 
 
 SpatialPairSpec = (
-    Tile8x8PairSpec
-    | Tile8x8Block3x3Spec
-    | Tile8x8Block1x3Spec
-    | CsrPairSpec
+    Tile8x8PairSpec | Tile8x8Block3x3Spec | Tile8x8Block1x3Spec | CsrPairSpec
 )
 
 
@@ -532,9 +541,8 @@ def _emit_eval_pair_expr_fp32(
         rat_expr="rat_loc",
     )
     fast_call = (
-        ("\n".join(fast_setup) + ("\n" if fast_setup else ""))
-        + f"{indent}  {fast_fn}({', '.join([*fast_args, out_g_var])});\n"
-    )
+        "\n".join(fast_setup) + ("\n" if fast_setup else "")
+    ) + f"{indent}  {fast_fn}({', '.join([*fast_args, out_g_var])});\n"
     return (
         f"{indent}if constexpr (!kDoVal) {{\n"
         f"{fast_call}"
@@ -759,10 +767,16 @@ def _emit_tile8x8_3x3(spec: Tile8x8Block3x3Spec, *, prefix: str) -> str:
     d_anchor = differentiate_radial_law(spec.anchor_law)
     d_cross = differentiate_radial_law(spec.cross_law)
     anc_src, anc_full, anc_fast = _emit_law_evaluators(
-        d_anchor, fn_prefix=f"{prefix}_{spec.name}_anc", target="cuda", scalar_type="float"
+        d_anchor,
+        fn_prefix=f"{prefix}_{spec.name}_anc",
+        target="cuda",
+        scalar_type="float",
     )
     crs_src, crs_full, crs_fast = _emit_law_evaluators(
-        d_cross, fn_prefix=f"{prefix}_{spec.name}_crs", target="cuda", scalar_type="float"
+        d_cross,
+        fn_prefix=f"{prefix}_{spec.name}_crs",
+        target="cuda",
+        scalar_type="float",
     )
     u_decls = "".join(f", float u_{nm}" for nm in spec.anchor_law.uniform_names)
     u_args = "".join(f", u_{nm}" for nm in spec.anchor_law.uniform_names)
@@ -1120,10 +1134,16 @@ def _emit_tile8x8_1x3(spec: Tile8x8Block1x3Spec, *, prefix: str) -> str:
     d_anchor = differentiate_radial_law(spec.anchor_law)
     d_cross = differentiate_radial_law(spec.cross_law)
     anc_src, anc_full, anc_fast = _emit_law_evaluators(
-        d_anchor, fn_prefix=f"{prefix}_{spec.name}_anc", target="cuda", scalar_type="float"
+        d_anchor,
+        fn_prefix=f"{prefix}_{spec.name}_anc",
+        target="cuda",
+        scalar_type="float",
     )
     crs_src, crs_full, crs_fast = _emit_law_evaluators(
-        d_cross, fn_prefix=f"{prefix}_{spec.name}_crs", target="cuda", scalar_type="float"
+        d_cross,
+        fn_prefix=f"{prefix}_{spec.name}_crs",
+        target="cuda",
+        scalar_type="float",
     )
     u_decls = "".join(f", float u_{nm}" for nm in spec.anchor_law.uniform_names)
     u_args = "".join(f", u_{nm}" for nm in spec.anchor_law.uniform_names)
@@ -1441,7 +1461,10 @@ def _emit_csr_pair_cuda(spec: CsrPairSpec, *, prec: CsrPrecision, prefix: str) -
     real_t: typing.Literal["float", "double"] = "float" if is_f32 else "double"
     sfx = "f" if is_f32 else ""
     eval_src, full_fn, _ = _emit_law_evaluators(
-        dlaw, fn_prefix=f"{prefix}_{spec.name}_{prec}_law", target="cuda", scalar_type=real_t
+        dlaw,
+        fn_prefix=f"{prefix}_{spec.name}_{prec}_law",
+        target="cuda",
+        scalar_type=real_t,
     )
     u_decls = "".join(f", double u_arg_{nm}" for nm in spec.law.uniform_names)
     u_args = "".join(f", u_arg_{nm}" for nm in spec.law.uniform_names)
@@ -1615,7 +1638,10 @@ inline cudaError_t launch_{spec.name}_{prec}(
 def _emit_csr_pair_host(spec: CsrPairSpec, *, prefix: str) -> str:
     dlaw = differentiate_radial_law(spec.law)
     eval_src, full_fn, _ = _emit_law_evaluators(
-        dlaw, fn_prefix=f"{prefix}_{spec.name}_cpu_law", target="cpp", scalar_type="double"
+        dlaw,
+        fn_prefix=f"{prefix}_{spec.name}_cpu_law",
+        target="cpp",
+        scalar_type="double",
     )
     u_decls = "".join(f", double u_{nm}" for nm in spec.law.uniform_names)
     u_args = "".join(f", u_{nm}" for nm in spec.law.uniform_names)

@@ -134,9 +134,9 @@ def _pole_cancelled_tail(r2: float, alpha: float) -> float:
         return -c * (alpha**3) * (2.0 / 3.0 - 0.4 * x2 + (1.0 / 7.0) * x2 * x2)
     r = math.sqrt(r2)
     x = alpha * r
-    return (
-        math.erfc(x) + (2.0 / math.sqrt(math.pi)) * x * math.exp(-x2) - 1.0
-    ) / (r2 * r)
+    return (math.erfc(x) + (2.0 / math.sqrt(math.pi)) * x * math.exp(-x2) - 1.0) / (
+        r2 * r
+    )
 
 
 def test_zero_domain_leak_and_rat44_minimax_accuracy() -> None:
@@ -270,7 +270,9 @@ extern "C" int run_csr(
     ).reshape(-1)
     w_arr = np.array([-0.8, 0.4, -0.5, 0.6, 0.3], dtype=np.float64)
     h6 = np.array([30.0, 30.0, 30.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    hinv6 = np.array([1.0 / 30.0, 1.0 / 30.0, 1.0 / 30.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    hinv6 = np.array(
+        [1.0 / 30.0, 1.0 / 30.0, 1.0 / 30.0, 0.0, 0.0, 0.0], dtype=np.float64
+    )
 
     def eval_fn(x_arr: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
         g = np.zeros_like(x_arr)
@@ -315,7 +317,9 @@ extern "C" int run_csr(
             fd_g[a, c] = -(eval_fn(xp)[0] - eval_fn(xm)[0]) / (2.0 * eps)
     np.testing.assert_allclose(g0, fd_g, rtol=1e-7, atol=1e-7)
     # Verify affine strain stress tensor
-    for comp, (i_ax, j_ax) in enumerate([(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]):
+    for comp, (i_ax, j_ax) in enumerate(
+        [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+    ):
         d_mat = np.zeros((3, 3), dtype=np.float64)
         if i_ax == j_ax:
             d_mat[i_ax, i_ax] = 1.0
@@ -324,7 +328,9 @@ extern "C" int run_csr(
             d_mat[j_ax, i_ax] = 0.5
         vp = eval_fn(coords @ (np.eye(3) + eps * d_mat).T)[0]
         vm = eval_fn(coords @ (np.eye(3) - eps * d_mat).T)[0]
-        np.testing.assert_allclose(s0[comp], -(vp - vm) / (2.0 * eps), rtol=1e-7, atol=1e-7)
+        np.testing.assert_allclose(
+            s0[comp], -(vp - vm) / (2.0 * eps), rtol=1e-7, atol=1e-7
+        )
 
 
 @pytest.mark.skipif(not _has_cuda_device(), reason="Requires nvcc + live CUDA GPU")
@@ -335,8 +341,12 @@ def test_cuda_tile8x8_1x1_3x3_1x3_and_csr_real_gpu(tmp_path: Path) -> None:
     hdr = emit_spatial_tile_pair_header(
         (
             Tile8x8PairSpec(name="pair_1x1", law=law_full),
-            Tile8x8Block3x3Spec(name="block_3x3", anchor_law=law_full, cross_law=law_cross),
-            Tile8x8Block1x3Spec(name="block_1x3", anchor_law=law_full, cross_law=law_cross),
+            Tile8x8Block3x3Spec(
+                name="block_3x3", anchor_law=law_full, cross_law=law_cross
+            ),
+            Tile8x8Block1x3Spec(
+                name="block_1x3", anchor_law=law_full, cross_law=law_cross
+            ),
             CsrPairSpec(name="csr_pair", law=law_full),
         ),
         namespace="test_tp",
@@ -645,11 +655,20 @@ extern "C" int run_csr_gpu(
     coords = rng.uniform(0.0, 5.5, size=(n_pts, 3))
     # Ensure well-separated points
     for i in range(n_pts):
-        coords[i] = np.array([1.8 * (i % 4), 1.9 * ((i // 4) % 3), 0.7 * i], dtype=np.float64)
-    w_pts = np.array([(-0.6 if i % 2 == 0 else 0.45) for i in range(n_pts)], dtype=np.float64)
+        coords[i] = np.array(
+            [1.8 * (i % 4), 1.9 * ((i // 4) % 3), 0.7 * i], dtype=np.float64
+        )
+    w_pts = np.array(
+        [(-0.6 if i % 2 == 0 else 0.45) for i in range(n_pts)], dtype=np.float64
+    )
     t_pts = np.array([i % 2 for i in range(n_pts)], dtype=np.int32)
     tab4 = np.array(
-        [[0.02, 0.0003, 0.0, 0.0], [0.012, 0.00015, 0.0, 0.0], [0.012, 0.00015, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+        [
+            [0.02, 0.0003, 0.0, 0.0],
+            [0.012, 0.00015, 0.0, 0.0],
+            [0.012, 0.00015, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
         dtype=np.float32,
     )
     rcut, w_scale, alpha = 10.0, 14.4, 0.312
@@ -694,10 +713,19 @@ extern "C" int run_csr_gpu(
             r = math.sqrt(r2)
             t = tab4[t_pts[i] * 2 + t_pts[j]]
             wp = w_scale * w_pts[i] * w_pts[j]
-            u = float(t[1]) / (r**12) - float(t[0]) / (r**6) + wp * math.erfc(alpha * r) / r
-            g_r = (12.0 * float(t[1]) / (r**12) - 6.0 * float(t[0]) / (r**6)) / r2 + wp * (
+            u = (
+                float(t[1]) / (r**12)
+                - float(t[0]) / (r**6)
+                + wp * math.erfc(alpha * r) / r
+            )
+            g_r = (
+                12.0 * float(t[1]) / (r**12) - 6.0 * float(t[0]) / (r**6)
+            ) / r2 + wp * (
                 math.erfc(alpha * r) / (r2 * r)
-                + (2.0 / math.sqrt(math.pi)) * alpha * math.exp(-alpha * alpha * r2) / r2
+                + (2.0 / math.sqrt(math.pi))
+                * alpha
+                * math.exp(-alpha * alpha * r2)
+                / r2
             )
             e_ref += u
             fij = -g_r * d
@@ -783,9 +811,21 @@ extern "C" int run_csr_gpu(
     s33_ev2 = np.zeros(6, dtype=np.float64)
     assert (
         fn33(
-            n_blk, rcut, alpha, tab00.ctypes.data, w00, w01, w11,
-            b0.ctypes.data, b1.ctypes.data, b2.ctypes.data, batoms.ctypes.data,
-            2, g33_ev2.ctypes.data, v33_ev2.ctypes.data, s33_ev2.ctypes.data,
+            n_blk,
+            rcut,
+            alpha,
+            tab00.ctypes.data,
+            w00,
+            w01,
+            w11,
+            b0.ctypes.data,
+            b1.ctypes.data,
+            b2.ctypes.data,
+            batoms.ctypes.data,
+            2,
+            g33_ev2.ctypes.data,
+            v33_ev2.ctypes.data,
+            s33_ev2.ctypes.data,
         )
         == 0
     )
@@ -794,9 +834,21 @@ extern "C" int run_csr_gpu(
     s33_ev0 = np.zeros(6, dtype=np.float64)
     assert (
         fn33(
-            n_blk, rcut, alpha, tab00.ctypes.data, w00, w01, w11,
-            b0.ctypes.data, b1.ctypes.data, b2.ctypes.data, batoms.ctypes.data,
-            0, g33_ev0.ctypes.data, v33_ev0.ctypes.data, s33_ev0.ctypes.data,
+            n_blk,
+            rcut,
+            alpha,
+            tab00.ctypes.data,
+            w00,
+            w01,
+            w11,
+            b0.ctypes.data,
+            b1.ctypes.data,
+            b2.ctypes.data,
+            batoms.ctypes.data,
+            0,
+            g33_ev0.ctypes.data,
+            v33_ev0.ctypes.data,
+            s33_ev0.ctypes.data,
         )
         == 0
     )
@@ -808,10 +860,23 @@ extern "C" int run_csr_gpu(
     # 3. Verify Tile8x8Block1x3Spec (1x3 heterogeneous) ev_mode=0 vs ev_mode=2 + momentum conservation!
     fn13 = lib.run_block_1x3_gpu
     fn13.argtypes = [
-        ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        ctypes.c_float, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
     ]
     fn13.restype = ctypes.c_int
     n_sol = 2
@@ -823,21 +888,53 @@ extern "C" int run_csr_gpu(
     g13_ev2 = np.zeros((n_sol + 3 * n_blk, 3), dtype=np.float32)
     v13_ev2 = np.zeros(1, dtype=np.float64)
     s13_ev2 = np.zeros(6, dtype=np.float64)
-    assert fn13(
-        n_sol, n_blk, rcut, w_scale, alpha, -0.8, 0.4,
-        tab4.ctypes.data, scx4.ctypes.data, sctype.ctypes.data,
-        b0.ctypes.data, b1.ctypes.data, b2.ctypes.data, 2,
-        g13_ev2.ctypes.data, v13_ev2.ctypes.data, s13_ev2.ctypes.data,
-    ) == 0
+    assert (
+        fn13(
+            n_sol,
+            n_blk,
+            rcut,
+            w_scale,
+            alpha,
+            -0.8,
+            0.4,
+            tab4.ctypes.data,
+            scx4.ctypes.data,
+            sctype.ctypes.data,
+            b0.ctypes.data,
+            b1.ctypes.data,
+            b2.ctypes.data,
+            2,
+            g13_ev2.ctypes.data,
+            v13_ev2.ctypes.data,
+            s13_ev2.ctypes.data,
+        )
+        == 0
+    )
     g13_ev0 = np.zeros((n_sol + 3 * n_blk, 3), dtype=np.float32)
     v13_ev0 = np.zeros(1, dtype=np.float64)
     s13_ev0 = np.zeros(6, dtype=np.float64)
-    assert fn13(
-        n_sol, n_blk, rcut, w_scale, alpha, -0.8, 0.4,
-        tab4.ctypes.data, scx4.ctypes.data, sctype.ctypes.data,
-        b0.ctypes.data, b1.ctypes.data, b2.ctypes.data, 0,
-        g13_ev0.ctypes.data, v13_ev0.ctypes.data, s13_ev0.ctypes.data,
-    ) == 0
+    assert (
+        fn13(
+            n_sol,
+            n_blk,
+            rcut,
+            w_scale,
+            alpha,
+            -0.8,
+            0.4,
+            tab4.ctypes.data,
+            scx4.ctypes.data,
+            sctype.ctypes.data,
+            b0.ctypes.data,
+            b1.ctypes.data,
+            b2.ctypes.data,
+            0,
+            g13_ev0.ctypes.data,
+            v13_ev0.ctypes.data,
+            s13_ev0.ctypes.data,
+        )
+        == 0
+    )
     np.testing.assert_allclose(g13_ev0, g13_ev2, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(np.sum(g13_ev2, axis=0), 0.0, atol=1e-5)
     assert np.isfinite(v13_ev2[0])
@@ -845,10 +942,21 @@ extern "C" int run_csr_gpu(
     # 4. Verify CsrPairSpec GPU (both fp64 and fp32_accum_fp64) vs O(N^2) Python oracle!
     fn_csr = lib.run_csr_gpu
     fn_csr.argtypes = [
-        ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
     ]
     fn_csr.restype = ctypes.c_int
     csr_rp = [0]
@@ -866,12 +974,26 @@ extern "C" int run_csr_gpu(
         g_c = np.zeros((n_pts, 3), dtype=np.float64)
         v_c = np.zeros(1, dtype=np.float64)
         s_c = np.zeros(6, dtype=np.float64)
-        assert fn_csr(
-            n_pts, use_spfp, float(rcut), float(w_scale), float(alpha),
-            tab4_f64.ctypes.data, t_pts.ctypes.data, w_pts.ctypes.data, coords.ctypes.data,
-            csr_rp_a.ctypes.data, csr_ci_a.ctypes.data, len(csr_ci),
-            g_c.ctypes.data, v_c.ctypes.data, s_c.ctypes.data,
-        ) == 0
+        assert (
+            fn_csr(
+                n_pts,
+                use_spfp,
+                float(rcut),
+                float(w_scale),
+                float(alpha),
+                tab4_f64.ctypes.data,
+                t_pts.ctypes.data,
+                w_pts.ctypes.data,
+                coords.ctypes.data,
+                csr_rp_a.ctypes.data,
+                csr_ci_a.ctypes.data,
+                len(csr_ci),
+                g_c.ctypes.data,
+                v_c.ctypes.data,
+                s_c.ctypes.data,
+            )
+            == 0
+        )
         np.testing.assert_allclose(g_c, g_ref, rtol=tol, atol=tol)
         np.testing.assert_allclose(float(v_c[0]), e_ref, rtol=tol, atol=tol)
         np.testing.assert_allclose(s_c, s_ref, rtol=tol, atol=tol)

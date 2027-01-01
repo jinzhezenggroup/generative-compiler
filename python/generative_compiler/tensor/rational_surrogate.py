@@ -48,14 +48,8 @@ class Rat44Coeffs:
         """Evaluate ``R_{4,4}(r2 * inv_r2_max)`` in Python float arithmetic."""
         t = r2 * self.inv_r2_max
         t2 = t * t
-        num = (
-            (self.a4 * t2 + (self.a3 * t + self.a2)) * t2
-            + (self.a1 * t + self.a0)
-        )
-        den = (
-            (self.b4 * t2 + (self.b3 * t + self.b2)) * t2
-            + (self.b1 * t + 1.0)
-        )
+        num = (self.a4 * t2 + (self.a3 * t + self.a2)) * t2 + (self.a1 * t + self.a0)
+        den = (self.b4 * t2 + (self.b3 * t + self.b2)) * t2 + (self.b1 * t + 1.0)
         return num / den
 
 
@@ -105,7 +99,9 @@ def fit_rat44_minimax(
 
     # Verify pole-freedom on a dense grid.
     t_chk = np.linspace(0.0, 1.0, 1025, dtype=np.float64)
-    y_chk = np.array([float(fn_r2(float(tk * r2_max))) for tk in t_chk], dtype=np.float64)
+    y_chk = np.array(
+        [float(fn_r2(float(tk * r2_max))) for tk in t_chk], dtype=np.float64
+    )
     tc2 = t_chk * t_chk
     num_chk = c[0] + c[1] * t_chk + c[2] * tc2 + c[3] * tc2 * t_chk + c[4] * tc2 * tc2
     den_chk = 1.0 + c[5] * t_chk + c[6] * tc2 + c[7] * tc2 * t_chk + c[8] * tc2 * tc2
