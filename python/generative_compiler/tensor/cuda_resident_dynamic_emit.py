@@ -10345,12 +10345,25 @@ __global__ void __launch_bounds__(256) {kname}(
         has_inline_mma = bool(reg_mma_specs)
         step_ws = [int(_sym_product(sym_shapes[s]).factor) for s in active_eval_steps]
         max_inner = max(step_ws, default=0)
-        wide_work = sum(w for w in step_ws if w >= 16)
-        narrow_work = sum(w for w in step_ws if w < 16)
+        has_warp_mm = any(
+            plan.steps[s].node.op == "einsum"
+            and len(plan.steps[s].inputs) == 2
+            and len(sym_shapes[s]) == 3
+            and int(_sym_product(sym_shapes[s]).factor) >= 16
+            for s in active_eval_steps
+        )
+        # Exact warp lane-cycle cost model: executing a width-w step on kNodeW
+        # lanes occupies ceil(w / kNodeW) * kNodeW lane-cycles. Avoid forcing
+        # narrow-dominated regions (e.g. 20+ width-1..4 ops and only 2-3 width-32
+        # ops) to kNodeW=32 where 75-87% of warp lanes sit idle.
+        cost_w8 = sum(((w + 7) // 8) * 8 for w in step_ws if w > 0)
+        cost_w32 = sum(((w + 31) // 32) * 32 for w in step_ws if w > 0)
         prefer_w32 = (
             has_inline_mma
             or bool(reg_scatters)
-            or (max_inner >= 32 and (max_inner >= 64 or wide_work >= narrow_work))
+            or has_warp_mm
+            or max_inner >= 64
+            or (max_inner >= 32 and cost_w32 * 2 <= cost_w8 * 3)
         )
 
         # Per-step lane-register promotion for kNodeW=32 regions (runs BEFORE
@@ -18097,7 +18110,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
         # injective static zero-pad scatters (e.g. padding a `(sym, M_in, W)`
         # tensor into `(sym, M_out, W)` with `W % 4 == 0`), avoiding 4x scalar
         # modulo/div and lowp<->fp32 round-trips on zero lanes.
-        _vec4_zpad_scatter: tuple[int, int, int, int, int, int, bool] | None = None
+        _vec4_zpad_scatter: tuple[int, int, int, int, int, int, int, bool] | None = None
         if (
             can_vec4_gen
             and step.node.op == "scatter_add"
@@ -18109,11 +18122,59 @@ __global__ void __launch_bounds__(256) {kname_e}(
             and all(d.is_static for d in sym_shapes[i][1:])
         ):
             _sc_src = step.inputs[0]
+            # Peel contiguous virtual reshape/slice views to a materialized backing slot
+            # so zero-pad scatters of sliced buffers also hit the vectorized fast path.
+            _sc_base = _sc_src
+            _sc_col_off = 0
+            _sc_peel_ok = True
+            _sc_saw_slice = False
+            while plan.steps[_sc_base].virtual:
+                _st_p = plan.steps[_sc_base]
+                _op_p = _st_p.node.op
+                if _op_p in ("reshape", "stop_gradient") and len(_st_p.inputs) == 1:
+                    _sc_base = _st_p.inputs[0]
+                elif _op_p == "slice" and len(_st_p.inputs) == 1:
+                    _p_in = _st_p.inputs[0]
+                    _p_sh = sym_shapes[_p_in]
+                    _p_rngs = tuple(_st_p.node.attrs["ranges"])
+                    if (
+                        _leading_sym_axis(_p_sh, lead_sym_g) == 0
+                        and all(d.is_static for d in _p_sh[1:])
+                        and len(_p_rngs) == len(_p_sh)
+                        and _p_rngs[0][0] == 0
+                        and _p_rngs[0][1] == int(_st_p.node.spec.shape[0])
+                    ):
+                        _sliced_axes = [
+                            ax
+                            for ax in range(1, len(_p_sh))
+                            if _p_rngs[ax] != (0, int(_p_sh[ax].factor))
+                        ]
+                        if len(_sliced_axes) == 1:
+                            _sax = _sliced_axes[0]
+                            _pre_prod = 1
+                            for _d_pre in _p_sh[1:_sax]:
+                                _pre_prod *= int(_d_pre.factor)
+                            _post_prod = 1
+                            for _d_post in _p_sh[_sax + 1 :]:
+                                _post_prod *= int(_d_post.factor)
+                            if _pre_prod == 1:
+                                _sc_col_off += int(_p_rngs[_sax][0]) * _post_prod
+                                _sc_saw_slice = True
+                                _sc_base = _p_in
+                                continue
+                    _sc_peel_ok = False
+                    break
+                else:
+                    _sc_peel_ok = False
+                    break
             if (
-                not plan.steps[_sc_src].virtual
-                and _sc_src in dyn_slot_id
-                and (i in fp16_dyn_steps) == (_sc_src in fp16_dyn_steps)
-                and plan.steps[_sc_src].node.spec.dtype == "float32"
+                _sc_peel_ok
+                and not plan.steps[_sc_base].virtual
+                and _sc_base in dyn_slot_id
+                and (i in fp16_dyn_steps) == (_sc_base in fp16_dyn_steps)
+                and plan.steps[_sc_base].node.spec.dtype == "float32"
+                and _leading_sym_axis(sym_shapes[_sc_base], lead_sym_g) == 0
+                and all(d.is_static for d in sym_shapes[_sc_base][1:])
                 and _leading_sym_axis(sym_shapes[_sc_src], lead_sym_g) == 0
                 and all(d.is_static for d in sym_shapes[_sc_src][1:])
                 and len(sym_shapes[_sc_src]) == len(sym_shapes[i])
@@ -18132,25 +18193,36 @@ __global__ void __launch_bounds__(256) {kname_e}(
                         if ax != _sc_ax
                     )
                 ):
+                    _sc_mid = 1
+                    for _d_m in sym_shapes[i][1:_sc_ax]:
+                        _sc_mid *= int(_d_m.factor)
                     _sc_tail = 1
                     for _d_t in sym_shapes[i][_sc_ax + 1 :]:
                         _sc_tail *= int(_d_t.factor)
                     _sc_out_ax = int(sym_shapes[i][_sc_ax].factor)
                     _sc_in_ax = int(sym_shapes[_sc_src][_sc_ax].factor)
+                    _sc_base_row = int(_sym_product(sym_shapes[_sc_base]).factor)
+                    _sc_block_in_val = _sc_in_ax * _sc_tail
                     if (
                         (_sc_tail % 4) == 0
+                        and (_sc_col_off % 4) == 0
+                        and (_sc_base_row % 4) == 0
+                        and (not _sc_saw_slice or _sc_mid == 1)
                         and _sc_in_ax == len(_sc_idxs)
                         and 0 <= _sc_idxs[0]
                         and _sc_idxs[0] + _sc_in_ax <= _sc_out_ax
                     ):
-                        _sc_src_inner = int(_sym_product(sym_shapes[_sc_src]).factor)
+                        _sc_src_stride = (
+                            _sc_base_row if _sc_saw_slice else _sc_block_in_val
+                        )
                         _vec4_zpad_scatter = (
-                            _sc_src,
+                            _sc_base,
                             _sc_tail,
                             _sc_out_ax,
                             _sc_in_ax,
                             _sc_idxs[0],
-                            _sc_src_inner,
+                            _sc_src_stride,
+                            _sc_col_off,
                             i in fp16_dyn_steps,
                         )
         if _vec4_zpad_scatter is not None:
@@ -18160,12 +18232,12 @@ __global__ void __launch_bounds__(256) {kname_e}(
                 _zs_out_ax,
                 _zs_in_ax,
                 _zs_lo,
-                _zs_src_inner,
+                _zs_src_stride,
+                _zs_col_off,
                 _zs_lp,
             ) = _vec4_zpad_scatter
             _zs_hi = _zs_lo + _zs_in_ax
             _zs_block_out = _zs_out_ax * _zs_tail
-            _zs_block_in = _zs_in_ax * _zs_tail
             _zs_vec_ty = "uint2" if _zs_lp else "float4"
             _zs_el_ty = lowp_ty if _zs_lp else "float"
             _zs_zero = (
@@ -18175,6 +18247,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
             )
             _zs_dst_off = dyn_slot_id[i]
             _zs_src_off = dyn_slot_id[_zs_src]
+            _zs_off_term = f" + {_zs_col_off}LL" if _zs_col_off > 0 else ""
             body_gen = (
                 f"  const int64_t idx4 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4LL;\n"
                 f"  if (idx4 >= count) return;\n"
@@ -18184,7 +18257,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
                 f"  {_zs_vec_ty} v_out = {_zs_zero};\n"
                 f"  if (sc_t >= {_zs_lo}u && sc_t < {_zs_hi}u) {{\n"
                 f"    const int64_t tail_off = blk_rem - static_cast<int64_t>(sc_t) * {_zs_tail}LL;\n"
-                f"    const int64_t src_idx4 = blk_i * {_zs_block_in}LL + static_cast<int64_t>(sc_t - {_zs_lo}u) * {_zs_tail}LL + tail_off;\n"
+                f"    const int64_t src_idx4 = blk_i * {_zs_src_stride}LL{_zs_off_term} + static_cast<int64_t>(sc_t - {_zs_lo}u) * {_zs_tail}LL + tail_off;\n"
                 f"    v_out = __ldg(reinterpret_cast<const {_zs_vec_ty}*>(reinterpret_cast<const {_zs_el_ty}*>(dyn_arena + dyn_off_{_zs_src_off}) + src_idx4));\n"
                 f"  }}\n"
                 f"  *reinterpret_cast<{_zs_vec_ty}*>(reinterpret_cast<{_zs_el_ty}*>(dyn_arena + dyn_off_{_zs_dst_off}) + idx4) = v_out;"
@@ -18652,11 +18725,12 @@ __global__ void __launch_bounds__(256) {kname}(
 
         def _pick_seg_chunk_size(peak_bpu: int, ext_bpu: int) -> int:
             # Programs with static-output accumulators (dynamic-K weight-gradient
-            # GEMMs) stream saved activations across phases and re-read chunk
-            # activations repeatedly without CSR scan overhead, so require local
-            # + 0.5x cross-segment working set to fit within half L2 for 64K
-            # chunks across all segments; inference graphs with CSR scatters keep
-            # local peak within full L2 to amortize per-chunk launch/CSR cost.
+            # GEMMs) amortize per-chunk split-K atomic epilogues across larger
+            # chunks as long as local + 0.5x cross-segment working set fits
+            # within L2 (allowing 64K/128K chunks on large-L2 targets while
+            # keeping wider FP32 segments at 32K to prevent L2 thrashing).
+            # Inference graphs with CSR scatters keep local peak within full L2
+            # to amortize per-chunk launch/CSR overhead.
             eff_bpu = peak_bpu + (ext_bpu // 2)
             if _n_only_demat:
                 if target_sm_major >= 10 and peak_bpu * 262144 <= _target_l2_bytes:
@@ -18677,7 +18751,15 @@ __global__ void __launch_bounds__(256) {kname}(
                 and peak_bpu * 65536 <= _full_l2
             ):
                 return 65536
-            if target_sm_major >= 10 and eff_bpu * 65536 <= _half_l2:
+            if (
+                any_static_accum
+                and target_sm_major >= 10
+                and eff_bpu * 131072 <= _full_l2
+            ):
+                return 131072
+            if target_sm_major >= 10 and eff_bpu * 65536 <= (
+                _full_l2 if any_static_accum else _half_l2
+            ):
                 return 65536
             if peak_bpu * 32768 <= _full_l2:
                 return 32768
