@@ -688,7 +688,7 @@ def match_bss_inline_edge_csr(
         changed = False
         for s, sh in enumerate(sym_shapes):
             if (
-                _is_e_step(sh)
+                _is_e_step(sh, edge_sym)
                 and s not in all_e_accounted
                 and s not in extra_virt_e
                 and plan.steps[s].virtual
@@ -699,7 +699,7 @@ def match_bss_inline_edge_csr(
     all_e_accounted |= extra_virt_e
 
     for s, sh in enumerate(sym_shapes):
-        if not _is_e_step(sh):
+        if not _is_e_step(sh, edge_sym):
             continue
         if s not in all_e_accounted:
             return None
@@ -831,10 +831,20 @@ _SCALAR_VIEW_OPS = frozenset(
 
 
 def _scalar_step_shape_1(
-    sym_shapes: list[tuple[SymDim, ...]], s: int
+    sym_shapes: list[tuple[SymDim, ...]], s: int, edge_sym: str | None = None
 ) -> tuple[int, ...]:
     sh = sym_shapes[s]
-    if _is_e_step(sh):
+    is_dyn_lead = (
+        _is_e_step(sh, edge_sym)
+        if edge_sym is not None
+        else (
+            bool(sh)
+            and sh[0].sym is not None
+            and sh[0].factor == 1
+            and all(d.sym is None for d in sh[1:])
+        )
+    )
+    if is_dyn_lead:
         return (1, *_tail_shape(sh))
     return tuple(int(d.factor) for d in sh)
 
@@ -969,7 +979,7 @@ def _compute_scalar_live_elements(
                     _mark(ch, ck, 1)
         elif op == "einsum":
             in0_s, in1_s = st.inputs
-            e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+            e_in_s = in0_s if not _is_static_step(sym_shapes[in0_s]) else in1_s
             k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
             m_dim = int(prod(out_sh))
             # If this einsum can be outer-k streamed (m_dim <= 16 < k_dim), each
@@ -1270,7 +1280,7 @@ def _emit_scalar_edge_subgraph(
             elif _is_elem_inline(step_id, elem_k):
                 if op == "einsum":
                     in0_s, in1_s = st.inputs
-                    e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+                    e_in_s = in0_s if not _is_static_step(sym_shapes[in0_s]) else in1_s
                     k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
                     u_deps: set[int] = set()
                     for kk in range(k_dim):
@@ -1507,7 +1517,9 @@ def _emit_scalar_edge_subgraph(
             out_lbl = tuple(int(x) for x in a["output"])
             coef = a.get("coefficient", (1, 1))
             in0_s, in1_s = st.inputs
-            if _is_e_step(sym_shapes[in0_s]) and _is_static_step(sym_shapes[in1_s]):
+            if (not _is_static_step(sym_shapes[in0_s])) and _is_static_step(
+                sym_shapes[in1_s]
+            ):
                 e_in_s, w_in_s = in0_s, in1_s
                 e_lbl, w_lbl = labels[0], labels[1]
             else:
@@ -1871,10 +1883,14 @@ def _emit_scalar_edge_subgraph(
             out_lbl = tuple(int(x) for x in a["output"])
             coef = a.get("coefficient", (1, 1))
             in0_s, in1_s = st.inputs
-            if _is_e_step(sym_shapes[in0_s]) and _is_static_step(sym_shapes[in1_s]):
+            if (not _is_static_step(sym_shapes[in0_s])) and _is_static_step(
+                sym_shapes[in1_s]
+            ):
                 e_in_s, w_in_s = in0_s, in1_s
                 e_lbl, w_lbl = labels[0], labels[1]
-            elif _is_e_step(sym_shapes[in1_s]) and _is_static_step(sym_shapes[in0_s]):
+            elif (not _is_static_step(sym_shapes[in1_s])) and _is_static_step(
+                sym_shapes[in0_s]
+            ):
                 e_in_s, w_in_s = in1_s, in0_s
                 e_lbl, w_lbl = labels[1], labels[0]
             else:

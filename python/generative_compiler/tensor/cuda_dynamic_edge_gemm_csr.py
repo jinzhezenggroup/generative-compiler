@@ -117,6 +117,8 @@ class EdgeGemmCsrMatch:
     all_absorbed_e_steps: frozenset[int]
     supports_csr_x4_bridge: bool
     cost: EdgeDematCostDecision
+    row_sym: str = "N"
+    edge_sym: str = "E"
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,7 @@ def _match_static_edge_einsum(
     mutable_static_steps: frozenset[int],
     static_offsets: typing.Mapping[int, int],
     uniform_constants: typing.Mapping[int, typing.Any],
+    edge_sym: str = "E",
 ) -> tuple[EdgeGemmProjection | None, str | None]:
     """Validate a per-edge ``einsum`` against a frozen static weight tensor.
 
@@ -216,7 +219,7 @@ def _match_static_edge_einsum(
     in0, in1 = st.inputs
     sh0, sh1 = sym_shapes[in0], sym_shapes[in1]
     sh_out = sym_shapes[s]
-    if not _is_e_step(sh_out):
+    if not _is_e_step(sh_out, edge_sym):
         return None, "unsupported_einsum_layout"
 
     labels = tuple(
@@ -226,10 +229,10 @@ def _match_static_edge_einsum(
     if len(labels) != 2:
         return None, "unsupported_einsum_layout"
 
-    if _is_e_step(sh0) and _is_static_step(sh1):
+    if _is_e_step(sh0, edge_sym) and _is_static_step(sh1):
         x_s, w_s = in0, in1
         lx, lw = labels[0], labels[1]
-    elif _is_e_step(sh1) and _is_static_step(sh0):
+    elif _is_e_step(sh1, edge_sym) and _is_static_step(sh0):
         x_s, w_s = in1, in0
         lx, lw = labels[1], labels[0]
     else:
@@ -267,7 +270,7 @@ def _match_static_edge_einsum(
     if (
         len(lx) != 2
         or len(x_sh) != 2
-        or x_sh[0] != SymDim("E", 1)
+        or x_sh[0] != SymDim(edge_sym, 1)
         or x_sh[1].sym is not None
     ):
         return None, "unsupported_einsum_layout"
@@ -287,7 +290,7 @@ def _match_static_edge_einsum(
         m_lbl = out_lbl[1]
         if m_lbl in (e_lbl, k_lbl):
             return None, "unsupported_einsum_layout"
-        if sh_out[0] != SymDim("E", 1) or sh_out[1].sym is not None:
+        if sh_out[0] != SymDim(edge_sym, 1) or sh_out[1].sym is not None:
             return None, "unsupported_einsum_layout"
         out_w = int(sh_out[1].factor)
         if lw == (k_lbl, m_lbl):
@@ -338,7 +341,7 @@ def _match_static_edge_einsum(
     if len(out_lbl) == 1 and len(lw) == 1 and len(w_sh) == 1 and len(sh_out) == 1:
         if out_lbl[0] != e_lbl or lw[0] != k_lbl or w_view_transposed:
             return None, "unsupported_einsum_layout"
-        if sh_out[0] != SymDim("E", 1) or int(w_sh[0].factor) != in_w:
+        if sh_out[0] != SymDim(edge_sym, 1) or int(w_sh[0].factor) != in_w:
             return None, "unsupported_einsum_layout"
         return (
             EdgeGemmProjection(
@@ -463,7 +466,7 @@ def _schedule_min_live_topo(
     widths: dict[int, int] = {
         s: (
             int(prod(_tail_shape(sym_shapes[s])))
-            if _is_e_step(sym_shapes[s]) and len(sym_shapes[s]) > 1
+            if (not _is_static_step(sym_shapes[s])) and len(sym_shapes[s]) > 1
             else 1
         )
         for s in steps_set
@@ -587,7 +590,11 @@ def _estimate_peak_live_floats(
     raw_w: dict[int, int] = {}
     for s in topo:
         sh = sym_shapes[s]
-        raw_w[s] = int(prod(_tail_shape(sh))) if _is_e_step(sh) and len(sh) > 1 else 1
+        raw_w[s] = (
+            int(prod(_tail_shape(sh)))
+            if (not _is_static_step(sh)) and len(sh) > 1
+            else 1
+        )
 
     # Determine whether each step needs a full-width register array or only O(1)
     # scalar temporaries within a fused same-width pointwise loop.
@@ -686,6 +693,9 @@ def match_edge_gemm_csr(
     max_weight_smem_bytes: int = 24576,
     max_regs_per_thread: int = 160,
     min_occupancy: float = 0.25,
+    row_sym: str = "N",
+    edge_sym: str = "E",
+    canonical_dst_idx_step: int | None = None,
 ) -> tuple[EdgeGemmCsrMatch | None, EdgeGemmCsrDiagnostic]:
     """Match small static-weight per-edge projections + epilogue + single CSR reduction.
 
@@ -696,10 +706,12 @@ def match_edge_gemm_csr(
     u_consts = uniform_constants or {}
     s_offs = static_offsets or {}
 
-    # Quick screen: only evaluate programs that actually have an E-axis einsum
+    # Quick screen: only evaluate programs that actually have an edge-axis einsum
     # and a runtime_indexed_scatter_add on axis 0.
     has_e_einsum = any(
-        i not in excluded_steps and st.node.op == "einsum" and _is_e_step(sym_shapes[i])
+        i not in excluded_steps
+        and st.node.op == "einsum"
+        and _is_e_step(sym_shapes[i], edge_sym)
         for i, st in enumerate(plan.steps)
     )
     if not has_e_einsum:
@@ -732,45 +744,47 @@ def match_edge_gemm_csr(
     allowed_e_inputs: set[int] = set()
 
     for inp_i in plan.inputs:
-        if not _is_e_step(sym_shapes[inp_i]):
+        if not _is_e_step(sym_shapes[inp_i], edge_sym):
             continue
         sh = sym_shapes[inp_i]
         dt = plan.steps[inp_i].node.spec.dtype
         name = plan.steps[inp_i].node.attrs.get("name")
-        if name == "dst_idx":
-            if sh != (SymDim("E", 1),) or dt != "int64":
+        if (canonical_dst_idx_step is not None and inp_i == canonical_dst_idx_step) or (
+            canonical_dst_idx_step is None and name == "dst_idx"
+        ):
+            if sh != (SymDim(edge_sym, 1),) or dt != "int64":
                 return _reject(
                     "unsupported_dtype",
-                    f"dst_idx must be int64 (E,), got {dt} {sh}.",
+                    f"dst_idx must be int64 ({edge_sym},), got {dt} {sh}.",
                 )
             dst_idx_step = inp_i
             allowed_e_inputs.add(inp_i)
         elif name == "dst_type_e":
-            if sh != (SymDim("E", 1),) or dt != "int64":
+            if sh != (SymDim(edge_sym, 1),) or dt != "int64":
                 return _reject(
                     "unsupported_dtype",
-                    f"dst_type_e must be int64 (E,), got {dt} {sh}.",
+                    f"dst_type_e must be int64 ({edge_sym},), got {dt} {sh}.",
                 )
             dst_type_e_step = inp_i
             allowed_e_inputs.add(inp_i)
         elif name == "src_type_e":
-            if sh != (SymDim("E", 1),) or dt != "int64":
+            if sh != (SymDim(edge_sym, 1),) or dt != "int64":
                 return _reject(
                     "unsupported_dtype",
-                    f"src_type_e must be int64 (E,), got {dt} {sh}.",
+                    f"src_type_e must be int64 ({edge_sym},), got {dt} {sh}.",
                 )
             src_type_e_step = inp_i
             allowed_e_inputs.add(inp_i)
         elif edge_vec_step is None and (
             name == "edge_vec"
-            or (len(sh) == 2 and sh[0] == SymDim("E", 1) and sh[1].sym is None)
+            or (len(sh) == 2 and sh[0] == SymDim(edge_sym, 1) and sh[1].sym is None)
         ):
             if dt != "float32":
                 return _reject(
                     "unsupported_dtype",
                     f"Edge input {name!r} has unsupported dtype {dt} (requires float32).",
                 )
-            if len(sh) != 2 or sh[0] != SymDim("E", 1) or sh[1].sym is not None:
+            if len(sh) != 2 or sh[0] != SymDim(edge_sym, 1) or sh[1].sym is not None:
                 return _reject(
                     "unsupported_edge_input",
                     f"Edge input {name!r} has unsupported shape {sh}.",
@@ -808,7 +822,9 @@ def match_edge_gemm_csr(
         pay_s, idx_s = st.inputs
         if idx_s != dst_idx_step:
             continue
-        if not _is_n_step(sym_shapes[i]) or not _is_e_step(sym_shapes[pay_s]):
+        if not _is_n_step(sym_shapes[i], row_sym) or not _is_e_step(
+            sym_shapes[pay_s], edge_sym
+        ):
             continue
         scatter_candidates.append((i, pay_s))
 
@@ -862,10 +878,10 @@ def match_edge_gemm_csr(
     for out_name, out_s in outputs_map.items():
         if out_s == edge_grad_step:
             continue
-        if _is_e_step(sym_shapes[out_s]):
+        if _is_e_step(sym_shapes[out_s], edge_sym):
             return _reject(
                 "extra_edge_output",
-                f"Program has extra E-axis output {out_name!r} (step {out_s}).",
+                f"Program has extra {edge_sym}-axis output {out_name!r} (step {out_s}).",
             )
 
     if edge_grad_step is not None:
@@ -877,7 +893,8 @@ def match_edge_gemm_csr(
                 f"edge_grad step {edge_grad_step} is folded into uniform_constants.",
             )
         if (
-            sym_shapes[edge_grad_step] != (SymDim("E", 1), SymDim(None, edge_vec_dim))
+            sym_shapes[edge_grad_step]
+            != (SymDim(edge_sym, 1), SymDim(None, edge_vec_dim))
             or plan.steps[edge_grad_step].node.spec.dtype != "float32"
         ):
             return _reject(
@@ -901,10 +918,10 @@ def match_edge_gemm_csr(
             continue
         if _is_static_step(sym_shapes[s]):
             continue
-        if not _is_e_step(sym_shapes[s]) or s in excluded_steps:
+        if not _is_e_step(sym_shapes[s], edge_sym) or s in excluded_steps:
             return _reject(
                 "unsupported_edge_dependency",
-                f"Forward E-axis step {s} depends on unsupported non-E step.",
+                f"Forward {edge_sym}-axis step {s} depends on unsupported non-edge step.",
             )
         st = plan.steps[s]
         if st.node.op == "einsum":
@@ -916,6 +933,7 @@ def match_edge_gemm_csr(
                 mutable_static_steps=mutable_static_steps,
                 static_offsets=s_offs,
                 uniform_constants=u_consts,
+                edge_sym=edge_sym,
             )
             if proj is None:
                 return _reject(
@@ -944,6 +962,7 @@ def match_edge_gemm_csr(
                 src_type_e_step=src_type_e_step,
                 static_offsets=s_offs,
                 uniform_constants=u_consts,
+                edge_sym=edge_sym,
             ):
                 sh_s = sym_shapes[s]
                 w_s = int(prod(_tail_shape(sh_s))) if len(sh_s) > 1 else 1
@@ -987,10 +1006,10 @@ def match_edge_gemm_csr(
                 continue
             if _is_static_step(sym_shapes[s]):
                 continue
-            if not _is_e_step(sym_shapes[s]) or s in excluded_steps:
+            if not _is_e_step(sym_shapes[s], edge_sym) or s in excluded_steps:
                 return _reject(
                     "unsupported_edge_dependency",
-                    f"Backward step {s} crosses out of E-axis via unsupported op.",
+                    f"Backward step {s} crosses out of {edge_sym}-axis via unsupported op.",
                 )
             st = plan.steps[s]
             if (
@@ -998,7 +1017,7 @@ def match_edge_gemm_csr(
                 and len(st.inputs) == 2
                 and tuple(st.node.attrs.get("axes", ())) == (0,)
                 and st.inputs[1] == dst_idx_step
-                and _is_n_step(sym_shapes[st.inputs[0]])
+                and _is_n_step(sym_shapes[st.inputs[0]], row_sym)
             ):
                 cand_dout = st.inputs[0]
                 dout_tail = _tail_shape(sym_shapes[cand_dout])
@@ -1049,6 +1068,7 @@ def match_edge_gemm_csr(
                     mutable_static_steps=mutable_static_steps,
                     static_offsets=s_offs,
                     uniform_constants=u_consts,
+                    edge_sym=edge_sym,
                 )
                 if proj is None:
                     return _reject(
@@ -1077,6 +1097,7 @@ def match_edge_gemm_csr(
                     src_type_e_step=src_type_e_step,
                     static_offsets=s_offs,
                     uniform_constants=u_consts,
+                    edge_sym=edge_sym,
                 ):
                     sh_s = sym_shapes[s]
                     w_s = int(prod(_tail_shape(sh_s))) if len(sh_s) > 1 else 1
@@ -1106,7 +1127,7 @@ def match_edge_gemm_csr(
         if i in allowed_e_inputs or i in absorbed_all or i in excluded_steps:
             continue
         if (
-            _is_e_step(sym_shapes[i])
+            _is_e_step(sym_shapes[i], edge_sym)
             and st.virtual
             and all(
                 (
@@ -1166,10 +1187,10 @@ def match_edge_gemm_csr(
             or i in excluded_steps
         ):
             continue
-        if _is_e_step(sym_shapes[i]):
+        if _is_e_step(sym_shapes[i], edge_sym):
             return _reject(
                 "unabsorbed_edge_steps",
-                f"Unabsorbed E-axis step {i} ({st.node.op}) remains outside matched chain.",
+                f"Unabsorbed {edge_sym}-axis step {i} ({st.node.op}) remains outside matched chain.",
             )
 
     # Verify all static inputs referenced by fwd/bwd are immutable and float32/int64.
@@ -1291,9 +1312,9 @@ def match_edge_gemm_csr(
     )
 
     avg_deg_hint: float | None = None
-    if trace_extents and "N" in trace_extents and "E" in trace_extents:
-        n_tr = int(trace_extents["N"])
-        e_tr = int(trace_extents["E"])
+    if trace_extents and row_sym in trace_extents and edge_sym in trace_extents:
+        n_tr = int(trace_extents[row_sym])
+        e_tr = int(trace_extents[edge_sym])
         if n_tr > 0 and e_tr > 0:
             # Trace extents are typically small (e.g. 6 atoms, 24 edges -> deg=4);
             # treat trace degree as a lower bound on physical graph degree for
@@ -1330,6 +1351,7 @@ def match_edge_gemm_csr(
         avg_degree_hint=avg_deg_hint,
         linear_final_projection=linear_final,
         linear_final_in_width=linear_in_w,
+        edge_sym=edge_sym,
     )
     if not cost.profitable:
         return _reject(
@@ -1365,6 +1387,8 @@ def match_edge_gemm_csr(
         all_absorbed_e_steps=all_absorbed,
         supports_csr_x4_bridge=supports_x4,
         cost=cost,
+        row_sym=row_sym,
+        edge_sym=edge_sym,
     )
     diag = EdgeGemmCsrDiagnostic(
         matched=True,
@@ -1464,7 +1488,7 @@ def _emit_edge_gemm_subgraph(
 
     def _full_shape_1(s: int) -> tuple[int, ...]:
         sh = sym_shapes[s]
-        if _is_e_step(sh):
+        if not _is_static_step(sh):
             return (1, *_tail_shape(sh))
         return tuple(int(d.factor) for d in sh)
 
@@ -1564,7 +1588,7 @@ def _emit_edge_gemm_subgraph(
                     if ch_root in static_offsets:
                         off = static_offsets[ch_root]
                         return f"__ldg(reinterpret_cast<const float*>(static_arena + {off}ULL) + {idx_var})"
-            elif _is_e_step(ch_sh):
+            elif not _is_static_step(ch_sh):
                 ch_w = int(prod(_tail_shape(ch_sh))) if len(ch_sh) > 1 else 1
                 if ch_w == 1:
                     return _get_exprs(ch)[0]

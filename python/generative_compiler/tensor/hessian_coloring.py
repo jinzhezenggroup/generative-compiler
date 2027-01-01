@@ -123,7 +123,7 @@ class HessianSupport:
     """
 
     coord_shape: tuple[int, ...]
-    granularity: typing.Literal["atom", "coord"]
+    granularity: typing.Literal["block", "atom", "coord"]
     adjacency: np.ndarray
     eligible: bool = True
     fallback_reason: str | None = None
@@ -136,14 +136,14 @@ class HessianSupport:
             raise ValueError(
                 f"coord_shape dimensions must be non-negative, got {c_shape}"
             )
-        if self.granularity not in ("atom", "coord"):
+        if self.granularity not in ("block", "atom", "coord"):
             raise ValueError(
-                f"granularity must be 'atom' or 'coord', got {self.granularity!r}"
+                f"granularity must be 'block', 'atom', or 'coord', got {self.granularity!r}"
             )
         adj = np.array(self.adjacency, dtype=np.bool_, copy=True)
         expected = (
             (c_shape[0] if c_shape else 1)
-            if self.granularity == "atom"
+            if self.granularity in ("block", "atom")
             else (math.prod(c_shape) if c_shape else 1)
         )
         if adj.ndim != 2 or adj.shape != (expected, expected):
@@ -165,20 +165,30 @@ class HessianSupport:
         return math.prod(self.coord_shape) if self.coord_shape else 1
 
     @property
-    def n_atoms(self) -> int:
-        """Leading site/atom count (``coord_shape[0]``, or 1 for scalar coord)."""
+    def n_blocks(self) -> int:
+        """Leading entity/block count (``coord_shape[0]``, or 1 for scalar coord)."""
         return self.coord_shape[0] if self.coord_shape else 1
 
     @property
-    def coord_axis_size(self) -> int:
-        """Product of trailing coordinate axes per atom (e.g. 3 for ``(N, 3)``)."""
+    def n_atoms(self) -> int:
+        """Backward-compatible alias for :attr:`n_blocks`."""
+        return self.n_blocks
+
+    @property
+    def block_size(self) -> int:
+        """Trailing elements per entity/block (``prod(coord_shape[1:])``, e.g. 3 for ``(N, 3)``)."""
         return math.prod(self.coord_shape[1:]) if len(self.coord_shape) > 1 else 1
+
+    @property
+    def coord_axis_size(self) -> int:
+        """Backward-compatible alias for :attr:`block_size`."""
+        return self.block_size
 
     @property
     def nnz_coord(self) -> int:
         """Number of supported ``(row, col)`` entries at coordinate granularity."""
-        if self.granularity == "atom":
-            c = self.coord_axis_size
+        if self.granularity in ("block", "atom"):
+            c = self.block_size
             return int(np.count_nonzero(self.adjacency)) * (c * c)
         return int(np.count_nonzero(self.adjacency))
 
@@ -192,7 +202,7 @@ class HessianSupport:
         """Return the ``(D, D)`` boolean coordinate-level Hessian support mask."""
         if self.granularity == "coord":
             return self.adjacency.copy()
-        c = self.coord_axis_size
+        c = self.block_size
         if c == 1:
             return self.adjacency.copy()
         return np.kron(self.adjacency, np.ones((c, c), dtype=np.bool_))
@@ -201,7 +211,10 @@ class HessianSupport:
         """Return ``True`` iff ``self`` is a valid conservative superset of ``other``."""
         if self.coord_shape != other.coord_shape:
             return False
-        if self.granularity == "atom" and other.granularity == "atom":
+        if self.granularity in ("block", "atom") and other.granularity in (
+            "block",
+            "atom",
+        ):
             return not bool(np.any(other.adjacency & ~self.adjacency))
         return not bool(np.any(other.to_coord_mask() & ~self.to_coord_mask()))
 
@@ -218,7 +231,7 @@ class HessianColoringPlan:
 
     support: HessianSupport
     coord_shape: tuple[int, ...]
-    granularity: typing.Literal["atom", "coord"]
+    granularity: typing.Literal["block", "atom", "coord"]
     colors: np.ndarray
     num_atom_colors: int | None
     num_colors: int
@@ -228,6 +241,11 @@ class HessianColoringPlan:
     planning_time_s: float
     cache_hit: bool = False
     topology_signature: str | None = None
+
+    @property
+    def num_block_colors(self) -> int | None:
+        """Domain-neutral alias for :attr:`num_atom_colors`."""
+        return self.num_atom_colors
 
     def __post_init__(self) -> None:
         arr = np.array(self.colors, dtype=np.int64, copy=True)
@@ -405,11 +423,12 @@ def _digest_array(arr: np.ndarray) -> str:
 
 def _explicit_support_signature(
     coord_shape: tuple[int, ...],
-    granularity: typing.Literal["atom", "coord"],
+    granularity: typing.Literal["block", "atom", "coord"],
     adjacency: np.ndarray,
 ) -> str:
+    canon_gran = "atom" if granularity == "block" else granularity
     sig_hash = hashlib.sha256()
-    sig_hash.update(f"explicit:{coord_shape}:{granularity}:".encode("ascii"))
+    sig_hash.update(f"explicit:{coord_shape}:{canon_gran}:".encode("ascii"))
     sig_hash.update(_digest_array(adjacency).encode("ascii"))
     return sig_hash.hexdigest()
 
@@ -479,7 +498,7 @@ def validate_explicit_hessian_support(
     support: typing.Any,
     coord_shape: Sequence[int],
     *,
-    granularity: typing.Literal["auto", "atom", "coord"] = "auto",
+    granularity: typing.Literal["auto", "block", "atom", "coord"] = "auto",
     symmetrize: bool = True,
     require_symmetric: bool = False,
 ) -> HessianSupport:
@@ -488,7 +507,7 @@ def validate_explicit_hessian_support(
     Accepted formats for ``support``:
     - An existing :class:`HessianSupport` instance (checked against ``coord_shape``,
       ``require_symmetric``, ``symmetrize``, and ``granularity``).
-    - A 2D boolean/numeric array of shape ``(n_atoms, n_atoms)`` (atom-level) or
+    - A 2D boolean/numeric array of shape ``(n_blocks, n_blocks)`` (block/atom-level) or
       ``(D, D)`` (coord-level), or a ``2 * len(coord_shape)``-D array of shape
       ``(*coord_shape, *coord_shape)`` (coord-level).
     - A CSR mapping ``{"indptr": ..., "indices": ...}`` or tagged 3-tuple
@@ -497,9 +516,9 @@ def validate_explicit_hessian_support(
       of equal-length 1D integer ``np.ndarray`` objects, or a sequence of
       ``(row, col)`` integer pairs.
     """
-    if granularity not in ("auto", "atom", "coord"):
+    if granularity not in ("auto", "block", "atom", "coord"):
         raise ValueError(
-            f"granularity must be 'auto', 'atom', or 'coord', got {granularity!r}"
+            f"granularity must be 'auto', 'block', 'atom', or 'coord', got {granularity!r}"
         )
     c_shape = tuple(int(d) for d in coord_shape)
     if any(d < 0 for d in c_shape):
@@ -512,10 +531,17 @@ def validate_explicit_hessian_support(
             raise ValueError(
                 f"HessianSupport coord_shape {support.coord_shape} != expected {c_shape}"
             )
+        resolved_gran: typing.Literal["block", "atom", "coord"]
         if granularity != "auto" and support.granularity != granularity:
-            if granularity == "coord" and support.granularity == "atom":
+            if granularity == "coord" and support.granularity in ("block", "atom"):
                 resolved_gran = "coord"
                 adj = support.to_coord_mask()
+            elif granularity in ("block", "atom") and support.granularity in (
+                "block",
+                "atom",
+            ):
+                resolved_gran = granularity
+                adj = support.adjacency.copy()
             else:
                 raise ValueError(
                     f"cannot narrow coord-level HessianSupport to granularity={granularity!r}"
@@ -539,9 +565,9 @@ def validate_explicit_hessian_support(
 
     def _resolve_size(
         hint_size: int | None = None,
-    ) -> tuple[typing.Literal["atom", "coord"], int]:
-        if granularity == "atom":
-            return "atom", n_atoms
+    ) -> tuple[typing.Literal["block", "atom", "coord"], int]:
+        if granularity in ("block", "atom"):
+            return granularity, n_atoms
         if granularity == "coord":
             return "coord", full_d
         if hint_size is not None:
@@ -551,7 +577,7 @@ def validate_explicit_hessian_support(
                 return ("atom", n_atoms) if n_atoms == full_d else ("coord", full_d)
         raise ValueError(
             f"cannot infer support granularity for size={hint_size} with "
-            f"n_atoms={n_atoms}, full_directions={full_d}; pass granularity='atom' or 'coord'"
+            f"n_blocks={n_atoms}, full_directions={full_d}; pass granularity='block', 'atom', or 'coord'"
         )
 
     if isinstance(support, Mapping):
@@ -601,9 +627,9 @@ def validate_explicit_hessian_support(
         if (
             arr.ndim == 2
             and arr.shape == (n_atoms, n_atoms)
-            and granularity in ("auto", "atom")
+            and granularity in ("auto", "block", "atom")
         ):
-            resolved_gran = "atom"
+            resolved_gran = "block" if granularity == "block" else "atom"
             adj = arr.astype(np.bool_, copy=True)
         elif (
             arr.ndim == 2
@@ -2490,7 +2516,7 @@ def plan_hessian_coloring(
     energy_output: str | None = None,
     coord_shape: Sequence[int] | None = None,
     explicit_support: typing.Any = None,
-    granularity: typing.Literal["auto", "atom", "coord"] = "auto",
+    granularity: typing.Literal["auto", "block", "atom", "coord"] = "auto",
     cache: HessianColoringCache | None = None,
     use_cache: bool = True,
     max_tracked_cells: int = 65536,
@@ -2504,9 +2530,9 @@ def plan_hessian_coloring(
     dense/ineligible or when coloring yields no reduction (``num_colors >= D``).
     """
     t0 = time.perf_counter()
-    if granularity not in ("auto", "atom", "coord"):
+    if granularity not in ("auto", "block", "atom", "coord"):
         raise ValueError(
-            f"granularity must be 'auto', 'atom', or 'coord', got {granularity!r}"
+            f"granularity must be 'auto', 'block', 'atom', or 'coord', got {granularity!r}"
         )
     active_cache = (
         _DEFAULT_COLORING_CACHE
@@ -2586,8 +2612,10 @@ def plan_hessian_coloring(
                 )
             c_shape = all_c[0].spec.shape
 
-        inferred_gran: typing.Literal["atom", "coord"] = (
-            "coord" if granularity == "coord" else "atom"
+        inferred_gran: typing.Literal["block", "atom", "coord"] = (
+            "coord"
+            if granularity == "coord"
+            else ("block" if granularity == "block" else "atom")
         )
         topo_sig = _compute_program_topology_signature(
             program, out_name, coord_input, c_shape, live_nodes, feeds
@@ -2618,11 +2646,21 @@ def plan_hessian_coloring(
             energy_output=out_name,
             max_tracked_cells=max_tracked_cells,
         )
-        if inferred_gran == "coord" and support.granularity == "atom":
+        if inferred_gran == "coord" and support.granularity in ("block", "atom"):
             support = HessianSupport(
                 coord_shape=support.coord_shape,
                 granularity="coord",
                 adjacency=support.to_coord_mask(),
+                eligible=support.eligible,
+                fallback_reason=support.fallback_reason,
+                source=support.source,
+                topology_signature=support.topology_signature,
+            )
+        elif inferred_gran == "block" and support.granularity == "atom":
+            support = HessianSupport(
+                coord_shape=support.coord_shape,
+                granularity="block",
+                adjacency=support.adjacency,
                 eligible=support.eligible,
                 fallback_reason=support.fallback_reason,
                 source=support.source,
@@ -2659,8 +2697,8 @@ def plan_hessian_coloring(
         unit_colors, num_unit_colors = color_column_intersection_graph(
             support, verify=True
         )
-        if support.granularity == "atom":
-            total_colors = num_unit_colors * support.coord_axis_size
+        if support.granularity in ("block", "atom"):
+            total_colors = num_unit_colors * support.block_size
             num_atom_colors: int | None = num_unit_colors
         else:
             total_colors = num_unit_colors
@@ -2807,7 +2845,7 @@ def accumulate_compressed_hessian_training_gradients(
     coord_input: str = "coord",
     energy_output: str | None = None,
     explicit_support: typing.Any = None,
-    granularity: typing.Literal["auto", "atom", "coord"] = "auto",
+    granularity: typing.Literal["auto", "block", "atom", "coord"] = "auto",
     target_layout: typing.Literal["auto", "matrix", "columns"] = "auto",
     hessian_weight: float = 1.0,
     block_size: int = 1,

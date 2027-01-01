@@ -47,7 +47,6 @@ from math import prod
 from .cuda_dynamic_bss_inline_edge import (
     _f32_lit,
     _f64_lit,
-    _is_e_step,
     _is_static_step,
     _ravel,
     _resolve_static_offset,
@@ -386,7 +385,7 @@ def _analyze_subwarp_plan(
             if ax != 1 or ph != 0:
                 return None
             in0_s, in1_s = st.inputs
-            e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+            e_in_s = in0_s if not _is_static_step(sym_shapes[in0_s]) else in1_s
             k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
             # Request sharded input when K >= ew and K <= 64, else replicated.
             if k_dim >= ew and k_dim <= 64:
@@ -525,7 +524,7 @@ def _analyze_subwarp_plan(
                         return None
             elif op == "einsum":
                 in0_s, in1_s = st.inputs
-                e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+                e_in_s = in0_s if not _is_static_step(sym_shapes[in0_s]) else in1_s
                 k_dim = int(prod(_scalar_step_shape_1(sym_shapes, e_in_s)))
                 if k_dim > 64:
                     return None
@@ -851,7 +850,7 @@ def _analyze_subwarp_plan(
 
         if op == "einsum":
             in0_s, in1_s = st.inputs
-            e_in_s = in0_s if _is_e_step(sym_shapes[in0_s]) else in1_s
+            e_in_s = in0_s if not _is_static_step(sym_shapes[in0_s]) else in1_s
             p_in = bwd_placements[e_in_s]
             m_dim = int(prod(sh1))
             if (
@@ -1132,7 +1131,7 @@ def _emit_sharded_subgraph(
         # Replicated input: either broadcast along out_pl.axis (extent 1 or full static)
         ch_sh1 = (
             _scalar_step_shape_1(sym_shapes, ch)
-            if _is_e_step(sym_shapes[ch])
+            if not _is_static_step(sym_shapes[ch])
             else tuple(int(d.factor) for d in sym_shapes[ch])
         )
         # Static constant / scalar broadcast
@@ -1574,7 +1573,9 @@ def _emit_sharded_subgraph(
             out_lbl = tuple(int(x) for x in a["output"])
             coef_f = float(Fraction(*a.get("coefficient", (1, 1))))
             in0_s, in1_s = st.inputs
-            if _is_e_step(sym_shapes[in0_s]) and _is_static_step(sym_shapes[in1_s]):
+            if (not _is_static_step(sym_shapes[in0_s])) and _is_static_step(
+                sym_shapes[in1_s]
+            ):
                 e_in_s, w_in_s = in0_s, in1_s
                 e_lbl, w_lbl = labels[0], labels[1]
             else:

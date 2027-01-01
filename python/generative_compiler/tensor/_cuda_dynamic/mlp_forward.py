@@ -35,7 +35,6 @@ from .mlp_match import (
     _is_uniform_value,
     _unwrap_identity_add,
     _unwrap_neg,
-    _unwrap_static_1d,
 )
 
 SUPPORTED_FORWARD_MLP_ACTIVATIONS: tuple[str, ...] = (
@@ -77,6 +76,33 @@ class FusedFp32ForwardMlpMatch:
     anchor_step: int
     absorbed_steps: frozenset[int]
     hbm_keep_steps: frozenset[int]
+    compute_dtype: str = "float32"
+
+
+def _unwrap_static_1d_dtype(
+    plan: typing.Any,
+    sym_shapes: list[tuple[SymDim, ...]],
+    static_offsets: dict[int, int],
+    idx: int,
+    expected_len: int,
+    expected_dtype: str,
+) -> int | None:
+    """Unwrap broadcast/reshape/unit-add to a static tensor of ``expected_len`` and ``expected_dtype``."""
+    cur = _unwrap_identity_add(plan, idx)
+    for _ in range(6):
+        st = plan.steps[cur]
+        if (
+            not st.virtual
+            and cur in static_offsets
+            and st.node.spec.dtype == expected_dtype
+            and _sym_product(sym_shapes[cur]) == SymDim(None, expected_len)
+        ):
+            return cur
+        if st.node.op in ("broadcast", "reshape") and len(st.inputs) == 1:
+            cur = _unwrap_identity_add(plan, st.inputs[0])
+            continue
+        break
+    return None
 
 
 def _match_optional_gemm_bias(
@@ -93,6 +119,7 @@ def _match_optional_gemm_bias(
     bias-free ``reshape?(gemm)`` candidates so both biased and bias-free layers
     match cleanly.
     """
+    gemm_dtype = plan.steps[gemm_step].node.spec.dtype
     out: list[tuple[int | None, int, set[int]]] = []
     cand_g_views: list[tuple[int, set[int]]] = [(gemm_step, set())]
     for c_r in sorted(consumers_all[gemm_step]):
@@ -108,7 +135,9 @@ def _match_optional_gemm_bias(
                 and tuple(st.node.attrs["coefficients"]) == ((1, 1), (1, 1))
             ):
                 other = st.inputs[1] if st.inputs[0] == g_v else st.inputs[0]
-                b_s = _unwrap_static_1d(plan, sym_shapes, static_offsets, other, width)
+                b_s = _unwrap_static_1d_dtype(
+                    plan, sym_shapes, static_offsets, other, width, gemm_dtype
+                )
                 if b_s is not None:
                     vsteps: set[int] = set(g_v_steps) | {c}
                     if plan.steps[other].virtual:
@@ -293,7 +322,14 @@ def _match_fwd_sigmoid(
             ):
                 continue
             other = st_n.inputs[1] if st_n.inputs[0] == g_v else st_n.inputs[0]
-            b_s = _unwrap_static_1d(plan, sym_shapes, static_offsets, other, h_width)
+            b_s = _unwrap_static_1d_dtype(
+                plan,
+                sym_shapes,
+                static_offsets,
+                other,
+                h_width,
+                plan.steps[gemm_step].node.spec.dtype,
+            )
             if b_s is None:
                 continue
             extra = set(g_v_steps) | {c_neg}
@@ -527,7 +563,7 @@ def match_fused_fp32_forward_mlp_chain(
     2-GEMM blocks (``X @ W1 -> act -> @ W2``) continue to route to the 2-GEMM
     Tensor Core / SIMT TileCrossGemm pass.
     """
-    # Include every unabsorbed FP32 direct-NN static-weight einsum on row_sym,
+    # Include every unabsorbed FP32/FP64 direct-NN static-weight einsum on row_sym,
     # even below the cuBLAS MAC threshold (e.g. 32x10 heads or 20x48 layers),
     # so small/pyramid pure-forward MLPs fuse completely into one SMEM kernel.
     cand_gemm_steps: set[int] = set(gemm_steps)
@@ -537,7 +573,7 @@ def match_fused_fp32_forward_mlp_chain(
             and not st_g.virtual
             and st_g.node.op == "einsum"
             and str(st_g.gemm) == "direct-NN"
-            and st_g.node.spec.dtype == "float32"
+            and st_g.node.spec.dtype in ("float32", "float64")
         ):
             cand_gemm_steps.add(idx_g)
     if len(cand_gemm_steps) < 2:
@@ -570,7 +606,8 @@ def match_fused_fp32_forward_mlp_chain(
         if g_step not in cand_gemm_steps:
             return None
         st = plan.steps[g_step]
-        if st.node.spec.dtype != "float32":
+        dt = st.node.spec.dtype
+        if dt not in ("float32", "float64"):
             return None
         if Fraction(*st.node.attrs["coefficient"]) != Fraction(1, 1):
             return None
@@ -579,9 +616,9 @@ def match_fused_fp32_forward_mlp_chain(
         if gemm_contract(st.node) is None:
             return None
         a_s, w_s = st.inputs[0], st.inputs[1]
-        if w_s not in static_offsets or plan.steps[w_s].node.spec.dtype != "float32":
+        if w_s not in static_offsets or plan.steps[w_s].node.spec.dtype != dt:
             return None
-        if plan.steps[a_s].node.spec.dtype != "float32":
+        if plan.steps[a_s].node.spec.dtype != dt:
             return None
         a_2d = _squeeze_to_2d(sym_shapes[a_s])
         c_2d = _squeeze_to_2d(sym_shapes[g_step])
@@ -862,12 +899,17 @@ def match_fused_fp32_forward_mlp_chain(
                 and st_n.node.op == "add"
                 and len(st_n.inputs) == 2
                 and tuple(st_n.node.attrs["coefficients"]) == ((1, 1), (1, 1))
-                and st_n.node.spec.dtype == "float32"
+                and st_n.node.spec.dtype == plan.steps[cur].node.spec.dtype
                 and cur in st_n.inputs
             ):
                 other = st_n.inputs[1] if st_n.inputs[0] == cur else st_n.inputs[0]
-                b_cand = _unwrap_static_1d(
-                    plan, sym_shapes, static_offsets, other, width
+                b_cand = _unwrap_static_1d_dtype(
+                    plan,
+                    sym_shapes,
+                    static_offsets,
+                    other,
+                    width,
+                    st_n.node.spec.dtype,
                 )
                 if b_cand is not None:
                     b_step = b_cand
@@ -925,14 +967,25 @@ def match_fused_fp32_forward_mlp_chain(
 
         d_in = layers[0].in_width
         d_out = layers[-1].out_width
-        if not (1 <= d_in <= max_d_in and d_out >= 1):
+        compute_dtype = plan.steps[layers[0].weight_step].node.spec.dtype
+        if compute_dtype not in ("float32", "float64"):
             return None
-        if any(not (1 <= ly.out_width <= max_hidden) for ly in layers[:-1]):
+        if any(
+            plan.steps[ly.weight_step].node.spec.dtype != compute_dtype for ly in layers
+        ):
+            return None
+        eff_max_hidden = (
+            min(max_hidden, 256) if compute_dtype == "float64" else max_hidden
+        )
+        eff_max_d_in = min(max_d_in, 256) if compute_dtype == "float64" else max_d_in
+        if not (1 <= d_in <= eff_max_d_in and d_out >= 1):
+            return None
+        if any(not (1 <= ly.out_width <= eff_max_hidden) for ly in layers[:-1]):
             return None
         if not (
             not plan.steps[x_step].virtual
             and is_dynamic_step[x_step]
-            and plan.steps[x_step].node.spec.dtype == "float32"
+            and plan.steps[x_step].node.spec.dtype == compute_dtype
             and _sym_product(sym_shapes[x_step]) == SymDim(row_sym, d_in)
         ):
             return None
@@ -987,6 +1040,7 @@ def match_fused_fp32_forward_mlp_chain(
             anchor_step=anchor_step,
             absorbed_steps=frozenset(absorbed),
             hbm_keep_steps=frozenset((x_step, out_step)),
+            compute_dtype=compute_dtype,
         )
 
     candidates: list[FusedFp32ForwardMlpMatch] = []
@@ -1022,7 +1076,7 @@ def match_fused_fp32_forward_mlp_chain(
     for dot_step, (last_h, w_out, h_width, alpha) in sorted(row_dot_info.items()):
         if w_out not in static_offsets or alpha != 1.0:
             continue
-        if plan.steps[w_out].node.spec.dtype != "float32":
+        if plan.steps[w_out].node.spec.dtype not in ("float32", "float64"):
             continue
         hidden_layers, raw_x, hidden_steps = _walk_hidden_chain(last_h)
         if len(hidden_layers) < 2:
@@ -1073,24 +1127,48 @@ def match_fused_fp32_forward_mlp_chain(
     return max(candidates, key=lambda c: (len(c.absorbed_steps), len(c.layers)))
 
 
-def _emit_fwd_act_expr(activation: str, z_var: str, y_var: str, indent: str) -> str:
-    """Emit inline CUDA FP32 activation expression ``y_var = act(z_var)``."""
+def _emit_fwd_act_expr(
+    activation: str,
+    z_var: str,
+    y_var: str,
+    indent: str,
+    *,
+    compute_dtype: str = "float32",
+) -> str:
+    """Emit inline CUDA FP32/FP64 activation expression ``y_var = act(z_var)``."""
+    is_f64 = compute_dtype == "float64"
+    ct = "double" if is_f64 else "float"
+    zero = "0.0" if is_f64 else "0.0f"
     if activation == "linear":
-        return f"{indent}float {y_var} = {z_var};\n"
+        return f"{indent}{ct} {y_var} = {z_var};\n"
     if activation == "silu":
+        sig_expr = (
+            f"1.0 / (1.0 + exp(-{z_var}))"
+            if is_f64
+            else f"__fdividef(1.0f, 1.0f + __expf(-{z_var}))"
+        )
         return (
-            f"{indent}const float _sig_{y_var} = __fdividef(1.0f, 1.0f + __expf(-{z_var}));\n"
-            f"{indent}float {y_var} = {z_var} * _sig_{y_var};\n"
+            f"{indent}const {ct} _sig_{y_var} = {sig_expr};\n"
+            f"{indent}{ct} {y_var} = {z_var} * _sig_{y_var};\n"
         )
     if activation == "tanh":
-        return f"{indent}float {y_var} = tanhf({z_var});\n"
+        fn = "tanh" if is_f64 else "tanhf"
+        return f"{indent}{ct} {y_var} = {fn}({z_var});\n"
     if activation == "sigmoid":
-        return f"{indent}float {y_var} = __fdividef(1.0f, 1.0f + __expf(-{z_var}));\n"
+        sig_expr = (
+            f"1.0 / (1.0 + exp(-{z_var}))"
+            if is_f64
+            else f"__fdividef(1.0f, 1.0f + __expf(-{z_var}))"
+        )
+        return f"{indent}{ct} {y_var} = {sig_expr};\n"
     if activation == "relu":
-        return f"{indent}float {y_var} = ({z_var} > 0.0f) ? {z_var} : 0.0f;\n"
+        return f"{indent}{ct} {y_var} = ({z_var} > {zero}) ? {z_var} : {zero};\n"
     if activation == "relu_ge":
-        return f"{indent}float {y_var} = ({z_var} >= 0.0f) ? {z_var} : 0.0f;\n"
+        return f"{indent}{ct} {y_var} = ({z_var} >= {zero}) ? {z_var} : {zero};\n"
     if activation == "softplus":
+        if is_f64:
+            # For z > 40.0, log1p(exp(z)) == z to full IEEE FP64 precision.
+            return f"{indent}double {y_var} = ({z_var} > 40.0) ? {z_var} : log1p(exp({z_var}));\n"
         # For z > 20.0f, log1p(exp(z)) == z to full IEEE FP32 precision.
         return f"{indent}float {y_var} = ({z_var} > 20.0f) ? {z_var} : log1pf(__expf({z_var}));\n"
     raise ValueError(f"Unsupported pure-forward fused MLP activation: {activation!r}")
@@ -1106,14 +1184,20 @@ def emit_fused_fp32_forward_mlp_kernels(
     x_is_lowp: bool = False,
     use_bf16: bool = False,
 ) -> tuple[str, str]:
-    """Emit a single-launch ping-pong SMEM FP32 pure-forward fused MLP CUDA kernel.
+    """Emit a single-launch ping-pong SMEM FP32/FP64 pure-forward fused MLP CUDA kernel.
 
     Returns ``(kernel_def, eval_launch_stmt)``. Requires zero load-time weight
     transposes and zero dynamic scratch buffers.
     """
+    is_f64 = match.compute_dtype == "float64"
+    ct = "double" if is_f64 else "float"
+    fma_fn = "fma" if is_f64 else "fmaf"
+    zero_lit = "0.0" if is_f64 else "0.0f"
+    elem_bytes = 8 if is_f64 else 4
+
     d_in = match.d_in
     out_ctype = "double" if match.out_dtype == "float64" else "float"
-    kname = f"{prefix}fused_fwd_mlp_fp32"
+    kname = f"{prefix}fused_fwd_mlp_{'fp64' if is_f64 else 'fp32'}"
 
     # Intermediate activations stay in ping-pong SMEM; the final layer writes
     # directly to HBM, so d_out is completely unconstrained by SMEM capacity!
@@ -1123,11 +1207,11 @@ def emit_fused_fp32_forward_mlp_kernels(
     # (safely under the 48 KiB default static SMEM limit on every CUDA arch).
     tile_m = 8
     for cand_m in (32, 16, 8):
-        if 2 * cand_m * stride * 4 <= 40960:
+        if 2 * cand_m * stride * elem_bytes <= 40960:
             tile_m = cand_m
             break
 
-    if x_is_lowp:
+    if x_is_lowp and not is_f64:
         x_ctype = "__nv_bfloat16" if use_bf16 else "__half"
         x_read = (
             "__bfloat162float(__ldg(x_ptr + (row0 + m) * D_IN + k))"
@@ -1135,7 +1219,7 @@ def emit_fused_fp32_forward_mlp_kernels(
             else "__half2float(__ldg(x_ptr + (row0 + m) * D_IN + k))"
         )
     else:
-        x_ctype = "float"
+        x_ctype = ct
         x_read = "__ldg(x_ptr + (row0 + m) * D_IN + k)"
 
     layer_blocks: list[str] = []
@@ -1147,12 +1231,12 @@ def emit_fused_fp32_forward_mlp_kernels(
         n_out = ly.out_width
         w_off = static_offsets[ly.weight_step]
         w_decl = (
-            f"    const float* __restrict__ w{l_idx} = "
-            f"reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
+            f"    const {ct}* __restrict__ w{l_idx} = "
+            f"reinterpret_cast<const {ct}*>(static_arena + {w_off}ULL);"
         )
         b_decl = (
-            f"    const float* __restrict__ b{l_idx} = "
-            f"reinterpret_cast<const float*>(static_arena + {static_offsets[ly.bias_step]}ULL);"
+            f"    const {ct}* __restrict__ b{l_idx} = "
+            f"reinterpret_cast<const {ct}*>(static_arena + {static_offsets[ly.bias_step]}ULL);"
             if ly.bias_step is not None
             else ""
         )
@@ -1160,7 +1244,9 @@ def emit_fused_fp32_forward_mlp_kernels(
         if is_last and n_out == 1:
             # Warp-parallel dot reduction across K for scalar-output heads (8 rows/block in parallel).
             b_add = f" + __ldg(b{l_idx})" if ly.bias_step is not None else ""
-            act_code = _emit_fwd_act_expr(ly.activation, "z", "y", "        ")
+            act_code = _emit_fwd_act_expr(
+                ly.activation, "z", "y", "        ", compute_dtype=match.compute_dtype
+            )
             res_code = (
                 f"        y += {in_buf}[m * STRIDE];\n" if ly.has_residual else ""
             )
@@ -1171,16 +1257,16 @@ def emit_fused_fp32_forward_mlp_kernels(
                 f"    const int warp_id = tid >> 5;\n"
                 f"    const int lane = tid & 31;\n"
                 f"    for (int m = warp_id; m < n_valid; m += 8) {{\n"
-                f"      float acc = 0.0f;\n"
+                f"      {ct} acc = {zero_lit};\n"
                 f"      for (int k = lane; k < {k_in}; k += 32) {{\n"
-                f"        acc = fmaf({in_buf}[m * STRIDE + k], __ldg(w{l_idx} + k), acc);\n"
+                f"        acc = {fma_fn}({in_buf}[m * STRIDE + k], __ldg(w{l_idx} + k), acc);\n"
                 f"      }}\n"
                 f"      #pragma unroll\n"
                 f"      for (int off = 16; off > 0; off >>= 1) {{\n"
                 f"        acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
                 f"      }}\n"
                 f"      if (lane == 0) {{\n"
-                f"        const float z = acc{b_add};\n"
+                f"        const {ct} z = acc{b_add};\n"
                 f"{act_code}"
                 f"{res_code}"
                 f"        out_ptr[row0 + m] = static_cast<{out_ctype}>(y);\n"
@@ -1191,7 +1277,7 @@ def emit_fused_fp32_forward_mlp_kernels(
             continue
 
         # Coalesced multi-column tile: consecutive threads read contiguous W[k, col]
-        # and reuse each loaded weight float across RPT = TILE_M / RG_COUNT rows.
+        # and reuse each loaded weight across RPT = TILE_M / RG_COUNT rows.
         if n_out <= 32:
             c_lanes = 32
         elif n_out <= 64:
@@ -1202,8 +1288,10 @@ def emit_fused_fp32_forward_mlp_kernels(
             c_lanes = 256
         rg_count = 256 // c_lanes
         rpt = tile_m // rg_count
-        b_init = f"__ldg(b{l_idx} + col)" if ly.bias_step is not None else "0.0f"
-        act_code = _emit_fwd_act_expr(ly.activation, "z", "y", "          ")
+        b_init = f"__ldg(b{l_idx} + col)" if ly.bias_step is not None else zero_lit
+        act_code = _emit_fwd_act_expr(
+            ly.activation, "z", "y", "          ", compute_dtype=match.compute_dtype
+        )
         res_code = (
             f"          y += {in_buf}[m * STRIDE + col];\n" if ly.has_residual else ""
         )
@@ -1224,21 +1312,21 @@ def emit_fused_fp32_forward_mlp_kernels(
             f"    for (int c_base = 0; c_base < {n_out}; c_base += {c_lanes}) {{\n"
             f"      const int col = c_base + lane_c;\n"
             f"      if (col < {n_out}) {{\n"
-            f"        const float b_val = {b_init};\n"
-            f"        float acc[{rpt}];\n"
+            f"        const {ct} b_val = {b_init};\n"
+            f"        {ct} acc[{rpt}];\n"
             f"        #pragma unroll\n"
             f"        for (int ri = 0; ri < {rpt}; ++ri) acc[ri] = b_val;\n"
             f"        for (int k = 0; k < {k_in}; ++k) {{\n"
-            f"          const float w_val = __ldg(w{l_idx} + static_cast<size_t>(k) * {n_out}ULL + col);\n"
+            f"          const {ct} w_val = __ldg(w{l_idx} + static_cast<size_t>(k) * {n_out}ULL + col);\n"
             f"          #pragma unroll\n"
             f"          for (int ri = 0; ri < {rpt}; ++ri) {{\n"
-            f"            acc[ri] = fmaf({in_buf}[(rg + ri * {rg_count}) * STRIDE + k], w_val, acc[ri]);\n"
+            f"            acc[ri] = {fma_fn}({in_buf}[(rg + ri * {rg_count}) * STRIDE + k], w_val, acc[ri]);\n"
             f"          }}\n"
             f"        }}\n"
             f"        #pragma unroll\n"
             f"        for (int ri = 0; ri < {rpt}; ++ri) {{\n"
             f"          const int m = rg + ri * {rg_count};\n"
-            f"          const float z = acc[ri];\n"
+            f"          const {ct} z = acc[ri];\n"
             f"{act_code}"
             f"{res_code}"
             f"{store_code}"
@@ -1263,12 +1351,12 @@ __global__ void __launch_bounds__(256) {kname}(
   const int n_valid = (row0 + TILE_M <= n_rows) ? TILE_M : static_cast<int>(n_rows - row0);
   if (n_valid <= 0) return;
   const int tid = threadIdx.x;
-  __shared__ float sm_buf0[TILE_M * STRIDE];
-  __shared__ float sm_buf1[TILE_M * STRIDE];
+  __shared__ {ct} sm_buf0[TILE_M * STRIDE];
+  __shared__ {ct} sm_buf1[TILE_M * STRIDE];
   for (int idx = tid; idx < TILE_M * D_IN; idx += 256) {{
     const int m = idx / D_IN;
     const int k = idx - m * D_IN;
-    sm_buf0[m * STRIDE + k] = (m < n_valid) ? ({x_read}) : 0.0f;
+    sm_buf0[m * STRIDE + k] = (m < n_valid) ? ({x_read}) : {zero_lit};
   }}
   __syncthreads();
 {layers_body}

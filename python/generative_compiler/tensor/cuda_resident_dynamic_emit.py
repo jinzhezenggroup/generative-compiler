@@ -2532,8 +2532,8 @@ def emit_cuda_resident_dynamic_source(
         and bss_inline_match is None
         and not bss_matches
         and has_row_edge
-        and row_sym == "N"
-        and edge_sym == "E"
+        and row_sym is not None
+        and edge_sym is not None
     ):
         edge_gemm_csr_match, edge_gemm_csr_diag = match_edge_gemm_csr(
             plan,
@@ -2544,6 +2544,9 @@ def emit_cuda_resident_dynamic_source(
             static_offsets=static_offsets,
             mutable_static_steps=mutable_static_steps,
             trace_extents=trace_extents,
+            row_sym=row_sym,
+            edge_sym=edge_sym,
+            canonical_dst_idx_step=sym_roles.canonical_dst_idx_step,
         )
         # Run general multi-scatter / spline / small-einsum edge dematerialization
         # whenever the single-scatter edge-GEMM-CSR pass did not match and did not
@@ -2564,6 +2567,9 @@ def emit_cuda_resident_dynamic_source(
                 static_offsets=static_offsets,
                 mutable_static_steps=mutable_static_steps,
                 pinned_static_steps=pinned_load_time_static,
+                row_sym=row_sym,
+                edge_sym=edge_sym,
+                canonical_dst_idx_step=sym_roles.canonical_dst_idx_step,
             )
     elif not enable_csr_edge_fusion and has_row_edge:
         edge_gemm_csr_diag = EdgeGemmCsrDiagnostic(
@@ -2857,7 +2863,8 @@ def emit_cuda_resident_dynamic_source(
     )
     max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
     if (
-        gemm_precision in ("fp32", "fp32_native", "fp16", "fp16_fast", "bf16", "fp8")
+        gemm_precision
+        in ("fp32", "fp32_native", "fp64", "fp16", "fp16_fast", "bf16", "fp8")
         and enable_node_local_fusion
         and row_sym is not None
     ):
@@ -27372,17 +27379,33 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
         "fused_mlp_implementation": (
             mlp_decision.selected
             if mlp_decision is not None
-            else ("fp32_forward_smem" if fwd_mlp_match is not None else None)
+            else (
+                (
+                    "fp64_forward_smem"
+                    if fwd_mlp_match.compute_dtype == "float64"
+                    else "fp32_forward_smem"
+                )
+                if fwd_mlp_match is not None
+                else None
+            )
         ),
         "fused_mlp_operand_precision": (
             mlp_decision.operand_precision
             if mlp_decision is not None
-            else ("fp32" if fwd_mlp_match is not None else "none")
+            else (
+                ("fp64" if fwd_mlp_match.compute_dtype == "float64" else "fp32")
+                if fwd_mlp_match is not None
+                else "none"
+            )
         ),
         "fused_mlp_accum_precision": (
             mlp_decision.accum_precision
             if mlp_decision is not None
-            else ("fp32" if fwd_mlp_match is not None else "none")
+            else (
+                ("fp64" if fwd_mlp_match.compute_dtype == "float64" else "fp32")
+                if fwd_mlp_match is not None
+                else "none"
+            )
         ),
         "fused_mlp_declined_candidates": (
             [[k, v] for k, v in mlp_decision.declined_candidates]
