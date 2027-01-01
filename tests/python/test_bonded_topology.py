@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
 import shutil
+import subprocess
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
@@ -14,6 +16,7 @@ from generative_compiler.mlip.bonded_topology import (
     bond_angle_cross_spec,
     compile_bonded_topology_bundle,
     differentiate_bonded_term_ir,
+    emit_bonded_topology_header,
     emit_bonded_topology_source,
     harmonic_angle_spec,
     harmonic_bond_spec,
@@ -52,9 +55,10 @@ def _call_cpu_kernel(
     atoms: np.ndarray,
     params: np.ndarray,
     pos: np.ndarray,
-    h6: np.ndarray,
-    hinv6: np.ndarray,
+    h6: np.ndarray | None,
+    hinv6: np.ndarray | None,
     pbc_mask: int,
+    cell_h12: np.ndarray | None = None,
     spfp: bool = False,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     fn = getattr(lib, sym)
@@ -65,6 +69,7 @@ def _call_cpu_kernel(
         ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double),
         ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_int32),
         ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double),
@@ -79,17 +84,25 @@ def _call_cpu_kernel(
     atoms_c = np.ascontiguousarray(atoms, dtype=np.int32)
     params_c = np.ascontiguousarray(params, dtype=np.float64)
     pos_c = np.ascontiguousarray(pos, dtype=np.float64)
-    h6_c = np.ascontiguousarray(h6, dtype=np.float64)
-    hinv6_c = np.ascontiguousarray(hinv6, dtype=np.float64)
+    h6_c = None if h6 is None else np.ascontiguousarray(h6, dtype=np.float64)
+    hinv6_c = None if hinv6 is None else np.ascontiguousarray(hinv6, dtype=np.float64)
+    h12_c = (
+        None if cell_h12 is None else np.ascontiguousarray(cell_h12, dtype=np.float64)
+    )
     forces = np.zeros_like(pos_c, dtype=f_dtype)
     pe = np.zeros(1, dtype=np.float64)
     vir6 = np.zeros(6, dtype=np.float64)
 
     rc = fn(
         n_terms,
-        h6_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        hinv6_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        None if h6_c is None else h6_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        None
+        if hinv6_c is None
+        else hinv6_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         pbc_mask,
+        None
+        if h12_c is None
+        else h12_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         atoms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         params_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         pos_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -409,15 +422,111 @@ def test_compiled_cpu_bonded_terms_match_finite_difference_forces_and_virials(
         )
 
 
+def _load_cudart() -> ctypes.CDLL | None:
+    """Load libcudart directly via ctypes (no PyTorch dependency required)."""
+    candidates: list[str] = []
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    candidates.extend(
+        [
+            "libcudart.so",
+            "/usr/local/cuda/lib64/libcudart.so",
+            "/usr/local/cuda-12.4/lib64/libcudart.so",
+        ]
+    )
+    for cand in candidates:
+        try:
+            lib = ctypes.CDLL(cand)
+        except OSError:
+            continue
+        lib.cudaGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        lib.cudaGetDeviceCount.restype = ctypes.c_int
+        lib.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+        lib.cudaMalloc.restype = ctypes.c_int
+        lib.cudaFree.argtypes = [ctypes.c_void_p]
+        lib.cudaFree.restype = ctypes.c_int
+        lib.cudaMemcpy.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        lib.cudaMemcpy.restype = ctypes.c_int
+        lib.cudaMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        lib.cudaMemset.restype = ctypes.c_int
+        lib.cudaDeviceSynchronize.argtypes = []
+        lib.cudaDeviceSynchronize.restype = ctypes.c_int
+        return lib
+    return None
+
+
 def _has_cuda_device_and_nvcc() -> bool:
     if shutil.which("nvcc") is None:
         return False
-    try:
-        import torch
-
-        return bool(torch.cuda.is_available())
-    except Exception:  # noqa: BLE001
+    cudart = _load_cudart()
+    if cudart is None:
         return False
+    count = ctypes.c_int(0)
+    return cudart.cudaGetDeviceCount(ctypes.byref(count)) == 0 and count.value > 0
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="Requires g++ for header test")
+def test_emit_bonded_topology_header_compiles_cleanly_as_pure_cpp17(
+    tmp_path: Path,
+) -> None:
+    """Generated header compiles under pure C++17 without CUDA and matches cell_h12 override."""
+    specs = (
+        harmonic_bond_spec(),
+        harmonic_angle_spec(),
+        bond_angle_cross_spec(),
+        periodic_dihedral_spec(),
+        harmonic_improper_spec(),
+        quartic_bond_spec(),
+    )
+    hdr, _, n_sc = emit_bonded_topology_header(specs, namespace="demo::bonded")
+    assert n_sc >= 4
+    for forbidden in ("GmdBox", "generativemd", "kMvv2e", "kCoulombEvAng"):
+        assert forbidden not in hdr
+    hdr_path = tmp_path / "bonded_compiled.hpp"
+    hdr_path.write_text(hdr, encoding="utf-8")
+
+    driver = tmp_path / "driver.cpp"
+    driver.write_text(
+        """#include "bonded_compiled.hpp"
+#include <cmath>
+#include <cstdio>
+
+int main() {
+  const double h12[12] = {12.0, 12.0, 12.0, 0.0, 0.0, 0.0,
+                          1.0/12.0, 1.0/12.0, 1.0/12.0, 0.0, 0.0, 0.0};
+  const int32_t atoms[2] = {0, 1};
+  const double params[2] = {10.0, 1.5};
+  const double pos[6] = {0.1, 0.2, 0.3, 12.1 + 1.8, 0.2, 0.3};
+  double f[6] = {};
+  double pe = 0.0;
+  double vir[6] = {};
+  int rc = demo::bonded::eval_harmonic_bond_fp64(
+      1, nullptr, nullptr, 7, h12, atoms, params, pos, f, &pe, vir);
+  if (rc != 0) return 1;
+  // dr = 1.8 - 1.5 = 0.3 -> E = 0.5 * 10 * 0.09 = 0.45, F_j = -3.0
+  if (std::fabs(pe - 0.45) > 1e-12) return 2;
+  if (std::fabs(f[3] + 3.0) > 1e-12 || std::fabs(f[0] - 3.0) > 1e-12) return 3;
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "driver"
+    comp = subprocess.run(
+        ["g++", "-O3", "-std=c++17", "-Wall", "-Wextra", str(driver), "-o", str(exe)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert comp.returncode == 0, comp.stderr
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"driver exited {run.returncode}"
 
 
 @pytest.mark.skipif(
@@ -428,7 +537,28 @@ def test_compiled_cuda_bonded_bundle_matches_cpu_oracle_on_gpu(
     tmp_path: Path,
 ) -> None:
     """Compile all 9 bonded IRs to CUDA FP64 & SPFP .so and verify real-GPU parity vs CPU oracle."""
-    import torch
+    cudart = _load_cudart()
+    assert cudart is not None
+    cuda_memcpy_h2d = 1
+    cuda_memcpy_d2h = 2
+
+    def _d_alloc(nbytes: int) -> ctypes.c_void_p:
+        ptr = ctypes.c_void_p()
+        assert cudart.cudaMalloc(ctypes.byref(ptr), nbytes) == 0
+        return ptr
+
+    def _d_upload(arr: np.ndarray) -> ctypes.c_void_p:
+        arr_c = np.ascontiguousarray(arr)
+        ptr = _d_alloc(arr_c.nbytes)
+        assert (
+            cudart.cudaMemcpy(ptr, arr_c.ctypes.data, arr_c.nbytes, cuda_memcpy_h2d)
+            == 0
+        )
+        return ptr
+
+    def _d_download(ptr: ctypes.c_void_p, out: np.ndarray) -> np.ndarray:
+        assert cudart.cudaMemcpy(out.ctypes.data, ptr, out.nbytes, cuda_memcpy_d2h) == 0
+        return out
 
     specs = (
         harmonic_bond_spec(),
@@ -458,6 +588,7 @@ def test_compiled_cuda_bonded_bundle_matches_cpu_oracle_on_gpu(
 
     h6 = np.array([12.5, 11.8, 13.1, 1.4, -0.9, 1.1], dtype=np.float64)
     _, _, hinv6 = _triclinic_h_and_inv(h6)
+    h12 = np.concatenate([h6, hinv6]).astype(np.float64)
     base_pos = np.array(
         [
             [0.2, 0.3, 0.4],
@@ -529,79 +660,115 @@ def test_compiled_cuda_bonded_bundle_matches_cpu_oracle_on_gpu(
         ),
     ]
 
-    d_pos = torch.tensor(base_pos, dtype=torch.float64, device="cuda").contiguous()
+    d_pos = _d_upload(base_pos)
+    d_h12 = _d_upload(h12)
+    d_pe = _d_alloc(8)
+    d_vir = _d_alloc(6 * 8)
     h6_c = np.ascontiguousarray(h6, dtype=np.float64)
     hinv6_c = np.ascontiguousarray(hinv6, dtype=np.float64)
-
-    for name, atoms, params in cases:
-        pe_ref, f_ref, vir_ref = _call_cpu_kernel(
-            cpu_lib,
-            f"bc_{name}_fp64",
-            atoms=atoms,
-            params=params,
-            pos=base_pos,
-            h6=h6,
-            hinv6=hinv6,
-            pbc_mask=7,
-        )
-        d_atoms = torch.tensor(atoms, dtype=torch.int32, device="cuda").contiguous()
-        d_params = torch.tensor(params, dtype=torch.float64, device="cuda").contiguous()
-
-        for prec, f_dt, rtol, atol in (
-            ("fp64", torch.float64, 1e-11, 1e-11),
-            ("spfp", torch.float32, 1e-4, 1e-4),
-        ):
-            d_f = torch.zeros(base_pos.shape, dtype=f_dt, device="cuda").contiguous()
-            d_pe = torch.zeros(1, dtype=torch.float64, device="cuda").contiguous()
-            d_vir = torch.zeros(6, dtype=torch.float64, device="cuda").contiguous()
-            fn = getattr(gpu_lib, f"bg_{name}_{prec}")
-            fn.argtypes = [
-                ctypes.c_int32,
-                ctypes.POINTER(ctypes.c_double),
-                ctypes.POINTER(ctypes.c_double),
-                ctypes.c_int32,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-            ]
-            fn.restype = ctypes.c_int
-            rc = fn(
-                int(atoms.shape[0]),
-                h6_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                hinv6_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                7,
-                d_atoms.data_ptr(),
-                d_params.data_ptr(),
-                d_pos.data_ptr(),
-                d_f.data_ptr(),
-                d_pe.data_ptr(),
-                d_vir.data_ptr(),
-                None,
+    try:
+        for name, atoms, params in cases:
+            pe_ref, f_ref, vir_ref = _call_cpu_kernel(
+                cpu_lib,
+                f"bc_{name}_fp64",
+                atoms=atoms,
+                params=params,
+                pos=base_pos,
+                h6=h6,
+                hinv6=hinv6,
+                pbc_mask=7,
             )
-            assert rc == 0
-            torch.cuda.synchronize()
-            np.testing.assert_allclose(
-                float(d_pe.cpu().item()),
-                pe_ref,
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"CUDA {prec} {name} PE",
-            )
-            np.testing.assert_allclose(
-                d_f.cpu().numpy().astype(np.float64),
-                f_ref,
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"CUDA {prec} {name} F",
-            )
-            np.testing.assert_allclose(
-                d_vir.cpu().numpy(),
-                vir_ref,
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"CUDA {prec} {name} vir",
-            )
+            d_atoms = _d_upload(atoms)
+            d_params = _d_upload(params)
+            try:
+                for prec, f_dt, rtol, atol in (
+                    ("fp64", np.float64, 1e-11, 1e-11),
+                    ("spfp", np.float32, 1e-4, 1e-4),
+                ):
+                    f_bytes = int(base_pos.size * np.dtype(f_dt).itemsize)
+                    d_f = _d_alloc(f_bytes)
+                    try:
+                        fn = getattr(gpu_lib, f"bg_{name}_{prec}")
+                        fn.argtypes = [
+                            ctypes.c_int32,
+                            ctypes.POINTER(ctypes.c_double),
+                            ctypes.POINTER(ctypes.c_double),
+                            ctypes.c_int32,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                        ]
+                        fn.restype = ctypes.c_int
+                        # Test BOTH host-cell and device-side d_cell_h12 (zero-recapture NPT mode).
+                        for mode, use_dev_cell in (
+                            ("host_cell", False),
+                            ("dev_cell", True),
+                        ):
+                            assert cudart.cudaMemset(d_f, 0, f_bytes) == 0
+                            assert cudart.cudaMemset(d_pe, 0, 8) == 0
+                            assert cudart.cudaMemset(d_vir, 0, 6 * 8) == 0
+                            rc = fn(
+                                int(atoms.shape[0]),
+                                None
+                                if use_dev_cell
+                                else h6_c.ctypes.data_as(
+                                    ctypes.POINTER(ctypes.c_double)
+                                ),
+                                None
+                                if use_dev_cell
+                                else hinv6_c.ctypes.data_as(
+                                    ctypes.POINTER(ctypes.c_double)
+                                ),
+                                7,
+                                d_h12 if use_dev_cell else None,
+                                d_atoms,
+                                d_params,
+                                d_pos,
+                                d_f,
+                                d_pe,
+                                d_vir,
+                                None,
+                            )
+                            assert rc == 0
+                            assert cudart.cudaDeviceSynchronize() == 0
+                            pe_gpu = _d_download(d_pe, np.empty(1, dtype=np.float64))
+                            f_gpu = _d_download(
+                                d_f, np.empty(base_pos.shape, dtype=f_dt)
+                            )
+                            vir_gpu = _d_download(d_vir, np.empty(6, dtype=np.float64))
+                            np.testing.assert_allclose(
+                                float(pe_gpu[0]),
+                                pe_ref,
+                                rtol=rtol,
+                                atol=atol,
+                                err_msg=f"CUDA {prec} {mode} {name} PE",
+                            )
+                            np.testing.assert_allclose(
+                                f_gpu.astype(np.float64),
+                                f_ref,
+                                rtol=rtol,
+                                atol=atol,
+                                err_msg=f"CUDA {prec} {mode} {name} F",
+                            )
+                            np.testing.assert_allclose(
+                                vir_gpu,
+                                vir_ref,
+                                rtol=rtol,
+                                atol=atol,
+                                err_msg=f"CUDA {prec} {mode} {name} vir",
+                            )
+                    finally:
+                        cudart.cudaFree(d_f)
+            finally:
+                cudart.cudaFree(d_atoms)
+                cudart.cudaFree(d_params)
+    finally:
+        cudart.cudaFree(d_pos)
+        cudart.cudaFree(d_h12)
+        cudart.cudaFree(d_pe)
+        cudart.cudaFree(d_vir)

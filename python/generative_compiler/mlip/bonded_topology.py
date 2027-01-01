@@ -445,10 +445,14 @@ struct CellMat {
 };
 
 __host__ __device__ __forceinline__ CellMat make_cell(
-    const double* h6, const double* hinv6, int32_t pbc_mask) {
+    const double* h6,
+    const double* hinv6,
+    int32_t pbc_mask,
+    bool has_dev_cell = false) {
   CellMat c{};
-  c.pbc_mask = (h6 != nullptr && hinv6 != nullptr) ? pbc_mask : 0;
-  if (c.pbc_mask != 0) {
+  const bool has_host = (h6 != nullptr && hinv6 != nullptr);
+  c.pbc_mask = (has_host || has_dev_cell) ? pbc_mask : 0;
+  if (has_host && c.pbc_mask != 0) {
     c.lx = h6[0]; c.ly = h6[1]; c.lz = h6[2];
     c.xy = h6[3]; c.xz = h6[4]; c.yz = h6[5];
     c.inv_lx = hinv6[0]; c.inv_ly = hinv6[1]; c.inv_lz = hinv6[2];
@@ -457,8 +461,36 @@ __host__ __device__ __forceinline__ CellMat make_cell(
   return c;
 }
 
+__host__ __device__ __forceinline__ CellMat make_cell_host(
+    const double* h6,
+    const double* hinv6,
+    int32_t pbc_mask,
+    const double* cell_h12 = nullptr) noexcept {
+  const double* eff_h6 = (cell_h12 != nullptr) ? cell_h12 : h6;
+  const double* eff_hinv6 = (cell_h12 != nullptr) ? (cell_h12 + 6) : hinv6;
+  CellMat c{};
+  c.pbc_mask = (eff_h6 != nullptr && eff_hinv6 != nullptr) ? pbc_mask : 0;
+  if (c.pbc_mask != 0) {
+    c.lx = eff_h6[0]; c.ly = eff_h6[1]; c.lz = eff_h6[2];
+    c.xy = eff_h6[3]; c.xz = eff_h6[4]; c.yz = eff_h6[5];
+    c.inv_lx = eff_hinv6[0]; c.inv_ly = eff_hinv6[1]; c.inv_lz = eff_hinv6[2];
+    c.hinv_xy = eff_hinv6[3]; c.hinv_xz = eff_hinv6[4]; c.hinv_yz = eff_hinv6[5];
+  }
+  return c;
+}
+
+__device__ __forceinline__ void apply_dev_cell_h12(
+    CellMat& cell, const double* __restrict__ d_cell_h12) {
+  if (d_cell_h12 != nullptr && cell.pbc_mask != 0) {
+    cell.lx = d_cell_h12[0]; cell.ly = d_cell_h12[1]; cell.lz = d_cell_h12[2];
+    cell.xy = d_cell_h12[3]; cell.xz = d_cell_h12[4]; cell.yz = d_cell_h12[5];
+    cell.inv_lx = d_cell_h12[6]; cell.inv_ly = d_cell_h12[7]; cell.inv_lz = d_cell_h12[8];
+    cell.hinv_xy = d_cell_h12[9]; cell.hinv_xz = d_cell_h12[10]; cell.hinv_yz = d_cell_h12[11];
+  }
+}
+
 template <typename Real>
-__device__ __forceinline__ void mic_delta(
+__host__ __device__ __forceinline__ void mic_delta(
     double x0, double y0, double z0, double x1, double y1, double z1,
     const CellMat& c, Real& dx, Real& dy, Real& dz) {
   double ddx = x1 - x0, ddy = y1 - y0, ddz = z1 - z0;
@@ -466,9 +498,15 @@ __device__ __forceinline__ void mic_delta(
     double s0 = c.inv_lx * ddx + c.hinv_xy * ddy + c.hinv_xz * ddz;
     double s1 = c.inv_ly * ddy + c.hinv_yz * ddz;
     double s2 = c.inv_lz * ddz;
+#ifdef __CUDA_ARCH__
     if (c.pbc_mask & 1) s0 -= rint(s0);
     if (c.pbc_mask & 2) s1 -= rint(s1);
     if (c.pbc_mask & 4) s2 -= rint(s2);
+#else
+    if (c.pbc_mask & 1) s0 -= std::nearbyint(s0);
+    if (c.pbc_mask & 2) s1 -= std::nearbyint(s1);
+    if (c.pbc_mask & 4) s2 -= std::nearbyint(s2);
+#endif
     ddx = c.lx * s0 + c.xy * s1 + c.xz * s2;
     ddy = c.ly * s1 + c.yz * s2;
     ddz = c.lz * s2;
@@ -478,10 +516,29 @@ __device__ __forceinline__ void mic_delta(
   dz = static_cast<Real>(ddz);
 }
 
+__device__ __forceinline__ void atomic_add_real(float* addr, float val) {
+  atomicAdd(addr, val);
+}
+
+__device__ __forceinline__ void atomic_add_real(double* addr, double val) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600
+  atomicAdd(addr, val);
+#else
+  auto* addr_ull = reinterpret_cast<unsigned long long int*>(addr);
+  unsigned long long int old = *addr_ull, assumed;
+  do {
+    assumed = old;
+    old = atomicCAS(
+        addr_ull, assumed,
+        __double_as_longlong(val + __longlong_as_double(assumed)));
+  } while (assumed != old);
+#endif
+}
+
 __device__ __forceinline__ void accum_energy_warp(double e, double* __restrict__ d_pe) {
   const unsigned mask = 0xffffffffu;
   for (int off = 16; off > 0; off >>= 1) e += __shfl_down_sync(mask, e, off);
-  if ((threadIdx.x & 31) == 0 && e != 0.0) atomicAdd(d_pe, e);
+  if ((threadIdx.x & 31) == 0 && e != 0.0) atomic_add_real(d_pe, e);
 }
 
 __device__ __forceinline__ void accum_virial6_cta(
@@ -508,7 +565,7 @@ __device__ __forceinline__ void accum_virial6_cta(
   if (threadIdx.x < 6) {
     double sum = 0.0;
     for (int w = 0; w < nwarps; ++w) sum += sm[w * 6 + threadIdx.x];
-    if (sum != 0.0) atomicAdd(d_vir6 + threadIdx.x, sum);
+    if (sum != 0.0) atomic_add_real(d_vir6 + threadIdx.x, sum);
   }
 }
 
@@ -527,15 +584,20 @@ struct CellMat {
   int32_t pbc_mask;
 };
 
-inline CellMat make_cell(
-    const double* h6, const double* hinv6, int32_t pbc_mask) noexcept {
+inline CellMat make_cell_host(
+    const double* h6,
+    const double* hinv6,
+    int32_t pbc_mask,
+    const double* cell_h12 = nullptr) noexcept {
+  const double* eff_h6 = (cell_h12 != nullptr) ? cell_h12 : h6;
+  const double* eff_hinv6 = (cell_h12 != nullptr) ? (cell_h12 + 6) : hinv6;
   CellMat c{};
-  c.pbc_mask = (h6 != nullptr && hinv6 != nullptr) ? pbc_mask : 0;
+  c.pbc_mask = (eff_h6 != nullptr && eff_hinv6 != nullptr) ? pbc_mask : 0;
   if (c.pbc_mask != 0) {
-    c.lx = h6[0]; c.ly = h6[1]; c.lz = h6[2];
-    c.xy = h6[3]; c.xz = h6[4]; c.yz = h6[5];
-    c.inv_lx = hinv6[0]; c.inv_ly = hinv6[1]; c.inv_lz = hinv6[2];
-    c.hinv_xy = hinv6[3]; c.hinv_xz = hinv6[4]; c.hinv_yz = hinv6[5];
+    c.lx = eff_h6[0]; c.ly = eff_h6[1]; c.lz = eff_h6[2];
+    c.xy = eff_h6[3]; c.xz = eff_h6[4]; c.yz = eff_h6[5];
+    c.inv_lx = eff_hinv6[0]; c.inv_ly = eff_hinv6[1]; c.inv_lz = eff_hinv6[2];
+    c.hinv_xy = eff_hinv6[3]; c.hinv_xz = eff_hinv6[4]; c.hinv_yz = eff_hinv6[5];
   }
   return c;
 }
@@ -572,6 +634,7 @@ def _emit_term_kernel(
     precision: BondedPrecision,
     symbol_prefix: str,
     block_threads: int = 128,
+    header_mode: bool = False,
 ) -> tuple[str, int]:
     """Emit scalar IR evaluator + geometric chain-rule kernel + C ABI wrapper."""
     spec = diff_ir.spec
@@ -622,7 +685,7 @@ def _emit_term_kernel(
 
     def add_f(atom_var: str, comp: int, val: str) -> str:
         if is_cuda:
-            return f"atomicAdd(forces + 3 * {atom_var} + {comp}, {val});"
+            return f"gc_bonded_detail::atomic_add_real(forces + 3 * {atom_var} + {comp}, {val});"
         return f"forces[3 * {atom_var} + {comp}] += {val};"
 
     # Map live IR input names -> local C++ expressions inside the per-term loop.
@@ -785,11 +848,44 @@ def _emit_term_kernel(
     if is_cuda:
         k_sym = f"{c_sym}_kernel"
         cast_d = (lambda x: f"static_cast<double>({x})") if is_spfp else (lambda x: x)
-        kernel_src = f"""__global__ __launch_bounds__({block_threads}) void {k_sym}(
+        k_qual = "static __global__" if header_mode else "__global__"
+        wrapper = (
+            f"""inline cudaError_t launch_{spec.name}_{precision}(
+    int32_t n_terms, const double* cell_h6, const double* cell_hinv6, int32_t pbc_mask,
+    const double* d_cell_h12,
+    const int32_t* atoms, const double* params, const double* pos,
+    {force_t}* forces, double* pe_out, double* vir6_out, cudaStream_t stream = nullptr) {{
+  if (n_terms <= 0) return cudaSuccess;
+  const gc_bonded_detail::CellMat cell = gc_bonded_detail::make_cell(
+      cell_h6, cell_hinv6, pbc_mask, d_cell_h12 != nullptr);
+  const int32_t grid = (n_terms + {block_threads - 1}) / {block_threads};
+  {k_sym}<<<grid, {block_threads}, 0, stream>>>(
+      n_terms, cell, d_cell_h12, atoms, params, pos, forces, pe_out, vir6_out);
+  return cudaGetLastError();
+}}"""
+            if header_mode
+            else f"""extern "C" int {c_sym}(
+    int32_t n_terms, const double* cell_h6, const double* cell_hinv6, int32_t pbc_mask,
+    const double* d_cell_h12,
+    const int32_t* atoms, const double* params, const double* pos,
+    {force_t}* forces, double* pe_out, double* vir6_out, void* stream_ptr) {{
+  if (n_terms <= 0) return 0;
+  const gc_bonded_detail::CellMat cell = gc_bonded_detail::make_cell(
+      cell_h6, cell_hinv6, pbc_mask, d_cell_h12 != nullptr);
+  const int32_t grid = (n_terms + {block_threads - 1}) / {block_threads};
+  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+  {k_sym}<<<grid, {block_threads}, 0, stream>>>(
+      n_terms, cell, d_cell_h12, atoms, params, pos, forces, pe_out, vir6_out);
+  return static_cast<int>(cudaGetLastError());
+}}"""
+        )
+        kernel_src = f"""{k_qual} __launch_bounds__({block_threads}) void {k_sym}(
     int32_t n_terms, gc_bonded_detail::CellMat cell,
+    const double* __restrict__ d_cell_h12,
     const int32_t* __restrict__ atoms, const double* __restrict__ params,
     const double* __restrict__ pos, {force_t}* __restrict__ forces,
     double* __restrict__ pe, double* __restrict__ vir6) {{
+  gc_bonded_detail::apply_dev_cell_h12(cell, d_cell_h12);
   const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   {scalar_t} e = 0.0{sfx};
   {scalar_t} wxx = 0.0{sfx}, wyy = 0.0{sfx}, wzz = 0.0{sfx}, wxy = 0.0{sfx}, wxz = 0.0{sfx}, wyz = 0.0{sfx};
@@ -804,25 +900,26 @@ def _emit_term_kernel(
   }}
 }}
 
-extern "C" int {c_sym}(
-    int32_t n_terms, const double* cell_h6, const double* cell_hinv6, int32_t pbc_mask,
-    const int32_t* atoms, const double* params, const double* pos,
-    {force_t}* forces, double* pe_out, double* vir6_out, void* stream_ptr) {{
-  if (n_terms <= 0) return 0;
-  const gc_bonded_detail::CellMat cell = gc_bonded_detail::make_cell(cell_h6, cell_hinv6, pbc_mask);
-  const int32_t grid = (n_terms + {block_threads - 1}) / {block_threads};
-  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-  {k_sym}<<<grid, {block_threads}, 0, stream>>>(n_terms, cell, atoms, params, pos, forces, pe_out, vir6_out);
-  return static_cast<int>(cudaGetLastError());
-}}"""
+{wrapper}"""
     else:
-        kernel_src = f"""extern "C" int {c_sym}(
+        fn_sig = (
+            f"""inline int eval_{spec.name}_{precision}(
     int32_t n_terms, const double* cell_h6, const double* cell_hinv6, int32_t pbc_mask,
+    const double* cell_h12,
     const int32_t* atoms, const double* params, const double* pos,
-    {force_t}* forces, double* pe_out, double* vir6_out, void* stream_ptr) {{
-  (void)stream_ptr;
-  if (n_terms <= 0) return 0;
-  const gc_bonded_detail::CellMat cell = gc_bonded_detail::make_cell(cell_h6, cell_hinv6, pbc_mask);
+    {force_t}* forces, double* pe_out, double* vir6_out) noexcept"""
+            if header_mode
+            else f"""extern "C" int {c_sym}(
+    int32_t n_terms, const double* cell_h6, const double* cell_hinv6, int32_t pbc_mask,
+    const double* cell_h12,
+    const int32_t* atoms, const double* params, const double* pos,
+    {force_t}* forces, double* pe_out, double* vir6_out, void* stream_ptr)"""
+        )
+        unused_stream = "" if header_mode else "  (void)stream_ptr;\n"
+        kernel_src = f"""{fn_sig} {{
+{unused_stream}  if (n_terms <= 0) return 0;
+  const gc_bonded_detail::CellMat cell = gc_bonded_detail::make_cell_host(
+      cell_h6, cell_hinv6, pbc_mask, cell_h12);
   double pe_acc = 0.0;
   double vxx = 0.0, vyy = 0.0, vzz = 0.0, vxy = 0.0, vxz = 0.0, vyz = 0.0;
   for (int32_t tid = 0; tid < n_terms; ++tid) {{
@@ -885,6 +982,95 @@ def emit_bonded_topology_source(
             parts.append(code)
             total_sincos += n_sc
     return "\n".join(parts), diff_irs, total_sincos
+
+
+def emit_bonded_topology_header(
+    specs: typing.Sequence[BondedTermSpec],
+    *,
+    namespace: str = "gc_bonded",
+    precisions: typing.Sequence[BondedPrecision] = ("fp64", "spfp"),
+    symbol_prefix: str = "gc_bonded",
+    block_threads: int = 128,
+) -> tuple[str, tuple[DifferentiatedBondedIR, ...], int]:
+    """Emit a self-contained engine-agnostic C++17 / CUDA header for bonded specs.
+
+    The generated header compiles both under ``nvcc`` (exposing CUDA ``__global__``
+    kernels and ``launch_<name>_<prec>`` launchers guarded by ``#ifdef __CUDACC__``)
+    and under a pure C++17 host compiler (exposing ``eval_<name>_<prec>``).
+
+    Returns ``(header_text, differentiated_irs, total_sincos_fused)``.
+    """
+    _validate_ident(symbol_prefix, "symbol_prefix")
+    ns_parts = [p for p in namespace.split("::") if p]
+    if not ns_parts or any(not _IDENT_RE.match(p) for p in ns_parts):
+        raise ValueError(f"Invalid C++ namespace: {namespace!r}")
+    if not specs:
+        raise ValueError("specs must be non-empty")
+    seen_names: set[str] = set()
+    for s in specs:
+        if s.name in seen_names:
+            raise ValueError(f"Duplicate BondedTermSpec name: {s.name!r}")
+        seen_names.add(s.name)
+    prec_tuple = tuple(dict.fromkeys(precisions))
+    if not prec_tuple:
+        raise ValueError("precisions must be non-empty")
+
+    diff_irs = tuple(differentiate_bonded_term_ir(s) for s in specs)
+    ns_open = "\n".join(f"namespace {p} {{" for p in ns_parts)
+    ns_close = "\n".join(f"}}  // namespace {p}" for p in reversed(ns_parts))
+
+    cuda_blocks: list[str] = []
+    cpu_blocks: list[str] = []
+    total_sincos = 0
+    for d_ir in diff_irs:
+        for prec in prec_tuple:
+            cu_code, n_sc = _emit_term_kernel(
+                d_ir,
+                target="cuda",
+                precision=prec,
+                symbol_prefix=f"{symbol_prefix}_cu",
+                block_threads=block_threads,
+                header_mode=True,
+            )
+            cuda_blocks.append(cu_code)
+            total_sincos += n_sc
+            cpu_code, _ = _emit_term_kernel(
+                d_ir,
+                target="cpp",
+                precision=prec,
+                symbol_prefix=f"{symbol_prefix}_cpu",
+                block_threads=block_threads,
+                header_mode=True,
+            )
+            cpu_blocks.append(cpu_code)
+
+    header = (
+        "// AUTO-GENERATED BY generative-compiler (mlip.bonded_topology)\n"
+        "// Engine-agnostic C++17 / CUDA bonded kernels lowered from TensorIR + AD.\n"
+        "#pragma once\n\n"
+        "#include <cmath>\n"
+        "#include <cstdint>\n"
+        "#ifdef __CUDACC__\n"
+        "#include <cuda_runtime.h>\n"
+        "#endif\n\n"
+        f"{ns_open}\n\n"
+        "#ifdef __CUDACC__\n"
+        + _emit_prelude(target="cuda")
+        .replace("#include <cuda_runtime.h>\n", "")
+        .replace("#include <cmath>\n", "")
+        .replace("#include <cstdint>\n", "")
+        + "\n"
+        + "\n".join(cuda_blocks)
+        + "\n#else\n"
+        + _emit_prelude(target="cpp")
+        .replace("#include <cmath>\n", "")
+        .replace("#include <cstdint>\n", "")
+        + "\n#endif\n\n"
+        + "\n".join(cpu_blocks)
+        + "\n\n"
+        f"{ns_close}\n"
+    )
+    return header, diff_irs, total_sincos
 
 
 def _select_compiler_launcher() -> list[str]:
@@ -1002,6 +1188,7 @@ __all__ = [
     "bond_angle_cross_spec",
     "compile_bonded_topology_bundle",
     "differentiate_bonded_term_ir",
+    "emit_bonded_topology_header",
     "emit_bonded_topology_source",
     "harmonic_angle_spec",
     "harmonic_bond_spec",
