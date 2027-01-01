@@ -38,6 +38,10 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 namespace generativeqc_tensor_cpu_resident {
 
 #ifdef GENERATIVEQC_CPU_RESIDENT_THREADS
@@ -504,6 +508,40 @@ inline void validate_real_span(const unsigned char* arena, std::size_t offset, s
     }
     if (!_mm256_testz_si256(acc_bad, acc_bad)) bad = 1;
   }
+#elif defined(__wasm_simd128__)
+  if constexpr (std::is_same_v<T, double>) {
+    const v128_t exp_mask = wasm_i64x2_splat(static_cast<std::int64_t>(0x7ff0000000000000ULL));
+    v128_t acc_bad = wasm_i64x2_splat(0);
+    const std::size_t bulk8 = count & ~std::size_t{7};
+    for (; z < bulk8; z += 8) {
+      const unsigned char* p = base + z * sizeof(double);
+      const v128_t v0 = wasm_v128_load(p + 0);
+      const v128_t v1 = wasm_v128_load(p + 16);
+      const v128_t v2 = wasm_v128_load(p + 32);
+      const v128_t v3 = wasm_v128_load(p + 48);
+      acc_bad = wasm_v128_or(acc_bad, wasm_i64x2_eq(wasm_v128_and(v0, exp_mask), exp_mask));
+      acc_bad = wasm_v128_or(acc_bad, wasm_i64x2_eq(wasm_v128_and(v1, exp_mask), exp_mask));
+      acc_bad = wasm_v128_or(acc_bad, wasm_i64x2_eq(wasm_v128_and(v2, exp_mask), exp_mask));
+      acc_bad = wasm_v128_or(acc_bad, wasm_i64x2_eq(wasm_v128_and(v3, exp_mask), exp_mask));
+    }
+    if (wasm_v128_any_true(acc_bad)) bad = 1;
+  } else if constexpr (std::is_same_v<T, float>) {
+    const v128_t exp_mask = wasm_i32x4_splat(static_cast<std::int32_t>(0x7f800000u));
+    v128_t acc_bad = wasm_i32x4_splat(0);
+    const std::size_t bulk16 = count & ~std::size_t{15};
+    for (; z < bulk16; z += 16) {
+      const unsigned char* p = base + z * sizeof(float);
+      const v128_t v0 = wasm_v128_load(p + 0);
+      const v128_t v1 = wasm_v128_load(p + 16);
+      const v128_t v2 = wasm_v128_load(p + 32);
+      const v128_t v3 = wasm_v128_load(p + 48);
+      acc_bad = wasm_v128_or(acc_bad, wasm_i32x4_eq(wasm_v128_and(v0, exp_mask), exp_mask));
+      acc_bad = wasm_v128_or(acc_bad, wasm_i32x4_eq(wasm_v128_and(v1, exp_mask), exp_mask));
+      acc_bad = wasm_v128_or(acc_bad, wasm_i32x4_eq(wasm_v128_and(v2, exp_mask), exp_mask));
+      acc_bad = wasm_v128_or(acc_bad, wasm_i32x4_eq(wasm_v128_and(v3, exp_mask), exp_mask));
+    }
+    if (wasm_v128_any_true(acc_bad)) bad = 1;
+  }
 #else
   // Give the vectorizer a full group even for runtime-sized spans. Using a
   // masked upper bound guarantees z += 16 cannot wrap and avoids GCC
@@ -577,6 +615,26 @@ inline __m512 load_u512f(const unsigned char* ptr) noexcept {
   __m512 v;
   std::memcpy(&v, ptr, sizeof(v));
   return v;
+}
+#endif
+
+#if defined(__wasm_simd128__)
+// Separate multiply-then-add by default for -ffp-contract=off bit-exactness;
+// opt-in Relaxed SIMD hardware FMA when GENERATIVEQC_WASM_RELAXED_FMA is set.
+inline v128_t wasm_madd_f32x4(v128_t a, v128_t b, v128_t c) noexcept {
+#if defined(__wasm_relaxed_simd__) && defined(GENERATIVEQC_WASM_RELAXED_FMA)
+  return wasm_f32x4_relaxed_madd(a, b, c);
+#else
+  return wasm_f32x4_add(c, wasm_f32x4_mul(a, b));
+#endif
+}
+
+inline v128_t wasm_madd_f64x2(v128_t a, v128_t b, v128_t c) noexcept {
+#if defined(__wasm_relaxed_simd__) && defined(GENERATIVEQC_WASM_RELAXED_FMA)
+  return wasm_f64x2_relaxed_madd(a, b, c);
+#else
+  return wasm_f64x2_add(c, wasm_f64x2_mul(a, b));
+#endif
 }
 #endif
 
@@ -749,6 +807,74 @@ inline void gemv_rows(const unsigned char* matrix, const unsigned char* vector,
             _mm256_store_ps(sums + j + 8, y1);
             _mm256_store_ps(sums + j + 16, y2);
             _mm256_store_ps(sums + j + 24, y3);
+          }
+        }
+#elif defined(__wasm_simd128__)
+        if constexpr (std::is_same_v<T, double>) {
+          const v128_t vx0 = wasm_f64x2_splat(x0);
+          const v128_t vx1 = wasm_f64x2_splat(x1);
+          const v128_t vx2 = wasm_f64x2_splat(x2);
+          const v128_t vx3 = wasm_f64x2_splat(x3);
+          const std::int64_t j_bulk = jb & ~std::int64_t{7};
+          for (; j < j_bulk; j += 8) {
+            const std::size_t boff = static_cast<std::size_t>(j) * sizeof(double);
+            v128_t y0 = wasm_v128_load(sums + j + 0);
+            v128_t y1 = wasm_v128_load(sums + j + 2);
+            v128_t y2 = wasm_v128_load(sums + j + 4);
+            v128_t y3 = wasm_v128_load(sums + j + 6);
+            y0 = wasm_madd_f64x2(wasm_v128_load(m0 + boff + 0), vx0, y0);
+            y1 = wasm_madd_f64x2(wasm_v128_load(m0 + boff + 16), vx0, y1);
+            y2 = wasm_madd_f64x2(wasm_v128_load(m0 + boff + 32), vx0, y2);
+            y3 = wasm_madd_f64x2(wasm_v128_load(m0 + boff + 48), vx0, y3);
+            y0 = wasm_madd_f64x2(wasm_v128_load(m1 + boff + 0), vx1, y0);
+            y1 = wasm_madd_f64x2(wasm_v128_load(m1 + boff + 16), vx1, y1);
+            y2 = wasm_madd_f64x2(wasm_v128_load(m1 + boff + 32), vx1, y2);
+            y3 = wasm_madd_f64x2(wasm_v128_load(m1 + boff + 48), vx1, y3);
+            y0 = wasm_madd_f64x2(wasm_v128_load(m2 + boff + 0), vx2, y0);
+            y1 = wasm_madd_f64x2(wasm_v128_load(m2 + boff + 16), vx2, y1);
+            y2 = wasm_madd_f64x2(wasm_v128_load(m2 + boff + 32), vx2, y2);
+            y3 = wasm_madd_f64x2(wasm_v128_load(m2 + boff + 48), vx2, y3);
+            y0 = wasm_madd_f64x2(wasm_v128_load(m3 + boff + 0), vx3, y0);
+            y1 = wasm_madd_f64x2(wasm_v128_load(m3 + boff + 16), vx3, y1);
+            y2 = wasm_madd_f64x2(wasm_v128_load(m3 + boff + 32), vx3, y2);
+            y3 = wasm_madd_f64x2(wasm_v128_load(m3 + boff + 48), vx3, y3);
+            wasm_v128_store(sums + j + 0, y0);
+            wasm_v128_store(sums + j + 2, y1);
+            wasm_v128_store(sums + j + 4, y2);
+            wasm_v128_store(sums + j + 6, y3);
+          }
+        } else if constexpr (std::is_same_v<T, float>) {
+          const v128_t vx0 = wasm_f32x4_splat(x0);
+          const v128_t vx1 = wasm_f32x4_splat(x1);
+          const v128_t vx2 = wasm_f32x4_splat(x2);
+          const v128_t vx3 = wasm_f32x4_splat(x3);
+          const std::int64_t j_bulk = jb & ~std::int64_t{15};
+          for (; j < j_bulk; j += 16) {
+            const std::size_t boff = static_cast<std::size_t>(j) * sizeof(float);
+            v128_t y0 = wasm_v128_load(sums + j + 0);
+            v128_t y1 = wasm_v128_load(sums + j + 4);
+            v128_t y2 = wasm_v128_load(sums + j + 8);
+            v128_t y3 = wasm_v128_load(sums + j + 12);
+            y0 = wasm_madd_f32x4(wasm_v128_load(m0 + boff + 0), vx0, y0);
+            y1 = wasm_madd_f32x4(wasm_v128_load(m0 + boff + 16), vx0, y1);
+            y2 = wasm_madd_f32x4(wasm_v128_load(m0 + boff + 32), vx0, y2);
+            y3 = wasm_madd_f32x4(wasm_v128_load(m0 + boff + 48), vx0, y3);
+            y0 = wasm_madd_f32x4(wasm_v128_load(m1 + boff + 0), vx1, y0);
+            y1 = wasm_madd_f32x4(wasm_v128_load(m1 + boff + 16), vx1, y1);
+            y2 = wasm_madd_f32x4(wasm_v128_load(m1 + boff + 32), vx1, y2);
+            y3 = wasm_madd_f32x4(wasm_v128_load(m1 + boff + 48), vx1, y3);
+            y0 = wasm_madd_f32x4(wasm_v128_load(m2 + boff + 0), vx2, y0);
+            y1 = wasm_madd_f32x4(wasm_v128_load(m2 + boff + 16), vx2, y1);
+            y2 = wasm_madd_f32x4(wasm_v128_load(m2 + boff + 32), vx2, y2);
+            y3 = wasm_madd_f32x4(wasm_v128_load(m2 + boff + 48), vx2, y3);
+            y0 = wasm_madd_f32x4(wasm_v128_load(m3 + boff + 0), vx3, y0);
+            y1 = wasm_madd_f32x4(wasm_v128_load(m3 + boff + 16), vx3, y1);
+            y2 = wasm_madd_f32x4(wasm_v128_load(m3 + boff + 32), vx3, y2);
+            y3 = wasm_madd_f32x4(wasm_v128_load(m3 + boff + 48), vx3, y3);
+            wasm_v128_store(sums + j + 0, y0);
+            wasm_v128_store(sums + j + 4, y1);
+            wasm_v128_store(sums + j + 8, y2);
+            wasm_v128_store(sums + j + 12, y3);
           }
         }
 #endif
@@ -1007,6 +1133,94 @@ inline void gemv_rows(const unsigned char* matrix, const unsigned char* vector,
       store(i + 3, acc[3]);
       continue;
     }
+#elif defined(__wasm_simd128__)
+    if constexpr (std::is_same_v<T, double>) {
+      v128_t s0 = wasm_f64x2_splat(0.0);
+      v128_t s1 = wasm_f64x2_splat(0.0);
+      const unsigned char* r0 = matrix + static_cast<std::size_t>((i + 0) * k) * sizeof(double);
+      const unsigned char* r1 = matrix + static_cast<std::size_t>((i + 1) * k) * sizeof(double);
+      const unsigned char* r2 = matrix + static_cast<std::size_t>((i + 2) * k) * sizeof(double);
+      const unsigned char* r3 = matrix + static_cast<std::size_t>((i + 3) * k) * sizeof(double);
+      const std::int64_t k2 = k & ~std::int64_t{1};
+      for (std::int64_t p = 0; p < k2; p += 2) {
+        const std::size_t boff = static_cast<std::size_t>(p) * sizeof(double);
+        const v128_t x0 = wasm_v128_load64_splat(vector + boff);
+        const v128_t x1 = wasm_v128_load64_splat(vector + boff + sizeof(double));
+        const v128_t a0 = wasm_v128_load(r0 + boff);
+        const v128_t a1 = wasm_v128_load(r1 + boff);
+        const v128_t c0 = wasm_i64x2_shuffle(a0, a1, 0, 2);
+        const v128_t c1 = wasm_i64x2_shuffle(a0, a1, 1, 3);
+        s0 = wasm_madd_f64x2(c0, x0, s0);
+        s0 = wasm_madd_f64x2(c1, x1, s0);
+        const v128_t a2 = wasm_v128_load(r2 + boff);
+        const v128_t a3 = wasm_v128_load(r3 + boff);
+        const v128_t d0 = wasm_i64x2_shuffle(a2, a3, 0, 2);
+        const v128_t d1 = wasm_i64x2_shuffle(a2, a3, 1, 3);
+        s1 = wasm_madd_f64x2(d0, x0, s1);
+        s1 = wasm_madd_f64x2(d1, x1, s1);
+      }
+      alignas(16) double acc[4];
+      wasm_v128_store(acc + 0, s0);
+      wasm_v128_store(acc + 2, s1);
+      for (std::int64_t p = k2; p < k; ++p) {
+        const std::size_t up = static_cast<std::size_t>(p);
+        const double xp = load_elem<double>(vector, 0, up);
+        acc[0] += load_elem<double>(r0, 0, up) * xp;
+        acc[1] += load_elem<double>(r1, 0, up) * xp;
+        acc[2] += load_elem<double>(r2, 0, up) * xp;
+        acc[3] += load_elem<double>(r3, 0, up) * xp;
+      }
+      store(i + 0, acc[0]);
+      store(i + 1, acc[1]);
+      store(i + 2, acc[2]);
+      store(i + 3, acc[3]);
+      continue;
+    } else if constexpr (std::is_same_v<T, float>) {
+      v128_t s = wasm_f32x4_splat(0.0f);
+      const unsigned char* r0 = matrix + static_cast<std::size_t>((i + 0) * k) * sizeof(float);
+      const unsigned char* r1 = matrix + static_cast<std::size_t>((i + 1) * k) * sizeof(float);
+      const unsigned char* r2 = matrix + static_cast<std::size_t>((i + 2) * k) * sizeof(float);
+      const unsigned char* r3 = matrix + static_cast<std::size_t>((i + 3) * k) * sizeof(float);
+      const std::int64_t kw4 = k & ~std::int64_t{3};
+      for (std::int64_t p = 0; p < kw4; p += 4) {
+        const std::size_t boff = static_cast<std::size_t>(p) * sizeof(float);
+        const v128_t x0 = wasm_v128_load32_splat(vector + boff + 0);
+        const v128_t x1 = wasm_v128_load32_splat(vector + boff + 4);
+        const v128_t x2 = wasm_v128_load32_splat(vector + boff + 8);
+        const v128_t x3 = wasm_v128_load32_splat(vector + boff + 12);
+        const v128_t a0 = wasm_v128_load(r0 + boff);
+        const v128_t a1 = wasm_v128_load(r1 + boff);
+        const v128_t a2 = wasm_v128_load(r2 + boff);
+        const v128_t a3 = wasm_v128_load(r3 + boff);
+        const v128_t t0 = wasm_i32x4_shuffle(a0, a1, 0, 4, 1, 5);
+        const v128_t t1 = wasm_i32x4_shuffle(a0, a1, 2, 6, 3, 7);
+        const v128_t t2 = wasm_i32x4_shuffle(a2, a3, 0, 4, 1, 5);
+        const v128_t t3 = wasm_i32x4_shuffle(a2, a3, 2, 6, 3, 7);
+        const v128_t c0 = wasm_i32x4_shuffle(t0, t2, 0, 1, 4, 5);
+        const v128_t c1 = wasm_i32x4_shuffle(t0, t2, 2, 3, 6, 7);
+        const v128_t c2 = wasm_i32x4_shuffle(t1, t3, 0, 1, 4, 5);
+        const v128_t c3 = wasm_i32x4_shuffle(t1, t3, 2, 3, 6, 7);
+        s = wasm_madd_f32x4(c0, x0, s);
+        s = wasm_madd_f32x4(c1, x1, s);
+        s = wasm_madd_f32x4(c2, x2, s);
+        s = wasm_madd_f32x4(c3, x3, s);
+      }
+      alignas(16) float acc[4];
+      wasm_v128_store(acc, s);
+      for (std::int64_t p = kw4; p < k; ++p) {
+        const std::size_t up = static_cast<std::size_t>(p);
+        const float xp = load_elem<float>(vector, 0, up);
+        acc[0] += load_elem<float>(r0, 0, up) * xp;
+        acc[1] += load_elem<float>(r1, 0, up) * xp;
+        acc[2] += load_elem<float>(r2, 0, up) * xp;
+        acc[3] += load_elem<float>(r3, 0, up) * xp;
+      }
+      store(i + 0, acc[0]);
+      store(i + 1, acc[1]);
+      store(i + 2, acc[2]);
+      store(i + 3, acc[3]);
+      continue;
+    }
 #endif
     T s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     for (std::int64_t p = 0; p < k; ++p) {
@@ -1042,19 +1256,24 @@ struct GemmKernelTraits {
 #elif defined(__AVX2__)
   static constexpr std::int64_t MR = 6;
   static constexpr std::int64_t NR = (sizeof(T) == 8) ? 8 : 16;
+#elif defined(__wasm_simd128__)
+  static constexpr std::int64_t MR = 4;
+  static constexpr std::int64_t NR = (sizeof(T) == 8) ? 4 : 8;
 #else
   static constexpr std::int64_t MR = 4;
   static constexpr std::int64_t NR = 8;
 #endif
 #if defined(__EMSCRIPTEN__)
-  static constexpr std::int64_t MC = 24;
-  static constexpr std::int64_t KC = 32;
-  static constexpr std::int64_t NC = 32;
+  static constexpr std::int64_t MC = ((32 + MR - 1) / MR) * MR;
+  static constexpr std::int64_t KC = 64;
+  static constexpr std::int64_t NC = ((64 + NR - 1) / NR) * NR;
 #else
   static constexpr std::int64_t MC = 48;
   static constexpr std::int64_t KC = 128;
   static constexpr std::int64_t NC = (sizeof(T) == 8) ? 96 : 128;
 #endif
+  static_assert(MC % MR == 0, "MC must be a multiple of MR to keep packed ap[] in bounds");
+  static_assert(NC % NR == 0, "NC must be a multiple of NR to keep packed bp[] in bounds");
 };
 
 template <class T>
@@ -1290,6 +1509,162 @@ inline void gemm_microkernel(std::int64_t kb, const T* __restrict ap, const T* _
     _mm256_store_ps(c_buf + 5 * 16 + 8, c51);
     return;
   }
+#elif defined(__wasm_simd128__)
+  if constexpr (std::is_same_v<T, float>) {
+    v128_t c00, c01, c10, c11, c20, c21, c30, c31;
+    if (init_zero) {
+      c00 = c01 = c10 = c11 = wasm_f32x4_splat(0.0f);
+      c20 = c21 = c30 = c31 = wasm_f32x4_splat(0.0f);
+    } else {
+      c00 = wasm_v128_load(c_buf + 0 * 8 + 0);
+      c01 = wasm_v128_load(c_buf + 0 * 8 + 4);
+      c10 = wasm_v128_load(c_buf + 1 * 8 + 0);
+      c11 = wasm_v128_load(c_buf + 1 * 8 + 4);
+      c20 = wasm_v128_load(c_buf + 2 * 8 + 0);
+      c21 = wasm_v128_load(c_buf + 2 * 8 + 4);
+      c30 = wasm_v128_load(c_buf + 3 * 8 + 0);
+      c31 = wasm_v128_load(c_buf + 3 * 8 + 4);
+    }
+    const std::int64_t kb2 = kb & ~std::int64_t{1};
+    std::int64_t p = 0;
+    for (; p < kb2; p += 2) {
+      const v128_t b0_0 = wasm_v128_load(bp + 0);
+      const v128_t b1_0 = wasm_v128_load(bp + 4);
+      const v128_t a0_0 = wasm_v128_load32_splat(ap + 0);
+      const v128_t a1_0 = wasm_v128_load32_splat(ap + 1);
+      const v128_t a2_0 = wasm_v128_load32_splat(ap + 2);
+      const v128_t a3_0 = wasm_v128_load32_splat(ap + 3);
+      c00 = wasm_madd_f32x4(a0_0, b0_0, c00);
+      c01 = wasm_madd_f32x4(a0_0, b1_0, c01);
+      c10 = wasm_madd_f32x4(a1_0, b0_0, c10);
+      c11 = wasm_madd_f32x4(a1_0, b1_0, c11);
+      c20 = wasm_madd_f32x4(a2_0, b0_0, c20);
+      c21 = wasm_madd_f32x4(a2_0, b1_0, c21);
+      c30 = wasm_madd_f32x4(a3_0, b0_0, c30);
+      c31 = wasm_madd_f32x4(a3_0, b1_0, c31);
+
+      const v128_t b0_1 = wasm_v128_load(bp + 8);
+      const v128_t b1_1 = wasm_v128_load(bp + 12);
+      const v128_t a0_1 = wasm_v128_load32_splat(ap + 4);
+      const v128_t a1_1 = wasm_v128_load32_splat(ap + 5);
+      const v128_t a2_1 = wasm_v128_load32_splat(ap + 6);
+      const v128_t a3_1 = wasm_v128_load32_splat(ap + 7);
+      c00 = wasm_madd_f32x4(a0_1, b0_1, c00);
+      c01 = wasm_madd_f32x4(a0_1, b1_1, c01);
+      c10 = wasm_madd_f32x4(a1_1, b0_1, c10);
+      c11 = wasm_madd_f32x4(a1_1, b1_1, c11);
+      c20 = wasm_madd_f32x4(a2_1, b0_1, c20);
+      c21 = wasm_madd_f32x4(a2_1, b1_1, c21);
+      c30 = wasm_madd_f32x4(a3_1, b0_1, c30);
+      c31 = wasm_madd_f32x4(a3_1, b1_1, c31);
+      ap += 8;
+      bp += 16;
+    }
+    for (; p < kb; ++p) {
+      const v128_t b0 = wasm_v128_load(bp + 0);
+      const v128_t b1 = wasm_v128_load(bp + 4);
+      const v128_t a0 = wasm_v128_load32_splat(ap + 0);
+      const v128_t a1 = wasm_v128_load32_splat(ap + 1);
+      const v128_t a2 = wasm_v128_load32_splat(ap + 2);
+      const v128_t a3 = wasm_v128_load32_splat(ap + 3);
+      c00 = wasm_madd_f32x4(a0, b0, c00);
+      c01 = wasm_madd_f32x4(a0, b1, c01);
+      c10 = wasm_madd_f32x4(a1, b0, c10);
+      c11 = wasm_madd_f32x4(a1, b1, c11);
+      c20 = wasm_madd_f32x4(a2, b0, c20);
+      c21 = wasm_madd_f32x4(a2, b1, c21);
+      c30 = wasm_madd_f32x4(a3, b0, c30);
+      c31 = wasm_madd_f32x4(a3, b1, c31);
+      ap += 4;
+      bp += 8;
+    }
+    wasm_v128_store(c_buf + 0 * 8 + 0, c00);
+    wasm_v128_store(c_buf + 0 * 8 + 4, c01);
+    wasm_v128_store(c_buf + 1 * 8 + 0, c10);
+    wasm_v128_store(c_buf + 1 * 8 + 4, c11);
+    wasm_v128_store(c_buf + 2 * 8 + 0, c20);
+    wasm_v128_store(c_buf + 2 * 8 + 4, c21);
+    wasm_v128_store(c_buf + 3 * 8 + 0, c30);
+    wasm_v128_store(c_buf + 3 * 8 + 4, c31);
+    return;
+  } else if constexpr (std::is_same_v<T, double>) {
+    v128_t c00, c01, c10, c11, c20, c21, c30, c31;
+    if (init_zero) {
+      c00 = c01 = c10 = c11 = wasm_f64x2_splat(0.0);
+      c20 = c21 = c30 = c31 = wasm_f64x2_splat(0.0);
+    } else {
+      c00 = wasm_v128_load(c_buf + 0 * 4 + 0);
+      c01 = wasm_v128_load(c_buf + 0 * 4 + 2);
+      c10 = wasm_v128_load(c_buf + 1 * 4 + 0);
+      c11 = wasm_v128_load(c_buf + 1 * 4 + 2);
+      c20 = wasm_v128_load(c_buf + 2 * 4 + 0);
+      c21 = wasm_v128_load(c_buf + 2 * 4 + 2);
+      c30 = wasm_v128_load(c_buf + 3 * 4 + 0);
+      c31 = wasm_v128_load(c_buf + 3 * 4 + 2);
+    }
+    const std::int64_t kb2 = kb & ~std::int64_t{1};
+    std::int64_t p = 0;
+    for (; p < kb2; p += 2) {
+      const v128_t b0_0 = wasm_v128_load(bp + 0);
+      const v128_t b1_0 = wasm_v128_load(bp + 2);
+      const v128_t a0_0 = wasm_v128_load64_splat(ap + 0);
+      const v128_t a1_0 = wasm_v128_load64_splat(ap + 1);
+      const v128_t a2_0 = wasm_v128_load64_splat(ap + 2);
+      const v128_t a3_0 = wasm_v128_load64_splat(ap + 3);
+      c00 = wasm_madd_f64x2(a0_0, b0_0, c00);
+      c01 = wasm_madd_f64x2(a0_0, b1_0, c01);
+      c10 = wasm_madd_f64x2(a1_0, b0_0, c10);
+      c11 = wasm_madd_f64x2(a1_0, b1_0, c11);
+      c20 = wasm_madd_f64x2(a2_0, b0_0, c20);
+      c21 = wasm_madd_f64x2(a2_0, b1_0, c21);
+      c30 = wasm_madd_f64x2(a3_0, b0_0, c30);
+      c31 = wasm_madd_f64x2(a3_0, b1_0, c31);
+
+      const v128_t b0_1 = wasm_v128_load(bp + 4);
+      const v128_t b1_1 = wasm_v128_load(bp + 6);
+      const v128_t a0_1 = wasm_v128_load64_splat(ap + 4);
+      const v128_t a1_1 = wasm_v128_load64_splat(ap + 5);
+      const v128_t a2_1 = wasm_v128_load64_splat(ap + 6);
+      const v128_t a3_1 = wasm_v128_load64_splat(ap + 7);
+      c00 = wasm_madd_f64x2(a0_1, b0_1, c00);
+      c01 = wasm_madd_f64x2(a0_1, b1_1, c01);
+      c10 = wasm_madd_f64x2(a1_1, b0_1, c10);
+      c11 = wasm_madd_f64x2(a1_1, b1_1, c11);
+      c20 = wasm_madd_f64x2(a2_1, b0_1, c20);
+      c21 = wasm_madd_f64x2(a2_1, b1_1, c21);
+      c30 = wasm_madd_f64x2(a3_1, b0_1, c30);
+      c31 = wasm_madd_f64x2(a3_1, b1_1, c31);
+      ap += 8;
+      bp += 8;
+    }
+    for (; p < kb; ++p) {
+      const v128_t b0 = wasm_v128_load(bp + 0);
+      const v128_t b1 = wasm_v128_load(bp + 2);
+      const v128_t a0 = wasm_v128_load64_splat(ap + 0);
+      const v128_t a1 = wasm_v128_load64_splat(ap + 1);
+      const v128_t a2 = wasm_v128_load64_splat(ap + 2);
+      const v128_t a3 = wasm_v128_load64_splat(ap + 3);
+      c00 = wasm_madd_f64x2(a0, b0, c00);
+      c01 = wasm_madd_f64x2(a0, b1, c01);
+      c10 = wasm_madd_f64x2(a1, b0, c10);
+      c11 = wasm_madd_f64x2(a1, b1, c11);
+      c20 = wasm_madd_f64x2(a2, b0, c20);
+      c21 = wasm_madd_f64x2(a2, b1, c21);
+      c30 = wasm_madd_f64x2(a3, b0, c30);
+      c31 = wasm_madd_f64x2(a3, b1, c31);
+      ap += 4;
+      bp += 4;
+    }
+    wasm_v128_store(c_buf + 0 * 4 + 0, c00);
+    wasm_v128_store(c_buf + 0 * 4 + 2, c01);
+    wasm_v128_store(c_buf + 1 * 4 + 0, c10);
+    wasm_v128_store(c_buf + 1 * 4 + 2, c11);
+    wasm_v128_store(c_buf + 2 * 4 + 0, c20);
+    wasm_v128_store(c_buf + 2 * 4 + 2, c21);
+    wasm_v128_store(c_buf + 3 * 4 + 0, c30);
+    wasm_v128_store(c_buf + 3 * 4 + 2, c31);
+    return;
+  }
 #endif
   if (init_zero) {
     std::fill_n(c_buf, static_cast<std::size_t>(MR * NR), static_cast<T>(0));
@@ -1325,11 +1700,14 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
   const T* A = start_typed_array<T>(arena_a, off_a, static_cast<std::size_t>(batch * stride_a));
   const T* B = start_typed_array<T>(arena_b, off_b, static_cast<std::size_t>(batch * stride_b));
   T* C = ::new (static_cast<void*>(arena_c + off_c)) T[static_cast<std::size_t>(total)];
-  const auto run_batch_item = [&](std::int64_t b, std::int64_t m0, std::int64_t m1) {
+  const auto run_batch_item = [&](std::int64_t b, std::int64_t m0, std::int64_t m1, std::int64_t n0,
+                                  std::int64_t n1) {
     const std::int64_t m_len = m1 - m0;
-    if (m_len <= 0) return;
-    MutMap cm(C + b * stride_c + m0 * n, static_cast<Eigen::Index>(m_len),
-              static_cast<Eigen::Index>(n));
+    const std::int64_t n_len = n1 - n0;
+    if (m_len <= 0 || n_len <= 0) return;
+    MutMap cm_full(C + b * stride_c + m0 * n, static_cast<Eigen::Index>(m_len),
+                   static_cast<Eigen::Index>(n));
+    auto cm = cm_full.middleCols(static_cast<Eigen::Index>(n0), static_cast<Eigen::Index>(n_len));
     if (k == 0) {
       cm.setZero();
       return;
@@ -1338,11 +1716,13 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
       ConstMap am(A + b * stride_a + m0 * k, static_cast<Eigen::Index>(m_len),
                   static_cast<Eigen::Index>(k));
       ConstMap bm(B + b * stride_b, static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(n));
-      cm.noalias() = alpha * (am * bm);
+      cm.noalias() = alpha * (am * bm.middleCols(static_cast<Eigen::Index>(n0),
+                                                 static_cast<Eigen::Index>(n_len)));
     } else if constexpr (!TransA && TransB) {
       ConstMap am(A + b * stride_a + m0 * k, static_cast<Eigen::Index>(m_len),
                   static_cast<Eigen::Index>(k));
-      ConstMap bm(B + b * stride_b, static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(k));
+      ConstMap bm(B + b * stride_b + n0 * k, static_cast<Eigen::Index>(n_len),
+                  static_cast<Eigen::Index>(k));
       cm.noalias() = alpha * (am * bm.transpose());
     } else if constexpr (TransA && !TransB) {
       ConstMap am(A + b * stride_a, static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(m));
@@ -1350,10 +1730,11 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
       cm.noalias() =
           alpha * (am.middleCols(static_cast<Eigen::Index>(m0), static_cast<Eigen::Index>(m_len))
                        .transpose() *
-                   bm);
+                   bm.middleCols(static_cast<Eigen::Index>(n0), static_cast<Eigen::Index>(n_len)));
     } else {
       ConstMap am(A + b * stride_a, static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(m));
-      ConstMap bm(B + b * stride_b, static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(k));
+      ConstMap bm(B + b * stride_b + n0 * k, static_cast<Eigen::Index>(n_len),
+                  static_cast<Eigen::Index>(k));
       cm.noalias() =
           alpha * (am.middleCols(static_cast<Eigen::Index>(m0), static_cast<Eigen::Index>(m_len))
                        .transpose() *
@@ -1366,19 +1747,34 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
   const std::int64_t macs = batch * m * n * k;
   if (batch > 1 && macs >= 131072) {
     ResidentThreadPool::instance().parallel_for(batch, 1, [&](std::int64_t b0, std::int64_t b1) {
-      for (std::int64_t b = b0; b < b1; ++b) run_batch_item(b, 0, m);
+      for (std::int64_t b = b0; b < b1; ++b) run_batch_item(b, 0, m, 0, n);
     });
+  } else if (batch == 1 && m == 1 && n >= 64 && macs >= 131072) {
+    ResidentThreadPool::instance().parallel_for(
+        n, 64, [&](std::int64_t n0, std::int64_t n1) { run_batch_item(0, 0, 1, n0, n1); });
   } else if (batch == 1 && m >= 16 && macs >= 524288) {
     ResidentThreadPool::instance().parallel_for(
-        m, 8, [&](std::int64_t m0, std::int64_t m1) { run_batch_item(0, m0, m1); });
+        m, 8, [&](std::int64_t m0, std::int64_t m1) { run_batch_item(0, m0, m1, 0, n); });
+  } else if (batch == 1 && m > 1 && n >= 64 && macs >= 524288) {
+    ResidentThreadPool::instance().parallel_for(
+        n, 32, [&](std::int64_t n0, std::int64_t n1) { run_batch_item(0, 0, m, n0, n1); });
   } else {
-    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
+    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m, 0, n);
   }
 #elif defined(_OPENMP)
   const std::int64_t macs = batch * m * n * k;
   if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch > 1 && macs >= 32768) {
 #pragma omp parallel for schedule(static)
-    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
+    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m, 0, n);
+  } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m == 1 && n >= 64 &&
+             macs >= 131072) {
+    const std::int64_t tiles = (n + 63) / 64;
+#pragma omp parallel for schedule(static)
+    for (std::int64_t t = 0; t < tiles; ++t) {
+      const std::int64_t n0 = t * 64;
+      const std::int64_t n1 = std::min<std::int64_t>(n, n0 + 64);
+      run_batch_item(0, 0, 1, n0, n1);
+    }
   } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m >= 32 &&
              macs >= 131072) {
     const std::int64_t tiles = (m + 15) / 16;
@@ -1386,16 +1782,32 @@ inline void gemm_rowmajor_ptrs(unsigned char* arena_a, std::size_t off_a, unsign
     for (std::int64_t t = 0; t < tiles; ++t) {
       const std::int64_t m0 = t * 16;
       const std::int64_t m1 = std::min<std::int64_t>(m, m0 + 16);
-      run_batch_item(0, m0, m1);
+      run_batch_item(0, m0, m1, 0, n);
+    }
+  } else if (!omp_in_parallel() && omp_get_max_threads() > 1 && batch == 1 && m > 1 && n >= 64 &&
+             macs >= 131072) {
+    const std::int64_t tiles = (n + 31) / 32;
+#pragma omp parallel for schedule(static)
+    for (std::int64_t t = 0; t < tiles; ++t) {
+      const std::int64_t n0 = t * 32;
+      const std::int64_t n1 = std::min<std::int64_t>(n, n0 + 32);
+      run_batch_item(0, 0, m, n0, n1);
     }
   } else {
-    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
+    for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m, 0, n);
   }
 #else
-  for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m);
+  for (std::int64_t b = 0; b < batch; ++b) run_batch_item(b, 0, m, 0, n);
 #endif
-  for (std::int64_t idx = 0; idx < total; ++idx) {
-    check_finite(C[idx], error, step);
+  // Vectorized NaN/Inf scan (WASM SIMD128 / AVX2 / AVX-512) instead of a scalar
+  // element-by-element loop after every Eigen GEMM.
+  int fin_err = 0;
+  validate_real_span<T>(arena_c, off_c, static_cast<std::size_t>(total), &fin_err, step);
+  if (fin_err != 0) {
+    if (error && *error == 0) *error = fin_err;
+    for (std::int64_t idx = 0; idx < total; ++idx) {
+      if (is_nonfinite_bits(C[idx])) C[idx] = static_cast<T>(0);
+    }
   }
 #else
   const auto run_tile_batch = [&](std::int64_t b, std::int64_t m0, std::int64_t m1, std::int64_t n0,

@@ -447,6 +447,12 @@ if TYPE_CHECKING:
         screen_schwarz_shell_pairs,
         solve_implicit_scf_response,
     )
+    from .wasm_compile import (
+        WasmProgramArtifact,
+        compile_wasm_cpp,
+        export_wasm_program,
+        generic_wasm_exported_functions,
+    )
     from .woodbury import (
         WoodburyProjectedSolver,
         build_woodbury_apply_program,
@@ -474,6 +480,13 @@ _LAZY_EXPORTS = {
     "execute": ("interpreter", "execute"),
     "PackedLayout": ("packing", "PackedLayout"),
     "compile_dynamic_program": ("dynamic_compile", "compile_dynamic_program"),
+    "WasmProgramArtifact": ("wasm_compile", "WasmProgramArtifact"),
+    "compile_wasm_cpp": ("wasm_compile", "compile_wasm_cpp"),
+    "export_wasm_program": ("wasm_compile", "export_wasm_program"),
+    "generic_wasm_exported_functions": (
+        "wasm_compile",
+        "generic_wasm_exported_functions",
+    ),
     "BudgetedDynamicCudaBundle": (
         "cuda_workspace_budget",
         "BudgetedDynamicCudaBundle",
@@ -808,6 +821,10 @@ __all__ = [
     "compile_and_load",
     "compile_dynamic_program",
     "compile_scan",
+    "compile_wasm_cpp",
+    "export_wasm_program",
+    "generic_wasm_exported_functions",
+    "WasmProgramArtifact",
     "complex_compose",
     "conjugate",
     "conservative_precision_variants",
