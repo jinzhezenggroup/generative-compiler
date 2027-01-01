@@ -1060,10 +1060,53 @@ def emit_cpu_resident_dynamic_source(
         dyn_slot_id[i] = len(dyn_slot_specs)
         dyn_slot_specs.append((sid, bytes_per_unit, first, last))
 
+    # Pre-assign public slot IDs and identify steps eligible for zero-copy
+    # external pointer binding (unique non-constant, non-virtual input or output).
+    pub_step_refs: dict[int, int] = {}
+    for step_idx in plan.inputs:
+        if plan.steps[step_idx].node.attrs["name"] not in static_names:
+            pub_step_refs[step_idx] = pub_step_refs.get(step_idx, 0) + 1
+    for _out_name, step_idx in plan.outputs:
+        pub_step_refs[step_idx] = pub_step_refs.get(step_idx, 0) + 1
+
+    bindable_pub_by_step: dict[int, int] = {}
+    _next_pub_id = 0
+    for step_idx in plan.inputs:
+        step = plan.steps[step_idx]
+        if step.node.attrs["name"] in static_names:
+            continue
+        if (
+            pub_step_refs[step_idx] == 1
+            and not step.virtual
+            and step_idx not in uniform_constants
+        ):
+            bindable_pub_by_step[step_idx] = _next_pub_id
+        _next_pub_id += 1
+    for _out_name, step_idx in plan.outputs:
+        step = plan.steps[step_idx]
+        if (
+            pub_step_refs[step_idx] == 1
+            and not step.virtual
+            and step_idx not in uniform_constants
+            and step.node.op not in ("input", "constant")
+        ):
+            bindable_pub_by_step[step_idx] = _next_pub_id
+        _next_pub_id += 1
+
     def step_arena_and_offset(idx: int) -> tuple[str, str]:
         if idx in dyn_slot_id:
-            return "ctx->dynamic_arena", f"ctx->dyn_offsets[{dyn_slot_id[idx]}]"
-        return "ctx->static_arena", f"{static_offsets[idx]}ULL"
+            base = "ctx->dynamic_arena"
+            off = f"ctx->dyn_offsets[{dyn_slot_id[idx]}]"
+        else:
+            base = "ctx->static_arena"
+            off = f"{static_offsets[idx]}ULL"
+        pub_id = bindable_pub_by_step.get(idx)
+        if pub_id is not None:
+            return (
+                f"ctx->slot_base({pub_id}ULL, {base})",
+                f"ctx->slot_off({pub_id}ULL, {off})",
+            )
+        return base, off
 
     # Collect static records (constants + index tables) using static_arena offsets.
     static_records: list[tuple[int, bytes]] = []
@@ -1142,8 +1185,8 @@ def emit_cpu_resident_dynamic_source(
     dynamic_inputs: dict[str, dict[str, typing.Any]] = {}
     outputs_meta: dict[str, dict[str, typing.Any]] = {}
     # Slot table exposed via <prefix>model_slot_ptr(ctx, slot_id) / model_slot_bytes(ctx, slot_id)
-    # Each entry: (is_dyn, offset_or_dyn_id, static_nbytes)
-    public_slots: list[tuple[bool, int, int]] = []
+    # Each entry: (is_dyn, offset_or_dyn_id, static_nbytes, bindable)
+    public_slots: list[tuple[bool, int, int, bool]] = []
     validation_calls: list[str] = []
 
     def _sym_shape_json(s: tuple[SymDim, ...]) -> list[typing.Any]:
@@ -1198,14 +1241,16 @@ def emit_cpu_resident_dynamic_source(
         else:
             pub_id = len(public_slots)
             is_dyn = step_idx in dyn_slot_id
+            is_bindable = bindable_pub_by_step.get(step_idx) == pub_id
             if is_dyn:
-                public_slots.append((True, dyn_slot_id[step_idx], 0))
+                public_slots.append((True, dyn_slot_id[step_idx], 0, is_bindable))
             else:
                 public_slots.append(
                     (
                         False,
                         static_offsets[step_idx],
                         int(node.spec.size * node.spec.itemsize),
+                        is_bindable,
                     )
                 )
             total_dim = _sym_product(sym_shapes[step_idx])
@@ -1233,14 +1278,16 @@ def emit_cpu_resident_dynamic_source(
         node = step.node
         pub_id = len(public_slots)
         is_dyn = step_idx in dyn_slot_id
+        is_bindable = bindable_pub_by_step.get(step_idx) == pub_id
         if is_dyn:
-            public_slots.append((True, dyn_slot_id[step_idx], 0))
+            public_slots.append((True, dyn_slot_id[step_idx], 0, is_bindable))
         else:
             public_slots.append(
                 (
                     False,
                     static_offsets[step_idx],
                     int(node.spec.size * node.spec.itemsize),
+                    is_bindable,
                 )
             )
         total_dim = _sym_product(sym_shapes[step_idx])
@@ -1796,12 +1843,18 @@ static inline void dyn_tiled_transpose_2d(
         const std::int64_t i1 = (i0 + 32LL < M) ? (i0 + 32LL) : M;
         const T* sb = src + bi * mat;
         T* db = dst + bi * mat;
+        alignas(64) T tile[32][32];
+        const std::int64_t ib = i1 - i0;
         for (std::int64_t j0 = 0; j0 < N; j0 += 32LL) {
             const std::int64_t j1 = (j0 + 32LL < N) ? (j0 + 32LL) : N;
-            for (std::int64_t i = i0; i < i1; ++i) {
-                T* di = db + i * N;
-                for (std::int64_t j = j0; j < j1; ++j) {
-                    di[j] = sb[j * M + i];
+            const std::int64_t jb = j1 - j0;
+            for (std::int64_t jj = 0; jj < jb; ++jj) {
+                std::memcpy(tile[jj], sb + (j0 + jj) * M + i0, static_cast<std::size_t>(ib) * sizeof(T));
+            }
+            for (std::int64_t ii = 0; ii < ib; ++ii) {
+                T* di = db + (i0 + ii) * N + j0;
+                for (std::int64_t jj = 0; jj < jb; ++jj) {
+                    di[jj] = tile[jj][ii];
                 }
             }
         }
@@ -1858,8 +1911,8 @@ static inline void dyn_tiled_transpose_2d(
         for sid, bpu, first, last in dyn_slot_specs
     )
     pub_slot_rows = ",\n    ".join(
-        f"{{{'true' if is_d else 'false'}, {idx_or_off}ULL, {st_bytes}ULL}}"
-        for is_d, idx_or_off, st_bytes in public_slots
+        f"{{{'true' if is_d else 'false'}, {idx_or_off}ULL, {st_bytes}ULL, {'true' if bindable else 'false'}}}"
+        for is_d, idx_or_off, st_bytes, bindable in public_slots
     )
     validate_block = "\n    ".join(
         f"{call} if (err) return err;" for call in validation_calls
@@ -1873,6 +1926,7 @@ struct PublicSlotDesc {{
     bool is_dynamic;
     std::size_t index_or_offset;
     std::size_t static_nbytes;
+    bool bindable;
 }};
 
 static constexpr std::size_t kStaticArenaBytes = static_cast<std::size_t>({static_arena_bytes}ULL);
@@ -1894,7 +1948,7 @@ static const DynSlotSpec kDynSlotSpecs[{max(1, len(dyn_slot_specs))}] = {{
     {dyn_spec_rows if dyn_spec_rows else "{0, 0ULL, 0, 0}"}
 }};
 static const PublicSlotDesc kPublicSlots[{max(1, len(public_slots))}] = {{
-    {pub_slot_rows if pub_slot_rows else "{false, 0ULL, 0ULL}"}
+    {pub_slot_rows if pub_slot_rows else "{false, 0ULL, 0ULL, false}"}
 }};
 
 static int run_plan(DynamicResidentContext* ctx) noexcept {{
@@ -1911,7 +1965,7 @@ extern "C" {{
 
 void* {prefix}model_create() {{
     auto* ctx = new generativeqc_tensor_cpu_resident::DynamicResidentContext(
-        {ns}::kStaticArenaBytes, {ns}::kNumDynSlots, {ns}::kNumSyms);
+        {ns}::kStaticArenaBytes, {ns}::kNumDynSlots, {ns}::kNumSyms, {ns}::kNumPublicSlots);
     if (ctx->static_arena && {ns}::kInlineStaticCopyCount > 0ULL) {{
         for (std::size_t i = 0; i < {ns}::kInlineStaticCopyCount; ++i) {{
             const auto& c = {ns}::kInlineStaticCopies[i];
@@ -1983,6 +2037,104 @@ int {prefix}model_run(void* ptr) {{
     if (!ctx->prepared) return -3;
     ctx->last_error = {ns}::run_plan(ctx);
     return ctx->last_error;
+}}
+
+int {prefix}model_run_bound(
+    void* ptr,
+    std::size_t n_in,
+    const std::size_t* in_slots,
+    const void* const* in_ptrs,
+    const std::size_t* in_bytes,
+    std::size_t n_out,
+    const std::size_t* out_slots,
+    void* const* out_ptrs,
+    const std::size_t* out_bytes) {{
+    if (!ptr) return -1;
+    auto* ctx = static_cast<generativeqc_tensor_cpu_resident::DynamicResidentContext*>(ptr);
+    if (!ctx->weights_loaded) return -2;
+    if (!ctx->prepared) return -3;
+    if ((n_in > 0 && (!in_slots || !in_ptrs || !in_bytes)) ||
+        (n_out > 0 && (!out_slots || !out_ptrs || !out_bytes))) {{
+        return -1;
+    }}
+    auto slot_expected = [&](std::size_t sid) noexcept -> std::size_t {{
+        const auto& d = {ns}::kPublicSlots[sid];
+        return d.is_dynamic ? ctx->dyn_nbytes[d.index_or_offset] : d.static_nbytes;
+    }};
+    auto slot_arena_ptr = [&](std::size_t sid) noexcept -> unsigned char* {{
+        const auto& d = {ns}::kPublicSlots[sid];
+        if (d.is_dynamic) {{
+            return ctx->dyn_nbytes[d.index_or_offset] == 0
+                       ? nullptr
+                       : (ctx->dynamic_arena + ctx->dyn_offsets[d.index_or_offset]);
+        }}
+        return ctx->static_arena + d.index_or_offset;
+    }};
+
+    for (std::size_t i = 0; i < n_in; ++i) {{
+        const std::size_t sid = in_slots[i];
+        if (sid >= {ns}::kNumPublicSlots || in_bytes[i] != slot_expected(sid)) return -21;
+        if (in_bytes[i] > 0 && !in_ptrs[i]) return -23;
+    }}
+    for (std::size_t j = 0; j < n_out; ++j) {{
+        const std::size_t sid = out_slots[j];
+        if (sid >= {ns}::kNumPublicSlots || out_bytes[j] != slot_expected(sid)) return -22;
+        if (out_bytes[j] > 0 && !out_ptrs[j]) return -23;
+    }}
+
+    // Bind non-aliasing external buffers directly to eliminate arena copies;
+    // fall back to arena staging for non-bindable or aliased buffers.
+    for (std::size_t j = 0; j < n_out; ++j) {{
+        const std::size_t sid = out_slots[j];
+        if (out_bytes[j] == 0 || !{ns}::kPublicSlots[sid].bindable) continue;
+        bool aliased = false;
+        for (std::size_t i = 0; i < n_in && !aliased; ++i) {{
+            aliased = generativeqc_tensor_cpu_resident::ptr_ranges_overlap(
+                out_ptrs[j], out_bytes[j], in_ptrs[i], in_bytes[i]);
+        }}
+        for (std::size_t j2 = 0; j2 < n_out && !aliased; ++j2) {{
+            if (j2 != j) {{
+                aliased = generativeqc_tensor_cpu_resident::ptr_ranges_overlap(
+                    out_ptrs[j], out_bytes[j], out_ptrs[j2], out_bytes[j2]);
+            }}
+        }}
+        if (!aliased) {{
+            ctx->ext_ptrs[sid] = static_cast<unsigned char*>(out_ptrs[j]);
+        }}
+    }}
+    for (std::size_t i = 0; i < n_in; ++i) {{
+        const std::size_t sid = in_slots[i];
+        if (in_bytes[i] == 0) continue;
+        if ({ns}::kPublicSlots[sid].bindable) {{
+            ctx->ext_ptrs[sid] =
+                const_cast<unsigned char*>(static_cast<const unsigned char*>(in_ptrs[i]));
+        }} else {{
+            unsigned char* dst = slot_arena_ptr(sid);
+            if (!dst) {{
+                std::fill(ctx->ext_ptrs.begin(), ctx->ext_ptrs.end(), nullptr);
+                return -23;
+            }}
+            std::memcpy(dst, in_ptrs[i], in_bytes[i]);
+        }}
+    }}
+
+    const int rc = {ns}::run_plan(ctx);
+    ctx->last_error = rc;
+
+    if (rc == 0) {{
+        for (std::size_t j = 0; j < n_out; ++j) {{
+            const std::size_t sid = out_slots[j];
+            if (out_bytes[j] == 0 || ctx->ext_ptrs[sid] != nullptr) continue;
+            const unsigned char* src = slot_arena_ptr(sid);
+            if (!src) {{
+                std::fill(ctx->ext_ptrs.begin(), ctx->ext_ptrs.end(), nullptr);
+                return -23;
+            }}
+            std::memcpy(out_ptrs[j], src, out_bytes[j]);
+        }}
+    }}
+    std::fill(ctx->ext_ptrs.begin(), ctx->ext_ptrs.end(), nullptr);
+    return rc;
 }}
 
 }}  // extern "C"
