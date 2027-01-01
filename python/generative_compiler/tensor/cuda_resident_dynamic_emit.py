@@ -2366,11 +2366,12 @@ def emit_cuda_resident_dynamic_source(
     #     Split-K, keeping small target-axis (N) projections on cuBLAS Split-K.
     tile_gemm_simt_fp32 = gemm_precision == "fp32"
     _idx_tgt_syms = frozenset((index_target_symbols or {}).values())
-    _simt_allowed_syms = (
+    _high_card_syms = (
         frozenset(s for s in sym_order if s not in _idx_tgt_syms)
-        if (tile_gemm_simt_fp32 and len(sym_order) > 1 and _idx_tgt_syms)
+        if (len(sym_order) > 1 and _idx_tgt_syms)
         else None
     )
+    _simt_allowed_syms = _high_card_syms if tile_gemm_simt_fp32 else None
     tile_gemm_regions: list[TileCrossGemmRegion] = []
     if enable_node_local_fusion and (
         (gemm_precision in ("bf16", "fp16", "fp16_fast") and target_sm_major >= 8)
@@ -2395,6 +2396,7 @@ def emit_cuda_resident_dynamic_source(
             output_step_set=output_step_set,
             simt_fp32=tile_gemm_simt_fp32,
             allowed_syms=_simt_allowed_syms,
+            nk_allowed_syms=_high_card_syms,
         )
     tile_gemm_by_anchor: dict[int, TileCrossGemmRegion] = {
         r.anchor_step: r for r in tile_gemm_regions
@@ -3563,6 +3565,21 @@ def emit_cuda_resident_dynamic_source(
                     )
                     if elim_floats < 64:
                         continue
+                    # L2-chunking safety guard: hoisting reg_c across a non-trivial
+                    # gap (> 8 steps, spanning intervening GEMMs/NodeLocal regions)
+                    # extends the live range of reg_c's external outputs backward
+                    # across [p_first, reg_c.steps[0]]. Only allow wide-gap hoists
+                    # when eliminated intermediates are at least as wide as the
+                    # newly-hoisted outputs so peak live BPU never inflates across
+                    # an L2 chunk boundary.
+                    if (reg_c.steps[0] - reg_p.steps[-1]) > 8:
+                        hoisted_out_floats = sum(
+                            int(_sym_product(sym_shapes[s]).factor)
+                            for s in reg_c.external_outputs
+                            if s in new_ext
+                        )
+                        if hoisted_out_floats > elim_floats:
+                            continue
                     v_offs, v_smem_f, v_aliases, v_inlines = _pack_smem_intervals(
                         new_steps,
                         plan,
