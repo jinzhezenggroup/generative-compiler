@@ -197,6 +197,7 @@ from .target_backend import (
     get_target_backend,
     list_target_backends,
     register_target_backend,
+    split_gpu_dual_header,
     unregister_target_backend,
 )
 from .verify import (
@@ -369,6 +370,7 @@ __all__ = [
     "simplify_expr",
     "simplify_kernel",
     "split_f64_to_df64_pair",
+    "split_gpu_dual_header",
     "stmt_has_intrinsic",
     "stmt_has_sync",
     "supports_low_ir_lowering",

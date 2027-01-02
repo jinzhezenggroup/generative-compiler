@@ -13,6 +13,7 @@ from generative_compiler.low_ir import (
     AMD_RDNA3_CAPABILITIES,
     APPLE_M3_CAPABILITIES,
     Assign,
+    AtomicAdd,
     AtomicOp,
     BinaryOp,
     BitCastOp,
@@ -1045,3 +1046,133 @@ def test_metal_subwarp_shuffle_and_df64_dynamic_shared_buffer(
                 text=True,
             )
             assert res.returncode == 0, f"Metal compile ({tag}) failed:\n{res.stderr}"
+
+
+def test_metal_threadsafe_f32_and_int_atomics(tmp_path: Path) -> None:
+    """Verify Metal AtomicAdd and AtomicOp emit thread-safe atomic intrinsics/CAS (not raw +=)."""
+    from generative_compiler.low_ir.target_backend import (
+        APPLE_M3_CAPABILITIES,
+        split_gpu_dual_header,
+    )
+
+    k_atom = KernelFunc(
+        name="metal_atomics_smoke",
+        params=(
+            BufferParam("f_out", "f32", readonly=False),
+            BufferParam("i_out", "i32", readonly=False),
+            BufferParam("u_out", "u32", readonly=False),
+            ScalarParam("n", "i32"),
+        ),
+        shared_buffers=(SharedBuffer("sm_f", "f32", 32),),
+        body=(
+            Let("tid", "i32", IntrinsicIdx("global_id", 0, "i32")),
+            Let("lid", "i32", IntrinsicIdx("thread_id", 0, "i32")),
+            IfStmt(
+                BinaryOp(">=", Var("tid", "i32"), Var("n", "i32"), "bool"),
+                (ReturnStmt(),),
+            ),
+            AtomicAdd("f_out", Const(0, "i32"), Const(1.5, "f32")),
+            AtomicAdd("i_out", Const(0, "i32"), Const(1, "i32")),
+            AtomicAdd("u_out", Const(0, "i32"), Const(2, "u32")),
+            DeclVar("prev_f", "f32", Const(0.0, "f32")),
+            AtomicOp(
+                "add",
+                "sm_f",
+                BinaryOp("&", Var("lid", "i32"), Const(31, "i32"), "i32"),
+                Const(0.25, "f32"),
+                dst="prev_f",
+                dtype="f32",
+                memspace="shared",
+            ),
+            AtomicOp(
+                "max",
+                "f_out",
+                Const(1, "i32"),
+                Var("prev_f", "f32"),
+                dtype="f32",
+            ),
+            AtomicOp(
+                "cas",
+                "f_out",
+                Const(2, "i32"),
+                Const(3.0, "f32"),
+                dtype="f32",
+                compare=Const(0.0, "f32"),
+            ),
+        ),
+        workgroup_size=(64, 1, 1),
+    )
+    art = compile_low_ir_for_target(
+        LowIrModule(kernels=(k_atom,)), "metal", capabilities=APPLE_M3_CAPABILITIES
+    )
+    assert "_gc_atomic_add_f32(&f_out[0], 1.5f);" in art.source
+    assert "_gc_atomic_add_f32(&sm_f[" in art.source
+    assert "_gc_atomic_max_f32(&f_out[1], prev_f);" in art.source
+    assert "_gc_atomic_cas_f32(&f_out[2], 0.0f, 3.0f);" in art.source
+    assert "atomic_fetch_add_explicit((device atomic<int>*)(&i_out[0]), 1" in art.source
+    assert (
+        "atomic_fetch_add_explicit((device atomic<uint>*)(&u_out[0]), 2u" in art.source
+    )
+    assert "f_out[0] +=" not in art.source
+
+    if sys.platform == "darwin" and shutil.which("xcrun") is not None:
+        xcrun = shutil.which("xcrun")
+        assert xcrun is not None
+        msl = tmp_path / "atomics.metal"
+        air = tmp_path / "atomics.air"
+        msl.write_text(art.source, encoding="utf-8")
+        res = subprocess.run(
+            [xcrun, "-sdk", "macosx", "metal", "-c", str(msl), "-o", str(air)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"Metal atomics compile failed:\n{res.stderr}"
+
+    # Verify split_gpu_dual_header produces warning-free device TU + pure C++17 host header.
+    dual_hdr = emit_low_ir_dual_header(
+        LowIrModule(kernels=(k_atom,)), namespace="demo::compiled"
+    )
+    host_hdr, dev_tu = split_gpu_dual_header(
+        dual_hdr,
+        namespace="demo::compiled",
+        cuda_macro="DEMO_HAS_CUDA",
+        hip_macro="DEMO_HAS_HIP",
+    )
+    assert "#pragma once" not in dev_tu
+    assert "cudaError_t launch_metal_atomics_smoke(" in dev_tu
+    assert "inline cudaError_t launch_metal_atomics_smoke(" not in dev_tu
+    assert (
+        "#if (defined(DEMO_HAS_CUDA) || defined(DEMO_HAS_HIP)) "
+        "&& !defined(__CUDACC__) && !defined(__HIPCC__)" in host_hdr
+    )
+    assert "cudaError_t launch_metal_atomics_smoke(" in host_hdr
+
+    # Pure-HIP split must never leak cuda_runtime.h into the host header.
+    hip_hdr = emit_low_ir_dual_header(
+        LowIrModule(kernels=(k_atom,)), namespace="demo::compiled", device_target="hip"
+    )
+    hip_host, hip_dev = split_gpu_dual_header(
+        hip_hdr, namespace="demo::compiled", hip_macro="DEMO_HAS_HIP"
+    )
+    assert "<cuda_runtime.h>" not in hip_host
+    assert "<hip/hip_runtime.h>" in hip_host
+    assert "hipError_t launch_metal_atomics_smoke(" in hip_host
+    assert "#pragma once" not in hip_dev
+
+    cxx = shutil.which("c++") or shutil.which("g++")
+    if cxx is not None:
+        hdr_path = tmp_path / "demo_atomics.cuh"
+        src_path = tmp_path / "host_check.cpp"
+        hdr_path.write_text(host_hdr, encoding="utf-8")
+        src_path.write_text(
+            '#include "demo_atomics.cuh"\nint main() { return 0; }\n',
+            encoding="utf-8",
+        )
+        comp = subprocess.run(
+            [cxx, "-std=c++17", "-fsyntax-only", "-Wall", "-Wextra", str(src_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, f"Host C++17 check failed:\n{comp.stderr}"
