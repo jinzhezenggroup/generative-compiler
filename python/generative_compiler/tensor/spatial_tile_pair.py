@@ -58,6 +58,17 @@ _FAST_BUILTINS = frozenset(
 )
 
 
+def _unique_precisions(
+    precisions: typing.Sequence[CsrPrecision],
+) -> tuple[CsrPrecision, ...]:
+    """Deduplicate precisions while preserving order and Literal typing."""
+    out: list[CsrPrecision] = []
+    for prec in precisions:
+        if prec not in out:
+            out.append(prec)
+    return tuple(out)
+
+
 def _validate_ident(name: str, label: str) -> str:
     if not _IDENT_RE.match(name):
         raise ValueError(f"Invalid {label}: {name!r}")
@@ -1787,7 +1798,7 @@ def emit_spatial_tile_pair_header(
         elif isinstance(sp, Tile8x8Block1x3Spec):
             cuda_blocks.append(_emit_tile8x8_1x3(sp, prefix=f"{symbol_prefix}_cu"))
         elif isinstance(sp, CsrPairSpec):
-            for prec in dict.fromkeys(sp.precisions):
+            for prec in _unique_precisions(sp.precisions):
                 cuda_blocks.append(
                     _emit_csr_pair_cuda(sp, prec=prec, prefix=f"{symbol_prefix}_cu")
                 )

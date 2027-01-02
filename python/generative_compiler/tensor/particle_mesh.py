@@ -36,6 +36,17 @@ MeshPrecision = typing.Literal["fp64", "fp32"]
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def _unique_precisions(
+    precisions: typing.Sequence[MeshPrecision],
+) -> tuple[MeshPrecision, ...]:
+    """Deduplicate precisions while preserving order and Literal typing."""
+    out: list[MeshPrecision] = []
+    for prec in precisions:
+        if prec not in out:
+            out.append(prec)
+    return tuple(out)
+
+
 def _validate_ident(name: str, label: str) -> str:
     if not _IDENT_RE.match(name):
         raise ValueError(f"Invalid {label}: {name!r}")
@@ -644,7 +655,7 @@ def emit_particle_mesh_header(
     bsp_helpers = _emit_bspline4_helpers(ns=bsp_ns)
 
     cuda_parts: list[str] = []
-    for prec in dict.fromkeys(cfg.precisions):
+    for prec in _unique_precisions(cfg.precisions):
         cuda_parts.append(
             _emit_spread_cuda(
                 precision=prec,
