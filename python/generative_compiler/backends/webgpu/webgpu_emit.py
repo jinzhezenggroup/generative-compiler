@@ -56,6 +56,7 @@ from ...tensor.webgpu_chunking import (
 )
 from ..cpu.cpu_resident_dynamic_emit import _uniform_constant_value
 from ..cpu.cpu_resident_emit import _accumulation_dtype
+from ._low_ir_wgsl_kernels import try_emit_low_ir_wgsl_step
 
 WEBGPU_WGSL_MODULE_MARKER = "// === GQC_WGSL_MODULE:"
 
@@ -1981,6 +1982,7 @@ def emit_webgpu_dynamic_bundle(
     atomic_step_kernels: list[str] = []
     main_read_roots: list[int] = []
     atomic_read_roots: list[int] = []
+    low_ir_kernel_names: list[str] = []
     uses_shared_gemm = False
     uses_subgroups = False
     uses_workgroup_reduce = False
@@ -2285,6 +2287,32 @@ def emit_webgpu_dynamic_bundle(
             )
             continue
 
+        # 3d-lowir. Verified, optimized low_ir WGSL shaders for contiguous
+        #           pointwise (including fused chains) and inner-axis reductions.
+        low_ir_wgsl = try_emit_low_ir_wgsl_step(
+            plan,
+            i,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            out_meta_idx=out_meta_idx,
+        )
+        if low_ir_wgsl is not None:
+            main_read_roots.extend(low_ir_wgsl.read_roots)
+            main_step_kernels.append(low_ir_wgsl.wgsl_source)
+            low_ir_kernel_names.append(low_ir_wgsl.kernel_name)
+            dispatches.append(
+                {
+                    "kind": "elementwise",
+                    "module": "main",
+                    "entry_point": low_ir_wgsl.kernel_name,
+                    "step": i,
+                    "total": _sym_dim_json(total_dim, sym_ids),
+                    "workgroup_size": 128,
+                }
+            )
+            continue
+
         # 3d. General materialized elementwise / reduction / contraction step!
         main_read_roots.extend(step.inputs)
         body = _emit_wgsl_eval_body(
@@ -2503,6 +2531,8 @@ def emit_webgpu_dynamic_bundle(
         "shader_count": shader_count,
         "gemm_dispatches": gemm_dispatches,
         "scatter_dispatches": scatter_dispatches,
+        "low_ir_kernels": sorted(low_ir_kernel_names),
+        "low_ir_kernel_count": len(low_ir_kernel_names),
         "max_storage_buffers": 3,
         "max_workgroup_bytes": max_workgroup_bytes,
         "capabilities": eff_caps.to_payload(),

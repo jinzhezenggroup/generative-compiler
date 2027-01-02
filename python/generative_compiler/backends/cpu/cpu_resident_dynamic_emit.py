@@ -74,6 +74,7 @@ from ...ir.ir import (
 )
 from ...ir.transpose_lowering import coalesce_symbolic_transpose
 from ..rational_power import emit_rational_power_statements
+from ._low_ir_cpu_kernels import try_emit_low_ir_cpu_step
 from .cpu_resident_emit import (
     _PREFIX_RE,
     CpuResidentBundle,
@@ -1340,6 +1341,7 @@ using namespace generativeqc_tensor_cpu_resident;
 
     emitted_steps: list[int] = []
     emitted_calls: list[str] = []
+    low_ir_kernel_names: list[str] = []
     gemm_steps = 0
     ext_symbols: list[str] = []
     ext_sym_ids: dict[str, int] = {}
@@ -1760,13 +1762,30 @@ using namespace generativeqc_tensor_cpu_resident;
             emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
             continue
 
-        # 3. Materialized axis-0 runtime_indexed_select -> row memcpy per edge
+        # 3. Materialized axis-0 runtime_indexed_select -> verified low_ir gather
+        #    (falls back to row-memcpy loop when map_step is virtual/constant).
         if (
             node.op == "runtime_indexed_select"
             and tuple(node.attrs["axes"]) == (0,)
             and not plan.steps[step.inputs[0]].virtual
             and step.inputs[0] not in uniform_constants
         ):
+            low_ir_gather = try_emit_low_ir_cpu_step(
+                plan,
+                i,
+                sym_shapes=sym_shapes,
+                sym_ids=sym_ids,
+                uniform_constants=uniform_constants,
+                step_arena_and_offset=step_arena_and_offset,
+                prefix=prefix,
+            )
+            if low_ir_gather is not None:
+                parts.append(low_ir_gather.cpp_source)
+                parts.append(low_ir_gather.step_wrapper_cpp)
+                low_ir_kernel_names.append(low_ir_gather.kernel_name)
+                emitted_steps.append(i)
+                emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
+                continue
             src_step, map_step = step.inputs[0], step.inputs[1]
             src_sym = sym_shapes[src_step]
             dst_sym = sym_shapes[i]
@@ -1885,6 +1904,25 @@ using namespace generativeqc_tensor_cpu_resident;
                 emitted_steps.append(i)
                 emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
                 continue
+
+        # 5b. Verified, optimized low_ir C++17 kernels for contiguous pointwise
+        #     (including fused chains) and inner-axis reductions.
+        low_ir_emitted = try_emit_low_ir_cpu_step(
+            plan,
+            i,
+            sym_shapes=sym_shapes,
+            sym_ids=sym_ids,
+            uniform_constants=uniform_constants,
+            step_arena_and_offset=step_arena_and_offset,
+            prefix=prefix,
+        )
+        if low_ir_emitted is not None:
+            parts.append(low_ir_emitted.cpp_source)
+            parts.append(low_ir_emitted.step_wrapper_cpp)
+            low_ir_kernel_names.append(low_ir_emitted.kernel_name)
+            emitted_steps.append(i)
+            emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
+            continue
 
         # 6. General materialized loop
         body = _dyn_eval_body(plan, i, sym_shapes, sym_ids, table_offsets)
@@ -2263,6 +2301,8 @@ int {prefix}jit_register_external_fn(void* ptr, const char* symbol, void* fn_ptr
         "num_dynamic_slots": len(dyn_slot_specs),
         "emitted_steps": len(emitted_steps),
         "gemm_steps": gemm_steps,
+        "low_ir_kernels": sorted(low_ir_kernel_names),
+        "low_ir_kernel_count": len(low_ir_kernel_names),
         "external_call_symbols": list(ext_symbols),
         "weights_bin": {
             "nbytes": blob_cursor,
