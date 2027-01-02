@@ -1029,6 +1029,34 @@ def _jvp_external_call_out(
     )
 
 
+def _jvp_region_call(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    from ..ir.interpreter import _run as _interp_run
+    from ..ir.region import region_body_program
+
+    body_prog = region_body_program(node)
+    in_names = node.attrs["input_names"]
+    out_names = node.attrs["output_names"]
+    sub_feeds = {nm: val for nm, val in zip(in_names, values, strict=True)}
+    sub_tans: dict[str, np.ndarray] = {}
+    tan_iter = iter(tangents)
+    for nm, inp in zip(in_names, node.inputs, strict=True):
+        if inp.spec.dtype not in ("bool", "int64"):
+            t_val = next(tan_iter)
+            if t_val is not None:
+                sub_tans[nm] = t_val
+    body_vals, _, _ = _interp_run(body_prog, sub_feeds, debug=False, max_bytes=1 << 34)
+    body_tans = _jvp_arrays(body_prog, body_vals, sub_tans)
+    out0 = body_prog.outputs[out_names[0]]
+    return body_tans.get(out0, _zeros(out0.spec))
+
+
+def _jvp_region_out(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
+    # Multi-output region_out tangents are populated via region_jvp_cache in _jvp_arrays.
+    return _zeros(node.spec)
+
+
 def _jvp_conv_nd(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
     from ..tensor.conv_codegen import conv_nd_numpy
 
@@ -1097,6 +1125,8 @@ _JVP_RULES = {
     "prng_normal": _jvp_prng,
     "external_call": _jvp_external_call,
     "external_call_out": _jvp_external_call_out,
+    "region_call": _jvp_region_call,
+    "region_out": _jvp_region_out,
     "conv_nd": _jvp_conv_nd,
     "conv_nd_transpose": _jvp_conv_nd_transpose,
     "add": _jvp_add,
@@ -1628,6 +1658,49 @@ def _vjp_external_call_out(
     return [None]
 
 
+def _vjp_region_out(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[typing.Any]:
+    # Auxiliary output cotangents are aggregated on the parent region_call in _vjp_arrays.
+    return [None]
+
+
+def _vjp_region_call(
+    node: Node, values: typing.Any, bar: typing.Any, active: typing.Any = None
+) -> list[typing.Any]:
+    from ..ir.interpreter import _run as _interp_run
+    from ..ir.region import region_body_program
+
+    body_prog = region_body_program(node)
+    in_names = node.attrs["input_names"]
+    out_names = node.attrs["output_names"]
+    sub_feeds = {nm: val for nm, val in zip(in_names, values, strict=True)}
+    body_vals, _, _ = _interp_run(body_prog, sub_feeds, debug=False, max_bytes=1 << 34)
+    sub_selected = (
+        {nm for nm, is_act in zip(in_names, active, strict=True) if is_act}
+        if active is not None
+        else None
+    )
+    body_bars = _vjp_arrays(
+        body_prog, body_vals, {out_names[0]: bar}, selected=sub_selected
+    )
+    body_in_nodes = _input_groups(body_prog)
+    contribs: list[typing.Any] = []
+    for idx, (nm, inp) in enumerate(zip(in_names, node.inputs, strict=True)):
+        if active is not None and not active[idx]:
+            contribs.append(None)
+            continue
+        if inp.spec.dtype in ("bool", "int64"):
+            contribs.append(None)
+            continue
+        acc = _zeros(inp.spec)
+        for b_in in body_in_nodes.get(nm, ()):
+            if b_in in body_bars:
+                acc = acc + body_bars[b_in]
+        contribs.append(acc)
+    return contribs
+
+
 def _eval_external_call_vjp_rule_runtime(
     node: Node,
     fwd_outputs: tuple[Node | None, ...],
@@ -1942,6 +2015,8 @@ _VJP_RULES = {
     "prng_normal": _vjp_prng,
     "external_call": _vjp_external_call,
     "external_call_out": _vjp_external_call_out,
+    "region_call": _vjp_region_call,
+    "region_out": _vjp_region_out,
     "conv_nd": _vjp_conv_nd,
     "conv_nd_transpose": _vjp_conv_nd_transpose,
     "add": _vjp_add,

@@ -298,11 +298,11 @@ PRIMITIVES["external_call_out"] = PrimitiveContract(
     "secondary output slot written directly by parent multi-output external_call",
 )
 PRIMITIVES["region_call"] = PrimitiveContract(
-    "differentiable operands flowing into the encapsulated sub-Program",
+    "differentiable real operands flowing into the encapsulated sub-Program",
     "structured hierarchical TensorIR region with recursive local-recomputation VJP",
 )
 PRIMITIVES["region_out"] = PrimitiveContract(
-    "differentiable operands routed through parent region_call",
+    "differentiable real operands routed through parent region_call",
     "auxiliary output slot produced by parent multi-output region_call",
 )
 

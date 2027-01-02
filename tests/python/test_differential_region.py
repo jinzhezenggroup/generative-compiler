@@ -953,7 +953,7 @@ def test_two_hop_csr_outline_first_and_second_order_ad_parity() -> None:
     ],
 )
 def test_outlined_csr_region_1st_and_2nd_order_compile_and_load(
-    backend: str, tmp_path: Path
+    backend: typing.Literal["cpu", "cuda"], tmp_path: Path
 ) -> None:
     trace_n, trace_e, feat, heads = 6, 18, 8, 2
     raw_prog, dyn_axes, sym_order, idx_targets = _build_two_hop_csr_network(

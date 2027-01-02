@@ -3350,12 +3350,13 @@ def _differentiate_region_call_vjp(
         for r in cand_stats:
             if r not in vjp_live_set:
                 continue
-            cons = vjp_consumers.get(r, ())
+            cons = vjp_consumers.get(r)
             # When a compact reduction (e.g. runtime_indexed_max) is only read
             # through stop_gradient(r), promote the stop_gradient node itself
             # so its non-differentiable contract is preserved across 2nd-order AD.
             if (
-                len(cons) == 1
+                cons is not None
+                and len(cons) == 1
                 and cons[0].op == "stop_gradient"
                 and cons[0] in orig_by_aligned
             ):
