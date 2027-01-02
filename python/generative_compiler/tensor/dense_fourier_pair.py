@@ -36,6 +36,11 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from ._cuda_spatial_prelude import (
+    DeviceGuardTarget,
+    emit_gpu_header_includes,
+    gpu_guard_macro,
+)
 from .ad_program import COTANGENT_PREFIX, transpose_program
 from .ir import Node, constant, input_tensor
 from .optimize import optimize, prepare_for_backend, prune_ad_zero_branches
@@ -232,7 +237,7 @@ def _emit_radial_device_helpers(
 
     return [
         *_emit_target("cpp"),
-        "#ifdef __CUDACC__",
+        "#if defined(__CUDACC__) || defined(__HIPCC__)",
         *_emit_target("cuda"),
         "#endif",
         "",
@@ -405,7 +410,7 @@ def _emit_fourier_spec(spec: FourierGramSpec, symbol_prefix: str) -> list[str]:
     # --- CUDA kernels + launchers ---
     out.extend(
         [
-            "#ifdef __CUDACC__",
+            "#if defined(__CUDACC__) || defined(__HIPCC__)",
             f"inline __global__ void {fn_pfx}_trig_kernel(",
             "    int32_t n_k, int32_t n_pts,",
             "    const double* __restrict__ d_kx,",
@@ -570,41 +575,41 @@ def _emit_fourier_spec(spec: FourierGramSpec, symbol_prefix: str) -> list[str]:
             "  }",
             "}",
             "",
-            f"inline cudaError_t launch_{nm}_trig(",
+            f"inline gc_dfp_error_t launch_{nm}_trig(",
             "    int32_t n_k, int32_t n_pts,",
             "    const double* d_kx, const double* d_ky, const double* d_kz,",
-            "    const double* d_x, double* d_cos, double* d_sin, cudaStream_t stream) {",
+            "    const double* d_x, double* d_cos, double* d_sin, gc_dfp_stream_t stream) {",
             "  const int32_t total = n_k * n_pts;",
-            "  if (total <= 0) return cudaSuccess;",
+            "  if (total <= 0) return kGcDfpSuccess;",
             f"  {fn_pfx}_trig_kernel<<<(total + 255) / 256, 256, 0, stream>>>(",
             "      n_k, n_pts, d_kx, d_ky, d_kz, d_x, d_cos, d_sin);",
-            "  return cudaGetLastError();",
+            "  return gc_dfp_get_last_error();",
             "}",
             "",
-            f"inline cudaError_t launch_{nm}_gram(",
+            f"inline gc_dfp_error_t launch_{nm}_gram(",
             "    int32_t n_k, int32_t n_pts,",
             "    double alpha, double bg_offset, double diag_shift, double out_scale,",
             "    const double* d_w_k, const double* d_cos, const double* d_sin,",
-            "    const double* d_x, double* d_gram, cudaStream_t stream) {",
+            "    const double* d_x, double* d_gram, gc_dfp_stream_t stream) {",
             "  const int32_t n_pairs = n_pts * (n_pts + 1) / 2;",
-            "  if (n_pairs <= 0) return cudaSuccess;",
+            "  if (n_pairs <= 0) return kGcDfpSuccess;",
             f"  {fn_pfx}_gram_kernel<<<n_pairs, {gblk}, 0, stream>>>(",
             "      n_k, n_pts, n_pairs, alpha, bg_offset, diag_shift, out_scale,",
             "      d_w_k, d_cos, d_sin, d_x, d_gram);",
-            "  return cudaGetLastError();",
+            "  return gc_dfp_get_last_error();",
             "}",
             "",
-            f"inline cudaError_t launch_{nm}_project(",
+            f"inline gc_dfp_error_t launch_{nm}_project(",
             "    int32_t n_k, int32_t n_pts,",
             "    const double* d_cos, const double* d_sin, const double* d_q,",
-            "    double* d_sc, double* d_ss, cudaStream_t stream) {",
-            "  if (n_k <= 0) return cudaSuccess;",
+            "    double* d_sc, double* d_ss, gc_dfp_stream_t stream) {",
+            "  if (n_k <= 0) return kGcDfpSuccess;",
             f"  {fn_pfx}_project_kernel<<<(n_k + 255) / 256, 256, 0, stream>>>(",
             "      n_k, n_pts, d_cos, d_sin, d_q, d_sc, d_ss);",
-            "  return cudaGetLastError();",
+            "  return gc_dfp_get_last_error();",
             "}",
             "",
-            f"inline cudaError_t launch_{nm}_grad(",
+            f"inline gc_dfp_error_t launch_{nm}_grad(",
             "    int32_t n_k, int32_t n_pts, int32_t active_flag,",
             "    double alpha, double scale, double base_scale,",
             "    const double* d_x, const double* d_q,",
@@ -612,15 +617,15 @@ def _emit_fourier_spec(spec: FourierGramSpec, symbol_prefix: str) -> list[str]:
             "    const double* d_kx, const double* d_ky, const double* d_kz,",
             "    const double* d_w_k, const double* d_cos, const double* d_sin,",
             "    const double* d_sc, const double* d_ss,",
-            "    double* d_out_grad, cudaStream_t stream) {",
-            "  if (n_pts <= 0) return cudaSuccess;",
+            "    double* d_out_grad, gc_dfp_stream_t stream) {",
+            "  if (n_pts <= 0) return kGcDfpSuccess;",
             f"  {fn_pfx}_grad_kernel<<<n_pts, {fblk}, 0, stream>>>(",
             "      n_k, n_pts, active_flag, alpha, scale, base_scale,",
             "      d_x, d_q, d_base_grad, d_ext_field,",
             "      d_kx, d_ky, d_kz, d_w_k, d_cos, d_sin, d_sc, d_ss, d_out_grad);",
-            "  return cudaGetLastError();",
+            "  return gc_dfp_get_last_error();",
             "}",
-            "#endif  // __CUDACC__",
+            "#endif  // GPU",
             "",
         ]
     )
@@ -727,7 +732,7 @@ def _emit_cross_pair_spec(spec: DenseCrossPairSpec, symbol_prefix: str) -> list[
     # --- CUDA kernels + launchers ---
     out.extend(
         [
-            "#ifdef __CUDACC__",
+            "#if defined(__CUDACC__) || defined(__HIPCC__)",
             f"inline __global__ void {fn_pfx}_potential_kernel(",
             "    int32_t n_a, const int32_t* __restrict__ d_n_b, int32_t n_b_val,",
             "    double beta, double coeff, double add_offset, double out_scale,",
@@ -844,45 +849,45 @@ def _emit_cross_pair_spec(spec: DenseCrossPairSpec, symbol_prefix: str) -> list[
             "  d_out_grad[3 * dst + 2] += fz;",
             "}",
             "",
-            f"inline cudaError_t launch_{nm}_potential(",
+            f"inline gc_dfp_error_t launch_{nm}_potential(",
             "    int32_t n_a, const int32_t* d_n_b, int32_t n_b_val,",
             "    double beta, double coeff, double add_offset, double out_scale,",
             "    const double* d_x_a, const double* d_base_a,",
             "    const double* d_x_b, const double* d_w_b,",
-            "    double* d_out_a, cudaStream_t stream) {",
-            "  if (n_a <= 0) return cudaSuccess;",
+            "    double* d_out_a, gc_dfp_stream_t stream) {",
+            "  if (n_a <= 0) return kGcDfpSuccess;",
             f"  {fn_pfx}_potential_kernel<<<n_a, {rblk}, 0, stream>>>(",
             "      n_a, d_n_b, n_b_val, beta, coeff, add_offset, out_scale,",
             "      d_x_a, d_base_a, d_x_b, d_w_b, d_out_a);",
-            "  return cudaGetLastError();",
+            "  return gc_dfp_get_last_error();",
             "}",
             "",
-            f"inline cudaError_t launch_{nm}_grad_a(",
+            f"inline gc_dfp_error_t launch_{nm}_grad_a(",
             "    int32_t n_a, const int32_t* d_n_b, int32_t n_b_val,",
             "    double beta, double coeff,",
             "    const double* d_x_a, const double* d_w_a,",
             "    const double* d_x_b, const double* d_w_b,",
-            "    double* d_acc_grad_a, cudaStream_t stream) {",
-            "  if (n_a <= 0) return cudaSuccess;",
+            "    double* d_acc_grad_a, gc_dfp_stream_t stream) {",
+            "  if (n_a <= 0) return kGcDfpSuccess;",
             f"  {fn_pfx}_grad_a_kernel<<<n_a, {rblk}, 0, stream>>>(",
             "      n_a, d_n_b, n_b_val, beta, coeff,",
             "      d_x_a, d_w_a, d_x_b, d_w_b, d_acc_grad_a);",
-            "  return cudaGetLastError();",
+            "  return gc_dfp_get_last_error();",
             "}",
             "",
-            f"inline cudaError_t launch_{nm}_grad_b_scatter(",
+            f"inline gc_dfp_error_t launch_{nm}_grad_b_scatter(",
             "    int32_t n_b, int32_t n_a, int32_t active_flag,",
             "    double beta, double coeff, double base_scale,",
             "    const double* d_x_a, const double* d_w_a,",
             "    const int32_t* d_idx_b, const double* d_x_b, const double* d_w_b,",
-            "    const double* d_base_grad_b, double* d_out_grad, cudaStream_t stream) {",
-            "  if (n_b <= 0) return cudaSuccess;",
+            "    const double* d_base_grad_b, double* d_out_grad, gc_dfp_stream_t stream) {",
+            "  if (n_b <= 0) return kGcDfpSuccess;",
             f"  {fn_pfx}_grad_b_scatter_kernel<<<(n_b + 255) / 256, 256, 0, stream>>>(",
             "      n_b, n_a, active_flag, beta, coeff, base_scale,",
             "      d_x_a, d_w_a, d_idx_b, d_x_b, d_w_b, d_base_grad_b, d_out_grad);",
-            "  return cudaGetLastError();",
+            "  return gc_dfp_get_last_error();",
             "}",
-            "#endif  // __CUDACC__",
+            "#endif  // GPU",
             "",
         ]
     )
@@ -895,8 +900,9 @@ def emit_dense_fourier_pair_header(
     *,
     namespace: str = "compiled_dense_fourier",
     symbol_prefix: str = "dfp",
+    device_target: DeviceGuardTarget = "dual_gpu",
 ) -> str:
-    """Emit a self-contained dual CUDA + C++17 header for Fourier Gram and dense cross-pair ops."""
+    """Emit a self-contained dual CUDA + HIP + C++17 header for Fourier Gram and dense cross-pair ops."""
     if not fourier_specs and not cross_pair_specs:
         raise ValueError("emit_dense_fourier_pair_header requires at least one spec")
     _validate_ident(symbol_prefix, "symbol_prefix")
@@ -904,6 +910,8 @@ def emit_dense_fourier_pair_header(
     for p in ns_parts:
         _validate_ident(p, "namespace segment")
     guard = f"GC_DENSE_FOURIER_PAIR_{'_'.join(ns_parts).upper()}_{symbol_prefix.upper()}_CUH"
+    gpu_inc = emit_gpu_header_includes(device_target).rstrip("\n")
+    gpu_guard = gpu_guard_macro(device_target)
 
     lines: list[str] = [
         "// SPDX-License-Identifier: GPL-3.0-or-later",
@@ -915,8 +923,8 @@ def emit_dense_fourier_pair_header(
         "#include <cmath>",
         "#include <cstddef>",
         "#include <cstdint>",
-        "#ifdef __CUDACC__",
-        "#include <cuda_runtime.h>",
+        gpu_inc,
+        gpu_guard,
         "#define GC_DFP_HD __host__ __device__ __forceinline__",
         "#else",
         "#define GC_DFP_HD inline",
@@ -925,12 +933,37 @@ def emit_dense_fourier_pair_header(
     ]
     for p in ns_parts:
         lines.append(f"namespace {p} {{")
-    lines.append("")
+    lines.extend(
+        [
+            "",
+            gpu_guard,
+            "#if defined(__HIPCC__)",
+            "using gc_dfp_stream_t = hipStream_t;",
+            "using gc_dfp_error_t = hipError_t;",
+            "inline constexpr gc_dfp_error_t kGcDfpSuccess = hipSuccess;",
+            "inline gc_dfp_error_t gc_dfp_get_last_error() noexcept { return hipGetLastError(); }",
+            "#else",
+            "using gc_dfp_stream_t = cudaStream_t;",
+            "using gc_dfp_error_t = cudaError_t;",
+            "inline constexpr gc_dfp_error_t kGcDfpSuccess = cudaSuccess;",
+            "inline gc_dfp_error_t gc_dfp_get_last_error() noexcept { return cudaGetLastError(); }",
+            "#endif",
+            "#endif",
+            "",
+        ]
+    )
 
+    body_lines: list[str] = []
     for spec in fourier_specs:
-        lines.extend(_emit_fourier_spec(spec, symbol_prefix))
+        body_lines.extend(_emit_fourier_spec(spec, symbol_prefix))
     for spec in cross_pair_specs:
-        lines.extend(_emit_cross_pair_spec(spec, symbol_prefix))
+        body_lines.extend(_emit_cross_pair_spec(spec, symbol_prefix))
+    if device_target != "dual_gpu":
+        body_lines = [
+            gpu_guard if ln == "#if defined(__CUDACC__) || defined(__HIPCC__)" else ln
+            for ln in body_lines
+        ]
+    lines.extend(body_lines)
 
     for p in reversed(ns_parts):
         lines.append(f"}}  // namespace {p}")

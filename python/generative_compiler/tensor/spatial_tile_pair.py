@@ -31,7 +31,12 @@ import typing
 from dataclasses import dataclass, replace
 from fractions import Fraction
 
-from generative_compiler.tensor._cuda_spatial_prelude import emit_spatial_prelude
+from generative_compiler.tensor._cuda_spatial_prelude import (
+    DeviceGuardTarget,
+    emit_gpu_header_includes,
+    emit_spatial_prelude,
+    gpu_guard_macro,
+)
 from generative_compiler.tensor.ad_program import COTANGENT_PREFIX, transpose_program
 from generative_compiler.tensor.ir import Node, constant, input_tensor
 from generative_compiler.tensor.optimize import (
@@ -570,7 +575,7 @@ def _emit_tile8x8_1x1(spec: Tile8x8PairSpec, *, prefix: str) -> str:
                 f"        n_ci, n_types, d_tab4, rat44, rcut, w_scale{u_args},\n"
                 f"        d_row_ptr, d_col_idx, d_mask64, d_c2a, d_cx4, d_ctype,\n"
                 f"        d_grad_f32, d_grad_f64, d_val, d_sym6, d_row_end);\n"
-                f"    return cudaGetLastError();\n"
+                f"    return gc_spatial_detail::gpu_get_last_error();\n"
                 f"  }}"
             )
 
@@ -672,15 +677,15 @@ static __global__ __launch_bounds__(128) void {k_sym}(
             }}
           }}
         }}
-        gjx = __shfl_sync(submask, gjx, next_lane, 8);
-        gjy = __shfl_sync(submask, gjy, next_lane, 8);
-        gjz = __shfl_sync(submask, gjz, next_lane, 8);
+        gjx = gc_spatial_detail::shfl_sync_width(submask, gjx, next_lane, 8);
+        gjy = gc_spatial_detail::shfl_sync_width(submask, gjy, next_lane, 8);
+        gjz = gc_spatial_detail::shfl_sync_width(submask, gjz, next_lane, 8);
         if (k < 7) {{
-          xj = __shfl_sync(submask, xj, next_lane, 8);
-          yj = __shfl_sync(submask, yj, next_lane, 8);
-          zj = __shfl_sync(submask, zj, next_lane, 8);
-          wj = __shfl_sync(submask, wj, next_lane, 8);
-          tj = __shfl_sync(submask, tj, next_lane, 8);
+          xj = gc_spatial_detail::shfl_sync_width(submask, xj, next_lane, 8);
+          yj = gc_spatial_detail::shfl_sync_width(submask, yj, next_lane, 8);
+          zj = gc_spatial_detail::shfl_sync_width(submask, zj, next_lane, 8);
+          wj = gc_spatial_detail::shfl_sync_width(submask, wj, next_lane, 8);
+          tj = gc_spatial_detail::shfl_sync_width(submask, tj, next_lane, 8);
         }}
       }}
       if (is_half_sym) {{
@@ -693,12 +698,12 @@ static __global__ __launch_bounds__(128) void {k_sym}(
       }}
     }}
 
-    gx += __shfl_xor_sync(0xffffffffu, gx, 16);
-    gx += __shfl_xor_sync(0xffffffffu, gx, 8);
-    gy += __shfl_xor_sync(0xffffffffu, gy, 16);
-    gy += __shfl_xor_sync(0xffffffffu, gy, 8);
-    gz += __shfl_xor_sync(0xffffffffu, gz, 16);
-    gz += __shfl_xor_sync(0xffffffffu, gz, 8);
+    gx += gc_spatial_detail::shfl_xor_sync_width(0xffffffffu, gx, 16, 32);
+    gx += gc_spatial_detail::shfl_xor_sync_width(0xffffffffu, gx, 8, 32);
+    gy += gc_spatial_detail::shfl_xor_sync_width(0xffffffffu, gy, 16, 32);
+    gy += gc_spatial_detail::shfl_xor_sync_width(0xffffffffu, gy, 8, 32);
+    gz += gc_spatial_detail::shfl_xor_sync_width(0xffffffffu, gz, 16, 32);
+    gz += gc_spatial_detail::shfl_xor_sync_width(0xffffffffu, gz, 8, 32);
 
     if (s == 0) {{
       const int32_t atom_i = __ldg(d_c2a + ci * 8 + ti);
@@ -728,7 +733,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
   }}
 }}
 
-inline cudaError_t launch_{spec.name}(
+inline gc_spatial_detail::gpu_error_t launch_{spec.name}(
     int32_t n_ci, int32_t n_types,
     const float4* d_tab4, gc_rat44_detail::Rat44Coeffs rat44,
     float rcut, float w_scale{u_decls},
@@ -736,10 +741,10 @@ inline cudaError_t launch_{spec.name}(
     const int32_t* d_c2a, const float4* d_cx4, const int32_t* d_ctype,
     float* d_grad_f32, double* d_grad_f64, double* d_val, double* d_sym6,
     const int32_t* d_row_end, int32_t ev_mode, int32_t split,
-    cudaStream_t stream = nullptr) {{
-  if (n_ci <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_ci <= 0) return gc_spatial_detail::kGpuSuccess;
 {chr(10).join(dispatch_cases)}
-  return cudaErrorInvalidValue;
+  return gc_spatial_detail::kGpuInvalidValue;
 }}
 """
 
@@ -804,7 +809,7 @@ def _emit_tile8x8_3x3(spec: Tile8x8Block3x3Spec, *, prefix: str) -> str:
                 f"        d_row_ptr, d_col_idx, d_bc2b, d_block_atoms,\n"
                 f"        d_bx0, d_bx1, d_bx2, d_grad_f32, d_val, d_sym6,\n"
                 f"        canon_pbc, h6_lat, d_lattice_h12, d_row_end);\n"
-                f"    return cudaGetLastError();\n"
+                f"    return gc_spatial_detail::gpu_get_last_error();\n"
                 f"  }}"
             )
 
@@ -940,7 +945,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
         const float dx00 = p0jx - p0i.x, dy00 = p0jy - p0i.y, dz00 = p0jz - p0i.z;
         const float r2_00 = fmaf(dx00, dx00, fmaf(dy00, dy00, dz00 * dz00));
         const bool act = (b_i >= 0 && b_j >= 0 && r2_00 < r2_cull && r2_00 > 1e-12f);
-        const unsigned gm = __ballot_sync(submask, act);
+        const unsigned gm = gc_spatial_detail::subwarp8_ballot(submask, lane, act);
         if (gm == 0u) continue;
 
         {{
@@ -974,9 +979,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
           if (is_half_sym) {{
 #pragma unroll
             for (int off = 4; off >= 1; off >>= 1) {{
-              g0jx += __shfl_down_sync(submask, g0jx, off, 8);
-              g0jy += __shfl_down_sync(submask, g0jy, off, 8);
-              g0jz += __shfl_down_sync(submask, g0jz, off, 8);
+              g0jx += gc_spatial_detail::shfl_down_sync_width(submask, g0jx, off, 8);
+              g0jy += gc_spatial_detail::shfl_down_sync_width(submask, g0jy, off, 8);
+              g0jz += gc_spatial_detail::shfl_down_sync_width(submask, g0jz, off, 8);
             }}
             if (ti == 0 && b_j >= 0 && (g0jx != 0.0f || g0jy != 0.0f || g0jz != 0.0f)) {{
               const int32_t j0 = __ldg(d_block_atoms + 3 * b_j + 0);
@@ -1004,9 +1009,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
             if (is_half_sym) {{
 #pragma unroll
               for (int off = 4; off >= 1; off >>= 1) {{
-                g1jx += __shfl_down_sync(submask, g1jx, off, 8);
-                g1jy += __shfl_down_sync(submask, g1jy, off, 8);
-                g1jz += __shfl_down_sync(submask, g1jz, off, 8);
+                g1jx += gc_spatial_detail::shfl_down_sync_width(submask, g1jx, off, 8);
+                g1jy += gc_spatial_detail::shfl_down_sync_width(submask, g1jy, off, 8);
+                g1jz += gc_spatial_detail::shfl_down_sync_width(submask, g1jz, off, 8);
               }}
               if (ti == 0 && b_j >= 0 && (g1jx != 0.0f || g1jy != 0.0f || g1jz != 0.0f)) {{
                 const int32_t j1 = __ldg(d_block_atoms + 3 * b_j + 1);
@@ -1032,9 +1037,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
             if (is_half_sym) {{
 #pragma unroll
               for (int off = 4; off >= 1; off >>= 1) {{
-                g2jx += __shfl_down_sync(submask, g2jx, off, 8);
-                g2jy += __shfl_down_sync(submask, g2jy, off, 8);
-                g2jz += __shfl_down_sync(submask, g2jz, off, 8);
+                g2jx += gc_spatial_detail::shfl_down_sync_width(submask, g2jx, off, 8);
+                g2jy += gc_spatial_detail::shfl_down_sync_width(submask, g2jy, off, 8);
+                g2jz += gc_spatial_detail::shfl_down_sync_width(submask, g2jz, off, 8);
               }}
               if (ti == 0 && b_j >= 0 && (g2jx != 0.0f || g2jy != 0.0f || g2jz != 0.0f)) {{
                 const int32_t j2 = __ldg(d_block_atoms + 3 * b_j + 2);
@@ -1048,15 +1053,15 @@ static __global__ __launch_bounds__(128) void {k_sym}(
       }}
     }}
 
-    g0ix += __shfl_down_sync(0xffffffffu, g0ix, 16); g0ix += __shfl_down_sync(0xffffffffu, g0ix, 8);
-    g0iy += __shfl_down_sync(0xffffffffu, g0iy, 16); g0iy += __shfl_down_sync(0xffffffffu, g0iy, 8);
-    g0iz += __shfl_down_sync(0xffffffffu, g0iz, 16); g0iz += __shfl_down_sync(0xffffffffu, g0iz, 8);
-    g1ix += __shfl_down_sync(0xffffffffu, g1ix, 16); g1ix += __shfl_down_sync(0xffffffffu, g1ix, 8);
-    g1iy += __shfl_down_sync(0xffffffffu, g1iy, 16); g1iy += __shfl_down_sync(0xffffffffu, g1iy, 8);
-    g1iz += __shfl_down_sync(0xffffffffu, g1iz, 16); g1iz += __shfl_down_sync(0xffffffffu, g1iz, 8);
-    g2ix += __shfl_down_sync(0xffffffffu, g2ix, 16); g2ix += __shfl_down_sync(0xffffffffu, g2ix, 8);
-    g2iy += __shfl_down_sync(0xffffffffu, g2iy, 16); g2iy += __shfl_down_sync(0xffffffffu, g2iy, 8);
-    g2iz += __shfl_down_sync(0xffffffffu, g2iz, 16); g2iz += __shfl_down_sync(0xffffffffu, g2iz, 8);
+    g0ix += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g0ix, 16, 32); g0ix += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g0ix, 8, 32);
+    g0iy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g0iy, 16, 32); g0iy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g0iy, 8, 32);
+    g0iz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g0iz, 16, 32); g0iz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g0iz, 8, 32);
+    g1ix += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g1ix, 16, 32); g1ix += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g1ix, 8, 32);
+    g1iy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g1iy, 16, 32); g1iy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g1iy, 8, 32);
+    g1iz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g1iz, 16, 32); g1iz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g1iz, 8, 32);
+    g2ix += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g2ix, 16, 32); g2ix += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g2ix, 8, 32);
+    g2iy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g2iy, 16, 32); g2iy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g2iy, 8, 32);
+    g2iz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g2iz, 16, 32); g2iz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, g2iz, 8, 32);
 
     if (g == 0 && b_i >= 0) {{
       const int32_t i0 = __ldg(d_block_atoms + 3 * b_i + 0);
@@ -1092,7 +1097,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
   }}
 }}
 
-inline cudaError_t launch_{spec.name}(
+inline gc_spatial_detail::gpu_error_t launch_{spec.name}(
     int32_t n_bi, float4 tab_00, float w_00, float w_01, float w_11,
     gc_rat44_detail::Rat44Coeffs rat44, float rcut, float r2_cull{u_decls},
     const int32_t* d_row_ptr, const int32_t* d_col_idx,
@@ -1101,11 +1106,11 @@ inline cudaError_t launch_{spec.name}(
     float* d_grad_f32, double* d_val, double* d_sym6,
     bool canon_pbc, const double* h6, const double* hinv6,
     const double* d_lattice_h12, const int32_t* d_row_end,
-    int32_t ev_mode, int32_t split, cudaStream_t stream = nullptr) {{
-  if (n_bi <= 0) return cudaSuccess;
+    int32_t ev_mode, int32_t split, gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_bi <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto h6_lat = gc_spatial_detail::make_lattice(h6, hinv6, 7, d_lattice_h12 != nullptr);
 {chr(10).join(dispatch_cases)}
-  return cudaErrorInvalidValue;
+  return gc_spatial_detail::kGpuInvalidValue;
 }}
 """
 
@@ -1172,7 +1177,7 @@ def _emit_tile8x8_1x3(spec: Tile8x8Block1x3Spec, *, prefix: str) -> str:
                 f"        d_bc2b, d_block_atoms, d_bx0, d_bx1, d_bx2,\n"
                 f"        d_grad_f32, d_val, d_sym6,\n"
                 f"        canon_pbc, h6_lat, d_lattice_h12, d_row_end);\n"
-                f"    return cudaGetLastError();\n"
+                f"    return gc_spatial_detail::gpu_get_last_error();\n"
                 f"  }}"
             )
 
@@ -1309,7 +1314,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
         const float dx = p0j.x - xi_s, dy = p0j.y - yi_s, dz = p0j.z - zi_s;
         const float r2_s0 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
         const bool act = (ai >= 0 && b_j >= 0 && r2_s0 < r2_cull);
-        const unsigned gm = __ballot_sync(submask, act);
+        const unsigned gm = gc_spatial_detail::subwarp8_ballot(submask, lane, act);
         if (gm == 0u) continue;
 
         {{
@@ -1335,9 +1340,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
           }}
 #pragma unroll
           for (int off = 4; off >= 1; off >>= 1) {{
-            g0jx += __shfl_down_sync(submask, g0jx, off, 8);
-            g0jy += __shfl_down_sync(submask, g0jy, off, 8);
-            g0jz += __shfl_down_sync(submask, g0jz, off, 8);
+            g0jx += gc_spatial_detail::shfl_down_sync_width(submask, g0jx, off, 8);
+            g0jy += gc_spatial_detail::shfl_down_sync_width(submask, g0jy, off, 8);
+            g0jz += gc_spatial_detail::shfl_down_sync_width(submask, g0jz, off, 8);
           }}
           if (ti == 0 && b_j >= 0 && (g0jx != 0.0f || g0jy != 0.0f || g0jz != 0.0f)) {{
             const int32_t j0 = __ldg(d_block_atoms + 3 * b_j + 0);
@@ -1347,7 +1352,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
           }}
         }}
 
-        if (__any_sync(submask, act && (w_s1 != 0.0f))) {{
+        if (gc_spatial_detail::subwarp8_any(submask, lane, act && (w_s1 != 0.0f))) {{
           {{
             const float4 p1j = __ldg(d_bx1 + bj * 8 + j_loc);
             float g1jx = 0.0f, g1jy = 0.0f, g1jz = 0.0f;
@@ -1356,9 +1361,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
             }}
 #pragma unroll
             for (int off = 4; off >= 1; off >>= 1) {{
-              g1jx += __shfl_down_sync(submask, g1jx, off, 8);
-              g1jy += __shfl_down_sync(submask, g1jy, off, 8);
-              g1jz += __shfl_down_sync(submask, g1jz, off, 8);
+              g1jx += gc_spatial_detail::shfl_down_sync_width(submask, g1jx, off, 8);
+              g1jy += gc_spatial_detail::shfl_down_sync_width(submask, g1jy, off, 8);
+              g1jz += gc_spatial_detail::shfl_down_sync_width(submask, g1jz, off, 8);
             }}
             if (ti == 0 && b_j >= 0 && (g1jx != 0.0f || g1jy != 0.0f || g1jz != 0.0f)) {{
               const int32_t j1 = __ldg(d_block_atoms + 3 * b_j + 1);
@@ -1375,9 +1380,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
             }}
 #pragma unroll
             for (int off = 4; off >= 1; off >>= 1) {{
-              g2jx += __shfl_down_sync(submask, g2jx, off, 8);
-              g2jy += __shfl_down_sync(submask, g2jy, off, 8);
-              g2jz += __shfl_down_sync(submask, g2jz, off, 8);
+              g2jx += gc_spatial_detail::shfl_down_sync_width(submask, g2jx, off, 8);
+              g2jy += gc_spatial_detail::shfl_down_sync_width(submask, g2jy, off, 8);
+              g2jz += gc_spatial_detail::shfl_down_sync_width(submask, g2jz, off, 8);
             }}
             if (ti == 0 && b_j >= 0 && (g2jx != 0.0f || g2jy != 0.0f || g2jz != 0.0f)) {{
               const int32_t j2 = __ldg(d_block_atoms + 3 * b_j + 2);
@@ -1390,9 +1395,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
       }}
     }}
 
-    gx += __shfl_down_sync(0xffffffffu, gx, 16); gx += __shfl_down_sync(0xffffffffu, gx, 8);
-    gy += __shfl_down_sync(0xffffffffu, gy, 16); gy += __shfl_down_sync(0xffffffffu, gy, 8);
-    gz += __shfl_down_sync(0xffffffffu, gz, 16); gz += __shfl_down_sync(0xffffffffu, gz, 8);
+    gx += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, gx, 16, 32); gx += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, gx, 8, 32);
+    gy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, gy, 16, 32); gy += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, gy, 8, 32);
+    gz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, gz, 16, 32); gz += gc_spatial_detail::shfl_down_sync_width(0xffffffffu, gz, 8, 32);
 
     if (g == 0 && ai >= 0 && (gx != 0.0f || gy != 0.0f || gz != 0.0f)) {{
       atomicAdd(d_grad_f32 + 3 * ai + 0, gx);
@@ -1413,7 +1418,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
   }}
 }}
 
-inline cudaError_t launch_{spec.name}(
+inline gc_spatial_detail::gpu_error_t launch_{spec.name}(
     int32_t n_si, int32_t n_types, int32_t anchor_type,
     float w_b0, float w_b1, float w_scale,
     const float4* d_tab4, gc_rat44_detail::Rat44Coeffs rat44,
@@ -1425,11 +1430,11 @@ inline cudaError_t launch_{spec.name}(
     float* d_grad_f32, double* d_val, double* d_sym6,
     bool canon_pbc, const double* h6, const double* hinv6,
     const double* d_lattice_h12, const int32_t* d_row_end,
-    int32_t ev_mode, int32_t split, cudaStream_t stream = nullptr) {{
-  if (n_si <= 0) return cudaSuccess;
+    int32_t ev_mode, int32_t split, gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_si <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto h6_lat = gc_spatial_detail::make_lattice(h6, hinv6, 7, d_lattice_h12 != nullptr);
 {chr(10).join(dispatch_cases)}
-  return cudaErrorInvalidValue;
+  return gc_spatial_detail::kGpuInvalidValue;
 }}
 """
 
@@ -1581,9 +1586,9 @@ static __global__ __launch_bounds__(128) void {k_sym}(
           ({sw} == 32) ? 0xFFFFFFFFu : (((1u << {sw}) - 1u) << ((threadIdx.x & 31) & ~({sw} - 1)));
 #pragma unroll
       for (int off = {sw} >> 1; off > 0; off >>= 1) {{
-        gx += __shfl_down_sync(submask, gx, off, {sw});
-        gy += __shfl_down_sync(submask, gy, off, {sw});
-        gz += __shfl_down_sync(submask, gz, off, {sw});
+        gx += gc_spatial_detail::shfl_down_sync_width(submask, gx, off, {sw});
+        gy += gc_spatial_detail::shfl_down_sync_width(submask, gy, off, {sw});
+        gz += gc_spatial_detail::shfl_down_sync_width(submask, gz, off, {sw});
       }}
     }}
     if (sublane == 0) {{
@@ -1596,7 +1601,7 @@ static __global__ __launch_bounds__(128) void {k_sym}(
   if (d_sym6 != nullptr) gc_spatial_detail::reduce_sym_tensor6_cta(s0, s1, s2, s3, s4, s5, d_sym6);
 }}
 
-inline cudaError_t launch_{spec.name}_{prec}(
+inline gc_spatial_detail::gpu_error_t launch_{spec.name}_{prec}(
     int32_t n_local, int32_t n_types,
     const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* d_lattice_h12,
@@ -1605,15 +1610,15 @@ inline cudaError_t launch_{spec.name}_{prec}(
     const int32_t* d_excl_ptr, const int32_t* d_excl_idx,
     const int32_t* d_type, const double* d_tab4, const double* d_w,
     const double* d_x, double* d_grad, double* d_val, double* d_sym6,
-    cudaStream_t stream = nullptr) {{
-  if (n_local <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_local <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, periodic_mask, d_lattice_h12 != nullptr);
   const int32_t grid = (n_local * {sw} + 127) / 128;
   {k_sym}<<<grid, 128, 0, stream>>>(
       n_local, n_types, lat, d_lattice_h12, rcut, w_scale{u_args},
       d_row_ptr, d_col_idx, d_tag, d_excl_ptr, d_excl_idx,
       d_type, d_tab4, d_w, d_x, d_grad, d_val, d_sym6);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
 
@@ -1749,8 +1754,9 @@ def emit_spatial_tile_pair_header(
     *,
     namespace: str = "gc_tile_pair",
     symbol_prefix: str = "gc_tp",
+    device_target: DeviceGuardTarget = "dual_gpu",
 ) -> str:
-    """Emit a self-contained dual C++17 / CUDA header for spatial tiled & CSR pair kernels."""
+    """Emit a self-contained dual C++17 / CUDA / HIP header for spatial tiled & CSR pair kernels."""
     if not specs:
         raise ValueError("specs must be non-empty")
     _validate_ident(symbol_prefix, "symbol_prefix")
@@ -1789,22 +1795,22 @@ def emit_spatial_tile_pair_header(
         else:
             raise TypeError(f"Unsupported SpatialPairSpec: {type(sp)!r}")
 
+    gpu_inc = emit_gpu_header_includes(device_target)
+    gpu_guard = gpu_guard_macro(device_target)
     return (
         "// AUTO-GENERATED BY generative-compiler (tensor.spatial_tile_pair)\n"
         "// Domain-agnostic spatial tiled (8x8 1x1, 3x3, 1x3) & CSR radial pair kernels from TensorIR + AD.\n"
         "#pragma once\n\n"
         "#include <cmath>\n"
         "#include <cstdint>\n"
-        "#ifdef __CUDACC__\n"
-        "#include <cuda_runtime.h>\n"
-        "#endif\n\n"
+        f"{gpu_inc}\n"
         f"{ns_open}\n\n"
         f"{spatial_prelude}\n"
         f"{rat44_prelude}\n"
         "using Rat44Coeffs = gc_rat44_detail::Rat44Coeffs;\n"
         "using gc_rat44_detail::fit_rat44_host;\n"
         "using gc_rat44_detail::eval_rat44_host_fp32;\n\n"
-        "#ifdef __CUDACC__\n"
+        f"{gpu_guard}\n"
         + "\n".join(cuda_blocks)
         + "\n#endif\n\n"
         + "\n".join(cpu_blocks)

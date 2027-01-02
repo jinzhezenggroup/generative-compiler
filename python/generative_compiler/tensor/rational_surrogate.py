@@ -138,13 +138,17 @@ struct Rat44Coeffs {{
   float b1, b2, b3, b4;
 }};
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ float eval_rat44_fp32(const Rat44Coeffs& c, float r2) {{
   const float t = r2 * c.inv_r2_max;
   const float t2 = t * t;
   const float num = fmaf(t2, fmaf(c.a4, t2, fmaf(c.a3, t, c.a2)), fmaf(c.a1, t, c.a0));
   const float den = fmaf(t2, fmaf(c.b4, t2, fmaf(c.b3, t, c.b2)), fmaf(c.b1, t, 1.0f));
+#if defined(__HIP_DEVICE_COMPILE__)
+  return num / den;
+#else
   return __fdividef(num, den);
+#endif
 }}
 #endif
 
