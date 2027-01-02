@@ -172,18 +172,22 @@ extern "C" void run_cross(
         return energy, grad
 
     _, grad_ana = eval_f(x)
-    h = 1e-6
+    h = 1e-4
     grad_fd = np.zeros_like(grad_ana)
     for i in range(n):
         for c in range(3):
-            xp = x.copy()
-            xm = x.copy()
-            xp[i, c] += h
-            xm[i, c] -= h
-            ep, _ = eval_f(xp)
-            em, _ = eval_f(xm)
-            grad_fd[i, c] = -(ep - em) / (2.0 * h)
-    np.testing.assert_allclose(grad_ana, grad_fd, rtol=1e-8, atol=1e-8)
+            xp1, xm1 = x.copy(), x.copy()
+            xp2, xm2 = x.copy(), x.copy()
+            xp1[i, c] += h
+            xm1[i, c] -= h
+            xp2[i, c] += 2.0 * h
+            xm2[i, c] -= 2.0 * h
+            ep1, _ = eval_f(xp1)
+            em1, _ = eval_f(xm1)
+            ep2, _ = eval_f(xp2)
+            em2, _ = eval_f(xm2)
+            grad_fd[i, c] = -(-ep2 + 8.0 * ep1 - 8.0 * em1 + em2) / (12.0 * h)
+    np.testing.assert_allclose(grad_ana, grad_fd, rtol=1e-9, atol=1e-9)
 
     # 2. Verify cross-set radial potential & Newton-3rd-law gradients vs central FD
     na, nb = 4, 7
@@ -228,24 +232,34 @@ extern "C" void run_cross(
     ga_fd = np.zeros_like(ga_ana)
     for i in range(na):
         for c in range(3):
-            xp, xm = xa.copy(), xa.copy()
-            xp[i, c] += h
-            xm[i, c] -= h
-            ep, _, _ = eval_c(xp, xb)
-            em, _, _ = eval_c(xm, xb)
-            ga_fd[i, c] = -(ep - em) / (2.0 * h)
-    np.testing.assert_allclose(ga_ana, ga_fd, rtol=1e-8, atol=1e-8)
+            xp1, xm1 = xa.copy(), xa.copy()
+            xp2, xm2 = xa.copy(), xa.copy()
+            xp1[i, c] += h
+            xm1[i, c] -= h
+            xp2[i, c] += 2.0 * h
+            xm2[i, c] -= 2.0 * h
+            ep1, _, _ = eval_c(xp1, xb)
+            em1, _, _ = eval_c(xm1, xb)
+            ep2, _, _ = eval_c(xp2, xb)
+            em2, _, _ = eval_c(xm2, xb)
+            ga_fd[i, c] = -(-ep2 + 8.0 * ep1 - 8.0 * em1 + em2) / (12.0 * h)
+    np.testing.assert_allclose(ga_ana, ga_fd, rtol=1e-9, atol=1e-9)
 
     gb_fd = np.zeros_like(gb_ana)
     for j in range(nb):
         for c in range(3):
-            xp, xm = xb.copy(), xb.copy()
-            xp[j, c] += h
-            xm[j, c] -= h
-            ep, _, _ = eval_c(xa, xp)
-            em, _, _ = eval_c(xa, xm)
-            gb_fd[j, c] = -(ep - em) / (2.0 * h)
-    np.testing.assert_allclose(gb_ana, gb_fd, rtol=1e-8, atol=1e-8)
+            xp1, xm1 = xb.copy(), xb.copy()
+            xp2, xm2 = xb.copy(), xb.copy()
+            xp1[j, c] += h
+            xm1[j, c] -= h
+            xp2[j, c] += 2.0 * h
+            xm2[j, c] -= 2.0 * h
+            ep1, _, _ = eval_c(xa, xp1)
+            em1, _, _ = eval_c(xa, xm1)
+            ep2, _, _ = eval_c(xa, xp2)
+            em2, _, _ = eval_c(xa, xm2)
+            gb_fd[j, c] = -(-ep2 + 8.0 * ep1 - 8.0 * em1 + em2) / (12.0 * h)
+    np.testing.assert_allclose(gb_ana, gb_fd, rtol=1e-9, atol=1e-9)
 
 
 def test_dense_fourier_pair_cuda_header_compiles(tmp_path: Path) -> None:
