@@ -1148,6 +1148,18 @@ def test_metal_threadsafe_f32_and_int_atomics(tmp_path: Path) -> None:
     )
     assert "cudaError_t launch_metal_atomics_smoke(" in host_hdr
 
+    # Pure-HIP split must never leak cuda_runtime.h into the host header.
+    hip_hdr = emit_low_ir_dual_header(
+        LowIrModule(kernels=(k_atom,)), namespace="demo::compiled", device_target="hip"
+    )
+    hip_host, hip_dev = split_gpu_dual_header(
+        hip_hdr, namespace="demo::compiled", hip_macro="DEMO_HAS_HIP"
+    )
+    assert "<cuda_runtime.h>" not in hip_host
+    assert "<hip/hip_runtime.h>" in hip_host
+    assert "hipError_t launch_metal_atomics_smoke(" in hip_host
+    assert "#pragma once" not in hip_dev
+
     cxx = shutil.which("c++") or shutil.which("g++")
     if cxx is not None:
         hdr_path = tmp_path / "demo_atomics.cuh"

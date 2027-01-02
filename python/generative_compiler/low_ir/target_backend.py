@@ -739,6 +739,12 @@ def split_gpu_dual_header(
     if not by_name:
         return raw_header, device_tu
 
+    has_cuda = "<cuda_runtime.h>" in raw_header
+    has_hip = "<hip/hip_runtime.h>" in raw_header
+    if not has_cuda and not has_hip:
+        has_cuda = True
+        has_hip = True
+
     uses_spatial_gpu = any(
         "gc_spatial_detail::gpu_" in ret_t or "gc_spatial_detail::gpu_" in params
         for ret_t, _, params in by_name.values()
@@ -747,77 +753,131 @@ def split_gpu_dual_header(
         "gc_dfp_" in ret_t or "gc_dfp_" in params
         for ret_t, _, params in by_name.values()
     )
-    uses_direct_cuda = any(
-        "cudaError_t" in ret_t or "cudaStream_t" in params
+    uses_direct_gpu_types = any(
+        tok in ret_t or tok in params
         for ret_t, _, params in by_name.values()
+        for tok in ("cudaError_t", "cudaStream_t", "hipError_t", "hipStream_t")
     )
+
+    if has_cuda and has_hip:
+        host_guard = f"(defined({cuda_macro}) || defined({hip_macro}))"
+        inc_lines = [
+            f"#if defined({hip_macro})",
+            "#include <hip/hip_runtime.h>",
+            "#else",
+            "#include <cuda_runtime.h>",
+            "#endif",
+        ]
+    elif has_hip:
+        host_guard = f"defined({hip_macro})"
+        inc_lines = ["#include <hip/hip_runtime.h>"]
+    else:
+        host_guard = f"defined({cuda_macro})"
+        inc_lines = ["#include <cuda_runtime.h>"]
 
     lines: list[str] = [
         "",
         "// Pure C++17 host declarations for out-of-line compiled GPU launchers.",
-        f"#if (defined({cuda_macro}) || defined({hip_macro})) && !defined(__CUDACC__) && !defined(__HIPCC__)",
-        f"#if defined({hip_macro})",
-        "#include <hip/hip_runtime.h>",
-        "#else",
-        "#include <cuda_runtime.h>",
-        "#endif",
+        f"#if {host_guard} && !defined(__CUDACC__) && !defined(__HIPCC__)",
+        *inc_lines,
     ]
     for p in ns_parts:
         lines.append(f"namespace {p} {{")
 
     if uses_spatial_gpu:
-        lines.extend(
-            [
-                "namespace gc_spatial_detail {",
-                f"#if defined({hip_macro})",
-                "using gpu_stream_t = hipStream_t;",
-                "using gpu_error_t = hipError_t;",
-                "#else",
-                "using gpu_stream_t = cudaStream_t;",
-                "using gpu_error_t = cudaError_t;",
-                "#endif",
-                "}  // namespace gc_spatial_detail",
-            ]
-        )
+        lines.append("namespace gc_spatial_detail {")
+        if has_cuda and has_hip:
+            lines.extend(
+                [
+                    f"#if defined({hip_macro})",
+                    "using gpu_stream_t = hipStream_t;",
+                    "using gpu_error_t = hipError_t;",
+                    "#else",
+                    "using gpu_stream_t = cudaStream_t;",
+                    "using gpu_error_t = cudaError_t;",
+                    "#endif",
+                ]
+            )
+        elif has_hip:
+            lines.extend(
+                [
+                    "using gpu_stream_t = hipStream_t;",
+                    "using gpu_error_t = hipError_t;",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "using gpu_stream_t = cudaStream_t;",
+                    "using gpu_error_t = cudaError_t;",
+                ]
+            )
+        lines.append("}  // namespace gc_spatial_detail")
     if uses_dfp_gpu:
-        lines.extend(
-            [
-                f"#if defined({hip_macro})",
-                "using gc_dfp_stream_t = hipStream_t;",
-                "using gc_dfp_error_t = hipError_t;",
-                "#else",
-                "using gc_dfp_stream_t = cudaStream_t;",
-                "using gc_dfp_error_t = cudaError_t;",
-                "#endif",
-            ]
-        )
+        if has_cuda and has_hip:
+            lines.extend(
+                [
+                    f"#if defined({hip_macro})",
+                    "using gc_dfp_stream_t = hipStream_t;",
+                    "using gc_dfp_error_t = hipError_t;",
+                    "#else",
+                    "using gc_dfp_stream_t = cudaStream_t;",
+                    "using gc_dfp_error_t = cudaError_t;",
+                    "#endif",
+                ]
+            )
+        elif has_hip:
+            lines.extend(
+                [
+                    "using gc_dfp_stream_t = hipStream_t;",
+                    "using gc_dfp_error_t = hipError_t;",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "using gc_dfp_stream_t = cudaStream_t;",
+                    "using gc_dfp_error_t = cudaError_t;",
+                ]
+            )
 
     def _clean_params(params: str, *, to_hip: bool) -> str:
         cleaned = re.sub(r"\b__restrict__\b", "", params)
         if to_hip:
-            cleaned = cleaned.replace("cudaStream_t", "hipStream_t").replace(
+            return cleaned.replace("cudaStream_t", "hipStream_t").replace(
                 "cudaError_t", "hipError_t"
             )
-        return cleaned
+        return cleaned.replace("hipStream_t", "cudaStream_t").replace(
+            "hipError_t", "cudaError_t"
+        )
 
-    if uses_direct_cuda:
+    def _clean_ret(ret_t: str, *, to_hip: bool) -> str:
+        if to_hip:
+            return ret_t.replace("cudaError_t", "hipError_t")
+        return ret_t.replace("hipError_t", "cudaError_t")
+
+    if uses_direct_gpu_types and has_cuda and has_hip:
         lines.append(f"#if defined({hip_macro})")
         for ret_t, fn_name, params in by_name.values():
-            hip_ret = ret_t.replace("cudaError_t", "hipError_t")
-            lines.append(f"{hip_ret} {fn_name}({_clean_params(params, to_hip=True)});")
+            lines.append(
+                f"{_clean_ret(ret_t, to_hip=True)} {fn_name}({_clean_params(params, to_hip=True)});"
+            )
         lines.append("#else")
         for ret_t, fn_name, params in by_name.values():
-            lines.append(f"{ret_t} {fn_name}({_clean_params(params, to_hip=False)});")
+            lines.append(
+                f"{_clean_ret(ret_t, to_hip=False)} {fn_name}({_clean_params(params, to_hip=False)});"
+            )
         lines.append("#endif")
     else:
+        to_hip = has_hip and not has_cuda
         for ret_t, fn_name, params in by_name.values():
-            lines.append(f"{ret_t} {fn_name}({_clean_params(params, to_hip=False)});")
+            lines.append(
+                f"{_clean_ret(ret_t, to_hip=to_hip)} {fn_name}({_clean_params(params, to_hip=to_hip)});"
+            )
 
     for p in reversed(ns_parts):
         lines.append(f"}}  // namespace {p}")
-    lines.append(
-        f"#endif  // ({cuda_macro} || {hip_macro}) && !__CUDACC__ && !__HIPCC__"
-    )
+    lines.append(f"#endif  // {host_guard} && !__CUDACC__ && !__HIPCC__")
     host_block = "\n".join(lines) + "\n"
 
     stripped = raw_header.rstrip()
