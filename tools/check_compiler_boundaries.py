@@ -28,6 +28,7 @@ PYTHON_ROOT = ROOT / "python"
 COMMON_DIR = PYTHON_ROOT / "generative_compiler" / "common"
 FORBIDDEN_COMMON_IMPORTS = frozenset(
     {
+        "generative_compiler.low_ir",
         "generative_compiler.tensor",
         "generative_compiler.array_api",
         "generative_compiler.torch_fx",
@@ -134,6 +135,7 @@ def _check_numpy_free_aot_codegen() -> list[str]:
     code = (
         "import sys\n"
         "sys.modules['numpy'] = None\n"
+        "from generative_compiler.low_ir import lower_tensor_program\n"
         "from generative_compiler.tensor.ad_program import linearize, transpose_program\n"
         "from generative_compiler.tensor.dynamic_compile import compile_dynamic_program\n"
         "from generative_compiler.tensor.export import DynamicProgram, export_program\n"
@@ -152,6 +154,8 @@ def _check_numpy_free_aot_codegen() -> list[str]:
         "bwd = transpose_program(opt, ('s',)).program\n"
         "dyn = {'x': {0: 'N'}}\n"
         "dp = DynamicProgram(bwd, dynamic_axes=dyn, symbol_order=('N',))\n"
+        "low = lower_tensor_program(opt, dynamic_axes=dyn, symbol_order=('N',))\n"
+        "assert len(low.emit_cuda()) > 100 and len(low.emit_cpp()) > 100 and len(low.emit_wgsl()) >= 1\n"
         "cpu = compile_dynamic_program(dp, backend='cpu')\n"
         "cuda = compile_dynamic_program(dp, backend='cuda')\n"
         "wgpu = compile_dynamic_program(dp, backend='webgpu')\n"
@@ -197,6 +201,7 @@ def _check_core_no_mlip_imports() -> list[str]:
     errors: list[str] = []
     targets_to_scan: list[Path] = [
         *sorted((PYTHON_ROOT / "generative_compiler" / "array_api").rglob("*.py")),
+        *sorted((PYTHON_ROOT / "generative_compiler" / "low_ir").rglob("*.py")),
         *sorted((PYTHON_ROOT / "generative_compiler" / "tensor").rglob("*.py")),
         PYTHON_ROOT / "generative_compiler" / "torch_fx" / "backend.py",
         PYTHON_ROOT / "generative_compiler" / "jax_jaxpr" / "lower.py",
