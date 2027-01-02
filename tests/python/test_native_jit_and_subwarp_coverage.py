@@ -41,7 +41,7 @@ import subprocess
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -2109,7 +2109,7 @@ def test_cuda_variant_runtime_lifecycle_and_errors(tmp_path: Path) -> None:
     )
     rt = _CudaVariantRuntime(
         name="baseline",
-        lib=lib,  # type: ignore[arg-type]
+        lib=cast("Any", lib),
         so_path=tmp_path / "base.so",
         prefix="p_",
         manifest=manifest,
@@ -2253,7 +2253,7 @@ def test_compiled_dynamic_program_cuda_single_and_multivariant_mocked(
     m_mc = _make_cuda_manifest(bpu=512)
     rt_base = _CudaVariantRuntime(
         name="baseline",
-        lib=lib_base,  # type: ignore[arg-type]
+        lib=cast("Any", lib_base),
         so_path=tmp_path / "b.so",
         prefix="mv_",
         manifest=m_base,
@@ -2262,7 +2262,7 @@ def test_compiled_dynamic_program_cuda_single_and_multivariant_mocked(
     )
     rt_mc = _CudaVariantRuntime(
         name="min_cut",
-        lib=lib_mc,  # type: ignore[arg-type]
+        lib=cast("Any", lib_mc),
         so_path=tmp_path / "m.so",
         prefix="mv_",
         manifest=m_mc,
@@ -2271,7 +2271,7 @@ def test_compiled_dynamic_program_cuda_single_and_multivariant_mocked(
     )
     prog_mv = CompiledDynamicProgram(
         backend="cuda",
-        lib=lib_base,  # type: ignore[arg-type]
+        lib=cast("Any", lib_base),
         so_path=tmp_path / "b.so",
         prefix="mv_",
         manifest=m_base,
@@ -2860,7 +2860,7 @@ def test_compiled_dynamic_program_cpu_end_to_end_and_edge_cases(tmp_path: Path) 
     }
     p_cpu = CompiledDynamicProgram(
         backend="cpu",
-        lib=lib_cpu,  # type: ignore[arg-type]
+        lib=cast("Any", lib_cpu),
         so_path=tmp_path / "mc.so",
         prefix="mc_",
         manifest=m_cpu,
@@ -2973,7 +2973,7 @@ def test_compile_and_load_dispatch_and_load_exported_program(
 
     # 2. compile_and_load validation errors + DynamicProgramLike wrapper + mocked CUDA paths.
     with pytest.raises(ValueError, match="supports 'cpu' or 'cuda'"):
-        compile_and_load(prog, backend="tpu")  # type: ignore[arg-type]
+        compile_and_load(prog, backend=cast("Any", "tpu"))
     with pytest.raises(ValueError, match="supported only for backend='cuda'"):
         compile_and_load(prog, backend="cpu", workspace_budget_remat=True)
 
@@ -3088,7 +3088,7 @@ def test_compile_and_load_dispatch_and_load_exported_program(
             manifest_path=manifest_path, out_dir=exp_dir, manifest=export_manifest
         ),
     ):
-        reloaded = load_exported_program(arg, device="auto")  # type: ignore[arg-type]
+        reloaded = load_exported_program(cast("Any", arg), device="auto")
         try:
             x_val = np.arange(10, dtype=np.float32).reshape(5, 2)
             np.testing.assert_allclose(reloaded.run({"x": x_val})["y"], 2.0 * x_val)
@@ -3112,7 +3112,7 @@ def test_compile_and_load_dispatch_and_load_exported_program(
 
     # All load_exported_program error paths.
     with pytest.raises(ValueError, match="device must be"):
-        load_exported_program(exp_dir, device="rocm")  # type: ignore[arg-type]
+        load_exported_program(exp_dir, device=cast("Any", "rocm"))
 
     empty_dir = tmp_path / "empty_dir"
     empty_dir.mkdir()

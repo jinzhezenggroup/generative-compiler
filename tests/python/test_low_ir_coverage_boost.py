@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from generative_compiler.low_ir import (
@@ -369,7 +369,7 @@ def test_legalize_capabilities_warp_reduce_vector_and_async_copy() -> None:
     with pytest.raises(ValueError, match="max_vec_width"):
         TargetCapabilities(max_vec_width=0)
     with pytest.raises(ValueError, match="fp64_policy"):
-        TargetCapabilities(fp64_policy="bogus")  # type: ignore[arg-type]
+        TargetCapabilities(fp64_policy=cast("Any", "bogus"))
     with pytest.raises(ValueError, match="supports_fp64=True"):
         TargetCapabilities(supports_fp64=False, fp64_policy="native")
 
@@ -999,7 +999,7 @@ def test_passes_target_backend_autotune_and_runtime_aot_lowir(
         and "#include <hip/hip_runtime.h>" not in cu_only
     )
     with pytest.raises(ValueError, match="Unsupported device_target"):
-        emit_low_ir_dual_header(mod, device_target="metal")  # type: ignore[arg-type]
+        emit_low_ir_dual_header(mod, device_target=cast("Any", "metal"))
     with pytest.raises(ValueError, match="Invalid C\\+\\+ namespace"):
         emit_low_ir_dual_header(mod, namespace="::")
     with pytest.raises(KeyError):
@@ -1012,7 +1012,7 @@ def test_passes_target_backend_autotune_and_runtime_aot_lowir(
         register_target_backend(cuda_be)
     register_target_backend(cuda_be, overwrite=True)
     with pytest.raises(TypeError, match="TargetBackend protocol"):
-        register_target_backend("not_a_backend")  # type: ignore[arg-type]
+        register_target_backend(cast("Any", "not_a_backend"))
 
     # AutotuneCache + key + result serialization
     k_str = make_autotune_key("cpu", "gemm", "64x64x64", "f32")

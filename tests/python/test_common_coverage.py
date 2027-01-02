@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from generative_compiler.common.compiler_work import (
@@ -41,7 +41,7 @@ def test_compiler_work_budget_nesting_and_limits() -> None:
     for bad in (0, -3, True, 1.5):
         with (
             pytest.raises(ValueError, match="positive integer or None"),
-            compiler_work_budget(bad),  # type: ignore[arg-type]
+            compiler_work_budget(cast("Any", bad)),
         ):
             pass
 
