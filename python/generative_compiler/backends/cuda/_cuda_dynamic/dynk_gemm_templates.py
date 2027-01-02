@@ -16,6 +16,7 @@ from .dynk_dual_sum import (
     emit_dynk_gemm_tn_narrow_sum2,
     emit_dynk_gemm_tn_wmma_sum2,
 )
+from .low_ir_csr_emitters import emit_auto_csr_scan_blk_via_low_ir
 from .low_ir_emitters import (
     emit_auto_csr_apply_pfx_via_low_ir,
     emit_auto_csr_mark_via_low_ir,
@@ -1907,61 +1908,18 @@ __device__ __forceinline__ void {prefix}dynk_load4(const __half* __restrict__ p,
         zero_inv_f64_src, zero_inv_f64_name = emit_auto_csr_zero_if_invalid_via_low_ir(
             prefix, "float64"
         )
+        scan_blk_src, scan_blk_name = emit_auto_csr_scan_blk_via_low_ir(prefix)
         if low_ir_kernels is not None:
             low_ir_kernels.update(
                 (
                     zero_init_name,
                     mark_name,
+                    scan_blk_name,
                     apply_pfx_name,
                     zero_inv_f32_name,
                     zero_inv_f64_name,
                 )
             )
-        scan_blk_src = f"""
-__global__ void __launch_bounds__(256) {prefix}auto_csr_scan_blk(
-    int32_t* __restrict__ arr, int32_t m_len, int32_t* __restrict__ blk_max,
-    const int32_t* __restrict__ d_valid) {{
-  if (*d_valid == 0) return;
-  const int t = threadIdx.x;
-  const int lane = t & 31;
-  const int warp = t >> 5;
-  const int base = static_cast<int>(blockIdx.x) * 1024 + t * 4;
-  int32_t v0 = (base + 0 < m_len) ? arr[base + 0] : 0;
-  int32_t v1 = (base + 1 < m_len) ? arr[base + 1] : 0;
-  int32_t v2 = (base + 2 < m_len) ? arr[base + 2] : 0;
-  int32_t v3 = (base + 3 < m_len) ? arr[base + 3] : 0;
-  v1 = (v1 > v0) ? v1 : v0;
-  v2 = (v2 > v1) ? v2 : v1;
-  v3 = (v3 > v2) ? v3 : v2;
-  int32_t w = v3;
-#pragma unroll
-  for (int d = 1; d < 32; d <<= 1) {{
-    int32_t u = __shfl_up_sync(0xffffffffu, w, d);
-    if (lane >= d && u > w) w = u;
-  }}
-  __shared__ int32_t sm_w[8];
-  if (lane == 31) sm_w[warp] = w;
-  __syncthreads();
-  if (warp == 0) {{
-    int32_t bw = (lane < 8) ? sm_w[lane] : 0;
-#pragma unroll
-    for (int d = 1; d < 8; d <<= 1) {{
-      int32_t u = __shfl_up_sync(0xffffffffu, bw, d);
-      if (lane >= d && u > bw) bw = u;
-    }}
-    if (lane < 8) sm_w[lane] = bw;
-  }}
-  __syncthreads();
-  int32_t pfx = (warp > 0) ? sm_w[warp - 1] : 0;
-  int32_t prev_l = __shfl_up_sync(0xffffffffu, w, 1);
-  if (lane > 0 && prev_l > pfx) pfx = prev_l;
-  if (base + 0 < m_len) arr[base + 0] = (v0 > pfx) ? v0 : pfx;
-  if (base + 1 < m_len) arr[base + 1] = (v1 > pfx) ? v1 : pfx;
-  if (base + 2 < m_len) arr[base + 2] = (v2 > pfx) ? v2 : pfx;
-  if (base + 3 < m_len) arr[base + 3] = (v3 > pfx) ? v3 : pfx;
-  if (t == 255 && blk_max != nullptr) blk_max[blockIdx.x] = sm_w[7];
-}}
-"""
         kernel_defs.insert(
             0,
             f"{zero_init_src}\n{mark_src}\n{scan_blk_src}\n{apply_pfx_src}\n{zero_inv_f32_src}\n{zero_inv_f64_src}",

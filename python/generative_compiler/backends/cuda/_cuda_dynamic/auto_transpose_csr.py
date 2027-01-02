@@ -22,6 +22,7 @@ import typing
 from dataclasses import dataclass
 
 from ....ir.dynamic_symbolic import SymDim
+from .low_ir_csr_emitters import emit_tcsr_builder_kernels_via_low_ir
 
 # Maximum destination-node count supported by the 2-level 256-thread block scan
 # (1024 elements/block * 1024 blocks = 1,048,576 nodes). Larger inputs fall back
@@ -182,122 +183,9 @@ def emit_auto_transpose_csr_infra(
         return "", "", "", "", "", ""
 
     n_maps = len(tcsr_maps)
-    builder_kernels = f"""
-__global__ void __launch_bounds__(256) {prefix}tcsr_init_counts(
-    int32_t* __restrict__ counts, int32_t n_nodes, int64_t n_edges,
-    int32_t* __restrict__ d_valid) {{
-  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (idx == 0) {{
-    d_valid[0] = (n_nodes > 0 && n_nodes <= {TCSR_MAX_NODES} && n_edges >= 0 && n_edges <= 2147483647LL) ? 1 : 0;
-    d_valid[1] = 0;
-  }}
-  if (idx <= n_nodes) counts[idx] = 0;
-}}
-
-template <typename IdxT>
-__global__ void __launch_bounds__(256) {prefix}tcsr_histogram(
-    const IdxT* __restrict__ map_idx, int64_t n_edges, int32_t n_nodes,
-    int32_t* __restrict__ counts, const int32_t* __restrict__ d_valid) {{
-  if (*d_valid == 0) return;
-  const int64_t e = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
-  if (e >= n_edges) return;
-  const int64_t d = static_cast<int64_t>(__ldg(map_idx + e));
-  if (d >= 0LL && d < static_cast<int64_t>(n_nodes)) {{
-    atomicAdd(counts + static_cast<int32_t>(d), 1);
-  }}
-}}
-
-// 2-level exclusive prefix sum over 1024-element blocks (handles up to 1,048,576 nodes).
-__global__ void __launch_bounds__(256) {prefix}tcsr_excl_scan_blk(
-    const int32_t* __restrict__ in_arr,
-    int32_t* __restrict__ out_arr,
-    int32_t m_len,
-    int32_t* __restrict__ blk_sums,
-    const int32_t* __restrict__ d_valid) {{
-  if (*d_valid == 0) return;
-  const int t = threadIdx.x;
-  const int lane = t & 31;
-  const int warp = t >> 5;
-  const int base = static_cast<int>(blockIdx.x) * 1024 + t * 4;
-  const int32_t c0 = (base + 0 < m_len) ? in_arr[base + 0] : 0;
-  const int32_t c1 = (base + 1 < m_len) ? in_arr[base + 1] : 0;
-  const int32_t c2 = (base + 2 < m_len) ? in_arr[base + 2] : 0;
-  const int32_t c3 = (base + 3 < m_len) ? in_arr[base + 3] : 0;
-  const int32_t s1 = c0;
-  const int32_t s2 = s1 + c1;
-  const int32_t s3 = s2 + c2;
-  const int32_t tot = s3 + c3;
-  int32_t w = tot;
-#pragma unroll
-  for (int d = 1; d < 32; d <<= 1) {{
-    int32_t u = __shfl_up_sync(0xffffffffu, w, d);
-    if (lane >= d) w += u;
-  }}
-  __shared__ int32_t sm_w[8];
-  if (lane == 31) sm_w[warp] = w;
-  __syncthreads();
-  if (warp == 0) {{
-    int32_t bw = (lane < 8) ? sm_w[lane] : 0;
-#pragma unroll
-    for (int d = 1; d < 8; d <<= 1) {{
-      int32_t u = __shfl_up_sync(0xffffffffu, bw, d);
-      if (lane >= d) bw += u;
-    }}
-    if (lane < 8) sm_w[lane] = bw;
-  }}
-  __syncthreads();
-  const int32_t warp_pfx = (warp > 0) ? sm_w[warp - 1] : 0;
-  const int32_t prev_l = __shfl_up_sync(0xffffffffu, w, 1);
-  const int32_t pfx = warp_pfx + ((lane > 0) ? prev_l : 0);
-  if (base + 0 < m_len) out_arr[base + 0] = pfx;
-  if (base + 1 < m_len) out_arr[base + 1] = pfx + s1;
-  if (base + 2 < m_len) out_arr[base + 2] = pfx + s2;
-  if (base + 3 < m_len) out_arr[base + 3] = pfx + s3;
-  if (t == 255 && blk_sums != nullptr) blk_sums[blockIdx.x] = sm_w[7];
-}}
-
-__global__ void __launch_bounds__(256) {prefix}tcsr_apply_scan_and_cursor(
-    int32_t* __restrict__ row_ptr,
-    int32_t* __restrict__ cursor,
-    int32_t m_len,
-    const int32_t* __restrict__ blk_pfx,
-    int32_t* __restrict__ d_valid,
-    int32_t* __restrict__ d_heavy_rows) {{
-  if (d_valid[0] == 0) return;
-  const int32_t n_nodes = m_len - 1;
-  const int32_t pfx = (blk_pfx != nullptr && blockIdx.x > 0) ? blk_pfx[blockIdx.x] : 0;
-  const int base = static_cast<int>(blockIdx.x) * 1024 + threadIdx.x * 4;
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {{
-    const int idx = base + k;
-    if (idx < m_len) {{
-      const int32_t deg = cursor[idx];
-      const int32_t v = row_ptr[idx] + pfx;
-      row_ptr[idx] = v;
-      cursor[idx] = v;
-      if (idx < n_nodes && deg > {TCSR_HEAVY_DEG}) {{
-        const int32_t hpos = atomicAdd(d_valid + 1, 1);
-        d_heavy_rows[hpos] = idx;
-      }}
-    }}
-  }}
-}}
-
-template <typename IdxT>
-__global__ void __launch_bounds__(256) {prefix}tcsr_scatter_perm(
-    const IdxT* __restrict__ map_idx, int64_t n_edges, int32_t n_nodes,
-    int32_t* __restrict__ cursor, int32_t* __restrict__ perm,
-    const int32_t* __restrict__ d_valid) {{
-  if (*d_valid == 0) return;
-  const int64_t e = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
-  if (e >= n_edges) return;
-  const int64_t d = static_cast<int64_t>(__ldg(map_idx + e));
-  if (d >= 0LL && d < static_cast<int64_t>(n_nodes)) {{
-    const int32_t pos = atomicAdd(cursor + static_cast<int32_t>(d), 1);
-    perm[pos] = static_cast<int32_t>(e);
-  }}
-}}
-"""
+    builder_kernels = emit_tcsr_builder_kernels_via_low_ir(
+        prefix, max_nodes=TCSR_MAX_NODES, heavy_deg=TCSR_HEAVY_DEG
+    )
 
     ctx_fields = (
         f"  size_t tcsr_valid_off[{n_maps}] = {{}};\n"
@@ -383,7 +271,7 @@ __global__ void __launch_bounds__(256) {prefix}tcsr_scatter_perm(
       const {idx_cty}* d_idx_tc = reinterpret_cast<const {idx_cty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{tm.idx_slot}]);
       {prefix}tcsr_init_counts<<<static_cast<int>((static_cast<int64_t>(n_tc) + 256LL) / 256LL), 256, 0, stream>>>(d_cur_tc, n_tc, e_tc, d_val_tc);
       if (e_tc > 0) {{
-        {prefix}tcsr_histogram<{idx_cty}><<<static_cast<int>((e_tc + 255LL) / 256LL), 256, 0, stream>>>(d_idx_tc, e_tc, n_tc, d_cur_tc, d_val_tc);
+        {prefix}tcsr_histogram_{"i32" if idx_cty == "int32_t" else "i64"}<<<static_cast<int>((e_tc + 255LL) / 256LL), 256, 0, stream>>>(d_idx_tc, e_tc, n_tc, d_cur_tc, d_val_tc);
       }}
       const int32_t m_tc = n_tc + 1;
       const int n_blk_tc = static_cast<int>((m_tc + 1023) / 1024);
@@ -393,7 +281,7 @@ __global__ void __launch_bounds__(256) {prefix}tcsr_scatter_perm(
       }}
       {prefix}tcsr_apply_scan_and_cursor<<<n_blk_tc, 256, 0, stream>>>(d_rptr_tc, d_cur_tc, m_tc, (n_blk_tc > 1 ? d_blk_tc : nullptr), d_val_tc, d_hrows_tc);
       if (e_tc > 0) {{
-        {prefix}tcsr_scatter_perm<{idx_cty}><<<static_cast<int>((e_tc + 255LL) / 256LL), 256, 0, stream>>>(d_idx_tc, e_tc, n_tc, d_cur_tc, d_perm_tc, d_val_tc);
+        {prefix}tcsr_scatter_perm_{"i32" if idx_cty == "int32_t" else "i64"}<<<static_cast<int>((e_tc + 255LL) / 256LL), 256, 0, stream>>>(d_idx_tc, e_tc, n_tc, d_cur_tc, d_perm_tc, d_val_tc);
       }}
     }}""")
 
