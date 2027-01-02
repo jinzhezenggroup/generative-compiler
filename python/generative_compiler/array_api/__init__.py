@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 import typing
 
-from . import namespace
+from . import namespace, validation
 from .array import ExactScalar, SymbolicArray
 from .capabilities import FRONTEND_VERSION, SUPPORTED_FUNCTIONS, capabilities
 from .interop import (
@@ -25,13 +25,19 @@ from .interop import (
 from .trace import input_array, trace
 
 if typing.TYPE_CHECKING:
-    from .tracer import ArrayApiTracer
+    from ._symbolic_int import DeferredIntGather
+    from .tracer import TRACE_PATCH_LOCK, ArrayApiTracer
 
 
 def __getattr__(name: str) -> typing.Any:
-    if name == "ArrayApiTracer":
+    if name in ("ArrayApiTracer", "TRACE_PATCH_LOCK"):
         mod = importlib.import_module("generative_compiler.array_api.tracer")
-        val = mod.ArrayApiTracer
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    if name == "DeferredIntGather":
+        mod = importlib.import_module("generative_compiler.array_api._symbolic_int")
+        val = mod.DeferredIntGather
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -41,10 +47,12 @@ __all__ = [
     "DLPACK_INTEROP_VERSION",
     "FRONTEND_VERSION",
     "SUPPORTED_FUNCTIONS",
+    "TRACE_PATCH_LOCK",
     "ArrayApiTracer",
     "DLPackDevice",
     "DLPackImport",
     "DLPackInteropError",
+    "DeferredIntGather",
     "ExactScalar",
     "SymbolicArray",
     "capabilities",
@@ -53,4 +61,5 @@ __all__ = [
     "input_array",
     "namespace",
     "trace",
+    "validation",
 ]

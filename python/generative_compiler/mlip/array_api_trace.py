@@ -14,6 +14,9 @@ import typing
 from dataclasses import dataclass, field
 
 from generative_compiler.array_api._symbolic_int import (
+    DeferredIntGather as DeferredIntGather,
+)
+from generative_compiler.array_api._symbolic_int import (
     _compute_sliced_shape as _compute_sliced_shape,
 )
 from generative_compiler.array_api._symbolic_int import (
@@ -58,6 +61,9 @@ from generative_compiler.array_api.tracer import (
 )
 from generative_compiler.array_api.tracer import (
     _TRACE_PATCH_LOCK as _TRACE_PATCH_LOCK,
+)
+from generative_compiler.array_api.tracer import (
+    TRACE_PATCH_LOCK as TRACE_PATCH_LOCK,
 )
 from generative_compiler.array_api.tracer import (
     ArrayApiTracer as ArrayApiTracer,

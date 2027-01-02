@@ -743,10 +743,73 @@ def _flat_dims_coords_expr(coords: Sequence[str], dims: Sequence[str]) -> str:
     return expr
 
 
-def _execution_nodes(program: Program) -> tuple[Node, ...]:
+def execution_nodes(program: Program) -> tuple[Node, ...]:
+    """Return the canonical execution node order for runtime AOT codegen."""
     if program.provenance.get("native_execution_order") == "dependencies":
         return program.dependency_order
     return program.live_nodes
+
+
+# Backwards-compatible alias for legacy callers importing ``_execution_nodes``.
+_execution_nodes = execution_nodes
+
+
+def ordered_outer_products(
+    program: Program, nodes: tuple[Node, ...], arena: SymbolicArenaPlan
+) -> dict[int, Node]:
+    """Find adjacent, privately consumed outer-product and leading-axis sum chains.
+
+    Accepts zero or more contiguous single-use identity ``add`` wrappers
+    (``coefficients == ((1, 1),)``) between the rank-5 leading-axis outer
+    product ``einsum`` and the leading-axis reduction ``einsum``. Keeps the
+    materialized arena plan and rejects fusion whenever any intermediate has
+    extra consumers or the final output slot aliases either product input.
+    """
+    uses = Counter(src for node in nodes for src in node.inputs)
+    uses.update(program.outputs.values())
+    slots = {nodes[i]: slot for i, slot in arena.node_slots.items()}
+    products: dict[int, Node] = {}
+    for i, total in enumerate(nodes):
+        if (
+            total.op != "einsum"
+            or total.attrs["labels"] != ((0, 1, 2, 3, 4),)
+            or total.attrs["output"] != (1, 2, 3, 4)
+            or total.attrs["coefficient"] != (1, 1)
+            or len(total.inputs) != 1
+        ):
+            continue
+        cur = total.inputs[0]
+        j = i - 1
+        chain_ok = True
+        while j >= 0 and nodes[j] is cur and cur.op == "add" and len(cur.inputs) == 1:
+            if (
+                cur.attrs["coefficients"] != ((1, 1),)
+                or cur.spec != cur.inputs[0].spec
+                or uses[cur] != 1
+            ):
+                chain_ok = False
+                break
+            cur = cur.inputs[0]
+            j -= 1
+        if not chain_ok or j < 0 or nodes[j] is not cur:
+            continue
+        product = cur
+        if (
+            product.op != "einsum"
+            or product.attrs["labels"] != ((0, 1, 2), (0, 3, 4))
+            or product.attrs["coefficient"] != (1, 1)
+            or sorted(product.attrs["output"]) != [0, 1, 2, 3, 4]
+            or product.attrs["output"][0] != 0
+            or uses[product] != 1
+            or any(slots.get(src) == slots[total] for src in product.inputs)
+        ):
+            continue
+        products[i] = product
+    return products
+
+
+# Backwards-compatible alias for legacy callers importing ``_ordered_outer_products``.
+_ordered_outer_products = ordered_outer_products
 
 
 def _ordered_inputs(program: Program) -> tuple[str, ...]:
@@ -755,15 +818,17 @@ def _ordered_inputs(program: Program) -> tuple[str, ...]:
     )
 
 
-def _input_field_decls(program: Program) -> tuple[str, ...]:
-    """Emit typed C++ input struct pointer fields (float64 or int64 controls)."""
+def _input_field_decls(
+    program: Program, *, scalar_type: str = "double"
+) -> tuple[str, ...]:
+    """Emit typed C++ input struct pointer fields (float64/float32 or int64 controls)."""
     input_nodes = {n.attrs["name"]: n for n in program.live_nodes if n.op == "input"}
     decls: list[str] = []
     for name in _ordered_inputs(program):
         ctype = (
             "const std::int64_t*"
             if input_nodes[name].spec.dtype == "int64"
-            else "const double*"
+            else f"const {scalar_type}*"
         )
         decls.append(f"  {ctype} {name}{{}};")
     return tuple(decls)
@@ -1110,6 +1175,7 @@ class RuntimeAotFunction:
     outputs_struct: str | None = None
     runtime_checks: tuple[tuple[str, str], ...] = ()
     specializations: tuple[RuntimeAotSpecialization, ...] = ()
+    fuse_ordered_outer_sums: bool = False
 
     def __post_init__(self) -> None:
         _check_ident(self.name, "AOT function name")

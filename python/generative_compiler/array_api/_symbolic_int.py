@@ -130,7 +130,7 @@ class _IntExprMixin:
 
 
 @dataclass(frozen=True, eq=False)
-class _DeferredIntGather(_IntExprMixin):
+class DeferredIntGather(_IntExprMixin):
     """Lazy composition ``source[index]`` or shape view for int64 control arrays.
 
     Because TensorIR restricts ``int64`` tensors to immutable inputs, gathering
@@ -151,6 +151,10 @@ class _DeferredIntGather(_IntExprMixin):
         return typing.cast("typing.Any", base).__array_namespace__(
             api_version=api_version
         )
+
+
+# Backwards-compatible alias for legacy callers importing ``_DeferredIntGather``.
+_DeferredIntGather = DeferredIntGather
 
 
 @dataclass(frozen=True, eq=False)

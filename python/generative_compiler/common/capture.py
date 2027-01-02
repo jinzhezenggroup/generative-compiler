@@ -79,7 +79,7 @@ class CaptureContract:
         return canonical_hash({"schema": CAPTURE_SCHEMA, **asdict(self)})
 
 
-class _GraphMetrics(ctypes.Structure):
+class GraphCaptureMetrics(ctypes.Structure):
     """Matches runtime/cuda_graph_region.cuh; separate from the shared Metrics ABI."""
 
     _fields_ = [
@@ -107,4 +107,15 @@ class _GraphMetrics(ctypes.Structure):
     ]
 
 
+# Backwards-compatible alias for legacy callers importing ``_GraphMetrics``.
+_GraphMetrics = GraphCaptureMetrics
+
 GRAPH_MODES = ("ordinary", "warmup", "captured", "replay", "fallback", "profiling")
+
+__all__ = [
+    "CAPTURE_SCHEMA",
+    "GRAPH_MODES",
+    "MAX_CAPTURE_LAUNCHES",
+    "CaptureContract",
+    "GraphCaptureMetrics",
+]

@@ -266,8 +266,15 @@ class ResourceRequest:
         object.__setattr__(self, "scope_exclusions", tuple(self.scope_exclusions))
 
 
-def _account(estimates: typing.Any, *, resident: typing.Any = False) -> typing.Any:
-    """Sweep lifetime endpoints; complexity depends on resources, not phase IDs."""
+def account_resource_lifetimes(
+    estimates: typing.Any, *, resident: typing.Any = False
+) -> typing.Any:
+    """Sweep lifetime endpoints to compute per-space peak bytes and peak phases.
+
+    Complexity depends on the number of distinct allocations, not phase IDs.
+    When ``resident`` is true, only retained (non-workspace) allocations are
+    included in the sweep.
+    """
     resources = [e for e in estimates if not resident or e.kind in RETAINED]
     phases = sorted(
         {point for e in resources for point in (e.first_phase, e.last_phase + 1)}
@@ -289,6 +296,10 @@ def _account(estimates: typing.Any, *, resident: typing.Any = False) -> typing.A
                 peaks[space] = value
                 phase_peaks[space] = phase
     return peaks, phase_peaks
+
+
+# Backwards-compatible alias for legacy callers importing ``_account``.
+_account = account_resource_lifetimes
 
 
 @dataclass(frozen=True)
