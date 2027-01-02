@@ -3040,6 +3040,7 @@ def emit_cuda_resident_dynamic_source(
 
     # Emit kernels for each NodeLocalRegion.
     region_emitted: set[int] = set()
+    low_ir_kernels: set[str] = set()
 
     nl_emit_ctx = NodeLocalEmitContext(
         _eff_nonvirt_deps=_eff_nonvirt_deps,
@@ -3091,6 +3092,7 @@ def emit_cuda_resident_dynamic_source(
         uniform_constants=uniform_constants,
         use_bf16_gemm=use_bf16_gemm,
         uses_auto_csr=uses_auto_csr,
+        low_ir_kernels=low_ir_kernels,
     )
     ext_symbols: list[str] = []
     ext_sym_ids: dict[str, int] = {}
@@ -3242,6 +3244,7 @@ def emit_cuda_resident_dynamic_source(
             uses_lowp_bcast_a_tiled_gemm=uses_lowp_bcast_a_tiled_gemm,
             uses_simt_fp32_grouped_gemm=uses_simt_fp32_grouped_gemm,
             ext_sym_ids=ext_sym_ids,
+            low_ir_kernels=low_ir_kernels,
         )
     )
     auto_csr_dst_idx_slot = _se_res.auto_csr_dst_idx_slot
@@ -3427,6 +3430,7 @@ def emit_cuda_resident_dynamic_source(
             weight_entries=weight_entries,
             weight_storage_dtype=weight_storage_dtype,
             ext_symbols=ext_symbols,
+            low_ir_kernels=low_ir_kernels,
         )
     )
     return cuda_source, manifest

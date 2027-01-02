@@ -16,6 +16,12 @@ from .dynk_dual_sum import (
     emit_dynk_gemm_tn_narrow_sum2,
     emit_dynk_gemm_tn_wmma_sum2,
 )
+from .low_ir_emitters import (
+    emit_auto_csr_apply_pfx_via_low_ir,
+    emit_auto_csr_mark_via_low_ir,
+    emit_auto_csr_zero_if_invalid_via_low_ir,
+    emit_auto_csr_zero_init_via_low_ir,
+)
 from .run_grouped_mma import emit_run_grouped_simt_fp32_helpers
 
 
@@ -47,6 +53,7 @@ def prepend_dynk_and_auto_csr_templates(
     uses_dynk_gemm_tn_narrow_b2: bool,
     uses_auto_csr: bool,
     auto_csr_dst_idx_slot: int | None,
+    low_ir_kernels: set[str] | None = None,
 ) -> tuple[str, str]:
     """Prepend required dynamic-K / lowp-broadcast / auto-CSR templates into ``kernel_defs``.
 
@@ -1890,38 +1897,27 @@ __device__ __forceinline__ void {prefix}dynk_load4(const __half* __restrict__ p,
         and n_sid_ac is not None
         and e_sid_ac is not None
     ):
-        kernel_defs.insert(
-            0,
-            f"""
-__global__ void __launch_bounds__(256) {prefix}auto_csr_zero_init(
-    int32_t* __restrict__ row_ptr, int32_t n_nodes, int64_t n_edges,
-    int32_t* __restrict__ d_valid) {{
-  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (idx == 0) {{
-    *d_valid = (n_nodes > 0 && n_nodes <= 1048576 && n_edges >= 0 && n_edges <= 2147483647LL) ? 1 : 0;
-  }}
-  if (idx <= n_nodes) row_ptr[idx] = 0;
-}}
-
-__global__ void __launch_bounds__(256) {prefix}auto_csr_mark(
-    const int64_t* __restrict__ dst_idx, int64_t n_edges, int32_t n_nodes,
-    int32_t* __restrict__ row_ptr, int32_t* __restrict__ d_valid) {{
-  const int64_t e = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x;
-  if (e >= n_edges) return;
-  const int64_t d = __ldg(dst_idx + e);
-  if (d < 0LL || d >= static_cast<int64_t>(n_nodes)) {{
-    *d_valid = 0;
-    return;
-  }}
-  if (e > 0LL && d < __ldg(dst_idx + e - 1LL)) {{
-    *d_valid = 0;
-    return;
-  }}
-  if (e + 1LL == n_edges || d != __ldg(dst_idx + e + 1LL)) {{
-    row_ptr[static_cast<int32_t>(d) + 1] = static_cast<int32_t>(e + 1LL);
-  }}
-}}
-
+        # Emit auto-CSR utility kernels through verified, optimized low_ir AST.
+        zero_init_src, zero_init_name = emit_auto_csr_zero_init_via_low_ir(prefix)
+        mark_src, mark_name = emit_auto_csr_mark_via_low_ir(prefix)
+        apply_pfx_src, apply_pfx_name = emit_auto_csr_apply_pfx_via_low_ir(prefix)
+        zero_inv_f32_src, zero_inv_f32_name = emit_auto_csr_zero_if_invalid_via_low_ir(
+            prefix, "float32"
+        )
+        zero_inv_f64_src, zero_inv_f64_name = emit_auto_csr_zero_if_invalid_via_low_ir(
+            prefix, "float64"
+        )
+        if low_ir_kernels is not None:
+            low_ir_kernels.update(
+                (
+                    zero_init_name,
+                    mark_name,
+                    apply_pfx_name,
+                    zero_inv_f32_name,
+                    zero_inv_f64_name,
+                )
+            )
+        scan_blk_src = f"""
 __global__ void __launch_bounds__(256) {prefix}auto_csr_scan_blk(
     int32_t* __restrict__ arr, int32_t m_len, int32_t* __restrict__ blk_max,
     const int32_t* __restrict__ d_valid) {{
@@ -1965,37 +1961,10 @@ __global__ void __launch_bounds__(256) {prefix}auto_csr_scan_blk(
   if (base + 3 < m_len) arr[base + 3] = (v3 > pfx) ? v3 : pfx;
   if (t == 255 && blk_max != nullptr) blk_max[blockIdx.x] = sm_w[7];
 }}
-
-__global__ void __launch_bounds__(256) {prefix}auto_csr_apply_pfx(
-    int32_t* __restrict__ arr, int32_t m_len, const int32_t* __restrict__ blk_max,
-    const int32_t* __restrict__ d_valid) {{
-  if (*d_valid == 0 || blockIdx.x == 0) return;
-  const int32_t pfx = blk_max[blockIdx.x - 1];
-  const int base = static_cast<int>(blockIdx.x) * 1024 + threadIdx.x * 4;
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {{
-    if (base + k < m_len && arr[base + k] < pfx) arr[base + k] = pfx;
-  }}
-}}
-
-__global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f32(
-    float* __restrict__ dst, int64_t n, const int32_t* __restrict__ d_valid) {{
-  if (*d_valid != 0) return;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < n; idx += stride) {{
-    dst[idx] = 0.0f;
-  }}
-}}
-
-__global__ void __launch_bounds__(256) {prefix}auto_csr_zero_if_invalid_f64(
-    double* __restrict__ dst, int64_t n, const int32_t* __restrict__ d_valid) {{
-  if (*d_valid != 0) return;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < n; idx += stride) {{
-    dst[idx] = 0.0;
-  }}
-}}
-""",
+"""
+        kernel_defs.insert(
+            0,
+            f"{zero_init_src}\n{mark_src}\n{scan_blk_src}\n{apply_pfx_src}\n{zero_inv_f32_src}\n{zero_inv_f64_src}",
         )
         auto_csr_scratch_code = f"""  if (next_extents[{n_sid_ac}] > 0) {{
     const size_t n_ac = static_cast<size_t>(next_extents[{n_sid_ac}]);

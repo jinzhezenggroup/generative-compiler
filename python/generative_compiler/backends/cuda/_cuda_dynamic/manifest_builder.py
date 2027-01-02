@@ -16,6 +16,7 @@ from ..cuda_plan import ALIGNMENT
 from .auto_transpose_csr import emit_auto_transpose_csr_infra
 from .dynk_gemm_templates import prepend_dynk_and_auto_csr_templates
 from .host_api_template import render_cuda_dynamic_source
+from .low_ir_emitters import emit_zero_static_batch_via_low_ir
 
 
 @dataclasses.dataclass
@@ -123,6 +124,7 @@ class ManifestBuildContext:
     weight_entries: typing.Any
     weight_storage_dtype: typing.Any
     ext_symbols: typing.Any = ()
+    low_ir_kernels: typing.Any = ()
 
 
 def assemble_cuda_source_and_manifest(
@@ -229,6 +231,7 @@ def assemble_cuda_source_and_manifest(
     uses_simt_fp32_grouped_gemm = ctx.uses_simt_fp32_grouped_gemm
     weight_entries = ctx.weight_entries
     weight_storage_dtype = ctx.weight_storage_dtype
+    low_ir_kernel_set: set[str] = set(ctx.low_ir_kernels)
     static_copy_init = ",\n  ".join(
         f"{{{e['arena_offset']}ULL, {e['blob_offset']}ULL, {e['nbytes']}ULL, 0}}"
         for e in static_entries
@@ -313,11 +316,20 @@ __global__ void {prefix}cast_f32_to_lowp_batch(
     if batched_static_zero_ranges:
         z_items = sorted(batched_static_zero_ranges.items())
         if len(z_items) >= 2:
-            z_tbl = ",\n  ".join(
-                f"{{{z_off}ULL, {z_nb}ULL}}" for z_off, z_nb in z_items
-            )
-            kernel_defs.append(
-                f"""
+            low_ir_z = emit_zero_static_batch_via_low_ir(prefix, z_items)
+            if low_ir_z is not None:
+                z_src, z_kname = low_ir_z
+                kernel_defs.append(z_src)
+                low_ir_kernel_set.add(z_kname)
+                mutable_fp16_eval_stmts.append(
+                    f"  {z_kname}<<<{len(z_items)}, 128, 0, stream>>>(reinterpret_cast<uint32_t*>(ctx->static_arena));"
+                )
+            else:
+                z_tbl = ",\n  ".join(
+                    f"{{{z_off}ULL, {z_nb}ULL}}" for z_off, z_nb in z_items
+                )
+                kernel_defs.append(
+                    f"""
 struct {prefix}StaticZeroSpec {{
   size_t off;
   size_t nbytes;
@@ -337,10 +349,10 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
   for (size_t i = (n16 << 4) + static_cast<size_t>(threadIdx.x); i < nb; i += 128ULL) dst[i] = 0;
 }}
 """
-            )
-            mutable_fp16_eval_stmts.append(
-                f"  {prefix}zero_static_batch<<<{len(z_items)}, 128, 0, stream>>>(ctx->static_arena);"
-            )
+                )
+                mutable_fp16_eval_stmts.append(
+                    f"  {prefix}zero_static_batch<<<{len(z_items)}, 128, 0, stream>>>(ctx->static_arena);"
+                )
         else:
             z_off, z_nb = z_items[0]
             mutable_fp16_eval_stmts.append(
@@ -432,6 +444,7 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         uses_dynk_gemm_tn_narrow_b2=uses_dynk_gemm_tn_narrow_b2,
         uses_auto_csr=uses_auto_csr,
         auto_csr_dst_idx_slot=auto_csr_dst_idx_slot,
+        low_ir_kernels=low_ir_kernel_set,
     )
 
     if mutable_fp16_eval_stmts:
@@ -742,6 +755,8 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         "sparse_static_gemm_count": len(sparse_gemm_specs),
         "auto_transpose_csr_maps": len(tcsr_maps),
         "node_local_region_count": len(node_regions),
+        "low_ir_kernels": sorted(low_ir_kernel_set),
+        "low_ir_kernel_count": len(low_ir_kernel_set),
         "dag_parallel_lanes": int(max_dag_lanes if has_dag_lanes else 1),
         "chunked_segments": len(best_chunk_segs),
         "chunked_capped_slots": len(chunk_slot_caps),

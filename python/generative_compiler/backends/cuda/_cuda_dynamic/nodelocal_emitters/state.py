@@ -62,6 +62,7 @@ class NodeLocalEmitContext:
     uniform_constants: typing.Any
     use_bf16_gemm: typing.Any
     uses_auto_csr: typing.Any
+    low_ir_kernels: set[str] = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass
