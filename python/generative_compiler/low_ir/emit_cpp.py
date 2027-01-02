@@ -48,6 +48,8 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    VectorLoadUnpack,
+    VectorStore,
     WarpBallot,
     WarpReduce,
     WarpScan,
@@ -291,6 +293,31 @@ def _emit_stmts(
             out.append(
                 f"{indent}{st.buf}[{_emit_expr(st.index, cur_spmd)}] = {_emit_expr(st.value, cur_spmd)};"
             )
+        elif isinstance(st, VectorLoadUnpack):
+            idx_s = _emit_expr(st.index, cur_spmd)
+            cty = _cpp_type(st.dtype)
+            for lane_i, nm in enumerate(st.dst_names):
+                lane_e = (
+                    f"{st.buf}[({idx_s}) + {lane_i}]"
+                    if lane_i
+                    else f"{st.buf}[{idx_s}]"
+                )
+                if cur_spmd is not None and nm in direct_privatized:
+                    out.append(f"{indent}{nm}[_gc_spmd_tid] = {lane_e};")
+                else:
+                    if cur_spmd is not None and nm in cur_spmd.privatized:
+                        cur_spmd = _SpmdEmitCtx(
+                            cur_spmd.privatized - {nm}, cur_spmd.uniform_eval
+                        )
+                    out.append(f"{indent}const {cty} {nm} = {lane_e};")
+        elif isinstance(st, VectorStore):
+            idx_s = _emit_expr(st.index, cur_spmd)
+            for lane_i, val_e in enumerate(st.values):
+                val_s = _emit_expr(val_e, cur_spmd)
+                if lane_i:
+                    out.append(f"{indent}{st.buf}[({idx_s}) + {lane_i}] = {val_s};")
+                else:
+                    out.append(f"{indent}{st.buf}[{idx_s}] = {val_s};")
         elif isinstance(st, AtomicAdd):
             if enable_openmp and in_parallel:
                 out.append(f"{indent}#ifdef _OPENMP")

@@ -45,6 +45,8 @@ from ....low_ir import (
     Store,
     UnaryOp,
     Var,
+    VectorLoadUnpack,
+    VectorStore,
     WarpReduce,
     WarpReduceOp,
     emit_cuda_kernel,
@@ -592,9 +594,12 @@ class _PointwiseLowerer:
         root_sym: str | None,
         root_row_width: int,
         row_var: Var | None,
-        col_var: Var | None,
+        col_var: Expr | None,
         local_vars: typing.Mapping[int, Expr] | None = None,
         inline_steps: typing.AbstractSet[int] = frozenset(),
+        vec4_base_idx: Expr | None = None,
+        vec4_col_base: Expr | None = None,
+        vec4_preload_stmts: list[Stmt] | None = None,
     ) -> None:
         self.plan = plan
         self.sym_shapes = sym_shapes
@@ -612,6 +617,12 @@ class _PointwiseLowerer:
         self.col_var = col_var
         self.local_vars: dict[int, Expr] = dict(local_vars) if local_vars else {}
         self.inline_steps = inline_steps
+        self.vec4_lane: int | None = None
+        self.vec4_lane_idx: Expr | None = None
+        self.vec4_base_idx = vec4_base_idx
+        self.vec4_col_base = vec4_col_base
+        self.vec4_preload_stmts = vec4_preload_stmts
+        self.vec4_cache: dict[tuple[str, str], tuple[Var, Var, Var, Var]] = {}
         self.in_params: dict[int, BufferParam] = {}
         self.in_params_order: list[int] = []
         self.in_host_ptrs: dict[int, str] = {}
@@ -704,6 +715,67 @@ class _PointwiseLowerer:
             if bound is None:
                 return None
             bname, dt, use_ldg = bound
+            if (
+                self.vec4_lane is not None
+                and self.vec4_preload_stmts is not None
+                and dt == "f32"
+            ):
+                is_aligned_16 = (step_idx in self.dyn_slot_id) or (
+                    step_idx in self.static_offsets
+                    and (self.static_offsets[step_idx] % 16) == 0
+                )
+                if is_aligned_16:
+                    if (
+                        self.vec4_base_idx is not None
+                        and idx_expr == self.vec4_lane_idx
+                    ):
+                        ck = (bname, "base")
+                        cached = self.vec4_cache.get(ck)
+                        if cached is None:
+                            names = tuple(f"_v4_{bname}_{k}" for k in range(4))
+                            self.vec4_preload_stmts.append(
+                                VectorLoadUnpack(
+                                    bname,
+                                    self.vec4_base_idx,
+                                    names,
+                                    "f32",
+                                    readonly_cache=use_ldg,
+                                )
+                            )
+                            cached = (
+                                Var(names[0], "f32"),
+                                Var(names[1], "f32"),
+                                Var(names[2], "f32"),
+                                Var(names[3], "f32"),
+                            )
+                            self.vec4_cache[ck] = cached
+                        return cached[self.vec4_lane]
+                    if (
+                        self.vec4_col_base is not None
+                        and self.col_var is not None
+                        and idx_expr == self.col_var
+                    ):
+                        ck = (bname, "col")
+                        cached = self.vec4_cache.get(ck)
+                        if cached is None:
+                            names = tuple(f"_vc4_{bname}_{k}" for k in range(4))
+                            self.vec4_preload_stmts.append(
+                                VectorLoadUnpack(
+                                    bname,
+                                    self.vec4_col_base,
+                                    names,
+                                    "f32",
+                                    readonly_cache=use_ldg,
+                                )
+                            )
+                            cached = (
+                                Var(names[0], "f32"),
+                                Var(names[1], "f32"),
+                                Var(names[2], "f32"),
+                                Var(names[3], "f32"),
+                            )
+                            self.vec4_cache[ck] = cached
+                        return cached[self.vec4_lane]
             return Load(bname, idx_expr, dt, readonly_cache=use_ldg)
         return self.lower_compute(
             step_idx, idx_expr, can_use_row_col=can_use_row_col, stmts=stmts
@@ -1851,16 +1923,6 @@ def try_emit_simple_nodelocal_ew_via_low_ir(
         return None
 
     plan = ctx.plan
-    # Keep 128-bit float4 vec_ew fast path for single-op HBM-bound float32
-    # regions with no fused virtual compute DAG (e.g. a single `x + const`).
-    if reg.is_vec_ew and len(rs.all_eval_steps) == 1:
-        s0 = rs.all_eval_steps[0]
-        has_virtual_compute = any(
-            plan.steps[ch].virtual and ch not in ctx.uniform_constants
-            for ch in plan.steps[s0].inputs
-        )
-        if not has_virtual_compute:
-            return None
     sym_shapes = ctx.sym_shapes
     dyn_slot_id = ctx.dyn_slot_id
     reg_sym = rs.reg_sym
@@ -1929,6 +1991,171 @@ def try_emit_simple_nodelocal_ew_via_low_ir(
         init_locals[zs] = _zero_const(tensor_dtype_to_low_ir(z_dt_s))
 
     row_var = Var("row_i", "i64")
+    use_vec4 = (
+        row_w >= 4
+        and (row_w % 4) == 0
+        and all(str(plan.steps[s].node.spec.dtype) == "float32" for s in out_steps)
+    )
+    out_step_set = frozenset(out_steps)
+    body_stmts: list[Stmt] = []
+    out_params: list[BufferParam] = []
+    out_host_ptrs: list[str] = []
+    out_bname_by_step: dict[int, str] = {}
+    for s in out_steps:
+        s_dt = tensor_dtype_to_low_ir(str(plan.steps[s].node.spec.dtype))
+        bname = f"out_{len(out_params)}"
+        ptr_ty = _LOW_IR_CUDA_PTR_TYPE[s_dt]
+        sl = dyn_slot_id[s]
+        out_params.append(BufferParam(bname, s_dt, readonly=False, restrict=True))
+        out_host_ptrs.append(
+            f"reinterpret_cast<{ptr_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{sl}])"
+        )
+        out_bname_by_step[s] = bname
+
+    if use_vec4:
+        idx4_v = Var("idx4", "i64")
+        base_idx_v = Var("base_idx", "i64")
+        col4_v = Var("col4", "i64")
+        vec4_preloads: list[Stmt] = []
+        lowerer = _PointwiseLowerer(
+            plan=plan,
+            sym_shapes=sym_shapes,
+            uniform_constants=ctx.uniform_constants,
+            static_offsets=ctx.static_offsets,
+            table_offsets=ctx.table_offsets,
+            mutable_static_steps=ctx.mutable_static_steps,
+            dyn_slot_id=dyn_slot_id,
+            node_invariant_widths=ctx.node_invariant_widths,
+            fp16_dyn_steps=ctx.fp16_dyn_steps,
+            transposed_ns_slots=frozenset(),
+            root_sym=reg_sym,
+            root_row_width=row_w,
+            row_var=row_var,
+            col_var=col4_v,
+            local_vars=init_locals,
+            inline_steps=frozenset(rs.all_eval_steps),
+            vec4_base_idx=base_idx_v,
+            vec4_col_base=col4_v,
+            vec4_preload_stmts=vec4_preloads,
+        )
+        out_lane_vars: dict[int, list[Expr]] = {s: [] for s in out_steps}
+        for lane_k in range(4):
+            lowerer.local_vars = dict(init_locals)
+            lowerer.vec4_lane = lane_k
+            lane_idx = (
+                base_idx_v
+                if lane_k == 0
+                else BinaryOp("+", base_idx_v, Const(lane_k, "i64"), "i64")
+            )
+            lane_col = (
+                col4_v
+                if lane_k == 0
+                else BinaryOp("+", col4_v, Const(lane_k, "i64"), "i64")
+            )
+            lowerer.vec4_lane_idx = lane_idx
+            lowerer.col_var = lane_col
+            for v_ord, s in enumerate(rs.all_eval_steps):
+                s_dt = tensor_dtype_to_low_ir(str(plan.steps[s].node.spec.dtype))
+                val_e = lowerer.lower_compute(
+                    s, lane_idx, can_use_row_col=True, stmts=body_stmts
+                )
+                if val_e is None:
+                    return None
+                vname = f"v_{v_ord}_{lane_k}"
+                body_stmts.append(Let(vname, s_dt, val_e))
+                lowerer.local_vars[s] = Var(vname, s_dt)
+                if s in out_step_set:
+                    out_lane_vars[s].append(Var(vname, s_dt))
+        for s in out_steps:
+            body_stmts.append(
+                VectorStore(
+                    out_bname_by_step[s],
+                    base_idx_v,
+                    tuple(out_lane_vars[s]),
+                    "f32",
+                )
+            )
+        if lowerer.in_dyn_slots & out_dyn_slots:
+            return None
+
+        w4 = row_w // 4
+        prefix_stmts: list[Stmt] = [
+            Let(
+                "base_idx",
+                "i64",
+                BinaryOp("*", idx4_v, Const(4, "i64"), "i64"),
+            )
+        ]
+        if lowerer.uses_row_var:
+            prefix_stmts.append(
+                Let(
+                    "row_i",
+                    "i64",
+                    idx4_v
+                    if w4 == 1
+                    else BinaryOp("/", idx4_v, Const(w4, "i64"), "i64"),
+                )
+            )
+        if lowerer.uses_col_var:
+            prefix_stmts.append(
+                Let(
+                    "col4",
+                    "i64",
+                    Const(0, "i64")
+                    if w4 == 1
+                    else BinaryOp(
+                        "*",
+                        BinaryOp("%", idx4_v, Const(w4, "i64"), "i64"),
+                        Const(4, "i64"),
+                        "i64",
+                    ),
+                )
+            )
+
+        ordered_in_steps = lowerer.in_params_order
+        params: tuple[KernelParam, ...] = (
+            ScalarParam("total4", "i64"),
+            *(lowerer.in_params[s] for s in ordered_in_steps),
+            *out_params,
+        )
+        kernel = KernelFunc(
+            name=rs.kname,
+            params=params,
+            body=(
+                ForLoop(
+                    "idx4",
+                    Const(0, "i64"),
+                    Var("total4", "i64"),
+                    body=(*prefix_stmts, *vec4_preloads, *body_stmts),
+                    var_dtype="i64",
+                    parallel="grid_stride",
+                ),
+            ),
+            launch_bounds=(256, 1),
+            workgroup_size=(256, 1, 1),
+            doc=f"Fused NodeLocal elementwise region {reg.region_id} (width={row_w}, vec4 low_ir).",
+        )
+        ksrc, _ = _verify_optimize_emit(kernel)
+        call_args = ", ".join(
+            [
+                "total4",
+                *(lowerer.in_host_ptrs[s] for s in ordered_in_steps),
+                *out_host_ptrs,
+            ]
+        )
+        total4_expr = "n_nodes" if w4 == 1 else f"(n_nodes * {w4}LL)"
+        launch = (
+            f"  {{\n"
+            f"    const int64_t n_nodes = ctx->sym_extents[{rs.reg_sid}];\n"
+            f"    if (n_nodes > 0) {{\n"
+            f"      const int64_t total4 = {total4_expr};\n"
+            f"      const int blocks = static_cast<int>(std::min<int64_t>((total4 + 255LL) / 256LL, 2147483647LL));\n"
+            f"      {rs.kname}<<<blocks, 256, 0, stream>>>({call_args});\n"
+            f"    }}\n"
+            f"  }}"
+        )
+        return ksrc, launch
+
     col_var = Var("col", "i64")
     idx_v = Var("idx", "i64")
 
@@ -1951,11 +2178,6 @@ def try_emit_simple_nodelocal_ew_via_low_ir(
         inline_steps=frozenset(rs.all_eval_steps),
     )
 
-    out_step_set = frozenset(out_steps)
-    body_stmts: list[Stmt] = []
-    out_params: list[BufferParam] = []
-    out_host_ptrs: list[str] = []
-
     for v_ord, s in enumerate(rs.all_eval_steps):
         s_dt = tensor_dtype_to_low_ir(str(plan.steps[s].node.spec.dtype))
         val_e = lowerer.lower_compute(s, idx_v, can_use_row_col=True, stmts=body_stmts)
@@ -1965,14 +2187,7 @@ def try_emit_simple_nodelocal_ew_via_low_ir(
         body_stmts.append(Let(vname, s_dt, val_e))
         lowerer.local_vars[s] = Var(vname, s_dt)
         if s in out_step_set:
-            bname = f"out_{len(out_params)}"
-            ptr_ty = _LOW_IR_CUDA_PTR_TYPE[s_dt]
-            sl = dyn_slot_id[s]
-            out_params.append(BufferParam(bname, s_dt, readonly=False, restrict=True))
-            out_host_ptrs.append(
-                f"reinterpret_cast<{ptr_ty}*>(ctx->dynamic_arena + ctx->dyn_offsets[{sl}])"
-            )
-            body_stmts.append(Store(bname, idx_v, Var(vname, s_dt)))
+            body_stmts.append(Store(out_bname_by_step[s], idx_v, Var(vname, s_dt)))
 
     # Guarantee strict __restrict__ non-aliasing between inputs and outputs.
     if lowerer.in_dyn_slots & out_dyn_slots:

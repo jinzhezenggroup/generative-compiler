@@ -45,6 +45,8 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    VectorLoadUnpack,
+    VectorStore,
     WarpBallot,
     WarpReduce,
     WarpScan,
@@ -241,6 +243,34 @@ def verify_kernel(
                 _check_buffer(st.buf, for_write=True, memspace=st.memspace)
                 _check_expr(st.index, scope)
                 _check_expr(st.value, scope)
+                counts["stores"] += 1
+            elif isinstance(st, VectorLoadUnpack):
+                if len(st.dst_names) not in (2, 4):
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: VectorLoadUnpack lanes must be 2 or 4, "
+                        f"got {len(st.dst_names)}"
+                    )
+                _check_buffer(st.buf, for_write=False, memspace=st.memspace)
+                _check_expr(st.index, scope)
+                for nm in st.dst_names:
+                    if nm in local_names:
+                        raise LowIrVerificationError(
+                            f"kernel {kernel.name!r}: duplicate binding {nm!r} in same scope"
+                        )
+                    scope[nm] = (st.dtype, False)
+                    local_names.add(nm)
+                    counts["lets"] += 1
+                counts["loads"] += 1
+            elif isinstance(st, VectorStore):
+                if len(st.values) not in (2, 4):
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: VectorStore lanes must be 2 or 4, "
+                        f"got {len(st.values)}"
+                    )
+                _check_buffer(st.buf, for_write=True, memspace=st.memspace)
+                _check_expr(st.index, scope)
+                for v in st.values:
+                    _check_expr(v, scope)
                 counts["stores"] += 1
             elif isinstance(st, AtomicAdd):
                 _check_buffer(st.buf, for_write=True, memspace=st.memspace)

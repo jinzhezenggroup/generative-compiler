@@ -331,6 +331,29 @@ class Store:
 
 
 @dataclass(frozen=True)
+class VectorLoadUnpack:
+    """Contiguous vector load of ``len(dst_names)`` elements (2 or 4) unpacked to SSA locals."""
+
+    buf: str
+    index: Expr
+    dst_names: tuple[str, ...]
+    dtype: ScalarType
+    readonly_cache: bool = False
+    memspace: MemSpace = "global"
+
+
+@dataclass(frozen=True)
+class VectorStore:
+    """Contiguous vector store of ``len(values)`` elements (2 or 4) starting at ``index``."""
+
+    buf: str
+    index: Expr
+    values: tuple[Expr, ...]
+    dtype: ScalarType
+    memspace: MemSpace = "global"
+
+
+@dataclass(frozen=True)
 class AtomicAdd:
     """Atomic floating-point or integer addition ``atomicAdd(&buf[index], value)``."""
 
@@ -493,6 +516,8 @@ Stmt = (
     | DeclVar
     | Assign
     | Store
+    | VectorLoadUnpack
+    | VectorStore
     | AtomicAdd
     | AtomicOp
     | ForLoop
@@ -733,6 +758,23 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
             map_expr(stmt.value, fn),
             stmt.memspace,
         )
+    if isinstance(stmt, VectorLoadUnpack):
+        return VectorLoadUnpack(
+            stmt.buf,
+            map_expr(stmt.index, fn),
+            stmt.dst_names,
+            stmt.dtype,
+            stmt.readonly_cache,
+            stmt.memspace,
+        )
+    if isinstance(stmt, VectorStore):
+        return VectorStore(
+            stmt.buf,
+            map_expr(stmt.index, fn),
+            tuple(map_expr(v, fn) for v in stmt.values),
+            stmt.dtype,
+            stmt.memspace,
+        )
     if isinstance(stmt, AtomicAdd):
         return AtomicAdd(
             stmt.buf,
@@ -840,6 +882,12 @@ def stmt_has_intrinsic(stmt: Stmt) -> bool:
         return expr_has_intrinsic(stmt.src) or expr_has_intrinsic(stmt.lane_or_mask)
     if isinstance(stmt, WarpScan):
         return False
+    if isinstance(stmt, VectorLoadUnpack):
+        return expr_has_intrinsic(stmt.index)
+    if isinstance(stmt, VectorStore):
+        return expr_has_intrinsic(stmt.index) or any(
+            expr_has_intrinsic(v) for v in stmt.values
+        )
     if isinstance(stmt, AsyncCopy):
         return expr_has_intrinsic(stmt.dst_index) or expr_has_intrinsic(stmt.src_index)
     if isinstance(stmt, ForLoop):

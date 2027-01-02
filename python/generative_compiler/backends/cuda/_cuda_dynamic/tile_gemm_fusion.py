@@ -443,6 +443,7 @@ class TileCrossGemmRegion:
     anchor_step: int
     sym_factor: int = 1
     nk_tiled: bool = False
+    phi_save_step: int = -1
 
     @property
     def hbm_output_steps(self) -> tuple[int, ...]:
@@ -452,6 +453,8 @@ class TileCrossGemmRegion:
             outs.append(self.gemm1.gemm_step)
         if self.save_h:
             outs.append(self.h_save_step)
+        if self.phi_save_step >= 0:
+            outs.append(self.phi_save_step)
         return tuple(outs)
 
 
@@ -939,11 +942,9 @@ def match_tile_cross_gemm_regions(
                 ext_ins.add(src_mat)
                 continue
             if op_c in _TILE_PHI_OPS and not st_c.node.spec.symmetries:
-                # Allow h_root / h_mat to be an output_step_set via save_h below;
-                # any earlier output_step_set intermediate cannot be absorbed.
-                if cur in output_step_set and cur not in h_chain_set:
-                    ext_ins.add(cur)
-                    continue
+                # Allow h_root / h_mat (via save_h) and up to 1 escaping Phi
+                # intermediate (via phi_save_step) to be in output_step_set;
+                # additional escapes are rejected or demoted below.
                 phi_steps.add(cur)
                 for ch in st_c.inputs:
                     stk.append(ch)
@@ -1061,6 +1062,48 @@ def match_tile_cross_gemm_regions(
         dep_on_g1: dict[int, bool] = {g1: True}
         for u in sorted(phi_steps):
             dep_on_g1[u] = any(dep_on_g1.get(ch, False) for ch in plan.steps[u].inputs)
+
+        # Allow saving up to 1 escaping non-virtual Phi intermediate (e.g.
+        # biased pre-activation ``Z_b = Z + b`` needed by backward activation
+        # derivatives) directly to HBM from registers instead of aborting the
+        # entire 2-GEMM fusion.
+        phi_save_step = -1
+        phi_virt_keep: set[int] = set()
+        direct_g1_escapes: list[int] = []
+        for u in sorted(phi_steps):
+            if u in protected_h_outputs or not dep_on_g1.get(u, False):
+                continue
+            has_direct_ext = u in output_step_set or any(
+                c not in phi_steps and c != g2 for c in consumers[u]
+            )
+            if has_direct_ext and not (plan.steps[u].virtual and _is_virt_g1_view(u)):
+                direct_g1_escapes.append(u)
+        if direct_g1_escapes:
+            esc_mats: set[int] = set()
+            esc_virts: set[int] = set()
+            esc_ok = True
+            for u_e in direct_g1_escapes:
+                u_m, u_chain = _unwrap_nonvirt_chain(u_e)
+                if (
+                    u_m is None
+                    or u_m not in phi_steps
+                    or u_m == g1
+                    or u_m == h_save_step
+                    or u_m in excluded_steps
+                    or plan.steps[u_m].node.spec.dtype != "float32"
+                    or _sym_product(sym_shapes[u_m]) != SymDim(sym2, sf2 * phi_w)
+                ):
+                    esc_ok = False
+                    break
+                esc_mats.add(u_m)
+                for uc in u_chain:
+                    if uc != u_m and plan.steps[uc].virtual:
+                        esc_virts.add(uc)
+            if esc_ok and len(esc_mats) == 1:
+                phi_save_step = next(iter(esc_mats))
+                phi_virt_keep = esc_virts
+                protected_h_outputs = protected_h_outputs | {phi_save_step} | esc_virts
+
         demoted: set[int] = set()
         shared_virt_keep: set[int] = set()
         changed_d = True
@@ -1142,13 +1185,25 @@ def match_tile_cross_gemm_regions(
                 if not g1_slice_lo and not g1_slice_hi:
                     continue
 
-        # Require all external consumers of g1, h_mat, and g2 to execute strictly
-        # after g2 so anchoring the fused kernel at g2 preserves topological order.
+        # Require all external consumers of g1, h_mat, phi_save_step, and g2 to
+        # execute strictly after anchor_step so topological order is preserved.
         g1_ext_cons = _nonvirt_consumers(
             consumers[g1], (phi_steps - shared_virt_keep) | {g2}
         )
+        phi_save_ext_nonvirt: set[int] = set()
+        if phi_save_step >= 0:
+            ps_raw = set(consumers[phi_save_step])
+            for pv in phi_virt_keep:
+                ps_raw.update(consumers[pv])
+            if phi_save_step in output_step_set or any(
+                pv in output_step_set for pv in phi_virt_keep
+            ):
+                ps_raw.add(-1)
+            phi_save_ext_nonvirt = _nonvirt_consumers(
+                ps_raw, (phi_steps - shared_virt_keep - phi_virt_keep) | {g2}
+            )
         g2_ext_cons = _nonvirt_consumers(consumers[g2], phi_steps | {g2})
-        all_ext_cons = g1_ext_cons | h_ext_nonvirt | g2_ext_cons
+        all_ext_cons = g1_ext_cons | h_ext_nonvirt | phi_save_ext_nonvirt | g2_ext_cons
         dyn_ext_ins = [e for e in sorted(ext_ins) if is_dynamic_step[e]]
         all_kernel_ins = (
             x_unw,
@@ -1158,7 +1213,9 @@ def match_tile_cross_gemm_regions(
         )
         max_in_step = max(all_kernel_ins)
 
-        absorbed_cand = ({g1, g2} | phi_steps) - h_virt_keep - shared_virt_keep
+        absorbed_cand = (
+            ({g1, g2} | phi_steps) - h_virt_keep - phi_virt_keep - shared_virt_keep
+        )
         min_ext_cons = min((c for c in all_ext_cons if c != -1), default=10**9)
         if g2 < min_ext_cons:
             anchor_step = g2
@@ -1208,18 +1265,37 @@ def match_tile_cross_gemm_regions(
         if len(phi_steps) > eff_max_phi:
             continue
         save_z = bool(g1_ext_cons)
+        # Never bridge across a forward-output -> backward-input boundary
+        # (saving an intermediate Phi value while also consuming external
+        # dynamic inputs); leave such pairs for FusedStaticChain forward and
+        # backward structural bridges.
+        if phi_save_step >= 0 and dyn_ext_ins:
+            continue
         # Joint dual-save fusion: when BOTH pre-activation Z and post-activation
-        # H escape to external consumers (common in second-order E+F training),
-        # fusing G1 -> Phi -> G2 saves zero HBM writes (both Z and H must still
-        # be written) and only eliminates the HBM reads of Z and H plus 1-2
-        # launches. Restrict dual-save to pure `phi(Z)` stages with zero
-        # dynamic external reads (`not dyn_ext_ins`), so uncoalesced per-lane
-        # LDGs cannot outweigh the saved reads vs cuBLAS + coalesced NodeLocal.
-        if save_z and save_h and (not phi_steps or h_save_step == g1 or dyn_ext_ins):
+        # H escape to external consumers (common in forward and backward
+        # second-order E+F training), allow up to 2 dynamic external inputs
+        # (e.g. backward `dZ = dH * phi'(Z)` reading forward `Z`) and cap total
+        # intermediate HBM saves at 2 so register/bandwidth overhead stays bounded.
+        if (
+            save_z
+            and save_h
+            and (
+                not phi_steps
+                or h_save_step == g1
+                or len(dyn_ext_ins) > 2
+                or (use_nk_tiled and bool(dyn_ext_ins))
+            )
+        ):
+            continue
+        if phi_save_step >= 0 and (
+            (int(save_z) + int(save_h) + 1) > 2 or len(dyn_ext_ins) > 2
+        ):
             continue
         # Keep externally-referenced virtual wrappers / shared virtual ops out
         # of absorbed_steps so downstream consumers still alias/inline them cleanly.
-        absorbed = frozenset(({g1, g2} | phi_steps) - h_virt_keep - shared_virt_keep)
+        absorbed = frozenset(
+            ({g1, g2} | phi_steps) - h_virt_keep - phi_virt_keep - shared_virt_keep
+        )
         if anchor_step not in absorbed:
             continue
         if absorbed & used_steps:
@@ -1273,6 +1349,7 @@ def match_tile_cross_gemm_regions(
             anchor_step=anchor_step,
             sym_factor=sf2,
             nk_tiled=use_nk_tiled,
+            phi_save_step=phi_save_step,
         )
         regions.append(reg)
         used_steps.update(absorbed)
@@ -1396,6 +1473,9 @@ def emit_tile_cross_gemm_kernel(
     y_sl = dyn_slot_id[y_step]
     z_sl = dyn_slot_id[z_step] if reg.save_z else -1
     h_sl = dyn_slot_id[reg.h_save_step] if reg.save_h else -1
+    phi_save_s = reg.phi_save_step
+    phi_sl = dyn_slot_id[phi_save_s] if phi_save_s >= 0 else -1
+    phi_is_lp = (phi_save_s >= 0) and (phi_save_s in fp16_dyn_steps)
 
     ext_dyn_slots: set[int] = {x_sl, y_sl}
     read_keys: set[typing.Any] = {x_sl}
@@ -1406,6 +1486,9 @@ def emit_tile_cross_gemm_kernel(
     if reg.save_h:
         ext_dyn_slots.add(h_sl)
         write_keys.add(h_sl)
+    if phi_save_s >= 0:
+        ext_dyn_slots.add(phi_sl)
+        write_keys.add(phi_sl)
     for w_s in (g1.weight_step, g2.weight_step):
         if w_s in mutable_static_steps:
             sz_w = int(_sym_product(sym_shapes[w_s]).factor) * int(
@@ -1600,6 +1683,17 @@ def emit_tile_cross_gemm_kernel(
         v_ty = "bool" if plan.steps[s_p].node.spec.dtype == "bool" else "float"
         v_nm = f"reg_s{s_p}"
         phi_lines.append(f"    const {v_ty} {v_nm} = {val_p};")
+        if s_p == phi_save_s:
+            if phi_is_lp:
+                phi_lines.append(
+                    f"    reinterpret_cast<{el_ty}*>(dyn_arena + dyn_off_{phi_sl})"
+                    f"[static_cast<size_t>(node_i) * {phi_w}ULL + col_c] = {f_to_el}({v_nm});"
+                )
+            else:
+                phi_lines.append(
+                    f"    reinterpret_cast<float*>(dyn_arena + dyn_off_{phi_sl})"
+                    f"[static_cast<size_t>(node_i) * {phi_w}ULL + col_c] = {v_nm};"
+                )
         lvars_phi[s_p] = v_nm
         return v_nm
 
@@ -1727,13 +1821,154 @@ def emit_tile_cross_gemm_kernel(
         "raw_y" if g2.coeff == (1, 1) else f"({_cuda_lit('float32', g2.coeff)} * raw_y)"
     )
 
-    # Coalesced save_z:
-    # - When Z is stored in BF16/FP16 (z_is_lp), stage acc1 -> sm_act -> HBM via
-    #   vectorized 64-bit (4 x BF16) coalesced writes right after GEMM 1 while
-    #   sm_act is dead, eliminating 8x uncoalesced 2-byte STG.U16 amplification!
-    # - When Z is stored in FP32, write directly from registers in apply_phi_store.
-    if reg.save_z and z_is_lp:
-        z_stage_code = f"""  {{
+    # Coalesced SMEM-staged Phi for non-nk_tiled MMA kernels (standard,
+    # split_gate, and concat_gate) whenever Phi accesses dynamic external inputs
+    # or writes HBM intermediates directly: eliminates 4x-8x uncoalesced L2
+    # sector amplification from MMA's 8-rows/warp register layout and frees
+    # acc1 registers before Phi runs by aliasing sm_z with sm_w (disjoint
+    # lifetimes between GEMM 1 and W2 load).
+    has_dyn_ext_in = any(e_s in dyn_slot_id for e_s in pw.ext_inputs)
+    smem_blk_lim = int(getattr(plan.target, "shared_memory_per_block", 49152))
+    sm_wz_max_bytes = max(sm_w_elems * 2, reg.bm_large * h1 * 4)
+    # Only expand SMEM beyond sm_w when we actually avoid uncoalesced FP32
+    # direct stores or escaping Phi saves; when Z and H are already coalesced
+    # via lowp sm_act staging, only stage sm_z if it fits inside sm_w with
+    # zero occupancy penalty.
+    needs_uncoalesced_f32_store = (
+        phi_save_s >= 0 or (reg.save_z and not z_is_lp) or (reg.save_h and not h_is_lp)
+    )
+    fits_in_sm_w = reg.bm_large * h1 * 4 <= sm_w_elems * 2
+    use_coalesced_phi = (
+        (not reg.nk_tiled)
+        and (gate_mode in ("standard", "split_gate", "concat_gate"))
+        and (needs_uncoalesced_f32_store or (has_dyn_ext_in and fits_in_sm_w))
+        and (reg.bm_large * act_stride * 2 + sm_wz_max_bytes <= smem_blk_lim)
+    )
+
+    if use_coalesced_phi:
+
+        def _coal_z_emit(col_e: str, val_e: str) -> str:
+            if z_is_lp:
+                return (
+                    f"reinterpret_cast<{el_ty}*>(dyn_arena + dyn_off_{z_sl})"
+                    f"[static_cast<size_t>(node_i) * {h1}ULL + ({col_e})] = {f_to_el}({val_e});"
+                )
+            return (
+                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
+                f"[static_cast<size_t>(node_i) * {h1}ULL + ({col_e})] = {val_e};"
+            )
+
+        if reg.save_z and gate_mode == "split_gate":
+            coal_z_store = (
+                _coal_z_emit("col_c", "val_z0")
+                + "\n    "
+                + _coal_z_emit(f"col_c + {phi_w}u", "val_z1")
+            )
+        elif reg.save_z:
+            coal_z_store = _coal_z_emit("col_c", "val_z")
+        else:
+            coal_z_store = ""
+
+        if reg.save_h and h_is_lp:
+            coal_h_store = ""
+            h_post_sync_store = _emit_coalesced_smem_store_lp(h_sl, h2)
+        elif reg.save_h and gate_mode == "concat_gate":
+            coal_h_store = (
+                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                f"[static_cast<size_t>(node_i) * {h2}ULL + col_c] = val_h0;\n    "
+                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                f"[static_cast<size_t>(node_i) * {h2}ULL + col_c + {phi_w}u] = val_h1;"
+            )
+            h_post_sync_store = ""
+        elif reg.save_h:
+            coal_h_store = (
+                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                f"[static_cast<size_t>(node_i) * {h2}ULL + col_c] = val_h;"
+            )
+            h_post_sync_store = ""
+        else:
+            coal_h_store = ""
+            h_post_sync_store = ""
+        z_stage_code = ""
+        z_store_stmt = ""
+        h_store_stmt = ""
+        if gate_mode == "split_gate":
+            coal_phi_loop = f"""  for (int idx = tid; idx < valid_m * {phi_w}; idx += THREADS) {{
+    const int r_loc = idx / {phi_w};
+    const int c_loc = idx - r_loc * {phi_w};
+    const int64_t node_i = blk_m0 + r_loc;
+    const unsigned int col_c = static_cast<unsigned int>(c_loc);
+    const float val_z0 = sm_z[r_loc * {h1} + c_loc];
+    const float val_z1 = sm_z[r_loc * {h1} + {phi_w} + c_loc];
+    {coal_z_store}
+{chr(10).join(phi_lines)}
+    const float val_h = {phi_ret_expr};
+    {coal_h_store}
+    sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(val_h);
+  }}"""
+        elif gate_mode == "concat_gate":
+            coal_phi_loop = f"""  for (int idx = tid; idx < valid_m * {phi_w}; idx += THREADS) {{
+    const int r_loc = idx / {phi_w};
+    const int c_loc = idx - r_loc * {phi_w};
+    const int64_t node_i = blk_m0 + r_loc;
+    const unsigned int col_c = static_cast<unsigned int>(c_loc);
+    const float val_z = sm_z[idx];
+    {coal_z_store}
+{chr(10).join(phi_lines)}
+    const float val_h0 = {phi_ret0};
+    const float val_h1 = {phi_ret1};
+    {coal_h_store}
+    sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(val_h0);
+    sm_act[r_loc * {act_stride} + c_loc + {phi_w}] = {f_to_el}(val_h1);
+  }}"""
+        else:
+            coal_phi_loop = f"""  for (int idx = tid; idx < valid_m * {h1}; idx += THREADS) {{
+    const int r_loc = idx / {h1};
+    const int c_loc = idx - r_loc * {h1};
+    const int64_t node_i = blk_m0 + r_loc;
+    const unsigned int col_c = static_cast<unsigned int>(c_loc);
+    const float val_z = sm_z[idx];
+    {coal_z_store}
+{chr(10).join(phi_lines)}
+    const float val_h = {phi_ret_expr};
+    {coal_h_store}
+    sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(val_h);
+  }}"""
+        stage2_phi_code = f"""  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int row0 = wm0 + g;
+  const int row1 = wm0 + g + 8;
+#pragma unroll
+  for (int nt = 0; nt < {h1_tiles8}; ++nt) {{
+    const int zc0 = nt * 8 + t * 2;
+    if (row0 < valid_m && zc0 < {h1}) {{
+      sm_z[row0 * {h1} + zc0] = {_scale_z("acc1[nt][0]")};
+      if (zc0 + 1 < {h1}) sm_z[row0 * {h1} + zc0 + 1] = {_scale_z("acc1[nt][1]")};
+    }}
+    if (row1 < valid_m && zc0 < {h1}) {{
+      sm_z[row1 * {h1} + zc0] = {_scale_z("acc1[nt][2]")};
+      if (zc0 + 1 < {h1}) sm_z[row1 * {h1} + zc0 + 1] = {_scale_z("acc1[nt][3]")};
+    }}
+  }}
+  __syncthreads();
+{coal_phi_loop}
+  if (valid_m < BM || {h2} < {h2_pad}) {{
+    for (int idx = tid; idx < BM * {h2_pad}; idx += THREADS) {{
+      const int r_loc = idx / {h2_pad};
+      const int c_loc = idx - r_loc * {h2_pad};
+      if (r_loc >= valid_m || c_loc >= {h2}) {{
+        sm_act[r_loc * {act_stride} + c_loc] = {f_to_el}(0.0f);
+      }}
+    }}
+  }}"""
+    else:
+        # Coalesced save_z:
+        # - When Z is stored in BF16/FP16 (z_is_lp), stage acc1 -> sm_act -> HBM via
+        #   vectorized 64-bit (4 x BF16) coalesced writes right after GEMM 1 while
+        #   sm_act is dead, eliminating 8x uncoalesced 2-byte STG.U16 amplification!
+        # - When Z is stored in FP32, write directly from registers in apply_phi_store.
+        if reg.save_z and z_is_lp:
+            z_stage_code = f"""  {{
     const int zg = lane >> 2;
     const int zt = lane & 3;
     const int zr0 = wm0 + zg;
@@ -1754,58 +1989,58 @@ def emit_tile_cross_gemm_kernel(
   __syncthreads();
 {_emit_coalesced_smem_store_lp(z_sl, h1)}
   __syncthreads();"""
-        z_store_stmt = ""
-    elif reg.save_z:
-        z_stage_code = ""
+            z_store_stmt = ""
+        elif reg.save_z:
+            z_stage_code = ""
 
-        def _z_store(col_e: str, val_e: str) -> str:
-            return (
-                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
-                f"[static_cast<size_t>(node_i) * {h1}ULL + ({col_e})] = {val_e};"
-            )
+            def _z_store(col_e: str, val_e: str) -> str:
+                return (
+                    f"reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
+                    f"[static_cast<size_t>(node_i) * {h1}ULL + ({col_e})] = {val_e};"
+                )
+
+            if gate_mode == "split_gate":
+                z_store_stmt = (
+                    _z_store("col_c", "val_z0")
+                    + "\n      "
+                    + _z_store(f"col_c + {phi_w}u", "val_z1")
+                )
+            else:
+                z_store_stmt = _z_store("col_c", "val_z")
+        else:
+            z_stage_code = ""
+            z_store_stmt = ""
+
+        # Coalesced save_h:
+        # - When H is stored in BF16/FP16 (h_is_lp), H_act is ALREADY resident in
+        #   sm_act right after Stage 2's __syncthreads()! Stream it out coalesced
+        #   with ZERO extra barriers and ZERO extra SMEM!
+        if reg.save_h and h_is_lp:
+            h_store_stmt = ""
+            h_post_sync_store = _emit_coalesced_smem_store_lp(h_sl, h2)
+        elif reg.save_h:
+            h_post_sync_store = ""
+
+            def _h_store(col_e: str, val_e: str) -> str:
+                return (
+                    f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                    f"[static_cast<size_t>(node_i) * {h2}ULL + ({col_e})] = {val_e};"
+                )
+
+            if gate_mode == "concat_gate":
+                h_store_stmt = (
+                    _h_store("col_c", "val_h0")
+                    + "\n      "
+                    + _h_store(f"col_c + {phi_w}u", "val_h1")
+                )
+            else:
+                h_store_stmt = _h_store("col_c", "val_h")
+        else:
+            h_store_stmt = ""
+            h_post_sync_store = ""
 
         if gate_mode == "split_gate":
-            z_store_stmt = (
-                _z_store("col_c", "val_z0")
-                + "\n      "
-                + _z_store(f"col_c + {phi_w}u", "val_z1")
-            )
-        else:
-            z_store_stmt = _z_store("col_c", "val_z")
-    else:
-        z_stage_code = ""
-        z_store_stmt = ""
-
-    # Coalesced save_h:
-    # - When H is stored in BF16/FP16 (h_is_lp), H_act is ALREADY resident in
-    #   sm_act right after Stage 2's __syncthreads()! Stream it out coalesced
-    #   with ZERO extra barriers and ZERO extra SMEM!
-    if reg.save_h and h_is_lp:
-        h_store_stmt = ""
-        h_post_sync_store = _emit_coalesced_smem_store_lp(h_sl, h2)
-    elif reg.save_h:
-        h_post_sync_store = ""
-
-        def _h_store(col_e: str, val_e: str) -> str:
-            return (
-                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
-                f"[static_cast<size_t>(node_i) * {h2}ULL + ({col_e})] = {val_e};"
-            )
-
-        if gate_mode == "concat_gate":
-            h_store_stmt = (
-                _h_store("col_c", "val_h0")
-                + "\n      "
-                + _h_store(f"col_c + {phi_w}u", "val_h1")
-            )
-        else:
-            h_store_stmt = _h_store("col_c", "val_h")
-    else:
-        h_store_stmt = ""
-        h_post_sync_store = ""
-
-    if gate_mode == "split_gate":
-        stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z0, float raw_z1) {{
+            stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z0, float raw_z1) {{
     if (c_loc < {phi_w} && r_loc < valid_m) {{
       const int64_t node_i = blk_m0 + r_loc;
       const unsigned int col_c = static_cast<unsigned int>(c_loc);
@@ -1832,8 +2067,8 @@ def emit_tile_cross_gemm_kernel(
     apply_phi_store(row1, col0, acc1[nt][2], acc1[nt + {phi_tiles8}][2]);
     apply_phi_store(row1, col0 + 1, acc1[nt][3], acc1[nt + {phi_tiles8}][3]);
   }}"""
-    elif gate_mode == "concat_gate":
-        stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z) {{
+        elif gate_mode == "concat_gate":
+            stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z) {{
     if (c_loc < {phi_w} && r_loc < valid_m) {{
       const int64_t node_i = blk_m0 + r_loc;
       const unsigned int col_c = static_cast<unsigned int>(c_loc);
@@ -1862,8 +2097,8 @@ def emit_tile_cross_gemm_kernel(
     apply_phi_store(row1, col0, acc1[nt][2]);
     apply_phi_store(row1, col0 + 1, acc1[nt][3]);
   }}"""
-    else:
-        stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z) {{
+        else:
+            stage2_phi_code = f"""  auto apply_phi_store = [&](int r_loc, int c_loc, float raw_z) {{
     if (c_loc < {h1} && r_loc < valid_m) {{
       const int64_t node_i = blk_m0 + r_loc;
       const unsigned int col_c = static_cast<unsigned int>(c_loc);
@@ -2496,6 +2731,30 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
 }}
 """
     else:
+        if use_coalesced_phi:
+            sm_w_decl = (
+                f"  constexpr size_t kSmWZBytes = (static_cast<size_t>({sm_w_elems}) * sizeof({el_ty}) > "
+                f"static_cast<size_t>(BM) * {h1}ULL * sizeof(float))\n"
+                f"      ? (static_cast<size_t>({sm_w_elems}) * sizeof({el_ty}))\n"
+                f"      : (static_cast<size_t>(BM) * {h1}ULL * sizeof(float));\n"
+                f"  alignas(16) __shared__ uint4 sm_wz_buf[(kSmWZBytes + 15) / 16];\n"
+                f"  {el_ty}* sm_w = reinterpret_cast<{el_ty}*>(sm_wz_buf);\n"
+                f"  float* sm_z = reinterpret_cast<float*>(sm_wz_buf);"
+            )
+            stage2_block = f"""  // Stage 2: Coalesced SMEM-staged Phi(Z) -> sm_act, then load W2 [H2, D2] into aliased sm_w!
+{stage2_phi_code}
+  __syncthreads();
+{h_post_sync_store}
+{w2_load_code}
+  __syncthreads();"""
+        else:
+            sm_w_decl = f"  __shared__ {el_ty} sm_w[{sm_w_elems}];"
+            stage2_block = f"""  // Stage 2: Optionally stream Z -> HBM coalesced, load W2 [H2, D2], apply Phi(Z) -> sm_act!
+{w2_load_code}
+{z_stage_code}
+{stage2_phi_code}
+  __syncthreads();
+{h_post_sync_store}"""
         ksrc = f"""
 template <int BM>
 __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
@@ -2504,7 +2763,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
     uint8_t* __restrict__ dyn_arena{slot_params}) {{
   constexpr int THREADS = (BM / 16) * 32;
   __shared__ {el_ty} sm_act[BM * {act_stride}];
-  __shared__ {el_ty} sm_w[{sm_w_elems}];
+{sm_w_decl}
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -2550,12 +2809,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) {kname}(
   }}
   __syncthreads();
 
-  // Stage 2: Optionally stream Z -> HBM coalesced, load W2 [H2, D2], apply Phi(Z) -> sm_act!
-{w2_load_code}
-{z_stage_code}
-{stage2_phi_code}
-  __syncthreads();
-{h_post_sync_store}
+{stage2_block}
 
   // Stage 3: GEMM 2: Y = H_act @ op(W2) [16 x D2_pad per warp]
   float acc2[{d2_tiles8}][4];
@@ -2672,6 +2926,8 @@ def emit_tile_cross_gemm_simt_kernel(
     y_sl = dyn_slot_id[y_step]
     z_sl = dyn_slot_id[z_step] if reg.save_z else -1
     h_sl = dyn_slot_id[reg.h_save_step] if reg.save_h else -1
+    phi_save_s = reg.phi_save_step
+    phi_sl = dyn_slot_id[phi_save_s] if phi_save_s >= 0 else -1
 
     ext_dyn_slots: set[int] = {x_sl, y_sl}
     read_keys: set[typing.Any] = {x_sl}
@@ -2682,6 +2938,9 @@ def emit_tile_cross_gemm_simt_kernel(
     if reg.save_h:
         ext_dyn_slots.add(h_sl)
         write_keys.add(h_sl)
+    if phi_save_s >= 0:
+        ext_dyn_slots.add(phi_sl)
+        write_keys.add(phi_sl)
     for w_s in (g1.weight_step, g2.weight_step):
         if w_s in mutable_static_steps:
             sz_w = int(_sym_product(sym_shapes[w_s]).factor) * int(
@@ -2903,6 +3162,11 @@ def emit_tile_cross_gemm_simt_kernel(
         v_ty = "bool" if plan.steps[s_p].node.spec.dtype == "bool" else "float"
         v_nm = f"reg_s{s_p}"
         phi_lines.append(f"              const {v_ty} {v_nm} = {val_p};")
+        if s_p == phi_save_s:
+            phi_lines.append(
+                f"              reinterpret_cast<float*>(dyn_arena + dyn_off_{phi_sl})"
+                f"[static_cast<size_t>(node_i) * {phi_w}ULL + col_c] = {v_nm};"
+            )
         lvars_phi[s_p] = v_nm
         return v_nm
 

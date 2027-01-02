@@ -1549,8 +1549,14 @@ def test_slice_gemm_elision_batch1_tile_and_nt_coalesced_stores() -> None:
             prefix=pfx,
         )
         src1 = b1.cuda_source
-        assert f"{ty_tok}, 128," in src1
-        assert f"{ty_tok}, 64," in src1
+        if prec == "fp32" and f"{pfx}static_simt_fp32<" in src1:
+            # FP32 zero-copy strided slices dispatch to custom static_simt_fp32
+            # with explicit lda=128, ldc=64 and sub-batch r=1/r=2 (no cuBLAS).
+            assert "64, 64, 128, 64," in src1
+            assert "32, 32, 128, 64," in src1
+        else:
+            assert f"{ty_tok}, 128," in src1
+            assert f"{ty_tok}, 64," in src1
         assert f"{pfx}nodelocal_r0(" not in src1
 
     # (2) Batch-1 3D `(1, E, K) @ (1, K, H) -> tanh -> @ (1, H, D)` fuses into TileCrossGemm.
@@ -2488,17 +2494,46 @@ def test_tile_cross_gemm_simt_strict_fp32_and_allowed_syms() -> None:
         prefix="tp128_",
     )
     src = bundle.cuda_source
-    # E-axis split-gate MLP uses strict FP32 TileCrossGemmSIMT (1 kernel).
+    # Both E-axis split-gate MLP and N-axis MLP fuse into strict FP32 TileCrossGemmSIMT.
     assert "tile_gemm2_simt_r0" in src
+    assert "tile_gemm2_simt_r1" in src
     assert "fmaf(" in src
-    # N-axis MLP is excluded by allowed_syms and routes to standalone SIMT SGEMM / cuBLAS.
-    assert "tile_gemm2_simt_r1" not in src
-    assert (
-        "static_simt_fp32<" in src
-        or "run_grouped_simt_fp32<" in src
-        or "cublasSgemm" in src
-        or "cublasGemmEx" in src
+    assert "cublasSgemm" not in src
+    assert "cublasGemmEx" not in src
+    # Verify allowed_syms filtering still excludes N-axis when explicitly requested.
+    from generative_compiler.backends.cuda._cuda_dynamic.tile_gemm_fusion import (
+        match_tile_cross_gemm_regions,
     )
+    from generative_compiler.ir.dynamic_symbolic import propagate_symbolic_shapes
+
+    sym_sh_t, _ = propagate_symbolic_shapes(
+        plan,
+        {"x_e": {0: "E"}, "dst_i": {0: "E"}, "x_n": {0: "N"}},
+        ("N", "E"),
+        index_target_symbols={"dst_i": "N"},
+    )
+    is_dyn_t = [any(d.sym is not None for d in sh) for sh in sym_sh_t]
+    gemms_t = frozenset(i for i, st in enumerate(plan.steps) if st.gemm is not None)
+    static_offs_t = {
+        i: i * 16
+        for i, st in enumerate(plan.steps)
+        if not is_dyn_t[i] and not st.virtual
+    }
+    regs_e_only = match_tile_cross_gemm_regions(
+        plan,
+        sym_sh_t,
+        is_dyn_t,
+        gemms_t,
+        target=TARGET_SM120,
+        excluded_steps=frozenset(),
+        uniform_constants={},
+        static_offsets=static_offs_t,
+        output_step_set={st for _, st in plan.outputs},
+        simt_fp32=True,
+        allowed_syms=frozenset({"E"}),
+    )
+    assert len(regs_e_only) == 1
+    assert regs_e_only[0].sym_name == "E"
 
 
 def test_tile_cross_gemm_external_load_cse_bf16_and_fp32() -> None:
@@ -2954,9 +2989,10 @@ def test_wide_static_support_9col_nt_uniform_const_and_gcd_chunking() -> None:
         gemm_precision="fp32",
         target="sm_120",
     )
-    # The constant reduce_sum(4 * 1.0) = 4.0 folds into a literal with no red_acc loop.
+    # The constant reduce_sum(4 * 1.0) = 4.0 folds into a literal with no red_acc loop
+    # (emitted as hex float in legacy scalar path or 4.0f in low_ir float4 vec_ew).
     assert "red_acc" not in bun_uc.cuda_source
-    assert "0x1.0000000000000p+2f" in bun_uc.cuda_source
+    assert "0x1.0000000000000p+2f" in bun_uc.cuda_source or "4.0f" in bun_uc.cuda_source
 
     # (3) run_grouped_simt_fp32 / static_simt_fp32 launch bounds reserve zero-spill
     #     2 CTAs/SM for kBM == 128 and 3 CTAs/SM for 64x64.

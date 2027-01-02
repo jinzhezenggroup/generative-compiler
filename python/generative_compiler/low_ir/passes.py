@@ -44,6 +44,8 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    VectorLoadUnpack,
+    VectorStore,
     WarpBallot,
     WarpReduce,
     WarpScan,
@@ -271,7 +273,7 @@ def _collect_written_vars_and_bufs(
         for st in body:
             if isinstance(st, (Assign, DeclVar)):
                 mut_vars.add(st.name)
-            elif isinstance(st, (Store, AtomicAdd)):
+            elif isinstance(st, (Store, VectorStore, AtomicAdd)):
                 written_bufs.add(st.buf)
             elif isinstance(st, AtomicOp):
                 written_bufs.add(st.buf)
@@ -308,9 +310,12 @@ def hoist_loop_invariants(kernel: KernelFunc) -> tuple[KernelFunc, int]:
     def _rewrite_block(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
         nonlocal hoisted_count
         out: list[Stmt] = []
-        enclosing_bound: set[str] = {
-            st.name for st in stmts if isinstance(st, (Let, DeclVar))
-        }
+        enclosing_bound: set[str] = set()
+        for st in stmts:
+            if isinstance(st, (Let, DeclVar)):
+                enclosing_bound.add(st.name)
+            elif isinstance(st, VectorLoadUnpack):
+                enclosing_bound.update(st.dst_names)
         for st in stmts:
             if isinstance(st, ForLoop):
                 inner_body = _rewrite_block(st.body)
@@ -340,6 +345,8 @@ def hoist_loop_invariants(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                             hoisted_count += 1
                             continue
                         loop_defined.add(inner.name)
+                    if isinstance(inner, VectorLoadUnpack):
+                        loop_defined.update(inner.dst_names)
                     remaining.append(inner)
                 out.extend(hoisted)
                 out.append(replace(st, body=tuple(remaining)))
@@ -421,6 +428,30 @@ def eliminate_cse(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         st.buf,
                         _subst_var_in_expr(st.index, subst),
                         _subst_var_in_expr(st.value, subst),
+                        st.memspace,
+                    )
+                )
+            elif isinstance(st, VectorLoadUnpack):
+                for nm in st.dst_names:
+                    _invalidate_var(nm)
+                out.append(
+                    VectorLoadUnpack(
+                        st.buf,
+                        _subst_var_in_expr(st.index, subst),
+                        st.dst_names,
+                        st.dtype,
+                        st.readonly_cache,
+                        st.memspace,
+                    )
+                )
+            elif isinstance(st, VectorStore):
+                _invalidate_buf(st.buf)
+                out.append(
+                    VectorStore(
+                        st.buf,
+                        _subst_var_in_expr(st.index, subst),
+                        tuple(_subst_var_in_expr(v, subst) for v in st.values),
+                        st.dtype,
                         st.memspace,
                     )
                 )
@@ -623,6 +654,18 @@ def eliminate_dead_code(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                 live.add(st.dst)
                 kept_rev.append(st)
             elif isinstance(st, (BreakStmt, ReturnStmt)):
+                kept_rev.append(st)
+            elif isinstance(st, VectorLoadUnpack):
+                if not any(nm in live for nm in st.dst_names):
+                    removed += 1
+                    continue
+                live.difference_update(st.dst_names)
+                live.update(expr_free_vars(st.index))
+                kept_rev.append(st)
+            elif isinstance(st, VectorStore):
+                live.update(expr_free_vars(st.index))
+                for v in st.values:
+                    live.update(expr_free_vars(v))
                 kept_rev.append(st)
             elif isinstance(st, AsyncCopy):
                 live.update(expr_free_vars(st.dst_index))

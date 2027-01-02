@@ -1986,7 +1986,7 @@ def match_fused_static_chains(
         )
         if not (is_multi or has_structural_prologue or has_wide_high_card_fusion):
             continue
-        if not use_mma and g0.sym_name not in high_card_syms:
+        if not use_mma and (not is_multi) and g0.sym_name not in high_card_syms:
             continue
 
         # Select final hardware tile config from CudaTargetInfo.

@@ -545,6 +545,7 @@ def _find_fusable_phase_remat_einsums(
             continue
 
         bwd_pw_count = 0
+        escaping_pw_steps: set[int] = set()
         while bwd_stk:
             c = bwd_stk.pop()
             if c in seen_bwd:
@@ -586,31 +587,44 @@ def _find_fusable_phase_remat_einsums(
                     saw_bad_consumer = True
                     break
                 c_users = [u for u in users[c] if phase_map[u] == consumer_phase]
-                if not c_users or any(phase_map[u] != consumer_phase for u in users[c]):
+                earlier_users = [u for u in users[c] if phase_map[u] < consumer_phase]
+                later_users = [u for u in users[c] if phase_map[u] > consumer_phase]
+                if not c_users or earlier_users:
                     saw_bad_consumer = True
                     break
+                if later_users:
+                    escaping_pw_steps.add(c)
+                    if len(escaping_pw_steps) > 1:
+                        saw_bad_consumer = True
+                        break
                 bwd_stk.extend(c_users)
                 continue
             saw_bad_consumer = True
             break
 
-        if saw_bad_consumer or len(bwd_gemms) != 1:
+        if saw_bad_consumer or not (1 <= len(bwd_gemms) <= 2):
             continue
 
-        g_bwd = next(iter(bwd_gemms))
-        b_info = _parse_static_weight_contraction_dims(
-            nodes[g_bwd][0],
-            nodes[g_bwd][1],
-            g_bwd,
-            sym_shapes,
-            step_sym,
-            big_sym,
-            max_dim=budget.max_dim,
-            max_r=budget.max_r,
-        )
-        if b_info is None:
+        bwd_n_dims: list[int] = []
+        bwd_ok = True
+        for g_bwd in sorted(bwd_gemms):
+            b_info = _parse_static_weight_contraction_dims(
+                nodes[g_bwd][0],
+                nodes[g_bwd][1],
+                g_bwd,
+                sym_shapes,
+                step_sym,
+                big_sym,
+                max_dim=budget.max_dim,
+                max_r=budget.max_r,
+            )
+            if b_info is None:
+                bwd_ok = False
+                break
+            bwd_n_dims.append(b_info[4])
+        if not bwd_ok:
             continue
-        _, _, _, _, n_bwd = b_info
+        n_bwd = max(bwd_n_dims)
 
         # Verify the 2-stage fused backward replay (K->N -> Phi_VJP -> N->N_bwd)
         # fits strictly inside CudaTargetInfo SMEM and register budgets.
@@ -1628,30 +1642,41 @@ def rematerialize_long_lived_dynamic_steps(
                     gemm_barrier_macs=4096,
                     pre_barrier_only=True,
                 )
+            cur_nodes, cur_inputs, cur_outputs = _run_intra_phase_gemm_barrier_remat(
+                cur_nodes, cur_inputs, cur_outputs, target_sym=other_sym
+            )
         return cur_nodes, cur_inputs, cur_outputs
 
     def _run_intra_phase_gemm_barrier_remat(
         cur_nodes: list[tuple[Node, tuple[int, ...]]],
         cur_inputs: tuple[int, ...],
         cur_outputs: tuple[tuple[str, int], ...],
+        *,
+        target_sym: str | None = None,
     ) -> tuple[
         list[tuple[Node, tuple[int, ...]]],
         tuple[int, ...],
         tuple[tuple[str, int], ...],
     ]:
-        """Peak-aware intra-phase consumer remat of pure elementwise ops across GEMM barriers.
+        """Bandwidth- and peak-aware intra-phase consumer remat of pure elementwise
+        ops across GEMM barriers.
 
         In second-order reverse-over-reverse AD, cheap activation derivatives
         (e.g., clamp masks, sigmoid/silu/gelu derivatives) computed before a
         dynamic contraction frequently stay live across that contraction into a
         post-GEMM pointwise consumer. Cloning only pure elementwise cones once
         per post-GEMM phase (never splitting a G1 -> Phi -> G2 stage and never
-        duplicating across co-fusible sibling consumers) reduces peak bytes/unit,
-        improves L2 chunk size, and collapses multi-output producer regions.
+        duplicating across co-fusible sibling consumers) reduces cross-barrier
+        HBM traffic, improves L2 chunk size, and collapses multi-output producer
+        regions whenever ``post_peak <= pre_peak``.
         """
-        cur_shapes = _infer_step_sym_shapes(
-            cur_nodes, cur_inputs, dynamic_axes, symbol_order, index_target_symbols
-        )
+        sym_eff = big_sym if target_sym is None else target_sym
+        try:
+            cur_shapes = _infer_step_sym_shapes(
+                cur_nodes, cur_inputs, dynamic_axes, symbol_order, index_target_symbols
+            )
+        except ValueError:
+            return cur_nodes, cur_inputs, cur_outputs
         cur_sym = [_sym_product(cur_shapes[i]).sym for i in range(len(cur_nodes))]
         cur_bpu = [
             int(_sym_product(cur_shapes[i]).factor)
@@ -1664,30 +1689,30 @@ def rematerialize_long_lived_dynamic_steps(
                 )
                 else int(cur_nodes[i][0].spec.itemsize)
             )
-            if cur_sym[i] == big_sym
+            if cur_sym[i] == sym_eff
             else 0
             for i in range(len(cur_nodes))
         ]
         pre_peak, _ = _compute_peak_bpu(
-            cur_nodes, cur_outputs, cur_sym, cur_bpu, big_sym
+            cur_nodes, cur_outputs, cur_sym, cur_bpu, sym_eff
         )
         # Skip intra-phase GEMM-barrier cloning on single-symbol FP32 graphs
         # (such as standalone residual MLPs that fuse into zero-scratch
         # `fused_fp32_mlp` kernels downstream); engage on low-precision graphs
-        # and high-cardinality multi-symbol graphs where `big_sym` dominates
-        # scratch pressure.
-        is_high_card_sym = len(symbol_order) >= 2 and big_sym not in (
-            (index_target_symbols or {}).values()
-        )
-        if not lowp_mode and not is_high_card_sym:
+        # and multi-symbol graphs where dynamic stacks dominate scratch pressure.
+        is_multi_sym = len(symbol_order) >= 2
+        if not lowp_mode and not is_multi_sym:
             return cur_nodes, cur_inputs, cur_outputs
         hw_p = getattr(target, "hardware_profile", None) if target is not None else None
         l2_b = getattr(hw_p, "l2_cache_bytes", None)
         if tier0_trigger_bpu is None and isinstance(l2_b, int) and l2_b > 0:
-            # Engage intra-phase GEMM-barrier remat only when per-unit live
-            # footprint crowds an L2 chunk (~L2 / 24576, e.g. 4 KiB/unit on
-            # 96 MiB L2), avoiding marginal recomputation when L2 already fits.
-            intra_trigger = max(eff_tier0_bpu, l2_b // 24576)
+            # On multi-symbol graphs engage intra-phase GEMM-barrier remat once
+            # per-unit live footprint crowds an L2 chunk (~L2 / 49152, e.g. 2 KiB/unit
+            # on 96 MiB L2); on single-symbol graphs (standalone residual MLPs that
+            # fuse into zero-scratch fused-MLP kernels downstream) keep the stricter
+            # L2 / 24576 threshold so fused-MLP matching is preserved.
+            l2_div = 49152 if is_multi_sym else 24576
+            intra_trigger = max(eff_tier0_bpu, l2_b // l2_div)
         else:
             intra_trigger = eff_tier0_bpu
         if pre_peak < intra_trigger:
@@ -1699,7 +1724,7 @@ def rematerialize_long_lived_dynamic_steps(
             dynamic_axes=dynamic_axes,
             symbol_order=symbol_order,
             index_target_symbols=index_target_symbols,
-            big_sym=big_sym,
+            big_sym=sym_eff,
             ai_target=ai_ew_target,
             lowp_mode=lowp_mode,
             allow_einsum=False,
@@ -1728,15 +1753,20 @@ def rematerialize_long_lived_dynamic_steps(
                 )
                 else int(cand_nodes[i][0].spec.itemsize)
             )
-            if post_sym[i] == big_sym
+            if post_sym[i] == sym_eff
             else 0
             for i in range(len(cand_nodes))
         ]
         post_peak, _ = _compute_peak_bpu(
-            cand_nodes, cand_outputs, post_sym, post_bpu, big_sym
+            cand_nodes, cand_outputs, post_sym, post_bpu, sym_eff
         )
-        # Keep the intra-phase remat strictly when peak live footprint drops.
-        if post_peak < pre_peak:
+        # On multi-symbol graphs accept bandwidth-saving intra-phase remat
+        # (`did_intra` guarantees a roofline-profitable cross-barrier cut with
+        # bpu > 0) whenever global peak live footprint does not regress
+        # (`post_peak <= pre_peak`); on single-symbol graphs require a strict
+        # peak reduction (`post_peak < pre_peak`) to avoid disrupting standalone
+        # fused-MLP pattern matching.
+        if (post_peak <= pre_peak) if is_multi_sym else (post_peak < pre_peak):
             return cand_nodes, cand_inputs, cand_outputs
         return cur_nodes, cur_inputs, cur_outputs
 

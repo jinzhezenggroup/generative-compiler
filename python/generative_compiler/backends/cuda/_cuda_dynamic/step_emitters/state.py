@@ -23,6 +23,7 @@ class StepEmitContext:
     _dynk_target_ctas_per_sm: typing.Any
     _dynk_tn_size_ok: typing.Any
     _emit_dynk_prologue_kernel: typing.Any
+    _emit_dynk_sum2_prologue_kernel: typing.Any
     _is_pure_pointwise_node_op: typing.Any
     _rb_node_sym: typing.Any
     _region_rw_slots: typing.Any
@@ -52,6 +53,7 @@ class StepEmitContext:
     dynk_concat_b2_a_prologue: typing.Any
     dynk_prologue_elided_regions: typing.Any
     dynk_single_prologue: typing.Any
+    dynk_sum2_prologue: typing.Any
     edge_demat_match: typing.Any
     edge_gemm_csr_match: typing.Any
     edge_sym: typing.Any

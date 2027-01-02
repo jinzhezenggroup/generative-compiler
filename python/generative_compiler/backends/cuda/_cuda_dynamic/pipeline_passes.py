@@ -1243,17 +1243,21 @@ def _run_tile_cross_gemm(
     state: DynamicPipelineState, claims: RegionClaimTable
 ) -> PassDecision:
     state.ensure_gemm_classified()
-    _idx_tgt_syms = frozenset((state.index_target_symbols or {}).values())
-    _high_card_syms = (
-        frozenset(s for s in state.sym_order if s not in _idx_tgt_syms)
-        if (len(state.sym_order) > 1 and _idx_tgt_syms)
-        else None
-    )
-    _simt_allowed_syms = _high_card_syms if state.tile_gemm_simt_fp32 else None
     if (
         state.gemm_precision in ("bf16", "fp16", "fp16_fast")
         and state.target_sm_major >= 8
     ) or state.tile_gemm_simt_fp32:
+        # Keep wide BF16 nk_tiled TileCrossGemm on high-cardinality axes so
+        # low-cardinality index-target axes (e.g. N=4K -> 65 CTAs on 170 SMs)
+        # do not under-saturate Tensor Cores, while allowing FP32 SIMT 2-GEMM
+        # fusion on all axes (where eliminating HBM traffic + cuBLAS
+        # serialization wins even at moderate cardinality).
+        _idx_tgt_syms = frozenset((state.index_target_symbols or {}).values())
+        _non_tgt_syms = (
+            frozenset(s for s in state.sym_order if s not in _idx_tgt_syms)
+            if (len(state.sym_order) > 1 and _idx_tgt_syms)
+            else None
+        )
         state.tile_gemm_regions = match_tile_cross_gemm_regions(
             state.plan,
             state.sym_shapes,
@@ -1272,8 +1276,8 @@ def _run_tile_cross_gemm(
             static_offsets=state.static_offsets,
             output_step_set=state.output_step_set,
             simt_fp32=state.tile_gemm_simt_fp32,
-            allowed_syms=_simt_allowed_syms,
-            nk_allowed_syms=_high_card_syms,
+            allowed_syms=None,
+            nk_allowed_syms=None if state.tile_gemm_simt_fp32 else _non_tgt_syms,
         )
     state.tile_gemm_by_anchor = {r.anchor_step: r for r in state.tile_gemm_regions}
     state.tile_gemm_absorbed = frozenset().union(

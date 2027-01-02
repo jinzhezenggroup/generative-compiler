@@ -1691,6 +1691,30 @@ def emit_cuda_resident_dynamic_source(
                             mutable_fp16_weight_steps.add(_wb_f)
                         elif _can_precast_computed_static_wt(_wb_f):
                             computed_fp16_weight_steps.add(_wb_f)
+        if not tile_gemm_simt_fp32:
+            for _tgr_w in tile_gemm_regions:
+                for _wb_t in (_tgr_w.gemm1.weight_step, _tgr_w.gemm2.weight_step):
+                    if _wb_t not in dyn_slot_id and _wb_t in static_offsets:
+                        if _wb_t in mutable_static_steps:
+                            if plan.steps[_wb_t].node.op == "input":
+                                if _wb_t not in fp16_weight_map:
+                                    elems = int(plan.steps[_wb_t].node.spec.size)
+                                    off16 = aligned(fp16_weights_bytes)
+                                    fp16_weight_map[_wb_t] = (off16, elems)
+                                    fp16_weights_bytes = off16 + elems * 2
+                                mutable_fp16_weight_steps.add(_wb_t)
+                            elif _can_precast_computed_static_wt(_wb_t):
+                                if _wb_t not in fp16_weight_map:
+                                    elems = int(plan.steps[_wb_t].node.spec.size)
+                                    off16 = aligned(fp16_weights_bytes)
+                                    fp16_weight_map[_wb_t] = (off16, elems)
+                                    fp16_weights_bytes = off16 + elems * 2
+                                computed_fp16_weight_steps.add(_wb_t)
+                        elif _wb_t not in fp16_weight_map:
+                            elems = int(plan.steps[_wb_t].node.spec.size)
+                            off16 = aligned(fp16_weights_bytes)
+                            fp16_weight_map[_wb_t] = (off16, elems)
+                            fp16_weights_bytes = off16 + elems * 2
 
     # 6b. Detect SymAxisLocal -> FP16 cuBLAS GEMM pairs (both vec_ew and SMEM regions!)
     #     where we can fuse FP16 conversion directly into the producer kernel and skip
@@ -1788,14 +1812,10 @@ def emit_cuda_resident_dynamic_source(
         tiled outputs `M*N > 16384`).
         """
         sk_m = 1 if el_v <= 4096 else (2 if el_v <= 16384 else _dynk_target_ctas_per_sm)
-        if el_v <= 512:
-            kc = "(K_g64 >= 16384LL ? 1024LL : 512LL)"
-        elif el_v <= 2048:
-            kc = "(K_g64 >= 16384LL ? 512LL : 256LL)"
-        elif wmma_v and gxy_v == 1:
-            kc = "(K_g64 >= 24576LL ? 512LL : 256LL)"
-        else:
+        if el_v <= 512 or (wmma_v and gxy_v == 1 and el_v <= 2048):
             kc = "256LL"
+        else:
+            kc = "128LL"
         return sk_m, kc
 
     uses_lowp_bcast_a_gemm = False
@@ -2322,6 +2342,10 @@ def emit_cuda_resident_dynamic_source(
                     elif not plan.steps[ch].virtual and ch in mutable_static_steps:
                         r_slots.add(_static_key(ch))
         for s in all_s:
+            if s in inline_gemm_absorbed:
+                _wb_ig = inline_gemm_absorbed[s].b_step
+                if _wb_ig in mutable_static_steps and _wb_ig in static_offsets:
+                    r_slots.add(_static_key(_wb_ig))
             for ch in _eff_nonvirt_deps(s):
                 if ch in zero_ins_r:
                     continue
@@ -2341,9 +2365,15 @@ def emit_cuda_resident_dynamic_source(
                 r_slots.add(dyn_slot_id[map_s_r])
         return tuple(w_slots), tuple(r_slots)
 
+    _mutated_static_keys = frozenset(
+        _static_key(s)
+        for s in (set(static_gemm_add_elided) | set(static_gemm_add_target.values()))
+        if s in static_offsets
+    )
     _pro_res = build_dynk_prologues(
         DynkPrologueContext(
             _beta1_aliased_dyn_slots=_beta1_aliased_dyn_slots,
+            _ds2_meta=_ds2_meta,
             _region_live_steps=_region_live_steps,
             _sb2_meta=_sb2_meta,
             _static_read_keys=_static_read_keys,
@@ -2370,6 +2400,7 @@ def emit_cuda_resident_dynamic_source(
             lowp_ty2=lowp_ty2,
             mlp_absorbed=mlp_absorbed,
             mutable_static_steps=mutable_static_steps,
+            mutated_static_keys=_mutated_static_keys,
             node_invariant_widths=node_invariant_widths,
             output_step_set=output_step_set,
             plan=plan,
@@ -2378,12 +2409,14 @@ def emit_cuda_resident_dynamic_source(
             run_grouped_gemms=run_grouped_gemms,
             shared_a_b2_elided=shared_a_b2_elided,
             shared_a_b2_partner=shared_a_b2_partner,
+            static_gemm_add_scale=static_gemm_add_scale,
             static_offsets=static_offsets,
             step_to_region=step_to_region,
             sym_ids=sym_ids,
             sym_order=sym_order,
             sym_shapes=sym_shapes,
             table_offsets=table_offsets,
+            tile_gemm_regions=tile_gemm_regions,
             topo_invariant_steps=topo_invariant_steps,
             uniform_constants=uniform_constants,
             use_bf16_gemm=use_bf16_gemm,
@@ -2392,10 +2425,20 @@ def emit_cuda_resident_dynamic_source(
     )
     _match_vec_slice_src_for_sym = _pro_res.match_vec_slice_src_for_sym
     _emit_dynk_prologue_kernel = _pro_res.emit_dynk_prologue_kernel
+    _emit_dynk_sum2_prologue_kernel = _pro_res.emit_dynk_sum2_prologue_kernel
     dynk_b2_a_prologue = _pro_res.dynk_b2_a_prologue
     dynk_concat_b2_a_prologue = _pro_res.dynk_concat_b2_a_prologue
     dynk_prologue_elided_regions = _pro_res.dynk_prologue_elided_regions
     dynk_single_prologue = _pro_res.dynk_single_prologue
+    dynk_sum2_prologue = _pro_res.dynk_sum2_prologue
+    if _pro_res.tile_gemm_drop_save_h:
+        tile_gemm_regions = [
+            dataclasses.replace(r, save_h=False)
+            if r.region_id in _pro_res.tile_gemm_drop_save_h
+            else r
+            for r in tile_gemm_regions
+        ]
+        tile_gemm_by_anchor = {r.anchor_step: r for r in tile_gemm_regions}
 
     csr_fwd_launch = ""
     csr_bwd_launch = ""
@@ -2893,7 +2936,6 @@ def emit_cuda_resident_dynamic_source(
                 or not (_sk_d.is_static and _sn_d.is_static)
                 or _sb_s in dyn_slot_id
                 or _sb_s not in static_offsets
-                or _sb_s in mutable_static_steps
                 or _sb_s in concat_gemm_elided
                 or _sa_s in concat_gemm_elided
             ):
@@ -3128,6 +3170,7 @@ def emit_cuda_resident_dynamic_source(
             _dynk_target_ctas_per_sm=_dynk_target_ctas_per_sm,
             _dynk_tn_size_ok=_dynk_tn_size_ok,
             _emit_dynk_prologue_kernel=_emit_dynk_prologue_kernel,
+            _emit_dynk_sum2_prologue_kernel=_emit_dynk_sum2_prologue_kernel,
             _is_pure_pointwise_node_op=_is_pure_pointwise_node_op,
             _rb_node_sym=_rb_node_sym,
             _region_rw_slots=_region_rw_slots,
@@ -3157,6 +3200,7 @@ def emit_cuda_resident_dynamic_source(
             dynk_concat_b2_a_prologue=dynk_concat_b2_a_prologue,
             dynk_prologue_elided_regions=dynk_prologue_elided_regions,
             dynk_single_prologue=dynk_single_prologue,
+            dynk_sum2_prologue=dynk_sum2_prologue,
             edge_demat_match=edge_demat_match,
             edge_gemm_csr_match=edge_gemm_csr_match,
             edge_sym=edge_sym,

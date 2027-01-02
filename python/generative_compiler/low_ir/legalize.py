@@ -75,6 +75,8 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    VectorLoadUnpack,
+    VectorStore,
     WarpBallot,
     WarpReduce,
     WarpScan,
@@ -479,7 +481,88 @@ def scalarize_vector_loads(
             )
         return expr
 
-    new_body = tuple(map_stmt_exprs(st, _rewrite_expr) for st in kernel.body)
+    def _rewrite_block(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
+        nonlocal scalarized
+        out: list[Stmt] = []
+        for st in stmts:
+            if isinstance(st, VectorLoadUnpack) and len(st.dst_names) > max_vec_width:
+                scalarized += 1
+                idx_e = map_expr(st.index, _rewrite_expr)
+                for lane_i, nm in enumerate(st.dst_names):
+                    lane_idx = (
+                        idx_e
+                        if lane_i == 0
+                        else BinaryOp(
+                            "+", idx_e, Const(lane_i, idx_e.dtype), idx_e.dtype
+                        )
+                    )
+                    out.append(
+                        Let(
+                            nm,
+                            st.dtype,
+                            Load(
+                                st.buf,
+                                lane_idx,
+                                st.dtype,
+                                readonly_cache=st.readonly_cache,
+                                memspace=st.memspace,
+                            ),
+                        )
+                    )
+            elif isinstance(st, VectorStore) and len(st.values) > max_vec_width:
+                scalarized += 1
+                idx_e = map_expr(st.index, _rewrite_expr)
+                for lane_i, val_e in enumerate(st.values):
+                    lane_idx = (
+                        idx_e
+                        if lane_i == 0
+                        else BinaryOp(
+                            "+", idx_e, Const(lane_i, idx_e.dtype), idx_e.dtype
+                        )
+                    )
+                    out.append(
+                        Store(
+                            st.buf,
+                            lane_idx,
+                            map_expr(val_e, _rewrite_expr),
+                            st.memspace,
+                        )
+                    )
+            elif isinstance(st, ForLoop):
+                out.append(
+                    ForLoop(
+                        st.var,
+                        map_expr(st.start, _rewrite_expr),
+                        map_expr(st.stop, _rewrite_expr),
+                        _rewrite_block(st.body),
+                        map_expr(st.step, _rewrite_expr),
+                        st.var_dtype,
+                        st.parallel,
+                        st.unroll,
+                    )
+                )
+            elif isinstance(st, IfStmt):
+                out.append(
+                    IfStmt(
+                        map_expr(st.cond, _rewrite_expr),
+                        _rewrite_block(st.then_body),
+                        _rewrite_block(st.else_body),
+                        st.uniform,
+                    )
+                )
+            elif isinstance(st, WhileLoop):
+                out.append(
+                    WhileLoop(
+                        map_expr(st.cond, _rewrite_expr),
+                        _rewrite_block(st.body),
+                        st.uniform,
+                    )
+                )
+            else:
+                out.append(map_stmt_exprs(st, _rewrite_expr))
+        return tuple(out)
+
+    new_body = _rewrite_block(kernel.body)
     if scalarized == 0:
         return kernel, 0
     return replace(kernel, body=new_body), scalarized
@@ -586,6 +669,27 @@ def lower_fp64_to_fp32(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         st.buf,
                         map_expr(st.index, _demote_expr),
                         map_expr(st.value, _demote_expr),
+                        st.memspace,
+                    )
+                )
+            elif isinstance(st, VectorLoadUnpack):
+                out.append(
+                    VectorLoadUnpack(
+                        st.buf,
+                        map_expr(st.index, _demote_expr),
+                        st.dst_names,
+                        _demote_dtype(st.dtype),
+                        st.readonly_cache,
+                        st.memspace,
+                    )
+                )
+            elif isinstance(st, VectorStore):
+                out.append(
+                    VectorStore(
+                        st.buf,
+                        map_expr(st.index, _demote_expr),
+                        tuple(map_expr(v, _demote_expr) for v in st.values),
+                        _demote_dtype(st.dtype),
                         st.memspace,
                     )
                 )
@@ -811,6 +915,16 @@ def _stmts_mention_f64(stmts: tuple[Stmt, ...]) -> bool:
                 st.dtype == "f64"
                 or _expr_mentions_f64(st.src)
                 or _expr_mentions_f64(st.lane_or_mask)
+            ):
+                return True
+        elif isinstance(st, VectorLoadUnpack):
+            if st.dtype == "f64" or _expr_mentions_f64(st.index):
+                return True
+        elif isinstance(st, VectorStore):
+            if (
+                st.dtype == "f64"
+                or _expr_mentions_f64(st.index)
+                or any(_expr_mentions_f64(v) for v in st.values)
             ):
                 return True
         elif isinstance(st, ForLoop):
@@ -1328,6 +1442,80 @@ def lower_fp64_to_dekker_df64(
                             st.buf,
                             _lower_non_f64_expr(st.index, out),
                             _lower_non_f64_expr(st.value, out),
+                            st.memspace,
+                        )
+                    )
+            elif isinstance(st, VectorLoadUnpack):
+                if st.buf in f64_buffers or st.dtype == "f64":
+                    idx_l = _lower_non_f64_expr(st.index, out)
+                    for lane_i, nm in enumerate(st.dst_names):
+                        lane_idx = (
+                            idx_l
+                            if lane_i == 0
+                            else BinaryOp(
+                                "+", idx_l, Const(lane_i, idx_l.dtype), idx_l.dtype
+                            )
+                        )
+                        idx0, idx1 = _pair_index(lane_idx, out)
+                        out.append(
+                            Let(
+                                f"{nm}_hi",
+                                "f32",
+                                Load(
+                                    st.buf,
+                                    idx0,
+                                    "f32",
+                                    readonly_cache=st.readonly_cache,
+                                    memspace=st.memspace,
+                                ),
+                            )
+                        )
+                        out.append(
+                            Let(
+                                f"{nm}_lo",
+                                "f32",
+                                Load(
+                                    st.buf,
+                                    idx1,
+                                    "f32",
+                                    readonly_cache=st.readonly_cache,
+                                    memspace=st.memspace,
+                                ),
+                            )
+                        )
+                else:
+                    out.append(
+                        VectorLoadUnpack(
+                            st.buf,
+                            _lower_non_f64_expr(st.index, out),
+                            st.dst_names,
+                            st.dtype,
+                            st.readonly_cache,
+                            st.memspace,
+                        )
+                    )
+            elif isinstance(st, VectorStore):
+                if st.buf in f64_buffers or st.dtype == "f64":
+                    idx_l = _lower_non_f64_expr(st.index, out)
+                    for lane_i, val_e in enumerate(st.values):
+                        lane_idx = (
+                            idx_l
+                            if lane_i == 0
+                            else BinaryOp(
+                                "+", idx_l, Const(lane_i, idx_l.dtype), idx_l.dtype
+                            )
+                        )
+                        idx0, idx1 = _pair_index(lane_idx, out)
+                        hi_e, lo_e = _lower_f64_expr(val_e, out)
+                        out.append(Store(st.buf, idx0, hi_e, st.memspace))
+                        out.append(Store(st.buf, idx1, lo_e, st.memspace))
+                else:
+                    out.append(
+                        VectorStore(
+                            st.buf,
+                            _lower_non_f64_expr(st.index, out),
+                            tuple(_lower_non_f64_expr(v, out) for v in st.values),
+                            st.dtype,
                             st.memspace,
                         )
                     )

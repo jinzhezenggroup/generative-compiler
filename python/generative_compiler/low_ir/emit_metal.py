@@ -67,6 +67,8 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    VectorLoadUnpack,
+    VectorStore,
     WarpBallot,
     WarpReduce,
     WarpScan,
@@ -333,6 +335,12 @@ def _stmts_use_erf(stmts: typing.Sequence[Stmt]) -> bool:
             _expr_uses_erf(st.src) or _expr_uses_erf(st.lane_or_mask)
         ):
             return True
+        if isinstance(st, VectorLoadUnpack) and _expr_uses_erf(st.index):
+            return True
+        if isinstance(st, VectorStore) and (
+            _expr_uses_erf(st.index) or any(_expr_uses_erf(v) for v in st.values)
+        ):
+            return True
         if isinstance(st, ForLoop) and (
             _expr_uses_erf(st.start)
             or _expr_uses_erf(st.stop)
@@ -530,6 +538,28 @@ def _emit_stmts(
             out.append(
                 f"{indent}{st.buf}[{_emit_expr(st.index, scalar_params)}] = "
                 f"{_emit_expr(st.value, scalar_params)};"
+            )
+        elif isinstance(st, VectorLoadUnpack):
+            lanes = len(st.dst_names)
+            mty = _metal_type(st.dtype)
+            vty = f"{mty}{lanes}"
+            space = "threadgroup" if st.memspace == "shared" else "device"
+            idx = _emit_expr(st.index, scalar_params)
+            vname = f"_vlu_{st.dst_names[0]}"
+            out.append(
+                f"{indent}const {vty} {vname} = (*(const {space} {vty}*)(&{st.buf}[{idx}]));"
+            )
+            for nm, comp in zip(st.dst_names, ("x", "y", "z", "w"), strict=False):
+                out.append(f"{indent}const {mty} {nm} = {vname}.{comp};")
+        elif isinstance(st, VectorStore):
+            lanes = len(st.values)
+            mty = _metal_type(st.dtype)
+            vty = f"{mty}{lanes}"
+            space = "threadgroup" if st.memspace == "shared" else "device"
+            idx = _emit_expr(st.index, scalar_params)
+            vals = ", ".join(_emit_expr(v, scalar_params) for v in st.values)
+            out.append(
+                f"{indent}(*({space} {vty}*)(&{st.buf}[{idx}])) = {vty}({vals});"
             )
         elif isinstance(st, AtomicAdd):
             idx_e = _emit_expr(st.index, scalar_params)
