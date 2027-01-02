@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ...tensor.affine_passes import AffineTargetConfig
+from ...opt.affine_passes import AffineTargetConfig
 
 if TYPE_CHECKING:
     from ...ir.ir import Node

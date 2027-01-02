@@ -55,7 +55,7 @@ from ...ir.dynamic_symbolic import (
     pack_dynamic_weights_blob,
     propagate_symbolic_shapes,
 )
-from ...tensor.static_support import (
+from ...opt.static_support import (
     analyze_plan_static_support,
 )
 from ._cuda_dynamic.dag_chunk_emit import (

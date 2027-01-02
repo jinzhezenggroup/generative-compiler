@@ -167,12 +167,12 @@ __global__ void __launch_bounds__(256) {kname}(
         if use_large_linalg:
             ctx.uses_cusolver = True
             if not any("gc_cuda_cusolver_batched_cholesky" in kd for kd in kernel_defs):
-                from .....tensor.linalg_codegen import CUDA_CUSOLVER_HELPERS
+                from ....linalg_codegen import CUDA_CUSOLVER_HELPERS
 
                 kernel_defs.append(CUDA_CUSOLVER_HELPERS)
         else:
             if not any("gc_cuda_batched_cholesky_kernel" in kd for kd in kernel_defs):
-                from .....tensor.linalg_codegen import CUDA_LINALG_HELPERS
+                from ....linalg_codegen import CUDA_LINALG_HELPERS
 
                 kernel_defs.append(CUDA_LINALG_HELPERS)
         batch_dim = _sym_product(a_sym[:-2])
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(256) {kname}(
     # Standalone stateless Philox-4x32-10 PRNG CUDA kernels.
     if node.op in ("prng_uniform", "prng_normal"):
         if not any("gc_cuda_prng_uniform_kernel" in kd for kd in kernel_defs):
-            from .....tensor.prng import CUDA_PRNG_HELPERS
+            from .....ir.prng import CUDA_PRNG_HELPERS
 
             kernel_defs.append(CUDA_PRNG_HELPERS)
         key_step = step.inputs[0]
@@ -422,7 +422,7 @@ __global__ void __launch_bounds__(256) {kname}(
         if use_im2col_gemm:
             ctx.uses_conv_gemm = True
             if not any("gc_cuda_conv_nd_gemm" in kd for kd in kernel_defs):
-                from .....tensor.conv_codegen import CUDA_CONV_IM2COL_HELPERS
+                from .....ir.conv_codegen import CUDA_CONV_IM2COL_HELPERS
 
                 kernel_defs.append(CUDA_CONV_IM2COL_HELPERS)
             gfn = (
@@ -453,7 +453,7 @@ __global__ void __launch_bounds__(256) {kname}(
             )
         else:
             if not any("gc_cuda_conv_nd_kernel" in kd for kd in kernel_defs):
-                from .....tensor.conv_codegen import CUDA_CONV_HELPERS
+                from .....ir.conv_codegen import CUDA_CONV_HELPERS
 
                 kernel_defs.append(CUDA_CONV_HELPERS)
             _add_eval(

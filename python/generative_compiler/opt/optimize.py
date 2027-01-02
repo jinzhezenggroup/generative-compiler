@@ -37,8 +37,8 @@ from ..ir.ir import (
 )
 from ..ir.program import Program, hash_node
 from ..ir.types import TensorSpec, spec_to_payload
-from ..tensor.gemm_lowering import match_direct_gemm_axes
 from .complexity import _monomial, analyze_complexity, reassociate_einsums
+from .gemm_lowering import match_direct_gemm_axes
 from .precision import precision_execution_contracts, remap_precision_execution
 
 PASSES = (
@@ -2985,7 +2985,7 @@ def optimize(
             "allow_algebraic_contraction_rewrites must be a Boolean or None"
         )
     if contraction_search_policy is not None:
-        from ..tensor.contraction_egraph import ContractionSearchPolicy
+        from .contraction_egraph import ContractionSearchPolicy
 
         if not isinstance(contraction_search_policy, ContractionSearchPolicy):
             raise TypeError(
@@ -3024,7 +3024,7 @@ def optimize(
     )
     preserve_duplication = False
     if search_shared_contractions and not diagnostic_bisection:
-        from ..tensor.contraction_egraph import (
+        from .contraction_egraph import (
             ContractionSearchPolicy,
             search_shared_contraction_dags,
         )
@@ -3084,7 +3084,7 @@ def optimize(
             value_numbering_diagnostics.append(post_reassociation_stats)
             result = rewrite(result, "dead_nodes")
     if math_policy is not None:
-        from ..tensor.math_ir import optimize_tensor_math
+        from .math_ir import optimize_tensor_math
 
         result, _ = optimize_tensor_math(
             result,

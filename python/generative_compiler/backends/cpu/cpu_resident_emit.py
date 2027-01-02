@@ -29,8 +29,8 @@ from pathlib import Path
 from ...ir._gemm_contract import gemm_contract
 from ...ir._index_tables import _index_table_values, strides
 from ...ir.ir import BINARY_TRANSCENDENTALS, COMPARISONS, TRANSCENDENTALS
-from ...tensor.rational_power import emit_rational_power_statements
-from ...tensor.transpose_lowering import coalesce_transpose as _coalesce_transpose
+from ...ir.transpose_lowering import coalesce_transpose as _coalesce_transpose
+from ..rational_power import emit_rational_power_statements
 
 _PREFIX_RE = re.compile(r"\A(?:[A-Za-z_][A-Za-z0-9_]*)?\Z")
 _INT32_MAX = (1 << 31) - 1

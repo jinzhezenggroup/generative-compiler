@@ -664,7 +664,7 @@ def _infer(
             )
         ):
             raise ValueError("conv_nd padding must be pairs of non-negative integers")
-        from ..tensor.conv_codegen import conv_nd_output_spatial
+        from .conv_codegen import conv_nd_output_spatial
         from .types import IndexSpace
 
         in_sp = tuple(idx.extent for idx in x_spec.indices[2:])

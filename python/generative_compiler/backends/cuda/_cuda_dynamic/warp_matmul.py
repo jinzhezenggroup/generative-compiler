@@ -11,13 +11,13 @@ import math
 import typing
 
 from ....ir.dynamic_symbolic import SymDim, _sym_product
-from ....tensor.static_support import (
+from ....opt.static_support import (
     SP_ONE as _SP_ONE,
 )
-from ....tensor.static_support import (
+from ....opt.static_support import (
     SP_ZERO as _SP_ZERO,
 )
-from ....tensor.static_support import (
+from ....opt.static_support import (
     AffineEntry,
     StaticSupport,
     analyze_plan_static_support,

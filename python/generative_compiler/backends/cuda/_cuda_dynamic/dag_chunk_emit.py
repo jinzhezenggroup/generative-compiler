@@ -12,7 +12,7 @@ import dataclasses
 import math
 import typing
 
-from ....tensor.graph_macro_tile import is_macro_tile_enabled
+from ....opt.graph_macro_tile import is_macro_tile_enabled
 from ..cuda_dag_schedule import (
     DagOp,
     prepare_coalesce_targets,

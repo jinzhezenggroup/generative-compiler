@@ -14,7 +14,8 @@ import typing
 from dataclasses import replace
 from fractions import Fraction
 
-from ...tensor.affine_passes import (
+from ...ir.transpose_lowering import coalesce_symbolic_transpose
+from ...opt.affine_passes import (
     AFFINE_BASELINE_POLICY,
     AffineProgramSchedule,
     AffineSchedulePolicy,
@@ -22,22 +23,21 @@ from ...tensor.affine_passes import (
     matrix_extents,
     plan_affine_schedule,
 )
-from ...tensor.affine_passes import (
+from ...opt.affine_passes import (
     affine_address as _address,
 )
-from ...tensor.affine_passes import (
+from ...opt.affine_passes import (
     affine_product as _product,
 )
-from ...tensor.affine_passes import (
+from ...opt.affine_passes import (
     decompose_linear_offset as _decompose_linear_offset,
 )
-from ...tensor.affine_passes import (
+from ...opt.affine_passes import (
     format_scaled_term as _format_scaled_term,
 )
-from ...tensor.affine_passes import (
+from ...opt.affine_passes import (
     sum_weighted_terms as _sum_weighted_terms,
 )
-from ...tensor.transpose_lowering import coalesce_symbolic_transpose
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping, Sequence

@@ -9,21 +9,39 @@ import importlib
 import typing
 
 from ...low_ir.emit_cpp import emit_cpp_kernel, emit_cpp_module
+from .cpu_emit import emit_cpu as emit_small_cpu_source
 from .cpu_resident_dynamic_emit import (
     emit_cpu_resident_dynamic_source,
     pack_cpu_resident_dynamic_bundle,
 )
 from .cpu_resident_emit import CpuResidentBundle
+from .native_dynamic_cpu import (
+    cpu_linalg_include_guard,
+    emit_cpu_function,
+    emit_cpu_node,
+    emit_independent_cpu,
+)
+from .scalar_cpp import emit_scalar_cpp, emit_scalar_cpp_statement
 
 if typing.TYPE_CHECKING:
-    from ...tensor.export import CpuCompileOptions
+    from ..export import CpuCompileOptions
+    from .cpu import NativeTensorProgram, emit_cpu
+
+_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "CpuCompileOptions": ("generative_compiler.backends.export", "CpuCompileOptions"),
+    "NativeTensorProgram": (
+        "generative_compiler.backends.cpu.cpu",
+        "NativeTensorProgram",
+    ),
+    "emit_cpu": ("generative_compiler.backends.cpu.cpu", "emit_cpu"),
+}
 
 
 def __getattr__(name: str) -> typing.Any:
-    if name == "CpuCompileOptions":
-        val = importlib.import_module(
-            "generative_compiler.tensor.export"
-        ).CpuCompileOptions
+    target = _LAZY_ATTRS.get(name)
+    if target is not None:
+        mod_name, attr = target
+        val = getattr(importlib.import_module(mod_name), attr)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -32,8 +50,17 @@ def __getattr__(name: str) -> typing.Any:
 __all__ = [
     "CpuCompileOptions",
     "CpuResidentBundle",
+    "NativeTensorProgram",
+    "cpu_linalg_include_guard",
     "emit_cpp_kernel",
     "emit_cpp_module",
+    "emit_cpu",
+    "emit_cpu_function",
+    "emit_cpu_node",
     "emit_cpu_resident_dynamic_source",
+    "emit_independent_cpu",
+    "emit_scalar_cpp",
+    "emit_scalar_cpp_statement",
+    "emit_small_cpu_source",
     "pack_cpu_resident_dynamic_bundle",
 ]

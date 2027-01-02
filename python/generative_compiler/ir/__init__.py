@@ -14,6 +14,12 @@ from __future__ import annotations
 import importlib
 import typing
 
+from .complex_lowering import (
+    combine_complex_outputs,
+    lower_complex_to_real,
+    split_complex_feeds,
+)
+from .conv_codegen import conv_nd_output_spatial
 from .dynamic_symbolic import (
     DynamicAxisSpec,
     SymDim,
@@ -92,6 +98,7 @@ from .ir import (
     where,
 )
 from .program import Program, hash_node, node_hashes, rebuild_program
+from .transpose_lowering import coalesce_symbolic_transpose, coalesce_transpose
 from .types import (
     MAX_ELEMENTS,
     SPACE_KINDS,
@@ -106,12 +113,22 @@ from .types import (
 )
 
 if typing.TYPE_CHECKING:
+    from .conv_codegen import conv_nd_numpy, conv_nd_transpose_numpy
     from .interpreter import Execution, evaluate_nodes, execute
+    from .prng import philox4x32_10_u32, philox_normal, philox_uniform
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Execution": ("generative_compiler.ir.interpreter", "Execution"),
+    "conv_nd_numpy": ("generative_compiler.ir.conv_codegen", "conv_nd_numpy"),
+    "conv_nd_transpose_numpy": (
+        "generative_compiler.ir.conv_codegen",
+        "conv_nd_transpose_numpy",
+    ),
     "evaluate_nodes": ("generative_compiler.ir.interpreter", "evaluate_nodes"),
     "execute": ("generative_compiler.ir.interpreter", "execute"),
+    "philox4x32_10_u32": ("generative_compiler.ir.prng", "philox4x32_10_u32"),
+    "philox_normal": ("generative_compiler.ir.prng", "philox_normal"),
+    "philox_uniform": ("generative_compiler.ir.prng", "philox_uniform"),
 }
 
 
@@ -145,6 +162,9 @@ __all__ = [
     "checked_shape",
     "checked_size",
     "cholesky",
+    "coalesce_symbolic_transpose",
+    "coalesce_transpose",
+    "combine_complex_outputs",
     "compare",
     "complex_compose",
     "concat",
@@ -152,7 +172,10 @@ __all__ = [
     "conjugate",
     "constant",
     "conv_nd",
+    "conv_nd_numpy",
+    "conv_nd_output_spatial",
     "conv_nd_transpose",
+    "conv_nd_transpose_numpy",
     "cos",
     "cubic_spline_1d",
     "divide",
@@ -181,8 +204,12 @@ __all__ = [
     "logical_and",
     "logical_not",
     "logical_or",
+    "lower_complex_to_real",
     "multiply",
     "node_hashes",
+    "philox4x32_10_u32",
+    "philox_normal",
+    "philox_uniform",
     "power",
     "prng_normal",
     "prng_uniform",
@@ -209,6 +236,7 @@ __all__ = [
     "solve",
     "spec_from_payload",
     "spec_to_payload",
+    "split_complex_feeds",
     "sqrt",
     "stop_gradient",
     "tanh",
