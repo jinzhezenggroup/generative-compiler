@@ -85,6 +85,7 @@ def emit_generic_fallback_step(state: StepEmitState, i: int, step: typing.Any) -
         and step.node.op != "reduce"
     )
     if can_row_decomp:
+        assert lead_sym_g is not None
         for d_chk in (i, *_collect_virtual_deps(plan, i)):
             st_chk = plan.steps[d_chk]
             for inp_p, ch_chk in enumerate(st_chk.inputs):
@@ -150,6 +151,7 @@ def emit_generic_fallback_step(state: StepEmitState, i: int, step: typing.Any) -
             and _leading_sym_axis(sym_shapes[i], lead_sym_g) is not None
         )
         if gen_chunk_ok:
+            assert lead_sym_g is not None
             for d_chk in (i, *_collect_virtual_deps(plan, i)):
                 st_chk = plan.steps[d_chk]
                 for ch_chk in st_chk.inputs:
@@ -1133,6 +1135,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 and _leading_sym_axis(sym_shapes[i], lead_sym_g) is not None
             )
             if gen_chunk_ok:
+                assert lead_sym_g is not None
                 for d_chk in (i, *_collect_virtual_deps(plan, i)):
                     st_chk = plan.steps[d_chk]
                     if st_chk.node.op == "reduce":

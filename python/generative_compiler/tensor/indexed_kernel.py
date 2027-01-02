@@ -885,6 +885,17 @@ inline int eval_{spec.name}_{precision}(
     return scalar_src + "\n" + kernel_src + "\n", sincos_count
 
 
+def _unique_precisions(
+    precisions: typing.Sequence[StencilPrecision],
+) -> tuple[StencilPrecision, ...]:
+    """Deduplicate precisions while preserving order and Literal typing."""
+    out: list[StencilPrecision] = []
+    for prec in precisions:
+        if prec not in out:
+            out.append(prec)
+    return tuple(out)
+
+
 def _validate_specs(
     specs: typing.Sequence[IndexedStencilSpec],
     precisions: typing.Sequence[StencilPrecision],
@@ -896,7 +907,7 @@ def _validate_specs(
         if s.name in seen_names:
             raise ValueError(f"Duplicate IndexedStencilSpec name: {s.name!r}")
         seen_names.add(s.name)
-    prec_tuple = tuple(dict.fromkeys(precisions))
+    prec_tuple = _unique_precisions(precisions)
     if not prec_tuple:
         raise ValueError("precisions must be non-empty")
     return tuple(differentiate_stencil_ir(s) for s in specs), prec_tuple
@@ -956,7 +967,7 @@ def emit_indexed_stencil_header(
     if not ns_parts or any(not _IDENT_RE.match(p) for p in ns_parts):
         raise ValueError(f"Invalid C++ namespace: {namespace!r}")
     diff_irs, prec_tuple = _validate_specs(specs, precisions)
-    host_prec_tuple = tuple(dict.fromkeys(host_precisions))
+    host_prec_tuple = _unique_precisions(host_precisions)
 
     ns_open = "\n".join(f"namespace {p} {{" for p in ns_parts)
     ns_close = "\n".join(f"}}  // namespace {p}" for p in reversed(ns_parts))
@@ -1044,7 +1055,7 @@ def compile_indexed_stencil_bundle(
     """AOT-compile sparse stencil specs into a standalone C-ABI shared library."""
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
-    prec_tuple = tuple(dict.fromkeys(precisions))
+    prec_tuple = _unique_precisions(precisions)
     src, diff_irs, n_sc = emit_indexed_stencil_source(
         specs,
         target=target,

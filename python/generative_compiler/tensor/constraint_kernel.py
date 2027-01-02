@@ -33,6 +33,17 @@ ConstraintPrecision = typing.Literal["fp64", "fp32_local_frame"]
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def _unique_precisions(
+    precisions: typing.Sequence[ConstraintPrecision],
+) -> tuple[ConstraintPrecision, ...]:
+    """Deduplicate precisions while preserving order and Literal typing."""
+    out: list[ConstraintPrecision] = []
+    for prec in precisions:
+        if prec not in out:
+            out.append(prec)
+    return tuple(out)
+
+
 def _validate_ident(name: str, label: str) -> str:
     if not _IDENT_RE.match(name):
         raise ValueError(f"Invalid {label}: {name!r}")
@@ -1076,7 +1087,7 @@ def emit_constraint_header(
 
     cuda_blocks: list[str] = []
     cpu_blocks: list[str] = []
-    for prec in dict.fromkeys(cfg.precisions):
+    for prec in _unique_precisions(cfg.precisions):
         cuda_blocks.append(
             _emit_rigid_triangle_pos(
                 prec=prec,
