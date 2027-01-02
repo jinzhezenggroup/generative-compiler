@@ -11,6 +11,29 @@ from __future__ import annotations
 import typing
 
 from ..cuda_plan import ALIGNMENT
+from ._dynk_common import (
+    emit_cp_async_2stage_loop,
+    emit_cp_async_b2_tile_loop,
+    emit_cp_async_single_tile_loop,
+    emit_dynk_cp_async_helper,
+    emit_dynk_type_helpers,
+    emit_narrow_final_epilogue,
+    emit_narrow_scalar_body,
+    emit_narrow_vec4_reduce,
+    emit_narrow_vec4_scalar_b_loop,
+    emit_narrow_vec4_setup,
+    emit_simt64_compute_tile,
+    emit_simt64_epilogue,
+    emit_simt64_load_tile_body,
+    emit_simt64_setup,
+    emit_simt64_thread_coords,
+    emit_split_k_bounds,
+    emit_wmma_compute_stage,
+    emit_wmma_epilogue,
+    emit_wmma_fragments,
+    emit_wmma_load_tile_body,
+    emit_wmma_setup,
+)
 from .dynk_dual_sum import (
     emit_dynk_gemm_tn_64x64_sum2,
     emit_dynk_gemm_tn_narrow_sum2,
@@ -24,6 +47,52 @@ from .low_ir_emitters import (
     emit_auto_csr_zero_init_via_low_ir,
 )
 from .run_grouped_mma import emit_run_grouped_simt_fp32_helpers
+
+
+def _emit_bcast_load_b4(
+    lowp_2_to_f2: str,
+    lowp_ty2: str,
+    *,
+    sm_row: str,
+    indent: str,
+) -> str:
+    """Emit coalesced 4-element B tile load into ``b_sm[sm_row][c4*4..+3]``."""
+    i = indent
+    return f"""{i}if constexpr (B_LOWP) {{
+{i}  const uint2 raw = __ldg(reinterpret_cast<const uint2*>(B_in) + b_idx4);
+{i}  const float2 lo = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.x));
+{i}  const float2 hi = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.y));
+{i}  b_sm[{sm_row}][c4 * 4 + 0] = lo.x;
+{i}  b_sm[{sm_row}][c4 * 4 + 1] = lo.y;
+{i}  b_sm[{sm_row}][c4 * 4 + 2] = hi.x;
+{i}  b_sm[{sm_row}][c4 * 4 + 3] = hi.y;
+{i}}} else {{
+{i}  const float4 bv = __ldg(reinterpret_cast<const float4*>(B_in) + b_idx4);
+{i}  b_sm[{sm_row}][c4 * 4 + 0] = bv.x;
+{i}  b_sm[{sm_row}][c4 * 4 + 1] = bv.y;
+{i}  b_sm[{sm_row}][c4 * 4 + 2] = bv.z;
+{i}  b_sm[{sm_row}][c4 * 4 + 3] = bv.w;
+{i}}}"""
+
+
+def _emit_bcast_fma_tile(k_var: str, k_bound: str, *, indent: str) -> str:
+    """Emit the 4x4 register-tiled FMA inner loop over ``a_sm`` and ``b_sm``."""
+    i = indent
+    return f"""#pragma unroll
+{i}for (int {k_var} = 0; {k_var} < {k_bound}; ++{k_var}) {{
+{i}  float ra[4], rb[4];
+#pragma unroll
+{i}  for (int i = 0; i < 4; ++i) ra[i] = a_sm[ty * 4 + i][{k_var}];
+#pragma unroll
+{i}  for (int j = 0; j < 4; ++j) rb[j] = b_sm[{k_var}][tx * 4 + j];
+#pragma unroll
+{i}  for (int i = 0; i < 4; ++i) {{
+#pragma unroll
+{i}    for (int j = 0; j < 4; ++j) {{
+{i}      acc[i][j] = fmaf(ra[i], rb[j], acc[i][j]);
+{i}    }}
+{i}  }}
+{i}}}"""
 
 
 def prepend_dynk_and_auto_csr_templates(
@@ -61,6 +130,14 @@ def prepend_dynk_and_auto_csr_templates(
     Returns ``(auto_csr_scratch_code, auto_csr_eval_code)`` for host prepare/eval assembly.
     """
     if uses_lowp_bcast_a_tiled_gemm:
+        load_b_small = _emit_bcast_load_b4(
+            lowp_2_to_f2, lowp_ty2, sm_row="kk", indent="      "
+        )
+        load_b_stream = _emit_bcast_load_b4(
+            lowp_2_to_f2, lowp_ty2, sm_row="kr", indent="            "
+        )
+        fma_small = _emit_bcast_fma_tile("kk", "K_DIM", indent="      ")
+        fma_stream = _emit_bcast_fma_tile("kr", "kBK", indent="        ")
         kernel_defs.insert(
             0,
             f"""
@@ -126,31 +203,17 @@ __global__ void __launch_bounds__(128, 4) {prefix}lowp_bcast_a_batched_gemm_tile
     }}
   }};
 
+  const int n_dim4 = N_DIM >> 2;
+  const int n0_4 = n0 >> 2;
   if constexpr (K_DIM <= 32) {{
     __shared__ float b_sm[K_DIM][65];
     __shared__ float a_sm[32][K_DIM + 1];
-    const int n_dim4 = N_DIM >> 2;
-    const int n0_4 = n0 >> 2;
     // Coalesced 128-bit load of B[b, 0..K_DIM-1, n0..n0+63] ONCE into SMEM.
     for (int g = tid; g < K_DIM * 16; g += 128) {{
       const int kk = g >> 4;
       const int c4 = g & 15;
       const int64_t b_idx4 = (b * K_DIM + kk) * n_dim4 + n0_4 + c4;
-      if constexpr (B_LOWP) {{
-        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(B_in) + b_idx4);
-        const float2 lo = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.x));
-        const float2 hi = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.y));
-        b_sm[kk][c4 * 4 + 0] = lo.x;
-        b_sm[kk][c4 * 4 + 1] = lo.y;
-        b_sm[kk][c4 * 4 + 2] = hi.x;
-        b_sm[kk][c4 * 4 + 3] = hi.y;
-      }} else {{
-        const float4 bv = __ldg(reinterpret_cast<const float4*>(B_in) + b_idx4);
-        b_sm[kk][c4 * 4 + 0] = bv.x;
-        b_sm[kk][c4 * 4 + 1] = bv.y;
-        b_sm[kk][c4 * 4 + 2] = bv.z;
-        b_sm[kk][c4 * 4 + 3] = bv.w;
-      }}
+{load_b_small}
     }}
     for (int m0 = 0; m0 < M_DIM; m0 += 32) {{
       for (int idx = tid; idx < 32 * K_DIM; idx += 128) {{
@@ -161,21 +224,7 @@ __global__ void __launch_bounds__(128, 4) {prefix}lowp_bcast_a_batched_gemm_tile
       }}
       __syncthreads();
       float acc[4][4] = {{}};
-#pragma unroll
-      for (int kk = 0; kk < K_DIM; ++kk) {{
-        float ra[4], rb[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) ra[i] = a_sm[ty * 4 + i][kk];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) rb[j] = b_sm[kk][tx * 4 + j];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {{
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {{
-            acc[i][j] = fmaf(ra[i], rb[j], acc[i][j]);
-          }}
-        }}
-      }}
+{fma_small}
       store_tile(m0, acc);
       __syncthreads();
     }}
@@ -183,8 +232,6 @@ __global__ void __launch_bounds__(128, 4) {prefix}lowp_bcast_a_batched_gemm_tile
     constexpr int kBK = 16;
     __shared__ float b_sm[kBK][65];
     __shared__ float a_sm[32][kBK + 1];
-    const int n_dim4 = N_DIM >> 2;
-    const int n0_4 = n0 >> 2;
     for (int m0 = 0; m0 < M_DIM; m0 += 32) {{
       float acc[4][4] = {{}};
       for (int k0 = 0; k0 < K_DIM; k0 += kBK) {{
@@ -195,21 +242,7 @@ __global__ void __launch_bounds__(128, 4) {prefix}lowp_bcast_a_batched_gemm_tile
           const int kk = k0 + kr;
           if (kk < K_DIM) {{
             const int64_t b_idx4 = (b * K_DIM + kk) * n_dim4 + n0_4 + c4;
-            if constexpr (B_LOWP) {{
-              const uint2 raw = __ldg(reinterpret_cast<const uint2*>(B_in) + b_idx4);
-              const float2 lo = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.x));
-              const float2 hi = {lowp_2_to_f2}(*reinterpret_cast<const {lowp_ty2}*>(&raw.y));
-              b_sm[kr][c4 * 4 + 0] = lo.x;
-              b_sm[kr][c4 * 4 + 1] = lo.y;
-              b_sm[kr][c4 * 4 + 2] = hi.x;
-              b_sm[kr][c4 * 4 + 3] = hi.y;
-            }} else {{
-              const float4 bv = __ldg(reinterpret_cast<const float4*>(B_in) + b_idx4);
-              b_sm[kr][c4 * 4 + 0] = bv.x;
-              b_sm[kr][c4 * 4 + 1] = bv.y;
-              b_sm[kr][c4 * 4 + 2] = bv.z;
-              b_sm[kr][c4 * 4 + 3] = bv.w;
-            }}
+{load_b_stream}
           }} else {{
             b_sm[kr][c4 * 4 + 0] = 0.0f;
             b_sm[kr][c4 * 4 + 1] = 0.0f;
@@ -226,21 +259,7 @@ __global__ void __launch_bounds__(128, 4) {prefix}lowp_bcast_a_batched_gemm_tile
           a_sm[mr][kr] = (mm < M_DIM && kk < K_DIM) ? load_a(mm, kk) : 0.0f;
         }}
         __syncthreads();
-#pragma unroll
-        for (int kr = 0; kr < kBK; ++kr) {{
-          float ra[4], rb[4];
-#pragma unroll
-          for (int i = 0; i < 4; ++i) ra[i] = a_sm[ty * 4 + i][kr];
-#pragma unroll
-          for (int j = 0; j < 4; ++j) rb[j] = b_sm[kr][tx * 4 + j];
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {{
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {{
-              acc[i][j] = fmaf(ra[i], rb[j], acc[i][j]);
-            }}
-          }}
-        }}
+{fma_stream}
         __syncthreads();
       }}
       store_tile(m0, acc);
@@ -287,6 +306,28 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
   const int col2 = tid - sub_b * kCols2;
   const int64_t b = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kBPerBlk) + static_cast<int64_t>(sub_b);
   if (sub_b >= kBPerBlk || b >= static_cast<int64_t>(B)) return;
+  auto store_c2 = [&](int m_row, float acc0, float acc1) {{
+    float v0 = alpha * acc0;
+    float v1 = alpha * acc1;
+    const int64_t c_idx2 = (b * M_DIM + m_row) * kCols2 + col2;
+    if constexpr (OUT_LOWP) {{
+      {lowp_ty2}* c_lp2 = reinterpret_cast<{lowp_ty2}*>(C_out);
+      if constexpr (BETA1) {{
+        const float2 prev = {lowp_2_to_f2}(c_lp2[c_idx2]);
+        v0 += prev.x;
+        v1 += prev.y;
+      }}
+      c_lp2[c_idx2] = {lowp_f2_to_2}(make_float2(v0, v1));
+    }} else {{
+      float2* c_f2 = reinterpret_cast<float2*>(C_out);
+      if constexpr (BETA1) {{
+        const float2 prev = c_f2[c_idx2];
+        v0 += prev.x;
+        v1 += prev.y;
+      }}
+      c_f2[c_idx2] = make_float2(v0, v1);
+    }}
+  }};
   if constexpr (B_LOWP && K_DIM <= 32) {{
     // Vectorized 2-column lowp2 loads (1 reg/k) with compile-time unrolled K
     // indexing so b_reg16 stays 100% in hardware registers (zero local spill).
@@ -308,26 +349,7 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
           acc1 = fmaf(av, bv.y, acc1);
         }}
       }}
-      float v0 = alpha * acc0;
-      float v1 = alpha * acc1;
-      const int64_t c_idx2 = (b * M_DIM + m) * kCols2 + col2;
-      if constexpr (OUT_LOWP) {{
-        {lowp_ty2}* c_lp2 = reinterpret_cast<{lowp_ty2}*>(C_out);
-        if constexpr (BETA1) {{
-          const float2 prev = {lowp_2_to_f2}(c_lp2[c_idx2]);
-          v0 += prev.x;
-          v1 += prev.y;
-        }}
-        c_lp2[c_idx2] = {lowp_f2_to_2}(make_float2(v0, v1));
-      }} else {{
-        float2* c_f2 = reinterpret_cast<float2*>(C_out);
-        if constexpr (BETA1) {{
-          const float2 prev = c_f2[c_idx2];
-          v0 += prev.x;
-          v1 += prev.y;
-        }}
-        c_f2[c_idx2] = make_float2(v0, v1);
-      }}
+      store_c2(m, acc0, acc1);
     }}
   }} else if constexpr (!B_LOWP && K_DIM <= 16) {{
     float2 b_reg[K_DIM];
@@ -347,26 +369,7 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
           acc1 = fmaf(av, b_reg[k].y, acc1);
         }}
       }}
-      float v0 = alpha * acc0;
-      float v1 = alpha * acc1;
-      const int64_t c_idx2 = (b * M_DIM + m) * kCols2 + col2;
-      if constexpr (OUT_LOWP) {{
-        {lowp_ty2}* c_lp2 = reinterpret_cast<{lowp_ty2}*>(C_out);
-        if constexpr (BETA1) {{
-          const float2 prev = {lowp_2_to_f2}(c_lp2[c_idx2]);
-          v0 += prev.x;
-          v1 += prev.y;
-        }}
-        c_lp2[c_idx2] = {lowp_f2_to_2}(make_float2(v0, v1));
-      }} else {{
-        float2* c_f2 = reinterpret_cast<float2*>(C_out);
-        if constexpr (BETA1) {{
-          const float2 prev = c_f2[c_idx2];
-          v0 += prev.x;
-          v1 += prev.y;
-        }}
-        c_f2[c_idx2] = make_float2(v0, v1);
-      }}
+      store_c2(m, acc0, acc1);
     }}
   }} else {{
     // Zero-spill M-tiled streaming-K path for wide/tall sparse broadcast-A
@@ -410,26 +413,7 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
         }}
       }}
       for (int mi = 0; mi < m_lim; ++mi) {{
-        float v0 = alpha * acc0[mi];
-        float v1 = alpha * acc1[mi];
-        const int64_t c_idx2 = (b * M_DIM + (m0 + mi)) * kCols2 + col2;
-        if constexpr (OUT_LOWP) {{
-          {lowp_ty2}* c_lp2 = reinterpret_cast<{lowp_ty2}*>(C_out);
-          if constexpr (BETA1) {{
-            const float2 prev = {lowp_2_to_f2}(c_lp2[c_idx2]);
-            v0 += prev.x;
-            v1 += prev.y;
-          }}
-          c_lp2[c_idx2] = {lowp_f2_to_2}(make_float2(v0, v1));
-        }} else {{
-          float2* c_f2 = reinterpret_cast<float2*>(C_out);
-          if constexpr (BETA1) {{
-            const float2 prev = c_f2[c_idx2];
-            v0 += prev.x;
-            v1 += prev.y;
-          }}
-          c_f2[c_idx2] = make_float2(v0, v1);
-        }}
+        store_c2(m0 + mi, acc0[mi], acc1[mi]);
       }}
     }}
   }}
@@ -447,6 +431,60 @@ __global__ void __launch_bounds__(256) {prefix}lowp_bcast_a_batched_gemm(
         )
 
     if uses_dynk_gemm_tn_wmma:
+        async_a = emit_cp_async_single_tile_loop(
+            prefix,
+            smem="sA_s",
+            ptr="Ab",
+            groups="kAgroups8",
+            cols="kAcols8",
+            vec_shift=3,
+            stride="kSA",
+            offset0="m0",
+            dim_expr="M",
+            kk_expr="kk_s",
+        )
+        async_b = emit_cp_async_single_tile_loop(
+            prefix,
+            smem="sB_s",
+            ptr="Bb",
+            groups="kBgroups8",
+            cols="kBcols8",
+            vec_shift=3,
+            stride="kSB",
+            offset0="n0",
+            dim_expr="N",
+            kk_expr="kk_s",
+        )
+        load_a = emit_wmma_load_tile_body(
+            prefix,
+            smem="sA",
+            ptr="Ab",
+            groups8="kAgroups8",
+            cols8="kAcols8",
+            stride="kSA",
+            offset0="m0",
+            dim_expr="M",
+            kk_expr="kk",
+            v8_expr="a_vec8",
+            v4_expr="a_vec4",
+            same_ty_cond="sizeof(TA) == sizeof(T_WMMA)",
+            indent="      ",
+        )
+        load_b = emit_wmma_load_tile_body(
+            prefix,
+            smem="sB",
+            ptr="Bb",
+            groups8="kBgroups8",
+            cols8="kBcols8",
+            stride="kSB",
+            offset0="n0",
+            dim_expr="N",
+            kk_expr="kk",
+            v8_expr="b_vec8",
+            v4_expr="b_vec4",
+            same_ty_cond="sizeof(TB) == sizeof(T_WMMA)",
+            indent="      ",
+        )
         kernel_defs.insert(
             0,
             f"""
@@ -458,24 +496,8 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
     float* __restrict__ C,
     int ldc, int split_k, int write_direct) {{
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  constexpr int kM_T = BM / 16;
-  constexpr int kN_T = BN / 16;
-  constexpr int kMN_T = kM_T * kN_T;
-  constexpr int kWKSplit = (kMN_T <= 8) ? (8 / kMN_T) : 1;
-  constexpr int kBK = (kMN_T == 1) ? 128 : ((kMN_T == 16 || BN == 128) ? 32 : 64);
-  constexpr int kSA = BM + 8;
-  constexpr int kSB = BN + 8;
-  constexpr int kTileElems = BM * BN;
-  constexpr int kStageElems = kBK * (kSA + kSB);
-  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof(T_WMMA);
-  constexpr size_t kSmemC = static_cast<size_t>(kWKSplit * kTileElems) * sizeof(float);
-  alignas(16) __shared__ uint4 sm_buf[((kSmemAB > kSmemC ? kSmemAB : kSmemC) + 15) / 16];
-  T_WMMA* sm_base = reinterpret_cast<T_WMMA*>(sm_buf);
-  const int b_idx = static_cast<int>(blockIdx.z) / split_k;
-  const int sk_idx = static_cast<int>(blockIdx.z) - b_idx * split_k;
-  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
-  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
-  if (k_start >= k_end) return;
+{emit_wmma_setup(t_wmma="T_WMMA", bm_expr="BM", bn_expr="BN")}
+{emit_split_k_bounds(batched=True)}
   const TA* __restrict__ Ab = A + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(M);
   const TB* __restrict__ Bb = B + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(N);
   float* __restrict__ Cb = C + static_cast<int64_t>(b_idx) * static_cast<int64_t>(M) * static_cast<int64_t>(ldc);
@@ -487,45 +509,13 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
   const bool b_vec8 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & 15u) == 0u);
   const bool a_vec4 = ((M & 3) == 0) && ((reinterpret_cast<uintptr_t>(Ab) & (sizeof(TA) * 4u - 1u)) == 0u);
   const bool b_vec4 = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & (sizeof(TB) * 4u - 1u)) == 0u);
-  const T_WMMA zval = {prefix}dynk_zero<T_WMMA>();
-  nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, T_WMMA, nvcuda::wmma::col_major> fa;
-  nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, T_WMMA, nvcuda::wmma::row_major> fb;
-  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc0;
-  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc1;
-  nvcuda::wmma::fill_fragment(fc0, 0.0f);
-  if constexpr (kMN_T == 16) nvcuda::wmma::fill_fragment(fc1, 0.0f);
+{emit_wmma_fragments(prefix, "T_WMMA")}
   constexpr int kAgroups8 = kBK * (BM >> 3);
   constexpr int kBgroups8 = kBK * (BN >> 3);
   constexpr int kAcols8 = BM >> 3;
   constexpr int kBcols8 = BN >> 3;
-  auto compute_stage = [&](const T_WMMA* sA_c, const T_WMMA* sB_c) {{
-    if constexpr (kMN_T <= 8) {{
-      const int kh = warp_id / kMN_T;
-      const int tile_id = warp_id - kh * kMN_T;
-      const int wm = (tile_id / kN_T) * 16;
-      const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
-      constexpr int kKPerWarp = kBK / kWKSplit;
-      const int k_base = kh * kKPerWarp;
-#pragma unroll
-      for (int ks = 0; ks < kKPerWarp; ks += 16) {{
-        nvcuda::wmma::load_matrix_sync(fa, sA_c + (k_base + ks) * kSA + wm, kSA);
-        nvcuda::wmma::load_matrix_sync(fb, sB_c + (k_base + ks) * kSB + wn, kSB);
-        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
-      }}
-    }} else {{
-      constexpr int kNPairs = kN_T / 2;
-      const int wm = (warp_id / kNPairs) * 16;
-      const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
-#pragma unroll
-      for (int ks = 0; ks < 32; ks += 16) {{
-        nvcuda::wmma::load_matrix_sync(fa, sA_c + ks * kSA + wm, kSA);
-        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn, kSB);
-        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
-        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn + 16, kSB);
-        nvcuda::wmma::mma_sync(fc1, fa, fb, fc1);
-      }}
-    }}
-  }};
+{emit_wmma_compute_stage("T_WMMA")}
+  bool ran_async = false;
   if constexpr (sizeof(TA) == sizeof(T_WMMA) && sizeof(TB) == sizeof(T_WMMA)) {{
     if (a_vec8 && b_vec8) {{
       // 2-stage cp.async.cg double-buffered pipeline: bypasses register file for
@@ -534,196 +524,85 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma(
       auto issue_async_stage = [&](int stage, int64_t kk_s) {{
         T_WMMA* sA_s = sm_base + stage * kStageElems;
         T_WMMA* sB_s = sA_s + kBK * kSA;
-#pragma unroll
-        for (int g = tid; g < kAgroups8; g += 256) {{
-          const int r = g / kAcols8;
-          const int c8 = (g - r * kAcols8) << 3;
-          const int64_t kc = kk_s + r;
-          const bool ok = (kc < k_end) && (m0 + c8 + 7 < M);
-          const void* gp = ok ? static_cast<const void*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8) : static_cast<const void*>(Ab);
-          {prefix}dynk_cp_async_cg_16(sA_s + r * kSA + c8, gp, ok);
-        }}
-#pragma unroll
-        for (int g = tid; g < kBgroups8; g += 256) {{
-          const int r = g / kBcols8;
-          const int c8 = (g - r * kBcols8) << 3;
-          const int64_t kc = kk_s + r;
-          const bool ok = (kc < k_end) && (n0 + c8 + 7 < N);
-          const void* gp = ok ? static_cast<const void*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8) : static_cast<const void*>(Bb);
-          {prefix}dynk_cp_async_cg_16(sB_s + r * kSB + c8, gp, ok);
-        }}
+{async_a}
+{async_b}
         asm volatile("cp.async.commit_group;\\n");
       }};
-      const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
-      issue_async_stage(0, k_start);
-      asm volatile("cp.async.wait_group 0;\\n");
-      __syncthreads();
-      for (int64_t it = 0; it < n_iters; ++it) {{
-        const int cur = static_cast<int>(it & 1LL);
-        const int nxt = cur ^ 1;
-        if (it + 1 < n_iters) {{
-          issue_async_stage(nxt, k_start + (it + 1) * static_cast<int64_t>(kBK));
-        }}
-        const T_WMMA* sA_c = sm_base + cur * kStageElems;
-        const T_WMMA* sB_c = sA_c + kBK * kSA;
-        compute_stage(sA_c, sB_c);
-        if (it + 1 < n_iters) {{
-          asm volatile("cp.async.wait_group 0;\\n");
-          __syncthreads();
-        }}
-      }}
-      __syncthreads();
-    }} else {{
-      T_WMMA* sA = sm_base;
-      T_WMMA* sB = sA + kBK * kSA;
-      for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-        for (int g = tid; g < kAgroups8; g += 256) {{
-          const int r = g / kAcols8;
-          const int c8 = (g - r * kAcols8) << 3;
-          const int64_t kc = kk + r;
-          if (kc < k_end && a_vec8 && (m0 + c8 + 7 < M)) {{
-            *reinterpret_cast<uint4*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint4*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
-          }} else if (kc < k_end && a_vec4 && (m0 + c8 + 7 < M)) {{
-            *reinterpret_cast<uint2*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
-            *reinterpret_cast<uint2*>(sA + r * kSA + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + 4));
-          }} else {{
-#pragma unroll
-            for (int q = 0; q < 8; ++q) {{
-              sA[r * kSA + c8 + q] = (kc < k_end && m0 + c8 + q < M) ? reinterpret_cast<const T_WMMA*>(Ab)[kc * static_cast<int64_t>(M) + m0 + c8 + q] : zval;
-            }}
-          }}
-        }}
-        for (int g = tid; g < kBgroups8; g += 256) {{
-          const int r = g / kBcols8;
-          const int c8 = (g - r * kBcols8) << 3;
-          const int64_t kc = kk + r;
-          if (kc < k_end && b_vec8 && (n0 + c8 + 7 < N)) {{
-            *reinterpret_cast<uint4*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint4*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
-          }} else if (kc < k_end && b_vec4 && (n0 + c8 + 7 < N)) {{
-            *reinterpret_cast<uint2*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
-            *reinterpret_cast<uint2*>(sB + r * kSB + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + 4));
-          }} else {{
-#pragma unroll
-            for (int q = 0; q < 8; ++q) {{
-              sB[r * kSB + c8 + q] = (kc < k_end && n0 + c8 + q < N) ? reinterpret_cast<const T_WMMA*>(Bb)[kc * static_cast<int64_t>(N) + n0 + c8 + q] : zval;
-            }}
-          }}
-        }}
-        __syncthreads();
-        compute_stage(sA, sB);
-        __syncthreads();
-      }}
+{emit_cp_async_2stage_loop(elem_ty="T_WMMA", compute_call="compute_stage(sA_c, sB_c)")}
+      ran_async = true;
     }}
-  }} else {{
+  }}
+  if (!ran_async) {{
     T_WMMA* sA = sm_base;
     T_WMMA* sB = sA + kBK * kSA;
     for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-      for (int g = tid; g < kAgroups8; g += 256) {{
-        const int r = g / kAcols8;
-        const int c8 = (g - r * kAcols8) << 3;
-        const int64_t kc = kk + r;
-        if constexpr (sizeof(TA) == sizeof(T_WMMA)) {{
-          if (kc < k_end && a_vec8 && (m0 + c8 + 7 < M)) {{
-            *reinterpret_cast<uint4*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint4*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
-          }} else if (kc < k_end && a_vec4 && (m0 + c8 + 7 < M)) {{
-            *reinterpret_cast<uint2*>(sA + r * kSA + c8) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8));
-            *reinterpret_cast<uint2*>(sA + r * kSA + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + 4));
-          }} else {{
-#pragma unroll
-            for (int q = 0; q < 8; ++q) {{
-              sA[r * kSA + c8 + q] = (kc < k_end && m0 + c8 + q < M) ? reinterpret_cast<const T_WMMA*>(Ab)[kc * static_cast<int64_t>(M) + m0 + c8 + q] : zval;
-            }}
-          }}
-        }} else {{
-          if (kc < k_end && a_vec4 && (m0 + c8 + 7 < M)) {{
-            float v0[4], v1[4];
-            {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + c8, v0);
-            {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + 4, v1);
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {{
-              sA[r * kSA + c8 + q] = {prefix}dynk_from_f32<T_WMMA>(v0[q]);
-              sA[r * kSA + c8 + 4 + q] = {prefix}dynk_from_f32<T_WMMA>(v1[q]);
-            }}
-          }} else {{
-#pragma unroll
-            for (int q = 0; q < 8; ++q) {{
-              sA[r * kSA + c8 + q] = (kc < k_end && m0 + c8 + q < M) ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + c8 + q))) : zval;
-            }}
-          }}
-        }}
-      }}
-      for (int g = tid; g < kBgroups8; g += 256) {{
-        const int r = g / kBcols8;
-        const int c8 = (g - r * kBcols8) << 3;
-        const int64_t kc = kk + r;
-        if constexpr (sizeof(TB) == sizeof(T_WMMA)) {{
-          if (kc < k_end && b_vec8 && (n0 + c8 + 7 < N)) {{
-            *reinterpret_cast<uint4*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint4*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
-          }} else if (kc < k_end && b_vec4 && (n0 + c8 + 7 < N)) {{
-            *reinterpret_cast<uint2*>(sB + r * kSB + c8) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8));
-            *reinterpret_cast<uint2*>(sB + r * kSB + c8 + 4) = __ldg(reinterpret_cast<const uint2*>(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + 4));
-          }} else {{
-#pragma unroll
-            for (int q = 0; q < 8; ++q) {{
-              sB[r * kSB + c8 + q] = (kc < k_end && n0 + c8 + q < N) ? reinterpret_cast<const T_WMMA*>(Bb)[kc * static_cast<int64_t>(N) + n0 + c8 + q] : zval;
-            }}
-          }}
-        }} else {{
-          if (kc < k_end && b_vec4 && (n0 + c8 + 7 < N)) {{
-            float v0[4], v1[4];
-            {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + c8, v0);
-            {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + 4, v1);
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {{
-              sB[r * kSB + c8 + q] = {prefix}dynk_from_f32<T_WMMA>(v0[q]);
-              sB[r * kSB + c8 + 4 + q] = {prefix}dynk_from_f32<T_WMMA>(v1[q]);
-            }}
-          }} else {{
-#pragma unroll
-            for (int q = 0; q < 8; ++q) {{
-              sB[r * kSB + c8 + q] = (kc < k_end && n0 + c8 + q < N) ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + c8 + q))) : zval;
-            }}
-          }}
-        }}
-      }}
+{load_a}
+{load_b}
       __syncthreads();
       compute_stage(sA, sB);
       __syncthreads();
     }}
   }}
-  float* sm_c = reinterpret_cast<float*>(sm_buf);
-  if constexpr (kMN_T <= 8) {{
-    const int kh = warp_id / kMN_T;
-    const int tile_id = warp_id - kh * kMN_T;
-    const int wm = (tile_id / kN_T) * 16;
-    const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
-    nvcuda::wmma::store_matrix_sync(sm_c + kh * kTileElems + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
-  }} else {{
-    constexpr int kNPairs = kN_T / 2;
-    const int wm = (warp_id / kNPairs) * 16;
-    const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
-    nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
-    nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn + 16, fc1, BN, nvcuda::wmma::mem_row_major);
-  }}
-  __syncthreads();
-  for (int e = tid; e < kTileElems; e += 256) {{
-    const int r = m0 + (e / BN);
-    const int c = n0 + (e - (e / BN) * BN);
-    if (r < M && c < N) {{
-      float sum = sm_c[e];
-#pragma unroll
-      for (int kh = 1; kh < kWKSplit; ++kh) sum += sm_c[kh * kTileElems + e];
-      const float v = alpha * sum;
-      if (write_direct) Cb[r * ldc + c] = v;
-      else atomicAdd(Cb + r * ldc + c, v);
-    }}
-  }}
+{emit_wmma_epilogue(bn_expr="BN", m_expr="M", n_expr="N", c0_expr="Cb")}
 #endif
 }}
 """,
         )
 
     if uses_dynk_gemm_tn_64:
+        async_a = emit_cp_async_single_tile_loop(
+            prefix,
+            smem="sA_s",
+            ptr="Ab",
+            groups="kAGrps",
+            cols="BM >> 2",
+            vec_shift=2,
+            stride="kSA",
+            offset0="m0",
+            dim_expr="M",
+            kk_expr="kk_s",
+        )
+        async_b = emit_cp_async_single_tile_loop(
+            prefix,
+            smem="sB_s",
+            ptr="Bb",
+            groups="kBGrps",
+            cols="16",
+            vec_shift=2,
+            stride="kSB",
+            offset0="n0",
+            dim_expr="N",
+            kk_expr="kk_s",
+            pow2_cols_shift=4,
+        )
+        load_a = emit_simt64_load_tile_body(
+            prefix,
+            smem="sA",
+            ptr="Ab",
+            groups="kAGrps",
+            cols4="BM >> 2",
+            stride="kSA",
+            offset0="m0",
+            dim_expr="M",
+            kk_expr="kk",
+            v4_expr="a_vec4",
+            indent="      ",
+        )
+        load_b = emit_simt64_load_tile_body(
+            prefix,
+            smem="sB",
+            ptr="Bb",
+            groups="kBGrps",
+            cols4="16",
+            stride="kSB",
+            offset0="n0",
+            dim_expr="N",
+            kk_expr="kk",
+            v4_expr="b_vec4",
+            pow2_cols_shift=4,
+            unroll_outer=True,
+            indent="      ",
+        )
         kernel_defs.insert(
             0,
             f"""
@@ -734,48 +613,22 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64(
     const TB* __restrict__ B,
     float* __restrict__ C,
     int ldc, int split_k, int write_direct) {{
-  constexpr int kKSplit = 64 / BM;
-  constexpr int kBK = 32;
-  constexpr int kKPerGrp = kBK / kKSplit;
-  constexpr int kSA = BM + 4;
-  constexpr int kSB = 68;
-  constexpr int kStageElems = kBK * (kSA + kSB);
-  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof(float);
-  constexpr size_t kSmemRed = static_cast<size_t>((kKSplit > 1) ? (kKSplit * BM * 64) : 1) * sizeof(float);
-  alignas(16) __shared__ float4 sm_buf[((kSmemAB > kSmemRed ? kSmemAB : kSmemRed) + 15) / 16];
-  float* sm_base = reinterpret_cast<float*>(sm_buf);
-  const int b_idx = static_cast<int>(blockIdx.z) / split_k;
-  const int sk_idx = static_cast<int>(blockIdx.z) - b_idx * split_k;
-  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
-  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
-  if (k_start >= k_end) return;
+{emit_simt64_setup(bm_expr="BM")}
+{emit_split_k_bounds(batched=True)}
   const TA* __restrict__ Ab = A + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(M);
   const TB* __restrict__ Bb = B + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(N);
   float* __restrict__ Cb = C + static_cast<int64_t>(b_idx) * static_cast<int64_t>(M) * static_cast<int64_t>(ldc);
   const int m0 = static_cast<int>(blockIdx.y) * BM;
   const int n0 = static_cast<int>(blockIdx.x) * 64;
-  const int tid = threadIdx.x;
-  const int grp = (kKSplit == 1) ? 0 : (tid / (BM * 4));
-  const int ltid = (kKSplit == 1) ? tid : (tid - grp * (BM * 4));
-  const int ty = ltid >> 4;
-  const int tx = ltid & 15;
+{emit_simt64_thread_coords(bm_expr="BM")}
   const bool a_vec4 = ((M & 3) == 0) && ((reinterpret_cast<uintptr_t>(Ab) & (sizeof(TA) * 4u - 1u)) == 0u);
   const bool b_vec4 = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & (sizeof(TB) * 4u - 1u)) == 0u);
   constexpr int kAGrps = kBK * (BM >> 2);
   constexpr int kBGrps = kBK * 16;
   float acc[4][4] = {{{{0.0f}}}};
   const int k_lo = grp * kKPerGrp;
-  auto compute_tile = [&](const float* sA_c, const float* sB_c) {{
-#pragma unroll
-    for (int k = 0; k < kKPerGrp; ++k) {{
-      const float4 va = *reinterpret_cast<const float4*>(sA_c + (k_lo + k) * kSA + ty * 4);
-      const float4 vb = *reinterpret_cast<const float4*>(sB_c + (k_lo + k) * kSB + tx * 4);
-      acc[0][0] = fmaf(va.x, vb.x, acc[0][0]); acc[0][1] = fmaf(va.x, vb.y, acc[0][1]); acc[0][2] = fmaf(va.x, vb.z, acc[0][2]); acc[0][3] = fmaf(va.x, vb.w, acc[0][3]);
-      acc[1][0] = fmaf(va.y, vb.x, acc[1][0]); acc[1][1] = fmaf(va.y, vb.y, acc[1][1]); acc[1][2] = fmaf(va.y, vb.z, acc[1][2]); acc[1][3] = fmaf(va.y, vb.w, acc[1][3]);
-      acc[2][0] = fmaf(va.z, vb.x, acc[2][0]); acc[2][1] = fmaf(va.z, vb.y, acc[2][1]); acc[2][2] = fmaf(va.z, vb.z, acc[2][2]); acc[2][3] = fmaf(va.z, vb.w, acc[2][3]);
-      acc[3][0] = fmaf(va.w, vb.x, acc[3][0]); acc[3][1] = fmaf(va.w, vb.y, acc[3][1]); acc[3][2] = fmaf(va.w, vb.z, acc[3][2]); acc[3][3] = fmaf(va.w, vb.w, acc[3][3]);
-    }}
-  }};
+{emit_simt64_compute_tile()}
+  bool ran_async = false;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   if constexpr (sizeof(TA) == 4 && sizeof(TB) == 4) {{
     if (a_vec4 && b_vec4) {{
@@ -784,180 +637,58 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64(
       auto issue_async_stage = [&](int stage, int64_t kk_s) {{
         float* sA_s = sm_base + stage * kStageElems;
         float* sB_s = sA_s + kBK * kSA;
-#pragma unroll
-        for (int g = tid; g < kAGrps; g += 256) {{
-          const int lr = g / (BM >> 2);
-          const int lc4 = (g - lr * (BM >> 2)) << 2;
-          const int64_t kc = kk_s + lr;
-          const bool ok = (kc < k_end) && (m0 + lc4 + 3 < M);
-          const void* gp = ok ? static_cast<const void*>(Ab + kc * static_cast<int64_t>(M) + m0 + lc4) : static_cast<const void*>(Ab);
-          {prefix}dynk_cp_async_cg_16(sA_s + lr * kSA + lc4, gp, ok);
-        }}
-#pragma unroll
-        for (int g = tid; g < kBGrps; g += 256) {{
-          const int lr = g >> 4;
-          const int lc4 = (g & 15) << 2;
-          const int64_t kc = kk_s + lr;
-          const bool ok = (kc < k_end) && (n0 + lc4 + 3 < N);
-          const void* gp = ok ? static_cast<const void*>(Bb + kc * static_cast<int64_t>(N) + n0 + lc4) : static_cast<const void*>(Bb);
-          {prefix}dynk_cp_async_cg_16(sB_s + lr * kSB + lc4, gp, ok);
-        }}
+{async_a}
+{async_b}
         asm volatile("cp.async.commit_group;\\n");
       }};
-      const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
-      issue_async_stage(0, k_start);
-      asm volatile("cp.async.wait_group 0;\\n");
-      __syncthreads();
-      for (int64_t it = 0; it < n_iters; ++it) {{
-        const int cur = static_cast<int>(it & 1LL);
-        const int nxt = cur ^ 1;
-        if (it + 1 < n_iters) {{
-          issue_async_stage(nxt, k_start + (it + 1) * static_cast<int64_t>(kBK));
-        }}
-        const float* sA_c = sm_base + cur * kStageElems;
-        const float* sB_c = sA_c + kBK * kSA;
-        compute_tile(sA_c, sB_c);
-        if (it + 1 < n_iters) {{
-          asm volatile("cp.async.wait_group 0;\\n");
-          __syncthreads();
-        }}
-      }}
-      if constexpr (kKSplit > 1) __syncthreads();
-    }} else {{
-      float* sA = sm_base;
-      float* sB = sA + kBK * kSA;
-      for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-        for (int g = tid; g < kAGrps; g += 256) {{
-          const int lr = g / (BM >> 2);
-          const int lc4 = (g - lr * (BM >> 2)) << 2;
-          const int64_t kc = kk + lr;
-          float va[4];
-          if (kc < k_end && a_vec4 && (m0 + lc4 + 3 < M)) {{
-            {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + lc4, va);
-          }} else {{
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {{
-              va[c] = (kc < k_end && m0 + lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + lc4 + c)) : 0.0f;
-            }}
-          }}
-          *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
-        }}
-#pragma unroll
-        for (int g = tid; g < kBGrps; g += 256) {{
-          const int lr = g >> 4;
-          const int lc4 = (g & 15) << 2;
-          const int64_t kc = kk + lr;
-          float vb[4];
-          if (kc < k_end && b_vec4 && (n0 + lc4 + 3 < N)) {{
-            {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + lc4, vb);
-          }} else {{
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {{
-              vb[c] = (kc < k_end && n0 + lc4 + c < N) ? {prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + lc4 + c)) : 0.0f;
-            }}
-          }}
-          *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
-        }}
-        __syncthreads();
-        compute_tile(sA, sB);
-        __syncthreads();
-      }}
+{emit_cp_async_2stage_loop(elem_ty="float", compute_call="compute_tile(sA_c, sB_c)", post_sync="if constexpr (kKSplit > 1) __syncthreads();")}
+      ran_async = true;
     }}
-  }} else
+  }}
 #endif
-  {{
+  if (!ran_async) {{
     float* sA = sm_base;
     float* sB = sA + kBK * kSA;
     for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-      for (int g = tid; g < kAGrps; g += 256) {{
-        const int lr = g / (BM >> 2);
-        const int lc4 = (g - lr * (BM >> 2)) << 2;
-        const int64_t kc = kk + lr;
-        float va[4];
-        if (kc < k_end && a_vec4 && (m0 + lc4 + 3 < M)) {{
-          {prefix}dynk_load4(Ab + kc * static_cast<int64_t>(M) + m0 + lc4, va);
-        }} else {{
-#pragma unroll
-          for (int c = 0; c < 4; ++c) {{
-            va[c] = (kc < k_end && m0 + lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(Ab + kc * static_cast<int64_t>(M) + m0 + lc4 + c)) : 0.0f;
-          }}
-        }}
-        *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
-      }}
-#pragma unroll
-      for (int g = tid; g < kBGrps; g += 256) {{
-        const int lr = g >> 4;
-        const int lc4 = (g & 15) << 2;
-        const int64_t kc = kk + lr;
-        float vb[4];
-        if (kc < k_end && b_vec4 && (n0 + lc4 + 3 < N)) {{
-          {prefix}dynk_load4(Bb + kc * static_cast<int64_t>(N) + n0 + lc4, vb);
-        }} else {{
-#pragma unroll
-          for (int c = 0; c < 4; ++c) {{
-            vb[c] = (kc < k_end && n0 + lc4 + c < N) ? {prefix}dynk_to_f32(__ldg(Bb + kc * static_cast<int64_t>(N) + n0 + lc4 + c)) : 0.0f;
-          }}
-        }}
-        *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
-      }}
+{load_a}
+{load_b}
       __syncthreads();
       compute_tile(sA, sB);
       __syncthreads();
     }}
   }}
-  if constexpr (kKSplit == 1) {{
-    if (write_direct) {{
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {{
-        const int r = m0 + ty * 4 + i;
-        if (r < M) {{
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {{
-            const int c = n0 + tx * 4 + j;
-            if (c < N) Cb[r * ldc + c] = alpha * acc[i][j];
-          }}
-        }}
-      }}
-    }} else {{
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {{
-        const int r = m0 + ty * 4 + i;
-        if (r < M) {{
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {{
-            const int c = n0 + tx * 4 + j;
-            if (c < N) atomicAdd(Cb + r * ldc + c, alpha * acc[i][j]);
-          }}
-        }}
-      }}
-    }}
-  }} else {{
-    float* sm_r = reinterpret_cast<float*>(sm_buf);
-    constexpr int kTileElems = BM * 64;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {{
-      *reinterpret_cast<float4*>(sm_r + grp * kTileElems + (ty * 4 + i) * 64 + tx * 4) =
-          make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-    }}
-    __syncthreads();
-    for (int e = tid; e < kTileElems; e += 256) {{
-      const int r = m0 + (e >> 6);
-      const int c = n0 + (e & 63);
-      if (r < M && c < N) {{
-        float sum = sm_r[e];
-#pragma unroll
-        for (int g = 1; g < kKSplit; ++g) sum += sm_r[g * kTileElems + e];
-        const float v = alpha * sum;
-        if (write_direct) Cb[r * ldc + c] = v;
-        else atomicAdd(Cb + r * ldc + c, v);
-      }}
-    }}
-  }}
+{emit_simt64_epilogue(bm_expr="BM", m_expr="M", n_expr="N", c0_expr="Cb")}
 }}
 """,
         )
 
     if uses_dynk_gemm_tn_wmma_b2:
+        async_a = emit_cp_async_single_tile_loop(
+            prefix,
+            smem="sA_s",
+            ptr="A",
+            groups="kAgroups8",
+            cols="kAcols8",
+            vec_shift=3,
+            stride="kSA",
+            offset0="",
+            dim_expr="M",
+            kk_expr="kk_s",
+        )
+        async_b = emit_cp_async_b2_tile_loop(
+            prefix,
+            smem="sB_s",
+            b0_ptr="B0",
+            b1_ptr="B1",
+            n0_expr="N0",
+            n1_expr="N1",
+            n_tot_expr="N",
+            groups="kBgroups8",
+            cols="kBcols8",
+            vec_shift=3,
+            stride="kSB",
+            kk_expr="kk_s",
+        )
         kernel_defs.insert(
             0,
             f"""
@@ -972,147 +703,34 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma_b2(
     int split_k, int write_direct0, int write_direct1) {{
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   const int N = N0 + N1;
-  constexpr int kM_T = BM / 16;
-  constexpr int kN_T = BN / 16;
-  constexpr int kMN_T = kM_T * kN_T;
-  constexpr int kWKSplit = (kMN_T <= 8) ? (8 / kMN_T) : 1;
-  constexpr int kBK = (kMN_T == 1) ? 128 : ((kMN_T == 16 || BN == 128) ? 32 : 64);
-  constexpr int kSA = BM + 8;
-  constexpr int kSB = BN + 8;
-  constexpr int kTileElems = BM * BN;
-  constexpr int kStageElems = kBK * (kSA + kSB);
-  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof(T_WMMA);
-  constexpr size_t kSmemC = static_cast<size_t>(kWKSplit * kTileElems) * sizeof(float);
-  alignas(16) __shared__ uint4 sm_buf[((kSmemAB > kSmemC ? kSmemAB : kSmemC) + 15) / 16];
-  T_WMMA* sm_base = reinterpret_cast<T_WMMA*>(sm_buf);
-  const int sk_idx = static_cast<int>(blockIdx.z);
-  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
-  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
-  if (k_start >= k_end) return;
+{emit_wmma_setup(t_wmma="T_WMMA", bm_expr="BM", bn_expr="BN")}
+{emit_split_k_bounds()}
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const bool a_vec8 = ((M & 7) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u);
   const bool b0_vec8 = ((N0 & 7) == 0) && ((reinterpret_cast<uintptr_t>(B0) & 15u) == 0u);
   const bool b1_vec8 = ((N1 & 7) == 0) && ((reinterpret_cast<uintptr_t>(B1) & 15u) == 0u);
-  const T_WMMA zval = {prefix}dynk_zero<T_WMMA>();
-  nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, T_WMMA, nvcuda::wmma::col_major> fa;
-  nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, T_WMMA, nvcuda::wmma::row_major> fb;
-  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc0;
-  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> fc1;
-  nvcuda::wmma::fill_fragment(fc0, 0.0f);
-  if constexpr (kMN_T == 16) nvcuda::wmma::fill_fragment(fc1, 0.0f);
+{emit_wmma_fragments(prefix, "T_WMMA")}
   constexpr int kAgroups8 = kBK * (BM >> 3);
   constexpr int kBgroups8 = kBK * (BN >> 3);
   constexpr int kAcols8 = BM >> 3;
   constexpr int kBcols8 = BN >> 3;
-  auto compute_stage = [&](const T_WMMA* sA_c, const T_WMMA* sB_c) {{
-    if constexpr (kMN_T <= 8) {{
-      const int kh = warp_id / kMN_T;
-      const int tile_id = warp_id - kh * kMN_T;
-      const int wm = (tile_id / kN_T) * 16;
-      const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
-      constexpr int kKPerWarp = kBK / kWKSplit;
-      const int k_base = kh * kKPerWarp;
-#pragma unroll
-      for (int ks = 0; ks < kKPerWarp; ks += 16) {{
-        nvcuda::wmma::load_matrix_sync(fa, sA_c + (k_base + ks) * kSA + wm, kSA);
-        nvcuda::wmma::load_matrix_sync(fb, sB_c + (k_base + ks) * kSB + wn, kSB);
-        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
-      }}
-    }} else {{
-      constexpr int kNPairs = kN_T / 2;
-      const int wm = (warp_id / kNPairs) * 16;
-      const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
-#pragma unroll
-      for (int ks = 0; ks < 32; ks += 16) {{
-        nvcuda::wmma::load_matrix_sync(fa, sA_c + ks * kSA + wm, kSA);
-        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn, kSB);
-        nvcuda::wmma::mma_sync(fc0, fa, fb, fc0);
-        nvcuda::wmma::load_matrix_sync(fb, sB_c + ks * kSB + wn + 16, kSB);
-        nvcuda::wmma::mma_sync(fc1, fa, fb, fc1);
-      }}
-    }}
-  }};
+{emit_wmma_compute_stage("T_WMMA")}
+  bool ran_async = false;
   if constexpr (sizeof(TA) == sizeof(T_WMMA) && sizeof(TB) == sizeof(T_WMMA)) {{
     if (a_vec8 && b0_vec8 && b1_vec8) {{
       auto issue_async_stage = [&](int stage, int64_t kk_s) {{
         T_WMMA* sA_s = sm_base + stage * kStageElems;
         T_WMMA* sB_s = sA_s + kBK * kSA;
-#pragma unroll
-        for (int g = tid; g < kAgroups8; g += 256) {{
-          const int r = g / kAcols8;
-          const int c8 = (g - r * kAcols8) << 3;
-          const int64_t kc = kk_s + r;
-          const bool ok = (kc < k_end) && (c8 + 7 < M);
-          const void* gp = ok ? static_cast<const void*>(A + kc * static_cast<int64_t>(M) + c8) : static_cast<const void*>(A);
-          {prefix}dynk_cp_async_cg_16(sA_s + r * kSA + c8, gp, ok);
-        }}
-#pragma unroll
-        for (int g = tid; g < kBgroups8; g += 256) {{
-          const int r = g / kBcols8;
-          const int c8 = (g - r * kBcols8) << 3;
-          const int64_t kc = kk_s + r;
-          const bool in0 = (c8 < N0);
-          const bool ok = (kc < k_end) && (c8 + 7 < N);
-          const void* gp = ok
-              ? (in0 ? static_cast<const void*>(B0 + kc * static_cast<int64_t>(N0) + c8)
-                     : static_cast<const void*>(B1 + kc * static_cast<int64_t>(N1) + (c8 - N0)))
-              : static_cast<const void*>(B0);
-          {prefix}dynk_cp_async_cg_16(sB_s + r * kSB + c8, gp, ok);
-        }}
+{async_a}
+{async_b}
         asm volatile("cp.async.commit_group;\\n");
       }};
-      const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
-      issue_async_stage(0, k_start);
-      asm volatile("cp.async.wait_group 0;\\n");
-      __syncthreads();
-      for (int64_t it = 0; it < n_iters; ++it) {{
-        const int cur = static_cast<int>(it & 1LL);
-        const int nxt = cur ^ 1;
-        if (it + 1 < n_iters) {{
-          issue_async_stage(nxt, k_start + (it + 1) * static_cast<int64_t>(kBK));
-        }}
-        const T_WMMA* sA_c = sm_base + cur * kStageElems;
-        const T_WMMA* sB_c = sA_c + kBK * kSA;
-        compute_stage(sA_c, sB_c);
-        if (it + 1 < n_iters) {{
-          asm volatile("cp.async.wait_group 0;\\n");
-          __syncthreads();
-        }}
-      }}
-      __syncthreads();
-    }} else {{
-      T_WMMA* sA = sm_base;
-      T_WMMA* sB = sA + kBK * kSA;
-      for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-        for (int g = tid; g < kAgroups8; g += 256) {{
-          const int r = g / kAcols8;
-          const int c8 = (g - r * kAcols8) << 3;
-          const int64_t kc = kk + r;
-#pragma unroll
-          for (int q = 0; q < 8; ++q) {{
-            sA[r * kSA + c8 + q] = (kc < k_end && c8 + q < M) ? reinterpret_cast<const T_WMMA*>(A)[kc * static_cast<int64_t>(M) + c8 + q] : zval;
-          }}
-        }}
-        for (int g = tid; g < kBgroups8; g += 256) {{
-          const int r = g / kBcols8;
-          const int c8 = (g - r * kBcols8) << 3;
-          const int64_t kc = kk + r;
-#pragma unroll
-          for (int q = 0; q < 8; ++q) {{
-            const int cc = c8 + q;
-            sB[r * kSB + cc] = (kc < k_end && cc < N)
-                ? (cc < N0 ? reinterpret_cast<const T_WMMA*>(B0)[kc * static_cast<int64_t>(N0) + cc]
-                           : reinterpret_cast<const T_WMMA*>(B1)[kc * static_cast<int64_t>(N1) + (cc - N0)])
-                : zval;
-          }}
-        }}
-        __syncthreads();
-        compute_stage(sA, sB);
-        __syncthreads();
-      }}
+{emit_cp_async_2stage_loop(elem_ty="T_WMMA", compute_call="compute_stage(sA_c, sB_c)")}
+      ran_async = true;
     }}
-  }} else {{
+  }}
+  if (!ran_async) {{
     T_WMMA* sA = sm_base;
     T_WMMA* sB = sA + kBK * kSA;
     for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
@@ -1122,7 +740,11 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma_b2(
         const int64_t kc = kk + r;
 #pragma unroll
         for (int q = 0; q < 8; ++q) {{
-          sA[r * kSA + c8 + q] = (kc < k_end && c8 + q < M) ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(A + kc * static_cast<int64_t>(M) + c8 + q))) : zval;
+          if constexpr (sizeof(TA) == sizeof(T_WMMA)) {{
+            sA[r * kSA + c8 + q] = (kc < k_end && c8 + q < M) ? reinterpret_cast<const T_WMMA*>(A)[kc * static_cast<int64_t>(M) + c8 + q] : zval;
+          }} else {{
+            sA[r * kSA + c8 + q] = (kc < k_end && c8 + q < M) ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(A + kc * static_cast<int64_t>(M) + c8 + q))) : zval;
+          }}
         }}
       }}
       for (int g = tid; g < kBgroups8; g += 256) {{
@@ -1132,9 +754,16 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma_b2(
 #pragma unroll
         for (int q = 0; q < 8; ++q) {{
           const int cc = c8 + q;
-          sB[r * kSB + cc] = (kc < k_end && cc < N)
-              ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(cc < N0 ? (B0 + kc * static_cast<int64_t>(N0) + cc) : (B1 + kc * static_cast<int64_t>(N1) + (cc - N0)))))
-              : zval;
+          if constexpr (sizeof(TB) == sizeof(T_WMMA)) {{
+            sB[r * kSB + cc] = (kc < k_end && cc < N)
+                ? (cc < N0 ? reinterpret_cast<const T_WMMA*>(B0)[kc * static_cast<int64_t>(N0) + cc]
+                           : reinterpret_cast<const T_WMMA*>(B1)[kc * static_cast<int64_t>(N1) + (cc - N0)])
+                : zval;
+          }} else {{
+            sB[r * kSB + cc] = (kc < k_end && cc < N)
+                ? {prefix}dynk_from_f32<T_WMMA>({prefix}dynk_to_f32(__ldg(cc < N0 ? (B0 + kc * static_cast<int64_t>(N0) + cc) : (B1 + kc * static_cast<int64_t>(N1) + (cc - N0)))))
+                : zval;
+          }}
         }}
       }}
       __syncthreads();
@@ -1142,46 +771,54 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_wmma_b2(
       __syncthreads();
     }}
   }}
-  float* sm_c = reinterpret_cast<float*>(sm_buf);
-  if constexpr (kMN_T <= 8) {{
-    const int kh = warp_id / kMN_T;
-    const int tile_id = warp_id - kh * kMN_T;
-    const int wm = (tile_id / kN_T) * 16;
-    const int wn = (tile_id - (tile_id / kN_T) * kN_T) * 16;
-    nvcuda::wmma::store_matrix_sync(sm_c + kh * kTileElems + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
-  }} else {{
-    constexpr int kNPairs = kN_T / 2;
-    const int wm = (warp_id / kNPairs) * 16;
-    const int wn = (warp_id - (warp_id / kNPairs) * kNPairs) * 32;
-    nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn, fc0, BN, nvcuda::wmma::mem_row_major);
-    nvcuda::wmma::store_matrix_sync(sm_c + wm * BN + wn + 16, fc1, BN, nvcuda::wmma::mem_row_major);
-  }}
-  __syncthreads();
-  for (int e = tid; e < kTileElems; e += 256) {{
-    const int r = e / BN;
-    const int c = e - r * BN;
-    if (r < M && c < N) {{
-      float sum = sm_c[e];
-#pragma unroll
-      for (int kh = 1; kh < kWKSplit; ++kh) sum += sm_c[kh * kTileElems + e];
-      if (c < N0) {{
-        const float v = alpha0 * sum;
-        if (write_direct0) C0[r * ldc0 + c] = v;
-        else atomicAdd(C0 + r * ldc0 + c, v);
-      }} else {{
-        const float v = alpha1 * sum;
-        const int c1 = c - N0;
-        if (write_direct1) C1[r * ldc1 + c1] = v;
-        else atomicAdd(C1 + r * ldc1 + c1, v);
-      }}
-    }}
-  }}
+{emit_wmma_epilogue(bn_expr="BN", m_expr="M", n_expr="N", m0_expr=None, n0_expr=None, is_b2=True, alpha0_expr="alpha0", alpha1_expr="alpha1", c0_expr="C0", ldc0_expr="ldc0", wd0_expr="write_direct0", c1_expr="C1", ldc1_expr="ldc1", wd1_expr="write_direct1")}
 #endif
 }}
 """,
         )
 
     if uses_dynk_gemm_tn_64_b2:
+        async_a = emit_cp_async_single_tile_loop(
+            prefix,
+            smem="sA_s",
+            ptr="A",
+            groups="kAGrps",
+            cols="BM >> 2",
+            vec_shift=2,
+            stride="kSA",
+            offset0="",
+            dim_expr="M",
+            kk_expr="kk_s",
+        )
+        async_b = emit_cp_async_b2_tile_loop(
+            prefix,
+            smem="sB_s",
+            b0_ptr="B0",
+            b1_ptr="B1",
+            n0_expr="N0",
+            n1_expr="N1",
+            n_tot_expr="N",
+            groups="kBGrps",
+            cols="16",
+            vec_shift=2,
+            stride="kSB",
+            kk_expr="kk_s",
+            col0_expr="col0",
+            pow2_cols_shift=4,
+        )
+        load_a = emit_simt64_load_tile_body(
+            prefix,
+            smem="sA",
+            ptr="A",
+            groups="kAGrps",
+            cols4="BM >> 2",
+            stride="kSA",
+            offset0="",
+            dim_expr="M",
+            kk_expr="kk",
+            v4_expr=None,
+            indent="      ",
+        )
         kernel_defs.insert(
             0,
             f"""
@@ -1196,25 +833,9 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64_b2(
     int split_k, int write_direct0, int write_direct1) {{
   const int N = N0 + N1;
   const int col0 = static_cast<int>(blockIdx.x) * 64;
-  constexpr int kKSplit = 64 / BM;
-  constexpr int kBK = 32;
-  constexpr int kKPerGrp = kBK / kKSplit;
-  constexpr int kSA = BM + 4;
-  constexpr int kSB = 68;
-  constexpr int kStageElems = kBK * (kSA + kSB);
-  constexpr size_t kSmemAB = static_cast<size_t>(2 * kStageElems) * sizeof(float);
-  constexpr size_t kSmemRed = static_cast<size_t>((kKSplit > 1) ? (kKSplit * BM * 64) : 1) * sizeof(float);
-  alignas(16) __shared__ float4 sm_buf[((kSmemAB > kSmemRed ? kSmemAB : kSmemRed) + 15) / 16];
-  float* sm_base = reinterpret_cast<float*>(sm_buf);
-  const int sk_idx = static_cast<int>(blockIdx.z);
-  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
-  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
-  if (k_start >= k_end) return;
-  const int tid = threadIdx.x;
-  const int grp = (kKSplit == 1) ? 0 : (tid / (BM * 4));
-  const int ltid = (kKSplit == 1) ? tid : (tid - grp * (BM * 4));
-  const int ty = ltid >> 4;
-  const int tx = ltid & 15;
+{emit_simt64_setup(bm_expr="BM")}
+{emit_split_k_bounds()}
+{emit_simt64_thread_coords(bm_expr="BM")}
   const bool a_vec4 = ((M & 3) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u);
   const bool b0_vec4 = ((N0 & 3) == 0) && ((reinterpret_cast<uintptr_t>(B0) & 15u) == 0u);
   const bool b1_vec4 = ((N1 & 3) == 0) && ((reinterpret_cast<uintptr_t>(B1) & 15u) == 0u);
@@ -1222,119 +843,28 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64_b2(
   constexpr int kBGrps = kBK * 16;
   float acc[4][4] = {{{{0.0f}}}};
   const int k_lo = grp * kKPerGrp;
-  auto compute_tile = [&](const float* sA_c, const float* sB_c) {{
-#pragma unroll
-    for (int k = 0; k < kKPerGrp; ++k) {{
-      const float4 va = *reinterpret_cast<const float4*>(sA_c + (k_lo + k) * kSA + ty * 4);
-      const float4 vb = *reinterpret_cast<const float4*>(sB_c + (k_lo + k) * kSB + tx * 4);
-      acc[0][0] = fmaf(va.x, vb.x, acc[0][0]); acc[0][1] = fmaf(va.x, vb.y, acc[0][1]); acc[0][2] = fmaf(va.x, vb.z, acc[0][2]); acc[0][3] = fmaf(va.x, vb.w, acc[0][3]);
-      acc[1][0] = fmaf(va.y, vb.x, acc[1][0]); acc[1][1] = fmaf(va.y, vb.y, acc[1][1]); acc[1][2] = fmaf(va.y, vb.z, acc[1][2]); acc[1][3] = fmaf(va.y, vb.w, acc[1][3]);
-      acc[2][0] = fmaf(va.z, vb.x, acc[2][0]); acc[2][1] = fmaf(va.z, vb.y, acc[2][1]); acc[2][2] = fmaf(va.z, vb.z, acc[2][2]); acc[2][3] = fmaf(va.z, vb.w, acc[2][3]);
-      acc[3][0] = fmaf(va.w, vb.x, acc[3][0]); acc[3][1] = fmaf(va.w, vb.y, acc[3][1]); acc[3][2] = fmaf(va.w, vb.z, acc[3][2]); acc[3][3] = fmaf(va.w, vb.w, acc[3][3]);
-    }}
-  }};
+{emit_simt64_compute_tile()}
+  bool ran_async = false;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if constexpr (sizeof(TA) == sizeof(float) && sizeof(TB) == sizeof(float)) {{
     if (a_vec4 && b0_vec4 && b1_vec4) {{
       auto issue_async_stage = [&](int stage, int64_t kk_s) {{
         float* sA_s = sm_base + stage * kStageElems;
         float* sB_s = sA_s + kBK * kSA;
-#pragma unroll
-        for (int g = tid; g < kAGrps; g += 256) {{
-          const int lr = g / (BM >> 2);
-          const int lc4 = (g - lr * (BM >> 2)) << 2;
-          const int64_t kc = kk_s + lr;
-          const bool ok = (kc < k_end) && (lc4 + 3 < M);
-          const void* gp = ok ? static_cast<const void*>(A + kc * static_cast<int64_t>(M) + lc4) : static_cast<const void*>(A);
-          {prefix}dynk_cp_async_cg_16(sA_s + lr * kSA + lc4, gp, ok);
-        }}
-#pragma unroll
-        for (int g = tid; g < kBGrps; g += 256) {{
-          const int lr = g >> 4;
-          const int lc4 = (g & 15) << 2;
-          const int gc4 = col0 + lc4;
-          const int64_t kc = kk_s + lr;
-          const bool in0 = (gc4 < N0);
-          const bool ok = (kc < k_end) && (gc4 + 3 < N);
-          const void* gp = ok
-              ? (in0 ? static_cast<const void*>(B0 + kc * static_cast<int64_t>(N0) + gc4)
-                     : static_cast<const void*>(B1 + kc * static_cast<int64_t>(N1) + (gc4 - N0)))
-              : static_cast<const void*>(B0);
-          {prefix}dynk_cp_async_cg_16(sB_s + lr * kSB + lc4, gp, ok);
-        }}
+{async_a}
+{async_b}
         asm volatile("cp.async.commit_group;\\n");
       }};
-      const int64_t n_iters = (k_end - k_start + static_cast<int64_t>(kBK) - 1LL) / static_cast<int64_t>(kBK);
-      issue_async_stage(0, k_start);
-      asm volatile("cp.async.wait_group 0;\\n");
-      __syncthreads();
-      for (int64_t it = 0; it < n_iters; ++it) {{
-        const int cur = static_cast<int>(it & 1LL);
-        const int nxt = cur ^ 1;
-        if (it + 1 < n_iters) {{
-          issue_async_stage(nxt, k_start + (it + 1) * static_cast<int64_t>(kBK));
-        }}
-        const float* sA_c = sm_base + cur * kStageElems;
-        const float* sB_c = sA_c + kBK * kSA;
-        compute_tile(sA_c, sB_c);
-        if (it + 1 < n_iters) {{
-          asm volatile("cp.async.wait_group 0;\\n");
-          __syncthreads();
-        }}
-      }}
-      if constexpr (kKSplit > 1) __syncthreads();
-    }} else {{
-      float* sA = sm_base;
-      float* sB = sA + kBK * kSA;
-      for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-        for (int g = tid; g < kAGrps; g += 256) {{
-          const int lr = g / (BM >> 2);
-          const int lc4 = (g - lr * (BM >> 2)) << 2;
-          const int64_t kc = kk + lr;
-          float va[4];
-#pragma unroll
-          for (int c = 0; c < 4; ++c) {{
-            va[c] = (kc < k_end && lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(A + kc * static_cast<int64_t>(M) + lc4 + c)) : 0.0f;
-          }}
-          *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
-        }}
-#pragma unroll
-        for (int g = tid; g < kBGrps; g += 256) {{
-          const int lr = g >> 4;
-          const int lc4 = (g & 15) << 2;
-          const int64_t kc = kk + lr;
-          float vb[4];
-#pragma unroll
-          for (int c = 0; c < 4; ++c) {{
-            const int cc = col0 + lc4 + c;
-            vb[c] = (kc < k_end && cc < N)
-                ? {prefix}dynk_to_f32(__ldg(cc < N0 ? (B0 + kc * static_cast<int64_t>(N0) + cc) : (B1 + kc * static_cast<int64_t>(N1) + (cc - N0))))
-                : 0.0f;
-          }}
-          *reinterpret_cast<float4*>(sB + lr * kSB + lc4) = make_float4(vb[0], vb[1], vb[2], vb[3]);
-        }}
-        __syncthreads();
-        compute_tile(sA, sB);
-        __syncthreads();
-      }}
+{emit_cp_async_2stage_loop(elem_ty="float", compute_call="compute_tile(sA_c, sB_c)", post_sync="if constexpr (kKSplit > 1) __syncthreads();")}
+      ran_async = true;
     }}
-  }} else
+  }}
 #endif
-  {{
+  if (!ran_async) {{
     float* sA = sm_base;
     float* sB = sA + kBK * kSA;
     for (int64_t kk = k_start; kk < k_end; kk += static_cast<int64_t>(kBK)) {{
-      for (int g = tid; g < kAGrps; g += 256) {{
-        const int lr = g / (BM >> 2);
-        const int lc4 = (g - lr * (BM >> 2)) << 2;
-        const int64_t kc = kk + lr;
-        float va[4];
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {{
-          va[c] = (kc < k_end && lc4 + c < M) ? {prefix}dynk_to_f32(__ldg(A + kc * static_cast<int64_t>(M) + lc4 + c)) : 0.0f;
-        }}
-        *reinterpret_cast<float4*>(sA + lr * kSA + lc4) = make_float4(va[0], va[1], va[2], va[3]);
-      }}
+{load_a}
 #pragma unroll
       for (int g = tid; g < kBGrps; g += 256) {{
         const int lr = g >> 4;
@@ -1355,58 +885,7 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64_b2(
       __syncthreads();
     }}
   }}
-  if constexpr (kKSplit == 1) {{
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {{
-      const int r = ty * 4 + i;
-      if (r < M) {{
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {{
-          const int c = col0 + tx * 4 + j;
-          if (c < N) {{
-            if (c < N0) {{
-              const float v = alpha0 * acc[i][j];
-              if (write_direct0) C0[r * ldc0 + c] = v;
-              else atomicAdd(C0 + r * ldc0 + c, v);
-            }} else {{
-              const float v = alpha1 * acc[i][j];
-              const int c1 = c - N0;
-              if (write_direct1) C1[r * ldc1 + c1] = v;
-              else atomicAdd(C1 + r * ldc1 + c1, v);
-            }}
-          }}
-        }}
-      }}
-    }}
-  }} else {{
-    float* sm_r = reinterpret_cast<float*>(sm_buf);
-    constexpr int kTileElems = BM * 64;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {{
-      *reinterpret_cast<float4*>(sm_r + grp * kTileElems + (ty * 4 + i) * 64 + tx * 4) =
-          make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-    }}
-    __syncthreads();
-    for (int e = tid; e < kTileElems; e += 256) {{
-      const int r = e >> 6;
-      const int c = col0 + (e & 63);
-      if (r < M && c < N) {{
-        float sum = sm_r[e];
-#pragma unroll
-        for (int g = 1; g < kKSplit; ++g) sum += sm_r[g * kTileElems + e];
-        if (c < N0) {{
-          const float v = alpha0 * sum;
-          if (write_direct0) C0[r * ldc0 + c] = v;
-          else atomicAdd(C0 + r * ldc0 + c, v);
-        }} else {{
-          const float v = alpha1 * sum;
-          const int c1 = c - N0;
-          if (write_direct1) C1[r * ldc1 + c1] = v;
-          else atomicAdd(C1 + r * ldc1 + c1, v);
-        }}
-      }}
-    }}
-  }}
+{emit_simt64_epilogue(bm_expr="BM", m_expr="M", n_expr="N", m0_expr=None, n0_expr="col0", is_b2=True, alpha0_expr="alpha0", alpha1_expr="alpha1", c0_expr="C0", ldc0_expr="ldc0", wd0_expr="write_direct0", c1_expr="C1", ldc1_expr="ldc1", wd1_expr="write_direct1")}
 }}
 """,
         )
@@ -1424,19 +903,7 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_64x64_b2(
         or uses_dynk_gemm_tn_wmma_sum2
         or uses_dynk_gemm_tn_64_sum2
     ):
-        kernel_defs.insert(
-            0,
-            f"""
-__device__ __forceinline__ void {prefix}dynk_cp_async_cg_16(
-    void* smem_ptr, const void* gmem_ptr, bool pred) {{
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
-  const int src_bytes = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\\n" :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
-#endif
-}}
-""",
-        )
+        kernel_defs.insert(0, emit_dynk_cp_async_helper(prefix))
 
     if uses_dynk_gemm_tn_narrow:
         kernel_defs.insert(
@@ -1449,11 +916,7 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow(
     const TB* __restrict__ B,
     float* __restrict__ C,
     int ldc, int split_k, int write_direct, int transpose_out) {{
-  const int b_idx = static_cast<int>(blockIdx.x) / split_k;
-  const int sk_idx = static_cast<int>(blockIdx.x) - b_idx * split_k;
-  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
-  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
-  if (k_start >= k_end) return;
+{emit_split_k_bounds(block_idx_expr="blockIdx.x", batched=True)}
   const TA* __restrict__ Ab = A + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(M);
   const TB* __restrict__ Bb = B + static_cast<int64_t>(b_idx) * K * static_cast<int64_t>(N);
   float* __restrict__ Cb = C + static_cast<int64_t>(b_idx) * static_cast<int64_t>(transpose_out ? N : M) * static_cast<int64_t>(ldc);
@@ -1465,23 +928,7 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow(
   if (a_vec4) {{
     // Vectorized 4-element-per-lane path: 4x wider coalesced global loads (LDG.64/LDG.128),
     // 2x K-loop unrolling for memory latency hiding, and compile-time kMaxN unrolling.
-    const int m4 = M >> 2;
-    const int m4_pad = (m4 <= 1) ? 1 : ((m4 <= 2) ? 2 : ((m4 <= 4) ? 4 : ((m4 <= 8) ? 8 : 16)));
-    const int shift_m4 = (m4 <= 1) ? 0 : ((m4 <= 2) ? 1 : ((m4 <= 4) ? 2 : ((m4 <= 8) ? 3 : 4)));
-    const int rows_per_warp = 32 >> shift_m4;
-    const int col_m4 = lane & (m4_pad - 1);
-    const int sub_r = lane >> shift_m4;
-    const int warp_k0 = warp_id * rows_per_warp;
-    const int64_t blk_k_stride = static_cast<int64_t>(8 * rows_per_warp);
-    const bool b_vec4 = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(Bb) & (sizeof(TB) * 4u - 1u)) == 0u);
-    const int n4 = N >> 2;
-    const int src_base = sub_r << shift_m4;
-    float acc[4][kMaxN];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {{
-#pragma unroll
-      for (int j = 0; j < kMaxN; ++j) acc[q][j] = 0.0f;
-    }}
+{emit_narrow_vec4_setup(b_ptr="Bb", b_ty_expr="sizeof(TB)", indent="    ")}
     if (b_vec4 && n4 <= m4_pad) {{
       for (int64_t kb = k_start + warp_k0; kb < k_end; kb += 2LL * blk_k_stride) {{
         const int64_t k0 = kb + sub_r;
@@ -1540,99 +987,88 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow(
         }}
       }}
     }} else {{
-      for (int64_t kb = k_start + warp_k0; kb < k_end; kb += blk_k_stride) {{
-        const int64_t k = kb + sub_r;
-        if (k < k_end && col_m4 < m4) {{
-          float av[4];
-          {prefix}dynk_load4(Ab + k * static_cast<int64_t>(M) + (col_m4 << 2), av);
-#pragma unroll
-          for (int j = 0; j < kMaxN; ++j) {{
-            if (j < N) {{
-              const float bj = {prefix}dynk_to_f32(__ldg(Bb + k * static_cast<int64_t>(N) + j));
-#pragma unroll
-              for (int q = 0; q < 4; ++q) acc[q][j] = fmaf(av[q], bj, acc[q][j]);
-            }}
-          }}
-        }}
-      }}
+{emit_narrow_vec4_scalar_b_loop(prefix, a_ptr="Ab", b_ptr="Bb", indent="      ")}
     }}
-#pragma unroll
-    for (int j = 0; j < kMaxN; ++j) {{
-      if (j < N) {{
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {{
-          float v = acc[q][j];
-          for (int off = 16; off >= m4_pad; off >>= 1) {{
-            v += __shfl_down_sync(0xffffffffu, v, off);
-          }}
-          if (sub_r == 0 && col_m4 < m4) sm_r[warp_id][j][(col_m4 << 2) + q] = v;
-        }}
-      }}
-    }}
+{emit_narrow_vec4_reduce()}
   }} else {{
-    const int m_pad = (M <= 4) ? 4 : ((M <= 8) ? 8 : ((M <= 16) ? 16 : 32));
-    const int shift_m = (M <= 4) ? 2 : ((M <= 8) ? 3 : ((M <= 16) ? 4 : 5));
-    const int rows_per_warp = 32 >> shift_m;
-    const int col_m = lane & (m_pad - 1);
-    const int sub_r = lane >> shift_m;
-    const int warp_k0 = warp_id * rows_per_warp;
-    const int64_t blk_k_stride = static_cast<int64_t>(8 * rows_per_warp);
-    const bool use_shfl_b = (N <= m_pad);
-    float acc[kMaxN];
-#pragma unroll
-    for (int j = 0; j < kMaxN; ++j) acc[j] = 0.0f;
-    for (int64_t kb = k_start + warp_k0; kb < k_end; kb += blk_k_stride) {{
-      const int64_t k = kb + sub_r;
-      const bool valid = (k < k_end);
-      const float a_v = (valid && col_m < M) ? {prefix}dynk_to_f32(__ldg(Ab + k * static_cast<int64_t>(M) + col_m)) : 0.0f;
-      if (use_shfl_b) {{
-        const float b_own = (valid && col_m < N) ? {prefix}dynk_to_f32(__ldg(Bb + k * static_cast<int64_t>(N) + col_m)) : 0.0f;
-        const int src_base = sub_r << shift_m;
-#pragma unroll
-        for (int j = 0; j < kMaxN; ++j) {{
-          if (j < N) {{
-            const float b_j = __shfl_sync(0xffffffffu, b_own, src_base + j);
-            acc[j] = fmaf(a_v, b_j, acc[j]);
-          }}
-        }}
-      }} else if (valid) {{
-#pragma unroll
-        for (int j = 0; j < kMaxN; ++j) {{
-          if (j < N) {{
-            const float b_j = {prefix}dynk_to_f32(__ldg(Bb + k * static_cast<int64_t>(N) + j));
-            acc[j] = fmaf(a_v, b_j, acc[j]);
-          }}
-        }}
-      }}
-    }}
-#pragma unroll
-    for (int j = 0; j < kMaxN; ++j) {{
-      if (j < N) {{
-        float v = acc[j];
-        for (int off = 16; off >= m_pad; off >>= 1) {{
-          v += __shfl_down_sync(0xffffffffu, v, off);
-        }}
-        if (sub_r == 0 && col_m < M) sm_r[warp_id][j][col_m] = v;
-      }}
-    }}
+{emit_narrow_scalar_body(prefix, a_ptr="Ab", b_ptr="Bb")}
   }}
   __syncthreads();
-  const int mn_tot = M * N;
-  for (int idx = tid; idx < mn_tot; idx += 256) {{
-    const int r_m = idx / N;
-    const int r_j = idx - r_m * N;
-    float sum = sm_r[0][r_j][r_m];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) sum += sm_r[w][r_j][r_m];
-    const int out_idx = transpose_out ? (r_j * ldc + r_m) : (r_m * ldc + r_j);
-    if (write_direct) Cb[out_idx] = alpha * sum;
-    else atomicAdd(Cb + out_idx, alpha * sum);
-  }}
+{emit_narrow_final_epilogue(c_expr="Cb")}
 }}
 """,
         )
 
     if uses_dynk_gemm_tn_narrow_b2:
+        b2_shfl_blocks: list[str] = []
+        b2_direct_blocks: list[str] = []
+        b2_red_blocks: list[str] = []
+        b2_epi_blocks: list[str] = []
+        for idx_b, (n_e, max_n, n4_e, b_ptr, c_ptr, ldc_e, alpha_e) in enumerate(
+            (
+                ("N0", "kMaxN0", "n0_4", "B0", "C0", "ldc0", "alpha0"),
+                ("N1", "kMaxN1", "n1_4", "B1", "C1", "ldc1", "alpha1"),
+            )
+        ):
+            u = "u" if idx_b == 0 else "w"
+            b2_shfl_blocks.append(
+                f"""#pragma unroll
+      for (int g = 0; g < ({max_n} >> 2); ++g) {{
+        if (g < {n4_e}) {{
+          const float {u}00 = __shfl_sync(0xffffffffu, b{idx_b}_0[0], src_base + g);
+          const float {u}01 = __shfl_sync(0xffffffffu, b{idx_b}_0[1], src_base + g);
+          const float {u}02 = __shfl_sync(0xffffffffu, b{idx_b}_0[2], src_base + g);
+          const float {u}03 = __shfl_sync(0xffffffffu, b{idx_b}_0[3], src_base + g);
+          const float {u}10 = __shfl_sync(0xffffffffu, b{idx_b}_1[0], src_base + g);
+          const float {u}11 = __shfl_sync(0xffffffffu, b{idx_b}_1[1], src_base + g);
+          const float {u}12 = __shfl_sync(0xffffffffu, b{idx_b}_1[2], src_base + g);
+          const float {u}13 = __shfl_sync(0xffffffffu, b{idx_b}_1[3], src_base + g);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {{
+            acc{idx_b}[q][g * 4 + 0] = fmaf(a0[q], {u}00, fmaf(a1[q], {u}10, acc{idx_b}[q][g * 4 + 0]));
+            acc{idx_b}[q][g * 4 + 1] = fmaf(a0[q], {u}01, fmaf(a1[q], {u}11, acc{idx_b}[q][g * 4 + 1]));
+            acc{idx_b}[q][g * 4 + 2] = fmaf(a0[q], {u}02, fmaf(a1[q], {u}12, acc{idx_b}[q][g * 4 + 2]));
+            acc{idx_b}[q][g * 4 + 3] = fmaf(a0[q], {u}03, fmaf(a1[q], {u}13, acc{idx_b}[q][g * 4 + 3]));
+          }}
+        }}
+      }}"""
+            )
+            b2_direct_blocks.append(
+                f"""#pragma unroll
+        for (int g = 0; g < ({max_n} >> 2); ++g) {{
+          if (g < {n4_e}) {{
+            float bv[4];
+            {prefix}dynk_load4({b_ptr} + k * static_cast<int64_t>({n_e}) + (g << 2), bv);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {{
+              acc{idx_b}[q][g * 4 + 0] = fmaf(av[q], bv[0], acc{idx_b}[q][g * 4 + 0]);
+              acc{idx_b}[q][g * 4 + 1] = fmaf(av[q], bv[1], acc{idx_b}[q][g * 4 + 1]);
+              acc{idx_b}[q][g * 4 + 2] = fmaf(av[q], bv[2], acc{idx_b}[q][g * 4 + 2]);
+              acc{idx_b}[q][g * 4 + 3] = fmaf(av[q], bv[3], acc{idx_b}[q][g * 4 + 3]);
+            }}
+          }}
+        }}"""
+            )
+            b2_red_blocks.append(
+                emit_narrow_vec4_reduce(
+                    acc_name=f"acc{idx_b}",
+                    sm_name=f"sm_r{idx_b}",
+                    max_n_expr=max_n,
+                    n_expr=n_e,
+                    indent="  ",
+                )
+            )
+            b2_epi_blocks.append(
+                emit_narrow_final_epilogue(
+                    c_expr=c_ptr,
+                    sm_name=f"sm_r{idx_b}",
+                    n_expr=n_e,
+                    ldc_expr=ldc_e,
+                    alpha_expr=alpha_e,
+                    transpose_out=False,
+                    write_direct=False,
+                )
+            )
         kernel_defs.insert(
             0,
             f"""
@@ -1645,10 +1081,7 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow_b2(
     float* __restrict__ C0, int ldc0,
     float* __restrict__ C1, int ldc1,
     int split_k) {{
-  const int sk_idx = static_cast<int>(blockIdx.x);
-  const int64_t k_start = (K * static_cast<int64_t>(sk_idx)) / split_k;
-  const int64_t k_end = (K * static_cast<int64_t>(sk_idx + 1)) / split_k;
-  if (k_start >= k_end) return;
+{emit_split_k_bounds(block_idx_expr="blockIdx.x")}
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
@@ -1690,46 +1123,7 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow_b2(
       if (v1 && col_m4 < m4) {prefix}dynk_load4(A + k1 * static_cast<int64_t>(M) + (col_m4 << 2), a1);
       if (v1 && col_m4 < n0_4) {prefix}dynk_load4(B0 + k1 * static_cast<int64_t>(N0) + (col_m4 << 2), b0_1);
       if (v1 && col_m4 < n1_4) {prefix}dynk_load4(B1 + k1 * static_cast<int64_t>(N1) + (col_m4 << 2), b1_1);
-#pragma unroll
-      for (int g = 0; g < (kMaxN0 >> 2); ++g) {{
-        if (g < n0_4) {{
-          const float u00 = __shfl_sync(0xffffffffu, b0_0[0], src_base + g);
-          const float u01 = __shfl_sync(0xffffffffu, b0_0[1], src_base + g);
-          const float u02 = __shfl_sync(0xffffffffu, b0_0[2], src_base + g);
-          const float u03 = __shfl_sync(0xffffffffu, b0_0[3], src_base + g);
-          const float u10 = __shfl_sync(0xffffffffu, b0_1[0], src_base + g);
-          const float u11 = __shfl_sync(0xffffffffu, b0_1[1], src_base + g);
-          const float u12 = __shfl_sync(0xffffffffu, b0_1[2], src_base + g);
-          const float u13 = __shfl_sync(0xffffffffu, b0_1[3], src_base + g);
-#pragma unroll
-          for (int q = 0; q < 4; ++q) {{
-            acc0[q][g * 4 + 0] = fmaf(a0[q], u00, fmaf(a1[q], u10, acc0[q][g * 4 + 0]));
-            acc0[q][g * 4 + 1] = fmaf(a0[q], u01, fmaf(a1[q], u11, acc0[q][g * 4 + 1]));
-            acc0[q][g * 4 + 2] = fmaf(a0[q], u02, fmaf(a1[q], u12, acc0[q][g * 4 + 2]));
-            acc0[q][g * 4 + 3] = fmaf(a0[q], u03, fmaf(a1[q], u13, acc0[q][g * 4 + 3]));
-          }}
-        }}
-      }}
-#pragma unroll
-      for (int g = 0; g < (kMaxN1 >> 2); ++g) {{
-        if (g < n1_4) {{
-          const float w00 = __shfl_sync(0xffffffffu, b1_0[0], src_base + g);
-          const float w01 = __shfl_sync(0xffffffffu, b1_0[1], src_base + g);
-          const float w02 = __shfl_sync(0xffffffffu, b1_0[2], src_base + g);
-          const float w03 = __shfl_sync(0xffffffffu, b1_0[3], src_base + g);
-          const float w10 = __shfl_sync(0xffffffffu, b1_1[0], src_base + g);
-          const float w11 = __shfl_sync(0xffffffffu, b1_1[1], src_base + g);
-          const float w12 = __shfl_sync(0xffffffffu, b1_1[2], src_base + g);
-          const float w13 = __shfl_sync(0xffffffffu, b1_1[3], src_base + g);
-#pragma unroll
-          for (int q = 0; q < 4; ++q) {{
-            acc1[q][g * 4 + 0] = fmaf(a0[q], w00, fmaf(a1[q], w10, acc1[q][g * 4 + 0]));
-            acc1[q][g * 4 + 1] = fmaf(a0[q], w01, fmaf(a1[q], w11, acc1[q][g * 4 + 1]));
-            acc1[q][g * 4 + 2] = fmaf(a0[q], w02, fmaf(a1[q], w12, acc1[q][g * 4 + 2]));
-            acc1[q][g * 4 + 3] = fmaf(a0[q], w03, fmaf(a1[q], w13, acc1[q][g * 4 + 3]));
-          }}
-        }}
-      }}
+{chr(10).join(b2_shfl_blocks)}
     }}
   }} else {{
     for (int64_t kb = k_start + warp_k0; kb < k_end; kb += blk_k_stride) {{
@@ -1737,78 +1131,13 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow_b2(
       if (k < k_end && col_m4 < m4) {{
         float av[4];
         {prefix}dynk_load4(A + k * static_cast<int64_t>(M) + (col_m4 << 2), av);
-#pragma unroll
-        for (int g = 0; g < (kMaxN0 >> 2); ++g) {{
-          if (g < n0_4) {{
-            float bv[4];
-            {prefix}dynk_load4(B0 + k * static_cast<int64_t>(N0) + (g << 2), bv);
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {{
-              acc0[q][g * 4 + 0] = fmaf(av[q], bv[0], acc0[q][g * 4 + 0]);
-              acc0[q][g * 4 + 1] = fmaf(av[q], bv[1], acc0[q][g * 4 + 1]);
-              acc0[q][g * 4 + 2] = fmaf(av[q], bv[2], acc0[q][g * 4 + 2]);
-              acc0[q][g * 4 + 3] = fmaf(av[q], bv[3], acc0[q][g * 4 + 3]);
-            }}
-          }}
-        }}
-#pragma unroll
-        for (int g = 0; g < (kMaxN1 >> 2); ++g) {{
-          if (g < n1_4) {{
-            float bv[4];
-            {prefix}dynk_load4(B1 + k * static_cast<int64_t>(N1) + (g << 2), bv);
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {{
-              acc1[q][g * 4 + 0] = fmaf(av[q], bv[0], acc1[q][g * 4 + 0]);
-              acc1[q][g * 4 + 1] = fmaf(av[q], bv[1], acc1[q][g * 4 + 1]);
-              acc1[q][g * 4 + 2] = fmaf(av[q], bv[2], acc1[q][g * 4 + 2]);
-              acc1[q][g * 4 + 3] = fmaf(av[q], bv[3], acc1[q][g * 4 + 3]);
-            }}
-          }}
-        }}
+{chr(10).join(b2_direct_blocks)}
       }}
     }}
   }}
-#pragma unroll
-  for (int j = 0; j < kMaxN0; ++j) {{
-    if (j < N0) {{
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {{
-        float v = acc0[q][j];
-        for (int off = 16; off >= m4_pad; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-        if (sub_r == 0 && col_m4 < m4) sm_r0[warp_id][j][(col_m4 << 2) + q] = v;
-      }}
-    }}
-  }}
-#pragma unroll
-  for (int j = 0; j < kMaxN1; ++j) {{
-    if (j < N1) {{
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {{
-        float v = acc1[q][j];
-        for (int off = 16; off >= m4_pad; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-        if (sub_r == 0 && col_m4 < m4) sm_r1[warp_id][j][(col_m4 << 2) + q] = v;
-      }}
-    }}
-  }}
+{chr(10).join(b2_red_blocks)}
   __syncthreads();
-  const int mn0 = M * N0;
-  for (int idx = tid; idx < mn0; idx += 256) {{
-    const int r_m = idx / N0;
-    const int r_j = idx - r_m * N0;
-    float sum = sm_r0[0][r_j][r_m];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) sum += sm_r0[w][r_j][r_m];
-    atomicAdd(C0 + r_m * ldc0 + r_j, alpha0 * sum);
-  }}
-  const int mn1 = M * N1;
-  for (int idx = tid; idx < mn1; idx += 256) {{
-    const int r_m = idx / N1;
-    const int r_j = idx - r_m * N1;
-    float sum = sm_r1[0][r_j][r_m];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) sum += sm_r1[w][r_j][r_m];
-    atomicAdd(C1 + r_m * ldc1 + r_j, alpha1 * sum);
-  }}
+{chr(10).join(b2_epi_blocks)}
 }}
 """,
         )
@@ -1822,72 +1151,8 @@ __global__ void __launch_bounds__(256) {prefix}dynk_gemm_tn_narrow_b2(
         or uses_dynk_gemm_tn_wmma
         or uses_dynk_gemm_tn_wmma_sum2
     ):
-        bf16_dynk_helpers = (
-            f"""
-template <>
-__device__ __forceinline__ __nv_bfloat16 {prefix}dynk_zero<__nv_bfloat16>() {{
-  return __float2bfloat16(0.0f);
-}}
-template <>
-__device__ __forceinline__ __nv_bfloat16 {prefix}dynk_from_f32<__nv_bfloat16>(float v) {{
-  return __float2bfloat16(v);
-}}
-template <>
-__device__ __forceinline__ float {prefix}dynk_to_f32<__nv_bfloat16>(__nv_bfloat16 v) {{
-  return __bfloat162float(v);
-}}
-__device__ __forceinline__ void {prefix}dynk_load4(const __nv_bfloat16* __restrict__ p, float out[4]) {{
-  const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
-  const __nv_bfloat162 h0 = *reinterpret_cast<const __nv_bfloat162*>(&u.x);
-  const __nv_bfloat162 h1 = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
-  const float2 f0 = __bfloat1622float2(h0);
-  const float2 f1 = __bfloat1622float2(h1);
-  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
-}}
-"""
-            if use_bf16_gemm
-            else ""
-        )
         kernel_defs.insert(
-            0,
-            f"""
-template <typename T>
-__device__ __forceinline__ T {prefix}dynk_zero() {{
-  return static_cast<T>(0.0f);
-}}
-template <>
-__device__ __forceinline__ __half {prefix}dynk_zero<__half>() {{
-  return __float2half(0.0f);
-}}
-template <typename T>
-__device__ __forceinline__ T {prefix}dynk_from_f32(float v) {{
-  return static_cast<T>(v);
-}}
-template <>
-__device__ __forceinline__ __half {prefix}dynk_from_f32<__half>(float v) {{
-  return __float2half_rn(v);
-}}
-template <typename T>
-__device__ __forceinline__ float {prefix}dynk_to_f32(T v) {{
-  return static_cast<float>(v);
-}}
-template <>
-__device__ __forceinline__ float {prefix}dynk_to_f32<__half>(__half v) {{
-  return __half2float(v);
-}}
-__device__ __forceinline__ void {prefix}dynk_load4(const float* __restrict__ p, float out[4]) {{
-  const float4 v = __ldg(reinterpret_cast<const float4*>(p));
-  out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
-}}
-__device__ __forceinline__ void {prefix}dynk_load4(const __half* __restrict__ p, float out[4]) {{
-  const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
-  const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
-  const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
-  const float2 f0 = __half22float2(h0);
-  const float2 f1 = __half22float2(h1);
-  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
-}}
-{bf16_dynk_helpers}""",
+            0, emit_dynk_type_helpers(prefix, use_bf16_gemm=use_bf16_gemm)
         )
 
     n_sid_ac = sym_ids.get(row_sym) if isinstance(row_sym, str) else None
