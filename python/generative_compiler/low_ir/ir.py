@@ -19,7 +19,7 @@ if typing.TYPE_CHECKING:
     from fractions import Fraction
 
 ScalarType = typing.Literal[
-    "f16", "bf16", "f32", "f64", "i32", "i64", "u32", "u64", "bool"
+    "f16", "bf16", "f32", "f64", "i32", "i64", "u8", "u32", "u64", "bool"
 ]
 MemSpace = typing.Literal["global", "shared", "local", "constant"]
 ParallelKind = typing.Literal["serial", "unroll", "parallel_omp", "grid_stride"]
@@ -27,12 +27,15 @@ BarrierKind = typing.Literal[
     "block_sync", "warp_sync", "cp_async_commit", "cp_async_wait"
 ]
 WarpReduceOp = typing.Literal["sum", "max", "min"]
+AtomicOpKind = typing.Literal["add", "or", "max", "min"]
+WarpShuffleOp = typing.Literal["idx", "down", "xor"]
 IntrinsicKind = typing.Literal[
     "thread_id", "block_id", "block_dim", "grid_dim", "lane_id", "warp_id", "global_id"
 ]
 
 _SCALAR_BYTES: dict[str, int] = {
     "bool": 1,
+    "u8": 1,
     "f16": 2,
     "bf16": 2,
     "f32": 4,
@@ -50,6 +53,7 @@ _TENSOR_IR_DTYPE_MAP: dict[str, ScalarType] = {
     "float64": "f64",
     "int32": "i32",
     "int64": "i64",
+    "uint8": "u8",
     "uint32": "u32",
     "uint64": "u64",
     "bool": "bool",
@@ -59,6 +63,7 @@ _TENSOR_IR_DTYPE_MAP: dict[str, ScalarType] = {
     "f64": "f64",
     "i32": "i32",
     "i64": "i64",
+    "u8": "u8",
     "u32": "u32",
     "u64": "u64",
 }
@@ -76,7 +81,7 @@ def is_float_type(dtype: ScalarType) -> bool:
 
 def is_int_type(dtype: ScalarType) -> bool:
     """Return ``True`` for signed or unsigned integer scalar types."""
-    return dtype in ("i32", "i64", "u32", "u64")
+    return dtype in ("i32", "i64", "u8", "u32", "u64")
 
 
 def tensor_dtype_to_low_ir(dtype: str) -> ScalarType:
@@ -121,12 +126,13 @@ class SharedBuffer:
 
     name: str
     dtype: ScalarType
-    num_elems: int
+    num_elems: int = 0
     align: int = 16
+    dynamic: bool = False
 
     @property
     def nbytes(self) -> int:
-        return self.num_elems * scalar_bytes(self.dtype)
+        return 0 if self.dynamic else self.num_elems * scalar_bytes(self.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +204,22 @@ class CastOp:
 
 
 @dataclass(frozen=True)
+class BitCastOp:
+    """Bit-preserving scalar reinterpretation (e.g. ``f32 <-> u32`` or ``f32 <-> i32``)."""
+
+    value: Expr
+    dtype: ScalarType
+
+
+@dataclass(frozen=True)
+class IsNull:
+    """Test whether an optional pointer buffer parameter is null (``buf == nullptr``)."""
+
+    buf: str
+    dtype: ScalarType = "bool"
+
+
+@dataclass(frozen=True)
 class MathCall:
     """Portable elementary math builtin (``exp``, ``sqrt``, ``tanh``, etc.)."""
 
@@ -246,6 +268,8 @@ Expr = (
     | FmaOp
     | SelectOp
     | CastOp
+    | BitCastOp
+    | IsNull
     | MathCall
     | IntrinsicIdx
     | Load
@@ -282,7 +306,7 @@ class Assign:
 
     name: str
     value: Expr
-    op: typing.Literal["=", "+=", "-=", "*="] = "="
+    op: typing.Literal["=", "+=", "-=", "*=", "|=", "&="] = "="
 
 
 @dataclass(frozen=True)
@@ -302,6 +326,19 @@ class AtomicAdd:
     buf: str
     index: Expr
     value: Expr
+    memspace: MemSpace = "global"
+
+
+@dataclass(frozen=True)
+class AtomicOp:
+    """General atomic read-modify-write (``add``, ``or``, ``max``, ``min``) with optional old-value capture."""
+
+    op: AtomicOpKind
+    buf: str
+    index: Expr
+    value: Expr
+    dst: str | None = None
+    dtype: ScalarType = "i32"
     memspace: MemSpace = "global"
 
 
@@ -358,6 +395,37 @@ class WarpReduce:
 
 
 @dataclass(frozen=True)
+class WarpBallot:
+    """32-lane virtual-warp ballot storing active predicate bitmask (``u32``) into ``dst``."""
+
+    dst: str
+    pred: Expr
+    width: int = 32
+
+
+@dataclass(frozen=True)
+class WarpShuffle:
+    """Explicit-width subgroup shuffle (``idx``, ``down``, or ``xor``) storing into ``dst``."""
+
+    op: WarpShuffleOp
+    dst: str
+    src: Expr
+    lane_or_mask: Expr
+    width: int = 32
+    dtype: ScalarType = "f32"
+
+
+@dataclass(frozen=True)
+class BreakStmt:
+    """Structured loop break statement."""
+
+
+@dataclass(frozen=True)
+class ReturnStmt:
+    """Structured early kernel return statement."""
+
+
+@dataclass(frozen=True)
 class AsyncCopy:
     """Asynchronous global-to-shared memory tile transfer (``cp.async`` on sm_80+)."""
 
@@ -389,11 +457,16 @@ Stmt = (
     | Assign
     | Store
     | AtomicAdd
+    | AtomicOp
     | ForLoop
     | IfStmt
     | WhileLoop
     | Barrier
     | WarpReduce
+    | WarpBallot
+    | WarpShuffle
+    | BreakStmt
+    | ReturnStmt
     | AsyncCopy
     | Comment
     | RawStmt
@@ -407,13 +480,13 @@ Stmt = (
 
 @dataclass(frozen=True)
 class KernelFunc:
-    """Self-contained low-level compute kernel executable on CUDA, CPU, or WebGPU."""
+    """Self-contained low-level compute kernel executable on CUDA, HIP, Metal, CPU, or WebGPU."""
 
     name: str
     params: tuple[KernelParam, ...]
     body: tuple[Stmt, ...]
     shared_buffers: tuple[SharedBuffer, ...] = ()
-    launch_bounds: tuple[int, int] | None = None
+    launch_bounds: tuple[int, ...] | None = None
     workgroup_size: tuple[int, int, int] = (256, 1, 1)
     grid_axis_param: str | None = None
     grid_dims: tuple[Expr, Expr, Expr] | None = None
@@ -438,9 +511,9 @@ def expr_free_vars(expr: Expr) -> frozenset[str]:
     """Return all variable names read by ``expr``."""
     if isinstance(expr, Var):
         return frozenset((expr.name,))
-    if isinstance(expr, (Const, IntrinsicIdx)):
+    if isinstance(expr, (Const, IntrinsicIdx, IsNull)):
         return frozenset()
-    if isinstance(expr, (UnaryOp, CastOp)):
+    if isinstance(expr, (UnaryOp, CastOp, BitCastOp)):
         sub = expr.operand if isinstance(expr, UnaryOp) else expr.value
         return expr_free_vars(sub)
     if isinstance(expr, BinaryOp):
@@ -465,13 +538,13 @@ def expr_free_vars(expr: Expr) -> frozenset[str]:
 
 def expr_read_buffers(expr: Expr) -> frozenset[str]:
     """Return all buffer names loaded by ``expr``."""
-    if isinstance(expr, (Var, Const, IntrinsicIdx)):
+    if isinstance(expr, (Var, Const, IntrinsicIdx, IsNull)):
         return frozenset()
     if isinstance(expr, (Load, VectorLoad)):
         return frozenset((expr.buf,)) | expr_read_buffers(expr.index)
     if isinstance(expr, UnaryOp):
         return expr_read_buffers(expr.operand)
-    if isinstance(expr, CastOp):
+    if isinstance(expr, (CastOp, BitCastOp)):
         return expr_read_buffers(expr.value)
     if isinstance(expr, BinaryOp):
         return expr_read_buffers(expr.lhs) | expr_read_buffers(expr.rhs)
@@ -499,11 +572,11 @@ def expr_has_intrinsic(expr: Expr) -> bool:
     """Return ``True`` if ``expr`` references a thread/lane/warp hardware index."""
     if isinstance(expr, IntrinsicIdx):
         return True
-    if isinstance(expr, (Var, Const)):
+    if isinstance(expr, (Var, Const, IsNull)):
         return False
     if isinstance(expr, UnaryOp):
         return expr_has_intrinsic(expr.operand)
-    if isinstance(expr, CastOp):
+    if isinstance(expr, (CastOp, BitCastOp)):
         return expr_has_intrinsic(expr.value)
     if isinstance(expr, BinaryOp):
         return expr_has_intrinsic(expr.lhs) or expr_has_intrinsic(expr.rhs)
@@ -528,7 +601,7 @@ def expr_has_intrinsic(expr: Expr) -> bool:
 
 def map_expr(expr: Expr, fn: typing.Callable[[Expr], Expr]) -> Expr:
     """Bottom-up recursive rewrite of ``expr`` applying ``fn`` to each node."""
-    if isinstance(expr, (Var, Const, IntrinsicIdx)):
+    if isinstance(expr, (Var, Const, IntrinsicIdx, IsNull)):
         return fn(expr)
     if isinstance(expr, UnaryOp):
         new_op = map_expr(expr.operand, fn)
@@ -539,6 +612,10 @@ def map_expr(expr: Expr, fn: typing.Callable[[Expr], Expr]) -> Expr:
     if isinstance(expr, CastOp):
         new_v = map_expr(expr.value, fn)
         rebuilt = expr if new_v is expr.value else CastOp(new_v, expr.dtype)
+        return fn(rebuilt)
+    if isinstance(expr, BitCastOp):
+        new_v = map_expr(expr.value, fn)
+        rebuilt = expr if new_v is expr.value else BitCastOp(new_v, expr.dtype)
         return fn(rebuilt)
     if isinstance(expr, BinaryOp):
         new_l = map_expr(expr.lhs, fn)
@@ -622,6 +699,27 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
             map_expr(stmt.value, fn),
             stmt.memspace,
         )
+    if isinstance(stmt, AtomicOp):
+        return AtomicOp(
+            stmt.op,
+            stmt.buf,
+            map_expr(stmt.index, fn),
+            map_expr(stmt.value, fn),
+            stmt.dst,
+            stmt.dtype,
+            stmt.memspace,
+        )
+    if isinstance(stmt, WarpBallot):
+        return WarpBallot(stmt.dst, map_expr(stmt.pred, fn), stmt.width)
+    if isinstance(stmt, WarpShuffle):
+        return WarpShuffle(
+            stmt.op,
+            stmt.dst,
+            map_expr(stmt.src, fn),
+            map_expr(stmt.lane_or_mask, fn),
+            stmt.width,
+            stmt.dtype,
+        )
     if isinstance(stmt, ForLoop):
         return ForLoop(
             stmt.var,
@@ -658,8 +756,8 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
 
 
 def stmt_has_sync(stmt: Stmt) -> bool:
-    """Return ``True`` if ``stmt`` directly or transitively performs a barrier or warp reduction."""
-    if isinstance(stmt, (Barrier, WarpReduce)):
+    """Return ``True`` if ``stmt`` directly or transitively performs a barrier or subgroup op."""
+    if isinstance(stmt, (Barrier, WarpReduce, WarpBallot, WarpShuffle)):
         return True
     if isinstance(stmt, ForLoop):
         return any(stmt_has_sync(s) for s in stmt.body)
@@ -680,8 +778,12 @@ def stmt_has_intrinsic(stmt: Stmt) -> bool:
         return stmt.init is not None and expr_has_intrinsic(stmt.init)
     if isinstance(stmt, Assign):
         return expr_has_intrinsic(stmt.value)
-    if isinstance(stmt, (Store, AtomicAdd)):
+    if isinstance(stmt, (Store, AtomicAdd, AtomicOp)):
         return expr_has_intrinsic(stmt.index) or expr_has_intrinsic(stmt.value)
+    if isinstance(stmt, WarpBallot):
+        return expr_has_intrinsic(stmt.pred)
+    if isinstance(stmt, WarpShuffle):
+        return expr_has_intrinsic(stmt.src) or expr_has_intrinsic(stmt.lane_or_mask)
     if isinstance(stmt, AsyncCopy):
         return expr_has_intrinsic(stmt.dst_index) or expr_has_intrinsic(stmt.src_index)
     if isinstance(stmt, ForLoop):

@@ -157,11 +157,15 @@ class CounterRngSpec:
     step_multiplier: int = 0x517CC1B727220A95
     item_multiplier: int = 0x9E3779B97F4A7C15
     fast_fp32: bool = True
+    key_buffer: str | None = None
+    key_offset: int = 0
 
     def __post_init__(self) -> None:
         _validate_ident(self.seed_scalar, "CounterRngSpec.seed_scalar")
         _validate_ident(self.counter_ptr, "CounterRngSpec.counter_ptr")
         _validate_ident(self.prefix, "CounterRngSpec.prefix")
+        if self.key_buffer is not None:
+            _validate_ident(self.key_buffer, "CounterRngSpec.key_buffer")
         if self.num_normals < 1 or self.num_normals > 8:
             raise ValueError(f"num_normals must be in [1, 8], got {self.num_normals}")
 
@@ -500,10 +504,17 @@ def _emit_rng_normals_code(
 ) -> list[str]:
     is_gpu = target in ("cuda", "hip")
     is_hip = target == "hip"
+    if rng.key_buffer is not None:
+        if rng.key_offset == 0:
+            item_key_expr = f"static_cast<uint64_t>({rng.key_buffer}[{idx_var}])"
+        else:
+            item_key_expr = f"static_cast<uint64_t>({rng.key_buffer}[{idx_var}] + ({rng.key_offset}))"
+    else:
+        item_key_expr = f"static_cast<uint64_t>({idx_var})"
     lines: list[str] = [
         f"    const uint64_t _rng_step = ({rng.counter_ptr} != nullptr) ? (*{rng.counter_ptr}) : 0ULL;",
         f"    const uint64_t _rng_sseed = ({rng.counter_ptr} != nullptr) ? ({rng.seed_scalar} ^ (_rng_step * {rng.step_multiplier}ULL)) : {rng.seed_scalar};",
-        f"    const uint64_t _rng_base = _rng_sseed ^ (static_cast<uint64_t>({idx_var}) * {rng.item_multiplier}ULL);",
+        f"    const uint64_t _rng_base = _rng_sseed ^ ({item_key_expr} * {rng.item_multiplier}ULL);",
     ]
     n_pairs = (rng.num_normals + 1) // 2
     for p in range(n_pairs):
@@ -597,6 +608,9 @@ def _build_param_list(
         fwd.append(spec.rng.seed_scalar)
         params.append(f"const uint64_t*{restrict} {spec.rng.counter_ptr}")
         fwd.append(spec.rng.counter_ptr)
+        if spec.rng.key_buffer is not None:
+            params.append(f"const int32_t*{restrict} {spec.rng.key_buffer}")
+            fwd.append(spec.rng.key_buffer)
 
     for buf in spec.buffers:
         ct = _CTYPE_MAP[buf.dtype]

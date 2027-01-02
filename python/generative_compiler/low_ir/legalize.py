@@ -43,8 +43,11 @@ from .ir import (
     Assign,
     AsyncCopy,
     AtomicAdd,
+    AtomicOp,
     Barrier,
     BinaryOp,
+    BitCastOp,
+    BreakStmt,
     BufferParam,
     CastOp,
     Comment,
@@ -55,12 +58,14 @@ from .ir import (
     ForLoop,
     IfStmt,
     IntrinsicIdx,
+    IsNull,
     KernelFunc,
     KernelParam,
     Let,
     Load,
     LowIrModule,
     MathCall,
+    ReturnStmt,
     ScalarParam,
     ScalarType,
     SelectOp,
@@ -70,7 +75,9 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    WarpBallot,
     WarpReduce,
+    WarpShuffle,
     WhileLoop,
     is_float_type,
     map_expr,
@@ -589,6 +596,33 @@ def lower_fp64_to_fp32(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         st.memspace,
                     )
                 )
+            elif isinstance(st, AtomicOp):
+                out.append(
+                    AtomicOp(
+                        st.op,
+                        st.buf,
+                        map_expr(st.index, _demote_expr),
+                        map_expr(st.value, _demote_expr),
+                        st.dst,
+                        _demote_dtype(st.dtype),
+                        st.memspace,
+                    )
+                )
+            elif isinstance(st, WarpBallot):
+                out.append(
+                    WarpBallot(st.dst, map_expr(st.pred, _demote_expr), st.width)
+                )
+            elif isinstance(st, WarpShuffle):
+                out.append(
+                    WarpShuffle(
+                        st.op,
+                        st.dst,
+                        map_expr(st.src, _demote_expr),
+                        map_expr(st.lane_or_mask, _demote_expr),
+                        st.width,
+                        _demote_dtype(st.dtype),
+                    )
+                )
             elif isinstance(st, ForLoop):
                 out.append(
                     ForLoop(
@@ -706,7 +740,7 @@ def _expr_mentions_f64(expr: Expr) -> bool:
         return True
     if isinstance(expr, UnaryOp):
         return _expr_mentions_f64(expr.operand)
-    if isinstance(expr, CastOp):
+    if isinstance(expr, (CastOp, BitCastOp)):
         return _expr_mentions_f64(expr.value)
     if isinstance(expr, BinaryOp):
         return _expr_mentions_f64(expr.lhs) or _expr_mentions_f64(expr.rhs)
@@ -743,8 +777,18 @@ def _stmts_mention_f64(stmts: tuple[Stmt, ...]) -> bool:
         elif isinstance(st, Assign):
             if _expr_mentions_f64(st.value):
                 return True
-        elif isinstance(st, (Store, AtomicAdd)):
+        elif isinstance(st, (Store, AtomicAdd, AtomicOp)):
             if _expr_mentions_f64(st.index) or _expr_mentions_f64(st.value):
+                return True
+        elif isinstance(st, WarpBallot):
+            if _expr_mentions_f64(st.pred):
+                return True
+        elif isinstance(st, WarpShuffle):
+            if (
+                st.dtype == "f64"
+                or _expr_mentions_f64(st.src)
+                or _expr_mentions_f64(st.lane_or_mask)
+            ):
                 return True
         elif isinstance(st, ForLoop):
             if (
@@ -1116,8 +1160,10 @@ def lower_fp64_to_dekker_df64(
         if expr.dtype == "f64":
             ah, al = _lower_f64_expr(expr, out)
             return BinaryOp("+", ah, al, "f32")
-        if isinstance(expr, (Var, Const, IntrinsicIdx)):
+        if isinstance(expr, (Var, Const, IntrinsicIdx, IsNull)):
             return expr
+        if isinstance(expr, BitCastOp):
+            return BitCastOp(_lower_non_f64_expr(expr.value, out), expr.dtype)
         if isinstance(expr, UnaryOp):
             return UnaryOp(expr.op, _lower_non_f64_expr(expr.operand, out), expr.dtype)
         if isinstance(expr, CastOp):
@@ -1277,6 +1323,54 @@ def lower_fp64_to_dekker_df64(
                         st.memspace,
                     )
                 )
+            elif isinstance(st, AtomicOp):
+                if st.buf in f64_buffers or st.value.dtype == "f64":
+                    raise LowIrVerificationError(
+                        f"kernel {cur_kernel.name!r}: AtomicOp on f64 buffer {st.buf!r} "
+                        "is unsupported under fp64_policy='dekker_df64'"
+                    )
+                out.append(
+                    AtomicOp(
+                        st.op,
+                        st.buf,
+                        _lower_non_f64_expr(st.index, out),
+                        _lower_non_f64_expr(st.value, out),
+                        st.dst,
+                        st.dtype,
+                        st.memspace,
+                    )
+                )
+            elif isinstance(st, WarpBallot):
+                out.append(
+                    WarpBallot(st.dst, _lower_non_f64_expr(st.pred, out), st.width)
+                )
+            elif isinstance(st, WarpShuffle):
+                if st.dtype == "f64" or st.src.dtype == "f64":
+                    src_hi, src_lo = _lower_f64_expr(st.src, out)
+                    lm_e = _lower_non_f64_expr(st.lane_or_mask, out)
+                    out.append(
+                        WarpShuffle(
+                            st.op, f"{st.dst}_hi", src_hi, lm_e, st.width, "f32"
+                        )
+                    )
+                    out.append(
+                        WarpShuffle(
+                            st.op, f"{st.dst}_lo", src_lo, lm_e, st.width, "f32"
+                        )
+                    )
+                else:
+                    out.append(
+                        WarpShuffle(
+                            st.op,
+                            st.dst,
+                            _lower_non_f64_expr(st.src, out),
+                            _lower_non_f64_expr(st.lane_or_mask, out),
+                            st.width,
+                            st.dtype,
+                        )
+                    )
+            elif isinstance(st, (BreakStmt, ReturnStmt)):
+                out.append(st)
             elif isinstance(st, ForLoop):
                 out.append(
                     ForLoop(
