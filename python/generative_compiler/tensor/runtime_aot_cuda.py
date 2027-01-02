@@ -10,10 +10,21 @@ from typing import TYPE_CHECKING
 
 from ._runtime_aot_lowir import (
     emit_aot_helper_cuda_kernels,
+    emit_broadcast_general_cuda_kernel,
+    emit_einsum_general_cuda_kernel,
+    emit_einsum_scalar_cuda_kernel,
     emit_elementwise_add_cuda_kernel,
     emit_elementwise_binary_cuda_kernel,
     emit_elementwise_unary_math_cuda_kernel,
+    emit_grouped_einsum_general_cuda_kernel,
+    emit_grouped_einsum_tiled_cuda_kernel,
     emit_ordered_outer_sum_cuda_kernel,
+    emit_reduce_general_cuda_kernel,
+    emit_runtime_segment_op_cuda_kernel,
+    emit_runtime_segment_sum_warp_cuda_kernel,
+    emit_strided_copy_cuda_kernel,
+    emit_transpose_coalesced_cuda_kernel,
+    emit_transpose_tiled_cuda_kernel,
 )
 from .scaled_arithmetic import emit_scaled_bilinear
 
@@ -40,9 +51,6 @@ from .runtime_aot_plan import (
     _emit_arena_query,
     _emit_fused_group_body,
     _emit_work_query,
-    _flat_coords_expr,
-    _flat_dims_coords_expr,
-    _fraction_hex,
     _FusedGroupDialect,
     _GemmAccumOverride,
     _grouped_gemm_recipe,
@@ -441,8 +449,8 @@ def _emit_cuda_node(
         return f"static_cast<float>({expr})" if is_fp32 else expr
 
     size = _spec_size(node.spec, shape_spec, checked=True)
-    dim_params = shape_spec.all_dim_params()
     dim_args = shape_spec.all_dim_args()
+    dim_names = shape_spec.all_dim_names
     kname = f"{fn_name}_k{node_idx}"
     op = node.op
     if op == "constant":
@@ -611,115 +619,15 @@ def _emit_cuda_node(
             return [
                 f"  if ({size}) {{ launch_cuda_batched_transpose({names[src]}, {out_ptr}, {group_dims[0]}, {group_dims[2]}, {group_dims[1]}, stream); }}"
             ]
-        g_vars = [f"tg{g}" for g in range(g_count)]
-        g_params = ", ".join(f"std::size_t {v}" for v in g_vars)
         g_host_decls = [
             f"    const std::size_t aot_g{g} = {group_dims[g]};" for g in range(g_count)
         ]
         g_call_args = ", ".join(f"aot_g{g}" for g in range(g_count))
-        src_group_vars = [g_vars[perm.index(s)] for s in range(g_count)]
         if perm[-1] != g_count - 1:
-            # Higher-rank transpose with uncoalesced innermost source read:
-            # emit a 32x32 padded shared-memory tiled kernel (dim3(32, 8)) along
-            # the innermost source group (i_last) and innermost output group
-            # (o_last) for full-warp coalesced reads and writes.
             o_last = g_count - 1
-            src_o = perm[o_last]
             i_last = perm.index(g_count - 1)
             other_groups = [g for g in range(g_count) if g not in (i_last, o_last)]
-            m_var = g_vars[i_last]
-            n_var = g_vars[o_last]
-            stride_lines: list[str] = []
-            for s in range(g_count - 2, -1, -1):
-                if s == g_count - 2:
-                    stride_lines.append(
-                        f"  const std::size_t ts{s} = {src_group_vars[g_count - 1]};"
-                    )
-                else:
-                    stride_lines.append(
-                        f"  const std::size_t ts{s} = ts{s + 1} * {src_group_vars[s + 1]};"
-                    )
-            for g in range(g_count - 2, -1, -1):
-                if g == g_count - 2:
-                    stride_lines.append(
-                        f"  const std::size_t to{g} = {g_vars[g_count - 1]};"
-                    )
-                else:
-                    stride_lines.append(
-                        f"  const std::size_t to{g} = to{g + 1} * {g_vars[g + 1]};"
-                    )
-            other_prod = " * ".join(g_vars[g] for g in other_groups)
-            body = [
-                f"static __global__ void {kname}(const {st}* __restrict__ a0, {st}* __restrict__ out, {g_params}) {{",
-                f"  __shared__ {st} tile[32][33];",
-                *stride_lines,
-                "  const unsigned tx = threadIdx.x;",
-                "  const unsigned ty = threadIdx.y;",
-                f"  const std::size_t tiles_r = ({m_var} + 31U) >> 5U;",
-                f"  const std::size_t tiles_c = ({n_var} + 31U) >> 5U;",
-                "  const std::size_t tiles_rc = tiles_r * tiles_c;",
-                f"  const std::size_t total_tiles = ({other_prod}) * tiles_rc;",
-                "  for (std::size_t t = blockIdx.x; t < total_tiles; t += gridDim.x) {",
-                "    std::size_t batch_idx, tr, tc;",
-                "    if (total_tiles <= 0xffff0000U) {",
-                "      const unsigned t32 = static_cast<unsigned>(t);",
-                "      const unsigned trc32 = static_cast<unsigned>(tiles_rc);",
-                "      const unsigned tc32 = static_cast<unsigned>(tiles_c);",
-                "      const unsigned b32 = t32 / trc32;",
-                "      const unsigned rem32 = t32 - b32 * trc32;",
-                "      const unsigned r32 = rem32 / tc32;",
-                "      batch_idx = b32; tr = r32; tc = rem32 - r32 * tc32;",
-                "    } else {",
-                "      batch_idx = t / tiles_rc;",
-                "      const std::size_t rem_t = t - batch_idx * tiles_rc;",
-                "      tr = rem_t / tiles_c;",
-                "      tc = rem_t - tr * tiles_c;",
-                "    }",
-                "    std::size_t brem = batch_idx;",
-            ]
-            other_vars = [f"tb{k}" for k in range(len(other_groups))]
-            for k in range(len(other_groups) - 1, -1, -1):
-                g_dim = g_vars[other_groups[k]]
-                if k == 0:
-                    body.append(f"    const std::size_t {other_vars[k]} = brem;")
-                else:
-                    body.append(
-                        f"    const std::size_t {other_vars[k]} = brem % {g_dim};"
-                    )
-                    body.append(f"    brem /= {g_dim};")
-            src_base_terms = [
-                f"{other_vars[k]} * ts{perm[g]}" for k, g in enumerate(other_groups)
-            ]
-            out_base_terms = [
-                f"{other_vars[k]} * to{g}" for k, g in enumerate(other_groups)
-            ]
-            body += [
-                f"    const std::size_t src_base = {' + '.join(src_base_terms)};",
-                f"    const std::size_t out_base = {' + '.join(out_base_terms)};",
-                "    const std::size_t r_in = (tr << 5U) + tx;",
-                "    const std::size_t c_in0 = (tc << 5U) + ty;",
-                f"    if (r_in < {m_var}) {{",
-                "      #pragma unroll",
-                "      for (unsigned k = 0U; k < 32U; k += 8U) {",
-                "        const std::size_t c_in = c_in0 + k;",
-                f"        if (c_in < {n_var}) tile[ty + k][tx] = a0[src_base + c_in * ts{src_o} + r_in];",
-                "      }",
-                "    }",
-                "    __syncthreads();",
-                "    const std::size_t c_out = (tc << 5U) + tx;",
-                "    const std::size_t r_out0 = (tr << 5U) + ty;",
-                f"    if (c_out < {n_var}) {{",
-                "      #pragma unroll",
-                "      for (unsigned k = 0U; k < 32U; k += 8U) {",
-                "        const std::size_t r_out = r_out0 + k;",
-                f"        if (r_out < {m_var}) out[out_base + r_out * to{i_last} + c_out] = tile[tx][ty + k];",
-                "      }",
-                "    }",
-                "    __syncthreads();",
-                "  }",
-                "}",
-            ]
-            kernels.append("\n".join(body))
+            kernels.append(emit_transpose_tiled_cuda_kernel(kname, perm, st))
             other_host_prod = " * ".join(f"aot_g{g}" for g in other_groups)
             return [
                 f"  if ({size}) {{",
@@ -732,57 +640,7 @@ def _emit_cuda_node(
                 '    check_cuda_call(cudaGetLastError(), "AOT CUDA transpose");',
                 "  }",
             ]
-        # Innermost group is already contiguous in both source and output:
-        # coalesced collapsed-axis 1D kernel with 32-bit division fast path
-        # when n fits in uint32 (avoids emulated 64-bit integer divisions).
-        body = [
-            f"static __global__ void {kname}(const {st}* __restrict__ a0, {st}* __restrict__ out, std::size_t n, {g_params}) {{",
-            f"  (void){g_vars[0]};",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-            "  if (n <= 0xffff0000U) {",
-            "    unsigned int rem32 = static_cast<unsigned int>(flat);",
-        ]
-        out_coords32 = [""] * g_count
-        for axis in reversed(range(g_count)):
-            if axis == 0:
-                body.append("    const unsigned int u0 = rem32;")
-            else:
-                body += [
-                    f"    const unsigned int d{axis} = static_cast<unsigned int>({g_vars[axis]});",
-                    f"    const unsigned int q{axis} = rem32 / d{axis};",
-                    f"    const unsigned int u{axis} = rem32 - q{axis} * d{axis};",
-                    f"    rem32 = q{axis};",
-                ]
-            out_coords32[axis] = f"u{axis}"
-        src_coords32 = [""] * g_count
-        src_dims32 = [""] * g_count
-        for out_axis, src_axis in enumerate(perm):
-            src_coords32[src_axis] = out_coords32[out_axis]
-            src_dims32[src_axis] = f"static_cast<unsigned int>({g_vars[out_axis]})"
-        src_idx32 = _flat_dims_coords_expr(src_coords32, src_dims32)
-        body += [
-            f"    out[flat] = a0[{src_idx32}];",
-            "    return;",
-            "  }",
-            "  std::size_t rem = flat;",
-        ]
-        out_coords = [""] * g_count
-        for axis in reversed(range(g_count)):
-            if axis == 0:
-                body.append("  const std::size_t c0 = rem;")
-            else:
-                body += [
-                    f"  const std::size_t c{axis} = rem % {g_vars[axis]};",
-                    f"  rem /= {g_vars[axis]};",
-                ]
-            out_coords[axis] = f"c{axis}"
-        src_coords = [""] * g_count
-        for out_axis, src_axis in enumerate(perm):
-            src_coords[src_axis] = out_coords[out_axis]
-        src_idx = _flat_dims_coords_expr(src_coords, src_group_vars)
-        body += [f"  out[flat] = a0[{src_idx}];", "}"]
-        kernels.append("\n".join(body))
+        kernels.append(emit_transpose_coalesced_cuda_kernel(kname, perm, st))
         return [
             f"  if ({size}) {{",
             *g_host_decls,
@@ -813,28 +671,12 @@ def _emit_cuda_node(
             return [
                 f'  if ({size}) {{ broadcast_trailing_kernel<<<cuda_grid({size}), 256, 0, stream>>>({names[src]}, {out_ptr}, {size}, {inner}); check_cuda_call(cudaGetLastError(), "AOT CUDA broadcast"); }}'
             ]
-        body = [
-            f"static __global__ void {kname}(const {st}* __restrict__ a0, {st}* __restrict__ out, std::size_t n, {dim_params}) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-            "  std::size_t rem = flat;",
-        ]
-        coords = [""] * rank
-        used_axes = set(axes)
-        min_used = min(used_axes)
-        for axis in range(rank - 1, min_used - 1, -1):
-            dim = dims[axis]
-            if axis in used_axes:
-                if axis == 0:
-                    body.append("  const std::size_t c0 = rem;")
-                else:
-                    body.append(f"  const std::size_t c{axis} = rem % ({dim});")
-            if axis > min_used:
-                body.append(f"  rem /= ({dim});")
-            coords[axis] = f"c{axis}"
-        src_idx = _flat_coords_expr([coords[a] for a in axes], src.spec, shape_spec)
-        body += [f"  out[flat] = a0[{src_idx}];", "}"]
-        kernels.append("\n".join(body))
+        src_dims = [shape_spec.dimension_for_index(idx) for idx in src.spec.indices]
+        kernels.append(
+            emit_broadcast_general_cuda_kernel(
+                kname, axes, dims, src_dims, dim_names, st
+            )
+        )
         return [
             f'  if ({size}) {{ {kname}<<<cuda_grid({size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {size}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA broadcast"); }}'
         ]
@@ -844,8 +686,6 @@ def _emit_cuda_node(
         src_rank = len(src.spec.indices)
         kept = [ax for ax in range(src_rank) if ax not in reduced]
         if not kept and reduced:
-            # Multi-block grid-stride parallel scalar reduction using warp
-            # shuffles and FP64 atomic accumulation across all SMs.
             src_total = _spec_size(src.spec, shape_spec, checked=True)
             return [
                 f'  check_cuda_call(cudaMemsetAsync({out_ptr}, 0, sizeof({st}), stream), "AOT CUDA reduce zero");',
@@ -883,71 +723,31 @@ def _emit_cuda_node(
             return [
                 f"  if ({size}) {{ launch_cuda_reduce_leading({names[src]}, {out_ptr}, {outer}, {size}, stream); }}"
             ]
-        body = [
-            f"static __global__ void {kname}(const {st}* __restrict__ a0, {st}* __restrict__ out, std::size_t n, {dim_params}) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-        ]
-        if kept:
-            body.append("  std::size_t rem = flat;")
-        src_coords = [""] * src_rank
-        for idx_k, ax in enumerate(reversed(kept)):
-            dim = shape_spec.dimension_for_index(src.spec.indices[ax])
-            if idx_k == len(kept) - 1:
-                body.append(f"  const std::size_t c{ax} = rem;")
-            else:
-                body += [
-                    f"  const std::size_t c{ax} = rem % ({dim});",
-                    f"  rem /= ({dim});",
-                ]
-            src_coords[ax] = f"c{ax}"
-        body.append(f"  {st} sum = {zero_lit};")
-        indent = "  "
-        for ax in reduced:
-            dim = shape_spec.dimension_for_index(src.spec.indices[ax])
-            body.append(
-                f"{indent}for (std::size_t c{ax} = 0; c{ax} < ({dim}); ++c{ax}) {{"
+        src_dims = [shape_spec.dimension_for_index(idx) for idx in src.spec.indices]
+        kernels.append(
+            emit_reduce_general_cuda_kernel(
+                kname, src_dims, kept, reduced, dim_names, st
             )
-            src_coords[ax] = f"c{ax}"
-            indent += "  "
-        src_idx = _flat_coords_expr(src_coords, src.spec, shape_spec)
-        body.append(f"{indent}sum += a0[{src_idx}];")
-        for _ in reduced:
-            indent = indent[:-2]
-            body.append(f"{indent}}}")
-        body += ["  out[flat] = sum;", "}"]
-        kernels.append("\n".join(body))
+        )
         return [
             f'  if ({size}) {{ {kname}<<<cuda_grid({size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {size}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA reduce"); }}'
         ]
     if op == "slice":
         src = node.inputs[0]
         ranges = node.attrs["ranges"]
-        rank = len(node.spec.indices)
         if shape_spec.offset_for_slice is None:
             raise ValueError("slice lowering requires shape_spec.offset_for_slice")
         offsets = [
             shape_spec.offset_for_slice(src.spec.indices[ax], start, stop)
             for ax, (start, stop) in enumerate(ranges)
         ]
-        body = [
-            f"static __global__ void {kname}(const {st}* a0, {st}* out, std::size_t n, {dim_params}) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-            "  std::size_t rem = flat;",
-        ]
-        src_coords = [""] * rank
-        for axis in reversed(range(rank)):
-            dim = shape_spec.dimension_for_index(node.spec.indices[axis])
-            body += [
-                f"  const std::size_t c{axis} = rem % ({dim});",
-                f"  rem /= ({dim});",
-            ]
-            off = offsets[axis]
-            src_coords[axis] = f"c{axis}" if off == "0" else f"(({off}) + c{axis})"
-        src_idx = _flat_coords_expr(src_coords, src.spec, shape_spec)
-        body += [f"  out[flat] = a0[{src_idx}];", "}"]
-        kernels.append("\n".join(body))
+        out_dims = [shape_spec.dimension_for_index(idx) for idx in node.spec.indices]
+        src_dims = [shape_spec.dimension_for_index(idx) for idx in src.spec.indices]
+        kernels.append(
+            emit_strided_copy_cuda_kernel(
+                kname, out_dims, src_dims, dim_names, st, scatter=False, offsets=offsets
+            )
+        )
         return [
             f'  if ({size}) {{ {kname}<<<cuda_grid({size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {size}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA slice"); }}'
         ]
@@ -969,26 +769,14 @@ def _emit_cuda_node(
                 node.spec.indices[axis], start, start + len(node.attrs["positions"])
             )
         src_size = _spec_size(src.spec, shape_spec, checked=True)
-        rank = len(src.spec.indices)
-        body = [
-            f"static __global__ void {kname}(const {st}* a0, {st}* out, std::size_t n, {dim_params}) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-            "  std::size_t rem = flat;",
-        ]
-        dst_coords = [""] * rank
-        for ax in reversed(range(rank)):
-            dim = shape_spec.dimension_for_index(src.spec.indices[ax])
-            body += [
-                f"  const std::size_t c{ax} = rem % ({dim});",
-                f"  rem /= ({dim});",
-            ]
-            dst_coords[ax] = (
-                f"(({offset}) + c{ax})" if (ax == axis and offset != "0") else f"c{ax}"
+        src_dims = [shape_spec.dimension_for_index(idx) for idx in src.spec.indices]
+        dst_dims = [shape_spec.dimension_for_index(idx) for idx in node.spec.indices]
+        offsets = [offset if ax == axis else "0" for ax in range(len(src_dims))]
+        kernels.append(
+            emit_strided_copy_cuda_kernel(
+                kname, src_dims, dst_dims, dim_names, st, scatter=True, offsets=offsets
             )
-        dst_idx = _flat_coords_expr(dst_coords, node.spec, shape_spec)
-        body += [f"  out[{dst_idx}] = a0[flat];", "}"]
-        kernels.append("\n".join(body))
+        )
         return [
             f'  if ({size}) {{ fill_value_kernel<<<cuda_grid({size}), 256, 0, stream>>>({out_ptr}, {size}, {zero_lit}); check_cuda_call(cudaGetLastError(), "AOT CUDA scatter zero"); }}',
             f'  if ({src_size}) {{ {kname}<<<cuda_grid({src_size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {src_size}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA scatter_add"); }}',
@@ -1010,53 +798,36 @@ def _emit_cuda_node(
             offset = offset_fn(
                 src.spec.indices[axis], start, start + len(node.attrs["positions"])
             )
-        rank = len(node.spec.indices)
-        body = [
-            f"static __global__ void {kname}(const {st}* a0, {st}* out, std::size_t n, {dim_params}) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-            "  std::size_t rem = flat;",
-        ]
-        src_coords = [""] * rank
-        for ax in reversed(range(rank)):
-            dim = shape_spec.dimension_for_index(node.spec.indices[ax])
-            body += [
-                f"  const std::size_t c{ax} = rem % ({dim});",
-                f"  rem /= ({dim});",
-            ]
-            src_coords[ax] = (
-                f"(({offset}) + c{ax})" if (ax == axis and offset != "0") else f"c{ax}"
+        out_dims = [shape_spec.dimension_for_index(idx) for idx in node.spec.indices]
+        src_dims = [shape_spec.dimension_for_index(idx) for idx in src.spec.indices]
+        offsets = [offset if ax == axis else "0" for ax in range(len(out_dims))]
+        kernels.append(
+            emit_strided_copy_cuda_kernel(
+                kname, out_dims, src_dims, dim_names, st, scatter=False, offsets=offsets
             )
-        src_idx = _flat_coords_expr(src_coords, src.spec, shape_spec)
-        body += [f"  out[flat] = a0[{src_idx}];", "}"]
-        kernels.append("\n".join(body))
+        )
         return [
             f'  if ({size}) {{ {kname}<<<cuda_grid({size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {size}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA indexed_gather"); }}'
         ]
     if op == "concat":
         axis = node.attrs["axis"]
-        rank = len(node.spec.indices)
+        dst_dims = [shape_spec.dimension_for_index(idx) for idx in node.spec.indices]
         launches = []
         for idx_src, src in enumerate(node.inputs):
             sub_kname = f"{kname}_s{idx_src}"
             src_size = _spec_size(src.spec, shape_spec, checked=True)
-            body = [
-                f"static __global__ void {sub_kname}(const {st}* a0, {st}* out, std::size_t n, std::size_t axis_offset, {dim_params}) {{",
-                "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-                "  if (flat >= n) return;",
-                "  std::size_t rem = flat;",
-            ]
-            dst_coords = [""] * rank
-            for ax in reversed(range(rank)):
-                dim = shape_spec.dimension_for_index(src.spec.indices[ax])
-                body += [
-                    f"  const std::size_t c{ax} = rem % ({dim});",
-                    f"  rem /= ({dim});",
-                ]
-                dst_coords[ax] = f"(axis_offset + c{ax})" if ax == axis else f"c{ax}"
-            dst_idx = _flat_coords_expr(dst_coords, node.spec, shape_spec)
-            body += [f"  out[{dst_idx}] = a0[flat];", "}"]
-            kernels.append("\n".join(body))
+            src_dims = [shape_spec.dimension_for_index(idx) for idx in src.spec.indices]
+            kernels.append(
+                emit_strided_copy_cuda_kernel(
+                    sub_kname,
+                    src_dims,
+                    dst_dims,
+                    dim_names,
+                    st,
+                    scatter=True,
+                    dynamic_axis=axis,
+                )
+            )
             launches.append(
                 (
                     sub_kname,
@@ -1080,118 +851,54 @@ def _emit_cuda_node(
         output = tuple(node.attrs["output"])
         dims = _label_dims(node, shape_spec)
         reduced = [lbl for lbl in sorted(dims) if lbl not in output]
+        in_i64 = tuple(src.spec.dtype == "int64" for src in node.inputs)
+        src_dims_all = tuple(
+            tuple(shape_spec.dimension_for_index(idx) for idx in src.spec.indices)
+            for src in node.inputs
+        )
         if not output and reduced:
-            # Multi-block grid-stride parallel scalar einsum across all SMs
-            # using warp shuffles and FP64 atomic accumulation.
             red_dims = [dims[lbl] for lbl in reduced]
             red_total = (
                 red_dims[0]
                 if len(red_dims) == 1
                 else "checked_product({" + ", ".join(red_dims) + "})"
             )
-            alpha_hex = _lit(_fraction_hex(node.attrs["coefficient"]))
             all_flat_match = all(
                 tuple(src_labels) == tuple(reduced) for src_labels in labels
             )
-            if all_flat_match:
-                factors = [f"a{i}[aot_idx]" for i in range(len(node.inputs))]
-                body = [
-                    f"static __global__ void {kname}({sig_inputs}{st}* out, std::size_t aot_total) {{",
-                    f"  {st} aot_sum = {zero_lit};",
-                    "  const std::size_t aot_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-                    "  const std::size_t aot_stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;",
-                    "  for (std::size_t aot_idx = aot_tid; aot_idx < aot_total; aot_idx += aot_stride) {",
-                    f"    aot_sum += {' * '.join(factors)};",
-                    "  }",
-                    f"  const {st} block_sum = block_reduce_sum_256(aot_sum);",
-                    f"  if (threadIdx.x == 0U) atomicAdd(out, {alpha_hex} * block_sum);",
-                    "}",
-                ]
-                kernels.append("\n".join(body))
-                return [
-                    f'  check_cuda_call(cudaMemsetAsync({out_ptr}, 0, sizeof({st}), stream), "AOT CUDA einsum zero");',
-                    f'  if ({red_total}) {{ {kname}<<<cuda_reduce_grid({red_total}), 256, 0, stream>>>({call_inputs}{out_ptr}, {red_total}); check_cuda_call(cudaGetLastError(), "AOT CUDA einsum"); }}',
-                ]
-
-            body = [
-                f"static __global__ void {kname}({sig_inputs}{st}* out, std::size_t aot_total, {dim_params}) {{",
-                f"  {st} aot_sum = {zero_lit};",
-                "  const std::size_t aot_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-                "  const std::size_t aot_stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;",
-                "  for (std::size_t aot_idx = aot_tid; aot_idx < aot_total; aot_idx += aot_stride) {",
-            ]
-            if len(reduced) == 1:
-                body.append(f"    const std::size_t l{reduced[0]} = aot_idx;")
-            else:
-                body.append("    std::size_t aot_rem = aot_idx;")
-                for pos in range(len(reduced) - 1, -1, -1):
-                    lbl = reduced[pos]
-                    dim = dims[lbl]
-                    if pos == 0:
-                        body.append(f"    const std::size_t l{lbl} = aot_rem;")
-                    else:
-                        body.append(
-                            f"    const std::size_t l{lbl} = aot_rem % ({dim});"
-                        )
-                        body.append(f"    aot_rem /= ({dim});")
-            factors = []
-            for idx_src, (src, src_labels) in enumerate(
-                zip(node.inputs, labels, strict=True)
-            ):
-                idx = _flat_coords_expr(
-                    [f"l{lbl}" for lbl in src_labels], src.spec, shape_spec
+            kernels.append(
+                emit_einsum_scalar_cuda_kernel(
+                    kname,
+                    in_i64,
+                    labels,
+                    src_dims_all,
+                    reduced,
+                    dims,
+                    dim_names,
+                    node.attrs["coefficient"],
+                    st,
+                    all_flat_match=all_flat_match,
                 )
-                factors.append(f"a{idx_src}[{idx}]")
-            body += [
-                f"    aot_sum += {' * '.join(factors)};",
-                "  }",
-                f"  const {st} block_sum = block_reduce_sum_256(aot_sum);",
-                f"  if (threadIdx.x == 0U) atomicAdd(out, {alpha_hex} * block_sum);",
-                "}",
-            ]
-            kernels.append("\n".join(body))
+            )
+            dim_tail = "" if all_flat_match else f", {dim_args}"
             return [
                 f'  check_cuda_call(cudaMemsetAsync({out_ptr}, 0, sizeof({st}), stream), "AOT CUDA einsum zero");',
-                f'  if ({red_total}) {{ {kname}<<<cuda_reduce_grid({red_total}), 256, 0, stream>>>({call_inputs}{out_ptr}, {red_total}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA einsum"); }}',
+                f'  if ({red_total}) {{ {kname}<<<cuda_reduce_grid({red_total}), 256, 0, stream>>>({call_inputs}{out_ptr}, {red_total}{dim_tail}); check_cuda_call(cudaGetLastError(), "AOT CUDA einsum"); }}',
             ]
-        body = [
-            f"static __global__ void {kname}({sig_inputs}{st}* out, std::size_t n, {dim_params}) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-        ]
-        if output:
-            body.append("  std::size_t rem = flat;")
-        for lbl in reversed(output):
-            dim = dims[lbl]
-            body += [
-                f"  const std::size_t l{lbl} = rem % ({dim});",
-                f"  rem /= ({dim});",
-            ]
-        body.append(f"  {st} sum = {zero_lit};")
-        indent = "  "
-        for lbl in reduced:
-            dim = dims[lbl]
-            body.append(
-                f"{indent}for (std::size_t l{lbl} = 0; l{lbl} < ({dim}); ++l{lbl}) {{"
+        kernels.append(
+            emit_einsum_general_cuda_kernel(
+                kname,
+                in_i64,
+                labels,
+                src_dims_all,
+                output,
+                reduced,
+                dims,
+                dim_names,
+                node.attrs["coefficient"],
+                st,
             )
-            indent += "  "
-        factors = []
-        for idx_src, (src, src_labels) in enumerate(
-            zip(node.inputs, labels, strict=True)
-        ):
-            idx = _flat_coords_expr(
-                [f"l{lbl}" for lbl in src_labels], src.spec, shape_spec
-            )
-            factors.append(f"a{idx_src}[{idx}]")
-        body.append(f"{indent}sum += {' * '.join(factors)};")
-        for _ in reduced:
-            indent = indent[:-2]
-            body.append(f"{indent}}}")
-        body += [
-            f"  out[flat] = {_lit(_fraction_hex(node.attrs['coefficient']))} * sum;",
-            "}",
-        ]
-        kernels.append("\n".join(body))
+        )
         return [
             f'  if ({size}) {{ {kname}<<<cuda_grid({size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {size}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA einsum"); }}'
         ]
@@ -1205,33 +912,7 @@ def _emit_cuda_node(
         src_axis_dim = src_dims[axis]
         num_seg = dst_dims[axis]
         if axis == len(src.spec.indices) - 1:
-            # Statically inner == 1: assign one 32-thread warp per (o, g) segment
-            # for coalesced reads and warp-shuffle reduction across variable-length segments.
-            body = [
-                f"static __global__ void {kname}({sig_inputs}{st}* out, std::size_t aot_og, std::size_t aot_src_dim, std::size_t aot_num_seg) {{",
-                "  const std::size_t warp_id = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5U;",
-                "  if (warp_id >= aot_og) return;",
-                "  const unsigned lane = threadIdx.x & 31U;",
-                "  const std::size_t g = warp_id % aot_num_seg;",
-                "  const std::size_t o = warp_id / aot_num_seg;",
-                "  const std::int64_t s0 = a1[g];",
-                "  const std::int64_t s1 = a1[g + 1];",
-                "  if (s0 < 0 || s1 < s0 || static_cast<std::size_t>(s1) > aot_src_dim) {",
-                "    if (lane == 0U) out[warp_id] = NAN;",
-                "    return;",
-                "  }",
-                f"  {st} sum = {zero_lit};",
-                f"  const {st}* const base = a0 + o * aot_src_dim;",
-                "  for (std::size_t e = static_cast<std::size_t>(s0) + lane; e < static_cast<std::size_t>(s1); e += 32U) {",
-                "    sum += base[e];",
-                "  }",
-                "  for (int offset = 16; offset > 0; offset >>= 1) {",
-                "    sum += __shfl_down_sync(0xffffffffU, sum, offset);",
-                "  }",
-                "  if (lane == 0U) out[warp_id] = sum;",
-                "}",
-            ]
-            kernels.append("\n".join(body))
+            kernels.append(emit_runtime_segment_sum_warp_cuda_kernel(kname, st))
             return [
                 f"  if ({size}) {{",
                 f"    const std::size_t aot_og = {size};",
@@ -1239,46 +920,17 @@ def _emit_cuda_node(
                 '    check_cuda_call(cudaGetLastError(), "AOT CUDA runtime_segment_sum");',
                 "  }",
             ]
-        # General inner > 1: dispatch 2D block-per-segment when inner >= 64 to
-        # eliminate warp divergence across uneven segments and % inner / inner divides.
         kname_blk = f"{kname}_blk"
-        body_1d = [
-            f"static __global__ void {kname}({sig_inputs}{st}* out, std::size_t n, std::size_t inner, std::size_t src_dim, std::size_t num_seg) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-            "  const std::size_t j = flat % inner;",
-            "  const std::size_t og = flat / inner;",
-            "  const std::size_t g = og % num_seg;",
-            "  const std::size_t o = og / num_seg;",
-            "  const std::int64_t s0 = a1[g];",
-            "  const std::int64_t s1 = a1[g + 1];",
-            "  if (s0 < 0 || s1 < s0 || static_cast<std::size_t>(s1) > src_dim) { out[flat] = NAN; return; }",
-            f"  {st} sum = {zero_lit};",
-            "  for (std::size_t e = static_cast<std::size_t>(s0); e < static_cast<std::size_t>(s1); ++e) {",
-            "    sum += a0[(o * src_dim + e) * inner + j];",
-            "  }",
-            "  out[flat] = sum;",
-            "}",
-        ]
-        body_2d = [
-            f"static __global__ void {kname_blk}({sig_inputs}{st}* out, std::size_t inner, std::size_t src_dim, std::size_t num_seg) {{",
-            "  const std::size_t og = static_cast<std::size_t>(blockIdx.x);",
-            "  const std::size_t j = static_cast<std::size_t>(blockIdx.y) * blockDim.x + threadIdx.x;",
-            "  if (j >= inner) return;",
-            "  const std::size_t g = og % num_seg;",
-            "  const std::size_t o = og / num_seg;",
-            "  const std::int64_t s0 = a1[g];",
-            "  const std::int64_t s1 = a1[g + 1];",
-            "  if (s0 < 0 || s1 < s0 || static_cast<std::size_t>(s1) > src_dim) { out[og * inner + j] = NAN; return; }",
-            f"  {st} sum = {zero_lit};",
-            "  for (std::size_t e = static_cast<std::size_t>(s0); e < static_cast<std::size_t>(s1); ++e) {",
-            "    sum += a0[(o * src_dim + e) * inner + j];",
-            "  }",
-            "  out[og * inner + j] = sum;",
-            "}",
-        ]
-        kernels.append("\n".join(body_1d))
-        kernels.append("\n".join(body_2d))
+        kernels.append(
+            emit_runtime_segment_op_cuda_kernel(
+                kname, st, is_broadcast=False, is_2d=False
+            )
+        )
+        kernels.append(
+            emit_runtime_segment_op_cuda_kernel(
+                kname_blk, st, is_broadcast=False, is_2d=True
+            )
+        )
         og_expr = _product_expr([outer_expr, num_seg])
         return [
             f"  if ({size}) {{",
@@ -1304,41 +956,16 @@ def _emit_cuda_node(
         dst_axis_dim = dst_dims[axis]
         num_seg = src_dims[axis]
         kname_blk = f"{kname}_blk"
-        body_1d = [
-            f"static __global__ void {kname}({sig_inputs}{st}* out, std::size_t src_n, std::size_t out_n, std::size_t inner, std::size_t dst_dim, std::size_t num_seg) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= src_n) return;",
-            "  const std::size_t j = flat % inner;",
-            "  const std::size_t og = flat / inner;",
-            "  const std::size_t g = og % num_seg;",
-            "  const std::size_t o = og / num_seg;",
-            "  const std::int64_t s0 = a1[g];",
-            "  const std::int64_t s1 = a1[g + 1];",
-            "  if (s0 < 0 || s1 < s0 || static_cast<std::size_t>(s1) > dst_dim) { if (out_n > 0) out[0] = NAN; return; }",
-            f"  const {st} val = a0[flat];",
-            "  for (std::size_t e = static_cast<std::size_t>(s0); e < static_cast<std::size_t>(s1); ++e) {",
-            "    out[(o * dst_dim + e) * inner + j] = val;",
-            "  }",
-            "}",
-        ]
-        body_2d = [
-            f"static __global__ void {kname_blk}({sig_inputs}{st}* out, std::size_t out_n, std::size_t inner, std::size_t dst_dim, std::size_t num_seg) {{",
-            "  const std::size_t og = static_cast<std::size_t>(blockIdx.x);",
-            "  const std::size_t j = static_cast<std::size_t>(blockIdx.y) * blockDim.x + threadIdx.x;",
-            "  if (j >= inner) return;",
-            "  const std::size_t g = og % num_seg;",
-            "  const std::size_t o = og / num_seg;",
-            "  const std::int64_t s0 = a1[g];",
-            "  const std::int64_t s1 = a1[g + 1];",
-            "  if (s0 < 0 || s1 < s0 || static_cast<std::size_t>(s1) > dst_dim) { if (out_n > 0) out[0] = NAN; return; }",
-            f"  const {st} val = a0[og * inner + j];",
-            "  for (std::size_t e = static_cast<std::size_t>(s0); e < static_cast<std::size_t>(s1); ++e) {",
-            "    out[(o * dst_dim + e) * inner + j] = val;",
-            "  }",
-            "}",
-        ]
-        kernels.append("\n".join(body_1d))
-        kernels.append("\n".join(body_2d))
+        kernels.append(
+            emit_runtime_segment_op_cuda_kernel(
+                kname, st, is_broadcast=True, is_2d=False
+            )
+        )
+        kernels.append(
+            emit_runtime_segment_op_cuda_kernel(
+                kname_blk, st, is_broadcast=True, is_2d=True
+            )
+        )
         og_expr = _product_expr([outer_expr, num_seg])
         return [
             f'  if ({size}) {{ check_cuda_call(cudaMemsetAsync({out_ptr}, 0, ({size}) * sizeof({st}), stream), "AOT CUDA runtime_segment_broadcast zero"); }}',
@@ -1364,69 +991,15 @@ def _emit_cuda_node(
         elem_dim = shape_spec.dimension_for_index(lhs.spec.indices[0])
         grecipe = _grouped_gemm_recipe(node, shape_spec)
         if grecipe is not None:
-            # 16x16 bank-conflict-free shared-memory tiled cooperative GEMM across
-            # ragged segments [s0, s1) with coalesced global loads for all 4 transposes.
-            a_load_lines = (
-                [
-                    "      const std::size_t ak = kt + ty;",
-                    "      const std::size_t am = tile_row + tx;",
-                    f"      As[tx][ty] = (ak < aot_k && am < aot_m) ? a_e[ak * aot_m + am] : {zero_lit};",
-                ]
-                if grecipe.a_trans
-                else [
-                    "      const std::size_t ak = kt + tx;",
-                    f"      As[ty][tx] = (row < aot_m && ak < aot_k) ? a_e[row * aot_k + ak] : {zero_lit};",
-                ]
+            kernels.append(
+                emit_grouped_einsum_tiled_cuda_kernel(
+                    kname,
+                    a_trans=grecipe.a_trans,
+                    b_trans=grecipe.b_trans,
+                    alpha=node.attrs["coefficient"],
+                    scalar_type=st,
+                )
             )
-            b_load_lines = (
-                [
-                    "      const std::size_t bn = tile_col + ty;",
-                    "      const std::size_t bk = kt + tx;",
-                    f"      Bs[tx][ty] = (bn < aot_n && bk < aot_k) ? b_e[bn * aot_k + bk] : {zero_lit};",
-                ]
-                if grecipe.b_trans
-                else [
-                    "      const std::size_t bk = kt + ty;",
-                    f"      Bs[ty][tx] = (bk < aot_k && col < aot_n) ? b_e[bk * aot_n + col] : {zero_lit};",
-                ]
-            )
-            body = [
-                f"static __global__ void {kname}(const {st}* a0, const {st}* a1, const std::int64_t* a2, {st}* out,",
-                "                               std::size_t aot_elems, std::size_t aot_m, std::size_t aot_k, std::size_t aot_n) {",
-                f"  __shared__ {st} As[16][17];",
-                f"  __shared__ {st} Bs[16][17];",
-                "  const std::size_t g = static_cast<std::size_t>(blockIdx.x);",
-                "  const unsigned tx = threadIdx.x;",
-                "  const unsigned ty = threadIdx.y;",
-                "  const std::size_t tile_row = static_cast<std::size_t>(blockIdx.y) * 16U;",
-                "  const std::size_t tile_col = static_cast<std::size_t>(blockIdx.z) * 16U;",
-                "  const std::size_t row = tile_row + ty;",
-                "  const std::size_t col = tile_col + tx;",
-                "  const std::int64_t s0 = a2[g];",
-                "  const std::int64_t s1 = a2[g + 1];",
-                "  if (s0 < 0 || s1 < s0 || static_cast<std::size_t>(s1) > aot_elems) {",
-                "    if (row < aot_m && col < aot_n) out[(g * aot_m + row) * aot_n + col] = NAN;",
-                "    return;",
-                "  }",
-                f"  {st} acc = {zero_lit};",
-                "  const std::size_t a_stride = aot_m * aot_k;",
-                "  const std::size_t b_stride = aot_k * aot_n;",
-                "  for (std::size_t e = static_cast<std::size_t>(s0); e < static_cast<std::size_t>(s1); ++e) {",
-                f"    const {st}* const a_e = a0 + e * a_stride;",
-                f"    const {st}* const b_e = a1 + e * b_stride;",
-                "    for (std::size_t kt = 0; kt < aot_k; kt += 16U) {",
-                *a_load_lines,
-                *b_load_lines,
-                "      __syncthreads();",
-                "      #pragma unroll",
-                "      for (unsigned p = 0; p < 16U; ++p) acc += As[ty][p] * Bs[p][tx];",
-                "      __syncthreads();",
-                "    }",
-                "  }",
-                f"  if (row < aot_m && col < aot_n) out[(g * aot_m + row) * aot_n + col] = {_lit(grecipe.alpha_hex)} * acc;",
-                "}",
-            ]
-            kernels.append("\n".join(body))
             return [
                 f"  if ({size}) {{",
                 f"    const std::size_t aot_groups = {num_groups};",
@@ -1439,49 +1012,24 @@ def _emit_cuda_node(
                 '    check_cuda_call(cudaGetLastError(), "AOT CUDA grouped_einsum tiled");',
                 "  }",
             ]
-        body = [
-            f"static __global__ void {kname}({sig_inputs}{st}* out, std::size_t n, {dim_params}) {{",
-            "  const std::size_t flat = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;",
-            "  if (flat >= n) return;",
-            "  std::size_t rem = flat;",
-        ]
-        for lbl in reversed(output):
-            dim = dims[lbl]
-            body += [
-                f"  const std::size_t l{lbl} = rem % ({dim});",
-                f"  rem /= ({dim});",
-            ]
-        body += [
-            "  const std::size_t g = rem;",
-            "  const std::int64_t s0 = a2[g];",
-            "  const std::int64_t s1 = a2[g + 1];",
-            f"  if (s0 < 0 || s1 < s0 || static_cast<std::size_t>(s1) > ({elem_dim})) {{ out[flat] = NAN; return; }}",
-            f"  {st} sum = {zero_lit};",
-            "  for (std::size_t e = static_cast<std::size_t>(s0); e < static_cast<std::size_t>(s1); ++e) {",
-        ]
-        indent = "    "
-        for lbl in reduced:
-            dim = dims[lbl]
-            body.append(
-                f"{indent}for (std::size_t l{lbl} = 0; l{lbl} < ({dim}); ++l{lbl}) {{"
+        lhs_dims = [shape_spec.dimension_for_index(idx) for idx in lhs.spec.indices]
+        rhs_dims = [shape_spec.dimension_for_index(idx) for idx in rhs.spec.indices]
+        kernels.append(
+            emit_grouped_einsum_general_cuda_kernel(
+                kname,
+                labels[0],
+                labels[1],
+                lhs_dims,
+                rhs_dims,
+                output,
+                reduced,
+                dims,
+                elem_dim,
+                dim_names,
+                node.attrs["coefficient"],
+                st,
             )
-            indent += "  "
-        lhs_idx = _flat_coords_expr(
-            ["e", *(f"l{lbl}" for lbl in labels[0])], lhs.spec, shape_spec
         )
-        rhs_idx = _flat_coords_expr(
-            ["e", *(f"l{lbl}" for lbl in labels[1])], rhs.spec, shape_spec
-        )
-        body.append(f"{indent}sum += a0[{lhs_idx}] * a1[{rhs_idx}];")
-        for _ in reduced:
-            indent = indent[:-2]
-            body.append(f"{indent}}}")
-        body += [
-            "  }",
-            f"  out[flat] = {_lit(_fraction_hex(node.attrs['coefficient']))} * sum;",
-            "}",
-        ]
-        kernels.append("\n".join(body))
         return [
             f'  if ({size}) {{ {kname}<<<cuda_grid({size}), 256, 0, stream>>>({call_inputs}{out_ptr}, {size}, {dim_args}); check_cuda_call(cudaGetLastError(), "AOT CUDA grouped_einsum"); }}'
         ]
