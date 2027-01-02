@@ -16,19 +16,27 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import subprocess
 import tempfile
 import time
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .csr_tile import (
+    MAX_CSR_TILE_REGS_PER_THREAD,
+    CsrTileLoopSpec,
+    CsrTileSchedule,
+    build_csr_tile_kernel,
+    enumerate_csr_tile_schedules,
+)
 from .emit_cpp import emit_cpp_module
 from .emit_cuda import _cuda_type, emit_cuda_module
 from .emit_cuda import _emit_expr as _emit_cuda_expr
-from .ir import KernelFunc, LowIrModule, ScalarType
+from .ir import BufferParam, KernelFunc, LowIrModule, ScalarType
 from .schedule import (
     GemmSchedule,
     TargetProfile,
@@ -223,6 +231,72 @@ def _find_nvcc() -> str | None:
         if cand.is_file():
             return str(cand)
     return None
+
+
+def _cuda_gencode_flag(target: TargetProfile) -> str:
+    """Build the ``nvcc -gencode`` flag matching ``target`` (e.g. ``sm_120``)."""
+    if target.backend == "cuda" and target.sm_major > 0:
+        sm = f"{target.sm_major}{target.sm_minor}"
+        return f"-gencode=arch=compute_{sm},code=sm_{sm}"
+    return "-gencode=arch=compute_80,code=compute_80"
+
+
+def _demangle_entry_name(sym: str) -> str:
+    """Extract the base identifier from an Itanium C++ mangled kernel symbol."""
+    if not sym.startswith("_Z"):
+        return sym
+    pos = 2
+    n = len(sym)
+    digits = []
+    while pos < n and sym[pos].isdigit():
+        digits.append(sym[pos])
+        pos += 1
+    if not digits:
+        return sym
+    length = int("".join(digits))
+    if pos + length <= n:
+        return sym[pos : pos + length]
+    return sym
+
+
+_PTXAS_ENTRY_RE = re.compile(r"Compiling entry function '([^']+)'")
+_PTXAS_REGS_RE = re.compile(r"Used\s+(\d+)\s+registers")
+_PTXAS_STACK_RE = re.compile(r"(\d+)\s+bytes stack frame")
+_PTXAS_SPILL_RE = re.compile(r"(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads")
+_PTXAS_SMEM_RE = re.compile(r"(\d+)\s+bytes smem")
+
+
+def parse_ptxas_verbose(stderr: str) -> dict[str, dict[str, int]]:
+    """Parse ``nvcc -Xptxas=-v`` stderr into per-kernel register/stack/spill stats."""
+    out: dict[str, dict[str, int]] = {}
+    cur_keys: list[str] = []
+    for line in stderr.splitlines():
+        m_ent = _PTXAS_ENTRY_RE.search(line)
+        if m_ent:
+            raw = m_ent.group(1)
+            dem = _demangle_entry_name(raw)
+            rec = {"regs": 0, "stack_bytes": 0, "spill_bytes": 0, "smem_bytes": 0}
+            out[raw] = rec
+            if dem != raw:
+                out[dem] = rec
+            cur_keys = [raw] if dem == raw else [raw, dem]
+            continue
+        if not cur_keys:
+            continue
+        rec = out[cur_keys[0]]
+        m_reg = _PTXAS_REGS_RE.search(line)
+        if m_reg:
+            rec["regs"] = int(m_reg.group(1))
+        m_stk = _PTXAS_STACK_RE.search(line)
+        if m_stk:
+            rec["stack_bytes"] = int(m_stk.group(1))
+        m_spl = _PTXAS_SPILL_RE.search(line)
+        if m_spl:
+            rec["spill_bytes"] = int(m_spl.group(1)) + int(m_spl.group(2))
+        m_sm = _PTXAS_SMEM_RE.search(line)
+        if m_sm:
+            rec["smem_bytes"] = int(m_sm.group(1))
+    return out
 
 
 def _bench_gemm_cpu(
@@ -543,7 +617,7 @@ extern "C" int bench_{kern.name}(
             [
                 nvcc,
                 "-O3",
-                "-gencode=arch=compute_80,code=compute_80",
+                _cuda_gencode_flag(target),
                 "--shared",
                 "-Xcompiler",
                 "-fPIC",
@@ -830,11 +904,645 @@ def autotune_gemm_schedule(
     )
 
 
+# ---------------------------------------------------------------------------
+# Hardware-in-the-Loop CsrTileLoop Autotuner (with -Xptxas=-v Audit)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CsrTileAutotuneCandidate:
+    """Measured benchmark and ``ptxas`` audit record for one ``CsrTileSchedule``."""
+
+    schedule: CsrTileSchedule
+    time_ms: float | None
+    valid: bool
+    ptxas_regs: int | None = None
+    ptxas_stack_bytes: int | None = None
+    ptxas_spill_bytes: int | None = None
+    error: str = ""
+
+    def to_dict(self) -> dict[str, typing.Any]:
+        return {
+            "schedule": self.schedule.to_dict(),
+            "time_ms": self.time_ms,
+            "valid": self.valid,
+            "ptxas_regs": self.ptxas_regs,
+            "ptxas_stack_bytes": self.ptxas_stack_bytes,
+            "ptxas_spill_bytes": self.ptxas_spill_bytes,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(
+        cls, data: typing.Mapping[str, typing.Any]
+    ) -> CsrTileAutotuneCandidate:
+        return cls(
+            schedule=CsrTileSchedule.from_dict(data["schedule"]),
+            time_ms=(None if data.get("time_ms") is None else float(data["time_ms"])),
+            valid=bool(data.get("valid", False)),
+            ptxas_regs=(
+                None if data.get("ptxas_regs") is None else int(data["ptxas_regs"])
+            ),
+            ptxas_stack_bytes=(
+                None
+                if data.get("ptxas_stack_bytes") is None
+                else int(data["ptxas_stack_bytes"])
+            ),
+            ptxas_spill_bytes=(
+                None
+                if data.get("ptxas_spill_bytes") is None
+                else int(data["ptxas_spill_bytes"])
+            ),
+            error=str(data.get("error", "")),
+        )
+
+
+@dataclass(frozen=True)
+class CsrTileAutotuneResult:
+    """Outcome of ``CsrTileLoop`` autotuning (measured, cached, or analytical fallback)."""
+
+    best_schedule: CsrTileSchedule
+    best_time_ms: float | None
+    best_ptxas_regs: int | None
+    best_ptxas_stack_bytes: int | None
+    candidates: tuple[CsrTileAutotuneCandidate, ...]
+    cache_hit: bool
+    target_name: str
+    fallback_to_cost_model: bool
+
+    def to_dict(self) -> dict[str, typing.Any]:
+        return {
+            "best_schedule": self.best_schedule.to_dict(),
+            "best_time_ms": self.best_time_ms,
+            "best_ptxas_regs": self.best_ptxas_regs,
+            "best_ptxas_stack_bytes": self.best_ptxas_stack_bytes,
+            "candidates": [c.to_dict() for c in self.candidates],
+            "target_name": self.target_name,
+            "fallback_to_cost_model": self.fallback_to_cost_model,
+        }
+
+
+def _csr_tile_shape_key(spec: CsrTileLoopSpec, n_nodes: int, avg_degree: int) -> str:
+    lg = spec.linear_gate_stage
+    bs = spec.block_sparse_stage
+    sm = spec.online_softmax_stage
+    parts = [
+        f"in{spec.in_dim}",
+        f"out{spec.out_dim}",
+        f"n{n_nodes}",
+        f"d{avg_degree}",
+        f"idx{spec.idx_dtype}",
+    ]
+    if bs is not None:
+        parts.append(f"bs{len(bs.resolved_blocks())}_{bs.out_dim}")
+    if lg is not None:
+        parts.append(
+            f"lg{'g' if lg.gated else 'd'}_{lg.activation or 'none'}_{int(lg.bias_buf is not None)}"
+        )
+    if sm is not None:
+        parts.append(f"sm{sm.num_heads}")
+    if spec.edge_weight_buf is not None:
+        parts.append("ew")
+    if spec.csr_valid_buf is not None:
+        parts.append("cv")
+    return "_".join(parts)
+
+
+def _bench_csr_tile_cuda(
+    spec: CsrTileLoopSpec,
+    schedules: list[CsrTileSchedule],
+    target: TargetProfile,
+    *,
+    n_nodes: int,
+    avg_degree: int,
+    warmup: int,
+    repeats: int,
+) -> list[CsrTileAutotuneCandidate] | None:
+    """Compile ``CsrTileLoop`` candidates with ``nvcc -Xptxas=-v`` and time on CUDA."""
+    nvcc = _find_nvcc()
+    if nvcc is None:
+        return None
+    if spec.extra_params or spec.basis_stmts:
+        # Custom user buffers/basis_stmts cannot be auto-allocated generically.
+        return None
+
+    kernels: list[KernelFunc] = []
+    valid_indices: list[int] = []
+    pre_errors: dict[int, str] = {}
+    for idx, sched in enumerate(schedules):
+        try:
+            k_spec = replace(spec, name=f"_gc_at_csr_{idx}")
+            kern = build_csr_tile_kernel(
+                k_spec, sched, target=target, verify=True, optimize=True
+            )
+            kernels.append(kern)
+            valid_indices.append(idx)
+        except (ValueError, LowIrVerificationError) as exc:
+            pre_errors[idx] = str(exc)
+
+    if not kernels:
+        return [
+            CsrTileAutotuneCandidate(
+                schedule=s,
+                time_ms=None,
+                valid=False,
+                error=pre_errors.get(i, "kernel build failed"),
+            )
+            for i, s in enumerate(schedules)
+        ]
+
+    cu_t = _cuda_type(spec.dtype)
+    idx_t = _cuda_type(spec.idx_dtype)
+    rp_t = _cuda_type(spec.row_ptr_dtype or spec.idx_dtype)
+    n_edges = max(1, n_nodes * avg_degree)
+
+    # Determine element count for each kernel BufferParam.
+    def _buf_elem_count(p: BufferParam) -> int:
+        if p.name == "out":
+            return n_nodes * spec.out_dim
+        if p.name == "src_feat":
+            return n_nodes * spec.in_dim
+        if p.name == "row_ptr":
+            return n_nodes + 1
+        if p.name == "src_idx":
+            return n_edges
+        if spec.block_sparse_stage and p.name == spec.block_sparse_stage.weight_buf:
+            return spec.block_sparse_stage.total_weight_elems()
+        if spec.linear_gate_stage and p.name == spec.linear_gate_stage.weight_buf:
+            mult = 2 if spec.linear_gate_stage.gated else 1
+            return spec.linear_gate_stage.in_dim * spec.linear_gate_stage.out_dim * mult
+        if spec.linear_gate_stage and p.name == spec.linear_gate_stage.bias_buf:
+            mult = 2 if spec.linear_gate_stage.gated else 1
+            return spec.linear_gate_stage.out_dim * mult
+        if spec.edge_weight_buf and p.name == spec.edge_weight_buf:
+            return n_edges
+        if spec.online_softmax_stage and p.name == "edge_logit":
+            return n_edges * spec.online_softmax_stage.num_heads
+        if spec.csr_valid_buf and p.name == spec.csr_valid_buf:
+            return 1
+        return max(1, n_edges)
+
+    ref_params = kernels[0].params
+    buf_params = [p for p in ref_params if isinstance(p, BufferParam)]
+
+    bench_helpers = [
+        f"""
+__global__ void _gc_at_fill_float({cu_t}* buf, int64_t count, int64_t seed) {{
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                    static_cast<int64_t>(threadIdx.x);
+  if (i < count) {{
+    const int64_t v = ((i + seed) * 17LL) % 31LL - 15LL;
+    buf[i] = static_cast<{cu_t}>(v) * static_cast<{cu_t}>(0.05);
+  }}
+}}
+
+__global__ void _gc_at_fill_csr_row_ptr({rp_t}* row_ptr, int64_t n_nodes, int64_t deg) {{
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                    static_cast<int64_t>(threadIdx.x);
+  if (i <= n_nodes) {{
+    row_ptr[i] = static_cast<{rp_t}>(i * deg);
+  }}
+}}
+
+__global__ void _gc_at_fill_csr_src_idx({idx_t}* src_idx, int64_t n_edges, int64_t n_nodes) {{
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                    static_cast<int64_t>(threadIdx.x);
+  if (i < n_edges) {{
+    src_idx[i] = static_cast<{idx_t}>((i * 131LL + 7LL) % n_nodes);
+  }}
+}}
+
+__global__ void _gc_at_fill_i32_one(int32_t* p) {{
+  if (threadIdx.x == 0 && blockIdx.x == 0) *p = 1;
+}}
+
+extern "C" int _gc_at_csr_device_count() {{
+  int cnt = 0;
+  return (cudaGetDeviceCount(&cnt) == cudaSuccess) ? cnt : 0;
+}}
+"""
+    ]
+
+    # Build one self-contained C harness launching all kernels over shared GPU buffers.
+    alloc_lines: list[str] = []
+    free_lines: list[str] = []
+    call_args_list: list[str] = []
+    for bi, bp in enumerate(buf_params):
+        b_cu_t = _cuda_type(bp.dtype)
+        cnt = _buf_elem_count(bp)
+        alloc_lines.append(
+            f"  {b_cu_t}* d_{bp.name} = nullptr;\n"
+            f"  if (cudaMalloc(&d_{bp.name}, {cnt}ULL * sizeof({b_cu_t})) != cudaSuccess) return -10;"
+        )
+        if bp.name == "row_ptr":
+            alloc_lines.append(
+                f"  _gc_at_fill_csr_row_ptr<<<static_cast<unsigned int>(({n_nodes}LL + 256LL) / 256LL), 256u>>>(d_{bp.name}, {n_nodes}LL, {avg_degree}LL);"
+            )
+        elif bp.name == "src_idx":
+            alloc_lines.append(
+                f"  _gc_at_fill_csr_src_idx<<<static_cast<unsigned int>(({n_edges}LL + 255LL) / 256LL), 256u>>>(d_{bp.name}, {n_edges}LL, {n_nodes}LL);"
+            )
+        elif bp.dtype == "i32":
+            alloc_lines.append(f"  _gc_at_fill_i32_one<<<1u, 1u>>>(d_{bp.name});")
+        else:
+            alloc_lines.append(
+                f"  _gc_at_fill_float<<<static_cast<unsigned int>(({cnt}LL + 255LL) / 256LL), 256u>>>(d_{bp.name}, {cnt}LL, {bi + 3}LL);"
+            )
+        free_lines.append(f"  if (d_{bp.name}) cudaFree(d_{bp.name});")
+        call_args_list.append(f"d_{bp.name}")
+
+    for p in ref_params:
+        if not isinstance(p, BufferParam):
+            if p.name == spec.n_nodes_sym:
+                call_args_list.append(f"{n_nodes}LL")
+            elif p.name == spec.n_edges_sym:
+                call_args_list.append(f"{n_edges}LL")
+            else:
+                call_args_list.append("0LL")
+
+    call_args_str = ", ".join(call_args_list)
+    bench_cases: list[str] = []
+    for k_i, kern in enumerate(kernels):
+        assert kern.grid_dims is not None
+        gx_e, gy_e, gz_e = (_emit_cuda_expr(d) for d in kern.grid_dims)
+        wx, wy, wz = kern.workgroup_size
+        bench_cases.append(
+            f"""  {{
+    const int64_t {spec.n_nodes_sym} = {n_nodes}LL;
+    const int64_t {spec.n_edges_sym} = {n_edges}LL;
+    (void){spec.n_edges_sym};
+    const dim3 _grid(static_cast<unsigned int>({gx_e}),
+                     static_cast<unsigned int>({gy_e}),
+                     static_cast<unsigned int>({gz_e}));
+    const dim3 _block({wx}u, {wy}u, {wz}u);
+    for (int _w = 0; _w < warmup; ++_w) {{
+      {kern.name}<<<_grid, _block>>>({call_args_str});
+    }}
+    cudaError_t _err = cudaDeviceSynchronize();
+    if (_err != cudaSuccess) {{
+      out_ms[{k_i}] = -1.0f;
+    }} else {{
+      cudaEvent_t _s = nullptr, _e = nullptr;
+      cudaEventCreate(&_s);
+      cudaEventCreate(&_e);
+      cudaEventRecord(_s, nullptr);
+      for (int _r = 0; _r < repeats; ++_r) {{
+        {kern.name}<<<_grid, _block>>>({call_args_str});
+      }}
+      cudaEventRecord(_e, nullptr);
+      _err = cudaEventSynchronize(_e);
+      float _tot = -1.0f;
+      if (_err == cudaSuccess) cudaEventElapsedTime(&_tot, _s, _e);
+      cudaEventDestroy(_s);
+      cudaEventDestroy(_e);
+      out_ms[{k_i}] = (_err == cudaSuccess) ? (_tot / static_cast<float>(repeats)) : -1.0f;
+    }}
+  }}"""
+        )
+
+    bench_helpers.append(
+        f"""
+extern "C" int _gc_at_bench_csr_all(int warmup, int repeats, float* out_ms) {{
+{chr(10).join(alloc_lines)}
+  if (cudaDeviceSynchronize() != cudaSuccess) {{
+{chr(10).join(free_lines)}
+    return -11;
+  }}
+{chr(10).join(bench_cases)}
+{chr(10).join(free_lines)}
+  return 0;
+}}
+"""
+    )
+
+    cu_src = (
+        emit_cuda_module(
+            LowIrModule(kernels=tuple(kernels)),
+            standalone=True,
+            emit_launch_wrappers=False,
+        )
+        + "\n"
+        + "\n".join(bench_helpers)
+    )
+
+    with tempfile.TemporaryDirectory(prefix="gc_autotune_csr_") as td:
+        td_path = Path(td)
+        cu_file = td_path / "bench_csr.cu"
+        so_file = td_path / "libbench_csr.so"
+        cu_file.write_text(cu_src, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                nvcc,
+                "-O3",
+                _cuda_gencode_flag(target),
+                "-Xptxas=-v",
+                "--shared",
+                "-Xcompiler",
+                "-fPIC",
+                str(cu_file),
+                "-o",
+                str(so_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+
+        ptxas_map = parse_ptxas_verbose(proc.stderr + "\n" + proc.stdout)
+
+        lib = ctypes.CDLL(str(so_file))
+        lib._gc_at_csr_device_count.restype = ctypes.c_int
+        if lib._gc_at_csr_device_count() < 1:
+            return None
+
+        lib._gc_at_bench_csr_all.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib._gc_at_bench_csr_all.restype = ctypes.c_int
+        out_arr = (ctypes.c_float * len(kernels))()
+        rc = lib._gc_at_bench_csr_all(
+            ctypes.c_int(warmup), ctypes.c_int(repeats), out_arr
+        )
+        if rc != 0:
+            return None
+
+        measured: dict[int, CsrTileAutotuneCandidate] = {}
+        for k_i, orig_idx in enumerate(valid_indices):
+            sched = schedules[orig_idx]
+            kname = kernels[k_i].name
+            pinfo = ptxas_map.get(kname, {})
+            regs = pinfo.get("regs")
+            stk = pinfo.get("stack_bytes")
+            spl = pinfo.get("spill_bytes")
+            ms = float(out_arr[k_i])
+            if math.isfinite(ms) and ms >= 0.0:
+                measured[orig_idx] = CsrTileAutotuneCandidate(
+                    schedule=sched,
+                    time_ms=ms,
+                    valid=True,
+                    ptxas_regs=regs,
+                    ptxas_stack_bytes=stk,
+                    ptxas_spill_bytes=spl,
+                )
+            else:
+                measured[orig_idx] = CsrTileAutotuneCandidate(
+                    schedule=sched,
+                    time_ms=None,
+                    valid=False,
+                    ptxas_regs=regs,
+                    ptxas_stack_bytes=stk,
+                    ptxas_spill_bytes=spl,
+                    error="CUDA kernel benchmark failed",
+                )
+
+    results: list[CsrTileAutotuneCandidate] = []
+    for idx, sched in enumerate(schedules):
+        if idx in measured:
+            results.append(measured[idx])
+        else:
+            results.append(
+                CsrTileAutotuneCandidate(
+                    schedule=sched,
+                    time_ms=None,
+                    valid=False,
+                    error=pre_errors.get(idx, "kernel build failed"),
+                )
+            )
+    return results
+
+
+def autotune_csr_tile_schedule(
+    spec: CsrTileLoopSpec,
+    target: TargetProfile | str,
+    *,
+    cache_dir: str | Path | None = None,
+    n_nodes: int = 1024,
+    avg_degree: int = 32,
+    max_candidates: int = 6,
+    warmup: int = 2,
+    repeats: int = 5,
+    max_regs: int = MAX_CSR_TILE_REGS_PER_THREAD,
+    bench_fn: typing.Callable[
+        [CsrTileSchedule],
+        float | tuple[float, int, int] | None,
+    ]
+    | None = None,
+    force_retune: bool = False,
+) -> CsrTileAutotuneResult:
+    """Autotune a :class:`CsrTileSchedule` with ``-Xptxas=-v`` register/stack audit.
+
+    Rejects any candidate with ``ptxas_stack_bytes > 0`` or ``ptxas_spill_bytes > 0``,
+    and enforces ``ptxas_regs <= max_regs`` (default 64) whenever any ``<= max_regs``
+    valid candidate exists. Persists winners atomically via :class:`AutotuneCache`.
+    """
+    if n_nodes < 1 or avg_degree < 1:
+        raise ValueError(
+            f"n_nodes and avg_degree must be >= 1, got ({n_nodes}, {avg_degree})"
+        )
+    if max_candidates < 1:
+        raise ValueError(f"max_candidates must be >= 1, got {max_candidates}")
+
+    resolved_target = (
+        target if isinstance(target, TargetProfile) else TargetProfile.from_name(target)
+    )
+    cache = AutotuneCache(cache_dir)
+    shape_key = _csr_tile_shape_key(spec, n_nodes, avg_degree)
+    key = make_autotune_key(resolved_target, "csr_tile", shape_key, spec.dtype)
+
+    if not force_retune:
+        cached = cache.get(key)
+        if cached is not None:
+            try:
+                best_sched = CsrTileSchedule.from_dict(cached["best_schedule"])
+                cand_list = tuple(
+                    CsrTileAutotuneCandidate.from_dict(c)
+                    for c in cached.get("candidates", ())
+                )
+                return CsrTileAutotuneResult(
+                    best_schedule=best_sched,
+                    best_time_ms=(
+                        None
+                        if cached.get("best_time_ms") is None
+                        else float(cached["best_time_ms"])
+                    ),
+                    best_ptxas_regs=(
+                        None
+                        if cached.get("best_ptxas_regs") is None
+                        else int(cached["best_ptxas_regs"])
+                    ),
+                    best_ptxas_stack_bytes=(
+                        None
+                        if cached.get("best_ptxas_stack_bytes") is None
+                        else int(cached["best_ptxas_stack_bytes"])
+                    ),
+                    candidates=cand_list,
+                    cache_hit=True,
+                    target_name=resolved_target.name,
+                    fallback_to_cost_model=bool(
+                        cached.get("fallback_to_cost_model", False)
+                    ),
+                )
+            except (KeyError, TypeError, ValueError):
+                pass
+
+    ranked = enumerate_csr_tile_schedules(spec, resolved_target)
+    feasible = [sc for sc, est in ranked if est.feasible]
+    top_schedules = (feasible if feasible else [ranked[0][0]])[:max_candidates]
+
+    raw_results: list[CsrTileAutotuneCandidate] | None = None
+    if bench_fn is not None:
+        raw_results = []
+        for sched in top_schedules:
+            try:
+                out_v = bench_fn(sched)
+                if out_v is None:
+                    raw_results.append(
+                        CsrTileAutotuneCandidate(
+                            schedule=sched,
+                            time_ms=None,
+                            valid=False,
+                            error="bench_fn returned None",
+                        )
+                    )
+                elif isinstance(out_v, tuple):
+                    ms_v, reg_v, stk_v = float(out_v[0]), int(out_v[1]), int(out_v[2])
+                    raw_results.append(
+                        CsrTileAutotuneCandidate(
+                            schedule=sched,
+                            time_ms=ms_v,
+                            valid=math.isfinite(ms_v) and ms_v >= 0.0,
+                            ptxas_regs=reg_v,
+                            ptxas_stack_bytes=stk_v,
+                            ptxas_spill_bytes=0,
+                        )
+                    )
+                else:
+                    ms_v = float(out_v)
+                    raw_results.append(
+                        CsrTileAutotuneCandidate(
+                            schedule=sched,
+                            time_ms=ms_v,
+                            valid=math.isfinite(ms_v) and ms_v >= 0.0,
+                        )
+                    )
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                raw_results.append(
+                    CsrTileAutotuneCandidate(
+                        schedule=sched,
+                        time_ms=None,
+                        valid=False,
+                        error=str(exc),
+                    )
+                )
+    elif resolved_target.backend == "cuda":
+        raw_results = _bench_csr_tile_cuda(
+            spec,
+            top_schedules,
+            resolved_target,
+            n_nodes=n_nodes,
+            avg_degree=avg_degree,
+            warmup=warmup,
+            repeats=repeats,
+        )
+
+    if raw_results is not None:
+        # Step 1: Reject any candidate with local stack frame > 0 or register spills > 0.
+        audited: list[CsrTileAutotuneCandidate] = []
+        for cand in raw_results:
+            if not cand.valid or cand.time_ms is None:
+                audited.append(cand)
+                continue
+            if (cand.ptxas_stack_bytes is not None and cand.ptxas_stack_bytes > 0) or (
+                cand.ptxas_spill_bytes is not None and cand.ptxas_spill_bytes > 0
+            ):
+                audited.append(
+                    replace(
+                        cand,
+                        valid=False,
+                        error=(
+                            f"rejected by ptxas audit: stack_bytes={cand.ptxas_stack_bytes}, "
+                            f"spill_bytes={cand.ptxas_spill_bytes}"
+                        ),
+                    )
+                )
+            else:
+                audited.append(cand)
+
+        valid_cands = [c for c in audited if c.valid and c.time_ms is not None]
+        if valid_cands:
+            # Step 2: Reject regs > max_regs whenever a <= max_regs candidate exists.
+            within_reg_cap = [
+                c
+                for c in valid_cands
+                if c.ptxas_regs is None or c.ptxas_regs <= max_regs
+            ]
+            if within_reg_cap:
+                pool = within_reg_cap
+                final_audited: list[CsrTileAutotuneCandidate] = []
+                for c in audited:
+                    if c.valid and c.ptxas_regs is not None and c.ptxas_regs > max_regs:
+                        final_audited.append(
+                            replace(
+                                c,
+                                valid=False,
+                                error=(
+                                    f"rejected by ptxas reg audit: {c.ptxas_regs} > {max_regs}"
+                                ),
+                            )
+                        )
+                    else:
+                        final_audited.append(c)
+                audited = final_audited
+            else:
+                pool = valid_cands
+
+            winner = min(
+                pool,
+                key=lambda c: (
+                    c.time_ms if c.time_ms is not None else float("inf"),
+                    c.ptxas_regs if c.ptxas_regs is not None else 0,
+                    c.schedule.split_out_blocks,
+                    -c.schedule.tm,
+                ),
+            )
+            result = CsrTileAutotuneResult(
+                best_schedule=winner.schedule,
+                best_time_ms=winner.time_ms,
+                best_ptxas_regs=winner.ptxas_regs,
+                best_ptxas_stack_bytes=winner.ptxas_stack_bytes,
+                candidates=tuple(audited),
+                cache_hit=False,
+                target_name=resolved_target.name,
+                fallback_to_cost_model=False,
+            )
+            cache.put(key, result.to_dict())
+            return result
+
+    return CsrTileAutotuneResult(
+        best_schedule=top_schedules[0],
+        best_time_ms=None,
+        best_ptxas_regs=None,
+        best_ptxas_stack_bytes=None,
+        candidates=tuple(raw_results or ()),
+        cache_hit=False,
+        target_name=resolved_target.name,
+        fallback_to_cost_model=True,
+    )
+
+
 __all__ = [
     "AUTOTUNE_SCHEMA_VERSION",
     "AutotuneCache",
     "AutotuneCandidateResult",
     "AutotuneResult",
+    "CsrTileAutotuneCandidate",
+    "CsrTileAutotuneResult",
+    "autotune_csr_tile_schedule",
     "autotune_gemm_schedule",
     "make_autotune_key",
+    "parse_ptxas_verbose",
 ]

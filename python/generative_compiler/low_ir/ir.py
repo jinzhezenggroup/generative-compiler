@@ -312,6 +312,22 @@ class DeclVar:
 
 
 @dataclass(frozen=True)
+class DeclArray:
+    """Static-sized register-resident local array (``memspace="local"``).
+
+    Indices into a ``DeclArray`` are verified statically in :mod:`verify` to be
+    compile-time constants or unrolled ``ForLoop`` variables so hardware
+    compilers (e.g. ``ptxas``) scalarize all elements into registers with zero
+    local-memory stack spills.
+    """
+
+    name: str
+    dtype: ScalarType
+    num_elems: int
+    init: Expr | None = None
+
+
+@dataclass(frozen=True)
 class Assign:
     """Assignment or compound update to a declared mutable variable."""
 
@@ -351,6 +367,10 @@ class VectorStore:
     values: tuple[Expr, ...]
     dtype: ScalarType
     memspace: MemSpace = "global"
+
+    @property
+    def lanes(self) -> int:
+        return len(self.values)
 
 
 @dataclass(frozen=True)
@@ -453,6 +473,11 @@ class WarpShuffle:
     width: int = 32
     dtype: ScalarType = "f32"
 
+    @property
+    def mode(self) -> WarpShuffleOp:
+        """Alias for ``op`` (``'idx'``, ``'down'``, ``'up'``, or ``'xor'``)."""
+        return self.op
+
 
 @dataclass(frozen=True)
 class WarpVote:
@@ -514,6 +539,7 @@ class RawStmt:
 Stmt = (
     Let
     | DeclVar
+    | DeclArray
     | Assign
     | Store
     | VectorLoadUnpack
@@ -749,6 +775,13 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
             stmt.dtype,
             None if stmt.init is None else map_expr(stmt.init, fn),
         )
+    if isinstance(stmt, DeclArray):
+        return DeclArray(
+            stmt.name,
+            stmt.dtype,
+            stmt.num_elems,
+            None if stmt.init is None else map_expr(stmt.init, fn),
+        )
     if isinstance(stmt, Assign):
         return Assign(stmt.name, map_expr(stmt.value, fn), stmt.op)
     if isinstance(stmt, Store):
@@ -864,12 +897,16 @@ def stmt_has_intrinsic(stmt: Stmt) -> bool:
     """Return ``True`` if ``stmt`` references a hardware execution-index intrinsic."""
     if isinstance(stmt, Let):
         return expr_has_intrinsic(stmt.value)
-    if isinstance(stmt, DeclVar):
+    if isinstance(stmt, (DeclVar, DeclArray)):
         return stmt.init is not None and expr_has_intrinsic(stmt.init)
     if isinstance(stmt, Assign):
         return expr_has_intrinsic(stmt.value)
     if isinstance(stmt, (Store, AtomicAdd)):
         return expr_has_intrinsic(stmt.index) or expr_has_intrinsic(stmt.value)
+    if isinstance(stmt, VectorStore):
+        return expr_has_intrinsic(stmt.index) or any(
+            expr_has_intrinsic(v) for v in stmt.values
+        )
     if isinstance(stmt, AtomicOp):
         return (
             expr_has_intrinsic(stmt.index)

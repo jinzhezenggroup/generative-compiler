@@ -58,6 +58,9 @@ from ...ir.dynamic_symbolic import (
 from ...opt.static_support import (
     analyze_plan_static_support,
 )
+from ._cuda_dynamic.csr_tile_match import (
+    emit_csr_tile_kernel_and_launch,
+)
 from ._cuda_dynamic.dag_chunk_emit import (
     DagChunkEmitContext,
     run_dag_coalesce_and_chunk,
@@ -868,6 +871,8 @@ def emit_cuda_resident_dynamic_source(
     plan = pipeline_state.plan
     static_arena_bytes = pipeline_state.static_arena_bytes
     csr_match = pipeline_state.csr_match
+    csr_tile_match = pipeline_state.csr_tile_match
+    csr_tile_absorbed = pipeline_state.csr_tile_absorbed
     bss_matches = pipeline_state.bss_matches
     bss_inline_match = pipeline_state.bss_inline_match
     edge_demat_match = pipeline_state.edge_demat_match
@@ -1251,6 +1256,17 @@ def emit_cuda_resident_dynamic_source(
             for s_out in (bm.dx_step, bm.db_step, bm.dh_table_step):
                 if s_out is not None and s_out in slot_first:
                     slot_first[s_out] = min(slot_first[s_out], bm.bwd_trigger_step)
+    for ctm in csr_tile_match.matches:
+        for s_in in ctm.input_steps:
+            s_in_eff = identity_copy_alias.get(
+                s_in, zero_add_alias.get(s_in, gemm_beta1_alias.get(s_in, s_in))
+            )
+            if s_in_eff in slot_last:
+                slot_last[s_in_eff] = max(slot_last[s_in_eff], ctm.anchor_step)
+        if ctm.anchor_step in slot_first:
+            slot_first[ctm.anchor_step] = min(
+                slot_first[ctm.anchor_step], ctm.anchor_step
+            )
     for fg in rc_moment_match.fwd_groups:
         for s_in in (fg.u_base_step, fg.dst_idx_step, *(it.r_step for it in fg.items)):
             if s_in in slot_last:
@@ -2693,6 +2709,71 @@ def emit_cuda_resident_dynamic_source(
                 )
             )
 
+    csr_tile_launch: dict[int, tuple[str, list[int], list[int]]] = {}
+    if csr_tile_match.matches:
+        if (
+            auto_csr_dst_idx_slot is None
+            and csr_tile_match.auto_csr_dst_idx_step is not None
+            and csr_tile_match.auto_csr_dst_idx_step in dyn_slot_id
+        ):
+            uses_auto_csr = True
+            auto_csr_dst_idx_slot = dyn_slot_id[csr_tile_match.auto_csr_dst_idx_step]
+        for ctm in csr_tile_match.matches:
+            ctm_dst_slot = dyn_slot_id[ctm.dst_idx_step]
+            ctm_can_auto = (
+                ctm.edge_sym == edge_sym
+                and ctm.row_sym == row_sym
+                and auto_csr_dst_idx_slot is not None
+                and ctm_dst_slot == auto_csr_dst_idx_slot
+            )
+            ctm_out_slot = dyn_slot_id[ctm.anchor_step]
+            ctm_src_feat_slot = dyn_slot_id[ctm.src_feat_step]
+            ctm_src_idx_slot = dyn_slot_id[ctm.src_idx_step]
+            ctm_w_off = (
+                static_offsets[ctm.weight_step] if ctm.weight_step is not None else None
+            )
+            ctm_b_off = (
+                static_offsets[ctm.bias_step] if ctm.bias_step is not None else None
+            )
+            ctm_ew_slot = (
+                dyn_slot_id[ctm.edge_weight_step]
+                if ctm.edge_weight_step is not None
+                else None
+            )
+            ctm_lg_slot = (
+                dyn_slot_id[ctm.logit_step] if ctm.logit_step is not None else None
+            )
+            ctm_kdefs, ctm_launch, _ctm_sched, _ctm_kname = (
+                emit_csr_tile_kernel_and_launch(
+                    ctm,
+                    prefix=prefix,
+                    sym_n_id=sym_ids[ctm.row_sym],
+                    sym_e_id=sym_ids[ctm.edge_sym],
+                    out_slot=ctm_out_slot,
+                    src_feat_slot=ctm_src_feat_slot,
+                    src_idx_slot=ctm_src_idx_slot,
+                    dst_idx_slot=ctm_dst_slot,
+                    weight_static_off=ctm_w_off,
+                    bias_static_off=ctm_b_off,
+                    edge_weight_slot=ctm_ew_slot,
+                    logit_slot=ctm_lg_slot,
+                    can_use_auto_csr=ctm_can_auto,
+                    target_sm_major=target_sm_major,
+                    target_sm_minor=target_sm_minor,
+                )
+            )
+            kernel_defs.append(ctm_kdefs)
+            read_slots = [ctm_src_feat_slot, ctm_src_idx_slot, ctm_dst_slot]
+            if ctm_ew_slot is not None:
+                read_slots.append(ctm_ew_slot)
+            if ctm_lg_slot is not None:
+                read_slots.append(ctm_lg_slot)
+            csr_tile_launch[ctm.anchor_step] = (
+                ctm_launch,
+                [ctm_out_slot],
+                read_slots,
+            )
+
     rc_moment_fwd_launch: dict[
         int, tuple[str, str, str, str, str, str, bool, list[int], list[int]]
     ] = {}
@@ -3261,6 +3342,8 @@ def emit_cuda_resident_dynamic_source(
             csr_bwd_launch=csr_bwd_launch,
             csr_fwd_launch=csr_fwd_launch,
             csr_match=csr_match,
+            csr_tile_absorbed=csr_tile_absorbed,
+            csr_tile_launch=csr_tile_launch,
             depends_on_dyn_input=depends_on_dyn_input,
             disjoint_static_zero_steps=disjoint_static_zero_steps,
             dual_sum_dynk_elided=dual_sum_dynk_elided,
@@ -3528,6 +3611,7 @@ def emit_cuda_resident_dynamic_source(
             public_dyn_slots=public_dyn_slots,
             public_slots=public_slots,
             rc_moment_match=rc_moment_match,
+            csr_tile_match=csr_tile_match,
             rgg_simt_budget=rgg_simt_budget,
             row_sym=row_sym,
             sparse_gemm_specs=sparse_gemm_specs,

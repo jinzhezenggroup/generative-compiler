@@ -28,6 +28,7 @@ from .ir import (
     CastOp,
     Comment,
     Const,
+    DeclArray,
     DeclVar,
     Expr,
     FmaOp,
@@ -356,6 +357,23 @@ def _emit_stmts(
                     f"{indent}{_hip_type(st.dtype)} {st.name} = "
                     f"{_emit_expr(st.init, wavefront_size)};"
                 )
+        elif isinstance(st, DeclArray):
+            ht = _hip_type(st.dtype)
+            out.append(f"{indent}{ht} {st.name}[{st.num_elems}];")
+            if st.init is not None:
+                if isinstance(st.init, Const):
+                    init_e = _hip_const(st.init)
+                else:
+                    init_e = f"_da_init_{st.name}"
+                    out.append(
+                        f"{indent}const {ht} {init_e} = "
+                        f"{_emit_expr(st.init, wavefront_size)};"
+                    )
+                out.append(f"{indent}#pragma unroll")
+                out.append(
+                    f"{indent}for (int _da_i = 0; _da_i < {st.num_elems}; ++_da_i) "
+                    f"{{ {st.name}[_da_i] = {init_e}; }}"
+                )
         elif isinstance(st, Assign):
             out.append(
                 f"{indent}{st.name} {st.op} {_emit_expr(st.value, wavefront_size)};"
@@ -381,14 +399,24 @@ def _emit_stmts(
             for nm, comp in zip(st.dst_names, ("x", "y", "z", "w"), strict=False):
                 out.append(f"{indent}const {cty} {nm} = {vname}.{comp};")
         elif isinstance(st, VectorStore):
-            lanes = len(st.values)
-            cty = _hip_type(st.dtype)
-            vty = f"{cty}{lanes}"
-            idx = _emit_expr(st.index, wavefront_size)
-            vals = ", ".join(_emit_expr(v, wavefront_size) for v in st.values)
-            out.append(
-                f"{indent}*reinterpret_cast<{vty}*>(&{st.buf}[{idx}]) = make_{vty}({vals});"
-            )
+            idx_e = _emit_expr(st.index, wavefront_size)
+            vals_e = [_emit_expr(v, wavefront_size) for v in st.values]
+            vec_pfx = {
+                "f32": "float",
+                "f64": "double",
+                "i32": "int",
+                "u32": "uint",
+            }.get(st.dtype)
+            if st.memspace in ("global", "shared") and vec_pfx is not None:
+                vtype = f"{vec_pfx}{len(st.values)}"
+                out.append(
+                    f"{indent}*reinterpret_cast<{vtype}*>(&{st.buf}[{idx_e}]) = "
+                    f"make_{vtype}({', '.join(vals_e)});"
+                )
+            else:
+                for k, ve in enumerate(vals_e):
+                    k_idx = idx_e if k == 0 else f"({idx_e}) + {k}"
+                    out.append(f"{indent}{st.buf}[{k_idx}] = {ve};")
         elif isinstance(st, AtomicAdd):
             out.append(
                 f"{indent}atomicAdd(&{st.buf}[{_emit_expr(st.index, wavefront_size)}], "

@@ -52,6 +52,7 @@ from .ir import (
     CastOp,
     Comment,
     Const,
+    DeclArray,
     DeclVar,
     Expr,
     FmaOp,
@@ -86,6 +87,7 @@ from .ir import (
     is_float_type,
     map_expr,
     map_stmt_exprs,
+    scalar_bytes,
 )
 from .verify import LowIrVerificationError, verify_kernel
 
@@ -207,22 +209,44 @@ def lower_async_copy_to_sync(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         f"kernel {kernel.name!r}: AsyncCopy targets unknown shared buffer {st.dst_shared!r}"
                     )
                 src_dt = buf_dtypes.get(st.src_global, dst_dt)
-                load_expr: Expr = Load(
-                    st.src_global,
-                    st.src_index,
-                    src_dt,
-                    memspace="global",
-                )
-                if src_dt != dst_dt:
-                    load_expr = CastOp(load_expr, dst_dt)
-                out.append(
-                    Store(
-                        st.dst_shared,
-                        st.dst_index,
-                        load_expr,
-                        memspace="shared",
+                n_elems = max(1, st.num_bytes // scalar_bytes(dst_dt))
+                for elem_k in range(n_elems):
+                    d_idx: Expr = (
+                        st.dst_index
+                        if elem_k == 0
+                        else BinaryOp(
+                            "+",
+                            st.dst_index,
+                            Const(elem_k, st.dst_index.dtype),
+                            st.dst_index.dtype,
+                        )
                     )
-                )
+                    s_idx: Expr = (
+                        st.src_index
+                        if elem_k == 0
+                        else BinaryOp(
+                            "+",
+                            st.src_index,
+                            Const(elem_k, st.src_index.dtype),
+                            st.src_index.dtype,
+                        )
+                    )
+                    load_expr: Expr = Load(
+                        st.src_global,
+                        s_idx,
+                        src_dt,
+                        memspace="global",
+                    )
+                    if src_dt != dst_dt:
+                        load_expr = CastOp(load_expr, dst_dt)
+                    out.append(
+                        Store(
+                            st.dst_shared,
+                            d_idx,
+                            load_expr,
+                            memspace="shared",
+                        )
+                    )
                 lowered += 1
             elif isinstance(st, Barrier) and st.kind in (
                 "cp_async_commit",
@@ -456,8 +480,143 @@ def lower_warp_reduce_to_shared(
     )
 
 
+def lower_warp_shuffle_to_shared(
+    kernel: KernelFunc,
+    subgroup_size: int = 32,
+) -> tuple[KernelFunc, int]:
+    """Lower workgroup-uniform ``WarpShuffle`` nodes into shared-memory shuffles.
+
+    Targets without native subgroup shuffles (e.g. portable WebGPU 1.0 WGSL)
+    emulate ``idx``, ``down``, ``up``, and ``xor`` shuffles via a workgroup
+    shared-memory staging buffer separated by uniform ``block_sync`` barriers.
+    Shuffles nested inside non-uniform control flow are left untouched so
+    workgroup barriers are never inserted inside divergent branches.
+    """
+    if subgroup_size < 1:
+        raise ValueError(f"subgroup_size must be positive, got {subgroup_size}")
+
+    wx, wy, wz = kernel.workgroup_size
+    max_threads = max(1, wx * wy * wz)
+    existing_names: set[str] = {p.name for p in kernel.params} | {
+        sb.name for sb in kernel.shared_buffers
+    }
+    smem_by_dtype: dict[ScalarType, str] = {}
+    added_shared: list[SharedBuffer] = []
+    lowered = 0
+
+    def _get_or_alloc_smem(dtype: ScalarType) -> str:
+        existing = smem_by_dtype.get(dtype)
+        if existing is not None:
+            return existing
+        base = f"_lws_smem_{dtype}"
+        cand = base
+        suffix = 0
+        while cand in existing_names:
+            cand = f"{base}_{suffix}"
+            suffix += 1
+        existing_names.add(cand)
+        smem_by_dtype[dtype] = cand
+        added_shared.append(SharedBuffer(cand, dtype, max_threads))
+        return cand
+
+    def _expand_shuffle(st: WarpShuffle, idx: int) -> tuple[Stmt, ...]:
+        smem = _get_or_alloc_smem(st.dtype)
+        pfx = f"_lws_{idx}"
+        tid_v = f"{pfx}_tid"
+        base_v = f"{pfx}_base"
+        lane_v = f"{pfx}_lane"
+        arg_v = f"{pfx}_arg"
+        src_ln_v = f"{pfx}_sl"
+        tid_ref = Var(tid_v, "i32")
+        base_ref = Var(base_v, "i32")
+        lane_ref = Var(lane_v, "i32")
+        arg_ref = Var(arg_v, "i32")
+        w_c = Const(st.width, "i32")
+        mask_c = Const(st.width - 1, "i32")
+        arg_i32 = (
+            st.lane_or_mask
+            if st.lane_or_mask.dtype == "i32"
+            else CastOp(st.lane_or_mask, "i32")
+        )
+        if st.op == "idx":
+            src_lane_expr: Expr = BinaryOp("&", arg_ref, mask_c, "i32")
+        elif st.op == "down":
+            tgt = BinaryOp("+", lane_ref, arg_ref, "i32")
+            src_lane_expr = SelectOp(
+                BinaryOp("<", tgt, w_c, "bool"), tgt, lane_ref, "i32"
+            )
+        elif st.op == "up":
+            tgt = BinaryOp("-", lane_ref, arg_ref, "i32")
+            src_lane_expr = SelectOp(
+                BinaryOp(">=", lane_ref, arg_ref, "bool"), tgt, lane_ref, "i32"
+            )
+        else:  # xor
+            src_lane_expr = BinaryOp(
+                "&", BinaryOp("^", lane_ref, arg_ref, "i32"), mask_c, "i32"
+            )
+        raw_partner = BinaryOp("+", base_ref, Var(src_ln_v, "i32"), "i32")
+        partner_idx = SelectOp(
+            BinaryOp("<", raw_partner, Const(max_threads, "i32"), "bool"),
+            raw_partner,
+            tid_ref,
+            "i32",
+        )
+        return (
+            Let(tid_v, "i32", _linear_tid_expr(kernel.workgroup_size)),
+            Let(lane_v, "i32", BinaryOp("&", tid_ref, mask_c, "i32")),
+            Let(base_v, "i32", BinaryOp("-", tid_ref, lane_ref, "i32")),
+            Let(arg_v, "i32", arg_i32),
+            Store(smem, tid_ref, st.src, memspace="shared"),
+            Barrier("block_sync"),
+            Let(src_ln_v, "i32", src_lane_expr),
+            Assign(st.dst, Load(smem, partner_idx, st.dtype, memspace="shared")),
+            Barrier("block_sync"),
+        )
+
+    def _rewrite_block(
+        stmts: tuple[Stmt, ...], *, in_divergent: bool
+    ) -> tuple[Stmt, ...]:
+        nonlocal lowered
+        out: list[Stmt] = []
+        for st in stmts:
+            if isinstance(st, WarpShuffle) and not in_divergent:
+                out.extend(_expand_shuffle(st, lowered))
+                lowered += 1
+            elif isinstance(st, ForLoop):
+                out.append(
+                    replace(st, body=_rewrite_block(st.body, in_divergent=in_divergent))
+                )
+            elif isinstance(st, IfStmt):
+                bdiv = in_divergent or (not st.uniform)
+                out.append(
+                    replace(
+                        st,
+                        then_body=_rewrite_block(st.then_body, in_divergent=bdiv),
+                        else_body=_rewrite_block(st.else_body, in_divergent=bdiv),
+                    )
+                )
+            elif isinstance(st, WhileLoop):
+                ldiv = in_divergent or (not st.uniform)
+                out.append(replace(st, body=_rewrite_block(st.body, in_divergent=ldiv)))
+            else:
+                out.append(st)
+        return tuple(out)
+
+    new_body = _rewrite_block(kernel.body, in_divergent=False)
+    if lowered == 0:
+        return kernel, 0
+    return (
+        replace(
+            kernel,
+            shared_buffers=(*kernel.shared_buffers, *added_shared),
+            body=new_body,
+        ),
+        lowered,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Pass 3: Scalarization of Over-Wide VectorLoads
+# Pass 3: Scalarization of Over-Wide VectorLoads / VectorStores
 # ---------------------------------------------------------------------------
 
 
@@ -465,7 +624,7 @@ def scalarize_vector_loads(
     kernel: KernelFunc,
     max_vec_width: int = 1,
 ) -> tuple[KernelFunc, int]:
-    """Lower ``VectorLoad`` expressions wider than ``max_vec_width`` to scalar ``Load``."""
+    """Lower ``VectorLoad`` and ``VectorStore`` nodes wider than ``max_vec_width`` to scalar ops."""
     scalarized = 0
 
     def _rewrite_expr(expr: Expr) -> Expr:
@@ -489,7 +648,7 @@ def scalarize_vector_loads(
                 scalarized += 1
                 idx_e = map_expr(st.index, _rewrite_expr)
                 for lane_i, nm in enumerate(st.dst_names):
-                    lane_idx = (
+                    lane_idx: Expr = (
                         idx_e
                         if lane_i == 0
                         else BinaryOp(
@@ -530,32 +689,29 @@ def scalarize_vector_loads(
                     )
             elif isinstance(st, ForLoop):
                 out.append(
-                    ForLoop(
-                        st.var,
-                        map_expr(st.start, _rewrite_expr),
-                        map_expr(st.stop, _rewrite_expr),
-                        _rewrite_block(st.body),
-                        map_expr(st.step, _rewrite_expr),
-                        st.var_dtype,
-                        st.parallel,
-                        st.unroll,
+                    replace(
+                        st,
+                        start=map_expr(st.start, _rewrite_expr),
+                        stop=map_expr(st.stop, _rewrite_expr),
+                        step=map_expr(st.step, _rewrite_expr),
+                        body=_rewrite_block(st.body),
                     )
                 )
             elif isinstance(st, IfStmt):
                 out.append(
-                    IfStmt(
-                        map_expr(st.cond, _rewrite_expr),
-                        _rewrite_block(st.then_body),
-                        _rewrite_block(st.else_body),
-                        st.uniform,
+                    replace(
+                        st,
+                        cond=map_expr(st.cond, _rewrite_expr),
+                        then_body=_rewrite_block(st.then_body),
+                        else_body=_rewrite_block(st.else_body),
                     )
                 )
             elif isinstance(st, WhileLoop):
                 out.append(
-                    WhileLoop(
-                        map_expr(st.cond, _rewrite_expr),
-                        _rewrite_block(st.body),
-                        st.uniform,
+                    replace(
+                        st,
+                        cond=map_expr(st.cond, _rewrite_expr),
+                        body=_rewrite_block(st.body),
                     )
                 )
             else:
@@ -658,6 +814,15 @@ def lower_fp64_to_fp32(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                     DeclVar(
                         st.name,
                         _demote_dtype(st.dtype),
+                        None if st.init is None else map_expr(st.init, _demote_expr),
+                    )
+                )
+            elif isinstance(st, DeclArray):
+                out.append(
+                    DeclArray(
+                        st.name,
+                        _demote_dtype(st.dtype),
+                        st.num_elems,
                         None if st.init is None else map_expr(st.init, _demote_expr),
                     )
                 )
@@ -886,7 +1051,7 @@ def _stmts_mention_f64(stmts: tuple[Stmt, ...]) -> bool:
         if isinstance(st, Let):
             if st.dtype == "f64" or _expr_mentions_f64(st.value):
                 return True
-        elif isinstance(st, DeclVar):
+        elif isinstance(st, (DeclVar, DeclArray)):
             if st.dtype == "f64" or (
                 st.init is not None and _expr_mentions_f64(st.init)
             ):
@@ -896,6 +1061,11 @@ def _stmts_mention_f64(stmts: tuple[Stmt, ...]) -> bool:
                 return True
         elif isinstance(st, (Store, AtomicAdd)):
             if _expr_mentions_f64(st.index) or _expr_mentions_f64(st.value):
+                return True
+        elif isinstance(st, VectorStore):
+            if _expr_mentions_f64(st.index) or any(
+                _expr_mentions_f64(v) for v in st.values
+            ):
                 return True
         elif isinstance(st, AtomicOp):
             if (
@@ -1412,6 +1582,59 @@ def lower_fp64_to_dekker_df64(
                         None if st.init is None else _lower_non_f64_expr(st.init, out)
                     )
                     out.append(DeclVar(st.name, st.dtype, init_e))
+            elif isinstance(st, DeclArray):
+                if st.dtype == "f64":
+                    f64_buffers.add(st.name)
+                    if st.init is None:
+                        out.append(DeclArray(st.name, "f32", st.num_elems * 2, None))
+                    else:
+                        hi_e, lo_e = _lower_f64_expr(st.init, out)
+                        out.append(DeclArray(st.name, "f32", st.num_elems * 2, None))
+                        idx_v = f"_df_da_{st.name}"
+                        out.append(
+                            ForLoop(
+                                var=idx_v,
+                                start=Const(0, "i32"),
+                                stop=Const(st.num_elems, "i32"),
+                                step=Const(1, "i32"),
+                                var_dtype="i32",
+                                unroll=True,
+                                body=(
+                                    Store(
+                                        st.name,
+                                        BinaryOp(
+                                            "*",
+                                            Var(idx_v, "i32"),
+                                            Const(2, "i32"),
+                                            "i32",
+                                        ),
+                                        hi_e,
+                                        memspace="local",
+                                    ),
+                                    Store(
+                                        st.name,
+                                        BinaryOp(
+                                            "+",
+                                            BinaryOp(
+                                                "*",
+                                                Var(idx_v, "i32"),
+                                                Const(2, "i32"),
+                                                "i32",
+                                            ),
+                                            Const(1, "i32"),
+                                            "i32",
+                                        ),
+                                        lo_e,
+                                        memspace="local",
+                                    ),
+                                ),
+                            )
+                        )
+                else:
+                    init_e = (
+                        None if st.init is None else _lower_non_f64_expr(st.init, out)
+                    )
+                    out.append(DeclArray(st.name, st.dtype, st.num_elems, init_e))
             elif isinstance(st, Assign):
                 if st.name in f64_vars:
                     rhs_expr: Expr = st.value
@@ -1774,6 +1997,8 @@ def legalize_kernel_for_capabilities(
     if not caps.supports_subgroup_reduce:
         cur, rem_warp_cnt = lower_warp_reduce_to_shared(cur, caps.subgroup_size)
         warp_cnt += rem_warp_cnt
+        cur, shfl_cnt = lower_warp_shuffle_to_shared(cur, caps.subgroup_size)
+        warp_cnt += shfl_cnt
 
     cur, vec_cnt = scalarize_vector_loads(cur, caps.max_vec_width)
 
