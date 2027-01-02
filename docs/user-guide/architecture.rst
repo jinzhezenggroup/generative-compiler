@@ -162,11 +162,28 @@ nodes (:class:`~generative_compiler.low_ir.ir.KernelFunc` and
   (:func:`~generative_compiler.low_ir.schedule.build_tiled_gemm_kernel`,
   :func:`~generative_compiler.low_ir.schedule.build_dynk_gemm_kernel`,
   :func:`~generative_compiler.low_ir.schedule.build_warp_reduction_kernel`).
-- **Production Dynamic Bridge**
+- **Sparse / CSR & Fused NodeLocal MLP Builders**
+  (:mod:`generative_compiler.low_ir.sparse_kernels`):
+  Pure-AST builders for destination-centric CSR edge aggregation
+  (:func:`~generative_compiler.low_ir.sparse_kernels.build_csr_edge_aggregate_kernel`)
+  and CTA-cooperative shared-memory 2-layer fused NodeLocal MLPs
+  (:func:`~generative_compiler.low_ir.sparse_kernels.build_nodelocal_fused_mlp_kernel`),
+  plus ``runtime_indexed_scatter_add`` and ``runtime_segment_sum`` lowering in
+  :func:`~generative_compiler.low_ir.lower_tensor.lower_tensor_program`.
+- **Hardware-in-the-Loop Persistent Autotuner**
+  (:mod:`generative_compiler.low_ir.autotune`):
+  :class:`~generative_compiler.low_ir.autotune.AutotuneCache` and
+  :func:`~generative_compiler.low_ir.autotune.autotune_gemm_schedule` benchmark
+  candidate schedules on real CPU (``g++``) or CUDA GPU (``nvcc`` + CUDA
+  events) hardware, persist winning schedules atomically to JSON cache, and
+  fall back cleanly to the analytical cost model when hardware is unavailable.
+- **Production Dynamic Bridge & ``use_low_ir="auto"``**
   (:func:`~generative_compiler.low_ir.dynamic_bridge.compile_dynamic_program_via_low_ir`):
-  Pass ``use_low_ir=True`` to ``compile_dynamic_program`` to lower dynamic
-  ``TensorIR`` programs through verified, optimized ``low_ir`` into drop-in
-  CPU, CUDA, and WebGPU bundles sharing the standard C ABI and ``weights.bin``.
+  Pass ``use_low_ir=True`` or ``use_low_ir="auto"`` (plus optional
+  ``autotune_cache_dir``) to ``compile_dynamic_program`` to lower eligible
+  dynamic ``TensorIR`` programs through verified, optimized ``low_ir`` into
+  drop-in CPU, CUDA, and WebGPU bundles sharing the standard C ABI and
+  ``weights.bin``.
 - **Multi-Target Emitters**:
   One verified ``LowIrModule`` emits CUDA C++
   (:func:`~generative_compiler.low_ir.emit_cuda.emit_cuda_module`),
@@ -213,16 +230,17 @@ Example: Lowering ``TensorIR`` via ``low_ir`` to CUDA, C++, and WGSL
 Modular Dynamic CUDA Emitter & ``DynamicFusionPipeline``
 --------------------------------------------------------
 
-The dynamic CUDA resident backend decomposes code generation into cohesive
-modules under ``generative_compiler.tensor._cuda_dynamic`` communicating
-through explicit typed dataclass contexts:
+The dynamic CUDA resident backend lives canonically under
+``generative_compiler.backends.cuda._cuda_dynamic`` (with transparent
+``tensor/_cuda_dynamic`` compatibility shims) and decomposes code generation
+into cohesive modules communicating through explicit typed dataclass contexts:
 
 - ``fusion_pipeline.py`` & ``pipeline_passes.py`` — Pass-driven
-  :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.DynamicFusionPipeline`,
-  :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.FusionPassConfig`,
-  :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.FusionCostEstimate`,
-  :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.RegionClaimTable`,
-  and :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.PassDecision`
+  :class:`~generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.DynamicFusionPipeline`,
+  :class:`~generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.FusionPassConfig`,
+  :class:`~generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.FusionCostEstimate`,
+  :class:`~generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.RegionClaimTable`,
+  and :class:`~generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.PassDecision`
   enforcing strict disjoint ownership across primary passes, supporting
   per-pass disabling (``disabled_fusion_passes``) and pass bisection
   (``max_fusion_passes``), and recording the full decision & cost trail in

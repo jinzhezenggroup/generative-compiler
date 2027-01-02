@@ -145,6 +145,7 @@ Structured Low-Level Tile/Loop IR (``generative_compiler.low_ir``)
 .. autofunction:: generative_compiler.low_ir.passes.optimize_kernel
 .. autofunction:: generative_compiler.low_ir.passes.optimize_module
 .. autofunction:: generative_compiler.low_ir.lower_tensor.lower_tensor_program
+.. autofunction:: generative_compiler.low_ir.lower_tensor.supports_low_ir_lowering
 .. autoclass:: generative_compiler.low_ir.schedule.TargetProfile
    :members:
 .. autoclass:: generative_compiler.low_ir.schedule.GemmSchedule
@@ -153,23 +154,34 @@ Structured Low-Level Tile/Loop IR (``generative_compiler.low_ir``)
 .. autofunction:: generative_compiler.low_ir.schedule.build_tiled_gemm_kernel
 .. autofunction:: generative_compiler.low_ir.schedule.build_dynk_gemm_kernel
 .. autofunction:: generative_compiler.low_ir.schedule.build_warp_reduction_kernel
+.. autoclass:: generative_compiler.low_ir.sparse_kernels.CsrEdgeSchedule
+   :members:
+.. autoclass:: generative_compiler.low_ir.sparse_kernels.NodeLocalMlpSchedule
+   :members:
+.. autofunction:: generative_compiler.low_ir.sparse_kernels.build_csr_edge_aggregate_kernel
+.. autofunction:: generative_compiler.low_ir.sparse_kernels.build_nodelocal_fused_mlp_kernel
+.. autoclass:: generative_compiler.low_ir.autotune.AutotuneCache
+   :members:
+.. autoclass:: generative_compiler.low_ir.autotune.AutotuneResult
+   :members:
+.. autofunction:: generative_compiler.low_ir.autotune.autotune_gemm_schedule
 .. autofunction:: generative_compiler.low_ir.dynamic_bridge.compile_dynamic_program_via_low_ir
 .. autofunction:: generative_compiler.low_ir.emit_cuda.emit_cuda_module
 .. autofunction:: generative_compiler.low_ir.emit_cpp.emit_cpp_module
 .. autofunction:: generative_compiler.low_ir.emit_wgsl.emit_wgsl_module
 
-Dynamic CUDA Fusion Pipeline (``_cuda_dynamic.fusion_pipeline``)
-----------------------------------------------------------------
+Dynamic CUDA Fusion Pipeline (``backends.cuda._cuda_dynamic.fusion_pipeline``)
+------------------------------------------------------------------------------
 
-.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.FusionCostEstimate
+.. autoclass:: generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.FusionCostEstimate
    :members:
-.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.FusionPassConfig
+.. autoclass:: generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.FusionPassConfig
    :members:
-.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.RegionClaimTable
+.. autoclass:: generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.RegionClaimTable
    :members:
-.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.PassDecision
+.. autoclass:: generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.PassDecision
    :members:
-.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.DynamicFusionPass
+.. autoclass:: generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.DynamicFusionPass
    :members:
-.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.DynamicFusionPipeline
+.. autoclass:: generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline.DynamicFusionPipeline
    :members:
