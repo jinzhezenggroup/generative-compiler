@@ -59,3 +59,4 @@ Where to Start
    rules/index
    reference/primitives
    api/index
+   changelog
