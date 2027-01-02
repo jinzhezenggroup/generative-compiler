@@ -41,7 +41,7 @@ from .cuda_workspace_budget import (
 )
 
 if typing.TYPE_CHECKING:
-    from ...tensor.export import CudaCompileOptions
+    from ..export import CudaCompileOptions
 
 
 def __getattr__(name: str) -> typing.Any:

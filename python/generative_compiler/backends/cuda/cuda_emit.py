@@ -11,9 +11,9 @@ import typing
 from math import prod
 
 from ...ir.ir import BINARY_TRANSCENDENTALS, COMPARISONS, INT64_VIEWS, TRANSCENDENTALS
-from ...tensor.rational_power import emit_rational_power_statements
+from ...ir.transpose_lowering import coalesce_transpose as _coalesce_transpose
 from ...tensor.scaled_arithmetic import emit_scaled_bilinear
-from ...tensor.transpose_lowering import coalesce_transpose as _coalesce_transpose
+from ..rational_power import emit_rational_power_statements
 from .cuda_dtype import scalar_type, storage_ctype
 from .cuda_gemm import SPLITK_DEFAULT_MIN_CHUNK, gemm_contract
 from .cuda_plan import (

@@ -39,7 +39,7 @@ import typing
 from dataclasses import dataclass
 
 from ....common.cuda_target import CudaTargetInfo, cuda_hardware_profile
-from ....tensor.graph_macro_tile import (
+from ....opt.graph_macro_tile import (
     compute_target_band_edge_cap,
     compute_target_l2_bytes,
 )

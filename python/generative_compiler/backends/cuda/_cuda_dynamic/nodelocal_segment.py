@@ -36,7 +36,7 @@ from .nodelocal_inline_simt import (
 )
 
 if typing.TYPE_CHECKING:
-    from ....tensor.static_support import StaticSupport
+    from ....opt.static_support import StaticSupport
 
 
 @dataclasses.dataclass

@@ -44,13 +44,13 @@ from ...ir.ir import (
 )
 from ...ir.program import Program, _hash
 from ...ir.types import checked_size
-from ...opt.optimize import prepare_for_backend
-from ...opt.precision import PrecisionSchedule, ValuePrecision, describe_precision
-from ...tensor.batch_schedule import (
+from ...opt.batch_schedule import (
     BatchScheduleIR,
     analyze_batch_schedule,
     index_table_length,
 )
+from ...opt.optimize import prepare_for_backend
+from ...opt.precision import PrecisionSchedule, ValuePrecision, describe_precision
 from .cuda_dtype import program_precision, scalar_type
 from .cuda_gemm import (
     SPLITK_CUBLAS_WORKSPACE_THRESHOLD,
@@ -919,7 +919,7 @@ def plan_cuda(
     nodes, inputs, outputs = _occurrences(program, schedule.recompute)
     if dynamic_remat_spec is not None and not schedule.recompute:
         from ...ad.dynamic_remat import rematerialize_long_lived_dynamic_steps
-        from ...tensor.graph_macro_tile import (
+        from ...opt.graph_macro_tile import (
             is_macro_tile_enabled,
             plan_and_apply_macro_tile_remat,
         )
@@ -1162,7 +1162,7 @@ def plan_cuda(
     if schedule.inplace_donation and dynamic_remat_spec is not None and nodes:
         from ...ad.dynamic_remat import _infer_step_sym_shapes
         from ...ir.dynamic_symbolic import _sym_product
-        from ...tensor.graph_macro_tile import (
+        from ...opt.graph_macro_tile import (
             _identify_message_passing_axes,
             compute_macro_tile_phases,
         )

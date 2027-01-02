@@ -322,7 +322,7 @@ def _evaluate(
                     v_flat[idx, :, col] *= -1.0
         return np.asarray(v_flat.reshape(v.shape), dtype=node.spec.dtype)
     if op == "prng_uniform":
-        from ..tensor.prng import philox_uniform
+        from .prng import philox_uniform
 
         return philox_uniform(
             operands[0],
@@ -331,7 +331,7 @@ def _evaluate(
             counter_offset=int(a["counter"]),
         )
     if op == "prng_normal":
-        from ..tensor.prng import philox_normal
+        from .prng import philox_normal
 
         return philox_normal(
             operands[0],
@@ -342,7 +342,7 @@ def _evaluate(
     if op == "conv_nd":
         if operands[0].size == 0 or operands[1].size == 0:
             return np.zeros(node.spec.shape, dtype=node.spec.dtype)
-        from ..tensor.conv_codegen import conv_nd_numpy
+        from .conv_codegen import conv_nd_numpy
 
         return conv_nd_numpy(
             operands[0],
@@ -354,7 +354,7 @@ def _evaluate(
     if op == "conv_nd_transpose":
         if operands[0].size == 0 or operands[1].size == 0:
             return np.zeros(node.spec.shape, dtype=node.spec.dtype)
-        from ..tensor.conv_codegen import conv_nd_transpose_numpy
+        from .conv_codegen import conv_nd_transpose_numpy
 
         return conv_nd_transpose_numpy(
             operands[0],

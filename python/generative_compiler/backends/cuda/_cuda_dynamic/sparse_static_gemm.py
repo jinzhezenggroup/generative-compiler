@@ -23,7 +23,7 @@ import typing
 from dataclasses import dataclass
 
 from ....ir.dynamic_symbolic import SymDim
-from ....tensor.static_support import (
+from ....opt.static_support import (
     SparseStaticMatrix2D,
     analyze_sparse_static_matrix_2d,
 )

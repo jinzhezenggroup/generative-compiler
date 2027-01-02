@@ -194,7 +194,12 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generative_compiler/common/spmd_lowering.py" = ["TID251"]
 "python/generative_compiler/ad/autodiff.py" = ["TID251"]
 "python/generative_compiler/ad/implicit_ad.py" = ["TID251"]
+"python/generative_compiler/backends/cpu/cpu.py" = ["TID251"]
+"python/generative_compiler/backends/cpu/cpu_bundle.py" = ["TID251"]
+"python/generative_compiler/backends/fft_codegen.py" = ["TID251"]
+"python/generative_compiler/backends/native_jit.py" = ["TID251"]
 "python/generative_compiler/ir/interpreter.py" = ["TID251"]
+"python/generative_compiler/opt/precision_search.py" = ["TID251"]
 "python/generative_compiler/tensor/autodiff.py" = ["TID251"]
 "python/generative_compiler/tensor/control_flow.py" = ["TID251"]
 "python/generative_compiler/tensor/conv_codegen.py" = ["TID251"]
@@ -243,6 +248,10 @@ include = [
   "python/generative_compiler/tensor/cuda_plan.py",
   "python/generative_compiler/tensor/contracts.py",
   "python/generative_compiler/tensor/dynamic_compile.py",
+  "python/generative_compiler/backends/_export_c_abi.py",
+  "python/generative_compiler/backends/export.py",
+  "python/generative_compiler/backends/native_jit.py",
+  "python/generative_compiler/backends/wasm/wasm_compile.py",
   "python/generative_compiler/tensor/_export_c_abi.py",
   "python/generative_compiler/tensor/export.py",
   "python/generative_compiler/tensor/wasm_compile.py",

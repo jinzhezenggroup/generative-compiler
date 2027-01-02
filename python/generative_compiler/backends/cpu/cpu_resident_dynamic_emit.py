@@ -72,8 +72,8 @@ from ...ir.ir import (
 from ...ir.ir import (
     uniform_constant_raw as _uniform_constant_value,
 )
-from ...tensor.rational_power import emit_rational_power_statements
-from ...tensor.transpose_lowering import coalesce_symbolic_transpose
+from ...ir.transpose_lowering import coalesce_symbolic_transpose
+from ..rational_power import emit_rational_power_statements
 from .cpu_resident_emit import (
     _PREFIX_RE,
     CpuResidentBundle,
@@ -1317,21 +1317,21 @@ using namespace generativeqc_tensor_cpu_resident;
         ("cholesky", "triangular_solve", "solve", "eigh_values", "eigh_vectors")
     )
     if any(plan.steps[s].node.op in _LINALG_OPS for s in range(len(plan.steps))):
-        from ...tensor.linalg_codegen import CPU_LINALG_HELPERS
+        from ..linalg_codegen import CPU_LINALG_HELPERS
 
         parts.append(CPU_LINALG_HELPERS)
     if any(
         plan.steps[s].node.op in ("prng_uniform", "prng_normal")
         for s in range(len(plan.steps))
     ):
-        from ...tensor.prng import CPU_PRNG_HELPERS
+        from ...ir.prng import CPU_PRNG_HELPERS
 
         parts.append(CPU_PRNG_HELPERS)
     if any(
         plan.steps[s].node.op in ("conv_nd", "conv_nd_transpose")
         for s in range(len(plan.steps))
     ):
-        from ...tensor.conv_codegen import CPU_CONV_HELPERS
+        from ...ir.conv_codegen import CPU_CONV_HELPERS
 
         parts.append(CPU_CONV_HELPERS)
     need_tiled_transpose = False

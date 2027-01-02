@@ -15,7 +15,7 @@ from ...ir._gemm_contract import (
     fp64_coefficient,
     gemm_contract,
 )
-from ...tensor.gemm_lowering import match_direct_gemm
+from ...opt.gemm_lowering import match_direct_gemm
 
 __all__ = [
     "SPLITK_CUBLAS_WORKSPACE_THRESHOLD",

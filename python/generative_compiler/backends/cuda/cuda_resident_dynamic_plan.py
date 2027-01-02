@@ -23,8 +23,8 @@ from ...ir.dynamic_symbolic import (
     _sym_product,
     _sym_strides,
 )
-from ...tensor.gemm_lowering import match_direct_gemm_axes
-from ...tensor.rational_power import emit_rational_power_statements
+from ...opt.gemm_lowering import match_direct_gemm_axes
+from ..rational_power import emit_rational_power_statements
 from .cuda_dtype import scalar_type
 from .cuda_gemm import gemm_contract
 

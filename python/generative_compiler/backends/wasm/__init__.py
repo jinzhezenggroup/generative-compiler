@@ -14,15 +14,21 @@ from ..cpu.cpu_resident_dynamic_emit import (
     pack_cpu_resident_dynamic_bundle,
 )
 from ..cpu.cpu_resident_emit import CpuResidentBundle
+from .wasm_compile import (
+    WasmProgramArtifact,
+    compile_wasm_cpp,
+    export_wasm_program,
+    generic_wasm_exported_functions,
+)
 
 if typing.TYPE_CHECKING:
-    from ...tensor.export import WasmCompileOptions
+    from ..export import WasmCompileOptions
 
 
 def __getattr__(name: str) -> typing.Any:
     if name == "WasmCompileOptions":
         val = importlib.import_module(
-            "generative_compiler.tensor.export"
+            "generative_compiler.backends.export"
         ).WasmCompileOptions
         globals()[name] = val
         return val
@@ -32,8 +38,12 @@ def __getattr__(name: str) -> typing.Any:
 __all__ = [
     "CpuResidentBundle",
     "WasmCompileOptions",
+    "WasmProgramArtifact",
+    "compile_wasm_cpp",
     "emit_cpp_kernel",
     "emit_cpp_module",
     "emit_cpu_resident_dynamic_source",
+    "export_wasm_program",
+    "generic_wasm_exported_functions",
     "pack_cpu_resident_dynamic_bundle",
 ]
