@@ -11,6 +11,7 @@ or WebGPU bundles.
 
    installation
    quickstart
+   architecture
    frontends
    autodiff
    optimization-and-debugging

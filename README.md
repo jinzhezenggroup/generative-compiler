@@ -10,11 +10,13 @@
 
 ## Key Capabilities
 
-- **TensorIR (`generative_compiler.tensor`)**: Symbolic dynamic-shape (`N`, `E`, ...) SSA tensor IR with algebraic canonicalization, CSE, arena lifetime packing, and multi-stream CUDA DAG scheduling.
-- **Composable Automatic Differentiation**: Pure IR-to-IR `transpose_program` (reverse-mode VJP) and `linearize` (forward-mode JVP) on TensorIR, including complex Wirtinger/R-linear AD and automatic special-derivative recognition (`SAD001`–`SAD013`).
-- **Dynamic CUDA / CPU / WASM / WebGPU AOT Emitters**:
-  - Zero-LibTorch standalone CUDA C++ with CUDA Graph capture, NodeLocal/EdgeLocal shared-memory fusion, CSR segmented reductions, and `cublasGemmEx` / `cublasGemmStridedBatchedEx` lowering.
-  - Portable C++17 / WASM-SIMD and WebGPU 1.0 WGSL compute shader bundles sharing a byte-identical `weights.bin`.
+- **7-Layer Modular Architecture**: Clean, AST-enforced DAG separating `common` → `ir` → `ad` → `opt` → `low_ir` → target-isolated `backends.{cpu,cuda,wasm,webgpu}` → frontends (with 100% backwards-compatible `generative_compiler.tensor.*` paths).
+- **TensorIR (`generative_compiler.ir`)**: Symbolic dynamic-shape (`N`, `E`, ...) SSA tensor IR with algebraic canonicalization, CSE, arena lifetime packing, and multi-stream CUDA DAG scheduling.
+- **Composable Automatic Differentiation (`generative_compiler.ad`)**: Pure IR-to-IR `transpose_program` (reverse-mode VJP) and `linearize` (forward-mode JVP) on TensorIR, including complex Wirtinger/R-linear AD and automatic special-derivative recognition (`SAD001`–`SAD013`).
+- **Structured Low-Level Tile/Loop IR (`generative_compiler.low_ir`)**: NumPy-free kernel AST with static safety verification (divergent-barrier and shared-memory checks), composable FMA/LICM/CSE/DCE passes, and unified CUDA / C++17 / WGSL emitters.
+- **Dynamic CUDA / CPU / WASM / WebGPU AOT Backends (`generative_compiler.backends`)**:
+  - Zero-LibTorch standalone CUDA C++ (`backends.cuda`) with declarative `DynamicFusionPipeline` pass auditing, CUDA Graph capture, NodeLocal/EdgeLocal shared-memory fusion, CSR segmented reductions, and `cublasGemmEx` / `cublasGemmStridedBatchedEx` lowering.
+  - Portable C++17 / WASM-SIMD (`backends.cpu`, `backends.wasm`) and WebGPU 1.0 WGSL (`backends.webgpu`) compute shader bundles sharing a byte-identical `weights.bin`.
 - **Zero-Rewrite Frontends**:
   - **Array API 2025.12 (`generative_compiler.array_api`)**: Standard `xp` symbolic tracing with zero-copy DLPack interop.
   - **PyTorch Core ATen FX (`generative_compiler.torch_fx`)**: Registered `torch_dynamo_backends` entry point (`torch.compile(model, backend="generative_compiler")`) plus direct `make_fx` + `core_aten_decompositions` lowering to TensorIR.

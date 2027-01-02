@@ -25,7 +25,11 @@ Key Capabilities
   use PyTorch ``torch.compile(..., backend="generative_compiler")`` or direct FX
   lowering (:mod:`generative_compiler.torch_fx`), or lower pure JAX / Flax
   functions via ``jax.make_jaxpr`` (:mod:`generative_compiler.jax_jaxpr`).
-- **Multi-Backend Dynamic AOT Codegen** (:func:`generative_compiler.tensor.compile_dynamic_program`):
+- **Structured Low-Level Tile/Loop IR** (:mod:`generative_compiler.low_ir`):
+  Immutable typed kernel AST with static safety verification (divergent-barrier
+  and shared-memory budget checks), composable FMA/LICM/CSE/DCE optimization
+  passes, and unified CUDA / C++17 / WGSL emitters.
+- **Multi-Backend Dynamic AOT Codegen** (:func:`generative_compiler.backends.compile_dynamic_program`):
   Compile one TensorIR graph to standalone zero-LibTorch **CUDA C++** (with
   NodeLocal ``float4``/SMEM fusion, CSR edge fusion, fused residual MLPs,
   ``cublasGemmEx``, and multi-stream CUDA Graphs), **CPU / WASM-SIMD C++17**,
@@ -38,8 +42,8 @@ Key Capabilities
 Where to Start
 --------------
 
-- **New to Generative Compiler?** Start with :doc:`user-guide/installation` and
-  :doc:`user-guide/quickstart`.
+- **New to Generative Compiler?** Start with :doc:`user-guide/installation`,
+  :doc:`user-guide/quickstart`, and :doc:`user-guide/architecture`.
 - **Using PyTorch, JAX, or Array API?** See :doc:`user-guide/frontends` and
   :doc:`user-guide/autodiff`.
 - **Looking up an optimization pass or debugging a rewrite?** Browse the
