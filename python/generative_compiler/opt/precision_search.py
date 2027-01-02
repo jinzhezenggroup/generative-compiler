@@ -130,7 +130,13 @@ _LINALG_AND_SPECTRAL_OPS = frozenset(
 )
 _LOWP_UNSUPPORTED_OPS = frozenset(
     _LINALG_AND_SPECTRAL_OPS
-    | {"cubic_spline_1d", "prng_uniform", "prng_normal", "external_call"}
+    | {
+        "cubic_spline_1d",
+        "prng_uniform",
+        "prng_normal",
+        "external_call",
+        "external_call_out",
+    }
 )
 _ALL_SENSITIVE_OPS = frozenset(
     SENSITIVE_OPS

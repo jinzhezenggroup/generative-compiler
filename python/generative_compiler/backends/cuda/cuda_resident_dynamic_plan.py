@@ -1523,6 +1523,7 @@ def _is_node_local_step(
         "conv_nd",
         "conv_nd_transpose",
         "external_call",
+        "external_call_out",
     ):
         return False
     _bool_nl_ops = frozenset(
@@ -1594,6 +1595,7 @@ def _is_node_local_step(
             "conv_nd",
             "conv_nd_transpose",
             "external_call",
+            "external_call_out",
         ):
             return False
         if nd.op == "reshape":
@@ -1934,6 +1936,7 @@ def _find_region_structural_cse(
             "conv_nd",
             "conv_nd_transpose",
             "external_call",
+            "external_call_out",
         )
     )
     cse_map: dict[int, int] = {}

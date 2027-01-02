@@ -37,6 +37,7 @@ _PTR_OPERAND_OPS = frozenset(
         "conv_nd",
         "conv_nd_transpose",
         "external_call",
+        "external_call_out",
     )
 )
 
@@ -862,7 +863,7 @@ def propagate_symbolic_shapes(
             s = b_s
         elif node.op in ("prng_uniform", "prng_normal"):
             s = tuple(SymDim(None, d) for d in shape)
-        elif node.op == "external_call":
+        elif node.op in ("external_call", "external_call_out"):
             out_sym_attr = a.get("output_sym_shape")
             if out_sym_attr is not None:
                 dims_ext: list[SymDim] = []
@@ -871,23 +872,28 @@ def propagate_symbolic_shapes(
                     if d_ext.sym is not None:
                         if d_ext.sym not in symbol_set:
                             raise ValueError(
-                                f"step {i} (external_call): unknown symbol "
+                                f"step {i} ({node.op}): unknown symbol "
                                 f"{d_ext.sym!r} not in symbol_order"
                             )
                         if d_ext.sym not in trace_extents:
                             if shape[ax] % d_ext.factor != 0:
                                 raise ValueError(
-                                    f"step {i} (external_call) axis {ax} extent "
+                                    f"step {i} ({node.op}) axis {ax} extent "
                                     f"{shape[ax]} is not divisible by factor {d_ext.factor}"
                                 )
                             trace_extents[d_ext.sym] = shape[ax] // d_ext.factor
                     dims_ext.append(d_ext)
                 s = tuple(dims_ext)
             else:
+                ref_steps = (
+                    (args[0], *plan.steps[args[0]].inputs)
+                    if node.op == "external_call_out"
+                    else args
+                )
                 exact_match = next(
                     (
                         sym_shapes[ch]
-                        for ch in args
+                        for ch in ref_steps
                         if plan.steps[ch].node.spec.indices == node.spec.indices
                     ),
                     None,
@@ -900,7 +906,7 @@ def propagate_symbolic_shapes(
                         out_dom = node.spec.indices[ax].domain
                         dom_cands = {
                             sym_shapes[ch][in_ax]
-                            for ch in args
+                            for ch in ref_steps
                             for in_ax, in_ix in enumerate(
                                 plan.steps[ch].node.spec.indices
                             )
@@ -911,7 +917,7 @@ def propagate_symbolic_shapes(
                             continue
                         pos_dyn_cands = {
                             sym_shapes[ch][ax]
-                            for ch in args
+                            for ch in ref_steps
                             if ax < len(sym_shapes[ch])
                             and not sym_shapes[ch][ax].is_static
                             and sym_shapes[ch][ax].concrete(trace_extents) == dim_len
@@ -1249,12 +1255,17 @@ def _pack_static_arena(
         if nbytes == 0:
             step_offsets[i] = 0
             continue
+        first_phase = (
+            int(plan.steps[i].inputs[0])
+            if plan.steps[i].node.op == "external_call_out"
+            else i
+        )
         reusable_intervals.append(
             ArenaInterval(
                 key=i,
                 aligned_bytes=(nbytes + 15) & ~15,
-                first_phase=i,
-                last_phase=max(i, int(plan.steps[i].last_use)),
+                first_phase=first_phase,
+                last_phase=max(first_phase, int(plan.steps[i].last_use)),
             )
         )
 

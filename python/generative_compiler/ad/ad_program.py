@@ -65,8 +65,10 @@ from ..ir.ir import (
     exp,
     expm1,
     external_call,
+    external_call_out,
     fft,
     gather,
+    get_external_call_vjp,
     grouped_einsum,
     ifft,
     imag_part,
@@ -788,6 +790,12 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
             return None
         raise ValueError(
             f"external_call {node.attrs['symbol']!r} does not define a forward-mode JVP rule"
+        )
+    if node.op == "external_call_out":
+        if operand_tangents[0] is None:
+            return None
+        raise ValueError(
+            f"external_call_out for {node.inputs[0].attrs['symbol']!r} does not define a forward-mode JVP rule"
         )
     if node.op == "conv_nd":
         dx, dw = operand_tangents
@@ -2156,7 +2164,7 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
         )
     if node.op == "external_call":
         a = node.attrs
-        return external_call(
+        rebuilt = external_call(
             a["symbol"],
             inputs,
             output_indices=node.spec.indices,
@@ -2166,6 +2174,18 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
             vjp_symbol=a.get("vjp_symbol"),
             vjp_input_indices=a.get("vjp_input_indices"),
             name=a.get("name"),
+        )
+        if "n_outputs" in a:
+            return Node("external_call", tuple(inputs), rebuilt.spec, node.attributes)
+        return rebuilt
+    if node.op == "external_call_out":
+        a = node.attrs
+        return external_call_out(
+            inputs[0],
+            int(a["output_index"]),
+            output_indices=node.spec.indices,
+            output_dtype=node.spec.dtype,
+            output_sym_shape=a.get("output_sym_shape"),
         )
     if node.op == "conv_nd":
         return conv_nd(
@@ -2302,18 +2322,40 @@ def _rebuild(
     *,
     extra_definitions: typing.Any = (),
     provenance: typing.Any = None,
+    share_nodes: typing.Iterable[Node] = (),
 ) -> Program:
-    """Rebuild a primal DAG with selected input definitions substituted."""
+    """Rebuild a primal DAG with selected input definitions substituted.
+
+    When ``share_nodes`` is supplied (for example, the primal nodes already
+    present inside a transposed reverse-mode program), structurally identical
+    rebuilt nodes reuse the existing node instances instead of duplicating
+    opaque calls such as ``external_call``.
+    """
+    shared_by_key: dict[tuple[typing.Any, ...], Node] = {}
+    shared_consts: dict[tuple[typing.Any, ...], Node] = {}
+    for existing in share_nodes:
+        if existing.op == "constant":
+            shared_consts.setdefault((existing.spec, existing.attributes), existing)
+        elif existing.op != "input":
+            shared_by_key.setdefault(
+                (existing.op, existing.inputs, existing.spec, existing.attributes),
+                existing,
+            )
     mapping = {}
     for node in program.nodes:
         if node in replacements:
             mapping[node] = replacements[node]
-        elif node.op in ("input", "constant"):
+        elif node.op == "input":
             mapping[node] = node
+        elif node.op == "constant":
+            mapping[node] = shared_consts.get((node.spec, node.attributes), node)
         else:
-            mapping[node] = _rebuild_node(
-                node, tuple(mapping[operand] for operand in node.inputs)
-            )
+            rebuilt_inputs = tuple(mapping[operand] for operand in node.inputs)
+            rebuilt = _rebuild_node(node, rebuilt_inputs)
+            if shared_by_key:
+                key = (rebuilt.op, rebuilt.inputs, rebuilt.spec, rebuilt.attributes)
+                rebuilt = shared_by_key.get(key, rebuilt)
+            mapping[node] = rebuilt
     definitions = tuple(dict.fromkeys([*mapping.values(), *extra_definitions]))
     return Program(
         {name: mapping[node] for name, node in program.outputs.items()},
@@ -2483,7 +2525,15 @@ def _external_mask_zero_forward(program: Program) -> list[Node]:
     for node in program.live_nodes:
         if node not in needed:
             continue
-        if node.op in ("input", "constant", "stop_gradient", "floor", "round"):
+        if node.op in (
+            "input",
+            "constant",
+            "stop_gradient",
+            "floor",
+            "round",
+            "external_call",
+            "external_call_out",
+        ):
             tangent = _zero_like(node)
         elif node.op == "where":
             condition, left, right = node.inputs
@@ -3475,8 +3525,88 @@ def transpose_program(
     generated_nodes: list[Node] = list(cotangent_nodes)
     unwrapped_adds: set[Node] = set()
     applied_special: list[dict[str, str]] = []
+    # Map each primary multi-output external_call node to its forward secondary
+    # output nodes (including auxiliary outputs kept in program.nodes).
+    ext_out_siblings: dict[Node, dict[int, Node]] = {}
+    for nd_fwd in program.nodes:
+        if nd_fwd.op == "external_call_out":
+            ext_out_siblings.setdefault(nd_fwd.inputs[0], {})[
+                int(nd_fwd.attrs["output_index"])
+            ] = nd_fwd
+    ext_collected_bars: dict[Node, dict[int, Node]] = {}
     for node in reversed(program.nodes):
         if node not in relevant or node.op in ("input", "constant"):
+            continue
+        if node.op == "external_call_out":
+            terms_sec = bar_terms.get(node)
+            if terms_sec:
+                bar_sec = _combine(terms_sec, unwrapped=unwrapped_adds)
+                assert bar_sec is not None
+                if len(terms_sec) > 1:
+                    generated_nodes.append(bar_sec)
+                ext_collected_bars.setdefault(node.inputs[0], {})[
+                    int(node.attrs["output_index"])
+                ] = bar_sec
+            continue
+        if node.op == "external_call":
+            sec_bars = ext_collected_bars.get(node, {})
+            terms_pri = bar_terms.get(node)
+            if not terms_pri and not sec_bars:
+                continue
+            bar_0: Node | None = None
+            if terms_pri:
+                bar_0 = _combine(terms_pri, unwrapped=unwrapped_adds)
+                assert bar_0 is not None
+                if len(terms_pri) > 1:
+                    generated_nodes.append(bar_0)
+            n_out = int(node.attrs.get("n_outputs", 1))
+            sibs = ext_out_siblings.get(node, {})
+            fwd_outputs: tuple[Node | None, ...] = (
+                node,
+                *(sibs.get(j) for j in range(1, n_out)),
+            )
+            out_cotangents: tuple[Node | None, ...] = (
+                bar_0,
+                *(sec_bars.get(j) for j in range(1, n_out)),
+            )
+            active_ext = tuple(operand in relevant for operand in node.inputs)
+            sym_ext = str(node.attrs["symbol"])
+            vjp_rule = get_external_call_vjp(sym_ext)
+            if vjp_rule is not None:
+                opaque_ext = bytes.fromhex(node.attrs["opaque_hex"])
+                raw_contribs = vjp_rule(
+                    node.inputs, fwd_outputs, out_cotangents, opaque_ext
+                )
+                if len(raw_contribs) != len(node.inputs):
+                    raise ValueError(
+                        f"external_call VJP rule for {sym_ext!r} returned "
+                        f"{len(raw_contribs)} contributions, expected {len(node.inputs)}"
+                    )
+                ext_contribs = [
+                    c if is_act else None
+                    for c, is_act in zip(raw_contribs, active_ext, strict=True)
+                ]
+            else:
+                if any(c is not None for c in out_cotangents[1:]):
+                    raise ValueError(
+                        f"external_call {sym_ext!r} received a cotangent on a secondary "
+                        "output without a registered VJP rule; register one via "
+                        "register_external_call_vjp()"
+                    )
+                if bar_0 is None:
+                    continue
+                ext_contribs = _vjp_graph(
+                    node,
+                    bar_0,
+                    active_ext,
+                    max_elements=max_elements,
+                    primal_sparse_pairs=primal_sparse_pairs,
+                )
+            for operand, contribution in zip(node.inputs, ext_contribs, strict=True):
+                if contribution is None:
+                    continue
+                generated_nodes.append(contribution)
+                bar_terms.setdefault(operand, []).append(contribution)
             continue
         terms = bar_terms.get(node)
         if not terms:
