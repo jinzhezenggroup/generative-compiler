@@ -331,6 +331,7 @@ jobs:
             tests/python/test_low_ir.py \
             tests/python/test_low_ir_target_backends.py \
             tests/python/test_low_ir_extended_primitives.py \
+            tests/python/test_low_ir_csr_migration.py \
             tests/python/test_metal_execution.py \
             tests/python/test_fused_loop.py \
             tests/python/test_tensor_emitters_multitarget_hip.py
