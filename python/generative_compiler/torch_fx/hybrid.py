@@ -788,17 +788,19 @@ def _extract_cluster_graph_module(
     ext_inputs: Sequence[typing.Any],
     cluster_outputs: Sequence[typing.Any],
     torch: typing.Any,
+    const_vals: dict[typing.Any, typing.Any] | None = None,
 ) -> tuple[typing.Any, dict[str, typing.Any]]:
     """Build a standalone Core ATen ``GraphModule`` for one maximal GC cluster.
 
-    Returns ``(sub_gm, attr_map)`` where ``get_attr`` buffers/parameters used by
-    the cluster are attached directly on a lightweight root module so
-    ``CoreAtenFxLowerer`` reads them as static weights without copying GPU memory
-    to CPU at runtime.
+    Returns ``(sub_gm, attr_map)`` where ``get_attr`` buffers/parameters and
+    compile-time constant-folded tensors used by the cluster are attached
+    directly on a lightweight root module so ``CoreAtenFxLowerer`` reads them
+    as static weights without copying GPU memory or passing runtime inputs.
     """
     fx = torch.fx
     new_graph = fx.Graph()
     node_map: dict[typing.Any, typing.Any] = {}
+    const_map = const_vals or {}
 
     class _SubRoot(torch.nn.Module):
         pass
@@ -811,10 +813,13 @@ def _extract_cluster_graph_module(
         nonlocal attr_counter
         if orig_attr_node in node_map:
             return node_map[orig_attr_node]
-        # Traverse dotted attribute path on orig_gm.
-        cur = orig_gm
-        for part in str(orig_attr_node.target).split("."):
-            cur = getattr(cur, part)
+        if orig_attr_node in const_map:
+            cur = const_map[orig_attr_node]
+        else:
+            # Traverse dotted attribute path on orig_gm.
+            cur = orig_gm
+            for part in str(orig_attr_node.target).split("."):
+                cur = getattr(cur, part)
         local_name = f"_w_{attr_counter}"
         attr_counter += 1
         if isinstance(cur, (torch.nn.Parameter, torch.Tensor)):
@@ -827,7 +832,7 @@ def _extract_cluster_graph_module(
         node_map[orig_attr_node] = new_nd
         return new_nd
 
-    # Create placeholders for all non-get_attr external inputs of the cluster.
+    # Create placeholders for all non-get_attr / non-constant external inputs.
     for idx, orig_in in enumerate(ext_inputs):
         ph = new_graph.placeholder(f"c_in_{idx}")
         ph.meta = dict(orig_in.meta)
@@ -835,9 +840,9 @@ def _extract_cluster_graph_module(
 
     # Re-create every node in topological order.
     for orig_nd in cluster_nodes:
-        # Materialize any referenced get_attr nodes before this op.
+        # Materialize any referenced get_attr or folded constant nodes before this op.
         for inp in orig_nd.all_input_nodes:
-            if inp.op == "get_attr" and inp not in node_map:
+            if (inp.op == "get_attr" or inp in const_map) and inp not in node_map:
                 _copy_get_attr(inp)
         new_args = _resolve_fx_tree(orig_nd.args, lambda n: node_map[n], fx.Node)
         new_kwargs = _resolve_fx_tree(orig_nd.kwargs, lambda n: node_map[n], fx.Node)
@@ -1188,6 +1193,26 @@ def _compile_cluster_direct(
     return compiled_fn, live_symbol_order
 
 
+def _eval_arg_spec(spec: typing.Any, slots: list[typing.Any]) -> typing.Any:
+    """Evaluate a pre-encoded FX arg/kwarg/output spec against ``slots``.
+
+    Kept at module scope (rather than as a nested recursive closure inside
+    ``__call__``) so ``slots`` is never trapped in a Python reference cycle.
+    """
+    tag = spec[0]
+    if tag == 0:
+        return slots[spec[1]]
+    if tag == 1:
+        return spec[1]
+    if tag == 2:
+        return tuple(_eval_arg_spec(x, slots) for x in spec[1])
+    if tag == 3:
+        return [_eval_arg_spec(x, slots) for x in spec[1]]
+    if tag == 4:
+        return {k: _eval_arg_spec(v, slots) for k, v in spec[1]}
+    return spec[1]
+
+
 class HybridCompiledGraph:
     """Flat-slot executor interleaving native compiled GC clusters and external PyTorch ops.
 
@@ -1242,81 +1267,70 @@ class HybridCompiledGraph:
                 f"HybridCompiledGraph expected {self._n_placeholders} arguments, got {len(args)}"
             )
         slots: list[typing.Any] = [None] * self._n_slots
-        for i, val in enumerate(args):
-            slots[i] = val
-        for slot_idx, attr_val in self._attr_slots:
-            slots[slot_idx] = attr_val
+        try:
+            for i, val in enumerate(args):
+                slots[i] = val
+            for slot_idx, attr_val in self._attr_slots:
+                slots[slot_idx] = attr_val
 
-        def _eval_arg(spec: typing.Any) -> typing.Any:
-            tag = spec[0]
-            if tag == 0:
-                return slots[spec[1]]
-            if tag == 1:
-                return spec[1]
-            if tag == 2:
-                return tuple(_eval_arg(x) for x in spec[1])
-            if tag == 3:
-                return [_eval_arg(x) for x in spec[1]]
-            if tag == 4:
-                return {k: _eval_arg(v) for k, v in spec[1]}
-            return spec[1]
+            for step in self._steps:
+                kind = step[0]
+                if kind == "cluster":
+                    _, fn, in_slots, out_slots, is_tuple_out, free_after = step
+                    in_vals = tuple(slots[i] for i in in_slots)
+                    res = fn(*in_vals)
+                    if is_tuple_out:
+                        for o_slot, o_val in zip(out_slots, res, strict=True):
+                            slots[o_slot] = o_val
+                    else:
+                        slots[out_slots[0]] = res
+                    for f_slot in free_after:
+                        slots[f_slot] = None
+                elif kind == "ext_fn":
+                    _, target, arg_specs, kwarg_specs, out_slot, free_after = step
+                    c_args = tuple(_eval_arg_spec(a, slots) for a in arg_specs)
+                    if kwarg_specs:
+                        c_kwargs = {k: _eval_arg_spec(v, slots) for k, v in kwarg_specs}
+                        slots[out_slot] = target(*c_args, **c_kwargs)
+                    else:
+                        slots[out_slot] = target(*c_args)
+                    for f_slot in free_after:
+                        slots[f_slot] = None
+                elif kind == "ext_method":
+                    (
+                        _,
+                        meth_name,
+                        self_spec,
+                        arg_specs,
+                        kwarg_specs,
+                        out_slot,
+                        free_after,
+                    ) = step
+                    recv = _eval_arg_spec(self_spec, slots)
+                    c_args = tuple(_eval_arg_spec(a, slots) for a in arg_specs)
+                    if kwarg_specs:
+                        c_kwargs = {k: _eval_arg_spec(v, slots) for k, v in kwarg_specs}
+                        slots[out_slot] = getattr(recv, meth_name)(*c_args, **c_kwargs)
+                    else:
+                        slots[out_slot] = getattr(recv, meth_name)(*c_args)
+                    for f_slot in free_after:
+                        slots[f_slot] = None
+                elif kind == "ext_mod":
+                    _, mod, arg_specs, kwarg_specs, out_slot, free_after = step
+                    c_args = tuple(_eval_arg_spec(a, slots) for a in arg_specs)
+                    if kwarg_specs:
+                        c_kwargs = {k: _eval_arg_spec(v, slots) for k, v in kwarg_specs}
+                        slots[out_slot] = mod(*c_args, **c_kwargs)
+                    else:
+                        slots[out_slot] = mod(*c_args)
+                    for f_slot in free_after:
+                        slots[f_slot] = None
+                else:
+                    raise RuntimeError(f"Unknown hybrid step kind: {kind!r}")
 
-        for step in self._steps:
-            kind = step[0]
-            if kind == "cluster":
-                _, fn, in_slots, out_slots, is_tuple_out, free_after = step
-                in_vals = tuple(slots[i] for i in in_slots)
-                res = fn(*in_vals)
-                if is_tuple_out:
-                    for o_slot, o_val in zip(out_slots, res, strict=True):
-                        slots[o_slot] = o_val
-                else:
-                    slots[out_slots[0]] = res
-                for f_slot in free_after:
-                    slots[f_slot] = None
-            elif kind == "ext_fn":
-                _, target, arg_specs, kwarg_specs, out_slot, free_after = step
-                c_args = tuple(_eval_arg(a) for a in arg_specs)
-                if kwarg_specs:
-                    c_kwargs = {k: _eval_arg(v) for k, v in kwarg_specs}
-                    slots[out_slot] = target(*c_args, **c_kwargs)
-                else:
-                    slots[out_slot] = target(*c_args)
-                for f_slot in free_after:
-                    slots[f_slot] = None
-            elif kind == "ext_method":
-                (
-                    _,
-                    meth_name,
-                    self_spec,
-                    arg_specs,
-                    kwarg_specs,
-                    out_slot,
-                    free_after,
-                ) = step
-                recv = _eval_arg(self_spec)
-                c_args = tuple(_eval_arg(a) for a in arg_specs)
-                if kwarg_specs:
-                    c_kwargs = {k: _eval_arg(v) for k, v in kwarg_specs}
-                    slots[out_slot] = getattr(recv, meth_name)(*c_args, **c_kwargs)
-                else:
-                    slots[out_slot] = getattr(recv, meth_name)(*c_args)
-                for f_slot in free_after:
-                    slots[f_slot] = None
-            elif kind == "ext_mod":
-                _, mod, arg_specs, kwarg_specs, out_slot, free_after = step
-                c_args = tuple(_eval_arg(a) for a in arg_specs)
-                if kwarg_specs:
-                    c_kwargs = {k: _eval_arg(v) for k, v in kwarg_specs}
-                    slots[out_slot] = mod(*c_args, **c_kwargs)
-                else:
-                    slots[out_slot] = mod(*c_args)
-                for f_slot in free_after:
-                    slots[f_slot] = None
-            else:
-                raise RuntimeError(f"Unknown hybrid step kind: {kind!r}")
-
-        return _eval_arg(self._output_spec)
+            return _eval_arg_spec(self._output_spec, slots)
+        finally:
+            slots.clear()
 
 
 def _encode_arg_spec(
@@ -1385,11 +1399,112 @@ def compile_fx_hybrid(
         nd for nd in all_nodes if nd.op not in ("placeholder", "get_attr", "output")
     ]
 
-    # Step 1: Classify every compute node as GC-lowerable or external.
+    # Step 0: Pre-evaluate pure constant subgraphs depending exclusively on
+    # `get_attr` weights/buffers and literal arguments (both external host->device
+    # transfer chains and pure weight transforms like `.t()`, `.view()`, `.slice()`).
+    # Folded tensors become static `get_attr` weights inside consuming GC clusters
+    # (eliminating hundreds of redundant runtime cluster outputs & inputs) and
+    # eliminate CPU->CUDA copies that would otherwise break `CUDAGraph` capture.
+    attr_cache: dict[typing.Any, typing.Any] = {}
+    for ga in get_attrs:
+        cur = gm
+        for part in str(ga.target).split("."):
+            cur = getattr(cur, part)
+        attr_cache[ga] = cur
+
+    def _is_mutated_by_user(nd: typing.Any) -> bool:
+        for usr in nd.users:
+            if (
+                usr.op == "call_function"
+                and usr.args
+                and usr.args[0] is nd
+                and (
+                    str(usr.target).endswith("_")
+                    or "_.default" in str(usr.target)
+                    or "_.Tensor" in str(usr.target)
+                    or "_.Scalar" in str(usr.target)
+                )
+            ):
+                return True
+        return False
+
+    _STATIC_FACTORY_OPS = frozenset(
+        {
+            "aten.arange.default",
+            "aten.arange.start",
+            "aten.arange.start_step",
+            "aten.full.default",
+            "aten.ones.default",
+            "aten.scalar_tensor.default",
+            "aten.zeros.default",
+        }
+    )
+
+    const_vals: dict[typing.Any, typing.Any] = {}
+    for nd in compute_nodes:
+        if nd.op != "call_function":
+            continue
+        tname_c = str(nd.target)
+        if tname_c in ("aten.sym_size.int", "aten.sym_numel.default"):
+            continue
+        ins = nd.all_input_nodes
+        if not ins:
+            if tname_c not in _STATIC_FACTORY_OPS:
+                continue
+            mv_f = _node_meta_val(nd)
+            if not isinstance(mv_f, torch.Tensor):
+                continue
+            if any(
+                not _safe_parse_symint(d, torch)[0]
+                or _safe_parse_symint(d, torch)[1] is not None
+                for d in mv_f.shape
+            ):
+                continue
+        elif not all((i in attr_cache) or (i in const_vals) for i in ins):
+            continue
+        if _is_mutated_by_user(nd):
+            continue
+        # Skip folding if any input tensor requires_grad and autograd is enabled,
+        # so parameter gradients remain intact when enable_autograd=True.
+        if enable_autograd and any(
+            isinstance(const_vals.get(i, attr_cache.get(i)), torch.Tensor)
+            and bool(const_vals.get(i, attr_cache.get(i)).requires_grad)
+            for i in ins
+        ):
+            continue
+        try:
+            c_args = _resolve_fx_tree(
+                nd.args,
+                lambda n: const_vals[n] if n in const_vals else attr_cache[n],
+                fx.Node,
+            )
+            c_kwargs = _resolve_fx_tree(
+                nd.kwargs,
+                lambda n: const_vals[n] if n in const_vals else attr_cache[n],
+                fx.Node,
+            )
+            with torch.no_grad():
+                val_c = nd.target(*c_args, **c_kwargs)
+            if isinstance(val_c, torch.Tensor):
+                if val_c.numel() > 4_000_000:
+                    continue
+                const_vals[nd] = val_c.detach().contiguous()
+            elif isinstance(val_c, (tuple, list)) and all(
+                isinstance(x, torch.Tensor) and x.numel() <= 4_000_000 for x in val_c
+            ):
+                const_vals[nd] = type(val_c)(x.detach().contiguous() for x in val_c)
+            elif isinstance(val_c, (int, float, bool)):
+                const_vals[nd] = val_c
+        except (RuntimeError, TypeError, ValueError):
+            continue
+
+    # Step 1: Classify every non-constant compute node as GC-lowerable or external.
     orig_pos = {nd: i for i, nd in enumerate(all_nodes)}
     gc_eligible: set[typing.Any] = set()
     ext_nodes: set[typing.Any] = set()
     for nd in compute_nodes:
+        if nd in const_vals:
+            continue
         if _is_gc_lowerable_node(nd, torch, orig_pos):
             gc_eligible.add(nd)
         else:
@@ -1441,7 +1556,9 @@ def compile_fx_hybrid(
     prologue_ext: set[typing.Any] = set()
     for nd in all_nodes:
         if nd in ext_nodes and all(
-            (inp.op in ("placeholder", "get_attr")) or (inp in prologue_ext)
+            (inp.op in ("placeholder", "get_attr"))
+            or (inp in const_vals)
+            or (inp in prologue_ext)
             for inp in _effective_inputs(nd)
         ):
             prologue_ext.add(nd)
@@ -1452,7 +1569,7 @@ def compile_fx_hybrid(
     # node can ever return to wave d, so grouping all GC nodes at wave d is acyclic.
     wave: dict[typing.Any, int] = {}
     for nd in all_nodes:
-        if nd.op in ("placeholder", "get_attr"):
+        if nd.op in ("placeholder", "get_attr") or nd in const_vals:
             wave[nd] = 0
         elif nd.op == "output":
             wave[nd] = max((wave.get(p, 0) for p in nd.all_input_nodes), default=0) + 1
@@ -1505,6 +1622,8 @@ def compile_fx_hybrid(
         for nd in c_nodes:
             node_to_unit[nd] = u
     for idx, nd in enumerate(compute_nodes):
+        if nd in const_vals:
+            continue
         if nd not in node_to_unit:
             u = ("ext", idx)
             unit_nodes[u] = [nd]
@@ -1545,6 +1664,249 @@ def compile_fx_hybrid(
     if len(ordered_units) != len(unit_nodes):
         raise RuntimeError("Internal error: cyclic quotient graph in compile_fx_hybrid")
 
+    # Step 3b: Fuse maximal acyclic same-shape groups of external CUDA integer/bool
+    # pointwise ops (e.g. negative-index normalization `where(idx < 0, idx + N, idx)`,
+    # mask construction, and int64/int32/bool casts) into one cached zero-copy CUDA
+    # library when running on CUDA.
+    int_pw_runners: dict[int, typing.Callable[..., typing.Any]] = {}
+    int_pw_ext_ins: dict[int, list[typing.Any]] = {}
+    int_pw_outs: dict[int, list[typing.Any]] = {}
+    if execution in ("auto", "native_cuda") and torch.cuda.is_available():
+        from ._int_pointwise_cuda import (
+            _dtype_to_c,
+            _is_scalar_shape_key,
+            _shape_key,
+            compile_int_pointwise_bundle,
+            emit_int_pointwise_kernel_source,
+            is_fusable_int_pointwise_node,
+            make_int_pointwise_runner,
+        )
+
+        pw_unit_sk: dict[tuple[str, typing.Any], tuple[typing.Any, ...]] = {}
+        for u in ordered_units:
+            if u[0] == "ext":
+                nd = unit_nodes[u][0]
+                ok_pw, sk_pw = is_fusable_int_pointwise_node(
+                    nd, torch, _node_meta_val, _safe_parse_symint
+                )
+                if ok_pw and sk_pw is not None:
+                    pw_unit_sk[u] = sk_pw
+
+        if len(pw_unit_sk) >= 2:
+            # Build predecessor map on the already-acyclic quotient DAG.
+            unit_preds: dict[tuple[str, typing.Any], set[tuple[str, typing.Any]]] = {
+                u: set() for u in ordered_units
+            }
+            for u, vs in succ.items():
+                for v in vs:
+                    unit_preds[v].add(u)
+
+            # Assign acyclic integer-pointwise waves: crossing any non-matching unit
+            # bumps depth by +1 so merging all ext units with identical (pw_wave, sk)
+            # is guaranteed cycle-free in the quotient DAG.
+            pw_wave: dict[tuple[str, typing.Any], int] = {}
+            for u in ordered_units:
+                u_sk = pw_unit_sk.get(u)
+                d_pw = 0
+                for du in unit_preds[u]:
+                    same = u_sk is not None and pw_unit_sk.get(du) == u_sk
+                    cand = pw_wave[du] + (0 if same else 1)
+                    d_pw = max(d_pw, cand)
+                pw_wave[u] = d_pw
+
+            pw_groups_raw: dict[
+                tuple[int, tuple[typing.Any, ...]], list[typing.Any]
+            ] = {}
+            for u in ordered_units:
+                if u in pw_unit_sk:
+                    pw_groups_raw.setdefault((pw_wave[u], pw_unit_sk[u]), []).append(
+                        unit_nodes[u][0]
+                    )
+
+            # Emit CUDA C++ kernels for every profitable group (>= 2 ops, >= 1 full-shape
+            # tensor input, >= 1 live output) and compile all groups in one nvcc call.
+            pending_pw: list[
+                tuple[
+                    int,
+                    list[typing.Any],
+                    list[typing.Any],
+                    list[typing.Any],
+                    int,
+                    tuple[str, ...],
+                    tuple[typing.Any, ...],
+                    int,
+                    str,
+                ]
+            ] = []
+            gid_counter = 0
+            for (_pw_w, _g_sk), g_nodes in sorted(
+                pw_groups_raw.items(), key=lambda kv: min(orig_pos[n] for n in kv[1])
+            ):
+                if len(g_nodes) < 2:
+                    continue
+                g_nodes.sort(key=lambda n: orig_pos[n])
+                g_set = set(g_nodes)
+                t_ins: list[tuple[typing.Any, str, bool]] = []
+                s_ins: list[tuple[typing.Any, str]] = []
+                seen_in: set[typing.Any] = set()
+                ref_in_idx = -1
+                valid_group = True
+                for nd in g_nodes:
+                    for inp in nd.all_input_nodes:
+                        if inp in g_set or inp in seen_in:
+                            continue
+                        seen_in.add(inp)
+                        iv = _node_meta_val(inp)
+                        if isinstance(iv, torch.Tensor):
+                            c_ty = _dtype_to_c(iv.dtype, torch)
+                            isk = _shape_key(iv, torch, _safe_parse_symint)
+                            if c_ty is None or isk is None:
+                                valid_group = False
+                                break
+                            is_sc = _is_scalar_shape_key(isk)
+                            if not is_sc and ref_in_idx < 0:
+                                ref_in_idx = len(t_ins)
+                            t_ins.append((inp, c_ty, is_sc))
+                        elif isinstance(iv, (int, bool, torch.SymInt)):
+                            s_ins.append((inp, "int64_t"))
+                        elif isinstance(iv, float):
+                            s_ins.append((inp, "double"))
+                        else:
+                            valid_group = False
+                            break
+                    if not valid_group:
+                        break
+                if not valid_group or ref_in_idx < 0:
+                    continue
+                g_outs_nodes: list[typing.Any] = [
+                    nd
+                    for nd in g_nodes
+                    if any(
+                        (usr.op == "output")
+                        or (usr not in g_set and usr not in const_vals)
+                        for usr in nd.users
+                    )
+                ]
+                if not g_outs_nodes:
+                    continue
+                g_outs: list[tuple[typing.Any, str]] = []
+                out_dts: list[typing.Any] = []
+                for o_nd in g_outs_nodes:
+                    ov = _node_meta_val(o_nd)
+                    c_ty = (
+                        _dtype_to_c(ov.dtype, torch)
+                        if isinstance(ov, torch.Tensor)
+                        else None
+                    )
+                    if c_ty is None:
+                        valid_group = False
+                        break
+                    g_outs.append((o_nd, c_ty))
+                    out_dts.append(ov.dtype)
+                if not valid_group:
+                    continue
+                kname = f"gc_int_pw_{gid_counter}"
+                try:
+                    ksrc = emit_int_pointwise_kernel_source(
+                        kname,
+                        g_nodes,
+                        t_ins,
+                        s_ins,
+                        g_outs,
+                        torch=torch,
+                        node_meta_val=_node_meta_val,
+                    )
+                except NotImplementedError:
+                    continue
+                ordered_ext_ins = [x[0] for x in t_ins] + [x[0] for x in s_ins]
+                pending_pw.append(
+                    (
+                        gid_counter,
+                        g_nodes,
+                        ordered_ext_ins,
+                        g_outs_nodes,
+                        ref_in_idx,
+                        tuple(x[1] for x in s_ins),
+                        tuple(out_dts),
+                        len(t_ins),
+                        ksrc,
+                    )
+                )
+                gid_counter += 1
+
+            if pending_pw:
+                try:
+                    pw_lib = compile_int_pointwise_bundle(
+                        [item[8] for item in pending_pw],
+                        target=target,
+                        cache_dir=cache_dir,
+                    )
+                    # Replace grouped ext units with ("int_pw", gid) units and re-run Kahn's sort.
+                    for (
+                        pw_gid,
+                        pw_nodes,
+                        pw_ext_ins,
+                        pw_out_nodes,
+                        pw_ref_idx,
+                        pw_sc_tys,
+                        pw_out_dts,
+                        pw_n_t_in,
+                        _ksrc,
+                    ) in pending_pw:
+                        u_pw = ("int_pw", pw_gid)
+                        for nd in pw_nodes:
+                            old_u = node_to_unit.pop(nd)
+                            unit_nodes.pop(old_u, None)
+                            node_to_unit[nd] = u_pw
+                        unit_nodes[u_pw] = list(pw_nodes)
+                        int_pw_ext_ins[pw_gid] = pw_ext_ins
+                        int_pw_outs[pw_gid] = pw_out_nodes
+                        int_pw_runners[pw_gid] = make_int_pointwise_runner(
+                            pw_lib,
+                            f"gc_int_pw_{pw_gid}",
+                            ref_tensor_in_idx=pw_ref_idx,
+                            scalar_c_types=pw_sc_tys,
+                            output_torch_dtypes=tuple(pw_out_dts),
+                            n_tensor_inputs=pw_n_t_in,
+                            torch=torch,
+                        )
+
+                    unit_first_pos = {
+                        u: min(orig_pos[n] for n in ns) for u, ns in unit_nodes.items()
+                    }
+                    in_deg = {u: 0 for u in unit_nodes}
+                    succ = {u: set() for u in unit_nodes}
+                    for u, ns in unit_nodes.items():
+                        deps_pw: set[tuple[str, typing.Any]] = set()
+                        for nd in ns:
+                            for inp in _effective_inputs(nd):
+                                du = node_to_unit.get(inp)
+                                if du is not None and du != u:
+                                    deps_pw.add(du)
+                        for du in deps_pw:
+                            succ[du].add(u)
+                            in_deg[u] += 1
+                    ready = [
+                        (unit_first_pos[u], u) for u, deg in in_deg.items() if deg == 0
+                    ]
+                    heapq.heapify(ready)
+                    ordered_units = []
+                    while ready:
+                        _, u = heapq.heappop(ready)
+                        ordered_units.append(u)
+                        for v in succ[u]:
+                            in_deg[v] -= 1
+                            if in_deg[v] == 0:
+                                heapq.heappush(ready, (unit_first_pos[v], v))
+                    if len(ordered_units) != len(unit_nodes):
+                        raise RuntimeError(
+                            "Internal error: cyclic quotient graph after int pointwise fusion"
+                        )
+                except Exception:
+                    if not fallback_on_error:
+                        raise
+                    int_pw_runners.clear()
+
     # Step 4: Compile each GC cluster and flatten into integer-indexed execution steps.
     node_to_slot: dict[typing.Any, int] = {}
     next_slot = 0
@@ -1552,56 +1914,14 @@ def compile_fx_hybrid(
         node_to_slot[ph] = next_slot
         next_slot += 1
 
-    # Pre-evaluate pure constant external subgraphs (nodes depending exclusively on
-    # `get_attr` tensors and literal args, e.g. `get_attr -> lift_fresh_copy -> _to_copy(cuda)`)
-    # once at compile time. Eliminating host->device copies of static constants at runtime
-    # also makes whole-graph `torch.cuda.CUDAGraph` capture succeed cleanly.
-    const_ext_vals: dict[typing.Any, typing.Any] = {}
-    attr_cache: dict[typing.Any, typing.Any] = {}
-    for ga in get_attrs:
-        cur = gm
-        for part in str(ga.target).split("."):
-            cur = getattr(cur, part)
-        attr_cache[ga] = cur
-    for nd in all_nodes:
-        if (
-            nd in prologue_ext
-            and nd.op == "call_function"
-            and nd not in rehomed_sym_size
-        ):
-            ins = nd.all_input_nodes
-            if ins and all((i in attr_cache) or (i in const_ext_vals) for i in ins):
-                try:
-                    c_args = _resolve_fx_tree(
-                        nd.args,
-                        lambda n: (
-                            const_ext_vals[n] if n in const_ext_vals else attr_cache[n]
-                        ),
-                        fx.Node,
-                    )
-                    c_kwargs = _resolve_fx_tree(
-                        nd.kwargs,
-                        lambda n: (
-                            const_ext_vals[n] if n in const_ext_vals else attr_cache[n]
-                        ),
-                        fx.Node,
-                    )
-                    with torch.no_grad():
-                        val_c = nd.target(*c_args, **c_kwargs)
-                    const_ext_vals[nd] = (
-                        val_c.detach() if isinstance(val_c, torch.Tensor) else val_c
-                    )
-                except (RuntimeError, TypeError, ValueError):
-                    continue
-
     attr_slots: list[tuple[int, typing.Any]] = []
     for ga in get_attrs:
-        # Only allocate an outer slot if referenced by a non-folded external node or graph output.
+        # Only allocate an outer slot if referenced by a live external node or graph output.
         used_outside = any(
             (usr.op == "output")
             or (
-                node_to_unit.get(usr, ("ext", -1))[0] == "ext"
-                and usr not in const_ext_vals
+                node_to_unit.get(usr, ("ext", -1))[0] in ("ext", "int_pw")
+                and usr not in const_vals
             )
             for usr in ga.users
         )
@@ -1610,11 +1930,21 @@ def compile_fx_hybrid(
             attr_slots.append((next_slot, attr_cache[ga]))
             next_slot += 1
 
-    for c_nd, c_val in const_ext_vals.items():
-        used_by_live = any(
-            (usr.op == "output") or (usr not in const_ext_vals) for usr in c_nd.users
+    for c_nd, c_val in const_vals.items():
+        # Allocate an outer slot only if referenced by an external/int_pw node or graph output
+        # (GC clusters absorb Tensor constants directly as static get_attr weights).
+        used_by_ext_or_out = any(
+            (usr.op == "output")
+            or (
+                usr not in const_vals
+                and (
+                    node_to_unit.get(usr, ("ext", -1))[0] in ("ext", "int_pw")
+                    or not isinstance(c_val, torch.Tensor)
+                )
+            )
+            for usr in c_nd.users
         )
-        if used_by_live:
+        if used_by_ext_or_out:
             node_to_slot[c_nd] = next_slot
             attr_slots.append((next_slot, c_val))
             next_slot += 1
@@ -1636,29 +1966,32 @@ def compile_fx_hybrid(
         if u_kind == "cluster":
             c_nodes = unit_nodes[u]
             c_set = set(c_nodes)
-            # External inputs (excluding get_attr, which are bound inside sub_gm).
+            # External inputs (excluding get_attr and folded Tensor constants, which
+            # are bound as static buffers inside sub_gm).
             ext_ins: list[typing.Any] = []
             seen_ins: set[typing.Any] = set()
             for nd in c_nodes:
                 for inp in nd.all_input_nodes:
-                    if (
-                        inp not in c_set
-                        and inp.op != "get_attr"
-                        and inp not in seen_ins
-                    ):
+                    is_static_const = inp.op == "get_attr" or (
+                        inp in const_vals and isinstance(const_vals[inp], torch.Tensor)
+                    )
+                    if inp not in c_set and not is_static_const and inp not in seen_ins:
                         seen_ins.add(inp)
                         ext_ins.append(inp)
             # Live outputs consumed outside the cluster or by graph output.
             c_outs: list[typing.Any] = [
                 nd
                 for nd in c_nodes
-                if any((usr.op == "output") or (usr not in c_set) for usr in nd.users)
+                if any(
+                    (usr.op == "output") or (usr not in c_set and usr not in const_vals)
+                    for usr in nd.users
+                )
             ]
             if not c_outs:
                 continue
 
             sub_gm, _ = _extract_cluster_graph_module(
-                gm, c_nodes, ext_ins, c_outs, torch
+                gm, c_nodes, ext_ins, c_outs, torch, const_vals=const_vals
             )
             compiled_ok = False
             fallback_reason: str | None = None
@@ -1710,9 +2043,38 @@ def compile_fx_hybrid(
                 )
             )
             cluster_seq += 1
+        elif u_kind == "int_pw":
+            gid = int(u_key)
+            g_nodes = unit_nodes[u]
+            pw_fn = int_pw_runners[gid]
+            g_ext_ins = int_pw_ext_ins[gid]
+            g_outs = int_pw_outs[gid]
+            in_slots = tuple(node_to_slot[inp] for inp in g_ext_ins)
+            out_slots = []
+            for o_nd in g_outs:
+                node_to_slot[o_nd] = next_slot
+                out_slots.append(next_slot)
+                next_slot += 1
+            raw_steps.append(
+                ("cluster", pw_fn, in_slots, tuple(out_slots), len(out_slots) > 1)
+            )
+            n_gc_ops += len(g_nodes)
+            cluster_reports.append(
+                ClusterReport(
+                    cluster_id=cluster_seq,
+                    wave=-1,
+                    n_ops=len(g_nodes),
+                    n_inputs=len(g_ext_ins),
+                    n_outputs=len(g_outs),
+                    symbols=(),
+                    compiled_native=True,
+                    fallback_reason=None,
+                )
+            )
+            cluster_seq += 1
         else:
             nd = unit_nodes[u][0]
-            if nd in const_ext_vals:
+            if nd in const_vals:
                 continue
             n_ext_ops += 1
             ext_op_counter[str(nd.target)] += 1
@@ -1809,11 +2171,25 @@ def compile_fx_hybrid(
         last_use[r] = len(raw_steps)
 
     # Do not free input placeholders or persistent get_attr slots mid-step.
+    # Also free any produced slot whose last_use is -1 immediately on its producer step.
     protected = set(range(len(placeholders))) | {s for s, _ in attr_slots}
     free_by_step: list[list[int]] = [[] for _ in range(len(raw_steps))]
+    produced_at: dict[int, int] = {}
+    for s_idx, step in enumerate(raw_steps):
+        if step[0] == "cluster":
+            for o_slot in step[3]:
+                produced_at[o_slot] = s_idx
+        elif step[0] in ("ext_fn", "ext_mod"):
+            produced_at[step[4]] = s_idx
+        elif step[0] == "ext_method":
+            produced_at[step[5]] = s_idx
     for slot_id, lu in enumerate(last_use):
-        if 0 <= lu < len(raw_steps) and slot_id not in protected:
+        if slot_id in protected:
+            continue
+        if 0 <= lu < len(raw_steps):
             free_by_step[lu].append(slot_id)
+        elif lu == -1 and slot_id in produced_at:
+            free_by_step[produced_at[slot_id]].append(slot_id)
 
     final_steps = tuple(
         (*step, tuple(free_by_step[s_idx])) for s_idx, step in enumerate(raw_steps)

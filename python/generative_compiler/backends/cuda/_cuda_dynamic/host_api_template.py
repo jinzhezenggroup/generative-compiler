@@ -46,6 +46,8 @@ def render_cuda_dynamic_source(
     chunk_upload_code: str = "",
     band_scratch_code: str = "",
     band_upload_code: str = "",
+    chunk_sym_id: int = -1,
+    chunk_size: int = 0,
     topo_eval_stmts: typing.Sequence[str],
     final_eval_stmts: typing.Sequence[str],
     extra_cuda: str,
@@ -324,6 +326,8 @@ static constexpr int {prefix}kNumExtFns = {len(ext_symbols)};
 static const char* const {prefix}kExtFnSymbols[{max(1, len(ext_symbols))}] = {{
   {ext_sym_inits or "nullptr"}
 }};
+static constexpr int {prefix}kChunkSymId = {int(chunk_sym_id)};
+static constexpr size_t {prefix}kChunkSize = {max(0, int(chunk_size))}ULL;
 
 static const {prefix}CopySpec {prefix}kCopySpecs[{max(1, n_copy_entries)}] = {{
   {all_copy_inits or "{0ULL, 0ULL, 0ULL, 0}"}
@@ -384,12 +388,14 @@ struct {prefix}CudaContext {{
   cudaError_t last_prepare_cuda_err = cudaSuccess;
   int64_t sym_extents[{max(1, len(sym_order))}] = {{}};
   size_t dyn_offsets[{max(1, len(dyn_slot_specs))}] = {{}};
+  size_t base_dyn_offsets[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t dyn_nbytes[{max(1, len(dyn_slot_specs))}] = {{}};
   size_t* d_dyn_offsets = nullptr;
   int* d_linalg_err = nullptr;
 {cusolver_ctx_fields}{conv_gemm_ctx_fields}  int sm_count = 128;
   bool prepared = false;
   bool dyn_offsets_synced = false;
+  bool has_external_io_patch = false;
   uint64_t dyn_offsets_ver = 0;
   size_t fp16_scratch_offset = 0;
   size_t mlp_scratch_offset = 0;
@@ -650,6 +656,7 @@ static int {prefix}cuda_prepare(
 {tcsr_commit_code}
   std::memcpy(ctx->sym_extents, next_extents, sizeof(next_extents));
   std::memcpy(ctx->dyn_offsets, next_offs, sizeof(next_offs));
+  std::memcpy(ctx->base_dyn_offsets, next_offs, sizeof(next_offs));
   std::memcpy(ctx->dyn_nbytes, next_nbytes, sizeof(next_nbytes));
   ctx->fp16_scratch_offset = next_fp16_scratch_offset;
   ctx->mlp_scratch_offset = next_mlp_scratch_offset;
@@ -689,7 +696,7 @@ static int {prefix}cuda_prepare(
       ctx->dynamic_capacity = alloc_bytes;
     }}
   }}
-  const bool offs_changed = (!ctx->dyn_offsets_synced || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0);
+  const bool offs_changed = (!ctx->dyn_offsets_synced || ctx->has_external_io_patch || std::memcmp(prev_offs, ctx->dyn_offsets, sizeof(prev_offs)) != 0);
   if (offs_changed) {{
     cudaError_t c_err = cudaMemcpy(ctx->d_dyn_offsets, ctx->dyn_offsets, sizeof(prev_offs), cudaMemcpyHostToDevice);
     if (c_err != cudaSuccess) {{
@@ -704,6 +711,7 @@ static int {prefix}cuda_prepare(
   }}
 {chunk_upload_code}
 {band_upload_code}
+  ctx->has_external_io_patch = false;
   ctx->prepared = true;
   return 0;
 }}

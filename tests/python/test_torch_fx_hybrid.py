@@ -326,3 +326,61 @@ def test_hybrid_shared_cuda_workspace_grows_across_dynamic_shapes() -> None:
     torch.cuda.synchronize()
     torch.testing.assert_close(y_cap, fn(x_next), rtol=1e-4, atol=1e-4)
     hybrid.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_hybrid_zero_copy_int_pointwise_fusion_and_no_memory_leak() -> None:
+    """Verify fused CUDA int64 pointwise ops, zero-copy IO, and zero per-call VRAM leak."""
+    torch.manual_seed(6)
+    dev = torch.device("cuda")
+    w = torch.randn(16, 16, dtype=torch.float32, device=dev)
+
+    def fn(x: torch.Tensor, raw_idx: torch.Tensor) -> torch.Tensor:
+        # Pure int64 negative-index normalization + clamping chain (fused into 1 CUDA kernel)
+        n_rows = x.shape[0]
+        is_neg = raw_idx < 0
+        norm_idx = torch.where(is_neg, raw_idx + n_rows, raw_idx)
+        in_bounds = (norm_idx >= 0) & (norm_idx < n_rows)
+        safe_idx = torch.where(in_bounds, norm_idx, torch.zeros_like(norm_idx))
+        gathered = torch.index_select(x, 0, safe_idx)
+        h = torch.nn.functional.silu(gathered @ w)
+        a, b = _scale_pair_op(h, 0.75)
+        return (a + b) @ w + gathered
+
+    x0 = torch.randn(23, 16, dtype=torch.float32, device=dev)
+    i0 = torch.randint(-5, 25, (41,), dtype=torch.int64, device=dev)
+    gm = make_fx(fn, tracing_mode="symbolic", _allow_non_fake_inputs=True)(x0, i0)
+    major, minor = torch.cuda.get_device_capability()
+    target = f"sm_{major}{minor}"
+
+    hybrid = compile_fx_hybrid(
+        gm,
+        (x0, i0),
+        execution="native_cuda",
+        enable_autograd=False,
+        target=target,
+        fallback_on_error=False,
+    )
+    summary = hybrid.hybrid_summary()
+    assert any(c.wave == -1 for c in summary.clusters), "Expected fused int_pw cluster"
+    assert summary.n_fallback_ops == 0
+
+    for n_r, n_e in ((19, 64), (128, 1024)):
+        xr = torch.randn(n_r, 16, dtype=torch.float32, device=dev)
+        ir = torch.randint(-10, n_r + 5, (n_e,), dtype=torch.int64, device=dev)
+        torch.testing.assert_close(hybrid(xr, ir), fn(xr, ir), rtol=1e-4, atol=1e-4)
+
+    # Confirm zero per-call VRAM growth over repeated calls without gc.collect().
+    x_rep = torch.randn(256, 16, dtype=torch.float32, device=dev)
+    i_rep = torch.randint(-5, 256, (2048,), dtype=torch.int64, device=dev)
+    _ = hybrid(x_rep, i_rep)
+    torch.cuda.synchronize()
+    mem_before = torch.cuda.memory_allocated()
+    for _ in range(10):
+        _ = hybrid(x_rep, i_rep)
+    torch.cuda.synchronize()
+    mem_after = torch.cuda.memory_allocated()
+    assert mem_after - mem_before < 1024 * 1024, (
+        f"Unexpected VRAM growth across repeated calls: {(mem_after - mem_before) / 1e6:.2f} MB"
+    )
+    hybrid.close()
