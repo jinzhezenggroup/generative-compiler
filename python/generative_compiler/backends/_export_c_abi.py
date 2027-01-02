@@ -448,6 +448,9 @@ int {prefix}jit_run(void* ptr, void* stream_ptr, int sync) {{
   auto* ctx = h ? h->ctx : nullptr;
   if (!ctx) return -1;
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+  if (ctx->has_external_io_patch) {{
+    {prefix}restore_device_io_offsets(ctx, stream);
+  }}
   const bool reset_err = (sync >= 0);
   int rc = {prefix}cuda_eval(ctx, stream, true, reset_err);
   if (rc != 0) {{ h->last_error = rc; return rc; }}
@@ -666,6 +669,290 @@ static void {prefix}syms_copy(const {prefix}CudaContext* ctx, std::int64_t* dst)
   for (int k = 0; k < {prefix}kNumSyms; ++k) dst[k] = ctx->sym_extents[k];
 }}
 
+struct {prefix}IoPatchEntry {{
+  int dyn_id;
+  size_t base_off;
+  size_t chunk_stride;
+}};
+
+struct {prefix}IoPatchBatch {{
+  int count;
+  {prefix}IoPatchEntry entries[128];
+}};
+
+__global__ void {prefix}patch_io_offsets_kernel(
+    size_t* __restrict__ d_dyn_offsets,
+    size_t* __restrict__ d_chunk_offsets,
+    int n_chunks,
+    int n_slots,
+    {prefix}IoPatchBatch batch) {{
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < batch.count) {{
+    const auto e = batch.entries[tid];
+    d_dyn_offsets[e.dyn_id] = e.base_off;
+    if (d_chunk_offsets != nullptr && n_chunks > 0) {{
+      for (int c = 0; c < n_chunks; ++c) {{
+        d_chunk_offsets[static_cast<size_t>(c) * static_cast<size_t>(n_slots) + static_cast<size_t>(e.dyn_id)] =
+            e.base_off + static_cast<size_t>(c) * e.chunk_stride;
+      }}
+    }}
+  }}
+}}
+
+static inline size_t {prefix}dyn_chunk_stride(int dyn_id) {{
+  if ({prefix}kChunkSize == 0ULL || {prefix}kChunkSymId < 0) return 0ULL;
+  const auto& sp = {prefix}kDynSpecs[dyn_id];
+  return (sp.sym_id == {prefix}kChunkSymId && sp.max_extent_cap == 0)
+      ? ({prefix}kChunkSize * sp.bytes_per_unit)
+      : 0ULL;
+}}
+
+static void {prefix}apply_io_patches(
+    {prefix}CudaContext* ctx,
+    const std::vector<{prefix}IoPatchEntry>& patches,
+    cudaStream_t stream) {{
+  if (patches.empty()) return;
+  const int n_slots = {prefix}kNumDynSlots;
+  const int n_chunks =
+      (ctx->host_chunk_offsets.empty() || n_slots <= 0)
+          ? 0
+          : static_cast<int>(ctx->host_chunk_offsets.size() / static_cast<size_t>(n_slots));
+  for (const auto& e : patches) {{
+    ctx->dyn_offsets[e.dyn_id] = e.base_off;
+    if (n_chunks > 0) {{
+      for (int c = 0; c < n_chunks; ++c) {{
+        ctx->host_chunk_offsets[static_cast<size_t>(c) * static_cast<size_t>(n_slots) + static_cast<size_t>(e.dyn_id)] =
+            e.base_off + static_cast<size_t>(c) * e.chunk_stride;
+      }}
+    }}
+  }}
+  for (std::size_t off = 0; off < patches.size(); off += 128u) {{
+    {prefix}IoPatchBatch batch;
+    const std::size_t rem = patches.size() - off;
+    batch.count = static_cast<int>(rem < 128u ? rem : 128u);
+    for (int i = 0; i < batch.count; ++i) {{
+      batch.entries[i] = patches[off + static_cast<std::size_t>(i)];
+    }}
+    {prefix}patch_io_offsets_kernel<<<1, 128, 0, stream>>>(
+        ctx->d_dyn_offsets, ctx->chunk_offsets_dev, n_chunks, n_slots, batch);
+  }}
+}}
+
+static void {prefix}restore_host_io_offsets(
+    {prefix}CudaContext* ctx,
+    const std::vector<{prefix}IoPatchEntry>& patches) {{
+  if (patches.empty()) return;
+  const int n_slots = {prefix}kNumDynSlots;
+  const int n_chunks =
+      (ctx->host_chunk_offsets.empty() || n_slots <= 0)
+          ? 0
+          : static_cast<int>(ctx->host_chunk_offsets.size() / static_cast<size_t>(n_slots));
+  for (const auto& e : patches) {{
+    const size_t orig = ctx->base_dyn_offsets[e.dyn_id];
+    ctx->dyn_offsets[e.dyn_id] = orig;
+    if (n_chunks > 0) {{
+      for (int c = 0; c < n_chunks; ++c) {{
+        ctx->host_chunk_offsets[static_cast<size_t>(c) * static_cast<size_t>(n_slots) + static_cast<size_t>(e.dyn_id)] =
+            orig + static_cast<size_t>(c) * e.chunk_stride;
+      }}
+    }}
+  }}
+}}
+
+static void {prefix}restore_device_io_offsets(
+    {prefix}CudaContext* ctx, cudaStream_t stream) {{
+  if (!ctx || !ctx->has_external_io_patch || {prefix}kNumDynSlots <= 0) return;
+  std::vector<{prefix}IoPatchEntry> restores;
+  restores.reserve(static_cast<std::size_t>({prefix}kNumDynSlots));
+  for (int d = 0; d < {prefix}kNumDynSlots; ++d) {{
+    restores.push_back({{d, ctx->base_dyn_offsets[d], {prefix}dyn_chunk_stride(d)}});
+  }}
+  {prefix}apply_io_patches(ctx, restores, stream);
+  ctx->has_external_io_patch = false;
+}}
+
+static void {prefix}build_zero_copy_plan(
+    {prefix}CudaContext* ctx,
+    int n_in,
+    const int* in_slots,
+    const void* const* in_ptrs,
+    const std::size_t* in_bytes,
+    const int* in_is_dev,
+    int n_out,
+    const int* out_slots,
+    void* const* out_ptrs,
+    const std::size_t* out_bytes,
+    const int* out_is_dev,
+    std::vector<int>& zc_in_mask,
+    std::vector<int>& zc_out_mask,
+    std::vector<{prefix}IoPatchEntry>& patches,
+    bool& any_ext_bound) {{
+  zc_in_mask.assign(static_cast<std::size_t>(n_in), 0);
+  zc_out_mask.assign(static_cast<std::size_t>(n_out), 0);
+  patches.clear();
+  any_ext_bound = false;
+  if (!ctx || ctx->dynamic_arena == nullptr || ctx->band_staging_offset > 0ULL || {prefix}kNumDynSlots <= 0) {{
+    return;
+  }}
+  const std::uintptr_t arena_base = reinterpret_cast<std::uintptr_t>(ctx->dynamic_arena);
+  std::vector<int> in_cnt(static_cast<std::size_t>({prefix}kNumDynSlots), 0);
+  std::vector<int> out_cnt(static_cast<std::size_t>({prefix}kNumDynSlots), 0);
+  for (int i = 0; i < n_in; ++i) {{
+    const int sid = in_slots[i];
+    if (sid >= 0 && sid < {prefix}kNumPubSlots && {prefix}kPubSlots[sid].is_dyn) {{
+      in_cnt[{prefix}kPubSlots[sid].off_or_id]++;
+    }}
+  }}
+  for (int j = 0; j < n_out; ++j) {{
+    const int sid = out_slots[j];
+    if (sid >= 0 && sid < {prefix}kNumPubSlots && {prefix}kPubSlots[sid].is_dyn) {{
+      out_cnt[{prefix}kPubSlots[sid].off_or_id]++;
+    }}
+  }}
+  std::vector<uint8_t> patched(static_cast<std::size_t>({prefix}kNumDynSlots), 0);
+  for (int i = 0; i < n_in; ++i) {{
+    const std::size_t nb = in_bytes[i];
+    if (nb == 0 || !in_is_dev || !in_is_dev[i] || !in_ptrs[i]) continue;
+    const int sid = in_slots[i];
+    if (sid < 0 || sid >= {prefix}kNumPubSlots) continue;
+    const auto& ps = {prefix}kPubSlots[sid];
+    if (!ps.is_dyn) continue;
+    const int did = static_cast<int>(ps.off_or_id);
+    if (in_cnt[did] != 1 || out_cnt[did] != 0) continue;
+    const std::uintptr_t p = reinterpret_cast<std::uintptr_t>(in_ptrs[i]);
+    if ((p & 15ULL) != 0ULL) continue;
+    zc_in_mask[i] = 1;
+    patched[did] = 1;
+    any_ext_bound = true;
+    patches.push_back({{did, static_cast<size_t>(p - arena_base), {prefix}dyn_chunk_stride(did)}});
+  }}
+  for (int j = 0; j < n_out; ++j) {{
+    const std::size_t nb = out_bytes[j];
+    if (nb == 0 || !out_is_dev || !out_is_dev[j] || !out_ptrs[j]) continue;
+    const int sid = out_slots[j];
+    if (sid < 0 || sid >= {prefix}kNumPubSlots) continue;
+    const auto& ps = {prefix}kPubSlots[sid];
+    if (!ps.is_dyn) continue;
+    const int did = static_cast<int>(ps.off_or_id);
+    if (out_cnt[did] != 1 || in_cnt[did] != 0) continue;
+    const std::uintptr_t p = reinterpret_cast<std::uintptr_t>(out_ptrs[j]);
+    if ((p & 15ULL) != 0ULL) continue;
+    bool alias_ptr = false;
+    for (int i = 0; i < n_in; ++i) {{
+      if (in_bytes[i] > 0 && in_ptrs[i] == out_ptrs[j]) {{ alias_ptr = true; break; }}
+    }}
+    for (int j2 = 0; j2 < j && !alias_ptr; ++j2) {{
+      if (out_bytes[j2] > 0 && out_ptrs[j2] == out_ptrs[j]) {{ alias_ptr = true; break; }}
+    }}
+    if (alias_ptr) continue;
+    zc_out_mask[j] = 1;
+    patched[did] = 1;
+    any_ext_bound = true;
+    patches.push_back({{did, static_cast<size_t>(p - arena_base), {prefix}dyn_chunk_stride(did)}});
+  }}
+  if (ctx->has_external_io_patch) {{
+    for (int d = 0; d < {prefix}kNumDynSlots; ++d) {{
+      if (!patched[d]) {{
+        patches.push_back({{d, ctx->base_dyn_offsets[d], {prefix}dyn_chunk_stride(d)}});
+      }}
+    }}
+  }}
+}}
+
+struct {prefix}SmallCopyEntry {{
+  void* dst;
+  const void* src;
+  size_t nbytes;
+}};
+
+struct {prefix}SmallCopyBatch {{
+  int count;
+  {prefix}SmallCopyEntry entries[64];
+}};
+
+__global__ void {prefix}batch_copy_small_d2d_kernel({prefix}SmallCopyBatch batch) {{
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= batch.count) return;
+  const auto e = batch.entries[b];
+  const size_t nb = e.nbytes;
+  uint8_t* __restrict__ d = static_cast<uint8_t*>(e.dst);
+  const uint8_t* __restrict__ s = static_cast<const uint8_t*>(e.src);
+  if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s) | nb) & 7ULL) == 0ULL) {{
+    uint64_t* __restrict__ d64 = reinterpret_cast<uint64_t*>(d);
+    const uint64_t* __restrict__ s64 = reinterpret_cast<const uint64_t*>(s);
+    const size_t n64 = nb >> 3;
+    for (size_t i = static_cast<size_t>(threadIdx.x); i < n64; i += static_cast<size_t>(blockDim.x)) {{
+      d64[i] = s64[i];
+    }}
+  }} else {{
+    for (size_t i = static_cast<size_t>(threadIdx.x); i < nb; i += static_cast<size_t>(blockDim.x)) {{
+      d[i] = s[i];
+    }}
+  }}
+}}
+
+static int {prefix}copy_in_batch_masked(
+    {prefix}CudaContext* ctx, int n_in, const int* in_slots,
+    const void* const* in_ptrs, const std::size_t* in_bytes,
+    const int* in_is_dev, const int* skip_mask, cudaStream_t stream) {{
+  constexpr std::size_t kSmallMax = 65536ULL;
+  {prefix}SmallCopyBatch batch;
+  batch.count = 0;
+  for (int i = 0; i < n_in; ++i) {{
+    if (skip_mask && skip_mask[i]) continue;
+    const std::size_t nb = in_bytes[i];
+    if (nb == 0) continue;
+    void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[i]);
+    if (!dst || !in_ptrs[i]) return -11;
+    const bool is_d2d = (in_is_dev && in_is_dev[i]);
+    if (is_d2d && nb <= kSmallMax) {{
+      batch.entries[batch.count++] = {{dst, in_ptrs[i], nb}};
+      if (batch.count == 64) {{
+        {prefix}batch_copy_small_d2d_kernel<<<64, 128, 0, stream>>>(batch);
+        batch.count = 0;
+      }}
+      continue;
+    }}
+    const cudaMemcpyKind kind = is_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    if (cudaMemcpyAsync(dst, in_ptrs[i], nb, kind, stream) != cudaSuccess) return -12;
+  }}
+  if (batch.count > 0) {{
+    {prefix}batch_copy_small_d2d_kernel<<<static_cast<unsigned int>(batch.count), 128, 0, stream>>>(batch);
+  }}
+  return 0;
+}}
+
+static int {prefix}copy_out_batch_masked(
+    {prefix}CudaContext* ctx, int n_out, const int* out_slots,
+    void* const* out_ptrs, const std::size_t* out_bytes,
+    const int* out_is_dev, const int* skip_mask, cudaStream_t stream) {{
+  constexpr std::size_t kSmallMax = 65536ULL;
+  {prefix}SmallCopyBatch batch;
+  batch.count = 0;
+  for (int i = 0; i < n_out; ++i) {{
+    if (skip_mask && skip_mask[i]) continue;
+    const std::size_t nb = out_bytes[i];
+    if (nb == 0) continue;
+    void* src = {prefix}cuda_slot_ptr(ctx, out_slots[i]);
+    if (!src || !out_ptrs[i]) return -13;
+    const bool is_d2d = (out_is_dev && out_is_dev[i]);
+    if (is_d2d && nb <= kSmallMax) {{
+      batch.entries[batch.count++] = {{out_ptrs[i], src, nb}};
+      if (batch.count == 64) {{
+        {prefix}batch_copy_small_d2d_kernel<<<64, 128, 0, stream>>>(batch);
+        batch.count = 0;
+      }}
+      continue;
+    }}
+    const cudaMemcpyKind kind = is_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+    if (cudaMemcpyAsync(out_ptrs[i], src, nb, kind, stream) != cudaSuccess) return -14;
+  }}
+  if (batch.count > 0) {{
+    {prefix}batch_copy_small_d2d_kernel<<<static_cast<unsigned int>(batch.count), 128, 0, stream>>>(batch);
+  }}
+  return 0;
+}}
+
 static int {prefix}copy_in_batch(
     {prefix}CudaContext* ctx, int n_in, const int* in_slots,
     const void* const* in_ptrs, const std::size_t* in_bytes,
@@ -778,6 +1065,9 @@ static int {prefix}run_bound_impl(
           h->invalidate_graphs();
           return -31;
         }}
+        if (ctx->band_staging_offset == 0ULL && {prefix}kNumDynSlots > 0) {{
+          ctx->has_external_io_patch = true;
+        }}
         if (use_internal) {{
           cudaEventRecord(h->sync_ev_out, run_stream);
           cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
@@ -808,87 +1098,32 @@ static int {prefix}run_bound_impl(
         cudaFree(h->full_graphs[slot].d_out_descs);
         h->full_graphs[slot].d_out_descs = nullptr;
       }}
-      constexpr std::size_t kBatchCopyMaxBytes = 262144ULL;
-      std::vector<{prefix}JitCopyDesc> small_in, small_out;
-      std::vector<int> large_in_idx, large_out_idx;
-      bool desc_ok = true;
-      for (int i = 0; i < n_in; ++i) {{
-        const std::size_t nb = in_bytes[i];
-        if (nb == 0) continue;
-        void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[i]);
-        if (!dst || !in_ptrs[i]) {{ desc_ok = false; break; }}
-        if (nb <= kBatchCopyMaxBytes) small_in.push_back({{dst, in_ptrs[i], nb}});
-        else large_in_idx.push_back(i);
-      }}
-      for (int i = 0; i < n_out && desc_ok; ++i) {{
-        const std::size_t nb = out_bytes[i];
-        if (nb == 0) continue;
-        void* src = {prefix}cuda_slot_ptr(ctx, out_slots[i]);
-        if (!src || !out_ptrs[i]) {{ desc_ok = false; break; }}
-        if (nb <= kBatchCopyMaxBytes) small_out.push_back({{out_ptrs[i], src, nb}});
-        else large_out_idx.push_back(i);
-      }}
-      {prefix}JitCopyDesc* cap_d_in = nullptr;
-      {prefix}JitCopyDesc* cap_d_out = nullptr;
-      if (desc_ok && small_in.size() >= 4) {{
-        const std::size_t db = small_in.size() * sizeof({prefix}JitCopyDesc);
-        if (cudaMalloc(&cap_d_in, db) == cudaSuccess) {{
-          if (cudaMemcpy(cap_d_in, small_in.data(), db, cudaMemcpyHostToDevice) != cudaSuccess) {{
-            cudaFree(cap_d_in);
-            cap_d_in = nullptr;
-          }}
-        }}
-      }}
-      if (desc_ok && small_out.size() >= 4) {{
-        const std::size_t db = small_out.size() * sizeof({prefix}JitCopyDesc);
-        if (cudaMalloc(&cap_d_out, db) == cudaSuccess) {{
-          if (cudaMemcpy(cap_d_out, small_out.data(), db, cudaMemcpyHostToDevice) != cudaSuccess) {{
-            cudaFree(cap_d_out);
-            cap_d_out = nullptr;
-          }}
-        }}
-      }}
+      std::vector<int> zc_in_mask, zc_out_mask;
+      std::vector<{prefix}IoPatchEntry> zc_patches;
+      bool any_ext_bound = false;
+      {prefix}build_zero_copy_plan(
+          ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev,
+          n_out, out_slots, out_ptrs, out_bytes, out_is_dev,
+          zc_in_mask, zc_out_mask, zc_patches, any_ext_bound);
       cudaGraph_t graph = nullptr;
       if (cudaStreamBeginCapture(run_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {{
         int rc_cap = 0;
-        if (cap_d_in != nullptr) {{
-          {prefix}jit_batch_copy_d2d<<<static_cast<unsigned int>(small_in.size()), 256, 0, run_stream>>>(
-              cap_d_in, static_cast<int>(small_in.size()));
-          for (int idx_l : large_in_idx) {{
-            void* dst = {prefix}cuda_slot_ptr(ctx, in_slots[idx_l]);
-            if (cudaMemcpyAsync(dst, in_ptrs[idx_l], in_bytes[idx_l], cudaMemcpyDeviceToDevice, run_stream) != cudaSuccess) {{
-              rc_cap = -12;
-              break;
-            }}
-          }}
-        }} else {{
-          rc_cap = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
-        }}
+        {prefix}apply_io_patches(ctx, zc_patches, run_stream);
+        rc_cap = {prefix}copy_in_batch_masked(
+            ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, zc_in_mask.data(), run_stream);
         if (rc_cap == 0) rc_cap = {prefix}cuda_eval(ctx, run_stream, true, true);
         if (rc_cap == 0) {{
-          if (cap_d_out != nullptr) {{
-            {prefix}jit_batch_copy_d2d<<<static_cast<unsigned int>(small_out.size()), 256, 0, run_stream>>>(
-                cap_d_out, static_cast<int>(small_out.size()));
-            for (int idx_l : large_out_idx) {{
-              void* src = {prefix}cuda_slot_ptr(ctx, out_slots[idx_l]);
-              if (cudaMemcpyAsync(out_ptrs[idx_l], src, out_bytes[idx_l], cudaMemcpyDeviceToDevice, run_stream) != cudaSuccess) {{
-                rc_cap = -14;
-                break;
-              }}
-            }}
-          }} else {{
-            rc_cap = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, run_stream);
-          }}
+          rc_cap = {prefix}copy_out_batch_masked(
+              ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, zc_out_mask.data(), run_stream);
         }}
+        {prefix}restore_host_io_offsets(ctx, zc_patches);
         if (cudaStreamEndCapture(run_stream, &graph) == cudaSuccess && graph != nullptr && rc_cap == 0) {{
           cudaGraphExec_t exec = nullptr;
           if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {{
             auto& ge = h->full_graphs[slot];
             ge.exec = exec;
-            ge.d_in_descs = cap_d_in;
-            ge.d_out_descs = cap_d_out;
-            cap_d_in = nullptr;
-            cap_d_out = nullptr;
+            ge.d_in_descs = nullptr;
+            ge.d_out_descs = nullptr;
             ge.lru_tick = ++h->lru_clock;
             ge.dyn_arena = ctx->dynamic_arena;
             ge.dyn_ver = ctx->dyn_offsets_ver;
@@ -907,6 +1142,7 @@ static int {prefix}run_bound_impl(
               h->invalidate_graphs();
               return -32;
             }}
+            ctx->has_external_io_patch = any_ext_bound;
             if (use_internal) {{
               cudaEventRecord(h->sync_ev_out, run_stream);
               cudaStreamWaitEvent(nullptr, h->sync_ev_out, 0);
@@ -923,10 +1159,11 @@ static int {prefix}run_bound_impl(
         if (graph) cudaGraphDestroy(graph);
         cudaGetLastError();
       }}
-      if (cap_d_in) cudaFree(cap_d_in);
-      if (cap_d_out) cudaFree(cap_d_out);
     }}
 
+    if (ctx->has_external_io_patch) {{
+      {prefix}restore_device_io_offsets(ctx, run_stream);
+    }}
     int rc = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, run_stream);
     if (rc != 0) {{ h->last_error = rc; return rc; }}
     int core_hit = -1;
@@ -1004,11 +1241,31 @@ static int {prefix}run_bound_impl(
     return 0;
   }}
 
-  int rc = {prefix}copy_in_batch(ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, caller_stream);
-  if (rc != 0) {{ h->last_error = rc; return rc; }}
+  std::vector<int> zc_in_mask, zc_out_mask;
+  std::vector<{prefix}IoPatchEntry> zc_patches;
+  bool any_ext_bound = false;
+  {prefix}build_zero_copy_plan(
+      ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev,
+      n_out, out_slots, out_ptrs, out_bytes, out_is_dev,
+      zc_in_mask, zc_out_mask, zc_patches, any_ext_bound);
+  {prefix}apply_io_patches(ctx, zc_patches, caller_stream);
+  int rc = {prefix}copy_in_batch_masked(
+      ctx, n_in, in_slots, in_ptrs, in_bytes, in_is_dev, zc_in_mask.data(), caller_stream);
+  if (rc != 0) {{
+    {prefix}restore_host_io_offsets(ctx, zc_patches);
+    h->last_error = rc;
+    return rc;
+  }}
   rc = {prefix}cuda_eval(ctx, caller_stream, true, sync >= 0);
-  if (rc != 0) {{ h->last_error = rc; return rc; }}
-  rc = {prefix}copy_out_batch(ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, caller_stream);
+  if (rc != 0) {{
+    {prefix}restore_host_io_offsets(ctx, zc_patches);
+    h->last_error = rc;
+    return rc;
+  }}
+  rc = {prefix}copy_out_batch_masked(
+      ctx, n_out, out_slots, out_ptrs, out_bytes, out_is_dev, zc_out_mask.data(), caller_stream);
+  {prefix}restore_host_io_offsets(ctx, zc_patches);
+  ctx->has_external_io_patch = any_ext_bound;
   if (rc != 0) {{ h->last_error = rc; return rc; }}
   if (cudaGetLastError() != cudaSuccess) {{ h->last_error = -97; return -97; }}
   if (sync > 0) {{

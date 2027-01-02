@@ -603,6 +603,8 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         chunk_upload_code=chunk_upload_code,
         band_scratch_code=band_scratch_code,
         band_upload_code=band_upload_code,
+        chunk_sym_id=chunk_sym_id,
+        chunk_size=chunk_size,
         topo_eval_stmts=topo_eval_stmts,
         final_eval_stmts=final_eval_stmts,
         extra_cuda=extra_cuda,
