@@ -444,8 +444,6 @@ def _schedule_min_live_topo(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
     steps_set: set[int],
-    *,
-    external_roots: set[int],
 ) -> tuple[int, ...]:
     """Produce a topological schedule that greedily minimizes peak live float registers.
 
@@ -1243,9 +1241,7 @@ def match_edge_gemm_csr(
     weight_smem_bytes = weight_smem_floats * 4
 
     # 8. Schedule fwd & live-bwd topological orders and compute exact register/FLOP/linear-hoist costs.
-    fwd_topo = _schedule_min_live_topo(
-        plan, sym_shapes, fwd_set, external_roots=allowed_e_inputs
-    )
+    fwd_topo = _schedule_min_live_topo(plan, sym_shapes, fwd_set)
     fwd_peak_live = _estimate_peak_live_floats(
         plan, sym_shapes, fwd_topo, sink_step=payload_step
     )
@@ -1262,13 +1258,7 @@ def match_edge_gemm_csr(
                 continue
             live_bwd.add(cur)
             stk.extend(plan.steps[cur].inputs)
-        bwd_live_topo = _schedule_min_live_topo(
-            plan,
-            sym_shapes,
-            live_bwd,
-            external_roots=allowed_e_inputs
-            | ({bwd_gather_step} if bwd_gather_step is not None else set()),
-        )
+        bwd_live_topo = _schedule_min_live_topo(plan, sym_shapes, live_bwd)
         bwd_peak_live = _estimate_peak_live_floats(
             plan, sym_shapes, bwd_live_topo, sink_step=edge_grad_step
         )
