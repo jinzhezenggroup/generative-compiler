@@ -1100,7 +1100,6 @@ return finite(value, error, {i});"""
         return "\n".join(lines_r)
     else:
         raise ValueError(f"unsupported CUDA primitive: {node.op}")
-    return f"return {read(child, index, prefix)};"
 
 
 def _arithmetic_error_expression(plan: typing.Any, legacy: typing.Any) -> typing.Any:

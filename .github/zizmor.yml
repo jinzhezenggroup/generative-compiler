@@ -1,0 +1,10 @@
+# Zizmor GitHub Actions security audit policy.
+# Enforces least-privilege permissions, persist-credentials: false, script
+# injection safety, and full commit-SHA pinning for all third-party actions
+# while allowing major-version tags for first-party GitHub ``actions/*``.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        actions/*: ref-pin
+        "*": hash-pin
