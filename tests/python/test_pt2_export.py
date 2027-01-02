@@ -16,12 +16,14 @@ import pytest
 from generative_compiler.pt2_export import (
     Pt2Archive,
     compile_pt2_function,
+    find_entry_by_suffix,
     inspect_pt2_archive,
     inspect_unsupported_ops,
     load_pt2_archive,
     lower_pt2_to_tensor_ir,
     normalize_aten_target,
     trace_pt2_edge_mlip,
+    validate_relative_zip_subpath,
 )
 from generative_compiler.pt2_export.archive import Pt2TensorMeta, _decode_raw_tensor
 from generative_compiler.tensor import compile_dynamic_program, execute
@@ -521,13 +523,19 @@ def test_trace_pt2_edge_mlip_true_dynamic_compiled_and_zero_torch_subprocess(
         jit_out["edge_grad"], ev2_t.grad.numpy(), rtol=1e-5, atol=1e-5
     )
 
-    # Subprocess proof: inspect_pt2_archive stays NumPy-free AND lowering needs zero torch!
+    # Subprocess proof: archive inspection helpers stay NumPy-free AND lowering needs zero torch!
     repo_py = str(Path(__file__).resolve().parents[2] / "python")
     code = (
         "import sys\n"
         "sys.modules['torch'] = None\n"
-        "from generative_compiler.pt2_export import inspect_pt2_archive\n"
-        "assert 'numpy' not in sys.modules, 'inspect_pt2_archive must stay NumPy-free'\n"
+        "from generative_compiler.pt2_export import (\n"
+        "    find_entry_by_suffix,\n"
+        "    inspect_pt2_archive,\n"
+        "    validate_relative_zip_subpath,\n"
+        ")\n"
+        "assert 'numpy' not in sys.modules, 'archive helpers must stay NumPy-free'\n"
+        "assert find_entry_by_suffix(['m/extra/metadata.json'], 'extra/metadata.json') == 'm/extra/metadata.json'\n"
+        "assert validate_relative_zip_subpath('data/aoti/model.so') == 'data/aoti/model.so'\n"
         f"p = {str(pt2_path)!r}\n"
         "assert inspect_pt2_archive(p).kind == 'exported_program'\n"
         "from generative_compiler.pt2_export import load_pt2_archive, trace_pt2_edge_mlip\n"
@@ -567,3 +575,16 @@ def test_lower_pt2_to_tensor_ir_direct(tmp_path: Path) -> None:
     assert len(outs) == 1
     assert isinstance(load_pt2_archive(pt2_path), Pt2Archive)
     assert len(tr.weights) >= 1
+
+
+def test_public_pt2_archive_path_helpers() -> None:
+    names = ["model/extra/metadata.json", "model/data/weights/w0"]
+    assert (
+        find_entry_by_suffix(names, "extra/metadata.json")
+        == "model/extra/metadata.json"
+    )
+    assert find_entry_by_suffix(names, "extra/missing.json") is None
+    assert validate_relative_zip_subpath("data/weights/w0") == "data/weights/w0"
+    for bad in ("../escape", "/abs/path", "win\\sep", "bad\x00name", ""):
+        with pytest.raises(ValueError):
+            validate_relative_zip_subpath(bad)

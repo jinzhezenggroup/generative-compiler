@@ -23,9 +23,11 @@ from .archive import (
     Pt2Node,
     Pt2OutputSpec,
     Pt2TensorMeta,
+    find_entry_by_suffix,
     inspect_pt2_archive,
     load_pt2_archive,
     pt2_scalar_type_to_ir_str,
+    validate_relative_zip_subpath,
 )
 
 if typing.TYPE_CHECKING:
@@ -76,6 +78,7 @@ __all__ = [
     "Pt2OutputSpec",
     "Pt2TensorMeta",
     "compile_pt2_function",
+    "find_entry_by_suffix",
     "inspect_pt2_archive",
     "inspect_unsupported_ops",
     "load_pt2_archive",
@@ -83,4 +86,5 @@ __all__ = [
     "normalize_aten_target",
     "pt2_scalar_type_to_ir_str",
     "trace_pt2_edge_mlip",
+    "validate_relative_zip_subpath",
 ]

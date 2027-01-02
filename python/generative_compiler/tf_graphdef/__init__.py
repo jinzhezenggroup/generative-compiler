@@ -16,6 +16,8 @@ from .lower import (
     compile_graphdef_function,
     inspect_unsupported_ops,
     lower_graphdef_to_tensor_ir,
+    resolve_reshape_shape,
+    static_int_scalar,
 )
 from .proto import (
     TfAttrValue,
@@ -48,5 +50,7 @@ __all__ = [
     "lower_graphdef_to_tensor_ir",
     "parse_graph_def",
     "parse_tensor_name",
+    "resolve_reshape_shape",
+    "static_int_scalar",
     "tf_dtype_to_ir_str",
 ]
