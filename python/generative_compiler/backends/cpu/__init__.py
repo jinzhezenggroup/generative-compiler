@@ -22,6 +22,14 @@ from .native_dynamic_cpu import (
     emit_independent_cpu,
 )
 from .scalar_cpp import emit_scalar_cpp, emit_scalar_cpp_statement
+from .selfhosted_runtime import (
+    HostTensor,
+    SelfHostedCpuModule,
+    SelfHostedLowIrModule,
+    compile_selfhosted_cpu,
+    compile_selfhosted_low_ir,
+    eval_program_selfhosted,
+)
 
 if typing.TYPE_CHECKING:
     from ..export import CpuCompileOptions
@@ -50,7 +58,12 @@ def __getattr__(name: str) -> typing.Any:
 __all__ = [
     "CpuCompileOptions",
     "CpuResidentBundle",
+    "HostTensor",
     "NativeTensorProgram",
+    "SelfHostedCpuModule",
+    "SelfHostedLowIrModule",
+    "compile_selfhosted_cpu",
+    "compile_selfhosted_low_ir",
     "cpu_linalg_include_guard",
     "emit_cpp_kernel",
     "emit_cpp_module",
@@ -62,5 +75,6 @@ __all__ = [
     "emit_scalar_cpp",
     "emit_scalar_cpp_statement",
     "emit_small_cpu_source",
+    "eval_program_selfhosted",
     "pack_cpu_resident_dynamic_bundle",
 ]
