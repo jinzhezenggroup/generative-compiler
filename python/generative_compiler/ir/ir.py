@@ -486,7 +486,7 @@ def _einsum_domains(
     return domains
 
 
-def _infer(
+def infer_node_spec(
     op: str, inputs: tuple[Node, ...], a: dict, declared: TensorSpec
 ) -> TensorSpec:
     """Infer safe result metadata; explicit view/cast types are checked here too."""
@@ -1744,6 +1744,10 @@ _OPTIONAL_ATTRS = {
     },
     "external_call_out": {"output_sym_shape"},
 }
+
+
+# Backwards-compatible alias for legacy callers importing ``_infer``.
+_infer = infer_node_spec
 
 
 def _validate(node: Node) -> None:

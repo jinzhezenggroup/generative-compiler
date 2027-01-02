@@ -18,10 +18,13 @@ from ..ad.ad_program import (
     TANGENT_PREFIX,
     JVPProgram,
     VJPProgram,
+    _derivative_input,  # noqa: F401
     _rebuild,  # noqa: F401
     _select_names,  # noqa: F401
+    derivative_input,
     hessian_program,
     linearize,
+    substitute_program,
     transpose_program,
 )
 
@@ -34,8 +37,10 @@ __all__ = [
     "TANGENT_PREFIX",
     "JVPProgram",
     "VJPProgram",
+    "derivative_input",
     "hessian_program",
     "linearize",
+    "substitute_program",
     "transpose_program",
 ]
 

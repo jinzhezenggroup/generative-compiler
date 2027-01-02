@@ -10,10 +10,13 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-_PREPARATION_LOCK = threading.RLock()
+CUDA_PREPARATION_LOCK = threading.RLock()
+_PREPARATION_LOCK = CUDA_PREPARATION_LOCK
 
 
-class _Metrics(ctypes.Structure):
+class CudaRuntimeMetrics(ctypes.Structure):
+    """Native CUDA execution and allocation metrics ABI matching ``cuda_runtime.cuh``."""
+
     _fields_ = [
         ("owned_device_bytes", ctypes.c_uint64),
         ("provider_retained_bytes", ctypes.c_uint64),
@@ -33,9 +36,20 @@ class _Metrics(ctypes.Structure):
     ]
 
 
+# Backwards-compatible alias for legacy callers importing ``_Metrics``.
+_Metrics = CudaRuntimeMetrics
+
+
 @dataclass(frozen=True)
 class CudaArtifact:
     """Content-verified native artifact; compilation alone is not validation."""
 
     library: Path
     metadata: dict
+
+
+__all__ = [
+    "CUDA_PREPARATION_LOCK",
+    "CudaArtifact",
+    "CudaRuntimeMetrics",
+]

@@ -163,6 +163,9 @@ from .runtime_aot_plan import (
     _ordered_inputs as _ordered_inputs,
 )
 from .runtime_aot_plan import (
+    _ordered_outer_products as _ordered_outer_products,
+)
+from .runtime_aot_plan import (
     _packed_gemm_recipe as _packed_gemm_recipe,
 )
 from .runtime_aot_plan import (
@@ -205,6 +208,12 @@ from .runtime_aot_plan import (
     _work_terms_lines as _work_terms_lines,
 )
 from .runtime_aot_plan import (
+    execution_nodes as execution_nodes,
+)
+from .runtime_aot_plan import (
+    ordered_outer_products as ordered_outer_products,
+)
+from .runtime_aot_plan import (
     pack_gemm_contractions as pack_gemm_contractions,
 )
 from .runtime_aot_plan import (
@@ -220,6 +229,8 @@ __all__ = [
     "emit_runtime_aot_cpu_split",
     "emit_runtime_aot_cuda",
     "emit_runtime_aot_cuda_split",
+    "execution_nodes",
+    "ordered_outer_products",
     "pack_gemm_contractions",
     "prepare_runtime_program",
 ]

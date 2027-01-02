@@ -27,6 +27,9 @@ from generative_compiler.tensor import (
 from generative_compiler.tensor import ir as tensor_ir
 
 from ._symbolic_int import (
+    DeferredIntGather as DeferredIntGather,
+)
+from ._symbolic_int import (
     _compute_sliced_shape as _compute_sliced_shape,
 )
 from ._symbolic_int import (
@@ -65,9 +68,10 @@ from ._symbolic_int import (
 _FINITE_NEG_INF_F32 = -1.0e30
 _FINITE_NEG_INF_F64 = -1.0e300
 
-# Shared reentrant lock serializing global SymbolicArray / DeePMD helper
+# Shared reentrant lock serializing global SymbolicArray / frontend helper
 # monkey-patches across threads while allowing nested same-thread activation.
-_TRACE_PATCH_LOCK = threading.RLock()
+TRACE_PATCH_LOCK = threading.RLock()
+_TRACE_PATCH_LOCK = TRACE_PATCH_LOCK
 _MISSING = object()
 
 

@@ -14,8 +14,10 @@ from .ad_program import (
     GENERATION_VERSION,
     JVPProgram,
     VJPProgram,
+    derivative_input,
     hessian_program,
     linearize,
+    substitute_program,
     transpose_program,
 )
 from .dynamic_remat import rematerialize_long_lived_dynamic_steps
@@ -24,8 +26,10 @@ __all__ = [
     "GENERATION_VERSION",
     "JVPProgram",
     "VJPProgram",
+    "derivative_input",
     "hessian_program",
     "linearize",
     "rematerialize_long_lived_dynamic_steps",
+    "substitute_program",
     "transpose_program",
 ]

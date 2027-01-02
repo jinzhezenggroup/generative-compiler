@@ -354,10 +354,14 @@ def _equation(labels: typing.Any, output: typing.Any) -> str:
     return f"{left}->{right}"
 
 
-def _derivative_input(node: Node, name: str) -> Node:
+def derivative_input(node: Node, name: str) -> Node:
     """Create a read-only tangent/cotangent input with the primal logical type."""
     spec = replace(node.spec, role="input", differentiable=False)
     return input_tensor(name, spec)
+
+
+# Backwards-compatible alias for legacy callers importing ``_derivative_input``.
+_derivative_input = derivative_input
 
 
 def _constant_ones_for_axes(
@@ -2316,7 +2320,7 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
     raise ValueError(f"cannot rebuild primitive: {node.op}")
 
 
-def _rebuild(
+def substitute_program(
     program: Program,
     replacements: Mapping[Node, Node],
     *,
@@ -2326,10 +2330,12 @@ def _rebuild(
 ) -> Program:
     """Rebuild a primal DAG with selected input definitions substituted.
 
-    When ``share_nodes`` is supplied (for example, the primal nodes already
-    present inside a transposed reverse-mode program), structurally identical
-    rebuilt nodes reuse the existing node instances instead of duplicating
-    opaque calls such as ``external_call``.
+    Unlike :func:`generative_compiler.ir.rebuild_program`, each downstream node
+    is reconstructed through TensorIR's smart constructors so result specs are
+    re-inferred and validated against substituted inputs. When ``share_nodes``
+    is supplied (for example, primal nodes already present inside a transposed
+    reverse-mode program), structurally identical rebuilt nodes reuse existing
+    instances instead of duplicating opaque calls such as ``external_call``.
     """
     shared_by_key: dict[tuple[typing.Any, ...], Node] = {}
     shared_consts: dict[tuple[typing.Any, ...], Node] = {}
@@ -2362,6 +2368,10 @@ def _rebuild(
         definitions,
         program.provenance if provenance is None else provenance,
     )
+
+
+# Backwards-compatible alias for legacy callers importing ``_rebuild``.
+_rebuild = substitute_program
 
 
 def _layout_hash(layout: PackedLayout) -> str:
