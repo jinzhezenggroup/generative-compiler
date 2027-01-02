@@ -354,12 +354,28 @@ def rebuild_program(
         else:
             new_inputs = tuple(_clone(a) for a in nd.inputs)
             if recompute_differentiable:
-                if nd.spec.dtype == "bool" or nd.op == "compare":
+                if nd.spec.dtype in ("bool", "int64") or nd.op in (
+                    "compare",
+                    "stop_gradient",
+                    "floor",
+                    "round",
+                ):
                     diff = False
                 elif nd.op == "where":
                     diff = (
                         new_inputs[1].spec.differentiable
                         or new_inputs[2].spec.differentiable
+                    )
+                elif nd.op == "region_call":
+                    out_diff = nd.attrs["output_differentiable"]
+                    diff = bool(out_diff[0]) and any(
+                        inp.spec.differentiable for inp in new_inputs
+                    )
+                elif nd.op == "region_out":
+                    parent = new_inputs[0]
+                    out_idx = int(nd.attrs["output_index"])
+                    diff = bool(parent.attrs["output_differentiable"][out_idx]) and any(
+                        inp.spec.differentiable for inp in parent.inputs
                     )
                 else:
                     diff = any(inp.spec.differentiable for inp in new_inputs)

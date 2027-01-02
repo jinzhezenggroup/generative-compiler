@@ -897,6 +897,10 @@ def plan_cuda(
         raise TypeError("plan_cuda requires a Program and CudaTargetInfo")
     if type(reassociate_contractions) is not bool:
         raise TypeError("reassociate_contractions must be a Boolean")
+    if any(node.op == "region_call" for node in program.live_nodes):
+        from ...ir.region import inline_regions
+
+        program = inline_regions(program)
     has_boolean = any(
         node.spec.dtype == "bool" or node.op == "where" for node in program.live_nodes
     )

@@ -107,7 +107,14 @@ from ..ir.ir import (
     triangular_solve,
     where,
 )
-from ..ir.program import Program
+from ..ir.program import Program, rebuild_program
+from ..ir.region import (
+    RegionPolicy,
+    region_body_program,
+    region_call_multi,
+    region_out,
+    region_policy,
+)
 from ..ir.types import Index, IndexSpace, TensorSpec
 
 if typing.TYPE_CHECKING:
@@ -2191,6 +2198,23 @@ def rebuild_node(node: Node, inputs: typing.Any) -> Node:
             output_dtype=node.spec.dtype,
             output_sym_shape=a.get("output_sym_shape"),
         )
+    if node.op == "region_call":
+        a = node.attrs
+        return region_call_multi(
+            region_body_program(node),
+            inputs,
+            input_names=a["input_names"],
+            output_names=a["output_names"],
+            policy=region_policy(node),
+            name=a.get("name"),
+            saved_stat_indices=a.get("saved_stat_indices"),
+        )[0]
+    if node.op == "region_out":
+        return region_out(
+            inputs[0],
+            int(node.attrs["output_index"]),
+            output_spec=node.spec,
+        )
     if node.op == "conv_nd":
         return conv_nd(
             inputs[0],
@@ -2547,6 +2571,8 @@ def _external_mask_zero_forward(program: Program) -> list[Node]:
             "round",
             "external_call",
             "external_call_out",
+            "region_call",
+            "region_out",
         ):
             tangent = _zero_like(node)
         elif node.op == "where":
@@ -2872,6 +2898,644 @@ def _transpose_complex(
     )
 
 
+def _is_uniform_zero_node(node: Node) -> bool:
+    """Return True if ``node`` is a literal zero constant (or broadcast thereof)."""
+    cur = node
+    if cur.op == "broadcast" and len(cur.inputs) == 1:
+        cur = cur.inputs[0]
+    if cur.op != "constant" or cur.spec.dtype == "bool":
+        return False
+    return all(num == 0 for num, _den in cur.attrs["values"])
+
+
+def _unwrap_index_node(node: Node) -> Node:
+    """Strip zero-copy index views to recover the underlying index tensor node."""
+    cur = node
+    seen: set[Node] = set()
+    while cur not in seen:
+        seen.add(cur)
+        if cur.op in ("reshape", "stop_gradient") and len(cur.inputs) == 1:
+            cur = cur.inputs[0]
+            continue
+        break
+    return cur
+
+
+def _unique_identifier(base: str, used: set[str]) -> str:
+    """Return a valid Python identifier starting with ``base`` not in ``used``."""
+    cand = base
+    suffix = 0
+    while cand in used:
+        suffix += 1
+        cand = f"{base}_{suffix}"
+    used.add(cand)
+    return cand
+
+
+def _align_region_body_differentiability(
+    body_prog: Program,
+    body_in_names: tuple[str, ...],
+    active_flags: tuple[bool, ...],
+) -> tuple[Program, dict[Node, Node]]:
+    """Align body input ``differentiable`` flags with active outer call operands.
+
+    Returns ``(aligned_body, orig_by_aligned)`` mapping each node of
+    ``aligned_body`` back to its originating node in ``body_prog``.
+    """
+    desired = {
+        nm: bool(flag) for nm, flag in zip(body_in_names, active_flags, strict=True)
+    }
+    needs_rebuild = False
+    for nd in body_prog.nodes:
+        if nd.op == "input":
+            nm = nd.attrs["name"]
+            want = desired.get(nm, False) and nd.spec.dtype in (
+                "float32",
+                "float64",
+                "complex64",
+                "complex128",
+            )
+            if nd.spec.differentiable != want:
+                needs_rebuild = True
+                break
+    if not needs_rebuild:
+        return body_prog, {nd: nd for nd in body_prog.nodes}
+
+    memo: dict[Node, Node] = {}
+    orig_by_aligned: dict[Node, Node] = {}
+
+    def _clone(nd: Node) -> Node:
+        if nd in memo:
+            return memo[nd]
+        if nd.op == "input":
+            nm = nd.attrs["name"]
+            want = desired.get(nm, False) and nd.spec.dtype in (
+                "float32",
+                "float64",
+                "complex64",
+                "complex128",
+            )
+            out = (
+                nd
+                if nd.spec.differentiable == want
+                else input_tensor(nm, replace(nd.spec, differentiable=want))
+            )
+        elif nd.op == "constant":
+            out = nd
+        else:
+            new_inputs = tuple(_clone(ch) for ch in nd.inputs)
+            if nd.spec.dtype in ("bool", "int64") or nd.op in (
+                "compare",
+                "stop_gradient",
+                "floor",
+                "round",
+            ):
+                diff = False
+            elif nd.op == "where":
+                diff = (
+                    new_inputs[1].spec.differentiable
+                    or new_inputs[2].spec.differentiable
+                )
+            elif nd.op == "region_call":
+                out_flags = nd.attrs["output_differentiable"]
+                diff = bool(out_flags[0]) and any(
+                    ch.spec.differentiable for ch in new_inputs
+                )
+            elif nd.op == "region_out":
+                parent = new_inputs[0]
+                out_idx = int(nd.attrs["output_index"])
+                diff = bool(parent.attrs["output_differentiable"][out_idx]) and any(
+                    ch.spec.differentiable for ch in parent.inputs
+                )
+            else:
+                diff = any(ch.spec.differentiable for ch in new_inputs)
+            new_spec = replace(nd.spec, differentiable=diff)
+            out = (
+                nd
+                if new_inputs == nd.inputs and new_spec == nd.spec
+                else Node(nd.op, new_inputs, new_spec, nd.attributes)
+            )
+        memo[nd] = out
+        orig_by_aligned[out] = nd
+        return out
+
+    aligned_outputs = {k: _clone(v) for k, v in body_prog.outputs.items()}
+    aligned_defs = tuple(_clone(nd) for nd in body_prog.nodes)
+    aligned = Program(
+        aligned_outputs,
+        definitions=aligned_defs,
+        provenance=body_prog.provenance,
+    )
+    return aligned, orig_by_aligned
+
+
+def _find_compact_node_stats(
+    body_prog: Program,
+    body_in_names: tuple[str, ...],
+    policy: RegionPolicy,
+) -> list[Node]:
+    """Identify compact ``O(N)`` reduction stats inside a region body (100% generic).
+
+    Selects internal low-cardinality reduction outputs (``runtime_indexed_max``,
+    ``runtime_indexed_scatter_add``, ``runtime_segment_sum``) along ``dst_idx``
+    (or strictly smaller than their source tensor) that feed downstream ops
+    inside ``body_prog`` (such as segmented softmax ``(m, l)`` or per-receiver
+    normalization moments). Promoting these compact ``O(N)`` tensors to
+    auxiliary forward outputs eliminates a redundant full forward reduction
+    sweep in the paired VJP region while keeping all ``O(E)`` intermediates
+    locally recomputed.
+    """
+    dst_idx_name = (
+        body_in_names[policy.dst_idx_input]
+        if policy.dst_idx_input is not None
+        and 0 <= policy.dst_idx_input < len(body_in_names)
+        else None
+    )
+    live = body_prog.live_nodes
+    live_consumers: dict[Node, list[Node]] = {}
+    for nd in live:
+        for ch in nd.inputs:
+            live_consumers.setdefault(ch, []).append(nd)
+    body_output_nodes = set(body_prog.outputs.values())
+
+    candidates: list[Node] = []
+    for u in live:
+        if u.op not in (
+            "runtime_indexed_max",
+            "runtime_indexed_scatter_add",
+            "runtime_segment_sum",
+        ):
+            continue
+        if u.spec.dtype not in ("float32", "float64"):
+            continue
+        # Must either feed downstream ops inside the body (internal stat) or
+        # already be a region output (free reuse with zero extra output slots).
+        if not live_consumers.get(u) and u not in body_output_nodes:
+            continue
+        src = u.inputs[1] if u.op == "runtime_indexed_max" else u.inputs[0]
+        if dst_idx_name is not None and u.op in (
+            "runtime_indexed_max",
+            "runtime_indexed_scatter_add",
+        ):
+            maps = u.inputs[2:] if u.op == "runtime_indexed_max" else u.inputs[1:]
+            if len(maps) != 1 or tuple(u.attrs.get("axes", ())) != (0,):
+                continue
+            idx_root = _unwrap_index_node(maps[0])
+            if idx_root.op != "input" or idx_root.attrs["name"] != dst_idx_name:
+                continue
+            # Structural receiver-axis reduction on dst_idx: accept whenever
+            # the output is not larger than the source (or has a distinct
+            # leading domain, e.g. node_sym vs edge_sym even if trace E == N).
+            distinct_leading = (
+                bool(u.spec.indices)
+                and bool(src.spec.indices)
+                and u.spec.indices[0].domain != src.spec.indices[0].domain
+            )
+            if not (u.spec.size <= src.spec.size or distinct_leading):
+                continue
+        else:
+            if not (u.spec.size < src.spec.size):
+                continue
+        candidates.append(u)
+    return candidates
+
+
+def _differentiate_region_call_jvp(
+    node: Node,
+    in_tangents: list[Node | None],
+    *,
+    max_elements: int,
+    allow_external_mask_where: bool,
+    allow_comparison_where: bool,
+    allow_higher_order_where: bool,
+    recognize_special_derivatives: bool,
+    guard_singularities: bool,
+) -> tuple[tuple[Node | None, ...], list[Node]]:
+    """Recursively differentiate a ``region_call`` in forward-mode JVP."""
+    n_out = int(node.attrs["n_outputs"])
+    active_flags = tuple(
+        t is not None
+        and inp.spec.dtype in ("float32", "float64", "complex64", "complex128")
+        for inp, t in zip(node.inputs, in_tangents, strict=True)
+    )
+    if not any(active_flags):
+        return tuple([None] * n_out), []
+
+    body_prog = region_body_program(node)
+    policy = region_policy(node)
+    body_in_names = tuple(node.attrs["input_names"])
+    body_out_names = tuple(node.attrs["output_names"])
+    body_diff, _ = _align_region_body_differentiability(
+        body_prog, body_in_names, active_flags
+    )
+
+    active_in_indices = [i for i, fl in enumerate(active_flags) if fl]
+    active_body_in_names = tuple(body_in_names[i] for i in active_in_indices)
+
+    # Guard against tangent input name collisions (`d_<in_name>`) inside body.
+    existing_names = {
+        nd.attrs["name"] for nd in body_diff.nodes if nd.op == "input"
+    } | set(body_diff.outputs)
+    safe_body = body_diff
+    safe_in_names = list(body_in_names)
+    in_renames: dict[Node, Node] = {}
+    used_safe = set(existing_names)
+    for idx in active_in_indices:
+        nm = body_in_names[idx]
+        if f"{TANGENT_PREFIX}{nm}" in existing_names:
+            fresh = _unique_identifier(f"p_{idx}", used_safe)
+            safe_in_names[idx] = fresh
+            for nd in body_diff.nodes:
+                if nd.op == "input" and nd.attrs["name"] == nm:
+                    in_renames[nd] = input_tensor(fresh, nd.spec)
+    if in_renames:
+        safe_body = rebuild_program(body_diff, in_renames)
+        active_body_in_names = tuple(safe_in_names[i] for i in active_in_indices)
+
+    jvp_res = linearize(
+        safe_body,
+        active_body_in_names,
+        outputs=body_out_names,
+        max_elements=max_elements,
+        allow_external_mask_where=allow_external_mask_where,
+        allow_comparison_where=allow_comparison_where,
+        allow_higher_order_where=allow_higher_order_where,
+        recognize_special_derivatives=recognize_special_derivatives,
+        guard_singularities=guard_singularities,
+    )
+    jvp_body = jvp_res.program
+
+    kept_outs: list[tuple[int, Node]] = []
+    for j, onm in enumerate(body_out_names):
+        t_nd = jvp_body.outputs[f"{TANGENT_PREFIX}{onm}"]
+        if not _is_uniform_zero_node(t_nd):
+            kept_outs.append((j, t_nd))
+    if not kept_outs:
+        return tuple([None] * n_out), []
+
+    raw_jvp_prog = Program({f"tan_{k}": t_nd for k, (_, t_nd) in enumerate(kept_outs)})
+    live_in_names = {
+        nd.attrs["name"] for nd in raw_jvp_prog.live_nodes if nd.op == "input"
+    }
+
+    jvp_outer_inputs: list[Node] = []
+    jvp_in_names: list[str] = []
+    used_jvp_names: set[str] = set()
+    rename_map: dict[Node, Node] = {}
+    new_dst_pos: int | None = None
+    new_src_pos: int | None = None
+
+    for k, (safe_nm, outer_nd) in enumerate(
+        zip(safe_in_names, node.inputs, strict=True)
+    ):
+        if safe_nm not in live_in_names:
+            continue
+        pos = len(jvp_outer_inputs)
+        if policy.dst_idx_input == k:
+            new_dst_pos = pos
+        if policy.src_idx_input == k:
+            new_src_pos = pos
+        clean_nm = _unique_identifier(f"in_{pos}", used_jvp_names)
+        jvp_in_names.append(clean_nm)
+        jvp_outer_inputs.append(outer_nd)
+        for nd in raw_jvp_prog.live_nodes:
+            if nd.op == "input" and nd.attrs["name"] == safe_nm:
+                rename_map[nd] = input_tensor(clean_nm, nd.spec)
+
+    for idx in active_in_indices:
+        tan_nm = f"{TANGENT_PREFIX}{safe_in_names[idx]}"
+        if tan_nm not in live_in_names:
+            continue
+        outer_tan = in_tangents[idx]
+        assert outer_tan is not None
+        clean_nm = _unique_identifier(f"tan_in_{idx}", used_jvp_names)
+        jvp_in_names.append(clean_nm)
+        jvp_outer_inputs.append(outer_tan)
+        for nd in raw_jvp_prog.live_nodes:
+            if nd.op == "input" and nd.attrs["name"] == tan_nm:
+                rename_map[nd] = input_tensor(clean_nm, nd.spec)
+
+    clean_jvp_prog = rebuild_program(raw_jvp_prog, rename_map)
+    jvp_out_names = tuple(f"tan_{k}" for k in range(len(kept_outs)))
+    jvp_policy = RegionPolicy(
+        kind=policy.kind,
+        edge_sym=policy.edge_sym,
+        node_sym=policy.node_sym,
+        dst_idx_input=new_dst_pos,
+        src_idx_input=new_src_pos,
+        save_node_stats=False,
+        remat_edge_intermediates=policy.remat_edge_intermediates,
+    )
+    base_name = node.attrs.get("name", "region")
+    emitted = region_call_multi(
+        clean_jvp_prog,
+        jvp_outer_inputs,
+        input_names=jvp_in_names,
+        output_names=jvp_out_names,
+        policy=jvp_policy,
+        name=f"{base_name}_jvp",
+    )
+    result: list[Node | None] = [None] * n_out
+    for k, (orig_j, _) in enumerate(kept_outs):
+        result[orig_j] = emitted[k]
+    return tuple(result), list(emitted)
+
+
+def _differentiate_region_call_vjp(
+    node: Node,
+    out_cotangents: tuple[Node | None, ...],
+    active_flags: tuple[bool, ...],
+    region_out_siblings: Mapping[int, Node],
+    fwd_region_replacements: dict[Node, Node],
+    *,
+    max_elements: int,
+    allow_external_mask_where: bool,
+    allow_comparison_where: bool,
+    allow_higher_order_where: bool,
+    recognize_special_derivatives: bool,
+    guard_singularities: bool,
+) -> tuple[list[Node | None], list[Node]]:
+    """Generic recursive local-recomputation VJP for a ``region_call`` node.
+
+    1. Recursively runs ``transpose_program()`` on the deserialized body.
+    2. Automatically promotes compact ``O(N)`` reduction stats (when enabled by
+       ``policy.save_node_stats``) to auxiliary outputs of an augmented forward
+       ``region_call``, rewriting references inside ``vjp_body`` to read those
+       saved stats while keeping all ``O(E)`` intermediates locally recomputed.
+    3. Emits a paired backward ``region_call`` with collision-free internal
+       ports so arbitrary higher-order AD composes cleanly.
+    """
+    n_inputs = len(node.inputs)
+    active_in_indices = [
+        i
+        for i, act in enumerate(active_flags)
+        if act
+        and node.inputs[i].spec.dtype
+        in ("float32", "float64", "complex64", "complex128")
+    ]
+    if not active_in_indices:
+        return [None] * n_inputs, []
+
+    active_out_indices = [j for j, c in enumerate(out_cotangents) if c is not None]
+    if not active_out_indices:
+        return [None] * n_inputs, []
+
+    body_prog = region_body_program(node)
+    policy = region_policy(node)
+    body_in_names = tuple(node.attrs["input_names"])
+    body_out_names = tuple(node.attrs["output_names"])
+
+    active_in_set = set(active_in_indices)
+    aligned_flags = tuple(i in active_in_set for i in range(n_inputs))
+    body_diff, orig_by_aligned = _align_region_body_differentiability(
+        body_prog, body_in_names, aligned_flags
+    )
+
+    # Ensure cotangent input names (`bar_<out>`) cannot collide with existing
+    # input or output names in `body_diff` (e.g. during higher-order AD).
+    existing_body_names = {
+        nd.attrs["name"] for nd in body_diff.nodes if nd.op == "input"
+    } | set(body_diff.outputs)
+    used_safe_out = set(existing_body_names)
+    safe_out_map: dict[int, str] = {}
+    safe_body_outputs = dict(body_diff.outputs)
+    for j in active_out_indices:
+        onm = body_out_names[j]
+        if f"{COTANGENT_PREFIX}{onm}" in existing_body_names:
+            fresh_out = _unique_identifier(f"r_out_{j}", used_safe_out)
+            safe_body_outputs[fresh_out] = body_diff.outputs[onm]
+            safe_out_map[j] = fresh_out
+        else:
+            safe_out_map[j] = onm
+
+    body_for_ad = (
+        Program(
+            safe_body_outputs,
+            definitions=body_diff.nodes,
+            provenance=body_diff.provenance,
+        )
+        if any(safe_out_map[j] != body_out_names[j] for j in active_out_indices)
+        else body_diff
+    )
+    active_out_names_safe = tuple(safe_out_map[j] for j in active_out_indices)
+    active_body_in_names = tuple(body_in_names[i] for i in active_in_indices)
+
+    vjp_res = transpose_program(
+        body_for_ad,
+        active_out_names_safe,
+        inputs=active_body_in_names,
+        max_elements=max_elements,
+        allow_external_mask_where=allow_external_mask_where,
+        allow_comparison_where=allow_comparison_where,
+        allow_higher_order_where=allow_higher_order_where,
+        recognize_special_derivatives=recognize_special_derivatives,
+        guard_singularities=guard_singularities,
+    )
+    vjp_body = vjp_res.program
+
+    # Automatic compact O(N) stat promotion (100% generic, shape/op-driven).
+    extra_generated: list[Node] = []
+    stat_in_bindings: list[tuple[str, Node]] = []
+    if policy.save_node_stats:
+        vjp_live = vjp_body.live_nodes
+        vjp_live_set = set(vjp_live)
+        vjp_consumers: dict[Node, list[Node]] = {}
+        for vnd in vjp_live:
+            for ch in vnd.inputs:
+                vjp_consumers.setdefault(ch, []).append(vnd)
+
+        cand_stats = _find_compact_node_stats(body_diff, body_in_names, policy)
+        promoted_stats: list[Node] = []
+        seen_stats: set[Node] = set()
+        for r in cand_stats:
+            if r not in vjp_live_set:
+                continue
+            cons = vjp_consumers.get(r)
+            # When a compact reduction (e.g. runtime_indexed_max) is only read
+            # through stop_gradient(r), promote the stop_gradient node itself
+            # so its non-differentiable contract is preserved across 2nd-order AD.
+            if (
+                cons is not None
+                and len(cons) == 1
+                and cons[0].op == "stop_gradient"
+                and cons[0] in orig_by_aligned
+            ):
+                stat_nd = cons[0]
+            else:
+                stat_nd = r
+            if stat_nd not in seen_stats:
+                seen_stats.add(stat_nd)
+                promoted_stats.append(stat_nd)
+
+        if promoted_stats:
+            existing_out_slot = {
+                body_prog.outputs[onm]: j for j, onm in enumerate(body_out_names)
+            }
+            used_aug_outs = set(body_prog.outputs)
+            aug_outputs = dict(body_prog.outputs)
+            new_stat_out_names: list[str] = []
+            stat_slots: list[int] = []
+
+            for r_idx, stat_nd in enumerate(promoted_stats):
+                orig_stat = orig_by_aligned[stat_nd]
+                if orig_stat in existing_out_slot:
+                    stat_slots.append(existing_out_slot[orig_stat])
+                else:
+                    out_nm = _unique_identifier(f"stat_{r_idx}", used_aug_outs)
+                    aug_outputs[out_nm] = orig_stat
+                    slot = len(body_out_names) + len(new_stat_out_names)
+                    new_stat_out_names.append(out_nm)
+                    stat_slots.append(slot)
+
+            if new_stat_out_names:
+                aug_out_names = (*body_out_names, *new_stat_out_names)
+                aug_body = Program(aug_outputs, provenance=body_prog.provenance)
+                prev_stat_idxs = tuple(node.attrs.get("saved_stat_indices", ()))
+                all_stat_idxs = tuple(dict.fromkeys((*prev_stat_idxs, *stat_slots)))
+                aug_fwd_nodes = region_call_multi(
+                    aug_body,
+                    node.inputs,
+                    input_names=body_in_names,
+                    output_names=aug_out_names,
+                    policy=policy,
+                    name=node.attrs.get("name"),
+                    saved_stat_indices=all_stat_idxs,
+                )
+                fwd_region_replacements[node] = aug_fwd_nodes[0]
+                for sib_idx, sib_node in region_out_siblings.items():
+                    fwd_region_replacements[sib_node] = aug_fwd_nodes[sib_idx]
+                outer_stat_nodes = [aug_fwd_nodes[slot] for slot in stat_slots]
+                extra_generated.append(aug_fwd_nodes[0])
+                for s_nd in outer_stat_nodes:
+                    if s_nd is not aug_fwd_nodes[0]:
+                        extra_generated.append(s_nd)
+            else:
+                outer_stat_nodes = []
+                for slot in stat_slots:
+                    if slot == 0:
+                        outer_stat_nodes.append(node)
+                    elif slot in region_out_siblings:
+                        outer_stat_nodes.append(region_out_siblings[slot])
+                    else:
+                        ro = region_out(node, slot)
+                        extra_generated.append(ro)
+                        outer_stat_nodes.append(ro)
+
+            used_vjp_in = {
+                nd.attrs["name"] for nd in vjp_body.nodes if nd.op == "input"
+            } | set(vjp_body.outputs)
+            stat_replacements: dict[Node, Node] = {}
+            for r_idx, (stat_nd, outer_s_nd) in enumerate(
+                zip(promoted_stats, outer_stat_nodes, strict=True)
+            ):
+                stat_in_nm = _unique_identifier(f"saved_stat_{r_idx}", used_vjp_in)
+                stat_in_spec = replace(
+                    stat_nd.spec,
+                    role="input",
+                    differentiable=stat_nd.spec.differentiable,
+                )
+                stat_replacements[stat_nd] = input_tensor(stat_in_nm, stat_in_spec)
+                stat_in_bindings.append((stat_in_nm, outer_s_nd))
+            vjp_body = rebuild_program(vjp_body, stat_replacements)
+
+    # Filter out provably zero gradients so dead/stop_gradient inputs emit None.
+    kept_grads: list[tuple[int, Node]] = []
+    for idx in active_in_indices:
+        g_nd = vjp_body.outputs[f"{COTANGENT_PREFIX}{body_in_names[idx]}"]
+        if not _is_uniform_zero_node(g_nd):
+            kept_grads.append((idx, g_nd))
+    if not kept_grads:
+        return [None] * n_inputs, extra_generated
+
+    raw_vjp_prog = Program(
+        {f"grad_{g}": g_nd for g, (_, g_nd) in enumerate(kept_grads)}
+    )
+    live_vjp_inputs = {
+        nd.attrs["name"] for nd in raw_vjp_prog.live_nodes if nd.op == "input"
+    }
+
+    # Package clean, collision-free input ports (`in_*`, `stat_*`, `cot_*`)
+    # and output ports (`grad_*`) so higher-order AD can differentiate the
+    # resulting csr_tile_vjp region arbitrarily many times without name clashes.
+    vjp_outer_inputs: list[Node] = []
+    vjp_in_names: list[str] = []
+    used_clean_names: set[str] = set()
+    rename_inputs: dict[Node, Node] = {}
+    new_dst_pos: int | None = None
+    new_src_pos: int | None = None
+
+    for k, (in_nm, outer_inp) in enumerate(
+        zip(body_in_names, node.inputs, strict=True)
+    ):
+        if in_nm not in live_vjp_inputs:
+            continue
+        pos = len(vjp_outer_inputs)
+        if policy.dst_idx_input == k:
+            new_dst_pos = pos
+        if policy.src_idx_input == k:
+            new_src_pos = pos
+        clean_nm = _unique_identifier(f"in_{pos}", used_clean_names)
+        vjp_in_names.append(clean_nm)
+        vjp_outer_inputs.append(outer_inp)
+        for nd in raw_vjp_prog.live_nodes:
+            if nd.op == "input" and nd.attrs["name"] == in_nm:
+                rename_inputs[nd] = input_tensor(clean_nm, nd.spec)
+
+    for r_idx, (stat_in_nm, outer_s_nd) in enumerate(stat_in_bindings):
+        if stat_in_nm not in live_vjp_inputs:
+            continue
+        clean_nm = _unique_identifier(f"stat_{r_idx}", used_clean_names)
+        vjp_in_names.append(clean_nm)
+        vjp_outer_inputs.append(outer_s_nd)
+        for nd in raw_vjp_prog.live_nodes:
+            if nd.op == "input" and nd.attrs["name"] == stat_in_nm:
+                rename_inputs[nd] = input_tensor(clean_nm, nd.spec)
+
+    for c_idx, j in enumerate(active_out_indices):
+        cot_raw_nm = f"{COTANGENT_PREFIX}{safe_out_map[j]}"
+        if cot_raw_nm not in live_vjp_inputs:
+            continue
+        outer_cot = out_cotangents[j]
+        assert outer_cot is not None
+        clean_nm = _unique_identifier(f"cot_{c_idx}", used_clean_names)
+        vjp_in_names.append(clean_nm)
+        vjp_outer_inputs.append(outer_cot)
+        for nd in raw_vjp_prog.live_nodes:
+            if nd.op == "input" and nd.attrs["name"] == cot_raw_nm:
+                rename_inputs[nd] = input_tensor(clean_nm, nd.spec)
+
+    clean_vjp_prog = rebuild_program(raw_vjp_prog, rename_inputs)
+    vjp_out_names = tuple(f"grad_{g}" for g in range(len(kept_grads)))
+    vjp_kind = (
+        "csr_tile_vjp"
+        if policy.kind in ("csr_tile_fwd", "csr_tile_vjp")
+        else "checkpoint_tile"
+    )
+    vjp_policy = RegionPolicy(
+        kind=vjp_kind,
+        edge_sym=policy.edge_sym,
+        node_sym=policy.node_sym,
+        dst_idx_input=new_dst_pos,
+        src_idx_input=new_src_pos,
+        save_node_stats=False,
+        remat_edge_intermediates=policy.remat_edge_intermediates,
+    )
+    base_name = node.attrs.get("name", "region")
+    vjp_outs = region_call_multi(
+        clean_vjp_prog,
+        vjp_outer_inputs,
+        input_names=vjp_in_names,
+        output_names=vjp_out_names,
+        policy=vjp_policy,
+        name=f"{base_name}_vjp",
+    )
+
+    contribs: list[Node | None] = [None] * n_inputs
+    for g, (orig_idx, _) in enumerate(kept_grads):
+        contribs[orig_idx] = vjp_outs[g]
+    return contribs, [*extra_generated, *vjp_outs]
+
+
 def linearize(
     program: Program,
     tangent_inputs: typing.Any,
@@ -3101,6 +3765,7 @@ def linearize(
         else {}
     )
     tangents: dict[Node, Node | None] = {}
+    region_jvp_outs: dict[Node, tuple[Node | None, ...]] = {}
     generated_nodes = []
     applied_special: list[dict[str, str]] = []
     for node in program.nodes:
@@ -3124,6 +3789,30 @@ def linearize(
                 applied_special.append(
                     {"code": special_match.rule_code, "kind": special_match.kind}
                 )
+        elif node.op == "region_call":
+            in_tans = [tangents.get(inp) for inp in node.inputs]
+            out_tans, extra_jvp = _differentiate_region_call_jvp(
+                node,
+                in_tans,
+                max_elements=max_elements,
+                allow_external_mask_where=allow_external_mask_where,
+                allow_comparison_where=allow_comparison_where,
+                allow_higher_order_where=allow_higher_order_where,
+                recognize_special_derivatives=recognize_special_derivatives,
+                guard_singularities=effective_guard_singularities,
+            )
+            region_jvp_outs[node] = out_tans
+            generated_nodes.extend(extra_jvp)
+            tangent = out_tans[0]
+            if external_where and tangent is None:
+                tangent = _zero_like(node)
+        elif node.op == "region_out":
+            parent = node.inputs[0]
+            out_idx = int(node.attrs["output_index"])
+            parent_tans = region_jvp_outs.get(parent)
+            tangent = parent_tans[out_idx] if parent_tans is not None else None
+            if external_where and tangent is None:
+                tangent = _zero_like(node)
         elif node.op == "input":
             tangent = tangent_nodes.get(node.attrs["name"])
             if external_where and tangent is None:
@@ -3542,14 +4231,69 @@ def transpose_program(
     # Map each primary multi-output external_call node to its forward secondary
     # output nodes (including auxiliary outputs kept in program.nodes).
     ext_out_siblings: dict[Node, dict[int, Node]] = {}
+    region_out_siblings: dict[Node, dict[int, Node]] = {}
     for nd_fwd in program.nodes:
         if nd_fwd.op == "external_call_out":
             ext_out_siblings.setdefault(nd_fwd.inputs[0], {})[
                 int(nd_fwd.attrs["output_index"])
             ] = nd_fwd
+        elif nd_fwd.op == "region_out":
+            region_out_siblings.setdefault(nd_fwd.inputs[0], {})[
+                int(nd_fwd.attrs["output_index"])
+            ] = nd_fwd
     ext_collected_bars: dict[Node, dict[int, Node]] = {}
+    region_collected_bars: dict[Node, dict[int, Node]] = {}
+    fwd_region_replacements: dict[Node, Node] = {}
     for node in reversed(program.nodes):
         if node not in relevant or node.op in ("input", "constant"):
+            continue
+        if node.op == "region_out":
+            terms_rsec = bar_terms.get(node)
+            if terms_rsec:
+                bar_rsec = _combine(terms_rsec, unwrapped=unwrapped_adds)
+                assert bar_rsec is not None
+                if len(terms_rsec) > 1:
+                    generated_nodes.append(bar_rsec)
+                region_collected_bars.setdefault(node.inputs[0], {})[
+                    int(node.attrs["output_index"])
+                ] = bar_rsec
+            continue
+        if node.op == "region_call":
+            rsec_bars = region_collected_bars.get(node, {})
+            terms_rpri = bar_terms.get(node)
+            if not terms_rpri and not rsec_bars:
+                continue
+            rbar_0: Node | None = None
+            if terms_rpri:
+                rbar_0 = _combine(terms_rpri, unwrapped=unwrapped_adds)
+                assert rbar_0 is not None
+                if len(terms_rpri) > 1:
+                    generated_nodes.append(rbar_0)
+            n_rout = int(node.attrs["n_outputs"])
+            rout_cotangents: tuple[Node | None, ...] = (
+                rbar_0,
+                *(rsec_bars.get(j) for j in range(1, n_rout)),
+            )
+            active_reg = tuple(operand in relevant for operand in node.inputs)
+            reg_contribs, extra_reg_nodes = _differentiate_region_call_vjp(
+                node,
+                rout_cotangents,
+                active_reg,
+                region_out_siblings.get(node, {}),
+                fwd_region_replacements,
+                max_elements=max_elements,
+                allow_external_mask_where=allow_external_mask_where,
+                allow_comparison_where=allow_comparison_where,
+                allow_higher_order_where=allow_higher_order_where,
+                recognize_special_derivatives=recognize_special_derivatives,
+                guard_singularities=effective_guard_singularities,
+            )
+            generated_nodes.extend(extra_reg_nodes)
+            for operand, contribution in zip(node.inputs, reg_contribs, strict=True):
+                if contribution is None:
+                    continue
+                generated_nodes.append(contribution)
+                bar_terms.setdefault(operand, []).append(contribution)
             continue
         if node.op == "external_call_out":
             terms_sec = bar_terms.get(node)
@@ -3721,6 +4465,32 @@ def transpose_program(
             for gnode in generated_nodes
             if gnode not in unwrapped_adds or gnode in referenced
         ]
+    if fwd_region_replacements:
+        # Unify augmented forward region_call nodes (with promoted compact O(N)
+        # stats) recursively so an augmented hop whose inputs reference an
+        # earlier augmented hop shares the exact same single forward region call.
+        memo_fwd: dict[Node, Node] = {}
+
+        def _remap_fwd(nd: Node) -> Node:
+            if nd in memo_fwd:
+                return memo_fwd[nd]
+            target = fwd_region_replacements.get(nd, nd)
+            if target is not nd:
+                out = _remap_fwd(target)
+                memo_fwd[nd] = out
+                return out
+            new_inps = tuple(_remap_fwd(ch) for ch in nd.inputs)
+            out = (
+                nd
+                if new_inps == nd.inputs
+                else Node(nd.op, new_inps, nd.spec, nd.attributes)
+            )
+            memo_fwd[nd] = out
+            return out
+
+        derivative_outputs = {k: _remap_fwd(v) for k, v in derivative_outputs.items()}
+        remapped_prog = Program(derivative_outputs)
+        generated_nodes = list(remapped_prog.live_nodes)
     definitions = tuple(dict.fromkeys([*program.nodes, *generated_nodes]))
     generated_program = Program(
         derivative_outputs,

@@ -559,6 +559,10 @@ def compile_dynamic_program(
     resolved_sym_order = tuple(symbol_order or ())
     dyn_axes = dict(dynamic_axes or {})
     weights = dict(weight_feeds or {})
+    if any(nd.op == "region_call" for nd in resolved_program.live_nodes):
+        from ..ir.region import inline_regions
+
+        resolved_program = inline_regions(resolved_program)
     if dyn_axes:
         resolved_program = _fold_static_map_runtime_index_ops(
             resolved_program, weight_feeds=weights, dynamic_axes=dyn_axes

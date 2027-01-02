@@ -109,6 +109,18 @@ from .ir import (
     where,
 )
 from .program import Program, hash_node, node_hashes, rebuild_program
+from .region import (
+    REGION_KINDS,
+    RegionKind,
+    RegionPolicy,
+    deserialize_region_body,
+    inline_regions,
+    region_body_program,
+    region_call,
+    region_call_multi,
+    region_out,
+    region_policy,
+)
 from .transpose_lowering import coalesce_symbolic_transpose, coalesce_transpose
 from .types import (
     MAX_ELEMENTS,
@@ -155,6 +167,7 @@ def __getattr__(name: str) -> typing.Any:
 
 __all__ = [
     "MAX_ELEMENTS",
+    "REGION_KINDS",
     "SPACE_KINDS",
     "DynamicAxisSpec",
     "Execution",
@@ -164,6 +177,8 @@ __all__ = [
     "Node",
     "PrimitiveContract",
     "Program",
+    "RegionKind",
+    "RegionPolicy",
     "SymDim",
     "Symmetry",
     "TensorSpec",
@@ -190,6 +205,7 @@ __all__ = [
     "conv_nd_transpose_numpy",
     "cos",
     "cubic_spline_1d",
+    "deserialize_region_body",
     "divide",
     "eigh",
     "eigh_values",
@@ -215,6 +231,7 @@ __all__ = [
     "imag_part",
     "indexed_gather",
     "infer_node_spec",
+    "inline_regions",
     "input_tensor",
     "is_uniform_constant",
     "log",
@@ -236,6 +253,11 @@ __all__ = [
     "real_part",
     "rebuild_program",
     "reduce_sum",
+    "region_body_program",
+    "region_call",
+    "region_call_multi",
+    "region_out",
+    "region_policy",
     "register_external_call_interpreter",
     "register_external_call_vjp",
     "reshape",
