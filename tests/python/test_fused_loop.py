@@ -441,3 +441,212 @@ def test_compiled_cuda_fused_4stage_and_drift_match_cpu_oracle_on_gpu(
     finally:
         for ptr in (d_cnt, d_a, d_b, d_y, d_w, d_u, d_m, d_q, d_t6):
             cudart.cudaFree(ptr)
+
+
+def test_fused_loop_multitarget_low_ir_cuda_hip_metal_cpp_wgsl(tmp_path: Path) -> None:
+    """Verify fused_loop lowers through low_ir to all 5 hardware backends + HIP headers."""
+    from generative_compiler.backends.fused_loop import (
+        can_lower_fused_loop_to_low_ir,
+        emit_fused_loop_for_target,
+        emit_fused_loop_source,
+        lower_fused_loops_to_low_ir_module,
+    )
+    from generative_compiler.low_ir import (
+        AMD_MI300X_CAPABILITIES,
+        AMD_RDNA3_CAPABILITIES,
+        APPLE_M3_DF64_CAPABILITIES,
+    )
+
+    # Pure elementwise + sum reduction + flag_nonzero reduction (no nullable pointers/RNG).
+    s = TensorSpec((), dtype="float64", role="input")
+    alpha = input_tensor("alpha", s)
+    thresh = input_tensor("thresh", s)
+    x0 = input_tensor("x_0", s)
+    x1 = input_tensor("x_1", s)
+    x2 = input_tensor("x_2", s)
+    v0 = input_tensor("v_0", s)
+    v1 = input_tensor("v_1", s)
+    v2 = input_tensor("v_2", s)
+    nx0 = add(x0, multiply(alpha, v0))
+    nx1 = add(x1, multiply(alpha, v1))
+    nx2 = add(x2, multiply(alpha, v2))
+    v2_sum = add(add(multiply(v0, v0), multiply(v1, v1)), multiply(v2, v2))
+    over = add(v2_sum, multiply(_c(-1.0), thresh))
+
+    spec_step = fuse_loop_stages(
+        "advect_and_flag",
+        (
+            LoopStageSpec(
+                name="advect",
+                program=Program(
+                    {"x_0": nx0, "x_1": nx1, "x_2": nx2, "v2": v2_sum, "over": over}
+                ),
+                buffers=(
+                    BufferBinding(
+                        "x", dtype="float64", components=3, access="readwrite"
+                    ),
+                    BufferBinding(
+                        "v", dtype="float64", components=3, access="readonly"
+                    ),
+                ),
+                scalars=(
+                    ScalarBinding("alpha", dtype="float64"),
+                    ScalarBinding("thresh", dtype="float64"),
+                ),
+                reductions=(
+                    ReductionSpec("sum_v2", kind="sum", input_vars=("v2",)),
+                    ReductionSpec(
+                        "flag_over", kind="flag_nonzero", input_vars=("over",)
+                    ),
+                ),
+            ),
+        ),
+    )
+    assert can_lower_fused_loop_to_low_ir(spec_step)
+
+    mod = lower_fused_loops_to_low_ir_module((spec_step,), symbol_prefix="mt")
+    assert len(mod.kernels) == 1
+
+    # 1. CUDA target
+    art_cu = emit_fused_loop_for_target((spec_step,), "cuda", symbol_prefix="mt")
+    assert art_cu.file_extension == ".cu"
+    assert "__global__" in art_cu.source
+    assert "mt_advect_and_flag_lowir_kernel" in art_cu.source
+
+    # 2. AMD ROCm HIP targets (64-lane CDNA MI300X + 32-lane RDNA3)
+    for caps in (AMD_MI300X_CAPABILITIES, AMD_RDNA3_CAPABILITIES):
+        art_hip = emit_fused_loop_for_target(
+            (spec_step,),
+            "hip",
+            capabilities=caps,
+            symbol_prefix="mt",
+            emit_launch_wrappers=True,
+        )
+        assert art_hip.file_extension == ".hip"
+        assert "#include <hip/hip_runtime.h>" in art_hip.source
+        assert "hipLaunchKernelGGL" in art_hip.source
+
+    # 3. Apple Silicon Metal:
+    #    - FP32 downgrade supports f64 AtomicAdd (downgraded to atomic_fetch_add on f32)
+    #    - Dekker df64 fails closed on f64 AtomicAdd and succeeds on atomic-free specs
+    art_mtl_fp32 = emit_fused_loop_for_target((spec_step,), "metal", symbol_prefix="mt")
+    assert art_mtl_fp32.file_extension == ".metal"
+    assert "kernel void mt_advect_and_flag_lowir_kernel" in art_mtl_fp32.source
+
+    from generative_compiler.low_ir import LowIrVerificationError
+
+    with pytest.raises(LowIrVerificationError, match="dekker_df64"):
+        emit_fused_loop_for_target(
+            (spec_step,),
+            "metal",
+            capabilities=APPLE_M3_DF64_CAPABILITIES,
+            symbol_prefix="mt",
+        )
+
+    spec_df64 = fuse_loop_stages(
+        "advect_only",
+        (
+            LoopStageSpec(
+                name="advect",
+                program=Program({"x_0": nx0, "x_1": nx1, "x_2": nx2, "over": over}),
+                buffers=(
+                    BufferBinding(
+                        "x", dtype="float64", components=3, access="readwrite"
+                    ),
+                    BufferBinding(
+                        "v", dtype="float64", components=3, access="readonly"
+                    ),
+                ),
+                scalars=(
+                    ScalarBinding("alpha", dtype="float64"),
+                    ScalarBinding("thresh", dtype="float64"),
+                ),
+                reductions=(
+                    ReductionSpec(
+                        "flag_over", kind="flag_nonzero", input_vars=("over",)
+                    ),
+                ),
+            ),
+        ),
+    )
+    art_mtl_df64 = emit_fused_loop_for_target(
+        (spec_df64,),
+        "metal",
+        capabilities=APPLE_M3_DF64_CAPABILITIES,
+        symbol_prefix="mt",
+    )
+    assert art_mtl_df64.file_extension == ".metal"
+    assert art_mtl_df64.legalization_reports[0].fp64_dekker_lowered > 0
+    assert "kernel void mt_advect_only_lowir_kernel" in art_mtl_df64.source
+
+    # 4. WebGPU WGSL
+    art_wgsl = emit_fused_loop_for_target((spec_step,), "wgsl", symbol_prefix="mt")
+    assert art_wgsl.file_extension == ".wgsl"
+    assert "@compute @workgroup_size(" in art_wgsl.source
+
+    # 5. HIP standalone source & dual CUDA/HIP/CPU header emission
+    hip_src, _ = emit_fused_loop_source((spec_step,), target="hip", use_low_ir="auto")
+    assert "#include <hip/hip_runtime.h>" in hip_src
+    assert "hipLaunchKernelGGL" in hip_src
+
+    hdr_dual, _ = emit_fused_loop_header(
+        (spec_step,), namespace="demo::mt", device_target="dual_gpu"
+    )
+    assert "#if defined(__HIPCC__)" in hdr_dual
+    assert "hipLaunchKernelGGL" in hdr_dual
+    assert "cudaStream_t" in hdr_dual
+    assert "eval_advect_and_flag" in hdr_dual
+
+    # 6. CPU C++17 target compiles with -Wall -Wextra -Werror and matches exact oracle
+    if shutil.which("g++") is not None:
+        art_cpp = emit_fused_loop_for_target((spec_step,), "cpp", symbol_prefix="mt")
+        src_cpp = tmp_path / "mt_cpp.cpp"
+        so_cpp = tmp_path / "mt_cpp.so"
+        src_cpp.write_text(art_cpp.source, encoding="utf-8")
+        comp = subprocess.run(
+            [
+                "g++",
+                "-O3",
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-shared",
+                "-fPIC",
+                str(src_cpp),
+                "-o",
+                str(so_cpp),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert comp.returncode == 0, comp.stderr
+        lib = ctypes.CDLL(str(so_cpp))
+        fn = lib.mt_advect_and_flag_lowir_kernel
+        fn.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        x = np.array([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]], dtype=np.float64)
+        v = np.array([[0.5, -1.0, 0.0], [3.0, 4.0, 0.0]], dtype=np.float64)
+        sum_v2 = np.zeros(1, dtype=np.float64)
+        flag_over = np.zeros(1, dtype=np.int32)
+        fn(
+            2,
+            0.25,
+            10.0,
+            x.ctypes.data,
+            v.ctypes.data,
+            sum_v2.ctypes.data,
+            flag_over.ctypes.data,
+        )
+        expected_x = np.array([[1.125, 1.75, 3.0], [-0.25, 1.5, 2.0]], dtype=np.float64)
+        np.testing.assert_allclose(x, expected_x, rtol=1e-14, atol=1e-14)
+        assert float(sum_v2[0]) == pytest.approx(1.25 + 25.0, rel=1e-14)
+        assert int(flag_over[0]) == 1
