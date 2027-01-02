@@ -23,11 +23,13 @@ import typing
 from dataclasses import dataclass, field
 from fractions import Fraction
 
+from .autotune import AutotuneCache, make_autotune_key
 from .emit_cpp import emit_cpp_module
 from .emit_cuda import emit_cuda_module
 from .emit_wgsl import emit_wgsl_module
 from .ir import (
     Assign,
+    AtomicAdd,
     BinaryOp,
     BufferParam,
     CastOp,
@@ -53,8 +55,10 @@ from .ir import (
 )
 from .passes import LowIrPassReport, optimize_module
 from .schedule import (
+    GemmSchedule,
     ScheduleSelection,
     TargetProfile,
+    _evaluate_gemm_candidate,
     build_dynk_gemm_kernel,
     build_tiled_gemm_kernel,
     select_best_gemm_schedule,
@@ -63,6 +67,7 @@ from .verify import LowIrKernelStats, verify_module
 
 if typing.TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from generative_compiler.tensor.ir import Node
     from generative_compiler.tensor.program import Program
@@ -232,13 +237,79 @@ def _ravel_expr(
     return acc
 
 
+_SUPPORTED_LOWER_OPS: frozenset[str] = frozenset(
+    {
+        "input",
+        "reduce",
+        "reduce_sum",
+        "reduce_max",
+        "reduce_min",
+        "runtime_indexed_select",
+        "runtime_indexed_scatter_add",
+        "runtime_segment_sum",
+        "take",
+        "einsum",
+        *_FUSABLE_POINTWISE_OPS,
+    }
+)
+
+
+def supports_low_ir_lowering(program: Program) -> bool:
+    """Return ``True`` iff every node and dtype in ``program`` is cleanly supported by ``lower_tensor_program``."""
+    for nd in program.nodes:
+        if nd.op not in _SUPPORTED_LOWER_OPS:
+            return False
+        if nd.spec.symmetries:
+            return False
+        try:
+            tensor_dtype_to_low_ir(nd.spec.dtype)
+        except ValueError:
+            return False
+        if nd.op == "compare" and str(nd.attrs.get("operator", "")) not in _COMPARE_OPS:
+            return False
+        if nd.op == "reduce" and str(nd.attrs.get("kind", "sum")) not in (
+            "sum",
+            "max",
+            "min",
+        ):
+            return False
+    return True
+
+
+def _resolve_target_axis_sym(
+    nd: Node,
+    ax: int,
+    index_nd: Node,
+    index_target_symbols: typing.Mapping[str, str] | None,
+    known_sym_extents: typing.Mapping[str, int],
+) -> str | None:
+    """Resolve an optional dynamic symbol for a scatter/segment target axis."""
+    if index_target_symbols and index_nd.op == "input":
+        mapped = index_target_symbols.get(str(index_nd.attrs["name"]))
+        if mapped:
+            return str(mapped)
+    space_name = nd.spec.indices[ax].space.name
+    if space_name in known_sym_extents and known_sym_extents[space_name] == int(
+        nd.spec.shape[ax]
+    ):
+        return space_name
+    return None
+
+
 def _infer_node_dynamic_axes(
     program: Program,
     input_dynamic_axes: typing.Mapping[str, typing.Mapping[int, str]] | None,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
 ) -> dict[Node, dict[int, str]]:
     """Propagate symbolic dynamic axis labels from inputs through TensorIR nodes."""
     dyn: dict[Node, dict[int, str]] = {}
     in_map = input_dynamic_axes or {}
+    known_sym_extents: dict[str, int] = {}
+    for nd in program.nodes:
+        if nd.op == "input":
+            name = str(nd.attrs["name"])
+            for ax, sym in in_map.get(name, {}).items():
+                known_sym_extents.setdefault(str(sym), int(nd.spec.shape[int(ax)]))
     for nd in program.nodes:
         op = nd.op
         if op == "input":
@@ -308,6 +379,39 @@ def _infer_node_dynamic_axes(
                 if ax in data_dyn:
                     out_d[out_i] = data_dyn[ax]
                 out_i += 1
+            dyn[nd] = out_d
+        elif op == "runtime_indexed_scatter_add":
+            src_dyn = dyn[nd.inputs[0]]
+            sel_axes = tuple(int(a) for a in nd.attrs["axes"])
+            axis_to_map = dict(zip(sel_axes, nd.inputs[1:], strict=True))
+            out_d = {}
+            src_ax = 1
+            for ax in range(len(nd.spec.shape)):
+                if ax in axis_to_map:
+                    t_sym = _resolve_target_axis_sym(
+                        nd,
+                        ax,
+                        axis_to_map[ax],
+                        index_target_symbols,
+                        known_sym_extents,
+                    )
+                    if t_sym is not None:
+                        out_d[ax] = t_sym
+                else:
+                    if src_ax in src_dyn:
+                        out_d[ax] = src_dyn[src_ax]
+                    src_ax += 1
+            dyn[nd] = out_d
+        elif op == "runtime_segment_sum":
+            val_dyn = dyn[nd.inputs[0]]
+            off_nd = nd.inputs[1]
+            seg_axis = int(nd.attrs["axis"])
+            out_d = {ax: sym for ax, sym in val_dyn.items() if ax != seg_axis}
+            t_sym = _resolve_target_axis_sym(
+                nd, seg_axis, off_nd, index_target_symbols, known_sym_extents
+            )
+            if t_sym is not None:
+                out_d[seg_axis] = t_sym
             dyn[nd] = out_d
         elif op == "einsum":
             labels = nd.attrs["labels"]
@@ -544,9 +648,11 @@ def lower_tensor_program(
     *,
     dynamic_axes: typing.Mapping[str, typing.Mapping[int, str]] | None = None,
     symbol_order: typing.Sequence[str] = (),
+    index_target_symbols: typing.Mapping[str, str] | None = None,
     kernel_prefix: str = "gc_lowir_",
     workgroup_size: int = 256,
     target: TargetProfile | None = None,
+    autotune_cache_dir: str | Path | None = None,
     verify: bool = True,
     optimize: bool = True,
 ) -> LoweredLowIrProgram:
@@ -555,11 +661,15 @@ def lower_tensor_program(
     Fuses contiguous pointwise/view producer chains directly into their consumer
     kernels so intermediate buffers are materialized only for program outputs,
     multi-consumer split points, or non-pointwise boundaries (reductions,
-    contractions, gathers). When ``target`` is provided, eligible 2D ``einsum``
-    contractions are lowered via :func:`select_best_gemm_schedule` into
-    shared-memory tiled or dynamic-K ``low_ir`` GEMM kernels.
+    contractions, gathers, scatters, segments). When ``target`` is provided,
+    eligible 2D ``einsum`` contractions consult ``autotune_cache_dir`` (if given)
+    or :func:`select_best_gemm_schedule` to emit shared-memory tiled or
+    dynamic-K ``low_ir`` GEMM kernels.
     """
-    dyn_map = _infer_node_dynamic_axes(program, dynamic_axes)
+    dyn_map = _infer_node_dynamic_axes(program, dynamic_axes, index_target_symbols)
+    at_cache = (
+        AutotuneCache(autotune_cache_dir) if autotune_cache_dir is not None else None
+    )
     output_node_to_names: dict[Node, list[str]] = {}
     for out_name, out_nd in program.outputs.items():
         output_node_to_names.setdefault(out_nd, []).append(out_name)
@@ -664,6 +774,38 @@ def lower_tensor_program(
             sel = select_best_gemm_schedule(
                 gm.m_val, gm.n_val, gm.k_val, out_dt, target
             )
+            if at_cache is not None:
+                cached_at = at_cache.get(
+                    make_autotune_key(
+                        target, "gemm", (gm.m_val, gm.n_val, gm.k_val), out_dt
+                    )
+                )
+                if cached_at is not None and isinstance(
+                    cached_at.get("best_schedule"), dict
+                ):
+                    try:
+                        cached_sched = GemmSchedule(**cached_at["best_schedule"])
+                        cached_cand = _evaluate_gemm_candidate(
+                            cached_sched,
+                            m=gm.m_val,
+                            n=gm.n_val,
+                            k=gm.k_val,
+                            dtype=out_dt,
+                            target=target,
+                        )
+                        if cached_cand.feasible:
+                            sel = ScheduleSelection(
+                                target=sel.target,
+                                dtype=sel.dtype,
+                                m=sel.m,
+                                n=sel.n,
+                                k=sel.k,
+                                best=cached_cand,
+                                candidates=sel.candidates,
+                                rejected=sel.rejected,
+                            )
+                    except (TypeError, ValueError):
+                        pass
             schedules[k_name] = sel
             a_buf = buf_names[gm.a_node]
             b_buf = buf_names[gm.b_node]
@@ -883,6 +1025,166 @@ def lower_tensor_program(
                     rem_i += 1
             val_e = _eval_node_at(data_nd, data_coords, loop_body)
             loop_body.append(Store(out_buf, gid_var, val_e))
+        elif nd.op == "runtime_indexed_scatter_add":
+            # Emit a race-free zero-init kernel before the atomic scatter-add kernel
+            # so output buffers are cleanly zeroed across CUDA/CPU/WebGPU boundaries.
+            zero_syms = list(dict.fromkeys(dyn_map.get(nd, {}).values()))
+            zero_k_name = f"{k_name}_zero"
+            zero_val = Const(0.0 if is_float_type(out_dt) else 0, out_dt)
+            zero_params: list[KernelParam] = [
+                BufferParam(out_buf, out_dt, readonly=False),
+                *(ScalarParam(sym, "i64") for sym in zero_syms),
+            ]
+            kernels.append(
+                KernelFunc(
+                    name=zero_k_name,
+                    params=tuple(zero_params),
+                    body=(
+                        ForLoop(
+                            var="_gid",
+                            start=Const(0, "i64"),
+                            stop=out_total,
+                            body=(Store(out_buf, Var("_gid", "i64"), zero_val),),
+                            parallel="grid_stride",
+                        ),
+                    ),
+                    workgroup_size=(workgroup_size, 1, 1),
+                    doc=f"Zero-initialize output for runtime_indexed_scatter_add -> {out_buf}",
+                )
+            )
+            calls.append(
+                LoweredKernelCall(
+                    kernel_name=zero_k_name,
+                    buffer_args=(out_buf,),
+                    scalar_args=tuple(zero_syms),
+                    grid_shape=tuple(int(d) for d in nd.spec.shape),
+                    grid_dynamic_axes=tuple(sorted(dyn_map.get(nd, {}).items())),
+                )
+            )
+
+            src_nd = nd.inputs[0]
+            map_nds = nd.inputs[1:]
+            sel_axes = tuple(int(a) for a in nd.attrs["axes"])
+            src_dims = _node_dim_exprs(src_nd, dyn_map)
+            src_total = _prod_expr(src_dims)
+            for sym in dyn_map.get(src_nd, {}).values():
+                if sym not in used_syms:
+                    used_syms.append(sym)
+            src_coords = _unravel_expr(gid_var, src_dims)
+            lead_coord = src_coords[0]
+            sel_coord_by_ax = {}
+            for ax, m_nd in zip(sel_axes, map_nds, strict=True):
+                idx_v = _eval_node_at(m_nd, [lead_coord], loop_body)
+                sel_coord_by_ax[ax] = (
+                    idx_v if idx_v.dtype == "i64" else CastOp(idx_v, "i64")
+                )
+            dst_coords: list[Expr] = []
+            rem_i = 1
+            for ax in range(len(out_dims)):
+                if ax in sel_coord_by_ax:
+                    dst_coords.append(sel_coord_by_ax[ax])
+                else:
+                    dst_coords.append(src_coords[rem_i])
+                    rem_i += 1
+            val_e = _eval_node_at(src_nd, src_coords, loop_body)
+            dst_flat = _ravel_expr(dst_coords, out_dims)
+            loop_body.append(AtomicAdd(out_buf, dst_flat, val_e))
+
+            scatter_params: list[KernelParam] = [
+                BufferParam(out_buf, out_dt, readonly=False),
+                *(
+                    BufferParam(
+                        buf_names[rb],
+                        tensor_dtype_to_low_ir(rb.spec.dtype),
+                        readonly=True,
+                    )
+                    for rb in read_bufs
+                ),
+                *(ScalarParam(sym, "i64") for sym in used_syms),
+            ]
+            kernels.append(
+                KernelFunc(
+                    name=k_name,
+                    params=tuple(scatter_params),
+                    body=(
+                        ForLoop(
+                            var="_gid",
+                            start=Const(0, "i64"),
+                            stop=src_total,
+                            body=tuple(loop_body),
+                            parallel="grid_stride",
+                        ),
+                    ),
+                    workgroup_size=(workgroup_size, 1, 1),
+                    doc=f"Lowered TensorIR op=runtime_indexed_scatter_add -> {out_buf}",
+                )
+            )
+            calls.append(
+                LoweredKernelCall(
+                    kernel_name=k_name,
+                    buffer_args=(out_buf, *(buf_names[rb] for rb in read_bufs)),
+                    scalar_args=tuple(used_syms),
+                    grid_shape=tuple(int(d) for d in src_nd.spec.shape),
+                    grid_dynamic_axes=tuple(sorted(dyn_map.get(src_nd, {}).items())),
+                )
+            )
+            continue
+        elif nd.op == "runtime_segment_sum":
+            value_nd, offsets_nd = nd.inputs[0], nd.inputs[1]
+            seg_axis = int(nd.attrs["axis"])
+            for sym in dyn_map.get(value_nd, {}).values():
+                if sym not in used_syms:
+                    used_syms.append(sym)
+            for sym in dyn_map.get(offsets_nd, {}).values():
+                if sym not in used_syms:
+                    used_syms.append(sym)
+            seg_coord = out_coords[seg_axis]
+            start_raw = _eval_node_at(offsets_nd, [seg_coord], loop_body)
+            stop_raw = _eval_node_at(
+                offsets_nd,
+                [BinaryOp("+", seg_coord, Const(1, "i64"), "i64")],
+                loop_body,
+            )
+            loop_body.append(
+                Let(
+                    "_seg_start",
+                    "i64",
+                    start_raw if start_raw.dtype == "i64" else CastOp(start_raw, "i64"),
+                )
+            )
+            loop_body.append(
+                Let(
+                    "_seg_stop",
+                    "i64",
+                    stop_raw if stop_raw.dtype == "i64" else CastOp(stop_raw, "i64"),
+                )
+            )
+            acc_name = "_acc"
+            loop_body.append(
+                DeclVar(
+                    acc_name,
+                    out_dt,
+                    Const(0.0 if is_float_type(out_dt) else 0, out_dt),
+                )
+            )
+            seg_e = Var("_se", "i64")
+            seg_src_coords = [
+                *out_coords[:seg_axis],
+                seg_e,
+                *out_coords[seg_axis + 1 :],
+            ]
+            seg_inner: list[Stmt] = []
+            seg_val = _eval_node_at(value_nd, seg_src_coords, seg_inner)
+            seg_inner.append(Assign(acc_name, seg_val, "+="))
+            loop_body.append(
+                ForLoop(
+                    var="_se",
+                    start=Var("_seg_start", "i64"),
+                    stop=Var("_seg_stop", "i64"),
+                    body=tuple(seg_inner),
+                )
+            )
+            loop_body.append(Store(out_buf, gid_var, Var(acc_name, out_dt)))
         elif nd.op == "take":
             data_nd, idx_nd = nd.inputs[0], nd.inputs[1]
             axis = int(nd.attrs["axis"])

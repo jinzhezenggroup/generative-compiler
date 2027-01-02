@@ -370,7 +370,8 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
-    use_low_ir: bool = False,
+    use_low_ir: bool | typing.Literal["auto"] = False,
+    autotune_cache_dir: str | Path | None = None,
 ) -> CudaResidentDynamicBundle: ...
 
 
@@ -399,7 +400,8 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[True],
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
-    use_low_ir: typing.Literal[False] = False,
+    use_low_ir: typing.Literal[False, "auto"] = False,
+    autotune_cache_dir: str | Path | None = None,
 ) -> BudgetedDynamicCudaBundle: ...
 
 
@@ -428,7 +430,8 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
-    use_low_ir: bool = False,
+    use_low_ir: bool | typing.Literal["auto"] = False,
+    autotune_cache_dir: str | Path | None = None,
 ) -> CpuResidentBundle: ...
 
 
@@ -457,7 +460,8 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
-    use_low_ir: bool = False,
+    use_low_ir: bool | typing.Literal["auto"] = False,
+    autotune_cache_dir: str | Path | None = None,
 ) -> WebGpuDynamicBundle: ...
 
 
@@ -486,7 +490,8 @@ def compile_dynamic_program(
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
-    use_low_ir: bool = False,
+    use_low_ir: bool | typing.Literal["auto"] = False,
+    autotune_cache_dir: str | Path | None = None,
 ) -> (
     CudaResidentDynamicBundle
     | BudgetedDynamicCudaBundle
@@ -519,7 +524,8 @@ def compile_dynamic_program(
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
-    use_low_ir: bool = False,
+    use_low_ir: bool | typing.Literal["auto"] = False,
+    autotune_cache_dir: str | Path | None = None,
 ) -> (
     CudaResidentDynamicBundle
     | BudgetedDynamicCudaBundle
@@ -565,8 +571,10 @@ def compile_dynamic_program(
             weights,
             exclude_names=frozenset(dyn_axes),
         )
+    if not isinstance(use_low_ir, bool) and use_low_ir != "auto":
+        raise ValueError(f"use_low_ir must be a bool or 'auto', got {use_low_ir!r}")
     if workspace_budget_remat:
-        if use_low_ir:
+        if use_low_ir is True:
             raise ValueError(
                 "use_low_ir=True cannot be combined with workspace_budget_remat=True"
             )
@@ -629,7 +637,23 @@ def compile_dynamic_program(
         dynamic_remat_spec=remat_spec,
     )
 
-    if use_low_ir:
+    should_use_low_ir = False
+    if use_low_ir is True:
+        should_use_low_ir = True
+    elif use_low_ir == "auto":
+        from generative_compiler.ir.dynamic_symbolic import _parse_dynamic_axis_spec
+        from generative_compiler.low_ir.lower_tensor import supports_low_ir_lowering
+
+        unit_dyn_factors = all(
+            _parse_dynamic_axis_spec(spec)[1] == 1
+            for ax_map in dyn_axes.values()
+            for spec in ax_map.values()
+        )
+        should_use_low_ir = unit_dyn_factors and supports_low_ir_lowering(
+            resolved_program
+        )
+
+    if should_use_low_ir:
         from generative_compiler.low_ir.dynamic_bridge import (
             compile_dynamic_program_via_low_ir,
         )
@@ -641,12 +665,14 @@ def compile_dynamic_program(
             dynamic_axes=dyn_axes,
             symbol_order=resolved_sym_order,
             weight_feeds=weights,
+            index_target_symbols=index_target_symbols,
             target=resolved_target,
             gemm_precision=str(gemm_precision),
             weight_storage_dtype=str(weight_storage_dtype),
             prefix=prefix,
             extra_source=extra_source,
             out_dir=out_dir,
+            autotune_cache_dir=autotune_cache_dir,
         )
 
     if backend == "cuda":

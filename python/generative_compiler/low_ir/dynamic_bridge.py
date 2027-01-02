@@ -1356,12 +1356,14 @@ def compile_dynamic_program_via_low_ir(
     | None = None,
     symbol_order: typing.Sequence[str] = (),
     weight_feeds: typing.Mapping[str, typing.Any] | None = None,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
     target: str | CudaTargetInfo | TargetProfile = "sm_80",
     gemm_precision: str = "fp32",
     weight_storage_dtype: str = "float32",
     prefix: str = "gqc_",
     extra_source: str = "",
     out_dir: str | Path | None = None,
+    autotune_cache_dir: str | Path | None = None,
 ) -> CpuResidentBundle | CudaResidentDynamicBundle | WebGpuDynamicBundle:
     """Compile a planned ``TensorIR`` ``Program`` end-to-end through ``low_ir``.
 
@@ -1383,9 +1385,11 @@ def compile_dynamic_program_via_low_ir(
         program,
         dynamic_axes=norm_dyn,
         symbol_order=symbol_order,
+        index_target_symbols=index_target_symbols,
         kernel_prefix=f"{prefix}lowir_",
         workgroup_size=min(256, target_profile.max_threads_per_block),
         target=target_profile,
+        autotune_cache_dir=autotune_cache_dir,
         verify=True,
         optimize=True,
     )

@@ -962,10 +962,11 @@ def test_gpu_compile_dynamic_program_cuda_use_low_ir_parity(tmp_path: Path) -> N
     assert len(bundle.weights_blob) == bundle.manifest["weights_bin"]["nbytes"]
 
     lib = _compile_cuda_so(
-        bundle.cuda_source,
+        bundle.cuda_source + "\n" + _CUDA_RT_HELPERS,
         tmp_path / "lowir_dynamic_cuda.cu",
         tmp_path / "liblowir_dynamic_cuda.so",
     )
+    _bind_cuda_rt_helpers(lib)
     lib.lir_cu_create.restype = ctypes.c_void_p
     lib.lir_cu_destroy.argtypes = [ctypes.c_void_p]
     lib.lir_cu_load_weights.argtypes = [
