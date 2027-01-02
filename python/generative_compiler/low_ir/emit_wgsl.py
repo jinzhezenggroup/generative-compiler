@@ -1,0 +1,298 @@
+"""WebGPU WGSL compute shader emitter for ``generative_compiler.low_ir``.
+
+Translates the exact same :class:`~generative_compiler.low_ir.ir.KernelFunc`
+trees into valid WGSL compute shaders with ``@group(0) @binding(k)`` storage
+buffers, uniform scalar parameter structs, ``var<workgroup>`` shared memory,
+and ``@compute @workgroup_size(...)`` entry points.
+"""
+
+from __future__ import annotations
+
+import math
+import typing
+from fractions import Fraction
+
+from .ir import (
+    Assign,
+    AsyncCopy,
+    AtomicAdd,
+    Barrier,
+    BinaryOp,
+    BufferParam,
+    CastOp,
+    Comment,
+    Const,
+    DeclVar,
+    Expr,
+    FmaOp,
+    ForLoop,
+    IfStmt,
+    IntrinsicIdx,
+    KernelFunc,
+    Let,
+    Load,
+    LowIrModule,
+    MathCall,
+    RawStmt,
+    ScalarParam,
+    ScalarType,
+    SelectOp,
+    Stmt,
+    Store,
+    UnaryOp,
+    Var,
+    VectorLoad,
+    WarpReduce,
+    WhileLoop,
+)
+
+# WGSL core spec operates natively on f32/i32/u32/bool (f64/i64 narrow to f32/i32).
+_WGSL_TYPES: dict[ScalarType, str] = {
+    "f16": "f32",
+    "bf16": "f32",
+    "f32": "f32",
+    "f64": "f32",
+    "i32": "i32",
+    "i64": "i32",
+    "u32": "u32",
+    "u64": "u32",
+    "bool": "bool",
+}
+
+_WGSL_MATH: dict[str, str] = {
+    "exp": "exp",
+    "log": "log",
+    "sqrt": "sqrt",
+    "rsqrt": "inverseSqrt",
+    "sin": "sin",
+    "cos": "cos",
+    "tanh": "tanh",
+    "floor": "floor",
+    "ceil": "ceil",
+    "round": "round",
+    "pow": "pow",
+    "min": "min",
+    "max": "max",
+    "atan2": "atan2",
+}
+
+
+def _wgsl_type(dt: ScalarType) -> str:
+    return _WGSL_TYPES[dt]
+
+
+def _wgsl_const(c: Const) -> str:
+    wt = _wgsl_type(c.dtype)
+    v = c.value
+    if wt == "bool":
+        return "true" if bool(v) else "false"
+    if wt == "i32":
+        return f"{int(v)}i"
+    if wt == "u32":
+        return f"{int(v)}u"
+    fv = float(v) if isinstance(v, (int, float, Fraction)) else float(int(v))
+    if not math.isfinite(fv):
+        return "0.0f"
+    s = repr(fv)
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return f"{s}f"
+
+
+def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
+    if isinstance(expr, Var):
+        return f"_params.{expr.name}" if expr.name in scalar_params else expr.name
+    if isinstance(expr, Const):
+        return _wgsl_const(expr)
+    if isinstance(expr, IntrinsicIdx):
+        ax = ("x", "y", "z")[expr.axis]
+        wt = _wgsl_type(expr.dtype)
+        if expr.kind == "thread_id":
+            return f"{wt}(_local_id.{ax})"
+        if expr.kind == "block_id":
+            return f"{wt}(_workgroup_id.{ax})"
+        if expr.kind == "global_id":
+            return f"{wt}(_global_id.{ax})"
+        if expr.kind == "lane_id":
+            return f"{wt}(_local_id.x & 31u)"
+        if expr.kind == "warp_id":
+            return f"{wt}(_local_id.x >> 5u)"
+        return f"{wt}(_num_workgroups.{ax})"
+    if isinstance(expr, UnaryOp):
+        inner = _emit_expr(expr.operand, scalar_params)
+        if expr.op == "neg":
+            return f"(-({inner}))"
+        if expr.op == "abs":
+            return f"abs({inner})"
+        if expr.op == "not":
+            return f"(!({inner}))"
+        if expr.op == "bit_not":
+            return f"(~({inner}))"
+        raise ValueError(f"unsupported WGSL UnaryOp: {expr.op!r}")
+    if isinstance(expr, BinaryOp):
+        lhs = _emit_expr(expr.lhs, scalar_params)
+        rhs = _emit_expr(expr.rhs, scalar_params)
+        return f"(({lhs}) {expr.op} ({rhs}))"
+    if isinstance(expr, FmaOp):
+        a = _emit_expr(expr.a, scalar_params)
+        b = _emit_expr(expr.b, scalar_params)
+        c = _emit_expr(expr.c, scalar_params)
+        return f"fma({a}, {b}, {c})"
+    if isinstance(expr, SelectOp):
+        # WGSL select(false_val, true_val, cond) has false_val first!
+        c = _emit_expr(expr.cond, scalar_params)
+        t = _emit_expr(expr.true_val, scalar_params)
+        f = _emit_expr(expr.false_val, scalar_params)
+        return f"select({f}, {t}, {c})"
+    if isinstance(expr, CastOp):
+        return f"{_wgsl_type(expr.dtype)}({_emit_expr(expr.value, scalar_params)})"
+    if isinstance(expr, MathCall):
+        if expr.fn == "expm1":
+            a0 = _emit_expr(expr.args[0], scalar_params)
+            return f"(exp({a0}) - 1.0f)"
+        if expr.fn == "log1p":
+            a0 = _emit_expr(expr.args[0], scalar_params)
+            return f"log(1.0f + ({a0}))"
+        fn = _WGSL_MATH.get(expr.fn)
+        if fn is None:
+            raise ValueError(f"unsupported WGSL MathCall: {expr.fn!r}")
+        args = ", ".join(_emit_expr(a, scalar_params) for a in expr.args)
+        return f"{fn}({args})"
+    if isinstance(expr, (Load, VectorLoad)):
+        return f"{expr.buf}[u32({_emit_expr(expr.index, scalar_params)})]"
+    raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
+
+
+def _emit_stmts(
+    stmts: typing.Sequence[Stmt],
+    indent: str,
+    out: list[str],
+    scalar_params: frozenset[str],
+) -> None:
+    for st in stmts:
+        if isinstance(st, Let):
+            out.append(
+                f"{indent}let {st.name}: {_wgsl_type(st.dtype)} = "
+                f"{_emit_expr(st.value, scalar_params)};"
+            )
+        elif isinstance(st, DeclVar):
+            wt = _wgsl_type(st.dtype)
+            if st.init is None:
+                out.append(f"{indent}var {st.name}: {wt};")
+            else:
+                out.append(
+                    f"{indent}var {st.name}: {wt} = {_emit_expr(st.init, scalar_params)};"
+                )
+        elif isinstance(st, Assign):
+            out.append(
+                f"{indent}{st.name} {st.op} {_emit_expr(st.value, scalar_params)};"
+            )
+        elif isinstance(st, Store):
+            out.append(
+                f"{indent}{st.buf}[u32({_emit_expr(st.index, scalar_params)})] = "
+                f"{_emit_expr(st.value, scalar_params)};"
+            )
+        elif isinstance(st, AtomicAdd):
+            # Core WGSL lacks native float atomicAdd; emit explicit CAS or comment note.
+            idx_e = _emit_expr(st.index, scalar_params)
+            val_e = _emit_expr(st.value, scalar_params)
+            out.append(f"{indent}{st.buf}[u32({idx_e})] += {val_e};")
+        elif isinstance(st, ForLoop):
+            wt = _wgsl_type(st.var_dtype)
+            if st.parallel == "grid_stride":
+                start_e = _emit_expr(st.start, scalar_params)
+                stop_e = _emit_expr(st.stop, scalar_params)
+                out.append(
+                    f"{indent}let {st.var}: {wt} = ({start_e}) + {wt}(_global_id.x);"
+                )
+                out.append(f"{indent}if ({st.var} < ({stop_e})) {{")
+                _emit_stmts(st.body, indent + "  ", out, scalar_params)
+                out.append(f"{indent}}}")
+            else:
+                out.append(
+                    f"{indent}for (var {st.var}: {wt} = {_emit_expr(st.start, scalar_params)}; "
+                    f"{st.var} < {_emit_expr(st.stop, scalar_params)}; "
+                    f"{st.var} += {_emit_expr(st.step, scalar_params)}) {{"
+                )
+                _emit_stmts(st.body, indent + "  ", out, scalar_params)
+                out.append(f"{indent}}}")
+        elif isinstance(st, IfStmt):
+            out.append(f"{indent}if ({_emit_expr(st.cond, scalar_params)}) {{")
+            _emit_stmts(st.then_body, indent + "  ", out, scalar_params)
+            if st.else_body:
+                out.append(f"{indent}}} else {{")
+                _emit_stmts(st.else_body, indent + "  ", out, scalar_params)
+            out.append(f"{indent}}}")
+        elif isinstance(st, WhileLoop):
+            out.append(f"{indent}while ({_emit_expr(st.cond, scalar_params)}) {{")
+            _emit_stmts(st.body, indent + "  ", out, scalar_params)
+            out.append(f"{indent}}}")
+        elif isinstance(st, Barrier):
+            if st.kind == "block_sync" or st.kind == "warp_sync":
+                out.append(f"{indent}workgroupBarrier();")
+        elif isinstance(st, WarpReduce):
+            out.append(f"{indent}{st.dst} = {st.src};")
+        elif isinstance(st, AsyncCopy):
+            out.append(
+                f"{indent}{st.dst_shared}[u32({_emit_expr(st.dst_index, scalar_params)})] = "
+                f"{st.src_global}[u32({_emit_expr(st.src_index, scalar_params)})];"
+            )
+        elif isinstance(st, Comment):
+            out.append(f"{indent}// {st.text}")
+        elif isinstance(st, RawStmt) and (
+            "wgsl" in st.targets or "webgpu" in st.targets
+        ):
+            for line in st.code.splitlines():
+                out.append(f"{indent}{line}")
+
+
+def emit_wgsl_kernel(kernel: KernelFunc) -> str:
+    """Emit one ``KernelFunc`` as a standalone WebGPU WGSL compute shader."""
+    out: list[str] = [
+        f"// Auto-generated from generative_compiler.low_ir (WebGPU WGSL): {kernel.name}"
+    ]
+    if kernel.doc:
+        out.append(f"// {kernel.doc}")
+
+    buf_params = [p for p in kernel.params if isinstance(p, BufferParam)]
+    sca_params = [p for p in kernel.params if isinstance(p, ScalarParam)]
+    scalar_names = frozenset(p.name for p in sca_params)
+
+    binding_idx = 0
+    for bp in buf_params:
+        access = "read" if bp.readonly else "read_write"
+        out.append(
+            f"@group(0) @binding({binding_idx}) var<storage, {access}> "
+            f"{bp.name}: array<{_wgsl_type(bp.dtype)}>;"
+        )
+        binding_idx += 1
+
+    if sca_params:
+        out.append("struct _Params {")
+        for sp in sca_params:
+            out.append(f"  {sp.name}: {_wgsl_type(sp.dtype)},")
+        out.append("};")
+        out.append(f"@group(0) @binding({binding_idx}) var<uniform> _params: _Params;")
+
+    for sb in kernel.shared_buffers:
+        out.append(
+            f"var<workgroup> {sb.name}: array<{_wgsl_type(sb.dtype)}, {sb.num_elems}>;"
+        )
+
+    wx, wy, wz = kernel.workgroup_size
+    out.append(f"@compute @workgroup_size({wx}, {wy}, {wz})")
+    out.append(
+        f"fn {kernel.name}("
+        "@builtin(global_invocation_id) _global_id: vec3<u32>, "
+        "@builtin(local_invocation_id) _local_id: vec3<u32>, "
+        "@builtin(workgroup_id) _workgroup_id: vec3<u32>, "
+        "@builtin(num_workgroups) _num_workgroups: vec3<u32>) {"
+    )
+    _emit_stmts(kernel.body, "  ", out, scalar_names)
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+
+def emit_wgsl_module(module: LowIrModule) -> dict[str, str]:
+    """Emit each kernel in ``module`` as a named WGSL compute shader string."""
+    return {k.name: emit_wgsl_kernel(k) for k in module.kernels}

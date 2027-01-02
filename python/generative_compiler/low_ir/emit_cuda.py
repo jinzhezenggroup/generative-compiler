@@ -1,0 +1,396 @@
+"""CUDA C++ code emitter for ``generative_compiler.low_ir``.
+
+Translates verified, optimized :class:`~generative_compiler.low_ir.ir.KernelFunc`
+and :class:`~generative_compiler.low_ir.ir.LowIrModule` trees into standalone
+CUDA C++17 source (with optional ``extern "C"`` launch wrappers).
+"""
+
+from __future__ import annotations
+
+import math
+import typing
+from fractions import Fraction
+
+from .ir import (
+    Assign,
+    AsyncCopy,
+    AtomicAdd,
+    Barrier,
+    BinaryOp,
+    BufferParam,
+    CastOp,
+    Comment,
+    Const,
+    DeclVar,
+    Expr,
+    FmaOp,
+    ForLoop,
+    IfStmt,
+    IntrinsicIdx,
+    KernelFunc,
+    Let,
+    Load,
+    LowIrModule,
+    MathCall,
+    RawStmt,
+    ScalarParam,
+    ScalarType,
+    SelectOp,
+    Stmt,
+    Store,
+    UnaryOp,
+    Var,
+    VectorLoad,
+    WarpReduce,
+    WhileLoop,
+)
+
+_CUDA_TYPES: dict[ScalarType, str] = {
+    "f16": "__half",
+    "bf16": "__nv_bfloat16",
+    "f32": "float",
+    "f64": "double",
+    "i32": "int32_t",
+    "i64": "int64_t",
+    "u32": "uint32_t",
+    "u64": "uint64_t",
+    "bool": "bool",
+}
+
+_CUDA_MATH_F32: dict[str, str] = {
+    "exp": "expf",
+    "expm1": "expm1f",
+    "log": "logf",
+    "log1p": "log1pf",
+    "sqrt": "sqrtf",
+    "rsqrt": "rsqrtf",
+    "sin": "sinf",
+    "cos": "cosf",
+    "tanh": "tanhf",
+    "erf": "erff",
+    "erfc": "erfcf",
+    "floor": "floorf",
+    "ceil": "ceilf",
+    "round": "rintf",
+    "pow": "powf",
+    "min": "fminf",
+    "max": "fmaxf",
+    "copysign": "copysignf",
+    "atan2": "atan2f",
+    "isfinite": "isfinite",
+}
+
+_CUDA_MATH_F64: dict[str, str] = {
+    "exp": "exp",
+    "expm1": "expm1",
+    "log": "log",
+    "log1p": "log1p",
+    "sqrt": "sqrt",
+    "rsqrt": "rsqrt",
+    "sin": "sin",
+    "cos": "cos",
+    "tanh": "tanh",
+    "erf": "erf",
+    "erfc": "erfc",
+    "floor": "floor",
+    "ceil": "ceil",
+    "round": "rint",
+    "pow": "pow",
+    "min": "fmin",
+    "max": "fmax",
+    "copysign": "copysign",
+    "atan2": "atan2",
+    "isfinite": "isfinite",
+}
+
+
+def _cuda_type(dt: ScalarType) -> str:
+    return _CUDA_TYPES[dt]
+
+
+def _cuda_const(c: Const) -> str:
+    dt = c.dtype
+    v = c.value
+    if dt == "bool":
+        return "true" if bool(v) else "false"
+    if dt == "i32":
+        return f"{int(v)}"
+    if dt == "i64":
+        return f"{int(v)}LL"
+    if dt == "u32":
+        return f"{int(v)}u"
+    if dt == "u64":
+        return f"{int(v)}ULL"
+    fv = float(v) if isinstance(v, (int, float, Fraction)) else float(int(v))
+    if not math.isfinite(fv):
+        if math.isnan(fv):
+            return "NAN" if dt == "f32" else "static_cast<double>(NAN)"
+        sign = "-" if fv < 0 else ""
+        return (
+            f"{sign}INFINITY" if dt == "f32" else f"static_cast<double>({sign}INFINITY)"
+        )
+    if dt == "f32":
+        s = repr(fv)
+        if "." not in s and "e" not in s and "E" not in s:
+            s += ".0"
+        return f"{s}f"
+    if dt == "f64":
+        s = repr(fv)
+        if "." not in s and "e" not in s and "E" not in s:
+            s += ".0"
+        return s
+    return f"static_cast<{_cuda_type(dt)}>({fv!r}f)"
+
+
+def _cuda_intrinsic(intr: IntrinsicIdx) -> str:
+    axes = ("x", "y", "z")
+    ax = axes[intr.axis]
+    if intr.kind == "thread_id":
+        return f"static_cast<{_cuda_type(intr.dtype)}>(threadIdx.{ax})"
+    if intr.kind == "block_id":
+        return f"static_cast<{_cuda_type(intr.dtype)}>(blockIdx.{ax})"
+    if intr.kind == "block_dim":
+        return f"static_cast<{_cuda_type(intr.dtype)}>(blockDim.{ax})"
+    if intr.kind == "grid_dim":
+        return f"static_cast<{_cuda_type(intr.dtype)}>(gridDim.{ax})"
+    if intr.kind == "lane_id":
+        return f"static_cast<{_cuda_type(intr.dtype)}>(threadIdx.x & 31)"
+    if intr.kind == "warp_id":
+        return f"static_cast<{_cuda_type(intr.dtype)}>(threadIdx.x >> 5)"
+    # global_id
+    return (
+        f"(static_cast<{_cuda_type(intr.dtype)}>(blockIdx.{ax}) * "
+        f"static_cast<{_cuda_type(intr.dtype)}>(blockDim.{ax}) + "
+        f"static_cast<{_cuda_type(intr.dtype)}>(threadIdx.{ax}))"
+    )
+
+
+def _emit_expr(expr: Expr) -> str:
+    if isinstance(expr, Var):
+        return expr.name
+    if isinstance(expr, Const):
+        return _cuda_const(expr)
+    if isinstance(expr, IntrinsicIdx):
+        return _cuda_intrinsic(expr)
+    if isinstance(expr, UnaryOp):
+        inner = _emit_expr(expr.operand)
+        if expr.op == "neg":
+            return f"(-({inner}))"
+        if expr.op == "abs":
+            if expr.dtype == "f32":
+                return f"fabsf({inner})"
+            if expr.dtype == "f64":
+                return f"fabs({inner})"
+            return f"llabs({inner})" if expr.dtype == "i64" else f"abs({inner})"
+        if expr.op == "not":
+            return f"(!({inner}))"
+        if expr.op == "bit_not":
+            return f"(~({inner}))"
+        raise ValueError(f"unsupported UnaryOp: {expr.op!r}")
+    if isinstance(expr, BinaryOp):
+        lhs = _emit_expr(expr.lhs)
+        rhs = _emit_expr(expr.rhs)
+        return f"(({lhs}) {expr.op} ({rhs}))"
+    if isinstance(expr, FmaOp):
+        a, b, c = _emit_expr(expr.a), _emit_expr(expr.b), _emit_expr(expr.c)
+        fn = "fmaf" if expr.dtype == "f32" else "fma"
+        return f"{fn}({a}, {b}, {c})"
+    if isinstance(expr, SelectOp):
+        c = _emit_expr(expr.cond)
+        t = _emit_expr(expr.true_val)
+        f = _emit_expr(expr.false_val)
+        return f"(({c}) ? ({t}) : ({f}))"
+    if isinstance(expr, CastOp):
+        return f"static_cast<{_cuda_type(expr.dtype)}>({_emit_expr(expr.value)})"
+    if isinstance(expr, MathCall):
+        table = _CUDA_MATH_F64 if expr.dtype == "f64" else _CUDA_MATH_F32
+        fn = table.get(expr.fn)
+        if fn is None:
+            raise ValueError(f"unsupported CUDA MathCall: {expr.fn!r}")
+        args = ", ".join(_emit_expr(a) for a in expr.args)
+        return f"{fn}({args})"
+    if isinstance(expr, Load):
+        idx = _emit_expr(expr.index)
+        if expr.readonly_cache and expr.memspace == "global":
+            return f"__ldg(&{expr.buf}[{idx}])"
+        return f"{expr.buf}[{idx}]"
+    if isinstance(expr, VectorLoad):
+        idx = _emit_expr(expr.index)
+        vtype = f"{_cuda_type(expr.dtype)}{expr.lanes}"
+        ptr = f"reinterpret_cast<const {vtype}*>(&{expr.buf}[{idx}])"
+        return f"__ldg({ptr})" if expr.readonly_cache else f"(*({ptr}))"
+    raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
+
+
+def _emit_stmts(stmts: typing.Sequence[Stmt], indent: str, out: list[str]) -> None:
+    for st in stmts:
+        if isinstance(st, Let):
+            out.append(
+                f"{indent}const {_cuda_type(st.dtype)} {st.name} = {_emit_expr(st.value)};"
+            )
+        elif isinstance(st, DeclVar):
+            if st.init is None:
+                out.append(f"{indent}{_cuda_type(st.dtype)} {st.name};")
+            else:
+                out.append(
+                    f"{indent}{_cuda_type(st.dtype)} {st.name} = {_emit_expr(st.init)};"
+                )
+        elif isinstance(st, Assign):
+            out.append(f"{indent}{st.name} {st.op} {_emit_expr(st.value)};")
+        elif isinstance(st, Store):
+            out.append(
+                f"{indent}{st.buf}[{_emit_expr(st.index)}] = {_emit_expr(st.value)};"
+            )
+        elif isinstance(st, AtomicAdd):
+            out.append(
+                f"{indent}atomicAdd(&{st.buf}[{_emit_expr(st.index)}], {_emit_expr(st.value)});"
+            )
+        elif isinstance(st, ForLoop):
+            vt = _cuda_type(st.var_dtype)
+            if st.parallel == "grid_stride":
+                start_e = _emit_expr(st.start)
+                stop_e = _emit_expr(st.stop)
+                out.append(
+                    f"{indent}for ({vt} {st.var} = ({start_e}) + "
+                    f"static_cast<{vt}>(blockIdx.x) * static_cast<{vt}>(blockDim.x) + "
+                    f"static_cast<{vt}>(threadIdx.x); "
+                    f"{st.var} < ({stop_e}); "
+                    f"{st.var} += static_cast<{vt}>(gridDim.x) * static_cast<{vt}>(blockDim.x)) {{"
+                )
+            else:
+                if st.unroll is True:
+                    out.append(f"{indent}#pragma unroll")
+                elif isinstance(st.unroll, int) and st.unroll > 0:
+                    out.append(f"{indent}#pragma unroll {st.unroll}")
+                out.append(
+                    f"{indent}for ({vt} {st.var} = {_emit_expr(st.start)}; "
+                    f"{st.var} < {_emit_expr(st.stop)}; "
+                    f"{st.var} += {_emit_expr(st.step)}) {{"
+                )
+            _emit_stmts(st.body, indent + "  ", out)
+            out.append(f"{indent}}}")
+        elif isinstance(st, IfStmt):
+            out.append(f"{indent}if ({_emit_expr(st.cond)}) {{")
+            _emit_stmts(st.then_body, indent + "  ", out)
+            if st.else_body:
+                out.append(f"{indent}}} else {{")
+                _emit_stmts(st.else_body, indent + "  ", out)
+            out.append(f"{indent}}}")
+        elif isinstance(st, WhileLoop):
+            out.append(f"{indent}while ({_emit_expr(st.cond)}) {{")
+            _emit_stmts(st.body, indent + "  ", out)
+            out.append(f"{indent}}}")
+        elif isinstance(st, Barrier):
+            if st.kind == "block_sync":
+                out.append(f"{indent}__syncthreads();")
+            elif st.kind == "warp_sync":
+                out.append(f"{indent}__syncwarp();")
+            elif st.kind == "cp_async_commit":
+                out.append(f'{indent}asm volatile("cp.async.commit_group;\\n" ::);')
+            elif st.kind == "cp_async_wait":
+                out.append(
+                    f'{indent}asm volatile("cp.async.wait_group {st.wait_groups};\\n" ::);'
+                )
+        elif isinstance(st, WarpReduce):
+            out.append(f"{indent}{st.dst} = {st.src};")
+            out.append(
+                f"{indent}for (int _w_off = {st.width // 2}; _w_off > 0; _w_off >>= 1) {{"
+            )
+            out.append(
+                f"{indent}  const {_cuda_type(st.dtype)} _w_other = "
+                f"__shfl_down_sync(0xffffffffu, {st.dst}, _w_off, {st.width});"
+            )
+            if st.op == "sum":
+                out.append(f"{indent}  {st.dst} += _w_other;")
+            elif st.op == "max":
+                fn = "fmax" if st.dtype == "f64" else "fmaxf"
+                out.append(f"{indent}  {st.dst} = {fn}({st.dst}, _w_other);")
+            elif st.op == "min":
+                fn = "fmin" if st.dtype == "f64" else "fminf"
+                out.append(f"{indent}  {st.dst} = {fn}({st.dst}, _w_other);")
+            out.append(f"{indent}}}")
+        elif isinstance(st, AsyncCopy):
+            out.append(
+                f"{indent}// cp.async ({st.num_bytes}B): {st.dst_shared}[{_emit_expr(st.dst_index)}] "
+                f"<- {st.src_global}[{_emit_expr(st.src_index)}]"
+            )
+            out.append(
+                f"{indent}asm volatile("
+                f'"cp.async.cg.shared.global [%0], [%1], {st.num_bytes};\\n" '
+                f':: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&{st.dst_shared}[{_emit_expr(st.dst_index)}]))), '
+                f'"l"(&{st.src_global}[{_emit_expr(st.src_index)}]));'
+            )
+        elif isinstance(st, Comment):
+            out.append(f"{indent}// {st.text}")
+        elif isinstance(st, RawStmt) and "cuda" in st.targets:
+            for line in st.code.splitlines():
+                out.append(f"{indent}{line}")
+
+
+def _format_cuda_param(p: BufferParam | ScalarParam) -> str:
+    if isinstance(p, BufferParam):
+        const_q = "const " if p.readonly else ""
+        restr = " __restrict__" if p.restrict else ""
+        return f"{const_q}{_cuda_type(p.dtype)}*{restr} {p.name}"
+    return f"{_cuda_type(p.dtype)} {p.name}"
+
+
+def emit_cuda_kernel(
+    kernel: KernelFunc,
+    *,
+    emit_launch_wrapper: bool = False,
+) -> str:
+    """Emit one ``KernelFunc`` as a CUDA C++ ``__global__`` kernel."""
+    out: list[str] = []
+    if kernel.doc:
+        out.append(f"// {kernel.doc}")
+    lb = ""
+    if kernel.launch_bounds is not None:
+        lb = f"__launch_bounds__({kernel.launch_bounds[0]}, {kernel.launch_bounds[1]}) "
+    params_str = ", ".join(_format_cuda_param(p) for p in kernel.params)
+    out.append(f"__global__ {lb}void {kernel.name}({params_str}) {{")
+    for sb in kernel.shared_buffers:
+        out.append(
+            f"  __shared__ alignas({sb.align}) {_cuda_type(sb.dtype)} {sb.name}[{sb.num_elems}];"
+        )
+    _emit_stmts(kernel.body, "  ", out)
+    out.append("}")
+    if emit_launch_wrapper:
+        tpb = kernel.workgroup_size[0]
+        arg_names = ", ".join(p.name for p in kernel.params)
+        wrap_params = ", ".join(
+            [*(_format_cuda_param(p) for p in kernel.params), "int64_t _grid_elems"]
+        )
+        out.append("")
+        out.append(f'extern "C" int launch_{kernel.name}({wrap_params}) {{')
+        out.append("  if (_grid_elems <= 0) return 0;")
+        out.append(
+            f"  const int _blocks = static_cast<int>((_grid_elems + {tpb - 1}) / {tpb});"
+        )
+        out.append(f"  {kernel.name}<<<_blocks, {tpb}>>>({arg_names});")
+        out.append("  const cudaError_t _err = cudaDeviceSynchronize();")
+        out.append("  return (_err == cudaSuccess) ? 0 : static_cast<int>(_err);")
+        out.append("}")
+    return "\n".join(out) + "\n"
+
+
+def emit_cuda_module(
+    module: LowIrModule,
+    *,
+    standalone: bool = True,
+    emit_launch_wrappers: bool = False,
+) -> str:
+    """Emit a full ``LowIrModule`` as CUDA C++ source."""
+    parts: list[str] = []
+    if standalone:
+        parts.append(
+            "// Auto-generated from generative_compiler.low_ir (CUDA target)\n"
+            "#include <cmath>\n"
+            "#include <cstdint>\n"
+            "#include <cuda_runtime.h>\n"
+        )
+    if module.helper_code:
+        parts.append(module.helper_code.rstrip() + "\n")
+    for k in module.kernels:
+        parts.append(emit_cuda_kernel(k, emit_launch_wrapper=emit_launch_wrappers))
+    return "\n".join(parts)
