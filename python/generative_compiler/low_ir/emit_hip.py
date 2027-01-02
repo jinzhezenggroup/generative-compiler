@@ -50,6 +50,8 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    VectorLoadUnpack,
+    VectorStore,
     WarpBallot,
     WarpReduce,
     WarpScan,
@@ -362,6 +364,30 @@ def _emit_stmts(
             out.append(
                 f"{indent}{st.buf}[{_emit_expr(st.index, wavefront_size)}] = "
                 f"{_emit_expr(st.value, wavefront_size)};"
+            )
+        elif isinstance(st, VectorLoadUnpack):
+            lanes = len(st.dst_names)
+            cty = _hip_type(st.dtype)
+            vty = f"{cty}{lanes}"
+            idx = _emit_expr(st.index, wavefront_size)
+            ptr = f"reinterpret_cast<const {vty}*>(&{st.buf}[{idx}])"
+            ld = (
+                f"__ldg({ptr})"
+                if (st.readonly_cache and st.memspace == "global")
+                else f"(*({ptr}))"
+            )
+            vname = f"_vlu_{st.dst_names[0]}"
+            out.append(f"{indent}const {vty} {vname} = {ld};")
+            for nm, comp in zip(st.dst_names, ("x", "y", "z", "w"), strict=False):
+                out.append(f"{indent}const {cty} {nm} = {vname}.{comp};")
+        elif isinstance(st, VectorStore):
+            lanes = len(st.values)
+            cty = _hip_type(st.dtype)
+            vty = f"{cty}{lanes}"
+            idx = _emit_expr(st.index, wavefront_size)
+            vals = ", ".join(_emit_expr(v, wavefront_size) for v in st.values)
+            out.append(
+                f"{indent}*reinterpret_cast<{vty}*>(&{st.buf}[{idx}]) = make_{vty}({vals});"
             )
         elif isinstance(st, AtomicAdd):
             out.append(

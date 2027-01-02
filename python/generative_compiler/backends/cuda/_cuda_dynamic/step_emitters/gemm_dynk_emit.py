@@ -67,6 +67,7 @@ def emit_dynk_gemm_branch(
     _dynk_target_ctas_per_sm = ctx._dynk_target_ctas_per_sm
     _dynk_tn_size_ok = ctx._dynk_tn_size_ok
     _emit_dynk_prologue_kernel = ctx._emit_dynk_prologue_kernel
+    _emit_dynk_sum2_prologue_kernel = ctx._emit_dynk_sum2_prologue_kernel
     _sb2_meta = ctx._sb2_meta
     _static_key = ctx._static_key
     batched_static_zero_ranges = ctx.batched_static_zero_ranges
@@ -77,6 +78,7 @@ def emit_dynk_gemm_branch(
     dynk_b2_a_prologue = ctx.dynk_b2_a_prologue
     dynk_concat_b2_a_prologue = ctx.dynk_concat_b2_a_prologue
     dynk_single_prologue = ctx.dynk_single_prologue
+    dynk_sum2_prologue = ctx.dynk_sum2_prologue
     fp16_dyn_steps = ctx.fp16_dyn_steps
     kernel_defs = ctx.kernel_defs
     lowp_cast_kname = ctx.lowp_cast_kname
@@ -362,7 +364,7 @@ def emit_dynk_gemm_branch(
                         )
                         max_n_s = 4 if nn_s <= 4 else (8 if nn_s <= 8 else 16)
                         sk_mult_s = 1 if (sm_v * sn_v <= 1024) else 2
-                        k_cta_s = 1024 if (sm_v * sn_v <= 64) else 256
+                        k_cta_s = 256 if (sm_v * sn_v <= 64) else 128
                         split_calls.append(
                             f"      {{ const int max_sk = std::max(1, ({sk_mult_s} * ctx->sm_count)); int split_k = static_cast<int>((K_g64 + {k_cta_s - 1}LL) / {k_cta_s}LL); if (split_k < 1) split_k = 1; if (split_k > max_sk) split_k = max_sk;\n"
                             f"        {prefix}dynk_gemm_tn_narrow<{nta_s}, {ntb_s}, {max_m_s}, {max_n_s}><<<static_cast<unsigned int>(split_k), 256, 0, stream>>>(\n"
@@ -556,7 +558,93 @@ def emit_dynk_gemm_branch(
                     or (m_g_val <= 64 and (m_g_val % 4 == 0) and n_g_val <= 8)
                     or (n_g_val <= 64 and (n_g_val % 4 == 0) and m_g_val <= 8)
                 )
-                if use_narrow_ds:
+                if i in dynk_sum2_prologue:
+                    pro_ds = dynk_sum2_prologue[i]
+                    elided_ds_slots = set()
+                    for role_ds, op_s_ds in (
+                        ("A0", a0_ds),
+                        ("B0", b0_ds),
+                        ("A1", a_step),
+                        ("B1", b_step),
+                    ):
+                        if role_ds in pro_ds:
+                            elided_ds_slots.add(dyn_slot_id[op_s_ds])
+                    pro_ext_slots_ds = sorted(
+                        {sl for p in pro_ds.values() for sl in p["ext_slots"]}
+                    )
+                    pro_srk_ds: set[typing.Any] = set()
+                    for p in pro_ds.values():
+                        pro_srk_ds.update(p["static_read_keys"])
+                    gemm_dyn_reads = [
+                        *[sl for sl in gemm_dyn_reads if sl not in elided_ds_slots],
+                        *pro_ext_slots_ds,
+                    ]
+                    gemm_r_sl = tuple(
+                        {
+                            *(sl for sl in gemm_r_sl if sl not in elided_ds_slots),
+                            *pro_ext_slots_ds,
+                            *pro_srk_ds,
+                        }
+                    )
+                    bm_ds = 16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
+                    bn_ds = (
+                        (16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64))
+                        if use_wmma_ds
+                        else 64
+                    )
+                    gx_ds = (n_g_val + bn_ds - 1) // bn_ds
+                    gy_ds = (m_g_val + bm_ds - 1) // bm_ds
+                    gxy_ds = max(1, gx_ds * gy_ds)
+                    if use_wmma_ds:
+                        ctx.uses_dynk_gemm_tn_wmma = True
+                    else:
+                        ctx.uses_dynk_gemm_tn_64 = True
+                    pro_kname_ds = f"{prefix}dynk_gemm_tn_sum2_pro_{i}"
+                    kernel_defs.append(
+                        _emit_dynk_sum2_prologue_kernel(
+                            pro_kname_ds,
+                            pro_ds,
+                            m_val=m_g_val,
+                            n_val=n_g_val,
+                            bm=bm_ds,
+                            bn=bn_ds,
+                            ta0=ta0_ds,
+                            tb0=tb0_ds,
+                            ta1=ta_dk,
+                            tb1=tb_dk,
+                            shared_a=shared_a_ds,
+                            use_wmma=use_wmma_ds,
+                        )
+                    )
+                    p_a0_ds = "nullptr" if "A0" in pro_ds else a0_ptr_ds
+                    p_b0_ds = "nullptr" if "B0" in pro_ds else b0_ptr_ds
+                    p_a1_ds = "nullptr" if "A1" in pro_ds else a_ptr_dk
+                    p_b1_ds = "nullptr" if "B1" in pro_ds else b_ptr_dk
+                    pro_sl_args_ds = "".join(
+                        f", ctx->dyn_offsets[{sl}]" for sl in pro_ext_slots_ds
+                    )
+                    pro_sym_args_ds = "".join(
+                        f", ctx->sym_extents[{k}]" for k in range(len(sym_order))
+                    )
+                    el_ds = m_g_val * n_g_val
+                    sk_mult_ds, kc_ds = _dynk_splitk_params(
+                        el_ds, gxy_v=gxy_ds, wmma_v=use_wmma_ds
+                    )
+                    gemm_stmt = f"""  {{
+    const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
+    if (K_g64 > 0) {{
+      const int max_sk = std::max(1, ({sk_mult_ds} * ctx->sm_count) / {gxy_ds});
+      const int64_t k_cta = {kc_ds};
+      int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
+      if (split_k < 1) split_k = 1;
+      if (split_k > max_sk) split_k = max_sk;
+      dim3 grid_dk({gx_ds}u, {gy_ds}u, static_cast<unsigned int>(split_k));
+      {pro_kname_ds}<<<grid_dk, 256, 0, stream>>>(
+          K_g64, {alpha0_ds:.9e}f, {alpha_val:.9e}f, {p_a0_ds}, {p_b0_ds}, {p_a1_ds}, {p_b1_ds}, {c_ptr},
+          split_k, {wd_ds}, ctx->static_arena, ctx->dynamic_arena{pro_sl_args_ds}{pro_sym_args_ds});
+    }}
+  }}"""
+                elif use_narrow_ds:
                     ctx.uses_dynk_gemm_tn_narrow_sum2 = True
                     swap_nr = (m_g_val < n_g_val) and (
                         n_g_val > 16 or (n_g_val > 8 and m_g_val <= 8)
@@ -588,7 +676,7 @@ def emit_dynk_gemm_branch(
                     )
                     max_n_nr = 4 if nr_n <= 4 else (8 if nr_n <= 8 else 16)
                     sk_mult_nr = 1 if (m_g_val * n_g_val <= 1024) else 2
-                    k_cta_nr = 1024 if (m_g_val * n_g_val <= 64) else 256
+                    k_cta_nr = 256 if (m_g_val * n_g_val <= 64) else 128
                     gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
@@ -704,7 +792,7 @@ def emit_dynk_gemm_branch(
                     )
                     max_n0_nb2 = 4 if n_g_val <= 4 else 8
                     max_n1_nb2 = 4 if n1_b2 <= 4 else 8
-                    k_cta_nb2 = 1024 if (m_g_val * n_tot_b2 <= 64) else 256
+                    k_cta_nb2 = 256 if (m_g_val * n_tot_b2 <= 64) else 128
                     gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
 {z0_pre}    if (K_g64 > 0) {{
@@ -870,7 +958,14 @@ def emit_dynk_gemm_branch(
                         }
                     )
                     bm_tk = 16 if m_g_val <= 16 else (32 if m_g_val <= 32 else 64)
-                    bn_tk = 16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64)
+                    bn_tk = (
+                        (16 if n_g_val <= 16 else (32 if n_g_val <= 32 else 64))
+                        if use_wmma_dk
+                        else 64
+                    )
+                    gx_tk = (n_g_val + bn_tk - 1) // bn_tk
+                    gy_tk = (m_g_val + bm_tk - 1) // bm_tk
+                    gxy_tk = max(1, gx_tk * gy_tk)
                     if use_wmma_dk:
                         ctx.uses_dynk_gemm_tn_wmma = True
                     else:
@@ -901,17 +996,17 @@ def emit_dynk_gemm_branch(
                     )
                     el_tk = m_g_val * n_g_val
                     sk_mult_tk, kc_tk = _dynk_splitk_params(
-                        el_tk, gxy_v=1, wmma_v=use_wmma_dk
+                        el_tk, gxy_v=gxy_tk, wmma_v=use_wmma_dk
                     )
                     gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{
-      const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count));
+      const int max_sk = std::max(1, ({sk_mult_tk} * ctx->sm_count) / {gxy_tk});
       const int64_t k_cta = {kc_tk};
       int split_k = static_cast<int>((K_g64 + k_cta - 1LL) / k_cta);
       if (split_k < 1) split_k = 1;
       if (split_k > max_sk) split_k = max_sk;
-{zero_before_split}      dim3 grid_dk(1u, 1u, static_cast<unsigned int>(split_k));
+{zero_before_split}      dim3 grid_dk({gx_tk}u, {gy_tk}u, static_cast<unsigned int>(split_k));
       {pro_kname}<<<grid_dk, 256, 0, stream>>>(
           K_g64, {alpha_val:.9e}f, {other_ptr_dk}, {c_ptr}, split_k, {wd_expr},
           ctx->static_arena, ctx->dynamic_arena{pro_sl_args}{pro_sym_args});
@@ -940,7 +1035,7 @@ def emit_dynk_gemm_branch(
                     )
                     max_n_nr = 4 if nr_n <= 4 else (8 if nr_n <= 8 else 16)
                     sk_mult_nr = 1 if (m_g_val * n_g_val <= 1024) else 2
-                    k_cta_nr = 1024 if (m_g_val * n_g_val <= 64) else 256
+                    k_cta_nr = 256 if (m_g_val * n_g_val <= 64) else 128
                     gemm_stmt = f"""  {{
     const int64_t K_g64 = static_cast<int64_t>({k_host_expr});
     if (K_g64 > 0) {{

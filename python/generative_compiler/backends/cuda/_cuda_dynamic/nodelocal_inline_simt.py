@@ -322,7 +322,9 @@ def match_inline_simt_gemms(
             continue
         if (
             is_dynamic_step[b_step]
-            or b_step in mutable_static_steps
+            or (
+                b_step in mutable_static_steps and plan.steps[b_step].node.op != "input"
+            )
             or b_step not in static_offsets
             or plan.steps[b_step].node.spec.dtype != "float32"
         ):
@@ -336,6 +338,14 @@ def match_inline_simt_gemms(
         if unwrapped is None:
             continue
         a_base, a_col_lo, a_src_w, a_sub_stride = unwrapped
+        # Preserve algebraic `concat @ W` splitting for bare mutable-weight
+        # leaf contractions with no internal consumers to fuse into an epilogue.
+        if (
+            b_step in mutable_static_steps
+            and plan.steps[a_base].node.op == "concat"
+            and not any(g_step in st_c.inputs for st_c in plan.steps[g_step + 1 :])
+        ):
+            continue
         coeff = tuple(int(x) for x in st.node.attrs.get("coefficient", (1, 1)))
         alpha = float(coeff[0]) / float(coeff[1])
         matched[g_step] = InlineSimtGemmSpec(

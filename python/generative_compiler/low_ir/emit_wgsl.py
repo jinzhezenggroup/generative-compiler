@@ -47,6 +47,8 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    VectorLoadUnpack,
+    VectorStore,
     WarpBallot,
     WarpReduce,
     WarpScan,
@@ -266,6 +268,12 @@ def _collect_math_helpers(stmts: typing.Sequence[Stmt]) -> frozenset[str]:
             elif isinstance(st, WarpShuffle):
                 _walk_expr(st.src)
                 _walk_expr(st.lane_or_mask)
+            elif isinstance(st, VectorLoadUnpack):
+                _walk_expr(st.index)
+            elif isinstance(st, VectorStore):
+                _walk_expr(st.index)
+                for v in st.values:
+                    _walk_expr(v)
             elif isinstance(st, AsyncCopy):
                 _walk_expr(st.dst_index)
                 _walk_expr(st.src_index)
@@ -339,6 +347,20 @@ def _emit_stmts(
                 f"{indent}{st.buf}[u32({_emit_expr(st.index, scalar_params, workgroup_size)})] = "
                 f"{_emit_expr(st.value, scalar_params, workgroup_size)};"
             )
+        elif isinstance(st, VectorLoadUnpack):
+            idx_s = _emit_expr(st.index, scalar_params, workgroup_size)
+            wty = _wgsl_type(st.dtype)
+            for lane_i, nm in enumerate(st.dst_names):
+                lane_idx = f"u32(({idx_s}) + {lane_i})" if lane_i else f"u32({idx_s})"
+                out.append(f"{indent}let {nm}: {wty} = {st.buf}[{lane_idx}];")
+        elif isinstance(st, VectorStore):
+            idx_s = _emit_expr(st.index, scalar_params, workgroup_size)
+            for lane_i, val_e in enumerate(st.values):
+                lane_idx = f"u32(({idx_s}) + {lane_i})" if lane_i else f"u32({idx_s})"
+                out.append(
+                    f"{indent}{st.buf}[{lane_idx}] = "
+                    f"{_emit_expr(val_e, scalar_params, workgroup_size)};"
+                )
         elif isinstance(st, AtomicAdd):
             # Core WGSL lacks native float atomicAdd; emit explicit accumulation fallback.
             idx_e = _emit_expr(st.index, scalar_params, workgroup_size)
