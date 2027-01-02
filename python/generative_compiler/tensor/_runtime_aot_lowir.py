@@ -788,14 +788,15 @@ def emit_strided_copy_cuda_kernel(
     for axis in reversed(range(rank)):
         c = b.let(f"_aot_c{axis}", rem % iter_d[axis])
         b.assign(rem, rem // iter_d[axis])
+        off_v = off_vals[axis]
         if (
             dynamic_axis is not None
             and axis == dynamic_axis
             and axis_offset is not None
         ):
             coords[axis] = axis_offset + c
-        elif off_vals[axis] is not None:
-            coords[axis] = off_vals[axis] + c  # type: ignore[operator]
+        elif off_v is not None:
+            coords[axis] = off_v + c
         else:
             coords[axis] = c
     other_idx = _flat_index(coords, other_d)
