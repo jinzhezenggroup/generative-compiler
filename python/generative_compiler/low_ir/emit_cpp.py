@@ -406,7 +406,14 @@ def _emit_stmts(
             )
             out.append(f"{indent}}}")
         elif isinstance(st, IfStmt):
-            out.append(f"{indent}if ({_emit_expr(st.cond, cur_spmd)}) {{")
+            cond_e = _emit_expr(st.cond, cur_spmd)
+            if (
+                isinstance(st.cond, BinaryOp)
+                and cond_e.startswith("(")
+                and cond_e.endswith(")")
+            ):
+                cond_e = cond_e[1:-1]
+            out.append(f"{indent}if ({cond_e}) {{")
             _emit_stmts(
                 st.then_body,
                 indent + "  ",
@@ -427,7 +434,14 @@ def _emit_stmts(
                 )
             out.append(f"{indent}}}")
         elif isinstance(st, WhileLoop):
-            out.append(f"{indent}while ({_emit_expr(st.cond, cur_spmd)}) {{")
+            cond_e = _emit_expr(st.cond, cur_spmd)
+            if (
+                isinstance(st.cond, BinaryOp)
+                and cond_e.startswith("(")
+                and cond_e.endswith(")")
+            ):
+                cond_e = cond_e[1:-1]
+            out.append(f"{indent}while ({cond_e}) {{")
             _emit_stmts(
                 st.body,
                 indent + "  ",
