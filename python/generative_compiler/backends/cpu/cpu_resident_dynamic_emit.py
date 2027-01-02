@@ -1018,6 +1018,7 @@ def emit_cpu_resident_dynamic_source(
             "conv_nd",
             "conv_nd_transpose",
             "external_call",
+            "external_call_out",
         )
     )
     ptr_materialized_inputs = {
@@ -1046,10 +1047,13 @@ def emit_cpu_resident_dynamic_source(
         plan, is_dynamic_step, uniform_constants
     )
 
-    # Assign dynamic slot IDs and compile-time DynSlotSpec descriptors.
+    # Assign dynamic slot IDs and compile-time DynSlotSpec descriptors ordered
+    # by (first_step, step_idx) so prepare_dynamic_arena processes intervals
+    # strictly in chronological start order (preventing aliasing on external_call_out).
     dyn_slot_id: dict[int, int] = {}
     dyn_slot_specs: list[tuple[int, int, int, int]] = []
     full_life = len(plan.steps)
+    dyn_candidates: list[tuple[int, int, int, int, int]] = []
     for i, step in enumerate(plan.steps):
         if step.virtual or not is_dynamic_step[i] or i in uniform_constants:
             continue
@@ -1057,8 +1061,16 @@ def emit_cpu_resident_dynamic_source(
         assert total.sym is not None
         sid = sym_ids[total.sym]
         bytes_per_unit = int(total.factor * step.node.spec.itemsize)
-        first = 0 if step.node.op == "input" else i
-        last = full_life if step.node.op == "input" else int(step.last_use)
+        if step.node.op == "input":
+            first = 0
+        elif step.node.op == "external_call_out":
+            first = int(step.inputs[0])
+        else:
+            first = i
+        last = full_life if step.node.op == "input" else max(first, int(step.last_use))
+        dyn_candidates.append((first, i, sid, bytes_per_unit, last))
+    dyn_candidates.sort(key=lambda item: (item[0], item[1]))
+    for first, i, sid, bytes_per_unit, last in dyn_candidates:
         dyn_slot_id[i] = len(dyn_slot_specs)
         dyn_slot_specs.append((sid, bytes_per_unit, first, last))
 
@@ -1345,12 +1357,17 @@ using namespace generativeqc_tensor_cpu_resident;
     gemm_steps = 0
     ext_symbols: list[str] = []
     ext_sym_ids: dict[str, int] = {}
-    for _st_ext in plan.steps:
+    ext_out_steps_by_parent: dict[int, dict[int, int]] = {}
+    for _st_idx_ext, _st_ext in enumerate(plan.steps):
         if _st_ext.node.op == "external_call":
             _esym = str(_st_ext.node.attrs["symbol"])
             if _esym not in ext_sym_ids:
                 ext_sym_ids[_esym] = len(ext_symbols)
                 ext_symbols.append(_esym)
+        elif _st_ext.node.op == "external_call_out":
+            ext_out_steps_by_parent.setdefault(int(_st_ext.inputs[0]), {})[
+                int(_st_ext.node.attrs["output_index"])
+            ] = _st_idx_ext
 
     for i, step in enumerate(plan.steps):
         node = step.node
@@ -1377,7 +1394,7 @@ using namespace generativeqc_tensor_cpu_resident;
             f"static inline {ty} read_{i}(const DynamicResidentContext* ctx, std::int64_t z, int*) noexcept "
             f"{{ return load_elem<{ty}>({arena_expr}, {off_expr}, static_cast<std::size_t>(z)); }}\n"
         )
-        if node.op in ("input", "constant"):
+        if node.op in ("input", "constant", "external_call_out"):
             continue
 
         total_dim = _sym_product(sym_shapes[i])
@@ -1512,6 +1529,8 @@ using namespace generativeqc_tensor_cpu_resident;
             ext_id = ext_sym_ids[ext_sym_name]
             opaque_bytes = bytes.fromhex(node.attrs["opaque_hex"])
             n_in_ext = len(step.inputs)
+            n_out_ext = int(node.attrs.get("n_outputs", 1))
+            sib_map_ext = ext_out_steps_by_parent.get(i, {})
             in_ptr_exprs: list[str] = []
             in_nb_exprs: list[str] = []
             for ch in step.inputs:
@@ -1524,13 +1543,23 @@ using namespace generativeqc_tensor_cpu_resident;
                 else:
                     ch_spec = plan.steps[ch].node.spec
                     in_nb_exprs.append(f"{int(ch_spec.size * ch_spec.itemsize)}ULL")
-            out_arena, out_off = step_arena_and_offset(i)
-            out_ptr_expr = f"(({out_arena}) ? static_cast<void*>(({out_arena}) + ({out_off})) : nullptr)"
-            out_nb_expr = (
-                f"ctx->dyn_nbytes[{dyn_slot_id[i]}]"
-                if i in dyn_slot_id
-                else f"{int(node.spec.size * node.spec.itemsize)}ULL"
-            )
+            out_ptr_exprs: list[str] = []
+            out_nb_exprs: list[str] = []
+            for out_idx_ext in range(n_out_ext):
+                target_step = i if out_idx_ext == 0 else sib_map_ext.get(out_idx_ext)
+                if target_step is None:
+                    out_ptr_exprs.append("nullptr")
+                    out_nb_exprs.append("0ULL")
+                    continue
+                t_arena, t_off = step_arena_and_offset(target_step)
+                out_ptr_exprs.append(
+                    f"(({t_arena}) ? static_cast<void*>(({t_arena}) + ({t_off})) : nullptr)"
+                )
+                if target_step in dyn_slot_id:
+                    out_nb_exprs.append(f"ctx->dyn_nbytes[{dyn_slot_id[target_step]}]")
+                else:
+                    t_spec = plan.steps[target_step].node.spec
+                    out_nb_exprs.append(f"{int(t_spec.size * t_spec.itemsize)}ULL")
             in_decls = (
                 f"    const void* in_ptrs[{n_in_ext}] = {{{', '.join(in_ptr_exprs)}}};\n"
                 f"    const std::size_t in_nbytes[{n_in_ext}] = {{{', '.join(in_nb_exprs)}}};\n"
@@ -1558,15 +1587,15 @@ using namespace generativeqc_tensor_cpu_resident;
                 "    if (!raw_fn) { *error = -41; return; }\n"
                 "    auto fn = reinterpret_cast<gqc_ext_cpu_fn>(raw_fn);\n"
                 f"{in_decls}"
-                f"    void* out_ptrs[1] = {{{out_ptr_expr}}};\n"
-                f"    const std::size_t out_nbytes[1] = {{{out_nb_expr}}};\n"
+                f"    void* out_ptrs[{n_out_ext}] = {{{', '.join(out_ptr_exprs)}}};\n"
+                f"    const std::size_t out_nbytes[{n_out_ext}] = {{{', '.join(out_nb_exprs)}}};\n"
                 f"{sym_decls}"
                 f"{opaque_decl}"
                 "    const int rc = fn(\n"
                 f"        {n_in_ext},\n"
                 f"        {'in_ptrs' if n_in_ext > 0 else 'nullptr'},\n"
                 f"        {'in_nbytes' if n_in_ext > 0 else 'nullptr'},\n"
-                "        1,\n"
+                f"        {n_out_ext},\n"
                 "        out_ptrs,\n"
                 "        out_nbytes,\n"
                 f"        {len(sym_order)},\n"

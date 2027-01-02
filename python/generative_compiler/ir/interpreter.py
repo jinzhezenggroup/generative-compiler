@@ -72,14 +72,14 @@ def _mixed_einsum(
     return result
 
 
-def _invoke_external_interpreter(
+def _call_external_interpreter_raw(
     fn: typing.Callable[..., typing.Any],
     operands: tuple[np.ndarray, ...],
     opaque: bytes,
     output_shape: tuple[int, ...],
     output_dtype: str,
-) -> np.ndarray:
-    """Invoke a registered Python ``external_call`` interpreter callback."""
+) -> typing.Any:
+    """Invoke a registered Python ``external_call`` callback without dtype coercion."""
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
@@ -96,7 +96,7 @@ def _invoke_external_interpreter(
         kwargs["output_dtype"] = output_dtype
     if has_var_kw or "opaque" in kw_names:
         kwargs["opaque"] = opaque
-        return np.asarray(fn(operands, **kwargs), dtype=np.dtype(output_dtype))
+        return fn(operands, **kwargs)
     pos_count = sum(
         1
         for p in params
@@ -104,13 +104,26 @@ def _invoke_external_interpreter(
         in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     )
     if pos_count >= 4:
-        return np.asarray(
-            fn(operands, opaque, output_shape, output_dtype),
-            dtype=np.dtype(output_dtype),
-        )
+        return fn(operands, opaque, output_shape, output_dtype)
     if pos_count == 1:
-        return np.asarray(fn(operands, **kwargs), dtype=np.dtype(output_dtype))
-    return np.asarray(fn(operands, opaque, **kwargs), dtype=np.dtype(output_dtype))
+        return fn(operands, **kwargs)
+    return fn(operands, opaque, **kwargs)
+
+
+def _invoke_external_interpreter(
+    fn: typing.Callable[..., typing.Any],
+    operands: tuple[np.ndarray, ...],
+    opaque: bytes,
+    output_shape: tuple[int, ...],
+    output_dtype: str,
+) -> np.ndarray:
+    """Invoke a registered Python ``external_call`` interpreter callback."""
+    return np.asarray(
+        _call_external_interpreter_raw(
+            fn, operands, opaque, output_shape, output_dtype
+        ),
+        dtype=np.dtype(output_dtype),
+    )
 
 
 def _evaluate(
@@ -119,6 +132,7 @@ def _evaluate(
     feeds: Mapping,
     accumulation_dtype: str | None = None,
     external_fns: Mapping[str, typing.Callable[..., typing.Any]] | None = None,
+    ext_multi_cache: dict[Node, tuple[typing.Any, ...]] | None = None,
 ) -> np.ndarray:
     a, op = node.attrs, node.op
     accumulation_dtype = (
@@ -657,12 +671,39 @@ def _evaluate(
                 "register via register_external_call_interpreter() or pass external_fns"
             )
         opaque = bytes.fromhex(a["opaque_hex"])
-        return _invoke_external_interpreter(
+        n_out = int(a.get("n_outputs", 1))
+        if n_out == 1:
+            return _invoke_external_interpreter(
+                fn,
+                tuple(operands),
+                opaque,
+                node.spec.shape,
+                node.spec.dtype,
+            )
+        raw = _call_external_interpreter_raw(
             fn,
             tuple(operands),
             opaque,
             node.spec.shape,
             node.spec.dtype,
+        )
+        if not isinstance(raw, (tuple, list)) or len(raw) != n_out:
+            raise ValueError(
+                f"external_call {sym!r} with n_outputs={n_out} must return a "
+                f"sequence of {n_out} arrays"
+            )
+        if ext_multi_cache is not None:
+            ext_multi_cache[node] = tuple(raw)
+        return np.asarray(raw[0], dtype=np.dtype(node.spec.dtype))
+    if op == "external_call_out":
+        parent = node.inputs[0]
+        out_idx = int(a["output_index"])
+        if ext_multi_cache is None or parent not in ext_multi_cache:
+            raise RuntimeError(
+                "external_call_out evaluated without cached parent multi-output tuple"
+            )
+        return np.asarray(
+            ext_multi_cache[parent][out_idx], dtype=np.dtype(node.spec.dtype)
         )
     raise ValueError(f"unsupported interpreter primitive: {op}")
 
@@ -687,6 +728,7 @@ def _run(
     if retained > max_bytes:
         raise ValueError("tensor interpreter logical retained-byte budget exceeded")
     values, snapshots = {}, {}
+    ext_multi_cache: dict[Node, tuple[typing.Any, ...]] = {}
     names = program.debug_names
     precision = (
         {value.name: value for value in describe_precision(program).values}
@@ -707,6 +749,7 @@ def _run(
                             else precision[names[node]].accumulation_dtype
                         ),
                         external_fns=external_fns,
+                        ext_multi_cache=ext_multi_cache,
                     )
                 )
             except (FloatingPointError, OverflowError) as exc:

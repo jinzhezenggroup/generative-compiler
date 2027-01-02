@@ -270,7 +270,7 @@ def _validate_reference_context(
                 "external-mask reference AD requires generic real/Boolean arrays"
             )
         if spec.dtype == "int64":
-            if node.op != "input" and not (
+            if node.op not in ("input", "external_call", "external_call_out") and not (
                 node.op in INT64_VIEWS and node.inputs[0].spec.dtype == "int64"
             ):
                 raise ValueError("int64 TensorIR controls must be read-only inputs")
@@ -1015,6 +1015,16 @@ def _jvp_external_call(
     )
 
 
+def _jvp_external_call_out(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    if tangents[0] is None:
+        return _zeros(node.spec)
+    raise ValueError(
+        f"external_call_out for {node.inputs[0].attrs['symbol']!r} does not define a forward-mode JVP rule"
+    )
+
+
 def _jvp_conv_nd(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
     from ..tensor.conv_codegen import conv_nd_numpy
 
@@ -1082,6 +1092,7 @@ _JVP_RULES = {
     "prng_uniform": _jvp_prng,
     "prng_normal": _jvp_prng,
     "external_call": _jvp_external_call,
+    "external_call_out": _jvp_external_call_out,
     "conv_nd": _jvp_conv_nd,
     "conv_nd_transpose": _jvp_conv_nd_transpose,
     "add": _jvp_add,
@@ -1606,6 +1617,127 @@ def _vjp_prng(node: Node, values: typing.Any, bar: typing.Any) -> list[typing.An
     return [None]
 
 
+def _vjp_external_call_out(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[typing.Any]:
+    # Secondary output cotangents are aggregated on the parent external_call in _vjp_arrays.
+    return [None]
+
+
+def _eval_external_call_vjp_rule_runtime(
+    node: Node,
+    fwd_outputs: tuple[Node | None, ...],
+    values: Mapping[Node, np.ndarray],
+    out_cotangents: tuple[np.ndarray | None, ...],
+) -> list[np.ndarray | None]:
+    """Evaluate a registered TensorIR ``external_call`` VJP rule on concrete NumPy values."""
+    from ..ir.interpreter import execute
+    from ..ir.ir import get_external_call_vjp, input_tensor
+
+    sym = str(node.attrs["symbol"])
+    vjp_rule = get_external_call_vjp(sym)
+    assert vjp_rule is not None
+
+    feeds_sub: dict[str, np.ndarray] = {}
+    primal_placeholders: list[Node] = []
+    for k, inp in enumerate(node.inputs):
+        nm = f"_ext_p_{k}"
+        ph = input_tensor(
+            nm,
+            TensorSpec(
+                inp.spec.indices,
+                dtype=inp.spec.dtype,
+                representation=inp.spec.representation,
+                role="input",
+                differentiable=inp.spec.differentiable,
+            ),
+        )
+        primal_placeholders.append(ph)
+        feeds_sub[nm] = values[inp]
+
+    out_placeholders: list[Node | None] = []
+    missing_secondary = any(
+        o_nd is not None and o_nd not in values for o_nd in fwd_outputs
+    )
+    recomputed_outs: tuple[typing.Any, ...] | None = None
+    if missing_secondary:
+        from ..ir.interpreter import _call_external_interpreter_raw
+        from ..ir.ir import get_external_call_interpreter
+
+        fwd_fn = get_external_call_interpreter(sym)
+        if fwd_fn is not None:
+            raw_fwd = _call_external_interpreter_raw(
+                fwd_fn,
+                tuple(values[inp] for inp in node.inputs),
+                bytes.fromhex(node.attrs["opaque_hex"]),
+                node.spec.shape,
+                node.spec.dtype,
+            )
+            if isinstance(raw_fwd, (tuple, list)):
+                recomputed_outs = tuple(raw_fwd)
+    for j, o_nd in enumerate(fwd_outputs):
+        if o_nd is None:
+            out_placeholders.append(None)
+            continue
+        if o_nd in values:
+            arr_val = values[o_nd]
+        elif recomputed_outs is not None and j < len(recomputed_outs):
+            arr_val = np.asarray(recomputed_outs[j], dtype=np.dtype(o_nd.spec.dtype))
+        else:
+            out_placeholders.append(None)
+            continue
+        nm = f"_ext_o_{j}"
+        ph = input_tensor(
+            nm,
+            TensorSpec(
+                o_nd.spec.indices,
+                dtype=o_nd.spec.dtype,
+                representation=o_nd.spec.representation,
+                role="input",
+                differentiable=False,
+            ),
+        )
+        out_placeholders.append(ph)
+        feeds_sub[nm] = arr_val
+
+    cot_placeholders: list[Node | None] = []
+    for j, (o_nd, c_arr) in enumerate(zip(fwd_outputs, out_cotangents, strict=True)):
+        if o_nd is None or c_arr is None:
+            cot_placeholders.append(None)
+            continue
+        nm = f"_ext_b_{j}"
+        ph = input_tensor(
+            nm,
+            TensorSpec(
+                o_nd.spec.indices,
+                dtype=o_nd.spec.dtype,
+                representation=o_nd.spec.representation,
+                role="input",
+                differentiable=False,
+            ),
+        )
+        cot_placeholders.append(ph)
+        feeds_sub[nm] = c_arr
+
+    opaque = bytes.fromhex(node.attrs["opaque_hex"])
+    contribs = vjp_rule(
+        tuple(primal_placeholders),
+        tuple(out_placeholders),
+        tuple(cot_placeholders),
+        opaque,
+    )
+    if len(contribs) != len(node.inputs):
+        raise ValueError(
+            f"external_call VJP rule for {sym!r} returned {len(contribs)} "
+            f"contributions, expected {len(node.inputs)}"
+        )
+    out_map = {f"_g_{k}": c for k, c in enumerate(contribs) if c is not None}
+    if not out_map:
+        return [None] * len(node.inputs)
+    sub_res = execute(Program(out_map), feeds_sub).outputs
+    return [sub_res.get(f"_g_{k}") for k in range(len(node.inputs))]
+
+
 def _vjp_external_call(
     node: Node, values: typing.Any, bar: typing.Any
 ) -> list[typing.Any]:
@@ -1805,6 +1937,7 @@ _VJP_RULES = {
     "prng_uniform": _vjp_prng,
     "prng_normal": _vjp_prng,
     "external_call": _vjp_external_call,
+    "external_call_out": _vjp_external_call_out,
     "conv_nd": _vjp_conv_nd,
     "conv_nd_transpose": _vjp_conv_nd_transpose,
     "add": _vjp_add,
@@ -1944,10 +2077,72 @@ def _vjp_arrays(
     }
     for name, cotangent in cotangents.items():
         bars[program.outputs[name]] += cotangent
+    ext_out_siblings: dict[Node, dict[int, Node]] = {}
+    for nd_fwd in program.nodes:
+        if nd_fwd.op == "external_call_out":
+            ext_out_siblings.setdefault(nd_fwd.inputs[0], {})[
+                int(nd_fwd.attrs["output_index"])
+            ] = nd_fwd
+    ext_sec_bars: dict[Node, dict[int, np.ndarray]] = {}
     for node in reversed(live):
         if node.op in ("input", "constant") or node not in relevant:
             continue
         bar = bars[node]
+        if node.op == "external_call_out":
+            if np.any(bar != 0):
+                ext_sec_bars.setdefault(node.inputs[0], {})[
+                    int(node.attrs["output_index"])
+                ] = bar
+            continue
+        if node.op == "external_call":
+            from ..ir.ir import get_external_call_vjp
+
+            sec_bars = ext_sec_bars.get(node, {})
+            has_bar0 = bool(np.any(bar != 0))
+            if not has_bar0 and not sec_bars:
+                continue
+            sym = str(node.attrs["symbol"])
+            n_out = int(node.attrs.get("n_outputs", 1))
+            sibs = ext_out_siblings.get(node, {})
+            fwd_outputs: tuple[Node | None, ...] = (
+                node,
+                *(sibs.get(j) for j in range(1, n_out)),
+            )
+            out_cots: tuple[np.ndarray | None, ...] = (
+                bar if has_bar0 else None,
+                *(sec_bars.get(j) for j in range(1, n_out)),
+            )
+            if get_external_call_vjp(sym) is not None:
+                contributions = _eval_external_call_vjp_rule_runtime(
+                    node, fwd_outputs, values, out_cots
+                )
+            else:
+                if sec_bars:
+                    raise ValueError(
+                        f"external_call {sym!r} received a cotangent on a secondary "
+                        "output without a registered VJP rule"
+                    )
+                operands = [values[operand] for operand in node.inputs]
+                contributions = _vjp_node(
+                    node, operands, bar, tuple(n in relevant for n in node.inputs)
+                )
+            for operand, contribution in zip(node.inputs, contributions, strict=True):
+                if operand not in relevant or contribution is None:
+                    continue
+                contribution_array = np.asarray(contribution)
+                if (
+                    contribution_array.shape != operand.spec.shape
+                    or contribution_array.dtype != np.dtype(operand.spec.dtype)
+                ):
+                    raise ValueError(
+                        f"VJP rule for {node.op} violates its operand contract"
+                    )
+                if not np.isfinite(contribution_array).all():
+                    raise ValueError(
+                        f"non-finite VJP contribution at primitive {node.op}"
+                    )
+                bars[operand] += contribution_array
+            continue
         operands = [values[operand] for operand in node.inputs]
         try:
             with np.errstate(divide="raise", invalid="raise", over="raise"):

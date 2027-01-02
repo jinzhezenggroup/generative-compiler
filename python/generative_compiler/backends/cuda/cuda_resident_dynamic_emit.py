@@ -356,6 +356,7 @@ def emit_cuda_resident_dynamic_source(
             "conv_nd",
             "conv_nd_transpose",
             "external_call",
+            "external_call_out",
         )
     )
     extra_ptr_inputs = {
@@ -582,7 +583,7 @@ def emit_cuda_resident_dynamic_source(
     for i, step in enumerate(plan.steps):
         if step.node.op == "input":
             depends_on_runtime_input[i] = step.node.attrs["name"] not in static_names
-        elif step.node.op == "external_call":
+        elif step.node.op in ("external_call", "external_call_out"):
             depends_on_runtime_input[i] = True
         else:
             depends_on_runtime_input[i] = any(
@@ -1076,6 +1077,10 @@ def emit_cuda_resident_dynamic_source(
         if step.node.op == "input" or i in topo_invariant_steps:
             slot_first[i] = 0
             slot_last[i] = full_life
+        elif step.node.op == "external_call_out":
+            parent_p = int(step.inputs[0])
+            slot_first[i] = parent_p
+            slot_last[i] = max(parent_p, int(step.last_use))
         else:
             slot_first[i] = i
             slot_last[i] = int(step.last_use)
@@ -3096,12 +3101,17 @@ def emit_cuda_resident_dynamic_source(
     )
     ext_symbols: list[str] = []
     ext_sym_ids: dict[str, int] = {}
-    for _st_ext in plan.steps:
+    ext_out_steps_by_parent: dict[int, dict[int, int]] = {}
+    for _st_idx_ext, _st_ext in enumerate(plan.steps):
         if _st_ext.node.op == "external_call":
             _esym = str(_st_ext.node.attrs["symbol"])
             if _esym not in ext_sym_ids:
                 ext_sym_ids[_esym] = len(ext_symbols)
                 ext_symbols.append(_esym)
+        elif _st_ext.node.op == "external_call_out":
+            ext_out_steps_by_parent.setdefault(int(_st_ext.inputs[0]), {})[
+                int(_st_ext.node.attrs["output_index"])
+            ] = _st_idx_ext
     _se_res = emit_plan_steps(
         StepEmitContext(
             _add_eval=_add_eval,
@@ -3245,6 +3255,7 @@ def emit_cuda_resident_dynamic_source(
             uses_simt_fp32_grouped_gemm=uses_simt_fp32_grouped_gemm,
             ext_sym_ids=ext_sym_ids,
             low_ir_kernels=low_ir_kernels,
+            ext_out_steps_by_parent=ext_out_steps_by_parent,
         )
     )
     auto_csr_dst_idx_slot = _se_res.auto_csr_dst_idx_slot

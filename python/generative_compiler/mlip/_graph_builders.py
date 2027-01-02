@@ -1400,6 +1400,7 @@ def build_edge_energy_and_grad_program(
                 for nd in primal_prog.nodes
                 if nd.op == "input" and nd.attrs["name"] in rev_inputs
             },
+            share_nodes=rev_prog.nodes,
         )
         grad_out_name = next(
             gen for gen, orig in reverse.output_map.items() if orig == edge_vec_name

@@ -1395,6 +1395,7 @@ def match_gemm_fusions(ctx: GemmFusionMatchContext) -> GemmFusionMatchResult:
                 "conv_nd",
                 "conv_nd_transpose",
                 "external_call",
+                "external_call_out",
             )
         )
         # Identify wide node-axis tensors (`N`, width >= 64) gathered across a

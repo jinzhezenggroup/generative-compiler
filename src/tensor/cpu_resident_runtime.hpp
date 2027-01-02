@@ -2599,12 +2599,14 @@ inline int prepare_dynamic_arena(DynamicResidentContext* ctx, const std::int32_t
   std::vector<std::size_t> next_offsets;
   std::vector<std::size_t> next_nbytes;
   std::vector<Interval> live;
+  std::vector<std::size_t> slot_order;
 #if defined(__cpp_exceptions)
   try {
     next_extents.assign(extents, extents + n_syms);
     next_offsets.assign(n_slots, 0);
     next_nbytes.assign(n_slots, 0);
     live.reserve(n_slots);
+    slot_order.resize(n_slots);
   } catch (const std::bad_alloc&) {
     return -4;
   }
@@ -2613,10 +2615,16 @@ inline int prepare_dynamic_arena(DynamicResidentContext* ctx, const std::int32_t
   next_offsets.assign(n_slots, 0);
   next_nbytes.assign(n_slots, 0);
   live.reserve(n_slots);
+  slot_order.resize(n_slots);
 #endif
+  for (std::size_t i = 0; i < n_slots; ++i) slot_order[i] = i;
+  std::stable_sort(slot_order.begin(), slot_order.end(), [&](std::size_t a, std::size_t b) {
+    return specs[a].first_step < specs[b].first_step;
+  });
   std::size_t peak = 0;
 
-  for (std::size_t i = 0; i < n_slots; ++i) {
+  for (std::size_t ord = 0; ord < n_slots; ++ord) {
+    const std::size_t i = slot_order[ord];
     const auto& sp = specs[i];
     const std::size_t ext = static_cast<std::size_t>(next_extents[sp.sym_id]);
     if (ext > 0 && sp.bytes_per_unit > (std::numeric_limits<std::size_t>::max() - 16u) / ext) {

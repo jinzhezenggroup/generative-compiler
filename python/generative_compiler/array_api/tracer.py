@@ -2572,6 +2572,87 @@ class ArrayApiTracer:
             tensor_ir.runtime_indexed_select(tbl.node, tuple(pairs), domain_index)
         )
 
+    def external_call(
+        self,
+        symbol: str,
+        inputs: typing.Sequence[object],
+        *,
+        output_shape: typing.Sequence[int] | None = None,
+        output_dtype: object = "float32",
+        output_indices: typing.Sequence[Index] | None = None,
+        output_sym_shape: typing.Sequence[typing.Any] | None = None,
+        opaque: bytes = b"",
+        vjp_symbol: str | typing.Sequence[str] | None = None,
+        vjp_input_indices: typing.Sequence[int] | None = None,
+        name: str | None = None,
+    ) -> SymbolicArray:
+        """Trace a single-output opaque ``external_call`` node into TensorIR."""
+        in_nodes = tuple(self._as_vibe(inp).node for inp in inputs)
+        resolved_indices = (
+            tuple(output_indices)
+            if output_indices is not None
+            else (
+                ns._generic_indices(tuple(int(d) for d in output_shape))
+                if output_shape is not None
+                else None
+            )
+        )
+        return SymbolicArray(
+            tensor_ir.external_call(
+                symbol,
+                in_nodes,
+                output_shape=output_shape,
+                output_dtype=_norm_dtype(output_dtype),
+                output_indices=resolved_indices,
+                output_sym_shape=output_sym_shape,
+                opaque=opaque,
+                vjp_symbol=vjp_symbol,
+                vjp_input_indices=vjp_input_indices,
+                name=name,
+            )
+        )
+
+    def external_call_multi(
+        self,
+        symbol: str,
+        inputs: typing.Sequence[object],
+        *,
+        output_specs: typing.Sequence[tensor_ir.ExternalCallOutputSpec],
+        opaque: bytes = b"",
+        vjp_symbol: str | typing.Sequence[str] | None = None,
+        vjp_input_indices: typing.Sequence[int] | None = None,
+        name: str | None = None,
+    ) -> tuple[SymbolicArray, ...]:
+        """Trace a multi-output opaque ``external_call_multi`` call into TensorIR."""
+        in_nodes = tuple(self._as_vibe(inp).node for inp in inputs)
+        norm_specs = tuple(
+            tensor_ir.ExternalCallOutputSpec(
+                shape=sp.shape,
+                dtype=_norm_dtype(sp.dtype),
+                indices=(
+                    sp.indices
+                    if sp.indices is not None
+                    else (
+                        ns._generic_indices(tuple(int(d) for d in sp.shape))
+                        if sp.shape is not None
+                        else None
+                    )
+                ),
+                sym_shape=sp.sym_shape,
+            )
+            for sp in output_specs
+        )
+        nodes = tensor_ir.external_call_multi(
+            symbol,
+            in_nodes,
+            output_specs=norm_specs,
+            opaque=opaque,
+            vjp_symbol=vjp_symbol,
+            vjp_input_indices=vjp_input_indices,
+            name=name,
+        )
+        return tuple(SymbolicArray(nd) for nd in nodes)
+
     @contextmanager
     def activate(self) -> typing.Generator[ArrayApiTracer, None, None]:
         """Temporarily bind ``__array_namespace__`` and ``device`` on ``SymbolicArray`` during tracing."""

@@ -156,6 +156,7 @@ class StepEmitContext:
     uses_simt_fp32_grouped_gemm: typing.Any
     ext_sym_ids: typing.Any = None
     low_ir_kernels: set[str] = dataclasses.field(default_factory=set)
+    ext_out_steps_by_parent: typing.Any = None
 
 
 @dataclasses.dataclass

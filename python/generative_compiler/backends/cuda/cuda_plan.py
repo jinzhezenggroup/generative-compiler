@@ -822,6 +822,7 @@ def _streaming_reduction_virtuals(
                 "conv_nd",
                 "conv_nd_transpose",
                 "external_call",
+                "external_call_out",
             ):
                 continue
             if not any(index.domain in reduced_domains for index in child.spec.indices):
@@ -1071,6 +1072,7 @@ def plan_cuda(
             "conv_nd",
             "conv_nd_transpose",
             "external_call",
+            "external_call_out",
         )
     )
     pinned = {i for _, i in outputs} | {
@@ -1215,8 +1217,9 @@ def plan_cuda(
                     "runtime_indexed_scatter_add",
                     "runtime_indexed_max",
                     "external_call",
+                    "external_call_out",
                 ) and (
-                    nd_p.op == "external_call"
+                    nd_p.op in ("external_call", "external_call_out")
                     or any(step_syms_p[ch_p] is not None for ch_p in ops_p)
                 ):
                     ph += 1
@@ -1486,12 +1489,17 @@ def plan_cuda(
                     members_s.append(cur_s)
                     chain_last_s = max(chain_last_s, last[cur_s])
                 chain_members_local[idx_s] = members_s
+                first_phase_s = (
+                    int(nodes[idx_s][1][0])
+                    if nodes[idx_s][0].op == "external_call_out"
+                    else idx_s
+                )
                 intervals_local.append(
                     ArenaInterval(
                         key=idx_s,
                         aligned_bytes=sz_s,
-                        first_phase=idx_s,
-                        last_phase=chain_last_s,
+                        first_phase=first_phase_s,
+                        last_phase=max(first_phase_s, chain_last_s),
                     )
                 )
 
