@@ -69,7 +69,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
     is_float_type,
 )
@@ -139,6 +141,7 @@ _METAL_MATH: dict[str, str] = {
     "atan2": "atan2",
     "isfinite": "isfinite",
     "popc": "popcount",
+    "clz": "clz",
     "erf": "_gc_erf",
     "erfc": "_gc_erfc",
 }
@@ -187,6 +190,8 @@ def _expr_uses_erf(expr: Expr) -> bool:
         )
     if isinstance(expr, (Load, VectorLoad)):
         return _expr_uses_erf(expr.index)
+    if isinstance(expr, BitCastOp):
+        return _expr_uses_erf(expr.value)
     return False
 
 
@@ -200,6 +205,18 @@ def _stmts_use_erf(stmts: typing.Sequence[Stmt]) -> bool:
             return True
         if isinstance(st, (Store, AtomicAdd)) and (
             _expr_uses_erf(st.index) or _expr_uses_erf(st.value)
+        ):
+            return True
+        if isinstance(st, AtomicOp) and (
+            _expr_uses_erf(st.index)
+            or _expr_uses_erf(st.value)
+            or (st.compare is not None and _expr_uses_erf(st.compare))
+        ):
+            return True
+        if isinstance(st, (WarpBallot, WarpVote)) and _expr_uses_erf(st.pred):
+            return True
+        if isinstance(st, WarpShuffle) and (
+            _expr_uses_erf(st.src) or _expr_uses_erf(st.lane_or_mask)
         ):
             return True
         if isinstance(st, ForLoop) and (
@@ -308,6 +325,9 @@ def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
     if isinstance(expr, IsNull):
         return f"({expr.buf} == nullptr)"
     if isinstance(expr, MathCall):
+        if expr.fn == "ffs":
+            a0 = _emit_expr(expr.args[0], scalar_params)
+            return f"select(static_cast<int>(ctz(static_cast<uint>({a0}))) + 1, 0, static_cast<uint>({a0}) == 0u)"
         if expr.fn == "expm1":
             a0 = _emit_expr(expr.args[0], scalar_params)
             return f"(exp({a0}) - 1.0f)"
@@ -372,24 +392,51 @@ def _emit_stmts(
             space = "threadgroup" if st.memspace == "shared" else "device"
             mt = _metal_type(st.dtype)
             if st.dtype in ("i32", "u32"):
-                fn_map = {
-                    "add": "atomic_fetch_add_explicit",
-                    "or": "atomic_fetch_or_explicit",
-                    "max": "atomic_fetch_max_explicit",
-                    "min": "atomic_fetch_min_explicit",
-                }
-                call = (
-                    f"{fn_map[st.op]}(({space} atomic<{mt}>*)(&{st.buf}[{idx_e}]), "
-                    f"{val_e}, memory_order_relaxed)"
-                )
-                if st.dst is not None:
-                    out.append(f"{indent}{st.dst} = {call};")
+                if st.op == "cas":
+                    assert st.compare is not None
+                    cmp_e = _emit_expr(st.compare, scalar_params)
+                    out.append(f"{indent}{{")
+                    out.append(f"{indent}  const {mt} _cas_cmp = {cmp_e};")
+                    out.append(f"{indent}  {mt} _cas_exp = _cas_cmp;")
+                    out.append(
+                        f"{indent}  while (!atomic_compare_exchange_weak_explicit("
+                        f"({space} atomic<{mt}>*)(&{st.buf}[{idx_e}]), "
+                        f"&_cas_exp, {val_e}, memory_order_relaxed, memory_order_relaxed) "
+                        f"&& _cas_exp == _cas_cmp) {{}}"
+                    )
+                    if st.dst is not None:
+                        out.append(f"{indent}  {st.dst} = _cas_exp;")
+                    out.append(f"{indent}}}")
                 else:
-                    out.append(f"{indent}(void){call};")
+                    fn_map = {
+                        "add": "atomic_fetch_add_explicit",
+                        "or": "atomic_fetch_or_explicit",
+                        "and": "atomic_fetch_and_explicit",
+                        "max": "atomic_fetch_max_explicit",
+                        "min": "atomic_fetch_min_explicit",
+                        "exch": "atomic_exchange_explicit",
+                    }
+                    call = (
+                        f"{fn_map[st.op]}(({space} atomic<{mt}>*)(&{st.buf}[{idx_e}]), "
+                        f"{val_e}, memory_order_relaxed)"
+                    )
+                    if st.dst is not None:
+                        out.append(f"{indent}{st.dst} = {call};")
+                    else:
+                        out.append(f"{indent}(void){call};")
             else:
                 if st.dst is not None:
                     out.append(f"{indent}{st.dst} = {st.buf}[{idx_e}];")
-                out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
+                if st.op == "exch":
+                    out.append(f"{indent}{st.buf}[{idx_e}] = {val_e};")
+                elif st.op == "cas":
+                    assert st.compare is not None
+                    cmp_e = _emit_expr(st.compare, scalar_params)
+                    out.append(
+                        f"{indent}if ({st.buf}[{idx_e}] == ({cmp_e})) {st.buf}[{idx_e}] = {val_e};"
+                    )
+                else:
+                    out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
         elif isinstance(st, WarpBallot):
             pred_e = _emit_expr(st.pred, scalar_params)
             out.append(
@@ -399,12 +446,59 @@ def _emit_stmts(
             shfl_fn = {
                 "idx": "simd_shuffle",
                 "down": "simd_shuffle_down",
+                "up": "simd_shuffle_up",
                 "xor": "simd_shuffle_xor",
             }[st.op]
             out.append(
                 f"{indent}{st.dst} = {shfl_fn}({_emit_expr(st.src, scalar_params)}, "
                 f"static_cast<ushort>({_emit_expr(st.lane_or_mask, scalar_params)}));"
             )
+        elif isinstance(st, WarpVote):
+            pred_e = _emit_expr(st.pred, scalar_params)
+            if st.width == 32:
+                fn = "simd_any" if st.op == "any" else "simd_all"
+                out.append(f"{indent}{st.dst} = {fn}({pred_e});")
+            else:
+                mask_w = (1 << st.width) - 1
+                sub_e = (
+                    f"((static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot({pred_e}))) >> "
+                    f"((_tid3.x & 31u) & ~({st.width}u - 1u))) & {mask_w}u)"
+                )
+                cmp = "!= 0u" if st.op == "any" else f"== {mask_w}u"
+                out.append(f"{indent}{st.dst} = ({sub_e} {cmp});")
+        elif isinstance(st, WarpScan):
+            if st.width == 32:
+                fn = (
+                    "simd_prefix_inclusive_sum"
+                    if st.op == "inclusive_sum"
+                    else "simd_prefix_exclusive_sum"
+                )
+                out.append(f"{indent}{st.dst} = {fn}({st.src});")
+            else:
+                mt = _metal_type(st.dtype)
+                out.append(f"{indent}{{")
+                out.append(f"{indent}  {mt} _ws_v = {st.src};")
+                out.append(
+                    f"{indent}  const uint _ws_lane = _tid3.x & ({st.width}u - 1u);"
+                )
+                out.append(
+                    f"{indent}  for (uint _ws_off = 1u; _ws_off < {st.width}u; _ws_off <<= 1u) {{"
+                )
+                out.append(
+                    f"{indent}    const {mt} _ws_n = simd_shuffle_up(_ws_v, static_cast<ushort>(_ws_off));"
+                )
+                out.append(f"{indent}    if (_ws_lane >= _ws_off) _ws_v += _ws_n;")
+                out.append(f"{indent}  }}")
+                if st.op == "exclusive_sum":
+                    out.append(
+                        f"{indent}  const {mt} _ws_prev = simd_shuffle_up(_ws_v, static_cast<ushort>(1u));"
+                    )
+                    out.append(
+                        f"{indent}  {st.dst} = (_ws_lane == 0u) ? static_cast<{mt}>(0) : _ws_prev;"
+                    )
+                else:
+                    out.append(f"{indent}  {st.dst} = _ws_v;")
+                out.append(f"{indent}}}")
         elif isinstance(st, BreakStmt):
             out.append(f"{indent}break;")
         elif isinstance(st, ReturnStmt):

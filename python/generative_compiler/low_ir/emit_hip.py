@@ -52,7 +52,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
     is_float_type,
 )
@@ -134,6 +136,8 @@ _HIP_MATH_F32: dict[str, str] = {
     "atan2": "atan2f",
     "isfinite": "isfinite",
     "popc": "__popc",
+    "clz": "__clz",
+    "ffs": "__ffs",
 }
 
 _HIP_MATH_F64: dict[str, str] = {
@@ -160,6 +164,8 @@ _HIP_MATH_F64: dict[str, str] = {
     "atan2": "atan2",
     "isfinite": "isfinite",
     "popc": "__popc",
+    "clz": "__clz",
+    "ffs": "__ffs",
 }
 
 
@@ -247,12 +253,28 @@ def _emit_expr(expr: Expr, wavefront_size: int) -> str:
     if isinstance(expr, BinaryOp):
         lhs = _emit_expr(expr.lhs, wavefront_size)
         rhs = _emit_expr(expr.rhs, wavefront_size)
+        if expr.rounding == "rn" and expr.dtype in ("f32", "f64"):
+            rn_fn = {
+                ("f32", "+"): "__fadd_rn",
+                ("f32", "-"): "__fsub_rn",
+                ("f32", "*"): "__fmul_rn",
+                ("f32", "/"): "__fdiv_rn",
+                ("f64", "+"): "__dadd_rn",
+                ("f64", "-"): "__dsub_rn",
+                ("f64", "*"): "__dmul_rn",
+                ("f64", "/"): "__ddiv_rn",
+            }.get((expr.dtype, expr.op))
+            if rn_fn is not None:
+                return f"{rn_fn}({lhs}, {rhs})"
         return f"(({lhs}) {expr.op} ({rhs}))"
     if isinstance(expr, FmaOp):
         a = _emit_expr(expr.a, wavefront_size)
         b = _emit_expr(expr.b, wavefront_size)
         c = _emit_expr(expr.c, wavefront_size)
-        fn = "fmaf" if expr.dtype == "f32" else "fma"
+        if expr.rounding == "rn":
+            fn = "__fmaf_rn" if expr.dtype == "f32" else "__fma_rn"
+        else:
+            fn = "fmaf" if expr.dtype == "f32" else "fma"
         return f"{fn}({a}, {b}, {c})"
     if isinstance(expr, SelectOp):
         c = _emit_expr(expr.cond, wavefront_size)
@@ -260,7 +282,15 @@ def _emit_expr(expr: Expr, wavefront_size: int) -> str:
         f = _emit_expr(expr.false_val, wavefront_size)
         return f"(({c}) ? ({t}) : ({f}))"
     if isinstance(expr, CastOp):
-        return f"static_cast<{_hip_type(expr.dtype)}>({_emit_expr(expr.value, wavefront_size)})"
+        inner = _emit_expr(expr.value, wavefront_size)
+        if expr.rounding == "rn":
+            if expr.value.dtype == "f64" and expr.dtype == "f32":
+                return f"__double2float_rn({inner})"
+            if expr.value.dtype == "f32" and expr.dtype == "f16":
+                return f"__float2half_rn({inner})"
+            if expr.value.dtype == "f16" and expr.dtype == "f32":
+                return f"__half2float({inner})"
+        return f"static_cast<{_hip_type(expr.dtype)}>({inner})"
     if isinstance(expr, BitCastOp):
         inner = _emit_expr(expr.value, wavefront_size)
         src_dt, dst_dt = expr.value.dtype, expr.dtype
@@ -339,16 +369,22 @@ def _emit_stmts(
                 f"{_emit_expr(st.value, wavefront_size)});"
             )
         elif isinstance(st, AtomicOp):
-            fn_map = {
-                "add": "atomicAdd",
-                "or": "atomicOr",
-                "max": "atomicMax",
-                "min": "atomicMin",
-            }
-            call = (
-                f"{fn_map[st.op]}(&{st.buf}[{_emit_expr(st.index, wavefront_size)}], "
-                f"{_emit_expr(st.value, wavefront_size)})"
-            )
+            idx_e = _emit_expr(st.index, wavefront_size)
+            val_e = _emit_expr(st.value, wavefront_size)
+            if st.op == "cas":
+                assert st.compare is not None
+                cmp_e = _emit_expr(st.compare, wavefront_size)
+                call = f"atomicCAS(&{st.buf}[{idx_e}], {cmp_e}, {val_e})"
+            else:
+                fn_map = {
+                    "add": "atomicAdd",
+                    "or": "atomicOr",
+                    "and": "atomicAnd",
+                    "max": "atomicMax",
+                    "min": "atomicMin",
+                    "exch": "atomicExch",
+                }
+                call = f"{fn_map[st.op]}(&{st.buf}[{idx_e}], {val_e})"
             if st.dst is not None:
                 out.append(f"{indent}{st.dst} = {call};")
             else:
@@ -368,13 +404,52 @@ def _emit_stmts(
                     f"<< ((static_cast<int>(threadIdx.x) & 31) & ~({st.width} - 1)));"
                 )
         elif isinstance(st, WarpShuffle):
-            shfl_fn = {"idx": "__shfl", "down": "__shfl_down", "xor": "__shfl_xor"}[
-                st.op
-            ]
+            shfl_fn = {
+                "idx": "__shfl",
+                "down": "__shfl_down",
+                "up": "__shfl_up",
+                "xor": "__shfl_xor",
+            }[st.op]
             out.append(
                 f"{indent}{st.dst} = {shfl_fn}({_emit_expr(st.src, wavefront_size)}, "
                 f"{_emit_expr(st.lane_or_mask, wavefront_size)}, {st.width});"
             )
+        elif isinstance(st, WarpVote):
+            pred_e = _emit_expr(st.pred, wavefront_size)
+            mask_w = (1 << st.width) - 1
+            sub_e = (
+                f"((__ballot({pred_e}) >> "
+                f"((static_cast<int>(threadIdx.x) & (warpSize - 1)) & ~({st.width} - 1))) & {mask_w}ull)"
+            )
+            if st.op == "any":
+                out.append(f"{indent}{st.dst} = ({sub_e} != 0ull);")
+            else:
+                out.append(f"{indent}{st.dst} = ({sub_e} == {mask_w}ull);")
+        elif isinstance(st, WarpScan):
+            ht = _hip_type(st.dtype)
+            out.append(f"{indent}{{")
+            out.append(f"{indent}  {ht} _ws_v = {st.src};")
+            out.append(
+                f"{indent}  const int _ws_lane = static_cast<int>(threadIdx.x) & ({st.width} - 1);"
+            )
+            out.append(
+                f"{indent}  for (int _ws_off = 1; _ws_off < {st.width}; _ws_off <<= 1) {{"
+            )
+            out.append(
+                f"{indent}    const {ht} _ws_n = __shfl_up(_ws_v, _ws_off, {st.width});"
+            )
+            out.append(f"{indent}    if (_ws_lane >= _ws_off) _ws_v += _ws_n;")
+            out.append(f"{indent}  }}")
+            if st.op == "exclusive_sum":
+                out.append(
+                    f"{indent}  const {ht} _ws_prev = __shfl_up(_ws_v, 1, {st.width});"
+                )
+                out.append(
+                    f"{indent}  {st.dst} = (_ws_lane == 0) ? static_cast<{ht}>(0) : _ws_prev;"
+                )
+            else:
+                out.append(f"{indent}  {st.dst} = _ws_v;")
+            out.append(f"{indent}}}")
         elif isinstance(st, BreakStmt):
             out.append(f"{indent}break;")
         elif isinstance(st, ReturnStmt):
@@ -475,6 +550,7 @@ def emit_hip_kernel(
     *,
     wavefront_size: int = 64,
     emit_launch_wrapper: bool = False,
+    static_linkage: bool = False,
 ) -> str:
     """Emit one ``KernelFunc`` as an AMD HIP ``__global__`` kernel."""
     if wavefront_size not in (32, 64):
@@ -490,8 +566,9 @@ def emit_hip_kernel(
             lb = f"__launch_bounds__({kernel.launch_bounds[0]}) "
         else:
             lb = f"__launch_bounds__({kernel.launch_bounds[0]}, {kernel.launch_bounds[1]}) "
+    linkage = "static " if static_linkage else ""
     params_str = ", ".join(_format_hip_param(p) for p in kernel.params)
-    out.append(f"__global__ {lb}void {kernel.name}({params_str}) {{")
+    out.append(f"{linkage}__global__ {lb}void {kernel.name}({params_str}) {{")
     for sb in kernel.shared_buffers:
         if sb.dynamic:
             out.append(f"  extern __shared__ {_hip_type(sb.dtype)} {sb.name}[];")

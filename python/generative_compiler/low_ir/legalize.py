@@ -77,7 +77,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
     is_float_type,
     map_expr,
@@ -517,10 +519,10 @@ def lower_fp64_to_fp32(kernel: KernelFunc) -> tuple[KernelFunc, int]:
             return UnaryOp(expr.op, expr.operand, "f32")
         if isinstance(expr, BinaryOp) and expr.dtype == "f64":
             demoted += 1
-            return BinaryOp(expr.op, expr.lhs, expr.rhs, "f32")
+            return BinaryOp(expr.op, expr.lhs, expr.rhs, "f32", expr.rounding)
         if isinstance(expr, FmaOp) and expr.dtype == "f64":
             demoted += 1
-            return FmaOp(expr.a, expr.b, expr.c, "f32")
+            return FmaOp(expr.a, expr.b, expr.c, "f32", expr.rounding)
         if isinstance(expr, SelectOp) and expr.dtype == "f64":
             demoted += 1
             return SelectOp(expr.cond, expr.true_val, expr.false_val, "f32")
@@ -529,7 +531,7 @@ def lower_fp64_to_fp32(kernel: KernelFunc) -> tuple[KernelFunc, int]:
             # Collapse now-redundant f32 -> f32 casts after demotion.
             if expr.value.dtype == "f32":
                 return expr.value
-            return CastOp(expr.value, "f32")
+            return CastOp(expr.value, "f32", expr.rounding)
         if isinstance(expr, MathCall) and expr.dtype == "f64":
             demoted += 1
             return MathCall(expr.fn, expr.args, "f32")
@@ -606,11 +608,22 @@ def lower_fp64_to_fp32(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         st.dst,
                         _demote_dtype(st.dtype),
                         st.memspace,
+                        None
+                        if st.compare is None
+                        else map_expr(st.compare, _demote_expr),
                     )
                 )
             elif isinstance(st, WarpBallot):
                 out.append(
                     WarpBallot(st.dst, map_expr(st.pred, _demote_expr), st.width)
+                )
+            elif isinstance(st, WarpVote):
+                out.append(
+                    WarpVote(st.op, st.dst, map_expr(st.pred, _demote_expr), st.width)
+                )
+            elif isinstance(st, WarpScan):
+                out.append(
+                    WarpScan(st.op, st.src, st.dst, st.width, _demote_dtype(st.dtype))
                 )
             elif isinstance(st, WarpShuffle):
                 out.append(
@@ -777,11 +790,21 @@ def _stmts_mention_f64(stmts: tuple[Stmt, ...]) -> bool:
         elif isinstance(st, Assign):
             if _expr_mentions_f64(st.value):
                 return True
-        elif isinstance(st, (Store, AtomicAdd, AtomicOp)):
+        elif isinstance(st, (Store, AtomicAdd)):
             if _expr_mentions_f64(st.index) or _expr_mentions_f64(st.value):
                 return True
-        elif isinstance(st, WarpBallot):
+        elif isinstance(st, AtomicOp):
+            if (
+                _expr_mentions_f64(st.index)
+                or _expr_mentions_f64(st.value)
+                or (st.compare is not None and _expr_mentions_f64(st.compare))
+            ):
+                return True
+        elif isinstance(st, (WarpBallot, WarpVote)):
             if _expr_mentions_f64(st.pred):
+                return True
+        elif isinstance(st, WarpScan):
+            if st.dtype == "f64":
                 return True
         elif isinstance(st, WarpShuffle):
             if (
@@ -862,10 +885,11 @@ def lower_fp64_to_dekker_df64(
 
     # Lower f64 WarpReduces to shared-memory trees before Dekker expansion so
     # reductions accumulate full (hi, lo) pairs rather than single-float shuffles.
+    f64_only: frozenset[ScalarType] = frozenset(("f64",))
     cur_kernel, _ = lower_warp_reduce_to_shared(
         kernel,
         subgroup_size=subgroup_size,
-        only_dtypes=frozenset({"f64"}),
+        only_dtypes=f64_only,
     )
 
     f64_buffers: set[str] = {
@@ -1338,12 +1362,26 @@ def lower_fp64_to_dekker_df64(
                         st.dst,
                         st.dtype,
                         st.memspace,
+                        None
+                        if st.compare is None
+                        else _lower_non_f64_expr(st.compare, out),
                     )
                 )
             elif isinstance(st, WarpBallot):
                 out.append(
                     WarpBallot(st.dst, _lower_non_f64_expr(st.pred, out), st.width)
                 )
+            elif isinstance(st, WarpVote):
+                out.append(
+                    WarpVote(st.op, st.dst, _lower_non_f64_expr(st.pred, out), st.width)
+                )
+            elif isinstance(st, WarpScan):
+                if st.dtype == "f64":
+                    raise LowIrVerificationError(
+                        f"kernel {cur_kernel.name!r}: f64 WarpScan is unsupported "
+                        "under fp64_policy='dekker_df64'"
+                    )
+                out.append(st)
             elif isinstance(st, WarpShuffle):
                 if st.dtype == "f64" or st.src.dtype == "f64":
                     src_hi, src_lo = _lower_f64_expr(st.src, out)
@@ -1528,8 +1566,9 @@ def legalize_kernel_for_capabilities(
     if policy == "demote_f32":
         cur, fp64_cnt = lower_fp64_to_fp32(cur)
     elif policy == "dekker_df64":
+        f64_only: frozenset[ScalarType] = frozenset(("f64",))
         cur, f64_warp_cnt = lower_warp_reduce_to_shared(
-            cur, caps.subgroup_size, only_dtypes=frozenset({"f64"})
+            cur, caps.subgroup_size, only_dtypes=f64_only
         )
         warp_cnt += f64_warp_cnt
         cur, dekker_cnt = lower_fp64_to_dekker_df64(

@@ -46,7 +46,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
     expr_free_vars,
     expr_read_buffers,
@@ -166,15 +168,28 @@ def simplify_expr(expr: Expr, *, enable_fma: bool = True) -> Expr:
                     return Const(bool(lhs.value) or bool(rhs.value), "bool")
 
             # Algebraic identities (exact for ints and standard IEEE-safe units).
+            # Never fold or FMA-contract strict IEEE-754 rounded (``rn``) ops.
+            if e.rounding == "rn":
+                return e
             if op == "+":
                 if _const_is_zero(rhs):
                     return lhs
                 if _const_is_zero(lhs):
                     return rhs
                 if enable_fma and dt in ("f32", "f64"):
-                    if isinstance(lhs, BinaryOp) and lhs.op == "*" and lhs.dtype == dt:
+                    if (
+                        isinstance(lhs, BinaryOp)
+                        and lhs.op == "*"
+                        and lhs.dtype == dt
+                        and lhs.rounding == "default"
+                    ):
                         return FmaOp(lhs.lhs, lhs.rhs, rhs, dt)
-                    if isinstance(rhs, BinaryOp) and rhs.op == "*" and rhs.dtype == dt:
+                    if (
+                        isinstance(rhs, BinaryOp)
+                        and rhs.op == "*"
+                        and rhs.dtype == dt
+                        and rhs.rounding == "default"
+                    ):
                         return FmaOp(rhs.lhs, rhs.rhs, lhs, dt)
             elif op == "-":
                 if _const_is_zero(rhs):
@@ -266,7 +281,9 @@ def _collect_written_vars_and_bufs(
             elif isinstance(st, AsyncCopy):
                 written_bufs.add(st.dst_shared)
                 has_side_barrier = True
-            elif isinstance(st, (WarpReduce, WarpBallot, WarpShuffle)):
+            elif isinstance(
+                st, (WarpReduce, WarpBallot, WarpShuffle, WarpVote, WarpScan)
+            ):
                 mut_vars.add(st.dst)
                 has_side_barrier = True
             elif isinstance(st, (Barrier, RawStmt, BreakStmt, ReturnStmt)):
@@ -430,6 +447,9 @@ def eliminate_cse(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         st.dst,
                         st.dtype,
                         st.memspace,
+                        None
+                        if st.compare is None
+                        else _subst_var_in_expr(st.compare, subst),
                     )
                 )
             elif isinstance(st, AsyncCopy):
@@ -443,13 +463,20 @@ def eliminate_cse(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         st.num_bytes,
                     )
                 )
-            elif isinstance(st, WarpReduce):
+            elif isinstance(st, (WarpReduce, WarpScan)):
                 _invalidate_var(st.dst)
                 out.append(st)
             elif isinstance(st, WarpBallot):
                 _invalidate_var(st.dst)
                 out.append(
                     WarpBallot(st.dst, _subst_var_in_expr(st.pred, subst), st.width)
+                )
+            elif isinstance(st, WarpVote):
+                _invalidate_var(st.dst)
+                out.append(
+                    WarpVote(
+                        st.op, st.dst, _subst_var_in_expr(st.pred, subst), st.width
+                    )
                 )
             elif isinstance(st, WarpShuffle):
                 _invalidate_var(st.dst)
@@ -581,10 +608,12 @@ def eliminate_dead_code(kernel: KernelFunc) -> tuple[KernelFunc, int]:
             elif isinstance(st, AtomicOp):
                 live.update(expr_free_vars(st.index))
                 live.update(expr_free_vars(st.value))
+                if st.compare is not None:
+                    live.update(expr_free_vars(st.compare))
                 if st.dst is not None:
                     live.add(st.dst)
                 kept_rev.append(st)
-            elif isinstance(st, WarpBallot):
+            elif isinstance(st, (WarpBallot, WarpVote)):
                 live.update(expr_free_vars(st.pred))
                 live.add(st.dst)
                 kept_rev.append(st)
@@ -599,7 +628,7 @@ def eliminate_dead_code(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                 live.update(expr_free_vars(st.dst_index))
                 live.update(expr_free_vars(st.src_index))
                 kept_rev.append(st)
-            elif isinstance(st, WarpReduce):
+            elif isinstance(st, (WarpReduce, WarpScan)):
                 live.add(st.src)
                 live.add(st.dst)
                 kept_rev.append(st)

@@ -50,7 +50,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
     is_float_type,
     kernel_is_spmd,
@@ -211,6 +213,15 @@ def _emit_expr(expr: Expr, spmd: _SpmdEmitCtx | None = None) -> str:
             return (
                 f"static_cast<int32_t>(__builtin_popcount(static_cast<uint32_t>({a0})))"
             )
+        if expr.fn == "clz":
+            a0 = _emit_expr(expr.args[0], spmd)
+            return (
+                f"((static_cast<uint32_t>({a0}) == 0u) ? 32 : "
+                f"static_cast<int32_t>(__builtin_clz(static_cast<uint32_t>({a0}))))"
+            )
+        if expr.fn == "ffs":
+            a0 = _emit_expr(expr.args[0], spmd)
+            return f"static_cast<int32_t>(__builtin_ffs(static_cast<int32_t>({a0})))"
         if expr.fn == "rsqrt":
             one = "1.0f" if expr.dtype == "f32" else "1.0"
             return f"({one} / std::sqrt({_emit_expr(expr.args[0], spmd)}))"
@@ -306,6 +317,16 @@ def _emit_stmts(
                 out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
             elif st.op == "or":
                 out.append(f"{indent}{st.buf}[{idx_e}] |= {val_e};")
+            elif st.op == "and":
+                out.append(f"{indent}{st.buf}[{idx_e}] &= {val_e};")
+            elif st.op == "exch":
+                out.append(f"{indent}{st.buf}[{idx_e}] = {val_e};")
+            elif st.op == "cas":
+                assert st.compare is not None
+                cmp_e = _emit_expr(st.compare, cur_spmd)
+                out.append(
+                    f"{indent}if ({st.buf}[{idx_e}] == ({cmp_e})) {st.buf}[{idx_e}] = ({val_e});"
+                )
             elif st.op == "max":
                 out.append(
                     f"{indent}if (({val_e}) > {st.buf}[{idx_e}]) {st.buf}[{idx_e}] = ({val_e});"
@@ -330,6 +351,30 @@ def _emit_stmts(
                 else st.dst
             )
             out.append(f"{indent}{dst_nm} = {_emit_expr(st.src, cur_spmd)};")
+        elif isinstance(st, WarpVote):
+            dst_nm = (
+                f"{st.dst}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.dst in cur_spmd.privatized)
+                else st.dst
+            )
+            out.append(
+                f"{indent}{dst_nm} = static_cast<bool>({_emit_expr(st.pred, cur_spmd)});"
+            )
+        elif isinstance(st, WarpScan):
+            dst_nm = (
+                f"{st.dst}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.dst in cur_spmd.privatized)
+                else st.dst
+            )
+            src_nm = (
+                f"{st.src}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.src in cur_spmd.privatized)
+                else st.src
+            )
+            if st.op == "exclusive_sum":
+                out.append(f"{indent}{dst_nm} = static_cast<{_cpp_type(st.dtype)}>(0);")
+            else:
+                out.append(f"{indent}{dst_nm} = {src_nm};")
         elif isinstance(st, BreakStmt):
             out.append(f"{indent}break;")
         elif isinstance(st, ReturnStmt):
@@ -408,6 +453,21 @@ def _emit_stmts(
                 out.append(f"{indent}{line}")
 
 
+def _stmts_contain_return(stmts: typing.Sequence[Stmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, ReturnStmt):
+            return True
+        if isinstance(st, ForLoop) and _stmts_contain_return(st.body):
+            return True
+        if isinstance(st, IfStmt) and (
+            _stmts_contain_return(st.then_body) or _stmts_contain_return(st.else_body)
+        ):
+            return True
+        if isinstance(st, WhileLoop) and _stmts_contain_return(st.body):
+            return True
+    return False
+
+
 def _emit_spmd_phase(
     phase_stmts: typing.Sequence[Stmt],
     indent: str,
@@ -421,6 +481,7 @@ def _emit_spmd_phase(
     """Emit a barrier-free SPMD phase as a loop over all simulated CTA threads."""
     if not phase_stmts:
         return
+    has_ret = _stmts_contain_return(phase_stmts)
     out.append(
         f"{indent}for (int _gc_spmd_tid = 0; _gc_spmd_tid < _gc_spmd_nt; ++_gc_spmd_tid) {{"
     )
@@ -432,15 +493,20 @@ def _emit_spmd_phase(
         f"{indent}  const int _gc_spmd_tz = _gc_spmd_tid / (_gc_spmd_wx * _gc_spmd_wy);"
     )
     out.append(f"{indent}  (void)_gc_spmd_tx; (void)_gc_spmd_ty; (void)_gc_spmd_tz;")
+    body_indent = indent + "    " if has_ret else indent + "  "
+    if has_ret:
+        out.append(f"{indent}  [&]() {{")
     _emit_stmts(
         phase_stmts,
-        indent + "  ",
+        body_indent,
         out,
         enable_openmp=enable_openmp,
         in_parallel=in_parallel,
         spmd=_SpmdEmitCtx(privatized=privatized, uniform_eval=False),
         direct_privatized=direct_privatized,
     )
+    if has_ret:
+        out.append(f"{indent}  }}();")
     out.append(f"{indent}}}")
 
 
@@ -566,6 +632,189 @@ def _emit_spmd_block(
             out.append(f"{indent}    }}")
             out.append(f"{indent}  }}")
             out.append(f"{indent}}}")
+        elif isinstance(st, WarpBallot):
+            lane_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=False)
+            dst_arr = st.dst in block_priv
+            out.append(f"{indent}{{")
+            out.append(
+                f"{indent}  for (int _gc_w0 = 0; _gc_w0 < _gc_spmd_nt; _gc_w0 += {st.width}) {{"
+            )
+            out.append(f"{indent}    uint32_t _gc_bm = 0u;")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            out.append(f"{indent}      const int _gc_spmd_tid = _gc_w0 + _gc_ln;")
+            out.append(
+                f"{indent}      const int _gc_spmd_tx = _gc_spmd_tid % _gc_spmd_wx;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_ty = (_gc_spmd_tid / _gc_spmd_wx) % _gc_spmd_wy;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_tz = _gc_spmd_tid / (_gc_spmd_wx * _gc_spmd_wy);"
+            )
+            out.append(
+                f"{indent}      (void)_gc_spmd_tx; (void)_gc_spmd_ty; (void)_gc_spmd_tz;"
+            )
+            out.append(
+                f"{indent}      if ({_emit_expr(st.pred, lane_ctx)}) _gc_bm |= (1u << (_gc_spmd_tid & 31));"
+            )
+            out.append(f"{indent}    }}")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            if dst_arr:
+                out.append(f"{indent}      {st.dst}[_gc_w0 + _gc_ln] = _gc_bm;")
+            else:
+                out.append(
+                    f"{indent}      if (_gc_w0 + _gc_ln == 0) {st.dst} = _gc_bm;"
+                )
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}  }}")
+            out.append(f"{indent}}}")
+        elif isinstance(st, WarpVote):
+            lane_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=False)
+            dst_arr = st.dst in block_priv
+            init_v = "false" if st.op == "any" else "true"
+            out.append(f"{indent}{{")
+            out.append(
+                f"{indent}  for (int _gc_w0 = 0; _gc_w0 < _gc_spmd_nt; _gc_w0 += {st.width}) {{"
+            )
+            out.append(f"{indent}    bool _gc_vr = {init_v};")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            out.append(f"{indent}      const int _gc_spmd_tid = _gc_w0 + _gc_ln;")
+            out.append(
+                f"{indent}      const int _gc_spmd_tx = _gc_spmd_tid % _gc_spmd_wx;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_ty = (_gc_spmd_tid / _gc_spmd_wx) % _gc_spmd_wy;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_tz = _gc_spmd_tid / (_gc_spmd_wx * _gc_spmd_wy);"
+            )
+            out.append(
+                f"{indent}      (void)_gc_spmd_tx; (void)_gc_spmd_ty; (void)_gc_spmd_tz;"
+            )
+            comb = "||" if st.op == "any" else "&&"
+            out.append(
+                f"{indent}      _gc_vr = _gc_vr {comb} static_cast<bool>({_emit_expr(st.pred, lane_ctx)});"
+            )
+            out.append(f"{indent}    }}")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            if dst_arr:
+                out.append(f"{indent}      {st.dst}[_gc_w0 + _gc_ln] = _gc_vr;")
+            else:
+                out.append(
+                    f"{indent}      if (_gc_w0 + _gc_ln == 0) {st.dst} = _gc_vr;"
+                )
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}  }}")
+            out.append(f"{indent}}}")
+        elif isinstance(st, WarpShuffle):
+            lane_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=False)
+            ct = _cpp_type(st.dtype)
+            dst_arr = st.dst in block_priv
+            out.append(f"{indent}{{")
+            out.append(
+                f"{indent}  for (int _gc_w0 = 0; _gc_w0 < _gc_spmd_nt; _gc_w0 += {st.width}) {{"
+            )
+            out.append(f"{indent}    {ct} _gc_sbuf[{st.width}];")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            out.append(f"{indent}      const int _gc_spmd_tid = _gc_w0 + _gc_ln;")
+            out.append(
+                f"{indent}      const int _gc_spmd_tx = _gc_spmd_tid % _gc_spmd_wx;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_ty = (_gc_spmd_tid / _gc_spmd_wx) % _gc_spmd_wy;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_tz = _gc_spmd_tid / (_gc_spmd_wx * _gc_spmd_wy);"
+            )
+            out.append(
+                f"{indent}      (void)_gc_spmd_tx; (void)_gc_spmd_ty; (void)_gc_spmd_tz;"
+            )
+            out.append(
+                f"{indent}      _gc_sbuf[_gc_ln] = {_emit_expr(st.src, lane_ctx)};"
+            )
+            out.append(f"{indent}    }}")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            out.append(f"{indent}      const int _gc_spmd_tid = _gc_w0 + _gc_ln;")
+            out.append(
+                f"{indent}      const int _gc_spmd_tx = _gc_spmd_tid % _gc_spmd_wx;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_ty = (_gc_spmd_tid / _gc_spmd_wx) % _gc_spmd_wy;"
+            )
+            out.append(
+                f"{indent}      const int _gc_spmd_tz = _gc_spmd_tid / (_gc_spmd_wx * _gc_spmd_wy);"
+            )
+            out.append(
+                f"{indent}      (void)_gc_spmd_tx; (void)_gc_spmd_ty; (void)_gc_spmd_tz;"
+            )
+            out.append(
+                f"{indent}      const int _gc_arg = static_cast<int>({_emit_expr(st.lane_or_mask, lane_ctx)});"
+            )
+            if st.op == "idx":
+                src_ln = f"(_gc_arg & ({st.width} - 1))"
+            elif st.op == "down":
+                src_ln = (
+                    f"((_gc_ln + _gc_arg < {st.width}) ? (_gc_ln + _gc_arg) : _gc_ln)"
+                )
+            elif st.op == "up":
+                src_ln = "((_gc_ln >= _gc_arg) ? (_gc_ln - _gc_arg) : _gc_ln)"
+            else:
+                src_ln = f"((_gc_ln ^ _gc_arg) & ({st.width} - 1))"
+            out.append(f"{indent}      const int _gc_sl = {src_ln};")
+            if dst_arr:
+                out.append(f"{indent}      {st.dst}[_gc_spmd_tid] = _gc_sbuf[_gc_sl];")
+            else:
+                out.append(
+                    f"{indent}      if (_gc_spmd_tid == 0) {st.dst} = _gc_sbuf[_gc_sl];"
+                )
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}  }}")
+            out.append(f"{indent}}}")
+        elif isinstance(st, WarpScan):
+            ct = _cpp_type(st.dtype)
+            src_arr = st.src in block_priv
+            dst_arr = st.dst in block_priv
+            out.append(f"{indent}{{")
+            out.append(
+                f"{indent}  for (int _gc_w0 = 0; _gc_w0 < _gc_spmd_nt; _gc_w0 += {st.width}) {{"
+            )
+            out.append(f"{indent}    {ct} _gc_acc = static_cast<{ct}>(0);")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            src_e = f"{st.src}[_gc_w0 + _gc_ln]" if src_arr else st.src
+            out.append(f"{indent}      const {ct} _gc_cur = {src_e};")
+            if st.op == "exclusive_sum":
+                if dst_arr:
+                    out.append(f"{indent}      {st.dst}[_gc_w0 + _gc_ln] = _gc_acc;")
+                else:
+                    out.append(
+                        f"{indent}      if (_gc_w0 + _gc_ln == 0) {st.dst} = _gc_acc;"
+                    )
+                out.append(f"{indent}      _gc_acc += _gc_cur;")
+            else:
+                out.append(f"{indent}      _gc_acc += _gc_cur;")
+                if dst_arr:
+                    out.append(f"{indent}      {st.dst}[_gc_w0 + _gc_ln] = _gc_acc;")
+                else:
+                    out.append(
+                        f"{indent}      if (_gc_w0 + _gc_ln == 0) {st.dst} = _gc_acc;"
+                    )
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}  }}")
+            out.append(f"{indent}}}")
         elif isinstance(st, ForLoop):
             vt = _cpp_type(st.var_dtype)
             out.append(
@@ -653,6 +902,9 @@ def emit_cpp_kernel(
         out.append(
             f"  constexpr int _gc_spmd_wx = {wx}, _gc_spmd_wy = {wy}, "
             f"_gc_spmd_wz = {wz}, _gc_spmd_nt = {nt};"
+        )
+        out.append(
+            "  (void)_gc_spmd_wx; (void)_gc_spmd_wy; (void)_gc_spmd_wz; (void)_gc_spmd_nt;"
         )
         if kernel.grid_dims is not None:
             gx_e, gy_e, gz_e = (_emit_expr(d) for d in kernel.grid_dims)

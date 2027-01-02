@@ -27,8 +27,11 @@ BarrierKind = typing.Literal[
     "block_sync", "warp_sync", "cp_async_commit", "cp_async_wait"
 ]
 WarpReduceOp = typing.Literal["sum", "max", "min"]
-AtomicOpKind = typing.Literal["add", "or", "max", "min"]
-WarpShuffleOp = typing.Literal["idx", "down", "xor"]
+AtomicOpKind = typing.Literal["add", "or", "and", "max", "min", "exch", "cas"]
+WarpShuffleOp = typing.Literal["idx", "down", "up", "xor"]
+WarpVoteOp = typing.Literal["any", "all"]
+WarpScanOp = typing.Literal["inclusive_sum", "exclusive_sum"]
+RoundingMode = typing.Literal["default", "rn"]
 IntrinsicKind = typing.Literal[
     "thread_id", "block_id", "block_dim", "grid_dim", "lane_id", "warp_id", "global_id"
 ]
@@ -167,12 +170,18 @@ class UnaryOp:
 
 @dataclass(frozen=True)
 class BinaryOp:
-    """Binary arithmetic, comparison, logical, or bitwise operation."""
+    """Binary arithmetic, comparison, logical, or bitwise operation.
+
+    Setting ``rounding="rn"`` enforces strict IEEE-754 round-to-nearest-even
+    without FMA contraction (e.g. ``__dadd_rn`` / ``__dmul_rn`` on CUDA/HIP)
+    for error-free transformations and bit-exact reductions.
+    """
 
     op: str
     lhs: Expr
     rhs: Expr
     dtype: ScalarType
+    rounding: RoundingMode = "default"
 
 
 @dataclass(frozen=True)
@@ -183,6 +192,7 @@ class FmaOp:
     b: Expr
     c: Expr
     dtype: ScalarType
+    rounding: RoundingMode = "default"
 
 
 @dataclass(frozen=True)
@@ -201,6 +211,7 @@ class CastOp:
 
     value: Expr
     dtype: ScalarType
+    rounding: RoundingMode = "default"
 
 
 @dataclass(frozen=True)
@@ -331,7 +342,11 @@ class AtomicAdd:
 
 @dataclass(frozen=True)
 class AtomicOp:
-    """General atomic read-modify-write (``add``, ``or``, ``max``, ``min``) with optional old-value capture."""
+    """General atomic read-modify-write (``add``, ``or``, ``and``, ``max``, ``min``, ``exch``, ``cas``).
+
+    When ``op == "cas"``, ``compare`` supplies the expected value for
+    compare-and-swap (``atomicCAS`` / ``atomic_compare_exchange``).
+    """
 
     op: AtomicOpKind
     buf: str
@@ -340,6 +355,7 @@ class AtomicOp:
     dst: str | None = None
     dtype: ScalarType = "i32"
     memspace: MemSpace = "global"
+    compare: Expr | None = None
 
 
 @dataclass(frozen=True)
@@ -405,7 +421,7 @@ class WarpBallot:
 
 @dataclass(frozen=True)
 class WarpShuffle:
-    """Explicit-width subgroup shuffle (``idx``, ``down``, or ``xor``) storing into ``dst``."""
+    """Explicit-width subgroup shuffle (``idx``, ``down``, ``up``, or ``xor``) storing into ``dst``."""
 
     op: WarpShuffleOp
     dst: str
@@ -413,6 +429,27 @@ class WarpShuffle:
     lane_or_mask: Expr
     width: int = 32
     dtype: ScalarType = "f32"
+
+
+@dataclass(frozen=True)
+class WarpVote:
+    """Explicit-width subgroup predicate vote (``any`` or ``all``) storing ``bool`` into ``dst``."""
+
+    op: WarpVoteOp
+    dst: str
+    pred: Expr
+    width: int = 32
+
+
+@dataclass(frozen=True)
+class WarpScan:
+    """Explicit-width subgroup prefix sum (``inclusive_sum`` or ``exclusive_sum``) storing into ``dst``."""
+
+    op: WarpScanOp
+    src: str
+    dst: str
+    width: int = 32
+    dtype: ScalarType = "i32"
 
 
 @dataclass(frozen=True)
@@ -465,6 +502,8 @@ Stmt = (
     | WarpReduce
     | WarpBallot
     | WarpShuffle
+    | WarpVote
+    | WarpScan
     | BreakStmt
     | ReturnStmt
     | AsyncCopy
@@ -611,7 +650,9 @@ def map_expr(expr: Expr, fn: typing.Callable[[Expr], Expr]) -> Expr:
         return fn(rebuilt)
     if isinstance(expr, CastOp):
         new_v = map_expr(expr.value, fn)
-        rebuilt = expr if new_v is expr.value else CastOp(new_v, expr.dtype)
+        rebuilt = (
+            expr if new_v is expr.value else CastOp(new_v, expr.dtype, expr.rounding)
+        )
         return fn(rebuilt)
     if isinstance(expr, BitCastOp):
         new_v = map_expr(expr.value, fn)
@@ -623,7 +664,7 @@ def map_expr(expr: Expr, fn: typing.Callable[[Expr], Expr]) -> Expr:
         rebuilt = (
             expr
             if (new_l is expr.lhs and new_r is expr.rhs)
-            else BinaryOp(expr.op, new_l, new_r, expr.dtype)
+            else BinaryOp(expr.op, new_l, new_r, expr.dtype, expr.rounding)
         )
         return fn(rebuilt)
     if isinstance(expr, FmaOp):
@@ -631,7 +672,7 @@ def map_expr(expr: Expr, fn: typing.Callable[[Expr], Expr]) -> Expr:
         rebuilt = (
             expr
             if (na is expr.a and nb is expr.b and nc is expr.c)
-            else FmaOp(na, nb, nc, expr.dtype)
+            else FmaOp(na, nb, nc, expr.dtype, expr.rounding)
         )
         return fn(rebuilt)
     if isinstance(expr, SelectOp):
@@ -708,6 +749,7 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
             stmt.dst,
             stmt.dtype,
             stmt.memspace,
+            None if stmt.compare is None else map_expr(stmt.compare, fn),
         )
     if isinstance(stmt, WarpBallot):
         return WarpBallot(stmt.dst, map_expr(stmt.pred, fn), stmt.width)
@@ -720,6 +762,10 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
             stmt.width,
             stmt.dtype,
         )
+    if isinstance(stmt, WarpVote):
+        return WarpVote(stmt.op, stmt.dst, map_expr(stmt.pred, fn), stmt.width)
+    if isinstance(stmt, WarpScan):
+        return stmt
     if isinstance(stmt, ForLoop):
         return ForLoop(
             stmt.var,
@@ -757,7 +803,9 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
 
 def stmt_has_sync(stmt: Stmt) -> bool:
     """Return ``True`` if ``stmt`` directly or transitively performs a barrier or subgroup op."""
-    if isinstance(stmt, (Barrier, WarpReduce, WarpBallot, WarpShuffle)):
+    if isinstance(
+        stmt, (Barrier, WarpReduce, WarpBallot, WarpShuffle, WarpVote, WarpScan)
+    ):
         return True
     if isinstance(stmt, ForLoop):
         return any(stmt_has_sync(s) for s in stmt.body)
@@ -778,12 +826,20 @@ def stmt_has_intrinsic(stmt: Stmt) -> bool:
         return stmt.init is not None and expr_has_intrinsic(stmt.init)
     if isinstance(stmt, Assign):
         return expr_has_intrinsic(stmt.value)
-    if isinstance(stmt, (Store, AtomicAdd, AtomicOp)):
+    if isinstance(stmt, (Store, AtomicAdd)):
         return expr_has_intrinsic(stmt.index) or expr_has_intrinsic(stmt.value)
-    if isinstance(stmt, WarpBallot):
+    if isinstance(stmt, AtomicOp):
+        return (
+            expr_has_intrinsic(stmt.index)
+            or expr_has_intrinsic(stmt.value)
+            or (stmt.compare is not None and expr_has_intrinsic(stmt.compare))
+        )
+    if isinstance(stmt, (WarpBallot, WarpVote)):
         return expr_has_intrinsic(stmt.pred)
     if isinstance(stmt, WarpShuffle):
         return expr_has_intrinsic(stmt.src) or expr_has_intrinsic(stmt.lane_or_mask)
+    if isinstance(stmt, WarpScan):
+        return False
     if isinstance(stmt, AsyncCopy):
         return expr_has_intrinsic(stmt.dst_index) or expr_has_intrinsic(stmt.src_index)
     if isinstance(stmt, ForLoop):
