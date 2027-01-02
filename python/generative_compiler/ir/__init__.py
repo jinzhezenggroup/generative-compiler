@@ -14,12 +14,12 @@ from __future__ import annotations
 import importlib
 import typing
 
-from ..tensor.dynamic_symbolic import (
+from .dynamic_symbolic import (
     DynamicAxisSpec,
     SymDim,
     propagate_symbolic_shapes,
 )
-from ..tensor.ir import (
+from .ir import (
     Node,
     PrimitiveContract,
     add,
@@ -91,8 +91,8 @@ from ..tensor.ir import (
     uniform_constant_raw,
     where,
 )
-from ..tensor.program import Program, hash_node, node_hashes, rebuild_program
-from ..tensor.types import (
+from .program import Program, hash_node, node_hashes, rebuild_program
+from .types import (
     MAX_ELEMENTS,
     SPACE_KINDS,
     Index,
@@ -106,12 +106,12 @@ from ..tensor.types import (
 )
 
 if typing.TYPE_CHECKING:
-    from ..tensor.interpreter import Execution, evaluate_nodes, execute
+    from .interpreter import Execution, evaluate_nodes, execute
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "Execution": ("generative_compiler.tensor.interpreter", "Execution"),
-    "evaluate_nodes": ("generative_compiler.tensor.interpreter", "evaluate_nodes"),
-    "execute": ("generative_compiler.tensor.interpreter", "execute"),
+    "Execution": ("generative_compiler.ir.interpreter", "Execution"),
+    "evaluate_nodes": ("generative_compiler.ir.interpreter", "evaluate_nodes"),
+    "execute": ("generative_compiler.ir.interpreter", "execute"),
 }
 
 

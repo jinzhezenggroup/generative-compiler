@@ -56,6 +56,47 @@ def test_layered_packages_preserve_object_identity_with_tensor_compat_layer() ->
     assert gc_backends.webgpu is gc_webgpu
 
 
+def test_canonical_implementations_live_in_layered_packages() -> None:
+    """Canonical classes and functions are owned by layered packages, not tensor/ shims."""
+    assert gc_ir.IndexSpace.__module__ == "generative_compiler.ir.types"
+    assert gc_ir.Node.__module__ == "generative_compiler.ir.ir"
+    assert gc_ir.Program.__module__ == "generative_compiler.ir.program"
+    assert (
+        gc_ir.propagate_symbolic_shapes.__module__
+        == "generative_compiler.ir.dynamic_symbolic"
+    )
+    assert gc_ir.execute.__module__ == "generative_compiler.ir.interpreter"
+
+    assert gc_ad.linearize.__module__ == "generative_compiler.ad.ad_program"
+    assert gc_ad.transpose_program.__module__ == "generative_compiler.ad.ad_program"
+    assert gc_ad.hessian_program.__module__ == "generative_compiler.ad.ad_program"
+    assert (
+        gc_ad.rematerialize_long_lived_dynamic_steps.__module__
+        == "generative_compiler.ad.dynamic_remat"
+    )
+
+    assert gc_opt.optimize.__module__ == "generative_compiler.opt.optimize"
+    assert gc_opt.lower_precision.__module__ == "generative_compiler.opt.precision"
+    assert (
+        gc_opt.plan_materializations.__module__
+        == "generative_compiler.opt.materialization"
+    )
+    assert gc_opt.analyze_complexity.__module__ == "generative_compiler.opt.complexity"
+
+    assert (
+        gc_cpu.CpuResidentBundle.__module__
+        == "generative_compiler.backends.cpu.cpu_resident_emit"
+    )
+    assert (
+        gc_cpu.emit_cpu_resident_dynamic_source.__module__
+        == "generative_compiler.backends.cpu.cpu_resident_dynamic_emit"
+    )
+    assert (
+        gc_webgpu.emit_webgpu_dynamic_bundle.__module__
+        == "generative_compiler.backends.webgpu.webgpu_emit"
+    )
+
+
 def test_end_to_end_compilation_through_layered_packages() -> None:
     """Build -> AD -> Optimize -> Lower (low_ir) -> Emit (CPU/CUDA/WebGPU) via layered APIs."""
     i = gc_ir.Index("i", gc_ir.IndexSpace("N", "batch", 4))

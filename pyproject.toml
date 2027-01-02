@@ -161,6 +161,7 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generative_compiler/__init__.py" = ["TC004"]
 # Compiler pass-name string literals (`pass_name=...`) trigger Bandit's password heuristic.
 "python/generative_compiler/rules.py" = ["S106"]
+"python/generative_compiler/opt/optimize.py" = ["S105"]
 "python/generative_compiler/tensor/optimize.py" = ["S105"]
 # Generated C++ CUDA training ABI bridge template is not SQL.
 "python/generative_compiler/mlip/_train_export_bridge.py" = ["S608"]
@@ -172,6 +173,7 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generative_compiler/mlip/_symbolic_int.py" = ["PLC0414"]
 "python/generative_compiler/mlip/array_api_trace.py" = ["PLC0414"]
 "python/generative_compiler/mlip/cuda_export.py" = ["PLC0414"]
+"python/generative_compiler/backends/cpu/cpu_resident_dynamic_emit.py" = ["PLC0414"]
 "python/generative_compiler/tensor/cpu_resident_dynamic_emit.py" = ["PLC0414"]
 "python/generative_compiler/tensor/cuda_ao_adjoint_tile.py" = ["PLC0414"]
 "python/generative_compiler/tensor/cuda_dag_schedule.py" = ["PLC0414"]
@@ -190,6 +192,9 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generative_compiler/common/array_graph.py" = ["TID251"]
 "python/generative_compiler/common/arrays.py" = ["TID251"]
 "python/generative_compiler/common/spmd_lowering.py" = ["TID251"]
+"python/generative_compiler/ad/autodiff.py" = ["TID251"]
+"python/generative_compiler/ad/implicit_ad.py" = ["TID251"]
+"python/generative_compiler/ir/interpreter.py" = ["TID251"]
 "python/generative_compiler/tensor/autodiff.py" = ["TID251"]
 "python/generative_compiler/tensor/control_flow.py" = ["TID251"]
 "python/generative_compiler/tensor/conv_codegen.py" = ["TID251"]
@@ -220,6 +225,16 @@ include = [
   "python/generative_compiler/rules.py",
   "python/generative_compiler/array_api",
   "python/generative_compiler/common",
+  "python/generative_compiler/ir/types.py",
+  "python/generative_compiler/ir/ir.py",
+  "python/generative_compiler/ir/program.py",
+  "python/generative_compiler/ir/contracts.py",
+  "python/generative_compiler/ir/_index_tables.py",
+  "python/generative_compiler/ir/_gemm_contract.py",
+  "python/generative_compiler/ir/_precision_info.py",
+  "python/generative_compiler/ad/_ad_cleanup.py",
+  "python/generative_compiler/ad/ad_program.py",
+  "python/generative_compiler/opt/optimize.py",
   "python/generative_compiler/tensor/types.py",
   "python/generative_compiler/tensor/ir.py",
   "python/generative_compiler/tensor/program.py",

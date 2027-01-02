@@ -64,6 +64,22 @@ _FRAMEWORKS_AND_DOMAINS = frozenset(
     }
 )
 
+_CUDA_FORBIDDEN = frozenset(
+    {
+        "generative_compiler.backends.cuda",
+        "generative_compiler.low_ir.emit_cuda",
+        "generative_compiler.tensor.cuda_dtype",
+        "generative_compiler.tensor.cuda_emit",
+        "generative_compiler.tensor.cuda_execute",
+        "generative_compiler.tensor.cuda_gemm",
+        "generative_compiler.tensor.cuda_plan",
+        "generative_compiler.tensor.cuda_dag_schedule",
+        "generative_compiler.tensor.cuda_resident_dynamic_emit",
+        "generative_compiler.tensor.cuda_workspace_budget",
+        "generative_compiler.tensor._cuda_dynamic",
+    }
+)
+
 # Strict 7-layer DAG boundary rules for the canonical layered packages:
 #   Layer 0: common
 #   Layer 1: ir
@@ -74,6 +90,7 @@ _FRAMEWORKS_AND_DOMAINS = frozenset(
 #   Layer 6: frontends (array_api, torch_fx, jax_jaxpr, pt2_export, tf_graphdef)
 LAYER_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
     "ir": _FRAMEWORKS_AND_DOMAINS
+    | _CUDA_FORBIDDEN
     | frozenset(
         {
             "generative_compiler.ad",
@@ -81,31 +98,39 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
             "generative_compiler.low_ir",
             "generative_compiler.backends",
             "generative_compiler.tensor.ad_program",
+            "generative_compiler.tensor.autodiff",
+            "generative_compiler.tensor.special_ad",
+            "generative_compiler.tensor.implicit_ad",
+            "generative_compiler.tensor.dynamic_remat",
             "generative_compiler.tensor.optimize",
+            "generative_compiler.tensor.precision",
             "generative_compiler.tensor.dynamic_compile",
             "generative_compiler.tensor.export",
             "generative_compiler.tensor.native_jit",
-            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cpu_resident_emit",
             "generative_compiler.tensor.cpu_resident_dynamic_emit",
             "generative_compiler.tensor.webgpu_emit",
         }
     ),
     "ad": _FRAMEWORKS_AND_DOMAINS
+    | _CUDA_FORBIDDEN
     | frozenset(
         {
             "generative_compiler.opt",
             "generative_compiler.low_ir",
             "generative_compiler.backends",
             "generative_compiler.tensor.optimize",
+            "generative_compiler.tensor.precision",
             "generative_compiler.tensor.dynamic_compile",
             "generative_compiler.tensor.export",
             "generative_compiler.tensor.native_jit",
-            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cpu_resident_emit",
             "generative_compiler.tensor.cpu_resident_dynamic_emit",
             "generative_compiler.tensor.webgpu_emit",
         }
     ),
     "opt": _FRAMEWORKS_AND_DOMAINS
+    | _CUDA_FORBIDDEN
     | frozenset(
         {
             "generative_compiler.low_ir",
@@ -113,7 +138,7 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
             "generative_compiler.tensor.dynamic_compile",
             "generative_compiler.tensor.export",
             "generative_compiler.tensor.native_jit",
-            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cpu_resident_emit",
             "generative_compiler.tensor.cpu_resident_dynamic_emit",
             "generative_compiler.tensor.webgpu_emit",
         }
@@ -124,42 +149,9 @@ LAYER_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
             "generative_compiler.backends",
         }
     ),
-    "backends/cpu": _FRAMEWORKS_AND_DOMAINS
-    | frozenset(
-        {
-            "generative_compiler.backends.cuda",
-            "generative_compiler.low_ir.emit_cuda",
-            "generative_compiler.tensor.cuda_plan",
-            "generative_compiler.tensor.cuda_dag_schedule",
-            "generative_compiler.tensor.cuda_resident_dynamic_emit",
-            "generative_compiler.tensor.cuda_workspace_budget",
-            "generative_compiler.tensor._cuda_dynamic",
-        }
-    ),
-    "backends/wasm": _FRAMEWORKS_AND_DOMAINS
-    | frozenset(
-        {
-            "generative_compiler.backends.cuda",
-            "generative_compiler.low_ir.emit_cuda",
-            "generative_compiler.tensor.cuda_plan",
-            "generative_compiler.tensor.cuda_dag_schedule",
-            "generative_compiler.tensor.cuda_resident_dynamic_emit",
-            "generative_compiler.tensor.cuda_workspace_budget",
-            "generative_compiler.tensor._cuda_dynamic",
-        }
-    ),
-    "backends/webgpu": _FRAMEWORKS_AND_DOMAINS
-    | frozenset(
-        {
-            "generative_compiler.backends.cuda",
-            "generative_compiler.low_ir.emit_cuda",
-            "generative_compiler.tensor.cuda_plan",
-            "generative_compiler.tensor.cuda_dag_schedule",
-            "generative_compiler.tensor.cuda_resident_dynamic_emit",
-            "generative_compiler.tensor.cuda_workspace_budget",
-            "generative_compiler.tensor._cuda_dynamic",
-        }
-    ),
+    "backends/cpu": _FRAMEWORKS_AND_DOMAINS | _CUDA_FORBIDDEN,
+    "backends/wasm": _FRAMEWORKS_AND_DOMAINS | _CUDA_FORBIDDEN,
+    "backends/webgpu": _FRAMEWORKS_AND_DOMAINS | _CUDA_FORBIDDEN,
     "backends/cuda": _FRAMEWORKS_AND_DOMAINS,
 }
 
