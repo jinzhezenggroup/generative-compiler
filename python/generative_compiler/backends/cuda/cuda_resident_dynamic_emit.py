@@ -355,6 +355,7 @@ def emit_cuda_resident_dynamic_source(
             "prng_normal",
             "conv_nd",
             "conv_nd_transpose",
+            "external_call",
         )
     )
     extra_ptr_inputs = {
@@ -581,6 +582,8 @@ def emit_cuda_resident_dynamic_source(
     for i, step in enumerate(plan.steps):
         if step.node.op == "input":
             depends_on_runtime_input[i] = step.node.attrs["name"] not in static_names
+        elif step.node.op == "external_call":
+            depends_on_runtime_input[i] = True
         else:
             depends_on_runtime_input[i] = any(
                 depends_on_runtime_input[ch] for ch in step.inputs
@@ -3085,6 +3088,14 @@ def emit_cuda_resident_dynamic_source(
         use_bf16_gemm=use_bf16_gemm,
         uses_auto_csr=uses_auto_csr,
     )
+    ext_symbols: list[str] = []
+    ext_sym_ids: dict[str, int] = {}
+    for _st_ext in plan.steps:
+        if _st_ext.node.op == "external_call":
+            _esym = str(_st_ext.node.attrs["symbol"])
+            if _esym not in ext_sym_ids:
+                ext_sym_ids[_esym] = len(ext_symbols)
+                ext_symbols.append(_esym)
     _se_res = emit_plan_steps(
         StepEmitContext(
             _add_eval=_add_eval,
@@ -3226,6 +3237,7 @@ def emit_cuda_resident_dynamic_source(
             uses_lowp_bcast_a_gemm=uses_lowp_bcast_a_gemm,
             uses_lowp_bcast_a_tiled_gemm=uses_lowp_bcast_a_tiled_gemm,
             uses_simt_fp32_grouped_gemm=uses_simt_fp32_grouped_gemm,
+            ext_sym_ids=ext_sym_ids,
         )
     )
     auto_csr_dst_idx_slot = _se_res.auto_csr_dst_idx_slot
@@ -3410,6 +3422,7 @@ def emit_cuda_resident_dynamic_source(
             uses_simt_fp32_grouped_gemm=uses_simt_fp32_grouped_gemm,
             weight_entries=weight_entries,
             weight_storage_dtype=weight_storage_dtype,
+            ext_symbols=ext_symbols,
         )
     )
     return cuda_source, manifest

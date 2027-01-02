@@ -51,6 +51,7 @@ def generic_model_exported_symbols(
         f"{prefix}model_slot_bytes",
         f"{prefix}model_run",
         f"{prefix}model_run_bound",
+        f"{prefix}model_register_external_fn",
     ]
     if include_file_io:
         base.extend(
@@ -113,6 +114,7 @@ def _compact_manifest_c_literal(manifest: Mapping[str, typing.Any] | None) -> st
         "symbol_order",
         "trace_extents",
         "static_arena_bytes",
+        "external_call_symbols",
         "dynamic_inputs",
         "outputs",
     ):
@@ -275,6 +277,10 @@ void {prefix}jit_destroy(void* ptr) {{
 
 int {prefix}jit_load_weights(void* ptr, const void* blob, std::size_t nbytes) {{
   return {prefix}model_load_weights(ptr, static_cast<const unsigned char*>(blob), nbytes);
+}}
+
+int {prefix}jit_register_external_fn(void* ptr, const char* symbol, void* fn_ptr) {{
+  return {prefix}model_register_external_fn(ptr, symbol, fn_ptr);
 }}
 
 int {prefix}jit_prepare(void* ptr, const std::int64_t* sym_extents, int n_syms) {{
@@ -1174,6 +1180,17 @@ int {prefix}model_run_bound(
       n_out, out_slots, out_ptrs, out_bytes, out_dev.data(),
       nullptr, 1);
 }}
+
+int {prefix}model_register_external_fn(void* ptr, const char* symbol, void* fn_ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
+  int rc = {prefix}cuda_register_external_fn(h->ctx, symbol, fn_ptr);
+  if (rc == 0) {{
+    h->invalidate_graphs();
+  }}
+  h->last_error = rc;
+  return rc;
+}}
 {jit_aliases}
 }}  // extern "C"
 """
@@ -1647,6 +1664,15 @@ int {prefix}model_run_device(
   }} else {{
     ctx->last_error.clear();
   }}
+  return rc;
+}}
+
+int {prefix}model_register_external_fn(void* ptr, const char* symbol, void* fn_ptr) {{
+  auto* ctx = static_cast<{prefix}universal_model::UniversalContext*>(ptr);
+  if (!ctx || !ctx->cpu_ctx) return -1;
+  const int rc = {cpu_prefix}model_register_external_fn(ctx->cpu_ctx, symbol, fn_ptr);
+  if (rc != 0) ctx->last_error = "CPU model_register_external_fn failed with code " + std::to_string(rc);
+  else ctx->last_error.clear();
   return rc;
 }}
 

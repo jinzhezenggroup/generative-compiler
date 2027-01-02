@@ -1005,6 +1005,16 @@ def _jvp_prng(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarra
     return _zeros(node.spec)
 
 
+def _jvp_external_call(
+    node: Node, values: typing.Any, tangents: typing.Any
+) -> np.ndarray:
+    if not any(t is not None for t in tangents):
+        return _zeros(node.spec)
+    raise ValueError(
+        f"external_call {node.attrs['symbol']!r} does not define a forward-mode JVP rule"
+    )
+
+
 def _jvp_conv_nd(node: Node, values: typing.Any, tangents: typing.Any) -> np.ndarray:
     from ..tensor.conv_codegen import conv_nd_numpy
 
@@ -1071,6 +1081,7 @@ _JVP_RULES = {
     "eigh_vectors": _jvp_eigh_vectors,
     "prng_uniform": _jvp_prng,
     "prng_normal": _jvp_prng,
+    "external_call": _jvp_external_call,
     "conv_nd": _jvp_conv_nd,
     "conv_nd_transpose": _jvp_conv_nd_transpose,
     "add": _jvp_add,
@@ -1595,6 +1606,51 @@ def _vjp_prng(node: Node, values: typing.Any, bar: typing.Any) -> list[typing.An
     return [None]
 
 
+def _vjp_external_call(
+    node: Node, values: typing.Any, bar: typing.Any
+) -> list[typing.Any]:
+    from ..ir.interpreter import _invoke_external_interpreter
+    from ..ir.ir import get_external_call_interpreter
+
+    a = node.attrs
+    vjp_sym = a.get("vjp_symbol")
+    vjp_idxs = a.get("vjp_input_indices")
+    if vjp_idxs is None:
+        vjp_idxs = tuple(
+            i for i, inp in enumerate(node.inputs) if inp.spec.differentiable
+        )
+    if not vjp_idxs:
+        return [None] * len(node.inputs)
+    if vjp_sym is None:
+        raise ValueError(
+            f"external_call {a['symbol']!r} cannot be differentiated without vjp_symbol"
+        )
+    opaque = bytes.fromhex(a["opaque_hex"])
+    operands = (*values, bar)
+    grads: list[typing.Any] = [None] * len(node.inputs)
+    for pos, idx in enumerate(vjp_idxs):
+        if isinstance(vjp_sym, tuple):
+            sym_for_idx = vjp_sym[pos]
+        elif len(vjp_idxs) == 1:
+            sym_for_idx = vjp_sym
+        else:
+            sym_for_idx = f"{vjp_sym}_arg{idx}"
+        fn = get_external_call_interpreter(sym_for_idx)
+        if fn is None:
+            raise KeyError(
+                f"unregistered external_call VJP interpreter symbol {sym_for_idx!r}"
+            )
+        inp = node.inputs[idx]
+        grads[idx] = _invoke_external_interpreter(
+            fn,
+            operands,
+            opaque,
+            inp.spec.shape,
+            inp.spec.dtype,
+        )
+    return grads
+
+
 def _conv_nd_grad_weight_numpy(
     x: np.ndarray,
     bar_y: np.ndarray,
@@ -1748,6 +1804,7 @@ _VJP_RULES = {
     "eigh_vectors": _vjp_eigh_vectors,
     "prng_uniform": _vjp_prng,
     "prng_normal": _vjp_prng,
+    "external_call": _vjp_external_call,
     "conv_nd": _vjp_conv_nd,
     "conv_nd_transpose": _vjp_conv_nd_transpose,
     "add": _vjp_add,

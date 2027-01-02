@@ -821,6 +821,7 @@ def _streaming_reduction_virtuals(
                 "prng_normal",
                 "conv_nd",
                 "conv_nd_transpose",
+                "external_call",
             ):
                 continue
             if not any(index.domain in reduced_domains for index in child.spec.indices):
@@ -1069,6 +1070,7 @@ def plan_cuda(
             "prng_normal",
             "conv_nd",
             "conv_nd_transpose",
+            "external_call",
         )
     )
     pinned = {i for _, i in outputs} | {
@@ -1212,7 +1214,11 @@ def plan_cuda(
                     "reduce",
                     "runtime_indexed_scatter_add",
                     "runtime_indexed_max",
-                ) and any(step_syms_p[ch_p] is not None for ch_p in ops_p):
+                    "external_call",
+                ) and (
+                    nd_p.op == "external_call"
+                    or any(step_syms_p[ch_p] is not None for ch_p in ops_p)
+                ):
                     ph += 1
                 gen_phases[idx_p] = ph
             donation_phase_by_step = gen_phases

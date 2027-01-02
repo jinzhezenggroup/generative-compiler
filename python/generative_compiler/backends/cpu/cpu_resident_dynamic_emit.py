@@ -1016,6 +1016,7 @@ def emit_cpu_resident_dynamic_source(
             "prng_normal",
             "conv_nd",
             "conv_nd_transpose",
+            "external_call",
         )
     )
     ptr_materialized_inputs = {
@@ -1340,6 +1341,14 @@ using namespace generativeqc_tensor_cpu_resident;
     emitted_steps: list[int] = []
     emitted_calls: list[str] = []
     gemm_steps = 0
+    ext_symbols: list[str] = []
+    ext_sym_ids: dict[str, int] = {}
+    for _st_ext in plan.steps:
+        if _st_ext.node.op == "external_call":
+            _esym = str(_st_ext.node.attrs["symbol"])
+            if _esym not in ext_sym_ids:
+                ext_sym_ids[_esym] = len(ext_symbols)
+                ext_symbols.append(_esym)
 
     for i, step in enumerate(plan.steps):
         node = step.node
@@ -1489,6 +1498,80 @@ using namespace generativeqc_tensor_cpu_resident;
             parts.append(
                 f"static void step_{i}(DynamicResidentContext* ctx, int* /*error*/) noexcept {{\n"
                 f"    {fn_name}<{ty}>({key_ptr}, {out_ptr}, {count_expr}, {ctr}ULL);\n"
+                "}\n"
+            )
+            emitted_steps.append(i)
+            emitted_calls.append(f"step_{i}(ctx, &err); if (err) return err;")
+            continue
+
+        # 1c-ext. Opaque external FFI call (external_call)
+        if node.op == "external_call":
+            ext_sym_name = str(node.attrs["symbol"])
+            ext_id = ext_sym_ids[ext_sym_name]
+            opaque_bytes = bytes.fromhex(node.attrs["opaque_hex"])
+            n_in_ext = len(step.inputs)
+            in_ptr_exprs: list[str] = []
+            in_nb_exprs: list[str] = []
+            for ch in step.inputs:
+                ch_arena, ch_off = step_arena_and_offset(ch)
+                in_ptr_exprs.append(
+                    f"(({ch_arena}) ? static_cast<const void*>(({ch_arena}) + ({ch_off})) : nullptr)"
+                )
+                if ch in dyn_slot_id:
+                    in_nb_exprs.append(f"ctx->dyn_nbytes[{dyn_slot_id[ch]}]")
+                else:
+                    ch_spec = plan.steps[ch].node.spec
+                    in_nb_exprs.append(f"{int(ch_spec.size * ch_spec.itemsize)}ULL")
+            out_arena, out_off = step_arena_and_offset(i)
+            out_ptr_expr = f"(({out_arena}) ? static_cast<void*>(({out_arena}) + ({out_off})) : nullptr)"
+            out_nb_expr = (
+                f"ctx->dyn_nbytes[{dyn_slot_id[i]}]"
+                if i in dyn_slot_id
+                else f"{int(node.spec.size * node.spec.itemsize)}ULL"
+            )
+            in_decls = (
+                f"    const void* in_ptrs[{n_in_ext}] = {{{', '.join(in_ptr_exprs)}}};\n"
+                f"    const std::size_t in_nbytes[{n_in_ext}] = {{{', '.join(in_nb_exprs)}}};\n"
+                if n_in_ext > 0
+                else ""
+            )
+            sym_decls = (
+                f"    std::int64_t ext_syms[{len(sym_order)}];\n"
+                f"    for (std::size_t sk = 0; sk < {len(sym_order)}ULL; ++sk) {{\n"
+                "        ext_syms[sk] = static_cast<std::int64_t>(ctx->sym_extents[sk]);\n"
+                "    }\n"
+                if sym_order
+                else ""
+            )
+            opaque_decl = (
+                f"    static const std::uint8_t kOpaque[{len(opaque_bytes)}] = {{"
+                + ", ".join(str(b) for b in opaque_bytes)
+                + "};\n"
+                if opaque_bytes
+                else ""
+            )
+            parts.append(
+                f"static void step_{i}(DynamicResidentContext* ctx, int* error) noexcept {{\n"
+                f"    void* raw_fn = ctx->ext_fn_ptrs[{ext_id}ULL];\n"
+                "    if (!raw_fn) { *error = -41; return; }\n"
+                "    auto fn = reinterpret_cast<gqc_ext_cpu_fn>(raw_fn);\n"
+                f"{in_decls}"
+                f"    void* out_ptrs[1] = {{{out_ptr_expr}}};\n"
+                f"    const std::size_t out_nbytes[1] = {{{out_nb_expr}}};\n"
+                f"{sym_decls}"
+                f"{opaque_decl}"
+                "    const int rc = fn(\n"
+                f"        {n_in_ext},\n"
+                f"        {'in_ptrs' if n_in_ext > 0 else 'nullptr'},\n"
+                f"        {'in_nbytes' if n_in_ext > 0 else 'nullptr'},\n"
+                "        1,\n"
+                "        out_ptrs,\n"
+                "        out_nbytes,\n"
+                f"        {len(sym_order)},\n"
+                f"        {'ext_syms' if sym_order else 'nullptr'},\n"
+                f"        {'kOpaque' if opaque_bytes else 'nullptr'},\n"
+                f"        {len(opaque_bytes)}ULL);\n"
+                "    if (rc != 0) { *error = rc; }\n"
                 "}\n"
             )
             emitted_steps.append(i)
@@ -1919,6 +2002,15 @@ static inline void dyn_tiled_transpose_2d(
     )
     step_calls = "\n    ".join(emitted_calls)
     needs_blob = bool(all_copies) or (use_shared_weights and blob_cursor > 0)
+    ext_fn_sym_rows = ",\n    ".join(
+        '"'
+        + s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        + '"'
+        for s in ext_symbols
+    )
 
     parts.append(
         f"""
@@ -1936,6 +2028,7 @@ static constexpr std::size_t kInlineStaticCopyCount = {len(inline_static_entries
 static constexpr std::size_t kNumSyms = {len(sym_order)}ULL;
 static constexpr std::size_t kNumDynSlots = {len(dyn_slot_specs)}ULL;
 static constexpr std::size_t kNumPublicSlots = {len(public_slots)}ULL;
+static constexpr std::size_t kNumExtFns = {len(ext_symbols)}ULL;
 
 {inline_blob_decl}
 static const BlobCopyEx kInlineStaticCopies[{max(1, len(inline_static_entries))}] = {{
@@ -1949,6 +2042,9 @@ static const DynSlotSpec kDynSlotSpecs[{max(1, len(dyn_slot_specs))}] = {{
 }};
 static const PublicSlotDesc kPublicSlots[{max(1, len(public_slots))}] = {{
     {pub_slot_rows if pub_slot_rows else "{false, 0ULL, 0ULL, false}"}
+}};
+static const char* const kExtFnSymbols[{max(1, len(ext_symbols))}] = {{
+    {ext_fn_sym_rows if ext_fn_sym_rows else "nullptr"}
 }};
 
 static int run_plan(DynamicResidentContext* ctx) noexcept {{
@@ -1965,7 +2061,7 @@ extern "C" {{
 
 void* {prefix}model_create() {{
     auto* ctx = new generativeqc_tensor_cpu_resident::DynamicResidentContext(
-        {ns}::kStaticArenaBytes, {ns}::kNumDynSlots, {ns}::kNumSyms, {ns}::kNumPublicSlots);
+        {ns}::kStaticArenaBytes, {ns}::kNumDynSlots, {ns}::kNumSyms, {ns}::kNumPublicSlots, {ns}::kNumExtFns);
     if (ctx->static_arena && {ns}::kInlineStaticCopyCount > 0ULL) {{
         for (std::size_t i = 0; i < {ns}::kInlineStaticCopyCount; ++i) {{
             const auto& c = {ns}::kInlineStaticCopies[i];
@@ -2137,6 +2233,22 @@ int {prefix}model_run_bound(
     return rc;
 }}
 
+int {prefix}model_register_external_fn(void* ptr, const char* symbol, void* fn_ptr) {{
+    if (!ptr || !symbol) return -1;
+    auto* ctx = static_cast<generativeqc_tensor_cpu_resident::DynamicResidentContext*>(ptr);
+    for (std::size_t k = 0; k < {ns}::kNumExtFns; ++k) {{
+        if ({ns}::kExtFnSymbols[k] && std::strcmp({ns}::kExtFnSymbols[k], symbol) == 0) {{
+            ctx->ext_fn_ptrs[k] = fn_ptr;
+            return 0;
+        }}
+    }}
+    return -42;
+}}
+
+int {prefix}jit_register_external_fn(void* ptr, const char* symbol, void* fn_ptr) {{
+    return {prefix}model_register_external_fn(ptr, symbol, fn_ptr);
+}}
+
 }}  // extern "C"
 {extra_cpp}
 """
@@ -2151,6 +2263,7 @@ int {prefix}model_run_bound(
         "num_dynamic_slots": len(dyn_slot_specs),
         "emitted_steps": len(emitted_steps),
         "gemm_steps": gemm_steps,
+        "external_call_symbols": list(ext_symbols),
         "weights_bin": {
             "nbytes": blob_cursor,
             "weight_storage_dtype": weight_storage_dtype,

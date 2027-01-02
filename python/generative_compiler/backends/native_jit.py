@@ -223,6 +223,7 @@ class _CudaVariantRuntime:
         self._last_syms: tuple[int, ...] | None = None
         self._last_budget_cap: int | None = None
         self._last_bucket_hash: int = 0
+        self._registered_external_fns: dict[str, int] = {}
         self._bind_symbols()
 
     def _bind_symbols(self) -> None:
@@ -316,6 +317,16 @@ class _CudaVariantRuntime:
             self._fn_sync = getattr(lib, f"{p}jit_sync")
             self._fn_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             self._fn_sync.restype = ctypes.c_int
+            self._fn_register_external_fn = getattr(
+                lib, f"{p}jit_register_external_fn", None
+            ) or getattr(lib, f"{p}model_register_external_fn", None)
+            if self._fn_register_external_fn is not None:
+                self._fn_register_external_fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_void_p,
+                ]
+                self._fn_register_external_fn.restype = ctypes.c_int
             self._fn_run_bound = getattr(lib, f"{p}jit_run_bound", None)
             if self._fn_run_bound is not None:
                 self._fn_run_bound.argtypes = [
@@ -371,6 +382,32 @@ class _CudaVariantRuntime:
                 raise RuntimeError(
                     f"Failed to initialize empty weights on cuda variant {self.name!r} (rc={rc})"
                 )
+        for ext_sym, ext_ptr in self._registered_external_fns.items():
+            self._apply_external_fn(ext_sym, ext_ptr)
+
+    def _apply_external_fn(self, symbol: str, fn_ptr: int) -> None:
+        if self._fn_register_external_fn is None:
+            raise RuntimeError(
+                f"Compiled CUDA variant {self.name!r} does not export register_external_fn"
+            )
+        rc = int(
+            self._fn_register_external_fn(
+                self._ctx, symbol.encode("utf-8"), ctypes.c_void_p(int(fn_ptr))
+            )
+        )
+        if rc == -42:
+            raise ValueError(
+                f"unknown external_call symbol {symbol!r} in variant {self.name!r}"
+            )
+        if rc != 0:
+            raise RuntimeError(
+                f"register_external_fn({symbol!r}) failed on variant {self.name!r} (rc={rc})"
+            )
+
+    def register_external_fn(self, symbol: str, fn_ptr: int) -> None:
+        self._registered_external_fns[symbol] = int(fn_ptr)
+        if self._ctx is not None:
+            self._apply_external_fn(symbol, fn_ptr)
 
     def release_workspace(self) -> None:
         """Free this variant's dynamic workspace arena and invalidate its cached graphs."""
@@ -810,6 +847,16 @@ class CompiledDynamicProgram:
                 self._fn_run = getattr(lib, f"{p}model_run")
                 self._fn_run.argtypes = [ctypes.c_void_p]
                 self._fn_run.restype = ctypes.c_int
+                self._fn_register_external_fn = getattr(
+                    lib, f"{p}model_register_external_fn", None
+                ) or getattr(lib, f"{p}jit_register_external_fn", None)
+                if self._fn_register_external_fn is not None:
+                    self._fn_register_external_fn.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_char_p,
+                        ctypes.c_void_p,
+                    ]
+                    self._fn_register_external_fn.restype = ctypes.c_int
                 self._fn_run_bound = getattr(lib, f"{p}model_run_bound", None)
                 if self._fn_run_bound is not None:
                     self._fn_run_bound.argtypes = [
@@ -936,6 +983,16 @@ class CompiledDynamicProgram:
                 self._fn_sync = getattr(lib, f"{p}jit_sync")
                 self._fn_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
                 self._fn_sync.restype = ctypes.c_int
+                self._fn_register_external_fn = getattr(
+                    lib, f"{p}jit_register_external_fn", None
+                ) or getattr(lib, f"{p}model_register_external_fn", None)
+                if self._fn_register_external_fn is not None:
+                    self._fn_register_external_fn.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_char_p,
+                        ctypes.c_void_p,
+                    ]
+                    self._fn_register_external_fn.restype = ctypes.c_int
                 self._fn_run_bound = getattr(lib, f"{p}jit_run_bound", None)
                 if self._fn_run_bound is not None:
                     self._fn_run_bound.argtypes = [
@@ -992,6 +1049,48 @@ class CompiledDynamicProgram:
     @property
     def prepared_state(self) -> PreparedDynamicCudaState | None:
         return None if self._selector is None else self._selector.prepared_state
+
+    @property
+    def external_call_symbols(self) -> tuple[str, ...]:
+        """Return the tuple of unique ``external_call`` symbols expected by this binary."""
+        raw = self.manifest.get("external_call_symbols", ())
+        return tuple(str(s) for s in raw)
+
+    def register_external_fn(self, symbol: str, fn_ptr: int) -> None:
+        """Register a native C/CUDA callback pointer for an ``external_call`` symbol.
+
+        Parameters
+        ----------
+        symbol:
+            Exact symbol identifier declared on the TensorIR ``external_call`` node.
+        fn_ptr:
+            Integer function address matching ``gqc_ext_cpu_fn`` (CPU) or
+            ``gqc_ext_cuda_fn`` (CUDA). Passing ``0`` unregisters ``symbol``.
+        """
+        if not isinstance(symbol, str) or not symbol or "\x00" in symbol:
+            raise ValueError("symbol must be a non-empty string without NUL")
+        if type(fn_ptr) is not int or fn_ptr < 0:
+            raise TypeError("fn_ptr must be a non-negative integer address")
+        if self._variant_runtimes is not None:
+            for rt in self._variant_runtimes.values():
+                rt.register_external_fn(symbol, fn_ptr)
+            return
+        if self._ctx is None:
+            raise RuntimeError("CompiledDynamicProgram context is closed")
+        fn = getattr(self, "_fn_register_external_fn", None)
+        if fn is None:
+            raise RuntimeError(
+                f"Compiled {self.backend} library does not export register_external_fn"
+            )
+        rc = int(fn(self._ctx, symbol.encode("utf-8"), ctypes.c_void_p(fn_ptr)))
+        if rc == -42:
+            raise ValueError(
+                f"unknown external_call symbol {symbol!r} in compiled {self.backend} module"
+            )
+        if rc != 0:
+            raise RuntimeError(
+                f"register_external_fn({symbol!r}) failed on {self.backend} (rc={rc})"
+            )
 
     @property
     def last_execution_diagnostics(self) -> PreparedDynamicCudaState | None:

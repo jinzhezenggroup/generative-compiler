@@ -7,6 +7,7 @@ Python object overhead. GPU planning and AD belong to subsequent issues.
 
 from __future__ import annotations
 
+import inspect
 import typing
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from generative_compiler.common.array_execution import current_execution
 
 from ..tensor.scaled_arithmetic import scaled_bilinear_value
 from ._precision_info import describe_precision
+from .ir import get_external_call_interpreter
 from .program import Program
 from .types import checked_size
 
@@ -70,11 +72,53 @@ def _mixed_einsum(
     return result
 
 
+def _invoke_external_interpreter(
+    fn: typing.Callable[..., typing.Any],
+    operands: tuple[np.ndarray, ...],
+    opaque: bytes,
+    output_shape: tuple[int, ...],
+    output_dtype: str,
+) -> np.ndarray:
+    """Invoke a registered Python ``external_call`` interpreter callback."""
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    kw_names = {
+        p.name
+        for p in params
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    kwargs: dict[str, typing.Any] = {}
+    if has_var_kw or "output_shape" in kw_names:
+        kwargs["output_shape"] = output_shape
+    if has_var_kw or "output_dtype" in kw_names:
+        kwargs["output_dtype"] = output_dtype
+    if has_var_kw or "opaque" in kw_names:
+        kwargs["opaque"] = opaque
+        return np.asarray(fn(operands, **kwargs), dtype=np.dtype(output_dtype))
+    pos_count = sum(
+        1
+        for p in params
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    if pos_count >= 4:
+        return np.asarray(
+            fn(operands, opaque, output_shape, output_dtype),
+            dtype=np.dtype(output_dtype),
+        )
+    if pos_count == 1:
+        return np.asarray(fn(operands, **kwargs), dtype=np.dtype(output_dtype))
+    return np.asarray(fn(operands, opaque, **kwargs), dtype=np.dtype(output_dtype))
+
+
 def _evaluate(
     node: Node,
     operands: list[np.ndarray],
     feeds: Mapping,
     accumulation_dtype: str | None = None,
+    external_fns: Mapping[str, typing.Callable[..., typing.Any]] | None = None,
 ) -> np.ndarray:
     a, op = node.attrs, node.op
     accumulation_dtype = (
@@ -600,6 +644,26 @@ def _evaluate(
         for i, axis in enumerate(a["axes"]):
             shape[axis] = value.shape[i]
         return np.broadcast_to(value.transpose(order).reshape(shape), node.spec.shape)
+    if op == "external_call":
+        sym = a["symbol"]
+        fn = (
+            external_fns.get(sym)
+            if external_fns is not None and sym in external_fns
+            else get_external_call_interpreter(sym)
+        )
+        if fn is None:
+            raise KeyError(
+                f"unregistered external_call interpreter symbol {sym!r}; "
+                "register via register_external_call_interpreter() or pass external_fns"
+            )
+        opaque = bytes.fromhex(a["opaque_hex"])
+        return _invoke_external_interpreter(
+            fn,
+            tuple(operands),
+            opaque,
+            node.spec.shape,
+            node.spec.dtype,
+        )
     raise ValueError(f"unsupported interpreter primitive: {op}")
 
 
@@ -609,6 +673,7 @@ def _run(
     *,
     debug: bool,
     max_bytes: int,
+    external_fns: Mapping[str, typing.Callable[..., typing.Any]] | None = None,
 ) -> tuple[dict[Node, np.ndarray], dict[str, np.ndarray], int]:
     """Shared single-pass evaluator used by execution and derivative rules."""
     if not isinstance(program, Program) or not isinstance(feeds, Mapping):
@@ -641,6 +706,7 @@ def _run(
                             if precision is None or names[node] not in precision
                             else precision[names[node]].accumulation_dtype
                         ),
+                        external_fns=external_fns,
                     )
                 )
             except (FloatingPointError, OverflowError) as exc:
@@ -670,6 +736,7 @@ def evaluate_nodes(
     feeds: Mapping,
     *,
     max_bytes: int = 256 * 1024 * 1024,
+    external_fns: Mapping[str, typing.Callable[..., typing.Any]] | None = None,
 ) -> dict[Node, np.ndarray]:
     """Return one read-only primal value per live SSA node.
 
@@ -678,7 +745,13 @@ def evaluate_nodes(
     as immutable and must not retain it after the next evaluation, because
     values may be views into interpreter-owned storage.
     """
-    values, _, _ = _run(program, feeds, debug=False, max_bytes=max_bytes)
+    values, _, _ = _run(
+        program,
+        feeds,
+        debug=False,
+        max_bytes=max_bytes,
+        external_fns=external_fns,
+    )
     return values
 
 
@@ -689,6 +762,7 @@ def execute(
     debug: bool = False,
     max_bytes: int = 256 * 1024 * 1024,
     namespace: typing.Any | None = None,
+    external_fns: Mapping[str, typing.Callable[..., typing.Any]] | None = None,
 ) -> Execution:
     """Evaluate live nodes in order, checking shapes, dtypes, and finiteness.
 
@@ -702,7 +776,7 @@ def execute(
     or interpreter views. Every output/debug entry is an independent snapshot.
     """
     execution = current_execution()
-    if execution is not None and namespace is None:
+    if execution is not None and namespace is None and external_fns is None:
         return execution.tensor(program, feeds, debug=debug, max_bytes=max_bytes)
     if namespace is not None and namespace is not np:
         from ..tensor.namespace_interpreter import execute_namespace
@@ -712,7 +786,13 @@ def execute(
         )
         return Execution(outputs, snapshots, retained, backend)
 
-    values, snapshots, retained = _run(program, feeds, debug=debug, max_bytes=max_bytes)
+    values, snapshots, retained = _run(
+        program,
+        feeds,
+        debug=debug,
+        max_bytes=max_bytes,
+        external_fns=external_fns,
+    )
     return Execution(
         {name: values[node].copy() for name, node in program.outputs.items()},
         snapshots,

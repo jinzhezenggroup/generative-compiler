@@ -25,6 +25,7 @@ from .step_emitters import (
     StepEmitState,
     emit_generic_fallback_step,
     try_emit_batched_gemm,
+    try_emit_external_call_step,
     try_emit_fused_anchor,
     try_emit_gemm_step,
     try_emit_linalg_or_conv_step,
@@ -70,6 +71,8 @@ def emit_plan_steps(ctx: StepEmitContext) -> StepEmitResult:
         if try_emit_gemm_step(state, i, step):
             continue
         if try_emit_linalg_or_conv_step(state, i, step):
+            continue
+        if try_emit_external_call_step(state, i, step):
             continue
         if try_emit_scatter_step(state, i, step):
             continue

@@ -42,6 +42,13 @@
 #include <wasm_simd128.h>
 #endif
 
+extern "C" {
+typedef int (*gqc_ext_cpu_fn)(int n_in, const void* const* in_ptrs, const size_t* in_nbytes,
+                              int n_out, void* const* out_ptrs, const size_t* out_nbytes,
+                              int n_syms, const int64_t* sym_extents, const uint8_t* opaque,
+                              size_t opaque_len);
+}
+
 namespace generativeqc_tensor_cpu_resident {
 
 #ifdef GENERATIVEQC_CPU_RESIDENT_THREADS
@@ -2515,16 +2522,18 @@ struct DynamicResidentContext {
   std::vector<std::size_t> dyn_nbytes;
   std::vector<std::int32_t> sym_extents;
   std::vector<unsigned char*> ext_ptrs;
+  std::vector<void*> ext_fn_ptrs;
   bool weights_loaded = false;
   bool prepared = false;
   int last_error = 0;
 
   DynamicResidentContext(std::size_t static_bytes, std::size_t num_dyn_slots, std::size_t num_syms,
-                         std::size_t num_pub_slots = 0)
+                         std::size_t num_pub_slots = 0, std::size_t num_ext_fns = 0)
       : dyn_offsets(num_dyn_slots, 0),
         dyn_nbytes(num_dyn_slots, 0),
         sym_extents(num_syms, 0),
-        ext_ptrs(num_pub_slots, nullptr) {
+        ext_ptrs(num_pub_slots, nullptr),
+        ext_fn_ptrs(num_ext_fns, nullptr) {
     if (static_bytes > 0) {
       const std::size_t rem = static_bytes % 16u;
       const std::size_t pad = rem == 0u ? 0u : (16u - rem);
