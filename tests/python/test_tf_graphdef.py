@@ -24,6 +24,8 @@ from generative_compiler.tf_graphdef import (
     load_graph_def,
     lower_graphdef_to_tensor_ir,
     parse_graph_def,
+    resolve_reshape_shape,
+    static_int_scalar,
 )
 
 if TYPE_CHECKING:
@@ -643,3 +645,42 @@ def test_import_has_no_tensorflow_or_protobuf_dependency(
     val = decoded.node_map()["a"].attr_tensor("value")
     assert val is not None
     np.testing.assert_allclose(val, np.array([1.0, 2.0], dtype=np.float32))
+
+
+def test_public_shape_helpers_and_select_uniform_int64_fill() -> None:
+    """Verify public static_int_scalar/resolve_reshape_shape and SelectV2 with int64 Fill."""
+    assert static_int_scalar(7) == 7
+    assert static_int_scalar(np.array([[3]], dtype=np.int32)) == 3
+    with pytest.raises(ValueError, match="scalar integer"):
+        static_int_scalar(np.array([1, 2], dtype=np.int32))
+
+    assert resolve_reshape_shape((2, -1, 3), 24) == (2, 4, 3)
+    with pytest.raises(ValueError, match="multiple -1"):
+        resolve_reshape_shape((-1, -1), 6)
+    with pytest.raises(ValueError, match="Cannot reshape"):
+        resolve_reshape_shape((5, -1), 12)
+
+    # SelectV2(t >= 0, t, Fill(Shape(t), 0)) followed by GatherV2 (mirrors TF zeros_like pattern)
+    emb = np.array([[1.5, -0.5], [2.0, 3.0], [-1.0, 4.5]], dtype=np.float64)
+    graph = TfGraphDef(
+        nodes=(
+            _placeholder("t", TfDataType.DT_INT32, (4,)),
+            _const("emb", emb),
+            _const("zero", np.int32(0)),
+            _const("axis0", np.int32(0)),
+            TfNodeDef("shp", "Shape", inputs=("t",)),
+            TfNodeDef("zeros_sym", "Fill", inputs=("shp", "zero")),
+            TfNodeDef("cond", "GreaterEqual", inputs=("t", "zero")),
+            TfNodeDef("safe_t", "SelectV2", inputs=("cond", "t", "zeros_sym")),
+            TfNodeDef("out", "GatherV2", inputs=("emb", "safe_t", "axis0")),
+        )
+    )
+    fn = compile_graphdef_function(
+        graph,
+        {"t": np.array([0, 1, 2, 1], dtype=np.int64)},
+        "out",
+        backend="cpu",
+        default_float_dtype="float64",
+    )
+    t_in = np.array([2, 0, 1, 2], dtype=np.int64)
+    np.testing.assert_allclose(fn(t_in), emb[t_in])

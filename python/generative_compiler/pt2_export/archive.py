@@ -212,30 +212,41 @@ class Pt2Archive:
         return parsed if isinstance(parsed, dict) else None
 
 
-def _find_entry_by_suffix(names: list[str], suffixes: tuple[str, ...]) -> str | None:
+def find_entry_by_suffix(
+    names: typing.Sequence[str], suffixes: str | typing.Sequence[str]
+) -> str | None:
     """Return the shortest ZIP member path matching any of ``suffixes``."""
+    suf_tuple = (suffixes,) if isinstance(suffixes, str) else tuple(suffixes)
     matches = [
-        n for n in names if any(n == suf or n.endswith("/" + suf) for suf in suffixes)
+        n for n in names if any(n == suf or n.endswith("/" + suf) for suf in suf_tuple)
     ]
     if not matches:
         return None
     return min(matches, key=lambda name: len(name))
 
 
+_find_entry_by_suffix = find_entry_by_suffix
+
+
 def _is_strict_int(val: typing.Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def _validate_relative_zip_subpath(path_name: str, *, field_label: str) -> str:
-    """Reject absolute paths, backslashes, and ``..`` traversal in ZIP subpaths."""
+def validate_relative_zip_subpath(
+    path_name: str, *, field_label: str = "archive entry"
+) -> str:
+    """Reject absolute paths, backslashes, NUL bytes, and ``..`` traversal in ZIP subpaths."""
     if not isinstance(path_name, str) or not path_name:
         raise ValueError(f"Invalid empty {field_label}: {path_name!r}")
-    if path_name.startswith("/") or "\\" in path_name:
+    if path_name.startswith("/") or "\\" in path_name or "\x00" in path_name:
         raise ValueError(f"Unsafe {field_label} in PT2 archive: {path_name!r}")
     parts = PurePosixPath(path_name).parts
     if not parts or any(part in ("..", "", "/") for part in parts):
         raise ValueError(f"Unsafe traversal in PT2 {field_label}: {path_name!r}")
     return path_name
+
+
+_validate_relative_zip_subpath = validate_relative_zip_subpath
 
 
 def inspect_pt2_archive(path: str | Path) -> Pt2ArchiveInfo:

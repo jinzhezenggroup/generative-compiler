@@ -385,7 +385,8 @@ def _as_np(val: typing.Any) -> np.ndarray:
     return np.asarray(val)
 
 
-def _static_int(val: typing.Any) -> int:
+def static_int_scalar(val: typing.Any) -> int:
+    """Extract a concrete Python ``int`` from a scalar constant or 1-element array."""
     if _is_symbolic(val):
         raise TypeError(
             f"Expected a static integer value during GraphDef lowering, got symbolic {type(val).__name__}"
@@ -394,6 +395,9 @@ def _static_int(val: typing.Any) -> int:
     if arr.size != 1:
         raise ValueError(f"Expected scalar integer, got shape {arr.shape}")
     return int(arr.reshape(()).item())
+
+
+_static_int = static_int_scalar
 
 
 def _static_int_tuple(val: typing.Any) -> tuple[int, ...]:
@@ -420,7 +424,8 @@ def _normalize_axes(axes: typing.Sequence[int], ndim: int) -> tuple[int, ...]:
     return tuple(_normalize_axis(a, ndim) for a in axes)
 
 
-def _resolve_reshape_shape(target: tuple[int, ...], total_size: int) -> tuple[int, ...]:
+def resolve_reshape_shape(target: tuple[int, ...], total_size: int) -> tuple[int, ...]:
+    """Resolve a TensorFlow ``Reshape`` target shape containing at most one ``-1``."""
     unknown_idx: int | None = None
     known_prod = 1
     out = list(target)
@@ -440,6 +445,9 @@ def _resolve_reshape_shape(target: tuple[int, ...], total_size: int) -> tuple[in
             )
         out[unknown_idx] = total_size // known_prod
     return tuple(out)
+
+
+_resolve_reshape_shape = resolve_reshape_shape
 
 
 def _build_strided_slice_spec(
@@ -1442,11 +1450,13 @@ class TfGraphDefLowerer:
                     cond_s = tr.reshape(
                         cond_s, (cond_s.shape[0],) + (1,) * (len(ref_shape) - 1)
                     )
-                return tr.where(
-                    cond_s,
-                    self._unwrap_int_scalar(invals[1]),
-                    self._unwrap_int_scalar(invals[2]),
-                )
+                x1 = self._unwrap_int_scalar(invals[1], allow_uniform_fill=True)
+                x2 = self._unwrap_int_scalar(invals[2], allow_uniform_fill=True)
+                if isinstance(x1, int) and isinstance(x2, int):
+                    # Preserve symbolic tensor shape when both branches are uniform fills.
+                    x1 = self._unwrap_int_scalar(invals[1])
+                    x2 = self._unwrap_int_scalar(invals[2])
+                return tr.where(cond_s, x1, x2)
             x, y = self._align_binary(invals[1], invals[2])
             if (
                 op == "Select"
@@ -1492,11 +1502,35 @@ class TfGraphDefLowerer:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
-    def _unwrap_int_scalar(self, val: typing.Any) -> typing.Any:
+    def _unwrap_int_scalar(
+        self, val: typing.Any, *, allow_uniform_fill: bool = False
+    ) -> typing.Any:
         if not _is_symbolic(val):
             arr = _as_np(val)
-            if arr.size == 1 and np.issubdtype(arr.dtype, np.integer):
-                return int(arr.reshape(()).item())
+            if np.issubdtype(arr.dtype, np.integer):
+                if arr.size == 1:
+                    return int(arr.reshape(()).item())
+                if allow_uniform_fill and arr.size > 0:
+                    first = int(arr.flat[0])
+                    if bool(np.all(arr == first)):
+                        return first
+            return val
+        if (
+            allow_uniform_fill
+            and isinstance(val, SymbolicArray)
+            and val.dtype == "int64"
+            and val.node.op == "fill"
+        ):
+            raw = dict(val.node.attributes).get("value")
+            if isinstance(raw, (int, np.integer)) and not isinstance(raw, bool):
+                return int(raw)
+            if isinstance(raw, float) and raw.is_integer():
+                return int(raw)
+            if isinstance(raw, str):
+                try:
+                    return int(raw)
+                except ValueError:
+                    pass
         return val
 
     def _int_value_bound(self, val: typing.Any) -> int | None:
