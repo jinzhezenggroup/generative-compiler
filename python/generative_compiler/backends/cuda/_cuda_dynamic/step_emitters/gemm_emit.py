@@ -494,7 +494,7 @@ def try_emit_gemm_step(state: StepEmitState, i: int, step: typing.Any) -> bool:
                             prefer_bm128=(k_g_val >= 64 or n_g_val >= 64),
                         )
                         if (
-                            gemm_precision == "fp32"
+                            gemm_precision in ("fp32", "fp32_native")
                             and not step_is_f64
                             and not trans_a
                             and not is_beta1_gemm
@@ -628,7 +628,7 @@ def try_emit_gemm_step(state: StepEmitState, i: int, step: typing.Any) -> bool:
                         prefer_bm128=(k_g_val >= 64 and n_g_val >= 64),
                     )
                     if (
-                        gemm_precision == "fp32"
+                        gemm_precision in ("fp32", "fp32_native")
                         and not step_is_f64
                         and not trans_a
                         and not is_beta1_gemm

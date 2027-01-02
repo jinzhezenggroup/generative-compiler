@@ -124,6 +124,7 @@ def segment_nodelocal_regions(
     force_materialize_steps = ctx.force_materialize_steps
     fsc_absorbed = ctx.fsc_absorbed
     fsc_regions = ctx.fsc_regions
+    fsc_hbm_keep = frozenset(s for _fscr in fsc_regions for s in _fscr.hbm_output_steps)
     fwd_mlp_match = ctx.fwd_mlp_match
     gemm_precision = ctx.gemm_precision
     gemm_steps = ctx.gemm_steps
@@ -359,6 +360,7 @@ def segment_nodelocal_regions(
                     or (
                         src_id in base_region_absorbed
                         and src_id not in tile_gemm_hbm_keep
+                        and src_id not in fsc_hbm_keep
                     )
                 ):
                     srcs_ok = False
@@ -486,7 +488,7 @@ def segment_nodelocal_regions(
                 index_target_symbols=index_target_symbols,
             )
         elif (
-            gemm_precision == "fp32"
+            gemm_precision in ("fp32", "fp32_native")
             and enable_node_local_fusion
             and inline_simt_budget.supported
         ):

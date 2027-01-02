@@ -1494,9 +1494,12 @@ def _try_emit_warp_2d_matmul(
                     f"  }}"
                 )
         # Resolve compile-time structural zero/one mask for op(A)[M, K] when available.
+        # Support up to 32x32 (e.g., 1+3+5+7+9 = 25 block-diagonal spherical frames)
+        # by decomposing sparse masks into connected row/column components so live
+        # per-lane register arrays stay bounded by the largest component width.
         a_sp_mask: list[list[int]] | None = None
         a_sp_nnz = m_mm * k_nn
-        if a_ch_nn is not None and struct_masks and m_mm <= 16 and 4 <= k_nn <= 28:
+        if a_ch_nn is not None and struct_masks and m_mm <= 32 and 4 <= k_nn <= 32:
             _cand_m = (
                 struct_masks.get(a_raw_nn)
                 if a_raw_nn is not None and a_raw_nn in struct_masks
@@ -1549,66 +1552,122 @@ def _try_emit_warp_2d_matmul(
                 "" if (n_mm % 32 == 0) else f"      if (col < {n_mm}u) {{\n"
             )
             col_guard_close = "" if (n_mm % 32 == 0) else "      }\n"
-            if a_sp_mask is not None and k_nn <= 28:
-                # Sparse compile-time-unrolled Path B: skip all provable structural zeros
-                # and elide multiplications by provable structural ones.
-                b_ld_nn = _mm_load_2d(b_ch_nn, "bk", "col", k_nn, n_mm)
-                if b_ld_nn is not None:
-                    sp_rows: list[str] = []
+            if a_sp_mask is not None and k_nn <= 32:
+                # Sparse compile-time-unrolled Path B: decompose op(A)[M, K] into
+                # connected (rows, cols) blocks so each block loads only its live
+                # B columns into registers (e.g. max 9 floats for 1+3+5+7+9=25),
+                # skipping all provable structural zeros and eliding multiplies by 1.
+                nz_rows_by_col: dict[int, list[int]] = {}
+                nz_cols_by_row: dict[int, list[int]] = {}
+                for am_i in range(m_mm):
+                    for bk_i in range(k_nn):
+                        if int(a_sp_mask[am_i][bk_i]) != _SP_ZERO:
+                            nz_cols_by_row.setdefault(am_i, []).append(bk_i)
+                            nz_rows_by_col.setdefault(bk_i, []).append(am_i)
+                sp_blocks: list[tuple[list[int], list[int]]] = []
+                vis_r: set[int] = set()
+                vis_c: set[int] = set()
+                for am_seed in sorted(nz_cols_by_row):
+                    if am_seed in vis_r:
+                        continue
+                    b_rows: set[int] = set()
+                    b_cols: set[int] = set()
+                    q_r = [am_seed]
+                    vis_r.add(am_seed)
+                    while q_r:
+                        r_cur = q_r.pop()
+                        b_rows.add(r_cur)
+                        for c_cur in nz_cols_by_row.get(r_cur, ()):
+                            if c_cur not in vis_c:
+                                vis_c.add(c_cur)
+                                b_cols.add(c_cur)
+                                for r_nxt in nz_rows_by_col.get(c_cur, ()):
+                                    if r_nxt not in vis_r:
+                                        vis_r.add(r_nxt)
+                                        q_r.append(r_nxt)
+                    sp_blocks.append((sorted(b_rows), sorted(b_cols)))
+                max_sp_blk_cols = max((len(cb) for _, cb in sp_blocks), default=0)
+                if max_sp_blk_cols <= 28:
+                    zero_rows_m = [r for r in range(m_mm) if r not in vis_r]
+                    sp_chunks: list[str] = []
                     ok_sp_emit = True
-                    for am_i in range(m_mm):
-                        nz_terms = [
-                            (bk_i, int(a_sp_mask[am_i][bk_i]))
-                            for bk_i in range(k_nn)
-                            if int(a_sp_mask[am_i][bk_i]) != _SP_ZERO
-                        ]
-                        stores_am = _mm_stores("col", row_expr=f"{am_i}u")
-                        if not nz_terms:
-                            sp_rows.append(
-                                f"        {{ const float val_s = 0.0f; {' '.join(stores_am)} }}"
-                            )
-                            continue
-                        row_stmts: list[str] = []
-                        for t_idx, (bk_i, st_code) in enumerate(nz_terms):
-                            if st_code == _SP_ONE:
-                                if t_idx == 0:
-                                    row_stmts.append(f"float ein_acc = b_col[{bk_i}];")
-                                else:
-                                    row_stmts.append(f"ein_acc += b_col[{bk_i}];")
-                            else:
-                                a_ld_c = (
-                                    _mm_load_2d(
-                                        a_ch_nn, f"{bk_i}u", f"{am_i}u", k_nn, m_mm
-                                    )
-                                    if a_trans_nn
-                                    else _mm_load_2d(
-                                        a_ch_nn, f"{am_i}u", f"{bk_i}u", m_mm, k_nn
-                                    )
-                                )
-                                if a_ld_c is None:
-                                    ok_sp_emit = False
-                                    break
-                                if t_idx == 0:
-                                    row_stmts.append(
-                                        f"float ein_acc = ({a_ld_c}) * b_col[{bk_i}];"
-                                    )
-                                else:
-                                    row_stmts.append(
-                                        f"ein_acc = fmaf({a_ld_c}, b_col[{bk_i}], ein_acc);"
-                                    )
+                    for am_z in zero_rows_m:
+                        stores_z = _mm_stores("col", row_expr=f"{am_z}u")
+                        sp_chunks.append(
+                            f"        {{ const float val_s = 0.0f; {' '.join(stores_z)} }}"
+                        )
+                    for rows_b, cols_b in sp_blocks:
+                        blk_lines = ["        {"]
+                        blk_lines.append(f"          float b_blk[{len(cols_b)}];")
+                        col_to_slot = {c: idx_c for idx_c, c in enumerate(cols_b)}
+                        for idx_c, bk_i in enumerate(cols_b):
+                            b_ld_i = _mm_load_2d(b_ch_nn, f"{bk_i}u", "col", k_nn, n_mm)
+                            if b_ld_i is None:
+                                ok_sp_emit = False
+                                break
+                            blk_lines.append(f"          b_blk[{idx_c}] = {b_ld_i};")
                         if not ok_sp_emit:
                             break
-                        row_stmts.append(f"const float val_s = {scaled_nn};")
-                        row_stmts.append(" ".join(stores_am))
-                        sp_rows.append("        { " + " ".join(row_stmts) + " }")
+                        for am_i in rows_b:
+                            nz_terms = [
+                                (bk_i, int(a_sp_mask[am_i][bk_i]))
+                                for bk_i in cols_b
+                                if int(a_sp_mask[am_i][bk_i]) != _SP_ZERO
+                            ]
+                            stores_am = _mm_stores("col", row_expr=f"{am_i}u")
+                            row_stmts: list[str] = []
+                            for t_idx, (bk_i, st_code) in enumerate(nz_terms):
+                                bv = f"b_blk[{col_to_slot[bk_i]}]"
+                                if st_code == _SP_ONE:
+                                    if t_idx == 0:
+                                        row_stmts.append(f"float ein_acc = {bv};")
+                                    else:
+                                        row_stmts.append(f"ein_acc += {bv};")
+                                else:
+                                    a_ld_c = (
+                                        _mm_load_2d(
+                                            a_ch_nn,
+                                            f"{bk_i}u",
+                                            f"{am_i}u",
+                                            k_nn,
+                                            m_mm,
+                                        )
+                                        if a_trans_nn
+                                        else _mm_load_2d(
+                                            a_ch_nn,
+                                            f"{am_i}u",
+                                            f"{bk_i}u",
+                                            m_mm,
+                                            k_nn,
+                                        )
+                                    )
+                                    if a_ld_c is None:
+                                        ok_sp_emit = False
+                                        break
+                                    if t_idx == 0:
+                                        row_stmts.append(
+                                            f"float ein_acc = ({a_ld_c}) * {bv};"
+                                        )
+                                    else:
+                                        row_stmts.append(
+                                            f"ein_acc = fmaf({a_ld_c}, {bv}, ein_acc);"
+                                        )
+                            if not ok_sp_emit:
+                                break
+                            row_stmts.append(f"const float val_s = {scaled_nn};")
+                            row_stmts.append(" ".join(stores_am))
+                            blk_lines.append(
+                                "          { " + " ".join(row_stmts) + " }"
+                            )
+                        if not ok_sp_emit:
+                            break
+                        blk_lines.append("        }")
+                        sp_chunks.append("\n".join(blk_lines))
                     if ok_sp_emit:
                         return (
                             f"  {{\n"
                             f"{col_loop_open}{col_guard_open}"
-                            f"        float b_col[{k_nn}];\n"
-                            f"#pragma unroll\n"
-                            f"        for (unsigned int bk = 0; bk < {k_nn}u; ++bk) {{ b_col[bk] = {b_ld_nn}; }}\n"
-                            + "\n".join(sp_rows)
+                            + "\n".join(sp_chunks)
                             + f"\n{col_guard_close}{col_loop_close}"
                             f"  }}"
                         )

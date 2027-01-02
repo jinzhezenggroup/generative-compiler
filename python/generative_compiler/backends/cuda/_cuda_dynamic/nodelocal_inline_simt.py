@@ -51,8 +51,8 @@ class InlineSimtBudget:
         cls,
         target: CudaTargetInfo,
         *,
-        max_k: int = 64,
-        max_n: int = 64,
+        max_k: int = 128,
+        max_n: int = 128,
         max_rkn: int = 2048,
     ) -> InlineSimtBudget:
         """Derive inline-SIMT CTA budgets from ``CudaTargetInfo`` limits."""

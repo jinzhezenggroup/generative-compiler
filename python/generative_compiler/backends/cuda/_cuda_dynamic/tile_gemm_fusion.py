@@ -338,48 +338,62 @@ class TileGemmBudget:
         d2: int,
         *,
         h2: int | None = None,
+        gate_mode: str = "standard",
         bk: int = 16,
     ) -> tuple[int, int] | None:
-        """Select ``(bm_small, bm_large)`` for strict IEEE FP32 SIMT 2-GEMM fusion.
+        """Select ``(bm_small, bm_large)`` for strict IEEE FP32 N-tiled SIMT 2-GEMM fusion.
 
-        Uses 128 threads/CTA (``8`` row-groups x ``16`` column-lanes) and a
-        K-tiled weight buffer of height ``bk`` (4-byte floats), keeping shared
-        memory compact even for wide gated layers (e.g. ``H1 = 256 -> H2 = 128``)
-        while preserving ``>= target_ctas_per_sm`` residency on ``CudaTargetInfo``.
+        Targets a 2-stage ``cp.async.cg`` weight ring (``sm_w[2][bk][bn + 4]``)
+        and transposed bank-conflict-free activation tiles (``sm_act[cols][bm + 4]``)
+        with ``float4`` ``LDS.128`` 4x4 outer-product FMAs (8 FMA/LDS, bounded
+        ``<= 16`` accumulator registers per thread) so wide hidden/output layers
+        (e.g. ``96, 128, 192, 256`` standard, ``split_gate``, and ``concat_gate``)
+        execute with zero register spills and ``>= 2`` CTAs/SM residency on
+        ``CudaTargetInfo``.
         """
         h1 = h
         h2_eff = h if h2 is None else h2
         if k1 < 1 or h1 < 8 or h2_eff < 8 or d2 < 4:
             return None
-        if max(h1, h2_eff, d2) > 256 or k1 > 256:
+        if max(k1, h1, h2_eff, d2) > 512:
             return None
-        n_cols_max = max((h1 + 15) // 16, (d2 + 15) // 16)
-        act_stride = max(k1, h2_eff) + 1
-        w_stride = max(h1, d2) + 1
-        sm_w_elems = bk * w_stride
-        threads = 128
-        if threads > self.max_threads_per_block:
-            return None
+
+        bn = 32 if max(h1, d2) <= 32 else 64
+        w_ring_bytes = 2 * bk * (bn + 4) * 4
+        # In-place activation reuse is valid whenever GEMM 1 completes in one
+        # BN pass (h1 <= bn) and does not need a second pass over X (split_gate).
+        # For split_gate (K1 -> 2*H -> H -> D2), Pass 1 stores z0 into sm_act1[H]
+        # and Pass 2 overwrites sm_act1[H] in-place with Phi(z0, z1), so sm_act1
+        # only requires H = h2_eff columns instead of 2*H.
+        needs_pingpong = (gate_mode == "split_gate") or (h1 > bn)
+        act_cols = (k1 + h2_eff) if needs_pingpong else max(k1, h2_eff)
+
+        if bn == 64:
+            candidates = [(16, 128, 64), (32, 128, 72), (64, 256, 72)]
+        else:
+            candidates = [(16, 64, 56), (32, 128, 56), (64, 128, 64)]
+
         valid_bms: list[int] = []
-        for bm in (16, 32):
-            rows_per_thr = bm // 8
-            est_regs = ((rows_per_thr * n_cols_max + 28 + 7) // 8) * 8
+        for bm, threads, est_regs in candidates:
+            if threads > self.max_threads_per_block:
+                continue
             if est_regs > self.max_regs_per_thread:
                 continue
-            smem_bytes = (bm * act_stride + sm_w_elems) * 4
-            if smem_bytes > self.smem_per_cta_bytes:
+            smem_bytes = w_ring_bytes + act_cols * (bm + 4) * 4
+            if smem_bytes > self.smem_per_block_bytes:
                 continue
-            reg_ctas = min(
-                self.max_blocks_per_sm,
-                self.registers_per_sm // (est_regs * threads),
-                self.max_threads_per_sm // threads,
-            )
-            if reg_ctas < self.target_ctas_per_sm:
+            smem_ctas = self.smem_per_sm_bytes // max(1, smem_bytes)
+            reg_ctas = self.registers_per_sm // (est_regs * threads)
+            thr_ctas = self.max_threads_per_sm // threads
+            ctas = min(self.max_blocks_per_sm, smem_ctas, reg_ctas, thr_ctas)
+            if ctas < 2:
                 continue
             valid_bms.append(bm)
         if not valid_bms:
             return None
-        return (valid_bms[0], valid_bms[-1])
+        bm_large = valid_bms[-1]
+        bm_small = 32 if 32 in valid_bms else valid_bms[0]
+        return (bm_small, bm_large)
 
 
 @dataclass(frozen=True)
@@ -737,13 +751,19 @@ def match_tile_cross_gemm_regions(
         *,
         h2_s: int | None = None,
         sym_s: str | None = None,
+        gate_mode_s: str = "standard",
     ) -> tuple[tuple[int, int], bool] | None:
+        if simt_fp32:
+            pair = hw_budget.select_tile_m_simt(
+                k1_s, h1_s, d2_s, h2=h2_s, gate_mode=gate_mode_s
+            )
+            if pair is not None:
+                return pair, False
+            return None
         pair = _sel_tile_m(k1_s, h1_s, d2_s, h2=h2_s)
         if pair is not None:
             return pair, False
-        if not simt_fp32 and (
-            nk_allowed_syms is None or sym_s is None or sym_s in nk_allowed_syms
-        ):
+        if nk_allowed_syms is None or sym_s is None or sym_s in nk_allowed_syms:
             pair_nk = hw_budget.select_tile_m_nk_tiled(k1_s, h1_s, d2_s, h2=h2_s)
             if pair_nk is not None:
                 return pair_nk, True
@@ -784,7 +804,12 @@ def match_tile_cross_gemm_regions(
             stk: list[int] = [cb0, cb1]
             phi_steps: set[int] = set(h_chain)
             visited: set[int] = set(h_chain)
-            if _sel_tile_m_any(16, phi_w, d_out, h2_s=h2_dim, sym_s=sym2) is None:
+            if (
+                _sel_tile_m_any(
+                    16, phi_w, d_out, h2_s=h2_dim, sym_s=sym2, gate_mode_s="concat_gate"
+                )
+                is None
+            ):
                 continue
         else:
             cb0, cb1, phi_w = -1, -1, h2_dim
@@ -889,7 +914,7 @@ def match_tile_cross_gemm_regions(
                     break
                 if (
                     not is_concat_cand
-                    and (phi_w % 16) == 0
+                    and ((simt_fp32 and phi_w >= 8) or (phi_w % 16) == 0)
                     and src_w == 2 * phi_w
                     and col_lo in (0, phi_w)
                     and src_mat in parsed_gemms
@@ -969,11 +994,9 @@ def match_tile_cross_gemm_regions(
         _, _, op1 = parsed_gemms[g1]
         k_in = op1.k_dim
         h1_dim = op1.n_dim
-        # SIMT split_gate requires phi_w % 16 == 0 so both halves of Z reside
-        # in the same column-lane thread's registers with zero SMEM/shuffles.
-        if simt_fp32 and gate_mode == "split_gate" and (phi_w % 16) != 0:
-            continue
-        tile_m_res = _sel_tile_m_any(k_in, h1_dim, d_out, h2_s=h2_dim, sym_s=sym2)
+        tile_m_res = _sel_tile_m_any(
+            k_in, h1_dim, d_out, h2_s=h2_dim, sym_s=sym2, gate_mode_s=gate_mode
+        )
         if tile_m_res is None or op1.weight_step not in static_offsets:
             continue
         (bm_small, bm_large), use_nk_tiled = tile_m_res
@@ -2609,12 +2632,18 @@ def emit_tile_cross_gemm_simt_kernel(
     prefix: str,
     bk: int = 16,
 ) -> tuple[str, str, tuple[typing.Any, ...], tuple[typing.Any, ...]]:
-    """Emit one strict IEEE FP32 SIMT fused 2-GEMM kernel + launch statement.
+    """Emit one strict IEEE FP32 N-tiled ``cp.async.cg`` SIMT fused 2-GEMM kernel.
 
-    Uses 128 threads/CTA arranged as ``8`` row-groups x ``16`` column-lanes
-    (each thread owns ``BM / 8`` rows x ``ceil(N / 16)`` columns in FP32
-    registers), K-tiled ``sm_w[bk][W_STRIDE]`` weight staging, and native
-    ``fmaf`` arithmetic (zero TF32 / Tensor Core rounding).
+    Uses a 2-stage ``cp.async.cg`` weight ring (``sm_w[2][BK][BN + 4]``) and
+    transposed bank-conflict-free activation tiles (``sm_act[cols][BM + 4]``)
+    with ``float4`` ``LDS.128`` 4x4 outer-product ``fmaf`` arithmetic (8 FMA/LDS,
+    bounded ``<= 16`` accumulator registers per thread, zero TF32 rounding) and
+    coalesced ``float4`` ``STG.128`` stores.
+
+    Supports ``standard``, ``concat_gate``, and 2-pass zero-extra-SMEM
+    ``split_gate`` (where Pass 1 stores ``z0`` into ``sm_act1[H]`` and Pass 2
+    evaluates ``Phi(z0, z1)`` in registers and overwrites ``sm_act1[H]``
+    in-place) up to width 512.
 
     Returns ``(kernel_def, launch_stmt, write_keys, read_keys)``.
     """
@@ -2628,13 +2657,13 @@ def emit_tile_cross_gemm_simt_kernel(
     d2 = g2.n_dim
     gate_mode = pw.gate_mode
 
-    act_stride = max(k1, h2) + 1
-    w1_stride = h1 + 1
-    w2_stride = d2 + 1
-    sm_w_elems = bk * max(w1_stride, w2_stride)
-    h1_t16 = (h1 + 15) // 16
-    phi_t16 = (phi_w + 15) // 16
-    d2_t16 = (d2 + 15) // 16
+    bn = 32 if max(h1, d2) <= 32 else 64
+    w_stride = bn + 4
+    needs_pingpong = (gate_mode == "split_gate") or (h1 > bn)
+    act0_cols = k1 if needs_pingpong else max(k1, h2)
+    act1_cols = h2 if needs_pingpong else 0
+    act_cols_tot = act0_cols + act1_cols
+    h_buf = "sm_act1" if needs_pingpong else "sm_act0"
 
     x_step = g1.in_step
     z_step = g1.gemm_step
@@ -2674,109 +2703,137 @@ def emit_tile_cross_gemm_simt_kernel(
     slot_params = "".join(f", size_t dyn_off_{sl}" for sl in sorted_slots)
     slot_args = "".join(f", ctx->dyn_offsets[{sl}]" for sl in sorted_slots)
 
-    def _emit_w_tile_load(
+    def _emit_w_ring_loader(
+        fn_name: str,
+        w_ptr_var: str,
         w_step: int,
         k_real: int,
-        n_real: int,
-        w_str: int,
+        n_stride: int,
+        n_limit: int,
+        col_base: int,
         transposed: bool,
-    ) -> str:
+    ) -> tuple[str, str]:
+        """Emit 2-stage double-buffered weight-tile loader lambda and wait stmt."""
         w_off = static_offsets[w_step]
         is_mut_w = w_step in mutable_static_steps
-        ld_fn = (
-            (lambda idx_e: f"w_ptr[{idx_e}]")
-            if is_mut_w
-            else (lambda idx_e: f"__ldg(w_ptr + ({idx_e}))")
+        use_cp_async = (
+            (not transposed)
+            and ((w_off % 16) == 0)
+            and ((n_stride % 4) == 0)
+            and ((n_limit % 4) == 0)
+            and ((col_base % 4) == 0)
+            and (not is_mut_w)
         )
-        if not transposed:
-            if (n_real % 4) == 0:
-                n4 = n_real // 4
-                ld_v4 = (
-                    (lambda idx_e: f"w_v4[{idx_e}]")
-                    if is_mut_w
-                    else (lambda idx_e: f"__ldg(w_v4 + ({idx_e}))")
-                )
-                return (
-                    f"    {{\n"
-                    f"      const float4* __restrict__ w_v4 = reinterpret_cast<const float4*>(static_arena + {w_off}ULL);\n"
-                    f"      const int w_tot4 = bk_cur * {n4};\n"
-                    f"      for (int idx = tid; idx < w_tot4; idx += 128) {{\n"
-                    f"        const int rk = idx / {n4};\n"
-                    f"        const int cn4 = idx - rk * {n4};\n"
-                    f"        const float4 fv = {ld_v4(f'(k0 + rk) * {n4} + cn4')};\n"
-                    f"        sm_w[rk * {w_str} + cn4 * 4 + 0] = fv.x;\n"
-                    f"        sm_w[rk * {w_str} + cn4 * 4 + 1] = fv.y;\n"
-                    f"        sm_w[rk * {w_str} + cn4 * 4 + 2] = fv.z;\n"
-                    f"        sm_w[rk * {w_str} + cn4 * 4 + 3] = fv.w;\n"
-                    f"      }}\n"
-                    f"    }}"
-                )
-            return (
-                f"    {{\n"
-                f"      const float* __restrict__ w_ptr = reinterpret_cast<const float*>(static_arena + {w_off}ULL);\n"
-                f"      const int w_tot = bk_cur * {n_real};\n"
-                f"      for (int idx = tid; idx < w_tot; idx += 128) {{\n"
-                f"        const int rk = idx / {n_real};\n"
-                f"        const int cn = idx - rk * {n_real};\n"
-                f"        sm_w[rk * {w_str} + cn] = {ld_fn(f'(k0 + rk) * {n_real} + cn')};\n"
-                f"      }}\n"
-                f"    }}"
-            )
-        if (k_real % 4) == 0 and (bk % 4) == 0:
-            k4 = k_real // 4
-            ld_v4 = (
-                (lambda idx_e: f"w_v4[{idx_e}]")
-                if is_mut_w
-                else (lambda idx_e: f"__ldg(w_v4 + ({idx_e}))")
-            )
-            return (
-                f"    {{\n"
-                f"      const float4* __restrict__ w_v4 = reinterpret_cast<const float4*>(static_arena + {w_off}ULL);\n"
-                f"      const int bk4 = bk_cur >> 2;\n"
-                f"      const int w_tot4 = {n_real} * bk4;\n"
-                f"      for (int idx = tid; idx < w_tot4; idx += 128) {{\n"
-                f"        const int cn = idx / bk4;\n"
-                f"        const int rk4 = idx - cn * bk4;\n"
-                f"        const float4 fv = {ld_v4(f'cn * {k4} + (k0 >> 2) + rk4')};\n"
-                f"        sm_w[(rk4 * 4 + 0) * {w_str} + cn] = fv.x;\n"
-                f"        sm_w[(rk4 * 4 + 1) * {w_str} + cn] = fv.y;\n"
-                f"        sm_w[(rk4 * 4 + 2) * {w_str} + cn] = fv.z;\n"
-                f"        sm_w[(rk4 * 4 + 3) * {w_str} + cn] = fv.w;\n"
-                f"      }}\n"
-                f"    }}"
-            )
-        return (
-            f"    {{\n"
-            f"      const float* __restrict__ w_ptr = reinterpret_cast<const float*>(static_arena + {w_off}ULL);\n"
-            f"      const int w_tot = {n_real} * bk_cur;\n"
-            f"      for (int idx = tid; idx < w_tot; idx += 128) {{\n"
-            f"        const int cn = idx / bk_cur;\n"
-            f"        const int rk = idx - cn * bk_cur;\n"
-            f"        sm_w[rk * {w_str} + cn] = {ld_fn(f'cn * {k_real} + (k0 + rk)')};\n"
-            f"      }}\n"
-            f"    }}"
-        )
+        n4_tile = bn // 4
+        w_chunks = bk * n4_tile
+        w_shift = 3 if bn == 32 else 4
+        w_mask = (1 << w_shift) - 1
+        col_off_expr = f"{col_base} + n0" if col_base > 0 else "n0"
 
-    w1_tile_load = _emit_w_tile_load(
-        g1.weight_step, k1, h1, w1_stride, g1.weight_transposed
-    )
-    w2_tile_load = _emit_w_tile_load(
-        g2.weight_step, h2, d2, w2_stride, g2.weight_transposed
-    )
+        if use_cp_async:
+            loader = f"""      auto {fn_name} = [&](int st_i, int k0_i) {{
+        for (int idx = tid; idx < {w_chunks}; idx += THREADS) {{
+          const int rk = idx >> {w_shift};
+          const int cn = (idx & {w_mask}) << 2;
+          if ((k0_i + rk) < {k_real} && (n0 + cn) < {n_limit}) {{
+            {prefix}fsc_cp_async_16(
+                &sm_w[st_i][rk][cn],
+                {w_ptr_var} + static_cast<int64_t>(k0_i + rk) * {n_stride}LL + ({col_off_expr} + cn));
+          }} else {{
+            *reinterpret_cast<float4*>(&sm_w[st_i][rk][cn]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          }}
+        }}
+        {prefix}fsc_cp_async_commit();
+      }};"""
+            return loader, f"{prefix}fsc_cp_async_wait0();"
+
+        if transposed and ((w_off % 16) == 0) and ((k_real % 4) == 0):
+            k4 = k_real // 4
+            w_chunks_t = bn * (bk // 4)
+            row_idx = f"static_cast<int64_t>({col_off_expr} + rn) * {k4}LL + ((k0_i + ck) >> 2)"
+            ld_v4 = f"w_v4[{row_idx}]" if is_mut_w else f"__ldg(w_v4 + {row_idx})"
+            loader = f"""      auto {fn_name} = [&](int st_i, int k0_i) {{
+        const float4* __restrict__ w_v4 = reinterpret_cast<const float4*>({w_ptr_var});
+        for (int idx = tid; idx < {w_chunks_t}; idx += THREADS) {{
+          const int rn = idx >> 2;
+          const int ck = (idx & 3) << 2;
+          const float4 fv = ((n0 + rn) < {n_limit} && (k0_i + ck) < {k_real})
+              ? {ld_v4}
+              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          sm_w[st_i][ck + 0][rn] = fv.x;
+          sm_w[st_i][ck + 1][rn] = fv.y;
+          sm_w[st_i][ck + 2][rn] = fv.z;
+          sm_w[st_i][ck + 3][rn] = fv.w;
+        }}
+      }};"""
+            return loader, ""
+
+        ld_el = (
+            (lambda e: f"{w_ptr_var}[{e}]")
+            if is_mut_w
+            else (lambda e: f"__ldg({w_ptr_var} + ({e}))")
+        )
+        src_i = (
+            f"static_cast<int64_t>({col_off_expr} + cn) * {k_real}LL + (k0_i + rk)"
+            if transposed
+            else f"static_cast<int64_t>(k0_i + rk) * {n_stride}LL + ({col_off_expr} + cn)"
+        )
+        loader = f"""      auto {fn_name} = [&](int st_i, int k0_i) {{
+        for (int idx = tid; idx < {bk * bn}; idx += THREADS) {{
+          const int rk = idx / {bn};
+          const int cn = idx - rk * {bn};
+          sm_w[st_i][rk][cn] = ((k0_i + rk) < {k_real} && (n0 + cn) < {n_limit})
+              ? {ld_el(src_i)}
+              : 0.0f;
+        }}
+      }};"""
+        return loader, ""
+
+    def _emit_fma_loop(act_buf: str, k_real: int) -> str:
+        inner_body = f"""          if constexpr (kTM == 4) {{
+            const float4 ra = *reinterpret_cast<const float4*>(&{act_buf}[(k0 + kk) * kAStride + ty * 4]);
+            const float4 rb = *reinterpret_cast<const float4*>(&sm_w[st_w][kk][tx * 4]);
+            acc[0][0] = fmaf(ra.x, rb.x, acc[0][0]); acc[0][1] = fmaf(ra.x, rb.y, acc[0][1]);
+            acc[0][2] = fmaf(ra.x, rb.z, acc[0][2]); acc[0][3] = fmaf(ra.x, rb.w, acc[0][3]);
+            acc[1][0] = fmaf(ra.y, rb.x, acc[1][0]); acc[1][1] = fmaf(ra.y, rb.y, acc[1][1]);
+            acc[1][2] = fmaf(ra.y, rb.z, acc[1][2]); acc[1][3] = fmaf(ra.y, rb.w, acc[1][3]);
+            acc[2][0] = fmaf(ra.z, rb.x, acc[2][0]); acc[2][1] = fmaf(ra.z, rb.y, acc[2][1]);
+            acc[2][2] = fmaf(ra.z, rb.z, acc[2][2]); acc[2][3] = fmaf(ra.z, rb.w, acc[2][3]);
+            acc[3][0] = fmaf(ra.w, rb.x, acc[3][0]); acc[3][1] = fmaf(ra.w, rb.y, acc[3][1]);
+            acc[3][2] = fmaf(ra.w, rb.z, acc[3][2]); acc[3][3] = fmaf(ra.w, rb.w, acc[3][3]);
+          }} else {{
+            const float2 ra = *reinterpret_cast<const float2*>(&{act_buf}[(k0 + kk) * kAStride + ty * 2]);
+            const float4 rb = *reinterpret_cast<const float4*>(&sm_w[st_w][kk][tx * 4]);
+            acc[0][0] = fmaf(ra.x, rb.x, acc[0][0]); acc[0][1] = fmaf(ra.x, rb.y, acc[0][1]);
+            acc[0][2] = fmaf(ra.x, rb.z, acc[0][2]); acc[0][3] = fmaf(ra.x, rb.w, acc[0][3]);
+            acc[1][0] = fmaf(ra.y, rb.x, acc[1][0]); acc[1][1] = fmaf(ra.y, rb.y, acc[1][1]);
+            acc[1][2] = fmaf(ra.y, rb.z, acc[1][2]); acc[1][3] = fmaf(ra.y, rb.w, acc[1][3]);
+          }}"""
+        if (k_real % bk) == 0:
+            return f"""#pragma unroll
+        for (int kk = 0; kk < {bk}; ++kk) {{
+{inner_body}
+        }}"""
+        return f"""        const int kk_lim = ({k_real} - k0 < {bk}) ? ({k_real} - k0) : {bk};
+#pragma unroll
+        for (int kk = 0; kk < {bk}; ++kk) {{
+          if (kk >= kk_lim) break;
+{inner_body}
+        }}"""
 
     if (k1 % 4) == 0:
         k1_v4 = k1 // 4
         x_load_code = (
             f"  {{\n"
             f"    const float4* __restrict__ x_v4 = reinterpret_cast<const float4*>(dyn_arena + dyn_off_{x_sl});\n"
-            f"    for (int idx = tid; idx < BM * {k1_v4}; idx += 128) {{\n"
+            f"    for (int idx = tid; idx < BM * {k1_v4}; idx += THREADS) {{\n"
             f"      const int r = idx / {k1_v4};\n"
             f"      const int c4 = idx - r * {k1_v4};\n"
             f"      const float4 fv = (r < valid_m) ? __ldg(x_v4 + static_cast<size_t>(blk_m0 + r) * {k1_v4}ULL + c4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
-            f"      sm_act[r * {act_stride} + c4 * 4 + 0] = fv.x;\n"
-            f"      sm_act[r * {act_stride} + c4 * 4 + 1] = fv.y;\n"
-            f"      sm_act[r * {act_stride} + c4 * 4 + 2] = fv.z;\n"
-            f"      sm_act[r * {act_stride} + c4 * 4 + 3] = fv.w;\n"
+            f"      sm_act0[(c4 * 4 + 0) * kAStride + r] = fv.x;\n"
+            f"      sm_act0[(c4 * 4 + 1) * kAStride + r] = fv.y;\n"
+            f"      sm_act0[(c4 * 4 + 2) * kAStride + r] = fv.z;\n"
+            f"      sm_act0[(c4 * 4 + 3) * kAStride + r] = fv.w;\n"
             f"    }}\n"
             f"  }}"
         )
@@ -2784,10 +2841,10 @@ def emit_tile_cross_gemm_simt_kernel(
         x_load_code = (
             f"  {{\n"
             f"    const float* __restrict__ x_p = reinterpret_cast<const float*>(dyn_arena + dyn_off_{x_sl});\n"
-            f"    for (int idx = tid; idx < BM * {k1}; idx += 128) {{\n"
+            f"    for (int idx = tid; idx < BM * {k1}; idx += THREADS) {{\n"
             f"      const int r = idx / {k1};\n"
             f"      const int c = idx - r * {k1};\n"
-            f"      sm_act[r * {act_stride} + c] = (r < valid_m) ? __ldg(x_p + static_cast<size_t>(blk_m0 + r) * {k1}ULL + c) : 0.0f;\n"
+            f"      sm_act0[c * kAStride + r] = (r < valid_m) ? __ldg(x_p + static_cast<size_t>(blk_m0 + r) * {k1}ULL + c) : 0.0f;\n"
             f"    }}\n"
             f"  }}"
         )
@@ -2842,10 +2899,10 @@ def emit_tile_cross_gemm_simt_kernel(
             tmp_counter=phi_tmp,
         )
         for pl in pre_p:
-            phi_lines.append(f"          {pl}")
+            phi_lines.append(f"              {pl}")
         v_ty = "bool" if plan.steps[s_p].node.spec.dtype == "bool" else "float"
         v_nm = f"reg_s{s_p}"
-        phi_lines.append(f"          const {v_ty} {v_nm} = {val_p};")
+        phi_lines.append(f"              const {v_ty} {v_nm} = {val_p};")
         lvars_phi[s_p] = v_nm
         return v_nm
 
@@ -2928,7 +2985,9 @@ def emit_tile_cross_gemm_simt_kernel(
                                     f" + static_cast<size_t>(node_i) * {w_e}ULL + ({loc_e}))"
                                 )
                             v_nm = f"ext_s{inp_s}"
-                            phi_lines.append(f"          const {v_ty} {v_nm} = {ld_e};")
+                            phi_lines.append(
+                                f"              const {v_ty} {v_nm} = {ld_e};"
+                            )
                             lvars_phi[inp_s] = v_nm
                             _seen_ext_loads_s[sig_k] = v_nm
 
@@ -2962,115 +3021,452 @@ def emit_tile_cross_gemm_simt_kernel(
             else f"({_cuda_lit('float32', g1.coeff)} * {raw_nm})"
         )
 
-    y_scale_expr = (
-        "raw_y" if g2.coeff == (1, 1) else f"({_cuda_lit('float32', g2.coeff)} * raw_y)"
-    )
+    w1_off = static_offsets[g1.weight_step]
+    w2_off = static_offsets[g2.weight_step]
+    fma1_loop = _emit_fma_loop("sm_act0", k1)
+    fma2_loop = _emit_fma_loop(h_buf, h2)
+    phi_body_s = "\n".join(phi_lines)
+    pre_inplace_sync = "      __syncthreads();\n" if not needs_pingpong else ""
 
-    z_store_stmt = ""
-    if reg.save_z:
-
-        def _zs(col_e: str, val_e: str) -> str:
-            return (
-                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
-                f"[static_cast<size_t>(node_i) * {h1}ULL + ({col_e})] = {val_e};"
-            )
-
-        z_store_stmt = (
-            (
-                _zs("col_c", "val_z0")
-                + "\n          "
-                + _zs(f"col_c + {phi_w}u", "val_z1")
-            )
-            if gate_mode == "split_gate"
-            else _zs("col_c", "val_z")
-        )
-
-    h_store_stmt = ""
-    if reg.save_h:
-
-        def _hs(col_e: str, val_e: str) -> str:
-            return (
-                f"reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
-                f"[static_cast<size_t>(node_i) * {h2}ULL + ({col_e})] = {val_e};"
-            )
-
-        h_store_stmt = (
-            (
-                _hs("col_c", "val_h0")
-                + "\n          "
-                + _hs(f"col_c + {phi_w}u", "val_h1")
-            )
-            if gate_mode == "concat_gate"
-            else _hs("col_c", "val_h")
-        )
-
+    # ---- GEMM 1 + Stage 2 (Phi) ----
     if gate_mode == "split_gate":
-        phi_shift_t = phi_w // 16
-        stage2_phi_code = f"""  #pragma unroll
-  for (int rm = 0; rm < RPT; ++rm) {{
-    const int r_loc = r_tid + rm * 8;
-    if (r_loc < valid_m) {{
-      const int64_t node_i = blk_m0 + r_loc;
-      #pragma unroll
-      for (int ct = 0; ct < {phi_t16}; ++ct) {{
-        const int c_loc = c_tid + ct * 16;
-        if (c_loc < {phi_w}) {{
-          const unsigned int col_c = static_cast<unsigned int>(c_loc);
-          const float val_z0 = {_scale_z("acc1[rm][ct]")};
-          const float val_z1 = {_scale_z(f"acc1[rm][ct + {phi_shift_t}]")};
-          {z_store_stmt}
-{chr(10).join(phi_lines)}
-          const float val_h = {phi_ret_expr};
-          {h_store_stmt}
-          sm_act[r_loc * {act_stride} + c_loc] = val_h;
+        w1a_load, w1a_wait = _emit_w_ring_loader(
+            "load_w1a", "w1_p", g1.weight_step, k1, h1, phi_w, 0, g1.weight_transposed
+        )
+        w1b_load, w1b_wait = _emit_w_ring_loader(
+            "load_w1b",
+            "w1_p",
+            g1.weight_step,
+            k1,
+            h1,
+            phi_w,
+            phi_w,
+            g1.weight_transposed,
+        )
+        if reg.save_z and (phi_w % 4) == 0:
+            z0_save_code = f"""          float* __restrict__ z_out = reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl});
+          const int c0_v4 = n0 + tx * 4;
+          if (c0_v4 < {phi_w}) {{
+#pragma unroll
+            for (int ii = 0; ii < kTM; ++ii) {{
+              const int rr = ty * kTM + ii;
+              if (rr < valid_m) {{
+                const int64_t node_i = blk_m0 + rr;
+                const float z0_0 = {_scale_z("acc[ii][0]")};
+                const float z0_1 = {_scale_z("acc[ii][1]")};
+                const float z0_2 = {_scale_z("acc[ii][2]")};
+                const float z0_3 = {_scale_z("acc[ii][3]")};
+                *reinterpret_cast<float4*>(z_out + static_cast<size_t>(node_i) * {h1}ULL + c0_v4) = make_float4(z0_0, z0_1, z0_2, z0_3);
+                sm_act1[(c0_v4 + 0) * kAStride + rr] = z0_0;
+                sm_act1[(c0_v4 + 1) * kAStride + rr] = z0_1;
+                sm_act1[(c0_v4 + 2) * kAStride + rr] = z0_2;
+                sm_act1[(c0_v4 + 3) * kAStride + rr] = z0_3;
+              }}
+            }}
+          }}"""
+        else:
+            z0_hbm = (
+                f"                reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})[static_cast<size_t>(blk_m0 + rr) * {h1}ULL + c] = val_z0;\n"
+                if reg.save_z
+                else ""
+            )
+            z0_save_code = f"""#pragma unroll
+          for (int ii = 0; ii < kTM; ++ii) {{
+            const int rr = ty * kTM + ii;
+            if (rr < valid_m) {{
+#pragma unroll
+              for (int jj = 0; jj < 4; ++jj) {{
+                const int c = n0 + tx * 4 + jj;
+                if (c < {phi_w}) {{
+                  const float val_z0 = {_scale_z("acc[ii][jj]")};
+{z0_hbm}                  sm_act1[c * kAStride + rr] = val_z0;
+                }}
+              }}
+            }}
+          }}"""
+
+        z1_hbm = (
+            f"              reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})[static_cast<size_t>(node_i) * {h1}ULL + ({phi_w} + c)] = val_z1;\n"
+            if reg.save_z
+            else ""
+        )
+        h_hbm = (
+            f"              reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})[static_cast<size_t>(node_i) * {h2}ULL + c] = val_h;\n"
+            if reg.save_h
+            else ""
+        )
+        if (phi_w % 4) == 0 and (reg.save_z or reg.save_h):
+            sg_v4_decls: list[str] = []
+            sg_v4_assigns: list[str] = []
+            sg_v4_stores: list[str] = []
+            if reg.save_z:
+                sg_v4_decls.append("            float z1_v4[4];")
+                sg_v4_assigns.append("              z1_v4[jj] = val_z1;")
+                sg_v4_stores.append(
+                    f"            *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
+                    f" + static_cast<size_t>(node_i) * {h1}ULL + ({phi_w} + c0_v4)) = "
+                    f"make_float4(z1_v4[0], z1_v4[1], z1_v4[2], z1_v4[3]);"
+                )
+            if reg.save_h:
+                sg_v4_decls.append("            float h_v4[4];")
+                sg_v4_assigns.append("              h_v4[jj] = val_h;")
+                sg_v4_stores.append(
+                    f"            *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                    f" + static_cast<size_t>(node_i) * {h2}ULL + c0_v4) = "
+                    f"make_float4(h_v4[0], h_v4[1], h_v4[2], h_v4[3]);"
+                )
+            sg_phi_block = f"""          const int c0_v4 = n0 + tx * 4;
+          if (c0_v4 < {phi_w}) {{
+#pragma unroll
+            for (int ii = 0; ii < kTM; ++ii) {{
+              const int rr = ty * kTM + ii;
+              if (rr < valid_m) {{
+                const int64_t node_i = blk_m0 + rr;
+{chr(10).join(sg_v4_decls)}
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {{
+                  const int c = c0_v4 + jj;
+                  const unsigned int col_c = static_cast<unsigned int>(c);
+                  const float val_z0 = sm_act1[c * kAStride + rr];
+                  const float val_z1 = {_scale_z("acc[ii][jj]")};
+{phi_body_s}
+                  const float val_h = {phi_ret_expr};
+{chr(10).join(sg_v4_assigns)}
+                  sm_act1[c * kAStride + rr] = val_h;
+                }}
+{chr(10).join(sg_v4_stores)}
+              }}
+            }}
+          }}"""
+        else:
+            sg_phi_block = f"""#pragma unroll
+          for (int ii = 0; ii < kTM; ++ii) {{
+            const int rr = ty * kTM + ii;
+            if (rr < valid_m) {{
+              const int64_t node_i = blk_m0 + rr;
+#pragma unroll
+              for (int jj = 0; jj < 4; ++jj) {{
+                const int c = n0 + tx * 4 + jj;
+                if (c < {phi_w}) {{
+                  const unsigned int col_c = static_cast<unsigned int>(c);
+                  const float val_z0 = sm_act1[c * kAStride + rr];
+                  const float val_z1 = {_scale_z("acc[ii][jj]")};
+{z1_hbm}{phi_body_s}
+                  const float val_h = {phi_ret_expr};
+{h_hbm}                  sm_act1[c * kAStride + rr] = val_h;
+                }}
+              }}
+            }}
+          }}"""
+
+        gemm1_and_stage2 = f"""  // GEMM 1 (split_gate Pass 1: Z0 = X @ W1[:, :H]) in strict IEEE FP32.
+  {{
+    const float* __restrict__ w1_p = reinterpret_cast<const float*>(static_arena + {w1_off}ULL);
+    for (int n0 = 0; n0 < {phi_w}; n0 += kBN) {{
+{w1a_load}
+      float acc[kTM][4];
+#pragma unroll
+      for (int ii = 0; ii < kTM; ++ii)
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) acc[ii][jj] = 0.0f;
+      load_w1a(0, 0);
+      {w1a_wait}
+      __syncthreads();
+      int st_w = 0;
+      for (int k0 = 0; k0 < {k1}; k0 += {bk}) {{
+        const int nxt_w = st_w ^ 1;
+        const bool has_nxt = (k0 + {bk} < {k1});
+        if (has_nxt) {{
+          load_w1a(nxt_w, k0 + {bk});
         }}
+{fma1_loop}
+        if (has_nxt) {{
+          {w1a_wait}
+          __syncthreads();
+        }}
+        st_w = nxt_w;
       }}
+{z0_save_code}
+      if (n0 + kBN < {phi_w}) __syncthreads();
     }}
-  }}"""
-    elif gate_mode == "concat_gate":
-        stage2_phi_code = f"""  #pragma unroll
-  for (int rm = 0; rm < RPT; ++rm) {{
-    const int r_loc = r_tid + rm * 8;
-    if (r_loc < valid_m) {{
-      const int64_t node_i = blk_m0 + r_loc;
-      #pragma unroll
-      for (int ct = 0; ct < {phi_t16}; ++ct) {{
-        const int c_loc = c_tid + ct * 16;
-        if (c_loc < {phi_w}) {{
-          const unsigned int col_c = static_cast<unsigned int>(c_loc);
-          const float val_z = {_scale_z("acc1[rm][ct]")};
-          {z_store_stmt}
-{chr(10).join(phi_lines)}
-          const float val_h0 = {phi_ret0};
-          const float val_h1 = {phi_ret1};
-          {h_store_stmt}
-          sm_act[r_loc * {act_stride} + c_loc] = val_h0;
-          sm_act[r_loc * {act_stride} + c_loc + {phi_w}] = val_h1;
+    __syncthreads();
+
+    // GEMM 1 (split_gate Pass 2: Z1 = X @ W1[:, H:]) + Stage 2: Apply Phi(Z0, Z1) -> sm_act1.
+    for (int n0 = 0; n0 < {phi_w}; n0 += kBN) {{
+{w1b_load}
+      float acc[kTM][4];
+#pragma unroll
+      for (int ii = 0; ii < kTM; ++ii)
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) acc[ii][jj] = 0.0f;
+      load_w1b(0, 0);
+      {w1b_wait}
+      __syncthreads();
+      int st_w = 0;
+      for (int k0 = 0; k0 < {k1}; k0 += {bk}) {{
+        const int nxt_w = st_w ^ 1;
+        const bool has_nxt = (k0 + {bk} < {k1});
+        if (has_nxt) {{
+          load_w1b(nxt_w, k0 + {bk});
         }}
+{fma1_loop}
+        if (has_nxt) {{
+          {w1b_wait}
+          __syncthreads();
+        }}
+        st_w = nxt_w;
       }}
+      // Stage 2: Apply Phi(Z0, Z1) -> sm_act1[H2] (optionally saving Z1 and/or H to HBM).
+{sg_phi_block}
+      if (n0 + kBN < {phi_w}) __syncthreads();
     }}
   }}"""
     else:
-        stage2_phi_code = f"""  #pragma unroll
-  for (int rm = 0; rm < RPT; ++rm) {{
-    const int r_loc = r_tid + rm * 8;
-    if (r_loc < valid_m) {{
-      const int64_t node_i = blk_m0 + r_loc;
-      #pragma unroll
-      for (int ct = 0; ct < {h1_t16}; ++ct) {{
-        const int c_loc = c_tid + ct * 16;
-        if (c_loc < {h1}) {{
-          const unsigned int col_c = static_cast<unsigned int>(c_loc);
-          const float val_z = {_scale_z("acc1[rm][ct]")};
-          {z_store_stmt}
-{chr(10).join(phi_lines)}
-          const float val_h = {phi_ret_expr};
-          {h_store_stmt}
-          sm_act[r_loc * {act_stride} + c_loc] = val_h;
+        w1_load, w1_wait = _emit_w_ring_loader(
+            "load_w1", "w1_p", g1.weight_step, k1, h1, phi_w, 0, g1.weight_transposed
+        )
+        if gate_mode == "concat_gate":
+            if (phi_w % 4) == 0 and (reg.save_z or reg.save_h):
+                cg_v4_decls: list[str] = []
+                cg_v4_assigns: list[str] = []
+                cg_v4_stores: list[str] = []
+                if reg.save_z:
+                    cg_v4_decls.append("            float z_v4[4];")
+                    cg_v4_assigns.append("              z_v4[jj] = val_z;")
+                    cg_v4_stores.append(
+                        f"            *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
+                        f" + static_cast<size_t>(node_i) * {h1}ULL + c0_v4) = "
+                        f"make_float4(z_v4[0], z_v4[1], z_v4[2], z_v4[3]);"
+                    )
+                if reg.save_h:
+                    cg_v4_decls.append("            float h0_v4[4]; float h1_v4[4];")
+                    cg_v4_assigns.append(
+                        "              h0_v4[jj] = val_h0; h1_v4[jj] = val_h1;"
+                    )
+                    cg_v4_stores.append(
+                        f"            *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                        f" + static_cast<size_t>(node_i) * {h2}ULL + c0_v4) = "
+                        f"make_float4(h0_v4[0], h0_v4[1], h0_v4[2], h0_v4[3]);\n"
+                        f"            *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                        f" + static_cast<size_t>(node_i) * {h2}ULL + ({phi_w} + c0_v4)) = "
+                        f"make_float4(h1_v4[0], h1_v4[1], h1_v4[2], h1_v4[3]);"
+                    )
+                std_phi_block = f"""          const int c0_v4 = n0 + tx * 4;
+          if (c0_v4 < {phi_w}) {{
+#pragma unroll
+            for (int ii = 0; ii < kTM; ++ii) {{
+              const int rr = ty * kTM + ii;
+              if (rr < valid_m) {{
+                const int64_t node_i = blk_m0 + rr;
+{chr(10).join(cg_v4_decls)}
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {{
+                  const int c = c0_v4 + jj;
+                  const unsigned int col_c = static_cast<unsigned int>(c);
+                  const float val_z = {_scale_z("acc[ii][jj]")};
+{phi_body_s}
+                  const float val_h0 = {phi_ret0};
+                  const float val_h1 = {phi_ret1};
+{chr(10).join(cg_v4_assigns)}
+                  {h_buf}[c * kAStride + rr] = val_h0;
+                  {h_buf}[(c + {phi_w}) * kAStride + rr] = val_h1;
+                }}
+{chr(10).join(cg_v4_stores)}
+              }}
+            }}
+          }}"""
+            else:
+                z_hbm_c = (
+                    f"                  reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})[static_cast<size_t>(node_i) * {h1}ULL + c] = val_z;\n"
+                    if reg.save_z
+                    else ""
+                )
+                h_hbm_c = (
+                    f"                  reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})[static_cast<size_t>(node_i) * {h2}ULL + c] = val_h0;\n"
+                    f"                  reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})[static_cast<size_t>(node_i) * {h2}ULL + ({phi_w} + c)] = val_h1;\n"
+                    if reg.save_h
+                    else ""
+                )
+                std_phi_block = f"""#pragma unroll
+          for (int ii = 0; ii < kTM; ++ii) {{
+            const int rr = ty * kTM + ii;
+            if (rr < valid_m) {{
+              const int64_t node_i = blk_m0 + rr;
+#pragma unroll
+              for (int jj = 0; jj < 4; ++jj) {{
+                const int c = n0 + tx * 4 + jj;
+                if (c < {phi_w}) {{
+                  const unsigned int col_c = static_cast<unsigned int>(c);
+                  const float val_z = {_scale_z("acc[ii][jj]")};
+{z_hbm_c}{phi_body_s}
+                  const float val_h0 = {phi_ret0};
+                  const float val_h1 = {phi_ret1};
+{h_hbm_c}                  {h_buf}[c * kAStride + rr] = val_h0;
+                  {h_buf}[(c + {phi_w}) * kAStride + rr] = val_h1;
+                }}
+              }}
+            }}
+          }}"""
+        else:
+            if (phi_w % 4) == 0 and (reg.save_z or reg.save_h):
+                st_v4_decls: list[str] = []
+                st_v4_assigns: list[str] = []
+                st_v4_stores: list[str] = []
+                if reg.save_z:
+                    st_v4_decls.append("            float z_v4[4];")
+                    st_v4_assigns.append("              z_v4[jj] = val_z;")
+                    st_v4_stores.append(
+                        f"            *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})"
+                        f" + static_cast<size_t>(node_i) * {h1}ULL + c0_v4) = "
+                        f"make_float4(z_v4[0], z_v4[1], z_v4[2], z_v4[3]);"
+                    )
+                if reg.save_h:
+                    st_v4_decls.append("            float h_v4[4];")
+                    st_v4_assigns.append("              h_v4[jj] = val_h;")
+                    st_v4_stores.append(
+                        f"            *reinterpret_cast<float4*>(reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})"
+                        f" + static_cast<size_t>(node_i) * {h2}ULL + c0_v4) = "
+                        f"make_float4(h_v4[0], h_v4[1], h_v4[2], h_v4[3]);"
+                    )
+                std_phi_block = f"""          const int c0_v4 = n0 + tx * 4;
+          if (c0_v4 < {phi_w}) {{
+#pragma unroll
+            for (int ii = 0; ii < kTM; ++ii) {{
+              const int rr = ty * kTM + ii;
+              if (rr < valid_m) {{
+                const int64_t node_i = blk_m0 + rr;
+{chr(10).join(st_v4_decls)}
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {{
+                  const int c = c0_v4 + jj;
+                  const unsigned int col_c = static_cast<unsigned int>(c);
+                  const float val_z = {_scale_z("acc[ii][jj]")};
+{phi_body_s}
+                  const float val_h = {phi_ret_expr};
+{chr(10).join(st_v4_assigns)}
+                  {h_buf}[c * kAStride + rr] = val_h;
+                }}
+{chr(10).join(st_v4_stores)}
+              }}
+            }}
+          }}"""
+            else:
+                z_hbm_s = (
+                    f"                  reinterpret_cast<float*>(dyn_arena + dyn_off_{z_sl})[static_cast<size_t>(node_i) * {h1}ULL + c] = val_z;\n"
+                    if reg.save_z
+                    else ""
+                )
+                h_hbm_s = (
+                    f"                  reinterpret_cast<float*>(dyn_arena + dyn_off_{h_sl})[static_cast<size_t>(node_i) * {h2}ULL + c] = val_h;\n"
+                    if reg.save_h
+                    else ""
+                )
+                std_phi_block = f"""#pragma unroll
+          for (int ii = 0; ii < kTM; ++ii) {{
+            const int rr = ty * kTM + ii;
+            if (rr < valid_m) {{
+              const int64_t node_i = blk_m0 + rr;
+#pragma unroll
+              for (int jj = 0; jj < 4; ++jj) {{
+                const int c = n0 + tx * 4 + jj;
+                if (c < {phi_w}) {{
+                  const unsigned int col_c = static_cast<unsigned int>(c);
+                  const float val_z = {_scale_z("acc[ii][jj]")};
+{z_hbm_s}{phi_body_s}
+                  const float val_h = {phi_ret_expr};
+{h_hbm_s}                  {h_buf}[c * kAStride + rr] = val_h;
+                }}
+              }}
+            }}
+          }}"""
+
+        gemm1_and_stage2 = f"""  // GEMM 1: Z = X @ op(W1) in strict IEEE FP32 with 2-stage cp.async weight ring.
+  {{
+    const float* __restrict__ w1_p = reinterpret_cast<const float*>(static_arena + {w1_off}ULL);
+    for (int n0 = 0; n0 < {phi_w}; n0 += kBN) {{
+{w1_load}
+      float acc[kTM][4];
+#pragma unroll
+      for (int ii = 0; ii < kTM; ++ii)
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) acc[ii][jj] = 0.0f;
+      load_w1(0, 0);
+      {w1_wait}
+      __syncthreads();
+      int st_w = 0;
+      for (int k0 = 0; k0 < {k1}; k0 += {bk}) {{
+        const int nxt_w = st_w ^ 1;
+        const bool has_nxt = (k0 + {bk} < {k1});
+        if (has_nxt) {{
+          load_w1(nxt_w, k0 + {bk});
         }}
+{fma1_loop}
+        if (has_nxt) {{
+          {w1_wait}
+          __syncthreads();
+        }}
+        st_w = nxt_w;
       }}
+{pre_inplace_sync}      // Stage 2: Apply Phi(Z) -> {h_buf}[H2] (optionally saving Z and/or H to HBM).
+{std_phi_block}
+      if (n0 + kBN < {phi_w}) __syncthreads();
     }}
   }}"""
+
+    # ---- Stage 3: GEMM 2: Y = H_act @ op(W2) ----
+    w2_load, w2_wait = _emit_w_ring_loader(
+        "load_w2", "w2_p", g2.weight_step, h2, d2, d2, 0, g2.weight_transposed
+    )
+    if (d2 % 4) == 0:
+        if g2.coeff == (1, 1):
+            y_v4_expr = "make_float4(acc[ii][0], acc[ii][1], acc[ii][2], acc[ii][3])"
+        else:
+            c2_lit = _cuda_lit("float32", g2.coeff)
+            y_v4_expr = (
+                f"make_float4(({c2_lit} * acc[ii][0]), ({c2_lit} * acc[ii][1]), "
+                f"({c2_lit} * acc[ii][2]), ({c2_lit} * acc[ii][3]))"
+            )
+        y_store_code = f"""      {{
+        const int c0_v4 = n0 + tx * 4;
+        if (c0_v4 < {d2}) {{
+#pragma unroll
+          for (int ii = 0; ii < kTM; ++ii) {{
+            const int rr = ty * kTM + ii;
+            if (rr < valid_m) {{
+              *reinterpret_cast<float4*>(y_out + static_cast<size_t>(blk_m0 + rr) * {d2}ULL + c0_v4) = {y_v4_expr};
+            }}
+          }}
+        }}
+      }}"""
+    else:
+        y_scale_expr = (
+            "raw_y"
+            if g2.coeff == (1, 1)
+            else f"({_cuda_lit('float32', g2.coeff)} * raw_y)"
+        )
+        y_store_code = f"""      {{
+#pragma unroll
+        for (int ii = 0; ii < kTM; ++ii) {{
+          const int rr = ty * kTM + ii;
+          if (rr < valid_m) {{
+            const int64_t node_i = blk_m0 + rr;
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) {{
+              const int c = n0 + tx * 4 + jj;
+              if (c < {d2}) {{
+                const float raw_y = acc[ii][jj];
+                y_out[static_cast<size_t>(node_i) * {d2}ULL + c] = {y_scale_expr};
+              }}
+            }}
+          }}
+        }}
+      }}"""
+
+    sm_act1_decl = (
+        f"  alignas(16) __shared__ float sm_act1[{act1_cols} * kAStride];\n"
+        if needs_pingpong
+        else ""
+    )
 
     kname = f"{prefix}tile_gemm2_simt_r{reg.region_id}"
     reg_sid = sym_ids[reg.sym_name]
@@ -3080,109 +3476,88 @@ def emit_tile_cross_gemm_simt_kernel(
         else f"(ctx->sym_extents[{reg_sid}] * {reg.sym_factor}LL)"
     )
 
+    tgt = plan.target
+    smem_per_sm = max(1, int(getattr(tgt, "shared_memory_per_sm", 102400)))
+    regs_per_sm = max(1, int(getattr(tgt, "registers_per_sm", 65536)))
+    max_bpsm = max(1, int(getattr(tgt, "maximum_blocks_per_sm", 16)))
+    max_tpsm = max(256, int(getattr(tgt, "maximum_threads_per_sm", 1536)))
+
+    def _simt_launch_params(bm_v: int) -> tuple[int, int]:
+        threads_v = (
+            (64 if bm_v == 16 else 128) if bn == 32 else (256 if bm_v == 64 else 128)
+        )
+        smem_v = (2 * bk * w_stride + act_cols_tot * (bm_v + 4)) * 4
+        est_regs_v = 72 if (bn == 64 and bm_v >= 32) else 64
+        ctas_v = min(
+            4,
+            max_bpsm,
+            smem_per_sm // max(1, smem_v),
+            regs_per_sm // (est_regs_v * threads_v),
+            max_tpsm // threads_v,
+        )
+        return threads_v, max(1, ctas_v)
+
     ksrc = f"""
-template <int BM>
-__global__ void __launch_bounds__(128) {kname}(
+template <int BM, int THREADS, int MIN_CTAS>
+__global__ void __launch_bounds__(THREADS, MIN_CTAS) {kname}(
     int64_t n_nodes,
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ dyn_arena{slot_params}) {{
-  constexpr int RPT = BM / 8;
-  __shared__ float sm_act[BM * {act_stride}];
-  __shared__ float sm_w[{sm_w_elems}];
+  constexpr int kBN = {bn};
+  constexpr int kAStride = BM + 4;
+  constexpr int kNTx = kBN / 4;
+  constexpr int kXShift = (kBN == 32) ? 3 : 4;
+  constexpr int kXMask = kNTx - 1;
+  constexpr int kNTy = THREADS / kNTx;
+  constexpr int kTM = BM / kNTy;
 
-  const int tid = threadIdx.x;
-  const int r_tid = tid >> 4;
-  const int c_tid = tid & 15;
+  alignas(16) __shared__ float sm_act0[{act0_cols} * kAStride];
+{sm_act1_decl}  alignas(16) __shared__ float sm_w[2][{bk}][{w_stride}];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ty = tid >> kXShift;
+  const int tx = tid & kXMask;
   const int64_t blk_m0 = static_cast<int64_t>(blockIdx.x) * BM;
   const int valid_m = static_cast<int>(min(static_cast<int64_t>(BM), n_nodes - blk_m0));
   if (valid_m <= 0) return;
 
-  // Stage 1: Load X tile [BM, K1] into bank-conflict-free shared memory.
+  // Stage 1: Load X tile [BM, K1] transposed into bank-conflict-free shared memory.
 {x_load_code}
   __syncthreads();
 
-  // GEMM 1: Z = X @ op(W1) in strict IEEE FP32 with K-tiled sm_w[BK][H1+1].
-  float acc1[RPT][{h1_t16}];
-  #pragma unroll
-  for (int rm = 0; rm < RPT; ++rm)
-    #pragma unroll
-    for (int ct = 0; ct < {h1_t16}; ++ct) acc1[rm][ct] = 0.0f;
-
-  for (int k0 = 0; k0 < {k1}; k0 += {bk}) {{
-    const int bk_cur = ({k1} - k0 < {bk}) ? ({k1} - k0) : {bk};
-{w1_tile_load}
-    __syncthreads();
-    #pragma unroll
-    for (int kk = 0; kk < {bk}; ++kk) {{
-      if (kk >= bk_cur) break;
-      float a_reg[RPT];
-      #pragma unroll
-      for (int rm = 0; rm < RPT; ++rm) {{
-        a_reg[rm] = sm_act[(r_tid + rm * 8) * {act_stride} + (k0 + kk)];
-      }}
-      #pragma unroll
-      for (int ct = 0; ct < {h1_t16}; ++ct) {{
-        const int c_loc = c_tid + ct * 16;
-        if (c_loc < {h1}) {{
-          const float bv = sm_w[kk * {w1_stride} + c_loc];
-          #pragma unroll
-          for (int rm = 0; rm < RPT; ++rm) acc1[rm][ct] = fmaf(a_reg[rm], bv, acc1[rm][ct]);
-        }}
-      }}
-    }}
-    __syncthreads();
-  }}
-
-  // Stage 2: Apply Phi(Z) -> sm_act[BM, H2] (optionally saving Z and/or H to HBM).
-{stage2_phi_code}
+{gemm1_and_stage2}
   __syncthreads();
 
-  // Stage 3: GEMM 2: Y = H_act @ op(W2) in strict IEEE FP32.
-  float acc2[RPT][{d2_t16}];
-  #pragma unroll
-  for (int rm = 0; rm < RPT; ++rm)
-    #pragma unroll
-    for (int ct = 0; ct < {d2_t16}; ++ct) acc2[rm][ct] = 0.0f;
-
-  for (int k0 = 0; k0 < {h2}; k0 += {bk}) {{
-    const int bk_cur = ({h2} - k0 < {bk}) ? ({h2} - k0) : {bk};
-{w2_tile_load}
-    __syncthreads();
-    #pragma unroll
-    for (int kk = 0; kk < {bk}; ++kk) {{
-      if (kk >= bk_cur) break;
-      float a_reg[RPT];
-      #pragma unroll
-      for (int rm = 0; rm < RPT; ++rm) {{
-        a_reg[rm] = sm_act[(r_tid + rm * 8) * {act_stride} + (k0 + kk)];
-      }}
-      #pragma unroll
-      for (int ct = 0; ct < {d2_t16}; ++ct) {{
-        const int c_loc = c_tid + ct * 16;
-        if (c_loc < {d2}) {{
-          const float bv = sm_w[kk * {w2_stride} + c_loc];
-          #pragma unroll
-          for (int rm = 0; rm < RPT; ++rm) acc2[rm][ct] = fmaf(a_reg[rm], bv, acc2[rm][ct]);
+  // Stage 3: GEMM 2: Y = H_act @ op(W2) in strict IEEE FP32 with 2-stage cp.async weight ring.
+  {{
+    const float* __restrict__ w2_p = reinterpret_cast<const float*>(static_arena + {w2_off}ULL);
+    float* __restrict__ y_out = reinterpret_cast<float*>(dyn_arena + dyn_off_{y_sl});
+    for (int n0 = 0; n0 < {d2}; n0 += kBN) {{
+{w2_load}
+      float acc[kTM][4];
+#pragma unroll
+      for (int ii = 0; ii < kTM; ++ii)
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) acc[ii][jj] = 0.0f;
+      load_w2(0, 0);
+      {w2_wait}
+      __syncthreads();
+      int st_w = 0;
+      for (int k0 = 0; k0 < {h2}; k0 += {bk}) {{
+        const int nxt_w = st_w ^ 1;
+        const bool has_nxt = (k0 + {bk} < {h2});
+        if (has_nxt) {{
+          load_w2(nxt_w, k0 + {bk});
         }}
-      }}
-    }}
-    __syncthreads();
-  }}
-
-  float* __restrict__ y_out = reinterpret_cast<float*>(dyn_arena + dyn_off_{y_sl});
-  #pragma unroll
-  for (int rm = 0; rm < RPT; ++rm) {{
-    const int r_loc = r_tid + rm * 8;
-    if (r_loc < valid_m) {{
-      const int64_t node_i = blk_m0 + r_loc;
-      #pragma unroll
-      for (int ct = 0; ct < {d2_t16}; ++ct) {{
-        const int c_loc = c_tid + ct * 16;
-        if (c_loc < {d2}) {{
-          const float raw_y = acc2[rm][ct];
-          y_out[static_cast<size_t>(node_i) * {d2}ULL + c_loc] = {y_scale_expr};
+{fma2_loop}
+        if (has_nxt) {{
+          {w2_wait}
+          __syncthreads();
         }}
+        st_w = nxt_w;
       }}
+{y_store_code}
+      if (n0 + kBN < {d2}) __syncthreads();
     }}
   }}
 }}
@@ -3190,12 +3565,14 @@ __global__ void __launch_bounds__(128) {kname}(
 
     bm_s = reg.bm_small
     bm_l = reg.bm_large
+    thr_s, ctas_s = _simt_launch_params(bm_s)
+    thr_l, ctas_l = _simt_launch_params(bm_l)
     if bm_s == bm_l:
         launch = f"""  {{
     const int64_t n_nodes = {n_nodes_expr_s};
     if (n_nodes > 0) {{
       const int blocks = static_cast<int>((n_nodes + {bm_l - 1}LL) / {bm_l}LL);
-      {kname}<{bm_l}><<<blocks, 128, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{slot_args});
+      {kname}<{bm_l}, {thr_l}, {ctas_l}><<<blocks, {thr_l}, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{slot_args});
     }}
   }}"""
     else:
@@ -3205,10 +3582,10 @@ __global__ void __launch_bounds__(128) {kname}(
       const int64_t tile_thr = static_cast<int64_t>(ctx->sm_count) * {bm_l * 2}LL;
       if (n_nodes <= tile_thr) {{
         const int blocks = static_cast<int>((n_nodes + {bm_s - 1}LL) / {bm_s}LL);
-        {kname}<{bm_s}><<<blocks, 128, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{slot_args});
+        {kname}<{bm_s}, {thr_s}, {ctas_s}><<<blocks, {thr_s}, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{slot_args});
       }} else {{
         const int blocks = static_cast<int>((n_nodes + {bm_l - 1}LL) / {bm_l}LL);
-        {kname}<{bm_l}><<<blocks, 128, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{slot_args});
+        {kname}<{bm_l}, {thr_l}, {ctas_l}><<<blocks, {thr_l}, 0, stream>>>(n_nodes, ctx->static_arena, ctx->dynamic_arena{slot_args});
       }}
     }}
   }}"""

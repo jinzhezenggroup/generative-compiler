@@ -110,7 +110,7 @@ class FusedStaticChainBudget:
         cls,
         target: typing.Any,
         *,
-        max_dim: int = 192,
+        max_dim: int = 256,
         max_stages: int = 4,
     ) -> FusedStaticChainBudget:
         """Derive SMEM, register, occupancy, and tile budgets from ``CudaTargetInfo``."""
@@ -784,6 +784,25 @@ def _match_epilogue_dag(
 
     Returns ``(epi_steps, epi_out_step, ext_inputs, save_root, hbm_save_steps)``.
     """
+
+    def _virtual_static_view_base(ch: int) -> int | None:
+        st_v = plan.steps[ch]
+        if (
+            st_v.virtual
+            and st_v.node.op in ("broadcast", "reshape", "stop_gradient")
+            and len(st_v.inputs) == 1
+        ):
+            src_v = st_v.inputs[0]
+            if src_v in uniform_constants:
+                return src_v
+            if (
+                not is_dynamic_step[src_v]
+                and src_v in static_offsets
+                and int(_sym_product(sym_shapes[src_v]).factor) in (1, width)
+            ):
+                return src_v
+        return None
+
     epi_set: set[int] = set()
     ext_ins: set[int] = set()
     # Breadth-first forward expansion from root_step across single-width pointwise ops.
@@ -822,31 +841,16 @@ def _match_epilogue_dag(
             for ch in st_c.inputs:
                 if ch == root_step or ch in epi_set or ch in uniform_constants:
                     continue
+                vs_base = _virtual_static_view_base(ch)
+                if vs_base is not None:
+                    if vs_base in static_offsets:
+                        cand_ext.append(vs_base)
+                    continue
                 if not is_dynamic_step[ch]:
                     if ch in static_offsets and int(
                         _sym_product(sym_shapes[ch]).factor
                     ) in (1, width):
                         cand_ext.append(ch)
-                        continue
-                    # Allow virtual broadcast/reshape over uniform constant or static vector
-                    if (
-                        plan.steps[ch].virtual
-                        and plan.steps[ch].node.op
-                        in ("broadcast", "reshape", "stop_gradient")
-                        and len(plan.steps[ch].inputs) == 1
-                        and (
-                            plan.steps[ch].inputs[0] in uniform_constants
-                            or (
-                                plan.steps[ch].inputs[0] in static_offsets
-                                and int(
-                                    _sym_product(
-                                        sym_shapes[plan.steps[ch].inputs[0]]
-                                    ).factor
-                                )
-                                in (1, width)
-                            )
-                        )
-                    ):
                         continue
                     ok_in = False
                     break
@@ -934,7 +938,7 @@ def _match_epilogue_dag(
                 and ch not in epi_set
                 and ch not in ext_ins
                 and ch not in uniform_constants
-                and not (plan.steps[ch].virtual and not is_dynamic_step[ch])
+                and _virtual_static_view_base(ch) is None
                 for ch in plan.steps[s].inputs
             ):
                 epi_set.remove(s)
@@ -960,7 +964,7 @@ def _match_epilogue_dag(
                 and ch not in epi_set
                 and ch not in ext_ins
                 and ch not in uniform_constants
-                and not (plan.steps[ch].virtual and not is_dynamic_step[ch])
+                and _virtual_static_view_base(ch) is None
                 for ch in plan.steps[s].inputs
             ):
                 epi_set.remove(s)
@@ -974,12 +978,13 @@ def _match_epilogue_dag(
     final_ext: set[int] = set()
     for s in epi_set:
         for ch in plan.steps[s].inputs:
-            if (
-                ch != root_step
-                and ch not in epi_set
-                and ch not in uniform_constants
-                and (is_dynamic_step[ch] or ch in static_offsets)
-            ):
+            if ch == root_step or ch in epi_set or ch in uniform_constants:
+                continue
+            vs_base = _virtual_static_view_base(ch)
+            if vs_base is not None:
+                if vs_base in static_offsets:
+                    final_ext.add(vs_base)
+            elif is_dynamic_step[ch] or ch in static_offsets:
                 final_ext.add(ch)
 
     hbm_saves = tuple(
@@ -1275,6 +1280,8 @@ def _find_next_stage_bridge(
     used_steps: set[int],
     hbm_kept_used: set[int],
     chain_absorbed: set[int],
+    *,
+    max_dim: int = 256,
 ) -> tuple[_ParsedStaticGemm, ChainBridge, bool] | None:
     """Find a downstream static-weight contraction connected to ``prev_out`` via a clean SMEM bridge.
 
@@ -1424,7 +1431,7 @@ def _find_next_stage_bridge(
         ):
             continue
         cw = int(_sym_product(sym_shapes[c]).factor)
-        if cw <= prev_w or cw > 192:
+        if cw <= prev_w or cw > max_dim:
             continue
         cb = _parse_inner_concat_step(plan, c, sym_shapes, sym_name, cw)
         if cb is None:
@@ -1546,7 +1553,7 @@ def _find_next_stage_bridge(
             ):
                 continue
             sc_w = int(_sym_product(sym_shapes[sc]).factor)
-            if sc_w <= prev_w or sc_w > 192:
+            if sc_w <= prev_w or sc_w > max_dim:
                 continue
             parsed_sc = _parse_static_scatter_slice(sc, sc_w)
             if parsed_sc is None or parsed_sc[0] != sr or parsed_sc[2] != prev_w:
@@ -1842,6 +1849,7 @@ def match_fused_static_chains(
                     used_steps,
                     hbm_kept_used,
                     chain_absorbed | set(epi_steps),
+                    max_dim=hw_budget.max_dim,
                 )
 
             if next_info is not None:
@@ -1953,14 +1961,30 @@ def match_fused_static_chains(
             continue
         is_multi = len(stages) >= 2
         # 3. Require genuine structural fusion (multi-stage chain, immutable
-        #    inner_concat prologue, or narrow strided-slice col_lo != 0 prologue
-        #    strictly above inline-SIMT/small batched-slice r*K*N <= 2048):
-        #    single-stage GEMMs with plain pointwise prologues/epilogues are left
-        #    to dedicated inline_simt / inline_mma / static_simt_fp32 / cuBLAS
-        #    paths so we never steal register-resident or 128x128 tiled single-GEMM
-        #    workloads. In strict FP32, restrict BM>=64 chains to high-cardinality
-        #    axes so low-cardinality scatter-target axes keep Split-K occupancy.
-        if not (is_multi or has_structural_prologue):
+        #    inner_concat prologue, narrow strided-slice col_lo != 0 prologue
+        #    strictly above inline-SIMT r*K*N <= 2048, or high-cardinality
+        #    multi-symbol wide strict-FP32 N > 64 projection with a pointwise
+        #    epilogue/prologue that would otherwise fall back to serialized
+        #    cuBLAS SGEMM + separate NodeLocal HBM round-trip).
+        #    Single-symbol / narrow single-stage GEMMs stay on inline_simt /
+        #    inline_mma / static_simt_fp32 (128x64) so we never steal register-
+        #    resident or 128x64 single-GEMM workloads. In strict FP32, restrict
+        #    chains to high-cardinality axes so low-cardinality scatter-target
+        #    axes keep Split-K / cuBLAS occupancy.
+        is_multi_sym_high_card = (
+            len(sym_order) > 1 and bool(idx_targets) and g0.sym_name in high_card_syms
+        )
+        has_wide_high_card_fusion = (
+            (not use_mma)
+            and is_multi_sym_high_card
+            and len(stages) == 1
+            and stages[0].n_dim > 64
+            and (
+                (bool(stages[0].epilogue_steps) and not stages[0].save_gemm_out)
+                or prologue.mode == "pointwise"
+            )
+        )
+        if not (is_multi or has_structural_prologue or has_wide_high_card_fusion):
             continue
         if not use_mma and g0.sym_name not in high_card_syms:
             continue
@@ -1969,10 +1993,13 @@ def match_fused_static_chains(
         hw_cfg = _select_chain_hw_config(hw_budget, stages, use_mma=use_mma)
         if hw_cfg is None:
             continue
-        # In strict IEEE FP32 SIMT, require BM >= 64 (8 FMA/LDS weight reuse);
-        # chains whose wide SMEM activation tile forces BM <= 32 lose arithmetic
-        # intensity relative to 128x128 SGEMM + fused epilogue.
-        if not use_mma and hw_cfg[0] < 64:
+        # In strict IEEE FP32 SIMT, single-stage chains require BM >= 64 for
+        # high weight reuse, whereas multi-stage chains (>= 2 GEMMs) allow
+        # BM >= 32 (still TM=4 x TN=4 float4 LDS.128 = 8 FMA/LDS at BN=64) so
+        # wide ping-pong chains (e.g. 96->96, 128->128) stay fused in SMEM
+        # instead of spilling intermediate activations through HBM.
+        min_simt_bm = 32 if is_multi else 64
+        if not use_mma and hw_cfg[0] < min_simt_bm:
             continue
         bm, bn, bk, threads, smem_bytes, min_ctas, needs_pp, max_p1, max_p2 = hw_cfg
 
@@ -2507,10 +2534,15 @@ def emit_fused_static_chain_simt_kernel(
     }}
   }}"""
 
-    # 2D grid (m_tiles, n_tiles) for 1-stage direct-prologue wide-N kernels
-    # eliminates sequential n0 looping and saturates all SMs on both E and N axes.
+    # 2D grid (m_tiles, n_tiles) for bare 1-stage direct-prologue wide-N kernels
+    # saturates SMs on both axes. For epilogue-fused wide-N chains on high-
+    # cardinality axes, keep a 1D M-grid so each CTA loads X into sm_act0 ONCE
+    # and reuses it across all N-tiles (cutting input HBM reads by ceil(N/BN)).
     use_2d_grid_simt = (
-        len(reg.stages) == 1 and pro.mode == "direct" and reg.stages[0].n_dim > bn
+        len(reg.stages) == 1
+        and pro.mode == "direct"
+        and not reg.stages[0].epilogue_steps
+        and reg.stages[0].n_dim > bn
     )
     n_tiles_2d_simt = (reg.stages[0].n_dim + bn - 1) // bn if use_2d_grid_simt else 1
 
@@ -2534,7 +2566,10 @@ def emit_fused_static_chain_simt_kernel(
         # Weight-tile loader for the double-buffered cp.async ring sm_w[2][16][BN+4].
         # For !trans_b and (n_s % 4) == 0 and !is_mut_w: direct 16B cp.async.cg!
         use_cp_async_w = (
-            (not stg.weight_transposed) and ((n_s % 4) == 0) and (not is_mut_w)
+            (not stg.weight_transposed)
+            and ((w_off % 16) == 0)
+            and ((n_s % 4) == 0)
+            and (not is_mut_w)
         )
         n4_tile = bn // 4  # 8 or 16
         w_chunks = bk * n4_tile  # 128 (BN=32) or 256 (BN=64)

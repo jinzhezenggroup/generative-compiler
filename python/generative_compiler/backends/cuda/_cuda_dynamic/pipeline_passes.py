@@ -294,7 +294,7 @@ class DynamicPipelineState:
             barriers=frozenset(),
             auto_csr_dst_idx_step=None,
         )
-        self.tile_gemm_simt_fp32 = self.gemm_precision == "fp32"
+        self.tile_gemm_simt_fp32 = self.gemm_precision in ("fp32", "fp32_native")
         self.fsc_use_mma = (
             self.gemm_precision in ("bf16", "fp16", "fp16_fast")
             and self.target_sm_major >= 8
@@ -326,6 +326,7 @@ class DynamicPipelineState:
                 uniform_constants=uniform_constants,
                 node_invariant_widths=node_invariant_widths,
                 scatter_src_sym=edge_sym,
+                static_support_map=self.static_support_map,
             )
         )
         broadcast_batched_gemms: dict[int, _BroadcastBatchedGemm] = {}
@@ -1320,7 +1321,9 @@ def _run_fused_static_chain(
     fsc_enabled = env_flag_enabled(
         "GC_FUSED_STATIC_CHAIN", "GQC_FUSED_STATIC_CHAIN", default=True
     )
-    if fsc_enabled and (state.fsc_use_mma or state.gemm_precision == "fp32"):
+    if fsc_enabled and (
+        state.fsc_use_mma or state.gemm_precision in ("fp32", "fp32_native")
+    ):
         state.fsc_regions = match_fused_static_chains(
             state.plan,
             state.sym_shapes,
