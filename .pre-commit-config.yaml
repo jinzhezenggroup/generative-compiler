@@ -63,3 +63,9 @@ repos:
         additional_dependencies: [ast-grep-cli==0.50.0]
         pass_filenames: false
         files: ^(?:sgconfig\.yml|rules/|rule-tests/)
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: v1.34.0
+    hooks:
+      - id: zizmor
+        args: ["--no-online-audits"]
+        files: ^\.github/workflows/.*\.ya?ml$

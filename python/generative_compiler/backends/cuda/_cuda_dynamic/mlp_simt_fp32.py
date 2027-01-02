@@ -628,16 +628,12 @@ __global__ void __launch_bounds__(NK * {sk_nt_n}) {splitk_kname}(
                 f"      const int64_t node_i = blk_m0 + tid;\n"
                 f"      const {ea_ctype} ea = static_cast<{ea_ctype}>(sum_m + {b_out_expr}){e_bias_add};\n"
                 + ("      out_eatom[node_i] = ea;\n" if has_eatom else "")
-                + ("      sm_w1[tid] = static_cast<float>(ea);\n" if False else "")
                 + ("      atomicAdd(out_etotal, ea);\n" if has_etot else "")
                 + "    }\n"
                 + "    __syncthreads();"
             )
         small_body_fwd.append("  }")
 
-    # Wait: for total energy inside small kernel, sum valid_m doubles in thread 0 (1 atomicAdd/block)!
-    # Replace the per-atom atomicAdd above with block-level reduction in sm_e[BM]!
-    small_body_fwd[-1] = small_body_fwd[-1]
     small_body_bwd: list[str] = []
     for l_idx in range(L - 1, 0, -1):
         ly = match.layers[l_idx]

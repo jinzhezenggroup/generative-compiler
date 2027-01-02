@@ -439,7 +439,8 @@ def _ensure_builtin_frontends() -> None:
     # Only the native Array-API DeePMD dpmodel bridge ships inside generativeqc;
     # third-party MLIP frontends register via Python entry points or `python:mod:fn`.
     try:
-        importlib.import_module(".frontends.deepmd", __package__)
+        if __package__:
+            importlib.import_module(f"{__package__}.frontends.deepmd")
     except ImportError:
         pass
     for group in (

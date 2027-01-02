@@ -20,10 +20,12 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
 
@@ -61,6 +63,13 @@ jobs:
 
       - name: Pyright static type check
         run: pyright
+
+      - name: Dead-code, dependency, and workflow security/lint checks (vulture, deptry, actionlint, zizmor)
+        run: |
+          vulture python/generative_compiler --min-confidence 80
+          deptry python/generative_compiler
+          uvx --from actionlint-py actionlint .github/workflows/*.yml
+          zizmor --no-online-audits .github/workflows/
 
       - name: Repository hygiene, wheel assets, and compiler boundaries
         run: |
@@ -139,10 +148,12 @@ jobs:
       MKL_NUM_THREADS: "1"
       NUMEXPR_NUM_THREADS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -156,7 +167,7 @@ jobs:
         run: uv pip install --system -e ".[dev]"
 
       - name: Cache native JIT and sccache artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ${{ env.GENERATIVE_COMPILER_JIT_CACHE_DIR }}
@@ -180,7 +191,7 @@ jobs:
 
       - name: Upload Python core coverage artifact
         if: matrix.python-version == '3.13'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-core
           path: coverage-python-core.xml
@@ -219,10 +230,12 @@ jobs:
       MKL_NUM_THREADS: "1"
       NUMEXPR_NUM_THREADS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -254,7 +267,7 @@ jobs:
           PYEOF
 
       - name: Cache native JIT and sccache artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ${{ env.GENERATIVE_COMPILER_JIT_CACHE_DIR }}
@@ -273,7 +286,7 @@ jobs:
             ${{ matrix.tests }}
 
       - name: Upload Python frontend coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-frontend-${{ matrix.shard }}
           path: coverage-python-frontend-${{ matrix.shard }}.xml
@@ -301,10 +314,12 @@ jobs:
   ast-grep:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -327,10 +342,12 @@ jobs:
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -351,10 +368,12 @@ jobs:
   macos-metal:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -369,7 +388,7 @@ jobs:
 
       - name: Ensure Apple Metal shader compiler toolchain is available
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if xcrun -sdk macosx metal --version; then
               exit 0
             fi
@@ -394,7 +413,7 @@ jobs:
             tests/python/test_tensor_emitters_multitarget_hip.py
 
       - name: Upload Python macOS Metal coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-macos-metal
           path: coverage-python-macos-metal.xml
@@ -413,7 +432,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -421,7 +440,7 @@ jobs:
       - name: Download Python core coverage
         id: download_py_core
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: coverage-python-core
           path: coverage/python-core
@@ -442,7 +461,7 @@ jobs:
       - name: Download Python frontend coverage
         id: download_py_frontend
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: coverage-python-frontend-*
           merge-multiple: true
@@ -471,7 +490,7 @@ jobs:
       - name: Download Python macOS Metal coverage
         id: download_py_metal
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: coverage-python-macos-metal
           path: coverage/python-macos-metal
