@@ -324,15 +324,29 @@ jobs:
       - name: Run Apple Silicon C++17, xcrun metal AOT, and Metal GPU execution tests
         run: |
           pytest -v -rs \
+            --cov=generative_compiler \
+            --cov-branch \
+            --cov-report=xml:coverage-python-macos-metal.xml \
+            --cov-report=term-missing:skip-covered \
             tests/python/test_low_ir.py \
             tests/python/test_low_ir_target_backends.py \
-            tests/python/test_metal_execution.py
+            tests/python/test_metal_execution.py \
+            tests/python/test_fused_loop.py \
+            tests/python/test_tensor_emitters_multitarget_hip.py
+
+      - name: Upload Python macOS Metal coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-python-macos-metal
+          path: coverage-python-macos-metal.xml
+          if-no-files-found: error
+          retention-days: 7
 
   upload-coverage:
     name: Upload coverage to Codecov
     runs-on: ubuntu-latest
-    needs: [lint-and-test, frontend-tests]
-    if: ${{ !cancelled() && (needs.lint-and-test.result == 'success' || needs.frontend-tests.result == 'success') }}
+    needs: [lint-and-test, frontend-tests, macos-metal]
+    if: ${{ !cancelled() && (needs.lint-and-test.result == 'success' || needs.frontend-tests.result == 'success' || needs.macos-metal.result == 'success') }}
     # Coverage upload is observability rather than a correctness gate; keep OIDC
     # isolated from jobs that build or execute pull-request code.
     continue-on-error: true
@@ -390,6 +404,27 @@ jobs:
           files: ${{ steps.collect_py_frontend.outputs.files }}
           flags: python-frontend
           name: generative-compiler-python-frontend
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+          version: v11.3.1
+
+      - name: Download Python macOS Metal coverage
+        id: download_py_metal
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-python-macos-metal
+          path: coverage/python-macos-metal
+
+      - name: Upload Python macOS Metal coverage to Codecov
+        if: ${{ !cancelled() && steps.download_py_metal.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: coverage/python-macos-metal/coverage-python-macos-metal.xml
+          flags: python-macos-metal
+          name: generative-compiler-python-macos-metal
           disable_search: true
           fail_ci_if_error: false
           use_oidc: true
