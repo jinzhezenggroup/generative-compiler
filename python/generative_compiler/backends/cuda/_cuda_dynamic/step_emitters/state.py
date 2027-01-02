@@ -44,6 +44,8 @@ class StepEmitContext:
     csr_bwd_launch: typing.Any
     csr_fwd_launch: typing.Any
     csr_match: typing.Any
+    csr_tile_absorbed: typing.Any
+    csr_tile_launch: typing.Any
     depends_on_dyn_input: typing.Any
     disjoint_static_zero_steps: typing.Any
     dual_sum_dynk_elided: typing.Any

@@ -45,6 +45,7 @@ from .ir import (
     CastOp,
     Comment,
     Const,
+    DeclArray,
     DeclVar,
     Expr,
     FmaOp,
@@ -315,12 +316,20 @@ def _stmts_use_erf(stmts: typing.Sequence[Stmt]) -> bool:
     for st in stmts:
         if isinstance(st, Let) and _expr_uses_erf(st.value):
             return True
-        if isinstance(st, DeclVar) and st.init is not None and _expr_uses_erf(st.init):
+        if (
+            isinstance(st, (DeclVar, DeclArray))
+            and st.init is not None
+            and _expr_uses_erf(st.init)
+        ):
             return True
         if isinstance(st, Assign) and _expr_uses_erf(st.value):
             return True
         if isinstance(st, (Store, AtomicAdd)) and (
             _expr_uses_erf(st.index) or _expr_uses_erf(st.value)
+        ):
+            return True
+        if isinstance(st, VectorStore) and (
+            _expr_uses_erf(st.index) or any(_expr_uses_erf(v) for v in st.values)
         ):
             return True
         if isinstance(st, AtomicOp) and (
@@ -530,6 +539,23 @@ def _emit_stmts(
                     f"{indent}{_metal_type(st.dtype)} {st.name} = "
                     f"{_emit_expr(st.init, scalar_params)};"
                 )
+        elif isinstance(st, DeclArray):
+            mt = _metal_type(st.dtype)
+            out.append(f"{indent}{mt} {st.name}[{st.num_elems}];")
+            if st.init is not None:
+                if isinstance(st.init, Const):
+                    init_e = _metal_const(st.init)
+                else:
+                    init_e = f"_da_init_{st.name}"
+                    out.append(
+                        f"{indent}const {mt} {init_e} = "
+                        f"{_emit_expr(st.init, scalar_params)};"
+                    )
+                out.append(f"{indent}#pragma unroll")
+                out.append(
+                    f"{indent}for (int _da_i = 0; _da_i < {st.num_elems}; ++_da_i) "
+                    f"{{ {st.name}[_da_i] = {init_e}; }}"
+                )
         elif isinstance(st, Assign):
             out.append(
                 f"{indent}{st.name} {st.op} {_emit_expr(st.value, scalar_params)};"
@@ -552,15 +578,24 @@ def _emit_stmts(
             for nm, comp in zip(st.dst_names, ("x", "y", "z", "w"), strict=False):
                 out.append(f"{indent}const {mty} {nm} = {vname}.{comp};")
         elif isinstance(st, VectorStore):
-            lanes = len(st.values)
-            mty = _metal_type(st.dtype)
-            vty = f"{mty}{lanes}"
-            space = "threadgroup" if st.memspace == "shared" else "device"
-            idx = _emit_expr(st.index, scalar_params)
-            vals = ", ".join(_emit_expr(v, scalar_params) for v in st.values)
-            out.append(
-                f"{indent}(*({space} {vty}*)(&{st.buf}[{idx}])) = {vty}({vals});"
-            )
+            idx_e = _emit_expr(st.index, scalar_params)
+            vals_e = [_emit_expr(v, scalar_params) for v in st.values]
+            if st.memspace in ("global", "shared") and st.dtype in (
+                "f32",
+                "f16",
+                "i32",
+                "u32",
+            ):
+                space = "threadgroup" if st.memspace == "shared" else "device"
+                vtype = f"{_metal_type(st.dtype)}{len(st.values)}"
+                out.append(
+                    f"{indent}(*({space} {vtype}*)(&{st.buf}[{idx_e}])) = "
+                    f"{vtype}({', '.join(vals_e)});"
+                )
+            else:
+                for k, ve in enumerate(vals_e):
+                    k_idx = idx_e if k == 0 else f"({idx_e}) + {k}"
+                    out.append(f"{indent}{st.buf}[{k_idx}] = {ve};")
         elif isinstance(st, AtomicAdd):
             idx_e = _emit_expr(st.index, scalar_params)
             val_e = _emit_expr(st.value, scalar_params)

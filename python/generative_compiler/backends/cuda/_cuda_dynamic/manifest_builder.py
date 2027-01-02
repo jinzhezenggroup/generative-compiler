@@ -91,6 +91,7 @@ class ManifestBuildContext:
     public_dyn_slots: typing.Any
     public_slots: typing.Any
     rc_moment_match: typing.Any
+    csr_tile_match: typing.Any
     rgg_simt_budget: typing.Any
     row_sym: typing.Any
     sparse_gemm_specs: typing.Any
@@ -775,6 +776,7 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
             )
         ),
         "bilinear_spline_scatter_count": len(bss_matches),
+        "csr_tile_loop_count": len(ctx.csr_tile_match.matches),
         "receiver_moment_fwd_groups": len(rc_moment_match.fwd_groups),
         "receiver_moment_bwd_groups": len(rc_moment_match.bwd_groups),
         "bss_inline_edge_fused": bss_inline_match is not None,

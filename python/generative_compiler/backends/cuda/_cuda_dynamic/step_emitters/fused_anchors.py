@@ -41,6 +41,8 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
     csr_bwd_launch = ctx.csr_bwd_launch
     csr_fwd_launch = ctx.csr_fwd_launch
     csr_match = ctx.csr_match
+    csr_tile_absorbed = ctx.csr_tile_absorbed
+    csr_tile_launch = ctx.csr_tile_launch
     dual_sum_dynk_elided = ctx.dual_sum_dynk_elided
     dyn_slot_id = ctx.dyn_slot_id
     dynk_prologue_elided_regions = ctx.dynk_prologue_elided_regions
@@ -323,6 +325,20 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
             mode2_chunk_stmt=_rm_m2,
             reads_dst_only_node_slots=_rm_dst_n_slots,
         )
+        return True
+    if i in csr_tile_launch:
+        _ct_stmt, _ct_w, _ct_r = csr_tile_launch[i]
+        _add_eval(
+            _ct_stmt,
+            i,
+            i,
+            tuple(_ct_w),
+            tuple(_ct_r),
+            force_lane0=False,
+            cost=3,
+        )
+        return True
+    if i in csr_tile_absorbed:
         return True
     if i in bss_bwd_skip_steps or i in bss_absorbed or i in rc_moment_absorbed:
         return True

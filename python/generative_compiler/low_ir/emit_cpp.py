@@ -26,6 +26,7 @@ from .ir import (
     CastOp,
     Comment,
     Const,
+    DeclArray,
     DeclVar,
     Expr,
     FmaOp,
@@ -136,6 +137,7 @@ class _SpmdEmitCtx:
 
     privatized: frozenset[str]
     uniform_eval: bool = False
+    privatized_arrays: frozenset[str] = frozenset()
 
 
 def _emit_expr(expr: Expr, spmd: _SpmdEmitCtx | None = None) -> str:
@@ -236,10 +238,12 @@ def _emit_expr(expr: Expr, spmd: _SpmdEmitCtx | None = None) -> str:
             raise ValueError(f"unsupported C++ MathCall: {expr.fn!r}")
         args = ", ".join(_emit_expr(a, spmd) for a in expr.args)
         return f"{fn}({args})"
-    if isinstance(expr, Load):
-        return f"{expr.buf}[{_emit_expr(expr.index, spmd)}]"
-    if isinstance(expr, VectorLoad):
-        return f"{expr.buf}[{_emit_expr(expr.index, spmd)}]"
+    if isinstance(expr, (Load, VectorLoad)):
+        idx_s = _emit_expr(expr.index, spmd)
+        if spmd is not None and expr.buf in spmd.privatized_arrays:
+            tid_s = "0" if spmd.uniform_eval else "_gc_spmd_tid"
+            return f"{expr.buf}[{tid_s}][{idx_s}]"
+        return f"{expr.buf}[{idx_s}]"
     raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
 
 
@@ -252,6 +256,7 @@ def _emit_stmts(
     in_parallel: bool = False,
     spmd: _SpmdEmitCtx | None = None,
     direct_privatized: frozenset[str] = frozenset(),
+    direct_privatized_arrays: frozenset[str] = frozenset(),
 ) -> None:
     cur_spmd = spmd
     for st in stmts:
@@ -262,7 +267,9 @@ def _emit_stmts(
             else:
                 if cur_spmd is not None and st.name in cur_spmd.privatized:
                     cur_spmd = _SpmdEmitCtx(
-                        cur_spmd.privatized - {st.name}, cur_spmd.uniform_eval
+                        cur_spmd.privatized - {st.name},
+                        cur_spmd.uniform_eval,
+                        cur_spmd.privatized_arrays,
                     )
                 out.append(f"{indent}const {_cpp_type(st.dtype)} {st.name} = {val_s};")
         elif isinstance(st, DeclVar):
@@ -274,13 +281,44 @@ def _emit_stmts(
             else:
                 if cur_spmd is not None and st.name in cur_spmd.privatized:
                     cur_spmd = _SpmdEmitCtx(
-                        cur_spmd.privatized - {st.name}, cur_spmd.uniform_eval
+                        cur_spmd.privatized - {st.name},
+                        cur_spmd.uniform_eval,
+                        cur_spmd.privatized_arrays,
                     )
                 if st.init is None:
                     out.append(f"{indent}{_cpp_type(st.dtype)} {st.name};")
                 else:
                     out.append(
                         f"{indent}{_cpp_type(st.dtype)} {st.name} = {_emit_expr(st.init, cur_spmd)};"
+                    )
+        elif isinstance(st, DeclArray):
+            ct = _cpp_type(st.dtype)
+            if cur_spmd is not None and st.name in direct_privatized_arrays:
+                if st.init is not None:
+                    init_e = f"_da_init_{st.name}"
+                    out.append(
+                        f"{indent}const {ct} {init_e} = {_emit_expr(st.init, cur_spmd)};"
+                    )
+                    out.append(
+                        f"{indent}for (int _da_i = 0; _da_i < {st.num_elems}; ++_da_i) "
+                        f"{{ {st.name}[_gc_spmd_tid][_da_i] = {init_e}; }}"
+                    )
+            else:
+                if cur_spmd is not None and st.name in cur_spmd.privatized_arrays:
+                    cur_spmd = _SpmdEmitCtx(
+                        cur_spmd.privatized,
+                        cur_spmd.uniform_eval,
+                        cur_spmd.privatized_arrays - {st.name},
+                    )
+                out.append(f"{indent}{ct} {st.name}[{st.num_elems}];")
+                if st.init is not None:
+                    init_e = f"_da_init_{st.name}"
+                    out.append(
+                        f"{indent}const {ct} {init_e} = {_emit_expr(st.init, cur_spmd)};"
+                    )
+                    out.append(
+                        f"{indent}for (int _da_i = 0; _da_i < {st.num_elems}; ++_da_i) "
+                        f"{{ {st.name}[_da_i] = {init_e}; }}"
                     )
         elif isinstance(st, Assign):
             lhs_nm = (
@@ -290,34 +328,48 @@ def _emit_stmts(
             )
             out.append(f"{indent}{lhs_nm} {st.op} {_emit_expr(st.value, cur_spmd)};")
         elif isinstance(st, Store):
+            buf_ref = (
+                f"{st.buf}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.buf in cur_spmd.privatized_arrays)
+                else st.buf
+            )
             out.append(
-                f"{indent}{st.buf}[{_emit_expr(st.index, cur_spmd)}] = {_emit_expr(st.value, cur_spmd)};"
+                f"{indent}{buf_ref}[{_emit_expr(st.index, cur_spmd)}] = {_emit_expr(st.value, cur_spmd)};"
             )
         elif isinstance(st, VectorLoadUnpack):
+            buf_ref = (
+                f"{st.buf}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.buf in cur_spmd.privatized_arrays)
+                else st.buf
+            )
             idx_s = _emit_expr(st.index, cur_spmd)
             cty = _cpp_type(st.dtype)
             for lane_i, nm in enumerate(st.dst_names):
                 lane_e = (
-                    f"{st.buf}[({idx_s}) + {lane_i}]"
+                    f"{buf_ref}[({idx_s}) + {lane_i}]"
                     if lane_i
-                    else f"{st.buf}[{idx_s}]"
+                    else f"{buf_ref}[{idx_s}]"
                 )
                 if cur_spmd is not None and nm in direct_privatized:
                     out.append(f"{indent}{nm}[_gc_spmd_tid] = {lane_e};")
                 else:
                     if cur_spmd is not None and nm in cur_spmd.privatized:
                         cur_spmd = _SpmdEmitCtx(
-                            cur_spmd.privatized - {nm}, cur_spmd.uniform_eval
+                            cur_spmd.privatized - {nm},
+                            cur_spmd.uniform_eval,
+                            cur_spmd.privatized_arrays,
                         )
                     out.append(f"{indent}const {cty} {nm} = {lane_e};")
         elif isinstance(st, VectorStore):
-            idx_s = _emit_expr(st.index, cur_spmd)
-            for lane_i, val_e in enumerate(st.values):
-                val_s = _emit_expr(val_e, cur_spmd)
-                if lane_i:
-                    out.append(f"{indent}{st.buf}[({idx_s}) + {lane_i}] = {val_s};")
-                else:
-                    out.append(f"{indent}{st.buf}[{idx_s}] = {val_s};")
+            buf_ref = (
+                f"{st.buf}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.buf in cur_spmd.privatized_arrays)
+                else st.buf
+            )
+            idx_e = _emit_expr(st.index, cur_spmd)
+            for k, v in enumerate(st.values):
+                k_idx = idx_e if k == 0 else f"({idx_e}) + {k}"
+                out.append(f"{indent}{buf_ref}[{k_idx}] = {_emit_expr(v, cur_spmd)};")
         elif isinstance(st, AtomicAdd):
             if enable_openmp and in_parallel:
                 out.append(f"{indent}#ifdef _OPENMP")
@@ -419,7 +471,11 @@ def _emit_stmts(
                 f"{st.var} += {_emit_expr(st.step, cur_spmd)}) {{"
             )
             loop_spmd = (
-                _SpmdEmitCtx(cur_spmd.privatized - {st.var}, cur_spmd.uniform_eval)
+                _SpmdEmitCtx(
+                    cur_spmd.privatized - {st.var},
+                    cur_spmd.uniform_eval,
+                    cur_spmd.privatized_arrays,
+                )
                 if cur_spmd is not None
                 else None
             )
@@ -516,6 +572,8 @@ def _emit_spmd_phase(
     *,
     privatized: frozenset[str],
     direct_privatized: frozenset[str],
+    privatized_arrays: frozenset[str] = frozenset(),
+    direct_privatized_arrays: frozenset[str] = frozenset(),
     enable_openmp: bool,
     in_parallel: bool,
 ) -> None:
@@ -543,8 +601,13 @@ def _emit_spmd_phase(
         out,
         enable_openmp=enable_openmp,
         in_parallel=in_parallel,
-        spmd=_SpmdEmitCtx(privatized=privatized, uniform_eval=False),
+        spmd=_SpmdEmitCtx(
+            privatized=privatized,
+            uniform_eval=False,
+            privatized_arrays=privatized_arrays,
+        ),
         direct_privatized=direct_privatized,
+        direct_privatized_arrays=direct_privatized_arrays,
     )
     if has_ret:
         out.append(f"{indent}  }}();")
@@ -557,6 +620,7 @@ def _emit_spmd_block(
     out: list[str],
     *,
     outer_privatized: frozenset[str],
+    outer_privatized_arrays: frozenset[str] = frozenset(),
     enable_openmp: bool,
     in_parallel: bool,
 ) -> None:
@@ -569,21 +633,35 @@ def _emit_spmd_block(
             out,
             privatized=outer_privatized,
             direct_privatized=frozenset(),
+            privatized_arrays=outer_privatized_arrays,
+            direct_privatized_arrays=frozenset(),
             enable_openmp=enable_openmp,
             in_parallel=in_parallel,
         )
         return
 
-    # Privatize direct Let/DeclVar bindings in this block so values survive barriers.
+    # Privatize direct Let/DeclVar/DeclArray bindings in this block so values survive barriers.
     direct_priv: set[str] = set()
+    direct_priv_arr: set[str] = set()
     for st in stmts:
         if isinstance(st, (Let, DeclVar)):
             out.append(f"{indent}{_cpp_type(st.dtype)} {st.name}[_gc_spmd_nt];")
             direct_priv.add(st.name)
+        elif isinstance(st, DeclArray):
+            out.append(
+                f"{indent}{_cpp_type(st.dtype)} {st.name}[_gc_spmd_nt][{st.num_elems}];"
+            )
+            direct_priv_arr.add(st.name)
 
     block_priv = outer_privatized | frozenset(direct_priv)
+    block_priv_arr = outer_privatized_arrays | frozenset(direct_priv_arr)
     direct_priv_f = frozenset(direct_priv)
-    uniform_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=True)
+    direct_priv_arr_f = frozenset(direct_priv_arr)
+    uniform_ctx = _SpmdEmitCtx(
+        privatized=block_priv,
+        uniform_eval=True,
+        privatized_arrays=block_priv_arr,
+    )
 
     pending: list[Stmt] = []
     for st in stmts:
@@ -596,6 +674,8 @@ def _emit_spmd_block(
             out,
             privatized=block_priv,
             direct_privatized=direct_priv_f,
+            privatized_arrays=block_priv_arr,
+            direct_privatized_arrays=direct_priv_arr_f,
             enable_openmp=enable_openmp,
             in_parallel=in_parallel,
         )
@@ -674,7 +754,11 @@ def _emit_spmd_block(
             out.append(f"{indent}  }}")
             out.append(f"{indent}}}")
         elif isinstance(st, WarpBallot):
-            lane_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=False)
+            lane_ctx = _SpmdEmitCtx(
+                privatized=block_priv,
+                uniform_eval=False,
+                privatized_arrays=block_priv_arr,
+            )
             dst_arr = st.dst in block_priv
             out.append(f"{indent}{{")
             out.append(
@@ -714,7 +798,11 @@ def _emit_spmd_block(
             out.append(f"{indent}  }}")
             out.append(f"{indent}}}")
         elif isinstance(st, WarpVote):
-            lane_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=False)
+            lane_ctx = _SpmdEmitCtx(
+                privatized=block_priv,
+                uniform_eval=False,
+                privatized_arrays=block_priv_arr,
+            )
             dst_arr = st.dst in block_priv
             init_v = "false" if st.op == "any" else "true"
             out.append(f"{indent}{{")
@@ -756,7 +844,11 @@ def _emit_spmd_block(
             out.append(f"{indent}  }}")
             out.append(f"{indent}}}")
         elif isinstance(st, WarpShuffle):
-            lane_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=False)
+            lane_ctx = _SpmdEmitCtx(
+                privatized=block_priv,
+                uniform_eval=False,
+                privatized_arrays=block_priv_arr,
+            )
             ct = _cpp_type(st.dtype)
             dst_arr = st.dst in block_priv
             out.append(f"{indent}{{")
@@ -868,6 +960,7 @@ def _emit_spmd_block(
                 indent + "  ",
                 out,
                 outer_privatized=block_priv - {st.var},
+                outer_privatized_arrays=block_priv_arr,
                 enable_openmp=enable_openmp,
                 in_parallel=in_parallel,
             )
@@ -879,6 +972,7 @@ def _emit_spmd_block(
                 indent + "  ",
                 out,
                 outer_privatized=block_priv,
+                outer_privatized_arrays=block_priv_arr,
                 enable_openmp=enable_openmp,
                 in_parallel=in_parallel,
             )
@@ -889,6 +983,7 @@ def _emit_spmd_block(
                     indent + "  ",
                     out,
                     outer_privatized=block_priv,
+                    outer_privatized_arrays=block_priv_arr,
                     enable_openmp=enable_openmp,
                     in_parallel=in_parallel,
                 )
@@ -900,6 +995,7 @@ def _emit_spmd_block(
                 indent + "  ",
                 out,
                 outer_privatized=block_priv,
+                outer_privatized_arrays=block_priv_arr,
                 enable_openmp=enable_openmp,
                 in_parallel=in_parallel,
             )
@@ -911,6 +1007,8 @@ def _emit_spmd_block(
         out,
         privatized=block_priv,
         direct_privatized=direct_priv_f,
+        privatized_arrays=block_priv_arr,
+        direct_privatized_arrays=direct_priv_arr_f,
         enable_openmp=enable_openmp,
         in_parallel=in_parallel,
     )

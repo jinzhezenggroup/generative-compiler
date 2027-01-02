@@ -67,6 +67,10 @@ from ..cuda_resident_dynamic_plan import (
     _NodeLocalRegion,
     _RunGroupedBatchedGemm,
 )
+from .csr_tile_match import (
+    CsrTileMatchResult,
+    match_csr_tile_loops,
+)
 from .fused_static_chain import FusedStaticChainRegion, match_fused_static_chains
 from .fusion_pipeline import (
     DynamicFusionPass,
@@ -169,6 +173,10 @@ class DynamicPipelineState:
 
     # Pass 1a..1e outputs
     csr_match: FactorizedCsrEdgeMatch | None = None
+    csr_tile_match: CsrTileMatchResult = dataclasses.field(
+        default_factory=CsrTileMatchResult
+    )
+    csr_tile_absorbed: frozenset[int] = frozenset()
     bss_matches: list[BilinearSplineScatterMatch] = dataclasses.field(
         default_factory=list
     )
@@ -503,6 +511,10 @@ class DynamicPipelineState:
             csr_barriers = csr_barriers | frozenset(eg_barriers)
         if self.rc_moment_match.barriers:
             csr_barriers = csr_barriers | self.rc_moment_match.barriers
+        if self.csr_tile_match.matches:
+            csr_barriers = csr_barriers | frozenset(
+                ctm.anchor_step for ctm in self.csr_tile_match.matches
+            )
         self.csr_barriers = csr_barriers
         self.csr_hbm_keep = csr_hbm_keep
 
@@ -742,6 +754,54 @@ def _run_csr_edge_fusion(
         matched=True,
         claimed_steps=claimed,
         detail="factorized CSR edge fusion matched",
+        role="primary",
+        cost=cost,
+    )
+
+
+def _run_csr_tile_loop(
+    state: DynamicPipelineState, claims: RegionClaimTable
+) -> PassDecision:
+    if state.has_row_edge and state.row_sym is not None and state.edge_sym is not None:
+        state.csr_tile_match = match_csr_tile_loops(
+            state.plan,
+            state.sym_shapes,
+            row_sym=state.row_sym,
+            edge_sym=state.edge_sym,
+            excluded_steps=state.csr_absorbed | claims.claimed_steps(),
+            output_step_set=state.output_step_set,
+            uniform_constants=state.uniform_constants,
+            static_offsets=state.static_offsets,
+            is_immutable_static=state.is_immutable_load_time_static,
+        )
+    if not state.csr_tile_match.matches:
+        return PassDecision(
+            "csr_tile_loop",
+            priority=15,
+            matched=False,
+            detail="0 CSR tile loop regions",
+            role="primary",
+        )
+    claimed = claims.claim(
+        "csr_tile_loop", state.csr_tile_match.absorbed_steps, allow_overlap=False
+    )
+    state.csr_tile_absorbed = frozenset(claimed)
+    state.bss_hbm_keep.update(state.csr_tile_match.hbm_keep)
+    state.csr_absorbed = state.csr_absorbed | state.csr_tile_absorbed
+    cost = estimate_steps_cost(
+        state.plan,
+        state.sym_shapes,
+        state.trace_extents,
+        claimed,
+        kept_steps=state.csr_tile_match.hbm_keep,
+        launch_count=len(state.csr_tile_match.matches),
+    )
+    return PassDecision(
+        "csr_tile_loop",
+        priority=15,
+        matched=True,
+        claimed_steps=claimed,
+        detail=f"{len(state.csr_tile_match.matches)} low_ir CSR tile loop region(s)",
         role="primary",
         cost=cost,
     )
@@ -1643,6 +1703,13 @@ def build_primary_fusion_pipeline() -> DynamicFusionPipeline:
                 10,
                 "Factorized CSR edge-map-reduce forward/backward fusion",
                 _run_csr_edge_fusion,
+                role="primary",
+            ),
+            DynamicFusionPass(
+                "csr_tile_loop",
+                15,
+                "Register/SMEM-resident low_ir CSR macro-tile loop fusion",
+                _run_csr_tile_loop,
                 role="primary",
             ),
             DynamicFusionPass(

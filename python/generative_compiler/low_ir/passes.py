@@ -27,6 +27,7 @@ from .ir import (
     CastOp,
     Comment,
     Const,
+    DeclArray,
     DeclVar,
     Expr,
     FmaOp,
@@ -273,6 +274,9 @@ def _collect_written_vars_and_bufs(
         for st in body:
             if isinstance(st, (Assign, DeclVar)):
                 mut_vars.add(st.name)
+            elif isinstance(st, DeclArray):
+                mut_vars.add(st.name)
+                written_bufs.add(st.name)
             elif isinstance(st, (Store, VectorStore, AtomicAdd)):
                 written_bufs.add(st.buf)
             elif isinstance(st, AtomicOp):
@@ -312,7 +316,7 @@ def hoist_loop_invariants(kernel: KernelFunc) -> tuple[KernelFunc, int]:
         out: list[Stmt] = []
         enclosing_bound: set[str] = set()
         for st in stmts:
-            if isinstance(st, (Let, DeclVar)):
+            if isinstance(st, (Let, DeclVar, DeclArray)):
                 enclosing_bound.add(st.name)
             elif isinstance(st, VectorLoadUnpack):
                 enclosing_bound.update(st.dst_names)
@@ -417,6 +421,11 @@ def eliminate_cse(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                 init = None if st.init is None else _subst_var_in_expr(st.init, subst)
                 _invalidate_var(st.name)
                 out.append(DeclVar(st.name, st.dtype, init))
+            elif isinstance(st, DeclArray):
+                init = None if st.init is None else _subst_var_in_expr(st.init, subst)
+                _invalidate_var(st.name)
+                _invalidate_buf(st.name)
+                out.append(DeclArray(st.name, st.dtype, st.num_elems, init))
             elif isinstance(st, Assign):
                 val = _subst_var_in_expr(st.value, subst)
                 _invalidate_var(st.name)
@@ -622,7 +631,7 @@ def eliminate_dead_code(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                 live.discard(st.name)
                 live.update(expr_free_vars(st.value))
                 kept_rev.append(st)
-            elif isinstance(st, DeclVar):
+            elif isinstance(st, (DeclVar, DeclArray)):
                 live.discard(st.name)
                 if st.init is not None:
                     live.update(expr_free_vars(st.init))
@@ -635,6 +644,11 @@ def eliminate_dead_code(kernel: KernelFunc) -> tuple[KernelFunc, int]:
             elif isinstance(st, (Store, AtomicAdd)):
                 live.update(expr_free_vars(st.index))
                 live.update(expr_free_vars(st.value))
+                kept_rev.append(st)
+            elif isinstance(st, VectorStore):
+                live.update(expr_free_vars(st.index))
+                for v in st.values:
+                    live.update(expr_free_vars(v))
                 kept_rev.append(st)
             elif isinstance(st, AtomicOp):
                 live.update(expr_free_vars(st.index))

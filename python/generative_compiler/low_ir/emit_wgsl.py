@@ -25,6 +25,7 @@ from .ir import (
     CastOp,
     Comment,
     Const,
+    DeclArray,
     DeclVar,
     Expr,
     FmaOp,
@@ -251,13 +252,17 @@ def _collect_math_helpers(stmts: typing.Sequence[Stmt]) -> frozenset[str]:
         for st in body:
             if isinstance(st, Let):
                 _walk_expr(st.value)
-            elif isinstance(st, DeclVar) and st.init is not None:
+            elif isinstance(st, (DeclVar, DeclArray)) and st.init is not None:
                 _walk_expr(st.init)
             elif isinstance(st, Assign):
                 _walk_expr(st.value)
             elif isinstance(st, (Store, AtomicAdd)):
                 _walk_expr(st.index)
                 _walk_expr(st.value)
+            elif isinstance(st, VectorStore):
+                _walk_expr(st.index)
+                for v in st.values:
+                    _walk_expr(v)
             elif isinstance(st, AtomicOp):
                 _walk_expr(st.index)
                 _walk_expr(st.value)
@@ -337,6 +342,19 @@ def _emit_stmts(
             else:
                 out.append(
                     f"{indent}var {st.name}: {wt} = {_emit_expr(st.init, scalar_params, workgroup_size)};"
+                )
+        elif isinstance(st, DeclArray):
+            wt = _wgsl_type(st.dtype)
+            out.append(f"{indent}var {st.name}: array<{wt}, {st.num_elems}>;")
+            if st.init is not None:
+                init_v = f"_da_init_{st.name}"
+                out.append(
+                    f"{indent}let {init_v}: {wt} = "
+                    f"{_emit_expr(st.init, scalar_params, workgroup_size)};"
+                )
+                out.append(
+                    f"{indent}for (var _da_i: u32 = 0u; _da_i < {st.num_elems}u; _da_i += 1u) "
+                    f"{{ {st.name}[_da_i] = {init_v}; }}"
                 )
         elif isinstance(st, Assign):
             out.append(
