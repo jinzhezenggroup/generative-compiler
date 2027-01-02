@@ -36,7 +36,6 @@ checkpoint/remat planner that:
 
 from __future__ import annotations
 
-import math
 import typing
 from dataclasses import dataclass
 
@@ -45,15 +44,11 @@ from ..ad.dynamic_remat import (
     _HIGH_COST_EW_OPS,
     _TRIVIAL_VIEW_OPS,
     AllowEinsumMode,
-    _compute_fused_remat_roofline_ai,
-    _dce_steps,
-    _dinic_min_cut,
-    _emit_remat_cone_dfs,
-    _find_fusable_phase_remat_einsums,
+    _compute_step_bpu,
     _infer_step_sym_shapes,
     _is_materialized_view,
     _pick_fanout_symbol,
-    _remat_op_flops,
+    _run_mincut_remat_core,
 )
 from ..common.cuda_target import CudaTargetInfo, cuda_hardware_profile
 from ..ir.dynamic_symbolic import DynamicAxisSpec, SymDim, _sym_product
@@ -383,6 +378,15 @@ def compute_macro_tile_phases(
     node_recv_local_phase: dict[int, int] = {}
     is_dst_red = [False] * n_steps
 
+    def _is_dst_select(nd: Node, ops: tuple[int, ...]) -> bool:
+        return (
+            dst_index_step is not None
+            and nd.op == "runtime_indexed_select"
+            and len(ops) == 2
+            and tuple(nd.attrs.get("axes", ())) == (0,)
+            and _unwrap_index_root(nodes, ops[1]) == dst_index_step
+        )
+
     # Precompute node_sym steps consumed by any non-dst_idx edge op (e.g. src_idx
     # gather or cross-hop residual state): such tensors are cross-hop node states,
     # NOT receiver-band-internal scratch, so downstream dst_idx gathers on them
@@ -391,13 +395,7 @@ def compute_macro_tile_phases(
     if node_sym is not None:
         for i, (nd, ops) in enumerate(nodes):
             if step_sym[i] == edge_sym:
-                is_dst_sel = (
-                    dst_index_step is not None
-                    and nd.op == "runtime_indexed_select"
-                    and len(ops) == 2
-                    and tuple(nd.attrs.get("axes", ())) == (0,)
-                    and _unwrap_index_root(nodes, ops[1]) == dst_index_step
-                )
+                is_dst_sel = _is_dst_select(nd, ops)
                 for op_pos, ch in enumerate(ops):
                     if step_sym[ch] == node_sym and not (is_dst_sel and op_pos == 0):
                         non_dst_node_consumers.add(ch)
@@ -487,13 +485,7 @@ def compute_macro_tile_phases(
 
         if is_big:
             # Check if this step is a receiver-local gather on dst_index_step!
-            is_dst_gather = (
-                dst_index_step is not None
-                and nd.op == "runtime_indexed_select"
-                and len(ops) == 2
-                and tuple(nd.attrs.get("axes", ())) == (0,)
-                and _unwrap_index_root(nodes, ops[1]) == dst_index_step
-            )
+            is_dst_gather = _is_dst_select(nd, ops)
             p = 0
             for op_pos, ch in enumerate(ops):
                 if step_sym[ch] != edge_sym and has_e_anc[ch]:
@@ -573,30 +565,9 @@ def compute_macro_tile_phases(
     # ACTUALLY internal to a single receiver band: consumed by a dst_idx gather
     # in the same tile_phase AND never consumed by a non-dst_idx edge gather
     # (which marks a cross-hop node state boundary such as residual node updates).
-    non_dst_node_consumers: set[int] = set()
-    for i, (nd, ops) in enumerate(nodes):
-        if step_sym[i] == edge_sym:
-            is_dst_sel = (
-                dst_index_step is not None
-                and nd.op == "runtime_indexed_select"
-                and len(ops) == 2
-                and tuple(nd.attrs.get("axes", ())) == (0,)
-                and _unwrap_index_root(nodes, ops[1]) == dst_index_step
-            )
-            for op_pos, ch in enumerate(ops):
-                if step_sym[ch] == node_sym and not (is_dst_sel and op_pos == 0):
-                    non_dst_node_consumers.add(ch)
-
     internal_consumers_by_phase: dict[int, set[int]] = {}
     for i, (nd, ops) in enumerate(nodes):
-        if (
-            step_sym[i] == edge_sym
-            and dst_index_step is not None
-            and nd.op == "runtime_indexed_select"
-            and len(ops) == 2
-            and tuple(nd.attrs.get("axes", ())) == (0,)
-            and _unwrap_index_root(nodes, ops[1]) == dst_index_step
-        ):
+        if step_sym[i] == edge_sym and _is_dst_select(nd, ops):
             ch0 = ops[0]
             p_i = tile_phase[i]
             if (
@@ -703,21 +674,9 @@ def analyze_graph_message_macro_tiles(
     n_steps = len(nodes)
     step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
     lowp_mode = str(gemm_precision).lower() in ("bf16", "fp16")
-    step_bpu = [
-        int(_sym_product(sym_shapes[i]).factor)
-        * (
-            2
-            if (
-                lowp_mode
-                and nodes[i][0].spec.dtype == "float32"
-                and int(_sym_product(sym_shapes[i]).factor) >= 8
-            )
-            else int(nodes[i][0].spec.itemsize)
-        )
-        if step_sym[i] == edge_sym
-        else 0
-        for i in range(n_steps)
-    ]
+    step_bpu = _compute_step_bpu(
+        nodes, sym_shapes, step_sym, edge_sym, lowp_mode=lowp_mode
+    )
 
     tile_phase, _, _, band_local_node_steps, internal_red_steps = (
         compute_macro_tile_phases(nodes, sym_shapes, edge_sym, node_sym, dst_idx_step)
@@ -891,351 +850,42 @@ def _run_macro_tile_mincut_remat(
 ]:
     """Macro-tile-aware exact s-t Min-Cut band-local backward recomputation.
 
-    Uses :func:`compute_macro_tile_phases` so receiver-local softmax /
-    normalization round-trips stay inside the SAME tile phase (preventing
-    redundant duplication across intra-hop softmax barriers), while running
-    exact Dinic s-t min-cut on cross-hop forward-to-backward ``(E, W)``
-    activations calibrated to the target's hardware roofline ``ai_target``.
+    Delegates the Dinic s-t min-cut solver, fused-einsum guard, JIT cone
+    emission, and DCE to :func:`~generative_compiler.ad.dynamic_remat._run_mincut_remat_core`
+    while supplying receiver-band-aware phases from
+    :func:`compute_macro_tile_phases` so intra-hop softmax / normalization
+    round-trips stay inside the same tile phase.
     """
-    n_steps = len(nodes)
-    sym_shapes = _infer_step_sym_shapes(
-        nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
-    )
-    step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
-    tile_phase, _, sub_key, _, _ = compute_macro_tile_phases(
-        nodes, sym_shapes, edge_sym, node_sym, dst_idx_step
-    )
-    max_phase = max(tile_phase, default=0)
-    if max_phase < 1:
-        return nodes, inputs, outputs, frozenset(), frozenset(), 0, False
 
-    step_bpu: list[int] = []
-    for i, (nd, _) in enumerate(nodes):
-        if step_sym[i] != edge_sym:
-            step_bpu.append(0)
-            continue
-        p = _sym_product(sym_shapes[i])
-        item_b = (
-            2
-            if (lowp_mode and nd.spec.dtype == "float32" and int(p.factor) >= 8)
-            else int(nd.spec.itemsize)
+    def _macro_tile_phase_fn(
+        nds: list[tuple[Node, tuple[int, ...]]],
+        sym_shapes: list[tuple[SymDim, ...]],
+        _step_sym: list[str | None],
+    ) -> tuple[list[int], list[int]]:
+        tile_phase, _, sub_key, _, _ = compute_macro_tile_phases(
+            nds, sym_shapes, edge_sym, node_sym, dst_idx_step
         )
-        step_bpu.append(int(p.factor) * item_b)
+        return tile_phase, sub_key
 
-    output_set = {idx for _, idx in outputs}
-
-    op_flops: list[int | None] = [None] * n_steps
-    for i, (nd, ops) in enumerate(nodes):
-        if step_sym[i] == edge_sym and nd.op not in ("input", "constant"):
-            op_flops[i] = _remat_op_flops(
-                nd,
-                ops,
-                i,
-                sym_shapes,
-                step_sym,
-                edge_sym,
-                allow_einsum=allow_einsum,
-                max_einsum_macs=max_einsum_macs,
-            )
-
-    # Group consumers per macro-tile phase (edge_sym compute + direct reductions).
-    phase_consumers: dict[int, list[int]] = {}
-    for i in range(n_steps):
-        p = tile_phase[i]
-        if p >= 1 and (step_sym[i] == edge_sym or sub_key[i] == 1):
-            phase_consumers.setdefault(p, []).append(i)
-
-    cross_use_phases: dict[int, set[int]] = {}
-    phase_cross_targets: dict[int, set[int]] = {}
-    for p, c_steps in phase_consumers.items():
-        targets_p: set[int] = set()
-        for c in c_steps:
-            for ch in nodes[c][1]:
-                if (
-                    step_sym[ch] == edge_sym
-                    and nodes[ch][0].op not in ("input", "constant")
-                    and tile_phase[ch] < p
-                ):
-                    targets_p.add(ch)
-                    cross_use_phases.setdefault(ch, set()).add(p)
-        if targets_p:
-            phase_cross_targets[p] = targets_p
-    for idx in output_set:
-        if step_sym[idx] == edge_sym:
-            cross_use_phases.setdefault(idx, set()).add(10**9)
-
-    if not phase_cross_targets:
-        return nodes, inputs, outputs, frozenset(), frozenset(), 0, False
-
-    total_cross_bpu = sum(
-        step_bpu[u]
-        for u in cross_use_phases
-        if u not in output_set
-        and not (
-            nodes[u][0].op in _TRIVIAL_VIEW_OPS
-            and not _is_materialized_view(nodes[u][0], nodes[u][1], nodes)
-        )
-    )
-    if total_cross_bpu < min_cross_bpu:
-        return nodes, inputs, outputs, frozenset(), frozenset(), 0, False
-
-    users_by_step: list[list[int]] = [[] for _ in range(n_steps)]
-    for u_i, (_, ops_u) in enumerate(nodes):
-        for ch_u in ops_u:
-            users_by_step[ch_u].append(u_i)
-
-    INF = 1 << 50
-    phase_remat_plan: dict[int, tuple[set[int], set[int]]] = {}
-    pinned_after_phase: set[int] = set(output_set)
-    all_recomputable_steps: set[int] = set()
-    all_compact_boundary: set[int] = set()
-    saved_bpu_est = 0
-    any_remat = False
-
-    for p in sorted(phase_cross_targets.keys(), reverse=True):
-        targets = phase_cross_targets[p]
-        excluded_fused: set[int] = set()
-        ai_fused_eff = (
-            _compute_fused_remat_roofline_ai(
-                target if isinstance(target, CudaTargetInfo) else None,
-                lowp_mode=lowp_mode,
-                fallback_ai=ai_target,
-            )
-            if allow_einsum == "fused_only"
-            else ai_target
-        )
-        needed_remat: set[int] = set()
-        remat_targets: set[int] = set()
-        kept_checkpoints: set[int] = set()
-
-        for _retry in range(4):
-            phase_fused_einsums = (
-                _find_fusable_phase_remat_einsums(
-                    nodes,
-                    sym_shapes,
-                    step_sym,
-                    edge_sym,
-                    tile_phase,
-                    p,
-                    targets,
-                    users=users_by_step,
-                    step_bpu=step_bpu,
-                    base_op_flops=op_flops,
-                    pinned_after_phase=pinned_after_phase,
-                    cross_use_phases=cross_use_phases,
-                    ai_target=ai_target,
-                    lowp_mode=lowp_mode,
-                    target=target if isinstance(target, CudaTargetInfo) else None,
-                    excluded_einsums=frozenset(excluded_fused),
-                )
-                if allow_einsum == "fused_only"
-                else {}
-            )
-
-            sub_nodes: set[int] = set()
-            stack = list(targets)
-            while stack:
-                v = stack.pop()
-                if v in sub_nodes:
-                    continue
-                nd_v, ops_v = nodes[v]
-                if nd_v.op in ("input", "constant") or step_sym[v] != edge_sym:
-                    continue
-                sub_nodes.add(v)
-                if op_flops[v] is None and v not in phase_fused_einsums:
-                    continue
-                for ch in ops_v:
-                    if ch not in sub_nodes:
-                        stack.append(ch)
-
-            if not sub_nodes:
-                needed_remat = set()
-                remat_targets = set()
-                kept_checkpoints = set()
-                break
-
-            ordered_sub = sorted(sub_nodes)
-            v_to_idx = {v: idx for idx, v in enumerate(ordered_sub)}
-            m = len(ordered_sub)
-            src_v = 0
-            snk_v = 1
-            n_verts = 2 + 2 * m
-            flow_edges: list[tuple[int, int, int]] = []
-
-            for idx, v in enumerate(ordered_sub):
-                vin = 2 + 2 * idx
-                vout = vin + 1
-                nd_v, ops_v = nodes[v]
-                is_free_view = (
-                    nd_v.op in _TRIVIAL_VIEW_OPS
-                    and not _is_materialized_view(nd_v, ops_v, nodes)
-                )
-                is_fused_ein = v in phase_fused_einsums
-                flops_v = phase_fused_einsums[v][0] if is_fused_ein else op_flops[v]
-
-                if flops_v is None:
-                    flow_edges.append((src_v, vin, INF))
-                elif is_free_view:
-                    pass
-                elif is_fused_ein:
-                    remat_eq = math.ceil(flops_v / ai_fused_eff)
-                    flow_edges.append((src_v, vin, max(1, remat_eq)))
-                else:
-                    remat_eq = math.ceil(flops_v / ai_target) + per_node_overhead_bytes
-                    flow_edges.append((src_v, vin, max(1, remat_eq)))
-
-                if is_free_view:
-                    flow_edges.append((vin, vout, INF))
-                else:
-                    bpu_v = max(1, step_bpu[v])
-                    if v in pinned_after_phase:
-                        save_cap = bpu_v
-                    else:
-                        rem_phases = cross_use_phases.get(v, set())
-                        earlier_other = any(q < p for q in rem_phases)
-                        save_cap = int(1.5 * bpu_v) if earlier_other else (2 * bpu_v)
-                    flow_edges.append((vin, vout, max(1, save_cap)))
-
-                if flops_v is not None:
-                    for ch in ops_v:
-                        ch_idx = v_to_idx.get(ch)
-                        if ch_idx is not None:
-                            ch_out = 2 + 2 * ch_idx + 1
-                            flow_edges.append((ch_out, vin, INF))
-
-                if v in targets:
-                    flow_edges.append((vout, snk_v, INF))
-
-            s_reach = _dinic_min_cut(n_verts, src_v, snk_v, flow_edges)
-
-            remat_set: set[int] = set()
-            remat_targets = set()
-            kept_checkpoints = set()
-            for idx, v in enumerate(ordered_sub):
-                vin = 2 + 2 * idx
-                vout = vin + 1
-                if vin not in s_reach:
-                    remat_set.add(v)
-                    if v in targets:
-                        remat_targets.add(v)
-                elif vout not in s_reach:
-                    kept_checkpoints.add(v)
-
-            needed_remat = set()
-            if remat_targets:
-                stk = list(remat_targets)
-                while stk:
-                    u = stk.pop()
-                    if u in needed_remat or u not in remat_set:
-                        continue
-                    needed_remat.add(u)
-                    for ch in nodes[u][1]:
-                        if ch in remat_set and ch not in needed_remat:
-                            stk.append(ch)
-
-            if allow_einsum == "fused_only":
-                bad_e = [
-                    e_s
-                    for e_s in needed_remat
-                    if nodes[e_s][0].op == "einsum" and e_s not in phase_fused_einsums
-                ]
-                if bad_e:
-                    excluded_fused.update(bad_e)
-                    continue
-            break
-
-        if needed_remat and remat_targets:
-            any_remat = True
-            phase_remat_plan[p] = (needed_remat, remat_targets)
-            all_recomputable_steps.update(remat_targets)
-            for u in remat_targets:
-                if u in cross_use_phases:
-                    cross_use_phases[u].discard(p)
-                if u not in pinned_after_phase:
-                    saved_bpu_est += step_bpu[u]
-            for u in targets:
-                if u not in remat_targets:
-                    pinned_after_phase.add(u)
-                    all_compact_boundary.add(u)
-            for ck in kept_checkpoints:
-                if tile_phase[ck] < p:
-                    cross_use_phases.setdefault(ck, set()).add(p)
-                    pinned_after_phase.add(ck)
-                    all_compact_boundary.add(ck)
-        else:
-            pinned_after_phase.update(targets)
-            all_compact_boundary.update(targets)
-
-    if not any_remat:
-        return (
-            nodes,
-            inputs,
-            outputs,
-            frozenset(all_compact_boundary),
-            frozenset(),
-            0,
-            False,
-        )
-
-    # Emit each phase's rematerialized cone just-in-time right before its first
-    # consumer inside the consuming macro-tile phase so cloned wide (E, W) ops
-    # stay strictly band-local in L2 scratch and never escape to full-E HBM.
-    new_nodes: list[tuple[Node, tuple[int, ...]]] = []
-    old_to_new: list[int] = [-1] * n_steps
-    phase_local_maps: dict[int, dict[int, int]] = {}
-
-    def _emit_cone_dfs(root: int, needed: set[int], local_map: dict[int, int]) -> int:
-        return _emit_remat_cone_dfs(
-            root,
-            needed,
-            local_map,
-            nodes=nodes,
-            old_to_new=old_to_new,
-            new_nodes=new_nodes,
-        )
-
-    for old_i in range(n_steps):
-        nd, ops = nodes[old_i]
-        p_cur = tile_phase[old_i]
-        if p_cur in phase_remat_plan and (
-            step_sym[old_i] == edge_sym or sub_key[old_i] == 1
-        ):
-            needed_p, remat_t_p = phase_remat_plan[p_cur]
-            local_map_p = phase_local_maps.setdefault(p_cur, {})
-            for ch in ops:
-                if ch in remat_t_p and ch not in local_map_p and old_to_new[ch] >= 0:
-                    _emit_cone_dfs(ch, needed_p, local_map_p)
-            remapped = tuple(
-                local_map_p[ch]
-                if (ch in remat_t_p and ch in local_map_p)
-                else old_to_new[ch]
-                for ch in ops
-            )
-        else:
-            remapped = tuple(old_to_new[ch] for ch in ops)
-        old_to_new[old_i] = len(new_nodes)
-        new_nodes.append((nd, remapped))
-
-    new_inputs = tuple(old_to_new[i] for i in inputs)
-    new_outputs = tuple((name, old_to_new[idx]) for name, idx in outputs)
-    new_nodes, new_inputs, new_outputs = _dce_steps(new_nodes, new_inputs, new_outputs)
-
-    # Fail-closed topological integrity check.
-    for idx_chk, (_, ops_chk) in enumerate(new_nodes):
-        for ch_chk in ops_chk:
-            if not (0 <= ch_chk < idx_chk):
-                raise RuntimeError(
-                    f"graph_macro_tile topological violation at step {idx_chk}: operand {ch_chk}"
-                )
-
-    return (
-        new_nodes,
-        new_inputs,
-        new_outputs,
-        frozenset(all_compact_boundary),
-        frozenset(all_recomputable_steps),
-        int(saved_bpu_est),
-        True,
+    return _run_mincut_remat_core(
+        nodes,
+        inputs,
+        outputs,
+        dynamic_axes=dynamic_axes,
+        symbol_order=symbol_order,
+        index_target_symbols=index_target_symbols,
+        big_sym=edge_sym,
+        ai_target=ai_target,
+        lowp_mode=lowp_mode,
+        allow_einsum=allow_einsum,
+        max_einsum_macs=max_einsum_macs,
+        per_node_overhead_bytes=per_node_overhead_bytes,
+        min_cross_bpu=min_cross_bpu,
+        reorder_by_phase=False,
+        jit_emit_before_consumer=True,
+        target=target if isinstance(target, CudaTargetInfo) else None,
+        phase_fn=_macro_tile_phase_fn,
+        diag_label="graph_macro_tile",
     )
 
 

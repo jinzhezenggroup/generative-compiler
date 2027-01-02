@@ -2,109 +2,20 @@
 
 The canonical implementation lives in :mod:`generative_compiler.backends.native_dynamic`.
 This module remains on disk to preserve legacy ``generative_compiler.tensor.native_dynamic``
-imports and downstream build-system source tracking."""
+imports and downstream build-system source tracking.
+"""
 
 from __future__ import annotations
 
-import sys
+import sys as _sys
+import typing as _typing
 
 from ..backends import native_dynamic as _impl
-from ..backends.native_dynamic import (
-    DEFAULT_INPUT_NAMES,
-    REPRESENTATIVE,
-    REPRESENTATIVE_ORBITALS,
-    TRIPLES_RESPONSE_INPUTS,
-    CudaKernelPool,
-    PackedDirectGemm,
-    add_cross_size_arena_argument,
-    arena_plan,
-    canonical_d2_consumer,
-    cpu_linalg_include_guard,
-    cross_size_arena_candidate,
-    cross_size_arena_selected,
-    default_input_access,
-    device_size_expr,
-    dim_expr,
-    emit_contraction_query,
-    emit_cpu_function,
-    emit_cpu_node,
-    emit_cuda_kernel,
-    emit_cuda_program,
-    emit_independent_admission,
-    emit_independent_cpu,
-    emit_independent_cuda,
-    emit_ordered_batch_accumulation,
-    emit_parallel_scalar_reduction_kernel,
-    emit_required_function,
-    emit_work_query,
-    execution_nodes,
-    flat_coords,
-    flat_index,
-    fraction_literal,
-    label_dims,
-    occupied_pair_declaration,
-    packed_batched_matrix_gemm,
-    packed_direct_gemm,
-    packed_matrix_gemm,
-    prepare_production,
-    prepare_program_indices,
-    reassociated_independent,
-    resolve_output_fields,
-    runtime_bound,
-    runtime_constant,
-    scaled_bilinear_cpp,
-    size_expr,
-    uses_occupied_pairs,
-    validate_dynamic_precision_schedule,
-)
+from ..backends.native_dynamic import *  # noqa: F403
 
-__all__ = [
-    "DEFAULT_INPUT_NAMES",
-    "REPRESENTATIVE",
-    "REPRESENTATIVE_ORBITALS",
-    "TRIPLES_RESPONSE_INPUTS",
-    "CudaKernelPool",
-    "PackedDirectGemm",
-    "add_cross_size_arena_argument",
-    "arena_plan",
-    "canonical_d2_consumer",
-    "cpu_linalg_include_guard",
-    "cross_size_arena_candidate",
-    "cross_size_arena_selected",
-    "default_input_access",
-    "device_size_expr",
-    "dim_expr",
-    "emit_contraction_query",
-    "emit_cpu_function",
-    "emit_cpu_node",
-    "emit_cuda_kernel",
-    "emit_cuda_program",
-    "emit_independent_admission",
-    "emit_independent_cpu",
-    "emit_independent_cuda",
-    "emit_ordered_batch_accumulation",
-    "emit_parallel_scalar_reduction_kernel",
-    "emit_required_function",
-    "emit_work_query",
-    "execution_nodes",
-    "flat_coords",
-    "flat_index",
-    "fraction_literal",
-    "label_dims",
-    "occupied_pair_declaration",
-    "packed_batched_matrix_gemm",
-    "packed_direct_gemm",
-    "packed_matrix_gemm",
-    "prepare_production",
-    "prepare_program_indices",
-    "reassociated_independent",
-    "resolve_output_fields",
-    "runtime_bound",
-    "runtime_constant",
-    "scaled_bilinear_cpp",
-    "size_expr",
-    "uses_occupied_pairs",
-    "validate_dynamic_precision_schedule",
-]
 
-sys.modules[__name__] = _impl
+def __getattr__(name: str) -> _typing.Any:
+    return getattr(_impl, name)
+
+
+_sys.modules[__name__] = _impl

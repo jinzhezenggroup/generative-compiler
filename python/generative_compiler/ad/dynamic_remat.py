@@ -749,6 +749,35 @@ def _is_materialized_view(
     return nd.op == "reshape" and bool(ops) and nodes[ops[0]][0].op == "transpose"
 
 
+def _compute_step_bpu(
+    nodes: typing.Sequence[tuple[Node, tuple[int, ...]]],
+    sym_shapes: typing.Sequence[tuple[SymDim, ...]],
+    step_sym: typing.Sequence[str | None],
+    big_sym: str,
+    *,
+    lowp_mode: bool,
+) -> list[int]:
+    """Return effective per-unit storage bytes on ``big_sym`` (0 for other symbols).
+
+    Models 2-byte BF16/FP16 storage for wide (factor >= 8) ``float32``
+    activations when ``lowp_mode`` is enabled.
+    """
+    step_bpu: list[int] = []
+    for i, (nd, _) in enumerate(nodes):
+        if step_sym[i] != big_sym:
+            step_bpu.append(0)
+            continue
+        p = _sym_product(sym_shapes[i])
+        factor = int(p.factor)
+        item_b = (
+            2
+            if (lowp_mode and nd.spec.dtype == "float32" and factor >= 8)
+            else int(nd.spec.itemsize)
+        )
+        step_bpu.append(factor * item_b)
+    return step_bpu
+
+
 def _compute_peak_bpu(
     nodes: list[tuple[Node, tuple[int, ...]]],
     outputs: tuple[tuple[str, int], ...],
@@ -1010,7 +1039,7 @@ def _dce_steps(
     return new_nodes, new_inputs, new_outputs
 
 
-def _run_mincut_remat(
+def _run_mincut_remat_core(
     nodes: list[tuple[Node, tuple[int, ...]]],
     inputs: tuple[int, ...],
     outputs: tuple[tuple[str, int], ...],
@@ -1031,13 +1060,31 @@ def _run_mincut_remat(
     pre_barrier_only: bool = False,
     elementwise_only: bool = False,
     target: typing.Any | None = None,
+    phase_fn: typing.Callable[
+        [
+            list[tuple[Node, tuple[int, ...]]],
+            list[tuple[SymDim, ...]],
+            list[str | None],
+        ],
+        tuple[list[int], list[int]],
+    ]
+    | None = None,
+    diag_label: str = "dynamic_remat",
 ) -> tuple[
     list[tuple[Node, tuple[int, ...]]],
     tuple[int, ...],
     tuple[tuple[str, int], ...],
+    frozenset[int],
+    frozenset[int],
+    int,
     bool,
 ]:
-    """Run exact s-t Min-Cut block rematerialization across all late phases."""
+    """Run exact s-t Min-Cut block rematerialization and report boundary statistics.
+
+    Shared core engine used by both :func:`_run_mincut_remat` (flat barrier
+    phases) and :func:`~generative_compiler.opt.graph_macro_tile._run_macro_tile_mincut_remat`
+    (receiver-band macro-tile phases via ``phase_fn``).
+    """
     n_steps = len(nodes)
     sym_shapes = _infer_step_sym_shapes(
         nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
@@ -1050,16 +1097,19 @@ def _run_mincut_remat(
     # phase p occupies a clean contiguous interval [lo_p, hi_p] aligned with L2 chunks.
     # For bandwidth-driven cheap elementwise remat (reorder_by_phase=False), keep
     # the original tight DFS intra-phase order so L2 chunk sizes stay maximal.
-    e_phase, _has_e_anc, sub_key = _compute_phases(
-        nodes,
-        step_sym,
-        big_sym,
-        sym_shapes=sym_shapes,
-        gemm_barrier_macs=gemm_barrier_macs,
-    )
+    if phase_fn is not None:
+        e_phase, sub_key = phase_fn(nodes, sym_shapes, step_sym)
+    else:
+        e_phase, _has_e_anc, sub_key = _compute_phases(
+            nodes,
+            step_sym,
+            big_sym,
+            sym_shapes=sym_shapes,
+            gemm_barrier_macs=gemm_barrier_macs,
+        )
     max_phase = max(e_phase, default=0)
     if max_phase < 1:
-        return nodes, inputs, outputs, False
+        return nodes, inputs, outputs, frozenset(), frozenset(), 0, False
 
     if reorder_by_phase:
         nodes, inputs, outputs = _reorder_by_phase(
@@ -1069,27 +1119,21 @@ def _run_mincut_remat(
             nodes, inputs, dynamic_axes, symbol_order, index_target_symbols
         )
         step_sym = [_sym_product(sym_shapes[i]).sym for i in range(n_steps)]
-        e_phase, _has_e_anc, sub_key = _compute_phases(
-            nodes,
-            step_sym,
-            big_sym,
-            sym_shapes=sym_shapes,
-            gemm_barrier_macs=gemm_barrier_macs,
-        )
+        if phase_fn is not None:
+            e_phase, sub_key = phase_fn(nodes, sym_shapes, step_sym)
+        else:
+            e_phase, _has_e_anc, sub_key = _compute_phases(
+                nodes,
+                step_sym,
+                big_sym,
+                sym_shapes=sym_shapes,
+                gemm_barrier_macs=gemm_barrier_macs,
+            )
 
     # Effective per-unit storage bytes (modeling 2-byte BF16/FP16 float32 activations).
-    step_bpu: list[int] = []
-    for i, (nd, _) in enumerate(nodes):
-        if step_sym[i] != big_sym:
-            step_bpu.append(0)
-            continue
-        p = _sym_product(sym_shapes[i])
-        item_b = (
-            2
-            if (lowp_mode and nd.spec.dtype == "float32" and int(p.factor) >= 8)
-            else int(nd.spec.itemsize)
-        )
-        step_bpu.append(int(p.factor) * item_b)
+    step_bpu = _compute_step_bpu(
+        nodes, sym_shapes, step_sym, big_sym, lowp_mode=lowp_mode
+    )
 
     output_set = {idx for _, idx in outputs}
 
@@ -1164,7 +1208,7 @@ def _run_mincut_remat(
             cross_use_phases.setdefault(idx, set()).add(10**9)
 
     if not phase_cross_targets:
-        return nodes, inputs, outputs, False
+        return nodes, inputs, outputs, frozenset(), frozenset(), 0, False
 
     total_cross_bpu = sum(
         step_bpu[u]
@@ -1176,7 +1220,7 @@ def _run_mincut_remat(
         )
     )
     if total_cross_bpu < min_cross_bpu:
-        return nodes, inputs, outputs, False
+        return nodes, inputs, outputs, frozenset(), frozenset(), 0, False
 
     # Process consumer phases in reverse order (latest phase first) so killing a
     # tensor's late uses drops its remaining-uses set before earlier phases run.
@@ -1189,6 +1233,9 @@ def _run_mincut_remat(
     # Per-phase planned remat: phase -> (needed_remat_set, remat_targets_set)
     phase_remat_plan: dict[int, tuple[set[int], set[int]]] = {}
     pinned_after_phase: set[int] = set(output_set)
+    all_recomputable_steps: set[int] = set()
+    all_compact_boundary: set[int] = set()
+    saved_bpu_est = 0
     any_remat = False
 
     for p in sorted(phase_cross_targets.keys(), reverse=True):
@@ -1358,24 +1405,38 @@ def _run_mincut_remat(
         if needed_remat and remat_targets:
             any_remat = True
             phase_remat_plan[p] = (needed_remat, remat_targets)
+            all_recomputable_steps.update(remat_targets)
             # Update cross-phase use sets: rematerialized targets are no longer
             # read from HBM in phase p, while any newly exposed checkpoint leaves are.
             for u in remat_targets:
                 if u in cross_use_phases:
                     cross_use_phases[u].discard(p)
+                if u not in pinned_after_phase:
+                    saved_bpu_est += step_bpu[u]
             # Mark kept targets & checkpoint leaves as pinned for earlier phases.
             for u in targets:
                 if u not in remat_targets:
                     pinned_after_phase.add(u)
+                    all_compact_boundary.add(u)
             for ck in kept_checkpoints:
                 if e_phase[ck] < p:
                     cross_use_phases.setdefault(ck, set()).add(p)
                     pinned_after_phase.add(ck)
+                    all_compact_boundary.add(ck)
         else:
             pinned_after_phase.update(targets)
+            all_compact_boundary.update(targets)
 
     if not any_remat:
-        return nodes, inputs, outputs, False
+        return (
+            nodes,
+            inputs,
+            outputs,
+            frozenset(all_compact_boundary),
+            frozenset(),
+            0,
+            False,
+        )
 
     # Emit each phase's rematerialized cone at phase entry (phase_insert_pos[p]) using
     # iterative DFS post-order over targets sorted by their first consumer step.
@@ -1449,10 +1510,70 @@ def _run_mincut_remat(
         for ch_chk in ops_chk:
             if not (0 <= ch_chk < idx_chk):
                 raise RuntimeError(
-                    f"dynamic_remat topological violation at step {idx_chk}: operand {ch_chk}"
+                    f"{diag_label} topological violation at step {idx_chk}: operand {ch_chk}"
                 )
 
-    return new_nodes, new_inputs, new_outputs, True
+    return (
+        new_nodes,
+        new_inputs,
+        new_outputs,
+        frozenset(all_compact_boundary),
+        frozenset(all_recomputable_steps),
+        int(saved_bpu_est),
+        True,
+    )
+
+
+def _run_mincut_remat(
+    nodes: list[tuple[Node, tuple[int, ...]]],
+    inputs: tuple[int, ...],
+    outputs: tuple[tuple[str, int], ...],
+    *,
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
+    symbol_order: typing.Sequence[str],
+    index_target_symbols: typing.Mapping[str, str] | None,
+    big_sym: str,
+    ai_target: float,
+    lowp_mode: bool,
+    allow_einsum: AllowEinsumMode,
+    max_einsum_macs: int = 262144,
+    per_node_overhead_bytes: int = 12,
+    min_cross_bpu: int = 1024,
+    reorder_by_phase: bool = True,
+    jit_emit_before_consumer: bool = False,
+    gemm_barrier_macs: int = 0,
+    pre_barrier_only: bool = False,
+    elementwise_only: bool = False,
+    target: typing.Any | None = None,
+) -> tuple[
+    list[tuple[Node, tuple[int, ...]]],
+    tuple[int, ...],
+    tuple[tuple[str, int], ...],
+    bool,
+]:
+    """Run exact s-t Min-Cut block rematerialization across all late phases."""
+    new_nodes, new_inputs, new_outputs, _, _, _, applied = _run_mincut_remat_core(
+        nodes,
+        inputs,
+        outputs,
+        dynamic_axes=dynamic_axes,
+        symbol_order=symbol_order,
+        index_target_symbols=index_target_symbols,
+        big_sym=big_sym,
+        ai_target=ai_target,
+        lowp_mode=lowp_mode,
+        allow_einsum=allow_einsum,
+        max_einsum_macs=max_einsum_macs,
+        per_node_overhead_bytes=per_node_overhead_bytes,
+        min_cross_bpu=min_cross_bpu,
+        reorder_by_phase=reorder_by_phase,
+        jit_emit_before_consumer=jit_emit_before_consumer,
+        gemm_barrier_macs=gemm_barrier_macs,
+        pre_barrier_only=pre_barrier_only,
+        elementwise_only=elementwise_only,
+        target=target,
+    )
+    return new_nodes, new_inputs, new_outputs, applied
 
 
 def _derive_tier0_remat_budgets(
@@ -1536,21 +1657,9 @@ def rematerialize_long_lived_dynamic_steps(
         lowp_mode=lowp_mode,
         explicit_tier0_bpu=tier0_trigger_bpu,
     )
-    step_bpu = [
-        int(_sym_product(sym_shapes[i]).factor)
-        * (
-            2
-            if (
-                lowp_mode
-                and nodes[i][0].spec.dtype == "float32"
-                and int(_sym_product(sym_shapes[i]).factor) >= 8
-            )
-            else int(nodes[i][0].spec.itemsize)
-        )
-        if step_sym[i] == big_sym
-        else 0
-        for i in range(n_steps)
-    ]
+    step_bpu = _compute_step_bpu(
+        nodes, sym_shapes, step_sym, big_sym, lowp_mode=lowp_mode
+    )
 
     def _run_secondary_tier0(
         cur_nodes: list[tuple[Node, tuple[int, ...]]],
@@ -1578,21 +1687,9 @@ def rematerialize_long_lived_dynamic_steps(
                 continue
             sec_n = len(cur_nodes)
             sec_step_sym = [_sym_product(sec_shapes[i]).sym for i in range(sec_n)]
-            sec_bpu = [
-                int(_sym_product(sec_shapes[i]).factor)
-                * (
-                    2
-                    if (
-                        lowp_mode
-                        and cur_nodes[i][0].spec.dtype == "float32"
-                        and int(_sym_product(sec_shapes[i]).factor) >= 8
-                    )
-                    else int(cur_nodes[i][0].spec.itemsize)
-                )
-                if sec_step_sym[i] == other_sym
-                else 0
-                for i in range(sec_n)
-            ]
+            sec_bpu = _compute_step_bpu(
+                cur_nodes, sec_shapes, sec_step_sym, other_sym, lowp_mode=lowp_mode
+            )
             sec_peak, _ = _compute_peak_bpu(
                 cur_nodes, cur_outputs, sec_step_sym, sec_bpu, other_sym
             )
@@ -1678,21 +1775,9 @@ def rematerialize_long_lived_dynamic_steps(
         except ValueError:
             return cur_nodes, cur_inputs, cur_outputs
         cur_sym = [_sym_product(cur_shapes[i]).sym for i in range(len(cur_nodes))]
-        cur_bpu = [
-            int(_sym_product(cur_shapes[i]).factor)
-            * (
-                2
-                if (
-                    lowp_mode
-                    and cur_nodes[i][0].spec.dtype == "float32"
-                    and int(_sym_product(cur_shapes[i]).factor) >= 8
-                )
-                else int(cur_nodes[i][0].spec.itemsize)
-            )
-            if cur_sym[i] == sym_eff
-            else 0
-            for i in range(len(cur_nodes))
-        ]
+        cur_bpu = _compute_step_bpu(
+            cur_nodes, cur_shapes, cur_sym, sym_eff, lowp_mode=lowp_mode
+        )
         pre_peak, _ = _compute_peak_bpu(
             cur_nodes, cur_outputs, cur_sym, cur_bpu, sym_eff
         )
@@ -1742,21 +1827,9 @@ def rematerialize_long_lived_dynamic_steps(
             cand_nodes, cand_inputs, dynamic_axes, symbol_order, index_target_symbols
         )
         post_sym = [_sym_product(post_shapes[i]).sym for i in range(len(cand_nodes))]
-        post_bpu = [
-            int(_sym_product(post_shapes[i]).factor)
-            * (
-                2
-                if (
-                    lowp_mode
-                    and cand_nodes[i][0].spec.dtype == "float32"
-                    and int(_sym_product(post_shapes[i]).factor) >= 8
-                )
-                else int(cand_nodes[i][0].spec.itemsize)
-            )
-            if post_sym[i] == sym_eff
-            else 0
-            for i in range(len(cand_nodes))
-        ]
+        post_bpu = _compute_step_bpu(
+            cand_nodes, post_shapes, post_sym, sym_eff, lowp_mode=lowp_mode
+        )
         post_peak, _ = _compute_peak_bpu(
             cand_nodes, cand_outputs, post_sym, post_bpu, sym_eff
         )
