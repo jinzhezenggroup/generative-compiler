@@ -1,4 +1,4 @@
-"""Apple Silicon Metal Shading Language (MSL) emitter for ``generative_compiler.low_ir``.
+"""Apple Silicon Metal Shading Language (MSL) emitter & runtime scaffold for ``low_ir``.
 
 Translates verified, legalized :class:`~generative_compiler.low_ir.ir.KernelFunc`
 and :class:`~generative_compiler.low_ir.ir.LowIrModule` trees into standalone
@@ -7,14 +7,30 @@ bindings, ``constant <name>_Params&`` scalar structs, ``threadgroup`` shared
 memory, ``threadgroup_barrier(mem_flags::mem_threadgroup)``, and
 ``simd_sum`` / ``simd_max`` / ``simd_min`` simdgroup reductions.
 
+Also provides:
+- :data:`APPLE_M3_CAPABILITIES` (fast FP32 default, ``unified_memory=True``) and
+  :data:`APPLE_M3_DF64_CAPABILITIES` (``fp64_policy="dekker_df64"`` for ~48-bit
+  emulated double precision without hardware FP64).
+- :func:`emit_metal_host_launcher`: generates a standalone Objective-C++
+  (``.mm``) host launcher using ``MTLResourceStorageModeShared`` Unified Memory
+  (zero-copy for page-aligned allocations, with automatic fallback for
+  unaligned buffers) and configurable ``MTLMathModeSafe`` / ``-fno-fast-math``
+  to preserve Knuth ``TwoSum`` rounding in Dekker ``df64`` mode.
+- :func:`compile_metal_source_to_metallib`: invokes Apple's official
+  ``xcrun -sdk macosx metal`` and ``xcrun -sdk macosx metallib`` AOT toolchain.
+
 This module is strictly stdlib-only (no NumPy, PyTorch, JAX, or GPU runtime).
 """
 
 from __future__ import annotations
 
 import math
+import subprocess
+import tempfile
 import typing
+from dataclasses import replace
 from fractions import Fraction
+from pathlib import Path
 
 from .ir import (
     Assign,
@@ -48,12 +64,13 @@ from .ir import (
     VectorLoad,
     WarpReduce,
     WhileLoop,
+    is_float_type,
 )
 from .legalize import TargetCapabilities
 from .mma import MMA_METAL_SIMDGROUP_F16, MMA_METAL_SIMDGROUP_F32
 
 # ---------------------------------------------------------------------------
-# Apple Silicon Hardware Capability Preset
+# Apple Silicon Hardware Capability Presets
 # ---------------------------------------------------------------------------
 
 APPLE_M3_CAPABILITIES = TargetCapabilities(
@@ -71,10 +88,17 @@ APPLE_M3_CAPABILITIES = TargetCapabilities(
     supports_atomics_f64=False,
     max_workgroup_size=1024,
     max_vec_width=4,
+    fp64_policy="auto",
+    unified_memory=True,
 )
 
-# Metal Shading Language lacks native 64-bit float (`double`); f64 is demoted
-# to f32 during legalization and mapped defensively to `float` here.
+APPLE_M3_DF64_CAPABILITIES = replace(
+    APPLE_M3_CAPABILITIES,
+    fp64_policy="dekker_df64",
+)
+
+# Metal Shading Language lacks native 64-bit float (`double`); f64 is either
+# demoted to f32 or lowered to Dekker df64 pairs during legalization.
 _METAL_TYPES: dict[ScalarType, str] = {
     "f16": "half",
     "bf16": "bfloat",
@@ -104,11 +128,87 @@ _METAL_MATH: dict[str, str] = {
     "copysign": "copysign",
     "atan2": "atan2",
     "isfinite": "isfinite",
+    "erf": "_gc_erf",
+    "erfc": "_gc_erfc",
 }
+
+# Portable Abramowitz & Stegun 7.1.26 erf/erfc approximations for MSL
+# (Metal's <metal_stdlib> omits erf/erfc).
+_METAL_ERF_HELPERS = """\
+static inline float _gc_erf(float x) {
+  const float ax = fabs(x);
+  const float t = 1.0f / (1.0f + 0.3275911f * ax);
+  const float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+  const float y = 1.0f - poly * exp(-(ax * ax));
+  return select(y, -y, x < 0.0f);
+}
+
+static inline float _gc_erfc(float x) {
+  return 1.0f - _gc_erf(x);
+}
+"""
 
 
 def _metal_type(dt: ScalarType) -> str:
     return _METAL_TYPES[dt]
+
+
+def _expr_uses_erf(expr: Expr) -> bool:
+    if isinstance(expr, MathCall):
+        if expr.fn in ("erf", "erfc"):
+            return True
+        return any(_expr_uses_erf(a) for a in expr.args)
+    if isinstance(expr, UnaryOp):
+        return _expr_uses_erf(expr.operand)
+    if isinstance(expr, CastOp):
+        return _expr_uses_erf(expr.value)
+    if isinstance(expr, BinaryOp):
+        return _expr_uses_erf(expr.lhs) or _expr_uses_erf(expr.rhs)
+    if isinstance(expr, FmaOp):
+        return (
+            _expr_uses_erf(expr.a) or _expr_uses_erf(expr.b) or _expr_uses_erf(expr.c)
+        )
+    if isinstance(expr, SelectOp):
+        return (
+            _expr_uses_erf(expr.cond)
+            or _expr_uses_erf(expr.true_val)
+            or _expr_uses_erf(expr.false_val)
+        )
+    if isinstance(expr, (Load, VectorLoad)):
+        return _expr_uses_erf(expr.index)
+    return False
+
+
+def _stmts_use_erf(stmts: typing.Sequence[Stmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, Let) and _expr_uses_erf(st.value):
+            return True
+        if isinstance(st, DeclVar) and st.init is not None and _expr_uses_erf(st.init):
+            return True
+        if isinstance(st, Assign) and _expr_uses_erf(st.value):
+            return True
+        if isinstance(st, (Store, AtomicAdd)) and (
+            _expr_uses_erf(st.index) or _expr_uses_erf(st.value)
+        ):
+            return True
+        if isinstance(st, ForLoop) and (
+            _expr_uses_erf(st.start)
+            or _expr_uses_erf(st.stop)
+            or _expr_uses_erf(st.step)
+            or _stmts_use_erf(st.body)
+        ):
+            return True
+        if isinstance(st, IfStmt) and (
+            _expr_uses_erf(st.cond)
+            or _stmts_use_erf(st.then_body)
+            or _stmts_use_erf(st.else_body)
+        ):
+            return True
+        if isinstance(st, WhileLoop) and (
+            _expr_uses_erf(st.cond) or _stmts_use_erf(st.body)
+        ):
+            return True
+    return False
 
 
 def _metal_const(c: Const) -> str:
@@ -197,6 +297,9 @@ def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
         if expr.fn == "log1p":
             a0 = _emit_expr(expr.args[0], scalar_params)
             return f"log(1.0f + ({a0}))"
+        if expr.fn in ("min", "max") and not is_float_type(expr.dtype):
+            args = ", ".join(_emit_expr(a, scalar_params) for a in expr.args)
+            return f"{expr.fn}({args})"
         fn = _METAL_MATH.get(expr.fn)
         if fn is None:
             raise ValueError(f"unsupported Metal MathCall: {expr.fn!r}")
@@ -205,10 +308,11 @@ def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
     if isinstance(expr, Load):
         return f"{expr.buf}[{_emit_expr(expr.index, scalar_params)}]"
     if isinstance(expr, VectorLoad):
+        # Metal Shading Language disallows C++ reinterpret_cast; use C-style pointer cast.
         idx = _emit_expr(expr.index, scalar_params)
         space = "threadgroup" if expr.memspace == "shared" else "device"
         vtype = f"{_metal_type(expr.dtype)}{expr.lanes}"
-        return f"(*(reinterpret_cast<const {space} {vtype}*>(&{expr.buf}[{idx}])))"
+        return f"(*(const {space} {vtype}*)(&{expr.buf}[{idx}]))"
     raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
 
 
@@ -390,8 +494,276 @@ def emit_metal_module(
             "#include <metal_stdlib>\n"
             "using namespace metal;\n"
         )
+    if any(_stmts_use_erf(k.body) for k in module.kernels):
+        parts.append(_METAL_ERF_HELPERS)
     if module.helper_code:
         parts.append(module.helper_code.rstrip() + "\n")
     for k in module.kernels:
         parts.append(emit_metal_kernel(k))
     return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Apple Silicon Unified Memory Host Launcher & xcrun AOT Toolchain Helper
+# ---------------------------------------------------------------------------
+
+
+def emit_metal_host_launcher(
+    module: LowIrModule,
+    *,
+    fast_math: bool = True,
+    embed_msl_source: str | None = None,
+) -> str:
+    """Emit an Objective-C++ (``.mm``) Unified Memory Metal host launcher.
+
+    The generated shared library (compiled on macOS via
+    ``clang++ -ObjC++ -std=c++17 -fobjc-arc -shared -fPIC -framework Metal -framework Foundation``)
+    uses ``MTLResourceStorageModeShared`` Unified Memory buffers (zero-copy
+    via ``newBufferWithBytesNoCopy`` whenever caller pointers and byte lengths
+    are ``vm_page_size`` aligned, with automatic shared-buffer fallback
+    otherwise).
+
+    Set ``fast_math=False`` for ``dekker_df64`` modules so Apple's Metal
+    compiler uses ``MTLMathModeSafe`` / ``fastMathEnabled = NO`` and preserves
+    exact IEEE-754 Knuth ``TwoSum`` rounding.
+    """
+    msl = (
+        emit_metal_module(module, standalone=True)
+        if embed_msl_source is None
+        else embed_msl_source
+    )
+    fast_math_lit = "true" if fast_math else "false"
+    lines: list[str] = [
+        "// Auto-generated Apple Silicon Unified Memory Metal host launcher (.mm)",
+        "#import <Foundation/Foundation.h>",
+        "#import <Metal/Metal.h>",
+        "#include <cstdint>",
+        "#include <cstdio>",
+        "#include <cstring>",
+        "#include <mutex>",
+        "#include <string>",
+        "#include <unistd.h>",
+        "#include <vector>",
+        "",
+        "namespace {",
+        f"constexpr bool kGcMetalFastMath = {fast_math_lit};",
+        'static const char* kGcMetalMslSource = R"GC_MSL_SRC(',
+        msl.rstrip(),
+        ')GC_MSL_SRC";',
+        "",
+        "struct GcMetalContext {",
+        "  id<MTLDevice> device = nil;",
+        "  id<MTLCommandQueue> queue = nil;",
+        "  id<MTLLibrary> library = nil;",
+        "  std::string device_name;",
+        "  bool initialized = false;",
+        "};",
+        "",
+        "GcMetalContext& gc_metal_ctx() {",
+        "  static GcMetalContext ctx;",
+        "  static std::once_flag once;",
+        "  std::call_once(once, []() {",
+        "    @autoreleasepool {",
+        "      ctx.device = MTLCreateSystemDefaultDevice();",
+        "      if (ctx.device == nil) {",
+        "        ctx.initialized = false;",
+        "        return;",
+        "      }",
+        "      if (ctx.device.name != nil) {",
+        "        ctx.device_name = std::string([ctx.device.name UTF8String]);",
+        "      }",
+        "      ctx.queue = [ctx.device newCommandQueue];",
+        "      MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];",
+        "#if defined(__MAC_15_0)",
+        "      if (@available(macOS 15.0, *)) {",
+        "        opts.mathMode = kGcMetalFastMath ? MTLMathModeFast : MTLMathModeSafe;",
+        "      } else {",
+        "#pragma clang diagnostic push",
+        '#pragma clang diagnostic ignored "-Wdeprecated-declarations"',
+        "        opts.fastMathEnabled = kGcMetalFastMath ? YES : NO;",
+        "#pragma clang diagnostic pop",
+        "      }",
+        "#else",
+        "      opts.fastMathEnabled = kGcMetalFastMath ? YES : NO;",
+        "#endif",
+        "      NSString* src = [NSString stringWithUTF8String:kGcMetalMslSource];",
+        "      NSError* err = nil;",
+        "      ctx.library = [ctx.device newLibraryWithSource:src options:opts error:&err];",
+        "      if (ctx.library == nil) {",
+        '        std::fprintf(stderr, "gc_metal: MSL compile failed: %s\\n",',
+        '                     err ? [[err localizedDescription] UTF8String] : "unknown");',
+        "        ctx.initialized = false;",
+        "        return;",
+        "      }",
+        "      ctx.initialized = (ctx.queue != nil);",
+        "    }",
+        "  });",
+        "  return ctx;",
+        "}",
+        "",
+        "int gc_metal_dispatch_kernel(",
+        "    const char* kernel_name,",
+        "    uint32_t num_bufs,",
+        "    const bool* readonly_flags,",
+        "    void* const* bufs,",
+        "    const uint64_t* buf_nbytes,",
+        "    const void* params_ptr,",
+        "    uint64_t params_nbytes,",
+        "    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,",
+        "    uint32_t block_x, uint32_t block_y, uint32_t block_z) {",
+        "  @autoreleasepool {",
+        "    GcMetalContext& ctx = gc_metal_ctx();",
+        "    if (!ctx.initialized) return -1;",
+        "    NSString* fn_name = [NSString stringWithUTF8String:kernel_name];",
+        "    id<MTLFunction> fn = [ctx.library newFunctionWithName:fn_name];",
+        "    if (fn == nil) {",
+        '      std::fprintf(stderr, "gc_metal: missing kernel function %s\\n", kernel_name);',
+        "      return -2;",
+        "    }",
+        "    NSError* err = nil;",
+        "    id<MTLComputePipelineState> pso =",
+        "        [ctx.device newComputePipelineStateWithFunction:fn error:&err];",
+        "    if (pso == nil) {",
+        '      std::fprintf(stderr, "gc_metal: pipeline failed for %s: %s\\n", kernel_name,',
+        '                   err ? [[err localizedDescription] UTF8String] : "unknown");',
+        "      return -3;",
+        "    }",
+        "    const size_t page_sz = static_cast<size_t>(getpagesize());",
+        "    NSMutableArray<id<MTLBuffer>>* mtl_bufs = [NSMutableArray arrayWithCapacity:num_bufs];",
+        "    std::vector<bool> zero_copy(num_bufs, false);",
+        "    for (uint32_t i = 0; i < num_bufs; ++i) {",
+        "      void* ptr = bufs[i];",
+        "      const size_t nbytes = static_cast<size_t>(buf_nbytes[i]);",
+        "      const size_t alloc_len = (nbytes > 0) ? nbytes : 4;",
+        "      const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);",
+        "      id<MTLBuffer> mb = nil;",
+        "      if (ptr != nullptr && nbytes > 0 && page_sz > 0 &&",
+        "          (addr % page_sz) == 0 && (nbytes % page_sz) == 0) {",
+        "        mb = [ctx.device newBufferWithBytesNoCopy:ptr",
+        "                                           length:alloc_len",
+        "                                          options:MTLResourceStorageModeShared",
+        "                                      deallocator:nil];",
+        "        if (mb != nil) zero_copy[i] = true;",
+        "      }",
+        "      if (mb == nil) {",
+        "        mb = [ctx.device newBufferWithLength:alloc_len",
+        "                                     options:MTLResourceStorageModeShared];",
+        "        if (mb == nil) return -4;",
+        "        if (ptr != nullptr && nbytes > 0) {",
+        "          std::memcpy([mb contents], ptr, nbytes);",
+        "        }",
+        "      }",
+        "      [mtl_bufs addObject:mb];",
+        "    }",
+        "    id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];",
+        "    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];",
+        "    [enc setComputePipelineState:pso];",
+        "    for (uint32_t i = 0; i < num_bufs; ++i) {",
+        "      [enc setBuffer:mtl_bufs[i] offset:0 atIndex:i];",
+        "    }",
+        "    if (params_ptr != nullptr && params_nbytes > 0) {",
+        "      [enc setBytes:params_ptr length:static_cast<NSUInteger>(params_nbytes) atIndex:num_bufs];",
+        "    }",
+        "    [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)",
+        "        threadsPerThreadgroup:MTLSizeMake(block_x, block_y, block_z)];",
+        "    [enc endEncoding];",
+        "    [cmd commit];",
+        "    [cmd waitUntilCompleted];",
+        "    if ([cmd error] != nil) {",
+        '      std::fprintf(stderr, "gc_metal: execution failed for %s: %s\\n", kernel_name,',
+        "                   [[[cmd error] localizedDescription] UTF8String]);",
+        "      return -5;",
+        "    }",
+        "    for (uint32_t i = 0; i < num_bufs; ++i) {",
+        "      if (!readonly_flags[i] && !zero_copy[i] && bufs[i] != nullptr && buf_nbytes[i] > 0) {",
+        "        std::memcpy(bufs[i], [mtl_bufs[i] contents], static_cast<size_t>(buf_nbytes[i]));",
+        "      }",
+        "    }",
+        "    return 0;",
+        "  }",
+        "}",
+        "}  // namespace",
+        "",
+        'extern "C" int gc_metal_is_available(void) {',
+        "  return gc_metal_ctx().initialized ? 1 : 0;",
+        "}",
+        "",
+        'extern "C" const char* gc_metal_device_name(void) {',
+        "  return gc_metal_ctx().device_name.c_str();",
+        "}",
+        "",
+    ]
+
+    for k in module.kernels:
+        buf_params = [p for p in k.params if isinstance(p, BufferParam)]
+        n_bufs = len(buf_params)
+        ro_init = ", ".join("true" if bp.readonly else "false" for bp in buf_params)
+        lines.extend(
+            (
+                f'extern "C" int {k.name}_metal_launch(',
+                "    void* const* bufs,",
+                "    const uint64_t* buf_nbytes,",
+                "    const void* params_ptr,",
+                "    uint64_t params_nbytes,",
+                "    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,",
+                "    uint32_t block_x, uint32_t block_y, uint32_t block_z) {",
+                f"  static constexpr bool kReadonly[{max(1, n_bufs)}] = {{{ro_init if n_bufs else 'true'}}};",
+                f'  return gc_metal_dispatch_kernel("{k.name}", {n_bufs}u, kReadonly, bufs, buf_nbytes,',
+                "      params_ptr, params_nbytes, grid_x, grid_y, grid_z, block_x, block_y, block_z);",
+                "}",
+                "",
+            )
+        )
+
+    return "\n".join(lines)
+
+
+def compile_metal_source_to_metallib(
+    msl_source: str,
+    output_path: str | Path,
+    *,
+    fast_math: bool = True,
+) -> Path:
+    """Compile MSL source to an Apple ``.metallib`` binary via ``xcrun metal``.
+
+    Invokes Apple's official AOT shader toolchain:
+    1. ``xcrun -sdk macosx metal [-fno-fast-math] -c <src.metal> -o <out.air>``
+    2. ``xcrun -sdk macosx metallib <out.air> -o <output_path>``
+    """
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="gc_metal_aot_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        src_path = tmp / "kernels.metal"
+        air_path = tmp / "kernels.air"
+        src_path.write_text(msl_source, encoding="utf-8")
+
+        metal_cmd = ["xcrun", "-sdk", "macosx", "metal"]
+        if not fast_math:
+            metal_cmd.append("-fno-fast-math")
+        metal_cmd.extend(["-c", str(src_path), "-o", str(air_path)])
+        proc_air = subprocess.run(
+            metal_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc_air.returncode != 0:
+            raise RuntimeError(
+                f"xcrun metal failed (rc={proc_air.returncode}):\n"
+                f"{proc_air.stderr}\n{proc_air.stdout}"
+            )
+
+        lib_cmd = ["xcrun", "-sdk", "macosx", "metallib", str(air_path), "-o", str(out)]
+        proc_lib = subprocess.run(
+            lib_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc_lib.returncode != 0:
+            raise RuntimeError(
+                f"xcrun metallib failed (rc={proc_lib.returncode}):\n"
+                f"{proc_lib.stderr}\n{proc_lib.stdout}"
+            )
+    return out

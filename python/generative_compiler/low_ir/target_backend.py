@@ -34,12 +34,19 @@ from .emit_hip import (
     emit_hip_kernel,
     emit_hip_module,
 )
-from .emit_metal import APPLE_M3_CAPABILITIES, emit_metal_kernel, emit_metal_module
+from .emit_metal import (
+    APPLE_M3_CAPABILITIES,
+    APPLE_M3_DF64_CAPABILITIES,
+    emit_metal_host_launcher,
+    emit_metal_kernel,
+    emit_metal_module,
+)
 from .emit_wgsl import emit_wgsl_kernel, emit_wgsl_module
 from .legalize import (
     LegalizationReport,
     TargetCapabilities,
     legalize_kernel_for_capabilities,
+    prefers_destination_centric_csr,
 )
 from .mma import MMA_CUDA_SM80_BF16, MMA_CUDA_SM80_F16, MMA_CUDA_SM80_TF32
 from .passes import optimize_module
@@ -88,6 +95,7 @@ CPU_CPP_CAPABILITIES = TargetCapabilities(
     supports_atomics_f64=True,
     max_workgroup_size=1024,
     max_vec_width=4,
+    unified_memory=True,
 )
 
 WEBGPU_CAPABILITIES = TargetCapabilities(
@@ -105,6 +113,11 @@ WEBGPU_CAPABILITIES = TargetCapabilities(
     supports_atomics_f64=False,
     max_workgroup_size=256,
     max_vec_width=4,
+)
+
+WEBGPU_DF64_CAPABILITIES = replace(
+    WEBGPU_CAPABILITIES,
+    fp64_policy="dekker_df64",
 )
 
 
@@ -409,6 +422,20 @@ class MetalTargetBackend:
         del emit_launch_wrappers
         return emit_metal_module(module, standalone=standalone)
 
+    def emit_host_launcher(
+        self,
+        module: LowIrModule,
+        *,
+        fast_math: bool | None = None,
+    ) -> str:
+        """Emit an Objective-C++ Unified Memory Metal host launcher for ``module``."""
+        use_fast_math = (
+            self._capabilities.effective_fp64_policy() != "dekker_df64"
+            if fast_math is None
+            else fast_math
+        )
+        return emit_metal_host_launcher(module, fast_math=use_fast_math)
+
 
 # ---------------------------------------------------------------------------
 # Public Target Registry & Unified Compiler Driver
@@ -536,12 +563,14 @@ __all__ = [
     "AMD_MI300X_CAPABILITIES",
     "AMD_RDNA3_CAPABILITIES",
     "APPLE_M3_CAPABILITIES",
+    "APPLE_M3_DF64_CAPABILITIES",
     "CPU_CPP_CAPABILITIES",
     "CUDA_SM80_CAPABILITIES",
     "CUDA_SM89_CAPABILITIES",
     "CUDA_SM90_CAPABILITIES",
     "CUDA_SM120_CAPABILITIES",
     "WEBGPU_CAPABILITIES",
+    "WEBGPU_DF64_CAPABILITIES",
     "CppTargetBackend",
     "CudaTargetBackend",
     "HipTargetBackend",
@@ -552,6 +581,7 @@ __all__ = [
     "compile_low_ir_for_target",
     "get_target_backend",
     "list_target_backends",
+    "prefers_destination_centric_csr",
     "register_target_backend",
     "unregister_target_backend",
 ]

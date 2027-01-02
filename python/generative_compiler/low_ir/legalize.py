@@ -1,14 +1,22 @@
 """Capability-driven IR-to-IR target legalization passes for ``low_ir``.
 
 Every hardware target declares its capabilities via :class:`TargetCapabilities`
-(FP64/FP16/BF16 support, shared memory budget, subgroup reduction support,
-asynchronous global-to-shared copy, MMA shapes, vector width). Before any
-target printer runs, :func:`legalize_kernel_for_capabilities` and
+(FP64/FP16/BF16 support, ``fp64_policy``, unified memory, shared memory budget,
+subgroup reduction support, asynchronous global-to-shared copy, MMA shapes,
+atomic support, and vector width). Before any target printer runs,
+:func:`legalize_kernel_for_capabilities` and
 :func:`legalize_module_for_capabilities` transform unsupported IR constructs
 into portable, verified ``low_ir`` equivalents:
 
 - :func:`lower_fp64_to_fp32`: demotes ``f64`` to ``f32`` across parameters,
-  shared buffers, expressions, and statements when ``not caps.supports_fp64``.
+  shared buffers, expressions, and statements when
+  ``caps.effective_fp64_policy() == "demote_f32"``.
+- :func:`lower_fp64_to_dekker_df64`: lowers ``f64`` into pure-AST Dekker
+  double-float ``(hi, lo)`` ``f32`` pairs (~48-bit significand using Knuth
+  ``TwoSum`` / ``QuickTwoSum`` and FMA-backed ``TwoProd``) when
+  ``caps.effective_fp64_policy() == "dekker_df64"`` — automatically giving
+  Apple Metal, WebGPU, and any other FP32-only backend high-precision FP64
+  without backend-specific emitter hacks.
 - :func:`lower_async_copy_to_sync`: rewrites :class:`AsyncCopy` (and async
   pipeline commit/wait barriers) into synchronous shared-memory loads/stores.
 - :func:`lower_warp_reduce_to_shared`: lowers :class:`WarpReduce` into a
@@ -16,14 +24,20 @@ into portable, verified ``low_ir`` equivalents:
   a target lacks native subgroup shuffle instructions.
 - :func:`scalarize_vector_loads`: lowers :class:`VectorLoad` nodes exceeding
   ``caps.max_vec_width`` into scalar :class:`Load` nodes.
+- :func:`prefers_destination_centric_csr`: advises graph/kernel lowering to
+  choose atomic-free destination-centric CSR aggregation whenever the target
+  lacks native atomic accumulation for the requested scalar dtype.
 
 This module is strictly stdlib-only (no NumPy, PyTorch, JAX, or GPU runtime).
 """
 
 from __future__ import annotations
 
+import math
+import struct
 import typing
 from dataclasses import dataclass, replace
+from fractions import Fraction
 
 from .ir import (
     Assign,
@@ -67,6 +81,13 @@ from .verify import LowIrVerificationError, verify_kernel
 if typing.TYPE_CHECKING:
     from .mma import MmaShape
 
+Fp64Policy = typing.Literal["auto", "native", "demote_f32", "dekker_df64"]
+EffectiveFp64Policy = typing.Literal["native", "demote_f32", "dekker_df64"]
+
+_VALID_FP64_POLICIES: frozenset[str] = frozenset(
+    {"auto", "native", "demote_f32", "dekker_df64"}
+)
+
 
 @dataclass(frozen=True)
 class TargetCapabilities:
@@ -86,6 +107,8 @@ class TargetCapabilities:
     supports_atomics_f64: bool = False
     max_workgroup_size: int = 1024
     max_vec_width: int = 4
+    fp64_policy: Fp64Policy = "auto"
+    unified_memory: bool = False
 
     def __post_init__(self) -> None:
         if self.max_shared_bytes < 0:
@@ -96,6 +119,38 @@ class TargetCapabilities:
             raise ValueError("max_workgroup_size must be positive")
         if self.max_vec_width < 1:
             raise ValueError("max_vec_width must be positive")
+        if self.fp64_policy not in _VALID_FP64_POLICIES:
+            raise ValueError(
+                f"unsupported fp64_policy {self.fp64_policy!r}; expected one of "
+                f"{sorted(_VALID_FP64_POLICIES)}"
+            )
+        if self.fp64_policy == "native" and not self.supports_fp64:
+            raise ValueError("fp64_policy='native' requires supports_fp64=True")
+
+    def effective_fp64_policy(self) -> EffectiveFp64Policy:
+        """Resolve ``'auto'`` against ``supports_fp64`` to a concrete policy."""
+        if self.fp64_policy == "auto":
+            return "native" if self.supports_fp64 else "demote_f32"
+        return self.fp64_policy
+
+
+def prefers_destination_centric_csr(
+    caps: TargetCapabilities,
+    dtype: ScalarType = "f64",
+) -> bool:
+    """Return True when ``caps`` should prefer atomic-free CSR aggregation.
+
+    Targets without native floating-point atomics for ``dtype`` (for example,
+    Apple Silicon Metal and WebGPU for ``f64``, or WebGPU for ``f32``) avoid
+    slow lock-emulated atomic accumulation by lowering edge/segment scatter-add
+    into destination-centric CSR pull loops
+    (:func:`~generative_compiler.low_ir.sparse_kernels.build_csr_edge_aggregate_kernel`).
+    """
+    if dtype == "f64":
+        return not caps.supports_atomics_f64
+    if dtype == "f32":
+        return not caps.supports_atomics_f32
+    return False
 
 
 @dataclass(frozen=True)
@@ -107,6 +162,7 @@ class LegalizationReport:
     vector_loads_scalarized: int = 0
     fp64_demoted: int = 0
     barriers_checked: int = 0
+    fp64_dekker_lowered: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -221,12 +277,14 @@ def _reduce_combine_expr(op: str, lhs: Expr, rhs: Expr, dtype: ScalarType) -> Ex
 def lower_warp_reduce_to_shared(
     kernel: KernelFunc,
     subgroup_size: int = 32,
+    *,
+    only_dtypes: frozenset[ScalarType] | None = None,
 ) -> tuple[KernelFunc, int]:
     """Lower ``WarpReduce`` into a race-free shared-memory tree reduction.
 
     Allocates one ``SharedBuffer("_lwr_smem_<dtype>", dtype, max_threads)`` per
-    distinct reduced scalar type and replaces each :class:`WarpReduce` with a
-    double-buffered barrier tree reduction matching ``__shfl_down_sync``
+    distinct reduced scalar type and replaces each matching :class:`WarpReduce`
+    with a double-buffered barrier tree reduction matching ``__shfl_down_sync``
     down-reduction semantics across ``width`` lanes.
     """
     if subgroup_size < 1:
@@ -353,7 +411,9 @@ def lower_warp_reduce_to_shared(
         nonlocal lowered
         out: list[Stmt] = []
         for st in stmts:
-            if isinstance(st, WarpReduce):
+            if isinstance(st, WarpReduce) and (
+                only_dtypes is None or st.dtype in only_dtypes
+            ):
                 out.extend(_expand_warp_reduce(st, lowered))
                 lowered += 1
             elif isinstance(st, ForLoop):
@@ -417,7 +477,7 @@ def scalarize_vector_loads(
 
 
 # ---------------------------------------------------------------------------
-# Pass 4: FP64 -> FP32 Demotion
+# Pass 4a: FP64 -> FP32 Demotion
 # ---------------------------------------------------------------------------
 
 
@@ -616,6 +676,721 @@ def lower_fp64_to_fp32(kernel: KernelFunc) -> tuple[KernelFunc, int]:
 
 
 # ---------------------------------------------------------------------------
+# Pass 4b: FP64 -> Pure-AST Dekker Double-Float (df64, ~48-bit significand)
+# ---------------------------------------------------------------------------
+
+
+def split_f64_to_df64_pair(value: float | Fraction) -> tuple[float, float]:
+    """Split an IEEE-754 ``float64`` into an exact Dekker ``(hi, lo)`` ``f32`` pair.
+
+    Uses only Python stdlib ``struct`` (no NumPy). Reconstructing
+    ``float(hi) + float(lo)`` recovers ~48 bits of significand (~14 decimal
+    digits), matching ``VF64-metal`` ``fast48`` and WebGPU double-single math.
+    """
+    fv = float(value)
+    if not math.isfinite(fv):
+        return (fv, 0.0)
+    max_f32 = 3.4028234663852886e38
+    if abs(fv) > max_f32:
+        clamped = math.copysign(max_f32, fv)
+        return (clamped, 0.0)
+    hi = float(struct.unpack("<f", struct.pack("<f", fv))[0])
+    residual = fv - hi
+    lo = float(struct.unpack("<f", struct.pack("<f", residual))[0])
+    return (hi, lo)
+
+
+def _expr_mentions_f64(expr: Expr) -> bool:
+    """Return True if ``expr`` or any child has ``dtype == 'f64'``."""
+    if expr.dtype == "f64":
+        return True
+    if isinstance(expr, UnaryOp):
+        return _expr_mentions_f64(expr.operand)
+    if isinstance(expr, CastOp):
+        return _expr_mentions_f64(expr.value)
+    if isinstance(expr, BinaryOp):
+        return _expr_mentions_f64(expr.lhs) or _expr_mentions_f64(expr.rhs)
+    if isinstance(expr, FmaOp):
+        return (
+            _expr_mentions_f64(expr.a)
+            or _expr_mentions_f64(expr.b)
+            or _expr_mentions_f64(expr.c)
+        )
+    if isinstance(expr, SelectOp):
+        return (
+            _expr_mentions_f64(expr.cond)
+            or _expr_mentions_f64(expr.true_val)
+            or _expr_mentions_f64(expr.false_val)
+        )
+    if isinstance(expr, MathCall):
+        return any(_expr_mentions_f64(a) for a in expr.args)
+    if isinstance(expr, (Load, VectorLoad)):
+        return _expr_mentions_f64(expr.index)
+    return False
+
+
+def _stmts_mention_f64(stmts: tuple[Stmt, ...]) -> bool:
+    """Return True if any statement in ``stmts`` touches ``f64``."""
+    for st in stmts:
+        if isinstance(st, Let):
+            if st.dtype == "f64" or _expr_mentions_f64(st.value):
+                return True
+        elif isinstance(st, DeclVar):
+            if st.dtype == "f64" or (
+                st.init is not None and _expr_mentions_f64(st.init)
+            ):
+                return True
+        elif isinstance(st, Assign):
+            if _expr_mentions_f64(st.value):
+                return True
+        elif isinstance(st, (Store, AtomicAdd)):
+            if _expr_mentions_f64(st.index) or _expr_mentions_f64(st.value):
+                return True
+        elif isinstance(st, ForLoop):
+            if (
+                st.var_dtype == "f64"
+                or _expr_mentions_f64(st.start)
+                or _expr_mentions_f64(st.stop)
+                or _expr_mentions_f64(st.step)
+                or _stmts_mention_f64(st.body)
+            ):
+                return True
+        elif isinstance(st, IfStmt):
+            if (
+                _expr_mentions_f64(st.cond)
+                or _stmts_mention_f64(st.then_body)
+                or _stmts_mention_f64(st.else_body)
+            ):
+                return True
+        elif isinstance(st, WhileLoop):
+            if _expr_mentions_f64(st.cond) or _stmts_mention_f64(st.body):
+                return True
+        elif isinstance(st, WarpReduce):
+            if st.dtype == "f64":
+                return True
+        elif isinstance(st, AsyncCopy) and (
+            _expr_mentions_f64(st.dst_index) or _expr_mentions_f64(st.src_index)
+        ):
+            return True
+    return False
+
+
+def _kernel_has_f64(kernel: KernelFunc) -> bool:
+    if any(
+        isinstance(p, (BufferParam, ScalarParam)) and p.dtype == "f64"
+        for p in kernel.params
+    ):
+        return True
+    if any(sb.dtype == "f64" for sb in kernel.shared_buffers):
+        return True
+    return _stmts_mention_f64(kernel.body)
+
+
+def lower_fp64_to_dekker_df64(
+    kernel: KernelFunc,
+    *,
+    subgroup_size: int = 32,
+) -> tuple[KernelFunc, int]:
+    """Lower ``f64`` operations into pure-AST Dekker double-float ``f32`` pairs.
+
+    ABI convention (identical across Metal, WebGPU, CPU, CUDA, and HIP):
+
+    - Every ``BufferParam(name, "f64")`` becomes ``BufferParam(name, "f32")``
+      storing interleaved ``(hi, lo)`` pairs at ``2 * idx`` and ``2 * idx + 1``
+      (matching C ``struct { float hi; float lo; }``, Metal ``float2``, and
+      WGSL ``vec2<f32>``).
+    - Every ``SharedBuffer(name, "f64", n)`` becomes
+      ``SharedBuffer(name, "f32", 2 * n)``.
+    - Every ``ScalarParam(name, "f64")`` splits into ``ScalarParam(name_hi, "f32")``
+      and ``ScalarParam(name_lo, "f32")``.
+    - Every ``f64`` ``WarpReduce`` is first lowered to a shared-memory tree
+      reduction so full ~48-bit precision is preserved across threads.
+    - ``AtomicAdd`` on an ``f64`` buffer is rejected with a clear diagnostic
+      recommending atomic-free destination-centric CSR aggregation.
+
+    Note: When compiling the resulting MSL with ``xcrun metal`` or Metal's
+    runtime compiler, disable fast-math (``-fno-fast-math`` /
+    ``MTLMathModeSafe`` / ``fastMathEnabled = NO``) so Knuth ``TwoSum`` error
+    terms are not reassociated away.
+    """
+    if not _kernel_has_f64(kernel):
+        return kernel, 0
+
+    # Lower f64 WarpReduces to shared-memory trees before Dekker expansion so
+    # reductions accumulate full (hi, lo) pairs rather than single-float shuffles.
+    cur_kernel, _ = lower_warp_reduce_to_shared(
+        kernel,
+        subgroup_size=subgroup_size,
+        only_dtypes=frozenset({"f64"}),
+    )
+
+    f64_buffers: set[str] = {
+        p.name
+        for p in cur_kernel.params
+        if isinstance(p, BufferParam) and p.dtype == "f64"
+    } | {sb.name for sb in cur_kernel.shared_buffers if sb.dtype == "f64"}
+    f64_vars: set[str] = {
+        p.name
+        for p in cur_kernel.params
+        if isinstance(p, ScalarParam) and p.dtype == "f64"
+    }
+
+    # Pre-scan local f64 declarations so Assign knows which names are f64 pairs.
+    def _scan_f64_vars(stmts: tuple[Stmt, ...]) -> None:
+        for st in stmts:
+            if isinstance(st, (Let, DeclVar)) and st.dtype == "f64":
+                f64_vars.add(st.name)
+            elif isinstance(st, ForLoop):
+                _scan_f64_vars(st.body)
+            elif isinstance(st, IfStmt):
+                _scan_f64_vars(st.then_body)
+                _scan_f64_vars(st.else_body)
+            elif isinstance(st, WhileLoop):
+                _scan_f64_vars(st.body)
+
+    _scan_f64_vars(cur_kernel.body)
+
+    used_names: set[str] = (
+        {p.name for p in cur_kernel.params}
+        | {sb.name for sb in cur_kernel.shared_buffers}
+        | {f"{v}_hi" for v in f64_vars}
+        | {f"{v}_lo" for v in f64_vars}
+    )
+    tmp_counter = 0
+    lowered_ops = 0
+
+    def _fresh(tag: str) -> str:
+        nonlocal tmp_counter
+        while True:
+            cand = f"_df{tmp_counter}_{tag}"
+            tmp_counter += 1
+            if cand not in used_names:
+                used_names.add(cand)
+                return cand
+
+    def _bind(tag: str, dtype: ScalarType, expr: Expr, out: list[Stmt]) -> Var:
+        name = _fresh(tag)
+        out.append(Let(name, dtype, expr))
+        return Var(name, dtype)
+
+    def _quick_two_sum(a: Expr, b: Expr, out: list[Stmt]) -> tuple[Expr, Expr]:
+        # Exact when |a| >= |b|: s = a + b, e = b - (s - a).
+        s = _bind("qs", "f32", BinaryOp("+", a, b, "f32"), out)
+        sa = _bind("qsa", "f32", BinaryOp("-", s, a, "f32"), out)
+        e = _bind("qe", "f32", BinaryOp("-", b, sa, "f32"), out)
+        return s, e
+
+    def _two_sum(a: Expr, b: Expr, out: list[Stmt]) -> tuple[Expr, Expr]:
+        # Knuth error-free transformation without magnitude ordering assumption.
+        s = _bind("ts", "f32", BinaryOp("+", a, b, "f32"), out)
+        v = _bind("tv", "f32", BinaryOp("-", s, a, "f32"), out)
+        sv = _bind("tsv", "f32", BinaryOp("-", s, v, "f32"), out)
+        da = _bind("tda", "f32", BinaryOp("-", a, sv, "f32"), out)
+        db = _bind("tdb", "f32", BinaryOp("-", b, v, "f32"), out)
+        e = _bind("te", "f32", BinaryOp("+", da, db, "f32"), out)
+        return s, e
+
+    def _two_prod(a: Expr, b: Expr, out: list[Stmt]) -> tuple[Expr, Expr]:
+        # Hardware FMA error-free product: p = a * b, e = fma(a, b, -p).
+        p = _bind("tp", "f32", BinaryOp("*", a, b, "f32"), out)
+        e = _bind("te", "f32", FmaOp(a, b, UnaryOp("neg", p, "f32"), "f32"), out)
+        return p, e
+
+    def _df_add(
+        a: tuple[Expr, Expr], b: tuple[Expr, Expr], out: list[Stmt]
+    ) -> tuple[Expr, Expr]:
+        ah, al = a
+        bh, bl = b
+        sh, sl = _two_sum(ah, bh, out)
+        th, tl = _two_sum(al, bl, out)
+        c = _bind("ac", "f32", BinaryOp("+", sl, th, "f32"), out)
+        vh, vl = _quick_two_sum(sh, c, out)
+        w = _bind("aw", "f32", BinaryOp("+", tl, vl, "f32"), out)
+        return _quick_two_sum(vh, w, out)
+
+    def _df_neg(a: tuple[Expr, Expr]) -> tuple[Expr, Expr]:
+        return UnaryOp("neg", a[0], "f32"), UnaryOp("neg", a[1], "f32")
+
+    def _df_sub(
+        a: tuple[Expr, Expr], b: tuple[Expr, Expr], out: list[Stmt]
+    ) -> tuple[Expr, Expr]:
+        return _df_add(a, _df_neg(b), out)
+
+    def _df_mul(
+        a: tuple[Expr, Expr], b: tuple[Expr, Expr], out: list[Stmt]
+    ) -> tuple[Expr, Expr]:
+        ah, al = a
+        bh, bl = b
+        ph, pl = _two_prod(ah, bh, out)
+        cross = _bind(
+            "mc",
+            "f32",
+            FmaOp(ah, bl, BinaryOp("*", al, bh, "f32"), "f32"),
+            out,
+        )
+        pl_c = _bind("mpl", "f32", BinaryOp("+", pl, cross, "f32"), out)
+        return _quick_two_sum(ph, pl_c, out)
+
+    def _df_div(
+        a: tuple[Expr, Expr], b: tuple[Expr, Expr], out: list[Stmt]
+    ) -> tuple[Expr, Expr]:
+        ah, al = a
+        bh, bl = b
+        q1 = _bind("dq1", "f32", BinaryOp("/", ah, bh, "f32"), out)
+        prod = _df_mul((q1, Const(0.0, "f32")), (bh, bl), out)
+        rem_h, _rem_l = _df_sub((ah, al), prod, out)
+        q2 = _bind("dq2", "f32", BinaryOp("/", rem_h, bh, "f32"), out)
+        return _quick_two_sum(q1, q2, out)
+
+    def _df_sqrt(a: tuple[Expr, Expr], out: list[Stmt]) -> tuple[Expr, Expr]:
+        ah, al = a
+        pos = _bind("sq_pos", "bool", BinaryOp(">", ah, Const(0.0, "f32"), "bool"), out)
+        safe_ah = _bind("sq_a", "f32", SelectOp(pos, ah, Const(1.0, "f32"), "f32"), out)
+        x = _bind("sq_x", "f32", MathCall("sqrt", (safe_ah,), "f32"), out)
+        x2 = _df_mul((x, Const(0.0, "f32")), (x, Const(0.0, "f32")), out)
+        rh, _rl = _df_sub((ah, al), x2, out)
+        two_x = _bind("sq_2x", "f32", BinaryOp("*", Const(2.0, "f32"), x, "f32"), out)
+        dx = _bind("sq_dx", "f32", BinaryOp("/", rh, two_x, "f32"), out)
+        qh, ql = _quick_two_sum(x, dx, out)
+        out_h = _bind("sq_h", "f32", SelectOp(pos, qh, Const(0.0, "f32"), "f32"), out)
+        out_l = _bind("sq_l", "f32", SelectOp(pos, ql, Const(0.0, "f32"), "f32"), out)
+        return out_h, out_l
+
+    def _df_cmp(
+        op: str, a: tuple[Expr, Expr], b: tuple[Expr, Expr], out: list[Stmt]
+    ) -> Expr:
+        ah, al = a
+        bh, bl = b
+        eq_hi = _bind("ceq", "bool", BinaryOp("==", ah, bh, "bool"), out)
+        if op == "==":
+            return BinaryOp("&&", eq_hi, BinaryOp("==", al, bl, "bool"), "bool")
+        if op == "!=":
+            return BinaryOp(
+                "||",
+                BinaryOp("!=", ah, bh, "bool"),
+                BinaryOp("!=", al, bl, "bool"),
+                "bool",
+            )
+        if op in ("<", "<=", ">", ">="):
+            strict_hi = "<" if op in ("<", "<=") else ">"
+            return BinaryOp(
+                "||",
+                BinaryOp(strict_hi, ah, bh, "bool"),
+                BinaryOp("&&", eq_hi, BinaryOp(op, al, bl, "bool"), "bool"),
+                "bool",
+            )
+        raise ValueError(f"unsupported f64 comparison op: {op!r}")
+
+    def _pair_index(idx_expr: Expr, out: list[Stmt]) -> tuple[Expr, Expr]:
+        idx_low = _lower_non_f64_expr(idx_expr, out)
+        dt = idx_low.dtype
+        two = Const(2, dt)
+        one = Const(1, dt)
+        base = _bind("idx2", dt, BinaryOp("*", idx_low, two, dt), out)
+        return base, BinaryOp("+", base, one, dt)
+
+    def _lower_f64_expr(expr: Expr, out: list[Stmt]) -> tuple[Expr, Expr]:
+        nonlocal lowered_ops
+        lowered_ops += 1
+        if isinstance(expr, Var):
+            return Var(f"{expr.name}_hi", "f32"), Var(f"{expr.name}_lo", "f32")
+        if isinstance(expr, Const):
+            v = expr.value
+            fv = float(v) if isinstance(v, (int, float, Fraction)) else float(int(v))
+            hi_f, lo_f = split_f64_to_df64_pair(fv)
+            return Const(hi_f, "f32"), Const(lo_f, "f32")
+        if isinstance(expr, (Load, VectorLoad)):
+            idx0, idx1 = _pair_index(expr.index, out)
+            hi = _bind(
+                "ldh",
+                "f32",
+                Load(
+                    expr.buf,
+                    idx0,
+                    "f32",
+                    readonly_cache=expr.readonly_cache,
+                    memspace=expr.memspace,
+                ),
+                out,
+            )
+            lo = _bind(
+                "ldl",
+                "f32",
+                Load(
+                    expr.buf,
+                    idx1,
+                    "f32",
+                    readonly_cache=expr.readonly_cache,
+                    memspace=expr.memspace,
+                ),
+                out,
+            )
+            return hi, lo
+        if isinstance(expr, CastOp):
+            if expr.value.dtype == "f64":
+                return _lower_f64_expr(expr.value, out)
+            val_low = _lower_non_f64_expr(expr.value, out)
+            hi_e = val_low if val_low.dtype == "f32" else CastOp(val_low, "f32")
+            return hi_e, Const(0.0, "f32")
+        if isinstance(expr, UnaryOp):
+            inner = _lower_f64_expr(expr.operand, out)
+            if expr.op == "neg":
+                return _df_neg(inner)
+            if expr.op == "abs":
+                neg = _bind(
+                    "aneg",
+                    "bool",
+                    BinaryOp("<", inner[0], Const(0.0, "f32"), "bool"),
+                    out,
+                )
+                return (
+                    SelectOp(neg, UnaryOp("neg", inner[0], "f32"), inner[0], "f32"),
+                    SelectOp(neg, UnaryOp("neg", inner[1], "f32"), inner[1], "f32"),
+                )
+            raise ValueError(f"unsupported f64 UnaryOp under dekker_df64: {expr.op!r}")
+        if isinstance(expr, BinaryOp):
+            lhs = _lower_f64_expr(expr.lhs, out)
+            rhs = _lower_f64_expr(expr.rhs, out)
+            if expr.op == "+":
+                return _df_add(lhs, rhs, out)
+            if expr.op == "-":
+                return _df_sub(lhs, rhs, out)
+            if expr.op == "*":
+                return _df_mul(lhs, rhs, out)
+            if expr.op == "/":
+                return _df_div(lhs, rhs, out)
+            raise ValueError(f"unsupported f64 BinaryOp under dekker_df64: {expr.op!r}")
+        if isinstance(expr, FmaOp):
+            a_df = _lower_f64_expr(expr.a, out)
+            b_df = _lower_f64_expr(expr.b, out)
+            c_df = _lower_f64_expr(expr.c, out)
+            return _df_add(_df_mul(a_df, b_df, out), c_df, out)
+        if isinstance(expr, SelectOp):
+            cond = _lower_non_f64_expr(expr.cond, out)
+            t_df = _lower_f64_expr(expr.true_val, out)
+            f_df = _lower_f64_expr(expr.false_val, out)
+            return (
+                SelectOp(cond, t_df[0], f_df[0], "f32"),
+                SelectOp(cond, t_df[1], f_df[1], "f32"),
+            )
+        if isinstance(expr, MathCall):
+            if expr.fn == "sqrt":
+                return _df_sqrt(_lower_f64_expr(expr.args[0], out), out)
+            if expr.fn == "rsqrt":
+                sq = _df_sqrt(_lower_f64_expr(expr.args[0], out), out)
+                return _df_div((Const(1.0, "f32"), Const(0.0, "f32")), sq, out)
+            if expr.fn in ("min", "max"):
+                a_df = _lower_f64_expr(expr.args[0], out)
+                b_df = _lower_f64_expr(expr.args[1], out)
+                cmp_op = "<" if expr.fn == "min" else ">"
+                pick_a = _bind("mm", "bool", _df_cmp(cmp_op, a_df, b_df, out), out)
+                return (
+                    SelectOp(pick_a, a_df[0], b_df[0], "f32"),
+                    SelectOp(pick_a, a_df[1], b_df[1], "f32"),
+                )
+            if expr.fn == "copysign":
+                a_df = _lower_f64_expr(expr.args[0], out)
+                b_df = _lower_f64_expr(expr.args[1], out)
+                a_neg = BinaryOp("<", a_df[0], Const(0.0, "f32"), "bool")
+                b_neg = BinaryOp("<", b_df[0], Const(0.0, "f32"), "bool")
+                flip = _bind("cs", "bool", BinaryOp("!=", a_neg, b_neg, "bool"), out)
+                return (
+                    SelectOp(flip, UnaryOp("neg", a_df[0], "f32"), a_df[0], "f32"),
+                    SelectOp(flip, UnaryOp("neg", a_df[1], "f32"), a_df[1], "f32"),
+                )
+            # Transcendental / rounding fallback evaluates in f32 on (hi + lo).
+            f32_args: list[Expr] = []
+            for a in expr.args:
+                if a.dtype == "f64":
+                    ah, al = _lower_f64_expr(a, out)
+                    f32_args.append(BinaryOp("+", ah, al, "f32"))
+                else:
+                    f32_args.append(_lower_non_f64_expr(a, out))
+            return MathCall(expr.fn, tuple(f32_args), "f32"), Const(0.0, "f32")
+        raise TypeError(
+            f"unsupported f64 Expr node under dekker_df64: {type(expr).__name__}"
+        )
+
+    def _lower_non_f64_expr(expr: Expr, out: list[Stmt]) -> Expr:
+        nonlocal lowered_ops
+        if expr.dtype == "f64":
+            ah, al = _lower_f64_expr(expr, out)
+            return BinaryOp("+", ah, al, "f32")
+        if isinstance(expr, (Var, Const, IntrinsicIdx)):
+            return expr
+        if isinstance(expr, UnaryOp):
+            return UnaryOp(expr.op, _lower_non_f64_expr(expr.operand, out), expr.dtype)
+        if isinstance(expr, CastOp):
+            if expr.value.dtype == "f64":
+                lowered_ops += 1
+                ah, al = _lower_f64_expr(expr.value, out)
+                summed = BinaryOp("+", ah, al, "f32")
+                if expr.dtype == "f32":
+                    return summed
+                return CastOp(summed, expr.dtype)
+            return CastOp(_lower_non_f64_expr(expr.value, out), expr.dtype)
+        if isinstance(expr, BinaryOp):
+            if expr.lhs.dtype == "f64" or expr.rhs.dtype == "f64":
+                lowered_ops += 1
+                lhs_df = (
+                    _lower_f64_expr(expr.lhs, out)
+                    if expr.lhs.dtype == "f64"
+                    else (_lower_non_f64_expr(expr.lhs, out), Const(0.0, "f32"))
+                )
+                rhs_df = (
+                    _lower_f64_expr(expr.rhs, out)
+                    if expr.rhs.dtype == "f64"
+                    else (_lower_non_f64_expr(expr.rhs, out), Const(0.0, "f32"))
+                )
+                return _df_cmp(expr.op, lhs_df, rhs_df, out)
+            return BinaryOp(
+                expr.op,
+                _lower_non_f64_expr(expr.lhs, out),
+                _lower_non_f64_expr(expr.rhs, out),
+                expr.dtype,
+            )
+        if isinstance(expr, FmaOp):
+            return FmaOp(
+                _lower_non_f64_expr(expr.a, out),
+                _lower_non_f64_expr(expr.b, out),
+                _lower_non_f64_expr(expr.c, out),
+                expr.dtype,
+            )
+        if isinstance(expr, SelectOp):
+            return SelectOp(
+                _lower_non_f64_expr(expr.cond, out),
+                _lower_non_f64_expr(expr.true_val, out),
+                _lower_non_f64_expr(expr.false_val, out),
+                expr.dtype,
+            )
+        if isinstance(expr, MathCall):
+            if (
+                expr.fn == "isfinite"
+                and len(expr.args) == 1
+                and expr.args[0].dtype == "f64"
+            ):
+                lowered_ops += 1
+                ah, al = _lower_f64_expr(expr.args[0], out)
+                return BinaryOp(
+                    "&&",
+                    MathCall("isfinite", (ah,), "bool"),
+                    MathCall("isfinite", (al,), "bool"),
+                    "bool",
+                )
+            return MathCall(
+                expr.fn,
+                tuple(_lower_non_f64_expr(a, out) for a in expr.args),
+                expr.dtype,
+            )
+        if isinstance(expr, Load):
+            return Load(
+                expr.buf,
+                _lower_non_f64_expr(expr.index, out),
+                expr.dtype,
+                readonly_cache=expr.readonly_cache,
+                memspace=expr.memspace,
+            )
+        if isinstance(expr, VectorLoad):
+            return VectorLoad(
+                expr.buf,
+                _lower_non_f64_expr(expr.index, out),
+                expr.dtype,
+                lanes=expr.lanes,
+                readonly_cache=expr.readonly_cache,
+                memspace=expr.memspace,
+            )
+        raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
+
+    def _lower_block(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
+        nonlocal lowered_ops
+        out: list[Stmt] = []
+        for st in stmts:
+            if isinstance(st, Let):
+                if st.dtype == "f64":
+                    hi_e, lo_e = _lower_f64_expr(st.value, out)
+                    out.append(Let(f"{st.name}_hi", "f32", hi_e))
+                    out.append(Let(f"{st.name}_lo", "f32", lo_e))
+                else:
+                    out.append(
+                        Let(st.name, st.dtype, _lower_non_f64_expr(st.value, out))
+                    )
+            elif isinstance(st, DeclVar):
+                if st.dtype == "f64":
+                    if st.init is None:
+                        out.append(DeclVar(f"{st.name}_hi", "f32", None))
+                        out.append(DeclVar(f"{st.name}_lo", "f32", None))
+                    else:
+                        hi_e, lo_e = _lower_f64_expr(st.init, out)
+                        out.append(DeclVar(f"{st.name}_hi", "f32", hi_e))
+                        out.append(DeclVar(f"{st.name}_lo", "f32", lo_e))
+                else:
+                    init_e = (
+                        None if st.init is None else _lower_non_f64_expr(st.init, out)
+                    )
+                    out.append(DeclVar(st.name, st.dtype, init_e))
+            elif isinstance(st, Assign):
+                if st.name in f64_vars:
+                    rhs_expr: Expr = st.value
+                    if st.op != "=":
+                        bin_op = st.op[0]  # "+=" -> "+", etc.
+                        rhs_expr = BinaryOp(
+                            typing.cast("typing.Any", bin_op),
+                            Var(st.name, "f64"),
+                            st.value,
+                            "f64",
+                        )
+                    hi_e, lo_e = _lower_f64_expr(rhs_expr, out)
+                    out.append(Assign(f"{st.name}_hi", hi_e, "="))
+                    out.append(Assign(f"{st.name}_lo", lo_e, "="))
+                else:
+                    out.append(
+                        Assign(st.name, _lower_non_f64_expr(st.value, out), st.op)
+                    )
+            elif isinstance(st, Store):
+                if st.buf in f64_buffers or st.value.dtype == "f64":
+                    idx0, idx1 = _pair_index(st.index, out)
+                    hi_e, lo_e = _lower_f64_expr(st.value, out)
+                    out.append(Store(st.buf, idx0, hi_e, st.memspace))
+                    out.append(Store(st.buf, idx1, lo_e, st.memspace))
+                else:
+                    out.append(
+                        Store(
+                            st.buf,
+                            _lower_non_f64_expr(st.index, out),
+                            _lower_non_f64_expr(st.value, out),
+                            st.memspace,
+                        )
+                    )
+            elif isinstance(st, AtomicAdd):
+                if st.buf in f64_buffers or st.value.dtype == "f64":
+                    raise LowIrVerificationError(
+                        f"kernel {cur_kernel.name!r}: AtomicAdd on f64 buffer {st.buf!r} "
+                        "is unsupported under fp64_policy='dekker_df64'; prefer "
+                        "atomic-free destination-centric CSR aggregation "
+                        "(build_csr_edge_aggregate_kernel / prefers_destination_centric_csr)"
+                    )
+                out.append(
+                    AtomicAdd(
+                        st.buf,
+                        _lower_non_f64_expr(st.index, out),
+                        _lower_non_f64_expr(st.value, out),
+                        st.memspace,
+                    )
+                )
+            elif isinstance(st, ForLoop):
+                out.append(
+                    ForLoop(
+                        st.var,
+                        _lower_non_f64_expr(st.start, out),
+                        _lower_non_f64_expr(st.stop, out),
+                        _lower_block(st.body),
+                        _lower_non_f64_expr(st.step, out),
+                        st.var_dtype,
+                        st.parallel,
+                        st.unroll,
+                    )
+                )
+            elif isinstance(st, IfStmt):
+                cond_e = _lower_non_f64_expr(st.cond, out)
+                out.append(
+                    IfStmt(
+                        cond_e,
+                        _lower_block(st.then_body),
+                        _lower_block(st.else_body),
+                        st.uniform,
+                    )
+                )
+            elif isinstance(st, WhileLoop):
+                cond_prelude: list[Stmt] = []
+                cond_e = _lower_non_f64_expr(st.cond, cond_prelude)
+                if not cond_prelude:
+                    out.append(WhileLoop(cond_e, _lower_block(st.body), st.uniform))
+                else:
+                    cond_flag = _fresh("wcond")
+                    out.extend(cond_prelude)
+                    out.append(DeclVar(cond_flag, "bool", cond_e))
+                    re_eval: list[Stmt] = []
+                    cond_next = _lower_non_f64_expr(st.cond, re_eval)
+                    re_eval.append(Assign(cond_flag, cond_next))
+                    out.append(
+                        WhileLoop(
+                            Var(cond_flag, "bool"),
+                            (*_lower_block(st.body), *re_eval),
+                            st.uniform,
+                        )
+                    )
+            elif isinstance(st, AsyncCopy):
+                if st.dst_shared in f64_buffers or st.src_global in f64_buffers:
+                    lowered_ops += 1
+                    dst0, dst1 = _pair_index(st.dst_index, out)
+                    src0, src1 = _pair_index(st.src_index, out)
+                    out.append(
+                        Store(
+                            st.dst_shared,
+                            dst0,
+                            Load(st.src_global, src0, "f32", memspace="global"),
+                            memspace="shared",
+                        )
+                    )
+                    out.append(
+                        Store(
+                            st.dst_shared,
+                            dst1,
+                            Load(st.src_global, src1, "f32", memspace="global"),
+                            memspace="shared",
+                        )
+                    )
+                else:
+                    out.append(
+                        AsyncCopy(
+                            st.dst_shared,
+                            _lower_non_f64_expr(st.dst_index, out),
+                            st.src_global,
+                            _lower_non_f64_expr(st.src_index, out),
+                            st.num_bytes,
+                        )
+                    )
+            else:
+                out.append(st)
+        return tuple(out)
+
+    new_params: list[KernelParam] = []
+    for p in cur_kernel.params:
+        if isinstance(p, BufferParam):
+            if p.dtype == "f64":
+                lowered_ops += 1
+                new_params.append(replace(p, dtype="f32"))
+            else:
+                new_params.append(p)
+        elif isinstance(p, ScalarParam):
+            if p.dtype == "f64":
+                lowered_ops += 1
+                new_params.append(ScalarParam(f"{p.name}_hi", "f32"))
+                new_params.append(ScalarParam(f"{p.name}_lo", "f32"))
+            else:
+                new_params.append(p)
+
+    new_shared: list[SharedBuffer] = []
+    for sb in cur_kernel.shared_buffers:
+        if sb.dtype == "f64":
+            lowered_ops += 1
+            new_shared.append(SharedBuffer(sb.name, "f32", 2 * sb.num_elems))
+        else:
+            new_shared.append(sb)
+
+    new_body = _lower_block(cur_kernel.body)
+    return (
+        replace(
+            cur_kernel,
+            params=tuple(new_params),
+            shared_buffers=tuple(new_shared),
+            body=new_body,
+        ),
+        lowered_ops,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Unified Capability-Driven Legalization Drivers
 # ---------------------------------------------------------------------------
 
@@ -627,30 +1402,49 @@ def legalize_kernel_for_capabilities(
     """Run all applicable legalization passes for ``caps`` and verify the result.
 
     Pass ordering matters:
-    1. ``lower_fp64_to_fp32`` runs first so shared-memory buffers and warp
-       reductions shrink to 4-byte elements before budget verification and
-       before shared-memory tree-reduction buffers are allocated.
-    2. ``lower_async_copy_to_sync`` removes PTX ``cp.async`` operations.
-    3. ``lower_warp_reduce_to_shared`` expands subgroup shuffles on targets
-       without native subgroup reductions.
+
+    1. ``lower_async_copy_to_sync`` removes PTX ``cp.async`` operations before
+       ``dekker_df64`` so global-to-shared ``f64`` copies become paired ``f32``
+       loads/stores cleanly.
+    2. FP64 legalization dispatches on ``caps.effective_fp64_policy()``:
+
+       - ``"native"``: keeps ``f64`` intact.
+       - ``"demote_f32"``: runs :func:`lower_fp64_to_fp32` (halving shared-memory
+         footprint before budget verification).
+       - ``"dekker_df64"``: runs :func:`lower_fp64_to_dekker_df64` (preserving
+         ~48-bit significand precision in portable ``f32`` pairs).
+
+    3. ``lower_warp_reduce_to_shared`` expands remaining subgroup shuffles on
+       targets without native subgroup reductions.
     4. ``scalarize_vector_loads`` enforces ``caps.max_vec_width``.
     5. :func:`verify_kernel` checks structural invariants and
        ``caps.max_shared_bytes``.
     """
     cur = kernel
     fp64_cnt = 0
+    dekker_cnt = 0
     async_cnt = 0
     warp_cnt = 0
     vec_cnt = 0
 
-    if not caps.supports_fp64:
-        cur, fp64_cnt = lower_fp64_to_fp32(cur)
-
     if not caps.supports_async_copy:
         cur, async_cnt = lower_async_copy_to_sync(cur)
 
+    policy = caps.effective_fp64_policy()
+    if policy == "demote_f32":
+        cur, fp64_cnt = lower_fp64_to_fp32(cur)
+    elif policy == "dekker_df64":
+        cur, f64_warp_cnt = lower_warp_reduce_to_shared(
+            cur, caps.subgroup_size, only_dtypes=frozenset({"f64"})
+        )
+        warp_cnt += f64_warp_cnt
+        cur, dekker_cnt = lower_fp64_to_dekker_df64(
+            cur, subgroup_size=caps.subgroup_size
+        )
+
     if not caps.supports_subgroup_reduce:
-        cur, warp_cnt = lower_warp_reduce_to_shared(cur, caps.subgroup_size)
+        cur, rem_warp_cnt = lower_warp_reduce_to_shared(cur, caps.subgroup_size)
+        warp_cnt += rem_warp_cnt
 
     cur, vec_cnt = scalarize_vector_loads(cur, caps.max_vec_width)
 
@@ -674,6 +1468,7 @@ def legalize_kernel_for_capabilities(
         vector_loads_scalarized=vec_cnt,
         fp64_demoted=fp64_cnt,
         barriers_checked=stats.num_barriers,
+        fp64_dekker_lowered=dekker_cnt,
     )
     return cur, report
 
