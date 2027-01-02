@@ -14,8 +14,14 @@ import generative_compiler.opt as gc_opt
 import generative_compiler.tensor as gc_tensor
 from generative_compiler.tensor import (
     cpu_resident_dynamic_emit,
+    cuda_dag_schedule,
+    cuda_plan,
     cuda_resident_dynamic_emit,
+    cuda_workspace_budget,
     webgpu_emit,
+)
+from generative_compiler.tensor._cuda_dynamic import (
+    fusion_pipeline as tensor_fusion_pipeline,
 )
 
 
@@ -43,6 +49,20 @@ def test_layered_packages_preserve_object_identity_with_tensor_compat_layer() ->
         gc_cuda.emit_cuda_resident_dynamic_source
         is cuda_resident_dynamic_emit.emit_cuda_resident_dynamic_source
     )
+    assert gc_cuda.plan_cuda is cuda_plan.plan_cuda
+    assert gc_cuda.DagOp is cuda_dag_schedule.DagOp
+    assert (
+        gc_cuda.estimate_dynamic_cuda_workspace
+        is cuda_workspace_budget.estimate_dynamic_cuda_workspace
+    )
+    assert gc_cuda.DynamicFusionPipeline is tensor_fusion_pipeline.DynamicFusionPipeline
+    # Monkeypatch compatibility: legacy tensor.cuda_* shims alias the exact
+    # canonical module objects under generative_compiler.backends.cuda.
+    import generative_compiler.backends.cuda.cuda_plan as canonical_cuda_plan
+    import generative_compiler.backends.cuda.cuda_resident_dynamic_emit as canonical_cuda_dyn_emit
+
+    assert cuda_plan is canonical_cuda_plan
+    assert cuda_resident_dynamic_emit is canonical_cuda_dyn_emit
     assert (
         gc_wasm.emit_cpu_resident_dynamic_source
         is cpu_resident_dynamic_emit.emit_cpu_resident_dynamic_source
@@ -94,6 +114,29 @@ def test_canonical_implementations_live_in_layered_packages() -> None:
     assert (
         gc_webgpu.emit_webgpu_dynamic_bundle.__module__
         == "generative_compiler.backends.webgpu.webgpu_emit"
+    )
+
+    assert gc_cuda.plan_cuda.__module__ == "generative_compiler.backends.cuda.cuda_plan"
+    assert (
+        gc_cuda.emit_cuda_resident_dynamic_source.__module__
+        == "generative_compiler.backends.cuda.cuda_resident_dynamic_emit"
+    )
+    assert (
+        gc_cuda.estimate_dynamic_cuda_workspace.__module__
+        == "generative_compiler.backends.cuda.cuda_workspace_budget"
+    )
+    assert gc_cuda.DagOp.__module__ == "generative_compiler.common.dag_schedule"
+    assert (
+        gc_cuda.coalesce_symbolic_dag_ops.__module__
+        == "generative_compiler.backends.cuda.cuda_dag_schedule"
+    )
+    assert (
+        gc_cuda.select_chunked_segments.__module__
+        == "generative_compiler.backends.cuda.cuda_dag_schedule"
+    )
+    assert (
+        gc_cuda.DynamicFusionPipeline.__module__
+        == "generative_compiler.backends.cuda._cuda_dynamic.fusion_pipeline"
     )
 
 

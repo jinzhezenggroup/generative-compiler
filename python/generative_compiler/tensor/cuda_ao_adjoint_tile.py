@@ -1,32 +1,21 @@
-"""Backward-compatible shim re-exporting :mod:`.cuda_panel_adjoint_tile`.
+"""Backwards-compatibility shim for :mod:`generative_compiler.backends.cuda.cuda_ao_adjoint_tile`.
 
-New callers should import :class:`PanelAdjointTile` and
-:func:`emit_panel_adjoint_tile_support` from
-:mod:`generative_compiler.tensor.cuda_panel_adjoint_tile`.
+The canonical implementation lives in :mod:`generative_compiler.backends.cuda.cuda_ao_adjoint_tile`.
+This module remains on disk to preserve legacy ``generative_compiler.tensor.cuda_ao_adjoint_tile``
+imports, monkeypatch targets, and downstream build-system source tracking.
 """
 
 from __future__ import annotations
 
-from .cuda_panel_adjoint_tile import (
-    TILE_SUPPORT as TILE_SUPPORT,
-)
-from .cuda_panel_adjoint_tile import (
-    PanelAdjointTile as AoAdjointTile,
-)
-from .cuda_panel_adjoint_tile import (
-    PanelAdjointTile as PanelAdjointTile,
-)
-from .cuda_panel_adjoint_tile import (
-    emit_panel_adjoint_tile_support as emit_ao_tile_support,
-)
-from .cuda_panel_adjoint_tile import (
-    emit_panel_adjoint_tile_support as emit_panel_adjoint_tile_support,
-)
+import sys as _sys
+import typing as _typing
 
-__all__ = [
-    "TILE_SUPPORT",
-    "AoAdjointTile",
-    "PanelAdjointTile",
-    "emit_ao_tile_support",
-    "emit_panel_adjoint_tile_support",
-]
+from ..backends.cuda import cuda_ao_adjoint_tile as _canonical
+from ..backends.cuda.cuda_ao_adjoint_tile import *  # noqa: F403
+
+
+def __getattr__(name: str) -> _typing.Any:
+    return getattr(_canonical, name)
+
+
+_sys.modules[__name__] = _canonical

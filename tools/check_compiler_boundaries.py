@@ -235,11 +235,24 @@ def _check_layer_dag_imports() -> list[str]:
                 else:
                     continue
                 for target in targets:
+                    matched_forbidden = False
                     for forbidden in forbidden_set:
                         if target == forbidden or target.startswith(f"{forbidden}."):
                             errors.append(
                                 f"{rel}:{lineno}: layer {layer_rel!r} must not import {target!r}"
                             )
+                            matched_forbidden = True
+                            break
+                    # Reject any legacy ``generative_compiler.tensor.cuda_*`` shim
+                    # import in layers that forbid ``backends.cuda``.
+                    if (
+                        not matched_forbidden
+                        and "generative_compiler.backends.cuda" in forbidden_set
+                        and target.startswith("generative_compiler.tensor.cuda_")
+                    ):
+                        errors.append(
+                            f"{rel}:{lineno}: layer {layer_rel!r} must not import {target!r}"
+                        )
     return errors
 
 
