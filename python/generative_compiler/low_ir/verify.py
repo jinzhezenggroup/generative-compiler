@@ -294,6 +294,10 @@ def verify_kernel(
             elif isinstance(st, RawStmt):
                 counts["raw"] += 1
 
+    if kernel.grid_dims is not None:
+        for gd in kernel.grid_dims:
+            _check_expr(gd, root_vars)
+
     _check_block(kernel.body, root_vars, depth=0, in_divergent=False)
     return LowIrKernelStats(
         name=kernel.name,

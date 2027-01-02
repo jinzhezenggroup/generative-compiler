@@ -281,6 +281,9 @@ def hoist_loop_invariants(kernel: KernelFunc) -> tuple[KernelFunc, int]:
     def _rewrite_block(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
         nonlocal hoisted_count
         out: list[Stmt] = []
+        enclosing_bound: set[str] = {
+            st.name for st in stmts if isinstance(st, (Let, DeclVar))
+        }
         for st in stmts:
             if isinstance(st, ForLoop):
                 inner_body = _rewrite_block(st.body)
@@ -303,8 +306,10 @@ def hoist_loop_invariants(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                             not (fvs & loop_defined)
                             and not (rbufs & written_bufs)
                             and not isinstance(inner.value, (Load, VectorLoad))
+                            and inner.name not in enclosing_bound
                         ):
                             hoisted.append(inner)
+                            enclosing_bound.add(inner.name)
                             hoisted_count += 1
                             continue
                         loop_defined.add(inner.name)

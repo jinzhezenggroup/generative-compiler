@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 
 from .emit_cpp import emit_cpp_module
@@ -52,6 +52,13 @@ from .ir import (
     tensor_dtype_to_low_ir,
 )
 from .passes import LowIrPassReport, optimize_module
+from .schedule import (
+    ScheduleSelection,
+    TargetProfile,
+    build_dynk_gemm_kernel,
+    build_tiled_gemm_kernel,
+    select_best_gemm_schedule,
+)
 from .verify import LowIrKernelStats, verify_module
 
 if typing.TYPE_CHECKING:
@@ -125,7 +132,7 @@ class LoweredBufferSpec:
     dtype: ScalarType
     shape: tuple[int, ...]
     dynamic_axes: tuple[tuple[int, str], ...]
-    role: typing.Literal["input", "output", "workspace"]
+    role: typing.Literal["input", "output", "workspace", "constant"]
 
 
 @dataclass(frozen=True)
@@ -137,6 +144,8 @@ class LoweredKernelCall:
     scalar_args: tuple[str, ...]
     grid_shape: tuple[int, ...]
     grid_dynamic_axes: tuple[tuple[int, str], ...]
+    is_spmd: bool = False
+    static_scalar_values: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -149,6 +158,11 @@ class LoweredLowIrProgram:
     symbol_order: tuple[str, ...]
     stats: dict[str, LowIrKernelStats]
     pass_reports: dict[str, LowIrPassReport]
+    schedules: dict[str, ScheduleSelection] = field(default_factory=dict)
+    static_constants: dict[str, tuple[ScalarType, tuple[typing.Any, ...]]] = field(
+        default_factory=dict
+    )
+    output_aliases: dict[str, str] = field(default_factory=dict)
 
     def emit_cuda(
         self, *, standalone: bool = True, emit_launch_wrappers: bool = True
@@ -431,6 +445,100 @@ def _lower_scalar_op(
     raise NotImplementedError(f"low_ir scalar lowering does not yet support op={op!r}")
 
 
+@dataclass(frozen=True)
+class _GemmMatch:
+    """Classification of a 2D ``einsum`` node eligible for scheduled ``low_ir`` GEMM."""
+
+    kind: typing.Literal["tiled_nn", "tiled_nt", "dynk_tn"]
+    a_node: Node
+    b_node: Node
+    m_val: int
+    n_val: int
+    k_val: int
+    dyn_sym: str | None
+
+
+def _match_scheduled_gemm(
+    nd: Node,
+    dyn_map: dict[Node, dict[int, str]],
+) -> _GemmMatch | None:
+    """Match 2D float GEMM ``einsum`` nodes eligible for tiled/dyn-K ``low_ir`` schedules."""
+    if nd.op != "einsum" or len(nd.inputs) != 2:
+        return None
+    coeff = Fraction(*nd.attrs["coefficient"])
+    if coeff != 1:
+        return None
+    out_dt = tensor_dtype_to_low_ir(nd.spec.dtype)
+    if out_dt not in ("f32", "f64"):
+        return None
+    a_nd, b_nd = nd.inputs
+    if (
+        tensor_dtype_to_low_ir(a_nd.spec.dtype) != out_dt
+        or tensor_dtype_to_low_ir(b_nd.spec.dtype) != out_dt
+    ):
+        return None
+    labels = tuple(tuple(int(x) for x in lbls) for lbls in nd.attrs["labels"])
+    out_labels = tuple(int(x) for x in nd.attrs["output"])
+    if len(labels[0]) != 2 or len(labels[1]) != 2 or len(out_labels) != 2:
+        return None
+    a_l, b_l = labels
+    m_l, n_l = out_labels
+    if m_l == n_l:
+        return None
+    a_dyn = dyn_map.get(a_nd, {})
+    b_dyn = dyn_map.get(b_nd, {})
+
+    # Standard NN: A[M, K] @ B[K, N] -> C[M, N] (N, K static; M static or dynamic).
+    if (
+        a_l[0] == m_l
+        and b_l[1] == n_l
+        and a_l[1] == b_l[0]
+        and a_l[1] not in out_labels
+        and 1 not in a_dyn
+        and 0 not in b_dyn
+        and 1 not in b_dyn
+    ):
+        m_val = int(a_nd.spec.shape[0])
+        k_val = int(a_nd.spec.shape[1])
+        n_val = int(b_nd.spec.shape[1])
+        if m_val > 0 and n_val > 0 and k_val > 0:
+            return _GemmMatch("tiled_nn", a_nd, b_nd, m_val, n_val, k_val, a_dyn.get(0))
+
+    # Standard NT: A[M, K] @ B[N, K]^T -> C[M, N] (N, K static; M static or dynamic).
+    if (
+        a_l[0] == m_l
+        and b_l[0] == n_l
+        and a_l[1] == b_l[1]
+        and a_l[1] not in out_labels
+        and 1 not in a_dyn
+        and 0 not in b_dyn
+        and 1 not in b_dyn
+    ):
+        m_val = int(a_nd.spec.shape[0])
+        k_val = int(a_nd.spec.shape[1])
+        n_val = int(b_nd.spec.shape[0])
+        if m_val > 0 and n_val > 0 and k_val > 0:
+            return _GemmMatch("tiled_nt", a_nd, b_nd, m_val, n_val, k_val, a_dyn.get(0))
+
+    # Dynamic-K TN: A[K, M]^T @ B[K, N] -> C[M, N] (M, N static; K dynamic or static).
+    if (
+        a_l[1] == m_l
+        and b_l[1] == n_l
+        and a_l[0] == b_l[0]
+        and a_l[0] not in out_labels
+        and 1 not in a_dyn
+        and 1 not in b_dyn
+        and a_dyn.get(0) == b_dyn.get(0)
+    ):
+        k_val = int(a_nd.spec.shape[0])
+        m_val = int(a_nd.spec.shape[1])
+        n_val = int(b_nd.spec.shape[1])
+        if m_val > 0 and n_val > 0 and k_val > 0:
+            return _GemmMatch("dynk_tn", a_nd, b_nd, m_val, n_val, k_val, a_dyn.get(0))
+
+    return None
+
+
 def lower_tensor_program(
     program: Program,
     *,
@@ -438,6 +546,7 @@ def lower_tensor_program(
     symbol_order: typing.Sequence[str] = (),
     kernel_prefix: str = "gc_lowir_",
     workgroup_size: int = 256,
+    target: TargetProfile | None = None,
     verify: bool = True,
     optimize: bool = True,
 ) -> LoweredLowIrProgram:
@@ -446,7 +555,9 @@ def lower_tensor_program(
     Fuses contiguous pointwise/view producer chains directly into their consumer
     kernels so intermediate buffers are materialized only for program outputs,
     multi-consumer split points, or non-pointwise boundaries (reductions,
-    contractions, gathers).
+    contractions, gathers). When ``target`` is provided, eligible 2D ``einsum``
+    contractions are lowered via :func:`select_best_gemm_schedule` into
+    shared-memory tiled or dynamic-K ``low_ir`` GEMM kernels.
     """
     dyn_map = _infer_node_dynamic_axes(program, dynamic_axes)
     output_node_to_names: dict[Node, list[str]] = {}
@@ -458,28 +569,53 @@ def lower_tensor_program(
         for inp in nd.inputs:
             consumer_count[inp] = consumer_count.get(inp, 0) + 1
 
+    gemm_matches: dict[Node, _GemmMatch] = {}
+    if target is not None:
+        for nd in program.nodes:
+            gm = _match_scheduled_gemm(nd, dyn_map)
+            if gm is not None:
+                gemm_matches[nd] = gm
+
     # Decide which nodes materialize into a buffer vs inline into their consumer.
     materialized: set[Node] = set()
     for nd in program.nodes:
+        is_multi_const = nd.op == "constant" and len(nd.attrs.get("values", ())) > 1
         if (
             nd.op == "input"
+            or is_multi_const
             or nd in output_node_to_names
             or nd.op not in _FUSABLE_POINTWISE_OPS
             or (consumer_count[nd] > 1 and nd.op != "constant")
         ):
             materialized.add(nd)
+    # Scheduled GEMM kernels read contiguous buffers for A and B.
+    for gm in gemm_matches.values():
+        materialized.add(gm.a_node)
+        materialized.add(gm.b_node)
 
     buf_names: dict[Node, str] = {}
     buf_specs: list[LoweredBufferSpec] = []
+    static_constants: dict[str, tuple[ScalarType, tuple[typing.Any, ...]]] = {}
     ws_counter = 0
+    const_counter = 0
     for nd in program.nodes:
         if nd not in materialized:
             continue
         dt = tensor_dtype_to_low_ir(nd.spec.dtype)
         d_axes = tuple(sorted(dyn_map.get(nd, {}).items()))
+        is_multi_const = nd.op == "constant" and len(nd.attrs.get("values", ())) > 1
         if nd.op == "input":
             nm = str(nd.attrs["name"])
-            role: typing.Literal["input", "output", "workspace"] = "input"
+            role: typing.Literal["input", "output", "workspace", "constant"] = "input"
+        elif is_multi_const:
+            nm = (
+                output_node_to_names[nd][0]
+                if nd in output_node_to_names
+                else f"_const_{const_counter}"
+            )
+            const_counter += 1
+            role = "constant"
+            static_constants[nm] = (dt, tuple(nd.attrs["values"]))
         elif nd in output_node_to_names:
             nm = output_node_to_names[nd][0]
             role = "output"
@@ -498,8 +634,13 @@ def lower_tensor_program(
             )
         )
 
+    output_aliases: dict[str, str] = {
+        out_name: buf_names[out_nd] for out_name, out_nd in program.outputs.items()
+    }
+
     kernels: list[KernelFunc] = []
     calls: list[LoweredKernelCall] = []
+    schedules: dict[str, ScheduleSelection] = {}
     sym_set = list(dict.fromkeys(symbol_order))
     for d in dyn_map.values():
         for sym in d.values():
@@ -509,12 +650,71 @@ def lower_tensor_program(
     for k_idx, nd in enumerate(program.nodes):
         if nd not in materialized or nd.op == "input":
             continue
+        if nd.op == "constant" and len(nd.attrs.get("values", ())) > 1:
+            continue
 
         out_buf = buf_names[nd]
         out_dt = tensor_dtype_to_low_ir(nd.spec.dtype)
         out_dims = _node_dim_exprs(nd, dyn_map)
         out_total = _prod_expr(out_dims)
         k_name = f"{kernel_prefix}k{k_idx}_{out_buf}"
+
+        if target is not None and nd in gemm_matches:
+            gm = gemm_matches[nd]
+            sel = select_best_gemm_schedule(
+                gm.m_val, gm.n_val, gm.k_val, out_dt, target
+            )
+            schedules[k_name] = sel
+            a_buf = buf_names[gm.a_node]
+            b_buf = buf_names[gm.b_node]
+            if gm.kind in ("tiled_nn", "tiled_nt"):
+                m_sym_name = gm.dyn_sym if gm.dyn_sym is not None else "_static_M"
+                gemm_k = build_tiled_gemm_kernel(
+                    k_name,
+                    out_dt,
+                    m_sym=m_sym_name,
+                    n_val=gm.n_val,
+                    k_val=gm.k_val,
+                    schedule=sel.schedule,
+                    trans_b=(gm.kind == "tiled_nt"),
+                    target=target,
+                    verify=verify,
+                    optimize=False,
+                )
+                scalar_args = (m_sym_name,) if gm.dyn_sym is not None else ()
+                static_scalars = (
+                    () if gm.dyn_sym is not None else ((m_sym_name, gm.m_val),)
+                )
+            else:
+                k_sym_name = gm.dyn_sym if gm.dyn_sym is not None else "_static_K"
+                gemm_k = build_dynk_gemm_kernel(
+                    k_name,
+                    out_dt,
+                    m_val=gm.m_val,
+                    n_val=gm.n_val,
+                    k_sym=k_sym_name,
+                    schedule=sel.schedule,
+                    target=target,
+                    verify=verify,
+                    optimize=False,
+                )
+                scalar_args = (k_sym_name,) if gm.dyn_sym is not None else ()
+                static_scalars = (
+                    () if gm.dyn_sym is not None else ((k_sym_name, gm.k_val),)
+                )
+            kernels.append(gemm_k)
+            calls.append(
+                LoweredKernelCall(
+                    kernel_name=k_name,
+                    buffer_args=(out_buf, a_buf, b_buf),
+                    scalar_args=scalar_args,
+                    grid_shape=tuple(int(d) for d in nd.spec.shape),
+                    grid_dynamic_axes=tuple(sorted(dyn_map.get(nd, {}).items())),
+                    is_spmd=True,
+                    static_scalar_values=static_scalars,
+                )
+            )
+            continue
 
         read_bufs: list[Node] = []
         read_buf_set: set[Node] = set()
@@ -795,7 +995,8 @@ def lower_tensor_program(
         module, pass_reports = optimize_module(module)
     stats: dict[str, LowIrKernelStats] = {}
     if verify:
-        stats = verify_module(module)
+        max_smem = target.max_shared_bytes if target is not None else None
+        stats = verify_module(module, max_shared_bytes=max_smem)
     return LoweredLowIrProgram(
         module=module,
         buffers=tuple(buf_specs),
@@ -803,6 +1004,9 @@ def lower_tensor_program(
         symbol_order=tuple(sym_set),
         stats=stats,
         pass_reports=pass_reports,
+        schedules=schedules,
+        static_constants=static_constants,
+        output_aliases=output_aliases,
     )
 
 

@@ -303,11 +303,21 @@ def _emit_stmts(stmts: typing.Sequence[Stmt], indent: str, out: list[str]) -> No
             if st.op == "sum":
                 out.append(f"{indent}  {st.dst} += _w_other;")
             elif st.op == "max":
-                fn = "fmax" if st.dtype == "f64" else "fmaxf"
-                out.append(f"{indent}  {st.dst} = {fn}({st.dst}, _w_other);")
+                if st.dtype in ("f32", "f64"):
+                    fn = "fmax" if st.dtype == "f64" else "fmaxf"
+                    out.append(f"{indent}  {st.dst} = {fn}({st.dst}, _w_other);")
+                else:
+                    out.append(
+                        f"{indent}  {st.dst} = ({st.dst} > _w_other) ? {st.dst} : _w_other;"
+                    )
             elif st.op == "min":
-                fn = "fmin" if st.dtype == "f64" else "fminf"
-                out.append(f"{indent}  {st.dst} = {fn}({st.dst}, _w_other);")
+                if st.dtype in ("f32", "f64"):
+                    fn = "fmin" if st.dtype == "f64" else "fminf"
+                    out.append(f"{indent}  {st.dst} = {fn}({st.dst}, _w_other);")
+                else:
+                    out.append(
+                        f"{indent}  {st.dst} = ({st.dst} < _w_other) ? {st.dst} : _w_other;"
+                    )
             out.append(f"{indent}}}")
         elif isinstance(st, AsyncCopy):
             out.append(
@@ -356,21 +366,40 @@ def emit_cuda_kernel(
     _emit_stmts(kernel.body, "  ", out)
     out.append("}")
     if emit_launch_wrapper:
-        tpb = kernel.workgroup_size[0]
+        wx, wy, wz = kernel.workgroup_size
         arg_names = ", ".join(p.name for p in kernel.params)
-        wrap_params = ", ".join(
-            [*(_format_cuda_param(p) for p in kernel.params), "int64_t _grid_elems"]
-        )
-        out.append("")
-        out.append(f'extern "C" int launch_{kernel.name}({wrap_params}) {{')
-        out.append("  if (_grid_elems <= 0) return 0;")
-        out.append(
-            f"  const int _blocks = static_cast<int>((_grid_elems + {tpb - 1}) / {tpb});"
-        )
-        out.append(f"  {kernel.name}<<<_blocks, {tpb}>>>({arg_names});")
-        out.append("  const cudaError_t _err = cudaDeviceSynchronize();")
-        out.append("  return (_err == cudaSuccess) ? 0 : static_cast<int>(_err);")
-        out.append("}")
+        if kernel.grid_dims is not None:
+            gx_e, gy_e, gz_e = (_emit_expr(d) for d in kernel.grid_dims)
+            out.append("")
+            out.append(f'extern "C" int launch_{kernel.name}({params_str}) {{')
+            out.append(f"  const int64_t _gx = static_cast<int64_t>({gx_e});")
+            out.append(f"  const int64_t _gy = static_cast<int64_t>({gy_e});")
+            out.append(f"  const int64_t _gz = static_cast<int64_t>({gz_e});")
+            out.append("  if (_gx <= 0 || _gy <= 0 || _gz <= 0) return 0;")
+            out.append(
+                "  const dim3 _grid(static_cast<unsigned int>(_gx), "
+                "static_cast<unsigned int>(_gy), static_cast<unsigned int>(_gz));"
+            )
+            out.append(f"  const dim3 _block({wx}u, {wy}u, {wz}u);")
+            out.append(f"  {kernel.name}<<<_grid, _block>>>({arg_names});")
+            out.append("  const cudaError_t _err = cudaDeviceSynchronize();")
+            out.append("  return (_err == cudaSuccess) ? 0 : static_cast<int>(_err);")
+            out.append("}")
+        else:
+            tpb = wx
+            wrap_params = ", ".join(
+                [*(_format_cuda_param(p) for p in kernel.params), "int64_t _grid_elems"]
+            )
+            out.append("")
+            out.append(f'extern "C" int launch_{kernel.name}({wrap_params}) {{')
+            out.append("  if (_grid_elems <= 0) return 0;")
+            out.append(
+                f"  const int _blocks = static_cast<int>((_grid_elems + {tpb - 1}) / {tpb});"
+            )
+            out.append(f"  {kernel.name}<<<_blocks, {tpb}>>>({arg_names});")
+            out.append("  const cudaError_t _err = cudaDeviceSynchronize();")
+            out.append("  return (_err == cudaSuccess) ? 0 : static_cast<int>(_err);")
+            out.append("}")
     return "\n".join(out) + "\n"
 
 

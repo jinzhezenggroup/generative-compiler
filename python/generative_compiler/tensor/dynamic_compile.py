@@ -370,6 +370,7 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
+    use_low_ir: bool = False,
 ) -> CudaResidentDynamicBundle: ...
 
 
@@ -398,6 +399,7 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[True],
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
+    use_low_ir: typing.Literal[False] = False,
 ) -> BudgetedDynamicCudaBundle: ...
 
 
@@ -426,6 +428,7 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
+    use_low_ir: bool = False,
 ) -> CpuResidentBundle: ...
 
 
@@ -454,6 +457,7 @@ def compile_dynamic_program(
     workspace_budget_remat: typing.Literal[False] = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
+    use_low_ir: bool = False,
 ) -> WebGpuDynamicBundle: ...
 
 
@@ -482,6 +486,7 @@ def compile_dynamic_program(
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
+    use_low_ir: bool = False,
 ) -> (
     CudaResidentDynamicBundle
     | BudgetedDynamicCudaBundle
@@ -514,6 +519,7 @@ def compile_dynamic_program(
     workspace_budget_remat: bool = False,
     min_cut_tier1_bpu: int = 512,
     min_cut_tier2_bpu: int = 1024,
+    use_low_ir: bool = False,
 ) -> (
     CudaResidentDynamicBundle
     | BudgetedDynamicCudaBundle
@@ -560,6 +566,10 @@ def compile_dynamic_program(
             exclude_names=frozenset(dyn_axes),
         )
     if workspace_budget_remat:
+        if use_low_ir:
+            raise ValueError(
+                "use_low_ir=True cannot be combined with workspace_budget_remat=True"
+            )
         if backend != "cuda":
             raise ValueError(
                 "workspace_budget_remat=True is supported only for backend='cuda'"
@@ -618,6 +628,26 @@ def compile_dynamic_program(
         schedule=schedule,
         dynamic_remat_spec=remat_spec,
     )
+
+    if use_low_ir:
+        from generative_compiler.low_ir.dynamic_bridge import (
+            compile_dynamic_program_via_low_ir,
+        )
+
+        return compile_dynamic_program_via_low_ir(
+            resolved_program,
+            plan,
+            backend=backend,
+            dynamic_axes=dyn_axes,
+            symbol_order=resolved_sym_order,
+            weight_feeds=weights,
+            target=resolved_target,
+            gemm_precision=str(gemm_precision),
+            weight_storage_dtype=str(weight_storage_dtype),
+            prefix=prefix,
+            extra_source=extra_source,
+            out_dir=out_dir,
+        )
 
     if backend == "cuda":
         return pack_cuda_resident_dynamic_bundle(
