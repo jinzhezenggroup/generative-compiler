@@ -47,7 +47,6 @@ cuda = [
   "nvidia-cuda-runtime-cu12>=12.9.79; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 dev = [
-  "actionlint-py>=1.7.12",
   "array-api-compat>=1.11.0",
   "deptry>=0.24.0",
   "hypothesis>=6.100",
@@ -291,7 +290,6 @@ DEP003 = ["tomli"]
 # CLI tools, test/docs tooling, native CUDA runtime wheels, and optional extras
 # not imported unconditionally by core package modules.
 DEP002 = [
-  "actionlint-py",
   "array-api-compat",
   "deptry",
   "hypothesis",
