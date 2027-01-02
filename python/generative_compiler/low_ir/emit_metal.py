@@ -439,9 +439,17 @@ def _emit_stmts(
                     out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
         elif isinstance(st, WarpBallot):
             pred_e = _emit_expr(st.pred, scalar_params)
-            out.append(
-                f"{indent}{st.dst} = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot({pred_e})));"
-            )
+            if st.width == 32:
+                out.append(
+                    f"{indent}{st.dst} = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot({pred_e})));"
+                )
+            else:
+                mask_w = (1 << st.width) - 1
+                base_e = f"((_tid3.x & 31u) & ~({st.width}u - 1u))"
+                out.append(
+                    f"{indent}{st.dst} = ((static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot({pred_e}))) >> "
+                    f"{base_e}) & {mask_w}u) << {base_e};"
+                )
         elif isinstance(st, WarpShuffle):
             shfl_fn = {
                 "idx": "simd_shuffle",
@@ -449,10 +457,47 @@ def _emit_stmts(
                 "up": "simd_shuffle_up",
                 "xor": "simd_shuffle_xor",
             }[st.op]
-            out.append(
-                f"{indent}{st.dst} = {shfl_fn}({_emit_expr(st.src, scalar_params)}, "
-                f"static_cast<ushort>({_emit_expr(st.lane_or_mask, scalar_params)}));"
-            )
+            arg_e = _emit_expr(st.lane_or_mask, scalar_params)
+            src_e = _emit_expr(st.src, scalar_params)
+            if st.width < 32:
+                # Keep sub-warp shuffles strictly within the caller's aligned `width`-lane segment.
+                base_e = f"((_tid3.x & 31u) & ~({st.width}u - 1u))"
+                seg_lane_e = f"(_tid3.x & ({st.width}u - 1u))"
+                uarg_e = f"static_cast<uint>({arg_e})"
+                if st.op == "idx":
+                    lane_e = f"{base_e} + ({uarg_e} & ({st.width}u - 1u))"
+                    out.append(
+                        f"{indent}{st.dst} = simd_shuffle({src_e}, "
+                        f"static_cast<ushort>({lane_e}));"
+                    )
+                elif st.op == "down":
+                    lane_e = (
+                        f"(({seg_lane_e} + {uarg_e}) < {st.width}u) "
+                        f"? ((_tid3.x & 31u) + {uarg_e}) : (_tid3.x & 31u)"
+                    )
+                    out.append(
+                        f"{indent}{st.dst} = simd_shuffle({src_e}, "
+                        f"static_cast<ushort>({lane_e}));"
+                    )
+                elif st.op == "up":
+                    lane_e = (
+                        f"({seg_lane_e} >= {uarg_e}) "
+                        f"? ((_tid3.x & 31u) - {uarg_e}) : (_tid3.x & 31u)"
+                    )
+                    out.append(
+                        f"{indent}{st.dst} = simd_shuffle({src_e}, "
+                        f"static_cast<ushort>({lane_e}));"
+                    )
+                else:
+                    out.append(
+                        f"{indent}{st.dst} = simd_shuffle_xor({src_e}, "
+                        f"static_cast<ushort>({uarg_e} & ({st.width}u - 1u)));"
+                    )
+            else:
+                out.append(
+                    f"{indent}{st.dst} = {shfl_fn}({src_e}, "
+                    f"static_cast<ushort>({arg_e}));"
+                )
         elif isinstance(st, WarpVote):
             pred_e = _emit_expr(st.pred, scalar_params)
             if st.width == 32:
