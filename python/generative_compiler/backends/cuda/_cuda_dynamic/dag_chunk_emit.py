@@ -187,6 +187,7 @@ def run_dag_coalesce_and_chunk(ctx: DagChunkEmitContext) -> DagChunkEmitResult:
         and coalesce_sym != _rb_node_sym
         and coalesce_symbolic_dag_ops.__module__
         in {
+            "generative_compiler.backends.dynamic_runtime.dag_schedule",
             "generative_compiler.backends.cuda.cuda_dag_schedule",
             "generative_compiler.tensor.cuda_dag_schedule",
         }
@@ -352,6 +353,7 @@ def run_dag_coalesce_and_chunk(ctx: DagChunkEmitContext) -> DagChunkEmitResult:
                 and not best_chunk_segs
                 and select_chunked_segments.__module__
                 in {
+                    "generative_compiler.backends.dynamic_runtime.dag_schedule",
                     "generative_compiler.backends.cuda.cuda_dag_schedule",
                     "generative_compiler.tensor.cuda_dag_schedule",
                 }

@@ -128,11 +128,11 @@ def test_canonical_implementations_live_in_layered_packages() -> None:
     assert gc_cuda.DagOp.__module__ == "generative_compiler.common.dag_schedule"
     assert (
         gc_cuda.coalesce_symbolic_dag_ops.__module__
-        == "generative_compiler.backends.cuda.cuda_dag_schedule"
+        == "generative_compiler.backends.dynamic_runtime.dag_schedule"
     )
     assert (
         gc_cuda.select_chunked_segments.__module__
-        == "generative_compiler.backends.cuda.cuda_dag_schedule"
+        == "generative_compiler.backends.dynamic_runtime.dag_schedule"
     )
     assert (
         gc_cuda.DynamicFusionPipeline.__module__
