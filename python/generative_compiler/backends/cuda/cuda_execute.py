@@ -29,13 +29,13 @@ from generative_compiler.common.capture import (
     GRAPH_MODES,
     MAX_CAPTURE_LAUNCHES,
     CaptureContract,
-    _GraphMetrics,
+    GraphCaptureMetrics,
 )
 from generative_compiler.common.cuda_resources import parse_resources
 from generative_compiler.common.cuda_runtime import (
-    _PREPARATION_LOCK,
+    CUDA_PREPARATION_LOCK,
     CudaArtifact,
-    _Metrics,
+    CudaRuntimeMetrics,
 )
 from generative_compiler.common.execution import CompiledExecutionIdentity
 from generative_compiler.common.paths import LAYOUT_VERSION, asset_path, source_hashes
@@ -70,6 +70,11 @@ if typing.TYPE_CHECKING:
     from generative_compiler.common.resources import ResourcePlan
 
     from ...ir.ir import Node
+
+# Backwards-compatible aliases for legacy callers importing private names.
+_GraphMetrics = GraphCaptureMetrics
+_PREPARATION_LOCK = CUDA_PREPARATION_LOCK
+_Metrics = CudaRuntimeMetrics
 
 # Allocation snapshots for provider accounting must not race another owned
 # handle's creation/destruction. Executions themselves remain independent.
