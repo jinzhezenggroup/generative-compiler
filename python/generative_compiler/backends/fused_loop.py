@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import typing
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 from generative_compiler.backends.cpu.scalar_cpp import emit_scalar_cpp
@@ -37,8 +38,35 @@ from generative_compiler.common.cuda_target import (
 )
 from generative_compiler.ir.ir import Node
 from generative_compiler.ir.program import Program
+from generative_compiler.low_ir.emit_cpp import emit_cpp_kernel
+from generative_compiler.low_ir.emit_cuda import emit_cuda_kernel
+from generative_compiler.low_ir.ir import (
+    AtomicAdd,
+    BinaryOp,
+    BufferParam,
+    CastOp,
+    Comment,
+    Const,
+    Expr,
+    ForLoop,
+    KernelFunc,
+    KernelParam,
+    Let,
+    Load,
+    LowIrModule,
+    ScalarParam,
+    Stmt,
+    Store,
+    Var,
+    tensor_dtype_to_low_ir,
+)
+from generative_compiler.low_ir.lower_tensor import (
+    _FUSABLE_POINTWISE_OPS,
+    _lower_scalar_op,
+)
+from generative_compiler.low_ir.passes import optimize_module
+from generative_compiler.low_ir.verify import verify_module
 from generative_compiler.opt.optimize import optimize, prepare_for_backend
-from generative_compiler.tensor._cuda_spatial_prelude import emit_spatial_prelude
 
 BufferDType = typing.Literal["float64", "float32", "int32"]
 ScalarDType = typing.Literal["float64", "float32", "int32", "uint64"]
@@ -842,15 +870,298 @@ def _emit_fused_loop_kernel(
     return scalar_src + "\n" + kernel_src + "\n", sincos_count
 
 
+def can_lower_fused_loop_to_low_ir(spec: FusedLoopSpec) -> bool:
+    """Return ``True`` iff ``spec`` can be lowered into pure-AST ``low_ir``."""
+    if spec.rng is not None:
+        return False
+    if spec.zero_on_tid0:
+        return False
+    if any(sc.device_override for sc in spec.scalars):
+        return False
+    if any(buf.optional for buf in spec.buffers):
+        return False
+    if any(red.kind != "sum" for red in spec.reductions):
+        return False
+    for nd in spec.fused_program.live_nodes:
+        if nd.spec.shape != ():
+            return False
+        if nd.op != "input" and nd.op not in _FUSABLE_POINTWISE_OPS:
+            return False
+        try:
+            tensor_dtype_to_low_ir(nd.spec.dtype)
+        except ValueError:
+            return False
+    return True
+
+
+def lower_fused_loop_to_low_ir(
+    spec: FusedLoopSpec,
+    *,
+    symbol_prefix: str = "gc_loop",
+    block_threads: int = 256,
+    verify: bool = True,
+    optimize: bool = True,
+) -> LowIrModule:
+    """Lower an eligible :class:`FusedLoopSpec` into a verified, optimized ``LowIrModule``.
+
+    Translates the fused scalar TensorIR DAG, AoS buffer loads/stores, uniform
+    scalar parameters, and optional ``sum`` tail reductions into a pure-AST
+    ``low_ir`` :class:`~generative_compiler.low_ir.ir.KernelFunc` with zero
+    ``RawStmt`` nodes, portable across CUDA C++, CPU C++17 / OpenMP, and WGSL.
+    """
+    _validate_ident(symbol_prefix, "symbol_prefix")
+    if block_threads <= 0:
+        raise ValueError(f"block_threads must be positive, got {block_threads}")
+    if spec.rng is not None:
+        raise ValueError(
+            f"FusedLoopSpec {spec.name!r} uses CounterRngSpec, which is not yet supported by low_ir lowering"
+        )
+    if spec.zero_on_tid0:
+        raise ValueError(
+            f"FusedLoopSpec {spec.name!r} uses zero_on_tid0 nullable pointers, unsupported by low_ir lowering"
+        )
+    if any(sc.device_override for sc in spec.scalars):
+        raise ValueError(
+            f"FusedLoopSpec {spec.name!r} uses nullable scalar device_override, unsupported by low_ir lowering"
+        )
+    if any(buf.optional for buf in spec.buffers):
+        raise ValueError(
+            f"FusedLoopSpec {spec.name!r} uses optional nullable buffers, unsupported by low_ir lowering"
+        )
+    if any(red.kind != "sum" for red in spec.reductions):
+        raise ValueError(
+            f"FusedLoopSpec {spec.name!r} uses non-sum reduction, unsupported by low_ir lowering"
+        )
+
+    params: list[KernelParam] = [ScalarParam("n_items", "i32")]
+    for sc in spec.scalars:
+        params.append(ScalarParam(sc.name, tensor_dtype_to_low_ir(sc.dtype)))
+    for buf in spec.buffers:
+        params.append(
+            BufferParam(
+                buf.name,
+                tensor_dtype_to_low_ir(buf.dtype),
+                readonly=(buf.access == "readonly"),
+            )
+        )
+    for red in spec.reductions:
+        params.append(BufferParam(red.name, "f64", readonly=False))
+
+    tid_v = Var("tid", "i32")
+    loop_stmts: list[Stmt] = []
+    live_in_set = set(spec.live_inputs)
+    input_exprs: dict[str, Expr] = {}
+
+    for buf in spec.buffers:
+        if buf.access == "writeonly":
+            continue
+        buf_dt = tensor_dtype_to_low_ir(buf.dtype)
+        use_ro = buf.use_ldg and buf.access == "readonly"
+        for c, vn in enumerate(buf.var_names):
+            if vn not in live_in_set:
+                continue
+            idx_e: Expr = (
+                BinaryOp(
+                    "+",
+                    BinaryOp("*", Const(buf.components, "i32"), tid_v, "i32"),
+                    Const(c, "i32"),
+                    "i32",
+                )
+                if buf.components > 1
+                else tid_v
+            )
+            raw_ld: Expr = Load(buf.name, idx_e, buf_dt, readonly_cache=use_ro)
+            val_e: Expr = raw_ld if buf_dt == "f64" else CastOp(raw_ld, "f64")
+            let_nm = f"_in_{vn}"
+            loop_stmts.append(Let(let_nm, "f64", val_e))
+            input_exprs[vn] = Var(let_nm, "f64")
+
+    for sc in spec.scalars:
+        sc_dt = tensor_dtype_to_low_ir(sc.dtype)
+        sc_v: Expr = Var(sc.name, sc_dt)
+        input_exprs[sc.name] = sc_v if sc_dt == "f64" else CastOp(sc_v, "f64")
+
+    tmp_counter = 0
+
+    def _next_tmp(pfx: str) -> str:
+        nonlocal tmp_counter
+        tmp_counter += 1
+        return f"_{pfx}_{tmp_counter}"
+
+    node_exprs: dict[Node, Expr] = {}
+    for nd_idx, nd in enumerate(spec.fused_program.live_nodes):
+        if nd.spec.shape != ():
+            raise ValueError(
+                f"FusedLoopSpec {spec.name!r} contains non-scalar node {nd.op!r} with shape {nd.spec.shape}"
+            )
+        dt = tensor_dtype_to_low_ir(nd.spec.dtype)
+        if nd.op == "input":
+            in_name = str(nd.attrs["name"])
+            if in_name not in input_exprs:
+                raise ValueError(
+                    f"FusedLoopSpec {spec.name!r} references undeclared input {in_name!r}"
+                )
+            base_e = input_exprs[in_name]
+            node_exprs[nd] = base_e if base_e.dtype == dt else CastOp(base_e, dt)
+        elif nd.op == "constant":
+            v0 = nd.attrs["values"][0]
+            if dt == "bool":
+                node_exprs[nd] = Const(bool(v0), "bool")
+            else:
+                val = Fraction(*v0) if isinstance(v0, tuple) else v0
+                node_exprs[nd] = Const(val, dt)
+        else:
+            if nd.op not in _FUSABLE_POINTWISE_OPS:
+                raise ValueError(
+                    f"FusedLoopSpec {spec.name!r} uses unsupported op {nd.op!r} for low_ir lowering"
+                )
+            arg_vals = [node_exprs[inp] for inp in nd.inputs]
+            computed = _lower_scalar_op(nd, arg_vals, dt, loop_stmts, _next_tmp)
+            let_nm = f"_ir_{nd_idx}"
+            loop_stmts.append(Let(let_nm, dt, computed))
+            node_exprs[nd] = Var(let_nm, dt)
+
+    out_set = set(spec.output_vars)
+    for ov in spec.output_vars:
+        out_nd = spec.fused_program.outputs[ov]
+        ov_e = node_exprs[out_nd]
+        ov_f64 = ov_e if ov_e.dtype == "f64" else CastOp(ov_e, "f64")
+        loop_stmts.append(Let(f"_out_{ov}", "f64", ov_f64))
+
+    for buf in spec.buffers:
+        if buf.access == "readonly":
+            continue
+        buf_dt = tensor_dtype_to_low_ir(buf.dtype)
+        for c, vn in enumerate(buf.var_names):
+            if vn not in out_set:
+                continue
+            idx_e = (
+                BinaryOp(
+                    "+",
+                    BinaryOp("*", Const(buf.components, "i32"), tid_v, "i32"),
+                    Const(c, "i32"),
+                    "i32",
+                )
+                if buf.components > 1
+                else tid_v
+            )
+            ov_v = Var(f"_out_{vn}", "f64")
+            rhs_e: Expr = ov_v if buf_dt == "f64" else CastOp(ov_v, buf_dt)
+            loop_stmts.append(Store(buf.name, idx_e, rhs_e))
+
+    for red in spec.reductions:
+        for c, rv in enumerate(red.input_vars):
+            loop_stmts.append(
+                AtomicAdd(red.name, Const(c, "i32"), Var(f"_out_{rv}", "f64"))
+            )
+
+    k_name = f"{symbol_prefix}_{spec.name}_lowir_kernel"
+    kernel = KernelFunc(
+        name=k_name,
+        params=tuple(params),
+        body=(
+            Comment(
+                f"low_ir lowered fused loop {spec.name!r} "
+                f"(stages={', '.join(spec.stage_names)})"
+            ),
+            ForLoop(
+                var="tid",
+                start=Const(0, "i32"),
+                stop=Var("n_items", "i32"),
+                step=Const(1, "i32"),
+                var_dtype="i32",
+                body=tuple(loop_stmts),
+                parallel="grid_stride",
+            ),
+        ),
+        launch_bounds=(block_threads, 2 if block_threads <= 512 else 1),
+        workgroup_size=(block_threads, 1, 1),
+        doc=f"Fused loop {spec.name} lowered via low_ir",
+    )
+
+    mod = LowIrModule(
+        kernels=(kernel,),
+        metadata=(
+            ("fused_loop", spec.name),
+            ("stages", ",".join(spec.stage_names)),
+        ),
+    )
+    if optimize:
+        mod, _ = optimize_module(mod)
+    if verify:
+        verify_module(mod)
+    return mod
+
+
+def _emit_fused_loop_low_ir_kernel(
+    spec: FusedLoopSpec,
+    *,
+    target: LoopTarget,
+    symbol_prefix: str,
+    block_threads: int = 256,
+) -> tuple[str, int]:
+    """Emit a C-ABI CUDA or C++17 fused loop via ``lower_fused_loop_to_low_ir``."""
+    mod = lower_fused_loop_to_low_ir(
+        spec,
+        symbol_prefix=symbol_prefix,
+        block_threads=block_threads,
+    )
+    kernel = mod.kernels[0]
+    is_cuda = target == "cuda"
+    c_sym = f"{symbol_prefix}_{spec.name}"
+    params, fwd = _build_param_list(spec, for_cuda=is_cuda, header_mode=False)
+    param_sig = ",\n    ".join(params)
+    fwd_sig = ", ".join(fwd)
+
+    if is_cuda:
+        k_src = emit_cuda_kernel(kernel, emit_launch_wrapper=False)
+        wrapper = f"""extern "C" int {c_sym}(
+    {param_sig},
+    void* stream_ptr) {{
+  if (n_items <= 0) return 0;
+  const int32_t grid = (n_items + {block_threads - 1}) / {block_threads};
+  cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+  {kernel.name}<<<grid, {block_threads}, 0, stream>>>({fwd_sig});
+  return static_cast<int>(cudaGetLastError());
+}}
+"""
+    else:
+        k_src = emit_cpp_kernel(kernel, extern_c=False, enable_openmp=False)
+        wrapper = f"""extern "C" int {c_sym}(
+    {param_sig},
+    void* stream_ptr) {{
+  (void)stream_ptr;
+  if (n_items <= 0) return 0;
+  {kernel.name}({fwd_sig});
+  return 0;
+}}
+"""
+    full_src = k_src + "\n" + wrapper
+    sincos_count = full_src.count("sincosf(") + full_src.count("sincos(")
+    return full_src, sincos_count
+
+
 def emit_fused_loop_source(
     specs: typing.Sequence[FusedLoopSpec],
     *,
     target: LoopTarget = "cuda",
     symbol_prefix: str = "gc_loop",
     block_threads: int = 256,
+    use_low_ir: bool | typing.Literal["auto"] = False,
 ) -> tuple[str, int]:
-    """Emit standalone C-ABI CUDA or C++17 source for fused map-reduce loops."""
+    """Emit standalone C-ABI CUDA or C++17 source for fused map-reduce loops.
+
+    When ``use_low_ir=True``, every spec is lowered through
+    :func:`lower_fused_loop_to_low_ir` (raising ``ValueError`` if ineligible).
+    When ``use_low_ir="auto"``, eligible specs lower through ``low_ir`` while
+    specs using nullable overrides, counter PRNG, or CTA max/flag reductions
+    fall back to the legacy emitter.
+    """
     _validate_ident(symbol_prefix, "symbol_prefix")
+    if use_low_ir not in (False, True, "auto"):
+        raise ValueError(
+            f"use_low_ir must be False, True, or 'auto', got {use_low_ir!r}"
+        )
     if not specs:
         raise ValueError("specs must be non-empty")
     seen: set[str] = set()
@@ -859,23 +1170,47 @@ def emit_fused_loop_source(
             raise ValueError(f"Duplicate FusedLoopSpec name: {sp.name!r}")
         seen.add(sp.name)
 
-    needs_rng = any(sp.rng is not None for sp in specs)
+    use_low_ir_flags = [
+        (use_low_ir is True)
+        or (use_low_ir == "auto" and can_lower_fused_loop_to_low_ir(sp))
+        for sp in specs
+    ]
+    needs_rng = any(
+        sp.rng is not None and not flag
+        for sp, flag in zip(specs, use_low_ir_flags, strict=True)
+    )
+    extra_cpp_headers = (
+        "#include <cstdlib>\n#include <limits>\n"
+        if target == "cpp" and any(use_low_ir_flags)
+        else ""
+    )
+    from generative_compiler.tensor._cuda_spatial_prelude import emit_spatial_prelude
+
     parts = [
         "// AUTO-GENERATED BY generative-compiler (tensor.fused_loop)\n"
         "// Domain-agnostic fused elementwise + reduction loops lowered from TensorIR.\n"
         + emit_spatial_prelude(target=target, detail_namespace="gc_spatial_detail")
+        + extra_cpp_headers
     ]
     if needs_rng:
         parts.append(_emit_rng_helpers(target=target, ns="gc_loop_rng"))
 
     total_sincos = 0
-    for sp in specs:
-        code, n_sc = _emit_fused_loop_kernel(
-            sp,
-            target=target,
-            symbol_prefix=symbol_prefix,
-            block_threads=block_threads,
-        )
+    for sp, use_li in zip(specs, use_low_ir_flags, strict=True):
+        if use_li:
+            code, n_sc = _emit_fused_loop_low_ir_kernel(
+                sp,
+                target=target,
+                symbol_prefix=symbol_prefix,
+                block_threads=block_threads,
+            )
+        else:
+            code, n_sc = _emit_fused_loop_kernel(
+                sp,
+                target=target,
+                symbol_prefix=symbol_prefix,
+                block_threads=block_threads,
+            )
         parts.append(code)
         total_sincos += n_sc
     return "\n".join(parts), total_sincos
@@ -926,6 +1261,8 @@ def emit_fused_loop_header(
             header_mode=True,
         )
         cpu_blocks.append(cpu_code)
+
+    from generative_compiler.tensor._cuda_spatial_prelude import emit_spatial_prelude
 
     prelude = emit_spatial_prelude(
         target="dual",
@@ -978,6 +1315,7 @@ def compile_fused_loop_bundle(
     nvcc: str = "nvcc",
     cxx: str = "g++",
     block_threads: int = 256,
+    use_low_ir: bool | typing.Literal["auto"] = False,
 ) -> FusedLoopArtifact:
     """AOT-compile fused map-reduce loops into a standalone C-ABI shared library."""
     target_dir = Path(out_dir)
@@ -987,6 +1325,7 @@ def compile_fused_loop_bundle(
         target=target,
         symbol_prefix=symbol_prefix,
         block_threads=block_threads,
+        use_low_ir=use_low_ir,
     )
     ext = ".cu" if target == "cuda" else ".cpp"
     src_path = target_dir / f"{symbol_prefix}{ext}"
@@ -1069,8 +1408,10 @@ __all__ = [
     "ReductionSpec",
     "ScalarBinding",
     "ScalarDType",
+    "can_lower_fused_loop_to_low_ir",
     "compile_fused_loop_bundle",
     "emit_fused_loop_header",
     "emit_fused_loop_source",
     "fuse_loop_stages",
+    "lower_fused_loop_to_low_ir",
 ]

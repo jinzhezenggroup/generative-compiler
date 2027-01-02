@@ -74,6 +74,13 @@ from .ir import (
     stmt_has_sync,
     tensor_dtype_to_low_ir,
 )
+from .legacy_kernels import (
+    SegmentedOpKind,
+    build_batched_axis_reduction_kernel,
+    build_cubic_spline_1d_kernel,
+    build_segmented_gather_scatter_kernel,
+    build_tiled_transpose_kernel,
+)
 from .lower_tensor import (
     LoweredBufferSpec,
     LoweredKernelCall,
@@ -165,6 +172,7 @@ __all__ = [
     "ScalarType",
     "ScheduleCandidate",
     "ScheduleSelection",
+    "SegmentedOpKind",
     "SelectOp",
     "SharedBuffer",
     "Stmt",
@@ -178,10 +186,14 @@ __all__ = [
     "WarpReduceOp",
     "WhileLoop",
     "autotune_gemm_schedule",
+    "build_batched_axis_reduction_kernel",
     "build_csr_edge_aggregate_kernel",
+    "build_cubic_spline_1d_kernel",
     "build_dynk_gemm_kernel",
     "build_nodelocal_fused_mlp_kernel",
+    "build_segmented_gather_scatter_kernel",
     "build_tiled_gemm_kernel",
+    "build_tiled_transpose_kernel",
     "build_warp_reduction_kernel",
     "compile_dynamic_program_via_low_ir",
     "eliminate_cse",

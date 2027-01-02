@@ -93,6 +93,12 @@ def _wgsl_const(c: Const) -> str:
     fv = float(v) if isinstance(v, (int, float, Fraction)) else float(int(v))
     if not math.isfinite(fv):
         return "0.0f"
+    # Clamp f64 constants narrowed to WGSL f32 into the finite f32 range.
+    max_f32 = 3.4028234e38
+    if fv > max_f32:
+        fv = max_f32
+    elif fv < -max_f32:
+        fv = -max_f32
     s = repr(fv)
     if "." not in s and "e" not in s and "E" not in s:
         s += ".0"
@@ -161,6 +167,19 @@ def _emit_expr(
         if expr.fn == "log1p":
             a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
             return f"log(1.0f + ({a0}))"
+        if expr.fn == "erf":
+            a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
+            return f"_gc_erf({a0})"
+        if expr.fn == "erfc":
+            a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
+            return f"_gc_erfc({a0})"
+        if expr.fn == "copysign":
+            a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
+            a1 = _emit_expr(expr.args[1], scalar_params, workgroup_size)
+            return f"select(abs({a0}), -abs({a0}), ({a1}) < 0.0f)"
+        if expr.fn == "isfinite":
+            a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
+            return f"(({a0}) == ({a0}))"
         fn = _WGSL_MATH.get(expr.fn)
         if fn is None:
             raise ValueError(f"unsupported WGSL MathCall: {expr.fn!r}")
@@ -173,6 +192,65 @@ def _emit_expr(
             f"{expr.buf}[u32({_emit_expr(expr.index, scalar_params, workgroup_size)})]"
         )
     raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
+
+
+def _collect_math_helpers(stmts: typing.Sequence[Stmt]) -> frozenset[str]:
+    """Collect special math helpers (``erf`` / ``erfc``) referenced anywhere in ``stmts``."""
+    found: set[str] = set()
+
+    def _walk_expr(e: Expr) -> None:
+        if isinstance(e, MathCall):
+            if e.fn in ("erf", "erfc"):
+                found.add(e.fn)
+            for arg in e.args:
+                _walk_expr(arg)
+        elif isinstance(e, UnaryOp):
+            _walk_expr(e.operand)
+        elif isinstance(e, CastOp):
+            _walk_expr(e.value)
+        elif isinstance(e, BinaryOp):
+            _walk_expr(e.lhs)
+            _walk_expr(e.rhs)
+        elif isinstance(e, FmaOp):
+            _walk_expr(e.a)
+            _walk_expr(e.b)
+            _walk_expr(e.c)
+        elif isinstance(e, SelectOp):
+            _walk_expr(e.cond)
+            _walk_expr(e.true_val)
+            _walk_expr(e.false_val)
+        elif isinstance(e, (Load, VectorLoad)):
+            _walk_expr(e.index)
+
+    def _walk(body: typing.Sequence[Stmt]) -> None:
+        for st in body:
+            if isinstance(st, Let):
+                _walk_expr(st.value)
+            elif isinstance(st, DeclVar) and st.init is not None:
+                _walk_expr(st.init)
+            elif isinstance(st, Assign):
+                _walk_expr(st.value)
+            elif isinstance(st, (Store, AtomicAdd)):
+                _walk_expr(st.index)
+                _walk_expr(st.value)
+            elif isinstance(st, AsyncCopy):
+                _walk_expr(st.dst_index)
+                _walk_expr(st.src_index)
+            elif isinstance(st, ForLoop):
+                _walk_expr(st.start)
+                _walk_expr(st.stop)
+                _walk_expr(st.step)
+                _walk(st.body)
+            elif isinstance(st, IfStmt):
+                _walk_expr(st.cond)
+                _walk(st.then_body)
+                _walk(st.else_body)
+            elif isinstance(st, WhileLoop):
+                _walk_expr(st.cond)
+                _walk(st.body)
+
+    _walk(stmts)
+    return frozenset(found)
 
 
 def _collect_warp_reduce_types(stmts: typing.Sequence[Stmt]) -> list[str]:
@@ -353,6 +431,32 @@ def emit_wgsl_kernel(kernel: KernelFunc) -> str:
         )
     for wr_wt in _collect_warp_reduce_types(kernel.body):
         out.append(f"var<workgroup> _wred_smem_{wr_wt}: array<{wr_wt}, {nt}>;")
+
+    math_helpers = _collect_math_helpers(kernel.body)
+    if math_helpers:
+        # Abramowitz & Stegun 7.1.26 rational approximation (max error < 1.5e-7 in f32).
+        out.extend(
+            (
+                "fn _gc_erfc(x: f32) -> f32 {",
+                "  let ax: f32 = abs(x);",
+                "  let t: f32 = 1.0f / (1.0f + 0.3275911f * ax);",
+                (
+                    "  let poly: f32 = t * (0.254829592f + t * (-0.284496736f + "
+                    "t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));"
+                ),
+                "  let r: f32 = poly * exp(-(ax * ax));",
+                "  return select(r, 2.0f - r, x < 0.0f);",
+                "}",
+            )
+        )
+        if "erf" in math_helpers:
+            out.extend(
+                (
+                    "fn _gc_erf(x: f32) -> f32 {",
+                    "  return 1.0f - _gc_erfc(x);",
+                    "}",
+                )
+            )
 
     out.append(f"@compute @workgroup_size({wx}, {wy}, {wz})")
     out.append(

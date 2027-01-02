@@ -45,6 +45,7 @@ from .ir import (
     VectorLoad,
     WarpReduce,
     WhileLoop,
+    is_float_type,
     kernel_is_spmd,
     stmt_has_sync,
 )
@@ -190,6 +191,10 @@ def _emit_expr(expr: Expr, spmd: _SpmdEmitCtx | None = None) -> str:
         if expr.fn == "rsqrt":
             one = "1.0f" if expr.dtype == "f32" else "1.0"
             return f"({one} / std::sqrt({_emit_expr(expr.args[0], spmd)}))"
+        if expr.fn in ("min", "max") and not is_float_type(expr.dtype):
+            a0, a1 = _emit_expr(expr.args[0], spmd), _emit_expr(expr.args[1], spmd)
+            cmp_op = "<" if expr.fn == "min" else ">"
+            return f"((({a0}) {cmp_op} ({a1})) ? ({a0}) : ({a1}))"
         fn = _CPP_MATH.get(expr.fn)
         if fn is None:
             raise ValueError(f"unsupported C++ MathCall: {expr.fn!r}")

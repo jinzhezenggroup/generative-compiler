@@ -40,7 +40,6 @@ from generative_compiler.tensor.cuda_resident_dynamic_plan import (
 )
 from generative_compiler.tensor.dynamic_compile import compile_dynamic_program
 from generative_compiler.tensor.ir import (
-    cubic_spline_1d,
     einsum,
     input_tensor,
     multiply,
@@ -805,26 +804,25 @@ def test_compile_dynamic_program_use_low_ir_auto_and_fallback(tmp_path: Path) ->
     )
     assert "low_ir" not in legacy_b.manifest
 
-    # Unsupported op (cubic_spline_1d): supports_low_ir_lowering is False, and
+    # Unsupported op (cholesky): supports_low_ir_lowering is False, and
     # use_low_ir="auto" falls back cleanly to legacy backend without raising!
-    m_spl = Index("m_spl", IndexSpace("M_spl", "component", 8))
-    w_spl = Index("w_spl", IndexSpace("W_spl", "component", 1))
-    c4_spl = Index("c4_spl", IndexSpace("C4_spl", "component", 4))
-    xq = input_tensor("xq", TensorSpec((i,), "float32", role="input"))
-    coeffs = input_tensor(
-        "coeffs", TensorSpec((m_spl, w_spl, c4_spl), "float32", role="input")
+    from generative_compiler.tensor.ir import cholesky
+
+    chol_sp = IndexSpace("R_chol", "component", 3)
+    r_chol = Index("r_chol", chol_sp)
+    c_chol = Index("c_chol", chol_sp)
+    spd_in = input_tensor(
+        "spd", TensorSpec((i, r_chol, c_chol), "float32", role="input")
     )
-    spl_out = cubic_spline_1d(xq, coeffs, 0, 1)
-    unsupported_prog = Program(outputs={"spl": spl_out})
+    chol_out = cholesky(spd_in)
+    unsupported_prog = Program(outputs={"chol": chol_out})
     assert not supports_low_ir_lowering(unsupported_prog)
 
-    c_arr = np.zeros((8, 1, 4), dtype=np.float32)
     fb_bundle = compile_dynamic_program(
         unsupported_prog,
         backend="cpu",
-        dynamic_axes={"xq": {0: "N"}},
+        dynamic_axes={"spd": {0: "N"}},
         symbol_order=("N",),
-        weight_feeds={"coeffs": c_arr},
         use_low_ir="auto",
     )
     assert isinstance(fb_bundle, CpuResidentBundle)

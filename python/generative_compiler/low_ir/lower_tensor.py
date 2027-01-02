@@ -23,6 +23,8 @@ import typing
 from dataclasses import dataclass, field
 from fractions import Fraction
 
+from generative_compiler.ir._index_tables import scatter_add_inverted_table
+
 from .autotune import AutotuneCache, make_autotune_key
 from .emit_cpp import emit_cpp_module
 from .emit_cuda import emit_cuda_module
@@ -36,7 +38,9 @@ from .ir import (
     Const,
     DeclVar,
     Expr,
+    FmaOp,
     ForLoop,
+    IfStmt,
     KernelFunc,
     KernelParam,
     Let,
@@ -50,6 +54,7 @@ from .ir import (
     Store,
     UnaryOp,
     Var,
+    WhileLoop,
     is_float_type,
     tensor_dtype_to_low_ir,
 )
@@ -87,6 +92,7 @@ _POINTWISE_UNARY_MATH: dict[str, str] = {
     "floor": "floor",
     "ceil": "ceil",
     "round": "round",
+    "round_nearest": "round",
 }
 
 _COMPARE_OPS: dict[str, str] = {
@@ -96,7 +102,24 @@ _COMPARE_OPS: dict[str, str] = {
     "less_equal": "<=",
     "greater": ">",
     "greater_equal": ">=",
+    "eq": "==",
+    "ne": "!=",
+    "lt": "<",
+    "le": "<=",
+    "gt": ">",
+    "ge": ">=",
 }
+
+_DIRECT_COMPARE_OPS: frozenset[str] = frozenset(
+    {
+        "equal",
+        "not_equal",
+        "less",
+        "less_equal",
+        "greater",
+        "greater_equal",
+    }
+)
 
 _FUSABLE_POINTWISE_OPS: frozenset[str] = frozenset(
     {
@@ -106,6 +129,8 @@ _FUSABLE_POINTWISE_OPS: frozenset[str] = frozenset(
         "multiply",
         "divide",
         "safe_divide",
+        "scaled_bilinear",
+        "atan2",
         "negate",
         "abs",
         "square",
@@ -116,6 +141,7 @@ _FUSABLE_POINTWISE_OPS: frozenset[str] = frozenset(
         "maximum",
         "minimum",
         "compare",
+        *_DIRECT_COMPARE_OPS,
         "logical_and",
         "logical_or",
         "logical_not",
@@ -244,14 +270,35 @@ _SUPPORTED_LOWER_OPS: frozenset[str] = frozenset(
         "reduce_sum",
         "reduce_max",
         "reduce_min",
+        "concat",
+        "gather",
+        "indexed_gather",
+        "scatter_add",
+        "segment_sum",
         "runtime_indexed_select",
         "runtime_indexed_scatter_add",
+        "runtime_indexed_max",
         "runtime_segment_sum",
+        "runtime_segment_broadcast",
+        "cubic_spline_1d",
         "take",
         "einsum",
         *_FUSABLE_POINTWISE_OPS,
     }
 )
+
+
+def _balanced_select_i64(idx: Expr, vals: Sequence[int], lo: int = 0) -> Expr:
+    """Emit an O(log N) balanced ``SelectOp`` tree for small static index tables."""
+    if len(vals) == 1:
+        return Const(int(vals[0]), "i64")
+    mid = len(vals) // 2
+    return SelectOp(
+        BinaryOp("<", idx, Const(lo + mid, "i64"), "bool"),
+        _balanced_select_i64(idx, vals[:mid], lo),
+        _balanced_select_i64(idx, vals[mid:], lo + mid),
+        "i64",
+    )
 
 
 def supports_low_ir_lowering(program: Program) -> bool:
@@ -402,7 +449,7 @@ def _infer_node_dynamic_axes(
                         out_d[ax] = src_dyn[src_ax]
                     src_ax += 1
             dyn[nd] = out_d
-        elif op == "runtime_segment_sum":
+        elif op in ("runtime_segment_sum", "runtime_segment_broadcast"):
             val_dyn = dyn[nd.inputs[0]]
             off_nd = nd.inputs[1]
             seg_axis = int(nd.attrs["axis"])
@@ -412,6 +459,27 @@ def _infer_node_dynamic_axes(
             )
             if t_sym is not None:
                 out_d[seg_axis] = t_sym
+            dyn[nd] = out_d
+        elif op == "runtime_indexed_max":
+            dyn[nd] = dict(dyn[nd.inputs[0]])
+        elif op == "concat":
+            concat_axis = int(nd.attrs["axis"])
+            merged_c: dict[int, str] = {}
+            for inp in nd.inputs:
+                for ax, sym in dyn[inp].items():
+                    if ax != concat_axis:
+                        merged_c[ax] = sym
+            dyn[nd] = merged_c
+        elif op in ("gather", "indexed_gather", "scatter_add", "segment_sum"):
+            src = dyn[nd.inputs[0]]
+            op_axis = int(nd.attrs["axis"])
+            dyn[nd] = {ax: sym for ax, sym in src.items() if ax != op_axis}
+        elif op == "cubic_spline_1d":
+            x_dyn = dyn[nd.inputs[0]]
+            out_d = dict(x_dyn)
+            c_dyn = dyn[nd.inputs[1]]
+            if 1 in c_dyn:
+                out_d[len(nd.inputs[0].spec.shape)] = c_dyn[1]
             dyn[nd] = out_d
         elif op == "einsum":
             labels = nd.attrs["labels"]
@@ -498,6 +566,23 @@ def _lower_scalar_op(
         zero = Const(0.0, dtype)
         cond = BinaryOp("!=", den, zero, "bool")
         return SelectOp(cond, BinaryOp("/", num, den, dtype), zero, dtype)
+    if op == "scaled_bilinear":
+        # Kahan FMA error-free compensated bilinear difference (Jeannerod-Louvet-Muller):
+        # a*b - c*d = fma(a, b, -w) + fma(-c, d, w) with w = fl(c * d).
+        a_e, b_e, c_e, d_e, e_e, f_e = arg_exprs
+        w_nm = next_tmp("sb_w")
+        let_stmts.append(Let(w_nm, dtype, BinaryOp("*", c_e, d_e, dtype)))
+        w_v = Var(w_nm, dtype)
+        num_e = BinaryOp(
+            "+",
+            FmaOp(a_e, b_e, UnaryOp("neg", w_v, dtype), dtype),
+            FmaOp(UnaryOp("neg", c_e, dtype), d_e, w_v, dtype),
+            dtype,
+        )
+        den_e = BinaryOp("*", e_e, f_e, dtype)
+        return BinaryOp("/", num_e, den_e, dtype)
+    if op == "atan2":
+        return MathCall("atan2", (arg_exprs[0], arg_exprs[1]), dtype)
     if op == "negate":
         return UnaryOp("neg", arg_exprs[0], dtype)
     if op == "abs":
@@ -510,18 +595,58 @@ def _lower_scalar_op(
     if op == "power":
         exp_attr = nd.attrs.get("exponent")
         if exp_attr is not None:
-            exp_f = Fraction(*exp_attr)
+            exp_f = (
+                Fraction(*exp_attr)
+                if isinstance(exp_attr, tuple)
+                else Fraction(exp_attr)
+            )
+            if exp_f == 0:
+                return Const(1.0 if is_float_type(dtype) else 1, dtype)
+            if exp_f == 1:
+                return arg_exprs[0]
             if exp_f == 2:
                 tmp_nm = next_tmp("pw")
                 let_stmts.append(Let(tmp_nm, dtype, arg_exprs[0]))
                 v = Var(tmp_nm, dtype)
                 return BinaryOp("*", v, v, dtype)
+            if exp_f == 3:
+                tmp_nm = next_tmp("pw")
+                let_stmts.append(Let(tmp_nm, dtype, arg_exprs[0]))
+                v = Var(tmp_nm, dtype)
+                return BinaryOp("*", BinaryOp("*", v, v, dtype), v, dtype)
+            if exp_f == 4:
+                tmp_nm = next_tmp("pw")
+                sq_nm = next_tmp("pw2")
+                let_stmts.append(Let(tmp_nm, dtype, arg_exprs[0]))
+                v = Var(tmp_nm, dtype)
+                let_stmts.append(Let(sq_nm, dtype, BinaryOp("*", v, v, dtype)))
+                sq = Var(sq_nm, dtype)
+                return BinaryOp("*", sq, sq, dtype)
             if exp_f == Fraction(1, 2):
                 return MathCall("sqrt", (arg_exprs[0],), dtype)
             if exp_f == Fraction(-1, 2):
                 return MathCall("rsqrt", (arg_exprs[0],), dtype)
+            if exp_f == Fraction(3, 2):
+                tmp_nm = next_tmp("pw")
+                let_stmts.append(Let(tmp_nm, dtype, arg_exprs[0]))
+                v = Var(tmp_nm, dtype)
+                return BinaryOp("*", v, MathCall("sqrt", (v,), dtype), dtype)
+            if exp_f == Fraction(-3, 2):
+                rs_nm = next_tmp("rsq")
+                let_stmts.append(
+                    Let(rs_nm, dtype, MathCall("rsqrt", (arg_exprs[0],), dtype))
+                )
+                rs = Var(rs_nm, dtype)
+                return BinaryOp("*", BinaryOp("*", rs, rs, dtype), rs, dtype)
             if exp_f == -1:
                 return BinaryOp("/", Const(1.0, dtype), arg_exprs[0], dtype)
+            if exp_f == -2:
+                tmp_nm = next_tmp("pw")
+                let_stmts.append(Let(tmp_nm, dtype, arg_exprs[0]))
+                v = Var(tmp_nm, dtype)
+                return BinaryOp(
+                    "/", Const(1.0, dtype), BinaryOp("*", v, v, dtype), dtype
+                )
             return MathCall("pow", (arg_exprs[0], Const(exp_f, dtype)), dtype)
         return MathCall("pow", (arg_exprs[0], arg_exprs[1]), dtype)
     if op in _POINTWISE_UNARY_MATH:
@@ -537,6 +662,8 @@ def _lower_scalar_op(
         return MathCall("max", (arg_exprs[0], arg_exprs[1]), dtype)
     if op == "minimum":
         return MathCall("min", (arg_exprs[0], arg_exprs[1]), dtype)
+    if op in _DIRECT_COMPARE_OPS:
+        return BinaryOp(_COMPARE_OPS[op], arg_exprs[0], arg_exprs[1], "bool")
     if op == "compare":
         cmp_op = _COMPARE_OPS[str(nd.attrs["operator"])]
         return BinaryOp(cmp_op, arg_exprs[0], arg_exprs[1], "bool")
@@ -861,6 +988,41 @@ def lower_tensor_program(
         read_bufs: list[Node] = []
         read_buf_set: set[Node] = set()
         used_syms: list[str] = []
+        extra_const_bufs: list[str] = []
+
+        def _static_table_lookup(idx_expr: Expr, table: Sequence[int]) -> Expr:
+            """Lookup ``table[idx_expr]`` inline for small/affine tables or via static buffer."""
+            nonlocal const_counter
+            if not table:
+                return Const(0, "i64")
+            t_vals = tuple(int(v) for v in table)
+            if len(set(t_vals)) == 1:
+                return Const(t_vals[0], "i64")
+            if len(t_vals) >= 2:
+                stride = t_vals[1] - t_vals[0]
+                if all(t_vals[i] == t_vals[0] + stride * i for i in range(len(t_vals))):
+                    return BinaryOp(
+                        "+",
+                        Const(t_vals[0], "i64"),
+                        BinaryOp("*", Const(stride, "i64"), idx_expr, "i64"),
+                        "i64",
+                    )
+            if len(t_vals) <= 64:
+                return _balanced_select_i64(idx_expr, t_vals)
+            cname = f"_tbl_{const_counter}"
+            const_counter += 1
+            static_constants[cname] = ("i64", t_vals)
+            buf_specs.append(
+                LoweredBufferSpec(
+                    name=cname,
+                    dtype="i64",
+                    shape=(len(t_vals),),
+                    dynamic_axes=(),
+                    role="constant",
+                )
+            )
+            extra_const_bufs.append(cname)
+            return Load(cname, idx_expr, "i64", readonly_cache=True)
 
         def _record_buf(src_nd: Node) -> str:
             if src_nd not in read_buf_set:
@@ -1004,6 +1166,571 @@ def lower_tensor_program(
                 )
             loop_body.extend(wrapped)
             loop_body.append(Store(out_buf, gid_var, Var(acc_name, out_dt)))
+        elif nd.op == "concat":
+            concat_axis = int(nd.attrs["axis"])
+            non_empty = [
+                (inp, int(inp.spec.shape[concat_axis]))
+                for inp in nd.inputs
+                if int(inp.spec.shape[concat_axis]) > 0
+            ]
+            if len(non_empty) == 1:
+                val_e = _eval_node_at(non_empty[0][0], out_coords, loop_body)
+                loop_body.append(Store(out_buf, gid_var, val_e))
+            elif non_empty:
+                c_ax = out_coords[concat_axis]
+                loop_body.append(
+                    DeclVar(
+                        "_cat_val",
+                        out_dt,
+                        Const(0.0 if is_float_type(out_dt) else 0, out_dt),
+                    )
+                )
+                # Build chained bounds-checked branches so each input is read only in-range.
+                offsets_c: list[int] = []
+                running = 0
+                for _, ext in non_empty:
+                    offsets_c.append(running)
+                    running += ext
+                branch_chain: tuple[Stmt, ...] = ()
+                for b_idx in range(len(non_empty) - 1, -1, -1):
+                    inp_nd, ext = non_empty[b_idx]
+                    off_i = offsets_c[b_idx]
+                    local_c = (
+                        c_ax
+                        if off_i == 0
+                        else BinaryOp("-", c_ax, Const(off_i, "i64"), "i64")
+                    )
+                    src_coords_c = [
+                        *out_coords[:concat_axis],
+                        local_c,
+                        *out_coords[concat_axis + 1 :],
+                    ]
+                    b_stmts: list[Stmt] = []
+                    b_val = _eval_node_at(inp_nd, src_coords_c, b_stmts)
+                    b_stmts.append(Assign("_cat_val", b_val, "="))
+                    if b_idx == len(non_empty) - 1:
+                        branch_chain = tuple(b_stmts)
+                    else:
+                        stop_i = off_i + ext
+                        branch_chain = (
+                            IfStmt(
+                                cond=BinaryOp("<", c_ax, Const(stop_i, "i64"), "bool"),
+                                then_body=tuple(b_stmts),
+                                else_body=branch_chain,
+                                uniform=False,
+                            ),
+                        )
+                loop_body.extend(branch_chain)
+                loop_body.append(Store(out_buf, gid_var, Var("_cat_val", out_dt)))
+        elif nd.op in ("gather", "indexed_gather"):
+            src_nd = nd.inputs[0]
+            g_axis = int(nd.attrs["axis"])
+            positions = tuple(int(p) for p in nd.attrs["positions"])
+            pos_e = _static_table_lookup(out_coords[g_axis], positions)
+            loop_body.append(Let("_g_pos", "i64", pos_e))
+            src_coords_g = [
+                *out_coords[:g_axis],
+                Var("_g_pos", "i64"),
+                *out_coords[g_axis + 1 :],
+            ]
+            val_e = _eval_node_at(src_nd, src_coords_g, loop_body)
+            loop_body.append(Store(out_buf, gid_var, val_e))
+        elif nd.op == "scatter_add":
+            # Destination-centric CSR inversion: zero atomics, exact source order.
+            src_nd = nd.inputs[0]
+            s_axis = int(nd.attrs["axis"])
+            positions = tuple(int(p) for p in nd.attrs["positions"])
+            if not positions:
+                loop_body.append(
+                    Store(
+                        out_buf,
+                        gid_var,
+                        Const(0.0 if is_float_type(out_dt) else 0, out_dt),
+                    )
+                )
+            else:
+                inv_tbl = scatter_add_inverted_table(nd)
+                t_ext = int(nd.spec.shape[s_axis])
+                inv_offsets = inv_tbl[: t_ext + 1]
+                inv_members = inv_tbl[t_ext + 1 :]
+                t_coord = out_coords[s_axis]
+                start_e = _static_table_lookup(t_coord, inv_offsets[:-1])
+                stop_e = _static_table_lookup(t_coord, inv_offsets[1:])
+                loop_body.append(Let("_sc_start", "i64", start_e))
+                loop_body.append(Let("_sc_stop", "i64", stop_e))
+                loop_body.append(
+                    DeclVar(
+                        "_acc",
+                        out_dt,
+                        Const(0.0 if is_float_type(out_dt) else 0, out_dt),
+                    )
+                )
+                m_var = Var("_sm", "i64")
+                mem_pos = _static_table_lookup(m_var, inv_members)
+                sc_inner: list[Stmt] = [Let("_src_pos", "i64", mem_pos)]
+                sc_coords = [
+                    *out_coords[:s_axis],
+                    Var("_src_pos", "i64"),
+                    *out_coords[s_axis + 1 :],
+                ]
+                sc_val = _eval_node_at(src_nd, sc_coords, sc_inner)
+                sc_inner.append(Assign("_acc", sc_val, "+="))
+                loop_body.append(
+                    ForLoop(
+                        var="_sm",
+                        start=Var("_sc_start", "i64"),
+                        stop=Var("_sc_stop", "i64"),
+                        body=tuple(sc_inner),
+                    )
+                )
+                loop_body.append(Store(out_buf, gid_var, Var("_acc", out_dt)))
+        elif nd.op == "segment_sum":
+            src_nd = nd.inputs[0]
+            seg_axis = int(nd.attrs["axis"])
+            offsets_s = tuple(int(o) for o in nd.attrs["offsets"])
+            seg_coord = out_coords[seg_axis]
+            start_e = _static_table_lookup(seg_coord, offsets_s[:-1])
+            stop_e = _static_table_lookup(seg_coord, offsets_s[1:])
+            loop_body.append(Let("_seg_start", "i64", start_e))
+            loop_body.append(Let("_seg_stop", "i64", stop_e))
+            loop_body.append(
+                DeclVar(
+                    "_acc",
+                    out_dt,
+                    Const(0.0 if is_float_type(out_dt) else 0, out_dt),
+                )
+            )
+            seg_e = Var("_se", "i64")
+            seg_src_coords = [
+                *out_coords[:seg_axis],
+                seg_e,
+                *out_coords[seg_axis + 1 :],
+            ]
+            seg_inner_s: list[Stmt] = []
+            seg_val_s = _eval_node_at(src_nd, seg_src_coords, seg_inner_s)
+            seg_inner_s.append(Assign("_acc", seg_val_s, "+="))
+            loop_body.append(
+                ForLoop(
+                    var="_se",
+                    start=Var("_seg_start", "i64"),
+                    stop=Var("_seg_stop", "i64"),
+                    body=tuple(seg_inner_s),
+                )
+            )
+            loop_body.append(Store(out_buf, gid_var, Var("_acc", out_dt)))
+        elif nd.op == "runtime_segment_broadcast":
+            # Pull-based upper-bound binary search over CSR offsets: O(log G), zero atomics.
+            value_nd, offsets_nd = nd.inputs[0], nd.inputs[1]
+            seg_axis = int(nd.attrs["axis"])
+            for sym in dyn_map.get(value_nd, {}).values():
+                if sym not in used_syms:
+                    used_syms.append(sym)
+            for sym in dyn_map.get(offsets_nd, {}).values():
+                if sym not in used_syms:
+                    used_syms.append(sym)
+            val_dims = _node_dim_exprs(value_nd, dyn_map)
+            num_segs = val_dims[seg_axis]
+            e_coord = out_coords[seg_axis]
+            first_raw = _eval_node_at(offsets_nd, [Const(0, "i64")], loop_body)
+            last_raw = _eval_node_at(offsets_nd, [num_segs], loop_body)
+            loop_body.append(
+                Let(
+                    "_rsb_first",
+                    "i64",
+                    first_raw if first_raw.dtype == "i64" else CastOp(first_raw, "i64"),
+                )
+            )
+            loop_body.append(
+                Let(
+                    "_rsb_last",
+                    "i64",
+                    last_raw if last_raw.dtype == "i64" else CastOp(last_raw, "i64"),
+                )
+            )
+            loop_body.append(
+                DeclVar(
+                    "_rsb_val",
+                    out_dt,
+                    Const(0.0 if is_float_type(out_dt) else 0, out_dt),
+                )
+            )
+            in_bounds_cond = BinaryOp(
+                "&&",
+                BinaryOp(">", num_segs, Const(0, "i64"), "bool"),
+                BinaryOp(
+                    "&&",
+                    BinaryOp(">=", e_coord, Var("_rsb_first", "i64"), "bool"),
+                    BinaryOp("<", e_coord, Var("_rsb_last", "i64"), "bool"),
+                    "bool",
+                ),
+                "bool",
+            )
+            lo_v = Var("_rsb_lo", "i64")
+            hi_v = Var("_rsb_hi", "i64")
+            mid_v = Var("_rsb_mid", "i64")
+            while_stmts: list[Stmt] = [
+                Let(
+                    "_rsb_mid",
+                    "i64",
+                    BinaryOp(
+                        "+",
+                        lo_v,
+                        BinaryOp(
+                            "/",
+                            BinaryOp("-", hi_v, lo_v, "i64"),
+                            Const(2, "i64"),
+                            "i64",
+                        ),
+                        "i64",
+                    ),
+                )
+            ]
+            next_off_raw = _eval_node_at(
+                offsets_nd,
+                [BinaryOp("+", mid_v, Const(1, "i64"), "i64")],
+                while_stmts,
+            )
+            while_stmts.append(
+                Let(
+                    "_rsb_next",
+                    "i64",
+                    next_off_raw
+                    if next_off_raw.dtype == "i64"
+                    else CastOp(next_off_raw, "i64"),
+                )
+            )
+            while_stmts.append(
+                IfStmt(
+                    cond=BinaryOp("<=", Var("_rsb_next", "i64"), e_coord, "bool"),
+                    then_body=(
+                        Assign(
+                            "_rsb_lo",
+                            BinaryOp("+", mid_v, Const(1, "i64"), "i64"),
+                            "=",
+                        ),
+                    ),
+                    else_body=(Assign("_rsb_hi", mid_v, "="),),
+                    uniform=False,
+                )
+            )
+            bs_then: list[Stmt] = [
+                DeclVar("_rsb_lo", "i64", Const(0, "i64")),
+                DeclVar("_rsb_hi", "i64", num_segs),
+                WhileLoop(
+                    cond=BinaryOp("<", lo_v, hi_v, "bool"),
+                    body=tuple(while_stmts),
+                    uniform=False,
+                ),
+            ]
+            val_coords_b = [
+                *out_coords[:seg_axis],
+                lo_v,
+                *out_coords[seg_axis + 1 :],
+            ]
+            bcast_val = _eval_node_at(value_nd, val_coords_b, bs_then)
+            bs_then.append(Assign("_rsb_val", bcast_val, "="))
+            loop_body.append(
+                IfStmt(cond=in_bounds_cond, then_body=tuple(bs_then), uniform=False)
+            )
+            loop_body.append(Store(out_buf, gid_var, Var("_rsb_val", out_dt)))
+        elif nd.op == "runtime_indexed_max":
+            # Pull-based destination-centric scatter-max: race-free without float atomicMax.
+            init_nd = nd.inputs[0]
+            val_nd = nd.inputs[1]
+            map_nds = nd.inputs[2:]
+            sel_axes = tuple(int(a) for a in nd.attrs["axes"])
+            sel_set = set(sel_axes)
+            for inp in nd.inputs:
+                for sym in dyn_map.get(inp, {}).values():
+                    if sym not in used_syms:
+                        used_syms.append(sym)
+            src_len = _node_dim_exprs(val_nd, dyn_map)[0]
+            init_val = _eval_node_at(init_nd, out_coords, loop_body)
+            loop_body.append(DeclVar("_rmax_acc", out_dt, init_val))
+            d_var = Var("_rmax_d", "i64")
+            d_inner: list[Stmt] = []
+            match_cond: Expr | None = None
+            for ax, m_nd in zip(sel_axes, map_nds, strict=True):
+                mv = _eval_node_at(m_nd, [d_var], d_inner)
+                mv_i64 = mv if mv.dtype == "i64" else CastOp(mv, "i64")
+                eq_c = BinaryOp("==", mv_i64, out_coords[ax], "bool")
+                match_cond = (
+                    eq_c
+                    if match_cond is None
+                    else BinaryOp("&&", match_cond, eq_c, "bool")
+                )
+            src_coords_m = [
+                d_var,
+                *(out_coords[ax] for ax in range(len(out_coords)) if ax not in sel_set),
+            ]
+            match_body: list[Stmt] = []
+            cand_v = _eval_node_at(val_nd, src_coords_m, match_body)
+            acc_v = Var("_rmax_acc", out_dt)
+            max_e: Expr = (
+                MathCall("max", (acc_v, cand_v), out_dt)
+                if is_float_type(out_dt)
+                else SelectOp(
+                    BinaryOp(">", acc_v, cand_v, "bool"), acc_v, cand_v, out_dt
+                )
+            )
+            match_body.append(Assign("_rmax_acc", max_e, "="))
+            assert match_cond is not None
+            d_inner.append(
+                IfStmt(cond=match_cond, then_body=tuple(match_body), uniform=False)
+            )
+            loop_body.append(
+                ForLoop(
+                    var="_rmax_d",
+                    start=Const(0, "i64"),
+                    stop=src_len,
+                    body=tuple(d_inner),
+                )
+            )
+            loop_body.append(Store(out_buf, gid_var, Var("_rmax_acc", out_dt)))
+        elif nd.op == "cubic_spline_1d":
+            x_nd, coeffs_nd = nd.inputs[0], nd.inputs[1]
+            for inp in (x_nd, coeffs_nd):
+                for sym in dyn_map.get(inp, {}).values():
+                    if sym not in used_syms:
+                        used_syms.append(sym)
+            m_intervals = int(coeffs_nd.spec.shape[0])
+            lower_f = Fraction(*nd.attrs["lower"])
+            inv_step_f = Fraction(*nd.attrs["inv_step"])
+            deriv = int(nd.attrs["deriv"])
+            x_coords = out_coords[:-1]
+            ch_coord = out_coords[-1]
+            xv = _eval_node_at(x_nd, x_coords, loop_body)
+            m_c = Const(m_intervals, "i64")
+            m_last = Const(m_intervals - 1, "i64")
+            m_fl = Const(float(m_intervals), out_dt)
+            zero_f = Const(0.0, out_dt)
+            loop_body.append(
+                Let(
+                    "_sp_uraw",
+                    out_dt,
+                    BinaryOp(
+                        "*",
+                        BinaryOp("-", xv, Const(lower_f, out_dt), out_dt),
+                        Const(inv_step_f, out_dt),
+                        out_dt,
+                    ),
+                )
+            )
+            u_raw_v = Var("_sp_uraw", out_dt)
+            k_raw_v = Var("_sp_kraw", "i64")
+            k_v = Var("_sp_k", "i64")
+            dt_v = Var("_sp_dt", out_dt)
+            k_clamp = SelectOp(
+                BinaryOp("<", k_raw_v, Const(0, "i64"), "bool"),
+                Const(0, "i64"),
+                SelectOp(
+                    BinaryOp(">=", k_raw_v, m_c, "bool"),
+                    m_last,
+                    k_raw_v,
+                    "i64",
+                ),
+                "i64",
+            )
+            if deriv == 0:
+                loop_body.append(
+                    Let(
+                        "_sp_u",
+                        out_dt,
+                        MathCall(
+                            "min",
+                            (MathCall("max", (u_raw_v, zero_f), out_dt), m_fl),
+                            out_dt,
+                        ),
+                    )
+                )
+                u_v = Var("_sp_u", out_dt)
+                loop_body.append(
+                    Let(
+                        "_sp_kraw",
+                        "i64",
+                        CastOp(MathCall("floor", (u_v,), out_dt), "i64"),
+                    )
+                )
+                loop_body.append(Let("_sp_k", "i64", k_clamp))
+                loop_body.append(
+                    Let(
+                        "_sp_dt",
+                        out_dt,
+                        BinaryOp("-", u_v, CastOp(k_v, out_dt), out_dt),
+                    )
+                )
+                c0 = _eval_node_at(
+                    coeffs_nd, [k_v, ch_coord, Const(0, "i64")], loop_body
+                )
+                c1 = _eval_node_at(
+                    coeffs_nd, [k_v, ch_coord, Const(1, "i64")], loop_body
+                )
+                c2 = _eval_node_at(
+                    coeffs_nd, [k_v, ch_coord, Const(2, "i64")], loop_body
+                )
+                c3 = _eval_node_at(
+                    coeffs_nd, [k_v, ch_coord, Const(3, "i64")], loop_body
+                )
+                loop_body.append(Let("_sp_a0", out_dt, c0))
+                loop_body.append(Let("_sp_a1", out_dt, c1))
+                loop_body.append(Let("_sp_a2", out_dt, c2))
+                loop_body.append(Let("_sp_a3", out_dt, c3))
+                horner = BinaryOp(
+                    "+",
+                    BinaryOp(
+                        "*",
+                        BinaryOp(
+                            "+",
+                            BinaryOp(
+                                "*",
+                                BinaryOp(
+                                    "+",
+                                    BinaryOp("*", Var("_sp_a3", out_dt), dt_v, out_dt),
+                                    Var("_sp_a2", out_dt),
+                                    out_dt,
+                                ),
+                                dt_v,
+                                out_dt,
+                            ),
+                            Var("_sp_a1", out_dt),
+                            out_dt,
+                        ),
+                        dt_v,
+                        out_dt,
+                    ),
+                    Var("_sp_a0", out_dt),
+                    out_dt,
+                )
+                loop_body.append(Store(out_buf, gid_var, horner))
+            else:
+                loop_body.append(DeclVar("_sp_res", out_dt, zero_f))
+                ib_stmts: list[Stmt] = [
+                    Let(
+                        "_sp_kraw",
+                        "i64",
+                        CastOp(MathCall("floor", (u_raw_v,), out_dt), "i64"),
+                    ),
+                    Let("_sp_k", "i64", k_clamp),
+                    Let(
+                        "_sp_dt",
+                        out_dt,
+                        BinaryOp("-", u_raw_v, CastOp(k_v, out_dt), out_dt),
+                    ),
+                ]
+                inv_c = Const(inv_step_f, out_dt)
+                if deriv == 1:
+                    c1 = _eval_node_at(
+                        coeffs_nd, [k_v, ch_coord, Const(1, "i64")], ib_stmts
+                    )
+                    c2 = _eval_node_at(
+                        coeffs_nd, [k_v, ch_coord, Const(2, "i64")], ib_stmts
+                    )
+                    c3 = _eval_node_at(
+                        coeffs_nd, [k_v, ch_coord, Const(3, "i64")], ib_stmts
+                    )
+                    ib_stmts.extend(
+                        (
+                            Let("_sp_a1", out_dt, c1),
+                            Let("_sp_a2", out_dt, c2),
+                            Let("_sp_a3", out_dt, c3),
+                        )
+                    )
+                    d_expr = BinaryOp(
+                        "*",
+                        BinaryOp(
+                            "+",
+                            Var("_sp_a1", out_dt),
+                            BinaryOp(
+                                "*",
+                                dt_v,
+                                BinaryOp(
+                                    "+",
+                                    BinaryOp(
+                                        "*",
+                                        Const(2.0, out_dt),
+                                        Var("_sp_a2", out_dt),
+                                        out_dt,
+                                    ),
+                                    BinaryOp(
+                                        "*",
+                                        BinaryOp(
+                                            "*",
+                                            Const(3.0, out_dt),
+                                            Var("_sp_a3", out_dt),
+                                            out_dt,
+                                        ),
+                                        dt_v,
+                                        out_dt,
+                                    ),
+                                    out_dt,
+                                ),
+                                out_dt,
+                            ),
+                            out_dt,
+                        ),
+                        inv_c,
+                        out_dt,
+                    )
+                elif deriv == 2:
+                    c2 = _eval_node_at(
+                        coeffs_nd, [k_v, ch_coord, Const(2, "i64")], ib_stmts
+                    )
+                    c3 = _eval_node_at(
+                        coeffs_nd, [k_v, ch_coord, Const(3, "i64")], ib_stmts
+                    )
+                    ib_stmts.extend(
+                        (Let("_sp_a2", out_dt, c2), Let("_sp_a3", out_dt, c3))
+                    )
+                    d_expr = BinaryOp(
+                        "*",
+                        BinaryOp(
+                            "+",
+                            BinaryOp(
+                                "*", Const(2.0, out_dt), Var("_sp_a2", out_dt), out_dt
+                            ),
+                            BinaryOp(
+                                "*",
+                                BinaryOp(
+                                    "*",
+                                    Const(6.0, out_dt),
+                                    Var("_sp_a3", out_dt),
+                                    out_dt,
+                                ),
+                                dt_v,
+                                out_dt,
+                            ),
+                            out_dt,
+                        ),
+                        Const(inv_step_f * inv_step_f, out_dt),
+                        out_dt,
+                    )
+                else:
+                    c3 = _eval_node_at(
+                        coeffs_nd, [k_v, ch_coord, Const(3, "i64")], ib_stmts
+                    )
+                    ib_stmts.append(Let("_sp_a3", out_dt, c3))
+                    d_expr = BinaryOp(
+                        "*",
+                        BinaryOp(
+                            "*", Const(6.0, out_dt), Var("_sp_a3", out_dt), out_dt
+                        ),
+                        Const(inv_step_f * inv_step_f * inv_step_f, out_dt),
+                        out_dt,
+                    )
+                ib_stmts.append(Assign("_sp_res", d_expr, "="))
+                loop_body.append(
+                    IfStmt(
+                        cond=BinaryOp(
+                            "&&",
+                            BinaryOp(">=", u_raw_v, zero_f, "bool"),
+                            BinaryOp("<", u_raw_v, m_fl, "bool"),
+                            "bool",
+                        ),
+                        then_body=tuple(ib_stmts),
+                        uniform=False,
+                    )
+                )
+                loop_body.append(Store(out_buf, gid_var, Var("_sp_res", out_dt)))
         elif nd.op == "runtime_indexed_select":
             data_nd = nd.inputs[0]
             map_nds = nd.inputs[1:]
@@ -1267,6 +1994,7 @@ def lower_tensor_program(
                 )
                 for rb in read_bufs
             ),
+            *(BufferParam(cn, "i64", readonly=True) for cn in extra_const_bufs),
             *(ScalarParam(sym, "i64") for sym in used_syms),
         ]
         kernels.append(
@@ -1281,7 +2009,11 @@ def lower_tensor_program(
         calls.append(
             LoweredKernelCall(
                 kernel_name=k_name,
-                buffer_args=(out_buf, *(buf_names[rb] for rb in read_bufs)),
+                buffer_args=(
+                    out_buf,
+                    *(buf_names[rb] for rb in read_bufs),
+                    *extra_const_bufs,
+                ),
                 scalar_args=tuple(used_syms),
                 grid_shape=tuple(int(d) for d in nd.spec.shape),
                 grid_dynamic_axes=tuple(sorted(dyn_map.get(nd, {}).items())),
