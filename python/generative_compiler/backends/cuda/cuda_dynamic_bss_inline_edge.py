@@ -30,67 +30,55 @@ backward derivative computation automatically without model-specific code.
 
 from __future__ import annotations
 
-import struct
 import typing
 from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
 
 from ...ir.dynamic_symbolic import SymDim
+from ._edge_demat_common import (
+    _PURE_EDGE_OPS,
+    _SCALAR_VIEW_OPS,
+    _STATIC_VIEW_OPS,  # noqa: F401
+    _UNARY_MATH_FN_MAP,
+    _dtype_to_ctype,
+    _dtype_zero_lit,
+    _f32_lit,
+    _f64_lit,
+    _is_e_step,
+    _is_static_step,
+    _ravel,
+    _resolve_static_offset,
+    _resolve_static_step_exprs,
+    _resolve_static_view_flat_index,
+    _resolve_static_view_root,  # noqa: F401
+    _scalar_step_shape_1,
+    _tail_shape,  # noqa: F401
+    _uniform_val_to_float,
+    _unravel,
+    build_static_select_row_expr,
+    emit_binary_cmp_or_minmax_op,
+    emit_bucket_sum_terms,
+    emit_bwd_host_launch,
+    emit_bwd_subwarp_force_virial_epilogue,
+    emit_divide_op,
+    emit_edge_force_and_virial_accum,
+    emit_fwd_host_launch,
+    emit_mul_elem,
+    emit_unary_elem_op,
+    emit_view_remap,
+    find_csr_edge_inputs,
+    find_unique_edge_grad_output,
+    format_add_term,
+    parse_static_weight_einsum,
+    trace_view_elem_source,
+    validate_edge_axis_structural_op,
+)
 
 if typing.TYPE_CHECKING:
     import numpy as np  # noqa: TID251
 
     from .cuda_dynamic_bilinear_scatter import BilinearSplineScatterMatch
-
-_PURE_EDGE_OPS = frozenset(
-    (
-        "input",
-        "constant",
-        "add",
-        "multiply",
-        "divide",
-        "sqrt",
-        "power",
-        "tanh",
-        "exp",
-        "expm1",
-        "log",
-        "log1p",
-        "sin",
-        "cos",
-        "abs",
-        "clip",
-        "maximum",
-        "minimum",
-        "where",
-        "compare",
-        "less",
-        "less_equal",
-        "greater",
-        "greater_equal",
-        "equal",
-        "not_equal",
-        "logical_and",
-        "logical_or",
-        "logical_not",
-        "cast",
-        "stop_gradient",
-        "reshape",
-        "broadcast",
-        "transpose",
-        "slice",
-        "concat",
-        "gather",
-        "indexed_gather",
-        "scatter_add",
-        "reduce",
-        "scaled_bilinear",
-        "runtime_indexed_select",
-        "cubic_spline_1d",
-        "einsum",
-    )
-)
 
 
 @dataclass(frozen=True)
@@ -113,288 +101,8 @@ class BssInlineEdgeMatch:
     x_eps: float
 
 
-def _uniform_val_to_float(val: typing.Any) -> float:
-    if isinstance(val, tuple):
-        if len(val) == 2 and isinstance(val[0], int) and isinstance(val[1], int):
-            return float(Fraction(val[0], val[1]))
-        if len(val) >= 1:
-            return _uniform_val_to_float(val[0])
-    return float(val)
-
-
-def _f32_lit(val: float) -> str:
-    if val == 0.0:
-        return "0.0f"
-    if val == 1.0:
-        return "1.0f"
-    if val == -1.0:
-        return "-1.0f"
-    f32 = struct.unpack("<f", struct.pack("<f", float(val)))[0]
-    return f"({f32:.9e}f)"
-
-
-def _f64_lit(val: float) -> str:
-    if val == 0.0:
-        return "0.0"
-    if val == 1.0:
-        return "1.0"
-    if val == -1.0:
-        return "-1.0"
-    return f"({float(val):.17e})"
-
-
-_STATIC_VIEW_OPS = frozenset(
-    (
-        "reshape",
-        "stop_gradient",
-        "gather",
-        "indexed_gather",
-        "slice",
-        "transpose",
-        "broadcast",
-    )
-)
-
-
-def _resolve_static_view_root(
-    plan: typing.Any,
-    static_offsets: typing.Mapping[int, int],
-    s: int,
-) -> int | None:
-    """Resolve the materialized ``static_arena`` producer step through static view ops."""
-    cur = s
-    seen: set[int] = set()
-    while cur not in seen:
-        if cur in static_offsets:
-            return cur
-        seen.add(cur)
-        st = plan.steps[cur]
-        if st.node.op in _STATIC_VIEW_OPS and len(st.inputs) == 1:
-            if st.node.op in ("gather", "indexed_gather"):
-                pos = tuple(int(p) for p in st.node.attrs.get("positions", ()))
-                if not pos or (
-                    pos != tuple(range(pos[0], pos[0] + len(pos))) and len(pos) > 16
-                ):
-                    return None
-            cur = st.inputs[0]
-            continue
-        break
-    return None
-
-
-def _resolve_static_offset(
-    plan: typing.Any,
-    static_offsets: typing.Mapping[int, int],
-    s: int,
-) -> int | None:
-    """Resolve static_arena byte offset for a static step, unwrapping layout-preserving views."""
-    cur = s
-    seen: set[int] = set()
-    while cur not in seen:
-        if cur in static_offsets:
-            return static_offsets[cur]
-        seen.add(cur)
-        st = plan.steps[cur]
-        if st.node.op in ("reshape", "stop_gradient") and len(st.inputs) == 1:
-            cur = st.inputs[0]
-            continue
-        break
-    return None
-
-
-def _resolve_static_step_exprs(
-    s: int,
-    *,
-    plan: typing.Any,
-    sym_shapes: list[tuple[SymDim, ...]],
-    static_offsets: typing.Mapping[int, int],
-    uniform_constants: typing.Mapping[int, typing.Any],
-    exprs: dict[int, list[str]],
-    bool_literals: tuple[str, str] = ("1", "0"),
-    unwrap_view: typing.Callable[[typing.Any, int], tuple[int, bool]] | None = None,
-    support_fp64: bool = True,
-) -> list[str]:
-    """Return cached scalar C++ literal/``__ldg`` expressions for a static step ``s``."""
-    if s in exprs:
-        return exprs[s]
-    sh = sym_shapes[s]
-    assert _is_static_step(sh), f"unexpected unresolved dynamic step {s}"
-    size = int(prod(d.factor for d in sh))
-    if unwrap_view is not None:
-        s_root, s_trans = unwrap_view(plan, s)
-    else:
-        s_root, s_trans = s, False
-    st = plan.steps[s_root]
-    dt = st.node.spec.dtype
-    true_lit, false_lit = bool_literals
-    if s_root in uniform_constants:
-        fv = _uniform_val_to_float(uniform_constants[s_root])
-        if dt == "int64":
-            lit = f"{int(fv)}LL"
-        elif dt == "bool":
-            lit = true_lit if fv != 0.0 else false_lit
-        elif support_fp64 and dt == "float64":
-            lit = _f64_lit(fv)
-        else:
-            lit = _f32_lit(fv)
-        exprs[s] = [lit] * size
-        return exprs[s]
-    if st.node.op == "constant":
-        vals = st.node.attrs.get("values", ())
-        out_l: list[str] = []
-        for v in vals:
-            if dt == "bool":
-                out_l.append(true_lit if bool(v) else false_lit)
-            elif dt == "int64":
-                iv = int(Fraction(*v)) if isinstance(v, tuple) else int(v)
-                out_l.append(f"{iv}LL")
-            else:
-                fv = float(Fraction(*v)) if isinstance(v, tuple) else float(v)
-                out_l.append(
-                    _f64_lit(fv) if (support_fp64 and dt == "float64") else _f32_lit(fv)
-                )
-        if s_trans and len(sh) == 2:
-            r_d, c_d = int(sh[0].factor), int(sh[1].factor)
-            out_l = [out_l[c * r_d + r] for r in range(r_d) for c in range(c_d)]
-        exprs[s] = out_l
-        return out_l
-    if unwrap_view is not None:
-        off = static_offsets[s_root]
-        ctype = "int64_t" if dt == "int64" else "float"
-    else:
-        off_opt = _resolve_static_offset(plan, static_offsets, s_root)
-        if off_opt is None:
-            raise KeyError(f"missing static offset for step {s}")
-        off = off_opt
-        ctype = (
-            "int64_t"
-            if dt == "int64"
-            else (
-                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
-            )
-        )
-    if s_trans and len(sh) == 2:
-        r_d, c_d = int(sh[0].factor), int(sh[1].factor)
-        out_s = [
-            f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {c * r_d + r})"
-            for r in range(r_d)
-            for c in range(c_d)
-        ]
-    else:
-        out_s = [
-            f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + {k})"
-            for k in range(size)
-        ]
-    exprs[s] = out_s
-    return out_s
-
-
-def _resolve_static_view_flat_index(
-    plan: typing.Any,
-    sym_shapes: list[tuple[SymDim, ...]],
-    static_offsets: typing.Mapping[int, int],
-    s: int,
-    coords: list[str],
-) -> tuple[int, str]:
-    """Map multi-dim index expressions ``coords`` on static step ``s`` to ``(root_off, flat_idx_expr)``."""
-    cur = s
-    cur_coords = list(coords)
-    while cur not in static_offsets:
-        st = plan.steps[cur]
-        op = st.node.op
-        a = st.node.attrs
-        cur_sh = tuple(int(d.factor) for d in sym_shapes[cur])
-        in_s = st.inputs[0]
-        in_sh = tuple(int(d.factor) for d in sym_shapes[in_s])
-        if op in ("reshape", "stop_gradient"):
-            if cur_sh != in_sh:
-                flat = cur_coords[0] if cur_coords else "0LL"
-                for ax_i in range(1, len(cur_sh)):
-                    flat = f"({flat} * {cur_sh[ax_i]}LL + ({cur_coords[ax_i]}))"
-                if in_s in static_offsets:
-                    return static_offsets[in_s], flat
-                # Unravel flat index into in_sh
-                new_coords: list[str] = []
-                stride = 1
-                strides = [1] * len(in_sh)
-                for ax_i in range(len(in_sh) - 1, -1, -1):
-                    strides[ax_i] = stride
-                    stride *= in_sh[ax_i]
-                for ax_i, dim_v in enumerate(in_sh):
-                    s_v = strides[ax_i]
-                    q = flat if s_v == 1 else f"(({flat}) / {s_v}LL)"
-                    c_e = q if ax_i == 0 else f"({q} % {dim_v}LL)"
-                    new_coords.append(c_e)
-                cur_coords = new_coords
-        elif op in ("gather", "indexed_gather"):
-            ax = int(a["axis"])
-            pos = tuple(int(p) for p in a["positions"])
-            c_old = cur_coords[ax]
-            if pos == tuple(range(pos[0], pos[0] + len(pos))):
-                if pos[0] != 0:
-                    cur_coords[ax] = f"(({c_old}) + {pos[0]}LL)"
-            else:
-                chain_e = f"{pos[-1]}LL"
-                for pi in range(len(pos) - 2, -1, -1):
-                    chain_e = f"(({c_old}) == {pi}LL ? {pos[pi]}LL : {chain_e})"
-                cur_coords[ax] = chain_e
-        elif op == "slice":
-            for ax_i, (lo, _) in enumerate(a["ranges"]):
-                lo_i = int(lo)
-                if lo_i != 0:
-                    cur_coords[ax_i] = f"(({cur_coords[ax_i]}) + {lo_i}LL)"
-        elif op == "transpose":
-            perm = tuple(int(p) for p in a["axes"])
-            inv = [0] * len(perm)
-            for out_ax, src_ax in enumerate(perm):
-                inv[src_ax] = out_ax
-            cur_coords = [cur_coords[inv[src_ax]] for src_ax in range(len(in_sh))]
-        elif op == "broadcast":
-            b_axes = tuple(int(ax) for ax in a["axes"])
-            cur_coords = [cur_coords[ax] for ax in b_axes]
-        else:
-            raise KeyError(f"unsupported static view op {op} at step {cur}")
-        cur = in_s
-
-    root_sh = tuple(int(d.factor) for d in sym_shapes[cur])
-    flat = cur_coords[0] if cur_coords else "0LL"
-    for ax_i in range(1, len(root_sh)):
-        flat = f"({flat} * {root_sh[ax_i]}LL + ({cur_coords[ax_i]}))"
-    return static_offsets[cur], flat
-
-
-def _tail_shape(sh: tuple[SymDim, ...]) -> tuple[int, ...]:
-    """Return static trailing shape after axis 0 (``SymDim('E', 1)``)."""
-    return tuple(int(d.factor) for d in sh[1:])
-
-
-def _unravel(flat: int, shape: tuple[int, ...]) -> list[int]:
-    coords = [0] * len(shape)
-    rem = flat
-    for ax in range(len(shape) - 1, -1, -1):
-        dim = shape[ax]
-        coords[ax] = rem % dim if dim > 0 else 0
-        rem //= dim if dim > 0 else 1
-    return coords
-
-
-def _ravel(coords: typing.Sequence[int], shape: tuple[int, ...]) -> int:
-    flat = 0
-    for c, dim in zip(coords, shape, strict=True):
-        flat = flat * dim + c
-    return flat
-
-
-def _is_e_step(sh: tuple[SymDim, ...], edge_sym: str = "E") -> bool:
-    return any(d.sym == edge_sym for d in sh)
-
-
 def _is_n_step(sh: tuple[SymDim, ...], row_sym: str = "N") -> bool:
     return any(d.sym == row_sym for d in sh)
-
-
-def _is_static_step(sh: tuple[SymDim, ...]) -> bool:
-    return all(d.sym is None for d in sh)
 
 
 def _extract_static_array(
@@ -623,58 +331,21 @@ def match_bss_inline_edge_csr(
         return None
 
     # Locate E-axis inputs and verify no unexpected E-axis inputs exist.
-    edge_vec_step: int | None = None
-    dst_type_e_step: int | None = None
-    src_type_e_step: int | None = None
-    allowed_e_inputs: set[int] = {bss.dst_idx_step}
-    for inp_i in plan.inputs:
-        if not _is_e_step(sym_shapes[inp_i], edge_sym):
-            continue
-        name = plan.steps[inp_i].node.attrs.get("name")
-        if name == "edge_vec":
-            if (
-                sym_shapes[inp_i] != (SymDim(edge_sym, 1), SymDim(None, 3))
-                or plan.steps[inp_i].node.spec.dtype != "float32"
-            ):
-                return None
-            edge_vec_step = inp_i
-            allowed_e_inputs.add(inp_i)
-        elif name == "dst_type_e":
-            if (
-                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
-                or plan.steps[inp_i].node.spec.dtype != "int64"
-            ):
-                return None
-            dst_type_e_step = inp_i
-            allowed_e_inputs.add(inp_i)
-        elif name == "src_type_e":
-            if (
-                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
-                or plan.steps[inp_i].node.spec.dtype != "int64"
-            ):
-                return None
-            src_type_e_step = inp_i
-            allowed_e_inputs.add(inp_i)
-        elif name == "dst_idx":
-            if inp_i != bss.dst_idx_step:
-                return None
-        else:
-            return None
-
-    if edge_vec_step is None:
+    found_inputs = find_csr_edge_inputs(
+        plan,
+        sym_shapes,
+        edge_sym=edge_sym,
+        canonical_dst_idx_step=bss.dst_idx_step,
+        require_dst_idx=False,
+    )
+    if found_inputs is None:
         return None
+    edge_vec_step, _dst_idx_s, dst_type_e_step, src_type_e_step, allowed_e_inputs = (
+        found_inputs
+    )
 
     # Locate the unique E-axis output: edge_grad of shape (E, 3) float32.
-    edge_grad_step: int | None = None
-    for out_name, step_idx in plan.outputs:
-        if _is_e_step(sym_shapes[step_idx], edge_sym):
-            if (
-                out_name != "edge_grad"
-                or sym_shapes[step_idx] != (SymDim(edge_sym, 1), SymDim(None, 3))
-                or plan.steps[step_idx].node.spec.dtype != "float32"
-            ):
-                return None
-            edge_grad_step = step_idx
+    edge_grad_step = find_unique_edge_grad_output(plan, sym_shapes, edge_sym=edge_sym)
     if edge_grad_step is None:
         return None
 
@@ -716,23 +387,7 @@ def match_bss_inline_edge_csr(
                 return False
             if idx_s not in (dst_type_e_step, src_type_e_step):
                 return False
-        if op == "reduce" and 0 in st.node.attrs.get("axes", ()):
-            return False
-        if (
-            op in ("concat", "gather", "indexed_gather", "scatter_add")
-            and int(st.node.attrs.get("axis", -1)) == 0
-        ):
-            return False
-        if op == "transpose" and int(st.node.attrs["axes"][0]) != 0:
-            return False
-        return not (
-            op == "slice"
-            and st.node.attrs["ranges"][0]
-            != (
-                0,
-                st.inputs and plan.steps[st.inputs[0]].node.spec.shape[0],
-            )
-        )
+        return validate_edge_axis_structural_op(plan, st)
 
     # Walk forward edge subgraph from {bss.x_step, bss.b_step}.
     fwd_set: set[int] = set()
@@ -909,39 +564,6 @@ def match_bss_inline_edge_csr(
     )
 
 
-_SCALAR_VIEW_OPS = frozenset(
-    (
-        "reshape",
-        "broadcast",
-        "transpose",
-        "slice",
-        "concat",
-        "gather",
-        "indexed_gather",
-        "stop_gradient",
-    )
-)
-
-
-def _scalar_step_shape_1(
-    sym_shapes: list[tuple[SymDim, ...]], s: int, edge_sym: str | None = None
-) -> tuple[int, ...]:
-    sh = sym_shapes[s]
-    is_dyn_lead = (
-        _is_e_step(sh, edge_sym)
-        if edge_sym is not None
-        else (
-            bool(sh)
-            and sh[0].sym is not None
-            and sh[0].factor == 1
-            and all(d.sym is None for d in sh[1:])
-        )
-    )
-    if is_dyn_lead:
-        return (1, *_tail_shape(sh))
-    return tuple(int(d.factor) for d in sh)
-
-
 def _compute_scalar_live_elements(
     plan: typing.Any,
     sym_shapes: list[tuple[SymDim, ...]],
@@ -989,63 +611,11 @@ def _compute_scalar_live_elements(
         a = node.attrs
         out_sh = _scalar_step_shape_1(sym_shapes, s)
 
-        if op in ("reshape", "stop_gradient"):
-            ch = st.inputs[0]
+        if op in _SCALAR_VIEW_OPS:
             for k in needed:
-                _mark(ch, k, elem_uses.get((s, k), 1))
-        elif op == "broadcast":
-            ch = st.inputs[0]
-            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-            b_axes = tuple(int(ax) for ax in a["axes"])
-            for k in needed:
-                oc = _unravel(k, out_sh)
-                cc = [oc[ax] for ax in b_axes]
-                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
-        elif op == "transpose":
-            ch = st.inputs[0]
-            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-            perm = tuple(int(ax) for ax in a["axes"])
-            inv = [0] * len(perm)
-            for out_ax, src_ax in enumerate(perm):
-                inv[src_ax] = out_ax
-            for k in needed:
-                oc = _unravel(k, out_sh)
-                cc = [oc[inv[src_ax]] for src_ax in range(len(ch_sh))]
-                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
-        elif op == "slice":
-            ch = st.inputs[0]
-            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-            ranges = a["ranges"]
-            for k in needed:
-                oc = _unravel(k, out_sh)
-                cc = [oc[ax] + int(ranges[ax][0]) for ax in range(len(ch_sh))]
-                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
-        elif op == "concat":
-            ax_c = int(a["axis"])
-            ch_list = st.inputs
-            ch_shapes = [_scalar_step_shape_1(sym_shapes, c) for c in ch_list]
-            for k in needed:
-                oc = _unravel(k, out_sh)
-                pos = oc[ax_c]
-                cursor = 0
-                for ch, csh in zip(ch_list, ch_shapes, strict=True):
-                    ext = csh[ax_c]
-                    if pos < cursor + ext:
-                        cc = list(oc)
-                        cc[ax_c] = pos - cursor
-                        _mark(ch, _ravel(cc, csh), elem_uses.get((s, k), 1))
-                        break
-                    cursor += ext
-        elif op in ("gather", "indexed_gather"):
-            ch = st.inputs[0]
-            ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-            ax_g = int(a["axis"])
-            positions = tuple(int(p) for p in a["positions"])
-            for k in needed:
-                oc = _unravel(k, out_sh)
-                cc = list(oc)
-                cc[ax_g] = positions[oc[ax_g]] if positions else 0
-                _mark(ch, _ravel(cc, ch_sh), elem_uses.get((s, k), 1))
+                src = trace_view_elem_source(plan, sym_shapes, s, k)
+                if src is not None:
+                    _mark(src[0], src[1], elem_uses.get((s, k), 1))
         elif op == "scatter_add":
             ch = st.inputs[0]
             ch_sh = _scalar_step_shape_1(sym_shapes, ch)
@@ -1313,63 +883,11 @@ def _emit_scalar_edge_subgraph(
                 return res_d
             st = plan.steps[step_id]
             op = st.node.op
-            a = st.node.attrs
-            out_sh = _scalar_step_shape_1(sym_shapes, step_id)
-            if op in ("reshape", "stop_gradient"):
-                res_d = _get_mat_deps(st.inputs[0], elem_k)
-            elif op == "broadcast":
-                ch = st.inputs[0]
-                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-                b_axes = tuple(int(ax) for ax in a["axes"])
-                oc = _unravel(elem_k, out_sh)
-                res_d = _get_mat_deps(ch, _ravel([oc[ax] for ax in b_axes], ch_sh))
-            elif op == "transpose":
-                ch = st.inputs[0]
-                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-                perm = tuple(int(ax) for ax in a["axes"])
-                inv = [0] * len(perm)
-                for out_ax, src_ax in enumerate(perm):
-                    inv[src_ax] = out_ax
-                oc = _unravel(elem_k, out_sh)
-                res_d = _get_mat_deps(
-                    ch, _ravel([oc[inv[sa]] for sa in range(len(ch_sh))], ch_sh)
+            if op in _SCALAR_VIEW_OPS:
+                src = trace_view_elem_source(plan, sym_shapes, step_id, elem_k)
+                res_d = (
+                    _get_mat_deps(src[0], src[1]) if src is not None else frozenset()
                 )
-            elif op == "slice":
-                ch = st.inputs[0]
-                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-                ranges = a["ranges"]
-                oc = _unravel(elem_k, out_sh)
-                res_d = _get_mat_deps(
-                    ch,
-                    _ravel(
-                        [oc[ax] + int(ranges[ax][0]) for ax in range(len(ch_sh))],
-                        ch_sh,
-                    ),
-                )
-            elif op == "concat":
-                ax_c = int(a["axis"])
-                oc = _unravel(elem_k, out_sh)
-                pos = oc[ax_c]
-                cursor = 0
-                res_d = frozenset()
-                for ch in st.inputs:
-                    csh = _scalar_step_shape_1(sym_shapes, ch)
-                    ext = csh[ax_c]
-                    if pos < cursor + ext:
-                        cc = list(oc)
-                        cc[ax_c] = pos - cursor
-                        res_d = _get_mat_deps(ch, _ravel(cc, csh))
-                        break
-                    cursor += ext
-            elif op in ("gather", "indexed_gather"):
-                ch = st.inputs[0]
-                ch_sh = _scalar_step_shape_1(sym_shapes, ch)
-                ax_g = int(a["axis"])
-                positions = tuple(int(p) for p in a["positions"])
-                oc = _unravel(elem_k, out_sh)
-                cc = list(oc)
-                cc[ax_g] = positions[oc[ax_g]] if positions else 0
-                res_d = _get_mat_deps(ch, _ravel(cc, ch_sh))
             elif _is_elem_inline(step_id, elem_k):
                 if op == "einsum":
                     in0_s, in1_s = st.inputs
@@ -1445,84 +963,29 @@ def _emit_scalar_edge_subgraph(
         a = st.node.attrs
         out_sh = _full_shape_1(step_id)
         dt = st.node.spec.dtype
-        zero_lit = "0.0" if dt == "float64" else "0.0f"
-        if op in ("reshape", "stop_gradient"):
-            return _resolve_elem_expr(st.inputs[0], elem_k)
-        if op == "broadcast":
-            ch = st.inputs[0]
-            ch_sh = _full_shape_1(ch)
-            b_axes = tuple(int(ax) for ax in a["axes"])
-            oc = _unravel(elem_k, out_sh)
-            return _resolve_elem_expr(ch, _ravel([oc[ax] for ax in b_axes], ch_sh))
-        if op == "transpose":
-            ch = st.inputs[0]
-            ch_sh = _full_shape_1(ch)
-            perm = tuple(int(ax) for ax in a["axes"])
-            inv = [0] * len(perm)
-            for out_ax, src_ax in enumerate(perm):
-                inv[src_ax] = out_ax
-            oc = _unravel(elem_k, out_sh)
-            return _resolve_elem_expr(
-                ch, _ravel([oc[inv[sa]] for sa in range(len(ch_sh))], ch_sh)
-            )
-        if op == "slice":
-            ch = st.inputs[0]
-            ch_sh = _full_shape_1(ch)
-            ranges = a["ranges"]
-            oc = _unravel(elem_k, out_sh)
-            return _resolve_elem_expr(
-                ch,
-                _ravel(
-                    [oc[ax] + int(ranges[ax][0]) for ax in range(len(ch_sh))], ch_sh
-                ),
-            )
-        if op == "concat":
-            ax_c = int(a["axis"])
-            oc = _unravel(elem_k, out_sh)
-            pos = oc[ax_c]
-            cursor = 0
-            for ch in st.inputs:
-                csh = _full_shape_1(ch)
-                ext = csh[ax_c]
-                if pos < cursor + ext:
-                    cc = list(oc)
-                    cc[ax_c] = pos - cursor
-                    return _resolve_elem_expr(ch, _ravel(cc, csh))
-                cursor += ext
-            return zero_lit
-        if op in ("gather", "indexed_gather"):
-            ch = st.inputs[0]
-            ch_sh = _full_shape_1(ch)
-            ax_g = int(a["axis"])
-            positions = tuple(int(p) for p in a["positions"])
-            oc = _unravel(elem_k, out_sh)
-            cc = list(oc)
-            cc[ax_g] = positions[oc[ax_g]] if positions else 0
-            return _resolve_elem_expr(ch, _ravel(cc, ch_sh))
+        zero_lit = _dtype_zero_lit(dt)
+        if op in _SCALAR_VIEW_OPS:
+            src = trace_view_elem_source(plan, sym_shapes, step_id, elem_k)
+            return _resolve_elem_expr(src[0], src[1]) if src is not None else zero_lit
         if op == "multiply":
-            a_k = _resolve_elem_expr(st.inputs[0], elem_k)
-            b_k = _resolve_elem_expr(st.inputs[1], elem_k)
-            if a_k in ("0.0f", "0.0") or b_k in ("0.0f", "0.0"):
-                return zero_lit
-            if a_k in ("1.0f", "1.0"):
-                return b_k
-            if b_k in ("1.0f", "1.0"):
-                return a_k
-            return f"(({a_k}) * ({b_k}))"
+            return emit_mul_elem(
+                _resolve_elem_expr(st.inputs[0], elem_k),
+                _resolve_elem_expr(st.inputs[1], elem_k),
+                s=step_id,
+                k=elem_k,
+                var_prefix=var_prefix,
+                ctype="",
+                zero_lit=zero_lit,
+                inline=True,
+                stmts=stmts,
+            )
         if op == "add":
-            coeffs = a["coefficients"]
-            lit_fn = _f64_lit if dt == "float64" else _f32_lit
-            terms_k: list[str] = []
-            for ch, cf in zip(st.inputs, coeffs, strict=True):
-                ck_e = _resolve_elem_expr(ch, elem_k)
-                if cf == (0, 1) or ck_e in ("0.0f", "0.0"):
-                    continue
-                if cf == (1, 1):
-                    terms_k.append(f"({ck_e})")
-                elif cf == (-1, 1):
-                    terms_k.append(f"(-({ck_e}))")
-                else:
-                    terms_k.append(f"({lit_fn(float(Fraction(*cf)))} * ({ck_e}))")
+            terms_k = [
+                t
+                for ch, cf in zip(st.inputs, a["coefficients"], strict=True)
+                if (t := format_add_term(_resolve_elem_expr(ch, elem_k), cf, dt=dt))
+                is not None
+            ]
             if not terms_k:
                 return zero_lit
             if (
@@ -1539,21 +1002,12 @@ def _emit_scalar_edge_subgraph(
                 fv = _uniform_val_to_float(uniform_constants[tab_s])
                 return _f64_lit(fv) if dt == "float64" else _f32_lit(fv)
             tab_sh = tuple(int(d.factor) for d in sym_shapes[tab_s])
-            ctype = (
-                "int64_t"
-                if dt == "int64"
-                else (
-                    "double"
-                    if dt == "float64"
-                    else ("bool" if dt == "bool" else "float")
-                )
-            )
+            ctype = _dtype_to_ctype(dt)
             off = _resolve_static_offset(plan, static_offsets, tab_s)
             if off is not None:
-                row_expr = f"({_resolve_elem_expr(idx_steps[0], 0)})"
-                for ax_i in range(1, len(idx_steps)):
-                    dim_k = int(tab_sh[ax_i])
-                    row_expr = f"({row_expr} * {dim_k}LL + ({_resolve_elem_expr(idx_steps[ax_i], 0)}))"
+                row_expr = build_static_select_row_expr(
+                    idx_steps, tab_sh, lambda ix: _resolve_elem_expr(ix, 0)
+                )
                 out_w_sel = int(prod(out_sh))
                 return f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {off}ULL) + ({row_expr}) * {out_w_sel}LL + {elem_k}LL)"
             tail_sh = tab_sh[len(idx_steps) :]
@@ -1564,23 +1018,11 @@ def _emit_scalar_edge_subgraph(
             )
             return f"__ldg(reinterpret_cast<const {ctype}*>(static_arena + {root_off}ULL) + ({flat_idx}))"
         if op == "einsum":
-            labels = tuple(tuple(int(x) for x in lbl) for lbl in a["labels"])
-            out_lbl = tuple(int(x) for x in a["output"])
-            coef = a.get("coefficient", (1, 1))
-            in0_s, in1_s = st.inputs
-            if (not _is_static_step(sym_shapes[in0_s])) and _is_static_step(
-                sym_shapes[in1_s]
-            ):
-                e_in_s, w_in_s = in0_s, in1_s
-                e_lbl, w_lbl = labels[0], labels[1]
-            else:
-                e_in_s, w_in_s = in1_s, in0_s
-                e_lbl, w_lbl = labels[1], labels[0]
-            w_off = _resolve_static_offset(plan, static_offsets, w_in_s)
-            assert w_off is not None
+            e_in_s, _w_in_s, w_off, w_is_km, coef_f = parse_static_weight_einsum(
+                plan, sym_shapes, step_id, st, static_offsets=static_offsets
+            )
             k_dim = int(prod(_full_shape_1(e_in_s)))
             m_dim = int(prod(out_sh))
-            w_is_km = w_lbl[0] == e_lbl[1] and w_lbl[1] == out_lbl[1]
             w_ptr = f"{var_prefix}_{step_id}_w"
             if step_id not in emitted_inline_setup:
                 emitted_inline_setup.add(step_id)
@@ -1592,7 +1034,6 @@ def _emit_scalar_edge_subgraph(
                 ek = _resolve_elem_expr(e_in_s, kk)
                 w_idx_k = kk * m_dim + elem_k if w_is_km else elem_k * k_dim + kk
                 acc_e = f"fmaf(({ek}), __ldg({w_ptr} + {w_idx_k}), {acc_e})"
-            coef_f = float(Fraction(*coef))
             if coef_f != 1.0:
                 acc_e = f"(({acc_e}) * {_f32_lit(coef_f)})"
             return acc_e
@@ -1630,52 +1071,24 @@ def _emit_scalar_edge_subgraph(
         out_sh = _full_shape_1(s)
         out_w = int(prod(out_sh))
         dt = node.spec.dtype
-        ctype = (
-            "int64_t"
-            if dt == "int64"
-            else (
-                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
-            )
-        )
-        zero_lit = "0.0" if dt == "float64" else "0.0f"
+        ctype = _dtype_to_ctype(dt)
+        zero_lit = _dtype_zero_lit(dt)
 
         if op in ("reshape", "stop_gradient"):
             exprs[s] = list(_get_exprs(st.inputs[0]))
             continue
 
-        if op == "broadcast":
+        if op in ("broadcast", "transpose", "gather", "indexed_gather"):
             ch = st.inputs[0]
-            ch_e = _get_exprs(ch)
-            ch_sh = _full_shape_1(ch)
-            b_axes = tuple(int(ax) for ax in a["axes"])
-            res: list[str] = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                oc = _unravel(k, out_sh)
-                cc = [oc[ax] for ax in b_axes]
-                res.append(ch_e[_ravel(cc, ch_sh)])
-            exprs[s] = res
-            continue
-
-        if op == "transpose":
-            ch = st.inputs[0]
-            ch_e = _get_exprs(ch)
-            ch_sh = _full_shape_1(ch)
-            perm = tuple(int(ax) for ax in a["axes"])
-            inv = [0] * len(perm)
-            for out_ax, src_ax in enumerate(perm):
-                inv[src_ax] = out_ax
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                oc = _unravel(k, out_sh)
-                cc = [oc[inv[src_ax]] for src_ax in range(len(ch_sh))]
-                res.append(ch_e[_ravel(cc, ch_sh)])
-            exprs[s] = res
+            exprs[s] = emit_view_remap(
+                op,
+                a,
+                out_sh,
+                _full_shape_1(ch),
+                _get_exprs(ch),
+                needed=needed,
+                zero_lit=zero_lit,
+            )
             continue
 
         if op == "slice":
@@ -1724,24 +1137,6 @@ def _emit_scalar_edge_subgraph(
             exprs[s] = res
             continue
 
-        if op in ("gather", "indexed_gather"):
-            ch = st.inputs[0]
-            ch_e = _get_exprs(ch)
-            ch_sh = _full_shape_1(ch)
-            ax_g = int(a["axis"])
-            positions = tuple(int(p) for p in a["positions"])
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                oc = _unravel(k, out_sh)
-                cc = list(oc)
-                cc[ax_g] = positions[oc[ax_g]] if positions else 0
-                res.append(ch_e[_ravel(cc, ch_sh)])
-            exprs[s] = res
-            continue
-
         if op == "scatter_add":
             ch = st.inputs[0]
             ch_e = _get_exprs(ch)
@@ -1761,19 +1156,15 @@ def _emit_scalar_edge_subgraph(
                 v_e = ch_e[ck]
                 if v_e != "0.0f":
                     buckets[ok].append(v_e)
-            res = []
-            for k, terms in enumerate(buckets):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                elif not terms:
-                    res.append("0.0f")
-                elif len(terms) == 1:
-                    res.append(terms[0])
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = {' + '.join(terms)};")
-                    res.append(vn)
-            exprs[s] = res
+            exprs[s] = emit_bucket_sum_terms(
+                buckets,
+                s=s,
+                var_prefix=var_prefix,
+                ctype="float",
+                zero_lit="0.0f",
+                stmts=stmts,
+                needed=needed,
+            )
             emitted_real.add(s)
             _flush_ready_sinks(s)
             continue
@@ -1796,12 +1187,9 @@ def _emit_scalar_edge_subgraph(
             off = _resolve_static_offset(plan, static_offsets, tab_s)
             if off is not None:
                 # Contiguous static table: single linear row offset across leading axes.
-                row_expr = f"({_get_exprs(idx_steps[0])[0]})"
-                for ax_i in range(1, len(idx_steps)):
-                    dim_k = int(tab_sh[ax_i])
-                    row_expr = (
-                        f"({row_expr} * {dim_k}LL + ({_get_exprs(idx_steps[ax_i])[0]}))"
-                    )
+                row_expr = build_static_select_row_expr(
+                    idx_steps, tab_sh, lambda ix: _get_exprs(ix)[0]
+                )
                 row_var = f"{var_prefix}_{s}_row"
                 stmts.append(f"const int64_t {row_var} = ({row_expr}) * {out_w}LL;")
                 res = []
@@ -1927,40 +1315,14 @@ def _emit_scalar_edge_subgraph(
 
         if op == "einsum":
             # Support small static-weight per-edge linear contractions:
-            #   (E, K) @ (K, M) -> (E, M)  [labels ((0,1),(1,2))->(0,2)]
-            #   (E, K) @ (M, K) -> (E, M)  [labels ((0,1),(2,1))->(0,2)]
-            #   (and symmetric operand orders).
-            labels = tuple(tuple(int(x) for x in lbl) for lbl in a["labels"])
-            out_lbl = tuple(int(x) for x in a["output"])
-            coef = a.get("coefficient", (1, 1))
-            in0_s, in1_s = st.inputs
-            if (not _is_static_step(sym_shapes[in0_s])) and _is_static_step(
-                sym_shapes[in1_s]
-            ):
-                e_in_s, w_in_s = in0_s, in1_s
-                e_lbl, w_lbl = labels[0], labels[1]
-            elif (not _is_static_step(sym_shapes[in1_s])) and _is_static_step(
-                sym_shapes[in0_s]
-            ):
-                e_in_s, w_in_s = in1_s, in0_s
-                e_lbl, w_lbl = labels[1], labels[0]
-            else:
-                raise ValueError(
-                    f"unsupported einsum operands in scalar edge subgraph: step {s}"
-                )
-            w_off = _resolve_static_offset(plan, static_offsets, w_in_s)
-            if w_off is None:
-                raise KeyError(f"missing static offset for einsum weight step {w_in_s}")
+            #   (E, K) @ (K, M) -> (E, M) or (E, K) @ (M, K) -> (E, M).
+            e_in_s, _w_in_s, w_off, w_is_km, coef_f = parse_static_weight_einsum(
+                plan, sym_shapes, s, st, static_offsets=static_offsets
+            )
             e_exprs = _get_exprs(e_in_s)
             k_dim = len(e_exprs)
             m_dim = out_w
-            # Determine whether weight is (K, M) or (M, K)
-            w_is_km = w_lbl[0] == e_lbl[1] and w_lbl[1] == out_lbl[1]
-            assert w_is_km or (w_lbl[0] == out_lbl[1] and w_lbl[1] == e_lbl[1]), (
-                f"unsupported einsum labels {labels} -> {out_lbl}"
-            )
             w_ptr = f"{var_prefix}_{s}_w"
-            coef_f = float(Fraction(*coef))
             if s in inline_steps and k_dim <= 32:
                 # Single-use elementwise streaming: compute each live output m
                 # on demand directly at its consumer with zero output array and
@@ -2055,28 +1417,16 @@ def _emit_scalar_edge_subgraph(
                 v_e = ch_e[ck]
                 if v_e != "0.0f":
                     buckets[ok].append(v_e)
-            res = []
-            for k, terms in enumerate(buckets):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                elif not terms:
-                    res.append("0.0f")
-                elif len(terms) == 1:
-                    res.append(terms[0])
-                elif len(terms) > 8:
-                    # Emit sequential accumulation statements for wide reductions
-                    # so nvcc evaluates inlined producer terms one at a time and
-                    # reuses a single temporary register across the reduction.
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"float {vn} = 0.0f;")
-                    for t_e in terms:
-                        stmts.append(f"{vn} += ({t_e});")
-                    res.append(vn)
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = {' + '.join(terms)};")
-                    res.append(vn)
-            exprs[s] = res
+            exprs[s] = emit_bucket_sum_terms(
+                buckets,
+                s=s,
+                var_prefix=var_prefix,
+                ctype="float",
+                zero_lit="0.0f",
+                stmts=stmts,
+                needed=needed,
+                sequential_threshold=8,
+            )
             emitted_real.add(s)
             _flush_ready_sinks(s)
             continue
@@ -2087,22 +1437,16 @@ def _emit_scalar_edge_subgraph(
                 (_get_exprs(c) if cf != (0, 1) else [])
                 for c, cf in zip(st.inputs, coeffs, strict=True)
             ]
-            lit_fn = _f64_lit if dt == "float64" else _f32_lit
             res = []
             for k in range(out_w):
                 if needed is not None and k not in needed:
                     res.append(zero_lit)
                     continue
-                terms_k: list[str] = []
-                for ce, cf in zip(ch_exprs, coeffs, strict=True):
-                    if cf == (0, 1) or ce[k] in ("0.0f", "0.0"):
-                        continue
-                    if cf == (1, 1):
-                        terms_k.append(f"({ce[k]})")
-                    elif cf == (-1, 1):
-                        terms_k.append(f"(-({ce[k]}))")
-                    else:
-                        terms_k.append(f"({lit_fn(float(Fraction(*cf)))} * ({ce[k]}))")
+                terms_k = [
+                    t
+                    for ce, cf in zip(ch_exprs, coeffs, strict=True)
+                    if ce and (t := format_add_term(ce[k], cf, dt=dt)) is not None
+                ]
                 if not terms_k:
                     res.append(zero_lit)
                 elif (
@@ -2124,211 +1468,95 @@ def _emit_scalar_edge_subgraph(
 
         if op == "multiply":
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                a_k, b_k = e0[k], e1[k]
-                if a_k in ("0.0f", "0.0") or b_k in ("0.0f", "0.0"):
-                    res.append(zero_lit)
-                elif a_k in ("1.0f", "1.0"):
-                    res.append(b_k)
-                elif b_k in ("1.0f", "1.0"):
-                    res.append(a_k)
-                elif _is_elem_inline(s, k):
-                    res.append(f"(({a_k}) * ({b_k}))")
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const {ctype} {vn} = ({a_k}) * ({b_k});")
-                    res.append(vn)
-            exprs[s] = res
+            exprs[s] = [
+                zero_lit
+                if (needed is not None and k not in needed)
+                else emit_mul_elem(
+                    e0[k],
+                    e1[k],
+                    s=s,
+                    k=k,
+                    var_prefix=var_prefix,
+                    ctype=ctype,
+                    zero_lit=zero_lit,
+                    inline=_is_elem_inline(s, k),
+                    stmts=stmts,
+                )
+                for k in range(out_w)
+            ]
             emitted_real.add(s)
             _flush_ready_sinks(s)
             continue
 
         if op == "divide":
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
-            in1_s = st.inputs[1]
-            in1_st = plan.steps[in1_s]
-            sqrt_arg_e = None
-            if (
-                in1_st.node.op == "sqrt"
-                and len(in1_st.inputs) == 1
-                and (
-                    in1_st.inputs[0] in exprs
-                    or in1_st.inputs[0] in uniform_constants
-                    or in1_st.inputs[0] in static_offsets
-                )
-            ):
-                sqrt_arg_e = _get_exprs(in1_st.inputs[0])
-            # Algebraic simplification 1: division by nonzero uniform constant ->
-            # multiply by reciprocal in float32 (unguarded divide in float64).
-            denom_const_f: float | None = None
-            if in1_s in uniform_constants:
-                fv_d = _uniform_val_to_float(uniform_constants[in1_s])
-                if fv_d != 0.0:
-                    denom_const_f = fv_d
-            elif in1_st.node.op == "constant":
-                cvals = in1_st.node.attrs.get("values", ())
-                if cvals:
-                    f0 = float(Fraction(*cvals[0]))
-                    if f0 != 0.0 and all(float(Fraction(*v)) == f0 for v in cvals):
-                        denom_const_f = f0
-            # Algebraic simplification 2: shared scalar denominator across >=2 lanes
-            # (e.g. dx/r, dy/r, dz/r) -> single reciprocal + vector multiply.
-            shared_inv_var: str | None = None
-            if (
-                denom_const_f is None
-                and dt == "float32"
-                and out_w >= 2
-                and len(set(e1)) == 1
-            ):
-                shared_inv_var = f"{var_prefix}_{s}_inv"
-                if sqrt_arg_e is not None and len(set(sqrt_arg_e)) == 1:
-                    stmts.append(
-                        f"const float {shared_inv_var} = (({sqrt_arg_e[0]}) > 0.0f) ? rsqrtf({sqrt_arg_e[0]}) : 0.0f;"
-                    )
-                else:
-                    stmts.append(
-                        f"const float {shared_inv_var} = gqc_safe_div(1.0f, {e1[0]});"
-                    )
-            res = []
-            for k in range(out_w):
-                if (needed is not None and k not in needed) or e0[k] in ("0.0f", "0.0"):
-                    res.append(zero_lit)
-                elif denom_const_f is not None:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    if dt == "float32":
-                        stmts.append(
-                            f"const float {vn} = ({e0[k]}) * ({_f32_lit(1.0 / denom_const_f)});"
-                        )
-                    else:
-                        stmts.append(f"const {ctype} {vn} = ({e0[k]}) / ({e1[k]});")
-                    res.append(vn)
-                elif shared_inv_var is not None:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = ({e0[k]}) * {shared_inv_var};")
-                    res.append(vn)
-                elif e0[k] == "1.0f" and sqrt_arg_e is not None:
-                    # Fuse 1 / sqrt(x) -> (x > 0) ? rsqrtf(x) : 0 (matches gqc_safe_div at 0).
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(
-                        f"const float {vn} = (({sqrt_arg_e[k]}) > 0.0f) ? rsqrtf({sqrt_arg_e[k]}) : 0.0f;"
-                    )
-                    res.append(vn)
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = gqc_safe_div({e0[k]}, {e1[k]});")
-                    res.append(vn)
-            exprs[s] = res
+            op_stmts, exprs[s] = emit_divide_op(
+                plan,
+                s,
+                st,
+                out_w,
+                var_prefix=var_prefix,
+                dt=dt,
+                ctype=ctype,
+                zero_lit=zero_lit,
+                exprs=exprs,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                get_exprs=_get_exprs,
+                read_pair=lambda k, _e0=e0, _e1=e1: (_e0[k], _e1[k]),
+                allow_shared_opt=True,
+                needed=needed,
+            )
+            stmts.extend(op_stmts)
             emitted_real.add(s)
             _flush_ready_sinks(s)
             continue
 
-        if op == "sqrt":
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = sqrtf({e0[k]});")
-                res.append(vn)
-            exprs[s] = res
+        if (
+            op in ("sqrt", "power", "clip", "logical_not", "cast")
+            or op in _UNARY_MATH_FN_MAP
+        ):
+            op_stmts, exprs[s] = emit_unary_elem_op(
+                op,
+                a,
+                s,
+                _get_exprs(st.inputs[0]),
+                out_w,
+                var_prefix=var_prefix,
+                ctype=ctype,
+                zero_lit=zero_lit,
+                needed=needed,
+            )
+            stmts.extend(op_stmts)
             emitted_real.add(s)
             _flush_ready_sinks(s)
             continue
 
-        if op == "power":
-            e0 = _get_exprs(st.inputs[0])
-            exp_val = float(Fraction(*a["exponent"]))
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                elif exp_val == 0.0:
-                    res.append("1.0f")
-                elif exp_val == 1.0:
-                    res.append(e0[k])
-                elif exp_val == 2.0:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = ({e0[k]}) * ({e0[k]});")
-                    res.append(vn)
-                elif exp_val == -1.0:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = gqc_safe_div(1.0f, {e0[k]});")
-                    res.append(vn)
-                elif exp_val == 0.5:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = sqrtf({e0[k]});")
-                    res.append(vn)
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(
-                        f"const float {vn} = powf({e0[k]}, {_f32_lit(exp_val)});"
-                    )
-                    res.append(vn)
-            exprs[s] = res
-            emitted_real.add(s)
-            _flush_ready_sinks(s)
-            continue
-
-        if op in ("tanh", "exp", "expm1", "log", "log1p", "sin", "cos", "abs"):
-            fn_map = {
-                "tanh": "tanhf",
-                "exp": "__expf",
-                "expm1": "expm1f",
-                "log": "logf",
-                "log1p": "log1pf",
-                "sin": "sinf",
-                "cos": "cosf",
-                "abs": "fabsf",
-            }
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = {fn_map[op]}({e0[k]});")
-                res.append(vn)
-            exprs[s] = res
-            emitted_real.add(s)
-            _flush_ready_sinks(s)
-            continue
-
-        if op == "clip":
-            e0 = _get_exprs(st.inputs[0])
-            lo = _f32_lit(float(Fraction(*a["lower"])))
-            hi = _f32_lit(float(Fraction(*a["upper"])))
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = fminf(fmaxf({e0[k]}, {lo}), {hi});")
-                res.append(vn)
-            exprs[s] = res
-            emitted_real.add(s)
-            _flush_ready_sinks(s)
-            continue
-
-        if op in ("maximum", "minimum"):
-            fn = "fmaxf" if op == "maximum" else "fminf"
+        if op in (
+            "maximum",
+            "minimum",
+            "compare",
+            "less",
+            "less_equal",
+            "greater",
+            "greater_equal",
+            "equal",
+            "not_equal",
+            "logical_and",
+            "logical_or",
+        ):
             e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = {fn}({e0[k]}, {e1[k]});")
-                res.append(vn)
-            exprs[s] = res
+            op_stmts, exprs[s] = emit_binary_cmp_or_minmax_op(
+                op,
+                a,
+                s,
+                out_w,
+                var_prefix=var_prefix,
+                zero_lit=zero_lit,
+                read_pair=lambda k, _e0=e0, _e1=e1: (_e0[k], _e1[k]),
+                needed=needed,
+            )
+            stmts.extend(op_stmts)
             emitted_real.add(s)
             _flush_ready_sinks(s)
             continue
@@ -2346,90 +1574,6 @@ def _emit_scalar_edge_subgraph(
                     continue
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const {ctype} {vn} = ({ec[k]}) ? ({e1[k]}) : ({e2[k]});")
-                res.append(vn)
-            exprs[s] = res
-            emitted_real.add(s)
-            _flush_ready_sinks(s)
-            continue
-
-        if op in (
-            "compare",
-            "less",
-            "less_equal",
-            "greater",
-            "greater_equal",
-            "equal",
-            "not_equal",
-        ):
-            e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
-            cmp_map = {
-                "eq": "==",
-                "equal": "==",
-                "ne": "!=",
-                "not_equal": "!=",
-                "lt": "<",
-                "less": "<",
-                "le": "<=",
-                "less_equal": "<=",
-                "gt": ">",
-                "greater": ">",
-                "ge": ">=",
-                "greater_equal": ">=",
-            }
-            sym_op = cmp_map[str(a["kind"]) if op == "compare" else op]
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append("false")
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const bool {vn} = (({e0[k]}) {sym_op} ({e1[k]}));")
-                res.append(vn)
-            exprs[s] = res
-            emitted_real.add(s)
-            _flush_ready_sinks(s)
-            continue
-
-        if op in ("logical_and", "logical_or"):
-            e0, e1 = _get_exprs(st.inputs[0]), _get_exprs(st.inputs[1])
-            lop = "&&" if op == "logical_and" else "||"
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append("false")
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const bool {vn} = (({e0[k]}) {lop} ({e1[k]}));")
-                res.append(vn)
-            exprs[s] = res
-            emitted_real.add(s)
-            _flush_ready_sinks(s)
-            continue
-
-        if op == "logical_not":
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append("false")
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const bool {vn} = (!({e0[k]}));")
-                res.append(vn)
-            exprs[s] = res
-            emitted_real.add(s)
-            _flush_ready_sinks(s)
-            continue
-
-        if op == "cast":
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            for k in range(out_w):
-                if needed is not None and k not in needed:
-                    res.append(zero_lit)
-                    continue
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const {ctype} {vn} = static_cast<{ctype}>({e0[k]});")
                 res.append(vn)
             exprs[s] = res
             emitted_real.add(s)
@@ -2595,30 +1739,31 @@ def emit_bss_inline_edge_kernels(
         return "\n".join(lines)
 
     # Emit spline evaluation for one l_i and channel c.
-    def _emit_l_spline_fwd(l_i: int) -> str:
+    def _emit_l_spline(l_i: int, *, with_deriv: bool) -> str:
         ac = im.active_c_by_l[l_i]
-        return f"""          if (c < {ac}) {{
-            const float4 sc = __ldg(sp_base + {l_i * n_c} + c);
-            R_l[{l_i}] = fmaf(sp_dt, fmaf(sp_dt, fmaf(sp_dt, sc.w, sc.z), sc.y), sc.x);
-          }} else {{
-            R_l[{l_i}] = 0.0f;
-          }}"""
+        d_in = (
+            f"\n            dR_l[{l_i}] = sp_in ? (fmaf(sp_dt, fmaf(3.0f * sc.w, sp_dt, 2.0f * sc.z), sc.y) * static_cast<float>({float(m.inv_step)!r})) : 0.0f;"
+            if with_deriv
+            else ""
+        )
+        d_out = f"\n            dR_l[{l_i}] = 0.0f;" if with_deriv else ""
+        return (
+            f"          if (c < {ac}) {{\n"
+            f"            const float4 sc = __ldg(sp_base + {l_i * n_c} + c);\n"
+            f"            R_l[{l_i}] = fmaf(sp_dt, fmaf(sp_dt, fmaf(sp_dt, sc.w, sc.z), sc.y), sc.x);{d_in}\n"
+            f"          }} else {{\n"
+            f"            R_l[{l_i}] = 0.0f;{d_out}\n"
+            f"          }}"
+        )
 
-    def _emit_l_spline_bwd(l_i: int) -> str:
-        ac = im.active_c_by_l[l_i]
-        return f"""          if (c < {ac}) {{
-            const float4 sc = __ldg(sp_base + {l_i * n_c} + c);
-            R_l[{l_i}] = fmaf(sp_dt, fmaf(sp_dt, fmaf(sp_dt, sc.w, sc.z), sc.y), sc.x);
-            dR_l[{l_i}] = sp_in ? (fmaf(sp_dt, fmaf(3.0f * sc.w, sp_dt, 2.0f * sc.z), sc.y) * static_cast<float>({float(m.inv_step)!r})) : 0.0f;
-          }} else {{
-            R_l[{l_i}] = 0.0f;
-            dR_l[{l_i}] = 0.0f;
-          }}"""
-
-    fwd_l0_spl = _emit_l_spline_fwd(0)
-    fwd_lang_spl = "\n".join(_emit_l_spline_fwd(l_i) for l_i in range(1, n_l))
-    bwd_l0_spl = _emit_l_spline_bwd(0)
-    bwd_lang_spl = "\n".join(_emit_l_spline_bwd(l_i) for l_i in range(1, n_l))
+    fwd_l0_spl = _emit_l_spline(0, with_deriv=False)
+    fwd_lang_spl = "\n".join(
+        _emit_l_spline(l_i, with_deriv=False) for l_i in range(1, n_l)
+    )
+    bwd_l0_spl = _emit_l_spline(0, with_deriv=True)
+    bwd_lang_spl = "\n".join(
+        _emit_l_spline(l_i, with_deriv=True) for l_i in range(1, n_l)
+    )
 
     fwd_body_ci = []
     for ci in range(c_iters):
@@ -2673,27 +1818,24 @@ def emit_bss_inline_edge_kernels(
     bwd_db_ang_str = "\n".join(bwd_db_ang_lines)
 
     # Sub-warp reduction for dx_v and active db_v[m].
-    shfl_dx = (
-        f"      #pragma unroll\n"
-        f"      for (int off = {sub_w // 2}; off >= 1; off >>= 1) dx_v += __shfl_down_sync(sub_mask, dx_v, off, {sub_w});"
-    )
-    shfl_db_l0_lines = []
-    for m_i in l_groups[0]:
-        if m_i == 0 and im.b0_is_one:
-            continue
-        shfl_db_l0_lines.append(
-            f"      #pragma unroll\n      for (int off = {sub_w // 2}; off >= 1; off >>= 1) db_v[{m_i}] += __shfl_down_sync(sub_mask, db_v[{m_i}], off, {sub_w});"
+    def _shfl_subw_var(var: str, indent: str) -> str:
+        return (
+            f"{indent}#pragma unroll\n"
+            f"{indent}for (int off = {sub_w // 2}; off >= 1; off >>= 1) "
+            f"{var} += __shfl_down_sync(sub_mask, {var}, off, {sub_w});"
         )
-    shfl_db_l0_str = "\n".join(shfl_db_l0_lines)
 
-    shfl_db_ang_lines = []
-    for m_i in range(n_m):
-        if m.l_map[m_i] == 0:
-            continue
-        shfl_db_ang_lines.append(
-            f"        #pragma unroll\n        for (int off = {sub_w // 2}; off >= 1; off >>= 1) db_v[{m_i}] += __shfl_down_sync(sub_mask, db_v[{m_i}], off, {sub_w});"
-        )
-    shfl_db_ang_str = "\n".join(shfl_db_ang_lines)
+    shfl_dx = _shfl_subw_var("dx_v", "      ")
+    shfl_db_l0_str = "\n".join(
+        _shfl_subw_var(f"db_v[{m_i}]", "      ")
+        for m_i in l_groups[0]
+        if not (m_i == 0 and im.b0_is_one)
+    )
+    shfl_db_ang_str = "\n".join(
+        _shfl_subw_var(f"db_v[{m_i}]", "        ")
+        for m_i in range(n_m)
+        if m.l_map[m_i] != 0
+    )
 
     store_db_l0_lines = [
         (
@@ -2719,40 +1861,46 @@ def emit_bss_inline_edge_kernels(
     # so consumer GPUs (1/64 FP64 throughput) avoid FP64 pipeline stalls with zero
     # lower-offset cancellation error.
     use_f32_idx = m.n_intervals <= 16384 and float(m.lower) == 0.0
-    if use_f32_idx:
-        spl_idx_fwd = f"""        const float sp_u = xv * {_f32_lit(float(m.inv_step))};
-        const float sp_uc = fminf(fmaxf(sp_u, 0.0f), {float(m.n_intervals):.1f}f);
-        int32_t sp_i = static_cast<int32_t>(floorf(sp_uc));
-        if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
-        if (sp_i < 0) sp_i = 0;
-        smem_spi[sw_id][l_sub] = sp_i;
-        smem_spdt[sw_id][l_sub] = sp_uc - static_cast<float>(sp_i);"""
-        spl_idx_bwd = f"""        const float sp_u = xv * {_f32_lit(float(m.inv_step))};
-        const float sp_uc = fminf(fmaxf(sp_u, 0.0f), {float(m.n_intervals):.1f}f);
-        int32_t sp_i = static_cast<int32_t>(floorf(sp_uc));
-        if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
-        if (sp_i < 0) sp_i = 0;
-        const bool sp_in = (sp_u >= 0.0f && sp_u < {float(m.n_intervals):.1f}f);
-        smem_spi[sw_id][l_sub] = sp_i;
-        smem_spdt[sw_id][l_sub] = sp_uc - static_cast<float>(sp_i);
-        if (sp_in) flg |= 4u;"""
-    else:
-        spl_idx_fwd = f"""        const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};
-        const double sp_uc = fmin(fmax(sp_u, 0.0), {float(m.n_intervals):.1f});
-        int32_t sp_i = static_cast<int32_t>(floor(sp_uc));
-        if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
-        if (sp_i < 0) sp_i = 0;
-        smem_spi[sw_id][l_sub] = sp_i;
-        smem_spdt[sw_id][l_sub] = static_cast<float>(sp_uc - static_cast<double>(sp_i));"""
-        spl_idx_bwd = f"""        const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};
-        const double sp_uc = fmin(fmax(sp_u, 0.0), {float(m.n_intervals):.1f});
-        int32_t sp_i = static_cast<int32_t>(floor(sp_uc));
-        if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
-        if (sp_i < 0) sp_i = 0;
-        const bool sp_in = (sp_u >= 0.0 && sp_u < {float(m.n_intervals):.1f});
-        smem_spi[sw_id][l_sub] = sp_i;
-        smem_spdt[sw_id][l_sub] = static_cast<float>(sp_uc - static_cast<double>(sp_i));
-        if (sp_in) flg |= 4u;"""
+
+    def _emit_bss_spline_idx(*, to_smem: bool, with_deriv: bool) -> str:
+        ind = "        " if to_smem else "      "
+        if use_f32_idx:
+            lines = [
+                f"{ind}const float sp_u = xv * {_f32_lit(float(m.inv_step))};",
+                f"{ind}const float sp_uc = fminf(fmaxf(sp_u, 0.0f), {float(m.n_intervals):.1f}f);",
+                f"{ind}int32_t sp_i = static_cast<int32_t>(floorf(sp_uc));",
+                f"{ind}if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};",
+                f"{ind}if (sp_i < 0) sp_i = 0;",
+            ]
+            dt_rhs = "sp_uc - static_cast<float>(sp_i)"
+            inb_cond = f"(sp_u >= 0.0f && sp_u < {float(m.n_intervals):.1f}f)"
+        else:
+            lines = [
+                f"{ind}const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};",
+                f"{ind}const double sp_uc = fmin(fmax(sp_u, 0.0), {float(m.n_intervals):.1f});",
+                f"{ind}int32_t sp_i = static_cast<int32_t>(floor(sp_uc));",
+                f"{ind}if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};",
+                f"{ind}if (sp_i < 0) sp_i = 0;",
+            ]
+            dt_rhs = "static_cast<float>(sp_uc - static_cast<double>(sp_i))"
+            inb_cond = f"(sp_u >= 0.0 && sp_u < {float(m.n_intervals):.1f})"
+        if to_smem:
+            if with_deriv:
+                lines.append(f"{ind}const bool sp_in = {inb_cond};")
+            lines.append(f"{ind}smem_spi[sw_id][l_sub] = sp_i;")
+            lines.append(f"{ind}smem_spdt[sw_id][l_sub] = {dt_rhs};")
+            if with_deriv:
+                lines.append(f"{ind}if (sp_in) flg |= 4u;")
+        else:
+            lines.append(f"{ind}const float sp_dt = {dt_rhs};")
+            if with_deriv:
+                lines.append(
+                    f"{ind}const float inv_step_eff = {inb_cond} ? {_f32_lit(float(m.inv_step))} : 0.0f;"
+                )
+        return "\n".join(lines)
+
+    spl_idx_fwd = _emit_bss_spline_idx(to_smem=True, with_deriv=False)
+    spl_idx_bwd = _emit_bss_spline_idx(to_smem=True, with_deriv=True)
 
     sub_mask_expr = (
         "0xffffffffu"
@@ -2796,6 +1944,58 @@ def emit_bss_inline_edge_kernels(
         if bwd_sub_w == 32
         else f"(((1u << {bwd_sub_w}) - 1u) << (lane & ~({bwd_sub_w} - 1)))"
     )
+    edge_fv_accum = emit_edge_force_and_virial_accum(indent="      ")
+    smem_do_ang_expr = "(r2 < kAngCutSq)" if can_ang_skip else "true"
+    sp_base_decl = (
+        f"const float4* sp_base = reinterpret_cast<const float4*>(static_arena + {coeffs_static_off}ULL) "
+        f"+ static_cast<int64_t>(sp_i) * {n_l * n_c}LL;"
+    )
+
+    def _emit_bss_smem_edge_prelude(spl_idx_code: str) -> str:
+        return (
+            f"      const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));\n"
+            f"      const bool do_ang = {smem_do_ang_expr};\n"
+            f"      float xv = 0.0f;\n"
+            f"      float b_loc[kM];\n"
+            f"      if (do_ang) {{\n"
+            f"        {prefix}bss_inline_edge_fwd(dx, dy, dz, ti, tj, static_arena, xv, b_loc);\n"
+            f"      }} else {{\n"
+            f"        {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);\n"
+            f"        b_loc[0] = 1.0f;\n"
+            f"      }}\n"
+            f"{spl_idx_code}\n"
+            f"      {sp_base_decl}"
+        )
+
+    def _emit_bss_batched_edge_eval(spl_idx_code: str, *, declare_locals: bool) -> str:
+        p = "const " if declare_locals else ""
+        t_j = "const int32_t " if declare_locals else ""
+        t_f = "const float " if declare_locals else ""
+        t_i = "const int64_t " if declare_locals else ""
+        return (
+            f"    if (e < end) {{\n"
+            f"      {t_j}j = __ldg(d_col_idx + e);\n"
+            f"      const float4 xj4 = __ldg(d_x4 + j);\n"
+            f"      {t_f}dx = xj4.x - xi4.x;\n"
+            f"      {t_f}dy = xj4.y - xi4.y;\n"
+            f"      {t_f}dz = xj4.z - xi4.z;\n"
+            f"      {t_f}r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));\n"
+            f"      if (r2 > 1e-12f && r2 < kRcutSq) {{\n"
+            f"        {t_i}tj = static_cast<int64_t>(__float_as_int(xj4.w));\n"
+            f"        {p}bool do_ang = (r2 < kAngCutSq);\n"
+            f"        float xv = 0.0f;\n"
+            f"        if (do_ang) {{\n"
+            f"          {prefix}bss_inline_edge_fwd(dx, dy, dz, ti, tj, static_arena, xv, &smem_b[sw_id][l_sub][0]);\n"
+            f"          flg = 3u;\n"
+            f"        }} else {{\n"
+            f"          {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);\n"
+            f"          smem_b[sw_id][l_sub][0] = 1.0f;\n"
+            f"          flg = 1u;\n"
+            f"        }}\n"
+            f"{spl_idx_code}\n"
+            f"      }}\n"
+            f"    }}"
+        )
 
     if use_smem_dacc_bwd:
         # Build per-l_i loops for 1-thread-per-edge SMEM-dAcc backward.
@@ -2840,71 +2040,14 @@ def emit_bss_inline_edge_kernels(
         smem_lang_loops = "\n".join(
             s for l_i in range(1, n_l) if (s := _emit_smem_dacc_l_loop(l_i))
         )
-        if use_f32_idx:
-            smem_spl_idx_fwd = f"""      const float sp_u = xv * {_f32_lit(float(m.inv_step))};
-      const float sp_uc = fminf(fmaxf(sp_u, 0.0f), {float(m.n_intervals):.1f}f);
-      int32_t sp_i = static_cast<int32_t>(floorf(sp_uc));
-      if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
-      if (sp_i < 0) sp_i = 0;
-      const float sp_dt = sp_uc - static_cast<float>(sp_i);"""
-            smem_spl_idx = (
-                smem_spl_idx_fwd
-                + f"\n      const float inv_step_eff = (sp_u >= 0.0f && sp_u < {float(m.n_intervals):.1f}f) ? {_f32_lit(float(m.inv_step))} : 0.0f;"
-            )
-        else:
-            smem_spl_idx_fwd = f"""      const double sp_u = (static_cast<double>(xv) - {m.lower!r}) * {m.inv_step!r};
-      const double sp_uc = fmin(fmax(sp_u, 0.0), {float(m.n_intervals):.1f});
-      int32_t sp_i = static_cast<int32_t>(floor(sp_uc));
-      if (sp_i >= {m.n_intervals}) sp_i = {m.n_intervals - 1};
-      if (sp_i < 0) sp_i = 0;
-      const float sp_dt = static_cast<float>(sp_uc - static_cast<double>(sp_i));"""
-            smem_spl_idx = (
-                smem_spl_idx_fwd
-                + f"\n      const float inv_step_eff = (sp_u >= 0.0 && sp_u < {float(m.n_intervals):.1f}) ? {_f32_lit(float(m.inv_step))} : 0.0f;"
-            )
-
-        do_ang_expr = "(r2 < kAngCutSq)" if can_ang_skip else "true"
-        bwd_kernel_code = f"""
-template <int kSplit, bool kVirial, bool kAtomVirial>
-__global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_csr(
-    int32_t n_nodes,
-    const int32_t* __restrict__ d_row_ptr,
-    const int32_t* __restrict__ d_col_idx,
-    const float4* __restrict__ d_x4,
-    const uint8_t* __restrict__ static_arena,
-    const float* __restrict__ d_dAcc,
-    float* __restrict__ d_f_f32,
-    double* __restrict__ d_virial6,
-    double* __restrict__ d_atom_virial6) {{
-  constexpr int kM = {n_m};
-  constexpr int kC = {n_c};
-  constexpr int kBwdSubW = {bwd_sub_w};
-  constexpr int kBwdSwPerBlk = {bwd_sw_per_blk};
-  constexpr int kAtomStride = {bwd_atom_stride};
-  constexpr float kRcutSq = {_f32_lit(r_cut_sq)};
-  constexpr float kAngCutSq = {_f32_lit(r_ang_sq)};
-
-  const int lane = threadIdx.x & 31;
-  const int sw_id = threadIdx.x / kBwdSubW;
-  const int l_sub = threadIdx.x & (kBwdSubW - 1);
-  const unsigned sub_mask = {bwd_sub_mask_expr};
-
-  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kBwdSwPerBlk + sw_id;
-  const int32_t i = gid / kSplit;
-  const int s = gid % kSplit;
-
-  __shared__ float smem_dacc[kBwdSwPerBlk][kAtomStride];
-  double cv0 = 0.0, cv1 = 0.0, cv2 = 0.0, cv3 = 0.0, cv4 = 0.0, cv5 = 0.0;
-  if (i < n_nodes) {{
-  const int32_t beg = d_row_ptr[i];
-  const int32_t end = d_row_ptr[i + 1];
-  const float4 xi4 = __ldg(d_x4 + i);
-  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
-
-  float* sd = &smem_dacc[sw_id][0];
+        smem_spl_idx_fwd = _emit_bss_spline_idx(to_smem=False, with_deriv=False)
+        smem_spl_idx = _emit_bss_spline_idx(to_smem=False, with_deriv=True)
+        bwd_extra_consts = f"  constexpr int kAtomStride = {bwd_atom_stride};\n"
+        bwd_shared_decls = "  __shared__ float smem_dacc[kSwPerBlk][kAtomStride];\n"
+        bwd_load_and_loop = f"""  float* sd = &smem_dacc[sw_id][0];
   const float* in_i = d_dAcc + static_cast<int64_t>(i) * (kM * kC);
   #pragma unroll
-  for (int idx = l_sub; idx < kM * kC; idx += kBwdSubW) {{
+  for (int idx = l_sub; idx < kM * kC; idx += kSubW) {{
     sd[idx] = __ldg(in_i + idx);
   }}
   __syncwarp(sub_mask);
@@ -2913,7 +2056,7 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
   float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
 
   // 1-thread-per-edge loop: zero per-edge warp shuffles and zero inner-loop syncs.
-  for (int32_t e = beg + s * kBwdSubW + l_sub; e < end; e += kSplit * kBwdSubW) {{
+  for (int32_t e = beg + s * kSubW + l_sub; e < end; e += kSplit * kSubW) {{
     const int32_t j = __ldg(d_col_idx + e);
     const float4 xj4 = __ldg(d_x4 + j);
     const float dx = xj4.x - xi4.x;
@@ -2921,18 +2064,7 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
     const float dz = xj4.z - xi4.z;
     const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
     if (r2 > 1e-12f && r2 < kRcutSq) {{
-      const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));
-      const bool do_ang = {do_ang_expr};
-      float xv = 0.0f;
-      float b_loc[kM];
-      if (do_ang) {{
-        {prefix}bss_inline_edge_fwd(dx, dy, dz, ti, tj, static_arena, xv, b_loc);
-      }} else {{
-        {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);
-        b_loc[0] = 1.0f;
-      }}
-{smem_spl_idx}
-      const float4* sp_base = reinterpret_cast<const float4*>(static_arena + {coeffs_static_off}ULL) + static_cast<int64_t>(sp_i) * {n_l * n_c}LL;
+{_emit_bss_smem_edge_prelude(smem_spl_idx)}
       float g_x_e = 0.0f;
       float g_b[kM];
       #pragma unroll
@@ -2947,137 +2079,20 @@ __global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_cs
       }} else {{
 {rad_only_bwd_fast}
       }}
-      fx_i += gx;
-      fy_i += gy;
-      fz_i += gz;
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 0ULL, -gx);
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 1ULL, -gy);
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 2ULL, -gz);
-      if constexpr (kVirial || kAtomVirial) {{
-        const float w0 = -dx * gx;
-        const float w1 = -dy * gy;
-        const float w2 = -dz * gz;
-        const float w3 = -0.5f * fmaf(dx, gy, dy * gx);
-        const float w4 = -0.5f * fmaf(dx, gz, dz * gx);
-        const float w5 = -0.5f * fmaf(dy, gz, dz * gy);
-        v0 += w0; v1 += w1; v2 += w2;
-        v3 += w3; v4 += w4; v5 += w5;
-        if constexpr (kAtomVirial) {{
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 0ULL, 0.5 * static_cast<double>(w0));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 1ULL, 0.5 * static_cast<double>(w1));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 2ULL, 0.5 * static_cast<double>(w2));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 3ULL, 0.5 * static_cast<double>(w3));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 4ULL, 0.5 * static_cast<double>(w4));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 5ULL, 0.5 * static_cast<double>(w5));
-        }}
-      }}
+{edge_fv_accum}
     }}
-  }}
-
-  #pragma unroll
-  for (int off = kBwdSubW / 2; off >= 1; off >>= 1) {{
-    fx_i += __shfl_down_sync(sub_mask, fx_i, off, kBwdSubW);
-    fy_i += __shfl_down_sync(sub_mask, fy_i, off, kBwdSubW);
-    fz_i += __shfl_down_sync(sub_mask, fz_i, off, kBwdSubW);
-  }}
-  if constexpr (kVirial || kAtomVirial) {{
-    #pragma unroll
-    for (int off = kBwdSubW / 2; off >= 1; off >>= 1) {{
-      v0 += __shfl_down_sync(sub_mask, v0, off, kBwdSubW);
-      v1 += __shfl_down_sync(sub_mask, v1, off, kBwdSubW);
-      v2 += __shfl_down_sync(sub_mask, v2, off, kBwdSubW);
-      v3 += __shfl_down_sync(sub_mask, v3, off, kBwdSubW);
-      v4 += __shfl_down_sync(sub_mask, v4, off, kBwdSubW);
-      v5 += __shfl_down_sync(sub_mask, v5, off, kBwdSubW);
-    }}
-  }}
-  if (l_sub == 0) {{
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 0ULL, fx_i);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 1ULL, fy_i);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 2ULL, fz_i);
-    if constexpr (kVirial) {{
-      cv0 = static_cast<double>(v0); cv1 = static_cast<double>(v1); cv2 = static_cast<double>(v2);
-      cv3 = static_cast<double>(v3); cv4 = static_cast<double>(v4); cv5 = static_cast<double>(v5);
-    }}
-    if constexpr (kAtomVirial) {{
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 1ULL, 0.5 * static_cast<double>(v1));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 2ULL, 0.5 * static_cast<double>(v2));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
-    }}
-  }}
-  }}
-  if constexpr (kVirial) {{
-    #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {{
-      cv0 += __shfl_down_sync(0xffffffffu, cv0, off);
-      cv1 += __shfl_down_sync(0xffffffffu, cv1, off);
-      cv2 += __shfl_down_sync(0xffffffffu, cv2, off);
-      cv3 += __shfl_down_sync(0xffffffffu, cv3, off);
-      cv4 += __shfl_down_sync(0xffffffffu, cv4, off);
-      cv5 += __shfl_down_sync(0xffffffffu, cv5, off);
-    }}
-    constexpr int kNumWarps = ({bwd_block_threads} + 31) / 32;
-    __shared__ double s_vir[kNumWarps][6];
-    const int wid = threadIdx.x >> 5;
-    if (lane == 0) {{
-      s_vir[wid][0] = cv0; s_vir[wid][1] = cv1; s_vir[wid][2] = cv2;
-      s_vir[wid][3] = cv3; s_vir[wid][4] = cv4; s_vir[wid][5] = cv5;
-    }}
-    __syncthreads();
-    if (threadIdx.x < 6) {{
-      double tot = 0.0;
-      #pragma unroll
-      for (int w = 0; w < kNumWarps; ++w) tot += s_vir[w][threadIdx.x];
-      if (tot != 0.0) atomicAdd(d_virial6 + threadIdx.x, tot);
-    }}
-  }}
-}}"""
+  }}"""
     else:
-        bwd_kernel_code = f"""
-template <int kSplit, bool kVirial, bool kAtomVirial>
-__global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
-    int32_t n_nodes,
-    const int32_t* __restrict__ d_row_ptr,
-    const int32_t* __restrict__ d_col_idx,
-    const float4* __restrict__ d_x4,
-    const uint8_t* __restrict__ static_arena,
-    const float* __restrict__ d_dAcc,
-    float* __restrict__ d_f_f32,
-    double* __restrict__ d_virial6,
-    double* __restrict__ d_atom_virial6) {{
-  constexpr int kM = {n_m};
-  constexpr int kC = {n_c};
-  constexpr int kSubW = {sub_w};
-  constexpr int kCIters = {c_iters};
-  constexpr int kSwPerBlk = {sw_per_blk};
-  constexpr float kRcutSq = {_f32_lit(r_cut_sq)};
-  constexpr float kAngCutSq = {_f32_lit(r_ang_sq)};
-
-  const int lane = threadIdx.x & 31;
-  const int sw_id = threadIdx.x / kSubW;
-  const int l_sub = threadIdx.x & (kSubW - 1);
-  const unsigned sub_mask = {sub_mask_expr};
-
-  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
-  const int32_t i = gid / kSplit;
-  const int s = gid % kSplit;
-
-  __shared__ float smem_b[kSwPerBlk][kSubW][kM];
-  __shared__ int32_t smem_spi[kSwPerBlk][kSubW];
-  __shared__ float smem_spdt[kSwPerBlk][kSubW];
-  __shared__ float smem_dx[kSwPerBlk][kSubW];
-  __shared__ uint8_t smem_flg[kSwPerBlk][kSubW];
-  double cv0 = 0.0, cv1 = 0.0, cv2 = 0.0, cv3 = 0.0, cv4 = 0.0, cv5 = 0.0;
-  if (i < n_nodes) {{
-  const int32_t beg = d_row_ptr[i];
-  const int32_t end = d_row_ptr[i + 1];
-  const float4 xi4 = __ldg(d_x4 + i);
-  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
-
-  float dacc[kCIters][kM];
+        smem_spl_idx_fwd = ""
+        bwd_extra_consts = f"  constexpr int kCIters = {c_iters};\n"
+        bwd_shared_decls = (
+            "  __shared__ float smem_b[kSwPerBlk][kSubW][kM];\n"
+            "  __shared__ int32_t smem_spi[kSwPerBlk][kSubW];\n"
+            "  __shared__ float smem_spdt[kSwPerBlk][kSubW];\n"
+            "  __shared__ float smem_dx[kSwPerBlk][kSubW];\n"
+            "  __shared__ uint8_t smem_flg[kSwPerBlk][kSubW];\n"
+        )
+        bwd_load_and_loop = f"""  float dacc[kCIters][kM];
   const float* in_i = d_dAcc + static_cast<int64_t>(i) * (kM * kC);
   #pragma unroll
   for (int ci = 0; ci < kCIters; ++ci) {{
@@ -3100,28 +2115,7 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
     int32_t j = 0;
     float dx = 0.0f, dy = 0.0f, dz = 0.0f, r2 = 0.0f;
     int64_t tj = 0;
-    if (e < end) {{
-      j = __ldg(d_col_idx + e);
-      const float4 xj4 = __ldg(d_x4 + j);
-      dx = xj4.x - xi4.x;
-      dy = xj4.y - xi4.y;
-      dz = xj4.z - xi4.z;
-      r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-      if (r2 > 1e-12f && r2 < kRcutSq) {{
-        tj = static_cast<int64_t>(__float_as_int(xj4.w));
-        const bool do_ang = (r2 < kAngCutSq);
-        float xv = 0.0f;
-        if (do_ang) {{
-          {prefix}bss_inline_edge_fwd(dx, dy, dz, ti, tj, static_arena, xv, &smem_b[sw_id][l_sub][0]);
-          flg = 3u;
-        }} else {{
-          {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);
-          smem_b[sw_id][l_sub][0] = 1.0f;
-          flg = 1u;
-        }}
-{spl_idx_bwd}
-      }}
-    }}
+{_emit_bss_batched_edge_eval(spl_idx_bwd, declare_locals=False)}
     smem_flg[sw_id][l_sub] = flg;
     __syncwarp(sub_mask);
     if (!__any_sync(sub_mask, flg != 0u)) continue;
@@ -3177,94 +2171,52 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
       }} else {{
 {rad_only_bwd_fast}
       }}
-      fx_i += gx;
-      fy_i += gy;
-      fz_i += gz;
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 0ULL, -gx);
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 1ULL, -gy);
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 2ULL, -gz);
-      if constexpr (kVirial || kAtomVirial) {{
-        const float w0 = -dx * gx;
-        const float w1 = -dy * gy;
-        const float w2 = -dz * gz;
-        const float w3 = -0.5f * fmaf(dx, gy, dy * gx);
-        const float w4 = -0.5f * fmaf(dx, gz, dz * gx);
-        const float w5 = -0.5f * fmaf(dy, gz, dz * gy);
-        v0 += w0; v1 += w1; v2 += w2;
-        v3 += w3; v4 += w4; v5 += w5;
-        if constexpr (kAtomVirial) {{
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 0ULL, 0.5 * static_cast<double>(w0));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 1ULL, 0.5 * static_cast<double>(w1));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 2ULL, 0.5 * static_cast<double>(w2));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 3ULL, 0.5 * static_cast<double>(w3));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 4ULL, 0.5 * static_cast<double>(w4));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 5ULL, 0.5 * static_cast<double>(w5));
-        }}
-      }}
+{edge_fv_accum}
     }}
     __syncwarp(sub_mask);
-  }}
+  }}"""
 
-  #pragma unroll
-  for (int off = kSubW / 2; off >= 1; off >>= 1) {{
-    fx_i += __shfl_down_sync(sub_mask, fx_i, off, kSubW);
-    fy_i += __shfl_down_sync(sub_mask, fy_i, off, kSubW);
-    fz_i += __shfl_down_sync(sub_mask, fz_i, off, kSubW);
-  }}
-  if constexpr (kVirial || kAtomVirial) {{
-    #pragma unroll
-    for (int off = kSubW / 2; off >= 1; off >>= 1) {{
-      v0 += __shfl_down_sync(sub_mask, v0, off, kSubW);
-      v1 += __shfl_down_sync(sub_mask, v1, off, kSubW);
-      v2 += __shfl_down_sync(sub_mask, v2, off, kSubW);
-      v3 += __shfl_down_sync(sub_mask, v3, off, kSubW);
-      v4 += __shfl_down_sync(sub_mask, v4, off, kSubW);
-      v5 += __shfl_down_sync(sub_mask, v5, off, kSubW);
-    }}
-  }}
-  if (l_sub == 0) {{
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 0ULL, fx_i);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 1ULL, fy_i);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 2ULL, fz_i);
-    if constexpr (kVirial) {{
-      cv0 = static_cast<double>(v0); cv1 = static_cast<double>(v1); cv2 = static_cast<double>(v2);
-      cv3 = static_cast<double>(v3); cv4 = static_cast<double>(v4); cv5 = static_cast<double>(v5);
-    }}
-    if constexpr (kAtomVirial) {{
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 1ULL, 0.5 * static_cast<double>(v1));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 2ULL, 0.5 * static_cast<double>(v2));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
-    }}
-  }}
-  }}
-  if constexpr (kVirial) {{
-    #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {{
-      cv0 += __shfl_down_sync(0xffffffffu, cv0, off);
-      cv1 += __shfl_down_sync(0xffffffffu, cv1, off);
-      cv2 += __shfl_down_sync(0xffffffffu, cv2, off);
-      cv3 += __shfl_down_sync(0xffffffffu, cv3, off);
-      cv4 += __shfl_down_sync(0xffffffffu, cv4, off);
-      cv5 += __shfl_down_sync(0xffffffffu, cv5, off);
-    }}
-    constexpr int kNumWarps = ({block_threads} + 31) / 32;
-    __shared__ double s_vir[kNumWarps][6];
-    const int wid = threadIdx.x >> 5;
-    if (lane == 0) {{
-      s_vir[wid][0] = cv0; s_vir[wid][1] = cv1; s_vir[wid][2] = cv2;
-      s_vir[wid][3] = cv3; s_vir[wid][4] = cv4; s_vir[wid][5] = cv5;
-    }}
-    __syncthreads();
-    if (threadIdx.x < 6) {{
-      double tot = 0.0;
-      #pragma unroll
-      for (int w = 0; w < kNumWarps; ++w) tot += s_vir[w][threadIdx.x];
-      if (tot != 0.0) atomicAdd(d_virial6 + threadIdx.x, tot);
-    }}
-  }}
+    bwd_epilogue = emit_bwd_subwarp_force_virial_epilogue(
+        sub_w_expr="kSubW", block_threads=bwd_block_threads
+    )
+    bwd_kernel_code = f"""
+template <int kSplit, bool kVirial, bool kAtomVirial>
+__global__ void __launch_bounds__({bwd_block_threads}) {prefix}bss_inline_bwd_csr(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_col_idx,
+    const float4* __restrict__ d_x4,
+    const uint8_t* __restrict__ static_arena,
+    const float* __restrict__ d_dAcc,
+    float* __restrict__ d_f_f32,
+    double* __restrict__ d_virial6,
+    double* __restrict__ d_atom_virial6) {{
+  constexpr int kM = {n_m};
+  constexpr int kC = {n_c};
+  constexpr int kSubW = {bwd_sub_w};
+  constexpr int kSwPerBlk = {bwd_sw_per_blk};
+{bwd_extra_consts}  constexpr float kRcutSq = {_f32_lit(r_cut_sq)};
+  constexpr float kAngCutSq = {_f32_lit(r_ang_sq)};
+
+  const int lane = threadIdx.x & 31;
+  const int sw_id = threadIdx.x / kSubW;
+  const int l_sub = threadIdx.x & (kSubW - 1);
+  const unsigned sub_mask = {bwd_sub_mask_expr};
+
+  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
+  const int32_t i = gid / kSplit;
+  const int s = gid % kSplit;
+
+{bwd_shared_decls}  double cv0 = 0.0, cv1 = 0.0, cv2 = 0.0, cv3 = 0.0, cv4 = 0.0, cv5 = 0.0;
+  if (i < n_nodes) {{
+  const int32_t beg = d_row_ptr[i];
+  const int32_t end = d_row_ptr[i + 1];
+  const float4 xi4 = __ldg(d_x4 + i);
+  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
+
+{bwd_load_and_loop}
+
+{bwd_epilogue}
 }}"""
 
     if use_smem_acc_fwd:
@@ -3294,47 +2246,17 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_bwd_csr(
         smem_fwd_lang_loops = "\n".join(
             s for l_i in range(1, n_l) if (s := _emit_smem_acc_fwd_l_loop(l_i))
         )
-        fwd_do_ang_expr = "(r2 < kAngCutSq)" if can_ang_skip else "true"
-        fwd_kernel_code = f"""template <int kSplit>
-__global__ void __launch_bounds__({fwd_block_threads}) {prefix}bss_inline_fwd_csr(
-    int32_t n_nodes,
-    const int32_t* __restrict__ d_row_ptr,
-    const int32_t* __restrict__ d_col_idx,
-    const float4* __restrict__ d_x4,
-    const uint8_t* __restrict__ static_arena,
-    float* __restrict__ d_Acc) {{
-  constexpr int kM = {n_m};
-  constexpr int kC = {n_c};
-  constexpr int kFwdSubW = {fwd_sub_w};
-  constexpr int kFwdSwPerBlk = {fwd_sw_per_blk};
-  constexpr int kAtomStride = {bwd_atom_stride};
-  constexpr float kRcutSq = {_f32_lit(r_cut_sq)};
-  constexpr float kAngCutSq = {_f32_lit(r_ang_sq)};
-
-  const int lane = threadIdx.x & 31;
-  const int sw_id = threadIdx.x / kFwdSubW;
-  const int l_sub = threadIdx.x & (kFwdSubW - 1);
-  const unsigned sub_mask = {bwd_sub_mask_expr};
-
-  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kFwdSwPerBlk + sw_id;
-  const int32_t i = gid / kSplit;
-  const int s = gid % kSplit;
-  if (i >= n_nodes) return;
-
-  const int32_t beg = d_row_ptr[i];
-  const int32_t end = d_row_ptr[i + 1];
-  const float4 xi4 = __ldg(d_x4 + i);
-  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
-
-  __shared__ float smem_acc[kFwdSwPerBlk][kAtomStride];
+        fwd_extra_consts = f"  constexpr int kAtomStride = {bwd_atom_stride};\n"
+        fwd_mask_expr = bwd_sub_mask_expr
+        fwd_body_and_store = f"""  __shared__ float smem_acc[kSwPerBlk][kAtomStride];
   float* sa = &smem_acc[sw_id][0];
   #pragma unroll
-  for (int idx = l_sub; idx < kM * kC; idx += kFwdSubW) {{
+  for (int idx = l_sub; idx < kM * kC; idx += kSubW) {{
     sa[idx] = 0.0f;
   }}
   __syncwarp(sub_mask);
 
-  for (int32_t e = beg + s * kFwdSubW + l_sub; e < end; e += kSplit * kFwdSubW) {{
+  for (int32_t e = beg + s * kSubW + l_sub; e < end; e += kSplit * kSubW) {{
     const int32_t j = __ldg(d_col_idx + e);
     const float4 xj4 = __ldg(d_x4 + j);
     const float dx = xj4.x - xi4.x;
@@ -3342,18 +2264,7 @@ __global__ void __launch_bounds__({fwd_block_threads}) {prefix}bss_inline_fwd_cs
     const float dz = xj4.z - xi4.z;
     const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
     if (r2 > 1e-12f && r2 < kRcutSq) {{
-      const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));
-      const bool do_ang = {fwd_do_ang_expr};
-      float xv = 0.0f;
-      float b_loc[kM];
-      if (do_ang) {{
-        {prefix}bss_inline_edge_fwd(dx, dy, dz, ti, tj, static_arena, xv, b_loc);
-      }} else {{
-        {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);
-        b_loc[0] = 1.0f;
-      }}
-{smem_spl_idx_fwd}
-      const float4* sp_base = reinterpret_cast<const float4*>(static_arena + {coeffs_static_off}ULL) + static_cast<int64_t>(sp_i) * {n_l * n_c}LL;
+{_emit_bss_smem_edge_prelude(smem_spl_idx_fwd)}
 {smem_fwd_l0_loop}
       if (do_ang) {{
 {smem_fwd_lang_loops}
@@ -3364,47 +2275,17 @@ __global__ void __launch_bounds__({fwd_block_threads}) {prefix}bss_inline_fwd_cs
 
   float* out_i = d_Acc + static_cast<int64_t>(i) * (kM * kC);
   #pragma unroll
-  for (int idx = l_sub; idx < kM * kC; idx += kFwdSubW) {{
+  for (int idx = l_sub; idx < kM * kC; idx += kSubW) {{
     if constexpr (kSplit == 1) {{
       out_i[idx] = sa[idx];
     }} else {{
       atomicAdd(out_i + idx, sa[idx]);
     }}
-  }}
-}}"""
+  }}"""
     else:
-        fwd_kernel_code = f"""template <int kSplit>
-__global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_fwd_csr(
-    int32_t n_nodes,
-    const int32_t* __restrict__ d_row_ptr,
-    const int32_t* __restrict__ d_col_idx,
-    const float4* __restrict__ d_x4,
-    const uint8_t* __restrict__ static_arena,
-    float* __restrict__ d_Acc) {{
-  constexpr int kM = {n_m};
-  constexpr int kC = {n_c};
-  constexpr int kSubW = {sub_w};
-  constexpr int kCIters = {c_iters};
-  constexpr int kSwPerBlk = {sw_per_blk};
-  constexpr float kRcutSq = {_f32_lit(r_cut_sq)};
-  constexpr float kAngCutSq = {_f32_lit(r_ang_sq)};
-
-  const int lane = threadIdx.x & 31;
-  const int sw_id = threadIdx.x / kSubW;
-  const int l_sub = threadIdx.x & (kSubW - 1);
-  const unsigned sub_mask = {sub_mask_expr};
-
-  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
-  const int32_t i = gid / kSplit;
-  const int s = gid % kSplit;
-  if (i >= n_nodes) return;
-
-  const int32_t beg = d_row_ptr[i];
-  const int32_t end = d_row_ptr[i + 1];
-  const float4 xi4 = __ldg(d_x4 + i);
-  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
-
-  float acc[kCIters][kM];
+        fwd_extra_consts = f"  constexpr int kCIters = {c_iters};\n"
+        fwd_mask_expr = sub_mask_expr
+        fwd_body_and_store = f"""  float acc[kCIters][kM];
   #pragma unroll
   for (int ci = 0; ci < kCIters; ++ci) {{
     #pragma unroll
@@ -3419,28 +2300,7 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_fwd_csr(
   for (int32_t e_base = beg + s * kSubW; e_base < end; e_base += kSplit * kSubW) {{
     const int32_t e = e_base + l_sub;
     uint8_t flg = 0u;
-    if (e < end) {{
-      const int32_t j = __ldg(d_col_idx + e);
-      const float4 xj4 = __ldg(d_x4 + j);
-      const float dx = xj4.x - xi4.x;
-      const float dy = xj4.y - xi4.y;
-      const float dz = xj4.z - xi4.z;
-      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-      if (r2 > 1e-12f && r2 < kRcutSq) {{
-        const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));
-        const bool do_ang = (r2 < kAngCutSq);
-        float xv = 0.0f;
-        if (do_ang) {{
-          {prefix}bss_inline_edge_fwd(dx, dy, dz, ti, tj, static_arena, xv, &smem_b[sw_id][l_sub][0]);
-          flg = 3u;
-        }} else {{
-          {prefix}bss_inline_edge_x_only(dx, dy, dz, ti, tj, static_arena, xv);
-          smem_b[sw_id][l_sub][0] = 1.0f;
-          flg = 1u;
-        }}
-{spl_idx_fwd}
-      }}
-    }}
+{_emit_bss_batched_edge_eval(spl_idx_fwd, declare_locals=True)}
     smem_flg[sw_id][l_sub] = flg;
     __syncwarp(sub_mask);
     if (!__any_sync(sub_mask, flg != 0u)) continue;
@@ -3470,7 +2330,39 @@ __global__ void __launch_bounds__({block_threads}) {prefix}bss_inline_fwd_csr(
         for (int m = 0; m < kM; ++m) atomicAdd(out_i + m * kC + c, acc[ci][m]);
       }}
     }}
-  }}
+  }}"""
+
+    fwd_kernel_code = f"""template <int kSplit>
+__global__ void __launch_bounds__({fwd_block_threads}) {prefix}bss_inline_fwd_csr(
+    int32_t n_nodes,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_col_idx,
+    const float4* __restrict__ d_x4,
+    const uint8_t* __restrict__ static_arena,
+    float* __restrict__ d_Acc) {{
+  constexpr int kM = {n_m};
+  constexpr int kC = {n_c};
+  constexpr int kSubW = {fwd_sub_w};
+  constexpr int kSwPerBlk = {fwd_sw_per_blk};
+{fwd_extra_consts}  constexpr float kRcutSq = {_f32_lit(r_cut_sq)};
+  constexpr float kAngCutSq = {_f32_lit(r_ang_sq)};
+
+  const int lane = threadIdx.x & 31;
+  const int sw_id = threadIdx.x / kSubW;
+  const int l_sub = threadIdx.x & (kSubW - 1);
+  const unsigned sub_mask = {fwd_mask_expr};
+
+  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
+  const int32_t i = gid / kSplit;
+  const int s = gid % kSplit;
+  if (i >= n_nodes) return;
+
+  const int32_t beg = d_row_ptr[i];
+  const int32_t end = d_row_ptr[i + 1];
+  const float4 xi4 = __ldg(d_x4 + i);
+  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
+
+{fwd_body_and_store}
 }}"""
 
     code = f"""
@@ -3521,70 +2413,28 @@ __device__ __forceinline__ void {prefix}bss_inline_edge_bwd_x_only(
 }} // namespace {prefix}bss_inline
 """
 
-    fwd_launch = f"""  {{
-    const int32_t n_nodes = ctx->csr.n_nodes;
-    float* out_acc = reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{fwd_out_dyn_slot}]);
-    if (n_nodes > 0) {{
-      if (ctx->csr.d_x4 == nullptr || ctx->csr.d_row_ptr == nullptr) return -4;
-      if (ctx->csr.n_edges == 0) {{
-        cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
-      }} else if (n_nodes <= 384) {{
-        cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
-        const int blocks = (n_nodes * 8 + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<8><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
-      }} else if (n_nodes <= 1024) {{
-        cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
-        const int blocks = (n_nodes * 4 + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<4><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
-      }} else if (n_nodes <= 4096) {{
-        cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);
-        const int blocks = (n_nodes * 2 + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<2><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
-      }} else {{
-        const int blocks = (n_nodes + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};
-        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<1><<<blocks, {fwd_block_threads}, 0, stream>>>(
-            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);
-      }}
-    }}
-  }}"""
+    split_schedule = ((384, 8), (1024, 4), (4096, 2), (None, 1))
+    fwd_launch = emit_fwd_host_launch(
+        buf_decls=f"    float* out_acc = reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{fwd_out_dyn_slot}]);",
+        memsets=f"        cudaMemsetAsync(out_acc, 0, static_cast<size_t>(n_nodes) * {n_m * n_c}ULL * sizeof(float), stream);",
+        check_col_idx=False,
+        thresholds_splits=split_schedule,
+        call_fn=lambda split_k: (
+            f"        const int blocks = ({'n_nodes * ' + str(split_k) if split_k > 1 else 'n_nodes'} + {fwd_sw_per_blk - 1}) / {fwd_sw_per_blk};\n"
+            f"        {prefix}bss_inline::{prefix}bss_inline_fwd_csr<{split_k}><<<blocks, {fwd_block_threads}, 0, stream>>>(\n"
+            f"            n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, out_acc);"
+        ),
+    )
 
-    def _bss_bwd_dispatch(split_k: int) -> str:
-        args = "n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6"
-        return (
-            f"        if (cav) {{\n"
-            f"          if (cv) {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, true, true><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"          else {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, false, true><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"        }} else if (cv) {{\n"
-            f"          {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, true, false><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"        }} else {{\n"
-            f"          {prefix}bss_inline::{prefix}bss_inline_bwd_csr<{split_k}, false, false><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"        }}"
-        )
-
-    bwd_launch = f"""  {{
-    const int32_t n_nodes = ctx->csr.n_nodes;
-    const float* in_dacc = reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{bwd_in_dyn_slot}]);
-    if (n_nodes > 0 && ctx->csr.n_edges > 0) {{
-      if (ctx->csr.d_x4 == nullptr || ctx->csr.d_row_ptr == nullptr || ctx->csr.d_f_f32 == nullptr) return -4;
-      const bool cv = (ctx->csr.compute_virial != 0);
-      const bool cav = (ctx->csr.compute_atom_virial != 0);
-      if (n_nodes <= 384) {{
-        const int blocks = (n_nodes * 8 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bss_bwd_dispatch(8)}
-      }} else if (n_nodes <= 1024) {{
-        const int blocks = (n_nodes * 4 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bss_bwd_dispatch(4)}
-      }} else if (n_nodes <= 4096) {{
-        const int blocks = (n_nodes * 2 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bss_bwd_dispatch(2)}
-      }} else {{
-        const int blocks = (n_nodes + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bss_bwd_dispatch(1)}
-      }}
-    }}
-  }}"""
+    bwd_launch = emit_bwd_host_launch(
+        kernel_qual=f"{prefix}bss_inline::{prefix}bss_inline_bwd_csr",
+        in_decls=f"    const float* in_dacc = reinterpret_cast<const float*>(ctx->dynamic_arena + ctx->dyn_offsets[{bwd_in_dyn_slot}]);",
+        check_col_idx=False,
+        guard_virial_ptrs=False,
+        thresholds_splits=split_schedule,
+        sw_per_blk=bwd_sw_per_blk,
+        block_threads=bwd_block_threads,
+        args="n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, in_dacc, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6",
+    )
 
     return code, fwd_launch, bwd_launch
