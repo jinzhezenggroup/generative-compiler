@@ -34,21 +34,22 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Physics",
 ]
 dependencies = [
-  "numpy>=1.26",
-  "array-api-compat>=1.11.0",
-  "typing-extensions>=4.0",
+  "typing-extensions>=4.0; python_version < '3.12'",
 ]
 
 [project.optional-dependencies]
-torch = ["torch>=2.4"]
-jax = ["jax>=0.4.28"]
+numpy = ["numpy>=1.26", "array-api-compat>=1.11.0"]
+torch = ["torch>=2.4", "numpy>=1.26", "array-api-compat>=1.11.0"]
+jax = ["jax>=0.4.28", "numpy>=1.26", "array-api-compat>=1.11.0"]
 cuda = [
   "nvidia-cublas-cu12>=12.9.1.4; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "nvidia-cusolver-cu12>=11.7.5.82; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "nvidia-cuda-runtime-cu12>=12.9.79; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 dev = [
+  "array-api-compat>=1.11.0",
   "hypothesis>=6.100",
+  "numpy>=1.26",
   "pyright>=1.1.380",
   "pytest>=8",
   "pytest-cov>=5.0",
@@ -59,8 +60,9 @@ dev = [
   "ty>=1.5.0",
 ]
 docs = [
-  "sphinx>=7.0",
+  "numpy>=1.26",
   "pydata-sphinx-theme>=0.15",
+  "sphinx>=7.0",
 ]
 
 [project.urls]
@@ -199,7 +201,6 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generative_compiler/ad/implicit_ad.py" = ["TID251"]
 "python/generative_compiler/backends/cpu/cpu.py" = ["TID251"]
 "python/generative_compiler/backends/cpu/cpu_bundle.py" = ["TID251"]
-"python/generative_compiler/backends/fft_codegen.py" = ["TID251"]
 "python/generative_compiler/backends/native_jit.py" = ["TID251"]
 "python/generative_compiler/ir/interpreter.py" = ["TID251"]
 "python/generative_compiler/opt/precision_search.py" = ["TID251"]
@@ -213,7 +214,6 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generative_compiler/tensor/cuda_resident.py" = ["TID251"]
 "python/generative_compiler/tensor/cuda_tune.py" = ["TID251"]
 "python/generative_compiler/tensor/examples.py" = ["TID251"]
-"python/generative_compiler/tensor/fft_codegen.py" = ["TID251"]
 "python/generative_compiler/tensor/hessian_coloring.py" = ["TID251"]
 "python/generative_compiler/tensor/implicit_ad.py" = ["TID251"]
 "python/generative_compiler/tensor/interpreter.py" = ["TID251"]

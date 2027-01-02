@@ -5,14 +5,17 @@ Requirements
 ------------
 
 - **Python**: 3.10 or newer (tested on Python 3.10--3.13)
-- **Core runtime dependencies**: ``numpy>=1.26``, ``array-api-compat>=1.11.0``,
-  ``typing-extensions>=4.0``
+- **Core runtime dependencies**: **None** on Python 3.12+ (pure Python stdlib,
+  zero NumPy required for TensorIR, AD, optimization, ``low_ir``, AOT code
+  generation, weight packing, self-hosted CPU execution, and DP-compress 1D
+  Hermite tabulation; ``typing-extensions>=4.0`` on Python 3.10--3.11)
 
 Installing from PyPI
 --------------------
 
-Install the lightweight core package (TensorIR, Array API 2025.12 frontend,
-automatic differentiation, optimizer, and AOT code generators):
+Install the zero-NumPy core package (TensorIR, automatic differentiation,
+optimizer, ``low_ir``, 5-target AOT code generators, and self-hosted CPU
+runtime):
 
 .. code-block:: bash
 
@@ -24,6 +27,9 @@ Optional extras
 Choose optional dependency groups depending on your workflow:
 
 .. code-block:: bash
+
+   # NumPy reference interpreter, Array API NumPy interop, and MLIP utilities
+   pip install "generative-compiler[numpy]"
 
    # PyTorch Core ATen FX frontend and torch.compile backend
    pip install "generative-compiler[torch]"

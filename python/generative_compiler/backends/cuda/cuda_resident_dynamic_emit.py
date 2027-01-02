@@ -650,9 +650,15 @@ def emit_cuda_resident_dynamic_source(
     # sparse Clebsch-Gordan / spherical-coupling matrices) so NodeLocal contractions
     # can skip exact-zero entries and eliminate wasted dense FMA loops & __ldg traffic.
     static_const_values: dict[int, typing.Any] = {}
+    np: typing.Any = None
     if weight_feeds:
-        import numpy as np  # noqa: TID251
+        import importlib
 
+        try:
+            np = importlib.import_module("numpy")
+        except ImportError:
+            np = None
+    if weight_feeds and np is not None:
         for i, st in enumerate(plan.steps):
             if is_dynamic_step[i] or depends_on_dyn_input[i]:
                 continue

@@ -30,6 +30,16 @@ from .selfhosted_runtime import (
     compile_selfhosted_low_ir,
     eval_program_selfhosted,
 )
+from .selfhosted_tabulate import (
+    SelfHostedHermiteTable,
+    SelfHostedRationalApprox,
+    SelfHostedTabulatedRadialResult,
+    fit_certified_hermite_1d_table_selfhosted,
+    fit_certified_rational_1d_selfhosted,
+    fit_hermite_cubic_table_selfhosted,
+    fit_hermite_quintic_table_selfhosted,
+    tabulate_radial_mlp_program_selfhosted,
+)
 
 if typing.TYPE_CHECKING:
     from ..export import CpuCompileOptions
@@ -61,7 +71,10 @@ __all__ = [
     "HostTensor",
     "NativeTensorProgram",
     "SelfHostedCpuModule",
+    "SelfHostedHermiteTable",
     "SelfHostedLowIrModule",
+    "SelfHostedRationalApprox",
+    "SelfHostedTabulatedRadialResult",
     "compile_selfhosted_cpu",
     "compile_selfhosted_low_ir",
     "cpu_linalg_include_guard",
@@ -76,5 +89,10 @@ __all__ = [
     "emit_scalar_cpp_statement",
     "emit_small_cpu_source",
     "eval_program_selfhosted",
+    "fit_certified_hermite_1d_table_selfhosted",
+    "fit_certified_rational_1d_selfhosted",
+    "fit_hermite_cubic_table_selfhosted",
+    "fit_hermite_quintic_table_selfhosted",
     "pack_cpu_resident_dynamic_bundle",
+    "tabulate_radial_mlp_program_selfhosted",
 ]

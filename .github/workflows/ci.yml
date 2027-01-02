@@ -68,6 +68,62 @@ jobs:
           python tools/check_wheel_jit_assets.py
           python tools/check_compiler_boundaries.py
 
+      - name: Verify zero-NumPy install, codegen, and self-hosted runtime
+        run: |
+          uv venv /tmp/gc-zero-numpy-venv --python 3.13
+          uv pip install --python /tmp/gc-zero-numpy-venv/bin/python -e .
+          /tmp/gc-zero-numpy-venv/bin/python - <<'PYEOF'
+          import importlib.util
+          assert importlib.util.find_spec("numpy") is None, "numpy must not be installed in core package"
+          from generative_compiler.ad import transpose_program
+          from generative_compiler.backends import DynamicProgram, compile_dynamic_program
+          from generative_compiler.backends.cpu import (
+              HostTensor,
+              eval_program_selfhosted,
+              tabulate_radial_mlp_program_selfhosted,
+          )
+          from generative_compiler.backends.fft_codegen import compile_native_fft
+          from generative_compiler.ir import Index, IndexSpace, Program, TensorSpec, exp, input_tensor, multiply, reduce_sum, tanh
+          from generative_compiler.opt import optimize
+
+          i = Index("i", IndexSpace("N", "batch", 4))
+          w = Index("w", IndexSpace("W", "matrix", 2))
+          x = input_tensor("x", TensorSpec((i,), "float64", role="input", differentiable=True))
+          s = reduce_sum(multiply(x, x), (0,))
+          bwd = transpose_program(optimize(Program({"s": s})), ("s",)).program
+          res = eval_program_selfhosted(bwd, {"x": [1.0, 2.0, 3.0, 4.0], "bar_s": 1.0})
+          assert [round(v, 10) for v in res["bar_x"].flat()] == [2.0, 4.0, 6.0, 8.0]
+
+          # Zero-NumPy dynamic AOT codegen across CPU / CUDA / WebGPU
+          dp = DynamicProgram(bwd, dynamic_axes={"x": {0: "N"}}, symbol_order=("N",))
+          assert len(compile_dynamic_program(dp, backend="cpu").cpp_source) > 100
+          assert len(compile_dynamic_program(dp, backend="cuda").cuda_source) > 100
+          assert len(compile_dynamic_program(dp, backend="webgpu").wgsl_source) > 100
+
+          # Zero-NumPy native CPU FFT
+          fft = compile_native_fft((4,), backend="cpu", dtype="complex128")
+          fft_out = fft.run_host_tensor(HostTensor.from_list([1 + 0j, 0j, 0j, 0j], dtype="complex128"))
+          assert all(abs(v - (1 + 0j)) < 1e-12 for v in fft_out.flat())
+
+          # Zero-NumPy self-hosted DP-compress radial MLP tabulation
+          r_in = input_tensor("r", TensorSpec((i,), "float64", role="input"))
+          wt = input_tensor("w", TensorSpec((w,), "float64", role="input"))
+          from generative_compiler.ir import einsum
+          feat = tanh(exp(einsum("i,w->iw", r_in, wt)))
+          tab = tabulate_radial_mlp_program_selfhosted(
+              Program({"y": feat}),
+              radial_input="r",
+              target_output="y",
+              x_min=0.0,
+              x_max=1.0,
+              n_intervals=16,
+              weight_feeds={"w": [0.5, -0.75]},
+              max_value_tol=1e-4,
+          )
+          assert tab.coeffs.shape == (16, 2, 4)
+          print("Zero-NumPy core install, codegen, FFT, AD, and DP-compress tabulation: ALL OK!")
+          PYEOF
+
   lint-and-test:
     runs-on: ubuntu-latest
     strategy:

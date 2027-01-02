@@ -329,6 +329,20 @@ def _check_numpy_free_aot_codegen() -> list[str]:
         "with tempfile.TemporaryDirectory() as td:\n"
         "    art = export_program(dp, td, target=('wasm', 'webgpu'), emit_only=True)\n"
         "    assert art.cpp_path and art.cpp_path.is_file() and art.webgpu_wgsl_path and art.webgpu_wgsl_path.is_file()\n"
+        "from generative_compiler.backends.cpu import (\n"
+        "    HostTensor,\n"
+        "    fit_hermite_cubic_table_selfhosted,\n"
+        "    fit_hermite_quintic_table_selfhosted,\n"
+        ")\n"
+        "from generative_compiler.backends.fft_codegen import CPU_FFT_SOURCE_HEADER, CUDA_CUFFT_SOURCE\n"
+        "from generative_compiler.common.weight_packing import pack_weight_tensor_bytes\n"
+        "assert 'scale_complex_kernel_f64' in CUDA_CUFFT_SOURCE and len(CPU_FFT_SOURCE_HEADER) > 100\n"
+        "ht_w = HostTensor.from_list([1.0, 2.5, -0.5], dtype='float32')\n"
+        "raw_f16 = pack_weight_tensor_bytes(ht_w, name='w', dtype='float32', expected_shape=(3,), storage_dtype='float16', expected_nbytes=6)\n"
+        "assert len(raw_f16) == 6\n"
+        "c3 = fit_hermite_cubic_table_selfhosted([[0.0], [1.0]], [[0.0], [3.0]], 1.0)\n"
+        "c5 = fit_hermite_quintic_table_selfhosted([[0.0], [1.0]], [[0.0], [5.0]], [[0.0], [20.0]], 1.0)\n"
+        "assert c3.shape == (1, 1, 4) and c5.shape == (1, 1, 6)\n"
     )
     env = os.environ.copy()
     existing_pythonpath = env.get("PYTHONPATH")
