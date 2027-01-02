@@ -2653,6 +2653,8 @@ def _canonicalize_view(node: Node) -> Node:
 
 def _tensor_effect(node: Node) -> EffectKind:
     """Map validated TensorIR primitives onto the shared effect contract."""
+    if node.op == "external_call":
+        return EffectKind.OPAQUE
     return (
         EffectKind.PURE
         if node.op in PRIMITIVES or node.op in {"input", "constant"}
@@ -3334,10 +3336,9 @@ def fold_static_weight_subgraphs(
             if nd.attrs["name"] in weight_names and not nd.spec.differentiable:
                 static_nodes.add(nd)
                 has_weight_ancestor.add(nd)
-        elif nd.op == "broadcast":
-            # Never fold broadcast into a static weight: downstream dynamic
-            # shape propagation may upgrade a broadcast-created axis to a
-            # runtime symbolic extent.
+        elif nd.op in ("broadcast", "external_call"):
+            # Never fold broadcast (dynamic shape propagation may upgrade a
+            # broadcast-created axis) or opaque external_call nodes at compile time.
             continue
         elif nd.op in ("gather", "indexed_gather") and (
             (positions := nd.attrs.get("positions", ()))

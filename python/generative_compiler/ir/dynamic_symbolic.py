@@ -36,6 +36,7 @@ _PTR_OPERAND_OPS = frozenset(
         "prng_normal",
         "conv_nd",
         "conv_nd_transpose",
+        "external_call",
     )
 )
 
@@ -861,6 +862,65 @@ def propagate_symbolic_shapes(
             s = b_s
         elif node.op in ("prng_uniform", "prng_normal"):
             s = tuple(SymDim(None, d) for d in shape)
+        elif node.op == "external_call":
+            out_sym_attr = a.get("output_sym_shape")
+            if out_sym_attr is not None:
+                dims_ext: list[SymDim] = []
+                for ax, (sym_nm, fac) in enumerate(out_sym_attr):
+                    d_ext = SymDim(sym_nm, int(fac))
+                    if d_ext.sym is not None:
+                        if d_ext.sym not in symbol_set:
+                            raise ValueError(
+                                f"step {i} (external_call): unknown symbol "
+                                f"{d_ext.sym!r} not in symbol_order"
+                            )
+                        if d_ext.sym not in trace_extents:
+                            if shape[ax] % d_ext.factor != 0:
+                                raise ValueError(
+                                    f"step {i} (external_call) axis {ax} extent "
+                                    f"{shape[ax]} is not divisible by factor {d_ext.factor}"
+                                )
+                            trace_extents[d_ext.sym] = shape[ax] // d_ext.factor
+                    dims_ext.append(d_ext)
+                s = tuple(dims_ext)
+            else:
+                exact_match = next(
+                    (
+                        sym_shapes[ch]
+                        for ch in args
+                        if plan.steps[ch].node.spec.indices == node.spec.indices
+                    ),
+                    None,
+                )
+                if exact_match is not None:
+                    s = exact_match
+                else:
+                    dims_inferred: list[SymDim] = []
+                    for ax, dim_len in enumerate(shape):
+                        out_dom = node.spec.indices[ax].domain
+                        dom_cands = {
+                            sym_shapes[ch][in_ax]
+                            for ch in args
+                            for in_ax, in_ix in enumerate(
+                                plan.steps[ch].node.spec.indices
+                            )
+                            if in_ix.domain == out_dom
+                        }
+                        if len(dom_cands) == 1:
+                            dims_inferred.append(next(iter(dom_cands)))
+                            continue
+                        pos_dyn_cands = {
+                            sym_shapes[ch][ax]
+                            for ch in args
+                            if ax < len(sym_shapes[ch])
+                            and not sym_shapes[ch][ax].is_static
+                            and sym_shapes[ch][ax].concrete(trace_extents) == dim_len
+                        }
+                        if len(pos_dyn_cands) == 1:
+                            dims_inferred.append(next(iter(pos_dyn_cands)))
+                        else:
+                            dims_inferred.append(SymDim(None, dim_len))
+                    s = tuple(dims_inferred)
         elif node.op in ("conv_nd", "conv_nd_transpose"):
             x_s = sym_shapes[args[0]]
             w_s = sym_shapes[args[1]]

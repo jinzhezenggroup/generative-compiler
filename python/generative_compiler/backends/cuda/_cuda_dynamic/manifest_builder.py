@@ -122,6 +122,7 @@ class ManifestBuildContext:
     uses_simt_fp32_grouped_gemm: typing.Any
     weight_entries: typing.Any
     weight_storage_dtype: typing.Any
+    ext_symbols: typing.Any = ()
 
 
 def assemble_cuda_source_and_manifest(
@@ -605,6 +606,7 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         topo_eval_stmts=topo_eval_stmts,
         final_eval_stmts=final_eval_stmts,
         extra_cuda=extra_cuda,
+        ext_symbols=ctx.ext_symbols,
     )
 
     auto_csr_active = bool(
@@ -837,6 +839,7 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         ),
         "uses_cusolver": uses_cusolver,
         "uses_conv_gemm": uses_conv_gemm,
+        "external_call_symbols": list(ctx.ext_symbols),
         "dynamic_inputs": dynamic_inputs,
         "outputs": outputs_meta,
         "weights_bin": {

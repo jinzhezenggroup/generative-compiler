@@ -1,6 +1,7 @@
 """Modular per-step CUDA emitters extracted from ``step_emit.py``."""
 
 from .batched_gemm_emit import try_emit_batched_gemm
+from .external_call_emit import try_emit_external_call_step
 from .fused_anchors import try_emit_fused_anchor
 from .gemm_emit import try_emit_gemm_step
 from .generic_fallback_emit import emit_generic_fallback_step
@@ -15,6 +16,7 @@ __all__ = [
     "StepEmitState",
     "emit_generic_fallback_step",
     "try_emit_batched_gemm",
+    "try_emit_external_call_step",
     "try_emit_fused_anchor",
     "try_emit_gemm_step",
     "try_emit_linalg_or_conv_step",

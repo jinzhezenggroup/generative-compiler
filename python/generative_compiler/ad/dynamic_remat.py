@@ -671,6 +671,8 @@ def _remat_op_flops(
 ) -> int | None:
     """Return per-unit FLOPs for a pure ``big_sym``-independent op, or None if ineligible."""
     op = nd.op
+    if op == "external_call":
+        return None
     if op in _TRIVIAL_VIEW_OPS:
         return 0
     out_prod = _sym_product(sym_shapes[step_idx])
@@ -833,10 +835,13 @@ def _compute_phases(
                     if (
                         (step_sym[ch] != big_sym and has_e_anc[ch])
                         or (gemm_barrier_macs > 0 and is_gemm_barrier[ch])
+                        or nodes[ch][0].op == "external_call"
                     )
                     else 0
                 )
                 p = max(p, cp)
+            if nd.op == "external_call":
+                p += 1
             e_phase[i] = p
             sub_key[i] = 0
         else:

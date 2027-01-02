@@ -64,6 +64,7 @@ from ..ir.ir import (
     erfc,
     exp,
     expm1,
+    external_call,
     fft,
     gather,
     grouped_einsum,
@@ -782,6 +783,12 @@ def _jvp_graph(node: Node, operand_tangents: typing.Any) -> Node | None:
         return _batched_matmul(node, multiply(f_mat, vt_da_v))
     if node.op in ("prng_uniform", "prng_normal"):
         return None
+    if node.op == "external_call":
+        if not any(t is not None for t in operand_tangents):
+            return None
+        raise ValueError(
+            f"external_call {node.attrs['symbol']!r} does not define a forward-mode JVP rule"
+        )
     if node.op == "conv_nd":
         dx, dw = operand_tangents
         if dx is None and dw is None:
@@ -1477,6 +1484,39 @@ def _vjp_graph(
         return [_sym_last2(g)]
     if node.op in ("prng_uniform", "prng_normal"):
         return [None]
+    if node.op == "external_call":
+        a = node.attrs
+        vjp_sym = a.get("vjp_symbol")
+        vjp_idxs = a.get("vjp_input_indices")
+        if vjp_idxs is None:
+            vjp_idxs = tuple(i for i, is_act in enumerate(active) if is_act)
+        active_vjp = [idx for idx in vjp_idxs if active[idx]]
+        if not active_vjp:
+            return [None] * len(node.inputs)
+        if vjp_sym is None:
+            raise ValueError(
+                f"external_call {a['symbol']!r} cannot be differentiated without vjp_symbol"
+            )
+        opaque = bytes.fromhex(a["opaque_hex"])
+        out_grads: list[Node | None] = [None] * len(node.inputs)
+        for pos, idx in enumerate(vjp_idxs):
+            if not active[idx]:
+                continue
+            if isinstance(vjp_sym, tuple):
+                sym_for_idx = vjp_sym[pos]
+            elif len(vjp_idxs) == 1:
+                sym_for_idx = vjp_sym
+            else:
+                sym_for_idx = f"{vjp_sym}_arg{idx}"
+            inp = node.inputs[idx]
+            out_grads[idx] = external_call(
+                sym_for_idx,
+                (*node.inputs, bar),
+                output_indices=inp.spec.indices,
+                output_dtype=inp.spec.dtype,
+                opaque=opaque,
+            )
+        return out_grads
     if node.op == "conv_nd":
         x_nd, w_nd = node.inputs
         strides = node.attrs["strides"]
@@ -2113,6 +2153,19 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
             node.spec.indices,
             dtype=node.spec.dtype,
             counter=int(node.attrs["counter"]),
+        )
+    if node.op == "external_call":
+        a = node.attrs
+        return external_call(
+            a["symbol"],
+            inputs,
+            output_indices=node.spec.indices,
+            output_dtype=node.spec.dtype,
+            output_sym_shape=a.get("output_sym_shape"),
+            opaque=bytes.fromhex(a["opaque_hex"]),
+            vjp_symbol=a.get("vjp_symbol"),
+            vjp_input_indices=a.get("vjp_input_indices"),
+            name=a.get("name"),
         )
     if node.op == "conv_nd":
         return conv_nd(

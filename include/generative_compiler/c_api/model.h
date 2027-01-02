@@ -107,6 +107,21 @@ int gqc_model_run_device(void* ctx, size_t n_in, const size_t* in_slots, const v
                          const size_t* out_slots, void* const* out_ptrs, const size_t* out_bytes,
                          const int* out_is_device, void* cuda_stream, int sync);
 
+/** Callback signature for CPU ``external_call`` FFI functions. */
+typedef int (*gqc_ext_cpu_fn)(int n_in, const void* const* in_ptrs, const size_t* in_nbytes,
+                              int n_out, void* const* out_ptrs, const size_t* out_nbytes,
+                              int n_syms, const int64_t* sym_extents, const uint8_t* opaque,
+                              size_t opaque_len);
+
+/** Callback signature for CUDA ``external_call`` FFI functions. */
+typedef int (*gqc_ext_cuda_fn)(int n_in, const void* const* in_ptrs, const size_t* in_nbytes,
+                               int n_out, void* const* out_ptrs, const size_t* out_nbytes,
+                               int n_syms, const int64_t* sym_extents, const uint8_t* opaque,
+                               size_t opaque_len, void* cuda_stream);
+
+/** Register a native callback pointer for an ``external_call`` symbol. Returns 0 on success. */
+int gqc_model_register_external_fn(void* ctx, const char* symbol, void* fn_ptr);
+
 /* Function-pointer typedefs for clean dlopen/dlsym consumers. */
 typedef void* (*gqc_model_create_fn)(void);
 typedef void (*gqc_model_destroy_fn)(void*);
@@ -127,6 +142,7 @@ typedef int (*gqc_model_run_bound_fn)(void*, size_t, const size_t*, const void* 
 typedef int (*gqc_model_run_device_fn)(void*, size_t, const size_t*, const void* const*,
                                        const size_t*, const int*, size_t, const size_t*,
                                        void* const*, const size_t*, const int*, void*, int);
+typedef int (*gqc_model_register_external_fn_fn)(void*, const char*, void*);
 
 /* Canonical generative-compiler function-pointer aliases. */
 typedef gqc_model_create_fn gc_model_create_fn;
@@ -144,6 +160,7 @@ typedef gqc_model_last_error_fn gc_model_last_error_fn;
 typedef gqc_model_run_fn gc_model_run_fn;
 typedef gqc_model_run_bound_fn gc_model_run_bound_fn;
 typedef gqc_model_run_device_fn gc_model_run_device_fn;
+typedef gqc_model_register_external_fn_fn gc_model_register_external_fn_fn;
 
 #ifdef __cplusplus
 }  // extern "C"

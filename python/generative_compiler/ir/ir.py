@@ -7,6 +7,7 @@ Exact factors remain integer numerator/denominator pairs until interpretation.
 
 from __future__ import annotations
 
+import threading
 import typing
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -14,7 +15,7 @@ from itertools import pairwise
 from math import isfinite
 from struct import pack, unpack
 
-from .types import Index, TensorSpec
+from .types import Index, IndexSpace, TensorSpec
 
 
 def rational(value: typing.Any) -> tuple[int, int]:
@@ -288,6 +289,46 @@ PRIMITIVES["complex_compose"] = PrimitiveContract(
     "two real floating operands of identical domain/precision -> complex tensor",
     "fresh complex tensor re + i * im",
 )
+PRIMITIVES["external_call"] = PrimitiveContract(
+    "selected real operands (vjp_input_indices) when vjp_symbol is set; opaque FFI kernel invocation",
+    "direct buffer invocation with zero-copy arena pointers; custom reverse-mode VJP via vjp_symbol",
+)
+
+_EXTERNAL_CALL_LOCK = threading.Lock()
+_EXTERNAL_CALL_INTERPRETERS: dict[str, typing.Callable[..., typing.Any]] = {}
+
+
+def register_external_call_interpreter(
+    symbol: str,
+    fn: typing.Callable[..., typing.Any],
+) -> None:
+    """Register a Python reference callback for an ``external_call`` symbol.
+
+    The callback is invoked by :func:`generative_compiler.ir.execute` as
+    ``fn(inputs, opaque)`` (or with keyword/positional ``output_shape`` and
+    ``output_dtype`` when declared in ``fn``'s signature), where ``inputs`` is a
+    tuple of read-only NumPy arrays and ``opaque`` is ``bytes``.
+    """
+    if not isinstance(symbol, str) or not symbol or "\x00" in symbol:
+        raise ValueError("external_call symbol must be a non-empty string without NUL")
+    if not callable(fn):
+        raise TypeError("external_call interpreter callback must be callable")
+    with _EXTERNAL_CALL_LOCK:
+        _EXTERNAL_CALL_INTERPRETERS[symbol] = fn
+
+
+def unregister_external_call_interpreter(symbol: str) -> None:
+    """Remove a previously registered Python reference callback if present."""
+    with _EXTERNAL_CALL_LOCK:
+        _EXTERNAL_CALL_INTERPRETERS.pop(symbol, None)
+
+
+def get_external_call_interpreter(
+    symbol: str,
+) -> typing.Callable[..., typing.Any] | None:
+    """Return the registered Python reference callback for ``symbol``, or ``None``."""
+    with _EXTERNAL_CALL_LOCK:
+        return _EXTERNAL_CALL_INTERPRETERS.get(symbol)
 
 
 def _common(inputs: tuple[Node, ...], *, allow_int64: bool = False) -> TensorSpec:
@@ -617,6 +658,106 @@ def _infer(
             representation=declared.representation,
             role="intermediate",
             differentiable=False,
+        )
+    if op == "external_call":
+        sym = a.get("symbol")
+        if not isinstance(sym, str) or not sym or "\x00" in sym:
+            raise ValueError(
+                "external_call symbol must be a non-empty string without NUL"
+            )
+        opaque_hex = a.get("opaque_hex")
+        if not isinstance(opaque_hex, str):
+            raise ValueError("external_call opaque_hex must be a string")
+        try:
+            bytes.fromhex(opaque_hex)
+        except ValueError as exc:
+            raise ValueError("external_call opaque_hex must be valid hex") from exc
+        if declared is None:
+            raise ValueError("external_call requires an explicit output TensorSpec")
+        if declared.symmetries:
+            raise ValueError("external_call output must be symmetry-free")
+        out_sym_sh = a.get("output_sym_shape")
+        if out_sym_sh is not None:
+            if not isinstance(out_sym_sh, tuple) or len(out_sym_sh) != len(
+                declared.indices
+            ):
+                raise ValueError(
+                    "external_call output_sym_shape length must match output rank"
+                )
+            for entry in out_sym_sh:
+                if (
+                    not isinstance(entry, tuple)
+                    or len(entry) != 2
+                    or (
+                        entry[0] is not None
+                        and (not isinstance(entry[0], str) or not entry[0])
+                    )
+                    or type(entry[1]) is not int
+                    or entry[1] < 0
+                    or (entry[0] is not None and entry[1] == 0)
+                ):
+                    raise ValueError(
+                        "external_call output_sym_shape entries must be (sym_or_none, factor)"
+                    )
+        vjp_sym = a.get("vjp_symbol")
+        if vjp_sym is not None:
+            if isinstance(vjp_sym, str):
+                if not vjp_sym or "\x00" in vjp_sym:
+                    raise ValueError(
+                        "external_call vjp_symbol must be a non-empty string without NUL"
+                    )
+            elif isinstance(vjp_sym, tuple) and vjp_sym:
+                for item in vjp_sym:
+                    if not isinstance(item, str) or not item or "\x00" in item:
+                        raise ValueError(
+                            "external_call vjp_symbol entries must be non-empty strings without NUL"
+                        )
+            else:
+                raise ValueError(
+                    "external_call vjp_symbol must be a non-empty string or tuple of strings"
+                )
+        vjp_idxs = a.get("vjp_input_indices")
+        if vjp_idxs is not None:
+            if not isinstance(vjp_idxs, tuple) or any(
+                type(idx) is not int or not 0 <= idx < len(inputs) for idx in vjp_idxs
+            ):
+                raise ValueError(
+                    "external_call vjp_input_indices must be valid input indices"
+                )
+            if len(set(vjp_idxs)) != len(vjp_idxs):
+                raise ValueError("external_call vjp_input_indices must be unique")
+            if isinstance(vjp_sym, tuple) and len(vjp_sym) != len(vjp_idxs):
+                raise ValueError(
+                    "external_call vjp_symbol tuple length must match vjp_input_indices"
+                )
+        elif isinstance(vjp_sym, tuple):
+            raise ValueError(
+                "external_call tuple vjp_symbol requires explicit vjp_input_indices"
+            )
+        label = a.get("name")
+        if label is not None and (not isinstance(label, str) or not label):
+            raise ValueError("external_call name must be a non-empty string")
+        is_float_out = declared.dtype in (
+            "float32",
+            "float64",
+            "complex64",
+            "complex128",
+        )
+        if vjp_sym is not None and is_float_out:
+            eff_vjp_idxs = (
+                vjp_idxs
+                if vjp_idxs is not None
+                else tuple(i for i, inp in enumerate(inputs) if inp.spec.differentiable)
+            )
+            diff = any(inputs[i].spec.differentiable for i in eff_vjp_idxs)
+        else:
+            diff = False
+        return TensorSpec(
+            declared.indices,
+            dtype=declared.dtype,
+            representation=declared.representation,
+            role="intermediate",
+            differentiable=diff,
         )
     if op == "conv_nd":
         if len(inputs) != 2:
@@ -1456,6 +1597,7 @@ _ATTRS = {
     "eigh_vectors": set(),
     "prng_uniform": {"counter"},
     "prng_normal": {"counter"},
+    "external_call": {"symbol", "opaque_hex"},
     "conv_nd": {"strides", "padding", "dilations"},
     "conv_nd_transpose": {"output_spatial", "strides", "padding", "dilations"},
     "stop_gradient": set(),
@@ -1469,6 +1611,7 @@ _ATTRS = {
 
 _OPTIONAL_ATTRS = {
     "constant": {"structure"},
+    "external_call": {"output_sym_shape", "vjp_symbol", "vjp_input_indices", "name"},
 }
 
 
@@ -2434,3 +2577,148 @@ def uniform_constant_raw(node: Node) -> tuple[bool, typing.Any]:
 def is_uniform_constant(node: Node) -> bool:
     """Return True when ``node`` is a scalar or uniform constant tensor."""
     return uniform_constant_raw(node)[0]
+
+
+def _normalize_ext_sym_dim(spec: typing.Any) -> tuple[str | None, int]:
+    """Normalize an ``external_call`` symbolic axis spec to ``(sym_or_none, factor)``."""
+    if type(spec) is int:
+        if spec < 0:
+            raise ValueError(f"static axis extent must be non-negative, got {spec}")
+        return (None, spec)
+    if isinstance(spec, str):
+        s = spec.strip()
+        if "*" in s:
+            lhs, rhs = s.split("*", 1)
+            lhs_s, rhs_s = lhs.strip(), rhs.strip()
+            if lhs_s.isdigit():
+                fac = int(lhs_s)
+                sym = rhs_s
+            elif rhs_s.isdigit():
+                fac = int(rhs_s)
+                sym = lhs_s
+            else:
+                raise ValueError(f"invalid symbolic axis expression: {spec!r}")
+            if not sym or fac <= 0:
+                raise ValueError(f"invalid symbolic axis expression: {spec!r}")
+            return (sym, fac)
+        if not s:
+            raise ValueError("symbolic axis name must be non-empty")
+        return (s, 1)
+    if isinstance(spec, (tuple, list)):
+        if len(spec) != 2:
+            raise ValueError(f"invalid symbolic axis tuple: {spec!r}")
+        sym, fac = spec[0], spec[1]
+        if (sym is not None and not isinstance(sym, str)) or type(fac) is not int:
+            raise ValueError(f"invalid symbolic axis tuple: {spec!r}")
+        if fac < 0 or (sym is not None and (not sym or fac == 0)):
+            raise ValueError(f"invalid symbolic axis tuple: {spec!r}")
+        return (sym, fac)
+    if hasattr(spec, "sym") and hasattr(spec, "factor"):
+        sym = spec.sym
+        fac = spec.factor
+        if (sym is not None and not isinstance(sym, str)) or type(fac) is not int:
+            raise ValueError(f"invalid SymDim axis spec: {spec!r}")
+        return (sym, fac)
+    raise ValueError(f"unsupported output_sym_shape entry: {spec!r}")
+
+
+def external_call(
+    symbol: str,
+    inputs: typing.Sequence[Node],
+    *,
+    output_shape: typing.Sequence[int] | None = None,
+    output_dtype: str = "float32",
+    output_indices: typing.Sequence[Index] | None = None,
+    output_sym_shape: typing.Sequence[typing.Any] | None = None,
+    opaque: bytes = b"",
+    vjp_symbol: str | typing.Sequence[str] | None = None,
+    vjp_input_indices: typing.Sequence[int] | None = None,
+    name: str | None = None,
+) -> Node:
+    """Invoke an opaque external C/CUDA kernel directly inside the compiled arena.
+
+    The kernel receives direct zero-copy arena pointers matching the
+    ``gqc_ext_cpu_fn`` / ``gqc_ext_cuda_fn`` C ABI and is registered at runtime
+    via ``model_register_external_fn`` / ``jit_register_external_fn`` (or
+    :func:`register_external_call_interpreter` for the Python interpreter).
+
+    Parameters
+    ----------
+    symbol:
+        Registered symbol identifier resolved at runtime.
+    inputs:
+        Sequence of input SSA nodes whose materialized buffers are passed in
+        order as ``in_ptrs[0..n_in-1]``.
+    output_shape:
+        Concrete trace-time output shape tuple (required unless
+        ``output_indices`` is supplied).
+    output_dtype:
+        Element dtype of the output tensor (default ``"float32"``).
+    output_indices:
+        Optional explicit :class:`Index` tuple preserving domain identity for
+        downstream symbolic shape propagation (e.g., AD cotangents).
+    output_sym_shape:
+        Optional explicit symbolic output shape sequence (entries may be static
+        ``int``, symbol ``str`` such as ``"N"`` or ``"2*N"``, ``(sym, factor)``,
+        or ``SymDim``). When omitted, dynamic symbols are inferred from matching
+        input domains/axes where unambiguous.
+    opaque:
+        Arbitrary static byte payload forwarded verbatim as ``(opaque, opaque_len)``.
+    vjp_symbol:
+        Optional symbol name (or tuple of symbol names matching
+        ``vjp_input_indices``) invoked by reverse-mode AD with
+        ``(*primals, cotangent)``.
+    vjp_input_indices:
+        Optional tuple of 0-based input indices differentiable via ``vjp_symbol``.
+        Defaults to all differentiable inputs when ``vjp_symbol`` is a single string.
+    name:
+        Optional human-readable label recorded on the IR node.
+    """
+    if not isinstance(opaque, (bytes, bytearray, memoryview)):
+        raise TypeError("external_call opaque payload must be bytes-like")
+    opaque_bytes = bytes(opaque)
+    in_nodes = tuple(inputs)
+    if output_indices is not None:
+        idx_tuple = tuple(output_indices)
+        if output_shape is not None and tuple(int(d) for d in output_shape) != tuple(
+            ix.extent for ix in idx_tuple
+        ):
+            raise ValueError(
+                "external_call output_shape disagrees with explicit output_indices"
+            )
+    else:
+        if output_shape is None:
+            raise ValueError(
+                "external_call requires output_shape or explicit output_indices"
+            )
+        idx_tuple = tuple(
+            Index(f"d{ax}", IndexSpace(f"ext_d{ax}_{int(dim)}", "batch", int(dim)))
+            for ax, dim in enumerate(output_shape)
+        )
+
+    attrs: dict[str, typing.Any] = {
+        "symbol": symbol,
+        "opaque_hex": opaque_bytes.hex(),
+    }
+    if output_sym_shape is not None:
+        attrs["output_sym_shape"] = tuple(
+            _normalize_ext_sym_dim(entry) for entry in output_sym_shape
+        )
+    if vjp_symbol is not None:
+        if isinstance(vjp_symbol, str):
+            attrs["vjp_symbol"] = vjp_symbol
+        else:
+            attrs["vjp_symbol"] = tuple(vjp_symbol)
+    if vjp_input_indices is not None:
+        attrs["vjp_input_indices"] = tuple(int(i) for i in vjp_input_indices)
+    if name is not None:
+        attrs["name"] = name
+
+    declared = TensorSpec(
+        idx_tuple,
+        dtype=output_dtype,
+        role="intermediate",
+        differentiable=False,
+    )
+    spec = _infer("external_call", in_nodes, attrs, declared)
+    return Node("external_call", in_nodes, spec, tuple(attrs.items()))
