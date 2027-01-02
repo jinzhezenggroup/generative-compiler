@@ -11,7 +11,7 @@ NumPy-free and backend-independent on import.
 
 from __future__ import annotations
 
-from ..tensor.complexity import (
+from .complexity import (
     ComplexityEntry,
     ComplexityMonomial,
     ComplexityReport,
@@ -20,14 +20,14 @@ from ..tensor.complexity import (
     node_complexity,
     reassociate_einsums,
 )
-from ..tensor.materialization import (
+from .materialization import (
     MaterializationDecision,
     MaterializationFootprint,
     MaterializationPlan,
     materialization_footprint,
     plan_materializations,
 )
-from ..tensor.optimize import (
+from .optimize import (
     canonicalize_rational_powers,
     fold_static_weight_subgraphs,
     optimize,
@@ -35,7 +35,7 @@ from ..tensor.optimize import (
     prune_ad_zero_branches,
     rewrite,
 )
-from ..tensor.precision import (
+from .precision import (
     PrecisionSchedule,
     ValuePrecision,
     check_homogeneous_strict_precision,

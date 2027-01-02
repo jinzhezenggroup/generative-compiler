@@ -13,6 +13,23 @@ from collections import Counter
 from dataclasses import dataclass
 from itertools import pairwise
 
+from ..ir._index_tables import (
+    index_table_length,
+    index_table_values,
+    scatter_add_inverted_table,
+)
+
+__all__ = [
+    "BATCH_SCHEDULE_SCHEMA",
+    "RAGGED_OPS",
+    "BatchScheduleIR",
+    "RaggedStepSchedule",
+    "analyze_batch_schedule",
+    "index_table_length",
+    "index_table_values",
+    "scatter_add_inverted_table",
+]
+
 BATCH_SCHEDULE_SCHEMA = 1
 RAGGED_OPS = frozenset(("indexed_gather", "scatter_add", "segment_sum"))
 
@@ -95,55 +112,6 @@ def _degree_histogram(degrees: typing.Iterable[int]) -> tuple[tuple[int, int], .
     for degree in degrees:
         histogram[degree] = histogram.get(degree, 0) + 1
     return tuple(sorted(histogram.items()))
-
-
-def scatter_add_inverted_table(node: typing.Any) -> tuple[int, ...]:
-    """Compile a scatter map into offsets+members while preserving source order."""
-
-    if node.op != "scatter_add":
-        raise ValueError("inverted scatter table requires scatter_add")
-    axis = node.attrs["axis"]
-    positions = tuple(node.attrs["positions"])
-    target_extent = node.spec.shape[axis]
-    if not positions:
-        return ()
-    buckets: list[list[int]] = [[] for _ in range(target_extent)]
-    for source, target in enumerate(positions):
-        buckets[target].append(source)
-    offsets = [0]
-    members: list[int] = []
-    for bucket in buckets:
-        members.extend(bucket)
-        offsets.append(len(members))
-    return tuple(offsets + members)
-
-
-def index_table_length(node: typing.Any) -> int | None:
-    """Count topology bytes without materializing a host-side target map."""
-    if node.op in ("gather", "indexed_gather"):
-        return len(node.attrs["positions"])
-    if node.op == "segment_sum":
-        return len(node.attrs["offsets"])
-    if node.op == "scatter_add":
-        count = len(node.attrs["positions"])
-        return node.spec.shape[node.attrs["axis"]] + 1 + count if count else 0
-    if node.op == "sampled_contract":
-        return 2 * len(node.attrs["row_indices"])
-    return None
-
-
-def index_table_values(node: typing.Any) -> tuple[int, ...]:
-    """Return the exact static integer payload copied for one indexed primitive."""
-
-    if node.op in ("gather", "indexed_gather"):
-        return tuple(node.attrs["positions"])
-    if node.op == "scatter_add":
-        return scatter_add_inverted_table(node)
-    if node.op == "segment_sum":
-        return tuple(node.attrs["offsets"])
-    if node.op == "sampled_contract":
-        return tuple(node.attrs["row_indices"]) + tuple(node.attrs["col_indices"])
-    raise ValueError(f"primitive has no static index table: {node.op}")
 
 
 def _ragged_step(step_index: int, node: typing.Any) -> RaggedStepSchedule:

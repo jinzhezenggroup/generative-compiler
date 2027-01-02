@@ -34,11 +34,11 @@ from generative_compiler.common.storage import (
     analyze_storage,
 )
 
+from ..ir._index_tables import _index_table_values, strides
 from .batch_schedule import (
     BatchScheduleIR,
     analyze_batch_schedule,
     index_table_length,
-    index_table_values,
 )
 from .cuda_dtype import program_precision, scalar_type
 from .cuda_gemm import (
@@ -107,11 +107,6 @@ def _materialized_layout(step: Step) -> DenseLayout:
     return step.layout
 
 
-def strides(shape: typing.Any) -> tuple[int, ...]:
-    """Element strides for the materialized logical C layout."""
-    return tuple(int(prod(shape[i + 1 :])) for i in range(len(shape)))
-
-
 def aligned(size: int) -> int:
     return checked_size(
         (size + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT, "aligned bytes"
@@ -121,19 +116,6 @@ def aligned(size: int) -> int:
 def _index_table_length(node: Node) -> int | None:
     """Compatibility boundary; the shared batch scheduler owns table layout."""
     return index_table_length(node)
-
-
-def _index_table_values(node: Node) -> tuple[int, ...] | None:
-    """Keep existing emitter/admission clients on the one shared table owner."""
-    if node.op not in (
-        "gather",
-        "indexed_gather",
-        "scatter_add",
-        "segment_sum",
-        "sampled_contract",
-    ):
-        return None
-    return index_table_values(node)
 
 
 def _logical_node_flops(node: Node) -> int:

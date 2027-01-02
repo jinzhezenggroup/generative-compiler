@@ -10,7 +10,7 @@ NumPy, backend, or framework imports on load.
 
 from __future__ import annotations
 
-from ..tensor.ad_program import (
+from .ad_program import (
     GENERATION_VERSION,
     JVPProgram,
     VJPProgram,
@@ -18,7 +18,7 @@ from ..tensor.ad_program import (
     linearize,
     transpose_program,
 )
-from ..tensor.dynamic_remat import rematerialize_long_lived_dynamic_steps
+from .dynamic_remat import rematerialize_long_lived_dynamic_steps
 
 __all__ = [
     "GENERATION_VERSION",
