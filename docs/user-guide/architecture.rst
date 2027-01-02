@@ -57,9 +57,9 @@ import for ahead-of-time compilation, and keeps domain libraries (such as
 
      <!-- Layer 4: low_ir -->
      <rect x="20" y="166" width="720" height="66" rx="8" class="gc-svg-node gc-svg-node-ok"/>
-     <text x="36" y="188" class="gc-svg-label">Layer 4 — Structured Low-Level Tile/Loop IR (generative_compiler.low_ir)</text>
-     <text x="36" y="206" class="gc-svg-sub">Immutable KernelFunc AST  →  Static Verifier (divergent barrier &amp; SMEM checks)  →  FMA / LICM / CSE / DCE</text>
-     <text x="36" y="222" class="gc-svg-sub">Multi-Target Emitters: emit_cuda_module()  ·  emit_cpp_module()  ·  emit_wgsl_module()</text>
+     <text x="36" y="188" class="gc-svg-label">Layer 4 — Structured Low-Level Tile/Loop IR &amp; Schedules (generative_compiler.low_ir)</text>
+     <text x="36" y="206" class="gc-svg-sub">TargetProfile + Cost Model + Parameterized AST Builders  →  Static Verifier  →  FMA / LICM / CSE / DCE</text>
+     <text x="36" y="222" class="gc-svg-sub">Production Bridge (use_low_ir=True): emit_cuda_module()  ·  emit_cpp_module()  ·  emit_wgsl_module()</text>
 
      <!-- Fan-out to Layer 5 Backends -->
      <line x1="108" y1="232" x2="108" y2="254" class="gc-svg-edge" marker-end="url(#gc-arch-arrow)"/>
@@ -76,8 +76,8 @@ import for ahead-of-time compilation, and keeps domain libraries (such as
 
      <rect x="204" y="256" width="174" height="84" rx="8" class="gc-svg-node gc-svg-node-accent"/>
      <text x="216" y="278" class="gc-svg-label">backends.cuda</text>
-     <text x="216" y="296" class="gc-svg-sub">DynamicFusionPipeline</text>
-     <text x="216" y="312" class="gc-svg-sub">10 _cuda_dynamic mods</text>
+     <text x="216" y="296" class="gc-svg-sub">Pass-driven FusionPipeline</text>
+     <text x="216" y="312" class="gc-svg-sub">step_emitters &amp; nodelocal</text>
      <text x="216" y="328" class="gc-svg-sub">cuBLAS / WMMA / Graphs</text>
 
      <rect x="388" y="256" width="174" height="84" rx="8" class="gc-svg-node gc-svg-node-neutral"/>
@@ -97,7 +97,7 @@ import for ahead-of-time compilation, and keeps domain libraries (such as
      <rect x="20" y="368" width="720" height="58" rx="8" class="gc-svg-kernel-frame"/>
      <text x="36" y="390" class="gc-svg-label">Layer 0 — Shared Zero-Dependency Infrastructure (generative_compiler.common)</text>
      <text x="36" y="408" class="gc-svg-sub">Target profiles  ·  Arena interval packing  ·  PassManager  ·  Provenance &amp; cache keys  ·  Zero upward imports</text>
-     <text x="380" y="446" text-anchor="middle" class="gc-svg-caption">All legacy generative_compiler.tensor.* module paths remain 100% object-identical for downstream compatibility.</text>
+     <text x="380" y="446" text-anchor="middle" class="gc-svg-caption">Canonical implementations live in ir/, ad/, opt/, low_ir/, and backends/; legacy tensor/*.py files are thin re-export shims.</text>
    </svg>
 
 Canonical Package Map
@@ -152,6 +152,21 @@ nodes (:class:`~generative_compiler.low_ir.ir.KernelFunc` and
   Fixed-point runner executing algebraic simplification & FMA contraction,
   loop-invariant code motion (LICM), block-scoped CSE, constant-branch folding,
   and unused-binding DCE.
+- **Parameterized Schedules & Cost Model**
+  (:mod:`generative_compiler.low_ir.schedule`):
+  :class:`~generative_compiler.low_ir.schedule.TargetProfile` hardware presets
+  (``cuda_sm80`` / ``sm89`` / ``sm90`` / ``sm120``, ``cpu_avx2`` / ``avx512``,
+  ``webgpu_default``), analytical occupancy & shared-memory cost selection
+  (:func:`~generative_compiler.low_ir.schedule.select_best_gemm_schedule`), and
+  pure-AST kernel builders
+  (:func:`~generative_compiler.low_ir.schedule.build_tiled_gemm_kernel`,
+  :func:`~generative_compiler.low_ir.schedule.build_dynk_gemm_kernel`,
+  :func:`~generative_compiler.low_ir.schedule.build_warp_reduction_kernel`).
+- **Production Dynamic Bridge**
+  (:func:`~generative_compiler.low_ir.dynamic_bridge.compile_dynamic_program_via_low_ir`):
+  Pass ``use_low_ir=True`` to ``compile_dynamic_program`` to lower dynamic
+  ``TensorIR`` programs through verified, optimized ``low_ir`` into drop-in
+  CPU, CUDA, and WebGPU bundles sharing the standard C ABI and ``weights.bin``.
 - **Multi-Target Emitters**:
   One verified ``LowIrModule`` emits CUDA C++
   (:func:`~generative_compiler.low_ir.emit_cuda.emit_cuda_module`),
@@ -202,23 +217,29 @@ The dynamic CUDA resident backend decomposes code generation into cohesive
 modules under ``generative_compiler.tensor._cuda_dynamic`` communicating
 through explicit typed dataclass contexts:
 
-- ``fusion_pipeline.py`` — Declarative
+- ``fusion_pipeline.py`` & ``pipeline_passes.py`` — Pass-driven
   :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.DynamicFusionPipeline`,
+  :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.FusionPassConfig`,
+  :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.FusionCostEstimate`,
   :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.RegionClaimTable`,
   and :class:`~generative_compiler.tensor._cuda_dynamic.fusion_pipeline.PassDecision`
-  tracking disjoint step ownership and recording a complete pass audit trail in
+  enforcing strict disjoint ownership across primary passes, supporting
+  per-pass disabling (``disabled_fusion_passes``) and pass bisection
+  (``max_fusion_passes``), and recording the full decision & cost trail in
   ``manifest["fusion_pipeline"]``.
-- ``nodelocal_segment.py`` & ``nodelocal_emit.py`` — Per-node region
-  segmentation, rematerialization splitting, inline MMA/SIMT absorption, and
-  vectorized ``float4`` / warp-cooperative SMEM kernel emission.
+- ``nodelocal_segment.py``, ``nodelocal_emit.py`` & ``nodelocal_emitters/`` —
+  Per-node region segmentation, rematerialization splitting, inline MMA/SIMT
+  absorption, and modular vectorized ``float4`` / warp-cooperative SMEM kernel
+  emission.
 - ``gemm_fusion_match.py``, ``dynk_prologue.py``, ``warp_matmul.py``, &
   ``dynk_gemm_templates.py`` — Concat/slice/interleaved GEMM fusion, dynamic-K
   operand prologues, warp-cooperative matmuls, and WMMA/SIMT CUDA kernel
   templates.
-- ``step_emit.py``, ``dag_chunk_emit.py``, & ``manifest_builder.py`` —
-  Topological plan-step emission, symbolic-axis DAG coalescing, L2 chunking,
-  receiver-band macro-tiling, multi-lane stream scheduling, and host/manifest
-  assembly.
+- ``step_emit.py`` & ``step_emitters/``, ``dag_chunk_emit.py``, &
+  ``manifest_builder.py`` — Modular op-family step emitters (GEMM, dynamic-K,
+  batched GEMM, scatter, reduction/einsum, linalg/conv, generic fallback),
+  symbolic-axis DAG coalescing, L2 chunking, receiver-band macro-tiling,
+  multi-lane stream scheduling, and host/manifest assembly.
 
 Automated Boundary Enforcement
 ------------------------------
