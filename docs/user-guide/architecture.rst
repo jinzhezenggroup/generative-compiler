@@ -57,9 +57,9 @@ import for ahead-of-time compilation, and keeps domain libraries (such as
 
      <!-- Layer 4: low_ir -->
      <rect x="20" y="166" width="720" height="66" rx="8" class="gc-svg-node gc-svg-node-ok"/>
-     <text x="36" y="188" class="gc-svg-label">Layer 4 — Structured Low-Level Tile/Loop IR &amp; Schedules (generative_compiler.low_ir)</text>
-     <text x="36" y="206" class="gc-svg-sub">TargetProfile + Cost Model + Parameterized AST Builders  →  Static Verifier  →  FMA / LICM / CSE / DCE</text>
-     <text x="36" y="222" class="gc-svg-sub">Production Bridge (use_low_ir=True): emit_cuda_module()  ·  emit_cpp_module()  ·  emit_wgsl_module()</text>
+     <text x="36" y="188" class="gc-svg-label">Layer 4 — Structured Low-Level Tile/Loop IR &amp; Pluggable Targets (generative_compiler.low_ir)</text>
+     <text x="36" y="206" class="gc-svg-sub">AST Builders + TileMMA  →  Static Verifier  →  FMA/LICM/CSE/DCE  →  Capability Legalizer (df64 / Sync / Tree)</text>
+     <text x="36" y="222" class="gc-svg-sub">TargetBackend Plugins: CUDA  ·  CPU C++17  ·  WebGPU WGSL  ·  AMD HIP  ·  Apple Metal  ·  Custom NPU</text>
 
      <!-- Fan-out to Layer 5 Backends -->
      <line x1="108" y1="232" x2="108" y2="254" class="gc-svg-edge" marker-end="url(#gc-arch-arrow)"/>
@@ -184,16 +184,52 @@ nodes (:class:`~generative_compiler.low_ir.ir.KernelFunc` and
   dynamic ``TensorIR`` programs through verified, optimized ``low_ir`` into
   drop-in CPU, CUDA, and WebGPU bundles sharing the standard C ABI and
   ``weights.bin``.
-- **Multi-Target Emitters**:
-  One verified ``LowIrModule`` emits CUDA C++
-  (:func:`~generative_compiler.low_ir.emit_cuda.emit_cuda_module`),
-  portable C++17 / OpenMP
-  (:func:`~generative_compiler.low_ir.emit_cpp.emit_cpp_module`),
-  or WebGPU WGSL compute shaders
-  (:func:`~generative_compiler.low_ir.emit_wgsl.emit_wgsl_module`).
+- **Multi-Target Pluggable Backends & Capability-Driven Legalization**
+  (:mod:`generative_compiler.low_ir.target_backend`,
+  :mod:`generative_compiler.low_ir.legalize`,
+  :mod:`generative_compiler.low_ir.mma`):
+  Every hardware architecture declares a :class:`~generative_compiler.low_ir.legalize.TargetCapabilities`
+  contract (FP64/FP16/BF16, ``fp64_policy``, ``unified_memory``, shared-memory
+  budget, subgroup reduction width, async copy, MMA shapes, and atomic support)
+  and implements the minimal 4-method
+  :class:`~generative_compiler.low_ir.target_backend.TargetBackend` protocol.
+  Calling :func:`~generative_compiler.low_ir.target_backend.compile_low_ir_for_target`
+  runs ``verify`` → ``optimize`` → capability legalization
+  (:func:`~generative_compiler.low_ir.legalize.lower_async_copy_to_sync`,
+  :func:`~generative_compiler.low_ir.legalize.lower_fp64_to_fp32`,
+  :func:`~generative_compiler.low_ir.legalize.lower_fp64_to_dekker_df64`,
+  :func:`~generative_compiler.low_ir.legalize.lower_warp_reduce_to_shared`,
+  :func:`~generative_compiler.low_ir.legalize.scalarize_vector_loads`) →
+  post-legalization ``verify`` → thin emission for all five built-in targets
+  (``cuda``, ``cpp``, ``wgsl``, ``hip``, ``metal``) plus any custom plugin
+  registered with
+  :func:`~generative_compiler.low_ir.target_backend.register_target_backend`.
+- **Graded FP64 Policy & Apple Metal Unified Memory Runtime**
+  (:mod:`generative_compiler.low_ir.emit_metal`,
+  :mod:`generative_compiler.low_ir.emit_hip`):
+  Targets without native hardware FP64 (Apple Silicon Metal and WebGPU) choose
+  between fast ``fp64_policy="demote_f32"`` and high-precision
+  ``fp64_policy="dekker_df64"`` (~48-bit significand via pure-AST Knuth
+  ``TwoSum`` + FMA ``TwoProd`` pairs).
+  :func:`~generative_compiler.low_ir.legalize.prefers_destination_centric_csr`
+  guides lowering to atomic-free destination-centric CSR aggregation when native
+  FP64/FP32 atomics are unavailable, and
+  :func:`~generative_compiler.low_ir.emit_metal.emit_metal_host_launcher` /
+  :func:`~generative_compiler.low_ir.emit_metal.compile_metal_source_to_metallib`
+  provide Apple Silicon ``MTLResourceStorageModeShared`` Unified Memory zero-copy
+  launchers and ``xcrun metal`` AOT compilation (tested continuously on GitHub
+  Actions ``macos-15``).
+- **Production Legacy Kernel Migration**:
+  Production kernels across ``backends.cuda._cuda_dynamic`` (auto-CSR utilities,
+  batched static zeroing, standalone pointwise, inner/outer reductions, and pure
+  elementwise NodeLocal regions), ``backends.cpu.cpu_resident_dynamic_emit``,
+  ``backends.webgpu.webgpu_emit``, and ``backends.fused_loop`` now emit through
+  verified, optimized ``low_ir`` AST builders
+  (:mod:`generative_compiler.low_ir.legacy_kernels`) and record their emitted
+  kernels in ``manifest["low_ir_kernels"]``.
 
-Example: Lowering ``TensorIR`` via ``low_ir`` to CUDA, C++, and WGSL
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Example: Compiling One ``LowIrModule`` to CUDA, HIP, Metal, WGSL, and C++17
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
@@ -209,7 +245,11 @@ Example: Lowering ``TensorIR`` via ``low_ir`` to CUDA, C++, and WGSL
        reduce_sum,
        tanh,
    )
-   from generative_compiler.low_ir import lower_tensor_program
+   from generative_compiler.low_ir import (
+       APPLE_M3_DF64_CAPABILITIES,
+       compile_low_ir_for_target,
+       lower_tensor_program,
+   )
    from generative_compiler.opt import optimize
 
    i = Index("i", IndexSpace("N", "batch", 8))
@@ -223,9 +263,13 @@ Example: Lowering ``TensorIR`` via ``low_ir`` to CUDA, C++, and WGSL
    prog = optimize(Program(outputs={"row_sum": row_sum}))
 
    lowered = lower_tensor_program(prog, dynamic_axes={"x": {0: "N"}}, symbol_order=("N",))
-   cuda_src = lowered.emit_cuda(emit_launch_wrappers=True)
-   cpp_src = lowered.emit_cpp(enable_openmp=True)
-   wgsl_shaders = lowered.emit_wgsl()
+   cuda_art = compile_low_ir_for_target(lowered.module, "cuda", emit_launch_wrappers=True)
+   hip_art = compile_low_ir_for_target(lowered.module, "hip", emit_launch_wrappers=True)
+   metal_art = compile_low_ir_for_target(
+       lowered.module, "metal", capabilities=APPLE_M3_DF64_CAPABILITIES
+   )
+   cpp_art = compile_low_ir_for_target(lowered.module, "cpp")
+   wgsl_art = compile_low_ir_for_target(lowered.module, "wgsl")
 
 Modular Dynamic CUDA Emitter & ``DynamicFusionPipeline``
 --------------------------------------------------------

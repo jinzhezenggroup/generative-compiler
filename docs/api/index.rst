@@ -169,6 +169,32 @@ Structured Low-Level Tile/Loop IR (``generative_compiler.low_ir``)
 .. autofunction:: generative_compiler.low_ir.emit_cuda.emit_cuda_module
 .. autofunction:: generative_compiler.low_ir.emit_cpp.emit_cpp_module
 .. autofunction:: generative_compiler.low_ir.emit_wgsl.emit_wgsl_module
+.. autofunction:: generative_compiler.low_ir.emit_hip.emit_hip_module
+.. autofunction:: generative_compiler.low_ir.emit_metal.emit_metal_module
+.. autofunction:: generative_compiler.low_ir.emit_metal.emit_metal_host_launcher
+.. autofunction:: generative_compiler.low_ir.emit_metal.compile_metal_source_to_metallib
+.. autoclass:: generative_compiler.low_ir.legalize.TargetCapabilities
+   :members:
+.. autoclass:: generative_compiler.low_ir.legalize.LegalizationReport
+   :members:
+.. autofunction:: generative_compiler.low_ir.legalize.legalize_kernel_for_capabilities
+.. autofunction:: generative_compiler.low_ir.legalize.lower_fp64_to_dekker_df64
+.. autofunction:: generative_compiler.low_ir.legalize.prefers_destination_centric_csr
+.. autoclass:: generative_compiler.low_ir.mma.MmaShape
+   :members:
+.. autoclass:: generative_compiler.low_ir.mma.TileMmaSpec
+   :members:
+.. autofunction:: generative_compiler.low_ir.mma.build_tile_mma_kernel
+.. autoclass:: generative_compiler.low_ir.target_backend.TargetCodegenArtifact
+   :members:
+.. autoclass:: generative_compiler.low_ir.target_backend.TargetBackend
+   :members:
+.. autofunction:: generative_compiler.low_ir.target_backend.register_target_backend
+.. autofunction:: generative_compiler.low_ir.target_backend.compile_low_ir_for_target
+.. autofunction:: generative_compiler.low_ir.legacy_kernels.build_tiled_transpose_kernel
+.. autofunction:: generative_compiler.low_ir.legacy_kernels.build_batched_axis_reduction_kernel
+.. autofunction:: generative_compiler.low_ir.legacy_kernels.build_cubic_spline_1d_kernel
+.. autofunction:: generative_compiler.low_ir.legacy_kernels.build_segmented_gather_scatter_kernel
 
 Dynamic CUDA Fusion Pipeline (``backends.cuda._cuda_dynamic.fusion_pipeline``)
 ------------------------------------------------------------------------------

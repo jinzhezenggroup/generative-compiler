@@ -292,6 +292,42 @@ jobs:
           SPHINX_OFFLINE: "1"
         run: sphinx-build -W --keep-going -b html docs docs/_build/html
 
+  macos-metal:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-suffix: macos-metal-py3.12
+
+      - name: Install package and dev dependencies
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Ensure Apple Metal shader compiler toolchain is available
+        run: |
+          for attempt in 1 2 3; do
+            if xcrun -sdk macosx metal --version; then
+              exit 0
+            fi
+            xcodebuild -downloadComponent MetalToolchain || sleep 15
+          done
+          xcrun -sdk macosx metal --version
+
+      - name: Run Apple Silicon C++17, xcrun metal AOT, and Metal GPU execution tests
+        run: |
+          pytest -v -rs \
+            tests/python/test_low_ir.py \
+            tests/python/test_low_ir_target_backends.py \
+            tests/python/test_metal_execution.py
+
   upload-coverage:
     name: Upload coverage to Codecov
     runs-on: ubuntu-latest
