@@ -923,3 +923,125 @@ def test_runtime_aot_cuda_low_ir_helpers_verify() -> None:
         assert exp_mul in outer_src
         assert exp_add in outer_src
         assert "static __global__ void outer_test(" in outer_src
+
+
+def test_metal_subwarp_shuffle_and_df64_dynamic_shared_buffer(
+    tmp_path: Path,
+) -> None:
+    """Verify sub-warp Metal simd_shuffle lane-base masking and df64 dynamic SharedBuffer."""
+    from generative_compiler.low_ir.target_backend import APPLE_M3_DF64_CAPABILITIES
+
+    k_subwarp = KernelFunc(
+        name="subwarp8_shfl_and_ballot",
+        params=(
+            BufferParam("src", "f32", readonly=True),
+            BufferParam("dst", "f32", readonly=False),
+            BufferParam("masks", "u32", readonly=False),
+            ScalarParam("n", "i32"),
+        ),
+        body=(
+            Let("tid", "i32", IntrinsicIdx("global_id", 0, "i32")),
+            IfStmt(
+                BinaryOp(">=", Var("tid", "i32"), Var("n", "i32"), "bool"),
+                (ReturnStmt(),),
+            ),
+            Let("v", "f32", Load("src", Var("tid", "i32"), "f32")),
+            DeclVar("v0", "f32", Const(0.0, "f32")),
+            WarpShuffle(
+                "idx", "v0", Var("v", "f32"), Const(0, "i32"), width=8, dtype="f32"
+            ),
+            DeclVar("vd", "f32", Const(0.0, "f32")),
+            WarpShuffle(
+                "down", "vd", Var("v", "f32"), Const(2, "i32"), width=8, dtype="f32"
+            ),
+            DeclVar("vu", "f32", Const(0.0, "f32")),
+            WarpShuffle(
+                "up", "vu", Var("v", "f32"), Const(1, "i32"), width=8, dtype="f32"
+            ),
+            DeclVar("vx", "f32", Const(0.0, "f32")),
+            WarpShuffle(
+                "xor", "vx", Var("v", "f32"), Const(4, "i32"), width=8, dtype="f32"
+            ),
+            DeclVar("m8", "u32", Const(0, "u32")),
+            WarpBallot(
+                "m8", BinaryOp(">", Var("v", "f32"), Const(0.0, "f32"), "bool"), width=8
+            ),
+            Store(
+                "dst",
+                Var("tid", "i32"),
+                BinaryOp(
+                    "+",
+                    BinaryOp("+", Var("v0", "f32"), Var("vd", "f32"), "f32"),
+                    BinaryOp("+", Var("vu", "f32"), Var("vx", "f32"), "f32"),
+                    "f32",
+                ),
+            ),
+            Store("masks", Var("tid", "i32"), Var("m8", "u32")),
+        ),
+        workgroup_size=(128, 1, 1),
+    )
+    art_sw = compile_low_ir_for_target(
+        LowIrModule(kernels=(k_subwarp,)), "metal", capabilities=APPLE_M3_CAPABILITIES
+    )
+    assert "((_tid3.x & 31u) & ~(8u - 1u))" in art_sw.source
+    assert (
+        "simd_shuffle(v, static_cast<ushort>(((_tid3.x & 31u) & ~(8u - 1u))"
+        in art_sw.source
+    )
+    assert "(((_tid3.x & (8u - 1u)) + static_cast<uint>(2)) < 8u)" in art_sw.source
+    assert "((_tid3.x & (8u - 1u)) >= static_cast<uint>(1))" in art_sw.source
+    assert (
+        "simd_shuffle_xor(v, static_cast<ushort>(static_cast<uint>(4) & (8u - 1u)))"
+        in art_sw.source
+    )
+
+    k_dyn_df64 = KernelFunc(
+        name="dyn_smem_df64_copy",
+        params=(
+            BufferParam("src", "f64", readonly=True),
+            BufferParam("dst", "f64", readonly=False),
+            ScalarParam("n", "i32"),
+        ),
+        shared_buffers=(SharedBuffer("sm_dyn", "f64", dynamic=True),),
+        body=(
+            Let("t", "i32", IntrinsicIdx("thread_id", 0, "i32")),
+            IfStmt(
+                BinaryOp("<", Var("t", "i32"), Var("n", "i32"), "bool"),
+                (
+                    Store(
+                        "sm_dyn",
+                        Var("t", "i32"),
+                        Load("src", Var("t", "i32"), "f64"),
+                        memspace="shared",
+                    ),
+                    Store(
+                        "dst",
+                        Var("t", "i32"),
+                        Load("sm_dyn", Var("t", "i32"), "f64", memspace="shared"),
+                    ),
+                ),
+            ),
+        ),
+        workgroup_size=(64, 1, 1),
+    )
+    art_df64 = compile_low_ir_for_target(
+        LowIrModule(kernels=(k_dyn_df64,)),
+        "metal",
+        capabilities=APPLE_M3_DF64_CAPABILITIES,
+    )
+    assert "threadgroup float* sm_dyn [[threadgroup(0)]]" in art_df64.source
+
+    if sys.platform == "darwin" and shutil.which("xcrun") is not None:
+        xcrun = shutil.which("xcrun")
+        assert xcrun is not None
+        for tag, src in (("subwarp", art_sw.source), ("dyn_df64", art_df64.source)):
+            msl = tmp_path / f"{tag}.metal"
+            air = tmp_path / f"{tag}.air"
+            msl.write_text(src, encoding="utf-8")
+            res = subprocess.run(
+                [xcrun, "-sdk", "macosx", "metal", "-c", str(msl), "-o", str(air)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 0, f"Metal compile ({tag}) failed:\n{res.stderr}"

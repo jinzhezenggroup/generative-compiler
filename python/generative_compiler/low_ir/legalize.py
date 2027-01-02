@@ -1506,7 +1506,15 @@ def lower_fp64_to_dekker_df64(
     for sb in cur_kernel.shared_buffers:
         if sb.dtype == "f64":
             lowered_ops += 1
-            new_shared.append(SharedBuffer(sb.name, "f32", 2 * sb.num_elems))
+            new_shared.append(
+                SharedBuffer(
+                    sb.name,
+                    "f32",
+                    2 * sb.num_elems,
+                    align=sb.align,
+                    dynamic=sb.dynamic,
+                )
+            )
         else:
             new_shared.append(sb)
 
