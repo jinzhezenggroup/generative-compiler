@@ -162,6 +162,120 @@ static inline float _gc_erfc(float x) {
 }
 """
 
+# Portable thread-safe float32 atomic CAS helpers for MSL 2.3+ / 3.x across both
+# `device` and `threadgroup` address spaces (uses C-style pointer casts as required by MSL).
+_METAL_F32_ATOMIC_HELPERS = """\
+static inline float _gc_atomic_add_f32(device float* addr, float val) {
+  device atomic<uint>* uaddr = (device atomic<uint>*)(addr);
+  uint expected = atomic_load_explicit(uaddr, memory_order_relaxed);
+  while (true) {
+    const float cur = as_type<float>(expected);
+    const uint desired = as_type<uint>(cur + val);
+    if (atomic_compare_exchange_weak_explicit(
+            uaddr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {
+      return cur;
+    }
+  }
+}
+
+static inline float _gc_atomic_add_f32(threadgroup float* addr, float val) {
+  threadgroup atomic<uint>* uaddr = (threadgroup atomic<uint>*)(addr);
+  uint expected = atomic_load_explicit(uaddr, memory_order_relaxed);
+  while (true) {
+    const float cur = as_type<float>(expected);
+    const uint desired = as_type<uint>(cur + val);
+    if (atomic_compare_exchange_weak_explicit(
+            uaddr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {
+      return cur;
+    }
+  }
+}
+
+static inline float _gc_atomic_exch_f32(device float* addr, float val) {
+  device atomic<uint>* uaddr = (device atomic<uint>*)(addr);
+  return as_type<float>(
+      atomic_exchange_explicit(uaddr, as_type<uint>(val), memory_order_relaxed));
+}
+
+static inline float _gc_atomic_exch_f32(threadgroup float* addr, float val) {
+  threadgroup atomic<uint>* uaddr = (threadgroup atomic<uint>*)(addr);
+  return as_type<float>(
+      atomic_exchange_explicit(uaddr, as_type<uint>(val), memory_order_relaxed));
+}
+
+static inline float _gc_atomic_cas_f32(device float* addr, float cmp, float val) {
+  device atomic<uint>* uaddr = (device atomic<uint>*)(addr);
+  const uint cmp_u = as_type<uint>(cmp);
+  uint expected = cmp_u;
+  while (!atomic_compare_exchange_weak_explicit(
+             uaddr, &expected, as_type<uint>(val), memory_order_relaxed, memory_order_relaxed) &&
+         expected == cmp_u) {}
+  return as_type<float>(expected);
+}
+
+static inline float _gc_atomic_cas_f32(threadgroup float* addr, float cmp, float val) {
+  threadgroup atomic<uint>* uaddr = (threadgroup atomic<uint>*)(addr);
+  const uint cmp_u = as_type<uint>(cmp);
+  uint expected = cmp_u;
+  while (!atomic_compare_exchange_weak_explicit(
+             uaddr, &expected, as_type<uint>(val), memory_order_relaxed, memory_order_relaxed) &&
+         expected == cmp_u) {}
+  return as_type<float>(expected);
+}
+
+static inline float _gc_atomic_max_f32(device float* addr, float val) {
+  device atomic<uint>* uaddr = (device atomic<uint>*)(addr);
+  uint expected = atomic_load_explicit(uaddr, memory_order_relaxed);
+  while (true) {
+    const float cur = as_type<float>(expected);
+    const uint desired = as_type<uint>(fmax(cur, val));
+    if (atomic_compare_exchange_weak_explicit(
+            uaddr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {
+      return cur;
+    }
+  }
+}
+
+static inline float _gc_atomic_max_f32(threadgroup float* addr, float val) {
+  threadgroup atomic<uint>* uaddr = (threadgroup atomic<uint>*)(addr);
+  uint expected = atomic_load_explicit(uaddr, memory_order_relaxed);
+  while (true) {
+    const float cur = as_type<float>(expected);
+    const uint desired = as_type<uint>(fmax(cur, val));
+    if (atomic_compare_exchange_weak_explicit(
+            uaddr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {
+      return cur;
+    }
+  }
+}
+
+static inline float _gc_atomic_min_f32(device float* addr, float val) {
+  device atomic<uint>* uaddr = (device atomic<uint>*)(addr);
+  uint expected = atomic_load_explicit(uaddr, memory_order_relaxed);
+  while (true) {
+    const float cur = as_type<float>(expected);
+    const uint desired = as_type<uint>(fmin(cur, val));
+    if (atomic_compare_exchange_weak_explicit(
+            uaddr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {
+      return cur;
+    }
+  }
+}
+
+static inline float _gc_atomic_min_f32(threadgroup float* addr, float val) {
+  threadgroup atomic<uint>* uaddr = (threadgroup atomic<uint>*)(addr);
+  uint expected = atomic_load_explicit(uaddr, memory_order_relaxed);
+  while (true) {
+    const float cur = as_type<float>(expected);
+    const uint desired = as_type<uint>(fmin(cur, val));
+    if (atomic_compare_exchange_weak_explicit(
+            uaddr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {
+      return cur;
+    }
+  }
+}
+"""
+
 
 def _metal_type(dt: ScalarType) -> str:
     return _METAL_TYPES[dt]
@@ -234,6 +348,39 @@ def _stmts_use_erf(stmts: typing.Sequence[Stmt]) -> bool:
             return True
         if isinstance(st, WhileLoop) and (
             _expr_uses_erf(st.cond) or _stmts_use_erf(st.body)
+        ):
+            return True
+    return False
+
+
+def _kernel_buf_dtypes(kernel: KernelFunc) -> dict[str, ScalarType]:
+    dtypes: dict[str, ScalarType] = {
+        p.name: p.dtype for p in kernel.params if isinstance(p, BufferParam)
+    }
+    for sb in kernel.shared_buffers:
+        dtypes[sb.name] = sb.dtype
+    return dtypes
+
+
+def _stmts_use_f32_atomic(
+    stmts: typing.Sequence[Stmt],
+    buf_dtypes: typing.Mapping[str, ScalarType],
+) -> bool:
+    for st in stmts:
+        if isinstance(st, AtomicAdd) and buf_dtypes.get(st.buf, "f32") in (
+            "f32",
+            "f64",
+        ):
+            return True
+        if isinstance(st, AtomicOp) and st.dtype in ("f32", "f64"):
+            return True
+        if isinstance(st, (ForLoop, WhileLoop)) and _stmts_use_f32_atomic(
+            st.body, buf_dtypes
+        ):
+            return True
+        if isinstance(st, IfStmt) and (
+            _stmts_use_f32_atomic(st.then_body, buf_dtypes)
+            or _stmts_use_f32_atomic(st.else_body, buf_dtypes)
         ):
             return True
     return False
@@ -358,7 +505,9 @@ def _emit_stmts(
     indent: str,
     out: list[str],
     scalar_params: frozenset[str],
+    buf_dtypes: typing.Mapping[str, ScalarType] | None = None,
 ) -> None:
+    dtypes_map = buf_dtypes or {}
     for st in stmts:
         if isinstance(st, Let):
             out.append(
@@ -385,7 +534,21 @@ def _emit_stmts(
         elif isinstance(st, AtomicAdd):
             idx_e = _emit_expr(st.index, scalar_params)
             val_e = _emit_expr(st.value, scalar_params)
-            out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
+            space = "threadgroup" if st.memspace == "shared" else "device"
+            buf_dt = dtypes_map.get(st.buf, "f32")
+            if buf_dt in ("i32", "u32"):
+                mt = _metal_type(buf_dt)
+                out.append(
+                    f"{indent}(void)atomic_fetch_add_explicit("
+                    f"({space} atomic<{mt}>*)(&{st.buf}[{idx_e}]), "
+                    f"{val_e}, memory_order_relaxed);"
+                )
+            elif buf_dt in ("f32", "f64"):
+                out.append(
+                    f"{indent}(void)_gc_atomic_add_f32(&{st.buf}[{idx_e}], {val_e});"
+                )
+            else:
+                out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
         elif isinstance(st, AtomicOp):
             idx_e = _emit_expr(st.index, scalar_params)
             val_e = _emit_expr(st.value, scalar_params)
@@ -424,6 +587,23 @@ def _emit_stmts(
                         out.append(f"{indent}{st.dst} = {call};")
                     else:
                         out.append(f"{indent}(void){call};")
+            elif st.dtype in ("f32", "f64"):
+                if st.op == "cas":
+                    assert st.compare is not None
+                    cmp_e = _emit_expr(st.compare, scalar_params)
+                    call = f"_gc_atomic_cas_f32(&{st.buf}[{idx_e}], {cmp_e}, {val_e})"
+                else:
+                    f32_fn = {
+                        "add": "_gc_atomic_add_f32",
+                        "exch": "_gc_atomic_exch_f32",
+                        "max": "_gc_atomic_max_f32",
+                        "min": "_gc_atomic_min_f32",
+                    }.get(st.op, "_gc_atomic_add_f32")
+                    call = f"{f32_fn}(&{st.buf}[{idx_e}], {val_e})"
+                if st.dst is not None:
+                    out.append(f"{indent}{st.dst} = {call};")
+                else:
+                    out.append(f"{indent}(void){call};")
             else:
                 if st.dst is not None:
                     out.append(f"{indent}{st.dst} = {st.buf}[{idx_e}];")
@@ -569,18 +749,18 @@ def _emit_stmts(
                     f"{st.var} < {_emit_expr(st.stop, scalar_params)}; "
                     f"{st.var} += {_emit_expr(st.step, scalar_params)}) {{"
                 )
-            _emit_stmts(st.body, indent + "  ", out, scalar_params)
+            _emit_stmts(st.body, indent + "  ", out, scalar_params, dtypes_map)
             out.append(f"{indent}}}")
         elif isinstance(st, IfStmt):
             out.append(f"{indent}if ({_emit_expr(st.cond, scalar_params)}) {{")
-            _emit_stmts(st.then_body, indent + "  ", out, scalar_params)
+            _emit_stmts(st.then_body, indent + "  ", out, scalar_params, dtypes_map)
             if st.else_body:
                 out.append(f"{indent}}} else {{")
-                _emit_stmts(st.else_body, indent + "  ", out, scalar_params)
+                _emit_stmts(st.else_body, indent + "  ", out, scalar_params, dtypes_map)
             out.append(f"{indent}}}")
         elif isinstance(st, WhileLoop):
             out.append(f"{indent}while ({_emit_expr(st.cond, scalar_params)}) {{")
-            _emit_stmts(st.body, indent + "  ", out, scalar_params)
+            _emit_stmts(st.body, indent + "  ", out, scalar_params, dtypes_map)
             out.append(f"{indent}}}")
         elif isinstance(st, Barrier):
             if st.kind == "block_sync":
@@ -686,7 +866,7 @@ def emit_metal_kernel(kernel: KernelFunc) -> str:
                 f"  threadgroup {_metal_type(sb.dtype)} {sb.name}[{sb.num_elems}];"
             )
 
-    _emit_stmts(kernel.body, "  ", out, scalar_names)
+    _emit_stmts(kernel.body, "  ", out, scalar_names, _kernel_buf_dtypes(kernel))
     out.append("}")
     return "\n".join(out) + "\n"
 
@@ -706,6 +886,10 @@ def emit_metal_module(
         )
     if any(_stmts_use_erf(k.body) for k in module.kernels):
         parts.append(_METAL_ERF_HELPERS)
+    if any(
+        _stmts_use_f32_atomic(k.body, _kernel_buf_dtypes(k)) for k in module.kernels
+    ):
+        parts.append(_METAL_F32_ATOMIC_HELPERS)
     if module.helper_code:
         parts.append(module.helper_code.rstrip() + "\n")
     for k in module.kernels:

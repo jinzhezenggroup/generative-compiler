@@ -23,6 +23,7 @@ This module is strictly stdlib-only (no NumPy, PyTorch, JAX, or GPU runtime).
 
 from __future__ import annotations
 
+import re
 import typing
 from dataclasses import dataclass, replace
 
@@ -692,6 +693,144 @@ def emit_low_ir_dual_header(
     return "\n".join(sections)
 
 
+_DUAL_LAUNCH_DECL_RE = re.compile(
+    r"(?m)^inline\s+([A-Za-z0-9_:]+)\s+(launch_[A-Za-z0-9_]+)\s*\(([^)]*)\)\s*\{"
+)
+_PRAGMA_ONCE_LINE_RE = re.compile(r"(?m)^#pragma\s+once[ \t]*\r?\n?")
+
+
+def split_gpu_dual_header(
+    raw_header: str,
+    *,
+    namespace: str,
+    cuda_macro: str = "GC_HAS_CUDA",
+    hip_macro: str = "GC_HAS_HIP",
+) -> tuple[str, str]:
+    """Split a generated CUDA/HIP/C++17 dual header into ``(host_header, device_tu)``.
+
+    Enables pure C++17 host translation units (compiled by ``g++`` / ``clang++``)
+    to call generated ``launch_*`` GPU entry points without compiling host code
+    through ``nvcc`` / ``hipcc``:
+
+    - ``device_tu``: standalone ``.cu`` / ``.hip`` translation unit with
+      ``#pragma once`` stripped (avoiding compiler warnings on main files) and
+      top-level ``inline launch_*`` functions promoted to external linkage so
+      every GPU kernel fatbin is compiled and linked exactly once.
+    - ``host_header``: preserves ``raw_header`` (retaining CPU host evaluators,
+      data structs, and direct ``nvcc``/``hipcc`` compatibility) and appends
+      ``extern`` declarations for all ``launch_*`` entry points guarded by
+      ``(defined(<cuda_macro>) || defined(<hip_macro>)) && !defined(__CUDACC__) && !defined(__HIPCC__)``.
+    """
+    ns_parts = [p for p in namespace.split("::") if p]
+    if not ns_parts:
+        raise ValueError(f"Invalid C++ namespace: {namespace!r}")
+
+    # 1. Device TU: remove #pragma once and promote inline launch_* to external linkage.
+    device_tu = _PRAGMA_ONCE_LINE_RE.sub("", raw_header, count=1)
+    device_tu = _DUAL_LAUNCH_DECL_RE.sub(r"\1 \2(\3) {", device_tu)
+
+    # 2. Extract deduplicated launch_* signatures for pure C++17 host translation units.
+    by_name: dict[str, tuple[str, str, str]] = {}
+    for m in _DUAL_LAUNCH_DECL_RE.finditer(raw_header):
+        ret_t, fn_name, params = m.group(1), m.group(2), m.group(3)
+        if fn_name not in by_name or "hip" in by_name[fn_name][0]:
+            by_name[fn_name] = (ret_t, fn_name, params)
+
+    if not by_name:
+        return raw_header, device_tu
+
+    uses_spatial_gpu = any(
+        "gc_spatial_detail::gpu_" in ret_t or "gc_spatial_detail::gpu_" in params
+        for ret_t, _, params in by_name.values()
+    )
+    uses_dfp_gpu = any(
+        "gc_dfp_" in ret_t or "gc_dfp_" in params
+        for ret_t, _, params in by_name.values()
+    )
+    uses_direct_cuda = any(
+        "cudaError_t" in ret_t or "cudaStream_t" in params
+        for ret_t, _, params in by_name.values()
+    )
+
+    lines: list[str] = [
+        "",
+        "// Pure C++17 host declarations for out-of-line compiled GPU launchers.",
+        f"#if (defined({cuda_macro}) || defined({hip_macro})) && !defined(__CUDACC__) && !defined(__HIPCC__)",
+        f"#if defined({hip_macro})",
+        "#include <hip/hip_runtime.h>",
+        "#else",
+        "#include <cuda_runtime.h>",
+        "#endif",
+    ]
+    for p in ns_parts:
+        lines.append(f"namespace {p} {{")
+
+    if uses_spatial_gpu:
+        lines.extend(
+            [
+                "namespace gc_spatial_detail {",
+                f"#if defined({hip_macro})",
+                "using gpu_stream_t = hipStream_t;",
+                "using gpu_error_t = hipError_t;",
+                "#else",
+                "using gpu_stream_t = cudaStream_t;",
+                "using gpu_error_t = cudaError_t;",
+                "#endif",
+                "}  // namespace gc_spatial_detail",
+            ]
+        )
+    if uses_dfp_gpu:
+        lines.extend(
+            [
+                f"#if defined({hip_macro})",
+                "using gc_dfp_stream_t = hipStream_t;",
+                "using gc_dfp_error_t = hipError_t;",
+                "#else",
+                "using gc_dfp_stream_t = cudaStream_t;",
+                "using gc_dfp_error_t = cudaError_t;",
+                "#endif",
+            ]
+        )
+
+    def _clean_params(params: str, *, to_hip: bool) -> str:
+        cleaned = re.sub(r"\b__restrict__\b", "", params)
+        if to_hip:
+            cleaned = cleaned.replace("cudaStream_t", "hipStream_t").replace(
+                "cudaError_t", "hipError_t"
+            )
+        return cleaned
+
+    if uses_direct_cuda:
+        lines.append(f"#if defined({hip_macro})")
+        for ret_t, fn_name, params in by_name.values():
+            hip_ret = ret_t.replace("cudaError_t", "hipError_t")
+            lines.append(f"{hip_ret} {fn_name}({_clean_params(params, to_hip=True)});")
+        lines.append("#else")
+        for ret_t, fn_name, params in by_name.values():
+            lines.append(f"{ret_t} {fn_name}({_clean_params(params, to_hip=False)});")
+        lines.append("#endif")
+    else:
+        for ret_t, fn_name, params in by_name.values():
+            lines.append(f"{ret_t} {fn_name}({_clean_params(params, to_hip=False)});")
+
+    for p in reversed(ns_parts):
+        lines.append(f"}}  // namespace {p}")
+    lines.append(
+        f"#endif  // ({cuda_macro} || {hip_macro}) && !__CUDACC__ && !__HIPCC__"
+    )
+    host_block = "\n".join(lines) + "\n"
+
+    stripped = raw_header.rstrip()
+    last_nl = stripped.rfind("\n")
+    last_line = stripped[last_nl + 1 :] if last_nl >= 0 else stripped
+    if last_line.startswith("#endif") and "#ifndef " in raw_header[:400]:
+        host_header = stripped[:last_nl] + "\n" + host_block + last_line + "\n"
+    else:
+        host_header = stripped + "\n" + host_block
+
+    return host_header, device_tu
+
+
 # Register the 5 built-in targets on module import.
 for _builtin_backend in (
     CudaTargetBackend(),
@@ -727,5 +866,6 @@ __all__ = [
     "list_target_backends",
     "prefers_destination_centric_csr",
     "register_target_backend",
+    "split_gpu_dual_header",
     "unregister_target_backend",
 ]
