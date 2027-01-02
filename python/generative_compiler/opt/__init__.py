@@ -93,6 +93,7 @@ from .precision import (
     remap_precision_execution,
     validate_dynamic_precision_schedule,
 )
+from .region_outline import outline_csr_regions
 from .static_support import (
     AffineEntry,
     StaticSupport,
@@ -208,6 +209,7 @@ __all__ = [
     "node_complexity",
     "optimize",
     "optimize_tensor_math",
+    "outline_csr_regions",
     "partition_precision_regions",
     "plan_affine_schedule",
     "plan_and_apply_macro_tile_remat",

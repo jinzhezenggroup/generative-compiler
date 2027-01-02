@@ -21,6 +21,7 @@ from ..tensor.scaled_arithmetic import scaled_bilinear_value
 from ._precision_info import describe_precision
 from .ir import get_external_call_interpreter
 from .program import Program
+from .region import region_body_program
 from .types import checked_size
 
 if typing.TYPE_CHECKING:
@@ -133,6 +134,7 @@ def _evaluate(
     accumulation_dtype: str | None = None,
     external_fns: Mapping[str, typing.Callable[..., typing.Any]] | None = None,
     ext_multi_cache: dict[Node, tuple[typing.Any, ...]] | None = None,
+    max_bytes: int = 256 * 1024 * 1024,
 ) -> np.ndarray:
     a, op = node.attrs, node.op
     accumulation_dtype = (
@@ -705,6 +707,34 @@ def _evaluate(
         return np.asarray(
             ext_multi_cache[parent][out_idx], dtype=np.dtype(node.spec.dtype)
         )
+    if op == "region_call":
+        body_prog = region_body_program(node)
+        in_names = a["input_names"]
+        out_names = a["output_names"]
+        sub_feeds = {
+            nm: val for nm, val in zip(in_names, operands, strict=True)
+        }
+        sub_values, _, _ = _run(
+            body_prog,
+            sub_feeds,
+            debug=False,
+            max_bytes=max_bytes,
+            external_fns=external_fns,
+        )
+        raw_outs = tuple(sub_values[body_prog.outputs[onm]] for onm in out_names)
+        if ext_multi_cache is not None:
+            ext_multi_cache[node] = raw_outs
+        return np.asarray(raw_outs[0], dtype=np.dtype(node.spec.dtype))
+    if op == "region_out":
+        parent = node.inputs[0]
+        out_idx = int(a["output_index"])
+        if ext_multi_cache is None or parent not in ext_multi_cache:
+            raise RuntimeError(
+                "region_out evaluated without cached parent multi-output tuple"
+            )
+        return np.asarray(
+            ext_multi_cache[parent][out_idx], dtype=np.dtype(node.spec.dtype)
+        )
     raise ValueError(f"unsupported interpreter primitive: {op}")
 
 
@@ -750,6 +780,7 @@ def _run(
                         ),
                         external_fns=external_fns,
                         ext_multi_cache=ext_multi_cache,
+                        max_bytes=max_bytes,
                     )
                 )
             except (FloatingPointError, OverflowError) as exc:

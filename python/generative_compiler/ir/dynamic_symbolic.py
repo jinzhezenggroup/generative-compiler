@@ -38,8 +38,22 @@ _PTR_OPERAND_OPS = frozenset(
         "conv_nd_transpose",
         "external_call",
         "external_call_out",
+        "region_call",
+        "region_out",
     )
 )
+
+
+@dataclass(frozen=True)
+class _RegionStepProxy:
+    node: typing.Any
+    inputs: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _RegionPlanProxy:
+    steps: tuple[_RegionStepProxy, ...]
+    inputs: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -265,12 +279,36 @@ def propagate_symbolic_shapes(
     index_target_symbols: typing.Mapping[str, str] | None = None,
 ) -> tuple[list[tuple[SymDim, ...]], dict[str, int]]:
     """Infer exact linear symbolic shapes for every step in a TensorPlan."""
+    sym_shapes, trace_extents, _ = _propagate_symbolic_shapes_impl(
+        plan,
+        dynamic_axes,
+        symbol_order,
+        index_target_symbols=index_target_symbols,
+    )
+    return sym_shapes, trace_extents
+
+
+def _propagate_symbolic_shapes_impl(
+    plan: typing.Any,
+    dynamic_axes: typing.Mapping[str, typing.Mapping[int, DynamicAxisSpec]],
+    symbol_order: typing.Sequence[str],
+    *,
+    index_target_symbols: typing.Mapping[str, str] | None = None,
+    inherited_trace_extents: typing.Mapping[str, int] | None = None,
+    inherited_space_to_sym: typing.Mapping[str, str] | None = None,
+    allow_unused_symbols: bool = False,
+) -> tuple[list[tuple[SymDim, ...]], dict[str, int], dict[int, set[SymDim]]]:
+    """Internal implementation returning symbolic shapes, extents, and map targets."""
     symbol_set = set(symbol_order)
     if len(symbol_set) != len(symbol_order):
         raise ValueError("symbol_order must contain unique symbol names")
 
-    trace_extents: dict[str, int] = {}
-    space_to_sym: dict[str, str] = {}
+    trace_extents: dict[str, int] = (
+        dict(inherited_trace_extents) if inherited_trace_extents is not None else {}
+    )
+    space_to_sym: dict[str, str] = (
+        dict(inherited_space_to_sym) if inherited_space_to_sym is not None else {}
+    )
 
     # Pass 1: validate declared dynamic input axes and collect trace extents.
     input_names = {plan.steps[idx].node.attrs["name"] for idx in plan.inputs}
@@ -332,6 +370,7 @@ def propagate_symbolic_shapes(
     # axis in downstream consumers (e.g. ``1 - tanh(x)^2`` or ``concat(h, agg)``).
     broadcast_created: list[set[int]] = [set() for _ in plan.steps]
     bc_reshape_map: dict[tuple[int, int], int] = {}
+    region_out_sym_shapes: dict[int, tuple[tuple[SymDim, ...], ...]] = {}
 
     def _resolve_scatter_target_axis(
         step_idx: int,
@@ -927,6 +966,85 @@ def propagate_symbolic_shapes(
                         else:
                             dims_inferred.append(SymDim(None, dim_len))
                     s = tuple(dims_inferred)
+        elif node.op == "region_call":
+            from .region import region_body_program, region_policy
+
+            body_prog = region_body_program(node)
+            pol = region_policy(node)
+            body_nodes = body_prog.nodes
+            body_node_to_idx: dict[typing.Any, int] = {}
+            sub_steps: list[_RegionStepProxy] = []
+            sub_input_steps: list[int] = []
+            sub_input_step_by_name: dict[str, int] = {}
+            for bnd in body_nodes:
+                b_idx = len(sub_steps)
+                body_node_to_idx[bnd] = b_idx
+                b_ops = tuple(body_node_to_idx[ch] for ch in bnd.inputs)
+                sub_steps.append(_RegionStepProxy(bnd, b_ops))
+                if bnd.op == "input":
+                    sub_input_steps.append(b_idx)
+                    sub_input_step_by_name[bnd.attrs["name"]] = b_idx
+            sub_plan = _RegionPlanProxy(tuple(sub_steps), tuple(sub_input_steps))
+
+            sub_dyn_axes: dict[str, dict[int, DynamicAxisSpec]] = {}
+            sub_idx_targets: dict[str, str] = {}
+            in_names = a["input_names"]
+            for pos, (in_name, ch) in enumerate(zip(in_names, args, strict=True)):
+                if in_name not in sub_input_step_by_name:
+                    continue
+                in_sym = sym_shapes[ch]
+                ax_map: dict[int, DynamicAxisSpec] = {}
+                for ax_i, sd in enumerate(in_sym):
+                    if sd.sym is not None:
+                        ax_map[ax_i] = (
+                            (sd.sym, sd.factor) if sd.factor != 1 else sd.sym
+                        )
+                if ax_map:
+                    sub_dyn_axes[in_name] = ax_map
+                if ch in map_target_sym and len(map_target_sym[ch]) == 1:
+                    t_sd = next(iter(map_target_sym[ch]))
+                    if t_sd.sym is not None and t_sd.factor == 1:
+                        sub_idx_targets[in_name] = t_sd.sym
+                elif (
+                    pol.node_sym is not None
+                    and pol.node_sym in symbol_set
+                    and pos in (pol.dst_idx_input, pol.src_idx_input)
+                ):
+                    sub_idx_targets[in_name] = pol.node_sym
+
+            sub_sym_shapes, sub_extents, sub_map_targets = (
+                _propagate_symbolic_shapes_impl(
+                    sub_plan,
+                    sub_dyn_axes,
+                    symbol_order,
+                    index_target_symbols=sub_idx_targets or None,
+                    inherited_trace_extents=trace_extents,
+                    inherited_space_to_sym=space_to_sym,
+                    allow_unused_symbols=True,
+                )
+            )
+            for sym_k, ext_v in sub_extents.items():
+                if sym_k in trace_extents and trace_extents[sym_k] != ext_v:
+                    raise ValueError(
+                        f"step {i} (region_call) inconsistent trace extent for {sym_k!r}: "
+                        f"{trace_extents[sym_k]} vs {ext_v}"
+                    )
+                trace_extents[sym_k] = ext_v
+            for in_name, ch in zip(in_names, args, strict=True):
+                sub_st = sub_input_step_by_name.get(in_name)
+                if sub_st is not None and sub_st in sub_map_targets:
+                    map_target_sym.setdefault(ch, set()).update(sub_map_targets[sub_st])
+            out_names = a["output_names"]
+            out_syms = tuple(
+                sub_sym_shapes[body_node_to_idx[body_prog.outputs[onm]]]
+                for onm in out_names
+            )
+            region_out_sym_shapes[i] = out_syms
+            s = out_syms[0]
+        elif node.op == "region_out":
+            parent_step = args[0]
+            out_idx = int(a["output_index"])
+            s = region_out_sym_shapes[parent_step][out_idx]
         elif node.op in ("conv_nd", "conv_nd_transpose"):
             x_s = sym_shapes[args[0]]
             w_s = sym_shapes[args[1]]
@@ -1192,11 +1310,12 @@ def propagate_symbolic_shapes(
             )
         sym_shapes.append(s)
 
-    missing_syms = [s for s in symbol_order if s not in trace_extents]
-    if missing_syms:
-        raise ValueError(f"unused symbols in symbol_order: {missing_syms}")
+    if not allow_unused_symbols:
+        missing_syms = [s for s in symbol_order if s not in trace_extents]
+        if missing_syms:
+            raise ValueError(f"unused symbols in symbol_order: {missing_syms}")
 
-    return sym_shapes, trace_extents
+    return sym_shapes, trace_extents, map_target_sym
 
 
 def _pack_static_arena(
@@ -1257,7 +1376,7 @@ def _pack_static_arena(
             continue
         first_phase = (
             int(plan.steps[i].inputs[0])
-            if plan.steps[i].node.op == "external_call_out"
+            if plan.steps[i].node.op in ("external_call_out", "region_out")
             else i
         )
         reusable_intervals.append(

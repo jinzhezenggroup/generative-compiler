@@ -297,6 +297,14 @@ PRIMITIVES["external_call_out"] = PrimitiveContract(
     "selected real operands (routed through parent external_call)",
     "secondary output slot written directly by parent multi-output external_call",
 )
+PRIMITIVES["region_call"] = PrimitiveContract(
+    "differentiable operands flowing into the encapsulated sub-Program",
+    "structured hierarchical TensorIR region with recursive local-recomputation VJP",
+)
+PRIMITIVES["region_out"] = PrimitiveContract(
+    "differentiable operands routed through parent region_call",
+    "auxiliary output slot produced by parent multi-output region_call",
+)
 
 ExternalCallVjpRule = typing.Callable[
     [
@@ -881,6 +889,140 @@ def infer_node_spec(
             representation=declared.representation,
             role="intermediate",
             differentiable=(parent.spec.differentiable and is_float_out),
+        )
+    if op == "region_call":
+        body_json = a.get("body_json")
+        body_hash = a.get("body_hash")
+        in_names = a.get("input_names")
+        out_names = a.get("output_names")
+        n_out = a.get("n_outputs")
+        out_dtypes = a.get("output_dtypes")
+        out_specs_json = a.get("output_specs_json")
+        out_diff = a.get("output_differentiable")
+        policy_json = a.get("policy_json")
+        if not isinstance(body_json, str) or not body_json:
+            raise ValueError("region_call body_json must be a non-empty string")
+        if not isinstance(body_hash, str) or not body_hash:
+            raise ValueError("region_call body_hash must be a non-empty string")
+        if not isinstance(policy_json, str) or not policy_json:
+            raise ValueError("region_call policy_json must be a non-empty string")
+        if (
+            not isinstance(in_names, tuple)
+            or len(in_names) != len(inputs)
+            or any(not isinstance(nm, str) or not nm.isidentifier() for nm in in_names)
+            or len(set(in_names)) != len(in_names)
+        ):
+            raise ValueError(
+                "region_call input_names must be a unique tuple of identifiers matching inputs"
+            )
+        if (
+            not isinstance(out_names, tuple)
+            or not out_names
+            or any(not isinstance(nm, str) or not nm.isidentifier() for nm in out_names)
+            or len(set(out_names)) != len(out_names)
+        ):
+            raise ValueError(
+                "region_call output_names must be a non-empty unique tuple of identifiers"
+            )
+        if type(n_out) is not int or n_out != len(out_names):
+            raise ValueError("region_call n_outputs must equal len(output_names)")
+        if (
+            not isinstance(out_dtypes, tuple)
+            or len(out_dtypes) != n_out
+            or any(not isinstance(dt, str) for dt in out_dtypes)
+        ):
+            raise ValueError(
+                "region_call output_dtypes must be a tuple of dtype strings of length n_outputs"
+            )
+        if (
+            not isinstance(out_specs_json, tuple)
+            or len(out_specs_json) != n_out
+            or any(not isinstance(sj, str) or not sj for sj in out_specs_json)
+        ):
+            raise ValueError(
+                "region_call output_specs_json must be a tuple of JSON strings of length n_outputs"
+            )
+        if (
+            not isinstance(out_diff, tuple)
+            or len(out_diff) != n_out
+            or any(type(flag) is not bool for flag in out_diff)
+        ):
+            raise ValueError(
+                "region_call output_differentiable must be a tuple of bools of length n_outputs"
+            )
+        label = a.get("name")
+        if label is not None and (not isinstance(label, str) or not label):
+            raise ValueError("region_call name must be a non-empty string")
+        stat_idxs = a.get("saved_stat_indices")
+        if stat_idxs is not None and (
+            not isinstance(stat_idxs, tuple)
+            or any(
+                type(idx) is not int or not (0 <= idx < n_out) for idx in stat_idxs
+            )
+            or len(set(stat_idxs)) != len(stat_idxs)
+        ):
+            raise ValueError(
+                "region_call saved_stat_indices must be unique valid output indices"
+            )
+        if declared is None:
+            raise ValueError("region_call requires an explicit output TensorSpec")
+        if declared.dtype != out_dtypes[0]:
+            raise ValueError("region_call primary output dtype must match output_dtypes[0]")
+        is_float_out = declared.dtype in (
+            "float32",
+            "float64",
+            "complex64",
+            "complex128",
+        )
+        diff = (
+            is_float_out
+            and bool(out_diff[0])
+            and any(inp.spec.differentiable for inp in inputs)
+        )
+        return TensorSpec(
+            declared.indices,
+            dtype=declared.dtype,
+            symmetries=declared.symmetries,
+            representation=declared.representation,
+            role="intermediate",
+            differentiable=diff,
+        )
+    if op == "region_out":
+        if len(inputs) != 1 or inputs[0].op != "region_call":
+            raise ValueError(
+                "region_out requires a single parent region_call operand"
+            )
+        parent = inputs[0]
+        n_out_parent = int(parent.attrs["n_outputs"])
+        out_idx = a.get("output_index")
+        if type(out_idx) is not int or not (1 <= out_idx < n_out_parent):
+            raise ValueError(
+                f"region_out output_index must satisfy 1 <= output_index < {n_out_parent}"
+            )
+        if declared is None:
+            raise ValueError("region_out requires an explicit output TensorSpec")
+        if declared.dtype != parent.attrs["output_dtypes"][out_idx]:
+            raise ValueError(
+                "region_out dtype must match parent region_call output_dtypes[output_index]"
+            )
+        is_float_out = declared.dtype in (
+            "float32",
+            "float64",
+            "complex64",
+            "complex128",
+        )
+        diff = (
+            is_float_out
+            and bool(parent.attrs["output_differentiable"][out_idx])
+            and any(inp.spec.differentiable for inp in parent.inputs)
+        )
+        return TensorSpec(
+            declared.indices,
+            dtype=declared.dtype,
+            symmetries=declared.symmetries,
+            representation=declared.representation,
+            role="intermediate",
+            differentiable=diff,
         )
     if op == "conv_nd":
         if len(inputs) != 2:
@@ -1722,6 +1864,18 @@ _ATTRS = {
     "prng_normal": {"counter"},
     "external_call": {"symbol", "opaque_hex"},
     "external_call_out": {"output_index"},
+    "region_call": {
+        "body_json",
+        "body_hash",
+        "input_names",
+        "output_names",
+        "n_outputs",
+        "output_dtypes",
+        "output_specs_json",
+        "output_differentiable",
+        "policy_json",
+    },
+    "region_out": {"output_index"},
     "conv_nd": {"strides", "padding", "dilations"},
     "conv_nd_transpose": {"output_spatial", "strides", "padding", "dilations"},
     "stop_gradient": set(),
@@ -1743,6 +1897,8 @@ _OPTIONAL_ATTRS = {
         "name",
     },
     "external_call_out": {"output_sym_shape"},
+    "region_call": {"name", "saved_stat_indices", "output_sym_shape"},
+    "region_out": {"output_sym_shape"},
 }
 
 
