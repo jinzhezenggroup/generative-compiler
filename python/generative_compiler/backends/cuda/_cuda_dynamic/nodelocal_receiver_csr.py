@@ -583,10 +583,11 @@ def emit_receiver_csr_kernel_and_launches(
     lowp_1_to_f: str,
     budget: ReceiverCsrBudget,
     used_direct_atomic_on_primary: bool,
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, str, str, str, bool]:
     """Assemble the receiver-centric CUDA kernel and host launch blocks.
 
-    Returns ``(ksrc, full_launch_stmt, chunk_pre_zero_stmt, chunk_launch_stmt)``.
+    Returns ``(ksrc, full_launch_stmt, chunk_pre_zero_stmt, chunk_launch_stmt,
+    mode1_band_launch_stmt, mode2_chunk_launch_stmt, mode1_skips_pre_zero)``.
     """
 
     def _slot_off(slot_id: int) -> str:
@@ -664,7 +665,7 @@ def emit_receiver_csr_kernel_and_launches(
                 )
             if hg.is_lowp:
                 ld_e = (
-                    f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_g})"
+                    f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_g})"
                     f" + {idx_e}))"
                 )
             else:
@@ -719,7 +720,10 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
     const int32_t* __restrict__ csr_row_ptr,
     const int32_t* __restrict__ csr_valid,
     const uint8_t* __restrict__ static_arena,
-    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
+    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params},
+    int32_t band_n0 = 0,
+    int32_t band_n1 = 0,
+    int32_t band_e0 = 0) {{
 {smem_decl}  constexpr int kNodeW = 32;
   const int warp_in_blk = (kWarpsPerBlk == 1) ? 0 : (threadIdx.x >> 5);
   const int l_lane = threadIdx.x & 31;
@@ -733,13 +737,19 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
   int64_t d_lane = -1LL;
   if constexpr (kExactCsr) {{
     if (csr_valid != nullptr && *csr_valid == 0) return;
-    if (warp_gid >= sym{spec.primary_dst_sid}) return;
-    cur_d = warp_gid;
+    const int64_t _rc_n0 = (band_n1 > band_n0) ? static_cast<int64_t>(band_n0) : 0LL;
+    const int64_t _rc_ncnt = (band_n1 > band_n0) ? static_cast<int64_t>(band_n1 - band_n0) : sym{spec.primary_dst_sid};
+    if (warp_gid >= _rc_ncnt) return;
+    cur_d = _rc_n0 + warp_gid;
     valid_cur_d = true;
-    e_beg = static_cast<int64_t>(__ldg(csr_row_ptr + cur_d));
-    e_end = static_cast<int64_t>(__ldg(csr_row_ptr + cur_d + 1));
+    e_beg = static_cast<int64_t>(__ldg(csr_row_ptr + cur_d)) - static_cast<int64_t>(band_e0);
+    e_end = static_cast<int64_t>(__ldg(csr_row_ptr + cur_d + 1)) - static_cast<int64_t>(band_e0);
   }} else {{
     if (csr_valid != nullptr && *csr_valid != 0) return;
+    if (csr_row_ptr != nullptr && band_n1 > band_n0) {{
+      const int64_t _be = static_cast<int64_t>(__ldg(csr_row_ptr + band_n1) - __ldg(csr_row_ptr + band_n0));
+      if (_be < n_nodes) n_nodes = (_be > 0LL ? _be : 0LL);
+    }}
     e_beg = warp_gid * static_cast<int64_t>(kTileE);
     if (e_beg >= n_nodes) return;
     e_end = e_beg + static_cast<int64_t>(kTileE);
@@ -816,7 +826,13 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
     wpb = spec.warps_per_blk
     threads = wpb * 32
 
-    def _tile_dispatch_code(csr_valid_expr: str, ind: str) -> str:
+    def _tile_dispatch_code(
+        csr_valid_expr: str,
+        ind: str,
+        *,
+        rptr_expr: str = "nullptr",
+        band_tail: str = "",
+    ) -> str:
         """Emit saturation-aware kTileE dispatch for wide GPUs.
 
         When ``secondary_scatters`` is non-empty, each edge still issues
@@ -832,31 +848,40 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
             return (
                 f"{ind}const int blocks = static_cast<int>((n_nodes + {tpb4 - 1}LL) / {tpb4}LL);\n"
                 f"{ind}{kname}<false, 4, {wpb}><<<blocks, {threads}, 0, stream>>>("
-                f"n_nodes, nullptr, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});"
+                f"n_nodes, {rptr_expr}, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args}{band_tail});"
             )
         return (
             f"{ind}const int64_t _rc_tw = static_cast<int64_t>(ctx->sm_count) * 16LL;\n"
             f"{ind}if (n_nodes >= _rc_tw * 16LL) {{\n"
             f"{ind}  const int blocks = static_cast<int>((n_nodes + {tpb16 - 1}LL) / {tpb16}LL);\n"
             f"{ind}  {kname}<false, 16, {wpb}><<<blocks, {threads}, 0, stream>>>("
-            f"n_nodes, nullptr, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});\n"
+            f"n_nodes, {rptr_expr}, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args}{band_tail});\n"
             f"{ind}}} else if (n_nodes >= _rc_tw * 8LL) {{\n"
             f"{ind}  const int blocks = static_cast<int>((n_nodes + {tpb8 - 1}LL) / {tpb8}LL);\n"
             f"{ind}  {kname}<false, 8, {wpb}><<<blocks, {threads}, 0, stream>>>("
-            f"n_nodes, nullptr, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});\n"
+            f"n_nodes, {rptr_expr}, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args}{band_tail});\n"
             f"{ind}}} else {{\n"
             f"{ind}  const int blocks = static_cast<int>((n_nodes + {tpb4 - 1}LL) / {tpb4}LL);\n"
             f"{ind}  {kname}<false, 4, {wpb}><<<blocks, {threads}, 0, stream>>>("
-            f"n_nodes, nullptr, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args});\n"
+            f"n_nodes, {rptr_expr}, {csr_valid_expr}, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args}{band_tail});\n"
             f"{ind}}}"
         )
 
     tile_launch_core = _tile_dispatch_code("nullptr", "      ")
+    mode2_tile_core = _tile_dispatch_code(
+        "nullptr", "      ", rptr_expr="_d_rptr_rb", band_tail=", _n0, _n1, 0"
+    )
 
     chunk_launch_stmt = f"""  {{
     const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
     if (n_nodes > 0) {{
 {tile_launch_core}
+    }}
+  }}"""
+    mode2_chunk_launch_stmt = f"""  {{
+    const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
+    if (n_nodes > 0) {{
+{mode2_tile_core}
     }}
   }}"""
 
@@ -931,4 +956,41 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlk, {spec.min_ctas}) {kname}(
     }}
   }}"""
 
-    return ksrc, full_launch_stmt, all_zero_stmt, chunk_launch_stmt
+    mode1_skips_pre_zero = bool(allow_exact_csr and not spec.secondary_scatters)
+    if mode1_skips_pre_zero:
+        band_prim_zero_parts = [
+            f"        {{\n"
+            f"          const int64_t _bz_cnt = static_cast<int64_t>(_n1 - _n0) * {p.w_sc}LL;\n"
+            f"          if (_bz_cnt > 0) {{\n"
+            f"            cudaMemsetAsync(reinterpret_cast<float*>(ctx->dynamic_arena + ctx->dyn_offsets[{p.dst_slot}]) + static_cast<size_t>(_n0) * {p.w_sc}ULL, 0, static_cast<size_t>(_bz_cnt) * sizeof(float), stream);\n"
+            f"          }}\n"
+            f"        }}"
+            for p in spec.primary_scatters
+        ]
+        band_prim_zero_code = "\n".join(band_prim_zero_parts)
+        mode1_band_launch_stmt = f"""  {{
+    const int64_t n_nodes = ctx->sym_extents[{reg_sid}];
+    const int64_t n_band_dst = static_cast<int64_t>(_n1 - _n0);
+    const bool ext_csr_incomplete = _has_ext_csr_rb && {ext_csr_incomplete_cond};
+    if (n_band_dst > 0 && !ext_csr_incomplete) {{
+      const int csr_blks = static_cast<int>((n_band_dst + {wpb - 1}LL) / {wpb}LL);
+      {kname}<true, {tile_e}, {wpb}><<<csr_blks, {threads}, 0, stream>>>(n_nodes, _d_rptr_rb, nullptr, ctx->static_arena, ctx->dynamic_arena{smem_slot_args}{sym_args}, _n0, _n1, static_cast<int32_t>(_s0));
+    }} else {{
+{band_prim_zero_code}
+      if (n_nodes > 0) {{
+{tile_launch_core}
+      }}
+    }}
+  }}"""
+    else:
+        mode1_band_launch_stmt = chunk_launch_stmt
+
+    return (
+        ksrc,
+        full_launch_stmt,
+        all_zero_stmt,
+        chunk_launch_stmt,
+        mode1_band_launch_stmt,
+        mode2_chunk_launch_stmt,
+        mode1_skips_pre_zero,
+    )

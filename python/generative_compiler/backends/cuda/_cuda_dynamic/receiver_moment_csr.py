@@ -1263,8 +1263,9 @@ def emit_receiver_moment_fwd_kernel_and_launch(
     u_cty = lowp_ty if u_is_lowp else "float"
 
     def _load_u(off_expr: str) -> str:
-        raw = f"__ldg(U + {off_expr})"
-        return f"{lowp_1_to_f}({raw})" if u_is_lowp else raw
+        if u_is_lowp:
+            return f"{lowp_1_to_f}(gqc_ldg_lowp(U + {off_expr}))"
+        return f"__ldg(U + {off_expr})"
 
     all_rows: list[tuple[int, int]] = []
     for it_i, it in enumerate(grp.items):
@@ -1726,9 +1727,10 @@ def emit_receiver_moment_bwd_kernel_and_launch(
             )
             for b in range(b_rep):
                 for kc in range(k_chunks):
-                    u_ld = f"__ldg(U + u_eb + {b * k_dim + kc * 32}LL + lane)"
                     if u_is_lowp:
-                        u_ld = f"{lowp_1_to_f}({u_ld})"
+                        u_ld = f"{lowp_1_to_f}(gqc_ldg_lowp(U + u_eb + {b * k_dim + kc * 32}LL + lane))"
+                    else:
+                        u_ld = f"__ldg(U + u_eb + {b * k_dim + kc * 32}LL + lane)"
                     lines.append(f"{ind}const float u_{b}_{kc} = {u_ld};")
         if grp.du_merged and du_out_slot is not None:
             for b in range(b_rep):

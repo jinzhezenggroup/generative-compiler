@@ -412,6 +412,63 @@ def compute_macro_tile_phases(
             and all(d.is_static for d in sh[1:])
         )
 
+    def _is_row_local_node_op(st_i: int, nd_i: Node, ops_i: tuple[int, ...]) -> bool:
+        """Return True iff ``nd_i`` computes each row ``n`` independently along axis 0."""
+        if not _is_leading_node_tensor(st_i):
+            return False
+        op_nm = nd_i.op
+        if op_nm in _PURE_POINTWISE_NODE_OPS:
+            if op_nm == "transpose":
+                axes = tuple(int(a) for a in nd_i.attrs.get("axes", ()))
+                return bool(axes) and axes[0] == 0
+            if op_nm == "slice":
+                ranges = tuple(nd_i.attrs.get("ranges", ()))
+                if not ranges or not ops_i:
+                    return False
+                lo0, hi0 = int(ranges[0][0]), int(ranges[0][1])
+                return lo0 == 0 and hi0 == int(nodes[ops_i[0]][0].spec.shape[0])
+            if op_nm == "broadcast":
+                axes = tuple(int(a) for a in nd_i.attrs.get("axes", ()))
+                return (
+                    bool(ops_i)
+                    and 0 in axes
+                    and _is_leading_node_tensor(ops_i[0])
+                    and axes[0] == 0
+                )
+            return True
+        if op_nm == "concat":
+            return int(nd_i.attrs.get("axis", 0)) != 0
+        if op_nm in ("gather", "indexed_gather"):
+            return int(nd_i.attrs.get("axis", 0)) != 0
+        if op_nm == "reduce":
+            red_axes = tuple(int(a) for a in nd_i.attrs.get("axes", ()))
+            return (
+                bool(ops_i) and 0 not in red_axes and _is_leading_node_tensor(ops_i[0])
+            )
+        if op_nm == "einsum" and len(ops_i) == 2:
+            # Row-local static-weight contraction: one operand all-static, the
+            # dynamic operand and output both keep node_sym uncontracted on axis 0.
+            labels = tuple(tuple(int(v) for v in lbl) for lbl in nd_i.attrs["labels"])
+            out_lbl = tuple(int(v) for v in nd_i.attrs["output"])
+            if len(labels) != 2 or not out_lbl:
+                return False
+            st0 = all(d.is_static for d in sym_shapes[ops_i[0]])
+            st1 = all(d.is_static for d in sym_shapes[ops_i[1]])
+            if st0 == st1:
+                return False
+            dyn_pos = 1 if st0 else 0
+            w_pos = 0 if st0 else 1
+            x_lbl, w_lbl = labels[dyn_pos], labels[w_pos]
+            return (
+                _is_leading_node_tensor(ops_i[dyn_pos])
+                and bool(x_lbl)
+                and x_lbl[0] == out_lbl[0]
+                and x_lbl[0] not in w_lbl
+                and x_lbl.count(x_lbl[0]) == 1
+                and out_lbl.count(out_lbl[0]) == 1
+            )
+        return False
+
     for i, (nd, ops) in enumerate(nodes):
         s_i = step_sym[i]
         is_big = s_i == edge_sym
@@ -484,12 +541,12 @@ def compute_macro_tile_phases(
             elif (
                 node_sym is not None
                 and s_i == node_sym
-                and nd.op in _PURE_POINTWISE_NODE_OPS
-                and _is_leading_node_tensor(i)
+                and _is_row_local_node_op(i, nd, ops)
             ):
-                # Pure pointwise op on leading-axis node_sym: receiver-local in
-                # phase p iff every same-phase has_e_anc operand is itself
-                # receiver-local in phase p (and no operand is non-node dynamic).
+                # Row-local op on leading-axis node_sym (pointwise, trailing-axis
+                # reduce like RMSNorm/LayerNorm, or static-weight linear map):
+                # receiver-local in phase p iff every same-phase has_e_anc operand
+                # is itself receiver-local in phase p.
                 all_local_ok = True
                 for ch in ops:
                     if step_sym[ch] is None:

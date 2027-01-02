@@ -89,6 +89,7 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
     step_to_region = ctx.step_to_region
     support_elided_steps = ctx.support_elided_steps
     sym_ids = ctx.sym_ids
+    sym_roles = ctx.sym_roles
     sym_shapes = ctx.sym_shapes
     table_offsets = ctx.table_offsets
     tile_gemm_absorbed = ctx.tile_gemm_absorbed
@@ -446,6 +447,15 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
                 )
             kernel_defs.append(_tg_ksrc)
             emitted_tile_gemm_ids.add(_tgr.region_id)
+            _tg_dst_n, _tg_non_dst_n = _classify_step_node_reads(_tgr.absorbed_steps)
+            _tg_is_row_node = (
+                _tgr.sym_name == _rb_node_sym
+                and _tgr.sym_factor == 1
+                and ("ctx->d_dyn_offsets" not in _tg_launch)
+                and _is_pure_pointwise_node_op(
+                    _tgr.absorbed_steps, _tg_w, _tg_r, uses_offs_ptr=False
+                )
+            )
             _add_eval(
                 _tg_launch,
                 _tgr.first_step,
@@ -457,6 +467,9 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
                 cost=2,
                 chunk_sym=_tgr.sym_name,
                 chunk_kind="normal",
+                is_pointwise_node_op=_tg_is_row_node,
+                reads_dst_only_node_slots=_tg_dst_n,
+                reads_non_dst_node_slots=_tg_non_dst_n,
             )
         return True
 
@@ -500,6 +513,15 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
                 )
             kernel_defs.append(_fsc_ksrc)
             emitted_fsc_ids.add(_fscr.region_id)
+            _fsc_dst_n, _fsc_non_dst_n = _classify_step_node_reads(_fscr.absorbed_steps)
+            _fsc_is_row_node = (
+                _fscr.sym_name == _rb_node_sym
+                and _fscr.sym_factor == 1
+                and ("ctx->d_dyn_offsets" not in _fsc_launch)
+                and _is_pure_pointwise_node_op(
+                    _fscr.absorbed_steps, _fsc_w, _fsc_r, uses_offs_ptr=False
+                )
+            )
             _add_eval(
                 _fsc_launch,
                 _fscr.first_step,
@@ -511,6 +533,9 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
                 cost=2,
                 chunk_sym=_fscr.sym_name,
                 chunk_kind="normal",
+                is_pointwise_node_op=_fsc_is_row_node,
+                reads_dst_only_node_slots=_fsc_dst_n,
+                reads_non_dst_node_slots=_fsc_non_dst_n,
             )
         return True
 
@@ -546,11 +571,54 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
                 and not _reg_has_nonlead_io
             )
             reg_sc_list = nl_scatter_by_reg.get(reg.region_id)
+            nl_mode1_band = ""
+            nl_mode2_chunk = ""
+            nl_m1_skip_pz = False
+            nl_is_dst_csr_red = False
             if reg_sc_list:
-                if reg.region_id in nl_receiver_csr_launches:
-                    nl_full_stmt, nl_pre_zero, nl_chunk_launch = (
-                        nl_receiver_csr_launches[reg.region_id]
+                _rb_dst_step_nl = sym_roles.canonical_dst_idx_step
+                _rb_node_sid_nl = (
+                    sym_ids.get(_rb_node_sym, -1) if _rb_node_sym is not None else -1
+                )
+
+                def _unwrap_map_nl(ms_i: int) -> int:
+                    cur_m = ms_i
+                    seen_m: set[int] = set()
+                    while cur_m not in seen_m:
+                        seen_m.add(cur_m)
+                        st_m = plan.steps[cur_m]
+                        if (
+                            st_m.node.op in ("reshape", "stop_gradient")
+                            and len(st_m.inputs) == 1
+                        ):
+                            cur_m = st_m.inputs[0]
+                            continue
+                        break
+                    return cur_m
+
+                _all_dst_scatters = bool(
+                    nl_chunk_ok
+                    and (not uses_fp16_scr)
+                    and (not writes_static)
+                    and _rb_dst_step_nl is not None
+                    and _rb_node_sid_nl >= 0
+                    and reg.sym_name != _rb_node_sym
+                    and all(
+                        _sc_z in dyn_slot_id
+                        and _ds_z == _rb_node_sid_nl
+                        and _unwrap_map_nl(_ms_z) == _rb_dst_step_nl
+                        for _, _sc_z, _ms_z, _ds_z, _ in reg_sc_list
                     )
+                )
+                if reg.region_id in nl_receiver_csr_launches:
+                    (
+                        nl_full_stmt,
+                        nl_pre_zero,
+                        nl_chunk_launch,
+                        nl_mode1_band,
+                        nl_mode2_chunk,
+                        nl_m1_skip_pz,
+                    ) = nl_receiver_csr_launches[reg.region_id]
                 else:
                     _sc_zero_parts = [
                         f"  {{\n"
@@ -564,6 +632,18 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
                     nl_pre_zero = "\n".join(_sc_zero_parts)
                     nl_full_stmt = f"{nl_pre_zero}\n{launch}"
                     nl_chunk_launch = launch
+                    nl_mode1_band = launch
+                    # Clamp Mode-2 staged padding edges inside non-CSR scatter NodeLocal kernels.
+                    _m2_lines_nl: list[str] = []
+                    for _ln_m2 in launch.splitlines():
+                        if (
+                            f"{prefix}nodelocal_r{reg.region_id}<" in _ln_m2
+                            and _ln_m2.rstrip().endswith(");")
+                        ):
+                            _ln_m2 = _ln_m2.rstrip()[:-2] + ", _d_rptr_rb, _n0, _n1);"
+                        _m2_lines_nl.append(_ln_m2)
+                    nl_mode2_chunk = "\n".join(_m2_lines_nl)
+                nl_is_dst_csr_red = _all_dst_scatters
                 nl_chunk_kind = "accum" if nl_chunk_ok else "none"
                 nl_acc_writes = tuple(
                     dyn_slot_id[_sc_z]
@@ -601,8 +681,14 @@ def try_emit_fused_anchor(state: StepEmitState, i: int, step: typing.Any) -> boo
                 chunk_kind=nl_chunk_kind,
                 pre_zero_stmt=nl_pre_zero if nl_chunk_ok else "",
                 chunk_stmt=nl_chunk_launch if (reg_sc_list and nl_chunk_ok) else "",
+                mode1_band_stmt=nl_mode1_band if (reg_sc_list and nl_chunk_ok) else "",
+                mode2_chunk_stmt=nl_mode2_chunk
+                if (reg_sc_list and nl_chunk_ok)
+                else "",
+                mode1_skips_pre_zero=bool(nl_m1_skip_pz and nl_is_dst_csr_red),
                 writes_scratch=uses_fp16_scr,
                 accum_writes=nl_acc_writes,
+                is_dst_csr_reduction=nl_is_dst_csr_red,
                 is_pointwise_node_op=nl_is_pw_node,
                 reads_dst_only_node_slots=nl_dst_only_n,
                 reads_non_dst_node_slots=nl_non_dst_n,

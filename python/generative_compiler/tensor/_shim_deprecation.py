@@ -92,6 +92,7 @@ LEGACY_TENSOR_SHIM_REDIRECTS: dict[str, str] = {
     "generative_compiler.tensor.ir": "generative_compiler.ir.ir",
     "generative_compiler.tensor.iteration_reuse": "generative_compiler.opt.iteration_reuse",
     "generative_compiler.tensor.linalg_codegen": "generative_compiler.backends.linalg_codegen",
+    "generative_compiler.tensor.linear_map_push": "generative_compiler.opt.linear_map_push",
     "generative_compiler.tensor.lowering": "generative_compiler.opt.lowering",
     "generative_compiler.tensor.materialization": "generative_compiler.opt.materialization",
     "generative_compiler.tensor.math_ir": "generative_compiler.opt.math_ir",

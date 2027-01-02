@@ -154,8 +154,8 @@ def run_dag_coalesce_and_chunk(ctx: DagChunkEmitContext) -> DagChunkEmitResult:
         w
         for op_i, cinfo in enumerate(eval_chunk_info)
         if cinfo.is_dst_csr_reduction
-        for w in eval_dag_ops[op_i].writes
-        if isinstance(w, int)
+        for w in (eval_dag_ops[op_i].accum_writes or eval_dag_ops[op_i].writes)
+        if isinstance(w, int) and dyn_slot_specs[w][0] == _rb_node_sid
     }
     _rb_has_internal_barrier = False
     if _rb_dst_red_slots and _rb_node_sym is not None:

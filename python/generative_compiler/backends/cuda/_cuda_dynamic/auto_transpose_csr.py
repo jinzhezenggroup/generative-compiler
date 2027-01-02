@@ -370,7 +370,7 @@ def emit_tcsr_rscatter_kernels_and_launch(
                     lines_c.append(
                         f"{indent}  const {lowp_ty}* __restrict__ sp = reinterpret_cast<const {lowp_ty}*>(dyn_arena + {d_off_v}) + {c_loc};"
                     )
-                    ld_e = f"{lowp_1_to_f}(__ldg(sp + static_cast<int64_t>(le) * {ch_w}LL))"
+                    ld_e = f"{lowp_1_to_f}(gqc_ldg_lowp(sp + static_cast<int64_t>(le) * {ch_w}LL))"
                 else:
                     lines_c.append(
                         f"{indent}  const {ty}* __restrict__ sp = reinterpret_cast<const {ty}*>(dyn_arena + {d_off_v}) + {c_loc};"

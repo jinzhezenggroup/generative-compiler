@@ -28,6 +28,9 @@ def try_emit_reduction_or_einsum_step(
     """Emit standalone cooperative reductions and contractions; return True if handled."""
     ctx = state.ctx
     _add_eval = ctx._add_eval
+    _classify_step_node_reads = ctx._classify_step_node_reads
+    _is_pure_pointwise_node_op = ctx._is_pure_pointwise_node_op
+    _rb_node_sym = ctx._rb_node_sym
     _static_key = ctx._static_key
     _static_read_keys = ctx._static_read_keys
     depends_on_dyn_input = ctx.depends_on_dyn_input
@@ -89,6 +92,39 @@ def try_emit_reduction_or_einsum_step(
                 and (i not in dyn_slot_id)
                 and (red_dim_r.sym is not None)
             )
+            cr_dst_n, cr_non_dst_n = _classify_step_node_reads((i,))
+            cr_chunk_sym = (
+                red_dim_r.sym
+                if cr_chunk_ok
+                else (
+                    total_sym.sym
+                    if (
+                        red_dim_r.is_static
+                        and total_sym.sym is not None
+                        and i in dyn_slot_id
+                    )
+                    else None
+                )
+            )
+            cr_chunk_kind = (
+                "accum"
+                if cr_chunk_ok
+                else (
+                    "normal"
+                    if (
+                        red_dim_r.is_static
+                        and total_sym.sym is not None
+                        and i in dyn_slot_id
+                    )
+                    else "none"
+                )
+            )
+            cr_is_row_node = (
+                cr_chunk_sym == _rb_node_sym
+                and cr_chunk_kind == "normal"
+                and ("ctx->d_dyn_offsets" not in cr_stmt)
+                and _is_pure_pointwise_node_op((i,), cr_w, cr_r, uses_offs_ptr=False)
+            )
             _add_eval(
                 cr_stmt,
                 i,
@@ -96,34 +132,13 @@ def try_emit_reduction_or_einsum_step(
                 cr_w,
                 cr_r,
                 force_lane0=(i not in dyn_slot_id),
-                chunk_sym=(
-                    red_dim_r.sym
-                    if cr_chunk_ok
-                    else (
-                        total_sym.sym
-                        if (
-                            red_dim_r.is_static
-                            and total_sym.sym is not None
-                            and i in dyn_slot_id
-                        )
-                        else None
-                    )
-                ),
-                chunk_kind=(
-                    "accum"
-                    if cr_chunk_ok
-                    else (
-                        "normal"
-                        if (
-                            red_dim_r.is_static
-                            and total_sym.sym is not None
-                            and i in dyn_slot_id
-                        )
-                        else "none"
-                    )
-                ),
+                chunk_sym=cr_chunk_sym,
+                chunk_kind=cr_chunk_kind,
                 pre_zero_stmt=cr_pre_zero if cr_chunk_ok else "",
                 chunk_stmt=cr_chunk_stmt if cr_chunk_ok else "",
+                is_pointwise_node_op=cr_is_row_node,
+                reads_dst_only_node_slots=cr_dst_n,
+                reads_non_dst_node_slots=cr_non_dst_n,
             )
         return True
 
@@ -494,6 +509,41 @@ __global__ void __launch_bounds__(256) {kname_r}(
                     if cr_chunk_ok
                     else ""
                 )
+                cr_dst_n, cr_non_dst_n = _classify_step_node_reads((i,))
+                cr_chunk_sym = (
+                    red_dim_r.sym
+                    if cr_chunk_ok
+                    else (
+                        total_sym.sym
+                        if (
+                            red_dim_r.is_static
+                            and total_sym.sym is not None
+                            and i in dyn_slot_id
+                        )
+                        else None
+                    )
+                )
+                cr_chunk_kind = (
+                    "accum"
+                    if cr_chunk_ok
+                    else (
+                        "normal"
+                        if (
+                            red_dim_r.is_static
+                            and total_sym.sym is not None
+                            and i in dyn_slot_id
+                        )
+                        else "none"
+                    )
+                )
+                cr_is_row_node = (
+                    cr_chunk_sym == _rb_node_sym
+                    and cr_chunk_kind == "normal"
+                    and ("ctx->d_dyn_offsets" not in cr_stmt)
+                    and _is_pure_pointwise_node_op(
+                        (i,), cr_w, cr_r, uses_offs_ptr=False
+                    )
+                )
                 _add_eval(
                     cr_stmt,
                     i,
@@ -501,34 +551,13 @@ __global__ void __launch_bounds__(256) {kname_r}(
                     cr_w,
                     cr_r,
                     force_lane0=(i not in dyn_slot_id),
-                    chunk_sym=(
-                        red_dim_r.sym
-                        if cr_chunk_ok
-                        else (
-                            total_sym.sym
-                            if (
-                                red_dim_r.is_static
-                                and total_sym.sym is not None
-                                and i in dyn_slot_id
-                            )
-                            else None
-                        )
-                    ),
-                    chunk_kind=(
-                        "accum"
-                        if cr_chunk_ok
-                        else (
-                            "normal"
-                            if (
-                                red_dim_r.is_static
-                                and total_sym.sym is not None
-                                and i in dyn_slot_id
-                            )
-                            else "none"
-                        )
-                    ),
+                    chunk_sym=cr_chunk_sym,
+                    chunk_kind=cr_chunk_kind,
                     pre_zero_stmt=cr_pre_zero,
                     chunk_stmt=cr_chunk_stmt if cr_chunk_ok else "",
+                    is_pointwise_node_op=cr_is_row_node,
+                    reads_dst_only_node_slots=cr_dst_n,
+                    reads_non_dst_node_slots=cr_non_dst_n,
                 )
             return True
 

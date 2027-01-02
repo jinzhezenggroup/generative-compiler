@@ -613,7 +613,7 @@ def emit_sparse_static_gemm_kernels_and_launch(
 
     def _ld_slot(ptr_expr: str, is_lp: bool) -> str:
         if is_lp:
-            return f"{lowp_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>({ptr_expr})))"
+            return f"{lowp_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>({ptr_expr})))"
         return f"__ldg(reinterpret_cast<const float*>({ptr_expr}))"
 
     def _st_val(v_expr: str, is_lp: bool) -> str:

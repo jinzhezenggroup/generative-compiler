@@ -105,7 +105,7 @@ def emit_warp_region_body(rs: NodeLocalRegionState) -> None:
                 f"__ldg(dyn_offs + {sl_sr})" if eff_use_offs_ptr else f"dyn_off_{sl_sr}"
             )
             if ch_sr in fp16_dyn_steps:
-                ld_sr = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_sr}) + static_cast<size_t>(node_i) * {ch_w_sr}ULL + (_r << 5u) + static_cast<unsigned int>(l_lane)))"
+                ld_sr = f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_sr}) + static_cast<size_t>(node_i) * {ch_w_sr}ULL + (_r << 5u) + static_cast<unsigned int>(l_lane)))"
             else:
                 ld_sr = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_sr}) + static_cast<size_t>(node_i) * {ch_w_sr}ULL + (_r << 5u) + static_cast<unsigned int>(l_lane))"
             body_lines.append(
@@ -185,7 +185,7 @@ def emit_warp_region_body(rs: NodeLocalRegionState) -> None:
                 )
             else:
                 if ch_st in fp16_dyn_steps:
-                    ld_st = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j))"
+                    ld_st = f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j))"
                 else:
                     ld_st = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_st}) + static_cast<size_t>(node_i) * {ch_w}ULL + j)"
                 body_lines.append(

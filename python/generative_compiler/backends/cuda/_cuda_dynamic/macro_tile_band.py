@@ -161,7 +161,7 @@ def coalesce_for_receiver_bands(
             if isinstance(w, int):
                 slot_writer_op[w] = idx
         if is_dst_csr_red[idx]:
-            for w in op.writes:
+            for w in op.accum_writes or op.writes:
                 if isinstance(w, int):
                     dst_red_written_slots.add(w)
 
@@ -346,7 +346,7 @@ def coalesce_for_receiver_bands(
                     # be read exclusively via dst_idx.
                     shared = {
                         w
-                        for w in ops[gu].writes
+                        for w in (ops[gu].accum_writes or ops[gu].writes)
                         if isinstance(w, int) and w in ops[gv].reads
                     }
                     if shared and all(
@@ -510,8 +510,12 @@ def coalesce_for_receiver_bands(
             return True
 
         def _record_in_cluster(gi: int) -> None:
-            if gi in bridge_node_ops or is_dst_csr_red[gi]:
+            if gi in bridge_node_ops:
                 for w in ops[gi].writes:
+                    if isinstance(w, int):
+                        band_node_targets.add(w)
+            elif is_dst_csr_red[gi]:
+                for w in ops[gi].accum_writes or ops[gi].writes:
                     if isinstance(w, int):
                         band_node_targets.add(w)
             elif op_kinds[gi] == "accum":
@@ -656,7 +660,8 @@ def _is_receiver_band_profitable(
     )
 
     # When Receiver-Band fragments into tiny bands (<= 32K) narrower than
-    # standard chunking or stages >2 batches (>16 external E-slots), short-lived
+    # standard chunking or stages >2 batches (>16 external E-slots, e.g.
+    # backward segments reading dozens of saved forward tensors), short-lived
     # sequential intermediates already hit in L2 without banding, so DRAM
     # eviction savings are bounded by `min(unlocked_bpu, peak_bpu)` minus the
     # fraction that fits natively inside L2 at `e_ref`.
@@ -767,8 +772,8 @@ def select_receiver_band_segments(
                         break
                     if is_dst_csr_red[idx_op]:
                         band_dst_red_ops.add(idx_op)
-                        for w in op_k.writes:
-                            if isinstance(w, int):
+                        for w in acc_w:
+                            if isinstance(w, int) and dyn_slot_specs[w][0] != edge_sid:
                                 band_node_slots.add(w)
                     else:
                         non_band_accum.extend(acc_w)
@@ -842,9 +847,13 @@ def select_receiver_band_segments(
             produced_n_slots: set[int] = set()
             uses_rb = False
             for oi in range(seg_lo, seg_hi + 1):
-                if oi in eff_red_ops or oi in eff_node_ops:
+                if oi in eff_red_ops:
+                    for w in ops[oi].accum_writes or ops[oi].writes:
+                        if isinstance(w, int) and dyn_slot_specs[w][0] != edge_sid:
+                            produced_n_slots.add(w)
+                elif oi in eff_node_ops:
                     for w in ops[oi].writes:
-                        if isinstance(w, int):
+                        if isinstance(w, int) and dyn_slot_specs[w][0] != edge_sid:
                             produced_n_slots.add(w)
                 elif (
                     op_syms[oi] == edge_sym
@@ -1382,12 +1391,19 @@ def emit_receiver_band_segment_code(
     """
     seg_idxs = list(range(seg.seg_lo, seg.seg_hi + 1))
     cap = int(seg.band_edge_cap)
-    pre_zeros = [
+    pre_zeros_m1 = [
+        f"      {eval_chunk_info[gi].pre_zero_stmt}"
+        for gi in seg_idxs
+        if eval_chunk_info[gi].pre_zero_stmt
+        and not getattr(eval_chunk_info[gi], "mode1_skips_pre_zero", False)
+    ]
+    pre_zero_block_m1 = ("\n".join(pre_zeros_m1) + "\n") if pre_zeros_m1 else ""
+    pre_zeros_m2 = [
         f"      {eval_chunk_info[gi].pre_zero_stmt}"
         for gi in seg_idxs
         if eval_chunk_info[gi].pre_zero_stmt
     ]
-    pre_zero_block = ("\n".join(pre_zeros) + "\n") if pre_zeros else ""
+    pre_zero_block_m2 = ("\n".join(pre_zeros_m2) + "\n") if pre_zeros_m2 else ""
 
     # Band-local capped slots for this segment (used for Mode 1 fallback remap
     # and Mode 1 offset table construction).
@@ -1491,6 +1507,41 @@ def emit_receiver_band_segment_code(
         f"          ctx->dyn_offsets[_sl] = _saved_offs[_sl] + _shift;\n"
         f"        }}"
     )
+    m1_needs_dev_offs = any("d_dyn_offsets" in ln for ln in mode1_band_lines)
+    m1_upload_block = (
+        f"""        // Pre-upload per-band offset table for kernels using d_dyn_offsets.
+        const size_t _tbl_elems = _nb * static_cast<size_t>({prefix}kNumDynSlots);
+        ctx->host_band_offsets.resize(_tbl_elems);
+        for (size_t _bi = 0; _bi < _nb; ++_bi) {{
+          const size_t _e0_b = static_cast<size_t>(_bands[_bi].e0);
+          for (int _sl = 0; _sl < {prefix}kNumDynSlots; ++_sl) {{
+            const auto& _sp = {prefix}kDynSpecs[_sl];
+            const size_t _sh = (_sp.sym_id == {edge_sid} && _sp.max_extent_cap == 0) ? (_e0_b * _sp.bytes_per_unit) : 0ULL;
+            ctx->host_band_offsets[_bi * static_cast<size_t>({prefix}kNumDynSlots) + static_cast<size_t>(_sl)] = _saved_offs[_sl] + _sh;
+          }}
+        }}
+        const size_t _tbl_bytes = _tbl_elems * sizeof(size_t);
+        if (_tbl_bytes > ctx->band_offsets_capacity) {{
+          if (ctx->band_offsets_dev) cudaFree(ctx->band_offsets_dev);
+          ctx->band_offsets_dev = nullptr;
+          ctx->band_offsets_capacity = 0;
+          if (cudaMalloc(&ctx->band_offsets_dev, _tbl_bytes) == cudaSuccess) {{
+            ctx->band_offsets_capacity = _tbl_bytes;
+          }}
+        }}
+        if (ctx->band_offsets_dev && _tbl_bytes > 0) {{
+          cudaMemcpyAsync(ctx->band_offsets_dev, ctx->host_band_offsets.data(), _tbl_bytes, cudaMemcpyHostToDevice, stream);
+        }}\n"""
+        if m1_needs_dev_offs
+        else ""
+    )
+    m1_set_dev_offs_line = (
+        f"""          ctx->d_dyn_offsets = (ctx->band_offsets_dev != nullptr)
+              ? (ctx->band_offsets_dev + _b * static_cast<size_t>({prefix}kNumDynSlots))
+              : _orig_d_offs;\n"""
+        if m1_needs_dev_offs
+        else ""
+    )
 
     m1_auto_csr_fetch = (
         """          if (_eval_auto_rptr_state == -1) {
@@ -1504,6 +1555,8 @@ def emit_receiver_band_segment_code(
               _eval_auto_rptr_cache.resize(static_cast<size_t>(_orig_N_rb) + 1ULL);
               if (cudaMemcpyAsync(_eval_auto_rptr_cache.data(), _d_rptr_rb, (static_cast<size_t>(_orig_N_rb) + 1ULL) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
                   cudaStreamSynchronize(stream) != cudaSuccess) {
+                _eval_auto_rptr_state = 0;
+              } else if (_h_valid == 0) {
                 _eval_auto_rptr_state = 0;
               } else {
                 _eval_auto_rptr_state = 1;
@@ -1574,7 +1627,7 @@ def emit_receiver_band_segment_code(
           ? {prefix}group_aligned_bands(ctx->csr.h_band_n0, ctx->csr.h_band_e0, ctx->csr.num_aligned_bands, {cap}LL, _abands)
           : {prefix}partition_receiver_bands(ctx->csr.h_row_ptr, _orig_N_rb, {cap}LL, _abands);
       if (_ab_ok && !_abands.empty()) {{
-{pre_zero_block}        size_t* const _band_d_offs = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->band_staging_offset + {staged_d_offs_rel}ULL);
+{pre_zero_block_m1}        size_t* const _band_d_offs = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->band_staging_offset + {staged_d_offs_rel}ULL);
         const int _off_blks = ({prefix}kNumDynSlots + 255) / 256;
         for (size_t _b = 0; _b < _abands.size(); ++_b) {{
           const int32_t _n0 = _abands[_b].n0;
@@ -1606,31 +1659,8 @@ def emit_receiver_band_segment_code(
         _rb_ok = {prefix}partition_receiver_bands(_h_rptr_ptr, _orig_N_rb, {cap}LL, _bands);
       }}
       if (_rb_ok && !_bands.empty()) {{
-        // Pre-upload per-band offset table for kernels using d_dyn_offsets.
         const size_t _nb = _bands.size();
-        const size_t _tbl_elems = _nb * static_cast<size_t>({prefix}kNumDynSlots);
-        ctx->host_band_offsets.resize(_tbl_elems);
-        for (size_t _bi = 0; _bi < _nb; ++_bi) {{
-          const size_t _e0_b = static_cast<size_t>(_bands[_bi].e0);
-          for (int _sl = 0; _sl < {prefix}kNumDynSlots; ++_sl) {{
-            const auto& _sp = {prefix}kDynSpecs[_sl];
-            const size_t _sh = (_sp.sym_id == {edge_sid} && _sp.max_extent_cap == 0) ? (_e0_b * _sp.bytes_per_unit) : 0ULL;
-            ctx->host_band_offsets[_bi * static_cast<size_t>({prefix}kNumDynSlots) + static_cast<size_t>(_sl)] = _saved_offs[_sl] + _sh;
-          }}
-        }}
-        const size_t _tbl_bytes = _tbl_elems * sizeof(size_t);
-        if (_tbl_bytes > ctx->band_offsets_capacity) {{
-          if (ctx->band_offsets_dev) cudaFree(ctx->band_offsets_dev);
-          ctx->band_offsets_dev = nullptr;
-          ctx->band_offsets_capacity = 0;
-          if (cudaMalloc(&ctx->band_offsets_dev, _tbl_bytes) == cudaSuccess) {{
-            ctx->band_offsets_capacity = _tbl_bytes;
-          }}
-        }}
-        if (ctx->band_offsets_dev && _tbl_bytes > 0) {{
-          cudaMemcpyAsync(ctx->band_offsets_dev, ctx->host_band_offsets.data(), _tbl_bytes, cudaMemcpyHostToDevice, stream);
-        }}
-{pre_zero_block}        for (size_t _b = 0; _b < _nb; ++_b) {{
+{m1_upload_block}{pre_zero_block_m1}        for (size_t _b = 0; _b < _nb; ++_b) {{
           const int32_t _n0 = _bands[_b].n0;
           const int32_t _n1 = _bands[_b].n1;
           const int64_t _s0 = static_cast<int64_t>(_bands[_b].e0);
@@ -1638,10 +1668,7 @@ def emit_receiver_band_segment_code(
           if (_s_len <= 0LL && _n1 <= _n0) continue;
           ctx->sym_extents[{edge_sid}] = _s_len;
 {m1_slot_loop}
-          ctx->d_dyn_offsets = (ctx->band_offsets_dev != nullptr)
-              ? (ctx->band_offsets_dev + _b * static_cast<size_t>({prefix}kNumDynSlots))
-              : _orig_d_offs;
-{chr(10).join(mode1_band_lines)}
+{m1_set_dev_offs_line}{chr(10).join(mode1_band_lines)}
         }}
       }} else {{
         // Safe fallback for unsorted dst_idx or single receiver with degree > band_edge_cap.
@@ -1663,7 +1690,7 @@ def emit_receiver_band_segment_code(
           _bands.push_back({{_n0_u, _n1_u, 0, 0}});
         }}
       }}
-{pre_zero_block}{chr(10).join(stage_offset_setup)}
+{pre_zero_block_m2}{chr(10).join(stage_offset_setup)}
       ctx->d_dyn_offsets = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->band_staging_offset + {staged_d_offs_rel}ULL);
       for (size_t _b = 0; _b < _bands.size(); ++_b) {{
         const int32_t _n0 = _bands[_b].n0;

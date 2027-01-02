@@ -60,6 +60,13 @@ def render_cuda_dynamic_source(
         + ("#include <mma.h>\n" if use_wmma_dynk else "")
         + ("#include <cuda_fp8.h>\n" if use_fp8_fused_mlp else "")
     )
+    bf16_ldg_helper = (
+        "__device__ __forceinline__ __nv_bfloat16 gqc_ldg_lowp(const __nv_bfloat16* ptr) {\n"
+        "  return __ushort_as_bfloat16(__ldg(reinterpret_cast<const unsigned short*>(ptr)));\n"
+        "}\n"
+        if use_bf16_gemm
+        else ""
+    )
     bf16_cast_kernel = (
         f"""
 __global__ void __launch_bounds__(256) {prefix}cast_f32_to_bf16_vec(
@@ -186,7 +193,14 @@ __device__ __forceinline__ float gqc_safe_div(float a, float b) {{
 __device__ __forceinline__ double gqc_safe_div(double a, double b) {{
   return (b == 0.0) ? 0.0 : (a / b);
 }}
-__device__ __forceinline__ float gqc_scaled_bilinear(
+// Route 16-bit __ldg through `unsigned short` (`asm volatile ld.global.nc.u16`)
+// because CUDA's `<cuda_bf16.hpp>` / `<cuda_fp16.hpp>` overloads use plain
+// non-volatile `asm`, allowing NVVM LICM to speculatively hoist loads above
+// conditional branches (`if`/`else if` concat, masked lane guards) and fault.
+__device__ __forceinline__ __half gqc_ldg_lowp(const __half* ptr) {{
+  return __ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(ptr)));
+}}
+{bf16_ldg_helper}__device__ __forceinline__ float gqc_scaled_bilinear(
     float a, float b, float c, float d, float e, float f) {{
   int err = 0;
   return gqc_sb_f32_scaled_bilinear(a, b, c, d, e, f, &err, 0);

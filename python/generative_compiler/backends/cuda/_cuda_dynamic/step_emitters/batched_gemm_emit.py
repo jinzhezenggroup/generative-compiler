@@ -14,6 +14,9 @@ def try_emit_batched_gemm(state: StepEmitState, i: int, step: typing.Any) -> boo
     """Emit broadcast-batched or run-grouped GEMM steps; return True if handled."""
     ctx = state.ctx
     _add_eval = ctx._add_eval
+    _classify_step_node_reads = ctx._classify_step_node_reads
+    _is_pure_pointwise_node_op = ctx._is_pure_pointwise_node_op
+    _rb_node_sym = ctx._rb_node_sym
     _static_read_keys = ctx._static_read_keys
     broadcast_batched_gemms = ctx.broadcast_batched_gemms
     dyn_slot_id = ctx.dyn_slot_id
@@ -156,6 +159,16 @@ def try_emit_batched_gemm(state: StepEmitState, i: int, step: typing.Any) -> boo
           B_g, {compute_t}, CUBLAS_GEMM_DEFAULT);
     }}
   }}"""
+        bbg_dst_n, bbg_non_dst_n = _classify_step_node_reads((i,))
+        bbg_is_row_node = (
+            bbg.b_dim.sym == _rb_node_sym
+            and int(bbg.b_dim.factor) == 1
+            and (not bbg_writes_scratch)
+            and ("ctx->d_dyn_offsets" not in bbg_stmt)
+            and _is_pure_pointwise_node_op(
+                (i,), bbg_w_sl, bbg_r_sl, uses_offs_ptr=False
+            )
+        )
         bbg_op_id = _add_eval(
             bbg_stmt,
             i,
@@ -167,6 +180,9 @@ def try_emit_batched_gemm(state: StepEmitState, i: int, step: typing.Any) -> boo
             chunk_sym=bbg.b_dim.sym,
             chunk_kind="normal" if bbg.b_dim.sym is not None else "none",
             writes_scratch=bbg_writes_scratch,
+            is_pointwise_node_op=bbg_is_row_node,
+            reads_dst_only_node_slots=bbg_dst_n,
+            reads_non_dst_node_slots=bbg_non_dst_n,
         )
         if bbg_writes_scratch:
             _set_fp16_scratch_cache(bbg_cache_step, bbg_op_id)
@@ -416,6 +432,7 @@ def try_emit_batched_gemm(state: StepEmitState, i: int, step: typing.Any) -> boo
                 + "\n".join(run_calls_f)
                 + "\n    }\n  }"
             )
+        rgg_dst_n, rgg_non_dst_n = _classify_step_node_reads((i,))
         rgg_op_id = _add_eval(
             rgg_stmt,
             i,
@@ -429,6 +446,8 @@ def try_emit_batched_gemm(state: StepEmitState, i: int, step: typing.Any) -> boo
             reads_scratch=rgg_reads_scratch,
             writes_scratch=rgg_writes_scratch,
             scratch_producer_op=rgg_scratch_producer_op,
+            reads_dst_only_node_slots=rgg_dst_n,
+            reads_non_dst_node_slots=rgg_non_dst_n,
         )
         if rgg_cache_action[0] == "set":
             _set_fp16_scratch_cache(rgg_cache_action[1], rgg_op_id)

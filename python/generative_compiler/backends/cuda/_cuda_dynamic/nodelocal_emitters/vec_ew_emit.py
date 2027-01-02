@@ -1161,7 +1161,7 @@ __global__ void __launch_bounds__({blk_thr}) {kname}(
                                 else:
                                     sl_ch = dyn_slot_id[ch_c]
                                     if ch_c in fp16_dyn_steps:
-                                        v_c = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {seg_w_c}ULL + loc))"
+                                        v_c = f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {seg_w_c}ULL + loc))"
                                     else:
                                         v_c = f"__ldg(reinterpret_cast<const float*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {seg_w_c}ULL + loc)"
                                 lr4_lanes.append(
@@ -1306,7 +1306,7 @@ __global__ void __launch_bounds__(256) {kname}(
                                 else f"dyn_off_{sl_ch}"
                             )
                             if ch_c in fp16_dyn_steps:
-                                v_c = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + j))"
+                                v_c = f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + j))"
                             else:
                                 v_c = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_ch}) + static_cast<size_t>(node_i) * {lane_w_lr}ULL + j)"
                         col_off = f"{seg_i * lane_w_lr}ULL + j" if seg_i > 0 else "j"

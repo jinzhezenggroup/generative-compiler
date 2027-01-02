@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(128, 4) {prefix}lowp_bcast_a_batched_gemm_tile
   auto load_a = [&](int mm, int kk) -> float {{
     const int idx = TRANS_A ? (kk * M_DIM + mm) : (mm * K_DIM + kk);
     if constexpr (A_LOWP) {{
-      return {lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(A_in) + idx));
+      return {lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(A_in) + idx));
     }} else {{
       return __ldg(reinterpret_cast<const float*>(A_in) + idx);
     }}

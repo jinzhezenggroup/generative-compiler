@@ -281,6 +281,10 @@ def _emit_expr(expr: Expr) -> str:
     if isinstance(expr, Load):
         idx = _emit_expr(expr.index)
         if expr.readonly_cache and expr.memspace == "global":
+            if expr.dtype == "bf16":
+                return f"__ushort_as_bfloat16(__ldg(reinterpret_cast<const unsigned short*>(&{expr.buf}[{idx}])))"
+            if expr.dtype == "f16":
+                return f"__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(&{expr.buf}[{idx}])))"
             return f"__ldg(&{expr.buf}[{idx}])"
         return f"{expr.buf}[{idx}]"
     if isinstance(expr, VectorLoad):

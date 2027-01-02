@@ -7,6 +7,15 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from generative_compiler.opt.linear_map_push import (
+    LinearMapPushStats,
+    _AxisTag,
+    _is_cardinality_expanding_select,
+    _is_cardinality_reducing_scatter,
+    _propagate_view_tags,
+    _unique_indices,
+    push_linear_maps,
+)
 from generative_compiler.tensor import (
     HessianColoringCache,
     HessianColoringPlan,
@@ -78,15 +87,6 @@ from generative_compiler.tensor.ir import (
 )
 from generative_compiler.tensor.ir import (
     cast as ir_cast,
-)
-from generative_compiler.tensor.linear_map_push import (
-    LinearMapPushStats,
-    _AxisTag,
-    _is_cardinality_expanding_select,
-    _is_cardinality_reducing_scatter,
-    _propagate_view_tags,
-    _unique_indices,
-    push_linear_maps,
 )
 
 
@@ -1715,18 +1715,33 @@ def test_gather_linear_push_view_chains_frozen_and_guards() -> None:
         is False
     )
 
-    # 5. Extra gather guards: B=2 batched (skipped), tiny K*C < 64, and select on K-axis (e_axis_x != row_axis_x).
+    # 5. Batched B=2 gather push (now supported), plus tiny K*C < 64 and select on K-axis guards.
     b2 = _idx("b2", 2)
     xb_n = _inp("xbn", (n_i, b2, k_i))
     sel_b2 = transpose(runtime_indexed_select(xb_n, ((0, idx),), e_i), (1, 0, 2))
-    _, _, st_gb2 = push_linear_maps(
-        Program({"o": einsum("bek,bkc->bec", sel_b2, _inp("wb2", (b2, k_i, c_i)))}),
+    prog_gb2 = Program(
+        {"o": einsum("bek,bkc->bec", sel_b2, _inp("wb2", (b2, k_i, c_i)))}
+    )
+    pushed_gb2, pushed_gb2_w, st_gb2 = push_linear_maps(
+        prog_gb2,
         {"wb2": np.ones((2, k_dim, c_dim))},
         dynamic_axes={"xbn": {0: "N"}, "idx": {0: "E"}},
         symbol_order=("E", "N"),
         index_target_symbols={"idx": "N"},
     )
-    assert st_gb2.gather_pushes == 0
+    assert st_gb2.gather_pushes == 1
+    xbn_vals = rng.normal(size=(n_nodes, 2, k_dim))
+    np.testing.assert_allclose(
+        execute(pushed_gb2, {**pushed_gb2_w, "xbn": xbn_vals, "idx": idx_vals}).outputs[
+            "o"
+        ],
+        execute(
+            prog_gb2,
+            {"wb2": np.ones((2, k_dim, c_dim)), "xbn": xbn_vals, "idx": idx_vals},
+        ).outputs["o"],
+        rtol=1e-12,
+        atol=1e-12,
+    )
 
     k4, c4 = _idx("k4", 4), _idx("c4", 4)
     sel4 = runtime_indexed_select(_inp("x4", (n_i, k4)), ((0, idx),), e_i)
@@ -2300,7 +2315,7 @@ def test_shared_weight_batch_flatten_variants_and_guards() -> None:
     assert st_u1.shared_weight_batch_flattens == 0
 
     #    (b) Two dynamic leading symbols tested via direct pass call -> skip flatten!
-    from generative_compiler.tensor.linear_map_push import (
+    from generative_compiler.opt.linear_map_push import (
         _pass_shared_weight_batch_flatten,
     )
 

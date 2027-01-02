@@ -573,7 +573,7 @@ def _emit_device_read_expr(
                     lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
                     lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
                     if allow_ldg:
-                        return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({phys_off})))"
+                        return f"{lp_fn}(gqc_ldg_lowp(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({phys_off})))"
                     return f"{lp_fn}(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e})[{phys_off}])"
                 if allow_ldg and dtype in ("float32", "float64", "int64"):
                     return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + ({phys_off}))"
@@ -603,7 +603,7 @@ def _emit_device_read_expr(
                     lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
                     lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
                     if allow_ldg:
-                        return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({hbm_off})))"
+                        return f"{lp_fn}(gqc_ldg_lowp(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({hbm_off})))"
                     return f"{lp_fn}(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e})[{hbm_off}])"
                 if allow_ldg and dtype in ("float32", "float64", "int64"):
                     return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + ({hbm_off}))"
@@ -612,7 +612,7 @@ def _emit_device_read_expr(
                 lp_ty = "__nv_bfloat16" if lowp_is_bf16 else "__half"
                 lp_fn = "__bfloat162float" if lowp_is_bf16 else "__half2float"
                 if allow_ldg:
-                    return f"{lp_fn}(__ldg(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({flat_expr})))"
+                    return f"{lp_fn}(gqc_ldg_lowp(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e}) + ({flat_expr})))"
                 return f"{lp_fn}(reinterpret_cast<const {lp_ty}*>(dyn_arena + {off_e})[{flat_expr}])"
             if allow_ldg and dtype in ("float32", "float64", "int64"):
                 return f"__ldg(reinterpret_cast<const {ty}*>(dyn_arena + {off_e}) + ({flat_expr}))"
