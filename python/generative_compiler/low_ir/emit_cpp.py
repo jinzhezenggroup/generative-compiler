@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import typing
+from dataclasses import dataclass
 from fractions import Fraction
 
 from .ir import (
@@ -44,6 +45,8 @@ from .ir import (
     VectorLoad,
     WarpReduce,
     WhileLoop,
+    kernel_is_spmd,
+    stmt_has_sync,
 )
 
 _CPP_TYPES: dict[ScalarType, str] = {
@@ -110,18 +113,54 @@ def _cpp_const(c: Const) -> str:
     return f"{s}f" if dt == "f32" else s
 
 
-def _emit_expr(expr: Expr) -> str:
+@dataclass(frozen=True)
+class _SpmdEmitCtx:
+    """Thread/CTA privatization context when lowering SPMD kernels to host C++17."""
+
+    privatized: frozenset[str]
+    uniform_eval: bool = False
+
+
+def _emit_expr(expr: Expr, spmd: _SpmdEmitCtx | None = None) -> str:
     if isinstance(expr, Var):
+        if spmd is not None and expr.name in spmd.privatized:
+            return (
+                f"{expr.name}[0]" if spmd.uniform_eval else f"{expr.name}[_gc_spmd_tid]"
+            )
         return expr.name
     if isinstance(expr, Const):
         return _cpp_const(expr)
     if isinstance(expr, IntrinsicIdx):
+        ct = _cpp_type(expr.dtype)
+        if spmd is not None:
+            axes = ("x", "y", "z")
+            ax = axes[expr.axis]
+            if expr.kind == "block_id":
+                return f"static_cast<{ct}>(_gc_spmd_b{ax})"
+            if expr.kind == "block_dim":
+                return f"static_cast<{ct}>(_gc_spmd_w{ax})"
+            if expr.kind == "grid_dim":
+                return f"static_cast<{ct}>(_gc_spmd_g{ax})"
+            if spmd.uniform_eval:
+                if expr.kind == "global_id":
+                    return f"static_cast<{ct}>(_gc_spmd_b{ax} * _gc_spmd_w{ax})"
+                return f"static_cast<{ct}>(0)"
+            if expr.kind == "thread_id":
+                return f"static_cast<{ct}>(_gc_spmd_t{ax})"
+            if expr.kind == "lane_id":
+                return f"static_cast<{ct}>(_gc_spmd_tx & 31)"
+            if expr.kind == "warp_id":
+                return f"static_cast<{ct}>(_gc_spmd_tx >> 5)"
+            # global_id
+            return (
+                f"static_cast<{ct}>(_gc_spmd_b{ax} * _gc_spmd_w{ax} + _gc_spmd_t{ax})"
+            )
         # Single-thread / host-loop lowering maps hardware indices cleanly.
         if expr.kind in ("block_dim", "grid_dim"):
-            return f"static_cast<{_cpp_type(expr.dtype)}>(1)"
-        return f"static_cast<{_cpp_type(expr.dtype)}>(0)"
+            return f"static_cast<{ct}>(1)"
+        return f"static_cast<{ct}>(0)"
     if isinstance(expr, UnaryOp):
-        inner = _emit_expr(expr.operand)
+        inner = _emit_expr(expr.operand, spmd)
         if expr.op == "neg":
             return f"(-({inner}))"
         if expr.op == "abs":
@@ -132,30 +171,34 @@ def _emit_expr(expr: Expr) -> str:
             return f"(~({inner}))"
         raise ValueError(f"unsupported UnaryOp: {expr.op!r}")
     if isinstance(expr, BinaryOp):
-        return f"(({_emit_expr(expr.lhs)}) {expr.op} ({_emit_expr(expr.rhs)}))"
+        return (
+            f"(({_emit_expr(expr.lhs, spmd)}) {expr.op} ({_emit_expr(expr.rhs, spmd)}))"
+        )
     if isinstance(expr, FmaOp):
-        a, b, c = _emit_expr(expr.a), _emit_expr(expr.b), _emit_expr(expr.c)
+        a = _emit_expr(expr.a, spmd)
+        b = _emit_expr(expr.b, spmd)
+        c = _emit_expr(expr.c, spmd)
         return f"std::fma({a}, {b}, {c})"
     if isinstance(expr, SelectOp):
         return (
-            f"(({_emit_expr(expr.cond)}) ? "
-            f"({_emit_expr(expr.true_val)}) : ({_emit_expr(expr.false_val)}))"
+            f"(({_emit_expr(expr.cond, spmd)}) ? "
+            f"({_emit_expr(expr.true_val, spmd)}) : ({_emit_expr(expr.false_val, spmd)}))"
         )
     if isinstance(expr, CastOp):
-        return f"static_cast<{_cpp_type(expr.dtype)}>({_emit_expr(expr.value)})"
+        return f"static_cast<{_cpp_type(expr.dtype)}>({_emit_expr(expr.value, spmd)})"
     if isinstance(expr, MathCall):
         if expr.fn == "rsqrt":
             one = "1.0f" if expr.dtype == "f32" else "1.0"
-            return f"({one} / std::sqrt({_emit_expr(expr.args[0])}))"
+            return f"({one} / std::sqrt({_emit_expr(expr.args[0], spmd)}))"
         fn = _CPP_MATH.get(expr.fn)
         if fn is None:
             raise ValueError(f"unsupported C++ MathCall: {expr.fn!r}")
-        args = ", ".join(_emit_expr(a) for a in expr.args)
+        args = ", ".join(_emit_expr(a, spmd) for a in expr.args)
         return f"{fn}({args})"
     if isinstance(expr, Load):
-        return f"{expr.buf}[{_emit_expr(expr.index)}]"
+        return f"{expr.buf}[{_emit_expr(expr.index, spmd)}]"
     if isinstance(expr, VectorLoad):
-        return f"{expr.buf}[{_emit_expr(expr.index)}]"
+        return f"{expr.buf}[{_emit_expr(expr.index, spmd)}]"
     raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
 
 
@@ -166,42 +209,71 @@ def _emit_stmts(
     *,
     enable_openmp: bool,
     in_parallel: bool = False,
+    spmd: _SpmdEmitCtx | None = None,
+    direct_privatized: frozenset[str] = frozenset(),
 ) -> None:
+    cur_spmd = spmd
     for st in stmts:
         if isinstance(st, Let):
-            out.append(
-                f"{indent}const {_cpp_type(st.dtype)} {st.name} = {_emit_expr(st.value)};"
-            )
-        elif isinstance(st, DeclVar):
-            if st.init is None:
-                out.append(f"{indent}{_cpp_type(st.dtype)} {st.name};")
+            val_s = _emit_expr(st.value, cur_spmd)
+            if cur_spmd is not None and st.name in direct_privatized:
+                out.append(f"{indent}{st.name}[_gc_spmd_tid] = {val_s};")
             else:
-                out.append(
-                    f"{indent}{_cpp_type(st.dtype)} {st.name} = {_emit_expr(st.init)};"
-                )
+                if cur_spmd is not None and st.name in cur_spmd.privatized:
+                    cur_spmd = _SpmdEmitCtx(
+                        cur_spmd.privatized - {st.name}, cur_spmd.uniform_eval
+                    )
+                out.append(f"{indent}const {_cpp_type(st.dtype)} {st.name} = {val_s};")
+        elif isinstance(st, DeclVar):
+            if cur_spmd is not None and st.name in direct_privatized:
+                if st.init is not None:
+                    out.append(
+                        f"{indent}{st.name}[_gc_spmd_tid] = {_emit_expr(st.init, cur_spmd)};"
+                    )
+            else:
+                if cur_spmd is not None and st.name in cur_spmd.privatized:
+                    cur_spmd = _SpmdEmitCtx(
+                        cur_spmd.privatized - {st.name}, cur_spmd.uniform_eval
+                    )
+                if st.init is None:
+                    out.append(f"{indent}{_cpp_type(st.dtype)} {st.name};")
+                else:
+                    out.append(
+                        f"{indent}{_cpp_type(st.dtype)} {st.name} = {_emit_expr(st.init, cur_spmd)};"
+                    )
         elif isinstance(st, Assign):
-            out.append(f"{indent}{st.name} {st.op} {_emit_expr(st.value)};")
+            lhs_nm = (
+                f"{st.name}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.name in cur_spmd.privatized)
+                else st.name
+            )
+            out.append(f"{indent}{lhs_nm} {st.op} {_emit_expr(st.value, cur_spmd)};")
         elif isinstance(st, Store):
             out.append(
-                f"{indent}{st.buf}[{_emit_expr(st.index)}] = {_emit_expr(st.value)};"
+                f"{indent}{st.buf}[{_emit_expr(st.index, cur_spmd)}] = {_emit_expr(st.value, cur_spmd)};"
             )
         elif isinstance(st, AtomicAdd):
             if enable_openmp and in_parallel:
                 out.append(f"{indent}#pragma omp atomic update")
             out.append(
-                f"{indent}{st.buf}[{_emit_expr(st.index)}] += {_emit_expr(st.value)};"
+                f"{indent}{st.buf}[{_emit_expr(st.index, cur_spmd)}] += {_emit_expr(st.value, cur_spmd)};"
             )
         elif isinstance(st, ForLoop):
             vt = _cpp_type(st.var_dtype)
-            is_par = st.parallel in ("parallel_omp", "grid_stride")
+            is_par = cur_spmd is None and st.parallel in ("parallel_omp", "grid_stride")
             if enable_openmp and is_par and not in_parallel:
                 out.append(f"{indent}#ifdef _OPENMP")
                 out.append(f"{indent}#pragma omp parallel for schedule(static)")
                 out.append(f"{indent}#endif")
             out.append(
-                f"{indent}for ({vt} {st.var} = {_emit_expr(st.start)}; "
-                f"{st.var} < {_emit_expr(st.stop)}; "
-                f"{st.var} += {_emit_expr(st.step)}) {{"
+                f"{indent}for ({vt} {st.var} = {_emit_expr(st.start, cur_spmd)}; "
+                f"{st.var} < {_emit_expr(st.stop, cur_spmd)}; "
+                f"{st.var} += {_emit_expr(st.step, cur_spmd)}) {{"
+            )
+            loop_spmd = (
+                _SpmdEmitCtx(cur_spmd.privatized - {st.var}, cur_spmd.uniform_eval)
+                if cur_spmd is not None
+                else None
             )
             _emit_stmts(
                 st.body,
@@ -209,16 +281,18 @@ def _emit_stmts(
                 out,
                 enable_openmp=enable_openmp,
                 in_parallel=in_parallel or is_par,
+                spmd=loop_spmd,
             )
             out.append(f"{indent}}}")
         elif isinstance(st, IfStmt):
-            out.append(f"{indent}if ({_emit_expr(st.cond)}) {{")
+            out.append(f"{indent}if ({_emit_expr(st.cond, cur_spmd)}) {{")
             _emit_stmts(
                 st.then_body,
                 indent + "  ",
                 out,
                 enable_openmp=enable_openmp,
                 in_parallel=in_parallel,
+                spmd=cur_spmd,
             )
             if st.else_body:
                 out.append(f"{indent}}} else {{")
@@ -228,16 +302,18 @@ def _emit_stmts(
                     out,
                     enable_openmp=enable_openmp,
                     in_parallel=in_parallel,
+                    spmd=cur_spmd,
                 )
             out.append(f"{indent}}}")
         elif isinstance(st, WhileLoop):
-            out.append(f"{indent}while ({_emit_expr(st.cond)}) {{")
+            out.append(f"{indent}while ({_emit_expr(st.cond, cur_spmd)}) {{")
             _emit_stmts(
                 st.body,
                 indent + "  ",
                 out,
                 enable_openmp=enable_openmp,
                 in_parallel=in_parallel,
+                spmd=cur_spmd,
             )
             out.append(f"{indent}}}")
         elif isinstance(st, Barrier):
@@ -246,14 +322,232 @@ def _emit_stmts(
             out.append(f"{indent}{st.dst} = {st.src};")
         elif isinstance(st, AsyncCopy):
             out.append(
-                f"{indent}{st.dst_shared}[{_emit_expr(st.dst_index)}] = "
-                f"{st.src_global}[{_emit_expr(st.src_index)}];"
+                f"{indent}{st.dst_shared}[{_emit_expr(st.dst_index, cur_spmd)}] = "
+                f"{st.src_global}[{_emit_expr(st.src_index, cur_spmd)}];"
             )
         elif isinstance(st, Comment):
             out.append(f"{indent}// {st.text}")
         elif isinstance(st, RawStmt) and ("cpp" in st.targets or "cpu" in st.targets):
             for line in st.code.splitlines():
                 out.append(f"{indent}{line}")
+
+
+def _emit_spmd_phase(
+    phase_stmts: typing.Sequence[Stmt],
+    indent: str,
+    out: list[str],
+    *,
+    privatized: frozenset[str],
+    direct_privatized: frozenset[str],
+    enable_openmp: bool,
+    in_parallel: bool,
+) -> None:
+    """Emit a barrier-free SPMD phase as a loop over all simulated CTA threads."""
+    if not phase_stmts:
+        return
+    out.append(
+        f"{indent}for (int _gc_spmd_tid = 0; _gc_spmd_tid < _gc_spmd_nt; ++_gc_spmd_tid) {{"
+    )
+    out.append(f"{indent}  const int _gc_spmd_tx = _gc_spmd_tid % _gc_spmd_wx;")
+    out.append(
+        f"{indent}  const int _gc_spmd_ty = (_gc_spmd_tid / _gc_spmd_wx) % _gc_spmd_wy;"
+    )
+    out.append(
+        f"{indent}  const int _gc_spmd_tz = _gc_spmd_tid / (_gc_spmd_wx * _gc_spmd_wy);"
+    )
+    out.append(f"{indent}  (void)_gc_spmd_tx; (void)_gc_spmd_ty; (void)_gc_spmd_tz;")
+    _emit_stmts(
+        phase_stmts,
+        indent + "  ",
+        out,
+        enable_openmp=enable_openmp,
+        in_parallel=in_parallel,
+        spmd=_SpmdEmitCtx(privatized=privatized, uniform_eval=False),
+        direct_privatized=direct_privatized,
+    )
+    out.append(f"{indent}}}")
+
+
+def _emit_spmd_block(
+    stmts: typing.Sequence[Stmt],
+    indent: str,
+    out: list[str],
+    *,
+    outer_privatized: frozenset[str],
+    enable_openmp: bool,
+    in_parallel: bool,
+) -> None:
+    """Emit an SPMD statement block using barrier-driven phase splitting."""
+    has_sync = any(stmt_has_sync(s) for s in stmts)
+    if not has_sync:
+        _emit_spmd_phase(
+            stmts,
+            indent,
+            out,
+            privatized=outer_privatized,
+            direct_privatized=frozenset(),
+            enable_openmp=enable_openmp,
+            in_parallel=in_parallel,
+        )
+        return
+
+    # Privatize direct Let/DeclVar bindings in this block so values survive barriers.
+    direct_priv: set[str] = set()
+    for st in stmts:
+        if isinstance(st, (Let, DeclVar)):
+            out.append(f"{indent}{_cpp_type(st.dtype)} {st.name}[_gc_spmd_nt];")
+            direct_priv.add(st.name)
+
+    block_priv = outer_privatized | frozenset(direct_priv)
+    direct_priv_f = frozenset(direct_priv)
+    uniform_ctx = _SpmdEmitCtx(privatized=block_priv, uniform_eval=True)
+
+    pending: list[Stmt] = []
+    for st in stmts:
+        if not stmt_has_sync(st):
+            pending.append(st)
+            continue
+        _emit_spmd_phase(
+            pending,
+            indent,
+            out,
+            privatized=block_priv,
+            direct_privatized=direct_priv_f,
+            enable_openmp=enable_openmp,
+            in_parallel=in_parallel,
+        )
+        pending = []
+
+        if isinstance(st, Barrier):
+            out.append(f"{indent}// barrier({st.kind})")
+        elif isinstance(st, WarpReduce):
+            ct = _cpp_type(st.dtype)
+            src_arr = st.src in block_priv
+            dst_arr = st.dst in block_priv
+            out.append(f"{indent}{{")
+            out.append(
+                f"{indent}  for (int _gc_w0 = 0; _gc_w0 < _gc_spmd_nt; _gc_w0 += {st.width}) {{"
+            )
+            out.append(f"{indent}    {ct} _gc_w_buf[{st.width}];")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            src_e = f"{st.src}[_gc_w0 + _gc_ln]" if src_arr else st.src
+            out.append(f"{indent}      _gc_w_buf[_gc_ln] = {src_e};")
+            out.append(f"{indent}    }}")
+            out.append(
+                f"{indent}    for (int _gc_w_off = {st.width // 2}; _gc_w_off > 0; _gc_w_off >>= 1) {{"
+            )
+            out.append(f"{indent}      {ct} _gc_w_next[{st.width}];")
+            out.append(
+                f"{indent}      for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            out.append(f"{indent}        _gc_w_next[_gc_ln] = _gc_w_buf[_gc_ln];")
+            out.append(
+                f"{indent}        if (_gc_ln + _gc_w_off < {st.width} && (_gc_w0 + _gc_ln + _gc_w_off) < _gc_spmd_nt) {{"
+            )
+            if st.op == "sum":
+                out.append(
+                    f"{indent}          _gc_w_next[_gc_ln] += _gc_w_buf[_gc_ln + _gc_w_off];"
+                )
+            elif st.op == "max":
+                if st.dtype in ("f32", "f64"):
+                    out.append(
+                        f"{indent}          _gc_w_next[_gc_ln] = std::fmax(_gc_w_buf[_gc_ln], _gc_w_buf[_gc_ln + _gc_w_off]);"
+                    )
+                else:
+                    out.append(
+                        f"{indent}          _gc_w_next[_gc_ln] = (_gc_w_buf[_gc_ln] > _gc_w_buf[_gc_ln + _gc_w_off]) ? _gc_w_buf[_gc_ln] : _gc_w_buf[_gc_ln + _gc_w_off];"
+                    )
+            elif st.op == "min":
+                if st.dtype in ("f32", "f64"):
+                    out.append(
+                        f"{indent}          _gc_w_next[_gc_ln] = std::fmin(_gc_w_buf[_gc_ln], _gc_w_buf[_gc_ln + _gc_w_off]);"
+                    )
+                else:
+                    out.append(
+                        f"{indent}          _gc_w_next[_gc_ln] = (_gc_w_buf[_gc_ln] < _gc_w_buf[_gc_ln + _gc_w_off]) ? _gc_w_buf[_gc_ln] : _gc_w_buf[_gc_ln + _gc_w_off];"
+                    )
+            out.append(f"{indent}        }}")
+            out.append(f"{indent}      }}")
+            out.append(
+                f"{indent}      for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            out.append(f"{indent}        _gc_w_buf[_gc_ln] = _gc_w_next[_gc_ln];")
+            out.append(f"{indent}      }}")
+            out.append(f"{indent}    }}")
+            out.append(
+                f"{indent}    for (int _gc_ln = 0; _gc_ln < {st.width} && (_gc_w0 + _gc_ln) < _gc_spmd_nt; ++_gc_ln) {{"
+            )
+            if dst_arr:
+                out.append(
+                    f"{indent}      {st.dst}[_gc_w0 + _gc_ln] = _gc_w_buf[_gc_ln];"
+                )
+            else:
+                out.append(
+                    f"{indent}      if (_gc_w0 + _gc_ln == 0) {st.dst} = _gc_w_buf[_gc_ln];"
+                )
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}  }}")
+            out.append(f"{indent}}}")
+        elif isinstance(st, ForLoop):
+            vt = _cpp_type(st.var_dtype)
+            out.append(
+                f"{indent}for ({vt} {st.var} = {_emit_expr(st.start, uniform_ctx)}; "
+                f"{st.var} < {_emit_expr(st.stop, uniform_ctx)}; "
+                f"{st.var} += {_emit_expr(st.step, uniform_ctx)}) {{"
+            )
+            _emit_spmd_block(
+                st.body,
+                indent + "  ",
+                out,
+                outer_privatized=block_priv - {st.var},
+                enable_openmp=enable_openmp,
+                in_parallel=in_parallel,
+            )
+            out.append(f"{indent}}}")
+        elif isinstance(st, IfStmt):
+            out.append(f"{indent}if ({_emit_expr(st.cond, uniform_ctx)}) {{")
+            _emit_spmd_block(
+                st.then_body,
+                indent + "  ",
+                out,
+                outer_privatized=block_priv,
+                enable_openmp=enable_openmp,
+                in_parallel=in_parallel,
+            )
+            if st.else_body:
+                out.append(f"{indent}}} else {{")
+                _emit_spmd_block(
+                    st.else_body,
+                    indent + "  ",
+                    out,
+                    outer_privatized=block_priv,
+                    enable_openmp=enable_openmp,
+                    in_parallel=in_parallel,
+                )
+            out.append(f"{indent}}}")
+        elif isinstance(st, WhileLoop):
+            out.append(f"{indent}while ({_emit_expr(st.cond, uniform_ctx)}) {{")
+            _emit_spmd_block(
+                st.body,
+                indent + "  ",
+                out,
+                outer_privatized=block_priv,
+                enable_openmp=enable_openmp,
+                in_parallel=in_parallel,
+            )
+            out.append(f"{indent}}}")
+
+    _emit_spmd_phase(
+        pending,
+        indent,
+        out,
+        privatized=block_priv,
+        direct_privatized=direct_priv_f,
+        enable_openmp=enable_openmp,
+        in_parallel=in_parallel,
+    )
 
 
 def _format_cpp_param(p: BufferParam | ScalarParam) -> str:
@@ -277,11 +571,62 @@ def emit_cpp_kernel(
     linkage = 'extern "C" ' if extern_c else ""
     params_str = ", ".join(_format_cpp_param(p) for p in kernel.params)
     out.append(f"{linkage}void {kernel.name}({params_str}) {{")
-    for sb in kernel.shared_buffers:
+    if kernel_is_spmd(kernel):
+        wx, wy, wz = kernel.workgroup_size
+        nt = wx * wy * wz
         out.append(
-            f"  alignas({sb.align}) {_cpp_type(sb.dtype)} {sb.name}[{sb.num_elems}];"
+            f"  constexpr int _gc_spmd_wx = {wx}, _gc_spmd_wy = {wy}, "
+            f"_gc_spmd_wz = {wz}, _gc_spmd_nt = {nt};"
         )
-    _emit_stmts(kernel.body, "  ", out, enable_openmp=enable_openmp)
+        if kernel.grid_dims is not None:
+            gx_e, gy_e, gz_e = (_emit_expr(d) for d in kernel.grid_dims)
+            out.append(f"  const int64_t _gc_spmd_gx = static_cast<int64_t>({gx_e});")
+            out.append(f"  const int64_t _gc_spmd_gy = static_cast<int64_t>({gy_e});")
+            out.append(f"  const int64_t _gc_spmd_gz = static_cast<int64_t>({gz_e});")
+        else:
+            out.append(
+                "  const int64_t _gc_spmd_gx = 1LL, _gc_spmd_gy = 1LL, _gc_spmd_gz = 1LL;"
+            )
+        out.append(
+            "  if (_gc_spmd_gx <= 0 || _gc_spmd_gy <= 0 || _gc_spmd_gz <= 0) return;"
+        )
+        out.append(
+            "  const int64_t _gc_spmd_total_ctas = _gc_spmd_gx * _gc_spmd_gy * _gc_spmd_gz;"
+        )
+        if enable_openmp:
+            out.append("  #ifdef _OPENMP")
+            out.append("  #pragma omp parallel for schedule(static)")
+            out.append("  #endif")
+        out.append(
+            "  for (int64_t _gc_spmd_cta = 0LL; _gc_spmd_cta < _gc_spmd_total_ctas; ++_gc_spmd_cta) {"
+        )
+        out.append("    const int64_t _gc_spmd_bx = _gc_spmd_cta % _gc_spmd_gx;")
+        out.append(
+            "    const int64_t _gc_spmd_by = (_gc_spmd_cta / _gc_spmd_gx) % _gc_spmd_gy;"
+        )
+        out.append(
+            "    const int64_t _gc_spmd_bz = _gc_spmd_cta / (_gc_spmd_gx * _gc_spmd_gy);"
+        )
+        out.append("    (void)_gc_spmd_bx; (void)_gc_spmd_by; (void)_gc_spmd_bz;")
+        for sb in kernel.shared_buffers:
+            out.append(
+                f"    alignas({sb.align}) {_cpp_type(sb.dtype)} {sb.name}[{sb.num_elems}];"
+            )
+        _emit_spmd_block(
+            kernel.body,
+            "    ",
+            out,
+            outer_privatized=frozenset(),
+            enable_openmp=enable_openmp,
+            in_parallel=enable_openmp,
+        )
+        out.append("  }")
+    else:
+        for sb in kernel.shared_buffers:
+            out.append(
+                f"  alignas({sb.align}) {_cpp_type(sb.dtype)} {sb.name}[{sb.num_elems}];"
+            )
+        _emit_stmts(kernel.body, "  ", out, enable_openmp=enable_openmp)
     out.append("}")
     return "\n".join(out) + "\n"
 

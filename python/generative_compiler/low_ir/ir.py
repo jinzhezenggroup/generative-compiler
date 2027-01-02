@@ -416,6 +416,7 @@ class KernelFunc:
     launch_bounds: tuple[int, int] | None = None
     workgroup_size: tuple[int, int, int] = (256, 1, 1)
     grid_axis_param: str | None = None
+    grid_dims: tuple[Expr, Expr, Expr] | None = None
     doc: str = ""
 
 
@@ -654,3 +655,57 @@ def map_stmt_exprs(stmt: Stmt, fn: typing.Callable[[Expr], Expr]) -> Stmt:
             stmt.num_bytes,
         )
     return stmt
+
+
+def stmt_has_sync(stmt: Stmt) -> bool:
+    """Return ``True`` if ``stmt`` directly or transitively performs a barrier or warp reduction."""
+    if isinstance(stmt, (Barrier, WarpReduce)):
+        return True
+    if isinstance(stmt, ForLoop):
+        return any(stmt_has_sync(s) for s in stmt.body)
+    if isinstance(stmt, IfStmt):
+        return any(stmt_has_sync(s) for s in stmt.then_body) or any(
+            stmt_has_sync(s) for s in stmt.else_body
+        )
+    if isinstance(stmt, WhileLoop):
+        return any(stmt_has_sync(s) for s in stmt.body)
+    return False
+
+
+def stmt_has_intrinsic(stmt: Stmt) -> bool:
+    """Return ``True`` if ``stmt`` references a hardware execution-index intrinsic."""
+    if isinstance(stmt, Let):
+        return expr_has_intrinsic(stmt.value)
+    if isinstance(stmt, DeclVar):
+        return stmt.init is not None and expr_has_intrinsic(stmt.init)
+    if isinstance(stmt, Assign):
+        return expr_has_intrinsic(stmt.value)
+    if isinstance(stmt, (Store, AtomicAdd)):
+        return expr_has_intrinsic(stmt.index) or expr_has_intrinsic(stmt.value)
+    if isinstance(stmt, AsyncCopy):
+        return expr_has_intrinsic(stmt.dst_index) or expr_has_intrinsic(stmt.src_index)
+    if isinstance(stmt, ForLoop):
+        return (
+            expr_has_intrinsic(stmt.start)
+            or expr_has_intrinsic(stmt.stop)
+            or expr_has_intrinsic(stmt.step)
+            or any(stmt_has_intrinsic(s) for s in stmt.body)
+        )
+    if isinstance(stmt, IfStmt):
+        return (
+            expr_has_intrinsic(stmt.cond)
+            or any(stmt_has_intrinsic(s) for s in stmt.then_body)
+            or any(stmt_has_intrinsic(s) for s in stmt.else_body)
+        )
+    if isinstance(stmt, WhileLoop):
+        return expr_has_intrinsic(stmt.cond) or any(
+            stmt_has_intrinsic(s) for s in stmt.body
+        )
+    return False
+
+
+def kernel_is_spmd(kernel: KernelFunc) -> bool:
+    """Return ``True`` if ``kernel`` uses CTA/workgroup intrinsics, barriers, or warp reductions."""
+    if kernel.grid_dims is not None:
+        return True
+    return any(stmt_has_sync(s) or stmt_has_intrinsic(s) for s in kernel.body)

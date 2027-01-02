@@ -99,7 +99,11 @@ def _wgsl_const(c: Const) -> str:
     return f"{s}f"
 
 
-def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
+def _emit_expr(
+    expr: Expr,
+    scalar_params: frozenset[str],
+    workgroup_size: tuple[int, int, int] = (256, 1, 1),
+) -> str:
     if isinstance(expr, Var):
         return f"_params.{expr.name}" if expr.name in scalar_params else expr.name
     if isinstance(expr, Const):
@@ -111,6 +115,8 @@ def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
             return f"{wt}(_local_id.{ax})"
         if expr.kind == "block_id":
             return f"{wt}(_workgroup_id.{ax})"
+        if expr.kind == "block_dim":
+            return f"{wt}({workgroup_size[expr.axis]}u)"
         if expr.kind == "global_id":
             return f"{wt}(_global_id.{ax})"
         if expr.kind == "lane_id":
@@ -119,7 +125,7 @@ def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
             return f"{wt}(_local_id.x >> 5u)"
         return f"{wt}(_num_workgroups.{ax})"
     if isinstance(expr, UnaryOp):
-        inner = _emit_expr(expr.operand, scalar_params)
+        inner = _emit_expr(expr.operand, scalar_params, workgroup_size)
         if expr.op == "neg":
             return f"(-({inner}))"
         if expr.op == "abs":
@@ -130,37 +136,65 @@ def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
             return f"(~({inner}))"
         raise ValueError(f"unsupported WGSL UnaryOp: {expr.op!r}")
     if isinstance(expr, BinaryOp):
-        lhs = _emit_expr(expr.lhs, scalar_params)
-        rhs = _emit_expr(expr.rhs, scalar_params)
+        lhs = _emit_expr(expr.lhs, scalar_params, workgroup_size)
+        rhs = _emit_expr(expr.rhs, scalar_params, workgroup_size)
+        if expr.op in ("<<", ">>"):
+            return f"(({lhs}) {expr.op} u32({rhs}))"
         return f"(({lhs}) {expr.op} ({rhs}))"
     if isinstance(expr, FmaOp):
-        a = _emit_expr(expr.a, scalar_params)
-        b = _emit_expr(expr.b, scalar_params)
-        c = _emit_expr(expr.c, scalar_params)
+        a = _emit_expr(expr.a, scalar_params, workgroup_size)
+        b = _emit_expr(expr.b, scalar_params, workgroup_size)
+        c = _emit_expr(expr.c, scalar_params, workgroup_size)
         return f"fma({a}, {b}, {c})"
     if isinstance(expr, SelectOp):
         # WGSL select(false_val, true_val, cond) has false_val first!
-        c = _emit_expr(expr.cond, scalar_params)
-        t = _emit_expr(expr.true_val, scalar_params)
-        f = _emit_expr(expr.false_val, scalar_params)
+        c = _emit_expr(expr.cond, scalar_params, workgroup_size)
+        t = _emit_expr(expr.true_val, scalar_params, workgroup_size)
+        f = _emit_expr(expr.false_val, scalar_params, workgroup_size)
         return f"select({f}, {t}, {c})"
     if isinstance(expr, CastOp):
-        return f"{_wgsl_type(expr.dtype)}({_emit_expr(expr.value, scalar_params)})"
+        return f"{_wgsl_type(expr.dtype)}({_emit_expr(expr.value, scalar_params, workgroup_size)})"
     if isinstance(expr, MathCall):
         if expr.fn == "expm1":
-            a0 = _emit_expr(expr.args[0], scalar_params)
+            a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
             return f"(exp({a0}) - 1.0f)"
         if expr.fn == "log1p":
-            a0 = _emit_expr(expr.args[0], scalar_params)
+            a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
             return f"log(1.0f + ({a0}))"
         fn = _WGSL_MATH.get(expr.fn)
         if fn is None:
             raise ValueError(f"unsupported WGSL MathCall: {expr.fn!r}")
-        args = ", ".join(_emit_expr(a, scalar_params) for a in expr.args)
+        args = ", ".join(
+            _emit_expr(a, scalar_params, workgroup_size) for a in expr.args
+        )
         return f"{fn}({args})"
     if isinstance(expr, (Load, VectorLoad)):
-        return f"{expr.buf}[u32({_emit_expr(expr.index, scalar_params)})]"
+        return (
+            f"{expr.buf}[u32({_emit_expr(expr.index, scalar_params, workgroup_size)})]"
+        )
     raise TypeError(f"unsupported Expr node: {type(expr).__name__}")
+
+
+def _collect_warp_reduce_types(stmts: typing.Sequence[Stmt]) -> list[str]:
+    """Collect WGSL types used by any ``WarpReduce`` statement in ``stmts``."""
+    found: list[str] = []
+
+    def _walk(body: typing.Sequence[Stmt]) -> None:
+        for st in body:
+            if isinstance(st, WarpReduce):
+                wt = _wgsl_type(st.dtype)
+                if wt not in found:
+                    found.append(wt)
+            elif isinstance(st, ForLoop):
+                _walk(st.body)
+            elif isinstance(st, IfStmt):
+                _walk(st.then_body)
+                _walk(st.else_body)
+            elif isinstance(st, WhileLoop):
+                _walk(st.body)
+
+    _walk(stmts)
+    return found
 
 
 def _emit_stmts(
@@ -168,12 +202,14 @@ def _emit_stmts(
     indent: str,
     out: list[str],
     scalar_params: frozenset[str],
+    workgroup_size: tuple[int, int, int] = (256, 1, 1),
 ) -> None:
+    wx, wy, _wz = workgroup_size
     for st in stmts:
         if isinstance(st, Let):
             out.append(
                 f"{indent}let {st.name}: {_wgsl_type(st.dtype)} = "
-                f"{_emit_expr(st.value, scalar_params)};"
+                f"{_emit_expr(st.value, scalar_params, workgroup_size)};"
             )
         elif isinstance(st, DeclVar):
             wt = _wgsl_type(st.dtype)
@@ -181,61 +217,96 @@ def _emit_stmts(
                 out.append(f"{indent}var {st.name}: {wt};")
             else:
                 out.append(
-                    f"{indent}var {st.name}: {wt} = {_emit_expr(st.init, scalar_params)};"
+                    f"{indent}var {st.name}: {wt} = {_emit_expr(st.init, scalar_params, workgroup_size)};"
                 )
         elif isinstance(st, Assign):
             out.append(
-                f"{indent}{st.name} {st.op} {_emit_expr(st.value, scalar_params)};"
+                f"{indent}{st.name} {st.op} {_emit_expr(st.value, scalar_params, workgroup_size)};"
             )
         elif isinstance(st, Store):
             out.append(
-                f"{indent}{st.buf}[u32({_emit_expr(st.index, scalar_params)})] = "
-                f"{_emit_expr(st.value, scalar_params)};"
+                f"{indent}{st.buf}[u32({_emit_expr(st.index, scalar_params, workgroup_size)})] = "
+                f"{_emit_expr(st.value, scalar_params, workgroup_size)};"
             )
         elif isinstance(st, AtomicAdd):
-            # Core WGSL lacks native float atomicAdd; emit explicit CAS or comment note.
-            idx_e = _emit_expr(st.index, scalar_params)
-            val_e = _emit_expr(st.value, scalar_params)
+            # Core WGSL lacks native float atomicAdd; emit explicit accumulation fallback.
+            idx_e = _emit_expr(st.index, scalar_params, workgroup_size)
+            val_e = _emit_expr(st.value, scalar_params, workgroup_size)
             out.append(f"{indent}{st.buf}[u32({idx_e})] += {val_e};")
         elif isinstance(st, ForLoop):
             wt = _wgsl_type(st.var_dtype)
             if st.parallel == "grid_stride":
-                start_e = _emit_expr(st.start, scalar_params)
-                stop_e = _emit_expr(st.stop, scalar_params)
+                start_e = _emit_expr(st.start, scalar_params, workgroup_size)
+                stop_e = _emit_expr(st.stop, scalar_params, workgroup_size)
                 out.append(
                     f"{indent}let {st.var}: {wt} = ({start_e}) + {wt}(_global_id.x);"
                 )
                 out.append(f"{indent}if ({st.var} < ({stop_e})) {{")
-                _emit_stmts(st.body, indent + "  ", out, scalar_params)
+                _emit_stmts(st.body, indent + "  ", out, scalar_params, workgroup_size)
                 out.append(f"{indent}}}")
             else:
                 out.append(
-                    f"{indent}for (var {st.var}: {wt} = {_emit_expr(st.start, scalar_params)}; "
-                    f"{st.var} < {_emit_expr(st.stop, scalar_params)}; "
-                    f"{st.var} += {_emit_expr(st.step, scalar_params)}) {{"
+                    f"{indent}for (var {st.var}: {wt} = {_emit_expr(st.start, scalar_params, workgroup_size)}; "
+                    f"{st.var} < {_emit_expr(st.stop, scalar_params, workgroup_size)}; "
+                    f"{st.var} += {_emit_expr(st.step, scalar_params, workgroup_size)}) {{"
                 )
-                _emit_stmts(st.body, indent + "  ", out, scalar_params)
+                _emit_stmts(st.body, indent + "  ", out, scalar_params, workgroup_size)
                 out.append(f"{indent}}}")
         elif isinstance(st, IfStmt):
-            out.append(f"{indent}if ({_emit_expr(st.cond, scalar_params)}) {{")
-            _emit_stmts(st.then_body, indent + "  ", out, scalar_params)
+            out.append(
+                f"{indent}if ({_emit_expr(st.cond, scalar_params, workgroup_size)}) {{"
+            )
+            _emit_stmts(st.then_body, indent + "  ", out, scalar_params, workgroup_size)
             if st.else_body:
                 out.append(f"{indent}}} else {{")
-                _emit_stmts(st.else_body, indent + "  ", out, scalar_params)
+                _emit_stmts(
+                    st.else_body, indent + "  ", out, scalar_params, workgroup_size
+                )
             out.append(f"{indent}}}")
         elif isinstance(st, WhileLoop):
-            out.append(f"{indent}while ({_emit_expr(st.cond, scalar_params)}) {{")
-            _emit_stmts(st.body, indent + "  ", out, scalar_params)
+            out.append(
+                f"{indent}while ({_emit_expr(st.cond, scalar_params, workgroup_size)}) {{"
+            )
+            _emit_stmts(st.body, indent + "  ", out, scalar_params, workgroup_size)
             out.append(f"{indent}}}")
         elif isinstance(st, Barrier):
             if st.kind == "block_sync" or st.kind == "warp_sync":
                 out.append(f"{indent}workgroupBarrier();")
         elif isinstance(st, WarpReduce):
-            out.append(f"{indent}{st.dst} = {st.src};")
+            wt = _wgsl_type(st.dtype)
+            smem = f"_wred_smem_{wt}"
+            out.append(f"{indent}{{")
+            out.append(
+                f"{indent}  let _wr_tid: u32 = (_local_id.z * {wy}u + _local_id.y) * {wx}u + _local_id.x;"
+            )
+            out.append(f"{indent}  let _wr_lane: u32 = _wr_tid % {st.width}u;")
+            out.append(f"{indent}  {smem}[_wr_tid] = {st.src};")
+            out.append(f"{indent}  workgroupBarrier();")
+            out.append(
+                f"{indent}  for (var _wr_off: u32 = {st.width // 2}u; _wr_off > 0u; _wr_off = _wr_off >> 1u) {{"
+            )
+            out.append(f"{indent}    var _wr_next: {wt} = {smem}[_wr_tid];")
+            out.append(f"{indent}    if (_wr_lane + _wr_off < {st.width}u) {{")
+            out.append(
+                f"{indent}      let _wr_other: {wt} = {smem}[_wr_tid + _wr_off];"
+            )
+            if st.op == "sum":
+                out.append(f"{indent}      _wr_next = _wr_next + _wr_other;")
+            elif st.op == "max":
+                out.append(f"{indent}      _wr_next = max(_wr_next, _wr_other);")
+            elif st.op == "min":
+                out.append(f"{indent}      _wr_next = min(_wr_next, _wr_other);")
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}    workgroupBarrier();")
+            out.append(f"{indent}    {smem}[_wr_tid] = _wr_next;")
+            out.append(f"{indent}    workgroupBarrier();")
+            out.append(f"{indent}  }}")
+            out.append(f"{indent}  {st.dst} = {smem}[_wr_tid];")
+            out.append(f"{indent}}}")
         elif isinstance(st, AsyncCopy):
             out.append(
-                f"{indent}{st.dst_shared}[u32({_emit_expr(st.dst_index, scalar_params)})] = "
-                f"{st.src_global}[u32({_emit_expr(st.src_index, scalar_params)})];"
+                f"{indent}{st.dst_shared}[u32({_emit_expr(st.dst_index, scalar_params, workgroup_size)})] = "
+                f"{st.src_global}[u32({_emit_expr(st.src_index, scalar_params, workgroup_size)})];"
             )
         elif isinstance(st, Comment):
             out.append(f"{indent}// {st.text}")
@@ -274,12 +345,15 @@ def emit_wgsl_kernel(kernel: KernelFunc) -> str:
         out.append("};")
         out.append(f"@group(0) @binding({binding_idx}) var<uniform> _params: _Params;")
 
+    wx, wy, wz = kernel.workgroup_size
+    nt = wx * wy * wz
     for sb in kernel.shared_buffers:
         out.append(
             f"var<workgroup> {sb.name}: array<{_wgsl_type(sb.dtype)}, {sb.num_elems}>;"
         )
+    for wr_wt in _collect_warp_reduce_types(kernel.body):
+        out.append(f"var<workgroup> _wred_smem_{wr_wt}: array<{wr_wt}, {nt}>;")
 
-    wx, wy, wz = kernel.workgroup_size
     out.append(f"@compute @workgroup_size({wx}, {wy}, {wz})")
     out.append(
         f"fn {kernel.name}("
@@ -288,7 +362,7 @@ def emit_wgsl_kernel(kernel: KernelFunc) -> str:
         "@builtin(workgroup_id) _workgroup_id: vec3<u32>, "
         "@builtin(num_workgroups) _num_workgroups: vec3<u32>) {"
     )
-    _emit_stmts(kernel.body, "  ", out, scalar_names)
+    _emit_stmts(kernel.body, "  ", out, scalar_names, kernel.workgroup_size)
     out.append("}")
     return "\n".join(out) + "\n"
 
