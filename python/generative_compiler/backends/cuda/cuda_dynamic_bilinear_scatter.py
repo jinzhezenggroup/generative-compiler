@@ -240,6 +240,57 @@ def _match_h_src_factor(
     return cur, h_table_step, h_idx_step, h_is_dyn, h_static_rows, vis
 
 
+def _steps_structurally_equal(
+    plan: typing.Any,
+    a: int,
+    b: int,
+    *,
+    max_depth: int = 8,
+    _memo: dict[tuple[int, int], bool] | None = None,
+) -> bool:
+    """Return True when two plan steps compute identical expressions.
+
+    Used to match rematerialized backward clones (created by MEM004
+    ``dynamic_remat``) of forward basis ``B`` or source-feature gather
+    ``H_src`` steps back to their original forward producers.
+    """
+    if a == b:
+        return True
+    if max_depth <= 0:
+        return False
+    key = (a, b) if a < b else (b, a)
+    if _memo is None:
+        _memo = {}
+    cached = _memo.get(key)
+    if cached is not None:
+        return cached
+    na = plan.steps[a].node
+    nb = plan.steps[b].node
+    if (
+        na.op != nb.op
+        or na.attrs != nb.attrs
+        or na.spec.dtype != nb.spec.dtype
+        or na.spec.shape != nb.spec.shape
+        or len(plan.steps[a].inputs) != len(plan.steps[b].inputs)
+    ):
+        _memo[key] = False
+        return False
+    if na.op == "input":
+        res = na.name == nb.name
+        _memo[key] = res
+        return res
+    if na.op == "constant":
+        res = na.value == nb.value
+        _memo[key] = res
+        return res
+    res = all(
+        _steps_structurally_equal(plan, ia, ib, max_depth=max_depth - 1, _memo=_memo)
+        for ia, ib in zip(plan.steps[a].inputs, plan.steps[b].inputs, strict=True)
+    )
+    _memo[key] = res
+    return res
+
+
 def _collect_consumers(plan: typing.Any) -> list[set[int]]:
     cons: list[set[int]] = [set() for _ in range(len(plan.steps))]
     for idx, st in enumerate(plan.steps):
@@ -470,21 +521,37 @@ def match_bilinear_spline_scatter_regions(
         bwd_internal |= dr_mul_int
 
         # Verify dr_factors == {bwd_select_step, B_bcast, [H_src_bcast]}
+        struct_memo: dict[tuple[int, int], bool] = {}
+        remat_h_clones: set[int] = set()
+        remat_h_vis: set[int] = set()
         bwd_select_step: int | None = None
         saw_b = False
         saw_h = False
         dr_ok = True
         for f_step in dr_factors:
-            # Check basis
+            # Check basis (including MEM004 rematerialized backward clones)
             fb_root, fb_vis = _unwrap_virtual_unary(
                 plan, f_step, ("reshape", "broadcast")
             )
-            if fb_root == b_step and not saw_b:
+            if not saw_b and _steps_structurally_equal(
+                plan, fb_root, b_step, _memo=struct_memo
+            ):
                 saw_b = True
                 continue
-            # Check H_src
-            if h_select_step is not None and fb_root == h_select_step and not saw_h:
+            # Check H_src (including MEM004 rematerialized backward clones)
+            if (
+                h_select_step is not None
+                and not saw_h
+                and _steps_structurally_equal(
+                    plan, fb_root, h_select_step, _memo=struct_memo
+                )
+            ):
                 saw_h = True
+                if fb_root != h_select_step:
+                    remat_h_clones.add(fb_root)
+                    remat_h_vis |= fb_vis
+                else:
+                    h_vis |= fb_vis
                 continue
             # Check bwd_select_step: runtime_indexed_select(dAcc, dst_idx, axes=(0,))
             f_st = plan.steps[fb_root]
@@ -617,17 +684,27 @@ def match_bilinear_spline_scatter_regions(
                 dtype=_dtype,
                 edge_sym=edge_sym,
             )
-            return cand is not None and cand[0] == _spl_fwd and cand[3] == _l_map
+            if cand is not None and cand[0] == _spl_fwd and cand[3] == _l_map:
+                bwd_internal.update(cand[5])
+                return True
+            return False
 
         def _is_same_b(step_id: int, _b_step: int = b_step) -> bool:
             r_id, _ = _unwrap_virtual_unary(plan, step_id, ("reshape", "broadcast"))
-            return r_id == _b_step
+            return _steps_structurally_equal(plan, r_id, _b_step, _memo=struct_memo)
 
         def _is_same_h(step_id: int, _h_sel: int | None = h_select_step) -> bool:
             if _h_sel is None:
                 return False
-            r_id, _ = _unwrap_virtual_unary(plan, step_id, ("reshape", "broadcast"))
-            return r_id == _h_sel
+            r_id, r_vis = _unwrap_virtual_unary(plan, step_id, ("reshape", "broadcast"))
+            matched = _steps_structurally_equal(plan, r_id, _h_sel, _memo=struct_memo)
+            if matched:
+                if r_id != _h_sel:
+                    remat_h_clones.add(r_id)
+                    remat_h_vis.update(r_vis)
+                else:
+                    h_vis.update(r_vis)
+            return matched
 
         # Collect all terminal reduce nodes reachable from bwd_select_step (excluding dr_root chain)
         dr_stop = {dr_root, mul_dx_step, dx_step}
@@ -777,16 +854,24 @@ def match_bilinear_spline_scatter_regions(
         # Assemble candidate absorbed set: all forward & backward intermediates strictly
         # inside this region (excluding fwd_scatter_step and the backward outputs).
         absorbed: set[int] = {spl_fwd_step} | spl_vis | fwd_mul_internal | bwd_internal
-        # Absorb h_select_step (and its virtual wrappers) if exclusively used inside this region!
+        # Absorb h_select_step (and its virtual wrappers + rematerialized clones)
+        # if exclusively used inside this region!
         if h_select_step is not None:
-            h_only_here = True
-            for c_h in consumers[h_select_step]:
-                if c_h not in absorbed and c_h not in h_vis:
-                    h_only_here = False
-                    break
-            if h_only_here:
-                absorbed.add(h_select_step)
-                absorbed |= h_vis
+            h_group = {h_select_step} | h_vis
+            if all(consumers[s] <= (absorbed | h_group) for s in h_group):
+                absorbed |= h_group
+        for h_clone in remat_h_clones:
+            # Collect virtual wrappers reachable from h_clone that are recorded in remat_h_vis.
+            c_group: set[int] = {h_clone}
+            stack_c = [h_clone]
+            while stack_c:
+                cur_c = stack_c.pop()
+                for nxt_c in consumers[cur_c]:
+                    if nxt_c in remat_h_vis and nxt_c not in c_group:
+                        c_group.add(nxt_c)
+                        stack_c.append(nxt_c)
+            if all(consumers[s] <= (absorbed | c_group) for s in c_group):
+                absorbed |= c_group
 
         bwd_outputs = [s for s in (dx_step, db_step, dh_table_step) if s is not None]
         if not bwd_outputs:
