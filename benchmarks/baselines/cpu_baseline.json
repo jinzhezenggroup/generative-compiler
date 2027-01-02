@@ -1,0 +1,134 @@
+{
+  "schema_version": 2,
+  "mode": "quick",
+  "environment": {
+    "python": "3.13.9",
+    "platform": "Linux-6.8.0-136-generic-x86_64-with-glibc2.35",
+    "numpy": "2.5.1",
+    "peak_rss_kb": 1607184
+  },
+  "compiler_metrics": {
+    "reference_graph": "dynamic_mlip_morse_N128_E1536",
+    "bound_extents": {
+      "N": 128,
+      "E": 1536
+    },
+    "ir_node_count_raw": 68,
+    "ir_node_count_opt": 68,
+    "low_ir_kernel_count": 27,
+    "low_ir_total_loads": 58,
+    "low_ir_total_stores": 26,
+    "low_ir_total_atomics": 1,
+    "dynamic_arena_bytes_estimate": 32256,
+    "dynamic_peak_arena_bytes_estimate": 32256
+  },
+  "benchmarks": [
+    {
+      "name": "qc_df_coulomb_ao16_aux48",
+      "domain": "quantum_chemistry",
+      "dtype": "float64",
+      "trace_ms": 2.9034800827503204,
+      "optimize_ms": 2.5375597178936005,
+      "compile_ms": 2134.988998994231,
+      "cache_reload_ms": 8.683409541845322,
+      "ir_node_count_raw": 4,
+      "ir_node_count_opt": 4,
+      "native_cpu": {
+        "first_run_ms": 0.04437565803527832,
+        "median_ms": 0.021589919924736023,
+        "iqr_ms": 0.01185387372970581
+      },
+      "numpy_ref": {
+        "first_run_ms": 0.037439167499542236,
+        "median_ms": 0.014258548617362976,
+        "iqr_ms": 0.0001993030309677124
+      },
+      "speedup_vs_numpy": 0.6604261927357432,
+      "max_abs_err": 1.6653345369377348e-16
+    },
+    {
+      "name": "dynamic_mlip_N128_E1536",
+      "domain": "mlip",
+      "dtype": "float32",
+      "trace_and_diff_ms": 55.956028401851654,
+      "compile_ms": 1612.8747127950191,
+      "ir_node_count_raw": 68,
+      "ir_node_count_opt": 68,
+      "optimizer_ablation": {
+        "live_nodes_before": 68,
+        "live_nodes_after": 68
+      },
+      "native_cpu": {
+        "first_run_ms": 0.2888645976781845,
+        "median_ms": 0.07512420415878296,
+        "iqr_ms": 0.002825632691383362
+      },
+      "energy_abs_err_per_atom": 8.999544817811511e-06,
+      "torch_compile_check": {
+        "available": true,
+        "torch_version": "2.13.0+cpu",
+        "execution_path": {
+          "forward": {
+            "selected_backend": "native_cpu",
+            "fallback_reason": null,
+            "effective_precision": "float64"
+          },
+          "backward": {
+            "selected_backend": "native_cpu",
+            "fallback_reason": null,
+            "effective_precision": "float64"
+          }
+        }
+      }
+    },
+    {
+      "name": "torch_compile_mlp_B32_W32",
+      "domain": "pytorch_fx",
+      "available": true,
+      "dtype": "float32",
+      "native_cpu": {
+        "first_run_ms": 0.8658543229103088,
+        "median_ms": 0.5725231021642685,
+        "iqr_ms": 0.027000904083251953
+      },
+      "eager_ref": {
+        "first_run_ms": 103.24098728597164,
+        "median_ms": 64.97524864971638,
+        "iqr_ms": 9.98729094862938
+      },
+      "speedup_vs_eager": 113.48930445617836,
+      "max_abs_err": 5.587935447692871e-09,
+      "execution_path": {
+        "forward": {
+          "selected_backend": "native_cpu",
+          "fallback_reason": null,
+          "effective_precision": "float32"
+        },
+        "backward": {
+          "selected_backend": "native_cpu",
+          "fallback_reason": null,
+          "effective_precision": "float32"
+        }
+      }
+    },
+    {
+      "name": "jax_jaxpr_mlp_B32_W32",
+      "domain": "jax_jaxpr",
+      "available": true,
+      "dtype": "float32",
+      "lower_and_opt_ms": 11.67147234082222,
+      "compile_ms": 1775.487694889307,
+      "native_cpu": {
+        "first_run_ms": 0.04233233630657196,
+        "median_ms": 0.02500787377357483,
+        "iqr_ms": 0.001084059476852417
+      },
+      "jax_jit_ref": {
+        "first_run_ms": 454.6328205615282,
+        "median_ms": 0.06469525396823883,
+        "iqr_ms": 0.003205612301826477
+      },
+      "max_abs_err": 1.52587890625e-05
+    }
+  ]
+}
