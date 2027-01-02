@@ -49,7 +49,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
 )
 
@@ -85,6 +87,7 @@ _WGSL_MATH: dict[str, str] = {
     "max": "max",
     "atan2": "atan2",
     "popc": "countOneBits",
+    "clz": "countLeadingZeros",
 }
 
 
@@ -176,6 +179,9 @@ def _emit_expr(
     if isinstance(expr, IsNull):
         return "false"
     if isinstance(expr, MathCall):
+        if expr.fn == "ffs":
+            a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
+            return f"select(i32(countTrailingZeros(u32({a0}))) + 1, 0, u32({a0}) == 0u)"
         if expr.fn == "expm1":
             a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
             return f"(exp({a0}) - 1.0f)"
@@ -236,6 +242,8 @@ def _collect_math_helpers(stmts: typing.Sequence[Stmt]) -> frozenset[str]:
             _walk_expr(e.false_val)
         elif isinstance(e, (Load, VectorLoad)):
             _walk_expr(e.index)
+        elif isinstance(e, BitCastOp):
+            _walk_expr(e.value)
 
     def _walk(body: typing.Sequence[Stmt]) -> None:
         for st in body:
@@ -248,6 +256,16 @@ def _collect_math_helpers(stmts: typing.Sequence[Stmt]) -> frozenset[str]:
             elif isinstance(st, (Store, AtomicAdd)):
                 _walk_expr(st.index)
                 _walk_expr(st.value)
+            elif isinstance(st, AtomicOp):
+                _walk_expr(st.index)
+                _walk_expr(st.value)
+                if st.compare is not None:
+                    _walk_expr(st.compare)
+            elif isinstance(st, (WarpBallot, WarpVote)):
+                _walk_expr(st.pred)
+            elif isinstance(st, WarpShuffle):
+                _walk_expr(st.src)
+                _walk_expr(st.lane_or_mask)
             elif isinstance(st, AsyncCopy):
                 _walk_expr(st.dst_index)
                 _walk_expr(st.src_index)
@@ -335,6 +353,16 @@ def _emit_stmts(
                 out.append(f"{indent}{st.buf}[u32({idx_e})] += {val_e};")
             elif st.op == "or":
                 out.append(f"{indent}{st.buf}[u32({idx_e})] |= {val_e};")
+            elif st.op == "and":
+                out.append(f"{indent}{st.buf}[u32({idx_e})] &= {val_e};")
+            elif st.op == "exch":
+                out.append(f"{indent}{st.buf}[u32({idx_e})] = {val_e};")
+            elif st.op == "cas":
+                assert st.compare is not None
+                cmp_e = _emit_expr(st.compare, scalar_params, workgroup_size)
+                out.append(
+                    f"{indent}if ({st.buf}[u32({idx_e})] == ({cmp_e})) {{ {st.buf}[u32({idx_e})] = {val_e}; }}"
+                )
             elif st.op == "max":
                 out.append(
                     f"{indent}{st.buf}[u32({idx_e})] = max({st.buf}[u32({idx_e})], {val_e});"
@@ -351,6 +379,15 @@ def _emit_stmts(
             out.append(
                 f"{indent}{st.dst} = {_emit_expr(st.src, scalar_params, workgroup_size)};"
             )
+        elif isinstance(st, WarpVote):
+            out.append(
+                f"{indent}{st.dst} = bool({_emit_expr(st.pred, scalar_params, workgroup_size)});"
+            )
+        elif isinstance(st, WarpScan):
+            if st.op == "exclusive_sum":
+                out.append(f"{indent}{st.dst} = {_wgsl_type(st.dtype)}(0);")
+            else:
+                out.append(f"{indent}{st.dst} = {st.src};")
         elif isinstance(st, BreakStmt):
             out.append(f"{indent}break;")
         elif isinstance(st, ReturnStmt):

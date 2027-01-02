@@ -47,7 +47,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
 )
 
@@ -246,9 +248,19 @@ def verify_kernel(
                 _check_expr(st.value, scope)
                 counts["atomics"] += 1
             elif isinstance(st, AtomicOp):
+                if st.op == "cas" and st.compare is None:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: AtomicOp('cas') requires compare expr"
+                    )
+                if st.op != "cas" and st.compare is not None:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: AtomicOp({st.op!r}) must not set compare"
+                    )
                 _check_buffer(st.buf, for_write=True, memspace=st.memspace)
                 _check_expr(st.index, scope)
                 _check_expr(st.value, scope)
+                if st.compare is not None:
+                    _check_expr(st.compare, scope)
                 if st.dst is not None:
                     dst_entry = scope.get(st.dst)
                     if dst_entry is None or not dst_entry[1]:
@@ -266,6 +278,31 @@ def verify_kernel(
                 if dst_entry is None or not dst_entry[1]:
                     raise LowIrVerificationError(
                         f"kernel {kernel.name!r}: WarpBallot dst {st.dst!r} must be a mutable DeclVar"
+                    )
+            elif isinstance(st, WarpVote):
+                if st.width not in (2, 4, 8, 16, 32):
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: invalid WarpVote width {st.width}"
+                    )
+                _check_expr(st.pred, scope)
+                dst_entry = scope.get(st.dst)
+                if dst_entry is None or not dst_entry[1]:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: WarpVote dst {st.dst!r} must be a mutable DeclVar"
+                    )
+            elif isinstance(st, WarpScan):
+                if st.width not in (2, 4, 8, 16, 32):
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: invalid WarpScan width {st.width}"
+                    )
+                if st.src not in scope:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: WarpScan source {st.src!r} undeclared"
+                    )
+                dst_entry = scope.get(st.dst)
+                if dst_entry is None or not dst_entry[1]:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: WarpScan dst {st.dst!r} must be a mutable DeclVar"
                     )
             elif isinstance(st, WarpShuffle):
                 if st.width not in (2, 4, 8, 16, 32):

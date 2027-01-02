@@ -48,7 +48,9 @@ from .ir import (
     VectorLoad,
     WarpBallot,
     WarpReduce,
+    WarpScan,
     WarpShuffle,
+    WarpVote,
     WhileLoop,
     is_float_type,
 )
@@ -90,6 +92,8 @@ _CUDA_MATH_F32: dict[str, str] = {
     "atan2": "atan2f",
     "isfinite": "isfinite",
     "popc": "__popc",
+    "clz": "__clz",
+    "ffs": "__ffs",
 }
 
 _CUDA_MATH_F64: dict[str, str] = {
@@ -116,6 +120,8 @@ _CUDA_MATH_F64: dict[str, str] = {
     "atan2": "atan2",
     "isfinite": "isfinite",
     "popc": "__popc",
+    "clz": "__clz",
+    "ffs": "__ffs",
 }
 
 
@@ -207,10 +213,26 @@ def _emit_expr(expr: Expr) -> str:
     if isinstance(expr, BinaryOp):
         lhs = _emit_expr(expr.lhs)
         rhs = _emit_expr(expr.rhs)
+        if expr.rounding == "rn" and expr.dtype in ("f32", "f64"):
+            rn_fn = {
+                ("f32", "+"): "__fadd_rn",
+                ("f32", "-"): "__fsub_rn",
+                ("f32", "*"): "__fmul_rn",
+                ("f32", "/"): "__fdiv_rn",
+                ("f64", "+"): "__dadd_rn",
+                ("f64", "-"): "__dsub_rn",
+                ("f64", "*"): "__dmul_rn",
+                ("f64", "/"): "__ddiv_rn",
+            }.get((expr.dtype, expr.op))
+            if rn_fn is not None:
+                return f"{rn_fn}({lhs}, {rhs})"
         return f"(({lhs}) {expr.op} ({rhs}))"
     if isinstance(expr, FmaOp):
         a, b, c = _emit_expr(expr.a), _emit_expr(expr.b), _emit_expr(expr.c)
-        fn = "fmaf" if expr.dtype == "f32" else "fma"
+        if expr.rounding == "rn":
+            fn = "__fmaf_rn" if expr.dtype == "f32" else "__fma_rn"
+        else:
+            fn = "fmaf" if expr.dtype == "f32" else "fma"
         return f"{fn}({a}, {b}, {c})"
     if isinstance(expr, SelectOp):
         c = _emit_expr(expr.cond)
@@ -218,7 +240,15 @@ def _emit_expr(expr: Expr) -> str:
         f = _emit_expr(expr.false_val)
         return f"(({c}) ? ({t}) : ({f}))"
     if isinstance(expr, CastOp):
-        return f"static_cast<{_cuda_type(expr.dtype)}>({_emit_expr(expr.value)})"
+        inner = _emit_expr(expr.value)
+        if expr.rounding == "rn":
+            if expr.value.dtype == "f64" and expr.dtype == "f32":
+                return f"__double2float_rn({inner})"
+            if expr.value.dtype == "f32" and expr.dtype == "f16":
+                return f"__float2half_rn({inner})"
+            if expr.value.dtype == "f16" and expr.dtype == "f32":
+                return f"__half2float({inner})"
+        return f"static_cast<{_cuda_type(expr.dtype)}>({inner})"
     if isinstance(expr, BitCastOp):
         inner = _emit_expr(expr.value)
         src_dt, dst_dt = expr.value.dtype, expr.dtype
@@ -285,13 +315,22 @@ def _emit_stmts(stmts: typing.Sequence[Stmt], indent: str, out: list[str]) -> No
                 f"{indent}atomicAdd(&{st.buf}[{_emit_expr(st.index)}], {_emit_expr(st.value)});"
             )
         elif isinstance(st, AtomicOp):
-            fn_map = {
-                "add": "atomicAdd",
-                "or": "atomicOr",
-                "max": "atomicMax",
-                "min": "atomicMin",
-            }
-            call = f"{fn_map[st.op]}(&{st.buf}[{_emit_expr(st.index)}], {_emit_expr(st.value)})"
+            idx_e = _emit_expr(st.index)
+            val_e = _emit_expr(st.value)
+            if st.op == "cas":
+                assert st.compare is not None
+                cmp_e = _emit_expr(st.compare)
+                call = f"atomicCAS(&{st.buf}[{idx_e}], {cmp_e}, {val_e})"
+            else:
+                fn_map = {
+                    "add": "atomicAdd",
+                    "or": "atomicOr",
+                    "and": "atomicAnd",
+                    "max": "atomicMax",
+                    "min": "atomicMin",
+                    "exch": "atomicExch",
+                }
+                call = f"{fn_map[st.op]}(&{st.buf}[{idx_e}], {val_e})"
             if st.dst is not None:
                 out.append(f"{indent}{st.dst} = {call};")
             else:
@@ -310,6 +349,7 @@ def _emit_stmts(stmts: typing.Sequence[Stmt], indent: str, out: list[str]) -> No
             shfl_fn = {
                 "idx": "__shfl_sync",
                 "down": "__shfl_down_sync",
+                "up": "__shfl_up_sync",
                 "xor": "__shfl_xor_sync",
             }[st.op]
             mask_e = (
@@ -321,6 +361,46 @@ def _emit_stmts(stmts: typing.Sequence[Stmt], indent: str, out: list[str]) -> No
                 f"{indent}{st.dst} = {shfl_fn}({mask_e}, {_emit_expr(st.src)}, "
                 f"{_emit_expr(st.lane_or_mask)}, {st.width});"
             )
+        elif isinstance(st, WarpVote):
+            vote_fn = "__any_sync" if st.op == "any" else "__all_sync"
+            mask_e = (
+                "0xFFFFFFFFu"
+                if st.width == 32
+                else f"(((1u << {st.width}) - 1u) << ((threadIdx.x & 31) & ~({st.width} - 1)))"
+            )
+            out.append(
+                f"{indent}{st.dst} = ({vote_fn}({mask_e}, {_emit_expr(st.pred)}) != 0);"
+            )
+        elif isinstance(st, WarpScan):
+            ct = _cuda_type(st.dtype)
+            mask_e = (
+                "0xFFFFFFFFu"
+                if st.width == 32
+                else f"(((1u << {st.width}) - 1u) << ((threadIdx.x & 31) & ~({st.width} - 1)))"
+            )
+            out.append(f"{indent}{{")
+            out.append(f"{indent}  {ct} _ws_v = {st.src};")
+            out.append(
+                f"{indent}  const int _ws_lane = static_cast<int>(threadIdx.x) & ({st.width} - 1);"
+            )
+            out.append(
+                f"{indent}  for (int _ws_off = 1; _ws_off < {st.width}; _ws_off <<= 1) {{"
+            )
+            out.append(
+                f"{indent}    const {ct} _ws_n = __shfl_up_sync({mask_e}, _ws_v, _ws_off, {st.width});"
+            )
+            out.append(f"{indent}    if (_ws_lane >= _ws_off) _ws_v += _ws_n;")
+            out.append(f"{indent}  }}")
+            if st.op == "exclusive_sum":
+                out.append(
+                    f"{indent}  const {ct} _ws_prev = __shfl_up_sync({mask_e}, _ws_v, 1, {st.width});"
+                )
+                out.append(
+                    f"{indent}  {st.dst} = (_ws_lane == 0) ? static_cast<{ct}>(0) : _ws_prev;"
+                )
+            else:
+                out.append(f"{indent}  {st.dst} = _ws_v;")
+            out.append(f"{indent}}}")
         elif isinstance(st, BreakStmt):
             out.append(f"{indent}break;")
         elif isinstance(st, ReturnStmt):
@@ -429,6 +509,7 @@ def emit_cuda_kernel(
     kernel: KernelFunc,
     *,
     emit_launch_wrapper: bool = False,
+    static_linkage: bool = False,
 ) -> str:
     """Emit one ``KernelFunc`` as a CUDA C++ ``__global__`` kernel."""
     out: list[str] = []
@@ -441,7 +522,8 @@ def emit_cuda_kernel(
         else:
             lb = f"__launch_bounds__({kernel.launch_bounds[0]}, {kernel.launch_bounds[1]}) "
     params_str = ", ".join(_format_cuda_param(p) for p in kernel.params)
-    out.append(f"__global__ {lb}void {kernel.name}({params_str}) {{")
+    linkage = "static " if static_linkage else ""
+    out.append(f"{linkage}__global__ {lb}void {kernel.name}({params_str}) {{")
     for sb in kernel.shared_buffers:
         if sb.dynamic:
             out.append(f"  extern __shared__ {_cuda_type(sb.dtype)} {sb.name}[];")
