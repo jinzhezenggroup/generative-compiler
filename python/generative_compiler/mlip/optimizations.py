@@ -264,6 +264,83 @@ def tabulate_radial_mlp_program(
 # ---------------------------------------------------------------------------
 
 
+def _find_input_node(program: Program, name: str, err_msg: str) -> Node:
+    """Locate a live input node by name or raise ``KeyError(err_msg)``."""
+    nd = next(
+        (n for n in program.live_nodes if n.op == "input" and n.attrs["name"] == name),
+        None,
+    )
+    if nd is None:
+        raise KeyError(err_msg)
+    return nd
+
+
+def _bcast_const(
+    value: float | Fraction, indices: tuple[Index, ...], dtype: str
+) -> Node:
+    """Broadcast a scalar constant over ``indices``."""
+    return broadcast(
+        constant(value, TensorSpec(dtype=dtype, role="constant")), indices, ()
+    )
+
+
+def _differentiate_edge_energy(
+    edge_energy_program: Program,
+    edge_vec_name: str,
+    energy_output: str,
+    *,
+    not_found_msg: str,
+) -> tuple[Node, Program, Program, Node, Node]:
+    """Differentiate ``E(dr)`` once via Reverse AD, returning ``(dr_node, diff_prog, g_prog, diff_dr, g_dr)``."""
+    from generative_compiler.tensor import ad_program as _adp
+
+    dr_node = _find_input_node(edge_energy_program, edge_vec_name, not_found_msg)
+    if len(dr_node.spec.shape) != 2 or dr_node.spec.shape[1] != 3:
+        raise ValueError(f"Expected edge vector shape (E, 3), got {dr_node.spec.shape}")
+
+    e_idx, xyz_idx = dr_node.spec.indices
+    dtype = dr_node.spec.dtype
+    diff_dr = input_tensor(
+        edge_vec_name,
+        TensorSpec(
+            (e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True
+        ),
+    )
+    diff_prog = _adp._rebuild(edge_energy_program, {dr_node: diff_dr})
+    vjp = transpose_program(
+        diff_prog,
+        (energy_output,),
+        inputs=(edge_vec_name,),
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    )
+    bar_in_name = next(iter(vjp.input_map))
+    g_out_name = next(k for k, v in vjp.output_map.items() if v == edge_vec_name)
+    bar_node = _find_input_node(vjp.program, bar_in_name, bar_in_name)
+    one_s = constant(1, TensorSpec(dtype=bar_node.spec.dtype, role="constant"))
+    g_prog = _adp._rebuild(vjp.program, {bar_node: one_s})
+    return dr_node, diff_prog, g_prog, diff_dr, g_prog.outputs[g_out_name]
+
+
+def _scatter_edge_grad_to_forces(
+    g_dr: Node,
+    src_in: Node,
+    dst_in: Node,
+    n_idx: Index,
+    e_idx: Index,
+    xyz_idx: Index,
+    scale: Fraction,
+) -> Node:
+    """Scatter per-edge gradients ``g_dr`` into conservative atomic forces ``(N, 3)``."""
+    zero_eb = _bcast_const(0, (e_idx, xyz_idx), g_dr.spec.dtype)
+    f_src = add(zero_eb, g_dr, coefficients=(0, scale))
+    f_dst = add(zero_eb, g_dr, coefficients=(0, -scale))
+    return add(
+        runtime_indexed_scatter_add(f_src, ((0, src_in),), (n_idx, xyz_idx)),
+        runtime_indexed_scatter_add(f_dst, ((0, dst_in),), (n_idx, xyz_idx)),
+    )
+
+
 def build_mlip_energy_force_virial_program(
     edge_energy_program: Program,
     *,
@@ -290,55 +367,16 @@ def build_mlip_energy_force_virial_program(
     whenever ``E(dr)`` already represents the total potential energy (including
     any ``1/2`` pair-counting factor or per-atom energy sum ``E = sum_i E_i``).
     """
-    from generative_compiler.tensor import ad_program as _adp
-
-    dr_node = next(
-        (
-            nd
-            for nd in edge_energy_program.live_nodes
-            if nd.op == "input" and nd.attrs["name"] == edge_vec_name
-        ),
-        None,
+    dr_node, diff_prog, _g_prog, diff_dr, g_dr = _differentiate_edge_energy(
+        edge_energy_program,
+        edge_vec_name,
+        energy_output,
+        not_found_msg=f"Edge vector input {edge_vec_name!r} not found",
     )
-    if dr_node is None:
-        raise KeyError(f"Edge vector input {edge_vec_name!r} not found")
-    if len(dr_node.spec.shape) != 2 or dr_node.spec.shape[1] != 3:
-        raise ValueError(f"Expected edge vector shape (E, 3), got {dr_node.spec.shape}")
-
     e_idx, xyz_idx = dr_node.spec.indices
     dtype = dr_node.spec.dtype
     out_dt = virial_dtype or dtype
 
-    diff_dr = input_tensor(
-        edge_vec_name,
-        TensorSpec(
-            (e_idx, xyz_idx), dtype=dtype, role="parameter", differentiable=True
-        ),
-    )
-    diff_prog = _adp._rebuild(edge_energy_program, {dr_node: diff_dr})
-    vjp = transpose_program(
-        diff_prog,
-        (energy_output,),
-        inputs=(edge_vec_name,),
-        allow_external_mask_where=True,
-        allow_comparison_where=True,
-    )
-    bar_in_name = next(iter(vjp.input_map))
-    g_out_name = next(k for k, v in vjp.output_map.items() if v == edge_vec_name)
-
-    # Replace scalar cotangent input bar_energy with exact constant 1.
-    bar_node = next(
-        nd
-        for nd in vjp.program.live_nodes
-        if nd.op == "input" and nd.attrs["name"] == bar_in_name
-    )
-    one_s = constant(1, TensorSpec(dtype=bar_node.spec.dtype, role="constant"))
-    g_prog = _adp._rebuild(vjp.program, {bar_node: one_s})
-    g_dr = g_prog.outputs[g_out_name]  # dE / d(dr_e), shape (E, 3)
-
-    # Share the primal energy node with the exact same input graph.
-    # By the chain rule, dE/dR and -dE/d(strain) always have prefactor 1 for any
-    # E(dr) that represents the total energy (half or full neighbor list).
     _ = half_neighbor_list
     e_node = diff_prog.outputs[energy_output]
     scale = Fraction(1, 1)
@@ -349,19 +387,9 @@ def build_mlip_energy_force_virial_program(
     dst_in = input_tensor(
         dst_index_name, TensorSpec((e_idx,), dtype="int64", role="input")
     )
-
-    # f_dst = -scale * g_dr, f_src = +scale * g_dr
-    zero_e = constant(0, TensorSpec(dtype=dtype, role="constant"))
-    zero_eb = broadcast(zero_e, (e_idx, xyz_idx), ())
-    f_src = add(zero_eb, g_dr, coefficients=(0, scale))
-    f_dst = add(zero_eb, g_dr, coefficients=(0, -scale))
-    forces_src = runtime_indexed_scatter_add(
-        f_src, ((0, src_in),), (n_atoms_index, xyz_idx)
+    forces = _scatter_edge_grad_to_forces(
+        g_dr, src_in, dst_in, n_atoms_index, e_idx, xyz_idx, scale
     )
-    forces_dst = runtime_indexed_scatter_add(
-        f_dst, ((0, dst_in),), (n_atoms_index, xyz_idx)
-    )
-    forces = add(forces_src, forces_dst)
 
     # Virial W_{ab} = -scale * sum_e dr_{e,a} * g_{e,b}
     dr_w = diff_dr if out_dt == dtype else cast(diff_dr, out_dt)
@@ -375,8 +403,6 @@ def build_mlip_energy_force_virial_program(
         "virial": virial,
     }
     if include_atom_virial:
-        # Per-atom virial W_{i,ab} = sum_{e incident to i} (-0.5 * scale) * dr_{e,a} * g_{e,b}.
-        # Guarantees exact conservation: sum_i atom_virial[i] == virial.
         half_w_edge = einsum("ea,eb->eab", dr_w, g_w, coefficient=-scale / 2)
         xyz_b = Index("c2", xyz_idx.space)
         av_src = runtime_indexed_scatter_add(
@@ -791,25 +817,14 @@ def build_edge_geometry_nodes(
 
     # r = sqrt(||dr||^2 + eps), u_xyz = dr / r
     r2 = reduce_sum(multiply(edge_vec, edge_vec), (1,))
-    eps_b = broadcast(
-        constant(_frac(eps), TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
-    )
-    r = sqrt(add(r2, eps_b))
+    r = sqrt(add(r2, _bcast_const(_frac(eps), (e_idx,), dtype)))
     u_xyz = divide(edge_vec, broadcast(r, (e_idx, xyz_idx), (0,)))
 
     # Smooth C^2 quintic switching envelope env(r) in [0, 1].
     inv_span = _frac(1.0 / (r_cut_f - r_smth_f))
-    zero_e = broadcast(
-        constant(0, TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
-    )
-    one_e = broadcast(
-        constant(1, TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
-    )
-    r_smth_e = broadcast(
-        constant(_frac(r_smth_f), TensorSpec(dtype=dtype, role="constant")),
-        (e_idx,),
-        (),
-    )
+    zero_e = _bcast_const(0, (e_idx,), dtype)
+    one_e = _bcast_const(1, (e_idx,), dtype)
+    r_smth_e = _bcast_const(_frac(r_smth_f), (e_idx,), dtype)
     s_raw = add(
         zero_e,
         add(r, r_smth_e, coefficients=(1, -1)),
@@ -822,10 +837,11 @@ def build_edge_geometry_nodes(
     )
     s2 = multiply(s, s)
     s3 = multiply(s2, s)
-    ten_e = broadcast(
-        constant(10, TensorSpec(dtype=dtype, role="constant")), (e_idx,), ()
+    poly = add(
+        add(_bcast_const(10, (e_idx,), dtype), s, coefficients=(1, -15)),
+        s2,
+        coefficients=(1, 6),
     )
-    poly = add(add(ten_e, s, coefficients=(1, -15)), s2, coefficients=(1, 6))
     env = add(one_e, multiply(s3, poly), coefficients=(1, -1))
 
     return SharedEdgeGeometry(
@@ -1425,55 +1441,21 @@ def build_resident_mlip_md_while_loop(
     """
     from generative_compiler.tensor import ad_program as _adp
 
-    dr_node = next(
-        (
-            nd
-            for nd in edge_energy_program.live_nodes
-            if nd.op == "input" and nd.attrs["name"] == edge_vec_name
-        ),
-        None,
+    dr_node, diff_prog, g_prog, _diff_dr, g_dr_base = _differentiate_edge_energy(
+        edge_energy_program,
+        edge_vec_name,
+        energy_output,
+        not_found_msg=f"Edge vector input {edge_vec_name!r} not found in program",
     )
-    if dr_node is None:
-        raise KeyError(f"Edge vector input {edge_vec_name!r} not found in program")
-    if len(dr_node.spec.shape) != 2 or dr_node.spec.shape[1] != 3:
-        raise ValueError(f"Expected edge vector shape (E, 3), got {dr_node.spec.shape}")
     if int(dr_node.spec.shape[0]) != int(max_edges):
         raise ValueError(
             f"edge_energy_program edge count {dr_node.spec.shape[0]} != max_edges {max_edges}"
         )
 
     e_idx, c_idx = dr_node.spec.indices
-    n_idx = Index("n", IndexSpace(f"_array_extent_{n_atoms}", "matrix", n_atoms))
+    n_idx = _arr_index("n", n_atoms)
     ed_dtype = dr_node.spec.dtype
-
-    # 1. Differentiate E(dr) once via Reverse AD -> g_dr = dE / d(dr) of shape (E, 3).
-    diff_dr = input_tensor(
-        edge_vec_name,
-        TensorSpec(
-            (e_idx, c_idx), dtype=ed_dtype, role="parameter", differentiable=True
-        ),
-    )
-    diff_prog = _adp._rebuild(edge_energy_program, {dr_node: diff_dr})
-    vjp = transpose_program(
-        diff_prog,
-        (energy_output,),
-        inputs=(edge_vec_name,),
-        allow_external_mask_where=True,
-        allow_comparison_where=True,
-    )
-    bar_in_name = next(iter(vjp.input_map))
-    g_out_name = next(k for k, v in vjp.output_map.items() if v == edge_vec_name)
-    bar_node = next(
-        nd
-        for nd in vjp.program.live_nodes
-        if nd.op == "input" and nd.attrs["name"] == bar_in_name
-    )
-    one_s = constant(1, TensorSpec(dtype=bar_node.spec.dtype, role="constant"))
-    g_prog = _adp._rebuild(vjp.program, {bar_node: one_s})
-    g_dr_base = g_prog.outputs[g_out_name]
     e_base = diff_prog.outputs[energy_output]
-    # By the chain rule, F = -grad_R E(dr) always has prefactor 1 regardless of
-    # half vs. full neighbor list (pair counting belongs inside E(dr)).
     _ = half_neighbor_list
     scale = Fraction(1, 1)
 
@@ -1527,20 +1509,11 @@ def build_resident_mlip_md_while_loop(
         g_cur = g_sub.outputs["g_dr"]
         if edge_mask_in is not None:
             g_cur = multiply(g_cur, broadcast(edge_mask_in, (e_idx, c_idx), (0,)))
-        zero_eb = broadcast(
-            constant(0, TensorSpec(dtype=ed_dtype, role="constant")),
-            (e_idx, c_idx),
-            (),
-        )
-        f_src = add(zero_eb, g_cur, coefficients=(0, scale))
-        f_dst = add(zero_eb, g_cur, coefficients=(0, -scale))
-        forces_ed = add(
-            runtime_indexed_scatter_add(f_src, ((0, edge_src_in),), (n_idx, c_idx)),
-            runtime_indexed_scatter_add(f_dst, ((0, edge_dst_in),), (n_idx, c_idx)),
+        forces_ed = _scatter_edge_grad_to_forces(
+            g_cur, edge_src_in, edge_dst_in, n_idx, e_idx, c_idx, scale
         )
         forces_out = forces_ed if ed_dtype == dtype else cast(forces_ed, dtype)
-        energy_out = e_sub.outputs["energy"]
-        return energy_out, forces_out
+        return e_sub.outputs["energy"], forces_out
 
     # Standalone energy+forces program for ago == 0 initialization & diagnostics.
     r_ef = input_tensor("r", TensorSpec((n_idx, c_idx), dtype=dtype, role="input"))
