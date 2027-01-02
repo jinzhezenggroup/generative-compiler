@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from generative_compiler.low_ir import (
@@ -137,7 +137,7 @@ def test_val_arithmetic_bitwise_and_reflected_coercion() -> None:
 
     # Unsupported operand types raise TypeError via NotImplemented
     with pytest.raises(TypeError):
-        _ = xf + "bad"  # type: ignore[operator]
+        _ = xf + cast("Any", "bad")
 
 
 def test_val_comparisons_logic_and_helpers() -> None:

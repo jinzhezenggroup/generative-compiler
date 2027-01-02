@@ -853,7 +853,7 @@ class IfBranch:
             )
 
     @contextlib.contextmanager
-    def else_(self) -> typing.Iterator[None]:
+    def else_(self) -> typing.Generator[None, None, None]:
         """Attach an ``else`` body to the preceding ``if_`` / ``elif_`` block."""
         self._validate_else_attach("else_")
         self._has_else = True
@@ -874,7 +874,7 @@ class IfBranch:
         cond: Val | Expr | ScalarLiteral,
         *,
         uniform: bool = False,
-    ) -> typing.Iterator[IfBranch]:
+    ) -> typing.Generator[IfBranch, None, None]:
         """Attach a chained ``else if`` branch and yield a handle for further chaining."""
         self._validate_else_attach("elif_")
         self._has_else = True
@@ -1422,7 +1422,7 @@ class KernelBuilder:
         cond: Val | Expr | ScalarLiteral,
         *,
         uniform: bool = False,
-    ) -> typing.Iterator[IfBranch]:
+    ) -> typing.Generator[IfBranch, None, None]:
         """Structured ``if`` context manager yielding an :class:`IfBranch` handle.
 
         Example::
@@ -1493,7 +1493,7 @@ class KernelBuilder:
         dtype: ScalarType = "i32",
         parallel: ParallelKind = "serial",
         unroll: int | bool | None = None,
-    ) -> typing.Iterator[Val]:
+    ) -> typing.Generator[Val, None, None]:
         """Structured counted loop ``for (var = start; var < stop; var += step)``."""
         start_e = as_expr(start, dtype)
         stop_e = as_expr(stop, dtype)
@@ -1526,7 +1526,7 @@ class KernelBuilder:
         cond: Val | Expr | ScalarLiteral,
         *,
         uniform: bool = False,
-    ) -> typing.Iterator[None]:
+    ) -> typing.Generator[None, None, None]:
         """Structured ``while (cond)`` loop."""
         cond_e = as_expr(cond, "bool")
         self._push_block()
