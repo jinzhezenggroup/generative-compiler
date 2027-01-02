@@ -34,6 +34,17 @@ Architecture & Package Governance
     :mod:`generative_compiler.pt2_export`,
     :mod:`generative_compiler.tf_graphdef`).
 
+- **Zero-NumPy Core Package & Self-Hosted CPU Runtime**: Removed ``numpy`` and
+  ``array-api-compat`` from required core dependencies (now optional under the
+  ``[numpy]``, ``[torch]``, and ``[jax]`` extras). Added pure-stdlib
+  :class:`~generative_compiler.backends.cpu.HostTensor`, self-hosted zero-NumPy
+  native CPU execution (:func:`~generative_compiler.backends.cpu.compile_selfhosted_cpu`,
+  :func:`~generative_compiler.backends.cpu.compile_selfhosted_low_ir`,
+  :func:`~generative_compiler.backends.cpu.eval_program_selfhosted`),
+  zero-NumPy ``weights.bin`` packing, NumPy-free FFT codegen/CPU execution, and
+  self-hosted 1D cubic/quintic (DP-compress) Hermite tabulation
+  (:func:`~generative_compiler.backends.cpu.tabulate_radial_mlp_program_selfhosted`).
+
 - **Public API Snapshot Contract**: Added SemVer backwards-compatibility
   contract tests across the 8 canonical public packages
   (``generative_compiler``, ``ir``, ``ad``, ``opt``, ``low_ir``, ``backends``,

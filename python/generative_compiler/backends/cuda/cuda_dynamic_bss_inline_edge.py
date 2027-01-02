@@ -402,7 +402,10 @@ def _extract_static_array(
     step_idx: int,
     weight_feeds: typing.Mapping[str, typing.Any],
 ) -> np.ndarray | None:
-    import numpy as np  # noqa: TID251
+    try:
+        import numpy as np  # noqa: TID251
+    except ImportError:
+        return None
 
     node = plan.steps[step_idx].node
     if node.op == "constant":
@@ -432,7 +435,10 @@ def _analyze_x_and_spline_cutoffs(
 
     Returns ``(active_c_by_l, r_cut_max, r_cut_ang, x_is_r_plus_const, x_eps)``.
     """
-    import numpy as np  # noqa: TID251
+    try:
+        import numpy as np  # noqa: TID251
+    except ImportError:
+        return (tuple([bss.n_c] * bss.n_l), 1e6, 1e6, False, 1e-12)
 
     n_l, n_c = bss.n_l, bss.n_c
     coeffs = _extract_static_array(plan, bss.coeffs_step, weight_feeds)

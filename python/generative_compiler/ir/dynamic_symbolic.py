@@ -1363,37 +1363,19 @@ def pack_dynamic_weights_blob(
                 struct.pack(f"<{len(table_vals)}q", *(int(v) for v in table_vals))
             )
 
+    from generative_compiler.common.weight_packing import pack_weight_tensor_bytes
+
     weight_entries = manifest["weights_bin"]["weights"]
-    if weight_entries:
-        import numpy as np  # noqa: TID251
     for entry in weight_entries:
         name = entry["name"]
-        raw_input = weights[name]
-        dtype = entry["dtype"]
-        storage_dtype = entry["storage_dtype"]
-        raw_arr = np.asarray(raw_input)
-        if dtype == "int64" and raw_arr.dtype != np.dtype("int64"):
-            raise ValueError(f"weight {name!r} must be an int64 array")
-        arr = np.asarray(raw_arr, dtype=np.dtype(dtype))
-        if list(arr.shape) != entry["shape"]:
-            raise ValueError(
-                f"weight {name!r} shape mismatch: expected {entry['shape']}, got {list(arr.shape)}"
-            )
-        if dtype in ("float32", "float64") and not np.all(np.isfinite(arr)):
-            raise ValueError(f"weight {name!r} contains non-finite values")
-        if storage_dtype == "float16":
-            packed = np.asarray(arr, dtype=np.float16)
-            if not np.all(np.isfinite(packed)):
-                raise ValueError(
-                    f"weight {name!r} overflows float16 representation; use weight_storage_dtype='float32'"
-                )
-            raw = packed.tobytes()
-        else:
-            raw = arr.tobytes()
-        if len(raw) != entry["blob_nbytes"]:
-            raise ValueError(
-                f"weight {name!r} byte length mismatch: expected {entry['blob_nbytes']}, got {len(raw)}"
-            )
+        raw = pack_weight_tensor_bytes(
+            weights[name],
+            name=name,
+            dtype=entry["dtype"],
+            expected_shape=entry["shape"],
+            storage_dtype=entry["storage_dtype"],
+            expected_nbytes=entry["blob_nbytes"],
+        )
         blob_parts.append(raw)
 
     weights_blob = b"".join(blob_parts)

@@ -3319,9 +3319,12 @@ def fold_static_weight_subgraphs(
     Keeps :mod:`generative_compiler.tensor.optimize` NumPy-free at import time
     by loading NumPy and the reference interpreter lazily on invocation.
     """
-    import numpy as np  # noqa: TID251
+    try:
+        import numpy as np  # noqa: TID251
 
-    from ..ir.interpreter import execute
+        from ..ir.interpreter import execute
+    except ImportError:
+        return program, dict(weight_feeds)
 
     feeds_out: dict[str, typing.Any] = dict(weight_feeds)
     excluded = frozenset(exclude_names)

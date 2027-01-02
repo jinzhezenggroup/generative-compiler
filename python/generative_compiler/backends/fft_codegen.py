@@ -28,23 +28,24 @@ import threading
 import typing
 from pathlib import Path
 
-import numpy as np
-
 from generative_compiler.common.cuda_target import normalize_cuda_architecture
 
 from ._linalg_lowir import emit_cuda_scale_complex_low_ir_kernels
-from .native_jit import (
-    _atomic_build_shared,
+from .cpu.selfhosted_runtime import (
+    HostTensor,
     _default_cache_dir,
     _find_cxx_compiler,
-    _find_nvcc,
     _load_cdll,
-    _resolve_nvcc_arch_flags,
+)
+from .cpu.selfhosted_runtime import (
+    _atomic_build_shared as _cpu_atomic_build_shared,
 )
 
 if typing.TYPE_CHECKING:
     import os
     from collections.abc import Sequence
+
+    import numpy as np  # noqa: TID251
 
 
 CPU_FFT_SOURCE_HEADER = r"""
@@ -436,7 +437,6 @@ class CompiledNativeFFT:
         self.scale = scale
         self._ctx = ctx
         self._lock = threading.RLock()
-        self._np_dtype = np.complex128 if dtype == "complex128" else np.complex64
 
         if backend == "cpu":
             fn_name = "gc_fft_cpu_f64" if dtype == "complex128" else "gc_fft_cpu_f32"
@@ -514,16 +514,45 @@ class CompiledNativeFFT:
             if rc != 0:
                 raise RuntimeError(f"Native {self.backend} FFT failed (rc={rc})")
 
+    def run_host_tensor(self, x: HostTensor) -> HostTensor:
+        """Execute native CPU N-D FFT directly on a zero-NumPy ``HostTensor``."""
+        if self.backend != "cpu":
+            raise ValueError("run_host_tensor currently supports backend='cpu'")
+        if x.shape != self.shape:
+            raise ValueError(
+                f"FFT input shape mismatch: got {x.shape}, expected {self.shape}"
+            )
+        src = (
+            x
+            if x.dtype == self.dtype
+            else HostTensor.from_flat(
+                [complex(v) for v in x.flat()], self.shape, dtype=self.dtype
+            )
+        )
+        out = HostTensor.zeros(self.shape, dtype=self.dtype)
+        self.run_raw_ptrs(
+            src.data_ptr,
+            out.data_ptr,
+            in_is_device=False,
+            out_is_device=False,
+            stream=0,
+            sync=True,
+        )
+        return out
+
     def run(self, x: np.ndarray) -> np.ndarray:
         """Execute native N-D FFT on a NumPy complex or real array."""
-        arr = np.asarray(x, dtype=self._np_dtype)
+        import numpy as np  # noqa: TID251
+
+        np_dtype = np.complex128 if self.dtype == "complex128" else np.complex64
+        arr = np.asarray(x, dtype=np_dtype)
         if arr.shape != self.shape:
             raise ValueError(
                 f"FFT input shape mismatch: got {arr.shape}, expected {self.shape}"
             )
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
-        out = np.empty(self.shape, dtype=self._np_dtype)
+        out = np.empty(self.shape, dtype=np_dtype)
         self.run_raw_ptrs(
             int(arr.ctypes.data),
             int(out.ctypes.data),
@@ -578,8 +607,6 @@ def compile_native_fft(
 
     if backend == "cpu":
         cxx = _find_cxx_compiler()
-        if cxx is None:
-            raise RuntimeError("No C++17 compiler found for native CPU FFT")
         h = hashlib.sha256()
         h.update(b"native_fft_cpu_v1\0")
         h.update(cxx.encode("utf-8"))
@@ -597,9 +624,8 @@ def compile_native_fft(
             cmd.extend([str(src), "-o", str(out)])
             return cmd
 
-        so_path = _atomic_build_shared(
+        so_path = _cpu_atomic_build_shared(
             source_text=CPU_FFT_SOURCE_HEADER,
-            suffix=".cpp",
             build_key=build_key,
             cache_dir=cdir,
             compile_cmd_fn=_cpu_cmd,
@@ -618,6 +644,12 @@ def compile_native_fft(
 
     if backend != "cuda":
         raise ValueError(f"Unsupported FFT backend {backend!r}")
+    from .native_jit import (
+        _atomic_build_shared,
+        _find_nvcc,
+        _resolve_nvcc_arch_flags,
+    )
+
     nvcc = _find_nvcc()
     if nvcc is None:
         raise RuntimeError("No nvcc compiler found for native cuFFT compilation")
