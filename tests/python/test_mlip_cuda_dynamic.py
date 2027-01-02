@@ -1095,6 +1095,9 @@ def test_shared_cuda_dag_schedule_and_universal_dynamic_passes() -> None:
         # Scalar reduce over a virtual op (astype + multiply) tests virtual root dep collection
         e_tot = tr.sum(tr.multiply(tr.astype(e_atom, "float64"), 1.0), axis=0)
 
+    # Disable pre-AD linear-map push here so the batched (4, E, 32)@(4, 32, 32)
+    # GEMM remains on E (rather than being scatter-pushed to N and contracted
+    # with w_out) and directly exercises cublasGemmStridedBatchedEx lowering.
     traced = build_edge_energy_and_grad_program(
         e_tot,
         atom_energy_node=e_atom,
@@ -1107,6 +1110,7 @@ def test_shared_cuda_dag_schedule_and_universal_dynamic_passes() -> None:
         },
         symbol_order=("N", "E"),
         index_target_symbols={"dst_idx": "N"},
+        enable_linear_map_push=False,
     )
     bundle = compile_dynamic_program(
         traced.program,

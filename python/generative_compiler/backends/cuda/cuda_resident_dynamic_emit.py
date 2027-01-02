@@ -259,6 +259,7 @@ class EvalChunkInfo:
     chunk_stmt: str = ""
     mode1_band_stmt: str = ""
     mode2_chunk_stmt: str = ""
+    mode1_skips_pre_zero: bool = False
     is_dst_csr_reduction: bool = False
     is_pointwise_node_op: bool = False
     reads_dst_only_node_slots: frozenset[int] = frozenset()
@@ -2018,7 +2019,7 @@ def emit_cuda_resident_dynamic_source(
     ):
         canonical_csr_map_slot = dyn_slot_id[sym_roles.canonical_dst_idx_step]
     nl_receiver_csr_budget = ReceiverCsrBudget.from_target(plan.target)
-    nl_receiver_csr_launches: dict[int, tuple[str, str, str]] = {}
+    nl_receiver_csr_launches: dict[int, tuple[str, str, str, str, str, bool]] = {}
     load_time_stmts: list[str] = []
     topo_eval_stmts: list[str] = []
     eval_stmts: list[str] = []
@@ -2111,7 +2112,12 @@ def emit_cuda_resident_dynamic_source(
         *,
         uses_offs_ptr: bool = False,
     ) -> bool:
-        """Return True iff every step in ``step_ids`` is strictly pointwise on leading ``node_sym``."""
+        """Return True iff every step in ``step_ids`` is strictly row-local on leading ``node_sym``.
+
+        Allows pointwise ops, axis-0-preserving views/concats/gathers, trailing-axis
+        reductions (e.g. RMSNorm/LayerNorm), and static-weight row-local ``einsum``
+        contractions whose leading ``node_sym`` axis is uncontracted and never permuted.
+        """
         if _rb_node_sym is None or _rb_node_sid < 0 or uses_offs_ptr:
             return False
         for sl in (*writes_rw, *reads_rw):
@@ -2131,18 +2137,80 @@ def emit_cuda_resident_dynamic_source(
             all_s.add(s_root)
             all_s.update(_collect_virtual_deps(plan, s_root))
         for s_cur in all_s:
-            op_c = plan.steps[s_cur].node.op
+            st_c = plan.steps[s_cur]
+            nd_c = st_c.node
+            op_c = nd_c.op
+            sh_c = sym_shapes[s_cur]
+            if all(d.is_static for d in sh_c):
+                continue
             if op_c in (
                 "runtime_indexed_select",
                 "runtime_indexed_scatter_add",
                 "runtime_indexed_max",
-                "gather",
                 "scatter_add",
-                "reduce",
-                "einsum",
                 "sampled_contract",
             ):
                 return False
+            if not (
+                sh_c
+                and sh_c[0] == SymDim(_rb_node_sym, 1)
+                and all(d.is_static for d in sh_c[1:])
+            ):
+                return False
+            if op_c == "transpose":
+                axes = tuple(int(a) for a in nd_c.attrs.get("axes", ()))
+                if not axes or axes[0] != 0:
+                    return False
+            elif op_c == "slice":
+                ranges = tuple(nd_c.attrs.get("ranges", ()))
+                if not ranges or not st_c.inputs:
+                    return False
+                if int(ranges[0][0]) != 0 or int(ranges[0][1]) != int(
+                    plan.steps[st_c.inputs[0]].node.spec.shape[0]
+                ):
+                    return False
+            elif op_c in ("gather", "indexed_gather", "concat"):
+                if int(nd_c.attrs.get("axis", 0)) == 0:
+                    return False
+            elif op_c == "reduce":
+                red_axes = tuple(int(a) for a in nd_c.attrs.get("axes", ()))
+                if 0 in red_axes or not st_c.inputs:
+                    return False
+                in_sh = sym_shapes[st_c.inputs[0]]
+                if not (
+                    in_sh
+                    and in_sh[0] == SymDim(_rb_node_sym, 1)
+                    and all(d.is_static for d in in_sh[1:])
+                ):
+                    return False
+            elif op_c == "einsum":
+                if len(st_c.inputs) != 2:
+                    return False
+                labels = tuple(
+                    tuple(int(v) for v in lbl) for lbl in nd_c.attrs["labels"]
+                )
+                out_lbl = tuple(int(v) for v in nd_c.attrs["output"])
+                if len(labels) != 2 or not out_lbl:
+                    return False
+                st0 = all(d.is_static for d in sym_shapes[st_c.inputs[0]])
+                st1 = all(d.is_static for d in sym_shapes[st_c.inputs[1]])
+                if st0 == st1:
+                    return False
+                dyn_pos = 1 if st0 else 0
+                w_pos = 0 if st0 else 1
+                x_lbl, w_lbl = labels[dyn_pos], labels[w_pos]
+                in_sh = sym_shapes[st_c.inputs[dyn_pos]]
+                if not (
+                    in_sh
+                    and in_sh[0] == SymDim(_rb_node_sym, 1)
+                    and all(d.is_static for d in in_sh[1:])
+                    and bool(x_lbl)
+                    and x_lbl[0] == out_lbl[0]
+                    and x_lbl[0] not in w_lbl
+                    and x_lbl.count(x_lbl[0]) == 1
+                    and out_lbl.count(out_lbl[0]) == 1
+                ):
+                    return False
         return True
 
     def _add_eval(
@@ -2161,6 +2229,7 @@ def emit_cuda_resident_dynamic_source(
         chunk_stmt: str = "",
         mode1_band_stmt: str = "",
         mode2_chunk_stmt: str = "",
+        mode1_skips_pre_zero: bool = False,
         reads_scratch: bool = False,
         writes_scratch: bool = False,
         scratch_producer_op: int | None = None,
@@ -2204,6 +2273,7 @@ def emit_cuda_resident_dynamic_source(
                 chunk_stmt=chunk_stmt or stmt,
                 mode1_band_stmt=mode1_band_stmt or chunk_stmt or stmt,
                 mode2_chunk_stmt=mode2_chunk_stmt or chunk_stmt or stmt,
+                mode1_skips_pre_zero=mode1_skips_pre_zero,
                 is_dst_csr_reduction=is_dst_csr_reduction,
                 is_pointwise_node_op=is_pointwise_node_op,
                 reads_dst_only_node_slots=reads_dst_only_node_slots,

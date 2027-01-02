@@ -10,6 +10,9 @@ from fractions import Fraction
 import numpy as np
 
 from generative_compiler.array_api import namespace as ns
+from generative_compiler.opt.linear_map_push import (
+    push_linear_maps as push_linear_maps,
+)
 from generative_compiler.tensor import (
     Index,
     Program,
@@ -20,9 +23,6 @@ from generative_compiler.tensor import (
     transpose_program,
 )
 from generative_compiler.tensor import ir as tensor_ir
-from generative_compiler.tensor.linear_map_push import (
-    push_linear_maps as push_linear_maps,
-)
 from generative_compiler.tensor.moment_contraction_push import (
     push_post_aggregation_moment_contractions as push_post_aggregation_moment_contractions,
 )

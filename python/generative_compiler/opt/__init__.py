@@ -58,6 +58,10 @@ from .graph_macro_tile import (
     analyze_graph_message_macro_tiles,
     plan_and_apply_macro_tile_remat,
 )
+from .linear_map_push import (
+    LinearMapPushStats,
+    push_linear_maps,
+)
 from .materialization import (
     MaterializationDecision,
     MaterializationFootprint,
@@ -171,6 +175,7 @@ __all__ = [
     "ContractionSearchResult",
     "DirectGemmMatch",
     "GraphMessageMacroTile",
+    "LinearMapPushStats",
     "MacroTileRematPlan",
     "MaterializationDecision",
     "MaterializationFootprint",
@@ -217,6 +222,7 @@ __all__ = [
     "precision_execution_contracts",
     "prepare_for_backend",
     "prune_ad_zero_branches",
+    "push_linear_maps",
     "reassociate_einsums",
     "register_schedule_estimator",
     "remap_precision_execution",

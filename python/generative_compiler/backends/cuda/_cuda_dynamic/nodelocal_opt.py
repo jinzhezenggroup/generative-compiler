@@ -1100,7 +1100,7 @@ def make_gather_add_row_loader(
                 f"+ static_cast<int64_t>({r_expr}) * 32LL + static_cast<int64_t>({c_expr}))"
             )
         if tbl_s in fp16_dyn_steps:
-            return f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_t}) + ({flat_e})))"
+            return f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_t}) + ({flat_e})))"
         return (
             f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_t}) + ({flat_e}))"
         )
@@ -1332,7 +1332,7 @@ def emit_opt_warp_sampled_contract(
             off_e = f"__ldg(dyn_offs + {sl})" if eff_use_offs_ptr else f"dyn_off_{sl}"
             flat_e = f"static_cast<size_t>(node_i) * {rows_dim * k_sc}ULL + {r_idx * k_sc}u + static_cast<unsigned int>(l_lane)"
             if src in fp16_dyn_steps:
-                return f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_e}) + ({flat_e})))"
+                return f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_e}) + ({flat_e})))"
             return f"__ldg(reinterpret_cast<const float*>(dyn_arena + {off_e}) + ({flat_e}))"
         return None
 

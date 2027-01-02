@@ -151,7 +151,15 @@ __global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
   }}"""
         return ksrc, launch
     if rc_spec is not None:
-        rc_ksrc, rc_full, rc_pre_zero, rc_chunk = emit_receiver_csr_kernel_and_launches(
+        (
+            rc_ksrc,
+            rc_full,
+            rc_pre_zero,
+            rc_chunk,
+            rc_m1_band,
+            rc_m2_chunk,
+            rc_m1_skip_pz,
+        ) = emit_receiver_csr_kernel_and_launches(
             rc_spec,
             kname=kname,
             prefix=prefix,
@@ -175,6 +183,9 @@ __global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
             rc_full,
             rc_pre_zero,
             rc_chunk,
+            rc_m1_band,
+            rc_m2_chunk,
+            rc_m1_skip_pz,
         )
         return rc_ksrc, rc_full
     sc_smem_decl_nl = ""
@@ -263,13 +274,28 @@ __global__ void __launch_bounds__(256, {_is_min_ctas}) {kname}(
     _ctas_smem_lb = smem_per_sm_nl // _smem_blk_lb
     _ctas_64r_lb = _regs_sm_lb // (64 * threads_per_blk)
     nl_min_ctas_main = max(2, min(_max_blk_lb, _ctas_smem_lb, _ctas_64r_lb))
+    _sc_band_params = (
+        ",\n    const int32_t* __restrict__ d_band_rptr = nullptr,\n"
+        "    int32_t band_n0 = 0,\n"
+        "    int32_t band_n1 = 0"
+        if reg_scatters
+        else ""
+    )
+    _sc_band_clamp = (
+        "  if (d_band_rptr != nullptr) {\n"
+        "    const int64_t _be = static_cast<int64_t>(__ldg(d_band_rptr + band_n1) - __ldg(d_band_rptr + band_n0));\n"
+        "    if (_be < n_nodes) n_nodes = (_be > 0LL ? _be : 0LL);\n"
+        "  }\n"
+        if reg_scatters
+        else ""
+    )
     ksrc = f"""
 template <int kNodeW, int kNodesPerBlk>
 __global__ void __launch_bounds__(kNodeW * kNodesPerBlk, (kNodesPerBlk == 1 ? 4 : {nl_min_ctas_main})) {kname}(
     int64_t n_nodes,
     const uint8_t* __restrict__ static_arena,
-    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}) {{
-{smem_decl_nl}  constexpr int kNodeShift = (kNodeW == 8) ? 3 : ((kNodeW == 16) ? 4 : 5);
+    uint8_t* __restrict__ dyn_arena{smem_slot_params}{sym_params}{_sc_band_params}) {{
+{smem_decl_nl}{_sc_band_clamp}  constexpr int kNodeShift = (kNodeW == 8) ? 3 : ((kNodeW == 16) ? 4 : 5);
   const int node_in_blk = (kNodesPerBlk == 1) ? 0 : (threadIdx.x >> kNodeShift);
   const int l_lane = threadIdx.x & (kNodeW - 1);
   const unsigned node_mask = (kNodeW == 8)

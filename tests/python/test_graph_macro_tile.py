@@ -837,3 +837,441 @@ def test_rejected_receiver_bands_fallback_to_standard_coalescing(
         b_rej.manifest["chunked_capped_slots"] == b_off.manifest["chunked_capped_slots"]
     )
     assert b_rej.manifest["chunk_size"] == b_off.manifest["chunk_size"]
+
+
+def test_receiver_band_row_local_node_bridges_and_band_scoped_csr() -> None:
+    """Row-local node reduce (RMSNorm) and static-weight einsum stay inside receiver bands."""
+    from fractions import Fraction
+
+    from generative_compiler.tensor.ir import power
+
+    n_nodes, n_edges, width = 7, 23, 64
+    n_sp = _sp("n", n_nodes)
+    e_sp = _sp("e", n_edges)
+    c_sp = _sp("c", width)
+
+    e_in = input_tensor(
+        "e_in",
+        TensorSpec(
+            (Index("e", e_sp), Index("c", c_sp)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
+    )
+    dst_idx = input_tensor(
+        "dst_idx", TensorSpec((Index("e", e_sp),), dtype="int64", role="input")
+    )
+    rng = np.random.default_rng(99)
+    w_node = input_tensor(
+        "w_node",
+        TensorSpec((Index("c", c_sp), Index("d", c_sp)), dtype="float32", role="input"),
+    )
+    w_edge = input_tensor(
+        "w_edge",
+        TensorSpec(
+            (Index("c", c_sp), Index("d2", c_sp)), dtype="float32", role="input"
+        ),
+    )
+    weights = {
+        "w_node": rng.normal(0.0, 0.2, size=(width, width)).astype(np.float32),
+        "w_edge": rng.normal(0.0, 0.2, size=(width, width)).astype(np.float32),
+    }
+
+    # Edge transform -> dst_idx scatter -> row-local RMSNorm reduce + static-weight N GEMM
+    # -> dst_idx gather back to E -> edge transform -> final dst_idx scatter.
+    e_mid = tanh(einsum("ec,cd->ed", e_in, w_edge))
+    agg0 = runtime_indexed_scatter_add(
+        e_mid, ((0, dst_idx),), (Index("n", n_sp), Index("c", c_sp))
+    )
+    sq_sum = reduce_sum(multiply(agg0, agg0), (1,))
+    eps = broadcast(
+        constant(("1/1000000",), TensorSpec((), dtype="float32", role="constant")),
+        (Index("n", n_sp),),
+        (),
+    )
+    inv_rms = power(add(sq_sum, eps), Fraction(-1, 2))
+    inv_rms_b = broadcast(inv_rms, (Index("n", n_sp), Index("c", c_sp)), (0,))
+    normed = multiply(agg0, inv_rms_b)
+    proj_n = einsum("nc,cd->nd", normed, w_node)
+    gathered_n = runtime_indexed_select(proj_n, ((0, dst_idx),), Index("e", e_sp))
+    e_out = multiply(e_mid, gathered_n)
+    agg1 = runtime_indexed_scatter_add(
+        e_out, ((0, dst_idx),), (Index("n", n_sp), Index("c", c_sp))
+    )
+    loss = reduce_sum(multiply(agg1, agg1), (0, 1))
+    prog = Program({"loss": loss})
+
+    dyn_axes = {"e_in": {0: "E"}, "dst_idx": {0: "E"}}
+    sym_order = ("N", "E")
+    idx_targets = {"dst_idx": "N"}
+
+    nodes, ins, _ = _occurrences(prog, False)
+    sym_shapes = _infer_step_sym_shapes(nodes, ins, dyn_axes, sym_order, idx_targets)
+    _, _, dst_step, _ = analyze_graph_message_macro_tiles(
+        prog,
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        index_target_symbols=idx_targets,
+    )
+    assert dst_step is not None
+    tile_phase, _, _, band_local_nodes, internal_reds = compute_macro_tile_phases(
+        nodes, sym_shapes, "E", "N", dst_step
+    )
+    # Entire single-hop bridge (agg0 -> reduce -> rsqrt -> normed -> proj_n -> gathered_n)
+    # stays in ONE receiver-band tile phase!
+    assert max(tile_phase) == 0
+    assert len(internal_reds) >= 1
+    assert len(band_local_nodes) >= 4
+
+    bundle = compile_dynamic_program(
+        prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        weight_feeds=weights,
+        index_target_symbols=idx_targets,
+        target="sm_120",
+        gemm_precision="fp32",
+        enable_macro_tile=True,
+    )
+    assert isinstance(bundle, CudaResidentDynamicBundle)
+    assert bundle.manifest["macro_tile_receiver_band_segments"] >= 1
+    # Verify band-scoped CSR kernel parameter `int32_t row_off = 0` is emitted!
+    assert "int32_t row_off = 0" in bundle.cuda_source
+
+
+def _gsp(size: int) -> IndexSpace:
+    return IndexSpace(f"_array_extent_{size}", "matrix", size)
+
+
+def test_conditional_concat_lowp_uses_safe_volatile_ldg() -> None:
+    """Verify BF16/FP16 dynamic loads inside conditional concat branches use gqc_ldg_lowp.
+
+    Regression guard against CUDA 12.x `<cuda_bf16.hpp>` / `<cuda_fp16.hpp>`
+    non-volatile `asm` `__ldg` overloads being speculatively hoisted by NVVM LICM
+    above `if`/`else if` concat branches where unsigned index subtraction underflows.
+    """
+    from generative_compiler.tensor.ir import concat
+
+    e_sp = _gsp(23)
+    k_sp = _gsp(16)
+    c6 = _gsp(6)
+    c10 = _gsp(10)
+    c14 = _gsp(14)
+    c18 = _gsp(18)
+    c48 = _gsp(48)
+
+    x_in = input_tensor(
+        "x_in",
+        TensorSpec((Index("e", e_sp), Index("k", k_sp)), dtype="float32", role="input"),
+    )
+    scale = input_tensor(
+        "scale",
+        TensorSpec(
+            (Index("e", e_sp), Index("u", _gsp(1))), dtype="float32", role="input"
+        ),
+    )
+    rng = np.random.default_rng(7)
+    w_a = input_tensor(
+        "w_a",
+        TensorSpec((Index("k", k_sp), Index("a", c6)), dtype="float32", role="input"),
+    )
+    w_b = input_tensor(
+        "w_b",
+        TensorSpec((Index("k", k_sp), Index("b", c10)), dtype="float32", role="input"),
+    )
+    w_c = input_tensor(
+        "w_c",
+        TensorSpec((Index("k", k_sp), Index("c", c14)), dtype="float32", role="input"),
+    )
+    w_d = input_tensor(
+        "w_d",
+        TensorSpec((Index("k", k_sp), Index("d", c18)), dtype="float32", role="input"),
+    )
+    weights = {
+        "w_a": rng.normal(0.0, 0.2, size=(16, 6)).astype(np.float32),
+        "w_b": rng.normal(0.0, 0.2, size=(16, 10)).astype(np.float32),
+        "w_c": rng.normal(0.0, 0.2, size=(16, 14)).astype(np.float32),
+        "w_d": rng.normal(0.0, 0.2, size=(16, 18)).astype(np.float32),
+    }
+
+    a = einsum("ek,ka->ea", x_in, w_a)
+    b = einsum("ek,kb->eb", x_in, w_b)
+    c = einsum("ek,kc->ec", x_in, w_c)
+    d = einsum("ek,kd->ed", x_in, w_d)
+    cat = concat((a, b, c, d), 1, Index("c48", c48))
+    out = multiply(
+        cat, broadcast(reshape(scale, (Index("e", e_sp),)), cat.spec.indices, (0,))
+    )
+    prog = Program({"out": out})
+
+    for prec in ("bf16", "fp16"):
+        bundle = compile_dynamic_program(
+            prog,
+            backend="cuda",
+            dynamic_axes={"x_in": {0: "E"}, "scale": {0: "E"}},
+            symbol_order=("E",),
+            weight_feeds=weights,
+            target="sm_120",
+            gemm_precision=prec,
+        )
+        src = bundle.cuda_source
+        assert "gqc_ldg_lowp(" in src
+        assert "__ldg(reinterpret_cast<const __nv_bfloat16*" not in src
+        assert "__ldg(reinterpret_cast<const __half*" not in src
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("gemm_precision", ["bf16", "fp16"])
+def test_conditional_concat_lowp_gpu_no_speculative_ima(
+    gemm_precision: str,
+    tmp_path: object,
+) -> None:
+    """Real GPU execution of mixed-branch BF16/FP16 concat with zero illegal memory access."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from generative_compiler.tensor.ir import concat
+
+    if shutil.which("nvcc") is None:
+        pytest.skip("nvcc unavailable")
+    proc = subprocess.run(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        pytest.skip("CUDA GPU unavailable")
+    cc_parts = proc.stdout.strip().splitlines()[0].strip().split(".")
+    major, minor = int(cc_parts[0]), int(cc_parts[1])
+    if gemm_precision == "bf16" and (major, minor) < (8, 0):
+        pytest.skip("BF16 requires sm_80+")
+    cuda_target = f"sm_{major}{minor}"
+
+    e_sp = _gsp(23)
+    k_sp = _gsp(16)
+    c6, c10, c14, c18, c48 = _gsp(6), _gsp(10), _gsp(14), _gsp(18), _gsp(48)
+    x_in = input_tensor(
+        "x_in",
+        TensorSpec((Index("e", e_sp), Index("k", k_sp)), dtype="float32", role="input"),
+    )
+    scale = input_tensor(
+        "scale",
+        TensorSpec(
+            (Index("e", e_sp), Index("u", _gsp(1))), dtype="float32", role="input"
+        ),
+    )
+    rng = np.random.default_rng(17)
+    w_a = input_tensor(
+        "w_a",
+        TensorSpec((Index("k", k_sp), Index("a", c6)), dtype="float32", role="input"),
+    )
+    w_b = input_tensor(
+        "w_b",
+        TensorSpec((Index("k", k_sp), Index("b", c10)), dtype="float32", role="input"),
+    )
+    w_c = input_tensor(
+        "w_c",
+        TensorSpec((Index("k", k_sp), Index("c", c14)), dtype="float32", role="input"),
+    )
+    w_d = input_tensor(
+        "w_d",
+        TensorSpec((Index("k", k_sp), Index("d", c18)), dtype="float32", role="input"),
+    )
+    weights = {
+        "w_a": rng.normal(0.0, 0.2, size=(16, 6)).astype(np.float32),
+        "w_b": rng.normal(0.0, 0.2, size=(16, 10)).astype(np.float32),
+        "w_c": rng.normal(0.0, 0.2, size=(16, 14)).astype(np.float32),
+        "w_d": rng.normal(0.0, 0.2, size=(16, 18)).astype(np.float32),
+    }
+    cat = concat(
+        (
+            einsum("ek,ka->ea", x_in, w_a),
+            einsum("ek,kb->eb", x_in, w_b),
+            einsum("ek,kc->ec", x_in, w_c),
+            einsum("ek,kd->ed", x_in, w_d),
+        ),
+        1,
+        Index("c48", c48),
+    )
+    out = multiply(
+        cat, broadcast(reshape(scale, (Index("e", e_sp),)), cat.spec.indices, (0,))
+    )
+    prog = Program({"out": out})
+
+    mod = compile_and_load(
+        prog,
+        backend="cuda",
+        dynamic_axes={"x_in": {0: "E"}, "scale": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds=weights,
+        gemm_precision=gemm_precision,
+        target=cuda_target,
+        prefix=f"cat_ldg_{gemm_precision}_",
+        cache_dir=Path(str(tmp_path)) / gemm_precision,
+    )
+    try:
+        n_e = 4096
+        xv = rng.normal(0.0, 0.5, size=(n_e, 16)).astype(np.float32)
+        sv = rng.normal(0.0, 0.5, size=(n_e, 1)).astype(np.float32)
+        res = mod.run({"x_in": xv, "scale": sv}, sym_extents={"E": n_e})["out"]
+        ref = (
+            np.concatenate(
+                [xv @ weights[k] for k in ("w_a", "w_b", "w_c", "w_d")], axis=1
+            )
+            * sv
+        )
+        np.testing.assert_allclose(res, ref, rtol=2e-2, atol=2e-2)
+    finally:
+        mod.close()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("gemm_precision", ["fp32", "bf16"])
+def test_receiver_band_row_local_node_bridges_gpu_parity(
+    gemm_precision: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: object,
+) -> None:
+    """Real GPU parity for row-local RMSNorm + static-weight node GEMM inside receiver bands."""
+    import shutil
+    import subprocess
+    from fractions import Fraction
+    from pathlib import Path
+
+    from generative_compiler.tensor.ir import power
+
+    if shutil.which("nvcc") is None:
+        pytest.skip("nvcc unavailable")
+    proc = subprocess.run(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        pytest.skip("CUDA GPU unavailable")
+    cc_parts = proc.stdout.strip().splitlines()[0].strip().split(".")
+    major, minor = int(cc_parts[0]), int(cc_parts[1])
+    if gemm_precision == "bf16" and (major, minor) < (8, 0):
+        pytest.skip("BF16 requires sm_80+")
+    cuda_target = f"sm_{major}{minor}"
+
+    import generative_compiler.tensor._cuda_dynamic.macro_tile_band as mtb
+
+    monkeypatch.setattr(mtb, "compute_target_band_edge_cap", lambda *a, **k: 128)
+
+    n_nodes, n_edges, width = 7, 23, 64
+    n_sp, e_sp, c_sp = _sp("n", n_nodes), _sp("e", n_edges), _sp("c", width)
+    e_in = input_tensor(
+        "e_in",
+        TensorSpec(
+            (Index("e", e_sp), Index("c", c_sp)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
+    )
+    dst_idx = input_tensor(
+        "dst_idx", TensorSpec((Index("e", e_sp),), dtype="int64", role="input")
+    )
+    rng = np.random.default_rng(109)
+    w_node = input_tensor(
+        "w_node",
+        TensorSpec((Index("c", c_sp), Index("d", c_sp)), dtype="float32", role="input"),
+    )
+    w_edge = input_tensor(
+        "w_edge",
+        TensorSpec(
+            (Index("c", c_sp), Index("d2", c_sp)), dtype="float32", role="input"
+        ),
+    )
+    weights = {
+        "w_node": rng.normal(0.0, 0.2, size=(width, width)).astype(np.float32),
+        "w_edge": rng.normal(0.0, 0.2, size=(width, width)).astype(np.float32),
+    }
+
+    e_mid = tanh(einsum("ec,cd->ed", e_in, w_edge))
+    agg0 = runtime_indexed_scatter_add(
+        e_mid, ((0, dst_idx),), (Index("n", n_sp), Index("c", c_sp))
+    )
+    sq_sum = reduce_sum(multiply(agg0, agg0), (1,))
+    eps = broadcast(
+        constant(("1/1000000",), TensorSpec((), dtype="float32", role="constant")),
+        (Index("n", n_sp),),
+        (),
+    )
+    inv_rms = power(add(sq_sum, eps), Fraction(-1, 2))
+    normed = multiply(
+        agg0, broadcast(inv_rms, (Index("n", n_sp), Index("c", c_sp)), (0,))
+    )
+    proj_n = einsum("nc,cd->nd", normed, w_node)
+    gathered_n = runtime_indexed_select(proj_n, ((0, dst_idx),), Index("e", e_sp))
+    agg1 = runtime_indexed_scatter_add(
+        multiply(e_mid, gathered_n),
+        ((0, dst_idx),),
+        (Index("n", n_sp), Index("c", c_sp)),
+    )
+    loss = reduce_sum(multiply(agg1, agg1), (0, 1))
+    grad_prog = transpose_program(
+        Program({"loss": loss}),
+        ("loss",),
+        inputs=("e_in",),
+        allow_external_mask_where=True,
+        allow_comparison_where=True,
+    ).program
+    dyn_axes = {"e_in": {0: "E"}, "dst_idx": {0: "E"}}
+    sym_order = ("N", "E")
+    idx_targets = {"dst_idx": "N"}
+    cache_root = Path(str(tmp_path))
+
+    monkeypatch.setenv("GQC_MACRO_TILE", "0")
+    ref_mod = compile_and_load(
+        grad_prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        weight_feeds=weights,
+        index_target_symbols=idx_targets,
+        gemm_precision=gemm_precision,
+        target=cuda_target,
+        prefix=f"rb_bridge_ref_{gemm_precision}_",
+        cache_dir=cache_root / "ref",
+    )
+    monkeypatch.setenv("GQC_MACRO_TILE", "1")
+    mt_mod = compile_and_load(
+        grad_prog,
+        backend="cuda",
+        dynamic_axes=dyn_axes,
+        symbol_order=sym_order,
+        weight_feeds=weights,
+        index_target_symbols=idx_targets,
+        gemm_precision=gemm_precision,
+        target=cuda_target,
+        prefix=f"rb_bridge_mt_{gemm_precision}_",
+        cache_dir=cache_root / "mt",
+    )
+    try:
+        assert mt_mod.manifest["macro_tile_receiver_band_segments"] >= 1
+        n_n, n_e = 37, 512
+        e_arr = rng.normal(0.0, 0.3, size=(n_e, width)).astype(np.float32)
+        bar_loss = np.array(1.0, dtype=np.float32)
+        active = np.array(
+            [n for n in range(n_n) if n not in (0, 2, 17, 36)], dtype=np.int64
+        )
+        dst_sorted = np.sort(rng.choice(active, size=(n_e,)))
+        dst_unsorted = rng.permutation(dst_sorted)
+        atol = 1e-4 if gemm_precision == "fp32" else 3e-2
+        rtol = 1e-4 if gemm_precision == "fp32" else 3e-2
+        for dst_case in (dst_sorted, dst_unsorted):
+            feeds = {"e_in": e_arr, "dst_idx": dst_case, "bar_loss": bar_loss}
+            out_ref = ref_mod.run(feeds, sym_extents={"N": n_n, "E": n_e})
+            out_mt = mt_mod.run(feeds, sym_extents={"N": n_n, "E": n_e})
+            for k in out_ref:
+                np.testing.assert_allclose(out_mt[k], out_ref[k], rtol=rtol, atol=atol)
+    finally:
+        ref_mod.close()
+        mt_mod.close()

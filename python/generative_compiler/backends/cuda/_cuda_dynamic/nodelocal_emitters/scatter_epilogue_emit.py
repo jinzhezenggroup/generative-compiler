@@ -386,7 +386,7 @@ def prepare_warp_geometry_and_scatters(rs: NodeLocalRegionState) -> None:
                 else f"static_cast<size_t>(node_i) * {_ws_h}ULL + static_cast<unsigned int>(l_lane)"
             )
             if _ms_h in fp16_dyn_steps:
-                _ld_vh = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {_off_vh}) + {_idx_vh}))"
+                _ld_vh = f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {_off_vh}) + {_idx_vh}))"
             else:
                 _ld_vh = f"__ldg(reinterpret_cast<const float*>(dyn_arena + {_off_vh}) + {_idx_vh})"
             if _wh == 32:

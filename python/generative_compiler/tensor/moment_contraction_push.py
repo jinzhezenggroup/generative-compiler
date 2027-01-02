@@ -40,9 +40,7 @@ import typing
 from dataclasses import dataclass
 from fractions import Fraction
 
-from . import ir as tensor_ir
-from .dynamic_symbolic import SymDim
-from .linear_map_push import (
+from ..opt.linear_map_push import (
     _build_consumers,
     _classify_frozen_static_nodes,
     _eval_frozen_node,
@@ -55,6 +53,8 @@ from .linear_map_push import (
     _rebuild_and_optimize,
     _unique_indices,
 )
+from . import ir as tensor_ir
+from .dynamic_symbolic import SymDim
 from .static_support import StaticSupport, _propagate_support_over_steps
 from .types import TensorSpec
 

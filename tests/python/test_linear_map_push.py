@@ -511,3 +511,324 @@ def test_linear_chain_cost_guard_rejects_expanding_when_mid_live() -> None:
         symbol_order=("E",),
     )
     assert st.linear_chain_contractions == 0
+
+
+def test_canonical_opt_import_and_shim_identity() -> None:
+    """Verify opt.linear_map_push is canonical and tensor.linear_map_push re-exports it."""
+    import generative_compiler.opt as opt_pkg
+    import generative_compiler.opt.linear_map_push as opt_lmp
+    import generative_compiler.tensor.linear_map_push as tensor_lmp
+
+    assert tensor_lmp is opt_lmp
+    assert opt_pkg.push_linear_maps is opt_lmp.push_linear_maps
+    assert opt_pkg.LinearMapPushStats is opt_lmp.LinearMapPushStats
+
+
+def test_batched_and_high_rank_gather_and_scatter_linear_push() -> None:
+    """Batched (E, H, K)@(H, K, C) and rank-3 shared-weight (E, M, K)@(K, C) gather/scatter push."""
+    rng = np.random.default_rng(101)
+    n_nodes, n_edges, n_heads, k_dim, c_dim = 5, 23, 4, 16, 16
+    n_i = _idx("n", n_nodes, "nodes")
+    e_i = _idx("e", n_edges, "edges")
+    h_i = _idx("h", n_heads)
+    k_i = _idx("k", k_dim)
+    c_i = _idx("c", c_dim)
+    c2_i = _idx("c2", c_dim)
+
+    # 1. Batched gather-push: select(X_n(N, H, K), src) -> (E, H, K) @ W_g(H, K, C)
+    #    followed by per-head scaling * alpha(E, H, 1) -> batched scatter-push @ W_s(H, C, C2) -> scatter_add!
+    x_n = _inp("xn", (n_i, h_i, k_i), differentiable=True)
+    src = _inp("src", (e_i,), dtype="int64")
+    dst = _inp("dst", (e_i,), dtype="int64")
+    alpha = _inp("alpha", (e_i, h_i), differentiable=True)
+    w_g = _inp("w_g", (h_i, k_i, c_i), differentiable=True)
+    w_s = _inp("w_s", (h_i, c_i, c2_i), differentiable=True)
+
+    sel_x = runtime_indexed_select(x_n, ((0, src),), e_i)
+    proj = einsum("ehk,hkc->ehc", sel_x, w_g)
+    # Per-head scaling (varies along H, constant along C) -> linear in C!
+    alpha_b = broadcast(alpha, (e_i, h_i, c2_i), (0, 1))
+    proj2 = einsum("ehc,hcd->ehd", proj, w_s)
+    scaled = multiply(proj2, alpha_b)
+    agg = runtime_indexed_scatter_add(scaled, ((0, dst),), (n_i, h_i, c2_i))
+    loss = reduce_sum(multiply(agg, agg), (0, 1, 2))
+
+    prog = Program({"loss": loss})
+    dyn = {"xn": {0: "N"}, "src": {0: "E"}, "dst": {0: "E"}, "alpha": {0: "E"}}
+    idx_targets = {"src": "N", "dst": "N"}
+    feeds = {
+        "xn": rng.normal(size=(n_nodes, n_heads, k_dim)),
+        "src": rng.integers(0, n_nodes, size=(n_edges,), dtype=np.int64),
+        "dst": rng.integers(0, n_nodes, size=(n_edges,), dtype=np.int64),
+        "alpha": rng.normal(size=(n_edges, n_heads)),
+        "w_g": rng.normal(size=(n_heads, k_dim, c_dim)),
+        "w_s": rng.normal(size=(n_heads, c_dim, c_dim)),
+    }
+
+    pushed, _, stats = push_linear_maps(
+        prog,
+        {},
+        dynamic_axes=dyn,
+        symbol_order=("E", "N"),
+        index_target_symbols=idx_targets,
+        exclude_names=("w_g", "w_s"),
+    )
+    assert stats.gather_pushes >= 1
+    assert stats.scatter_pushes >= 1
+    # Both batched einsums now run on N (shape 5), not E (shape 23)!
+    einsums = [nd for nd in pushed.nodes if nd.op == "einsum"]
+    assert len(einsums) == 2
+    assert all(n_edges not in nd.spec.shape for nd in einsums)
+
+    np.testing.assert_allclose(
+        float(execute(pushed, feeds).outputs["loss"]),
+        float(execute(prog, feeds).outputs["loss"]),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    for param in ("xn", "alpha", "w_g", "w_s"):
+        np.testing.assert_allclose(
+            _vjp_grad(pushed, "loss", param, feeds),
+            _vjp_grad(prog, "loss", param, feeds),
+            rtol=1e-11,
+            atol=1e-11,
+        )
+
+    # 2. Rank-3 shared-weight (E, H, K) @ (K, C) gather-push runs BEFORE batch flatten!
+    w_sh = _inp("w_sh", (k_i, c_i), differentiable=True)
+    y_sh = einsum("ehk,kc->ehc", sel_x, w_sh)
+    loss_sh = reduce_sum(multiply(y_sh, y_sh), (0, 1, 2))
+    prog_sh = Program({"loss": loss_sh})
+    feeds_sh = {
+        "xn": feeds["xn"],
+        "src": feeds["src"],
+        "w_sh": rng.normal(size=(k_dim, c_dim)),
+    }
+    pushed_sh, _, st_sh = push_linear_maps(
+        prog_sh,
+        {},
+        dynamic_axes={"xn": {0: "N"}, "src": {0: "E"}},
+        symbol_order=("E", "N"),
+        index_target_symbols={"src": "N"},
+        exclude_names=("w_sh",),
+    )
+    assert st_sh.gather_pushes == 1
+    ein_sh = [nd for nd in pushed_sh.nodes if nd.op == "einsum"]
+    assert len(ein_sh) == 1
+    assert n_edges not in ein_sh[0].spec.shape
+    np.testing.assert_allclose(
+        float(execute(pushed_sh, feeds_sh).outputs["loss"]),
+        float(execute(prog_sh, feeds_sh).outputs["loss"]),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_linear_distributivity_concat_add_slice_and_common_weight_factoring() -> None:
+    """Distribute einsum across concat([select, select, e_feat]), add, scatter_add, and factor shared W."""
+    rng = np.random.default_rng(203)
+    n_nodes, n_edges, k_dim, c_dim = 6, 25, 16, 16
+    n_i = _idx("n", n_nodes)
+    e_i = _idx("e", n_edges)
+    k_i = _idx("k", k_dim)
+    k3_i = _idx("k3", 3 * k_dim)
+    c_i = _idx("c", c_dim)
+
+    h_a = _inp("h_a", (n_i, _idx("ka", 2 * k_dim)), differentiable=True)
+    h_b = _inp("h_b", (n_i, k_i), differentiable=True)
+    e_feat = _inp("e_feat", (e_i, k_i), differentiable=True)
+    dst = _inp("dst", (e_i,), dtype="int64")
+    src = _inp("src", (e_i,), dtype="int64")
+    w_cat = _inp("w_cat", (k3_i, c_i), differentiable=True)
+
+    # Non-E slice on selected node tensor + concat with select + e_feat -> trainable W_cat!
+    sel_a = runtime_indexed_select(h_a, ((0, dst),), e_i)
+    sel_a_sl = slice_tensor(sel_a, ((0, n_edges), (0, k_dim)))
+    sel_b = runtime_indexed_select(h_b, ((0, src),), e_i)
+    cat_in = concat((sel_a_sl, sel_b, e_feat), 1, k3_i)
+    out = einsum("ek,kc->ec", cat_in, w_cat)
+    loss = reduce_sum(multiply(out, out), (0, 1))
+
+    prog = Program({"loss": loss})
+    dyn = {
+        "h_a": {0: "N"},
+        "h_b": {0: "N"},
+        "e_feat": {0: "E"},
+        "dst": {0: "E"},
+        "src": {0: "E"},
+    }
+    idx_targets = {"dst": "N", "src": "N"}
+    feeds = {
+        "h_a": rng.normal(size=(n_nodes, 2 * k_dim)),
+        "h_b": rng.normal(size=(n_nodes, k_dim)),
+        "e_feat": rng.normal(size=(n_edges, k_dim)),
+        "dst": rng.integers(0, n_nodes, size=(n_edges,), dtype=np.int64),
+        "src": rng.integers(0, n_nodes, size=(n_edges,), dtype=np.int64),
+        "w_cat": rng.normal(size=(3 * k_dim, c_dim)),
+    }
+
+    pushed, _, stats = push_linear_maps(
+        prog,
+        {},
+        dynamic_axes=dyn,
+        symbol_order=("E", "N"),
+        index_target_symbols=idx_targets,
+        exclude_names=("w_cat",),
+    )
+    assert stats.linear_distributivity_rewrites >= 1
+    assert stats.gather_pushes >= 2
+    # Only the e_feat branch (K=16 instead of 48) stays on E!
+    e_einsums = [
+        nd for nd in pushed.nodes if nd.op == "einsum" and n_edges in nd.spec.shape
+    ]
+    assert len(e_einsums) == 1
+    assert e_einsums[0].inputs[0].spec.shape == (n_edges, k_dim)
+
+    np.testing.assert_allclose(
+        float(execute(pushed, feeds).outputs["loss"]),
+        float(execute(prog, feeds).outputs["loss"]),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    for param in ("h_a", "h_b", "e_feat", "w_cat"):
+        np.testing.assert_allclose(
+            _vjp_grad(pushed, "loss", param, feeds),
+            _vjp_grad(prog, "loss", param, feeds),
+            rtol=1e-11,
+            atol=1e-11,
+        )
+
+    # Common-weight factoring: add(X1 @ W, X2 @ W) -> (X1 + X2) @ W.
+    x1 = _inp("x1", (e_i, k_i), differentiable=True)
+    x2 = _inp("x2", (e_i, k_i), differentiable=True)
+    w_sh = _inp("w_sh", (k_i, c_i), differentiable=True)
+    y_fac = add(
+        einsum("ek,kc->ec", x1, w_sh),
+        einsum("ek,kc->ec", x2, w_sh),
+        coefficients=(Fraction(2, 1), Fraction(-1, 2)),
+    )
+    prog_fac = Program({"loss": reduce_sum(multiply(y_fac, y_fac), (0, 1))})
+    feeds_fac = {
+        "x1": rng.normal(size=(n_edges, k_dim)),
+        "x2": rng.normal(size=(n_edges, k_dim)),
+        "w_sh": rng.normal(size=(k_dim, c_dim)),
+    }
+    p_fac, _, st_fac = push_linear_maps(
+        prog_fac,
+        {},
+        dynamic_axes={"x1": {0: "E"}, "x2": {0: "E"}},
+        symbol_order=("E",),
+        exclude_names=("w_sh",),
+    )
+    assert st_fac.common_weight_factors == 1
+    assert len([nd for nd in p_fac.nodes if nd.op == "einsum"]) == 1
+    np.testing.assert_allclose(
+        float(execute(p_fac, feeds_fac).outputs["loss"]),
+        float(execute(prog_fac, feeds_fac).outputs["loss"]),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # Scatter-add distributivity: scatter_add(add(X1 @ W1, X2 @ W2), dst).
+    w1 = _inp("w1", (k_i, c_i), differentiable=True)
+    w2 = _inp("w2", (k_i, c_i), differentiable=True)
+    sc_in = add(einsum("ek,kc->ec", x1, w1), einsum("ek,kc->ec", x2, w2))
+    sc_out = runtime_indexed_scatter_add(sc_in, ((0, dst),), (n_i, c_i))
+    prog_sc = Program({"loss": reduce_sum(multiply(sc_out, sc_out), (0, 1))})
+    feeds_sc = {
+        "x1": feeds_fac["x1"],
+        "x2": feeds_fac["x2"],
+        "dst": feeds["dst"],
+        "w1": rng.normal(size=(k_dim, c_dim)),
+        "w2": rng.normal(size=(k_dim, c_dim)),
+    }
+    p_sc, _, st_sc = push_linear_maps(
+        prog_sc,
+        {},
+        dynamic_axes={"x1": {0: "E"}, "x2": {0: "E"}, "dst": {0: "E"}},
+        symbol_order=("E", "N"),
+        index_target_symbols={"dst": "N"},
+        exclude_names=("w1", "w2"),
+    )
+    assert st_sc.linear_distributivity_rewrites >= 1
+    assert all(n_edges not in nd.spec.shape for nd in p_sc.nodes if nd.op == "einsum")
+    np.testing.assert_allclose(
+        float(execute(p_sc, feeds_sc).outputs["loss"]),
+        float(execute(prog_sc, feeds_sc).outputs["loss"]),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_scatter_push_rebroadcast_across_transpose_slice_reshape_and_multiuse_gather() -> (
+    None
+):
+    """Rebroadcast C-invariant scaling across transpose/slice/reshape and multi-use gather-push."""
+    rng = np.random.default_rng(307)
+    n_nodes, n_edges, k_dim, c_dim = 5, 29, 32, 32
+    n_i = _idx("n", n_nodes, "nodes")
+    e_i = _idx("e", n_edges, "edges")
+    k_i = _idx("k", k_dim)
+    c_i = _idx("c", c_dim)
+    two_i = _idx("two", 2)
+
+    # Multi-use gather-push: sel is used by BOTH an einsum AND a residual add.
+    x_n = _inp("xn", (n_i, k_i), differentiable=True)
+    idx = _inp("idx", (e_i,), dtype="int64")
+    w = _inp("w", (k_i, c_i), differentiable=True)
+    sel = runtime_indexed_select(x_n, ((0, idx),), e_i)
+    y = add(einsum("ek,kc->ec", sel, w), sel)
+    prog_mu = Program({"loss": reduce_sum(multiply(y, y), (0, 1))})
+    feeds_mu = {
+        "xn": rng.normal(size=(n_nodes, k_dim)),
+        "idx": rng.integers(0, n_nodes, size=(n_edges,), dtype=np.int64),
+        "w": rng.normal(size=(k_dim, c_dim)),
+    }
+    p_mu, _, st_mu = push_linear_maps(
+        prog_mu,
+        {},
+        dynamic_axes={"xn": {0: "N"}, "idx": {0: "E"}},
+        symbol_order=("E", "N"),
+        index_target_symbols={"idx": "N"},
+        exclude_names=("w",),
+    )
+    assert st_mu.gather_pushes == 1
+    np.testing.assert_allclose(
+        float(execute(p_mu, feeds_mu).outputs["loss"]),
+        float(execute(prog_mu, feeds_mu).outputs["loss"]),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # Scatter-push with transposed + sliced C-invariant scaling factor.
+    x_e = _inp("xe", (e_i, k_i), differentiable=True)
+    s_raw = _inp("s_raw", (two_i, e_i), differentiable=True)
+    dst = _inp("dst", (e_i,), dtype="int64")
+    s_b = broadcast(s_raw, (two_i, e_i, c_i), (0, 1))
+    s_t = transpose(s_b, (1, 0, 2))  # (E, 2, C)
+    s_sl = slice_tensor(s_t, ((0, n_edges), (0, 1), (0, c_dim)))  # (E, 1, C)
+    s_2d = reshape(s_sl, (e_i, c_i))
+    ye = einsum("ek,kc->ec", x_e, w)
+    sc = runtime_indexed_scatter_add(multiply(ye, s_2d), ((0, dst),), (n_i, c_i))
+    prog_rb = Program({"loss": reduce_sum(multiply(sc, sc), (0, 1))})
+    feeds_rb = {
+        "xe": rng.normal(size=(n_edges, k_dim)),
+        "s_raw": rng.normal(size=(2, n_edges)),
+        "dst": feeds_mu["idx"],
+        "w": feeds_mu["w"],
+    }
+    p_rb, _, st_rb = push_linear_maps(
+        prog_rb,
+        {},
+        dynamic_axes={"xe": {0: "E"}, "s_raw": {1: "E"}, "dst": {0: "E"}},
+        symbol_order=("E", "N"),
+        index_target_symbols={"dst": "N"},
+        exclude_names=("w",),
+    )
+    assert st_rb.scatter_pushes == 1
+    np.testing.assert_allclose(
+        float(execute(p_rb, feeds_rb).outputs["loss"]),
+        float(execute(prog_rb, feeds_rb).outputs["loss"]),
+        rtol=1e-12,
+        atol=1e-12,
+    )

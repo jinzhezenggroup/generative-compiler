@@ -1161,7 +1161,7 @@ def build_dynk_prologues(ctx: DynkPrologueContext) -> DynkPrologueResult:
                         else:
                             sl_ch = dyn_slot_id[ch_c]
                             if ch_c in fp16_dyn_steps:
-                                v_c = f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {lane_w}ULL + loc))"
+                                v_c = f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {lane_w}ULL + loc))"
                             else:
                                 v_c = f"__ldg(reinterpret_cast<const float*>(dyn_arena + dyn_off_{sl_ch}) + static_cast<size_t>(node_i) * {lane_w}ULL + loc)"
                         lanes_p.append(f"        pout_{seg_i}_{lane_k} = {v_c};")

@@ -1624,7 +1624,9 @@ def test_slice_gemm_elision_batch1_tile_and_nt_coalesced_stores() -> None:
         prefix="tntc_",
     )
     src3 = b3.cuda_source
-    assert "__bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>" in src3
+    assert (
+        "__bfloat162float(gqc_ldg_lowp(reinterpret_cast<const __nv_bfloat16*>" in src3
+    )
     sm_sizes = [int(x) for x in re.findall(r"sm_all\[kNodesPerBlk\]\[(\d+)\]", src3)]
     assert (not sm_sizes) or max(sm_sizes) <= 160
     assert "float nt_out_0 = 0.0f;" in src3

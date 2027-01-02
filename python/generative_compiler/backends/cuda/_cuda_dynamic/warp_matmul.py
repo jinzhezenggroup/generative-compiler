@@ -278,7 +278,7 @@ def _try_emit_warp_2d_matmul(
             )
             if ch_x in fp16_dyn_steps:
                 return (
-                    f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_x}) "
+                    f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_x}) "
                     f"+ static_cast<size_t>(node_i) * {n_rows_x * n_cols_x}ULL + {flat_x}))"
                 )
             return (
@@ -1124,7 +1124,7 @@ def _try_emit_warp_2d_matmul(
                     w_src = int(_sym_product(sym_shapes[src_id]).factor)
                     if src_id in fp16_dyn_steps:
                         return (
-                            f"{lowp_1_to_f}(__ldg(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_src}) "
+                            f"{lowp_1_to_f}(gqc_ldg_lowp(reinterpret_cast<const {lowp_ty}*>(dyn_arena + {off_src}) "
                             f"+ static_cast<size_t>(node_i) * {w_src}ULL + {flat_idx}u))"
                         )
                     return (

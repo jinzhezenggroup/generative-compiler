@@ -623,13 +623,15 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
-    const int32_t* __restrict__ d_row_counts = nullptr) {{
+    const int32_t* __restrict__ d_row_counts = nullptr,
+    int32_t row_off = 0) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int32_t row = static_cast<int32_t>(blockIdx.x) * 8 + warp_in_blk;
-  if (row >= n_nodes) return;
+  const int32_t _lrow = static_cast<int32_t>(blockIdx.x) * 8 + warp_in_blk;
+  if (_lrow >= n_nodes) return;
+  const int32_t row = row_off + _lrow;
   const int col = {col_expr};
   const int eg = {eg_expr};
   const int64_t tid = static_cast<int64_t>(row) * kW + col;
@@ -645,6 +647,9 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }} else if (edge_beg > 0) {{
     beg -= edge_beg;
     end -= edge_beg;
   }}
@@ -764,14 +769,17 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
-    const int32_t* __restrict__ d_row_counts = nullptr) {{
+    const int32_t* __restrict__ d_row_counts = nullptr,
+    int32_t row_off = 0) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t _ltid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total = static_cast<int64_t>(n_nodes) * kW;
-  if (tid >= total) return;
-  const int32_t row = static_cast<int32_t>(tid / kW);
-  const int64_t col = tid - static_cast<int64_t>(row) * kW;
+  if (_ltid >= total) return;
+  const int32_t _lrow = static_cast<int32_t>(_ltid / kW);
+  const int64_t col = _ltid - static_cast<int64_t>(_lrow) * kW;
+  const int32_t row = row_off + _lrow;
+  const int64_t tid = static_cast<int64_t>(row) * kW + col;
   int32_t beg = __ldg(d_row_ptr + row);
   int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
@@ -784,6 +792,9 @@ __global__ void __launch_bounds__(256) {csr_kname}(
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }} else if (edge_beg > 0) {{
     beg -= edge_beg;
     end -= edge_beg;
   }}
@@ -857,12 +868,14 @@ __global__ void __launch_bounds__({v4_threads}) {csr_v4_kname}(
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
-    const int32_t* __restrict__ d_row_counts = nullptr) {{
+    const int32_t* __restrict__ d_row_counts = nullptr,
+    int32_t row_off = 0) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW4 = {kw4_sc}LL;
-  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  const int32_t _lrow = static_cast<int32_t>(blockIdx.x);
   const int64_t col4 = static_cast<int64_t>(threadIdx.x);
-  if (row >= n_nodes || col4 >= kW4) return;
+  if (_lrow >= n_nodes || col4 >= kW4) return;
+  const int32_t row = row_off + _lrow;
   int32_t beg = __ldg(d_row_ptr + row);
   int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
@@ -875,6 +888,9 @@ __global__ void __launch_bounds__({v4_threads}) {csr_v4_kname}(
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }} else if (edge_beg > 0) {{
     beg -= edge_beg;
     end -= edge_beg;
   }}
@@ -899,6 +915,7 @@ __global__ void __launch_bounds__({v4_threads}) {csr_v4_kname}(
 """)
                         csr_wide_launch = f"""{csr_v4_kname}<<<n_csr_nodes, {v4_threads}, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                         csr_wide_chunk_launch = f"""{csr_v4_kname}<<<n_csr_nodes, {v4_threads}, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
+                        csr_wide_mode1_launch = f"""{csr_v4_kname}<<<n_csr_nodes, {v4_threads}, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr, _n0);"""
                     else:
                         kernel_defs.append(f"""
 __global__ void __launch_bounds__(256) {csr_v4_kname}(
@@ -911,14 +928,17 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
-    const int32_t* __restrict__ d_row_counts = nullptr) {{
+    const int32_t* __restrict__ d_row_counts = nullptr,
+    int32_t row_off = 0) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW4 = {kw4_sc}LL;
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t _ltid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total4 = static_cast<int64_t>(n_nodes) * kW4;
-  if (tid >= total4) return;
-  const int32_t row = static_cast<int32_t>(tid / kW4);
-  const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
+  if (_ltid >= total4) return;
+  const int32_t _lrow = static_cast<int32_t>(_ltid / kW4);
+  const int64_t col4 = _ltid - static_cast<int64_t>(_lrow) * kW4;
+  const int32_t row = row_off + _lrow;
+  const int64_t tid = static_cast<int64_t>(row) * kW4 + col4;
   int32_t beg = __ldg(d_row_ptr + row);
   int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
@@ -931,6 +951,9 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }} else if (edge_beg > 0) {{
     beg -= edge_beg;
     end -= edge_beg;
   }}
@@ -956,6 +979,8 @@ __global__ void __launch_bounds__(256) {csr_v4_kname}(
         {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                         csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
         {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
+                        csr_wide_mode1_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_v4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr, _n0);"""
                 elif can_vec2_csr:
                     csr_v2_kname = f"{csr_kname}_v2"
                     kw2_sc = w_sc // 2
@@ -971,14 +996,17 @@ __global__ void __launch_bounds__(256) {csr_v2_kname}(
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
-    const int32_t* __restrict__ d_row_counts = nullptr) {{
+    const int32_t* __restrict__ d_row_counts = nullptr,
+    int32_t row_off = 0) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW2 = {kw2_sc}LL;
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t _ltid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total2 = static_cast<int64_t>(n_nodes) * kW2;
-  if (tid >= total2) return;
-  const int32_t row = static_cast<int32_t>(tid / kW2);
-  const int64_t col2 = tid - static_cast<int64_t>(row) * kW2;
+  if (_ltid >= total2) return;
+  const int32_t _lrow = static_cast<int32_t>(_ltid / kW2);
+  const int64_t col2 = _ltid - static_cast<int64_t>(_lrow) * kW2;
+  const int32_t row = row_off + _lrow;
+  const int64_t tid = static_cast<int64_t>(row) * kW2 + col2;
   int32_t beg = __ldg(d_row_ptr + row);
   int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
@@ -991,6 +1019,9 @@ __global__ void __launch_bounds__(256) {csr_v2_kname}(
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }} else if (edge_beg > 0) {{
     beg -= edge_beg;
     end -= edge_beg;
   }}
@@ -1015,6 +1046,8 @@ __global__ void __launch_bounds__(256) {csr_v2_kname}(
         {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw2_sc}LL + 255LL) / 256LL);
         {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
+                    csr_wide_mode1_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw2_sc}LL + 255LL) / 256LL);
+        {csr_v2_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr, _n0);"""
                 elif can_f32_vec4_csr:
                     csr_f4_kname = f"{csr_kname}_f4"
                     kw4_sc = w_sc // 4
@@ -1030,14 +1063,17 @@ __global__ void __launch_bounds__(256) {csr_f4_kname}(
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
-    const int32_t* __restrict__ d_row_counts = nullptr) {{
+    const int32_t* __restrict__ d_row_counts = nullptr,
+    int32_t row_off = 0) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW4 = {kw4_sc}LL;
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t _ltid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total4 = static_cast<int64_t>(n_nodes) * kW4;
-  if (tid >= total4) return;
-  const int32_t row = static_cast<int32_t>(tid / kW4);
-  const int64_t col4 = tid - static_cast<int64_t>(row) * kW4;
+  if (_ltid >= total4) return;
+  const int32_t _lrow = static_cast<int32_t>(_ltid / kW4);
+  const int64_t col4 = _ltid - static_cast<int64_t>(_lrow) * kW4;
+  const int32_t row = row_off + _lrow;
+  const int64_t tid = static_cast<int64_t>(row) * kW4 + col4;
   int32_t beg = __ldg(d_row_ptr + row);
   int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
@@ -1050,6 +1086,9 @@ __global__ void __launch_bounds__(256) {csr_f4_kname}(
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }} else if (edge_beg > 0) {{
     beg -= edge_beg;
     end -= edge_beg;
   }}
@@ -1073,11 +1112,15 @@ __global__ void __launch_bounds__(256) {csr_f4_kname}(
         {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
         {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
+                    csr_wide_mode1_launch = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) * {kw4_sc}LL + 255LL) / 256LL);
+        {csr_f4_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr, _n0);"""
                 else:
                     csr_wide_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                     csr_wide_chunk_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
+                    csr_wide_mode1_launch = f"""const int blks_csr = static_cast<int>((dst_cnt + 255LL) / 256LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr, _n0);"""
 
                 use_sm_row_csr = (not is_max) and (9 <= w_sc <= 128)
                 if use_sm_row_csr:
@@ -1095,13 +1138,15 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
     const uint8_t* __restrict__ static_arena,
     uint8_t* __restrict__ static_arena_mut,
     uint8_t* __restrict__ dyn_arena{sl_params}{sym_params},
-    const int32_t* __restrict__ d_row_counts = nullptr) {{
+    const int32_t* __restrict__ d_row_counts = nullptr,
+    int32_t row_off = 0) {{
   if (d_csr_valid != nullptr && *d_csr_valid == 0) return;
   constexpr int64_t kW = {w_sc}LL;
   constexpr int kSub = {k_sub_sm};
   __shared__ {ty} sm_acc[{k_act_sm}];
-  const int32_t row = static_cast<int32_t>(blockIdx.x);
-  if (row >= n_nodes) return;
+  const int32_t _lrow = static_cast<int32_t>(blockIdx.x);
+  if (_lrow >= n_nodes) return;
+  const int32_t row = row_off + _lrow;
   int32_t beg = __ldg(d_row_ptr + row);
   int32_t end = (d_row_counts != nullptr) ? (beg + __ldg(d_row_counts + row)) : __ldg(d_row_ptr + row + 1);
   if (accum_only) {{
@@ -1114,6 +1159,9 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
     if (beg < edge_beg) beg = edge_beg;
     if (end > edge_end) end = edge_end;
     if (beg >= end) return;
+    beg -= edge_beg;
+    end -= edge_beg;
+  }} else if (edge_beg > 0) {{
     beg -= edge_beg;
     end -= edge_beg;
   }}
@@ -1145,14 +1193,22 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
       }} else {{
         {csr_wide_chunk_launch}
       }}"""
+                    csr_mode1_launch_block = f"""if (n_csr_nodes <= 512) {{
+        {csr_sm_kname}<<<n_csr_nodes, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr, _n0);
+      }} else {{
+        {csr_wide_mode1_launch}
+      }}"""
                 else:
                     csr_launch_block = csr_wide_launch
                     csr_chunk_launch_block = csr_wide_chunk_launch
+                    csr_mode1_launch_block = csr_wide_mode1_launch
             if use_warp_csr_sc:
                 csr_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, 0, 2147483647, 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
                 csr_chunk_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
         {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 1, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr);"""
+                csr_mode1_launch_block = f"""const int blks_csr = static_cast<int>((static_cast<int64_t>(n_csr_nodes) + 7LL) / 8LL);
+        {csr_kname}<<<blks_csr, 256, 0, stream>>>(n_csr_nodes, d_rptr_csr, d_rval_csr, static_cast<int32_t>(_s0), static_cast<int32_t>(_s0 + _s_len), 0, ctx->static_arena, ctx->static_arena, ctx->dynamic_arena{sl_args}{sym_args}, d_rcnt_csr, _n0);"""
             assert row_sym is not None
             n_sid_csr = sym_ids[row_sym]
             sc_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
@@ -1295,6 +1351,20 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
             else:
                 sc_chunk_body = ""
             sc_dst_only_n, sc_non_dst_n = _classify_step_node_reads((i, *dep_roots))
+            sc_mode1_body = (
+                f"""  {{
+    const int32_t n_csr_nodes = static_cast<int32_t>(_n1 - _n0);
+    const int64_t dst_cnt = static_cast<int64_t>(n_csr_nodes) * {w_sc}LL;
+    if (n_csr_nodes > 0) {{
+      const int32_t* d_rptr_csr = _d_rptr_rb;
+      const int32_t* d_rval_csr = nullptr;
+      const int32_t* d_rcnt_csr = _has_ext_csr_rb ? ctx->csr.d_row_counts : nullptr;
+      {csr_mode1_launch_block}
+    }}
+  }}"""
+                if (can_csr_seg and sc_chunk_ok)
+                else ""
+            )
             sc_mode2_body = sc_chunk_body
             if sc_chunk_ok and can_seg_rscatter:
                 sc_mode2_body = sc_mode2_body.replace(
@@ -1317,7 +1387,9 @@ __global__ void __launch_bounds__(256) {csr_sm_kname}(
                 chunk_kind="accum" if sc_chunk_ok else "none",
                 pre_zero_stmt=sc_pre_zero,
                 chunk_stmt=sc_chunk_body,
+                mode1_band_stmt=sc_mode1_body,
                 mode2_chunk_stmt=sc_mode2_body,
+                mode1_skips_pre_zero=bool(can_csr_seg and sc_chunk_ok),
                 is_dst_csr_reduction=bool(can_csr_seg and sc_chunk_ok),
                 reads_dst_only_node_slots=sc_dst_only_n,
                 reads_non_dst_node_slots=sc_non_dst_n,

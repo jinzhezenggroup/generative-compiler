@@ -18,6 +18,9 @@ def try_emit_gemm_step(state: StepEmitState, i: int, step: typing.Any) -> bool:
     ctx = state.ctx
     _add_eval = ctx._add_eval
     _bcast_a_max_elems = ctx._bcast_a_max_elems
+    _classify_step_node_reads = ctx._classify_step_node_reads
+    _is_pure_pointwise_node_op = ctx._is_pure_pointwise_node_op
+    _rb_node_sym = ctx._rb_node_sym
     _static_key = ctx._static_key
     _static_read_keys = ctx._static_read_keys
     batched_static_zero_ranges = ctx.batched_static_zero_ranges
@@ -965,6 +968,19 @@ def try_emit_gemm_step(state: StepEmitState, i: int, step: typing.Any) -> bool:
             if gemm_scratch_cache_action[0] == "clear":
                 _set_fp16_scratch_cache(None, None)
             return True
+        gemm_dst_n, gemm_non_dst_n = _classify_step_node_reads((i,))
+        gemm_is_row_node = (
+            gemm_chunk_sym == _rb_node_sym
+            and gemm_chunk_kind == "normal"
+            and (not gemm_reads_scratch)
+            and (not gemm_writes_scratch)
+            and (not a_is_interleaved)
+            and (not c_is_interleaved)
+            and ("ctx->d_dyn_offsets" not in gemm_stmt)
+            and _is_pure_pointwise_node_op(
+                (i,), gemm_w_sl, gemm_r_sl, uses_offs_ptr=False
+            )
+        )
         gemm_op_id = _add_eval(
             gemm_stmt,
             i,
@@ -980,6 +996,9 @@ def try_emit_gemm_step(state: StepEmitState, i: int, step: typing.Any) -> bool:
             reads_scratch=gemm_reads_scratch,
             writes_scratch=gemm_writes_scratch,
             scratch_producer_op=gemm_scratch_producer_op,
+            is_pointwise_node_op=gemm_is_row_node,
+            reads_dst_only_node_slots=gemm_dst_n,
+            reads_non_dst_node_slots=gemm_non_dst_n,
         )
         if gemm_scratch_cache_action[0] == "set":
             _set_fp16_scratch_cache(gemm_scratch_cache_action[1], gemm_op_id)
