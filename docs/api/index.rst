@@ -130,3 +130,33 @@ Shared Compiler Infrastructure (``generative_compiler.common``)
 .. autofunction:: generative_compiler.common.program_optimize.cleanup_program_ir
 .. autofunction:: generative_compiler.common.arena_pack.pack_arena_intervals
 .. autofunction:: generative_compiler.common.arena_pack.verify_arena_pack
+
+Structured Low-Level Tile/Loop IR (``generative_compiler.low_ir``)
+------------------------------------------------------------------
+
+.. autoclass:: generative_compiler.low_ir.ir.KernelFunc
+   :members:
+.. autoclass:: generative_compiler.low_ir.ir.LowIrModule
+   :members:
+.. autoclass:: generative_compiler.low_ir.verify.LowIrKernelStats
+   :members:
+.. autofunction:: generative_compiler.low_ir.verify.verify_kernel
+.. autofunction:: generative_compiler.low_ir.verify.verify_module
+.. autofunction:: generative_compiler.low_ir.passes.optimize_kernel
+.. autofunction:: generative_compiler.low_ir.passes.optimize_module
+.. autofunction:: generative_compiler.low_ir.lower_tensor.lower_tensor_program
+.. autofunction:: generative_compiler.low_ir.emit_cuda.emit_cuda_module
+.. autofunction:: generative_compiler.low_ir.emit_cpp.emit_cpp_module
+.. autofunction:: generative_compiler.low_ir.emit_wgsl.emit_wgsl_module
+
+Dynamic CUDA Fusion Pipeline (``_cuda_dynamic.fusion_pipeline``)
+----------------------------------------------------------------
+
+.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.RegionClaimTable
+   :members:
+.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.PassDecision
+   :members:
+.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.DynamicFusionPass
+   :members:
+.. autoclass:: generative_compiler.tensor._cuda_dynamic.fusion_pipeline.DynamicFusionPipeline
+   :members:
