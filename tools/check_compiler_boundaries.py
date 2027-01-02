@@ -28,7 +28,11 @@ PYTHON_ROOT = ROOT / "python"
 COMMON_DIR = PYTHON_ROOT / "generative_compiler" / "common"
 FORBIDDEN_COMMON_IMPORTS = frozenset(
     {
+        "generative_compiler.ir",
+        "generative_compiler.ad",
+        "generative_compiler.opt",
         "generative_compiler.low_ir",
+        "generative_compiler.backends",
         "generative_compiler.tensor",
         "generative_compiler.array_api",
         "generative_compiler.torch_fx",
@@ -43,6 +47,121 @@ FORBIDDEN_COMMON_IMPORTS = frozenset(
         "cupy",
     }
 )
+
+_FRAMEWORKS_AND_DOMAINS = frozenset(
+    {
+        "generative_compiler.mlip",
+        "generative_compiler.array_api",
+        "generative_compiler.torch_fx",
+        "generative_compiler.jax_jaxpr",
+        "generative_compiler.pt2_export",
+        "generative_compiler.tf_graphdef",
+        "torch",
+        "jax",
+        "tensorflow",
+        "pyscf",
+        "cupy",
+    }
+)
+
+# Strict 7-layer DAG boundary rules for the canonical layered packages:
+#   Layer 0: common
+#   Layer 1: ir
+#   Layer 2: ad
+#   Layer 3: opt
+#   Layer 4: low_ir
+#   Layer 5: backends.{cpu, cuda, wasm, webgpu}  (non-CUDA targets isolated from CUDA)
+#   Layer 6: frontends (array_api, torch_fx, jax_jaxpr, pt2_export, tf_graphdef)
+LAYER_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
+    "ir": _FRAMEWORKS_AND_DOMAINS
+    | frozenset(
+        {
+            "generative_compiler.ad",
+            "generative_compiler.opt",
+            "generative_compiler.low_ir",
+            "generative_compiler.backends",
+            "generative_compiler.tensor.ad_program",
+            "generative_compiler.tensor.optimize",
+            "generative_compiler.tensor.dynamic_compile",
+            "generative_compiler.tensor.export",
+            "generative_compiler.tensor.native_jit",
+            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cpu_resident_dynamic_emit",
+            "generative_compiler.tensor.webgpu_emit",
+        }
+    ),
+    "ad": _FRAMEWORKS_AND_DOMAINS
+    | frozenset(
+        {
+            "generative_compiler.opt",
+            "generative_compiler.low_ir",
+            "generative_compiler.backends",
+            "generative_compiler.tensor.optimize",
+            "generative_compiler.tensor.dynamic_compile",
+            "generative_compiler.tensor.export",
+            "generative_compiler.tensor.native_jit",
+            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cpu_resident_dynamic_emit",
+            "generative_compiler.tensor.webgpu_emit",
+        }
+    ),
+    "opt": _FRAMEWORKS_AND_DOMAINS
+    | frozenset(
+        {
+            "generative_compiler.low_ir",
+            "generative_compiler.backends",
+            "generative_compiler.tensor.dynamic_compile",
+            "generative_compiler.tensor.export",
+            "generative_compiler.tensor.native_jit",
+            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cpu_resident_dynamic_emit",
+            "generative_compiler.tensor.webgpu_emit",
+        }
+    ),
+    "low_ir": _FRAMEWORKS_AND_DOMAINS
+    | frozenset(
+        {
+            "generative_compiler.backends",
+        }
+    ),
+    "backends/cpu": _FRAMEWORKS_AND_DOMAINS
+    | frozenset(
+        {
+            "generative_compiler.backends.cuda",
+            "generative_compiler.low_ir.emit_cuda",
+            "generative_compiler.tensor.cuda_plan",
+            "generative_compiler.tensor.cuda_dag_schedule",
+            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cuda_workspace_budget",
+            "generative_compiler.tensor._cuda_dynamic",
+        }
+    ),
+    "backends/wasm": _FRAMEWORKS_AND_DOMAINS
+    | frozenset(
+        {
+            "generative_compiler.backends.cuda",
+            "generative_compiler.low_ir.emit_cuda",
+            "generative_compiler.tensor.cuda_plan",
+            "generative_compiler.tensor.cuda_dag_schedule",
+            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cuda_workspace_budget",
+            "generative_compiler.tensor._cuda_dynamic",
+        }
+    ),
+    "backends/webgpu": _FRAMEWORKS_AND_DOMAINS
+    | frozenset(
+        {
+            "generative_compiler.backends.cuda",
+            "generative_compiler.low_ir.emit_cuda",
+            "generative_compiler.tensor.cuda_plan",
+            "generative_compiler.tensor.cuda_dag_schedule",
+            "generative_compiler.tensor.cuda_resident_dynamic_emit",
+            "generative_compiler.tensor.cuda_workspace_budget",
+            "generative_compiler.tensor._cuda_dynamic",
+        }
+    ),
+    "backends/cuda": _FRAMEWORKS_AND_DOMAINS,
+}
 
 
 def _resolve_import_from_targets(
@@ -101,10 +220,50 @@ def _check_common_imports() -> list[str]:
     return errors
 
 
+def _check_layer_dag_imports() -> list[str]:
+    """Enforce strict 7-layer DAG and backend target-isolation rules."""
+    errors: list[str] = []
+    gc_root = PYTHON_ROOT / "generative_compiler"
+    for layer_rel, forbidden_set in LAYER_FORBIDDEN_IMPORTS.items():
+        layer_dir = gc_root / layer_rel
+        if not layer_dir.is_dir():
+            continue
+        for path in sorted(layer_dir.rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            rel_py = path.relative_to(PYTHON_ROOT)
+            pkg_parts = rel_py.parent.parts
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    targets = [alias.name for alias in node.names]
+                    lineno = node.lineno
+                elif isinstance(node, ast.ImportFrom):
+                    targets = _resolve_import_from_targets(pkg_parts, node)
+                    lineno = node.lineno
+                else:
+                    continue
+                for target in targets:
+                    for forbidden in forbidden_set:
+                        if target == forbidden or target.startswith(f"{forbidden}."):
+                            errors.append(
+                                f"{rel}:{lineno}: layer {layer_rel!r} must not import {target!r}"
+                            )
+    return errors
+
+
 def _check_lightweight_import() -> list[str]:
     code = (
         "import sys\n"
         "import generative_compiler\n"
+        "import generative_compiler.ad\n"
+        "import generative_compiler.backends\n"
+        "import generative_compiler.backends.cpu\n"
+        "import generative_compiler.backends.cuda\n"
+        "import generative_compiler.backends.wasm\n"
+        "import generative_compiler.backends.webgpu\n"
+        "import generative_compiler.ir\n"
+        "import generative_compiler.low_ir\n"
+        "import generative_compiler.opt\n"
         "import generative_compiler.rules\n"
         "bad = [m for m in ('numpy', 'torch', 'jax', 'tensorflow', 'pyscf', 'cupy') if m in sys.modules]\n"
         "assert not bad, f'unexpected heavy imports on package import: {bad}'\n"
@@ -135,14 +294,11 @@ def _check_numpy_free_aot_codegen() -> list[str]:
     code = (
         "import sys\n"
         "sys.modules['numpy'] = None\n"
+        "from generative_compiler.ad import linearize, transpose_program\n"
+        "from generative_compiler.backends import DynamicProgram, compile_dynamic_program, export_program\n"
+        "from generative_compiler.ir import Index, IndexSpace, Program, TensorSpec, input_tensor, multiply, reduce_sum\n"
         "from generative_compiler.low_ir import lower_tensor_program\n"
-        "from generative_compiler.tensor.ad_program import linearize, transpose_program\n"
-        "from generative_compiler.tensor.dynamic_compile import compile_dynamic_program\n"
-        "from generative_compiler.tensor.export import DynamicProgram, export_program\n"
-        "from generative_compiler.tensor.ir import input_tensor, multiply, reduce_sum\n"
-        "from generative_compiler.tensor.optimize import optimize\n"
-        "from generative_compiler.tensor.program import Program\n"
-        "from generative_compiler.tensor.types import Index, IndexSpace, TensorSpec\n"
+        "from generative_compiler.opt import optimize\n"
         "import tempfile\n"
         "i = Index('i', IndexSpace('N', 'batch', 4))\n"
         "x = input_tensor('x', TensorSpec((i,), 'float32', role='input', differentiable=True))\n"
@@ -200,8 +356,12 @@ def _check_core_no_mlip_imports() -> list[str]:
     """Ensure core compiler packages and generic frontends never import ``mlip``."""
     errors: list[str] = []
     targets_to_scan: list[Path] = [
-        *sorted((PYTHON_ROOT / "generative_compiler" / "array_api").rglob("*.py")),
+        *sorted((PYTHON_ROOT / "generative_compiler" / "ir").rglob("*.py")),
+        *sorted((PYTHON_ROOT / "generative_compiler" / "ad").rglob("*.py")),
+        *sorted((PYTHON_ROOT / "generative_compiler" / "opt").rglob("*.py")),
         *sorted((PYTHON_ROOT / "generative_compiler" / "low_ir").rglob("*.py")),
+        *sorted((PYTHON_ROOT / "generative_compiler" / "backends").rglob("*.py")),
+        *sorted((PYTHON_ROOT / "generative_compiler" / "array_api").rglob("*.py")),
         *sorted((PYTHON_ROOT / "generative_compiler" / "tensor").rglob("*.py")),
         PYTHON_ROOT / "generative_compiler" / "torch_fx" / "backend.py",
         PYTHON_ROOT / "generative_compiler" / "jax_jaxpr" / "lower.py",
@@ -234,6 +394,7 @@ def _check_core_no_mlip_imports() -> list[str]:
 def main() -> int:
     errors = [
         *_check_common_imports(),
+        *_check_layer_dag_imports(),
         *_check_core_no_mlip_imports(),
         *_check_lightweight_import(),
         *_check_numpy_free_aot_codegen(),
