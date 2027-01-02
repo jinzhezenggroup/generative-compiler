@@ -14,8 +14,11 @@ from .ir import (
     Assign,
     AsyncCopy,
     AtomicAdd,
+    AtomicOp,
     Barrier,
     BinaryOp,
+    BitCastOp,
+    BreakStmt,
     BufferParam,
     CastOp,
     Comment,
@@ -26,12 +29,14 @@ from .ir import (
     ForLoop,
     IfStmt,
     IntrinsicIdx,
+    IsNull,
     KernelFunc,
     Let,
     Load,
     LowIrModule,
     MathCall,
     RawStmt,
+    ReturnStmt,
     ScalarParam,
     ScalarType,
     SelectOp,
@@ -40,7 +45,9 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    WarpBallot,
     WarpReduce,
+    WarpShuffle,
     WhileLoop,
 )
 
@@ -96,7 +103,7 @@ def verify_kernel(
             raise LowIrVerificationError(
                 f"kernel {kernel.name!r}: duplicate shared buffer {sb.name!r}"
             )
-        if sb.num_elems <= 0:
+        if not sb.dynamic and sb.num_elems <= 0:
             raise LowIrVerificationError(
                 f"kernel {kernel.name!r}: shared buffer {sb.name!r} has non-positive size {sb.num_elems}"
             )
@@ -154,8 +161,13 @@ def verify_kernel(
                 )
         elif isinstance(expr, UnaryOp):
             _check_expr(expr.operand, scope)
-        elif isinstance(expr, CastOp):
+        elif isinstance(expr, (CastOp, BitCastOp)):
             _check_expr(expr.value, scope)
+        elif isinstance(expr, IsNull):
+            if expr.buf not in buffers:
+                raise LowIrVerificationError(
+                    f"kernel {kernel.name!r}: IsNull references unknown buffer {expr.buf!r}"
+                )
         elif isinstance(expr, BinaryOp):
             _check_expr(expr.lhs, scope)
             _check_expr(expr.rhs, scope)
@@ -233,6 +245,47 @@ def verify_kernel(
                 _check_expr(st.index, scope)
                 _check_expr(st.value, scope)
                 counts["atomics"] += 1
+            elif isinstance(st, AtomicOp):
+                _check_buffer(st.buf, for_write=True, memspace=st.memspace)
+                _check_expr(st.index, scope)
+                _check_expr(st.value, scope)
+                if st.dst is not None:
+                    dst_entry = scope.get(st.dst)
+                    if dst_entry is None or not dst_entry[1]:
+                        raise LowIrVerificationError(
+                            f"kernel {kernel.name!r}: AtomicOp dst {st.dst!r} must be a mutable DeclVar"
+                        )
+                counts["atomics"] += 1
+            elif isinstance(st, WarpBallot):
+                if st.width not in (8, 16, 32):
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: invalid WarpBallot width {st.width}"
+                    )
+                _check_expr(st.pred, scope)
+                dst_entry = scope.get(st.dst)
+                if dst_entry is None or not dst_entry[1]:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: WarpBallot dst {st.dst!r} must be a mutable DeclVar"
+                    )
+            elif isinstance(st, WarpShuffle):
+                if st.width not in (2, 4, 8, 16, 32):
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: invalid WarpShuffle width {st.width}"
+                    )
+                _check_expr(st.src, scope)
+                _check_expr(st.lane_or_mask, scope)
+                dst_entry = scope.get(st.dst)
+                if dst_entry is None or not dst_entry[1]:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: WarpShuffle dst {st.dst!r} must be a mutable DeclVar"
+                    )
+            elif isinstance(st, BreakStmt):
+                if depth <= 0:
+                    raise LowIrVerificationError(
+                        f"kernel {kernel.name!r}: BreakStmt outside of any loop"
+                    )
+            elif isinstance(st, ReturnStmt):
+                continue
             elif isinstance(st, ForLoop):
                 _check_expr(st.start, scope)
                 _check_expr(st.stop, scope)

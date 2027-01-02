@@ -17,8 +17,11 @@ from .ir import (
     Assign,
     AsyncCopy,
     AtomicAdd,
+    AtomicOp,
     Barrier,
     BinaryOp,
+    BitCastOp,
+    BreakStmt,
     BufferParam,
     CastOp,
     Comment,
@@ -29,12 +32,14 @@ from .ir import (
     ForLoop,
     IfStmt,
     IntrinsicIdx,
+    IsNull,
     KernelFunc,
     Let,
     Load,
     LowIrModule,
     MathCall,
     RawStmt,
+    ReturnStmt,
     ScalarParam,
     ScalarType,
     SelectOp,
@@ -43,7 +48,9 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    WarpBallot,
     WarpReduce,
+    WarpShuffle,
     WhileLoop,
     is_float_type,
     kernel_is_spmd,
@@ -57,6 +64,7 @@ _CPP_TYPES: dict[ScalarType, str] = {
     "f64": "double",
     "i32": "int32_t",
     "i64": "int64_t",
+    "u8": "uint8_t",
     "u32": "uint32_t",
     "u64": "uint64_t",
     "bool": "bool",
@@ -70,6 +78,8 @@ _CPP_MATH: dict[str, str] = {
     "sqrt": "std::sqrt",
     "sin": "std::sin",
     "cos": "std::cos",
+    "asin": "std::asin",
+    "acos": "std::acos",
     "tanh": "std::tanh",
     "erf": "std::erf",
     "erfc": "std::erfc",
@@ -98,6 +108,8 @@ def _cpp_const(c: Const) -> str:
         return f"{int(v)}"
     if dt == "i64":
         return f"{int(v)}LL"
+    if dt == "u8":
+        return f"static_cast<uint8_t>({int(v)}u)"
     if dt == "u32":
         return f"{int(v)}u"
     if dt == "u64":
@@ -187,7 +199,18 @@ def _emit_expr(expr: Expr, spmd: _SpmdEmitCtx | None = None) -> str:
         )
     if isinstance(expr, CastOp):
         return f"static_cast<{_cpp_type(expr.dtype)}>({_emit_expr(expr.value, spmd)})"
+    if isinstance(expr, BitCastOp):
+        dt = _cpp_type(expr.dtype)
+        inner = _emit_expr(expr.value, spmd)
+        return f"([&]() {{ {dt} _bc; auto _src = ({inner}); static_assert(sizeof(_bc) == sizeof(_src)); std::memcpy(&_bc, &_src, sizeof(_bc)); return _bc; }}())"
+    if isinstance(expr, IsNull):
+        return f"({expr.buf} == nullptr)"
     if isinstance(expr, MathCall):
+        if expr.fn == "popc":
+            a0 = _emit_expr(expr.args[0], spmd)
+            return (
+                f"static_cast<int32_t>(__builtin_popcount(static_cast<uint32_t>({a0})))"
+            )
         if expr.fn == "rsqrt":
             one = "1.0f" if expr.dtype == "f32" else "1.0"
             return f"({one} / std::sqrt({_emit_expr(expr.args[0], spmd)}))"
@@ -265,6 +288,52 @@ def _emit_stmts(
             out.append(
                 f"{indent}{st.buf}[{_emit_expr(st.index, cur_spmd)}] += {_emit_expr(st.value, cur_spmd)};"
             )
+        elif isinstance(st, AtomicOp):
+            idx_e = _emit_expr(st.index, cur_spmd)
+            val_e = _emit_expr(st.value, cur_spmd)
+            dst_nm = (
+                f"{st.dst}[_gc_spmd_tid]"
+                if (
+                    st.dst is not None
+                    and cur_spmd is not None
+                    and st.dst in cur_spmd.privatized
+                )
+                else st.dst
+            )
+            if dst_nm is not None:
+                out.append(f"{indent}{dst_nm} = {st.buf}[{idx_e}];")
+            if st.op == "add":
+                out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
+            elif st.op == "or":
+                out.append(f"{indent}{st.buf}[{idx_e}] |= {val_e};")
+            elif st.op == "max":
+                out.append(
+                    f"{indent}if (({val_e}) > {st.buf}[{idx_e}]) {st.buf}[{idx_e}] = ({val_e});"
+                )
+            elif st.op == "min":
+                out.append(
+                    f"{indent}if (({val_e}) < {st.buf}[{idx_e}]) {st.buf}[{idx_e}] = ({val_e});"
+                )
+        elif isinstance(st, WarpBallot):
+            dst_nm = (
+                f"{st.dst}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.dst in cur_spmd.privatized)
+                else st.dst
+            )
+            out.append(
+                f"{indent}{dst_nm} = ({_emit_expr(st.pred, cur_spmd)}) ? 1u : 0u;"
+            )
+        elif isinstance(st, WarpShuffle):
+            dst_nm = (
+                f"{st.dst}[_gc_spmd_tid]"
+                if (cur_spmd is not None and st.dst in cur_spmd.privatized)
+                else st.dst
+            )
+            out.append(f"{indent}{dst_nm} = {_emit_expr(st.src, cur_spmd)};")
+        elif isinstance(st, BreakStmt):
+            out.append(f"{indent}break;")
+        elif isinstance(st, ReturnStmt):
+            out.append(f"{indent}return;")
         elif isinstance(st, ForLoop):
             vt = _cpp_type(st.var_dtype)
             is_par = cur_spmd is None and st.parallel in ("parallel_omp", "grid_stride")
@@ -630,9 +699,8 @@ def emit_cpp_kernel(
         out.append("  }")
     else:
         for sb in kernel.shared_buffers:
-            out.append(
-                f"  alignas({sb.align}) {_cpp_type(sb.dtype)} {sb.name}[{sb.num_elems}];"
-            )
+            sz = max(1, sb.num_elems)
+            out.append(f"  alignas({sb.align}) {_cpp_type(sb.dtype)} {sb.name}[{sz}];")
         _emit_stmts(kernel.body, "  ", out, enable_openmp=enable_openmp)
     out.append("}")
     return "\n".join(out) + "\n"
@@ -653,6 +721,7 @@ def emit_cpp_module(
             "#include <cmath>\n"
             "#include <cstdint>\n"
             "#include <cstdlib>\n"
+            "#include <cstring>\n"
             "#include <limits>\n"
         )
     if module.helper_code:

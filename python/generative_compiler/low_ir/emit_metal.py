@@ -36,8 +36,11 @@ from .ir import (
     Assign,
     AsyncCopy,
     AtomicAdd,
+    AtomicOp,
     Barrier,
     BinaryOp,
+    BitCastOp,
+    BreakStmt,
     BufferParam,
     CastOp,
     Comment,
@@ -48,12 +51,14 @@ from .ir import (
     ForLoop,
     IfStmt,
     IntrinsicIdx,
+    IsNull,
     KernelFunc,
     Let,
     Load,
     LowIrModule,
     MathCall,
     RawStmt,
+    ReturnStmt,
     ScalarParam,
     ScalarType,
     SelectOp,
@@ -62,7 +67,9 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    WarpBallot,
     WarpReduce,
+    WarpShuffle,
     WhileLoop,
     is_float_type,
 )
@@ -106,6 +113,7 @@ _METAL_TYPES: dict[ScalarType, str] = {
     "f64": "float",
     "i32": "int",
     "i64": "long",
+    "u8": "uchar",
     "u32": "uint",
     "u64": "ulong",
     "bool": "bool",
@@ -118,6 +126,8 @@ _METAL_MATH: dict[str, str] = {
     "rsqrt": "rsqrt",
     "sin": "sin",
     "cos": "cos",
+    "asin": "asin",
+    "acos": "acos",
     "tanh": "tanh",
     "floor": "floor",
     "ceil": "ceil",
@@ -128,6 +138,7 @@ _METAL_MATH: dict[str, str] = {
     "copysign": "copysign",
     "atan2": "atan2",
     "isfinite": "isfinite",
+    "popc": "popcount",
     "erf": "_gc_erf",
     "erfc": "_gc_erfc",
 }
@@ -220,6 +231,8 @@ def _metal_const(c: Const) -> str:
         return f"{int(v)}"
     if dt == "i64":
         return f"{int(v)}L"
+    if dt == "u8":
+        return f"static_cast<uchar>({int(v)}u)"
     if dt == "u32":
         return f"{int(v)}u"
     if dt == "u64":
@@ -290,6 +303,10 @@ def _emit_expr(expr: Expr, scalar_params: frozenset[str]) -> str:
         return f"select({f}, {t}, {c})"
     if isinstance(expr, CastOp):
         return f"static_cast<{_metal_type(expr.dtype)}>({_emit_expr(expr.value, scalar_params)})"
+    if isinstance(expr, BitCastOp):
+        return f"as_type<{_metal_type(expr.dtype)}>({_emit_expr(expr.value, scalar_params)})"
+    if isinstance(expr, IsNull):
+        return f"({expr.buf} == nullptr)"
     if isinstance(expr, MathCall):
         if expr.fn == "expm1":
             a0 = _emit_expr(expr.args[0], scalar_params)
@@ -349,6 +366,49 @@ def _emit_stmts(
             idx_e = _emit_expr(st.index, scalar_params)
             val_e = _emit_expr(st.value, scalar_params)
             out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
+        elif isinstance(st, AtomicOp):
+            idx_e = _emit_expr(st.index, scalar_params)
+            val_e = _emit_expr(st.value, scalar_params)
+            space = "threadgroup" if st.memspace == "shared" else "device"
+            mt = _metal_type(st.dtype)
+            if st.dtype in ("i32", "u32"):
+                fn_map = {
+                    "add": "atomic_fetch_add_explicit",
+                    "or": "atomic_fetch_or_explicit",
+                    "max": "atomic_fetch_max_explicit",
+                    "min": "atomic_fetch_min_explicit",
+                }
+                call = (
+                    f"{fn_map[st.op]}(({space} atomic<{mt}>*)(&{st.buf}[{idx_e}]), "
+                    f"{val_e}, memory_order_relaxed)"
+                )
+                if st.dst is not None:
+                    out.append(f"{indent}{st.dst} = {call};")
+                else:
+                    out.append(f"{indent}(void){call};")
+            else:
+                if st.dst is not None:
+                    out.append(f"{indent}{st.dst} = {st.buf}[{idx_e}];")
+                out.append(f"{indent}{st.buf}[{idx_e}] += {val_e};")
+        elif isinstance(st, WarpBallot):
+            pred_e = _emit_expr(st.pred, scalar_params)
+            out.append(
+                f"{indent}{st.dst} = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot({pred_e})));"
+            )
+        elif isinstance(st, WarpShuffle):
+            shfl_fn = {
+                "idx": "simd_shuffle",
+                "down": "simd_shuffle_down",
+                "xor": "simd_shuffle_xor",
+            }[st.op]
+            out.append(
+                f"{indent}{st.dst} = {shfl_fn}({_emit_expr(st.src, scalar_params)}, "
+                f"static_cast<ushort>({_emit_expr(st.lane_or_mask, scalar_params)}));"
+            )
+        elif isinstance(st, BreakStmt):
+            out.append(f"{indent}break;")
+        elif isinstance(st, ReturnStmt):
+            out.append(f"{indent}return;")
         elif isinstance(st, ForLoop):
             vt = _metal_type(st.var_dtype)
             if st.parallel == "grid_stride":
@@ -457,6 +517,14 @@ def emit_metal_kernel(kernel: KernelFunc) -> str:
             f"constant {kernel.name}_Params& _params [[buffer({buf_slot})]]"
         )
 
+    tg_slot = 0
+    for sb in kernel.shared_buffers:
+        if sb.dynamic:
+            sig_params.append(
+                f"threadgroup {_metal_type(sb.dtype)}* {sb.name} [[threadgroup({tg_slot})]]"
+            )
+            tg_slot += 1
+
     sig_params.extend(
         (
             "uint3 _gid3 [[thread_position_in_grid]]",
@@ -474,7 +542,10 @@ def emit_metal_kernel(kernel: KernelFunc) -> str:
     out.append(") {")
 
     for sb in kernel.shared_buffers:
-        out.append(f"  threadgroup {_metal_type(sb.dtype)} {sb.name}[{sb.num_elems}];")
+        if not sb.dynamic:
+            out.append(
+                f"  threadgroup {_metal_type(sb.dtype)} {sb.name}[{sb.num_elems}];"
+            )
 
     _emit_stmts(kernel.body, "  ", out, scalar_names)
     out.append("}")

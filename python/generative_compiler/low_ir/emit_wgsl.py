@@ -16,8 +16,11 @@ from .ir import (
     Assign,
     AsyncCopy,
     AtomicAdd,
+    AtomicOp,
     Barrier,
     BinaryOp,
+    BitCastOp,
+    BreakStmt,
     BufferParam,
     CastOp,
     Comment,
@@ -28,12 +31,14 @@ from .ir import (
     ForLoop,
     IfStmt,
     IntrinsicIdx,
+    IsNull,
     KernelFunc,
     Let,
     Load,
     LowIrModule,
     MathCall,
     RawStmt,
+    ReturnStmt,
     ScalarParam,
     ScalarType,
     SelectOp,
@@ -42,11 +47,13 @@ from .ir import (
     UnaryOp,
     Var,
     VectorLoad,
+    WarpBallot,
     WarpReduce,
+    WarpShuffle,
     WhileLoop,
 )
 
-# WGSL core spec operates natively on f32/i32/u32/bool (f64/i64 narrow to f32/i32).
+# WGSL core spec operates natively on f32/i32/u32/bool (f64/i64/u8 narrow to f32/i32/u32).
 _WGSL_TYPES: dict[ScalarType, str] = {
     "f16": "f32",
     "bf16": "f32",
@@ -54,6 +61,7 @@ _WGSL_TYPES: dict[ScalarType, str] = {
     "f64": "f32",
     "i32": "i32",
     "i64": "i32",
+    "u8": "u32",
     "u32": "u32",
     "u64": "u32",
     "bool": "bool",
@@ -66,6 +74,8 @@ _WGSL_MATH: dict[str, str] = {
     "rsqrt": "inverseSqrt",
     "sin": "sin",
     "cos": "cos",
+    "asin": "asin",
+    "acos": "acos",
     "tanh": "tanh",
     "floor": "floor",
     "ceil": "ceil",
@@ -74,6 +84,7 @@ _WGSL_MATH: dict[str, str] = {
     "min": "min",
     "max": "max",
     "atan2": "atan2",
+    "popc": "countOneBits",
 }
 
 
@@ -160,6 +171,10 @@ def _emit_expr(
         return f"select({f}, {t}, {c})"
     if isinstance(expr, CastOp):
         return f"{_wgsl_type(expr.dtype)}({_emit_expr(expr.value, scalar_params, workgroup_size)})"
+    if isinstance(expr, BitCastOp):
+        return f"bitcast<{_wgsl_type(expr.dtype)}>({_emit_expr(expr.value, scalar_params, workgroup_size)})"
+    if isinstance(expr, IsNull):
+        return "false"
     if isinstance(expr, MathCall):
         if expr.fn == "expm1":
             a0 = _emit_expr(expr.args[0], scalar_params, workgroup_size)
@@ -311,6 +326,35 @@ def _emit_stmts(
             idx_e = _emit_expr(st.index, scalar_params, workgroup_size)
             val_e = _emit_expr(st.value, scalar_params, workgroup_size)
             out.append(f"{indent}{st.buf}[u32({idx_e})] += {val_e};")
+        elif isinstance(st, AtomicOp):
+            idx_e = _emit_expr(st.index, scalar_params, workgroup_size)
+            val_e = _emit_expr(st.value, scalar_params, workgroup_size)
+            if st.dst is not None:
+                out.append(f"{indent}{st.dst} = {st.buf}[u32({idx_e})];")
+            if st.op == "add":
+                out.append(f"{indent}{st.buf}[u32({idx_e})] += {val_e};")
+            elif st.op == "or":
+                out.append(f"{indent}{st.buf}[u32({idx_e})] |= {val_e};")
+            elif st.op == "max":
+                out.append(
+                    f"{indent}{st.buf}[u32({idx_e})] = max({st.buf}[u32({idx_e})], {val_e});"
+                )
+            elif st.op == "min":
+                out.append(
+                    f"{indent}{st.buf}[u32({idx_e})] = min({st.buf}[u32({idx_e})], {val_e});"
+                )
+        elif isinstance(st, WarpBallot):
+            out.append(
+                f"{indent}{st.dst} = select(0u, 1u, {_emit_expr(st.pred, scalar_params, workgroup_size)});"
+            )
+        elif isinstance(st, WarpShuffle):
+            out.append(
+                f"{indent}{st.dst} = {_emit_expr(st.src, scalar_params, workgroup_size)};"
+            )
+        elif isinstance(st, BreakStmt):
+            out.append(f"{indent}break;")
+        elif isinstance(st, ReturnStmt):
+            out.append(f"{indent}return;")
         elif isinstance(st, ForLoop):
             wt = _wgsl_type(st.var_dtype)
             if st.parallel == "grid_stride":

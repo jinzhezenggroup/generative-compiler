@@ -20,8 +20,10 @@ from .ir import (
     Assign,
     AsyncCopy,
     AtomicAdd,
+    AtomicOp,
     Barrier,
     BinaryOp,
+    BreakStmt,
     CastOp,
     Comment,
     Const,
@@ -35,13 +37,16 @@ from .ir import (
     Load,
     LowIrModule,
     RawStmt,
+    ReturnStmt,
     SelectOp,
     Stmt,
     Store,
     UnaryOp,
     Var,
     VectorLoad,
+    WarpBallot,
     WarpReduce,
+    WarpShuffle,
     WhileLoop,
     expr_free_vars,
     expr_read_buffers,
@@ -253,13 +258,18 @@ def _collect_written_vars_and_bufs(
                 mut_vars.add(st.name)
             elif isinstance(st, (Store, AtomicAdd)):
                 written_bufs.add(st.buf)
+            elif isinstance(st, AtomicOp):
+                written_bufs.add(st.buf)
+                if st.dst is not None:
+                    mut_vars.add(st.dst)
+                has_side_barrier = True
             elif isinstance(st, AsyncCopy):
                 written_bufs.add(st.dst_shared)
                 has_side_barrier = True
-            elif isinstance(st, WarpReduce):
+            elif isinstance(st, (WarpReduce, WarpBallot, WarpShuffle)):
                 mut_vars.add(st.dst)
                 has_side_barrier = True
-            elif isinstance(st, (Barrier, RawStmt)):
+            elif isinstance(st, (Barrier, RawStmt, BreakStmt, ReturnStmt)):
                 has_side_barrier = True
             elif isinstance(st, ForLoop):
                 mut_vars.add(st.var)
@@ -407,6 +417,21 @@ def eliminate_cse(kernel: KernelFunc) -> tuple[KernelFunc, int]:
                         st.memspace,
                     )
                 )
+            elif isinstance(st, AtomicOp):
+                _invalidate_buf(st.buf)
+                if st.dst is not None:
+                    _invalidate_var(st.dst)
+                out.append(
+                    AtomicOp(
+                        st.op,
+                        st.buf,
+                        _subst_var_in_expr(st.index, subst),
+                        _subst_var_in_expr(st.value, subst),
+                        st.dst,
+                        st.dtype,
+                        st.memspace,
+                    )
+                )
             elif isinstance(st, AsyncCopy):
                 _invalidate_buf(st.dst_shared)
                 out.append(
@@ -421,7 +446,24 @@ def eliminate_cse(kernel: KernelFunc) -> tuple[KernelFunc, int]:
             elif isinstance(st, WarpReduce):
                 _invalidate_var(st.dst)
                 out.append(st)
-            elif isinstance(st, (Barrier, RawStmt)):
+            elif isinstance(st, WarpBallot):
+                _invalidate_var(st.dst)
+                out.append(
+                    WarpBallot(st.dst, _subst_var_in_expr(st.pred, subst), st.width)
+                )
+            elif isinstance(st, WarpShuffle):
+                _invalidate_var(st.dst)
+                out.append(
+                    WarpShuffle(
+                        st.op,
+                        st.dst,
+                        _subst_var_in_expr(st.src, subst),
+                        _subst_var_in_expr(st.lane_or_mask, subst),
+                        st.width,
+                        st.dtype,
+                    )
+                )
+            elif isinstance(st, (Barrier, RawStmt, BreakStmt, ReturnStmt)):
                 available.clear()
                 out.append(st)
             elif isinstance(st, ForLoop):
@@ -535,6 +577,23 @@ def eliminate_dead_code(kernel: KernelFunc) -> tuple[KernelFunc, int]:
             elif isinstance(st, (Store, AtomicAdd)):
                 live.update(expr_free_vars(st.index))
                 live.update(expr_free_vars(st.value))
+                kept_rev.append(st)
+            elif isinstance(st, AtomicOp):
+                live.update(expr_free_vars(st.index))
+                live.update(expr_free_vars(st.value))
+                if st.dst is not None:
+                    live.add(st.dst)
+                kept_rev.append(st)
+            elif isinstance(st, WarpBallot):
+                live.update(expr_free_vars(st.pred))
+                live.add(st.dst)
+                kept_rev.append(st)
+            elif isinstance(st, WarpShuffle):
+                live.update(expr_free_vars(st.src))
+                live.update(expr_free_vars(st.lane_or_mask))
+                live.add(st.dst)
+                kept_rev.append(st)
+            elif isinstance(st, (BreakStmt, ReturnStmt)):
                 kept_rev.append(st)
             elif isinstance(st, AsyncCopy):
                 live.update(expr_free_vars(st.dst_index))
