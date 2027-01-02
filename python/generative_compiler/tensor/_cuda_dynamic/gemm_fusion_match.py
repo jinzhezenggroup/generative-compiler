@@ -68,6 +68,10 @@ class GemmFusionMatchContext:
     unbatched_gemm_steps: typing.Any
     uniform_constants: typing.Any
     use_lowp_gemm: typing.Any
+    enable_fused_dot_epilogue: bool = True
+    enable_concat_slice_elision: bool = True
+    enable_interleaved_batched_gemm: bool = True
+    enable_nl_scatter_epilogue: bool = True
 
 
 @dataclasses.dataclass
@@ -150,22 +154,23 @@ def match_gemm_fusions(ctx: GemmFusionMatchContext) -> GemmFusionMatchResult:
     ] = {}  # reg_id -> (dot_step, x_step, w_step, alpha)
     fused_dot_absorbed: set[int] = set()
     dot_drop_by_reg: dict[int, set[int]] = {}
-    for d_step, (x_s, w_s, w_len, alpha_f) in sorted(row_dot_info.items()):
-        reg = step_to_region.get(x_s)
-        if (
-            reg is not None
-            and reg.is_vec_ew
-            and reg.vec_width == w_len
-            and reg.region_id not in fused_dot_by_reg
-            and x_s not in output_step_set
-            and all_consumers[x_s] == {d_step}
-            and d_step > x_s
-            and d_step not in reg_ext_dyn_in.get(reg.region_id, set())
-        ):
-            fused_dot_by_reg[reg.region_id] = (d_step, x_s, w_s, alpha_f)
-            fused_dot_absorbed.add(d_step)
-            internal_smem_only.add(x_s)
-            dot_drop_by_reg.setdefault(reg.region_id, set()).add(x_s)
+    if ctx.enable_fused_dot_epilogue:
+        for d_step, (x_s, w_s, w_len, alpha_f) in sorted(row_dot_info.items()):
+            reg = step_to_region.get(x_s)
+            if (
+                reg is not None
+                and reg.is_vec_ew
+                and reg.vec_width == w_len
+                and reg.region_id not in fused_dot_by_reg
+                and x_s not in output_step_set
+                and all_consumers[x_s] == {d_step}
+                and d_step > x_s
+                and d_step not in reg_ext_dyn_in.get(reg.region_id, set())
+            ):
+                fused_dot_by_reg[reg.region_id] = (d_step, x_s, w_s, alpha_f)
+                fused_dot_absorbed.add(d_step)
+                internal_smem_only.add(x_s)
+                dot_drop_by_reg.setdefault(reg.region_id, set()).add(x_s)
 
     if dot_drop_by_reg:
         updated_regions: list[_NodeLocalRegion] = []
@@ -262,7 +267,9 @@ def match_gemm_fusions(ctx: GemmFusionMatchContext) -> GemmFusionMatchResult:
     #           A^T @ concat(B_0, B_1)   = [A^T @ B_0, A^T @ B_1]               (col slices)
     concat_gemm_elided: dict[int, tuple[tuple[int, int, int], ...]] = {}
     concat_drop_by_reg: dict[int, set[int]] = {}
-    for c_step, st_c in enumerate(plan.steps):
+    for c_step, st_c in (
+        enumerate(plan.steps) if ctx.enable_concat_slice_elision else ()
+    ):
         if (
             st_c.virtual
             or not is_dynamic_step[c_step]
@@ -402,7 +409,9 @@ def match_gemm_fusions(ctx: GemmFusionMatchContext) -> GemmFusionMatchResult:
     #        cuBLAS GEMM, elide the slice copy kernel completely and pass
     #        `(base_ptr + col_lo, lda = src_w)` directly to cuBLAS!
     slice_gemm_elided: dict[int, tuple[int, int, int]] = {}
-    for sl_step, st_sl in enumerate(plan.steps):
+    for sl_step, st_sl in (
+        enumerate(plan.steps) if ctx.enable_concat_slice_elision else ()
+    ):
         if (
             st_sl.virtual
             or not is_dynamic_step[sl_step]
@@ -1777,7 +1786,7 @@ def match_gemm_fusions(ctx: GemmFusionMatchContext) -> GemmFusionMatchResult:
         int, set[int]
     ] = {}  # step -> gemm consumers satisfied
     _interleaved_in_chain: dict[int, tuple[int, ...]] = {}
-    for _gi in sorted(gemm_steps):
+    for _gi in sorted(gemm_steps) if ctx.enable_interleaved_batched_gemm else ():
         if (
             _gi in broadcast_batched_gemms
             or _gi in run_grouped_gemms
@@ -1878,7 +1887,7 @@ def match_gemm_fusions(ctx: GemmFusionMatchContext) -> GemmFusionMatchResult:
     nl_scatter_by_reg: dict[int, list[tuple[int, int, int, int, int]]] = {}
     nl_scatter_absorbed: set[int] = set()
     nl_scatter_elided_outputs: set[int] = set()
-    if enable_node_local_fusion:
+    if enable_node_local_fusion and ctx.enable_nl_scatter_epilogue:
         # Promote standalone 1-step wide pointwise producers (W >= 64, W % 32 == 0)
         # whose sole external consumers are runtime_indexed_scatter_add(axes=(0,),
         # reduce="sum") ops on the same symbol into single-step NodeLocal regions
@@ -1973,7 +1982,7 @@ def match_gemm_fusions(ctx: GemmFusionMatchContext) -> GemmFusionMatchResult:
             _next_nl_rid += 1
         node_regions.sort(key=lambda r: r.steps[0])
 
-    if enable_node_local_fusion and node_regions:
+    if enable_node_local_fusion and ctx.enable_nl_scatter_epilogue and node_regions:
         _nl_step_to_reg_sc = {s: r for r in node_regions for s in r.steps}
         for _reg_sc in node_regions:
             if (
