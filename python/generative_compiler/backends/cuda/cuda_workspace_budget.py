@@ -27,7 +27,6 @@ Implements issue #74:
 from __future__ import annotations
 
 import hashlib
-import numbers
 import typing
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -38,6 +37,30 @@ from generative_compiler.common.cuda_target import (
     normalize_cuda_architecture,
 )
 
+from ..dynamic_runtime.arena_packer import (
+    ALIGNMENT,
+    DEFAULT_BASELINE_TIER1_BPU,
+    DEFAULT_BASELINE_TIER2_BPU,
+    DEFAULT_MIN_CUT_TIER1_BPU,
+    DEFAULT_MIN_CUT_TIER2_BPU,
+    MAX_INT64,
+    MAX_UINT64,
+    ArenaAllocationInterval,
+    DynamicRematConfig,
+    TargetWorkspacePolicy,
+    WorkspaceBreakdown,
+    WorkspaceBudgetExceededError,
+    pack_first_fit_intervals,
+)
+from ..dynamic_runtime.arena_packer import (
+    align_up as _align_up,
+)
+from ..dynamic_runtime.arena_packer import (
+    normalize_bound_extents as _normalize_bound_extents,
+)
+from ..dynamic_runtime.arena_packer import (
+    validate_workspace_budget as _validate_budget,
+)
 from .cuda_plan import (
     DEFAULT_DYNAMIC_SCHEDULE,
     TensorPlan,
@@ -55,70 +78,6 @@ if typing.TYPE_CHECKING:
     from ...ir.contracts import GemmPrecisionMode, WeightStorageDtype
     from ...ir.dynamic_symbolic import DynamicAxisSpec
     from ...ir.program import Program
-
-ALIGNMENT = 256
-MAX_INT64 = (1 << 63) - 1
-MAX_UINT64 = (1 << 64) - 1
-DEFAULT_BASELINE_TIER1_BPU = 81920
-DEFAULT_BASELINE_TIER2_BPU = 163840
-DEFAULT_MIN_CUT_TIER1_BPU = 512
-DEFAULT_MIN_CUT_TIER2_BPU = 1024
-
-
-def _align_up(nbytes: int, alignment: int = ALIGNMENT) -> int:
-    """Round ``nbytes`` up to a multiple of power-of-two ``alignment``."""
-    mask = alignment - 1
-    return (int(nbytes) + mask) & ~mask
-
-
-@dataclass(frozen=True)
-class DynamicRematConfig:
-    """Structured symbolic min-cut rematerialization configuration for :func:`plan_cuda`.
-
-    Backward-compatible with the legacy 3-tuple and 4-tuple ``dynamic_remat_spec``
-    inputs while allowing explicit control over ``tier1_trigger_bpu`` and
-    ``tier2_trigger_bpu`` for opt-in dual-variant compilation.
-    """
-
-    dynamic_axes: Mapping[str, Mapping[int, DynamicAxisSpec]]
-    symbol_order: tuple[str, ...]
-    index_target_symbols: Mapping[str, str] | None = None
-    gemm_precision: str = "fp32"
-    tier0_trigger_bpu: int | None = None
-    tier1_trigger_bpu: int = DEFAULT_BASELINE_TIER1_BPU
-    tier2_trigger_bpu: int = DEFAULT_BASELINE_TIER2_BPU
-    enabled: bool = True
-
-
-class WorkspaceBudgetExceededError(MemoryError, ValueError):
-    """Raised before kernel launch when no compiled variant fits the workspace budget."""
-
-    def __init__(
-        self,
-        *,
-        available_workspace_bytes: int,
-        required_by_variant: Mapping[str, int],
-        bound_extents: Mapping[str, int],
-        estimates: Mapping[str, DynamicCudaWorkspaceEstimate] | None = None,
-    ) -> None:
-        self.available_workspace_bytes = int(available_workspace_bytes)
-        self.required_by_variant = {
-            str(k): int(v) for k, v in required_by_variant.items()
-        }
-        self.min_required_workspace_bytes = (
-            min(self.required_by_variant.values()) if self.required_by_variant else 0
-        )
-        self.bound_extents = {str(k): int(v) for k, v in bound_extents.items()}
-        self.estimates = dict(estimates or {})
-        detail = ", ".join(
-            f"{name}={req} bytes" for name, req in self.required_by_variant.items()
-        )
-        msg = (
-            f"Dynamic CUDA workspace budget exceeded for extents {self.bound_extents}: "
-            f"available_workspace_bytes={self.available_workspace_bytes}, "
-            f"required_workspace_bytes=({detail}); no feasible compiled variant"
-        )
-        super().__init__(msg)
 
 
 @dataclass(frozen=True)
@@ -454,71 +413,6 @@ def extract_dynamic_cuda_workspace_layout(
     )
 
 
-def _normalize_bound_extents(
-    symbol_order: Sequence[str],
-    bound_extents: Mapping[str, int] | Sequence[int],
-) -> dict[str, int]:
-    """Resolve and strictly validate non-negative int64 extents for every symbol."""
-    if isinstance(bound_extents, Mapping):
-        extents_map = typing.cast("Mapping[str, int]", bound_extents)
-        out: dict[str, int] = {}
-        missing = [s for s in symbol_order if s not in extents_map]
-        if missing:
-            raise ValueError(
-                f"Missing bound extents for dynamic symbols {missing}; "
-                f"expected all of {tuple(symbol_order)}"
-            )
-        for s in symbol_order:
-            val = extents_map[s]
-            if isinstance(val, bool) or not isinstance(val, numbers.Integral):
-                raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
-                    f"Bound extent for symbol {s!r} must be a non-negative integer, got {val!r}"
-                )
-            ival = int(val)
-            if ival < 0 or ival > MAX_INT64:
-                raise ValueError(
-                    f"Bound extent for symbol {s!r} must be in [0, {MAX_INT64}], got {ival}"
-                )
-            out[s] = ival
-        return out
-    if len(bound_extents) != len(symbol_order):
-        raise ValueError(
-            f"Expected {len(symbol_order)} bound extents for {tuple(symbol_order)}, "
-            f"got {len(bound_extents)}"
-        )
-    out = {}
-    for s, val in zip(symbol_order, bound_extents, strict=True):
-        if isinstance(val, bool) or not isinstance(val, numbers.Integral):
-            raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
-                f"Bound extent for symbol {s!r} must be a non-negative integer, got {val!r}"
-            )
-        ival = int(val)
-        if ival < 0 or ival > MAX_INT64:
-            raise ValueError(
-                f"Bound extent for symbol {s!r} must be in [0, {MAX_INT64}], got {ival}"
-            )
-        out[s] = ival
-    return out
-
-
-def _validate_budget(workspace_budget_bytes: int | None) -> int | None:
-    if workspace_budget_bytes is None:
-        return None
-    if isinstance(workspace_budget_bytes, bool) or not isinstance(
-        workspace_budget_bytes, numbers.Integral
-    ):
-        raise ValueError(  # noqa: TRY004 - preserve ValueError API contract
-            "workspace_budget_bytes must be a non-negative integer or None, "
-            f"got {workspace_budget_bytes!r}"
-        )
-    ival = int(workspace_budget_bytes)
-    if ival < 0 or ival > MAX_UINT64:
-        raise ValueError(
-            f"workspace_budget_bytes must be a non-negative integer in [0, {MAX_UINT64}], got {ival}"
-        )
-    return ival
-
-
 def compute_shape_bucket(
     layout_or_symbols: DynamicCudaWorkspaceLayout | Sequence[str],
     bound_extents: Mapping[str, int] | Sequence[int],
@@ -590,12 +484,39 @@ def estimate_dynamic_cuda_workspace(
     budget = _validate_budget(workspace_budget_bytes)
     align = layout.alignment
 
-    # Step 1: Deterministic 256-byte aligned first-fit interval packing,
-    # matching host_api_template.py::cuda_prepare identically.
-    live: list[tuple[int, int, int]] = []  # (last_step, offset, aligned_size)
-    free_b: list[tuple[int, int]] = []  # (offset, size)
-    peak = 0
-    pinned_bytes = 0
+    # Step 1: Deterministic 256-byte aligned first-fit interval packing via the
+    # shared backend-agnostic arena packer, matching host_api_template.py::cuda_prepare
+    # identically (replaying pre-pinned step coordinates verbatim).
+    intervals: list[ArenaAllocationInterval] = []
+    cap_meta: list[tuple[int, int, int | None]] = []
+    for idx, sp in enumerate(layout.dyn_slots):
+        bound_sym_ext = ext[sp.sym]
+        if sp.max_extent_cap > 0 and bound_sym_ext > sp.max_extent_cap:
+            eff_ext = sp.max_extent_cap
+            uncapped_aligned: int | None = _align_up(
+                bound_sym_ext * sp.bytes_per_unit, align
+            )
+        else:
+            eff_ext = bound_sym_ext
+            uncapped_aligned = None
+        intervals.append(
+            ArenaAllocationInterval(
+                slot_id=idx,
+                nbytes=eff_ext * sp.bytes_per_unit,
+                first_step=sp.first_step,
+                last_step=sp.last_step,
+                pinned=sp.pinned,
+            )
+        )
+        cap_meta.append((bound_sym_ext, eff_ext, uncapped_aligned))
+
+    packing = pack_first_fit_intervals(
+        intervals,
+        alignment=align,
+        pin_to_full_lifetime=False,
+    )
+    peak = packing.peak_bytes
+    pinned_bytes = packing.pinned_bytes
     dynamic_io_bytes = 0
     pinned_aux_bytes = 0
     slot_bytes_by_dtype: dict[str, int] = {}
@@ -608,55 +529,10 @@ def estimate_dynamic_cuda_workspace(
     )
     for i in slot_order:
         sp = layout.dyn_slots[i]
-        cur_step = sp.first_step
-        next_live: list[tuple[int, int, int]] = []
-        for last_s, off_s, sz_s in live:
-            if last_s < cur_step:
-                free_b.append((off_s, sz_s))
-            else:
-                next_live.append((last_s, off_s, sz_s))
-        live = next_live
-
-        if len(free_b) > 1:
-            free_b.sort(key=lambda blk: blk[0])
-            merged: list[tuple[int, int]] = [free_b[0]]
-            for blk_off, blk_sz in free_b[1:]:
-                prev_off, prev_sz = merged[-1]
-                if prev_off + prev_sz == blk_off:
-                    merged[-1] = (prev_off, prev_sz + blk_sz)
-                else:
-                    merged.append((blk_off, blk_sz))
-            free_b = merged
-
-        bound_sym_ext = ext[sp.sym]
-        if sp.max_extent_cap > 0 and bound_sym_ext > sp.max_extent_cap:
-            eff_ext = sp.max_extent_cap
-            uncapped_raw = bound_sym_ext * sp.bytes_per_unit
-            uncapped_aligned = _align_up(uncapped_raw, align)
-        else:
-            eff_ext = bound_sym_ext
-            uncapped_aligned = None
-
-        raw_sz = eff_ext * sp.bytes_per_unit
-        aligned = _align_up(raw_sz, align)
-
-        chosen = -1
-        for k, (blk_off, blk_sz) in enumerate(free_b):
-            if blk_sz >= aligned:
-                chosen = blk_off
-                if blk_sz == aligned:
-                    free_b.pop(k)
-                else:
-                    free_b[k] = (blk_off + aligned, blk_sz - aligned)
-                break
-        if chosen < 0:
-            chosen = peak
-            peak += aligned
-
-        live.append((sp.last_step, chosen, aligned))
+        aligned = packing.aligned_sizes[i]
+        bound_sym_ext, eff_ext, uncapped_aligned = cap_meta[i]
 
         if sp.pinned:
-            pinned_bytes += aligned
             if sp.is_public_io:
                 dynamic_io_bytes += aligned
             else:
@@ -919,6 +795,7 @@ def select_dynamic_cuda_variant(
                 },
                 bound_extents=estimates[default_incumbent].bound_extents,
                 estimates=estimates,
+                target_name="CUDA",
             )
         if "baseline" in feasible and "min_cut" in feasible:
             chosen = incumbent if incumbent in feasible else "baseline"
@@ -1543,10 +1420,14 @@ def compile_dynamic_cuda_budgeted(
 
 
 __all__ = [
+    "ALIGNMENT",
     "DEFAULT_BASELINE_TIER1_BPU",
     "DEFAULT_BASELINE_TIER2_BPU",
     "DEFAULT_MIN_CUT_TIER1_BPU",
     "DEFAULT_MIN_CUT_TIER2_BPU",
+    "MAX_INT64",
+    "MAX_UINT64",
+    "ArenaAllocationInterval",
     "BudgetedDynamicCudaBundle",
     "DynamicCudaSlotLayout",
     "DynamicCudaVariantSelection",
@@ -1555,12 +1436,15 @@ __all__ = [
     "DynamicCudaWorkspaceLayout",
     "DynamicRematConfig",
     "PreparedDynamicCudaState",
+    "TargetWorkspacePolicy",
+    "WorkspaceBreakdown",
     "WorkspaceBudgetExceededError",
     "compile_dynamic_cuda_budgeted",
     "compute_shape_bucket",
     "estimate_dynamic_cuda_workspace",
     "extract_dynamic_cuda_workspace_layout",
     "make_graph_cache_key",
+    "pack_first_fit_intervals",
     "plan_cuda_remat_variants",
     "select_dynamic_cuda_variant",
     "shape_bucket_hash_tag",
