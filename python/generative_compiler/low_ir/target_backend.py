@@ -1,0 +1,557 @@
+"""Pluggable hardware target backend protocol, registry, and unified compiler driver.
+
+Allows any hardware architecture (GPU, CPU, NPU, WebGPU, or custom accelerator)
+to plug into ``generative_compiler.low_ir`` by implementing the thin
+:class:`TargetBackend` protocol and registering via
+:func:`register_target_backend`.
+
+The unified driver :func:`compile_low_ir_for_target` executes the full
+hardware-independent + capability-legalized pipeline in one call:
+
+    LowIrModule
+        -> verify_module (pre-opt)
+        -> optimize_module (FMA / LICM / CSE / DCE)
+        -> backend.legalize_kernel (capability-driven IR-to-IR lowering)
+        -> verify_module (post-legalization, enforcing max_shared_bytes)
+        -> backend.emit_module -> TargetCodegenArtifact
+
+Five built-in targets are registered by default: ``"cuda"``, ``"cpp"``,
+``"wgsl"``, ``"hip"``, and ``"metal"``.
+
+This module is strictly stdlib-only (no NumPy, PyTorch, JAX, or GPU runtime).
+"""
+
+from __future__ import annotations
+
+import typing
+from dataclasses import dataclass, replace
+
+from .emit_cpp import emit_cpp_kernel, emit_cpp_module
+from .emit_cuda import emit_cuda_kernel, emit_cuda_module
+from .emit_hip import (
+    AMD_MI300X_CAPABILITIES,
+    AMD_RDNA3_CAPABILITIES,
+    emit_hip_kernel,
+    emit_hip_module,
+)
+from .emit_metal import APPLE_M3_CAPABILITIES, emit_metal_kernel, emit_metal_module
+from .emit_wgsl import emit_wgsl_kernel, emit_wgsl_module
+from .legalize import (
+    LegalizationReport,
+    TargetCapabilities,
+    legalize_kernel_for_capabilities,
+)
+from .mma import MMA_CUDA_SM80_BF16, MMA_CUDA_SM80_F16, MMA_CUDA_SM80_TF32
+from .passes import optimize_module
+from .verify import LowIrKernelStats, verify_module
+
+if typing.TYPE_CHECKING:
+    from .ir import KernelFunc, LowIrModule
+
+# ---------------------------------------------------------------------------
+# Built-in Hardware Capability Presets (CUDA, CPU C++17, WebGPU)
+# ---------------------------------------------------------------------------
+
+CUDA_SM80_CAPABILITIES = TargetCapabilities(
+    supports_fp64=True,
+    supports_fp16=True,
+    supports_bf16=True,
+    supports_shared_memory=True,
+    max_shared_bytes=49152,
+    supports_subgroup_reduce=True,
+    subgroup_size=32,
+    supports_async_copy=True,
+    supports_mma=True,
+    mma_shapes=(MMA_CUDA_SM80_F16, MMA_CUDA_SM80_BF16, MMA_CUDA_SM80_TF32),
+    supports_atomics_f32=True,
+    supports_atomics_f64=True,
+    max_workgroup_size=1024,
+    max_vec_width=4,
+)
+
+CUDA_SM89_CAPABILITIES = CUDA_SM80_CAPABILITIES
+CUDA_SM90_CAPABILITIES = CUDA_SM80_CAPABILITIES
+CUDA_SM120_CAPABILITIES = CUDA_SM80_CAPABILITIES
+
+CPU_CPP_CAPABILITIES = TargetCapabilities(
+    supports_fp64=True,
+    supports_fp16=False,
+    supports_bf16=False,
+    supports_shared_memory=True,
+    max_shared_bytes=49152,
+    supports_subgroup_reduce=False,
+    subgroup_size=1,
+    supports_async_copy=False,
+    supports_mma=False,
+    mma_shapes=(),
+    supports_atomics_f32=True,
+    supports_atomics_f64=True,
+    max_workgroup_size=1024,
+    max_vec_width=4,
+)
+
+WEBGPU_CAPABILITIES = TargetCapabilities(
+    supports_fp64=False,
+    supports_fp16=False,
+    supports_bf16=False,
+    supports_shared_memory=True,
+    max_shared_bytes=16384,
+    supports_subgroup_reduce=False,
+    subgroup_size=32,
+    supports_async_copy=False,
+    supports_mma=False,
+    mma_shapes=(),
+    supports_atomics_f32=False,
+    supports_atomics_f64=False,
+    max_workgroup_size=256,
+    max_vec_width=4,
+)
+
+
+# ---------------------------------------------------------------------------
+# Codegen Artifact & Pluggable TargetBackend Protocol
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TargetCodegenArtifact:
+    """Immutable codegen bundle returned by :func:`compile_low_ir_for_target`."""
+
+    target_name: str
+    file_extension: str
+    source: str
+    capabilities: TargetCapabilities
+    legalization_reports: tuple[LegalizationReport, ...]
+    kernel_stats: dict[str, LowIrKernelStats]
+
+
+@typing.runtime_checkable
+class TargetBackend(typing.Protocol):
+    """Minimal contract for plugging a hardware target backend into ``low_ir``."""
+
+    @property
+    def name(self) -> str:
+        """Canonical lowercase registry identifier (e.g. ``'cuda'``, ``'hip'``)."""
+        ...
+
+    @property
+    def file_extension(self) -> str:
+        """Preferred source file extension including leading dot (e.g. ``'.metal'``)."""
+        ...
+
+    def default_capabilities(self) -> TargetCapabilities:
+        """Return default hardware capabilities for this target."""
+        ...
+
+    def legalize_kernel(
+        self,
+        kernel: KernelFunc,
+        caps: TargetCapabilities,
+    ) -> tuple[KernelFunc, LegalizationReport]:
+        """Legalize ``kernel`` against ``caps`` prior to emission."""
+        ...
+
+    def emit_kernel(
+        self,
+        kernel: KernelFunc,
+        *,
+        emit_launch_wrapper: bool = False,
+    ) -> str:
+        """Emit target source code for a single legalized ``KernelFunc``."""
+        ...
+
+    def emit_module(
+        self,
+        module: LowIrModule,
+        *,
+        standalone: bool = True,
+        emit_launch_wrappers: bool = False,
+    ) -> str:
+        """Emit target source code for an entire legalized ``LowIrModule``."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Built-in Thin TargetBackend Wrappers
+# ---------------------------------------------------------------------------
+
+
+class CudaTargetBackend:
+    """Built-in NVIDIA CUDA C++ backend wrapper (``sm_80`` .. ``sm_120``)."""
+
+    name: str = "cuda"
+    file_extension: str = ".cu"
+
+    def __init__(
+        self, capabilities: TargetCapabilities = CUDA_SM80_CAPABILITIES
+    ) -> None:
+        self._capabilities = capabilities
+
+    def default_capabilities(self) -> TargetCapabilities:
+        return self._capabilities
+
+    def legalize_kernel(
+        self,
+        kernel: KernelFunc,
+        caps: TargetCapabilities,
+    ) -> tuple[KernelFunc, LegalizationReport]:
+        return legalize_kernel_for_capabilities(kernel, caps)
+
+    def emit_kernel(
+        self,
+        kernel: KernelFunc,
+        *,
+        emit_launch_wrapper: bool = False,
+    ) -> str:
+        return emit_cuda_kernel(kernel, emit_launch_wrapper=emit_launch_wrapper)
+
+    def emit_module(
+        self,
+        module: LowIrModule,
+        *,
+        standalone: bool = True,
+        emit_launch_wrappers: bool = False,
+    ) -> str:
+        return emit_cuda_module(
+            module,
+            standalone=standalone,
+            emit_launch_wrappers=emit_launch_wrappers,
+        )
+
+
+class CppTargetBackend:
+    """Built-in portable host CPU C++17 / OpenMP backend wrapper."""
+
+    name: str = "cpp"
+    file_extension: str = ".cpp"
+
+    def __init__(
+        self,
+        capabilities: TargetCapabilities = CPU_CPP_CAPABILITIES,
+        *,
+        extern_c: bool = True,
+        enable_openmp: bool = True,
+    ) -> None:
+        self._capabilities = capabilities
+        self._extern_c = extern_c
+        self._enable_openmp = enable_openmp
+
+    def default_capabilities(self) -> TargetCapabilities:
+        return self._capabilities
+
+    def legalize_kernel(
+        self,
+        kernel: KernelFunc,
+        caps: TargetCapabilities,
+    ) -> tuple[KernelFunc, LegalizationReport]:
+        return legalize_kernel_for_capabilities(kernel, caps)
+
+    def emit_kernel(
+        self,
+        kernel: KernelFunc,
+        *,
+        emit_launch_wrapper: bool = False,
+    ) -> str:
+        del emit_launch_wrapper
+        return emit_cpp_kernel(
+            kernel,
+            extern_c=self._extern_c,
+            enable_openmp=self._enable_openmp,
+        )
+
+    def emit_module(
+        self,
+        module: LowIrModule,
+        *,
+        standalone: bool = True,
+        emit_launch_wrappers: bool = False,
+    ) -> str:
+        del emit_launch_wrappers
+        return emit_cpp_module(
+            module,
+            standalone=standalone,
+            extern_c=self._extern_c,
+            enable_openmp=self._enable_openmp,
+        )
+
+
+class WgslTargetBackend:
+    """Built-in WebGPU 1.0 WGSL compute shader backend wrapper."""
+
+    name: str = "wgsl"
+    file_extension: str = ".wgsl"
+
+    def __init__(self, capabilities: TargetCapabilities = WEBGPU_CAPABILITIES) -> None:
+        self._capabilities = capabilities
+
+    def default_capabilities(self) -> TargetCapabilities:
+        return self._capabilities
+
+    def legalize_kernel(
+        self,
+        kernel: KernelFunc,
+        caps: TargetCapabilities,
+    ) -> tuple[KernelFunc, LegalizationReport]:
+        return legalize_kernel_for_capabilities(kernel, caps)
+
+    def emit_kernel(
+        self,
+        kernel: KernelFunc,
+        *,
+        emit_launch_wrapper: bool = False,
+    ) -> str:
+        del emit_launch_wrapper
+        return emit_wgsl_kernel(kernel)
+
+    def emit_module(
+        self,
+        module: LowIrModule,
+        *,
+        standalone: bool = True,
+        emit_launch_wrappers: bool = False,
+    ) -> str:
+        del standalone, emit_launch_wrappers
+        shader_map = emit_wgsl_module(module)
+        return "\n\n".join(shader_map.values())
+
+
+class HipTargetBackend:
+    """Built-in AMD ROCm / HIP C++ backend wrapper (CDNA3 MI300X / RDNA3)."""
+
+    name: str = "hip"
+    file_extension: str = ".hip"
+
+    def __init__(
+        self,
+        capabilities: TargetCapabilities = AMD_MI300X_CAPABILITIES,
+        *,
+        wavefront_size: int | None = None,
+    ) -> None:
+        self._capabilities = capabilities
+        self._wavefront_size = (
+            capabilities.subgroup_size if wavefront_size is None else wavefront_size
+        )
+
+    def default_capabilities(self) -> TargetCapabilities:
+        return self._capabilities
+
+    def legalize_kernel(
+        self,
+        kernel: KernelFunc,
+        caps: TargetCapabilities,
+    ) -> tuple[KernelFunc, LegalizationReport]:
+        return legalize_kernel_for_capabilities(kernel, caps)
+
+    def emit_kernel(
+        self,
+        kernel: KernelFunc,
+        *,
+        emit_launch_wrapper: bool = False,
+    ) -> str:
+        return emit_hip_kernel(
+            kernel,
+            wavefront_size=self._wavefront_size,
+            emit_launch_wrapper=emit_launch_wrapper,
+        )
+
+    def emit_module(
+        self,
+        module: LowIrModule,
+        *,
+        standalone: bool = True,
+        emit_launch_wrappers: bool = False,
+    ) -> str:
+        return emit_hip_module(
+            module,
+            standalone=standalone,
+            wavefront_size=self._wavefront_size,
+            emit_launch_wrappers=emit_launch_wrappers,
+        )
+
+
+class MetalTargetBackend:
+    """Built-in Apple Silicon Metal Shading Language (MSL) backend wrapper."""
+
+    name: str = "metal"
+    file_extension: str = ".metal"
+
+    def __init__(
+        self, capabilities: TargetCapabilities = APPLE_M3_CAPABILITIES
+    ) -> None:
+        self._capabilities = capabilities
+
+    def default_capabilities(self) -> TargetCapabilities:
+        return self._capabilities
+
+    def legalize_kernel(
+        self,
+        kernel: KernelFunc,
+        caps: TargetCapabilities,
+    ) -> tuple[KernelFunc, LegalizationReport]:
+        return legalize_kernel_for_capabilities(kernel, caps)
+
+    def emit_kernel(
+        self,
+        kernel: KernelFunc,
+        *,
+        emit_launch_wrapper: bool = False,
+    ) -> str:
+        del emit_launch_wrapper
+        return emit_metal_kernel(kernel)
+
+    def emit_module(
+        self,
+        module: LowIrModule,
+        *,
+        standalone: bool = True,
+        emit_launch_wrappers: bool = False,
+    ) -> str:
+        del emit_launch_wrappers
+        return emit_metal_module(module, standalone=standalone)
+
+
+# ---------------------------------------------------------------------------
+# Public Target Registry & Unified Compiler Driver
+# ---------------------------------------------------------------------------
+
+_TARGET_REGISTRY: dict[str, TargetBackend] = {}
+
+
+def _normalize_target_name(name: str) -> str:
+    norm = name.strip().lower()
+    if not norm:
+        raise ValueError("target backend name must be non-empty")
+    return norm
+
+
+def register_target_backend(
+    backend: TargetBackend,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """Register a :class:`TargetBackend` in the global ``low_ir`` target registry."""
+    if not isinstance(backend, TargetBackend):
+        raise TypeError(
+            f"backend {backend!r} does not implement the TargetBackend protocol"
+        )
+    key = _normalize_target_name(backend.name)
+    if key in _TARGET_REGISTRY and not overwrite:
+        raise ValueError(
+            f"target backend {key!r} is already registered (pass overwrite=True to replace)"
+        )
+    _TARGET_REGISTRY[key] = backend
+
+
+def unregister_target_backend(name: str) -> None:
+    """Remove a registered target backend by name."""
+    key = _normalize_target_name(name)
+    if key not in _TARGET_REGISTRY:
+        raise KeyError(f"unknown target backend: {name!r}")
+    del _TARGET_REGISTRY[key]
+
+
+def get_target_backend(name: str) -> TargetBackend:
+    """Look up a registered :class:`TargetBackend` by canonical name."""
+    key = _normalize_target_name(name)
+    backend = _TARGET_REGISTRY.get(key)
+    if backend is None:
+        available = ", ".join(sorted(_TARGET_REGISTRY))
+        raise KeyError(
+            f"unknown target backend {name!r}; registered targets: {available}"
+        )
+    return backend
+
+
+def list_target_backends() -> tuple[str, ...]:
+    """Return sorted names of all currently registered target backends."""
+    return tuple(sorted(_TARGET_REGISTRY))
+
+
+def compile_low_ir_for_target(
+    module: LowIrModule,
+    target_name: str,
+    *,
+    capabilities: TargetCapabilities | None = None,
+    optimize: bool = True,
+    verify: bool = True,
+    emit_launch_wrappers: bool = False,
+) -> TargetCodegenArtifact:
+    """Compile a ``LowIrModule`` for any registered hardware target.
+
+    Runs the complete target-agnostic and capability-driven pipeline:
+    ``verify_module`` -> ``optimize_module`` -> ``backend.legalize_kernel`` ->
+    post-legalization ``verify_module`` -> ``backend.emit_module``.
+    """
+    backend = get_target_backend(target_name)
+    caps = backend.default_capabilities() if capabilities is None else capabilities
+
+    if verify:
+        verify_module(module)
+
+    cur_mod = module
+    if optimize:
+        cur_mod, _ = optimize_module(cur_mod)
+
+    legalized_kernels: list[KernelFunc] = []
+    reports: list[LegalizationReport] = []
+    for k in cur_mod.kernels:
+        lk, rep = backend.legalize_kernel(k, caps)
+        legalized_kernels.append(lk)
+        reports.append(rep)
+    legalized_mod = replace(cur_mod, kernels=tuple(legalized_kernels))
+
+    kernel_stats: dict[str, LowIrKernelStats] = (
+        verify_module(legalized_mod, max_shared_bytes=caps.max_shared_bytes)
+        if verify
+        else {}
+    )
+
+    source = backend.emit_module(
+        legalized_mod,
+        standalone=True,
+        emit_launch_wrappers=emit_launch_wrappers,
+    )
+
+    return TargetCodegenArtifact(
+        target_name=backend.name,
+        file_extension=backend.file_extension,
+        source=source,
+        capabilities=caps,
+        legalization_reports=tuple(reports),
+        kernel_stats=kernel_stats,
+    )
+
+
+# Register the 5 built-in targets on module import.
+for _builtin_backend in (
+    CudaTargetBackend(),
+    CppTargetBackend(),
+    WgslTargetBackend(),
+    HipTargetBackend(),
+    MetalTargetBackend(),
+):
+    register_target_backend(_builtin_backend)
+
+__all__ = [
+    "AMD_MI300X_CAPABILITIES",
+    "AMD_RDNA3_CAPABILITIES",
+    "APPLE_M3_CAPABILITIES",
+    "CPU_CPP_CAPABILITIES",
+    "CUDA_SM80_CAPABILITIES",
+    "CUDA_SM89_CAPABILITIES",
+    "CUDA_SM90_CAPABILITIES",
+    "CUDA_SM120_CAPABILITIES",
+    "WEBGPU_CAPABILITIES",
+    "CppTargetBackend",
+    "CudaTargetBackend",
+    "HipTargetBackend",
+    "MetalTargetBackend",
+    "TargetBackend",
+    "TargetCodegenArtifact",
+    "WgslTargetBackend",
+    "compile_low_ir_for_target",
+    "get_target_backend",
+    "list_target_backends",
+    "register_target_backend",
+    "unregister_target_backend",
+]
