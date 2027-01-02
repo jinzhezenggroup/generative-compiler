@@ -10,6 +10,39 @@ from __future__ import annotations
 import typing
 
 PreludeTarget = typing.Literal["cuda", "hip", "cpp", "dual"]
+DeviceGuardTarget = typing.Literal["cuda", "hip", "dual_gpu"]
+
+
+def emit_gpu_header_includes(device_target: DeviceGuardTarget = "dual_gpu") -> str:
+    """Emit standard GPU runtime ``#include`` directives for ``device_target``."""
+    if device_target == "cuda":
+        return "#ifdef __CUDACC__\n#include <cuda_runtime.h>\n#endif\n"
+    if device_target == "hip":
+        return "#ifdef __HIPCC__\n#include <hip/hip_runtime.h>\n#endif\n"
+    if device_target == "dual_gpu":
+        return (
+            "#if defined(__HIPCC__)\n"
+            "#include <hip/hip_runtime.h>\n"
+            "#elif defined(__CUDACC__)\n"
+            "#include <cuda_runtime.h>\n"
+            "#endif\n"
+        )
+    raise ValueError(
+        f"Unsupported device_target={device_target!r}; expected 'cuda', 'hip', or 'dual_gpu'"
+    )
+
+
+def gpu_guard_macro(device_target: DeviceGuardTarget = "dual_gpu") -> str:
+    """Return the preprocessor ``#if`` guard line for ``device_target``."""
+    if device_target == "cuda":
+        return "#ifdef __CUDACC__"
+    if device_target == "hip":
+        return "#ifdef __HIPCC__"
+    if device_target == "dual_gpu":
+        return "#if defined(__CUDACC__) || defined(__HIPCC__)"
+    raise ValueError(
+        f"Unsupported device_target={device_target!r}; expected 'cuda', 'hip', or 'dual_gpu'"
+    )
 
 
 def emit_spatial_prelude(
@@ -120,7 +153,21 @@ def emit_spatial_prelude(
       if ((lat.periodic_mask & 4) && std::fabs(ddz) > 0.5 * lat.lz) ddz -= lat.lz * std::nearbyint(ddz * lat.inv_lz);"""
     )
 
-    cuda_helpers = """__device__ __forceinline__ void apply_dev_lattice_h12(
+    cuda_helpers = """#if defined(__HIPCC__)
+using gpu_stream_t = hipStream_t;
+using gpu_error_t = hipError_t;
+inline constexpr gpu_error_t kGpuSuccess = hipSuccess;
+inline constexpr gpu_error_t kGpuInvalidValue = hipErrorInvalidValue;
+inline gpu_error_t gpu_get_last_error() noexcept { return hipGetLastError(); }
+#elif defined(__CUDACC__)
+using gpu_stream_t = cudaStream_t;
+using gpu_error_t = cudaError_t;
+inline constexpr gpu_error_t kGpuSuccess = cudaSuccess;
+inline constexpr gpu_error_t kGpuInvalidValue = cudaErrorInvalidValue;
+inline gpu_error_t gpu_get_last_error() noexcept { return cudaGetLastError(); }
+#endif
+
+__device__ __forceinline__ void apply_dev_lattice_h12(
     Lattice3D& lat, const double* __restrict__ d_lattice_h12) {
   if (d_lattice_h12 != nullptr && lat.periodic_mask != 0) {
     lat.lx = d_lattice_h12[0]; lat.ly = d_lattice_h12[1]; lat.lz = d_lattice_h12[2];
@@ -168,6 +215,62 @@ __device__ __forceinline__ double shfl_down_f64(double v, int off) {
   return __shfl_down(v, off);
 #else
   return __shfl_down_sync(0xffffffffu, v, off);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_sync_width(
+    unsigned mask, T val, int src_lane, int width) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  (void)mask;
+  return __shfl(val, src_lane, width);
+#else
+  return __shfl_sync(mask, val, src_lane, width);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_down_sync_width(
+    unsigned mask, T val, int delta, int width) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  (void)mask;
+  return __shfl_down(val, delta, width);
+#else
+  return __shfl_down_sync(mask, val, delta, width);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_xor_sync_width(
+    unsigned mask, T val, int lane_mask, int width) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  (void)mask;
+  return __shfl_xor(val, lane_mask, width);
+#else
+  return __shfl_xor_sync(mask, val, lane_mask, width);
+#endif
+}
+
+__device__ __forceinline__ unsigned subwarp8_ballot(
+    unsigned submask, int lane32, bool pred) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  (void)submask;
+  const uint64_t full = __ballot(pred);
+  const int base = (static_cast<int>(threadIdx.x) & (warpSize - 1)) & ~7;
+  return static_cast<unsigned>(((full >> base) & 0xFFull) << (lane32 & ~7));
+#else
+  (void)lane32;
+  return __ballot_sync(submask, pred);
+#endif
+}
+
+__device__ __forceinline__ bool subwarp8_any(
+    unsigned submask, int lane32, bool pred) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return subwarp8_ballot(submask, lane32, pred) != 0u;
+#else
+  (void)lane32;
+  return __any_sync(submask, pred) != 0;
 #endif
 }
 
@@ -362,4 +465,10 @@ template <typename Real>
 {hd_undef}"""
 
 
-__all__ = ["PreludeTarget", "emit_spatial_prelude"]
+__all__ = [
+    "DeviceGuardTarget",
+    "PreludeTarget",
+    "emit_gpu_header_includes",
+    "emit_spatial_prelude",
+    "gpu_guard_macro",
+]

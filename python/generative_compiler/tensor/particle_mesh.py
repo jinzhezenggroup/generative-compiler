@@ -24,7 +24,12 @@ import re
 import typing
 from dataclasses import dataclass
 
-from generative_compiler.tensor._cuda_spatial_prelude import emit_spatial_prelude
+from generative_compiler.tensor._cuda_spatial_prelude import (
+    DeviceGuardTarget,
+    emit_gpu_header_includes,
+    emit_spatial_prelude,
+    gpu_guard_macro,
+)
 
 MeshPrecision = typing.Literal["fp64", "fp32"]
 
@@ -159,9 +164,9 @@ def _emit_spread_cuda(
         __ldg(coords + 3 * i + 2) - oz,
         lat, fx_d, fy_d, fz_d);
   }}
-  fx_d = __shfl_sync(qmask, fx_d, 0, 4);
-  fy_d = __shfl_sync(qmask, fy_d, 0, 4);
-  fz_d = __shfl_sync(qmask, fz_d, 0, 4);
+  fx_d = gc_spatial_detail::shfl_sync_width(qmask, fx_d, 0, 4);
+  fy_d = gc_spatial_detail::shfl_sync_width(qmask, fy_d, 0, 4);
+  fz_d = gc_spatial_detail::shfl_sync_width(qmask, fz_d, 0, 4);
 
   const {real_t} ux = static_cast<{real_t}>(fx_d) * static_cast<{real_t}>(k0);
   const {real_t} uy = static_cast<{real_t}>(fy_d) * static_cast<{real_t}>(k1);
@@ -194,13 +199,13 @@ def _emit_spread_cuda(
   }}
 }}
 
-inline cudaError_t launch_spread_{precision}(
+inline gc_spatial_detail::gpu_error_t launch_spread_{precision}(
     int32_t n_points, int32_t k0, int32_t k1, int32_t k2,
     const double* h6, const double* hinv6, const double* origin3,
     const double* d_lattice_h12, const double* d_origin3,
     const double* coords, const double* weights, {real_t}* grid_out,
-    cudaStream_t stream = nullptr) {{
-  if (n_points <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_points <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, 7, d_lattice_h12 != nullptr);
   const double ox = origin3 != nullptr ? origin3[0] : 0.0;
   const double oy = origin3 != nullptr ? origin3[1] : 0.0;
@@ -209,7 +214,7 @@ inline cudaError_t launch_spread_{precision}(
   const int32_t grid = (n_points + p_per_blk - 1) / p_per_blk;
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
       n_points, k0, k1, k2, lat, ox, oy, oz, d_lattice_h12, d_origin3, coords, weights, grid_out);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
 
@@ -335,44 +340,44 @@ static __global__ __launch_bounds__({block_threads}) void {k_conv}(
   if (out_sym6 != nullptr) gc_spatial_detail::reduce_sym_tensor6_cta(s0, s1, s2, s3, s4, s5, out_sym6);
 }}
 
-inline cudaError_t launch_build_spectral_cache_{precision}(
+inline gc_spatial_detail::gpu_error_t launch_build_spectral_cache_{precision}(
     int32_t k0, int32_t k1, int32_t k2,
     const double* h6, const double* hinv6,
     {real_t} prefactor, {real_t} decay,
     const {real_t}* bm0, const {real_t}* bm1, const {real_t}* bm2,
-    {real_t}* cache_out, cudaStream_t stream = nullptr) {{
+    {real_t}* cache_out, gc_spatial_detail::gpu_stream_t stream = nullptr) {{
   const int32_t total = k0 * k1 * (k2 / 2 + 1);
-  if (total <= 0) return cudaSuccess;
+  if (total <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, 7, false);
   const int32_t grid = (total + {block_threads - 1}) / {block_threads};
   {k_cache}<<<grid, {block_threads}, 0, stream>>>(k0, k1, k2, lat, prefactor, decay, bm0, bm1, bm2, cache_out);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 
-inline cudaError_t launch_spectral_mul_cached_{precision}(
+inline gc_spatial_detail::gpu_error_t launch_spectral_mul_cached_{precision}(
     int32_t total, const {real_t}* cache_g, void* spectrum_ptr,
-    cudaStream_t stream = nullptr) {{
-  if (total <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (total <= 0) return gc_spatial_detail::kGpuSuccess;
   const int32_t grid = (total + {block_threads - 1}) / {block_threads};
   {k_mul}<<<grid, {block_threads}, 0, stream>>>(total, cache_g, static_cast<{cplx_t}*>(spectrum_ptr));
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 
-inline cudaError_t launch_spectral_convolve_{precision}(
+inline gc_spatial_detail::gpu_error_t launch_spectral_convolve_{precision}(
     int32_t k0, int32_t k1, int32_t k2,
     const double* h6, const double* hinv6, const double* d_lattice_h12,
     {real_t} prefactor, {real_t} decay,
     const {real_t}* bm0, const {real_t}* bm1, const {real_t}* bm2,
     void* spectrum_ptr, double* out_val, double* out_sym6,
-    cudaStream_t stream = nullptr) {{
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
   const int32_t total = k0 * k1 * (k2 / 2 + 1);
-  if (total <= 0) return cudaSuccess;
+  if (total <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, 7, d_lattice_h12 != nullptr);
   const int32_t grid = (total + {block_threads - 1}) / {block_threads};
   {k_conv}<<<grid, {block_threads}, 0, stream>>>(
       k0, k1, k2, lat, d_lattice_h12, prefactor, decay, bm0, bm1, bm2,
       static_cast<{cplx_t}*>(spectrum_ptr), out_val, out_sym6);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
 
@@ -446,9 +451,9 @@ def _emit_gather_cuda(
         __ldg(coords + 3 * i + 2) - oz,
         lat, fx_d, fy_d, fz_d);
   }}
-  fx_d = __shfl_sync(qmask, fx_d, 0, 4);
-  fy_d = __shfl_sync(qmask, fy_d, 0, 4);
-  fz_d = __shfl_sync(qmask, fz_d, 0, 4);
+  fx_d = gc_spatial_detail::shfl_sync_width(qmask, fx_d, 0, 4);
+  fy_d = gc_spatial_detail::shfl_sync_width(qmask, fy_d, 0, 4);
+  fz_d = gc_spatial_detail::shfl_sync_width(qmask, fz_d, 0, 4);
 
   const {real_t} ux = static_cast<{real_t}>(fx_d) * static_cast<{real_t}>(k0);
   const {real_t} uy = static_cast<{real_t}>(fy_d) * static_cast<{real_t}>(k1);
@@ -489,12 +494,12 @@ def _emit_gather_cuda(
     gs2 = {fma_fn}(mxa * dmzc, r_val, gs2);
   }}
 
-  gs0 += __shfl_down_sync(qmask, gs0, 2, 4);
-  gs1 += __shfl_down_sync(qmask, gs1, 2, 4);
-  gs2 += __shfl_down_sync(qmask, gs2, 2, 4);
-  gs0 += __shfl_down_sync(qmask, gs0, 1, 4);
-  gs1 += __shfl_down_sync(qmask, gs1, 1, 4);
-  gs2 += __shfl_down_sync(qmask, gs2, 1, 4);
+  gs0 += gc_spatial_detail::shfl_down_sync_width(qmask, gs0, 2, 4);
+  gs1 += gc_spatial_detail::shfl_down_sync_width(qmask, gs1, 2, 4);
+  gs2 += gc_spatial_detail::shfl_down_sync_width(qmask, gs2, 2, 4);
+  gs0 += gc_spatial_detail::shfl_down_sync_width(qmask, gs0, 1, 4);
+  gs1 += gc_spatial_detail::shfl_down_sync_width(qmask, gs1, 1, 4);
+  gs2 += gc_spatial_detail::shfl_down_sync_width(qmask, gs2, 1, 4);
 
   if (c == 0) {{
     const {real_t} f0 = -wi * static_cast<{real_t}>(k0) * gs0;
@@ -507,14 +512,14 @@ def _emit_gather_cuda(
   }}
 }}
 
-inline cudaError_t launch_gather_grad_{fn_suffix}(
+inline gc_spatial_detail::gpu_error_t launch_gather_grad_{fn_suffix}(
     int32_t n_points, int32_t k0, int32_t k1, int32_t k2,
     const double* h6, const double* hinv6, const double* origin3,
     const double* d_lattice_h12, const double* d_origin3,
     const double* coords, const double* weights,
     const {real_t}* field_grid, {out_grad_t}* out_grad,
-    cudaStream_t stream = nullptr) {{
-  if (n_points <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_points <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, 7, d_lattice_h12 != nullptr);
   const double ox = origin3 != nullptr ? origin3[0] : 0.0;
   const double oy = origin3 != nullptr ? origin3[1] : 0.0;
@@ -523,7 +528,7 @@ inline cudaError_t launch_gather_grad_{fn_suffix}(
   const int32_t grid = (total_lanes + {block_threads - 1}) / {block_threads};
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
       n_points, k0, k1, k2, lat, ox, oy, oz, d_lattice_h12, d_origin3, coords, weights, field_grid, out_grad);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
 
@@ -596,13 +601,13 @@ def _emit_query_eval_cuda(*, prefix: str, bsp_ns: str, block_threads: int) -> st
   }}
 }}
 
-inline cudaError_t launch_eval_field_and_grad_fp64(
+inline gc_spatial_detail::gpu_error_t launch_eval_field_and_grad_fp64(
     int32_t n_queries, int32_t k0, int32_t k1, int32_t k2,
     const double* h6, const double* hinv6, const double* origin3,
     const double* query_coords, const double* field_grid,
     double* out_phi, double* out_neg_grad3,
-    cudaStream_t stream = nullptr) {{
-  if (n_queries <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_queries <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, 7, false);
   const double ox = origin3 != nullptr ? origin3[0] : 0.0;
   const double oy = origin3 != nullptr ? origin3[1] : 0.0;
@@ -610,7 +615,7 @@ inline cudaError_t launch_eval_field_and_grad_fp64(
   const int32_t grid = (n_queries + {block_threads - 1}) / {block_threads};
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
       n_queries, k0, k1, k2, lat, ox, oy, oz, query_coords, field_grid, out_phi, out_neg_grad3);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
 
@@ -620,8 +625,9 @@ def emit_particle_mesh_header(
     *,
     namespace: str = "gc_pm",
     symbol_prefix: str = "gc_pm",
+    device_target: DeviceGuardTarget = "dual_gpu",
 ) -> str:
-    """Emit a self-contained dual C++17 / CUDA header for 3D B-spline particle-mesh ops."""
+    """Emit a self-contained dual C++17 / CUDA / HIP header for 3D B-spline particle-mesh ops."""
     cfg = spec if spec is not None else ParticleMeshSpec()
     _validate_ident(symbol_prefix, "symbol_prefix")
     ns_parts = [p for p in namespace.split("::") if p]
@@ -684,18 +690,18 @@ def emit_particle_mesh_header(
             )
         )
 
+    gpu_inc = emit_gpu_header_includes(device_target)
+    gpu_guard = gpu_guard_macro(device_target)
     return (
         "// AUTO-GENERATED BY generative-compiler (tensor.particle_mesh)\n"
-        "// Domain-agnostic 3D cardinal B-spline particle-mesh CUDA/C++17 kernels.\n"
+        "// Domain-agnostic 3D cardinal B-spline particle-mesh CUDA/HIP/C++17 kernels.\n"
         "#pragma once\n\n"
         "#include <cmath>\n"
         "#include <cstdint>\n"
-        "#ifdef __CUDACC__\n"
-        "#include <cuda_runtime.h>\n"
-        "#endif\n\n"
+        f"{gpu_inc}\n"
         f"{ns_open}\n\n"
         f"{prelude}\n"
-        "#ifdef __CUDACC__\n"
+        f"{gpu_guard}\n"
         f"{bsp_helpers}\n" + "\n".join(cuda_parts) + "\n#endif\n\n"
         f"{ns_close}\n"
     )

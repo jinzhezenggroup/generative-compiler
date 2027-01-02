@@ -21,7 +21,12 @@ import re
 import typing
 from dataclasses import dataclass
 
-from generative_compiler.tensor._cuda_spatial_prelude import emit_spatial_prelude
+from generative_compiler.tensor._cuda_spatial_prelude import (
+    DeviceGuardTarget,
+    emit_gpu_header_includes,
+    emit_spatial_prelude,
+    gpu_guard_macro,
+)
 
 ConstraintPrecision = typing.Literal["fp64", "fp32_local_frame"]
 
@@ -261,7 +266,7 @@ def _emit_rigid_triangle_pos(
   }}
 }}
 
-inline cudaError_t launch_rigid_triangle_pos_{prec}(
+inline gc_spatial_detail::gpu_error_t launch_rigid_triangle_pos_{prec}(
     int32_t n_triangles, int32_t update_vel, double dt, double stress_prefactor,
     const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* d_lattice_h12,
@@ -271,15 +276,15 @@ inline cudaError_t launch_rigid_triangle_pos_{prec}(
     const double* coords_ref = nullptr, double drift_thresh_sq = 0.0,
     const double* d_drift_thresh_sq = nullptr,
     int32_t* drift_flag_out = nullptr, int32_t drift_flag_bit = 1,
-    cudaStream_t stream = nullptr) {{
-  if (n_triangles <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_triangles <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, periodic_mask, d_lattice_h12 != nullptr);
   const int32_t grid = (n_triangles + {block_threads - 1}) / {block_threads};
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
       n_triangles, update_vel, dt, stress_prefactor, lat, d_lattice_h12,
       tri_indices, tri_lengths, masses, coords_prev, coords, vels, stress6_out,
       coords_ref, drift_thresh_sq, d_drift_thresh_sq, drift_flag_out, drift_flag_bit);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
     return f"""inline int eval_rigid_triangle_pos_{prec}(
@@ -415,19 +420,19 @@ def _emit_rigid_triangle_vel(
 {core}
 }}
 
-inline cudaError_t launch_rigid_triangle_vel_{prec}(
+inline gc_spatial_detail::gpu_error_t launch_rigid_triangle_vel_{prec}(
     int32_t n_triangles,
     const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* d_lattice_h12,
     const int32_t* tri_indices, const double* inv_masses,
     const double* coords, double* vels,
-    cudaStream_t stream = nullptr) {{
-  if (n_triangles <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_triangles <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, periodic_mask, d_lattice_h12 != nullptr);
   const int32_t grid = (n_triangles + {block_threads - 1}) / {block_threads};
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
       n_triangles, lat, d_lattice_h12, tri_indices, inv_masses, coords, vels);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
     return f"""inline int eval_rigid_triangle_vel_{prec}(
@@ -777,7 +782,7 @@ def _emit_distance_graph_pos(
   }}
 }}
 
-inline cudaError_t launch_distance_graph_pos_{prec}(
+inline gc_spatial_detail::gpu_error_t launch_distance_graph_pos_{prec}(
     int32_t n_clusters, int32_t update_vel, double dt, double stress_prefactor,
     double tol, int32_t max_iter,
     const double* h6, const double* hinv6, int32_t periodic_mask,
@@ -785,14 +790,14 @@ inline cudaError_t launch_distance_graph_pos_{prec}(
     const int32_t* cluster_ptr, const int32_t* edge_indices,
     const double* edge_lengths, const double* inv_masses,
     const double* coords_prev, double* coords, double* vels, double* stress6_out,
-    cudaStream_t stream = nullptr) {{
-  if (n_clusters <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_clusters <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, periodic_mask, d_lattice_h12 != nullptr);
   const int32_t grid = (n_clusters + {block_threads - 1}) / {block_threads};
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
       n_clusters, update_vel, dt, stress_prefactor, tol, max_iter, lat, d_lattice_h12,
       cluster_ptr, edge_indices, edge_lengths, inv_masses, coords_prev, coords, vels, stress6_out);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
     return f"""inline int eval_distance_graph_pos_{prec}(
@@ -1014,21 +1019,21 @@ def _emit_distance_graph_vel(
 {core}
 }}
 
-inline cudaError_t launch_distance_graph_vel_{prec}(
+inline gc_spatial_detail::gpu_error_t launch_distance_graph_vel_{prec}(
     int32_t n_clusters, double tol, int32_t max_iter,
     const double* h6, const double* hinv6, int32_t periodic_mask,
     const double* d_lattice_h12,
     const int32_t* cluster_ptr, const int32_t* edge_indices,
     const double* edge_lengths, const double* inv_masses,
     const double* coords, double* vels,
-    cudaStream_t stream = nullptr) {{
-  if (n_clusters <= 0) return cudaSuccess;
+    gc_spatial_detail::gpu_stream_t stream = nullptr) {{
+  if (n_clusters <= 0) return gc_spatial_detail::kGpuSuccess;
   const auto lat = gc_spatial_detail::make_lattice(h6, hinv6, periodic_mask, d_lattice_h12 != nullptr);
   const int32_t grid = (n_clusters + {block_threads - 1}) / {block_threads};
   {k_sym}<<<grid, {block_threads}, 0, stream>>>(
       n_clusters, tol, max_iter, lat, d_lattice_h12,
       cluster_ptr, edge_indices, edge_lengths, inv_masses, coords, vels);
-  return cudaGetLastError();
+  return gc_spatial_detail::gpu_get_last_error();
 }}
 """
     return f"""inline int eval_distance_graph_vel_{prec}(
@@ -1053,8 +1058,9 @@ def emit_constraint_header(
     *,
     namespace: str = "gc_constraints",
     symbol_prefix: str = "gc_cons",
+    device_target: DeviceGuardTarget = "dual_gpu",
 ) -> str:
-    """Emit a self-contained dual C++17 / CUDA header for holonomic distance constraints."""
+    """Emit a self-contained dual C++17 / CUDA / HIP header for holonomic distance constraints."""
     cfg = spec if spec is not None else ConstraintSuiteSpec()
     _validate_ident(symbol_prefix, "symbol_prefix")
     ns_parts = [p for p in namespace.split("::") if p]
@@ -1136,18 +1142,18 @@ def emit_constraint_header(
         )
     )
 
+    gpu_inc = emit_gpu_header_includes(device_target)
+    gpu_guard = gpu_guard_macro(device_target)
     return (
         "// AUTO-GENERATED BY generative-compiler (tensor.constraint_kernel)\n"
-        "// Domain-agnostic 3D holonomic distance constraint projection CUDA/C++17 kernels.\n"
+        "// Domain-agnostic 3D holonomic distance constraint projection CUDA/HIP/C++17 kernels.\n"
         "#pragma once\n\n"
         "#include <cmath>\n"
         "#include <cstdint>\n"
-        "#ifdef __CUDACC__\n"
-        "#include <cuda_runtime.h>\n"
-        "#endif\n\n"
+        f"{gpu_inc}\n"
         f"{ns_open}\n\n"
         f"{prelude}\n"
-        "#ifdef __CUDACC__\n"
+        f"{gpu_guard}\n"
         + "\n".join(cuda_blocks)
         + "\n#endif\n\n"
         + "\n".join(cpu_blocks)
