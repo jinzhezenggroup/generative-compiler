@@ -49,18 +49,11 @@ from ._cuda_dynamic.dynk_prologue import (
     build_dynk_prologues,
 )
 from ._cuda_dynamic.fused_static_chain import (
-    FusedStaticChainRegion,
     emit_fused_static_chain_helpers,
-    match_fused_static_chains,
 )
 from ._cuda_dynamic.fusion_pipeline import (
     DynamicFusionPipeline,
-    PassDecision,
-    RegionClaimTable,
-)
-from ._cuda_dynamic.gemm_fusion_match import (
-    GemmFusionMatchContext,
-    match_gemm_fusions,
+    FusionPassConfig,
 )
 from ._cuda_dynamic.macro_tile_band import (
     select_receiver_band_segments,
@@ -75,33 +68,28 @@ from ._cuda_dynamic.nodelocal_emit import (
 from ._cuda_dynamic.nodelocal_receiver_csr import (
     ReceiverCsrBudget,
 )
-from ._cuda_dynamic.nodelocal_segment import (
-    NodeLocalSegmentContext,
-    segment_nodelocal_regions,
+from ._cuda_dynamic.pipeline_passes import (
+    DynamicPipelineState,
+    DynkPostSlotState,
+    resolve_fp32_tc_mlp_env,
+    run_post_slot_dynk_fusion_pass,
+    run_primary_and_epilogue_fusion_pipeline,
 )
 from ._cuda_dynamic.receiver_moment_csr import (
-    ReceiverMomentBudget,
     emit_receiver_moment_bwd_kernel_and_launch,
     emit_receiver_moment_fwd_kernel_and_launch,
-    match_receiver_moment_csr,
 )
 from ._cuda_dynamic.run_grouped_mma import (
     RunGroupedMmaBudget,
     RunGroupedSimtFp32Budget,
     emit_run_grouped_mma_helpers,
 )
-from ._cuda_dynamic.sparse_static_gemm import (
-    SparseStaticGemmBudget,
-    match_sparse_static_gemms,
-)
 from ._cuda_dynamic.step_emit import (
     StepEmitContext,
     emit_plan_steps,
 )
 from ._cuda_dynamic.tile_gemm_fusion import (
-    TileCrossGemmRegion,
     emit_tile_cross_gemm_helpers,
-    match_tile_cross_gemm_regions,
 )
 from ._cuda_dynamic.warp_matmul import (
     _compute_structural_sparsity_masks as _compute_structural_sparsity_masks,
@@ -122,45 +110,29 @@ from .cuda_dag_schedule import (
     select_chunked_segments,
 )
 from .cuda_dynamic_bilinear_scatter import (
-    BilinearSplineScatterMatch,
     emit_bilinear_spline_scatter_bwd_call,
     emit_bilinear_spline_scatter_fwd_call,
     emit_bilinear_spline_scatter_kernels,
-    match_bilinear_spline_scatter_regions,
 )
 from .cuda_dynamic_bss_inline_edge import (
-    BssInlineEdgeMatch,
     emit_bss_inline_edge_kernels,
-    match_bss_inline_edge_csr,
 )
 from .cuda_dynamic_edge_demat import (
-    GeneralEdgeDematMatch,
     emit_general_edge_demat_kernels,
-    match_general_edge_demat_csr,
 )
 from .cuda_dynamic_edge_fusion import (
-    FactorizedCsrEdgeMatch,
     emit_factorized_csr_edge_kernels,
-    match_factorized_csr_edge_regions,
 )
 from .cuda_dynamic_edge_gemm_csr import (
     EdgeGemmCsrDiagnostic,
-    EdgeGemmCsrMatch,
     emit_edge_gemm_csr_kernels,
-    match_edge_gemm_csr,
 )
 from .cuda_dynamic_mlp_fusion import (
-    FusedFp32ForwardMlpMatch,
-    FusedFp32MlpMatch,
-    FusedMlpSelectionDecision,
     emit_fused_fp8_mlp_kernels,
     emit_fused_fp16_mlp_kernels,
     emit_fused_fp32_forward_mlp_kernels,
     emit_fused_fp32_mlp_kernels,
     emit_fused_fp32_tc_mlp_kernels,
-    match_fused_fp32_forward_mlp_chain,
-    match_fused_fp32_mlp_chain,
-    select_fused_mlp_implementation,
 )
 from .cuda_plan import _index_table_values, aligned
 from .cuda_resident_dynamic_expr import (
@@ -250,7 +222,6 @@ from .cuda_resident_dynamic_plan import (
 from .cuda_resident_dynamic_plan import (
     infer_dynamic_symbol_roles as infer_dynamic_symbol_roles,
 )
-from .dynamic_remat import _compute_phases
 from .dynamic_symbolic import (
     DynamicAxisSpec,
     SymDim,
@@ -307,6 +278,8 @@ def emit_cuda_resident_dynamic_source(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    disabled_fusion_passes: typing.Iterable[str] = (),
+    max_fusion_passes: int | None = None,
 ) -> tuple[str, dict[str, typing.Any]]:
     """Emit standalone zero-LibTorch dynamic-extent CUDA C++ source and layout manifest."""
     if not _PREFIX_RE.match(prefix):
@@ -798,955 +771,164 @@ def emit_cuda_resident_dynamic_source(
             and not plan.steps[step_idx].node.spec.differentiable
         )
 
-    # 1. Detect factorized CSR edge fusion (edge_sym->row_sym forward + reverse).
-    csr_match: FactorizedCsrEdgeMatch | None = None
-    if enable_csr_edge_fusion and has_row_edge:
-        assert row_sym is not None and edge_sym is not None
-        cand_csr = match_factorized_csr_edge_regions(
-            plan, sym_shapes, row_sym=row_sym, edge_sym=edge_sym
+    # 1..3c. Execute all primary, epilogue, and view fusion passes through
+    #        DynamicFusionPipeline with strict disjoint primary step ownership.
+    effective_disabled_set: set[str] = set(disabled_fusion_passes)
+    if not enable_csr_edge_fusion:
+        effective_disabled_set.update(
+            ("csr_edge_fusion", "bilinear_spline_scatter", "edge_demat_csr")
         )
-        if cand_csr is not None:
-            csr_table_steps = [
-                cand_csr.spline_coeffs_step,
-                cand_csr.scale_table_step,
-                cand_csr.shift_table_step,
-            ]
-            if cand_csr.mix_table_step is not None:
-                csr_table_steps.append(cand_csr.mix_table_step)
-            if all(_is_immutable_load_time_static(s) for s in csr_table_steps):
-                csr_match = cand_csr
-    csr_absorbed = csr_match.absorbed_steps if csr_match is not None else frozenset()
-
-    # 1b. Detect generic bilinear-spline edge scatter/gather regions (MACE, SeA,
-    #     NequIP, SevenNet, etc.) whenever full DPA4-style CSR fusion did not absorb them.
-    bss_matches: list[BilinearSplineScatterMatch] = []
-    if enable_csr_edge_fusion and has_row_edge:
-        assert row_sym is not None and edge_sym is not None
-        bss_matches = match_bilinear_spline_scatter_regions(
-            plan,
-            sym_shapes,
-            excluded_steps=csr_absorbed,
-            uniform_constants=uniform_constants,
-            row_sym=row_sym,
-            edge_sym=edge_sym,
-        )
-    bss_inline_match: BssInlineEdgeMatch | None = None
-    if csr_match is None and len(bss_matches) == 1:
-        assert edge_sym is not None
-        bss_inline_match = match_bss_inline_edge_csr(
-            plan,
-            sym_shapes,
-            bss_matches[0],
-            weight_feeds=weight_feeds or {},
-            uniform_constants=uniform_constants,
-            static_offsets=static_offsets,
-            edge_sym=edge_sym,
-        )
-    if bss_inline_match is None:
-        # Standalone BSS keeps M accumulators in per-thread registers and smem_b[M]
-        # loaded by tid < M; restrict fallback standalone BSS to M <= 32.
-        bss_matches = [m for m in bss_matches if m.n_m <= 32]
-
-    # 1c. Pass 3: General E-axis dematerialization & symbolic rematerialization for
-    #     arbitrary non-BSS edge-update + scatter graphs (Morse/Yukawa/LJ/SchNet-style),
-    #     plus Issue #78 fused small static-weight per-edge GEMM + CSR reduction (+ VJP).
-    edge_demat_match: GeneralEdgeDematMatch | None = None
-    edge_gemm_csr_match: EdgeGemmCsrMatch | None = None
-    edge_gemm_csr_diag: EdgeGemmCsrDiagnostic | None = None
-    if (
-        enable_csr_edge_fusion
-        and csr_match is None
-        and bss_inline_match is None
-        and not bss_matches
-        and has_row_edge
-        and row_sym is not None
-        and edge_sym is not None
-    ):
-        edge_gemm_csr_match, edge_gemm_csr_diag = match_edge_gemm_csr(
-            plan,
-            sym_shapes,
-            excluded_steps=csr_absorbed,
-            static_names=static_names,
-            uniform_constants=uniform_constants,
-            static_offsets=static_offsets,
-            mutable_static_steps=mutable_static_steps,
-            trace_extents=trace_extents,
-            row_sym=row_sym,
-            edge_sym=edge_sym,
-            canonical_dst_idx_step=sym_roles.canonical_dst_idx_step,
-        )
-        # Run general multi-scatter / spline / small-einsum edge dematerialization
-        # whenever the single-scatter edge-GEMM-CSR pass did not match and did not
-        # explicitly decline a single-scatter edge-GEMM candidate on cost/safety
-        # grounds (multi-scatter graphs are outside edge-GEMM-CSR's single-scatter
-        # scope and should fall through to general edge demat).
-        _edge_gemm_declined_single = (
-            edge_gemm_csr_diag is not None
-            and edge_gemm_csr_diag.candidate_seen
-            and edge_gemm_csr_diag.rejection_reason != "multiple_scatter_reductions"
-        )
-        if edge_gemm_csr_match is None and not _edge_gemm_declined_single:
-            edge_demat_match = match_general_edge_demat_csr(
-                plan,
-                sym_shapes,
-                excluded_steps=csr_absorbed,
-                uniform_constants=uniform_constants,
-                static_offsets=static_offsets,
-                mutable_static_steps=mutable_static_steps,
-                pinned_static_steps=pinned_load_time_static,
-                row_sym=row_sym,
-                edge_sym=edge_sym,
-                canonical_dst_idx_step=sym_roles.canonical_dst_idx_step,
+    if not enable_node_local_fusion:
+        effective_disabled_set.update(
+            (
+                "fused_mlp",
+                "tile_cross_gemm",
+                "fused_static_chain",
+                "nodelocal_fusion",
+                "nl_scatter_epilogue",
             )
-    elif not enable_csr_edge_fusion and has_row_edge:
-        edge_gemm_csr_diag = EdgeGemmCsrDiagnostic(
+        )
+    effective_disabled = frozenset(effective_disabled_set)
+    target_sm_major = int(getattr(plan.target, "compute_capability_major", 8))
+    target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
+    max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
+    fp32_tc_env = resolve_fp32_tc_mlp_env()
+
+    pipeline_state = DynamicPipelineState(
+        plan=plan,
+        sym_shapes=sym_shapes,
+        trace_extents=trace_extents,
+        sym_order=sym_order,
+        sym_ids=sym_ids,
+        sym_roles=sym_roles,
+        row_sym=row_sym,
+        edge_sym=edge_sym,
+        has_row_edge=has_row_edge,
+        static_names=static_names,
+        weight_feeds=weight_feeds,
+        index_target_symbols=index_target_symbols,
+        gemm_precision=gemm_precision,
+        use_lowp_gemm=use_lowp_gemm,
+        output_step_set=output_step_set,
+        uniform_constants=uniform_constants,
+        extra_ptr_inputs=extra_ptr_inputs,
+        standalone_extra_ops=_STANDALONE_EXTRA_OPS,
+        depends_on_runtime_input=depends_on_runtime_input,
+        depends_on_dyn_input=depends_on_dyn_input,
+        node_invariant_widths=node_invariant_widths,
+        is_dynamic_step=is_dynamic_step,
+        static_const_values=static_const_values,
+        static_support_map=static_support_map,
+        pinned_load_time_static=pinned_load_time_static,
+        static_offsets=static_offsets,
+        static_arena_bytes=static_arena_bytes,
+        mutable_static_steps=mutable_static_steps,
+        is_immutable_load_time_static=_is_immutable_load_time_static,
+        effective_disabled=effective_disabled,
+        target_sm_major=target_sm_major,
+        target_sm_minor=target_sm_minor,
+        max_smem_optin=max_smem_optin,
+        fp32_tc_env=fp32_tc_env,
+    )
+    fusion_pass_config = FusionPassConfig(
+        disabled_passes=effective_disabled,
+        strict_primary_claims=True,
+        max_enabled_passes=max_fusion_passes,
+    )
+    fusion_claims, fusion_decisions, rem_fusion_budget = (
+        run_primary_and_epilogue_fusion_pipeline(
+            pipeline_state, config=fusion_pass_config
+        )
+    )
+    if (
+        pipeline_state.edge_gemm_csr_diag is None
+        and (not enable_csr_edge_fusion or "csr_edge_fusion" in effective_disabled)
+        and has_row_edge
+    ):
+        pipeline_state.edge_gemm_csr_diag = EdgeGemmCsrDiagnostic(
             matched=False,
             candidate_seen=False,
             rejection_reason="csr_edge_fusion_disabled",
             rejection_detail="enable_csr_edge_fusion=False disabled fused edge-GEMM-CSR lowering.",
         )
 
-    bss_absorbed: frozenset[int] = (
-        bss_inline_match.all_absorbed_e_steps
-        if bss_inline_match is not None
-        else (
-            edge_demat_match.all_absorbed_e_steps
-            if edge_demat_match is not None
-            else (
-                edge_gemm_csr_match.all_absorbed_e_steps
-                if edge_gemm_csr_match is not None
-                else frozenset().union(*(m.absorbed_steps for m in bss_matches))
-            )
-        )
-    )
-    bss_bwd_skip_steps: set[int] = set()
-    bss_hbm_keep: set[int] = set()
-    force_materialize_steps: set[int] = set()
-    if bss_inline_match is not None:
-        bm0 = bss_inline_match.bss
-        bss_hbm_keep.update((bm0.fwd_scatter_step, bm0.dacc_step))
-        if plan.steps[bm0.dacc_step].virtual:
-            force_materialize_steps.add(bm0.dacc_step)
-    elif edge_demat_match is not None:
-        bss_hbm_keep.update(edge_demat_match.fwd_scatter_steps)
-        for d_s in edge_demat_match.bwd_d_out_steps:
-            bss_hbm_keep.add(d_s)
-            if plan.steps[d_s].virtual:
-                force_materialize_steps.add(d_s)
-    elif edge_gemm_csr_match is not None:
-        bss_hbm_keep.add(edge_gemm_csr_match.fwd_scatter_step)
-        if edge_gemm_csr_match.d_out_step is not None:
-            bss_hbm_keep.add(edge_gemm_csr_match.d_out_step)
-            if plan.steps[edge_gemm_csr_match.d_out_step].virtual:
-                force_materialize_steps.add(edge_gemm_csr_match.d_out_step)
-        if edge_gemm_csr_match.edge_grad_step is not None:
-            # Keep public edge_grad output slot for direct dynamic execution
-            # (zero bytes when MLIP bridge prepares E=0 with kCsrFused=1).
-            bss_hbm_keep.add(edge_gemm_csr_match.edge_grad_step)
-    else:
-        for bm in bss_matches:
-            bss_hbm_keep.update(
-                s
-                for s in (
-                    bm.fwd_scatter_step,
-                    bm.dacc_step,
-                    bm.x_step,
-                    bm.b_step,
-                    bm.dst_idx_step,
-                    bm.h_table_step,
-                    bm.h_idx_step,
-                    bm.dx_step,
-                    bm.db_step,
-                    bm.dh_table_step,
-                )
-                if s is not None
-            )
-            for s_req in (
-                bm.x_step,
-                bm.b_step,
-                bm.dacc_step,
-                bm.h_table_step,
-                bm.db_step,
-            ):
-                if s_req is not None and plan.steps[s_req].virtual:
-                    force_materialize_steps.add(s_req)
-            for s_out in (bm.dx_step, bm.db_step, bm.dh_table_step):
-                if s_out is not None and s_out != bm.bwd_trigger_step:
-                    bss_bwd_skip_steps.add(s_out)
-    csr_absorbed = csr_absorbed | bss_absorbed | frozenset(bss_bwd_skip_steps)
-
-    # 1d. Detect receiver-centric bilinear edge-to-node moment scatter / gather-contract
-    #     groups (both forward and reverse-mode AD) so (E, m_rows, K) moments are
-    #     never materialized in HBM or scattered with edge-parallel atomics.
-    rc_moment_budget = ReceiverMomentBudget.from_target(plan.target)
-    rc_moment_match = match_receiver_moment_csr(
-        plan,
-        sym_shapes,
-        output_step_set,
-        csr_absorbed,
-        rc_moment_budget,
-        row_sym=row_sym or "N",
-        edge_sym=edge_sym or "E",
-    )
-    rc_moment_absorbed = rc_moment_match.absorbed_steps
-    if rc_moment_match.fwd_groups or rc_moment_match.bwd_groups:
-        bss_hbm_keep.update(rc_moment_match.hbm_keep)
-        force_materialize_steps.update(rc_moment_match.force_materialize)
-        csr_absorbed = csr_absorbed | rc_moment_absorbed
-
-    # 1e. Detect sparse static-weight 2D contractions (e.g. `(S, K) @ W(K, N)`
-    #     or `(K, S)^T @ W(K, N)` where immutable static weight `W` has low
-    #     nonzero density) BEFORE cuBLAS GEMM and NodeLocal planning, fusing
-    #     single-use transpose/multiply input producers and storing `(N, S)`
-    #     directly when all downstream consumers are transposed `step_gen`s.
-    _early_consumers: list[list[int]] = [[] for _ in range(len(plan.steps))]
-    for _ec_i, _ec_st in enumerate(plan.steps):
-        for _ec_ch in _ec_st.inputs:
-            _early_consumers[_ec_ch].append(_ec_i)
-    for _ec_o in output_step_set:
-        _early_consumers[_ec_o].append(-1)
-    sparse_gemm_budget = SparseStaticGemmBudget.from_target(plan.target)
-    sparse_gemm_specs, sparse_gemm_absorbed, transposed_ns_slots = (
-        match_sparse_static_gemms(
-            plan,
-            sym_shapes,
-            static_const_values=static_const_values,
-            weight_feeds=weight_feeds,
-            is_immutable_static=_is_immutable_load_time_static,
-            all_consumers=_early_consumers,
-            output_step_set=output_step_set,
-            csr_absorbed=csr_absorbed,
-            uniform_constants=uniform_constants,
-            node_invariant_widths=node_invariant_widths,
-            use_lowp_gemm=use_lowp_gemm,
-            budget=sparse_gemm_budget,
-        )
-    )
-    if sparse_gemm_absorbed:
-        csr_absorbed = csr_absorbed | sparse_gemm_absorbed
-    sparse_gemm_val_offsets: dict[int, int] = {}
-    for _sg_i, _sg_spec in sorted(sparse_gemm_specs.items()):
-        static_arena_bytes = (static_arena_bytes + 15) & ~15
-        sparse_gemm_val_offsets[_sg_i] = static_arena_bytes
-        static_arena_bytes += _sg_spec.packed_floats * 4
-    static_arena_bytes = (static_arena_bytes + 15) & ~15
-
-    # 2. Identify large cuBLAS GEMMs and row-wise (N, W) @ (W,) -> (N,) dot-product
-    #    einsums BEFORE node-local region planning so forward/backward vec_ew steps
-    #    spanning a row_dot can fuse into ONE single warp-coalesced float4 kernel!
-    gemm_steps = frozenset(
-        i
-        for i in range(len(plan.steps))
-        if i not in sparse_gemm_specs
-        and _is_cublas_gemm_step(
-            plan,
-            i,
-            sym_shapes,
-            csr_absorbed,
-            uniform_constants=uniform_constants,
-            node_invariant_widths=node_invariant_widths,
-            scatter_src_sym=edge_sym,
-        )
-    )
-    broadcast_batched_gemms: dict[int, _BroadcastBatchedGemm] = {}
-    run_grouped_gemms: dict[int, _RunGroupedBatchedGemm] = {}
-    for i in range(len(plan.steps)):
-        if i in gemm_steps or i in sparse_gemm_specs:
-            continue
-        bbg = _match_broadcast_batched_gemm(
-            plan,
-            i,
-            sym_shapes,
-            csr_absorbed,
-            uniform_constants=uniform_constants,
-            node_invariant_widths=node_invariant_widths,
-            scatter_src_sym=edge_sym,
-        )
-        if bbg is not None:
-            broadcast_batched_gemms[i] = bbg
-            continue
-        rgg = _match_run_grouped_batched_gemm(
-            plan,
-            i,
-            sym_shapes,
-            csr_absorbed,
-            uniform_constants=uniform_constants,
-            node_invariant_widths=node_invariant_widths,
-        )
-        if rgg is not None:
-            run_grouped_gemms[i] = rgg
-    all_gemm_steps = (
-        gemm_steps
-        | frozenset(sparse_gemm_specs)
-        | frozenset(broadcast_batched_gemms)
-        | frozenset(run_grouped_gemms)
-    )
-
-    row_dot_info: dict[int, tuple[int, int, int, float]] = {}
-    for i, st in enumerate(plan.steps):
-        if (
-            st.virtual
-            or i in csr_absorbed
-            or i in all_gemm_steps
-            or i in uniform_constants
-            or i in node_invariant_widths
-            or st.node.op != "einsum"
-            or st.node.spec.dtype != "float32"
-            or len(st.inputs) != 2
-        ):
-            continue
-        if row_sym is None or _sym_product(sym_shapes[i]) != SymDim(row_sym, 1):
-            continue
-        in0, in1 = st.inputs
-        if (
-            plan.steps[in0].virtual
-            or plan.steps[in1].virtual
-            or in0 in node_invariant_widths
-            or in1 in node_invariant_widths
-        ):
-            continue
-        if (
-            plan.steps[in0].node.spec.dtype != "float32"
-            or plan.steps[in1].node.spec.dtype != "float32"
-        ):
-            continue
-        p0, p1 = _sym_product(sym_shapes[in0]), _sym_product(sym_shapes[in1])
-        if (
-            p0.sym == row_sym
-            and p1.is_static
-            and p0.factor == p1.factor
-            and p0.factor >= 32
-            and (p0.factor % 4 == 0)
-        ):
-            x_s, w_s, w_len = in0, in1, int(p0.factor)
-            x_pos, w_pos = 0, 1
-        elif (
-            p1.sym == row_sym
-            and p0.is_static
-            and p1.factor == p0.factor
-            and p1.factor >= 32
-            and (p1.factor % 4 == 0)
-        ):
-            x_s, w_s, w_len = in1, in0, int(p1.factor)
-            x_pos, w_pos = 1, 0
-        else:
-            continue
-        in_lbls = st.node.attrs["labels"]
-        out_lbls = set(st.node.attrs["output"])
-        x_sh = sym_shapes[x_s]
-        w_sh = sym_shapes[w_s]
-        n_lbls = [
-            l for l, d in zip(in_lbls[x_pos], x_sh, strict=True) if d.sym == row_sym
-        ]
-        k_lbls_x = [
-            l
-            for l, d in zip(in_lbls[x_pos], x_sh, strict=True)
-            if d.is_static and d.factor == w_len
-        ]
-        k_lbls_w = [
-            l
-            for l, d in zip(in_lbls[w_pos], w_sh, strict=True)
-            if d.is_static and d.factor == w_len
-        ]
-        if w_s not in static_offsets:
-            continue
-        if (
-            len(n_lbls) == 1
-            and len(k_lbls_x) == 1
-            and k_lbls_x == k_lbls_w
-            and n_lbls[0] in out_lbls
-            and k_lbls_x[0] not in out_lbls
-        ):
-            alpha_f = float(Fraction(*st.node.attrs["coefficient"]))
-            row_dot_info[i] = (x_s, w_s, w_len, alpha_f)
-
-    # Separate unbatched dynamic-M (B=1, dynamic M, static K) GEMMs for fused MLP / FP16-dyn / beta=1 passes.
-    unbatched_gemm_steps = frozenset(
-        g_s
-        for g_s in gemm_steps
-        if (
-            (dims_u := _gemm_sym_dims(plan, g_s, sym_shapes))[0].is_static
-            and dims_u[0].factor == 1
-            and not dims_u[1].is_static
-            and dims_u[3].is_static
-        )
-    )
-
-    # 2b. Fully-fused residual-MLP forward+head+backward pass (separated match -> decision -> emit),
-    #     plus pure-forward multi-layer MLP fallback for arbitrary d_out >= 1:
-    mlp_match: FusedFp32MlpMatch | None = None
-    fwd_mlp_match: FusedFp32ForwardMlpMatch | None = None
-    mlp_decision: FusedMlpSelectionDecision | None = None
-    target_sm_major = int(getattr(plan.target, "compute_capability_major", 8))
-    target_sm_minor = int(getattr(plan.target, "compute_capability_minor", 0))
-    use_fp8_fused_mlp = False
-    use_fp32_tc_fused_mlp = False
-    from generative_compiler.common.env import env_flag_enabled, env_get
-
-    fp32_tc_env = (
-        (env_get("GC_FP32_TC_MLP", "GQC_FP32_TC_MLP", default="auto") or "auto")
-        .strip()
-        .lower()
-    )
-    max_smem_optin = int(getattr(plan.target, "shared_memory_per_block_optin", 101376))
-    if (
-        gemm_precision
-        in ("fp32", "fp32_native", "fp64", "fp16", "fp16_fast", "bf16", "fp8")
-        and enable_node_local_fusion
-        and row_sym is not None
-    ):
-        cand_mlp = match_fused_fp32_mlp_chain(
-            plan,
-            sym_shapes,
-            unbatched_gemm_steps,
-            row_dot_info,
-            static_offsets,
-            uniform_constants,
-            output_step_set,
-            csr_absorbed,
-            row_sym=row_sym,
-            max_layers=6,
-        )
-        if cand_mlp is not None:
-            mlp_weight_steps = [cand_mlp.w_out_step]
-            if cand_mlp.b_out_step is not None:
-                mlp_weight_steps.append(cand_mlp.b_out_step)
-            for layer in cand_mlp.layers:
-                mlp_weight_steps.append(layer.weight_step)
-                mlp_weight_steps.append(layer.bias_step)
-            if not all(_is_immutable_load_time_static(s) for s in mlp_weight_steps):
-                cand_mlp = None
-        if cand_mlp is not None:
-            mlp_decision = select_fused_mlp_implementation(
-                cand_mlp,
-                gemm_precision=gemm_precision,
-                target_sm_major=target_sm_major,
-                target_sm_minor=target_sm_minor,
-                max_smem_per_block=max_smem_optin,
-                fp32_tc_policy=fp32_tc_env,
-            )
-            if mlp_decision.selected is not None:
-                mlp_match = cand_mlp
-                use_fp8_fused_mlp = mlp_decision.selected == "fp8_tc"
-                use_fp32_tc_fused_mlp = (
-                    mlp_decision.selected == "fp32_3xfp16_compensated_tc"
-                )
-        if mlp_match is None:
-            cand_fwd_mlp = match_fused_fp32_forward_mlp_chain(
-                plan,
-                sym_shapes,
-                unbatched_gemm_steps,
-                row_dot_info,
-                static_offsets,
-                uniform_constants,
-                output_step_set,
-                csr_absorbed,
-                is_dynamic_step,
-                row_sym=row_sym,
-                max_layers=6,
-            )
-            if cand_fwd_mlp is not None:
-                fwd_weight_steps = [ly.weight_step for ly in cand_fwd_mlp.layers]
-                for ly in cand_fwd_mlp.layers:
-                    if ly.bias_step is not None:
-                        fwd_weight_steps.append(ly.bias_step)
-                if all(_is_immutable_load_time_static(s) for s in fwd_weight_steps):
-                    fwd_mlp_match = cand_fwd_mlp
-    mlp_absorbed = (
-        mlp_match.absorbed_steps
-        if mlp_match is not None
-        else (
-            fwd_mlp_match.absorbed_steps if fwd_mlp_match is not None else frozenset()
-        )
-    )
-    mlp_hbm_keep = (
-        mlp_match.hbm_keep_steps
-        if mlp_match is not None
-        else (
-            fwd_mlp_match.hbm_keep_steps if fwd_mlp_match is not None else frozenset()
-        )
-    )
-    if mlp_match is not None or fwd_mlp_match is not None:
-        gemm_steps = gemm_steps - mlp_absorbed
-        unbatched_gemm_steps = unbatched_gemm_steps - mlp_absorbed
-        for k_rd in list(row_dot_info):
-            if k_rd in mlp_absorbed:
-                row_dot_info.pop(k_rd, None)
-
-    # 2c. General Tile-IR Cross-GEMM 2-Layer fusion:
-    #     Matches arbitrary 2-GEMM chains (G1 -> lane-private pointwise DAG -> G2)
-    #     on any dynamic leading axis (E or N) and fuses them into either a single
-    #     sm_80+ BF16/FP16 MMA kernel or a strict IEEE FP32 SIMT register-tiled
-    #     kernel keeping the intermediate activation tile in shared memory.
-    #     For strict FP32 SIMT, restrict to high-cardinality non-target dynamic
-    #     axes (e.g. edge axis E) where grid parallelism saturates all SMs without
-    #     Split-K, keeping small target-axis (N) projections on cuBLAS Split-K.
-    tile_gemm_simt_fp32 = gemm_precision == "fp32"
-    _idx_tgt_syms = frozenset((index_target_symbols or {}).values())
-    _high_card_syms = (
-        frozenset(s for s in sym_order if s not in _idx_tgt_syms)
-        if (len(sym_order) > 1 and _idx_tgt_syms)
-        else None
-    )
-    _simt_allowed_syms = _high_card_syms if tile_gemm_simt_fp32 else None
-    tile_gemm_regions: list[TileCrossGemmRegion] = []
-    if enable_node_local_fusion and (
-        (gemm_precision in ("bf16", "fp16", "fp16_fast") and target_sm_major >= 8)
-        or tile_gemm_simt_fp32
-    ):
-        tile_gemm_regions = match_tile_cross_gemm_regions(
-            plan,
-            sym_shapes,
-            is_dynamic_step,
-            unbatched_gemm_steps,
-            target=plan.target,
-            excluded_steps=(
-                csr_absorbed
-                | mlp_absorbed
-                | frozenset(broadcast_batched_gemms)
-                | frozenset(run_grouped_gemms)
-                | frozenset(row_dot_info)
-                | frozenset(node_invariant_widths)
-            ),
-            uniform_constants=uniform_constants,
-            static_offsets=static_offsets,
-            output_step_set=output_step_set,
-            simt_fp32=tile_gemm_simt_fp32,
-            allowed_syms=_simt_allowed_syms,
-            nk_allowed_syms=_high_card_syms,
-        )
-    tile_gemm_by_anchor: dict[int, TileCrossGemmRegion] = {
-        r.anchor_step: r for r in tile_gemm_regions
-    }
-    tile_gemm_absorbed: frozenset[int] = frozenset().union(
-        *(r.absorbed_steps for r in tile_gemm_regions)
-    )
-    tile_gemm_hbm_keep: frozenset[int] = frozenset(
-        s for r in tile_gemm_regions for s in r.hbm_output_steps
-    )
-    if tile_gemm_regions:
-        gemm_steps = gemm_steps - tile_gemm_absorbed
-        unbatched_gemm_steps = unbatched_gemm_steps - tile_gemm_absorbed
-
-    # 2d. Persistent cp.async Weight-Ring FusedStaticChain (1..4-stage static-weight
-    #     contraction chains with optional prologues, epilogues, and SMEM bridges):
-    #     Captures single- and multi-stage static-weight linear/gated/VJP chains
-    #     (K, N <= 192, r in {1, 2}) in both strict IEEE FP32 SIMT and sm_80+
-    #     BF16/FP16 Tensor Core MMA, absorbing wide E-axis projections and serialized
-    #     cuBLAS WMMA launches into uses_cublas=False persistent kernels.
-    fsc_enabled = env_flag_enabled(
-        "GC_FUSED_STATIC_CHAIN", "GQC_FUSED_STATIC_CHAIN", default=True
-    )
-    fsc_use_mma = (
-        gemm_precision in ("bf16", "fp16", "fp16_fast") and target_sm_major >= 8
-    )
-    fsc_regions: list[FusedStaticChainRegion] = []
-    if (
-        enable_node_local_fusion
-        and fsc_enabled
-        and (fsc_use_mma or gemm_precision == "fp32")
-    ):
-        fsc_regions = match_fused_static_chains(
-            plan,
-            sym_shapes,
-            is_dynamic_step,
-            unbatched_gemm_steps,
-            target=plan.target,
-            excluded_steps=(
-                csr_absorbed
-                | mlp_absorbed
-                | tile_gemm_absorbed
-                | frozenset(broadcast_batched_gemms)
-                | frozenset(run_grouped_gemms)
-                | frozenset(row_dot_info)
-                | frozenset(v[0] for v in row_dot_info.values())
-                | frozenset(sparse_gemm_specs)
-                | sparse_gemm_absorbed
-                | frozenset(node_invariant_widths)
-            ),
-            uniform_constants=uniform_constants,
-            static_offsets=static_offsets,
-            mutable_static_steps=mutable_static_steps,
-            output_step_set=output_step_set,
-            sym_order=sym_order,
-            index_target_symbols=index_target_symbols,
-            use_mma=fsc_use_mma,
-        )
-    fsc_by_anchor: dict[int, FusedStaticChainRegion] = {
-        r.anchor_step: r for r in fsc_regions
-    }
-    fsc_absorbed: frozenset[int] = frozenset().union(
-        *(r.absorbed_steps for r in fsc_regions)
-    )
-    fsc_hbm_keep: frozenset[int] = frozenset(
-        s for r in fsc_regions for s in r.hbm_output_steps
-    )
-    if fsc_regions:
-        gemm_steps = gemm_steps - fsc_absorbed
-        unbatched_gemm_steps = unbatched_gemm_steps - fsc_absorbed
-
-    # 3. Partition per-row fused SymAxisLocal regions (both N-axis NodeLocal and
-    #    E-axis EdgeLocal, or any dynamic symbol in sym_order: float4 EW + SMEM!).
-    #    Break chains at CSR kernel launch barriers so no fused region ever spans
-    #    across csr_edge_fwd or csr_edge_bwd.
-    csr_barriers = (
-        frozenset((csr_match.fwd_scatter_step, csr_match.bwd_grad_output_step))
-        if csr_match is not None
-        else frozenset()
-    )
-    if mlp_match is not None:
-        csr_barriers = csr_barriers | frozenset((mlp_match.anchor_step,))
-    elif fwd_mlp_match is not None:
-        csr_barriers = csr_barriers | frozenset((fwd_mlp_match.anchor_step,))
-    csr_hbm_keep: set[int] = set()
-    if csr_match is not None:
-        csr_hbm_keep.add(csr_match.fwd_scatter_step)
-        csr_hbm_keep.add(plan.steps[csr_match.bwd_select_step].inputs[0])
-    csr_hbm_keep |= bss_hbm_keep
-    if bss_matches:
-        bss_barriers = {bm.fwd_scatter_step for bm in bss_matches} | {
-            bm.bwd_trigger_step for bm in bss_matches
-        }
-        csr_barriers = csr_barriers | frozenset(bss_barriers)
-    if edge_demat_match is not None:
-        csr_barriers = csr_barriers | frozenset(
-            (*edge_demat_match.fwd_scatter_steps, edge_demat_match.edge_grad_step)
-        )
-    if edge_gemm_csr_match is not None:
-        eg_barriers = [edge_gemm_csr_match.fwd_scatter_step]
-        if edge_gemm_csr_match.edge_grad_step is not None:
-            eg_barriers.append(edge_gemm_csr_match.edge_grad_step)
-        csr_barriers = csr_barriers | frozenset(eg_barriers)
-    if rc_moment_match.barriers:
-        csr_barriers = csr_barriers | rc_moment_match.barriers
-
-    # 3a-0. Cross-symbol runtime_indexed_select virtualization:
-    #       When a materialized gather expands a smaller table (e.g. (N, W) or static)
-    #       onto a larger dynamic axis (e.g. (E, W)) and every consumer is an inline
-    #       expression/NodeLocal/reduction/scatter op (not a direct GEMM or fused
-    #       library kernel), mark it virtual so consumers read the L2-resident source
-    #       table directly via __ldg without writing/reading multi-GB gathered buffers.
-    _virt_sel_users: dict[int, list[int]] = {
-        idx_u: [] for idx_u in range(len(plan.steps))
-    }
-    for idx_u, st_u in enumerate(plan.steps):
-        for ch_u in st_u.inputs:
-            _virt_sel_users[ch_u].append(idx_u)
-    _virt_sel_protected: set[int] = (
-        set(output_step_set)
-        | set(csr_hbm_keep)
-        | set(csr_absorbed)
-        | set(mlp_absorbed)
-        | set(tile_gemm_absorbed)
-        | set(tile_gemm_hbm_keep)
-        | set(fsc_absorbed)
-        | set(fsc_hbm_keep)
-        | set(force_materialize_steps)
-        | set(node_invariant_widths)
-        | set(row_dot_info)
-        | set(all_gemm_steps)
-    )
-    for _tgr in tile_gemm_regions:
-        _virt_sel_protected.add(_tgr.gemm1.in_step)
-        _virt_sel_protected.update(_tgr.pointwise.ext_inputs)
-    for _fscr in fsc_regions:
-        _virt_sel_protected.update(_fscr.ext_dyn_inputs)
-    if mlp_match is not None:
-        _virt_sel_protected.add(mlp_match.x_step)
-        if mlp_match.e_bias_step is not None:
-            _virt_sel_protected.add(mlp_match.e_bias_step)
-    elif fwd_mlp_match is not None:
-        _virt_sel_protected.add(fwd_mlp_match.x_step)
-    if csr_match is not None:
-        _virt_sel_protected.add(csr_match.bwd_select_step)
-    for bm_p in bss_matches:
-        for s_p in (
-            bm_p.x_step,
-            bm_p.b_step,
-            bm_p.dst_idx_step,
-            bm_p.dacc_step,
-            bm_p.h_table_step,
-            bm_p.h_idx_step,
-        ):
-            if s_p is not None:
-                _virt_sel_protected.add(s_p)
-    _virt_sel_disallowed_cons = (
-        set(all_gemm_steps)
-        | set(row_dot_info)
-        | set(csr_absorbed)
-        | set(mlp_absorbed)
-        | set(node_invariant_widths)
-    )
-    _virt_sel_updates: dict[int, int] = {}  # s -> max consumer step
-    _virt_sel_set: set[int] = set()
-    _view_only_ops = frozenset(
-        (
-            "concat",
-            "reshape",
-            "transpose",
-            "slice",
-            "broadcast",
-            "stop_gradient",
-            "cast",
-            "gather",
-            "indexed_gather",
-            "add",
-            "multiply",
-            "divide",
-            "where",
-        )
-    )
-    for s_vs, st_vs in enumerate(plan.steps):
-        if (
-            st_vs.virtual
-            or st_vs.node.op != "runtime_indexed_select"
-            or not is_dynamic_step[s_vs]
-            or s_vs in _virt_sel_protected
-            or s_vs in uniform_constants
-        ):
-            continue
-        sh_vs = sym_shapes[s_vs]
-        if (
-            not sh_vs
-            or sh_vs[0].sym is None
-            or sh_vs[0].factor != 1
-            or not all(d.is_static for d in sh_vs[1:])
-        ):
-            continue
-        sym_vs = sh_vs[0].sym
-        tbl_vs = st_vs.inputs[0]
-        tbl_s = sym_shapes[tbl_vs]
-        sel_axes_vs = set(st_vs.node.attrs["axes"])
-        if any(d.sym == sym_vs for d in tbl_s):
-            continue
-        if any(not d.is_static and ax not in sel_axes_vs for ax, d in enumerate(tbl_s)):
-            continue
-        tbl_ok = True
-        if plan.steps[tbl_vs].virtual:
-            v_deps_tbl = (tbl_vs, *_collect_virtual_deps(plan, tbl_vs))
-            if len(v_deps_tbl) > 12 or plan.steps[tbl_vs].node.op not in _view_only_ops:
-                tbl_ok = False
-            else:
-                for v_dep in v_deps_tbl:
-                    if plan.steps[v_dep].node.op not in _view_only_ops:
-                        tbl_ok = False
-                        break
-                    for v_ch in plan.steps[v_dep].inputs:
-                        if not plan.steps[v_ch].virtual:
-                            if any(d.sym == sym_vs for d in sym_shapes[v_ch]):
-                                tbl_ok = False
-                                break
-                            if v_ch in mutable_static_steps and plan.steps[
-                                v_ch
-                            ].node.op not in ("input", "constant"):
-                                tbl_ok = False
-                                break
-                    if not tbl_ok:
-                        break
-        elif tbl_vs in mutable_static_steps and plan.steps[tbl_vs].node.op not in (
-            "input",
-            "constant",
-        ):
-            tbl_ok = False
-        if not tbl_ok:
-            continue
-        maps_ok = True
-        for m_vs in st_vs.inputs[1:]:
-            if sym_shapes[m_vs] != (SymDim(sym_vs, 1),):
-                maps_ok = False
-                break
-            if plan.steps[m_vs].virtual and plan.steps[m_vs].node.op not in (
-                "reshape",
-                "slice",
-                "broadcast",
-                "stop_gradient",
-            ):
-                maps_ok = False
-                break
-        if not maps_ok:
-            continue
-        nv_cons: set[int] = set()
-        stk_vs = list(_virt_sel_users[s_vs])
-        seen_vs: set[int] = set()
-        cons_ok = True
-        while stk_vs:
-            cu = stk_vs.pop()
-            if cu in seen_vs:
-                continue
-            seen_vs.add(cu)
-            if plan.steps[cu].virtual:
-                stk_vs.extend(_virt_sel_users[cu])
-                continue
-            if (
-                cu in _virt_sel_disallowed_cons
-                or plan.steps[cu].node.op in _STANDALONE_EXTRA_OPS
-                or plan.steps[cu].node.op == "cubic_spline_1d"
-            ):
-                cons_ok = False
-                break
-            nv_cons.add(cu)
-        if not cons_ok or not (1 <= len(nv_cons) <= 12):
-            continue
-        _virt_sel_set.add(s_vs)
-        _virt_sel_updates[s_vs] = max(nv_cons)
-
-    if _virt_sel_set:
-        cloned_steps = list(plan.steps)
-        for s_vs in _virt_sel_set:
-            cloned_steps[s_vs] = dataclasses.replace(cloned_steps[s_vs], virtual=True)
-        temp_plan = dataclasses.replace(plan, steps=tuple(cloned_steps))
-        for s_vs, max_c in _virt_sel_updates.items():
-            for dep_vs in (s_vs, *_collect_virtual_deps(temp_plan, s_vs)):
-                for ch_vs in cloned_steps[dep_vs].inputs:
-                    if (
-                        not cloned_steps[ch_vs].virtual
-                        and cloned_steps[ch_vs].last_use < max_c
-                    ):
-                        cloned_steps[ch_vs] = dataclasses.replace(
-                            cloned_steps[ch_vs], last_use=max_c
-                        )
-        plan = dataclasses.replace(plan, steps=tuple(cloned_steps))
-
-    node_regions: list[_NodeLocalRegion] = []
-    step_to_region: dict[int, _NodeLocalRegion] = {}
-    internal_smem_only: set[int] = set()
-    _nls_res = segment_nodelocal_regions(
-        NodeLocalSegmentContext(
-            all_gemm_steps=all_gemm_steps,
-            broadcast_batched_gemms=broadcast_batched_gemms,
-            bss_absorbed=bss_absorbed,
-            csr_absorbed=csr_absorbed,
-            csr_barriers=csr_barriers,
-            csr_hbm_keep=csr_hbm_keep,
-            edge_sym=edge_sym,
-            enable_node_local_fusion=enable_node_local_fusion,
-            extra_ptr_inputs=extra_ptr_inputs,
-            force_materialize_steps=force_materialize_steps,
-            fsc_absorbed=fsc_absorbed,
-            fsc_regions=fsc_regions,
-            fwd_mlp_match=fwd_mlp_match,
-            gemm_precision=gemm_precision,
-            gemm_steps=gemm_steps,
-            index_target_symbols=index_target_symbols,
-            internal_smem_only=internal_smem_only,
-            is_dynamic_step=is_dynamic_step,
-            mlp_absorbed=mlp_absorbed,
-            mlp_hbm_keep=mlp_hbm_keep,
-            mlp_match=mlp_match,
-            mutable_static_steps=mutable_static_steps,
-            node_invariant_widths=node_invariant_widths,
-            node_regions=node_regions,
-            output_step_set=output_step_set,
-            plan=plan,
-            row_dot_info=row_dot_info,
-            run_grouped_gemms=run_grouped_gemms,
-            static_arena_bytes=static_arena_bytes,
-            static_offsets=static_offsets,
-            static_support_map=static_support_map,
-            step_to_region=step_to_region,
-            sym_order=sym_order,
-            sym_shapes=sym_shapes,
-            tile_gemm_absorbed=tile_gemm_absorbed,
-            tile_gemm_hbm_keep=tile_gemm_hbm_keep,
-            tile_gemm_regions=tile_gemm_regions,
-            unbatched_gemm_steps=unbatched_gemm_steps,
-            uniform_constants=uniform_constants,
-        )
-    )
-    _eff_nonvirt_deps = _nls_res._eff_nonvirt_deps
-    all_consumers = _nls_res.all_consumers
-    direct_sparse_a_info = _nls_res.direct_sparse_a_info
-    folded_stranded_steps = _nls_res.folded_stranded_steps
-    gemm_steps = _nls_res.gemm_steps
-    inline_gemm_absorbed = _nls_res.inline_gemm_absorbed
-    inline_mma_absorbed = _nls_res.inline_mma_absorbed
-    inline_mma_budget = _nls_res.inline_mma_budget
-    inline_simt_absorbed = _nls_res.inline_simt_absorbed
-    inline_simt_budget = _nls_res.inline_simt_budget
-    node_regions = _nls_res.node_regions
-    reg_ext_dyn_in = _nls_res.reg_ext_dyn_in
-    static_arena_bytes = _nls_res.static_arena_bytes
-    step_to_region = _nls_res.step_to_region
-    support_backing_sources = _nls_res.support_backing_sources
-    support_elided_steps = _nls_res.support_elided_steps
-    support_step_dep_overrides = _nls_res.support_step_dep_overrides
-    unbatched_gemm_steps = _nls_res.unbatched_gemm_steps
-
-    # 3c. Fuse pre-detected row_dot (N, W) @ (W,) -> (N,) steps directly into the
-    #     vec_ew region producing x_s when x_s is only consumed by dot_step and no
-    #     step inside the region depends on dot_step! This fuses forward + dot +
-    #     backward into ONE warp-coalesced float4 kernel and eliminates x_s from HBM.
-    _gfm_res = match_gemm_fusions(
-        GemmFusionMatchContext(
-            _STANDALONE_EXTRA_OPS=_STANDALONE_EXTRA_OPS,
-            all_consumers=all_consumers,
-            all_gemm_steps=all_gemm_steps,
-            broadcast_batched_gemms=broadcast_batched_gemms,
-            bss_absorbed=bss_absorbed,
-            csr_absorbed=csr_absorbed,
-            csr_hbm_keep=csr_hbm_keep,
-            depends_on_dyn_input=depends_on_dyn_input,
-            depends_on_runtime_input=depends_on_runtime_input,
-            edge_sym=edge_sym,
-            enable_node_local_fusion=enable_node_local_fusion,
-            force_materialize_steps=force_materialize_steps,
-            fsc_absorbed=fsc_absorbed,
-            fsc_by_anchor=fsc_by_anchor,
-            fsc_hbm_keep=fsc_hbm_keep,
-            fsc_regions=fsc_regions,
-            fwd_mlp_match=fwd_mlp_match,
-            gemm_steps=gemm_steps,
-            inline_gemm_absorbed=inline_gemm_absorbed,
-            internal_smem_only=internal_smem_only,
-            is_dynamic_step=is_dynamic_step,
-            mlp_absorbed=mlp_absorbed,
-            mlp_hbm_keep=mlp_hbm_keep,
-            mlp_match=mlp_match,
-            mutable_static_steps=mutable_static_steps,
-            node_invariant_widths=node_invariant_widths,
-            node_regions=node_regions,
-            output_step_set=output_step_set,
-            plan=plan,
-            rc_moment_match=rc_moment_match,
-            reg_ext_dyn_in=reg_ext_dyn_in,
-            row_dot_info=row_dot_info,
-            row_sym=row_sym,
-            run_grouped_gemms=run_grouped_gemms,
-            static_offsets=static_offsets,
-            step_to_region=step_to_region,
-            support_elided_steps=support_elided_steps,
-            sym_ids=sym_ids,
-            sym_shapes=sym_shapes,
-            tile_gemm_absorbed=tile_gemm_absorbed,
-            tile_gemm_by_anchor=tile_gemm_by_anchor,
-            tile_gemm_hbm_keep=tile_gemm_hbm_keep,
-            tile_gemm_regions=tile_gemm_regions,
-            unbatched_gemm_steps=unbatched_gemm_steps,
-            uniform_constants=uniform_constants,
-            use_lowp_gemm=use_lowp_gemm,
-        )
-    )
-    concat_gemm_elided = _gfm_res.concat_gemm_elided
-    fp16_dyn_steps = _gfm_res.fp16_dyn_steps
-    fused_dot_absorbed = _gfm_res.fused_dot_absorbed
-    fused_dot_by_reg = _gfm_res.fused_dot_by_reg
-    fused_dot_epilogue = _gfm_res.fused_dot_epilogue
-    gemm_beta1_alias = _gfm_res.gemm_beta1_alias
-    interleaved_a_src = _gfm_res.interleaved_a_src
-    interleaved_b_src = _gfm_res.interleaved_b_src
-    interleaved_batched_elided = _gfm_res.interleaved_batched_elided
-    interleaved_c_alias = _gfm_res.interleaved_c_alias
-    nl_scatter_absorbed = _gfm_res.nl_scatter_absorbed
-    nl_scatter_by_reg = _gfm_res.nl_scatter_by_reg
-    nl_scatter_elided_outputs = _gfm_res.nl_scatter_elided_outputs
-    nl_scatter_epilogue = _gfm_res.nl_scatter_epilogue
-    node_regions = _gfm_res.node_regions
-    reg_zero_inputs = _gfm_res.reg_zero_inputs
-    slice_gemm_elided = _gfm_res.slice_gemm_elided
-    step_to_region = _gfm_res.step_to_region
-    topo_invariant_steps = _gfm_res.topo_invariant_steps
-    used_beta1_res = _gfm_res.used_beta1_res
-    zero_add_alias = _gfm_res.zero_add_alias
+    plan = pipeline_state.plan
+    static_arena_bytes = pipeline_state.static_arena_bytes
+    csr_match = pipeline_state.csr_match
+    bss_matches = pipeline_state.bss_matches
+    bss_inline_match = pipeline_state.bss_inline_match
+    edge_demat_match = pipeline_state.edge_demat_match
+    edge_gemm_csr_match = pipeline_state.edge_gemm_csr_match
+    edge_gemm_csr_diag = pipeline_state.edge_gemm_csr_diag
+    bss_absorbed = pipeline_state.bss_absorbed
+    bss_bwd_skip_steps = pipeline_state.bss_bwd_skip_steps
+    force_materialize_steps = pipeline_state.force_materialize_steps
+    csr_absorbed = pipeline_state.csr_absorbed
+    rc_moment_budget = pipeline_state.rc_moment_budget
+    rc_moment_match = pipeline_state.rc_moment_match
+    rc_moment_absorbed = pipeline_state.rc_moment_absorbed
+    sparse_gemm_specs = pipeline_state.sparse_gemm_specs
+    sparse_gemm_absorbed = pipeline_state.sparse_gemm_absorbed
+    transposed_ns_slots = pipeline_state.transposed_ns_slots
+    sparse_gemm_val_offsets = pipeline_state.sparse_gemm_val_offsets
+    gemm_steps = pipeline_state.gemm_steps
+    broadcast_batched_gemms = pipeline_state.broadcast_batched_gemms
+    run_grouped_gemms = pipeline_state.run_grouped_gemms
+    all_gemm_steps = pipeline_state.all_gemm_steps
+    row_dot_info = pipeline_state.row_dot_info
+    mlp_match = pipeline_state.mlp_match
+    fwd_mlp_match = pipeline_state.fwd_mlp_match
+    mlp_decision = pipeline_state.mlp_decision
+    use_fp8_fused_mlp = pipeline_state.use_fp8_fused_mlp
+    use_fp32_tc_fused_mlp = pipeline_state.use_fp32_tc_fused_mlp
+    mlp_absorbed = pipeline_state.mlp_absorbed
+    mlp_hbm_keep = pipeline_state.mlp_hbm_keep
+    tile_gemm_simt_fp32 = pipeline_state.tile_gemm_simt_fp32
+    tile_gemm_regions = pipeline_state.tile_gemm_regions
+    tile_gemm_by_anchor = pipeline_state.tile_gemm_by_anchor
+    tile_gemm_absorbed = pipeline_state.tile_gemm_absorbed
+    tile_gemm_hbm_keep = pipeline_state.tile_gemm_hbm_keep
+    fsc_use_mma = pipeline_state.fsc_use_mma
+    fsc_regions = pipeline_state.fsc_regions
+    fsc_by_anchor = pipeline_state.fsc_by_anchor
+    fsc_absorbed = pipeline_state.fsc_absorbed
+    fsc_hbm_keep = pipeline_state.fsc_hbm_keep
+    csr_hbm_keep = pipeline_state.csr_hbm_keep
+    node_regions = pipeline_state.node_regions
+    step_to_region = pipeline_state.step_to_region
+    internal_smem_only = pipeline_state.internal_smem_only
+    _eff_nonvirt_deps = pipeline_state._eff_nonvirt_deps
+    all_consumers = pipeline_state.all_consumers
+    direct_sparse_a_info = pipeline_state.direct_sparse_a_info
+    folded_stranded_steps = pipeline_state.folded_stranded_steps
+    inline_gemm_absorbed = pipeline_state.inline_gemm_absorbed
+    inline_mma_absorbed = pipeline_state.inline_mma_absorbed
+    inline_mma_budget = pipeline_state.inline_mma_budget
+    inline_simt_absorbed = pipeline_state.inline_simt_absorbed
+    inline_simt_budget = pipeline_state.inline_simt_budget
+    reg_ext_dyn_in = pipeline_state.reg_ext_dyn_in
+    support_backing_sources = pipeline_state.support_backing_sources
+    support_elided_steps = pipeline_state.support_elided_steps
+    support_step_dep_overrides = pipeline_state.support_step_dep_overrides
+    concat_gemm_elided = pipeline_state.concat_gemm_elided
+    fp16_dyn_steps = pipeline_state.fp16_dyn_steps
+    fused_dot_absorbed = pipeline_state.fused_dot_absorbed
+    fused_dot_by_reg = pipeline_state.fused_dot_by_reg
+    fused_dot_epilogue = pipeline_state.fused_dot_epilogue
+    gemm_beta1_alias = pipeline_state.gemm_beta1_alias
+    interleaved_a_src = pipeline_state.interleaved_a_src
+    interleaved_b_src = pipeline_state.interleaved_b_src
+    interleaved_batched_elided = pipeline_state.interleaved_batched_elided
+    interleaved_c_alias = pipeline_state.interleaved_c_alias
+    nl_scatter_absorbed = pipeline_state.nl_scatter_absorbed
+    nl_scatter_by_reg = pipeline_state.nl_scatter_by_reg
+    nl_scatter_elided_outputs = pipeline_state.nl_scatter_elided_outputs
+    nl_scatter_epilogue = pipeline_state.nl_scatter_epilogue
+    reg_zero_inputs = pipeline_state.reg_zero_inputs
+    slice_gemm_elided = pipeline_state.slice_gemm_elided
+    topo_invariant_steps = pipeline_state.topo_invariant_steps
+    used_beta1_res = pipeline_state.used_beta1_res
+    zero_add_alias = pipeline_state.zero_add_alias
 
     # 4. Assign dynamic_arena slots ONLY for materialized dynamic tensors that live in HBM.
     #    Extend lifetimes across fused NodeLocalRegions and CSR kernels and sort by
@@ -2747,230 +1929,50 @@ def emit_cuda_resident_dynamic_source(
             static_gemm_add_target[_ch_a] = _add_s
             static_gemm_add_scale[_ch_a] = _cf_a
 
-    # Pass 3A-Dual (Dual-Sum Dynamic-K Weight-Gradient Fusion):
-    # Hook onto Pass 3A (`static_gemm_add_elided`) to fuse pairs of same-shape,
-    # same-K `TN` dynamic-K contractions `C += alpha0*(A0^T@B0) + alpha1*(A1^T@B1)`
-    # into ONE single split-K CTA kernel anchored at the later step `g1`,
-    # reusing 1x SMEM + 1x FP32 accumulator registers sequentially (or loading A
-    # once when A0 == A1). Chunk-safety guard: only pair across the same phase
-    # on high-cardinality chunked axes so no dynamic operand crosses a chunk
-    # segment boundary.
-    _beta1_aliased_dyn_slots: set[int] = {
-        dyn_slot_id[s_b1] for s_b1 in gemm_beta1_alias if s_b1 in dyn_slot_id
-    }
-    dual_sum_dynk_partner: dict[int, int] = {}  # g1 (anchor) -> g0 (elided)
-    dual_sum_dynk_elided: set[int] = set()  # {g0, ...}
-    _ds2_meta: dict[
-        int, tuple[int, int, int, int, SymDim]
-    ] = {}  # g -> (a, b, m, n, kd)
-    _ds2_nodes_proxy = [(st.node, st.inputs) for st in plan.steps]
-    _ds2_step_sym = [_sym_product(sym_shapes[k]).sym for k in range(len(plan.steps))]
-    _ds2_phase_cache: dict[str, list[int]] = {}
-    _ds2_idx_targets = frozenset((index_target_symbols or {}).values())
-    for _add_s in sorted(static_gemm_add_elided):
-        _a_ins_d = plan.steps[_add_s].inputs
-        _cands_by_sig: dict[tuple[int, int, SymDim], list[int]] = {}
-        for _cg in sorted(_a_ins_d):
-            if (
-                _cg in broadcast_batched_gemms
-                or _cg in run_grouped_gemms
-                or _cg in step_to_region
-                or _cg in dyn_slot_id
-                or _cg in csr_absorbed
-                or _cg in bss_absorbed
-                or _cg in mlp_absorbed
-                or _cg in interleaved_a_src
-                or _cg in interleaved_b_src
-                or plan.steps[_cg].virtual
-                or plan.steps[_cg].node.spec.dtype != "float32"
-            ):
-                continue
-            _bd_d, _md_d, _nd_d, _kd_d = _gemm_sym_dims(plan, _cg, sym_shapes)
-            if not (
-                _bd_d.is_static
-                and _bd_d.factor == 1
-                and not _kd_d.is_static
-                and _kd_d.sym is not None
-                and _md_d.is_static
-                and _nd_d.is_static
-            ):
-                continue
-            _kind_d = str(plan.steps[_cg].gemm)
-            _sw_d = _kind_d.startswith("direct-swap-")
-            _fl_d = _kind_d.removeprefix("direct-swap-").removeprefix("direct-")
-            if not (_fl_d[0] == "T" and _fl_d[1] == "N"):
-                continue
-            _as_d, _bs_d = (
-                (plan.steps[_cg].inputs[1], plan.steps[_cg].inputs[0])
-                if _sw_d
-                else (plan.steps[_cg].inputs[0], plan.steps[_cg].inputs[1])
-            )
-            if _sw_d:
-                _md_d, _nd_d = _nd_d, _md_d
-            _mv_d, _nv_d = int(_md_d.factor), int(_nd_d.factor)
-            if not _dynk_tn_size_ok(_mv_d, _nv_d):
-                continue
-            if (
-                _as_d in concat_gemm_elided
-                or _bs_d in concat_gemm_elided
-                or _as_d not in dyn_slot_id
-                or _bs_d not in dyn_slot_id
-                or dyn_slot_id[_as_d] in _beta1_aliased_dyn_slots
-                or dyn_slot_id[_bs_d] in _beta1_aliased_dyn_slots
-            ):
-                continue
-            _ds2_meta[_cg] = (_as_d, _bs_d, _mv_d, _nv_d, _kd_d)
-            _cands_by_sig.setdefault((_mv_d, _nv_d, _kd_d), []).append(_cg)
-        for (_mv_d, _nv_d, _kd_d), _cg_list in _cands_by_sig.items():
-            if len(_cg_list) < 2:
-                continue
-            _sym_d = _kd_d.sym
-            assert _sym_d is not None
-            _is_low_card = (len(sym_order) > 1) and (_sym_d in _ds2_idx_targets)
-            if not _is_low_card and _sym_d not in _ds2_phase_cache:
-                _ep_d, _, _ = _compute_phases(_ds2_nodes_proxy, _ds2_step_sym, _sym_d)
-                _ds2_phase_cache[_sym_d] = _ep_d
-            _used_d: set[int] = set()
-            for _i0, _g0_d in enumerate(_cg_list):
-                if _i0 in _used_d:
-                    continue
-                for _i1 in range(_i0 + 1, len(_cg_list)):
-                    if _i1 in _used_d:
-                        continue
-                    _g1_d = _cg_list[_i1]
-                    if not _is_low_card:
-                        _ep_s = _ds2_phase_cache[_sym_d]
-                        if _ep_s[_g0_d] != _ep_s[_g1_d]:
-                            continue
-                    dual_sum_dynk_partner[_g1_d] = _g0_d
-                    dual_sum_dynk_elided.add(_g0_d)
-                    _used_d.add(_i0)
-                    _used_d.add(_i1)
-                    break
-
-    # Pass 3B (Generalized Shared-A Dual-Output Dynamic-K GEMM Fusion):
-    # Pair two independent Case 1b dynamic-K weight-gradient GEMMs (A^T @ B0 -> C0,
-    # A^T @ B1 -> C1) sharing the exact same activation matrix A and K extent when
-    # B1 is already live at g0, fusing both into ONE `dynk_gemm_tn_*_b2` launch
-    # that reads A once and halves Split-K launch overhead (e.g., SwiGLU gate/up,
-    # attention Q/K/V, or twin projection weight gradients).
-    shared_a_b2_partner: dict[int, int] = {}  # g0 -> g1
-    shared_a_b2_elided: set[int] = set()  # {g1, ...}
-    _sb2_meta: dict[int, tuple[int, int, int, int, SymDim, int, int, int]] = {}
-    for _gi in sorted(gemm_steps):
-        if (
-            _gi in dual_sum_dynk_partner
-            or _gi in dual_sum_dynk_elided
-            or _gi in broadcast_batched_gemms
-            or _gi in run_grouped_gemms
-            or _gi in step_to_region
-            or _gi in dyn_slot_id
-            or _gi in csr_absorbed
-            or _gi in bss_absorbed
-            or _gi in mlp_absorbed
-            or plan.steps[_gi].virtual
-            or plan.steps[_gi].node.spec.dtype != "float32"
-        ):
-            continue
-        _bd, _md, _nd, _kd = _gemm_sym_dims(plan, _gi, sym_shapes)
-        if not (
-            _bd.is_static
-            and _bd.factor == 1
-            and not _kd.is_static
-            and _md.is_static
-            and _nd.is_static
-        ):
-            continue
-        _kind = str(plan.steps[_gi].gemm)
-        _sw = _kind.startswith("direct-swap-")
-        _fl = _kind.removeprefix("direct-swap-").removeprefix("direct-")
-        if not (_fl[0] == "T" and _fl[1] == "N"):
-            continue
-        _as, _bs = (
-            (plan.steps[_gi].inputs[1], plan.steps[_gi].inputs[0])
-            if _sw
-            else (plan.steps[_gi].inputs[0], plan.steps[_gi].inputs[1])
+    # Pass 3A-Dual & Pass 3B (dynk_dual_and_shared_a): executed via DynamicFusionPipeline.
+    _dynk_post_state = DynkPostSlotState(
+        plan=plan,
+        sym_shapes=sym_shapes,
+        trace_extents=trace_extents,
+        sym_order=sym_order,
+        index_target_symbols=index_target_symbols,
+        gemm_steps=gemm_steps,
+        broadcast_batched_gemms=broadcast_batched_gemms,
+        run_grouped_gemms=run_grouped_gemms,
+        step_to_region=step_to_region,
+        dyn_slot_id=dyn_slot_id,
+        csr_absorbed=csr_absorbed,
+        bss_absorbed=bss_absorbed,
+        mlp_absorbed=mlp_absorbed,
+        interleaved_a_src=interleaved_a_src,
+        interleaved_b_src=interleaved_b_src,
+        concat_gemm_elided=concat_gemm_elided,
+        gemm_beta1_alias=gemm_beta1_alias,
+        static_gemm_add_elided=static_gemm_add_elided,
+        static_gemm_add_target=static_gemm_add_target,
+        static_offsets=static_offsets,
+        fp16_dyn_steps=fp16_dyn_steps,
+        disjoint_static_zero_steps=disjoint_static_zero_steps,
+        batched_static_zero_ranges=batched_static_zero_ranges,
+        all_consumers=all_consumers,
+        use_lowp_gemm=use_lowp_gemm,
+        dynk_tn_size_ok=_dynk_tn_size_ok,
+    )
+    fusion_decisions.extend(
+        run_post_slot_dynk_fusion_pass(
+            _dynk_post_state,
+            claims=fusion_claims,
+            disabled_passes=effective_disabled,
+            remaining_budget=rem_fusion_budget,
         )
-        if _sw:
-            _md, _nd = _nd, _md
-        if (
-            _as in concat_gemm_elided
-            or _bs in concat_gemm_elided
-            or _as not in dyn_slot_id
-            or _bs not in dyn_slot_id
-        ):
-            continue
-        _mv, _nv = int(_md.factor), int(_nd.factor)
-        _is_wide_b2 = 16 <= _mv <= 64 and 8 <= _nv <= 64 and (_nv % 8 == 0)
-        _is_narrow_b2 = (
-            (not _is_wide_b2)
-            and 4 <= _mv <= 32
-            and (_mv % 4 == 0)
-            and 4 <= _nv <= 8
-            and (_nv % 4 == 0)
-        )
-        if not (_is_wide_b2 or _is_narrow_b2):
-            continue
-        _cout = static_gemm_add_target.get(_gi, _gi)
-        if _cout not in static_offsets:
-            continue
-        _sb2_meta[_gi] = (
-            _as,
-            _bs,
-            _mv,
-            _nv,
-            _kd,
-            _cout,
-            int(_bs in fp16_dyn_steps),
-            int(_is_narrow_b2),
-        )
-    _sb2_by_a: dict[tuple[int, SymDim, int, int, int], list[int]] = {}
-    for _gi, (_as, _bs, _mv, _nv, _kd, _cout, _blp, _is_nr_b2) in _sb2_meta.items():
-        _sb2_by_a.setdefault((_as, _kd, _mv, _blp, _is_nr_b2), []).append(_gi)
-    for _glist in _sb2_by_a.values():
-        if len(_glist) < 2:
-            continue
-        _used_idx: set[int] = set()
-        for _idx0, _g0 in enumerate(_glist):
-            if _idx0 in _used_idx:
-                continue
-            _as0, _bs0, _mv0, _nv0, _kd0, _cout0, _blp0, _is_nr0 = _sb2_meta[_g0]
-            for _idx1 in range(_idx0 + 1, len(_glist)):
-                if _idx1 in _used_idx:
-                    continue
-                _g1 = _glist[_idx1]
-                _as1, _bs1, _mv1, _nv1, _kd1, _cout1, _blp1, _is_nr1 = _sb2_meta[_g1]
-                if _is_nr0:
-                    if _nv0 + _nv1 > 16:
-                        continue
-                else:
-                    if _nv0 + _nv1 > 128:
-                        continue
-                    if use_lowp_gemm and (_nv0 + _nv1) > 64 and _mv0 > 32:
-                        continue
-                if _cout0 == _cout1:
-                    continue
-                # Require b1 already live at g0 (zero lifetime extension / chunk-safe)
-                # and c_out_1 disjoint-prezeroed so atomicAdd at g0 is always safe.
-                if _bs1 >= _g0:
-                    continue
-                if _cout1 not in disjoint_static_zero_steps:
-                    continue
-                # Ensure g0 and g1 are close (no intermediate consumer of c_out_1).
-                if any(
-                    _g0 <= _cu < _g1
-                    for _cu in all_consumers.get(_cout1, ())
-                    if _cu >= 0
-                ):
-                    continue
-                batched_static_zero_ranges[static_offsets[_cout1]] = _mv1 * _nv1 * 4
-                if _cout0 in disjoint_static_zero_steps:
-                    batched_static_zero_ranges[static_offsets[_cout0]] = _mv0 * _nv0 * 4
-                shared_a_b2_partner[_g0] = _g1
-                shared_a_b2_elided.add(_g1)
-                _used_idx.add(_idx0)
-                _used_idx.add(_idx1)
-                break
+    )
+    _beta1_aliased_dyn_slots = _dynk_post_state.beta1_aliased_dyn_slots
+    dual_sum_dynk_partner = _dynk_post_state.dual_sum_dynk_partner
+    dual_sum_dynk_elided = _dynk_post_state.dual_sum_dynk_elided
+    _ds2_meta = _dynk_post_state.ds2_meta
+    shared_a_b2_partner = _dynk_post_state.shared_a_b2_partner
+    shared_a_b2_elided = _dynk_post_state.shared_a_b2_elided
+    _sb2_meta = _dynk_post_state.sb2_meta
     auto_csr_dst_idx_slot: int | None = None
     canonical_csr_map_slot: int | None = None
     if (
@@ -4301,98 +3303,6 @@ def emit_cuda_resident_dynamic_source(
     topo_dyn_slots = _dag_res.topo_dyn_slots
 
     # 8. Assemble static/weight upload & FP16 conversion tables.
-    fusion_claims = RegionClaimTable()
-    fusion_decisions: list[PassDecision] = []
-    for _pid, _prio, _steps, _detail in (
-        (
-            "csr_edge_fusion",
-            10,
-            csr_absorbed,
-            "factorized/edge-demat/edge-gemm CSR fusion",
-        ),
-        (
-            "bilinear_spline_scatter",
-            20,
-            bss_absorbed,
-            f"{len(bss_matches)} bilinear spline scatter match(es)",
-        ),
-        (
-            "receiver_moment_csr",
-            25,
-            rc_moment_absorbed,
-            f"{len(rc_moment_match.fwd_groups)} fwd, {len(rc_moment_match.bwd_groups)} bwd",
-        ),
-        (
-            "fused_mlp",
-            30,
-            mlp_absorbed,
-            "fused forward/backward MLP chain",
-        ),
-        (
-            "tile_cross_gemm",
-            40,
-            tile_gemm_absorbed,
-            f"{len(tile_gemm_regions)} tile cross-GEMM region(s)",
-        ),
-        (
-            "fused_static_chain",
-            45,
-            fsc_absorbed,
-            f"{len(fsc_regions)} fused static chain region(s)",
-        ),
-        (
-            "sparse_static_gemm",
-            50,
-            sparse_gemm_absorbed,
-            f"{len(sparse_gemm_specs)} sparse static GEMM(s)",
-        ),
-        (
-            "nodelocal_fusion",
-            60,
-            set(step_to_region),
-            f"{len(node_regions)} NodeLocal region(s)",
-        ),
-        (
-            "nl_scatter_epilogue",
-            65,
-            nl_scatter_absorbed,
-            f"{len(nl_scatter_epilogue)} NodeLocal scatter epilogue(s)",
-        ),
-        (
-            "fused_dot_epilogue",
-            70,
-            fused_dot_absorbed,
-            f"{len(fused_dot_by_reg)} fused dot epilogue(s)",
-        ),
-        (
-            "concat_slice_gemm_elision",
-            75,
-            set(concat_gemm_elided) | set(slice_gemm_elided),
-            f"{len(concat_gemm_elided)} concat, {len(slice_gemm_elided)} slice elided",
-        ),
-        (
-            "interleaved_batched_gemm",
-            80,
-            interleaved_batched_elided,
-            f"{len(interleaved_batched_elided)} interleaved GEMM step(s) elided",
-        ),
-        (
-            "dynk_dual_and_shared_a",
-            85,
-            dual_sum_dynk_elided | shared_a_b2_elided,
-            f"{len(dual_sum_dynk_elided)} dual-sum, {len(shared_a_b2_elided)} shared-A b2",
-        ),
-    ):
-        _claimed = fusion_claims.claim(_pid, _steps, allow_overlap=True)
-        fusion_decisions.append(
-            PassDecision(
-                pass_id=_pid,
-                priority=_prio,
-                matched=bool(_steps),
-                claimed_steps=_claimed,
-                detail=_detail,
-            )
-        )
     fusion_pipeline_manifest = DynamicFusionPipeline.format_manifest(
         fusion_claims, fusion_decisions
     )
@@ -4517,6 +3427,8 @@ def pack_cuda_resident_dynamic_bundle(
     enable_csr_edge_fusion: bool = True,
     enable_node_local_fusion: bool = True,
     enable_macro_tile: bool | None = None,
+    disabled_fusion_passes: typing.Iterable[str] = (),
+    max_fusion_passes: int | None = None,
 ) -> CudaResidentDynamicBundle:
     """Emit dynamic CUDA C++ source and pack the matching external ``weights.bin`` blob."""
     cuda_source, manifest = emit_cuda_resident_dynamic_source(
@@ -4533,6 +3445,8 @@ def pack_cuda_resident_dynamic_bundle(
         enable_csr_edge_fusion=enable_csr_edge_fusion,
         enable_node_local_fusion=enable_node_local_fusion,
         enable_macro_tile=enable_macro_tile,
+        disabled_fusion_passes=disabled_fusion_passes,
+        max_fusion_passes=max_fusion_passes,
     )
     # Share the exact dynamic weights.bin binary serializer with CPU/WASM & WebGPU emitters.
     weights_blob = pack_dynamic_weights_blob(plan, manifest, weight_feeds)
