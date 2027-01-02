@@ -14,6 +14,11 @@ across arbitrary dynamic batch dimensions.
 
 from __future__ import annotations
 
+from ._linalg_lowir import (
+    emit_cuda_cusolver_low_ir_kernels,
+    emit_cuda_linalg_low_ir_kernels,
+)
+
 CPU_LINALG_HELPERS = r"""
 namespace gc_dyn_lapack {
 #if defined(__linux__) && !defined(__EMSCRIPTEN__) && defined(GENERATIVEQC_CPU_DYNAMIC_LAPACK)
@@ -466,113 +471,9 @@ inline void gc_dyn_batched_eigh(const T* a_in, T* out, std::int64_t batch,
 """
 
 
-CUDA_LINALG_HELPERS = r"""
-template <typename T>
-__global__ void gc_cuda_batched_cholesky_kernel(const T* __restrict__ a_in,
-                                                T* __restrict__ l_out,
-                                                int64_t batch, int n,
-                                                int* __restrict__ d_err) {
-  const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= batch) return;
-  const int64_t nn = static_cast<int64_t>(n) * n;
-  const T* a = a_in + b * nn;
-  T* l = l_out + b * nn;
-  for (int64_t idx = 0; idx < nn; ++idx) l[idx] = static_cast<T>(0);
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j <= i; ++j) {
-      double sum = 0.5 * (static_cast<double>(a[i * n + j]) + static_cast<double>(a[j * n + i]));
-      for (int k = 0; k < j; ++k) {
-        sum -= static_cast<double>(l[i * n + k]) * static_cast<double>(l[j * n + k]);
-      }
-      if (i == j) {
-        if (!(sum > 0.0) || !isfinite(sum)) {
-          if (d_err) atomicCAS(d_err, 0, 1);
-          return;
-        }
-        const T diag_t = static_cast<T>(sqrt(sum));
-        if (!(diag_t > static_cast<T>(0)) || !isfinite(static_cast<double>(diag_t))) {
-          if (d_err) atomicCAS(d_err, 0, 1);
-          return;
-        }
-        l[i * n + j] = diag_t;
-      } else {
-        const T off_t = static_cast<T>(sum / static_cast<double>(l[j * n + j]));
-        if (!isfinite(static_cast<double>(off_t))) {
-          if (d_err) atomicCAS(d_err, 0, 1);
-          return;
-        }
-        l[i * n + j] = off_t;
-      }
-    }
-  }
-}
-
-template <typename T>
-__global__ void gc_cuda_batched_trsm_kernel(const T* __restrict__ a_in,
-                                            const T* __restrict__ b_in,
-                                            T* __restrict__ x_out,
-                                            int64_t batch, int n, int nrhs,
-                                            int lower, int transpose_a, int unit_diag,
-                                            int* __restrict__ d_err) {
-  const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= batch) return;
-  const int64_t nn = static_cast<int64_t>(n) * n;
-  const int64_t nk = static_cast<int64_t>(n) * nrhs;
-  const T* a = a_in + b * nn;
-  const T* rhs = b_in + b * nk;
-  T* x = x_out + b * nk;
-  const bool forward = (lower && !transpose_a) || (!lower && transpose_a);
-  for (int c = 0; c < nrhs; ++c) {
-    if (forward) {
-      for (int i = 0; i < n; ++i) {
-        double acc = static_cast<double>(rhs[i * nrhs + c]);
-        for (int k = 0; k < i; ++k) {
-          const double a_ik = transpose_a ? static_cast<double>(a[k * n + i])
-                                          : static_cast<double>(a[i * n + k]);
-          acc -= a_ik * static_cast<double>(x[k * nrhs + c]);
-        }
-        if (!unit_diag) {
-          const double diag = static_cast<double>(a[i * n + i]);
-          if (diag == 0.0 || !isfinite(diag)) {
-            if (d_err) atomicCAS(d_err, 0, 2);
-            return;
-          }
-          acc /= diag;
-        }
-        const T out_v = static_cast<T>(acc);
-        if (!isfinite(acc) || !isfinite(static_cast<double>(out_v))) {
-          if (d_err) atomicCAS(d_err, 0, 2);
-          return;
-        }
-        x[i * nrhs + c] = out_v;
-      }
-    } else {
-      for (int i = n - 1; i >= 0; --i) {
-        double acc = static_cast<double>(rhs[i * nrhs + c]);
-        for (int k = i + 1; k < n; ++k) {
-          const double a_ik = transpose_a ? static_cast<double>(a[k * n + i])
-                                          : static_cast<double>(a[i * n + k]);
-          acc -= a_ik * static_cast<double>(x[k * nrhs + c]);
-        }
-        if (!unit_diag) {
-          const double diag = static_cast<double>(a[i * n + i]);
-          if (diag == 0.0 || !isfinite(diag)) {
-            if (d_err) atomicCAS(d_err, 0, 2);
-            return;
-          }
-          acc /= diag;
-        }
-        const T out_v = static_cast<T>(acc);
-        if (!isfinite(acc) || !isfinite(static_cast<double>(out_v))) {
-          if (d_err) atomicCAS(d_err, 0, 2);
-          return;
-        }
-        x[i * nrhs + c] = out_v;
-      }
-    }
-  }
-}
-
+CUDA_LINALG_HELPERS = (
+    emit_cuda_linalg_low_ir_kernels()
+    + r"""
 template <typename T, int N, int NRHS>
 __global__ void gc_cuda_batched_lu_solve_kernel(const T* __restrict__ a_in,
                                                 const T* __restrict__ b_in,
@@ -723,72 +624,12 @@ __global__ void gc_cuda_batched_eigh_kernel(const T* __restrict__ a_in,
   }
 }
 """
+)
 
 
-CUDA_CUSOLVER_HELPERS = r"""
-template <typename T>
-__global__ void gc_cuda_symmetrize_copy_kernel(const T* __restrict__ a_in,
-                                               T* __restrict__ a_out,
-                                               int n) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t nn = static_cast<int64_t>(n) * n;
-  if (idx >= nn) return;
-  const int r = static_cast<int>(idx / n);
-  const int c = static_cast<int>(idx % n);
-  const double sym = 0.5 * (static_cast<double>(a_in[idx]) +
-                            static_cast<double>(a_in[static_cast<int64_t>(c) * n + r]));
-  a_out[idx] = static_cast<T>(sym);
-}
-
-template <typename T>
-__global__ void gc_cuda_zero_upper_rm_kernel(T* __restrict__ l_mat, int n) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t nn = static_cast<int64_t>(n) * n;
-  if (idx >= nn) return;
-  const int r = static_cast<int>(idx / n);
-  const int c = static_cast<int>(idx % n);
-  if (r < c) l_mat[idx] = static_cast<T>(0);
-}
-
-template <typename T>
-__global__ void gc_cuda_transpose_2d_kernel(const T* __restrict__ src,
-                                            T* __restrict__ dst,
-                                            int rows, int cols) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t tot = static_cast<int64_t>(rows) * cols;
-  if (idx >= tot) return;
-  const int r = static_cast<int>(idx / cols);
-  const int c = static_cast<int>(idx % cols);
-  dst[static_cast<int64_t>(c) * rows + r] = src[idx];
-}
-
-template <typename T>
-__global__ void gc_cuda_eigh_cm_to_rm_canon_kernel(const T* __restrict__ v_cm,
-                                                   T* __restrict__ v_rm,
-                                                   int n) {
-  const int j = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (j >= n) return;
-  const T* col = v_cm + static_cast<int64_t>(j) * n;
-  int max_r = 0;
-  double max_abs = -1.0;
-  for (int r = 0; r < n; ++r) {
-    const double av = fabs(static_cast<double>(col[r]));
-    if (av > max_abs) { max_abs = av; max_r = r; }
-  }
-  const double sgn = (static_cast<double>(col[max_r]) < 0.0) ? -1.0 : 1.0;
-  for (int r = 0; r < n; ++r) {
-    v_rm[static_cast<int64_t>(r) * n + j] = static_cast<T>(sgn * static_cast<double>(col[r]));
-  }
-}
-
-static __global__ void gc_cuda_propagate_info_err_kernel(const int* __restrict__ d_info,
-                                                         int* __restrict__ d_err,
-                                                         int err_code) {
-  if (threadIdx.x == 0 && blockIdx.x == 0 && d_info && d_err) {
-    if (*d_info != 0) atomicCAS(d_err, 0, err_code);
-  }
-}
-
+CUDA_CUSOLVER_HELPERS = (
+    emit_cuda_cusolver_low_ir_kernels()
+    + r"""
 inline bool gc_cuda_ensure_buf(void** ptr, size_t* cap, size_t need) {
   if (need <= *cap && *ptr != nullptr) return true;
   if (*ptr) { cudaFree(*ptr); *ptr = nullptr; *cap = 0; }
@@ -820,7 +661,11 @@ inline int gc_cuda_cusolver_batched_cholesky(cusolverDnHandle_t handle,
   for (int64_t b = 0; b < batch; ++b) {
     const T* a = a_in + b * nn;
     T* l = l_out + b * nn;
-    gc_cuda_symmetrize_copy_kernel<T><<<blks, 256, 0, stream>>>(a, l, n);
+    if constexpr (std::is_same_v<T, double>) {
+      gc_cuda_symmetrize_copy_kernel_f64<<<blks, 256, 0, stream>>>(a, l, n);
+    } else {
+      gc_cuda_symmetrize_copy_kernel_f32<<<blks, 256, 0, stream>>>(a, l, n);
+    }
     cusolverStatus_t st;
     if constexpr (std::is_same_v<T, double>) {
       st = cusolverDnDpotrf(handle, CUBLAS_FILL_MODE_UPPER, n, l, n, static_cast<double*>(*work_ptr), lwork, *info_ptr);
@@ -829,7 +674,11 @@ inline int gc_cuda_cusolver_batched_cholesky(cusolverDnHandle_t handle,
     }
     if (st != CUSOLVER_STATUS_SUCCESS) return -73;
     gc_cuda_propagate_info_err_kernel<<<1, 1, 0, stream>>>(*info_ptr, d_err, 1);
-    gc_cuda_zero_upper_rm_kernel<T><<<blks, 256, 0, stream>>>(l, n);
+    if constexpr (std::is_same_v<T, double>) {
+      gc_cuda_zero_upper_rm_kernel_f64<<<blks, 256, 0, stream>>>(l, n);
+    } else {
+      gc_cuda_zero_upper_rm_kernel_f32<<<blks, 256, 0, stream>>>(l, n);
+    }
   }
   return 0;
 }
@@ -900,8 +749,13 @@ inline int gc_cuda_cusolver_batched_solve(cusolverDnHandle_t handle,
     const T* a = a_in + b * nn;
     const T* rhs = b_in + b * nk;
     T* x = x_out + b * nk;
-    gc_cuda_transpose_2d_kernel<T><<<blks_a, 256, 0, stream>>>(a, a_cm, n, n);
-    gc_cuda_transpose_2d_kernel<T><<<blks_b, 256, 0, stream>>>(rhs, b_cm, n, nrhs);
+    if constexpr (std::is_same_v<T, double>) {
+      gc_cuda_transpose_2d_kernel_f64<<<blks_a, 256, 0, stream>>>(a, a_cm, n, n);
+      gc_cuda_transpose_2d_kernel_f64<<<blks_b, 256, 0, stream>>>(rhs, b_cm, n, nrhs);
+    } else {
+      gc_cuda_transpose_2d_kernel_f32<<<blks_a, 256, 0, stream>>>(a, a_cm, n, n);
+      gc_cuda_transpose_2d_kernel_f32<<<blks_b, 256, 0, stream>>>(rhs, b_cm, n, nrhs);
+    }
     cusolverStatus_t st1, st2;
     if constexpr (std::is_same_v<T, double>) {
       st1 = cusolverDnDgetrf(handle, n, n, a_cm, n, ws, *piv_ptr, *info_ptr);
@@ -917,7 +771,11 @@ inline int gc_cuda_cusolver_batched_solve(cusolverDnHandle_t handle,
     }
     if (st2 != CUSOLVER_STATUS_SUCCESS) return -83;
     gc_cuda_propagate_info_err_kernel<<<1, 1, 0, stream>>>(*info_ptr, d_err, 3);
-    gc_cuda_transpose_2d_kernel<T><<<blks_b, 256, 0, stream>>>(b_cm, x, nrhs, n);
+    if constexpr (std::is_same_v<T, double>) {
+      gc_cuda_transpose_2d_kernel_f64<<<blks_b, 256, 0, stream>>>(b_cm, x, nrhs, n);
+    } else {
+      gc_cuda_transpose_2d_kernel_f32<<<blks_b, 256, 0, stream>>>(b_cm, x, nrhs, n);
+    }
   }
   return 0;
 }
@@ -953,7 +811,11 @@ inline int gc_cuda_cusolver_batched_eigh(cusolverDnHandle_t handle,
   const int blks_n = static_cast<int>((n + 255) / 256);
   for (int64_t b = 0; b < batch; ++b) {
     const T* a = a_in + b * nn;
-    gc_cuda_symmetrize_copy_kernel<T><<<blks_a, 256, 0, stream>>>(a, a_buf, n);
+    if constexpr (std::is_same_v<T, double>) {
+      gc_cuda_symmetrize_copy_kernel_f64<<<blks_a, 256, 0, stream>>>(a, a_buf, n);
+    } else {
+      gc_cuda_symmetrize_copy_kernel_f32<<<blks_a, 256, 0, stream>>>(a, a_buf, n);
+    }
     cusolverStatus_t st;
     if constexpr (std::is_same_v<T, double>) {
       st = cusolverDnDsyevd(handle, jobz, CUBLAS_FILL_MODE_LOWER, n, a_buf, n, w_buf, ws, lwork, *info_ptr);
@@ -965,9 +827,14 @@ inline int gc_cuda_cusolver_batched_eigh(cusolverDnHandle_t handle,
     if (!want_vectors) {
       if (cudaMemcpyAsync(out + b * n, w_buf, w_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return -89;
     } else {
-      gc_cuda_eigh_cm_to_rm_canon_kernel<T><<<blks_n, 256, 0, stream>>>(a_buf, out + b * nn, n);
+      if constexpr (std::is_same_v<T, double>) {
+        gc_cuda_eigh_cm_to_rm_canon_kernel_f64<<<blks_n, 256, 0, stream>>>(a_buf, out + b * nn, n);
+      } else {
+        gc_cuda_eigh_cm_to_rm_canon_kernel_f32<<<blks_n, 256, 0, stream>>>(a_buf, out + b * nn, n);
+      }
     }
   }
   return 0;
 }
 """
+)

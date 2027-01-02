@@ -13,12 +13,17 @@ boundary audits:
    (CPU, CUDA, WebGPU) must succeed without ``numpy`` installed.
 3. No extra tracked Markdown documentation exists outside ``README.md`` (Sphinx
    documentation uses pure reStructuredText ``.rst``).
+4. Hand-written CUDA ``__global__`` string kernels outside
+   ``generative_compiler.low_ir`` are strictly ratcheted: no new file may
+   introduce hand-written ``__global__`` kernels and no legacy file may exceed
+   its recorded ceiling. New GPU kernels must be built via ``low_ir``.
 """
 
 from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -382,8 +387,10 @@ def _check_core_no_mlip_imports() -> list[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 targets = [alias.name for alias in node.names]
+                lineno = node.lineno
             elif isinstance(node, ast.ImportFrom):
                 targets = _resolve_import_from_targets(pkg_parts, node)
+                lineno = node.lineno
             else:
                 continue
             for target in targets:
@@ -391,8 +398,125 @@ def _check_core_no_mlip_imports() -> list[str]:
                     "generative_compiler.mlip."
                 ):
                     errors.append(
-                        f"{rel}:{node.lineno}: core compiler must not import {target!r}"
+                        f"{rel}:{lineno}: core compiler must not import {target!r}"
                     )
+    return errors
+
+
+# Ratchet ceiling for remaining legacy hand-written CUDA ``__global__`` string
+# occurrences outside ``generative_compiler/low_ir/`` (measured via AST string
+# literals, excluding docstrings). New kernels must go through ``low_ir``;
+# legacy counts may only decrease as kernels are migrated.
+_CUDA_GLOBAL_RE = re.compile(r"\b__global__\b")
+_LEGACY_CUDA_GLOBAL_RATCHET: dict[str, int] = {
+    "python/generative_compiler/backends/_export_c_abi.py": 3,
+    "python/generative_compiler/backends/cpu/scalar_cpp.py": 1,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/auto_transpose_csr.py": 9,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/dynk_dual_sum.py": 3,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/dynk_gemm_templates.py": 8,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/dynk_prologue.py": 6,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/fused_static_chain.py": 2,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/host_api_template.py": 2,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/macro_tile_band.py": 3,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/manifest_builder.py": 2,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/mlp_forward.py": 1,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/mlp_simt_fp32.py": 7,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/mlp_tc_fp32.py": 6,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/mlp_tc_lowp.py": 7,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/nodelocal_emitters/kernel_render.py": 3,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/nodelocal_emitters/vec_ew_emit.py": 5,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/nodelocal_receiver_csr.py": 1,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/receiver_moment_csr.py": 2,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/run_grouped_mma.py": 3,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/sparse_static_gemm.py": 6,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/step_emitters/fused_anchors.py": 1,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/step_emitters/generic_fallback_emit.py": 5,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/step_emitters/linalg_conv_emit.py": 1,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/step_emitters/reduction_einsum_emit.py": 5,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/step_emitters/scatter_emit.py": 11,
+    "python/generative_compiler/backends/cuda/_cuda_dynamic/tile_gemm_fusion.py": 3,
+    "python/generative_compiler/backends/cuda/cuda_affine.py": 9,
+    "python/generative_compiler/backends/cuda/cuda_dynamic_bilinear_scatter.py": 4,
+    "python/generative_compiler/backends/cuda/cuda_dynamic_bss_inline_edge.py": 4,
+    "python/generative_compiler/backends/cuda/cuda_dynamic_edge_demat.py": 3,
+    "python/generative_compiler/backends/cuda/cuda_dynamic_edge_demat_subwarp.py": 2,
+    "python/generative_compiler/backends/cuda/cuda_dynamic_edge_fusion.py": 6,
+    "python/generative_compiler/backends/cuda/cuda_dynamic_edge_gemm_csr.py": 4,
+    "python/generative_compiler/backends/cuda/cuda_emit.py": 16,
+    "python/generative_compiler/backends/cuda/cuda_gmres.py": 16,
+    "python/generative_compiler/backends/cuda/cuda_resident_emit.py": 2,
+    "python/generative_compiler/backends/fused_loop.py": 2,
+    "python/generative_compiler/backends/linalg_codegen.py": 2,
+    "python/generative_compiler/backends/weighted_gram_emit.py": 2,
+    "python/generative_compiler/ir/conv_codegen.py": 4,
+    "python/generative_compiler/ir/prng.py": 2,
+    "python/generative_compiler/mlip/_cuda_export_bridge.py": 35,
+    "python/generative_compiler/mlip/_train_export_bridge.py": 2,
+    "python/generative_compiler/mlip/cluster_nonbonded.py": 1,
+    "python/generative_compiler/opt/packed_symmetric.py": 2,
+    "python/generative_compiler/tensor/constraint_kernel.py": 4,
+    "python/generative_compiler/tensor/dense_fourier_pair.py": 7,
+    "python/generative_compiler/tensor/frame_pullback.py": 2,
+    "python/generative_compiler/tensor/indexed_cuda_reduction.py": 2,
+    "python/generative_compiler/tensor/indexed_kernel.py": 2,
+    "python/generative_compiler/tensor/native_dynamic_cuda.py": 3,
+    "python/generative_compiler/tensor/native_loop.py": 1,
+    "python/generative_compiler/tensor/particle_mesh.py": 6,
+    "python/generative_compiler/tensor/periodic_spline_2d.py": 1,
+    "python/generative_compiler/tensor/runtime_aot_cuda.py": 22,
+    "python/generative_compiler/tensor/spatial_tile_pair.py": 4,
+    "python/generative_compiler/torch_fx/_int_pointwise_cuda.py": 1,
+}
+
+
+def _count_handwritten_cuda_globals(path: Path) -> int:
+    """Count non-docstring ``__global__`` string occurrences in a Python module."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    doc_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            doc_ids.add(id(node.body[0].value))
+    total = 0
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in doc_ids
+        ):
+            total += len(_CUDA_GLOBAL_RE.findall(node.value))
+    return total
+
+
+def _check_handwritten_cuda_global_ratchet() -> list[str]:
+    """Block any new hand-written CUDA ``__global__`` kernels outside ``low_ir/``."""
+    errors: list[str] = []
+    gc_root = PYTHON_ROOT / "generative_compiler"
+    for path in sorted(gc_root.rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith("python/generative_compiler/low_ir/"):
+            continue
+        count = _count_handwritten_cuda_globals(path)
+        if count == 0:
+            continue
+        cap = _LEGACY_CUDA_GLOBAL_RATCHET.get(rel)
+        if cap is None:
+            errors.append(
+                f"{rel}: found {count} hand-written CUDA __global__ occurrence(s) outside "
+                "low_ir/; emit new GPU kernels via generative_compiler.low_ir instead"
+            )
+        elif count > cap:
+            errors.append(
+                f"{rel}: hand-written CUDA __global__ count increased from ratchet cap "
+                f"{cap} to {count}; emit new GPU kernels via generative_compiler.low_ir"
+            )
     return errors
 
 
@@ -401,6 +525,7 @@ def main() -> int:
         *_check_common_imports(),
         *_check_layer_dag_imports(),
         *_check_core_no_mlip_imports(),
+        *_check_handwritten_cuda_global_ratchet(),
         *_check_lightweight_import(),
         *_check_numpy_free_aot_codegen(),
         *_check_markdown_policy(),

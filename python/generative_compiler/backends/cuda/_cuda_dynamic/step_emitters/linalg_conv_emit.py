@@ -257,9 +257,10 @@ __global__ void __launch_bounds__(256) {kname}(
                 coalescing_barrier=True,
             )
             return True
+        dt_suf = "f64" if ty == "double" else "f32"
         if node.op == "cholesky":
             launch = (
-                f"gc_cuda_batched_cholesky_kernel<{ty}><<<blks, 64, 0, stream>>>("
+                f"gc_cuda_batched_cholesky_kernel_{dt_suf}<<<blks, 64, 0, stream>>>("
                 f"{a_ptr}, {out_ptr}, batch_n, {n_mat}, ctx->d_linalg_err);"
             )
         elif node.op in ("eigh_values", "eigh_vectors"):
@@ -283,7 +284,7 @@ __global__ void __launch_bounds__(256) {kname}(
                 tr_a = 1 if bool(node.attrs["transpose_a"]) else 0
                 ud = 1 if bool(node.attrs["unit_diagonal"]) else 0
                 launch = (
-                    f"gc_cuda_batched_trsm_kernel<{ty}><<<blks, 64, 0, stream>>>("
+                    f"gc_cuda_batched_trsm_kernel_{dt_suf}<<<blks, 64, 0, stream>>>("
                     f"{a_ptr}, {b_ptr}, {out_ptr}, batch_n, {n_mat}, {nrhs}, {lo}, {tr_a}, {ud}, ctx->d_linalg_err);"
                 )
             else:
