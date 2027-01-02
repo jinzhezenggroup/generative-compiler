@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 import typing
 
-from . import namespace
+from . import namespace, validation
 from .array import ExactScalar, SymbolicArray
 from .capabilities import FRONTEND_VERSION, SUPPORTED_FUNCTIONS, capabilities
 from .interop import (
@@ -61,4 +61,5 @@ __all__ = [
     "input_array",
     "namespace",
     "trace",
+    "validation",
 ]

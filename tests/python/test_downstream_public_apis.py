@@ -5,14 +5,18 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from generative_compiler.ad import derivative_input, substitute_program
+from generative_compiler.ad import derivative_input, rebuild_node, substitute_program
 from generative_compiler.ad.ad_program import (
     _derivative_input,
     _rebuild,
+    _rebuild_node,
 )
 from generative_compiler.array_api import (
     TRACE_PATCH_LOCK,
     DeferredIntGather,
+)
+from generative_compiler.array_api import (
+    validation as array_validation,
 )
 from generative_compiler.array_api._symbolic_int import _DeferredIntGather
 from generative_compiler.array_api.tracer import _TRACE_PATCH_LOCK
@@ -77,6 +81,7 @@ def test_promoted_public_apis_and_legacy_aliases() -> None:
     assert GraphCaptureMetrics is _GraphMetrics
     assert account_resource_lifetimes is _account
     assert substitute_program is _rebuild
+    assert rebuild_node is _rebuild_node
     assert tensor_substitute_program is substitute_program
     assert derivative_input is _derivative_input
     assert tensor_derivative_input is derivative_input
@@ -114,12 +119,17 @@ def test_account_resource_lifetimes_and_ad_helpers() -> None:
     assert not dx.spec.differentiable
 
     prog = Program({"y": add(x, x)})
+    rebuilt_nd = rebuild_node(prog.outputs["y"], (dx, dx))
+    assert not rebuilt_nd.spec.differentiable
     rebuilt = substitute_program(prog, {x: dx})
     assert not rebuilt.outputs["y"].spec.differentiable
     inferred = infer_node_spec(
         "add", (dx, dx), {"coefficients": ((1, 1), (1, 1))}, dx.spec
     )
     assert inferred.indices == dx.spec.indices
+    assert len(array_validation.generic_indices((2, 3))) == 2
+    assert array_validation.validate_reshape_shape((-1, 3), 6) == (2, 3)
+    assert array_validation.validate_axis(-1, 3, "test") == 2
 
 
 def _build_outer_chain(

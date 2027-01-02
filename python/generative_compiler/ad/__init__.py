@@ -17,6 +17,7 @@ from .ad_program import (
     derivative_input,
     hessian_program,
     linearize,
+    rebuild_node,
     substitute_program,
     transpose_program,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "derivative_input",
     "hessian_program",
     "linearize",
+    "rebuild_node",
     "rematerialize_long_lived_dynamic_steps",
     "substitute_program",
     "transpose_program",

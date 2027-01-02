@@ -2064,7 +2064,7 @@ def _descendants_of(program: Program, roots: typing.Any) -> set[Node]:
     return reachable
 
 
-def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
+def rebuild_node(node: Node, inputs: typing.Any) -> Node:
     """Recreate one primal primitive through its public constructor."""
     if node.op == "add":
         return add(
@@ -2318,6 +2318,10 @@ def _rebuild_node(node: Node, inputs: typing.Any) -> Node:
     if node.op == "broadcast":
         return broadcast(inputs[0], node.spec.indices, node.attrs["axes"])
     raise ValueError(f"cannot rebuild primitive: {node.op}")
+
+
+# Backwards-compatible alias for legacy callers importing ``_rebuild_node``.
+_rebuild_node = rebuild_node
 
 
 def substitute_program(

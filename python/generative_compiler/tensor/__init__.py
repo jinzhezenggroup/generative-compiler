@@ -22,6 +22,7 @@ from .ad_program import (
     derivative_input,
     hessian_program,
     linearize,
+    rebuild_node,
     substitute_program,
     transpose_program,
 )
@@ -1140,6 +1141,7 @@ __all__ = [
     "ragged_axis_from_segment_sizes",
     "real_part",
     "reassociate_einsums",
+    "rebuild_node",
     "recognize_special_derivatives",
     "reduce_sum",
     "register_external_call_interpreter",
