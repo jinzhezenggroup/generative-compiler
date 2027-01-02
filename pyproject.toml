@@ -47,7 +47,9 @@ cuda = [
   "nvidia-cuda-runtime-cu12>=12.9.79; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 dev = [
+  "actionlint-py>=1.7.12",
   "array-api-compat>=1.11.0",
+  "deptry>=0.24.0",
   "hypothesis>=6.100",
   "numpy>=1.26",
   "pyright>=1.1.380",
@@ -58,6 +60,8 @@ dev = [
   "sccache>=0.16.0",
   "scipy>=1.10",
   "ty>=1.5.0",
+  "vulture>=2.14",
+  "zizmor>=1.30.0",
 ]
 docs = [
   "numpy>=1.26",
@@ -276,3 +280,35 @@ include = ["python", "tests", "tools", "docs", "benchmarks"]
 [tool.ty.terminal]
 error-on-warning = true
 output-format = "github"
+
+[tool.deptry]
+known_first_party = ["generative_compiler"]
+
+[tool.deptry.per_rule_ignores]
+# Optional Python 3.10 fallback guarded by explicit ImportError message.
+DEP001 = ["tomli"]
+DEP003 = ["tomli"]
+# CLI tools, test/docs tooling, native CUDA runtime wheels, and optional extras
+# not imported unconditionally by core package modules.
+DEP002 = [
+  "actionlint-py",
+  "array-api-compat",
+  "deptry",
+  "hypothesis",
+  "nvidia-cublas-cu12",
+  "nvidia-cuda-runtime-cu12",
+  "nvidia-cusolver-cu12",
+  "pydata-sphinx-theme",
+  "pyright",
+  "pytest",
+  "pytest-cov",
+  "pytest-xdist",
+  "ruff",
+  "sccache",
+  "scipy",
+  "sphinx",
+  "ty",
+  "typing-extensions",
+  "vulture",
+  "zizmor",
+]
