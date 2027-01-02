@@ -285,7 +285,7 @@ int {prefix}jit_prepare(void* ptr, const std::int64_t* sym_extents, int n_syms) 
   const std::int64_t* syms =
       (sym_extents != nullptr) ? sym_extents : ((n_syms == 0) ? &dummy : nullptr);
   int rc = {prefix}cuda_prepare(h->ctx, syms, n_syms);
-  if (rc != 0 || h->ctx->dynamic_arena != prev_arena) {{
+  if ((rc != 0 && rc != -7 && rc != -8) || h->ctx->dynamic_arena != prev_arena) {{
     h->invalidate_graphs();
   }}
   h->last_error = rc;
@@ -312,7 +312,7 @@ int {prefix}jit_prepare_budgeted(
     h->variant_id = variant_id;
     h->shape_bucket_hash = shape_bucket_hash;
   }}
-  if ((rc != 0 && rc != -1 && rc != -2 && rc != -5 && rc != -6) ||
+  if ((rc != 0 && rc != -1 && rc != -2 && rc != -5 && rc != -6 && rc != -7 && rc != -8) ||
       h->ctx->dynamic_arena != prev_arena) {{
     h->invalidate_graphs();
   }}
@@ -324,16 +324,56 @@ void {prefix}jit_release_workspace(void* ptr) {{
   auto* h = static_cast<{prefix}JitHandle*>(ptr);
   if (!h || !h->ctx) return;
   h->invalidate_graphs();
-  if (h->ctx->dynamic_arena) {{
+  if (h->ctx->dynamic_arena && !h->ctx->dynamic_arena_external) {{
     cudaFree(h->ctx->dynamic_arena);
-    h->ctx->dynamic_arena = nullptr;
   }}
+  h->ctx->dynamic_arena = nullptr;
+  h->ctx->dynamic_arena_external = false;
   h->ctx->dynamic_capacity = 0;
   h->ctx->dynamic_workspace_bytes = 0;
   h->ctx->prepared = false;
   h->ctx->dyn_offsets_synced = false;
   h->ctx->chunk_prepared_extent = -1;
   h->ctx->host_chunk_offsets.clear();
+}}
+
+int {prefix}jit_set_external_dynamic_arena(
+    void* ptr, void* ext_arena, std::size_t capacity_bytes) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  if (!h || !h->ctx) return -1;
+  auto* ctx = h->ctx;
+  auto* next_ptr = static_cast<uint8_t*>(ext_arena);
+  if (next_ptr == nullptr) {{
+    if (ctx->dynamic_arena && !ctx->dynamic_arena_external) {{
+      cudaFree(ctx->dynamic_arena);
+    }}
+    ctx->dynamic_arena = nullptr;
+    ctx->dynamic_arena_external = false;
+    ctx->dynamic_capacity = 0;
+    ctx->dynamic_workspace_bytes = 0;
+    ctx->prepared = false;
+    ctx->dyn_offsets_synced = false;
+    h->invalidate_graphs();
+    return 0;
+  }}
+  if (!ctx->dynamic_arena_external && ctx->dynamic_arena) {{
+    cudaFree(ctx->dynamic_arena);
+  }}
+  const bool changed = (!ctx->dynamic_arena_external || ctx->dynamic_arena != next_ptr);
+  ctx->dynamic_arena = next_ptr;
+  ctx->dynamic_capacity = capacity_bytes;
+  ctx->dynamic_arena_external = true;
+  if (changed) {{
+    ctx->prepared = false;
+    ctx->dyn_offsets_synced = false;
+    h->invalidate_graphs();
+  }}
+  return 0;
+}}
+
+std::size_t {prefix}jit_last_prepare_peak_bytes(void* ptr) {{
+  auto* h = static_cast<{prefix}JitHandle*>(ptr);
+  return (h && h->ctx) ? h->ctx->last_prepare_peak_bytes : 0u;
 }}
 
 std::size_t {prefix}jit_dynamic_workspace_bytes(void* ptr) {{

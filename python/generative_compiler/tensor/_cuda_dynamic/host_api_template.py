@@ -346,6 +346,7 @@ struct {prefix}CudaContext {{
   uint8_t* mlp_wt_arena = nullptr;
   uint8_t* csr_spline_arena = nullptr;
   uint8_t* dynamic_arena = nullptr;
+  bool dynamic_arena_external = false;
   size_t dynamic_capacity = 0;
   size_t dynamic_workspace_bytes = 0;
   size_t last_prepare_peak_bytes = 0;
@@ -365,6 +366,8 @@ struct {prefix}CudaContext {{
   size_t auto_csr_offset = 0;
   size_t auto_csr_blk_offset = 0;
 {tcsr_ctx_fields}  size_t chunk_offsets_arena_off = 0;
+  size_t* chunk_offsets_dev = nullptr;
+  size_t chunk_offsets_capacity = 0;
   int64_t chunk_prepared_extent = -1;
   std::vector<size_t> host_chunk_offsets;
   size_t band_staging_offset = 0;
@@ -445,9 +448,10 @@ static {prefix}CudaContext* {prefix}cuda_create() {{
 static void {prefix}cuda_destroy({prefix}CudaContext* ctx) {{
   if (!ctx) return;
 {dag_destroy_code}{conv_gemm_destroy_code}{cusolver_destroy_code}  if (ctx->band_offsets_dev) cudaFree(ctx->band_offsets_dev);
+  if (ctx->chunk_offsets_dev) cudaFree(ctx->chunk_offsets_dev);
   if (ctx->d_linalg_err) cudaFree(ctx->d_linalg_err);
   if (ctx->d_dyn_offsets) cudaFree(ctx->d_dyn_offsets);
-  if (ctx->dynamic_arena) cudaFree(ctx->dynamic_arena);
+  if (ctx->dynamic_arena && !ctx->dynamic_arena_external) cudaFree(ctx->dynamic_arena);
   if (ctx->csr_spline_arena) cudaFree(ctx->csr_spline_arena);
   if (ctx->mlp_wt_arena) cudaFree(ctx->mlp_wt_arena);
   if (ctx->fp16_weights_arena) cudaFree(ctx->fp16_weights_arena);
@@ -584,8 +588,24 @@ static int {prefix}cuda_prepare(
     ctx->last_prepare_cuda_err = cudaSuccess;
     return -6;
   }}
-  const bool must_shrink = (enforce_budget && ctx->dynamic_capacity > max_workspace_bytes);
-  const bool need_realloc = (peak > ctx->dynamic_capacity || must_shrink);
+  if (ctx->dynamic_arena_external) {{
+    if (next_band_staging_offset > 0ULL) {{
+      // Receiver-band staging persists offset metadata inside dynamic_arena;
+      // signal caller to detach external arena and use an owned buffer.
+      ctx->last_prepare_peak_bytes = peak;
+      ctx->last_prepare_alloc_bytes = 0;
+      ctx->last_prepare_cuda_err = cudaSuccess;
+      return -8;
+    }}
+    if (peak > ctx->dynamic_capacity) {{
+      ctx->last_prepare_peak_bytes = peak;
+      ctx->last_prepare_alloc_bytes = 0;
+      ctx->last_prepare_cuda_err = cudaSuccess;
+      return -7;
+    }}
+  }}
+  const bool must_shrink = (!ctx->dynamic_arena_external && enforce_budget && ctx->dynamic_capacity > max_workspace_bytes);
+  const bool need_realloc = (!ctx->dynamic_arena_external && (peak > ctx->dynamic_capacity || must_shrink));
   size_t alloc_bytes = 0;
   if (need_realloc && peak > 0) {{
     const size_t extra = (peak >> 3) + 4096ULL;

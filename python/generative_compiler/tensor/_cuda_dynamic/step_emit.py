@@ -6545,7 +6545,11 @@ __global__ void __launch_bounds__(256) {kname_e}(
                     _pref_coords_64.append(f"p_c64_{_pax}")
 
             if _trailing_sym_2d_t == 1:
-                # Trailing symbolic axis `(*P, S)`: 1D thread index along `S`.
+                # Trailing symbolic axis `(*P, S)` (plus any trailing unit axes):
+                # 1D thread index along `S` with constant 0 coords for trailing 1s.
+                _n_tail_ones = max(0, len(_sh_g) - len(_pref_sh) - 1)
+                _ts_coords_64 = (*_pref_coords_64, "e_idx", *("0LL",) * _n_tail_ones)
+                _ts_coords_32 = (*_pref_coords_32, "ue_idx", *("0u",) * _n_tail_ones)
                 pre_ts64, val_ts64 = _emit_step_compute_stmt(
                     i,
                     "idx",
@@ -6564,7 +6568,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
                     fp16_dyn_steps=frozenset(fp16_dyn_steps),
                     lowp_is_bf16=use_bf16_gemm,
                     force_i32=False,
-                    coords_hint=(_sh_g, (*_pref_coords_64, "e_idx")),
+                    coords_hint=(_sh_g, _ts_coords_64),
                     transposed_ns_slots=transposed_ns_slots,
                 )
                 out_store_ts64 = _format_gen_store(val_ts64)
@@ -6587,7 +6591,7 @@ __global__ void __launch_bounds__(256) {kname_e}(
                         fp16_dyn_steps=frozenset(fp16_dyn_steps),
                         lowp_is_bf16=use_bf16_gemm,
                         force_i32=True,
-                        coords_hint=(_sh_g, (*_pref_coords_32, "ue_idx")),
+                        coords_hint=(_sh_g, _ts_coords_32),
                         transposed_ns_slots=transposed_ns_slots,
                     )
                     out_store_ts32 = _format_gen_store(val_ts32)

@@ -747,6 +747,12 @@ class CompiledDynamicProgram:
         self._cpu_raw_out_slots: typing.Any = None
         self._cpu_raw_out_ptrs: typing.Any = None
         self._cpu_raw_out_bytes: typing.Any = None
+        self._bound_ext_arena: tuple[int, int] | None = None
+        self._external_arena_supported: bool = (
+            backend == "cuda" and self._variant_runtimes is None
+        )
+        self._fn_set_external_dynamic_arena: typing.Any = None
+        self._fn_last_prepare_peak_bytes: typing.Any = None
 
         if self._variant_runtimes is not None:
             self.variants_available: tuple[str, ...] = tuple(
@@ -869,6 +875,24 @@ class CompiledDynamicProgram:
                 if self._fn_capacity_bytes is not None:
                     self._fn_capacity_bytes.argtypes = [ctypes.c_void_p]
                     self._fn_capacity_bytes.restype = ctypes.c_size_t
+                self._fn_set_external_dynamic_arena = getattr(
+                    lib, f"{p}jit_set_external_dynamic_arena", None
+                )
+                if self._fn_set_external_dynamic_arena is not None:
+                    self._fn_set_external_dynamic_arena.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                    ]
+                    self._fn_set_external_dynamic_arena.restype = ctypes.c_int
+                self._fn_last_prepare_peak_bytes = getattr(
+                    lib, f"{p}jit_last_prepare_peak_bytes", None
+                )
+                if self._fn_last_prepare_peak_bytes is not None:
+                    self._fn_last_prepare_peak_bytes.argtypes = [ctypes.c_void_p]
+                    self._fn_last_prepare_peak_bytes.restype = ctypes.c_size_t
+                if self._fn_set_external_dynamic_arena is None:
+                    self._external_arena_supported = False
                 self._fn_graph_hits = getattr(lib, f"{p}jit_graph_cache_hits", None)
                 if self._fn_graph_hits is not None:
                     self._fn_graph_hits.argtypes = [ctypes.c_void_p]
@@ -1059,7 +1083,7 @@ class CompiledDynamicProgram:
         *,
         workspace_budget_bytes: int | None = None,
         prefer_baseline: bool = False,
-    ) -> None:
+    ) -> int:
         if (
             self._variant_runtimes is None
             and self._selector is None
@@ -1067,7 +1091,7 @@ class CompiledDynamicProgram:
             and self._last_syms == sym_values
             and all(type(v) is int for v in sym_values)
         ):
-            return
+            return 0
         norm_ext = _normalize_bound_extents(self.symbol_order, sym_values)
         sym_values = tuple(norm_ext[s] for s in self.symbol_order)
         validated_budget = _validate_budget(workspace_budget_bytes)
@@ -1142,7 +1166,7 @@ class CompiledDynamicProgram:
                     actual_workspace_bytes=rt.actual_workspace_bytes,
                     actual_capacity_bytes=rt.actual_capacity_bytes,
                 )
-            return
+            return 0
 
         eff_budget = (
             self.default_workspace_budget_bytes
@@ -1173,7 +1197,7 @@ class CompiledDynamicProgram:
                     actual_workspace_bytes=self.actual_workspace_bytes,
                     actual_capacity_bytes=self.actual_capacity_bytes,
                 )
-                return
+                return 0
             max_ws = (
                 0
                 if state.workspace_budget_bytes is None
@@ -1199,6 +1223,9 @@ class CompiledDynamicProgram:
             else:
                 rc = self._fn_prepare(self._ctx, arg_ptr, len(sym_values))
             if rc != 0:
+                if rc in (-7, -8):
+                    self._last_syms = prev_syms
+                    return rc
                 if rc in (-1, -2, -5, -6):
                     self._last_syms = prev_syms
                 else:
@@ -1214,10 +1241,10 @@ class CompiledDynamicProgram:
                 actual_workspace_bytes=self.actual_workspace_bytes,
                 actual_capacity_bytes=self.actual_capacity_bytes,
             )
-            return
+            return 0
 
         if self._last_syms == sym_values:
-            return
+            return 0
         # Invalidate cached symbols before calling prepare so an OOM failure
         # cannot leave stale _last_syms after native arena deallocation.
         self._last_syms = None
@@ -1238,10 +1265,13 @@ class CompiledDynamicProgram:
                 dummy64 = ctypes.c_int64(0)
                 rc = self._fn_prepare(self._ctx, ctypes.byref(dummy64), 0)
         if rc != 0:
+            if rc in (-7, -8):
+                return rc
             raise RuntimeError(
                 f"Native {self.backend} prepare failed for symbols {sym_values} (rc={rc})"
             )
         self._last_syms = sym_values
+        return 0
 
     def infer_sym_extents(
         self,
@@ -1306,6 +1336,24 @@ class CompiledDynamicProgram:
             return tuple(dims)
         return self.output_specs[name][0]
 
+    def _bind_external_arena(self, ptr: int, cap: int) -> None:
+        """Bind or detach an externally managed CUDA dynamic workspace arena."""
+        if (
+            self._ctx is None
+            or self._fn_set_external_dynamic_arena is None
+            or self._bound_ext_arena == (ptr, cap)
+        ):
+            return
+        rc = self._fn_set_external_dynamic_arena(
+            self._ctx, ctypes.c_void_p(ptr), int(cap)
+        )
+        if rc != 0:
+            raise RuntimeError(f"Failed to bind external CUDA dynamic arena (rc={rc})")
+        self._bound_ext_arena = (ptr, cap) if ptr != 0 else None
+        self._last_syms = None
+        if self._selector is not None:
+            self._selector.clear_prepared_state()
+
     def run_raw_ptrs(
         self,
         inputs: Mapping[str, tuple[int, int, bool]],
@@ -1316,16 +1364,57 @@ class CompiledDynamicProgram:
         sync: bool = True,
         workspace_budget_bytes: int | None = None,
         prefer_baseline: bool = False,
+        shared_workspace: typing.Any = None,
     ) -> None:
         """Execute natively using raw ``(data_ptr, nbytes, is_device_ptr)`` tuples."""
         with self._lock:
             if self._closed or (self._variant_runtimes is None and self._ctx is None):
                 raise RuntimeError("CompiledDynamicProgram has been closed")
-            self._ensure_prepared(
-                sym_extents,
-                workspace_budget_bytes=workspace_budget_bytes,
-                prefer_baseline=prefer_baseline,
-            )
+            if (
+                shared_workspace is not None
+                and self._external_arena_supported
+                and self._fn_set_external_dynamic_arena is not None
+            ):
+                ptr, cap = shared_workspace.current()
+                self._bind_external_arena(ptr, cap)
+                rc_prep = self._ensure_prepared(
+                    sym_extents,
+                    workspace_budget_bytes=workspace_budget_bytes,
+                    prefer_baseline=prefer_baseline,
+                )
+                if rc_prep == -7:
+                    need_bytes = (
+                        int(self._fn_last_prepare_peak_bytes(self._ctx))
+                        if self._fn_last_prepare_peak_bytes is not None
+                        else max(cap * 2, 1024 * 1024)
+                    )
+                    ptr, cap = shared_workspace.ensure(need_bytes)
+                    self._bind_external_arena(ptr, cap)
+                    rc_prep = self._ensure_prepared(
+                        sym_extents,
+                        workspace_budget_bytes=workspace_budget_bytes,
+                        prefer_baseline=prefer_baseline,
+                    )
+                if rc_prep == -8:
+                    # Bundle requires persistent band-staging offsets in dynamic_arena;
+                    # detach from the shared arena and fall back to an owned allocation.
+                    self._external_arena_supported = False
+                    self._bind_external_arena(0, 0)
+                    rc_prep = self._ensure_prepared(
+                        sym_extents,
+                        workspace_budget_bytes=workspace_budget_bytes,
+                        prefer_baseline=prefer_baseline,
+                    )
+                if rc_prep not in (0, None):
+                    raise RuntimeError(
+                        f"Native {self.backend} shared-arena prepare failed for symbols {sym_extents} (rc={rc_prep})"
+                    )
+            else:
+                self._ensure_prepared(
+                    sym_extents,
+                    workspace_budget_bytes=workspace_budget_bytes,
+                    prefer_baseline=prefer_baseline,
+                )
             if self._variant_runtimes is not None:
                 rt = self._variant_runtimes[self.selected_variant]
                 rt.run_raw_ptrs(inputs, outputs, stream=stream, sync=sync)

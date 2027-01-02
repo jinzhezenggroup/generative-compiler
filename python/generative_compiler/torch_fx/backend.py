@@ -266,6 +266,12 @@ class CoreAtenFxLowerer:
         if name == "aten.sym_size.int":
             return int(args[0].shape[int(args[1])])
 
+        if name == "aten.sym_numel.default":
+            prod = 1
+            for d in args[0].shape:
+                prod *= int(d)
+            return prod
+
         # --- Alias / clone / dtype cast ---
         if name in (
             "aten.alias.default",
@@ -306,6 +312,41 @@ class CoreAtenFxLowerer:
             shape = tuple(int(d) for d in args[0])
             dt = _torch_dtype_to_str(kwargs.get("dtype"), self.default_float_dtype)
             return self._anchor_shape(shape, 0.0, dt)
+
+        if name in ("aten.zeros.default", "aten.ones.default"):
+            shape = tuple(int(d) for d in args[0])
+            fill_val = 0.0 if name == "aten.zeros.default" else 1.0
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), self.default_float_dtype)
+            return self._anchor_shape(shape, fill_val, dt)
+
+        if name in ("aten.zeros_like.default", "aten.ones_like.default"):
+            ref = _ensure_sym(tr, args[0]) if _is_sym(args[0]) else args[0]
+            fill_val = 0.0 if name == "aten.zeros_like.default" else 1.0
+            ref_dt = (
+                str(ref.dtype) if hasattr(ref, "dtype") else self.default_float_dtype
+            )
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), ref_dt)
+            if dt == "int64":
+                dt = self.default_float_dtype
+            return self._anchor_shape(tuple(ref.shape), fill_val, dt)
+
+        if name in (
+            "aten.new_zeros.default",
+            "aten.new_ones.default",
+            "aten.new_full.default",
+            "aten.new_empty.default",
+        ):
+            ref = _ensure_sym(tr, args[0]) if _is_sym(args[0]) else args[0]
+            shape = tuple(int(d) for d in args[1])
+            if name == "aten.new_full.default":
+                fill_val = args[2]
+            else:
+                fill_val = 1.0 if name == "aten.new_ones.default" else 0.0
+            ref_dt = (
+                str(ref.dtype) if hasattr(ref, "dtype") else self.default_float_dtype
+            )
+            dt = _torch_dtype_to_str(kwargs.get("dtype"), ref_dt)
+            return self._anchor_shape(shape, fill_val, dt)
 
         if name == "aten.full.default":
             shape = tuple(int(d) for d in args[0])
@@ -421,6 +462,26 @@ class CoreAtenFxLowerer:
                 return args[0] / args[1]
             a, b = self._promote_bin(args[0], args[1])
             return a / b
+
+        if name == "aten.rsub.Scalar":
+            alpha = kwargs.get("alpha", 1)
+            a, b = self._promote_bin(args[1], args[0])
+            if alpha != 1:
+                b = b * alpha
+            return a - b
+
+        if name == "aten.sigmoid_backward.default":
+            g, y = self._promote_bin(args[0], args[1])
+            return g * y * (1.0 - y)
+
+        if name == "aten.tanh_backward.default":
+            g, y = self._promote_bin(args[0], args[1])
+            return g * (1.0 - y * y)
+
+        if name == "aten.silu_backward.default":
+            g, x = self._promote_bin(args[0], args[1])
+            s = 0.5 * (1.0 + tr.tanh(0.5 * x))
+            return g * s * (1.0 + x * (1.0 - s))
 
         if name == "aten.neg.default":
             return -_ensure_sym(tr, args[0])
@@ -577,6 +638,18 @@ class CoreAtenFxLowerer:
             a, b = self._promote_bin(args[0], args[1])
             return tr.remainder(a, b)
 
+        if name == "aten.clamp.Tensor":
+            x = _ensure_sym(tr, args[0])
+            lo = args[1] if len(args) > 1 else None
+            hi = args[2] if len(args) > 2 else None
+            if lo is not None:
+                x, lo_s = self._promote_bin(x, lo)
+                x = tr.maximum(x, lo_s)
+            if hi is not None:
+                x, hi_s = self._promote_bin(x, hi)
+                x = tr.minimum(x, hi_s)
+            return x
+
         if name == "aten.clamp.default":
             x = _ensure_sym(tr, args[0])
             lo = args[1] if len(args) > 1 else kwargs.get("min")
@@ -666,11 +739,21 @@ class CoreAtenFxLowerer:
         if name in ("aten.bitwise_not.default", "aten.logical_not.default"):
             return tr.logical_not(_ensure_sym(tr, args[0]))
 
-        if name in ("aten.bitwise_and.Tensor", "aten.logical_and.default"):
+        if name in (
+            "aten.bitwise_and.Tensor",
+            "aten.logical_and.default",
+            "aten.logical_and_.default",
+        ):
             return tr.logical_and(
                 _ensure_sym(tr, args[0], dtype="bool"),
                 _ensure_sym(tr, args[1], dtype="bool"),
             )
+
+        if name in ("aten.masked_fill.Scalar", "aten.masked_fill_.Scalar"):
+            x = _ensure_sym(tr, args[0])
+            mask = _ensure_sym(tr, args[1], dtype="bool")
+            val = _ensure_sym(tr, args[2], dtype=x.dtype)
+            return tr.where(mask, val, x)
 
         if name in ("aten.bitwise_or.Tensor", "aten.logical_or.default"):
             return tr.logical_or(
@@ -687,6 +770,14 @@ class CoreAtenFxLowerer:
             return tr.where(cond, args[1], args[2])
 
         # --- Reductions ---
+        if name == "aten.sum.default":
+            x = _ensure_sym(tr, args[0])
+            out = tr.sum(x, axis=None, keepdims=False)
+            dt_kw = kwargs.get("dtype")
+            if dt_kw is not None:
+                out = self._cast_sym(out, _torch_dtype_to_str(dt_kw, x.dtype))
+            return out
+
         if name == "aten.sum.dim_IntList":
             x = _ensure_sym(tr, args[0])
             dims = args[1] if len(args) > 1 else None
@@ -720,7 +811,11 @@ class CoreAtenFxLowerer:
             return prod + b_sym
 
         # --- Shape / layout ops ---
-        if name in ("aten.view.default", "aten.reshape.default"):
+        if name in (
+            "aten.view.default",
+            "aten.reshape.default",
+            "aten._unsafe_view.default",
+        ):
             if isinstance(args[0], tuple) and args[0][0] == "_int_stack":
                 return args[0]
             if id(args[0]) in self._const_int_vals:
@@ -958,6 +1053,65 @@ class CoreAtenFxLowerer:
                     cur = tr.concat(parts, axis=ax)
             return cur
 
+        if name == "aten.unbind.int":
+            x = _ensure_sym(tr, args[0])
+            ax = _normalize_axis(int(args[1]) if len(args) > 1 else 0, x.ndim)
+            parts = []
+            for idx_u in range(x.shape[ax]):
+                sl_u: list[typing.Any] = [slice(None)] * x.ndim
+                sl_u[ax] = idx_u
+                parts.append(x[tuple(sl_u)])
+            return tuple(parts)
+
+        if name == "aten.slice_backward.default":
+            g = _ensure_sym(tr, args[0])
+            sizes = tuple(int(d) for d in args[1])
+            dim = _normalize_axis(int(args[2]), len(sizes))
+            full_len = sizes[dim]
+            start = int(args[3]) if args[3] is not None else 0
+            end = int(args[4]) if args[4] is not None else full_len
+            step = int(args[5]) if len(args) > 5 and args[5] is not None else 1
+            if step != 1:
+                raise NotImplementedError(f"slice_backward step={step} unsupported")
+            if start < 0:
+                start = max(0, full_len + start)
+            start = min(start, full_len)
+            if end < 0:
+                end = max(0, full_len + end)
+            end = min(end, full_len)
+            parts = []
+            if start > 0:
+                s_l = list(sizes)
+                s_l[dim] = start
+                parts.append(self._anchor_shape(tuple(s_l), 0.0, g.dtype))
+            parts.append(g)
+            if end < full_len:
+                s_r = list(sizes)
+                s_r[dim] = full_len - end
+                parts.append(self._anchor_shape(tuple(s_r), 0.0, g.dtype))
+            return parts[0] if len(parts) == 1 else tr.concat(parts, axis=dim)
+
+        if name == "aten.select_backward.default":
+            g = _ensure_sym(tr, args[0])
+            sizes = tuple(int(d) for d in args[1])
+            dim = _normalize_axis(int(args[2]), len(sizes))
+            full_len = sizes[dim]
+            idx_s = int(args[3])
+            if idx_s < 0:
+                idx_s += full_len
+            g_exp = tr.expand_dims(g, axis=dim)
+            parts = []
+            if idx_s > 0:
+                s_l = list(sizes)
+                s_l[dim] = idx_s
+                parts.append(self._anchor_shape(tuple(s_l), 0.0, g.dtype))
+            parts.append(g_exp)
+            if idx_s + 1 < full_len:
+                s_r = list(sizes)
+                s_r[dim] = full_len - (idx_s + 1)
+                parts.append(self._anchor_shape(tuple(s_r), 0.0, g.dtype))
+            return parts[0] if len(parts) == 1 else tr.concat(parts, axis=dim)
+
         if name == "aten.slice_scatter.default":
             dst = _ensure_sym(tr, args[0])
             src = _ensure_sym(tr, args[1], dtype=dst.dtype)
@@ -1060,10 +1214,24 @@ class CoreAtenFxLowerer:
             ):
                 base_idx, exp_shape = raw_idx[1], raw_idx[2]
                 idx_1d = tr.reshape(base_idx, (-1,))
+                if (
+                    dim == 0
+                    and x.shape[1:] == exp_shape[1:]
+                    and idx_1d.shape == (exp_shape[0],)
+                ):
+                    return tr.take(x, idx_1d, axis=0)
                 if dim == 1 and x.ndim == 3 and x.shape[0] == 1 and exp_shape[0] == 1:
                     gathered = tr.take(x[0], idx_1d, axis=0)
                     return tr.reshape(gathered, (1, exp_shape[1], x.shape[2]))
             idx = _ensure_sym(tr, raw_idx, dtype="int64")
+            if (
+                dim == 0
+                and x.ndim == idx.ndim
+                and x.shape[1:] == idx.shape[1:]
+                and all(d == 1 for d in idx.shape[1:])
+            ):
+                idx_1d = tr.reshape(idx, (-1,))
+                return tr.take(x, idx_1d, axis=0)
             if dim == 1 and x.ndim == 3 and x.shape[0] == 1 and idx.shape[0] == 1:
                 idx_1d = tr.reshape(idx[0, :, 0], (-1,))
                 gathered = tr.take(x[0], idx_1d, axis=0)
@@ -2329,6 +2497,14 @@ def _infer_index_target_symbols(
                     target_dim = int(src_nd.spec.shape[ax])
                     if target_dim in prime_to_sym:
                         idx_targets[root_idx.attrs["name"]] = prime_to_sym[target_dim]
+        elif nd.op == "runtime_indexed_max" and len(nd.inputs) >= 3:
+            axes = tuple(int(a) for a in nd.attrs.get("axes", (0,)))
+            for ax, idx_nd in zip(axes, nd.inputs[2:], strict=True):
+                root_idx = _root_input(idx_nd)
+                if root_idx.op == "input":
+                    target_dim = int(nd.spec.shape[ax])
+                    if target_dim in prime_to_sym:
+                        idx_targets[root_idx.attrs["name"]] = prime_to_sym[target_dim]
     return idx_targets
 
 
@@ -2350,6 +2526,7 @@ def _build_native_torch_callable(
     tensor_positions: tuple[int, ...] | None = None,
     sym_arg_positions: dict[int, str] | None = None,
     total_orig_args: int | None = None,
+    shared_workspace: typing.Any = None,
     interpreter_relower_fn: typing.Callable[
         [tuple[typing.Any, ...]], tuple[Program, dict[str, np.ndarray]]
     ]
@@ -2596,6 +2773,13 @@ def _build_native_torch_callable(
             sym_extents=sym_vals,
             stream=stream,
             sync=not all_device_inputs,
+            shared_workspace=(
+                (shared_workspace.set_device(out_dev) or shared_workspace)
+                if shared_workspace is not None
+                and is_cuda_runner
+                and out_dev.type == "cuda"
+                else None
+            ),
         )
         exec_info = {
             "selected_backend": f"native_{runner.backend}",
@@ -2921,7 +3105,7 @@ def _build_native_torch_callable(
             return tuple(outs)
         return outs[0] if len(outs) == 1 else tuple(outs)
 
-    _compiled_any: typing.Any = _compiled
+    _compiled_any = typing.cast("typing.Any", _compiled)
     _compiled_any._generative_compiler_program = opt_prog
     _compiled_any._generative_compiler_fwd_cache = fwd_cache
     _compiled_any._generative_compiler_last_execution = last_execution
@@ -2936,6 +3120,8 @@ def make_torch_compile_backend(
     target: str = "sm_80",
     gemm_precision: str = "fp32",
     cache_dir: str | None = None,
+    allow_external_ops: bool = True,
+    min_cluster_ops: int = 3,
 ) -> typing.Callable[[typing.Any, list[typing.Any]], typing.Callable[..., typing.Any]]:
     """Return a ``torch.compile(model, backend=...)`` callable backed by TensorIR.
 
@@ -2969,6 +3155,44 @@ def make_torch_compile_backend(
         gm: typing.Any, example_inputs: list[typing.Any]
     ) -> typing.Callable[..., typing.Any]:
         torch = _require_torch()
+
+        if allow_external_ops:
+            from .hybrid import (
+                compile_fx_hybrid,
+                has_custom_op_nodes,
+                has_external_ops,
+                is_core_aten_graph,
+            )
+
+            if is_core_aten_graph(gm) and has_external_ops(gm):
+                return compile_fx_hybrid(
+                    gm,
+                    example_inputs,
+                    default_float_dtype=default_float_dtype,
+                    execution=execution,
+                    enable_autograd=enable_autograd,
+                    target=target,
+                    gemm_precision=gemm_precision,
+                    cache_dir=cache_dir,
+                    min_cluster_ops=min_cluster_ops,
+                )
+            if has_custom_op_nodes(gm):
+                from torch.fx.experimental.proxy_tensor import make_fx
+
+                aten_gm = make_fx(
+                    gm, tracing_mode="symbolic", _allow_non_fake_inputs=True
+                )(*example_inputs)
+                return compile_fx_hybrid(
+                    aten_gm,
+                    example_inputs,
+                    default_float_dtype=default_float_dtype,
+                    execution=execution,
+                    enable_autograd=enable_autograd,
+                    target=target,
+                    gemm_precision=gemm_precision,
+                    cache_dir=cache_dir,
+                    min_cluster_ops=min_cluster_ops,
+                )
 
         # Issue #31: Separate scalar SymInt/int shape inputs from tensor buffers while
         # preserving original argument order, and map symbolic tensor dimensions onto
@@ -3263,6 +3487,8 @@ _SUPPORTED_TORCH_COMPILE_OPTIONS = frozenset(
         "target",
         "gemm_precision",
         "cache_dir",
+        "allow_external_ops",
+        "min_cluster_ops",
     }
 )
 
@@ -3298,6 +3524,8 @@ def torch_compile_backend(
     target = "sm_80"
     gemm_precision = "fp32"
     cache_dir: str | None = None
+    allow_external_ops = True
+    min_cluster_ops = 3
     if options is not None:
         unknown = sorted(set(options) - _SUPPORTED_TORCH_COMPILE_OPTIONS)
         if unknown:
@@ -3322,6 +3550,10 @@ def torch_compile_backend(
             gemm_precision = str(options["gemm_precision"])
         if "cache_dir" in options and options["cache_dir"] is not None:
             cache_dir = str(options["cache_dir"])
+        if "allow_external_ops" in options:
+            allow_external_ops = bool(options["allow_external_ops"])
+        if "min_cluster_ops" in options:
+            min_cluster_ops = int(options["min_cluster_ops"])
     return make_torch_compile_backend(
         default_float_dtype=default_float_dtype,
         execution=execution,
@@ -3329,4 +3561,6 @@ def torch_compile_backend(
         target=target,
         gemm_precision=gemm_precision,
         cache_dir=cache_dir,
+        allow_external_ops=allow_external_ops,
+        min_cluster_ops=min_cluster_ops,
     )(gm, example_inputs)
