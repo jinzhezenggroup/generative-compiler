@@ -25,6 +25,13 @@ from .backend import (
     make_torch_compile_backend,
     torch_compile_backend,
 )
+from .hybrid import (
+    ClusterReport,
+    HybridCompiledGraph,
+    HybridCompileSummary,
+    compile_fx_hybrid,
+    has_external_ops,
+)
 
 if typing.TYPE_CHECKING:
     from .mlip_export import (
@@ -45,15 +52,20 @@ def __getattr__(name: str) -> typing.Any:
 
 
 __all__ = [
+    "ClusterReport",
     "CoreAtenFxLowerer",
+    "HybridCompileSummary",
+    "HybridCompiledGraph",
     "accumulate_directional_training_gradients",
     "build_batched_directional_training_program",
     "build_ef_training_program",
     "build_efh_training_program",
     "build_energy_force_program",
     "build_hvp_program",
+    "compile_fx_hybrid",
     "enable_differentiable_inputs",
     "get_last_torch_compile_execution",
+    "has_external_ops",
     "lower_fx_to_tensor_ir",
     "make_torch_compile_backend",
     "torch_compile_backend",

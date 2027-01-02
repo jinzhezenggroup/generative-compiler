@@ -894,7 +894,7 @@ def run_dag_coalesce_and_chunk(ctx: DagChunkEmitContext) -> DagChunkEmitResult:
                     + f"      const int64_t _s_len = (_orig_S - _s0 < {seg_cs}LL) ? (_orig_S - _s0) : {seg_cs}LL;\n"
                     + f"      ctx->sym_extents[{chunk_sym_id}] = _s_len;\n"
                     + f"      std::memcpy(ctx->dyn_offsets, ctx->host_chunk_offsets.data() + {row_idx_expr} * {prefix}kNumDynSlots, sizeof(_saved_offs));\n"
-                    + f"      ctx->d_dyn_offsets = reinterpret_cast<size_t*>(ctx->dynamic_arena + ctx->chunk_offsets_arena_off) + {row_idx_expr} * {prefix}kNumDynSlots;\n"
+                    + f"      ctx->d_dyn_offsets = ctx->chunk_offsets_dev + {row_idx_expr} * {prefix}kNumDynSlots;\n"
                     + "\n".join(chunk_lines)
                     + "\n    }\n"
                     + f"    ctx->sym_extents[{chunk_sym_id}] = _orig_S;\n"

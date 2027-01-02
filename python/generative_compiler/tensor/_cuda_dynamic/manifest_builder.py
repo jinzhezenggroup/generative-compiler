@@ -454,16 +454,6 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
     if (_n_slots > 0 && _n_chunks > std::numeric_limits<size_t>::max() / _n_slots) return -5;
     const size_t _n_entries = _n_chunks * _n_slots;
     if (_n_entries > (std::numeric_limits<size_t>::max() - 255ULL) / sizeof(size_t)) return -5;
-    const size_t _c_bytes = (_n_entries * sizeof(size_t) + 255ULL) & ~255ULL;
-    if (peak > std::numeric_limits<size_t>::max() - 255ULL) return -5;
-    const size_t _c_off = (peak + 255ULL) & ~255ULL;
-    if (_c_bytes > std::numeric_limits<size_t>::max() - _c_off) return -5;
-    if (enforce_budget && _c_off + _c_bytes > max_workspace_bytes) {{
-      ctx->last_prepare_peak_bytes = _c_off + _c_bytes;
-      ctx->last_prepare_alloc_bytes = 0;
-      ctx->last_prepare_cuda_err = cudaSuccess;
-      return -6;
-    }}
     next_host_chunk_offsets.resize(_n_entries);
     for (size_t _c = 0; _c < _n_chunks; ++_c) {{
       const size_t _s0 = _c * static_cast<size_t>({chunk_size}ULL);
@@ -473,15 +463,31 @@ __global__ void {prefix}zero_static_batch(uint8_t* __restrict__ static_arena) {{
         next_host_chunk_offsets[_c * _n_slots + static_cast<size_t>(_sl)] = next_offs[_sl] + _shift;
       }}
     }}
-    next_chunk_offsets_arena_off = _c_off;
-    peak = _c_off + _c_bytes;
+    next_chunk_offsets_arena_off = 0ULL;
   }} else {{
     next_host_chunk_offsets.clear();
     next_chunk_offsets_arena_off = 0ULL;
   }}"""
-        chunk_upload_code = f"""  if (!ctx->host_chunk_offsets.empty() && (offs_changed || ctx->chunk_prepared_extent != next_extents[{chunk_sym_id}])) {{
-    cudaError_t _cu_err = cudaMemcpy(ctx->dynamic_arena + ctx->chunk_offsets_arena_off, ctx->host_chunk_offsets.data(),
-                   ctx->host_chunk_offsets.size() * sizeof(size_t), cudaMemcpyHostToDevice);
+        chunk_upload_code = f"""  if (!ctx->host_chunk_offsets.empty() && (offs_changed || ctx->chunk_prepared_extent != next_extents[{chunk_sym_id}] || ctx->chunk_offsets_dev == nullptr)) {{
+    const size_t _cu_bytes = ctx->host_chunk_offsets.size() * sizeof(size_t);
+    if (_cu_bytes > ctx->chunk_offsets_capacity || ctx->chunk_offsets_dev == nullptr) {{
+      if (ctx->chunk_offsets_dev) {{
+        cudaFree(ctx->chunk_offsets_dev);
+        ctx->chunk_offsets_dev = nullptr;
+        ctx->chunk_offsets_capacity = 0;
+      }}
+      cudaError_t _cm_err = cudaMalloc(&ctx->chunk_offsets_dev, _cu_bytes);
+      if (_cm_err != cudaSuccess) {{
+        (void)cudaGetLastError();
+        ctx->last_prepare_cuda_err = _cm_err;
+        ctx->prepared = false;
+        ctx->chunk_prepared_extent = -1;
+        return -3;
+      }}
+      ctx->chunk_offsets_capacity = _cu_bytes;
+    }}
+    cudaError_t _cu_err = cudaMemcpy(ctx->chunk_offsets_dev, ctx->host_chunk_offsets.data(),
+                   _cu_bytes, cudaMemcpyHostToDevice);
     if (_cu_err != cudaSuccess) {{
       (void)cudaGetLastError();
       ctx->last_prepare_cuda_err = _cu_err;
