@@ -254,7 +254,9 @@ def _emit_stmts(
             )
         elif isinstance(st, AtomicAdd):
             if enable_openmp and in_parallel:
+                out.append(f"{indent}#ifdef _OPENMP")
                 out.append(f"{indent}#pragma omp atomic update")
+                out.append(f"{indent}#endif")
             out.append(
                 f"{indent}{st.buf}[{_emit_expr(st.index, cur_spmd)}] += {_emit_expr(st.value, cur_spmd)};"
             )

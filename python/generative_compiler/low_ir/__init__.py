@@ -11,6 +11,14 @@ from __future__ import annotations
 import importlib
 import typing
 
+from .autotune import (
+    AUTOTUNE_SCHEMA_VERSION,
+    AutotuneCache,
+    AutotuneCandidateResult,
+    AutotuneResult,
+    autotune_gemm_schedule,
+    make_autotune_key,
+)
 from .emit_cpp import emit_cpp_kernel, emit_cpp_module
 from .emit_cuda import emit_cuda_kernel, emit_cuda_module
 from .emit_wgsl import emit_wgsl_kernel, emit_wgsl_module
@@ -72,6 +80,7 @@ from .lower_tensor import (
     LoweredLowIrProgram,
     estimate_grid_elements,
     lower_tensor_program,
+    supports_low_ir_lowering,
 )
 from .passes import (
     LowIrPassReport,
@@ -97,6 +106,12 @@ from .schedule import (
     enumerate_gemm_schedules,
     select_best_gemm_schedule,
 )
+from .sparse_kernels import (
+    CsrEdgeSchedule,
+    NodeLocalMlpSchedule,
+    build_csr_edge_aggregate_kernel,
+    build_nodelocal_fused_mlp_kernel,
+)
 from .verify import (
     LowIrKernelStats,
     LowIrVerificationError,
@@ -105,9 +120,13 @@ from .verify import (
 )
 
 __all__ = [
+    "AUTOTUNE_SCHEMA_VERSION",
     "Assign",
     "AsyncCopy",
     "AtomicAdd",
+    "AutotuneCache",
+    "AutotuneCandidateResult",
+    "AutotuneResult",
     "Barrier",
     "BarrierKind",
     "BinaryOp",
@@ -115,6 +134,7 @@ __all__ = [
     "CastOp",
     "Comment",
     "Const",
+    "CsrEdgeSchedule",
     "DeclVar",
     "ElementwiseSchedule",
     "Expr",
@@ -137,6 +157,7 @@ __all__ = [
     "LoweredLowIrProgram",
     "MathCall",
     "MemSpace",
+    "NodeLocalMlpSchedule",
     "ParallelKind",
     "RawStmt",
     "ReductionSchedule",
@@ -156,7 +177,10 @@ __all__ = [
     "WarpReduce",
     "WarpReduceOp",
     "WhileLoop",
+    "autotune_gemm_schedule",
+    "build_csr_edge_aggregate_kernel",
     "build_dynk_gemm_kernel",
+    "build_nodelocal_fused_mlp_kernel",
     "build_tiled_gemm_kernel",
     "build_warp_reduction_kernel",
     "compile_dynamic_program_via_low_ir",
@@ -178,6 +202,7 @@ __all__ = [
     "is_int_type",
     "kernel_is_spmd",
     "lower_tensor_program",
+    "make_autotune_key",
     "map_expr",
     "map_stmt_exprs",
     "optimize_kernel",
@@ -188,6 +213,7 @@ __all__ = [
     "simplify_kernel",
     "stmt_has_intrinsic",
     "stmt_has_sync",
+    "supports_low_ir_lowering",
     "tensor_dtype_to_low_ir",
     "verify_kernel",
     "verify_module",
