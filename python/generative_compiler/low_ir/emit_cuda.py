@@ -43,6 +43,7 @@ from .ir import (
     VectorLoad,
     WarpReduce,
     WhileLoop,
+    is_float_type,
 )
 
 _CUDA_TYPES: dict[ScalarType, str] = {
@@ -203,6 +204,10 @@ def _emit_expr(expr: Expr) -> str:
     if isinstance(expr, CastOp):
         return f"static_cast<{_cuda_type(expr.dtype)}>({_emit_expr(expr.value)})"
     if isinstance(expr, MathCall):
+        if expr.fn in ("min", "max") and not is_float_type(expr.dtype):
+            a0, a1 = _emit_expr(expr.args[0]), _emit_expr(expr.args[1])
+            cmp_op = "<" if expr.fn == "min" else ">"
+            return f"((({a0}) {cmp_op} ({a1})) ? ({a0}) : ({a1}))"
         table = _CUDA_MATH_F64 if expr.dtype == "f64" else _CUDA_MATH_F32
         fn = table.get(expr.fn)
         if fn is None:
