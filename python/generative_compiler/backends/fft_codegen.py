@@ -32,6 +32,7 @@ import numpy as np
 
 from generative_compiler.common.cuda_target import normalize_cuda_architecture
 
+from ._linalg_lowir import emit_cuda_scale_complex_low_ir_kernels
 from .native_jit import (
     _atomic_build_shared,
     _default_cache_dir,
@@ -201,7 +202,8 @@ int gc_fft_cpu_f64(const double* in_ptr, double* out_ptr,
 """
 
 
-CUDA_CUFFT_SOURCE = r"""
+CUDA_CUFFT_SOURCE = (
+    r"""
 #include <cuda_runtime.h>
 #include <cufft.h>
 #include <cstddef>
@@ -210,12 +212,9 @@ CUDA_CUFFT_SOURCE = r"""
 
 namespace gc_cufft {
 
-template <typename RealT>
-__global__ void scale_complex_kernel(RealT* data, int64_t n_reals, RealT scale) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < n_reals) data[idx] *= scale;
-}
-
+"""
+    + emit_cuda_scale_complex_low_ir_kernels()
+    + r"""
 struct AxisPlan {
   cufftHandle plan = 0;
   int64_t n_outer = 1;
@@ -373,10 +372,10 @@ int gc_cufft_exec(void* ptr, const void* in_ptr, void* out_ptr,
     const int64_t n_reals = ctx->total_complex * 2LL;
     const int blks = static_cast<int>((n_reals + 255LL) / 256LL);
     if (ctx->is_f64) {
-      gc_cufft::scale_complex_kernel<double><<<blks, 256, 0, stream>>>(
+      gc_cufft::scale_complex_kernel_f64<<<blks, 256, 0, stream>>>(
           static_cast<double*>(work), n_reals, ctx->scale);
     } else {
-      gc_cufft::scale_complex_kernel<float><<<blks, 256, 0, stream>>>(
+      gc_cufft::scale_complex_kernel_f32<<<blks, 256, 0, stream>>>(
           static_cast<float*>(work), n_reals, static_cast<float>(ctx->scale));
     }
   }
@@ -391,6 +390,7 @@ int gc_cufft_exec(void* ptr, const void* in_ptr, void* out_ptr,
 
 }  // extern "C"
 """
+)
 
 
 def _fft_norm_scale(
