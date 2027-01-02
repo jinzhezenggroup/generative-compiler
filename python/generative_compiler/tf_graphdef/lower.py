@@ -372,7 +372,9 @@ def _canonicalize_einsum(
 
 def _is_symbolic(val: typing.Any) -> bool:
     return isinstance(val, SymbolicArray) or (
-        not isinstance(val, (np.ndarray, int, float, bool, str, bytes, type(None)))
+        not isinstance(
+            val, (np.ndarray, np.generic, int, float, bool, str, bytes, type(None))
+        )
         and hasattr(val, "__array_namespace__")
     )
 
