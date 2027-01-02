@@ -2887,11 +2887,33 @@ def test_wide_static_support_9col_nt_uniform_const_and_gcd_chunking() -> None:
         gemm_precision="fp32",
         prefix="tsp25_",
     )
-    # Demand-masked 13x25 NT contraction with a 9-col block must emit chunked
-    # <=8-col butterfly loads (`bg_7`) and register-buffered coalesced HBM output
-    # (`nt_out_10` for 325 elements <= 384).
+    # Both Path-B direct sparse 25x25 NN contraction (`float b_blk[9];`) and
+    # demand-masked 13x25 NT contraction with a 9-col block (`bg_7`) fuse cleanly
+    # inside NodeLocal with zero dense cublasGemmStridedBatchedEx fallback!
+    assert "float b_blk[9];" in bun_sp.cuda_source
+    assert "cublasGemmStridedBatchedEx(" not in bun_sp.cuda_source
     assert "bg_7" in bun_sp.cuda_source
-    assert "nt_out_10" in bun_sp.cuda_source
+
+    # Also verify register-buffered coalesced HBM output (`nt_out_10` for 325
+    # elements <= 384) when a demand-masked 13x25 NT contraction escapes to HBM
+    # (forced by a dense batched GEMM barrier between dmat_full and dvals).
+    dense_a = input_tensor(
+        "dense_a", TensorSpec((e_i, m25_i, k25_i), dtype="float32", role="input")
+    )
+    y_dense = einsum("emk,ekc->emc", add(tanh(dense_a), dense_a), x_t)
+    plan_nt_hbm = plan_cuda(
+        Program({"y_dense": y_dense, "dvals": dvals}), TARGET_SM120, schedule=SCHED
+    )
+    bun_nt_hbm = pack_cuda_resident_dynamic_bundle(
+        plan_nt_hbm,
+        dynamic_axes={"dense_a": {0: "E"}, "x": {0: "E"}, "dy": {0: "E"}},
+        symbol_order=("E",),
+        weight_feeds={},
+        gemm_precision="fp32",
+        prefix="tsp25h_",
+    )
+    assert "bg_7" in bun_nt_hbm.cuda_source
+    assert "nt_out_10" in bun_nt_hbm.cuda_source
 
     # Verify analyze_plan_static_support default max_static_elems covers 625 > 512.
     from generative_compiler.tensor.dynamic_symbolic import (

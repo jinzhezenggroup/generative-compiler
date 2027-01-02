@@ -2828,7 +2828,11 @@ def emit_cuda_resident_dynamic_source(
     uses_simt_fp32_grouped_gemm = False
     _bcast_a_max_elems = max(1024, min(4096, rgg_simt_budget.cta_smem_bytes // 4))
     _rgg_idx_targets = set((index_target_symbols or {}).values())
-    if (not use_lowp_gemm) and gemm_precision == "fp32" and rgg_simt_budget.supported:
+    if (
+        (not use_lowp_gemm)
+        and gemm_precision in ("fp32", "fp32_native")
+        and rgg_simt_budget.supported
+    ):
         for _rgg_i, _rgg_obj in run_grouped_gemms.items():
             if plan.steps[_rgg_i].node.spec.dtype != "float32":
                 continue
@@ -3023,7 +3027,7 @@ def emit_cuda_resident_dynamic_source(
         kernel_defs.append(
             emit_tile_cross_gemm_helpers(prefix=prefix, use_bf16=use_bf16_gemm)
         )
-    if fsc_regions:
+    if fsc_regions or (tile_gemm_regions and tile_gemm_simt_fp32):
         kernel_defs.append(emit_fused_static_chain_helpers(prefix=prefix))
     if rgg_mma_configs or single_mma_configs:
         kernel_defs.append(

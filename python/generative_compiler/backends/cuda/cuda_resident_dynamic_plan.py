@@ -877,6 +877,7 @@ def _is_cublas_gemm_step(
     | typing.AbstractSet[int] = frozenset(),
     node_invariant_widths: typing.Mapping[int, int] | None = None,
     scatter_src_sym: str | None = "E",
+    static_support_map: typing.Mapping[int, typing.Any] | None = None,
 ) -> bool:
     step = plan.steps[i]
     if step.virtual or i in absorbed or step.node.op != "einsum":
@@ -998,6 +999,24 @@ def _is_cublas_gemm_step(
                 min(m_dim.factor, n_dim.factor, k_dim.factor) >= 4
                 and (m_dim.factor * n_dim.factor * k_dim.factor) >= 4096
             )
+        if (
+            static_support_map is not None
+            and int(m_dim.factor) <= 32
+            and int(k_dim.factor) <= 32
+        ):
+            # Keep structurally sparse <=32x32 dynamic-batch contractions
+            # (e.g. block-diagonal 1+3+5+7=16 or 1+3+5+7+9=25 frames) inside
+            # NodeLocal so direct_sparse_a / connected-block warp_matmul elides
+            # dense materialization and skips provable structural zeros.
+            _mk_area = int(m_dim.factor) * int(k_dim.factor)
+            for _sp_cand in (a_step, b_step):
+                _sup_c = static_support_map.get(_sp_cand)
+                if _sup_c is not None and len(_sup_c.entries) == _mk_area:
+                    _nnz_c = sum(
+                        1 for e in _sup_c.entries if e is None or not e.is_zero
+                    )
+                    if _nnz_c <= int(0.50 * _mk_area):
+                        return False
         return (
             min(m_dim.factor, n_dim.factor, k_dim.factor) >= 16
             and (m_dim.factor * n_dim.factor * k_dim.factor) >= 4096
