@@ -15,6 +15,7 @@ from ...cuda_resident_dynamic_plan import (
     _cuda_sym_coord,
     _leading_sym_axis,
 )
+from ..low_ir_emitters import try_emit_generic_pointwise_kernel_via_low_ir
 
 if typing.TYPE_CHECKING:
     from .state import StepEmitState
@@ -103,6 +104,88 @@ def emit_generic_fallback_step(state: StepEmitState, i: int, step: typing.Any) -
                     break
             if not can_row_decomp:
                 break
+    kname = f"{prefix}step_{i}_gen"
+    cnt_expr = (
+        f"{node_invariant_widths[i]}LL"
+        if is_node_inv
+        else (
+            f"{total_sym.factor}LL"
+            if total_sym.sym is None
+            else f"({total_sym.factor}LL * ctx->sym_extents[{sym_ids[total_sym.sym]}])"
+        )
+    )
+    is_load_time = (not is_dynamic_step[i]) and (not depends_on_dyn_input[i])
+
+    # Verified, optimized low_ir fast path for eligible standalone pointwise steps.
+    # Runs before legacy _emit_step_compute_stmt so low_ir-supported ops (e.g. erf/erfc)
+    # lower directly without constructing unused legacy C++ strings.
+    low_ir_pw = try_emit_generic_pointwise_kernel_via_low_ir(
+        ctx,
+        i,
+        step,
+        kname=kname,
+        cnt_expr=cnt_expr,
+        is_load_time=is_load_time,
+    )
+    if low_ir_pw is not None:
+        ksrc_low, launch_low = low_ir_pw
+        kernel_defs.append(ksrc_low)
+        ctx.low_ir_kernels.add(kname)
+        if is_load_time:
+            load_time_stmts.append(launch_low)
+            return
+        if i in topo_invariant_steps:
+            topo_eval_stmts.append(launch_low)
+            return
+        g_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
+        g_r = tuple(
+            {
+                *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
+                *_static_read_keys((i,)),
+            }
+        )
+        gen_chunk_ok = (
+            lead_sym_g is not None
+            and i in dyn_slot_id
+            and _leading_sym_axis(sym_shapes[i], lead_sym_g) is not None
+        )
+        if gen_chunk_ok:
+            for d_chk in (i, *_collect_virtual_deps(plan, i)):
+                st_chk = plan.steps[d_chk]
+                for ch_chk in st_chk.inputs:
+                    if plan.steps[ch_chk].virtual:
+                        continue
+                    cs_chk = sym_shapes[ch_chk]
+                    if (
+                        any(dim.sym == lead_sym_g for dim in cs_chk)
+                        and _leading_sym_axis(cs_chk, lead_sym_g) is None
+                    ):
+                        gen_chunk_ok = False
+                        break
+                if not gen_chunk_ok:
+                    break
+        g_dst_only_n, g_non_dst_n = _classify_step_node_reads((i,))
+        g_is_pw_node = (
+            gen_chunk_ok
+            and lead_sym_g == _rb_node_sym
+            and (i in dyn_slot_id)
+            and _is_pure_pointwise_node_op((i,), g_w, g_r, uses_offs_ptr=False)
+        )
+        _add_eval(
+            launch_low,
+            i,
+            i,
+            g_w,
+            g_r,
+            force_lane0=(i not in dyn_slot_id),
+            chunk_sym=lead_sym_g if gen_chunk_ok else None,
+            chunk_kind="normal" if gen_chunk_ok else "none",
+            is_pointwise_node_op=g_is_pw_node,
+            reads_dst_only_node_slots=g_dst_only_n,
+            reads_non_dst_node_slots=g_non_dst_n,
+        )
+        return
+
     pre_g, val_g = _emit_step_compute_stmt(
         i,
         "j" if can_row_decomp else "idx",
@@ -122,7 +205,6 @@ def emit_generic_fallback_step(state: StepEmitState, i: int, step: typing.Any) -
         lowp_is_bf16=use_bf16_gemm,
         transposed_ns_slots=transposed_ns_slots,
     )
-    kname = f"{prefix}step_{i}_gen"
 
     # Fast-path elision for standalone constant zero-fill kernels (e.g.
     # public all-zero outputs excluded from `uniform_constants`): replace

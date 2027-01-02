@@ -16,6 +16,7 @@ from ...cuda_resident_dynamic_plan import (
     _cuda_sym_coord,
     _cuda_sym_flat,
 )
+from ..low_ir_emitters import try_emit_row_reduction_kernel_via_low_ir
 
 if typing.TYPE_CHECKING:
     from .state import StepEmitState
@@ -53,6 +54,79 @@ def try_emit_reduction_or_einsum_step(
     dtype = node.spec.dtype
     ty = _ctype(dtype)
     total_sym = _sym_product(sym_shapes[i])
+    # Verified, optimized low_ir fast path for contiguous inner-axis (sum/max/min)
+    # and dynamic outer-prefix (sum) reductions.
+    low_ir_red = try_emit_row_reduction_kernel_via_low_ir(ctx, i, step)
+    if low_ir_red is not None:
+        kname_r, ksrc_r, cr_stmt, cr_chunk_stmt, cr_pre_zero, is_outer_dyn = low_ir_red
+        kernel_defs.append(ksrc_r)
+        ctx.low_ir_kernels.add(kname_r)
+        ext_slots_r: set[int] = set()
+        if i in dyn_slot_id:
+            ext_slots_r.add(dyn_slot_id[i])
+        for d in (i, *_collect_virtual_deps(plan, i)):
+            for ch in plan.steps[d].inputs:
+                if ch in dyn_slot_id:
+                    ext_slots_r.add(dyn_slot_id[ch])
+        sorted_sl = sorted(ext_slots_r)
+        if i in topo_invariant_steps:
+            topo_eval_stmts.append(cr_stmt)
+        else:
+            child_r = step.inputs[0]
+            src_s_r = sym_shapes[child_r]
+            red_axes_r = tuple(node.attrs["axes"])
+            red_dim_r = _sym_product(tuple(src_s_r[ax] for ax in red_axes_r))
+            cr_w = (dyn_slot_id[i],) if i in dyn_slot_id else (_static_key(i),)
+            cr_r = tuple(
+                {
+                    *(sl for sl in sorted_sl if sl != dyn_slot_id.get(i)),
+                    *_static_read_keys((i,)),
+                }
+            )
+            cr_chunk_ok = (
+                is_outer_dyn
+                and (not red_dim_r.is_static)
+                and (i not in dyn_slot_id)
+                and (red_dim_r.sym is not None)
+            )
+            _add_eval(
+                cr_stmt,
+                i,
+                i,
+                cr_w,
+                cr_r,
+                force_lane0=(i not in dyn_slot_id),
+                chunk_sym=(
+                    red_dim_r.sym
+                    if cr_chunk_ok
+                    else (
+                        total_sym.sym
+                        if (
+                            red_dim_r.is_static
+                            and total_sym.sym is not None
+                            and i in dyn_slot_id
+                        )
+                        else None
+                    )
+                ),
+                chunk_kind=(
+                    "accum"
+                    if cr_chunk_ok
+                    else (
+                        "normal"
+                        if (
+                            red_dim_r.is_static
+                            and total_sym.sym is not None
+                            and i in dyn_slot_id
+                        )
+                        else "none"
+                    )
+                ),
+                pre_zero_stmt=cr_pre_zero if cr_chunk_ok else "",
+                chunk_stmt=cr_chunk_stmt if cr_chunk_ok else "",
+            )
+        return True
+
     # DFT-style warp/block-cooperative reduction for standalone reduce steps with
     # large static reduction extents (red_end >= 32), avoiding 1-thread serial loops
     # that starve GPU SMs when output count is small (e.g. N=384, red_end=1024).

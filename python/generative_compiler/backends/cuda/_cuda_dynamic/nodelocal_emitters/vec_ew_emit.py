@@ -14,6 +14,7 @@ from ...cuda_resident_dynamic_plan import (
     _is_order_preserving_transpose,
     _pack_smem_intervals,
 )
+from ..low_ir_emitters import try_emit_simple_nodelocal_ew_via_low_ir
 
 if typing.TYPE_CHECKING:
     from .state import NodeLocalRegionState
@@ -366,6 +367,13 @@ __global__ void __launch_bounds__(256) {kname}(
     }}
   }}"""
         return ksrc, launch
+
+    # Verified, optimized low_ir fast path for pure uniform elementwise NodeLocal
+    # regions (FP32 and FP64, arbitrary inner width W >= 1, zero SMEM/barriers).
+    low_ir_nl = try_emit_simple_nodelocal_ew_via_low_ir(rs)
+    if low_ir_nl is not None:
+        ctx.low_ir_kernels.add(kname)
+        return low_ir_nl
 
     if reg.is_vec_ew:
         # 128-bit float4 register-fused elementwise kernel with vectorized float4/half2
