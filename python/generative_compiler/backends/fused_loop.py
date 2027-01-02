@@ -40,6 +40,7 @@ from generative_compiler.ir.ir import Node
 from generative_compiler.ir.program import Program
 from generative_compiler.low_ir.emit_cpp import emit_cpp_kernel
 from generative_compiler.low_ir.emit_cuda import emit_cuda_kernel
+from generative_compiler.low_ir.emit_hip import emit_hip_kernel
 from generative_compiler.low_ir.ir import (
     AtomicAdd,
     BinaryOp,
@@ -49,6 +50,7 @@ from generative_compiler.low_ir.ir import (
     Const,
     Expr,
     ForLoop,
+    IfStmt,
     KernelFunc,
     KernelParam,
     Let,
@@ -65,14 +67,21 @@ from generative_compiler.low_ir.lower_tensor import (
     _lower_scalar_op,
 )
 from generative_compiler.low_ir.passes import optimize_module
+from generative_compiler.low_ir.target_backend import (
+    TargetCodegenArtifact,
+    compile_low_ir_for_target,
+)
 from generative_compiler.low_ir.verify import verify_module
 from generative_compiler.opt.optimize import optimize, prepare_for_backend
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.low_ir.legalize import TargetCapabilities
 
 BufferDType = typing.Literal["float64", "float32", "int32"]
 ScalarDType = typing.Literal["float64", "float32", "int32", "uint64"]
 BufferAccess = typing.Literal["readonly", "readwrite", "writeonly"]
 ReductionKind = typing.Literal["sum", "max_pos", "flag_nonzero"]
-LoopTarget = typing.Literal["cuda", "cpp"]
+LoopTarget = typing.Literal["cuda", "hip", "cpp"]
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CTYPE_MAP: dict[str, str] = {
@@ -452,10 +461,10 @@ def _emit_rng_helpers(*, target: LoopTarget | typing.Literal["dual"], ns: str) -
     hd = (
         "GC_LOOP_HD"
         if target == "dual"
-        else ("__device__ __forceinline__" if target == "cuda" else "inline")
+        else ("__device__ __forceinline__" if target in ("cuda", "hip") else "inline")
     )
     hd_def = (
-        "#ifdef __CUDACC__\n"
+        "#if defined(__CUDACC__) || defined(__HIPCC__)\n"
         "#define GC_LOOP_HD __host__ __device__ __forceinline__\n"
         "#else\n"
         "#define GC_LOOP_HD inline\n"
@@ -487,8 +496,10 @@ def _emit_rng_helpers(*, target: LoopTarget | typing.Literal["dual"], ns: str) -
 
 
 def _emit_rng_normals_code(
-    rng: CounterRngSpec, *, is_cuda: bool, rng_ns: str, idx_var: str
+    rng: CounterRngSpec, *, target: LoopTarget, rng_ns: str, idx_var: str
 ) -> list[str]:
+    is_gpu = target in ("cuda", "hip")
+    is_hip = target == "hip"
     lines: list[str] = [
         f"    const uint64_t _rng_step = ({rng.counter_ptr} != nullptr) ? (*{rng.counter_ptr}) : 0ULL;",
         f"    const uint64_t _rng_sseed = ({rng.counter_ptr} != nullptr) ? ({rng.seed_scalar} ^ (_rng_step * {rng.step_multiplier}ULL)) : {rng.seed_scalar};",
@@ -501,9 +512,9 @@ def _emit_rng_normals_code(
         g_even = 2 * p
         g_odd = 2 * p + 1
         if rng.fast_fp32:
-            log_fn = "__logf" if is_cuda else "std::log"
-            sqrt_fn = "sqrtf" if is_cuda else "std::sqrt"
-            fmax_fn = "fmaxf" if is_cuda else "std::fmax"
+            log_fn = ("logf" if is_hip else "__logf") if is_gpu else "std::log"
+            sqrt_fn = "sqrtf" if is_gpu else "std::sqrt"
+            fmax_fn = "fmaxf" if is_gpu else "std::fmax"
             lines.append(
                 f"    const float _u{u_a} = {rng_ns}::u01_f32({rng_ns}::splitmix64(_rng_base + {u_a}ULL));"
             )
@@ -514,9 +525,10 @@ def _emit_rng_normals_code(
                 f"    const float _r{p} = {sqrt_fn}({fmax_fn}(-2.0f * {log_fn}(_u{u_a}), 0.0f));"
             )
             if g_odd < rng.num_normals:
-                if is_cuda:
+                if is_gpu:
+                    sc_fn = "sincosf" if is_hip else "__sincosf"
                     lines.append(
-                        f"    float _s{p}, _c{p}; __sincosf(6.283185307179586f * _u{u_b}, &_s{p}, &_c{p});"
+                        f"    float _s{p}, _c{p}; {sc_fn}(6.283185307179586f * _u{u_b}, &_s{p}, &_c{p});"
                     )
                 else:
                     lines.append(
@@ -529,13 +541,13 @@ def _emit_rng_normals_code(
                     f"    const double {rng.prefix}{g_odd} = static_cast<double>(_r{p} * _s{p});"
                 )
             else:
-                cos_fn = "__cosf" if is_cuda else "std::cos"
+                cos_fn = ("cosf" if is_hip else "__cosf") if is_gpu else "std::cos"
                 lines.append(
                     f"    const double {rng.prefix}{g_even} = static_cast<double>(_r{p} * {cos_fn}(6.283185307179586f * _u{u_b}));"
                 )
         else:
-            log_fn = "log" if is_cuda else "std::log"
-            sqrt_fn = "sqrt" if is_cuda else "std::sqrt"
+            log_fn = "log" if is_gpu else "std::log"
+            sqrt_fn = "sqrt" if is_gpu else "std::sqrt"
             lines.append(
                 f"    const double _u{u_a} = {rng_ns}::u01_f64({rng_ns}::splitmix64(_rng_base + {u_a}ULL));"
             )
@@ -546,7 +558,7 @@ def _emit_rng_normals_code(
                 f"    const double _r{p} = {sqrt_fn}(-2.0 * {log_fn}(_u{u_a}));"
             )
             if g_odd < rng.num_normals:
-                if is_cuda:
+                if is_gpu:
                     lines.append(
                         f"    double _s{p}, _c{p}; sincos(6.28318530717958647692 * _u{u_b}, &_s{p}, &_c{p});"
                     )
@@ -557,7 +569,7 @@ def _emit_rng_normals_code(
                 lines.append(f"    const double {rng.prefix}{g_even} = _r{p} * _c{p};")
                 lines.append(f"    const double {rng.prefix}{g_odd} = _r{p} * _s{p};")
             else:
-                cos_fn = "cos" if is_cuda else "std::cos"
+                cos_fn = "cos" if is_gpu else "std::cos"
                 lines.append(
                     f"    const double {rng.prefix}{g_even} = _r{p} * {cos_fn}(6.28318530717958647692 * _u{u_b});"
                 )
@@ -617,8 +629,10 @@ def _emit_fused_loop_kernel(
     block_threads: int = 256,
     header_mode: bool = False,
 ) -> tuple[str, int]:
-    """Emit scalar IR evaluator + fused CUDA or OpenMP C++17 loop kernel."""
-    is_cuda = target == "cuda"
+    """Emit scalar IR evaluator + fused CUDA, HIP, or OpenMP C++17 loop kernel."""
+    is_gpu = target in ("cuda", "hip")
+    is_hip = target == "hip"
+    scalar_target: typing.Literal["cuda", "cpp"] = "cuda" if is_gpu else "cpp"
     eval_fn = f"{symbol_prefix}_{spec.name}_eval_ir"
     scalar_src = emit_scalar_cpp(
         spec.fused_program,
@@ -626,7 +640,7 @@ def _emit_fused_loop_kernel(
         input_order=spec.live_inputs,
         output_order=spec.output_vars,
         scalar_type="double",
-        target=target,
+        target=scalar_target,
         schedule="min_register",
         fused_accumulation=True,
         caller_owned_checks=True,
@@ -635,7 +649,7 @@ def _emit_fused_loop_kernel(
         inline_constants=True,
         prune_dead_locals=True,
         rational_power_lowering=True,
-        fuse_sincos=is_cuda,
+        fuse_sincos=is_gpu,
         allow_where=True,
     )
     sincos_count = scalar_src.count("sincosf(") + scalar_src.count("sincos(")
@@ -651,7 +665,7 @@ def _emit_fused_loop_kernel(
             continue
         for c, vn in needed:
             idx_expr = f"{buf.components} * tid + {c}" if buf.components > 1 else "tid"
-            if is_cuda and buf.use_ldg and buf.access == "readonly":
+            if is_gpu and buf.use_ldg and buf.access == "readonly":
                 raw = f"__ldg({buf.name} + {idx_expr})"
             else:
                 raw = f"{buf.name}[{idx_expr}]"
@@ -666,7 +680,7 @@ def _emit_fused_loop_kernel(
     if spec.rng is not None:
         load_lines.extend(
             _emit_rng_normals_code(
-                spec.rng, is_cuda=is_cuda, rng_ns=rng_ns, idx_var="tid"
+                spec.rng, target=target, rng_ns=rng_ns, idx_var="tid"
             )
         )
 
@@ -705,7 +719,7 @@ def _emit_fused_loop_kernel(
     override_lines: list[str] = []
     for sc in spec.scalars:
         if sc.device_override:
-            if is_cuda:
+            if is_gpu:
                 override_lines.append(
                     f"  if (d_{sc.name} != nullptr) {sc.name} = __ldg(d_{sc.name});"
                 )
@@ -715,9 +729,9 @@ def _emit_fused_loop_kernel(
                 )
 
     c_sym = f"{symbol_prefix}_{spec.name}"
-    params, fwd = _build_param_list(spec, for_cuda=is_cuda, header_mode=header_mode)
+    params, fwd = _build_param_list(spec, for_cuda=is_gpu, header_mode=header_mode)
 
-    if is_cuda:
+    if is_gpu:
         k_sym = f"{c_sym}_kernel"
         k_qual = "static __global__" if header_mode else "__global__"
         zero_lines = [
@@ -775,13 +789,32 @@ def _emit_fused_loop_kernel(
         param_sig = ",\n    ".join(params)
         fwd_sig = ", ".join(fwd)
         if header_mode:
-            wrapper = f"""inline cudaError_t launch_{spec.name}(
+            err_t = "hipError_t" if is_hip else "cudaError_t"
+            ok_v = "hipSuccess" if is_hip else "cudaSuccess"
+            strm_t = "hipStream_t" if is_hip else "cudaStream_t"
+            last_err = "hipGetLastError()" if is_hip else "cudaGetLastError()"
+            launch_stmt = (
+                f"  hipLaunchKernelGGL({k_sym}, dim3(grid), dim3({block_threads}), 0, stream, {fwd_sig});"
+                if is_hip
+                else f"  {k_sym}<<<grid, {block_threads}, 0, stream>>>({fwd_sig});"
+            )
+            wrapper = f"""inline {err_t} launch_{spec.name}(
     {param_sig},
-    cudaStream_t stream = nullptr) {{
-  if (n_items <= 0) return cudaSuccess;
+    {strm_t} stream = nullptr) {{
+  if (n_items <= 0) return {ok_v};
   const int32_t grid = (n_items + {block_threads - 1}) / {block_threads};
-  {k_sym}<<<grid, {block_threads}, 0, stream>>>({fwd_sig});
-  return cudaGetLastError();
+{launch_stmt}
+  return {last_err};
+}}"""
+        elif is_hip:
+            wrapper = f"""extern "C" int {c_sym}(
+    {param_sig},
+    void* stream_ptr) {{
+  if (n_items <= 0) return 0;
+  const int32_t grid = (n_items + {block_threads - 1}) / {block_threads};
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  hipLaunchKernelGGL({k_sym}, dim3(grid), dim3({block_threads}), 0, stream, {fwd_sig});
+  return static_cast<int>(hipGetLastError());
 }}"""
         else:
             wrapper = f"""extern "C" int {c_sym}(
@@ -880,7 +913,7 @@ def can_lower_fused_loop_to_low_ir(spec: FusedLoopSpec) -> bool:
         return False
     if any(buf.optional for buf in spec.buffers):
         return False
-    if any(red.kind != "sum" for red in spec.reductions):
+    if any(red.kind not in ("sum", "flag_nonzero") for red in spec.reductions):
         return False
     for nd in spec.fused_program.live_nodes:
         if nd.spec.shape != ():
@@ -905,9 +938,10 @@ def lower_fused_loop_to_low_ir(
     """Lower an eligible :class:`FusedLoopSpec` into a verified, optimized ``LowIrModule``.
 
     Translates the fused scalar TensorIR DAG, AoS buffer loads/stores, uniform
-    scalar parameters, and optional ``sum`` tail reductions into a pure-AST
-    ``low_ir`` :class:`~generative_compiler.low_ir.ir.KernelFunc` with zero
-    ``RawStmt`` nodes, portable across CUDA C++, CPU C++17 / OpenMP, and WGSL.
+    scalar parameters, and optional ``sum`` / ``flag_nonzero`` tail reductions
+    into a pure-AST ``low_ir`` :class:`~generative_compiler.low_ir.ir.KernelFunc`
+    with zero ``RawStmt`` nodes, portable across CUDA, HIP, Metal, CPU C++17,
+    and WebGPU WGSL.
     """
     _validate_ident(symbol_prefix, "symbol_prefix")
     if block_threads <= 0:
@@ -928,9 +962,9 @@ def lower_fused_loop_to_low_ir(
         raise ValueError(
             f"FusedLoopSpec {spec.name!r} uses optional nullable buffers, unsupported by low_ir lowering"
         )
-    if any(red.kind != "sum" for red in spec.reductions):
+    if any(red.kind not in ("sum", "flag_nonzero") for red in spec.reductions):
         raise ValueError(
-            f"FusedLoopSpec {spec.name!r} uses non-sum reduction, unsupported by low_ir lowering"
+            f"FusedLoopSpec {spec.name!r} uses unsupported reduction kind for low_ir lowering"
         )
 
     params: list[KernelParam] = [ScalarParam("n_items", "i32")]
@@ -945,7 +979,10 @@ def lower_fused_loop_to_low_ir(
             )
         )
     for red in spec.reductions:
-        params.append(BufferParam(red.name, "f64", readonly=False))
+        red_dt: typing.Literal["i32", "f64"] = (
+            "i32" if red.kind == "flag_nonzero" else "f64"
+        )
+        params.append(BufferParam(red.name, red_dt, readonly=False))
 
     tid_v = Var("tid", "i32")
     loop_stmts: list[Stmt] = []
@@ -1050,10 +1087,19 @@ def lower_fused_loop_to_low_ir(
             loop_stmts.append(Store(buf.name, idx_e, rhs_e))
 
     for red in spec.reductions:
-        for c, rv in enumerate(red.input_vars):
+        if red.kind == "flag_nonzero":
+            rv = red.input_vars[0]
             loop_stmts.append(
-                AtomicAdd(red.name, Const(c, "i32"), Var(f"_out_{rv}", "f64"))
+                IfStmt(
+                    BinaryOp(">", Var(f"_out_{rv}", "f64"), Const(0.0, "f64"), "bool"),
+                    (Store(red.name, Const(0, "i32"), Const(1, "i32")),),
+                )
             )
+        else:
+            for c, rv in enumerate(red.input_vars):
+                loop_stmts.append(
+                    AtomicAdd(red.name, Const(c, "i32"), Var(f"_out_{rv}", "f64"))
+                )
 
     k_name = f"{symbol_prefix}_{spec.name}_lowir_kernel"
     kernel = KernelFunc(
@@ -1093,6 +1139,80 @@ def lower_fused_loop_to_low_ir(
     return mod
 
 
+def lower_fused_loops_to_low_ir_module(
+    specs: typing.Sequence[FusedLoopSpec],
+    *,
+    symbol_prefix: str = "gc_loop",
+    block_threads: int = 256,
+    verify: bool = True,
+    optimize: bool = True,
+) -> LowIrModule:
+    """Lower a sequence of eligible :class:`FusedLoopSpec` objects into one ``LowIrModule``."""
+    _validate_ident(symbol_prefix, "symbol_prefix")
+    if not specs:
+        raise ValueError("specs must be non-empty")
+    seen: set[str] = set()
+    kernels: list[KernelFunc] = []
+    for sp in specs:
+        if sp.name in seen:
+            raise ValueError(f"Duplicate FusedLoopSpec name: {sp.name!r}")
+        seen.add(sp.name)
+        sub_mod = lower_fused_loop_to_low_ir(
+            sp,
+            symbol_prefix=symbol_prefix,
+            block_threads=block_threads,
+            verify=False,
+            optimize=False,
+        )
+        kernels.extend(sub_mod.kernels)
+    mod = LowIrModule(
+        kernels=tuple(kernels),
+        metadata=(
+            ("fused_loops", ",".join(sp.name for sp in specs)),
+            ("symbol_prefix", symbol_prefix),
+        ),
+    )
+    if optimize:
+        mod, _ = optimize_module(mod)
+    if verify:
+        verify_module(mod)
+    return mod
+
+
+def emit_fused_loop_for_target(
+    specs: typing.Sequence[FusedLoopSpec],
+    target_name: str,
+    *,
+    capabilities: TargetCapabilities | None = None,
+    symbol_prefix: str = "gc_loop",
+    block_threads: int = 256,
+    optimize: bool = True,
+    verify: bool = True,
+    emit_launch_wrappers: bool = False,
+) -> TargetCodegenArtifact:
+    """Compile eligible :class:`FusedLoopSpec` objects for any registered ``low_ir`` target.
+
+    Supports all built-in targets (``"cuda"``, ``"hip"``, ``"metal"``, ``"cpp"``,
+    ``"wgsl"``) as well as any custom plugin registered via
+    :func:`~generative_compiler.low_ir.target_backend.register_target_backend`.
+    """
+    mod = lower_fused_loops_to_low_ir_module(
+        specs,
+        symbol_prefix=symbol_prefix,
+        block_threads=block_threads,
+        verify=False,
+        optimize=False,
+    )
+    return compile_low_ir_for_target(
+        mod,
+        target_name,
+        capabilities=capabilities,
+        optimize=optimize,
+        verify=verify,
+        emit_launch_wrappers=emit_launch_wrappers,
+    )
+
+
 def _emit_fused_loop_low_ir_kernel(
     spec: FusedLoopSpec,
     *,
@@ -1100,7 +1220,7 @@ def _emit_fused_loop_low_ir_kernel(
     symbol_prefix: str,
     block_threads: int = 256,
 ) -> tuple[str, int]:
-    """Emit a C-ABI CUDA or C++17 fused loop via ``lower_fused_loop_to_low_ir``."""
+    """Emit a C-ABI CUDA, HIP, or C++17 fused loop via ``lower_fused_loop_to_low_ir``."""
     mod = lower_fused_loop_to_low_ir(
         spec,
         symbol_prefix=symbol_prefix,
@@ -1108,8 +1228,11 @@ def _emit_fused_loop_low_ir_kernel(
     )
     kernel = mod.kernels[0]
     is_cuda = target == "cuda"
+    is_hip = target == "hip"
     c_sym = f"{symbol_prefix}_{spec.name}"
-    params, fwd = _build_param_list(spec, for_cuda=is_cuda, header_mode=False)
+    params, fwd = _build_param_list(
+        spec, for_cuda=(is_cuda or is_hip), header_mode=False
+    )
     param_sig = ",\n    ".join(params)
     fwd_sig = ", ".join(fwd)
 
@@ -1123,6 +1246,18 @@ def _emit_fused_loop_low_ir_kernel(
   cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
   {kernel.name}<<<grid, {block_threads}, 0, stream>>>({fwd_sig});
   return static_cast<int>(cudaGetLastError());
+}}
+"""
+    elif is_hip:
+        k_src = emit_hip_kernel(kernel, emit_launch_wrapper=False)
+        wrapper = f"""extern "C" int {c_sym}(
+    {param_sig},
+    void* stream_ptr) {{
+  if (n_items <= 0) return 0;
+  const int32_t grid = (n_items + {block_threads - 1}) / {block_threads};
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  hipLaunchKernelGGL({kernel.name}, dim3(grid), dim3({block_threads}), 0, stream, {fwd_sig});
+  return static_cast<int>(hipGetLastError());
 }}
 """
     else:
@@ -1222,9 +1357,24 @@ def emit_fused_loop_header(
     namespace: str = "gc_loops",
     symbol_prefix: str = "gc_loop",
     block_threads: int = 256,
+    device_target: typing.Literal["cuda", "hip", "dual_gpu"] = "dual_gpu",
 ) -> tuple[str, int]:
-    """Emit a self-contained dual C++17 / CUDA header for fused map-reduce loops."""
+    """Emit a self-contained C++17 / CUDA / HIP header for fused map-reduce loops.
+
+    Parameters
+    ----------
+    device_target:
+        - ``"dual_gpu"`` (default): Emits both ``#ifdef __CUDACC__`` and
+          ``#ifdef __HIPCC__`` device sections alongside unconditional C++17 host
+          evaluators so a single header builds on CUDA, ROCm HIP, and CPU-only hosts.
+        - ``"cuda"``: Emits CUDA + C++17 sections only.
+        - ``"hip"``: Emits ROCm HIP + C++17 sections only.
+    """
     _validate_ident(symbol_prefix, "symbol_prefix")
+    if device_target not in ("cuda", "hip", "dual_gpu"):
+        raise ValueError(
+            f"device_target must be 'cuda', 'hip', or 'dual_gpu', got {device_target!r}"
+        )
     ns_parts = [p for p in namespace.split("::") if p]
     if not ns_parts or any(not _IDENT_RE.match(p) for p in ns_parts):
         raise ValueError(f"Invalid C++ namespace: {namespace!r}")
@@ -1241,18 +1391,31 @@ def emit_fused_loop_header(
     needs_rng = any(sp.rng is not None for sp in specs)
 
     cuda_blocks: list[str] = []
+    hip_blocks: list[str] = []
     cpu_blocks: list[str] = []
     total_sincos = 0
     for sp in specs:
-        cu_code, n_sc = _emit_fused_loop_kernel(
-            sp,
-            target="cuda",
-            symbol_prefix=f"{symbol_prefix}_cu",
-            block_threads=block_threads,
-            header_mode=True,
-        )
-        cuda_blocks.append(cu_code)
-        total_sincos += n_sc
+        if device_target in ("cuda", "dual_gpu"):
+            cu_code, n_sc = _emit_fused_loop_kernel(
+                sp,
+                target="cuda",
+                symbol_prefix=f"{symbol_prefix}_cu",
+                block_threads=block_threads,
+                header_mode=True,
+            )
+            cuda_blocks.append(cu_code)
+            total_sincos += n_sc
+        if device_target in ("hip", "dual_gpu"):
+            hip_code, n_sc_h = _emit_fused_loop_kernel(
+                sp,
+                target="hip",
+                symbol_prefix=f"{symbol_prefix}_hip",
+                block_threads=block_threads,
+                header_mode=True,
+            )
+            hip_blocks.append(hip_code)
+            if device_target == "hip":
+                total_sincos += n_sc_h
         cpu_code, _ = _emit_fused_loop_kernel(
             sp,
             target="cpp",
@@ -1271,21 +1434,38 @@ def emit_fused_loop_header(
     )
     rng_hdr = _emit_rng_helpers(target="dual", ns="gc_loop_rng") if needs_rng else ""
 
+    gpu_hdr_include = (
+        "#if defined(__HIPCC__)\n"
+        "#include <hip/hip_runtime.h>\n"
+        "#elif defined(__CUDACC__)\n"
+        "#include <cuda_runtime.h>\n"
+        "#endif\n\n"
+    )
+    gpu_sections: list[str] = []
+    if hip_blocks:
+        gpu_sections.append(
+            "#if defined(__HIPCC__)\n" + "\n".join(hip_blocks) + "\n#endif\n"
+        )
+    if cuda_blocks:
+        guard = (
+            "#if defined(__CUDACC__) && !defined(__HIPCC__)\n"
+            if hip_blocks
+            else "#ifdef __CUDACC__\n"
+        )
+        gpu_sections.append(guard + "\n".join(cuda_blocks) + "\n#endif\n")
+
     header = (
         "// AUTO-GENERATED BY generative-compiler (tensor.fused_loop)\n"
-        "// Domain-agnostic C++17 / CUDA fused elementwise + reduction loops from TensorIR.\n"
+        "// Domain-agnostic C++17 / CUDA / HIP fused elementwise + reduction loops from TensorIR.\n"
         "#pragma once\n\n"
         "#include <cmath>\n"
         "#include <cstdint>\n"
-        "#ifdef __CUDACC__\n"
-        "#include <cuda_runtime.h>\n"
-        "#endif\n\n"
+        f"{gpu_hdr_include}"
         f"{ns_open}\n\n"
         f"{prelude}\n"
         f"{rng_hdr}\n"
-        "#ifdef __CUDACC__\n"
-        + "\n".join(cuda_blocks)
-        + "\n#endif\n\n"
+        + "\n".join(gpu_sections)
+        + "\n"
         + "\n".join(cpu_blocks)
         + f"\n\n{ns_close}\n"
     )
@@ -1410,8 +1590,10 @@ __all__ = [
     "ScalarDType",
     "can_lower_fused_loop_to_low_ir",
     "compile_fused_loop_bundle",
+    "emit_fused_loop_for_target",
     "emit_fused_loop_header",
     "emit_fused_loop_source",
     "fuse_loop_stages",
     "lower_fused_loop_to_low_ir",
+    "lower_fused_loops_to_low_ir_module",
 ]

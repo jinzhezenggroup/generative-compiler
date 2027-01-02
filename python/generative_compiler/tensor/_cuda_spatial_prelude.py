@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import typing
 
-PreludeTarget = typing.Literal["cuda", "cpp", "dual"]
+PreludeTarget = typing.Literal["cuda", "hip", "cpp", "dual"]
 
 
 def emit_spatial_prelude(
@@ -24,42 +24,50 @@ def emit_spatial_prelude(
     ----------
     target:
         - ``"cuda"``: CUDA compilation unit (unconditional ``__device__`` helpers).
-        - ``"cpp"``: Pure host C++17 compilation unit (no CUDA headers).
-        - ``"dual"``: Header-safe dual C++17/CUDA prelude guarded by ``#ifdef __CUDACC__``.
+        - ``"hip"``: AMD ROCm HIP compilation unit (unconditional ``__device__`` helpers).
+        - ``"cpp"``: Pure host C++17 compilation unit (no GPU runtime headers).
+        - ``"dual"``: Header-safe dual C++17 / CUDA / HIP prelude guarded by
+          ``#if defined(__CUDACC__) || defined(__HIPCC__)``.
     detail_namespace:
         Internal namespace holding ``Lattice3D`` and reduction helpers.
     include_headers:
-        Whether to emit ``#include <cmath>`` / ``<cstdint>`` / ``<cuda_runtime.h>``.
+        Whether to emit ``#include <cmath>`` / ``<cstdint>`` and GPU runtime headers.
     """
     hdr = ""
     if include_headers:
         if target == "cuda":
             hdr = "#include <cuda_runtime.h>\n#include <cmath>\n#include <cstdint>\n\n"
+        elif target == "hip":
+            hdr = (
+                "#include <hip/hip_runtime.h>\n#include <cmath>\n#include <cstdint>\n\n"
+            )
         elif target == "cpp":
             hdr = "#include <cmath>\n#include <cstdint>\n\n"
         else:
             hdr = (
                 "#include <cmath>\n"
                 "#include <cstdint>\n"
-                "#ifdef __CUDACC__\n"
+                "#if defined(__HIPCC__)\n"
+                "#include <hip/hip_runtime.h>\n"
+                "#elif defined(__CUDACC__)\n"
                 "#include <cuda_runtime.h>\n"
                 "#endif\n\n"
             )
 
     if target == "cpp":
         hd_qual = "inline"
-    elif target == "cuda":
+    elif target in ("cuda", "hip"):
         hd_qual = "__host__ __device__ __forceinline__"
     else:
         hd_qual = "GC_SPATIAL_HD"
 
     sqrt_fn = (
         "sqrt"
-        if target == "cuda"
+        if target in ("cuda", "hip")
         else ("std::sqrt" if target == "cpp" else "GC_SPATIAL_SQRT")
     )
     sqrt_macro = (
-        "#ifdef __CUDA_ARCH__\n"
+        "#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)\n"
         "#define GC_SPATIAL_SQRT sqrt\n"
         "#else\n"
         "#define GC_SPATIAL_SQRT std::sqrt\n"
@@ -68,7 +76,7 @@ def emit_spatial_prelude(
         else ""
     )
     hd_macro = (
-        "#ifdef __CUDACC__\n"
+        "#if defined(__CUDACC__) || defined(__HIPCC__)\n"
         "#define GC_SPATIAL_HD __host__ __device__ __forceinline__\n"
         "#else\n"
         "#define GC_SPATIAL_HD inline\n"
@@ -81,7 +89,7 @@ def emit_spatial_prelude(
     )
 
     rint_body = (
-        """#ifdef __CUDA_ARCH__
+        """#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (lat.periodic_mask & 1) s0 -= rint(s0);
     if (lat.periodic_mask & 2) s1 -= rint(s1);
     if (lat.periodic_mask & 4) s2 -= rint(s2);
@@ -97,7 +105,7 @@ def emit_spatial_prelude(
     )
 
     ortho_rint_x = (
-        """#ifdef __CUDA_ARCH__
+        """#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
       if ((lat.periodic_mask & 1) && fabs(ddx) > 0.5 * lat.lx) ddx -= lat.lx * rint(ddx * lat.inv_lx);
       if ((lat.periodic_mask & 2) && fabs(ddy) > 0.5 * lat.ly) ddy -= lat.ly * rint(ddy * lat.inv_ly);
       if ((lat.periodic_mask & 4) && fabs(ddz) > 0.5 * lat.lz) ddz -= lat.lz * rint(ddz * lat.inv_lz);
@@ -129,7 +137,7 @@ __device__ __forceinline__ void atomic_add_real(float* addr, float val) {
 }
 
 __device__ __forceinline__ void atomic_add_real(double* addr, double val) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600
+#if defined(__HIP_DEVICE_COMPILE__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600
   atomicAdd(addr, val);
 #else
   auto* addr_ull = reinterpret_cast<unsigned long long int*>(addr);
@@ -155,24 +163,40 @@ __device__ __forceinline__ void atomic_max_pos_f64(double* addr, double val) {
   }
 }
 
+__device__ __forceinline__ double shfl_down_f64(double v, int off) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return __shfl_down(v, off);
+#else
+  return __shfl_down_sync(0xffffffffu, v, off);
+#endif
+}
+
+__device__ __forceinline__ int subgroup_width() {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return warpSize;
+#else
+  return 32;
+#endif
+}
+
 __device__ __forceinline__ void reduce_scalar_warp(double v, double* __restrict__ out) {
-  const unsigned mask = 0xffffffffu;
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
-  if ((threadIdx.x & 31) == 0 && v != 0.0) atomic_add_real(out, v);
+  const int ws = subgroup_width();
+  for (int off = ws >> 1; off > 0; off >>= 1) v += shfl_down_f64(v, off);
+  if ((static_cast<int>(threadIdx.x) & (ws - 1)) == 0 && v != 0.0) atomic_add_real(out, v);
 }
 
 __device__ __forceinline__ void reduce_scalar_cta(double v, double* __restrict__ out) {
-  const unsigned mask = 0xffffffffu;
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+  const int ws = subgroup_width();
+  for (int off = ws >> 1; off > 0; off >>= 1) v += shfl_down_f64(v, off);
   __shared__ double sm[32];
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  const int nwarps = (blockDim.x + 31) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & (ws - 1);
+  const int warp = static_cast<int>(threadIdx.x) / ws;
+  const int nwarps = (static_cast<int>(blockDim.x) + ws - 1) / ws;
   if (lane == 0) sm[warp] = v;
   __syncthreads();
   if (warp == 0) {
     double s = (lane < nwarps) ? sm[lane] : 0.0;
-    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(mask, s, off);
+    for (int off = ws >> 1; off > 0; off >>= 1) s += shfl_down_f64(s, off);
     if (lane == 0 && s != 0.0) atomic_add_real(out, s);
   }
 }
@@ -180,19 +204,19 @@ __device__ __forceinline__ void reduce_scalar_cta(double v, double* __restrict__
 __device__ __forceinline__ void reduce_sym_tensor6_cta(
     double t0, double t1, double t2, double t3, double t4, double t5,
     double* __restrict__ out6) {
-  const unsigned mask = 0xffffffffu;
-  for (int off = 16; off > 0; off >>= 1) {
-    t0 += __shfl_down_sync(mask, t0, off);
-    t1 += __shfl_down_sync(mask, t1, off);
-    t2 += __shfl_down_sync(mask, t2, off);
-    t3 += __shfl_down_sync(mask, t3, off);
-    t4 += __shfl_down_sync(mask, t4, off);
-    t5 += __shfl_down_sync(mask, t5, off);
+  const int ws = subgroup_width();
+  for (int off = ws >> 1; off > 0; off >>= 1) {
+    t0 += shfl_down_f64(t0, off);
+    t1 += shfl_down_f64(t1, off);
+    t2 += shfl_down_f64(t2, off);
+    t3 += shfl_down_f64(t3, off);
+    t4 += shfl_down_f64(t4, off);
+    t5 += shfl_down_f64(t5, off);
   }
   __shared__ double sm[32 * 6];
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  const int nwarps = (blockDim.x + 31) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & (ws - 1);
+  const int warp = static_cast<int>(threadIdx.x) / ws;
+  const int nwarps = (static_cast<int>(blockDim.x) + ws - 1) / ws;
   if (lane == 0) {
     sm[warp * 6 + 0] = t0; sm[warp * 6 + 1] = t1; sm[warp * 6 + 2] = t2;
     sm[warp * 6 + 3] = t3; sm[warp * 6 + 4] = t4; sm[warp * 6 + 5] = t5;
@@ -205,10 +229,14 @@ __device__ __forceinline__ void reduce_sym_tensor6_cta(
   }
 }"""
 
-    if target == "cuda":
+    if target in ("cuda", "hip"):
         cuda_section = "\n" + cuda_helpers + "\n"
     elif target == "dual":
-        cuda_section = "\n#ifdef __CUDACC__\n" + cuda_helpers + "\n#endif\n"
+        cuda_section = (
+            "\n#if defined(__CUDACC__) || defined(__HIPCC__)\n"
+            + cuda_helpers
+            + "\n#endif\n"
+        )
     else:
         cuda_section = ""
 

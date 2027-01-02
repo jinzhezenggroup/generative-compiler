@@ -22,10 +22,14 @@ from ..backends.fused_loop import (
     ReductionSpec,
     ScalarBinding,
     ScalarDType,
+    can_lower_fused_loop_to_low_ir,
     compile_fused_loop_bundle,
+    emit_fused_loop_for_target,
     emit_fused_loop_header,
     emit_fused_loop_source,
     fuse_loop_stages,
+    lower_fused_loop_to_low_ir,
+    lower_fused_loops_to_low_ir_module,
 )
 
 __all__ = [
@@ -41,10 +45,14 @@ __all__ = [
     "ReductionSpec",
     "ScalarBinding",
     "ScalarDType",
+    "can_lower_fused_loop_to_low_ir",
     "compile_fused_loop_bundle",
+    "emit_fused_loop_for_target",
     "emit_fused_loop_header",
     "emit_fused_loop_source",
     "fuse_loop_stages",
+    "lower_fused_loop_to_low_ir",
+    "lower_fused_loops_to_low_ir_module",
 ]
 
 sys.modules[__name__] = _impl
