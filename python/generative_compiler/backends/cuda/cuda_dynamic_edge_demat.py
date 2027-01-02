@@ -34,10 +34,9 @@ import typing
 from dataclasses import dataclass
 from math import prod
 
-from .cuda_dynamic_bss_inline_edge import (
+from ._edge_demat_common import (
     _PURE_EDGE_OPS,
-    _compute_scalar_live_elements,
-    _emit_scalar_edge_subgraph,
+    _SCALAR_VIEW_OPS,
     _f32_lit,
     _f64_lit,
     _is_e_step,
@@ -45,23 +44,25 @@ from .cuda_dynamic_bss_inline_edge import (
     _resolve_static_offset,
     _resolve_static_view_root,
     _tail_shape,
+    _uniform_val_to_float,
+    emit_bwd_gather_io_decls,
+    emit_bwd_host_launch,
+    emit_bwd_subwarp_force_virial_epilogue,
+    emit_edge_force_and_virial_accum,
+    emit_fwd_host_launch,
+    emit_scatter_io_decls,
+    emit_skip_ahead_neighbor_loop,
+    find_csr_edge_inputs,
+    find_unique_edge_grad_output,
+    validate_edge_axis_structural_op,
+)
+from .cuda_dynamic_bss_inline_edge import (
+    _compute_scalar_live_elements,
+    _emit_scalar_edge_subgraph,
 )
 from .cuda_resident_dynamic_plan import SymDim
 
-_VIEW_EDGE_OPS = frozenset(
-    (
-        "input",
-        "constant",
-        "reshape",
-        "broadcast",
-        "transpose",
-        "slice",
-        "concat",
-        "gather",
-        "indexed_gather",
-        "stop_gradient",
-    )
-)
+_VIEW_EDGE_OPS = _SCALAR_VIEW_OPS | frozenset(("input", "constant"))
 
 
 @dataclass(frozen=True)
@@ -344,26 +345,7 @@ def _validate_demat_edge_step(
         if w_elems > 2048 or _resolve_static_offset(plan, static_offsets, w_s) is None:
             return False
 
-    if op == "reduce":
-        if 0 in st.node.attrs.get("axes", ()):
-            return False
-        if st.node.attrs.get("operation", "sum") != "sum":
-            return False
-    if (
-        op in ("concat", "gather", "indexed_gather", "scatter_add")
-        and int(st.node.attrs.get("axis", -1)) == 0
-    ):
-        return False
-    if op == "transpose" and int(st.node.attrs["axes"][0]) != 0:
-        return False
-    return not (
-        op == "slice"
-        and st.node.attrs["ranges"][0]
-        != (
-            0,
-            st.inputs and plan.steps[st.inputs[0]].node.spec.shape[0],
-        )
-    )
+    return validate_edge_axis_structural_op(plan, st, require_sum_reduce=True)
 
 
 def evaluate_edge_demat_cost(
@@ -539,9 +521,11 @@ def evaluate_edge_demat_cost(
         ):
             linear_hoist_preferred = True
 
-    def _reject(reason: str, msg: str) -> EdgeDematCostDecision:
+    def _decision(
+        profitable: bool, reason: str | None, msg: str
+    ) -> EdgeDematCostDecision:
         return EdgeDematCostDecision(
-            profitable=False,
+            profitable=profitable,
             saved_e_slots=len(non_virt),
             saved_bytes_per_edge=saved_bytes,
             fwd_edge_ops=fwd_arith,
@@ -559,81 +543,71 @@ def evaluate_edge_demat_cost(
             fwd_acc_smem_bytes=acc_smem_bytes,
             estimated_occupancy=estimated_occupancy,
             csr_imbalance_factor=csr_imbalance_factor,
-            linear_hoist_preferred=linear_hoist_preferred,
+            linear_hoist_preferred=(
+                linear_hoist_preferred if not profitable else False
+            ),
             net_benefit_score=net_benefit_score,
         )
 
     if out_width < 1 or out_width > max_width or max_hidden_width > max_width:
-        return _reject(
+        return _decision(
+            False,
             "width_exceeds_cap",
             f"Feature width (out_width={out_width}, max_hidden={max_hidden_width}) "
             f"outside supported [1, {max_width}].",
         )
     if linear_hoist_preferred:
-        return _reject(
+        return _decision(
+            False,
             "linear_final_projection_hoist_preferred",
             f"Linear final projection ({linear_final_in_width}->{out_width}) with no "
             f"outer nonlinearity is cheaper hoisted after CSR scatter_add "
             f"(avg_deg={eff_degree:.1f}).",
         )
     if weight_smem_bytes > max_weight_smem_bytes or total_smem_per_block > 49152:
-        return _reject(
+        return _decision(
+            False,
             "weight_smem_exceeds_cap",
             f"Shared-memory footprint (weights={weight_smem_bytes} B, "
             f"block_total={total_smem_per_block} B) exceeds cap "
             f"({max_weight_smem_bytes} B weights / 49152 B block).",
         )
     if total_ops > max_edge_ops:
-        return _reject(
+        return _decision(
+            False,
             "edge_ops_exceed_cap",
             f"Per-edge op count ({total_ops}) exceeds register-remat cap ({max_edge_ops}).",
         )
     if total_gemm_flops_per_edge > 0 and (
         estimated_regs > max_regs_per_thread or estimated_occupancy < min_occupancy
     ):
-        return _reject(
+        return _decision(
+            False,
             "register_pressure_exceeds_cap",
             f"Estimated per-thread registers ({estimated_regs} > {max_regs_per_thread}) "
             f"or occupancy ({estimated_occupancy:.2f} < {min_occupancy:.2f}) risks spills.",
         )
     if saved_bytes < 16 or not non_virt:
-        return _reject(
+        return _decision(
+            False,
             "insufficient_hbm_savings",
             f"Insufficient HBM savings ({saved_bytes} B/edge).",
         )
     if total_gemm_flops_per_edge > 0 and net_benefit_score <= 0.0:
-        return _reject(
+        return _decision(
+            False,
             "recompute_flops_unprofitable",
             f"Reverse recomputation cost ({recompute_flops_per_edge} FLOPs/edge, "
             f"~{recompute_byte_equiv:.1f} B eq.) exceeds imbalance-adjusted HBM savings "
             f"({eff_saved_bytes:.1f} B/edge).",
         )
-    return EdgeDematCostDecision(
-        profitable=True,
-        saved_e_slots=len(non_virt),
-        saved_bytes_per_edge=saved_bytes,
-        fwd_edge_ops=fwd_arith,
-        bwd_edge_ops=bwd_arith,
-        out_width=out_width,
-        rationale=(
-            f"Dematerializing {len(non_virt)} E-axis slots saves {saved_bytes} B/edge "
-            f"({fwd_arith} fwd + {bwd_arith} bwd per-edge arith ops, W={out_width}, "
-            f"max_H={max_hidden_width}, smem_w={weight_smem_bytes} B, "
-            f"est_regs={estimated_regs}, occ={estimated_occupancy:.2f})."
-        ),
-        rejection_reason=None,
-        max_hidden_width=max_hidden_width,
-        weight_smem_bytes=weight_smem_bytes,
-        recompute_flops_per_edge=recompute_flops_per_edge,
-        total_gemm_flops_per_edge=total_gemm_flops_per_edge,
-        estimated_regs_per_thread=estimated_regs,
-        fwd_estimated_regs=fwd_regs,
-        bwd_estimated_regs=bwd_regs,
-        fwd_acc_smem_bytes=acc_smem_bytes,
-        estimated_occupancy=estimated_occupancy,
-        csr_imbalance_factor=csr_imbalance_factor,
-        linear_hoist_preferred=False,
-        net_benefit_score=net_benefit_score,
+    return _decision(
+        True,
+        None,
+        f"Dematerializing {len(non_virt)} E-axis slots saves {saved_bytes} B/edge "
+        f"({fwd_arith} fwd + {bwd_arith} bwd per-edge arith ops, W={out_width}, "
+        f"max_H={max_hidden_width}, smem_w={weight_smem_bytes} B, "
+        f"est_regs={estimated_regs}, occ={estimated_occupancy:.2f}).",
     )
 
 
@@ -657,73 +631,32 @@ def match_general_edge_demat_csr(
     s_offs = static_offsets or {}
 
     # 1. Identify edge-axis runtime inputs (edge_vec, dst_idx, optional dst/src types).
-    edge_vec_step: int | None = None
-    dst_idx_step: int | None = None
-    dst_type_e_step: int | None = None
-    src_type_e_step: int | None = None
-    allowed_e_inputs: set[int] = set()
-    for inp_i in plan.inputs:
-        if not _is_e_step(sym_shapes[inp_i], edge_sym):
-            continue
-        name = plan.steps[inp_i].node.attrs.get("name")
-        if name == "edge_vec":
-            if (
-                sym_shapes[inp_i] != (SymDim(edge_sym, 1), SymDim(None, 3))
-                or plan.steps[inp_i].node.spec.dtype != "float32"
-            ):
-                return None
-            edge_vec_step = inp_i
-            allowed_e_inputs.add(inp_i)
-        elif (
-            canonical_dst_idx_step is not None and inp_i == canonical_dst_idx_step
-        ) or (canonical_dst_idx_step is None and name == "dst_idx"):
-            if (
-                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
-                or plan.steps[inp_i].node.spec.dtype != "int64"
-            ):
-                return None
-            dst_idx_step = inp_i
-            allowed_e_inputs.add(inp_i)
-        elif name == "dst_type_e":
-            if (
-                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
-                or plan.steps[inp_i].node.spec.dtype != "int64"
-            ):
-                return None
-            dst_type_e_step = inp_i
-            allowed_e_inputs.add(inp_i)
-        elif name == "src_type_e":
-            if (
-                sym_shapes[inp_i] != (SymDim(edge_sym, 1),)
-                or plan.steps[inp_i].node.spec.dtype != "int64"
-            ):
-                return None
-            src_type_e_step = inp_i
-            allowed_e_inputs.add(inp_i)
-        else:
-            # Unexpected E-axis input (e.g. src_idx, edge_mask, pair_*): bail safely.
-            return None
-
-    if edge_vec_step is None or dst_idx_step is None:
+    found_inputs = find_csr_edge_inputs(
+        plan,
+        sym_shapes,
+        edge_sym=edge_sym,
+        canonical_dst_idx_step=canonical_dst_idx_step,
+        require_dst_idx=True,
+    )
+    if found_inputs is None:
         return None
+    edge_vec_step, dst_idx_opt, dst_type_e_step, src_type_e_step, allowed_e_inputs = (
+        found_inputs
+    )
+    if dst_idx_opt is None:
+        return None
+    dst_idx_step = dst_idx_opt
 
     # 2. Verify edge_grad output exists and is the ONLY edge-axis program output.
-    outputs_map = dict(plan.outputs)
-    edge_grad_step = outputs_map.get("edge_grad")
-    if (
-        edge_grad_step is None
-        or edge_grad_step in excluded_steps
-        or edge_grad_step in u_consts
-    ):
+    edge_grad_step = find_unique_edge_grad_output(
+        plan,
+        sym_shapes,
+        edge_sym=edge_sym,
+        excluded_steps=excluded_steps,
+        uniform_constants=u_consts,
+    )
+    if edge_grad_step is None:
         return None
-    if (
-        sym_shapes[edge_grad_step] != (SymDim(edge_sym, 1), SymDim(None, 3))
-        or plan.steps[edge_grad_step].node.spec.dtype != "float32"
-    ):
-        return None
-    for out_name, out_s in outputs_map.items():
-        if out_name != "edge_grad" and _is_e_step(sym_shapes[out_s], edge_sym):
-            return None
 
     # 3. Locate all forward runtime_indexed_scatter_add(payload_e, dst_idx) with axes == (0,).
     fwd_scatters_list: list[EdgeDematScatterSpec] = []
@@ -828,12 +761,7 @@ def match_general_edge_demat_csr(
             if dout_dt == "float64" and dout_w > 4:
                 return None
             if cand_dout in u_consts:
-                uval = u_consts[cand_dout]
-                cand_uconst: float | None = (
-                    float(uval[0]) / float(uval[1])
-                    if isinstance(uval, tuple) and len(uval) == 2
-                    else float(typing.cast("float", uval))
-                )
+                cand_uconst: float | None = _uniform_val_to_float(u_consts[cand_dout])
                 cand_dout_slot: int | None = None
             else:
                 if not (cand_dout < edge_grad_step):
@@ -1314,58 +1242,33 @@ def emit_general_edge_demat_kernels(
         allow_inline_spline_deriv=False,
     )
 
-    # For non-lockstep forward paths (per-lane SMEM or pure-reg), flush each
-    # scatter channel into its accumulator immediately once its producers finish
-    # so independent subgraphs never stay live simultaneously in registers.
+    # Flush each scatter channel into its accumulator immediately once its producers
+    # finish (per-lane SMEM / pure-reg direct flush, or lockstep subwarp shuffle flush).
     fwd_inc_sinks: list[tuple[int, int, str]] | None = None
-    if use_per_lane_smem_fwd or total_smem_fwd_w == 0:
+    if use_per_lane_smem_fwd or total_smem_fwd_w == 0 or not use_dyn_per_lane_smem_fwd:
+        lockstep_flush = not (use_per_lane_smem_fwd or total_smem_fwd_w == 0)
         fwd_inc_sinks = []
         for sc_i, sc in enumerate(m.fwd_scatters):
             if sc_i in smem_fwd_offs:
                 off_s = smem_fwd_offs[sc_i]
                 for k in range(sc.width):
-                    fwd_inc_sinks.append(
+                    tmpl = (
                         (
-                            sc.payload_step,
-                            k,
-                            f"smem_acc[{off_s + k}][tid] += ({{expr}});",
+                            f"{{{{ float vk = active ? ({{expr}}) : 0.0f; "
+                            f"vk += __shfl_down_sync(sub_mask, vk, 4, kSubW); "
+                            f"vk += __shfl_down_sync(sub_mask, vk, 2, kSubW); "
+                            f"vk += __shfl_down_sync(sub_mask, vk, 1, kSubW); "
+                            f"if (l_sub == 0) smem_acc[{off_s + k}][sw_id] += vk; }}}}"
                         )
+                        if lockstep_flush
+                        else f"smem_acc[{off_s + k}][tid] += ({{expr}});"
                     )
+                    fwd_inc_sinks.append((sc.payload_step, k, tmpl))
             else:
+                guard = "if (active) " if lockstep_flush else ""
                 for k in range(sc.width):
                     fwd_inc_sinks.append(
-                        (sc.payload_step, k, f"acc_{sc_i}[{k}] += ({{expr}});")
-                    )
-    elif not use_dyn_per_lane_smem_fwd:
-        # Incremental lockstep subwarp shuffle flush into transposed SMEM[W][kSwPerBlk]:
-        # flushes each payload channel immediately on production so wide graphs
-        # stay within <= 128 regs/thread with zero local spills and 4x higher occupancy.
-        fwd_inc_sinks = []
-        for sc_i, sc in enumerate(m.fwd_scatters):
-            if sc_i in smem_fwd_offs:
-                off_s = smem_fwd_offs[sc_i]
-                for k in range(sc.width):
-                    fwd_inc_sinks.append(
-                        (
-                            sc.payload_step,
-                            k,
-                            (
-                                f"{{{{ float vk = active ? ({{expr}}) : 0.0f; "
-                                f"vk += __shfl_down_sync(sub_mask, vk, 4, kSubW); "
-                                f"vk += __shfl_down_sync(sub_mask, vk, 2, kSubW); "
-                                f"vk += __shfl_down_sync(sub_mask, vk, 1, kSubW); "
-                                f"if (l_sub == 0) smem_acc[{off_s + k}][sw_id] += vk; }}}}"
-                            ),
-                        )
-                    )
-            else:
-                for k in range(sc.width):
-                    fwd_inc_sinks.append(
-                        (
-                            sc.payload_step,
-                            k,
-                            f"if (active) acc_{sc_i}[{k}] += ({{expr}});",
-                        )
+                        (sc.payload_step, k, f"{guard}acc_{sc_i}[{k}] += ({{expr}});")
                     )
 
     # --- 1. Emit SSA forward subgraph ---
@@ -1493,9 +1396,8 @@ def emit_general_edge_demat_kernels(
     eg_exprs = bwd_exprs[m.edge_grad_step]
 
     # --- 3. Assemble Forward CSR kernel ---
-    fwd_out_params = ",\n    ".join(
-        f"{'double' if sc.dtype == 'float64' else 'float'}* __restrict__ d_Out_{sc_i}"
-        for sc_i, sc in enumerate(m.fwd_scatters)
+    fwd_out_params, fwd_buf_decls, fwd_memsets, fwd_out_args = emit_scatter_io_decls(
+        m.fwd_scatters, fwd_out_dyn_slots
     )
     fwd_reg_decls: list[str] = []
     for sc_i, sc in enumerate(m.fwd_scatters):
@@ -1527,37 +1429,18 @@ def emit_general_edge_demat_kernels(
         )
 
     fwd_body_stmts = "\n".join(f"      {s}" for s in fwd_stmts)
-    if use_per_lane_smem_fwd:
-        # Per-lane bank-conflict-free SMEM accumulation with active-edge
-        # skip-ahead compaction: each lane advances past Verlet-skin edges
-        # (r2 >= rcut_sq) before entering the heavy scalar body, eliminating
-        # ~50% SIMT warp-divergence waste with zero extra SMEM or warp shuffles.
-        fwd_loop_code = (
-            f"  int32_t e = beg + s * kSubW + l_sub;\n"
-            f"  while (true) {{\n"
-            f"    float dx = 0.0f, dy = 0.0f, dz = 0.0f;\n"
-            f"    int64_t tj = 0;\n"
-            f"    bool found = false;\n"
-            f"    while (e < end) {{\n"
-            f"      const int32_t j = __ldg(d_col_idx + e);\n"
-            f"      const float4 xj4 = __ldg(d_x4 + j);\n"
-            f"      dx = xj4.x - xi4.x;\n"
-            f"      dy = xj4.y - xi4.y;\n"
-            f"      dz = xj4.z - xi4.z;\n"
-            f"      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));\n"
-            f"      e += kSplit * kSubW;\n"
-            f"      if (r2 > 1e-12f && r2 < rcut_sq) {{\n"
-            f"        tj = static_cast<int64_t>(__float_as_int(xj4.w));\n"
-            f"        found = true;\n"
-            f"        break;\n"
-            f"      }}\n"
-            f"    }}\n"
-            f"    if (!found) break;\n"
-            f"    {{\n"
-            f"      (void)ti; (void)tj; (void)static_arena;\n"
-            f"{fwd_body_stmts}\n    }}\n  }}"
+    if use_per_lane_smem_fwd or total_smem_fwd_w == 0:
+        # Per-lane SMEM or pure-register accumulation with active-edge skip-ahead
+        # compaction: each lane advances past Verlet-skin edges before entering the
+        # heavy scalar body, eliminating ~50% SIMT warp-divergence waste.
+        fwd_loop_code = emit_skip_ahead_neighbor_loop(
+            init_e="beg + s * kSubW + l_sub",
+            step_e="kSplit * kSubW",
+            body=fwd_body_stmts,
+            need_j=False,
+            void_silencers="(void)ti; (void)tj; (void)static_arena;",
         )
-    elif total_smem_fwd_w > 0:
+    else:
         # Lockstep sub-warp loop with active-edge skip-ahead compaction: each lane
         # advances past Verlet-skin edges so all 8 lanes evaluate active edges in
         # lockstep, then reduces 8->1 via 3 warp shuffles with zero SMEM atomics.
@@ -1607,168 +1490,47 @@ def emit_general_edge_demat_kernels(
             f"      (void)ti; (void)tj; (void)static_arena;\n"
             f"{fwd_body_stmts}{fwd_accum_tail}\n    }}\n  }}"
         )
-    else:
-        # Pure register accumulation (W <= 16) with active-edge skip-ahead compaction!
-        fwd_loop_code = (
-            f"  int32_t e = beg + s * kSubW + l_sub;\n"
-            f"  while (true) {{\n"
-            f"    float dx = 0.0f, dy = 0.0f, dz = 0.0f;\n"
-            f"    int64_t tj = 0;\n"
-            f"    bool found = false;\n"
-            f"    while (e < end) {{\n"
-            f"      const int32_t j = __ldg(d_col_idx + e);\n"
-            f"      const float4 xj4 = __ldg(d_x4 + j);\n"
-            f"      dx = xj4.x - xi4.x;\n"
-            f"      dy = xj4.y - xi4.y;\n"
-            f"      dz = xj4.z - xi4.z;\n"
-            f"      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));\n"
-            f"      e += kSplit * kSubW;\n"
-            f"      if (r2 > 1e-12f && r2 < rcut_sq) {{\n"
-            f"        tj = static_cast<int64_t>(__float_as_int(xj4.w));\n"
-            f"        found = true;\n"
-            f"        break;\n"
-            f"      }}\n"
-            f"    }}\n"
-            f"    if (!found) break;\n"
-            f"    {{\n"
-            f"      (void)ti; (void)tj; (void)static_arena;\n"
-            f"{fwd_body_stmts}\n    }}\n  }}"
-        )
 
-    fwd_store_lines: list[str] = []
-    if total_smem_fwd_w > 0 and not use_per_lane_smem_fwd:
-        fwd_store_lines.append("  __syncwarp(sub_mask);")
-    for sc_i, sc in enumerate(m.fwd_scatters):
-        ct = "double" if sc.dtype == "float64" else "float"
-        if sc_i in smem_fwd_offs:
-            off_s = smem_fwd_offs[sc_i]
-            if use_per_lane_smem_fwd:
-                fwd_store_lines.append(
-                    f"  {{\n"
-                    f"    float* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
-                    f"    #pragma unroll\n"
-                    f"    for (int k = 0; k < {sc.width}; ++k) {{\n"
-                    f"      float vk = smem_acc[{off_s} + k][tid];\n"
-                    f"      #pragma unroll\n"
-                    f"      for (int off = kSubW / 2; off >= 1; off >>= 1) {{\n"
-                    f"        vk += __shfl_down_sync(sub_mask, vk, off, kSubW);\n"
-                    f"      }}\n"
-                    f"      if (l_sub == 0) {{\n"
-                    f"        if constexpr (kSplit == 1) out_i[k] = vk;\n"
-                    f"        else atomicAdd(out_i + k, vk);\n"
-                    f"      }}\n"
-                    f"    }}\n"
-                    f"  }}"
-                )
-            else:
-                fwd_store_lines.append(
-                    f"  {{\n"
-                    f"    float* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
-                    f"    #pragma unroll\n"
-                    f"    for (int k = l_sub; k < {sc.width}; k += kSubW) {{\n"
-                    f"      if constexpr (kSplit == 1) out_i[k] = smem_acc[{off_s} + k][sw_id];\n"
-                    f"      else atomicAdd(out_i + k, smem_acc[{off_s} + k][sw_id]);\n"
-                    f"    }}\n"
-                    f"  }}"
-                )
-        else:
-            fwd_store_lines.append(
-                f"  {{\n"
-                f"    #pragma unroll\n"
-                f"    for (int k = 0; k < {sc.width}; ++k) {{\n"
-                f"      #pragma unroll\n"
-                f"      for (int off = kSubW / 2; off >= 1; off >>= 1) {{\n"
-                f"        acc_{sc_i}[k] += __shfl_down_sync(sub_mask, acc_{sc_i}[k], off, kSubW);\n"
-                f"      }}\n"
-                f"    }}\n"
-                f"    if (l_sub == 0) {{\n"
-                f"      {ct}* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
-                f"      #pragma unroll\n"
-                f"      for (int k = 0; k < {sc.width}; ++k) {{\n"
-                f"        if constexpr (kSplit == 1) out_i[k] = acc_{sc_i}[k];\n"
-                f"        else atomicAdd(out_i + k, acc_{sc_i}[k]);\n"
-                f"      }}\n"
-                f"    }}\n"
-                f"  }}"
-            )
-
-    fwd_hoist_code = (
-        "\n".join(f"  {s}" for s in fwd_hoist_stmts) + "\n" if fwd_hoist_stmts else ""
-    )
-    fwd_kernel = f"""template <int kSplit>
-__global__ void __launch_bounds__({fwd_lb_arg}) {prefix}edge_demat_fwd_csr(
-    int32_t n_nodes,
-    const int32_t* __restrict__ d_row_ptr,
-    const int32_t* __restrict__ d_col_idx,
-    const float4* __restrict__ d_x4,
-    const uint8_t* __restrict__ static_arena,
-    float rcut_sq,
-    {fwd_out_params}) {{
-  constexpr int kBlk = {fwd_block_threads};
-  constexpr int kSubW = {fwd_sub_w};
-  constexpr int kSwPerBlk = {fwd_sw_per_blk};
-
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int sw_id = tid / kSubW;
-  const int l_sub = tid & (kSubW - 1);
-  const unsigned sub_mask = ((1u << kSubW) - 1u) << ((lane / kSubW) * kSubW);
-
-  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
-  const int32_t i = gid / kSplit;
-  const int s = gid % kSplit;
-  if (i >= n_nodes) return;
-
-{fwd_smem_decl}{fwd_smem_init}{chr(10).join(fwd_reg_decls)}
-  const int32_t beg = d_row_ptr[i];
-  const int32_t end = d_row_ptr[i + 1];
-  const float4 xi4 = __ldg(d_x4 + i);
-  const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
-  (void)ti; (void)static_arena;
-{fwd_hoist_code}
-{fwd_loop_code}
-{chr(10).join(fwd_store_lines)}
-}}"""
-
-    fwd_dynsmem_kernel = ""
-    fwd_dynsmem_init_fn = ""
-    if use_dyn_per_lane_smem_fwd:
-        dyn_accum_lines: list[str] = []
-        for sc_i, sc in enumerate(m.fwd_scatters):
-            p_exprs = fwd_exprs[sc.payload_step]
-            if sc_i in smem_fwd_offs:
-                off_s = smem_fwd_offs[sc_i]
-                for k in range(sc.width):
-                    dyn_accum_lines.append(
-                        f"      smem_acc[{(off_s + k)} * kBlk + tid] += ({p_exprs[k]});"
-                    )
-            else:
-                for k in range(sc.width):
-                    dyn_accum_lines.append(f"      acc_{sc_i}[{k}] += ({p_exprs[k]});")
-        dyn_store_lines: list[str] = []
+    def _emit_fwd_store_lines(*, per_lane_smem_expr: str | None) -> list[str]:
+        lines: list[str] = []
+        if total_smem_fwd_w > 0 and per_lane_smem_expr is None:
+            lines.append("  __syncwarp(sub_mask);")
         for sc_i, sc in enumerate(m.fwd_scatters):
             ct = "double" if sc.dtype == "float64" else "float"
             if sc_i in smem_fwd_offs:
                 off_s = smem_fwd_offs[sc_i]
-                dyn_store_lines.append(
-                    f"  {{\n"
-                    f"    float* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
-                    f"    #pragma unroll\n"
-                    f"    for (int k = 0; k < {sc.width}; ++k) {{\n"
-                    f"      float vk = smem_acc[({off_s} + k) * kBlk + tid];\n"
-                    f"      #pragma unroll\n"
-                    f"      for (int off = kSubW / 2; off >= 1; off >>= 1) {{\n"
-                    f"        vk += __shfl_down_sync(sub_mask, vk, off, kSubW);\n"
-                    f"      }}\n"
-                    f"      if (l_sub == 0) {{\n"
-                    f"        if constexpr (kSplit == 1) out_i[k] = vk;\n"
-                    f"        else atomicAdd(out_i + k, vk);\n"
-                    f"      }}\n"
-                    f"    }}\n"
-                    f"  }}"
-                )
+                if per_lane_smem_expr is not None:
+                    smem_rd = per_lane_smem_expr.format(off_s=off_s)
+                    lines.append(
+                        f"  {{\n"
+                        f"    float* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
+                        f"    #pragma unroll\n"
+                        f"    for (int k = 0; k < {sc.width}; ++k) {{\n"
+                        f"      float vk = {smem_rd};\n"
+                        f"      #pragma unroll\n"
+                        f"      for (int off = kSubW / 2; off >= 1; off >>= 1) {{\n"
+                        f"        vk += __shfl_down_sync(sub_mask, vk, off, kSubW);\n"
+                        f"      }}\n"
+                        f"      if (l_sub == 0) {{\n"
+                        f"        if constexpr (kSplit == 1) out_i[k] = vk;\n"
+                        f"        else atomicAdd(out_i + k, vk);\n"
+                        f"      }}\n"
+                        f"    }}\n"
+                        f"  }}"
+                    )
+                else:
+                    lines.append(
+                        f"  {{\n"
+                        f"    float* out_i = d_Out_{sc_i} + static_cast<int64_t>(i) * {sc.width}LL;\n"
+                        f"    #pragma unroll\n"
+                        f"    for (int k = l_sub; k < {sc.width}; k += kSubW) {{\n"
+                        f"      if constexpr (kSplit == 1) out_i[k] = smem_acc[{off_s} + k][sw_id];\n"
+                        f"      else atomicAdd(out_i + k, smem_acc[{off_s} + k][sw_id]);\n"
+                        f"    }}\n"
+                        f"  }}"
+                    )
             else:
-                dyn_store_lines.append(
+                lines.append(
                     f"  {{\n"
                     f"    #pragma unroll\n"
                     f"    for (int k = 0; k < {sc.width}; ++k) {{\n"
@@ -1787,9 +1549,25 @@ __global__ void __launch_bounds__({fwd_lb_arg}) {prefix}edge_demat_fwd_csr(
                     f"    }}\n"
                     f"  }}"
                 )
-        fwd_dynsmem_kernel = f"""
-template <int kSplit>
-__global__ void __launch_bounds__(64) {prefix}edge_demat_fwd_csr_dynsmem(
+        return lines
+
+    fwd_hoist_code = (
+        "\n".join(f"  {s}" for s in fwd_hoist_stmts) + "\n" if fwd_hoist_stmts else ""
+    )
+
+    def _render_demat_fwd_kernel(
+        *,
+        name: str,
+        lb_arg: str,
+        k_blk: int,
+        k_sub_w: int,
+        k_sw_per_blk: int,
+        smem_setup: str,
+        loop_code: str,
+        store_lines: list[str],
+    ) -> str:
+        return f"""template <int kSplit>
+__global__ void __launch_bounds__({lb_arg}) {name}(
     int32_t n_nodes,
     const int32_t* __restrict__ d_row_ptr,
     const int32_t* __restrict__ d_col_idx,
@@ -1797,9 +1575,9 @@ __global__ void __launch_bounds__(64) {prefix}edge_demat_fwd_csr_dynsmem(
     const uint8_t* __restrict__ static_arena,
     float rcut_sq,
     {fwd_out_params}) {{
-  constexpr int kBlk = 64;
-  constexpr int kSubW = 8;
-  constexpr int kSwPerBlk = 8;
+  constexpr int kBlk = {k_blk};
+  constexpr int kSubW = {k_sub_w};
+  constexpr int kSwPerBlk = {k_sw_per_blk};
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -1812,32 +1590,80 @@ __global__ void __launch_bounds__(64) {prefix}edge_demat_fwd_csr_dynsmem(
   const int s = gid % kSplit;
   if (i >= n_nodes) return;
 
-  extern __shared__ float smem_acc[];
-  #pragma unroll
-  for (int k = 0; k < {total_smem_fwd_w}; ++k) smem_acc[k * kBlk + tid] = 0.0f;
-{chr(10).join(fwd_reg_decls)}
+{smem_setup}{chr(10).join(fwd_reg_decls)}
   const int32_t beg = d_row_ptr[i];
   const int32_t end = d_row_ptr[i + 1];
   const float4 xi4 = __ldg(d_x4 + i);
   const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
   (void)ti; (void)static_arena;
 {fwd_hoist_code}
-  for (int32_t e = beg + s * kSubW + l_sub; e < end; e += kSplit * kSubW) {{
-    const int32_t j = __ldg(d_col_idx + e);
-    const float4 xj4 = __ldg(d_x4 + j);
-    const float dx = xj4.x - xi4.x;
-    const float dy = xj4.y - xi4.y;
-    const float dz = xj4.z - xi4.z;
-    const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-    if (r2 > 1e-12f && r2 < rcut_sq) {{
-      const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));
-      (void)ti; (void)tj; (void)static_arena;
-{fwd_body_stmts}
-{chr(10).join(dyn_accum_lines)}
-    }}
-  }}
-{chr(10).join(dyn_store_lines)}
+{loop_code}
+{chr(10).join(store_lines)}
 }}"""
+
+    fwd_store_lines = _emit_fwd_store_lines(
+        per_lane_smem_expr="smem_acc[{off_s} + k][tid]"
+        if use_per_lane_smem_fwd
+        else None
+    )
+    fwd_kernel = _render_demat_fwd_kernel(
+        name=f"{prefix}edge_demat_fwd_csr",
+        lb_arg=fwd_lb_arg,
+        k_blk=fwd_block_threads,
+        k_sub_w=fwd_sub_w,
+        k_sw_per_blk=fwd_sw_per_blk,
+        smem_setup=fwd_smem_decl + fwd_smem_init,
+        loop_code=fwd_loop_code,
+        store_lines=fwd_store_lines,
+    )
+
+    fwd_dynsmem_kernel = ""
+    fwd_dynsmem_init_fn = ""
+    if use_dyn_per_lane_smem_fwd:
+        dyn_accum_lines: list[str] = []
+        for sc_i, sc in enumerate(m.fwd_scatters):
+            p_exprs = fwd_exprs[sc.payload_step]
+            if sc_i in smem_fwd_offs:
+                off_s = smem_fwd_offs[sc_i]
+                for k in range(sc.width):
+                    dyn_accum_lines.append(
+                        f"      smem_acc[{(off_s + k)} * kBlk + tid] += ({p_exprs[k]});"
+                    )
+            else:
+                for k in range(sc.width):
+                    dyn_accum_lines.append(f"      acc_{sc_i}[{k}] += ({p_exprs[k]});")
+        dyn_loop_code = (
+            f"  for (int32_t e = beg + s * kSubW + l_sub; e < end; e += kSplit * kSubW) {{\n"
+            f"    const int32_t j = __ldg(d_col_idx + e);\n"
+            f"    const float4 xj4 = __ldg(d_x4 + j);\n"
+            f"    const float dx = xj4.x - xi4.x;\n"
+            f"    const float dy = xj4.y - xi4.y;\n"
+            f"    const float dz = xj4.z - xi4.z;\n"
+            f"    const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));\n"
+            f"    if (r2 > 1e-12f && r2 < rcut_sq) {{\n"
+            f"      const int64_t tj = static_cast<int64_t>(__float_as_int(xj4.w));\n"
+            f"      (void)ti; (void)tj; (void)static_arena;\n"
+            f"{fwd_body_stmts}\n"
+            f"{chr(10).join(dyn_accum_lines)}\n"
+            f"    }}\n"
+            f"  }}"
+        )
+        fwd_dynsmem_kernel = "\n" + _render_demat_fwd_kernel(
+            name=f"{prefix}edge_demat_fwd_csr_dynsmem",
+            lb_arg="64",
+            k_blk=64,
+            k_sub_w=8,
+            k_sw_per_blk=8,
+            smem_setup=(
+                "  extern __shared__ float smem_acc[];\n"
+                "  #pragma unroll\n"
+                f"  for (int k = 0; k < {total_smem_fwd_w}; ++k) smem_acc[k * kBlk + tid] = 0.0f;\n"
+            ),
+            loop_code=dyn_loop_code,
+            store_lines=_emit_fwd_store_lines(
+                per_lane_smem_expr="smem_acc[({off_s} + k) * kBlk + tid]"
+            ),
+        )
         fwd_dynsmem_init_fn = f"""
 static bool {prefix}edge_demat_dynsmem_ok = false;
 static inline void {prefix}edge_demat_init_dynsmem() {{
@@ -1855,23 +1681,9 @@ static inline void {prefix}edge_demat_init_dynsmem() {{
     dyn_bwd_gathers = [
         (g_i, g) for g_i, g in enumerate(m.bwd_gathers) if g.d_out_step is not None
     ]
-    bwd_in_params = "".join(
-        f",\n    const {'double' if g.dtype == 'float64' else 'float'}* __restrict__ d_dOut_{g_i}"
-        for g_i, g in dyn_bwd_gathers
+    bwd_in_params, bwd_in_decls, bwd_in_args = emit_bwd_gather_io_decls(
+        dyn_bwd_gathers, bwd_in_dyn_slots
     )
-    bwd_step_params = "".join(
-        f", const {'double' if g.dtype == 'float64' else 'float'}* __restrict__ dout_g{g_i}"
-        for g_i, g in dyn_bwd_gathers
-        if g_i not in smem_bwd_offs
-    )
-    if total_smem_bwd_w > 0:
-        bwd_step_params += ", const float* __restrict__ dout_sm"
-
-    bwd_step_args = "".join(
-        f", dout_g{g_i}" for g_i, g in dyn_bwd_gathers if g_i not in smem_bwd_offs
-    )
-    if total_smem_bwd_w > 0:
-        bwd_step_args += ", dout_sm"
 
     bwd_load_lines: list[str] = []
     if total_smem_bwd_w > 0:
@@ -1912,6 +1724,23 @@ static inline void {prefix}edge_demat_init_dynsmem() {{
         "\n".join(f"  {s}" for s in bwd_hoist_stmts) + "\n" if bwd_hoist_stmts else ""
     )
     bwd_body_stmts = "\n".join(f"      {s}" for s in bwd_stmts)
+    bwd_edge_body = (
+        f"{bwd_body_stmts}\n"
+        f"      const float gx = {eg_exprs[0]};\n"
+        f"      const float gy = {eg_exprs[1]};\n"
+        f"      const float gz = {eg_exprs[2]};\n"
+        f"{emit_edge_force_and_virial_accum(indent='      ')}"
+    )
+    bwd_loop_code = emit_skip_ahead_neighbor_loop(
+        init_e="beg + s * kSubW + l_sub",
+        step_e="kSplit * kSubW",
+        body=bwd_edge_body,
+        need_j=True,
+        void_silencers="(void)tj;",
+    )
+    bwd_epilogue = emit_bwd_subwarp_force_virial_epilogue(
+        sub_w_expr="kSubW", block_threads=bwd_block_threads
+    )
     bwd_kernel = f"""template <int kSplit, bool kVirial, bool kAtomVirial>
 __global__ void __launch_bounds__({bwd_lb_arg}) {prefix}edge_demat_bwd_csr(
     int32_t n_nodes,
@@ -1948,164 +1777,18 @@ __global__ void __launch_bounds__({bwd_lb_arg}) {prefix}edge_demat_bwd_csr(
   float fx_i = 0.0f, fy_i = 0.0f, fz_i = 0.0f;
   float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f;
 
-  int32_t e = beg + s * kSubW + l_sub;
-  while (true) {{
-    int32_t j = 0;
-    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
-    int64_t tj = 0;
-    bool found = false;
-    while (e < end) {{
-      j = __ldg(d_col_idx + e);
-      const float4 xj4 = __ldg(d_x4 + j);
-      dx = xj4.x - xi4.x;
-      dy = xj4.y - xi4.y;
-      dz = xj4.z - xi4.z;
-      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-      e += kSplit * kSubW;
-      if (r2 > 1e-12f && r2 < rcut_sq) {{
-        tj = static_cast<int64_t>(__float_as_int(xj4.w));
-        found = true;
-        break;
-      }}
-    }}
-    if (!found) break;
-    {{
-      (void)tj;
-{bwd_body_stmts}
-      const float gx = {eg_exprs[0]};
-      const float gy = {eg_exprs[1]};
-      const float gz = {eg_exprs[2]};
-      fx_i += gx;
-      fy_i += gy;
-      fz_i += gz;
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 0ULL, -gx);
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 1ULL, -gy);
-      atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + 2ULL, -gz);
-      if constexpr (kVirial || kAtomVirial) {{
-        const float w0 = -dx * gx;
-        const float w1 = -dy * gy;
-        const float w2 = -dz * gz;
-        const float w3 = -0.5f * fmaf(dx, gy, dy * gx);
-        const float w4 = -0.5f * fmaf(dx, gz, dz * gx);
-        const float w5 = -0.5f * fmaf(dy, gz, dz * gy);
-        v0 += w0; v1 += w1; v2 += w2;
-        v3 += w3; v4 += w4; v5 += w5;
-        if constexpr (kAtomVirial) {{
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 0ULL, 0.5 * static_cast<double>(w0));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 1ULL, 0.5 * static_cast<double>(w1));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 2ULL, 0.5 * static_cast<double>(w2));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 3ULL, 0.5 * static_cast<double>(w3));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 4ULL, 0.5 * static_cast<double>(w4));
-          atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 5ULL, 0.5 * static_cast<double>(w5));
-        }}
-      }}
-    }}
-  }}
+{bwd_loop_code}
 
-  #pragma unroll
-  for (int off = kSubW / 2; off >= 1; off >>= 1) {{
-    fx_i += __shfl_down_sync(sub_mask, fx_i, off, kSubW);
-    fy_i += __shfl_down_sync(sub_mask, fy_i, off, kSubW);
-    fz_i += __shfl_down_sync(sub_mask, fz_i, off, kSubW);
-  }}
-  if constexpr (kVirial || kAtomVirial) {{
-    #pragma unroll
-    for (int off = kSubW / 2; off >= 1; off >>= 1) {{
-      v0 += __shfl_down_sync(sub_mask, v0, off, kSubW);
-      v1 += __shfl_down_sync(sub_mask, v1, off, kSubW);
-      v2 += __shfl_down_sync(sub_mask, v2, off, kSubW);
-      v3 += __shfl_down_sync(sub_mask, v3, off, kSubW);
-      v4 += __shfl_down_sync(sub_mask, v4, off, kSubW);
-      v5 += __shfl_down_sync(sub_mask, v5, off, kSubW);
-    }}
-  }}
-  if (l_sub == 0) {{
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 0ULL, fx_i);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 1ULL, fy_i);
-    atomicAdd(d_f_f32 + static_cast<size_t>(i) * 4ULL + 2ULL, fz_i);
-    if constexpr (kVirial) {{
-      cv0 = static_cast<double>(v0); cv1 = static_cast<double>(v1); cv2 = static_cast<double>(v2);
-      cv3 = static_cast<double>(v3); cv4 = static_cast<double>(v4); cv5 = static_cast<double>(v5);
-    }}
-    if constexpr (kAtomVirial) {{
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 1ULL, 0.5 * static_cast<double>(v1));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 2ULL, 0.5 * static_cast<double>(v2));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
-      atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
-    }}
-  }}
-  }}
-  if constexpr (kVirial) {{
-    #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {{
-      cv0 += __shfl_down_sync(0xffffffffu, cv0, off);
-      cv1 += __shfl_down_sync(0xffffffffu, cv1, off);
-      cv2 += __shfl_down_sync(0xffffffffu, cv2, off);
-      cv3 += __shfl_down_sync(0xffffffffu, cv3, off);
-      cv4 += __shfl_down_sync(0xffffffffu, cv4, off);
-      cv5 += __shfl_down_sync(0xffffffffu, cv5, off);
-    }}
-    constexpr int kNumWarps = ({bwd_block_threads} + 31) / 32;
-    __shared__ double s_vir[kNumWarps][6];
-    const int wid = threadIdx.x >> 5;
-    if (lane == 0) {{
-      s_vir[wid][0] = cv0; s_vir[wid][1] = cv1; s_vir[wid][2] = cv2;
-      s_vir[wid][3] = cv3; s_vir[wid][4] = cv4; s_vir[wid][5] = cv5;
-    }}
-    __syncthreads();
-    if (threadIdx.x < 6) {{
-      double tot = 0.0;
-      #pragma unroll
-      for (int w = 0; w < kNumWarps; ++w) tot += s_vir[w][threadIdx.x];
-      if (tot != 0.0) atomicAdd(d_virial6 + threadIdx.x, tot);
-    }}
-  }}
+{bwd_epilogue}
 }}"""
 
-    if subwarp_fwd_res is not None:
-        sw_fwd_kernel, sw_fwd_launch = subwarp_fwd_res
-        code = f"""
-namespace {prefix}edge_demat {{
-
-{sw_fwd_kernel}
-{bwd_kernel}
-
-}} // namespace {prefix}edge_demat
-"""
-        fwd_launch = sw_fwd_launch
-        load_stmts = ""
-    else:
-        code = f"""
-namespace {prefix}edge_demat {{
-
-{fwd_kernel}
-{fwd_dynsmem_kernel}
-{fwd_dynsmem_init_fn}
-{bwd_kernel}
-
-}} // namespace {prefix}edge_demat
-"""
-
     # --- 5. Assemble host launch snippets ---
-    fwd_buf_decls = "\n".join(
-        f"    {'double' if sc.dtype == 'float64' else 'float'}* out_buf_{sc_i} = "
-        f"reinterpret_cast<{'double' if sc.dtype == 'float64' else 'float'}*>(ctx->dynamic_arena + ctx->dyn_offsets[{fwd_out_dyn_slots[sc_i]}]);"
-        for sc_i, sc in enumerate(m.fwd_scatters)
-    )
-    fwd_memsets = "\n".join(
-        f"        cudaMemsetAsync(out_buf_{sc_i}, 0, static_cast<size_t>(n_nodes) * {sc.width}ULL * sizeof({'double' if sc.dtype == 'float64' else 'float'}), stream);"
-        for sc_i, sc in enumerate(m.fwd_scatters)
-    )
-    fwd_out_args = ", ".join(f"out_buf_{sc_i}" for sc_i in range(len(m.fwd_scatters)))
+    split_schedule = ((384, 8), (1024, 4), (4096, 2), (None, 1))
 
-    sp_s, sp_m, sp_l = (8, 4, 2)
-
-    def _fwd_call(split_k: int, *, allow_dynsmem: bool = True) -> str:
+    def _fwd_call(split_k: int) -> str:
         args = f"n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq, {fwd_out_args}"
         n_sw_expr = f"n_nodes * {split_k}" if split_k > 1 else "n_nodes"
-        if use_dyn_per_lane_smem_fwd and allow_dynsmem:
+        if use_dyn_per_lane_smem_fwd and split_k > 1:
             return (
                 f"        if ({prefix}edge_demat::{prefix}edge_demat_dynsmem_ok) {{\n"
                 f"          const int blocks_dyn = ({n_sw_expr} + 7) / 8;\n"
@@ -2120,79 +1803,52 @@ namespace {prefix}edge_demat {{
             f"        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{split_k}><<<blocks, {fwd_block_threads}, 0, stream>>>({args});"
         )
 
-    if subwarp_fwd_res is None:
-        fwd_launch = f"""  {{
-    const int32_t n_nodes = ctx->csr.n_nodes;
-{fwd_buf_decls}
-    if (n_nodes > 0) {{
-      if (ctx->csr.d_x4 == nullptr || ctx->csr.d_row_ptr == nullptr) return -4;
-      if (ctx->csr.n_edges > 0 && ctx->csr.d_col_idx == nullptr) return -4;
-      if (ctx->csr.n_edges == 0) {{
-{fwd_memsets}
-      }} else if (n_nodes <= 384) {{
-{fwd_memsets}
-{_fwd_call(sp_s, allow_dynsmem=True)}
-      }} else if (n_nodes <= 1024) {{
-{fwd_memsets}
-{_fwd_call(sp_m, allow_dynsmem=True)}
-      }} else if (n_nodes <= 4096) {{
-{fwd_memsets}
-{_fwd_call(sp_l, allow_dynsmem=True)}
-      }} else {{
-{_fwd_call(1, allow_dynsmem=False)}
-      }}
-    }}
-  }}"""
+    if subwarp_fwd_res is not None:
+        sw_fwd_kernel, fwd_launch = subwarp_fwd_res
+        code = f"""
+namespace {prefix}edge_demat {{
 
-    bwd_in_decls = "\n".join(
-        f"    const {'double' if g.dtype == 'float64' else 'float'}* in_dout_{g_i} = "
-        f"reinterpret_cast<const {'double' if g.dtype == 'float64' else 'float'}*>(ctx->dynamic_arena + ctx->dyn_offsets[{bwd_in_dyn_slots[g_i]}]);"
-        for g_i, g in dyn_bwd_gathers
-    )
-    bwd_in_args = "".join(f", in_dout_{g_i}" for g_i, _ in dyn_bwd_gathers)
+{sw_fwd_kernel}
+{bwd_kernel}
 
-    def _bwd_dispatch(split_k: int) -> str:
-        args = f"n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq{bwd_in_args}, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6"
-        return (
-            f"        if (cav) {{\n"
-            f"          if (cv) {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, true, true><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"          else {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, false, true><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"        }} else if (cv) {{\n"
-            f"          {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, true, false><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"        }} else {{\n"
-            f"          {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, false, false><<<blocks, {bwd_block_threads}, 0, stream>>>({args});\n"
-            f"        }}"
+}} // namespace {prefix}edge_demat
+"""
+        load_stmts = ""
+    else:
+        code = f"""
+namespace {prefix}edge_demat {{
+
+{fwd_kernel}
+{fwd_dynsmem_kernel}
+{fwd_dynsmem_init_fn}
+{bwd_kernel}
+
+}} // namespace {prefix}edge_demat
+"""
+        fwd_launch = emit_fwd_host_launch(
+            buf_decls=fwd_buf_decls,
+            memsets=fwd_memsets,
+            check_col_idx=True,
+            thresholds_splits=split_schedule,
+            call_fn=_fwd_call,
         )
-
-    bwd_launch = f"""  {{
-    const int32_t n_nodes = ctx->csr.n_nodes;
-{bwd_in_decls}
-    if (n_nodes > 0 && ctx->csr.n_edges > 0) {{
-      if (ctx->csr.d_x4 == nullptr || ctx->csr.d_row_ptr == nullptr || ctx->csr.d_col_idx == nullptr || ctx->csr.d_f_f32 == nullptr) return -4;
-      const bool cv = (ctx->csr.compute_virial != 0) && (ctx->csr.d_virial6 != nullptr);
-      const bool cav = (ctx->csr.compute_atom_virial != 0) && (ctx->csr.d_atom_virial6 != nullptr);
-      if (n_nodes <= 384) {{
-        const int blocks = (n_nodes * 8 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bwd_dispatch(8)}
-      }} else if (n_nodes <= 1024) {{
-        const int blocks = (n_nodes * 4 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bwd_dispatch(4)}
-      }} else if (n_nodes <= 4096) {{
-        const int blocks = (n_nodes * 2 + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bwd_dispatch(2)}
-      }} else {{
-        const int blocks = (n_nodes + {bwd_sw_per_blk - 1}) / {bwd_sw_per_blk};
-{_bwd_dispatch(1)}
-      }}
-    }}
-  }}"""
-
-    if subwarp_fwd_res is None:
         load_stmts = (
             f"  {prefix}edge_demat::{prefix}edge_demat_init_dynsmem();"
             if use_dyn_per_lane_smem_fwd
             else ""
         )
+
+    bwd_launch = emit_bwd_host_launch(
+        kernel_qual=f"{prefix}edge_demat::{prefix}edge_demat_bwd_csr",
+        in_decls=bwd_in_decls,
+        check_col_idx=True,
+        guard_virial_ptrs=True,
+        thresholds_splits=split_schedule,
+        sw_per_blk=bwd_sw_per_blk,
+        block_threads=bwd_block_threads,
+        args=f"n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq{bwd_in_args}, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6",
+    )
+
     return code, fwd_launch, bwd_launch, load_stmts
 
 

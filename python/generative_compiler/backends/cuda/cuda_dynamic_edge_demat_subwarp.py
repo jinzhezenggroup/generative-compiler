@@ -44,17 +44,39 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
 
-from .cuda_dynamic_bss_inline_edge import (
+from ._edge_demat_common import (
+    _ELEMENTWISE_SHARDABLE_OPS,
+    _UNARY_MATH_FN_MAP,
+    _dtype_to_ctype,
+    _dtype_zero_lit,
     _f32_lit,
     _f64_lit,
     _is_static_step,
     _ravel,
     _resolve_static_offset,
     _resolve_static_step_exprs,
+    _resolve_static_view_flat_index,
     _resolve_static_view_root,
     _scalar_step_shape_1,
     _uniform_val_to_float,
     _unravel,
+    build_static_select_row_expr,
+    emit_atom_virial_atomic_adds,
+    emit_binary_cmp_or_minmax_op,
+    emit_bucket_sum_terms,
+    emit_bwd_block_virial_reduce,
+    emit_bwd_gather_io_decls,
+    emit_bwd_host_launch,
+    emit_divide_op,
+    emit_edge_virial_accum,
+    emit_fwd_host_launch,
+    emit_mul_elem,
+    emit_scatter_io_decls,
+    emit_skip_ahead_neighbor_loop,
+    emit_unary_elem_op,
+    emit_view_remap,
+    format_add_term,
+    parse_static_weight_einsum,
 )
 
 if typing.TYPE_CHECKING:
@@ -408,36 +430,7 @@ def _analyze_subwarp_plan(
                     return None
             else:
                 return None
-        elif op in (
-            "add",
-            "multiply",
-            "divide",
-            "where",
-            "maximum",
-            "minimum",
-            "sqrt",
-            "power",
-            "tanh",
-            "exp",
-            "expm1",
-            "log",
-            "log1p",
-            "sin",
-            "cos",
-            "abs",
-            "clip",
-            "cast",
-            "compare",
-            "less",
-            "less_equal",
-            "greater",
-            "greater_equal",
-            "equal",
-            "not_equal",
-            "logical_and",
-            "logical_or",
-            "logical_not",
-        ):
+        elif op in _ELEMENTWISE_SHARDABLE_OPS:
             for ch in st.inputs:
                 if ch not in live_fwd:
                     continue
@@ -727,11 +720,26 @@ def _analyze_subwarp_plan(
             bwd_placements[s] = in_pls[0]
             continue
 
+        # Linear single-input structural ops preserve PartialSum unchanged.
+        if (
+            op
+            in (
+                "reshape",
+                "broadcast",
+                "transpose",
+                "slice",
+                "gather",
+                "indexed_gather",
+                "scatter_add",
+                "reduce",
+            )
+            and in_pls[0].kind == "partial_sum"
+        ):
+            bwd_placements[s] = in_pls[0]
+            continue
+
         if op == "reshape":
             p0 = in_pls[0]
-            if p0.kind == "partial_sum":
-                bwd_placements[s] = p0
-                continue
             if p0.kind == "sharded":
                 in_sh1 = _scalar_step_shape_1(sym_shapes, e_ins[0])
                 if (
@@ -745,9 +753,6 @@ def _analyze_subwarp_plan(
 
         if op == "broadcast":
             p0 = in_pls[0]
-            if p0.kind == "partial_sum":
-                bwd_placements[s] = p0
-                continue
             if p0.kind == "sharded":
                 b_axes = tuple(int(x) for x in a["axes"])
                 bwd_placements[s] = LanePlacement("sharded", b_axes[p0.axis], p0.phase)
@@ -756,9 +761,6 @@ def _analyze_subwarp_plan(
 
         if op == "transpose":
             p0 = in_pls[0]
-            if p0.kind == "partial_sum":
-                bwd_placements[s] = p0
-                continue
             if p0.kind == "sharded":
                 perm = tuple(int(x) for x in a["axes"])
                 bwd_placements[s] = LanePlacement(
@@ -769,9 +771,6 @@ def _analyze_subwarp_plan(
 
         if op == "slice":
             p0 = in_pls[0]
-            if p0.kind == "partial_sum":
-                bwd_placements[s] = p0
-                continue
             if p0.kind == "sharded":
                 start_ax = int(a["ranges"][p0.axis][0])
                 if start_ax % ew != 0:
@@ -783,10 +782,6 @@ def _analyze_subwarp_plan(
             return None
 
         if op in ("gather", "indexed_gather"):
-            p0 = in_pls[0]
-            if p0.kind == "partial_sum":
-                bwd_placements[s] = p0
-                continue
             return None
 
         if op == "concat":
@@ -816,9 +811,6 @@ def _analyze_subwarp_plan(
 
         if op == "scatter_add":
             p0 = in_pls[0]
-            if p0.kind == "partial_sum":
-                bwd_placements[s] = p0
-                continue
             if p0.kind == "sharded":
                 ax_s = int(a["axis"])
                 pos = tuple(int(x) for x in a["positions"])
@@ -836,9 +828,6 @@ def _analyze_subwarp_plan(
         if op == "reduce":
             p0 = in_pls[0]
             red_axes = {int(x) for x in a["axes"]}
-            if p0.kind == "partial_sum":
-                bwd_placements[s] = p0
-                continue
             if p0.kind == "sharded":
                 if p0.axis in red_axes:
                     # Collapsing the sharded axis yields a zero-shuffle PartialSum!
@@ -920,18 +909,16 @@ def _analyze_subwarp_plan(
             p2 = bwd_placements.get(st.inputs[2], LanePlacement("replicated"))
             if pc.kind == "partial_sum":
                 return None
-            if pc.kind == "sharded":
-                if (p1.kind == "sharded" and p1 != pc) or (
-                    p2.kind == "sharded" and p2 != pc
-                ):
-                    return None
-                if p1.kind == "partial_sum" or p2.kind == "partial_sum":
-                    return None
-                bwd_placements[s] = pc
-                continue
-            # pc is replicated
-            if p1.kind == "sharded" or p2.kind == "sharded":
-                sh_p = p1 if p1.kind == "sharded" else p2
+            sh_p = (
+                pc
+                if pc.kind == "sharded"
+                else (
+                    p1
+                    if p1.kind == "sharded"
+                    else (p2 if p2.kind == "sharded" else None)
+                )
+            )
+            if sh_p is not None:
                 if (p1.kind == "sharded" and p1 != sh_p) or (
                     p2.kind == "sharded" and p2 != sh_p
                 ):
@@ -1122,6 +1109,26 @@ def _emit_sharded_subgraph(
             return f"(({c_ex} < {c_ext}) ? {arr_n}[{c_ex}] : 0.0f)"
         return ch_e[0]
 
+    def _make_pair_reader(
+        in0: int,
+        in1: int,
+        lsh: tuple[int, ...],
+        sh1: tuple[int, ...],
+        pl: LanePlacement,
+    ) -> typing.Callable[[int], tuple[str, str]]:
+        if pl.kind == "sharded":
+
+            def _read_sharded(k: int) -> tuple[str, str]:
+                oc_k = _unravel(k, lsh)
+                return (
+                    _read_for_sharded_elem(in0, oc_k, sh1, pl),
+                    _read_for_sharded_elem(in1, oc_k, sh1, pl),
+                )
+
+            return _read_sharded
+        e0, e1 = _get_exprs(in0), _get_exprs(in1)
+        return lambda k: (e0[k], e1[k])
+
     for s in topo:
         if s in exprs:
             continue
@@ -1134,46 +1141,18 @@ def _emit_sharded_subgraph(
         lsh = _local_shape(s)
         local_w = int(prod(lsh))
         dt = node.spec.dtype
-        ctype = (
-            "int64_t"
-            if dt == "int64"
-            else (
-                "double" if dt == "float64" else ("bool" if dt == "bool" else "float")
-            )
-        )
-        zero_lit = "0.0" if dt == "float64" else ("0LL" if dt == "int64" else "0.0f")
+        ctype = _dtype_to_ctype(dt)
+        zero_lit = _dtype_zero_lit(dt, int_zero="0LL")
 
         if op in ("reshape", "stop_gradient"):
             exprs[s] = list(_get_exprs(st.inputs[0]))
             continue
 
-        if op == "broadcast":
+        if op in ("broadcast", "transpose", "gather", "indexed_gather"):
             ch = st.inputs[0]
-            ch_e = _get_exprs(ch)
-            ch_lsh = _local_shape(ch)
-            b_axes = tuple(int(x) for x in a["axes"])
-            res: list[str] = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                cc = [oc[ax] for ax in b_axes]
-                res.append(ch_e[_ravel(cc, ch_lsh)])
-            exprs[s] = res
-            continue
-
-        if op == "transpose":
-            ch = st.inputs[0]
-            ch_e = _get_exprs(ch)
-            ch_lsh = _local_shape(ch)
-            perm = tuple(int(x) for x in a["axes"])
-            inv = [0] * len(perm)
-            for out_ax, src_ax in enumerate(perm):
-                inv[src_ax] = out_ax
-            res = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                cc = [oc[inv[sa]] for sa in range(len(ch_lsh))]
-                res.append(ch_e[_ravel(cc, ch_lsh)])
-            exprs[s] = res
+            exprs[s] = emit_view_remap(
+                op, a, lsh, _local_shape(ch), _get_exprs(ch), zero_lit=zero_lit
+            )
             continue
 
         if op == "slice":
@@ -1299,21 +1278,6 @@ def _emit_sharded_subgraph(
             exprs[s] = res
             continue
 
-        if op in ("gather", "indexed_gather"):
-            ch = st.inputs[0]
-            ch_e = _get_exprs(ch)
-            ch_lsh = _local_shape(ch)
-            ax_g = int(a["axis"])
-            positions = tuple(int(p) for p in a["positions"])
-            res = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                cc = list(oc)
-                cc[ax_g] = positions[oc[ax_g]] if positions else 0
-                res.append(ch_e[_ravel(cc, ch_lsh)])
-            exprs[s] = res
-            continue
-
         if op == "scatter_add":
             ch = st.inputs[0]
             ch_e = _get_exprs(ch)
@@ -1352,17 +1316,14 @@ def _emit_sharded_subgraph(
                 v_e = ch_e[ck]
                 if v_e not in ("0.0f", "0.0"):
                     buckets[ok].append(v_e)
-            res = []
-            for k, terms in enumerate(buckets):
-                if not terms:
-                    res.append(zero_lit)
-                elif len(terms) == 1:
-                    res.append(terms[0])
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const {ctype} {vn} = {' + '.join(terms)};")
-                    res.append(vn)
-            exprs[s] = res
+            exprs[s] = emit_bucket_sum_terms(
+                buckets,
+                s=s,
+                var_prefix=var_prefix,
+                ctype=ctype,
+                zero_lit=zero_lit,
+                stmts=stmts,
+            )
             continue
 
         if op == "runtime_indexed_select":
@@ -1377,9 +1338,9 @@ def _emit_sharded_subgraph(
             off = _resolve_static_offset(plan, static_offsets, tab_s)
             full_w = int(prod(sh1))
             if off is not None:
-                row_expr = f"({_get_exprs(idx_steps[0])[0]})"
-                for ax_i in range(1, len(idx_steps)):
-                    row_expr = f"({row_expr} * {int(tab_sh[ax_i])}LL + ({_get_exprs(idx_steps[ax_i])[0]}))"
+                row_expr = build_static_select_row_expr(
+                    idx_steps, tab_sh, lambda ix: _get_exprs(ix)[0]
+                )
                 row_var = f"{var_prefix}_{s}_row"
                 stmts.append(f"const int64_t {row_var} = ({row_expr}) * {full_w}LL;")
                 res = []
@@ -1421,7 +1382,6 @@ def _emit_sharded_subgraph(
             root_s = _resolve_static_view_root(plan, static_offsets, tab_s)
             assert root_s is not None
             r_off = static_offsets[root_s]
-            from .cuda_dynamic_bss_inline_edge import _resolve_static_view_flat_index
 
             idx_e = [f"({_get_exprs(ix)[0]})" for ix in idx_steps]
             res = []
@@ -1529,21 +1489,9 @@ def _emit_sharded_subgraph(
             continue
 
         if op == "einsum":
-            labels = tuple(tuple(int(x) for x in lbl) for lbl in a["labels"])
-            out_lbl = tuple(int(x) for x in a["output"])
-            coef_f = float(Fraction(*a.get("coefficient", (1, 1))))
-            in0_s, in1_s = st.inputs
-            if (not _is_static_step(sym_shapes[in0_s])) and _is_static_step(
-                sym_shapes[in1_s]
-            ):
-                e_in_s, w_in_s = in0_s, in1_s
-                e_lbl, w_lbl = labels[0], labels[1]
-            else:
-                e_in_s, w_in_s = in1_s, in0_s
-                e_lbl, w_lbl = labels[1], labels[0]
-            w_off = _resolve_static_offset(plan, static_offsets, w_in_s)
-            assert w_off is not None
-            w_is_km = w_lbl[0] == e_lbl[1] and w_lbl[1] == out_lbl[1]
+            e_in_s, _w_in_s, w_off, w_is_km, coef_f = parse_static_weight_einsum(
+                plan, sym_shapes, s, st, static_offsets=static_offsets
+            )
             w_ptr = f"{var_prefix}_{s}_w"
             stmts.append(
                 f"const float* {w_ptr} = reinterpret_cast<const float*>(static_arena + {w_off}ULL);"
@@ -1670,37 +1618,30 @@ def _emit_sharded_subgraph(
                             c_ex = _c_expr(ch_pl.phase, t_i)
                             v_e = f"(({c_ex} < {c_ext}) ? ({v_e}) : {zero_lit})"
                     buckets[ok].append(v_e)
-            res = []
-            for k, terms in enumerate(buckets):
-                vn = f"{var_prefix}_{s}_{k}"
-                if not terms:
-                    if collapses_sharded and pl.kind == "replicated":
-                        res.append(zero_lit)
-                    else:
-                        res.append(zero_lit)
-                elif len(terms) == 1 and not (
-                    collapses_sharded and pl.kind == "replicated"
-                ):
-                    res.append(terms[0])
-                else:
-                    if len(terms) > 8:
-                        stmts.append(f"{ctype} {vn} = {zero_lit};")
-                        for t_e in terms:
-                            stmts.append(f"{vn} += ({t_e});")
-                    else:
-                        stmts.append(f"{ctype} {vn} = {' + '.join(terms)};")
-                    if collapses_sharded and pl.kind == "replicated":
-                        stmts.append(
+            need_allreduce = collapses_sharded and pl.kind == "replicated"
+            exprs[s] = emit_bucket_sum_terms(
+                buckets,
+                s=s,
+                var_prefix=var_prefix,
+                ctype=ctype,
+                zero_lit=zero_lit,
+                stmts=stmts,
+                sequential_threshold=8,
+                post_reduce_stmt=(
+                    (
+                        lambda vn: (
                             f"#pragma unroll\nfor (int _o = {ew // 2}; _o >= 1; _o >>= 1) "
                             f"{vn} += __shfl_xor_sync(ew_mask, {vn}, _o, {ew});"
                         )
-                    res.append(vn)
-            exprs[s] = res
+                    )
+                    if need_allreduce
+                    else None
+                ),
+            )
             continue
 
         if op == "add":
             coeffs = a["coefficients"]
-            lit_fn = _f64_lit if dt == "float64" else _f32_lit
             res = []
             for k in range(local_w):
                 oc = _unravel(k, lsh)
@@ -1719,14 +1660,9 @@ def _emit_sharded_subgraph(
                             and val_k not in ("0.0f", "0.0")
                         ):
                             val_k = f"((l_ch == 0) ? ({val_k}) : {zero_lit})"
-                    if val_k in ("0.0f", "0.0"):
-                        continue
-                    if cf == (1, 1):
-                        terms_k.append(f"({val_k})")
-                    elif cf == (-1, 1):
-                        terms_k.append(f"(-({val_k}))")
-                    else:
-                        terms_k.append(f"({lit_fn(float(Fraction(*cf)))} * ({val_k}))")
+                    t_str = format_add_term(val_k, cf, dt=dt)
+                    if t_str is not None:
+                        terms_k.append(t_str)
                 if not terms_k:
                     res.append(zero_lit)
                 elif (
@@ -1743,196 +1679,84 @@ def _emit_sharded_subgraph(
             continue
 
         if op == "multiply":
-            res = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                if pl.kind == "sharded":
-                    a_k = _read_for_sharded_elem(st.inputs[0], oc, sh1, pl)
-                    b_k = _read_for_sharded_elem(st.inputs[1], oc, sh1, pl)
-                else:
-                    a_k = _get_exprs(st.inputs[0])[k]
-                    b_k = _get_exprs(st.inputs[1])[k]
-                if a_k in ("0.0f", "0.0") or b_k in ("0.0f", "0.0"):
-                    res.append(zero_lit)
-                elif a_k in ("1.0f", "1.0"):
-                    res.append(b_k)
-                elif b_k in ("1.0f", "1.0"):
-                    res.append(a_k)
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const {ctype} {vn} = ({a_k}) * ({b_k});")
-                    res.append(vn)
-            exprs[s] = res
+            read_pair = _make_pair_reader(st.inputs[0], st.inputs[1], lsh, sh1, pl)
+            exprs[s] = [
+                emit_mul_elem(
+                    *read_pair(k),
+                    s=s,
+                    k=k,
+                    var_prefix=var_prefix,
+                    ctype=ctype,
+                    zero_lit=zero_lit,
+                    inline=False,
+                    stmts=stmts,
+                )
+                for k in range(local_w)
+            ]
             continue
 
         if op == "divide":
-            in1_s = st.inputs[1]
-            in1_st = plan.steps[in1_s]
-            sqrt_arg_e = None
-            if (
-                pl.kind != "sharded"
-                and in1_st.node.op == "sqrt"
-                and len(in1_st.inputs) == 1
-                and (
-                    in1_st.inputs[0] in exprs
-                    or in1_st.inputs[0] in uniform_constants
-                    or in1_st.inputs[0] in static_offsets
-                )
-            ):
-                sqrt_arg_e = _get_exprs(in1_st.inputs[0])
-            denom_const_f: float | None = None
-            if in1_s in uniform_constants:
-                fv_d = _uniform_val_to_float(uniform_constants[in1_s])
-                if fv_d != 0.0:
-                    denom_const_f = fv_d
-            elif in1_st.node.op == "constant":
-                cvals = in1_st.node.attrs.get("values", ())
-                if cvals:
-                    f0 = float(Fraction(*cvals[0]))
-                    if f0 != 0.0 and all(float(Fraction(*v)) == f0 for v in cvals):
-                        denom_const_f = f0
-            e1_full = _get_exprs(in1_s) if pl.kind != "sharded" else []
-            shared_inv_var: str | None = None
-            if (
-                pl.kind != "sharded"
-                and denom_const_f is None
-                and dt == "float32"
-                and local_w >= 2
-                and len(set(e1_full)) == 1
-            ):
-                shared_inv_var = f"{var_prefix}_{s}_inv"
-                if sqrt_arg_e is not None and len(set(sqrt_arg_e)) == 1:
-                    stmts.append(
-                        f"const float {shared_inv_var} = (({sqrt_arg_e[0]}) > 0.0f) ? rsqrtf({sqrt_arg_e[0]}) : 0.0f;"
-                    )
-                else:
-                    stmts.append(
-                        f"const float {shared_inv_var} = gqc_safe_div(1.0f, {e1_full[0]});"
-                    )
-            res = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                if pl.kind == "sharded":
-                    a_k = _read_for_sharded_elem(st.inputs[0], oc, sh1, pl)
-                    b_k = _read_for_sharded_elem(in1_s, oc, sh1, pl)
-                else:
-                    a_k = _get_exprs(st.inputs[0])[k]
-                    b_k = e1_full[k]
-                if a_k in ("0.0f", "0.0"):
-                    res.append(zero_lit)
-                elif denom_const_f is not None:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    if dt == "float32":
-                        stmts.append(
-                            f"const float {vn} = ({a_k}) * ({_f32_lit(1.0 / denom_const_f)});"
-                        )
-                    else:
-                        stmts.append(f"const {ctype} {vn} = ({a_k}) / ({b_k});")
-                    res.append(vn)
-                elif shared_inv_var is not None:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = ({a_k}) * {shared_inv_var};")
-                    res.append(vn)
-                elif a_k == "1.0f" and sqrt_arg_e is not None:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(
-                        f"const float {vn} = (({sqrt_arg_e[k]}) > 0.0f) ? rsqrtf({sqrt_arg_e[k]}) : 0.0f;"
-                    )
-                    res.append(vn)
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = gqc_safe_div({a_k}, {b_k});")
-                    res.append(vn)
-            exprs[s] = res
+            read_pair = _make_pair_reader(st.inputs[0], st.inputs[1], lsh, sh1, pl)
+            op_stmts, exprs[s] = emit_divide_op(
+                plan,
+                s,
+                st,
+                local_w,
+                var_prefix=var_prefix,
+                dt=dt,
+                ctype=ctype,
+                zero_lit=zero_lit,
+                exprs=exprs,
+                uniform_constants=uniform_constants,
+                static_offsets=static_offsets,
+                get_exprs=_get_exprs,
+                read_pair=read_pair,
+                allow_shared_opt=(pl.kind != "sharded"),
+            )
+            stmts.extend(op_stmts)
             continue
 
-        if op == "sqrt":
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            for k in range(local_w):
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = sqrtf({e0[k]});")
-                res.append(vn)
-            exprs[s] = res
+        if (
+            op in ("sqrt", "power", "clip", "logical_not", "cast")
+            or op in _UNARY_MATH_FN_MAP
+        ):
+            op_stmts, exprs[s] = emit_unary_elem_op(
+                op,
+                a,
+                s,
+                _get_exprs(st.inputs[0]),
+                local_w,
+                var_prefix=var_prefix,
+                ctype=ctype,
+                zero_lit=zero_lit,
+            )
+            stmts.extend(op_stmts)
             continue
 
-        if op == "power":
-            e0 = _get_exprs(st.inputs[0])
-            exp_val = float(Fraction(*a["exponent"]))
-            res = []
-            for k in range(local_w):
-                if exp_val == 0.0:
-                    res.append("1.0f")
-                elif exp_val == 1.0:
-                    res.append(e0[k])
-                elif exp_val == 2.0:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = ({e0[k]}) * ({e0[k]});")
-                    res.append(vn)
-                elif exp_val == -1.0:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = gqc_safe_div(1.0f, {e0[k]});")
-                    res.append(vn)
-                elif exp_val == 0.5:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const float {vn} = sqrtf({e0[k]});")
-                    res.append(vn)
-                else:
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(
-                        f"const float {vn} = powf({e0[k]}, {_f32_lit(exp_val)});"
-                    )
-                    res.append(vn)
-            exprs[s] = res
-            continue
-
-        if op in ("tanh", "exp", "expm1", "log", "log1p", "sin", "cos", "abs"):
-            fn_map = {
-                "tanh": "tanhf",
-                "exp": "__expf",
-                "expm1": "expm1f",
-                "log": "logf",
-                "log1p": "log1pf",
-                "sin": "sinf",
-                "cos": "cosf",
-                "abs": "fabsf",
-            }
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            for k in range(local_w):
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = {fn_map[op]}({e0[k]});")
-                res.append(vn)
-            exprs[s] = res
-            continue
-
-        if op == "clip":
-            e0 = _get_exprs(st.inputs[0])
-            lo = _f32_lit(float(Fraction(*a["lower"])))
-            hi = _f32_lit(float(Fraction(*a["upper"])))
-            res = []
-            for k in range(local_w):
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = fminf(fmaxf({e0[k]}, {lo}), {hi});")
-                res.append(vn)
-            exprs[s] = res
-            continue
-
-        if op in ("maximum", "minimum"):
-            fn = "fmaxf" if op == "maximum" else "fminf"
-            res = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                if pl.kind == "sharded":
-                    a_k = _read_for_sharded_elem(st.inputs[0], oc, sh1, pl)
-                    b_k = _read_for_sharded_elem(st.inputs[1], oc, sh1, pl)
-                else:
-                    a_k = _get_exprs(st.inputs[0])[k]
-                    b_k = _get_exprs(st.inputs[1])[k]
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const float {vn} = {fn}({a_k}, {b_k});")
-                res.append(vn)
-            exprs[s] = res
+        if op in (
+            "maximum",
+            "minimum",
+            "compare",
+            "less",
+            "less_equal",
+            "greater",
+            "greater_equal",
+            "equal",
+            "not_equal",
+            "logical_and",
+            "logical_or",
+        ):
+            read_pair = _make_pair_reader(st.inputs[0], st.inputs[1], lsh, sh1, pl)
+            op_stmts, exprs[s] = emit_binary_cmp_or_minmax_op(
+                op,
+                a,
+                s,
+                local_w,
+                var_prefix=var_prefix,
+                zero_lit=zero_lit,
+                read_pair=read_pair,
+            )
+            stmts.extend(op_stmts)
             continue
 
         if op == "where":
@@ -1958,73 +1782,6 @@ def _emit_sharded_subgraph(
                             b_k = f"((l_ch == 0) ? ({b_k}) : {zero_lit})"
                 vn = f"{var_prefix}_{s}_{k}"
                 stmts.append(f"const {ctype} {vn} = ({c_k}) ? ({a_k}) : ({b_k});")
-                res.append(vn)
-            exprs[s] = res
-            continue
-
-        if op in (
-            "compare",
-            "less",
-            "less_equal",
-            "greater",
-            "greater_equal",
-            "equal",
-            "not_equal",
-        ):
-            cmp_map = {
-                "eq": "==",
-                "equal": "==",
-                "ne": "!=",
-                "not_equal": "!=",
-                "lt": "<",
-                "less": "<",
-                "le": "<=",
-                "less_equal": "<=",
-                "gt": ">",
-                "greater": ">",
-                "ge": ">=",
-                "greater_equal": ">=",
-            }
-            sym = cmp_map[a["operator"]] if op == "compare" else cmp_map[op]
-            res = []
-            for k in range(local_w):
-                oc = _unravel(k, lsh)
-                if pl.kind == "sharded":
-                    a_k = _read_for_sharded_elem(st.inputs[0], oc, sh1, pl)
-                    b_k = _read_for_sharded_elem(st.inputs[1], oc, sh1, pl)
-                else:
-                    a_k = _get_exprs(st.inputs[0])[k]
-                    b_k = _get_exprs(st.inputs[1])[k]
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const bool {vn} = ({a_k}) {sym} ({b_k});")
-                res.append(vn)
-            exprs[s] = res
-            continue
-
-        if op in ("logical_and", "logical_or", "logical_not"):
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            if op == "logical_not":
-                for k in range(local_w):
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const bool {vn} = !({e0[k]});")
-                    res.append(vn)
-            else:
-                e1 = _get_exprs(st.inputs[1])
-                sym = "&&" if op == "logical_and" else "||"
-                for k in range(local_w):
-                    vn = f"{var_prefix}_{s}_{k}"
-                    stmts.append(f"const bool {vn} = ({e0[k]}) {sym} ({e1[k]});")
-                    res.append(vn)
-            exprs[s] = res
-            continue
-
-        if op == "cast":
-            e0 = _get_exprs(st.inputs[0])
-            res = []
-            for k in range(local_w):
-                vn = f"{var_prefix}_{s}_{k}"
-                stmts.append(f"const {ctype} {vn} = static_cast<{ctype}>({e0[k]});")
                 res.append(vn)
             exprs[s] = res
             continue
@@ -2175,7 +1932,6 @@ def try_emit_subwarp_edge_demat_kernels(
     fwd_stores: list[str] = []
     for p_i, sp in enumerate(sw_plan.fwd_pieces):
         ct = "double" if sp.dtype == "float64" else "float"
-        zl = "0.0" if sp.dtype == "float64" else "0.0f"
         p_exprs = fwd_exprs[sp.step_id]
         if sp.placement.kind == "sharded":
             t_cnt = _ceil_div(sp.chan_extent, ew)
@@ -2226,11 +1982,32 @@ def try_emit_subwarp_edge_demat_kernels(
             lines_s.append("  }")
             fwd_stores.append("\n".join(lines_s))
 
-    fwd_out_params = ",\n    ".join(
-        f"{'double' if sc.dtype == 'float64' else 'float'}* __restrict__ d_Out_{sc_i}"
-        for sc_i, sc in enumerate(m.fwd_scatters)
+    fwd_out_params, fwd_buf_decls, fwd_memsets, fwd_out_args = emit_scatter_io_decls(
+        m.fwd_scatters, fwd_out_dyn_slots
     )
     fwd_body_code = "\n".join(f"      {s}" for s in fwd_stmts)
+    sw_prologue = (
+        f"  constexpr int kEW = {ew};\n"
+        f"  constexpr int kSwPerBlk = {sw_per_blk};\n"
+        f"\n"
+        f"  const int tid = threadIdx.x;\n"
+        f"  const int lane = tid & 31;\n"
+        f"  const int sw_id = tid / kEW;\n"
+        f"  const int l_ch = tid & (kEW - 1);\n"
+        f"  const unsigned ew_mask = ((1u << kEW) - 1u) << ((lane / kEW) * kEW);\n"
+        f"  (void)ew_mask;\n"
+        f"\n"
+        f"  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;\n"
+        f"  const int32_t i = gid / kSplit;\n"
+        f"  const int s = gid % kSplit;"
+    )
+    fwd_loop_code = emit_skip_ahead_neighbor_loop(
+        init_e="beg + s",
+        step_e="kSplit",
+        body=f"{fwd_body_code}\n{chr(10).join(fwd_acc_updates)}",
+        need_j=False,
+        void_silencers="(void)tj;",
+    )
     fwd_kernel = f"""template <int kSplit>
 __global__ void __launch_bounds__({fwd_lb}) {prefix}edge_demat_fwd_csr(
     int32_t n_nodes,
@@ -2240,19 +2017,7 @@ __global__ void __launch_bounds__({fwd_lb}) {prefix}edge_demat_fwd_csr(
     const uint8_t* __restrict__ static_arena,
     float rcut_sq,
     {fwd_out_params}) {{
-  constexpr int kEW = {ew};
-  constexpr int kSwPerBlk = {sw_per_blk};
-
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int sw_id = tid / kEW;
-  const int l_ch = tid & (kEW - 1);
-  const unsigned ew_mask = ((1u << kEW) - 1u) << ((lane / kEW) * kEW);
-  (void)ew_mask;
-
-  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
-  const int32_t i = gid / kSplit;
-  const int s = gid % kSplit;
+{sw_prologue}
   if (i >= n_nodes) return;
 
 {chr(10).join(fwd_acc_decls)}
@@ -2262,32 +2027,7 @@ __global__ void __launch_bounds__({fwd_lb}) {prefix}edge_demat_fwd_csr(
   const int64_t ti = static_cast<int64_t>(__float_as_int(xi4.w));
   (void)ti; (void)static_arena;
 
-  int32_t e = beg + s;
-  while (true) {{
-    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
-    int64_t tj = 0;
-    bool found = false;
-    while (e < end) {{
-      const int32_t j = __ldg(d_col_idx + e);
-      const float4 xj4 = __ldg(d_x4 + j);
-      dx = xj4.x - xi4.x;
-      dy = xj4.y - xi4.y;
-      dz = xj4.z - xi4.z;
-      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-      e += kSplit;
-      if (r2 > 1e-12f && r2 < rcut_sq) {{
-        tj = static_cast<int64_t>(__float_as_int(xj4.w));
-        found = true;
-        break;
-      }}
-    }}
-    if (!found) break;
-    {{
-      (void)tj;
-{fwd_body_code}
-{chr(10).join(fwd_acc_updates)}
-    }}
-  }}
+{fwd_loop_code}
 {chr(10).join(fwd_stores)}
 }}"""
 
@@ -2298,17 +2038,13 @@ __global__ void __launch_bounds__({fwd_lb}) {prefix}edge_demat_fwd_csr(
     thresh_2 = max(1024, thresh_1 // 2)
     thresh_4 = max(384, thresh_1 // 4)
     thresh_8 = max(192, thresh_1 // 8)
-
-    fwd_buf_decls = "\n".join(
-        f"    {'double' if sc.dtype == 'float64' else 'float'}* out_buf_{sc_i} = "
-        f"reinterpret_cast<{'double' if sc.dtype == 'float64' else 'float'}*>(ctx->dynamic_arena + ctx->dyn_offsets[{fwd_out_dyn_slots[sc_i]}]);"
-        for sc_i, sc in enumerate(m.fwd_scatters)
+    split_schedule = (
+        (thresh_8, 16),
+        (thresh_4, 8),
+        (thresh_2, 4),
+        (thresh_1, 2),
+        (None, 1),
     )
-    fwd_memsets = "\n".join(
-        f"        cudaMemsetAsync(out_buf_{sc_i}, 0, static_cast<size_t>(n_nodes) * {sc.width}ULL * sizeof({'double' if sc.dtype == 'float64' else 'float'}), stream);"
-        for sc_i, sc in enumerate(m.fwd_scatters)
-    )
-    fwd_out_args = ", ".join(f"out_buf_{sc_i}" for sc_i in range(len(m.fwd_scatters)))
 
     def _fwd_call(split_k: int) -> str:
         args = f"n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq, {fwd_out_args}"
@@ -2318,31 +2054,13 @@ __global__ void __launch_bounds__({fwd_lb}) {prefix}edge_demat_fwd_csr(
             f"        {prefix}edge_demat::{prefix}edge_demat_fwd_csr<{split_k}><<<blocks, {block_threads}, 0, stream>>>({args});"
         )
 
-    fwd_launch = f"""  {{
-    const int32_t n_nodes = ctx->csr.n_nodes;
-{fwd_buf_decls}
-    if (n_nodes > 0) {{
-      if (ctx->csr.d_x4 == nullptr || ctx->csr.d_row_ptr == nullptr) return -4;
-      if (ctx->csr.n_edges > 0 && ctx->csr.d_col_idx == nullptr) return -4;
-      if (ctx->csr.n_edges == 0) {{
-{fwd_memsets}
-      }} else if (n_nodes <= {thresh_8}) {{
-{fwd_memsets}
-{_fwd_call(16)}
-      }} else if (n_nodes <= {thresh_4}) {{
-{fwd_memsets}
-{_fwd_call(8)}
-      }} else if (n_nodes <= {thresh_2}) {{
-{fwd_memsets}
-{_fwd_call(4)}
-      }} else if (n_nodes <= {thresh_1}) {{
-{fwd_memsets}
-{_fwd_call(2)}
-      }} else {{
-{_fwd_call(1)}
-      }}
-    }}
-  }}"""
+    fwd_launch = emit_fwd_host_launch(
+        buf_decls=fwd_buf_decls,
+        memsets=fwd_memsets,
+        check_col_idx=True,
+        thresholds_splits=split_schedule,
+        call_fn=_fwd_call,
+    )
 
     if fwd_only:
         return fwd_kernel, fwd_launch, "", ""
@@ -2434,11 +2152,17 @@ __global__ void __launch_bounds__({fwd_lb}) {prefix}edge_demat_fwd_csr(
     dyn_bwd_gathers = [
         (g_i, g) for g_i, g in enumerate(m.bwd_gathers) if g.d_out_step is not None
     ]
-    bwd_in_params = "".join(
-        f",\n    const {'double' if g.dtype == 'float64' else 'float'}* __restrict__ d_dOut_{g_i}"
-        for g_i, g in dyn_bwd_gathers
+    bwd_in_params, bwd_in_decls, bwd_in_args = emit_bwd_gather_io_decls(
+        dyn_bwd_gathers, bwd_in_dyn_slots
     )
     bwd_body_code = "\n".join(f"      {s}" for s in bwd_stmts)
+    sw_edge_vir = emit_edge_virial_accum(indent="      ", guard_expr="l_ch == 0")
+    sw_atom_i_vir = emit_atom_virial_atomic_adds(
+        atom_expr="i", val_prefix="v", indent="        "
+    )
+    sw_blk_vir = emit_bwd_block_virial_reduce(
+        block_threads=block_threads, tid_expr="tid"
+    )
     bwd_kernel = f"""template <int kSplit, bool kVirial, bool kAtomVirial>
 __global__ void __launch_bounds__({bwd_lb}) {prefix}edge_demat_bwd_csr(
     int32_t n_nodes,
@@ -2450,19 +2174,7 @@ __global__ void __launch_bounds__({bwd_lb}) {prefix}edge_demat_bwd_csr(
     float* __restrict__ d_f_f32,
     double* __restrict__ d_virial6,
     double* __restrict__ d_atom_virial6) {{
-  constexpr int kEW = {ew};
-  constexpr int kSwPerBlk = {sw_per_blk};
-
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int sw_id = tid / kEW;
-  const int l_ch = tid & (kEW - 1);
-  const unsigned ew_mask = ((1u << kEW) - 1u) << ((lane / kEW) * kEW);
-  (void)ew_mask;
-
-  const int32_t gid = static_cast<int32_t>(blockIdx.x) * kSwPerBlk + sw_id;
-  const int32_t i = gid / kSplit;
-  const int s = gid % kSplit;
+{sw_prologue}
 
   double cv0 = 0.0, cv1 = 0.0, cv2 = 0.0, cv3 = 0.0, cv4 = 0.0, cv5 = 0.0;
   if (i < n_nodes) {{
@@ -2495,26 +2207,7 @@ __global__ void __launch_bounds__({bwd_lb}) {prefix}edge_demat_bwd_csr(
         fi_c += gc;
         atomicAdd(d_f_f32 + static_cast<size_t>(j) * 4ULL + static_cast<size_t>(l_ch), -gc);
       }}
-      if constexpr (kVirial || kAtomVirial) {{
-        if (l_ch == 0) {{
-          const float w0 = -dx * gx;
-          const float w1 = -dy * gy;
-          const float w2 = -dz * gz;
-          const float w3 = -0.5f * fmaf(dx, gy, dy * gx);
-          const float w4 = -0.5f * fmaf(dx, gz, dz * gx);
-          const float w5 = -0.5f * fmaf(dy, gz, dz * gy);
-          v0 += w0; v1 += w1; v2 += w2;
-          v3 += w3; v4 += w4; v5 += w5;
-          if constexpr (kAtomVirial) {{
-            atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 0ULL, 0.5 * static_cast<double>(w0));
-            atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 1ULL, 0.5 * static_cast<double>(w1));
-            atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 2ULL, 0.5 * static_cast<double>(w2));
-            atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 3ULL, 0.5 * static_cast<double>(w3));
-            atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 4ULL, 0.5 * static_cast<double>(w4));
-            atomicAdd(d_atom_virial6 + static_cast<size_t>(j) * 6ULL + 5ULL, 0.5 * static_cast<double>(w5));
-          }}
-        }}
-      }}
+{sw_edge_vir}
     }}
   }}
   if (l_ch < 3) {{
@@ -2527,41 +2220,12 @@ __global__ void __launch_bounds__({bwd_lb}) {prefix}edge_demat_bwd_csr(
         cv3 = static_cast<double>(v3); cv4 = static_cast<double>(v4); cv5 = static_cast<double>(v5);
       }}
       if constexpr (kAtomVirial) {{
-        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 0ULL, 0.5 * static_cast<double>(v0));
-        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 1ULL, 0.5 * static_cast<double>(v1));
-        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 2ULL, 0.5 * static_cast<double>(v2));
-        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 3ULL, 0.5 * static_cast<double>(v3));
-        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 4ULL, 0.5 * static_cast<double>(v4));
-        atomicAdd(d_atom_virial6 + static_cast<size_t>(i) * 6ULL + 5ULL, 0.5 * static_cast<double>(v5));
+{sw_atom_i_vir}
       }}
     }}
   }}
   }}
-  if constexpr (kVirial) {{
-    #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {{
-      cv0 += __shfl_down_sync(0xffffffffu, cv0, off);
-      cv1 += __shfl_down_sync(0xffffffffu, cv1, off);
-      cv2 += __shfl_down_sync(0xffffffffu, cv2, off);
-      cv3 += __shfl_down_sync(0xffffffffu, cv3, off);
-      cv4 += __shfl_down_sync(0xffffffffu, cv4, off);
-      cv5 += __shfl_down_sync(0xffffffffu, cv5, off);
-    }}
-    constexpr int kNumWarps = ({block_threads} + 31) / 32;
-    __shared__ double s_vir[kNumWarps][6];
-    const int wid = tid >> 5;
-    if (lane == 0) {{
-      s_vir[wid][0] = cv0; s_vir[wid][1] = cv1; s_vir[wid][2] = cv2;
-      s_vir[wid][3] = cv3; s_vir[wid][4] = cv4; s_vir[wid][5] = cv5;
-    }}
-    __syncthreads();
-    if (tid < 6) {{
-      double tot = 0.0;
-      #pragma unroll
-      for (int w = 0; w < kNumWarps; ++w) tot += s_vir[w][tid];
-      if (tot != 0.0) atomicAdd(d_virial6 + tid, tot);
-    }}
-  }}
+{sw_blk_vir}
 }}"""
 
     code = f"""
@@ -2573,51 +2237,16 @@ namespace {prefix}edge_demat {{
 }} // namespace {prefix}edge_demat
 """
 
-    bwd_in_decls = "\n".join(
-        f"    const {'double' if g.dtype == 'float64' else 'float'}* in_dout_{g_i} = "
-        f"reinterpret_cast<const {'double' if g.dtype == 'float64' else 'float'}*>(ctx->dynamic_arena + ctx->dyn_offsets[{bwd_in_dyn_slots[g_i]}]);"
-        for g_i, g in dyn_bwd_gathers
+    bwd_launch = emit_bwd_host_launch(
+        kernel_qual=f"{prefix}edge_demat::{prefix}edge_demat_bwd_csr",
+        in_decls=bwd_in_decls,
+        check_col_idx=True,
+        guard_virial_ptrs=True,
+        thresholds_splits=split_schedule,
+        sw_per_blk=sw_per_blk,
+        block_threads=block_threads,
+        args=f"n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq{bwd_in_args}, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6",
     )
-    bwd_in_args = "".join(f", in_dout_{g_i}" for g_i, _ in dyn_bwd_gathers)
-
-    def _bwd_dispatch(split_k: int) -> str:
-        args = f"n_nodes, ctx->csr.d_row_ptr, ctx->csr.d_col_idx, ctx->csr.d_x4, ctx->static_arena, ctx->csr.rcut_sq{bwd_in_args}, ctx->csr.d_f_f32, ctx->csr.d_virial6, ctx->csr.d_atom_virial6"
-        return (
-            f"        if (cav) {{\n"
-            f"          if (cv) {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, true, true><<<blocks, {block_threads}, 0, stream>>>({args});\n"
-            f"          else {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, false, true><<<blocks, {block_threads}, 0, stream>>>({args});\n"
-            f"        }} else if (cv) {{\n"
-            f"          {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, true, false><<<blocks, {block_threads}, 0, stream>>>({args});\n"
-            f"        }} else {{\n"
-            f"          {prefix}edge_demat::{prefix}edge_demat_bwd_csr<{split_k}, false, false><<<blocks, {block_threads}, 0, stream>>>({args});\n"
-            f"        }}"
-        )
-
-    bwd_launch = f"""  {{
-    const int32_t n_nodes = ctx->csr.n_nodes;
-{bwd_in_decls}
-    if (n_nodes > 0 && ctx->csr.n_edges > 0) {{
-      if (ctx->csr.d_x4 == nullptr || ctx->csr.d_row_ptr == nullptr || ctx->csr.d_col_idx == nullptr || ctx->csr.d_f_f32 == nullptr) return -4;
-      const bool cv = (ctx->csr.compute_virial != 0) && (ctx->csr.d_virial6 != nullptr);
-      const bool cav = (ctx->csr.compute_atom_virial != 0) && (ctx->csr.d_atom_virial6 != nullptr);
-      if (n_nodes <= {thresh_8}) {{
-        const int blocks = (n_nodes * 16 + {sw_per_blk - 1}) / {sw_per_blk};
-{_bwd_dispatch(16)}
-      }} else if (n_nodes <= {thresh_4}) {{
-        const int blocks = (n_nodes * 8 + {sw_per_blk - 1}) / {sw_per_blk};
-{_bwd_dispatch(8)}
-      }} else if (n_nodes <= {thresh_2}) {{
-        const int blocks = (n_nodes * 4 + {sw_per_blk - 1}) / {sw_per_blk};
-{_bwd_dispatch(4)}
-      }} else if (n_nodes <= {thresh_1}) {{
-        const int blocks = (n_nodes * 2 + {sw_per_blk - 1}) / {sw_per_blk};
-{_bwd_dispatch(2)}
-      }} else {{
-        const int blocks = (n_nodes + {sw_per_blk - 1}) / {sw_per_blk};
-{_bwd_dispatch(1)}
-      }}
-    }}
-  }}"""
 
     return code, fwd_launch, bwd_launch, ""
 
