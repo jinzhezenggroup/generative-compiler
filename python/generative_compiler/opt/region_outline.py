@@ -177,12 +177,7 @@ def outline_csr_regions(
         symbol_order=symbol_order,
         index_target_symbols=index_target_symbols,
     )
-    if (
-        not tiles
-        or edge_sym is None
-        or node_sym is None
-        or dst_idx_step is None
-    ):
+    if not tiles or edge_sym is None or node_sym is None or dst_idx_step is None:
         return program
 
     nodes, _inputs, outputs = _program_to_flat_steps(program)
@@ -238,11 +233,7 @@ def outline_csr_regions(
         body_map: dict[int, Node] = {}
         for pos, ch in enumerate(ext_inputs):
             orig_nd = nodes[ch][0]
-            base_nm = (
-                orig_nd.attrs["name"]
-                if orig_nd.op == "input"
-                else f"r_in_{pos}"
-            )
+            base_nm = orig_nd.attrs["name"] if orig_nd.op == "input" else f"r_in_{pos}"
             in_nm = _unique_name(base_nm, used_in_names)
             in_names_list.append(in_nm)
             body_map[ch] = input_tensor(in_nm, replace(orig_nd.spec, role="input"))

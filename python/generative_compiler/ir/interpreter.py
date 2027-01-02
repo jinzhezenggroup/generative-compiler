@@ -711,9 +711,7 @@ def _evaluate(
         body_prog = region_body_program(node)
         in_names = a["input_names"]
         out_names = a["output_names"]
-        sub_feeds = {
-            nm: val for nm, val in zip(in_names, operands, strict=True)
-        }
+        sub_feeds = {nm: val for nm, val in zip(in_names, operands, strict=True)}
         sub_values, _, _ = _run(
             body_prog,
             sub_feeds,

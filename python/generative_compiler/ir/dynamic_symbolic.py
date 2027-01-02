@@ -996,9 +996,7 @@ def _propagate_symbolic_shapes_impl(
                 ax_map: dict[int, DynamicAxisSpec] = {}
                 for ax_i, sd in enumerate(in_sym):
                     if sd.sym is not None:
-                        ax_map[ax_i] = (
-                            (sd.sym, sd.factor) if sd.factor != 1 else sd.sym
-                        )
+                        ax_map[ax_i] = (sd.sym, sd.factor) if sd.factor != 1 else sd.sym
                 if ax_map:
                     sub_dyn_axes[in_name] = ax_map
                 if ch in map_target_sym and len(map_target_sym[ch]) == 1:

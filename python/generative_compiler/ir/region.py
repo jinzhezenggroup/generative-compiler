@@ -149,9 +149,7 @@ class RegionPolicy:
         return policy
 
 
-def deserialize_region_body(
-    body_json: str, body_hash: str | None = None
-) -> Program:
+def deserialize_region_body(body_json: str, body_hash: str | None = None) -> Program:
     """Deserialize a ``region_call`` body ``Program`` with hash-keyed memoization."""
     cache_key = body_hash if body_hash is not None else body_json
     with _BODY_CACHE_LOCK:
@@ -260,9 +258,12 @@ def _propagate_body_differentiability(
             diff_map[nd] = is_float and bool(
                 input_diff_by_name.get(nd.attrs["name"], nd.spec.differentiable)
             )
-        elif (
-            not is_float
-            or nd.op in ("constant", "stop_gradient", "floor", "round", "compare")
+        elif not is_float or nd.op in (
+            "constant",
+            "stop_gradient",
+            "floor",
+            "round",
+            "compare",
         ):
             diff_map[nd] = False
         elif nd.op == "where":

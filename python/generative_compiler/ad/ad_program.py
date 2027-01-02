@@ -2943,8 +2943,7 @@ def _align_region_body_differentiability(
     ``aligned_body`` back to its originating node in ``body_prog``.
     """
     desired = {
-        nm: bool(flag)
-        for nm, flag in zip(body_in_names, active_flags, strict=True)
+        nm: bool(flag) for nm, flag in zip(body_in_names, active_flags, strict=True)
     }
     needs_rebuild = False
     for nd in body_prog.nodes:
@@ -2985,9 +2984,11 @@ def _align_region_body_differentiability(
             out = nd
         else:
             new_inputs = tuple(_clone(ch) for ch in nd.inputs)
-            if (
-                nd.spec.dtype in ("bool", "int64")
-                or nd.op in ("compare", "stop_gradient", "floor", "round")
+            if nd.spec.dtype in ("bool", "int64") or nd.op in (
+                "compare",
+                "stop_gradient",
+                "floor",
+                "round",
             ):
                 diff = False
             elif nd.op == "where":
@@ -3172,9 +3173,7 @@ def _differentiate_region_call_jvp(
     if not kept_outs:
         return tuple([None] * n_out), []
 
-    raw_jvp_prog = Program(
-        {f"tan_{k}": t_nd for k, (_, t_nd) in enumerate(kept_outs)}
-    )
+    raw_jvp_prog = Program({f"tan_{k}": t_nd for k, (_, t_nd) in enumerate(kept_outs)})
     live_in_names = {
         nd.attrs["name"] for nd in raw_jvp_prog.live_nodes if nd.op == "input"
     }
@@ -4488,9 +4487,7 @@ def transpose_program(
             memo_fwd[nd] = out
             return out
 
-        derivative_outputs = {
-            k: _remap_fwd(v) for k, v in derivative_outputs.items()
-        }
+        derivative_outputs = {k: _remap_fwd(v) for k, v in derivative_outputs.items()}
         remapped_prog = Program(derivative_outputs)
         generated_nodes = list(remapped_prog.live_nodes)
     definitions = tuple(dict.fromkeys([*program.nodes, *generated_nodes]))

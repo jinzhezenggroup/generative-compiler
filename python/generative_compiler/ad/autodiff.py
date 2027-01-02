@@ -276,9 +276,7 @@ def _validate_reference_context(
                 "external_call_out",
                 "region_call",
                 "region_out",
-            ) and not (
-                node.op in INT64_VIEWS and node.inputs[0].spec.dtype == "int64"
-            ):
+            ) and not (node.op in INT64_VIEWS and node.inputs[0].spec.dtype == "int64"):
                 raise ValueError("int64 TensorIR controls must be read-only inputs")
             continue
         if spec.dtype == "bool":
@@ -2039,8 +2037,7 @@ def _jvp_arrays(
             in_names = node.attrs["input_names"]
             out_names = node.attrs["output_names"]
             sub_feeds = {
-                nm: values[inp]
-                for nm, inp in zip(in_names, node.inputs, strict=True)
+                nm: values[inp] for nm, inp in zip(in_names, node.inputs, strict=True)
             }
             sub_tans = {
                 nm: result[inp]
@@ -2153,8 +2150,7 @@ def _vjp_arrays(
             in_names = node.attrs["input_names"]
             out_names = node.attrs["output_names"]
             sub_feeds = {
-                nm: values[inp]
-                for nm, inp in zip(in_names, node.inputs, strict=True)
+                nm: values[inp] for nm, inp in zip(in_names, node.inputs, strict=True)
             }
             sub_cots: dict[str, np.ndarray] = {}
             if has_rbar0:

@@ -156,7 +156,9 @@ def test_region_policy_and_node_roundtrip_serialization() -> None:
     sp_n = IndexSpace("N", "batch", 5)
     sp_d = IndexSpace("D", "component", 4)
     in_n, in_d = Index("n", sp_n), Index("d", sp_d)
-    spec_x = TensorSpec((in_n, in_d), dtype="float64", role="input", differentiable=True)
+    spec_x = TensorSpec(
+        (in_n, in_d), dtype="float64", role="input", differentiable=True
+    )
     spec_w = TensorSpec(
         (Index("d0", sp_d), Index("d1", sp_d)),
         dtype="float64",
@@ -227,31 +229,61 @@ def test_dynamic_symbolic_shape_propagation_through_regions() -> None:
 
     h_b = input_tensor(
         "h",
-        TensorSpec((Index("n", sp_n), Index("c", sp_c)), dtype="float32", role="input", differentiable=True),
+        TensorSpec(
+            (Index("n", sp_n), Index("c", sp_c)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
     )
     e_b = input_tensor(
         "e",
-        TensorSpec((Index("e", sp_e), Index("c", sp_c)), dtype="float32", role="input", differentiable=True),
+        TensorSpec(
+            (Index("e", sp_e), Index("c", sp_c)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
     )
-    dst_b = input_tensor("dst", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
-    src_b = input_tensor("src", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
+    dst_b = input_tensor(
+        "dst", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
+    src_b = input_tensor(
+        "src", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
 
     hi = runtime_indexed_select(h_b, ((0, dst_b),), Index("e", sp_e))
     hj = runtime_indexed_select(h_b, ((0, src_b),), Index("e", sp_e))
     msg = multiply(e_b, tanh(add(hi, hj)))
-    agg = runtime_indexed_scatter_add(msg, ((0, dst_b),), (Index("n", sp_n), Index("c", sp_c)))
+    agg = runtime_indexed_scatter_add(
+        msg, ((0, dst_b),), (Index("n", sp_n), Index("c", sp_c))
+    )
     body = Program({"agg": agg, "msg": msg})
 
     h = input_tensor(
         "h",
-        TensorSpec((Index("n", sp_n), Index("c", sp_c)), dtype="float32", role="input", differentiable=True),
+        TensorSpec(
+            (Index("n", sp_n), Index("c", sp_c)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
     )
     e = input_tensor(
         "e",
-        TensorSpec((Index("e", sp_e), Index("c", sp_c)), dtype="float32", role="input", differentiable=True),
+        TensorSpec(
+            (Index("e", sp_e), Index("c", sp_c)),
+            dtype="float32",
+            role="input",
+            differentiable=True,
+        ),
     )
-    dst = input_tensor("dst", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
-    src = input_tensor("src", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
+    dst = input_tensor(
+        "dst", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
+    src = input_tensor(
+        "src", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
 
     r_agg, r_msg = region_call_multi(
         body,
@@ -292,7 +324,9 @@ def test_checkpoint_tile_first_and_second_order_ad_parity() -> None:
     ib, id0, id1 = Index("b", sp_b), Index("d0", sp_d), Index("d1", sp_d)
 
     spec_x = TensorSpec((ib, id0), dtype="float64", role="input", differentiable=True)
-    spec_w = TensorSpec((id0, id1), dtype="float64", role="parameter", differentiable=True)
+    spec_w = TensorSpec(
+        (id0, id1), dtype="float64", role="parameter", differentiable=True
+    )
 
     bx = input_tensor("bx", spec_x)
     bw1 = input_tensor("bw1", spec_w)
@@ -363,8 +397,20 @@ def test_checkpoint_tile_first_and_second_order_ad_parity() -> None:
         np.testing.assert_allclose(out_1_reg[k], out_1_flat[k], rtol=1e-12, atol=1e-12)
 
     # 2nd-order AD parity: differentiate L2 = sum(bar_x^2) w.r.t. (x, w1, w2)
-    l2_reg = Program({"l2": reduce_sum(multiply(vjp_reg.outputs["bar_x"], vjp_reg.outputs["bar_x"]), (0, 1))})
-    l2_flat = Program({"l2": reduce_sum(multiply(vjp_flat.outputs["bar_x"], vjp_flat.outputs["bar_x"]), (0, 1))})
+    l2_reg = Program(
+        {
+            "l2": reduce_sum(
+                multiply(vjp_reg.outputs["bar_x"], vjp_reg.outputs["bar_x"]), (0, 1)
+            )
+        }
+    )
+    l2_flat = Program(
+        {
+            "l2": reduce_sum(
+                multiply(vjp_flat.outputs["bar_x"], vjp_flat.outputs["bar_x"]), (0, 1)
+            )
+        }
+    )
     vjp2_reg = transpose_program(l2_reg, ("l2",), inputs=("x", "w1", "w2")).program
     vjp2_flat = transpose_program(l2_flat, ("l2",), inputs=("x", "w1", "w2")).program
     feeds_2 = {**feeds_1, "bar_l2": np.array(1.0)}
@@ -402,12 +448,48 @@ def _build_single_hop_softmax_csr_program(
         sp_h = IndexSpace("H", "component", heads)
 
     def _build_body() -> Program:
-        h_in = input_tensor("h", TensorSpec((Index("n", sp_n), Index("c", sp_c)), dtype=dtype, role="input", differentiable=True))
-        e_in = input_tensor("e", TensorSpec((Index("e", sp_e), Index("c", sp_c)), dtype=dtype, role="input", differentiable=True))
-        ws_in = input_tensor("ws", TensorSpec((Index("c", sp_c), Index("h", sp_h)), dtype=dtype, role="parameter", differentiable=True))
-        wm_in = input_tensor("wm", TensorSpec((Index("c", sp_c), Index("c1", sp_c)), dtype=dtype, role="parameter", differentiable=True))
-        dst_in = input_tensor("dst_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
-        src_in = input_tensor("src_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
+        h_in = input_tensor(
+            "h",
+            TensorSpec(
+                (Index("n", sp_n), Index("c", sp_c)),
+                dtype=dtype,
+                role="input",
+                differentiable=True,
+            ),
+        )
+        e_in = input_tensor(
+            "e",
+            TensorSpec(
+                (Index("e", sp_e), Index("c", sp_c)),
+                dtype=dtype,
+                role="input",
+                differentiable=True,
+            ),
+        )
+        ws_in = input_tensor(
+            "ws",
+            TensorSpec(
+                (Index("c", sp_c), Index("h", sp_h)),
+                dtype=dtype,
+                role="parameter",
+                differentiable=True,
+            ),
+        )
+        wm_in = input_tensor(
+            "wm",
+            TensorSpec(
+                (Index("c", sp_c), Index("c1", sp_c)),
+                dtype=dtype,
+                role="parameter",
+                differentiable=True,
+            ),
+        )
+        dst_in = input_tensor(
+            "dst_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+        )
+        src_in = input_tensor(
+            "src_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+        )
 
         hi = runtime_indexed_select(h_in, ((0, dst_in),), Index("e", sp_e))
         hj = runtime_indexed_select(h_in, ((0, src_in),), Index("e", sp_e))
@@ -438,12 +520,48 @@ def _build_single_hop_softmax_csr_program(
         return Program({"agg": agg})
 
     body = _build_body()
-    h = input_tensor("h", TensorSpec((Index("n", sp_n), Index("c", sp_c)), dtype=dtype, role="input", differentiable=True))
-    e = input_tensor("e", TensorSpec((Index("e", sp_e), Index("c", sp_c)), dtype=dtype, role="input", differentiable=True))
-    ws = input_tensor("ws", TensorSpec((Index("c", sp_c), Index("h", sp_h)), dtype=dtype, role="parameter", differentiable=True))
-    wm = input_tensor("wm", TensorSpec((Index("c", sp_c), Index("c1", sp_c)), dtype=dtype, role="parameter", differentiable=True))
-    dst = input_tensor("dst_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
-    src = input_tensor("src_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
+    h = input_tensor(
+        "h",
+        TensorSpec(
+            (Index("n", sp_n), Index("c", sp_c)),
+            dtype=dtype,
+            role="input",
+            differentiable=True,
+        ),
+    )
+    e = input_tensor(
+        "e",
+        TensorSpec(
+            (Index("e", sp_e), Index("c", sp_c)),
+            dtype=dtype,
+            role="input",
+            differentiable=True,
+        ),
+    )
+    ws = input_tensor(
+        "ws",
+        TensorSpec(
+            (Index("c", sp_c), Index("h", sp_h)),
+            dtype=dtype,
+            role="parameter",
+            differentiable=True,
+        ),
+    )
+    wm = input_tensor(
+        "wm",
+        TensorSpec(
+            (Index("c", sp_c), Index("c1", sp_c)),
+            dtype=dtype,
+            role="parameter",
+            differentiable=True,
+        ),
+    )
+    dst = input_tensor(
+        "dst_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
+    src = input_tensor(
+        "src_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
 
     agg = region_call(
         body,
@@ -546,22 +664,34 @@ def test_single_hop_csr_segmented_softmax_stat_promotion_and_2nd_order_ad(
     out_1_reg = execute(vjp_reg, feeds_1).outputs
     out_1_flat = execute(vjp_flat, feeds_1).outputs
     for key in ("bar_h", "bar_e", "bar_ws", "bar_wm"):
-        np.testing.assert_allclose(out_1_reg[key], out_1_flat[key], rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(
+            out_1_reg[key], out_1_flat[key], rtol=1e-11, atol=1e-11
+        )
 
     # 2nd-order AD parity: force-loss L2 = sum(bar_h^2) + sum(bar_e^2) differentiated w.r.t. (ws, wm, h, e)
     l2_reg = Program(
         {
             "l2": add(
-                reduce_sum(multiply(vjp_reg.outputs["bar_h"], vjp_reg.outputs["bar_h"]), (0, 1)),
-                reduce_sum(multiply(vjp_reg.outputs["bar_e"], vjp_reg.outputs["bar_e"]), (0, 1)),
+                reduce_sum(
+                    multiply(vjp_reg.outputs["bar_h"], vjp_reg.outputs["bar_h"]), (0, 1)
+                ),
+                reduce_sum(
+                    multiply(vjp_reg.outputs["bar_e"], vjp_reg.outputs["bar_e"]), (0, 1)
+                ),
             )
         }
     )
     l2_flat = Program(
         {
             "l2": add(
-                reduce_sum(multiply(vjp_flat.outputs["bar_h"], vjp_flat.outputs["bar_h"]), (0, 1)),
-                reduce_sum(multiply(vjp_flat.outputs["bar_e"], vjp_flat.outputs["bar_e"]), (0, 1)),
+                reduce_sum(
+                    multiply(vjp_flat.outputs["bar_h"], vjp_flat.outputs["bar_h"]),
+                    (0, 1),
+                ),
+                reduce_sum(
+                    multiply(vjp_flat.outputs["bar_e"], vjp_flat.outputs["bar_e"]),
+                    (0, 1),
+                ),
             )
         }
     )
@@ -575,7 +705,9 @@ def test_single_hop_csr_segmented_softmax_stat_promotion_and_2nd_order_ad(
     out_2_reg = execute(vjp2_reg, feeds_2).outputs
     out_2_flat = execute(vjp2_flat, feeds_2).outputs
     for key in ("bar_h", "bar_e", "bar_ws", "bar_wm"):
-        np.testing.assert_allclose(out_2_reg[key], out_2_flat[key], rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(
+            out_2_reg[key], out_2_flat[key], rtol=1e-10, atol=1e-10
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -598,14 +730,46 @@ def _build_two_hop_csr_network(
     sp_c = IndexSpace("C", "component", feat)
     sp_h = IndexSpace("H", "component", heads)
 
-    h0 = input_tensor("h0", TensorSpec((Index("n", sp_n), Index("c", sp_c)), dtype=dtype, role="input", differentiable=True))
-    edge_attr = input_tensor("edge_attr", TensorSpec((Index("e", sp_e), Index("c", sp_c)), dtype=dtype, role="input", differentiable=True))
-    dst_idx = input_tensor("dst_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
-    src_idx = input_tensor("src_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input"))
+    h0 = input_tensor(
+        "h0",
+        TensorSpec(
+            (Index("n", sp_n), Index("c", sp_c)),
+            dtype=dtype,
+            role="input",
+            differentiable=True,
+        ),
+    )
+    edge_attr = input_tensor(
+        "edge_attr",
+        TensorSpec(
+            (Index("e", sp_e), Index("c", sp_c)),
+            dtype=dtype,
+            role="input",
+            differentiable=True,
+        ),
+    )
+    dst_idx = input_tensor(
+        "dst_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
+    src_idx = input_tensor(
+        "src_idx", TensorSpec((Index("e", sp_e),), dtype="int64", role="input")
+    )
 
-    w_spec = TensorSpec((Index("c0", sp_c), Index("c1", sp_c)), dtype=dtype, role="parameter", differentiable=True)
-    ws_spec = TensorSpec((Index("c0", sp_c), Index("h", sp_h)), dtype=dtype, role="parameter", differentiable=True)
-    wr_spec = TensorSpec((Index("c0", sp_c),), dtype=dtype, role="parameter", differentiable=True)
+    w_spec = TensorSpec(
+        (Index("c0", sp_c), Index("c1", sp_c)),
+        dtype=dtype,
+        role="parameter",
+        differentiable=True,
+    )
+    ws_spec = TensorSpec(
+        (Index("c0", sp_c), Index("h", sp_h)),
+        dtype=dtype,
+        role="parameter",
+        differentiable=True,
+    )
+    wr_spec = TensorSpec(
+        (Index("c0", sp_c),), dtype=dtype, role="parameter", differentiable=True
+    )
 
     wm0 = input_tensor("wm0", w_spec)
     ws0 = input_tensor("ws0", ws_spec)
@@ -690,9 +854,7 @@ def test_two_hop_csr_outline_first_and_second_order_ad_parity() -> None:
         index_target_symbols=idx_targets,
     )
 
-    fwd_regions = [
-        nd for nd in outlined.live_nodes if nd.op == "region_call"
-    ]
+    fwd_regions = [nd for nd in outlined.live_nodes if nd.op == "region_call"]
     assert len(fwd_regions) == 2
     for r in fwd_regions:
         pol = region_policy(r)
@@ -746,7 +908,9 @@ def test_two_hop_csr_outline_first_and_second_order_ad_parity() -> None:
     # 2nd-order AD: force-training loss L_force = sum((bar_edge_attr)^2) + sum((bar_h0)^2)
     # differentiated w.r.t. all model parameters!
     def _force_loss_program(vjp_p: Program) -> Program:
-        lh = reduce_sum(multiply(vjp_p.outputs["bar_h0"], vjp_p.outputs["bar_h0"]), (0, 1))
+        lh = reduce_sum(
+            multiply(vjp_p.outputs["bar_h0"], vjp_p.outputs["bar_h0"]), (0, 1)
+        )
         le = reduce_sum(
             multiply(vjp_p.outputs["bar_edge_attr"], vjp_p.outputs["bar_edge_attr"]),
             (0, 1),
@@ -810,7 +974,9 @@ def test_outlined_csr_region_1st_and_2nd_order_compile_and_load(
 
     # 2nd-order force-loss parameter-gradient program
     loss_scale = constant("1/16", TensorSpec(dtype="float32", role="constant"))
-    lh = reduce_sum(multiply(vjp1_reg.outputs["bar_h0"], vjp1_reg.outputs["bar_h0"]), (0, 1))
+    lh = reduce_sum(
+        multiply(vjp1_reg.outputs["bar_h0"], vjp1_reg.outputs["bar_h0"]), (0, 1)
+    )
     le = reduce_sum(
         multiply(vjp1_reg.outputs["bar_edge_attr"], vjp1_reg.outputs["bar_edge_attr"]),
         (0, 1),
@@ -819,9 +985,13 @@ def test_outlined_csr_region_1st_and_2nd_order_compile_and_load(
     param_names = ("wm0", "ws0", "wm1", "ws1", "w_readout")
     vjp2_reg = transpose_program(fl_reg, ("force_loss",), inputs=param_names).program
 
-    lh_f = reduce_sum(multiply(vjp1_flat.outputs["bar_h0"], vjp1_flat.outputs["bar_h0"]), (0, 1))
+    lh_f = reduce_sum(
+        multiply(vjp1_flat.outputs["bar_h0"], vjp1_flat.outputs["bar_h0"]), (0, 1)
+    )
     le_f = reduce_sum(
-        multiply(vjp1_flat.outputs["bar_edge_attr"], vjp1_flat.outputs["bar_edge_attr"]),
+        multiply(
+            vjp1_flat.outputs["bar_edge_attr"], vjp1_flat.outputs["bar_edge_attr"]
+        ),
         (0, 1),
     )
     vjp2_flat = transpose_program(
@@ -854,7 +1024,12 @@ def test_outlined_csr_region_1st_and_2nd_order_compile_and_load(
         # Check exact numerical parity at trace size against reference interpreter
         rng = np.random.default_rng(2027)
         feeds_trace = _make_two_hop_feeds(
-            rng, n_nodes=trace_n, n_edges=trace_e, feat=feat, heads=heads, dtype="float32"
+            rng,
+            n_nodes=trace_n,
+            n_edges=trace_e,
+            feat=feat,
+            heads=heads,
+            dtype="float32",
         )
         feeds_1_trace = {**feeds_trace, "bar_energy": np.array(1.0, dtype=np.float32)}
         ref_1 = execute(vjp1_flat, feeds_1_trace).outputs
@@ -894,10 +1069,14 @@ def test_outlined_csr_region_1st_and_2nd_order_compile_and_load(
             max_err = float(
                 np.max(np.abs(got_1_dyn[f"bar_{nm}"] - ref_1_dyn[f"bar_{nm}"]))
             )
-            assert max_err <= 1e-5, f"{backend} dynamic 1st-order {nm} max_abs_err={max_err}"
+            assert max_err <= 1e-5, (
+                f"{backend} dynamic 1st-order {nm} max_abs_err={max_err}"
+            )
 
         lh_d = reduce_sum(
-            multiply(ref_1_dyn_prog.outputs["bar_h0"], ref_1_dyn_prog.outputs["bar_h0"]),
+            multiply(
+                ref_1_dyn_prog.outputs["bar_h0"], ref_1_dyn_prog.outputs["bar_h0"]
+            ),
             (0, 1),
         )
         le_d = reduce_sum(
@@ -918,7 +1097,9 @@ def test_outlined_csr_region_1st_and_2nd_order_compile_and_load(
             max_err = float(
                 np.max(np.abs(got_2_dyn[f"bar_{nm}"] - ref_2_dyn[f"bar_{nm}"]))
             )
-            assert max_err <= 1e-5, f"{backend} dynamic 2nd-order {nm} max_abs_err={max_err}"
+            assert max_err <= 1e-5, (
+                f"{backend} dynamic 2nd-order {nm} max_abs_err={max_err}"
+            )
     finally:
         compiled_1.close()
         compiled_2.close()

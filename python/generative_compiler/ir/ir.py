@@ -956,9 +956,7 @@ def infer_node_spec(
         stat_idxs = a.get("saved_stat_indices")
         if stat_idxs is not None and (
             not isinstance(stat_idxs, tuple)
-            or any(
-                type(idx) is not int or not (0 <= idx < n_out) for idx in stat_idxs
-            )
+            or any(type(idx) is not int or not (0 <= idx < n_out) for idx in stat_idxs)
             or len(set(stat_idxs)) != len(stat_idxs)
         ):
             raise ValueError(
@@ -967,7 +965,9 @@ def infer_node_spec(
         if declared is None:
             raise ValueError("region_call requires an explicit output TensorSpec")
         if declared.dtype != out_dtypes[0]:
-            raise ValueError("region_call primary output dtype must match output_dtypes[0]")
+            raise ValueError(
+                "region_call primary output dtype must match output_dtypes[0]"
+            )
         is_float_out = declared.dtype in (
             "float32",
             "float64",
@@ -989,9 +989,7 @@ def infer_node_spec(
         )
     if op == "region_out":
         if len(inputs) != 1 or inputs[0].op != "region_call":
-            raise ValueError(
-                "region_out requires a single parent region_call operand"
-            )
+            raise ValueError("region_out requires a single parent region_call operand")
         parent = inputs[0]
         n_out_parent = int(parent.attrs["n_outputs"])
         out_idx = a.get("output_index")

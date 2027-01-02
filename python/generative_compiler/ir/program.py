@@ -354,9 +354,11 @@ def rebuild_program(
         else:
             new_inputs = tuple(_clone(a) for a in nd.inputs)
             if recompute_differentiable:
-                if (
-                    nd.spec.dtype in ("bool", "int64")
-                    or nd.op in ("compare", "stop_gradient", "floor", "round")
+                if nd.spec.dtype in ("bool", "int64") or nd.op in (
+                    "compare",
+                    "stop_gradient",
+                    "floor",
+                    "round",
                 ):
                     diff = False
                 elif nd.op == "where":
